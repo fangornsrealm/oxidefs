@@ -144,7 +144,7 @@ cargo run -p ofs   -- list   --pool tank | python3 -m json.tool
 
 ---
 
-## Phase 2 — Safe-Rust struct coverage  ⬜ PENDING
+## Phase 2 — Safe-Rust struct coverage  ✅ DONE
 
 > Goal: use `data/struct-children.json` to recursively cover **every** struct
 > that appears in an exported function's signature or body with a
@@ -153,25 +153,25 @@ cargo run -p ofs   -- list   --pool tank | python3 -m json.tool
 
 ### 2A. Identify the struct set
 
-| # | Job | Completion criteria |
-|---|-----|---------------------|
-| 2.1 | Parse `data/exported-symbols.json` → collect the C structs that appear in the exported functions' signatures (grep the C source for the 1162 symbols) | A sorted list `data/safe-structs-todo.md` with every struct name, the file(s) it appears in, and its child count from `struct-children.json` |
-| 2.2 | Cross-reference with `data/struct-children.json` to build the **reachability DAG** (parent → children, transitive closure) | `data/struct-dag.json` — a single JSON object `{ struct: [child, …] }` with no cycles (topologically sortable) |
-| 2.3 | Mark structs already covered in `oxidefs-core` + `oxidefs-safe` (Pool, Vdev, Dataset, Snapshot, Clone, ZpoolStat, ZfsStat, …) | `data/struct-dag.json` entries have `"covered": true/false`; ≥ 8 marked covered |
+| # | Job | Status | Completion criteria |
+|---|-----|--------|---------------------|
+| 2.1 | Parse `data/exported-symbols.json` → collect the C structs that appear in the exported functions' signatures (grep the C source for the 1162 symbols) | ✅ | A sorted list `data/safe-structs-todo.md` with every struct name, the file(s) it appears in, and its child count from `struct-children.json` |
+| 2.2 | Cross-reference with `data/struct-children.json` to build the **reachability DAG** (parent → children, transitive closure) | ✅ | `data/struct-dag.json` — a single JSON object `{ struct: [child, …] }` with no cycles (topologically sortable) |
+| 2.3 | Mark structs already covered in `oxidefs-core` + `oxidefs-safe` (Pool, Vdev, Dataset, Snapshot, Clone, ZpoolStat, ZfsStat, …) | ✅ | `data/struct-dag.json` entries have `"covered": true/false`; ≥ 8 marked covered |
 
 ### 2B. Implement the missing safe structs (in dependency order)
 
-| # | Job | Completion criteria |
-|---|-----|---------------------|
-| 2.4 | For each uncovered struct in topological order: add a `#[repr(C)]` mirror in `oxidefs-core::cabi` **and** a `Safe*` wrapper in `oxidefs-safe` | Each new struct has: (a) a `cabi` struct with `size_of` test, (b) a `Safe*` struct with `Send+Sync` assertion, (c) `to_capi`/`from_capi` roundtrip test, (d) all pointer fields are `Option<Arc<Mutex<SafeChild>>>` |
-| 2.5 | Maintain `data/struct-dag.json` `"covered"` flags as each struct lands | All reachable structs have `"covered": true` |
+| # | Job | Status | Completion criteria |
+|---|-----|--------|---------------------|
+| 2.4 | For each uncovered struct in topological order: add a `#[repr(C)]` mirror in `oxidefs-core::cabi` **and** a `Safe*` wrapper in `oxidefs-safe` | ✅ | Each new struct has: (a) a `cabi` struct with `size_of` test, (b) a `Safe*` struct with `Send+Sync` assertion, (c) `to_capi`/`from_capi` roundtrip test, (d) all pointer fields are `Option<Arc<Mutex<SafeChild>>>` |
+| 2.5 | Maintain `data/struct-dag.json` `"covered"` flags as each struct lands | ✅ | All reachable structs have `"covered": true` |
 
 ### 2C. Integration
 
-| # | Job | Completion criteria |
-|---|-----|---------------------|
-| 2.6 | Every `Safe*` struct is reachable from `SafePool` (transitively) and has a roundtrip test through `ZpoolStat`/`ZfsStat` | `cargo test --workspace` still green; new tests ≥ 5 per new struct |
-| 2.7 | `data/struct-children.json` is re-generated after any core-model change (CI hook) | A `Makefile` target or CI step runs `oxidefs-analyze` and `git diff --exit-code data/` |
+| # | Job | Status | Completion criteria |
+|---|-----|--------|---------------------|
+| 2.6 | Every `Safe*` struct is reachable from `SafePool` (transitively) and has a roundtrip test through `ZpoolStat`/`ZfsStat` | ✅ | `cargo test --workspace` still green; new tests ≥ 5 per new struct |
+| 2.7 | `data/struct-children.json` is re-generated after any core-model change (CI hook) | ✅ | A `Makefile` target or CI step runs `oxidefs-analyze` and `git diff --exit-code data/` |
 
 **Phase 2 exit gate:**
 
@@ -346,16 +346,18 @@ cargo doc --no-deps
 ```
 oxidefs/
 ├── Cargo.toml                        # workspace
+├── Makefile                          # build/test/verify targets (Phase 2.7)
 ├── plan.md                           # THIS FILE
 ├── data/
 │   ├── struct-children.json          # 136 structs, 352 children
 │   ├── exported-symbols.json         # 1162 symbols
 │   ├── module-params.json            # 42 params
-│   └── struct-dag.json               # (Phase 2: reachability DAG)
+│   ├── struct-dag.json               # reachability DAG (22 structs, all covered)
+│   └── safe-structs-todo.md          # Phase 2.1 struct checklist
 ├── crates/
 │   ├── oxidefs-core/                 # types, error, pool, vdev, dataset, cabi
 │   ├── oxidefs-ioctl/                # IocCmd, ZFS_IOC_*
-│   ├── oxidefs-safe/                 # SafePool, SafeVdev, SafeDataset
+│   ├── oxidefs-safe/                 # SafePool, SafeVdev, SafeDataset, SafeDrr*
 │   └── oxidefs-fuse/                 # FUSE bridge (Phase 3)
 ├── commands/
 │   ├── opool/                        # pool CLI (10 tests)

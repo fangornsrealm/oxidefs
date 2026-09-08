@@ -1,0 +1,37 @@
+.PHONY: all build test analyze check-data verify clean
+
+all: build test
+
+# Build the entire workspace (zero warnings required)
+build:
+	cargo build --workspace 2>&1 | tee /tmp/oxidefs-build.log
+	@test $$(grep -c '^warning:' /tmp/oxidefs-build.log 2>/dev/null || echo 0) -eq 0
+
+# Run all tests
+test:
+	cargo test --workspace
+
+# Regenerate data/ JSON files from the C tree
+analyze:
+	cargo run -p oxidefs-analyze -- --tree /ssd/src/rust/zfs --out data
+
+# Verify that data/ files are up-to-date (CI hook for 2.7)
+# Regenerates the JSON files, then checks that git sees no diff.
+check-data:
+	cargo run -p oxidefs-analyze -- --tree /ssd/src/rust/zfs --out data
+	git diff --exit-code data/
+
+# Phase 2 exit gate: DAG coverage assertion + full test suite
+verify:
+	@echo "=== Phase 2 exit gate ==="
+	python3 -c "\
+		import json; \
+		dag = json.load(open('data/struct-dag.json')); \
+		assert all(v['covered'] for v in dag.values()), 'uncovered structs remain'; \
+		print(f'{len(dag)} structs all covered')"
+	cargo test --workspace
+	@echo "=== Phase 2 exit gate: PASSED ==="
+
+# Clean build artifacts
+clean:
+	cargo clean

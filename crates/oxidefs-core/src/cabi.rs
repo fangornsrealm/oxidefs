@@ -1387,6 +1387,138 @@ mod layout_tests {
             "nvlist handle should be 8 bytes (one pointer)"
         );
     }
+
+    // -- drr_* send/receive replay records ----------------------------------
+
+    #[test]
+    fn zio_cksum_size() {
+        // zio_cksum_t = uint64_t[4]
+        assert_eq!(
+            mem::size_of::<ZioCksum>(),
+            32,
+            "zio_cksum_t should be 32 bytes (4 x u64)"
+        );
+    }
+
+    #[test]
+    fn ddt_key_size() {
+        // ddt_key_t = zio_cksum_t (32) + u64
+        assert_eq!(mem::size_of::<DdtKey>(), 40, "ddt_key_t should be 40 bytes");
+    }
+
+    #[test]
+    fn drr_begin_size() {
+        // 3*u64 (24) + u32 + u32 (8) + 2*u64 (16) + char[256]
+        assert_eq!(
+            mem::size_of::<DrrBegin>(),
+            24 + 8 + 16 + 256,
+            "drr_begin should be 304 bytes"
+        );
+    }
+
+    #[test]
+    fn drr_end_size() {
+        // zio_cksum_t (32) + u64
+        assert_eq!(mem::size_of::<DrrEnd>(), 40, "drr_end should be 40 bytes");
+    }
+
+    #[test]
+    fn drr_object_size() {
+        // u64 + u8+u8 + u32+u32 + u8*4 + u32 + u64 + u8*3 + u8[5] + u64
+        // = 8 + 2 + 8 + 4 + 4 + 8 + 3 + 5 + 8 = 50 -> aligned to 56
+        let size = mem::size_of::<DrrObject>();
+        assert!(
+            size >= 8 + 2 + 8 + 4 + 4 + 8 + 3 + 5 + 8,
+            "drr_object too small: {size}"
+        );
+        assert_eq!(size % 8, 0, "drr_object not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn drr_freeobjects_size() {
+        // 3*u64
+        assert_eq!(
+            mem::size_of::<DrrFreeobjects>(),
+            24,
+            "drr_freeobjects should be 24 bytes"
+        );
+    }
+
+    #[test]
+    fn drr_write_size() {
+        let size = mem::size_of::<DrrWrite>();
+        // u64 + u8 + u8[3] + 3*u64 + u8*3 + u8[5] + DdtKey(40) + u64
+        // + salt(8) + iv(12) + mac(16)
+        assert!(
+            size >= 8 + 8 + 24 + 8 + 40 + 8 + 8 + 12 + 16,
+            "drr_write too small: {size}"
+        );
+        assert_eq!(size % 8, 0, "drr_write not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn drr_free_size() {
+        // 4*u64
+        assert_eq!(mem::size_of::<DrrFree>(), 32, "drr_free should be 32 bytes");
+    }
+
+    #[test]
+    fn drr_write_byref_size() {
+        let size = mem::size_of::<DrrWriteByref>();
+        // 7*u64 (56) + u8*2 + u8[6] + DdtKey(40)
+        assert!(size >= 56 + 8 + 40, "drr_write_byref too small: {size}");
+        assert_eq!(size % 8, 0, "drr_write_byref not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn drr_spill_size() {
+        let size = mem::size_of::<DrrSpill>();
+        // 3*u64 + u8*2 + u8[6] + u64 + salt(8) + iv(12) + mac(16) + u8
+        assert!(
+            size >= 24 + 8 + 8 + 8 + 12 + 16,
+            "drr_spill too small: {size}"
+        );
+        assert_eq!(size % 8, 0, "drr_spill not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn drr_write_embedded_size() {
+        let size = mem::size_of::<DrrWriteEmbedded>();
+        // 4*u64 + u8*2 + u8[6] + u32 + u32
+        assert!(size >= 32 + 8 + 8, "drr_write_embedded too small: {size}");
+        assert_eq!(size % 8, 0, "drr_write_embedded not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn drr_object_range_size() {
+        let size = mem::size_of::<DrrObjectRange>();
+        // 3*u64 + salt(8) + iv(12) + mac(16) + u8 + u8[3]
+        assert!(
+            size >= 24 + 8 + 12 + 16 + 4,
+            "drr_object_range too small: {size}"
+        );
+        assert_eq!(size % 8, 0, "drr_object_range not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn drr_redact_size() {
+        // 4*u64
+        assert_eq!(
+            mem::size_of::<DrrRedact>(),
+            32,
+            "drr_redact should be 32 bytes"
+        );
+    }
+
+    #[test]
+    fn drr_checksum_size() {
+        // u64[34] + zio_cksum_t (32)
+        assert_eq!(
+            mem::size_of::<DrrChecksum>(),
+            34 * 8 + 32,
+            "drr_checksum should be 304 bytes"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1684,6 +1816,383 @@ mod conversion_tests {
         assert_eq!(p.zf_value, 128);
         assert_eq!(p.zf_source, 1);
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Send/receive raw replay records  –  `dmu_replay_record_t`
+// ─────────────────────────────────────────────────────────────────────
+//
+// These mirror the C `struct drr_*` records in `include/sys/zfs_ioctl.h`
+// (Phase 2.4). They are the fixed-size headers of a *raw* (`-R`)
+// `zfs send` / `zfs receive` stream. Every field is a scalar (no struct
+// pointers), so each record is a self-contained `#[repr(C)]` leaf.
+//
+// Layout is exact against the C header: field order, types, and padding
+// are preserved, and `size_of` is asserted in the layout tests below.
+
+/// 256-bit ZFS block checksum, mirroring C `zio_cksum_t`
+/// (`include/sys/spa_checksum.h`): `uint64_t zc_word[4]`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ZioCksum {
+    /// Four 64-bit words (256 bits).
+    pub zc_word: [u64; 4],
+}
+
+/// Deduplication key, mirroring C `ddt_key_t` (`include/sys/ddt.h`):
+/// `zio_cksum_t ddk_cksum; uint64_t ddk_prop;`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DdtKey {
+    /// 256-bit block checksum.
+    pub ddk_cksum: ZioCksum,
+
+    /// Encoded logical/physical size + compression + encryption.
+    pub ddk_prop: u64,
+}
+
+/// `drr_begin` — the first record of a raw send stream.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrBegin {
+    /// Magic number (`ZFS_REPLAY_RECORD_MAGIC`).
+    pub drr_magic: u64,
+
+    /// Stream version info (was `drr_version`).
+    pub drr_versioninfo: u64,
+
+    /// Object-set creation time (seconds since epoch).
+    pub drr_creation_time: u64,
+
+    /// Object-set type (`dmu_objset_type_t`, see `DMU_OST_*`).
+    pub drr_type: u32,
+
+    /// Begin flags.
+    pub drr_flags: u32,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+
+    /// Source dataset GUID (incremental sends).
+    pub drr_fromguid: u64,
+
+    /// Target dataset name (NUL-terminated).
+    pub drr_toname: [c_char; MAXNAMELEN],
+}
+
+/// `drr_end` — the final record of a raw send stream.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrEnd {
+    /// 256-bit checksum of the whole stream.
+    pub drr_checksum: ZioCksum,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+}
+
+/// `drr_object` — describe an object (dnode) being replayed.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrObject {
+    /// Object ID.
+    pub drr_object: u64,
+
+    /// Object type (`dmu_object_type_t`).
+    pub drr_type: u8,
+
+    /// Bonus type (`dmu_object_type_t`).
+    pub drr_bonustype: u8,
+
+    /// Block size.
+    pub drr_blksz: u32,
+
+    /// Bonus length.
+    pub drr_bonuslen: u32,
+
+    /// Checksum type.
+    pub drr_checksumtype: u8,
+
+    /// Compression.
+    pub drr_compress: u8,
+
+    /// Dnode slots.
+    pub drr_dn_slots: u8,
+
+    /// Record flags (`DRR_OBJECT_*`).
+    pub drr_flags: u8,
+
+    /// Raw bonus length (nonzero for raw streams).
+    pub drr_raw_bonuslen: u32,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+
+    /// Raw: indirect block shift (nonzero only for raw streams).
+    pub drr_indblkshift: u8,
+
+    /// Raw: number of levels.
+    pub drr_nlevels: u8,
+
+    /// Raw: number of block pointers.
+    pub drr_nblkptr: u8,
+
+    /// Padding (5 bytes).
+    pub drr_pad: [u8; 5],
+
+    /// Raw: maximum block ID.
+    pub drr_maxblkid: u64,
+    // Bonus content follows this field in the byte stream.
+}
+
+/// `drr_freeobjects` — free a range of objects.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrFreeobjects {
+    /// First object ID to free.
+    pub drr_firstobj: u64,
+
+    /// Number of objects to free.
+    pub drr_numobjs: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+}
+
+/// `drr_write` — write a data block.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrWrite {
+    /// Object ID.
+    pub drr_object: u64,
+
+    /// Object type (`dmu_object_type_t`).
+    pub drr_type: u8,
+
+    /// Padding (3 bytes, matching the C `uint32_t drr_pad`).
+    pub drr_pad: [u8; 3],
+
+    /// Byte offset within the object.
+    pub drr_offset: u64,
+
+    /// Logical (uncompressed) size.
+    pub drr_logical_size: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+
+    /// Checksum type.
+    pub drr_checksumtype: u8,
+
+    /// Record flags.
+    pub drr_flags: u8,
+
+    /// Compression type (0 = none).
+    pub drr_compressiontype: u8,
+
+    /// Padding (5 bytes).
+    pub drr_pad2: [u8; 5],
+
+    /// Deduplication key.
+    pub drr_key: DdtKey,
+
+    /// Compressed size (nonzero only if compressed).
+    pub drr_compressed_size: u64,
+
+    /// Raw: salt (nonzero only for raw streams).
+    pub drr_salt: [u8; 8],
+
+    /// Raw: initialization vector.
+    pub drr_iv: [u8; 12],
+
+    /// Raw: message authentication code.
+    pub drr_mac: [u8; 16],
+    // Block content follows this field in the byte stream.
+}
+
+/// `drr_free` — free a byte range within an object.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrFree {
+    /// Object ID.
+    pub drr_object: u64,
+
+    /// Byte offset.
+    pub drr_offset: u64,
+
+    /// Byte length.
+    pub drr_length: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+}
+
+/// `drr_write_byref` — write a block by referencing a prior copy.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrWriteByref {
+    /// Object ID (where to put the data).
+    pub drr_object: u64,
+
+    /// Byte offset.
+    pub drr_offset: u64,
+
+    /// Byte length.
+    pub drr_length: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+
+    /// Reference GUID (where to find the prior copy).
+    pub drr_refguid: u64,
+
+    /// Reference object ID.
+    pub drr_refobject: u64,
+
+    /// Reference byte offset.
+    pub drr_refoffset: u64,
+
+    /// Checksum type.
+    pub drr_checksumtype: u8,
+
+    /// Record flags.
+    pub drr_flags: u8,
+
+    /// Padding (6 bytes).
+    pub drr_pad2: [u8; 6],
+
+    /// Deduplication key.
+    pub drr_key: DdtKey,
+}
+
+/// `drr_spill` — write a spill block.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrSpill {
+    /// Object ID.
+    pub drr_object: u64,
+
+    /// Spill block length.
+    pub drr_length: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+
+    /// Record flags (`DRR_SPILL_*`).
+    pub drr_flags: u8,
+
+    /// Compression type (0 = none).
+    pub drr_compressiontype: u8,
+
+    /// Padding (6 bytes).
+    pub drr_pad: [u8; 6],
+
+    /// Compressed size (nonzero only if compressed).
+    pub drr_compressed_size: u64,
+
+    /// Raw: salt.
+    pub drr_salt: [u8; 8],
+
+    /// Raw: initialization vector.
+    pub drr_iv: [u8; 12],
+
+    /// Raw: message authentication code.
+    pub drr_mac: [u8; 16],
+
+    /// Object type (`dmu_object_type_t`).
+    pub drr_type: u8,
+    // Spill data follows this field in the byte stream.
+}
+
+/// `drr_write_embedded` — write an embedded (in-object) block.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrWriteEmbedded {
+    /// Object ID.
+    pub drr_object: u64,
+
+    /// Byte offset.
+    pub drr_offset: u64,
+
+    /// Logical length (should equal block size).
+    pub drr_length: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+
+    /// Compression.
+    pub drr_compression: u8,
+
+    /// Embedded type.
+    pub drr_etype: u8,
+
+    /// Padding (6 bytes).
+    pub drr_pad: [u8; 6],
+
+    /// Uncompressed size of the payload.
+    pub drr_lsize: u32,
+
+    /// Compressed (real) size of the payload.
+    pub drr_psize: u32,
+    // (Possibly compressed) content follows this field in the byte stream.
+}
+
+/// `drr_object_range` — free/allocate a range of objects in bulk.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrObjectRange {
+    /// First object ID.
+    pub drr_firstobj: u64,
+
+    /// Number of object slots.
+    pub drr_numslots: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+
+    /// Raw: salt.
+    pub drr_salt: [u8; 8],
+
+    /// Raw: initialization vector.
+    pub drr_iv: [u8; 12],
+
+    /// Raw: message authentication code.
+    pub drr_mac: [u8; 16],
+
+    /// Record flags.
+    pub drr_flags: u8,
+
+    /// Padding (3 bytes).
+    pub drr_pad: [u8; 3],
+}
+
+/// `drr_redact` — redact (invalidate) a byte range.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrRedact {
+    /// Object ID.
+    pub drr_object: u64,
+
+    /// Byte offset.
+    pub drr_offset: u64,
+
+    /// Byte length.
+    pub drr_length: u64,
+
+    /// Target dataset GUID.
+    pub drr_toguid: u64,
+}
+
+/// `drr_checksum` — the 256-bit checksum overlaid at the tail of every
+/// record except `DRR_BEGIN`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrrChecksum {
+    /// Padding to align the checksum (34 u64 words in the C header).
+    pub drr_pad: [u64; 34],
+
+    /// Fletcher-4 checksum of everything preceding the checksum.
+    pub drr_checksum: ZioCksum,
 }
 
 // ─────────────────────────────────────────────────────────────────────

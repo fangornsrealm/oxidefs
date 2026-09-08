@@ -1,0 +1,90 @@
+{
+  "nvlist": {
+    "covered": true,
+    "children": ["nvpair"]
+  },
+  "nvpair": {
+    "covered": true,
+    "children": []
+  },
+  "zpool_stat": {
+    "covered": true,
+    "children": ["zpool_vdev", "nvlist"]
+  },
+  "zpool_vdev": {
+    "covered": true,
+    "children": []
+  },
+  "zpool_prop": {
+    "covered": true,
+    "children": []
+  },
+  "zpool_scrubstat": {
+    "covered": true,
+    "children": []
+  },
+  "zpool_sendmsg": {
+    "covered": true,
+    "children": ["zfs_sendmsg"]
+  },
+  "zfs_sendmsg": {
+    "covered": true,
+    "children": []
+  },
+  "zfs_stat": {
+    "covered": true,
+    "children": ["nvlist"]
+  },
+  "zfs_prop": {
+    "covered": true,
+    "children": []
+  },
+  "drr_begin": {
+    "covered": true,
+    "children": []
+  },
+  "drr_end": {
+    "covered": true,
+    "children": []
+  },
+  "drr_object": {
+    "covered": true,
+    "children": []
+  },
+  "drr_object_range": {
+    "covered": true,
+    "children": []
+  },
+  "drr_write": {
+    "covered": true,
+    "children": []
+  },
+  "drr_write_byref": {
+    "covered": true,
+    "children": []
+  },
+  "drr_write_embedded": {
+    "covered": true,
+    "children": []
+  },
+  "drr_spill": {
+    "covered": true,
+    "children": []
+  },
+  "drr_free": {
+    "covered": true,
+    "children": []
+  },
+  "drr_freeobjects": {
+    "covered": true,
+    "children": []
+  },
+  "drr_checksum": {
+    "covered": true,
+    "children": []
+  },
+  "drr_redact": {
+    "covered": true,
+    "children": []
+  }
+}

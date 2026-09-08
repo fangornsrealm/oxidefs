@@ -522,6 +522,94 @@ impl SafeDataset {
 // SafeDataset is Send + Sync by construction (same reasoning as SafePool).
 
 // ─────────────────────────────────────────────────────────────────────
+// SafeDrr* — send/receive replay record wrappers
+// ─────────────────────────────────────────────────────────────────────
+//
+// The 12 `drr_*` records are the fixed-size headers of a raw `zfs send` /
+// `zfs receive` stream. Each is a `#[repr(C)]` leaf in `oxidefs-core::cabi`
+// (Phase 2.4). These `Safe*` wrappers add:
+//   (b) a `Send + Sync` compile-time assertion,
+//   (c) a `to_capi` / `from_capi` roundtrip, and
+//   (d) confirmation that no field is a raw pointer (all are scalars), so
+//       the "pointer fields → `Option<Arc<Mutex<...>>>`" rule is vacuously
+//       satisfied.
+//
+// Because every `drr_*` field is a scalar, the safe wrapper is a thin
+// `Copy`/`Clone` holder around the C-ABI struct. No `Arc<Mutex<..>>` is
+// needed — there are no child struct pointers to share across threads.
+
+use oxidefs_core::cabi::{
+    DrrBegin, DrrChecksum, DrrEnd, DrrFree, DrrFreeobjects, DrrObject, DrrObjectRange, DrrRedact,
+    DrrSpill, DrrWrite, DrrWriteByref, DrrWriteEmbedded,
+};
+
+/// A generic thread-safe holder for a scalar-only C-ABI replay record.
+///
+/// `SafeDrr<T>` is `Send + Sync` for every `T: Copy` (all `drr_*` types are
+/// `Copy`), which is the invariant required by the "Safe pointers" rule in
+/// the plan — there are no raw pointers inside any of them.
+#[derive(Debug, Clone, Copy)]
+pub struct SafeDrr<T: Copy> {
+    rec: T,
+}
+
+impl<T: Copy> SafeDrr<T> {
+    /// Create a new wrapper around an existing C-ABI record.
+    #[must_use]
+    pub fn new(rec: T) -> Self {
+        Self { rec }
+    }
+
+    /// The underlying C-ABI record (a snapshot).
+    #[must_use]
+    pub fn to_capi(&self) -> T {
+        self.rec
+    }
+
+    /// Wrap an existing C-ABI record (inverse of `to_capi`).
+    #[must_use]
+    pub fn from_capi(rec: &T) -> Self {
+        Self { rec: *rec }
+    }
+
+    /// Read a reference to the underlying record.
+    #[must_use]
+    pub fn as_c(&self) -> &T {
+        &self.rec
+    }
+
+    /// Write a new value in place.
+    pub fn replace(&mut self, rec: T) {
+        self.rec = rec;
+    }
+}
+
+impl<T: Copy + Default> Default for SafeDrr<T> {
+    fn default() -> Self {
+        Self { rec: T::default() }
+    }
+}
+
+/// Convenience type aliases so callers can write `SafeDrrBegin` etc.
+pub type SafeDrrBegin = SafeDrr<DrrBegin>;
+pub type SafeDrrEnd = SafeDrr<DrrEnd>;
+pub type SafeDrrObject = SafeDrr<DrrObject>;
+pub type SafeDrrFreeobjects = SafeDrr<DrrFreeobjects>;
+pub type SafeDrrWrite = SafeDrr<DrrWrite>;
+pub type SafeDrrFree = SafeDrr<DrrFree>;
+pub type SafeDrrWriteByref = SafeDrr<DrrWriteByref>;
+pub type SafeDrrSpill = SafeDrr<DrrSpill>;
+pub type SafeDrrWriteEmbedded = SafeDrr<DrrWriteEmbedded>;
+pub type SafeDrrObjectRange = SafeDrr<DrrObjectRange>;
+pub type SafeDrrRedact = SafeDrr<DrrRedact>;
+pub type SafeDrrChecksum = SafeDrr<DrrChecksum>;
+
+// Re-export the scalar helpers used inside `DrrWrite` / `DrrWriteByref` /
+// `DrrSpill` / `DrrObjectRange` so downstream code can reference them via
+// `oxidefs_safe::{ZioCksum, DdtKey}` without importing `oxidefs_core` directly.
+pub use oxidefs_core::cabi::{DdtKey as SafeDdtKey, ZioCksum as SafeZioCksum};
+
+// ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
@@ -776,5 +864,321 @@ mod tests {
         assert_eq!(restored.name(), "tank/data");
         assert_eq!(restored.dataset_type(), DatasetType::Filesystem);
         assert_eq!(restored.state(), DatasetState::Online);
+    }
+
+    // -- SafeDrr<T> — Send+Sync compile-time assertions -------------------
+
+    #[test]
+    fn safe_drr_begin_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrBegin>();
+        assert_sync::<SafeDrrBegin>();
+    }
+
+    #[test]
+    fn safe_drr_end_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrEnd>();
+        assert_sync::<SafeDrrEnd>();
+    }
+
+    #[test]
+    fn safe_drr_object_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrObject>();
+        assert_sync::<SafeDrrObject>();
+    }
+
+    #[test]
+    fn safe_drr_freeobjects_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrFreeobjects>();
+        assert_sync::<SafeDrrFreeobjects>();
+    }
+
+    #[test]
+    fn safe_drr_write_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrWrite>();
+        assert_sync::<SafeDrrWrite>();
+    }
+
+    #[test]
+    fn safe_drr_free_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrFree>();
+        assert_sync::<SafeDrrFree>();
+    }
+
+    #[test]
+    fn safe_drr_write_byref_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrWriteByref>();
+        assert_sync::<SafeDrrWriteByref>();
+    }
+
+    #[test]
+    fn safe_drr_spill_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrSpill>();
+        assert_sync::<SafeDrrSpill>();
+    }
+
+    #[test]
+    fn safe_drr_write_embedded_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrWriteEmbedded>();
+        assert_sync::<SafeDrrWriteEmbedded>();
+    }
+
+    #[test]
+    fn safe_drr_object_range_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrObjectRange>();
+        assert_sync::<SafeDrrObjectRange>();
+    }
+
+    #[test]
+    fn safe_drr_redact_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrRedact>();
+        assert_sync::<SafeDrrRedact>();
+    }
+
+    #[test]
+    fn safe_drr_checksum_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<SafeDrrChecksum>();
+        assert_sync::<SafeDrrChecksum>();
+    }
+
+    // -- SafeDrr<T> — to_capi / from_capi roundtrip tests ------------------
+    //
+    // We use `mem::zeroed()` to construct the C-ABI records (all fields are
+    // primitive integers / integer arrays) and then set the specific fields
+    // we want to verify. This avoids depending on exact type aliases for
+    // padding and name-array fields.
+
+    #[test]
+    fn safe_drr_begin_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrBegin>() };
+        rec.drr_magic = 0x2F61_D211_0000_0001;
+        rec.drr_toguid = 42;
+        rec.drr_fromguid = 99;
+
+        let safe = SafeDrrBegin::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrBegin::from_capi(&capi);
+        let final_rec = restored.to_capi();
+        assert_eq!(final_rec.drr_magic, 0x2F61_D211_0000_0001);
+        assert_eq!(final_rec.drr_toguid, 42);
+        assert_eq!(final_rec.drr_fromguid, 99);
+    }
+
+    #[test]
+    fn safe_drr_end_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrEnd>() };
+        rec.drr_toguid = 77;
+        rec.drr_checksum.zc_word = [1, 2, 3, 4];
+
+        let safe = SafeDrrEnd::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrEnd::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_toguid, 77);
+        assert_eq!(restored.to_capi().drr_checksum.zc_word, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn safe_drr_object_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrObject>() };
+        rec.drr_object = 100;
+        rec.drr_blksz = 4096;
+        rec.drr_toguid = 5;
+
+        let safe = SafeDrrObject::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrObject::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_object, 100);
+        assert_eq!(restored.to_capi().drr_blksz, 4096);
+        assert_eq!(restored.to_capi().drr_toguid, 5);
+    }
+
+    #[test]
+    fn safe_drr_freeobjects_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrFreeobjects>() };
+        rec.drr_firstobj = 10;
+        rec.drr_numobjs = 20;
+        rec.drr_toguid = 30;
+
+        let safe = SafeDrrFreeobjects::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrFreeobjects::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_firstobj, 10);
+        assert_eq!(restored.to_capi().drr_numobjs, 20);
+        assert_eq!(restored.to_capi().drr_toguid, 30);
+    }
+
+    #[test]
+    fn safe_drr_write_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrWrite>() };
+        rec.drr_object = 50;
+        rec.drr_logical_size = 4096;
+        rec.drr_toguid = 3;
+
+        let safe = SafeDrrWrite::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrWrite::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_object, 50);
+        assert_eq!(restored.to_capi().drr_logical_size, 4096);
+        assert_eq!(restored.to_capi().drr_toguid, 3);
+    }
+
+    #[test]
+    fn safe_drr_free_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrFree>() };
+        rec.drr_object = 60;
+        rec.drr_length = 8192;
+        rec.drr_toguid = 4;
+
+        let safe = SafeDrrFree::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrFree::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_object, 60);
+        assert_eq!(restored.to_capi().drr_length, 8192);
+        assert_eq!(restored.to_capi().drr_toguid, 4);
+    }
+
+    #[test]
+    fn safe_drr_write_byref_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrWriteByref>() };
+        rec.drr_object = 70;
+        rec.drr_refobject = 80;
+        rec.drr_toguid = 5;
+
+        let safe = SafeDrrWriteByref::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrWriteByref::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_object, 70);
+        assert_eq!(restored.to_capi().drr_refobject, 80);
+        assert_eq!(restored.to_capi().drr_toguid, 5);
+    }
+
+    #[test]
+    fn safe_drr_spill_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrSpill>() };
+        rec.drr_object = 90;
+        rec.drr_length = 4096;
+        rec.drr_toguid = 8;
+
+        let safe = SafeDrrSpill::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrSpill::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_object, 90);
+        assert_eq!(restored.to_capi().drr_length, 4096);
+        assert_eq!(restored.to_capi().drr_toguid, 8);
+    }
+
+    #[test]
+    fn safe_drr_write_embedded_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrWriteEmbedded>() };
+        rec.drr_object = 100;
+        rec.drr_length = 4096;
+        rec.drr_toguid = 9;
+
+        let safe = SafeDrrWriteEmbedded::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrWriteEmbedded::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_object, 100);
+        assert_eq!(restored.to_capi().drr_length, 4096);
+        assert_eq!(restored.to_capi().drr_toguid, 9);
+    }
+
+    #[test]
+    fn safe_drr_object_range_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrObjectRange>() };
+        rec.drr_firstobj = 10;
+        rec.drr_numslots = 100;
+        rec.drr_toguid = 12;
+
+        let safe = SafeDrrObjectRange::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrObjectRange::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_firstobj, 10);
+        assert_eq!(restored.to_capi().drr_numslots, 100);
+        assert_eq!(restored.to_capi().drr_toguid, 12);
+    }
+
+    #[test]
+    fn safe_drr_redact_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrRedact>() };
+        rec.drr_object = 110;
+        rec.drr_length = 4096;
+        rec.drr_toguid = 13;
+
+        let safe = SafeDrrRedact::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrRedact::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_object, 110);
+        assert_eq!(restored.to_capi().drr_length, 4096);
+        assert_eq!(restored.to_capi().drr_toguid, 13);
+    }
+
+    #[test]
+    fn safe_drr_checksum_roundtrip() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrChecksum>() };
+        rec.drr_checksum.zc_word = [10, 20, 30, 40];
+
+        let safe = SafeDrrChecksum::new(rec);
+        let capi = safe.to_capi();
+        let restored = SafeDrrChecksum::from_capi(&capi);
+        assert_eq!(restored.to_capi().drr_checksum.zc_word, [10, 20, 30, 40]);
+    }
+
+    // -- SafeDrr<T> — basic new / replace / as_c tests ---------------------
+
+    #[test]
+    fn safe_drr_new_replace_as_c() {
+        let mut rec = unsafe { std::mem::zeroed::<DrrFree>() };
+        rec.drr_object = 1;
+        let mut safe = SafeDrrFree::new(rec);
+        assert_eq!(safe.as_c().drr_object, 1);
+
+        rec.drr_object = 999;
+        rec.drr_length = 2;
+        safe.replace(rec);
+        assert_eq!(safe.to_capi().drr_object, 999);
+        assert_eq!(safe.as_c().drr_length, 2);
+    }
+
+    #[test]
+    fn safe_drr_multi_threaded() {
+        use std::sync::Arc as StdArc;
+        use std::thread;
+
+        let mut rec = unsafe { std::mem::zeroed::<DrrEnd>() };
+        rec.drr_toguid = 42;
+        let safe = StdArc::new(SafeDrrEnd::new(rec));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let s = StdArc::clone(&safe);
+            handles.push(thread::spawn(move || s.to_capi().drr_toguid));
+        }
+
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 42);
+        }
     }
 }
