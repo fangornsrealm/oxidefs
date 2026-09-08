@@ -16,7 +16,9 @@
 //! crosses the FFI boundary it is mapped to the closest `errno`
 //! (see the table in [`Error::to_errno`]).
 
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use core::fmt;
 
 // ---------------------------------------------------------------------------
 // Error
@@ -135,6 +137,7 @@ impl fmt::Display for Error {
     }
 }
 
+#[cfg(not(feature = "no_std"))]
 impl std::error::Error for Error {}
 
 // ---------------------------------------------------------------------------
@@ -224,6 +227,7 @@ impl Error {
 // From / Into impls
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "no_std"))]
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         if let Some(errno) = e.raw_os_error() {
@@ -235,6 +239,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
+#[cfg(not(feature = "no_std"))]
 impl From<Error> for std::io::Error {
     fn from(e: Error) -> Self {
         std::io::Error::from_raw_os_error(e.to_errno())
@@ -283,6 +288,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "no_std"))]
     fn test_io_error_from_errno() {
         let io_err = std::io::Error::from_raw_os_error(ENOENT);
         let err: Error = io_err.into();
@@ -290,6 +296,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "no_std"))]
     fn test_io_error_roundtrip() {
         let original = Error::NoSpaceLeft;
         let io_err: std::io::Error = original.clone().into();

@@ -21,7 +21,10 @@
 //! Deserialize}` so they can be inspected in logs, tests, and diagnostic
 //! output.
 
-use std::fmt;
+use core::fmt;
+
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 

@@ -30,7 +30,10 @@
 //! All public types implement `Debug`, `Clone`, and `serde::{Serialize,
 //! Deserialize}` for use in logs, tests, and diagnostic output.
 
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use serde::{Deserialize, Serialize};
 

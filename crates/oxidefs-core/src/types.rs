@@ -14,7 +14,7 @@
 //! representation.  Use the inherent `from_u64` / `to_u64` methods, or
 //! the blanket `From<u64>` / `Into<u64>` impls, to convert.
 
-use std::fmt;
+use core::fmt;
 
 use serde::{Deserialize, Serialize};
 

@@ -45,10 +45,13 @@
 //! | `zfs_prop_t` | [`ZfsProp`] | `ofs get/set` |
 //! | `nvlist_t` (opaque) | [`Nvlist`] | config/property containers |
 
-use std::ffi::{c_char, c_void};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ffi::{c_char, c_void};
+use core::fmt;
 #[cfg(test)]
-use std::mem;
-use std::ptr;
+use core::mem;
+use core::ptr;
 
 use crate::dataset::{Dataset, DatasetState, DatasetStats, DatasetType};
 use crate::pool::{Pool, PoolConfig, PoolState, PoolStats};
@@ -117,8 +120,8 @@ impl Default for Nvlist {
     }
 }
 
-impl std::fmt::Display for Nvlist {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Nvlist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "nvlist({:#x})", self.ptr as usize)
     }
 }

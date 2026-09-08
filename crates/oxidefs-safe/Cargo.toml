@@ -10,11 +10,19 @@ repository.workspace = true
 name = "oxidefs_safe"
 path = "src/lib.rs"
 
+[features]
+# `no_std` port (Phase 4.5): when enabled the crate builds without linking
+# `std`. `std::sync::{Arc, Mutex}` are replaced with `spin::Mutex` + a
+# raw-pointer refcount (`spin` crate) so the safe wrappers can be linked
+# inside the kernel module where userspace `std` is unavailable.
+no_std = ["oxidefs-core/no_std", "dep:spin"]
+
 [dependencies]
 oxidefs-core = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+spin = { version = "0.10", optional = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }

@@ -40,6 +40,33 @@
 //!                  ─────────────────────►  oxidefs-ioctl
 //! ```
 
+// ─────────────────────────────────────────────────────────────────────
+// no_std support (Phase 4.4)
+// ─────────────────────────────────────────────────────────────────────
+//
+// When the `no_std` feature is enabled the crate builds without linking
+// `std`: the Phase-4 kernel module links this crate inside the kernel,
+// where the userspace `std` is unavailable.
+//
+// * `alloc` (part of every Rust sysroot) supplies the heap primitives
+//   the data model needs: `String` and `Vec`.
+// * `serde` is `no_std`-compatible and stays active in both modes.
+// * The `std`-only glue in `crate::error` (`std::error::Error`, the
+//   `std::io::Error` conversions) is gated behind
+//   `#[cfg(not(feature = "no_std"))]`.
+
+#![cfg_attr(feature = "no_std", no_std)]
+
+extern crate alloc;
+
+// Re-export the heap-allocation types so that `no_std` modules can resolve
+// `String` and `Vec` through `crate::String` / `crate::Vec` without
+// requiring `std` to be in scope.
+#[cfg(feature = "no_std")]
+pub use alloc::string::String;
+#[cfg(feature = "no_std")]
+pub use alloc::vec::Vec;
+
 // Re-export the most commonly used items at the crate root so downstream
 // callers can write `oxidefs_core::PoolId` rather than
 // `oxidefs_core::types::PoolId`.
