@@ -189,11 +189,19 @@ pub struct SafePool {
 
     /// Child vdevs. In the C source these are `vdev_t *vdevs[]`;
     /// here each is a shared, thread-safe cell.
-    vdevs: Vec<Arc<SafeVdev>>,
+    ///
+    /// Guarded by a `Mutex` for interior mutability, so that code holding
+    /// an `Arc<SafePool>` can still mutate the vdev topology (e.g.
+    /// `zpool add` / `zpool remove` in the FUSE control plane).
+    vdevs: Mutex<Vec<Arc<SafeVdev>>>,
 
     /// Child datasets. In the C source these are `dsl_dataset_t *`;
     /// here each is a shared, thread-safe cell.
-    datasets: Vec<Arc<SafeDataset>>,
+    ///
+    /// Guarded by a `Mutex` for interior mutability, so that code holding
+    /// an `Arc<SafePool>` can still add/remove datasets (e.g.
+    /// `zfs create` / `zfs destroy` in the FUSE control plane).
+    datasets: Mutex<Vec<Arc<SafeDataset>>>,
 }
 
 impl SafePool {
@@ -202,8 +210,8 @@ impl SafePool {
     pub fn new(pool: Pool) -> Self {
         Self {
             inner: Mutex::new(pool),
-            vdevs: Vec::new(),
-            datasets: Vec::new(),
+            vdevs: Mutex::new(Vec::new()),
+            datasets: Mutex::new(Vec::new()),
         }
     }
 
@@ -220,24 +228,89 @@ impl SafePool {
 
     /// Add a child vdev.
     pub fn add_vdev(&mut self, vdev: SafeVdev) {
-        self.vdevs.push(Arc::new(vdev));
+        let mut vdevs = self.vdevs.lock().expect("SafePool: vdevs mutex poisoned");
+        vdevs.push(Arc::new(vdev));
     }
 
     /// Add a child dataset.
     pub fn add_dataset(&mut self, ds: SafeDataset) {
-        self.datasets.push(Arc::new(ds));
+        let mut datasets = self
+            .datasets
+            .lock()
+            .expect("SafePool: datasets mutex poisoned");
+        datasets.push(Arc::new(ds));
+    }
+
+    /// Replace the child vdevs list.
+    ///
+    /// This is a `&self` operation (interior mutability) so that code
+    /// holding an `Arc<SafePool>` can still update the vdev topology
+    /// (e.g. `zpool add` / `zpool remove` in the FUSE control plane).
+    pub fn replace_vdevs(&self, vdevs: Vec<Arc<SafeVdev>>) {
+        let mut list = self.vdevs.lock().expect("SafePool: vdevs mutex poisoned");
+        *list = vdevs;
+    }
+
+    /// Replace the child datasets list.
+    ///
+    /// This is a `&self` operation (interior mutability) so that code
+    /// holding an `Arc<SafePool>` can still add/remove datasets
+    /// (e.g. `zfs create` / `zfs destroy` in the FUSE control plane).
+    pub fn replace_datasets(&self, datasets: Vec<Arc<SafeDataset>>) {
+        let mut list = self
+            .datasets
+            .lock()
+            .expect("SafePool: datasets mutex poisoned");
+        *list = datasets;
+    }
+
+    /// Add a vdev to the vdevs list (interior mutability, `&self`).
+    pub fn push_vdev(&self, vdev: Arc<SafeVdev>) {
+        let mut vdevs = self.vdevs.lock().expect("SafePool: vdevs mutex poisoned");
+        vdevs.push(vdev);
+    }
+
+    /// Add a dataset to the datasets list (interior mutability, `&self`).
+    pub fn push_dataset(&self, ds: Arc<SafeDataset>) {
+        let mut datasets = self
+            .datasets
+            .lock()
+            .expect("SafePool: datasets mutex poisoned");
+        datasets.push(ds);
+    }
+
+    /// Remove the first dataset whose name matches `name`.
+    ///
+    /// Returns the removed dataset, or `None` if not found.
+    pub fn remove_dataset_by_name(&self, name: &str) -> Option<Arc<SafeDataset>> {
+        let mut datasets = self
+            .datasets
+            .lock()
+            .expect("SafePool: datasets mutex poisoned");
+        let idx = datasets.iter().position(|d| d.name() == name)?;
+        Some(datasets.remove(idx))
     }
 
     /// Get the vdevs.
+    ///
+    /// Returns a `MutexGuard` view; while held, the underlying vdev list
+    /// cannot be mutated from elsewhere. Indexing, `iter()`, `len()`, and
+    /// `is_empty()` all work via `Deref`.
     #[must_use]
-    pub fn vdevs(&self) -> &[Arc<SafeVdev>] {
-        &self.vdevs
+    pub fn vdevs(&self) -> MutexGuard<'_, Vec<Arc<SafeVdev>>> {
+        self.vdevs.lock().expect("SafePool: vdevs mutex poisoned")
     }
 
     /// Get the datasets.
+    ///
+    /// Returns a `MutexGuard` view; while held, the underlying dataset list
+    /// cannot be mutated from elsewhere. Indexing, `iter()`, `len()`, and
+    /// `is_empty()` all work via `Deref`.
     #[must_use]
-    pub fn datasets(&self) -> &[Arc<SafeDataset>] {
-        &self.datasets
+    pub fn datasets(&self) -> MutexGuard<'_, Vec<Arc<SafeDataset>>> {
+        self.datasets
+            .lock()
+            .expect("SafePool: datasets mutex poisoned")
     }
 
     /// The pool name.
@@ -311,7 +384,11 @@ pub struct SafeVdev {
 
     /// Child vdevs (the individual disks in a mirror/raidz group).
     /// `None` for a leaf (single) vdev.
-    children: Vec<Arc<SafeVdev>>,
+    ///
+    /// Guarded by a `Mutex` for interior mutability, so that code holding
+    /// an `Arc<SafeVdev>` can still mutate the child list (e.g.
+    /// `zpool attach` in the FUSE control plane).
+    children: Mutex<Vec<Arc<SafeVdev>>>,
 }
 
 impl SafeVdev {
@@ -320,7 +397,7 @@ impl SafeVdev {
     pub fn new(vdev: Vdev) -> Self {
         Self {
             inner: Mutex::new(vdev),
-            children: Vec::new(),
+            children: Mutex::new(Vec::new()),
         }
     }
 
@@ -350,13 +427,47 @@ impl SafeVdev {
 
     /// Add a child vdev.
     pub fn add_child(&mut self, child: SafeVdev) {
-        self.children.push(Arc::new(child));
+        let mut children = self
+            .children
+            .lock()
+            .expect("SafeVdev: children mutex poisoned");
+        children.push(Arc::new(child));
+    }
+
+    /// Add a child vdev (interior mutability, `&self`).
+    ///
+    /// This allows code holding an `Arc<SafeVdev>` to grow the vdev's
+    /// child list (e.g. `zpool attach` in the FUSE control plane).
+    pub fn push_child(&self, child: Arc<SafeVdev>) {
+        let mut children = self
+            .children
+            .lock()
+            .expect("SafeVdev: children mutex poisoned");
+        children.push(child);
+    }
+
+    /// Remove the first child whose path matches `path`.
+    ///
+    /// Returns the removed child, or `None` if no child has that path.
+    pub fn remove_child_by_path(&self, path: &str) -> Option<Arc<SafeVdev>> {
+        let mut children = self
+            .children
+            .lock()
+            .expect("SafeVdev: children mutex poisoned");
+        let idx = children.iter().position(|c| c.path() == path)?;
+        Some(children.remove(idx))
     }
 
     /// Get the children.
+    ///
+    /// Returns a `MutexGuard` view; while held, the underlying child list
+    /// cannot be mutated from elsewhere. Indexing, `iter()`, `len()`, and
+    /// `is_empty()` all work via `Deref`.
     #[must_use]
-    pub fn children(&self) -> &[Arc<SafeVdev>] {
-        &self.children
+    pub fn children(&self) -> MutexGuard<'_, Vec<Arc<SafeVdev>>> {
+        self.children
+            .lock()
+            .expect("SafeVdev: children mutex poisoned")
     }
 
     /// Attempt a state transition.
@@ -393,7 +504,13 @@ impl SafeVdev {
             zv_io_error_count: v.stats.io_error_count,
             zv_checksum_error_count: v.stats.checksum_error_count,
             zv_correctable_error_count: v.stats.correctable_error_count,
-            zv_num_children: self.children.len() as u32,
+            zv_num_children: {
+                let children = self
+                    .children
+                    .lock()
+                    .expect("SafeVdev: children mutex poisoned");
+                children.len() as u32
+            },
             zv_pad2: 0,
             zv_last_io_time: v.stats.last_io_timestamp_ns,
         }
@@ -826,7 +943,7 @@ mod tests {
         let pool = StdArc::new(SafePool::new(sample_pool()));
 
         let mut handles = Vec::new();
-        for i in 0..4 {
+        for _i in 0..4 {
             let p = StdArc::clone(&pool);
             handles.push(thread::spawn(move || {
                 p.transition_to(PoolState::Active).ok();

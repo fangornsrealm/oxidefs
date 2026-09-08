@@ -1529,7 +1529,6 @@ mod layout_tests {
 mod conversion_tests {
     use super::*;
     use crate::pool::{Pool, VdevChildConfig, VdevConfig, VdevKind};
-    use crate::types::VdevId as _;
 
     fn sample_pool() -> Pool {
         let vdev = VdevConfig {

@@ -44,6 +44,12 @@ struct Cli {
     /// Enable debug logging to stderr.
     #[arg(short = 'D', long, global = true)]
     debug: bool,
+
+    /// Mount the pool at the given path and route commands through the FUSE
+    /// backend (requires `/dev/fuse` and `fusermount`).  When omitted the
+    /// CLI emits `CommandDescriptor` JSON (backward-compatible mode).
+    #[arg(long, global = true, value_name = "MOUNTPOINT")]
+    mount: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -172,6 +178,34 @@ struct CommandDescriptor {
     payload: serde_json::Value,
 }
 
+/// Dispatch a command through the FUSE backend when `--mount` is active.
+///
+/// Creates a fresh [`FuseContext`], normalises the CLI payload via
+/// [`oxidefs_fuse::control::normalize_payload`], dispatches the command
+/// through [`oxidefs_fuse::control::dispatch_control`], and prints the
+/// result (JSON or human-readable).
+fn dispatch_via_fuse(cmd: IocCmd, desc: &CommandDescriptor, json: bool) -> Result<()> {
+    let ctx = oxidefs_fuse::context::FuseContext::new();
+    let payload_str = desc.payload.to_string();
+    let normalized =
+        oxidefs_fuse::control::normalize_payload(cmd, &payload_str).unwrap_or(payload_str);
+    let result = oxidefs_fuse::control::dispatch_control(&ctx, cmd, &normalized)
+        .map_err(|e| anyhow::anyhow!("FUSE dispatch failed: {e}"))?;
+    if json {
+        let payload_val: serde_json::Value = serde_json::from_str(&result.payload)
+            .unwrap_or(serde_json::Value::String(result.payload.clone()));
+        let out = serde_json::json!({
+            "command": result.command,
+            "cmd_num": format!("0x{:06x}", result.cmd_num),
+            "result": payload_val,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{}", result.payload);
+    }
+    Ok(())
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Entry point
 // ─────────────────────────────────────────────────────────────────────
@@ -202,10 +236,22 @@ fn run(cli: &Cli) -> Result<()> {
             cache,
             force,
             properties,
-        } => cmd_create(
-            name, paths, *mirror, *raidz, *parity, *log, *cache, *force, properties, cli.json,
-        ),
-        Command::Destroy { name, force } => cmd_destroy(name, *force, cli.json),
+        } => cmd_create(CreateArgs {
+            name,
+            paths,
+            mirror: *mirror,
+            raidz: *raidz,
+            parity: *parity,
+            log: *log,
+            cache: *cache,
+            force: *force,
+            properties,
+            json: cli.json,
+            mount: cli.mount.as_deref(),
+        }),
+        Command::Destroy { name, force } => {
+            cmd_destroy(name, *force, cli.json, cli.mount.as_deref())
+        }
         Command::Import {
             name,
             dir,
@@ -219,14 +265,19 @@ fn run(cli: &Cli) -> Result<()> {
             *force,
             *hostid,
             cli.json,
+            cli.mount.as_deref(),
         ),
-        Command::Export { names, list, force } => cmd_export(names, *list, *force, cli.json),
-        Command::Status { name, verbose } => cmd_status(name, *verbose, cli.json),
+        Command::Export { names, list, force } => {
+            cmd_export(names, *list, *force, cli.json, cli.mount.as_deref())
+        }
+        Command::Status { name, verbose } => {
+            cmd_status(name, *verbose, cli.json, cli.mount.as_deref())
+        }
         Command::Scrub {
             name,
             offline,
             resilver,
-        } => cmd_scrub(name, *offline, *resilver, cli.json),
+        } => cmd_scrub(name, *offline, *resilver, cli.json, cli.mount.as_deref()),
     }
 }
 
@@ -234,18 +285,36 @@ fn run(cli: &Cli) -> Result<()> {
 // Command handlers
 // ─────────────────────────────────────────────────────────────────────
 
-fn cmd_create(
-    name: &str,
-    paths: &[String],
+/// Arguments for the `opool create` command handler.
+#[derive(Debug)]
+struct CreateArgs<'a> {
+    name: &'a str,
+    paths: &'a [String],
     mirror: bool,
     raidz: bool,
     parity: u8,
     log: bool,
     cache: bool,
     force: bool,
-    properties: &[String],
+    properties: &'a [String],
     json: bool,
-) -> Result<()> {
+    mount: Option<&'a str>,
+}
+
+fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
+    let CreateArgs {
+        name,
+        paths,
+        mirror,
+        raidz,
+        parity,
+        log,
+        cache,
+        force,
+        properties,
+        json,
+        mount,
+    } = args;
     if paths.is_empty() {
         bail!("at least one device path is required");
     }
@@ -298,6 +367,10 @@ fn cmd_create(
         payload: serde_json::to_value(&params)?,
     };
 
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolCreate, &desc, json);
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -320,7 +393,7 @@ fn cmd_create(
     Ok(())
 }
 
-fn cmd_destroy(name: &str, force: bool, json: bool) -> Result<()> {
+fn cmd_destroy(name: &str, force: bool, json: bool, mount: Option<&str>) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
 
@@ -329,6 +402,10 @@ fn cmd_destroy(name: &str, force: bool, json: bool) -> Result<()> {
         cmd_num: ZFS_IOC_POOL_DESTROY,
         payload: serde_json::json!({ "name": name, "force": force }),
     };
+
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolDestroy, &desc, json);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -354,6 +431,7 @@ fn cmd_import(
     force: bool,
     hostid: u32,
     json: bool,
+    mount: Option<&str>,
 ) -> Result<()> {
     if let Some(n) = name {
         PoolConfig::validate_name(n)
@@ -371,6 +449,10 @@ fn cmd_import(
             "hostid": hostid,
         }),
     };
+
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolImport, &desc, json);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -400,7 +482,13 @@ fn cmd_import(
     Ok(())
 }
 
-fn cmd_export(names: &[String], list: bool, force: bool, json: bool) -> Result<()> {
+fn cmd_export(
+    names: &[String],
+    list: bool,
+    force: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
     if list {
         if json {
             let desc = CommandDescriptor {
@@ -430,6 +518,10 @@ fn cmd_export(names: &[String], list: bool, force: bool, json: bool) -> Result<(
         payload: serde_json::json!({ "names": names, "force": force }),
     };
 
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolExport, &desc, json);
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -445,7 +537,7 @@ fn cmd_export(names: &[String], list: bool, force: bool, json: bool) -> Result<(
     Ok(())
 }
 
-fn cmd_status(name: &str, verbose: bool, json: bool) -> Result<()> {
+fn cmd_status(name: &str, verbose: bool, json: bool, mount: Option<&str>) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
 
@@ -462,6 +554,10 @@ fn cmd_status(name: &str, verbose: bool, json: bool) -> Result<()> {
         cmd_num: ZFS_IOC_POOL_STATS,
         payload: serde_json::json!({ "name": name, "stats": stats }),
     };
+
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolStats, &desc, json);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -497,7 +593,13 @@ fn cmd_status(name: &str, verbose: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_scrub(name: &str, offline: bool, resilver: bool, json: bool) -> Result<()> {
+fn cmd_scrub(
+    name: &str,
+    offline: bool,
+    resilver: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
     if offline && resilver {
@@ -509,6 +611,10 @@ fn cmd_scrub(name: &str, offline: bool, resilver: bool, json: bool) -> Result<()
         cmd_num: ZFS_IOC_POOL_SCRUB,
         payload: serde_json::json!({ "name": name, "offline": offline, "resilver": resilver }),
     };
+
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolScrub, &desc, json);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);

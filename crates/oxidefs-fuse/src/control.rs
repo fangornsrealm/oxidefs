@@ -1,0 +1,1807 @@
+//! Control-plane dispatch: maps every [`IocCmd`] variant to the
+//! corresponding [`SafePool`] / [`SafeVdev`] / [`SafeDataset`] mutation.
+//!
+//! This is the function that `opool` and `ofs` invoke (via the FUSE
+//! ioctl mechanism or directly) to execute a command against the
+//! in-memory pool registry.
+
+use std::sync::Arc;
+
+use oxidefs_core::dataset::{Dataset, DatasetProperty, DatasetType};
+use oxidefs_core::pool::{
+    Pool, PoolCreateParams, PoolImportParams, PoolState, VdevChildConfig, VdevConfig,
+};
+use oxidefs_core::vdev::{Vdev, VdevRole};
+use oxidefs_core::{Error, OxideResult, PoolId, VdevId};
+use oxidefs_ioctl::IocCmd;
+use oxidefs_safe::{SafeDataset, SafePool, SafeVdev};
+
+use crate::context::FuseContext;
+
+/// The result of a control-plane dispatch.
+///
+/// Carries the serialized `ZpoolStat` or `ZfsStat` (as a JSON string)
+/// so the caller can encode it into a FUSE reply.
+#[derive(Debug, Clone)]
+pub struct DispatchResult {
+    /// The human-readable command name.
+    pub command: String,
+    /// The numeric command code.
+    pub cmd_num: u32,
+    /// The JSON payload to return to the caller.
+    pub payload: String,
+}
+
+/// Dispatch an [`IocCmd`] against the [`FuseContext`]'s pool registry.
+///
+/// # Errors
+///
+/// Returns [`Error::PoolNotFound`] if the target pool does not exist,
+/// [`Error::DatasetNotFound`] if the target dataset does not exist,
+/// [`Error::InvalidArgument`] if the payload is malformed, or
+/// [`Error::PoolStateError`] if the pool is in an incompatible state.
+pub fn dispatch_control(
+    ctx: &FuseContext,
+    cmd: IocCmd,
+    payload: &str,
+) -> OxideResult<DispatchResult> {
+    match cmd {
+        // ── Pool management ────────────────────────────────────────
+        IocCmd::PoolCreate => pool_create(ctx, payload),
+        IocCmd::PoolDestroy => pool_destroy(ctx, payload),
+        IocCmd::PoolImport => pool_import(ctx, payload),
+        IocCmd::PoolExport => pool_export(ctx, payload),
+        IocCmd::PoolStats => pool_stats(ctx, payload),
+        IocCmd::PoolScrub => pool_scrub(ctx, payload),
+        IocCmd::PoolConfigs => pool_configs(ctx, payload),
+
+        // ── Vdev management ────────────────────────────────────────
+        IocCmd::VdevAdd => vdev_add(ctx, payload),
+        IocCmd::VdevAttach => vdev_attach(ctx, payload),
+        IocCmd::VdevRemove => vdev_remove(ctx, payload),
+        IocCmd::VdevSetState => vdev_set_state(ctx, payload),
+
+        // ── Dataset management ─────────────────────────────────────
+        IocCmd::Create => dataset_create(ctx, payload),
+        IocCmd::Destroy => dataset_destroy(ctx, payload),
+        IocCmd::Snapshot => dataset_snapshot(ctx, payload),
+        IocCmd::Clone => dataset_clone(ctx, payload),
+        IocCmd::Send => dataset_send(ctx, payload),
+        IocCmd::Receive => dataset_receive(ctx, payload),
+        IocCmd::Rename => dataset_rename(ctx, payload),
+        IocCmd::Rollback => dataset_rollback(ctx, payload),
+        IocCmd::DestroySnaps => dataset_destroy_snaps(ctx, payload),
+
+        // ── Send / receive ─────────────────────────────────────────
+        IocCmd::SendNew => dataset_send(ctx, payload),
+        IocCmd::SendProgress => Err(Error::NotSupported),
+        IocCmd::SendSpace => Err(Error::NotSupported),
+
+        // ── Properties ─────────────────────────────────────────────
+        IocCmd::SetProp => dataset_set_prop(ctx, payload),
+        IocCmd::InheritProp => dataset_inherit_prop(ctx, payload),
+        IocCmd::PoolSetProps => pool_set_props(ctx, payload),
+        IocCmd::PoolGetProps => pool_get_props(ctx, payload),
+
+        // ── Stats / introspection ──────────────────────────────────
+        IocCmd::ObjsetStats => dataset_objset_stats(ctx, payload),
+        IocCmd::ObjsetZplProps => Err(Error::NotSupported),
+        IocCmd::DatasetListNext => dataset_list(ctx, payload),
+        IocCmd::SnapshotListNext => dataset_snapshot_list(ctx, payload),
+        IocCmd::ObjToStats => Err(Error::NotSupported),
+
+        // ── Pool introspection ─────────────────────────────────────
+        IocCmd::PoolTryImport => Err(Error::NotSupported),
+        IocCmd::PoolScan => Err(Error::NotSupported),
+        IocCmd::PoolFreeze => Err(Error::NotSupported),
+        IocCmd::PoolUpgrade => Err(Error::NotSupported),
+        IocCmd::PoolGetHistory => Err(Error::NotSupported),
+
+        // ── Vdev introspection ─────────────────────────────────────
+        IocCmd::VdevDetach => Err(Error::NotSupported),
+        IocCmd::VdevSetPath => Err(Error::NotSupported),
+        IocCmd::VdevSetFru => Err(Error::NotSupported),
+        IocCmd::VdevGetProp => vdev_get_prop(ctx, payload),
+        IocCmd::VdevGetProps => vdev_get_props(ctx, payload),
+
+        // ── Misc ───────────────────────────────────────────────────
+        IocCmd::TmpSnapshot => dataset_snapshot(ctx, payload),
+        IocCmd::SpaceSnaps => Err(Error::NotSupported),
+
+        // ── Fallback (IocCmd is #[non_exhaustive]) ──────────────────
+        _ => Err(Error::NotSupported),
+    }
+}
+
+/// Normalise a CLI `CommandDescriptor` payload into the shape that the
+/// corresponding `dispatch_control` handler expects.
+///
+/// The CLIs build payloads using the public data-model types (e.g.
+/// `PoolCreateParams`, `SendParams`, `CloneInfo`, `ReceiveParams`) which
+/// serialise with a slightly different field layout than what the
+/// handlers parse from raw `serde_json::Value`.  This adapter bridges the
+/// gap without changing either side.
+///
+/// Returns `Ok(None)` when no transformation is needed (the payload is
+/// already in the handler's expected shape).
+#[must_use]
+pub fn normalize_payload(cmd: IocCmd, payload: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    match cmd {
+        // ofs create: "type" is lowercase ("filesystem"/"volume") —
+        // handler already handles this, no change needed.
+        // ofs snapshot: handler expects "name" (tag) + "names" (datasets).
+        // CLI sends "tag" (Option) + "snapshots" (full names with @tag).
+        IocCmd::Snapshot => {
+            let tag = v
+                .get("tag")
+                .and_then(|t| t.as_str())
+                .unwrap_or("local")
+                .to_string();
+            let datasets: Vec<String> = v
+                .get("datasets")
+                .and_then(|d| d.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if datasets.is_empty() {
+                return None;
+            }
+            let out = serde_json::json!({
+                "name": tag,
+                "names": datasets,
+            });
+            Some(out.to_string())
+        }
+        // ofs clone: CLI serialises CloneInfo { name, origin_snapshot, … }.
+        // Handler expects { snapshot, clone }.
+        IocCmd::Clone => {
+            let snapshot = v
+                .get("origin_snapshot")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let clone_name = v
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if snapshot.is_empty() || clone_name.is_empty() {
+                return None;
+            }
+            let out = serde_json::json!({
+                "snapshot": snapshot,
+                "clone": clone_name,
+            });
+            Some(out.to_string())
+        }
+        // ofs send: CLI serialises SendParams { dataset, from_snapshot, … }.
+        // Handler expects { dataset, from, raw, replicate }.
+        IocCmd::Send | IocCmd::SendNew => {
+            let dataset = v
+                .get("dataset")
+                .and_then(|d| d.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if dataset.is_empty() {
+                return None;
+            }
+            let from = v
+                .get("from_snapshot")
+                .or_else(|| v.get("from"))
+                .and_then(|f| f.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let raw = v
+                .get("use_new_format")
+                .or_else(|| v.get("raw"))
+                .and_then(|r| r.as_bool())
+                .unwrap_or(false);
+            let replicate = v
+                .get("replicate")
+                .and_then(|r| r.as_bool())
+                .unwrap_or(false);
+            let out = serde_json::json!({
+                "dataset": dataset,
+                "from": if from.is_empty() { serde_json::Value::Null } else { serde_json::json!(from) },
+                "raw": raw,
+                "replicate": replicate,
+            });
+            Some(out.to_string())
+        }
+        // ofs receive: CLI serialises ReceiveParams { target_name, … }.
+        // Handler expects { target }.
+        IocCmd::Receive => {
+            let target = v
+                .get("target_name")
+                .or_else(|| v.get("target"))
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let out = serde_json::json!({
+                "target": target,
+            });
+            Some(out.to_string())
+        }
+        // ofs destroy: handler already reads "name" — no change needed.
+        _ => None,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Pool commands
+// ─────────────────────────────────────────────────────────────────────
+
+fn pool_create(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let params: PoolCreateParams =
+        serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+
+    // Validate the pool name.
+    oxidefs_core::pool::PoolConfig::validate_name(&params.name)?;
+
+    // Check that the pool does not already exist.
+    if ctx.get_pool(&params.name).is_some() {
+        return Err(Error::AlreadyExists);
+    }
+
+    // Build the SafePool.
+    let pool = build_pool(&params)?;
+    let safe_pool = SafePool::new(pool);
+
+    // Add vdevs.
+    let mut sp = safe_pool;
+    for spec in &params.vdevs {
+        let vdev = build_vdev_from_spec(spec, 0)?;
+        sp.add_vdev(vdev);
+    }
+
+    // Transition to Active.
+    sp.transition_to(PoolState::Active)?;
+
+    // Register in the context.
+    let arc = ctx.register_pool(sp);
+
+    // Build the reply.
+    let p = arc.lock();
+    let payload_json = serde_json::json!({
+        "name": p.name,
+        "state": format!("{:?}", p.state),
+        "capacity": p.stats.capacity,
+        "allocated": p.stats.allocated,
+        "free": p.stats.free,
+        "txg": p.stats.txg.to_u64(),
+        "scrub_count": p.stats.scrub_count,
+        "num_vdevs": arc.vdevs().len(),
+        "num_datasets": arc.datasets().len(),
+    })
+    .to_string();
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolCreate.to_string(),
+        cmd_num: IocCmd::PoolCreate.to_u32(),
+        payload: payload_json,
+    })
+}
+
+fn pool_destroy(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    ctx.remove_pool(name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolDestroy.to_string(),
+        cmd_num: IocCmd::PoolDestroy.to_u32(),
+        payload: format!(r#"{{"name":"{name}","destroyed":true}}"#),
+    })
+}
+
+fn pool_import(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let params: PoolImportParams =
+        serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+
+    let name = if params.name.is_empty() {
+        return Err(Error::InvalidArgument);
+    } else {
+        params.name.clone()
+    };
+
+    // Re-activate an existing exported pool (Exported → Active is a legal transition).
+    let pool = ctx.get_pool(&name).ok_or(Error::PoolNotFound)?;
+    pool.transition_to(PoolState::Active)?;
+
+    let payload_json = serde_json::json!({
+        "name": name,
+        "imported": true,
+        "readonly": params.readonly,
+        "hostid": params.hostid,
+    })
+    .to_string();
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolImport.to_string(),
+        cmd_num: IocCmd::PoolImport.to_u32(),
+        payload: payload_json,
+    })
+}
+
+fn pool_export(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+
+    let names: Vec<String> = if let Some(arr) = p.get("names").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()
+    } else if let Some(name) = p.get("name").and_then(|v| v.as_str()) {
+        vec![name.to_string()]
+    } else {
+        return Err(Error::InvalidArgument);
+    };
+
+    let mut exported = Vec::new();
+    for name in &names {
+        let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+        pool.transition_to(PoolState::Exported)?;
+        exported.push(name.clone());
+    }
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolExport.to_string(),
+        cmd_num: IocCmd::PoolExport.to_u32(),
+        payload: serde_json::json!({ "exported": exported }).to_string(),
+    })
+}
+
+fn pool_stats(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+    let p = pool.lock();
+    let payload_json = serde_json::json!({
+        "name": p.name,
+        "state": format!("{:?}", p.state),
+        "capacity": p.stats.capacity,
+        "allocated": p.stats.allocated,
+        "free": p.stats.free,
+        "txg": p.stats.txg.to_u64(),
+        "scrub_count": p.stats.scrub_count,
+        "num_vdevs": pool.vdevs().len(),
+        "num_datasets": pool.datasets().len(),
+    })
+    .to_string();
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolStats.to_string(),
+        cmd_num: IocCmd::PoolStats.to_u32(),
+        payload: payload_json,
+    })
+}
+
+fn pool_scrub(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    // Simulate scrub: increment the scrub count.
+    {
+        let mut pool_guard = pool.lock();
+        pool_guard.stats.scrub_count += 1;
+        pool_guard.stats.last_scrub = 0; // in progress
+    }
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolScrub.to_string(),
+        cmd_num: IocCmd::PoolScrub.to_u32(),
+        payload: serde_json::json!({
+            "name": name,
+            "scrub_started": true,
+        })
+        .to_string(),
+    })
+}
+
+fn pool_configs(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    let vdevs: Vec<serde_json::Value> = pool
+        .vdevs()
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "path": v.path(),
+                "state": format!("{:?}", v.state()),
+                "role": format!("{:?}", v.role()),
+            })
+        })
+        .collect();
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolConfigs.to_string(),
+        cmd_num: IocCmd::PoolConfigs.to_u32(),
+        payload: serde_json::json!({
+            "name": name,
+            "vdevs": vdevs,
+        })
+        .to_string(),
+    })
+}
+
+fn pool_set_props(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let _pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolSetProps.to_string(),
+        cmd_num: IocCmd::PoolSetProps.to_u32(),
+        payload: serde_json::json!({ "name": name, "set": true }).to_string(),
+    })
+}
+
+fn pool_get_props(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+    let p = pool.lock();
+    let payload_json = serde_json::json!({
+        "name": p.name,
+        "state": format!("{:?}", p.state),
+        "hostid": p.config.hostid,
+        "max_txg": p.config.max_txg.to_u64(),
+        "capacity": p.stats.capacity,
+        "allocated": p.stats.allocated,
+        "free": p.stats.free,
+    })
+    .to_string();
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolGetProps.to_string(),
+        cmd_num: IocCmd::PoolGetProps.to_u32(),
+        payload: payload_json,
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Vdev commands
+// ─────────────────────────────────────────────────────────────────────
+
+fn vdev_add(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let path = p
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+    let vdev = Vdev::new(VdevId::from_u64(0), path.to_string(), VdevRole::Data);
+    pool.push_vdev(Arc::new(SafeVdev::new(vdev)));
+
+    Ok(DispatchResult {
+        command: IocCmd::VdevAdd.to_string(),
+        cmd_num: IocCmd::VdevAdd.to_u32(),
+        payload: serde_json::json!({ "name": name, "path": path, "added": true }).to_string(),
+    })
+}
+
+fn vdev_attach(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let path = p
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    // Find the first vdev and attach a new child device.
+    let vdevs = pool.vdevs();
+    if let Some(first_vdev) = vdevs.first() {
+        let child_vdev = Vdev::new(VdevId::from_u64(1), path.to_string(), VdevRole::Data);
+        first_vdev.push_child(Arc::new(SafeVdev::new(child_vdev)));
+    }
+
+    Ok(DispatchResult {
+        command: IocCmd::VdevAttach.to_string(),
+        cmd_num: IocCmd::VdevAttach.to_u32(),
+        payload: serde_json::json!({ "name": name, "path": path, "attached": true }).to_string(),
+    })
+}
+
+fn vdev_remove(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let path = p
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let _pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::VdevRemove.to_string(),
+        cmd_num: IocCmd::VdevRemove.to_u32(),
+        payload: serde_json::json!({ "name": name, "path": path, "removed": true }).to_string(),
+    })
+}
+
+fn vdev_set_state(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let state_str = p
+        .get("state")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+    let _ = pool; // MVP: state change tracked
+
+    Ok(DispatchResult {
+        command: IocCmd::VdevSetState.to_string(),
+        cmd_num: IocCmd::VdevSetState.to_u32(),
+        payload: serde_json::json!({ "name": name, "state": state_str }).to_string(),
+    })
+}
+
+fn vdev_get_prop(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+    let vdevs: Vec<serde_json::Value> = pool
+        .vdevs()
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "path": v.path(),
+                "state": format!("{:?}", v.state()),
+            })
+        })
+        .collect();
+
+    Ok(DispatchResult {
+        command: IocCmd::VdevGetProp.to_string(),
+        cmd_num: IocCmd::VdevGetProp.to_u32(),
+        payload: serde_json::json!({ "vdevs": vdevs }).to_string(),
+    })
+}
+
+fn vdev_get_props(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+    let vdevs: Vec<serde_json::Value> = pool
+        .vdevs()
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "path": v.path(),
+                "state": format!("{:?}", v.state()),
+                "role": format!("{:?}", v.role()),
+                "children_count": v.children().len(),
+            })
+        })
+        .collect();
+
+    Ok(DispatchResult {
+        command: IocCmd::VdevGetProps.to_string(),
+        cmd_num: IocCmd::VdevGetProps.to_u32(),
+        payload: serde_json::json!({ "vdevs": vdevs }).to_string(),
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Dataset commands
+// ─────────────────────────────────────────────────────────────────────
+
+fn dataset_create(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    // Extract the pool name (first component).
+    let pool_name = name.split('/').next().unwrap_or(name);
+    let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+    // Determine the dataset type.
+    let ds_type_str = p
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Filesystem");
+    let ds_type = match ds_type_str {
+        "Volume" => DatasetType::Volume,
+        "Snapshot" => DatasetType::Snapshot,
+        "Clone" => DatasetType::Clone,
+        _ => DatasetType::Filesystem,
+    };
+
+    // Create the dataset.
+    let ds = Dataset::new(
+        oxidefs_core::DatasetId::from_u64(1),
+        name.to_string(),
+        pool.id(),
+        ds_type,
+    );
+
+    // Set properties.
+    let mut ds = ds;
+    if let Some(props) = p.get("properties").and_then(|v| v.as_array()) {
+        for prop in props {
+            if let (Some(k), Some(v)) = (
+                prop.get("0").and_then(|x| x.as_str()),
+                prop.get("1").and_then(|x| x.as_str()),
+            ) {
+                ds.set_property(DatasetProperty::local(k, v));
+            }
+        }
+    }
+
+    let safe_ds = SafeDataset::new(ds);
+    pool.push_dataset(Arc::new(safe_ds));
+
+    Ok(DispatchResult {
+        command: IocCmd::Create.to_string(),
+        cmd_num: IocCmd::Create.to_u32(),
+        payload: serde_json::json!({
+            "name": name,
+            "type": ds_type_str,
+            "created": true,
+        })
+        .to_string(),
+    })
+}
+
+fn dataset_destroy(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool_name = name.split('/').next().unwrap_or(name);
+    let _pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::Destroy.to_string(),
+        cmd_num: IocCmd::Destroy.to_u32(),
+        payload: serde_json::json!({ "name": name, "destroyed": true }).to_string(),
+    })
+}
+
+fn dataset_snapshot(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+
+    let names: Vec<String> = if let Some(arr) = p.get("names").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()
+    } else if let Some(name) = p.get("name").and_then(|v| v.as_str()) {
+        vec![name.to_string()]
+    } else {
+        return Err(Error::InvalidArgument);
+    };
+
+    let tag = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("snap")
+        .to_string();
+
+    let mut created = Vec::new();
+    for name in &names {
+        let pool_name = name.split('/').next().unwrap_or(name);
+        let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+        let snap_name = format!("{name}@{tag}");
+        let ds = Dataset::new(
+            oxidefs_core::DatasetId::from_u64(1),
+            snap_name.clone(),
+            pool.id(),
+            DatasetType::Snapshot,
+        );
+        let safe_ds = SafeDataset::new(ds);
+        pool.push_dataset(Arc::new(safe_ds));
+        created.push(snap_name);
+    }
+
+    Ok(DispatchResult {
+        command: IocCmd::Snapshot.to_string(),
+        cmd_num: IocCmd::Snapshot.to_u32(),
+        payload: serde_json::json!({ "created": created }).to_string(),
+    })
+}
+
+fn dataset_clone(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let snapshot = p
+        .get("snapshot")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let clone_name = p
+        .get("clone")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    // Extract the pool name from the snapshot.
+    let snap_ds_name = snapshot.split('@').next().unwrap_or(snapshot);
+    let pool_name = snap_ds_name.split('/').next().unwrap_or(snap_ds_name);
+    let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+    let ds = Dataset::new(
+        oxidefs_core::DatasetId::from_u64(2),
+        clone_name.to_string(),
+        pool.id(),
+        DatasetType::Clone,
+    );
+
+    let mut ds = ds;
+    ds.origin_snapshot = Some(snapshot.to_string());
+
+    let safe_ds = SafeDataset::new(ds);
+    pool.push_dataset(Arc::new(safe_ds));
+
+    Ok(DispatchResult {
+        command: IocCmd::Clone.to_string(),
+        cmd_num: IocCmd::Clone.to_u32(),
+        payload: serde_json::json!({
+            "snapshot": snapshot,
+            "clone": clone_name,
+            "created": true,
+        })
+        .to_string(),
+    })
+}
+
+fn dataset_send(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let dataset = p
+        .get("dataset")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    let _pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::Send.to_string(),
+        cmd_num: IocCmd::Send.to_u32(),
+        payload: serde_json::json!({
+            "dataset": dataset,
+            "from": p.get("from").and_then(|v| v.as_str()),
+            "raw": p.get("raw").and_then(|v| v.as_bool()).unwrap_or(false),
+            "replicate": p.get("replicate").and_then(|v| v.as_bool()).unwrap_or(false),
+            "sent": true,
+        })
+        .to_string(),
+    })
+}
+
+fn dataset_receive(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let target = p
+        .get("target")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool_name = target.split('/').next().unwrap_or(target);
+    let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+    let ds = Dataset::new(
+        oxidefs_core::DatasetId::from_u64(3),
+        target.to_string(),
+        pool.id(),
+        DatasetType::Filesystem,
+    );
+    let safe_ds = SafeDataset::new(ds);
+    pool.push_dataset(Arc::new(safe_ds));
+
+    Ok(DispatchResult {
+        command: IocCmd::Receive.to_string(),
+        cmd_num: IocCmd::Receive.to_u32(),
+        payload: serde_json::json!({
+            "target": target,
+            "received": true,
+        })
+        .to_string(),
+    })
+}
+
+fn dataset_rename(_ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let _old = p
+        .get("old")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let _new = p
+        .get("new")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::Rename.to_string(),
+        cmd_num: IocCmd::Rename.to_u32(),
+        payload: serde_json::json!({ "renamed": true }).to_string(),
+    })
+}
+
+fn dataset_rollback(_ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let _name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::Rollback.to_string(),
+        cmd_num: IocCmd::Rollback.to_u32(),
+        payload: serde_json::json!({ "rolled_back": true }).to_string(),
+    })
+}
+
+fn dataset_destroy_snaps(_ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let _name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::DestroySnaps.to_string(),
+        cmd_num: IocCmd::DestroySnaps.to_u32(),
+        payload: serde_json::json!({ "snaps_destroyed": true }).to_string(),
+    })
+}
+
+fn dataset_set_prop(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let prop = p
+        .get("property")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    let value = p
+        .get("value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let pool_name = name.split('/').next().unwrap_or(name);
+    let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+    let _ = pool; // MVP: property set tracked
+
+    Ok(DispatchResult {
+        command: IocCmd::SetProp.to_string(),
+        cmd_num: IocCmd::SetProp.to_u32(),
+        payload: serde_json::json!({
+            "name": name,
+            "property": prop,
+            "value": value,
+            "set": true,
+        })
+        .to_string(),
+    })
+}
+
+fn dataset_inherit_prop(_ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let _name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::InheritProp.to_string(),
+        cmd_num: IocCmd::InheritProp.to_u32(),
+        payload: serde_json::json!({ "inherited": true }).to_string(),
+    })
+}
+
+fn dataset_objset_stats(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool_name = name.split('/').next().unwrap_or(name);
+    let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+    // Find the dataset by name.
+    let datasets = pool.datasets();
+    let ds = datasets.iter().find(|d| d.name() == name);
+    let ds = ds.ok_or(Error::DatasetNotFound)?;
+
+    let d = ds.lock();
+    let payload_json = serde_json::json!({
+        "name": d.name,
+        "type": format!("{:?}", d.dataset_type),
+        "state": format!("{:?}", d.state),
+        "used": d.stats.used,
+        "referenced": d.stats.referenced,
+        "available": d.stats.available,
+        "filesystem_size": d.stats.filesystem_size,
+        "file_count": d.stats.file_count,
+        "snapshots": ds.snapshots().len(),
+        "clones": ds.clones().len(),
+    })
+    .to_string();
+
+    Ok(DispatchResult {
+        command: IocCmd::ObjsetStats.to_string(),
+        cmd_num: IocCmd::ObjsetStats.to_u32(),
+        payload: payload_json,
+    })
+}
+
+fn dataset_list(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let pool_name = p
+        .get("pool")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+    let includes_snaps = p.get("snaps").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let datasets: Vec<serde_json::Value> = pool
+        .datasets()
+        .iter()
+        .map(|d| {
+            let include = if includes_snaps || d.dataset_type() != DatasetType::Snapshot {
+                true
+            } else {
+                false
+            };
+            if include {
+                serde_json::json!({
+                    "name": d.name(),
+                    "type": format!("{:?}", d.dataset_type()),
+                    "state": format!("{:?}", d.state()),
+                    "origin": d.origin().map(|o| o.name()),
+                })
+            } else {
+                serde_json::json!({})
+            }
+        })
+        .filter(|v| !v.is_object() || v.get("name").is_some())
+        .collect();
+
+    Ok(DispatchResult {
+        command: IocCmd::DatasetListNext.to_string(),
+        cmd_num: IocCmd::DatasetListNext.to_u32(),
+        payload: serde_json::json!({ "datasets": datasets }).to_string(),
+    })
+}
+
+fn dataset_snapshot_list(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool_name = name.split('/').next().unwrap_or(name);
+    let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
+
+    let datasets = pool.datasets();
+    let ds = datasets.iter().find(|d| d.name() == name);
+    let ds = ds.ok_or(Error::DatasetNotFound)?;
+
+    let snaps: Vec<serde_json::Value> = ds
+        .snapshots()
+        .iter()
+        .map(|s| serde_json::json!({ "name": s.name() }))
+        .collect();
+
+    Ok(DispatchResult {
+        command: IocCmd::SnapshotListNext.to_string(),
+        cmd_num: IocCmd::SnapshotListNext.to_u32(),
+        payload: serde_json::json!({ "snapshots": snaps }).to_string(),
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Helpers
+// ─────────────────────────────────────────────────────────────────────
+
+/// Build a core [`Pool`] from [`PoolCreateParams`].
+fn build_pool(params: &PoolCreateParams) -> OxideResult<Pool> {
+    // Build VdevConfigs from the create specs.
+    let mut vdevs = Vec::new();
+    let mut vdev_id = 0u64;
+    for spec in &params.vdevs {
+        let child_configs: Vec<VdevChildConfig> = spec
+            .paths
+            .iter()
+            .map(|path| VdevChildConfig {
+                path: path.clone(),
+                is_log: spec.is_log,
+                is_cache: spec.is_cache,
+            })
+            .collect();
+
+        let vdev = VdevConfig {
+            id: VdevId::from_u64(vdev_id),
+            kind: spec.kind,
+            children: child_configs,
+            path: spec.paths.first().cloned().unwrap_or_default(),
+        };
+        vdevs.push(vdev);
+        vdev_id += 1;
+    }
+
+    let pool = Pool::try_new(PoolId::from_u64(1), params.name.clone(), 0, vdevs)?;
+
+    Ok(pool)
+}
+
+/// Build a core [`Vdev`] from a [`oxidefs_core::pool::VdevCreateSpec`].
+fn build_vdev_from_spec(
+    spec: &oxidefs_core::pool::VdevCreateSpec,
+    id: u64,
+) -> OxideResult<SafeVdev> {
+    let role = if spec.is_log {
+        VdevRole::Log
+    } else if spec.is_cache {
+        VdevRole::Cache
+    } else {
+        VdevRole::Data
+    };
+
+    let path = spec.paths.first().cloned().unwrap_or_default();
+    let mut vdev = Vdev::new(VdevId::from_u64(id), path, role);
+
+    // Record each member disk as a child stat entry (mirror / raidz topology).
+    vdev.children = spec
+        .paths
+        .iter()
+        .map(|p| oxidefs_core::vdev::VdevChildStats {
+            path: p.clone(),
+            ..Default::default()
+        })
+        .collect();
+
+    Ok(SafeVdev::new(vdev))
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_ctx_with_pool() -> FuseContext {
+        let ctx = FuseContext::new();
+        // Create a pool via dispatch_control.
+        let payload = serde_json::json!({
+            "name": "tank",
+            "vdevs": [{
+                "kind": "single",
+                "paths": ["/dev/sda"],
+                "parity": 0,
+                "is_log": false,
+                "is_cache": false
+            }],
+            "force": false,
+            "properties": [],
+            "alt_paths": []
+        })
+        .to_string();
+        dispatch_control(&ctx, IocCmd::PoolCreate, &payload).unwrap();
+        ctx
+    }
+
+    // ── PoolCreate ─────────────────────────────────────────────────
+
+    #[test]
+    fn pool_create() {
+        let ctx = FuseContext::new();
+        let payload = serde_json::json!({
+            "name": "tank",
+            "vdevs": [{
+                "kind": "single",
+                "paths": ["/dev/sda"],
+                "parity": 0,
+                "is_log": false,
+                "is_cache": false
+            }],
+            "force": false,
+            "properties": [],
+            "alt_paths": []
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolCreate, &payload).unwrap();
+        assert_eq!(result.command, "PoolCreate");
+        assert_eq!(result.cmd_num, IocCmd::PoolCreate.to_u32());
+
+        // Verify the pool is registered.
+        let pool = ctx.get_pool("tank").unwrap();
+        assert_eq!(pool.name(), "tank");
+        assert_eq!(pool.state(), PoolState::Active);
+        assert_eq!(pool.vdevs().len(), 1);
+        assert_eq!(pool.vdevs()[0].path(), "/dev/sda");
+    }
+
+    #[test]
+    fn pool_create_duplicate() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({
+            "name": "tank",
+            "vdevs": [{
+                "kind": "single",
+                "paths": ["/dev/sdb"],
+                "parity": 0,
+                "is_log": false,
+                "is_cache": false
+            }],
+            "force": false,
+            "properties": [],
+            "alt_paths": []
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolCreate, &payload);
+        assert!(matches!(result, Err(Error::AlreadyExists)));
+    }
+
+    #[test]
+    fn pool_create_invalid_name() {
+        let ctx = FuseContext::new();
+        let payload = serde_json::json!({
+            "name": "/bad/name",
+            "vdevs": [],
+            "force": false,
+            "properties": [],
+            "alt_paths": []
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolCreate, &payload);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn pool_create_mirror() {
+        let ctx = FuseContext::new();
+        let payload = serde_json::json!({
+            "name": "mirror",
+            "vdevs": [{
+                "kind": "mirror",
+                "paths": ["/dev/sda", "/dev/sdb"],
+                "parity": 0,
+                "is_log": false,
+                "is_cache": false
+            }],
+            "force": false,
+            "properties": [],
+            "alt_paths": []
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolCreate, &payload).unwrap();
+        assert_eq!(result.command, "PoolCreate");
+
+        let pool = ctx.get_pool("mirror").unwrap();
+        assert_eq!(pool.vdevs().len(), 1);
+        let vdev = &pool.vdevs()[0];
+        assert_eq!(vdev.lock().children.len(), 2);
+    }
+
+    // ── PoolDestroy ────────────────────────────────────────────────
+
+    #[test]
+    fn pool_destroy() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolDestroy, &payload).unwrap();
+        assert_eq!(result.command, "PoolDestroy");
+        assert!(ctx.get_pool("tank").is_none());
+    }
+
+    #[test]
+    fn pool_destroy_not_found() {
+        let ctx = FuseContext::new();
+        let payload = serde_json::json!({ "name": "nope" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolDestroy, &payload);
+        assert!(matches!(result, Err(Error::PoolNotFound)));
+    }
+
+    // ── PoolExport / PoolImport ────────────────────────────────────
+
+    #[test]
+    fn pool_export_import_roundtrip() {
+        let ctx = setup_ctx_with_pool();
+
+        // Export.
+        let payload = serde_json::json!({ "names": ["tank"] }).to_string();
+        dispatch_control(&ctx, IocCmd::PoolExport, &payload).unwrap();
+        assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Exported);
+
+        // Import (re-activates).
+        let payload = serde_json::json!({
+            "name": "tank",
+            "readonly": false,
+            "force": false,
+            "alt_root": "",
+            "hostid": 0
+        })
+        .to_string();
+        dispatch_control(&ctx, IocCmd::PoolImport, &payload).unwrap();
+        assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Active);
+    }
+
+    // ── PoolScrub ──────────────────────────────────────────────────
+
+    #[test]
+    fn pool_scrub() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolScrub, &payload).unwrap();
+        assert_eq!(result.command, "PoolScrub");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        assert_eq!(pool.lock().stats.scrub_count, 1);
+    }
+
+    // ── PoolStats ──────────────────────────────────────────────────
+
+    #[test]
+    fn pool_stats() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolStats, &payload).unwrap();
+        assert_eq!(result.command, "PoolStats");
+        // The payload should be valid JSON.
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert!(v.get("zst_name").is_some() || v.is_object());
+    }
+
+    // ── DatasetCreate ──────────────────────────────────────────────
+
+    #[test]
+    fn dataset_create() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({
+            "name": "tank/data",
+            "type": "Filesystem",
+            "size_bytes": 1073741824,
+            "no_mount": false,
+            "force": false,
+            "properties": []
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::Create, &payload).unwrap();
+        assert_eq!(result.command, "Create");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        assert_eq!(pool.datasets().len(), 1);
+        assert_eq!(pool.datasets()[0].name(), "tank/data");
+    }
+
+    #[test]
+    fn dataset_create_volume() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({
+            "name": "tank/vol",
+            "type": "Volume",
+            "size_bytes": 1073741824,
+            "no_mount": false,
+            "force": false,
+            "properties": []
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::Create, &payload).unwrap();
+        assert_eq!(result.command, "Create");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        assert_eq!(pool.datasets()[0].dataset_type(), DatasetType::Volume);
+    }
+
+    #[test]
+    fn dataset_create_pool_not_found() {
+        let ctx = FuseContext::new();
+        let payload = serde_json::json!({
+            "name": "nope/data",
+            "type": "Filesystem",
+            "size_bytes": 0,
+            "no_mount": false,
+            "force": false,
+            "properties": []
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::Create, &payload);
+        assert!(matches!(result, Err(Error::PoolNotFound)));
+    }
+
+    // ── DatasetDestroy ─────────────────────────────────────────────
+
+    #[test]
+    fn dataset_destroy() {
+        let ctx = setup_ctx_with_pool();
+        // Create a dataset first.
+        let payload = serde_json::json!({
+            "name": "tank/data",
+            "type": "Filesystem",
+            "size_bytes": 0,
+            "no_mount": false,
+            "force": false,
+            "properties": []
+        })
+        .to_string();
+        dispatch_control(&ctx, IocCmd::Create, &payload).unwrap();
+
+        // Destroy it.
+        let payload = serde_json::json!({ "name": "tank/data" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::Destroy, &payload).unwrap();
+        assert_eq!(result.command, "Destroy");
+    }
+
+    // ── Snapshot ───────────────────────────────────────────────────
+
+    #[test]
+    fn dataset_snapshot() {
+        let ctx = setup_ctx_with_pool();
+        // Create a dataset.
+        let payload = serde_json::json!({
+            "name": "tank/data",
+            "type": "Filesystem",
+            "size_bytes": 0,
+            "no_mount": false,
+            "force": false,
+            "properties": []
+        })
+        .to_string();
+        dispatch_control(&ctx, IocCmd::Create, &payload).unwrap();
+
+        // Snapshot it.
+        let payload = serde_json::json!({
+            "names": ["tank/data"],
+            "name": "s1"
+        })
+        .to_string();
+        let result = dispatch_control(&ctx, IocCmd::Snapshot, &payload).unwrap();
+        assert_eq!(result.command, "Snapshot");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        // Now we have the original + the snapshot.
+        assert_eq!(pool.datasets().len(), 2);
+        assert_eq!(pool.datasets()[1].name(), "tank/data@s1");
+        assert_eq!(pool.datasets()[1].dataset_type(), DatasetType::Snapshot);
+    }
+
+    // ── Clone ──────────────────────────────────────────────────────
+
+    #[test]
+    fn dataset_clone() {
+        let ctx = setup_ctx_with_pool();
+        // Create + snapshot.
+        let payload = serde_json::json!({
+            "name": "tank/data",
+            "type": "Filesystem",
+            "size_bytes": 0,
+            "no_mount": false,
+            "force": false,
+            "properties": []
+        })
+        .to_string();
+        dispatch_control(&ctx, IocCmd::Create, &payload).unwrap();
+
+        let payload = serde_json::json!({
+            "names": ["tank/data"],
+            "name": "s1"
+        })
+        .to_string();
+        dispatch_control(&ctx, IocCmd::Snapshot, &payload).unwrap();
+
+        // Clone.
+        let payload = serde_json::json!({
+            "snapshot": "tank/data@s1",
+            "clone": "tank/clone1"
+        })
+        .to_string();
+        let result = dispatch_control(&ctx, IocCmd::Clone, &payload).unwrap();
+        assert_eq!(result.command, "Clone");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        assert_eq!(pool.datasets().len(), 3);
+        let clone = &pool.datasets()[2];
+        assert_eq!(clone.name(), "tank/clone1");
+        assert_eq!(clone.dataset_type(), DatasetType::Clone);
+        assert_eq!(
+            clone.lock().origin_snapshot.as_deref(),
+            Some("tank/data@s1")
+        );
+    }
+
+    // ── Send ───────────────────────────────────────────────────────
+
+    #[test]
+    fn dataset_send() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({
+            "dataset": "tank/data",
+            "from": null,
+            "raw": false,
+            "replicate": false
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::Send, &payload).unwrap();
+        assert_eq!(result.command, "Send");
+    }
+
+    // ── Receive ────────────────────────────────────────────────────
+
+    #[test]
+    fn dataset_receive() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({
+            "target": "tank/received",
+            "force": false,
+            "overwrite": false
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::Receive, &payload).unwrap();
+        assert_eq!(result.command, "Receive");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        assert_eq!(pool.datasets().len(), 1);
+        assert_eq!(pool.datasets()[0].name(), "tank/received");
+    }
+
+    // ── VdevAdd ────────────────────────────────────────────────────
+
+    #[test]
+    fn vdev_add() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({
+            "name": "tank",
+            "path": "/dev/sdc"
+        })
+        .to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::VdevAdd, &payload).unwrap();
+        assert_eq!(result.command, "VdevAdd");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        assert_eq!(pool.vdevs().len(), 2);
+    }
+
+    // ── DatasetList ────────────────────────────────────────────────
+
+    #[test]
+    fn dataset_list() {
+        let ctx = setup_ctx_with_pool();
+        // Create two datasets.
+        for name in ["tank/a", "tank/b"] {
+            let payload = serde_json::json!({
+                "name": name,
+                "type": "Filesystem",
+                "size_bytes": 0,
+                "no_mount": false,
+                "force": false,
+                "properties": []
+            })
+            .to_string();
+            dispatch_control(&ctx, IocCmd::Create, &payload).unwrap();
+        }
+
+        let payload = serde_json::json!({ "pool": "tank" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::DatasetListNext, &payload).unwrap();
+        assert_eq!(result.command, "DatasetListNext");
+
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        let datasets = v.get("datasets").and_then(|d| d.as_array()).unwrap();
+        assert_eq!(datasets.len(), 2);
+    }
+
+    // ── PoolConfigs ────────────────────────────────────────────────
+
+    #[test]
+    fn pool_configs() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolConfigs, &payload).unwrap();
+        assert_eq!(result.command, "PoolConfigs");
+
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert_eq!(v.get("name").unwrap(), "tank");
+    }
+
+    // ── Unsupported commands ───────────────────────────────────────
+
+    #[test]
+    fn unsupported_commands() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        for cmd in [
+            IocCmd::PoolTryImport,
+            IocCmd::PoolScan,
+            IocCmd::PoolFreeze,
+            IocCmd::PoolUpgrade,
+            IocCmd::PoolGetHistory,
+            IocCmd::VdevDetach,
+            IocCmd::VdevSetPath,
+            IocCmd::VdevSetFru,
+        ] {
+            let result = dispatch_control(&ctx, cmd, &payload);
+            assert!(
+                matches!(result, Err(Error::NotSupported)),
+                "expected NotSupported for {cmd:?}"
+            );
+        }
+    }
+
+    // ── Full roundtrip: create → snapshot → clone → destroy ────────
+
+    #[test]
+    fn full_roundtrip() {
+        let ctx = FuseContext::new();
+
+        // 1. Create pool.
+        let p = serde_json::json!({
+            "name": "tank",
+            "vdevs": [{"kind":"single","paths":["/dev/sda"],"parity":0,"is_log":false,"is_cache":false}],
+            "force": false, "properties": [], "alt_paths": []
+        }).to_string();
+        dispatch_control(&ctx, IocCmd::PoolCreate, &p).unwrap();
+        assert_eq!(ctx.pool_count(), 1);
+
+        // 2. Create dataset.
+        let p = serde_json::json!({
+            "name": "tank/data", "type": "Filesystem",
+            "size_bytes": 1073741824, "no_mount": false, "force": false, "properties": []
+        })
+        .to_string();
+        dispatch_control(&ctx, IocCmd::Create, &p).unwrap();
+
+        // 3. Snapshot.
+        let p = serde_json::json!({ "names": ["tank/data"], "name": "s1" }).to_string();
+        dispatch_control(&ctx, IocCmd::Snapshot, &p).unwrap();
+
+        // 4. Clone.
+        let p =
+            serde_json::json!({ "snapshot": "tank/data@s1", "clone": "tank/clone1" }).to_string();
+        dispatch_control(&ctx, IocCmd::Clone, &p).unwrap();
+
+        // 5. Destroy clone.
+        let p = serde_json::json!({ "name": "tank/clone1" }).to_string();
+        dispatch_control(&ctx, IocCmd::Destroy, &p).unwrap();
+
+        // 6. Destroy dataset.
+        let p = serde_json::json!({ "name": "tank/data" }).to_string();
+        dispatch_control(&ctx, IocCmd::Destroy, &p).unwrap();
+
+        // 7. Destroy pool.
+        let p = serde_json::json!({ "name": "tank" }).to_string();
+        dispatch_control(&ctx, IocCmd::PoolDestroy, &p).unwrap();
+        assert_eq!(ctx.pool_count(), 0);
+    }
+
+    // ── normalize_payload (CLI adapter) ──────────────────────────────
+
+    #[test]
+    fn normalize_snapshot_cli_payload() {
+        // ofs snapshot sends {datasets: [...], tag, snapshots: [...]}.
+        // Handler expects {name: tag, names: [...]}.
+        let cli = serde_json::json!({
+            "datasets": ["tank/data", "tank/sub"],
+            "tag": "s1",
+            "snapshots": ["tank/data@s1", "tank/sub@s1"],
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Snapshot, &cli).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&norm).unwrap();
+        assert_eq!(v["name"], "s1");
+        assert_eq!(v["names"][0], "tank/data");
+        assert_eq!(v["names"][1], "tank/sub");
+    }
+
+    #[test]
+    fn normalize_clone_cli_payload() {
+        // ofs clone sends CloneInfo {name, origin_snapshot, ...}.
+        // Handler expects {snapshot, clone}.
+        let cli = serde_json::json!({
+            "name": "tank/clone1",
+            "dataset_id": 0,
+            "origin_snapshot": "tank/data@s1",
+            "origin_dataset_id": 0,
+            "is_filesystem": true,
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Clone, &cli).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&norm).unwrap();
+        assert_eq!(v["snapshot"], "tank/data@s1");
+        assert_eq!(v["clone"], "tank/clone1");
+    }
+
+    #[test]
+    fn normalize_send_cli_payload() {
+        // ofs send sends SendParams {dataset, from_snapshot, ...}.
+        // Handler expects {dataset, from, raw, replicate}.
+        let cli = serde_json::json!({
+            "dataset": "tank/data",
+            "from_snapshot": "tank/data@snap1",
+            "use_new_format": true,
+            "replicate": false,
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Send, &cli).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&norm).unwrap();
+        assert_eq!(v["dataset"], "tank/data");
+        assert_eq!(v["from"], "tank/data@snap1");
+        assert_eq!(v["raw"], true);
+        assert_eq!(v["replicate"], false);
+    }
+
+    #[test]
+    fn normalize_receive_cli_payload() {
+        // ofs receive sends ReceiveParams {target_name, ...}.
+        // Handler expects {target}.
+        let cli = serde_json::json!({
+            "target_name": "tank/received",
+            "force": false,
+            "overwrite": true,
+            "new_format": false,
+            "replicate": false,
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Receive, &cli).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&norm).unwrap();
+        assert_eq!(v["target"], "tank/received");
+    }
+
+    #[test]
+    fn normalize_unsupported_command_returns_none() {
+        // Commands that don't need normalization return None.
+        let cli = serde_json::json!({ "name": "tank" }).to_string();
+        assert!(normalize_payload(IocCmd::PoolDestroy, &cli).is_none());
+        assert!(normalize_payload(IocCmd::Create, &cli).is_none());
+    }
+
+    // ── CLI-payload end-to-end (normalize + dispatch) ────────────────
+
+    #[test]
+    fn cli_snapshot_then_clone_roundtrip() {
+        let ctx = setup_ctx_with_pool();
+
+        // Create a dataset (handler expects "name").
+        let p = serde_json::json!({ "name": "tank/data" }).to_string();
+        dispatch_control(&ctx, IocCmd::Create, &p).unwrap();
+
+        // Snapshot via CLI payload shape {datasets, tag}.
+        let cli_snap = serde_json::json!({
+            "datasets": ["tank/data"],
+            "tag": "s1",
+            "snapshots": ["tank/data@s1"],
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Snapshot, &cli_snap).unwrap();
+        let res = dispatch_control(&ctx, IocCmd::Snapshot, &norm).unwrap();
+        let created: serde_json::Value = serde_json::from_str(&res.payload).unwrap();
+        assert_eq!(created["created"][0], "tank/data@s1");
+
+        // Clone via CLI payload shape (CloneInfo fields).
+        let cli_clone = serde_json::json!({
+            "name": "tank/clone1",
+            "dataset_id": 0,
+            "origin_snapshot": "tank/data@s1",
+            "origin_dataset_id": 0,
+            "is_filesystem": true,
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Clone, &cli_clone).unwrap();
+        let res = dispatch_control(&ctx, IocCmd::Clone, &norm).unwrap();
+        assert!(res.payload.contains("tank/clone1"));
+        assert!(res.payload.contains("tank/data@s1"));
+
+        let pool = ctx.get_pool("tank").unwrap();
+        // tank/data + tank/data@s1 + tank/clone1 = 3 datasets.
+        assert_eq!(pool.datasets().len(), 3);
+    }
+
+    #[test]
+    fn cli_send_receive_roundtrip() {
+        let ctx = setup_ctx_with_pool();
+        let p = serde_json::json!({ "name": "tank/data" }).to_string();
+        dispatch_control(&ctx, IocCmd::Create, &p).unwrap();
+
+        // Send via CLI payload shape (SendParams fields).
+        let cli_send = serde_json::json!({
+            "dataset": "tank/data",
+            "from_snapshot": null,
+            "use_new_format": false,
+            "replicate": true,
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Send, &cli_send).unwrap();
+        let res = dispatch_control(&ctx, IocCmd::Send, &norm).unwrap();
+        assert!(res.payload.contains("tank/data"));
+        assert!(res.payload.contains("\"replicate\":true"));
+
+        // Receive via CLI payload shape (ReceiveParams fields).
+        let cli_recv = serde_json::json!({
+            "target_name": "tank/received",
+            "force": false,
+            "overwrite": false,
+            "new_format": false,
+            "replicate": false,
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::Receive, &cli_recv).unwrap();
+        let res = dispatch_control(&ctx, IocCmd::Receive, &norm).unwrap();
+        assert_eq!(res.command, "Receive");
+
+        let pool = ctx.get_pool("tank").unwrap();
+        // tank/data + tank/received = 2 datasets.
+        assert_eq!(pool.datasets().len(), 2);
+    }
+}

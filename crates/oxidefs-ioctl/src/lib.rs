@@ -123,6 +123,8 @@ pub const ZFS_IOC_INHERIT_PROP: u32 = ZFS_IOC_FIRST + 40; // 0x5a28
 pub const ZFS_IOC_VDEV_GET_PROP: u32 = ZFS_IOC_FIRST + 41; // 0x5a29
 /// `ZFS_IOC_VDEV_GET_PROPS`
 pub const ZFS_IOC_VDEV_GET_PROPS: u32 = ZFS_IOC_FIRST + 42; // 0x5a2a
+/// `ZFS_IOC_RECEIVE`
+pub const ZFS_IOC_RECEIVE: u32 = ZFS_IOC_FIRST + 43; // 0x5a2b
 
 // ─────────────────────────────────────────────────────────────────────
 // IocCmd enum
@@ -186,6 +188,7 @@ pub enum IocCmd {
     SendNew,
     SendProgress,
     SendSpace,
+    Receive,
 }
 
 impl IocCmd {
@@ -238,6 +241,7 @@ impl IocCmd {
             ZFS_IOC_SEND_NEW => Self::SendNew,
             ZFS_IOC_SEND_PROGRESS => Self::SendProgress,
             ZFS_IOC_SEND_SPACE => Self::SendSpace,
+            ZFS_IOC_RECEIVE => Self::Receive,
             _ => return None,
         })
     }
@@ -289,6 +293,7 @@ impl IocCmd {
             Self::SendNew => ZFS_IOC_SEND_NEW,
             Self::SendProgress => ZFS_IOC_SEND_PROGRESS,
             Self::SendSpace => ZFS_IOC_SEND_SPACE,
+            Self::Receive => ZFS_IOC_RECEIVE,
         }
     }
 
@@ -348,6 +353,7 @@ impl IocCmd {
                 | Self::SendNew
                 | Self::SendProgress
                 | Self::SendSpace
+                | Self::Receive
         )
     }
 }

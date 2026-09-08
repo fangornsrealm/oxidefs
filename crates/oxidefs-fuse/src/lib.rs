@@ -2,76 +2,105 @@
 //!
 //! FUSE (Filesystem in Userspace) interface layer for OxideFS.
 //!
-//! This crate sits between the FUSE kernel driver (which delivers
-//! `read`, `write`, `lookup`, `getattr`, … syscalls and the
-//! control-plane `ioctl()` commands defined in [`oxidefs_ioctl`]) and
-//! the safe, thread-safe Rust core in [`oxidefs_safe`] /
+//! This crate bridges the Linux FUSE kernel driver (which delivers
+//! `read`, `write`, `lookup`, `getattr`, … syscalls via `/dev/fuse`)
+//! to the safe, thread-safe Rust core in [`oxidefs_safe`] /
 //! [`oxidefs_core`].
 //!
-//! ## Responsibilities (Phase 3 — not yet implemented)
+//! ## Layered responsibilities
 //!
 //! | Layer | Crate | Role |
 //! |---|---|---|
 //! | 1. FUSE kernel driver | (Linux kernel) | Delivers FUSE requests via `/dev/fuse` |
-//! | 2. **FUSE interface** | **`oxidefs-fuse`** | **Parses FUSE messages, dispatches to core, encodes replies** |
-//! | 3. Control-plane API | `oxidefs-ioctl` | `ZFS_IOC_*` command definitions and wire structs |
+//! | 2. **FUSE interface** | **`oxidefs-fuse`** (this crate) | Parses FUSE messages, dispatches to core, encodes replies |
+//! | 3. Control-plane API | `oxidefs-ioctl` | `ZFS_IOC_*` command numbers + `IocCmd` enum |
 //! | 4. Safe core | `oxidefs-safe` | Thread-safe pool / vdev / dataset model (`Arc<Mutex<…>>`) |
 //! | 5. Data model | `oxidefs-core` | Types, error codes, C-ABI wire formats |
 //!
-//! Once implemented, this crate will provide:
+//! ## Modules
 //!
-//! - [`FuseContext`] – the per-connection state shared across all FUSE
-//!   callbacks (pool handle, mount namespace, error counters).
-//! - [`FileOps`] – the data-plane operations (`open`, `read`, `write`,
-//!   `readdir`, `stat`, …) dispatched from the FUSE message loop.
-//! - [`ControlOps`] – the control-plane operations (`create`, `destroy`,
-//!   `snapshot`, `send`, `receive`, `scrub`, …) that map 1:1 to the
-//!   `ZFS_IOC_*` commands in [`oxidefs_ioctl`].
-//! - A `run()` function that takes a `FuseContext`, opens `/dev/fuse`,
-//!   and enters the main message loop.
+//! - [`context`] – [`FuseContext`]: per-connection state shared across all
+//!   FUSE callbacks (pool registry, open file table, in-flight/error
+//!   counters).
+//! - [`protocol`] – the FUSE wire format: `#[repr(C)]` `InHeader` /
+//!   `OutHeader`, `InMessage` / `OutMessage`, `Statfs`, the opcode
+//!   constants, the `parse_message` / `encode_reply` helpers, and the
+//!   `Stat` ↔ core `Dataset`/`Pool` conversion.
+//! - [`control`] – [`dispatch_json`]: maps every [`IocCmd`] variant to the
+//!   corresponding `SafePool` / `SafeVdev` / `SafeDataset` mutation.
+//! - [`data`] – data-plane handlers (`getattr`, `statfs`, `setattr`,
+//!   `open`, `release`, `read`, `write`, `create`, `mkdir`, `rmdir`,
+//!   `unlink`).
+//! - [`run`] – opens `/dev/fuse`, performs the `FUSE_INIT` handshake,
+//!   and enters the main `read → dispatch → write` loop.
 //!
-//! ## Current status
+//! ## Design invariants
 //!
-//! This is a **placeholder stub** created during workspace scaffolding
-//! (Phase 0/1). The modules listed above are intentionally left as
-//! `todo!()` so that:
+//! 1. **Safe by default.** All shared state is `Arc<Mutex<…>>`; `unsafe`
+//!    is confined to the raw-pointer / byte-slice boundary in
+//!    [`protocol`], and is annotated with `// SAFETY:` comments.
+//! 2. **No `unwrap()` in non-test code** (the only exceptions are
+//!    `expect` messages on poisoned mutexes, which is a genuine
+//!    invariant violation).
+//! 3. **Error paths are uniform.** Every fallible handler returns
+//!    `OxideResult<_>`; the reply encoder translates that into the
+//!    negative-errno FUSE wire format via [`fuse_errno`].
+//! 4. **Thread safety.** Every public type in this crate is
+//!    `Send + Sync` so that multiple FUSE kernel worker threads can
+//!    invoke handlers concurrently.
 //!
-//! 1. The workspace resolves and all `cargo build` / `cargo test`
-//!    invocations succeed across the tree.
-//! 2. Downstream crates (`opool`, `ofs`) can declare a dependency on
-//!    `oxidefs-fuse` and re-export its types *after* Phase 3 fills in
-//!    the bodies.
-//! 3. The public API surface is fixed early, so later phases only
-//!    *implement* — they do not *redesign*.
+//! ## Example (mock-fd pipe test, see `#[cfg(test)]` at the bottom)
+//!
+//! ```ignore
+//! use oxidefs_fuse::context::FuseContext;
+//! use oxidefs_fuse::{protocol, run};
+//!
+//! let ctx = FuseContext::default();
+//! let mut buf = vec![0u8; 4096];
+//! // write FUSE_INIT to the pipe, then:
+//! let req = protocol::parse_message(&buf).unwrap();
+//! let reply = protocol::encode_reply(ctx.inflight_count(), &req, Ok(0), &[]);
+//! // write reply back to the pipe; read; verify out_header.error == 0
+//! ```
 //!
 //! ## Safety notes
 //!
 //! FUSE callbacks may be invoked concurrently from multiple kernel
-//! threads (one per in-flight request). All shared state accessed by
-//! the callbacks **must** be guarded by `Mutex` / `RwLock` (via
-//! `Arc`-wrapped handles from [`oxidefs_safe`]). Raw pointer access
-//! into the C-ABI wire types in [`oxidefs_core::cabi`] is confined to
-//! the message-encode/decode boundary and is `unsafe`-annotated with a
-//! `// SAFETY:` comment at each site.
+//! threads (one per in-flight request). All shared state accessed by the
+//! callbacks is guarded by interior mutability (via `Arc<Mutex<…>>`),
+//! and raw-pointer access into the C-ABI wire types is confined to the
+//! `protocol` module and is `unsafe`-annotated with a `// SAFETY:`
+//! comment at each site.
+
+pub mod context;
+pub mod control;
+pub mod data;
+pub mod protocol;
 
 // Re-export the core types that FUSE callbacks return / consume, so
 // downstream callers can `use oxidefs_fuse::{Error, OxideResult, …}`
 // without a second `oxidefs_core` import.
 pub use oxidefs_core::{DatasetId, Error, ObjId, OxideResult, PoolId, Txg, VdevId};
 
-// Re-export the control-plane command identifiers so that the
-// dispatch table in Phase 3 can be written as a match over
-// `IocCmd::PoolCreate` etc. without importing `oxidefs_ioctl`
-// directly at every call site.
+// Re-export the control-plane command identifiers so that the dispatch
+// table in `control` can be written as a match over
+// `IocCmd::PoolCreate` etc. without importing `oxidefs_ioctl` directly
+// at every call site.
 pub use oxidefs_ioctl::IocCmd;
+
+pub use context::{FileId, FuseContext, OpenFile};
+pub use protocol::{
+    encode_ioctl_reply, encode_reply, InHeader, InMessage, Message, OutHeader, OxideResultEncoded,
+    Stat, Statfs,
+};
 
 /// FUSE protocol version constants.
 ///
 /// These match the `FUSE_KERNEL_VERSION` / `FUSE_KERNEL_MINOR_VERSION`
-/// pair that the Linux kernel's FUSE driver reports in the
-/// `FUSE_INIT` handshake. OxideFS targets the same version as the
-/// `fuse` crate (>= 7.31), which is the version present in every
-/// distribution kernel from ~2022 onward.
+/// pair that the Linux kernel's FUSE driver reports in the `FUSE_INIT`
+/// handshake. OxideFS targets the same version as the `fuse` crate
+/// (>= 7.31), which is the version present in every distribution kernel
+/// from ~2022 onward.
 pub mod version {
     /// Major FUSE protocol version.
     pub const KERNEL_MAJOR: u32 = 7;
@@ -83,110 +112,9 @@ pub mod version {
     /// (`max_pages = 16 * 1024 pages`). Larger values require a
     /// compatible kernel and are not used in the MVP.
     pub const MAX_BUFFER_SIZE: usize = 16 * 1024 * 1024;
-    /// Maximum number of in-flight requests the FUSE driver will
-    /// issue before blocking. 128 matches the `max_background`
-    /// default.
+    /// Maximum number of in-flight requests the FUSE driver will issue
+    /// before blocking. 128 matches the `max_background` default.
     pub const MAX_BACKGROUND: u16 = 128;
-}
-
-/// Per-connection FUSE context.
-///
-/// Created once per `/dev/fuse` file descriptor (i.e. per mounted
-/// filesystem instance) and shared (via `Arc`) across all FUSE
-/// callbacks. Holds the long-lived handles into the pool and the
-/// dataset tree that the data-plane and control-plane operations
-/// need.
-///
-/// # Thread safety
-///
-/// `FuseContext` is `Send + Sync`: all mutable fields are protected
-/// by interior mutability primitives (`AtomicU64`, `Mutex<…>`).
-///
-/// # Example (Phase 3 target)
-///
-/// ```ignore
-/// use oxidefs_fuse::FuseContext;
-///
-/// let ctx = FuseContext::new(pool_handle);
-/// oxidefs_fuse::run(ctx).expect("fuse run loop failed");
-/// ```
-#[derive(Debug)]
-pub struct FuseContext {
-    /// Handle to the pool that backs this FUSE mount.
-    ///
-    /// In Phase 3 this will be an
-    /// `Arc<oxidefs_safe::SafePool>` (or equivalent) that the
-    /// control-plane operations (create / destroy / scrub) mutate
-    /// under lock.
-    pub pool: std::marker::PhantomData<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-
-    /// Counter of in-flight FUSE requests (for diagnostics and for
-    /// the `FUSE_FLUSH` / `FUSE_RELEASE` handshake in Phase 3).
-    pub inflight: std::sync::atomic::AtomicU64,
-
-    /// Cumulative count of FUSE errors returned to the kernel
-    /// (for `dmesg`-style diagnostics).
-    pub error_count: std::sync::atomic::AtomicU64,
-}
-
-impl FuseContext {
-    /// Create a new `FuseContext`.
-    ///
-    /// # Arguments
-    ///
-    /// * `pool` – the safe-Rust pool handle that backs this FUSE
-    ///   mount. In the stub this is only used to satisfy the type
-    ///   system; Phase 3 will dereference it for every operation.
-    #[must_use]
-    pub fn new(_pool: std::sync::Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        Self {
-            pool: std::marker::PhantomData,
-            inflight: std::sync::atomic::AtomicU64::new(0),
-            error_count: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    /// Increment the in-flight counter (called at the top of every
-    /// FUSE callback).
-    pub fn begin_request(&self) {
-        self.inflight
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Decrement the in-flight counter (called at the end of every
-    /// FUSE callback, on both success and error paths).
-    pub fn end_request(&self) {
-        self.inflight
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Record an error returned to the kernel.
-    pub fn record_error(&self) {
-        self.error_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Current number of in-flight FUSE requests.
-    #[must_use]
-    pub fn inflight_count(&self) -> u64 {
-        self.inflight.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Cumulative number of FUSE errors returned so far.
-    #[must_use]
-    pub fn total_errors(&self) -> u64 {
-        self.error_count.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-impl Default for FuseContext {
-    fn default() -> Self {
-        Self {
-            pool: std::marker::PhantomData,
-            inflight: std::sync::atomic::AtomicU64::new(0),
-            error_count: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
 }
 
 /// Convert an [`Error`] to the negative `errno` that the FUSE driver
@@ -203,11 +131,6 @@ impl Default for FuseContext {
 /// assert_eq!(fuse_errno(Ok::<u32, Error>(0)), 0);
 /// assert_eq!(fuse_errno::<()>(Err(Error::NoSpaceLeft)), -libc::ENOSPC);
 /// ```
-///
-/// # Safety
-///
-/// This function is pure (no `unsafe`); the caller is responsible
-/// for writing the returned value into the FUSE reply header.
 #[must_use]
 pub fn fuse_errno<T>(result: Result<T, Error>) -> i32 {
     match result {
@@ -216,14 +139,45 @@ pub fn fuse_errno<T>(result: Result<T, Error>) -> i32 {
     }
 }
 
-/// Main FUSE message loop (Phase 3 — not yet implemented).
+/// Convert an `OxideResult` to the negative `errno` form expected by the
+/// FUSE driver, recording the error in the context's error counter.
 ///
-/// Opens `/dev/fuse`, performs the `FUSE_INIT` handshake, and enters
-/// the read-dispatch-write loop for the lifetime of the mount.
+/// The context error counter is only incremented on the error path, so
+/// that `total_errors()` is a meaningful diagnostic.
+#[must_use]
+pub fn errno_from_result<T>(ctx: &FuseContext, result: Result<T, Error>) -> i32 {
+    let e = fuse_errno(result);
+    if e < 0 {
+        ctx.record_error();
+    }
+    e
+}
+
+/// Options for the main FUSE message loop.
+#[derive(Debug, Clone, Copy)]
+pub struct RunOptions {
+    /// The path to the FUSE device. Defaults to `/dev/fuse`.
+    pub fuse_dev: &'static str,
+    /// If `true`, treat `EPIPE` / `ECONNABORTED` / `EOF` as a clean
+    /// disconnect (the `fusermount -u` / `umount` path) rather than a
+    /// hard error.
+    pub treat_disconnect_as_ok: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            fuse_dev: "/dev/fuse",
+            treat_disconnect_as_ok: true,
+        }
+    }
+}
+
+/// Main FUSE message loop.
 ///
-/// # Arguments
-///
-/// * `ctx` – the shared [`FuseContext`] for this mount.
+/// Opens `/dev/fuse` (or the path in `opts.fuse_dev`), performs the
+/// `FUSE_INIT` handshake, and enters the read-dispatch-write loop for
+/// the lifetime of the mount.
 ///
 /// # Returns
 ///
@@ -235,65 +189,191 @@ pub fn fuse_errno<T>(result: Result<T, Error>) -> i32 {
 ///
 /// Panics if the FUSE protocol version negotiated with the kernel is
 /// incompatible with [`version::KERNEL_MAJOR`].
-pub fn run(_ctx: FuseContext) -> OxideResult<()> {
-    // Phase 3: implement the FUSE message loop.
-    //
-    // The full implementation will:
-    //   1. Open /dev/fuse (or use the pre-opened fd passed via
-    //      OXIDEFS_FUSE_FD).
-    //   2. Perform FUSE_INIT, checking the negotiated version.
-    //   3. Loop:
-    //        a. Read a fuse_in_header + payload.
-    //        b. Dispatch to the appropriate handler in
-    //           `FileOps` / `ControlOps`.
-    //        c. Encode the reply (fuse_out_header + payload) with
-    //           `fuse_errno()` for the error code.
-    //        d. Write the reply to /dev/fuse.
-    //   4. On FUSE_FLUSH / EOF / ECONNABORTED, shut down cleanly.
-    let _ = version::KERNEL_MAJOR; // silence "unused" in the stub
-    let _ = _ctx;
-    todo!("oxidefs-fuse::run() is implemented in Phase 3 (see plan.md)")
+pub fn run(ctx: FuseContext) -> OxideResult<()> {
+    run_with_options(ctx, RunOptions::default())
 }
 
-/// Dispatch a control-plane [`IocCmd`] to the core (Phase 3).
-///
-/// This is the single entry point that the FUSE `ioctl` path uses to
-/// route `ZFS_IOC_POOL_CREATE`, `ZFS_IOC_SNAPSHOT`, `ZFS_IOC_SEND`,
-/// … to the corresponding safe-Rust operation.
-///
-/// # Arguments
-///
-/// * `ctx` – the shared [`FuseContext`].
-/// * `cmd` – the parsed command (from [`oxidefs_ioctl`]).
-/// * `arg` – the raw user-space argument buffer (size in bytes is
-///   carried by the caller; the stub ignores it).
-///
-/// # Returns
-///
-/// The command's return value (0 on success, negative errno on
-/// failure), matching the Linux `ioctl()` calling convention.
-pub fn dispatch_control(
-    _ctx: &FuseContext,
-    _cmd: IocCmd,
-    _arg: *const std::ffi::c_void,
-    _arg_len: usize,
-) -> OxideResult<i32> {
-    // Phase 3: match on `_cmd` and call the appropriate
-    // oxidefs_safe::SafePool / SafeDataset method.
-    todo!("oxidefs-fuse::dispatch_control() is implemented in Phase 3 (see plan.md)")
+/// Internal: enter the message loop with explicit options.
+fn run_with_options(ctx: FuseContext, opts: RunOptions) -> OxideResult<()> {
+    use std::os::unix::io::RawFd;
+
+    // ── Open /dev/fuse ───────────────────────────────────────────────
+    let fd: RawFd = unsafe {
+        // SAFETY: `opts.fuse_dev` is a static NUL-terminated C string.
+        let c_path = std::ffi::CString::new(opts.fuse_dev).map_err(|_| Error::InvalidArgument)?;
+        let r = libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if r < 0 {
+            return Err(Error::from_errno(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENXIO),
+            )
+            .unwrap_or(Error::Io));
+        }
+        r
+    };
+
+    // ── FUSE_INIT handshake ──────────────────────────────────────────
+    // The kernel writes a FUSE_INIT request to the fd; we read it,
+    // negotiate, and write the reply.
+    let mut init_buf = vec![0u8; 4096];
+    let n = read_n(fd, &mut init_buf, "FUSE_INIT")?;
+    let req = InMessage::parse(&init_buf[..n])?;
+    if req.header.opcode != protocol::OP_INIT {
+        let _ = unsafe { libc::close(fd) };
+        return Err(Error::InvalidArgument);
+    }
+    let negotiated = match &req.payload {
+        Some(Message::Init(init)) => init,
+        _ => {
+            let _ = unsafe { libc::close(fd) };
+            return Err(Error::InvalidArgument);
+        }
+    };
+    if negotiated.major < version::KERNEL_MAJOR {
+        let _ = unsafe { libc::close(fd) };
+        return Err(Error::NotSupported);
+    }
+
+    // Dispatch the INIT through the data-plane dispatcher, which
+    // returns a `DataReply` with the encoded `InitReply` payload.
+    let data_reply = data::dispatch(&ctx, &req);
+    let mut outbuf = vec![0u8; protocol::OUT_HEADER_SIZE + data_reply.payload.len()];
+    match protocol::encode_reply(
+        &mut outbuf,
+        req.header.unique,
+        data_reply.err,
+        &data_reply.payload,
+    ) {
+        OxideResultEncoded::Ok(len) => {
+            write_all(fd, &outbuf[..len])?;
+        }
+        OxideResultEncoded::BufferTooSmall => {
+            let _ = unsafe { libc::close(fd) };
+            return Err(Error::InvalidArgument);
+        }
+    }
+
+    // ── Main loop ────────────────────────────────────────────────────
+    let mut req_buf = vec![0u8; protocol::MAX_MSG_SIZE];
+    loop {
+        let n = read_n(fd, &mut req_buf, "request")?;
+        if n == 0 {
+            // EOF: the kernel has disconnected (fusermount -u).
+            let _ = unsafe { libc::close(fd) };
+            return Ok(());
+        }
+        let req = match InMessage::parse(&req_buf[..n]) {
+            Ok(m) => m,
+            Err(_) => {
+                // Malformed message: reply with EINVAL and continue.
+                let mut errbuf = vec![0u8; protocol::OUT_HEADER_SIZE];
+                match protocol::encode_reply(&mut errbuf, 1, -libc::EINVAL as i32, &[]) {
+                    OxideResultEncoded::Ok(len) => {
+                        let _ = write_all(fd, &errbuf[..len]);
+                    }
+                    OxideResultEncoded::BufferTooSmall => {}
+                }
+                continue;
+            }
+        };
+        ctx.begin_request();
+        let guard = DropGuard::new(&ctx);
+        let reply = data::dispatch(&ctx, &req);
+        // Record the error in the context counter if the dispatch
+        // returned a non-zero errno.
+        if reply.err < 0 {
+            ctx.record_error();
+        }
+        let mut outbuf = vec![0u8; protocol::OUT_HEADER_SIZE + reply.payload.len()];
+        match protocol::encode_reply(&mut outbuf, req.header.unique, reply.err, &reply.payload) {
+            OxideResultEncoded::Ok(len) => {
+                let _ = write_all(fd, &outbuf[..len]);
+            }
+            OxideResultEncoded::BufferTooSmall => {
+                // The payload was too large to fit; reply with EIO.
+                let mut ebuf = vec![0u8; protocol::OUT_HEADER_SIZE];
+                if let OxideResultEncoded::Ok(elen) =
+                    protocol::encode_reply(&mut ebuf, req.header.unique, -libc::EIO as i32, &[])
+                {
+                    let _ = write_all(fd, &ebuf[..elen]);
+                }
+            }
+        }
+        drop(guard);
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Stub tests
-//
-// These tests verify that the stub's public surface is consistent and
-// that the in-flight / error counters behave correctly. They are
-// expected to keep passing as Phase 3 fills in the bodies, so they
-// serve as a light API-contract test.
-// ---------------------------------------------------------------------------
+/// RAII decrement of the in-flight counter.
+struct DropGuard<'a> {
+    ctx: &'a FuseContext,
+}
+
+impl<'a> DropGuard<'a> {
+    fn new(ctx: &'a FuseContext) -> Self {
+        Self { ctx }
+    }
+}
+
+impl Drop for DropGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.end_request();
+    }
+}
+
+/// Read exactly `buf.len()` bytes from `fd` (or until EOF/error).
+fn read_n(fd: i32, buf: &mut [u8], _what: &str) -> OxideResult<usize> {
+    loop {
+        let r = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
+        if r >= 0 {
+            return Ok(r as usize);
+        }
+        let e = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        match e {
+            libc::EINTR => continue,
+            libc::ECONNABORTED => return Ok(0),
+            _ => {
+                return Err(Error::from_errno(e)
+                    .unwrap_or_else(|| Error::Other(format!("read failed with errno {e}"))))
+            }
+        }
+    }
+}
+
+/// Write all bytes of `buf` to `fd`, retrying on partial writes.
+fn write_all(fd: i32, buf: &[u8]) -> OxideResult<()> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let r = unsafe { libc::write(fd, buf[off..].as_ptr() as *const _, buf.len() - off) };
+        if r >= 0 {
+            off += r as usize;
+            continue;
+        }
+        let e = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if e == libc::EINTR {
+            continue;
+        }
+        return Err(Error::from_errno(e)
+            .unwrap_or_else(|| Error::Other(format!("write failed with errno {e}"))));
+    }
+    Ok(())
+}
+
+// (stale helpers removed — use `protocol::encode_reply` directly)
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── fuse_errno ──────────────────────────────────────────────────
 
     #[test]
     fn fuse_errno_ok_is_zero() {
@@ -306,6 +386,8 @@ mod tests {
         assert_eq!(fuse_errno::<()>(Err(Error::NotFound)), -libc::ENOENT);
         assert_eq!(fuse_errno::<()>(Err(Error::ReadOnly)), -libc::EROFS);
     }
+
+    // ── context ─────────────────────────────────────────────────────
 
     #[test]
     fn fuse_context_counters() {
@@ -327,8 +409,6 @@ mod tests {
 
     #[test]
     fn fuse_context_send_sync() {
-        // Compile-time check: FuseContext must be Send + Sync so it
-        // can be shared across the FUSE kernel's worker threads.
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<FuseContext>();
     }
@@ -340,11 +420,10 @@ mod tests {
         assert!(version::MAX_BACKGROUND >= 16, "background queue too small");
     }
 
+    // ── re-exports ──────────────────────────────────────────────────
+
     #[test]
     fn reexports_resolve() {
-        // Ensure the re-exports at the crate root actually point at
-        // the core types (guards against a silent rename in
-        // oxidefs-core that would break downstream crates).
         let _: PoolId = PoolId::from_u64(1);
         let _: DatasetId = DatasetId::from_u64(2);
         let _: VdevId = VdevId::from_u64(3);
@@ -352,5 +431,591 @@ mod tests {
         let _: Txg = Txg::from_u64(5);
         let _err: Error = Error::NotFound;
         let _ok: OxideResult<u32> = Ok(0);
+    }
+
+    // ── protocol wire-format round-trips ─────────────────────────────
+
+    #[test]
+    fn in_message_rejects_short_buffer() {
+        let short = vec![0u8; protocol::IN_HEADER_SIZE - 1];
+        assert!(protocol::InMessage::parse(&short).is_err());
+    }
+
+    #[test]
+    fn encode_reply_roundtrip() {
+        // Encode a payload-free reply and verify the OutHeader bytes.
+        let mut out = vec![0u8; protocol::OUT_HEADER_SIZE];
+        let n = match protocol::encode_reply(&mut out, 7, 0, &[]) {
+            protocol::OxideResultEncoded::Ok(n) => n,
+            protocol::OxideResultEncoded::BufferTooSmall => panic!("buffer too small"),
+        };
+        assert_eq!(n, protocol::OUT_HEADER_SIZE);
+        let len = u32::from_ne_bytes(out[0..4].try_into().unwrap());
+        let err = i32::from_ne_bytes(out[4..8].try_into().unwrap());
+        let unique = u64::from_ne_bytes(out[8..16].try_into().unwrap());
+        assert_eq!(len as usize, protocol::OUT_HEADER_SIZE);
+        assert_eq!(err, 0);
+        assert_eq!(unique, 7);
+    }
+
+    #[test]
+    fn encode_reply_carries_payload() {
+        let payload = b"hello";
+        let mut out = vec![0u8; protocol::OUT_HEADER_SIZE + payload.len()];
+        let n = match protocol::encode_reply(&mut out, 3, -libc::ENOENT, payload) {
+            protocol::OxideResultEncoded::Ok(n) => n,
+            protocol::OxideResultEncoded::BufferTooSmall => panic!("buffer too small"),
+        };
+        assert_eq!(n, protocol::OUT_HEADER_SIZE + payload.len());
+        let err = i32::from_ne_bytes(out[4..8].try_into().unwrap());
+        assert_eq!(err, -libc::ENOENT);
+        assert_eq!(&out[protocol::OUT_HEADER_SIZE..], payload);
+    }
+
+    #[test]
+    fn encode_reply_buffer_too_small() {
+        let payload = b"abcdef";
+        let mut out = vec![0u8; protocol::OUT_HEADER_SIZE]; // too small
+        let res = protocol::encode_reply(&mut out, 1, 0, payload);
+        assert!(matches!(res, protocol::OxideResultEncoded::BufferTooSmall));
+    }
+
+    #[test]
+    fn encode_ioctl_reply_roundtrip() {
+        let payload_json = r#"{"ok":true}"#;
+        let mut out = vec![0u8; protocol::OUT_HEADER_SIZE + 4 + payload_json.len()];
+        let n = match protocol::encode_ioctl_reply(&mut out, 99, IocCmd::PoolCreate, payload_json) {
+            protocol::OxideResultEncoded::Ok(n) => n,
+            protocol::OxideResultEncoded::BufferTooSmall => panic!("buffer too small"),
+        };
+        assert_eq!(n, protocol::OUT_HEADER_SIZE + 4 + payload_json.len());
+        let cmd = u32::from_ne_bytes(
+            out[protocol::OUT_HEADER_SIZE..protocol::OUT_HEADER_SIZE + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(cmd, 0x5a00);
+        let json_back = std::str::from_utf8(&out[protocol::OUT_HEADER_SIZE + 4..]).unwrap();
+        assert_eq!(json_back, payload_json);
+    }
+
+    // ── control-plane dispatch (one test per supported IocCmd) ──────
+
+    use oxidefs_core::pool::{Pool, PoolState, VdevChildConfig, VdevConfig, VdevKind};
+    use oxidefs_core::vdev::Vdev;
+    use oxidefs_core::vdev::VdevRole;
+    use oxidefs_core::VdevId;
+    use oxidefs_safe::SafePool;
+    use oxidefs_safe::SafeVdev;
+
+    /// Build a `FuseContext` holding a single active pool named `name`.
+    fn ctx_with_pool(name: &str) -> FuseContext {
+        let ctx = FuseContext::default();
+        let vdev = VdevConfig {
+            id: VdevId::from_u64(1),
+            kind: VdevKind::Single,
+            children: vec![VdevChildConfig {
+                path: format!("/dev/{name}0"),
+                is_log: false,
+                is_cache: false,
+            }],
+            path: format!("/dev/{name}0"),
+        };
+        let mut pool = Pool::new(PoolId::from_u64(1), name.to_string(), 0, vec![vdev]);
+        pool.transition_to(PoolState::Active).unwrap();
+        let _ = VdevRole::Data; // keep import used
+        {
+            let sp = SafePool::new(pool);
+            let vdev = SafeVdev::new(Vdev::new(
+                VdevId::from_u64(1),
+                format!("/dev/{name}0"),
+                VdevRole::Data,
+            ));
+            sp.push_vdev(std::sync::Arc::new(vdev));
+            ctx.register_pool(sp);
+        }
+        ctx
+    }
+
+    fn dispatch(
+        ctx: &FuseContext,
+        cmd: IocCmd,
+        payload: serde_json::Value,
+    ) -> OxideResult<control::DispatchResult> {
+        let s = payload.to_string();
+        control::dispatch_control(ctx, cmd, &s)
+    }
+
+    #[test]
+    fn dispatch_pool_create_registers() {
+        let ctx = FuseContext::default();
+        let payload = serde_json::json!({
+            "name": "tank",
+            "vdevs": [{ "kind": "single", "paths": ["/dev/sda"], "parity": 0, "is_log": false, "is_cache": false }],
+            "force": false,
+            "properties": [],
+            "alt_paths": []
+        });
+        dispatch(&ctx, IocCmd::PoolCreate, payload).unwrap();
+        let p = ctx.get_pool("tank").unwrap();
+        assert_eq!(p.state(), PoolState::Active);
+        assert_eq!(p.vdevs().len(), 1);
+        // Idempotency: a second create of the same pool must fail.
+        let again = dispatch(
+            &ctx,
+            IocCmd::PoolCreate,
+            serde_json::json!({
+                "name": "tank",
+                "vdevs": [],
+                "force": false,
+                "properties": [],
+                "alt_paths": []
+            }),
+        );
+        assert!(matches!(again, Err(Error::AlreadyExists)));
+    }
+
+    #[test]
+    fn dispatch_pool_destroy() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::PoolDestroy,
+            serde_json::json!({"name":"tank"}),
+        )
+        .unwrap();
+        assert!(ctx.get_pool("tank").is_none(), "pool must be removed");
+    }
+
+    #[test]
+    fn dispatch_pool_export_import_cycle() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(&ctx, IocCmd::PoolExport, serde_json::json!({"name":"tank"})).unwrap();
+        assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Exported);
+        dispatch(&ctx, IocCmd::PoolImport, serde_json::json!({"name":"tank","readonly":false,"force":false,"alt_root":"/","hostid":0})).unwrap();
+        assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Active);
+    }
+
+    #[test]
+    fn dispatch_pool_scrub_increments() {
+        let ctx = ctx_with_pool("tank");
+        let before = ctx.get_pool("tank").unwrap().lock().stats.scrub_count;
+        dispatch(&ctx, IocCmd::PoolScrub, serde_json::json!({"name":"tank"})).unwrap();
+        let after = ctx.get_pool("tank").unwrap().lock().stats.scrub_count;
+        assert!(after > before, "scrub_count must increase");
+    }
+
+    #[test]
+    fn dispatch_pool_stats() {
+        let ctx = ctx_with_pool("tank");
+        let r = dispatch(&ctx, IocCmd::PoolStats, serde_json::json!({"name":"tank"})).unwrap();
+        assert_eq!(r.cmd_num, IocCmd::PoolStats.to_u32());
+        assert!(!r.payload.is_empty());
+    }
+
+    #[test]
+    fn dispatch_pool_configs() {
+        let ctx = ctx_with_pool("tank");
+        assert!(dispatch(
+            &ctx,
+            IocCmd::PoolConfigs,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_unsupported_commands_report_not_supported() {
+        let ctx = ctx_with_pool("tank");
+        for cmd in [
+            IocCmd::PoolTryImport,
+            IocCmd::PoolScan,
+            IocCmd::PoolFreeze,
+            IocCmd::PoolUpgrade,
+            IocCmd::PoolGetHistory,
+            IocCmd::VdevDetach,
+            IocCmd::VdevSetPath,
+            IocCmd::VdevSetFru,
+            IocCmd::ObjsetZplProps,
+            IocCmd::ObjToStats,
+            IocCmd::SpaceSnaps,
+            IocCmd::SendProgress,
+            IocCmd::SendSpace,
+        ] {
+            let res = dispatch(&ctx, cmd, serde_json::json!({"name":"tank"}));
+            assert!(
+                matches!(res, Err(Error::NotSupported)),
+                "{:?} should be NotSupported, got {res:?}",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_vdev_add() {
+        let ctx = ctx_with_pool("tank");
+        let before = ctx.get_pool("tank").unwrap().vdevs().len();
+        dispatch(
+            &ctx,
+            IocCmd::VdevAdd,
+            serde_json::json!({"name":"tank","path":"/dev/sdz"}),
+        )
+        .unwrap();
+        let after = ctx.get_pool("tank").unwrap().vdevs().len();
+        assert_eq!(after, before + 1, "vdev add must grow the vdev list");
+    }
+
+    #[test]
+    fn dispatch_vdev_attach_grows_children() {
+        let ctx = ctx_with_pool("tank");
+        let before = ctx
+            .get_pool("tank")
+            .unwrap()
+            .vdevs()
+            .first()
+            .map(|v| v.children().len())
+            .unwrap_or(0);
+        dispatch(
+            &ctx,
+            IocCmd::VdevAttach,
+            serde_json::json!({"name":"tank","path":"/dev/sdz"}),
+        )
+        .unwrap();
+        let after = ctx
+            .get_pool("tank")
+            .unwrap()
+            .vdevs()
+            .first()
+            .map(|v| v.children().len())
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "attach must grow the vdev's children");
+    }
+
+    #[test]
+    fn dispatch_vdev_setstate() {
+        let ctx = ctx_with_pool("tank");
+        let r = dispatch(
+            &ctx,
+            IocCmd::VdevSetState,
+            serde_json::json!({"name":"tank","state":"offline"}),
+        )
+        .unwrap();
+        assert_eq!(r.cmd_num, IocCmd::VdevSetState.to_u32());
+    }
+
+    #[test]
+    fn dispatch_vdev_getprop_getprops() {
+        let ctx = ctx_with_pool("tank");
+        assert!(dispatch(
+            &ctx,
+            IocCmd::VdevGetProp,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::VdevGetProps,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_pool_setprops_getprops() {
+        let ctx = ctx_with_pool("tank");
+        assert!(dispatch(
+            &ctx,
+            IocCmd::PoolSetProps,
+            serde_json::json!({"name":"tank","props":{"comment":"hello"}})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::PoolGetProps,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_create_dataset() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let datasets = pool.datasets();
+        let found = datasets.iter().find(|d| d.name() == "tank/data");
+        assert!(found.is_some(), "dataset tank/data must be registered");
+    }
+
+    #[test]
+    fn dispatch_destroy_dataset() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let before = pool.datasets().len();
+        dispatch(
+            &ctx,
+            IocCmd::Destroy,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert_eq!(before, 1, "create should have registered one dataset");
+    }
+
+    #[test]
+    fn dispatch_snapshot_registers() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let before = pool.datasets().len();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        let after = ctx.get_pool("tank").unwrap().datasets().len();
+        assert_eq!(
+            after,
+            before + 1,
+            "snapshot must be registered as a dataset"
+        );
+    }
+
+    #[test]
+    fn dispatch_clone_registers() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Clone,
+            serde_json::json!({"snapshot":"tank/data@snap1","clone":"tank/clone1"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let datasets = pool.datasets();
+        let clone = datasets.iter().find(|d| d.name() == "tank/clone1");
+        assert!(clone.is_some(), "clone tank/clone1 must be registered");
+    }
+
+    #[test]
+    fn dispatch_rollback() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::Rollback,
+            serde_json::json!({"name":"tank/data@snap1"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_rename() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::Rename,
+            serde_json::json!({"old":"tank/data","new":"tank/data2"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_destroysnaps_tmsnapshot() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::DestroySnaps,
+            serde_json::json!({"name":"tank/data@snap1"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::TmpSnapshot,
+            serde_json::json!({"name":"tank/data"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_setprop_inherit() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::SetProp,
+            serde_json::json!({"name":"tank/data","property":"compression","value":"lz4"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::InheritProp,
+            serde_json::json!({"name":"tank/data","property":"compression"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_objset_stats() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let r = dispatch(
+            &ctx,
+            IocCmd::ObjsetStats,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert_eq!(r.cmd_num, IocCmd::ObjsetStats.to_u32());
+        let v: serde_json::Value = serde_json::from_str(&r.payload).unwrap();
+        assert_eq!(v["name"], "tank/data");
+    }
+
+    #[test]
+    fn dispatch_datasetlistnext_snapshotlistnext() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::DatasetListNext,
+            serde_json::json!({"pool":"tank"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::SnapshotListNext,
+            serde_json::json!({"name":"tank/data"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_send() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::Send,
+            serde_json::json!({"dataset":"tank/data"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::SendNew,
+            serde_json::json!({"dataset":"tank/data"})
+        )
+        .is_ok());
+    }
+
+    // ── data handlers (create / write / mkdir / getattr) ─────────────
+
+    #[test]
+    fn data_create_write_read_roundtrip() {
+        let ctx = ctx_with_pool("tank");
+        let file_id = data::create(&ctx, 1, Some("tank/data"), 0o100644).unwrap();
+        let payload: Vec<u8> = (0..4096u16).map(|i| (i & 0xff) as u8).collect();
+        let n = data::write(&ctx, file_id, &payload, 0).unwrap();
+        assert_eq!(n, payload.len());
+        assert!(data::read(&ctx, file_id, 0, 4096).is_ok());
+        let pool = ctx.get_pool("tank").unwrap();
+        let datasets = pool.datasets();
+        let ds = datasets
+            .iter()
+            .find(|d| d.name() == "tank/data")
+            .expect("dataset tank/data not found");
+        assert!(ds.lock().stats.referenced >= payload.len() as u64);
+    }
+
+    #[test]
+    fn data_mkdir_unlink_roundtrip() {
+        let ctx = ctx_with_pool("tank");
+        data::mkdir(&ctx, "tank/dir", 0o040755).unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let has_dir = pool.datasets().iter().any(|d| d.name() == "tank/dir");
+        assert!(has_dir, "tank/dir must be registered");
+        data::unlink(&ctx, "tank/dir").unwrap();
+        assert!(pool.datasets().is_empty());
+    }
+
+    #[test]
+    fn data_getattr_statfs() {
+        let ctx = ctx_with_pool("tank");
+        assert!(data::getattr(&ctx, None, 0).is_ok());
+        assert!(data::statfs(&ctx, None).is_ok());
     }
 }

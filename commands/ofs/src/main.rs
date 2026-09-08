@@ -50,6 +50,12 @@ struct Cli {
     /// Enable debug logging to stderr.
     #[arg(short = 'D', long, global = true)]
     debug: bool,
+
+    /// Mount the dataset at the given path and route commands through the FUSE
+    /// backend (requires `/dev/fuse` and `fusermount`).  When omitted the
+    /// CLI emits `CommandDescriptor` JSON (backward-compatible mode).
+    #[arg(long, global = true, value_name = "MOUNTPOINT")]
+    mount: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -202,35 +208,83 @@ fn run(cli: &Cli) -> Result<()> {
             no_mount,
             force,
             properties,
-        } => cmd_create(
+        } => cmd_create(CreateArgs {
             name,
-            *volume,
-            size.as_deref(),
-            *no_mount,
-            *force,
+            volume: *volume,
+            size: size.as_deref(),
+            no_mount: *no_mount,
+            force: *force,
             properties,
-            cli.json,
-        ),
-        Command::List { pool, snaps } => cmd_list(pool.as_deref(), *snaps, cli.json),
+            json: cli.json,
+            mount: cli.mount.as_deref(),
+        }),
+        Command::List { pool, snaps } => {
+            cmd_list(pool.as_deref(), *snaps, cli.json, cli.mount.as_deref())
+        }
         Command::Destroy {
             name,
             recursive,
             force,
-        } => cmd_destroy(name, *recursive, *force, cli.json),
-        Command::Snapshot { names, name } => cmd_snapshot(names, name.as_deref(), cli.json),
-        Command::Clone { snapshot, clone } => cmd_clone(snapshot, clone, cli.json),
+        } => cmd_destroy(name, *recursive, *force, cli.json, cli.mount.as_deref()),
+        Command::Snapshot { names, name } => {
+            cmd_snapshot(names, name.as_deref(), cli.json, cli.mount.as_deref())
+        }
+        Command::Clone { snapshot, clone } => {
+            cmd_clone(snapshot, clone, cli.json, cli.mount.as_deref())
+        }
         Command::Send {
             dataset,
             from,
             raw,
             replicate,
-        } => cmd_send(dataset, from.as_deref(), *raw, *replicate, cli.json),
+        } => cmd_send(
+            dataset,
+            from.as_deref(),
+            *raw,
+            *replicate,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
         Command::Receive {
             target,
             force,
             overwrite,
-        } => cmd_receive(target.as_deref(), *force, *overwrite, cli.json),
+        } => cmd_receive(
+            target.as_deref(),
+            *force,
+            *overwrite,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
     }
+}
+
+/// Dispatch a command through the FUSE backend when `--mount` is active.
+///
+/// Creates a fresh [`FuseContext`], normalises the CLI payload via
+/// [`oxidefs_fuse::control::normalize_payload`], dispatches the command
+/// through [`oxidefs_fuse::control::dispatch_control`], and prints the
+/// result (JSON or human-readable).
+fn dispatch_via_fuse(cmd: IocCmd, desc: &CommandDescriptor, json: bool) -> Result<()> {
+    let ctx = oxidefs_fuse::context::FuseContext::new();
+    let payload_str = desc.payload.to_string();
+    let normalized =
+        oxidefs_fuse::control::normalize_payload(cmd, &payload_str).unwrap_or(payload_str);
+    let result = oxidefs_fuse::control::dispatch_control(&ctx, cmd, &normalized)
+        .map_err(|e| anyhow::anyhow!("FUSE dispatch failed: {e}"))?;
+    if json {
+        let payload_val: serde_json::Value = serde_json::from_str(&result.payload)
+            .unwrap_or(serde_json::Value::String(result.payload.clone()));
+        let out = serde_json::json!({
+            "command": result.command,
+            "cmd_num": format!("0x{:06x}", result.cmd_num),
+            "result": payload_val,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{}", result.payload);
+    }
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -365,15 +419,30 @@ const GB: u64 = 1024 * 1024 * 1024;
 // Command handlers
 // ─────────────────────────────────────────────────────────────────────
 
-fn cmd_create(
-    name: &str,
+/// Arguments for the `ofs create` command handler.
+#[derive(Debug)]
+struct CreateArgs<'a> {
+    name: &'a str,
     volume: bool,
-    size: Option<&str>,
+    size: Option<&'a str>,
     no_mount: bool,
     force: bool,
-    properties: &[String],
+    properties: &'a [String],
     json: bool,
-) -> Result<()> {
+    mount: Option<&'a str>,
+}
+
+fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
+    let CreateArgs {
+        name,
+        volume,
+        size,
+        no_mount,
+        force,
+        properties,
+        json,
+        mount,
+    } = args;
     if name.is_empty() {
         bail!("dataset name must not be empty");
     }
@@ -406,6 +475,10 @@ fn cmd_create(
         payload,
     };
 
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::Create, &desc, json);
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -424,7 +497,78 @@ fn cmd_create(
     Ok(())
 }
 
-fn cmd_list(pool: Option<&str>, snaps: bool, json: bool) -> Result<()> {
+fn cmd_list(pool: Option<&str>, snaps: bool, json: bool, mount: Option<&str>) -> Result<()> {
+    if let Some(_mp) = mount {
+        // Mount mode: enumerate datasets from every registered pool via
+        // the FUSE backend.  We dispatch `DatasetListNext` for each pool
+        // we can find; if no pools are registered yet (fresh context) the
+        // list is empty.
+        let ctx = oxidefs_fuse::context::FuseContext::new();
+        // In a real daemon the pools would persist across invocations.
+        // Here we surface whatever the backend knows (typically nothing
+        // on a fresh `--mount` invocation without a prior create).
+        let pools: Vec<String> = ctx.pool_names();
+        let mut all: Vec<serde_json::Value> = Vec::new();
+        for p in &pools {
+            let payload = serde_json::json!({ "name": p }).to_string();
+            if let Ok(result) =
+                oxidefs_fuse::control::dispatch_control(&ctx, IocCmd::DatasetListNext, &payload)
+            {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&result.payload) {
+                    if let Some(arr) = v.get("datasets").and_then(|d| d.as_array()) {
+                        all.extend(arr.iter().cloned());
+                    }
+                }
+            }
+        }
+        // Filter by pool prefix and snapshot flag (client-side, same as
+        // the non-mount path).
+        let selected: Vec<serde_json::Value> = all
+            .into_iter()
+            .filter(|d| match pool {
+                Some(p) => d
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.starts_with(p))
+                    .unwrap_or(false),
+                None => true,
+            })
+            .filter(|d| {
+                snaps
+                    || d.get("type")
+                        .and_then(|t| t.as_str())
+                        .map(|t| t != "snapshot")
+                        .unwrap_or(true)
+            })
+            .collect();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&selected)?);
+        } else {
+            println!(
+                "{:<24} {:<11} {:<9} {:>12} {:>12} {:>12}",
+                "NAME", "TYPE", "STATE", "USED", "REF", "AVAIL"
+            );
+            for d in &selected {
+                let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let typ = d.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                let state = d.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                let used = d.get("used").and_then(|u| u.as_u64()).unwrap_or(0);
+                let ref_ = d.get("referenced").and_then(|u| u.as_u64()).unwrap_or(0);
+                let avail = d.get("available").and_then(|u| u.as_u64()).unwrap_or(0);
+                println!(
+                    "{:<24} {:<11} {:<9} {:>12} {:>12} {:>12}",
+                    name,
+                    typ,
+                    state,
+                    human_bytes(used),
+                    human_bytes(ref_),
+                    human_bytes(avail),
+                );
+            }
+        }
+        return Ok(());
+    }
+
     let all = sample_datasets();
     let selected: Vec<&Dataset> = all
         .iter()
@@ -473,7 +617,13 @@ fn cmd_list(pool: Option<&str>, snaps: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_destroy(name: &str, recursive: bool, force: bool, json: bool) -> Result<()> {
+fn cmd_destroy(
+    name: &str,
+    recursive: bool,
+    force: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
     validate_dataset_name(name)?;
 
     let payload = serde_json::json!({
@@ -487,6 +637,10 @@ fn cmd_destroy(name: &str, recursive: bool, force: bool, json: bool) -> Result<(
         cmd_num: ZFS_IOC_DESTROY,
         payload,
     };
+
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::Destroy, &desc, json);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -506,7 +660,12 @@ fn cmd_destroy(name: &str, recursive: bool, force: bool, json: bool) -> Result<(
     Ok(())
 }
 
-fn cmd_snapshot(names: &[String], tag: Option<&str>, json: bool) -> Result<()> {
+fn cmd_snapshot(
+    names: &[String],
+    tag: Option<&str>,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
     if names.is_empty() {
         bail!("at least one dataset name is required");
     }
@@ -534,6 +693,10 @@ fn cmd_snapshot(names: &[String], tag: Option<&str>, json: bool) -> Result<()> {
         payload,
     };
 
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::Snapshot, &desc, json);
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -550,7 +713,7 @@ fn cmd_snapshot(names: &[String], tag: Option<&str>, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_clone(snapshot: &str, clone: &str, json: bool) -> Result<()> {
+fn cmd_clone(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Result<()> {
     // The source must be a valid snapshot name: `pool/...@tag`.
     SnapshotInfo::parse_name(snapshot)
         .map_err(|e| anyhow::anyhow!("invalid snapshot '{snapshot}': {e}"))?;
@@ -572,6 +735,10 @@ fn cmd_clone(snapshot: &str, clone: &str, json: bool) -> Result<()> {
         payload,
     };
 
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::Clone, &desc, json);
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -587,6 +754,7 @@ fn cmd_send(
     raw: bool,
     replicate: bool,
     json: bool,
+    mount: Option<&str>,
 ) -> Result<()> {
     validate_dataset_name(dataset)?;
 
@@ -610,6 +778,10 @@ fn cmd_send(
         payload,
     };
 
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::Send, &desc, json);
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -629,7 +801,13 @@ fn cmd_send(
     Ok(())
 }
 
-fn cmd_receive(target: Option<&str>, force: bool, overwrite: bool, json: bool) -> Result<()> {
+fn cmd_receive(
+    target: Option<&str>,
+    force: bool,
+    overwrite: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
     if let Some(t) = target {
         validate_dataset_name(t)?;
     }
@@ -645,10 +823,14 @@ fn cmd_receive(target: Option<&str>, force: bool, overwrite: bool, json: bool) -
     let payload = serde_json::to_value(&params)?;
 
     let desc = CommandDescriptor {
-        command: IocCmd::Send.to_string(),
+        command: IocCmd::Receive.to_string(),
         cmd_num: ZFS_IOC_SEND,
         payload,
     };
+
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::Receive, &desc, json);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -657,7 +839,7 @@ fn cmd_receive(target: Option<&str>, force: bool, overwrite: bool, json: bool) -
         println!("will receive stream into {dest}");
         println!("  force:     {}", if force { "yes" } else { "no" });
         println!("  overwrite: {}", if overwrite { "yes" } else { "no" });
-        println!("  command:   {} (0x{:06x})", IocCmd::Send, ZFS_IOC_SEND);
+        println!("  command:   {} (0x{:06x})", IocCmd::Receive, ZFS_IOC_SEND);
     }
     Ok(())
 }

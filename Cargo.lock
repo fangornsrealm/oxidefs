@@ -361,6 +361,7 @@ dependencies = [
  "env_logger",
  "log",
  "oxidefs-core",
+ "oxidefs-fuse",
  "oxidefs-ioctl",
  "serde",
  "serde_json",

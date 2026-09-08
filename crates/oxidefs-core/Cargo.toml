@@ -26,5 +26,13 @@ serde_json = { workspace = true }
 # Logging
 log = { workspace = true }
 
+[features]
+# `no_std` port (Phase 4.4): when enabled the crate builds without linking
+# `std`. `serde` is no_std-friendly and stays available in both modes; the
+# std-only crates (serde_json, anyhow, thiserror) remain linked (the build
+# target still provides std) but their use in this crate is gated behind
+# `#[cfg(not(feature = "no_std"))]`.
+no_std = []
+
 [dev-dependencies]
 env_logger = { workspace = true }
