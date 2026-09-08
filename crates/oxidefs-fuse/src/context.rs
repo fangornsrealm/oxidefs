@@ -9,9 +9,9 @@
 //! All state is `Arc<Mutex<…>>` so that multiple FUSE kernel worker
 //! threads can invoke handlers concurrently.
 
+use oxidefs_kernel::sync::{Arc, Mutex};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use oxidefs_safe::{SafeDataset, SafePool};
 

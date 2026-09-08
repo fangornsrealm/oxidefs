@@ -4,6 +4,7 @@ members = [
     "tools/oxidefs-analyze",
     "crates/oxidefs-core",
     "crates/oxidefs-ioctl",
+    "crates/oxidefs-kernel",
     "crates/oxidefs-safe",
     "crates/oxidefs-fuse",
     "commands/opool",
@@ -20,6 +21,7 @@ repository = "https://github.com/oxidecomputer/oxidefs"
 # Internal crates
 oxidefs-core = { path = "crates/oxidefs-core" }
 oxidefs-ioctl = { path = "crates/oxidefs-ioctl" }
+oxidefs-kernel = { path = "crates/oxidefs-kernel" }
 oxidefs-safe = { path = "crates/oxidefs-safe" }
 oxidefs-fuse = { path = "crates/oxidefs-fuse" }
 
@@ -37,6 +39,7 @@ regex = "1"
 # Kernel-related (for build/test harness, not for the actual module)
 bindgen = "0.69"
 cc = "1"
+spin = "0.10"
 
 [profile.dev]
 opt-level = 0

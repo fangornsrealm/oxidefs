@@ -24,7 +24,7 @@
 //! negative-errno result code plus an optional encoded reply payload
 //! (`Stat` / `Statfs` / `OpenReply` / raw data bytes).
 
-use std::sync::Arc;
+use oxidefs_kernel::sync::Arc;
 
 use oxidefs_core::dataset::{Dataset, DatasetType};
 use oxidefs_core::{DatasetId, Error, OxideResult};

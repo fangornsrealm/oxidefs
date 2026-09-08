@@ -1,0 +1,27 @@
+[package]
+name = "oxidefs-kernel"
+description = "OxideFS kernel integration: OS abstraction layer (memory allocation, sync primitives, logging, time) with Linux and FreeBSD backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "oxidefs_kernel"
+path = "src/lib.rs"
+
+[features]
+default = ["linux"]
+# OS backends (exactly one selected at build time)
+linux = []
+freebsd = []
+# `no_std` build for in-kernel use (requires a kernel-provided allocator)
+no_std = ["oxidefs-core/no_std", "dep:spin"]
+
+[dependencies]
+oxidefs-core = { workspace = true }
+log = { workspace = true }
+spin = { version = "0.10", optional = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }

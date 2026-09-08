@@ -5,7 +5,7 @@
 //! ioctl mechanism or directly) to execute a command against the
 //! in-memory pool registry.
 
-use std::sync::Arc;
+use oxidefs_kernel::sync::Arc;
 
 use oxidefs_core::dataset::{Dataset, DatasetProperty, DatasetType};
 use oxidefs_core::pool::{

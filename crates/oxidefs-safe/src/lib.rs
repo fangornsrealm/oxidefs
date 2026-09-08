@@ -55,10 +55,7 @@ use alloc::string::String;
 #[cfg(feature = "no_std")]
 use alloc::vec::Vec;
 
-#[cfg(feature = "no_std")]
-use crate::sync::{Arc, Mutex, MutexGuard};
-#[cfg(not(feature = "no_std"))]
-use std::sync::{Arc, Mutex, MutexGuard};
+use oxidefs_kernel::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use oxidefs_core::dataset::{Dataset, DatasetState, DatasetType};
 use oxidefs_core::error::OxideResult;
@@ -73,255 +70,9 @@ use oxidefs_core::vdev::{Vdev, VdevRole, VdevState};
 // (Core types are already imported via `use oxidefs_core::types::{...}` above;
 //  downstream crates should import directly from `oxidefs_core`.)
 
-// ─────────────────────────────────────────────────────────────────────
-// no_std sync primitives (Phase 4.5)
-// ─────────────────────────────────────────────────────────────────────
-//
-// In `no_std` mode (kernel module) we replace `std::sync::{Arc, Mutex}`
-// with:
-//   * `Arc<T>`     – a custom reference-counted shared pointer backed by
-//                    `core::sync::atomic` + `alloc::alloc`.
-//   * `Mutex<T>`   – `spin::Mutex<T>` (lock-free, no `std` needed).
-//
-// In std mode these are simply re-exports of the `std::sync` equivalents
-// so that the rest of the crate code is unchanged.
-
-#[cfg(feature = "no_std")]
-pub mod sync {
-    use core::alloc::Layout;
-    use core::fmt;
-    use core::marker::PhantomData;
-    use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    // ── Arc ──────────────────────────────────────────────────────────
-
-    /// A reference-counted, thread-safe shared pointer (no_std equivalent
-    /// of `std::sync::Arc`).
-    ///
-    /// # Safety model
-    ///
-    /// * `Arc` is only `Send + Sync` when `T: Send + Sync`.
-    /// * The refcount is managed with `AtomicUsize`; the allocation is
-    ///   freed when the count reaches zero.
-    struct ArcInner<T> {
-        count: AtomicUsize,
-        data: T,
-    }
-
-    pub struct Arc<T> {
-        ptr: NonNull<ArcInner<T>>,
-    }
-
-    impl<T> Clone for Arc<T> {
-        fn clone(&self) -> Self {
-            // SAFETY: we hold a valid pointer; the atomic increment is
-            //         thread-safe.  A count of 0 would mean the object was
-            //         already freed (use-after-free), which is UB by
-            //         contract.
-            let old = unsafe { self.ptr.as_ref().count.fetch_add(1, Ordering::Relaxed) };
-            debug_assert!(old > 0, "Arc clone on already-freed object");
-            Self { ptr: self.ptr }
-        }
-    }
-
-    impl<T> Drop for Arc<T> {
-        fn drop(&mut self) {
-            let old = unsafe { self.ptr.as_ref().count.fetch_sub(1, Ordering::AcqRel) };
-            if old == 1 {
-                // Last reference: deallocate.
-                // SAFETY: we own the last reference; `ptr` is a valid,
-                //         aligned allocation of `ArcInner<T>`; the object
-                //         is dropped before the backing memory is freed.
-                unsafe {
-                    let inner = self.ptr.as_ptr();
-                    core::ptr::drop_in_place(&mut (*inner).data);
-                    let layout = Layout::new::<ArcInner<T>>();
-                    let ptr = inner as *mut u8;
-                    alloc::alloc::dealloc(ptr, layout);
-                }
-            }
-        }
-    }
-
-    // SAFETY: the atomic refcount is thread-safe; data access is guarded
-    //         by the caller (we never expose `&mut T` from Arc alone).
-    unsafe impl<T: Send + Sync> Send for Arc<T> {}
-    unsafe impl<T: Send + Sync> Sync for Arc<T> {}
-
-    impl<T: fmt::Debug> fmt::Debug for Arc<T> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            // SAFETY: `ptr` is a valid reference while the `Arc` is alive.
-            write!(f, "Arc({:?})", unsafe { &(*self.ptr.as_ptr()).data })
-        }
-    }
-
-    impl<T: fmt::Display> fmt::Display for Arc<T> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            // SAFETY: `ptr` is a valid reference while the `Arc` is alive.
-            write!(f, "{}", unsafe { &(*self.ptr.as_ptr()).data })
-        }
-    }
-
-    impl<T> core::ops::Deref for Arc<T> {
-        type Target = T;
-
-        fn deref(&self) -> &T {
-            // SAFETY: `ptr` is a valid reference while the `Arc` is alive.
-            unsafe { &(*self.ptr.as_ptr()).data }
-        }
-    }
-
-    impl<T> core::ops::DerefMut for Arc<T> {
-        fn deref_mut(&mut self) -> &mut T {
-            // SAFETY: the caller guarantees exclusive mutable access
-            //         (e.g. through a `MutexGuard`).
-            unsafe { &mut (*self.ptr.as_ptr()).data }
-        }
-    }
-
-    impl<T> Arc<T> {
-        /// Create a new `Arc` with the given value.
-        #[must_use]
-        pub fn new(value: T) -> Self {
-            let layout = Layout::new::<ArcInner<T>>();
-            // SAFETY: the layout is well-formed (non-zero size, valid
-            //         alignment).  `handle_alloc_error` is called on a
-            //         null result.
-            let mem = unsafe { alloc::alloc::alloc(layout) } as *mut ArcInner<T>;
-            if mem.is_null() {
-                alloc::alloc::handle_alloc_error(layout);
-            }
-            // SAFETY: `mem` is valid, aligned, and freshly allocated.
-            unsafe {
-                core::ptr::write(
-                    mem,
-                    ArcInner {
-                        count: AtomicUsize::new(1),
-                        data: value,
-                    },
-                );
-            }
-            // SAFETY: `mem` is a valid, aligned, non-null allocation.
-            Self {
-                ptr: unsafe { NonNull::new_unchecked(mem) },
-            }
-        }
-
-        /// Get a raw pointer to the contained value.
-        #[must_use]
-        pub fn as_ptr(&self) -> *const T {
-            // SAFETY: `ptr` is a valid reference while the `Arc` is alive.
-            let data = unsafe { &(*self.ptr.as_ptr()).data };
-            data as *const T
-        }
-
-        /// Number of strong references held by `Arc` handles.
-        #[must_use]
-        pub fn strong_count(&self) -> usize {
-            // SAFETY: `ptr` is a valid reference while the `Arc` is alive.
-            unsafe { self.ptr.as_ref().count.load(Ordering::Relaxed) }
-        }
-    }
-
-    // ── Mutex ────────────────────────────────────────────────────────
-
-    /// A mutex in no_std mode.  Uses `spin::Mutex` internally.
-    ///
-    /// The `lock` method is infallible (matching `std::sync::Mutex`),
-    /// and `try_lock` returns `Result<MutexGuard, TryLockError>` to
-    /// match the std signature so that `.expect(...)` callsites compile
-    /// in both modes.
-    pub struct Mutex<T> {
-        inner: spin::Mutex<T>,
-    }
-
-    impl<T> fmt::Debug for Mutex<T> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_tuple("Mutex").finish()
-        }
-    }
-
-    impl<T> Mutex<T> {
-        /// Create a new mutex.
-        #[must_use]
-        pub fn new(value: T) -> Self {
-            Self {
-                inner: spin::Mutex::new(value),
-            }
-        }
-
-        /// Lock the mutex, blocking until available.
-        ///
-        /// In no_std mode the mutex can never be poisoned, so this is
-        /// infallible.
-        #[must_use]
-        pub fn lock(&self) -> MutexGuard<'_, T> {
-            MutexGuard {
-                guard: self.inner.lock(),
-                _phantom: PhantomData,
-            }
-        }
-
-        /// Try to lock the mutex without blocking.
-        pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryLockError> {
-            match self.inner.try_lock() {
-                Some(g) => Ok(MutexGuard {
-                    guard: g,
-                    _phantom: PhantomData,
-                }),
-                None => Err(TryLockError),
-            }
-        }
-    }
-
-    /// Error returned by `Mutex::try_lock` when the mutex is held by
-    /// another thread (no_std-mode equivalent of
-    /// `std::sync::TryLockError`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct TryLockError;
-
-    impl core::fmt::Display for TryLockError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "lock is poisoned or held by another thread")
-        }
-    }
-
-    /// Lock guard returned by `Mutex::lock` / `Mutex::try_lock`.
-    pub struct MutexGuard<'a, T> {
-        guard: spin::MutexGuard<'a, T>,
-        _phantom: PhantomData<&'a ()>,
-    }
-
-    impl<'a, T> MutexGuard<'a, T> {
-        /// No-op in no_std mode (spin mutexes cannot be poisoned).
-        /// Present so that `.lock().expect("…")` call-sites compile
-        /// identically in both std and no_std builds.
-        #[must_use]
-        pub fn expect(self, _msg: &str) -> Self {
-            self
-        }
-    }
-
-    impl<T> core::ops::Deref for MutexGuard<'_, T> {
-        type Target = T;
-        fn deref(&self) -> &T {
-            &self.guard
-        }
-    }
-
-    impl<T> core::ops::DerefMut for MutexGuard<'_, T> {
-        fn deref_mut(&mut self) -> &mut T {
-            &mut self.guard
-        }
-    }
-
-    impl<T: fmt::Debug> fmt::Debug for MutexGuard<'_, T> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "MutexGuard({:?})", &*self.guard)
-        }
-    }
-}
+// Synchronization primitives (Arc, Mutex, MutexGuard, TryLockError) are
+// provided by `oxidefs-kernel::sync`, which works identically in std
+// (userspace) and no_std (in-kernel) builds.
 
 // ─────────────────────────────────────────────────────────────────────
 // Helper: shared-mutex cell
@@ -368,8 +119,8 @@ impl<T> SharedCell<T> {
     }
 
     /// Try to lock (non-blocking).
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        self.inner.try_lock().ok()
+    pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryLockError> {
+        self.inner.try_lock()
     }
 
     /// Replace the value.
@@ -485,8 +236,8 @@ impl SafePool {
     }
 
     /// Try to lock (non-blocking).
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, Pool>> {
-        self.inner.try_lock().ok()
+    pub fn try_lock(&self) -> Result<MutexGuard<'_, Pool>, TryLockError> {
+        self.inner.try_lock()
     }
 
     /// Add a child vdev.
@@ -1030,10 +781,10 @@ mod tests {
         let cell = SharedCell::new(42u64);
         let _guard = cell.lock();
         // While the lock is held, try_lock should fail
-        assert!(cell.try_lock().is_none());
+        assert!(cell.try_lock().is_err());
         // After releasing, it should succeed
         drop(_guard);
-        assert!(cell.try_lock().is_some());
+        assert!(cell.try_lock().is_ok());
     }
 
     // -- SafePool ----------------------------------------------------------

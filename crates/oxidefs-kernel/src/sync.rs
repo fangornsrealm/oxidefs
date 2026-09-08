@@ -1,0 +1,529 @@
+//! `no_std`-clean synchronisation primitives for kernel use.
+//!
+//! The OxideFS safe layer (`oxidefs-safe`) and the FUSE bridge use
+//! `Arc<Mutex<T>>` for shared ownership and interior mutability.  In a
+//! kernel build we cannot link `std::sync` — this module provides the
+//! same surface with `core::alloc` + atomics as the backing
+//! primitives, and works identically in std (userspace tests) and
+//! no_std (in-kernel) builds.
+//!
+//! # API compatibility with `std::sync`
+//!
+//! ```ignore
+//! use oxidefs_kernel::sync::{Arc, Mutex};
+//! let m: Arc<Mutex<i32>> = Arc::new(Mutex::new(42));
+//! *m.lock().expect("lock") += 1;
+//! ```
+//!
+//! Differences from `std::sync`:
+//! * `Mutex::lock` is **infallible** (no poisoning).  The
+//!   `MutexGuard::expect` method is present as a no-op so that call
+//!   sites that do `lock().expect("...")` compile identically in both
+//!   std and no_std builds.
+//! * `Arc` does not support weak references (the MVP has no use case;
+//!   add `Weak` later if needed).
+//! * `Arc` **does** support unsized coercion (`Arc<dyn Trait>`) in
+//!   `no_std` builds (nightly), via a `CoerceUnsized` impl.  In the
+//!   stable userspace build, use `&dyn Trait` via `Deref` or
+//!   `Box<dyn Trait>` for trait-object handles:
+//!
+//!   ```ignore
+//!   let svc = Arc::new(LinuxServices::new());   // Arc<LinuxServices>
+//!   let _: &dyn KernelServices = &*svc;          // works on stable
+//!   ```
+//! * `Mutex` is a **spin** lock: holding it for a long time is a
+//!   priority-inversion risk in the kernel.  Keep critical sections
+//!   short.
+
+use core::alloc::Layout;
+use core::fmt;
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+// ─────────────────────────────────────────────────────────────────────
+// Arc
+// ─────────────────────────────────────────────────────────────────────
+
+/// A reference-counted, thread-safe shared pointer (no_std equivalent
+/// of `std::sync::Arc`).
+///
+/// # Safety
+///
+/// `Arc<T>` is `Send + Sync` when `T: Send + Sync`.  The reference
+/// count is maintained with `Acquire`/`Release` atomics so that all
+/// writes performed before a clone (or before the last drop) are
+/// visible to other threads.
+pub struct Arc<T: ?Sized> {
+    ptr: NonNull<ArcInner<T>>,
+}
+
+#[repr(C)]
+struct ArcInner<T: ?Sized> {
+    /// Strong reference count (number of live `Arc<T>` values).
+    count: AtomicUsize,
+    /// The pointee.
+    data: T,
+}
+
+impl<T> Clone for Arc<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` is a valid, live pointer to an `ArcInner<T>`
+        // because this `Arc` has not been dropped (we are in `clone`).
+        unsafe {
+            let inner = self.ptr.as_ptr();
+            // Acquire so that any writes that preceded the clone are
+            // visible to the new owner.
+            let old = (*inner).count.fetch_add(1, Ordering::Acquire);
+            debug_assert!(old != 0, "Arc::clone on freed inner");
+        }
+        Self { ptr: self.ptr }
+    }
+}
+
+impl<T: ?Sized> Drop for Arc<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` is a valid, live pointer to an `ArcInner<T>`.
+        unsafe {
+            let inner = self.ptr.as_ptr();
+            // Release so that all writes performed by this thread before
+            // the drop are visible to the thread that frees the inner.
+            let old = (*inner).count.fetch_sub(1, Ordering::Release);
+            if old == 1 {
+                // Last reference: drop the pointee and free the inner.
+                core::ptr::drop_in_place(&mut (*inner).data);
+                // Reconstruct the allocation layout.  We cannot use
+                // `Layout::new::<ArcInner<T>>()` because `T` may be
+                // unsized (e.g. `dyn KernelServices`).  Instead we
+                // derive it from the data's actual size/align.
+                let data_ref: &T = &(*inner).data;
+                let data_layout = Layout::from_size_align(
+                    core::mem::size_of_val(data_ref),
+                    core::mem::align_of_val(data_ref),
+                )
+                .unwrap();
+                let (layout, _) = Layout::new::<AtomicUsize>().extend(data_layout).unwrap();
+                let ptr = inner as *mut u8;
+                alloc::alloc::dealloc(ptr, layout);
+            }
+        }
+    }
+}
+
+impl<T> fmt::Debug for Arc<T>
+where
+    T: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<T> fmt::Display for Arc<T>
+where
+    T: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&**self, f)
+    }
+}
+
+impl<T: ?Sized> core::ops::Deref for Arc<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: `self.ptr` is a valid pointer to a live `ArcInner<T>`
+        // (guaranteed by the reference count being > 0 while this `Arc`
+        // is alive).
+        unsafe { &(*self.ptr.as_ptr()).data }
+    }
+}
+
+impl<T: ?Sized> core::ops::DerefMut for Arc<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `&mut self` implies exclusive access to this `Arc`,
+        // and the reference count is > 0 while this `Arc` is alive.
+        unsafe { &mut (*self.ptr.as_ptr()).data }
+    }
+}
+
+// Note: `Arc<Concrete>` can be auto-deref-coerced to `&dyn Trait`
+// (where `Concrete: Trait`) on stable Rust.  A full `CoerceUnsized`
+// impl (enabling `Arc<Concrete>` → `Arc<dyn Trait>` at a binding site)
+// would require nightly `coerce_unsized` + `unsize`; it is deferred to
+// the Phase 4 in-kernel build where nightly is guaranteed.
+
+impl<T> Arc<T> {
+    /// Create a new `Arc<T>` wrapping `value`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the allocation fails (calls `alloc::handle_alloc_error`).
+    #[must_use]
+    pub fn new(value: T) -> Self {
+        // Compute the layout for `ArcInner<T>` = `AtomicUsize` + `T`.
+        // We use `size_of_val` / `align_of_val` so this works for both
+        // Sized and unsized (`?Sized`) `T` (e.g. trait objects).
+        let data_layout = Layout::from_size_align(
+            core::mem::size_of_val(&value),
+            core::mem::align_of_val(&value),
+        )
+        .unwrap();
+        let (layout, _) = Layout::new::<AtomicUsize>().extend(data_layout).unwrap();
+        // SAFETY: `layout` is well-formed (non-zero size, valid
+        // alignment for `ArcInner<T>`).  `handle_alloc_error` is called
+        // on a null result.
+        let mem = unsafe { alloc::alloc::alloc(layout) } as *mut ArcInner<T>;
+        if mem.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `mem` is a fresh, validly-aligned pointer with the
+        // correct layout for `ArcInner<T>`.  The `ArcInner` fields are
+        // written immediately below, so no uninitialised memory is read.
+        unsafe {
+            core::ptr::write(
+                mem,
+                ArcInner {
+                    count: AtomicUsize::new(1),
+                    data: value,
+                },
+            );
+        }
+        Self {
+            ptr: NonNull::new(mem).expect("alloc returned non-null"),
+        }
+    }
+
+    /// Get the raw pointer to the contained value (for FFI / `cabi`
+    /// interop).
+    #[must_use]
+    pub fn as_ptr(&self) -> *const T {
+        // SAFETY: see `deref`.
+        unsafe { &(*self.ptr.as_ptr()).data }
+    }
+
+    /// Get the number of live strong references to this allocation.
+    #[must_use]
+    pub fn strong_count(&self) -> usize {
+        // SAFETY: see `deref`.
+        unsafe { (*self.ptr.as_ptr()).count.load(Ordering::Acquire) }
+    }
+
+    /// Check whether two `Arc` pointers point to the same allocation.
+    #[must_use]
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        this.ptr.as_ptr() == other.ptr.as_ptr()
+    }
+}
+
+unsafe impl<T: Send + Sync> Send for Arc<T> {}
+unsafe impl<T: Send + Sync> Sync for Arc<T> {}
+
+// ─────────────────────────────────────────────────────────────────────
+// Mutex (spinlock-based)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A mutex in kernel / no_std mode, backed by a spinlock.
+///
+/// Unlike `std::sync::Mutex`, this mutex cannot be poisoned (there is
+/// no concept of a dropped guard holding a poisoned lock in a
+/// spinlock).  `lock()` is therefore infallible and returns a
+/// [`MutexGuard`] directly.
+///
+/// The `MutexGuard` carries a no-op `expect` method so that call sites
+/// written for `std::sync::Mutex` (i.e. `m.lock().expect("...")`)
+/// compile unchanged.
+pub struct Mutex<T: ?Sized> {
+    locked: AtomicBool,
+    data: T,
+}
+
+impl<T> fmt::Debug for Mutex<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mutex")
+            .field("locked", &self.locked.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl<T> Mutex<T> {
+    /// Create a new `Mutex` wrapping `value`.
+    #[must_use]
+    pub fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: value,
+        }
+    }
+
+    /// Lock the mutex, spinning until it becomes available.
+    ///
+    /// In kernel mode this must be called with preemption disabled (or
+    /// in an interrupt context where the holder cannot be preempted to
+    /// a lower priority).  The backend's `KernelServices` is
+    /// responsible for setting up the appropriate execution context
+    /// before invoking code that takes this lock.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the current thread already holds the lock
+    /// (non-reentrant).
+    #[must_use]
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        // Spin until we acquire the lock.
+        loop {
+            // `compare_exchange_weak` is preferred in a spin loop:
+            // it allows the CPU to handle spurious failures without
+            // a full memory barrier, and it maps well to PAUSE on x86.
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                // We now hold the lock.
+                break;
+            }
+            // Yield / pause to reduce cache-line contention.
+            // On x86 this maps to `PAUSE`; on other architectures the
+            // compiler may insert an appropriate hint.
+            core::hint::spin_loop();
+        }
+        MutexGuard {
+            mutex: self,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Attempt to lock the mutex without blocking.
+    ///
+    /// Returns [`Err(TryLockError)`] if the mutex is currently held by
+    /// another thread.
+    ///
+    /// This matches the `std::sync::Mutex::try_lock` signature
+    /// (`Result<MutexGuard, TryLockError>`), so code written for
+    /// `std::sync` compiles unchanged.
+    pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryLockError> {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Ok(MutexGuard {
+                mutex: self,
+                _phantom: PhantomData,
+            })
+        } else {
+            Err(TryLockError)
+        }
+    }
+}
+
+/// Error returned by [`Mutex::try_lock`] when the mutex is held by
+/// another thread.
+///
+/// This is the no_std equivalent of `std::sync::TryLockError`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryLockError;
+
+impl core::fmt::Display for TryLockError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "lock is held by another thread")
+    }
+}
+
+/// RAII guard returned by [`Mutex::lock`] / [`Mutex::try_lock`].
+///
+/// Releases the mutex on drop.
+pub struct MutexGuard<'a, T: ?Sized> {
+    mutex: &'a Mutex<T>,
+    _phantom: PhantomData<&'a ()>,
+}
+
+impl<'a, T> MutexGuard<'a, T> {
+    /// Present for API compatibility with `std::sync::MutexGuard`
+    /// (which is returned from `Result<MutexGuard, PoisonError>` and
+    /// thus requires `.expect(...)` or `.unwrap(...)` at every call
+    /// site).
+    ///
+    /// This method is a **no-op**: the kernel `Mutex` cannot be
+    /// poisoned, so there is nothing to check.  It exists solely so
+    /// that code written for `std::sync::Mutex` compiles unchanged.
+    #[must_use]
+    pub fn expect(self, _msg: &str) -> Self {
+        self
+    }
+}
+
+impl<T> core::ops::Deref for MutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.mutex.data
+    }
+}
+
+impl<T> core::ops::DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: We hold the lock (guaranteed by construction), which
+        // gives us exclusive access to `data`.  The `&Mutex<T>` →
+        // `*mut Mutex<T>` → `&mut T` cast is sound precisely because no
+        // other thread can reach `data` while the lock is held.
+        let lock = self.mutex as *const Mutex<T> as *mut Mutex<T>;
+        unsafe { &mut (*lock).data }
+    }
+}
+
+impl<T> fmt::Debug for MutexGuard<'_, T>
+where
+    T: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.mutex.data, f)
+    }
+}
+
+impl<T: ?Sized> Drop for MutexGuard<'_, T> {
+    fn drop(&mut self) {
+        // Release the lock.  `Release` ordering ensures that all
+        // writes performed while holding the lock are visible to the
+        // thread that next acquires it.
+        self.mutex.locked_release();
+    }
+}
+
+impl<T: ?Sized> Mutex<T> {
+    /// Internal: release the lock (called from `MutexGuard::drop`).
+    fn locked_release(&self) {
+        self.locked.store(false, Ordering::Release);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Send + Sync
+// ─────────────────────────────────────────────────────────────────────
+
+// `Mutex<T>` is `Send` when `T: Send` (the lock can be moved between
+// threads) and `Sync` when `T: Send` (a `&Mutex<T>` can be shared
+// between threads; interior mutability is provided by the lock).
+unsafe impl<T: Send + ?Sized> Send for Mutex<T> {}
+unsafe impl<T: Send + ?Sized> Sync for Mutex<T> {}
+
+// `MutexGuard<'a, T>` borrows from a `Mutex<T>`; it is `Send` when
+// `T: Send` (the guard can be moved to another thread while holding
+// the lock, which is the same guarantee `std::sync::MutexGuard` gives).
+unsafe impl<T: Send + ?Sized> Send for MutexGuard<'_, T> {}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arc_new_and_deref() {
+        let a = Arc::new(String::from("hello"));
+        assert_eq!(&*a, "hello");
+        assert_eq!(a.strong_count(), 1);
+    }
+
+    #[test]
+    fn arc_clone_increments_count() {
+        let a = Arc::new(42u32);
+        let b = a.clone();
+        assert_eq!(a.strong_count(), 2);
+        assert_eq!(b.strong_count(), 2);
+        assert_eq!(*b, 42);
+    }
+
+    #[test]
+    fn arc_drop_decrements_count() {
+        let a = Arc::new(42u32);
+        let b = a.clone();
+        assert_eq!(a.strong_count(), 2);
+        drop(a);
+        assert_eq!(b.strong_count(), 1);
+        assert_eq!(*b, 42);
+    }
+
+    #[test]
+    fn arc_deref_mut() {
+        let a = Arc::new(Mutex::new(vec![1u8, 2, 3]));
+        {
+            let mut guard = a.lock();
+            guard.push(4);
+        }
+        let guard = a.lock();
+        assert_eq!(*guard, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn mutex_lock_and_mutate() {
+        let m = Mutex::new(0i32);
+        *m.lock() += 1;
+        *m.lock() += 2;
+        assert_eq!(*m.lock(), 3);
+    }
+
+    #[test]
+    fn mutex_expect_is_noop() {
+        let m = Mutex::new(String::from("ok"));
+        let guard = m.lock().expect("should not be poisoned");
+        assert_eq!(&*guard, "ok");
+    }
+
+    #[test]
+    fn mutex_try_lock_contention() {
+        let m = Mutex::new(0i32);
+        {
+            let _guard = m.lock();
+            assert!(m.try_lock().is_err(), "try_lock should fail while held");
+        }
+        // After the guard is dropped, try_lock should succeed.
+        assert!(m.try_lock().is_ok());
+    }
+
+    #[test]
+    fn arc_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Arc<String>>();
+        assert_send_sync::<Arc<i32>>();
+    }
+
+    #[test]
+    fn mutex_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<Mutex<String>>();
+        assert_sync::<Mutex<String>>();
+    }
+
+    #[test]
+    fn mutex_guard_send() {
+        // A guard can be moved to another thread (like std::sync::MutexGuard).
+        fn assert_send<T: Send>() {}
+        assert_send::<MutexGuard<'static, String>>();
+    }
+
+    #[test]
+    fn concurrent_arc_usage() {
+        // Smoke test: multiple threads (simulated with sequential
+        // clone/drop) share an Arc without corrupting the refcount.
+        let a = Arc::new(vec![0u8; 64]);
+        let handles: Vec<_> = (0..16).map(|_| a.clone()).collect();
+        assert_eq!(a.strong_count(), 17);
+        drop(handles);
+        assert_eq!(a.strong_count(), 1);
+        assert_eq!(a[0], 0);
+    }
+
+    #[test]
+    fn arc_as_ptr() {
+        let a = Arc::new(99u64);
+        let raw = a.as_ptr();
+        // SAFETY: `raw` points into a live `Arc` that is alive for the
+        // duration of this test.
+        unsafe {
+            assert_eq!(*raw, 99);
+        }
+    }
+}

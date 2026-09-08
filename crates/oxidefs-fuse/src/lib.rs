@@ -531,7 +531,7 @@ mod tests {
                 format!("/dev/{name}0"),
                 VdevRole::Data,
             ));
-            sp.push_vdev(std::sync::Arc::new(vdev));
+            sp.push_vdev(oxidefs_kernel::sync::Arc::new(vdev));
             ctx.register_pool(sp);
         }
         ctx

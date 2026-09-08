@@ -444,6 +444,7 @@ dependencies = [
  "log",
  "oxidefs-core",
  "oxidefs-ioctl",
+ "oxidefs-kernel",
  "oxidefs-safe",
  "serde",
  "serde_json",
@@ -465,6 +466,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidefs-kernel"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "oxidefs-core",
+ "spin",
+]
+
+[[package]]
 name = "oxidefs-safe"
 version = "0.1.0"
 dependencies = [
@@ -472,7 +483,7 @@ dependencies = [
  "env_logger",
  "log",
  "oxidefs-core",
- "spin",
+ "oxidefs-kernel",
  "thiserror 1.0.69",
 ]
 
