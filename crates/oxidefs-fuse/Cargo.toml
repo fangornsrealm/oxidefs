@@ -1,0 +1,29 @@
+[package]
+name = "oxidefs-fuse"
+description = "OxideFS FUSE interface — bridges FUSE/IOC commands to the safe Rust core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors = ["OxideFS Developers"]
+keywords = ["filesystem", "zfs", "fuse"]
+categories = ["filesystem", "os"]
+
+[lib]
+name = "oxidefs_fuse"
+crate-type = ["rlib"]
+
+[dependencies]
+oxidefs-core = { workspace = true }
+oxidefs-ioctl = { workspace = true }
+oxidefs-safe = { workspace = true }
+
+libc = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }
+serde_json = { workspace = true }

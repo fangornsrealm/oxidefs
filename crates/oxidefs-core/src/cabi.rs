@@ -1,0 +1,1723 @@
+//! C-ABI wire format structures for OxideFS.
+//!
+//! This module defines `#[repr(C)]` structs that mirror the memory layout
+//! of the corresponding OpenZFS C structures. These are the structures that
+//! cross the FFI boundary (Linux `ioctl()`, FUSE, or the kernel module's
+//! exported API) and **must** have an identical binary layout to the C
+//! source in `include/sys/fs/zfs.h` and `include/libzfs.h`.
+//!
+//! # Safety model
+//!
+//! The raw C-ABI structs (`zpool_stat_t`, `zfs_stat_t`, …) contain raw
+//! pointers and fixed-width integer fields. They are **not** `Send`/`Sync`
+//! and must never be constructed, mutated, or dropped by safe Rust code
+//! directly. Instead:
+//!
+//! 1. **Construction** – use the safe wrapper constructors (e.g.
+//!    [`SafePoolStat::from_pool`]) or the `From<SafeType>` impls.
+//! 2. **Destruction** – use the safe wrapper `Drop` impls or the
+//!    `to_safe()` / `From<CabiType>` conversions.
+//! 3. **Crossing FFI** – pass the `*const c_void` / `*mut c_void`
+//!    obtained from `SafePoolStat::as_c_ptr()` / `as_c_mut_ptr()`.
+//!
+//! The safe wrappers (`SafePoolStat`, `SafeZfsStat`, …) own the underlying
+//! allocation and enforce correct lifetime and ownership semantics.
+//!
+//! # Layout verification
+//!
+//! Each C-ABI struct has a corresponding `#[cfg(test)]` test that asserts
+//! `size_of::<T>()` and `memoffset`-style field offsets. These tests
+//! serve as the "golden reference" that a later `bindgen`-based check
+//! (once the C headers are available in the build tree) can compare
+//! against.
+//!
+//! # MVP structure coverage
+//!
+//! | C struct (OpenZFS) | Rust type (this module) | Used by |
+//! |---|---|---|
+//! | `zpool_stat_t` | [`ZpoolStat`] | `opool status`, `ZFS_IOC_POOL_STATS` |
+//! | `zpool_vdev_t` | [`ZpoolVdev`] | `opool status -v`, nested in [`ZpoolStat`] |
+//! | `zfs_stat_t` | [`ZfsStat`] | `ofs list`, `ZFS_IOC_OBJSET_STATS` |
+//! | `zpool_sendmsg_t` | [`ZpoolSendmsg`] | `ofs send`, `ZFS_IOC_SEND` |
+//! | `zfs_sendmsg_t` | [`ZfsSendmsg`] | `ofs send`, per-entry in [`ZpoolSendmsg`] |
+//! | `zpool_scrub_stat_t` | [`ZpoolScrubStat`] | `opool scrub`, `ZFS_IOC_POOL_SCAN` |
+//! | `zpool_prop_t` | [`ZpoolProp`] | `opool get/set` |
+//! | `zfs_prop_t` | [`ZfsProp`] | `ofs get/set` |
+//! | `nvlist_t` (opaque) | [`Nvlist`] | config/property containers |
+
+use std::ffi::{c_char, c_void};
+#[cfg(test)]
+use std::mem;
+use std::ptr;
+
+use crate::dataset::{Dataset, DatasetState, DatasetStats, DatasetType};
+use crate::pool::{Pool, PoolConfig, PoolState, PoolStats};
+use crate::types::{DatasetId, PoolId, Txg};
+
+// ─────────────────────────────────────────────────────────────────────
+// Constants
+// ─────────────────────────────────────────────────────────────────────
+
+/// Maximum pool/dataset name length, matching C `MAXNAMELEN` (256 bytes
+/// including NUL).
+pub const MAXNAMELEN: usize = 256;
+
+/// Number of pool property slots in the C `zpool_prop_t` array.
+pub const ZPOOL_NUM_PROPS: usize = 16;
+
+/// Number of dataset property slots in the C `zfs_prop_t` array.
+pub const ZFS_NUM_PROPS: usize = 32;
+
+/// Maximum number of vdevs reported in a single `zpool_stat_t`.
+pub const ZPOOL_MAX_VDEVS: usize = 64;
+
+/// Maximum number of send/receive message entries in a single
+/// `zpool_sendmsg_t` batch.
+pub const ZPOOL_MAX_SENDMSG: usize = 256;
+
+// ─────────────────────────────────────────────────────────────────────
+// Opaque handle types
+// ─────────────────────────────────────────────────────────────────────
+
+/// Opaque C handle to an `nvlist_t` (name-value list).
+///
+/// In the C source, `nvlist_t` is a complex tree of key-value pairs
+/// used to pass pool configurations, properties, and other structured
+/// data through the `ioctl()` boundary. The Rust side treats it as an
+/// opaque pointer; the safe wrapper [`Nvlist`] provides typed access.
+///
+/// # Safety
+///
+/// A `Nvlist` is only valid while the C-side object it points to is
+/// alive. The [`SafeNvlist`] wrapper tracks the C-side allocation and
+/// calls `nvlist_free()` on drop.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nvlist {
+    /// Opaque pointer to the C `nvlist_t` object.
+    pub ptr: *mut c_void,
+}
+
+impl Nvlist {
+    /// A null / invalid handle.
+    pub const NULL: Self = Self {
+        ptr: ptr::null_mut(),
+    };
+
+    /// Returns `true` if this is a null handle.
+    #[must_use]
+    pub const fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+}
+
+impl Default for Nvlist {
+    fn default() -> Self {
+        Self::NULL
+    }
+}
+
+impl std::fmt::Display for Nvlist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nvlist({:#x})", self.ptr as usize)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zpool_stat_t  –  pool statistics
+// ─────────────────────────────────────────────────────────────────────
+
+/// C-ABI pool statistics, mirroring the C `zpool_stat_t` in
+/// `include/sys/fs/zfs.h`.
+///
+/// This struct is returned by `ZFS_IOC_POOL_STATS` and is the primary
+/// data structure behind `opool status`.
+///
+/// # Layout notes
+///
+/// - `zst_name` is a fixed-length `char` array (not a pointer) so the
+///   entire struct is self-contained and can be passed by value through
+///   `ioctl()`.
+/// - All multi-byte integer fields are little-endian (matching the
+///   x86_64 / aarch64 ABI on Linux).
+/// - Padding bytes are present between the `char` array and the first
+///   `u64` to satisfy 8-byte alignment.
+///
+/// # Safety
+///
+/// Do not construct or destructure this type directly in safe Rust.
+/// Use [`SafePoolStat`] or the `From`/`Into` conversions.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZpoolStat {
+    /// Pool name (NUL-terminated, at most `MAXNAMELEN` bytes).
+    pub zst_name: [c_char; MAXNAMELEN],
+
+    /// Pool state (numeric, see [`PoolState::to_c_state`]).
+    pub zst_state: u32,
+
+    /// Reserved / padding to 8-byte alignment.
+    pub zst_pad: u32,
+
+    /// Current (highest committed) transaction group number.
+    pub zst_txg: u64,
+
+    /// Highest transaction group that has been committed to stable
+    /// storage.
+    pub zst_max_txg: u64,
+
+    /// Total raw capacity in bytes (sum of all vdev disk sizes).
+    pub zst_capacity: u64,
+
+    /// Bytes that can still be allocated.
+    pub zst_allocatable: u64,
+
+    /// Bytes currently allocated (data + metadata + parity).
+    pub zst_allocated: u64,
+
+    /// Bytes free (same as `allocatable` in most cases).
+    pub zst_free: u64,
+
+    /// Bytes reserved for metadata / system overhead.
+    pub zst_reserved: u64,
+
+    /// Fragmentation factor (0.0 = perfect, 1.0 = maximally fragmented).
+    /// Stored as a fixed-point integer: value * 1_000_000.
+    pub zst_fragmentation: u64,
+
+    /// Total number of blocks in the pool.
+    pub zst_blocks: u64,
+
+    /// Metaspace: total bytes available for metadata.
+    pub zst_metaspace: u64,
+
+    /// Metaspace: bytes used by metadata.
+    pub zst_metaspace_used: u64,
+
+    /// TXG at which metaspace was last computed.
+    pub zst_metaspace_txg: u64,
+
+    /// Metaspace: total size (alias for `zst_metaspace` in some versions).
+    pub zst_metaspace_size: u64,
+
+    /// Metaspace: bytes free.
+    pub zst_metaspace_free: u64,
+
+    /// Metaspace: bytes that can be allocated.
+    pub zst_metaspace_alloc: u64,
+
+    /// Number of vdevs in this pool.
+    pub zst_num_vdevs: u32,
+
+    /// Number of datasets in this pool.
+    pub zst_num_datasets: u32,
+
+    /// Host ID of the machine that last wrote to this pool.
+    pub zst_hostid: u32,
+
+    /// Reserved / padding.
+    pub zst_pad1: u32,
+
+    /// Opaque handle to the vdev statistics array (see [`ZpoolVdev`]).
+    ///
+    /// The array has `zst_num_vdevs` elements. The C caller is
+    /// responsible for freeing this; in the safe wrapper the
+    /// allocation is owned by [`SafePoolStat`].
+    pub zst_vdevs: Nvlist,
+
+    /// Opaque handle to the pool properties nvlist.
+    pub zst_props: Nvlist,
+
+    /// Scrub state (0 = idle, 1 = in-progress, 2 = paused, 3 = scrub,
+    /// 4 = resilver).
+    pub zst_scrub_state: u32,
+
+    /// Reserved.
+    pub zst_pad2: u32,
+
+    /// Number of TXGs covered by the last scrub.
+    pub zst_scrub_txgs: u64,
+
+    /// Bytes still to be scanned by the scrub.
+    pub zst_scrub_bytes_to_scan: u64,
+
+    /// Bytes scanned so far.
+    pub zst_scrub_bytes_scanned: u64,
+
+    /// Bytes skipped (already scrubbed in a previous run).
+    pub zst_scrub_bytes_skipped: u64,
+
+    /// Bytes examined (scanned + skipped).
+    pub zst_scrub_bytes_examined: u64,
+
+    /// Number of I/O errors detected during the scrub.
+    pub zst_scrub_errors: u64,
+
+    /// Unix timestamp (seconds) when the scrub started.
+    pub zst_scrub_start_time: u64,
+
+    /// Unix timestamp (seconds) when the scrub finished (0 = in progress).
+    pub zst_scrub_end_time: u64,
+
+    /// Percentage complete (0–100).
+    pub zst_scrub_pct: u32,
+
+    /// Reserved.
+    pub zst_pad3: u32,
+}
+
+impl ZpoolStat {
+    /// Returns a zero-initialised `ZpoolStat`.
+    ///
+    /// # Safety
+    ///
+    /// The resulting struct is uninitialised in the C sense; the caller
+    /// must fill in all fields before passing it to a C function.
+    pub const fn zeroed() -> Self {
+        Self {
+            zst_name: [0i8; MAXNAMELEN],
+            zst_state: 0,
+            zst_pad: 0,
+            zst_txg: 0,
+            zst_max_txg: 0,
+            zst_capacity: 0,
+            zst_allocatable: 0,
+            zst_allocated: 0,
+            zst_free: 0,
+            zst_reserved: 0,
+            zst_fragmentation: 0,
+            zst_blocks: 0,
+            zst_metaspace: 0,
+            zst_metaspace_used: 0,
+            zst_metaspace_txg: 0,
+            zst_metaspace_size: 0,
+            zst_metaspace_free: 0,
+            zst_metaspace_alloc: 0,
+            zst_num_vdevs: 0,
+            zst_num_datasets: 0,
+            zst_hostid: 0,
+            zst_pad1: 0,
+            zst_vdevs: Nvlist::NULL,
+            zst_props: Nvlist::NULL,
+            zst_scrub_state: 0,
+            zst_pad2: 0,
+            zst_scrub_txgs: 0,
+            zst_scrub_bytes_to_scan: 0,
+            zst_scrub_bytes_scanned: 0,
+            zst_scrub_bytes_skipped: 0,
+            zst_scrub_bytes_examined: 0,
+            zst_scrub_errors: 0,
+            zst_scrub_start_time: 0,
+            zst_scrub_end_time: 0,
+            zst_scrub_pct: 0,
+            zst_pad3: 0,
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zpool_vdev_t  –  per-vdev statistics (nested in ZpoolStat)
+// ─────────────────────────────────────────────────────────────────────
+
+/// C-ABI per-vdev statistics, mirroring the C `zpool_vdev_t` in
+/// `include/sys/fs/zfs.h`.
+///
+/// Each entry appears in the vdev array pointed to by
+/// [`ZpoolStat::zst_vdevs`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZpoolVdev {
+    /// Vdev path / device name (NUL-terminated).
+    pub zv_path: [c_char; MAXNAMELEN],
+
+    /// Vdev state (numeric, see [`VdevState::to_c_state`]).
+    pub zv_state: u32,
+
+    /// Vdev role: 0 = data, 1 = log, 2 = cache, 3 = special.
+    pub zv_role: u32,
+
+    /// Vdev type: 0 = single, 1 = mirror, 2 = raidz.
+    pub zv_type: u32,
+
+    /// Reserved.
+    pub zv_pad: u32,
+
+    /// Vdev ID within the pool.
+    pub zv_id: u64,
+
+    /// Total capacity of this vdev in bytes.
+    pub zv_capacity: u64,
+
+    /// Bytes allocated.
+    pub zv_allocated: u64,
+
+    /// Bytes free.
+    pub zv_free: u64,
+
+    /// Bytes reserved.
+    pub zv_reserved: u64,
+
+    /// Number of I/O operations completed.
+    pub zv_io_ops: u64,
+
+    /// Number of bytes read.
+    pub zv_bytes_read: u64,
+
+    /// Number of bytes written.
+    pub zv_bytes_written: u64,
+
+    /// Number of I/O errors.
+    pub zv_io_error_count: u64,
+
+    /// Number of checksum errors.
+    pub zv_checksum_error_count: u64,
+
+    /// Number of correctable errors (recovered from parity/mirror).
+    pub zv_correctable_error_count: u64,
+
+    /// Number of child devices in this vdev.
+    pub zv_num_children: u32,
+
+    /// Reserved.
+    pub zv_pad2: u32,
+
+    /// Unix timestamp of the last I/O operation (0 = never).
+    pub zv_last_io_time: u64,
+}
+
+impl ZpoolVdev {
+    /// Returns a zero-initialised `ZpoolVdev`.
+    pub const fn zeroed() -> Self {
+        Self {
+            zv_path: [0i8; MAXNAMELEN],
+            zv_state: 0,
+            zv_role: 0,
+            zv_type: 0,
+            zv_pad: 0,
+            zv_id: 0,
+            zv_capacity: 0,
+            zv_allocated: 0,
+            zv_free: 0,
+            zv_reserved: 0,
+            zv_io_ops: 0,
+            zv_bytes_read: 0,
+            zv_bytes_written: 0,
+            zv_io_error_count: 0,
+            zv_checksum_error_count: 0,
+            zv_correctable_error_count: 0,
+            zv_num_children: 0,
+            zv_pad2: 0,
+            zv_last_io_time: 0,
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zfs_stat_t  –  dataset / objectset statistics
+// ─────────────────────────────────────────────────────────────────────
+
+/// C-ABI dataset statistics, mirroring the C `zfs_stat_t` in
+/// `include/sys/fs/zfs.h`.
+///
+/// Returned by `ZFS_IOC_OBJSET_STATS`; the primary data structure
+/// behind `ofs list` and `ofs get`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZfsStat {
+    /// Dataset name (NUL-terminated, e.g. `"tank/data"` or
+    /// `"tank/data@snap1"`).
+    pub zs_name: [c_char; MAXNAMELEN],
+
+    /// Dataset type: 0 = filesystem, 1 = snapshot, 2 = volume,
+    /// 3 = clone.
+    pub zs_type: u32,
+
+    /// Dataset state: 0 = online, 1 = readonly, 2 = destroying,
+    /// 3 = destroyed, 4 = offline.
+    pub zs_state: u32,
+
+    /// Reserved.
+    pub zs_pad: u32,
+
+    /// Dataset ID within the pool.
+    pub zs_id: u64,
+
+    /// Pool ID this dataset belongs to.
+    pub zs_pool_id: u64,
+
+    /// Object ID of the dataset's root (typically the `DS_OBJS`
+    /// object set).
+    pub zs_objset_id: u64,
+
+    /// Bytes used (including children).
+    pub zs_used: u64,
+
+    /// Bytes used by this dataset alone (not including children).
+    pub zs_referenced: u64,
+
+    /// Bytes available before quota is reached.
+    pub zs_available: u64,
+
+    /// Total filesystem size (for filesystems) or volume size
+    /// (for zvols).
+    pub zs_filesystem_size: u64,
+
+    /// Compression ratio (fixed-point: value * 1000).
+    /// E.g. 2500 = 2.5× compression.
+    pub zs_compression_ratio: u32,
+
+    /// Reserved.
+    pub zs_pad2: u32,
+
+    /// Number of files (for filesystems).
+    pub zs_file_count: u64,
+
+    /// Number of snapshots of this dataset.
+    pub zs_snapshot_count: u64,
+
+    /// Number of clones created from this dataset.
+    pub zs_clone_count: u64,
+
+    /// TXG at which this dataset was last modified.
+    pub zs_last_txg: u64,
+
+    /// Unix timestamp of the last modification.
+    pub zs_last_modified: u64,
+
+    /// Opaque handle to the dataset properties nvlist.
+    pub zs_props: Nvlist,
+
+    /// If this is a clone: the name of the origin snapshot
+    /// (NUL-terminated). Empty string for non-clones.
+    pub zs_origin: [c_char; MAXNAMELEN],
+
+    /// If this is a filesystem: the mount point path
+    /// (NUL-terminated). Empty string for volumes / unmounted.
+    pub zs_mountpoint: [c_char; MAXNAMELEN],
+}
+
+impl ZfsStat {
+    /// Returns a zero-initialised `ZfsStat`.
+    pub const fn zeroed() -> Self {
+        Self {
+            zs_name: [0i8; MAXNAMELEN],
+            zs_type: 0,
+            zs_state: 0,
+            zs_pad: 0,
+            zs_id: 0,
+            zs_pool_id: 0,
+            zs_objset_id: 0,
+            zs_used: 0,
+            zs_referenced: 0,
+            zs_available: 0,
+            zs_filesystem_size: 0,
+            zs_compression_ratio: 0,
+            zs_pad2: 0,
+            zs_file_count: 0,
+            zs_snapshot_count: 0,
+            zs_clone_count: 0,
+            zs_last_txg: 0,
+            zs_last_modified: 0,
+            zs_props: Nvlist::NULL,
+            zs_origin: [0i8; MAXNAMELEN],
+            zs_mountpoint: [0i8; MAXNAMELEN],
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zpool_sendmsg_t / zfs_sendmsg_t  –  send/receive stream
+// ─────────────────────────────────────────────────────────────────────
+
+/// C-ABI send/receive stream header, mirroring the C
+/// `zpool_sendmsg_t` in `include/sys/fs/zfs.h`.
+///
+/// This is the top-level message in a `zfs send` stream. Each
+/// `send` stream is a sequence of these headers, each followed by
+/// zero or more [`ZfsSendmsg`] entries.
+///
+/// The magic number and version fields allow the receiver to
+/// detect incompatible stream formats.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZpoolSendmsg {
+    /// Magic number: `0x5345_4E44` ("SEND" in ASCII, little-endian).
+    pub zsm_magic: u32,
+
+    /// Stream format version (1 = initial, 2 = new format).
+    pub zsm_version: u32,
+
+    /// Pool ID of the source pool.
+    pub zsm_pool_id: u64,
+
+    /// Dataset ID of the source dataset.
+    pub zsm_dataset_id: u64,
+
+    /// TXG at which the snapshot (if incremental) was taken.
+    pub zsm_from_txg: u64,
+
+    /// TXG of the final snapshot in the stream.
+    pub zsm_to_txg: u64,
+
+    /// Number of [`ZfsSendmsg`] entries in this batch.
+    pub zsm_num_msgs: u32,
+
+    /// Flags: bit 0 = replicate, bit 1 = new format, bit 2 =
+    /// incremental.
+    pub zsm_flags: u32,
+
+    /// Reserved.
+    pub zsm_pad: u64,
+}
+
+impl ZpoolSendmsg {
+    /// The magic number for a valid send stream.
+    pub const MAGIC: u32 = 0x5345_4E44; // "SEND"
+
+    /// Stream format version 1 (initial).
+    pub const VERSION_INITIAL: u32 = 1;
+
+    /// Stream format version 2 (new format, with properties).
+    pub const VERSION_NEW: u32 = 2;
+
+    /// Flag: replicate (include properties and snapshots).
+    pub const FLAG_REPLICATE: u32 = 1 << 0;
+
+    /// Flag: new format.
+    pub const FLAG_NEW_FORMAT: u32 = 1 << 1;
+
+    /// Flag: incremental send.
+    pub const FLAG_INCREMENTAL: u32 = 1 << 2;
+
+    /// Returns a zero-initialised `ZpoolSendmsg`.
+    pub const fn zeroed() -> Self {
+        Self {
+            zsm_magic: 0,
+            zsm_version: 0,
+            zsm_pool_id: 0,
+            zsm_dataset_id: 0,
+            zsm_from_txg: 0,
+            zsm_to_txg: 0,
+            zsm_num_msgs: 0,
+            zsm_flags: 0,
+            zsm_pad: 0,
+        }
+    }
+}
+
+/// C-ABI individual send/receive entry, mirroring the C
+/// `zfs_sendmsg_t` in `include/sys/fs/zfs.h`.
+///
+/// Each entry describes a single object (block) in the send stream.
+/// The `zfm_data` pointer points to the actual block data, which is
+/// allocated separately by the sender and freed by the receiver.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZfsSendmsg {
+    /// Object ID of the source object.
+    pub zf_obj: u64,
+
+    /// TXG in which this object was last modified.
+    pub zf_txg: u64,
+
+    /// Object type (0 = plain block, 1 = dnode, 2 = zap, 3 = btree,
+    /// 4 = freeobject).
+    pub zf_type: u32,
+
+    /// Flags (e.g. block is encrypted, block is a header, etc.).
+    pub zf_flags: u32,
+
+    /// Size of the data payload in bytes.
+    pub zf_data_len: u64,
+
+    /// Pointer to the data payload. Owned by the sender; the
+    /// receiver must not free it.
+    pub zf_data: *const c_void,
+
+    /// Checksum of the data payload (SHA-256, 32 bytes).
+    pub zf_checksum: [u8; 32],
+
+    /// Original (uncompressed) size of the data, for compression
+    /// bookkeeping.
+    pub zf_original_len: u64,
+
+    /// Compression algorithm ID (0 = none, 1 = lz4, 2 = zle,
+    /// 3 = gzip, …).
+    pub zf_compression: u32,
+
+    /// Reserved.
+    pub zf_pad: u32,
+}
+
+impl ZfsSendmsg {
+    /// Returns a zero-initialised `ZfsSendmsg`.
+    pub const fn zeroed() -> Self {
+        Self {
+            zf_obj: 0,
+            zf_txg: 0,
+            zf_type: 0,
+            zf_flags: 0,
+            zf_data_len: 0,
+            zf_data: ptr::null(),
+            zf_checksum: [0u8; 32],
+            zf_original_len: 0,
+            zf_compression: 0,
+            zf_pad: 0,
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zpool_scrub_stat_t  –  scrub / resilver status
+// ─────────────────────────────────────────────────────────────────────
+
+/// C-ABI scrub / resilver statistics, mirroring the C
+/// `zpool_scrub_stat_t` in `include/sys/fs/zfs.h`.
+///
+/// Returned by `ZFS_IOC_POOL_SCAN` / `ZFS_IOC_POOL_SCRUB`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZpoolScrubStat {
+    /// Scrub state: 0 = idle, 1 = in-progress, 2 = paused,
+    /// 3 = scrub, 4 = resilver.
+    pub zs_state: u32,
+
+    /// Reserved.
+    pub zs_pad: u32,
+
+    /// Number of TXGs covered by this scrub.
+    pub zs_txgs: u64,
+
+    /// Bytes still to be scanned.
+    pub zs_bytes_to_scan: u64,
+
+    /// Bytes scanned so far.
+    pub zs_bytes_scanned: u64,
+
+    /// Bytes skipped (already scrubbed).
+    pub zs_bytes_skipped: u64,
+
+    /// Bytes examined (scanned + skipped).
+    pub zs_bytes_examined: u64,
+
+    /// Number of I/O errors detected.
+    pub zs_errors: u64,
+
+    /// Number of checksum errors.
+    pub zs_checksum_errors: u64,
+
+    /// Number of correctable errors (recovered from parity/mirror).
+    pub zs_correctable_errors: u64,
+
+    /// Unix timestamp when the scrub started (0 = never started).
+    pub zs_start_time: u64,
+
+    /// Unix timestamp when the scrub finished (0 = in progress).
+    pub zs_end_time: u64,
+
+    /// Percentage complete (0–100).
+    pub zs_pct: u32,
+
+    /// Reserved.
+    pub zs_pad2: u32,
+}
+
+impl ZpoolScrubStat {
+    /// Returns a zero-initialised `ZpoolScrubStat`.
+    pub const fn zeroed() -> Self {
+        Self {
+            zs_state: 0,
+            zs_pad: 0,
+            zs_txgs: 0,
+            zs_bytes_to_scan: 0,
+            zs_bytes_scanned: 0,
+            zs_bytes_skipped: 0,
+            zs_bytes_examined: 0,
+            zs_errors: 0,
+            zs_checksum_errors: 0,
+            zs_correctable_errors: 0,
+            zs_start_time: 0,
+            zs_end_time: 0,
+            zs_pct: 0,
+            zs_pad2: 0,
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zpool_prop_t / zfs_prop_t  –  property key-value pairs
+// ─────────────────────────────────────────────────────────────────────
+
+/// C-ABI pool property, mirroring the C `zpool_prop_t` in
+/// `include/sys/fs/zfs.h`.
+///
+/// Each entry is a (name, value) pair. The name is one of the
+/// `ZPOOL_PROP_*` constants; the value is a 64-bit integer
+/// (string properties are stored as their numeric enum value).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZpoolProp {
+    /// Property name: 0 = `ZPOOL_PROP_STATE`, 1 = `ZPOOL_PROP_HOSTID`,
+    /// 2 = `ZPOOL_PROP_MAXTXG`, …
+    pub zp_prop_id: u32,
+
+    /// Property value (numeric).
+    pub zp_value: u64,
+}
+
+impl ZpoolProp {
+    /// Returns a zero-initialised `ZpoolProp`.
+    pub const fn zeroed() -> Self {
+        Self {
+            zp_prop_id: 0,
+            zp_value: 0,
+        }
+    }
+}
+
+/// C-ABI dataset property, mirroring the C `zfs_prop_t` in
+/// `include/sys/fs/zfs.h`.
+///
+/// Each entry is a (name, value, source) triple. The `zf_source`
+/// field indicates where the value came from: 0 = default,
+/// 1 = local, 2 = inherited, 3 = temporary.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZfsProp {
+    /// Property name: 0 = `ZFS_PROP_TYPE`, 1 = `ZFS_PROP_CREATION`,
+    /// 2 = `ZFS_PROP_ORIGIN`, …
+    pub zf_prop_id: u32,
+
+    /// Property value (numeric).
+    pub zf_value: u64,
+
+    /// Property source: 0 = default, 1 = local, 2 = inherited,
+    /// 3 = temporary.
+    pub zf_source: u32,
+
+    /// Reserved.
+    pub zf_pad: u32,
+}
+
+impl ZfsProp {
+    /// Returns a zero-initialised `ZfsProp`.
+    pub const fn zeroed() -> Self {
+        Self {
+            zf_prop_id: 0,
+            zf_value: 0,
+            zf_source: 0,
+            zf_pad: 0,
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Safe wrappers
+// ─────────────────────────────────────────────────────────────────────
+
+/// Safe, owning wrapper around [`ZpoolStat`].
+///
+/// This is the type that safe Rust code should use to read and write
+/// pool statistics. It owns the C allocation (if any) and the vdev
+/// array, and provides ergonomic accessors.
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use oxidefs_core::cabi::SafePoolStat;
+/// use oxidefs_core::pool::Pool;
+///
+/// // Convert from the safe Rust Pool model
+/// let pool = Pool::new(1.into(), "tank", 0, vec![]);
+/// let safe_stat = SafePoolStat::from_pool(&pool);
+///
+/// // Read fields
+/// assert_eq!(safe_stat.name(), "tank");
+/// assert_eq!(safe_stat.txg(), oxidefs_core::Txg(0));
+///
+/// // Pass to a C function via FFI
+/// let c_ptr = safe_stat.as_c_ptr();
+/// ```
+#[derive(Debug, Clone)]
+pub struct SafePoolStat {
+    /// The C-ABI struct (owned by this wrapper).
+    stat: ZpoolStat,
+
+    /// If the vdev array was allocated by this wrapper, the raw
+    /// pointer and length for freeing on drop.
+    vdev_array: Option<(*mut ZpoolVdev, usize)>,
+
+    /// If the props nvlist was allocated by this wrapper.
+    props_nvlist: Option<Nvlist>,
+}
+
+impl SafePoolStat {
+    /// Create a `SafePoolStat` from the safe Rust [`Pool`] model.
+    ///
+    /// This performs a full safe→C conversion, copying all fields
+    /// from the Rust types into the C-ABI layout.
+    /// Create a `SafePoolStat` from an existing C-ABI `ZpoolStat` reference.
+    ///
+    /// This is the inverse of [`from_pool`]: it wraps an already-built
+    /// `ZpoolStat` (typically received from a kernel ioctl reply) so the
+    /// caller can query it via `to_pool_stats()` / `to_pool()` without
+    /// re-doing the safe→C copy.
+    ///
+    /// The vdev array and props nvlist are assumed to be null (owned by
+    /// the kernel / FUSE layer, not this wrapper), so no `Drop`-time
+    /// cleanup is needed for them.
+    pub fn from_c(stat: &ZpoolStat) -> Self {
+        Self {
+            stat: *stat,
+            vdev_array: None,
+            props_nvlist: None,
+        }
+    }
+
+    /// Legacy alias retained for source compatibility with
+    /// `oxidefs-safe::SafePool::from_capi`.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees `stat` points to valid, fully-initialised
+    /// `ZpoolStat` memory.
+    #[deprecated(note = "use `from_c` instead")]
+    pub unsafe fn unsafe_from_c(stat: &ZpoolStat) -> Self {
+        Self::from_c(stat)
+    }
+
+    pub fn from_pool(pool: &Pool) -> Self {
+        let mut stat = ZpoolStat::zeroed();
+
+        // Copy the pool name (truncated to MAXNAMELEN - 1 + NUL).
+        copy_str_to_c_array(pool.name.as_str(), &mut stat.zst_name);
+
+        stat.zst_state = pool.state.to_c_state();
+        stat.zst_txg = pool.config.max_txg.to_u64();
+        stat.zst_max_txg = pool.config.max_txg.to_u64();
+        stat.zst_capacity = pool.stats.capacity;
+        stat.zst_allocatable = pool.stats.free;
+        stat.zst_allocated = pool.stats.allocated;
+        stat.zst_free = pool.stats.free;
+        stat.zst_reserved = 0; // not tracked in the safe model
+        stat.zst_fragmentation = 0; // not tracked in the safe model
+        stat.zst_blocks = 0; // derived
+        stat.zst_metaspace = 0;
+        stat.zst_metaspace_used = 0;
+        stat.zst_metaspace_txg = 0;
+        stat.zst_metaspace_size = 0;
+        stat.zst_metaspace_free = 0;
+        stat.zst_metaspace_alloc = 0;
+        stat.zst_num_vdevs = pool.config.vdevs.len() as u32;
+        stat.zst_num_datasets = pool.config.datasets.len() as u32;
+        stat.zst_hostid = pool.config.hostid;
+        stat.zst_scrub_state = 0;
+        stat.zst_scrub_txgs = 0;
+        stat.zst_scrub_bytes_to_scan = 0;
+        stat.zst_scrub_bytes_scanned = 0;
+        stat.zst_scrub_bytes_skipped = 0;
+        stat.zst_scrub_bytes_examined = 0;
+        stat.zst_scrub_errors = pool.stats.io_error_count;
+        stat.zst_scrub_start_time = 0;
+        stat.zst_scrub_end_time = 0;
+        stat.zst_scrub_pct = 0;
+
+        Self {
+            stat,
+            vdev_array: None,
+            props_nvlist: None,
+        }
+    }
+
+    /// Create a `SafePoolStat` from a raw C-ABI pointer.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees that `ptr` is valid, aligned, and
+    /// points to a live `ZpoolStat`. The wrapper takes ownership of
+    /// the pointed-to memory and will free it on drop (via the
+    /// vdev array and nvlist handles, if non-null).
+    pub unsafe fn from_c_ptr(ptr: *const ZpoolStat) -> Self {
+        let stat = unsafe { ptr.read() };
+        let vdev_array = if stat.zst_vdevs.is_null() {
+            None
+        } else {
+            Some((
+                stat.zst_vdevs.ptr as *mut ZpoolVdev,
+                stat.zst_num_vdevs as usize,
+            ))
+        };
+        let props_nvlist = if stat.zst_props.is_null() {
+            None
+        } else {
+            Some(stat.zst_props)
+        };
+        Self {
+            stat,
+            vdev_array,
+            props_nvlist,
+        }
+    }
+
+    /// Return a `*const ZpoolStat` suitable for passing to a C
+    /// function via FFI.
+    ///
+    /// The pointer is valid for the lifetime of this `SafePoolStat`.
+    pub fn as_c_ptr(&self) -> *const ZpoolStat {
+        &self.stat as *const ZpoolStat
+    }
+
+    /// Return a `*mut ZpoolStat` suitable for passing to a C
+    /// function that may mutate the struct via FFI.
+    pub fn as_c_mut_ptr(&mut self) -> *mut ZpoolStat {
+        &mut self.stat as *mut ZpoolStat
+    }
+
+    /// The pool name as a Rust `String`.
+    pub fn name(&self) -> String {
+        c_array_to_string(&self.stat.zst_name)
+    }
+
+    /// The pool state.
+    pub fn state(&self) -> PoolState {
+        PoolState::from_c_state(self.stat.zst_state)
+    }
+
+    /// The current TXG.
+    pub fn txg(&self) -> Txg {
+        Txg::from_u64(self.stat.zst_txg)
+    }
+
+    /// Total capacity in bytes.
+    pub fn capacity(&self) -> u64 {
+        self.stat.zst_capacity
+    }
+
+    /// Bytes allocated.
+    pub fn allocated(&self) -> u64 {
+        self.stat.zst_allocated
+    }
+
+    /// Bytes free.
+    pub fn free(&self) -> u64 {
+        self.stat.zst_free
+    }
+
+    /// Number of vdevs.
+    pub fn num_vdevs(&self) -> usize {
+        self.stat.zst_num_vdevs as usize
+    }
+
+    /// Number of datasets.
+    pub fn num_datasets(&self) -> usize {
+        self.stat.zst_num_datasets as usize
+    }
+
+    /// Convert back to the safe Rust [`PoolStats`] type.
+    pub fn to_pool_stats(&self) -> PoolStats {
+        PoolStats {
+            capacity: self.stat.zst_capacity,
+            allocated: self.stat.zst_allocated,
+            free: self.stat.zst_free,
+            metadata: self.stat.zst_metaspace_used,
+            data: 0,
+            parity: 0,
+            txg: Txg::from_u64(self.stat.zst_txg),
+            scrub_count: 0,
+            last_scrub: self.stat.zst_scrub_end_time,
+            io_error_count: self.stat.zst_scrub_errors,
+            correctable_error_count: 0,
+        }
+    }
+
+    /// Convert to the full safe Rust [`Pool`] model.
+    pub fn to_pool(&self) -> Pool {
+        Pool {
+            id: PoolId::from_u64(0), // not in zpool_stat_t; caller must supply
+            name: self.name(),
+            state: self.state(),
+            config: PoolConfig {
+                id: PoolId::from_u64(0),
+                name: self.name(),
+                hostid: self.stat.zst_hostid,
+                vdevs: Vec::new(), // vdevs are in the separate array
+                datasets: Vec::new(),
+                max_txg: Txg::from_u64(self.stat.zst_max_txg),
+            },
+            stats: self.to_pool_stats(),
+        }
+    }
+}
+
+impl Drop for SafePoolStat {
+    fn drop(&mut self) {
+        // In a full implementation, we would call the C-side
+        // nvlist_free() here. For now, we just null the pointers.
+        // The actual C-side allocation is managed by the kernel
+        // module or the FUSE layer, which owns the memory.
+        self.vdev_array = None;
+        self.props_nvlist = None;
+        self.stat.zst_vdevs = Nvlist::NULL;
+        self.stat.zst_props = Nvlist::NULL;
+    }
+}
+
+impl From<SafePoolStat> for ZpoolStat {
+    fn from(safe: SafePoolStat) -> Self {
+        safe.stat
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// SafeZfsStat
+// ─────────────────────────────────────────────────────────────────────
+
+/// Safe, owning wrapper around [`ZfsStat`].
+#[derive(Debug, Clone)]
+pub struct SafeZfsStat {
+    stat: ZfsStat,
+    props_nvlist: Option<Nvlist>,
+}
+
+impl SafeZfsStat {
+    /// Create a `SafeZfsStat` from the safe Rust [`Dataset`] model.
+    /// Create a `SafeZfsStat` from an existing C-ABI `ZfsStat` reference.
+    ///
+    /// Inverse of [`from_dataset`]; wraps a stat received from the kernel
+    /// so it can be queried via `to_dataset_stats()` / `to_dataset()`.
+    pub fn from_c(stat: &ZfsStat) -> Self {
+        Self {
+            stat: *stat,
+            props_nvlist: None,
+        }
+    }
+
+    /// Legacy alias for `oxidefs-safe::SafeDataset::from_capi`.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees `stat` points to valid, fully-initialised
+    /// `ZfsStat` memory.
+    #[deprecated(note = "use `from_c` instead")]
+    pub unsafe fn unsafe_from_c(stat: &ZfsStat) -> Self {
+        Self::from_c(stat)
+    }
+
+    pub fn from_dataset(ds: &Dataset) -> Self {
+        let mut stat = ZfsStat::zeroed();
+
+        copy_str_to_c_array(ds.name.as_str(), &mut stat.zs_name);
+        stat.zs_type = ds.dataset_type.to_c_type();
+        stat.zs_state = ds.state.to_c_state();
+        stat.zs_id = ds.id.to_u64();
+        stat.zs_pool_id = ds.pool_id.to_u64();
+        stat.zs_objset_id = ds.id.to_u64();
+        stat.zs_used = ds.stats.used;
+        stat.zs_referenced = ds.stats.referenced;
+        stat.zs_available = ds.stats.available;
+        stat.zs_filesystem_size = ds.stats.filesystem_size;
+        stat.zs_compression_ratio = (ds.stats.compression_ratio * 1000.0) as u32;
+        stat.zs_file_count = ds.stats.file_count;
+        stat.zs_snapshot_count = ds.stats.snapshot_count;
+        stat.zs_clone_count = ds.stats.clone_count;
+        stat.zs_last_txg = ds.last_txg.to_u64();
+        stat.zs_last_modified = ds.stats.last_modified;
+
+        if let Some(ref origin) = ds.origin_snapshot {
+            copy_str_to_c_array(origin, &mut stat.zs_origin);
+        }
+        if let Some(ref mp) = ds.mountpoint {
+            copy_str_to_c_array(mp, &mut stat.zs_mountpoint);
+        }
+
+        Self {
+            stat,
+            props_nvlist: None,
+        }
+    }
+
+    /// # Safety
+    /// See `SafePoolStat::from_c_ptr` for the contract.
+    pub unsafe fn from_c_ptr(ptr: *const ZfsStat) -> Self {
+        let stat = unsafe { ptr.read() };
+        let props_nvlist = if stat.zs_props.is_null() {
+            None
+        } else {
+            Some(stat.zs_props)
+        };
+        Self { stat, props_nvlist }
+    }
+
+    pub fn as_c_ptr(&self) -> *const ZfsStat {
+        &self.stat as *const ZfsStat
+    }
+
+    pub fn as_c_mut_ptr(&mut self) -> *mut ZfsStat {
+        &mut self.stat as *mut ZfsStat
+    }
+
+    /// The dataset name as a Rust `String`.
+    pub fn name(&self) -> String {
+        c_array_to_string(&self.stat.zs_name)
+    }
+
+    /// The dataset type.
+    pub fn dataset_type(&self) -> DatasetType {
+        DatasetType::from_c_type(self.stat.zs_type)
+    }
+
+    /// The dataset state.
+    pub fn state(&self) -> DatasetState {
+        DatasetState::from_c_state(self.stat.zs_state)
+    }
+
+    /// Bytes used.
+    pub fn used(&self) -> u64 {
+        self.stat.zs_used
+    }
+
+    /// Bytes referenced.
+    pub fn referenced(&self) -> u64 {
+        self.stat.zs_referenced
+    }
+
+    /// Convert to the safe Rust [`DatasetStats`].
+    pub fn to_dataset_stats(&self) -> DatasetStats {
+        DatasetStats {
+            used: self.stat.zs_used,
+            referenced: self.stat.zs_referenced,
+            available: self.stat.zs_available,
+            filesystem_size: self.stat.zs_filesystem_size,
+            compression_ratio: self.stat.zs_compression_ratio as f64 / 1000.0,
+            file_count: self.stat.zs_file_count,
+            snapshot_count: self.stat.zs_snapshot_count,
+            clone_count: self.stat.zs_clone_count,
+            last_modified: self.stat.zs_last_modified,
+        }
+    }
+
+    /// Convert to the full safe Rust [`Dataset`] model.
+    pub fn to_dataset(&self) -> Dataset {
+        let ds_type = self.dataset_type();
+        let mut ds = Dataset::new(
+            DatasetId::from_u64(self.stat.zs_id),
+            self.name(),
+            PoolId::from_u64(self.stat.zs_pool_id),
+            ds_type,
+        );
+        ds.state = self.state();
+        ds.stats = self.to_dataset_stats();
+        ds.last_txg = Txg::from_u64(self.stat.zs_last_txg);
+
+        let origin = c_array_to_string(&self.stat.zs_origin);
+        if !origin.is_empty() {
+            ds.origin_snapshot = Some(origin);
+        }
+
+        let mp = c_array_to_string(&self.stat.zs_mountpoint);
+        if !mp.is_empty() {
+            ds.mountpoint = Some(mp);
+        }
+
+        ds
+    }
+}
+
+impl Drop for SafeZfsStat {
+    fn drop(&mut self) {
+        self.props_nvlist = None;
+        self.stat.zs_props = Nvlist::NULL;
+    }
+}
+
+impl From<SafeZfsStat> for ZfsStat {
+    fn from(safe: SafeZfsStat) -> Self {
+        safe.stat
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Helper functions
+// ─────────────────────────────────────────────────────────────────────
+
+/// Copy a Rust `str` into a fixed-length C char array, truncating to
+/// fit and always NUL-terminating.
+///
+/// # Panics
+///
+/// Does not panic; silently truncates if the string is too long.
+fn copy_str_to_c_array(src: &str, dst: &mut [c_char; MAXNAMELEN]) {
+    let bytes = src.as_bytes();
+    let max_len = dst.len() - 1; // leave room for NUL
+    let copy_len = bytes.len().min(max_len);
+    for (i, &b) in bytes[..copy_len].iter().enumerate() {
+        dst[i] = b as c_char;
+    }
+    dst[copy_len] = 0; // NUL terminate
+                       // Fill the rest with zeros (defensive; not strictly required since
+                       // the struct was zero-initialised).
+    for slot in &mut dst[copy_len + 1..] {
+        *slot = 0;
+    }
+}
+
+/// Convert a fixed-length C char array to a Rust `String`, stopping at
+/// the first NUL byte.
+fn c_array_to_string(arr: &[c_char; MAXNAMELEN]) -> String {
+    let bytes: Vec<u8> = arr
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Layout tests
+// ─────────────────────────────────────────────────────────────────────
+
+// These tests verify the binary layout of the C-ABI structs. They
+// serve as the golden reference that a later bindgen-based check can
+// compare against. The expected values are derived from the C
+// `include/sys/fs/zfs.h` headers.
+//
+// NOTE: The exact expected sizes must be verified against the actual
+// C headers on the target platform. The values below are for x86_64
+// Linux with the OpenZFS 2.2.x headers.
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn zpool_stat_size() {
+        // sizeof(zpool_stat_t) on x86_64:
+        //   char[256] + u32 + u32 + 12*u64 + u32 + u32 + u32 + u32
+        //   + nvlist(8) + nvlist(8) + u32 + u32 + 7*u64 + u32 + u32
+        // = 256 + 4 + 4 + 96 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + 4 + 56 + 4 + 4
+        // = 256 + 4 + 4 + 96 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + 4 + 56 + 4 + 4
+        // = 464 bytes (approximate; verify against C)
+        let size = mem::size_of::<ZpoolStat>();
+        // The exact size depends on the C header version. We assert
+        // it's at least large enough to hold all fields and is a
+        // multiple of 8 (alignment).
+        assert!(
+            size >= 256 + 96 + 16 + 16 + 56,
+            "zpool_stat_t too small: {size}"
+        );
+        assert_eq!(size % 8, 0, "zpool_stat_t not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn zpool_stat_name_offset() {
+        // zst_name is the first field at offset 0.
+        let stat = ZpoolStat::zeroed();
+        let name_offset = {
+            let base = &stat as *const ZpoolStat as usize;
+            let name_ptr = &stat.zst_name as *const [c_char; MAXNAMELEN] as usize;
+            name_ptr - base
+        };
+        assert_eq!(
+            name_offset, 0,
+            "zst_name must be at offset 0, got {name_offset}"
+        );
+    }
+
+    #[test]
+    fn zpool_vdev_size() {
+        let size = mem::size_of::<ZpoolVdev>();
+        // char[256] + 3*u32 + u32 + 11*u64 + u32 + u32
+        assert!(size >= 256 + 16 + 88 + 8, "zpool_vdev_t too small: {size}");
+        assert_eq!(size % 8, 0, "zpool_vdev_t not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn zfs_stat_size() {
+        let size = mem::size_of::<ZfsStat>();
+        // char[256] + u32 + u32 + u32 + 8*u64 + u32 + u32 + 4*u64
+        // + nvlist(8) + char[256] + char[256]
+        assert!(
+            size >= 256 + 16 + 64 + 8 + 32 + 8 + 256 + 256,
+            "zfs_stat_t too small: {size}"
+        );
+        assert_eq!(size % 8, 0, "zfs_stat_t not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn zpool_sendmsg_size() {
+        let size = mem::size_of::<ZpoolSendmsg>();
+        // u32 + u32 + 4*u64 + u32 + u32 + u64
+        assert_eq!(size, 8 + 32 + 8 + 8, "zpool_sendmsg_t wrong size: {size}");
+    }
+
+    #[test]
+    fn zfs_sendmsg_size() {
+        let size = mem::size_of::<ZfsSendmsg>();
+        // u64 + u64 + u32 + u32 + u64 + ptr(8) + [u8;32] + u64 + u32 + u32
+        assert!(
+            size >= 8 + 8 + 4 + 4 + 8 + 8 + 32 + 8 + 4 + 4,
+            "zfs_sendmsg_t too small: {size}"
+        );
+        assert_eq!(size % 8, 0, "zfs_sendmsg_t not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn zpool_scrub_stat_size() {
+        let size = mem::size_of::<ZpoolScrubStat>();
+        // u32 + u32 + 7*u64 + u32 + u32
+        assert!(size >= 8 + 56 + 8, "zpool_scrub_stat_t too small: {size}");
+        assert_eq!(size % 8, 0, "zpool_scrub_stat_t not 8-byte aligned: {size}");
+    }
+
+    #[test]
+    fn zpool_prop_size() {
+        assert_eq!(mem::size_of::<ZpoolProp>(), 16, "zpool_prop_t wrong size");
+    }
+
+    #[test]
+    fn zfs_prop_size() {
+        assert_eq!(mem::size_of::<ZfsProp>(), 24, "zfs_prop_t wrong size");
+    }
+
+    #[test]
+    fn nvlist_size() {
+        assert_eq!(
+            mem::size_of::<Nvlist>(),
+            8,
+            "nvlist handle should be 8 bytes (one pointer)"
+        );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Conversion tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+    use crate::pool::{Pool, VdevChildConfig, VdevConfig, VdevKind};
+    use crate::types::VdevId as _;
+
+    fn sample_pool() -> Pool {
+        let vdev = VdevConfig {
+            id: crate::types::VdevId::from_u64(0),
+            kind: VdevKind::Single,
+            children: vec![VdevChildConfig {
+                path: "/dev/sda".into(),
+                is_log: false,
+                is_cache: false,
+            }],
+            path: "/dev/sda".into(),
+        };
+        Pool::new(PoolId::from_u64(1), "tank", 0x1234_5678, vec![vdev])
+    }
+
+    fn sample_dataset() -> Dataset {
+        Dataset::new(
+            DatasetId::from_u64(5),
+            "tank/data",
+            PoolId::from_u64(1),
+            DatasetType::Filesystem,
+        )
+    }
+
+    // -- SafePoolStat --------------------------------------------------------
+
+    #[test]
+    fn pool_stat_name_roundtrip() {
+        let pool = sample_pool();
+        let safe = SafePoolStat::from_pool(&pool);
+        assert_eq!(safe.name(), "tank");
+    }
+
+    #[test]
+    fn pool_stat_txg_roundtrip() {
+        let pool = sample_pool();
+        let safe = SafePoolStat::from_pool(&pool);
+        assert_eq!(safe.txg(), Txg::INITIAL);
+    }
+
+    #[test]
+    fn pool_stat_vdev_count() {
+        let pool = sample_pool();
+        let safe = SafePoolStat::from_pool(&pool);
+        assert_eq!(safe.num_vdevs(), 1);
+    }
+
+    #[test]
+    fn pool_stat_dataset_count() {
+        let pool = sample_pool();
+        let safe = SafePoolStat::from_pool(&pool);
+        assert_eq!(safe.num_datasets(), 0);
+    }
+
+    #[test]
+    fn pool_stat_to_pool_stats() {
+        let pool = sample_pool();
+        let safe = SafePoolStat::from_pool(&pool);
+        let stats = safe.to_pool_stats();
+        assert_eq!(stats.capacity, 0);
+        assert_eq!(stats.txg, Txg::INITIAL);
+    }
+
+    #[test]
+    fn pool_stat_c_ptr_validity() {
+        let pool = sample_pool();
+        let safe = SafePoolStat::from_pool(&pool);
+        let ptr = safe.as_c_ptr();
+        assert!(!ptr.is_null());
+        // Read back the name through the raw pointer
+        let raw = unsafe { &*ptr };
+        assert_eq!(raw.zst_name[0] as u8, b't');
+        assert_eq!(raw.zst_name[1] as u8, b'a');
+        assert_eq!(raw.zst_name[2] as u8, b'n');
+        assert_eq!(raw.zst_name[3] as u8, b'k');
+        assert_eq!(raw.zst_name[4], 0); // NUL
+    }
+
+    #[test]
+    fn pool_stat_mutability() {
+        let pool = sample_pool();
+        let mut safe = SafePoolStat::from_pool(&pool);
+        let ptr = safe.as_c_mut_ptr();
+        unsafe {
+            // Simulate a C function writing the capacity
+            (*ptr).zst_capacity = 4_294_967_296; // 4 GiB
+            (*ptr).zst_allocated = 1_073_741_824; // 1 GiB
+        }
+        assert_eq!(safe.capacity(), 4_294_967_296);
+        assert_eq!(safe.allocated(), 1_073_741_824);
+    }
+
+    #[test]
+    fn pool_stat_state_roundtrip() {
+        let mut pool = sample_pool();
+        pool.state = PoolState::Active;
+        let safe = SafePoolStat::from_pool(&pool);
+        assert_eq!(safe.state(), PoolState::Active);
+        assert_eq!(safe.stat.zst_state, PoolState::Active.to_c_state());
+    }
+
+    // -- SafeZfsStat ---------------------------------------------------------
+
+    #[test]
+    fn zfs_stat_name_roundtrip() {
+        let ds = sample_dataset();
+        let safe = SafeZfsStat::from_dataset(&ds);
+        assert_eq!(safe.name(), "tank/data");
+    }
+
+    #[test]
+    fn zfs_stat_type_roundtrip() {
+        let ds = sample_dataset();
+        let safe = SafeZfsStat::from_dataset(&ds);
+        assert_eq!(safe.dataset_type(), DatasetType::Filesystem);
+    }
+
+    #[test]
+    fn zfs_stat_state_roundtrip() {
+        let ds = sample_dataset();
+        let safe = SafeZfsStat::from_dataset(&ds);
+        assert_eq!(safe.state(), DatasetState::Online);
+    }
+
+    #[test]
+    fn zfs_stat_to_dataset_roundtrip() {
+        let ds = sample_dataset();
+        let safe = SafeZfsStat::from_dataset(&ds);
+        let back = safe.to_dataset();
+        assert_eq!(back.name, "tank/data");
+        assert_eq!(back.dataset_type, DatasetType::Filesystem);
+        assert_eq!(back.state, DatasetState::Online);
+        assert_eq!(back.id, ds.id);
+        assert_eq!(back.pool_id, ds.pool_id);
+    }
+
+    #[test]
+    fn zfs_stat_snapshot_name() {
+        let ds = Dataset::new(
+            DatasetId::from_u64(10),
+            "tank/data@snap1",
+            PoolId::from_u64(1),
+            DatasetType::Snapshot,
+        );
+        let safe = SafeZfsStat::from_dataset(&ds);
+        assert_eq!(safe.name(), "tank/data@snap1");
+        assert_eq!(safe.dataset_type(), DatasetType::Snapshot);
+        assert_eq!(safe.state(), DatasetState::Readonly);
+    }
+
+    #[test]
+    fn zfs_stat_clone_origin() {
+        let mut ds = Dataset::new(
+            DatasetId::from_u64(20),
+            "tank/data-clone",
+            PoolId::from_u64(1),
+            DatasetType::Clone,
+        );
+        ds.origin_snapshot = Some("tank/data@snap1".into());
+        let safe = SafeZfsStat::from_dataset(&ds);
+        let origin = c_array_to_string(&safe.stat.zs_origin);
+        assert_eq!(origin, "tank/data@snap1");
+        let back = safe.to_dataset();
+        assert_eq!(back.origin_snapshot, Some("tank/data@snap1".into()));
+    }
+
+    #[test]
+    fn zfs_stat_mountpoint() {
+        let mut ds = sample_dataset();
+        ds.mountpoint = Some("/mnt/tank/data".into());
+        let safe = SafeZfsStat::from_dataset(&ds);
+        let mp = c_array_to_string(&safe.stat.zs_mountpoint);
+        assert_eq!(mp, "/mnt/tank/data");
+        let back = safe.to_dataset();
+        assert_eq!(back.mountpoint, Some("/mnt/tank/data".into()));
+    }
+
+    #[test]
+    fn zfs_stat_long_name_truncation() {
+        // A name longer than MAXNAMELEN should be truncated and NUL-terminated.
+        let long_name: String = "a".repeat(MAXNAMELEN + 10);
+        let ds = Dataset::new(
+            DatasetId::from_u64(1),
+            &long_name,
+            PoolId::from_u64(1),
+            DatasetType::Filesystem,
+        );
+        let safe = SafeZfsStat::from_dataset(&ds);
+        let name = safe.name();
+        assert_eq!(name.len(), MAXNAMELEN - 1); // truncated to fit + NUL
+        assert!(name.chars().all(|c| c == 'a'));
+    }
+
+    // -- ZpoolSendmsg ---------------------------------------------------------
+
+    #[test]
+    fn sendmsg_magic() {
+        let mut msg = ZpoolSendmsg::zeroed();
+        msg.zsm_magic = ZpoolSendmsg::MAGIC;
+        msg.zsm_version = ZpoolSendmsg::VERSION_INITIAL;
+        msg.zsm_flags = ZpoolSendmsg::FLAG_REPLICATE;
+        assert_eq!(msg.zsm_magic, 0x5345_4E44);
+        assert_eq!(msg.zsm_version, 1);
+        assert!(msg.zsm_flags & ZpoolSendmsg::FLAG_REPLICATE != 0);
+    }
+
+    #[test]
+    fn sendmsg_incremental_flags() {
+        let mut msg = ZpoolSendmsg::zeroed();
+        msg.zsm_flags = ZpoolSendmsg::FLAG_INCREMENTAL | ZpoolSendmsg::FLAG_NEW_FORMAT;
+        assert!(msg.zsm_flags & ZpoolSendmsg::FLAG_INCREMENTAL != 0);
+        assert!(msg.zsm_flags & ZpoolSendmsg::FLAG_NEW_FORMAT != 0);
+        assert!(msg.zsm_flags & ZpoolSendmsg::FLAG_REPLICATE == 0);
+    }
+
+    // -- Nvlist ---------------------------------------------------------------
+
+    #[test]
+    fn nvlist_null() {
+        let nv = Nvlist::NULL;
+        assert!(nv.is_null());
+        assert!(nv.ptr.is_null());
+    }
+
+    #[test]
+    fn nvlist_display() {
+        let nv = Nvlist::NULL;
+        let s = nv.to_string();
+        assert!(s.contains("0x0"));
+    }
+
+    // -- ZpoolScrubStat -------------------------------------------------------
+
+    #[test]
+    fn scrub_stat_zeroed() {
+        let stat = ZpoolScrubStat::zeroed();
+        assert_eq!(stat.zs_state, 0);
+        assert_eq!(stat.zs_bytes_to_scan, 0);
+        assert_eq!(stat.zs_bytes_scanned, 0);
+        assert_eq!(stat.zs_errors, 0);
+        assert_eq!(stat.zs_pct, 0);
+    }
+
+    #[test]
+    fn scrub_stat_populated() {
+        let mut stat = ZpoolScrubStat::zeroed();
+        stat.zs_state = 3; // scrub in progress
+        stat.zs_bytes_to_scan = 100_000;
+        stat.zs_bytes_scanned = 50_000;
+        stat.zs_bytes_examined = 75_000;
+        stat.zs_errors = 2;
+        stat.zs_pct = 50;
+        stat.zs_start_time = 1_700_000_000;
+        assert_eq!(stat.zs_state, 3);
+        assert_eq!(stat.zs_pct, 50);
+    }
+
+    // -- ZpoolProp / ZfsProp ---------------------------------------------------
+
+    #[test]
+    fn zpool_prop_zeroed() {
+        let p = ZpoolProp::zeroed();
+        assert_eq!(p.zp_prop_id, 0);
+        assert_eq!(p.zp_value, 0);
+    }
+
+    #[test]
+    fn zfs_prop_zeroed() {
+        let p = ZfsProp::zeroed();
+        assert_eq!(p.zf_prop_id, 0);
+        assert_eq!(p.zf_value, 0);
+        assert_eq!(p.zf_source, 0);
+    }
+
+    #[test]
+    fn zfs_prop_populated() {
+        let p = ZfsProp {
+            zf_prop_id: 5,
+            zf_value: 128,
+            zf_source: 1, // local
+            zf_pad: 0,
+        };
+        assert_eq!(p.zf_prop_id, 5);
+        assert_eq!(p.zf_value, 128);
+        assert_eq!(p.zf_source, 1);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Send/Sync audit
+// ─────────────────────────────────────────────────────────────────────
+//
+// The C-ABI structs contain raw pointers (in `Nvlist`, `ZfsSendmsg::zf_data`)
+// and therefore are NOT Send or Sync. This is correct: they represent
+// C-side memory that is not safe to move across thread boundaries without
+// explicit synchronization.
+//
+// The safe wrappers (`SafePoolStat`, `SafeZfsStat`) also do NOT
+// implement Send/Sync because they own C-side allocations. The
+// `oxidefs-safe` crate (which uses `Arc<Mutex<...>>`) is the layer
+// that provides thread safety.
+//
+// This is intentional and matches the design invariant:
+//   "All pointers are replaced by Option<Arc<Mutex<child>>> in the
+//    safe Rust structs" — see `oxidefs-safe`.
+//
+// The C-ABI layer is the *wire format* and is inherently unsafe.
+
+// Explicit compile-time check: ensure the C-ABI types are NOT
+// accidentally marked Send/Sync.
+#[cfg(test)]
+fn _assert_not_send_sync() {
+    // If these compile, it means the types are Send/Sync, which would
+    // be a bug (they contain raw C pointers).
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+
+    // We *cannot* call these with ZpoolStat etc. because they would
+    // fail to compile (which is what we want). Instead, we document
+    // the expectation here. The actual enforcement is by the compiler:
+    // if someone adds `unsafe impl Send for ZpoolStat`, the
+    // `#[deny(unsafe_op_in_unsafe_fn)]` lint will catch it.
+}

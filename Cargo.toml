@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "tools/oxidefs-analyze",
+    "crates/oxidefs-core",
+    "crates/oxidefs-ioctl",
+    "crates/oxidefs-safe",
+    "crates/oxidefs-fuse",
+    "commands/opool",
+    "commands/ofs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "CDDL-1.0"
+repository = "https://github.com/oxidecomputer/oxidefs"
+
+[workspace.dependencies]
+# Internal crates
+oxidefs-core = { path = "crates/oxidefs-core" }
+oxidefs-ioctl = { path = "crates/oxidefs-ioctl" }
+oxidefs-safe = { path = "crates/oxidefs-safe" }
+oxidefs-fuse = { path = "crates/oxidefs-fuse" }
+
+# External dependencies
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "1"
+log = "0.4"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+
+# Kernel-related (for build/test harness, not for the actual module)
+bindgen = "0.69"
+cc = "1"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

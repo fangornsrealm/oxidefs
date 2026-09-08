@@ -1,0 +1,6978 @@
+{
+  "root": "/ssd/src/rust/zfs",
+  "count": 1162,
+  "symbols": [
+    {
+      "symbol": "EdonRFinal",
+      "gpl": false,
+      "file": "module/icp/algs/edonr/edonr.c",
+      "line": 324
+    },
+    {
+      "symbol": "EdonRHash",
+      "gpl": false,
+      "file": "module/icp/algs/edonr/edonr.c",
+      "line": 323
+    },
+    {
+      "symbol": "EdonRInit",
+      "gpl": false,
+      "file": "module/icp/algs/edonr/edonr.c",
+      "line": 321
+    },
+    {
+      "symbol": "EdonRUpdate",
+      "gpl": false,
+      "file": "module/icp/algs/edonr/edonr.c",
+      "line": 322
+    },
+    {
+      "symbol": "Skein_512_Final",
+      "gpl": false,
+      "file": "module/icp/algs/skein/skein.c",
+      "line": 905
+    },
+    {
+      "symbol": "Skein_512_Init",
+      "gpl": false,
+      "file": "module/icp/algs/skein/skein.c",
+      "line": 902
+    },
+    {
+      "symbol": "Skein_512_InitExt",
+      "gpl": false,
+      "file": "module/icp/algs/skein/skein.c",
+      "line": 903
+    },
+    {
+      "symbol": "Skein_512_Update",
+      "gpl": false,
+      "file": "module/icp/algs/skein/skein.c",
+      "line": 904
+    },
+    {
+      "symbol": "__aeabi_ldivmod",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 272
+    },
+    {
+      "symbol": "__aeabi_uldivmod",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 249
+    },
+    {
+      "symbol": "__cv_broadcast",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 465
+    },
+    {
+      "symbol": "__cv_destroy",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 112
+    },
+    {
+      "symbol": "__cv_init",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 80
+    },
+    {
+      "symbol": "__cv_signal",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 447
+    },
+    {
+      "symbol": "__cv_timedwait",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 280
+    },
+    {
+      "symbol": "__cv_timedwait_idle",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 314
+    },
+    {
+      "symbol": "__cv_timedwait_io",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 288
+    },
+    {
+      "symbol": "__cv_timedwait_sig",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 298
+    },
+    {
+      "symbol": "__cv_wait",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 171
+    },
+    {
+      "symbol": "__cv_wait_idle",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 208
+    },
+    {
+      "symbol": "__cv_wait_io",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 178
+    },
+    {
+      "symbol": "__cv_wait_io_sig",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 187
+    },
+    {
+      "symbol": "__cv_wait_sig",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 196
+    },
+    {
+      "symbol": "__divdi3",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 143
+    },
+    {
+      "symbol": "__divmoddi4",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 216
+    },
+    {
+      "symbol": "__kstat_create",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kstat.c",
+      "line": 614
+    },
+    {
+      "symbol": "__kstat_delete",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kstat.c",
+      "line": 753
+    },
+    {
+      "symbol": "__kstat_install",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kstat.c",
+      "line": 719
+    },
+    {
+      "symbol": "__kstat_set_raw_ops",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kstat.c",
+      "line": 522
+    },
+    {
+      "symbol": "__moddi3",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 173
+    },
+    {
+      "symbol": "__thread_create",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-thread.c",
+      "line": 122
+    },
+    {
+      "symbol": "__udivdi3",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 125
+    },
+    {
+      "symbol": "__udivmoddi4",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 186
+    },
+    {
+      "symbol": "__umoddi3",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-math-compat.c",
+      "line": 153
+    },
+    {
+      "symbol": "__zfs_dbgmsg_nvlist",
+      "gpl": false,
+      "file": "module/zfs/zfs_debug_common.c",
+      "line": 96
+    },
+    {
+      "symbol": "abd_alloc_from_pages",
+      "gpl": false,
+      "file": "module/os/linux/zfs/abd_os.c",
+      "line": 1213
+    },
+    {
+      "symbol": "abd_free",
+      "gpl": false,
+      "file": "module/zfs/abd.c",
+      "line": 1246
+    },
+    {
+      "symbol": "arc_add_prune_callback",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11676
+    },
+    {
+      "symbol": "arc_buf_destroy",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11675
+    },
+    {
+      "symbol": "arc_buf_info",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11673
+    },
+    {
+      "symbol": "arc_buf_size",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11670
+    },
+    {
+      "symbol": "arc_getbuf_func",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11674
+    },
+    {
+      "symbol": "arc_read",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11672
+    },
+    {
+      "symbol": "arc_remove_prune_callback",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11677
+    },
+    {
+      "symbol": "arc_write",
+      "gpl": false,
+      "file": "module/zfs/arc.c",
+      "line": 11671
+    },
+    {
+      "symbol": "avl_add",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1044
+    },
+    {
+      "symbol": "avl_create",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1036
+    },
+    {
+      "symbol": "avl_destroy",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1050
+    },
+    {
+      "symbol": "avl_destroy_nodes",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1049
+    },
+    {
+      "symbol": "avl_find",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1037
+    },
+    {
+      "symbol": "avl_first",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1041
+    },
+    {
+      "symbol": "avl_insert",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1038
+    },
+    {
+      "symbol": "avl_insert_here",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1039
+    },
+    {
+      "symbol": "avl_is_empty",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1046
+    },
+    {
+      "symbol": "avl_last",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1042
+    },
+    {
+      "symbol": "avl_nearest",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1043
+    },
+    {
+      "symbol": "avl_numnodes",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1048
+    },
+    {
+      "symbol": "avl_remove",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1047
+    },
+    {
+      "symbol": "avl_swap",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1045
+    },
+    {
+      "symbol": "avl_update",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1053
+    },
+    {
+      "symbol": "avl_update_gt",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1052
+    },
+    {
+      "symbol": "avl_update_lt",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1051
+    },
+    {
+      "symbol": "avl_walk",
+      "gpl": false,
+      "file": "module/avl/avl.c",
+      "line": 1040
+    },
+    {
+      "symbol": "bookmark_namecheck",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 460
+    },
+    {
+      "symbol": "bp_get_dsize",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3201
+    },
+    {
+      "symbol": "bp_get_dsize_sync",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3200
+    },
+    {
+      "symbol": "cityhash1",
+      "gpl": false,
+      "file": "module/zcommon/cityhash.c",
+      "line": 94
+    },
+    {
+      "symbol": "cityhash2",
+      "gpl": false,
+      "file": "module/zcommon/cityhash.c",
+      "line": 95
+    },
+    {
+      "symbol": "cityhash3",
+      "gpl": false,
+      "file": "module/zcommon/cityhash.c",
+      "line": 96
+    },
+    {
+      "symbol": "cityhash4",
+      "gpl": false,
+      "file": "module/zcommon/cityhash.c",
+      "line": 97
+    },
+    {
+      "symbol": "cmn_err",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-err.c",
+      "line": 124
+    },
+    {
+      "symbol": "crfree",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 145
+    },
+    {
+      "symbol": "crgetgid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 148
+    },
+    {
+      "symbol": "crgetgroups",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 150
+    },
+    {
+      "symbol": "crgetngroups",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 149
+    },
+    {
+      "symbol": "crgetruid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 147
+    },
+    {
+      "symbol": "crgetuid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 146
+    },
+    {
+      "symbol": "crgetzoneid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 731
+    },
+    {
+      "symbol": "crhold",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 144
+    },
+    {
+      "symbol": "crypto_create_ctx_template",
+      "gpl": false,
+      "file": "module/icp/api/kcf_ctxops.c",
+      "line": 148
+    },
+    {
+      "symbol": "crypto_decrypt",
+      "gpl": false,
+      "file": "module/icp/api/kcf_cipher.c",
+      "line": 183
+    },
+    {
+      "symbol": "crypto_destroy_ctx_template",
+      "gpl": false,
+      "file": "module/icp/api/kcf_ctxops.c",
+      "line": 149
+    },
+    {
+      "symbol": "crypto_encrypt",
+      "gpl": false,
+      "file": "module/icp/api/kcf_cipher.c",
+      "line": 182
+    },
+    {
+      "symbol": "crypto_mac",
+      "gpl": false,
+      "file": "module/icp/api/kcf_mac.c",
+      "line": 298
+    },
+    {
+      "symbol": "crypto_mac_final",
+      "gpl": false,
+      "file": "module/icp/api/kcf_mac.c",
+      "line": 301
+    },
+    {
+      "symbol": "crypto_mac_init",
+      "gpl": false,
+      "file": "module/icp/api/kcf_mac.c",
+      "line": 299
+    },
+    {
+      "symbol": "crypto_mac_update",
+      "gpl": false,
+      "file": "module/icp/api/kcf_mac.c",
+      "line": 300
+    },
+    {
+      "symbol": "crypto_mech2id",
+      "gpl": false,
+      "file": "module/icp/core/kcf_mech_tabs.c",
+      "line": 429
+    },
+    {
+      "symbol": "current_is_reclaim_thread",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-thread.c",
+      "line": 211
+    },
+    {
+      "symbol": "cv_timedwait_hires",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 398
+    },
+    {
+      "symbol": "cv_timedwait_idle_hires",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 427
+    },
+    {
+      "symbol": "cv_timedwait_sig_hires",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 410
+    },
+    {
+      "symbol": "dataset_namecheck",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 459
+    },
+    {
+      "symbol": "dataset_nestcheck",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 463
+    },
+    {
+      "symbol": "dbuf_add_ref",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5541
+    },
+    {
+      "symbol": "dbuf_assign_arcbuf",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5533
+    },
+    {
+      "symbol": "dbuf_create_bonus",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5538
+    },
+    {
+      "symbol": "dbuf_destroy",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5515
+    },
+    {
+      "symbol": "dbuf_dirty",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5523
+    },
+    {
+      "symbol": "dbuf_evict_range",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5520
+    },
+    {
+      "symbol": "dbuf_find",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5513
+    },
+    {
+      "symbol": "dbuf_free_range",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5519
+    },
+    {
+      "symbol": "dbuf_hold",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5536
+    },
+    {
+      "symbol": "dbuf_hold_impl",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5535
+    },
+    {
+      "symbol": "dbuf_hold_level",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5537
+    },
+    {
+      "symbol": "dbuf_is_metadata",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5514
+    },
+    {
+      "symbol": "dbuf_new_size",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5521
+    },
+    {
+      "symbol": "dbuf_prefetch",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5534
+    },
+    {
+      "symbol": "dbuf_read",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5517
+    },
+    {
+      "symbol": "dbuf_refcount",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5544
+    },
+    {
+      "symbol": "dbuf_rele",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5542
+    },
+    {
+      "symbol": "dbuf_rele_and_unlock",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5543
+    },
+    {
+      "symbol": "dbuf_release_bp",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5522
+    },
+    {
+      "symbol": "dbuf_rm_spill",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5540
+    },
+    {
+      "symbol": "dbuf_spill_set_blksz",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5539
+    },
+    {
+      "symbol": "dbuf_sync_list",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5545
+    },
+    {
+      "symbol": "dbuf_unoverride",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5518
+    },
+    {
+      "symbol": "dbuf_whichblock",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5516
+    },
+    {
+      "symbol": "ddi_copyin",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 298
+    },
+    {
+      "symbol": "ddi_copyout",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 343
+    },
+    {
+      "symbol": "ddi_strtol",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 283
+    },
+    {
+      "symbol": "ddi_strtoll",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 284
+    },
+    {
+      "symbol": "ddi_strtoull",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 285
+    },
+    {
+      "symbol": "dmu_assign_arcbuf_by_dbuf",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3061
+    },
+    {
+      "symbol": "dmu_assign_arcbuf_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3060
+    },
+    {
+      "symbol": "dmu_bonus_hold",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3022
+    },
+    {
+      "symbol": "dmu_bonus_hold_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3023
+    },
+    {
+      "symbol": "dmu_buf_fill_done",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5531
+    },
+    {
+      "symbol": "dmu_buf_get_blkptr",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5549
+    },
+    {
+      "symbol": "dmu_buf_get_user",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5548
+    },
+    {
+      "symbol": "dmu_buf_hold",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3062
+    },
+    {
+      "symbol": "dmu_buf_hold_array_by_bonus",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3024
+    },
+    {
+      "symbol": "dmu_buf_is_dirty",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5527
+    },
+    {
+      "symbol": "dmu_buf_rele",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5532
+    },
+    {
+      "symbol": "dmu_buf_rele_array",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3025
+    },
+    {
+      "symbol": "dmu_buf_set_crypt_params",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5524
+    },
+    {
+      "symbol": "dmu_buf_set_user",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5546
+    },
+    {
+      "symbol": "dmu_buf_set_user_ie",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5547
+    },
+    {
+      "symbol": "dmu_buf_will_clone_or_dio",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5528
+    },
+    {
+      "symbol": "dmu_buf_will_dirty",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5525
+    },
+    {
+      "symbol": "dmu_buf_will_fill",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5530
+    },
+    {
+      "symbol": "dmu_buf_will_not_fill",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5529
+    },
+    {
+      "symbol": "dmu_buf_will_rewrite",
+      "gpl": false,
+      "file": "module/zfs/dbuf.c",
+      "line": 5526
+    },
+    {
+      "symbol": "dmu_free_long_object",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3033
+    },
+    {
+      "symbol": "dmu_free_long_range",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3032
+    },
+    {
+      "symbol": "dmu_free_range",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3031
+    },
+    {
+      "symbol": "dmu_object_alloc",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 509
+    },
+    {
+      "symbol": "dmu_object_alloc_dnsize",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 511
+    },
+    {
+      "symbol": "dmu_object_alloc_hold",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 512
+    },
+    {
+      "symbol": "dmu_object_alloc_ibs",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 510
+    },
+    {
+      "symbol": "dmu_object_claim",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 513
+    },
+    {
+      "symbol": "dmu_object_claim_dnsize",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 514
+    },
+    {
+      "symbol": "dmu_object_dnsize_from_db",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3049
+    },
+    {
+      "symbol": "dmu_object_free",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 518
+    },
+    {
+      "symbol": "dmu_object_free_zapified",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 521
+    },
+    {
+      "symbol": "dmu_object_info",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3045
+    },
+    {
+      "symbol": "dmu_object_info_from_db",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3047
+    },
+    {
+      "symbol": "dmu_object_info_from_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3046
+    },
+    {
+      "symbol": "dmu_object_next",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 519
+    },
+    {
+      "symbol": "dmu_object_reclaim",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 515
+    },
+    {
+      "symbol": "dmu_object_reclaim_dnsize",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 516
+    },
+    {
+      "symbol": "dmu_object_rm_spill",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 517
+    },
+    {
+      "symbol": "dmu_object_set_blocksize",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3051
+    },
+    {
+      "symbol": "dmu_object_set_checksum",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3053
+    },
+    {
+      "symbol": "dmu_object_set_compress",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3054
+    },
+    {
+      "symbol": "dmu_object_set_maxblkid",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3052
+    },
+    {
+      "symbol": "dmu_object_set_nlevels",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3050
+    },
+    {
+      "symbol": "dmu_object_size_from_db",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3048
+    },
+    {
+      "symbol": "dmu_object_zapify",
+      "gpl": false,
+      "file": "module/zfs/dmu_object.c",
+      "line": 520
+    },
+    {
+      "symbol": "dmu_objset_block_is_shared",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3111
+    },
+    {
+      "symbol": "dmu_objset_byteswap",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3087
+    },
+    {
+      "symbol": "dmu_objset_create",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3080
+    },
+    {
+      "symbol": "dmu_objset_create_impl",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3095
+    },
+    {
+      "symbol": "dmu_objset_create_impl_dnstats",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3094
+    },
+    {
+      "symbol": "dmu_objset_disown",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3078
+    },
+    {
+      "symbol": "dmu_objset_dnodesize",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3090
+    },
+    {
+      "symbol": "dmu_objset_ds",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3070
+    },
+    {
+      "symbol": "dmu_objset_evict",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3097
+    },
+    {
+      "symbol": "dmu_objset_evict_dbufs",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3088
+    },
+    {
+      "symbol": "dmu_objset_fast_stat",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3082
+    },
+    {
+      "symbol": "dmu_objset_find",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3086
+    },
+    {
+      "symbol": "dmu_objset_from_ds",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3079
+    },
+    {
+      "symbol": "dmu_objset_fsid_guid",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3085
+    },
+    {
+      "symbol": "dmu_objset_hold",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3073
+    },
+    {
+      "symbol": "dmu_objset_hold_flags",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3074
+    },
+    {
+      "symbol": "dmu_objset_id_quota_upgrade",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3110
+    },
+    {
+      "symbol": "dmu_objset_is_dirty",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3093
+    },
+    {
+      "symbol": "dmu_objset_name",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3072
+    },
+    {
+      "symbol": "dmu_objset_open_impl",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3096
+    },
+    {
+      "symbol": "dmu_objset_own",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3075
+    },
+    {
+      "symbol": "dmu_objset_pool",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3069
+    },
+    {
+      "symbol": "dmu_objset_projectquota_enabled",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3107
+    },
+    {
+      "symbol": "dmu_objset_projectquota_present",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3108
+    },
+    {
+      "symbol": "dmu_objset_projectquota_upgradable",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3109
+    },
+    {
+      "symbol": "dmu_objset_register_type",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3098
+    },
+    {
+      "symbol": "dmu_objset_rele",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3076
+    },
+    {
+      "symbol": "dmu_objset_rele_flags",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3077
+    },
+    {
+      "symbol": "dmu_objset_snap_cmtime",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3089
+    },
+    {
+      "symbol": "dmu_objset_spa",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3083
+    },
+    {
+      "symbol": "dmu_objset_space",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3084
+    },
+    {
+      "symbol": "dmu_objset_stats",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3081
+    },
+    {
+      "symbol": "dmu_objset_sync",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3092
+    },
+    {
+      "symbol": "dmu_objset_sync_done",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3099
+    },
+    {
+      "symbol": "dmu_objset_type",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3071
+    },
+    {
+      "symbol": "dmu_objset_userobjspace_present",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3106
+    },
+    {
+      "symbol": "dmu_objset_userobjspace_upgradable",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3105
+    },
+    {
+      "symbol": "dmu_objset_userobjused_enabled",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3104
+    },
+    {
+      "symbol": "dmu_objset_userquota_get_ids",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3100
+    },
+    {
+      "symbol": "dmu_objset_userspace_present",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3103
+    },
+    {
+      "symbol": "dmu_objset_userspace_upgrade",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3102
+    },
+    {
+      "symbol": "dmu_objset_userused_enabled",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3101
+    },
+    {
+      "symbol": "dmu_objset_zil",
+      "gpl": false,
+      "file": "module/zfs/dmu_objset.c",
+      "line": 3068
+    },
+    {
+      "symbol": "dmu_offset_next",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3055
+    },
+    {
+      "symbol": "dmu_ot",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3063
+    },
+    {
+      "symbol": "dmu_prealloc",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3044
+    },
+    {
+      "symbol": "dmu_prefetch",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3026
+    },
+    {
+      "symbol": "dmu_prefetch_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3027
+    },
+    {
+      "symbol": "dmu_prefetch_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3028
+    },
+    {
+      "symbol": "dmu_prefetch_stream",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3029
+    },
+    {
+      "symbol": "dmu_prefetch_stream_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3030
+    },
+    {
+      "symbol": "dmu_read",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3034
+    },
+    {
+      "symbol": "dmu_read_abd",
+      "gpl": false,
+      "file": "module/zfs/dmu_direct.c",
+      "line": 404
+    },
+    {
+      "symbol": "dmu_read_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3035
+    },
+    {
+      "symbol": "dmu_read_uio",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3036
+    },
+    {
+      "symbol": "dmu_read_uio_dbuf",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3037
+    },
+    {
+      "symbol": "dmu_read_uio_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3038
+    },
+    {
+      "symbol": "dmu_request_arcbuf",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3058
+    },
+    {
+      "symbol": "dmu_return_arcbuf",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3059
+    },
+    {
+      "symbol": "dmu_sync",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3057
+    },
+    {
+      "symbol": "dmu_tx_abort",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1694
+    },
+    {
+      "symbol": "dmu_tx_assign",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1695
+    },
+    {
+      "symbol": "dmu_tx_callback_register",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1700
+    },
+    {
+      "symbol": "dmu_tx_commit",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1697
+    },
+    {
+      "symbol": "dmu_tx_create",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1683
+    },
+    {
+      "symbol": "dmu_tx_do_callbacks",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1701
+    },
+    {
+      "symbol": "dmu_tx_get_txg",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1699
+    },
+    {
+      "symbol": "dmu_tx_hold_append",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1686
+    },
+    {
+      "symbol": "dmu_tx_hold_append_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1687
+    },
+    {
+      "symbol": "dmu_tx_hold_bonus",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1692
+    },
+    {
+      "symbol": "dmu_tx_hold_bonus_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1693
+    },
+    {
+      "symbol": "dmu_tx_hold_free",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1688
+    },
+    {
+      "symbol": "dmu_tx_hold_free_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1689
+    },
+    {
+      "symbol": "dmu_tx_hold_sa",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1704
+    },
+    {
+      "symbol": "dmu_tx_hold_sa_create",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1703
+    },
+    {
+      "symbol": "dmu_tx_hold_spill",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1702
+    },
+    {
+      "symbol": "dmu_tx_hold_write",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1684
+    },
+    {
+      "symbol": "dmu_tx_hold_write_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1685
+    },
+    {
+      "symbol": "dmu_tx_hold_zap",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1690
+    },
+    {
+      "symbol": "dmu_tx_hold_zap_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1691
+    },
+    {
+      "symbol": "dmu_tx_mark_netfree",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1698
+    },
+    {
+      "symbol": "dmu_tx_wait",
+      "gpl": false,
+      "file": "module/zfs/dmu_tx.c",
+      "line": 1696
+    },
+    {
+      "symbol": "dmu_write",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3039
+    },
+    {
+      "symbol": "dmu_write_abd",
+      "gpl": false,
+      "file": "module/zfs/dmu_direct.c",
+      "line": 405
+    },
+    {
+      "symbol": "dmu_write_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3040
+    },
+    {
+      "symbol": "dmu_write_policy",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3056
+    },
+    {
+      "symbol": "dmu_write_uio",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3041
+    },
+    {
+      "symbol": "dmu_write_uio_dbuf",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3042
+    },
+    {
+      "symbol": "dmu_write_uio_dnode",
+      "gpl": false,
+      "file": "module/zfs/dmu.c",
+      "line": 3043
+    },
+    {
+      "symbol": "dnode_evict_bonus",
+      "gpl": false,
+      "file": "module/zfs/dnode.c",
+      "line": 2810
+    },
+    {
+      "symbol": "dnode_evict_dbufs",
+      "gpl": false,
+      "file": "module/zfs/dnode.c",
+      "line": 2809
+    },
+    {
+      "symbol": "dnode_free_range",
+      "gpl": false,
+      "file": "module/zfs/dnode.c",
+      "line": 2808
+    },
+    {
+      "symbol": "dnode_hold",
+      "gpl": false,
+      "file": "module/zfs/dnode.c",
+      "line": 2804
+    },
+    {
+      "symbol": "dnode_rele",
+      "gpl": false,
+      "file": "module/zfs/dnode.c",
+      "line": 2805
+    },
+    {
+      "symbol": "dnode_set_blksz",
+      "gpl": false,
+      "file": "module/zfs/dnode.c",
+      "line": 2807
+    },
+    {
+      "symbol": "dnode_set_nlevels",
+      "gpl": false,
+      "file": "module/zfs/dnode.c",
+      "line": 2806
+    },
+    {
+      "symbol": "dsl_dataset_block_born",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5186
+    },
+    {
+      "symbol": "dsl_dataset_block_kill",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5187
+    },
+    {
+      "symbol": "dsl_dataset_check_quota",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5194
+    },
+    {
+      "symbol": "dsl_dataset_clone_swap_check_impl",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5195
+    },
+    {
+      "symbol": "dsl_dataset_clone_swap_sync_impl",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5196
+    },
+    {
+      "symbol": "dsl_dataset_create_sync",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5172
+    },
+    {
+      "symbol": "dsl_dataset_create_sync_dd",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5173
+    },
+    {
+      "symbol": "dsl_dataset_dirty",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5188
+    },
+    {
+      "symbol": "dsl_dataset_disown",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5170
+    },
+    {
+      "symbol": "dsl_dataset_fast_stat",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5190
+    },
+    {
+      "symbol": "dsl_dataset_fsid_guid",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5192
+    },
+    {
+      "symbol": "dsl_dataset_get_blkptr",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5180
+    },
+    {
+      "symbol": "dsl_dataset_get_holds",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5179
+    },
+    {
+      "symbol": "dsl_dataset_get_spa",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5181
+    },
+    {
+      "symbol": "dsl_dataset_hold",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5161
+    },
+    {
+      "symbol": "dsl_dataset_hold_flags",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5162
+    },
+    {
+      "symbol": "dsl_dataset_hold_obj",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5163
+    },
+    {
+      "symbol": "dsl_dataset_hold_obj_flags",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5164
+    },
+    {
+      "symbol": "dsl_dataset_modified_since_snap",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5182
+    },
+    {
+      "symbol": "dsl_dataset_name",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5167
+    },
+    {
+      "symbol": "dsl_dataset_own",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5165
+    },
+    {
+      "symbol": "dsl_dataset_own_obj",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5166
+    },
+    {
+      "symbol": "dsl_dataset_promote",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5176
+    },
+    {
+      "symbol": "dsl_dataset_rele",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5168
+    },
+    {
+      "symbol": "dsl_dataset_rele_flags",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5169
+    },
+    {
+      "symbol": "dsl_dataset_snapshot_check",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5174
+    },
+    {
+      "symbol": "dsl_dataset_snapshot_sync",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5175
+    },
+    {
+      "symbol": "dsl_dataset_space",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5191
+    },
+    {
+      "symbol": "dsl_dataset_space_wouldfree",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5184
+    },
+    {
+      "symbol": "dsl_dataset_space_written",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5183
+    },
+    {
+      "symbol": "dsl_dataset_stats",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5189
+    },
+    {
+      "symbol": "dsl_dataset_sync",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5185
+    },
+    {
+      "symbol": "dsl_dataset_tryown",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5171
+    },
+    {
+      "symbol": "dsl_dataset_user_hold",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5177
+    },
+    {
+      "symbol": "dsl_dataset_user_hold_check_one",
+      "gpl": false,
+      "file": "module/zfs/dsl_destroy.c",
+      "line": 1241
+    },
+    {
+      "symbol": "dsl_dataset_user_release",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5178
+    },
+    {
+      "symbol": "dsl_dataset_user_release_tmp",
+      "gpl": false,
+      "file": "module/zfs/dsl_destroy.c",
+      "line": 1244
+    },
+    {
+      "symbol": "dsl_deleg_get",
+      "gpl": false,
+      "file": "module/zfs/dsl_deleg.c",
+      "line": 776
+    },
+    {
+      "symbol": "dsl_deleg_set",
+      "gpl": false,
+      "file": "module/zfs/dsl_deleg.c",
+      "line": 777
+    },
+    {
+      "symbol": "dsl_destroy_head",
+      "gpl": false,
+      "file": "module/zfs/dsl_destroy.c",
+      "line": 1239
+    },
+    {
+      "symbol": "dsl_destroy_head_check_impl",
+      "gpl": false,
+      "file": "module/zfs/dsl_destroy.c",
+      "line": 1245
+    },
+    {
+      "symbol": "dsl_destroy_head_sync_impl",
+      "gpl": false,
+      "file": "module/zfs/dsl_destroy.c",
+      "line": 1240
+    },
+    {
+      "symbol": "dsl_destroy_inconsistent",
+      "gpl": false,
+      "file": "module/zfs/dsl_destroy.c",
+      "line": 1243
+    },
+    {
+      "symbol": "dsl_destroy_snapshot_sync_impl",
+      "gpl": false,
+      "file": "module/zfs/dsl_destroy.c",
+      "line": 1242
+    },
+    {
+      "symbol": "dsl_dir_set_quota",
+      "gpl": false,
+      "file": "module/zfs/dsl_dir.c",
+      "line": 2535
+    },
+    {
+      "symbol": "dsl_dir_set_reservation",
+      "gpl": false,
+      "file": "module/zfs/dsl_dir.c",
+      "line": 2536
+    },
+    {
+      "symbol": "dsl_dsobj_to_dsname",
+      "gpl": false,
+      "file": "module/zfs/dsl_dataset.c",
+      "line": 5193
+    },
+    {
+      "symbol": "dsl_pool_config_enter",
+      "gpl": false,
+      "file": "module/zfs/dsl_pool.c",
+      "line": 1460
+    },
+    {
+      "symbol": "dsl_pool_config_exit",
+      "gpl": false,
+      "file": "module/zfs/dsl_pool.c",
+      "line": 1461
+    },
+    {
+      "symbol": "dsl_prop_get",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1371
+    },
+    {
+      "symbol": "dsl_prop_get_all",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1373
+    },
+    {
+      "symbol": "dsl_prop_get_dd",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1377
+    },
+    {
+      "symbol": "dsl_prop_get_ds",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1375
+    },
+    {
+      "symbol": "dsl_prop_get_int_ds",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1376
+    },
+    {
+      "symbol": "dsl_prop_get_integer",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1372
+    },
+    {
+      "symbol": "dsl_prop_get_received",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1374
+    },
+    {
+      "symbol": "dsl_prop_inherit",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1381
+    },
+    {
+      "symbol": "dsl_prop_nvlist_add_string",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1384
+    },
+    {
+      "symbol": "dsl_prop_nvlist_add_uint64",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1383
+    },
+    {
+      "symbol": "dsl_prop_predict",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1382
+    },
+    {
+      "symbol": "dsl_prop_register",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1368
+    },
+    {
+      "symbol": "dsl_prop_set_int",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1379
+    },
+    {
+      "symbol": "dsl_prop_set_string",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1380
+    },
+    {
+      "symbol": "dsl_prop_unregister",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1369
+    },
+    {
+      "symbol": "dsl_prop_unregister_all",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1370
+    },
+    {
+      "symbol": "dsl_props_set",
+      "gpl": false,
+      "file": "module/zfs/dsl_prop.c",
+      "line": 1378
+    },
+    {
+      "symbol": "dsl_sync_task",
+      "gpl": false,
+      "file": "module/zfs/dsl_synctask.c",
+      "line": 263
+    },
+    {
+      "symbol": "dsl_sync_task_nowait",
+      "gpl": false,
+      "file": "module/zfs/dsl_synctask.c",
+      "line": 264
+    },
+    {
+      "symbol": "dva_get_dsize_sync",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3199
+    },
+    {
+      "symbol": "entity_namecheck",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 457
+    },
+    {
+      "symbol": "find_birth_txg",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1490
+    },
+    {
+      "symbol": "find_top_affected_fs",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1489
+    },
+    {
+      "symbol": "fletcher_2_byteswap",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1014
+    },
+    {
+      "symbol": "fletcher_2_incremental_byteswap",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1010
+    },
+    {
+      "symbol": "fletcher_2_incremental_native",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1009
+    },
+    {
+      "symbol": "fletcher_2_native",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1013
+    },
+    {
+      "symbol": "fletcher_4_abd_ops",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1020
+    },
+    {
+      "symbol": "fletcher_4_byteswap",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1017
+    },
+    {
+      "symbol": "fletcher_4_fini",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1012
+    },
+    {
+      "symbol": "fletcher_4_incremental_byteswap",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1019
+    },
+    {
+      "symbol": "fletcher_4_incremental_native",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1018
+    },
+    {
+      "symbol": "fletcher_4_init",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1011
+    },
+    {
+      "symbol": "fletcher_4_native",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1015
+    },
+    {
+      "symbol": "fletcher_4_native_varsize",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1016
+    },
+    {
+      "symbol": "fletcher_init",
+      "gpl": false,
+      "file": "module/zcommon/zfs_fletcher.c",
+      "line": 1008
+    },
+    {
+      "symbol": "fnvlist_add_boolean",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 609
+    },
+    {
+      "symbol": "fnvlist_add_boolean_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 622
+    },
+    {
+      "symbol": "fnvlist_add_boolean_value",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 610
+    },
+    {
+      "symbol": "fnvlist_add_byte",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 611
+    },
+    {
+      "symbol": "fnvlist_add_byte_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 623
+    },
+    {
+      "symbol": "fnvlist_add_int16",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 614
+    },
+    {
+      "symbol": "fnvlist_add_int16_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 626
+    },
+    {
+      "symbol": "fnvlist_add_int32",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 616
+    },
+    {
+      "symbol": "fnvlist_add_int32_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 628
+    },
+    {
+      "symbol": "fnvlist_add_int64",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 618
+    },
+    {
+      "symbol": "fnvlist_add_int64_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 630
+    },
+    {
+      "symbol": "fnvlist_add_int8",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 612
+    },
+    {
+      "symbol": "fnvlist_add_int8_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 624
+    },
+    {
+      "symbol": "fnvlist_add_nvlist",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 621
+    },
+    {
+      "symbol": "fnvlist_add_nvlist_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 633
+    },
+    {
+      "symbol": "fnvlist_add_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 608
+    },
+    {
+      "symbol": "fnvlist_add_string",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 620
+    },
+    {
+      "symbol": "fnvlist_add_string_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 632
+    },
+    {
+      "symbol": "fnvlist_add_uint16",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 615
+    },
+    {
+      "symbol": "fnvlist_add_uint16_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 627
+    },
+    {
+      "symbol": "fnvlist_add_uint32",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 617
+    },
+    {
+      "symbol": "fnvlist_add_uint32_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 629
+    },
+    {
+      "symbol": "fnvlist_add_uint64",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 619
+    },
+    {
+      "symbol": "fnvlist_add_uint64_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 631
+    },
+    {
+      "symbol": "fnvlist_add_uint8",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 613
+    },
+    {
+      "symbol": "fnvlist_add_uint8_array",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 625
+    },
+    {
+      "symbol": "fnvlist_alloc",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 599
+    },
+    {
+      "symbol": "fnvlist_dup",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 605
+    },
+    {
+      "symbol": "fnvlist_free",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 600
+    },
+    {
+      "symbol": "fnvlist_lookup_boolean",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 639
+    },
+    {
+      "symbol": "fnvlist_lookup_boolean_value",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 640
+    },
+    {
+      "symbol": "fnvlist_lookup_byte",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 641
+    },
+    {
+      "symbol": "fnvlist_lookup_int16",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 644
+    },
+    {
+      "symbol": "fnvlist_lookup_int32",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 646
+    },
+    {
+      "symbol": "fnvlist_lookup_int64",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 648
+    },
+    {
+      "symbol": "fnvlist_lookup_int8",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 642
+    },
+    {
+      "symbol": "fnvlist_lookup_nvlist",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 651
+    },
+    {
+      "symbol": "fnvlist_lookup_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 638
+    },
+    {
+      "symbol": "fnvlist_lookup_string",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 650
+    },
+    {
+      "symbol": "fnvlist_lookup_uint16",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 645
+    },
+    {
+      "symbol": "fnvlist_lookup_uint32",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 647
+    },
+    {
+      "symbol": "fnvlist_lookup_uint64",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 649
+    },
+    {
+      "symbol": "fnvlist_lookup_uint8",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 643
+    },
+    {
+      "symbol": "fnvlist_merge",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 606
+    },
+    {
+      "symbol": "fnvlist_num_pairs",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 665
+    },
+    {
+      "symbol": "fnvlist_pack",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 602
+    },
+    {
+      "symbol": "fnvlist_pack_free",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 603
+    },
+    {
+      "symbol": "fnvlist_remove",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 635
+    },
+    {
+      "symbol": "fnvlist_remove_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 636
+    },
+    {
+      "symbol": "fnvlist_size",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 601
+    },
+    {
+      "symbol": "fnvlist_unpack",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 604
+    },
+    {
+      "symbol": "fnvpair_value_boolean_value",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 653
+    },
+    {
+      "symbol": "fnvpair_value_byte",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 654
+    },
+    {
+      "symbol": "fnvpair_value_int16",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 657
+    },
+    {
+      "symbol": "fnvpair_value_int32",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 659
+    },
+    {
+      "symbol": "fnvpair_value_int64",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 661
+    },
+    {
+      "symbol": "fnvpair_value_int8",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 655
+    },
+    {
+      "symbol": "fnvpair_value_nvlist",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 664
+    },
+    {
+      "symbol": "fnvpair_value_string",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 663
+    },
+    {
+      "symbol": "fnvpair_value_uint16",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 658
+    },
+    {
+      "symbol": "fnvpair_value_uint32",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 660
+    },
+    {
+      "symbol": "fnvpair_value_uint64",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 662
+    },
+    {
+      "symbol": "fnvpair_value_uint8",
+      "gpl": false,
+      "file": "module/nvpair/fnvpair.c",
+      "line": 656
+    },
+    {
+      "symbol": "free_from_removing_vdev",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2612
+    },
+    {
+      "symbol": "get_dataset_depth",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 464
+    },
+    {
+      "symbol": "global_zoneid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 718
+    },
+    {
+      "symbol": "groupmember",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 151
+    },
+    {
+      "symbol": "inglobalzone",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 743
+    },
+    {
+      "symbol": "issig",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-thread.c",
+      "line": 200
+    },
+    {
+      "symbol": "kmem_alloc_max",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 315
+    },
+    {
+      "symbol": "kmem_alloc_used",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 314
+    },
+    {
+      "symbol": "kmem_asprintf",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 103
+    },
+    {
+      "symbol": "kmem_debugging",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 71
+    },
+    {
+      "symbol": "kmem_strdup",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 124
+    },
+    {
+      "symbol": "kmem_strfree",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 131
+    },
+    {
+      "symbol": "kmem_vasprintf",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 87
+    },
+    {
+      "symbol": "luaL_argerror",
+      "gpl": false,
+      "file": "module/lua/lauxlib.c",
+      "line": 793
+    },
+    {
+      "symbol": "luaL_error",
+      "gpl": false,
+      "file": "module/lua/lauxlib.c",
+      "line": 794
+    },
+    {
+      "symbol": "luaL_loadbufferx",
+      "gpl": false,
+      "file": "module/lua/lauxlib.c",
+      "line": 795
+    },
+    {
+      "symbol": "luaL_newmetatable",
+      "gpl": false,
+      "file": "module/lua/lauxlib.c",
+      "line": 796
+    },
+    {
+      "symbol": "luaL_traceback",
+      "gpl": false,
+      "file": "module/lua/lauxlib.c",
+      "line": 797
+    },
+    {
+      "symbol": "lua_absindex",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1284
+    },
+    {
+      "symbol": "lua_atpanic",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1285
+    },
+    {
+      "symbol": "lua_checkstack",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1286
+    },
+    {
+      "symbol": "lua_close",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1287
+    },
+    {
+      "symbol": "lua_createtable",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1288
+    },
+    {
+      "symbol": "lua_error",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1289
+    },
+    {
+      "symbol": "lua_getfield",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1290
+    },
+    {
+      "symbol": "lua_gettable",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1291
+    },
+    {
+      "symbol": "lua_gettop",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1292
+    },
+    {
+      "symbol": "lua_isnumber",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1293
+    },
+    {
+      "symbol": "lua_isstring",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1294
+    },
+    {
+      "symbol": "lua_newstate",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1295
+    },
+    {
+      "symbol": "lua_newuserdata",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1296
+    },
+    {
+      "symbol": "lua_next",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1297
+    },
+    {
+      "symbol": "lua_pcallk",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1298
+    },
+    {
+      "symbol": "lua_pushboolean",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1299
+    },
+    {
+      "symbol": "lua_pushcclosure",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1300
+    },
+    {
+      "symbol": "lua_pushfstring",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1301
+    },
+    {
+      "symbol": "lua_pushinteger",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1302
+    },
+    {
+      "symbol": "lua_pushlightuserdata",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1303
+    },
+    {
+      "symbol": "lua_pushnil",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1304
+    },
+    {
+      "symbol": "lua_pushnumber",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1305
+    },
+    {
+      "symbol": "lua_pushstring",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1306
+    },
+    {
+      "symbol": "lua_pushvalue",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1307
+    },
+    {
+      "symbol": "lua_pushvfstring",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1308
+    },
+    {
+      "symbol": "lua_remove",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1309
+    },
+    {
+      "symbol": "lua_replace",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1310
+    },
+    {
+      "symbol": "lua_setfield",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1311
+    },
+    {
+      "symbol": "lua_setglobal",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1312
+    },
+    {
+      "symbol": "lua_sethook",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1313
+    },
+    {
+      "symbol": "lua_setmetatable",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1314
+    },
+    {
+      "symbol": "lua_settable",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1315
+    },
+    {
+      "symbol": "lua_settop",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1316
+    },
+    {
+      "symbol": "lua_toboolean",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1317
+    },
+    {
+      "symbol": "lua_tointegerx",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1318
+    },
+    {
+      "symbol": "lua_tolstring",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1319
+    },
+    {
+      "symbol": "lua_tonumberx",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1320
+    },
+    {
+      "symbol": "lua_touserdata",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1321
+    },
+    {
+      "symbol": "lua_type",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1322
+    },
+    {
+      "symbol": "lua_typename",
+      "gpl": false,
+      "file": "module/lua/lapi.c",
+      "line": 1323
+    },
+    {
+      "symbol": "luaopen_base",
+      "gpl": false,
+      "file": "module/lua/lbaselib.c",
+      "line": 293
+    },
+    {
+      "symbol": "luaopen_coroutine",
+      "gpl": false,
+      "file": "module/lua/lcorolib.c",
+      "line": 156
+    },
+    {
+      "symbol": "luaopen_string",
+      "gpl": false,
+      "file": "module/lua/lstrlib.c",
+      "line": 1037
+    },
+    {
+      "symbol": "luaopen_table",
+      "gpl": false,
+      "file": "module/lua/ltablib.c",
+      "line": 286
+    },
+    {
+      "symbol": "name_to_errphys",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1492
+    },
+    {
+      "symbol": "nv_alloc_fini",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3947
+    },
+    {
+      "symbol": "nv_alloc_init",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3945
+    },
+    {
+      "symbol": "nv_alloc_reset",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3946
+    },
+    {
+      "symbol": "nv_fixed_ops",
+      "gpl": false,
+      "file": "module/nvpair/nvpair_alloc_fixed.c",
+      "line": 115
+    },
+    {
+      "symbol": "nvlist_add_boolean",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3965
+    },
+    {
+      "symbol": "nvlist_add_boolean_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3978
+    },
+    {
+      "symbol": "nvlist_add_boolean_value",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3966
+    },
+    {
+      "symbol": "nvlist_add_byte",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3967
+    },
+    {
+      "symbol": "nvlist_add_byte_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3979
+    },
+    {
+      "symbol": "nvlist_add_hrtime",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3993
+    },
+    {
+      "symbol": "nvlist_add_int16",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3970
+    },
+    {
+      "symbol": "nvlist_add_int16_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3982
+    },
+    {
+      "symbol": "nvlist_add_int32",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3972
+    },
+    {
+      "symbol": "nvlist_add_int32_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3984
+    },
+    {
+      "symbol": "nvlist_add_int64",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3974
+    },
+    {
+      "symbol": "nvlist_add_int64_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3986
+    },
+    {
+      "symbol": "nvlist_add_int8",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3968
+    },
+    {
+      "symbol": "nvlist_add_int8_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3980
+    },
+    {
+      "symbol": "nvlist_add_nvlist",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3977
+    },
+    {
+      "symbol": "nvlist_add_nvlist_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3989
+    },
+    {
+      "symbol": "nvlist_add_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3964
+    },
+    {
+      "symbol": "nvlist_add_string",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3976
+    },
+    {
+      "symbol": "nvlist_add_string_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3988
+    },
+    {
+      "symbol": "nvlist_add_uint16",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3971
+    },
+    {
+      "symbol": "nvlist_add_uint16_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3983
+    },
+    {
+      "symbol": "nvlist_add_uint32",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3973
+    },
+    {
+      "symbol": "nvlist_add_uint32_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3985
+    },
+    {
+      "symbol": "nvlist_add_uint64",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3975
+    },
+    {
+      "symbol": "nvlist_add_uint64_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3987
+    },
+    {
+      "symbol": "nvlist_add_uint8",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3969
+    },
+    {
+      "symbol": "nvlist_add_uint8_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3981
+    },
+    {
+      "symbol": "nvlist_alloc",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3950
+    },
+    {
+      "symbol": "nvlist_dup",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3955
+    },
+    {
+      "symbol": "nvlist_empty",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3992
+    },
+    {
+      "symbol": "nvlist_exists",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4028
+    },
+    {
+      "symbol": "nvlist_free",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3951
+    },
+    {
+      "symbol": "nvlist_lookup_boolean",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3999
+    },
+    {
+      "symbol": "nvlist_lookup_boolean_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4012
+    },
+    {
+      "symbol": "nvlist_lookup_boolean_value",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4000
+    },
+    {
+      "symbol": "nvlist_lookup_byte",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4001
+    },
+    {
+      "symbol": "nvlist_lookup_byte_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4013
+    },
+    {
+      "symbol": "nvlist_lookup_hrtime",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4024
+    },
+    {
+      "symbol": "nvlist_lookup_int16",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4004
+    },
+    {
+      "symbol": "nvlist_lookup_int16_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4016
+    },
+    {
+      "symbol": "nvlist_lookup_int32",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4006
+    },
+    {
+      "symbol": "nvlist_lookup_int32_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4018
+    },
+    {
+      "symbol": "nvlist_lookup_int64",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4008
+    },
+    {
+      "symbol": "nvlist_lookup_int64_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4020
+    },
+    {
+      "symbol": "nvlist_lookup_int8",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4002
+    },
+    {
+      "symbol": "nvlist_lookup_int8_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4014
+    },
+    {
+      "symbol": "nvlist_lookup_nv_alloc",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3962
+    },
+    {
+      "symbol": "nvlist_lookup_nvlist",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4011
+    },
+    {
+      "symbol": "nvlist_lookup_nvlist_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4023
+    },
+    {
+      "symbol": "nvlist_lookup_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4027
+    },
+    {
+      "symbol": "nvlist_lookup_pairs",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4025
+    },
+    {
+      "symbol": "nvlist_lookup_string",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4010
+    },
+    {
+      "symbol": "nvlist_lookup_string_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4022
+    },
+    {
+      "symbol": "nvlist_lookup_uint16",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4005
+    },
+    {
+      "symbol": "nvlist_lookup_uint16_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4017
+    },
+    {
+      "symbol": "nvlist_lookup_uint32",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4007
+    },
+    {
+      "symbol": "nvlist_lookup_uint32_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4019
+    },
+    {
+      "symbol": "nvlist_lookup_uint64",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4009
+    },
+    {
+      "symbol": "nvlist_lookup_uint64_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4021
+    },
+    {
+      "symbol": "nvlist_lookup_uint8",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4003
+    },
+    {
+      "symbol": "nvlist_lookup_uint8_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4015
+    },
+    {
+      "symbol": "nvlist_merge",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3956
+    },
+    {
+      "symbol": "nvlist_next_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3990
+    },
+    {
+      "symbol": "nvlist_pack",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3953
+    },
+    {
+      "symbol": "nvlist_prev_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3991
+    },
+    {
+      "symbol": "nvlist_remove",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3995
+    },
+    {
+      "symbol": "nvlist_remove_all",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3997
+    },
+    {
+      "symbol": "nvlist_remove_nvpair",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3996
+    },
+    {
+      "symbol": "nvlist_size",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3952
+    },
+    {
+      "symbol": "nvlist_snprintf",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4030
+    },
+    {
+      "symbol": "nvlist_unpack",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3954
+    },
+    {
+      "symbol": "nvlist_xalloc",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3958
+    },
+    {
+      "symbol": "nvlist_xdup",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3961
+    },
+    {
+      "symbol": "nvlist_xpack",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3959
+    },
+    {
+      "symbol": "nvlist_xunpack",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 3960
+    },
+    {
+      "symbol": "nvpair_name",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4033
+    },
+    {
+      "symbol": "nvpair_type",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4034
+    },
+    {
+      "symbol": "nvpair_value_boolean_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4047
+    },
+    {
+      "symbol": "nvpair_value_boolean_value",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4035
+    },
+    {
+      "symbol": "nvpair_value_byte",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4036
+    },
+    {
+      "symbol": "nvpair_value_byte_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4048
+    },
+    {
+      "symbol": "nvpair_value_hrtime",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4059
+    },
+    {
+      "symbol": "nvpair_value_int16",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4039
+    },
+    {
+      "symbol": "nvpair_value_int16_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4051
+    },
+    {
+      "symbol": "nvpair_value_int32",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4041
+    },
+    {
+      "symbol": "nvpair_value_int32_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4053
+    },
+    {
+      "symbol": "nvpair_value_int64",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4043
+    },
+    {
+      "symbol": "nvpair_value_int64_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4055
+    },
+    {
+      "symbol": "nvpair_value_int8",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4037
+    },
+    {
+      "symbol": "nvpair_value_int8_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4049
+    },
+    {
+      "symbol": "nvpair_value_nvlist",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4046
+    },
+    {
+      "symbol": "nvpair_value_nvlist_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4058
+    },
+    {
+      "symbol": "nvpair_value_string",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4045
+    },
+    {
+      "symbol": "nvpair_value_string_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4057
+    },
+    {
+      "symbol": "nvpair_value_uint16",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4040
+    },
+    {
+      "symbol": "nvpair_value_uint16_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4052
+    },
+    {
+      "symbol": "nvpair_value_uint32",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4042
+    },
+    {
+      "symbol": "nvpair_value_uint32_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4054
+    },
+    {
+      "symbol": "nvpair_value_uint64",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4044
+    },
+    {
+      "symbol": "nvpair_value_uint64_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4056
+    },
+    {
+      "symbol": "nvpair_value_uint8",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4038
+    },
+    {
+      "symbol": "nvpair_value_uint8_array",
+      "gpl": false,
+      "file": "module/nvpair/nvpair.c",
+      "line": 4050
+    },
+    {
+      "symbol": "p0",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 62
+    },
+    {
+      "symbol": "pool_namecheck",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 458
+    },
+    {
+      "symbol": "procfs_list_add",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-procfs-list.c",
+      "line": 285
+    },
+    {
+      "symbol": "procfs_list_destroy",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-procfs-list.c",
+      "line": 270
+    },
+    {
+      "symbol": "procfs_list_install",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-procfs-list.c",
+      "line": 253
+    },
+    {
+      "symbol": "procfs_list_uninstall",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-procfs-list.c",
+      "line": 261
+    },
+    {
+      "symbol": "random_get_pseudo_bytes",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 200
+    },
+    {
+      "symbol": "sa_add_projid",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2298
+    },
+    {
+      "symbol": "sa_buf_hold",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2270
+    },
+    {
+      "symbol": "sa_buf_rele",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2271
+    },
+    {
+      "symbol": "sa_bulk_lookup",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2276
+    },
+    {
+      "symbol": "sa_bulk_lookup_locked",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2277
+    },
+    {
+      "symbol": "sa_bulk_update",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2278
+    },
+    {
+      "symbol": "sa_cache_fini",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2292
+    },
+    {
+      "symbol": "sa_cache_init",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2291
+    },
+    {
+      "symbol": "sa_enabled",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2290
+    },
+    {
+      "symbol": "sa_get_db",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2284
+    },
+    {
+      "symbol": "sa_get_userdata",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2282
+    },
+    {
+      "symbol": "sa_handle_destroy",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2269
+    },
+    {
+      "symbol": "sa_handle_get",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2267
+    },
+    {
+      "symbol": "sa_handle_get_from_db",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2268
+    },
+    {
+      "symbol": "sa_handle_lock",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2295
+    },
+    {
+      "symbol": "sa_handle_object",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2285
+    },
+    {
+      "symbol": "sa_handle_unlock",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2296
+    },
+    {
+      "symbol": "sa_hdrsize",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2294
+    },
+    {
+      "symbol": "sa_lookup",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2273
+    },
+    {
+      "symbol": "sa_lookup_uio",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2297
+    },
+    {
+      "symbol": "sa_object_info",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2280
+    },
+    {
+      "symbol": "sa_object_size",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2281
+    },
+    {
+      "symbol": "sa_register_update_callback",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2286
+    },
+    {
+      "symbol": "sa_remove",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2275
+    },
+    {
+      "symbol": "sa_replace_all_by_template",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2288
+    },
+    {
+      "symbol": "sa_replace_all_by_template_locked",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2289
+    },
+    {
+      "symbol": "sa_set_sa_object",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2293
+    },
+    {
+      "symbol": "sa_set_userp",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2283
+    },
+    {
+      "symbol": "sa_setup",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2287
+    },
+    {
+      "symbol": "sa_size",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2279
+    },
+    {
+      "symbol": "sa_spill_rele",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2272
+    },
+    {
+      "symbol": "sa_update",
+      "gpl": false,
+      "file": "module/zfs/sa.c",
+      "line": 2274
+    },
+    {
+      "symbol": "simd_stat_fini",
+      "gpl": false,
+      "file": "module/zcommon/simd_stat.c",
+      "line": 211
+    },
+    {
+      "symbol": "simd_stat_init",
+      "gpl": false,
+      "file": "module/zcommon/simd_stat.c",
+      "line": 210
+    },
+    {
+      "symbol": "snapshot_namecheck",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 461
+    },
+    {
+      "symbol": "snprintf_blkptr",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3193
+    },
+    {
+      "symbol": "spa_add",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3130
+    },
+    {
+      "symbol": "spa_all_configs",
+      "gpl": false,
+      "file": "module/zfs/spa_config.c",
+      "line": 539
+    },
+    {
+      "symbol": "spa_altroot",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3158
+    },
+    {
+      "symbol": "spa_approx_errlog_size",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1478
+    },
+    {
+      "symbol": "spa_async_request",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11907
+    },
+    {
+      "symbol": "spa_async_resume",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11909
+    },
+    {
+      "symbol": "spa_async_suspend",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11908
+    },
+    {
+      "symbol": "spa_bootfs",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3182
+    },
+    {
+      "symbol": "spa_checkpoint_discard_thread",
+      "gpl": false,
+      "file": "module/zfs/spa_checkpoint.c",
+      "line": 634
+    },
+    {
+      "symbol": "spa_checkpoint_discard_thread_check",
+      "gpl": false,
+      "file": "module/zfs/spa_checkpoint.c",
+      "line": 635
+    },
+    {
+      "symbol": "spa_checkpoint_get_stats",
+      "gpl": false,
+      "file": "module/zfs/spa_checkpoint.c",
+      "line": 633
+    },
+    {
+      "symbol": "spa_close",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3136
+    },
+    {
+      "symbol": "spa_condense_fini",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1891
+    },
+    {
+      "symbol": "spa_condense_indirect_start_sync",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1893
+    },
+    {
+      "symbol": "spa_condense_init",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1894
+    },
+    {
+      "symbol": "spa_config_enter",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3141
+    },
+    {
+      "symbol": "spa_config_exit",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3142
+    },
+    {
+      "symbol": "spa_config_generate",
+      "gpl": false,
+      "file": "module/zfs/spa_config.c",
+      "line": 541
+    },
+    {
+      "symbol": "spa_config_held",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3143
+    },
+    {
+      "symbol": "spa_config_set",
+      "gpl": false,
+      "file": "module/zfs/spa_config.c",
+      "line": 540
+    },
+    {
+      "symbol": "spa_config_tryenter",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3140
+    },
+    {
+      "symbol": "spa_config_update",
+      "gpl": false,
+      "file": "module/zfs/spa_config.c",
+      "line": 542
+    },
+    {
+      "symbol": "spa_create",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11901
+    },
+    {
+      "symbol": "spa_deflate",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3173
+    },
+    {
+      "symbol": "spa_delegation",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3183
+    },
+    {
+      "symbol": "spa_delete_dataset_errlog",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1485
+    },
+    {
+      "symbol": "spa_destroy",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11904
+    },
+    {
+      "symbol": "spa_errlog_drain",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1482
+    },
+    {
+      "symbol": "spa_errlog_rotate",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1481
+    },
+    {
+      "symbol": "spa_errlog_sync",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1483
+    },
+    {
+      "symbol": "spa_event_notify",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11951
+    },
+    {
+      "symbol": "spa_evict_all",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3196
+    },
+    {
+      "symbol": "spa_export",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11905
+    },
+    {
+      "symbol": "spa_feature_table",
+      "gpl": false,
+      "file": "module/zcommon/zfeature_common.c",
+      "line": 836
+    },
+    {
+      "symbol": "spa_first_txg",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3164
+    },
+    {
+      "symbol": "spa_freeze",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3194
+    },
+    {
+      "symbol": "spa_freeze_txg",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3169
+    },
+    {
+      "symbol": "spa_generate_guid",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3192
+    },
+    {
+      "symbol": "spa_get_dsl",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3155
+    },
+    {
+      "symbol": "spa_get_dspace",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3171
+    },
+    {
+      "symbol": "spa_get_errlists",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1484
+    },
+    {
+      "symbol": "spa_get_errlog",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1480
+    },
+    {
+      "symbol": "spa_get_failmode",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3180
+    },
+    {
+      "symbol": "spa_get_last_errlog_size",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1479
+    },
+    {
+      "symbol": "spa_get_min_alloc_range",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3170
+    },
+    {
+      "symbol": "spa_get_rootblkptr",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3156
+    },
+    {
+      "symbol": "spa_get_stats",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11900
+    },
+    {
+      "symbol": "spa_guid",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3162
+    },
+    {
+      "symbol": "spa_guid_exists",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3189
+    },
+    {
+      "symbol": "spa_has_checkpoint",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3213
+    },
+    {
+      "symbol": "spa_has_slogs",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3202
+    },
+    {
+      "symbol": "spa_has_spare",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3198
+    },
+    {
+      "symbol": "spa_history_create_obj",
+      "gpl": false,
+      "file": "module/zfs/spa_history.c",
+      "line": 639
+    },
+    {
+      "symbol": "spa_history_get",
+      "gpl": false,
+      "file": "module/zfs/spa_history.c",
+      "line": 640
+    },
+    {
+      "symbol": "spa_history_log",
+      "gpl": false,
+      "file": "module/zfs/spa_history.c",
+      "line": 641
+    },
+    {
+      "symbol": "spa_history_log_internal",
+      "gpl": false,
+      "file": "module/zfs/spa_history.c",
+      "line": 642
+    },
+    {
+      "symbol": "spa_history_log_version",
+      "gpl": false,
+      "file": "module/zfs/spa_history.c",
+      "line": 643
+    },
+    {
+      "symbol": "spa_import",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11902
+    },
+    {
+      "symbol": "spa_importing_readonly_checkpoint",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3210
+    },
+    {
+      "symbol": "spa_inject_addref",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11910
+    },
+    {
+      "symbol": "spa_inject_delref",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11911
+    },
+    {
+      "symbol": "spa_is_root",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3203
+    },
+    {
+      "symbol": "spa_l2cache_activate",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11933
+    },
+    {
+      "symbol": "spa_l2cache_add",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11930
+    },
+    {
+      "symbol": "spa_l2cache_drop",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11934
+    },
+    {
+      "symbol": "spa_l2cache_exists",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11932
+    },
+    {
+      "symbol": "spa_l2cache_remove",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11931
+    },
+    {
+      "symbol": "spa_last_synced_txg",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3163
+    },
+    {
+      "symbol": "spa_load_name",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3161
+    },
+    {
+      "symbol": "spa_load_state",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3168
+    },
+    {
+      "symbol": "spa_log_class",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3175
+    },
+    {
+      "symbol": "spa_log_error",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1477
+    },
+    {
+      "symbol": "spa_lookup",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3129
+    },
+    {
+      "symbol": "spa_lookup_by_guid",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3197
+    },
+    {
+      "symbol": "spa_max_replication",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3178
+    },
+    {
+      "symbol": "spa_maxblocksize",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3185
+    },
+    {
+      "symbol": "spa_maxdnodesize",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3186
+    },
+    {
+      "symbol": "spa_meta_objset",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3184
+    },
+    {
+      "symbol": "spa_min_claim_txg",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3211
+    },
+    {
+      "symbol": "spa_missing_tvds_allowed",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3207
+    },
+    {
+      "symbol": "spa_mode",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3205
+    },
+    {
+      "symbol": "spa_name",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3160
+    },
+    {
+      "symbol": "spa_next",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3132
+    },
+    {
+      "symbol": "spa_normal_class",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3174
+    },
+    {
+      "symbol": "spa_open",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11898
+    },
+    {
+      "symbol": "spa_open_ref",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3135
+    },
+    {
+      "symbol": "spa_open_rewind",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11899
+    },
+    {
+      "symbol": "spa_preferred_class",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3177
+    },
+    {
+      "symbol": "spa_prev_software_version",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3179
+    },
+    {
+      "symbol": "spa_prop_clear_bootfs",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11948
+    },
+    {
+      "symbol": "spa_prop_get",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11947
+    },
+    {
+      "symbol": "spa_prop_set",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11946
+    },
+    {
+      "symbol": "spa_refcount_zero",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3137
+    },
+    {
+      "symbol": "spa_removal_get_stats",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2613
+    },
+    {
+      "symbol": "spa_remove",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3131
+    },
+    {
+      "symbol": "spa_remove_init",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2614
+    },
+    {
+      "symbol": "spa_reset",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11906
+    },
+    {
+      "symbol": "spa_restart_removal",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2615
+    },
+    {
+      "symbol": "spa_scan",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11937
+    },
+    {
+      "symbol": "spa_scan_get_stats",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11913
+    },
+    {
+      "symbol": "spa_scan_range",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11938
+    },
+    {
+      "symbol": "spa_scan_stat_init",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11912
+    },
+    {
+      "symbol": "spa_scan_stop",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11939
+    },
+    {
+      "symbol": "spa_set_missing_tvds",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3208
+    },
+    {
+      "symbol": "spa_set_rootblkptr",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3157
+    },
+    {
+      "symbol": "spa_shutting_down",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3154
+    },
+    {
+      "symbol": "spa_spare_activate",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11927
+    },
+    {
+      "symbol": "spa_spare_add",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11924
+    },
+    {
+      "symbol": "spa_spare_exists",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11926
+    },
+    {
+      "symbol": "spa_spare_remove",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11925
+    },
+    {
+      "symbol": "spa_special_class",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3176
+    },
+    {
+      "symbol": "spa_start_indirect_condensing_thread",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1892
+    },
+    {
+      "symbol": "spa_state",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3167
+    },
+    {
+      "symbol": "spa_state_to_name",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3209
+    },
+    {
+      "symbol": "spa_strdup",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3190
+    },
+    {
+      "symbol": "spa_strfree",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3191
+    },
+    {
+      "symbol": "spa_suspend_async_destroy",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3212
+    },
+    {
+      "symbol": "spa_suspended",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3181
+    },
+    {
+      "symbol": "spa_swap_errlog",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1486
+    },
+    {
+      "symbol": "spa_sync",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11942
+    },
+    {
+      "symbol": "spa_sync_allpools",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11943
+    },
+    {
+      "symbol": "spa_sync_pass",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3159
+    },
+    {
+      "symbol": "spa_syncing_txg",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3165
+    },
+    {
+      "symbol": "spa_top_vdevs_spacemap_addressable",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3214
+    },
+    {
+      "symbol": "spa_trust_config",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3206
+    },
+    {
+      "symbol": "spa_tryimport",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11903
+    },
+    {
+      "symbol": "spa_update_dspace",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3172
+    },
+    {
+      "symbol": "spa_upgrade",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3195
+    },
+    {
+      "symbol": "spa_upgrade_errlog",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1488
+    },
+    {
+      "symbol": "spa_vdev_add",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11916
+    },
+    {
+      "symbol": "spa_vdev_attach",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11917
+    },
+    {
+      "symbol": "spa_vdev_detach",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11918
+    },
+    {
+      "symbol": "spa_vdev_enter",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3146
+    },
+    {
+      "symbol": "spa_vdev_exit",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3147
+    },
+    {
+      "symbol": "spa_vdev_indirect_mark_obsolete",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1895
+    },
+    {
+      "symbol": "spa_vdev_removal_destroy",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2616
+    },
+    {
+      "symbol": "spa_vdev_remove",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2617
+    },
+    {
+      "symbol": "spa_vdev_remove_cancel",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2618
+    },
+    {
+      "symbol": "spa_vdev_remove_suspend",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2619
+    },
+    {
+      "symbol": "spa_vdev_setfru",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11920
+    },
+    {
+      "symbol": "spa_vdev_setpath",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11919
+    },
+    {
+      "symbol": "spa_vdev_split_mirror",
+      "gpl": false,
+      "file": "module/zfs/spa.c",
+      "line": 11921
+    },
+    {
+      "symbol": "spa_vdev_state_enter",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3150
+    },
+    {
+      "symbol": "spa_vdev_state_exit",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3151
+    },
+    {
+      "symbol": "spa_version",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3166
+    },
+    {
+      "symbol": "spa_writeable",
+      "gpl": false,
+      "file": "module/zfs/spa_misc.c",
+      "line": 3204
+    },
+    {
+      "symbol": "spl_dumpstack",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-err.c",
+      "line": 46
+    },
+    {
+      "symbol": "spl_hostid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 56
+    },
+    {
+      "symbol": "spl_kmem_alloc",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 480
+    },
+    {
+      "symbol": "spl_kmem_alloc_max",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 64
+    },
+    {
+      "symbol": "spl_kmem_alloc_warn",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 49
+    },
+    {
+      "symbol": "spl_kmem_cache_alloc",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 1276
+    },
+    {
+      "symbol": "spl_kmem_cache_create",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 804
+    },
+    {
+      "symbol": "spl_kmem_cache_destroy",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 879
+    },
+    {
+      "symbol": "spl_kmem_cache_entry_size",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 208
+    },
+    {
+      "symbol": "spl_kmem_cache_free",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 1354
+    },
+    {
+      "symbol": "spl_kmem_cache_inuse",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 201
+    },
+    {
+      "symbol": "spl_kmem_cache_reap_active",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 1406
+    },
+    {
+      "symbol": "spl_kmem_cache_reap_now",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 1394
+    },
+    {
+      "symbol": "spl_kmem_cache_set_move",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 816
+    },
+    {
+      "symbol": "spl_kmem_free",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 510
+    },
+    {
+      "symbol": "spl_kmem_reap",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 1422
+    },
+    {
+      "symbol": "spl_kmem_zalloc",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 497
+    },
+    {
+      "symbol": "spl_kthread_create",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-thread.c",
+      "line": 154
+    },
+    {
+      "symbol": "spl_panic",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-err.c",
+      "line": 79
+    },
+    {
+      "symbol": "spl_register_shrinker",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-shrinker.c",
+      "line": 66
+    },
+    {
+      "symbol": "spl_signal_kobj_evt",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 330
+    },
+    {
+      "symbol": "spl_unregister_shrinker",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-shrinker.c",
+      "line": 78
+    },
+    {
+      "symbol": "spl_vmem_alloc",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-vmem.c",
+      "line": 49
+    },
+    {
+      "symbol": "spl_vmem_free",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-vmem.c",
+      "line": 79
+    },
+    {
+      "symbol": "spl_vmem_zalloc",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-vmem.c",
+      "line": 66
+    },
+    {
+      "symbol": "svr_sync",
+      "gpl": false,
+      "file": "module/zfs/vdev_removal.c",
+      "line": 2620
+    },
+    {
+      "symbol": "sync_error_list",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1487
+    },
+    {
+      "symbol": "system_delay_taskq",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 153
+    },
+    {
+      "symbol": "system_taskq",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 150
+    },
+    {
+      "symbol": "taskq_cancel_id",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 689
+    },
+    {
+      "symbol": "taskq_create",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 1449
+    },
+    {
+      "symbol": "taskq_create_synced",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 1573
+    },
+    {
+      "symbol": "taskq_destroy",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 1537
+    },
+    {
+      "symbol": "taskq_dispatch",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 761
+    },
+    {
+      "symbol": "taskq_dispatch_delay",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 813
+    },
+    {
+      "symbol": "taskq_dispatch_ent",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 883
+    },
+    {
+      "symbol": "taskq_empty_ent",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 890
+    },
+    {
+      "symbol": "taskq_init_ent",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 905
+    },
+    {
+      "symbol": "taskq_member",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 591
+    },
+    {
+      "symbol": "taskq_of_curthread",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 598
+    },
+    {
+      "symbol": "taskq_wait",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 584
+    },
+    {
+      "symbol": "taskq_wait_id",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 531
+    },
+    {
+      "symbol": "taskq_wait_outstanding",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 559
+    },
+    {
+      "symbol": "traverse_dataset",
+      "gpl": false,
+      "file": "module/zfs/dmu_traverse.c",
+      "line": 816
+    },
+    {
+      "symbol": "traverse_pool",
+      "gpl": false,
+      "file": "module/zfs/dmu_traverse.c",
+      "line": 817
+    },
+    {
+      "symbol": "tsd_create",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-tsd.c",
+      "line": 577
+    },
+    {
+      "symbol": "tsd_destroy",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-tsd.c",
+      "line": 641
+    },
+    {
+      "symbol": "tsd_exit",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-tsd.c",
+      "line": 703
+    },
+    {
+      "symbol": "tsd_get",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-tsd.c",
+      "line": 527
+    },
+    {
+      "symbol": "tsd_get_by_thread",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-tsd.c",
+      "line": 554
+    },
+    {
+      "symbol": "tsd_set",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-tsd.c",
+      "line": 501
+    },
+    {
+      "symbol": "txg_delay",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1090
+    },
+    {
+      "symbol": "txg_fini",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1083
+    },
+    {
+      "symbol": "txg_hold_open",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1086
+    },
+    {
+      "symbol": "txg_init",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1082
+    },
+    {
+      "symbol": "txg_register_callbacks",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1089
+    },
+    {
+      "symbol": "txg_rele_to_quiesce",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1087
+    },
+    {
+      "symbol": "txg_rele_to_sync",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1088
+    },
+    {
+      "symbol": "txg_stalled",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1094
+    },
+    {
+      "symbol": "txg_sync_start",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1084
+    },
+    {
+      "symbol": "txg_sync_stop",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1085
+    },
+    {
+      "symbol": "txg_sync_waiting",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1095
+    },
+    {
+      "symbol": "txg_wait_callbacks",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1093
+    },
+    {
+      "symbol": "txg_wait_open",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1092
+    },
+    {
+      "symbol": "txg_wait_synced",
+      "gpl": false,
+      "file": "module/zfs/txg.c",
+      "line": 1091
+    },
+    {
+      "symbol": "u8_strcmp",
+      "gpl": false,
+      "file": "module/zfs/u8_textprep.c",
+      "line": 2170
+    },
+    {
+      "symbol": "u8_textprep_str",
+      "gpl": false,
+      "file": "module/zfs/u8_textprep.c",
+      "line": 2171
+    },
+    {
+      "symbol": "u8_validate",
+      "gpl": false,
+      "file": "module/zfs/u8_textprep.c",
+      "line": 2169
+    },
+    {
+      "symbol": "vcmn_err",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-err.c",
+      "line": 113
+    },
+    {
+      "symbol": "vdev_autotrim",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1782
+    },
+    {
+      "symbol": "vdev_autotrim_restart",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1785
+    },
+    {
+      "symbol": "vdev_autotrim_stop_all",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1783
+    },
+    {
+      "symbol": "vdev_autotrim_stop_wait",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1784
+    },
+    {
+      "symbol": "vdev_clear",
+      "gpl": false,
+      "file": "module/zfs/vdev.c",
+      "line": 7067
+    },
+    {
+      "symbol": "vdev_degrade",
+      "gpl": false,
+      "file": "module/zfs/vdev.c",
+      "line": 7064
+    },
+    {
+      "symbol": "vdev_fault",
+      "gpl": false,
+      "file": "module/zfs/vdev.c",
+      "line": 7063
+    },
+    {
+      "symbol": "vdev_indirect_births_add_entry",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 220
+    },
+    {
+      "symbol": "vdev_indirect_births_alloc",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 221
+    },
+    {
+      "symbol": "vdev_indirect_births_close",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 222
+    },
+    {
+      "symbol": "vdev_indirect_births_count",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 223
+    },
+    {
+      "symbol": "vdev_indirect_births_free",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 224
+    },
+    {
+      "symbol": "vdev_indirect_births_last_entry_txg",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 225
+    },
+    {
+      "symbol": "vdev_indirect_births_object",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 226
+    },
+    {
+      "symbol": "vdev_indirect_births_open",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 227
+    },
+    {
+      "symbol": "vdev_indirect_births_physbirth",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_births.c",
+      "line": 228
+    },
+    {
+      "symbol": "vdev_indirect_mapping_add_entries",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 604
+    },
+    {
+      "symbol": "vdev_indirect_mapping_alloc",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 605
+    },
+    {
+      "symbol": "vdev_indirect_mapping_bytes_mapped",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 606
+    },
+    {
+      "symbol": "vdev_indirect_mapping_close",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 607
+    },
+    {
+      "symbol": "vdev_indirect_mapping_entry_for_offset",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 608
+    },
+    {
+      "symbol": "vdev_indirect_mapping_entry_for_offset_or_next",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 609
+    },
+    {
+      "symbol": "vdev_indirect_mapping_free",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 610
+    },
+    {
+      "symbol": "vdev_indirect_mapping_free_obsolete_counts",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 611
+    },
+    {
+      "symbol": "vdev_indirect_mapping_increment_obsolete_count",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 612
+    },
+    {
+      "symbol": "vdev_indirect_mapping_load_obsolete_counts",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 613
+    },
+    {
+      "symbol": "vdev_indirect_mapping_load_obsolete_spacemap",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 614
+    },
+    {
+      "symbol": "vdev_indirect_mapping_max_offset",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 615
+    },
+    {
+      "symbol": "vdev_indirect_mapping_num_entries",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 616
+    },
+    {
+      "symbol": "vdev_indirect_mapping_object",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 617
+    },
+    {
+      "symbol": "vdev_indirect_mapping_open",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 618
+    },
+    {
+      "symbol": "vdev_indirect_mapping_size",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect_mapping.c",
+      "line": 619
+    },
+    {
+      "symbol": "vdev_indirect_mark_obsolete",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1896
+    },
+    {
+      "symbol": "vdev_indirect_should_condense",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1897
+    },
+    {
+      "symbol": "vdev_indirect_sync_obsolete",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1898
+    },
+    {
+      "symbol": "vdev_initialize",
+      "gpl": false,
+      "file": "module/zfs/vdev_initialize.c",
+      "line": 824
+    },
+    {
+      "symbol": "vdev_initialize_restart",
+      "gpl": false,
+      "file": "module/zfs/vdev_initialize.c",
+      "line": 829
+    },
+    {
+      "symbol": "vdev_initialize_stop",
+      "gpl": false,
+      "file": "module/zfs/vdev_initialize.c",
+      "line": 826
+    },
+    {
+      "symbol": "vdev_initialize_stop_all",
+      "gpl": false,
+      "file": "module/zfs/vdev_initialize.c",
+      "line": 827
+    },
+    {
+      "symbol": "vdev_initialize_stop_wait",
+      "gpl": false,
+      "file": "module/zfs/vdev_initialize.c",
+      "line": 828
+    },
+    {
+      "symbol": "vdev_name_to_prop",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 726
+    },
+    {
+      "symbol": "vdev_obsolete_counts_are_precise",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1899
+    },
+    {
+      "symbol": "vdev_obsolete_sm_object",
+      "gpl": false,
+      "file": "module/zfs/vdev_indirect.c",
+      "line": 1900
+    },
+    {
+      "symbol": "vdev_offline",
+      "gpl": false,
+      "file": "module/zfs/vdev.c",
+      "line": 7066
+    },
+    {
+      "symbol": "vdev_online",
+      "gpl": false,
+      "file": "module/zfs/vdev.c",
+      "line": 7065
+    },
+    {
+      "symbol": "vdev_prop_default_numeric",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 730
+    },
+    {
+      "symbol": "vdev_prop_default_string",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 729
+    },
+    {
+      "symbol": "vdev_prop_get_table",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 711
+    },
+    {
+      "symbol": "vdev_prop_get_type",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 710
+    },
+    {
+      "symbol": "vdev_prop_index_to_string",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 732
+    },
+    {
+      "symbol": "vdev_prop_init",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 709
+    },
+    {
+      "symbol": "vdev_prop_readonly",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 731
+    },
+    {
+      "symbol": "vdev_prop_string_to_index",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 733
+    },
+    {
+      "symbol": "vdev_prop_to_name",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 728
+    },
+    {
+      "symbol": "vdev_prop_user",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 727
+    },
+    {
+      "symbol": "vdev_trim",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1777
+    },
+    {
+      "symbol": "vdev_trim_l2arc",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1786
+    },
+    {
+      "symbol": "vdev_trim_restart",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1781
+    },
+    {
+      "symbol": "vdev_trim_simple",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1787
+    },
+    {
+      "symbol": "vdev_trim_stop",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1778
+    },
+    {
+      "symbol": "vdev_trim_stop_all",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1779
+    },
+    {
+      "symbol": "vdev_trim_stop_wait",
+      "gpl": false,
+      "file": "module/zfs/vdev_trim.c",
+      "line": 1780
+    },
+    {
+      "symbol": "vdev_uninitialize",
+      "gpl": false,
+      "file": "module/zfs/vdev_initialize.c",
+      "line": 825
+    },
+    {
+      "symbol": "xdrmem_create",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-xdr.c",
+      "line": 159
+    },
+    {
+      "symbol": "z_compress_level",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zlib.c",
+      "line": 133
+    },
+    {
+      "symbol": "z_uncompress",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zlib.c",
+      "line": 192
+    },
+    {
+      "symbol": "zap_add",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1277
+    },
+    {
+      "symbol": "zap_add_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1278
+    },
+    {
+      "symbol": "zap_add_int",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1295
+    },
+    {
+      "symbol": "zap_add_int_key",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1298
+    },
+    {
+      "symbol": "zap_add_uint64",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1279
+    },
+    {
+      "symbol": "zap_add_uint64_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1280
+    },
+    {
+      "symbol": "zap_contains",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1273
+    },
+    {
+      "symbol": "zap_count",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1292
+    },
+    {
+      "symbol": "zap_count_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1293
+    },
+    {
+      "symbol": "zap_create",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1257
+    },
+    {
+      "symbol": "zap_create_claim",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1263
+    },
+    {
+      "symbol": "zap_create_claim_norm",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1264
+    },
+    {
+      "symbol": "zap_create_claim_norm_dnsize",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1265
+    },
+    {
+      "symbol": "zap_create_dnsize",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1258
+    },
+    {
+      "symbol": "zap_create_flags",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1261
+    },
+    {
+      "symbol": "zap_create_flags_dnsize",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1262
+    },
+    {
+      "symbol": "zap_create_hold",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1266
+    },
+    {
+      "symbol": "zap_create_norm",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1259
+    },
+    {
+      "symbol": "zap_create_norm_dnsize",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1260
+    },
+    {
+      "symbol": "zap_cursor_advance",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1304
+    },
+    {
+      "symbol": "zap_cursor_fini",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1302
+    },
+    {
+      "symbol": "zap_cursor_init",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1301
+    },
+    {
+      "symbol": "zap_cursor_init_serialized",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1306
+    },
+    {
+      "symbol": "zap_cursor_retrieve",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1303
+    },
+    {
+      "symbol": "zap_cursor_serialize",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1305
+    },
+    {
+      "symbol": "zap_destroy",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1267
+    },
+    {
+      "symbol": "zap_get_stats",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1307
+    },
+    {
+      "symbol": "zap_increment",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1300
+    },
+    {
+      "symbol": "zap_length",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1284
+    },
+    {
+      "symbol": "zap_length_uint64",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1285
+    },
+    {
+      "symbol": "zap_length_uint64_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1286
+    },
+    {
+      "symbol": "zap_lookup",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1268
+    },
+    {
+      "symbol": "zap_lookup_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1269
+    },
+    {
+      "symbol": "zap_lookup_int",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1297
+    },
+    {
+      "symbol": "zap_lookup_int_key",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1299
+    },
+    {
+      "symbol": "zap_lookup_length_uint64_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1272
+    },
+    {
+      "symbol": "zap_lookup_norm",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1270
+    },
+    {
+      "symbol": "zap_lookup_uint64",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1271
+    },
+    {
+      "symbol": "zap_prefetch",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1274
+    },
+    {
+      "symbol": "zap_prefetch_object",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1276
+    },
+    {
+      "symbol": "zap_prefetch_uint64",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1275
+    },
+    {
+      "symbol": "zap_remove",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1287
+    },
+    {
+      "symbol": "zap_remove_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1288
+    },
+    {
+      "symbol": "zap_remove_int",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1296
+    },
+    {
+      "symbol": "zap_remove_norm",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1289
+    },
+    {
+      "symbol": "zap_remove_uint64",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1290
+    },
+    {
+      "symbol": "zap_remove_uint64_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1291
+    },
+    {
+      "symbol": "zap_update",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1281
+    },
+    {
+      "symbol": "zap_update_uint64",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1282
+    },
+    {
+      "symbol": "zap_update_uint64_by_dnode",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1283
+    },
+    {
+      "symbol": "zap_value_search",
+      "gpl": false,
+      "file": "module/zfs/zap.c",
+      "line": 1294
+    },
+    {
+      "symbol": "zep_to_zb",
+      "gpl": false,
+      "file": "module/zfs/spa_errlog.c",
+      "line": 1491
+    },
+    {
+      "symbol": "zfeature_depends_on",
+      "gpl": false,
+      "file": "module/zcommon/zfeature_common.c",
+      "line": 834
+    },
+    {
+      "symbol": "zfeature_is_supported",
+      "gpl": false,
+      "file": "module/zcommon/zfeature_common.c",
+      "line": 832
+    },
+    {
+      "symbol": "zfeature_is_valid_guid",
+      "gpl": false,
+      "file": "module/zcommon/zfeature_common.c",
+      "line": 833
+    },
+    {
+      "symbol": "zfeature_lookup_guid",
+      "gpl": false,
+      "file": "module/zcommon/zfeature_common.c",
+      "line": 830
+    },
+    {
+      "symbol": "zfeature_lookup_name",
+      "gpl": false,
+      "file": "module/zcommon/zfeature_common.c",
+      "line": 831
+    },
+    {
+      "symbol": "zfs_access",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2159
+    },
+    {
+      "symbol": "zfs_acl_byteswap",
+      "gpl": false,
+      "file": "module/zfs/zfs_byteswap.c",
+      "line": 201
+    },
+    {
+      "symbol": "zfs_allocatable_devs",
+      "gpl": false,
+      "file": "module/zcommon/zfs_comutil.c",
+      "line": 247
+    },
+    {
+      "symbol": "zfs_attr_table",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 465
+    },
+    {
+      "symbol": "zfs_clone_range",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2166
+    },
+    {
+      "symbol": "zfs_clone_range_replay",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2167
+    },
+    {
+      "symbol": "zfs_close",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4493
+    },
+    {
+      "symbol": "zfs_component_namecheck",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 462
+    },
+    {
+      "symbol": "zfs_create",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4495
+    },
+    {
+      "symbol": "zfs_create_fs",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_znode_os.c",
+      "line": 2008
+    },
+    {
+      "symbol": "zfs_dataset_name_hidden",
+      "gpl": false,
+      "file": "module/zcommon/zfs_comutil.c",
+      "line": 253
+    },
+    {
+      "symbol": "zfs_deleg_canonicalize_perm",
+      "gpl": false,
+      "file": "module/zcommon/zfs_deleg.c",
+      "line": 249
+    },
+    {
+      "symbol": "zfs_deleg_verify_nvlist",
+      "gpl": false,
+      "file": "module/zcommon/zfs_deleg.c",
+      "line": 247
+    },
+    {
+      "symbol": "zfs_deleg_whokey",
+      "gpl": false,
+      "file": "module/zcommon/zfs_deleg.c",
+      "line": 248
+    },
+    {
+      "symbol": "zfs_dirty_inode",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4512
+    },
+    {
+      "symbol": "zfs_domount",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2084
+    },
+    {
+      "symbol": "zfs_ereport_is_valid",
+      "gpl": false,
+      "file": "module/zfs/zfs_fm.c",
+      "line": 1608
+    },
+    {
+      "symbol": "zfs_ereport_post",
+      "gpl": false,
+      "file": "module/zfs/zfs_fm.c",
+      "line": 1607
+    },
+    {
+      "symbol": "zfs_ereport_post_checksum",
+      "gpl": false,
+      "file": "module/zfs/zfs_fm.c",
+      "line": 1609
+    },
+    {
+      "symbol": "zfs_fid",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4509
+    },
+    {
+      "symbol": "zfs_fsync",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2160
+    },
+    {
+      "symbol": "zfs_get_init_idmap",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-cred.c",
+      "line": 143
+    },
+    {
+      "symbol": "zfs_getattr_fast",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4501
+    },
+    {
+      "symbol": "zfs_getpage",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4510
+    },
+    {
+      "symbol": "zfs_getsecattr",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2164
+    },
+    {
+      "symbol": "zfs_history_event_names",
+      "gpl": false,
+      "file": "module/zcommon/zfs_comutil.c",
+      "line": 252
+    },
+    {
+      "symbol": "zfs_holey",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2161
+    },
+    {
+      "symbol": "zfs_id_overblockquota",
+      "gpl": false,
+      "file": "module/zfs/zfs_quota.c",
+      "line": 522
+    },
+    {
+      "symbol": "zfs_id_overobjquota",
+      "gpl": false,
+      "file": "module/zfs/zfs_quota.c",
+      "line": 523
+    },
+    {
+      "symbol": "zfs_id_overquota",
+      "gpl": false,
+      "file": "module/zfs/zfs_quota.c",
+      "line": 524
+    },
+    {
+      "symbol": "zfs_inactive",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4507
+    },
+    {
+      "symbol": "zfs_is_readonly",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2083
+    },
+    {
+      "symbol": "zfs_kfpu_fpregs",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1116
+    },
+    {
+      "symbol": "zfs_link",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4506
+    },
+    {
+      "symbol": "zfs_lookup",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4494
+    },
+    {
+      "symbol": "zfs_map",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4513
+    },
+    {
+      "symbol": "zfs_max_dataset_nesting",
+      "gpl": false,
+      "file": "module/zcommon/zfs_namecheck.c",
+      "line": 465
+    },
+    {
+      "symbol": "zfs_mkdir",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4498
+    },
+    {
+      "symbol": "zfs_name_to_prop",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1167
+    },
+    {
+      "symbol": "zfs_obj_to_path",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_znode_os.c",
+      "line": 2009
+    },
+    {
+      "symbol": "zfs_oldacl_byteswap",
+      "gpl": false,
+      "file": "module/zfs/zfs_byteswap.c",
+      "line": 200
+    },
+    {
+      "symbol": "zfs_open",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4492
+    },
+    {
+      "symbol": "zfs_post_autoreplace",
+      "gpl": false,
+      "file": "module/zfs/zfs_fm.c",
+      "line": 1611
+    },
+    {
+      "symbol": "zfs_post_remove",
+      "gpl": false,
+      "file": "module/zfs/zfs_fm.c",
+      "line": 1610
+    },
+    {
+      "symbol": "zfs_post_state_change",
+      "gpl": false,
+      "file": "module/zfs/zfs_fm.c",
+      "line": 1612
+    },
+    {
+      "symbol": "zfs_preumount",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2085
+    },
+    {
+      "symbol": "zfs_prop_default_numeric",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1160
+    },
+    {
+      "symbol": "zfs_prop_default_string",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1159
+    },
+    {
+      "symbol": "zfs_prop_delegatable",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1155
+    },
+    {
+      "symbol": "zfs_prop_encryption_key_param",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1163
+    },
+    {
+      "symbol": "zfs_prop_get_table",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1154
+    },
+    {
+      "symbol": "zfs_prop_get_type",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1153
+    },
+    {
+      "symbol": "zfs_prop_index_to_string",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1170
+    },
+    {
+      "symbol": "zfs_prop_inheritable",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1162
+    },
+    {
+      "symbol": "zfs_prop_init",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1152
+    },
+    {
+      "symbol": "zfs_prop_readonly",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1161
+    },
+    {
+      "symbol": "zfs_prop_setonce",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1165
+    },
+    {
+      "symbol": "zfs_prop_string_to_index",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1171
+    },
+    {
+      "symbol": "zfs_prop_to_name",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1166
+    },
+    {
+      "symbol": "zfs_prop_user",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1168
+    },
+    {
+      "symbol": "zfs_prop_userquota",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1169
+    },
+    {
+      "symbol": "zfs_prop_valid_for_type",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1172
+    },
+    {
+      "symbol": "zfs_prop_valid_keylocation",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1164
+    },
+    {
+      "symbol": "zfs_prop_visible",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1156
+    },
+    {
+      "symbol": "zfs_prop_written",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1173
+    },
+    {
+      "symbol": "zfs_prune",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2090
+    },
+    {
+      "symbol": "zfs_putpage",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4511
+    },
+    {
+      "symbol": "zfs_rangelock_enter",
+      "gpl": false,
+      "file": "module/zfs/zfs_rlock.c",
+      "line": 688
+    },
+    {
+      "symbol": "zfs_rangelock_exit",
+      "gpl": false,
+      "file": "module/zfs/zfs_rlock.c",
+      "line": 690
+    },
+    {
+      "symbol": "zfs_rangelock_fini",
+      "gpl": false,
+      "file": "module/zfs/zfs_rlock.c",
+      "line": 687
+    },
+    {
+      "symbol": "zfs_rangelock_init",
+      "gpl": false,
+      "file": "module/zfs/zfs_rlock.c",
+      "line": 686
+    },
+    {
+      "symbol": "zfs_rangelock_reduce",
+      "gpl": false,
+      "file": "module/zfs/zfs_rlock.c",
+      "line": 691
+    },
+    {
+      "symbol": "zfs_rangelock_tryenter",
+      "gpl": false,
+      "file": "module/zfs/zfs_rlock.c",
+      "line": 689
+    },
+    {
+      "symbol": "zfs_read",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2162
+    },
+    {
+      "symbol": "zfs_readdir",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4500
+    },
+    {
+      "symbol": "zfs_readlink",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4505
+    },
+    {
+      "symbol": "zfs_refcount_add",
+      "gpl": false,
+      "file": "module/zfs/refcount.c",
+      "line": 352
+    },
+    {
+      "symbol": "zfs_refcount_count",
+      "gpl": false,
+      "file": "module/zfs/refcount.c",
+      "line": 351
+    },
+    {
+      "symbol": "zfs_refcount_create",
+      "gpl": false,
+      "file": "module/zfs/refcount.c",
+      "line": 348
+    },
+    {
+      "symbol": "zfs_refcount_destroy",
+      "gpl": false,
+      "file": "module/zfs/refcount.c",
+      "line": 349
+    },
+    {
+      "symbol": "zfs_refcount_held",
+      "gpl": false,
+      "file": "module/zfs/refcount.c",
+      "line": 354
+    },
+    {
+      "symbol": "zfs_refcount_is_zero",
+      "gpl": false,
+      "file": "module/zfs/refcount.c",
+      "line": 350
+    },
+    {
+      "symbol": "zfs_refcount_remove",
+      "gpl": false,
+      "file": "module/zfs/refcount.c",
+      "line": 353
+    },
+    {
+      "symbol": "zfs_remount",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2087
+    },
+    {
+      "symbol": "zfs_remove",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4497
+    },
+    {
+      "symbol": "zfs_rename",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4503
+    },
+    {
+      "symbol": "zfs_resume_fs",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2079
+    },
+    {
+      "symbol": "zfs_rmdir",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4499
+    },
+    {
+      "symbol": "zfs_sa_get_scanstamp",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 468
+    },
+    {
+      "symbol": "zfs_sa_get_xattr",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 470
+    },
+    {
+      "symbol": "zfs_sa_readlink",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 466
+    },
+    {
+      "symbol": "zfs_sa_set_scanstamp",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 469
+    },
+    {
+      "symbol": "zfs_sa_set_xattr",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 471
+    },
+    {
+      "symbol": "zfs_sa_symlink",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 467
+    },
+    {
+      "symbol": "zfs_sa_upgrade",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 472
+    },
+    {
+      "symbol": "zfs_sa_upgrade_txholds",
+      "gpl": false,
+      "file": "module/zfs/zfs_sa.c",
+      "line": 473
+    },
+    {
+      "symbol": "zfs_set_default_quota",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2091
+    },
+    {
+      "symbol": "zfs_set_userquota",
+      "gpl": false,
+      "file": "module/zfs/zfs_quota.c",
+      "line": 521
+    },
+    {
+      "symbol": "zfs_set_version",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2080
+    },
+    {
+      "symbol": "zfs_setattr",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4502
+    },
+    {
+      "symbol": "zfs_setsecattr",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2165
+    },
+    {
+      "symbol": "zfs_spa_version_map",
+      "gpl": false,
+      "file": "module/zcommon/zfs_comutil.c",
+      "line": 251
+    },
+    {
+      "symbol": "zfs_space",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4508
+    },
+    {
+      "symbol": "zfs_special_devs",
+      "gpl": false,
+      "file": "module/zcommon/zfs_comutil.c",
+      "line": 248
+    },
+    {
+      "symbol": "zfs_statvfs",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2088
+    },
+    {
+      "symbol": "zfs_suspend_fs",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2078
+    },
+    {
+      "symbol": "zfs_symlink",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4504
+    },
+    {
+      "symbol": "zfs_tmpfile",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4496
+    },
+    {
+      "symbol": "zfs_uio_prefaultpages",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_uio.c",
+      "line": 312
+    },
+    {
+      "symbol": "zfs_uiocopy",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_uio.c",
+      "line": 337
+    },
+    {
+      "symbol": "zfs_uiomove",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_uio.c",
+      "line": 281
+    },
+    {
+      "symbol": "zfs_uioskip",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_uio.c",
+      "line": 378
+    },
+    {
+      "symbol": "zfs_umount",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2086
+    },
+    {
+      "symbol": "zfs_userquota_prop_prefixes",
+      "gpl": false,
+      "file": "module/zcommon/zfs_prop.c",
+      "line": 1151
+    },
+    {
+      "symbol": "zfs_userspace_many",
+      "gpl": false,
+      "file": "module/zfs/zfs_quota.c",
+      "line": 520
+    },
+    {
+      "symbol": "zfs_userspace_one",
+      "gpl": false,
+      "file": "module/zfs/zfs_quota.c",
+      "line": 519
+    },
+    {
+      "symbol": "zfs_vget",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2089
+    },
+    {
+      "symbol": "zfs_write",
+      "gpl": false,
+      "file": "module/zfs/zfs_vnops.c",
+      "line": 2163
+    },
+    {
+      "symbol": "zfs_znode_byteswap",
+      "gpl": false,
+      "file": "module/zfs/zfs_byteswap.c",
+      "line": 202
+    },
+    {
+      "symbol": "zfs_zpl_version_map",
+      "gpl": false,
+      "file": "module/zcommon/zfs_comutil.c",
+      "line": 250
+    },
+    {
+      "symbol": "zfsvfs_create",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2081
+    },
+    {
+      "symbol": "zfsvfs_free",
+      "gpl": false,
+      "file": "module/os/linux/zfs/zfs_vfsops.c",
+      "line": 2082
+    },
+    {
+      "symbol": "zil_alloc",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4859
+    },
+    {
+      "symbol": "zil_bp_tree_add",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4878
+    },
+    {
+      "symbol": "zil_check_log_chain",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4872
+    },
+    {
+      "symbol": "zil_claim",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4871
+    },
+    {
+      "symbol": "zil_clean",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4874
+    },
+    {
+      "symbol": "zil_close",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4862
+    },
+    {
+      "symbol": "zil_commit",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4870
+    },
+    {
+      "symbol": "zil_destroy",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4865
+    },
+    {
+      "symbol": "zil_destroy_sync",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4866
+    },
+    {
+      "symbol": "zil_free",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4860
+    },
+    {
+      "symbol": "zil_itx_assign",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4869
+    },
+    {
+      "symbol": "zil_itx_create",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4867
+    },
+    {
+      "symbol": "zil_itx_destroy",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4868
+    },
+    {
+      "symbol": "zil_kstat_values_update",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4883
+    },
+    {
+      "symbol": "zil_lwb_add_block",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4877
+    },
+    {
+      "symbol": "zil_open",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4861
+    },
+    {
+      "symbol": "zil_replay",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4863
+    },
+    {
+      "symbol": "zil_replaying",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4864
+    },
+    {
+      "symbol": "zil_resume",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4876
+    },
+    {
+      "symbol": "zil_set_logbias",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4880
+    },
+    {
+      "symbol": "zil_set_sync",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4879
+    },
+    {
+      "symbol": "zil_sums_fini",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4882
+    },
+    {
+      "symbol": "zil_sums_init",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4881
+    },
+    {
+      "symbol": "zil_suspend",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4875
+    },
+    {
+      "symbol": "zil_sync",
+      "gpl": false,
+      "file": "module/zfs/zil.c",
+      "line": 4873
+    },
+    {
+      "symbol": "zio_buf_alloc",
+      "gpl": false,
+      "file": "module/zfs/zio.c",
+      "line": 6193
+    },
+    {
+      "symbol": "zio_buf_free",
+      "gpl": false,
+      "file": "module/zfs/zio.c",
+      "line": 6195
+    },
+    {
+      "symbol": "zio_clear_fault",
+      "gpl": false,
+      "file": "module/zfs/zio_inject.c",
+      "line": 1195
+    },
+    {
+      "symbol": "zio_data_buf_alloc",
+      "gpl": false,
+      "file": "module/zfs/zio.c",
+      "line": 6194
+    },
+    {
+      "symbol": "zio_data_buf_free",
+      "gpl": false,
+      "file": "module/zfs/zio.c",
+      "line": 6196
+    },
+    {
+      "symbol": "zio_handle_device_injection",
+      "gpl": false,
+      "file": "module/zfs/zio_inject.c",
+      "line": 1197
+    },
+    {
+      "symbol": "zio_handle_fault_injection",
+      "gpl": false,
+      "file": "module/zfs/zio_inject.c",
+      "line": 1196
+    },
+    {
+      "symbol": "zio_handle_label_injection",
+      "gpl": false,
+      "file": "module/zfs/zio_inject.c",
+      "line": 1198
+    },
+    {
+      "symbol": "zio_inject_fault",
+      "gpl": false,
+      "file": "module/zfs/zio_inject.c",
+      "line": 1193
+    },
+    {
+      "symbol": "zio_inject_list_next",
+      "gpl": false,
+      "file": "module/zfs/zio_inject.c",
+      "line": 1194
+    },
+    {
+      "symbol": "zio_injection_enabled",
+      "gpl": false,
+      "file": "module/zfs/zio_inject.c",
+      "line": 1192
+    },
+    {
+      "symbol": "zio_type_name",
+      "gpl": false,
+      "file": "module/zfs/zio.c",
+      "line": 6192
+    },
+    {
+      "symbol": "zone_dataset_admin_check",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 572
+    },
+    {
+      "symbol": "zone_dataset_attach",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 256
+    },
+    {
+      "symbol": "zone_dataset_attach_uid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 312
+    },
+    {
+      "symbol": "zone_dataset_detach",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 361
+    },
+    {
+      "symbol": "zone_dataset_detach_uid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 414
+    },
+    {
+      "symbol": "zone_dataset_visible",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 705
+    },
+    {
+      "symbol": "zone_get_hostid",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 464
+    },
+    {
+      "symbol": "zone_register_zoned_uid_callback",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 426
+    },
+    {
+      "symbol": "zone_unregister_zoned_uid_callback",
+      "gpl": false,
+      "file": "module/os/linux/spl/spl-zone.c",
+      "line": 433
+    },
+    {
+      "symbol": "zpl_get_file_info",
+      "gpl": false,
+      "file": "module/zfs/zfs_quota.c",
+      "line": 518
+    },
+    {
+      "symbol": "zpool_feature_init",
+      "gpl": false,
+      "file": "module/zcommon/zfeature_common.c",
+      "line": 835
+    },
+    {
+      "symbol": "zpool_get_load_policy",
+      "gpl": false,
+      "file": "module/zcommon/zfs_comutil.c",
+      "line": 249
+    },
+    {
+      "symbol": "zpool_name_to_prop",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 714
+    },
+    {
+      "symbol": "zpool_prop_default_numeric",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 717
+    },
+    {
+      "symbol": "zpool_prop_default_string",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 716
+    },
+    {
+      "symbol": "zpool_prop_feature",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 719
+    },
+    {
+      "symbol": "zpool_prop_get_table",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 706
+    },
+    {
+      "symbol": "zpool_prop_get_type",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 705
+    },
+    {
+      "symbol": "zpool_prop_index_to_string",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 721
+    },
+    {
+      "symbol": "zpool_prop_init",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 704
+    },
+    {
+      "symbol": "zpool_prop_readonly",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 718
+    },
+    {
+      "symbol": "zpool_prop_string_to_index",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 722
+    },
+    {
+      "symbol": "zpool_prop_to_name",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 715
+    },
+    {
+      "symbol": "zpool_prop_unsupported",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 720
+    },
+    {
+      "symbol": "zpool_prop_vdev",
+      "gpl": false,
+      "file": "module/zcommon/zpool_prop.c",
+      "line": 723
+    },
+    {
+      "symbol": "zprop_index_to_string",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 506
+    },
+    {
+      "symbol": "zprop_iter_common",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 503
+    },
+    {
+      "symbol": "zprop_name_to_prop",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 504
+    },
+    {
+      "symbol": "zprop_random_value",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 507
+    },
+    {
+      "symbol": "zprop_register_hidden",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 500
+    },
+    {
+      "symbol": "zprop_register_impl",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 496
+    },
+    {
+      "symbol": "zprop_register_index",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 499
+    },
+    {
+      "symbol": "zprop_register_number",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 498
+    },
+    {
+      "symbol": "zprop_register_string",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 497
+    },
+    {
+      "symbol": "zprop_string_to_index",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 505
+    },
+    {
+      "symbol": "zprop_valid_char",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 510
+    },
+    {
+      "symbol": "zprop_valid_for_type",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 509
+    },
+    {
+      "symbol": "zprop_values",
+      "gpl": false,
+      "file": "module/zcommon/zprop_common.c",
+      "line": 508
+    },
+    {
+      "symbol": "zrl_add_impl",
+      "gpl": false,
+      "file": "module/zfs/zrlock.c",
+      "line": 186
+    },
+    {
+      "symbol": "zrl_remove",
+      "gpl": false,
+      "file": "module/zfs/zrlock.c",
+      "line": 187
+    }
+  ]
+}

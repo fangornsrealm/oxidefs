@@ -1,0 +1,20 @@
+[package]
+name = "oxidefs-safe"
+description = "Thread-safe Rust representations of OxideFS core structures (pointers replaced by Option<Arc<Mutex<..>>>), with conversions to and from the C API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "oxidefs_safe"
+path = "src/lib.rs"
+
+[dependencies]
+oxidefs-core = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }

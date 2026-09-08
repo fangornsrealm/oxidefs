@@ -1,0 +1,3040 @@
+{
+  "root": "/ssd/src/rust/zfs",
+  "structs": 136,
+  "total_children": 352,
+  "entries": [
+    {
+      "name": "XXH32_state_s",
+      "typedef": "XXH32_state_t",
+      "file": "module/zstd/lib/common/xxhash.h",
+      "line": 1620,
+      "children": []
+    },
+    {
+      "name": "XXH3_state_s",
+      "typedef": "XXH3_state_t",
+      "file": "module/zstd/lib/common/xxhash.h",
+      "line": 1719,
+      "children": [
+        {
+          "ctype": "const unsigned char",
+          "member": "extSecret",
+          "is_struct": true,
+          "line": 1742
+        }
+      ]
+    },
+    {
+      "name": "XXH64_state_s",
+      "typedef": "XXH64_state_t",
+      "file": "module/zstd/lib/common/xxhash.h",
+      "line": 1644,
+      "children": []
+    },
+    {
+      "name": "ZSTD_CCtx_params_s",
+      "file": "module/zstd/lib/compress/zstd_compress_internal.h",
+      "line": 363,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "extSeqProdState",
+          "is_struct": false,
+          "line": 436
+        }
+      ]
+    },
+    {
+      "name": "ZSTD_CCtx_s",
+      "file": "module/zstd/lib/compress/zstd_compress_internal.h",
+      "line": 473,
+      "children": [
+        {
+          "ctype": "ZSTD_threadPool",
+          "member": "pool",
+          "is_struct": true,
+          "line": 490
+        },
+        {
+          "ctype": "rawSeq",
+          "member": "ldmSequences",
+          "is_struct": true,
+          "line": 498
+        },
+        {
+          "ctype": "void",
+          "member": "tmpWorkspace",
+          "is_struct": false,
+          "line": 502
+        },
+        {
+          "ctype": "char",
+          "member": "inBuff",
+          "is_struct": false,
+          "line": 509
+        },
+        {
+          "ctype": "char",
+          "member": "outBuff",
+          "is_struct": false,
+          "line": 514
+        },
+        {
+          "ctype": "const ZSTD_CDict",
+          "member": "cdict",
+          "is_struct": true,
+          "line": 528
+        },
+        {
+          "ctype": "ZSTDMT_CCtx",
+          "member": "mtctx",
+          "is_struct": true,
+          "line": 533
+        },
+        {
+          "ctype": "ZSTD_Sequence",
+          "member": "extSeqBuf",
+          "is_struct": true,
+          "line": 545
+        }
+      ]
+    },
+    {
+      "name": "ZSTD_MatchState_t",
+      "typedef": "ZSTD_MatchState_t",
+      "file": "module/zstd/lib/compress/zstd_compress_internal.h",
+      "line": 273,
+      "children": [
+        {
+          "ctype": "BYTE",
+          "member": "tagTable",
+          "is_struct": true,
+          "line": 286
+        },
+        {
+          "ctype": "U32",
+          "member": "hashTable",
+          "is_struct": true,
+          "line": 291
+        },
+        {
+          "ctype": "U32",
+          "member": "hashTable3",
+          "is_struct": true,
+          "line": 292
+        },
+        {
+          "ctype": "U32",
+          "member": "chainTable",
+          "is_struct": true,
+          "line": 293
+        },
+        {
+          "ctype": "const ZSTD_MatchState_t",
+          "member": "dictMatchState",
+          "is_struct": true,
+          "line": 301
+        },
+        {
+          "ctype": "const RawSeqStore_t",
+          "member": "ldmSeqStore",
+          "is_struct": true,
+          "line": 303
+        }
+      ]
+    },
+    {
+      "name": "Zio",
+      "typedef": "ZIO",
+      "file": "module/lua/lzio.h",
+      "line": 55,
+      "children": [
+        {
+          "ctype": "const char",
+          "member": "p",
+          "is_struct": true,
+          "line": 57
+        },
+        {
+          "ctype": "void",
+          "member": "data",
+          "is_struct": false,
+          "line": 59
+        },
+        {
+          "ctype": "lua_State",
+          "member": "L",
+          "is_struct": true,
+          "line": 60
+        }
+      ]
+    },
+    {
+      "name": "abd_gang",
+      "file": "include/sys/abd.h",
+      "line": 65,
+      "children": []
+    },
+    {
+      "name": "abd_iter",
+      "file": "include/sys/abd_impl.h",
+      "line": 51,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "iter_mapaddr",
+          "is_struct": false,
+          "line": 57
+        },
+        {
+          "ctype": "struct page",
+          "member": "iter_page",
+          "is_struct": true,
+          "line": 64
+        },
+        {
+          "ctype": "abd_t",
+          "member": "iter_abd",
+          "is_struct": true,
+          "line": 73
+        },
+        {
+          "ctype": "struct sf_buf",
+          "member": "sf",
+          "is_struct": true,
+          "line": 78
+        },
+        {
+          "ctype": "struct scatterlist",
+          "member": "iter_sg",
+          "is_struct": true,
+          "line": 80
+        }
+      ]
+    },
+    {
+      "name": "abd_linear",
+      "file": "include/os/freebsd/zfs/sys/abd_os.h",
+      "line": 46,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "abd_buf",
+          "is_struct": false,
+          "line": 47
+        },
+        {
+          "ctype": "struct sf_buf",
+          "member": "sf",
+          "is_struct": true,
+          "line": 49
+        }
+      ]
+    },
+    {
+      "name": "abd_linear",
+      "file": "include/os/linux/zfs/sys/abd_os.h",
+      "line": 42,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "abd_buf",
+          "is_struct": false,
+          "line": 43
+        },
+        {
+          "ctype": "struct scatterlist",
+          "member": "abd_sgl",
+          "is_struct": true,
+          "line": 44
+        }
+      ]
+    },
+    {
+      "name": "abd_linear",
+      "file": "lib/libzpool/include/sys/abd_os.h",
+      "line": 40,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "abd_buf",
+          "is_struct": false,
+          "line": 41
+        }
+      ]
+    },
+    {
+      "name": "abd_scatter",
+      "file": "include/os/freebsd/zfs/sys/abd_os.h",
+      "line": 41,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "abd_chunks",
+          "is_struct": false,
+          "line": 43
+        }
+      ]
+    },
+    {
+      "name": "abd_scatter",
+      "file": "include/os/linux/zfs/sys/abd_os.h",
+      "line": 36,
+      "children": [
+        {
+          "ctype": "struct scatterlist",
+          "member": "abd_sgl",
+          "is_struct": true,
+          "line": 39
+        }
+      ]
+    },
+    {
+      "name": "abd_scatter",
+      "file": "lib/libzpool/include/sys/abd_os.h",
+      "line": 34,
+      "children": []
+    },
+    {
+      "name": "acl_info",
+      "file": "include/os/freebsd/spl/sys/acl_impl.h",
+      "line": 48,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "acl_aclp",
+          "is_struct": false,
+          "line": 53
+        }
+      ]
+    },
+    {
+      "name": "acl_info",
+      "file": "lib/libspl/include/sys/acl_impl.h",
+      "line": 48,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "acl_aclp",
+          "is_struct": false,
+          "line": 53
+        }
+      ]
+    },
+    {
+      "name": "aes_impl_ops",
+      "typedef": "aes_impl_ops_t",
+      "file": "module/icp/include/aes/aes_impl.h",
+      "line": 176,
+      "children": []
+    },
+    {
+      "name": "aes_key",
+      "typedef": "aes_key_t",
+      "file": "module/icp/include/aes/aes_impl.h",
+      "line": 111,
+      "children": [
+        {
+          "ctype": "const aes_impl_ops_t",
+          "member": "ops",
+          "is_struct": true,
+          "line": 117
+        }
+      ]
+    },
+    {
+      "name": "aggsum_bucket",
+      "typedef": "aggsum_bucket_t",
+      "file": "include/sys/aggsum.h",
+      "line": 31,
+      "children": []
+    },
+    {
+      "name": "arc_buf",
+      "typedef": "arc_buf_t",
+      "file": "include/sys/arc.h",
+      "line": 201,
+      "children": [
+        {
+          "ctype": "arc_buf_hdr_t",
+          "member": "b_hdr",
+          "is_struct": true,
+          "line": 202
+        },
+        {
+          "ctype": "arc_buf_t",
+          "member": "b_next",
+          "is_struct": true,
+          "line": 203
+        },
+        {
+          "ctype": "void",
+          "member": "b_data",
+          "is_struct": false,
+          "line": 204
+        }
+      ]
+    },
+    {
+      "name": "arc_buf_hdr",
+      "file": "include/sys/arc_impl.h",
+      "line": 526,
+      "children": [
+        {
+          "ctype": "arc_buf_hdr_t",
+          "member": "b_hash_next",
+          "is_struct": true,
+          "line": 535
+        }
+      ]
+    },
+    {
+      "name": "arc_callback",
+      "typedef": "arc_callback_t",
+      "file": "include/sys/arc_impl.h",
+      "line": 136,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "acb_private",
+          "is_struct": false,
+          "line": 137
+        },
+        {
+          "ctype": "arc_read_done_func_t",
+          "member": "acb_done",
+          "is_struct": true,
+          "line": 138
+        },
+        {
+          "ctype": "arc_buf_t",
+          "member": "acb_buf",
+          "is_struct": true,
+          "line": 139
+        },
+        {
+          "ctype": "zio_t",
+          "member": "acb_zio_dummy",
+          "is_struct": true,
+          "line": 149
+        },
+        {
+          "ctype": "zio_t",
+          "member": "acb_zio_head",
+          "is_struct": true,
+          "line": 150
+        },
+        {
+          "ctype": "arc_callback_t",
+          "member": "acb_prev",
+          "is_struct": true,
+          "line": 151
+        },
+        {
+          "ctype": "arc_callback_t",
+          "member": "acb_next",
+          "is_struct": true,
+          "line": 152
+        }
+      ]
+    },
+    {
+      "name": "arc_prune",
+      "typedef": "arc_prune_t",
+      "file": "include/sys/arc.h",
+      "line": 102,
+      "children": [
+        {
+          "ctype": "arc_prune_func_t",
+          "member": "p_pfunc",
+          "is_struct": true,
+          "line": 103
+        },
+        {
+          "ctype": "void",
+          "member": "p_private",
+          "is_struct": false,
+          "line": 104
+        }
+      ]
+    },
+    {
+      "name": "arc_write_callback",
+      "typedef": "arc_write_callback_t",
+      "file": "include/sys/arc_impl.h",
+      "line": 157,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "awcb_private",
+          "is_struct": false,
+          "line": 158
+        },
+        {
+          "ctype": "arc_write_done_func_t",
+          "member": "awcb_ready",
+          "is_struct": true,
+          "line": 159
+        },
+        {
+          "ctype": "arc_write_done_func_t",
+          "member": "awcb_children_ready",
+          "is_struct": true,
+          "line": 160
+        },
+        {
+          "ctype": "arc_write_done_func_t",
+          "member": "awcb_done",
+          "is_struct": true,
+          "line": 161
+        },
+        {
+          "ctype": "arc_buf_t",
+          "member": "awcb_buf",
+          "is_struct": true,
+          "line": 162
+        }
+      ]
+    },
+    {
+      "name": "avl_node",
+      "file": "include/sys/avl_impl.h",
+      "line": 62,
+      "children": [
+        {
+          "ctype": "struct avl_node",
+          "member": "avl_child",
+          "is_struct": true,
+          "line": 63
+        },
+        {
+          "ctype": "struct avl_node",
+          "member": "avl_parent",
+          "is_struct": true,
+          "line": 64
+        }
+      ]
+    },
+    {
+      "name": "avl_node",
+      "file": "include/sys/avl_impl.h",
+      "line": 91,
+      "children": [
+        {
+          "ctype": "struct avl_node",
+          "member": "avl_child",
+          "is_struct": true,
+          "line": 92
+        }
+      ]
+    },
+    {
+      "name": "avl_tree",
+      "file": "include/sys/avl_impl.h",
+      "line": 147,
+      "children": [
+        {
+          "ctype": "struct avl_node",
+          "member": "avl_root",
+          "is_struct": true,
+          "line": 148
+        },
+        {
+          "ctype": "int (",
+          "member": "avl_compar",
+          "is_struct": true,
+          "line": 149
+        }
+      ]
+    },
+    {
+      "name": "brt_vdev",
+      "file": "include/sys/brt_impl.h",
+      "line": 90,
+      "children": [
+        {
+          "ctype": "dnode_t",
+          "member": "bv_mos_entries_dnode",
+          "is_struct": true,
+          "line": 116
+        },
+        {
+          "ctype": "uint16_t",
+          "member": "bv_entcount",
+          "is_struct": false,
+          "line": 133
+        },
+        {
+          "ctype": "ulong_t",
+          "member": "bv_bitmap",
+          "is_struct": true,
+          "line": 145
+        }
+      ]
+    },
+    {
+      "name": "btree",
+      "typedef": "zfs_btree_t",
+      "file": "include/sys/btree.h",
+      "line": 113,
+      "children": [
+        {
+          "ctype": "int (",
+          "member": "bt_compar",
+          "is_struct": true,
+          "line": 114
+        },
+        {
+          "ctype": "zfs_btree_hdr_t",
+          "member": "bt_root",
+          "is_struct": true,
+          "line": 122
+        },
+        {
+          "ctype": "zfs_btree_leaf_t",
+          "member": "bt_bulk",
+          "is_struct": true,
+          "line": 123
+        }
+      ]
+    },
+    {
+      "name": "common_ctx",
+      "typedef": "common_ctx_t",
+      "file": "module/icp/include/modes/modes.h",
+      "line": 78,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "cc_keysched",
+          "is_struct": false,
+          "line": 79
+        },
+        {
+          "ctype": "uint8_t",
+          "member": "cc_lastp",
+          "is_struct": false,
+          "line": 84
+        },
+        {
+          "ctype": "uint8_t",
+          "member": "cc_copy_to",
+          "is_struct": false,
+          "line": 85
+        }
+      ]
+    },
+    {
+      "name": "cv",
+      "file": "include/os/freebsd/spl/sys/spl_condvar.h",
+      "line": 48,
+      "children": [
+        {
+          "ctype": "const char",
+          "member": "cv_description",
+          "is_struct": true,
+          "line": 49
+        }
+      ]
+    },
+    {
+      "name": "defect_header",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 249,
+      "children": []
+    },
+    {
+      "name": "defect_header32",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 243,
+      "children": []
+    },
+    {
+      "name": "dirty_indirect",
+      "file": "include/sys/dbuf.h",
+      "line": 145,
+      "children": []
+    },
+    {
+      "name": "dirty_leaf",
+      "file": "include/sys/dbuf.h",
+      "line": 153,
+      "children": [
+        {
+          "ctype": "arc_buf_t",
+          "member": "dr_data",
+          "is_struct": true,
+          "line": 160
+        }
+      ]
+    },
+    {
+      "name": "dirty_lightweight_leaf",
+      "file": "include/sys/dbuf.h",
+      "line": 186,
+      "children": [
+        {
+          "ctype": "abd_t",
+          "member": "dr_abd",
+          "is_struct": true,
+          "line": 193
+        }
+      ]
+    },
+    {
+      "name": "dk_allmap",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 110,
+      "children": []
+    },
+    {
+      "name": "dk_allmap32",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 115,
+      "children": []
+    },
+    {
+      "name": "dk_callback",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 191,
+      "children": [
+        {
+          "ctype": "void (",
+          "member": "dkc_callback",
+          "is_struct": true,
+          "line": 192
+        },
+        {
+          "ctype": "void",
+          "member": "dkc_cookie",
+          "is_struct": false,
+          "line": 193
+        }
+      ]
+    },
+    {
+      "name": "dk_cinfo",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 52,
+      "children": []
+    },
+    {
+      "name": "dk_devid",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 244,
+      "children": []
+    },
+    {
+      "name": "dk_geom",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 123,
+      "children": []
+    },
+    {
+      "name": "dk_label",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 169,
+      "children": []
+    },
+    {
+      "name": "dk_map",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 83,
+      "children": []
+    },
+    {
+      "name": "dk_map2",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 103,
+      "children": []
+    },
+    {
+      "name": "dk_map32",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 93,
+      "children": []
+    },
+    {
+      "name": "dk_minfo",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 310,
+      "children": []
+    },
+    {
+      "name": "dk_vtoc",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 121,
+      "children": []
+    },
+    {
+      "name": "dkl_partition",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 108,
+      "children": []
+    },
+    {
+      "name": "dmu_tx",
+      "file": "include/sys/dmu_tx.h",
+      "line": 50,
+      "children": [
+        {
+          "ctype": "objset_t",
+          "member": "tx_objset",
+          "is_struct": false,
+          "line": 56
+        },
+        {
+          "ctype": "struct dsl_dir",
+          "member": "tx_dir",
+          "is_struct": true,
+          "line": 57
+        },
+        {
+          "ctype": "struct dsl_pool",
+          "member": "tx_pool",
+          "is_struct": true,
+          "line": 58
+        },
+        {
+          "ctype": "void",
+          "member": "tx_tempreserve_cookie",
+          "is_struct": false,
+          "line": 63
+        },
+        {
+          "ctype": "struct dmu_tx_hold",
+          "member": "tx_needassign_txh",
+          "is_struct": true,
+          "line": 64
+        }
+      ]
+    },
+    {
+      "name": "dnode",
+      "file": "include/sys/dnode.h",
+      "line": 278,
+      "children": [
+        {
+          "ctype": "struct objset",
+          "member": "dn_objset",
+          "is_struct": true,
+          "line": 289
+        },
+        {
+          "ctype": "struct dmu_buf_impl",
+          "member": "dn_dbuf",
+          "is_struct": true,
+          "line": 291
+        },
+        {
+          "ctype": "struct dnode_handle",
+          "member": "dn_handle",
+          "is_struct": true,
+          "line": 292
+        },
+        {
+          "ctype": "dnode_phys_t",
+          "member": "dn_phys",
+          "is_struct": true,
+          "line": 293
+        },
+        {
+          "ctype": "struct zfs_range_tree",
+          "member": "dn_free_ranges",
+          "is_struct": true,
+          "line": 333
+        },
+        {
+          "ctype": "struct dmu_buf_impl",
+          "member": "dn_bonus",
+          "is_struct": true,
+          "line": 360
+        },
+        {
+          "ctype": "zio_t",
+          "member": "dn_zio",
+          "is_struct": true,
+          "line": 365
+        }
+      ]
+    },
+    {
+      "name": "drr_begin",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 235,
+      "children": []
+    },
+    {
+      "name": "drr_checksum",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 380,
+      "children": []
+    },
+    {
+      "name": "drr_end",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 256,
+      "children": []
+    },
+    {
+      "name": "drr_free",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 306,
+      "children": []
+    },
+    {
+      "name": "drr_freeobjects",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 280,
+      "children": []
+    },
+    {
+      "name": "drr_object",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 260,
+      "children": []
+    },
+    {
+      "name": "drr_object_range",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 356,
+      "children": []
+    },
+    {
+      "name": "drr_redact",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 366,
+      "children": []
+    },
+    {
+      "name": "drr_spill",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 328,
+      "children": []
+    },
+    {
+      "name": "drr_write",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 285,
+      "children": []
+    },
+    {
+      "name": "drr_write_byref",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 312,
+      "children": []
+    },
+    {
+      "name": "drr_write_embedded",
+      "file": "include/sys/zfs_ioctl.h",
+      "line": 343,
+      "children": []
+    },
+    {
+      "name": "dsl_dir",
+      "file": "include/sys/dsl_dir.h",
+      "line": 94,
+      "children": [
+        {
+          "ctype": "dsl_pool_t",
+          "member": "dd_pool",
+          "is_struct": true,
+          "line": 100
+        },
+        {
+          "ctype": "dmu_buf_t",
+          "member": "dd_dbuf",
+          "is_struct": true,
+          "line": 103
+        },
+        {
+          "ctype": "dsl_dir_t",
+          "member": "dd_parent",
+          "is_struct": true,
+          "line": 109
+        }
+      ]
+    },
+    {
+      "name": "fk_label",
+      "file": "lib/libspl/include/sys/dklabel.h",
+      "line": 229,
+      "children": []
+    },
+    {
+      "name": "hlist_head",
+      "file": "include/os/freebsd/spl/sys/ccompat.h",
+      "line": 35,
+      "children": [
+        {
+          "ctype": "struct hlist_node",
+          "member": "first",
+          "is_struct": true,
+          "line": 36
+        }
+      ]
+    },
+    {
+      "name": "hlist_node",
+      "file": "include/os/freebsd/spl/sys/ccompat.h",
+      "line": 31,
+      "children": [
+        {
+          "ctype": "struct hlist_node",
+          "member": "next",
+          "is_struct": true,
+          "line": 32
+        }
+      ]
+    },
+    {
+      "name": "i_nvp",
+      "typedef": "i_nvp_t",
+      "file": "include/sys/nvpair_impl.h",
+      "line": 51,
+      "children": [
+        {
+          "ctype": "i_nvp_t",
+          "member": "_nvi_next",
+          "is_struct": true,
+          "line": 58
+        },
+        {
+          "ctype": "i_nvp_t",
+          "member": "_nvi_prev",
+          "is_struct": true,
+          "line": 61
+        },
+        {
+          "ctype": "i_nvp_t",
+          "member": "_nvi_hashtable_next",
+          "is_struct": true,
+          "line": 64
+        }
+      ]
+    },
+    {
+      "name": "ipart",
+      "file": "lib/libspl/include/sys/dktp/fdisk.h",
+      "line": 76,
+      "children": []
+    },
+    {
+      "name": "kernel_param",
+      "file": "include/sys/vdev_raidz.h",
+      "line": 43,
+      "children": []
+    },
+    {
+      "name": "kstat_s",
+      "typedef": "kstat_t",
+      "file": "include/os/freebsd/spl/sys/kstat.h",
+      "line": 111,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "ks_data",
+          "is_struct": false,
+          "line": 122
+        },
+        {
+          "ctype": "kstat_update_t",
+          "member": "ks_update",
+          "is_struct": true,
+          "line": 125
+        },
+        {
+          "ctype": "void",
+          "member": "ks_private",
+          "is_struct": false,
+          "line": 126
+        },
+        {
+          "ctype": "void",
+          "member": "ks_private1",
+          "is_struct": false,
+          "line": 127
+        },
+        {
+          "ctype": "kmutex_t",
+          "member": "ks_lock",
+          "is_struct": false,
+          "line": 129
+        },
+        {
+          "ctype": "kstat_module_t",
+          "member": "ks_owner",
+          "is_struct": true,
+          "line": 131
+        },
+        {
+          "ctype": "char",
+          "member": "ks_raw_buf",
+          "is_struct": false,
+          "line": 133
+        },
+        {
+          "ctype": "struct sysctl_oid",
+          "member": "ks_sysctl_root",
+          "is_struct": true,
+          "line": 137
+        }
+      ]
+    },
+    {
+      "name": "kstat_s",
+      "typedef": "kstat_t",
+      "file": "include/os/linux/spl/sys/kstat.h",
+      "line": 115,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "ks_data",
+          "is_struct": false,
+          "line": 124
+        },
+        {
+          "ctype": "kstat_update_t",
+          "member": "ks_update",
+          "is_struct": true,
+          "line": 127
+        },
+        {
+          "ctype": "void",
+          "member": "ks_private",
+          "is_struct": false,
+          "line": 128
+        },
+        {
+          "ctype": "kmutex_t",
+          "member": "ks_lock",
+          "is_struct": false,
+          "line": 130
+        },
+        {
+          "ctype": "char",
+          "member": "ks_raw_buf",
+          "is_struct": false,
+          "line": 132
+        }
+      ]
+    },
+    {
+      "name": "libzfs_handle",
+      "file": "lib/libzfs/libzfs_impl.h",
+      "line": 51,
+      "children": [
+        {
+          "ctype": "zpool_handle_t",
+          "member": "libzfs_pool_handles",
+          "is_struct": true,
+          "line": 54
+        },
+        {
+          "ctype": "void",
+          "member": "libfetch",
+          "is_struct": false,
+          "line": 65
+        },
+        {
+          "ctype": "char",
+          "member": "libfetch_load_error",
+          "is_struct": false,
+          "line": 66
+        }
+      ]
+    },
+    {
+      "name": "list",
+      "file": "include/os/freebsd/spl/sys/list_impl.h",
+      "line": 42,
+      "children": []
+    },
+    {
+      "name": "list",
+      "file": "lib/libspl/include/sys/list_impl.h",
+      "line": 42,
+      "children": []
+    },
+    {
+      "name": "list_head",
+      "file": "include/os/freebsd/spl/sys/kstat.h",
+      "line": 32,
+      "children": []
+    },
+    {
+      "name": "list_node",
+      "file": "include/os/freebsd/spl/sys/list_impl.h",
+      "line": 37,
+      "children": [
+        {
+          "ctype": "struct list_node",
+          "member": "list_next",
+          "is_struct": true,
+          "line": 38
+        },
+        {
+          "ctype": "struct list_node",
+          "member": "list_prev",
+          "is_struct": true,
+          "line": 39
+        }
+      ]
+    },
+    {
+      "name": "list_node",
+      "file": "lib/libspl/include/sys/list_impl.h",
+      "line": 37,
+      "children": [
+        {
+          "ctype": "struct list_node",
+          "member": "next",
+          "is_struct": true,
+          "line": 38
+        },
+        {
+          "ctype": "struct list_node",
+          "member": "prev",
+          "is_struct": true,
+          "line": 39
+        }
+      ]
+    },
+    {
+      "name": "lua_Debug",
+      "typedef": "lua_Debug",
+      "file": "include/sys/lua/lua.h",
+      "line": 399,
+      "children": [
+        {
+          "ctype": "const char",
+          "member": "name",
+          "is_struct": true,
+          "line": 401
+        },
+        {
+          "ctype": "const char",
+          "member": "namewhat",
+          "is_struct": true,
+          "line": 402
+        },
+        {
+          "ctype": "const char",
+          "member": "what",
+          "is_struct": true,
+          "line": 403
+        },
+        {
+          "ctype": "const char",
+          "member": "source",
+          "is_struct": true,
+          "line": 404
+        },
+        {
+          "ctype": "struct CallInfo",
+          "member": "i_ci",
+          "is_struct": true,
+          "line": 414
+        }
+      ]
+    },
+    {
+      "name": "lua_State",
+      "file": "module/lua/lstate.h",
+      "line": 155,
+      "children": [
+        {
+          "ctype": "global_State",
+          "member": "l_G",
+          "is_struct": true,
+          "line": 159
+        },
+        {
+          "ctype": "CallInfo",
+          "member": "ci",
+          "is_struct": true,
+          "line": 160
+        },
+        {
+          "ctype": "const Instruction",
+          "member": "oldpc",
+          "is_struct": true,
+          "line": 161
+        },
+        {
+          "ctype": "GCObject",
+          "member": "openupval",
+          "is_struct": true,
+          "line": 173
+        },
+        {
+          "ctype": "GCObject",
+          "member": "gclist",
+          "is_struct": true,
+          "line": 174
+        },
+        {
+          "ctype": "struct lua_longjmp",
+          "member": "errorJmp",
+          "is_struct": true,
+          "line": 175
+        }
+      ]
+    },
+    {
+      "name": "lua_TValue",
+      "typedef": "TValue",
+      "file": "module/lua/lobject.h",
+      "line": 395,
+      "children": []
+    },
+    {
+      "name": "mboot",
+      "file": "lib/libspl/include/sys/dktp/fdisk.h",
+      "line": 147,
+      "children": [
+        {
+          "ctype": "char parts[FD_NUMPART",
+          "member": "sizeof",
+          "is_struct": true,
+          "line": 152
+        }
+      ]
+    },
+    {
+      "name": "metaslab",
+      "file": "include/sys/metaslab_impl.h",
+      "line": 341,
+      "children": [
+        {
+          "ctype": "space_map_t",
+          "member": "ms_sm",
+          "is_struct": true,
+          "line": 371
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_allocating",
+          "is_struct": true,
+          "line": 377
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_allocatable",
+          "is_struct": true,
+          "line": 378
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_freeing",
+          "is_struct": true,
+          "line": 387
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_freed",
+          "is_struct": true,
+          "line": 389
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_defer",
+          "is_struct": true,
+          "line": 390
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_checkpointing",
+          "is_struct": true,
+          "line": 392
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_trim",
+          "is_struct": true,
+          "line": 402
+        },
+        {
+          "ctype": "metaslab_group_t",
+          "member": "ms_group",
+          "is_struct": true,
+          "line": 510
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_unflushed_allocs",
+          "is_struct": true,
+          "line": 523
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "ms_unflushed_frees",
+          "is_struct": true,
+          "line": 524
+        }
+      ]
+    },
+    {
+      "name": "metaslab_class",
+      "file": "include/sys/metaslab_impl.h",
+      "line": 183,
+      "children": [
+        {
+          "ctype": "spa_t",
+          "member": "mc_spa",
+          "is_struct": true,
+          "line": 185
+        },
+        {
+          "ctype": "const char",
+          "member": "mc_name",
+          "is_struct": true,
+          "line": 186
+        },
+        {
+          "ctype": "const metaslab_ops_t",
+          "member": "mc_ops",
+          "is_struct": true,
+          "line": 187
+        }
+      ]
+    },
+    {
+      "name": "metaslab_group",
+      "file": "include/sys/metaslab_impl.h",
+      "line": 239,
+      "children": [
+        {
+          "ctype": "metaslab_class_t",
+          "member": "mg_class",
+          "is_struct": true,
+          "line": 256
+        },
+        {
+          "ctype": "vdev_t",
+          "member": "mg_vd",
+          "is_struct": true,
+          "line": 257
+        },
+        {
+          "ctype": "metaslab_group_t",
+          "member": "mg_prev",
+          "is_struct": true,
+          "line": 258
+        },
+        {
+          "ctype": "metaslab_group_t",
+          "member": "mg_next",
+          "is_struct": true,
+          "line": 259
+        }
+      ]
+    },
+    {
+      "name": "mhioc_inkeys32",
+      "file": "lib/libspl/include/sys/mhd.h",
+      "line": 87,
+      "children": []
+    },
+    {
+      "name": "mhioc_key_list32",
+      "file": "lib/libspl/include/sys/mhd.h",
+      "line": 81,
+      "children": []
+    },
+    {
+      "name": "mhioc_resv_desc_list32",
+      "file": "lib/libspl/include/sys/mhd.h",
+      "line": 112,
+      "children": []
+    },
+    {
+      "name": "mhioctkown",
+      "file": "lib/libspl/include/sys/mhd.h",
+      "line": 58,
+      "children": []
+    },
+    {
+      "name": "mnt_idmap",
+      "file": "include/os/linux/spl/sys/cred.h",
+      "line": 57,
+      "children": []
+    },
+    {
+      "name": "mnt_idmap",
+      "file": "include/os/linux/spl/sys/cred.h",
+      "line": 64,
+      "children": [
+        {
+          "ctype": "struct user_namespace",
+          "member": "owner",
+          "is_struct": true,
+          "line": 65
+        }
+      ]
+    },
+    {
+      "name": "mnttab",
+      "file": "lib/libspl/include/os/freebsd/sys/mnttab.h",
+      "line": 53,
+      "children": [
+        {
+          "ctype": "char",
+          "member": "mnt_special",
+          "is_struct": false,
+          "line": 54
+        },
+        {
+          "ctype": "char",
+          "member": "mnt_mountp",
+          "is_struct": false,
+          "line": 55
+        },
+        {
+          "ctype": "char",
+          "member": "mnt_fstype",
+          "is_struct": false,
+          "line": 56
+        },
+        {
+          "ctype": "char",
+          "member": "mnt_mntopts",
+          "is_struct": false,
+          "line": 57
+        }
+      ]
+    },
+    {
+      "name": "mnttab",
+      "file": "lib/libspl/include/os/linux/sys/mnttab.h",
+      "line": 50,
+      "children": [
+        {
+          "ctype": "char",
+          "member": "mnt_special",
+          "is_struct": false,
+          "line": 51
+        },
+        {
+          "ctype": "char",
+          "member": "mnt_mountp",
+          "is_struct": false,
+          "line": 52
+        },
+        {
+          "ctype": "char",
+          "member": "mnt_fstype",
+          "is_struct": false,
+          "line": 53
+        },
+        {
+          "ctype": "char",
+          "member": "mnt_mntopts",
+          "is_struct": false,
+          "line": 54
+        }
+      ]
+    },
+    {
+      "name": "multilist",
+      "typedef": "multilist_t",
+      "file": "include/sys/multilist.h",
+      "line": 53,
+      "children": [
+        {
+          "ctype": "multilist_sublist_t",
+          "member": "ml_sublists",
+          "is_struct": true,
+          "line": 66
+        },
+        {
+          "ctype": "multilist_sublist_index_func_t",
+          "member": "ml_index_func",
+          "is_struct": true,
+          "line": 72
+        }
+      ]
+    },
+    {
+      "name": "multilist_sublist",
+      "typedef": "multilist_sublist_t",
+      "file": "include/sys/multilist.h",
+      "line": 34,
+      "children": []
+    },
+    {
+      "name": "nv_alloc_ops",
+      "typedef": "nv_alloc_ops_t",
+      "file": "include/sys/nvpair.h",
+      "line": 131,
+      "children": [
+        {
+          "ctype": "int (",
+          "member": "nv_ao_init",
+          "is_struct": true,
+          "line": 132
+        },
+        {
+          "ctype": "void (",
+          "member": "nv_ao_fini",
+          "is_struct": true,
+          "line": 133
+        },
+        {
+          "ctype": "void (",
+          "member": "nv_ao_free",
+          "is_struct": true,
+          "line": 135
+        },
+        {
+          "ctype": "void (",
+          "member": "nv_ao_reset",
+          "is_struct": true,
+          "line": 136
+        }
+      ]
+    },
+    {
+      "name": "objset",
+      "file": "include/sys/dmu_objset.h",
+      "line": 103,
+      "children": [
+        {
+          "ctype": "struct dsl_dataset",
+          "member": "os_dsl_dataset",
+          "is_struct": true,
+          "line": 105
+        },
+        {
+          "ctype": "spa_t",
+          "member": "os_spa",
+          "is_struct": true,
+          "line": 106
+        },
+        {
+          "ctype": "arc_buf_t",
+          "member": "os_phys_buf",
+          "is_struct": true,
+          "line": 107
+        },
+        {
+          "ctype": "objset_phys_t",
+          "member": "os_phys",
+          "is_struct": true,
+          "line": 108
+        },
+        {
+          "ctype": "zilog_t",
+          "member": "os_zil",
+          "is_struct": true,
+          "line": 121
+        },
+        {
+          "ctype": "blkptr_t",
+          "member": "os_rootbp",
+          "is_struct": true,
+          "line": 161
+        },
+        {
+          "ctype": "struct dmu_tx",
+          "member": "os_synctx",
+          "is_struct": true,
+          "line": 164
+        },
+        {
+          "ctype": "uint64_t",
+          "member": "os_obj_next_percpu",
+          "is_struct": false,
+          "line": 180
+        },
+        {
+          "ctype": "void",
+          "member": "os_user_ptr",
+          "is_struct": false,
+          "line": 194
+        },
+        {
+          "ctype": "sa_os_t",
+          "member": "os_sa",
+          "is_struct": true,
+          "line": 195
+        }
+      ]
+    },
+    {
+      "name": "opensolaris_utsname",
+      "file": "include/os/freebsd/spl/sys/misc.h",
+      "line": 48,
+      "children": [
+        {
+          "ctype": "const char",
+          "member": "sysname",
+          "is_struct": true,
+          "line": 49
+        },
+        {
+          "ctype": "const char",
+          "member": "nodename",
+          "is_struct": true,
+          "line": 50
+        },
+        {
+          "ctype": "const char",
+          "member": "release",
+          "is_struct": true,
+          "line": 51
+        },
+        {
+          "ctype": "const char",
+          "member": "machine",
+          "is_struct": true,
+          "line": 53
+        }
+      ]
+    },
+    {
+      "name": "part_info",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 266,
+      "children": []
+    },
+    {
+      "name": "part_info32",
+      "file": "lib/libspl/include/sys/dkio.h",
+      "line": 260,
+      "children": []
+    },
+    {
+      "name": "partition64",
+      "file": "include/sys/efi_partition.h",
+      "line": 346,
+      "children": []
+    },
+    {
+      "name": "procfs_list",
+      "typedef": "procfs_list_t",
+      "file": "include/os/freebsd/spl/sys/procfs_list.h",
+      "line": 40,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "pl_private",
+          "is_struct": false,
+          "line": 41
+        },
+        {
+          "ctype": "void",
+          "member": "pl_next_data",
+          "is_struct": false,
+          "line": 42
+        },
+        {
+          "ctype": "int (",
+          "member": "pl_show",
+          "is_struct": true,
+          "line": 46
+        },
+        {
+          "ctype": "int (",
+          "member": "pl_show_header",
+          "is_struct": true,
+          "line": 47
+        },
+        {
+          "ctype": "int (",
+          "member": "pl_clear",
+          "is_struct": true,
+          "line": 48
+        }
+      ]
+    },
+    {
+      "name": "procfs_list",
+      "typedef": "procfs_list_t",
+      "file": "include/os/linux/spl/sys/procfs_list.h",
+      "line": 35,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "pl_private",
+          "is_struct": false,
+          "line": 37
+        },
+        {
+          "ctype": "int (",
+          "member": "pl_show",
+          "is_struct": true,
+          "line": 48
+        },
+        {
+          "ctype": "int (",
+          "member": "pl_show_header",
+          "is_struct": true,
+          "line": 49
+        },
+        {
+          "ctype": "int (",
+          "member": "pl_clear",
+          "is_struct": true,
+          "line": 50
+        }
+      ]
+    },
+    {
+      "name": "rcu_head",
+      "file": "include/os/freebsd/linux/types.h",
+      "line": 70,
+      "children": [
+        {
+          "ctype": "void",
+          "member": "raw",
+          "is_struct": false,
+          "line": 71
+        }
+      ]
+    },
+    {
+      "name": "sa_handle",
+      "file": "include/sys/sa_impl.h",
+      "line": 212,
+      "children": [
+        {
+          "ctype": "dmu_buf_t",
+          "member": "sa_bonus",
+          "is_struct": true,
+          "line": 215
+        },
+        {
+          "ctype": "dmu_buf_t",
+          "member": "sa_spill",
+          "is_struct": true,
+          "line": 216
+        },
+        {
+          "ctype": "objset_t",
+          "member": "sa_os",
+          "is_struct": false,
+          "line": 217
+        },
+        {
+          "ctype": "void",
+          "member": "sa_userp",
+          "is_struct": false,
+          "line": 218
+        },
+        {
+          "ctype": "sa_idx_tab_t",
+          "member": "sa_bonus_tab",
+          "is_struct": true,
+          "line": 219
+        },
+        {
+          "ctype": "sa_idx_tab_t",
+          "member": "sa_spill_tab",
+          "is_struct": true,
+          "line": 220
+        }
+      ]
+    },
+    {
+      "name": "sa_os",
+      "file": "include/sys/sa_impl.h",
+      "line": 137,
+      "children": [
+        {
+          "ctype": "sa_attr_table_t",
+          "member": "sa_attr_table",
+          "is_struct": true,
+          "line": 145
+        },
+        {
+          "ctype": "sa_update_cb_t",
+          "member": "sa_update_cb",
+          "is_struct": true,
+          "line": 146
+        },
+        {
+          "ctype": "sa_attr_type_t",
+          "member": "sa_user_table",
+          "is_struct": true,
+          "line": 150
+        }
+      ]
+    },
+    {
+      "name": "seq_file",
+      "file": "include/os/freebsd/spl/sys/kstat.h",
+      "line": 89,
+      "children": [
+        {
+          "ctype": "char",
+          "member": "sf_buf",
+          "is_struct": false,
+          "line": 90
+        }
+      ]
+    },
+    {
+      "name": "seq_file",
+      "file": "lib/libspl/include/sys/procfs_list.h",
+      "line": 48,
+      "children": []
+    },
+    {
+      "name": "spa",
+      "file": "include/sys/spa_impl.h",
+      "line": 238,
+      "children": [
+        {
+          "ctype": "char",
+          "member": "spa_load_name",
+          "is_struct": false,
+          "line": 243
+        },
+        {
+          "ctype": "char",
+          "member": "spa_comment",
+          "is_struct": false,
+          "line": 244
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "spa_config",
+          "is_struct": true,
+          "line": 246
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "spa_config_syncing",
+          "is_struct": true,
+          "line": 247
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "spa_config_splitting",
+          "is_struct": true,
+          "line": 248
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "spa_load_info",
+          "is_struct": true,
+          "line": 249
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "spa_create_info",
+          "is_struct": true,
+          "line": 250
+        },
+        {
+          "ctype": "dsl_pool_t",
+          "member": "spa_dsl_pool",
+          "is_struct": true,
+          "line": 263
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "spa_export_thread",
+          "is_struct": false,
+          "line": 266
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "spa_load_thread",
+          "is_struct": false,
+          "line": 267
+        },
+        {
+          "ctype": "metaslab_class_t",
+          "member": "spa_normal_class",
+          "is_struct": true,
+          "line": 268
+        },
+        {
+          "ctype": "metaslab_class_t",
+          "member": "spa_log_class",
+          "is_struct": true,
+          "line": 269
+        },
+        {
+          "ctype": "metaslab_class_t",
+          "member": "spa_embedded_log_class",
+          "is_struct": true,
+          "line": 270
+        },
+        {
+          "ctype": "metaslab_class_t",
+          "member": "spa_special_class",
+          "is_struct": true,
+          "line": 271
+        },
+        {
+          "ctype": "metaslab_class_t",
+          "member": "spa_special_embedded_log_class",
+          "is_struct": true,
+          "line": 272
+        },
+        {
+          "ctype": "metaslab_class_t",
+          "member": "spa_dedup_class",
+          "is_struct": true,
+          "line": 273
+        },
+        {
+          "ctype": "objset_t",
+          "member": "spa_meta_objset",
+          "is_struct": false,
+          "line": 280
+        },
+        {
+          "ctype": "vdev_t",
+          "member": "spa_root_vdev",
+          "is_struct": true,
+          "line": 285
+        },
+        {
+          "ctype": "spa_allocs_use_t",
+          "member": "spa_allocs_use",
+          "is_struct": true,
+          "line": 296
+        },
+        {
+          "ctype": "taskq_t",
+          "member": "spa_sync_tq",
+          "is_struct": true,
+          "line": 301
+        },
+        {
+          "ctype": "spa_syncthread_info_t",
+          "member": "spa_syncthreads",
+          "is_struct": true,
+          "line": 302
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "spa_label_features",
+          "is_struct": true,
+          "line": 308
+        },
+        {
+          "ctype": "void",
+          "member": "spa_cksum_tmpls",
+          "is_struct": false,
+          "line": 317
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "spa_async_thread",
+          "is_struct": false,
+          "line": 351
+        },
+        {
+          "ctype": "spa_vdev_removal_t",
+          "member": "spa_vdev_removal",
+          "is_struct": true,
+          "line": 360
+        },
+        {
+          "ctype": "spa_condensing_indirect_t",
+          "member": "spa_condensing_indirect",
+          "is_struct": true,
+          "line": 363
+        },
+        {
+          "ctype": "zthr_t",
+          "member": "spa_condense_zthr",
+          "is_struct": true,
+          "line": 364
+        },
+        {
+          "ctype": "vdev_raidz_expand_t",
+          "member": "spa_raidz_expand",
+          "is_struct": true,
+          "line": 366
+        },
+        {
+          "ctype": "zthr_t",
+          "member": "spa_raidz_expand_zthr",
+          "is_struct": true,
+          "line": 367
+        },
+        {
+          "ctype": "zthr_t",
+          "member": "spa_checkpoint_discard_zthr",
+          "is_struct": true,
+          "line": 371
+        },
+        {
+          "ctype": "space_map_t",
+          "member": "spa_syncing_log_sm",
+          "is_struct": true,
+          "line": 379
+        },
+        {
+          "ctype": "zthr_t",
+          "member": "spa_livelist_delete_zthr",
+          "is_struct": true,
+          "line": 388
+        },
+        {
+          "ctype": "zthr_t",
+          "member": "spa_livelist_condense_zthr",
+          "is_struct": true,
+          "line": 389
+        },
+        {
+          "ctype": "char",
+          "member": "spa_root",
+          "is_struct": false,
+          "line": 393
+        },
+        {
+          "ctype": "vdev_t",
+          "member": "spa_pending_vdev",
+          "is_struct": true,
+          "line": 413
+        },
+        {
+          "ctype": "zio_t",
+          "member": "spa_suspend_zio_root",
+          "is_struct": true,
+          "line": 423
+        },
+        {
+          "ctype": "zio_t",
+          "member": "spa_txg_zio",
+          "is_struct": true,
+          "line": 424
+        },
+        {
+          "ctype": "ddt_t",
+          "member": "spa_ddt",
+          "is_struct": true,
+          "line": 435
+        },
+        {
+          "ctype": "proc_t",
+          "member": "spa_proc",
+          "is_struct": true,
+          "line": 450
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "spa_feat_stats",
+          "is_struct": true,
+          "line": 461
+        },
+        {
+          "ctype": "taskq_t",
+          "member": "spa_zvol_taskq",
+          "is_struct": true,
+          "line": 481
+        },
+        {
+          "ctype": "taskq_t",
+          "member": "spa_metaslab_taskq",
+          "is_struct": true,
+          "line": 482
+        },
+        {
+          "ctype": "taskq_t",
+          "member": "spa_prefetch_taskq",
+          "is_struct": true,
+          "line": 483
+        },
+        {
+          "ctype": "taskq_t",
+          "member": "spa_upgrade_taskq",
+          "is_struct": true,
+          "line": 484
+        },
+        {
+          "ctype": "char",
+          "member": "spa_compatibility",
+          "is_struct": false,
+          "line": 498
+        }
+      ]
+    },
+    {
+      "name": "spa_aux_vdev",
+      "file": "include/sys/spa_impl.h",
+      "line": 144,
+      "children": [
+        {
+          "ctype": "nvlist_t",
+          "member": "sav_config",
+          "is_struct": true,
+          "line": 146
+        }
+      ]
+    },
+    {
+      "name": "tx_cpu",
+      "file": "include/sys/txg_impl.h",
+      "line": 71,
+      "children": []
+    },
+    {
+      "name": "uberblock",
+      "file": "include/sys/uberblock_impl.h",
+      "line": 122,
+      "children": []
+    },
+    {
+      "name": "uuid",
+      "file": "include/sys/uuid.h",
+      "line": 69,
+      "children": []
+    },
+    {
+      "name": "vdev",
+      "file": "include/sys/vdev_impl.h",
+      "line": 200,
+      "children": [
+        {
+          "ctype": "vdev_ops_t",
+          "member": "vdev_ops",
+          "is_struct": true,
+          "line": 233
+        },
+        {
+          "ctype": "spa_t",
+          "member": "vdev_spa",
+          "is_struct": true,
+          "line": 234
+        },
+        {
+          "ctype": "void",
+          "member": "vdev_tsd",
+          "is_struct": false,
+          "line": 235
+        },
+        {
+          "ctype": "vdev_t",
+          "member": "vdev_top",
+          "is_struct": true,
+          "line": 236
+        },
+        {
+          "ctype": "vdev_t",
+          "member": "vdev_parent",
+          "is_struct": true,
+          "line": 237
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "vdev_open_thread",
+          "is_struct": false,
+          "line": 248
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "vdev_validate_thread",
+          "is_struct": false,
+          "line": 249
+        },
+        {
+          "ctype": "metaslab_group_t",
+          "member": "vdev_mg",
+          "is_struct": true,
+          "line": 259
+        },
+        {
+          "ctype": "metaslab_group_t",
+          "member": "vdev_log_mg",
+          "is_struct": true,
+          "line": 260
+        },
+        {
+          "ctype": "space_map_t",
+          "member": "vdev_checkpoint_sm",
+          "is_struct": true,
+          "line": 282
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "vdev_initialize_thread",
+          "is_struct": false,
+          "line": 288
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "vdev_initialize_tree",
+          "is_struct": true,
+          "line": 295
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "vdev_autotrim_thread",
+          "is_struct": false,
+          "line": 308
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "vdev_trim_thread",
+          "is_struct": false,
+          "line": 312
+        },
+        {
+          "ctype": "kthread_t",
+          "member": "vdev_rebuild_thread",
+          "is_struct": false,
+          "line": 329
+        },
+        {
+          "ctype": "vdev_indirect_mapping_t",
+          "member": "vdev_indirect_mapping",
+          "is_struct": true,
+          "line": 353
+        },
+        {
+          "ctype": "vdev_indirect_births_t",
+          "member": "vdev_indirect_births",
+          "is_struct": true,
+          "line": 354
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "vdev_obsolete_segments",
+          "is_struct": true,
+          "line": 371
+        },
+        {
+          "ctype": "space_map_t",
+          "member": "vdev_obsolete_sm",
+          "is_struct": true,
+          "line": 372
+        },
+        {
+          "ctype": "struct dsl_scan_io_queue",
+          "member": "vdev_scan_io_queue",
+          "is_struct": true,
+          "line": 379
+        },
+        {
+          "ctype": "zfs_range_tree_t",
+          "member": "vdev_dtl",
+          "is_struct": true,
+          "line": 384
+        },
+        {
+          "ctype": "space_map_t",
+          "member": "vdev_dtl_sm",
+          "is_struct": true,
+          "line": 385
+        },
+        {
+          "ctype": "char",
+          "member": "vdev_path",
+          "is_struct": false,
+          "line": 396
+        },
+        {
+          "ctype": "char",
+          "member": "vdev_devid",
+          "is_struct": false,
+          "line": 397
+        },
+        {
+          "ctype": "char",
+          "member": "vdev_physpath",
+          "is_struct": false,
+          "line": 398
+        },
+        {
+          "ctype": "char",
+          "member": "vdev_enc_sysfs_path",
+          "is_struct": false,
+          "line": 399
+        },
+        {
+          "ctype": "char",
+          "member": "vdev_fru",
+          "is_struct": false,
+          "line": 400
+        },
+        {
+          "ctype": "spa_aux_vdev_t",
+          "member": "vdev_aux",
+          "is_struct": true,
+          "line": 422
+        },
+        {
+          "ctype": "zio_t",
+          "member": "vdev_probe_zio",
+          "is_struct": true,
+          "line": 423
+        },
+        {
+          "ctype": "uint64_t",
+          "member": "vdev_prev_histo",
+          "is_struct": false,
+          "line": 430
+        }
+      ]
+    },
+    {
+      "name": "vdev_queue",
+      "typedef": "vdev_queue_t",
+      "file": "include/sys/vdev_impl.h",
+      "line": 139,
+      "children": [
+        {
+          "ctype": "vdev_t",
+          "member": "vq_vdev",
+          "is_struct": true,
+          "line": 140
+        }
+      ]
+    },
+    {
+      "name": "xdr_bytesrec",
+      "file": "include/os/linux/spl/rpc/xdr.h",
+      "line": 66,
+      "children": []
+    },
+    {
+      "name": "xdr_bytesrec",
+      "typedef": "xdr_bytesrec_t",
+      "file": "lib/libspl/include/rpc/xdr.h",
+      "line": 45,
+      "children": []
+    },
+    {
+      "name": "xdr_ops",
+      "file": "include/os/linux/spl/rpc/xdr.h",
+      "line": 47,
+      "children": [
+        {
+          "ctype": "bool_t (",
+          "member": "xdr_control",
+          "is_struct": true,
+          "line": 48
+        },
+        {
+          "ctype": "bool_t (",
+          "member": "xdr_char",
+          "is_struct": true,
+          "line": 50
+        },
+        {
+          "ctype": "bool_t (",
+          "member": "xdr_u_short",
+          "is_struct": true,
+          "line": 51
+        },
+        {
+          "ctype": "bool_t (",
+          "member": "xdr_u_int",
+          "is_struct": true,
+          "line": 52
+        },
+        {
+          "ctype": "bool_t (",
+          "member": "xdr_u_longlong_t",
+          "is_struct": true,
+          "line": 53
+        },
+        {
+          "ctype": "bool_t (",
+          "member": "xdr_opaque",
+          "is_struct": true,
+          "line": 55
+        },
+        {
+          "ctype": "bool_t (",
+          "member": "xdr_string",
+          "is_struct": true,
+          "line": 56
+        }
+      ]
+    },
+    {
+      "name": "zap_leaf_array",
+      "file": "include/sys/zap_leaf.h",
+      "line": 151,
+      "children": []
+    },
+    {
+      "name": "zap_leaf_entry",
+      "file": "include/sys/zap_leaf.h",
+      "line": 140,
+      "children": []
+    },
+    {
+      "name": "zap_leaf_free",
+      "file": "include/sys/zap_leaf.h",
+      "line": 156,
+      "children": []
+    },
+    {
+      "name": "zap_leaf_header",
+      "file": "include/sys/zap_leaf.h",
+      "line": 112,
+      "children": []
+    },
+    {
+      "name": "zap_table_phys",
+      "typedef": "zap_table_phys_t",
+      "file": "include/sys/zap_impl.h",
+      "line": 122,
+      "children": []
+    },
+    {
+      "name": "zbookmark_err_phys",
+      "file": "include/sys/zio.h",
+      "line": 330,
+      "children": []
+    },
+    {
+      "name": "zbookmark_phys",
+      "file": "include/sys/zio.h",
+      "line": 323,
+      "children": []
+    },
+    {
+      "name": "zed_conf",
+      "file": "cmd/zed/zed_conf.h",
+      "line": 23,
+      "children": [
+        {
+          "ctype": "char",
+          "member": "pid_file",
+          "is_struct": false,
+          "line": 24
+        },
+        {
+          "ctype": "char",
+          "member": "zedlet_dir",
+          "is_struct": false,
+          "line": 25
+        },
+        {
+          "ctype": "char",
+          "member": "state_file",
+          "is_struct": false,
+          "line": 26
+        },
+        {
+          "ctype": "libzfs_handle_t",
+          "member": "zfs_hdl",
+          "is_struct": true,
+          "line": 28
+        },
+        {
+          "ctype": "zed_strings_t",
+          "member": "zedlets",
+          "is_struct": true,
+          "line": 29
+        },
+        {
+          "ctype": "char",
+          "member": "path",
+          "is_struct": false,
+          "line": 30
+        }
+      ]
+    },
+    {
+      "name": "zfs_handle",
+      "file": "lib/libzfs/libzfs_impl.h",
+      "line": 72,
+      "children": [
+        {
+          "ctype": "libzfs_handle_t",
+          "member": "zfs_hdl",
+          "is_struct": true,
+          "line": 73
+        },
+        {
+          "ctype": "zpool_handle_t",
+          "member": "zpool_hdl",
+          "is_struct": true,
+          "line": 74
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zfs_props",
+          "is_struct": true,
+          "line": 79
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zfs_user_props",
+          "is_struct": true,
+          "line": 80
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zfs_recvd_props",
+          "is_struct": true,
+          "line": 81
+        },
+        {
+          "ctype": "char",
+          "member": "zfs_mntopts",
+          "is_struct": false,
+          "line": 83
+        },
+        {
+          "ctype": "uint8_t",
+          "member": "zfs_props_table",
+          "is_struct": false,
+          "line": 84
+        }
+      ]
+    },
+    {
+      "name": "zfs_range_tree_ops",
+      "typedef": "zfs_range_tree_ops_t",
+      "file": "include/sys/range_tree.h",
+      "line": 118,
+      "children": [
+        {
+          "ctype": "void (",
+          "member": "rtop_create",
+          "is_struct": true,
+          "line": 119
+        },
+        {
+          "ctype": "void (",
+          "member": "rtop_destroy",
+          "is_struct": true,
+          "line": 120
+        },
+        {
+          "ctype": "void (",
+          "member": "rtop_add",
+          "is_struct": true,
+          "line": 121
+        },
+        {
+          "ctype": "void (",
+          "member": "rtop_remove",
+          "is_struct": true,
+          "line": 122
+        },
+        {
+          "ctype": "void (",
+          "member": "rtop_vacate",
+          "is_struct": true,
+          "line": 123
+        }
+      ]
+    },
+    {
+      "name": "zfsvfs",
+      "typedef": "zfsvfs_t",
+      "file": "include/os/freebsd/zfs/sys/zfs_vfsops_os.h",
+      "line": 50,
+      "children": [
+        {
+          "ctype": "vfs_t",
+          "member": "z_vfs",
+          "is_struct": true,
+          "line": 51
+        },
+        {
+          "ctype": "zfsvfs_t",
+          "member": "z_parent",
+          "is_struct": true,
+          "line": 52
+        },
+        {
+          "ctype": "objset_t",
+          "member": "z_os",
+          "is_struct": false,
+          "line": 53
+        },
+        {
+          "ctype": "struct zfs_fuid_info",
+          "member": "z_fuid_replay",
+          "is_struct": true,
+          "line": 65
+        },
+        {
+          "ctype": "zilog_t",
+          "member": "z_log",
+          "is_struct": true,
+          "line": 66
+        },
+        {
+          "ctype": "struct zfsctl_root",
+          "member": "z_ctldir",
+          "is_struct": true,
+          "line": 81
+        },
+        {
+          "ctype": "sa_attr_type_t",
+          "member": "z_attr_table",
+          "is_struct": true,
+          "line": 108
+        }
+      ]
+    },
+    {
+      "name": "zfsvfs",
+      "typedef": "zfsvfs_t",
+      "file": "include/os/linux/zfs/sys/zfs_vfsops_os.h",
+      "line": 77,
+      "children": [
+        {
+          "ctype": "vfs_t",
+          "member": "z_vfs",
+          "is_struct": true,
+          "line": 78
+        },
+        {
+          "ctype": "struct super_block",
+          "member": "z_sb",
+          "is_struct": true,
+          "line": 79
+        },
+        {
+          "ctype": "struct zfsvfs",
+          "member": "z_parent",
+          "is_struct": true,
+          "line": 80
+        },
+        {
+          "ctype": "objset_t",
+          "member": "z_os",
+          "is_struct": false,
+          "line": 81
+        },
+        {
+          "ctype": "struct zfs_fuid_info",
+          "member": "z_fuid_replay",
+          "is_struct": true,
+          "line": 93
+        },
+        {
+          "ctype": "zilog_t",
+          "member": "z_log",
+          "is_struct": true,
+          "line": 94
+        },
+        {
+          "ctype": "arc_prune_t",
+          "member": "z_arc_prune",
+          "is_struct": true,
+          "line": 110
+        },
+        {
+          "ctype": "struct inode",
+          "member": "z_ctldir",
+          "is_struct": true,
+          "line": 111
+        },
+        {
+          "ctype": "sa_attr_type_t",
+          "member": "z_attr_table",
+          "is_struct": true,
+          "line": 138
+        },
+        {
+          "ctype": "avl_tree_t",
+          "member": "z_hold_trees",
+          "is_struct": true,
+          "line": 140
+        },
+        {
+          "ctype": "kmutex_t",
+          "member": "z_hold_locks",
+          "is_struct": false,
+          "line": 141
+        }
+      ]
+    },
+    {
+      "name": "zfsxattr",
+      "typedef": "zfsxattr_t",
+      "file": "include/sys/zfs_project.h",
+      "line": 48,
+      "children": []
+    },
+    {
+      "name": "zilog",
+      "file": "include/sys/zil_impl.h",
+      "line": 196,
+      "children": [
+        {
+          "ctype": "struct dsl_pool",
+          "member": "zl_dmu_pool",
+          "is_struct": true,
+          "line": 198
+        },
+        {
+          "ctype": "spa_t",
+          "member": "zl_spa",
+          "is_struct": true,
+          "line": 199
+        },
+        {
+          "ctype": "const zil_header_t",
+          "member": "zl_header",
+          "is_struct": true,
+          "line": 200
+        },
+        {
+          "ctype": "objset_t",
+          "member": "zl_os",
+          "is_struct": false,
+          "line": 201
+        },
+        {
+          "ctype": "zil_get_data_t",
+          "member": "zl_get_data",
+          "is_struct": true,
+          "line": 202
+        },
+        {
+          "ctype": "lwb_t",
+          "member": "zl_last_lwb_opened",
+          "is_struct": true,
+          "line": 203
+        },
+        {
+          "ctype": "zil_sums_t",
+          "member": "zl_sums",
+          "is_struct": true,
+          "line": 259
+        }
+      ]
+    },
+    {
+      "name": "zio",
+      "file": "include/sys/zio.h",
+      "line": 486,
+      "children": [
+        {
+          "ctype": "spa_t",
+          "member": "io_spa",
+          "is_struct": true,
+          "line": 497
+        },
+        {
+          "ctype": "blkptr_t",
+          "member": "io_bp",
+          "is_struct": true,
+          "line": 498
+        },
+        {
+          "ctype": "blkptr_t",
+          "member": "io_bp_override",
+          "is_struct": true,
+          "line": 499
+        },
+        {
+          "ctype": "zio_t",
+          "member": "io_logical",
+          "is_struct": true,
+          "line": 503
+        },
+        {
+          "ctype": "zio_transform_t",
+          "member": "io_transform_stack",
+          "is_struct": true,
+          "line": 504
+        },
+        {
+          "ctype": "zio_done_func_t",
+          "member": "io_ready",
+          "is_struct": true,
+          "line": 507
+        },
+        {
+          "ctype": "zio_done_func_t",
+          "member": "io_children_ready",
+          "is_struct": true,
+          "line": 508
+        },
+        {
+          "ctype": "zio_done_func_t",
+          "member": "io_done",
+          "is_struct": true,
+          "line": 509
+        },
+        {
+          "ctype": "void",
+          "member": "io_private",
+          "is_struct": false,
+          "line": 510
+        },
+        {
+          "ctype": "struct abd",
+          "member": "io_abd",
+          "is_struct": true,
+          "line": 517
+        },
+        {
+          "ctype": "struct abd",
+          "member": "io_orig_abd",
+          "is_struct": true,
+          "line": 518
+        },
+        {
+          "ctype": "vdev_t",
+          "member": "io_vd",
+          "is_struct": true,
+          "line": 523
+        },
+        {
+          "ctype": "void",
+          "member": "io_vsd",
+          "is_struct": false,
+          "line": 524
+        },
+        {
+          "ctype": "const zio_vsd_ops_t",
+          "member": "io_vsd_ops",
+          "is_struct": true,
+          "line": 525
+        },
+        {
+          "ctype": "metaslab_class_t",
+          "member": "io_metaslab_class",
+          "is_struct": true,
+          "line": 526
+        },
+        {
+          "ctype": "uint64_t",
+          "member": "io_stall",
+          "is_struct": false,
+          "line": 556
+        },
+        {
+          "ctype": "zio_t",
+          "member": "io_gang_leader",
+          "is_struct": true,
+          "line": 557
+        },
+        {
+          "ctype": "zio_gang_node_t",
+          "member": "io_gang_tree",
+          "is_struct": true,
+          "line": 558
+        },
+        {
+          "ctype": "void",
+          "member": "io_executor",
+          "is_struct": false,
+          "line": 559
+        },
+        {
+          "ctype": "void",
+          "member": "io_waiter",
+          "is_struct": false,
+          "line": 560
+        },
+        {
+          "ctype": "void",
+          "member": "io_bio",
+          "is_struct": false,
+          "line": 561
+        },
+        {
+          "ctype": "zio_cksum_report_t",
+          "member": "io_cksum_report",
+          "is_struct": true,
+          "line": 567
+        }
+      ]
+    },
+    {
+      "name": "zio_cksum_report",
+      "typedef": "zio_cksum_report_t",
+      "file": "include/sys/zio.h",
+      "line": 398,
+      "children": [
+        {
+          "ctype": "struct zio_cksum_report",
+          "member": "zcr_next",
+          "is_struct": true,
+          "line": 399
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zcr_ereport",
+          "is_struct": true,
+          "line": 400
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zcr_detector",
+          "is_struct": true,
+          "line": 401
+        },
+        {
+          "ctype": "void",
+          "member": "zcr_cbdata",
+          "is_struct": false,
+          "line": 402
+        },
+        {
+          "ctype": "zio_cksum_finish_f",
+          "member": "zcr_finish",
+          "is_struct": true,
+          "line": 407
+        },
+        {
+          "ctype": "zio_cksum_free_f",
+          "member": "zcr_free",
+          "is_struct": true,
+          "line": 408
+        },
+        {
+          "ctype": "struct zio_bad_cksum",
+          "member": "zcr_ckinfo",
+          "is_struct": true,
+          "line": 411
+        }
+      ]
+    },
+    {
+      "name": "zpool_handle",
+      "file": "lib/libzfs/libzfs_impl.h",
+      "line": 107,
+      "children": [
+        {
+          "ctype": "libzfs_handle_t",
+          "member": "zpool_hdl",
+          "is_struct": true,
+          "line": 108
+        },
+        {
+          "ctype": "zpool_handle_t",
+          "member": "zpool_next",
+          "is_struct": true,
+          "line": 109
+        },
+        {
+          "ctype": "const char",
+          "member": "zpool_propnames",
+          "is_struct": true,
+          "line": 113
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zpool_config",
+          "is_struct": true,
+          "line": 115
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zpool_old_config",
+          "is_struct": true,
+          "line": 116
+        },
+        {
+          "ctype": "nvlist_t",
+          "member": "zpool_props",
+          "is_struct": true,
+          "line": 117
+        }
+      ]
+    }
+  ]
+}

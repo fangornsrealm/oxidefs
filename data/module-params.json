@@ -1,0 +1,300 @@
+{
+  "root": "/ssd/src/rust/zfs",
+  "count": 42,
+  "params": [
+    {
+      "name": "icp_aes_impl",
+      "param_type": "icp_aes_impl_set",
+      "is_call": true,
+      "file": "module/icp/algs/aes/aes_impl.c",
+      "line": 440
+    },
+    {
+      "name": "icp_gcm_avx_chunk_size",
+      "param_type": "icp_gcm_avx_set_chunk_size",
+      "is_call": true,
+      "file": "module/icp/algs/modes/gcm.c",
+      "line": 1730
+    },
+    {
+      "name": "icp_gcm_impl",
+      "param_type": "icp_gcm_impl_set",
+      "is_call": true,
+      "file": "module/icp/algs/modes/gcm.c",
+      "line": 991
+    },
+    {
+      "name": "spl_hostid",
+      "param_type": "ulong",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 58
+    },
+    {
+      "name": "spl_hostid_path",
+      "param_type": "charp",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-generic.c",
+      "line": 397
+    },
+    {
+      "name": "spl_kmem_alloc_max",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 61
+    },
+    {
+      "name": "spl_kmem_alloc_warn",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-kmem.c",
+      "line": 46
+    },
+    {
+      "name": "spl_kmem_cache_kmem_threads",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 97
+    },
+    {
+      "name": "spl_kmem_cache_magazine_size",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 67
+    },
+    {
+      "name": "spl_kmem_cache_max_size",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 76
+    },
+    {
+      "name": "spl_kmem_cache_obj_per_slab",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 72
+    },
+    {
+      "name": "spl_kmem_cache_slab_limit",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-kmem-cache.c",
+      "line": 88
+    },
+    {
+      "name": "spl_panic_halt",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-err.c",
+      "line": 37
+    },
+    {
+      "name": "spl_schedule_hrtimeout_slack_us",
+      "param_type": "param_set_hrtimeout_slack",
+      "is_call": true,
+      "file": "module/os/linux/spl/spl-condvar.c",
+      "line": 60
+    },
+    {
+      "name": "spl_taskq_kick",
+      "param_type": "param_set_taskq_kick",
+      "is_call": true,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 1702
+    },
+    {
+      "name": "spl_taskq_thread_bind",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 122
+    },
+    {
+      "name": "spl_taskq_thread_dynamic",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 131
+    },
+    {
+      "name": "spl_taskq_thread_priority",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 135
+    },
+    {
+      "name": "spl_taskq_thread_sequential",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 140
+    },
+    {
+      "name": "spl_taskq_thread_timeout_ms",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/spl/spl-taskq.c",
+      "line": 126
+    },
+    {
+      "name": "zfs_abd_scatter_enabled",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/zfs/abd_os.c",
+      "line": 1216
+    },
+    {
+      "name": "zfs_abd_scatter_max_order",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/abd_os.c",
+      "line": 1222
+    },
+    {
+      "name": "zfs_abd_scatter_min_size",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/zfs/abd_os.c",
+      "line": 1219
+    },
+    {
+      "name": "zfs_admin_snapshot",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_ctldir.c",
+      "line": 1515
+    },
+    {
+      "name": "zfs_dbgmsg_enable",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_debug.c",
+      "line": 215
+    },
+    {
+      "name": "zfs_dbgmsg_maxsize",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_debug.c",
+      "line": 218
+    },
+    {
+      "name": "zfs_delete_blocks",
+      "param_type": "ulong",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_vnops_os.c",
+      "line": 4515
+    },
+    {
+      "name": "zfs_expire_snapshot",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_ctldir.c",
+      "line": 1518
+    },
+    {
+      "name": "zfs_fallocate_reserve_percent",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zpl_file.c",
+      "line": 1306
+    },
+    {
+      "name": "zfs_key_max_salt_uses",
+      "param_type": "ulong",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zio_crypt.c",
+      "line": 2077
+    },
+    {
+      "name": "zfs_object_mutex_size",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_znode_os.c",
+      "line": 2011
+    },
+    {
+      "name": "zfs_qat_checksum_disable",
+      "param_type": "param_set_qat_checksum",
+      "is_call": true,
+      "file": "module/os/linux/zfs/qat_crypt.c",
+      "line": 627
+    },
+    {
+      "name": "zfs_qat_compress_disable",
+      "param_type": "param_set_qat_compress",
+      "is_call": true,
+      "file": "module/os/linux/zfs/qat_compress.c",
+      "line": 549
+    },
+    {
+      "name": "zfs_qat_encrypt_disable",
+      "param_type": "param_set_qat_encrypt",
+      "is_call": true,
+      "file": "module/os/linux/zfs/qat_crypt.c",
+      "line": 623
+    },
+    {
+      "name": "zfs_snapshot_no_setuid",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_ctldir.c",
+      "line": 1521
+    },
+    {
+      "name": "zfs_unlink_suspend_progress",
+      "param_type": "int",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zfs_znode_os.c",
+      "line": 2013
+    },
+    {
+      "name": "zvol_blk_mq_blocks_per_thread",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zvol_os.c",
+      "line": 1896
+    },
+    {
+      "name": "zvol_blk_mq_queue_depth",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zvol_os.c",
+      "line": 1890
+    },
+    {
+      "name": "zvol_major",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zvol_os.c",
+      "line": 1884
+    },
+    {
+      "name": "zvol_max_discard_blocks",
+      "param_type": "ulong",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zvol_os.c",
+      "line": 1887
+    },
+    {
+      "name": "zvol_open_timeout_ms",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zvol_os.c",
+      "line": 1901
+    },
+    {
+      "name": "zvol_use_blk_mq",
+      "param_type": "uint",
+      "is_call": false,
+      "file": "module/os/linux/zfs/zvol_os.c",
+      "line": 1893
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+[package]
+name = "opool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OxideFS pool management CLI (create, destroy, import, export, status, scrub)"
+
+[[bin]]
+name = "opool"
+path = "src/main.rs"
+
+[dependencies]
+# Internal crates
+oxidefs-core.workspace = true
+oxidefs-ioctl.workspace = true
+oxidefs-fuse.workspace = true
+
+# External dependencies
+clap = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+libc.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"

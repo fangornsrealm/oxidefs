@@ -1,0 +1,23 @@
+[package]
+name = "oxidefs-ioctl"
+description = "C-compatible ioctl control-plane API for OxideFS (ZFS_IOC_* commands and wire structs)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "oxidefs_ioctl"
+path = "src/lib.rs"
+
+[dependencies]
+oxidefs-core = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }

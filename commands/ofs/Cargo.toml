@@ -1,0 +1,30 @@
+[package]
+name = "ofs"
+description = "OxideFS dataset and filesystem management CLI (create, list, destroy, snapshot, clone, send, receive)"
+authors = ["OxideFS Developers"]
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ofs"
+path = "src/main.rs"
+
+[dependencies]
+# Internal OxideFS crates
+oxidefs-core = { workspace = true }
+oxidefs-ioctl = { workspace = true }
+
+# CLI and error handling
+clap = { version = "4", features = ["derive"] }
+anyhow = { workspace = true }
+
+# Logging
+log = { workspace = true }
+env_logger = { workspace = true }
+
+# Serialization (for JSON output of status/list commands)
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]

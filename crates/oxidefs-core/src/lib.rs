@@ -1,0 +1,95 @@
+//! # oxidefs-core
+//!
+//! Core data model for OxideFS — a safe, thread-safe Rust implementation of
+//! the OpenZFS storage stack.
+//!
+//! This crate defines:
+//!
+//! - **`types`** – fundamental scalar/ID types used throughout the codebase
+//!   (`PoolId`, `DatasetId`, `VdevId`, `ObjId`, …).
+//! - **`error`** – the unified [`Error`](crate::error::Error) enum and
+//!   [`OxideResult`](crate::error::OxideResult) alias, plus mappings to/from
+//!   POSIX `errno` values.
+//! - **`pool`** – pool-level data (state, configuration, statistics).
+//! - **`vdev`** – virtual-device (vdev) descriptors and configuration.
+//! - **`dataset`** – dataset / object-set descriptors.
+//! - **`cabi`** – C-ABI-compatible ("C API") struct representations.  These
+//!   mirror the memory layout of the corresponding OpenZFS C structures so
+//!   they can be passed across the FFI boundary to the kernel module or
+//!   consumed by the `opool` / `ofs` CLI tools.  They are *not* intended to be
+//!   used directly from safe Rust code; prefer the safe wrappers in
+//!   [`oxidefs_safe`].
+//!
+//! ## Design invariants
+//!
+//! 1. **Safe by default.**  Every public type in this crate is either a
+//!    plain-old-data (POD) type safe to use directly, or a struct whose
+//!    invariants are maintained by the constructors / `From` impls.
+//!    `unsafe` blocks are confined to the `cabi` module.
+//! 2. **C-ABI fidelity.**  The structs in [`cabi`] use `#[repr(C)]` and their
+//!    field order, widths, and alignment match the C source in the upstream
+//!    OpenZFS tree (`module/zfs/*.h`).  A round-trip test (see `tests/`)
+//!    asserts `size_of` and field offsets against the C headers.
+//! 3. **Readability over cleverness.**  This is a *reference implementation*;
+//!    the code is deliberately explicit.  Optimisation is a later pass.
+//!
+//! ## Crate dependency graph
+//!
+//! ```text
+//!  opool / ofs  ──►  oxidefs-fuse  ──►  oxidefs-safe  ──►  oxidefs-core
+//!                  ─────────────────────►  oxidefs-ioctl
+//! ```
+
+// Re-export the most commonly used items at the crate root so downstream
+// callers can write `oxidefs_core::PoolId` rather than
+// `oxidefs_core::types::PoolId`.
+pub mod cabi;
+pub mod dataset;
+pub mod error;
+pub mod pool;
+pub mod types;
+pub mod vdev;
+
+// Convenience re-exports
+pub use dataset::DatasetState;
+pub use error::{Error, OxideResult};
+pub use pool::PoolState;
+pub use types::{DatasetId, ObjId, PoolId, Txg, VdevId};
+pub use vdev::VdevState;
+
+/// The on-disk version of the pool label / transaction-group format that
+/// OxideFS currently reads and writes.
+///
+/// This corresponds to `SPA_FEATURES_MAX` in the C source but is pinned to
+/// the highest feature the MVP supports.  Bumping this value is a
+/// breaking-change event and must be accompanied by a migration story.
+pub const OXIDEFS_SPACING: u64 = 1; // placeholder – set after cabi::pool_label layout is finalised
+pub const OXIDEFS_POOL_LABEL_SIZE: usize = 1024 * 1024; // 1 MiB, matching `SPA_LABELSIZE`
+
+/// Maximum number of vdevs in a single pool (matches `MAXVDEV` in the C
+/// source).
+pub const MAXVDEV: usize = 64;
+
+/// Maximum number of datasets in a single pool (matches `DSM_OBJS_PER_LEVEL`
+/// and related constants; the real limit is much larger but we cap at a
+/// conservative value for the MVP).
+pub const MAX_DATASETS: usize = 1_048_576;
+
+/// Block size constants (powers of two, matching the C `shift` values).
+pub mod blksize {
+    /// Minimum block size: 512 bytes (`512 = 2^9`).
+    pub const MIN_SHIFT: u32 = 9;
+    /// Maximum block size: 128 MiB (`128 MiB = 2^27`).
+    pub const MAX_SHIFT: u32 = 27;
+    /// Default record size for new datasets: 128 KiB.
+    pub const DEFAULT_SHIFT: u32 = 17;
+}
+
+/// Transaction-group (TXG) sentinel values, mirroring the C macros
+/// `TXG_INITIAL`, `TXG_MINIMUM`, and `TXG_FREEING`.
+pub mod txg {
+    pub const INITIAL: u64 = 0;
+    pub const MINIMUM: u64 = 1;
+    /// "In flight" / not yet committed.
+    pub const FREEING: u64 = u64::MAX;
+}

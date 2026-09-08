@@ -1,0 +1,30 @@
+[package]
+name = "oxidefs-core"
+description = "OxideFS core data model: safe Rust and C-API representations of the ZFS structures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "oxidefs_core"
+path = "src/lib.rs"
+
+[dependencies]
+# C ABI surface (FFI types, opaque handles, error codes)
+libc = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+# (Re)serialization for the safe<->C conversion layer and for diagnostics
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Logging
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }
