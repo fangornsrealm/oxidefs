@@ -15,6 +15,7 @@ path = "src/main.rs"
 oxidefs-core.workspace = true
 oxidefs-ioctl.workspace = true
 oxidefs-fuse.workspace = true
+oxidefs-user.workspace = true
 
 # External dependencies
 clap = { workspace = true, features = ["derive"] }

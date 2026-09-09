@@ -1,0 +1,29 @@
+[package]
+name = "oxidefs-user"
+description = "OxideFS userspace ioctl client: lzc_ioctl_fd equivalent, pool/dataset handles, output formatting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "oxidefs_user"
+path = "src/lib.rs"
+
+[dependencies]
+# Internal crates
+oxidefs-core = { workspace = true }
+oxidefs-ioctl = { workspace = true }
+oxidefs-nvpair = { workspace = true }
+
+# External dependencies
+libc = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }
+tempfile = "3"

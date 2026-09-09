@@ -36,3 +36,7 @@ no_std = []
 
 [dev-dependencies]
 env_logger = { workspace = true }
+
+[[test]]
+name = "abi_test"
+path = "../../tests/abi/abi_test.rs"

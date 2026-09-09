@@ -886,9 +886,9 @@ mod tests {
     fn ioc_dataset_cmd_numbers() {
         assert_eq!(ZFS_IOC_CREATE, 0x5a17);
         assert_eq!(ZFS_IOC_DESTROY, 0x5a18);
-        assert_eq!(ZFS_IOC_CLONE, 0x5a1b);
-        assert_eq!(ZFS_IOC_SNAPSHOT, 0x5a1c);
-        assert_eq!(ZFS_IOC_SEND, 0x5a20);
+        assert_eq!(ZFS_IOC_CLONE, 0x5a42);
+        assert_eq!(ZFS_IOC_SNAPSHOT, 0x5a23);
+        assert_eq!(ZFS_IOC_SEND, 0x5a1c);
     }
 
     #[test]

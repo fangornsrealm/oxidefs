@@ -1,0 +1,21 @@
+# ABI golden file — C sizeof/offsetof for the ZFS wire structs.
+# Regenerated with: ABI_GOLDEN_UPDATE=1 cargo test -p oxidefs-core --test abi_test
+# Keys must match the `printf` lines in abi_probe.c.
+dmu_objset_stats_dds_origin=31
+drr_begin_drr_toname=48
+sizeof_dmu_objset_stats_t=288
+sizeof_drr_begin=304
+sizeof_zfs_cmd_t=13744
+sizeof_zfs_share_t=32
+sizeof_zfs_stat_t=40
+sizeof_zinject_record_t=368
+sizeof_zio_cksum_t=32
+zfs_cmd_zc_begin_record=12992
+zfs_cmd_zc_cookie=12616
+zfs_cmd_zc_name=0
+zfs_cmd_zc_nvlist_dst=4112
+zfs_cmd_zc_nvlist_src=4096
+zfs_cmd_zc_obj=12656
+zfs_cmd_zc_objset_stats=12704
+zfs_cmd_zc_sendobj=13672
+zfs_cmd_zc_zoneid=13736

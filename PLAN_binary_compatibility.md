@@ -1,0 +1,58 @@
+# Binary-compatibility verification (beyond tests)
+
+> Part 9 of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §9).
+> These are the **structural / ABI checks** that complement the functional parity
+> tests in `PLAN_integration_test_harness.md`. They make binary compatibility a
+> *tested invariant*, not a convention.
+
+---
+
+## The five checks
+
+1. **ABI golden probe** — for `zfs_cmd_t`, `dmu_objset_stats_t`, `drr_begin`.
+   `tests/abi/abi_probe.c` compiled against the *installed* OpenZFS headers prints
+   `offsetof()` for every field; stored as `tests/abi/golden-<arch>.txt`; the Rust
+   test loads the golden file and asserts `memoffset`-equivalent values.
+   **Re-run in CI** — any C-header change breaks the build, not the field.
+   *(Introduced in K0; enforced continuously.)*
+
+2. **nvlist cross-encode test** — a Rust-packed nvlist fed to the OpenZFS kernel via
+   a `ZFS_IOC_POOL_CONFIGS`-style round-trip through a C shim using
+   `lzc_nvlist_unpack`, and the inverse.
+   *(Introduced in K0, W4.)*
+
+3. **Label structural compare** — for a pool created by each backend, a Python
+   script parses both label sets (v2, 4 labels × 1 MiB) and asserts field-for-field
+   equality after masking `spa_guid`, `vdev_guid`, paths, and txg-dependent
+   counters. **Run as part of the K2 gate.**
+
+4. **Stream equivalence** — for the same snapshot set, `zfs send | zfs recv` and
+   cross-backend recv must converge to identical `zfs get -o value` property sets
+   and identical file md5s. (Stream *bytes* may legitimately differ in resume-txg
+   metadata; **state** must not.) *(K6 gate.)*
+
+5. **ioctl code table test** — generated constants vs. the live kernel: the **K1
+   gate** exercises *every* MVP code against the OpenZFS kernel via the OxideFS
+   client and asserts the *expected* handler ran (e.g. `POOL_SCRUB` starts a scrub,
+   `CLONE` requires a snap) — proving no constant collides with the wrong handler.
+   This is the runtime complement to check #1 (static).
+
+---
+
+## CI policy
+
+- Checks **1**, **2** (golden offsets + nvlist) and the `zfs_cmd_t` size-invariance
+  guard run on **every build** (K0 introduces them; K8 wires them into CI).
+- Check **3** (label compare) is part of the **K2** gate and is re-run in CI from then on.
+- Check **4** (stream equivalence) is part of the **K6** gate.
+- Check **5** (ioctl code table) is part of the **K1** gate and is re-run in CI.
+
+---
+
+## Referenced by
+
+- `PLAN_K0.md` — checks 1 & 2 (golden probe, nvlist cross-encode).
+- `PLAN_K1.md` — check 5 (ioctl code table test).
+- `PLAN_K2.md` — check 3 (label structural compare).
+- `PLAN_K6.md` — check 4 (stream equivalence).
+- `PLAN_K8.md` — CI wiring + fuzzing of the nvlist codec and `zfs_cmd_t` size invariance.

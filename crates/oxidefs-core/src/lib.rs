@@ -73,6 +73,7 @@ pub use alloc::vec::Vec;
 pub mod cabi;
 pub mod dataset;
 pub mod error;
+pub mod format;
 pub mod pool;
 pub mod types;
 pub mod vdev;

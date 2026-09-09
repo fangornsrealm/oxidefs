@@ -78,6 +78,10 @@ pub const ZPOOL_MAX_VDEVS: usize = 64;
 /// `zpool_sendmsg_t` batch.
 pub const ZPOOL_MAX_SENDMSG: usize = 256;
 
+/// Maximum path length, matching C `MAXPATHLEN` (4096 bytes).
+/// Used in the `zc_name` and `zc_value` fields of `zfs_cmd_t`.
+pub const MAXPATHLEN: usize = 4096;
+
 // ─────────────────────────────────────────────────────────────────────
 // Opaque handle types
 // ─────────────────────────────────────────────────────────────────────
@@ -2195,6 +2199,395 @@ pub struct DrrChecksum {
 
     /// Fletcher-4 checksum of everything preceding the checksum.
     pub drr_checksum: ZioCksum,
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zfs_cmd_t and nested ioctl wire-format structs
+// ─────────────────────────────────────────────────────────────────────
+//
+// These structs mirror the C definitions in `include/sys/zfs_ioctl.h`,
+// `include/sys/dmu.h`, and `include/sys/zfs_stat.h`. They are the exact
+// binary layout passed across the `ioctl(2)` boundary to the ZFS kernel
+// module. The total size of `ZfsCmd` is verified against the C
+// `_Static_assert(sizeof(zfs_cmd_t) == (MAXPATHLEN*3)+MAXNAMELEN+1200)`.
+
+/// `zfs_share_t` — NFS/SMB share metadata (4×u64 = 32 bytes).
+/// C source: `include/sys/zfs_ioctl.h`, struct `zfs_share`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZfsShare {
+    /// NFS export data pointer (really `char *`).
+    pub z_exportdata: u64,
+    /// Share data pointer (really `char *`).
+    pub z_sharedata: u64,
+    /// Share type: 0 = share, 1 = unshare.
+    pub z_sharetype: u64,
+    /// Max length of share string.
+    pub z_sharemax: u64,
+}
+
+/// `dmu_objset_stats_t` — fast objset statistics returned by the kernel.
+/// C source: `include/sys/dmu.h`, struct `dmu_objset_stats`.
+/// Size: 3×u64 + u32 + 3×u8 + char[256] + u8 = 288 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DmuObjsetStats {
+    /// Number of clones of this dataset.
+    pub dds_num_clones: u64,
+    /// Transaction group at creation.
+    pub dds_creation_txg: u64,
+    /// Dataset GUID.
+    pub dds_guid: u64,
+    /// Object-set type (`dmu_objset_type_t` enum, 4 bytes).
+    pub dds_type: u32,
+    /// Whether this is a snapshot (0/1).
+    pub dds_is_snapshot: u8,
+    /// Whether the dataset is inconsistent (0/1).
+    pub dds_inconsistent: u8,
+    /// Whether the dataset is redacted (0/1).
+    pub dds_redacted: u8,
+    /// Origin snapshot name (NUL-terminated, `ZFS_MAX_DATASET_NAME_LEN`).
+    pub dds_origin: [c_char; MAXNAMELEN],
+    /// Objset flags (`dmu_objset_flag_t`).
+    pub dds_flags: u8,
+}
+
+/// `zinject_record_t` — fault injection record.
+/// C source: `include/sys/zfs_ioctl.h`, struct `zinject_record`.
+/// Size: 368 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZinjectRecord {
+    pub zi_objset: u64,
+    pub zi_object: u64,
+    pub zi_start: u64,
+    pub zi_end: u64,
+    pub zi_guid: u64,
+    pub zi_level: u32,
+    pub zi_error: u32,
+    pub zi_type: u64,
+    pub zi_freq: u32,
+    pub zi_failfast: u32,
+    pub zi_func: [c_char; MAXNAMELEN],
+    pub zi_iotype: u32,
+    pub zi_duration: i32,
+    pub zi_timer: u64,
+    pub zi_nlanes: u64,
+    pub zi_cmd: u32,
+    pub zi_dvas: u32,
+    pub zi_match_count: u64,
+    pub zi_inject_count: u64,
+}
+
+/// `zfs_stat_t` — limited zpl-level stats (from `zfs_stat.h`).
+/// C source: `include/sys/zfs_stat.h`, struct `zfs_stat`.
+/// Size: 3×u64 + u64[2] = 40 bytes.
+///
+/// NOTE: This is the C `zfs_stat_t` used in the ioctl wire format,
+/// NOT the `ZfsStat` struct elsewhere in this module (which is a
+/// Rust-internal dataset stats type).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ZfsStatC {
+    /// Generation number.
+    pub zs_gen: u64,
+    /// File mode.
+    pub zs_mode: u64,
+    /// Hard link count.
+    pub zs_links: u64,
+    /// Change time (seconds + nanoseconds).
+    pub zs_ctime: [u64; 2],
+}
+
+/// `zfs_cmd_t` — the ioctl command structure passed between userspace
+/// and the ZFS kernel module.
+///
+/// C source: `include/sys/zfs_ioctl.h`, struct `zfs_cmd`.
+///
+/// # Size invariant
+///
+/// The C header contains:
+/// ```c
+/// _Static_assert(sizeof(zfs_cmd_t) == (MAXPATHLEN*3)+MAXNAMELEN+1200);
+/// ```
+/// which evaluates to `4096*3 + 256 + 1200 = 13744` bytes.
+///
+/// # Field layout
+///
+/// All "pointer" fields (`zc_nvlist_src`, `zc_nvlist_dst`, etc.) are
+/// `uint64_t` in C — they hold raw user-space addresses. The Rust
+/// caller must allocate the buffer, store its address, and manage
+/// lifetime.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ZfsCmd {
+    /// Name of pool or dataset (NUL-terminated).
+    pub zc_name: [c_char; MAXPATHLEN],
+
+    /// Packed src nvlist buffer address.
+    pub zc_nvlist_src: u64,
+    /// Size of src nvlist buffer.
+    pub zc_nvlist_src_size: u64,
+    /// Packed dst nvlist buffer address.
+    pub zc_nvlist_dst: u64,
+    /// Size of dst nvlist buffer (kernel updates on ENOMEM).
+    pub zc_nvlist_dst_size: u64,
+    /// Whether the kernel filled the dst nvlist (`boolean_t` = u32).
+    pub zc_nvlist_dst_filled: u32,
+    /// Padding (int).
+    pub zc_pad2: i32,
+
+    // Legacy ioctl fields
+    /// History buffer address (really `char *`).
+    pub zc_history: u64,
+    /// Legacy value buffer (`MAXPATHLEN * 2` = 8192 bytes).
+    pub zc_value: [c_char; MAXPATHLEN * 2],
+    /// Legacy string buffer (`MAXNAMELEN` = 256 bytes).
+    pub zc_string: [c_char; MAXNAMELEN],
+    /// GUID.
+    pub zc_guid: u64,
+    /// Packed conf nvlist buffer address.
+    pub zc_nvlist_conf: u64,
+    /// Size of conf nvlist buffer.
+    pub zc_nvlist_conf_size: u64,
+    /// Cookie (real errno on success; zap cursor for iteration).
+    pub zc_cookie: u64,
+    /// Objset type.
+    pub zc_objset_type: u64,
+    /// Permission action.
+    pub zc_perm_action: u64,
+    /// History length.
+    pub zc_history_len: u64,
+    /// History offset.
+    pub zc_history_offset: u64,
+    /// Object ID.
+    pub zc_obj: u64,
+    /// Internal flags.
+    pub zc_iflags: u64,
+
+    /// NFS/SMB share metadata.
+    pub zc_share: ZfsShare,
+    /// Fast objset statistics (filled by kernel).
+    pub zc_objset_stats: DmuObjsetStats,
+    /// Send stream begin record.
+    pub zc_begin_record: DrrBegin,
+
+    /// Union: `zinject_record_t` (368 bytes) or
+    /// `{ pad1[352], defer_destroy(u32), flags(u32), action_handle(u64) }`.
+    /// We model it as the `ZinjectRecord` since it defines the full 368 bytes.
+    pub zc_inject_record: ZinjectRecord,
+
+    /// Cleanup file descriptor.
+    pub zc_cleanup_fd: i32,
+    /// Simple mode flag (0/1).
+    pub zc_simple: u8,
+    /// Alignment padding.
+    pub zc_pad: [u8; 3],
+
+    /// Send object ID.
+    pub zc_sendobj: u64,
+    /// From object ID.
+    pub zc_fromobj: u64,
+    /// Create TXG.
+    pub zc_createtxg: u64,
+    /// zpl-level stats (C `zfs_stat_t` from `zfs_stat.h`).
+    pub zc_stat: ZfsStatC,
+    /// Zone ID.
+    pub zc_zoneid: u64,
+}
+
+impl ZfsCmd {
+    /// Creates a zeroed `ZfsCmd` with the given pool/dataset name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is longer than `MAXPATHLEN - 1` bytes (excluding NUL).
+    pub fn new(name: &str) -> Self {
+        let bytes = name.as_bytes();
+        assert!(
+            bytes.len() < MAXPATHLEN,
+            "pool/dataset name too long: {} bytes (max {})",
+            bytes.len(),
+            MAXPATHLEN - 1
+        );
+        let mut cmd = ZfsCmd {
+            zc_name: [0 as c_char; MAXPATHLEN],
+            zc_nvlist_src: 0,
+            zc_nvlist_src_size: 0,
+            zc_nvlist_dst: 0,
+            zc_nvlist_dst_size: 0,
+            zc_nvlist_dst_filled: 0,
+            zc_pad2: 0,
+            zc_history: 0,
+            zc_value: [0 as c_char; MAXPATHLEN * 2],
+            zc_string: [0 as c_char; MAXNAMELEN],
+            zc_guid: 0,
+            zc_nvlist_conf: 0,
+            zc_nvlist_conf_size: 0,
+            zc_cookie: 0,
+            zc_objset_type: 0,
+            zc_perm_action: 0,
+            zc_history_len: 0,
+            zc_history_offset: 0,
+            zc_obj: 0,
+            zc_iflags: 0,
+            zc_share: ZfsShare {
+                z_exportdata: 0,
+                z_sharedata: 0,
+                z_sharetype: 0,
+                z_sharemax: 0,
+            },
+            zc_objset_stats: DmuObjsetStats {
+                dds_num_clones: 0,
+                dds_creation_txg: 0,
+                dds_guid: 0,
+                dds_type: 0,
+                dds_is_snapshot: 0,
+                dds_inconsistent: 0,
+                dds_redacted: 0,
+                dds_origin: [0 as c_char; MAXNAMELEN],
+                dds_flags: 0,
+            },
+            zc_begin_record: DrrBegin {
+                drr_magic: 0,
+                drr_versioninfo: 0,
+                drr_creation_time: 0,
+                drr_type: 0,
+                drr_flags: 0,
+                drr_toguid: 0,
+                drr_fromguid: 0,
+                drr_toname: [0 as c_char; MAXNAMELEN],
+            },
+            zc_inject_record: ZinjectRecord {
+                zi_objset: 0,
+                zi_object: 0,
+                zi_start: 0,
+                zi_end: 0,
+                zi_guid: 0,
+                zi_level: 0,
+                zi_error: 0,
+                zi_type: 0,
+                zi_freq: 0,
+                zi_failfast: 0,
+                zi_func: [0 as c_char; MAXNAMELEN],
+                zi_iotype: 0,
+                zi_duration: 0,
+                zi_timer: 0,
+                zi_nlanes: 0,
+                zi_cmd: 0,
+                zi_dvas: 0,
+                zi_match_count: 0,
+                zi_inject_count: 0,
+            },
+            zc_cleanup_fd: 0,
+            zc_simple: 0,
+            zc_pad: [0u8; 3],
+            zc_sendobj: 0,
+            zc_fromobj: 0,
+            zc_createtxg: 0,
+            zc_stat: ZfsStatC {
+                zs_gen: 0,
+                zs_mode: 0,
+                zs_links: 0,
+                zs_ctime: [0, 0],
+            },
+            zc_zoneid: 0,
+        };
+        cmd.zc_name[..bytes.len()].copy_from_slice(unsafe {
+            core::slice::from_raw_parts(bytes.as_ptr() as *const c_char, bytes.len())
+        });
+        cmd
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Layout tests for ioctl wire-format structs
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod ioctl_layout_tests {
+    use super::*;
+
+    #[test]
+    fn zfs_share_size() {
+        assert_eq!(mem::size_of::<ZfsShare>(), 32);
+    }
+
+    #[test]
+    fn dmu_objset_stats_size() {
+        // 3×u64 + u32 + 3×u8 + char[256] + u8 = 24+4+3+256+1 = 288
+        assert_eq!(mem::size_of::<DmuObjsetStats>(), 288);
+    }
+
+    #[test]
+    fn zinject_record_size() {
+        // 5×u64 + 2×u32 + u64 + 2×u32 + char[256] + u32 + i32 + 2×u64 + 2×u32 + 2×u64
+        // = 40+8+8+8+256+4+4+16+8+16 = 368
+        assert_eq!(mem::size_of::<ZinjectRecord>(), 368);
+    }
+
+    #[test]
+    fn zfs_stat_c_size() {
+        // 3×u64 + u64[2] = 40
+        assert_eq!(mem::size_of::<ZfsStatC>(), 40);
+    }
+
+    #[test]
+    fn drr_begin_size() {
+        // 3×u64 + 2×u32 + 2×u64 + char[256] = 24+8+16+256 = 304
+        assert_eq!(mem::size_of::<DrrBegin>(), 304);
+    }
+
+    #[test]
+    fn zfs_cmd_size_matches_c_static_assert() {
+        // C: _Static_assert(sizeof(zfs_cmd_t) == (MAXPATHLEN*3)+MAXNAMELEN+1200)
+        let expected = (MAXPATHLEN * 3) + MAXNAMELEN + 1200;
+        let actual = mem::size_of::<ZfsCmd>();
+        assert_eq!(
+            actual, expected,
+            "zfs_cmd_t size {actual} != C-asserted {expected}"
+        );
+    }
+
+    #[test]
+    fn zfs_cmd_name_offset() {
+        let cmd = ZfsCmd::new("testpool");
+        let base = &cmd as *const ZfsCmd as usize;
+        let name_ptr = &cmd.zc_name as *const [c_char; MAXPATHLEN] as usize;
+        assert_eq!(name_ptr - base, 0, "zc_name must be at offset 0");
+    }
+
+    #[test]
+    fn zfs_cmd_nvlist_dst_offset() {
+        // zc_nvlist_dst is at offset 4096 + 8 + 8 = 4112
+        let cmd = ZfsCmd::new("test");
+        let base = &cmd as *const ZfsCmd as usize;
+        let ptr = &cmd.zc_nvlist_dst as *const u64 as usize;
+        assert_eq!(ptr - base, 4096 + 16);
+    }
+
+    #[test]
+    fn zfs_cmd_cookie_offset() {
+        // zc_cookie is after: name(4096) + 4×u64(32) + u32(4) + i32(4)
+        //   + u64(8) + value(8192) + string(256) + guid(8) + conf(8) + conf_size(8)
+        // = 4096+32+8+8+8192+256+8+8+8 = 12616
+        let cmd = ZfsCmd::new("test");
+        let base = &cmd as *const ZfsCmd as usize;
+        let ptr = &cmd.zc_cookie as *const u64 as usize;
+        assert_eq!(ptr - base, 12616);
+    }
+
+    #[test]
+    fn zfs_cmd_new_sets_name() {
+        let cmd = ZfsCmd::new("slowpool");
+        let name = unsafe {
+            core::str::from_utf8_unchecked(core::slice::from_raw_parts(
+                cmd.zc_name.as_ptr() as *const u8,
+                8,
+            ))
+        };
+        assert_eq!(name, "slowpool");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────

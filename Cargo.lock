@@ -372,6 +372,7 @@ dependencies = [
  "oxidefs-core",
  "oxidefs-fuse",
  "oxidefs-ioctl",
+ "oxidefs-user",
  "serde",
  "serde_json",
 ]
@@ -401,6 +402,7 @@ dependencies = [
  "oxidefs-core",
  "oxidefs-fuse",
  "oxidefs-ioctl",
+ "oxidefs-user",
  "predicates",
  "serde",
  "serde_json",
@@ -476,6 +478,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidefs-nvpair"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "env_logger",
+ "log",
+ "serde",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "oxidefs-safe"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +497,22 @@ dependencies = [
  "log",
  "oxidefs-core",
  "oxidefs-kernel",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "oxidefs-user"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "env_logger",
+ "libc",
+ "log",
+ "oxidefs-core",
+ "oxidefs-ioctl",
+ "oxidefs-nvpair",
+ "serde",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 

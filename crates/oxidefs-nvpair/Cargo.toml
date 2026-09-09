@@ -1,0 +1,34 @@
+[package]
+name = "oxidefs-nvpair"
+description = "OxideFS nvpair/nvlist wire codec: port of OpenZFS module/nvpair (nvpair_t, nvlist_t, pack/unpack)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "oxidefs_nvpair"
+path = "src/lib.rs"
+
+[dependencies]
+# Error handling (the codec surfaces its own typed errors via `thiserror`,
+# with an `anyhow` escape hatch for higher-level callers)
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+# (De)serialization for the safe<->wire conversion layer and for diagnostics
+serde = { workspace = true }
+
+# Logging
+log = { workspace = true }
+
+[features]
+# `no_std` port: when enabled the crate builds without linking `std`.
+# `alloc` (part of every Rust sysroot) supplies the heap primitives the
+# codec needs (`Vec`, `String`, `BTreeMap`); `serde` is no_std-friendly and
+# stays available in both modes.
+no_std = []
+
+[dev-dependencies]
+env_logger = { workspace = true }

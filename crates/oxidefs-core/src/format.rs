@@ -1,0 +1,91 @@
+//! Display formatting helpers shared by the `opool` and `ofs` CLIs.
+//!
+//! These replicate the exact human-readable formatting that the OpenZFS
+//! `zpool` / `zfs` commands produce, so our text output is byte-for-byte
+//! identical to the reference implementation.
+//!
+//! - [`zfs_nicenum`] — port of `zfs_nicenum_format(ZFS_NICENUM_1024)` from
+//!   `lib/libzutil/zutil_nicenum.c`.
+
+use alloc::string::String;
+
+/// Format a byte count the way OpenZFS `zfs_nicenum()` does: base-1024 with
+/// units `"" K M G T P E`, at most 5 characters, and decimal precision chosen
+/// as the highest of `{2, 1, 0}` whose rendering fits in 5 characters.
+///
+/// Examples:
+/// - `0`            → `"0"`
+/// - `5`            → `"5"`
+/// - `24576`        → `"24K"`   (24 × 1024, an even multiple)
+/// - `212032`       → `"207K"`  (207 × 1024, an even multiple)
+/// - `1879048192`   → `"1.75G"` (1.75 × 1024³)
+/// - `10239`        → `"10.0K"` (9.999K → rounded at 1 decimal)
+pub fn zfs_nicenum(num: u64) -> String {
+    const UNITS: [&str; 7] = ["", "K", "M", "G", "T", "P", "E"];
+    const MAX_INDEX: usize = 6;
+    const K: u64 = 1024;
+
+    let mut n = num;
+    let mut index = 0usize;
+    while n >= K && index < MAX_INDEX {
+        n /= K;
+        index += 1;
+    }
+    let unit = UNITS[index];
+
+    // An even multiple of the base is always shown without decimals.
+    if index == 0 || num % K.pow(index as u32) == 0 {
+        return format!("{n}{unit}");
+    }
+
+    // Otherwise pick the highest precision that still fits in 5 characters.
+    let val = num as f64 / K.pow(index as u32) as f64;
+    for prec in (0..=2).rev() {
+        let s = format!("{val:.prec$}{unit}");
+        if s.len() <= 5 {
+            return s;
+        }
+    }
+    // `prec == 0` always fits (a whole number + one unit ≤ 5 chars), so this
+    // fallback is unreachable; kept for a deterministic return.
+    format!("{val:.0}{unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_and_small() {
+        assert_eq!(zfs_nicenum(0), "0");
+        assert_eq!(zfs_nicenum(1), "1");
+        assert_eq!(zfs_nicenum(5), "5");
+        assert_eq!(zfs_nicenum(1023), "1023");
+    }
+
+    #[test]
+    fn even_multiples() {
+        assert_eq!(zfs_nicenum(1024), "1K");
+        assert_eq!(zfs_nicenum(24576), "24K");
+        assert_eq!(zfs_nicenum(212032), "207K");
+        assert_eq!(zfs_nicenum(1024 * 1024), "1M");
+        assert_eq!(zfs_nicenum(1024u64.pow(3)), "1G");
+    }
+
+    #[test]
+    fn fractional() {
+        // 1.75 × 1024³, exact in binary.
+        assert_eq!(zfs_nicenum(1879048192), "1.75G");
+        // 9.999K → 10.0K (2 decimals don't fit, 1 decimal does).
+        assert_eq!(zfs_nicenum(10239), "10.0K");
+    }
+
+    #[test]
+    fn live_pool_values() {
+        // These are the exact values a fresh `tank` pool reports; the K0
+        // parity gate depends on them matching `zfs list` / `zpool status`.
+        assert_eq!(zfs_nicenum(212032), "207K"); // used
+        assert_eq!(zfs_nicenum(1879048192), "1.75G"); // available
+        assert_eq!(zfs_nicenum(24576), "24K"); // referenced
+    }
+}

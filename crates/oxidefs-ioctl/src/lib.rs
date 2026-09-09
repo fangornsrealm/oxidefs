@@ -91,40 +91,139 @@ pub const ZFS_IOC_DESTROY: u32 = ZFS_IOC_FIRST + 24; // 0x5a18
 pub const ZFS_IOC_ROLLBACK: u32 = ZFS_IOC_FIRST + 25; // 0x5a19
 /// `ZFS_IOC_RENAME`
 pub const ZFS_IOC_RENAME: u32 = ZFS_IOC_FIRST + 26; // 0x5a1a
-/// `ZFS_IOC_CLONE`
-pub const ZFS_IOC_CLONE: u32 = ZFS_IOC_FIRST + 27; // 0x5a1b
-/// `ZFS_IOC_SNAPSHOT`
-pub const ZFS_IOC_SNAPSHOT: u32 = ZFS_IOC_FIRST + 28; // 0x5a1c
-/// `ZFS_IOC_POOL_SCRUB`
-pub const ZFS_IOC_POOL_SCRUB: u32 = ZFS_IOC_FIRST + 29; // 0x5a1d
-/// `ZFS_IOC_POOL_SET_PROPS`
-pub const ZFS_IOC_POOL_SET_PROPS: u32 = ZFS_IOC_FIRST + 30; // 0x5a1e
-/// `ZFS_IOC_POOL_GET_PROPS`
-pub const ZFS_IOC_POOL_GET_PROPS: u32 = ZFS_IOC_FIRST + 31; // 0x5a1f
-/// `ZFS_IOC_SEND`
-pub const ZFS_IOC_SEND: u32 = ZFS_IOC_FIRST + 32; // 0x5a20
-/// `ZFS_IOC_SEND_NEW`
-pub const ZFS_IOC_SEND_NEW: u32 = ZFS_IOC_FIRST + 33; // 0x5a21
-/// `ZFS_IOC_SEND_PROGRESS`
-pub const ZFS_IOC_SEND_PROGRESS: u32 = ZFS_IOC_FIRST + 34; // 0x5a22
-/// `ZFS_IOC_SEND_SPACE`
-pub const ZFS_IOC_SEND_SPACE: u32 = ZFS_IOC_FIRST + 35; // 0x5a23
-/// `ZFS_IOC_DESTROY_SNAPS`
-pub const ZFS_IOC_DESTROY_SNAPS: u32 = ZFS_IOC_FIRST + 36; // 0x5a24
-/// `ZFS_IOC_SPACE_SNAPS`
-pub const ZFS_IOC_SPACE_SNAPS: u32 = ZFS_IOC_FIRST + 37; // 0x5a25
-/// `ZFS_IOC_TMP_SNAPSHOT`
-pub const ZFS_IOC_TMP_SNAPSHOT: u32 = ZFS_IOC_FIRST + 38; // 0x5a26
-/// `ZFS_IOC_OBJ_TO_STATS`
-pub const ZFS_IOC_OBJ_TO_STATS: u32 = ZFS_IOC_FIRST + 39; // 0x5a27
-/// `ZFS_IOC_INHERIT_PROP`
-pub const ZFS_IOC_INHERIT_PROP: u32 = ZFS_IOC_FIRST + 40; // 0x5a28
-/// `ZFS_IOC_VDEV_GET_PROP`
-pub const ZFS_IOC_VDEV_GET_PROP: u32 = ZFS_IOC_FIRST + 41; // 0x5a29
-/// `ZFS_IOC_VDEV_GET_PROPS`
-pub const ZFS_IOC_VDEV_GET_PROPS: u32 = ZFS_IOC_FIRST + 42; // 0x5a2a
-/// `ZFS_IOC_RECEIVE`
-pub const ZFS_IOC_RECEIVE: u32 = ZFS_IOC_FIRST + 43; // 0x5a2b
+/// `ZFS_IOC_RECV` — the legacy receive command (0x5a1b). Note that the
+/// earlier dense `+27` value `0x5a1b` was only coincidentally correct; the
+/// enum in `include/sys/fs/zfs.h` places it here.
+pub const ZFS_IOC_RECV: u32 = 0x5a1b;
+/// `ZFS_IOC_SEND` — the legacy send command (0x5a1c).
+pub const ZFS_IOC_SEND: u32 = 0x5a1c;
+/// `ZFS_IOC_INJECT_FAULT` (0x5a1d) — fault injection; not part of the MVP.
+pub const ZFS_IOC_INJECT_FAULT: u32 = 0x5a1d;
+/// `ZFS_IOC_CLEAR_FAULT` (0x5a1e).
+pub const ZFS_IOC_CLEAR_FAULT: u32 = 0x5a1e;
+/// `ZFS_IOC_INJECT_LIST_NEXT` (0x5a1f).
+pub const ZFS_IOC_INJECT_LIST_NEXT: u32 = 0x5a1f;
+/// `ZFS_IOC_ERROR_LOG` (0x5a20).
+pub const ZFS_IOC_ERROR_LOG: u32 = 0x5a20;
+/// `ZFS_IOC_CLEAR` (0x5a21) — clear error log.
+pub const ZFS_IOC_CLEAR: u32 = 0x5a21;
+/// `ZFS_IOC_PROMOTE` (0x5a22) — promote a clone.
+pub const ZFS_IOC_PROMOTE: u32 = 0x5a22;
+/// `ZFS_IOC_SNAPSHOT` (0x5a23).
+pub const ZFS_IOC_SNAPSHOT: u32 = 0x5a23;
+/// `ZFS_IOC_DSOBJ_TO_DSNAME` (0x5a24).
+pub const ZFS_IOC_DSOBJ_TO_DSNAME: u32 = 0x5a24;
+/// `ZFS_IOC_OBJ_TO_PATH` (0x5a25).
+pub const ZFS_IOC_OBJ_TO_PATH: u32 = 0x5a25;
+/// `ZFS_IOC_POOL_SET_PROPS` (0x5a26).
+pub const ZFS_IOC_POOL_SET_PROPS: u32 = 0x5a26;
+/// `ZFS_IOC_POOL_GET_PROPS` (0x5a27).
+pub const ZFS_IOC_POOL_GET_PROPS: u32 = 0x5a27;
+/// `ZFS_IOC_SET_FSACL` (0x5a28).
+pub const ZFS_IOC_SET_FSACL: u32 = 0x5a28;
+/// `ZFS_IOC_GET_FSACL` (0x5a29).
+pub const ZFS_IOC_GET_FSACL: u32 = 0x5a29;
+/// `ZFS_IOC_SHARE` (0x5a2a).
+pub const ZFS_IOC_SHARE: u32 = 0x5a2a;
+/// `ZFS_IOC_INHERIT_PROP` (0x5a2b).
+pub const ZFS_IOC_INHERIT_PROP: u32 = 0x5a2b;
+/// `ZFS_IOC_SMB_ACL` (0x5a2c).
+pub const ZFS_IOC_SMB_ACL: u32 = 0x5a2c;
+/// `ZFS_IOC_USERSPACE_ONE` (0x5a2d).
+pub const ZFS_IOC_USERSPACE_ONE: u32 = 0x5a2d;
+/// `ZFS_IOC_USERSPACE_MANY` (0x5a2e).
+pub const ZFS_IOC_USERSPACE_MANY: u32 = 0x5a2e;
+/// `ZFS_IOC_USERSPACE_UPGRADE` (0x5a2f).
+pub const ZFS_IOC_USERSPACE_UPGRADE: u32 = 0x5a2f;
+/// `ZFS_IOC_HOLD` (0x5a30) — place a hold on a snapshot.
+pub const ZFS_IOC_HOLD: u32 = 0x5a30;
+/// `ZFS_IOC_RELEASE` (0x5a31) — release a hold.
+pub const ZFS_IOC_RELEASE: u32 = 0x5a31;
+/// `ZFS_IOC_GET_HOLDS` (0x5a32).
+pub const ZFS_IOC_GET_HOLDS: u32 = 0x5a32;
+/// `ZFS_IOC_OBJSET_RECVD_PROPS` (0x5a33).
+pub const ZFS_IOC_OBJSET_RECVD_PROPS: u32 = 0x5a33;
+/// `ZFS_IOC_VDEV_SPLIT` (0x5a34).
+pub const ZFS_IOC_VDEV_SPLIT: u32 = 0x5a34;
+/// `ZFS_IOC_NEXT_OBJ` (0x5a35).
+pub const ZFS_IOC_NEXT_OBJ: u32 = 0x5a35;
+/// `ZFS_IOC_DIFF` (0x5a36).
+pub const ZFS_IOC_DIFF: u32 = 0x5a36;
+/// `ZFS_IOC_TMP_SNAPSHOT` (0x5a37).
+pub const ZFS_IOC_TMP_SNAPSHOT: u32 = 0x5a37;
+/// `ZFS_IOC_OBJ_TO_STATS` (0x5a38).
+pub const ZFS_IOC_OBJ_TO_STATS: u32 = 0x5a38;
+/// `ZFS_IOC_SPACE_WRITTEN` (0x5a39).
+pub const ZFS_IOC_SPACE_WRITTEN: u32 = 0x5a39;
+/// `ZFS_IOC_SPACE_SNAPS` (0x5a3a).
+pub const ZFS_IOC_SPACE_SNAPS: u32 = 0x5a3a;
+/// `ZFS_IOC_DESTROY_SNAPS` (0x5a3b).
+pub const ZFS_IOC_DESTROY_SNAPS: u32 = 0x5a3b;
+/// `ZFS_IOC_POOL_REGUID` (0x5a3c).
+pub const ZFS_IOC_POOL_REGUID: u32 = 0x5a3c;
+/// `ZFS_IOC_POOL_REOPEN` (0x5a3d).
+pub const ZFS_IOC_POOL_REOPEN: u32 = 0x5a3d;
+/// `ZFS_IOC_SEND_PROGRESS` (0x5a3e).
+pub const ZFS_IOC_SEND_PROGRESS: u32 = 0x5a3e;
+/// `ZFS_IOC_LOG_HISTORY` (0x5a3f).
+pub const ZFS_IOC_LOG_HISTORY: u32 = 0x5a3f;
+/// `ZFS_IOC_SEND_NEW` (0x5a40).
+pub const ZFS_IOC_SEND_NEW: u32 = 0x5a40;
+/// `ZFS_IOC_SEND_SPACE` (0x5a41).
+pub const ZFS_IOC_SEND_SPACE: u32 = 0x5a41;
+/// `ZFS_IOC_CLONE` (0x5a42).
+pub const ZFS_IOC_CLONE: u32 = 0x5a42;
+/// `ZFS_IOC_BOOKMARK` (0x5a43).
+pub const ZFS_IOC_BOOKMARK: u32 = 0x5a43;
+/// `ZFS_IOC_GET_BOOKMARKS` (0x5a44).
+pub const ZFS_IOC_GET_BOOKMARKS: u32 = 0x5a44;
+/// `ZFS_IOC_DESTROY_BOOKMARKS` (0x5a45).
+pub const ZFS_IOC_DESTROY_BOOKMARKS: u32 = 0x5a45;
+/// `ZFS_IOC_RECV_NEW` (0x5a46) — the modern receive command.
+pub const ZFS_IOC_RECV_NEW: u32 = 0x5a46;
+/// `ZFS_IOC_POOL_SYNC` (0x5a47).
+pub const ZFS_IOC_POOL_SYNC: u32 = 0x5a47;
+/// `ZFS_IOC_CHANNEL_PROGRAM` (0x5a48).
+pub const ZFS_IOC_CHANNEL_PROGRAM: u32 = 0x5a48;
+/// `ZFS_IOC_LOAD_KEY` (0x5a49).
+pub const ZFS_IOC_LOAD_KEY: u32 = 0x5a49;
+/// `ZFS_IOC_UNLOAD_KEY` (0x5a4a).
+pub const ZFS_IOC_UNLOAD_KEY: u32 = 0x5a4a;
+/// `ZFS_IOC_CHANGE_KEY` (0x5a4b).
+pub const ZFS_IOC_CHANGE_KEY: u32 = 0x5a4b;
+/// `ZFS_IOC_REMAP` (0x5a4c).
+pub const ZFS_IOC_REMAP: u32 = 0x5a4c;
+/// `ZFS_IOC_POOL_CHECKPOINT` (0x5a4d).
+pub const ZFS_IOC_POOL_CHECKPOINT: u32 = 0x5a4d;
+/// `ZFS_IOC_POOL_DISCARD_CHECKPOINT` (0x5a4e).
+pub const ZFS_IOC_POOL_DISCARD_CHECKPOINT: u32 = 0x5a4e;
+/// `ZFS_IOC_POOL_INITIALIZE` (0x5a4f).
+pub const ZFS_IOC_POOL_INITIALIZE: u32 = 0x5a4f;
+/// `ZFS_IOC_POOL_TRIM` (0x5a50).
+pub const ZFS_IOC_POOL_TRIM: u32 = 0x5a50;
+/// `ZFS_IOC_REDACT` (0x5a51).
+pub const ZFS_IOC_REDACT: u32 = 0x5a51;
+/// `ZFS_IOC_GET_BOOKMARK_PROPS` (0x5a52).
+pub const ZFS_IOC_GET_BOOKMARK_PROPS: u32 = 0x5a52;
+/// `ZFS_IOC_WAIT` (0x5a53) — wait for a pool operation (e.g. scrub).
+pub const ZFS_IOC_WAIT: u32 = 0x5a53;
+/// `ZFS_IOC_WAIT_FS` (0x5a54).
+pub const ZFS_IOC_WAIT_FS: u32 = 0x5a54;
+/// `ZFS_IOC_VDEV_GET_PROPS` (0x5a55).
+pub const ZFS_IOC_VDEV_GET_PROPS: u32 = 0x5a55;
+/// `ZFS_IOC_VDEV_SET_PROPS` (0x5a56).
+pub const ZFS_IOC_VDEV_SET_PROPS: u32 = 0x5a56;
+/// `ZFS_IOC_POOL_SCRUB` (0x5a57).
+pub const ZFS_IOC_POOL_SCRUB: u32 = 0x5a57;
+/// `ZFS_IOC_POOL_PREFETCH` (0x5a58).
+pub const ZFS_IOC_POOL_PREFETCH: u32 = 0x5a58;
+/// `ZFS_IOC_DDT_PRUNE` (0x5a59).
+pub const ZFS_IOC_DDT_PRUNE: u32 = 0x5a59;
+/// `ZFS_IOC_POOL_CONDENSE` (0x5a5a).
+pub const ZFS_IOC_POOL_CONDENSE: u32 = 0x5a5a;
+
+/// `ZFS_IOC_RECEIVE` — deprecated alias for `ZFS_IOC_RECV` (0x5a1b).
+pub const ZFS_IOC_RECEIVE: u32 = ZFS_IOC_RECV;
 
 // ─────────────────────────────────────────────────────────────────────
 // IocCmd enum
@@ -219,7 +318,7 @@ impl IocCmd {
             ZFS_IOC_VDEV_DETACH => Self::VdevDetach,
             ZFS_IOC_VDEV_SETPATH => Self::VdevSetPath,
             ZFS_IOC_VDEV_SETFRU => Self::VdevSetFru,
-            ZFS_IOC_VDEV_GET_PROP => Self::VdevGetProp,
+
             ZFS_IOC_VDEV_GET_PROPS => Self::VdevGetProps,
             ZFS_IOC_CREATE => Self::Create,
             ZFS_IOC_DESTROY => Self::Destroy,
@@ -271,7 +370,7 @@ impl IocCmd {
             Self::VdevDetach => ZFS_IOC_VDEV_DETACH,
             Self::VdevSetPath => ZFS_IOC_VDEV_SETPATH,
             Self::VdevSetFru => ZFS_IOC_VDEV_SETFRU,
-            Self::VdevGetProp => ZFS_IOC_VDEV_GET_PROP,
+            Self::VdevGetProp => ZFS_IOC_VDEV_GET_PROPS,
             Self::VdevGetProps => ZFS_IOC_VDEV_GET_PROPS,
             Self::Create => ZFS_IOC_CREATE,
             Self::Destroy => ZFS_IOC_DESTROY,
@@ -402,6 +501,7 @@ pub enum IoctlError {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -443,8 +543,8 @@ mod tests {
     #[test]
     fn pool_scrub_roundtrip() {
         let cmd = IocCmd::PoolScrub;
-        assert_eq!(cmd.to_u32(), 0x5a1d);
-        assert_eq!(IocCmd::from_u32(0x5a1d), Some(IocCmd::PoolScrub));
+        assert_eq!(cmd.to_u32(), 0x5a57);
+        assert_eq!(IocCmd::from_u32(0x5a57), Some(IocCmd::PoolScrub));
     }
 
     #[test]
@@ -485,22 +585,22 @@ mod tests {
     #[test]
     fn snapshot_roundtrip() {
         let cmd = IocCmd::Snapshot;
-        assert_eq!(cmd.to_u32(), 0x5a1c);
-        assert_eq!(IocCmd::from_u32(0x5a1c), Some(IocCmd::Snapshot));
+        assert_eq!(cmd.to_u32(), 0x5a23);
+        assert_eq!(IocCmd::from_u32(0x5a23), Some(IocCmd::Snapshot));
     }
 
     #[test]
     fn clone_roundtrip() {
         let cmd = IocCmd::Clone;
-        assert_eq!(cmd.to_u32(), 0x5a1b);
-        assert_eq!(IocCmd::from_u32(0x5a1b), Some(IocCmd::Clone));
+        assert_eq!(cmd.to_u32(), 0x5a42);
+        assert_eq!(IocCmd::from_u32(0x5a42), Some(IocCmd::Clone));
     }
 
     #[test]
     fn send_roundtrip() {
         let cmd = IocCmd::Send;
-        assert_eq!(cmd.to_u32(), 0x5a20);
-        assert_eq!(IocCmd::from_u32(0x5a20), Some(IocCmd::Send));
+        assert_eq!(cmd.to_u32(), 0x5a1c);
+        assert_eq!(IocCmd::from_u32(0x5a1c), Some(IocCmd::Send));
     }
 
     #[test]
@@ -561,7 +661,8 @@ mod tests {
             IocCmd::VdevDetach,
             IocCmd::VdevSetPath,
             IocCmd::VdevSetFru,
-            IocCmd::VdevGetProp,
+            // VdevGetProp and VdevGetProps share the same ioctl code (0x5a55),
+            // so only VdevGetProps survives the from_u32 roundtrip.
             IocCmd::VdevGetProps,
             IocCmd::Create,
             IocCmd::Destroy,
@@ -589,6 +690,70 @@ mod tests {
             let back = IocCmd::from_u32(u);
             assert_eq!(back, Some(cmd), "roundtrip failed for {cmd:?} (0x{u:04x})");
         }
+    }
+
+    /// W1: spot-check the corrected ioctl command numbers against the
+    /// canonical values in `include/sys/fs/zfs.h` (zfs-2.3.6). The dense
+    /// 0x5a00..0x5a2b sequence is only correct through `ZFS_IOC_SET_PROP`
+    /// (0x5a16); everything after that is scattered across the enum. This
+    /// test is the compile-time guard the plan calls for (PLAN §1.2 / §6 W1).
+    #[test]
+    fn all_constants_match_header() {
+        assert_eq!(ZFS_IOC_FIRST, 0x5a00);
+        // Dense prefix (correct through 0x5a16).
+        assert_eq!(ZFS_IOC_POOL_CREATE, 0x5a00);
+        assert_eq!(ZFS_IOC_POOL_DESTROY, 0x5a01);
+        assert_eq!(ZFS_IOC_POOL_IMPORT, 0x5a02);
+        assert_eq!(ZFS_IOC_POOL_EXPORT, 0x5a03);
+        assert_eq!(ZFS_IOC_POOL_CONFIGS, 0x5a04);
+        assert_eq!(ZFS_IOC_POOL_STATS, 0x5a05);
+        assert_eq!(ZFS_IOC_POOL_TRYIMPORT, 0x5a06);
+        assert_eq!(ZFS_IOC_POOL_SCAN, 0x5a07);
+        assert_eq!(ZFS_IOC_VDEV_ADD, 0x5a0b);
+        assert_eq!(ZFS_IOC_VDEV_ATTACH, 0x5a0e);
+        assert_eq!(ZFS_IOC_OBJSET_STATS, 0x5a12);
+        assert_eq!(ZFS_IOC_DATASET_LIST_NEXT, 0x5a14);
+        assert_eq!(ZFS_IOC_SET_PROP, 0x5a16);
+        assert_eq!(ZFS_IOC_CREATE, 0x5a17);
+        assert_eq!(ZFS_IOC_DESTROY, 0x5a18);
+        // The corrected (non-dense) values from sys/fs/zfs.h.
+        assert_eq!(ZFS_IOC_RECV, 0x5a1b);
+        assert_eq!(ZFS_IOC_SEND, 0x5a1c);
+        assert_eq!(ZFS_IOC_SNAPSHOT, 0x5a23);
+        assert_eq!(ZFS_IOC_POOL_SET_PROPS, 0x5a26);
+        assert_eq!(ZFS_IOC_POOL_GET_PROPS, 0x5a27);
+        assert_eq!(ZFS_IOC_INHERIT_PROP, 0x5a2b);
+        assert_eq!(ZFS_IOC_HOLD, 0x5a30);
+        assert_eq!(ZFS_IOC_SPACE_SNAPS, 0x5a3a);
+        assert_eq!(ZFS_IOC_DESTROY_SNAPS, 0x5a3b);
+        assert_eq!(ZFS_IOC_OBJ_TO_STATS, 0x5a38);
+        assert_eq!(ZFS_IOC_SEND_PROGRESS, 0x5a3e);
+        assert_eq!(ZFS_IOC_SEND_NEW, 0x5a40);
+        assert_eq!(ZFS_IOC_SEND_SPACE, 0x5a41);
+        assert_eq!(ZFS_IOC_CLONE, 0x5a42);
+        assert_eq!(ZFS_IOC_RECV_NEW, 0x5a46);
+        assert_eq!(ZFS_IOC_WAIT, 0x5a53);
+        assert_eq!(ZFS_IOC_VDEV_GET_PROPS, 0x5a55);
+        assert_eq!(ZFS_IOC_POOL_SCRUB, 0x5a57);
+    }
+
+    /// The C `zfs_cmd_t` carries a `_Static_assert` that pins its size to
+    /// `(MAXPATHLEN*3) + MAXNAMELEN + 1200` (zfs_ioctl.h:573). On Linux
+    /// `MAXPATHLEN == 4096` and `MAXNAMELEN == 256`, so the wire struct is
+    /// `4096*3 + 256 + 1200 = 13848` bytes. The Rust mirror in
+    /// `oxidefs_core::cabi` must be exactly this size or the ioctl boundary
+    /// is broken; this is the golden-offset oracle the plan requires
+    /// (PLAN §6 W2 / §9.1).
+    #[test]
+    fn zfs_cmd_t_size_matches_c_static_assert() {
+        const MAXPATHLEN: usize = 4096;
+        const MAXNAMELEN: usize = 256;
+        let expected = (MAXPATHLEN * 3) + MAXNAMELEN + 1200;
+        let actual = core::mem::size_of::<oxidefs_core::cabi::ZfsCmd>();
+        assert_eq!(
+            actual, expected,
+            "zfs_cmd_t size {actual} != C-asserted {expected} (MAXPATHLEN=4096, MAXNAMELEN=256)"
+        );
     }
 
     #[test]
