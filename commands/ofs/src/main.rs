@@ -20,12 +20,10 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use oxidefs_core::dataset::{
-    CloneInfo, Dataset, DatasetProperty, DatasetState, DatasetStats, DatasetType, ReceiveParams,
-    SendParams, SnapshotInfo,
-};
+use oxidefs_core::dataset::{CloneInfo, DatasetType, ReceiveParams, SendParams, SnapshotInfo};
+use oxidefs_core::format::zfs_nicenum;
 use oxidefs_core::pool::PoolConfig;
-use oxidefs_core::{DatasetId, PoolId};
+use oxidefs_core::DatasetId;
 use oxidefs_ioctl::{
     IocCmd, ZFS_IOC_CLONE, ZFS_IOC_CREATE, ZFS_IOC_DESTROY, ZFS_IOC_SEND, ZFS_IOC_SNAPSHOT,
 };
@@ -88,6 +86,10 @@ enum Command {
 
     /// List datasets (or, with `--snaps`, include snapshots).
     List {
+        /// Dataset(s) to list (default: all).
+        #[arg(value_name = "DATASET")]
+        dataset: Vec<String>,
+
         /// Only datasets under this pool (default: all).
         #[arg(long)]
         pool: Option<String>,
@@ -95,6 +97,10 @@ enum Command {
         /// Include snapshots in the listing.
         #[arg(long)]
         snaps: bool,
+
+        /// Comma-separated property list to display (e.g. `name,used,avail`).
+        #[arg(short = 'o', long = "output", value_name = "PROPLIST")]
+        output: Option<String>,
     },
 
     /// Destroy a dataset (and its children / snapshots).
@@ -218,9 +224,19 @@ fn run(cli: &Cli) -> Result<()> {
             json: cli.json,
             mount: cli.mount.as_deref(),
         }),
-        Command::List { pool, snaps } => {
-            cmd_list(pool.as_deref(), *snaps, cli.json, cli.mount.as_deref())
-        }
+        Command::List {
+            dataset,
+            pool,
+            snaps,
+            output,
+        } => cmd_list(
+            &dataset,
+            pool.as_deref(),
+            *snaps,
+            output.as_deref(),
+            cli.json,
+            cli.mount.as_deref(),
+        ),
         Command::Destroy {
             name,
             recursive,
@@ -355,66 +371,6 @@ fn parse_properties(pairs: &[String]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// Sample dataset set used by `ofs list` in Phase 2.  In Phase 3 this is
-/// replaced by the real enumeration returned by the backend
-/// (`ZFS_IOC_DATASET_LIST_NEXT`).
-fn sample_datasets() -> Vec<Dataset> {
-    let p = PoolId::from_u64(1);
-
-    let mut d1 = Dataset::new(DatasetId::from_u64(1), "tank", p, DatasetType::Filesystem);
-    d1.stats = DatasetStats {
-        used: 4 * GB,
-        referenced: 2 * GB,
-        available: 96 * GB,
-        ..Default::default()
-    };
-    d1.mountpoint = Some("/tank".into());
-    d1.set_property(DatasetProperty::local("compression", "lz4"));
-
-    let mut d2 = Dataset::new(
-        DatasetId::from_u64(2),
-        "tank/data",
-        p,
-        DatasetType::Filesystem,
-    );
-    d2.stats = DatasetStats {
-        used: 2 * GB,
-        referenced: 1 * GB,
-        available: 98 * GB,
-        ..Default::default()
-    };
-    d2.mountpoint = Some("/tank/data".into());
-
-    let mut d3 = Dataset::new(
-        DatasetId::from_u64(3),
-        "tank/data@snap1",
-        p,
-        DatasetType::Snapshot,
-    );
-    d3.stats = DatasetStats::default();
-    d3.state = DatasetState::Readonly;
-
-    vec![d1, d2, d3]
-}
-
-/// Format a byte count for human display.
-fn human_bytes(b: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "K", "M", "G", "T", "P"];
-    let mut v = b as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u + 1 < UNITS.len() {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{b} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
-}
-
-const GB: u64 = 1024 * 1024 * 1024;
-
 // ─────────────────────────────────────────────────────────────────────
 // Command handlers
 // ─────────────────────────────────────────────────────────────────────
@@ -485,7 +441,7 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         let kind = if volume { "volume" } else { "filesystem" };
         println!("{name} will be created as a {kind}");
         if let Some(sz) = size_bytes {
-            println!("  size:     {}", human_bytes(sz));
+            println!("  size:     {}", zfs_nicenum(sz));
         }
         println!("  no_mount: {}", if no_mount { "yes" } else { "no" });
         println!("  force:    {}", if force { "yes" } else { "no" });
@@ -497,7 +453,16 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_list(pool: Option<&str>, snaps: bool, json: bool, mount: Option<&str>) -> Result<()> {
+/// `zfs list` parity handler: enumerates datasets from the kernel and
+/// renders a table byte-identical to `zfs list` (default or `-o` columns).
+fn cmd_list(
+    dataset: &[String],
+    pool: Option<&str>,
+    snaps: bool,
+    output: Option<&str>,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
     if let Some(_mp) = mount {
         // Mount mode: enumerate datasets from every registered pool via
         // the FUSE backend.  We dispatch `DatasetListNext` for each pool
@@ -560,61 +525,149 @@ fn cmd_list(pool: Option<&str>, snaps: bool, json: bool, mount: Option<&str>) ->
                     name,
                     typ,
                     state,
-                    human_bytes(used),
-                    human_bytes(ref_),
-                    human_bytes(avail),
+                    zfs_nicenum(used),
+                    zfs_nicenum(ref_),
+                    zfs_nicenum(avail),
                 );
             }
         }
         return Ok(());
     }
 
-    let all = sample_datasets();
-    let selected: Vec<&Dataset> = all
-        .iter()
-        .filter(|d| match pool {
-            Some(p) => d.name.starts_with(p),
-            None => true,
-        })
-        .filter(|d| snaps || d.dataset_type != DatasetType::Snapshot)
-        .collect();
+    // `-o` is validated before any output is produced (like the C
+    // `zfs_parser_get_output`), so it fails with exit code 2 even when
+    // `--json` is also requested.
+    let columns = match output {
+        Some(spec) => match oxidefs_user::dataset::parse_list_columns(spec) {
+            Ok(cols) => cols,
+            Err(bad_prop) => {
+                eprintln!("bad property list: invalid property '{bad_prop}'");
+                std::process::exit(2);
+            }
+        },
+        None => oxidefs_user::dataset::default_list_columns(),
+    };
+
+    // Positional dataset names take precedence over `--pool` (a shorthand
+    // this CLI adds). Like C `zfs list`, each name lists exactly that
+    // dataset (no recursion without `-r`, which this parity scope does not
+    // cover) — pool names included.
+    let names: Vec<String> = if dataset.is_empty() {
+        match pool {
+            Some(p) => vec![p.to_string()],
+            None => Vec::new(),
+        }
+    } else {
+        dataset.iter().cloned().collect()
+    };
+
+    let mut datasets: Vec<oxidefs_user::DatasetInfo> = Vec::new();
+    let mut had_error = false;
+    if names.is_empty() {
+        match oxidefs_user::dataset_list(None) {
+            Ok(ds) => datasets.extend(ds),
+            Err(_) => {}
+        }
+        if datasets.is_empty() {
+            // C `zfs list` with no datasets: no table, message to stderr, rc 0.
+            eprintln!("no datasets available");
+            return Ok(());
+        }
+    } else {
+        for name in &names {
+            match oxidefs_user::dataset_info(name) {
+                Ok(ds) => datasets.push(ds),
+                Err(_) => {
+                    eprintln!("cannot open '{name}': dataset does not exist");
+                    had_error = true;
+                }
+            }
+        }
+    }
+
+    // Per-pool `altroot` cache: the kernel does not return a `mountpoint`
+    // property in the dataset nvlist, so mountpoints are derived from the
+    // pool's `altroot` property.
+    let mut altroot_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut entries: Vec<(oxidefs_user::DatasetInfo, Option<String>)> = Vec::new();
+    for ds in datasets {
+        if !snaps && ds.is_snapshot() {
+            continue;
+        }
+        let pool_name = ds.name.split('/').next().unwrap_or("").to_string();
+        let altroot = altroot_of(&pool_name, &mut altroot_cache);
+        entries.push((ds, altroot));
+    }
+
+    if entries.is_empty() {
+        if had_error {
+            // C `zfs list <names>` with every name failing: nothing on
+            // stdout (the header is printed lazily with the first row).
+            std::process::exit(1);
+        }
+        eprintln!("no datasets available");
+        return Ok(());
+    }
 
     if json {
-        let list: Vec<serde_json::Value> = selected
+        let list: Vec<serde_json::Value> = entries
             .iter()
-            .map(|d| {
+            .map(|(ds, altroot)| {
                 serde_json::json!({
-                    "name": d.name,
-                    "type": d.dataset_type,
-                    "state": d.state,
-                    "used": d.stats.used,
-                    "referenced": d.stats.referenced,
-                    "available": d.stats.available,
-                    "origin": d.origin_snapshot,
-                    "mountpoint": d.mountpoint,
+                    "name": ds.name,
+                    "type": ds.type_str(),
+                    "used": ds.used(),
+                    "available": ds.available(),
+                    "referenced": ds.referenced(),
+                    "mountpoint": ds.mountpoint(altroot.as_deref()),
+                    "origin": ds.origin(),
                 })
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&list)?);
+        if had_error {
+            std::process::exit(1);
+        }
         return Ok(());
     }
 
-    println!(
-        "{:<24} {:<11} {:<9} {:>12} {:>12} {:>12}",
-        "NAME", "TYPE", "STATE", "USED", "REF", "AVAIL"
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|(ds, altroot)| {
+            oxidefs_user::dataset::dataset_list_row(ds, &columns, altroot.as_deref())
+        })
+        .collect();
+    print!(
+        "{}",
+        oxidefs_user::dataset::render_dataset_list(&rows, &columns)
     );
-    for d in &selected {
-        println!(
-            "{:<24} {:<11} {:<9} {:>12} {:>12} {:>12}",
-            d.name,
-            d.dataset_type,
-            d.state,
-            human_bytes(d.stats.used),
-            human_bytes(d.stats.referenced),
-            human_bytes(d.stats.available),
-        );
+    if had_error {
+        std::process::exit(1);
     }
     Ok(())
+}
+
+/// Reads the pool `altroot` property (nested `{value, source}` nvlist),
+/// caching the result per pool name.
+fn altroot_of(
+    pool_name: &str,
+    cache: &mut std::collections::HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(v) = cache.get(pool_name) {
+        return v.clone();
+    }
+    let value = oxidefs_user::pool_get_props(pool_name)
+        .ok()
+        .and_then(|props| {
+            props
+                .get_nvlist("altroot")
+                .and_then(|n| n.get_string("value"))
+                .or_else(|| props.get_string("altroot"))
+                .map(|s| s.to_string())
+        });
+    cache.insert(pool_name.to_string(), value.clone());
+    value
 }
 
 fn cmd_destroy(
@@ -913,20 +966,5 @@ mod tests {
 
         let inc = SendParams::incremental("tank/data", "tank/data@snap1");
         assert_eq!(inc.from_snapshot.as_deref(), Some("tank/data@snap1"));
-    }
-
-    #[test]
-    fn sample_datasets_shape() {
-        let ds = sample_datasets();
-        assert_eq!(ds.len(), 3);
-        assert!(ds.iter().any(|d| d.dataset_type == DatasetType::Snapshot));
-        assert!(ds.iter().all(|d| d.is_accessible()));
-    }
-
-    #[test]
-    fn human_bytes_values() {
-        assert_eq!(human_bytes(0), "0 B");
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(2 * GB), "2.0 G");
     }
 }

@@ -57,6 +57,15 @@ pub use ioctl::pool_get_props;
 /// Enumerate all datasets via `ZFS_IOC_DATASET_LIST_NEXT`.
 pub use ioctl::dataset_list;
 
+/// Enumerate a pool and all its descendants via `ZFS_IOC_DATASET_LIST_NEXT`.
+pub use ioctl::dataset_list_from;
+
+/// Retrieve a single dataset's information via `ZFS_IOC_OBJSET_STATS`.
+pub use ioctl::dataset_info;
+
+/// Enumerate all active pool names via `ZFS_IOC_POOL_CONFIGS`.
+pub use ioctl::pool_names;
+
 // Re-export the nvlist type so callers don't need a separate dependency.
 pub use oxidefs_nvpair::Nvlist;
 

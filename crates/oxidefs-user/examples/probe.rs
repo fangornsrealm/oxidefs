@@ -3,7 +3,7 @@
 //! Usage: `cargo run -p oxidefs-user --example probe [pool]`
 
 use oxidefs_nvpair::NvpairValue;
-use oxidefs_user::ioctl::{dataset_list, pool_get_props, pool_stats};
+use oxidefs_user::ioctl::{dataset_info, dataset_list, pool_get_props, pool_names, pool_stats};
 
 fn dump_nvl(nvl: &oxidefs_user::Nvlist, indent: usize) {
     let pad = "  ".repeat(indent);
@@ -71,17 +71,48 @@ fn main() {
         Err(e) => eprintln!("pool_get_props FAILED: {e}"),
     }
 
+    println!("\n=== POOL_NAMES (all) ===");
+    match pool_names() {
+        Ok(names) => {
+            for n in &names {
+                println!("pool: {n}");
+            }
+        }
+        Err(e) => eprintln!("pool_names FAILED: {e}"),
+    }
+
+    println!("\n=== DATASET_INFO ({pool}) ===");
+    match dataset_info(&pool) {
+        Ok(ds) => {
+            println!(
+                "ds: {} (type={}, used={}, avail={}, ref={}, mount={:?})",
+                ds.name,
+                ds.type_str(),
+                ds.used(),
+                ds.available(),
+                ds.referenced(),
+                ds.mountpoint(None)
+            );
+            if let Some(ref props) = ds.props {
+                println!("  -- props nvlist --");
+                dump_nvl(props, 1);
+            }
+        }
+        Err(e) => eprintln!("dataset_info FAILED: {e}"),
+    }
+
     println!("\n=== DATASET_LIST (all) ===");
     match dataset_list(None) {
         Ok(ds_list) => {
             for ds in &ds_list {
                 println!(
-                    "ds: {} (type={}, used={}, avail={}, ref={:?})",
+                    "ds: {} (type={}, used={}, avail={}, ref={}, mount={:?})",
                     ds.name,
                     ds.type_str(),
                     ds.used(),
                     ds.available(),
-                    ds.mountpoint()
+                    ds.referenced(),
+                    ds.mountpoint(None)
                 );
             }
         }

@@ -24,6 +24,8 @@ use oxidefs_ioctl::{
     IocCmd, ZFS_IOC_POOL_CREATE, ZFS_IOC_POOL_DESTROY, ZFS_IOC_POOL_EXPORT, ZFS_IOC_POOL_IMPORT,
     ZFS_IOC_POOL_SCRUB, ZFS_IOC_POOL_STATS,
 };
+use oxidefs_user::pool::render_pool_status;
+use oxidefs_user::{pool_names, PoolStatus};
 use serde::{Deserialize, Serialize};
 
 // ─────────────────────────────────────────────────────────────────────
@@ -139,8 +141,8 @@ enum Command {
 
     /// Show pool status.
     Status {
-        /// Pool name.
-        name: String,
+        /// Pool name (default: all active pools).
+        name: Option<String>,
 
         /// Verbose output.
         #[arg(short, long)]
@@ -271,7 +273,7 @@ fn run(cli: &Cli) -> Result<()> {
             cmd_export(names, *list, *force, cli.json, cli.mount.as_deref())
         }
         Command::Status { name, verbose } => {
-            cmd_status(name, *verbose, cli.json, cli.mount.as_deref())
+            cmd_status(name.as_deref(), *verbose, cli.json, cli.mount.as_deref())
         }
         Command::Scrub {
             name,
@@ -537,58 +539,63 @@ fn cmd_export(
     Ok(())
 }
 
-fn cmd_status(name: &str, verbose: bool, json: bool, mount: Option<&str>) -> Result<()> {
-    PoolConfig::validate_name(name)
-        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+/// `zpool status` parity handler: byte-identical output to `zpool status`
+/// for the named pool (or all active pools when no name is given).
+fn cmd_status(name: Option<&str>, verbose: bool, json: bool, mount: Option<&str>) -> Result<()> {
+    // `-v` only changes the `errors:` section when data errors exist.
+    let _ = verbose;
 
-    // MVP: synthesise plausible stats to exercise the wire format.
-    // Phase 3 replaces this with a real ZFS_IOC_POOL_STATS round-trip.
-    let mut stats = PoolStats::default();
-    stats.capacity = 200 * 1024 * 1024 * 1024;
-    stats.allocated = 32 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
-    stats.free = 167 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
-    stats.txg = Txg::from_u64(1);
+    if mount.is_some() || json {
+        // FUSE / JSON-descriptor path (Phase-2 wire exercise).
+        let pool = name.unwrap_or("unknown");
+        PoolConfig::validate_name(pool)
+            .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
 
-    let desc = CommandDescriptor {
-        command: IocCmd::PoolStats.to_string(),
-        cmd_num: ZFS_IOC_POOL_STATS,
-        payload: serde_json::json!({ "name": name, "stats": stats }),
-    };
+        // MVP: synthesise plausible stats to exercise the wire format.
+        let mut stats = PoolStats::default();
+        stats.capacity = 200 * 1024 * 1024 * 1024;
+        stats.allocated = 32 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
+        stats.free = 167 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
+        stats.txg = Txg::from_u64(1);
 
-    if let Some(_mp) = mount {
-        return dispatch_via_fuse(IocCmd::PoolStats, &desc, json);
-    }
+        let desc = CommandDescriptor {
+            command: IocCmd::PoolStats.to_string(),
+            cmd_num: ZFS_IOC_POOL_STATS,
+            payload: serde_json::json!({ "name": pool, "stats": stats }),
+        };
 
-    if json {
+        if let Some(_mp) = mount {
+            return dispatch_via_fuse(IocCmd::PoolStats, &desc, json);
+        }
         println!("{}", serde_json::to_string_pretty(&desc)?);
         return Ok(());
     }
 
-    println!("{name}: ONLINE");
-    println!("  state:      ONLINE");
-    println!("  hostid:     0");
-    println!("  maxtxg:     1");
-    println!(
-        "  capacity:   total={} used={} available={}",
-        human_bytes(stats.capacity),
-        human_bytes(stats.allocated),
-        human_bytes(stats.free)
-    );
+    // Wire-parity path: render exactly like `zpool status`.
+    let pools: Vec<String> = match name {
+        Some(n) => {
+            PoolConfig::validate_name(n)
+                .map_err(|e| anyhow::anyhow!("invalid pool name '{n}': {e}"))?;
+            vec![n.to_string()]
+        }
+        None => pool_names()?,
+    };
 
-    if verbose {
-        let pct = stats.utilization_percent();
-        println!();
-        println!("  {name}:");
-        println!("    state:     ONLINE");
-        println!("    capacity:  {}", human_bytes(stats.capacity));
-        println!(
-            "    allocated: {} ({:.1}%)",
-            human_bytes(stats.allocated),
-            pct
-        );
-        println!("    free:      {}", human_bytes(stats.free));
-        println!("    txg:       {}", stats.txg);
-        println!("    vdev[0]:   mirror  ONLINE  /dev/sda /dev/sdb /dev/sdc");
+    let mut first = true;
+    for pool in &pools {
+        // `zpool status` separates consecutive pool sections with a blank line.
+        if !first {
+            println!();
+        }
+        first = false;
+        let status = match PoolStatus::get(pool) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("cannot open '{pool}': no such pool");
+                std::process::exit(1);
+            }
+        };
+        print!("{}", render_pool_status(&status));
     }
     Ok(())
 }
@@ -641,21 +648,6 @@ fn cmd_scrub(
 // Helpers
 // ─────────────────────────────────────────────────────────────────────
 
-/// Format a byte count as a human-readable string (binary units).
-fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    if n < 1024 {
-        return format!("{n} B");
-    }
-    let mut value = n as f64;
-    let mut idx = 0;
-    while value >= 1024.0 && idx + 1 < UNITS.len() {
-        value /= 1024.0;
-        idx += 1;
-    }
-    format!("{value:.2} {}", UNITS[idx])
-}
-
 // ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
@@ -663,16 +655,6 @@ fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn human_bytes_values() {
-        assert_eq!(human_bytes(0), "0 B");
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(1024), "1.00 KiB");
-        assert_eq!(human_bytes(1024 * 1024), "1.00 MiB");
-        assert_eq!(human_bytes(1024 * 1024 * 1024), "1.00 GiB");
-        assert_eq!(human_bytes(1024u64.pow(4)), "1.00 TiB");
-    }
 
     #[test]
     fn vdev_single_valid() {

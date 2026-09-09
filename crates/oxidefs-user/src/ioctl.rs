@@ -8,7 +8,7 @@ use crate::dataset::DatasetInfo;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_char;
-use oxidefs_core::cabi::ZfsCmd;
+use oxidefs_core::cabi::{ZfsCmd, MAXPATHLEN};
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_DATASET_LIST_NEXT};
 use oxidefs_nvpair::Nvlist;
 
@@ -41,6 +41,17 @@ pub enum IoctlError {
 
     #[error("{0}")]
     Other(String),
+}
+
+impl IoctlError {
+    /// Returns the underlying errno, if this error wraps one (from a failed
+    /// `ioctl(2)` call). `None` for non-errno errors.
+    pub fn errno(&self) -> Option<i32> {
+        match self {
+            IoctlError::IoctlFailed { errno, .. } => Some(*errno),
+            _ => None,
+        }
+    }
 }
 
 /// Result type for ioctl operations.
@@ -197,77 +208,84 @@ pub fn pool_get_props(name: &str) -> IoctlResult<Nvlist> {
     Ok(nvlist)
 }
 
-/// Calls `ZFS_IOC_DATASET_LIST_NEXT` in a loop to enumerate all datasets.
+/// Calls `ZFS_IOC_POOL_CONFIGS` to enumerate all active pool names.
 ///
-/// If `start_name` is `Some`, enumeration begins after that name.
-/// If `None`, all datasets across all pools are listed.
-///
-/// Returns a vector of `DatasetInfo` structs.
-pub fn dataset_list(start_name: Option<&str>) -> IoctlResult<Vec<DatasetInfo>> {
-    let mut datasets = Vec::new();
-    let mut name_buf: String = start_name.unwrap_or("").to_string();
-    let first = start_name.is_none();
-
-    if !first && name_buf.is_empty() {
-        name_buf = "/".to_string();
+/// The kernel returns a single nvlist mapping `pool_name -> config_nvlist`
+/// (see `spa_all_configs()`). Iterating the top-level keys yields the pool
+/// names. The cookie is a generation guard; pass `0` on the first call.
+pub fn pool_names() -> IoctlResult<Vec<String>> {
+    let (nvlist, _cookie, _zc) = ioctl_call("", IocCmd::PoolConfigs, DEFAULT_DST_SIZE)?;
+    let nvlist = nvlist.ok_or(IoctlError::Other(
+        "pool_names: kernel did not fill dst nvlist".into(),
+    ))?;
+    let mut names = Vec::new();
+    for (name, _value) in nvlist.iter() {
+        names.push(name.to_string());
     }
-
-    loop {
-        // Build the starting name.
-        let start = if first && name_buf.is_empty() {
-            // Use "/" to enumerate from the root.
-            "/"
-        } else {
-            &name_buf
-        };
-
-        let fd = open_zfs()?;
-        let result = dataset_list_next(fd, start);
-        close_fd(fd);
-
-        match result {
-            Ok((ds_name, objset_stats, props_nvlist)) => {
-                datasets.push(DatasetInfo {
-                    name: ds_name,
-                    objset_stats,
-                    props: props_nvlist,
-                });
-            }
-            Err(IoctlError::NotFound { .. }) => {
-                // ESRCH = no more datasets.
-                break;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    Ok(datasets)
+    Ok(names)
 }
 
-/// Performs a single `ZFS_IOC_DATASET_LIST_NEXT` call.
-fn dataset_list_next(
-    fd: i32,
-    start_name: &str,
-) -> IoctlResult<(String, oxidefs_core::cabi::DmuObjsetStats, Option<Nvlist>)> {
-    let mut zc = ZfsCmd::new(start_name);
-    let dst_buf: Vec<u8> = vec![0u8; DEFAULT_DST_SIZE];
-    zc.zc_nvlist_dst = dst_buf.as_ptr() as u64;
-    zc.zc_nvlist_dst_size = dst_buf.len() as u64;
-    zc.zc_cookie = 0; // reset zap cursor
+/// Retrieves a single dataset's information via `ZFS_IOC_OBJSET_STATS`.
+///
+/// Fills both `zc_objset_stats` (fast stats) and the property nvlist (dst),
+/// which contains `used`, `available`, `referenced`, `mountpoint`, `type`,
+/// `origin`, etc. (see `zfs_ioc_objset_stats_impl()`).
+pub fn dataset_info(name: &str) -> IoctlResult<DatasetInfo> {
+    let (props, _cookie, zc) =
+        ioctl_call(name, IocCmd::ObjsetStats, DEFAULT_DST_SIZE).map_err(|e| {
+            // The kernel reports a missing dataset as ESRCH.
+            if e.errno() == Some(libc::ESRCH) {
+                IoctlError::NotFound {
+                    name: name.to_string(),
+                }
+            } else {
+                e
+            }
+        })?;
+    Ok(DatasetInfo {
+        name: name.to_string(),
+        objset_stats: zc.zc_objset_stats,
+        props,
+    })
+}
 
+/// Enumerates the **immediate** child datasets (filesystems/volumes) of `ds`
+/// using `ZFS_IOC_DATASET_LIST_NEXT`.
+///
+/// # Protocol (matching C `zfs_do_list_ioctl` + kernel
+/// `zfs_ioc_dataset_list_next`)
+///
+/// A single `ZfsCmd` is reused across iterations. The zap cursor
+/// (`zc_cookie`) persists across calls to advance the enumeration; it is only
+/// restored on the `ENOMEM` retry path. Each iteration resets `zc_name` to
+/// `ds` (the kernel appends the child name after the final `/`) and
+/// `dds_creation_txg` to 0. Enumeration ends on `ESRCH`/`ENOENT`; on `ENOMEM`
+/// the dst buffer is expanded and the cookie restored.
+///
+/// Note: the kernel only enumerates the child *dataset* directory
+/// (`dd_child_dir_zapobj`), so snapshots are not returned here.
+fn dataset_immediate(ds: &str) -> IoctlResult<Vec<DatasetInfo>> {
+    let fd = open_zfs()?;
     let request = ZFS_IOC_DATASET_LIST_NEXT as libc::c_ulong;
 
+    let mut zc = ZfsCmd::new(ds);
+    let mut dst_buf: Vec<u8> = vec![0u8; DEFAULT_DST_SIZE];
+    zc.zc_nvlist_dst = dst_buf.as_ptr() as u64;
+    zc.zc_nvlist_dst_size = dst_buf.len() as u64;
+    zc.zc_cookie = 0;
+    let mut datasets = Vec::new();
+
     loop {
+        // Reset name to `ds` and creation_txg (C `top:` in zfs_do_list_ioctl).
+        // Do NOT reset zc_cookie -- it is the persistent zap cursor.
+        set_zc_name(&mut zc, ds);
+        zc.zc_objset_stats.dds_creation_txg = 0;
+        let orig_cookie = zc.zc_cookie;
+
         let ret = unsafe { libc::ioctl(fd, request, &mut zc) };
         if ret == 0 {
-            // Success.
-            // Read the dataset name back from zc_name.
             let name = c_array_to_string(&zc.zc_name);
-
-            // Read objset_stats.
             let stats = zc.zc_objset_stats;
-
-            // Unpack the property nvlist if present.
             let props = if zc.zc_nvlist_dst_filled != 0 {
                 let size = zc.zc_nvlist_dst_size as usize;
                 if size <= dst_buf.len() {
@@ -278,38 +296,88 @@ fn dataset_list_next(
             } else {
                 None
             };
-
-            return Ok((name, stats, props));
+            datasets.push(DatasetInfo {
+                name,
+                objset_stats: stats,
+                props,
+            });
+            continue;
         }
 
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
-        if errno == libc::ESRCH {
-            return Err(IoctlError::NotFound {
-                name: start_name.to_string(),
-            });
+        match errno {
+            libc::ENOMEM => {
+                let needed = zc.zc_nvlist_dst_size as usize;
+                dst_buf.resize(needed, 0);
+                zc.zc_nvlist_dst = dst_buf.as_ptr() as u64;
+                zc.zc_nvlist_dst_size = needed as u64;
+                zc.zc_cookie = orig_cookie;
+                continue;
+            }
+            libc::ESRCH | libc::ENOENT => {
+                // Normal end of enumeration.
+                break;
+            }
+            _ => {
+                close_fd(fd);
+                return Err(IoctlError::IoctlFailed {
+                    cmd: "DATASET_LIST_NEXT".to_string(),
+                    errno,
+                });
+            }
         }
-        if errno == libc::ENOMEM {
-            let needed = zc.zc_nvlist_dst_size as usize;
-            let mut new_buf = vec![0u8; needed];
-            // Copy existing data.
-            let copy_len = core::cmp::min(dst_buf.len(), needed);
-            new_buf[..copy_len].copy_from_slice(&dst_buf[..copy_len]);
-            zc.zc_nvlist_dst = new_buf.as_ptr() as u64;
-            zc.zc_nvlist_dst_size = needed as u64;
-            // Leak the new buffer for the duration of this call.
-            core::mem::forget(new_buf);
-            continue;
-        }
-        if errno == libc::ENOENT {
-            return Err(IoctlError::NotFound {
-                name: start_name.to_string(),
-            });
-        }
-        return Err(IoctlError::IoctlFailed {
-            cmd: "DATASET_LIST_NEXT".to_string(),
-            errno,
-        });
     }
+
+    close_fd(fd);
+    Ok(datasets)
+}
+
+/// Enumerates `pool` and all of its descendant datasets (depth-first), then
+/// sorts by name (matching C `zfs_for_each` + `zfs_compare`, which collect
+/// into an AVL tree keyed by name).
+pub fn dataset_list_from(pool: &str) -> IoctlResult<Vec<DatasetInfo>> {
+    let mut all = Vec::new();
+    all.push(dataset_info(pool)?);
+    for child in dataset_immediate(pool)? {
+        all.extend(dataset_list_from(&child.name)?);
+    }
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(all)
+}
+
+/// Enumerates datasets via `ZFS_IOC_DATASET_LIST_NEXT`.
+///
+/// If `start_name` is `Some(pool)`, that pool and all its descendants are
+/// listed. If `None`, all datasets across all pools are listed (in name
+/// order, matching `zfs list`).
+pub fn dataset_list(start_name: Option<&str>) -> IoctlResult<Vec<DatasetInfo>> {
+    match start_name {
+        Some(pool) => dataset_list_from(pool),
+        None => {
+            let pools = pool_names()?;
+            let mut all = Vec::new();
+            for pool in &pools {
+                all.extend(dataset_list_from(pool)?);
+            }
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(all)
+        }
+    }
+}
+
+/// Sets the NUL-terminated `zc_name` field of a `ZfsCmd`.
+fn set_zc_name(zc: &mut ZfsCmd, name: &str) {
+    let bytes = name.as_bytes();
+    assert!(
+        bytes.len() < MAXPATHLEN,
+        "dataset name too long: {} bytes (max {})",
+        bytes.len(),
+        MAXPATHLEN - 1
+    );
+    zc.zc_name = [0 as c_char; MAXPATHLEN];
+    zc.zc_name[..bytes.len()].copy_from_slice(unsafe {
+        core::slice::from_raw_parts(bytes.as_ptr() as *const c_char, bytes.len())
+    });
 }
 
 /// Converts a C char array to a Rust String (NUL-terminated).
