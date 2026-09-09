@@ -71,6 +71,8 @@
 //!    that returns `Err(Error::NotSupported)`, so existing backends
 //!    keep compiling unchanged.
 
+use crate::blockio::BlockIo;
+use crate::fdio::FdIo;
 use crate::features::KernelFeatures;
 use crate::log::KernelLogger;
 use crate::mem::MemAllocator;
@@ -133,6 +135,38 @@ pub trait KernelServices: Send + Sync {
     // These are services that only some backends provide.  The default
     // implementation returns `ServiceError::NotSupported` so that
     // higher-level code can probe for capability before use.
+
+    /// The file-descriptor I/O service for this backend
+    /// ([`fdio::FdIo`]), used for the `ZFS_IOC_SEND` / `RECV` streaming
+    /// path.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use oxidefs_kernel::fdio::FdIo;
+    ///
+    /// let fd_io: &dyn FdIo = svc.fd_io().expect("fd I/O service");
+    /// let n = fd_io.write_all(3, b"send data").expect("write");
+    /// ```
+    fn fd_io(&self) -> Result<&dyn FdIo, ServiceError> {
+        Err(ServiceError::NotSupported)
+    }
+
+    /// The block I/O service for this backend ([`blockio::BlockIo`]),
+    /// used for vdev reads/writes.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use oxidefs_kernel::blockio::BlockIo;
+    ///
+    /// let block_io: &dyn BlockIo = svc.block_io().expect("block I/O service");
+    /// let mut buf = [0u8; 4096];
+    /// block_io.read(0, &mut buf).expect("read block 0");
+    /// ```
+    fn block_io(&self) -> Result<&dyn BlockIo, ServiceError> {
+        Err(ServiceError::NotSupported)
+    }
 
     /// Return the DMA-capable physical address of a kernel virtual
     /// address (Linux: `virt_to_phys`; FreeBSD: `vtophys`).
@@ -312,6 +346,10 @@ mod tests {
         };
         assert_eq!(svc.virt_to_phys(0x1000), Err(ServiceError::NotSupported));
         assert_eq!(svc.phys_to_virt(0x1000), Err(ServiceError::NotSupported));
+        // The fd / block I/O services are also opt-in: the default is
+        // `NotSupported` until a backend provides a concrete impl.
+        assert!(matches!(svc.fd_io(), Err(ServiceError::NotSupported)));
+        assert!(matches!(svc.block_io(), Err(ServiceError::NotSupported)));
         assert_eq!(
             svc.block_read(0, 0, std::ptr::null_mut(), 0),
             Err(ServiceError::NotSupported)

@@ -57,11 +57,12 @@ impl IoctlError {
 /// Result type for ioctl operations.
 pub type IoctlResult<T> = Result<T, IoctlError>;
 
-/// Opens `/dev/zfs` and performs a single `ioctl(2)` call.
+/// Opens the ZFS char device at `dev` (e.g. `/dev/zfs` or `/dev/oxidefs`)
+/// and performs a single `ioctl(2)` call.
 ///
 /// # Protocol (matching C `zpool_refresh_stats` / `zpool_get_all_props`)
 ///
-/// 1. Open `/dev/zfs` (read-only).
+/// 1. Open `dev` (read-only).
 /// 2. Build a `ZfsCmd` with `zc_name` set to the pool/dataset name.
 /// 3. Allocate a dst nvlist buffer (256 KiB default) and store its
 ///    address in `zc_nvlist_dst`, size in `zc_nvlist_dst_size`.
@@ -78,15 +79,27 @@ pub type IoctlResult<T> = Result<T, IoctlError>;
 ///
 /// The unpacked nvlist from `zc_nvlist_dst` (if present), and the
 /// `zc_cookie` value.
+pub fn ioctl_call_on(
+    dev: &str,
+    name: &str,
+    cmd: IocCmd,
+    dst_size: usize,
+) -> IoctlResult<(Option<Nvlist>, u64, ZfsCmd)> {
+    let fd = open_dev(dev)?;
+    let result = ioctl_with_retry(fd, name, cmd, dst_size);
+    close_fd(fd);
+    result
+}
+
+/// Opens `/dev/zfs` and performs a single `ioctl(2)` call.
+///
+/// See [`ioctl_call_on`] for the full protocol.
 pub fn ioctl_call(
     name: &str,
     cmd: IocCmd,
     dst_size: usize,
 ) -> IoctlResult<(Option<Nvlist>, u64, ZfsCmd)> {
-    let fd = open_zfs()?;
-    let result = ioctl_with_retry(fd, name, cmd, dst_size);
-    close_fd(fd);
-    result
+    ioctl_call_on(ZFS_DEV, name, cmd, dst_size)
 }
 
 /// Closes a file descriptor.
@@ -96,9 +109,8 @@ fn close_fd(fd: i32) {
     }
 }
 
-/// Opens `/dev/zfs` read-only.
-fn open_zfs() -> IoctlResult<i32> {
-    let path = ZFS_DEV;
+/// Opens the ZFS char device at `path` read-only.
+fn open_dev(path: &str) -> IoctlResult<i32> {
     let c_path = std::ffi::CString::new(path).map_err(|_| IoctlError::OpenFailed {
         path: path.to_string(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in device path"),
@@ -112,6 +124,11 @@ fn open_zfs() -> IoctlResult<i32> {
         });
     }
     Ok(fd)
+}
+
+/// Opens `/dev/zfs` read-only.
+fn open_zfs() -> IoctlResult<i32> {
+    open_dev(ZFS_DEV)
 }
 
 /// Performs an ioctl call with ENOMEM retry.

@@ -37,6 +37,12 @@ pub use oxidefs_core::types::{DatasetId, ObjId, PoolId, Txg, VdevId};
 /// In C: `#define ZFS_IOC_FIRST (('Z' << 8))` → `0x5a00`.
 pub const ZFS_IOC_FIRST: u32 = 0x5a_00;
 
+/// End of the ZFS ioctl command range (exclusive).
+///
+/// In C: `#define ZFS_IOC_LAST 0x5a89`. The dispatch table spans
+/// `ZFS_IOC_LAST - ZFS_IOC_FIRST` = 137 slots.
+pub const ZFS_IOC_LAST: u32 = 0x5a_89;
+
 /// `ZFS_IOC_POOL_CREATE`
 pub const ZFS_IOC_POOL_CREATE: u32 = ZFS_IOC_FIRST + 0; // 0x5a00
 /// `ZFS_IOC_POOL_DESTROY`
@@ -291,6 +297,58 @@ pub enum IocCmd {
 }
 
 impl IocCmd {
+    /// All 44 MVP `IocCmd` variants, in declaration order.
+    ///
+    /// Note: `VdevGetProp` and `VdevGetProps` both map to
+    /// `ZFS_IOC_VDEV_GET_PROPS` (`0x5a55`), so the 44 variants cover
+    /// **43 unique** ioctl codes.
+    pub const ALL: [IocCmd; 44] = [
+        Self::PoolCreate,
+        Self::PoolDestroy,
+        Self::PoolImport,
+        Self::PoolExport,
+        Self::PoolConfigs,
+        Self::PoolStats,
+        Self::PoolTryImport,
+        Self::PoolScan,
+        Self::PoolFreeze,
+        Self::PoolUpgrade,
+        Self::PoolGetHistory,
+        Self::PoolScrub,
+        Self::PoolSetProps,
+        Self::PoolGetProps,
+        Self::VdevAdd,
+        Self::VdevRemove,
+        Self::VdevSetState,
+        Self::VdevAttach,
+        Self::VdevDetach,
+        Self::VdevSetPath,
+        Self::VdevSetFru,
+        Self::VdevGetProp,
+        Self::VdevGetProps,
+        Self::Create,
+        Self::Destroy,
+        Self::Rollback,
+        Self::Rename,
+        Self::Clone,
+        Self::Snapshot,
+        Self::DestroySnaps,
+        Self::SpaceSnaps,
+        Self::TmpSnapshot,
+        Self::SetProp,
+        Self::InheritProp,
+        Self::ObjsetStats,
+        Self::ObjsetZplProps,
+        Self::DatasetListNext,
+        Self::SnapshotListNext,
+        Self::ObjToStats,
+        Self::Send,
+        Self::SendNew,
+        Self::SendProgress,
+        Self::SendSpace,
+        Self::Receive,
+    ];
+
     /// Convert from the raw `u32` ioctl command number.
     ///
     /// Returns `None` if the number does not correspond to a known command.
@@ -689,6 +747,38 @@ mod tests {
             let u = cmd.to_u32();
             let back = IocCmd::from_u32(u);
             assert_eq!(back, Some(cmd), "roundtrip failed for {cmd:?} (0x{u:04x})");
+        }
+    }
+
+    /// K1: `IocCmd::ALL` covers all 44 MVP variants (43 unique ioctl codes —
+    /// `VdevGetProp` and `VdevGetProps` share `0x5a55`), every code in range.
+    #[test]
+    fn all_variants_unique_and_43_unique_codes() {
+        assert_eq!(IocCmd::ALL.len(), 44);
+        // All 44 variants are distinct.
+        let mut seen: Vec<IocCmd> = Vec::new();
+        for cmd in IocCmd::ALL {
+            assert!(
+                seen.iter().all(|s| *s != cmd),
+                "duplicate variant {cmd:?} in IocCmd::ALL"
+            );
+            seen.push(cmd);
+        }
+        // 43 unique codes (VdevGetProp/VdevGetProps share 0x5a55).
+        let mut codes: Vec<u32> = IocCmd::ALL.iter().map(|c| c.to_u32()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(
+            codes.len(),
+            43,
+            "expected 43 unique ioctl codes, got {codes:?}"
+        );
+        // Every code is within `[ZFS_IOC_FIRST, ZFS_IOC_LAST)`.
+        for c in codes {
+            assert!(
+                (ZFS_IOC_FIRST..ZFS_IOC_LAST).contains(&c),
+                "0x{c:04x} out of [0x{ZFS_IOC_FIRST:04x}, 0x{ZFS_IOC_LAST:04x})"
+            );
         }
     }
 

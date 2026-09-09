@@ -52,6 +52,13 @@ struct Cli {
     /// CLI emits `CommandDescriptor` JSON (backward-compatible mode).
     #[arg(long, global = true, value_name = "MOUNTPOINT")]
     mount: Option<String>,
+
+    /// Route control-plane ioctls to an explicit character device (e.g.
+    /// `/dev/oxidefs` instead of the default `/dev/zfs`). With `status`
+    /// this runs the K1 dispatch probe: all 44 MVP codes are issued and
+    /// must each return `ENOSYS` (requires `CAP_SYS_ADMIN`).
+    #[arg(long, global = true, value_name = "DEVICE")]
+    dev: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -272,9 +279,13 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Export { names, list, force } => {
             cmd_export(names, *list, *force, cli.json, cli.mount.as_deref())
         }
-        Command::Status { name, verbose } => {
-            cmd_status(name.as_deref(), *verbose, cli.json, cli.mount.as_deref())
-        }
+        Command::Status { name, verbose } => cmd_status(
+            name.as_deref(),
+            *verbose,
+            cli.json,
+            cli.mount.as_deref(),
+            cli.dev.as_deref(),
+        ),
         Command::Scrub {
             name,
             offline,
@@ -541,9 +552,22 @@ fn cmd_export(
 
 /// `zpool status` parity handler: byte-identical output to `zpool status`
 /// for the named pool (or all active pools when no name is given).
-fn cmd_status(name: Option<&str>, verbose: bool, json: bool, mount: Option<&str>) -> Result<()> {
+fn cmd_status(
+    name: Option<&str>,
+    verbose: bool,
+    json: bool,
+    mount: Option<&str>,
+    dev: Option<&str>,
+) -> Result<()> {
     // `-v` only changes the `errors:` section when data errors exist.
     let _ = verbose;
+
+    // K1 gate (PLAN_K1 §2.3): `--dev` runs the dispatch-table probe — issue
+    // all 44 MVP `IocCmd` variants against the device and assert each
+    // returns `ENOSYS`, proving the `ZFS_IOC_*` → handler map is complete.
+    if let Some(dev) = dev {
+        return probe_dispatch(dev, json);
+    }
 
     if mount.is_some() || json {
         // FUSE / JSON-descriptor path (Phase-2 wire exercise).
@@ -641,6 +665,72 @@ fn cmd_scrub(
         IocCmd::PoolScrub,
         ZFS_IOC_POOL_SCRUB
     );
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// K1 dispatch-table probe
+// ─────────────────────────────────────────────────────────────────────
+
+/// K1 gate probe: issue **all 44** `IocCmd` variants against `dev` and
+/// assert each returns `ENOSYS` (errno 38).
+///
+/// Must be run as root (or with `CAP_SYS_ADMIN`); otherwise the K1
+/// secpolicy check returns `EPERM` before the `ENOSYS` handler stub.
+fn probe_dispatch(dev: &str, json: bool) -> Result<()> {
+    const EXPECTED: i32 = libc::ENOSYS; // 38
+
+    // Fail fast with a clear message if the device cannot be opened.
+    if let Err(oxidefs_user::IoctlError::OpenFailed { path, .. }) =
+        oxidefs_user::ioctl_call_on(dev, "probe", IocCmd::PoolStats, 0)
+    {
+        bail!("cannot open '{path}': device missing (is the oxidefs module loaded?)");
+    }
+
+    let mut rows: Vec<(IocCmd, i32)> = Vec::new();
+    for cmd in IocCmd::ALL {
+        // `zc_name` = "probe": a valid NUL-terminated name (kernel namecheck).
+        let errno = match oxidefs_user::ioctl_call_on(dev, "probe", cmd, 0) {
+            Ok(_) => -1, // success is not expected in K1
+            Err(e) => e.errno().unwrap_or(-1),
+        };
+        rows.push((cmd, errno));
+    }
+    let all_enosys = rows.iter().all(|(_, errno)| *errno == EXPECTED);
+
+    if json {
+        let out = serde_json::json!({
+            "device": dev,
+            "expected_errno": EXPECTED,
+            "result": if all_enosys { "PASS" } else { "FAIL" },
+            "commands": rows.iter().map(|(cmd, errno)| serde_json::json!({
+                "command": cmd.to_string(),
+                "code": format!("0x{:06x}", cmd.to_u32()),
+                "errno": *errno,
+                "ok": *errno == EXPECTED,
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "K1 dispatch probe against {dev} ({} commands, expecting errno {} = ENOSYS):",
+            rows.len(),
+            EXPECTED
+        );
+        for (cmd, errno) in &rows {
+            println!(
+                "  {:<16} 0x{:06x}  errno={:<4} {}",
+                cmd,
+                cmd.to_u32(),
+                errno,
+                if *errno == EXPECTED { "ok" } else { "MISMATCH" },
+            );
+        }
+    }
+
+    if !all_enosys {
+        bail!("K1 gate failed: not all commands returned ENOSYS against {dev}");
+    }
     Ok(())
 }
 

@@ -48,6 +48,9 @@ pub use ioctl::ZFS_DEV;
 /// Perform a single ioctl call with ENOMEM retry.
 pub use ioctl::ioctl_call;
 
+/// Perform a single ioctl call against an explicit device path.
+pub use ioctl::ioctl_call_on;
+
 /// Query pool stats via `ZFS_IOC_POOL_STATS`.
 pub use ioctl::pool_stats;
 

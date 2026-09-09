@@ -21,6 +21,9 @@
 //! | Diagnostics (kernel log ring) | [`log::KernelLogger`] |
 //! | Time source (kernel ticks / `ktime`) | [`time::TimeSource`] |
 //! | Per-OS kernel feature probes | [`features::KernelFeatures`] |
+//! | File-descriptor I/O (send/receive streaming) | [`fdio::FdIo`] |
+//! | Block I/O (vdev reads/writes) | [`blockio::BlockIo`] |
+//! | Char-device ioctl dispatch | [`cdev::IocDispatchTable`] |
 //!
 //! ## Backend selection
 //!
@@ -43,9 +46,10 @@
 //!    work.  Adding a new OS means adding a new `impl` block, not
 //!    touching any other crate.
 //! 2. **No `std` leakage.**  The crate is `no_std`-clean by default:
-//!    it uses only `core` + `alloc` + the `log` facade.  The `std`
-//!    implementations (for host-based unit tests) live behind a test
-//!    feature and are never part of the shipped surface.
+//!    it uses only `core` + `alloc` + the `log` facade.  `std`-based
+//!    backends (for host-based unit tests — e.g. the `std::fs::File`
+//!    block-I/O and `std::sync::Mutex` test helpers) live behind
+//!    `#[cfg(test)]` and are never part of the shipped surface.
 //! 3. **Send + Sync everywhere.**  Every public type is `Send + Sync`
 //!    (or documented as `!Sync` if it carries an intrinsic lock).
 //!
@@ -69,6 +73,9 @@
 extern crate alloc;
 
 pub mod backend;
+pub mod blockio;
+pub mod cdev;
+pub mod fdio;
 pub mod features;
 pub mod log;
 pub mod mem;
@@ -88,6 +95,9 @@ pub use alloc::string::String;
 pub use alloc::vec::Vec;
 
 pub use backend::KernelServices;
+pub use blockio::{BlockIo, BlockIoError};
+pub use cdev::{ioc_vecnum, name_check, IocDispatchTable, IocLookupError, IocNameError};
+pub use fdio::{FdIo, FdIoError};
 pub use features::KernelFeatures;
 pub use log::KernelLogger;
 pub use mem::MemAllocator;

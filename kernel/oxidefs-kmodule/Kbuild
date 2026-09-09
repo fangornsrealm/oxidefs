@@ -1,0 +1,14 @@
+# Out-of-tree Kbuild for the OxideFS in-kernel Rust module.
+#
+# A single `oxidefs` module is built from two objects:
+#   - oxidefs_main.o  <- oxidefs_main.rs (the in-kernel Rust module)
+#   - params.o        <- params.c         (module_param shim; the 6.18 Rust
+#                                          `module!` macro has no param support)
+#
+# NOTE on `obj-m` (not `obj-$(CONFIG_RUST)`): out-of-tree, CONFIG_* symbols are
+# empty, and there is no `oxidefs-y := oxidefs.o` (single-object) rule for the
+# `.rs` -> `.o` build. The build-tree pattern rule is `$(obj)/%.o: $(obj)/%.rs`
+# (scripts/Makefile.build), so we name the Rust source `oxidefs_main.rs` and
+# compose the `oxidefs.o` module object from it plus the C param object.
+obj-m += oxidefs.o
+oxidefs-y := oxidefs_main.o params.o

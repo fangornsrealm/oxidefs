@@ -1,4 +1,4 @@
-.PHONY: all build test analyze check-data verify clean
+.PHONY: all build test analyze check-data verify gate-k1 clean
 
 all: build test
 
@@ -31,6 +31,11 @@ verify:
 		print(f'{len(dag)} structs all covered')"
 	cargo test --workspace
 	@echo "=== Phase 2 exit gate: PASSED ==="
+
+# K1 green gate: module loads, /dev/oxidefs dispatches all 44 codes to ENOSYS
+# (requires root; the script re-execs under sudo if needed)
+gate-k1:
+	bash tests/kernel/gate_k1.sh
 
 # Clean build artifacts
 clean:
