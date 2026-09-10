@@ -24,6 +24,8 @@ oxidefs-kernel = { workspace = true }
 oxidefs-safe = { workspace = true }
 oxidefs-nvpair = { workspace = true }
 log = { workspace = true }
+sha2 = { workspace = true }
+lz4_flex = { workspace = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }

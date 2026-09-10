@@ -41,6 +41,12 @@ log = "0.4"
 env_logger = "0.11"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
+# no_std-compatible checksum / compression backends (Layer 1 optional tasks,
+# rule #10): RustCrypto `sha2` (sha256 / sha512) and `lz4_flex` (lz4 block).
+# `default-features = false` keeps both builds `no_std` (the defaults pull
+# `std` / the lz4 `frame` module, which requires `std` + `twox-hash`).
+sha2 = { version = "0.10", default-features = false }
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
 
 # Kernel-related (for build/test harness, not for the actual module)
 bindgen = "0.69"

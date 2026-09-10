@@ -1,19 +1,39 @@
-//! # Compression: the option surface (known, not implemented)
+//! # Compression: the option surface + lz4
 //!
 //! This module ports the `zio_compress` option surface from
 //! `include/sys/zio_compress.h`. Per the layer rules (rules #6, #8):
 //!
 //! - The **full option surface** is known and recognized (every enum value is
 //!   representable and decodable from the raw C value).
-//! - **No compression transform is implemented now.** The slot is present in
-//!   the transform pipeline and a compressed block (any algorithm other than
-//!   "off") is **rejected** with OpenZFS-identical behaviour — never
+//! - **lz4 is implemented** (rule #10, the OpenZFS pool default) behind the
+//!   transform slot, via the `lz4_flex` `no_std` crate.
+//! - **The other algorithms are not implemented.** A block naming any of them
+//!   is **rejected** with OpenZFS-identical behaviour — never
 //!   silently misread.
 //!
-//! The `ZioCompress` values are ABI (they appear in `blkptr_t` /
-//! `dsl_dataset_t`) and are pinned by the ABI test.
+//! ## The on-disk lz4 format
+//!
+//! `zfs_lz4_compress_buf` / `zfs_lz4_decompress_buf` (`module/zfs/lz4_zfs.c`)
+//! store a compressed block as:
+//!
+//! ```text
+//! [ 4-byte big-endian payload length ][ LZ4 v1 block-format payload ]
+//! ```
+//!
+//! The decompressor (`LZ4_uncompress_unknownOutputSize` in
+//! `module/zfs/lz4.c`) is the stock LZ4 1.9.3 block decoder, so the
+//! `lz4_flex` block codec (LZ4 v1 block format) is byte-compatible in both
+//! directions. The payload length excludes the prefix, and the decompressed
+//! size must equal the logical block size exactly.
 
 use core::fmt;
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// The length of the on-disk lz4 size prefix, in bytes
+/// (`sizeof (uint32_t)` in `zfs_lz4_compress_buf`).
+pub const LZ4_PREFIX_LEN: usize = 4;
 
 /// The `zio_compress` option (`include/sys/zio_compress.h`), exact C values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,7 +70,8 @@ pub enum ZioCompress {
     Gzip10 = 13,
     /// ZLE (known; not implemented — rejected).
     Zle = 14,
-    /// LZ4 (known; not implemented — rejected).
+    /// **LZ4 (implemented — `lz4_flex` `no_std` crate, rule #10; the OpenZFS
+    /// pool default).**
     Lz4 = 15,
     /// Zstandard (known; not implemented — rejected).
     Zstd = 16,
@@ -104,25 +125,20 @@ impl ZioCompress {
         v < Self::FUNCTIONS
     }
 
-    /// Returns `true` if this option requires an actual compression
-    /// transform (i.e. it is not "off" / identity). All such options are
-    /// currently **rejected** on the I/O path (none implemented).
+    /// Returns `true` if this compression option requires a transform (i.e.
+    /// it is not the no-op `Off`).
     #[must_use]
     pub const fn needs_transform(self) -> bool {
         !matches!(self, ZioCompress::Off)
     }
 
-    /// Returns `true` if a transform for this compression is **implemented**.
-    ///
-    /// Nothing is implemented yet, so this is always `false` (rule #8). A
-    /// `no_std` crate-backed implementation (lz4 / zle / zstd) would flip the
-    /// corresponding value to `true`.
+    /// Returns `true` if a transform for this compression option is
+    /// **implemented** in this crate (rule #10): `Off` is a no-op and `Lz4`
+    /// is backed by the `lz4_flex` `no_std` crate. Every other value is
+    /// recognized but rejected, never silently misread.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
-        match self {
-            ZioCompress::Off => true,
-            _ => false,
-        }
+        matches!(self, ZioCompress::Off | ZioCompress::Lz4)
     }
 
     /// The OpenZFS name for this compression option.
@@ -155,6 +171,85 @@ impl fmt::Display for ZioCompress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// lz4 (implemented, rule #10)
+// ─────────────────────────────────────────────────────────────────────
+
+/// `ZIO_COMPRESS_LZ4_ON_VALUE` (`include/sys/zio.h`) — what compression "on"
+/// resolves to when the `lz4_compress` pool feature is active.
+pub const ZIO_COMPRESS_LZ4_ON_VALUE: ZioCompress = ZioCompress::Lz4;
+
+/// Errors from [`lz4_decompress`] — a corrupt on-disk lz4 block
+/// (`zfs_lz4_decompress_buf` → `EIO`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lz4Error {
+    /// The size prefix is invalid, the payload cannot be decompressed, or it
+    /// does not expand to exactly the expected logical size.
+    Corrupt,
+}
+
+impl fmt::Display for Lz4Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lz4Error::Corrupt => f.write_str("corrupt lz4 block"),
+        }
+    }
+}
+
+/// Compress `data` with LZ4 into the on-disk lz4 block form (OpenZFS
+/// `ZIO_COMPRESS_LZ4`).
+///
+/// The result is the exact on-disk byte sequence (`zfs_lz4_compress_buf`,
+/// `module/zfs/lz4_zfs.c`): a **4-byte big-endian payload-length** prefix
+/// (excluding the prefix itself) followed by the LZ4 v1 *block-format*
+/// payload produced by the `lz4_flex` `no_std` crate (rule #10).
+///
+/// Returns `None` if `data` is empty or the compressor refuses (matching the
+/// C code's `bufsiz == 0` → store-uncompressed path); the caller then stores
+/// the data uncompressed.
+#[must_use]
+pub fn lz4_compress(data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut payload = vec![0u8; lz4_flex::block::get_maximum_output_size(data.len())];
+    let payload_len = lz4_flex::block::compress_into(data, &mut payload).ok()?;
+    payload.truncate(payload_len);
+    let mut block = Vec::with_capacity(LZ4_PREFIX_LEN + payload_len);
+    block.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    block.extend_from_slice(&payload);
+    Some(block)
+}
+
+/// Decompress an on-disk lz4 block (a [`LZ4_PREFIX_LEN`]-byte big-endian
+/// payload-length prefix + LZ4 v1 block payload) into exactly `out_len`
+/// bytes (the logical block size).
+///
+/// Mirrors `zfs_lz4_decompress_buf` (`module/zfs/lz4_zfs.c`) via the
+/// `lz4_flex` `no_std` crate (rule #10): the prefix must name a payload that
+/// fits inside `block` (a longer on-disk block, e.g. with allocation tail
+/// padding, is allowed), and the payload must expand to **exactly**
+/// `out_len` bytes; anything else is a corrupt block ([`Lz4Error::Corrupt`],
+/// → `EIO` on the I/O path).
+#[must_use]
+pub fn lz4_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, Lz4Error> {
+    if block.len() < LZ4_PREFIX_LEN {
+        return Err(Lz4Error::Corrupt);
+    }
+    let payload_len = u32::from_be_bytes([block[0], block[1], block[2], block[3]]) as usize;
+    if payload_len + LZ4_PREFIX_LEN > block.len() {
+        return Err(Lz4Error::Corrupt);
+    }
+    let payload = &block[LZ4_PREFIX_LEN..LZ4_PREFIX_LEN + payload_len];
+    let mut out = vec![0u8; out_len];
+    let decoded =
+        lz4_flex::block::decompress_into(payload, &mut out).map_err(|_| Lz4Error::Corrupt)?;
+    if decoded != out_len {
+        return Err(Lz4Error::Corrupt);
+    }
+    Ok(out)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -193,19 +288,61 @@ mod tests {
     }
 
     #[test]
-    fn no_compression_is_implemented() {
+    fn compression_implemented_set() {
         assert!(ZioCompress::Off.is_implemented());
+        assert!(ZioCompress::Lz4.is_implemented());
         for v in [
             ZioCompress::Lzjb,
             ZioCompress::Empty,
             ZioCompress::Gzip1,
             ZioCompress::Zle,
-            ZioCompress::Lz4,
             ZioCompress::Zstd,
         ] {
             assert!(!v.is_implemented(), "{} must be rejected", v.name());
-            assert!(v.needs_transform(), "{} must need a transform", v.name());
         }
         assert!(!ZioCompress::Off.needs_transform());
+        assert!(ZioCompress::Lz4.needs_transform());
+    }
+
+    #[test]
+    fn lz4_compress_prefix_format() {
+        let data = b"hello hello hello hello hello hello";
+        let block = lz4_compress(data).expect("repetitive data compresses");
+        let payload_len = u32::from_be_bytes([block[0], block[1], block[2], block[3]]) as usize;
+        assert_eq!(block.len(), LZ4_PREFIX_LEN + payload_len);
+        assert!(payload_len < data.len(), "repetitive data must shrink");
+    }
+
+    #[test]
+    fn lz4_roundtrip() {
+        for len in [1usize, 2, 3, 4096, 65536] {
+            let mut data = vec![0u8; len];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            let block = lz4_compress(&data).expect("compressible data compresses");
+            let decoded = lz4_decompress(&block, data.len()).expect("valid block decodes");
+            assert_eq!(decoded, data);
+        }
+    }
+
+    #[test]
+    fn lz4_empty_is_none() {
+        assert!(lz4_compress(b"").is_none());
+    }
+
+    #[test]
+    fn lz4_rejects_corrupt_block() {
+        let data = b"some compressible compressible data here";
+        let mut block = lz4_compress(data).expect("compressible");
+        // A size prefix that outruns the actual block.
+        block[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(lz4_decompress(&block, data.len()).is_err());
+        // A block too short to hold the prefix.
+        assert!(lz4_decompress(&block[..2], data.len()).is_err());
+        // A wrong expected (logical) length: the payload must expand to
+        // exactly `out_len`.
+        let good = lz4_compress(data).expect("compressible");
+        assert!(lz4_decompress(&good, data.len() + 1).is_err());
     }
 }

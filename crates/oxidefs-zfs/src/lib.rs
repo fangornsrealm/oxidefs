@@ -7,11 +7,14 @@
 //! flows. It provides:
 //!
 //! - **`chksum`** – the checksum type / option surface (`ZioChecksum`), the
-//!   256-bit digest (`ZioCksum`), and the **fletcher4** algorithm (compute +
-//!   verify) implemented per the OpenZFS scalar reference.
-//! - **`compress`** – the compression option surface (`ZioCompress`); the
-//!   slots are known and recognized, but the transforms are not implemented
-//!   yet (rejected with OpenZFS-identical behaviour).
+//!   256-bit digest (`ZioCksum`), and the **fletcher4** / **sha256** /
+//!   **sha512** algorithms (compute + verify): fletcher4 per the OpenZFS
+//!   scalar reference, sha256 / sha512 (SHA-512/256) via the `sha2` `no_std`
+//!   crate.
+//! - **`compress`** – the compression option surface (`ZioCompress`) with the
+//!   **lz4** transform implemented (rule #10, the OpenZFS pool default) via
+//!   the `lz4_flex` `no_std` crate; the other algorithms are recognized and
+//!   rejected with OpenZFS-identical behaviour.
 //! - **`io`** – the ZIO request object and framework:
 //!   - [`io::BlkPtr`] / [`io::Dva`] – the on-disk block pointer, dual
 //!     representation (`BlkPtrRaw` C-ABI ↔ safe) with `from_raw`/`to_raw`.
@@ -69,8 +72,13 @@ pub mod compress;
 pub mod io;
 
 // Convenience re-exports.
-pub use chksum::{fletcher4_compute, fletcher4_verify, ZioChecksum, ZioCksum};
-pub use compress::ZioCompress;
+pub use chksum::{
+    fletcher4_compute, fletcher4_verify, sha256_compute, sha256_verify, sha512_compute,
+    sha512_verify, ZioChecksum, ZioCksum,
+};
+pub use compress::{
+    lz4_compress, lz4_decompress, Lz4Error, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
+};
 pub use io::{
     zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_rewrite, zio_root, zio_subblock,
     zio_write, BlkPtr, Dva, Zio, ZioBuf, ZioEck,

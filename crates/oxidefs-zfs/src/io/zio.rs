@@ -18,7 +18,10 @@ use super::blkptr::BlkPtr;
 use super::buf::ZioBuf;
 use super::error::{worst_error, ZioError};
 use super::types::{ZioFlags, ZioPriority, ZioType};
-use crate::chksum::{fletcher4_compute, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE};
+use crate::chksum::{
+    fletcher4_compute, sha256_compute, sha512_compute, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
+};
+use crate::compress::{lz4_compress, lz4_decompress, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE};
 
 // ─────────────────────────────────────────────────────────────────────
 // ZioWaitType (ZIO_WAIT_ALL / ZIO_WAIT_ANY_OK)
@@ -245,6 +248,21 @@ impl Zio {
         *self.bp.lock() = bp;
     }
 
+    /// The physical payload size of this ZIO — the byte count the device
+    /// transfers: the compressed size recorded in the block pointer
+    /// (`bp.psize`) when the block is stored compressed, else the logical
+    /// `size`. A zero `psize` (uncompressed / not yet allocated) falls back
+    /// to the logical size.
+    #[must_use]
+    pub fn phys_size(&self) -> u64 {
+        let bp = self.bp();
+        if bp.psize != 0 {
+            bp.psize
+        } else {
+            self.size()
+        }
+    }
+
     // -- data buffer ----------------------------------------------------
     #[must_use]
     pub fn data_slice(&self) -> Vec<u8> {
@@ -301,11 +319,16 @@ impl Zio {
     /// Run every registered transform in `dir`; stop at the first error.
     #[must_use]
     pub fn run_transforms(&self, dir: TransformDir) -> ZioError {
-        let ts = self.transforms.lock().clone();
+        // Transforms form an onion: applied in push order on the way in
+        // (`Apply`), and in reverse on the way back (`Revert`), so that
+        // e.g. decompression happens before checksum verification on a read.
+        let mut ts = self.transforms.lock().clone();
+        if dir == TransformDir::Revert {
+            ts.reverse();
+        }
         for t in ts {
-            match self.apply_transform(t, dir) {
-                Ok(()) => {}
-                Err(e) => return e,
+            if let Err(e) = self.apply_transform(t, dir) {
+                return e;
             }
         }
         ZioError::Ok
@@ -319,9 +342,10 @@ impl Zio {
     fn apply_transform(&self, t: ZioTransform, dir: TransformDir) -> Result<(), ZioError> {
         match t {
             ZioTransform::Checksum => self.checksum_transform(dir),
-            // compress / encrypt: option surface known, transform not
-            // implemented — rejected, never misread.
-            ZioTransform::Compress | ZioTransform::Encrypt => Err(ZioError::Io),
+            ZioTransform::Compress => self.compress_transform(dir),
+            // encrypt: option surface known, transform not implemented —
+            // rejected, never misread.
+            ZioTransform::Encrypt => Err(ZioError::Io),
         }
     }
 
@@ -347,6 +371,14 @@ impl Zio {
                 let data = self.data.lock();
                 fletcher4_compute(data.as_slice())
             }
+            ZioChecksum::Sha256 => {
+                let data = self.data.lock();
+                sha256_compute(data.as_slice())
+            }
+            ZioChecksum::Sha512 => {
+                let data = self.data.lock();
+                sha512_compute(data.as_slice())
+            }
             _ => return Err(ZioError::Io),
         };
         match dir {
@@ -362,6 +394,68 @@ impl Zio {
                 } else {
                     Err(ZioError::BadChecksum)
                 }
+            }
+        }
+    }
+
+    fn compress_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
+        // Resolve the requested compression to a concrete, implemented
+        // algorithm (mirrors `zio_compress_select` + `ZIO_COMPRESS_ON_VALUE`):
+        // `Off` is a no-op; `On`/`Inherit` resolve to the pool default (lz4);
+        // any other known-but-unimplemented algorithm is rejected.
+        let compress = {
+            let bp = self.bp.lock();
+            match bp.compress_typed() {
+                None => return Err(ZioError::Io),
+                Some(ZioCompress::Off) => return Ok(()),
+                Some(ZioCompress::Inherit | ZioCompress::On) => ZIO_COMPRESS_LZ4_ON_VALUE,
+                Some(c) if c.is_implemented() => c,
+                Some(_) => return Err(ZioError::Io),
+            }
+        };
+        match compress {
+            ZioCompress::Lz4 => self.lz4_transform(dir),
+            _ => Err(ZioError::Io),
+        }
+    }
+
+    fn lz4_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
+        match dir {
+            TransformDir::Apply => {
+                let data = self.data_slice();
+                let lsize = data.len();
+                // OpenZFS stores the compressed block only when it actually
+                // saves space, and `zio_get_compression_max_size` requires at
+                // least 12.5% to be saved (`c_len <= lsize - (lsize >> 3)`);
+                // otherwise the block is stored uncompressed and the blkptr
+                // compress flag is cleared to `OFF` (`zio_write_compress`).
+                let max_compressed = lsize - (lsize >> 3);
+                match lz4_compress(&data) {
+                    Some(block) if block.len() <= max_compressed => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Lz4.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = block.len() as u64;
+                        drop(bp);
+                        self.set_data(&block);
+                    }
+                    _ => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Off.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = lsize as u64;
+                    }
+                }
+                Ok(())
+            }
+            TransformDir::Revert => {
+                let lsize = self.bp().lsize as usize;
+                let block = self.data_slice();
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
+                // `BadChecksum` (mirrors `zfs_lz4_decompress_buf` → `EIO`).
+                let decoded = lz4_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                self.set_data(&decoded);
+                Ok(())
             }
         }
     }
@@ -507,7 +601,7 @@ impl MockExecutor {
 
 impl ZioExecutor for MockExecutor {
     fn read(&self, zio: &Zio) -> Result<(), ZioError> {
-        let size = zio.size() as usize;
+        let size = zio.phys_size() as usize;
         let offset = zio.offset() as usize;
         let chunk = {
             let mem = self.mem.lock();
@@ -525,7 +619,7 @@ impl ZioExecutor for MockExecutor {
     }
 
     fn write(&self, zio: &Zio) -> Result<(), ZioError> {
-        let size = zio.size() as usize;
+        let size = zio.phys_size() as usize;
         let offset = zio.offset() as usize;
         let chunk = {
             let buf = zio.data.lock();
@@ -569,7 +663,7 @@ impl BlockIoExecutor {
 
 impl ZioExecutor for BlockIoExecutor {
     fn read(&self, zio: &Zio) -> Result<(), ZioError> {
-        let size = zio.size() as usize;
+        let size = zio.phys_size() as usize;
         let offset = zio.offset();
         {
             let mut buf = zio.data.lock();
@@ -582,7 +676,7 @@ impl ZioExecutor for BlockIoExecutor {
     }
 
     fn write(&self, zio: &Zio) -> Result<(), ZioError> {
-        let size = zio.size() as usize;
+        let size = zio.phys_size() as usize;
         let offset = zio.offset();
         {
             let mut buf = zio.data.lock();
@@ -610,6 +704,13 @@ mod tests {
     fn fletcher4_bp(cksum: ZioCksum) -> BlkPtr {
         let mut bp = BlkPtr::ZERO;
         bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.cksum = cksum;
+        bp
+    }
+
+    fn cksum_bp(ck: ZioChecksum, cksum: ZioCksum) -> BlkPtr {
+        let mut bp = BlkPtr::ZERO;
+        bp.checksum = ck.as_u8();
         bp.cksum = cksum;
         bp
     }
@@ -743,17 +844,119 @@ mod tests {
     }
 
     #[test]
-    fn sha256_rejected() {
+    fn sha256_write_read_roundtrip() {
         let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
         let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
         w.set_size(512);
         w.set_offset(0);
-        let mut bp = BlkPtr::ZERO;
-        bp.checksum = ZioChecksum::Sha256.as_u8();
-        w.set_bp(bp);
-        w.set_data(&[0u8; 512]);
+        w.set_bp(cksum_bp(ZioChecksum::Sha256, ZioCksum::ZERO));
+        w.set_data(&data);
         w.push_transform(ZioTransform::Checksum);
-        assert_eq!(w.execute(&mem), ZioError::Io);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let checksum = w.cksum();
+        assert!(!checksum.is_zero());
+        // read and verify.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(cksum_bp(ZioChecksum::Sha256, checksum));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+    }
+
+    #[test]
+    fn sha512_write_read_roundtrip_and_bitflip() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(cksum_bp(ZioChecksum::Sha512, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let checksum = w.cksum();
+        // Flip one byte on the device → the recomputed digest must disagree.
+        {
+            let dev = mem.memory();
+            let mut m = dev.lock();
+            m[10] ^= 0xFF;
+        }
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(cksum_bp(ZioChecksum::Sha512, checksum));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::BadChecksum);
+    }
+
+    #[test]
+    fn lz4_compress_write_read_roundtrip() {
+        let mem = MockExecutor::new(1 << 16);
+        let lsize: usize = 4096;
+        let data: Vec<u8> = (0..lsize).map(|i| (i % 16) as u8).collect();
+        // write: checksum over the plain data, then compress.
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(lsize as u64);
+        w.set_offset(0);
+        let mut wbp = BlkPtr::ZERO;
+        wbp.checksum = ZioChecksum::Fletcher4.as_u8();
+        wbp.compress = ZioCompress::Lz4.as_u8();
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Compress);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let wbp = w.bp();
+        // This data compresses hard: stored as an lz4 block, smaller than lsize.
+        assert_eq!(wbp.compress, ZioCompress::Lz4.as_u8());
+        assert_eq!(wbp.lsize, lsize as u64);
+        assert!(wbp.psize > 0 && wbp.psize < lsize as u64);
+        // read: decompress first, then verify over the restored plain data.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(lsize as u64);
+        r.set_offset(0);
+        r.set_bp(wbp);
+        r.push_transform(ZioTransform::Checksum);
+        r.push_transform(ZioTransform::Compress);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+    }
+
+    #[test]
+    fn lz4_incompressible_stored_uncompressed() {
+        let mem = MockExecutor::new(1 << 16);
+        let lsize: usize = 4096;
+        // Pseudo-random (incompressible) data.
+        let mut data = vec![0u8; lsize];
+        let mut state: u64 = 0x243f_6a88_85a3_08d3;
+        for b in data.iter_mut() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(lsize as u64);
+        w.set_offset(0);
+        let mut wbp = BlkPtr::ZERO;
+        wbp.compress = ZioCompress::Lz4.as_u8();
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Compress);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        // Incompressible → stored uncompressed, compress flag cleared to OFF.
+        let wbp = w.bp();
+        assert_eq!(wbp.compress, ZioCompress::Off.as_u8());
+        assert_eq!(wbp.psize, lsize as u64);
+        let stored = {
+            let dev = mem.memory();
+            let m = dev.lock();
+            m[..lsize].to_vec()
+        };
+        assert_eq!(stored, data);
     }
 
     #[test]

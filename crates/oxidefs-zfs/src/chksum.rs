@@ -1,16 +1,18 @@
-//! # Checksum: the ZFS checksum option surface + fletcher4
+//! # Checksum: the ZFS checksum option surface + fletcher4 / sha256 / sha512
 //!
 //! This module ports `module/zfs/zio_checksum.c` (the option surface) and
-//! `module/zfs/zfs_chksum.c` / `module/zcommon/zfs_fletcher.c` (the algorithm).
+//! `module/zfs/zfs_chksum.c` / `module/zcommon/zfs_fletcher.c` (the algorithm),
+//! plus `module/zfs/sha2_zfs.c` (sha256 / sha512 via the `sha2` `no_std`
+//! crate, rule #10).
 //!
 //! ## The option surface
 //!
 //! [`ZioChecksum`] carries the **full** `zio_checksum` enum from
 //! `include/sys/zio.h`, with the exact C values (these appear in `blkptr_t`
 //! and kstat surfaces — they are data, not Rust idioms). Per the layer rules,
-//! the *full* surface is known and recognized, but **only fletcher4 is
-//! implemented**: any other checksum is recognized and **rejected** (never
-//! silently misread).
+//! the *full* surface is known and recognized, but **only fletcher4, sha256
+//! and sha512 are implemented**: any other checksum is recognized and
+//! **rejected** (never silently misread).
 //!
 //! ## fletcher4 (implemented)
 //!
@@ -31,6 +33,16 @@
 //! - single word `0x01020304`  → all four words `0x01020304`
 //! - words `{1, 2}`            → `{3, 4, 5, 6}`
 //! - empty                     → all zero
+//!
+//! ## sha256 / sha512 (implemented)
+//!
+//! `ZIO_CHECKSUM_SHA256` is SHA-256; `ZIO_CHECKSUM_SHA512` is **SHA-512/256**
+//! (`SHA2Init(SHA512_256, …)` in `module/zfs/sha2_zfs.c`) — a 256-bit digest
+//! that fits the 32-byte `ZioCksum`. Both digests are stored in canonical
+//! (e.g. `sha256sum`) byte order: the C code writes `BE_64(word)` per
+//! 64-bit word, which on a little-endian host reproduces exactly the standard
+//! big-endian digest byte sequence, so the Rust digests can be stored
+//! directly (no reordering).
 
 use core::fmt;
 
@@ -143,8 +155,8 @@ impl PartialEq<[u8; ZIO_CKSUM_BYTES]> for ZioCksum {
 /// The `zio_checksum` option (`include/sys/zio.h`).
 ///
 /// The values are ABI (they appear in `blkptr_t`) and are pinned by the ABI
-/// test. The *full* surface is recognized; only [`ZioChecksum::Fletcher4`]
-/// implements a transform — the rest are rejected on the I/O path.
+/// test. The *full* surface is recognized; fletcher4 / sha256 / sha512
+/// implement a transform — the rest are rejected on the I/O path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ZioChecksum {
@@ -162,15 +174,17 @@ pub enum ZioChecksum {
     Zilog = 5,
     /// Fletcher-2 (known; not implemented — rejected).
     Fletcher2 = 6,
-    /// **Fletcher-4 — the one checksum we implement.**
+    /// **Fletcher-4 — the pool-default checksum (implemented).**
     Fletcher4 = 7,
-    /// SHA-256 (known; not implemented — rejected).
+    /// **SHA-256 (implemented — `sha2` `no_std` crate, rule #10).**
     Sha256 = 8,
     /// Zilog-2 (known; not implemented — rejected).
     Zilog2 = 9,
     /// No parity (known; not implemented — rejected).
     NoParity = 10,
-    /// SHA-512 (known; not implemented — rejected).
+    /// **SHA-512/256 (implemented — `sha2` `no_std` crate, rule #10).**
+    /// OpenZFS `ZIO_CHECKSUM_SHA512` is the 256-bit SHA-512/256 digest
+    /// (`SHA512_256` in `module/zfs/sha2_zfs.c`), not plain SHA-512.
     Sha512 = 11,
     /// Skein (known; not implemented — rejected).
     Skein = 12,
@@ -232,13 +246,17 @@ impl ZioChecksum {
         v < Self::FUNCTIONS
     }
 
-    /// Returns `true` if a transform for this checksum is **implemented**.
     ///
-    /// Only fletcher4 is implemented (rule #7). Everything else is
-    /// recognized but rejected on the I/O path.
+    /// Returns `true` if a transform for this checksum is **implemented**
+    /// (fletcher4 always; sha256 / sha512 via the `sha2` `no_std` crate,
+    /// rule #10). A `no_std` crate-backed implementation (skein / edonr /
+    /// blake3) would flip the corresponding value to `true`.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
-        matches!(self, ZioChecksum::Fletcher4)
+        matches!(
+            self,
+            ZioChecksum::Fletcher4 | ZioChecksum::Sha256 | ZioChecksum::Sha512
+        )
     }
 
     /// The OpenZFS name for this checksum (the `zio_checksum_strings` table).
@@ -318,6 +336,70 @@ pub fn fletcher4_compute(data: &[u8]) -> ZioCksum {
 #[must_use]
 pub fn fletcher4_verify(data: &[u8], zc: ZioCksum) -> bool {
     fletcher4_compute(data) == zc
+}
+
+/// Compute the SHA-256 checksum of `data` (OpenZFS `ZIO_CHECKSUM_SHA256`).
+///
+/// Port of `abd_checksum_sha256` (`module/zfs/sha2_zfs.c`) via the `sha2`
+/// `no_std` crate (rule #10). The digest is stored in canonical byte order —
+/// the C code's `BE_64(word)` per word reproduces exactly the standard
+/// (e.g. `sha256sum`) byte sequence on a little-endian host, so the crate's
+/// digest bytes can be stored directly.
+///
+/// ```
+/// use oxidefs_zfs::chksum::sha256_compute;
+/// // SHA-256 of "abc" (standard test vector).
+/// let zc = sha256_compute(b"abc");
+/// assert_eq!(
+///     zc.as_bytes(),
+///     [
+///         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40,
+///         0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17,
+///         0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+///     ]
+/// );
+/// ```
+#[must_use]
+pub fn sha256_compute(data: &[u8]) -> ZioCksum {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(data);
+    let digest: [u8; ZIO_CKSUM_BYTES] = hasher.finalize().into();
+    ZioCksum::from_bytes(digest)
+}
+
+/// Verify `data` against a previously computed sha256 digest `zc`.
+///
+/// Returns `true` if the recomputed checksum equals `zc`; a single-bit flip
+/// in `data` changes the digest and returns `false` (→ `E_BADCKSUM`).
+#[must_use]
+pub fn sha256_verify(data: &[u8], zc: ZioCksum) -> bool {
+    sha256_compute(data) == zc
+}
+
+/// Compute the SHA-512/256 checksum of `data` (OpenZFS
+/// `ZIO_CHECKSUM_SHA512`).
+///
+/// Port of `abd_checksum_sha512_native` (`module/zfs/sha2_zfs.c`), which uses
+/// `SHA2Init(SHA512_256, …)`: the **256-bit** SHA-512/256 digest (not plain
+/// SHA-512 — its 512-bit output would not fit the 32-byte `ZioCksum`), via
+/// the `sha2` `no_std` crate (rule #10), stored in canonical byte order.
+#[must_use]
+pub fn sha512_compute(data: &[u8]) -> ZioCksum {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha512_256::new();
+    hasher.update(data);
+    let digest: [u8; ZIO_CKSUM_BYTES] = hasher.finalize().into();
+    ZioCksum::from_bytes(digest)
+}
+
+/// Verify `data` against a previously computed sha512 digest `zc`.
+///
+/// Returns `true` if the recomputed checksum equals `zc`; a single-bit flip
+/// in `data` changes the digest and returns `false` (→ `E_BADCKSUM`).
+#[must_use]
+pub fn sha512_verify(data: &[u8], zc: ZioCksum) -> bool {
+    sha512_compute(data) == zc
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -448,21 +530,95 @@ mod tests {
     }
 
     #[test]
-    fn checksum_only_fletcher4_implemented() {
+    fn checksum_implemented_set() {
         assert!(ZioChecksum::Fletcher4.is_implemented());
+        assert!(ZioChecksum::Sha256.is_implemented());
+        assert!(ZioChecksum::Sha512.is_implemented());
         for v in [
             ZioChecksum::Inherit,
             ZioChecksum::On,
             ZioChecksum::Off,
+            ZioChecksum::Label,
+            ZioChecksum::GangHeader,
+            ZioChecksum::Zilog,
             ZioChecksum::Fletcher2,
-            ZioChecksum::Sha256,
-            ZioChecksum::Sha512,
+            ZioChecksum::Zilog2,
+            ZioChecksum::NoParity,
             ZioChecksum::Skein,
             ZioChecksum::Edonr,
             ZioChecksum::Blake3,
         ] {
             assert!(!v.is_implemented(), "{} must be rejected", v.name());
         }
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        // Standard (FIPS 180 / sha256sum) vectors — the on-disk bytes must
+        // equal the canonical digest byte order (parity with `sha256sum`).
+        let empty = sha256_compute(b"");
+        assert_eq!(
+            empty.as_bytes(),
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55,
+            ]
+        );
+        let abc = sha256_compute(b"abc");
+        assert_eq!(abc.as_bytes()[..4], [0xba, 0x78, 0x16, 0xbf]);
+        assert_eq!(abc.as_bytes()[28..], [0xf2, 0x00, 0x15, 0xad]);
+    }
+
+    #[test]
+    fn sha512_is_sha512_256() {
+        // NIST SHA-512/256 vector: SHA-512/256("") and SHA-512/256("abc")
+        // (the C reference uses `SHA2Init(SHA512_256, …)`, *not* plain
+        // SHA-512, whose 512-bit output would not fit `ZioCksum`).
+        let empty = sha512_compute(b"");
+        assert_eq!(
+            empty.as_bytes(),
+            [
+                0xc6, 0x72, 0xb8, 0xd1, 0xef, 0x56, 0xed, 0x28, 0xab, 0x87, 0xc3, 0x62, 0x2c, 0x51,
+                0x14, 0x06, 0x9b, 0xdd, 0x3a, 0xd7, 0xb8, 0xf9, 0x73, 0x74, 0x98, 0xd0, 0xc0, 0x1e,
+                0xce, 0xf0, 0x96, 0x7a,
+            ]
+        );
+        let abc = sha512_compute(b"abc");
+        assert_eq!(
+            abc.as_bytes(),
+            [
+                0x53, 0x04, 0x8e, 0x26, 0x81, 0x94, 0x1e, 0xf9, 0x9b, 0x2e, 0x29, 0xb7, 0x6b, 0x4c,
+                0x7d, 0xab, 0xe4, 0xc2, 0xd0, 0xc6, 0x34, 0xfc, 0x6d, 0x46, 0xe0, 0xe2, 0xf1, 0x31,
+                0x07, 0xe7, 0xaf, 0x23,
+            ]
+        );
+    }
+
+    #[test]
+    fn sha256_verify_roundtrip_and_bitflip() {
+        let data: Vec<u8> = (0..256u16).map(|i| (i * 7) as u8).collect();
+        let zc = sha256_compute(&data);
+        assert!(!zc.is_zero());
+        assert!(sha256_verify(&data, zc));
+
+        // Flip a single bit → deterministic failure.
+        let mut bad = data.clone();
+        bad[17] ^= 0x40;
+        assert!(!sha256_verify(&bad, zc), "single-bit flip must be detected");
+    }
+
+    #[test]
+    fn sha512_verify_roundtrip_and_bitflip() {
+        let data: Vec<u8> = (0..256u16).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let zc = sha512_compute(&data);
+        assert!(!zc.is_zero());
+        assert!(sha512_verify(&data, zc));
+
+        // Flip a single bit → deterministic failure.
+        let mut bad = data.clone();
+        bad[200] ^= 0x02;
+        assert!(!sha512_verify(&bad, zc), "single-bit flip must be detected");
     }
 
     #[test]

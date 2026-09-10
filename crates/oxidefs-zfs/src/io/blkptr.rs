@@ -491,22 +491,23 @@ mod tests {
 
     #[test]
     fn blkptr_unknown_checksum_preserved_but_rejected() {
-        // A blkptr naming an *unimplemented* checksum (sha256 = 8) is
-        // recognized (decodes to a known value) but the transform is rejected.
+        // A blkptr naming a *known-but-unimplemented* checksum (skein = 12)
+        // is recognized (decodes to a known value) but the transform is
+        // rejected. (sha256/sha512 are now implemented via the `sha2` crate.)
         let bp = BlkPtr {
-            checksum: ZioChecksum::Sha256.as_u8(),
+            checksum: ZioChecksum::Skein.as_u8(),
             ..BlkPtr::ZERO
         };
         let raw = bp.to_raw();
         let back = BlkPtr::from_raw(raw);
         assert_eq!(back, bp);
-        assert_eq!(back.checksum_typed(), Some(ZioChecksum::Sha256));
+        assert_eq!(back.checksum_typed(), Some(ZioChecksum::Skein));
         assert!(
             !back
                 .checksum_typed()
                 .map(|c| c.is_implemented())
                 .unwrap_or(false),
-            "sha256 must be recognized and rejected, not misread"
+            "skein must be recognized and rejected, not misread"
         );
     }
 
