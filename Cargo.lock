@@ -517,6 +517,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidefs-zfs"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "oxidefs-core",
+ "oxidefs-kernel",
+ "oxidefs-nvpair",
+ "oxidefs-safe",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

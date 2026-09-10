@@ -1,0 +1,29 @@
+[package]
+name = "oxidefs-zfs"
+description = "OxideFS ZFS engine: Layer 1 — the ZIO I/O object model (request lifecycle, buffer, checksum, transforms, parent/child DAG, error propagation)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "oxidefs_zfs"
+path = "src/lib.rs"
+
+[features]
+# `no_std` port: when enabled the crate builds without linking `std`.
+# Synchronization primitives come from `oxidefs-kernel::sync` (core + alloc
+# backed); buffer allocation is via `alloc`. The std build is for unit
+# tests only (in-memory `BlockIo` backend).
+no_std = ["oxidefs-core/no_std", "oxidefs-kernel/no_std", "oxidefs-safe/no_std"]
+
+[dependencies]
+oxidefs-core = { workspace = true }
+oxidefs-kernel = { workspace = true }
+oxidefs-safe = { workspace = true }
+oxidefs-nvpair = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }

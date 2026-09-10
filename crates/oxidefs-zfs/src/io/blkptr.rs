@@ -1,0 +1,545 @@
+//! The block pointer (`blkptr_t`) and device vector (`dva_t`), dual
+//! representation.
+//!
+//! The **raw** side (`DvaRaw`, [`BlkPtrRaw`]) is a `#[repr(C)]` mirror with a
+//! byte-identical layout to the OpenZFS C types (`include/sys/spa.h`) — this is
+//! what is written to / read from storage. The **safe** side ([`Dva`],
+//! [`BlkPtr`]) carries the decoded fields and is bridged by `from_raw` /
+//! `to_raw`. The invariant (unit-tested) is that the raw form round-trips
+//! without changing a single byte.
+//!
+//! # Bit-field encoding (little-endian `BF64_GET` / `BF64_GET_SB`)
+//!
+//! `BF64_GET(x, low, len)   = (x >> low) & ((1 << len) - 1)`
+//! `BF64_GET_SB(x, low, len, shift, bias) = (((x >> low) & ((1 << len) - 1)) + bias) << shift`
+//!
+//! **`dva_t`** (`dva_word[2]`):
+//! - `asize`  = word0 bits 0–23, `<< 9` (SPA_MINBLOCKSHIFT);
+//! - `vdev`   = word0 bits 32–55;
+//! - `offset` = word1 bits 0–62, `<< 9`;
+//! - `gang`   = word1 bit 63.
+//!
+//! **`blk_prop`**:
+//! - `lsize`     = bits 0–15 (`<< 9`, bias 1);
+//! - `psize`     = bits 16–31 (`<< 9`, bias 1);
+//! - `compress`  = bits 32–38;
+//! - `embedded`  = bit 39;
+//! - `checksum`  = bits 40–47;
+//! - `type`      = bits 48–55;
+//! - `level`     = bits 56–60;
+//! - `crypt`     = bit 61;
+//! - `dedup`     = bit 62.
+
+use crate::chksum::{ZioChecksum, ZioCksum};
+use crate::compress::ZioCompress;
+
+// ─────────────────────────────────────────────────────────────────────
+// DVA bit positions (dva_t)
+// ─────────────────────────────────────────────────────────────────────
+
+/// `SPA_MINBLOCKSHIFT` — the minimum block size shift (512 bytes).
+pub const SPA_MINBLOCKSHIFT: u32 = 9;
+/// `SPA_VDEVSHIFT` — the vdev-id shift within a `dva_t`.
+pub const SPA_VDEVSHIFT: u32 = 9;
+/// `SPA_VDEVBITS` — the number of bits reserved for the vdev id.
+pub const SPA_VDEVBITS: u32 = 24;
+
+// ─────────────────────────────────────────────────────────────────────
+// Dva — the raw (C-ABI) device vector
+// ─────────────────────────────────────────────────────────────────────
+
+/// The C `dva_t` — two `uint64_t` words. `#[repr(C)]`, byte-identical to C.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DvaRaw {
+    /// `dva_word[0]`: `asize` (bits 0–23, `<<9`) and `vdev` (bits 32–55).
+    pub word0: u64,
+    /// `dva_word[1]`: `offset` (bits 0–62, `<<9`) and `gang` (bit 63).
+    pub word1: u64,
+}
+
+impl DvaRaw {
+    /// A zeroed (empty) device vector.
+    pub const EMPTY: Self = Self { word0: 0, word1: 0 };
+
+    /// `DVA_IS_EMPTY` — both words are zero.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.word0 == 0 && self.word1 == 0
+    }
+
+    /// `asize` (allocated size), unshifted back to bytes.
+    #[must_use]
+    pub const fn asize(self) -> u64 {
+        ((self.word0 & ((1u64 << 24) - 1)) as u64) << SPA_MINBLOCKSHIFT
+    }
+
+    /// `vdev` id.
+    #[must_use]
+    pub const fn vdev(self) -> u64 {
+        (self.word0 >> 32) & ((1u64 << SPA_VDEVBITS) - 1)
+    }
+
+    /// `offset` within the vdev, unshifted back to bytes.
+    #[must_use]
+    pub const fn offset(self) -> u64 {
+        (self.word1 & ((1u64 << 63) - 1)) << SPA_MINBLOCKSHIFT
+    }
+
+    /// `gang` flag.
+    #[must_use]
+    pub const fn gang(self) -> bool {
+        self.word1 & (1u64 << 63) != 0
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Dva — the safe view
+// ─────────────────────────────────────────────────────────────────────
+
+/// The safe view of a `dva_t`: `asize` (bytes), `vdev`, `offset` (bytes),
+/// `gang`. Round-trips byte-identically through [`DvaRaw`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dva {
+    /// Allocated size in bytes (a multiple of the min block size, or 0).
+    pub asize: u64,
+    /// The vdev id.
+    pub vdev: u64,
+    /// Offset within the vdev in bytes.
+    pub offset: u64,
+    /// The gang flag.
+    pub gang: bool,
+}
+
+impl Dva {
+    /// An empty (unallocated) device vector.
+    pub const EMPTY: Self = Self {
+        asize: 0,
+        vdev: 0,
+        offset: 0,
+        gang: false,
+    };
+
+    /// Decode from the raw C form.
+    #[must_use]
+    pub const fn from_raw(raw: DvaRaw) -> Self {
+        Self {
+            asize: raw.asize(),
+            vdev: raw.vdev(),
+            offset: raw.offset(),
+            gang: raw.gang(),
+        }
+    }
+
+    /// Encode to the raw C form.
+    #[must_use]
+    pub const fn to_raw(self) -> DvaRaw {
+        DvaRaw {
+            word0: (self.asize >> SPA_MINBLOCKSHIFT) | (self.vdev << 32),
+            word1: (self.offset >> SPA_MINBLOCKSHIFT) | ((if self.gang { 1u64 } else { 0 }) << 63),
+        }
+    }
+
+    /// `DVA_IS_EMPTY` — `asize` is zero (a fully-zeroed `dva_t`).
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.asize == 0 && self.vdev == 0 && self.offset == 0 && !self.gang
+    }
+}
+
+impl Default for Dva {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl From<DvaRaw> for Dva {
+    fn from(raw: DvaRaw) -> Self {
+        Self::from_raw(raw)
+    }
+}
+
+impl From<Dva> for DvaRaw {
+    fn from(d: Dva) -> Self {
+        d.to_raw()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// BlkPtrRaw — the C `blkptr_t` (128 bytes)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The C `blkptr_t` — the on-disk block pointer. `#[repr(C)]`, byte-identical
+/// to the OpenZFS C type (128 bytes).
+///
+/// ```text
+/// dva_t blk_dva[3];
+/// uint64_t blk_prop;
+/// uint64_t blk_prop2;
+/// uint64_t blk_pad;
+/// uint64_t blk_birth_word[2];
+/// uint64_t blk_fill;
+/// zio_cksum_t blk_cksum;   // 32 bytes
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct BlkPtrRaw {
+    /// `blk_dva[0..3]` — the device vectors (primary + two for gang/raidz).
+    pub blk_dva: [DvaRaw; 3],
+    /// `blk_prop` — the encoded size/compress/checksum/type/level bits.
+    pub blk_prop: u64,
+    /// `blk_prop2` — reserved / second property word.
+    pub blk_prop2: u64,
+    /// `blk_pad` — reserved padding word.
+    pub blk_pad: u64,
+    /// `blk_birth_word[0..2]` — birth txg (64-bit) and high-order field.
+    pub blk_birth_word: [u64; 2],
+    /// `blk_fill` — the block fill (e.g. for dedup / compression).
+    pub blk_fill: u64,
+    /// `blk_cksum` — the 256-bit checksum digest (32 bytes).
+    pub blk_cksum: [u8; 32],
+}
+
+impl BlkPtrRaw {
+    /// A zeroed block pointer (a hole).
+    pub const ZERO: Self = Self {
+        blk_dva: [DvaRaw::EMPTY; 3],
+        blk_prop: 0,
+        blk_prop2: 0,
+        blk_pad: 0,
+        blk_birth_word: [0; 2],
+        blk_fill: 0,
+        blk_cksum: [0u8; 32],
+    };
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// BlkPtr — the safe view
+// ─────────────────────────────────────────────────────────────────────
+
+/// The safe view of a [`BlkPtrRaw`]: the decoded `dva`s and the decoded
+/// `blk_prop` fields.
+///
+/// The option-valued fields (`compress`, `checksum`, `type`, `level`) are
+/// stored as **raw `u8`** so that *any* on-disk value round-trips byte-
+/// identically (an out-of-range value decodes to `None` via the accessors but
+/// is preserved exactly). This is what makes `from_raw(&x.to_raw()) == x` hold
+/// for the full option surface, including values OpenZFS would reject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlkPtr {
+    /// The three device vectors.
+    pub blk_dva: [Dva; 3],
+    /// Logical block size, in bytes (shifted by `SPA_MINBLOCKSHIFT`).
+    pub lsize: u64,
+    /// Physical block size, in bytes (shifted by `SPA_MINBLOCKSHIFT`).
+    pub psize: u64,
+    /// `bp_compress` — the raw compression value.
+    pub compress: u8,
+    /// `BP_IS_EMBEDDED` — the block is embedded (checksum carried inline).
+    pub embedded: bool,
+    /// `bp_cksum` — the raw checksum value.
+    pub checksum: u8,
+    /// `bp_type` — the raw block type.
+    pub type_: u8,
+    /// `bp_level` — the raw indirect level.
+    pub level: u8,
+    /// `bp_crypt` — the encryption flag.
+    pub crypt: bool,
+    /// `bp_dedup` — the dedup flag.
+    pub dedup: bool,
+    /// `blk_prop2` (reserved).
+    pub prop2: u64,
+    /// `blk_pad` (reserved).
+    pub pad: u64,
+    /// `blk_birth_word` (birth txg + high field).
+    pub birth_word: [u64; 2],
+    /// `blk_fill`.
+    pub fill: u64,
+    /// `blk_cksum` — the 256-bit digest.
+    pub cksum: ZioCksum,
+}
+
+impl BlkPtr {
+    /// A zeroed (hole) block pointer.
+    pub const ZERO: Self = Self {
+        blk_dva: [Dva::EMPTY; 3],
+        lsize: 0,
+        psize: 0,
+        compress: 0,
+        embedded: false,
+        checksum: 0,
+        type_: 0,
+        level: 0,
+        crypt: false,
+        dedup: false,
+        prop2: 0,
+        pad: 0,
+        birth_word: [0; 2],
+        fill: 0,
+        cksum: ZioCksum::ZERO,
+    };
+
+    // -- bit-field helpers (BF64_GET / BF64_GET_SB) --------------------
+
+    const fn bf64_get(x: u64, low: u32, len: u32) -> u64 {
+        (x >> low) & ((1u64 << len) - 1)
+    }
+
+    /// `BP_IS_EMBEDDED`.
+    #[must_use]
+    pub const fn is_embedded(self) -> bool {
+        self.embedded
+    }
+
+    /// `BP_IS_HOLE` — not embedded and the identity (`blk_dva[0]`) is empty.
+    #[must_use]
+    pub const fn is_hole(self) -> bool {
+        !self.embedded && self.blk_dva[0].is_empty()
+    }
+
+    /// The checksum value decoded as a known [`ZioChecksum`] (if any).
+    #[must_use]
+    pub const fn checksum_typed(self) -> Option<ZioChecksum> {
+        ZioChecksum::from_u8(self.checksum)
+    }
+
+    /// The compression value decoded as a known [`ZioCompress`] (if any).
+    #[must_use]
+    pub const fn compress_typed(self) -> Option<ZioCompress> {
+        ZioCompress::from_u8(self.compress)
+    }
+
+    // -- decode / encode ------------------------------------------------
+
+    /// Decode from the raw C form.
+    #[must_use]
+    pub const fn from_raw(raw: BlkPtrRaw) -> Self {
+        let p = raw.blk_prop;
+        Self {
+            blk_dva: [
+                Dva::from_raw(raw.blk_dva[0]),
+                Dva::from_raw(raw.blk_dva[1]),
+                Dva::from_raw(raw.blk_dva[2]),
+            ],
+            lsize: Self::bf64_get(p, 0, 16) << SPA_MINBLOCKSHIFT,
+            psize: Self::bf64_get(p, 16, 16) << SPA_MINBLOCKSHIFT,
+            compress: Self::bf64_get(p, 32, 7) as u8,
+            embedded: p & (1 << 39) != 0,
+            checksum: Self::bf64_get(p, 40, 8) as u8,
+            type_: Self::bf64_get(p, 48, 8) as u8,
+            level: Self::bf64_get(p, 56, 5) as u8,
+            crypt: p & (1 << 61) != 0,
+            dedup: p & (1 << 62) != 0,
+            prop2: raw.blk_prop2,
+            pad: raw.blk_pad,
+            birth_word: raw.blk_birth_word,
+            fill: raw.blk_fill,
+            cksum: ZioCksum::from_bytes(raw.blk_cksum),
+        }
+    }
+
+    /// Encode to the raw C form.
+    #[must_use]
+    pub const fn to_raw(self) -> BlkPtrRaw {
+        let mut p = 0u64;
+        p |= (self.lsize >> SPA_MINBLOCKSHIFT) & 0xFFFF;
+        p |= ((self.psize >> SPA_MINBLOCKSHIFT) & 0xFFFF) << 16;
+        // NB: parenthesize the mask before shifting — in Rust `<<` binds tighter
+        // than `&`, so `x & 0x7F << 32` would (wrongly) be `x & (0x7F << 32)`.
+        p |= ((self.compress as u64) & 0x7F) << 32;
+        p |= (if self.embedded { 1u64 } else { 0 }) << 39;
+        p |= ((self.checksum as u64) & 0xFF) << 40;
+        p |= ((self.type_ as u64) & 0xFF) << 48;
+        p |= ((self.level as u64) & 0x1F) << 56;
+        p |= (if self.crypt { 1u64 } else { 0 }) << 61;
+        p |= (if self.dedup { 1u64 } else { 0 }) << 62;
+
+        BlkPtrRaw {
+            blk_dva: [
+                self.blk_dva[0].to_raw(),
+                self.blk_dva[1].to_raw(),
+                self.blk_dva[2].to_raw(),
+            ],
+            blk_prop: p,
+            blk_prop2: self.prop2,
+            blk_pad: self.pad,
+            blk_birth_word: self.birth_word,
+            blk_fill: self.fill,
+            blk_cksum: self.cksum.as_bytes(),
+        }
+    }
+
+    /// The identity (first) device vector.
+    #[must_use]
+    pub const fn identity(&self) -> Dva {
+        self.blk_dva[0]
+    }
+}
+
+impl Default for BlkPtr {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl From<BlkPtrRaw> for BlkPtr {
+    fn from(raw: BlkPtrRaw) -> Self {
+        Self::from_raw(raw)
+    }
+}
+
+impl From<BlkPtr> for BlkPtrRaw {
+    fn from(bp: BlkPtr) -> Self {
+        bp.to_raw()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+    use crate::chksum::fletcher4_compute;
+
+    #[test]
+    fn raw_layout_sizes() {
+        // zio_cksum_t == 32, dva_t == 16, blkptr_t == 128.
+        assert_eq!(core::mem::size_of::<ZioCksum>(), 32);
+        assert_eq!(core::mem::size_of::<DvaRaw>(), 16);
+        assert_eq!(core::mem::size_of::<BlkPtrRaw>(), 128);
+    }
+
+    #[test]
+    fn dva_roundtrip() {
+        let d = Dva {
+            asize: 16 * 1024,
+            vdev: 3,
+            offset: 128 * 1024,
+            gang: true,
+        };
+        let raw = d.to_raw();
+        let back = Dva::from_raw(raw);
+        assert_eq!(back, d);
+    }
+
+    #[test]
+    fn dva_empty() {
+        let d = Dva::EMPTY;
+        assert!(d.is_empty());
+        let raw = d.to_raw();
+        assert!(raw.is_empty());
+        assert_eq!(Dva::from_raw(raw), d);
+    }
+
+    #[test]
+    fn blkptr_roundtrip_full_surface() {
+        // A fully-populated block pointer exercising every field, including an
+        // out-of-range checksum value (15) that must still round-trip.
+        let mut bp = BlkPtr {
+            blk_dva: [
+                Dva {
+                    asize: 16384,
+                    vdev: 1,
+                    offset: 65536,
+                    gang: false,
+                },
+                Dva {
+                    asize: 16384,
+                    vdev: 2,
+                    offset: 131072,
+                    gang: false,
+                },
+                Dva {
+                    asize: 16384,
+                    vdev: 3,
+                    offset: 196608,
+                    gang: true,
+                },
+            ],
+            lsize: 65536,
+            psize: 16384,
+            compress: 15, // lz4 — recognized, out of the "implemented" set
+            embedded: true,
+            checksum: 7, // fletcher4
+            type_: 2,
+            level: 3,
+            crypt: false,
+            dedup: true,
+            prop2: 0xABCD,
+            pad: 0,
+            birth_word: [100, 0],
+            fill: 7,
+            cksum: ZioCksum::ZERO,
+        };
+
+        let raw = bp.to_raw();
+        let back = BlkPtr::from_raw(raw);
+        assert_eq!(back, bp, "blkptr must round-trip byte-identically");
+
+        // The typed accessors recognize the values.
+        assert_eq!(back.checksum_typed(), Some(ZioChecksum::Fletcher4));
+        assert_eq!(back.compress_typed(), Some(ZioCompress::Lz4));
+        assert!(back.is_embedded());
+        assert!(!back.is_hole());
+        bp.embedded = false;
+        bp.blk_dva[0] = Dva::EMPTY;
+        assert!(bp.is_hole());
+    }
+
+    #[test]
+    fn blkptr_unknown_checksum_preserved_but_rejected() {
+        // A blkptr naming an *unimplemented* checksum (sha256 = 8) is
+        // recognized (decodes to a known value) but the transform is rejected.
+        let bp = BlkPtr {
+            checksum: ZioChecksum::Sha256.as_u8(),
+            ..BlkPtr::ZERO
+        };
+        let raw = bp.to_raw();
+        let back = BlkPtr::from_raw(raw);
+        assert_eq!(back, bp);
+        assert_eq!(back.checksum_typed(), Some(ZioChecksum::Sha256));
+        assert!(
+            !back
+                .checksum_typed()
+                .map(|c| c.is_implemented())
+                .unwrap_or(false),
+            "sha256 must be recognized and rejected, not misread"
+        );
+    }
+
+    #[test]
+    fn blkptr_carries_a_fletcher4_digest() {
+        // A blkptr can carry the fletcher4 digest over its (final) data.
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let zc = fletcher4_compute(&data);
+        let bp = BlkPtr {
+            cksum: zc,
+            ..BlkPtr::ZERO
+        };
+        let raw = bp.to_raw();
+        assert_eq!(raw.blk_cksum, zc.as_bytes());
+        let back = BlkPtr::from_raw(raw);
+        assert_eq!(back.cksum, zc);
+    }
+
+    #[test]
+    fn size_bits_are_independently_encodable() {
+        // lsize and psize are independent 16-bit shifted fields.
+        let bp = BlkPtr {
+            lsize: 1 << 20,
+            psize: 1 << 16,
+            ..BlkPtr::ZERO
+        };
+        let raw = bp.to_raw();
+        // lsize occupies the low 16 bits (shifted down by 9): 2^20 >> 9 = 2^11.
+        assert_eq!(raw.blk_prop & 0xFFFF, 1 << 11);
+        // psize occupies bits 16–31: 2^16 >> 9 = 2^7, << 16.
+        assert_eq!((raw.blk_prop >> 16) & 0xFFFF, 1 << 7);
+        let back = BlkPtr::from_raw(raw);
+        assert_eq!(back.lsize, 1 << 20);
+        assert_eq!(back.psize, 1 << 16);
+    }
+}

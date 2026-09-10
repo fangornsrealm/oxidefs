@@ -1,0 +1,77 @@
+//! # oxidefs-zfs
+//!
+//! The ZFS-compatible engine, one layer at a time.
+//!
+//! This crate currently contains **Layer 1 — ZIO: the I/O object model**
+//! (see `PLAN_LAYER_01_zio.md`), the single path through which all pool I/O
+//! flows. It provides:
+//!
+//! - **`chksum`** – the checksum type / option surface (`ZioChecksum`), the
+//!   256-bit digest (`ZioCksum`), and the **fletcher4** algorithm (compute +
+//!   verify) implemented per the OpenZFS scalar reference.
+//! - **`compress`** – the compression option surface (`ZioCompress`); the
+//!   slots are known and recognized, but the transforms are not implemented
+//!   yet (rejected with OpenZFS-identical behaviour).
+//! - **`io`** – the ZIO request object and framework:
+//!   - [`io::BlkPtr`] / [`io::Dva`] – the on-disk block pointer, dual
+//!     representation (`BlkPtrRaw` C-ABI ↔ safe) with `from_raw`/`to_raw`.
+//!   - [`io::ZioEck`] – the on-disk embedded-checksum trailer (`zio_eck_t`),
+//!     dual representation.
+//!   - [`io::ZioBuf`] – the (contiguous) I/O data buffer.
+//!   - [`io::Zio`] – the request object with its parent/child DAG
+//!     (`add_child`, `notify_parent`, `wait_for_children`,
+//!     `inherit_child_errors`) and error aggregation.
+//!   - [`io::ZioError`] – the classifiable error with a strict
+//!     worst-error ordering.
+//!   - the public API: `zio_root`, `zio_null`, `zio_read` / `zio_write` /
+//!     `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim`,
+//!     `zio_buf_alloc` / `zio_buf_free`, `zio_subblock`, and the transform
+//!     pipeline (`zio_push_transform` / `zio_pop_transforms`).
+//!
+//! ## Design invariants
+//!
+//! 1. **Byte-for-byte parity** (rule #4): everything this layer reads from or
+//!    writes to storage is byte-for-byte identical to OpenZFS (C). The on-disk
+//!    pieces — `blkptr_t`, `zio_eck_t`, the fletcher4 digest — are pinned by
+//!    golden-offset / round-trip tests.
+//! 2. **Dual representation** (rule #5): structures that touch the disk keep a
+//!    `#[repr(C)]` mirror with the exact C layout; the safe/thread-safe view
+//!    is bridged by `from_raw()` / `to_raw()`.
+//! 3. **Option surface known, only the necessary implemented** (rules #6–#9):
+//!    the full checksum / compress / encrypt option surface is known and
+//!    recognized; unimplemented options are **rejected, never misread**.
+//! 4. **`no_std` + thread-safe** (rules #2–#3): `Send + Sync`, kernel spinlocks
+//!    (`oxidefs_kernel::sync`), no `RefCell`; `alloc` for buffers.
+//!
+//! ## Crate dependency graph
+//!
+//! ```text
+//!  (future layers: SPA/ARC/DMU/…)  ──►  oxidefs-zfs  ──►  oxidefs-safe
+//!                                                     ──►  oxidefs-kernel
+//!                                                     ──►  oxidefs-core
+//! ```
+
+#![cfg_attr(feature = "no_std", no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+// Re-export the heap-allocation types so that `no_std` modules can resolve
+// `String` and `Vec` through `crate::String` / `crate::Vec` without requiring
+// `std` to be in scope (matches the `oxidefs-core` / `oxidefs-kernel` pattern).
+#[cfg(feature = "no_std")]
+pub use alloc::string::String;
+#[cfg(feature = "no_std")]
+pub use alloc::vec::Vec;
+
+pub mod chksum;
+pub mod compress;
+pub mod io;
+
+// Convenience re-exports.
+pub use chksum::{fletcher4_compute, fletcher4_verify, ZioChecksum, ZioCksum};
+pub use compress::ZioCompress;
+pub use io::{
+    zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_rewrite, zio_root, zio_subblock,
+    zio_write, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
+};

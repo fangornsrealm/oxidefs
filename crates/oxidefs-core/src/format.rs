@@ -7,6 +7,7 @@
 //! - [`zfs_nicenum`] — port of `zfs_nicenum_format(ZFS_NICENUM_1024)` from
 //!   `lib/libzutil/zutil_nicenum.c`.
 
+use alloc::format;
 use alloc::string::String;
 
 /// Format a byte count the way OpenZFS `zfs_nicenum()` does: base-1024 with
