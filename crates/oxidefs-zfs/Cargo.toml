@@ -21,9 +21,18 @@ no_std = ["oxidefs-core/no_std", "oxidefs-kernel/no_std", "oxidefs-safe/no_std"]
 # crate, so this is an opt-in feature that is *never* enabled by the `no_std`
 # / kernel build: it adds a std-linking dependency, which the kernel module
 # cannot link (the §5 "does it use std anyway?" guard). The std build (unit
-# tests) enables it with `cargo test --features zstd`. When disabled, the
+# build (unit tests) enables it with `cargo test --features zstd`. When disabled, the
 # `zstd` option stays recognized-and-rejected (matching `lz4` etc.).
 zstd = ["dep:zstd-pure-rs"]
+# `gzip` compression (rule #10). Backed by the **std-only** flate2 `rust_backend`
+# (miniz_oxide) crate. OpenZFS `zfs_gzip_compress_buf` / `zfs_gzip_decompress_buf`
+# (`module/zfs/gzip.c`) use zlib's `compress2` / `uncompress`, i.e. a **zlib-format**
+# stream (2-byte header + DEFLATE + adler-32), which flate2's `Compress` / `Decompress`
+# in-memory API emits/reads with `zlib_header = true`. Like `zstd`, this is an opt-in
+# feature that is *never* enabled by the `no_std` / kernel build (flate2 links `std`);
+# when disabled the `gzip` option stays recognized-and-rejected. Note: `zle` and `lzjb`
+# are pure-Rust (no `std` dependency) and are therefore implemented unconditionally.
+gzip = ["dep:flate2"]
 
 [dependencies]
 oxidefs-core = { workspace = true }
@@ -34,6 +43,7 @@ log = { workspace = true }
 sha2 = { workspace = true }
 lz4_flex = { workspace = true }
 zstd-pure-rs = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 aes-gcm = { workspace = true }
 hmac = { workspace = true }
 hkdf = { workspace = true }

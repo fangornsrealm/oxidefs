@@ -39,7 +39,8 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 | fletcher2 / zilog / zilog2 / noparity / skein / edonr / blake3 | known, rejected | known, rejected (recognized, never misread) | ✅ |
 | lz4 | optional (rule #10) | implemented via `lz4_flex` (v1 block + 4-byte BE prefix) | ✅ *(beyond plan)* |
 | zstd | optional (rule #10) | implemented via `zstd-pure-rs` (raw ZSTD frame) behind an **opt-in, std-only `zstd` feature** (the crate is std-only, so it never enters the `no_std` build); parity = standard frame format + **decompressed-byte identity** (compressed bytes need not match C zstd) | ✅ *(beyond plan)* |
-| zle / gzip / lzjb | known, rejected | known, rejected | ✅ |
+| zle / lzjb | known, rejected | implemented as pure-Rust ports (no deps, `no_std`-safe) | ✅ *(beyond plan)* |
+| gzip | known, rejected | implemented via `flate2` (zlib `compress2`/`uncompress`, not RFC-1952) behind the **opt-in, std-only `gzip` feature**; recognized-and-rejected when off | ✅ *(beyond plan)* |
 | AES-128/256-GCM | optional (rule #10) | implemented via `aes-gcm` (12-byte IV, 16-byte MAC) | ✅ *(beyond plan)* |
 | AES-192-GCM / AES-CCM | known, rejected | known, rejected (parity-blocked, §5) | ✅ |
 | HKDF-SHA512 / HMAC-SHA512 key derivation | (implied by crypt) | implemented via `hkdf` + `hmac` + `sha2` | ✅ |
@@ -115,15 +116,18 @@ readable reference implementation** — not a fast one. (All rules below are
    small pure-Rust port (no dependency). **sha256 / sha512 (SHA-512/256) are
    additionally implemented** behind the same thin interface via the `sha2`
    `no_std` crate (rule #10), so pools using those checksums also work. See §4.2.
-8. **Compression + encryption = implemented where a byte-compatible crate exists;
-   otherwise known, not implemented.** **lz4** (the OpenZFS pool default) is
-   implemented via `lz4_flex`; **zstd** is implemented via `zstd-pure-rs` behind
-   the opt-in, **std-only** `zstd` feature (rule #10; when off — e.g. in the
-   `no_std` build — it stays recognized-and-rejected); **AES-128/256-GCM** is
-   implemented via `aes-gcm` (plus HKDF/HMAC key derivation). The *remaining*
-   options (zle/gzip/lzjb; AES-CCM; AES-192-GCM) are **recognized and rejected**
-   with OpenZFS-identical error behavior, never misread (parity-blocked — see §5).
-   See §4.3.
+8. **Compression + encryption = implemented where a byte-compatible crate exists
+   (or the C routine is small enough to port); otherwise known, not
+   implemented.** **lz4** (the OpenZFS pool default) is implemented via
+   `lz4_flex`; **zstd** is implemented via `zstd-pure-rs` behind the opt-in,
+   **std-only** `zstd` feature (rule #10; when off — e.g. in the `no_std`
+   build — it stays recognized-and-rejected); **zle / lzjb** are pure-Rust ports
+   of the C routines (no deps, `no_std`-safe); **gzip** is implemented via
+   `flate2` (zlib `compress2`/`uncompress`) behind the opt-in, **std-only**
+   `gzip` feature; **AES-128/256-GCM** is implemented via `aes-gcm` (plus
+   HKDF/HMAC key derivation). The *remaining* options (AES-CCM; AES-192-GCM)
+   are **recognized and rejected** with OpenZFS-identical error behavior, never
+   misread (parity-blocked — see §5). See §4.3.
 9. **Little-endian only (for now).** Target **little-endian hosts** (x86_64,
    aarch64-LE). The byte-order field/option is represented, but no byte-order
    *conversion* path is implemented.
@@ -189,7 +193,7 @@ The **status** column records what is shipped today.
 | `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` / `zio_read_phys` / `zio_write_phys` / `zio_write_override` (minimal) | ✅ | full `zio_write_override` (copies/nopwrite/gang aspects) — with DDT | ➖ |
 | Buffer: `zio_buf_alloc/free`, contiguous `ZioBuf`, data copy-out | ✅ | `abd_t` multi-segment (contig + non-contig) — start contig-only | ➖ |
 | Checksum: **fletcher4 + sha256 + sha512 implemented**; full `ZIO_CHECKSUM_*` surface known | ✅ | skein / edonr / blake3 / fletcher4a — recognized, **rejected** (no byte-compatible `no_std` crate yet) | ⏳ |
-| Compress: **lz4 + zstd implemented** (zstd behind the opt-in, std-only `zstd` feature); full `zio_compress` surface known | ✅ | zle / gzip / lzjb — recognized, **rejected** (zle is the strongest next candidate, §9) | ⏳ |
+| Compress: **lz4 + zstd + zle + lzjb + gzip implemented** (zstd behind the std-only `zstd` feature, gzip behind the std-only `gzip` feature; zle/lzjb pure-Rust, `no_std`-safe); full `zio_compress` surface known | ✅ | (none — all five algorithms accepted) | — |
 | Encrypt: **AES-128/256-GCM primitives + HKDF/HMAC implemented**; full `zio_encrypt` surface known | ✅ (primitives) | AES-CCM / AES-192-GCM — recognized, **rejected** (parity-blocked) | ⏳ |
 | Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point (decompress is inside the lz4 transform today) | ⏳ |
 | `subblock` (per-block fan-out + per-block checksum) | ✅ | `zio_wait` on a *specific* child subset (raidz select) | ➖ |
@@ -250,7 +254,8 @@ module/zfs/zfs_chksum.c     → oxidefs-zfs::chksum (algorithms)
 
 module/zfs/zio_compress.c   → oxidefs-zfs::compress (dispatch + registry)
   zio_compress_* (dispatch ✅ in transform), registry ✅
-  lz4 (✅, `lz4_flex`); zstd (✅, `zstd-pure-rs`, std-only feature); zle/gzip/lzjb (⏳ recognized, rejected)
+  lz4 (✅, `lz4_flex`); zstd (✅, `zstd-pure-rs`, std-only feature); zle (✅ pure-Rust port);
+  lzjb (✅ pure-Rust port); gzip (✅, `flate2` zlib, std-only feature)
 
 module/zfs/zio_crypt.c      → oxidefs-zfs::crypt
   AES-128/256-GCM (✅, `aes-gcm`), HKDF-SHA512/HMAC-SHA512 (✅, `hkdf`/`hmac`)
@@ -395,9 +400,18 @@ surface is complete**; the implemented transforms today are:
   transform slot resolves the `bp.compress` value and compresses on `Apply` /
   decompresses on `Revert`; when the feature is off it stays recognized-and-rejected.
   ✅
-- **zle / gzip / lzjb — recognized, rejected:** the transform slot resolves the
-  `bp.compress` value; any known-but-unimplemented algorithm is rejected with
-  OpenZFS-identical behavior. ⏳ (§9 R5)
+- **zle / lzjb — implemented** (pure-Rust ports of the OpenZFS C routines, no
+  dependency, `no_std`-safe, unconditional): the transform slot resolves the
+  `bp.compress` value and compresses on `Apply` / decompresses on `Revert`;
+  genuinely-unsupported algorithms still rejected with OpenZFS-identical
+  behavior. During verification two hand-port decoder bugs were found (via a
+  token-dump diff against a reference decoder) and fixed, regression-pinned:
+  `lzjb_decompress` must advance the copy source (`*dst++ = *cpy++` in C), and
+  `zle_decompress` must advance the source past a literal run. ✅
+- **gzip — implemented** (rule #10, via `flate2` `rust_backend` behind the
+  opt-in, std-only `gzip` feature; the **zlib** `compress2`/`uncompress` frame —
+  not RFC-1952 `GzEncoder` — matching `zfs_gzip_compress_buf`): when the
+  feature is off it stays recognized-and-rejected. ✅
 
 `subblock` splits a large buffer into blocksize-sized child ZIOs (each checksummed
 independently) — this is how a `dmu_write` of N KiB becomes blocksize-aligned
@@ -416,11 +430,14 @@ compression. ✅
    `ZIO_FLAG_IO_REWRITE`) and `zio_claim` (re-own space). Both present; their
    *policy* lives in SPA. ✅
 
-**Optional tasks (rule #10) — crate-backed transforms (zstd ✅, rest ⏳; §9 R4–R6):**
+**Optional tasks (rule #10) — crate-backed transforms (compression all ✅; encryption ⏳; §9 R4–R6):**
 - **zstd:** implemented (✅) behind the opt-in, std-only `zstd` feature via
   `zstd-pure-rs` (raw ZSTD frame, decompressed-data parity); stays
   recognized-and-rejected when the feature is off (e.g. the `no_std` build). §9 R5.
-- **zle** (pure-Rust, `no_std`-friendly): strongest next *no_std* compression candidate.
+- **zle / lzjb:** implemented (✅) as pure-Rust ports (no deps, `no_std`-safe);
+  round-trip, corrupt-block, and determinism tests. §9 R5.
+- **gzip:** implemented (✅) behind the opt-in, std-only `gzip` feature via
+  `flate2` (zlib frame); recognized-and-rejected when the feature is off. §9 R5.
 - **encryption (AES-CCM / AES-192-GCM):** only with a `no_std` crate that matches
   OpenZFS's nonce/tag lengths (currently none do — parity-blocked, §5).
 
@@ -505,7 +522,7 @@ have already done as the worked examples:
 | 1 | **Use an existing `no_std` crate** | A pure-Rust `no_std` (or `std`-feature) crate exists **and** is byte-compatible with OpenZFS on-disk | `sha2` (sha256/sha512), `lz4_flex` (lz4 v1 block), `aes-gcm` (AES-128/256-GCM), `hkdf`+`hmac` (HKDF/HMAC), `zstd-pure-rs` (zstd — std-only, so opt-in behind the `zstd` feature) |
 | 2 | **Port the small C routine** | The feature is tiny and self-contained (a few hundred lines), so a port is lower-risk than any dependency (no version/API drift) | `fletcher4` (ported scalar, zero deps), the `BF64_GET` bit helpers (in `blkptr`) |
 | 3 | **Vendor + patch a fork** | The crate is actually `core`/`alloc`-only but is **missing** the `no_std` attribute (see the "does it use std?" test below) | (none yet — reserved for §9 R4–R6 candidates) |
-| 4 | **Recognize-and-reject** | No crate is byte-compatible or `no_std`-able without pulling in `std` | AES-CCM, AES-192-GCM, skein/edonr/blake3, zle/gzip/lzjb (until a crate lands) |
+| 4 | **Recognize-and-reject** | No crate is byte-compatible or `no_std`-able without pulling in `std` | AES-CCM, AES-192-GCM, skein/edonr/blake3 (until a crate lands) |
 
 **Prefer #1, then #2; #3 only with the guard in the box; #4 is the safe floor.**
 Every dependency we add must keep `default-features = false` (so the defaults don't
@@ -728,14 +745,19 @@ Only via a byte-compatible `no_std` crate (or a small self-contained port for
 fletcher4a). Until one lands, they stay recognized-and-rejected. Flip
 `ZioChecksum::is_implemented` and add the `checksum_transform` arm when wired.
 
-**R5 — Optional compression: zstd (✅, done), then zle/gzip/lzjb (⏳).**
+**R5 — Optional compression: all done (lz4 ✅, zstd ✅, zle ✅, lzjb ✅, gzip ✅).**
 **zstd** is **implemented** behind the opt-in, std-only `zstd` feature (via
 `zstd-pure-rs`; raw ZSTD frame; decompressed-data parity, not compressed-bytes
 parity) — it stays recognized-and-rejected when the feature is off, e.g. in the
-`no_std` build. **zle** is pure-Rust and `no_std`-friendly (a ~100-line port if no
-crate) — the best next *no_std* add. **gzip/lzjb** are rare in real pools and
-lower priority. Add behind the same `compress_transform` slot (resolve `On` →
-pool default, else reject).
+`no_std` build. **zle** and **lzjb** are **implemented** as pure-Rust ports of
+the OpenZFS C routines (no deps, `no_std`-safe, unconditional). **gzip** is
+**implemented** behind the opt-in, std-only `gzip` feature (via `flate2`
+`rust_backend`, zlib `compress2`/`uncompress` — not RFC-1952 — to match
+`zfs_gzip_compress_buf`); recognized-and-rejected when the feature is off.
+All five are wired behind the same `compress_transform` slot. During
+verification two hand-port decoder bugs were found and fixed (regression-pinned
+in the test suite): `lzjb_decompress`'s copy loop must advance the copy source,
+and `zle_decompress`'s literal branch must advance the source past the run.
 
 **R6 — Optional encryption: AES-CCM, AES-192-GCM (⏳, parity-blocked).**
 Blocked today: the only `no_std` CCM crate is fixed to a 13-byte nonce (OpenZFS

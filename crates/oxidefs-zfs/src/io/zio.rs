@@ -22,7 +22,12 @@ use super::types::{ZioFlags, ZioPriority, ZioType};
 use crate::chksum::{
     fletcher4_compute, sha256_compute, sha512_compute, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
 };
-use crate::compress::{lz4_compress, lz4_decompress, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE};
+#[cfg(feature = "gzip")]
+use crate::compress::{gzip_compress, gzip_decompress};
+use crate::compress::{
+    lz4_compress, lz4_decompress, lzjb_compress, lzjb_decompress, zle_compress, zle_decompress,
+    ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
+};
 #[cfg(feature = "zstd")]
 use crate::compress::{zstd_compress, zstd_decompress, ZSTD_DEFAULT_LEVEL};
 use crate::crypt::{
@@ -489,8 +494,20 @@ impl Zio {
         };
         match compress {
             ZioCompress::Lz4 => self.lz4_transform(dir),
+            ZioCompress::Zle => self.zle_transform(dir),
+            ZioCompress::Lzjb => self.lzjb_transform(dir),
             #[cfg(feature = "zstd")]
             ZioCompress::Zstd => self.zstd_transform(dir),
+            #[cfg(feature = "gzip")]
+            ZioCompress::Gzip1
+            | ZioCompress::Gzip2
+            | ZioCompress::Gzip3
+            | ZioCompress::Gzip4
+            | ZioCompress::Gzip5
+            | ZioCompress::Gzip6
+            | ZioCompress::Gzip8
+            | ZioCompress::Gzip9
+            | ZioCompress::Gzip10 => self.gzip_transform(dir),
             _ => Err(ZioError::Io),
         }
     }
@@ -577,6 +594,157 @@ impl Zio {
                 // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
                 // `BadChecksum` (mirrors `zfs_zstd_decompress_buf` → `EIO`).
                 let decoded = zstd_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                self.set_data(&decoded);
+                Ok(())
+            }
+        }
+    }
+
+    /// The zle transform (OpenZFS `zio_do_compress` / `zfs_zle_decompress_buf`)
+    /// via a faithful Rust port of `module/zfs/zle.c` (pure Rust, available in
+    /// every build including `no_std`). The on-disk form is OpenZFS's **zle**
+    /// format: a length byte plus either `b + 1` literal bytes (`b < 64`) or
+    /// `b - 63` zero bytes (`b >= 64`).
+    fn zle_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
+        match dir {
+            TransformDir::Apply => {
+                let data = self.data_slice();
+                let lsize = data.len();
+                // As with lz4: store the compressed block only when it saves
+                // ≥ 12.5% (`c_len <= lsize - (lsize >> 3)`); otherwise store
+                // uncompressed and clear the blkptr compress flag to `OFF`
+                // (`zio_write_compress` / `zio_get_compression_max_size`).
+                let max_compressed = lsize - (lsize >> 3);
+                match zle_compress(&data) {
+                    Some(block) if block.len() <= max_compressed => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Zle.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = block.len() as u64;
+                        drop(bp);
+                        self.set_data(&block);
+                    }
+                    _ => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Off.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = lsize as u64;
+                    }
+                }
+                Ok(())
+            }
+            TransformDir::Revert => {
+                let lsize = self.bp().lsize as usize;
+                let block = self.data_slice();
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
+                // `BadChecksum` (mirrors `zfs_zle_decompress_buf` → `EIO`).
+                let decoded = zle_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                self.set_data(&decoded);
+                Ok(())
+            }
+        }
+    }
+
+    /// The lzjb transform (OpenZFS `zio_do_compress` / `zfs_lzjb_decompress`)
+    /// via a faithful Rust port of `module/zfs/lzjb.c` (pure Rust, available
+    /// in every build including `no_std`). The on-disk form is OpenZFS's
+    /// **lzjb** format: groups of 8 tokens, each group prefixed by a
+    /// copy-map byte, tokens being 1 literal byte or a 2-byte
+    /// (match-length, offset) pair.
+    fn lzjb_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
+        match dir {
+            TransformDir::Apply => {
+                let data = self.data_slice();
+                let lsize = data.len();
+                // As with lz4: store the compressed block only when it saves
+                // ≥ 12.5% (`c_len <= lsize - (lsize >> 3)`); otherwise store
+                // uncompressed and clear the blkptr compress flag to `OFF`
+                // (`zio_write_compress` / `zio_get_compression_max_size`).
+                let max_compressed = lsize - (lsize >> 3);
+                match lzjb_compress(&data) {
+                    Some(block) if block.len() <= max_compressed => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Lzjb.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = block.len() as u64;
+                        drop(bp);
+                        self.set_data(&block);
+                    }
+                    _ => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Off.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = lsize as u64;
+                    }
+                }
+                Ok(())
+            }
+            TransformDir::Revert => {
+                let lsize = self.bp().lsize as usize;
+                let block = self.data_slice();
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
+                // `BadChecksum` (mirrors `zfs_lzjb_decompress` → `EIO`).
+                let decoded = lzjb_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                self.set_data(&decoded);
+                Ok(())
+            }
+        }
+    }
+
+    /// The gzip transform (OpenZFS `zio_do_compress` /
+    /// `zfs_gzip_decompress_buf`) via the `flate2` crate (rule #10, opt-in
+    /// std-only `gzip` feature). The on-disk form is a **zlib-format stream**
+    /// (2-byte header + DEFLATE + adler-32), *not* an RFC-1952 gzip member:
+    /// this OpenZFS target compresses with `compress2`/`uncompress`
+    /// (`z_compress_level`/`z_uncompress`). The compression level comes from
+    /// the concrete `GzipN` variant (`ci_level`); the *compressed bytes* need
+    /// not match OpenZFS's C zlib (different implementation / version); the
+    /// decompressed data is byte-for-byte identical (the parity gate, pinned
+    /// by tests).
+    #[cfg(feature = "gzip")]
+    fn gzip_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
+        match dir {
+            TransformDir::Apply => {
+                let data = self.data_slice();
+                let lsize = data.len();
+                // Dispatch only reaches here for an implemented `GzipN` value;
+                // its level is that variant's `ci_level`. (The default `On`
+                // level in OpenZFS is gzip-6, hence the fallback.)
+                let level = self
+                    .bp()
+                    .compress_typed()
+                    .and_then(ZioCompress::gzip_level)
+                    .unwrap_or(6);
+                let compress = self.bp().compress_typed().unwrap_or(ZioCompress::Gzip6);
+                // As with lz4: store the compressed block only when it saves
+                // ≥ 12.5% (`c_len <= lsize - (lsize >> 3)`); otherwise store
+                // uncompressed and clear the blkptr compress flag to `OFF`
+                // (`zio_write_compress` / `zio_get_compression_max_size`).
+                let max_compressed = lsize - (lsize >> 3);
+                match gzip_compress(&data, level) {
+                    Some(block) if block.len() <= max_compressed => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = compress.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = block.len() as u64;
+                        drop(bp);
+                        self.set_data(&block);
+                    }
+                    _ => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Off.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = lsize as u64;
+                    }
+                }
+                Ok(())
+            }
+            TransformDir::Revert => {
+                let lsize = self.bp().lsize as usize;
+                let block = self.data_slice();
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
+                // `BadChecksum` (mirrors `zfs_gzip_decompress_buf` → `EIO`).
+                let decoded = gzip_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
                 self.set_data(&decoded);
                 Ok(())
             }

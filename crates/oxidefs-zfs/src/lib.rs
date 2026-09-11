@@ -92,8 +92,11 @@ pub use chksum::{
     fletcher4_compute, fletcher4_verify, sha256_compute, sha256_verify, sha512_compute,
     sha512_verify, ZioChecksum, ZioCksum,
 };
+#[cfg(feature = "gzip")]
+pub use compress::{gzip_compress, gzip_decompress, GzipError};
 pub use compress::{
-    lz4_compress, lz4_decompress, Lz4Error, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
+    lz4_compress, lz4_decompress, lzjb_compress, lzjb_decompress, zle_compress, zle_decompress,
+    Lz4Error, LzjbError, ZioCompress, ZleError, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
 #[cfg(feature = "zstd")]
 pub use compress::{zstd_compress, zstd_decompress, ZstdError, ZIO_COMPRESS_ZSTD_ON_VALUE};
