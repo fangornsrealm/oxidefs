@@ -20,7 +20,8 @@ use super::eck::ZioEck;
 use super::error::{worst_error, ZioError};
 use super::types::{ZioFlags, ZioPriority, ZioType};
 use crate::chksum::{
-    fletcher4_compute, sha256_compute, sha512_compute, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
+    fletcher4_compute, fletcher4_compute_byteswap, sha256_compute, sha512_compute,
+    sha512_compute_byteswap, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
 };
 #[cfg(feature = "gzip")]
 use crate::compress::{gzip_compress, gzip_decompress};
@@ -447,49 +448,66 @@ impl Zio {
         })
     }
 
-    /// Compute the `ZioChecksum` algorithm `t` over the current data buffer.
+    /// Dispatch a checksum algorithm `t` over `bytes`, in the native or
+    /// byte-swapped (big-endian) variant.
     ///
-    /// The linear fast path hashes the single segment directly (no copy); a
-    /// multi-segment buffer is hashed over its flattened bytes.
-    fn cksum_of(&self, t: ZioChecksum) -> ZioCksum {
-        let data = self.data.lock();
-        if data.is_linear() {
-            let s = data.as_slice();
-            return match t {
-                ZioChecksum::Fletcher4 => fletcher4_compute(s),
-                ZioChecksum::Sha256 => sha256_compute(s),
-                ZioChecksum::Sha512 => sha512_compute(s),
-                // `resolve_checksum` only ever returns implemented algorithms.
-                _ => ZioCksum::ZERO,
-            };
-        }
-        let bytes = data.as_flat();
-        match t {
-            ZioChecksum::Fletcher4 => fletcher4_compute(&bytes),
-            ZioChecksum::Sha256 => sha256_compute(&bytes),
-            ZioChecksum::Sha512 => sha512_compute(&bytes),
+    /// - **fletcher4**: [`fletcher4_compute`] / [`fletcher4_compute_byteswap`]
+    /// - **sha512**: [`sha512_compute`] / [`sha512_compute_byteswap`]
+    /// - **sha256**: [`sha256_compute`] for *both* — OpenZFS registers the
+    ///   same function in both table slots (the digest is already in canonical
+    ///   big-endian word order), so there is no byteswap variant.
+    fn compute_checksum(t: ZioChecksum, byteswap: bool, bytes: &[u8]) -> ZioCksum {
+        match (t, byteswap) {
+            (ZioChecksum::Fletcher4, false) => fletcher4_compute(bytes),
+            (ZioChecksum::Fletcher4, true) => fletcher4_compute_byteswap(bytes),
+            (ZioChecksum::Sha256, _) => sha256_compute(bytes),
+            (ZioChecksum::Sha512, false) => sha512_compute(bytes),
+            (ZioChecksum::Sha512, true) => sha512_compute_byteswap(bytes),
+            // `resolve_checksum` only ever returns implemented algorithms.
             _ => ZioCksum::ZERO,
         }
     }
 
+    /// Compute the `ZioChecksum` algorithm `t` over the current data buffer,
+    /// in the native (`byteswap == false`) or big-endian (`byteswap == true`)
+    /// variant.
+    ///
+    /// The linear fast path hashes the single segment directly (no copy); a
+    /// multi-segment buffer is hashed over its flattened bytes.
+    fn cksum_of(&self, t: ZioChecksum, byteswap: bool) -> ZioCksum {
+        let data = self.data.lock();
+        if data.is_linear() {
+            Self::compute_checksum(t, byteswap, data.as_slice())
+        } else {
+            let bytes = data.as_flat();
+            Self::compute_checksum(t, byteswap, &bytes)
+        }
+    }
+
     /// The embedded-checksum digest for an embedded block: the resolved
-    /// `bp.checksum` algorithm over the current (final) data buffer.
+    /// `bp.checksum` algorithm over the current (final) data buffer, in the
+    /// native or byte-swapped variant selected by `bp.byteorder`.
     fn embedded_cksum(&self) -> Result<ZioCksum, ZioError> {
+        // NB: read `byteorder`, *then* resolve — `resolve_checksum` re-locks
+        // `bp`, and the kernel `Mutex` is a non-reentrant spinlock.
+        let byteswap = self.bp.lock().should_byteswap();
         match self.resolve_checksum()? {
-            Some(t) => Ok(self.cksum_of(t)),
+            Some(t) => Ok(self.cksum_of(t, byteswap)),
             // An embedded block without a checksum is malformed.
             None => Err(ZioError::Io),
         }
     }
 
     fn checksum_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
-        // NB: read the reference, *then* resolve — `resolve_checksum` re-locks
-        // `bp`, and the kernel `Mutex` is a non-reentrant spinlock.
+        // NB: read the reference and byte order, *then* resolve —
+        // `resolve_checksum` re-locks `bp`, and the kernel `Mutex` is a
+        // non-reentrant spinlock.
         let reference = self.bp.lock().cksum;
+        let byteswap = self.bp.lock().should_byteswap();
         let Some(checksum_type) = self.resolve_checksum()? else {
             return Ok(());
         };
-        let computed = self.cksum_of(checksum_type);
+        let computed = self.cksum_of(checksum_type, byteswap);
         match dir {
             TransformDir::Apply => {
                 *self.cksum.lock() = computed;
@@ -1651,6 +1669,89 @@ mod tests {
         r.set_size(512);
         r.set_offset(0);
         r.set_bp(cksum_bp(ZioChecksum::Sha512, checksum));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::BadChecksum);
+    }
+
+    // ── R7 — byte-order (big-endian) conversion path ─────────────────
+
+    /// A block pointer of checksum type `ck` with the byte-order bit set
+    /// (`byteorder == true`, i.e. a big-endian-originated block).
+    fn byteswap_bp(ck: ZioChecksum, cksum: ZioCksum) -> BlkPtr {
+        let mut bp = cksum_bp(ck, cksum);
+        bp.byteorder = true;
+        bp
+    }
+
+    #[test]
+    fn zio_write_read_byteswapped_fletcher4_roundtrip() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        // write a big-endian-originated block: fletcher4 byteswap variant.
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(byteswap_bp(ZioChecksum::Fletcher4, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let checksum = w.cksum();
+        // The stored digest is the byteswap variant, not the native one.
+        assert_eq!(checksum, fletcher4_compute_byteswap(&data));
+        assert_ne!(checksum, fletcher4_compute(&data));
+        // read with the same byte order → verifies, data intact.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(byteswap_bp(ZioChecksum::Fletcher4, checksum));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+    }
+
+    #[test]
+    fn zio_write_read_byteswapped_sha512_roundtrip() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(byteswap_bp(ZioChecksum::Sha512, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let checksum = w.cksum();
+        assert_eq!(checksum, sha512_compute_byteswap(&data));
+        assert_ne!(checksum, sha512_compute(&data));
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(byteswap_bp(ZioChecksum::Sha512, checksum));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+    }
+
+    #[test]
+    fn zio_read_wrong_byteorder_is_bad_checksum() {
+        // A block written as big-endian (byteswap digest) is misread as
+        // little-endian: the native digest over asymmetric data differs from
+        // the byteswap digest → E_BADCKSUM.
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| (i * 13 + 7) as u8).collect();
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(byteswap_bp(ZioChecksum::Fletcher4, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let checksum = w.cksum();
+        // Read with the *wrong* (native little-endian) byte order.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(fletcher4_bp(checksum)); // byteorder == false
         r.push_transform(ZioTransform::Checksum);
         assert_eq!(r.execute(&mem), ZioError::BadChecksum);
     }

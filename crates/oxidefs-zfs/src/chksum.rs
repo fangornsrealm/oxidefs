@@ -130,6 +130,24 @@ impl ZioCksum {
         }
         all
     }
+
+    /// The byte-swapped digest: each of the four 64-bit words is reversed
+    /// (`BSWAP_64`). This is the `ZIO_CHECKSUM_BSWAP` / `byteswap_uint64_array`
+    /// operation OpenZFS applies to a `zio_cksum_t` when the block pointer's
+    /// byte-order bit demands a big-endian interpretation on a little-endian
+    /// host (`include/sys/spa_checksum.h` L62, `module/zfs/dmu.c` L2948).
+    ///
+    /// The operation is an involution: `zc.bswap().bswap() == zc`.
+    #[must_use]
+    pub fn bswap(self) -> Self {
+        let w = self.as_words();
+        Self::from_words([
+            w[0].swap_bytes(),
+            w[1].swap_bytes(),
+            w[2].swap_bytes(),
+            w[3].swap_bytes(),
+        ])
+    }
 }
 
 impl fmt::Display for ZioCksum {
@@ -403,6 +421,118 @@ pub fn sha512_verify(data: &[u8], zc: ZioCksum) -> bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Big-endian (byte-order) conversion path — R7
+//
+// OpenZFS tags each block pointer with a byte-order bit (`BP_GET_BYTEORDER`,
+// `include/sys/spa.h` L476) recording whether the block was written on a
+// little-endian host (code `1`, `ZFS_HOST_BYTEORDER` on an LE host) or a
+// big-endian host (code `0`). `BP_SHOULD_BYTESWAP` (`spa.h` L636) is true on a
+// little-endian host when the bit is `0`. When true, the checksum is
+// computed with the **byteswap** variant (`ci_func[1]` in
+// `module/zfs/zio_checksum.c`) instead of the native one — and any
+// `zio_cksum_t` carried alongside (e.g. the `zio_eck_t` trailer) has its
+// 64-bit words byte-swapped.
+//
+// These functions are the little-endian-host forms of those variants. They
+// operate on the *host* byte buffer exactly as stored; the equivalence that
+// makes them interop-correct is (for fletcher4 / sha512):
+//
+//     variant_byteswap(host_bytes) == variant_native(byte-reversed stored)
+//
+// so a digest computed here over a big-endian-originated block matches the
+// one a big-endian host computed natively over the same bytes.
+// ─────────────────────────────────────────────────────────────────────
+
+/// Compute the **fletcher4 byteswap** checksum over `data`.
+///
+/// Port of `fletcher_4_scalar_byteswap` (`module/zcommon/zfs_fletcher.c`
+/// L344): identical to [`fletcher4_compute`] except each 32-bit word is added
+/// as `BSWAP_32(w)`. On a little-endian host that reads the words as
+/// big-endian — i.e. this equals the native fletcher4 over the same bytes
+/// with each 4-byte group reversed (`u32::from_be_bytes` words instead of
+/// `u32::from_le_bytes`). A trailing partial word is ignored, as in the
+/// native form.
+///
+/// ```
+/// use oxidefs_zfs::chksum::{fletcher4_compute, fletcher4_compute_byteswap};
+/// // Bytes `[01 02 03 04]`: native (little-endian) reads the word as
+/// // 0x04030201; the byteswap variant reads the same bytes as a
+/// // big-endian word, 0x01020304.
+/// let native = fletcher4_compute(&[0x01, 0x02, 0x03, 0x04]);
+/// let swapped = fletcher4_compute_byteswap(&[0x01, 0x02, 0x03, 0x04]);
+/// assert_eq!(native.as_words(), [0x04030201; 4]);
+/// assert_eq!(swapped.as_words(), [0x01020304; 4]);
+/// ```
+#[must_use]
+pub fn fletcher4_compute_byteswap(data: &[u8]) -> ZioCksum {
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    let mut c: u64 = 0;
+    let mut d: u64 = 0;
+
+    let n_words = data.len() / 4;
+    let mut i = 0;
+    while i < n_words {
+        let base = i * 4;
+        let w =
+            u32::from_be_bytes([data[base], data[base + 1], data[base + 2], data[base + 3]]) as u64;
+
+        a = a.wrapping_add(w);
+        b = b.wrapping_add(a);
+        c = c.wrapping_add(b);
+        d = d.wrapping_add(c);
+        i += 1;
+    }
+
+    ZioCksum::from_words([a, b, c, d])
+}
+
+/// Verify `data` against a fletcher4 byteswap digest `zc`.
+///
+/// Returns `true` if the recomputed byteswap checksum equals `zc`.
+#[must_use]
+pub fn fletcher4_verify_byteswap(data: &[u8], zc: ZioCksum) -> bool {
+    fletcher4_compute_byteswap(data) == zc
+}
+
+/// Compute the **SHA-512/256 byteswap** checksum of `data`.
+///
+/// Port of `abd_checksum_sha512_byteswap` (`module/zfs/sha2_zfs.c` L96):
+/// compute the native SHA-512/256 digest, then byte-swap each of the four
+/// 64-bit words (`BSWAP_64`). Equivalently, [`sha512_compute`] followed by
+/// [`ZioCksum::bswap`].
+///
+/// Note that SHA-256 needs **no** byteswap variant: OpenZFS registers the
+/// *same* function in both table slots (`module/zfs/sha2_zfs.c` L47-79 force
+/// the digest into canonical big-endian word order), so [`sha256_compute`]
+/// serves both native and swapped blocks.
+#[must_use]
+pub fn sha512_compute_byteswap(data: &[u8]) -> ZioCksum {
+    sha512_compute(data).bswap()
+}
+
+/// Verify `data` against a sha512 byteswap digest `zc`.
+///
+/// Returns `true` if the recomputed byteswap checksum equals `zc`.
+#[must_use]
+pub fn sha512_verify_byteswap(data: &[u8], zc: ZioCksum) -> bool {
+    sha512_compute_byteswap(data) == zc
+}
+
+/// Byte-swap an array of 64-bit words in place (`BSWAP_64` per word).
+///
+/// Port of `byteswap_uint64_array` (`module/zfs/dmu.c` L2948), used by OpenZFS
+/// to re-interpret a `zio_cksum_t` under a different byte order. The length
+/// is measured in words, so `buf` must be 8-byte aligned (it is: a slice of
+/// `u64`). This is an involution.
+///
+pub fn byteswap_uint64_array(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        *w = w.swap_bytes();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
@@ -626,5 +756,131 @@ mod tests {
         assert_eq!(ZioChecksum::Fletcher4.name(), "fletcher4");
         assert_eq!(ZioChecksum::Sha256.name(), "sha256");
         assert_eq!(ZioChecksum::Inherit.name(), "inherit");
+    }
+
+    // ── R7 — byte-order (big-endian) conversion path ─────────────────
+
+    /// Reverse a buffer's bytes within each 4-byte group (the transform that
+    /// maps a little-endian word stream to the big-endian word stream).
+    fn reverse_4_groups(b: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(b.len());
+        for chunk in b.chunks(4) {
+            out.extend(chunk.iter().rev());
+        }
+        out
+    }
+
+    #[test]
+    fn fletcher4_byteswap_known_vector() {
+        // Bytes `[01 02 03 04]`: native (little-endian word) reads 0x04030201;
+        // the byteswap variant reads the same bytes as a big-endian word, 0x01020304.
+        assert_eq!(
+            fletcher4_compute(&[0x01, 0x02, 0x03, 0x04]).as_words(),
+            [0x04030201; 4]
+        );
+        assert_eq!(
+            fletcher4_compute_byteswap(&[0x01, 0x02, 0x03, 0x04]).as_words(),
+            [0x01020304; 4]
+        );
+        assert!(fletcher4_verify_byteswap(
+            &[0x01, 0x02, 0x03, 0x04],
+            fletcher4_compute_byteswap(&[0x01, 0x02, 0x03, 0x04])
+        ));
+    }
+
+    #[test]
+    fn fletcher4_byteswap_differs_from_native_on_asymmetric_data() {
+        // On a non-palindromic word the two digests must differ (otherwise
+        // the byte-order bit would be meaningless).
+        let data = words(&[0xDEAD_BEEF, 0x1234_5678, 0xCAFEBABE]);
+        assert_ne!(fletcher4_compute(&data), fletcher4_compute_byteswap(&data));
+    }
+
+    #[test]
+    fn fletcher4_byteswap_cross_impl_invariant() {
+        // Core interop invariant: the byteswap variant over the host bytes
+        // equals the native fletcher4 over the same bytes with each 4-byte
+        // group reversed (i.e. native over big-endian word order).
+        let data = words(&[
+            0x0102_0304,
+            0xDEAD_BEEF,
+            0x1234_5678,
+            0xCAFEBABE,
+            0x00FF_00FF,
+        ]);
+        let swapped = fletcher4_compute_byteswap(&data);
+        let native_over_reversed = fletcher4_compute(&reverse_4_groups(&data));
+        assert_eq!(swapped, native_over_reversed);
+    }
+
+    #[test]
+    fn fletcher4_byteswap_verify_bitflip() {
+        let data = words(&[0xDEAD_BEEF, 0x1234_5678]);
+        let zc = fletcher4_compute_byteswap(&data);
+        assert!(fletcher4_verify_byteswap(&data, zc));
+        let mut bad = data.clone();
+        bad[2] ^= 0x40;
+        assert!(
+            !fletcher4_verify_byteswap(&bad, zc),
+            "single-bit flip must be detected"
+        );
+    }
+
+    #[test]
+    fn sha512_byteswap_equals_word_swapped_native() {
+        // The byteswap variant is exactly the native digest with its four
+        // 64-bit words byte-swapped (BSWAP_64).
+        let data: Vec<u8> = (0..256u16).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let native = sha512_compute(&data);
+        assert_eq!(sha512_compute_byteswap(&data), native.bswap());
+        assert_ne!(
+            sha512_compute_byteswap(&data),
+            native,
+            "digest is non-palindromic"
+        );
+        assert!(sha512_verify_byteswap(
+            &data,
+            sha512_compute_byteswap(&data)
+        ));
+        assert!(
+            !sha512_verify_byteswap(&data, native),
+            "byteswap digest differs from native"
+        );
+    }
+
+    #[test]
+    fn cksum_bswap_is_involution() {
+        let zc = fletcher4_compute(&words(&[1, 2, 3, 4, 5]));
+        assert_eq!(zc.bswap().bswap(), zc);
+        // Each word is independently byte-swapped.
+        let w = [0x0102_0304_0506_0708u64, 0, 0x8000_0000_0000_0000, 7];
+        let z = ZioCksum::from_words(w);
+        assert_eq!(
+            z.bswap().as_words(),
+            [
+                0x0807_0605_0403_0201,
+                0,
+                0x0000_0000_0000_0080,
+                0x0700_0000_0000_0000,
+            ]
+        );
+    }
+
+    #[test]
+    fn byteswap_uint64_array_involution() {
+        let mut buf = [1u64, 0x0102_0304_0506_0708, 0xFF];
+        let orig = buf;
+        byteswap_uint64_array(&mut buf);
+        // Each word is independently byte-swapped.
+        assert_eq!(
+            buf,
+            [
+                0x0100_0000_0000_0000,
+                0x0807_0605_0403_0201,
+                0xFF00_0000_0000_0000
+            ]
+        );
+        byteswap_uint64_array(&mut buf);
+        assert_eq!(buf, orig, "byte-swap is an involution");
     }
 }

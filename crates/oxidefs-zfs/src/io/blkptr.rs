@@ -247,6 +247,16 @@ pub struct BlkPtr {
     pub crypt: bool,
     /// `bp_dedup` — the dedup flag.
     pub dedup: bool,
+    /// `bp_byteorder` (bit 63 of `blk_prop`) — the block's byte order.
+    ///
+    /// OpenZFS stores the writing host's `ZFS_HOST_BYTEORDER` here (`1` on a
+    /// little-endian host, `0` on a big-endian host; `include/sys/spa.h`
+    /// L476/L629-636). It is exposed as a boolean **`true` = big-endian**
+    /// (i.e. the on-disk bit is *clear*). On this little-endian host that is
+    /// exactly the [`BlkPtr::should_byteswap`] condition: the checksum
+    /// algorithm must run its big-endian (byteswap) variant and any carried
+    /// `zio_cksum_t` / `zio_eck_t` words must be byte-swapped.
+    pub byteorder: bool,
     /// `blk_prop2` (reserved).
     pub prop2: u64,
     /// `blk_pad` (reserved).
@@ -272,6 +282,7 @@ impl BlkPtr {
         level: 0,
         crypt: false,
         dedup: false,
+        byteorder: false,
         prop2: 0,
         pad: 0,
         birth_word: [0; 2],
@@ -307,6 +318,18 @@ impl BlkPtr {
     #[must_use]
     pub const fn compress_typed(self) -> Option<ZioCompress> {
         ZioCompress::from_u8(self.compress)
+    }
+
+    /// `BP_SHOULD_BYTESWAP` (`include/sys/spa.h` L636): whether the checksum
+    /// must be computed with the big-endian (byteswap) variant.
+    ///
+    /// On a little-endian host (this build, rule #9) this is true exactly
+    /// when the block was written on a big-endian host — i.e. when the
+    /// on-disk byte-order bit is clear (`self.byteorder`). The native
+    /// (little-endian) data case (`byteorder == false`) needs no swap.
+    #[must_use]
+    pub const fn should_byteswap(self) -> bool {
+        self.byteorder
     }
 
     /// `blkptr_auth_buf_t` (`include/sys/zio_crypt.h`) — the 32 bytes of
@@ -350,6 +373,9 @@ impl BlkPtr {
             level: Self::bf64_get(p, 56, 5) as u8,
             crypt: p & (1 << 61) != 0,
             dedup: p & (1 << 62) != 0,
+            // `BP_GET_BYTEORDER` (bit 63): code 1 = little-endian, code 0 =
+            // big-endian. We expose `true` = big-endian, i.e. bit *clear*.
+            byteorder: p & (1 << 63) == 0,
             prop2: raw.blk_prop2,
             pad: raw.blk_pad,
             birth_word: raw.blk_birth_word,
@@ -373,6 +399,9 @@ impl BlkPtr {
         p |= ((self.level as u64) & 0x1F) << 56;
         p |= (if self.crypt { 1u64 } else { 0 }) << 61;
         p |= (if self.dedup { 1u64 } else { 0 }) << 62;
+        // `bp_byteorder` (bit 63): code 1 = little-endian (native on this LE
+        // host, `byteorder == false`), code 0 = big-endian (`byteorder == true`).
+        p |= if self.byteorder { 0 } else { 1u64 << 63 };
 
         BlkPtrRaw {
             blk_dva: [
@@ -541,6 +570,7 @@ mod tests {
             level: 3,
             crypt: false,
             dedup: true,
+            byteorder: false,
             prop2: 0xABCD,
             pad: 0,
             birth_word: [100, 0],
@@ -615,6 +645,34 @@ mod tests {
         let back = BlkPtr::from_raw(raw);
         assert_eq!(back.lsize, 1 << 20);
         assert_eq!(back.psize, 1 << 16);
+    }
+
+    #[test]
+    fn blkptr_byteorder_bit63_roundtrip() {
+        // `bp_byteorder` lives in bit 63 of `blk_prop`. On-disk code 1 =
+        // little-endian (`byteorder == false`), code 0 = big-endian
+        // (`byteorder == true`). Both must round-trip byte-identically and
+        // drive `should_byteswap` correctly on this LE host.
+        let le = BlkPtr {
+            byteorder: false,
+            ..BlkPtr::ZERO
+        };
+        let raw_le = le.to_raw();
+        assert!(raw_le.blk_prop & (1u64 << 63) != 0, "LE block: bit 63 set");
+        assert_eq!(BlkPtr::from_raw(raw_le), le);
+        assert!(!le.should_byteswap());
+
+        let be = BlkPtr {
+            byteorder: true,
+            ..BlkPtr::ZERO
+        };
+        let raw_be = be.to_raw();
+        assert!(
+            raw_be.blk_prop & (1u64 << 63) == 0,
+            "BE block: bit 63 clear"
+        );
+        assert_eq!(BlkPtr::from_raw(raw_be), be);
+        assert!(be.should_byteswap());
     }
 
     #[test]

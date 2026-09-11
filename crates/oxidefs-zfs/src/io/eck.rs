@@ -20,6 +20,17 @@ use crate::chksum::ZioCksum;
 /// `ZEC_MAGIC` — the magic identifying a valid `zio_eck_t`.
 pub const ZEC_MAGIC: u64 = 0x210da7ab10c7a11;
 
+/// `BSWAP_64(ZEC_MAGIC)` — the trailer magic as it appears in a
+/// big-endian-originated block read on a little-endian host.
+///
+/// OpenZFS encodes the block's byte order in the trailer magic itself:
+/// `zio_checksum_error_impl` (`module/zfs/zio_checksum.c` L481-504) sets
+/// `byteswap = (eck.zec_magic == BSWAP_64(ZEC_MAGIC))`. The magic is written
+/// host-endian, so a big-endian host's trailer reads as
+/// [`ZEC_MAGIC_BYTESWAPPED`] here, and both the `zio_cksum_t` words and the
+/// checksum variant are then byte-swapped.
+pub const ZEC_MAGIC_BYTESWAPPED: u64 = ZEC_MAGIC.swap_bytes();
+
 /// The C `zio_eck_t` — the on-disk embedded-checksum trailer. `#[repr(C)]`,
 /// 40 bytes, byte-identical to the OpenZFS C type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,10 +83,34 @@ impl ZioEck {
         }
     }
 
+    /// A trailer carrying the byte-swapped magic
+    /// ([`ZEC_MAGIC_BYTESWAPPED`]) over the given digest — the form a
+    /// big-endian-originated block presents on this little-endian host.
+    #[must_use]
+    pub const fn new_byteswapped(cksum: ZioCksum) -> Self {
+        Self {
+            magic: ZEC_MAGIC_BYTESWAPPED,
+            cksum,
+        }
+    }
+
     /// Returns `true` if the magic is valid.
     #[must_use]
     pub const fn is_valid(self) -> bool {
         self.magic == ZEC_MAGIC
+    }
+
+    /// `byteswap = (eck.zec_magic == BSWAP_64(ZEC_MAGIC))` — `true` when this
+    /// trailer's magic is the byte-swapped form, meaning the accompanying
+    /// checksum digest (and the algorithm variant) must be byte-swapped on
+    /// this little-endian host.
+    ///
+    /// A byte-swapped trailer is *not* reported by [`ZioEck::is_valid`] (which
+    /// matches the native magic); callers deciding byte order must check this
+    /// predicate first, mirroring `zio_checksum_error_impl`.
+    #[must_use]
+    pub const fn is_byteswapped(self) -> bool {
+        self.magic == ZEC_MAGIC_BYTESWAPPED
     }
 
     /// Decode from the raw C form.
@@ -162,5 +197,27 @@ mod tests {
     #[test]
     fn magic_value_matches_c() {
         assert_eq!(ZEC_MAGIC, 0x210da7ab10c7a11);
+    }
+
+    #[test]
+    fn magic_byteswapped_predicate() {
+        // The byte-swapped magic is exactly BSWAP_64 of the native magic, and
+        // the predicates distinguish the two forms (a byteswapped trailer is
+        // not reported as natively valid).
+        assert_eq!(ZEC_MAGIC_BYTESWAPPED, ZEC_MAGIC.swap_bytes());
+        assert_ne!(ZEC_MAGIC_BYTESWAPPED, ZEC_MAGIC);
+
+        let native = ZioEck::new(ZioCksum::ZERO);
+        assert!(native.is_valid());
+        assert!(!native.is_byteswapped());
+
+        let swapped = ZioEck::new_byteswapped(ZioCksum::ZERO);
+        assert!(swapped.is_byteswapped());
+        assert!(
+            !swapped.is_valid(),
+            "byteswapped magic is not the native magic"
+        );
+        // The digest is carried verbatim; only the magic differs.
+        assert_eq!(native.cksum, swapped.cksum);
     }
 }

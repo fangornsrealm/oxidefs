@@ -63,7 +63,7 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 | gang I/O (`zio_gang_*`) — multi-copy/raidz grouped writes (R8) | deferred | implemented: classic `zio_gang_set`/`start`/`stop`/`is_active` on the ZIO DAG + per-leg addressing + split/assemble (`io::gang`) | ✅ *(beyond plan)* |
 | DDT (dedup table) core (R8) | deferred | implemented: in-memory port of the OpenZFS DDT core over a `no_std` `BTreeMap` (`ddt::Ddt` `lookup`/`insert`/`remove`/`walk`/`stats` + `DdtKey`/`DdtEntry`/`DdtStats`); persistence, dedup-log, quota, histogram deferred | ✅ *(beyond plan)* |
 | `abd_t` multi-segment buffer (R8) | deferred | implemented: `ZioBuf` is multi-segment (`connect`/`split`/`num_segments`/`is_linear`) | ✅ *(beyond plan)* |
-| BE byte-order conversion | deferred | deferred (LE-only targets; §9 R7) | ➖ |
+| BE byte-order conversion | deferred | implemented: `blk_prop` bit-63 `byteorder` on `BlkPtr` + fletcher4/sha512 byteswap variants + eck magic predicate + ZIO dispatch (`chksum`/`io::blkptr`/`io::eck`/`io::zio`), std-thread tested | ✅ *(R7)* |
 
 **Bottom line:** the layer is a *working reference implementation* and already covers
 more of the optional-algorithm surface than the original plan required — including the
@@ -131,9 +131,11 @@ readable reference implementation** — not a fast one. (All rules below are
    HKDF/HMAC key derivation). The *remaining* options (AES-CCM; AES-192-GCM)
    are **recognized and rejected** with OpenZFS-identical error behavior, never
    misread (parity-blocked — see §5). See §4.3.
-9. **Little-endian only (for now).** Target **little-endian hosts** (x86_64,
-   aarch64-LE). The byte-order field/option is represented, but no byte-order
-   *conversion* path is implemented.
+9. **Little-endian native.** Target **little-endian hosts** (x86_64, aarch64-LE);
+   native little-endian is the on-the-wire default. The byte-order field is
+   represented (`BlkPtr.byteorder`) and the big-endian/byteswap *conversion*
+   path is implemented (R7): a `bp_byteorder` block is checksummed with the
+   big-endian variant rather than misread.
 10. **Optional tasks for `no_std`-crate-backed features.** Where a **pure-Rust
     `no_std` crate** already implements a ZFS feature, wire it up through the ZFS
     interface (a drop-in once the interface exists). §5 formalizes *how* to decide
@@ -201,13 +203,15 @@ The **status** column records what is shipped today.
 | Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point (decompress is inside the lz4 transform today) | ⏳ |
 | `subblock` (per-block fan-out + per-block checksum) | ✅ | `zio_wait` on a *specific* child subset (raidz select) | ➖ |
 | Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table): core `ddt_*` landed (R8, in-memory); ZIO read/write integration | ✅ (R8) core / ⏳ integration |
-| Root I/O (`zio_root`) + null I/O (`zio_null`) | ✅ | Byte-order (BE) conversion path (rule #9) | ➖ |
+| Root I/O (`zio_root`) + null I/O (`zio_null`) | ✅ | Byte-order (BE) conversion path (rule #9) | ✅ (R7) |
 
 **Feature posture (rules #6–#9):** the *full option surface* is known and
 recognized — checksums (fletcher4/sha256/sha512 implemented; the rest rejected),
 compress (lz4 implemented; the rest rejected), encrypt (AES-128/256-GCM
 implemented at the primitive level; the transform slot and AES-CCM/192 rejected),
-and **byte order (little-endian only; no conversion path)**. Only the necessary
+and **byte order** (little-endian native; the big-endian/byteswap conversion
+path is implemented — R7, so a `bp_byteorder` block is checksummed with the
+big-endian variant). Only the necessary
 transforms are implemented; unimplemented ones are rejected, never misread.
 
 The key mirror-coupling: **the parent's completion must support "wait for all
@@ -601,8 +605,9 @@ touches must byte-match:
    positions. ✅ (harden via §9 R9)
 4. **`blkptr_t` / `dva_t` bit-field layout** — `from_raw`/`to_raw` round-trip +
    full-surface (incl. unknown-checksum preservation) tests green. ✅
-5. **Byte order** — little-endian hosts only (rule #9); the byte-order field is
-   represented but no conversion path is implemented. ✅ (as planned)
+5. **Byte order** — little-endian native (rule #9); the byte-order field
+   (`blk_prop` bit 63) round-trips and the big-endian/byteswap conversion path is
+   implemented (R7: `should_byteswap` + fletcher4/sha512 byteswap variants). ✅
 
 The raw C-ABI mirror (§4.6) is what is written; the `from_raw`/`to_raw` pair is
 unit-tested to round-trip without changing a byte.
@@ -783,9 +788,48 @@ Blocked today: the only `no_std` CCM crate is fixed to a 13-byte nonce (OpenZFS
 uses 12) and there is no `no_std` 192-bit AES-GCM cipher. Implement only with a
 byte-compatible `no_std` crate or a vetted port; otherwise keep rejected (§5/§8).
 
-**R7 — Byte-order (BE) conversion path (➖, only if we must support BE hosts).**
-Rule #9 defers this for LE-only targets; the byte-order field is already
-represented. Add the conversion only when a BE target is in scope.
+**R7 — Byte-order (BE) conversion path (✅ done).**
+Rule #9 pins *native* little-endian as the on-the-wire default, but the
+big-endian/byteswap *conversion* path is now implemented so a `bp_byteorder`
+block is checksummed correctly on this LE host (rather than silently
+misread). It lands on the existing seams without a rewrite:
+- **`BlkPtr.byteorder`** (`io::blkptr`, the previously-dropped `blk_prop` bit 63
+  / `bp_byteorder`): `from_raw` / `to_raw` now round-trip the bit byte-
+  identically, and `should_byteswap()` is `BP_SHOULD_BYTESWAP` on this LE host
+  (true ⇔ the block is big-endian-originated). C: `include/sys/spa.h`
+  L476 (`BP_GET_BYTEORDER`) / L629-636 (`ZFS_HOST_BYTEORDER`,
+  `BP_SHOULD_BYTESWAP`).
+- **`chksum` byteswap variants** (pure Rust, `no_std`-safe):
+  `fletcher4_compute_byteswap` (port of `fletcher_4_scalar_byteswap`,
+  `zfs_fletcher.c` L344), `sha512_compute_byteswap` (port of
+  `abd_checksum_sha512_byteswap`, `sha2_zfs.c` L96 = native then `BSWAP_64` the
+  four words), `ZioCksum::bswap` and `byteswap_uint64_array` (the
+  `ZIO_CHECKSUM_BSWAP` / `byteswap_uint64_array` word swaps, `dmu.c` L2948 /
+  `spa_checksum.h` L62). SHA-256 needs **no** variant — C registers the *same*
+  function in both table slots (`sha2_zfs.c` L47-79 force canonical BE word
+  order), so `sha256_compute` serves both.
+- **`io::eck`**: `ZEC_MAGIC_BYTESWAPPED` (= `BSWAP_64(ZEC_MAGIC)`) plus
+  `ZioEck::is_byteswapped` / `new_byteswapped` — the "the trailer magic
+  encodes the byte order" rule (`zio_checksum_error_impl`, `zio_checksum.c`
+  L481-504).
+- **`io::zio`**: `cksum_of` / `checksum_transform` / `embedded_cksum` now
+  dispatch on `bp.should_byteswap()` (read *before* re-locking `bp`, per the
+  non-reentrant spinlock), running the byteswap variant in **both** Apply and
+  Revert so a big-endian block round-trips: `byteswap_variant(host_bytes) ≡
+  native(stored_bytes)` for fletcher4 and sha512.
+- **Deferred (DMU/SPA, Layer 2+):** the full raw-encrypt/dnode *data-swap*
+  write path (`dmu_ot_byteswap`, `zp_byteorder`, `zio.c` L5091-5104) — the
+  host-LE model here keeps the block bytes host-order and selects the digest
+  variant instead; the data-swap itself is the DMU/SPA concern.
+- **Tests (12 new, std):** `fletcher4_byteswap_known_vector`,
+  `fletcher4_byteswap_cross_impl_invariant`,
+  `fletcher4_byteswap_differs_from_native_on_asymmetric_data`,
+  `fletcher4_byteswap_verify_bitflip`, `sha512_byteswap_equals_word_swapped_native`,
+  `cksum_bswap_is_involution`, `byteswap_uint64_array_involution` (chksum);
+  `blkptr_byteorder_bit63_roundtrip` (blkptr); `magic_byteswapped_predicate`
+  (eck); `zio_write_read_byteswapped_fletcher4_roundtrip`,
+  `zio_write_read_byteswapped_sha512_roundtrip`,
+  `zio_read_wrong_byteorder_is_bad_checksum` (zio).
 
 **R8 — `abd_t` multi-segment / DDT / gang I/O (✅ done).**
 The `ZioBuf` + `Zio` seams are now in place, and R8 lands on them without a rewrite:
