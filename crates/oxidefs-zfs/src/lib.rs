@@ -69,6 +69,7 @@ pub use alloc::vec::Vec;
 
 pub mod chksum;
 pub mod compress;
+pub mod crypt;
 pub mod io;
 
 // Convenience re-exports.

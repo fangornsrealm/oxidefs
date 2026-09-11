@@ -48,6 +48,28 @@ regex = "1"
 sha2 = { version = "0.10", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
 
+# no_std-compatible encryption backends (Layer 1 optional task, rule #10):
+# RustCrypto `aes-gcm` (AES-GCM) — the OpenZFS (2.4.99) `SUN_CKM_AES_GCM` cipher
+# mode with the 12-byte IV / 16-byte tag OpenZFS uses (`ZIO_DATA_IV_LEN` /
+# `ZIO_DATA_MAC_LEN`) — plus `hkdf` + `hmac` (with `sha2`) for the `HKDF-SHA512`
+# / `HMAC-SHA512` key derivation OpenZFS uses in `zio_crypt.c`. All are
+# pure-Rust `no_std`. `default-features = false` keeps them off `std` (the
+# defaults pull `getrandom` / `rand_core`); `aes-gcm` re-enables the `aes`
+# block-cipher feature (which gates the `Aes…Gcm` aliases) and `alloc` (so its
+# `Ciphertext`/`Plaintext` are `Vec<u8>`).
+# NB: AES-CCM (the other OpenZFS cipher mode) is *not* wired — the only no_std
+# crate (`aes-ccm`) is fixed to a 13-byte nonce, which does not match OpenZFS's
+# 12-byte CCM nonce, so it cannot be used with byte-for-byte parity.
+# NB: pinned to the `digest 0.10` ecosystem (`sha2 0.10` / `hmac 0.12` /
+# `hkdf 0.12`) so the key-derivation primitives compose with the existing
+# `sha2 0.10` checksum code on one shared `digest` version.
+# NB: AES-192-GCM is *not* wired either — `aes-gcm 0.10` only ships the 128- and
+# 256-bit ciphers (no 192-bit variant), so there is no `no_std` 192-bit AES-GCM
+# crate to drop in. `ZIO_CRYPT_AES_192_GCM` stays recognized-but-rejected.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hmac = { version = "0.12", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+
 # Kernel-related (for build/test harness, not for the actual module)
 bindgen = "0.69"
 cc = "1"
