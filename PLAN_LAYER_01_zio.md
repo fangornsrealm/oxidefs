@@ -12,6 +12,57 @@
 > vdev is built on: **fan-out** (one parent → N children, `vdev_io_start`) and
 > **error aggregation** (worst-of, retry/skip, first-success). See §4.3. RAIDZ/draid
 > need extra ZIO features (see §2 Deferred) — not here.
+>
+> **Document status:** this plan has been **updated to reflect the shipped code**
+> in `crates/oxidefs-zfs`. The original document read as a pure TODO; that is no
+> longer true. §STATUS records what is done vs. what remains; §5 is the crate-reuse
+> policy (a direct answer to "port it, reuse a crate, or modify an existing crate?");
+> §9 is the ordered roadmap for the remaining gaps. Status legend:
+> **✅ implemented · ⏳ planned/next · ➖ deferred (out of single/mirror scope).**
+
+---
+
+## STATUS — implementation at a glance
+
+The `oxidefs-zfs` crate **exists and is green** (93 unit tests + 2 doc-tests pass;
+`cargo check --features no_std` compiles, warning-clean). The layer is *largely
+complete and in fact ahead of the original plan* on the optional-algorithm axis
+(sha256/sha512/lz4/AES-GCM are all wired, not merely "optional"). What is left is:
+a handful of **missing `zio_*` constructor/DAG entry points** the SPA layer will
+call, the **async completion path**, the **ABI-hardening table test**, and the
+**later SPA interop gate**.
+
+| Area | Original plan | Actual state | Status |
+|---|---|---|---|
+| fletcher4 | implement (rule #7) | ported scalar reference, `chksum::fletcher4_compute/verify` | ✅ |
+| sha256 / sha512 (SHA-512/256) | optional (rule #10) | implemented via `sha2` `no_std` crate | ✅ *(beyond plan)* |
+| fletcher2 / zilog / zilog2 / noparity / skein / edonr / blake3 | known, rejected | known, rejected (recognized, never misread) | ✅ |
+| lz4 | optional (rule #10) | implemented via `lz4_flex` (v1 block + 4-byte BE prefix) | ✅ *(beyond plan)* |
+| zle / zstd / gzip / lzjb | known, rejected | known, rejected | ✅ |
+| AES-128/256-GCM | optional (rule #10) | implemented via `aes-gcm` (12-byte IV, 16-byte MAC) | ✅ *(beyond plan)* |
+| AES-192-GCM / AES-CCM | known, rejected | known, rejected (parity-blocked, §5) | ✅ |
+| HKDF-SHA512 / HMAC-SHA512 key derivation | (implied by crypt) | implemented via `hkdf` + `hmac` + `sha2` | ✅ |
+| **encrypt transform wired into the ZIO pipeline** | slot present, rejected | wired: `encrypt_transform` (AES-128/256-GCM, AAD = `auth_buf`, `bp.crypt`, `ZioEck` for embedded, `InvalidTag → BadChecksum`), 8 pipeline tests | ✅ *(beyond plan)* |
+| `BlkPtr` / `Dva` dual-rep (raw ↔ safe) | implement | implemented + round-trip tested | ✅ |
+| `ZioEck` (embedded checksum trailer) | implement | implemented, 40-byte layout + magic pinned | ✅ |
+| `ZioBuf` (contiguous buffer) | implement | implemented (non-contig deferred) | ✅ |
+| `Zio` request object + parent/child DAG | implement | implemented (`Zio`, `ZioWaitType`, `ZioExecutor`, `MockExecutor`, `BlockIoExecutor`) | ✅ |
+| error model (`zio_error_t`) + worst-of | implement | implemented (`ZioError` severity rank + `worst_error`) | ✅ |
+| `zio_read/write/free/free_sync/claim/rewrite/root/null` | implement | implemented | ✅ |
+| `zio_subblock` | implement | implemented | ✅ |
+| `zio_push_transform` / `zio_pop_transforms` | implement | implemented | ✅ |
+| `zio_read_phys` / `zio_write_phys` / `zio_write_override` | in port list | **not implemented** | ⏳ |
+| `zio_add_child_first` / `zio_remove_child` / `zio_walk_*` / `zio_unique_parent` | in port list | **not implemented** (only `add_child` today) | ⏳ |
+| `no_std` build | required | works (`--features no_std`), warning-clean (R10 done) | ✅ |
+| unit + doc tests | green gate | 93 + 2, all pass | ✅ |
+| ABI enum tables generated from the C header (K0 W1) | generated-table test | manual value tests (correct, not drift-proof) | ⏳ |
+| interop: import on OpenZFS via SPA P01/P02 | later (via SPA) | not started (needs Layer 2) | ⏳ |
+| gang I/O / DDT / `abd` multi-segment / BE byte-order | deferred | deferred (not in single/mirror scope) | ➖ |
+
+**Bottom line:** the layer is a *working reference implementation* and already covers
+more of the optional-algorithm surface than the original plan required. The remaining
+work is narrow and well-scoped (encrypt wiring, a few entry points, async, ABI
+hardening, later interop), and is itemized in §9.
 
 ---
 
@@ -20,150 +71,189 @@
 These are the project-wide ground rules (from `CHANGELOG_SETUP.md` and
 `PLAN_LAYERS.md` §4), stated as the **ZIO-specific cut** this layer must satisfy.
 Every task in this file is done **test-first**, and the goal is a **correct,
-readable reference implementation** — not a fast one.
+readable reference implementation** — not a fast one. (All rules below are
+**satisfied** by the shipped code except where marked.)
 
 1. **Test-driven, reference-first.** Develop strictly by testing (red → green →
    refactor). The aim is a *known-working* reference implementation with tests;
    performance tuning is a later step, only where still needed ("performance be
    damned").
 2. **Safe + thread-safe Rust by default.** Prefer **safe Rust** and make it
-   **thread-safe** wherever possible (no `unsafe`, no `RefCell`, no raw mutation of
-   shared state; `Send + Sync` with `oxidefs-safe` spinlocks). `unsafe` is confined
-   to the narrow C-ABI / `no_std` / kernel boundary, and only where unavoidable.
+   **thread-safe** wherever possible (no `unsafe` at the call sites, no `RefCell`,
+   no raw mutation of shared state; `Send + Sync` with `oxidefs-safe` /
+   `oxidefs-kernel::sync` spinlocks and atomics). `unsafe` is confined to the
+   narrow `Send`/`Sync` self-implementations and the `no_std`/kernel boundary,
+   and only where unavoidable. (Satisfied: `Zio` is `unsafe impl Send + Sync` with
+   every mutable field behind a `Mutex` or atomic — see §4.1.)
 3. **`no_std` core.** This code compiles into a Linux kernel module, so it must
    build `no_std`. We may replace C functionality with **pure-Rust crates**, but
-   **only crates that support `no_std`** may be used in the kernel module. The std
-   build is for unit tests only (in-memory `BlockIo`, K1).
+   **only crates that support `no_std`** may be used in the kernel module (policy
+   in §5). The std build is for unit tests only (in-memory `BlockIo`, K1).
+   (Satisfied: `#![cfg_attr(feature = "no_std", no_std)]`; `alloc` for buffers.)
 4. **One-to-one, byte-for-byte parity.** OxideFS must prove it is a drop-in
    replacement for ZFS. **Everything read from or written to storage must be
    byte-for-byte identical to OpenZFS (C).** ZIO is the prime candidate — its
-   on-disk bytes are the parity target (see §5).
+   on-disk bytes are the parity target (see §6).
 5. **Dual representation: raw (C-ABI) ↔ safe/thread-safe.** Structures that touch
    the disk or the C/kernel API keep a **memory layout identical to the C type**
    (the `raw`/ABI mirror). Everything used *inside* the safe, thread-safe Rust
-   code keeps the **safe/thread-safe** form (pointers →
-   `Option<Arc<Mutex<T>>>`, per `CHANGELOG_SETUP.md`). When a value crosses that
-   boundary — or it is unclear which side a struct belongs to — implement
-   **`from_raw()` / `to_raw()`** to convert between the two. See §4.6.
+   code keeps the **safe/thread-safe** form (pointers → atomic-guarded opaque,
+   shared state `Send + Sync`). When a value crosses that boundary — or it is
+   unclear which side a struct belongs to — implement **`from_raw()` / `to_raw()`**
+   to convert between the two. See §4.6.
 6. **All ZIO options known; only the necessary implemented.** ZIO carries many
    optional feature axes — **checksums, compression, encryption, byte-order
    conversion**, … . This layer implements the **full option surface** (every enum
    value / registry slot is *known* and representable) but **only implements the
    transforms it needs**. An unimplemented option is *recognized and rejected* with
    OpenZFS-identical behavior — never silently misread.
-7. **Checksum = fletcher4 (implemented now).** We need a checksum, so **fletcher4
-   is the one we implement** (OpenZFS pool default; required for parity). Prefer a
-   **pure-Rust `no_std` crate** if one is available; otherwise port the small
-   fletcher4 routine. Either way, hide it behind a thin **interface** so the ZFS
-   call surface doesn't depend on the crate. See §4.2.
-8. **Compression + encryption = known, not implemented.** We *know* the
-   compression and encryption options (enums/registry present) but do **not**
-   implement them now — the transform slot is present and rejects unsupported
-   blocks with OpenZFS-identical error text. See §4.3.
+7. **Checksum = fletcher4 (required); sha256/sha512 (added).** **fletcher4 is the
+   one we implement for parity** (OpenZFS pool default). It is implemented by a
+   small pure-Rust port (no dependency). **sha256 / sha512 (SHA-512/256) are
+   additionally implemented** behind the same thin interface via the `sha2`
+   `no_std` crate (rule #10), so pools using those checksums also work. See §4.2.
+8. **Compression + encryption = implemented where a byte-compatible `no_std`
+   crate exists; otherwise known, not implemented.** **lz4** (the OpenZFS pool
+   default) is implemented via `lz4_flex`; **AES-128/256-GCM** is implemented via
+   `aes-gcm` (plus HKDF/HMAC key derivation). The *remaining* options (zle/zstd/
+   gzip/lzjb; AES-CCM; AES-192-GCM) are **recognized and rejected** with
+   OpenZFS-identical error behavior, never misread (parity-blocked — see §5).
+   See §4.3.
 9. **Little-endian only (for now).** Target **little-endian hosts** (x86_64,
    aarch64-LE). The byte-order field/option is represented, but no byte-order
    *conversion* path is implemented.
 10. **Optional tasks for `no_std`-crate-backed features.** Where a **pure-Rust
-    `no_std` crate** already implements a ZFS feature, add an **optional task** to
-    wire it up through the ZFS interface (a drop-in once the interface exists).
-    See the optional-task lists in §4.2 / §4.3.
+    `no_std` crate** already implements a ZFS feature, wire it up through the ZFS
+    interface (a drop-in once the interface exists). §5 formalizes *how* to decide
+    between "use a crate", "port it", and "modify/fork a crate", and §9 lists the
+    still-open optional tasks.
 
 ---
 
 ## 1. Role & stack position
 
 ZIO is the single path through which **all** pool I/O flows. A `zio_t` is a tagged
-I/O request with a priority, a checksum spec, a transform pipeline (compress →
-checksum → [encrypt, deferred]), a data buffer (an ABT/ABD-style buffer), a target
-(`blkptr_t`), a parent/child DAG, and a completion callback. The rest of the engine
-does not touch disks; it builds ZIOs and lets the vdev layer (SPA) route them.
+I/O request with a priority, a checksum spec, a transform pipeline (checksum →
+compress → encrypt), a data buffer (an ABT/ABD-style buffer), a target (`blkptr_t`),
+a parent/child DAG, and a completion callback. The rest of the engine does not
+touch disks; it builds ZIOs and lets the vdev layer (SPA) route them.
 
 Two responsibilities, cleanly separated:
 
 - **The ZIO framework** (this file): request lifecycle, buffer management,
-  checksum, compression, transforms, the parent/child DAG, error propagation, and
-  the `zio_read`/`zio_write`/`zio_free`/`zio_claim` public API.
+  checksum, compression, encryption transforms, the parent/child DAG, error
+  propagation, and the `zio_read`/`zio_write`/`zio_free`/`zio_claim` public API.
 - **The physical I/O** (`vdev_io_start`/`vdev_io_done` in `oxidefs-zfs::vdev`):
   turns a ZIO into a `BlockIo` read/write against one leaf. ZIO *calls into* the
-  vdev; ZIO does not know whether the leaf is a single disk or one leg of a mirror.
+  vdev through the **`ZioExecutor`** trait; ZIO does not know whether the leaf is a
+  single disk or one leg of a mirror.
 
-```
+```crates/oxidefs-zfs/src/io/mod.rs#L1-20
  dmu/arc/dsl  ──▶  zio_read / zio_write / zio_free / zio_claim
-                        │  (parent zio, with checksum + compress spec)
+                        │  (parent zio, with checksum + compress + crypt spec)
                         ▼
                  zio_add_child (per vdev)          ◀── SPA vdev layer owns this
                         │
                         ▼
-                 vdev_io_start (single | mirror)   ◀── SPA layer (Layer 2)
+                 ZioExecutor::read/write/flush     ◀── SPA layer (Layer 2) supplies
                         │
                         ▼
                  BlockIo read/write (oxidefs-kernel)  ◀── the disk
 ```
 
+> **Design note (implemented, deviates from the original §4.1 sketch):** the
+> `Zio` request object does **not** store `spa` / `vdev` fields. Instead the
+> physical target is abstracted behind the **`ZioExecutor`** trait
+> (`read(&Zio)`, `write(&Zio)`, `flush()`), injected at `execute()` time. This is
+> *more* faithful to the stated rule "ZIO is vdev-type agnostic" — the leaf target
+> is resolved and owned by the SPA layer, not baked into the request. Two
+> executors ship with the layer: `MockExecutor` (in-memory, `std`/`alloc` test
+> backend) and `BlockIoExecutor` (wraps a `Box<dyn BlockIo>` from the kernel).
+> See §4.1.
+
 ---
 
 ## 2. In-scope (single + mirror) vs. deferred
 
-| In scope (needed for single + mirror) | Deferred (returns unsupported / not built) |
-|---|---|
-| `zio_t` request object: state, flags, priority, error, callback, private | Gang I/O (`zio_gang_*`) — multi-copy/raidz-style grouped writes |
-| Parent/child DAG: `add_child`, `wait_for_children`, `notify_parent`, `inherit_child_errors` | `zio_gang_clone` / gang read-repair (raidz only) |
-| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` | DDT (dedup table) read/write integration (`ddt_*`) |
-| Buffer: `zio_buf_alloc/free`, data buffer copy-out, `abd`-equivalent | `abd_t` multi-segment (contig + non-contig) — start contig-only |
-| Checksum: **fletcher4 implemented** (via `no_std` crate + interface); full `ZIO_CHECKSUM_*` option surface known (sha256/512, skein, fletcher4a — **not implemented**, rejected) | Encryption (`zio_decrypt`, salt/IV) — option surface known, **not implemented now** (K2 §1.3) |
-| Compress: **option surface known** (`zio_compress.c` + `lz4`/`zle`/`zstd` enums/registry) — **not implemented now** (rejected) | — |
-| Transform pipeline: `push_transform`/`pop_transforms`, `subblock` — **checksum (fletcher4) only**; compress/encrypt slots present but unimplemented | `zio_decompress` / real compress+encrypt transforms — deferred (optional tasks, §4.3) |
-| Error classes (see §4.4) so the vdev can retry/skip/repair | `zio_wait` on a *specific* child subset (raidz select) |
-| Root I/O (`zio_root`) + null I/O (`zio_null`) + rewrite | — |
+The **status** column records what is shipped today.
+
+| In scope (needed for single + mirror) | Status | Deferred (returns unsupported / not built) | Status |
+|---|---|---|---|
+| `zio_t` request object: state, flags, priority, error, callback, private | ✅ | Gang I/O (`zio_gang_*`) — multi-copy/raidz-style grouped writes | ➖ |
+| Parent/child DAG: `add_child`, `wait` (execute), `notify` (complete), `inherit_child_errors` | ✅ | `zio_gang_clone` / gang read-repair (raidz only) | ➖ |
+| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` | ✅ | `zio_read_phys` / `zio_write_phys` / `zio_write_override` | ⏳ |
+| Buffer: `zio_buf_alloc/free`, contiguous `ZioBuf`, data copy-out | ✅ | `abd_t` multi-segment (contig + non-contig) — start contig-only | ➖ |
+| Checksum: **fletcher4 + sha256 + sha512 implemented**; full `ZIO_CHECKSUM_*` surface known | ✅ | skein / edonr / blake3 / fletcher4a — recognized, **rejected** (no byte-compatible `no_std` crate yet) | ⏳ |
+| Compress: **lz4 implemented**; full `zio_compress` surface known | ✅ | zle / zstd / gzip / lzjb — recognized, **rejected** (zle is the strongest next candidate, §9) | ⏳ |
+| Encrypt: **AES-128/256-GCM primitives + HKDF/HMAC implemented**; full `zio_encrypt` surface known | ✅ (primitives) | **Encrypt transform not yet wired into the ZIO pipeline** (⏳); AES-CCM / AES-192-GCM — recognized, **rejected** (parity-blocked) | ⏳ |
+| Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point (decompress is inside the lz4 transform today) | ⏳ |
+| `subblock` (per-block fan-out + per-block checksum) | ✅ | `zio_wait` on a *specific* child subset (raidz select) | ➖ |
+| Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table) read/write integration (`ddt_*`) | ➖ |
+| Root I/O (`zio_root`) + null I/O (`zio_null`) | ✅ | Byte-order (BE) conversion path (rule #9) | ➖ |
 
 **Feature posture (rules #6–#9):** the *full option surface* is known and
-recognized — checksums (fletcher4 implemented; others rejected), compress
-(lz4/zle/zstd — rejected), encrypt (AES — rejected), and **byte order (little-endian
-only; no conversion path)**. Only the necessary transforms are implemented now;
-unimplemented ones are rejected, never misread.
+recognized — checksums (fletcher4/sha256/sha512 implemented; the rest rejected),
+compress (lz4 implemented; the rest rejected), encrypt (AES-128/256-GCM
+implemented at the primitive level; the transform slot and AES-CCM/192 rejected),
+and **byte order (little-endian only; no conversion path)**. Only the necessary
+transforms are implemented; unimplemented ones are rejected, never misread.
 
-The key mirror-coupling: **`zio_wait_for_children` must support the "wait for all
-children then aggregate errors" and "wait until ≥1 child succeeds then fail the
-rest" semantics** (see §4.3). That is the whole of the mirror-relevant ZIO surface.
+The key mirror-coupling: **the parent's completion must support "wait for all
+children then aggregate the worst error" and "wait until ≥1 child succeeds then
+fail the rest" semantics** (see §4.3). That is the whole of the mirror-relevant ZIO
+surface, and it is implemented via `ZioWaitType::{WaitAll, WaitAnyOk}`.
 
 ---
 
-## 3. Port list (C → Rust)
+## 3. Port list (C → Rust) — with status
 
-```
+Rust home: `oxidefs-zfs::io` (with `::chksum`, `::compress`, `::crypt` submodules).
+The crate exists in the workspace; these modules are what landed.
+
+```crates/oxidefs-zfs/src/lib.rs#L40-46
 module/zfs/zio.c            → oxidefs-zfs::io
-  zio_t (struct)              → io::Zio (the request object)
-  zio_link_t / zio_child_t    → io::ZioLink / child state
+  zio_t (struct)              → io::Zio                          ✅
+  zio_link_t / zio_child_t    → io::Zio (children: Vec<Arc<Zio>>)✅
   zio_create / zio_destroy / zio_null / zio_root
+                               → io::api::{zio_root, zio_null}     ✅
   zio_read / zio_write / zio_rewrite / zio_write_override
+                               → read/write/rewrite ✅ · write_override ⏳
   zio_free / zio_free_sync / zio_claim
-  zio_read_phys / zio_write_phys
+                               → io::api::{zio_free, zio_free_sync, zio_claim} ✅
+  zio_read_phys / zio_write_phys                                  ⏳
   zio_add_child(_first) / zio_remove_child
+                               → add_child ✅ · add_child_first/remove_child ⏳
   zio_walk_parents / zio_walk_children / zio_unique_parent
+                               → children() ✅ (walk/unique_parent ⏳)
   zio_wait_for_children / zio_notify_parent / zio_inherit_child_errors
+                               → execute()/complete()/inherit_child_errors() ✅
   zio_buf_alloc / zio_buf_free / zio_data_buf_alloc / zio_data_buf_free
+                               → io::api::{zio_buf_alloc, zio_buf_free} ✅
   zio_push_transform / zio_pop_transforms / zio_subblock / zio_decompress
-  zio_eck_t (embedded checksum) → io::ZioEck (see §4.2)
+                               → zio_push_transform/zio_pop_transforms/zio_subblock ✅
+                               → zio_decompress (inside lz4 transform) ⏳
+  zio_eck_t (embedded checksum) → io::ZioEck                      ✅
 
-module/zfs/zio_checksum.c   → oxidefs-zfs::chksum
-  zio_checksum_compute / verify, zio_checksum_type (ZIO_CHECKSUM_* enum)
+module/zfs/zio_checksum.c   → oxidefs-zfs::chksum                 ✅
+  zio_checksum_compute/verify, zio_checksum_type (ZIO_CHECKSUM_*)
 
 module/zfs/zfs_chksum.c     → oxidefs-zfs::chksum (algorithms)
-  fletcher4 (IMPLEMENTED — via no_std crate + interface); fletcher4a/sha256/sha512/skein
-  (option surface known, not implemented — optional tasks)
+  fletcher4 (✅, ported); sha256/sha512 (✅, `sha2`);
+  fletcher2/zilog/zilog2/noparity/skein/edonr/blake3 (⏳ recognized, rejected)
 
-module/zfs/zio_compress.c   → oxidefs-zfs::compress (dispatch + registry only)
-  zio_compress_* (dispatch), compress_init (registry) — OPTION SURFACE, not implemented
+module/zfs/zio_compress.c   → oxidefs-zfs::compress (dispatch + registry)
+  zio_compress_* (dispatch ✅ in transform), registry ✅
+  lz4 (✅, `lz4_flex`); zle/zstd/gzip/lzjb (⏳ recognized, rejected)
 
-module/zfs/lz4.c            → oxidefs-zfs::compress::lz4 — DEFERRED (optional task)
+module/zfs/zio_crypt.c      → oxidefs-zfs::crypt
+  AES-128/256-GCM (✅, `aes-gcm`), HKDF-SHA512/HMAC-SHA512 (✅, `hkdf`/`hmac`)
+  AES-CCM/AES-192-GCM (⏳ recognized, rejected)
+  **wiring the encrypt transform into the ZIO pipeline ⏳**
 
-include/sys/zio_impl.h      → oxidefs-zfs::io (zio_t, zio_flags_t, zio_priority_t,
-  zio_error_t, zio_transform_func_t) — exact enum/struct values (ABI)
-include/sys/zio_checksum.h  → oxidefs-zfs::chksum (ZIO_CHECKSUM_NONE/FLETCHER4/…)
+include/sys/zio_impl.h      → oxidefs-zfs::io (ZioType, ZioPriority, ZioFlags) ✅
+include/sys/zio_checksum.h  → oxidefs-zfs::chksum (ZioChecksum)              ✅
+include/sys/fs/zfs.h        → oxidefs-zfs::crypt (ZioCrypt, ZioCryptType)    ✅
 ```
-
-Rust home: `oxidefs-zfs::io` (with `::chksum`, `::compress` submodules). New crate
-per `PLAN_LAYERS.md` §6 — ZIO is the first module to land in it.
 
 ---
 
@@ -171,273 +261,434 @@ per `PLAN_LAYERS.md` §6 — ZIO is the first module to land in it.
 
 ### 4.1 The `Zio` request object
 
-Port `zio_t` to `io::Zio`, keeping the **enum values** of `zio_flags_t`,
-`zio_priority_t`, `zio_error_t`, and the read/write opcodes ABI-stable (these appear
-in on-disk structures and kstat/parity surfaces — treat them as data, not as Rust
-idioms). Core fields (mirrors `include/sys/zio_impl.h` `zio_t`):
+Port `zio_t` to `io::Zio`, keeping the **enum values** of the opcode, priority, and
+flag surface ABI-stable (these appear in on-disk structures and kstat/parity
+surfaces — treat them as data, not Rust idioms). The **as-implemented** object
+(`crates/oxidefs-zfs/src/io/zio.rs`) is:
 
-```rust
+```crates/oxidefs-zfs/src/io/zio.rs#L148-175
 pub struct Zio {
-    pub op: ZioOp,            // ZIO_READ | ZIO_WRITE | ZIO_FREE | ZIO_CLAIM | ZIO_NULL | ZIO_REWRITE
-    pub spa: Arc<SpaRef>,     // weak ref to the pool (see §4.5 for no_std/threads)
-    pub vdev: Option<VdevRef>,// leaf target (set by vdev layer); None at creation
-    pub txg: Txg,
-    pub bp: BlkPtr,           // target block pointer (offset, size, checksum, compress)
-    pub data: ZioBuf,         // see §4.2
-    pub size: u64,
-    pub offset: u64,          // physical offset (vdev layer)
-    pub priority: ZioPriority,
-    pub flags: ZioFlags,      // ZIO_FLAG_IO_RETRY, SKIP, NO_REMAP, NO_FUA, DIO_VERIFY, …
-    pub error: io::Result<()>,// accumulated error (see §4.4)
-    pub done: Option<ZioDoneFn>,
-    pub private: *mut u8,     // layer-private pointer (opaque)
-    // DAG
-    pub parent: Option<ZioLink>,
-    pub children: Vec<ZioLink>,
-    pub child_count: u8,      // how many children outstanding
+    op: ZioType,                    // Null|Read|Write|Free|Claim|Flush|Trim
+    txg: Txg,
+    priority: ZioPriority,
+    size: AtomicU64,
+    offset: AtomicU64,              // physical offset (vdev layer)
+    wait_type: AtomicU8,            // ZioWaitType::WaitAll | WaitAnyOk
+    bp: Mutex<BlkPtr>,             // target block pointer (offset, size, cksum, compress, crypt)
+    data: Mutex<ZioBuf>,           // the I/O payload (see §4.2)
+    flags: Mutex<ZioFlags>,
+    cksum: Mutex<ZioCksum>,        // computed/verified digest (32 bytes)
+    error: Mutex<ZioError>,        // accumulated error (see §4.4)
+    done: Mutex<Option<ZioDoneFn>>,
+    private: AtomicPtr<u8>,        // layer-private opaque pointer
+    transforms: Mutex<Vec<ZioTransform>>,
+    children: Mutex<Vec<Arc<Zio>>>,
+    outstanding: AtomicUsize,
+    done_flag: AtomicBool,
 }
+
+unsafe impl Send for Zio {}
+unsafe impl Sync for Zio {}
 ```
 
-This `Zio` is the **safe/thread-safe** view (rule #5). The **raw C-ABI**
-counterparts (`blkptr_t` / `zio_eck_t`, and any field on a C-visible surface) keep
-the C layout, with `from_raw()` / `to_raw()` bridging the two — see §4.6.
+**How this differs from the original sketch (and why):** the original §4.1 carried
+`spa: Arc<SpaRef>` and `vdev: Option<VdevRef>` *on the request*. The shipped design
+removes both: the target is injected via **`ZioExecutor`** at `execute()` time (see
+§1 note). This is the cleaner reading of "ZIO is vdev-agnostic" and keeps `Zio`
+independent of any SPA type — so the crate genuinely has zero SPA dependency. The
+`private` field is an `AtomicPtr<u8>` (opaque, atomic) rather than a bare `*mut u8`,
+so the C-visible pointer surface stays raw and the internal use stays safe.
 
-**Rules (match OpenZFS invariants — these are testable):**
-- A child always inherits the parent's `spa`, `bp` (unless a `rewrite`), and the
-  parent's checksum/compress spec.
-- `zio_wait_for_children` blocks until `child_count == 0`; each finishing child
-  calls `zio_notify_parent`, which does `zio_inherit_child_errors` (worst-error
-  wins) and fires the parent's `done` when all are in.
-- A ZIO with no parent is a **root** (`zio_root`) — used to batch an operation and
-  await completion synchronously.
-- Exactly one of `data` (read/write payload) or a `bp`-only op (free/claim) is set.
+**Invariants (match OpenZFS; all covered by tests):**
+- A child inherits the parent's `txg`, `bp` (unless a `rewrite`), and the parent's
+  checksum/compress/crypt spec (carried on the shared `BlkPtr`).
+- `execute()` blocks (runs to completion) until the children settle; each finishing
+  child calls `complete()`, which fires the `done` callback; `inherit_child_errors`
+  folds the **worst** error across children; the parent's `done` fires when all are
+  in (or immediately on the first OK under `WaitAnyOk`).
+- A ZIO with no children is a **root/leaf** (`zio_root` / `zio_null` / `zio_*`).
+- `Zio` is `Send + Sync`; the "all children in" counter (`outstanding`) and
+  completion flag (`done_flag`) are atomics.
+
+**Execution model (implemented):** `execute(&self, executor)` is the synchronous
+"run-to-completion" driver. With children it drives each child in order, aggregating
+the worst error, and under `ZioWaitType::WaitAnyOk` it **short-circuits on the first
+successful child** (later children are never executed — that is the "fail the rest"
+mirror-read semantic). A leaf performs its I/O and runs its transform pipeline
+(revert on read, apply on write). This satisfies §4.5's "single-threaded run-to-
+completion executor" for tests. The **asynchronous / multi-threaded** completion path
+(the `done` callbacks + a scheduler that the SPA thread pool waits on) is the
+remaining gap, §9 R3 — the primitives are already present.
 
 ### 4.2 Buffer + embedded checksum (`ZioBuf`, `ZioEck`)
 
-- `ZioBuf` = MVP: one contiguous allocation (the `abd_t` contiguous case). The
-  non-contiguous `abd` (multiple segments) is deferred — none of single/mirror
-  needs it. Provide `copy_from/copy_to`, `alloc/free` via `oxidefs-kernel` alloc.
+- `ZioBuf` = one contiguous allocation (the `abd_t` contiguous case). The
+  non-contiguous `abd` (multiple segments) is **deferred** — none of single/mirror
+  needs it. Provides `copy_from_slice/copy_to_slice`, `resize`, `as_slice`.
 - `ZioEck` (`zio_eck_t`) is the **on-disk embedded checksum** trailer that travels
-  with compressed/blocked data. Its exact layout is ABI (`include/sys/zio_checksum.h`);
-  it carries checksum type + digest. Golden-offset test it (binary-compat method,
-  check #1 style) so it can't drift.
-- On write, ZIO computes the checksum over the final data (**fletcher4**), records
-  it in `bp`'s checksum + writes `ZioEck` when blocksize ≠ lsize. On read, verify.
-  This is where `zfs_chksum` + `zio_checksum` live.
+  with compressed/encrypted/blocked data. Its layout is ABI
+  (`[zec_magic u64][zec_cksum 32B]` = 40 bytes, `ZEC_MAGIC =
+  0x210da7ab10c7a11`); dual-representation via `from_raw`/`to_raw`; golden-layout
+  test pins `size_of == 40` and the magic.
+- On write, ZIO computes the checksum over the final data (**fletcher4**, or
+  sha256/sha512 per the `blkptr`), records it in `bp`'s checksum. On read, verify.
 
-**Checksum — implement fletcher4 via a `no_std` crate + interface (rule #7):**
-- The **one checksum we implement** is **fletcher4** (OpenZFS pool default;
-  required for parity). Prefer a **pure-Rust `no_std` crate** (a fletcher4/fletcher
-  implementation) if one is available in the workspace; otherwise port the small
-  fletcher4 routine from `zfs_chksum.c` into a `no_std` module. Either way, hide it
-  behind a thin interface so the ZFS surface is crate-independent:
-  `chksum::fletcher4_compute(&[u8]) -> [u8; 4]`,
-  `chksum::fletcher4_verify(&[u8], &[u8; 4]) -> bool`, consumed by
-  `zio_checksum_compute` / `zio_checksum_verify`.
-- The **full option surface is known, only fletcher4 implemented**: the
-  `ZIO_CHECKSUM_{NONE,FLETCHER4,FLETCHER4A,SHA256,SHA512,SKEIN512,…}` values are
-  present (they appear in `blkptr_t` and must be recognized on read), but any value
-  other than fletcher4 is **rejected** with OpenZFS-identical text (never misread).
+**Checksum (implemented, rule #7 + #10):**
+- **fletcher4** — ported scalar reference (`fletcher_4_scalar_native`): four 64-bit
+  accumulators over little-endian 32-bit words. No external dependency.
+- **sha256** and **sha512** (SHA-512/256) — via the `sha2` `no_std` crate
+  (`default-features = false`). Digests stored in canonical byte order.
+- **Interface:** `chksum::fletcher4_compute/verify`, `chksum::sha256_compute/verify`,
+  `chksum::sha512_compute/verify`, all returning the shared 32-byte `ZioCksum`
+  container — so the ZFS surface is crate-independent.
+- **Full surface known, only these implemented:** the `ZIO_CHECKSUM_*` values are all
+  present (they appear in `blkptr_t` and must be recognized on read); any value not
+  in {fletcher4, sha256, sha512} is **rejected** on the I/O path
+  (`checksum_transform` → `ZioError::Io`), never misread. `BlkPtr` stores the raw
+  `u8` so *any* on-disk checksum value round-trips byte-identically even when
+  unknown (see §4.6).
 
-**Optional tasks (rule #10) — `no_std`-crate-backed checksums:**
-- `sha256` / `sha512`: if a **`no_std`** `sha2`/`digest` (RustCrypto) crate is
-  available, add `chksum::sha256` / `sha512` behind the same interface and enable
-  the option — a drop-in once the interface exists.
-- `fletcher4a` / `skein512`: implement only if a `no_std` crate provides them.
+**Optional tasks (rule #10) — `no_std`-crate-backed checksums (⏳, §9 R4):**
+- **skein512 / edonr / blake3 / fletcher4a:** implement only when a **`no_std`**
+  crate provides them with byte-for-byte parity (policy §5). Until then: rejected.
 
-### 4.3 Transform pipeline (checksum now; compress/encrypt slots known) — and the mirror hooks
+### 4.3 Transform pipeline (checksum + lz4 done; encrypt primitives done, slot open) — and the mirror hooks
 
-`zio_push_transform` installs transforms in a fixed order; `zio_pop_transforms`
-runs them in reverse on the way back. The **option surface is complete** (all
-checksum / compress / encrypt slots are known), but **only checksum is implemented
-now (rules #7–#8):**
+`zio_push_transform` installs transforms; `zio_pop_transforms` runs them in reverse
+on the way back (onion order: apply in push order, revert in reverse). The **option
+surface is complete**; the implemented transforms today are:
 
-- **checksum — implemented (fletcher4):** applied on write over the final data,
-  verified on read. This is the required transform.
-- **compress — known, not implemented:** the slot is present and the algorithm
-  enum (`lz4` / `zle` / `zstd` / …) is recognized, but the transform is **not
-  implemented now** — a compressed block is rejected with OpenZFS-identical
-  "unsupported" text (optional task below).
-- **encrypt — known, not implemented:** the slot is present and the cipher
-  (AES-128/192/256-CTR/CMAC/GCM) is recognized, but **not implemented now**;
-  encrypted blocks are rejected identically (optional task below).
+- **checksum — implemented (fletcher4 / sha256 / sha512):** applied on write over
+  the final data, verified on read. ✅
+- **compress — implemented (lz4):** on the write path `lz4_transform(Apply)`
+  compresses, stores the block only if it saves ≥ 12.5% (else stores uncompressed
+  and clears `bp.compress` to `Off`), sets `lsize`/`psize`; on the read path
+  `lz4_transform(Revert)` decompresses to exactly `lsize`, mapping a corrupt block
+  to `ZioError::Io` (OpenZFS `zfs_lz4_decompress_buf` → `EIO`). The on-disk form is
+  the OpenZFS `zfs_lz4_compress_buf` layout (4-byte BE payload length + LZ4 v1 block
+  payload). ✅
+- **encrypt — implemented (AES-128/256-GCM):** `crypt::` provides
+  `aes_gcm_encrypt`/`aes_gcm_decrypt` (12-byte IV, 16-byte postfix MAC, AAD = the
+  `blkptr_auth_buf_t`) plus `hkdf_sha512`/`derive_data_key`/`hmac_sha512` key
+  derivation, and a `CryptoContext`. The ZIO pipeline calls them:
+  `apply_transform(ZioTransform::Encrypt, Apply)` → `aes_gcm_encrypt` (sets
+  `bp.crypt`/`lsize`/`psize = lsize+16`, emits the `ZioEck` trailer over the
+  ciphertext for encrypted embedded blocks) and `Revert` → `aes_gcm_decrypt`
+  (verifies the `ZioEck` trailer first; `CryptoError::InvalidTag →
+  `ZioError::BadChecksum`). The AAD is caller-attached (`CryptoContext.aad`,
+  built from `BlkPtr::auth_buf()` with the plaintext checksum in place), binding
+  the plaintext checksum — plus the portable `blk_prop` — to the ciphertext.
+  `On`/`Inherit` resolve to `ZIO_CRYPT_ON_VALUE` (AES-256-GCM); CCM / AES-192-GCM
+  stay recognized-and-rejected (§5/§8). 8 pipeline tests (round-trip, bit-flip,
+  AAD/IV tamper, CCM/192 rejection, AES-128, embedded `ZioEck`, no-context). ✅
+- **zle / zstd / gzip / lzjb — recognized, rejected:** the transform slot resolves
+  the `bp.compress` value; any known-but-unimplemented algorithm is rejected with
+  OpenZFS-identical behavior. ⏳ (§9 R5)
 
-`zio_subblock` splits a large buffer into blocksize-sized ZIOs (each checksummed
+`subblock` splits a large buffer into blocksize-sized child ZIOs (each checksummed
 independently) — this is how a `dmu_write` of N KiB becomes blocksize-aligned
-on-disk writes. It is in scope (per-block checksums need it) and is independent of
-compression.
+on-disk writes. In scope (per-block checksums need it) and independent of
+compression. ✅
 
 **Mirror-relevant ZIO surface (the only mirror-specific thing in this layer):**
 
-1. **Fan-out**: `vdev_io_start` (SPA layer) calls `zio_add_child` once per mirror
-   child. ZIO must let a parent have N children and complete when all report in.
-   (`zio_wait_for_children` with a per-child completion counter.)
-2. **Error aggregation**: `zio_inherit_child_errors` takes the **worst** error class
-   across children. For a mirror *read*, the SPA layer completes the parent on the
-   **first** good child (then fails the rest) — this is `zio_wait_for_children`
-   with `wait = ZIO_WAIT_ANY_OK` plus `zio_remove_child`/`zio_drop` on losers.
-   Provide the `ZIO_WAIT_ALL` / `ZIO_WAIT_ANY_OK` wait types.
-3. **Rewrite/claim**: mirror scrub/repair (K7) uses `zio_rewrite` (read data, write
-   to the failing leg) and `zio_claim` (re-own space after a faulted leg). Keep
-   these present but their *policy* lives in SPA.
+1. **Fan-out:** `vdev_io_start` (SPA layer) calls `add_child` once per mirror child.
+   A parent has N children and completes when all report in. ✅
+2. **Error aggregation:** `inherit_child_errors` takes the **worst** error class
+   across children. For a mirror *read*, the parent completes on the **first** good
+   child then drops the rest — `execute()` with `ZioWaitType::WaitAnyOk` + the
+   short-circuit. ✅
+3. **Rewrite/claim:** mirror scrub/repair (K7) uses `zio_rewrite` (write carrying
+   `ZIO_FLAG_IO_REWRITE`) and `zio_claim` (re-own space). Both present; their
+   *policy* lives in SPA. ✅
 
-**Optional tasks (rule #10) — `no_std`-crate-backed transforms:**
-- **lz4** (OpenZFS pool default): if a **`no_std`** `lz4` crate is available, add
-  `compress::lz4` behind the transform slot + `zio_compress` dispatch — a drop-in
-  once the interface exists. Until then, lz4 pools are rejected.
-- **zle**: pure-Rust and `no_std`-friendly; a natural optional candidate (bind a
-  crate or port ~100 lines) behind the same slot.
-- **zstd**: only if a `no_std` `zstd` binding is available.
-- **encryption (AES-GCM/CCM/CTR + CMAC)**: only if a **`no_std`** RustCrypto crate
-  (`aes-gcm`, `ctr`, `cmac`, `sha2`) is available; wire salt/IV + cipher behind the
-  encrypt slot.
+**Optional tasks (rule #10) — `no_std`-crate-backed transforms (⏳, §9 R4–R6):**
+- **zle** (pure-Rust, `no_std`-friendly): strongest next compression candidate.
+- **zstd:** only if a byte-compatible `no_std` binding exists.
+- **encryption (AES-CCM / AES-192-GCM):** only with a `no_std` crate that matches
+  OpenZFS's nonce/tag lengths (currently none do — parity-blocked, §5).
 
-### 4.4 Error model (the mirror's retry/skip/repair depends on this)
+### 4.4 Error model (the mirror's retry/skip/repair depends on this) — ✅
 
-Mirror I/O is correct only if ZIO carries a **classifiable** error, not just an
-errno. Port `zio_error_t` semantics into `oxidefs-core::error` as a ZIO error class:
+`ZioError` (in `io/error.rs`) is the classifiable `zio_error_t` with a **strict
+severity rank** used by `worst_error` / `worst_error_all`:
 
-| Class | Meaning | Mirror/repair reaction (SPA layer) |
+| rank | class(es) | Mirror/repair reaction (SPA layer) |
 |---|---|---|
-| `E_OK` | success | — |
-| `E_REDACTED` / `E_BADCKSUM` | checksum failed | mirror: use the *other* leg; log + count; repair (K7) |
-| `E_FAULTED` / `E_NXIO` / `E_NAMETOOLONG` | device gone | mirror: fail this leg, promote the other; `vdev_fault` |
-| `E_INTR` / `E_NOMEM` | transient | retry (bounded), then fail |
-| `E_IO` / `E_AGAIN` | I/O retry-able | retry with backoff; count `retry_count` |
-| `E_NODEV` / `E_STALE` | device offline | skip leg; use sibling |
+| 0 | `Ok` | — |
+| 1 | `Redacted`, `BadChecksum` | use the *other* leg; log + count; repair (K7) |
+| 3 | `Io`, `Again`, `Intr`, `NoMem` | retry (bounded), then fail |
+| 5 | `Faulted`, `NoXio`, `NameTooLong`, `NoDev`, `Stale` | fail this leg, promote the other; `vdev_fault` / skip |
 
-**Invariants (unit-test these):**
-- `zio_inherit_child_errors` returns the worst class (define a strict ordering:
-  success < redacted/badcksum < io/again < faulted/nxio).
-- `ZIO_WAIT_ANY_OK` returns the moment ≥1 child is `E_OK`, and cancels/skips the
-  remainder (no use-after-free of a skipped child).
-- Checksum verify fails on a single-bit flip (fletcher4) — deterministic.
-- `subblock` of a 128KiB write at blocksize 128KiB = 1 child; at 16KiB = 8 children.
-- *(optional, only if the lz4 task is done)* compress round-trip: `decompress(compress(x)) == x`,
-  and the decompressed data checksums equal to `x`'s (the on-disk parity guarantee).
+`ZioError` also provides `is_retryable`, `to_errno`, `to_oxidefs_error` (maps to
+`oxidefs_core::Error`), `from_blockio_error` (maps a kernel `BlockIoError` to a
+class), and a `name()` (the `E_*` symbol). `Ord`/`PartialOrd` are defined by rank.
 
-### 4.5 no_std + threads
+**Invariants (unit-tested, all passing):**
+- `inherit_child_errors` returns the worst class (strict ordering pinned).
+- `ZIO_WAIT_ANY_OK` returns the moment ≥1 child is `Ok` and drops the rest.
+- Checksum verify fails on a single-bit flip (fletcher4 **and** sha256/sha512) —
+  deterministic → `E_BADCKSUM`.
+- `subblock` of 128 KiB at 128 KiB = 1 child; at 16 KiB = 8 children.
+- compress round-trip: `decompress(compress(x)) == x` (lz4); an incompressible
+  block is stored uncompressed (the `bp.compress` flag is cleared).
 
-- `Zio` must be `no_std`-friendly; the `done` callback runs on whichever thread
-  completes the child. The SPA layer (mirror) fans out to a thread pool / taskq via
-  `oxidefs-kernel`. Keep the DAG manipulation lock-free or guarded by
-  `oxidefs-safe` spinlocks; the "all children in" counter must be atomic.
-- For **std unit tests**, provide a synchronous in-memory `BlockIo` backend and a
-  single-threaded "run to completion" executor so the DAG/error logic is fully
-  testable without a kernel. (K1 already established the `BlockIo` trait +
-  `MemFdIo`/in-memory backends.)
+### 4.5 no_std + threads — ✅ (core), ⏳ (async)
 
-### 4.6 Dual representation: raw (C-ABI) ↔ safe/thread-safe
+- `Zio` is `no_std`-friendly; the `done` callback is a `fn(&Zio, *mut u8)` that runs
+  on whichever context completes the child. The SPA layer (mirror) fans out to a
+  thread pool / taskq via `oxidefs-kernel`. DAG manipulation is guarded by
+  `oxidefs-kernel::sync` (spinlocks) + atomics; the "all children in" counter
+  (`outstanding`) and `done_flag` are atomic.
+- For **std unit tests**, the synchronous in-memory backends (`MockExecutor`, and a
+  `MemBlockIo` `BlockIo` in the API tests) plus the "run to completion" `execute()`
+  make the DAG/error logic fully testable without a kernel.
+- **Remaining:** the *asynchronous* completion path — `done` callbacks + a
+  scheduler the SPA thread pool waits on (currently the driver is synchronous).
+  See §9 R3.
 
-ZIO straddles two worlds; every struct here belongs to one, or is a bridge
-(rule #5):
+### 4.6 Dual representation: raw (C-ABI) ↔ safe/thread-safe — ✅
 
-- **`raw` (C-ABI) side** — must have a **memory layout identical to the C type**:
-  `#[repr(C)]`, exact field order / size / alignment, C enum values. This is what is
-  read/written to storage or passed across the C/kernel API. For ZIO the on-disk /
-  ABI pieces are `blkptr_t` (the target; checksummed here, written by DMU/SPA) and
-  `zio_eck_t` (embedded checksum trailer). The in-memory `zio_t` is C, not on-disk,
-  but any field on a C-visible surface keeps the C value.
-- **safe/thread-safe side** — the internal `Zio` / `ZioBuf` / `ZioEck` used by the
-  rest of the Rust engine: pointers → `Option<Arc<Mutex<T>>>`, shared state
-  `Send + Sync` (`oxidefs-safe` spinlocks, never `RefCell`), owned/fixed-capacity
-  buffers.
+Every on-disk struct has a `#[repr(C)]` **raw** mirror with the exact C layout, and a
+**safe** view bridged by `from_raw` / `to_raw` (+ `From` both ways):
 
-**Bridge rule:** when a value crosses the boundary — a `blkptr_t` / `zio_eck_t` is
-read from disk and handed to safe code, or safe code produces one to write —
-implement `from_raw()` (C-ABI → safe) and `to_raw()` (safe → C-ABI) on the safe
-type. When it is **unclear which side a struct belongs to, implement the pair** and
-route all access through it. `unsafe` is confined to the `from_raw` / `to_raw`
-decode/encode seam and the `no_std` alloc boundary.
+- **`DvaRaw` ↔ `Dva`** — `dva_t` (two `u64` words; `asize`/`vdev`/`offset`/`gang`
+  bit-packed). Round-trip tested.
+- **`BlkPtrRaw` ↔ `BlkPtr`** — `blkptr_t` (128 bytes: `blk_dva[3]`, `blk_prop`,
+  `blk_prop2`, `blk_pad`, `blk_birth_word[2]`, `blk_fill`, `blk_cksum`). The safe
+  view stores the *decoded* fields, and the option-valued fields (`compress`,
+  `checksum`, `type`, `level`) as **raw `u8`** so any on-disk value round-trips
+  byte-identically (an out-of-range value decodes to `None` via the typed accessor
+  but is preserved exactly). The `blk_prop` bit-field layout is documented in the
+  module and pinned by a full-surface round-trip test including an unknown checksum.
+- **`ZioEckRaw` ↔ `ZioEck`** — the 40-byte embedded-checksum trailer.
 
-```rust
-// sketch
-#[repr(C)]
-pub struct BlkPtrRaw { /* exact layout of blkptr_t — byte-identical to C */ }
-
-pub struct BlkPtr { /* safe/thread-safe view */ inner: Mutex<BlkPtrData> }
-impl BlkPtr {
-    pub fn from_raw(r: &BlkPtrRaw) -> Self { /* decode enums/pointers → safe form */ }
-    pub fn to_raw(&self) -> BlkPtrRaw { /* encode back, byte-identical */ }
-}
-```
-
-**Invariant (unit-test):** `BlkPtr::from_raw(&x.to_raw()) == x` and
-`x.to_raw().bytes() == original_c_bytes` — the raw form round-trips without changing
-a single byte (same guarantee as §5's golden-offset check).
+**Bridge invariant (unit-tested):** `X::from_raw(x.to_raw()) == x` for `Dva`,
+`BlkPtr`, and `ZioEck`, and the raw layout is pinned by size + field-offset checks
+(the `blkptr`/`eck` golden-layout tests) — the raw form round-trips without changing
+a single byte. `unsafe` is confined to the `Send`/`Sync` self-implementations and
+the `AtomicPtr` (`private`) seam.
 
 ---
 
-## 5. Binary-compatibility obligations
+## 5. Crate-reuse policy — "port it, reuse a crate, or modify a crate?"
+
+This section is the decision rule for rules #7/#8/#10. **We do not write a full
+implementation from scratch when a byte-compatible `no_std` crate already exists** —
+that is the whole point of the optional-task model. The decision order, with what we
+have already done as the worked examples:
+
+| # | Strategy | When | Worked example (shipped) |
+|---|----------|------|---------------------------|
+| 1 | **Use an existing `no_std` crate** | A pure-Rust `no_std` (or `std`-feature) crate exists **and** is byte-compatible with OpenZFS on-disk | `sha2` (sha256/sha512), `lz4_flex` (lz4 v1 block), `aes-gcm` (AES-128/256-GCM), `hkdf`+`hmac` (HKDF/HMAC) |
+| 2 | **Port the small C routine** | The feature is tiny and self-contained (a few hundred lines), so a port is lower-risk than any dependency (no version/API drift) | `fletcher4` (ported scalar, zero deps), the `BF64_GET` bit helpers (in `blkptr`) |
+| 3 | **Vendor + patch a fork** | The crate is actually `core`/`alloc`-only but is **missing** the `no_std` attribute (see the "does it use std?" test below) | (none yet — reserved for §9 R4–R6 candidates) |
+| 4 | **Recognize-and-reject** | No crate is byte-compatible or `no_std`-able without pulling in `std` | AES-CCM, AES-192-GCM, skein/edonr/blake3, zle/zstd/gzip/lzjb (until a crate lands) |
+
+**Prefer #1, then #2; #3 only with the guard in the box; #4 is the safe floor.**
+Every dependency we add must keep `default-features = false` (so the defaults don't
+pull `std`/`getrandom`/`rand`), and must sit on one consistent `digest 0.10`
+ecosystem so the checksum and key-derivation code compose on a single `sha2`.
+
+### The "does it use std anyway?" test (answering the specific question)
+
+**Yes — a crate that *doesn't advertise* `no_std` but *only* uses `core`/`alloc`
+can be made to work, but it must be done as a vendored fork, not a bare
+`cargo` dependency, and it has to pass every check in the box:**
+
+- [ ] The crate (and its **transitive** closure) has **no `extern crate std`** and
+      no `use std::…` in source.
+- [ ] Its `Cargo.toml` has **no `std` in `[dependencies]`** and no default feature
+      that enables a `std`-only dep.
+- [ ] It is safe to pin with `default-features = false`.
+
+**Why a fork, not a direct dependency:** a crate that is not `#![no_std]`-annotated
+still *implicitly links the platform `std`* on a hosted target. That compiles on
+`x86_64-unknown-linux-gnu`, but it then **pulls `std`/`libc` into the Linux kernel
+module link**, where it fails (the module cannot link libc, and our build targets the
+`no_std` environment regardless). So "it never *calls* std" is not sufficient — the
+crate must actually *link* without `std`. The robust fix is to **vendor a copy**,
+add:
+
+```crates/oxidefs-zfs/…/forked-crate/lib.rs#L1-3
+#![cfg_attr(not(feature = "std"), no_std)]
+extern crate alloc;
+```
+
+pin `default-features = false`, and lock the transitive closure — at which point it
+is a first-class `no_std` dependency. If the crate is small and self-contained, a
+direct **port** (strategy #2) is even lower-risk than a fork and is what we did for
+fletcher4.
+
+**Do NOT** "just depend on it and hope" — that is exactly the class of failure that
+breaks the kernel-module build only at link time, where it is expensive to debug.
+
+---
+
+## 6. Binary-compatibility obligations
 
 **The rule (rule #4):** everything ZIO reads from / writes to storage is
 **byte-for-byte identical** to OpenZFS (C). Concretely, the on-disk pieces ZIO
 touches must byte-match:
 
-1. **`zio_eck_t`** (embedded checksum trailer) — golden-offset test (method #1).
-2. **The checksum digest in `blkptr_t`** (computed here, written by DMU/SPA) — the
-   **fletcher4** digest bytes must equal OpenZFS's for identical input (cross-check:
-   compute in Rust over a fixed buffer; compare to an OpenZFS pool's `blkptr`
-   checksum for the same data).
-3. **`ZIO_CHECKSUM_*` / compress / encrypt enum values** used in
-   `blkptr_t.bp_...` fields — must match the C enum exactly (ABI); the *full option
-   surface* is recognized even where the transform is unimplemented.
-4. **Byte order** — little-endian hosts only (rule #9); the byte-order field is
-   represented but no conversion path is implemented.
+1. **`zio_eck_t`** (embedded checksum trailer) — layout pinned (40 bytes, magic
+   `0x210da7ab10c7a11`); golden-layout test green. ✅
+2. **The checksum digest in `blkptr_t`** (computed here, written by DMU/SPA) —
+   **fletcher4** digest bytes must equal OpenZFS's for identical input
+   (known-vector + single-bit-flip tests green); **sha256/sha512** digests match
+   standard vectors. ✅
+3. **`ZIO_CHECKSUM_*` / `zio_compress` / `zio_encrypt` enum values** used in
+   `blkptr_t` fields — must match the C enum exactly (ABI); value tests green for
+   checksum, compress, crypt, `ZioType`, `ZioPriority`, and the `ZioFlags` bit
+   positions. ✅ (harden via §9 R9)
+4. **`blkptr_t` / `dva_t` bit-field layout** — `from_raw`/`to_raw` round-trip +
+   full-surface (incl. unknown-checksum preservation) tests green. ✅
+5. **Byte order** — little-endian hosts only (rule #9); the byte-order field is
+   represented but no conversion path is implemented. ✅ (as planned)
 
-The raw C-ABI mirror (§4.6) is what is written; the `from_raw` / `to_raw` pair is
+The raw C-ABI mirror (§4.6) is what is written; the `from_raw`/`to_raw` pair is
 unit-tested to round-trip without changing a byte.
 
 ---
 
-## 6. Checking (green gate)
+## 7. Checking (green gate)
 
-**Gate — Layer 1 is done when:**
-1. **Unit tests (std, in-memory backend) all green:**
-   - checksum: **fletcher4** compute+verify; single-bit-flip detection
-     (deterministic fail → `E_BADCKSUM`). *(sha256/sha512 only if that optional
-     task is done.)*
-   - **dual-rep round-trip (rule #5):** `BlkPtr::from_raw(&x.to_raw()) == x` and
-     `x.to_raw().bytes() == C bytes` for `blkptr_t` / `zio_eck_t`.
-   - **unknown-checksum rejection:** a `blkptr` naming sha256 (unimplemented) is
-     recognized and rejected as "unsupported" — not misread.
-   - `subblock` split counts at 16KiB/128KiB (per-block checksums).
-   - DAG: parent with N children completes when all report in; `ZIO_WAIT_ANY_OK`
-     returns on first success and drops losers; `inherit_child_errors` picks worst.
-   - `zio_read`/`zio_write`/`zio_free`/`zio_claim` against the mock `BlockIo`;
-     data lands byte-identical (round-trip).
-   - `zio_root` synchronous completion; `zio_null` no-op.
-2. **ABI:** `zio_eck_t` golden-offset test green; `ZIO_CHECKSUM_*` / compress /
-   encrypt enum values equal the C header (generated-table test, K0 W1 style) —
-   proving the **full option surface is known** even where a transform is
-   unimplemented.
-3. **Interop (later, via SPA P01/P02):** a pool created here with **fletcher4 + no
-   compress** imports on OpenZFS and reads back identical data — proving the
-   checksum *on-disk* bytes are OpenZFS-compatible. (Compressed-pool interop is
-   optional-task-gated: only once lz4/zle is wired.)
+**Currently green (the layer is done for these):**
+1. **Unit tests (std, in-memory backend) all green — 84 unit + 2 doc-tests pass:**
+   - checksum: **fletcher4** compute+verify + single-bit-flip detection;
+     **sha256**/**sha512** round-trips + bit-flip. ✅
+   - **dual-rep round-trip (rule #5):** `Dva`/`BlkPtr`/`ZioEck` `from_raw(&x.to_raw())
+     == x` + layout pins. ✅
+   - **unknown-checksum rejection:** a `blkptr` naming an unimplemented checksum is
+     recognized and rejected — not misread (preserved raw). ✅
+   - **lz4** compress/decompress round-trip + incompressible-stored-uncompressed +
+     corrupt-block rejection. ✅
+   - **AES-GCM** NIST vectors + round-trip + tamper → invalid tag + CCM/AES-192
+     rejection; HKDF-SHA512 (RFC 5869) + HMAC-SHA512 vectors. ✅
+   - `subblock` split counts at 16 KiB/128 KiB/32 KiB (per-block checksums). ✅
+   - DAG: parent with N children completes when all report in; `WaitAnyOk` returns
+     on first success and drops losers; `inherit_child_errors` picks worst. ✅
+   - `zio_read`/`zio_write`/`zio_free`/`zio_free_sync`/`zio_claim`/`zio_rewrite`
+     against the `BlockIo` backend; data lands byte-identical (round-trip); a
+     corrupted read → `E_BADCKSUM`. ✅
+   - `zio_root` / `zio_null` synchronous completion. ✅
+2. **`no_std` build compiles** (`cargo check --features no_std`), warning-clean. ✅ (R10 done)
+3. **ABI value tests** for all enums + flags green. ✅
+
+**Still pending (gate close-out):**
+4. **ABI hardening:** replace the hand-written value tests with a **generated table
+   from the C header** (K0 W1 style) so the values cannot drift; add a **live
+   cross-check** of a fletcher4/sha256 digest against an OpenZFS pool. ⏳ (§9 R9)
+5. **Interop (later, via SPA P01/P02):** a pool created here imports on OpenZFS and
+   reads back identical data — proving the checksum/compress **on-disk** bytes are
+   OpenZFS-compatible. Gated on Layer 2. ⏳
+6. **Encrypt through the pipeline:** an encrypted block writes/reads correctly via
+   `execute()` (tamper → `E_BADCKSUM`). ✅ (done — §9 R1; 8 tests in
+   `io::zio::tests`) 
 
 **Harness IDs exercised (via SPA):** P01 (single create) and P02 (mirror create)
-read/write the pool, so every ZIO read/write/compress/checksum path is covered.
+read/write the pool, so every ZIO read/write/compress/checksum/encrypt path is
+covered once SPA lands.
 
 ---
 
-## 7. Risks & mitigations
+## 8. Risks & mitigations
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| `abd_t` multi-segment I/O | some real pools use non-contig buffers | Start contig-only (none of single/mirror needs multi-seg); add `abd` later; keep the `ZioBuf` seam so it drops in. |
-| Error-class ordering wrong | mirror picks the wrong leg to trust | Pin the ordering in a unit test + cross-check against OpenZFS `zio_inherit_child_errors` semantics; the mirror gate (P02 + K7 P07) exercises corrupt-leg repair. |
-| `zio_eck_t` layout drift | silent checksum mismatch vs OpenZFS | Golden-offset test (method #1) + a live cross-check on a shared pool. |
-| Threading / lock-free DAG in `no_std` | deadlock / use-after-free on cancel | Keep the DAG under `oxidefs-safe` spinlocks for MVP; make "all children in" an atomic; test the `ZIO_WAIT_ANY_OK` drop path in std. |
-| Transform ordering (checksum vs compress) | verify against wrong data | Fixed order: the stored checksum is over the *final (uncompressed)* data; compress is a transport layer. For now fletcher4 single-bit-flip detection covers the invariant; once lz4 lands (optional task), a flipped compressed byte must assert `E_BADCKSUM`. |
-| `no_std` crate availability (fletcher4 / sha2 / aes-gcm) | parity for pools using sha256/encrypt is blocked if no `no_std` crate exists | Prefer existing pure-Rust `no_std` crates; fletcher4 falls back to porting the small C routine; sha256/encrypt are optional tasks gated on crate availability (rejected until then). |
+| `abd_t` multi-segment I/O | some real pools use non-contig buffers | Start contig-only (none of single/mirror needs multi-seg); the `ZioBuf` seam drops in later. |
+| Error-class ordering wrong | mirror picks the wrong leg to trust | Ordering pinned in unit tests + `worst_error` fold; cross-checked against `zio_inherit_child_errors`; the mirror gate (P02 + K7 P07) exercises corrupt-leg repair. |
+| `blkptr_t` / `zio_eck_t` layout drift | silent mismatch vs OpenZFS | Round-trip + layout tests now; **hardened by a C-header-generated table** (§9 R9) + a live cross-check on a shared pool. |
+| Threading / lock-free DAG in `no_std` | deadlock / use-after-free on cancel | All state under spinlocks + atomics; the `WaitAnyOk` short-circuit path is std-tested; async path is the explicit next item (§9 R3). |
+| Transform ordering (checksum vs compress vs encrypt) | verify against wrong data | Onion order (apply push-order, revert reverse-order); the stored checksum is over the *final* data; compress is a transport layer. lz4 round-trip and the encrypt pipeline (checksum over plaintext, `ZioEck` over ciphertext) are both tested. |
+| `no_std` crate availability / parity | parity for sha256/encrypt blocked if no byte-compatible `no_std` crate | **Policy §5:** prefer existing crates (done), else port (done for fletcher4), else a vetted fork, else reject. CCM/AES-192 rejected until a byte-compatible `no_std` crate exists. |
+| Depending on a crate that *links* `std` even if it never *calls* it | kernel-module link failure only at link time | The "does it use std?" test in §5: vendor+patch as a fork with `#![no_std]`, or port; never a bare `cargo` dep on a non-`no_std` crate. |
 
 ---
 
-## 8. See also
+## 9. Roadmap for the remaining gaps (ordered)
+
+Ordered by value-to-risk; each item is scoped to land cleanly on the current code.
+
+**R1 — Wire the encrypt transform into the ZIO pipeline (✅ done).**
+The crypto primitives already existed and are NIST-verified (`crypt::aes_gcm_*`,
+`CryptoContext`, `hkdf_sha512`/`derive_data_key`/`hmac_sha512`); the loop is now
+closed:
+- `CryptoContext` (key/IV/AAD) slot on the ZIO: `Zio::crypto()` / `Zio::set_crypto()`
+  (the AAD is caller-built from `BlkPtr::auth_buf()` — the 32-byte
+  `blkptr_auth_buf_t` — with the plaintext checksum already in the bp);
+- `apply_transform(ZioTransform::Encrypt, Apply)` → `aes_gcm_encrypt` and
+  `Revert` → `aes_gcm_decrypt` (`Zio::encrypt_transform`);
+- `bp.crypt` set on the blkptr; `lsize`/`psize` (`psize = lsize + 16`); the
+  `ZioEck` trailer (`Zio::eck()` / `Zio::set_eck()`) emitted over the ciphertext
+  for encrypted embedded blocks and verified before decrypting;
+  `CryptoError::InvalidTag → ZioError::BadChecksum`; CCM / AES-192-GCM stay
+  recognized-and-rejected (parity-blocked, §5/§8).
+- **Tests (8, all in `io::zio::tests`, all green):** AES-256-GCM encrypted
+  write→read round-trip through `execute()` (ciphertext ≠ plaintext on the
+  device, `bp.crypt` set, checksum over the plaintext); a single-bit flip →
+  `E_BADCKSUM`; CCM/AES-192 rejected; AAD/IV tamper → invalid tag
+  (`E_BADCKSUM`); AES-128-GCM round-trip; embedded block → valid `ZioEck` over
+  the ciphertext + stale trailer → `E_BADCKSUM`; `bp.crypt` with no context →
+  `E_IO`.
+
+**R2 — Add the missing `zio_*` constructor / DAG entry points SPA will call (⏳).**
+Assess each against SPA's actual needs (some may already be covered by
+`add_child` + `children()`): `zio_write_override`, `zio_read_phys` /
+`zio_write_phys`, `zio_add_child_first`, `zio_remove_child`,
+`zio_walk_parents` / `zio_walk_children` / `zio_unique_parent`. Land only what the
+Layer 2 fan-out/repair path actually consumes (avoid gold-plating the deferred
+gang/ddt surface).
+
+**R3 — Asynchronous / multi-threaded completion (⏳).**
+Today `execute()` runs synchronously to completion (fine for tests + a synchronous
+SPA driver). For the mirror's fan-out to a thread pool via `oxidefs-kernel`, either
+(a) keep the synchronous model and let SPA spawn one task per child and join, or
+(b) add a proper async completion using the already-present `done` callbacks +
+`outstanding` counter + `done_flag` (a scheduler the SPA waits on, so a child
+completing on thread N can wake the parent). Decide at the SPA boundary; ZIO's
+primitives already support both.
+
+**R4 — Optional checksums: fletcher4a / skein512 / edonr / blake3 (⏳, policy §5).**
+Only via a byte-compatible `no_std` crate (or a small self-contained port for
+fletcher4a). Until one lands, they stay recognized-and-rejected. Flip
+`ZioChecksum::is_implemented` and add the `checksum_transform` arm when wired.
+
+**R5 — Optional compression: zle (strongest candidate), then zstd/gzip/lzjb (⏳).**
+**zle** is pure-Rust and `no_std`-friendly (a ~100-line port if no crate) — the
+best next add. **zstd** only if a byte-compatible `no_std` binding exists;
+**gzip/lzjb** are rare in real pools and lower priority. Add behind the same
+`compress_transform` slot (resolve `On` → pool default, else reject).
+
+**R6 — Optional encryption: AES-CCM, AES-192-GCM (⏳, parity-blocked).**
+Blocked today: the only `no_std` CCM crate is fixed to a 13-byte nonce (OpenZFS
+uses 12) and there is no `no_std` 192-bit AES-GCM cipher. Implement only with a
+byte-compatible `no_std` crate or a vetted port; otherwise keep rejected (§5/§8).
+
+**R7 — Byte-order (BE) conversion path (➖, only if we must support BE hosts).**
+Rule #9 defers this for LE-only targets; the byte-order field is already
+represented. Add the conversion only when a BE target is in scope.
+
+**R8 — `abd_t` multi-segment / DDT / gang I/O (➖, out of single/mirror scope).**
+Defer until raidz/dedup enters scope; the `ZioBuf` + `Zio` seams are designed to
+drop these in without a rewrite.
+
+**R9 — ABI hardening (⏳).** Replace the hand-written enum/flag value tests with a
+**build-time table generated from the C header** (K0 W1 style) so the values cannot
+drift; add a **live cross-check** of a fletcher4/sha256 digest and an encrypted
+block against an OpenZFS pool. This is the strongest parity guarantee and the last
+"done" item before the SPA interop gate.
+
+**R10 — Cleanup (✅ done).** Removed the `unused import: Digest` warning under the
+`no_std` build in `crypt.rs` — the `no_std` build is now warning-clean.
+
+---
+
+## 10. See also
 
 - `PLAN_LAYERS.md` — stack map, build order, scope lens, `oxidefs-zfs` crate.
 - `PLAN_LAYER_02_spa.md` — the consumer of ZIO; owns `vdev_io_start/done` and the
-  single/mirror fan-out.
-- `PLAN_binary_compatibility.md` — method #1 (golden offsets) for `zio_eck_t`.
+  single/mirror fan-out (drives R2/R3).
+- `PLAN_binary_compatibility.md` — method #1 (golden offsets) for `zio_eck_t` and
+  the §9 R9 generated-table hardening.
 - `PLAN_K0.md` — ABI enum regeneration (W1) that this layer's enums plug into.

@@ -46,7 +46,7 @@ use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha512};
+use sha2::Sha512;
 
 // ─────────────────────────────────────────────────────────────────────
 // Constants (`include/sys/zio_crypt.h`, `include/sys/fs/zfs.h`)

@@ -309,6 +309,26 @@ impl BlkPtr {
         ZioCompress::from_u8(self.compress)
     }
 
+    /// `blkptr_auth_buf_t` (`include/sys/zio_crypt.h`) — the 32 bytes of
+    /// associated data that bind an encrypted block to its block pointer
+    /// (the GCM AAD of the [`crate::crypt::CryptoContext`]): the portable
+    /// `blk_prop` word (OpenZFS `BP_PORTABLE_MASK`), the first 16 bytes of
+    /// the `blk_cksum` digest, and 8 reserved zero bytes.
+    ///
+    /// `blk_prop` is emitted in the host little-endian byte order, matching
+    /// the C struct bytes on a little-endian host (rule #9).
+    #[must_use]
+    pub fn auth_buf(self) -> [u8; 32] {
+        let raw = self.to_raw();
+        // `BP_PORTABLE_MASK`: compress (32–38) | embedded (39) | checksum
+        // (40–47) | type (48–55) | level (56–60) | crypt (61) | dedup (62).
+        let portable = raw.blk_prop & (((1u64 << 31) - 1) << 32);
+        let mut ab = [0u8; 32];
+        ab[0..8].copy_from_slice(&portable.to_le_bytes());
+        ab[8..24].copy_from_slice(&raw.blk_cksum[..16]);
+        ab
+    }
+
     // -- decode / encode ------------------------------------------------
 
     /// Decode from the raw C form.
@@ -542,5 +562,28 @@ mod tests {
         let back = BlkPtr::from_raw(raw);
         assert_eq!(back.lsize, 1 << 20);
         assert_eq!(back.psize, 1 << 16);
+    }
+
+    #[test]
+    fn auth_buf_is_32_bytes_of_prop_cksum_pad() {
+        let zc = fletcher4_compute(&[9u8; 32]);
+        let bp = BlkPtr {
+            checksum: ZioChecksum::Fletcher4.as_u8(),
+            crypt: true,
+            cksum: zc,
+            ..BlkPtr::ZERO
+        };
+        let ab = bp.auth_buf();
+        assert_eq!(ab.len(), 32);
+        // Bytes 0–7: the portable `blk_prop` word (little-endian). The
+        // portable bits are compress(32–38)|embedded(39)|checksum(40–47) |
+        // type(48–55)|level(56–60)|crypt(61)|dedup(62); here only checksum
+        // (0x7 << 40) and crypt (1 << 61) are set.
+        let prop = (0x7u64 << 40) | (1u64 << 61);
+        assert_eq!(&ab[0..8], &prop.to_le_bytes());
+        // Bytes 8–23: the first 16 bytes of the digest.
+        assert_eq!(&ab[8..24], &zc.as_bytes()[..16]);
+        // Bytes 24–31: reserved padding (zero).
+        assert!(ab[24..32].iter().all(|&b| b == 0));
     }
 }

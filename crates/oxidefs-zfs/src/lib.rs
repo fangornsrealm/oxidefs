@@ -15,6 +15,12 @@
 //!   **lz4** transform implemented (rule #10, the OpenZFS pool default) via
 //!   the `lz4_flex` `no_std` crate; the other algorithms are recognized and
 //!   rejected with OpenZFS-identical behaviour.
+//! - **`crypt`** – the encryption option surface (`ZioCrypt`) with the
+//!   **AES-128/256-GCM** transforms implemented (12-byte IV, 16-byte postfix
+//!   MAC, AAD = the `blkptr_auth_buf_t`) via the `aes-gcm` `no_std` crate, plus
+//!   `hkdf_sha512` / `derive_data_key` / `hmac_sha512` key derivation; wired
+//!   into the ZIO transform pipeline (the `Encrypt` slot). CCM and
+//!   AES-192-GCM are recognized and rejected with OpenZFS-identical behaviour.
 //! - **`io`** – the ZIO request object and framework:
 //!   - [`io::BlkPtr`] / [`io::Dva`] – the on-disk block pointer, dual
 //!     representation (`BlkPtrRaw` C-ABI ↔ safe) with `from_raw`/`to_raw`.
