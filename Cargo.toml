@@ -64,24 +64,6 @@ lz4_flex = { version = "0.14", default-features = false, features = ["safe-encod
 # spec-stable and is the direction that must interop with OpenZFS.
 zstd-pure-rs = { version = "0.1.2", default-features = false, features = ["std"] }
 
-# gzip backend (Layer 1 optional task, rule #10): RustCrypto/flate2 `rust_backend`
-# (miniz_oxide) for the OpenZFS `gzip` compression. OpenZFS's `zfs_gzip_compress_buf` /
-# `zfs_gzip_decompress_buf` (`module/zfs/gzip.c`) use zlib's `compress2` / `uncompress`
-# (kernel: `z_compress_level` / `z_uncompress`), i.e. a **zlib-format** stream (2-byte
-# header + DEFLATE + adler-32), *not* an RFC-1952 gzip member. flate2's no-`std`-free
-# in-memory API (`Compress` / `Decompress`) emits/reads exactly that zlib format with
-# `zlib_header = true`, so the on-disk byte layout matches OpenZFS. The level (`n` from
-# the `zio_compress` table) is the zlib level 1..9 (gzip-1..9). The *compressed bytes*
-# are not guaranteed to match OpenZFS's C zlib byte-for-byte (different implementation);
-# the parity gate is the standard zlib frame format + decompressed-data identity.
-#
-# NB: flate2 is **std-only** (no `no_std` mode; its in-memory API links `std` directly),
-# so — like `zstd-pure-rs` — it is an **optional** dependency behind the `oxidefs-zfs`
-# `gzip` feature and is *never* linked into the `no_std` / kernel build (the §5
-# "does it use std anyway?" guard). `default-features = false` + `rust_backend` selects
-# the pure-Rust miniz_oxide backend (no C `zlib` / build toolchain needed).
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-
 # no_std-compatible encryption backends (Layer 1 optional task, rule #10):
 # RustCrypto `aes-gcm` (AES-GCM) — the OpenZFS (2.4.99) `SUN_CKM_AES_GCM` cipher
 # mode with the 12-byte IV / 16-byte tag OpenZFS uses (`ZIO_DATA_IV_LEN` /

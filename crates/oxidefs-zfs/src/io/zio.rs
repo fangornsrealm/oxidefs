@@ -23,11 +23,9 @@ use crate::chksum::{
     fletcher4_compute, fletcher4_compute_byteswap, sha256_compute, sha512_compute,
     sha512_compute_byteswap, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
 };
-#[cfg(feature = "gzip")]
-use crate::compress::{gzip_compress, gzip_decompress};
 use crate::compress::{
-    lz4_compress, lz4_decompress, lzjb_compress, lzjb_decompress, zle_compress, zle_decompress,
-    ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
+    gzip_compress, gzip_decompress, lz4_compress, lz4_decompress, lzjb_compress, lzjb_decompress,
+    zle_compress, zle_decompress, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
 #[cfg(feature = "zstd")]
 use crate::compress::{zstd_compress, zstd_decompress, ZSTD_DEFAULT_LEVEL};
@@ -546,7 +544,6 @@ impl Zio {
             ZioCompress::Lzjb => self.lzjb_transform(dir),
             #[cfg(feature = "zstd")]
             ZioCompress::Zstd => self.zstd_transform(dir),
-            #[cfg(feature = "gzip")]
             ZioCompress::Gzip1
             | ZioCompress::Gzip2
             | ZioCompress::Gzip3
@@ -740,8 +737,9 @@ impl Zio {
     }
 
     /// The gzip transform (OpenZFS `zio_do_compress` /
-    /// `zfs_gzip_decompress_buf`) via the `flate2` crate (rule #10, opt-in
-    /// std-only `gzip` feature). The on-disk form is a **zlib-format stream**
+    /// `zfs_gzip_decompress_buf`), a pure-Rust port of `module/zfs/gzip.c`
+    /// (rule #10: in-crate DEFLATE codec + zlib wrapper: 2-byte header +
+    /// adler-32). The on-disk form is a **zlib-format stream**
     /// (2-byte header + DEFLATE + adler-32), *not* an RFC-1952 gzip member:
     /// this OpenZFS target compresses with `compress2`/`uncompress`
     /// (`z_compress_level`/`z_uncompress`). The compression level comes from
@@ -749,7 +747,6 @@ impl Zio {
     /// not match OpenZFS's C zlib (different implementation / version); the
     /// decompressed data is byte-for-byte identical (the parity gate, pinned
     /// by tests).
-    #[cfg(feature = "gzip")]
     fn gzip_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
         match dir {
             TransformDir::Apply => {
