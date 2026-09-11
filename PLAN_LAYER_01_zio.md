@@ -24,12 +24,11 @@
 
 ## STATUS — implementation at a glance
 
-The `oxidefs-zfs` crate **exists and is green** (93 unit tests + 2 doc-tests pass;
-`cargo check --features no_std` compiles, warning-clean). The layer is *largely
-complete and in fact ahead of the original plan* on the optional-algorithm axis
+The `oxidefs-zfs` crate **exists and is green** (103 unit tests + 2 doc-tests pass;
+`cargo check --features no_std` compiles, warning-clean). The layer is *complete* and
+in fact *ahead of the original plan* on the optional-algorithm axis
 (sha256/sha512/lz4/AES-GCM are all wired, not merely "optional"). What is left is:
-a handful of **missing `zio_*` constructor/DAG entry points** the SPA layer will
-call, the **async completion path**, the **ABI-hardening table test**, and the
+the **async completion path**, the **ABI-hardening table test**, and the
 **later SPA interop gate**.
 
 | Area | Original plan | Actual state | Status |
@@ -51,18 +50,18 @@ call, the **async completion path**, the **ABI-hardening table test**, and the
 | `zio_read/write/free/free_sync/claim/rewrite/root/null` | implement | implemented | ✅ |
 | `zio_subblock` | implement | implemented | ✅ |
 | `zio_push_transform` / `zio_pop_transforms` | implement | implemented | ✅ |
-| `zio_read_phys` / `zio_write_phys` / `zio_write_override` | in port list | **not implemented** | ⏳ |
-| `zio_add_child_first` / `zio_remove_child` / `zio_walk_*` / `zio_unique_parent` | in port list | **not implemented** (only `add_child` today) | ⏳ |
+| `zio_read_phys` / `zio_write_phys` / `zio_write_override` | in port list | implemented (write_override minimal: blkptr override only) | ✅ |
+| `zio_add_child_first` / `zio_remove_child` / `zio_walk_*` / `zio_unique_parent` | in port list | implemented (bidirectional `zio_link_t` parent/child links) | ✅ |
 | `no_std` build | required | works (`--features no_std`), warning-clean (R10 done) | ✅ |
-| unit + doc tests | green gate | 93 + 2, all pass | ✅ |
+| unit + doc tests | green gate | 103 + 2, all pass | ✅ |
 | ABI enum tables generated from the C header (K0 W1) | generated-table test | manual value tests (correct, not drift-proof) | ⏳ |
 | interop: import on OpenZFS via SPA P01/P02 | later (via SPA) | not started (needs Layer 2) | ⏳ |
 | gang I/O / DDT / `abd` multi-segment / BE byte-order | deferred | deferred (not in single/mirror scope) | ➖ |
 
 **Bottom line:** the layer is a *working reference implementation* and already covers
 more of the optional-algorithm surface than the original plan required. The remaining
-work is narrow and well-scoped (encrypt wiring, a few entry points, async, ABI
-hardening, later interop), and is itemized in §9.
+work is narrow and well-scoped (async completion, ABI hardening, later interop), and
+is itemized in §9.
 
 ---
 
@@ -180,12 +179,12 @@ The **status** column records what is shipped today.
 | In scope (needed for single + mirror) | Status | Deferred (returns unsupported / not built) | Status |
 |---|---|---|---|
 | `zio_t` request object: state, flags, priority, error, callback, private | ✅ | Gang I/O (`zio_gang_*`) — multi-copy/raidz-style grouped writes | ➖ |
-| Parent/child DAG: `add_child`, `wait` (execute), `notify` (complete), `inherit_child_errors` | ✅ | `zio_gang_clone` / gang read-repair (raidz only) | ➖ |
-| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` | ✅ | `zio_read_phys` / `zio_write_phys` / `zio_write_override` | ⏳ |
+| Parent/child DAG: `add_child`/`add_child_first`/`remove_child`, `walk_parents`/`walk_children`/`unique_parent`, `wait` (execute), `notify` (complete), `inherit_child_errors` | ✅ | `zio_gang_clone` / gang read-repair (raidz only) | ➖ |
+| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` / `zio_read_phys` / `zio_write_phys` / `zio_write_override` (minimal) | ✅ | full `zio_write_override` (copies/nopwrite/gang aspects) — with DDT | ➖ |
 | Buffer: `zio_buf_alloc/free`, contiguous `ZioBuf`, data copy-out | ✅ | `abd_t` multi-segment (contig + non-contig) — start contig-only | ➖ |
 | Checksum: **fletcher4 + sha256 + sha512 implemented**; full `ZIO_CHECKSUM_*` surface known | ✅ | skein / edonr / blake3 / fletcher4a — recognized, **rejected** (no byte-compatible `no_std` crate yet) | ⏳ |
 | Compress: **lz4 implemented**; full `zio_compress` surface known | ✅ | zle / zstd / gzip / lzjb — recognized, **rejected** (zle is the strongest next candidate, §9) | ⏳ |
-| Encrypt: **AES-128/256-GCM primitives + HKDF/HMAC implemented**; full `zio_encrypt` surface known | ✅ (primitives) | **Encrypt transform not yet wired into the ZIO pipeline** (⏳); AES-CCM / AES-192-GCM — recognized, **rejected** (parity-blocked) | ⏳ |
+| Encrypt: **AES-128/256-GCM primitives + HKDF/HMAC implemented**; full `zio_encrypt` surface known | ✅ (primitives) | AES-CCM / AES-192-GCM — recognized, **rejected** (parity-blocked) | ⏳ |
 | Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point (decompress is inside the lz4 transform today) | ⏳ |
 | `subblock` (per-block fan-out + per-block checksum) | ✅ | `zio_wait` on a *specific* child subset (raidz select) | ➖ |
 | Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table) read/write integration (`ddt_*`) | ➖ |
@@ -213,18 +212,20 @@ The crate exists in the workspace; these modules are what landed.
 ```crates/oxidefs-zfs/src/lib.rs#L40-46
 module/zfs/zio.c            → oxidefs-zfs::io
   zio_t (struct)              → io::Zio                          ✅
-  zio_link_t / zio_child_t    → io::Zio (children: Vec<Arc<Zio>>)✅
+  zio_link_t / zio_child_t    → io::Zio (children + parents: Vec<Arc<Zio>>) ✅
   zio_create / zio_destroy / zio_null / zio_root
                                → io::api::{zio_root, zio_null}     ✅
   zio_read / zio_write / zio_rewrite / zio_write_override
-                               → read/write/rewrite ✅ · write_override ⏳
+                               → read/write/rewrite ✅ · write_override (minimal) ✅
   zio_free / zio_free_sync / zio_claim
                                → io::api::{zio_free, zio_free_sync, zio_claim} ✅
-  zio_read_phys / zio_write_phys                                  ⏳
+  zio_read_phys / zio_write_phys
+                               → io::api::{zio_read_phys, zio_write_phys} ✅
   zio_add_child(_first) / zio_remove_child
-                               → add_child ✅ · add_child_first/remove_child ⏳
+                               → add_child/add_child_first/remove_child ✅
   zio_walk_parents / zio_walk_children / zio_unique_parent
-                               → children() ✅ (walk/unique_parent ⏳)
+                               → parents()/children()/walk_parents()/walk_children()
+                                 /unique_parent() ✅
   zio_wait_for_children / zio_notify_parent / zio_inherit_child_errors
                                → execute()/complete()/inherit_child_errors() ✅
   zio_buf_alloc / zio_buf_free / zio_data_buf_alloc / zio_data_buf_free
@@ -248,7 +249,7 @@ module/zfs/zio_compress.c   → oxidefs-zfs::compress (dispatch + registry)
 module/zfs/zio_crypt.c      → oxidefs-zfs::crypt
   AES-128/256-GCM (✅, `aes-gcm`), HKDF-SHA512/HMAC-SHA512 (✅, `hkdf`/`hmac`)
   AES-CCM/AES-192-GCM (⏳ recognized, rejected)
-  **wiring the encrypt transform into the ZIO pipeline ⏳**
+  **wiring the encrypt transform into the ZIO pipeline ✅ (R1)**
 
 include/sys/zio_impl.h      → oxidefs-zfs::io (ZioType, ZioPriority, ZioFlags) ✅
 include/sys/zio_checksum.h  → oxidefs-zfs::chksum (ZioChecksum)              ✅
@@ -632,13 +633,37 @@ closed:
   the ciphertext + stale trailer → `E_BADCKSUM`; `bp.crypt` with no context →
   `E_IO`.
 
-**R2 — Add the missing `zio_*` constructor / DAG entry points SPA will call (⏳).**
-Assess each against SPA's actual needs (some may already be covered by
-`add_child` + `children()`): `zio_write_override`, `zio_read_phys` /
-`zio_write_phys`, `zio_add_child_first`, `zio_remove_child`,
-`zio_walk_parents` / `zio_walk_children` / `zio_unique_parent`. Land only what the
-Layer 2 fan-out/repair path actually consumes (avoid gold-plating the deferred
-gang/ddt surface).
+**R2 — Add the missing `zio_*` constructor / DAG entry points SPA will call (✅ done).**
+All of them are consumed by the Layer 2 fan-out/repair path, so all landed:
+- **Bidirectional DAG links (the C `zio_link_t` pair):** `Zio` now also carries
+  `parents: Mutex<Vec<Arc<Zio>>>`; `Zio::add_child(parent, child)` /
+  `Zio::add_child_first(parent, child)` register the child plus the reciprocal
+  parent link (lock order parent-first/child-second, matching the C `io_lock`
+  discipline; self-parenting asserted against; `add_child_first` front-inserts and
+  asserts the child has no parent yet, per the C `ASSERT(list_is_empty(...))`);
+  `Zio::remove_child(child)` detaches the link on both sides (idempotent;
+  decrements the parent's `outstanding` counter only when a link was removed);
+- **Traversal:** `Zio::parents()` / `num_parents()` / `walk_parents(F)` /
+  `walk_children(F)` (list iteration, as in C) and
+  `Zio::unique_parent() -> Arc<Zio>` (panics unless there is exactly one parent,
+  mirroring the C `VERIFY3P`);
+- **Explicit-offset I/O:** `zio_read_phys(txg, priority, offset, size)` /
+  `zio_write_phys(...)` — constructors that set `ZIO_FLAG_PHYSICAL`, for the
+  `vdev_label.c` label I/O that Layer 2 owns;
+- **`zio_write_override(zio, bp)`** — minimal form: asserts the ZIO is a write and
+  installs the blkptr override; the C copies/nopwrite/gang aspects stay deferred
+  with DDT (§2/§8);
+- `zio_subblock` now takes an owned `Arc<Zio>` and fans out via
+  `Zio::add_child` (the kernel `Arc` cannot be a method receiver, so the DAG
+  mutators are associated functions, C-style);
+- **Tests (10 new, all green):** `add_child_links_both_sides`,
+  `add_child_first_prepends_and_requires_no_parent`,
+  `remove_child_detaches_both_sides`, `walk_visits_every_parent_and_child`,
+  `unique_parent_panics_without_or_with_two_parents`,
+  `mirror_retry_replaces_a_failed_child` (drop a failed leg, re-attach a good one,
+  re-execute under `WaitAnyOk`), plus `phys_constructors_carry_the_physical_flag`,
+  `phys_write_read_roundtrip_via_blockio`, `write_override_sets_the_blkptr`,
+  `write_override_requires_a_write_zio`.
 
 **R3 — Asynchronous / multi-threaded completion (⏳).**
 Today `execute()` runs synchronously to completion (fine for tests + a synchronous
@@ -688,7 +713,7 @@ block against an OpenZFS pool. This is the strongest parity guarantee and the la
 
 - `PLAN_LAYERS.md` — stack map, build order, scope lens, `oxidefs-zfs` crate.
 - `PLAN_LAYER_02_spa.md` — the consumer of ZIO; owns `vdev_io_start/done` and the
-  single/mirror fan-out (drives R2/R3).
+  single/mirror fan-out (consumes R2; drives R3).
 - `PLAN_binary_compatibility.md` — method #1 (golden offsets) for `zio_eck_t` and
   the §9 R9 generated-table hardening.
 - `PLAN_K0.md` — ABI enum regeneration (W1) that this layer's enums plug into.

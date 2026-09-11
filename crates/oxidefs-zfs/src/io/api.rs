@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use oxidefs_core::Txg;
 use oxidefs_kernel::sync::Arc;
 
+use super::blkptr::BlkPtr;
 use super::buf::ZioBuf;
 use super::error::ZioError;
 use super::types::{ZioFlags, ZioPriority, ZioType};
@@ -61,6 +62,42 @@ pub fn zio_rewrite(txg: Txg, priority: ZioPriority, offset: u64, size: u64) -> A
     let zio = zio_write(txg, priority, offset, size);
     zio.set_flags(zio.flags().union(ZioFlags::IO_REWRITE));
     zio
+}
+
+/// Create a **physical read** ZIO — a read at an explicit device offset
+/// carrying `ZIO_FLAG_PHYSICAL` (OpenZFS `zio_read_phys`: label I/O, vdev
+/// probe/verify — no allocation involved; the caller pins the offset).
+#[must_use]
+pub fn zio_read_phys(txg: Txg, priority: ZioPriority, offset: u64, size: u64) -> Arc<Zio> {
+    let zio = zio_read(txg, priority, offset, size);
+    zio.set_flags(zio.flags().union(ZioFlags::PHYSICAL));
+    zio
+}
+
+/// Create a **physical write** ZIO — a write at an explicit device offset
+/// carrying `ZIO_FLAG_PHYSICAL` (OpenZFS `zio_write_phys`: label I/O, vdev
+/// probe/verify — no allocation involved; the caller pins the offset).
+#[must_use]
+pub fn zio_write_phys(txg: Txg, priority: ZioPriority, offset: u64, size: u64) -> Arc<Zio> {
+    let zio = zio_write(txg, priority, offset, size);
+    zio.set_flags(zio.flags().union(ZioFlags::PHYSICAL));
+    zio
+}
+
+/// Override the block pointer of an existing **write** ZIO with `bp`
+/// (OpenZFS `zio_write_override`, the `io_bp_override` assignment): the write
+/// goes to the given location rather than an allocated one. Panics unless
+/// `zio` is a `WRITE` (the C `ASSERT(zio->io_type == ZIO_TYPE_WRITE)`).
+///
+/// The `copies` / `gang_copies` / `nopwrite` / `brtwrite` aspects of the C
+/// entry point ride with the deferred DDT/gang surface (§2) and are not part
+/// of this reference port.
+pub fn zio_write_override(zio: &Zio, bp: &BlkPtr) {
+    assert!(
+        zio.op() == ZioType::Write,
+        "zio_write_override: zio must be a WRITE"
+    );
+    zio.set_bp(*bp);
 }
 
 /// Create a **free** ZIO (release space) covering `size` bytes at `offset`.
@@ -109,7 +146,7 @@ pub fn zio_buf_free(buf: ZioBuf) {
 /// A 128 KiB parent at `blocksize` 128 KiB → 1 child; at 16 KiB → 8 children
 /// (the last child carries any remainder).
 #[must_use]
-pub fn zio_subblock(parent: &Zio, blocksize: u64) -> Vec<Arc<Zio>> {
+pub fn zio_subblock(parent: Arc<Zio>, blocksize: u64) -> Vec<Arc<Zio>> {
     let size = parent.size();
     let op = parent.op();
     let txg = parent.txg();
@@ -123,7 +160,7 @@ pub fn zio_subblock(parent: &Zio, blocksize: u64) -> Vec<Arc<Zio>> {
         let child = Zio::new(op, txg, priority);
         child.set_offset(base + start);
         child.set_size(chunk);
-        parent.add_child(Arc::clone(&child));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&child));
         children.push(child);
     }
     children
@@ -220,14 +257,14 @@ mod tests {
     fn subblock_split_counts() {
         // 128 KiB parent at 128 KiB → 1 child.
         let p1 = zio_write(Txg::from_u64(1), ZioPriority::AsyncWrite, 0, 128 * 1024);
-        let c1 = zio_subblock(&p1, 128 * 1024);
+        let c1 = zio_subblock(Arc::clone(&p1), 128 * 1024);
         assert_eq!(c1.len(), 1);
         assert_eq!(p1.num_children(), 1);
         assert_eq!(c1[0].size(), 128 * 1024);
 
         // 128 KiB parent at 16 KiB → 8 children.
         let p2 = zio_write(Txg::from_u64(1), ZioPriority::AsyncWrite, 0, 128 * 1024);
-        let c2 = zio_subblock(&p2, 16 * 1024);
+        let c2 = zio_subblock(Arc::clone(&p2), 16 * 1024);
         assert_eq!(c2.len(), 8);
         assert_eq!(p2.num_children(), 8);
         assert_eq!(c2.iter().map(|c| c.size()).sum::<u64>(), 128 * 1024);
@@ -242,7 +279,7 @@ mod tests {
     fn subblock_last_chunk_is_remainder() {
         // 100 KiB parent at 32 KiB → 4 children (3 full + a 4 KiB remainder).
         let p = zio_write(Txg::from_u64(1), ZioPriority::AsyncWrite, 4096, 100 * 1024);
-        let c = zio_subblock(&p, 32 * 1024);
+        let c = zio_subblock(Arc::clone(&p), 32 * 1024);
         assert_eq!(c.len(), 4);
         let sizes: Vec<u64> = c.iter().map(|z| z.size()).collect();
         assert_eq!(sizes, vec![32 * 1024, 32 * 1024, 32 * 1024, 4 * 1024]);
@@ -321,6 +358,57 @@ mod tests {
         let z = zio_rewrite(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
         assert_eq!(z.op(), ZioType::Write);
         assert!(z.flags().contains(ZioFlags::IO_REWRITE));
+    }
+
+    #[test]
+    fn phys_constructors_carry_the_physical_flag() {
+        let r = zio_read_phys(Txg::from_u64(1), ZioPriority::SyncRead, 512, 512);
+        assert_eq!(r.op(), ZioType::Read);
+        assert!(r.flags().contains(ZioFlags::PHYSICAL));
+        assert_eq!(r.offset(), 512);
+        assert_eq!(r.size(), 512);
+
+        let w = zio_write_phys(Txg::from_u64(1), ZioPriority::SyncWrite, 1024, 512);
+        assert_eq!(w.op(), ZioType::Write);
+        assert!(w.flags().contains(ZioFlags::PHYSICAL));
+        assert_eq!(w.offset(), 1024);
+        assert_eq!(w.size(), 512);
+    }
+
+    #[test]
+    fn phys_write_read_roundtrip_via_blockio() {
+        // Label-style I/O: an explicit device offset, no allocation involved.
+        let dev = device();
+        let mem = dev.memory();
+        let exec = BlockIoExecutor::new(Box::new(dev));
+        let label: Vec<u8> = (0..256usize).map(|i| (i as u8).wrapping_mul(7)).collect();
+        let off = 4096u64;
+
+        let w = zio_write_phys(Txg::from_u64(1), ZioPriority::SyncWrite, off, 256);
+        w.set_data(&label);
+        assert_eq!(w.execute(&exec), ZioError::Ok);
+        let on_disk = mem.lock().expect("mem lock")[off as usize..(off as usize) + 256].to_vec();
+        assert_eq!(on_disk, label);
+
+        let r = zio_read_phys(Txg::from_u64(1), ZioPriority::SyncRead, off, 256);
+        assert_eq!(r.execute(&exec), ZioError::Ok);
+        assert_eq!(r.data_slice(), label);
+    }
+
+    #[test]
+    fn write_override_sets_the_blkptr() {
+        let w = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        let mut bp = BlkPtr::ZERO;
+        bp.checksum = crate::chksum::ZioChecksum::Fletcher4.as_u8();
+        zio_write_override(&w, &bp);
+        assert_eq!(w.bp(), bp);
+    }
+
+    #[test]
+    #[should_panic(expected = "zio must be a WRITE")]
+    fn write_override_requires_a_write_zio() {
+        let r = zio_read(Txg::from_u64(1), ZioPriority::SyncRead, 0, 512);
+        zio_write_override(&r, &BlkPtr::ZERO);
     }
 
     #[test]

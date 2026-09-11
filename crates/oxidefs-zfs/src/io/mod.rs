@@ -22,7 +22,8 @@ pub mod zio;
 // use. `lib.rs` re-exports a subset of these names at the crate top level.
 pub use api::{
     zio_buf_alloc, zio_buf_free, zio_claim, zio_free, zio_free_sync, zio_null, zio_pop_transforms,
-    zio_push_transform, zio_read, zio_rewrite, zio_root, zio_subblock, zio_write,
+    zio_push_transform, zio_read, zio_read_phys, zio_rewrite, zio_root, zio_subblock, zio_write,
+    zio_write_override, zio_write_phys,
 };
 pub use blkptr::{BlkPtr, Dva};
 pub use buf::ZioBuf;

@@ -33,9 +33,10 @@
 //!   - [`io::ZioError`] – the classifiable error with a strict
 //!     worst-error ordering.
 //!   - the public API: `zio_root`, `zio_null`, `zio_read` / `zio_write` /
-//!     `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim`,
-//!     `zio_buf_alloc` / `zio_buf_free`, `zio_subblock`, and the transform
-//!     pipeline (`zio_push_transform` / `zio_pop_transforms`).
+//!     `zio_rewrite` / `zio_read_phys` / `zio_write_phys` / `zio_write_override`
+//!     / `zio_free` / `zio_free_sync` / `zio_claim`, `zio_buf_alloc` /
+//!     `zio_buf_free`, `zio_subblock`, and the transform pipeline
+//!     (`zio_push_transform` / `zio_pop_transforms`).
 //!
 //! ## Design invariants
 //!
@@ -87,6 +88,6 @@ pub use compress::{
     lz4_compress, lz4_decompress, Lz4Error, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
 pub use io::{
-    zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_rewrite, zio_root, zio_subblock,
-    zio_write, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
+    zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_read_phys, zio_rewrite, zio_root,
+    zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
 };

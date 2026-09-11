@@ -173,6 +173,10 @@ pub struct Zio {
     /// the all-zero (invalid) form means "no trailer".
     eck: Mutex<ZioEck>,
     children: Mutex<Vec<Arc<Zio>>>,
+    /// The parents of this ZIO (the reverse links of [`Zio::children`];
+    /// OpenZFS `zio_t.io_parent_list` — a ZIO may have more than one parent,
+    /// e.g. a "godfather" monitor plus its real parent).
+    parents: Mutex<Vec<Arc<Zio>>>,
     outstanding: AtomicUsize,
     done_flag: AtomicBool,
 }
@@ -180,9 +184,10 @@ pub struct Zio {
 // SAFETY: every interior-mutable field is guarded by a `Mutex` (spinlock) or is
 // an atomic; the sole raw pointer (`private`) is opaque and only ever read
 // through an atomic load and passed opaquely to the done callback. The only
-// recursive field is `children: Mutex<Vec<Arc<Zio>>>`, whose `Arc<Zio>` is
-// sound to share across threads precisely because all of `Zio`'s state is
-// lock-protected (the cycle is broken here).
+// recursive fields are `children: Mutex<Vec<Arc<Zio>>>` and
+// `parents: Mutex<Vec<Arc<Zio>>>`, whose `Arc<Zio>` is sound to share across
+// threads precisely because all of `Zio`'s state is lock-protected (the cycle
+// is broken here).
 unsafe impl Send for Zio {}
 unsafe impl Sync for Zio {}
 
@@ -208,6 +213,7 @@ impl Zio {
             crypto: Mutex::new(None),
             eck: Mutex::new(ZioEck::default()),
             children: Mutex::new(Vec::new()),
+            parents: Mutex::new(Vec::new()),
             outstanding: AtomicUsize::new(0),
             done_flag: AtomicBool::new(false),
         })
@@ -598,18 +604,113 @@ impl Zio {
     }
 
     // -- DAG ------------------------------------------------------------
-    /// Register `child` as a child of this ZIO (fan-out).
-    pub fn add_child(&self, child: Arc<Zio>) {
-        self.children.lock().push(child);
-        let _ = self.outstanding.fetch_add(1, AtomicOrdering::SeqCst);
+    /// Register `child` as a child of `parent` (fan-out).
+    ///
+    /// The link is bidirectional (the OpenZFS `zio_link_t` pair): `parent`
+    /// appears in `child`'s parent list, so `walk_parents` /
+    /// [`Zio::unique_parent`] can find it. Lock order is parent-first,
+    /// child-second, matching the C `io_lock` discipline.
+    pub fn add_child(parent: Arc<Zio>, child: Arc<Zio>) {
+        assert!(
+            !Arc::ptr_eq(&parent, &child),
+            "a ZIO cannot be its own parent"
+        );
+        let mut children = parent.children.lock();
+        let mut parents = child.parents.lock();
+        children.push(Arc::clone(&child));
+        parents.push(Arc::clone(&parent));
+        let _ = parent.outstanding.fetch_add(1, AtomicOrdering::SeqCst);
     }
+
+    /// Register `child` as a child, inserting at the **front**, requiring that
+    /// `child` has no parent yet (OpenZFS `zio_add_child_first` — used when a
+    /// freshly created ZIO is linked into its parent; panics otherwise, as the
+    /// C `ASSERT(list_is_empty(...))` does).
+    pub fn add_child_first(parent: Arc<Zio>, child: Arc<Zio>) {
+        assert!(
+            !Arc::ptr_eq(&parent, &child),
+            "a ZIO cannot be its own parent"
+        );
+        let mut children = parent.children.lock();
+        let mut parents = child.parents.lock();
+        assert!(
+            parents.is_empty(),
+            "zio_add_child_first: child already has a parent"
+        );
+        children.insert(0, Arc::clone(&child));
+        parents.push(Arc::clone(&parent));
+        let _ = parent.outstanding.fetch_add(1, AtomicOrdering::SeqCst);
+    }
+
+    /// Detach `child` from this ZIO and reciprocally (OpenZFS
+    /// `zio_remove_child`) — the mirror's retry/repair path uses this to drop
+    /// a failed leg before re-attaching it or a replacement. Idempotent:
+    /// removing a child that is not attached is a no-op.
+    pub fn remove_child(&self, child: &Zio) {
+        let removed = {
+            let child_ptr = child as *const Zio;
+            let mut children = self.children.lock();
+            let mut parents = child.parents.lock();
+            match children.iter().position(|c| c.as_ptr() == child_ptr) {
+                Some(i) => {
+                    children.remove(i);
+                    parents.retain(|p| p.as_ptr() != self as *const Zio);
+                    true
+                }
+                None => false,
+            }
+        };
+        if removed {
+            let _ = self.outstanding.fetch_sub(1, AtomicOrdering::SeqCst);
+        }
+    }
+
     #[must_use]
     pub fn children(&self) -> Vec<Arc<Zio>> {
         self.children.lock().clone()
     }
+
+    /// The parents of this ZIO (reverse link; OpenZFS `io_parent_list`).
+    #[must_use]
+    pub fn parents(&self) -> Vec<Arc<Zio>> {
+        self.parents.lock().clone()
+    }
+
+    /// Visit every parent of this ZIO (OpenZFS `zio_walk_parents`).
+    pub fn walk_parents<F: FnMut(&Zio)>(&self, mut visit: F) {
+        for parent in self.parents.lock().iter() {
+            visit(parent);
+        }
+    }
+
+    /// Visit every child of this ZIO in attachment order (OpenZFS
+    /// `zio_walk_children`).
+    pub fn walk_children<F: FnMut(&Zio)>(&self, mut visit: F) {
+        for child in self.children.lock().iter() {
+            visit(child);
+        }
+    }
+
+    /// The unique parent (OpenZFS `zio_unique_parent`); panics unless exactly
+    /// one parent is attached (the C `VERIFY3P`).
+    #[must_use]
+    pub fn unique_parent(&self) -> Arc<Zio> {
+        let parents = self.parents.lock();
+        assert!(
+            parents.len() == 1,
+            "zio_unique_parent: expected exactly one parent, found {}",
+            parents.len()
+        );
+        Arc::clone(&parents[0])
+    }
+
     #[must_use]
     pub fn num_children(&self) -> usize {
         self.children.lock().len()
+    }
+    #[must_use]
+    pub fn num_parents(&self) -> usize {
+        self.parents.lock().len()
     }
     #[must_use]
     pub fn num_outstanding(&self) -> usize {
@@ -893,13 +994,135 @@ mod tests {
         c2.set_offset(0);
         c2.set_data(&data);
         c2.push_transform(ZioTransform::Checksum);
-        parent.add_child(Arc::clone(&c1));
-        parent.add_child(Arc::clone(&c2));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c1));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c2));
 
         let err = parent.execute(&mem);
         assert_eq!(err, ZioError::Ok);
         assert_eq!(parent.inherit_child_errors(), ZioError::Ok);
         assert!(parent.is_complete());
+    }
+
+    #[test]
+    fn add_child_links_both_sides() {
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let child = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&child));
+        assert_eq!(parent.num_children(), 1);
+        assert_eq!(parent.num_outstanding(), 1);
+        assert_eq!(child.num_parents(), 1);
+        // The reverse link points back at the parent.
+        assert!(Arc::ptr_eq(&child.unique_parent(), &parent));
+    }
+
+    #[test]
+    fn add_child_first_prepends_and_requires_no_parent() {
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let c1 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        c1.set_offset(0);
+        let c2 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        c2.set_offset(512);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c1));
+        Zio::add_child_first(Arc::clone(&parent), Arc::clone(&c2));
+        // Front insertion: c2 (512) comes before c1 (0).
+        let mut order = Vec::new();
+        parent.walk_children(|z| order.push(z.offset()));
+        assert_eq!(order, vec![512, 0]);
+        assert_eq!(parent.num_children(), 2);
+        assert_eq!(parent.num_outstanding(), 2);
+        // A child that already has a parent cannot be added_first (C ASSERT).
+        let p3 = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Zio::add_child_first(Arc::clone(&p3), Arc::clone(&c1));
+        }))
+        .is_err());
+        // ...and c1's parent list is untouched.
+        assert_eq!(c1.num_parents(), 1);
+        assert_eq!(p3.num_children(), 0);
+    }
+
+    #[test]
+    fn remove_child_detaches_both_sides() {
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let child = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&child));
+        assert_eq!(parent.num_children(), 1);
+        assert_eq!(child.num_parents(), 1);
+        parent.remove_child(&child);
+        assert_eq!(parent.num_children(), 0);
+        assert_eq!(parent.num_outstanding(), 0);
+        assert_eq!(child.num_parents(), 0);
+        // Idempotent: removing an unattached child is a no-op.
+        parent.remove_child(&child);
+        assert_eq!(parent.num_outstanding(), 0);
+    }
+
+    #[test]
+    fn walk_visits_every_parent_and_child() {
+        let p1 = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let p2 = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let child = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        Zio::add_child(Arc::clone(&p1), Arc::clone(&child));
+        Zio::add_child(Arc::clone(&p2), Arc::clone(&child));
+
+        let mut visited = Vec::new();
+        child.walk_parents(|z| visited.push(z.txg()));
+        assert_eq!(visited, vec![Txg::from_u64(1); 2]);
+
+        let mut count = 0usize;
+        p1.walk_children(|_z| count += 1);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn unique_parent_panics_without_or_with_two_parents() {
+        let orphan = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = orphan.unique_parent();
+        }))
+        .is_err());
+
+        let p1 = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let p2 = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let child = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        Zio::add_child(Arc::clone(&p1), Arc::clone(&child));
+        Zio::add_child(Arc::clone(&p2), Arc::clone(&child));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = child.unique_parent();
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn mirror_retry_replaces_a_failed_child() {
+        // The Layer-2 repair flow: a read leg fails, the mirror drops it
+        // (`remove_child`), re-attaches a leg (`add_child`), and re-executes.
+        let mem = MockExecutor::new(512);
+        let data = [0x5Au8; 512];
+        // Seed the device so the surviving read leg has data to return.
+        mem.memory().lock().expect("mem lock")[..data.len()].copy_from_slice(&data);
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        parent.set_wait_type(ZioWaitType::WaitAnyOk);
+
+        let bad = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        bad.set_size(512);
+        bad.set_offset(1_000_000); // out of range → the leg fails
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&bad));
+        let _ = bad.execute(&mem);
+        assert!(!bad.error().is_ok());
+
+        parent.remove_child(&bad);
+        assert_eq!(parent.num_children(), 0);
+
+        let good = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        good.set_size(512);
+        good.set_offset(0);
+        good.set_data(&data);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&good));
+
+        assert_eq!(parent.execute(&mem), ZioError::Ok);
+        assert_eq!(good.error(), ZioError::Ok);
+        assert_eq!(good.data_slice(), data);
     }
 
     #[test]
@@ -913,7 +1136,7 @@ mod tests {
         let c1 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
         c1.set_size(512);
         c1.set_offset(1_000_000); // out of range
-        parent.add_child(Arc::clone(&c1));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c1));
 
         // Child 2 succeeds (a write to a valid offset — use a write so it
         // actually does something valid).
@@ -921,7 +1144,7 @@ mod tests {
         c2.set_size(512);
         c2.set_offset(0);
         c2.set_data(&data);
-        parent.add_child(Arc::clone(&c2));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c2));
 
         let err = parent.execute(&mem);
         assert_eq!(err, ZioError::Ok);
@@ -937,9 +1160,9 @@ mod tests {
         c2.complete(ZioError::BadChecksum);
         let c3 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
         c3.complete(ZioError::Faulted);
-        parent.add_child(Arc::clone(&c1));
-        parent.add_child(Arc::clone(&c2));
-        parent.add_child(Arc::clone(&c3));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c1));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c2));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c3));
         assert_eq!(parent.inherit_child_errors(), ZioError::Faulted);
     }
 
