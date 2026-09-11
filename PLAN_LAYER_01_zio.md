@@ -24,12 +24,11 @@
 
 ## STATUS — implementation at a glance
 
-The `oxidefs-zfs` crate **exists and is green** (103 unit tests + 2 doc-tests pass;
+The `oxidefs-zfs` crate **exists and is green** (109 unit tests + 2 doc-tests pass;
 `cargo check --features no_std` compiles, warning-clean). The layer is *complete* and
 in fact *ahead of the original plan* on the optional-algorithm axis
 (sha256/sha512/lz4/AES-GCM are all wired, not merely "optional"). What is left is:
-the **async completion path**, the **ABI-hardening table test**, and the
-**later SPA interop gate**.
+the **ABI-hardening table test** and the **later SPA interop gate**.
 
 | Area | Original plan | Actual state | Status |
 |---|---|---|---|
@@ -46,6 +45,7 @@ the **async completion path**, the **ABI-hardening table test**, and the
 | `ZioEck` (embedded checksum trailer) | implement | implemented, 40-byte layout + magic pinned | ✅ |
 | `ZioBuf` (contiguous buffer) | implement | implemented (non-contig deferred) | ✅ |
 | `Zio` request object + parent/child DAG | implement | implemented (`Zio`, `ZioWaitType`, `ZioExecutor`, `MockExecutor`, `BlockIoExecutor`) | ✅ |
+| async / multi-threaded completion (R3) | (SPA scheduler waits on ZIO) | implemented: kernel `Waiter` + `Zio::start` (spawns leaves, parents aggregate via `on_child_done`) + idempotent `complete` + `attach_waiter`, 6 async tests | ✅ |
 | error model (`zio_error_t`) + worst-of | implement | implemented (`ZioError` severity rank + `worst_error`) | ✅ |
 | `zio_read/write/free/free_sync/claim/rewrite/root/null` | implement | implemented | ✅ |
 | `zio_subblock` | implement | implemented | ✅ |
@@ -53,14 +53,15 @@ the **async completion path**, the **ABI-hardening table test**, and the
 | `zio_read_phys` / `zio_write_phys` / `zio_write_override` | in port list | implemented (write_override minimal: blkptr override only) | ✅ |
 | `zio_add_child_first` / `zio_remove_child` / `zio_walk_*` / `zio_unique_parent` | in port list | implemented (bidirectional `zio_link_t` parent/child links) | ✅ |
 | `no_std` build | required | works (`--features no_std`), warning-clean (R10 done) | ✅ |
-| unit + doc tests | green gate | 103 + 2, all pass | ✅ |
+| unit + doc tests | green gate | 109 + 2 (zfs), all pass; +3 kernel `Waiter` tests | ✅ |
 | ABI enum tables generated from the C header (K0 W1) | generated-table test | manual value tests (correct, not drift-proof) | ⏳ |
 | interop: import on OpenZFS via SPA P01/P02 | later (via SPA) | not started (needs Layer 2) | ⏳ |
 | gang I/O / DDT / `abd` multi-segment / BE byte-order | deferred | deferred (not in single/mirror scope) | ➖ |
 
 **Bottom line:** the layer is a *working reference implementation* and already covers
-more of the optional-algorithm surface than the original plan required. The remaining
-work is narrow and well-scoped (async completion, ABI hardening, later interop), and
+more of the optional-algorithm surface than the original plan required — including the
+async completion protocol the SPA will wait on. The remaining
+work is narrow and well-scoped (ABI hardening, later interop), and
 is itemized in §9.
 
 ---
@@ -317,9 +318,10 @@ the worst error, and under `ZioWaitType::WaitAnyOk` it **short-circuits on the f
 successful child** (later children are never executed — that is the "fail the rest"
 mirror-read semantic). A leaf performs its I/O and runs its transform pipeline
 (revert on read, apply on write). This satisfies §4.5's "single-threaded run-to-
-completion executor" for tests. The **asynchronous / multi-threaded** completion path
-(the `done` callbacks + a scheduler that the SPA thread pool waits on) is the
-remaining gap, §9 R3 — the primitives are already present.
+completion executor" for tests. The **asynchronous / multi-threaded** completion
+path is now implemented too (R3, §9): `Zio::start` fans the leaves out to a caller
+`spawn` closure, parents aggregate via `on_child_done` (idempotent `complete`),
+and the caller waits on a kernel `Waiter` attached with `attach_waiter`.
 
 ### 4.2 Buffer + embedded checksum (`ZioBuf`, `ZioEck`)
 
@@ -434,19 +436,25 @@ class), and a `name()` (the `E_*` symbol). `Ord`/`PartialOrd` are defined by ran
 - compress round-trip: `decompress(compress(x)) == x` (lz4); an incompressible
   block is stored uncompressed (the `bp.compress` flag is cleared).
 
-### 4.5 no_std + threads — ✅ (core), ⏳ (async)
+### 4.5 no_std + threads — ✅
 
 - `Zio` is `no_std`-friendly; the `done` callback is a `fn(&Zio, *mut u8)` that runs
-  on whichever context completes the child. The SPA layer (mirror) fans out to a
-  thread pool / taskq via `oxidefs-kernel`. DAG manipulation is guarded by
+  on whichever context completes the child. DAG manipulation is guarded by
   `oxidefs-kernel::sync` (spinlocks) + atomics; the "all children in" counter
   (`outstanding`) and `done_flag` are atomic.
+- The **asynchronous completion protocol** (R3) is implemented: a kernel
+  `oxidefs_kernel::sync::Waiter` (atomic flag, `wake`/`is_ready`/`wait`) is the
+  scheduler the SPA waits on. `Zio::start(zio, &spawn)` hands every leaf to a
+  caller `spawn` closure (thread pool / taskq / kernel worker — the caller's
+  choice); each parent is armed and completes on whichever worker finishes its
+  last (`WAIT_ALL`) or first successful (`WAIT_ANY_OK`) child via `on_child_done`,
+  waking the DAG toward the root. `complete` is idempotent (first completion
+  wins), so racing legs are race-free. `attach_waiter` closes the
+  attach-vs-complete race. The synchronous `execute()` path is unchanged.
 - For **std unit tests**, the synchronous in-memory backends (`MockExecutor`, and a
   `MemBlockIo` `BlockIo` in the API tests) plus the "run to completion" `execute()`
-  make the DAG/error logic fully testable without a kernel.
-- **Remaining:** the *asynchronous* completion path — `done` callbacks + a
-  scheduler the SPA thread pool waits on (currently the driver is synchronous).
-  See §9 R3.
+  make the DAG/error logic fully testable without a kernel; the async protocol is
+  tested with real OS threads (one per leaf) against the same in-memory backend.
 
 ### 4.6 Dual representation: raw (C-ABI) ↔ safe/thread-safe — ✅
 
@@ -600,7 +608,7 @@ covered once SPA lands.
 | `abd_t` multi-segment I/O | some real pools use non-contig buffers | Start contig-only (none of single/mirror needs multi-seg); the `ZioBuf` seam drops in later. |
 | Error-class ordering wrong | mirror picks the wrong leg to trust | Ordering pinned in unit tests + `worst_error` fold; cross-checked against `zio_inherit_child_errors`; the mirror gate (P02 + K7 P07) exercises corrupt-leg repair. |
 | `blkptr_t` / `zio_eck_t` layout drift | silent mismatch vs OpenZFS | Round-trip + layout tests now; **hardened by a C-header-generated table** (§9 R9) + a live cross-check on a shared pool. |
-| Threading / lock-free DAG in `no_std` | deadlock / use-after-free on cancel | All state under spinlocks + atomics; the `WaitAnyOk` short-circuit path is std-tested; async path is the explicit next item (§9 R3). |
+| Threading / lock-free DAG in `no_std` | deadlock / use-after-free on cancel | All state under spinlocks + atomics; the `WaitAnyOk` short-circuit path is std-tested; the async path (R3) is implemented — event-driven aggregation via `Waiter` + `on_child_done` — and std-thread tested. |
 | Transform ordering (checksum vs compress vs encrypt) | verify against wrong data | Onion order (apply push-order, revert reverse-order); the stored checksum is over the *final* data; compress is a transport layer. lz4 round-trip and the encrypt pipeline (checksum over plaintext, `ZioEck` over ciphertext) are both tested. |
 | `no_std` crate availability / parity | parity for sha256/encrypt blocked if no byte-compatible `no_std` crate | **Policy §5:** prefer existing crates (done), else port (done for fletcher4), else a vetted fork, else reject. CCM/AES-192 rejected until a byte-compatible `no_std` crate exists. |
 | Depending on a crate that *links* `std` even if it never *calls* it | kernel-module link failure only at link time | The "does it use std?" test in §5: vendor+patch as a fork with `#![no_std]`, or port; never a bare `cargo` dep on a non-`no_std` crate. |
@@ -665,14 +673,42 @@ All of them are consumed by the Layer 2 fan-out/repair path, so all landed:
   `phys_write_read_roundtrip_via_blockio`, `write_override_sets_the_blkptr`,
   `write_override_requires_a_write_zio`.
 
-**R3 — Asynchronous / multi-threaded completion (⏳).**
-Today `execute()` runs synchronously to completion (fine for tests + a synchronous
-SPA driver). For the mirror's fan-out to a thread pool via `oxidefs-kernel`, either
-(a) keep the synchronous model and let SPA spawn one task per child and join, or
-(b) add a proper async completion using the already-present `done` callbacks +
-`outstanding` counter + `done_flag` (a scheduler the SPA waits on, so a child
-completing on thread N can wake the parent). Decide at the SPA boundary; ZIO's
-primitives already support both.
+**R3 — Asynchronous / multi-threaded completion (✅ done).**
+Option (b) landed: the `done` callbacks + `outstanding` counter + `done_flag`
+now drive a scheduler the SPA waits on, so a child completing on thread N wakes
+the parent on that same thread — no blocking parent driver needed:
+- **`oxidefs_kernel::sync::Waiter`** (new, `no_std`): an atomic readiness flag
+  with `wake` (idempotent, release) / `is_ready` (acquire) / `wait` (spin) /
+  `reset`. This is what the SPA (or any caller) blocks on. 3 kernel tests.
+- **Idempotent `Zio::complete`**: `done_flag.swap(true)` makes the first
+  completion win and the rest no-ops — which is what keeps racing
+  `WAIT_ANY_OK` legs race-free. Once, in this order: record error → fire the
+  `done` callback (locks released) → propagate to every parent via
+  `on_child_done` → wake the attached `Waiter`.
+- **`Zio::on_child_done`** (the async aggregation): under `WAIT_ANY_OK` the
+  first successful child completes the parent with `Ok`; under `WAIT_ALL` the
+  last child to finish completes it with `inherit_child_errors`. Live only
+  while armed by `Zio::start`, so the synchronous `execute()` path is
+  untouched.
+- **`Zio::start(zio, &spawn)`** (C-style associated function, like
+  `Zio::add_child` — the kernel `Arc` can't be a `self` receiver on stable):
+  hands every leaf to the caller `spawn` closure (thread pool / taskq /
+  kernel worker), arming each parent before any leaf can run.
+- **`Zio::attach_waiter`**: stores the `Arc<Waiter>` and re-checks
+  `is_complete()` to close the attach-vs-complete race (a double-wake is
+  harmless — `wake` is idempotent).
+- `remove_child` now only decrements `outstanding` for a still-incomplete
+  child (a completed one has already been counted), so the mirror
+  retry/repair path stays correct under the async protocol.
+- **Tests (6 new, all green, real OS threads × in-memory backend):**
+  `async_leaf_completes_and_wakes_waiter`,
+  `async_waitall_aggregates_worst_across_workers`,
+  `async_wait_any_ok_first_success_wins_over_late_failure`,
+  `async_completion_propagates_up_the_dag`,
+  `async_parent_done_callback_fires_once`,
+  `async_waiter_attached_after_completion_is_woken`.
+- SPA now has both models to choose from at the boundary: spawn one task per
+  child and join (sync `execute()`), or the event-driven fan-out above.
 
 **R4 — Optional checksums: fletcher4a / skein512 / edonr / blake3 (⏳, policy §5).**
 Only via a byte-compatible `no_std` crate (or a small self-contained port for

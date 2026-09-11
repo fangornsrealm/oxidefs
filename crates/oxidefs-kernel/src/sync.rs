@@ -215,6 +215,12 @@ impl<T> Arc<T> {
     }
 }
 
+impl<T: ?Sized> core::convert::AsRef<T> for Arc<T> {
+    fn as_ref(&self) -> &T {
+        &self
+    }
+}
+
 unsafe impl<T: Send + Sync> Send for Arc<T> {}
 unsafe impl<T: Send + Sync> Sync for Arc<T> {}
 
@@ -412,6 +418,74 @@ unsafe impl<T: Send + ?Sized> Sync for Mutex<T> {}
 unsafe impl<T: Send + ?Sized> Send for MutexGuard<'_, T> {}
 
 // ─────────────────────────────────────────────────────────────────────
+// Waiter (wait/wake)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A wait/wake synchronisation primitive (the `no_std` counterpart of a
+/// condition-variable signal).
+///
+/// A [`Waiter`] is shared via [`Arc`]: the completing context (thread N,
+/// a softirq, a taskq worker) calls [`Waiter::wake`] exactly once, and the
+/// waiting context blocks in [`Waiter::wait`] until the signal arrives.  This
+/// is the primitive an I/O completion protocol (e.g. `oxidefs-zfs`'s
+/// `Zio::start` / `Zio::attach_waiter`) is built on: a child finishing on one
+/// thread wakes the parent — and ultimately the SPA thread awaiting the root.
+///
+/// # Discipline
+///
+/// There is no blocking system call available in a kernel build, so
+/// [`Waiter::wait`] **spins** (`core::hint::spin_loop()`), the same
+/// discipline as the [`Mutex`] in this module: correct on both std and no_std,
+/// and appropriate for the short, bounded waits of an I/O completion (a leaf's
+/// device I/O in flight).  A cooperative scheduler that must not burn a core
+/// should instead poll [`Waiter::is_ready`] from its own loop.
+///
+/// The signal is idempotent: extra [`Waiter::wake`] calls after the first
+/// are no-ops until [`Waiter::reset`].
+#[derive(Debug, Default)]
+pub struct Waiter {
+    ready: AtomicBool,
+}
+
+impl Waiter {
+    /// A fresh waiter, not yet signalled.
+    pub const fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    /// Signal readiness; wakes a spinning [`Waiter::wait`].  Idempotent.
+    pub fn wake(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once [`Waiter::wake`] has been called (a non-blocking
+    /// poll, for cooperative schedulers).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Spin until [`Waiter::wake`] has been called (see the discipline
+    /// note in the type docs).
+    pub fn wait(&self) {
+        while !self.ready.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Reset to the not-signalled state (for reuse).
+    pub fn reset(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
+// `Waiter` is a single atomic; safe to share and move across threads.
+unsafe impl Send for Waiter {}
+unsafe impl Sync for Waiter {}
+
+// ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
@@ -525,5 +599,37 @@ mod tests {
         unsafe {
             assert_eq!(*raw, 99);
         }
+    }
+
+    #[test]
+    fn waiter_starts_not_ready() {
+        let w = Waiter::new();
+        assert!(!w.is_ready());
+        w.wake();
+        assert!(w.is_ready());
+        w.wake(); // idempotent
+        assert!(w.is_ready());
+    }
+
+    #[test]
+    fn waiter_cross_thread_wake() {
+        let w = Arc::new(Waiter::new());
+        let signaller = Arc::clone(&w);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            signaller.wake();
+        });
+        w.wait();
+        assert!(w.is_ready());
+        t.join().expect("signaller thread");
+    }
+
+    #[test]
+    fn waiter_reset_reusable() {
+        let w = Waiter::new();
+        w.wake();
+        w.wait();
+        w.reset();
+        assert!(!w.is_ready());
     }
 }

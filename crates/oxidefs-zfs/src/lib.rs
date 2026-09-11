@@ -27,9 +27,14 @@
 //!   - [`io::ZioEck`] – the on-disk embedded-checksum trailer (`zio_eck_t`),
 //!     dual representation.
 //!   - [`io::ZioBuf`] – the (contiguous) I/O data buffer.
-//!   - [`io::Zio`] – the request object with its parent/child DAG
-//!     (`add_child`, `notify_parent`, `wait_for_children`,
-//!     `inherit_child_errors`) and error aggregation.
+//!   - [`io::Zio`] – the request object: its parent/child DAG
+//!     (`add_child` / `add_child_first` / `remove_child`, `walk_children` /
+//!     `walk_parents`, `unique_parent`, `inherit_child_errors`); the
+//!     synchronous `execute()` run-to-completion; and the asynchronous
+//!     completion protocol — `Zio::start` (hands every leaf to a caller
+//!     `spawn` closure, parents aggregate via child completion with an
+//!     idempotent, first-completion-wins `complete`), woken for the caller
+//!     through `attach_waiter` with a kernel [`oxidefs_kernel::sync::Waiter`].
 //!   - [`io::ZioError`] – the classifiable error with a strict
 //!     worst-error ordering.
 //!   - the public API: `zio_root`, `zio_null`, `zio_read` / `zio_write` /

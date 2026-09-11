@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use oxidefs_core::Txg;
 use oxidefs_kernel::blockio::BlockIo;
-use oxidefs_kernel::sync::{Arc, Mutex};
+use oxidefs_kernel::sync::{Arc, Mutex, Waiter};
 
 use super::blkptr::BlkPtr;
 use super::buf::ZioBuf;
@@ -179,6 +179,15 @@ pub struct Zio {
     parents: Mutex<Vec<Arc<Zio>>>,
     outstanding: AtomicUsize,
     done_flag: AtomicBool,
+    /// Async completion armed on this ZIO: [`Zio::start`] was called and the
+    /// child-completion aggregation ([`Zio::on_child_done`]) is live. The
+    /// synchronous `execute()` path never arms, so its per-child completions
+    /// are aggregated by `execute()` itself (no double aggregation).
+    armed: AtomicBool,
+    /// The completion waiter (the "scheduler" the SPA / caller blocks on):
+    /// woken exactly once by [`Zio::complete`], after the done callback and
+    /// the parent propagation have run.
+    waiter: Mutex<Option<Arc<Waiter>>>,
 }
 
 // SAFETY: every interior-mutable field is guarded by a `Mutex` (spinlock) or is
@@ -216,6 +225,8 @@ impl Zio {
             parents: Mutex::new(Vec::new()),
             outstanding: AtomicUsize::new(0),
             done_flag: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            waiter: Mutex::new(None),
         })
     }
 
@@ -661,7 +672,12 @@ impl Zio {
             }
         };
         if removed {
-            let _ = self.outstanding.fetch_sub(1, AtomicOrdering::SeqCst);
+            // Only an incomplete child still owes its completion to this
+            // ZIO's async aggregate; one that already completed has already
+            // been (or is being) counted by `on_child_done`.
+            if !child.is_complete() {
+                let _ = self.outstanding.fetch_sub(1, AtomicOrdering::SeqCst);
+            }
         }
     }
 
@@ -721,6 +737,22 @@ impl Zio {
         self.done_flag.load(AtomicOrdering::SeqCst)
     }
 
+    /// Attach a completion waiter — the "scheduler" the SPA (or any caller)
+    /// blocks on.  It is woken exactly once, when this ZIO completes
+    /// ([`Zio::complete`]), after the done callback and the parent
+    /// propagation have run — so by the time [`Waiter::wait`] returns, this
+    /// ZIO's error and state are final.  Attaching after completion wakes
+    /// the waiter immediately.
+    pub fn attach_waiter(&self, waiter: Arc<Waiter>) {
+        *self.waiter.lock() = Some(Arc::clone(&waiter));
+        // Race with an in-flight completion: either it took the waiter (and
+        // woke it) or it has already finished — in which case we wake it
+        // here.  `wake` is idempotent, so a double-wake is harmless.
+        if self.is_complete() {
+            waiter.wake();
+        }
+    }
+
     /// The worst error class across all children (after they've completed).
     #[must_use]
     pub fn inherit_child_errors(&self) -> ZioError {
@@ -734,12 +766,27 @@ impl Zio {
     /// Record `error` on this ZIO and fire its done callback (cloned out of
     /// the lock first, so a re-entrant callback cannot deadlock on the
     /// spinlock).
+    ///
+    /// Completion is **idempotent** — the first call wins, which is what
+    /// makes the async protocol race-free (racing `WAIT_ANY_OK` legs both
+    /// race to complete the parent).  Once and only once, in this order:
+    /// the error is recorded, the done callback fires, the
+    /// child-completion chain propagates to this ZIO's parents
+    /// ([`Zio::on_child_done`]), and the attached [`Waiter`] is woken.
     pub fn complete(&self, error: ZioError) {
+        if self.done_flag.swap(true, AtomicOrdering::SeqCst) {
+            return;
+        }
         *self.error.lock() = error;
-        self.done_flag.store(true, AtomicOrdering::SeqCst);
         let cb = *self.done.lock();
         if let Some(cb) = cb {
             cb(self, self.private.load(AtomicOrdering::SeqCst));
+        }
+        for parent in self.parents() {
+            parent.on_child_done(self);
+        }
+        if let Some(w) = self.waiter.lock().take() {
+            w.wake();
         }
     }
 
@@ -813,6 +860,77 @@ impl Zio {
         }
         self.complete(err);
         err
+    }
+
+    /// A child of this ZIO completed (called from [`Zio::complete`]).
+    ///
+    /// The async parent aggregation (OpenZFS: the parent's completion is
+    /// driven by its children's `io_done` chain — the child finishing on
+    /// thread N is the one that wakes the parent):
+    ///
+    /// - `WAIT_ANY_OK` — the **first** successful child completes this ZIO
+    ///   with `Ok` (the idempotent `complete` turns the racing losers into
+    ///   no-ops);
+    /// - `WAIT_ALL` — the **last** child to finish completes this ZIO with
+    ///   the worst error across all children
+    ///   ([`Zio::inherit_child_errors`]).
+    ///
+    /// Only live while this ZIO was started with [`Zio::start`] (armed);
+    /// the synchronous `execute()` path aggregates on its own.  A child
+    /// detached after `start` (the mirror retry/repair path) never counts.
+    fn on_child_done(&self, child: &Zio) {
+        if !self.armed.load(AtomicOrdering::Acquire) || self.is_complete() {
+            return;
+        }
+        let child_ptr = child as *const Zio;
+        if !self.children.lock().iter().any(|c| c.as_ptr() == child_ptr) {
+            return;
+        }
+        if self.wait_type() == ZioWaitType::WaitAnyOk && child.error().is_ok() {
+            self.complete(ZioError::Ok);
+            return;
+        }
+        let remaining = self.outstanding.fetch_sub(1, AtomicOrdering::SeqCst);
+        if remaining == 1 {
+            // The last child in: take the worst error and complete.
+            self.complete(self.inherit_child_errors());
+        }
+    }
+
+    /// Start this ZIO **asynchronously** (the R3 completion protocol) and
+    /// return immediately.
+    ///
+    /// For every **leaf** in the tree, `spawn` is handed an `Arc` to that
+    /// leaf; the caller should run it to completion on a worker (thread /
+    /// taskq / kernel worker — the caller's choice), e.g.
+    /// `std::thread::spawn(move || { let _ = zio.execute(&executor); })`.
+    ///  The
+    /// parents carry no I/O of their own: each is armed for the
+    /// child-completion aggregation ([`Zio::on_child_done`]) and completes
+    /// on whichever worker thread finishes its last (or a winning) child —
+    /// waking up the DAG toward the root.  The caller then blocks on a
+    /// [`Waiter`] attached via [`Zio::attach_waiter`] (or polls
+    /// [`Zio::is_complete`]).
+    ///
+    /// Call `Zio::start` once, after the child list is final.  A child
+    /// detached
+    /// later with [`Zio::remove_child`] (and a late completion of one) is
+    /// excluded from the aggregate; a child re-attached after `start` is
+    /// counted again, and the caller is responsible for spawning it.
+    pub fn start(root: Arc<Zio>, spawn: &impl Fn(Arc<Zio>)) {
+        let children = root.children();
+        if children.is_empty() {
+            spawn(root);
+            return;
+        }
+        // Arm the aggregation *before* any leaf can be spawned (the spawn
+        // happens in the recursion below and runs on other threads).
+        root.armed.store(true, AtomicOrdering::SeqCst);
+        root.outstanding
+            .store(children.len(), AtomicOrdering::SeqCst);
+        for child in children {
+            Zio::start(child, spawn);
+        }
     }
 }
 
@@ -1592,5 +1710,197 @@ mod tests {
         w.set_data(&[0u8; 512]);
         w.push_transform(ZioTransform::Encrypt);
         assert_eq!(w.execute(&mem), ZioError::Io);
+    }
+
+    // -- R3: asynchronous / multi-threaded completion -------------------
+    /// A [`ZioDoneFn`] that bumps the `AtomicUsize` passed via `private`.
+    fn count_done(_zio: &Zio, private: *mut u8) {
+        // SAFETY: `private` was set by the test to a live `AtomicUsize`.
+        let counter = unsafe { &*(private as *const core::sync::atomic::AtomicUsize) };
+        let _ = counter.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A test spawn backend: one OS thread per leaf (the "thread pool").
+    fn thread_spawn(mem: &Arc<MockExecutor>) -> impl Fn(Arc<Zio>) {
+        let mem = Arc::clone(mem);
+        move |zio: Arc<Zio>| {
+            let mem = Arc::clone(&mem);
+            std::thread::spawn(move || {
+                let _ = zio.execute(mem.as_ref());
+            });
+        }
+    }
+
+    #[test]
+    fn async_leaf_completes_and_wakes_waiter() {
+        let mem = Arc::new(MockExecutor::new(512));
+        let zio = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        zio.set_size(512);
+        zio.set_offset(0);
+        zio.set_data(&[0x7Eu8; 512]);
+        zio.push_transform(ZioTransform::Checksum);
+        let waiter = Arc::new(Waiter::new());
+        zio.attach_waiter(Arc::clone(&waiter));
+        assert!(!waiter.is_ready());
+
+        Zio::start(Arc::clone(&zio), &thread_spawn(&mem));
+        waiter.wait();
+
+        assert!(waiter.is_ready());
+        assert!(zio.is_complete());
+        assert_eq!(zio.error(), ZioError::Ok);
+    }
+
+    #[test]
+    fn async_waitall_aggregates_worst_across_workers() {
+        let mem = Arc::new(MockExecutor::new(512));
+        let data = [0x42u8; 512];
+        mem.memory().lock().expect("mem")[..512].copy_from_slice(&data);
+
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let ok1 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        ok1.set_size(512);
+        ok1.set_offset(0);
+        let bad = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        bad.set_size(512);
+        bad.set_offset(1_000_000); // out of range → E_IO
+        let ok2 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        ok2.set_size(512);
+        ok2.set_offset(0);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&ok1));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&bad));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&ok2));
+
+        let waiter = Arc::new(Waiter::new());
+        parent.attach_waiter(Arc::clone(&waiter));
+        Zio::start(Arc::clone(&parent), &thread_spawn(&mem));
+        waiter.wait();
+
+        // The parent completed (on whichever worker finished last) with the
+        // worst error across the three legs.
+        assert!(parent.is_complete());
+        assert_eq!(parent.error(), ZioError::Io);
+        assert_eq!(ok1.error(), ZioError::Ok);
+        assert_eq!(ok1.data_slice(), data);
+        assert_eq!(bad.error(), ZioError::Io);
+        assert_eq!(ok2.error(), ZioError::Ok);
+    }
+
+    #[test]
+    fn async_wait_any_ok_first_success_wins_over_late_failure() {
+        let mem = Arc::new(MockExecutor::new(512));
+        let data = [0x9Cu8; 512];
+        mem.memory().lock().expect("mem")[..512].copy_from_slice(&data);
+
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        parent.set_wait_type(ZioWaitType::WaitAnyOk);
+        let bad = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        bad.set_size(512);
+        bad.set_offset(1_000_000); // out of range → E_IO, arrives late
+        let good = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        good.set_size(512);
+        good.set_offset(0);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&bad));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&good));
+
+        let waiter = Arc::new(Waiter::new());
+        parent.attach_waiter(Arc::clone(&waiter));
+        // The good leg runs immediately; the bad leg sleeps first so it
+        // fails *after* the parent has already completed.
+        let spawn = |z: Arc<Zio>| {
+            let mem = Arc::clone(&mem);
+            let slow = z.offset() == 1_000_000;
+            std::thread::spawn(move || {
+                if slow {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                let _ = z.execute(mem.as_ref());
+            });
+        };
+        parent.attach_waiter(Arc::clone(&waiter));
+        Zio::start(Arc::clone(&parent), &spawn);
+        waiter.wait();
+
+        assert!(parent.is_complete());
+        assert_eq!(parent.error(), ZioError::Ok);
+        assert_eq!(good.error(), ZioError::Ok);
+        // The late failure still lands in the background and must not
+        // overwrite the winner's result.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !bad.is_complete() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(bad.is_complete());
+        assert_eq!(bad.error(), ZioError::Io);
+        assert_eq!(parent.error(), ZioError::Ok);
+    }
+
+    #[test]
+    fn async_completion_propagates_up_the_dag() {
+        let mem = Arc::new(MockExecutor::new(512));
+        let data = [0x11u8; 512];
+        mem.memory().lock().expect("mem")[..512].copy_from_slice(&data);
+
+        let grand = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let leaf = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        leaf.set_size(512);
+        leaf.set_offset(0);
+        Zio::add_child(Arc::clone(&grand), Arc::clone(&parent));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&leaf));
+
+        let waiter = Arc::new(Waiter::new());
+        grand.attach_waiter(Arc::clone(&waiter));
+        Zio::start(Arc::clone(&grand), &thread_spawn(&mem));
+        waiter.wait();
+
+        // Each level completed with the aggregated result.
+        assert!(grand.is_complete());
+        assert_eq!(grand.error(), ZioError::Ok);
+        assert!(parent.is_complete());
+        assert_eq!(parent.error(), ZioError::Ok);
+        assert_eq!(leaf.error(), ZioError::Ok);
+        assert_eq!(leaf.data_slice(), data);
+    }
+
+    #[test]
+    fn async_parent_done_callback_fires_once() {
+        let mem = Arc::new(MockExecutor::new(512));
+        let data = [0x33u8; 512];
+        mem.memory().lock().expect("mem")[..512].copy_from_slice(&data);
+
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let counter = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        parent.set_done(Some(count_done));
+        parent.set_private(Arc::as_ptr(&counter) as *mut u8);
+
+        let c1 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        c1.set_size(512);
+        c1.set_offset(0);
+        let c2 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        c2.set_size(512);
+        c2.set_offset(0);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c1));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c2));
+
+        let waiter = Arc::new(Waiter::new());
+        parent.attach_waiter(Arc::clone(&waiter));
+        Zio::start(Arc::clone(&parent), &thread_spawn(&mem));
+        waiter.wait();
+
+        assert_eq!(parent.error(), ZioError::Ok);
+        // Both children completed; the parent's done callback fired exactly
+        // once (the idempotent `complete` absorbs any racing second one).
+        assert_eq!(counter.load(core::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn async_waiter_attached_after_completion_is_woken() {
+        let zio = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        zio.complete(ZioError::Ok);
+        let waiter = Arc::new(Waiter::new());
+        zio.attach_waiter(Arc::clone(&waiter));
+        assert!(waiter.is_ready());
+        waiter.wait(); // returns immediately
     }
 }

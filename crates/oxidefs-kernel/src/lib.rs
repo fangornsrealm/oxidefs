@@ -101,7 +101,7 @@ pub use fdio::{FdIo, FdIoError};
 pub use features::KernelFeatures;
 pub use log::KernelLogger;
 pub use mem::MemAllocator;
-pub use sync::{Arc, Mutex, MutexGuard};
+pub use sync::{Arc, Mutex, MutexGuard, Waiter};
 pub use time::TimeSource;
 
 #[cfg(all(feature = "freebsd", not(feature = "linux")))]
