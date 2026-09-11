@@ -13,7 +13,10 @@
 //!   crate.
 //! - **`compress`** – the compression option surface (`ZioCompress`) with the
 //!   **lz4** transform implemented (rule #10, the OpenZFS pool default) via
-//!   the `lz4_flex` `no_std` crate; the other algorithms are recognized and
+//!   the `lz4_flex` `no_std` crate, and the **zstd** transform implemented
+//!   (rule #10) behind the opt-in, std-only `zstd` feature via the
+//!   `zstd-pure-rs` crate (recognized-and-rejected when the feature is off,
+//!   e.g. in the `no_std` build); the other algorithms are recognized and
 //!   rejected with OpenZFS-identical behaviour.
 //! - **`crypt`** – the encryption option surface (`ZioCrypt`) with the
 //!   **AES-128/256-GCM** transforms implemented (12-byte IV, 16-byte postfix
@@ -92,6 +95,8 @@ pub use chksum::{
 pub use compress::{
     lz4_compress, lz4_decompress, Lz4Error, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
+#[cfg(feature = "zstd")]
+pub use compress::{zstd_compress, zstd_decompress, ZstdError, ZIO_COMPRESS_ZSTD_ON_VALUE};
 pub use io::{
     zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_read_phys, zio_rewrite, zio_root,
     zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,

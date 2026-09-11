@@ -17,6 +17,13 @@ path = "src/lib.rs"
 # backed); buffer allocation is via `alloc`. The std build is for unit
 # tests only (in-memory `BlockIo` backend).
 no_std = ["oxidefs-core/no_std", "oxidefs-kernel/no_std", "oxidefs-safe/no_std"]
+# `zstd` compression (rule #10). Backed by the **std-only** `zstd-pure-rs`
+# crate, so this is an opt-in feature that is *never* enabled by the `no_std`
+# / kernel build: it adds a std-linking dependency, which the kernel module
+# cannot link (the §5 "does it use std anyway?" guard). The std build (unit
+# tests) enables it with `cargo test --features zstd`. When disabled, the
+# `zstd` option stays recognized-and-rejected (matching `lz4` etc.).
+zstd = ["dep:zstd-pure-rs"]
 
 [dependencies]
 oxidefs-core = { workspace = true }
@@ -26,6 +33,7 @@ oxidefs-nvpair = { workspace = true }
 log = { workspace = true }
 sha2 = { workspace = true }
 lz4_flex = { workspace = true }
+zstd-pure-rs = { workspace = true, optional = true }
 aes-gcm = { workspace = true }
 hmac = { workspace = true }
 hkdf = { workspace = true }

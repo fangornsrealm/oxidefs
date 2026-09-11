@@ -683,6 +683,7 @@ dependencies = [
  "oxidefs-nvpair",
  "oxidefs-safe",
  "sha2",
+ "zstd-pure-rs",
 ]
 
 [[package]]
@@ -1033,3 +1034,9 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd-pure-rs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f5e05972e1a97c5261f46a9bb305fc2076171c3cf42033d4bf0b6c1942f7f8a"

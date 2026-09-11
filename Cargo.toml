@@ -48,6 +48,22 @@ regex = "1"
 sha2 = { version = "0.10", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
 
+# zstd backend (Layer 1 optional task, rule #10): pure-Rust `zstd-pure-rs` for
+# the OpenZFS `zstd` compression (raw ZSTD frame on disk, `zfs_zstd_compress_buf`
+# → `ZSTD_compress`). NB: unlike `sha2` / `lz4_flex` (pure `no_std`), this crate
+# is **std-only** — it `compile_error!`s without its `std` feature and uses
+# `std::thread::local` / `Vec` throughout. So we (a) intentionally keep its
+# `std` feature on (it is empty — no extra deps) while leaving `mt` / `cli` off,
+# and (b) make it an **optional** dependency behind the `oxidefs-zfs` `zstd`
+# feature, so it is *never* linked into the `no_std` / kernel build (the
+# §5 "does it use std anyway?" guard).
+# NB: zstd output is *not* byte-for-byte reproducible across zstd versions
+# (e.g. 1.5.7 vs 1.6.x) and across implementations (this port vs C zstd), so
+# the parity gate for zstd blocks is the standard ZSTD frame format +
+# decompressed-data identity — not compressed-bytes identity. Decompression is
+# spec-stable and is the direction that must interop with OpenZFS.
+zstd-pure-rs = { version = "0.1.2", default-features = false, features = ["std"] }
+
 # no_std-compatible encryption backends (Layer 1 optional task, rule #10):
 # RustCrypto `aes-gcm` (AES-GCM) — the OpenZFS (2.4.99) `SUN_CKM_AES_GCM` cipher
 # mode with the 12-byte IV / 16-byte tag OpenZFS uses (`ZIO_DATA_IV_LEN` /

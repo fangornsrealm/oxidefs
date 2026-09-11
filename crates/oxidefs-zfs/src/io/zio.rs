@@ -23,6 +23,8 @@ use crate::chksum::{
     fletcher4_compute, sha256_compute, sha512_compute, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
 };
 use crate::compress::{lz4_compress, lz4_decompress, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE};
+#[cfg(feature = "zstd")]
+use crate::compress::{zstd_compress, zstd_decompress, ZSTD_DEFAULT_LEVEL};
 use crate::crypt::{
     aes_gcm_decrypt, aes_gcm_encrypt, CryptoContext, CryptoError, ZioCrypt, ZIO_CRYPT_ON_VALUE,
 };
@@ -487,6 +489,8 @@ impl Zio {
         };
         match compress {
             ZioCompress::Lz4 => self.lz4_transform(dir),
+            #[cfg(feature = "zstd")]
+            ZioCompress::Zstd => self.zstd_transform(dir),
             _ => Err(ZioError::Io),
         }
     }
@@ -526,6 +530,53 @@ impl Zio {
                 // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
                 // `BadChecksum` (mirrors `zfs_lz4_decompress_buf` → `EIO`).
                 let decoded = lz4_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                self.set_data(&decoded);
+                Ok(())
+            }
+        }
+    }
+
+    /// The zstd transform (OpenZFS `zio_do_compress` / `zfs_zstd_decompress_buf`)
+    /// via the `zstd-pure-rs` crate (rule #10, opt-in std-only `zstd` feature).
+    /// The on-disk form is a **raw ZSTD frame** (`ZSTD_compress` output, no
+    /// prefix). The *compressed bytes* need not match OpenZFS's C zstd
+    /// (different implementation / version); the decompressed data is
+    /// byte-for-byte identical (the parity gate, pinned by tests).
+    #[cfg(feature = "zstd")]
+    fn zstd_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
+        match dir {
+            TransformDir::Apply => {
+                let data = self.data_slice();
+                let lsize = data.len();
+                // As with lz4: store the compressed block only when it saves
+                // ≥ 12.5% (`c_len <= lsize - (lsize >> 3)`); otherwise store
+                // uncompressed and clear the blkptr compress flag to `OFF`
+                // (`zio_write_compress` / `zio_get_compression_max_size`).
+                let max_compressed = lsize - (lsize >> 3);
+                match zstd_compress(&data, ZSTD_DEFAULT_LEVEL) {
+                    Some(block) if block.len() <= max_compressed => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Zstd.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = block.len() as u64;
+                        drop(bp);
+                        self.set_data(&block);
+                    }
+                    _ => {
+                        let mut bp = self.bp.lock();
+                        bp.compress = ZioCompress::Off.as_u8();
+                        bp.lsize = lsize as u64;
+                        bp.psize = lsize as u64;
+                    }
+                }
+                Ok(())
+            }
+            TransformDir::Revert => {
+                let lsize = self.bp().lsize as usize;
+                let block = self.data_slice();
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
+                // `BadChecksum` (mirrors `zfs_zstd_decompress_buf` → `EIO`).
+                let decoded = zstd_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
                 self.set_data(&decoded);
                 Ok(())
             }
@@ -1437,6 +1488,78 @@ mod tests {
         w.set_offset(0);
         let mut wbp = BlkPtr::ZERO;
         wbp.compress = ZioCompress::Lz4.as_u8();
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Compress);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        // Incompressible → stored uncompressed, compress flag cleared to OFF.
+        let wbp = w.bp();
+        assert_eq!(wbp.compress, ZioCompress::Off.as_u8());
+        assert_eq!(wbp.psize, lsize as u64);
+        let stored = {
+            let dev = mem.memory();
+            let m = dev.lock();
+            m[..lsize].to_vec()
+        };
+        assert_eq!(stored, data);
+    }
+
+    // ── zstd (opt-in, std-only `zstd` feature) ─────────────────────
+
+    #[test]
+    #[cfg(feature = "zstd")]
+    fn zstd_compress_write_read_roundtrip() {
+        let mem = MockExecutor::new(1 << 16);
+        let lsize: usize = 4096;
+        let data: Vec<u8> = (0..lsize).map(|i| (i % 16) as u8).collect();
+        // write: checksum over the plain data, then compress.
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(lsize as u64);
+        w.set_offset(0);
+        let mut wbp = BlkPtr::ZERO;
+        wbp.checksum = ZioChecksum::Fletcher4.as_u8();
+        wbp.compress = ZioCompress::Zstd.as_u8();
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Compress);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let wbp = w.bp();
+        // This data compresses hard: stored as a zstd frame, smaller than lsize.
+        assert_eq!(wbp.compress, ZioCompress::Zstd.as_u8());
+        assert_eq!(wbp.lsize, lsize as u64);
+        assert!(wbp.psize > 0 && wbp.psize < lsize as u64);
+        // read: decompress first (restoring the plain data), then verify the
+        // checksum over it. The restored data must be byte-for-byte identical.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(lsize as u64);
+        r.set_offset(0);
+        r.set_bp(wbp);
+        r.push_transform(ZioTransform::Checksum);
+        r.push_transform(ZioTransform::Compress);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+    }
+
+    #[test]
+    #[cfg(feature = "zstd")]
+    fn zstd_incompressible_stored_uncompressed() {
+        let mem = MockExecutor::new(1 << 16);
+        let lsize: usize = 4096;
+        // Pseudo-random (incompressible) data.
+        let mut data = vec![0u8; lsize];
+        let mut state: u64 = 0x243f_6a88_85a3_08d3;
+        for b in data.iter_mut() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(lsize as u64);
+        w.set_offset(0);
+        let mut wbp = BlkPtr::ZERO;
+        wbp.compress = ZioCompress::Zstd.as_u8();
         w.set_bp(wbp);
         w.set_data(&data);
         w.push_transform(ZioTransform::Compress);
