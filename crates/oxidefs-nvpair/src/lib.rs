@@ -667,6 +667,42 @@ impl Nvlist {
         }
         Ok(Nvlist { pairs })
     }
+
+    // ── pack (XDR) ───────────────────────────────────────────────
+
+    /// Serializes this nvlist into the XDR wire format (`NV_ENCODE_XDR`).
+    ///
+    /// This is the encoding used by pool vdev labels
+    /// (`vdev_label.c`: `nvlist_pack(..., NV_ENCODE_XDR, ...)`). It is a
+    /// distinct on-disk layout from [`Nvlist::pack`], **not** merely an
+    /// endianness swap (see the XDR wire-format notes below).
+    pub fn pack_xdr(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64);
+        // nvs_header: encoding, host_endian, 0, 0
+        buf.push(NV_ENCODE_XDR);
+        buf.push(host_endian());
+        buf.push(0);
+        buf.push(0);
+        xdr_encode_nvlist_body(&mut buf, self);
+        buf
+    }
+
+    /// Deserializes an nvlist from the XDR wire format (`NV_ENCODE_XDR`).
+    pub fn unpack_xdr(buf: &[u8]) -> Result<Self, NvpairError> {
+        if buf.len() < 4 {
+            return Err(NvpairError::BufferTooShort {
+                need: 4,
+                have: buf.len(),
+            });
+        }
+        if buf[0] != NV_ENCODE_XDR {
+            return Err(NvpairError::UnsupportedEncoding(buf[0]));
+        }
+        // byte 1 (host_endian) is informational for XDR; the payload is
+        // always big-endian and endianness-independent.
+        let (nvl, _next) = xdr_decode_nvlist_body(buf, 4)?;
+        Ok(nvl)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1129,6 +1165,462 @@ fn decode_value(
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// XDR (big-endian) wire-format helpers
+//
+// The XDR encoding (`NV_ENCODE_XDR`) is a *different* on-disk layout from
+// the native encoding — it is not merely an endianness swap. Per
+// `module/nvpair/nvpair.c` (`nvs_xdr_nvlist` / `nvs_xdr_nvpair` /
+// `nvs_xdr_nvp_op`) and `module/os/linux/spl/spl-xdr.c`:
+//
+// ```text
+// nvlist     := version  nvflag  pair*  terminator
+// version    := u32 (big-endian)
+// nvflag     := u32 (big-endian)
+// pair       := u32 encode_len  u32 decode_len
+//              u32 name_len  name[name_len] pad4  u32 type  u32 nelem  value
+// terminator := u32 0  u32 0
+// ```
+//
+// Multi-byte integers are always big-endian. XDR `char`/`short` are
+// 4-byte words (value in the most-significant bytes). `xdr_opaque`
+// (BYTE_ARRAY) pads to a 4-byte boundary with no length prefix;
+// `xdr_string` and the typed arrays carry a `u32` count.
+// `encode_len` is the total encoded size of the pair *including* the two
+// length words; `decode_len` is the native `nvp_size` of the pair.
+// ─────────────────────────────────────────────────────────────────────
+
+/// `NV_ALIGN4(x) = (x + 3) & ~3`
+fn nv_align4(x: usize) -> usize {
+    (x + 3) & !3
+}
+
+fn xdr_push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn xdr_push_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+/// Zero-pads `buf` from `written` bytes up to a 4-byte boundary.
+fn xdr_pad_to_4(buf: &mut Vec<u8>, written: usize) {
+    for _ in 0..(nv_align4(written) - written) {
+        buf.push(0);
+    }
+}
+
+fn xdr_read_u32(buf: &[u8], off: usize) -> Result<u32, NvpairError> {
+    if off + 4 > buf.len() {
+        return Err(NvpairError::BufferTooShort {
+            need: off + 4,
+            have: buf.len(),
+        });
+    }
+    Ok(u32::from_be_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+    ]))
+}
+
+fn xdr_read_u64(buf: &[u8], off: usize) -> Result<u64, NvpairError> {
+    if off + 8 > buf.len() {
+        return Err(NvpairError::BufferTooShort {
+            need: off + 8,
+            have: buf.len(),
+        });
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&buf[off..off + 8]);
+    Ok(u64::from_be_bytes(b))
+}
+
+/// Encoded XDR size of a value region (infallible: pure arithmetic).
+fn xdr_value_size(value: &NvpairValue) -> usize {
+    match value {
+        NvpairValue::Bool(_) => 0,
+        NvpairValue::BoolValue(_)
+        | NvpairValue::Byte(_)
+        | NvpairValue::I8(_)
+        | NvpairValue::U8(_)
+        | NvpairValue::I16(_)
+        | NvpairValue::U16(_)
+        | NvpairValue::I32(_)
+        | NvpairValue::U32(_) => 4,
+        NvpairValue::I64(_) | NvpairValue::U64(_) | NvpairValue::Htime(_) | NvpairValue::F64(_) => {
+            8
+        }
+        NvpairValue::String(s) => 4 + nv_align4(s.len()),
+        NvpairValue::Data(d) => nv_align4(d.len()),
+        NvpairValue::BoolArray(a) => 4 + a.len() * 4,
+        NvpairValue::I8Array(a) => 4 + a.len() * 4,
+        NvpairValue::U8Array(a) => 4 + a.len() * 4,
+        NvpairValue::I16Array(a) => 4 + a.len() * 4,
+        NvpairValue::U16Array(a) => 4 + a.len() * 4,
+        NvpairValue::I32Array(a) => 4 + a.len() * 4,
+        NvpairValue::U32Array(a) => 4 + a.len() * 4,
+        NvpairValue::I64Array(a) => 4 + a.len() * 8,
+        NvpairValue::U64Array(a) => 4 + a.len() * 8,
+        NvpairValue::StringArray(a) => a.iter().map(|s| 4 + nv_align4(s.len())).sum(),
+        NvpairValue::Nvlist(n) => xdr_nvlist_body_size(n),
+        NvpairValue::NvlistArray(a) => a.iter().map(xdr_nvlist_body_size).sum(),
+    }
+}
+
+/// Encoded XDR size of an nvlist body (version + nvflag + pairs + terminator).
+fn xdr_nvlist_body_size(nvl: &Nvlist) -> usize {
+    let mut sz = 8; // version + nvflag
+    for p in &nvl.pairs {
+        sz += xdr_pair_size(p);
+    }
+    sz += 8; // terminator
+    sz
+}
+
+/// Encoded XDR size of a single pair, including the two length words.
+fn xdr_pair_size(pair: &Nvpair) -> usize {
+    let name = pair.name.as_bytes().len();
+    let value_sz = xdr_value_size(&pair.value);
+    8 + 4 + nv_align4(name) + 4 + 4 + value_sz
+}
+
+/// The native `nvp_size` for a pair (stored in the pair's `decode_len` field).
+fn native_pair_size(pair: &Nvpair) -> usize {
+    let name_sz = pair.name.as_bytes().len() + 1; // including NUL
+    let (_, _, value_bytes) = pair.value.encode();
+    let base_value_sz = match &pair.value {
+        NvpairValue::Nvlist(_) => 24, // NV_ALIGN(sizeof nvlist_t)
+        NvpairValue::NvlistArray(arr) => arr.len() * 8 + arr.len() * 24,
+        NvpairValue::StringArray(arr) => {
+            arr.len() * 8 + arr.iter().map(|s| s.len() + 1).sum::<usize>()
+        }
+        _ => value_bytes.len(),
+    };
+    nv_align(16 + name_sz) + nv_align(base_value_sz)
+}
+
+fn xdr_encode_nvlist_body(buf: &mut Vec<u8>, nvl: &Nvlist) {
+    xdr_push_u32(buf, NV_VERSION as u32);
+    xdr_push_u32(buf, 0); // nvflag
+    for pair in &nvl.pairs {
+        xdr_encode_pair(buf, pair);
+    }
+    xdr_push_u32(buf, 0); // terminator encode_len
+    xdr_push_u32(buf, 0); // terminator decode_len
+}
+
+fn xdr_encode_pair(buf: &mut Vec<u8>, pair: &Nvpair) {
+    let (dtype, nelem, _value_bytes) = pair.value.encode();
+    let name = pair.name.as_bytes();
+    xdr_push_u32(buf, xdr_pair_size(pair) as u32);
+    xdr_push_u32(buf, native_pair_size(pair) as u32);
+    xdr_push_u32(buf, name.len() as u32);
+    buf.extend_from_slice(name);
+    xdr_pad_to_4(buf, name.len());
+    xdr_push_u32(buf, dtype as u32);
+    xdr_push_u32(buf, nelem as u32);
+    xdr_encode_value(buf, &pair.value);
+}
+
+fn xdr_encode_value(buf: &mut Vec<u8>, value: &NvpairValue) {
+    match value {
+        NvpairValue::Bool(_) => {}
+        NvpairValue::BoolValue(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::Byte(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::I8(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::U8(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::I16(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::U16(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::I32(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::U32(v) => xdr_push_u32(buf, *v as u32),
+        NvpairValue::I64(v) => xdr_push_u64(buf, *v as u64),
+        NvpairValue::U64(v) => xdr_push_u64(buf, *v),
+        NvpairValue::Htime(v) => xdr_push_u64(buf, *v),
+        NvpairValue::F64(v) => xdr_push_u64(buf, v.to_bits()),
+        NvpairValue::String(s) => {
+            xdr_push_u32(buf, s.len() as u32);
+            let b = s.as_bytes();
+            buf.extend_from_slice(b);
+            xdr_pad_to_4(buf, b.len());
+        }
+        NvpairValue::Data(d) => {
+            buf.extend_from_slice(d);
+            xdr_pad_to_4(buf, d.len());
+        }
+        NvpairValue::BoolArray(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &b in a {
+                xdr_push_u32(buf, b as u32);
+            }
+        }
+        NvpairValue::I8Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u32(buf, x as u32);
+            }
+        }
+        NvpairValue::U8Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u32(buf, x as u32);
+            }
+        }
+        NvpairValue::I16Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u32(buf, x as u32);
+            }
+        }
+        NvpairValue::U16Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u32(buf, x as u32);
+            }
+        }
+        NvpairValue::I32Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u32(buf, x as u32);
+            }
+        }
+        NvpairValue::U32Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u32(buf, x);
+            }
+        }
+        NvpairValue::I64Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u64(buf, x as u64);
+            }
+        }
+        NvpairValue::U64Array(a) => {
+            xdr_push_u32(buf, a.len() as u32);
+            for &x in a {
+                xdr_push_u64(buf, x);
+            }
+        }
+        NvpairValue::StringArray(a) => {
+            for s in a {
+                xdr_push_u32(buf, s.len() as u32);
+                let b = s.as_bytes();
+                buf.extend_from_slice(b);
+                xdr_pad_to_4(buf, b.len());
+            }
+        }
+        NvpairValue::Nvlist(n) => xdr_encode_nvlist_body(buf, n),
+        NvpairValue::NvlistArray(a) => {
+            for n in a {
+                xdr_encode_nvlist_body(buf, n);
+            }
+        }
+    }
+}
+
+fn xdr_decode_nvlist_body(buf: &[u8], mut off: usize) -> Result<(Nvlist, usize), NvpairError> {
+    let _version = xdr_read_u32(buf, off)?;
+    off += 4;
+    let _nvflag = xdr_read_u32(buf, off)?;
+    off += 4;
+    let mut pairs = Vec::new();
+    loop {
+        let encode_len = xdr_read_u32(buf, off)?;
+        let decode_len = xdr_read_u32(buf, off + 4)?;
+        if decode_len == 0 {
+            if encode_len != 0 {
+                return Err(NvpairError::InvalidPair {
+                    size: encode_len as usize,
+                    offset: off,
+                });
+            }
+            off += 8;
+            break;
+        }
+        off += 8;
+        let (pair, next) = xdr_decode_pair(buf, off)?;
+        pairs.push(pair);
+        off = next;
+    }
+    Ok((Nvlist { pairs }, off))
+}
+
+fn xdr_decode_pair(buf: &[u8], mut off: usize) -> Result<(Nvpair, usize), NvpairError> {
+    let name_len = xdr_read_u32(buf, off)? as usize;
+    off += 4;
+    let raw = read_bytes(buf, off, name_len)?;
+    let name = String::from_utf8_lossy(raw).to_string();
+    off += nv_align4(name_len);
+    let dtype = xdr_read_u32(buf, off)? as i32;
+    off += 4;
+    let nelem = xdr_read_u32(buf, off)? as u32;
+    off += 4;
+    let (value, next) = xdr_decode_value(buf, off, dtype, nelem)?;
+    Ok((Nvpair { name, value }, next))
+}
+
+fn xdr_decode_value(
+    buf: &[u8],
+    off: usize,
+    dtype: i32,
+    nelem: u32,
+) -> Result<(NvpairValue, usize), NvpairError> {
+    match dtype {
+        DATA_TYPE_BOOLEAN => Ok((NvpairValue::Bool(true), off)),
+        DATA_TYPE_BOOLEAN_VALUE => {
+            let v = xdr_read_u32(buf, off)?;
+            Ok((NvpairValue::BoolValue(v != 0), off + 4))
+        }
+        DATA_TYPE_BYTE => Ok((NvpairValue::Byte(xdr_read_u32(buf, off)? as u8), off + 4)),
+        DATA_TYPE_INT8 => Ok((NvpairValue::I8(xdr_read_u32(buf, off)? as i8), off + 4)),
+        DATA_TYPE_UINT8 => Ok((NvpairValue::U8(xdr_read_u32(buf, off)? as u8), off + 4)),
+        DATA_TYPE_INT16 => Ok((NvpairValue::I16(xdr_read_u32(buf, off)? as i16), off + 4)),
+        DATA_TYPE_UINT16 => Ok((NvpairValue::U16(xdr_read_u32(buf, off)? as u16), off + 4)),
+        DATA_TYPE_INT32 => Ok((NvpairValue::I32(xdr_read_u32(buf, off)? as i32), off + 4)),
+        DATA_TYPE_UINT32 => Ok((NvpairValue::U32(xdr_read_u32(buf, off)?), off + 4)),
+        DATA_TYPE_INT64 => Ok((NvpairValue::I64(xdr_read_u64(buf, off)? as i64), off + 8)),
+        DATA_TYPE_UINT64 => Ok((NvpairValue::U64(xdr_read_u64(buf, off)?), off + 8)),
+        DATA_TYPE_HRTIME => Ok((NvpairValue::Htime(xdr_read_u64(buf, off)?), off + 8)),
+        DATA_TYPE_DOUBLE => {
+            let bits = xdr_read_u64(buf, off)?;
+            Ok((NvpairValue::F64(f64::from_bits(bits)), off + 8))
+        }
+        DATA_TYPE_STRING => {
+            let len = xdr_read_u32(buf, off)? as usize;
+            let raw = read_bytes(buf, off + 4, len)?;
+            let s = String::from_utf8_lossy(raw).to_string();
+            Ok((NvpairValue::String(s), off + 4 + nv_align4(len)))
+        }
+        DATA_TYPE_BYTE_ARRAY => {
+            let len = nelem as usize;
+            Ok((
+                NvpairValue::Data(read_bytes(buf, off, len)?.to_vec()),
+                off + nv_align4(len),
+            ))
+        }
+        DATA_TYPE_BOOLEAN_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u32(buf, o)? != 0);
+                o += 4;
+            }
+            Ok((NvpairValue::BoolArray(out), o))
+        }
+        DATA_TYPE_INT8_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u32(buf, o)? as i8);
+                o += 4;
+            }
+            Ok((NvpairValue::I8Array(out), o))
+        }
+        DATA_TYPE_UINT8_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u32(buf, o)? as u8);
+                o += 4;
+            }
+            Ok((NvpairValue::U8Array(out), o))
+        }
+        DATA_TYPE_INT16_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u32(buf, o)? as i16);
+                o += 4;
+            }
+            Ok((NvpairValue::I16Array(out), o))
+        }
+        DATA_TYPE_UINT16_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u32(buf, o)? as u16);
+                o += 4;
+            }
+            Ok((NvpairValue::U16Array(out), o))
+        }
+        DATA_TYPE_INT32_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u32(buf, o)? as i32);
+                o += 4;
+            }
+            Ok((NvpairValue::I32Array(out), o))
+        }
+        DATA_TYPE_UINT32_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u32(buf, o)?);
+                o += 4;
+            }
+            Ok((NvpairValue::U32Array(out), o))
+        }
+        DATA_TYPE_INT64_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u64(buf, o)? as i64);
+                o += 8;
+            }
+            Ok((NvpairValue::I64Array(out), o))
+        }
+        DATA_TYPE_UINT64_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off + 4;
+            for _ in 0..len {
+                out.push(xdr_read_u64(buf, o)?);
+                o += 8;
+            }
+            Ok((NvpairValue::U64Array(out), o))
+        }
+        DATA_TYPE_STRING_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off;
+            for _ in 0..len {
+                let slen = xdr_read_u32(buf, o)? as usize;
+                let raw = read_bytes(buf, o + 4, slen)?;
+                out.push(String::from_utf8_lossy(raw).to_string());
+                o += 4 + nv_align4(slen);
+            }
+            Ok((NvpairValue::StringArray(out), o))
+        }
+        DATA_TYPE_NVLIST => {
+            let (nvl, next) = xdr_decode_nvlist_body(buf, off)?;
+            Ok((NvpairValue::Nvlist(nvl), next))
+        }
+        DATA_TYPE_NVLIST_ARRAY => {
+            let len = nelem as usize;
+            let mut out = Vec::with_capacity(len);
+            let mut o = off;
+            for _ in 0..len {
+                let (nvl, next) = xdr_decode_nvlist_body(buf, o)?;
+                out.push(nvl);
+                o = next;
+            }
+            Ok((NvpairValue::NvlistArray(out), o))
+        }
+        _ => Err(NvpairError::UnsupportedType(dtype)),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
@@ -1183,6 +1675,188 @@ mod tests {
         let unpacked = Nvlist::unpack(&packed).unwrap();
         assert_eq!(unpacked.get_u32("small"), Some(999));
         assert_eq!(unpacked.get_u32("max"), Some(u32::MAX));
+        assert_eq!(nvl, unpacked);
+    }
+
+    // ── XDR encoding tests ───────────────────────────────────────
+
+    #[test]
+    fn xdr_u64_known_bytes() {
+        let mut nvl = Nvlist::new();
+        nvl.set_u64("prop", 0x0102_0304_0506_0708);
+        let packed = nvl.pack_xdr();
+
+        // header: encoding=XDR(1), endian=1, 0, 0
+        assert_eq!(&packed[0..4], &[1, 1, 0, 0]);
+        // version (4) + nvflag (4) = 8 zero bytes
+        assert_eq!(&packed[4..12], &[0; 8]);
+
+        // pair at offset 12:
+        // encode_len = 8+4+4+4+4+8 = 32 ; decode_len = native = 24+8 = 32
+        assert_eq!(
+            u32::from_be_bytes([packed[12], packed[13], packed[14], packed[15]]),
+            32
+        );
+        assert_eq!(
+            u32::from_be_bytes([packed[16], packed[17], packed[18], packed[19]]),
+            32
+        );
+        // name_len = 4 ("prop")
+        assert_eq!(
+            u32::from_be_bytes([packed[20], packed[21], packed[22], packed[23]]),
+            4
+        );
+        assert_eq!(&packed[24..28], b"prop");
+        // type = UINT64 (8)
+        assert_eq!(
+            u32::from_be_bytes([packed[28], packed[29], packed[30], packed[31]]),
+            8
+        );
+        // nelem = 1
+        assert_eq!(
+            u32::from_be_bytes([packed[32], packed[33], packed[34], packed[35]]),
+            1
+        );
+        // value = big-endian u64
+        assert_eq!(&packed[36..44], &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // terminator: encode_len=0, decode_len=0
+        assert_eq!(&packed[44..52], &[0; 8]);
+        assert_eq!(packed.len(), 52);
+
+        // round-trips
+        let unpacked = Nvlist::unpack_xdr(&packed).unwrap();
+        assert_eq!(unpacked.get_u64("prop"), Some(0x0102_0304_0506_0708));
+        assert_eq!(nvl, unpacked);
+    }
+
+    #[test]
+    fn xdr_string_padding() {
+        let mut nvl = Nvlist::new();
+        nvl.set_string("ab", "abcd"); // 4 bytes, no padding
+        nvl.set_string("x", "abc"); // 3 bytes + 1 pad
+        let packed = nvl.pack_xdr();
+        let unpacked = Nvlist::unpack_xdr(&packed).unwrap();
+        assert_eq!(unpacked.get_string("ab"), Some("abcd"));
+        assert_eq!(unpacked.get_string("x"), Some("abc"));
+        assert_eq!(nvl, unpacked);
+    }
+
+    #[test]
+    fn xdr_nested_roundtrip() {
+        // Emulates a label: top-level nvlist containing a nested vdev tree
+        // and an nvlist array (children).
+        let mut children_elem = Nvlist::new();
+        children_elem.set_string("type", "disk");
+        children_elem.set_u64("guid", 0xDEAD_BEEF);
+        children_elem.set_string("path", "/dev/sda");
+        children_elem.set_u64("whole_disk", 1);
+
+        let mut tree = Nvlist::new();
+        tree.set_string("type", "root");
+        tree.set_u64("guid", 0x1122_3344);
+        tree.set_nvlist_array("children", vec![children_elem]);
+
+        let mut nvl = Nvlist::new();
+        nvl.set_u64("version", 5000);
+        nvl.set_string("pool_name", "oxidefs");
+        nvl.set_u64("pool_guid", 0x99AA_BBCC);
+        nvl.set_u64("pool_txg", 0);
+        nvl.set_nvlist("vdev_tree", tree);
+        nvl.set_bool("has_per_vdev_zaps", true);
+
+        let packed = nvl.pack_xdr();
+        let unpacked = Nvlist::unpack_xdr(&packed).unwrap();
+        assert_eq!(unpacked.get_u64("version"), Some(5000));
+        assert_eq!(unpacked.get_string("pool_name"), Some("oxidefs"));
+        assert_eq!(unpacked.get_u64("pool_txg"), Some(0));
+        let tree = unpacked.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(tree.get_string("type"), Some("root"));
+        let arr = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0].get_string("path"), Some("/dev/sda"));
+        assert_eq!(arr[0].get_u64("whole_disk"), Some(1));
+        assert_eq!(nvl, unpacked);
+    }
+
+    #[test]
+    fn xdr_all_scalars_roundtrip() {
+        let mut nvl = Nvlist::new();
+        nvl.set_bool_value("b", true);
+        nvl.set_byte("by", 0x7f);
+        nvl.set_i16("i16", -5);
+        nvl.set_u16("u16", 65535);
+        nvl.set_i32("i32", -1_000_000);
+        nvl.set_u32("u32", u32::MAX);
+        nvl.set_i64("i64", i64::MIN);
+        nvl.set_u64("u64", u64::MAX);
+        nvl.set_htime("htime", 1_234_567_890);
+        nvl.set_f64("f64", 3.14159);
+        let packed = nvl.pack_xdr();
+        let unpacked = Nvlist::unpack_xdr(&packed).unwrap();
+        assert_eq!(unpacked.get_bool_value("b"), Some(true));
+        assert!(matches!(unpacked.get("by"), Some(NvpairValue::Byte(0x7f))));
+        assert!(matches!(unpacked.get("u16"), Some(NvpairValue::U16(65535))));
+        assert!(matches!(unpacked.get("i16"), Some(NvpairValue::I16(-5))));
+        assert_eq!(unpacked.get_u32("u32"), Some(u32::MAX));
+        assert_eq!(unpacked.get_i64("i64"), Some(i64::MIN));
+        assert_eq!(unpacked.get_u64("u64"), Some(u64::MAX));
+        assert_eq!(unpacked.get_htime("htime"), Some(1_234_567_890));
+        let f64 = match unpacked.get("f64") {
+            Some(NvpairValue::F64(x)) => *x,
+            _ => panic!("expected f64"),
+        };
+        assert!((f64 - 3.14159).abs() < 1e-9);
+        assert_eq!(nvl, unpacked);
+    }
+
+    #[test]
+    fn xdr_arrays_roundtrip() {
+        let mut nvl = Nvlist::new();
+        nvl.set_u64_array("u64a", &[1, 2, 3, 0xFFFF_FFFF_FFFF_FFFF]);
+        nvl.set_u32_array("u32a", &[0, 1, 2, 3, 4]);
+        nvl.set_string_array("sa", &["a", "bb", "ccc"]);
+        nvl.set_bool_array("ba", &[true, false, true]);
+        nvl.set_data("da", &[1, 2, 3, 4, 5]); // 5 bytes + 3 pad
+        let packed = nvl.pack_xdr();
+        let unpacked = Nvlist::unpack_xdr(&packed).unwrap();
+        assert_eq!(
+            unpacked.get_u64_array("u64a"),
+            Some([1u64, 2, 3, 0xFFFF_FFFF_FFFF_FFFF].as_slice())
+        );
+        assert!(
+            matches!(unpacked.get("u32a"), Some(NvpairValue::U32Array(a)) if a == &vec![0,1,2,3,4])
+        );
+        assert!(
+            matches!(unpacked.get("ba"), Some(NvpairValue::BoolArray(a)) if a == &vec![true,false,true])
+        );
+        assert_eq!(
+            unpacked.get_string_array("sa"),
+            Some(vec!["a".to_string(), "bb".to_string(), "ccc".to_string()].as_slice())
+        );
+        assert!(matches!(unpacked.get("da"), Some(NvpairValue::Data(d)) if d == &vec![1,2,3,4,5]));
+        assert_eq!(nvl, unpacked);
+    }
+
+    #[test]
+    fn xdr_rejects_native() {
+        let mut nvl = Nvlist::new();
+        nvl.set_u64("x", 1);
+        let native = nvl.pack();
+        assert!(Nvlist::unpack_xdr(&native).is_err());
+        let xdr = nvl.pack_xdr();
+        assert!(Nvlist::unpack(&xdr).is_err()); // unpack expects native
+    }
+
+    #[test]
+    fn xdr_empty_roundtrip() {
+        let nvl = Nvlist::new();
+        let packed = nvl.pack_xdr();
+        // header (4) + version (4) + nvflag (4) + terminator (8) = 20
+        assert_eq!(packed.len(), 20);
+        assert_eq!(&packed[0..4], &[1, 1, 0, 0]);
+        let unpacked = Nvlist::unpack_xdr(&packed).unwrap();
+        assert!(unpacked.is_empty());
         assert_eq!(nvl, unpacked);
     }
 }
