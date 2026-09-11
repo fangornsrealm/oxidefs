@@ -394,6 +394,59 @@ impl BlkPtr {
     pub const fn identity(&self) -> Dva {
         self.blk_dva[0]
     }
+
+    // -- gang / raidz predicates (OpenZFS `BP_*`) -------------------------
+    /// `BP_IS_GANG` — the block is a **gang** (multi-DVA) block: not embedded
+    /// and the identity DVA carries the gang bit. A gang block is stored
+    /// across several independent legs (the multi-copy / raidz case).
+    #[must_use]
+    pub const fn is_gang(self) -> bool {
+        !self.embedded && self.blk_dva[0].gang
+    }
+
+    /// `BP_IS_RAIDZ` — the block is raidz / draid: the primary DVA's allocated
+    /// size exceeds the block's physical size (the data + parity are spread
+    /// across the legs).
+    ///
+    /// **Assumes no block compression** (the C `BP_IS_RAIDZ` comment says so).
+    #[must_use]
+    pub const fn is_raidz(self) -> bool {
+        self.blk_dva[0].asize > self.psize
+    }
+
+    /// `BP_GET_NDVAS` — the number of valid (non-empty) device vectors. The
+    /// third DVA is excluded when the block uses the crypt slot, because in
+    /// that case it holds the encrypted key / MAC rather than a data leg.
+    ///
+    /// Note: the C macro excludes the third DVA for `BP_IS_ENCRYPTED`, which
+    /// also consults the DMU object type; this reference uses the `crypt`
+    /// property bit (the practical discriminator), so encrypted and
+    /// authenticated blocks behave identically here.
+    #[must_use]
+    pub const fn n_dvas(self) -> u32 {
+        if self.embedded {
+            return 0;
+        }
+        let dva2 = self.blk_dva[2].asize != 0;
+        let third = if self.crypt { false } else { dva2 };
+        (self.blk_dva[0].asize != 0) as u32 + (self.blk_dva[1].asize != 0) as u32 + third as u32
+    }
+
+    /// `BP_COUNT_GANG` — the number of gang legs (the DVAs carrying the gang
+    /// bit). The third DVA is excluded when the block uses the crypt slot
+    /// (see [`BlkPtr::n_dvas`]).
+    #[must_use]
+    pub const fn count_gang(self) -> u32 {
+        if self.embedded {
+            return 0;
+        }
+        let third = if self.crypt {
+            0u32
+        } else {
+            self.blk_dva[2].gang as u32
+        };
+        self.blk_dva[0].gang as u32 + self.blk_dva[1].gang as u32 + third
+    }
 }
 
 impl Default for BlkPtr {
@@ -585,5 +638,130 @@ mod tests {
         assert_eq!(&ab[8..24], &zc.as_bytes()[..16]);
         // Bytes 24–31: reserved padding (zero).
         assert!(ab[24..32].iter().all(|&b| b == 0));
+    }
+
+    // -- gang / raidz predicates -----------------------------------------
+
+    #[test]
+    fn gang_predicates_match_c_semantics() {
+        // A 3-leg gang block, unencrypted: all three DVAs valid + ganged.
+        let bp = BlkPtr {
+            blk_dva: [
+                Dva {
+                    asize: 1 << 16,
+                    vdev: 0,
+                    offset: 0x1000,
+                    gang: true,
+                },
+                Dva {
+                    asize: 1 << 16,
+                    vdev: 1,
+                    offset: 0x2000,
+                    gang: true,
+                },
+                Dva {
+                    asize: 1 << 16,
+                    vdev: 2,
+                    offset: 0x3000,
+                    gang: true,
+                },
+            ],
+            lsize: 1 << 16,
+            psize: 1 << 16,
+            ..BlkPtr::ZERO
+        };
+        assert!(bp.is_gang());
+        assert_eq!(bp.n_dvas(), 3);
+        assert_eq!(bp.count_gang(), 3);
+        // Not raidz (dva0.asize == psize).
+        assert!(!bp.is_raidz());
+
+        // A raidz block: the primary DVA's asize exceeds the block psize.
+        let raidz = BlkPtr {
+            blk_dva: [
+                Dva {
+                    asize: 2 * (1 << 16),
+                    vdev: 0,
+                    offset: 0,
+                    gang: true,
+                },
+                Dva {
+                    asize: 2 * (1 << 16),
+                    vdev: 1,
+                    offset: 0,
+                    gang: true,
+                },
+                Dva::EMPTY,
+            ],
+            lsize: 1 << 16,
+            psize: 1 << 16,
+            ..BlkPtr::ZERO
+        };
+        assert!(raidz.is_gang());
+        assert!(raidz.is_raidz());
+        assert_eq!(raidz.count_gang(), 2);
+        assert_eq!(raidz.n_dvas(), 2);
+    }
+
+    #[test]
+    fn crypt_block_excludes_third_dva_from_counts() {
+        // An encrypted gang block: the third DVA holds the key / MAC, so it is
+        // excluded from the ndvas / gang counts even though it is valid +
+        // ganged.
+        let bp = BlkPtr {
+            blk_dva: [
+                Dva {
+                    asize: 1 << 16,
+                    vdev: 0,
+                    offset: 0,
+                    gang: true,
+                },
+                Dva {
+                    asize: 1 << 16,
+                    vdev: 1,
+                    offset: 0,
+                    gang: true,
+                },
+                Dva {
+                    asize: 1 << 16,
+                    vdev: 2,
+                    offset: 0,
+                    gang: true,
+                },
+            ],
+            lsize: 1 << 16,
+            psize: 1 << 16,
+            crypt: true,
+            ..BlkPtr::ZERO
+        };
+        assert!(bp.is_gang());
+        assert_eq!(bp.n_dvas(), 2, "the encrypted third DVA is excluded");
+        assert_eq!(bp.count_gang(), 2, "the encrypted third DVA is excluded");
+    }
+
+    #[test]
+    fn embedded_and_hole_are_not_gang() {
+        let embedded = BlkPtr {
+            embedded: true,
+            blk_dva: [
+                Dva {
+                    asize: 1 << 16,
+                    vdev: 0,
+                    offset: 0,
+                    gang: true,
+                },
+                Dva::EMPTY,
+                Dva::EMPTY,
+            ],
+            ..BlkPtr::ZERO
+        };
+        assert!(!embedded.is_gang());
+        assert_eq!(embedded.n_dvas(), 0);
+        assert_eq!(embedded.count_gang(), 0);
+
+        let hole = BlkPtr::ZERO;
+        assert!(!hole.is_gang());
+        assert_eq!(hole.n_dvas(), 0);
+        assert_eq!(hole.count_gang(), 0);
     }
 }

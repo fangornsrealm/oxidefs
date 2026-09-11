@@ -185,6 +185,8 @@ pub struct Zio {
     /// e.g. a "godfather" monitor plus its real parent).
     parents: Mutex<Vec<Arc<Zio>>>,
     outstanding: AtomicUsize,
+    /// This ZIO was set up as a gang parent (see `io::gang::gang_set`).
+    gang: AtomicBool,
     done_flag: AtomicBool,
     /// Async completion armed on this ZIO: [`Zio::start`] was called and the
     /// child-completion aggregation ([`Zio::on_child_done`]) is live. The
@@ -231,6 +233,7 @@ impl Zio {
             children: Mutex::new(Vec::new()),
             parents: Mutex::new(Vec::new()),
             outstanding: AtomicUsize::new(0),
+            gang: AtomicBool::new(false),
             done_flag: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             waiter: Mutex::new(None),
@@ -302,12 +305,26 @@ impl Zio {
     }
 
     // -- data buffer ----------------------------------------------------
+    /// The buffer's contents flattened into a `Vec<u8>` (works for both a
+    /// linear and a multi-segment [`ZioBuf`]).
     #[must_use]
     pub fn data_slice(&self) -> Vec<u8> {
-        self.data.lock().as_slice().to_vec()
+        self.data.lock().as_flat()
+    }
+    /// A clone of the whole data buffer (all segments), for a caller that
+    /// wants to move it elsewhere (e.g. assembling a gang parent from its
+    /// legs).
+    #[must_use]
+    pub fn data_buf(&self) -> ZioBuf {
+        self.data.lock().clone()
     }
     pub fn set_data(&self, data: &[u8]) {
         self.data.lock().copy_from_slice(data);
+    }
+    /// Replace the data buffer with `buf` (a single or multi-segment
+    /// [`ZioBuf`]).
+    pub fn set_data_buf(&self, buf: ZioBuf) {
+        *self.data.lock() = buf;
     }
 
     // -- flags / checksum / error --------------------------------------
@@ -431,13 +448,26 @@ impl Zio {
     }
 
     /// Compute the `ZioChecksum` algorithm `t` over the current data buffer.
+    ///
+    /// The linear fast path hashes the single segment directly (no copy); a
+    /// multi-segment buffer is hashed over its flattened bytes.
     fn cksum_of(&self, t: ZioChecksum) -> ZioCksum {
         let data = self.data.lock();
+        if data.is_linear() {
+            let s = data.as_slice();
+            return match t {
+                ZioChecksum::Fletcher4 => fletcher4_compute(s),
+                ZioChecksum::Sha256 => sha256_compute(s),
+                ZioChecksum::Sha512 => sha512_compute(s),
+                // `resolve_checksum` only ever returns implemented algorithms.
+                _ => ZioCksum::ZERO,
+            };
+        }
+        let bytes = data.as_flat();
         match t {
-            ZioChecksum::Fletcher4 => fletcher4_compute(data.as_slice()),
-            ZioChecksum::Sha256 => sha256_compute(data.as_slice()),
-            ZioChecksum::Sha512 => sha512_compute(data.as_slice()),
-            // `resolve_checksum` only ever returns implemented algorithms.
+            ZioChecksum::Fletcher4 => fletcher4_compute(&bytes),
+            ZioChecksum::Sha256 => sha256_compute(&bytes),
+            ZioChecksum::Sha512 => sha512_compute(&bytes),
             _ => ZioCksum::ZERO,
         }
     }
@@ -956,6 +986,21 @@ impl Zio {
         self.done_flag.load(AtomicOrdering::SeqCst)
     }
 
+    /// Mark this ZIO as a **gang parent** (the `zio_gang_set` bookkeeping). The
+    /// per-leg addressing and data split / reassembly are derived from the gang
+    /// block pointer set by the `gang_set` method (see the `io::gang` module);
+    /// this only records the *kind* of parent so a gang parent is distinguishable
+    /// from a regular (mirror / retry) parent.
+    pub fn set_gang_parent(&self) {
+        self.gang.store(true, AtomicOrdering::SeqCst);
+    }
+
+    /// Whether this ZIO was marked as a gang parent (see the `io::gang` module).
+    #[must_use]
+    pub fn is_gang_parent(&self) -> bool {
+        self.gang.load(AtomicOrdering::SeqCst)
+    }
+
     /// Attach a completion waiter — the "scheduler" the SPA (or any caller)
     /// blocks on.  It is woken exactly once, when this ZIO completes
     /// ([`Zio::complete`]), after the done callback and the parent
@@ -1203,8 +1248,10 @@ impl ZioExecutor for MockExecutor {
         };
         {
             let mut buf = zio.data.lock();
-            buf.resize(size);
-            buf.as_mut_slice().copy_from_slice(&chunk);
+            // Replace the buffer with the leg's bytes (a single segment);
+            // works regardless of the buffer's prior (possibly multi-segment)
+            // state.
+            buf.copy_from_slice(&chunk);
         }
         Ok(())
     }
@@ -1217,7 +1264,7 @@ impl ZioExecutor for MockExecutor {
             if buf.len() < size {
                 return Err(ZioError::Io);
             }
-            buf.as_slice()[..size].to_vec()
+            buf.prefix(size)
         };
         let mut mem = self.mem.lock();
         if offset + size > mem.len() {
@@ -1256,25 +1303,28 @@ impl ZioExecutor for BlockIoExecutor {
     fn read(&self, zio: &Zio) -> Result<(), ZioError> {
         let size = zio.phys_size() as usize;
         let offset = zio.offset();
-        {
-            let mut buf = zio.data.lock();
-            buf.resize(size);
-            if let Err(e) = self.backend.read(offset, buf.as_mut_slice()) {
-                return Err(ZioError::from_blockio_error(e));
-            }
+        // Read into a fresh contiguous buffer, then install it (works for any
+        // prior buffer state, including multi-segment).
+        let mut tmp = vec![0u8; size];
+        if let Err(e) = self.backend.read(offset, &mut tmp) {
+            return Err(ZioError::from_blockio_error(e));
         }
+        zio.data.lock().copy_from_slice(&tmp);
         Ok(())
     }
 
     fn write(&self, zio: &Zio) -> Result<(), ZioError> {
         let size = zio.phys_size() as usize;
         let offset = zio.offset();
-        {
-            let mut buf = zio.data.lock();
-            buf.resize(size);
-            if let Err(e) = self.backend.write(offset, buf.as_slice()) {
-                return Err(ZioError::from_blockio_error(e));
+        let bytes = {
+            let buf = zio.data.lock();
+            if buf.len() < size {
+                return Err(ZioError::Io);
             }
+            buf.prefix(size)
+        };
+        if let Err(e) = self.backend.write(offset, &bytes) {
+            return Err(ZioError::from_blockio_error(e));
         }
         Ok(())
     }

@@ -24,7 +24,7 @@
 
 ## STATUS — implementation at a glance
 
-The `oxidefs-zfs` crate **exists and is green** (109 unit tests + 2 doc-tests pass;
+The `oxidefs-zfs` crate **exists and is green** (160 unit tests + 2 doc-tests pass;
 `cargo check --features no_std` compiles, warning-clean). The layer is *complete* and
 in fact *ahead of the original plan* on the optional-algorithm axis
 (sha256/sha512/lz4/AES-GCM are all wired, not merely "optional"); **zstd** is
@@ -47,7 +47,7 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 | **encrypt transform wired into the ZIO pipeline** | slot present, rejected | wired: `encrypt_transform` (AES-128/256-GCM, AAD = `auth_buf`, `bp.crypt`, `ZioEck` for embedded, `InvalidTag → BadChecksum`), 8 pipeline tests | ✅ *(beyond plan)* |
 | `BlkPtr` / `Dva` dual-rep (raw ↔ safe) | implement | implemented + round-trip tested | ✅ |
 | `ZioEck` (embedded checksum trailer) | implement | implemented, 40-byte layout + magic pinned | ✅ |
-| `ZioBuf` (contiguous buffer) | implement | implemented (non-contig deferred) | ✅ |
+| `ZioBuf` (buffer, contig + multi-segment) | implement | implemented (the `abd_t` seam: `connect`/`split`/`num_segments`/`is_linear`) | ✅ |
 | `Zio` request object + parent/child DAG | implement | implemented (`Zio`, `ZioWaitType`, `ZioExecutor`, `MockExecutor`, `BlockIoExecutor`) | ✅ |
 | async / multi-threaded completion (R3) | (SPA scheduler waits on ZIO) | implemented: kernel `Waiter` + `Zio::start` (spawns leaves, parents aggregate via `on_child_done`) + idempotent `complete` + `attach_waiter`, 6 async tests | ✅ |
 | error model (`zio_error_t`) + worst-of | implement | implemented (`ZioError` severity rank + `worst_error`) | ✅ |
@@ -57,10 +57,13 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 | `zio_read_phys` / `zio_write_phys` / `zio_write_override` | in port list | implemented (write_override minimal: blkptr override only) | ✅ |
 | `zio_add_child_first` / `zio_remove_child` / `zio_walk_*` / `zio_unique_parent` | in port list | implemented (bidirectional `zio_link_t` parent/child links) | ✅ |
 | `no_std` build | required | works (`--features no_std`), warning-clean (R10 done) | ✅ |
-| unit + doc tests | green gate | 109 + 2 (zfs), all pass; +3 kernel `Waiter` tests | ✅ |
+| unit + doc tests | green gate | 160 + 2 (zfs), all pass; +3 kernel `Waiter` tests | ✅ |
 | ABI enum tables generated from the C header (K0 W1) | generated-table test | manual value tests (correct, not drift-proof) | ⏳ |
 | interop: import on OpenZFS via SPA P01/P02 | later (via SPA) | not started (needs Layer 2) | ⏳ |
-| gang I/O / DDT / `abd` multi-segment / BE byte-order | deferred | deferred (not in single/mirror scope) | ➖ |
+| gang I/O (`zio_gang_*`) — multi-copy/raidz grouped writes (R8) | deferred | implemented: classic `zio_gang_set`/`start`/`stop`/`is_active` on the ZIO DAG + per-leg addressing + split/assemble (`io::gang`) | ✅ *(beyond plan)* |
+| DDT (dedup table) core (R8) | deferred | implemented: in-memory port of the OpenZFS DDT core over a `no_std` `BTreeMap` (`ddt::Ddt` `lookup`/`insert`/`remove`/`walk`/`stats` + `DdtKey`/`DdtEntry`/`DdtStats`); persistence, dedup-log, quota, histogram deferred | ✅ *(beyond plan)* |
+| `abd_t` multi-segment buffer (R8) | deferred | implemented: `ZioBuf` is multi-segment (`connect`/`split`/`num_segments`/`is_linear`) | ✅ *(beyond plan)* |
+| BE byte-order conversion | deferred | deferred (LE-only targets; §9 R7) | ➖ |
 
 **Bottom line:** the layer is a *working reference implementation* and already covers
 more of the optional-algorithm surface than the original plan required — including the
@@ -186,18 +189,18 @@ Two responsibilities, cleanly separated:
 
 The **status** column records what is shipped today.
 
-| In scope (needed for single + mirror) | Status | Deferred (returns unsupported / not built) | Status |
+| In scope (needed for single + mirror) | Status | Deferred (not in the single+mirror core) | Status |
 |---|---|---|---|
-| `zio_t` request object: state, flags, priority, error, callback, private | ✅ | Gang I/O (`zio_gang_*`) — multi-copy/raidz-style grouped writes | ➖ |
+| `zio_t` request object: state, flags, priority, error, callback, private | ✅ | Gang I/O (`zio_gang_*`) — multi-copy/raidz-style grouped writes | ✅ (R8) |
 | Parent/child DAG: `add_child`/`add_child_first`/`remove_child`, `walk_parents`/`walk_children`/`unique_parent`, `wait` (execute), `notify` (complete), `inherit_child_errors` | ✅ | `zio_gang_clone` / gang read-repair (raidz only) | ➖ |
-| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` / `zio_read_phys` / `zio_write_phys` / `zio_write_override` (minimal) | ✅ | full `zio_write_override` (copies/nopwrite/gang aspects) — with DDT | ➖ |
-| Buffer: `zio_buf_alloc/free`, contiguous `ZioBuf`, data copy-out | ✅ | `abd_t` multi-segment (contig + non-contig) — start contig-only | ➖ |
+| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` / `zio_read_phys` / `zio_write_phys` / `zio_write_override` (minimal) | ✅ | full `zio_write_override` (copies/nopwrite/gang aspects) — DDT core now landed (R8); the override write path is next | ⏳ |
+| Buffer: `zio_buf_alloc/free`, `ZioBuf` (contig + multi-segment), data copy-out | ✅ | `abd_t` multi-segment (contig + non-contig) — implemented (R8, `ZioBuf::connect`/`split`) | ✅ (R8) |
 | Checksum: **fletcher4 + sha256 + sha512 implemented**; full `ZIO_CHECKSUM_*` surface known | ✅ | skein / edonr / blake3 / fletcher4a — recognized, **rejected** (no byte-compatible `no_std` crate yet) | ⏳ |
 | Compress: **lz4 + zstd + zle + lzjb + gzip implemented** (zstd behind the std-only `zstd` feature, gzip behind the std-only `gzip` feature; zle/lzjb pure-Rust, `no_std`-safe); full `zio_compress` surface known | ✅ | (none — all five algorithms accepted) | — |
 | Encrypt: **AES-128/256-GCM primitives + HKDF/HMAC implemented**; full `zio_encrypt` surface known | ✅ (primitives) | AES-CCM / AES-192-GCM — recognized, **rejected** (parity-blocked) | ⏳ |
 | Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point (decompress is inside the lz4 transform today) | ⏳ |
 | `subblock` (per-block fan-out + per-block checksum) | ✅ | `zio_wait` on a *specific* child subset (raidz select) | ➖ |
-| Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table) read/write integration (`ddt_*`) | ➖ |
+| Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table): core `ddt_*` landed (R8, in-memory); ZIO read/write integration | ✅ (R8) core / ⏳ integration |
 | Root I/O (`zio_root`) + null I/O (`zio_null`) | ✅ | Byte-order (BE) conversion path (rule #9) | ➖ |
 
 **Feature posture (rules #6–#9):** the *full option surface* is known and
@@ -216,7 +219,7 @@ surface, and it is implemented via `ZioWaitType::{WaitAll, WaitAnyOk}`.
 
 ## 3. Port list (C → Rust) — with status
 
-Rust home: `oxidefs-zfs::io` (with `::chksum`, `::compress`, `::crypt` submodules).
+Rust home: `oxidefs-zfs::io` (with `::chksum`, `::compress`, `::crypt` submodules) and `oxidefs-zfs::ddt`.
 The crate exists in the workspace; these modules are what landed.
 
 ```crates/oxidefs-zfs/src/lib.rs#L40-46
@@ -265,6 +268,18 @@ module/zfs/zio_crypt.c      → oxidefs-zfs::crypt
 include/sys/zio_impl.h      → oxidefs-zfs::io (ZioType, ZioPriority, ZioFlags) ✅
 include/sys/zio_checksum.h  → oxidefs-zfs::chksum (ZioChecksum)              ✅
 include/sys/fs/zfs.h        → oxidefs-zfs::crypt (ZioCrypt, ZioCryptType)    ✅
+
+module/zfs/ddt.c            → oxidefs-zfs::ddt (in-memory core)                ✅ (R8)
+  ddt_key_t / ddt_univ_phys_t → ddt::DdtKey / ddt::DdtEntry
+  ddt_lookup / ddt_insert / ddt_remove / ddt_walk / ddt_get_dedup_stats
+                               → Ddt::{lookup, insert, remove, walk, stats}  ✅
+  (ZAP persistence / dedup-log / quota / histogram — deferred ⏳)
+
+module/zfs/zio.c (gang)     → oxidefs-zfs::io::gang                            ✅ (R8)
+  zio_gang_set / zio_gang_start / zio_gang_stop / zio_gang_is_active
+                               → Zio::{gang_set, gang_start, gang_stop, gang_is_active} ✅
+  (per-leg `GangLeg` split/assemble addressing)
+  (zio_gang_clone / zio_gang_assemble / gang_issue — newer design, deferred ⏳)
 ```
 
 ---
@@ -335,9 +350,13 @@ and the caller waits on a kernel `Waiter` attached with `attach_waiter`.
 
 ### 4.2 Buffer + embedded checksum (`ZioBuf`, `ZioEck`)
 
-- `ZioBuf` = one contiguous allocation (the `abd_t` contiguous case). The
-  non-contiguous `abd` (multiple segments) is **deferred** — none of single/mirror
-  needs it. Provides `copy_from_slice/copy_to_slice`, `resize`, `as_slice`.
+- `ZioBuf` = the I/O data buffer, **multi-segment** (the `abd_t` seam): one segment is
+  the contiguous case; `connect`/`split` build and carve multi-segment buffers (segments
+  are never merged — preserving segmentation is the point). `Deref<[u8]>` / `as_slice`
+  cover the linear case (they panic on the multi-segment case); use `segment(i)` /
+  `as_flat` there. Provides `copy_from_slice`/`copy_to_slice`, `resize`, `as_slice`.
+  The gang reassembly (`io::gang::Zio::gang_assemble`) composes a multi-segment result
+  from its legs.
 - `ZioEck` (`zio_eck_t`) is the **on-disk embedded checksum** trailer that travels
   with compressed/encrypted/blocked data. Its layout is ABI
   (`[zec_magic u64][zec_cksum 32B]` = 40 bytes, `ZEC_MAGIC =
@@ -593,7 +612,7 @@ unit-tested to round-trip without changing a byte.
 ## 7. Checking (green gate)
 
 **Currently green (the layer is done for these):**
-1. **Unit tests (std, in-memory backend) all green — 84 unit + 2 doc-tests pass:**
+1. **Unit tests (std, in-memory backend) all green — 160 unit + 2 doc-tests pass:**
    - checksum: **fletcher4** compute+verify + single-bit-flip detection;
      **sha256**/**sha512** round-trips + bit-flip. ✅
    - **dual-rep round-trip (rule #5):** `Dva`/`BlkPtr`/`ZioEck` `from_raw(&x.to_raw())
@@ -635,7 +654,7 @@ covered once SPA lands.
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| `abd_t` multi-segment I/O | some real pools use non-contig buffers | Start contig-only (none of single/mirror needs multi-seg); the `ZioBuf` seam drops in later. |
+| `abd_t` multi-segment I/O | some real pools use non-contig buffers | **Implemented (R8):** `ZioBuf` is multi-segment (`connect`/`split`/`num_segments`/`is_linear`); gang reassembly (`io::gang`) composes a multi-segment buffer from its legs. |
 | Error-class ordering wrong | mirror picks the wrong leg to trust | Ordering pinned in unit tests + `worst_error` fold; cross-checked against `zio_inherit_child_errors`; the mirror gate (P02 + K7 P07) exercises corrupt-leg repair. |
 | `blkptr_t` / `zio_eck_t` layout drift | silent mismatch vs OpenZFS | Round-trip + layout tests now; **hardened by a C-header-generated table** (§9 R9) + a live cross-check on a shared pool. |
 | Threading / lock-free DAG in `no_std` | deadlock / use-after-free on cancel | All state under spinlocks + atomics; the `WaitAnyOk` short-circuit path is std-tested; the async path (R3) is implemented — event-driven aggregation via `Waiter` + `on_child_done` — and std-thread tested. |
@@ -768,9 +787,24 @@ byte-compatible `no_std` crate or a vetted port; otherwise keep rejected (§5/§
 Rule #9 defers this for LE-only targets; the byte-order field is already
 represented. Add the conversion only when a BE target is in scope.
 
-**R8 — `abd_t` multi-segment / DDT / gang I/O (➖, out of single/mirror scope).**
-Defer until raidz/dedup enters scope; the `ZioBuf` + `Zio` seams are designed to
-drop these in without a rewrite.
+**R8 — `abd_t` multi-segment / DDT / gang I/O (✅ done).**
+The `ZioBuf` + `Zio` seams are now in place, and R8 lands on them without a rewrite:
+- **`ZioBuf` multi-segment (the `abd_t` seam):** `connect` / `split` / `num_segments` /
+  `is_linear` build and carve multi-segment buffers (segments are never merged).
+- **Gang I/O** (`io::gang`): the classic `zio_gang_set` / `start` / `stop` / `is_active`
+  object model on the existing parent/child DAG, plus per-leg addressing (`GangLeg`,
+  `Zio::gang_leg`), data `gang_split` on write and `gang_assemble` on read, and
+  worst-of error aggregation in `gang_stop`. Multi-copy and raidz (stripe) leg
+  addressing, std-thread tested.
+- **DDT core** (`oxidefs-zfs::ddt`): a self-contained, in-memory port of the OpenZFS
+  DDT core over a `no_std` `BTreeMap` — `DdtKey` (the `ddt_key_t` checksum + encoded
+  property word, byte-compatible `ddk_prop` layout), `DdtEntry` (the
+  `ddt_univ_phys_t` DVAs / refcount / birth), and `Ddt` (`lookup` / `insert` /
+  `remove` / `walk` / `stats` + `DdtStats`, `DdtInsert`).
+- **Deferred (out of this reference impl):** DDT ZAP persistence, the dedup log,
+  quota, the histogram; and the newer C gang-block design (`zio_gang_assemble` /
+  `gang_issue` / `zio_gang_clone`, gang read-repair). The classic surface above is
+  what the single/mirror + DDT/dedup write path build on.
 
 **R9 — ABI hardening (⏳).** Replace the hand-written enum/flag value tests with a
 **build-time table generated from the C header** (K0 W1 style) so the values cannot

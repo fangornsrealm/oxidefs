@@ -2,11 +2,14 @@
 //!
 //! - [`Zio`] (`zio.rs`) — the request object, its parent/child DAG, and the
 //!   transform pipeline; [`ZioExecutor`] is the backend that performs leaf I/O.
+//! - [`gang`] — the gang I/O surface (R8): the multi-leg (multi-DVA)
+//!   parent/child model, per-leg addressing, and data split / reassembly.
 //! - [`api`] — the public `zio_*` construction / driver surface.
 //! - [`BlkPtr`] / [`Dva`] (`blkptr.rs`) — the on-disk block pointer, dual
 //!   representation (`BlkPtrRaw` C-ABI ↔ safe).
 //! - [`ZioEck`] (`eck.rs`) — the on-disk embedded-checksum trailer.
-//! - [`ZioBuf`] (`buf.rs`) — the contiguous I/O data buffer.
+//! - [`ZioBuf`] (`buf.rs`) — the (linear or multi-segment) I/O data buffer
+//!   (`ZioBufSeg` is one contiguous segment).
 //! - [`ZioError`] (`error.rs`) — the classifiable error + worst-error ordering.
 //! - [`types`] — the enum / flag surface (`ZioType`, `ZioPriority`, `ZioFlags`).
 
@@ -15,6 +18,7 @@ pub mod blkptr;
 pub mod buf;
 pub mod eck;
 pub mod error;
+pub mod gang;
 pub mod types;
 pub mod zio;
 
@@ -26,7 +30,8 @@ pub use api::{
     zio_write_override, zio_write_phys,
 };
 pub use blkptr::{BlkPtr, Dva};
-pub use buf::ZioBuf;
+pub use buf::{ZioBuf, ZioBufSeg};
 pub use eck::ZioEck;
 pub use error::{worst_error, worst_error_all, ZioError};
+pub use gang::GangLeg;
 pub use zio::{BlockIoExecutor, TransformDir, Zio, ZioExecutor, ZioTransform, ZioWaitType};

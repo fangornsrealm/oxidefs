@@ -29,7 +29,8 @@
 //!     representation (`BlkPtrRaw` C-ABI ↔ safe) with `from_raw`/`to_raw`.
 //!   - [`io::ZioEck`] – the on-disk embedded-checksum trailer (`zio_eck_t`),
 //!     dual representation.
-//!   - [`io::ZioBuf`] – the (contiguous) I/O data buffer.
+//!   - [`io::ZioBuf`] – the I/O data buffer (contiguous or multi-segment — the
+//!     `abd_t` seam, `connect`/`split`/`num_segments`/`is_linear`).
 //!   - [`io::Zio`] – the request object: its parent/child DAG
 //!     (`add_child` / `add_child_first` / `remove_child`, `walk_children` /
 //!     `walk_parents`, `unique_parent`, `inherit_child_errors`); the
@@ -45,6 +46,15 @@
 //!     / `zio_free` / `zio_free_sync` / `zio_claim`, `zio_buf_alloc` /
 //!     `zio_buf_free`, `zio_subblock`, and the transform pipeline
 //!     (`zio_push_transform` / `zio_pop_transforms`).
+//!   - [`io::GangLeg`] — the gang (multi-DVA) I/O surface (R8): the classic
+//!     `zio_gang_set` / `start` / `stop` / `is_active` object model, per-leg
+//!     addressing, and data split / reassembly.
+//! - **`ddt`** — the dedup table (R8): a self-contained, in-memory port of the
+//!   OpenZFS DDT core over a `no_std` `BTreeMap` — the [`ddt::DdtKey`] (the
+//!   `ddt_key_t` checksum + encoded property word), the [`ddt::DdtEntry`] (the
+//!   `ddt_univ_phys_t` DVAs / refcount / birth), and [`ddt::Ddt`]
+//!   (`lookup` / `insert` / `remove` / `walk` / `stats` + [`ddt::DdtStats`]).
+//!   Persistence, the dedup log, quota, and the histogram are deferred.
 //!
 //! ## Design invariants
 //!
@@ -85,6 +95,7 @@ pub use alloc::vec::Vec;
 pub mod chksum;
 pub mod compress;
 pub mod crypt;
+pub mod ddt;
 pub mod io;
 
 // Convenience re-exports.
@@ -100,6 +111,7 @@ pub use compress::{
 };
 #[cfg(feature = "zstd")]
 pub use compress::{zstd_compress, zstd_decompress, ZstdError, ZIO_COMPRESS_ZSTD_ON_VALUE};
+pub use ddt::{Ddt, DdtEntry, DdtInsert, DdtKey, DdtStats};
 pub use io::{
     zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_read_phys, zio_rewrite, zio_root,
     zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
