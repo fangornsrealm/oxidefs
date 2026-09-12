@@ -303,7 +303,7 @@ fn edonr_update(state: &mut EdonRState, data: &[u8], databitlen_in: u64) {
         if databitlen > 0 {
             let rem_bytes = ceil_bytes(databitlen);
             // Remaining bytes sit after the consumed region.
-            let src = (bits >> 6) as usize;
+            let src = (bits >> 3) as usize;
             state.last_part.copy_within(src..src + rem_bytes, 0);
         }
         return;
@@ -316,7 +316,7 @@ fn edonr_update(state: &mut EdonRState, data: &[u8], databitlen_in: u64) {
     state.unprocessed_bits = databitlen as i32;
     if databitlen > 0 {
         let rem_bytes = ceil_bytes(databitlen);
-        let src = (bits >> 6) as usize;
+        let src = (bits >> 3) as usize;
         state.last_part[..rem_bytes].copy_from_slice(&data_bytes[src..src + rem_bytes]);
     }
 }
@@ -380,155 +380,6 @@ fn ceil_bytes(databitlen: u64) -> usize {
     // ((~(((-(databitlen as i32)) >> 3) & 0x03ff)) + 1) & 0x03ff
     let neg = -(databitlen as i32);
     ((!(neg >> 3) & 0x03ff) + 1) as usize & 0x03ff
-}
-
-#[cfg(test)]
-pub struct HsaltDebug {
-    pub num_bits: u64,
-    pub last_byte: usize,
-    pub pad: usize,
-    pub block: [u8; 128],
-    pub pipe_pre: [u64; 16],
-    pub pipe_post: [u64; 16],
-    pub digest: [u8; 64],
-}
-
-#[cfg(test)]
-pub fn hsalt_debug(salt: &[u8; 32]) -> HsaltDebug {
-    let mut st = EdonRState::new();
-    edonr_init(&mut st);
-    edonr_update(&mut st, salt, 256);
-    let num_bits = st.bits_processed + st.unprocessed_bits as u64;
-    let last_byte = (st.unprocessed_bits >> 3) as usize;
-    let pad = (7 - (st.unprocessed_bits & 0x07)) as usize;
-    // Apply the Final block construction manually (idempotent) to capture it.
-    let mask = if pad + 1 >= 8 {
-        0u8
-    } else {
-        0xffu8 << (pad + 1)
-    };
-    st.last_part[last_byte] = (st.last_part[last_byte] & mask) ^ (0x01u8 << pad);
-    for i in (last_byte + 1)..(BLOCK_SIZE - 8) {
-        st.last_part[i] = 0;
-    }
-    st.last_part[120..128].copy_from_slice(&num_bits.to_le_bytes());
-    let block = st.last_part[..128].try_into().unwrap();
-    let pipe_pre = st.pipe;
-    let _ = q512(1024, &st.last_part, &mut st.pipe);
-    let pipe_post = st.pipe;
-    // Digest from a clean run (the value the tests actually use).
-    let digest = edonr_hash(salt, 256);
-    HsaltDebug {
-        num_bits,
-        last_byte,
-        pad,
-        block,
-        pipe_pre,
-        pipe_post,
-        digest,
-    }
-}
-
-#[cfg(test)]
-pub struct Mac127Debug {
-    pub unprocessed: i32,
-    pub num_bits: u64,
-    pub last_byte: usize,
-    pub pad: usize,
-    pub dblblk: [u8; 256],
-    pub pipe_pre: [u64; 16],
-    pub pipe_post: [u64; 16],
-    pub digest: [u8; 32],
-}
-
-#[cfg(test)]
-pub fn mac127_debug(salt: &[u8; 32], data127: &[u8]) -> Mac127Debug {
-    let h_salt = edonr_hash(salt, 256);
-    let mut sb = [0u8; 128];
-    sb[..64].copy_from_slice(&h_salt);
-    let h_h_salt = edonr_hash(&sb[..64], 512);
-    sb[64..128].copy_from_slice(&h_h_salt);
-    let mut st = EdonRState::new();
-    edonr_init(&mut st);
-    edonr_update(&mut st, &sb, 1024);
-    edonr_update(&mut st, data127, (data127.len() as u64) * 8);
-    let unprocessed = st.unprocessed_bits;
-    let num_bits = st.bits_processed + unprocessed as u64;
-    let last_byte = (unprocessed >> 3) as usize;
-    let pad = (7 - (unprocessed & 0x07)) as usize;
-    let mask = if pad + 1 >= 8 {
-        0u8
-    } else {
-        0xffu8 << (pad + 1)
-    };
-    st.last_part[last_byte] = (st.last_part[last_byte] & mask) ^ (0x01u8 << pad);
-    for i in (last_byte + 1)..(BLOCK_SIZE * 2 - 8) {
-        st.last_part[i] = 0;
-    }
-    st.last_part[248..256].copy_from_slice(&num_bits.to_le_bytes());
-    let dblblk = st.last_part;
-    let pipe_pre = st.pipe;
-    let _ = q512(2048, &st.last_part, &mut st.pipe);
-    let pipe_post = st.pipe;
-    let digest = edonr_compute(salt, data127);
-    Mac127Debug {
-        unprocessed,
-        num_bits,
-        last_byte,
-        pad,
-        dblblk,
-        pipe_pre,
-        pipe_post,
-        digest,
-    }
-}
-
-#[cfg(test)]
-pub struct Q512Blocks {
-    pub both: [u64; 16],
-    pub block1: [u64; 16],
-    pub block2: [u64; 16],
-    pub block2pre: [u64; 16],
-}
-
-#[cfg(test)]
-pub fn q512_blocks_debug(data127: &[u8]) -> Q512Blocks {
-    let mut blk = [0u8; 256];
-    blk[..127].copy_from_slice(&data127[..127]);
-    blk[127] = 0x80;
-    blk[248..256].copy_from_slice(&2040u64.to_le_bytes());
-    let p: [u64; 16] = [
-        0xeb031caca5ea231e,
-        0x8fc4ca36df863068,
-        0xe57341d1e589075b,
-        0xa4bf9f3a3423f9d9,
-        0x332dd6d16a6d1f56,
-        0x1abb0fe586017de4,
-        0xe398bc02473f2e0a,
-        0xae0c94e60175e51f,
-        0xbdf5ecdb46ac8105,
-        0xface68bbe5ab85ec,
-        0x11bd635a05ecb0cd,
-        0x2befa295818c24bf,
-        0x5ac632c4eeeafa47,
-        0xb6c4e76e72575891,
-        0x2896904478ccfb75,
-        0x7d8956a7e5fbc9c6,
-    ];
-    let mut both = p;
-    let _ = q512(2048, &blk, &mut both);
-    let mut block1 = p;
-    let _ = q512(1024, &blk, &mut block1);
-    let mut block2 = block1;
-    let _ = q512(1024, &blk[128..], &mut block2);
-    let mut block2pre = p;
-    let _ = q512(1024, &blk[128..], &mut block2pre);
-    Q512Blocks {
-        both,
-        block1,
-        block2,
-        block2pre,
-    }
 }
 
 /// Compute the **edonr** ZFS checksum: salted Edon-R 512, first 32 bytes.

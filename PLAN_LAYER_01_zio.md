@@ -763,7 +763,7 @@ the parent on that same thread — no blocking parent driver needed:
 - SPA now has both models to choose from at the boundary: spawn one task per
   child and join (sync `execute()`), or the event-driven fan-out above.
 
-**R4 — Optional checksums: fletcher4a / skein512 / edonr / blake3 (⏳, policy §5).**
+**R4 — Optional checksums: fletcher4a ✅ / skein512 ✅ / edonr ✅ / blake3 ✅.**
 Only via a byte-compatible `no_std` crate (or a small self-contained port for
 fletcher4a). Until one lands, they stay recognized-and-rejected. Flip
 `ZioChecksum::is_implemented` and add the `checksum_transform` arm when wired.

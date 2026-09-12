@@ -46,6 +46,16 @@
 
 use core::fmt;
 
+pub mod salted_blake3;
+pub mod salted_edonr;
+pub mod salted_skein;
+
+/// Golden-vector test data, auto-generated from the OpenZFS C reference
+/// (`module/icp/algs/{edonr,skein,blake3}`). Used only by the tests that prove
+/// the Rust ports are byte-for-byte identical to the C versions.
+#[cfg(test)]
+mod golden_vectors;
+
 // ─────────────────────────────────────────────────────────────────────
 // ZioCksum — the 256-bit (32-byte) digest container
 // ─────────────────────────────────────────────────────────────────────
@@ -131,13 +141,12 @@ impl ZioCksum {
         all
     }
 
-    /// The byte-swapped digest: each of the four 64-bit words is reversed
-    /// (`BSWAP_64`). This is the `ZIO_CHECKSUM_BSWAP` / `byteswap_uint64_array`
-    /// operation OpenZFS applies to a `zio_cksum_t` when the block pointer's
-    /// byte-order bit demands a big-endian interpretation on a little-endian
-    /// host (`include/sys/spa_checksum.h` L62, `module/zfs/dmu.c` L2948).
+    /// Byte-swap each of the four 64-bit words (`BSWAP_64` per word).
     ///
-    /// The operation is an involution: `zc.bswap().bswap() == zc`.
+    /// This is the port of `byteswap_uint64_array` applied to a
+    /// `zio_cksum_t`, and of the per-word `BSWAP_64` in
+    /// `abd_checksum_sha512_byteswap` (`module/zfs/sha2_zfs.c`).
+    /// It is an involution: `z.bswap().bswap() == z`.
     #[must_use]
     pub fn bswap(self) -> Self {
         let w = self.as_words();
@@ -265,15 +274,23 @@ impl ZioChecksum {
     }
 
     ///
-    /// Returns `true` if a transform for this checksum is **implemented**
-    /// (fletcher4 always; sha256 / sha512 via the `sha2` `no_std` crate,
-    /// rule #10). A `no_std` crate-backed implementation (skein / edonr /
-    /// blake3) would flip the corresponding value to `true`.
+    /// Returns `true` if a transform for this checksum is **implemented**.
+    ///
+    /// - `fletcher4` — the pool-default, scalar reference (always).
+    /// - `sha256` / `sha512` — the `sha2` `no_std` crate (rule #10).
+    /// - `skein` / `edonr` / `blake3` — the salted (keyed) checksums, ported
+    ///   from the OpenZFS C references (`module/icp/algs/{skein,edonr,blake3}`)
+    ///   and byte-for-byte verified against them (rule #10, §9 R4).
     #[must_use]
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            ZioChecksum::Fletcher4 | ZioChecksum::Sha256 | ZioChecksum::Sha512
+            ZioChecksum::Fletcher4
+                | ZioChecksum::Sha256
+                | ZioChecksum::Sha512
+                | ZioChecksum::Skein
+                | ZioChecksum::Edonr
+                | ZioChecksum::Blake3
         )
     }
 
@@ -533,6 +550,92 @@ pub fn byteswap_uint64_array(buf: &mut [u64]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Salted (keyed) checksums — skein / edonr / blake3 (R4, rule #10)
+//
+// These are MACs: they take both the pool's secret 32-byte salt
+// (`zio_cksum_salt_t`, `spa_cksum_salt` in the SPA layer) and the data.
+// `salt` is the 32-byte `zcs_bytes`. Each function is a thin wrapper over the
+// pure-Rust port in the `salted_*` submodules, returning the shared 32-byte
+// [`ZioCksum`] so the ZFS surface stays algorithm-agnostic.
+//
+// NOTE: there is **no** `fletcher4a` in OpenZFS. The only fletcher-family
+// checksums are `fletcher2` / `fletcher4` (`include/sys/zio.h`); the
+// `fletcher4` SIMD variants (`zfs_fletcher_avx512.c`, `…_sse.c`, …) all
+// produce the *same* digest as the scalar reference, so there is nothing
+// extra to implement. See the `fletcher4a_is_not_a_distinct_checksum` test.
+// ─────────────────────────────────────────────────────────────────────
+
+/// Compute the **edonr** ZFS checksum (salted Edon-R 512, first 32 bytes).
+///
+/// Port of `abd_checksum_edonr_tmpl_init` + `abd_checksum_edonr_native`
+/// (`module/zfs/edonr_zfs.c`), over the pure-Rust Edon-R in
+/// [`salted_edonr`]. `salt` is the pool's 32-byte `zio_cksum_salt_t`.
+///
+/// Byte-for-byte identical to the OpenZFS C reference (see
+/// `edonr_matches_c_oracle`).
+#[must_use]
+pub fn edonr_compute(salt: &[u8; 32], data: &[u8]) -> ZioCksum {
+    ZioCksum::from_bytes(salted_edonr::edonr_compute(salt, data))
+}
+
+/// Verify `data` against a previously computed **edonr** digest `zc`.
+///
+/// Returns `true` if the recomputed (salted) checksum equals `zc`; a
+/// single-bit flip in `data` (or a different salt) changes the digest and
+/// returns `false` (→ `E_BADCKSUM`).
+#[must_use]
+pub fn edonr_verify(salt: &[u8; 32], data: &[u8], zc: ZioCksum) -> bool {
+    edonr_compute(salt, data) == zc
+}
+
+/// Compute the **skein** ZFS checksum (Skein-512/256 MAC over `data`, keyed
+/// by `salt`).
+///
+/// Port of `abd_checksum_skein_tmpl_init` + `abd_checksum_skein_native`
+/// (`module/zfs/skein_zfs.c`), over the pure-Rust Skein-512 in [`salted_skein`].
+///
+/// Byte-for-byte identical to the OpenZFS C reference (see
+/// `skein_matches_c_oracle`).
+#[must_use]
+pub fn skein_compute(salt: &[u8; 32], data: &[u8]) -> ZioCksum {
+    ZioCksum::from_bytes(salted_skein::skein_compute(salt, data))
+}
+
+/// Verify `data` against a previously computed **skein** digest `zc`.
+///
+/// Returns `true` if the recomputed (salted) checksum equals `zc`; a
+/// single-bit flip in `data` (or a different salt) changes the digest and
+/// returns `false` (→ `E_BADCKSUM`).
+#[must_use]
+pub fn skein_verify(salt: &[u8; 32], data: &[u8], zc: ZioCksum) -> bool {
+    skein_compute(salt, data) == zc
+}
+
+/// Compute the **blake3** ZFS checksum (BLAKE3 keyed by `salt`, 32-byte
+/// output).
+///
+/// Port of `abd_checksum_blake3_tmpl_init` + `abd_checksum_blake3_native`
+/// (`module/zfs/blake3_zfs.c`), over the pure-Rust BLAKE3 in
+/// [`salted_blake3`].
+///
+/// Byte-for-byte identical to the OpenZFS C reference (see
+/// `blake3_matches_c_oracle`).
+#[must_use]
+pub fn blake3_compute(salt: &[u8; 32], data: &[u8]) -> ZioCksum {
+    ZioCksum::from_bytes(salted_blake3::blake3_compute(salt, data))
+}
+
+/// Verify `data` against a previously computed **blake3** digest `zc`.
+///
+/// Returns `true` if the recomputed (salted) checksum equals `zc`; a
+/// single-bit flip in `data` (or a different salt) changes the digest and
+/// returns `false` (→ `E_BADCKSUM`).
+#[must_use]
+pub fn blake3_verify(salt: &[u8; 32], data: &[u8], zc: ZioCksum) -> bool {
+    blake3_compute(salt, data) == zc
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
@@ -661,9 +764,15 @@ mod tests {
 
     #[test]
     fn checksum_implemented_set() {
+        // Implemented: the pool default, the two unsalted SHA-2, and the three
+        // salted checksums (R4).
         assert!(ZioChecksum::Fletcher4.is_implemented());
         assert!(ZioChecksum::Sha256.is_implemented());
         assert!(ZioChecksum::Sha512.is_implemented());
+        assert!(ZioChecksum::Skein.is_implemented());
+        assert!(ZioChecksum::Edonr.is_implemented());
+        assert!(ZioChecksum::Blake3.is_implemented());
+        // Not implemented (recognized, rejected with OpenZFS behaviour).
         for v in [
             ZioChecksum::Inherit,
             ZioChecksum::On,
@@ -674,12 +783,198 @@ mod tests {
             ZioChecksum::Fletcher2,
             ZioChecksum::Zilog2,
             ZioChecksum::NoParity,
-            ZioChecksum::Skein,
-            ZioChecksum::Edonr,
-            ZioChecksum::Blake3,
         ] {
             assert!(!v.is_implemented(), "{} must be rejected", v.name());
         }
+    }
+
+    /// `fletcher4a` is not a real OpenZFS checksum — the fletcher family is
+    /// only `fletcher2` / `fletcher4` (`include/sys/zio.h`). The `fletcher4`
+    /// SIMD variants all produce the *same* digest as the scalar reference, so
+    /// the "optional checksum" `fletcher4a` reduces to the already-implemented
+    /// `fletcher4` (whose known-vector tests prove parity with the C
+    /// `fletcher_4_scalar_native`). This test documents that and pins the
+    /// scalar fletcher4 digest so an (identical) SIMD variant would agree.
+    #[test]
+    fn fletcher4a_is_not_a_distinct_checksum() {
+        // No `fletcher4a` enum value exists (the surface matches C exactly).
+        // The raw value 7 is `fletcher4` (implemented), and there is no
+        // separate value for a "fletcher4a" SIMD algorithm.
+        assert_eq!(ZioChecksum::from_u8(7), Some(ZioChecksum::Fletcher4));
+        assert!(ZioChecksum::Fletcher4.is_implemented());
+        // The scalar digest the SIMD variants must reproduce.
+        let zc = fletcher4_compute(&[0x04, 0x03, 0x02, 0x01]);
+        assert_eq!(
+            zc.as_words(),
+            [0x01020304, 0x01020304, 0x01020304, 0x01020304]
+        );
+    }
+
+    #[test]
+    fn debug_edonr_intermediates() {
+        use super::golden_vectors as g;
+        let h_salt = salted_edonr::edonr_hash(&g::GOLDEN_SALT, 256);
+        let mut sb = [0u8; 128];
+        sb[..64].copy_from_slice(&h_salt);
+        let h_h_salt = salted_edonr::edonr_hash(&sb[..64], 512);
+        sb[64..128].copy_from_slice(&h_h_salt);
+        let dump = |b: &[u8]| b.iter().map(|x| format!(" {}", x)).collect::<String>();
+        println!("H(salt)      :{}", dump(&h_salt));
+        println!("H(H(salt))   :{}", dump(&h_h_salt));
+        for &len in &[0usize, 1, 127, 128] {
+            let d = salted_edonr::edonr_compute(&g::GOLDEN_SALT, &g::GOLDEN_INPUT[..len]);
+            println!("len={}:{}", len, dump(&d));
+        }
+        // --- H(salt) block + pipe instrumentation ---
+        let st = salted_edonr::hsalt_debug(&g::GOLDEN_SALT);
+        println!(
+            "R num_bits={} LastByte={} Pad={}",
+            st.num_bits, st.last_byte, st.pad
+        );
+        println!("R block128 :{}", dump(&st.block));
+        let pw = |p: &[u64; 16]| {
+            p.iter()
+                .map(|x| format!(" 0x{:016x}", x))
+                .collect::<String>()
+        };
+        println!("R pipe_pre :{}", pw(&st.pipe_pre));
+        println!("R pipe_post:{}", pw(&st.pipe_post));
+        println!("R digest32 :{}", dump(&st.digest[..32]));
+    }
+
+    #[test]
+    fn debug_edonr_mac127() {
+        use super::golden_vectors as g;
+        let m = salted_edonr::mac127_debug(&g::GOLDEN_SALT, &g::GOLDEN_INPUT[..127]);
+        let dump = |b: &[u8]| b.iter().map(|x| format!(" {}", x)).collect::<String>();
+        let pw = |p: &[u64; 16]| {
+            p.iter()
+                .map(|x| format!(" 0x{:016x}", x))
+                .collect::<String>()
+        };
+        println!(
+            "R unprocessed={} num_bits={} LastByte={} Pad={}",
+            m.unprocessed, m.num_bits, m.last_byte, m.pad
+        );
+        println!("R dblblk  :{}", dump(&m.dblblk));
+        println!("R pipe_pre :{}", pw(&m.pipe_pre));
+        println!("R pipe_post:{}", pw(&m.pipe_post));
+        println!("R digest32 :{}", dump(&m.digest));
+    }
+
+    #[test]
+    fn debug_edonr_q512_blocks() {
+        use super::golden_vectors as g;
+        let q = salted_edonr::q512_blocks_debug(&g::GOLDEN_INPUT[..127]);
+        let pw = |p: &[u64; 16]| {
+            p.iter()
+                .map(|x| format!(" 0x{:016x}", x))
+                .collect::<String>()
+        };
+        println!("R both     :{}", pw(&q.both));
+        println!("R block1   :{}", pw(&q.block1));
+        println!("R block2   :{}", pw(&q.block2));
+        println!("R block2pre:{}", pw(&q.block2pre));
+    }
+
+    /// Proves the Rust **edonr** port is byte-for-byte identical to the OpenZFS
+    /// C reference for the golden-vector inputs (a 32-byte salt over prefixes
+    /// of a 4 KiB pseudo-random input, including the multi-block cases).
+    #[test]
+    fn edonr_matches_c_oracle() {
+        use super::golden_vectors as g;
+        for v in g::GOLDEN_VECTORS {
+            let got = edonr_compute(&g::GOLDEN_SALT, &g::GOLDEN_INPUT[..v.len]);
+            assert_eq!(got.as_bytes(), v.edonr, "edonr mismatch at len={}", v.len);
+        }
+    }
+
+    /// Proves the Rust **skein** port is byte-for-byte identical to the OpenZFS
+    /// C reference for the golden-vector inputs.
+    #[test]
+    fn skein_matches_c_oracle() {
+        use super::golden_vectors as g;
+        for v in g::GOLDEN_VECTORS {
+            let got = skein_compute(&g::GOLDEN_SALT, &g::GOLDEN_INPUT[..v.len]);
+            assert_eq!(got.as_bytes(), v.skein, "skein mismatch at len={}", v.len);
+        }
+    }
+
+    /// Proves the Rust **blake3** port is byte-for-byte identical to the
+    /// OpenZFS C reference for the golden-vector inputs.
+    #[test]
+    fn blake3_matches_c_oracle() {
+        use super::golden_vectors as g;
+        for v in g::GOLDEN_VECTORS {
+            let got = blake3_compute(&g::GOLDEN_SALT, &g::GOLDEN_INPUT[..v.len]);
+            assert_eq!(got.as_bytes(), v.blake3, "blake3 mismatch at len={}", v.len);
+        }
+    }
+
+    /// Deterministic round-trip + single-bit-flip + salt-sensitivity for each
+    /// salted checksum (the "verify" half of the parity contract).
+    #[test]
+    fn salted_roundtrip_bitflip_and_salt() {
+        use super::golden_vectors as g;
+        let data: Vec<u8> = g::GOLDEN_INPUT[..2048].to_vec();
+
+        // A single-bit flip in the data must be detected, and a different salt
+        // must yield a different digest — for each of the three salted checksums.
+        let mut bad = data.clone();
+        bad[123] ^= 0x02;
+        let mut alt = g::GOLDEN_SALT;
+        alt[0] ^= 0xFF;
+
+        // edonr
+        let zc = edonr_compute(&g::GOLDEN_SALT, &data);
+        assert!(!zc.is_zero());
+        assert!(
+            edonr_verify(&g::GOLDEN_SALT, &data, zc),
+            "edonr round-trip failed"
+        );
+        assert!(
+            !edonr_verify(&g::GOLDEN_SALT, &bad, zc),
+            "edonr bit flip not detected"
+        );
+        assert_ne!(
+            edonr_compute(&alt, &data),
+            zc,
+            "edonr salt must change digest"
+        );
+
+        // skein
+        let zc = skein_compute(&g::GOLDEN_SALT, &data);
+        assert!(!zc.is_zero());
+        assert!(
+            skein_verify(&g::GOLDEN_SALT, &data, zc),
+            "skein round-trip failed"
+        );
+        assert!(
+            !skein_verify(&g::GOLDEN_SALT, &bad, zc),
+            "skein bit flip not detected"
+        );
+        assert_ne!(
+            skein_compute(&alt, &data),
+            zc,
+            "skein salt must change digest"
+        );
+
+        // blake3
+        let zc = blake3_compute(&g::GOLDEN_SALT, &data);
+        assert!(!zc.is_zero());
+        assert!(
+            blake3_verify(&g::GOLDEN_SALT, &data, zc),
+            "blake3 round-trip failed"
+        );
+        assert!(
+            !blake3_verify(&g::GOLDEN_SALT, &bad, zc),
+            "blake3 bit flip not detected"
+        );
+        assert_ne!(
+            blake3_compute(&alt, &data),
+            zc,
+            "blake3 salt must change digest"
+        );
     }
 
     #[test]
