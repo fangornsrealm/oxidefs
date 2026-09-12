@@ -1,0 +1,588 @@
+//! # Layer 4 — `dmu::space`: the persistent space allocator + superblock
+//!
+//! The MVP data allocator (PLAN §4.2/§4.4): the single durable reservation
+//! point the DMU drives allocations through. Where OpenZFS uses the
+//! metaslab (Layer 2) for MOS/objset space, the MVP keeps a self-contained
+//! **bump + first-fit free-list** allocator over a contiguous data region of
+//! the vdev, plus the **pool superblock** — the durable record of the
+//! allocator state and the objset registry (`objid → dnode offset`).
+//!
+//! ## On-disk layout (vdev offsets, bytes)
+//!
+//! ```text
+//! [0]                 superblock — a length-prefixed serialized [`DmuSuperblock`]
+//! [DATA_START]        data region start (dnode / data / interior blocks)
+//! [..]                dnodes (512 B), data blocks (dblksz), interior blocks (4096 B)
+//! [data_end]          end of the data region (= vdev_size)
+//! ```
+//!
+//! All blocks are allocated out of `[data_start, data_end)` at 512-byte
+//! granularity (the min block size, `SPA_MINBLOCKSIZE`); a dnode is 512 B, a
+//! data block is the object's `dblksz`, an interior block is 4096 B
+//! (`IND_BLOCKPTRS × sizeof(blkptr_t)`).
+//!
+//! ## no_std
+//!
+//! `no_std`-clean: `alloc::collections::BTreeMap` for the free list and the
+//! registry, plain integers elsewhere. The mutex guarding the live superblock
+//! lives on the [`crate::dmu::Dmu`] context, not here (this module is pure
+//! state + I/O-free allocation logic).
+
+use alloc::collections::BTreeMap;
+
+use oxidefs_core::{Error, OxideResult};
+
+// ─────────────────────────────────────────────────────────────────────
+// Constants
+// ─────────────────────────────────────────────────────────────────────
+
+/// The superblock magic ("OXDMU412" in ASCII, little-endian on disk).
+pub const DMU_SUPERBLOCK_MAGIC: u64 = 0x323134554D44584F;
+/// The superblock format version.
+pub const DMU_SUPERBLOCK_VERSION: u64 = 1;
+/// The minimum block size (bytes) — allocation granularity (`SPA_MINBLOCKSIZE`).
+pub const MIN_BLKSIZE: u64 = 512;
+/// A dnode's on-disk size in bytes (`DNODE_MIN_SIZE`).
+pub const DNODE_BYTES: u64 = 512;
+/// The number of blkptrs an interior block holds (`4096 / 128`).
+pub const IND_BLOCKPTRS: u64 = 32;
+/// An interior block's size in bytes (`32 × sizeof(blkptr_t)` = 4096).
+pub const IND_BLOCKSIZE: u64 = 4096;
+/// The maximum indirection levels the MVP supports (top = level 1).
+pub const MAX_NLEVELS: u8 = 2;
+/// The top-level blkptrs a dnode tail holds (`DN_MAX_NBLKPTR` = 3).
+pub const DN_MAX_NBLKPTR: usize = 3;
+/// The maximum data blocks a dnode may reference (`3 × IND_BLOCKPTRS` = 96).
+pub const MAX_DATA_BLOCKS: u64 = (DN_MAX_NBLKPTR as u64) * IND_BLOCKPTRS;
+/// The offset of the superblock within the vdev (fixed).
+pub const SUPERBLOCK_OFFSET: u64 = 0;
+/// The start of the data region (leaves headroom for the superblock).
+pub const DATA_START: u64 = 1 << 20; // 1 MiB
+
+// ─────────────────────────────────────────────────────────────────────
+// DmuSpace — the bump + first-fit free-list allocator
+// ─────────────────────────────────────────────────────────────────────
+
+/// The persistent block allocator over `[data_start, data_end)` (the MVP
+/// stand-in for the metaslab): a bump cursor for fresh allocations plus a
+/// first-fit free list (lowest offset first) for reuse of freed blocks.
+///
+/// All sizes are rounded up to [`MIN_BLKSIZE`]. Offsets are absolute vdev
+/// offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmuSpace {
+    /// The first allocatable offset.
+    pub data_start: u64,
+    /// One past the last allocatable offset (exclusive end).
+    pub data_end: u64,
+    /// The bump cursor: the next fresh offset to hand out.
+    pub cursor: u64,
+    /// Reusable freed blocks: `offset → size` (ordered by offset, so
+    /// first-fit = the lowest offset that fits).
+    pub free: BTreeMap<u64, u64>,
+}
+
+impl DmuSpace {
+    /// A fresh allocator over `[data_start, data_end)`.
+    #[must_use]
+    pub fn new(data_start: u64, data_end: u64) -> Self {
+        Self {
+            data_start,
+            data_end,
+            cursor: data_start,
+            free: BTreeMap::new(),
+        }
+    }
+
+    /// The allocatable region size.
+    #[must_use]
+    pub const fn capacity(&self) -> u64 {
+        self.data_end - self.data_start
+    }
+
+    /// The bytes currently free (the tail past the cursor + the free holes).
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.free.values().sum::<u64>() + (self.data_end - self.cursor)
+    }
+
+    /// Allocate `size` bytes (rounded up to [`MIN_BLKSIZE`]) and return the
+    /// offset (the C `metaslab_alloc` MVP analog).
+    ///
+    /// First-fit over the free list (the lowest freed block that fits is
+    /// reused, split if it is larger); otherwise the bump cursor advances.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the region is exhausted; [`Error::InvalidArgument`]
+    /// for a zero size or an over-capacity request.
+    pub fn alloc(&mut self, size: u64) -> OxideResult<u64> {
+        if size == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let size = round_up(size, MIN_BLKSIZE);
+        if size > self.data_end - self.data_start {
+            return Err(Error::NoSpaceLeft);
+        }
+
+        // First-fit: the lowest offset whose free block fits.
+        if let Some((&off, &fsz)) = self.free.iter().find(|(_, fsz)| **fsz >= size) {
+            if fsz > size {
+                // Split: hand out the front, keep the tail.
+                self.free.insert(off + size, fsz - size);
+            } else {
+                self.free.remove(&off);
+            }
+            // A reused offset is below the cursor: also reclaim any
+            // contiguous tail so the bump stays honest.
+            if off + size <= self.cursor {
+                // nothing to do — the cursor already covers it
+            } else {
+                // The free block was ahead of the cursor (a freed tail):
+                // shrink the cursor to the block end if it extended past.
+                self.cursor = self.cursor.min(off + size);
+            }
+            return Ok(off);
+        }
+
+        // Bump: hand out the next fresh offset.
+        let off = self.cursor;
+        if off + size > self.data_end {
+            return Err(Error::NoSpaceLeft);
+        }
+        self.cursor = off + size;
+        Ok(off)
+    }
+
+    /// Free the block at `offset` of `size` bytes (the C `metaslab_free` MVP
+    /// analog). Coalesces with the immediately adjacent free blocks.
+    pub fn free(&mut self, offset: u64, size: u64) {
+        let size = round_up(size, MIN_BLKSIZE);
+        let mut off = offset;
+        let mut sz = size;
+
+        // Coalesce with the immediately following free block.
+        if let Some(next_sz) = self.free.remove(&off.wrapping_add(sz)) {
+            sz += next_sz;
+        }
+        // Coalesce with the immediately preceding free block.
+        if let Some((&prev_off, &prev_sz)) = self.free.iter().rev().find(|(o, _)| **o < off) {
+            if prev_off + prev_sz == off {
+                self.free.remove(&prev_off);
+                off = prev_off;
+                sz += prev_sz;
+            }
+        }
+        self.free.insert(off, sz);
+
+        // Keep the cursor from straying into the (now) free region: if the
+        // cursor fell inside the merged free block, pull it back to its end.
+        if off < self.cursor && self.cursor < off + sz {
+            self.cursor = off + sz;
+        }
+    }
+
+    /// Whether `offset` (of any size) is currently allocated (not in the free
+    /// list and below the cursor).
+    #[must_use]
+    pub fn contains(&self, offset: u64) -> bool {
+        offset >= self.data_start && offset < self.cursor && !self.free.contains_key(&offset)
+    }
+}
+
+/// Round `size` up to a multiple of `gran` (both > 0).
+const fn round_up(size: u64, gran: u64) -> u64 {
+    (size + gran - 1) / gran * gran
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ObjsetRecord — the pool's registry entry for one objset
+// ─────────────────────────────────────────────────────────────────────
+
+/// The pool superblock's record for one objset (the durable half of
+/// [`crate::dmu::objset::Objset`]): its geometry, its used-space accounting,
+/// and the object registry (`objid → dnode offset`).
+///
+/// The in-memory `Objset` keeps the full state (dnode trees, dirty flags);
+/// this record is what survives a close/reopen, so it must capture everything
+/// needed to reconstruct the objset's object set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjsetRecord {
+    /// The objset's data block size (bytes).
+    pub blocksize: u64,
+    /// The objset's quota (0 = unbounded).
+    pub quota: u64,
+    /// The committed used space (bytes: dnodes + data + interior blocks).
+    pub used: u64,
+    /// The object registry: `objid → dnode offset`.
+    pub objects: BTreeMap<u64, u64>,
+}
+
+impl ObjsetRecord {
+    /// A fresh record (no objects).
+    #[must_use]
+    pub fn new(blocksize: u64) -> Self {
+        Self {
+            blocksize,
+            quota: 0,
+            used: 0,
+            objects: BTreeMap::new(),
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// DmuSuperblock — the durable pool state
+// ─────────────────────────────────────────────────────────────────────
+
+/// The durable pool state (the MVP superblock): the space allocator, the
+/// objset registry, and the next-objset-id counter. This is the single
+/// structure serialized to / deserialized from the vdev at
+/// [`SUPERBLOCK_OFFSET`] — the crash-consistency commit point the DMU
+/// commits through (PLAN §4.4: data → interior → dnode → **superblock**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmuSuperblock {
+    /// [`DMU_SUPERBLOCK_MAGIC`].
+    pub magic: u64,
+    /// [`DMU_SUPERBLOCK_VERSION`].
+    pub version: u64,
+    /// The vdev size the pool was created with.
+    pub vdev_size: u64,
+    /// The space allocator state.
+    pub space: DmuSpace,
+    /// The next objset id to hand out.
+    pub next_objset_id: u64,
+    /// The objset registry: `objset_id → record`.
+    pub objsets: BTreeMap<u64, ObjsetRecord>,
+}
+
+impl DmuSuperblock {
+    /// A fresh pool superblock for a vdev of `vdev_size` bytes.
+    #[must_use]
+    pub fn new(vdev_size: u64) -> Self {
+        Self {
+            magic: DMU_SUPERBLOCK_MAGIC,
+            version: DMU_SUPERBLOCK_VERSION,
+            vdev_size,
+            space: DmuSpace::new(DATA_START, vdev_size),
+            next_objset_id: 1,
+            objsets: BTreeMap::new(),
+        }
+    }
+
+    // -- objset registry --------------------------------------------------
+
+    /// Allocate a fresh objset id (and reserve the slot in the registry).
+    pub fn alloc_objset(&mut self) -> u64 {
+        let id = self.next_objset_id;
+        self.next_objset_id = id.wrapping_add(1);
+        id
+    }
+
+    /// The record for `objset_id`, if present.
+    #[must_use]
+    pub fn objset(&self, objset_id: u64) -> Option<&ObjsetRecord> {
+        self.objsets.get(&objset_id)
+    }
+
+    /// Mutable access to the record for `objset_id`, if present.
+    pub fn objset_mut(&mut self, objset_id: u64) -> Option<&mut ObjsetRecord> {
+        self.objsets.get_mut(&objset_id)
+    }
+
+    // -- space ------------------------------------------------------------
+
+    /// The free space in the pool (bytes).
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.space.free_space()
+    }
+
+    /// Allocate `size` bytes from the pool (see [`DmuSpace::alloc`]).
+    pub fn alloc_block(&mut self, size: u64) -> OxideResult<u64> {
+        self.space.alloc(size)
+    }
+
+    /// Free a block (see [`DmuSpace::free`]).
+    pub fn free_block(&mut self, offset: u64, size: u64) {
+        self.space.free(offset, size);
+    }
+
+    // -- serialization ----------------------------------------------------
+
+    /// Serialize to a little-endian byte blob (the on-disk superblock body).
+    pub fn serialize(&self) -> alloc::vec::Vec<u8> {
+        let mut v: alloc::vec::Vec<u8> =
+            alloc::vec::Vec::with_capacity(64 + (self.space.free.len() + self.objsets.len()) * 40);
+        v.extend_from_slice(&self.magic.to_le_bytes());
+        v.extend_from_slice(&self.version.to_le_bytes());
+        v.extend_from_slice(&self.vdev_size.to_le_bytes());
+        // space
+        v.extend_from_slice(&self.space.data_start.to_le_bytes());
+        v.extend_from_slice(&self.space.data_end.to_le_bytes());
+        v.extend_from_slice(&self.space.cursor.to_le_bytes());
+        v.extend_from_slice(&(self.space.free.len() as u32).to_le_bytes());
+        for (&off, &sz) in &self.space.free {
+            v.extend_from_slice(&off.to_le_bytes());
+            v.extend_from_slice(&sz.to_le_bytes());
+        }
+        v.extend_from_slice(&self.next_objset_id.to_le_bytes());
+        v.extend_from_slice(&(self.objsets.len() as u32).to_le_bytes());
+        for (&id, rec) in &self.objsets {
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&rec.blocksize.to_le_bytes());
+            v.extend_from_slice(&rec.quota.to_le_bytes());
+            v.extend_from_slice(&rec.used.to_le_bytes());
+            v.extend_from_slice(&(rec.objects.len() as u32).to_le_bytes());
+            for (&objid, &dnode_offset) in &rec.objects {
+                v.extend_from_slice(&objid.to_le_bytes());
+                v.extend_from_slice(&dnode_offset.to_le_bytes());
+            }
+        }
+        v
+    }
+
+    /// Deserialize from a superblock body (the inverse of [`Self::serialize`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] on a bad magic / version or a truncated blob.
+    pub fn deserialize(bytes: &[u8]) -> OxideResult<Self> {
+        let mut r = Reader::new(bytes);
+        let magic = r.u64()?;
+        if magic != DMU_SUPERBLOCK_MAGIC {
+            return Err(Error::Corrupt);
+        }
+        let version = r.u64()?;
+        if version != DMU_SUPERBLOCK_VERSION {
+            return Err(Error::Corrupt);
+        }
+        let vdev_size = r.u64()?;
+
+        let data_start = r.u64()?;
+        let data_end = r.u64()?;
+        let cursor = r.u64()?;
+        if cursor < data_start || cursor > data_end {
+            return Err(Error::Corrupt);
+        }
+        let mut free = BTreeMap::new();
+        for _ in 0..r.u32()? {
+            let off = r.u64()?;
+            let sz = r.u64()?;
+            free.insert(off, sz);
+        }
+
+        let next_objset_id = r.u64()?;
+        let mut objsets = BTreeMap::new();
+        for _ in 0..r.u32()? {
+            let id = r.u64()?;
+            let blocksize = r.u64()?;
+            let quota = r.u64()?;
+            let used = r.u64()?;
+            let mut objects = BTreeMap::new();
+            for _ in 0..r.u32()? {
+                let objid = r.u64()?;
+                let dnode_offset = r.u64()?;
+                objects.insert(objid, dnode_offset);
+            }
+            objsets.insert(
+                id,
+                ObjsetRecord {
+                    blocksize,
+                    quota,
+                    used,
+                    objects,
+                },
+            );
+        }
+
+        Ok(Self {
+            magic,
+            version,
+            vdev_size,
+            space: DmuSpace {
+                data_start,
+                data_end,
+                cursor,
+                free,
+            },
+            next_objset_id,
+            objsets,
+        })
+    }
+}
+
+/// A bounds-checked little-endian reader over a byte slice.
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> OxideResult<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return Err(Error::Corrupt);
+        }
+        let out = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> OxideResult<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> OxideResult<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+
+    const VDEV: u64 = 1 << 24; // 16 MiB
+
+    #[test]
+    fn fresh_pool_has_expected_geometry() {
+        let sb = DmuSuperblock::new(VDEV);
+        assert_eq!(sb.magic, DMU_SUPERBLOCK_MAGIC);
+        assert_eq!(sb.version, DMU_SUPERBLOCK_VERSION);
+        assert_eq!(sb.space.data_start, DATA_START);
+        assert_eq!(sb.space.data_end, VDEV);
+        assert_eq!(sb.space.cursor, DATA_START);
+        assert_eq!(sb.space.free_space(), VDEV - DATA_START);
+        assert_eq!(sb.objsets.len(), 0);
+        assert_eq!(sb.next_objset_id, 1);
+    }
+
+    #[test]
+    fn alloc_is_lowest_first_and_512_granular() {
+        let mut sb = DmuSuperblock::new(VDEV);
+        let a = sb.alloc_block(512).unwrap();
+        let b = sb.alloc_block(100).unwrap(); // rounds to 512
+        let c = sb.alloc_block(4096).unwrap();
+        assert_eq!(a, DATA_START);
+        assert_eq!(b, DATA_START + 512);
+        assert_eq!(c, DATA_START + 1024);
+        assert_eq!(
+            sb.space.free_space(),
+            VDEV - DATA_START - (512 + 512 + 4096)
+        );
+    }
+
+    #[test]
+    fn free_reuses_lowest_freed_block() {
+        let mut sb = DmuSuperblock::new(VDEV);
+        let a = sb.alloc_block(512).unwrap();
+        let b = sb.alloc_block(512).unwrap();
+        let c = sb.alloc_block(512).unwrap();
+        sb.free_block(c, 512);
+        sb.free_block(a, 512);
+        // Lowest freed (a) is reused before a fresh offset is handed out.
+        let d = sb.alloc_block(512).unwrap();
+        assert_eq!(d, a);
+        // `b` is untouched, and `c` (freed earlier, higher) is next.
+        let e = sb.alloc_block(512).unwrap();
+        assert_eq!(e, c);
+        let _ = b;
+    }
+
+    #[test]
+    fn free_coalesces_adjacent_blocks() {
+        let mut sb = DmuSuperblock::new(VDEV);
+        let a = sb.alloc_block(512).unwrap();
+        let b = sb.alloc_block(512).unwrap();
+        let _c = sb.alloc_block(512).unwrap();
+        sb.free_block(a, 512);
+        sb.free_block(b, 512);
+        // a + b are now one 1024-byte hole.
+        assert_eq!(sb.space.free.get(&a), Some(&1024));
+        // A 1024-byte request must fit in the coalesced hole.
+        let d = sb.alloc_block(1024).unwrap();
+        assert_eq!(d, a);
+    }
+
+    #[test]
+    fn alloc_fails_with_no_space_left() {
+        // A tiny region: 2 KiB of data.
+        let mut sb = DmuSuperblock::new(DATA_START + 2048);
+        assert_eq!(sb.alloc_block(512), Ok(DATA_START));
+        assert_eq!(sb.alloc_block(512), Ok(DATA_START + 512));
+        assert_eq!(sb.alloc_block(512), Ok(DATA_START + 1024));
+        assert_eq!(sb.alloc_block(512), Ok(DATA_START + 1536));
+        assert_eq!(sb.alloc_block(512), Err(Error::NoSpaceLeft));
+    }
+
+    #[test]
+    fn objset_registry_allocs_ids() {
+        let mut sb = DmuSuperblock::new(VDEV);
+        let o1 = sb.alloc_objset();
+        let o2 = sb.alloc_objset();
+        assert_eq!((o1, o2), (1, 2));
+        sb.objsets.insert(o1, ObjsetRecord::new(4096));
+        assert!(sb.objset(o1).is_some());
+        assert!(sb.objset(o2).is_none());
+        assert_eq!(sb.objset(o1).unwrap().blocksize, 4096);
+    }
+
+    #[test]
+    fn serialize_roundtrip_preserves_state() {
+        let mut sb = DmuSuperblock::new(VDEV);
+        let o1 = sb.alloc_objset();
+        let d1 = sb.alloc_block(512).unwrap();
+        let d2 = sb.alloc_block(512).unwrap();
+        // Free a hole so the free list is non-empty.
+        sb.free_block(d1, 512);
+        let rec = sb
+            .objsets
+            .entry(o1)
+            .or_insert_with(|| ObjsetRecord::new(8192));
+        rec.quota = 1 << 20;
+        rec.used = 65536;
+        rec.objects.insert(1, d1);
+        rec.objects.insert(7, d2);
+
+        let bytes = sb.serialize();
+        let back = DmuSuperblock::deserialize(&bytes).unwrap();
+        assert_eq!(back, sb);
+    }
+
+    #[test]
+    fn deserialize_rejects_bad_magic_and_truncation() {
+        let sb = DmuSuperblock::new(VDEV);
+        let mut bytes = sb.serialize();
+        bytes[0] ^= 0xFF; // corrupt the magic
+        assert_eq!(DmuSuperblock::deserialize(&bytes), Err(Error::Corrupt));
+
+        let good = DmuSuperblock::new(VDEV);
+        let bytes = good.serialize();
+        assert_eq!(
+            DmuSuperblock::deserialize(&bytes[..bytes.len() - 4]),
+            Err(Error::Corrupt)
+        );
+    }
+
+    #[test]
+    fn free_space_accounting_is_consistent() {
+        let mut sb = DmuSuperblock::new(VDEV);
+        let start = sb.free_space();
+        let a = sb.alloc_block(4096).unwrap();
+        assert_eq!(sb.free_space(), start - 4096);
+        sb.free_block(a, 4096);
+        assert_eq!(sb.free_space(), start);
+    }
+}

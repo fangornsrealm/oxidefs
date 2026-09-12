@@ -17,6 +17,98 @@
 
 ---
 
+## 0. Status (current)
+
+> **State: MVP implemented and unit-green.** The ARC (Layer 3) is built at
+> `oxidefs-zfs::arc` (`crates/oxidefs-zfs/src/arc/mod.rs` + `crates/oxidefs-zfs/src/arc/cksum.rs`)
+> and its 25 unit tests pass. It is **not yet wired into a pool** — no other
+> module references `ArcCache`, so behavioral parity (P01–P04 data I/O, D04) is
+> still blocked on the upper layers (§0.4).
+
+### 0.1 Implemented (matches §2 MVP scope)
+
+- `ArcCache` — the C `arc_t`: a `zbookmark → BufHdr` hash, an LRU order, and
+  size accounting against a target (`size` / `target`) with hit/miss/eviction
+  stats. Surface: `new` / `set_target` / `stats` / `size` / `target` /
+  `has_data` / `is_shared` / `buffers`.
+- `BufHdr` / `Buf` — one buffer per block and a RAII holder reference
+  (`buf_hold` / `buf_rele` / `buf_free`), `buf_freeze` / `buf_thaw`,
+  `is_shared`.
+- Read path — `ArcCache::read`: a hit returns cached bytes; a miss drives a
+  `Zio` read through `Zio::execute` (device transfer + decompress + checksum
+  verify) and inserts only on success. **A buffer that fails verification is
+  dropped, never cached** (the §4.2 mirror hook). Hole blocks read as zeros
+  without I/O.
+- Write path — `ArcCache::write` (write-through, §4.3): hold + freeze, drive
+  the `Zio` write (checksum compute over the uncompressed data, compress,
+  durable transfer), then the buffer becomes canonical and the resolved `BlkPtr`
+  is returned. A failed write leaves the previous cached data intact.
+- Eviction — clean-only (`evict` / `evict_by_data`): held, frozen, and dirty
+  buffers are never evicted.
+- Checksum dispatch — `arc_cksum_compute` / `arc_cksum_verify` /
+  `arc_cksum_is_equal` / `arc_cksum_resolve` / `arc_cksum_needed`
+  (`arc/cksum.rs`), a thin dispatch over `oxidefs-zfs::chksum`; the
+  compress/decompress transform runs in the ZIO pipeline
+  (`oxidefs-zfs::compress`). One implementation of each algorithm.
+- Unresolvable checksums (label / gang / zilog specials, salted) are rejected
+  with `ZioError::Io` — recognized, never silently skipped.
+
+### 0.2 Tests (green)
+
+`cargo test -p oxidefs-zfs --lib arc` → **25 passed, 0 failed**. Coverage of the
+§6 gate: read hit / miss, corrupt-block-not-cached, write-through byte-identity,
+compress round-trip, eviction / churn, held-never-evicted, freeze protection,
+`evict_by_data`, `set_target`, `buf_free` reuse, double-release panic,
+`Send + Sync`, and concurrent reads / writes / evictions staying consistent.
+
+### 0.3 Remaining work to finish the layer
+
+The core MVP is complete. Reaching "done" (§6) still requires:
+
+1. **Behavioral-parity wiring (blocked on Layers 4/5/7).** The ARC must become
+   the read/write target of DMU's `dbuf` (Layer 4) and then be exercised by the
+   pool/dataset data path (DSL, Layer 7) so P01–P04 data I/O and D04 mount+I/O
+   actually flow through it. Today nothing calls `ArcCache`, so the §6 parity
+   gate cannot yet be satisfied.
+2. **Corrupt-leg integration test (blocked on SPA mirror + a DMU consumer).**
+   The "corrupt mirror leg returns the good leg" scenario (SPA §4.3) must be
+   proven end-to-end: the ARC's no-cache-on-bad-cksum invariant is
+   unit-tested, but the SPA leg-selection + verify path needs a DMU consumer to
+   drive it.
+3. **Write-back + `dmu_tx` dirty integration (Layer 4).** The MVP is
+   write-through; the dirty-buffer / commit-ordering refinement lands with
+   `oxidefs-zfs::dmu::tx`.
+4. **Salted-checksum wiring (optional for MVP; depends on salt plumbing).**
+   The algorithms (skein / edonr / blake3) already exist in Layer 1
+   (`oxidefs-zfs::chksum` salted ports), but the ARC currently **rejects** them
+   (`arc_cksum_needed` excludes them; `arc_cksum_resolve` returns `None`), and
+   the ZIO transform pipeline (`Zio::compute_checksum`) does not dispatch them
+   either. Wiring them in requires the 32-byte pool salt to reach the block
+   pointer / ZIO transform (dataset crypto plumbing, DSL Layer 7); until then
+   the ARC rejects salted checksums rather than silently skipping verification.
+   Not required for any P/D gate (they are not the pool default).
+5. **Optional perf (no parity impact).** The 2Q upgrade (§4.5, MRU/MFU/LRU +
+   ghost lists) and the `zfs_arc_*` tunables are deferred; neither is required
+   for any gate.
+
+### 0.4 Dependencies that must be met
+
+| Dependency | Status | Blocks |
+|---|---|---|
+| ZIO (L1) — `Zio` / `execute` / transform pipeline / `chksum` / `compress` | **done** | none — the ARC builds on it |
+| SPA vdev I/O engine (L2) — mirror read/write, labels, `metaslab`, `txg` | **done** | none — the ARC can read/write a vdev |
+| DMU (L4) — `dbuf` / `dnode` / `dmu_tx` consuming the ARC | **not built** | behavioral parity (P01–P04, D04); the corrupt-leg integration test |
+| ZAP (L5) — the dictionary used by DMU / `sa` / DSL | **not built** | the pool/dataset data path |
+| DSL (L7) — dataset create over DMU + ZAP | **not built** | P01 create, D01–D04 |
+| Parity harness (P/D/S/X/I test IDs) | **not built** (`tests/parity` empty) | the §6 behavioral gate |
+
+> **Bottom line:** the ARC *implementation* is complete and unit-green. The
+> remaining "finish" work is **integration + parity proof**, and its critical
+> path is **Layer 4 (DMU) → Layer 5 (ZAP) → Layer 7 (DSL)**, plus the parity
+> harness that drives P01–P04 / D04 through the real data path.
+
+---
+
 ## 1. Role & stack position
 
 The ARC is the read/write-through cache between the data layers (DMU/DBUF) and the
@@ -48,6 +140,7 @@ in-memory layers and a good "simple, correct first, optimize later" target.
 | Read path: `arc_read`/`arc_buf_hold`/`arc_read_done` (miss → ZIO → verify → insert) | Full 2Q (MRU/MFU/LRU + ghost lists) — *optional* perf; a correct LRU suffices for MVP |
 | Write path: `arc_write`/`arc_write_done` (get/alloc, copy, write-through) | `abd` multi-segment buffers (start contig-only — ZIO §4.2) |
 | Checksum verify on read (`arc_cksum_verify`) — **the mirror hook** | Encryption (`arc_hdr_decrypt`/`fill_hdr_crypt`) — out of MVP scope |
+| — | Salted checksums (skein / edonr / blake3): the algorithms are already implemented in Layer 1 (`oxidefs-zfs::chksum` salted ports), but the ARC **currently rejects them** (`arc_cksum_needed` excludes them; `arc_cksum_resolve` returns `None`). Wiring them in is *optional* for MVP (they are not the pool default) and depends on the salt source reaching the block pointer / ZIO transform (dataset crypto plumbing, DSL Layer 7); until then the ARC rejects salted checksums rather than silently skipping verification |
 | Compression transform on read/write (decompress/verify, compress on write) | `arc_buf_try_copy_decompressed_data` optimization path |
 | Size accounting + a target/limit + **clean-only** eviction (`arc_evict`) | `zfs_arc_*` tunable knobs (MVP: a fixed target param) |
 | Reference counting + `arc_buf_freeze/thaw` (protect a held buffer from eviction) | `zfetch`-driven prefetch from the ARC (prefetch is a DMU feature, Layer 4) |
@@ -73,6 +166,8 @@ module/zfs/arc.c             → oxidefs-zfs::arc
   arc_write / arc_write_done / arc_write_ready / arc_buf_fill
   arc_untransform / arc_buf_untransform_in_place
   arc_cksum_verify / arc_cksum_compute / arc_cksum_is_equal / arc_cksum_free
+  arc_cksum_resolve / arc_cksum_needed → arc::cksum (resolve the option →
+    algorithm; the needed-check gates the ZIO checksum transform)
   arc_hdr_set_compress / arc_get_compress / arc_hdr_has_uncompressed_buf
   arc_evict / arc_evict_by_data / arc_evict_state / arc_adjust_tunables
   arc_size / arc_evictable_space_* (size accounting)

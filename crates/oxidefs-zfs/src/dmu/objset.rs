@@ -1,0 +1,616 @@
+//! # objset — the DMU address space (C `objset_t`)
+//!
+//! The bounded range of dnodes in one dataset (port of
+//! `module/zfs/dmu_objset.c`): the entry points `dmu_objset_create` /
+//! `dmu_objset_open` / `dmu_objset_close`, the used-space accounting
+//! (`dmu_objset_space`), the object registry (`dmu_objset_next_object`), and
+//! the wire statistics struct (`dmu_objset_stats` / `dmu_objset_stats_t`).
+//!
+//! ## The model (PLAN §4.5)
+//!
+//! An [`Objset`] is one dataset's address space bound to a pool
+//! ([`DmuSuperblock`]), with a durable and an in-memory half:
+//!
+//! - **durable** — the [`ObjsetRecord`] in the superblock's registry
+//!   (`blocksize`, `quota`, `used`, the `objid → dnode offset` object registry)
+//!   + each dnode's 512-byte record on the vdev;
+//! - **in-memory** — the `objid → Dnode` map (C `os_dnodes`) with its B-tree
+//!   block maps, rebuilt from disk on [`Self::open`].
+//!
+//! [`Self::create`] starts a fresh pool and registers the objset (an already
+//! open handle); [`Self::open`] rebuilds the dnodes from the durable state
+//! (the close→reopen round-trip); [`Self::close`] drops the in-memory dnodes
+//! and hands back the pool.
+//!
+//! ## Space accounting (C `dmu_objset_space`)
+//!
+//! - **used** — the sum of every dnode's [`Dnode::space`] (data + interior
+//!   blocks + bonus; the dnode records themselves are pool metadata, not data);
+//! - **avail** — the pool's free space, or `min(free, quota − used)` when a
+//!   quota is set.
+//!
+//! ## no_std
+//!
+//! `no_std`-clean: `alloc` for the dnode map, `core::sync::atomic` for the
+//! hold refcount — no `RefCell`, no `std`.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use oxidefs_core::{Error, OxideResult, Txg};
+
+use crate::arc::ArcCache;
+use crate::dmu::dnode::{ot, zio_err, Dnode, SPA_MAXBLOCKSIZE};
+use crate::dmu::phys::{DnodePhys, DNODE_MIN_SIZE};
+use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DNODE_BYTES, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
+use crate::io::api::{zio_read_phys, zio_write_phys};
+use crate::io::blkptr::BlkPtr;
+use crate::io::error::ZioError;
+use crate::io::types::ZioPriority;
+use crate::io::zio::ZioExecutor;
+
+/// The first object id the MVP hands out (C `DMU_FIRST_FREE_OBJECT`, relaxed
+/// to 1 — the MVP does not reserve the low ids).
+const DMU_FIRST_OBJECT: u64 = 1;
+
+/// The DMU address space of one dataset (C `objset_t`).
+pub struct Objset {
+    /// The objset id (C `os_id`).
+    id: u64,
+    /// The pool superblock (single source of truth for the record + space).
+    sb: DmuSuperblock,
+    /// The in-memory dnodes: `objid → Dnode` (C `os_dnodes`).
+    dnodes: BTreeMap<u64, Dnode>,
+    /// Open holds (C `os_hold`).
+    holds: AtomicUsize,
+}
+
+/// The objset's statistics (C `dmu_objset_stats_t`, `include/sys/dmu.h`) — the
+/// wire struct `ofs list` / `zfs list` reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmuObjsetStats {
+    /// The number of clones (C `dds_num_clones`).
+    pub num_clones: u64,
+    /// The txg the objset was created at (C `dds_creation_txg`).
+    pub creation_txg: Txg,
+    /// The objset's GUID (C `dds_guid`).
+    pub guid: u64,
+    /// The objset's type (`DMU_OT_*`; C `dds_type`).
+    pub obj_type: u64,
+    /// Whether the objset is a snapshot (C `dds_is_snapshot`).
+    pub is_snapshot: bool,
+    /// Whether the objset is inconsistent (C `dds_inconsistent`).
+    pub inconsistent: bool,
+    /// Whether the objset is redacted (C `dds_redacted`).
+    pub redacted: bool,
+    /// The origin dataset's name (C `dds_origin`, 256 bytes).
+    pub origin: [u8; 256],
+    /// The objset flags (C `dds_flags`).
+    pub flags: u64,
+}
+
+impl Objset {
+    // -- lifecycle (C `dmu_objset_create` / `_open` / `_close`) ---------
+
+    /// Create a fresh pool and register the objset (C `dmu_objset_create` +
+    /// `dmu_objset_open`): a new [`DmuSuperblock`] of `vdev_size`, the objset
+    /// at id 1 with default block size `blocksize`, no objects yet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `blocksize` is outside
+    /// `[MIN_BLKSIZE, SPA_MAXBLOCKSIZE]`.
+    pub fn create(vdev_size: u64, blocksize: u64) -> OxideResult<Self> {
+        if blocksize < MIN_BLKSIZE || blocksize > SPA_MAXBLOCKSIZE {
+            return Err(Error::InvalidArgument);
+        }
+        let mut sb = DmuSuperblock::new(vdev_size);
+        let id = sb.alloc_objset();
+        sb.objsets.insert(id, ObjsetRecord::new(blocksize));
+        Ok(Self {
+            id,
+            sb,
+            dnodes: BTreeMap::new(),
+            holds: AtomicUsize::new(0),
+        })
+    }
+
+    /// Open an existing objset in the pool (C `dmu_objset_open`): rebuild the
+    /// in-memory dnodes from the durable state (each dnode's 512-byte record +
+    /// its block map, read from the vdev).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no objset with `id` in the pool;
+    /// - the mapped ZIO / load error on a read failure.
+    pub fn open(
+        sb: DmuSuperblock,
+        arc: &ArcCache,
+        id: u64,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<Self> {
+        if sb.objsets.get(&id).is_none() {
+            return Err(Error::NotFound);
+        }
+        let mut os = Self {
+            id,
+            sb,
+            dnodes: BTreeMap::new(),
+            holds: AtomicUsize::new(0),
+        };
+        let objects = os.record().objects.clone();
+        for (objid, offset) in objects {
+            os.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        Ok(os)
+    }
+
+    /// Close the objset (C `dmu_objset_close`): drop the in-memory dnodes and
+    /// return the pool superblock (for a later reopen or hand-off). The durable
+    /// state (record + dnode records + data) is unchanged.
+    pub fn close(self) -> DmuSuperblock {
+        self.sb
+    }
+
+    // -- data (C `dmu_write` / `dmu_read`) -------------------------------
+
+    /// Write block `blkid` of object `objid` (C `dmu_write`), committing it
+    /// durably in the crash-consistent order (data → interior → dnode record →
+    /// superblock). The dnode is allocated on first use (C `THT_NEWOBJECT`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the pool is full;
+    /// - the mapped ZIO error on a write failure.
+    pub fn write(
+        &mut self,
+        objid: u64,
+        blkid: u64,
+        data: Vec<u8>,
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        // Load (or allocate) the dnode into an owned local so the commit can
+        // run against `&mut self.sb` without a self-referential borrow.
+        let mut dn = if let Some(dn) = self.dnodes.remove(&objid) {
+            dn
+        } else {
+            self.allocate_dnode(objid, txg)?
+        };
+
+        // Reserve the block slot (C `dnode_alloc_block`), then make it durable.
+        dn.alloc_block(0, blkid)?;
+        dn.sync_block(0, blkid, &data, &mut self.sb, arc, txg, executor)?;
+
+        // The dirty set (the C `dn_dirty_records`): the data block, and its
+        // interior block for a two-level tree (a one-level tree has none).
+        let mut dirty = BTreeSet::new();
+        dirty.insert((0, blkid));
+        if dn.bptree.top_level() >= 1 {
+            dirty.insert((1, Dnode::top_of(blkid)));
+        }
+        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)?;
+
+        // Capture the dnode record, re-store the dnode, and refresh `used`
+        // before the superblock so the durable record reflects the write.
+        let dnode_bytes = dn.phys.to_bytes();
+        let offset = dn.dnode_offset;
+        self.dnodes.insert(objid, dn);
+        self.refresh_used();
+
+        // The dnode record, then the superblock (crash-consistent order).
+        write_raw(offset, &dnode_bytes, txg, executor)?;
+        write_raw(SUPERBLOCK_OFFSET, &self.sb.serialize(), txg, executor)?;
+        Ok(())
+    }
+
+    /// Read block `blkid` of object `objid` (C `dmu_read`): an unallocated
+    /// (hole) block reads as zeros of the objset's block size; otherwise the
+    /// block is read through the ARC (device on a miss, checksum verified).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object was never written;
+    /// - the mapped ZIO error on a read failure.
+    pub fn read(
+        &mut self,
+        objid: u64,
+        blkid: u64,
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<Vec<u8>> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self.dnodes.get(&objid).expect("dnode just loaded");
+        let bp = dn.bptree.get(0, blkid).copied().unwrap_or(BlkPtr::ZERO);
+        if bp.is_hole() {
+            return Ok(vec![0u8; dn.phys.dblksz() as usize]);
+        }
+        arc.read(dn.bookmark(0, blkid), &bp, txg, executor)
+            .map_err(zio_err)
+    }
+
+    // -- accounting (C `dmu_objset_space` / `_used`) ---------------------
+
+    /// The objset's used and available space (C `dmu_objset_space`).
+    #[must_use]
+    pub fn space(&self) -> (u64, u64) {
+        let rec = self.record();
+        let used = rec.used;
+        let avail = if rec.quota != 0 {
+            self.sb.free_space().min(rec.quota.saturating_sub(used))
+        } else {
+            self.sb.free_space()
+        };
+        (used, avail)
+    }
+
+    /// The pool's free space (bytes).
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.sb.free_space()
+    }
+
+    // -- object registry (C `dmu_objset_next_object`) --------------------
+
+    /// The next free object id (C `dmu_objset_next_object`): past the highest
+    /// allocated object (object ids are never reused).
+    #[must_use]
+    pub fn next_object(&self) -> u64 {
+        self.dnodes.keys().max().map_or(DMU_FIRST_OBJECT, |m| m + 1)
+    }
+
+    // -- statistics (C `dmu_objset_stats`) -------------------------------
+
+    /// The objset's statistics (C `dmu_objset_stats`), mostly defaults for the
+    /// MVP (no clones, snapshots, or redaction).
+    #[must_use]
+    pub fn stats(&self) -> DmuObjsetStats {
+        DmuObjsetStats {
+            num_clones: 0,
+            creation_txg: Txg::MINIMUM,
+            guid: 0,
+            obj_type: ot::OBJSET as u64,
+            is_snapshot: false,
+            inconsistent: false,
+            redacted: false,
+            origin: [0u8; 256],
+            flags: 0,
+        }
+    }
+
+    // -- holds / refcounts (C `dmu_objset_hold` / `_rele`) ---------------
+
+    /// Take an open hold (C `dmu_objset_hold`).
+    pub fn hold(&self) {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Release an open hold (C `dmu_objset_rele`).
+    ///
+    /// # Panics
+    ///
+    /// On a double release (a programming error).
+    pub fn rele(&self) {
+        let prev = self.holds.fetch_sub(1, Ordering::SeqCst);
+        assert!(prev >= 1, "objset {} double rele", self.id);
+    }
+
+    /// The open hold count.
+    #[must_use]
+    pub fn holds(&self) -> usize {
+        self.holds.load(Ordering::SeqCst)
+    }
+
+    // -- accessors -------------------------------------------------------
+
+    /// The objset id (C `os_id`).
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The objset's default data block size.
+    #[must_use]
+    pub fn blocksize(&self) -> u64 {
+        self.record().blocksize
+    }
+
+    /// The number of in-memory objects (the C `os_dnodes` count, MVP).
+    #[must_use]
+    pub fn object_count(&self) -> usize {
+        self.dnodes.len()
+    }
+
+    // -- internals -------------------------------------------------------
+
+    /// The durable record for this objset (panics if absent — an invariant).
+    fn record(&self) -> &ObjsetRecord {
+        self.sb.objset(self.id).expect("objset record present")
+    }
+
+    /// Mutable access to the durable record (panics if absent).
+    fn record_mut(&mut self) -> &mut ObjsetRecord {
+        self.sb.objset_mut(self.id).expect("objset record present")
+    }
+
+    /// Recompute the durable `used` as the sum of every dnode's space.
+    fn refresh_used(&mut self) {
+        let used = self.dnodes.values().map(|dn| dn.space(true)).sum::<u64>();
+        self.record_mut().used = used;
+    }
+
+    /// Allocate a fresh dnode for `objid` (C `dnode_allocate`): reserve pool
+    /// space for its 512-byte record and register it in the durable record.
+    fn allocate_dnode(&mut self, objid: u64, txg: Txg) -> OxideResult<Dnode> {
+        let offset = self.sb.alloc_block(DNODE_BYTES)?;
+        let blocksize = self.record().blocksize;
+        let mut dn = Dnode::new(self.id, objid, offset);
+        dn.allocate(txg, ot::PLAIN_FILE_CONTENTS, blocksize, ot::NONE, 0)?;
+        self.record_mut().objects.insert(objid, offset);
+        Ok(dn)
+    }
+
+    /// Load one dnode from disk (record + block map) into the map (C
+    /// `dnode_hold`).
+    fn load_dnode(
+        &mut self,
+        objid: u64,
+        offset: u64,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let bytes = read_raw(offset, DNODE_MIN_SIZE, txg, executor)?;
+        let phys = DnodePhys::from_bytes(&bytes);
+        let mut dn = Dnode::from_phys(self.id, objid, offset, phys);
+        dn.load_blocks(arc, txg, executor)?;
+        self.dnodes.insert(objid, dn);
+        Ok(())
+    }
+}
+
+/// Read `size` bytes verbatim from the device at `offset` (a raw physical
+/// read — the C `zio_read_phys`, the inverse of [`write_raw`]): the mechanism
+/// for the dnode record (which is not a checksummed data block).
+///
+/// # Errors
+///
+/// The mapped ZIO error on a read failure.
+fn read_raw(
+    offset: u64,
+    size: usize,
+    txg: Txg,
+    executor: &impl ZioExecutor,
+) -> OxideResult<Vec<u8>> {
+    let z = zio_read_phys(txg, ZioPriority::SyncRead, offset, size as u64);
+    let err: ZioError = z.execute(executor);
+    if !err.is_ok() {
+        return Err(zio_err(err));
+    }
+    Ok(z.data_slice())
+}
+
+/// Write `data` verbatim to the device at `offset` (a raw physical write — the
+/// C `zio_write_phys`): the mechanism for the dnode record and the superblock
+/// (which are not checksummed data blocks).
+///
+/// # Errors
+///
+/// The mapped ZIO error on a write failure.
+fn write_raw(offset: u64, data: &[u8], txg: Txg, executor: &impl ZioExecutor) -> OxideResult<()> {
+    let z = zio_write_phys(txg, ZioPriority::SyncWrite, offset, data.len() as u64);
+    z.set_data(data);
+    let err: ZioError = z.execute(executor);
+    if !err.is_ok() {
+        return Err(zio_err(err));
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+    use crate::io::error::ZioError;
+    use crate::io::zio::{MockExecutor, Zio};
+
+    const TXG: Txg = Txg::from_u64(1);
+    const DBLKSZ: u64 = 4096;
+    const VDEV: u64 = 8 << 20; // 8 MiB mock device
+
+    /// A plain in-memory device executor (the objset test stand-in for the
+    /// pool's `spa` read/write path).
+    struct Plain(MockExecutor);
+
+    impl Plain {
+        fn new(len: usize) -> Self {
+            Self(MockExecutor::new(len))
+        }
+    }
+
+    impl ZioExecutor for Plain {
+        fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+            self.0.read(zio)
+        }
+        fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+            self.0.write(zio)
+        }
+        fn flush(&self) -> Result<(), ZioError> {
+            self.0.flush()
+        }
+    }
+
+    fn arc() -> ArcCache {
+        ArcCache::new(64 << 20)
+    }
+
+    fn dev() -> Plain {
+        Plain::new(VDEV as usize)
+    }
+
+    #[test]
+    fn create_registers_the_objset() {
+        let os = Objset::create(VDEV, DBLKSZ).expect("create");
+        assert_eq!(os.id(), 1);
+        assert_eq!(os.blocksize(), DBLKSZ);
+        assert_eq!(os.object_count(), 0);
+        assert_eq!(os.next_object(), 1);
+    }
+
+    #[test]
+    fn create_rejects_a_bad_blocksize() {
+        assert!(Objset::create(VDEV, 64).is_err(), "below MIN_BLKSIZE");
+        assert!(
+            Objset::create(VDEV, 2 << 20).is_err(),
+            "above SPA_MAXBLOCKSIZE"
+        );
+    }
+
+    #[test]
+    fn write_then_read_roundtrip() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let data = vec![0xAB; DBLKSZ as usize];
+        os.write(100, 0, data.clone(), TXG, &a, &dev)
+            .expect("write");
+        let back = os.read(100, 0, TXG, &a, &dev).expect("read");
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn close_then_reopen_reads_from_a_fresh_arc() {
+        let a1 = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let id = os.id();
+        let data = vec![0xCD; DBLKSZ as usize];
+        os.write(101, 0, data.clone(), TXG, &a1, &dev)
+            .expect("write");
+        let sb = os.close();
+
+        // A fresh ARC: the read must come from the device, not the cache.
+        let a2 = arc();
+        let mut os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let back = os2.read(101, 0, TXG, &a2, &dev).expect("read");
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn hole_reads_as_zeros_of_blocksize() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.write(102, 0, vec![1u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write");
+        let hole = os.read(102, 1, TXG, &a, &dev).expect("read hole");
+        assert_eq!(hole, vec![0u8; DBLKSZ as usize]);
+    }
+
+    #[test]
+    fn space_accounting_is_consistent() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let free_before = os.free_space();
+        os.write(103, 0, vec![2u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write");
+        let (used, avail) = os.space();
+        assert_eq!(used, DBLKSZ, "used = the one data block");
+        assert_eq!(
+            avail,
+            free_before - DBLKSZ - DNODE_BYTES,
+            "pool lost the data block + the dnode record"
+        );
+    }
+
+    #[test]
+    fn multiple_objects_and_blocks() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.write(104, 0, vec![0x11; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w");
+        os.write(104, 1, vec![0x22; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w");
+        os.write(105, 0, vec![0x33; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w");
+        assert_eq!(os.object_count(), 2);
+        let (used, _) = os.space();
+        assert_eq!(used, 3 * DBLKSZ, "three data blocks");
+        assert_eq!(
+            os.read(104, 0, TXG, &a, &dev).expect("r"),
+            vec![0x11; DBLKSZ as usize]
+        );
+        assert_eq!(
+            os.read(104, 1, TXG, &a, &dev).expect("r"),
+            vec![0x22; DBLKSZ as usize]
+        );
+        assert_eq!(
+            os.read(105, 0, TXG, &a, &dev).expect("r"),
+            vec![0x33; DBLKSZ as usize]
+        );
+    }
+
+    #[test]
+    fn next_object_advances_past_allocated() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let first = os.next_object();
+        os.write(first, 0, vec![3u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write");
+        assert_eq!(os.next_object(), first + 1);
+    }
+
+    #[test]
+    fn stats_reports_the_objset() {
+        let os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let s = os.stats();
+        assert_eq!(s.obj_type, ot::OBJSET as u64);
+        assert!(!s.is_snapshot);
+        assert_eq!(s.num_clones, 0);
+        assert_eq!(s.origin, [0u8; 256]);
+    }
+
+    #[test]
+    fn hold_rele_refcount() {
+        let os = Objset::create(VDEV, DBLKSZ).expect("create");
+        assert_eq!(os.holds(), 0);
+        os.hold();
+        os.hold();
+        assert_eq!(os.holds(), 2);
+        os.rele();
+        assert_eq!(os.holds(), 1);
+        os.rele();
+        assert_eq!(os.holds(), 0);
+    }
+
+    #[test]
+    fn open_missing_objset_is_not_found() {
+        let a = arc();
+        let dev = dev();
+        let sb = DmuSuperblock::new(VDEV);
+        assert!(
+            matches!(Objset::open(sb, &a, 99, TXG, &dev), Err(Error::NotFound)),
+            "opening an unregistered objset must fail"
+        );
+    }
+}

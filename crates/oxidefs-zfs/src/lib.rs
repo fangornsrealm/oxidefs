@@ -3,8 +3,10 @@
 //! The ZFS-compatible engine, one layer at a time.
 //!
 //! This crate contains **Layer 1 — ZIO: the I/O object model** (see
-//! `PLAN_LAYER_01_zio.md`), the single path through which all pool I/O flows, and
-//! **Layer 2 — SPA: the pool lifecycle** (see `PLAN_LAYER_02_spa.md`).
+//! `PLAN_LAYER_01_zio.md`), the single path through which all pool I/O flows,
+//! **Layer 2 — SPA: the pool lifecycle** (see `PLAN_LAYER_02_spa.md`),
+//! **Layer 3 — ARC: the buffer cache** (see `PLAN_LAYER_03_arc.md`), and
+//! **Layer 4 — DMU: the data-management unit** (see `PLAN_LAYER_04_dmu.md`).
 //!
 //! The ZIO layer provides:
 //!
@@ -101,6 +103,22 @@
 //!   transfer before the buffer becomes canonical). Purely in-memory — no
 //!   binary-parity obligation.
 //!
+//! The DMU layer provides (Layer 4, see `PLAN_LAYER_04_dmu.md`):
+//!
+//! - **`dmu`** — the data-management unit: the block-addressed object model
+//!   the upper layers (ZAP/ZIL/DSL/ZPL/ZVOL) build on. [`dmu::Objset`] is one
+//!   dataset's address space (create/open/close, `dmu_objset_space` used-space
+//!   + quota accounting, [`dmu::DmuObjsetStats`]), over [`dmu::Dnode`] (the
+//!   on-disk dnode + its in-memory B-tree of block pointers; refcounted
+//!   hold/rele, allocate/reallocate/destroy, and the B-tree sync in
+//!   **child-before-parent** order), [`dmu::DmuBuf`] (the cached block over
+//!   the ARC — hole→zeros, the parent link that orders the sync), and
+//!   [`dmu::Tx`] (the transaction + commit, the durability boundary that
+//!   commits every dirty block in **data → interior → dnode** order). The
+//!   on-disk records are byte-for-byte against the C reference
+//!   ([`dmu::DnodePhys`] `dnode_phys_t`, [`dmu::ZilHeader`] `zil_header_t`,
+//!   [`dmu::ObjsetPhys`] `dmu_objset_phys_t`).
+//!
 //! ## Design invariants
 //!
 //! 1. **Byte-for-byte parity** (rule #4): everything this layer reads from or
@@ -138,10 +156,12 @@ pub use alloc::string::String;
 pub use alloc::vec::Vec;
 
 pub mod arc;
+pub mod bptree;
 pub mod chksum;
 pub mod compress;
 pub mod crypt;
 pub mod ddt;
+pub mod dmu;
 pub mod io;
 pub mod metaslab;
 pub mod spa;
@@ -153,6 +173,7 @@ pub use arc::{
     arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify, ArcCache, ArcStats, Buf, BufHdr,
     BufState,
 };
+pub use bptree::{BpKey, Bptree};
 pub use chksum::{
     fletcher4_compute, fletcher4_verify, sha256_compute, sha256_verify, sha512_compute,
     sha512_verify, ZioChecksum, ZioCksum,
@@ -165,6 +186,12 @@ pub use compress::{
 #[cfg(feature = "zstd")]
 pub use compress::{zstd_compress, zstd_decompress, ZstdError, ZIO_COMPRESS_ZSTD_ON_VALUE};
 pub use ddt::{Ddt, DdtEntry, DdtInsert, DdtKey, DdtStats};
+pub use dmu::dbuf::DmuBuf;
+pub use dmu::dnode::{Dnode, SPA_MAXBLOCKSIZE};
+pub use dmu::objset::{DmuObjsetStats, Objset};
+pub use dmu::phys::{DnodePhys, ObjsetPhys, ZilHeader};
+pub use dmu::space::{DmuSpace, DmuSuperblock, ObjsetRecord};
+pub use dmu::tx::Tx;
 pub use io::{
     zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_read_phys, zio_rewrite, zio_root,
     zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
