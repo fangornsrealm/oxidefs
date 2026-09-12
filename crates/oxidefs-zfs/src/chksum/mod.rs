@@ -182,8 +182,9 @@ impl PartialEq<[u8; ZIO_CKSUM_BYTES]> for ZioCksum {
 /// The `zio_checksum` option (`include/sys/zio.h`).
 ///
 /// The values are ABI (they appear in `blkptr_t`) and are pinned by the ABI
-/// test. The *full* surface is recognized; fletcher4 / sha256 / sha512
-/// implement a transform — the rest are rejected on the I/O path.
+/// test. The *full* surface is recognized; fletcher4 / sha256 / sha512 /
+/// skein / edonr / blake3 implement a transform — the rest are rejected on
+/// the I/O path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ZioChecksum {
@@ -213,11 +214,11 @@ pub enum ZioChecksum {
     /// OpenZFS `ZIO_CHECKSUM_SHA512` is the 256-bit SHA-512/256 digest
     /// (`SHA512_256` in `module/zfs/sha2_zfs.c`), not plain SHA-512.
     Sha512 = 11,
-    /// Skein (known; not implemented — rejected).
+    /// **Skein (implemented — salted port of `module/icp/algs/skein`).**
     Skein = 12,
-    /// EdonR (known; not implemented — rejected).
+    /// **EdonR (implemented — salted port of `module/icp/algs/edonr`).**
     Edonr = 13,
-    /// Blake3 (known; not implemented — rejected).
+    /// **Blake3 (implemented — salted port of `module/icp/algs/blake3`).**
     Blake3 = 14,
     /// Sentinel: the number of real checksum values (not selectable).
     Functions = 15,
@@ -808,73 +809,6 @@ mod tests {
             zc.as_words(),
             [0x01020304, 0x01020304, 0x01020304, 0x01020304]
         );
-    }
-
-    #[test]
-    fn debug_edonr_intermediates() {
-        use super::golden_vectors as g;
-        let h_salt = salted_edonr::edonr_hash(&g::GOLDEN_SALT, 256);
-        let mut sb = [0u8; 128];
-        sb[..64].copy_from_slice(&h_salt);
-        let h_h_salt = salted_edonr::edonr_hash(&sb[..64], 512);
-        sb[64..128].copy_from_slice(&h_h_salt);
-        let dump = |b: &[u8]| b.iter().map(|x| format!(" {}", x)).collect::<String>();
-        println!("H(salt)      :{}", dump(&h_salt));
-        println!("H(H(salt))   :{}", dump(&h_h_salt));
-        for &len in &[0usize, 1, 127, 128] {
-            let d = salted_edonr::edonr_compute(&g::GOLDEN_SALT, &g::GOLDEN_INPUT[..len]);
-            println!("len={}:{}", len, dump(&d));
-        }
-        // --- H(salt) block + pipe instrumentation ---
-        let st = salted_edonr::hsalt_debug(&g::GOLDEN_SALT);
-        println!(
-            "R num_bits={} LastByte={} Pad={}",
-            st.num_bits, st.last_byte, st.pad
-        );
-        println!("R block128 :{}", dump(&st.block));
-        let pw = |p: &[u64; 16]| {
-            p.iter()
-                .map(|x| format!(" 0x{:016x}", x))
-                .collect::<String>()
-        };
-        println!("R pipe_pre :{}", pw(&st.pipe_pre));
-        println!("R pipe_post:{}", pw(&st.pipe_post));
-        println!("R digest32 :{}", dump(&st.digest[..32]));
-    }
-
-    #[test]
-    fn debug_edonr_mac127() {
-        use super::golden_vectors as g;
-        let m = salted_edonr::mac127_debug(&g::GOLDEN_SALT, &g::GOLDEN_INPUT[..127]);
-        let dump = |b: &[u8]| b.iter().map(|x| format!(" {}", x)).collect::<String>();
-        let pw = |p: &[u64; 16]| {
-            p.iter()
-                .map(|x| format!(" 0x{:016x}", x))
-                .collect::<String>()
-        };
-        println!(
-            "R unprocessed={} num_bits={} LastByte={} Pad={}",
-            m.unprocessed, m.num_bits, m.last_byte, m.pad
-        );
-        println!("R dblblk  :{}", dump(&m.dblblk));
-        println!("R pipe_pre :{}", pw(&m.pipe_pre));
-        println!("R pipe_post:{}", pw(&m.pipe_post));
-        println!("R digest32 :{}", dump(&m.digest));
-    }
-
-    #[test]
-    fn debug_edonr_q512_blocks() {
-        use super::golden_vectors as g;
-        let q = salted_edonr::q512_blocks_debug(&g::GOLDEN_INPUT[..127]);
-        let pw = |p: &[u64; 16]| {
-            p.iter()
-                .map(|x| format!(" 0x{:016x}", x))
-                .collect::<String>()
-        };
-        println!("R both     :{}", pw(&q.both));
-        println!("R block1   :{}", pw(&q.block1));
-        println!("R block2   :{}", pw(&q.block2));
-        println!("R block2pre:{}", pw(&q.block2pre));
     }
 
     /// Proves the Rust **edonr** port is byte-for-byte identical to the OpenZFS

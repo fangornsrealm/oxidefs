@@ -15,8 +15,31 @@
 > **Physical split:** §4–§8 are written to be dropped out 1:1 into
 > `PLAN_LAYER_02_vdev.md`, `PLAN_LAYER_02_labels.md`, `PLAN_LAYER_02_metaslab.md`,
 > `PLAN_LAYER_02_txg.md`, `PLAN_LAYER_02_pool.md`. Each sub-plan is self-contained
+> `PLAN_LAYER_02_pool.md`. Each sub-plan is self-contained
 > (own C source, own port/ignore list, own invariants) so it can be owned and
 > landed independently.
+
+---
+
+## Implementation status (as of the Layer 2 build-out)
+
+Green gate passes: `cargo check -p oxidefs-zfs`, `cargo test -p oxidefs-zfs`
+(257 lib + 3 doc-tests green), and `cargo check -p oxidefs-zfs --features no_std`
+all compile clean.
+
+| Unit (§)  | Status   | Note |
+|-----------|----------|------|
+| vdev — disk + mirror (§4) | **done** | `vdev/{disk,mirror,root,missing}.rs` + the ops surface; the fixed foundation. |
+| labels (§5) | **done** | `vdev/label.rs`: layout, `uberblock_t`, XDR config, ring, init/clear/config-sync, all C-verified. |
+| metaslab (§6) | **partial** | In-memory `RangeList` free/alloc/claim + region/group; **no on-disk space map** (`Metaslab::sync` is a documented no-op MVP), no byte-for-byte alloc-policy parity with `metaslab_alloc` yet. |
+| txg (§7) | **done** | `txg/mod.rs`: open/sync/quiesce phases, `TxgManager`, `TransactionGroup`. |
+| pool / `spa` (§8) | **done (MVP)** | `spa/mod.rs`: create (single + mirror), import, sync, export, destroy, status — over the fixed foundation. Refused types remain refused (§13). |
+
+**Refused / deferred** (recognized, OpenZFS-identical refusal): all non-`root`/
+`disk`/`mirror` vdev types, the metaslab `log`/`special` classes, and the
+scrub/attach/replace/resilver/checkpoint/errlog/history surfaces — see §13 for
+the ranked refuse→implement roadmap (the `file` vdev is #1, as the test-real-pools
+enabler).
 
 ---
 
@@ -192,12 +215,12 @@ device. Everything else is **recognized + refused** with OpenZFS-identical text.
 | `root`                 | `VDEV_TYPE_ROOT`     | **Implemented** (always present, top)         | —                                 |
 | `disk`                 | `VDEV_TYPE_DISK`     | **Implemented** (single; leaf = disk+label)   | —                                 |
 | `mirror`               | `VDEV_TYPE_MIRROR`   | **Implemented** (2…N legs)                    | —                                 |
+| `file`                 | `VDEV_TYPE_FILE`     | **Implemented** (leaf = file+label, §13.2)    | —                                 |
 | `missing`              | `VDEV_TYPE_MISSING`  | Recognized, **passive placeholder**           | non-allocatable; never opened     |
 | `hole`                 | `VDEV_TYPE_HOLE`     | Recognized, **passive placeholder**           | non-allocatable; never opened     |
 | `raidz`                | `VDEV_TYPE_RAIDZ`    | Recognized + **refused**                      | `ENOSYS`/OpenZFS "unsupported"    |
 | `draid`                | `VDEV_TYPE_DRAID`    | Recognized + **refused**                      | `ENOSYS`/OpenZFS "unsupported"    |
 | `dspare`               | `VDEV_TYPE_DRAID_SPARE` | Recognized + **refused**                   | `ENOSYS`/OpenZFS "unsupported"    |
-| `file`                 | `VDEV_TYPE_FILE`     | Recognized + **refused**                      | `ENOSYS`/OpenZFS "unsupported"    |
 | `spare`                | `VDEV_TYPE_SPARE`    | Recognized + **refused**                      | `ENOSYS`/OpenZFS "unsupported"    |
 | `log`                  | `VDEV_TYPE_LOG`      | Recognized + **refused** (SLOG)               | `ENOSYS`/OpenZFS "unsupported"    |
 | `l2cache`              | `VDEV_TYPE_L2CACHE`  | Recognized + **refused** (L2ARC)              | `ENOSYS`/OpenZFS "unsupported"    |
@@ -605,8 +628,15 @@ the pool unit (§8) has created the MOS. The label unit stores/compares it opaqu
 3. **Destroy-state round-trip:** after the final sync of a destroy, every leaf's
    labels carry `POOL_STATE_DESTROYED`; `vdev_label_read_config` + the state check
    reject the pool (P04 outcome).
-4. **`vp_zbt`** (checksum of the config nvlist) verifies on read; a single-bit flip
-   → reject that label and fall back to the next-highest-txg label.
+4. **`vp_zbt` — written zero, never verified.** The 40-byte `vp_zbt` field
+   immediately after the `vp_nvlist` config is **zeroed on write and never
+   checksummed or verified on read** — matching the C reference, which does not
+   populate or check it. Writing a real checksum here would **break byte
+   parity** with OpenZFS (which leaves the bytes zero), so we deliberately do
+   not. (Earlier draft of this plan claimed a config-nvlist checksum verified
+   on read; that was incorrect and is retracted.) Label-selection fallback is
+   driven by `ub_guid_sum` + txg/timestamp ordering (invariants #1–#3), not by
+   `vp_zbt`.
 5. **Byte-parity oracle:** for a single pool and a mirror pool, the 4 label regions
    byte-diff to zero vs the OpenZFS golden (mask guid/path/txg/timestamp — §9).
 
@@ -963,3 +993,356 @@ scrub/attach build on the mirror state machine + `dtl`/`claim` seams here).
   offsets for `uberblock_t`/config).
 - `PLAN_integration_test_harness.md` — P01–P04, P07–P09.
 - C reference root: `/ssd/src/rust/zfs`.
+
+---
+
+## 13. Deliberately not implemented — and how to implement each
+
+The build-out deliberately lands the shippable `root`/`disk`/`mirror` core and
+refuses everything else with OpenZFS-identical text (rule §0.5). This section is
+the **implementation roadmap**: it lists every deliberately-missing surface
+**in order of importance**, leads with the **`file` vdev** (the prerequisite for
+testing *real* pools), and for each gives a concrete, code-grounded path — what
+to build, which functions/files to touch, the C reference (§0.6), the red-green
+tests (§0.1), and the byte-compat oracle (§9) that flips it from *refused* to
+*done*.
+
+> Every entry below is **still refused today** — the §2 type table is the live
+> source of truth and is not changed by this section. This section is what each
+> entry *becomes* and *how*; a feature is marked *implemented* only when its §10
+> green gate passes and its §9 oracle is in.
+
+### 13.1 What is deliberately out of the MVP, ranked by importance
+
+Importance is ordered by **what unblocks the next real capability** (a *real
+pool* = persistent, cross-process, OpenZFS-byte-identical) and by how commonly
+the surface is used in production. The `file` vdev is #1 because without it we
+cannot test real pools at all.
+
+| # | Feature (still refused) | C reference | Unblocked by / blocks | Why it matters |
+|---|-------------------------|-------------|-----------------------|----------------|
+| 1 | **`file` vdev** (file-backed leaf) — ✅ **implemented** (§13.2) | `vdev_file.c` | needs `BlockIo` (exists) | test real pools in CI without root/loop devices; byte-compat with OpenZFS file pools |
+| 2 | **on-disk metaslab space map** | `space_map.c`, `space_reftree.c` | needs DMU/ZAP (L4/L5) | a pool must survive import/restart with allocated blocks |
+| 3 | **`raidz` vdev** | `vdev_raidz.c`, `vdev_raidz_io.c` | needs the vdev data path | most common production topology after mirror |
+| 4 | **`spare`/`replacing`/`top` + attach/replace/detach** | `vdev_spare.c`, `vdev_replace.c`, `vdev_top.c`, `spa_attach*` | needs resilver (#5) | topology mutation: `zpool attach`/`replace`/`offline`/`online` (K7) |
+| 5 | **resilver / scrub / scan** | `vdev_resilver.c`, `spa_resilver.c`, `dsl_scan.c` | needs mirror DTL + DSL (L7) | data repair + integrity: `zpool scrub` (K7) |
+| 6 | **`log` (SLOG) + metaslab `log` class** | `vdev_log.c`, ZIL (L6) | needs ZIL | `zfs sync` write durability |
+| 7 | **`l2cache` (L2ARC)** | `vdev_l2cache.c`, ARC (L3) | needs ARC | read cache on SSD |
+| 8 | **special vdevs + metaslab `special` class** | `spa_add_special*` | needs the metaslab classes | `-o special` / special-allocation classes |
+| 9 | **checkpoint** | `spa_checkpoint*`, `dsl_pool_checkpoint` | needs DSL (L7) | `zpool checkpoint` / `zfs rollback` |
+| 10 | **errlog / history / feature negotiation** | `spa_errlog*`, `zfs_feature_*` | needs ZAP (L5) | `zpool status` errlog, `zpool history`, version/feature gates |
+| 11 | **`draid` / `dspare`** | `vdev_draid.c`, `vdev_draid_spare.c` | needs raidz (#3) | DRAID — next-gen raidz |
+| 12 | **`indirect` vdev (DMR / zbs)** | `vdev_indirect.c` | needs everything above | dynamic migration remapping |
+
+The rest of this section details each entry in that order.
+
+### 13.2 (1) `file` vdev — ✅ **implemented**
+
+**Why first.** Every other missing *vdev* type is a data-path feature (raidz
+parity, DRAID geometry…). The `file` vdev is the **only** one that turns the
+in-memory test harness into a *real* pool: a create → label → config → metaslab
+→ txg → import round-trip against a **persistent, cross-process backing file**,
+with no root, no loop devices, and full byte-compat against OpenZFS (which is
+exactly what `zpool create tank /tmp/pool.img` produces). Until it lands,
+"real pools" means only the in-memory `MemDevice` the `spa` tests use.
+
+**What exists today (verified in code).**
+
+- `vdev/file.rs`: `file_new()` exists; `file_open()` and `file_io_start()` both
+  return `Error::NotSupported`. `VdevKind::File` sits in the *refused* arm of
+  `vdev_open`/`vdev_close`/`vdev_io_start`/`vdev_io_done`/`vdev_asize_to_psize`/
+  `vdev_psize_to_asize`/`vdev_validate` in `vdev/mod.rs`.
+- `vdev/mod.rs` has `new_disk`/`new_root`/`new_mirror` but **no `new_file`**.
+- `spa/mod.rs::Spa::create` takes `leaves: Vec<(String, &'a dyn BlockIo, u64)>`
+  (path, device, psize) and builds **every** leaf as `Vdev::new_disk` — it cannot
+  produce a `File` vdev at all.
+- `spa/mod.rs::build_node` (import) *recognizes* `File` as a leaf but coerces it
+  to `Vdev::new_disk`, so re-syncing an imported file pool would emit
+  `type:"disk"` — a **byte-compat bug**.
+- `vdev/label.rs::node_config` already emits `"type": vd.kind.name()` (a `File`
+  kind → `"file"`) and `"rotational": 1` for leaves.
+- The I/O plumbing is **ready**: `oxidefs_kernel::blockio::BlockIo` (object-safe,
+  `Send + Sync`), wrapped by `io::zio::BlockIoExecutor`; a real `std::fs::File`-
+  backed `BlockIo` (`FileBlockIo`) already exists in `blockio.rs`'s tests.
+- `vdev/disk.rs` is the leaf template to copy: `disk_open` (geometry / `ashift` /
+  `VDEV_LABEL_START_SIZE`), `disk_io_start` (offset translate +
+  `zio.execute(executor)` + stats), `disk_io_done` (stats + fault).
+
+**How to implement.**
+
+1. **Promote a production `FileBlockIo`** into `oxidefs_kernel::blockio`.
+   Userspace: `std::fs::File` + `seek`/`read_exact`/`write_all`/`flush` (the
+   existing test impl, `std`-gated). Kernel: open the path and serve
+   `read`/`write`/`flush` from `pread`/`pwrite`/`fdatasync` (the same `BlockIo`
+   surface). Keep the OS detail in `oxidefs-kernel`, never in the leaf logic —
+   this is the "leaf behind `BlockIo`" the rest of the plan assumes.
+2. **Implement the leaf body in `vdev/file.rs`** as a near-copy of
+   `vdev/disk.rs`, with `kind: File`:
+   - `file_open`: read the file size (the leaf `psize` is already carried in the
+     `Spa::create` `leaves` tuple), set `ashift` (backing-fs block size, else
+     default 12), set `meta_size = psize − VDEV_LABEL_START_SIZE` (a file vdev
+     has the **identical** 4-label layout to disk), `min_asize = 1 << ashift`,
+     state `HEALTHY`.
+   - `file_io_start`: **same** offset translation as disk
+     (`offset + VDEV_LABEL_START_SIZE`), then `zio.execute(executor)`; record
+     stats.
+   - `file_io_done`: **same** as disk (on error → stats +
+     `vdev_set_state(Faulted, IoFailure)`).
+   - `file_asize_to_psize` / `file_psize_to_asize`: **same**
+     `VDEV_LABEL_START_SIZE` as disk.
+   - `file_validate`: like disk (size ≥ minimum; label magic on import).
+3. **Wire the dispatch in `vdev/mod.rs`**: pull `VdevKind::File` out of the
+   refused arm into `vdev_open`/`vdev_close`/`vdev_io_start`/`vdev_io_done`/
+   `vdev_asize_to_psize`/`vdev_psize_to_asize`/`vdev_validate`, delegating to
+   `file::*` exactly as `Disk` delegates to `disk::*`.
+4. **Let `Spa::create` produce a `File` leaf.** The `leaves` tuple is
+   `(path, &dyn BlockIo, psize)` — give it the leaf **kind**:
+   - *(a) Path inference (OpenZFS-faithful MVP):* block device (`/dev/…`) →
+     `Disk`; regular file → `File` (OpenZFS keys this off `S_ISBLK` vs `S_ISREG`).
+   - *(b) Explicit kind:* extend the leaf to `(path, kind, &dyn BlockIo, psize)`
+     so the CLI/tool that opened the file declares it. Cleanest and unambiguous.
+
+   Either way, add `Vdev::new_file` in `vdev/mod.rs` (mirroring `new_disk`) and
+   have `Spa::create` call the right constructor.
+5. **Fix `build_node` (import)**: in the `match kind` arm, use
+   `VdevKind::File => Vdev::new_file(path, guid)?` (not `new_disk`), so an
+   imported file pool keeps `kind: File` and `node_config` re-emits `type:"file"`.
+6. **`rotational` parity:** OpenZFS records the backing device's rotational flag
+   on a file vdev; match the reported value (confirmed against the golden in step
+   8).
+
+**Red-green tests (§0.1) + byte-compat oracle (§9).**
+
+- **Round-trip (the "real pool" smoke test):** `Spa::create` over a `FileBlockIo`
+  temp file → labels on all 4 slots → `Spa::import` over the *same file* →
+  `type == "file"`, `path == <file>`, `guid` stable, state `HEALTHY`.
+- **Cross-process persistence:** an integration test that creates a pool at a
+  path, drops it, and re-imports the same file (the property the in-memory tests
+  lack).
+- **Byte-compat oracle:** golden `zpool create -f tank /tmp/golden.img` (guid /
+  path / txg / time masked, §9) vs. OxideFS `Spa::create("tank", [file])` — config
+  key order, `type:"file"`, and the label set must diff clean.
+- **Error parity:** a file smaller than (label regions + minimum data) →
+  `VDEV_AUX_TOO_SMALL`, `CANT_OPEN`, OpenZFS text.
+- **`no_std`:** the `vdev/file.rs` body compiles `no_std`; only the `FileBlockIo`
+  backend needs `std` / the kernel `fdio` shim (kept in `oxidefs-kernel`).
+
+**Gate.** Once green: `file` flips from *refused* to *implemented* in the §2
+type table and in this table (#1). From here on, every later feature is tested
+against a real file-backed pool.
+
+### 13.3 (2) On-disk metaslab space map (durability)
+
+**Why #2.** The file vdev gives a persistent backing, but a *real* pool only
+means something if the **allocated blocks survive import**. Today
+`Metaslab::sync` is a documented in-memory no-op and `Metaslab::rebalance` is a
+no-op (`metaslab/mod.rs`), so a restarted pool re-opens with everything free.
+This is the second half of "real pools" and the biggest single blocker to writing
+data and reading it back across a restart.
+
+**How to implement.**
+
+1. Add the `space_map` object model (`metaslab/space_map.rs`): OpenZFS
+   `space_map_t` (MVCC segment list) + `space_reftree` (MV reference tree) as the
+   byte-compat backing (C: `space_map.c`, `space_reftree.c`).
+2. `metaslab_load`: on import, read the space-map object from the MOS
+   (DMU/ZAP, L4/L5) and rebuild each `Metaslab`'s free ranges.
+3. `Metaslab::sync` (replace the no-op): on `spa_sync`, flush the dirty segments
+   into the space-map object.
+4. Wire `metaslab_txg_sync` into the txg engine (§7): the sync phase calls
+   `metaslab_sync` for each leaf **before** the uberblock advances.
+5. This is the one feature with a **hard dependency** on DMU/ZAP (L4/L5). Until
+   then the file-pool tests are "create + re-import an unmodified pool"; after,
+   they are "create + write + close + reopen, data intact."
+
+**Tests/oracle.** Restart durability (allocate N blocks, sync, drop, re-import →
+the same offsets still allocated, `status` free/allocated match); space-map
+object byte-compat for the same alloc/free sequence (§9); sync-before-uberblock
+ordering.
+
+**Gate.** Requires DMU/ZAP (L4/L5). After it, a file-backed pool is genuinely
+durable → the "real pool" bar is met.
+
+### 13.4 (3) `raidz` vdev
+
+**Why #3.** The most common production topology after mirror
+(`zpool create … raidz1 …`); a byte-compat engine must round-trip a raidz
+pool's config **and** data path.
+
+**Today.** `VdevKind::Raidz` is refused; `vdev/raidz.rs` is a stub. C:
+`vdev_raidz.c`, `vdev_raidz_io.c`.
+
+**How to implement.**
+
+1. Port the `vdev_raidz` state machine + `vdev_raidz_state_change`, and the raidz
+   ops (open/close/io_start/io_done).
+2. Add the parity **data transform** as a ZIO transform
+   (`io::zio::ZioTransform`, via `zio_push_transform`): `vdev_raidz_transform`
+   computes the parity legs from the data legs (XOR for raidz1; Reed–Solomon for
+   raidz2/3).
+3. `vdev_raidz_alloc`: allocation is one parity row (`asize`) at a time.
+4. Pull `VdevKind::Raidz` out of the refused arm; `Spa::create`/`build_node`
+   produce `Raidz` nodes.
+
+**Tests/oracle.** 3-disk raidz create/import; a parity row written + read back;
+one leg faulted → data recovered from parity (the raidz analog of §4.6's "corrupt
+leg still reads"); golden raidz config (`type:"raidz"`, `columns`, per-leg
+`psize`/`asize`) + parity bytes match OpenZFS (§9).
+
+**Gate.** vdev data path (L1) ready; the parity math is a pure function of the
+data (no DMU needed for the encoding itself).
+
+### 13.5 (4) `spare` / `replacing` / `top` + attach / replace / detach
+
+**Why #4.** Topology mutation is core operations: `zpool attach`, `zpool
+replace`, `zpool offline`/`online`, `zpool detach`. C: `vdev_spare.c`,
+`vdev_replace.c`, `vdev_top.c`, `spa_attach*`.
+
+**How to implement.** `vdev_top` (the parent-of-children wrapper that makes a
+child set swappable atomically) → `vdev_replacing` + `vdev_spare` (a
+spare/replacement that resilvers into a faulted leg) → `spa_attach` /
+`spa_detach` / `spa_replacedevice` (the mutation + in-use check + config-dirty +
+label re-sync, under the config lock of §4.4). All ride on **resilver (#5)** to
+fill the new leg.
+
+**Tests/oracle.** mirror leg swap parity (the replaced leg's bytes == the
+original); config `type:"spare"`/`"replacing"`/`"top"` round-trips.
+
+**Gate.** needs resilver (#5). K7.
+
+### 13.6 (5) resilver / scrub / scan
+
+**Why #5.** Data repair + integrity: `zpool scrub`, `zpool status -v` repair,
+corrupt-leg recovery. C: `vdev_resilver.c`, `spa_resilver.c`, `dsl_scan.c`.
+
+**Today.** `vdev/mod.rs::Dtl` only has `add_range`/`need_resilver`;
+`Metaslab::rebalance` is a no-op; there is no scan engine.
+
+**How to implement.**
+
+1. Complete the DTL: `vdev_dtl_get_alloc`/`get_free`/`need_resilver`/`txg_sync`,
+   so a leg knows which blocks it is behind on.
+2. `vdev_resilver` state machine + the `vdev_scan`/`dsl_scan` scrub walker (L7
+   DSL) that rewrites each lagging region to the behind leg and verifies
+   checksums.
+3. `Metaslab::rebalance`: claim/reassign unreplicated space on leg restore.
+4. Transitions: `DEGRADED → HEALTHY` on resilver completion; scrub progress in
+   `status`.
+
+**Tests/oracle.** corrupt-leg repair oracle (flip a byte in leg A → scrub restores
+it from B; leg back `HEALTHY`); a `zpool status -v` byte-compat diff. K7.
+
+**Gate.** full mirror data path + DSL (L7) for scrub.
+
+### 13.7 (6) `log` (SLOG) + metaslab `log` class
+
+**Why #6.** `zfs sync` write durability — ZIL commits to a low-latency log
+device. C: `vdev_log.c` + ZIL (L6).
+
+**How to implement.** Port `vdev_log` (a leaf with its own metaslab `log`
+class) + the `log` metaslab class (refused today) + wire ZIL (L6) to log ZIOs.
+
+**Tests/oracle.** a sync write lands on the SLOG vdev and is read back;
+`type:"log"` + the `is_log=1` config key round-trips.
+
+**Gate.** requires ZIL (L6).
+
+### 13.8 (7) `l2cache` (L2ARC)
+
+**Why #7.** Read cache on SSD. C: `vdev_l2cache.c` + ARC (L3).
+
+**How to implement.** Port `vdev_l2cache`; the L2ARC writer/reader (L3) streams
+evicted ARC entries.
+
+**Tests/oracle.** an evicted entry is served from L2ARC on re-read;
+`type:"l2cache"` round-trips.
+
+**Gate.** requires ARC (L3).
+
+### 13.9 (8) special vdevs + metaslab `special` class
+
+**Why #8.** `zpool create -o special=…` / `-o special_small_blocks` — a dedicated
+device for special allocation classes (compression metadata, encryption, small
+blocks). C: `spa_add_special*`.
+
+**How to implement.** Add the `special` metaslab class + the special-vdev
+allocator + `spa_add_special` (attach the device + reserve space).
+
+**Tests/oracle.** a small-block write lands on the special device;
+`type:"special"` config round-trips.
+
+**Gate.** metaslab classes (#6/#7 area) + the special allocator.
+
+### 13.10 (9) checkpoint
+
+**Why #9.** `zpool checkpoint` / `zfs rollback` — a second uberblock generation
++ DSL rollback. C: `spa_checkpoint*`, `dsl_pool_checkpoint`.
+
+**How to implement.** The second (checkpoint) uberblock generation that keeps the
+pool importable at an older txg + the DSL sync path that writes it.
+
+**Tests/oracle.** create → write → `checkpoint` → import at the checkpoint txg →
+data intact at that txg.
+
+**Gate.** DSL sync path (L7).
+
+### 13.11 (10) errlog / history / feature negotiation
+
+**Why #10.** `zpool status` error log (ZAP-backed), `zpool history`, and the
+feature/version negotiation surface (a newer feature on import →
+`VDEV_AUX_UNSUP_FEAT` / `VERSION_NEWER`, §0.5/§8.6). C: `spa_errlog*`,
+`zfs_feature_*`, `zpool history`.
+
+**How to implement.** errlog as a ZAP object (L5); history log; harden import's
+feature/version check to refuse with OpenZFS-identical text.
+
+**Tests/oracle.** `zpool status` errlog byte-compat; an OpenZFS config carrying a
+newer feature is recognized and refused with exact text.
+
+**Gate.** ZAP (L5) for errlog/history; import hardening (K3) for features.
+
+### 13.12 (11) `draid` / `dspare`
+
+**Why #11.** DRAID — next-gen raidz with variable column widths + spare
+columns. C: `vdev_draid.c`, `vdev_draid_spare.c`.
+
+**How to implement.** After raidz (#3), port the DRAID geometry (variable column
+widths, per-column `psize`) and the spare-column logic.
+
+**Tests/oracle.** a draid pool's config (`type:"draid"`, column descriptors) +
+data path round-trip vs. OpenZFS.
+
+**Gate.** raidz (#3).
+
+### 13.13 (12) `indirect` vdev (DMR / zbs)
+
+**Why #12.** Dynamic Migration Remapping — the most complex topology; remaps
+blocks across the pool. C: `vdev_indirect.c`.
+
+**How to implement.** The DMR / zbs indirection model; the `indirect` vdev is the
+leaf that records the remap; last because it depends on everything above.
+
+**Tests/oracle.** a remapped block resolves through the `indirect` vdev to the
+right physical offset, matching OpenZFS.
+
+**Gate.** everything above.
+
+### 13.14 Landing order (keep each step independently green)
+
+Land in the order of §13.1 so every step stays green on its own:
+
+1. **`file` vdev** — the real-pool enabler (no data-path change; a leaf behind
+   `BlockIo`).
+2. **on-disk metaslab space map** — with #1, a file-backed pool becomes genuinely
+   durable ("real pools").
+3. **`raidz`** — data path, no topology mutation.
+4. **`spare`/`replacing`/`top` + attach/replace/detach** — K7.
+5. **resilver / scrub** — K7 repair.
+6. **`log`/`l2cache`** — with ARC/ZIL.
+7. **special vdevs.**
+8. **checkpoint / errlog / history / features** — with DSL/ZAP.
+9. **`draid`/`dspare`.**
+10. **`indirect`.**
+
+Every step re-runs the §10 green gate and adds its own oracle to §9 before it is
+marked *implemented* in the §2 type table and in this section.

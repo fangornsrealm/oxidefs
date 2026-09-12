@@ -108,63 +108,95 @@ pub trait BlockIo: Send + Sync {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Userspace file backend (`std`-gated; never in the kernel path)
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(not(feature = "no_std"))]
+use std::io::{Read, Seek, SeekFrom, Write};
+
+/// A [`BlockIo`] backed by a real [`std::fs::File`], standing in for a block
+/// device in userspace (the `file` vdev's backing store, e.g. the image file
+/// a pool is created on).
+///
+/// The [`std::fs::File`] sits behind a [`std::sync::Mutex`] so the `&self`
+/// trait methods can seek and transfer without a `&mut self` receiver, and the
+/// impl stays `Send + Sync` for the `dyn BlockIo` surface.
+///
+/// `std`-gated: compiled only in host builds; the `no_std` kernel path uses the
+/// OS block layer instead and never links this.
+#[cfg(not(feature = "no_std"))]
+pub struct FileBlockIo {
+    file: std::sync::Mutex<std::fs::File>,
+    block: usize,
+}
+
+#[cfg(not(feature = "no_std"))]
+impl FileBlockIo {
+    /// Open (creating and truncating) a file as a fresh block device.
+    pub fn create(path: &std::path::Path, block: usize) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+            block,
+        })
+    }
+
+    /// Open an existing file (no truncation) as a block device.
+    pub fn open(path: &std::path::Path, block: usize) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+            block,
+        })
+    }
+
+    /// The current size of the backing file in bytes.
+    pub fn size(&self) -> std::io::Result<u64> {
+        Ok(self.file.lock().unwrap().metadata()?.len())
+    }
+}
+
+#[cfg(not(feature = "no_std"))]
+impl BlockIo for FileBlockIo {
+    fn block_size(&self) -> usize {
+        self.block
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), BlockIoError> {
+        let mut f = self.file.lock().unwrap();
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| BlockIoError::Io)?;
+        f.read_exact(buf).map_err(|_| BlockIoError::Io)
+    }
+    fn write(&self, offset: u64, buf: &[u8]) -> Result<(), BlockIoError> {
+        let mut f = self.file.lock().unwrap();
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| BlockIoError::Io)?;
+        f.write_all(buf).map_err(|_| BlockIoError::Io)
+    }
+    fn flush(&self) -> Result<(), BlockIoError> {
+        self.file
+            .lock()
+            .unwrap()
+            .flush()
+            .map_err(|_| BlockIoError::Io)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Seek, SeekFrom, Write};
-
-    /// A [`BlockIo`] backed by a real `std::fs::File` (a temporary file
-    /// standing in for a block device).  The `File` sits behind a
-    /// [`std::sync::Mutex`] so the `&self` trait methods can seek and
-    /// transfer without a `&mut self` receiver (and the impl stays
-    /// `Send + Sync` for the `dyn BlockIo` test).
-    struct FileBlockIo {
-        file: std::sync::Mutex<std::fs::File>,
-        block: usize,
-    }
-
-    impl FileBlockIo {
-        fn open(path: &std::path::Path, block: usize) -> std::io::Result<Self> {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)?;
-            Ok(Self {
-                file: std::sync::Mutex::new(file),
-                block,
-            })
-        }
-    }
-
-    impl BlockIo for FileBlockIo {
-        fn block_size(&self) -> usize {
-            self.block
-        }
-        fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), BlockIoError> {
-            let mut f = self.file.lock().unwrap();
-            f.seek(SeekFrom::Start(offset))
-                .map_err(|_| BlockIoError::Io)?;
-            f.read_exact(buf).map_err(|_| BlockIoError::Io)
-        }
-        fn write(&self, offset: u64, buf: &[u8]) -> Result<(), BlockIoError> {
-            let mut f = self.file.lock().unwrap();
-            f.seek(SeekFrom::Start(offset))
-                .map_err(|_| BlockIoError::Io)?;
-            f.write_all(buf).map_err(|_| BlockIoError::Io)
-        }
-        fn flush(&self) -> Result<(), BlockIoError> {
-            self.file
-                .lock()
-                .unwrap()
-                .flush()
-                .map_err(|_| BlockIoError::Io)
-        }
-    }
 
     /// A [`BlockIo`] that reports a fixed error, for exercising the
     /// error enum and trait shape.
@@ -201,7 +233,7 @@ mod tests {
         let path: PathBuf =
             std::env::temp_dir().join(format!("oxidefs_blockio_{}.bin", std::process::id()));
         let block = 512usize;
-        let io = FileBlockIo::open(&path, block).expect("open temp block device");
+        let io = FileBlockIo::create(&path, block).expect("create temp block device");
 
         // Establish two non-adjacent blocks with distinct patterns.
         let b1 = pattern(block, 0x11);
@@ -235,7 +267,7 @@ mod tests {
         let path: PathBuf =
             std::env::temp_dir().join(format!("oxidefs_blockio_rw_{}.bin", std::process::id()));
         let block = 4096usize;
-        let io = FileBlockIo::open(&path, block).expect("open temp block device");
+        let io = FileBlockIo::create(&path, block).expect("create temp block device");
 
         // A single descriptor serves both a write and a subsequent read
         // (no seek in between), which is what `pread`/`pwrite` allow.

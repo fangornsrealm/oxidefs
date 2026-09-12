@@ -95,6 +95,8 @@ pub use alloc::string::String;
 pub use alloc::vec::Vec;
 
 pub use backend::KernelServices;
+#[cfg(not(feature = "no_std"))]
+pub use blockio::FileBlockIo;
 pub use blockio::{BlockIo, BlockIoError};
 pub use cdev::{ioc_vecnum, name_check, IocDispatchTable, IocLookupError, IocNameError};
 pub use fdio::{FdIo, FdIoError};

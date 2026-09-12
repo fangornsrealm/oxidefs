@@ -1,0 +1,1015 @@
+//! Vdev labels — the on-disk identity of a pool.
+//!
+//! Each leaf vdev has 4 labels (2 at the start, 2 at the end), each
+//! `VDEV_LABEL_SIZE` (256 KiB). A label holds the pool config nvlist and the
+//! uberblock ring. The byte layout mirrors OpenZFS `vdev_label_t` /
+//! `vdev_phys_t` (`include/sys/vdev_impl.h`) exactly:
+//!
+//! ```text
+//!   [0,   8K): vl_pad1          (skipped)
+//!   [8K, 16K): vl_be            (vdev_boot_envblock_t, zeroed here)
+//!   [16K, 128K): vl_vdev_phys   (vp_nvlist: XDR config | vp_zbt: 40 zero bytes)
+//!   [128K, 256K): vl_uberblock  (uberblock ring, 128 KiB)
+//! ```
+//!
+//! # Parity notes (pinned to the C reference)
+//!
+//! - Labels are encoded with **XDR** (`nvlist_pack(..., NV_ENCODE_XDR, ...)`),
+//!   so we use [`Nvlist::pack_xdr`] / [`Nvlist::unpack_xdr`].
+//! - `vp_zbt` (the trailing 40-byte `zio_eck_t`) is **written zero and never
+//!   verified** — this OpenZFS fork does not populate or check it
+//!   (`vdev_label_sync` does `abd_zero(vp_abd, ...)` then packs only into
+//!   `vp_nvlist`; `vdev_label_read_config` only unpacks `vp_nvlist`).
+//! - The uberblock is **216 bytes / 12 fields** in this fork
+//!   (`ub_mmp_seq` / `ub_mmp_time` / `ub_mmp_host_id` do *not* exist).
+//!
+//! This module is `no_std` and uses [`oxidefs_kernel::blockio::BlockIo`] for
+//! device I/O. Offsets and transfer sizes are all block-aligned (256 KiB
+//! label, 112 KiB `vdev_phys`, 128 KiB ring, 8 KiB bootenv, 4 KiB slots).
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::num::NonZeroU64;
+
+use oxidefs_kernel::blockio::BlockIo;
+use oxidefs_nvpair::Nvlist;
+
+use super::Vdev;
+use crate::io::error::ZioError;
+
+// ─────────────────────────────────────────────────────────────────────
+// Label geometry constants (OpenZFS `vdev_impl.h`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Size of each label: 256 KiB (`sizeof(vdev_label_t)`).
+pub const VDEV_LABEL_SIZE: u64 = 256 * 1024;
+
+/// Number of labels per device (`VDEV_LABELS`).
+pub const VDEV_LABELS: usize = 4;
+
+/// First padding area (`vl_pad1`, `VDEV_PAD_SIZE`).
+pub const VDEV_PAD_SIZE: u64 = 8 * 1024;
+
+/// `vdev_phys_t` size (`vp_nvlist` + `vp_zbt`).
+pub const VDEV_PHYS_SIZE: u64 = 112 * 1024;
+
+/// `zio_eck_t` size (the `vp_zbt` trailer, written zero / never verified).
+pub const VDEV_ZBT_SIZE: u64 = 40;
+
+/// `vp_nvlist` size: `VDEV_PHYS_SIZE - sizeof(zio_eck_t)`.
+pub const VDEV_PHYS_NVLIST_SIZE: u64 = VDEV_PHYS_SIZE - VDEV_ZBT_SIZE;
+
+/// Uberblock ring size (`VDEV_UBERBLOCK_RING`).
+pub const VDEV_UBERBLOCK_RING: u64 = 128 * 1024;
+
+/// Offset of the bootenv (`vl_be`) within a label.
+pub const VDEV_BOOTENV_OFFSET: u64 = VDEV_PAD_SIZE;
+
+/// Offset of `vl_vdev_phys` within a label.
+pub const VDEV_PHYS_OFFSET: u64 = 2 * VDEV_PAD_SIZE;
+
+/// Offset of `vl_uberblock` within a label.
+pub const VDEV_UBERBLOCK_OFFSET: u64 = 2 * VDEV_PAD_SIZE + VDEV_PHYS_SIZE;
+
+/// Embedded boot loader size (`VDEV_BOOT_SIZE`).
+pub const VDEV_BOOT_SIZE: u64 = 7 * 1024 * 1024; // 3.5 MiB
+
+/// Label region at the start of each leaf (`VDEV_LABEL_START_SIZE`).
+pub const VDEV_LABEL_START_SIZE: u64 = 2 * VDEV_LABEL_SIZE + VDEV_BOOT_SIZE; // 4 MiB
+
+/// Label region at the end of each leaf (`VDEV_LABEL_END_SIZE`).
+pub const VDEV_LABEL_END_SIZE: u64 = 2 * VDEV_LABEL_SIZE; // 512 KiB
+
+// ─────────────────────────────────────────────────────────────────────
+// Uberblock constants (OpenZFS `uberblock_impl.h`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// `UBERBLOCK_MAGIC` — "oo-ba-bloc!".
+pub const UBERBLOCK_MAGIC: u64 = 0x00bab10c;
+
+/// `MMP_MAGIC` — "all-see-all".
+pub const MMP_MAGIC: u64 = 0xa11cea11;
+
+/// `UBERBLOCK_SHIFT` (the floor of `VDEV_UBERBLOCK_SHIFT`).
+pub const VDEV_UBERBLOCK_MIN_SHIFT: u32 = 10;
+
+/// `MAX_UBERBLOCK_SHIFT` (the ceiling; largest uberblock slot = 8 KiB).
+pub const VDEV_UBERBLOCK_MAX_SHIFT: u32 = 13;
+
+/// `SPA_VERSION` (`SPA_VERSION_5000`).
+pub const SPA_VERSION: u64 = 5000;
+
+/// `pool_state_t::POOL_STATE_ACTIVE` (`include/sys/fs/zfs.h`).
+pub const POOL_STATE_ACTIVE: u64 = 0;
+
+// MMP bit-field helpers (non-multihost pools leave `ub_mmp_config == 0`).
+const MMP_INTERVAL_VALID: u64 = 0x01;
+const MMP_SEQ_VALID: u64 = 0x02;
+const MMP_SEQ_MASK: u64 = 0x00ff_0000_0000;
+
+// ─────────────────────────────────────────────────────────────────────
+// Uberblock (216 bytes, 12 fields, `#[repr(C)]` — OpenZFS `struct uberblock`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The on-disk pool state (`struct uberblock`), byte-identical to OpenZFS.
+///
+/// Layout: 5 `u64`, a 128-byte `blkptr_t` (`ub_rootbp`), then 6 more `u64`.
+/// Total 216 bytes.
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct Uberblock {
+    /// `UBERBLOCK_MAGIC`.
+    pub ub_magic: u64,
+    /// SPA version (not touched by [`Uberblock::update`], matching C).
+    pub ub_version: u64,
+    /// txg of last sync.
+    pub ub_txg: u64,
+    /// Sum of all vdev guids.
+    pub ub_guid_sum: u64,
+    /// UTC time of last sync (seconds).
+    pub ub_timestamp: u64,
+    /// MOS objset root block pointer (`blkptr_t`, 128 bytes).
+    pub ub_rootbp: [u8; 128],
+    /// Highest SPA_VERSION supported by the writing software.
+    pub ub_software_version: u64,
+    /// `MMP_MAGIC` when MMP-aware, else 0.
+    pub ub_mmp_magic: u64,
+    /// MMP delay (0 when MMP is off).
+    pub ub_mmp_delay: u64,
+    /// MMP config bit-field (0 when MMP is off).
+    pub ub_mmp_config: u64,
+    /// Checkpoint txg (0 when not a checkpoint).
+    pub ub_checkpoint_txg: u64,
+    /// RAIDZ reflow info.
+    pub ub_raidz_reflow_info: u64,
+}
+
+/// Write a native-endian 64-bit word at byte offset `off`.
+fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+}
+
+impl Uberblock {
+    /// `sizeof(struct uberblock)` in bytes.
+    pub const SIZE: usize = 216;
+
+    /// A zeroed uberblock (the C "uninitialised" form).
+    pub const fn new() -> Self {
+        Uberblock {
+            ub_magic: 0,
+            ub_version: 0,
+            ub_txg: 0,
+            ub_guid_sum: 0,
+            ub_timestamp: 0,
+            ub_rootbp: [0; 128],
+            ub_software_version: 0,
+            ub_mmp_magic: 0,
+            ub_mmp_delay: 0,
+            ub_mmp_config: 0,
+            ub_checkpoint_txg: 0,
+            ub_raidz_reflow_info: 0,
+        }
+    }
+
+    /// Serialize to the 216 on-disk bytes in host (native) endianness.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        put_u64(&mut b, 0, self.ub_magic);
+        put_u64(&mut b, 8, self.ub_version);
+        put_u64(&mut b, 16, self.ub_txg);
+        put_u64(&mut b, 24, self.ub_guid_sum);
+        put_u64(&mut b, 32, self.ub_timestamp);
+        b[40..168].copy_from_slice(&self.ub_rootbp);
+        put_u64(&mut b, 168, self.ub_software_version);
+        put_u64(&mut b, 176, self.ub_mmp_magic);
+        put_u64(&mut b, 184, self.ub_mmp_delay);
+        put_u64(&mut b, 192, self.ub_mmp_config);
+        put_u64(&mut b, 200, self.ub_checkpoint_txg);
+        put_u64(&mut b, 208, self.ub_raidz_reflow_info);
+        b
+    }
+
+    /// Deserialize from at least 216 bytes in host (native) endianness.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ZioError> {
+        if bytes.len() < Self::SIZE {
+            return Err(ZioError::Io);
+        }
+        let word =
+            |off: usize| u64::from_ne_bytes(bytes[off..off + 8].try_into().expect("8-byte word"));
+        let mut rootbp = [0u8; 128];
+        rootbp.copy_from_slice(&bytes[40..168]);
+        Ok(Uberblock {
+            ub_magic: word(0),
+            ub_version: word(8),
+            ub_txg: word(16),
+            ub_guid_sum: word(24),
+            ub_timestamp: word(32),
+            ub_rootbp: rootbp,
+            ub_software_version: word(168),
+            ub_mmp_magic: word(176),
+            ub_mmp_delay: word(184),
+            ub_mmp_config: word(192),
+            ub_checkpoint_txg: word(200),
+            ub_raidz_reflow_info: word(208),
+        })
+    }
+
+    /// `byteswap_uint64_array(ub, sizeof(uberblock_t))` — swap every 8-byte
+    /// word in place.
+    pub fn byteswap_u64_array(&mut self) {
+        self.ub_magic = self.ub_magic.swap_bytes();
+        self.ub_version = self.ub_version.swap_bytes();
+        self.ub_txg = self.ub_txg.swap_bytes();
+        self.ub_guid_sum = self.ub_guid_sum.swap_bytes();
+        self.ub_timestamp = self.ub_timestamp.swap_bytes();
+        for off in (0..128).step_by(8) {
+            let w = u64::from_ne_bytes(self.ub_rootbp[off..off + 8].try_into().unwrap());
+            self.ub_rootbp[off..off + 8].copy_from_slice(&w.swap_bytes().to_ne_bytes());
+        }
+        self.ub_software_version = self.ub_software_version.swap_bytes();
+        self.ub_mmp_magic = self.ub_mmp_magic.swap_bytes();
+        self.ub_mmp_delay = self.ub_mmp_delay.swap_bytes();
+        self.ub_mmp_config = self.ub_mmp_config.swap_bytes();
+        self.ub_checkpoint_txg = self.ub_checkpoint_txg.swap_bytes();
+        self.ub_raidz_reflow_info = self.ub_raidz_reflow_info.swap_bytes();
+    }
+
+    /// `uberblock_verify(ub)` — byteswap if the magic is in the swapped form,
+    /// then require the native magic.
+    pub fn verify(&mut self) -> Result<(), ZioError> {
+        if self.ub_magic == UBERBLOCK_MAGIC.swap_bytes() {
+            self.byteswap_u64_array();
+        }
+        if self.ub_magic != UBERBLOCK_MAGIC {
+            return Err(ZioError::Io);
+        }
+        Ok(())
+    }
+
+    /// The MMP sequence number (0 unless MMP and the SEQ-valid bit are set).
+    #[must_use]
+    pub fn mmp_seq(&self) -> u64 {
+        if self.ub_magic == UBERBLOCK_MAGIC
+            && self.ub_mmp_magic == MMP_MAGIC
+            && (self.ub_mmp_config & MMP_SEQ_VALID) != 0
+        {
+            (self.ub_mmp_config & MMP_SEQ_MASK) >> 24
+        } else {
+            0
+        }
+    }
+
+    /// `vdev_uberblock_compare` — order by txg, then timestamp, then MMP seq.
+    #[must_use]
+    pub fn compare(a: &Uberblock, b: &Uberblock) -> Ordering {
+        let c = a.ub_txg.cmp(&b.ub_txg);
+        if c != Ordering::Equal {
+            return c;
+        }
+        let c = a.ub_timestamp.cmp(&b.ub_timestamp);
+        if c != Ordering::Equal {
+            return c;
+        }
+        a.mmp_seq().cmp(&b.mmp_seq())
+    }
+
+    /// `uberblock_update(ub, rvd, txg, mmp_delay)`.
+    ///
+    /// Mirrors the C exactly: sets magic/txg/guid_sum/timestamp/
+    /// software_version/mmp fields, zeroes the checkpoint, and — critically —
+    /// **does not touch `ub_version`**. Returns whether the logical birth of
+    /// the root blkptr already equals `txg` (the C `changed` flag).
+    pub fn update(
+        &mut self,
+        txg: u64,
+        guid_sum: u64,
+        timestamp: u64,
+        mmp_delay: u64,
+        is_multihost: bool,
+    ) -> bool {
+        self.ub_magic = UBERBLOCK_MAGIC;
+        self.ub_txg = txg;
+        self.ub_guid_sum = guid_sum;
+        self.ub_timestamp = timestamp;
+        self.ub_software_version = SPA_VERSION;
+        self.ub_mmp_magic = MMP_MAGIC;
+        if is_multihost {
+            self.ub_mmp_delay = mmp_delay;
+            self.ub_mmp_config = MMP_INTERVAL_VALID;
+        } else {
+            self.ub_mmp_delay = 0;
+            self.ub_mmp_config = 0;
+        }
+        self.ub_checkpoint_txg = 0;
+
+        // `BP_GET_LOGICAL_BIRTH(&ub_rootbp) == txg`. The root blkptr is
+        // all-zero until a MOS exists, so logical birth is 0 — never equal
+        // to a live txg — hence "changed".
+        false
+    }
+}
+
+impl Default for Uberblock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Geometry
+// ─────────────────────────────────────────────────────────────────────
+
+/// `vdev_label_offset(psize, l)` — the absolute offset of label `l`.
+///
+/// Labels 0,1 sit at the start (0, 256K); labels 2,3 sit at the end
+/// (psize−512K, psize−256K).
+#[must_use]
+pub fn vdev_label_offset(psize: u64, l: usize) -> u64 {
+    assert!(l < VDEV_LABELS, "invalid label number {l}");
+    if l < VDEV_LABELS / 2 {
+        (l as u64) * VDEV_LABEL_SIZE
+    } else {
+        psize - (VDEV_LABELS as u64 * VDEV_LABEL_SIZE) + (l as u64 * VDEV_LABEL_SIZE)
+    }
+}
+
+/// `vdev_label_number(psize, offset)` — which label an absolute offset is in.
+#[must_use]
+pub fn vdev_label_number(psize: u64, offset: u64) -> Option<usize> {
+    let mut off = offset;
+    if off >= psize - VDEV_LABEL_END_SIZE {
+        off -= psize - VDEV_LABEL_END_SIZE;
+        off += (VDEV_LABELS / 2) as u64 * VDEV_LABEL_SIZE;
+    }
+    let l = (off / VDEV_LABEL_SIZE) as usize;
+    (l < VDEV_LABELS).then_some(l)
+}
+
+/// `VDEV_UBERBLOCK_SHIFT(vd)` — `MIN(MAX(top.ashift, 10), 13)`.
+#[must_use]
+pub fn vdev_uberblock_shift(ashift: u32) -> u32 {
+    ashift
+        .max(VDEV_UBERBLOCK_MIN_SHIFT)
+        .min(VDEV_UBERBLOCK_MAX_SHIFT)
+}
+
+/// `VDEV_UBERBLOCK_SIZE(vd)` — one ring slot in bytes (`1 << shift`).
+#[must_use]
+pub fn vdev_uberblock_size(ashift: u32) -> u64 {
+    1u64 << vdev_uberblock_shift(ashift)
+}
+
+/// `VDEV_UBERBLOCK_COUNT(vd)` — ring slots per label.
+#[must_use]
+pub fn vdev_uberblock_count(ashift: u32) -> u64 {
+    VDEV_UBERBLOCK_RING / vdev_uberblock_size(ashift)
+}
+
+/// `VDEV_UBERBLOCK_OFFSET(vd, n)` — offset of slot `n` *within a label*.
+#[must_use]
+pub fn vdev_uberblock_slot_offset(ashift: u32, n: u64) -> u64 {
+    VDEV_UBERBLOCK_OFFSET + n * vdev_uberblock_size(ashift)
+}
+
+/// The uberblock ring slot for a given txg (`n = txg % count`, non-multihost).
+#[must_use]
+pub fn vdev_uberblock_slot(ashift: u32, txg: u64) -> u64 {
+    txg % vdev_uberblock_count(ashift)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Low-level region I/O
+// ─────────────────────────────────────────────────────────────────────
+
+fn read_region(block: &dyn BlockIo, offset: u64, size: u64) -> Result<Vec<u8>, ZioError> {
+    let mut buf = vec![0u8; size as usize];
+    block
+        .read(offset, &mut buf)
+        .map_err(ZioError::from_blockio_error)?;
+    Ok(buf)
+}
+
+fn write_region(block: &dyn BlockIo, offset: u64, buf: &[u8]) -> Result<(), ZioError> {
+    block
+        .write(offset, buf)
+        .map_err(ZioError::from_blockio_error)?;
+    Ok(())
+}
+
+/// Write a single 256 KiB label image (already fully assembled) to a label.
+fn write_full_label(
+    block: &dyn BlockIo,
+    psize: u64,
+    l: usize,
+    image: &[u8; VDEV_LABEL_SIZE as usize],
+) -> Result<(), ZioError> {
+    let offset = vdev_label_offset(psize, l);
+    write_region(block, offset, image)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// vdev_phys (config nvlist) I/O
+// ─────────────────────────────────────────────────────────────────────
+
+/// Pack `config` as XDR into a `vdev_phys_t` image (112 KiB): the packed
+/// nvlist in `vp_nvlist`, and 40 zero bytes in `vp_zbt` (never verified).
+fn build_vdev_phys(config: &Nvlist) -> Result<Vec<u8>, ZioError> {
+    let packed = config.pack_xdr();
+    if packed.len() > VDEV_PHYS_NVLIST_SIZE as usize {
+        return Err(ZioError::NameTooLong);
+    }
+    let mut vp = vec![0u8; VDEV_PHYS_SIZE as usize];
+    vp[..packed.len()].copy_from_slice(&packed);
+    // vp_zbt (last 40 bytes) stays zero — parity with the C fork.
+    Ok(vp)
+}
+
+/// Read the config nvlist from label `l` of a device (XDR decode of `vp_nvlist`).
+///
+/// Returns `Ok(None)` when the region is zeroed / not a valid config.
+pub fn vdev_label_read_config(
+    block: &dyn BlockIo,
+    psize: u64,
+    l: usize,
+) -> Result<Option<Nvlist>, ZioError> {
+    let offset = vdev_label_offset(psize, l) + VDEV_PHYS_OFFSET;
+    let vp = read_region(block, offset, VDEV_PHYS_SIZE)?;
+    let nv_bytes = &vp[..VDEV_PHYS_NVLIST_SIZE as usize];
+    // A zeroed (never-initialised) label decodes to nothing.
+    if nv_bytes.iter().all(|b| *b == 0) {
+        return Ok(None);
+    }
+    match Nvlist::unpack_xdr(nv_bytes) {
+        Ok(nv) => Ok(Some(nv)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Write the config nvlist to label `l` of a device (XDR encode of `vp_nvlist`).
+pub fn vdev_label_write_config(
+    block: &dyn BlockIo,
+    psize: u64,
+    l: usize,
+    config: &Nvlist,
+) -> Result<(), ZioError> {
+    let vp = build_vdev_phys(config)?;
+    let offset = vdev_label_offset(psize, l) + VDEV_PHYS_OFFSET;
+    write_region(block, offset, &vp)
+}
+
+/// Read the "best" config from a device: the highest `txg` across all labels.
+pub fn vdev_label_read_best_config(
+    block: &dyn BlockIo,
+    psize: u64,
+) -> Result<Option<Nvlist>, ZioError> {
+    let mut best: Option<(u64, Nvlist)> = None;
+    for l in 0..VDEV_LABELS {
+        if let Some(nv) = vdev_label_read_config(block, psize, l)? {
+            let txg = nv.get_u64("txg").unwrap_or(0);
+            match &best {
+                Some((cur_txg, _)) if txg <= *cur_txg => {}
+                _ => best = Some((txg, nv)),
+            }
+        }
+    }
+    Ok(best.map(|(_, nv)| nv))
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Uberblock ring I/O
+// ─────────────────────────────────────────────────────────────────────
+
+/// Read the best (highest txg) uberblock across all labels and slots.
+///
+/// Returns `Ok(None)` when no valid uberblock is present (fresh device).
+pub fn vdev_uberblock_load(
+    block: &dyn BlockIo,
+    psize: u64,
+    ashift: u32,
+) -> Result<Option<Uberblock>, ZioError> {
+    let count = vdev_uberblock_count(ashift);
+    let slot_size = vdev_uberblock_size(ashift) as usize;
+    let mut best: Option<Uberblock> = None;
+    for l in 0..VDEV_LABELS {
+        let base = vdev_label_offset(psize, l) + VDEV_UBERBLOCK_OFFSET;
+        let ring = read_region(block, base, VDEV_UBERBLOCK_RING)?;
+        for n in 0..count {
+            let start = (n * (slot_size as u64)) as usize;
+            let ub_bytes = &ring[start..start + slot_size];
+            let mut ub = Uberblock::from_bytes(ub_bytes)?;
+            if ub.ub_magic == 0 {
+                continue; // empty slot
+            }
+            if let Err(_) = ub.verify() {
+                continue; // bad magic → not a valid uberblock
+            }
+            if best
+                .as_ref()
+                .map_or(true, |b| Uberblock::compare(&ub, b) > Ordering::Equal)
+            {
+                best = Some(ub);
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Sync `ub` to its slot on all four labels (the C `vdev_uberblock_sync`).
+///
+/// The uberblock is copied into a slot-sized, zero-padded buffer and written
+/// to slot `txg % count` on every label.
+pub fn vdev_uberblock_sync(
+    block: &dyn BlockIo,
+    psize: u64,
+    ashift: u32,
+    ub: &Uberblock,
+) -> Result<(), ZioError> {
+    let slot_size = vdev_uberblock_size(ashift);
+    let n = vdev_uberblock_slot(ashift, ub.ub_txg);
+    let ub_bytes = ub.to_bytes();
+    let mut slot = vec![0u8; slot_size as usize];
+    slot[..ub_bytes.len()].copy_from_slice(&ub_bytes);
+    for l in 0..VDEV_LABELS {
+        let offset = vdev_label_offset(psize, l) + vdev_uberblock_slot_offset(ashift, n);
+        write_region(block, offset, &slot)?;
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// vdev_label_init
+// ─────────────────────────────────────────────────────────────────────
+
+/// Assemble a fresh 256 KiB label image from a config and a (txg 0) uberblock
+/// template, matching `vdev_label_init`'s writes:
+///   - `vp` (112K) at 16K: XDR config + zeroed `vp_zbt`
+///   - bootenv (8K) at 8K: zeroed
+///   - uberblock ring (128K) at 128K: `ub` (txg 0) in slot 0, rest zeroed
+fn build_label_image(
+    config: &Nvlist,
+    template: &Uberblock,
+) -> Result<[u8; VDEV_LABEL_SIZE as usize], ZioError> {
+    let mut image = [0u8; VDEV_LABEL_SIZE as usize];
+
+    // vl_pad1 [0, 8K) stays zero (fresh device).
+    // vl_be [8K, 16K): zeroed bootenv.
+    // vl_vdev_phys [16K, 128K).
+    let vp = build_vdev_phys(config)?;
+    let vp_off = VDEV_PHYS_OFFSET as usize;
+    image[vp_off..vp_off + vp.len()].copy_from_slice(&vp);
+
+    // vl_uberblock [128K, 256K): template in slot 0 (offset n=0 within the
+    // ring), rest zeroed. Slot 0 starts at VDEV_UBERBLOCK_OFFSET.
+    let ub_bytes = template.to_bytes();
+    let slot0_off = VDEV_UBERBLOCK_OFFSET as usize;
+    image[slot0_off..slot0_off + ub_bytes.len()].copy_from_slice(&ub_bytes);
+
+    Ok(image)
+}
+
+/// Initialize the four labels of a leaf device from a config and an
+/// uberblock template (typically `ub_txg == 0`), mirroring `vdev_label_init`.
+pub fn vdev_label_init(
+    block: &dyn BlockIo,
+    psize: u64,
+    config: &Nvlist,
+    template: &Uberblock,
+) -> Result<(), ZioError> {
+    let image = build_label_image(config, template)?;
+    for l in 0..VDEV_LABELS {
+        write_full_label(block, psize, l, &image)?;
+    }
+    Ok(())
+}
+
+/// Zero out all four labels of a leaf device (pool destroy / unlabel).
+pub fn vdev_label_clear(block: &dyn BlockIo, psize: u64) -> Result<(), ZioError> {
+    let zeros = [0u8; VDEV_LABEL_SIZE as usize];
+    for l in 0..VDEV_LABELS {
+        write_full_label(block, psize, l, &zeros)?;
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// vdev_config_sync
+// ─────────────────────────────────────────────────────────────────────
+
+/// The `vdev_config_sync` ordering: flush → config to even labels (0,2) →
+/// flush → uberblock to all labels → flush → config to odd labels (1,3) → flush.
+///
+/// Each `block` here is a single leaf device; the SPA layer calls this once
+/// per leaf.
+pub fn vdev_config_sync(
+    block: &dyn BlockIo,
+    psize: u64,
+    ashift: u32,
+    config: &Nvlist,
+    ub: &Uberblock,
+) -> Result<(), ZioError> {
+    block.flush().map_err(ZioError::from_blockio_error)?;
+    for &l in &[0usize, 2] {
+        vdev_label_write_config(block, psize, l, config)?;
+    }
+    block.flush().map_err(ZioError::from_blockio_error)?;
+    vdev_uberblock_sync(block, psize, ashift, ub)?;
+    block.flush().map_err(ZioError::from_blockio_error)?;
+    for &l in &[1usize, 3] {
+        vdev_label_write_config(block, psize, l, config)?;
+    }
+    block.flush().map_err(ZioError::from_blockio_error)?;
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Config generation
+// ─────────────────────────────────────────────────────────────────────
+
+/// Default metaslab shift (OpenZFS `metaslab` default granularity = 20).
+const DEFAULT_METASLAB_SHIFT: u64 = 20;
+
+/// Default max allocation (OpenZFS `SPA_MAXBLOCKSIZE` = 1 MiB).
+const DEFAULT_MAX_ALLOC: u64 = 1 * 1024 * 1024;
+
+/// A vdev is a leaf (has a path / device) for config-generation purposes.
+fn is_leaf(vd: &Vdev) -> bool {
+    matches!(vd.kind, super::VdevKind::Disk | super::VdevKind::File)
+}
+
+/// A vdev is its own "top" (OpenZFS `vd == vd->vdev_top`).
+fn is_top(vdevs: &[Vdev], idx: usize) -> bool {
+    let own_id = NonZeroU64::try_from(idx as u64 + 1).ok();
+    vdevs[idx].top == own_id
+}
+
+/// Recursively build the per-vdev config nvlist (OpenZFS
+/// `vdev_config_generate`), using the flat pre-order vdev table where
+/// config `id` == flat index (== the C `vdev_id`).
+fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
+    let vd = &vdevs[idx];
+    let mut nv = Nvlist::new();
+    nv.set_string("type", vd.kind.name());
+    nv.set_u64("id", idx as u64);
+    nv.set_u64("guid", vd.guid);
+
+    if let Some(top_id) = vd.top {
+        let top_idx = top_id.get() as usize - 1;
+        if top_idx < vdevs.len() {
+            nv.set_u64("top_guid", vdevs[top_idx].guid);
+        }
+    }
+
+    if let Some(path) = &vd.path {
+        nv.set_string("path", path);
+    }
+
+    if is_leaf(vd) {
+        // OpenZFS vdev_file.c: file vdevs are non-rotational
+        // (`vdev_nonrot = B_TRUE`), so the leaf config reports `rotational: 0`;
+        // disk leaves report `rotational: 1`.
+        let rotational = match vd.kind {
+            super::VdevKind::File => 0,
+            _ => 1, // Disk (the only other leaf kind)
+        };
+        nv.set_u64("rotational", rotational);
+    }
+
+    if is_top(vdevs, idx) {
+        nv.set_u64("metaslab_array", 0);
+        nv.set_u64("metaslab_shift", DEFAULT_METASLAB_SHIFT);
+        nv.set_u64("ashift", vd.ashift as u64);
+        nv.set_u64("asize", 0); // no data allocated yet
+        nv.set_u64("min_alloc", min_alloc(vd));
+        nv.set_u64("is_log", 0);
+    }
+
+    if create_txg != 0 {
+        nv.set_u64("create_txg", create_txg);
+    }
+
+    if !is_leaf(vd) {
+        let children: Vec<Nvlist> = vd
+            .children
+            .iter()
+            .map(|c| node_config(vdevs, c.get() as usize - 1, create_txg))
+            .collect();
+        nv.set_nvlist_array("children", children);
+    }
+
+    nv
+}
+
+fn min_alloc(vd: &Vdev) -> u64 {
+    let ashift = if vd.ashift == 0 { 12 } else { vd.ashift };
+    1u64 << ashift.min(16)
+}
+
+/// Generate the top-level pool config nvlist (OpenZFS
+/// `spa_config_generate`) from the flat pre-order vdev table.
+///
+/// The table must be pre-order with the root at index 0 so that config `id`
+/// equals the flat index (the C `vdev_id`).
+pub fn vdev_config_generate(
+    vdevs: &[Vdev],
+    name: &str,
+    pool_guid: u64,
+    txg: u64,
+    state: u64,
+    create_txg: u64,
+) -> Nvlist {
+    assert!(!vdevs.is_empty(), "vdev table must not be empty");
+    let mut config = Nvlist::new();
+    config.set_u64("version", SPA_VERSION);
+    config.set_string("name", name);
+    config.set_u64("state", state);
+    config.set_u64("txg", txg);
+    config.set_u64("pool_guid", pool_guid);
+    config.set_u64("errata", 0);
+    config.set_u64("min_alloc", 8);
+    config.set_u64("max_alloc", DEFAULT_MAX_ALLOC);
+    config.set_string("hostname", "oxidefs");
+    if create_txg != 0 {
+        config.set_u64("create_txg", create_txg);
+    }
+    config.set_u64("vdev_children", vdevs[0].children.len() as u64);
+
+    let tree = node_config(vdevs, 0, create_txg);
+    config.set_nvlist("vdev_tree", tree);
+
+    let features = Nvlist::new();
+    config.set_nvlist("features_for_read", features);
+
+    config
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidefs_kernel::blockio::BlockIoError;
+
+    /// An in-memory [`BlockIo`] backed by a byte vector, sized to a full
+    /// device so all four labels and their end-of-device regions are present.
+    #[cfg(not(feature = "no_std"))]
+    struct MemDevice {
+        buf: std::sync::Mutex<Vec<u8>>,
+        block: usize,
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    impl MemDevice {
+        fn new(size: u64) -> Self {
+            Self {
+                buf: std::sync::Mutex::new(vec![0u8; size as usize]),
+                block: 4096,
+            }
+        }
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    impl BlockIo for MemDevice {
+        fn block_size(&self) -> usize {
+            self.block
+        }
+        fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), BlockIoError> {
+            let data = self.buf.lock().unwrap();
+            let end = offset as usize + buf.len();
+            if end > data.len() {
+                return Err(BlockIoError::OutOfRange);
+            }
+            buf.copy_from_slice(&data[offset as usize..end]);
+            Ok(())
+        }
+        fn write(&self, offset: u64, buf: &[u8]) -> Result<(), BlockIoError> {
+            let mut data = self.buf.lock().unwrap();
+            let end = offset as usize + buf.len();
+            if end > data.len() {
+                return Err(BlockIoError::OutOfRange);
+            }
+            data[offset as usize..end].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), BlockIoError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn uberblock_is_216_bytes() {
+        assert_eq!(core::mem::size_of::<Uberblock>(), 216);
+        assert_eq!(Uberblock::SIZE, 216);
+    }
+
+    #[test]
+    fn uberblock_roundtrip() {
+        let mut ub = Uberblock::new();
+        ub.update(42, 1234, 1_700_000_000, 0, false);
+        ub.ub_rootbp[0] = 7;
+        ub.ub_rootbp[127] = 9;
+        let bytes = ub.to_bytes();
+        assert_eq!(bytes.len(), 216);
+        let back = Uberblock::from_bytes(&bytes).unwrap();
+        assert_eq!(back.ub_magic, UBERBLOCK_MAGIC);
+        assert_eq!(back.ub_txg, 42);
+        assert_eq!(back.ub_guid_sum, 1234);
+        assert_eq!(back.ub_software_version, SPA_VERSION);
+        assert_eq!(back.ub_rootbp[0], 7);
+        assert_eq!(back.ub_rootbp[127], 9);
+    }
+
+    #[test]
+    fn uberblock_verify_and_byteswap() {
+        let mut ub = Uberblock::new();
+        ub.update(1, 5, 0, 0, false);
+        // Simulate a big-endian-written block read on this little-endian host.
+        ub.byteswap_u64_array();
+        assert_eq!(ub.ub_magic, UBERBLOCK_MAGIC.swap_bytes());
+        // verify() detects the swapped magic and restores it.
+        ub.verify().unwrap();
+        assert_eq!(ub.ub_magic, UBERBLOCK_MAGIC);
+        assert_eq!(ub.ub_txg, 1);
+    }
+
+    #[test]
+    fn uberblock_compare_order() {
+        let mut a = Uberblock::new();
+        let mut b = Uberblock::new();
+        a.update(1, 1, 100, 0, false);
+        b.update(2, 1, 100, 0, false);
+        assert!(Uberblock::compare(&a, &b) < Ordering::Equal);
+        assert!(Uberblock::compare(&b, &a) > Ordering::Equal);
+        // equal txg, later timestamp wins
+        let mut c = Uberblock::new();
+        c.update(1, 1, 200, 0, false);
+        assert!(Uberblock::compare(&c, &a) > Ordering::Equal);
+    }
+
+    #[test]
+    fn label_offsets() {
+        let size = 10 * 1024 * 1024 * 1024;
+        assert_eq!(vdev_label_offset(size, 0), 0);
+        assert_eq!(vdev_label_offset(size, 1), VDEV_LABEL_SIZE);
+        assert_eq!(vdev_label_offset(size, 2), size - VDEV_LABEL_END_SIZE);
+        assert_eq!(
+            vdev_label_offset(size, 3),
+            size - VDEV_LABEL_END_SIZE + VDEV_LABEL_SIZE
+        );
+    }
+
+    #[test]
+    fn label_number_roundtrip() {
+        let size = 10 * 1024 * 1024 * 1024;
+        for l in 0..VDEV_LABELS {
+            let off = vdev_label_offset(size, l);
+            assert_eq!(vdev_label_number(size, off + 1), Some(l));
+        }
+        // Offsets in the data region are not in any label.
+        assert_eq!(vdev_label_number(size, 1 * 1024 * 1024), None);
+    }
+
+    #[test]
+    fn uberblock_ring_geometry() {
+        // ashift 12 → 4 KiB slots, 32 of them (VDEV_UBERBLOCK_RING = 128K).
+        assert_eq!(vdev_uberblock_shift(12), 12);
+        assert_eq!(vdev_uberblock_size(12), 4096);
+        assert_eq!(vdev_uberblock_count(12), 32);
+        // Clamped to the [10, 13] range.
+        assert_eq!(vdev_uberblock_shift(9), 10);
+        assert_eq!(vdev_uberblock_shift(20), 13);
+        assert_eq!(vdev_uberblock_slot(12, 33), 1);
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn config_roundtrip_through_device() {
+        let size = 4 * 1024 * 1024 + 4 * 1024 * 1024; // labels start + end
+        let dev = MemDevice::new(size);
+        let config = Nvlist::new();
+        let mut c = config.clone();
+        c.set_string("name", "pool");
+        c.set_u64("txg", 7);
+        c.set_u64("pool_guid", 999);
+
+        for l in 0..VDEV_LABELS {
+            vdev_label_write_config(&dev, size, l, &c).unwrap();
+        }
+        let read = vdev_label_read_config(&dev, size, 2).unwrap().unwrap();
+        assert_eq!(read.get_string("name"), Some("pool"));
+        assert_eq!(read.get_u64("txg"), Some(7));
+        assert_eq!(read.get_u64("pool_guid"), Some(999));
+
+        let best = vdev_label_read_best_config(&dev, size).unwrap().unwrap();
+        assert_eq!(best.get_u64("txg"), Some(7));
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn uberblock_sync_load_roundtrip() {
+        let size = 4 * 1024 * 1024 + 4 * 1024 * 1024;
+        let dev = MemDevice::new(size);
+        let mut ub = Uberblock::new();
+        ub.update(5, 4242, 1_700_000_000, 0, false);
+        vdev_uberblock_sync(&dev, size, 12, &ub).unwrap();
+        let loaded = vdev_uberblock_load(&dev, size, 12).unwrap().unwrap();
+        assert_eq!(loaded.ub_txg, 5);
+        assert_eq!(loaded.ub_guid_sum, 4242);
+        assert_eq!(loaded.ub_magic, UBERBLOCK_MAGIC);
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn label_init_then_load() {
+        let size = 4 * 1024 * 1024 + 4 * 1024 * 1024;
+        let dev = MemDevice::new(size);
+        let config = Nvlist::new();
+        let mut c = config.clone();
+        c.set_string("name", "newpool");
+        c.set_u64("txg", 0);
+        let template = Uberblock::new(); // ub_txg == 0
+        vdev_label_init(&dev, size, &c, &template).unwrap();
+        let loaded_config = vdev_label_read_best_config(&dev, size).unwrap().unwrap();
+        assert_eq!(loaded_config.get_string("name"), Some("newpool"));
+        // A fresh pool's template is all zeros (no magic), so the loader
+        // finds no valid uberblock until the first `vdev_config_sync`
+        // (C requires `uberblock_verify(ub) == 0`, i.e. valid magic).
+        assert!(vdev_uberblock_load(&dev, size, 12).unwrap().is_none());
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn config_sync_protocol() {
+        let size = 4 * 1024 * 1024 + 4 * 1024 * 1024;
+        let dev = MemDevice::new(size);
+        let config = Nvlist::new();
+        let mut c = config.clone();
+        c.set_u64("txg", 9);
+        let mut ub = Uberblock::new();
+        ub.update(9, 55, 1_700_000_000, 0, false);
+        vdev_config_sync(&dev, size, 12, &c, &ub).unwrap();
+        // Config present on all four labels.
+        for l in 0..VDEV_LABELS {
+            let nv = vdev_label_read_config(&dev, size, l).unwrap().unwrap();
+            assert_eq!(nv.get_u64("txg"), Some(9));
+        }
+        // Uberblock present and correct.
+        let loaded = vdev_uberblock_load(&dev, size, 12).unwrap().unwrap();
+        assert_eq!(loaded.ub_txg, 9);
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn config_generate_structure() {
+        // root -> mirror -> disk0, disk1
+        use crate::vdev::Vdev;
+        use core::num::NonZeroU64;
+        let mut root = Vdev::new_root().unwrap();
+        root.guid = 1000;
+        let mirror_id = NonZeroU64::new(2).unwrap();
+        let disk0_id = NonZeroU64::new(3).unwrap();
+        let disk1_id = NonZeroU64::new(4).unwrap();
+        root.children = vec![mirror_id];
+
+        let mut mirror = Vdev::new_mirror().unwrap();
+        mirror.guid = 2000;
+        mirror.top = NonZeroU64::new(2);
+        mirror.parent = NonZeroU64::new(1);
+        mirror.ashift = 12;
+        mirror.children = vec![disk0_id, disk1_id];
+
+        let mut disk0 = Vdev::new_disk("/dev/d0", 3000).unwrap();
+        disk0.top = NonZeroU64::new(2);
+        disk0.parent = NonZeroU64::new(2);
+        disk0.ashift = 12;
+
+        let mut disk1 = Vdev::new_disk("/dev/d1", 4000).unwrap();
+        disk1.top = NonZeroU64::new(2);
+        disk1.parent = NonZeroU64::new(2);
+        disk1.ashift = 12;
+
+        let vdevs = vec![root, mirror, disk0, disk1];
+        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1);
+        assert_eq!(config.get_u64("version"), Some(SPA_VERSION));
+        assert_eq!(config.get_string("name"), Some("mp"));
+        assert_eq!(config.get_u64("pool_guid"), Some(1000));
+        assert_eq!(config.get_u64("vdev_children"), Some(1));
+
+        let tree = config.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(tree.get_string("type"), Some("root"));
+        assert_eq!(tree.get_u64("id"), Some(0));
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(children.len(), 1);
+        let mirror_nv = &children[0];
+        assert_eq!(mirror_nv.get_string("type"), Some("mirror"));
+        assert_eq!(mirror_nv.get_u64("id"), Some(1));
+        assert_eq!(mirror_nv.get_u64("asize"), Some(0));
+        let disks = mirror_nv.get_nvlist_array("children").unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].get_string("path"), Some("/dev/d0"));
+        assert_eq!(disks[1].get_string("path"), Some("/dev/d1"));
+        assert_eq!(disks[0].get_u64("rotational"), Some(1));
+    }
+}

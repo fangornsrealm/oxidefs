@@ -27,6 +27,9 @@
 //!
 //! BLAKE3 is **little-endian**; all word loads/stores are plain LE.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 /// BLAKE3 constants (from `sys/blake3.h`).
 const KEY_LEN: usize = 32;
 const OUT_LEN: usize = 32;

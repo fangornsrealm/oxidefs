@@ -2,9 +2,11 @@
 //!
 //! The ZFS-compatible engine, one layer at a time.
 //!
-//! This crate currently contains **Layer 1 — ZIO: the I/O object model**
-//! (see `PLAN_LAYER_01_zio.md`), the single path through which all pool I/O
-//! flows. It provides:
+//! This crate contains **Layer 1 — ZIO: the I/O object model** (see
+//! `PLAN_LAYER_01_zio.md`), the single path through which all pool I/O flows, and
+//! **Layer 2 — SPA: the pool lifecycle** (see `PLAN_LAYER_02_spa.md`).
+//!
+//! The ZIO layer provides:
 //!
 //! - **`chksum`** – the checksum type / option surface (`ZioChecksum`), the
 //!   256-bit digest (`ZioCksum`), and the **fletcher4** / **sha256** /
@@ -56,6 +58,49 @@
 //!   (`lookup` / `insert` / `remove` / `walk` / `stats` + [`ddt::DdtStats`]).
 //!   Persistence, the dedup log, quota, and the histogram are deferred.
 //!
+//! The SPA layer provides:
+//!
+//! - **`vdev`** – the vdev tree: the `disk` and `file` leaves (label-bearing),
+//!   the `mirror` (2…N legs) and `root`, the `missing`/`hole` passive config
+//!   placeholders; `raidz`/`draid`/`dspare`/`spare`/`log`/`l2cache`/`indirect`/
+//!   `replacing`/`top` are recognized and **refused** with OpenZFS-identical
+//!   text. `vdev_open` / `vdev_close` and the `Vdev` state / aux surface.
+//! - **`vdev::label`** – the on-disk pool identity, byte-for-byte against the
+//!   C reference: the 256 KiB `vdev_label_t` layout (pad + bootenv + the 112 KiB
+//!   `vdev_phys` XDR config + the 128 KiB uberblock ring), the 216-byte
+//!   12-field `uberblock_t` (magic, `update`/`verify`/`compare`, the
+//!   [10, 13]-clamped slot geometry), and the `vdev_label_init` /
+//!   `vdev_config_sync` (flush → even labels → uberblock → odd labels →
+//!   flush) / `vdev_label_clear` protocols. `vp_zbt` is written zero and never
+//!   verified (C parity; a checksum would break interop).
+//! - **`metaslab`** – in-memory stable allocation over the data region (256 MiB
+//!   metaslab regions, `RangeList` free-space tracking, `alloc`/`free`/`claim`;
+//!   primary class only — `log`/`special` refused; the on-disk space map is a
+//!   documented deferral).
+//! - **`txg`** – the commit engine: `TxgManager` with the open / sync / quiesce
+//!   phases and the `TransactionGroup` the pool drives.
+//! - **`spa`** – the composer: `Spa::create` (single: root→leaf (disk or
+//!   file); mirror: root→mirror→N leaves), `Spa::import` (best uberblock +
+//!   config
+//!   reconstruction + `ub_guid_sum` verification), `Spa::sync`, `Spa::export`,
+//!   `Spa::destroy` (label clear + export), and `Spa::status` (the
+//!   `ZPOOL_CONFIG_*` config nvlist). The vdev table is a flat pre-order list
+//!   whose `NonZeroU64` ids are `flat index + 1` (config `id` = flat index);
+//!   the pool GUID is generated deterministically (masked in the oracle).
+//!
+//! The ARC layer provides:
+//!
+//! - **`arc`** – the buffer cache (Layer 3, see `PLAN_LAYER_03_arc.md`): one
+//!   [`arc::BufHdr`] per block keyed by [`oxidefs_core::Zbookmark`], with
+//!   LRU order, reference counting ([`arc::Buf`], RAII), freeze/thaw, exact
+//!   size accounting against a target, and clean-only eviction. The read path
+//!   is the **mirror hook** — a miss drives a `Zio` through `execute()`
+//!   (device transfer + decompress + checksum verify) and a buffer that fails
+//!   verification is dropped, never cached; the write path is write-through
+//!   (checksum compute over the uncompressed data, compress, durable device
+//!   transfer before the buffer becomes canonical). Purely in-memory — no
+//!   binary-parity obligation.
+//!
 //! ## Design invariants
 //!
 //! 1. **Byte-for-byte parity** (rule #4): everything this layer reads from or
@@ -74,9 +119,9 @@
 //! ## Crate dependency graph
 //!
 //! ```text
-//!  (future layers: SPA/ARC/DMU/…)  ──►  oxidefs-zfs  ──►  oxidefs-safe
-//!                                                     ──►  oxidefs-kernel
-//!                                                     ──►  oxidefs-core
+//!  (future layers: ZAP/ZIL/DSL/ZPL/ZVOL)  ──►  oxidefs-zfs  ──►  oxidefs-safe
+//!                                                            ──►  oxidefs-kernel
+//!                                                            ──►  oxidefs-core
 //! ```
 
 #![cfg_attr(feature = "no_std", no_std)]
@@ -92,13 +137,22 @@ pub use alloc::string::String;
 #[cfg(feature = "no_std")]
 pub use alloc::vec::Vec;
 
+pub mod arc;
 pub mod chksum;
 pub mod compress;
 pub mod crypt;
 pub mod ddt;
 pub mod io;
+pub mod metaslab;
+pub mod spa;
+pub mod txg;
+pub mod vdev;
 
 // Convenience re-exports.
+pub use arc::{
+    arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify, ArcCache, ArcStats, Buf, BufHdr,
+    BufState,
+};
 pub use chksum::{
     fletcher4_compute, fletcher4_verify, sha256_compute, sha256_verify, sha512_compute,
     sha512_verify, ZioChecksum, ZioCksum,
@@ -115,3 +169,4 @@ pub use io::{
     zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_read_phys, zio_rewrite, zio_root,
     zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
 };
+pub use spa::Spa;

@@ -1,0 +1,190 @@
+//! Transaction group engine.
+//!
+//! Each txg has three phases: open, sync, and quiesce.
+//! The txg system coordinates the commit of all changes made during
+//! the open phase to disk during the sync phase.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use oxidefs_kernel::sync::{Arc, Mutex};
+
+/// Transaction group number type
+pub type TxgNumber = u64;
+
+/// Transaction group state
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TxgState {
+    Open,
+    Sync,
+    Closed,
+}
+
+/// Transaction group
+pub struct TransactionGroup {
+    /// Transaction group number
+    pub number: TxgNumber,
+
+    /// Current state
+    state: TxgState,
+
+    /// Sync started time
+    sync_start: u64,
+
+    /// List of sync callbacks
+    sync_callbacks: Vec<fn()>,
+}
+
+impl TransactionGroup {
+    pub fn new(number: TxgNumber) -> Self {
+        TransactionGroup {
+            number,
+            state: TxgState::Open,
+            sync_start: 0,
+            sync_callbacks: Vec::new(),
+        }
+    }
+
+    /// Add a sync callback
+    pub fn add_sync_callback(&mut self, cb: fn()) {
+        self.sync_callbacks.push(cb);
+    }
+
+    /// Transition to sync state
+    pub fn open_sync(&mut self) {
+        self.state = TxgState::Sync;
+        self.sync_start = 0; // TODO: use time source
+    }
+
+    /// Transition to closed state
+    pub fn close_sync(&mut self) {
+        self.state = TxgState::Closed;
+    }
+
+    /// Run all sync callbacks
+    pub fn run_sync_callbacks(&self) {
+        for cb in &self.sync_callbacks {
+            cb();
+        }
+    }
+
+    /// Get elapsed time since sync started (nanoseconds)
+    pub fn sync_elapsed(&self) -> u64 {
+        if self.sync_start == 0 {
+            return 0;
+        }
+        // TODO: use time source
+        0
+    }
+}
+
+/// Transaction group manager for a pool
+pub struct TxgManager {
+    /// Pool name (for logging)
+    pool_name: String,
+
+    /// Current txg number
+    current_txg: TxgNumber,
+
+    /// Open txg
+    open_txg: Option<Arc<Mutex<TransactionGroup>>>,
+
+    /// Syncing txg
+    sync_txg: Option<Arc<Mutex<TransactionGroup>>>,
+
+    /// Waiting txg
+    wait_txg: Option<Arc<Mutex<TransactionGroup>>>,
+}
+
+impl TxgManager {
+    /// Create a new txg manager
+    pub fn new(pool_name: &str) -> Self {
+        TxgManager {
+            pool_name: pool_name.to_string(),
+            current_txg: 0,
+            open_txg: None,
+            sync_txg: None,
+            wait_txg: None,
+        }
+    }
+
+    /// Get the current open txg
+    pub fn open_txg(&self) -> Option<Arc<Mutex<TransactionGroup>>> {
+        self.open_txg.clone()
+    }
+
+    /// Get the current txg number
+    pub fn current_txg(&self) -> TxgNumber {
+        self.current_txg
+    }
+
+    /// Open a new transaction group
+    pub fn open(&mut self) -> Arc<Mutex<TransactionGroup>> {
+        // Rotate: wait -> sync -> open
+        if let Some(wait) = self.wait_txg.take() {
+            // Wait txg is now closed, can be dropped
+            drop(wait);
+        }
+
+        if let Some(sync) = self.sync_txg.take() {
+            self.wait_txg = Some(sync);
+        }
+
+        self.current_txg += 1;
+        let new_txg = Arc::new(Mutex::new(TransactionGroup::new(self.current_txg)));
+        self.open_txg = Some(new_txg.clone());
+        new_txg
+    }
+
+    /// Begin sync for the current open txg
+    pub fn begin_sync(&mut self) -> Option<Arc<Mutex<TransactionGroup>>> {
+        let txg = self.open_txg.take()?;
+        txg.lock().open_sync();
+        self.sync_txg = Some(txg.clone());
+        Some(txg)
+    }
+
+    /// Complete sync for the current syncing txg
+    pub fn complete_sync(&mut self) {
+        if let Some(sync) = self.sync_txg.as_ref() {
+            sync.lock().close_sync();
+        }
+    }
+
+    /// Add a sync callback to the open txg
+    pub fn add_sync_callback(&self, cb: fn()) {
+        if let Some(open) = &self.open_txg {
+            open.lock().add_sync_callback(cb);
+        }
+    }
+
+    /// Run sync callbacks for the syncing txg
+    pub fn run_sync_callbacks(&self) {
+        if let Some(sync) = &self.sync_txg {
+            sync.lock().run_sync_callbacks();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn txg_state_transitions() {
+        let mut txg = TransactionGroup::new(1);
+        assert_eq!(txg.state, TxgState::Open);
+        txg.open_sync();
+        assert_eq!(txg.state, TxgState::Sync);
+        txg.close_sync();
+        assert_eq!(txg.state, TxgState::Closed);
+    }
+
+    #[test]
+    fn txg_manager_open() {
+        let mut tm = TxgManager::new("testpool");
+        let txg1 = tm.open();
+        assert_eq!(txg1.lock().number, 1);
+        let txg2 = tm.open();
+        assert_eq!(txg2.lock().number, 2);
+    }
+}
