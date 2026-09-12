@@ -1,0 +1,1243 @@
+//! # Layer 3 — ARC: the buffer cache
+//!
+//! The in-memory read/write-through cache between the data layers (DMU,
+//! Layer 4 — not yet built) and the I/O engine (ZIO Layer 1 + SPA Layer 2).
+//! It is the single owner of in-memory block data (see
+//! `PLAN_LAYER_03_arc.md`). Because the ARC is purely in-memory it has **no
+//! binary-parity obligation** — it must only return byte-correct,
+//! checksum-verified data and never corrupt the on-disk state.
+//!
+//! ## The model (the C `arc_t`, consolidated)
+//!
+//! One [`BufHdr`] per block, keyed by [`Zbookmark`]
+//! (`(objset, object, level, blkid)`) in a single kernel-spinlock-guarded
+//! structure:
+//!
+//! - `hash` — the `zbookmark → BufHdr` table (the C `arc_hash`);
+//! - `lru` — the access order (oldest first), driving [`ArcCache::evict`];
+//! - `size` / `target` — the byte accounting (sum of logical sizes) and the
+//!   eviction limit;
+//! - `hold_count` + `frozen` + `state` — the eviction guards (a referenced,
+//!   frozen, or dirty buffer is never evicted).
+//!
+//! A [`Buf`] is the per-holder reference (C `arc_buf_t` +
+//! `add_reference`/`del_reference`): RAII — taken by
+//! [`ArcCache::buf_hold`], released on drop, and guarantees the buffer stays
+//! in the cache for its whole lifetime.
+//!
+//! ## The read path (the mirror hook)
+//!
+//! [`ArcCache::read`] — a hit returns the cached (already verified) bytes; a
+//! miss drives a [`Zio`] read through [`Zio::execute`] (device transfer +
+//! decompress + **checksum verify** — the Layer 1 transform pipeline), and
+//! **only then** inserts into the cache. A buffer that fails verification is
+//! *dropped, never cached*: a corrupt mirror leg must not poison the cache,
+//! and the `ZioError::BadChecksum` propagates so the SPA layer can pick the
+//! good leg (PLAN §4.2).
+//!
+//! ## The write path (write-through, MVP)
+//!
+//! [`ArcCache::write`] — the buffer is held and frozen (C `B_FREEZE`), then a
+//! [`Zio`] write is driven through the transform pipeline (checksum compute
+//! over the **uncompressed** data, compress, device transfer + flush). Only
+//! on success does the cached buffer become the canonical copy, and the
+//! final [`BlkPtr`] (resolved `psize` / `compress` / `cksum`) is returned for
+//! the caller's dnode. A failed write leaves the previous cached data
+//! (if any) intact — an unverified buffer is never cached. Write-through keeps
+//! crash-consistency and `metaslab` space accounting honest (PLAN §4.3); the
+//! write-back refinement is layered in via DMU's `dmu_tx` (Layer 4).
+//!
+//! ## Eviction (clean-only, MVP)
+//!
+//! [`ArcCache::evict`] walks the LRU order and frees the oldest
+//! clean, unreferenced, unfrozen buffers until `size <= target`
+//! ([`ArcCache::evict_by_data`] frees a requested byte count).
+//!
+//! ## Algorithms
+//!
+//! The checksum / compress algorithms are **not** reimplemented here:
+//! [`arc_cksum_compute`]/[`arc_cksum_verify`] are thin dispatches over
+//! `crate::chksum`, and the compress/decompress work happens in the ZIO
+//! transform pipeline (`crate::compress` underneath) — one implementation of
+//! each algorithm (rules #10, #4).
+//!
+//! ## no_std / locking
+//!
+//! `no_std`-clean: `alloc` for the maps/buffers, the kernel spinlock
+//! (`oxidefs_kernel::sync::Mutex`) for shared state, no `RefCell`, everything
+//! `Send + Sync`. Critical sections are small — the ZIO `execute` (device I/O,
+//! checksum, compress) runs **outside** the cache lock (PLAN §4.6 lock order:
+//! cache lock → per-buffer ops, never the reverse, and never a ZIO under the
+//! lock).
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use oxidefs_core::{Txg, Zbookmark};
+use oxidefs_kernel::sync::Mutex;
+
+use crate::arc::cksum::arc_cksum_needed;
+use crate::chksum::{ZioChecksum, ZioCksum};
+use crate::compress::ZioCompress;
+use crate::io::blkptr::BlkPtr;
+use crate::io::buf::ZioBuf;
+use crate::io::error::ZioError;
+use crate::io::types::ZioPriority;
+use crate::io::zio::{Zio, ZioExecutor, ZioTransform};
+use crate::io::{zio_read, zio_write};
+
+pub mod cksum;
+
+pub use cksum::{arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify};
+
+// ─────────────────────────────────────────────────────────────────────
+// BufState (a subset of the C `arc_buf_contents_t`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The state of an ARC buffer (the `arc_buf_contents_t` values the MVP uses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BufState {
+    /// No data is held (`B_NODATA` placeholder; C `ARC_BUFMISSING`).
+    Missing = 0,
+    /// Data is present and matches the on-disk state (C `ARC_BUFREAD`).
+    /// Clean — evictable when unreferenced.
+    Clean = 1,
+    /// Data is ahead of the on-disk state and a write-back is pending
+    /// (C `ARC_BUFWRITE`). Never evicted. (The MVP is write-through, so this
+    /// state is transient and only the write-back refinement — Layer 4 —
+    /// leaves a buffer here.)
+    Dirty = 2,
+}
+
+impl BufState {
+    /// The C `arc_buf_contents_t` value (`ARC_BUFMISSING` / `ARC_BUFREAD` /
+    /// `ARC_BUFWRITE`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// BufHdr (the C `arc_buf_hdr_t`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// One cached block (C `arc_buf_hdr_t`): the key, the metadata resolved from
+/// the block pointer, the (uncompressed) data, and the refcount / freeze /
+/// state guards.
+///
+/// Every field is guarded by the [`ArcCache`] spinlock (the MVP keeps one
+/// lock over the whole cache — the refcount is a plain counter, not an
+/// atomic, because it is only ever touched under that lock).
+pub struct BufHdr {
+    /// The unique block address (the C `b_bookmark`).
+    pub bookmark: Zbookmark,
+    /// Logical (uncompressed) block size in bytes (the C `b_lsize`).
+    pub lsize: u64,
+    /// Physical (on-disk, possibly compressed) block size in bytes (the C
+    /// `b_psize`).
+    pub psize: u64,
+    /// The checksum algorithm (the resolved `bp_check_sum`).
+    pub checksum: ZioChecksum,
+    /// The byte-order (big-endian data) flag — selects the byte-swapped
+    /// checksum variant (the C `BP_IS_PBYTESWAP`).
+    pub byteorder: bool,
+    /// The block's 256-bit digest, over the **uncompressed** data (the C
+    /// `b_cksum`).
+    pub cksum: ZioCksum,
+    /// The stored compression (the resolved `bp_compress`).
+    pub compress: ZioCompress,
+    /// The buffer state (missing / clean / dirty).
+    pub state: BufState,
+    /// The block bytes (uncompressed; the MVP is contiguous-only), or `None`
+    /// for a placeholder header (`B_NODATA`).
+    pub data: Option<ZioBuf>,
+    /// Outstanding [`Buf`] holders (C `add_reference` / `del_reference`).
+    /// A buffer with references is **never** evicted.
+    pub hold_count: u32,
+    /// True while a write is in flight over the buffer (C `B_FREEZE`).
+    /// A frozen buffer is **never** evicted.
+    pub frozen: bool,
+    /// The position in the LRU order map (last-touch sequence number).
+    lru_seq: u64,
+}
+
+impl BufHdr {
+    /// A fresh placeholder header (no data, C `B_NODATA`).
+    fn new_missing(bookmark: Zbookmark) -> Self {
+        Self {
+            bookmark,
+            lsize: 0,
+            psize: 0,
+            checksum: ZioChecksum::Off,
+            byteorder: false,
+            cksum: ZioCksum::ZERO,
+            compress: ZioCompress::Off,
+            state: BufState::Missing,
+            data: None,
+            hold_count: 0,
+            frozen: false,
+            lru_seq: 0,
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ArcStats (a snapshot of the C `arc_stats`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A snapshot of the cache statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArcStats {
+    /// The current size in bytes (sum of the logical sizes of cached buffers).
+    pub size: u64,
+    /// The target size in bytes (the eviction limit).
+    pub target: u64,
+    /// The number of cached buffers (placeholders included).
+    pub buffers: usize,
+    /// `buf_hold` calls that found data (hits).
+    pub hits: u64,
+    /// `buf_hold` calls that found no data (misses).
+    pub misses: u64,
+    /// Buffers freed by eviction.
+    pub evictions: u64,
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ArcCache (the C `arc_t`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The ARC buffer cache (the C `arc_t`): the `zbookmark → BufHdr` hash, the
+/// LRU order, the size accounting against a target, and the read / write /
+/// eviction paths (see the module docs).
+pub struct ArcCache {
+    inner: Mutex<ArcInner>,
+}
+
+/// The lock-guarded cache state.
+struct ArcInner {
+    /// `zbookmark → BufHdr` (the C `arc_hash`).
+    hash: BTreeMap<Zbookmark, Box<BufHdr>>,
+    /// LRU order: `(seq, bookmark) → ()`; the smallest sequence is the least
+    /// recently touched.
+    lru: BTreeMap<(u64, Zbookmark), ()>,
+    /// The monotonically increasing touch sequence.
+    seq: u64,
+    /// The sum of the logical sizes of the cached buffers (C `arc_size`).
+    size: u64,
+    /// The eviction limit in bytes (C `arc_target`; the MVP is a fixed
+    /// parameter — the `zfs_arc_*` tunables are a deferred knob).
+    target: u64,
+    /// Statistics counters.
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl ArcInner {
+    /// Move `zb` to the most-recently-touched position in the LRU order.
+    fn touch(&mut self, zb: Zbookmark) {
+        let old = self.hash.get(&zb).map(|h| h.lru_seq);
+        if let Some(s) = old {
+            self.lru.remove(&(s, zb));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        if let Some(hdr) = self.hash.get_mut(&zb) {
+            hdr.lru_seq = self.seq;
+        }
+        self.lru.insert((self.seq, zb), ());
+    }
+
+    /// The oldest evictable buffer (oldest first): unreferenced, unfrozen,
+    /// and not dirty (the MVP evicts clean buffers only — a dirty buffer is
+    /// skipped, PLAN §4.5).
+    fn oldest_evictable(&self) -> Option<Zbookmark> {
+        self.lru
+            .iter()
+            .find_map(|((_, zb), _)| match self.hash.get(zb) {
+                Some(hdr) if hdr.hold_count == 0 && !hdr.frozen && hdr.state != BufState::Dirty => {
+                    Some(*zb)
+                }
+                _ => None,
+            })
+    }
+
+    /// Free evictable buffers (oldest first) until `size <= limit`.
+    /// Returns the bytes freed.
+    fn evict_locked(&mut self, limit: u64) -> u64 {
+        let mut freed = 0;
+        while self.size > limit {
+            let Some(zb) = self.oldest_evictable() else {
+                break; // everything is held / frozen / dirty — nothing to free
+            };
+            let Some(hdr) = self.hash.remove(&zb) else {
+                break;
+            };
+            self.lru.remove(&(hdr.lru_seq, zb));
+            self.size = self.size.saturating_sub(hdr.lsize);
+            self.evictions += 1;
+            freed += hdr.lsize;
+        }
+        freed
+    }
+}
+
+impl ArcCache {
+    /// Create a new ARC cache with an eviction target of `target` bytes.
+    #[must_use]
+    pub fn new(target: u64) -> Self {
+        Self {
+            inner: Mutex::new(ArcInner {
+                hash: BTreeMap::new(),
+                lru: BTreeMap::new(),
+                seq: 0,
+                size: 0,
+                target,
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+            }),
+        }
+    }
+
+    // -- accounting ----------------------------------------------------
+
+    /// The current cache size in bytes (C `arc_size`).
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.inner.lock().size
+    }
+
+    /// The eviction target in bytes (C `arc_target`).
+    #[must_use]
+    pub fn target(&self) -> u64 {
+        self.inner.lock().target
+    }
+
+    /// Set the eviction target (C `arc_adjust_tunables`); if the cache is
+    /// now over target, evict immediately.
+    pub fn set_target(&self, target: u64) {
+        let mut inner = self.inner.lock();
+        inner.target = target;
+        inner.evict_locked(target);
+    }
+
+    /// A snapshot of the statistics (C `arc_stats`).
+    #[must_use]
+    pub fn stats(&self) -> ArcStats {
+        let inner = self.inner.lock();
+        ArcStats {
+            size: inner.size,
+            target: inner.target,
+            buffers: inner.hash.len(),
+            hits: inner.hits,
+            misses: inner.misses,
+            evictions: inner.evictions,
+        }
+    }
+
+    /// The number of cached buffers (placeholders included).
+    #[must_use]
+    pub fn buffers(&self) -> usize {
+        self.inner.lock().hash.len()
+    }
+
+    /// Returns `true` if a buffer with data is cached for `zb`.
+    #[must_use]
+    pub fn has_data(&self, zb: Zbookmark) -> bool {
+        match self.inner.lock().hash.get(&zb) {
+            Some(h) => h.data.is_some(),
+            None => false,
+        }
+    }
+
+    /// Returns `true` if the buffer for `zb` has outstanding references (C
+    /// `arc_buf_is_shared`).
+    #[must_use]
+    pub fn is_shared(&self, zb: Zbookmark) -> bool {
+        match self.inner.lock().hash.get(&zb) {
+            Some(h) => h.hold_count > 0,
+            None => false,
+        }
+    }
+
+    // -- references (the C `add_reference` / `del_reference`) ----------
+
+    /// Get or create the buffer for `zb` and take one reference (C
+    /// `arc_buf_hold`).
+    ///
+    /// A hit on a buffer with data counts as a hit; a miss (no header, or a
+    /// placeholder without data) counts as a miss. The returned [`Buf`] keeps
+    /// the buffer in the cache for its lifetime (eviction skips referenced
+    /// buffers) and releases the reference on drop.
+    #[must_use]
+    pub fn buf_hold(&self, zb: Zbookmark) -> Buf<'_> {
+        let mut inner = self.inner.lock();
+        let hit = match inner.hash.get_mut(&zb) {
+            Some(hdr) => {
+                hdr.hold_count += 1;
+                hdr.data.is_some()
+            }
+            None => {
+                let mut hdr = Box::new(BufHdr::new_missing(zb));
+                hdr.hold_count = 1; // this `Buf` is one reference
+                inner.hash.insert(zb, hdr);
+                false
+            }
+        };
+        inner.touch(zb);
+        if hit {
+            inner.hits += 1;
+        } else {
+            inner.misses += 1;
+        }
+        Buf { cache: self, zb }
+    }
+
+    /// Release one reference to the buffer for `zb` (C `del_reference`).
+    ///
+    /// # Panics
+    ///
+    /// Panics on a double release or a release of an unknown buffer
+    /// (a programming error — the C `del_reference` `PANIC`s too).
+    pub fn buf_rele(&self, zb: Zbookmark) {
+        let mut inner = self.inner.lock();
+        match inner.hash.get_mut(&zb) {
+            Some(hdr) => {
+                if hdr.hold_count == 0 {
+                    panic!("arc: double release of {zb}");
+                }
+                hdr.hold_count -= 1;
+            }
+            None => panic!("arc: release of unknown buffer {zb}"),
+        }
+    }
+
+    /// Remove the buffer for `zb` from the cache entirely (C
+    /// `arc_buf_free`, e.g. the block was freed on disk).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffer still has outstanding references.
+    pub fn buf_free(&self, zb: Zbookmark) {
+        let mut inner = self.inner.lock();
+        let Some(hdr) = inner.hash.remove(&zb) else {
+            return; // already gone — idempotent
+        };
+        if hdr.hold_count != 0 {
+            panic!(
+                "arc: freeing buffer {zb} with {} outstanding reference(s)",
+                hdr.hold_count
+            );
+        }
+        inner.lru.remove(&(hdr.lru_seq, zb));
+        inner.size = inner.size.saturating_sub(hdr.lsize);
+    }
+
+    /// Freeze the buffer for `zb` (C `arc_buf_freeze`): protect it from
+    /// eviction for the duration of a write.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no buffer for `zb`.
+    pub fn buf_freeze(&self, zb: Zbookmark) {
+        let mut inner = self.inner.lock();
+        match inner.hash.get_mut(&zb) {
+            Some(hdr) => hdr.frozen = true,
+            None => panic!("arc: freeze of unknown buffer {zb}"),
+        }
+    }
+
+    /// Thaw the buffer for `zb` (C `arc_buf_thaw`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no buffer for `zb`.
+    pub fn buf_thaw(&self, zb: Zbookmark) {
+        let mut inner = self.inner.lock();
+        match inner.hash.get_mut(&zb) {
+            Some(hdr) => hdr.frozen = false,
+            None => panic!("arc: thaw of unknown buffer {zb}"),
+        }
+    }
+
+    // -- eviction (clean-only, PLAN §4.5) ------------------------------
+
+    /// Evict clean, unreferenced, unfrozen buffers (oldest first) until
+    /// `size <= target` (C `arc_evict`). Returns the bytes freed.
+    ///
+    /// If every buffer is held / frozen / dirty, nothing is freed — the
+    /// cache stays over target rather than dropping live data.
+    #[must_use]
+    pub fn evict(&self) -> u64 {
+        let mut inner = self.inner.lock();
+        let target = inner.target;
+        inner.evict_locked(target)
+    }
+
+    /// Evict up to `bytes` of evictable data (oldest first; C
+    /// `arc_evict_by_data`, the space-reclaim used by the free path):
+    /// whole buffers are freed until the remaining cache size is below the
+    /// requested headroom, so the caller is guaranteed at least `bytes` of
+    /// free space (rounded up to whole buffers).
+    /// Returns the bytes actually freed.
+    #[must_use]
+    pub fn evict_by_data(&self, bytes: u64) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        let mut inner = self.inner.lock();
+        let limit = bytes.saturating_sub(1); // remaining size must be < bytes
+        inner.evict_locked(limit)
+    }
+
+    // -- the read path (the mirror hook, PLAN §4.2) --------------------
+
+    /// Read the block `zb` described by `bp` (C `arc_read` +
+    /// `arc_buf_hold` + `arc_read_done`).
+    ///
+    /// - **Hit** — the cached (already verified) bytes are returned.
+    /// - **Miss** — a [`Zio`] read is driven through
+    ///   [`Zio::execute`] (device transfer + decompress + checksum verify —
+    ///   the Layer 1 transform pipeline); on success the buffer is inserted
+    ///   and the verified bytes returned.
+    /// - **Failure** — the error propagates and the buffer is **never
+    ///   cached** (the mirror hook: a leg that fails verification must not
+    ///   poison the cache).
+    ///
+    /// A hole block (`bp.is_hole()`) reads as zeros without any I/O.
+    ///
+    /// A checksum this MVP does not compute (label / gang / zilog specials,
+    /// the salted checksums) is rejected with `ZioError::Io` — recognized,
+    /// never silently skipped.
+    #[must_use]
+    pub fn read(
+        &self,
+        zb: Zbookmark,
+        bp: &BlkPtr,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> Result<Vec<u8>, ZioError> {
+        // A hole block reads as zeros (the DMU contract) — no I/O, no cache.
+        if bp.is_hole() {
+            return Ok(vec![0u8; bp.lsize as usize]);
+        }
+
+        let buf = self.buf_hold(zb);
+        if let Some(data) = buf.data() {
+            return Ok(data); // hit — verified when it was inserted
+        }
+
+        // Miss: drive the ZIO read (device + decompress + verify checksum).
+        let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+        let offset = bp.blk_dva[0].offset;
+
+        let z = zio_read(txg, ZioPriority::SyncRead, offset, psize);
+        z.set_bp(*bp);
+        install_transforms(&z, bp)?;
+        let err = z.execute(executor);
+        if !err.is_ok() {
+            // The mirror hook: propagate the failure (e.g.
+            // `ZioError::BadChecksum`) and do **not** cache the buffer.
+            return Err(err);
+        }
+
+        let data = z.data_buf();
+        let final_bp = z.bp();
+        let bytes = data.as_flat();
+        self.commit(zb, data, &final_bp);
+        drop(buf); // release the reference before the over-target eviction
+        let _ = self.evict(); // the just-verified buffer is evictable now (PLAN §4.2)
+        Ok(bytes)
+    }
+
+    // -- the write path (write-through, PLAN §4.3) ---------------------
+
+    /// Write the block `zb` with the uncompressed `data` at the location in
+    /// `bp` (C `arc_write` + `arc_buf_fill` + `arc_write_done`),
+    /// **write-through**: the bytes are durable on the device before this
+    /// returns.
+    ///
+    /// The buffer is held and frozen for the duration (C `B_FREEZE`). On
+    /// success the cached buffer becomes the canonical copy and the final
+    /// [`BlkPtr`] (resolved `psize` / `compress` / `cksum` — the values to
+    /// store in the dnode) is returned. On failure the previous cached data
+    /// (if any) is left intact — an unverified buffer is never cached.
+    ///
+    /// `bp` must carry the destination DVAs, the checksum algorithm, the
+    /// compression request, and `bp.lsize` is taken from `data.len()`.
+    #[must_use]
+    pub fn write(
+        &self,
+        zb: Zbookmark,
+        bp: &BlkPtr,
+        data: &[u8],
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> Result<BlkPtr, ZioError> {
+        let buf = self.buf_hold(zb);
+        buf.freeze(); // protect the buffer for the duration of the write
+        let result = self.write_inner(zb, bp, data, txg, executor);
+        buf.thaw();
+        drop(buf); // release the reference before the over-target eviction
+        let _ = self.evict(); // the just-written buffer is evictable now (PLAN §4.3)
+        result
+    }
+
+    /// The write body (called with the buffer held + frozen).
+    fn write_inner(
+        &self,
+        zb: Zbookmark,
+        bp: &BlkPtr,
+        data: &[u8],
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> Result<BlkPtr, ZioError> {
+        let lsize = data.len() as u64;
+        let offset = bp.blk_dva[0].offset;
+        let mut zbp = *bp;
+        zbp.lsize = lsize;
+
+        let z = zio_write(txg, ZioPriority::SyncWrite, offset, lsize);
+        z.set_bp(zbp);
+        z.set_data(data);
+        install_transforms(&z, bp)?;
+        let err = z.execute(executor);
+        if !err.is_ok() {
+            // The on-disk state is unchanged: keep the previous cached data
+            // (if any) and drop the new (unverified) data.
+            return Err(err);
+        }
+
+        // Write-through succeeded: the on-disk state is durable and the
+        // cached buffer is now the canonical in-memory copy. `final_bp`
+        // carries the resolved `psize` / `compress` / `cksum`.
+        let final_bp = z.bp();
+        self.commit(zb, ZioBuf::from_vec(data.to_vec()), &final_bp);
+        Ok(final_bp)
+    }
+
+    // -- internals -----------------------------------------------------
+
+    /// Insert / refresh the buffer for `zb` with `data` and the resolved
+    /// metadata in `bp`.
+    ///
+    /// The caller keeps the cache within the target **after** releasing its
+    /// reference (see [`ArcCache::read`] / [`ArcCache::write`]): the
+    /// just-committed buffer must be evictable, because write-through (the
+    /// bytes are already durable on the device) and a verified read (the
+    /// bytes are already returned to the caller) make dropping the cached
+    /// copy safe when older buffers cannot be evicted.
+    fn commit(&self, zb: Zbookmark, data: ZioBuf, bp: &BlkPtr) {
+        let mut inner = self.inner.lock();
+        let lsize = if bp.lsize != 0 {
+            bp.lsize
+        } else {
+            data.len() as u64
+        };
+        let old_lsize = inner.hash.get(&zb).map(|h| h.lsize).unwrap_or(0);
+        let checksum = bp.checksum_typed().unwrap_or(ZioChecksum::Off);
+        let compress = bp.compress_typed().unwrap_or(ZioCompress::Off);
+        if let Some(hdr) = inner.hash.get_mut(&zb) {
+            hdr.lsize = lsize;
+            hdr.psize = bp.psize;
+            hdr.checksum = checksum;
+            hdr.byteorder = bp.should_byteswap();
+            hdr.cksum = bp.cksum;
+            hdr.compress = compress;
+            hdr.state = BufState::Clean;
+            hdr.data = Some(data);
+        } else {
+            let mut hdr = Box::new(BufHdr::new_missing(zb));
+            hdr.lsize = lsize;
+            hdr.psize = bp.psize;
+            hdr.checksum = checksum;
+            hdr.byteorder = bp.should_byteswap();
+            hdr.cksum = bp.cksum;
+            hdr.compress = compress;
+            hdr.state = BufState::Clean;
+            hdr.data = Some(data);
+            inner.hash.insert(zb, hdr);
+        }
+        inner.size = inner.size.saturating_sub(old_lsize).saturating_add(lsize);
+        inner.touch(zb);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Buf (the C `arc_buf_t` — one holder reference)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A holder reference to an ARC buffer (C `arc_buf_t`): one reference taken
+/// by [`ArcCache::buf_hold`], released automatically on drop (C
+/// `del_reference`).
+///
+/// While a [`Buf`] is live, its buffer is guaranteed to remain in the cache
+/// (eviction skips referenced buffers), so reading the data below is safe.
+pub struct Buf<'a> {
+    cache: &'a ArcCache,
+    zb: Zbookmark,
+}
+
+impl<'a> Buf<'a> {
+    /// The block address this buffer caches (the C `b_bookmark`).
+    #[must_use]
+    pub const fn bookmark(&self) -> Zbookmark {
+        self.zb
+    }
+
+    /// The block bytes (uncompressed), if data is cached; `None` for a
+    /// placeholder header (the caller must fill it with a write).
+    #[must_use]
+    pub fn data(&self) -> Option<Vec<u8>> {
+        let inner = self.cache.inner.lock();
+        match inner.hash.get(&self.zb) {
+            Some(h) => h.data.as_ref().map(|d| d.as_flat()),
+            None => None,
+        }
+    }
+
+    /// Returns `true` if data is cached for this buffer.
+    #[must_use]
+    pub fn has_data(&self) -> bool {
+        self.data().is_some()
+    }
+
+    /// Logical (uncompressed) block size in bytes.
+    #[must_use]
+    pub fn lsize(&self) -> u64 {
+        self.field(|h| h.lsize)
+    }
+
+    /// Physical (on-disk) block size in bytes.
+    #[must_use]
+    pub fn psize(&self) -> u64 {
+        self.field(|h| h.psize)
+    }
+
+    /// The block's digest, over the uncompressed data (the C `b_cksum`).
+    #[must_use]
+    pub fn cksum(&self) -> ZioCksum {
+        self.field(|h| h.cksum)
+    }
+
+    /// The checksum algorithm.
+    #[must_use]
+    pub fn checksum(&self) -> ZioChecksum {
+        self.field(|h| h.checksum)
+    }
+
+    /// The stored compression.
+    #[must_use]
+    pub fn compress(&self) -> ZioCompress {
+        self.field(|h| h.compress)
+    }
+
+    /// Returns `true` while the buffer is frozen (a write in flight).
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        self.field(|h| h.frozen)
+    }
+
+    /// Freeze the buffer (protect it from eviction mid-write; C
+    /// `arc_buf_freeze`).
+    pub fn freeze(&self) {
+        self.cache.buf_freeze(self.zb);
+    }
+
+    /// Thaw the buffer (C `arc_buf_thaw`).
+    pub fn thaw(&self) {
+        self.cache.buf_thaw(self.zb);
+    }
+
+    /// Read one `Copy` field of the buffer (panics if it vanished — it
+    /// cannot: a referenced buffer is never evicted or freed).
+    fn field<R: Copy>(&self, f: impl FnOnce(&BufHdr) -> R) -> R {
+        let inner = self.cache.inner.lock();
+        match inner.hash.get(&self.zb) {
+            Some(h) => f(h),
+            None => panic!("arc: buffer {:?} vanished while referenced", self.zb),
+        }
+    }
+}
+
+impl Drop for Buf<'_> {
+    fn drop(&mut self) {
+        self.cache.buf_rele(self.zb);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ZIO transform installation
+// ─────────────────────────────────────────────────────────────────────
+
+/// Install the transform pipeline on `z` per the block pointer `bp`
+/// (C: the `zio_checksum_transform` / `zio_compress_transform` attachment in
+/// the read/write entry points).
+///
+/// The checksum transform is attached only when the block carries a checksum
+/// this MVP computes (the pool default `on` / `inherit` → fletcher4) — a
+/// block asking for a checksum the MVP does not compute is **rejected**
+/// (`ZioError::Io`) rather than silently read unchecked. The compression
+/// transform is attached whenever the block requests one (the ZIO layer
+/// resolves `on` / `inherit` → the pool default and rejects the rest).
+fn install_transforms(z: &Zio, bp: &BlkPtr) -> Result<(), ZioError> {
+    let checksum = bp.checksum_typed().ok_or(ZioError::Io)?;
+    match checksum {
+        ZioChecksum::Off => {}
+        c if arc_cksum_needed(c) => z.push_transform(ZioTransform::Checksum),
+        _ => return Err(ZioError::Io),
+    }
+    let compress = bp.compress_typed().ok_or(ZioError::Io)?;
+    if compress.needs_transform() {
+        z.push_transform(ZioTransform::Compress);
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests (the PLAN §6 green gate)
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+    use crate::chksum::fletcher4_compute;
+    use crate::io::zio::MockExecutor;
+
+    const TXG: Txg = Txg::from_u64(1);
+
+    fn zb(os: u64, obj: u64, level: u64, blkid: u64) -> Zbookmark {
+        Zbookmark::from_parts(os, obj, level, blkid)
+    }
+
+    /// A fletcher4 block pointer at `offset` of `lsize`, with the checksum
+    /// of `data` recorded.
+    fn fletcher4_bp(offset: u64, lsize: u64, data: &[u8]) -> BlkPtr {
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0].asize = lsize;
+        bp.blk_dva[0].offset = offset;
+        bp.blk_dva[0].vdev = 1;
+        bp.lsize = lsize;
+        bp.psize = lsize;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.cksum = fletcher4_compute(data);
+        bp.compress = ZioCompress::Off.as_u8();
+        bp
+    }
+
+    /// Prime the device with `data` at `offset` (a plain write, no
+    /// checksum transform).
+    fn prime_device(exec: &MockExecutor, offset: u64, data: &[u8]) {
+        let w = zio_write(TXG, ZioPriority::SyncWrite, offset, data.len() as u64);
+        w.set_data(data);
+        assert_eq!(w.execute(exec), ZioError::Ok);
+    }
+
+    // -- read path -----------------------------------------------------
+
+    #[test]
+    fn read_hit_returns_cached_bytes() {
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 3);
+        let data: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let bp = fletcher4_bp(0, 512, &data);
+        prime_device(&exec, 0, &data);
+
+        // First read: a miss — issues the ZIO, verifies the checksum,
+        // inserts, returns the bytes.
+        let got = arc.read(key, &bp, TXG, &exec).unwrap();
+        assert_eq!(got, data);
+        let s = arc.stats();
+        assert_eq!((s.hits, s.misses), (0, 1));
+        assert!(arc.has_data(key));
+
+        // Second read: a hit — the cached bytes, no device I/O.
+        let got2 = arc.read(key, &bp, TXG, &exec).unwrap();
+        assert_eq!(got2, data);
+        let s = arc.stats();
+        assert_eq!((s.hits, s.misses), (1, 1));
+    }
+
+    #[test]
+    fn read_miss_inserts_the_verified_buffer() {
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 4);
+        let data: Vec<u8> = (0..512u16).map(|i| ((i * 3) % 256) as u8).collect();
+        let bp = fletcher4_bp(0, 512, &data);
+        prime_device(&exec, 0, &data);
+
+        assert_eq!(arc.read(key, &bp, TXG, &exec), Ok(data.clone()));
+
+        // The inserted buffer carries the resolved metadata.
+        let b = arc.buf_hold(key);
+        assert_eq!(b.data(), Some(data.clone()));
+        assert_eq!(b.lsize(), 512);
+        assert_eq!(b.psize(), 512);
+        assert_eq!(b.cksum(), fletcher4_compute(&data));
+        assert_eq!(b.checksum(), ZioChecksum::Fletcher4);
+        assert_eq!(b.compress(), ZioCompress::Off);
+        assert_eq!(b.bookmark(), key);
+    }
+
+    #[test]
+    fn read_of_corrupt_block_fails_and_is_not_cached() {
+        // The mirror hook (PLAN §4.2): a buffer that fails checksum is
+        // dropped, never cached — a corrupt leg must not poison the cache.
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 5);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let bp = fletcher4_bp(0, 512, &data);
+        prime_device(&exec, 0, &data);
+
+        // Corrupt one byte on the device (the bad mirror leg).
+        exec.memory().lock().expect("mem")[20] ^= 0xFF;
+
+        let err = arc.read(key, &bp, TXG, &exec).unwrap_err();
+        assert_eq!(err, ZioError::BadChecksum);
+
+        // No cache poisoning: nothing cached for the key, no size
+        // accounting, and a fresh hold sees no data.
+        assert!(!arc.has_data(key));
+        assert_eq!(arc.stats().size, 0);
+        let b = arc.buf_hold(key);
+        assert_eq!(b.data(), None);
+    }
+
+    #[test]
+    fn hole_read_returns_zeros_without_io() {
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 0);
+        let mut bp = BlkPtr::ZERO; // a hole: the identity DVA is empty
+        bp.lsize = 512;
+
+        let got = arc.read(key, &bp, TXG, &exec).unwrap();
+        assert_eq!(got, vec![0u8; 512]);
+        assert!(!arc.has_data(key), "a hole must not be cached");
+    }
+
+    #[test]
+    fn unresolvable_checksum_is_rejected_on_read_and_write() {
+        // A checksum the MVP does not compute is rejected rather than
+        // silently skipped (recognized, never misread).
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 6);
+        let data = vec![0x55; 512];
+        let mut bp = fletcher4_bp(0, 512, &data);
+        bp.checksum = ZioChecksum::Skein.as_u8();
+
+        assert_eq!(arc.read(key, &bp, TXG, &exec), Err(ZioError::Io));
+        assert_eq!(arc.write(key, &bp, &data, TXG, &exec), Err(ZioError::Io));
+        assert!(!arc.has_data(key));
+        assert_eq!(arc.stats().size, 0);
+    }
+
+    // -- write path ----------------------------------------------------
+
+    #[test]
+    fn write_through_lands_bytes_byte_identical() {
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 8);
+        let data: Vec<u8> = (0..512u16).map(|i| ((i * 13) % 256) as u8).collect();
+        let bp = fletcher4_bp(1024, 512, &data);
+
+        let out_bp = arc.write(key, &bp, &data, TXG, &exec).unwrap();
+        assert_eq!(out_bp.cksum, fletcher4_compute(&data));
+        assert_eq!(out_bp.psize, 512);
+
+        // The on-device bytes are byte-identical to what was written.
+        let m = exec.memory();
+        let mem = m.lock().expect("mem");
+        assert_eq!(&mem[1024..1024 + 512], &data[..]);
+
+        // And the cache holds the canonical copy.
+        assert!(arc.has_data(key));
+        assert_eq!(arc.buf_hold(key).data(), Some(data));
+    }
+
+    #[test]
+    fn compress_roundtrip_preserves_uncompressed_checksum() {
+        // `fill` / `untransform` round-trip (PLAN §4.4): the compressed
+        // form is stored, but the checksum is over the **uncompressed**
+        // data and the read path returns the original bytes.
+        let exec = MockExecutor::new(64 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 9);
+        // A highly compressible 8 KiB block.
+        let data: Vec<u8> = (0..8192usize).map(|i| (i % 4) as u8).collect();
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0].asize = 8192;
+        bp.blk_dva[0].offset = 0;
+        bp.blk_dva[0].vdev = 1;
+        bp.lsize = 8192;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.cksum = fletcher4_compute(&data);
+        bp.compress = ZioCompress::On.as_u8(); // pool default → lz4
+
+        // Write: the stored form is compressed and smaller than the
+        // logical size.
+        let out_bp = arc.write(key, &bp, &data, TXG, &exec).unwrap();
+        assert_eq!(out_bp.compress, ZioCompress::Lz4.as_u8());
+        assert!(
+            out_bp.psize < 8192,
+            "a compressible block must be stored compressed"
+        );
+        assert_eq!(out_bp.lsize, 8192);
+        // The checksum is over the **uncompressed** data.
+        assert_eq!(out_bp.cksum, fletcher4_compute(&data));
+
+        // The on-device bytes are the compressed form, not the raw data.
+        {
+            let m = exec.memory();
+            let mem = m.lock().expect("mem");
+            let n = out_bp.psize as usize;
+            assert_ne!(&mem[..n], &data[..n]);
+        }
+
+        // Read it back: drop the cache first so the miss path (device +
+        // decompress + verify) is exercised.
+        arc.buf_free(key);
+        let got = arc.read(key, &out_bp, TXG, &exec).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn write_failure_leaves_previous_data_intact() {
+        // A failed write (the device refuses) must not replace the cached
+        // data with the unverified new data.
+        let exec = MockExecutor::new(512); // too small for the offset+size
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 10);
+        let data = vec![0x77; 512];
+        let good = fletcher4_bp(0, 512, &data);
+
+        // Cache the current data.
+        arc.write(key, &good, &data, TXG, &exec).unwrap();
+        assert!(arc.has_data(key));
+
+        // A write past the end of the device fails.
+        let bad = fletcher4_bp(1024, 512, &[0x88; 512]);
+        assert_eq!(
+            arc.write(key, &bad, &[0x88; 512], TXG, &exec),
+            Err(ZioError::Io)
+        );
+        // The cached data is still the old (verified) one.
+        assert_eq!(arc.buf_hold(key).data(), Some(data));
+    }
+
+    // -- eviction ------------------------------------------------------
+
+    #[test]
+    fn eviction_keeps_size_under_target_and_frees_oldest() {
+        let exec = MockExecutor::new(64 * 1024);
+        let arc = ArcCache::new(1024); // a tiny target
+        let data = vec![0x5A; 512];
+        let keys = [
+            zb(1, 0, 0, 0),
+            zb(1, 0, 0, 1),
+            zb(1, 0, 0, 2),
+            zb(1, 0, 0, 3),
+        ];
+
+        // A churn that repeatedly crosses the target (4 × 512 > 1024):
+        // the two oldest must be evicted, the two newest kept.
+        for (i, key) in keys.iter().enumerate() {
+            let bp = fletcher4_bp((i as u64) * 512, 512, &data);
+            arc.write(*key, &bp, &data, TXG, &exec).unwrap();
+            assert!(
+                arc.stats().size <= 1024,
+                "the size must never exceed the target"
+            );
+        }
+
+        assert!(!arc.has_data(keys[0]), "the oldest buffer must be evicted");
+        assert!(!arc.has_data(keys[1]));
+        assert!(arc.has_data(keys[2]));
+        assert!(arc.has_data(keys[3]));
+        let s = arc.stats();
+        assert_eq!(s.size, 1024, "the size accounting must be exact");
+        assert_eq!(s.evictions, 2);
+    }
+
+    #[test]
+    fn held_buffers_are_never_evicted() {
+        let exec = MockExecutor::new(64 * 1024);
+        let arc = ArcCache::new(512);
+        let data = vec![0x11; 512];
+        let k0 = zb(1, 0, 0, 0);
+        let k1 = zb(1, 0, 0, 1);
+
+        arc.write(k0, &fletcher4_bp(0, 512, &data), &data, TXG, &exec)
+            .unwrap(); // size 512
+
+        let held = arc.buf_hold(k0); // protect k0
+                                     // Writing k1 pushes the cache over target: k0 is referenced →
+                                     // skipped, so k1 itself is what gets evicted.
+        arc.write(k1, &fletcher4_bp(512, 512, &data), &data, TXG, &exec)
+            .unwrap();
+        assert!(
+            arc.has_data(k0),
+            "a referenced buffer must never be evicted"
+        );
+        assert!(!arc.has_data(k1));
+        assert_eq!(arc.stats().size, 512);
+
+        drop(held); // released → evictable again
+                    // (The cache is exactly at target, so a plain `evict()` — which runs
+                    // while `size > target`, PLAN §4.5 — has nothing to free. Shrink the
+                    // target to force the now-evictable buffer out.)
+        arc.set_target(0);
+        assert!(!arc.has_data(k0));
+        assert_eq!(arc.stats().size, 0);
+    }
+
+    #[test]
+    fn freeze_protects_a_mid_write_buffer_from_eviction() {
+        let exec = MockExecutor::new(64 * 1024);
+        let arc = ArcCache::new(512);
+        let data = vec![0x22; 512];
+        let k0 = zb(1, 0, 0, 0);
+        let k1 = zb(1, 0, 0, 1);
+
+        arc.write(k0, &fletcher4_bp(0, 512, &data), &data, TXG, &exec)
+            .unwrap(); // size 512
+
+        // Frozen → the over-target write of k1 can only evict k1.
+        let b = arc.buf_hold(k0);
+        b.freeze();
+        assert!(b.is_frozen());
+        arc.write(k1, &fletcher4_bp(512, 512, &data), &data, TXG, &exec)
+            .unwrap();
+        assert!(arc.has_data(k0), "a frozen buffer must never be evicted");
+        assert!(!arc.has_data(k1));
+        b.thaw();
+        drop(b);
+
+        // Unfrozen and unreferenced now: the next over-target write
+        // evicts k0.
+        arc.write(k1, &fletcher4_bp(512, 512, &data), &data, TXG, &exec)
+            .unwrap();
+        assert!(
+            !arc.has_data(k0),
+            "an unfrozen, unreferenced buffer is evictable"
+        );
+        assert!(arc.has_data(k1));
+    }
+
+    #[test]
+    fn evict_by_data_frees_up_to_requested_bytes() {
+        let exec = MockExecutor::new(64 * 1024);
+        let arc = ArcCache::new(1 << 20); // no automatic pressure
+        let data = vec![0x33; 512];
+        for i in 0..4u64 {
+            let key = zb(1, 0, 0, i);
+            arc.write(key, &fletcher4_bp(i * 512, 512, &data), &data, TXG, &exec)
+                .unwrap();
+        }
+        assert_eq!(arc.stats().size, 2048);
+
+        let freed = arc.evict_by_data(1000);
+        assert_eq!(freed, 1536, "frees whole buffers up to the request");
+        assert_eq!(arc.stats().size, 512);
+    }
+
+    #[test]
+    fn set_target_evicts_immediately() {
+        let exec = MockExecutor::new(64 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let data = vec![0x44; 512];
+        for i in 0..4u64 {
+            let key = zb(1, 0, 0, i);
+            arc.write(key, &fletcher4_bp(i * 512, 512, &data), &data, TXG, &exec)
+                .unwrap();
+        }
+        assert_eq!(arc.stats().size, 2048);
+
+        arc.set_target(512);
+        assert_eq!(arc.stats().size, 512);
+        assert_eq!(arc.stats().evictions, 3);
+        assert!(arc.has_data(zb(1, 0, 0, 3)));
+    }
+
+    #[test]
+    fn buf_free_releases_space_and_allows_reuse() {
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let key = zb(1, 7, 0, 11);
+        let data = vec![0x44; 512];
+        arc.write(key, &fletcher4_bp(0, 512, &data), &data, TXG, &exec)
+            .unwrap();
+        assert_eq!(arc.stats().size, 512);
+
+        arc.buf_free(key);
+        assert_eq!(arc.stats().size, 0, "the size accounting must stay exact");
+        assert!(!arc.has_data(key));
+
+        // The key can be reused with new data.
+        let data2 = vec![0x99; 512];
+        arc.write(key, &fletcher4_bp(0, 512, &data2), &data2, TXG, &exec)
+            .unwrap();
+        assert_eq!(arc.buf_hold(key).data(), Some(data2));
+    }
+
+    #[test]
+    #[should_panic(expected = "double release")]
+    fn double_release_panics() {
+        let arc = ArcCache::new(1024);
+        let key = zb(1, 7, 0, 12);
+        let b = arc.buf_hold(key);
+        drop(b); // first (RAII) release
+        arc.buf_rele(key); // second — a programming error
+    }
+
+    // -- no_std / threading invariants ---------------------------------
+
+    #[test]
+    fn arc_cache_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ArcCache>();
+        assert_send_sync::<BufHdr>();
+        assert_send_sync::<Buf<'static>>();
+    }
+
+    #[test]
+    fn concurrent_reads_writes_and_evictions_stay_consistent() {
+        // The K1 thread-safety gate: every read must return exactly what
+        // was written — hit, verified miss, or a re-read after eviction —
+        // and the size accounting must stay within the target.
+        let exec = std::sync::Arc::new(MockExecutor::new(1 << 20));
+        let arc = std::sync::Arc::new(ArcCache::new(64 * 1024));
+        let mut handles = Vec::new();
+        for t in 0..4u64 {
+            let exec = std::sync::Arc::clone(&exec);
+            let arc = std::sync::Arc::clone(&arc);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25u64 {
+                    let key = Zbookmark::from_parts(1, t, 0, i);
+                    let off = (t * 25 + i) * 512;
+                    let data = vec![((t * 25 + i) as u8) % 251; 512];
+                    let bp = fletcher4_bp(off, 512, &data);
+                    let written = arc.write(key, &bp, &data, TXG, &*exec).unwrap();
+                    let got = arc.read(key, &written, TXG, &*exec).unwrap();
+                    assert_eq!(got, data);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let s = arc.stats();
+        assert!(s.size <= s.target, "the cache must never exceed its target");
+        assert!(s.misses > 0 && s.hits > 0);
+    }
+}

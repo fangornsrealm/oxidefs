@@ -13,6 +13,8 @@
 //! - **`pool`** – pool-level data (state, configuration, statistics).
 //! - **`vdev`** – virtual-device (vdev) descriptors and configuration.
 //! - **`dataset`** – dataset / object-set descriptors.
+//! - **`zbookmark`** – the [`Zbookmark`] block address (`zbookmark_t`),
+//!   shared by the ARC (Layer 3) and DMU (Layer 4).
 //! - **`cabi`** – C-ABI-compatible ("C API") struct representations.  These
 //!   mirror the memory layout of the corresponding OpenZFS C structures so
 //!   they can be passed across the FFI boundary to the kernel module or
@@ -77,6 +79,7 @@ pub mod format;
 pub mod pool;
 pub mod types;
 pub mod vdev;
+pub mod zbookmark;
 
 // Convenience re-exports
 pub use dataset::DatasetState;
@@ -84,6 +87,7 @@ pub use error::{Error, OxideResult};
 pub use pool::PoolState;
 pub use types::{DatasetId, ObjId, PoolId, Txg, VdevId};
 pub use vdev::VdevState;
+pub use zbookmark::Zbookmark;
 
 /// The on-disk version of the pool label / transaction-group format that
 /// OxideFS currently reads and writes.
