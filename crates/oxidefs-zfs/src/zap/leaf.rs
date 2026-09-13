@@ -84,17 +84,15 @@ impl Leaf {
         let numchunks = leaf_numchunks(bs) as usize;
         let mut chunks = Vec::with_capacity(numchunks);
         for i in 0..numchunks {
-            chunks.push(Chunk {
-                free: ChunkFree {
-                    lf_type: ZAP_CHUNK_FREE,
-                    lf_pad: [0u8; 21],
-                    lf_next: if i + 1 < numchunks {
-                        (i + 1) as u16
-                    } else {
-                        CHAIN_END
-                    },
+            chunks.push(Chunk::Free(ChunkFree {
+                lf_type: ZAP_CHUNK_FREE,
+                lf_pad: [0u8; 21],
+                lf_next: if i + 1 < numchunks {
+                    (i + 1) as u16
+                } else {
+                    CHAIN_END
                 },
-            });
+            }));
         }
         Self {
             header: ZapLeafHeader::init(leaf_numchunks(bs), sort),
@@ -176,12 +174,10 @@ impl Leaf {
             (chunk as u32) < self.num_chunks(),
             "freelist chunk out of range"
         );
-        assert_eq!(
-            self.chunks[chunk as usize].ty(),
-            ZAP_CHUNK_FREE,
-            "freelist chunk not free"
-        );
-        let next = self.chunks[chunk as usize].as_free().lf_next;
+        let next = self.chunks[chunk as usize]
+            .as_free()
+            .expect("freelist chunk not free")
+            .lf_next;
         self.header.lh_freelist = next;
         self.header.lh_nfree -= 1;
         chunk
@@ -199,7 +195,7 @@ impl Leaf {
             lf_pad: [0u8; 21],
             lf_next: next,
         };
-        self.chunks[chunk as usize].free = fr;
+        self.chunks[chunk as usize] = Chunk::Free(fr);
         self.header.lh_freelist = chunk;
         self.header.lh_nfree += 1;
     }
@@ -251,7 +247,7 @@ impl Leaf {
             if i + 1 < ids.len() {
                 a.la_next = ids[i + 1];
             }
-            self.chunks[c as usize].array = a;
+            self.chunks[c as usize] = Chunk::Array(a);
         }
         ids[0]
     }
@@ -261,7 +257,9 @@ impl Leaf {
         let mut src: Vec<[u8; 21]> = Vec::new();
         let mut c = chunk;
         loop {
-            let a = self.chunks[c as usize].as_array();
+            let a = self.chunks[c as usize]
+                .as_array()
+                .expect("array chunk not array");
             src.push(a.la_array);
             if a.la_next == CHAIN_END {
                 break;
@@ -281,7 +279,7 @@ impl Leaf {
             if i + 1 < new_ids.len() {
                 na.la_next = new_ids[i + 1];
             }
-            nl.chunks[nc as usize].array = na;
+            nl.chunks[nc as usize] = Chunk::Array(na);
         }
         new_ids[0]
     }
@@ -293,14 +291,17 @@ impl Leaf {
         let mut c = chunk;
         let mut first = true;
         loop {
-            let next = self.chunks[c as usize].as_array().la_next;
+            let next = self.chunks[c as usize]
+                .as_array()
+                .expect("array chunk not array")
+                .la_next;
             let at_tail = next == CHAIN_END;
             let fr = ChunkFree {
                 lf_type: ZAP_CHUNK_FREE,
                 lf_pad: [0u8; 21],
                 lf_next: if at_tail { oldfree } else { next },
             };
-            self.chunks[c as usize].free = fr;
+            self.chunks[c as usize] = Chunk::Free(fr);
             self.header.lh_nfree += 1;
             if first {
                 self.header.lh_freelist = c;
@@ -325,7 +326,9 @@ impl Leaf {
         let mut c = chunk;
         let mut remaining = numints as usize;
         while remaining > 0 {
-            let a = self.chunks[c as usize].as_array();
+            let a = self.chunks[c as usize]
+                .as_array()
+                .expect("array chunk not array");
             for &b in a.la_array.iter() {
                 value = (value << 8) | b as u64;
                 byten += 1;
@@ -374,7 +377,9 @@ impl Leaf {
             let mut in_use = false;
             let mut c = self.hash[bucket];
             while c != CHAIN_END {
-                let e = self.chunks[c as usize].as_entry();
+                let e = self.chunks[c as usize]
+                    .as_entry()
+                    .expect("hash chain chunk not entry");
                 if e.le_hash == h && e.le_cd == cd {
                     in_use = true;
                     break;
@@ -402,7 +407,9 @@ impl Leaf {
         let mut c = self.hash[bucket];
         let mut prev = CHAIN_END;
         while c != CHAIN_END {
-            let e = self.chunks[c as usize].as_entry();
+            let e = self.chunks[c as usize]
+                .as_entry()
+                .expect("hash chain chunk not entry");
             if e.le_hash == h
                 && self.array_match(key, intlen, e.le_name_chunk, e.le_name_numints as u64)
             {
@@ -429,35 +436,45 @@ impl Leaf {
     /// (the entry chunk itself is a `ZAP_CHUNK_ENTRY`, not an array).
     #[must_use]
     pub fn entry_value(&self, loc: &EntryLoc) -> u64 {
-        let le = self.chunks[loc.chunk as usize].as_entry();
+        let le = self.chunks[loc.chunk as usize]
+            .as_entry()
+            .expect("entry chunk not entry");
         self.array_read_u64(le.le_value_chunk)
     }
 
     /// Overwrite the value of a located entry (C `zap_entry_update`; the MVP's
     /// value is always one u64, so no chunk-count delta).
     pub fn entry_update(&mut self, loc: &EntryLoc, value: u64) -> OxideResult<()> {
-        let le = self.chunks[loc.chunk as usize].as_entry();
+        let le = *self.chunks[loc.chunk as usize]
+            .as_entry()
+            .expect("entry chunk not entry");
         self.array_free(le.le_value_chunk);
         let vc = self.array_create(&value.to_le_bytes(), 8, 1);
         let mut new_le = le;
         new_le.le_value_chunk = vc;
         new_le.le_value_numints = 1;
         new_le.le_value_intlen = 8;
-        self.chunks[loc.chunk as usize].entry = new_le;
+        self.chunks[loc.chunk as usize] = Chunk::Entry(new_le);
         Ok(())
     }
 
     /// Remove a located entry, freeing its value, name, and entry chunk
     /// (C `zap_entry_remove`).
     pub fn entry_remove(&mut self, loc: &EntryLoc) {
-        let le = self.chunks[loc.chunk as usize].as_entry();
+        // Copy the entry out (it is `Copy`) so we don't hold a borrow into
+        // `self.chunks` while we mutate the table below.
+        let le = *self.chunks[loc.chunk as usize]
+            .as_entry()
+            .expect("entry chunk not entry");
         let next = le.le_next;
         if loc.prev == CHAIN_END {
             self.hash[loc.bucket as usize] = next;
         } else {
-            let mut pe = self.chunks[loc.prev as usize].as_entry();
+            let mut pe = *self.chunks[loc.prev as usize]
+                .as_entry()
+                .expect("prev chunk not entry");
             pe.le_next = next;
-            self.chunks[loc.prev as usize].entry = pe;
+            self.chunks[loc.prev as usize] = Chunk::Entry(pe);
         }
         // Free in the opposite order to allocation to reduce fragmentation.
         self.array_free(le.le_value_chunk);
@@ -524,7 +541,9 @@ impl Leaf {
         let mut c = self.hash[bucket as usize];
         let mut prev = CHAIN_END;
         while c != CHAIN_END {
-            let e = self.chunks[c as usize].as_entry();
+            let e = self.chunks[c as usize]
+                .as_entry()
+                .expect("hash chain chunk not entry");
             if c == chunk {
                 break;
             }
@@ -553,7 +572,9 @@ impl Leaf {
         let mut pos = self.hash[bucket];
         let mut prev: u16 = CHAIN_END;
         while pos != CHAIN_END {
-            let e = self.chunks[pos as usize].as_entry();
+            let e = self.chunks[pos as usize]
+                .as_entry()
+                .expect("hash chain chunk not entry");
             if e.le_cd > le.le_cd {
                 break;
             }
@@ -565,22 +586,26 @@ impl Leaf {
         if prev == CHAIN_END {
             self.hash[bucket] = entry;
         } else {
-            let mut pe = self.chunks[prev as usize].as_entry();
+            let mut pe = *self.chunks[prev as usize]
+                .as_entry()
+                .expect("prev chunk not entry");
             pe.le_next = entry;
-            self.chunks[prev as usize].entry = pe;
+            self.chunks[prev as usize] = Chunk::Entry(pe);
         }
-        self.chunks[entry as usize].entry = new_le;
+        self.chunks[entry as usize] = Chunk::Entry(new_le);
     }
 
     /// Copy an entry (and its name / value arrays) from this leaf to `nl`,
     /// freeing it from this one (C `zap_leaf_transfer_entry`).
     pub fn transfer_entry(&mut self, entry: u16, nl: &mut Leaf) {
-        let le = self.chunks[entry as usize].as_entry();
+        let le = *self.chunks[entry as usize]
+            .as_entry()
+            .expect("entry chunk not entry");
         let nchunk = nl.chunk_alloc();
         let mut nle = le;
         nle.le_name_chunk = self.array_copy(le.le_name_chunk, nl);
         nle.le_value_chunk = self.array_copy(le.le_value_chunk, nl);
-        nl.chunks[nchunk as usize].entry = nle;
+        nl.chunks[nchunk as usize] = Chunk::Entry(nle);
         nl.rehash_entry(&nle, nchunk);
 
         // Free from the old leaf, in the opposite order to reduce fragmentation.
@@ -614,7 +639,9 @@ impl Leaf {
             .filter(|&i| self.chunks[i as usize].ty() == ZAP_CHUNK_ENTRY)
             .collect();
         for &i in &entries {
-            let le = self.chunks[i as usize].as_entry();
+            let le = *self.chunks[i as usize]
+                .as_entry()
+                .expect("entry chunk not entry");
             if le.le_hash & (1u64 << bit) != 0 {
                 self.transfer_entry(i, nl);
             } else {
@@ -629,10 +656,7 @@ impl Leaf {
     pub fn iter_entries<'l>(&'l self) -> impl Iterator<Item = (u64, u32, Vec<u8>, u64)> + 'l {
         (0..self.num_chunks() as u16).filter_map(move |i| {
             let c = &self.chunks[i as usize];
-            if c.ty() != ZAP_CHUNK_ENTRY {
-                return None;
-            }
-            let e = c.as_entry();
+            let e = c.as_entry()?;
             let name = self.array_read(e.le_name_chunk, 1, e.le_name_numints as u64);
             let value = self.array_read_u64(e.le_value_chunk);
             Some((e.le_hash, e.le_cd, name, value))

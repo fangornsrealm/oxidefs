@@ -484,66 +484,119 @@ pub struct ChunkFree {
     pub lf_next: u16,
 }
 
-/// `zap_leaf_chunk_t` — the 24-byte leaf chunk (a C union; all three variants
-/// are exactly 24 bytes and share `type` at byte 0).
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub union Chunk {
-    pub entry: ChunkEntry,
-    pub array: ChunkArray,
-    pub free: ChunkFree,
+/// `zap_leaf_chunk_t` — the 24-byte leaf chunk (the C `zap_leaf_chunk_t`
+/// union, modelled as a tagged `#[repr(u8)]` enum).
+///
+/// The three C variants all share the discriminant at byte 0 (`le_type` /
+/// `la_type` / `lf_type`) and are exactly 24 bytes. We model that as a
+/// normal Rust enum: the *variant* is the tag (checked by the compiler on
+/// construction, unlike the C union whose active-variant invariant is the
+/// caller's responsibility), and `from_raw` / `to_raw` bridge to the exact
+/// 24-byte on-disk form. Reading a chunk therefore has **no `unsafe`** —
+/// the tag is matched, and the payload is re-read field-by-field from the
+/// raw bytes in native order (matching the C little-endian layout).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Chunk {
+    /// `ZAP_CHUNK_ENTRY` — an entry chunk.
+    Entry(ChunkEntry) = ZAP_CHUNK_ENTRY,
+    /// `ZAP_CHUNK_ARRAY` — an array chunk.
+    Array(ChunkArray) = ZAP_CHUNK_ARRAY,
+    /// `ZAP_CHUNK_FREE` — a free-list chunk.
+    Free(ChunkFree) = ZAP_CHUNK_FREE,
 }
 
 impl core::fmt::Debug for Chunk {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // SAFETY: reading the first byte is safe; it selects the variant.
-        let ty = unsafe { self.entry.le_type };
-        match ty {
-            ZAP_CHUNK_ENTRY => f.debug_struct("ChunkEntry").finish_non_exhaustive(),
-            ZAP_CHUNK_ARRAY => f.debug_struct("ChunkArray").finish_non_exhaustive(),
-            _ => f.debug_struct("ChunkFree").finish_non_exhaustive(),
+        match self {
+            Chunk::Entry(e) => f.debug_tuple("Chunk::Entry").field(e).finish(),
+            Chunk::Array(a) => f.debug_tuple("Chunk::Array").field(a).finish(),
+            Chunk::Free(fr) => f.debug_tuple("Chunk::Free").field(fr).finish(),
         }
     }
 }
 
+impl core::fmt::Display for Chunk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Chunk::Entry(_) => write!(f, "entry"),
+            Chunk::Array(_) => write!(f, "array"),
+            Chunk::Free(_) => write!(f, "free"),
+        }
+    }
+}
+
+// Little-endian integer reads/writes against the 24-byte chunk form (the C
+// on-disk layout is little-endian). These are the only places the raw bytes
+// are interpreted, and they are pure (no `unsafe`: `u8` slices, `u16/u32/u64`
+// have no validity invariants).
+fn u16_at(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+fn u16_into(b: &mut [u8], v: u16) {
+    b.copy_from_slice(&v.to_le_bytes());
+}
+fn u32_at(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+fn u32_into(b: &mut [u8], v: u32) {
+    b.copy_from_slice(&v.to_le_bytes());
+}
+fn u64_at(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+fn u64_into(b: &mut [u8], v: u64) {
+    b.copy_from_slice(&v.to_le_bytes());
+}
+
 impl Chunk {
-    /// The chunk type (byte 0; identical across all variants).
+    /// The chunk's type tag (byte 0; identical across all three C variants).
     #[must_use]
     pub fn ty(&self) -> u8 {
-        // SAFETY: `le_type`/`la_type`/`lf_type` all occupy byte 0.
-        unsafe { self.entry.le_type }
+        match self {
+            Chunk::Entry(_) => ZAP_CHUNK_ENTRY,
+            Chunk::Array(_) => ZAP_CHUNK_ARRAY,
+            Chunk::Free(_) => ZAP_CHUNK_FREE,
+        }
     }
 
-    /// The active variant as an entry (asserts `ZAP_CHUNK_ENTRY`).
+    /// The entry payload, or `None` if this chunk is not an entry.
+    ///
+    /// Unlike the old union's `debug_assert!`, a mis-tagged access is now
+    /// a simple `None` rather than UB / a stripped assertion.
     #[must_use]
-    pub fn as_entry(&self) -> ChunkEntry {
-        debug_assert_eq!(self.ty(), ZAP_CHUNK_ENTRY, "chunk is not an entry");
-        // SAFETY: caller asserts the active variant.
-        unsafe { self.entry }
+    pub fn as_entry(&self) -> Option<&ChunkEntry> {
+        match self {
+            Chunk::Entry(e) => Some(e),
+            _ => None,
+        }
     }
 
-    /// The active variant as an array (asserts `ZAP_CHUNK_ARRAY`).
+    /// The array payload, or `None` if this chunk is not an array.
     #[must_use]
-    pub fn as_array(&self) -> ChunkArray {
-        debug_assert_eq!(self.ty(), ZAP_CHUNK_ARRAY, "chunk is not an array");
-        // SAFETY: caller asserts the active variant.
-        unsafe { self.array }
+    pub fn as_array(&self) -> Option<&ChunkArray> {
+        match self {
+            Chunk::Array(a) => Some(a),
+            _ => None,
+        }
     }
 
-    /// The active variant as a free chunk (asserts `ZAP_CHUNK_FREE`).
+    /// The free payload, or `None` if this chunk is not a free chunk.
     #[must_use]
-    pub fn as_free(&self) -> ChunkFree {
-        debug_assert_eq!(self.ty(), ZAP_CHUNK_FREE, "chunk is not free");
-        // SAFETY: caller asserts the active variant.
-        unsafe { self.free }
+    pub fn as_free(&self) -> Option<&ChunkFree> {
+        match self {
+            Chunk::Free(fr) => Some(fr),
+            _ => None,
+        }
     }
 
     /// Byte-swap the chunk (C `zap_leaf_byteswap`'s per-chunk portion).
+    ///
+    /// Dispatches on the enum variant — there is no "active variant"
+    /// invariant for the caller to uphold, and no cross-variant write.
     pub fn byteswap(&mut self) {
-        match self.ty() {
-            ZAP_CHUNK_ENTRY => {
-                // SAFETY: active variant is entry.
-                let mut e = unsafe { self.entry };
+        match self {
+            Chunk::Entry(e) => {
                 e.le_next = e.le_next.swap_bytes();
                 e.le_name_chunk = e.le_name_chunk.swap_bytes();
                 e.le_name_numints = e.le_name_numints.swap_bytes();
@@ -551,48 +604,123 @@ impl Chunk {
                 e.le_value_numints = e.le_value_numints.swap_bytes();
                 e.le_cd = e.le_cd.swap_bytes();
                 e.le_hash = e.le_hash.swap_bytes();
-                // Same size; restores the active variant.
-                self.entry = e;
             }
-            ZAP_CHUNK_ARRAY => {
-                // SAFETY: active variant is array.
-                let mut a = unsafe { self.array };
+            Chunk::Array(a) => {
                 a.la_next = a.la_next.swap_bytes();
                 // la_array is payload bytes — order-agnostic, left as-is.
-                // Same size; restores the active variant.
-                self.array = a;
             }
-            ZAP_CHUNK_FREE => {
-                // SAFETY: active variant is free.
-                let mut fr = unsafe { self.free };
+            Chunk::Free(fr) => {
                 fr.lf_next = fr.lf_next.swap_bytes();
                 // lf_pad is reserved — left as-is.
-                // Same size; restores the active variant.
-                self.free = fr;
             }
-            _ => {}
         }
     }
 
-    /// Serialize the 24-byte chunk (a raw copy; the active variant is
-    /// determined by byte 0 on the read side).
+    /// Serialize to the 24-byte on-disk form (the C `zap_leaf_chunk_t`
+    /// little-endian layout). The tag byte is the variant's value; the
+    /// payload follows the exact field offsets the C struct prescribes.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 24] {
+    pub fn to_raw(&self) -> [u8; 24] {
         let mut out = [0u8; 24];
-        // SAFETY: all three variants are exactly 24 bytes; a raw copy of the
-        // 24-byte blob is well-formed (u8/u16/u32/u64 have no validity
-        // invariants).
-        unsafe {
-            core::ptr::copy_nonoverlapping(self as *const Self as *const u8, out.as_mut_ptr(), 24);
+        match self {
+            Chunk::Entry(ChunkEntry {
+                le_type: _,
+                le_value_intlen,
+                le_next,
+                le_name_chunk,
+                le_name_numints,
+                le_value_chunk,
+                le_value_numints,
+                le_cd,
+                le_hash,
+            }) => {
+                out[0] = ZAP_CHUNK_ENTRY;
+                out[1] = *le_value_intlen;
+                u16_into(&mut out[2..4], *le_next);
+                u16_into(&mut out[4..6], *le_name_chunk);
+                u16_into(&mut out[6..8], *le_name_numints);
+                u16_into(&mut out[8..10], *le_value_chunk);
+                u16_into(&mut out[10..12], *le_value_numints);
+                u32_into(&mut out[12..16], *le_cd);
+                u64_into(&mut out[16..24], *le_hash);
+            }
+            Chunk::Array(ChunkArray {
+                la_type: _,
+                la_array,
+                la_next,
+            }) => {
+                out[0] = ZAP_CHUNK_ARRAY;
+                out[1..22].copy_from_slice(la_array);
+                u16_into(&mut out[22..24], *la_next);
+            }
+            Chunk::Free(ChunkFree {
+                lf_type: _,
+                lf_pad,
+                lf_next,
+            }) => {
+                out[0] = ZAP_CHUNK_FREE;
+                out[1..22].copy_from_slice(lf_pad);
+                u16_into(&mut out[22..24], *lf_next);
+            }
         }
         out
     }
 
-    /// Reconstruct the 24-byte chunk from a raw copy.
+    /// The [`Self::to_raw`] form as a slice (convenience for the block
+    /// serializers, which `extend_from_slice`).
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 24] {
+        self.to_raw()
+    }
+
+    /// Reconstruct a chunk from its 24-byte on-disk form.
+    ///
+    /// The tag byte selects the variant, so a corrupted tag (anything other
+    /// than the three `ZAP_CHUNK_*` values) is read as `Free` with the
+    /// remaining 23 bytes as pad + next — mirroring the C code, which
+    /// likewise only special-cases the three tag values.
+    pub fn from_raw(bytes: &[u8]) -> Self {
+        assert_eq!(bytes.len(), 24, "chunk blob must be 24 bytes");
+        match bytes[0] {
+            ZAP_CHUNK_ENTRY => Chunk::Entry(ChunkEntry {
+                le_type: ZAP_CHUNK_ENTRY,
+                le_value_intlen: bytes[1],
+                le_next: u16_at(&bytes[2..4]),
+                le_name_chunk: u16_at(&bytes[4..6]),
+                le_name_numints: u16_at(&bytes[6..8]),
+                le_value_chunk: u16_at(&bytes[8..10]),
+                le_value_numints: u16_at(&bytes[10..12]),
+                le_cd: u32_at(&bytes[12..16]),
+                le_hash: u64_at(&bytes[16..24]),
+            }),
+            ZAP_CHUNK_ARRAY => {
+                let mut la_array = [0u8; 21];
+                la_array.copy_from_slice(&bytes[1..22]);
+                Chunk::Array(ChunkArray {
+                    la_type: ZAP_CHUNK_ARRAY,
+                    la_array,
+                    la_next: u16_at(&bytes[22..24]),
+                })
+            }
+            // ZAP_CHUNK_FREE and any unrecognised tag: the C code treats
+            // "not entry, not array" as a free chunk (23 reserved bytes +
+            // next). Preserve the raw bytes so a round-trip is stable.
+            _ => {
+                let mut lf_pad = [0u8; 21];
+                lf_pad.copy_from_slice(&bytes[1..22]);
+                Chunk::Free(ChunkFree {
+                    lf_type: ZAP_CHUNK_FREE,
+                    lf_pad,
+                    lf_next: u16_at(&bytes[22..24]),
+                })
+            }
+        }
+    }
+
+    /// The [`Self::from_raw`] form, named for the existing `from_bytes`
+    /// convention used by the other leaf-block ABI types.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        assert_eq!(bytes.len(), 24);
-        // SAFETY: valid 24-byte chunk blob; POD variants.
-        unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const Self) }
+        Self::from_raw(bytes)
     }
 }
 
@@ -681,7 +809,40 @@ mod tests {
         assert_eq!(mem::size_of::<ChunkEntry>(), ZAP_LEAF_CHUNKSIZE as usize);
         assert_eq!(mem::size_of::<ChunkArray>(), ZAP_LEAF_CHUNKSIZE as usize);
         assert_eq!(mem::size_of::<ChunkFree>(), ZAP_LEAF_CHUNKSIZE as usize);
-        assert_eq!(mem::size_of::<Chunk>(), ZAP_LEAF_CHUNKSIZE as usize);
+        // The enum's *on-disk* form is 24 bytes for every variant (the
+        // in-memory enum is sized by Rust, not the C layout).
+        let e = Chunk::Entry(ChunkEntry {
+            le_type: ZAP_CHUNK_ENTRY,
+            le_value_intlen: 8,
+            le_next: 1,
+            le_name_chunk: 2,
+            le_name_numints: 3,
+            le_value_chunk: 4,
+            le_value_numints: 5,
+            le_cd: 0x1122_3344,
+            le_hash: 0x0123_4567_89ab_cdef,
+        });
+        let a = Chunk::Array(ChunkArray {
+            la_type: ZAP_CHUNK_ARRAY,
+            la_array: [0xAB; 21],
+            la_next: 42,
+        });
+        let f = Chunk::Free(ChunkFree {
+            lf_type: ZAP_CHUNK_FREE,
+            lf_pad: [0; 21],
+            lf_next: 99,
+        });
+        assert_eq!(e.to_raw().len(), ZAP_LEAF_CHUNKSIZE as usize);
+        assert_eq!(a.to_raw().len(), ZAP_LEAF_CHUNKSIZE as usize);
+        assert_eq!(f.to_raw().len(), ZAP_LEAF_CHUNKSIZE as usize);
+        // Tag byte is the C variant value on the wire.
+        assert_eq!(e.to_raw()[0], ZAP_CHUNK_ENTRY);
+        assert_eq!(a.to_raw()[0], ZAP_CHUNK_ARRAY);
+        assert_eq!(f.to_raw()[0], ZAP_CHUNK_FREE);
+        // Round-trip: from_raw(to_raw(x)) == x.
+        assert_eq!(Chunk::from_raw(&e.to_raw()), e);
+        assert_eq!(Chunk::from_raw(&a.to_raw()), a);
+        assert_eq!(Chunk::from_raw(&f.to_raw()), f);
     }
 
     #[test]
@@ -778,57 +939,90 @@ mod tests {
 
     #[test]
     fn chunk_entry_byteswap_roundtrip() {
-        let mut c = Chunk {
-            entry: ChunkEntry {
-                le_type: ZAP_CHUNK_ENTRY,
-                le_value_intlen: 8,
-                le_next: 7,
-                le_name_chunk: 3,
-                le_name_numints: 9,
-                le_value_chunk: 5,
-                le_value_numints: 1,
-                le_cd: 0xABCD1234,
-                le_hash: 0x0123456789abcdef,
-            },
-        };
+        let mut c = Chunk::Entry(ChunkEntry {
+            le_type: ZAP_CHUNK_ENTRY,
+            le_value_intlen: 8,
+            le_next: 7,
+            le_name_chunk: 3,
+            le_name_numints: 9,
+            le_value_chunk: 5,
+            le_value_numints: 1,
+            le_cd: 0xABCD1234,
+            le_hash: 0x0123456789abcdef,
+        });
         let orig = c;
         c.byteswap();
         c.byteswap();
-        assert_eq!(
-            unsafe { c.entry },
-            unsafe { orig.entry },
-            "entry byteswap involution"
-        );
+        assert_eq!(c, orig, "entry byteswap involution");
     }
 
     #[test]
     fn chunk_array_byteswap_roundtrip() {
-        let mut c = Chunk {
-            array: ChunkArray {
-                la_type: ZAP_CHUNK_ARRAY,
-                la_array: [0xAB; 21],
-                la_next: 42,
-            },
-        };
+        let mut c = Chunk::Array(ChunkArray {
+            la_type: ZAP_CHUNK_ARRAY,
+            la_array: [0xAB; 21],
+            la_next: 42,
+        });
         let orig = c;
         c.byteswap();
         c.byteswap();
-        assert_eq!(unsafe { c.array }, unsafe { orig.array });
+        assert_eq!(c, orig);
     }
 
     #[test]
     fn chunk_free_byteswap_roundtrip() {
-        let mut c = Chunk {
-            free: ChunkFree {
-                lf_type: ZAP_CHUNK_FREE,
-                lf_pad: [0; 21],
-                lf_next: 99,
-            },
-        };
+        let mut c = Chunk::Free(ChunkFree {
+            lf_type: ZAP_CHUNK_FREE,
+            lf_pad: [0; 21],
+            lf_next: 99,
+        });
         let orig = c;
         c.byteswap();
         c.byteswap();
-        assert_eq!(unsafe { c.free }, unsafe { orig.free });
+        assert_eq!(c, orig);
+    }
+
+    #[test]
+    fn chunk_byteswap_does_not_change_bytes_on_wire() {
+        // byteswap() must be an involution *in memory* AND preserve the raw
+        // 24-byte on-disk layout up to the swapped fields (i.e. a
+        // double-byteswap round-trips through `to_raw` / `from_raw` with
+        // identical bytes). This pins the "same size, same offsets" property
+        // that the old union was relying on by coincidence.
+        for c in [
+            Chunk::Entry(ChunkEntry {
+                le_type: ZAP_CHUNK_ENTRY,
+                le_value_intlen: 1,
+                le_next: 1,
+                le_name_chunk: 2,
+                le_name_numints: 3,
+                le_value_chunk: 4,
+                le_value_numints: 5,
+                le_cd: 0xDEAD_BEEF,
+                le_hash: 0x1234_5678_9ABC_DEF0,
+            }),
+            Chunk::Array(ChunkArray {
+                la_type: ZAP_CHUNK_ARRAY,
+                la_array: [0x5A; 21],
+                la_next: 0xBEEF,
+            }),
+            Chunk::Free(ChunkFree {
+                lf_type: ZAP_CHUNK_FREE,
+                lf_pad: [0x77; 21],
+                lf_next: 0xCAFE,
+            }),
+        ] {
+            let wire = c.to_raw();
+            let mut c2 = c;
+            c2.byteswap();
+            c2.byteswap();
+            assert_eq!(
+                c2.to_raw(),
+                wire,
+                "byteswap is an involution on the wire form"
+            );
+            assert_eq!(c2, c);
+        }
     }
 
     // -- to_bytes / from_bytes round-trip --------------------------------

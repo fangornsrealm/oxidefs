@@ -837,10 +837,7 @@ impl Zap {
     ) -> impl Iterator<Item = (u64, u32, Vec<u8>, u64)> + 'l {
         (0..leaf.num_chunks() as u16).filter_map(move |i| {
             let c = &leaf.chunks[i as usize];
-            if c.ty() != ZAP_CHUNK_ENTRY {
-                return None;
-            }
-            let e = c.as_entry();
+            let e = c.as_entry()?;
             let name = leaf.array_read(e.le_name_chunk, name_intlen, e.le_name_numints as u64);
             let value = leaf.array_read_u64(e.le_value_chunk);
             Some((e.le_hash, e.le_cd, name, value))
