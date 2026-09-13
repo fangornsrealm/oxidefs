@@ -6,6 +6,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use oxidefs_kernel::sync::{Arc, Mutex};
 
 /// Transaction group number type
@@ -78,13 +79,14 @@ impl TransactionGroup {
 }
 
 /// Transaction group manager for a pool
+#[allow(dead_code)]
 pub struct TxgManager {
     /// Pool name (for logging)
-    #[allow(dead_code)]
     pool_name: String,
 
-    /// Current txg number
-    current_txg: TxgNumber,
+    /// Current txg number (atomic so `TxgManager` is `Sync`; reads are
+    /// lock-free, writes happen under the outer `Mutex<TxgManager>` in `Spa`).
+    current_txg: AtomicU64,
 
     /// Open txg
     open_txg: Option<Arc<Mutex<TransactionGroup>>>,
@@ -101,7 +103,7 @@ impl TxgManager {
     pub fn new(pool_name: &str) -> Self {
         TxgManager {
             pool_name: pool_name.to_string(),
-            current_txg: 0,
+            current_txg: AtomicU64::new(0),
             open_txg: None,
             sync_txg: None,
             wait_txg: None,
@@ -113,9 +115,9 @@ impl TxgManager {
         self.open_txg.clone()
     }
 
-    /// Get the current txg number
+    /// Get the current txg number (lock-free atomic read).
     pub fn current_txg(&self) -> TxgNumber {
-        self.current_txg
+        self.current_txg.load(AtomicOrdering::SeqCst)
     }
 
     /// Open a new transaction group
@@ -130,8 +132,8 @@ impl TxgManager {
             self.wait_txg = Some(sync);
         }
 
-        self.current_txg += 1;
-        let new_txg = Arc::new(Mutex::new(TransactionGroup::new(self.current_txg)));
+        self.current_txg.fetch_add(1, AtomicOrdering::SeqCst);
+        let new_txg = Arc::new(Mutex::new(TransactionGroup::new(self.current_txg())));
         self.open_txg = Some(new_txg.clone());
         new_txg
     }
@@ -169,6 +171,13 @@ impl TxgManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Compile-time assertion: `TxgManager` must be `Send + Sync` so it can
+    // be shared across threads via `Arc<Mutex<TxgManager>>` (the `Spa` layer)
+    // without a data race on `current_txg` (which is now `AtomicU64`).
+    fn assert_send_sync<T: Send + Sync>() {}
+    const _: fn() = assert_send_sync::<TxgManager>;
+    const _: fn() = assert_send_sync::<TransactionGroup>;
 
     #[test]
     fn txg_state_transitions() {

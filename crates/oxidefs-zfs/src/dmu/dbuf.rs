@@ -39,6 +39,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use oxidefs_core::{OxideResult, Txg, Zbookmark};
+use oxidefs_kernel::sync::Mutex;
 
 use crate::arc::ArcCache;
 use crate::dmu::dnode::{zio_err, Dnode};
@@ -62,9 +63,12 @@ pub struct DmuBuf {
     blkid: u64,
     /// Open holds (the C `db_refcount`; 1 after [`Self::hold`]).
     holds: AtomicUsize,
-    /// A staged write (C `db_data` while the block is dirty): returned by
-    /// [`Self::read`] without I/O and made durable by [`Self::sync`].
-    dirty_data: Option<Vec<u8>>,
+    /// A staged write (C `db_data` while the block is dirty), held behind a
+    /// spinlock so a shared `Arc<DmuBuf>` can stage a write that any
+    /// concurrent [`Self::read`] sees (the C `db_dirty` write-coherence path
+    /// — audit §3: the `Tx`'s staged write must be visible to a reader of the
+    /// same block, not only to the single owner that holds the staged copy).
+    dirty_data: Mutex<Option<Vec<u8>>>,
 }
 
 impl DmuBuf {
@@ -82,7 +86,7 @@ impl DmuBuf {
             level,
             blkid,
             holds: AtomicUsize::new(1),
-            dirty_data: None,
+            dirty_data: Mutex::new(None),
         }
     }
 
@@ -137,7 +141,7 @@ impl DmuBuf {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<Vec<u8>> {
-        if let Some(data) = &self.dirty_data {
+        if let Some(data) = self.dirty_data.lock().expect("dirty_data lock").as_ref() {
             return Ok(data.clone());
         }
         let bp = self
@@ -170,7 +174,7 @@ impl DmuBuf {
     /// - [`oxidefs_core::Error::InvalidArgument`] — a bad block id.
     pub fn write(&mut self, data: Vec<u8>) -> OxideResult<()> {
         self.dnode.alloc_block(self.level, self.blkid)?;
-        self.dirty_data = Some(data);
+        *self.dirty_data.lock().expect("dirty_data lock") = Some(data);
         self.dnode.set_dirty();
         Ok(())
     }
@@ -178,14 +182,15 @@ impl DmuBuf {
     /// Whether the block has a staged (dirty) write (C `db_dirty`).
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty_data.is_some()
+        self.dirty_data.lock().expect("dirty_data lock").is_some()
     }
 
     /// The staged write, if any (so the caller — e.g. the `tx` commit — can
-    /// write it in the B-tree order).
+    /// write it in the B-tree order). Returns a fresh `Vec` clone so the
+    /// caller can hold the bytes without keeping the dbuf's lock.
     #[must_use]
-    pub fn dirty_data(&self) -> Option<&[u8]> {
-        self.dirty_data.as_deref()
+    pub fn dirty_data(&self) -> Option<Vec<u8>> {
+        self.dirty_data.lock().expect("dirty_data lock").clone()
     }
 
     // -- sync (C `dbuf_sync` → `dnode_sync_block`) ------------------------
@@ -206,7 +211,8 @@ impl DmuBuf {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        if let Some(data) = self.dirty_data.take() {
+        let staged = self.dirty_data.lock().expect("dirty_data lock").take();
+        if let Some(data) = staged {
             self.dnode
                 .sync_block(self.level, self.blkid, &data, sb, arc, txg, executor)?;
         }
@@ -366,7 +372,7 @@ mod tests {
         let data: Vec<u8> = (0..DBLKSZ as u32).map(|b| (b & 0xFF) as u8).collect();
         buf.write(data.clone()).expect("write");
         assert!(buf.is_dirty());
-        assert_eq!(buf.dirty_data(), Some(data.as_slice()));
+        assert_eq!(buf.dirty_data(), Some(data.clone()));
         // The staged data is read back without any I/O.
         let (mut sb, arc, rec) = pool();
         let read = buf.read(&arc, TXG, &rec).expect("read");
