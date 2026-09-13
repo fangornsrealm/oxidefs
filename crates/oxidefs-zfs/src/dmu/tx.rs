@@ -268,6 +268,7 @@ mod tests {
                 writes: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
+        #[allow(dead_code)]
         fn mem(&self) -> Vec<u8> {
             self.inner.memory().lock().clone()
         }

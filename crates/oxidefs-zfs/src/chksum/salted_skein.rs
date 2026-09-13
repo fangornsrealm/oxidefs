@@ -19,8 +19,6 @@
 //! `SKEIN_NEED_SWAP == 0`, so `Skein_Swap64` is the identity and
 //! `Get64/Put64_LSB_First` are plain copies (the C `#else` path).
 
-/// Number of 64-bit state words for Skein-512 (8).
-const STATE_WORDS: usize = 8;
 /// Number of bytes in a Skein-512 block (64 = 8 words).
 const BLOCK_BYTES: usize = 64;
 /// Total Skein-512 rounds (72).
@@ -49,18 +47,6 @@ const T1_BLK_TYPE_MSG: u64 = 48u64 << 56;
 const T1_BLK_TYPE_OUT: u64 = 63u64 << 56;
 const T1_BLK_TYPE_CFG_FINAL: u64 = T1_BLK_TYPE_CFG | T1_FLAG_FINAL;
 const T1_BLK_TYPE_OUT_FINAL: u64 = T1_BLK_TYPE_OUT | T1_FLAG_FINAL;
-
-/// The precomputed Skein-512 IV for a 256-bit hash (`SKEIN_512_IV_256`).
-const IV_512_256: [u64; 8] = [
-    mk64(0xCCD044A1, 0x2FDB3E13),
-    mk64(0xE8359030, 0x1A79A9EB),
-    mk64(0x55AEA061, 0x4F816E6F),
-    mk64(0x2A2767A4, 0xAE9B94DB),
-    mk64(0xEC06025E, 0x74DD7683),
-    mk64(0xE7A436CD, 0xC4746251),
-    mk64(0xC36FBAF9, 0x393AD185),
-    mk64(0x3EEDBA18, 0x33EDFC13),
-];
 
 /// Skein-512 round rotation constants (`R_512_*` in `skein_impl.h`).
 const R_512_0: [u32; 4] = [46, 36, 19, 37];
@@ -97,8 +83,14 @@ const fn rotl64(x: u64, n: u32) -> u64 {
 #[inline]
 fn get64(bytes: &[u8], i: usize) -> u64 {
     u64::from_le_bytes([
-        bytes[i * 8], bytes[i * 8 + 1], bytes[i * 8 + 2], bytes[i * 8 + 3],
-        bytes[i * 8 + 4], bytes[i * 8 + 5], bytes[i * 8 + 6], bytes[i * 8 + 7],
+        bytes[i * 8],
+        bytes[i * 8 + 1],
+        bytes[i * 8 + 2],
+        bytes[i * 8 + 3],
+        bytes[i * 8 + 4],
+        bytes[i * 8 + 5],
+        bytes[i * 8 + 6],
+        bytes[i * 8 + 7],
     ])
 }
 
@@ -134,7 +126,7 @@ fn process_block(ctx: &mut Skein512, blk: &[u8], byte_cnt_add: u64) {
         k
     };
     // Tweak: T[2] = T[0] ^ T[1]; byte counter is advanced first.
-    let mut t0 = ctx.t0.wrapping_add(byte_cnt_add);
+    let t0 = ctx.t0.wrapping_add(byte_cnt_add);
     let t1 = ctx.t1;
     let ts: [u64; 3] = [t0, t1, t0 ^ t1];
 
@@ -156,14 +148,31 @@ fn process_block(ctx: &mut Skein512, blk: &[u8], byte_cnt_add: u64) {
 
     macro_rules! round512 {
         ($p0:expr, $p1:expr, $p2:expr, $p3:expr, $p4:expr, $p5:expr, $p6:expr, $p7:expr, $rot:expr) => {
-            let a = $p0; let b = $p1; let c = $p2; let d = $p3;
-            let e = $p4; let f = $p5; let g = $p6; let h = $p7;
+            let a = $p0;
+            let b = $p1;
+            let c = $p2;
+            let d = $p3;
+            let e = $p4;
+            let f = $p5;
+            let g = $p6;
+            let h = $p7;
             let (r0, r1, r2, r3) = ($rot[0], $rot[1], $rot[2], $rot[3]);
-            let a1 = a.wrapping_add(b); let b1 = rotl64(b, r0) ^ a1;
-            let c1 = c.wrapping_add(d); let d1 = rotl64(d, r1) ^ c1;
-            let e1 = e.wrapping_add(f); let f1 = rotl64(f, r2) ^ e1;
-            let g1 = g.wrapping_add(h); let h1 = rotl64(h, r3) ^ g1;
-            $p0 = a1; $p1 = b1; $p2 = c1; $p3 = d1; $p4 = e1; $p5 = f1; $p6 = g1; $p7 = h1;
+            let a1 = a.wrapping_add(b);
+            let b1 = rotl64(b, r0) ^ a1;
+            let c1 = c.wrapping_add(d);
+            let d1 = rotl64(d, r1) ^ c1;
+            let e1 = e.wrapping_add(f);
+            let f1 = rotl64(f, r2) ^ e1;
+            let g1 = g.wrapping_add(h);
+            let h1 = rotl64(h, r3) ^ g1;
+            $p0 = a1;
+            $p1 = b1;
+            $p2 = c1;
+            $p3 = d1;
+            $p4 = e1;
+            $p5 = f1;
+            $p6 = g1;
+            $p7 = h1;
         };
     }
     macro_rules! inject {
@@ -174,8 +183,12 @@ fn process_block(ctx: &mut Skein512, blk: &[u8], byte_cnt_add: u64) {
             x2 = x2.wrapping_add(ks[(r + 3) % 9]);
             x3 = x3.wrapping_add(ks[(r + 4) % 9]);
             x4 = x4.wrapping_add(ks[(r + 5) % 9]);
-            x5 = x5.wrapping_add(ks[(r + 6) % 9]).wrapping_add(ts[(r + 1) % 3]);
-            x6 = x6.wrapping_add(ks[(r + 7) % 9]).wrapping_add(ts[(r + 2) % 3]);
+            x5 = x5
+                .wrapping_add(ks[(r + 6) % 9])
+                .wrapping_add(ts[(r + 1) % 3]);
+            x6 = x6
+                .wrapping_add(ks[(r + 7) % 9])
+                .wrapping_add(ts[(r + 2) % 3]);
             x7 = x7.wrapping_add(ks[(r + 8) % 9]).wrapping_add(r as u64 + 1);
         };
     }
@@ -257,7 +270,8 @@ fn update(ctx: &mut Skein512, msg: &[u8], mut msg_byte_cnt: usize) {
     }
     // Copy any remaining source message data bytes into b[].
     if msg_byte_cnt > 0 {
-        ctx.b[ctx.b_cnt as usize..ctx.b_cnt as usize + msg_byte_cnt].copy_from_slice(&msg[..msg_byte_cnt]);
+        ctx.b[ctx.b_cnt as usize..ctx.b_cnt as usize + msg_byte_cnt]
+            .copy_from_slice(&msg[..msg_byte_cnt]);
         ctx.b_cnt += msg_byte_cnt as u64;
     }
 }
@@ -276,14 +290,13 @@ fn skein_final(ctx: &mut Skein512, hash_val: &mut [u8]) {
     let byte_cnt = (ctx.hash_bit_len + 7) >> 3;
 
     // Run Threefish in "counter mode" to generate output.
-    let mut b = [0u8; 64];
     let x_saved = ctx.x;
     let mut i: u64 = 0;
     while (i * BLOCK_BYTES as u64) < byte_cnt {
         // Build the counter block (i as a little-endian u64).
         let mut cb = [0u8; 64];
         cb[..8].copy_from_slice(&i.to_le_bytes());
-        b = cb;
+        let b = cb;
         start_new_type(ctx, T1_BLK_TYPE_OUT_FINAL);
         process_block(ctx, &b, 8);
         let n = (byte_cnt - i * BLOCK_BYTES as u64).min(BLOCK_BYTES as u64) as usize;

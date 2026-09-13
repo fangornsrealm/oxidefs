@@ -5,7 +5,7 @@ all: build test
 # Build the entire workspace (zero warnings required)
 build:
 	cargo build --workspace 2>&1 | tee /tmp/oxidefs-build.log
-	@test $$(grep -c '^warning:' /tmp/oxidefs-build.log 2>/dev/null || echo 0) -eq 0
+	@test $$(grep -c '^warning:' /tmp/oxidefs-build.log 2>/dev/null) -eq 0
 
 # Run all tests
 test:

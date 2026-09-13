@@ -27,8 +27,6 @@ const BLOCK_SIZE: usize = 128;
 const BLOCK_BITSIZE: u64 = 1024;
 /// Number of 64-bit words in one block (16).
 const BLOCK_WORDS: usize = 16;
-/// Number of 64-bit words in the last-part (BLOCK_SIZE*2 bytes / 8 = 32).
-const LAST_PART_WORDS: usize = 32;
 
 /// The Edon-R 512 double-chaining state (the `EdonRState` / `p512` union in C).
 #[derive(Clone, Copy)]
@@ -184,17 +182,14 @@ fn q512(bitlen: u64, data: &[u8], p: &mut [u64; 16]) -> u64 {
         let d14 = w!(14);
         let d15 = w!(15);
 
-        let mut p0 = [0u64; 8];
-        let mut q0 = [0u64; 8];
-
         // First row of quasigroup e-transformations.
         let s = ls1_512(d15, d14, d13, d12, d11, d10, d9, d8);
         let t = ls2_512(d0, d1, d2, d3, d4, d5, d6, d7);
-        p0 = qef_512(s, t);
+        let mut p0 = qef_512(s, t);
 
         let s = ls1_512(p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7]);
         let t = ls2_512(d8, d9, d10, d11, d12, d13, d14, d15);
-        q0 = qef_512(s, t);
+        let mut q0 = qef_512(s, t);
 
         // Second row of quasigroup e-transformations.
         let s = ls1_512(p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
@@ -255,37 +250,12 @@ fn edonr_init(state: &mut EdonRState) {
     state.last_part = [0u8; 256];
 }
 
-/// Stage the first `n_bytes` of a little-endian byte buffer into a `[u64; N]`
-/// word buffer (padded with zero words). `N` must be >= `n_bytes / 8`.
-fn stage_words<'a>(bytes: &'a [u8], n_bytes: usize, out: &mut [u64; LAST_PART_WORDS]) {
-    let mut i = 0;
-    while i + 8 <= n_bytes && i < bytes.len() {
-        out[i / 8] = u64::from_le_bytes([
-            bytes[i],
-            bytes[i + 1],
-            bytes[i + 2],
-            bytes[i + 3],
-            bytes[i + 4],
-            bytes[i + 5],
-            bytes[i + 6],
-            bytes[i + 7],
-        ]);
-        i += 8;
-    }
-    let full = (n_bytes / 8).min(LAST_PART_WORDS);
-    let mut j = full;
-    while j < LAST_PART_WORDS {
-        out[j] = 0;
-        j += 1;
-    }
-}
-
 /// `EdonRUpdate` — feed `databitlen` bits of `data` into the state.
 ///
 /// Direct port of the little-endian path in `edonr.c`.
 fn edonr_update(state: &mut EdonRState, data: &[u8], databitlen_in: u64) {
     let mut databitlen = databitlen_in;
-    let mut data_bytes: &[u8] = data;
+    let data_bytes: &[u8] = data;
 
     if state.unprocessed_bits > 0 {
         // LastBytes = databitlen / 8

@@ -60,8 +60,7 @@ use crate::bptree::Bptree;
 use crate::chksum::ZioChecksum;
 use crate::compress::ZioCompress;
 use crate::dmu::phys::{
-    blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DNODE_MIN_SIZE, DN_MAX_NBLKPTR,
-    DN_OLD_MAX_BONUSLEN,
+    blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
 use crate::dmu::space::{
     DmuSuperblock, IND_BLOCKPTRS, IND_BLOCKSIZE, MAX_DATA_BLOCKS, MAX_NLEVELS, MIN_BLKSIZE,
@@ -1453,7 +1452,7 @@ mod tests {
         // blkptr[0] (see the dnode.h tail diagram).
         write_n_blocks(&mut dn, 1, &mut sb, &arc, &rec).unwrap();
         let bytes = dn.phys.to_bytes();
-        assert_eq!(bytes.len(), DNODE_MIN_SIZE);
+        assert_eq!(bytes.len(), crate::dmu::phys::DNODE_MIN_SIZE);
         let back = DnodePhys::from_bytes(&bytes);
         assert_eq!(back, dn.phys); // POD roundtrip identity
         assert_eq!(back.blkptr(0), dn.phys.blkptr(0));

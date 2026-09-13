@@ -168,6 +168,7 @@ pub mod spa;
 pub mod txg;
 pub mod vdev;
 pub mod zap;
+pub mod zil;
 
 // Convenience re-exports.
 pub use arc::{

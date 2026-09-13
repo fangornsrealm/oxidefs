@@ -80,6 +80,7 @@ impl TransactionGroup {
 /// Transaction group manager for a pool
 pub struct TxgManager {
     /// Pool name (for logging)
+    #[allow(dead_code)]
     pool_name: String,
 
     /// Current txg number

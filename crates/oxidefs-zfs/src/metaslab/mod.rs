@@ -52,9 +52,11 @@ pub struct Metaslab {
     current_txg: Txg,
 
     /// Weight for allocation preference (lower is preferred)
+    #[allow(dead_code)]
     weight: u64,
 
     /// Activation weight (0 = primary, 1 = secondary, 2 = claim)
+    #[allow(dead_code)]
     activation_weight: u64,
 }
 

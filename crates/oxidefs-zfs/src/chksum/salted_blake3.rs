@@ -629,7 +629,7 @@ fn compress_parents_parallel(
         buf.extend_from_slice(r);
         owned.push(buf);
     }
-    let mut refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
+    let refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
     hash_many(
         &refs,
         1,
