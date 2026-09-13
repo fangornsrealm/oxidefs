@@ -117,6 +117,16 @@ pub struct Itx {
     pub lr: Vec<u8>,
 }
 
+// SAFETY: `itx_private` is an opaque raw pointer (the C `itx_private`,
+// normally the `TX_COMMIT` commit waiter) that this crate only ever *copies*
+// or *prints* — it is never dereferenced here. `itx_callback` is already
+// `Send`-bounded, and every other field is `Send`. So *moving* an `Itx` across
+// a thread boundary is safe (the pointer's referent, if any, is the owner's
+// responsibility to keep alive). `Itx` is intentionally **not** `Sync` (the raw
+// pointer and the `FnOnce` are not `Sync`), so a `Zilog` is *moved* to one
+// thread at a time, not *shared* across threads.
+unsafe impl Send for Itx {}
+
 impl core::fmt::Debug for Itx {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Itx")
@@ -400,11 +410,13 @@ pub struct Zilog {
     pub parse_lr_count: u64,
     /// `zl_parse_error` — the last `parse` error.
     pub parse_error: i32,
-    /// `zl_get_data` — the dataset's write-data callback.
-    pub get_data: Option<Box<dyn GetWriteData>>,
+    /// `zl_get_data` — the dataset's write-data callback. `Send`-bounded so a
+    /// `Zilog` stays `Send` (moved to a sync worker across a thread boundary).
+    pub get_data: Option<Box<dyn GetWriteData + Send>>,
     /// `zl_replay` callback table (C: the `zfs_replay` / `zvol_replay`
     /// vectors installed by the dataset) — `replay.rs` dispatches through it.
-    pub replay_fn: Option<Box<dyn Replay>>,
+    /// `Send`-bounded for the same reason.
+    pub replay_fn: Option<Box<dyn Replay + Send>>,
     /// `zl_stale_itxs` — itxs evicted by an `itxg` slot re-use, for the
     /// caller to destroy (C `zil_itxg_clean`).
     pub stale_itxs: Vec<Itx>,
@@ -526,7 +538,9 @@ impl Zilog {
 
     /// Install the dataset's replay callback table (the C `zfs_replay`
     /// vector). `replay()` dispatches every un-replayed record through it.
-    pub fn set_replay(&mut self, replay: Box<dyn Replay>) {
+    /// The table must be `Send` (a `Zilog` is moved across threads, never
+    /// shared), mirroring the `replay_fn` field bound.
+    pub fn set_replay(&mut self, replay: Box<dyn Replay + Send>) {
         self.replay_fn = Some(replay);
     }
 
@@ -768,5 +782,26 @@ impl Zilog {
                 cb(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::Zilog;
+
+    // Compile-time assertions: `Zilog` (and its `Itx`) must be `Send` so the
+    // zilog can be moved to a sync worker across a thread boundary. This is
+    // enabled by the `unsafe impl Send for Itx` (opaque, never-dereferenced
+    // `itx_private`) and the `+ Send` bounds on the `GetWriteData` / `Replay`
+    // trait objects. `Zilog` is intentionally **not** `Sync` (it keeps bare
+    // `pub` unlocked fields, single-threaded by construction), so we assert
+    // only `Send`.
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn zilog_is_send() {
+        assert_send::<Zilog>();
+        assert_send::<super::Itx>();
     }
 }

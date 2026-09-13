@@ -155,6 +155,38 @@ pub trait ZioExecutor {
     fn flush(&self) -> Result<(), ZioError>;
 }
 
+/// The parent-side view of its children, split into the two settlement states
+/// that make the completion aggregate exactly-once (see [`Zio::on_child_done`]
+/// and [`Zio::remove_child`]).
+///
+/// - [`ChildLinks::live`] — attached children whose completion contribution has
+///   **not** yet been claimed. Exactly one of `on_child_done` (a child that
+///   completed) or `remove_child` (a detached child) claims each one, and it
+///   does so *under the `children` lock*; the parent's `outstanding` counter is
+///   therefore decremented exactly once per child, with no lost-wakeup race
+///   between the two paths.
+/// - [`ChildLinks::settled`] — attached children whose contribution was claimed
+///   by `on_child_done`. They are kept (not dropped) so
+///   [`Zio::inherit_child_errors`] still sees their final errors when the last
+///   child in.
+#[derive(Debug, Default)]
+struct ChildLinks {
+    /// Attached, contribution not yet settled.
+    live: Vec<Arc<Zio>>,
+    /// Attached, contribution already settled by `on_child_done`.
+    settled: Vec<Arc<Zio>>,
+}
+
+impl ChildLinks {
+    /// The full attached-child list (live, then settled).
+    fn all(&self) -> Vec<Arc<Zio>> {
+        let mut v = Vec::with_capacity(self.live.len() + self.settled.len());
+        v.extend(self.live.iter().cloned());
+        v.extend(self.settled.iter().cloned());
+        v
+    }
+}
+
 /// The ZIO request object (the safe/thread-safe view of OpenZFS `zio_t`).
 #[derive(Debug)]
 pub struct Zio {
@@ -178,7 +210,8 @@ pub struct Zio {
     /// The embedded-checksum trailer (`zio_eck_t`) for an embedded block;
     /// the all-zero (invalid) form means "no trailer".
     eck: Mutex<ZioEck>,
-    children: Mutex<Vec<Arc<Zio>>>,
+    /// The children of this ZIO, split into live/settled (see [`ChildLinks`]).
+    children: Mutex<ChildLinks>,
     /// The parents of this ZIO (the reverse links of [`Zio::children`];
     /// OpenZFS `zio_t.io_parent_list` — a ZIO may have more than one parent,
     /// e.g. a "godfather" monitor plus its real parent).
@@ -201,10 +234,12 @@ pub struct Zio {
 // SAFETY: every interior-mutable field is guarded by a `Mutex` (spinlock) or is
 // an atomic; the sole raw pointer (`private`) is opaque and only ever read
 // through an atomic load and passed opaquely to the done callback. The only
-// recursive fields are `children: Mutex<Vec<Arc<Zio>>>` and
+// recursive fields are `children: Mutex<ChildLinks>` and
 // `parents: Mutex<Vec<Arc<Zio>>>`, whose `Arc<Zio>` is sound to share across
 // threads precisely because all of `Zio`'s state is lock-protected (the cycle
-// is broken here).
+// is broken here). The live/settled split in `ChildLinks` is the settlement
+// protocol that keeps the parent's `outstanding` aggregate exactly-once when
+// `on_child_done` and `remove_child` race (see `ChildLinks`).
 unsafe impl Send for Zio {}
 unsafe impl Sync for Zio {}
 
@@ -229,7 +264,7 @@ impl Zio {
             transforms: Mutex::new(Vec::new()),
             crypto: Mutex::new(None),
             eck: Mutex::new(ZioEck::default()),
-            children: Mutex::new(Vec::new()),
+            children: Mutex::new(ChildLinks::default()),
             parents: Mutex::new(Vec::new()),
             outstanding: AtomicUsize::new(0),
             gang: AtomicBool::new(false),
@@ -892,7 +927,7 @@ impl Zio {
         );
         let mut children = parent.children.lock();
         let mut parents = child.parents.lock();
-        children.push(Arc::clone(&child));
+        children.live.push(Arc::clone(&child));
         parents.push(Arc::clone(&parent));
         let _ = parent.outstanding.fetch_add(1, AtomicOrdering::SeqCst);
     }
@@ -912,7 +947,7 @@ impl Zio {
             parents.is_empty(),
             "zio_add_child_first: child already has a parent"
         );
-        children.insert(0, Arc::clone(&child));
+        children.live.insert(0, Arc::clone(&child));
         parents.push(Arc::clone(&parent));
         let _ = parent.outstanding.fetch_add(1, AtomicOrdering::SeqCst);
     }
@@ -921,33 +956,52 @@ impl Zio {
     /// `zio_remove_child`) — the mirror's retry/repair path uses this to drop
     /// a failed leg before re-attaching it or a replacement. Idempotent:
     /// removing a child that is not attached is a no-op.
+    ///
+    /// Settlement: if `child` is still in `live`, its contribution to the
+    /// parent's `outstanding` aggregate is unclaimed, so this call claims it
+    /// (removing it from `live` **under the lock**) and decrements `outstanding`
+    /// exactly once. If `child` was already settled by `on_child_done` (in
+    /// `settled`), its contribution was already claimed and *not* decremented
+    /// here — only the link is dropped. This is atomic with `on_child_done`
+    /// because both inspect `live` membership under the same `children` lock,
+    /// so the two paths can never both (or neither) decrement for one child.
     pub fn remove_child(&self, child: &Zio) {
-        let removed = {
-            let child_ptr = child as *const Zio;
+        let child_ptr = child as *const Zio;
+        let claimed = {
             let mut children = self.children.lock();
             let mut parents = child.parents.lock();
-            match children.iter().position(|c| c.as_ptr() == child_ptr) {
+            // Claim the contribution only if it is still unclaimed (in `live`)
+            // — removing from `live` under the lock is the atomic claim.
+            let claimed = match children.live.iter().position(|c| c.as_ptr() == child_ptr) {
                 Some(i) => {
-                    children.remove(i);
-                    parents.retain(|p| p.as_ptr() != self as *const Zio);
+                    children.live.remove(i);
                     true
                 }
                 None => false,
-            }
+            };
+            // A settled child was already counted by `on_child_done`; drop it
+            // from `settled` without decrementing. (No-op if not present.)
+            children.settled.retain(|c| c.as_ptr() != child_ptr);
+            // Reciprocal: remove this parent from the child's parent list.
+            parents.retain(|p| p.as_ptr() != self as *const Zio);
+            claimed
         };
-        if removed {
-            // Only an incomplete child still owes its completion to this
-            // ZIO's async aggregate; one that already completed has already
-            // been (or is being) counted by `on_child_done`.
-            if !child.is_complete() {
-                let _ = self.outstanding.fetch_sub(1, AtomicOrdering::SeqCst);
-            }
+        if claimed {
+            let _ = self.outstanding.fetch_sub(1, AtomicOrdering::SeqCst);
         }
     }
 
     #[must_use]
     pub fn children(&self) -> Vec<Arc<Zio>> {
-        self.children.lock().clone()
+        self.children.lock().all()
+    }
+
+    /// The attached children whose contribution is still unclaimed (`live` only)
+    /// — the set that the synchronous `execute` path drives and the async
+    /// `start` path spawns (a `settled` child already completed and must not be
+    /// re-driven / re-spawned).
+    fn live_children(&self) -> Vec<Arc<Zio>> {
+        self.children.lock().live.clone()
     }
 
     /// The parents of this ZIO (reverse link; OpenZFS `io_parent_list`).
@@ -966,7 +1020,8 @@ impl Zio {
     /// Visit every child of this ZIO in attachment order (OpenZFS
     /// `zio_walk_children`).
     pub fn walk_children<F: FnMut(&Zio)>(&self, mut visit: F) {
-        for child in self.children.lock().iter() {
+        let links = self.children.lock();
+        for child in links.live.iter().chain(links.settled.iter()) {
             visit(child);
         }
     }
@@ -986,7 +1041,8 @@ impl Zio {
 
     #[must_use]
     pub fn num_children(&self) -> usize {
-        self.children.lock().len()
+        let links = self.children.lock();
+        links.live.len() + links.settled.len()
     }
     #[must_use]
     pub fn num_parents(&self) -> usize {
@@ -1078,7 +1134,7 @@ impl Zio {
     /// - A **leaf** performs its I/O (read/write/flush) and runs its transforms.
     #[must_use]
     pub fn execute(&self, executor: &impl ZioExecutor) -> ZioError {
-        let children = self.children();
+        let children = self.live_children();
         if children.is_empty() {
             return self.execute_leaf(executor);
         }
@@ -1162,10 +1218,30 @@ impl Zio {
             return;
         }
         let child_ptr = child as *const Zio;
-        if !self.children.lock().iter().any(|c| c.as_ptr() == child_ptr) {
+        // Claim this child's contribution: move it from `live` to `settled`
+        // under the `children` lock. This is atomic with `remove_child`'s
+        // claim (both inspect `live` membership under the same lock), so the
+        // `outstanding` decrement below happens exactly once even if a detach
+        // races this completion — closing the lost-wakeup hang where both
+        // paths could previously skip the decrement.
+        let claimed = {
+            let mut children = self.children.lock();
+            match children.live.iter().position(|c| c.as_ptr() == child_ptr) {
+                Some(i) => {
+                    let arc = children.live.remove(i);
+                    children.settled.push(arc);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !claimed {
             return;
         }
         if self.wait_type() == ZioWaitType::WaitAnyOk && child.error().is_ok() {
+            // The first good leg wins; the parent completes now. (The child's
+            // contribution was claimed but intentionally not decremented, which
+            // is harmless once the parent is complete.)
             self.complete(ZioError::Ok);
             return;
         }
@@ -1197,7 +1273,7 @@ impl Zio {
     /// excluded from the aggregate; a child re-attached after `start` is
     /// counted again, and the caller is responsible for spawning it.
     pub fn start(root: Arc<Zio>, spawn: &impl Fn(Arc<Zio>)) {
-        let children = root.children();
+        let children = root.live_children();
         if children.is_empty() {
             spawn(root);
             return;

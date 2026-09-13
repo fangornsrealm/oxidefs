@@ -169,7 +169,12 @@ impl Zilog {
         // block is prepended to the head of the chain (newest = head), so a
         // crash mid-commit leaves a valid, replay-able prefix.
         let mut head = self.header.log();
+        // Every LWB allocated for this commit, in allocation order. On any
+        // mid-commit failure these are all rolled back (callbacks fired with
+        // the error, blocks freed, LWBs removed) so no fsync waiter hangs and
+        // no block leaks — including chunks that already wrote durably.
         let mut written: Vec<usize> = Vec::new();
+        let mut fail: Option<Error> = None;
         for chunk in chunks {
             // `zil_lwb_assign`: assign the itxs (seq) to a fresh LWB.
             let mut itxs = chunk;
@@ -185,43 +190,65 @@ impl Zilog {
             // both borrow `self`, so the C helper is applied directly).
             self.lwbs[idx].max_txg = core::cmp::max(self.lwbs[idx].max_txg, txg);
             self.dirty(txg);
+            written.push(idx);
 
-            // Serialize the block (slim: chain at the head) and write it
-            // durable through the Layer-1 pipeline.
-            let buf = build_lwb_block(
+            // Serialize the block (slim: chain at the head). A `get_data`
+            // error is a mid-commit failure (rolled back below).
+            let buf = match build_lwb_block(
                 &self.lwbs[idx],
                 head,
                 self.objset_id,
                 self.get_data.as_deref(),
-            )?;
+            ) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    fail = Some(e);
+                    break;
+                }
+            };
+
+            // Write it durable through the Layer-1 pipeline.
             let offset = self.lwbs[idx].blk.blk_dva[0].offset;
             let sz = self.lwbs[idx].sz;
             let z = zio_write_phys(Txg::from_u64(txg), ZioPriority::SyncWrite, offset, sz);
             z.set_data(&buf);
             let err = z.execute(executor);
             if !err.is_ok() {
-                // `zil_lwb_write_done` (failure): fire the callbacks with the
-                // error and release the block.
+                fail = Some(zio_err(err));
+                break;
+            }
+
+            // `zil_lwb_write_done` (success): the block is durable.
+            self.lwbs[idx].state = LwbState::WriteDone;
+            head = self.lwbs[idx].blk;
+        }
+
+        if let Some(e) = fail {
+            // A mid-commit failure: roll back every LWB allocated for this
+            // commit. Fire each itx's callback with the error (waking the
+            // fsync waiter) and release each block — including the chunks that
+            // already wrote durably — so nothing hangs and no block leaks.
+            // The header was not advanced, so none of these blocks is linked
+            // into a reachable chain; freeing them is safe.
+            for &idx in &written {
                 for itx in &mut self.lwbs[idx].itxs {
-                    fire_callbacks(itx, -err.to_errno());
+                    fire_callbacks(itx, -e.to_errno());
                 }
-                // `zil_free_lwb` (inlined for the same borrow reason).
                 let off = self.lwbs[idx].blk.blk_dva[0].offset;
                 let sz = self.lwbs[idx].sz;
                 if off != 0 {
                     sb.free_block(off, sz);
                 }
-                self.lwbs.pop();
-                return Err(zio_err(err));
             }
-
-            // `zil_lwb_write_done` (success): the block is durable.
-            self.lwbs[idx].state = LwbState::WriteDone;
-            written.push(idx);
-            head = self.lwbs[idx].blk;
+            // The rolled-back LWBs are the last `written.len()` entries
+            // (`lwb_alloc` pushes in order and nothing else mutates `lwbs`
+            // between allocations).
+            self.lwbs.truncate(self.lwbs.len() - written.len());
+            return Err(e);
         }
 
-        // Advance the chain head to the newest block.
+        // All chunks written durable. Advance the chain head to the newest
+        // block (C `zil_lwb_commit`).
         self.header.set_log(head);
         self.dirty(txg);
         // A crash before the next open must re-apply these records (C
@@ -319,7 +346,7 @@ fn build_lwb_block(
     lwb: &Lwb,
     next_bp: BlkPtr,
     objset_id: u64,
-    get_data: Option<&dyn GetWriteData>,
+    get_data: Option<&(dyn GetWriteData + Send)>,
 ) -> OxideResult<Vec<u8>> {
     let sz = lwb.sz as usize;
     let mut buf = vec![0u8; sz];
@@ -397,6 +424,7 @@ mod tests {
 
     use crate::io::blkptr::BlkPtr;
     use crate::io::eck::ZEC_MAGIC;
+    use crate::io::{Zio, ZioError, ZioExecutor};
     use crate::zil::abi::{
         LrSetattr, LrTruncate, LrWrite, WrState, ZilChain, TX_SETATTR, TX_TRUNCATE,
         ZIL_REPLAY_NEEDED,
@@ -614,5 +642,78 @@ mod tests {
         assert_eq!(zl.lwbs[0].blk.blk_dva[0].offset, off_b);
         assert_eq!(pool.sb.free_space(), free_before + BLOCK_SIZE);
         assert_eq!(zl.header.log().blk_dva[0].offset, off_b);
+    }
+
+    /// (f) A mid-commit write failure rolls back **every** LWB of the commit —
+    /// including chunks that already wrote durably: each itx's callback fires
+    /// with an error (no fsync waiter hangs) and every allocated block is
+    /// freed (no leak). The 2nd write is made to fail, so the 1st chunk
+    /// succeeds and the 2nd fails.
+    #[test]
+    fn commit_midfailure_rolls_back_all_chunks() {
+        use core::sync::atomic::{AtomicUsize, Ordering as AO};
+
+        /// A `ZioExecutor` that fails on the 2nd `write` (and only it).
+        struct FailSecondWrite {
+            inner: crate::io::zio::MockExecutor,
+            writes: AtomicUsize,
+        }
+        impl ZioExecutor for FailSecondWrite {
+            fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+                self.inner.read(zio)
+            }
+            fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+                if self.writes.fetch_add(1, AO::SeqCst) == 1 {
+                    return Err(ZioError::Io);
+                }
+                self.inner.write(zio)
+            }
+            fn flush(&self) -> Result<(), ZioError> {
+                self.inner.flush()
+            }
+        }
+
+        let mut pool = Pool::new();
+        let executor = FailSecondWrite {
+            inner: crate::io::zio::MockExecutor::new(VDEV_SIZE as usize),
+            writes: AtomicUsize::new(0),
+        };
+        let mut zl = Zilog::new(OBJSET_ID, BLOCK_SIZE);
+        let usable = zl.max_log_data(0);
+        // Two records that don't jointly fit a block → two LWB chunks.
+        let rec_size = usable / 2 + 100;
+        let data = vec![0xABu8; (rec_size - 192) as usize];
+
+        // Collect every itx callback's error code so we can assert both fired.
+        let codes: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+        for off in [0u64, rec_size] {
+            let lr = write_rec_copied(100, off, &data);
+            let c = codes.clone();
+            zl.itx_assign(
+                make_itx(
+                    lr,
+                    WrState::Copied,
+                    Some(Box::new(move |code| c.lock().unwrap().push(code))),
+                ),
+                TXG,
+            );
+        }
+
+        let free_before = pool.sb.free_space();
+        let err = zl.commit(&mut pool.sb, &executor, TXG, 0, false);
+        assert!(err.is_err(), "the 2nd write must fail the commit");
+
+        // Both itx callbacks fired with an error — no fsync waiter was left
+        // hanging on the (rolled-back) chunk that had already written.
+        let got = codes.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "both itx callbacks must fire");
+        assert!(
+            got.iter().all(|c| *c < 0),
+            "expected error codes, got {got:?}"
+        );
+
+        // Every allocated block was rolled back: no LWBs, no space leak.
+        assert_eq!(zl.lwbs.len(), 0);
+        assert_eq!(pool.sb.free_space(), free_before);
     }
 }
