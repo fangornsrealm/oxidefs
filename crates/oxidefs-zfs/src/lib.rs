@@ -167,6 +167,7 @@ pub mod metaslab;
 pub mod spa;
 pub mod txg;
 pub mod vdev;
+pub mod zap;
 
 // Convenience re-exports.
 pub use arc::{

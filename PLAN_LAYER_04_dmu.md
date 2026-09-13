@@ -18,6 +18,54 @@
 
 ---
 
+## 0. Current implementation status (2025-07)
+
+> Status of `oxidefs-zfs` against this plan. **Overall: the DMU core
+> (dbuf/dnode/bptree/dmu_tx/objset) is implemented as a self-contained MVP** —
+> it creates a fresh pool, writes/reads/frees data objects of up to two levels,
+> commits durably in data → interior → dnode → superblock order, and round-trips
+> through close/reopen. It is **not yet a ZFS-compatible on-disk format** and is
+> **not yet wired to the Layer 2 SPA pool layer** (§8 lists what is required to
+> close both gaps).
+
+| Plan item (§) | Status | Where | Notes |
+|---|---|---|---|
+| `dnode_phys_t` / `blkptr_t` / `dmu_objset_phys_t` ABI (§4.1, §5) | **Partial** | `dmu/phys.rs`, `io::blkptr` | `DnodePhys` (512 B, `#[repr(C)]`), `BlkPtrRaw`, and the `ot::*` object types are ported. **But `dmu_objset_phys_t` (4096 B) is only stubbed as `ObjsetPhys` and not used as the durable objset header**; the durable header that is actually written is `DmuSuperblock` (`dmu/space.rs`) with a custom magic `OXDMU412`, which is **not an OpenZFS on-disk format**. `DnodePhys` is also used with `dn_datablkszsec`/pad fields the C `dnode_phys_v2` layout does not have in the same positions — **no golden-offset test pins the DMU records yet** (see below). |
+| `dnode_t` + refcounts, alloc/realloc/destroy (§4.2) | **Done (MVP)** | `dmu/dnode.rs` | `Dnode::new/from_phys`, `hold/rele/tx_hold/tx_rele/can_evict`, `allocate/reallocate`, `set_bonuslen/set_bonus_type`, `try_claim`, `alloc_block`, `free_range`, `load_blocks`, `dnode_sync`, `sync_block`. **Capped at two levels** (`MAX_NLEVELS = 2`, ≤ 96 data blocks) — three-level objects are `NotSupported`. Bonus is stored but **not managed by `sa`** (no `sa` module exists yet). |
+| `bptree_t` (§4.2) | **Done** | `bptree/mod.rs` | `BpKey`/`Bptree` with lowest-first `alloc_by_offset`, `free_by_offset`, `insert`/`remove`, ordered `iter`/`iterate`, `count`. Pure data structure, unit-tested. |
+| `dbuf_t` (hold/read/write, holes, parent) (§4.3) | **Done (MVP)** | `dmu/dbuf.rs` | `DmuBuf::hold/rele`, `read` (staged→hole-zeros→ARC), `write`, `sync`, `parent` (level 0 → its top slot), `free`. Parent link is level-0-only (consistent with the 2-level cap). |
+| `dmu_tx_t` (hold/commit/wait/abort) (§4.4) | **Done (MVP, single-dnode)** | `dmu/tx.rs` | `Tx::new/hold_write/hold_free/commit/abort/wait`, committing data → interior → dnode → superblock in order (write-order asserted by the recording-executor tests). **C `dmu_tx` spans many dnodes + txg slot assignment (`dmu_tx_assign`/`dmu_tx_wait` over an open txg); the MVP `Tx` is one-dnode, synchronous, with no txg-slot queue and no per-tx space reservation at hold time** (pool space is allocated at commit). |
+| `objset_t` (create/open/close, quota, stats) (§4.5) | **Done (MVP)** | `dmu/objset.rs` | `Objset::create/open/close`, `write`/`read`, `space` (used/avail vs quota), `next_object`, `stats` (`DmuObjsetStats`), `hold/rele`. Round-trip through close→reopen is tested. **But `create()` builds a fresh `DmuSuperblock` pool** rather than opening an `objset_t` record inside a Layer-2 `Spa`'s MOS — see §8, item D1. |
+| `sa` over ZAP (§4.6) | **Not started** | — | No `oxidefs-zfs::sa` module. `dn_bonuslen`/`dn_bonustype` are set by `Dnode::allocate` and `sa`-layout ids are *validated* (`ot::SA`), but no attribute get/set, no `sa_setup`/`sa_handle_get`/`sa_attr_op`, no ZAP spill. Depends on Layer 5 (ZAP), which is also not yet present. |
+| Space accounting via `metaslab` (§4.4/§4.5) | **Divergent** | `dmu/space.rs` | The MVP has its own `DmuSpace` (bump + first-fit free-list) and `DmuSuperblock` allocator state, serialized at vdev offset 0. It does **not** use Layer 2's `metaslab` or `dsl_pool_dirty_space` (Layer 7 not present). This is fine as a self-contained test substrate but **is not the parity path**: OpenZFS pools allocate through the metaslab inside the MOS. |
+| `no_std` / lock order (§4.7) | **Done** | all `dmu/*` | `no_std`-clean (`alloc`, atomics, no `RefCell`); single-writer-per-`Dnode` model documented per §4.7. No cross-thread sharing of a live `Dnode` (the `Objset` owns it behind `&mut`). |
+| Unit tests (green gate §6.1) | **Mostly done** | `dmu/*` `mod tests` | `bptree` (9 tests), `dnode` (18), `dbuf` (8), `tx` (6, incl. commit-order + abort + free), `objset` (12, incl. close→reopen round-trip), `phys` (14), `space` (10). All under the std build. |
+| ABI golden-offset gate (§6.2) | **Not met for DMU records** | `tests/abi/` | `tests/abi/abi_test.rs` + `abi_probe.c` pin only the `oxidefs-core::cabi` wire structs (`zfs_cmd_t`, `zpool_stat_t`, `drr_*`, `dmu_objset_stats_t`, `zio_cksum_t`, …). **`dnode_phys_t`, `blkptr_t` (128 B), and `dmu_objset_phys_t` are not in the probe/golden yet** — the §5 binary-compat table is therefore not enforced for DMU's own on-disk structures. |
+| Behavioral parity gate (§6.3) | **Not met** | — | Requires P01/P04 (data md5 vs OpenZFS), K4 D04 (mount + file I/O), K5 S01/S02 (snap/clone read `dn_birth`/`try_claim`), K6 X01 (send/recv block replay). All of these require the Layer 7 DSL + Layer 8 ZPL + Layer 5 ZAP + Layer 6 ZIL, which are not present. |
+| Consumers / integration | **Not wired** | — | `oxidefs-zfs` is a leaf crate: no other crate in the workspace depends on it (verified by grep — only its own `Cargo.toml` and doc examples reference `oxidefs_zfs`). `oxidefs-fuse`, `oxidefs-user`, `oxidefs-kernel`, `commands/ofs`, `commands/opool` do not import it. The `ofs`/`opool` CLI and `oxidefs-fuse` therefore do **not** yet exercise this DMU at all. |
+
+### 0.1 What works end-to-end today (std, in-memory `MockExecutor`)
+
+```text
+Objset::create(vdev_size, blocksize)
+  → DmuSuperblock::new + objset record (id 1)
+Objset::write(objid, blkid, data, txg, arc, executor)
+  → Dnode::alloc_block → Dnode::sync_block (ARC write-through, fletcher4, no compress)
+  → Dnode::dnode_sync (interior blocks, then top-level tail, dn_used)
+  → write dnode_phys → write superblock   (crash-consistent order)
+Objset::read(objid, blkid, txg, arc, executor)
+  → hole → zeros(dblksz)  |  otherwise ARC read (device on miss)
+Objset::close → DmuSuperblock ; Objset::open(sb, arc, id, txg, executor) → rebuilt dnodes
+Tx::hold_write / hold_free / commit / abort / wait   (single-dnode, sync commit)
+```
+
+Multi-level (40 data blocks → 2 interior blocks) and free-then-reuse paths are
+unit-tested (`tx.rs::tests::commit_promotes_and_writes_interior_before_dnode`,
+`dnode.rs::tests::load_roundtrip_two_levels`).
+
+
+---
+
 ## 1. Role & stack position
 
 DMU is the block-level data model — "the Z of ZFS" minus the file semantics:
@@ -313,7 +361,118 @@ block semantics), K6 (send/recv block replay).
 
 ---
 
-## 8. See also
+## 8. Plan to finish the implementation
+
+> Ordered by dependency (each item lists what it blocks). "MVP-core" items make
+> the existing self-contained DMU complete and correct against §2/§4; "parity"
+> items make it OpenZFS-compatible; "integration" items wire it to the rest of
+> the engine. Items D1–D4 are prerequisites for almost everything else.
+
+### 8.1 MVP-core (make the existing DMU complete)
+
+| # | Item | Why | Depends on |
+|---|------|-----|------------|
+| C1 | **Extend the B-tree to N levels.** Today `MAX_NLEVELS = 2` (≤ 96 data blocks) and `dnode_sync` returns `NotSupported` above level 1. Port the general `dnode_next_offset_level` / `dnode_prev_offset_level` recursion and the multi-level interior-block re-sync so objects up to `dn_maxblkid = u64::MAX` work. | Objects larger than ~400 MiB (at 4 KiB blocks) currently fail. | — |
+| C2 | **Real `dmu_tx` multi-dnode + txg-slot semantics.** The MVP `Tx` is one-dnode, synchronous, no slot queue. Port `dmu_tx_hold_write/append/free/zap/bonus/space` as *typed holds on a shared `Tx`* spanning many dnodes; add `dmu_tx_assign`/`dmu_tx_try_assign`/`dmu_tx_wait` over an open txg slot (driven by the Layer-2 `txg` engine), `dmu_tx_commit` walking **all** held dnodes in child-before-parent order, and `dmu_tx_abort` releasing the per-tx space reservation. | Required for any real dataset write (many objects per tx) and for ZIL/DSL sync-task commit (K4/K5/K6). | C1 (for the multi-dnode walk order) |
+| C3 | **Space reservation at hold time.** `dmu_tx_hold_write` must call `dmu_tx_count_write` (compressed-size estimate) and reserve against the pool budget *before* commit (C: `dsl_pool_dirty_space`). Today the MVP allocates pool space only at commit (`Dnode::sync_block`), so `Tx::abort` has nothing to reclaim. | §4.4/§4.5 invariants: "aborting a tx frees the reserved space (`dmu_tx_count_free`)"; ENOSPC must fire at hold time, not commit time. | D2 (the pool budget it reserves against) |
+| C4 | **`dnode_try_claim` real semantics.** The MVP `try_claim` ignores the dnode's own `dn_used` and always succeeds for overwrites. Port the C `dnode_tryclaim` (used-space + `2 × SPA_MAXBLOCKSIZE` shortcut) and the `dmu_tx_hold_write` → `dnode_tryclaim` integration (C: `dnode_claim` at commit). | K5 snap/clone and K6 send/recv rely on `try_claim` to decide whether a write can reuse the origin's block; a wrong answer silently clones data that should have been shared. | C2 |
+| C5 | **`dbuf` parent-link generalization.** `DmuBuf::parent` only knows level 0 → level 1. Generalize to N levels (a level-L block's parent is its level-(L-1) slot `blkid / IND_BLOCKPTRS`) and make `dnode_sync` walk the full parent chain when committing. | Needed by C1; also the commit-order invariant for 3+ level objects. | C1 |
+| C6 | **`dmu_zfetch` basic prefetch.** Port the MVP of `dmu_prefetch` / `dmu_zfetch_read` (the sequential + random heuristics can stay deferred per §2, but the *stream* bookkeeping and `dmu_prefetch_wait` are used by ZPL for `readahead` and by ZVOL). | ZPL `read(2)` on a file does `dmu_prefetch` + `dmu_zfetch_stream_free` per call; without it, K4 D04 read-path is slower but still correct (deferred is acceptable per §2). | C1 |
+| C7 | **`dmu_free_long_range` / `dmu_free_long_object`.** The MVP `Dnode::free_range` only holes level-0 blocks; `dmu_free_long_object` (free an object's whole extent, used by ZPL unlink and ZVOL truncate) is absent. Port both, with the `dmu_tx_hold_free` integration. | K4 D04 (unlink) and K5 (snapshot-then-unlink) both need it. | C2, C3 |
+
+### 8.2 Parity (make it OpenZFS-compatible)
+
+| # | Item | Why | Depends on |
+|---|------|-----|------------|
+| D1 | **Write the real `dmu_objset_phys_t` as the durable objset header.** Today the durable "pool" is `DmuSuperblock` (custom `OXDMU412` format). The parity path is: an `objset_t` record (`dmu_objset_phys_t`, 4096 B, the `os_pad0..4` + `os_flags` + `os_used` + `os_next` + `os_dnode_shift` + `os_blocksize` + `os_dn_size` + `os_obj_block_size` + `os_max_dnode_blocks` + `os_flags` fields) stored at the objset's dnode offset inside a Layer-2 `Spa` MOS, with the dnode registry in the MOS (not in a custom superblock). `Objset::create/open/close` must take a `&Spa` (or the MOS `objset_t`) and read/write its `dmu_objset_phys_t`. | §4.5 invariant: "create a fresh objset in a new pool → it's importable on OpenZFS (the MOS/objset header is on-disk ABI)". Without this, no pool this DMU writes can be read by OpenZFS. | D2, D3 |
+| D2 | **Use the Layer-2 `metaslab` for all allocations.** Replace `DmuSpace`/`DmuSuperblock::alloc_block` with `spa_metaslab_alloc/free` on the MOS (and on the pool for pool-level objects). The `blkptr_t` the DMU writes must carry a real `dva_vdev` id (not the constant `vdev: 0` the MVP uses). | §4.4: "the DMU reports 'I wrote N bytes to this obj'; the pool (mirror: min-free across legs) decides if there's room." The current `vdev: 0` blkptrs are only valid for a single-leaf pool and would mis-route on a mirror. | — |
+| D3 | **Real txg-driven commit.** Replace the MVP's synchronous `Tx::commit` (which writes the superblock at offset 0) with the C path: `dmu_tx_commit` → `dsl_pool_sync` (Layer 7) → `dmu_objset_sync` → `dnode_sync` → `dbuf_sync` for every dirty block in the txg, then the Layer-2 `spa_sync` closes the txg and commits the MOS + vdev labels. The MVP's "write superblock last" must become "write the MOS dnode + the pool uberblock ring last" (the Layer-2 §4.7 protocol). | §4.4 durability boundary: "data is durable only after its `dmu_tx`'s txg is closed." The current path bypasses the txg engine and the label commit, so a crash leaves a valid data region but stale/missing uberblock. | C2, D1, D2 |
+| D4 | **Golden-offset ABI for DMU's on-disk records.** Extend `tests/abi/abi_probe.c` to emit `sizeof`/`offsetof` for each field of `dnode_phys_t` (512 B, incl. the blkptr/bonus/spill union tail), `blkptr_t` (128 B: `blk_dva[2]`, `blk_padding`, `blk_checksum`, `blk_physbirth`/`blk_physforever` bits, `blk_bonus`/`blk_fill`, `blk_level`/`blk_bpobj` bits), and `dmu_objset_phys_t` (4096 B, all fields as declared in `include/sys/dmu_objset.h` — `os_pad0`, `os_pad1`, `os_flags`, `os_used`, `os_next`, `os_dnode_shift`, `os_blocksize`, `os_dn_size`, `os_obj_block_size`, `os_max_dnode_blocks`, `os_pad2`, `os_pad3`, `os_pad4`, `os_next_used`, `os_create_txg`, `os_guid`, `os_pad5`, `os_pad6`, and the trailing pad). Add the corresponding Rust asserts in `dmu/phys.rs` and `io/blkptr.rs`, mirroring the existing `cabi` pattern. | §5 binary-compat table (the "Oracle" column) and §6.2 gate. **This is the single highest-value test to add first** — a 1-byte offset drift in `blkptr_t` corrupts every on-disk read (per §7, the top listed risk), and the existing `DnodePhys` has fields (`dn_datablkszsec`, `dn_pad2[3]`, `dn_pad3[4]`) whose positions are currently *assumed*, not verified. | — |
+| D5 | **Endianness (`dnode_byteswap` / `dbuf_byteswap`).** Port the C `dnode_phys_byteswap` / `blkptr_byteswap` involution for the on-disk records and exercise it in the golden tests on a big-endian build (or a cross-compile check). | §4.2: "dnode_byteswap handles endian". Cross-endian import is a K6 (send/recv) parity requirement. | D4 |
+| D6 | **`dn_birth` / `dn_free_txg` populated and used.** The MVP stores `allocated_txg`/`free_txg` in the in-memory `Dnode` but does not persist them in the on-disk `DnodePhys` (the C `dn_birth` field) and does not consult them. Port the on-disk `dn_birth` write at allocate/free and read it back at load. | K5 (snap/clone) decides block sharing by `dn_birth <= snap_txg`; K6 (send/recv) replays blocks whose `dn_birth` falls in the incremental range. Without it, S01/S02/X01 cannot pass. | D1, D3 |
+
+### 8.3 Integration (wire it to the rest of the engine)
+
+| # | Item | Why | Depends on |
+|---|------|-----|------------|
+| E1 | **Implement `sa` (Layer 4 §4.6).** Port `sa_setup`/`sa_tear_down`/`sa_find_layout`/`sa_handle_get`/`sa_attr_op`/`sa_resize_spill`/`sa_byteswap`/`sa_build_layouts`/`sa_build_index` as `oxidefs-zfs::sa`, using `ZAP` (Layer 5) for the overflow table. Wire `Dnode::bonus()` to the `sa` record and make `dmu_set_bonus`/`dmu_get_bonustype`/`dmu_rm_spill` real. | §4.6: "sa is the storage for zfs_sa dataset attributes (Layer 7) and the ZPL znode's file attributes (Layer 8)." Without `sa`, K4 D02/D03 (dataset get/set) and K4 D04 (znode metadata) cannot work. | F1 (ZAP, Layer 5) |
+| E2 | **Implement ZAP (Layer 5).** Port `zap_leaf`/`zap_micro`/`zap_*` as `oxidefs-zfs::zap`, the on-disk dictionary built from DMU blocks. | Prerequisite for E1 (`sa` overflow) and for Layer 7 (dataset names, pool config). | D1, D3 (needs the objset header + txg commit to store ZAP blocks) |
+| E3 | **Implement ZIL (Layer 6).** Port `zil.c` as `oxidefs-zfs::zil` — the durable, ordered log of `dmu_tx` mutations, committed per txg and replayed on crash. | K4 D04 (mount + file I/O with `fsync`) requires ZIL-backed sync. | C2 (multi-dnode tx), D3 (txg commit) |
+| E4 | **Implement DSL (Layer 7).** Port `dsl_pool`/`dsl_dataset`/`dsl_dir`/`dsl_prop`/`dsl_synctask`/`dsl_destroy`/`dsl_deadlist`/`dsl_bookmark`/`dsl_userhold` as `oxidefs-zfs::dsl`, tying DMU+SPA+ZAP+ZIL together. | K4 D01–D03 (dataset lifecycle), K5 (snap/clone), K6 (send/recv) all dispatch through DSL. | E1, E2, E3, D1, D3, D6 |
+| E5 | **Wire `oxidefs-fuse` / `oxidefs-user` / `commands/ofs` / `commands/opool` to the DMU.** Today none of these crates depend on `oxidefs-zfs`. Add the workspace dependency, route the `ZFS_IOC_*` handlers (already declared in `oxidefs-ioctl`) through `Spa` → `DslDataset` → `Objset`, and replace the `oxidefs-fuse` in-memory mock registry with the real `BlockIo` backend over the pool's vdevs. | The MVP parity gate (§6.3, and `PLAN_mvp_parity.md` §2) is defined as "the CLI can issue ioctls an OpenZFS kernel module understands, and vice versa" — which requires the DMU to be reachable from the ioctl surface. | E4 |
+| E6 | **`sa_cache` (optional, deferred).** Port the `sa_cache` optimization if/when attribute lookups show up in a profile. | §2 explicitly defers it ("keep functional, drop the cache"). | E1 |
+
+### 8.4 Dependency graph (finishing DMU)
+
+```text
+            ┌──────────────────────────────────────────────┐
+            │  D4  golden-offset ABI (blkptr_t, dnode_phys,│
+            │      dmu_objset_phys_t)                       │
+            └──────────────────┬───────────────────────────┘
+                               │ (pins the on-disk format)
+        ┌──────────────────────┼──────────────────────┐
+        ▼                      ▼                      ▼
+   C1  N-level B-tree      C2  multi-dnode dmu_tx   C3  hold-time space
+   C5  parent-link gen     C4  real try_claim         reservation
+        │                      │                      │
+        └──────────┬───────────┴──────────────────────┘
+                   ▼
+        D1  real dmu_objset_phys_t header
+        D2  metaslab-backed allocations
+        D3  txg-driven commit (spa_sync)
+        D5  byteswap / D6  dn_birth
+                   │
+        ┌──────────┴──────────┐
+        ▼                     ▼
+   E2  ZAP (L5)          E3  ZIL (L6)
+        │                     │
+        ▼                     │
+   E1  sa (L4 §4.6)         │
+        │                     │
+        └──────────┬──────────┘
+                   ▼
+            E4  DSL (L7)
+                   │
+                   ▼
+            E5  wire fuse/user/cli
+                   │
+                   ▼
+        §6.3 parity gates (K4 D01–D04, K5 S01/S02, K6 X01)
+```
+
+**Critical path (shortest route to a ZFS-importable pool):**
+`D4 → D1 → D2 → D3 → D6 → E2 → E1 → E4 → E5`.
+Everything else (C1–C7, D5, E3, E6) can proceed in parallel but is required
+before the §6.3 behavioral gates (K4/K5/K6) pass.
+
+### 8.5 Suggested sequencing (sprints)
+
+1. **S1 — ABI lock:** D4 (golden offsets for `blkptr_t`/`dnode_phys_t`/`dmu_objset_phys_t`), D5 (byteswap). *Unblocks everything else by making the on-disk format testable.*
+2. **S2 — Core completion:** C1 (N-level B-tree), C5 (parent-link), C2 (multi-dnode `dmu_tx`), C3 (hold-time reservation), C4 (real `try_claim`), C7 (long free). *The DMU becomes a complete data model.*
+3. **S3 — Parity format:** D1 (real objset header), D2 (metaslab), D3 (txg commit), D6 (`dn_birth`). *The DMU now writes OpenZFS-readable pools.*
+4. **S4 — Upper layers:** E2 (ZAP), E1 (`sa`), E3 (ZIL), E4 (DSL), E5 (wire-up). *The parity gates become runnable.*
+5. **S5 — Parity gates:** Run the §6.3 suite (P01/P04, K4 D01–D04, K5 S01/S02, K6 X01) against both backends; fix drift. Optional: C6 (zfetch), E6 (`sa_cache`).
+
+### 8.6 Verification per item
+
+| Item | Test that proves it |
+|------|---------------------|
+| C1, C5 | A 100-block (3-level) object round-trips through `Objset::write` → `close` → `open` → `read`; the `tx` commit-order test is extended to 3 levels. |
+| C2, C3 | A tx touching 5 dnodes commits in one `spa_sync`; aborting the tx after `hold_write` on all 5 frees the reserved space (asserted via `sb.free_space()` before/after). |
+| C4 | `try_claim` returns `false` for a fresh 4 KiB write on an empty dnode and `true` after one block is allocated (the existing `try_claim_semantics` test, extended with the used-space check). |
+| C7 | `dmu_free_long_object` frees an object's extent; the freed blocks are reusable (`bptree.alloc_by_offset` returns the lowest freed blkid). |
+| D1, D2, D3 | A pool created by `Objset::create` on a `Spa` is importable by OpenZFS (`zpool import` + `zfs list` + `zfs get all`), and the same holds for a pool created by OpenZFS and opened by this DMU. |
+| D4, D5 | `tests/abi/abi_test.rs` green (the new probe entries); a big-endian `cargo test` build passes the byteswap round-trip. |
+| D6 | A snapshot at txg N of an object written at txg M < N shares the block (K5 S01); an incremental send from N to N+1 replays only the blocks with `dn_birth` in `(N, N+1]` (K6 X01). |
+| E1 | `ofs get all <ds>` returns the same values as `zfs get all <ds>` on the same pool (K4 D02). |
+| E2 | A ZAP object with 1000 keys round-trips through close/open (K4 D03 dataset names). |
+| E3 | `fsync` on a file in the mounted fs is durable across a crash (K4 D04). |
+| E4 | `ofs create`/`destroy`/`list` match `zfs create`/`destroy`/`list` field-for-field (K4 D01–D03). |
+| E5 | `ofs send <ds> | ofs receive -F <ds2>` and `zfs send <ds> | ofs receive -F <ds2>` both succeed (K6 X01). |
+
+---
+
+## 9. See also
 
 - `PLAN_LAYERS.md` — stack map, scope lens, shared `blkptr_t`/`zbookmark` types.
 - `PLAN_LAYER_01_zio.md` — the I/O + checksum/compress DMU drives.
