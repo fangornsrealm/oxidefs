@@ -8,7 +8,7 @@
 //! Future implementation (K-phase) would require porting `vdev_draid.c`
 //! from OpenZFS.
 
-use super::{Vdev, VdevAux, VdevState};
+use super::{vdev_set_state, Vdev, VdevAux, VdevState};
 use crate::io::Zio;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -25,31 +25,24 @@ pub fn draid_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         guid_sum: 0,
         orig_guid: 0,
         path: path.map(|p| p.to_string()),
-        state: VdevState::Unknown,
-        prevstate: VdevState::Unknown,
-        aux: VdevAux::None,
-        open_error: 0,
-        ashift: 0,
+        r#dyn: oxidefs_kernel::sync::Mutex::new(super::VdevDyn::default()),
         top: None,
         parent: None,
         children: Vec::new(),
-        meta_size: 0,
-        min_asize: 0,
-        metaslab: None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
 }
 
 /// Open a DRAID vdev — refused for MVP.
-pub fn draid_open(vdev: &mut Vdev) -> OxideResult<()> {
-    super::vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
+pub fn draid_open(vdev: &Vdev) -> OxideResult<()> {
+    vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
     OxideResult::Err(Error::NotSupported)
 }
 
 /// Start I/O on a DRAID vdev — refused for MVP.
 pub fn draid_io_start(
-    _vdev: &mut Vdev,
+    _vdev: &Vdev,
     _zio: &mut Zio,
     _executor: &impl crate::io::ZioExecutor,
 ) -> OxideResult<()> {
@@ -66,25 +59,18 @@ pub fn draid_spare_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         guid_sum: 0,
         orig_guid: 0,
         path: path.map(|p| p.to_string()),
-        state: VdevState::Unknown,
-        prevstate: VdevState::Unknown,
-        aux: VdevAux::None,
-        open_error: 0,
-        ashift: 0,
+        r#dyn: oxidefs_kernel::sync::Mutex::new(super::VdevDyn::default()),
         top: None,
         parent: None,
         children: Vec::new(),
-        meta_size: 0,
-        min_asize: 0,
-        metaslab: None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
 }
 
 /// Open a DRAID spare vdev — refused for MVP.
-pub fn draid_spare_open(vdev: &mut Vdev) -> OxideResult<()> {
-    super::vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
+pub fn draid_spare_open(vdev: &Vdev) -> OxideResult<()> {
+    vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
     OxideResult::Err(Error::NotSupported)
 }
 
@@ -113,23 +99,23 @@ mod tests {
 
     #[test]
     fn draid_open_refused() {
-        let mut vdev = draid_new(Some("/dev/sda"), 12345).unwrap();
-        let result = draid_open(&mut vdev);
+        let vdev = draid_new(Some("/dev/sda"), 12345).unwrap();
+        let result = draid_open(&vdev);
         assert!(result.is_err());
-        assert_eq!(vdev.state, VdevState::CantOpen);
-        assert_eq!(vdev.aux, VdevAux::UnsupportedFeature);
+        assert_eq!(vdev.state(), VdevState::CantOpen);
+        assert_eq!(vdev.aux(), VdevAux::UnsupportedFeature);
     }
 
     #[test]
     fn draid_io_refused() {
-        let mut vdev = draid_new(Some("/dev/sda"), 12345).unwrap();
+        let vdev = draid_new(Some("/dev/sda"), 12345).unwrap();
         let mut zio = crate::io::Zio::new(
             crate::io::types::ZioType::Read,
             oxidefs_core::Txg(0),
             crate::io::types::ZioPriority::SyncRead,
         );
         let executor = crate::io::zio::MockExecutor::new(1024);
-        let result = draid_io_start(&mut vdev, &mut zio, &executor);
+        let result = draid_io_start(&vdev, &mut zio, &executor);
         assert!(result.is_err());
     }
 
@@ -153,10 +139,10 @@ mod tests {
 
     #[test]
     fn dspare_open_refused() {
-        let mut vdev = draid_spare_new(Some("/dev/sdb"), 54321).unwrap();
-        let result = draid_spare_open(&mut vdev);
+        let vdev = draid_spare_new(Some("/dev/sdb"), 54321).unwrap();
+        let result = draid_spare_open(&vdev);
         assert!(result.is_err());
-        assert_eq!(vdev.state, VdevState::CantOpen);
-        assert_eq!(vdev.aux, VdevAux::UnsupportedFeature);
+        assert_eq!(vdev.state(), VdevState::CantOpen);
+        assert_eq!(vdev.aux(), VdevAux::UnsupportedFeature);
     }
 }

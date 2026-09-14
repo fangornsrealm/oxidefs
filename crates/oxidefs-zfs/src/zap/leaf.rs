@@ -23,6 +23,9 @@
 //! byte-exact; the leaf flag `ZLF_ENTRIES_CDSORTED` is tied to `normflags`
 //! exactly as C does.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use oxidefs_core::{Error, OxideResult};
 
 use crate::zap::abi::*;

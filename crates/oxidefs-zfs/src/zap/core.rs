@@ -41,6 +41,9 @@
 //!   used); `zap_shrink`, `zap_value_search`, `zap_cursor_serialize`, and the
 //!   `zap_prefetch` heuristics are out of scope.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use oxidefs_core::{Error, OxideResult, Txg};
 
 use crate::arc::ArcCache;

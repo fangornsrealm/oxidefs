@@ -23,6 +23,206 @@
 
 ---
 
+## 0. Implementation status (as of this revision)
+
+> A **living snapshot** of how far `oxidefs-zfs::zil` has been ported, what is
+> still open, the plan to close the gaps, the hard restrictions, and the
+> concrete path to green. It complements (does not replace) the design in
+> §1–§8. Verified against the tree
+> `oxidefs/crates/oxidefs-zfs/src/zil/` and `cargo test -p oxidefs-zfs`
+> (all ZIL unit tests pass). **Status legend:** ✓ = implemented + unit-tested
+> · ~ = implemented but partial / untested / deferred-by-design · ✗ = not yet
+> implemented (see §0.3).
+
+### 0.1 Module inventory (what exists)
+
+| File | Lines | Role | Status |
+|---|---|---|---|
+| `src/zil/abi.rs` | 1031 | On-disk `lr_*` / `ZilChain` / `TX_*` / `WrState` / `LwbState` + golden-offset tests | ✓ (gaps in §0.2) |
+| `src/zil/zlog.rs` | 772 | `Zilog` / `Itx` / `Lwb` / `Itxs` / `Itxg` + `GetWriteData` / `Replay` traits | ✓ |
+| `src/zil/commit.rs` | 618 | LWB engine, `commit`, `sync`/`clean`, slim block builder | ✓ |
+| `src/zil/replay.rs` | 693 | `read_log_block`, `replay`, `reset`, `crash_clean`, `destroy_sync`, `suspend`/`resume` | ✓ |
+| `src/zil/claim.rs` | 258 | `claim` + free engines + `check_log_chain` | ✓ (clone-range is a no-op) |
+| `src/zil/testutil.rs` | 258 | `Pool`, `FakeReplay`, `FakeGetData`, record builders (test-only) | ✓ |
+| `src/zil/mod.rs` | 44 | Module re-exports | ✓ |
+
+**Design deviation** (called out in `mod.rs`): the C `zilog_t`'s `zl_header`
+(a pointer into the dnode bonus) is modeled as an **owned**
+`crate::dmu::phys::ZilHeader` value, so the layer is self-contained and
+testable. Layer 7 (DSL) restores it from `ObjsetPhys::os_zil_header` on open.
+The C per-dataset open/close bookkeeping (`zil_alloc`/`zil_free`/`zil_open`/
+`zil_close`) therefore collapses into `Zilog::new` / `Zilog::with_header` +
+`Drop`, and the C `zilog_t`'s DMU/SPA state is passed as parameters to the
+I/O-taking methods rather than owned.
+
+### 0.2 Feature status vs. the §3 port list
+
+**Commit engine (write path)** — all in `commit.rs` / `zlog.rs`:
+
+| C symbol | Rust | Status |
+|---|---|---|
+| `zil_itx_create`/`clone`/`destroy` | `Itx::new` / `clone_record` / `fire_callbacks` | ✓ |
+| `zil_itx_record_size`/`data_size`/`full_size` | `Itx::record_size` / `data_size` / `full_size` | ✓ |
+| `zil_itx_assign` | `Zilog::itx_assign` | ✓ |
+| `zil_remove_async` / `zil_async_to_sync` | `Zilog::remove_async` / `async_to_sync` | ✓ |
+| `zil_lwb_plan` / `zil_lwb_assign` | inlined in `Zilog::commit` | ✓ |
+| `zil_lwb_commit` | `build_lwb_block` (slim) | ✓ |
+| `zil_lwb_write_open`/`close`/`issue`/`done` | synchronous `z.execute(executor)` | ✓ (sync-only) |
+| `zil_lwb_add_txg` | `Zilog::lwb_add_txg` | ✓ |
+| `zil_alloc_lwb` / `zil_free_lwb` | `Zilog::lwb_alloc` / `lwb_free` | ✓ |
+| `zil_commit` / `commit_flags` / `commit_impl` | `Zilog::commit` | ✓ |
+| `zil_get_commit_list` | `Zilog::get_commit_list` | ✓ |
+| `zil_sync` / `zil_clean` / `zil_crash_clean` / `zil_itxg_clean` | `Zilog::sync` / `clean` / `crash_clean` / `itxg_clean` | ✓ |
+| `zil_zilog_dirty` | `Zilog::dirty` | ✓ |
+| `zil_commit_writer` | caller thread (MVP) | ~ (sync-only) |
+| `zil_process_commit_list` / `prune_commit_list` | inlined; no separate prune | ~ |
+| `zil_lwb_predict` / `burst_done` / `lwb_cons`/`dest` | `cur_size`/`cur_left`/`cur_max` tracked, no burst logic | ~ |
+| `zil_lwb_flush_defer` / `flush_vdevs_done` / `flush_wait_all` | — | ✗ (SLOG-only) |
+| `zil_lwb_set_zio_dependency` | — | ✗ (async-zio / SLOG ordering) |
+| `zil_crash` | — | ✗ |
+| `zil_kstats_*` | stubbed | ~ |
+
+**Replay engine (open path)** — `replay.rs`:
+
+| C symbol | Rust | Status |
+|---|---|---|
+| `zil_replay` | `Zilog::replay` (+ `replay_blocks`) | ✓ |
+| `zil_replay_log_record` / `replaying` / `replay_error` | `Zilog::replay_log_record` / `replaying` / `replay_error` | ✓ |
+| `zil_read_log_block` / `zil_read_log_data` | `read_log_block` / `Zilog::read_log_data` | ✓ (slim + legacy) |
+| `zil_parse` | inlined in `replay` | ✓ |
+| `zil_reset` | `Zilog::reset` | ✓ |
+| `zil_noop_log_record` / `zil_destroy_sync` | `Zilog::noop_log_record` / `destroy_sync` | ✓ |
+| `zil_suspend` / `zil_resume` | `Zilog::suspend` / `resume` | ✓ |
+
+**Log-block bookkeeping:**
+
+| C symbol | Rust | Status |
+|---|---|---|
+| `zil_bp_compare`/`bp_tree_init`/`fini`/`add` | `Vec` (not an AVL) | ~ |
+| `zil_header_in_syncing_context` / `zil_init_log_chain` / `zil_clear_log_block` | — | ✗ (chain managed inline) |
+
+**Claim (K5)** — `claim.rs`:
+
+| C symbol | Rust | Status |
+|---|---|---|
+| `zil_claim` / `claim_log_block` / `claim_write` | `Zilog::claim` / `claim_log_block` / `claim_write` | ✓ |
+| `zil_claim_clone_range` / `free_clone_range` | no-op | ~ (deferred) |
+| `zil_claim_log_record` | — | ✗ |
+| `zil_free_log_block` / `free_write` / `free_log_record` | `Zilog::free_log_block` / `free_write` / `free_log_record` | ✓ |
+| `zil_check_log_chain` | `Zilog::check_log_chain` | ✓ |
+
+**Sizing / lifecycle:**
+
+| C symbol | Rust | Status |
+|---|---|---|
+| `zil_max_log_data`/`max_waste_space`/`max_copied_data` | `Zilog::max_log_data` / `max_waste_space` / `max_copied_data` | ✓ |
+| `zil_write_state` / `zil_set_sync` / `zil_set_logbias` | `Zilog::write_state` / `set_sync` / `set_logbias` | ✓ |
+| `zil_create` | `Zilog::new` (no explicit first-block write yet) | ~ |
+
+**On-disk ABI (`abi.rs`) — the concrete gap set:**
+- ✓ Golden-offset tested: `ZilChain`, `Lr`, `LrOoo`, `LrWrite`, `LrTruncate`,
+  `LrSetattr`, `LrAttr` + `LrAttrEnd`, `LrCreate`.
+- ✗ **No golden-offset test** and **no `to_bytes`/`from_bytes`/`byteswap`**
+  (only a `SIZE` const): `LrAclCreate`, `LrRemove`, `LrLink`, `LrRename`,
+  `LrRenameWhiteout`, `LrSetsaxattr`, `LrAclV0`, `LrAcl`.
+- ~ `LrCloneRange` has `to_bytes`/`from_bytes` but **no `byteswap`** and no
+  golden test.
+- `ZilHeader` (`zil_header_t`, 192 B) is golden-tested in `src/dmu/phys.rs`
+  (not redefined here).
+
+### 0.3 Plan to implement the missing features
+
+**P0 — green-gate blockers (before K4/K5/K8):**
+1. **Close the ABI gap:** add golden-offset tests (size + `offset_of!` against
+   the C probe) for `LrAclCreate`, `LrRemove`, `LrLink`, `LrRename`,
+   `LrRenameWhiteout`, `LrSetsaxattr`, `LrAclV0`, `LrAcl`, `LrCloneRange`; add
+   the missing `to_bytes`/`from_bytes`/`byteswap` for the nine prefix-only
+   records (at minimum `to_bytes`/`from_bytes` for `LrAclCreate`). Cheap, and
+   it completes the §5/§6 ABI obligation for the replay surface.
+2. **Wire `Zilog` into the DMU/txg + open path:** drive `Zilog::sync`/`clean`
+   from the pool txg-sync hook, `Zilog::reset` from the open path, and
+   `itx_assign` from `Tx` commit for sync-required data. Today `Zilog` is only
+   exercised by test fakes; this is the seam §4.2/§4.3 describe.
+3. **D04 fsync end-to-end (K4):** a write + `fsync` → kill → remount →
+   data-present test, on **both** a single and a mirror pool (same-backend
+   via the harness). Exercises `commit` → `reset` → `replay` together.
+4. **Snapshot path (K5):** confirm `claim` + `suspend`/`resume` are sufficient
+   for S01–S03; add `zil_crash` / `zil_header_in_syncing_context` only if the
+   snapshot path needs them, and document the omission otherwise.
+
+**P1 — OpenZFS behavioral parity:**
+5. **Replay tolerance:** per-record `EIO` skip-and-continue (matching
+   OpenZFS) where C tolerates; currently a bad record aborts the walk. Tune
+   `replay_blocks` to the K8 parity sweep.
+6. **Legacy (ZILOG) write path** + `zil_clear_log_block` /
+   `zil_init_log_chain` if cross-backend interop requires rewriting legacy
+   chains (the read path already handles legacy; the write path is slim-only).
+
+**P2 — perf / K7+:**
+7. **Async commit** (`zil_commit_writer` thread + waiters) to remove the
+   synchronous stall under load.
+8. **Burst heuristics** (`zil_lwb_predict`, `zil_burst_done`,
+   `zil_lwb_cons`/`dest`).
+9. **SLOG vdev** (`VDEV_TYPE_LOG`) + `zil_lwb_flush_*` +
+   `zil_lwb_set_zio_dependency` (txg ordering on the LWB write) — only when a
+   log device is in scope.
+10. **`ZIL_CLAIM_LR_SEQ`** refinement + `zvol_log_clone_range` (K5 ZVOL).
+11. **`zil_bp_tree`** (AVL) if the log-block set outgrows a `Vec` (perf-only).
+12. **`zil_kstats_*`** counters once a kstat surface exists.
+
+### 0.4 Restrictions that must be met
+
+1. **Durability (D04):** `commit` returns only after the LWB write is durable;
+   the itx callback fires only after the durable write. (Enforced by the sync
+   `z.execute`; `commit_single_itx_durable` asserts callback-after-write.)
+2. **Byte-exact on-disk ABI:** every `lr_*`/`ZilChain` must match OpenZFS
+   offsets — a drift **fails the build** (golden-offset tests are the gate).
+3. **Slim-first write, legacy-tolerant read:** writes emit the slim (ZILOG2)
+   form; the read path accepts slim *and* legacy placement and both
+   endianness (`ZEC_MAGIC` / `ZEC_MAGIC_BYTESWAPPED`) with per-record
+   byteswap. (Verified in `read_log_block`.)
+4. **Chain discipline:** newest-first (new block prepended to the head,
+   `zc_next_blk` = previous head, a hole ends the chain); one commit is O(new
+   blocks) with no tail rewrite. `check_log_chain` rejects loops.
+5. **No free of an un-replayed block:** `clean`/`crash_clean` free only blocks
+   whose records are all `≤ synced_txg` **and** replayed; never one still
+   referenced by `zh_replay_seq`. (Enforced by `clean`'s `freeable` gate +
+   `sync_clean_frees_synced_blocks` / `clean_keeps_unsynced_blocks`.)
+6. **Ownership model:** the layer owns a `ZilHeader` value; `get_data`/`replay`
+   callbacks are registered by the dataset (ZPL/ZVOL); no DMU/SPA state is
+   owned inside `Zilog`.
+7. **`no_std` + `alloc`:** no `std`, `RefCell`, or threads in the core; the
+   commit path is synchronous / single-threaded. Lists are `Vec`/`BTreeMap`.
+8. **Sizing invariants:** `max_log_data = max_block_size − ZilChain::SIZE −
+   hdrsize`; a single record larger than `usable` → `ENOSPC`; otherwise records
+   split across LWBs. (Enforced in `commit` + `commit_splits_oversized_records`.)
+9. **MVP scope:** SLOG deferred (LWBs to the data pool), synchronous commit,
+   `ZIL_CLAIM_LR_SEQ` deferred, encryption always off. These may be added later
+   but **must not change the on-disk ABI**.
+10. **Destroy window (D03):** `destroy_sync` + `noop_log_record` keeps the head
+    block valid so a crash between destroy and next open replays nothing.
+
+### 0.5 Path to green (concrete)
+
+1. `cargo test -p oxidefs-zfs` — the §6 unit + ABI gates. **Currently green**
+   (verified: 443 passed, 0 failed). Keep this as the baseline.
+2. Land 0.3 **P0.1** (golden tests). Gate: `cargo test -p oxidefs-zfs
+   zil::abi` green.
+3. Land 0.3 **P0.2** (DMU/txg + open-path integration). Gate: a `zil`
+   integration test that `itx_assign` → `commit` → (crash) → `reset` replays,
+   driven through `Tx`/`Objset` rather than test fakes.
+4. Land 0.3 **P0.3** (D04 kill/remount) for single **and** mirror. Gate: K4 D04
+   parity.
+5. Confirm 0.3 **P0.4** (K5 claim/suspend, S01–S03) with the existing
+   `claim` + `suspend`/`resume` tests; add `zil_crash` only if required. Gate:
+   K5 S01/S02.
+6. Land 0.3 **P1.5** (replay-tolerance parity). Gate: K8 crash-replay parity
+   sweep.
+7. Only then take on P2 (async commit, SLOG, burst) — each a separate,
+   ABI-neutral change.
+
+---
+
 ## 1. Role & stack position
 
 ZIL is the **durability boundary for transactions that can't wait for a full
@@ -61,6 +261,10 @@ dataset dnode (bonus buffer)
 ---
 
 ## 2. In-scope (MVP) vs. deferred
+
+> **Status pointer:** this table states the *intended* MVP scope. The *current*
+> implementation status of each row (✓ implemented+tested / ~ partial / ✗ missing)
+> is tracked in §0.2, and the plan to close the remaining gaps is in §0.3.
 
 | In scope (MVP — needed for the single + mirror stack) | Deferred |
 |---|---|

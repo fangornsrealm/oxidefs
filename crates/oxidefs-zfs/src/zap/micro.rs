@@ -11,6 +11,8 @@
 //! micro `add` / `update` / `remove` / `count` paths. `mzap_upgrade` lives in
 //! [`super::core`], which re-drives every entry through the fat path.
 
+use alloc::vec::Vec;
+
 use oxidefs_core::{Error, OxideResult};
 
 use crate::zap::abi::*;

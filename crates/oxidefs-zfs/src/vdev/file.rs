@@ -41,7 +41,7 @@ const FILE_ASHIFT: u32 = 9; // SPA_MINBLOCKSHIFT
 /// `psize` is the backing file size supplied by the caller (the `Spa` layer
 /// carries it per leaf). A file smaller than [`FILE_MIN_SIZE`] cannot hold
 /// the 4 labels and is refused with `CANT_OPEN` / `TOO_SMALL`.
-pub fn file_open(vdev: &mut Vdev, psize: u64) -> OxideResult<()> {
+pub fn file_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
     // Validate the path is set
     if vdev.path.is_none() {
         super::vdev_set_state(vdev, VdevState::CantOpen, VdevAux::OpenFailed, 0);
@@ -55,19 +55,19 @@ pub fn file_open(vdev: &mut Vdev, psize: u64) -> OxideResult<()> {
 
     // ashift defaults to SPA_MINBLOCKSHIFT (512-byte sectors), per OpenZFS
     // vdev_file.c: all file vdevs may use 512B blocksizes.
-    vdev.ashift = FILE_ASHIFT;
+    vdev.set_ashift(FILE_ASHIFT);
 
     // The file leaf has the identical 4-label layout to a disk: the
     // allocatable space is everything after the label region.
-    vdev.meta_size = psize - VDEV_LABEL_START_SIZE;
-    vdev.min_asize = 1 << vdev.ashift; // Minimum allocation = 512B
+    vdev.set_meta_size(psize - VDEV_LABEL_START_SIZE);
+    vdev.set_min_asize(1u64 << vdev.ashift()); // Minimum allocation = 512B
 
     super::vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);
     Ok(())
 }
 
 /// Close the file leaf.
-pub fn file_close(vdev: &mut Vdev) -> OxideResult<()> {
+pub fn file_close(vdev: &Vdev) -> OxideResult<()> {
     super::vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
     Ok(())
 }
@@ -76,7 +76,7 @@ pub fn file_close(vdev: &mut Vdev) -> OxideResult<()> {
 
 /// Start I/O on the file leaf.
 pub fn file_io_start(
-    vdev: &mut Vdev,
+    vdev: &Vdev,
     zio: &mut Zio,
     executor: &impl crate::io::ZioExecutor,
 ) -> OxideResult<()> {
@@ -107,7 +107,7 @@ pub fn file_io_start(
 }
 
 /// Complete I/O on the file leaf.
-pub fn file_io_done(vdev: &mut Vdev, zio: &mut Zio) -> OxideResult<()> {
+pub fn file_io_done(vdev: &Vdev, zio: &mut Zio) -> OxideResult<()> {
     let err = zio.error();
     if err != ZioError::Ok {
         let mut stats = vdev.stats.lock();
@@ -145,7 +145,7 @@ pub fn file_psize_to_asize(_vdev: &Vdev, offset: u64) -> u64 {
 
 /// Validate a file vdev for import: the file must be large enough for the
 /// label regions.
-pub fn file_validate(vdev: &mut Vdev, psize: u64) -> OxideResult<()> {
+pub fn file_validate(vdev: &Vdev, psize: u64) -> OxideResult<()> {
     if vdev.path.is_none() {
         super::vdev_set_state(vdev, VdevState::CantOpen, VdevAux::OpenFailed, 0);
         return OxideResult::Err(Error::Io);
@@ -177,32 +177,32 @@ mod tests {
     #[test]
     fn file_open_healthy_sets_geometry() {
         let psize = 16 * 1024 * 1024; // 16 MiB
-        let mut vdev = Vdev::new_file("/tmp/test.img", 12345).unwrap();
-        file_open(&mut vdev, psize).unwrap();
-        assert_eq!(vdev.state, VdevState::Healthy);
-        assert_eq!(vdev.ashift, 9);
-        assert_eq!(vdev.meta_size, psize - VDEV_LABEL_START_SIZE);
-        assert_eq!(vdev.min_asize, 1u64 << 9);
+        let vdev = Vdev::new_file("/tmp/test.img", 12345).unwrap();
+        file_open(&vdev, psize).unwrap();
+        assert_eq!(vdev.state(), VdevState::Healthy);
+        assert_eq!(vdev.ashift(), 9);
+        assert_eq!(vdev.meta_size(), psize - VDEV_LABEL_START_SIZE);
+        assert_eq!(vdev.min_asize(), 1u64 << 9);
     }
 
     #[test]
     fn file_open_rejects_too_small() {
-        let mut vdev = Vdev::new_file("/tmp/test.img", 12345).unwrap();
-        let result = file_open(&mut vdev, 1 * 1024 * 1024);
+        let vdev = Vdev::new_file("/tmp/test.img", 12345).unwrap();
+        let result = file_open(&vdev, 1 * 1024 * 1024);
         assert!(result.is_err());
-        assert_eq!(vdev.state, VdevState::CantOpen);
-        assert_eq!(vdev.aux, VdevAux::TooSmall);
+        assert_eq!(vdev.state(), VdevState::CantOpen);
+        assert_eq!(vdev.aux(), VdevAux::TooSmall);
     }
 
     #[test]
     fn file_validate_rejects_too_small() {
-        let mut vdev = Vdev::new_file("/tmp/test.img", 12345).unwrap();
-        let result = file_validate(&mut vdev, 1 * 1024 * 1024);
+        let vdev = Vdev::new_file("/tmp/test.img", 12345).unwrap();
+        let result = file_validate(&vdev, 1 * 1024 * 1024);
         assert!(result.is_err());
-        assert_eq!(vdev.state, VdevState::CantOpen);
-        assert_eq!(vdev.aux, VdevAux::TooSmall);
+        assert_eq!(vdev.state(), VdevState::CantOpen);
+        assert_eq!(vdev.aux(), VdevAux::TooSmall);
 
-        file_validate(&mut vdev, 16 * 1024 * 1024).unwrap();
+        file_validate(&vdev, 16 * 1024 * 1024).unwrap();
     }
 
     #[test]

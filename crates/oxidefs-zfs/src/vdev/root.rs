@@ -7,25 +7,25 @@
 //!
 //! In MVP, pools have only one top-level vdev, so root = pass-through.
 
-use super::{Vdev, VdevAux, VdevState};
+use super::{vdev_set_state, Vdev, VdevAux, VdevState};
 use crate::io::Zio;
 use oxidefs_core::OxideResult;
 
 /// Open the root vdev and its children.
-pub fn root_open(vdev: &mut Vdev) -> OxideResult<()> {
+pub fn root_open(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);
     Ok(())
 }
 
 /// Close the root vdev and its children.
-pub fn root_close(vdev: &mut Vdev) -> OxideResult<()> {
+pub fn root_close(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
     Ok(())
 }
 
 /// Start I/O on the root vdev.
 pub fn root_io_start(
-    vdev: &mut Vdev,
+    vdev: &Vdev,
     zio: &mut Zio,
     executor: &impl crate::io::ZioExecutor,
 ) -> OxideResult<()> {
@@ -38,17 +38,10 @@ pub fn root_io_start(
 }
 
 /// Complete I/O on the root vdev.
-pub fn root_io_done(vdev: &mut Vdev, zio: &mut Zio) -> OxideResult<()> {
+pub fn root_io_done(vdev: &Vdev, zio: &mut Zio) -> OxideResult<()> {
     // In MVP: root has exactly one child. The pool layer handles
     // the actual child completion. This is a no-op.
     let _ = vdev;
     let _ = zio;
     Ok(())
-}
-
-fn vdev_set_state(vdev: &mut Vdev, state: VdevState, aux: VdevAux, error: i32) {
-    vdev.prevstate = vdev.state;
-    vdev.state = state;
-    vdev.aux = aux;
-    vdev.open_error = error;
 }

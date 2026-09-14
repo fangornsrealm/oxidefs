@@ -28,6 +28,8 @@
 
 use core::fmt;
 
+use crate::sync::{Arc, ArcInner};
+
 // ─────────────────────────────────────────────────────────────────────
 // Errors
 // ─────────────────────────────────────────────────────────────────────
@@ -107,7 +109,37 @@ pub trait BlockIo: Send + Sync {
     fn flush(&self) -> Result<(), BlockIoError>;
 }
 
-// ─────────────────────────────────────────────────────────────────────
+/// Coerce a concrete `Arc<T: BlockIo>` into an `Arc<dyn BlockIo>`
+/// without a heap copy.
+///
+/// The kernel `Arc` does not implement `CoerceUnsized`, so the
+/// conversion reinterprets the shared allocation through its raw
+/// pointer: `ArcInner<T>` and `ArcInner<dyn BlockIo>` are
+/// `#[repr(C)]` structs with the same `AtomicUsize` count field and
+/// the same data offset, provided `align_of::<T>()` does not exceed
+/// pointer alignment (`align_of::<dyn BlockIo>()`) — true for every
+/// current implementor (all `Send + Sync` types with pointer-sized
+/// fields).
+impl Arc<dyn BlockIo> {
+    /// Build an `Arc<dyn BlockIo>` from a concrete `Arc<T>`.
+    ///
+    /// The returned `Arc` shares the same allocation and strong count
+    /// as `t` (which is consumed); dropping either last reference
+    /// reclaims the device.
+    pub fn from_concrete<T: BlockIo + 'static>(t: Arc<T>) -> Self {
+        let raw = t.into_raw();
+        // SAFETY: the cast is layout-compatible as documented above;
+        // `raw` is a valid live `ArcInner<T>` allocation with a
+        // non-zero strong count, and `ArcInner<dyn BlockIo>` has the
+        // same layout (same count offset, same data offset).
+        let coerced = raw as *const ArcInner<dyn BlockIo>;
+        // SAFETY: see above — `coerced` was produced by
+        // `Arc::into_raw` of a live, non-freed allocation.
+        unsafe { Arc::from_raw(coerced) }
+    }
+}
+
+// ───────────────────────────────────────────────────────────────────
 // Userspace file backend (`std`-gated; never in the kernel path)
 // ─────────────────────────────────────────────────────────────────────
 

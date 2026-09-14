@@ -9,7 +9,8 @@
 //!
 //! ## MVP model (PLAN §4.4)
 //!
-//! A [`DmuBuf`] owns its [`Dnode`] (the allocation unit; the C `db_dnode`)
+//! A [`DmuBuf`] **shares** its [`Dnode`] (the allocation unit; the C
+//! `db_dnode` — the C dbuf is a `dnode_t *` + a block address, never a copy)
 //! and names one block within it:
 //!
 //! - **hold** — [`DmuBuf::hold`] takes an open hold (the C `db_refcount`)
@@ -31,15 +32,15 @@
 //!
 //! ## no_std
 //!
-//! `no_std`-clean: `alloc` for the staged data, `core::sync::atomic` for the
-//! refcount, no `RefCell`, no `std`.
+//! `no_std`-clean: `alloc` for the staged data (on the shared dnode),
+//! `core::sync::atomic` for the refcount, no `RefCell`, no `std`.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use oxidefs_core::{OxideResult, Txg, Zbookmark};
-use oxidefs_kernel::sync::Mutex;
+use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
 use crate::dmu::dnode::{zio_err, Dnode};
@@ -49,26 +50,22 @@ use crate::io::zio::ZioExecutor;
 
 /// A reference-counted handle to one block of a dnode (the C `dmu_buf_impl`).
 ///
-/// Owns the [`Dnode`] (the allocation unit, C `db_dnode`) and names the block
-/// `(level, blkid)`. Held through the C `db_refcount` (one hold per
-/// [`Self::hold`], released by [`Self::rele`]); `Send + Sync` — the refcount
-/// is an atomic and the rest is owned data guarded by the caller's locks
-/// (PLAN §4.7 lock order: pool → objset → dnode → dbuf).
+/// Shares the [`Dnode`] (the allocation unit, C `db_dnode` — one shared
+/// `dnode_t` per object, audit §3) and names the block `(level, blkid)`.
+/// Held through the C `db_refcount` (one hold per [`Self::hold`], released
+/// by [`Self::rele`]); `Send + Sync` — the refcount is an atomic and the
+/// staged-write state lives on the shared dnode behind its lock (PLAN §4.7
+/// lock order: pool → objset → dnode → dbuf).
 pub struct DmuBuf {
-    /// The dnode this block belongs to (the C `db_dnode`).
-    dnode: Dnode,
+    /// The dnode this block belongs to (the C `db_dnode`; shared with every
+    /// other handle — objset registry, tx, other dbufs — to this object).
+    dnode: Arc<Dnode>,
     /// The block's level: `0` = data, `1` = interior (C `b_level`).
     level: u64,
     /// The block's id within its level (C `b_blkid`).
     blkid: u64,
     /// Open holds (the C `db_refcount`; 1 after [`Self::hold`]).
     holds: AtomicUsize,
-    /// A staged write (C `db_data` while the block is dirty), held behind a
-    /// spinlock so a shared `Arc<DmuBuf>` can stage a write that any
-    /// concurrent [`Self::read`] sees (the C `db_dirty` write-coherence path
-    /// — audit §3: the `Tx`'s staged write must be visible to a reader of the
-    /// same block, not only to the single owner that holds the staged copy).
-    dirty_data: Mutex<Option<Vec<u8>>>,
 }
 
 impl DmuBuf {
@@ -79,14 +76,15 @@ impl DmuBuf {
     /// by [`Self::read`] (C `dbuf_read`) — holding is cheap.
     ///
     /// `dnode` must already be allocated (and, for an existing object, its
-    /// block map loaded — the caller runs [`Dnode::load_blocks`]).
-    pub fn hold(dnode: Dnode, level: u64, blkid: u64) -> Self {
+    /// block map loaded — the caller runs [`Dnode::load_blocks`]). Every
+    /// handle to the same object shares the one [`Dnode`] (C: the same
+    /// `dnode_t *`) — the staged writes and the block map are shared state.
+    pub fn hold(dnode: Arc<Dnode>, level: u64, blkid: u64) -> Self {
         Self {
             dnode,
             level,
             blkid,
             holds: AtomicUsize::new(1),
-            dirty_data: Mutex::new(None),
         }
     }
 
@@ -127,7 +125,10 @@ impl DmuBuf {
 
     /// Read the block's data (C `dbuf_read`):
     ///
-    /// - a **staged** (dirty) write is returned without I/O;
+    /// - a **staged** (dirty) write is returned without I/O — on the shared
+    ///   dnode (C `db_dirty` / `db_data`), so a write staged through *any*
+    ///   handle to this object (a `Tx`, another `DmuBuf`) is visible here
+    ///   (the C `dmu_read` → `db_dirty` write-coherence path, audit §3);
     /// - a **hole** reads as zeros sized by the dnode's block size (level 0 →
     ///   `dblksz`, level 1 → [`IND_BLOCKSIZE`]) — the DMU hole contract;
     /// - otherwise the block is read through the ARC (device on a miss).
@@ -141,19 +142,17 @@ impl DmuBuf {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<Vec<u8>> {
-        if let Some(data) = self.dirty_data.lock().expect("dirty_data lock").as_ref() {
-            return Ok(data.clone());
+        if let Some(data) = self.dnode.staged_data(self.level, self.blkid) {
+            return Ok(data);
         }
         let bp = self
             .dnode
-            .bptree
-            .get(self.level, self.blkid)
-            .copied()
+            .block(self.level, self.blkid)
             .unwrap_or(BlkPtr::ZERO);
         if bp.is_hole() {
             // The DMU hole contract: zeros sized by the dnode's block.
             let blksz = if self.level == 0 {
-                self.dnode.phys.dblksz()
+                self.dnode.dblksz()
             } else {
                 IND_BLOCKSIZE
             };
@@ -163,58 +162,57 @@ impl DmuBuf {
             .map_err(zio_err)
     }
 
-    /// Stage a write to the block (C `dbuf_write`): the data is held in the
-    /// dbuf and returned by [`Self::read`] until made durable by
-    /// [`Self::sync`] (or the `tx` commit). The block slot is reserved (the
-    /// C `dnode_alloc_block`) so the dnode's extent tracks it.
+    /// Stage a write to the block (C `dbuf_write`): the data is held **on the
+    /// shared dnode** and returned by [`Self::read`] — on this handle and on
+    /// every other handle to the object — until made durable by [`Self::sync`]
+    /// (or the `tx` commit). The block slot is reserved (the C
+    /// `dnode_alloc_block`) so the dnode's extent tracks it.
     ///
     /// # Errors
     ///
     /// - [`oxidefs_core::Error::NoSpaceLeft`] — the tree is full;
     /// - [`oxidefs_core::Error::InvalidArgument`] — a bad block id.
-    pub fn write(&mut self, data: Vec<u8>) -> OxideResult<()> {
-        self.dnode.alloc_block(self.level, self.blkid)?;
-        *self.dirty_data.lock().expect("dirty_data lock") = Some(data);
-        self.dnode.set_dirty();
-        Ok(())
+    pub fn write(&self, data: Vec<u8>) -> OxideResult<()> {
+        self.dnode.stage(self.level, self.blkid, data)
     }
 
     /// Whether the block has a staged (dirty) write (C `db_dirty`).
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty_data.lock().expect("dirty_data lock").is_some()
+        self.dnode.is_staged(self.level, self.blkid)
     }
 
     /// The staged write, if any (so the caller — e.g. the `tx` commit — can
     /// write it in the B-tree order). Returns a fresh `Vec` clone so the
-    /// caller can hold the bytes without keeping the dbuf's lock.
+    /// caller can hold the bytes without keeping the dnode's lock.
     #[must_use]
     pub fn dirty_data(&self) -> Option<Vec<u8>> {
-        self.dirty_data.lock().expect("dirty_data lock").clone()
+        self.dnode.staged_data(self.level, self.blkid)
     }
 
     // -- sync (C `dbuf_sync` → `dnode_sync_block`) ------------------------
 
     /// Make the staged write durable (C `dbuf_sync` → `dnode_sync_block`):
     /// write the block through the ARC (allocating pool space for a hole) and
-    /// store the *final* blkptr in the dnode's block map. A clean block is a
-    /// no-op.
+    /// store the *final* blkptr in the dnode's block map; the staged copy is
+    /// then dropped (C: `db_dirty` cleared after the sync). A clean block is
+    /// a no-op.
     ///
     /// # Errors
     ///
     /// - [`oxidefs_core::Error::NoSpaceLeft`] — the pool is full;
     /// - the mapped ZIO error on a write failure.
     pub fn sync(
-        &mut self,
+        &self,
         sb: &mut DmuSuperblock,
         arc: &ArcCache,
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        let staged = self.dirty_data.lock().expect("dirty_data lock").take();
-        if let Some(data) = staged {
+        if let Some(data) = self.dnode.staged_data(self.level, self.blkid) {
             self.dnode
                 .sync_block(self.level, self.blkid, &data, sb, arc, txg, executor)?;
+            self.dnode.unstage(self.level, self.blkid);
         }
         Ok(())
     }
@@ -230,7 +228,7 @@ impl DmuBuf {
     ///
     /// The caller frees the returned extents with
     /// [`DmuSuperblock::free_block`].
-    pub fn free(&mut self, off: u64, len: u64) -> Vec<(u64, u64)> {
+    pub fn free(&self, off: u64, len: u64) -> Vec<(u64, u64)> {
         self.dnode.free_range(off, len)
     }
 
@@ -261,15 +259,10 @@ impl DmuBuf {
 
     // -- dnode access (the C `db_dnode`) ----------------------------------
 
-    /// The dnode this block belongs to (the C `db_dnode`) — for the
+    /// The shared dnode this block belongs to (the C `db_dnode`) — for the
     /// `dmu_objset_*` / `dmu_object_*` queries built on the dnode.
     pub fn dnode(&self) -> &Dnode {
         &self.dnode
-    }
-
-    /// Mutable access to the dnode (C `db_dnode`).
-    pub fn dnode_mut(&mut self) -> &mut Dnode {
-        &mut self.dnode
     }
 }
 
@@ -341,12 +334,13 @@ mod tests {
         (sb, arc, rec)
     }
 
-    /// A fresh, allocated, empty data object (dblksz `DBLKSZ`, no bonus).
-    fn fresh_dnode() -> Dnode {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+    /// A fresh, allocated, empty data object (dblksz `DBLKSZ`, no bonus),
+    /// behind its shared handle (the C `dnode_t *`).
+    fn fresh_dnode() -> Arc<Dnode> {
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .expect("allocate");
-        dn
+        Arc::new(dn)
     }
 
     // -- hold / refcount ---------------------------------------------------
@@ -367,7 +361,7 @@ mod tests {
 
     #[test]
     fn hold_write_read_roundtrip() {
-        let mut buf = DmuBuf::hold(fresh_dnode(), 0, 0);
+        let buf = DmuBuf::hold(fresh_dnode(), 0, 0);
         assert!(!buf.is_dirty());
         let data: Vec<u8> = (0..DBLKSZ as u32).map(|b| (b & 0xFF) as u8).collect();
         buf.write(data.clone()).expect("write");
@@ -387,14 +381,14 @@ mod tests {
     #[test]
     fn hole_reads_as_zeros() {
         // Block 0 is a hole (allocated slot, no data written).
-        let mut dn = fresh_dnode();
+        let dn = fresh_dnode();
         dn.alloc_block(0, 0).expect("alloc");
         let buf = DmuBuf::hold(dn, 0, 0);
         let (mut sb, arc, rec) = pool();
         let zeros = buf.read(&arc, TXG, &rec).expect("read");
         assert_eq!(zeros, vec![0u8; DBLKSZ as usize]);
         // The interior level sizes its hole by the interior block size.
-        let mut dn2 = fresh_dnode();
+        let dn2 = fresh_dnode();
         dn2.alloc_block(1, 0).expect("alloc interior");
         let buf2 = DmuBuf::hold(dn2, 1, 0);
         let zeros2 = buf2.read(&arc, TXG, &rec).expect("read");
@@ -406,7 +400,7 @@ mod tests {
     fn read_after_sync_comes_from_the_arc() {
         // Write, sync (durable in the ARC), drop the staged copy, re-read:
         // the bytes now come from the ARC (device on a miss).
-        let mut buf = DmuBuf::hold(fresh_dnode(), 0, 0);
+        let buf = DmuBuf::hold(fresh_dnode(), 0, 0);
         let data: Vec<u8> = (0..DBLKSZ as u32).map(|b| (b * 3 & 0xFF) as u8).collect();
         buf.write(data.clone()).expect("write");
         let (mut sb, arc, rec) = pool();
@@ -436,7 +430,7 @@ mod tests {
 
     #[test]
     fn freeing_a_block_twice_frees_it_once() {
-        let mut buf = DmuBuf::hold(fresh_dnode(), 0, 0);
+        let buf = DmuBuf::hold(fresh_dnode(), 0, 0);
         let (mut sb, arc, rec) = pool();
         // Write one block to disk, then take the dbuf's view.
         buf.write(vec![0u8; DBLKSZ as usize]).expect("write");
@@ -459,6 +453,35 @@ mod tests {
             sb.free_block(*off, *sz);
         }
         assert_eq!(sb.free_space(), free_after_first); // unchanged — no double-count
+    }
+
+    // -- sharing (audit §3 — one shared dnode per object) -----------------
+
+    #[test]
+    fn two_bufs_share_one_dnode() {
+        // Two dbufs on the same block name the *same* dnode (C: the same
+        // `dnode_t *`): a write staged through one is visible to a read
+        // through the other — the C `dmu_read` → `db_dirty` coherence.
+        let dn = fresh_dnode();
+        let buf_a = DmuBuf::hold(Arc::clone(&dn), 0, 0);
+        let buf_b = DmuBuf::hold(Arc::clone(&dn), 0, 0);
+        assert_eq!(Arc::strong_count(&dn), 3); // the handle + both bufs
+
+        let data: Vec<u8> = vec![0x7E; DBLKSZ as usize];
+        buf_a.write(data.clone()).expect("write via buf_a");
+        // buf_b — a different handle, the same shared dnode — sees it.
+        assert!(buf_b.is_dirty());
+        assert_eq!(buf_b.dirty_data(), Some(data.clone()));
+        let (mut sb, arc, rec) = pool();
+        let read = buf_b.read(&arc, TXG, &rec).expect("read via buf_b");
+        assert_eq!(read, data);
+
+        // And sync through either handle makes it durable for both.
+        buf_a
+            .sync(&mut sb, &arc, TXG, &rec)
+            .expect("sync via buf_a");
+        assert!(!buf_b.is_dirty()); // the staged state cleared on the shared node
+        assert_eq!(buf_b.read(&arc, TXG, &rec).expect("read after sync"), data);
     }
 
     // -- bookmark -----------------------------------------------------------

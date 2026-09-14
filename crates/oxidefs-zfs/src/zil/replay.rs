@@ -111,6 +111,38 @@ pub fn read_log_block(
     })
 }
 
+/// Resets `Zilog::replay` to `false` on drop, including during unwind, so a
+/// panicking replay callback (or I/O executor) can't leave the re-entrancy
+/// flag stuck `true` — a stuck flag would make every later `replay()`/
+/// `reset()` call short-circuit the walk. `replay()` points the guard at the
+/// flag and sets it `true`; the guard's `Drop` is the unwind path that clears
+/// it (the C equivalent is `zl_replaying`, which `zil_replay` always unwinds
+/// because C has no exceptions).
+///
+/// # Safety invariant
+///
+/// The guard holds a raw pointer to `Zilog::replay` across a `&mut self`
+/// call (`replay_blocks`). That is sound only because the code that runs
+/// while the guard is live — `replay_blocks` and its helpers `read_log_data`
+/// / `replay_log_record` — never reads or writes `Zilog::replay`; they touch
+/// only the parse counters, `crash_lwbs`, `header`, `replay_fn`, and the
+/// external callback/executor. So this raw pointer is the sole other
+/// reference to the flag for its whole lifetime.
+struct ReplayGuard {
+    flag: *mut bool,
+}
+
+impl Drop for ReplayGuard {
+    fn drop(&mut self) {
+        // SAFETY: see the `Safety invariant` on `ReplayGuard` — the flag is
+        // not accessed by anything else while the guard is live, so writing
+        // it through the (still-live) unique pointer is well-defined.
+        unsafe {
+            *self.flag = false;
+        }
+    }
+}
+
 impl Zilog {
     // -- replay (C `zil_replay`) -------------------------------------------
 
@@ -228,9 +260,21 @@ impl Zilog {
         }
         blocks.reverse();
 
-        self.replay = true;
+        // `zil_replay` sets `zl_replaying` for the duration of the walk. The
+        // guard points at the flag and clears it on drop — including during
+        // unwind — so a panicking callback/executor can't leave it stuck
+        // `true`. SAFETY: `replay_blocks` (and its helpers) never touch
+        // `self.replay`, so the raw pointer held across the `&mut self` call
+        // is safe (see the `ReplayGuard` invariant).
+        let guard = ReplayGuard {
+            flag: &mut self.replay as *mut bool,
+        };
+        // SAFETY: no other borrow of `self` is live here; the store is
+        // through the unique pointer just created.
+        unsafe {
+            *guard.flag = true;
+        }
         let result = self.replay_blocks(&blocks, executor);
-        self.replay = false;
         result
     }
 
@@ -620,6 +664,63 @@ mod tests {
         assert!(matches!(err, Error::Io));
         assert_eq!(zl2.parse_error, 10); // EIO
         assert!(applied.lock().unwrap().is_empty());
+    }
+
+    /// (c2) A replay callback that **panics** mid-walk must not leave the
+    /// `replay` flag stuck `true` — a stuck flag would make every later
+    /// `replay()`/`reset()` call short-circuit the walk. The `ReplayGuard`
+    /// clears the flag on the unwind path. (Under `no_std` panics abort, so
+    /// this only matters where unwinding is enabled — the test build.)
+    #[test]
+    fn panicking_replay_callback_clears_flag() {
+        use crate::zil::zlog::Replay;
+
+        struct PanicReplay;
+        impl Replay for PanicReplay {
+            fn replay(
+                &self,
+                _txtype: u64,
+                _lr: &[u8],
+                _data: Option<&[u8]>,
+                _byteswap: bool,
+            ) -> oxidefs_core::OxideResult<()> {
+                panic!("test: panicking replay callback");
+            }
+        }
+
+        let mut pool = Pool::new();
+        let mut zl = Zilog::new(OBJSET_ID, BLOCK_SIZE);
+        zl.itx_assign(
+            make_itx(truncate_rec(100, 0, 512), WrState::Indirect, None),
+            TXG,
+        );
+        zl.commit(&mut pool.sb, &pool.dev, TXG, 0, false).unwrap();
+        let header = zl.header;
+        drop(zl);
+
+        let mut zl2 = Zilog::with_header(OBJSET_ID, BLOCK_SIZE, header);
+        zl2.set_replay(Box::new(PanicReplay));
+
+        // The callback panics mid-walk; the guard must still clear the flag.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            zl2.reset(&mut pool.sb, &pool.dev)
+        }));
+        assert!(res.is_err(), "expected the panicking callback to propagate");
+        assert!(
+            !zl2.replaying(),
+            "the replay flag must be cleared after a panicking callback"
+        );
+
+        // Proof it was not stuck: a good fake now actually replays (a stuck
+        // `true` flag would have short-circuited `reset` and applied nothing).
+        let (_fake, applied) = FakeReplay::new();
+        zl2.set_replay(Box::new(_fake));
+        zl2.reset(&mut pool.sb, &pool.dev).unwrap();
+        assert_eq!(
+            applied.lock().unwrap().len(),
+            1,
+            "a non-panicking reset must actually replay, proving the flag was cleared"
+        );
     }
 
     /// (d) `destroy_sync` rewrites the head block as a record-less noop;

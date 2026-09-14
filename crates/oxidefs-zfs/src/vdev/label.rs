@@ -678,7 +678,7 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
     if is_top(vdevs, idx) {
         nv.set_u64("metaslab_array", 0);
         nv.set_u64("metaslab_shift", DEFAULT_METASLAB_SHIFT);
-        nv.set_u64("ashift", vd.ashift as u64);
+        nv.set_u64("ashift", vd.ashift() as u64);
         nv.set_u64("asize", 0); // no data allocated yet
         nv.set_u64("min_alloc", min_alloc(vd));
         nv.set_u64("is_log", 0);
@@ -701,7 +701,7 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
 }
 
 fn min_alloc(vd: &Vdev) -> u64 {
-    let ashift = if vd.ashift == 0 { 12 } else { vd.ashift };
+    let ashift = if vd.ashift() == 0 { 12 } else { vd.ashift() };
     1u64 << ashift.min(16)
 }
 
@@ -977,18 +977,18 @@ mod tests {
         mirror.guid = 2000;
         mirror.top = NonZeroU64::new(2);
         mirror.parent = NonZeroU64::new(1);
-        mirror.ashift = 12;
+        mirror.set_ashift(12);
         mirror.children = vec![disk0_id, disk1_id];
 
         let mut disk0 = Vdev::new_disk("/dev/d0", 3000).unwrap();
         disk0.top = NonZeroU64::new(2);
         disk0.parent = NonZeroU64::new(2);
-        disk0.ashift = 12;
+        disk0.set_ashift(12);
 
         let mut disk1 = Vdev::new_disk("/dev/d1", 4000).unwrap();
         disk1.top = NonZeroU64::new(2);
         disk1.parent = NonZeroU64::new(2);
-        disk1.ashift = 12;
+        disk1.set_ashift(12);
 
         let vdevs = vec![root, mirror, disk0, disk1];
         let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1);

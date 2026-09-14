@@ -22,10 +22,11 @@
 //!   std and no_std builds.
 //! * `Arc` does not support weak references (the MVP has no use case;
 //!   add `Weak` later if needed).
-//! * `Arc` **does** support unsized coercion (`Arc<dyn Trait>`) in
-//!   `no_std` builds (nightly), via a `CoerceUnsized` impl.  In the
-//!   stable userspace build, use `&dyn Trait` via `Deref` or
-//!   `Box<dyn Trait>` for trait-object handles:
+//! * `Arc` does **not** implement `CoerceUnsized`, so there is no
+//!   implicit `Arc<Concrete>` → `Arc<dyn Trait>` coercion.  Use the
+//!   pointer-based helpers for trait-object handles instead (e.g.
+//!   `Arc<dyn BlockIo>::from_concrete` in [`crate::blockio`]), or
+//!   take `&dyn Trait` via `Deref`:
 //!
 //!   ```ignore
 //!   let svc = Arc::new(LinuxServices::new());   // Arc<LinuxServices>
@@ -58,15 +59,21 @@ pub struct Arc<T: ?Sized> {
     ptr: NonNull<ArcInner<T>>,
 }
 
+/// The allocation layout behind an [`Arc`]: a strong reference count
+/// followed by the pointee.
+///
+/// Public (with private fields) so that [`Arc::into_raw`]/[`Arc::from_raw`]
+/// can expose the raw allocation type in their signatures.  Do not
+/// construct it directly.
 #[repr(C)]
-struct ArcInner<T: ?Sized> {
+pub struct ArcInner<T: ?Sized> {
     /// Strong reference count (number of live `Arc<T>` values).
     count: AtomicUsize,
     /// The pointee.
     data: T,
 }
 
-impl<T> Clone for Arc<T> {
+impl<T: ?Sized> Clone for Arc<T> {
     fn clone(&self) -> Self {
         // SAFETY: `self.ptr` is a valid, live pointer to an `ArcInner<T>`
         // because this `Arc` has not been dropped (we are in `clone`).
@@ -215,6 +222,38 @@ impl<T> Arc<T> {
     }
 }
 
+impl<T: ?Sized> Arc<T> {
+    /// Consume this `Arc`, returning a raw pointer to the allocation
+    /// without decrementing the strong count.
+    ///
+    /// Each call must be paired with exactly one [`Arc::from_raw`] (or
+    /// another `Arc` clone being dropped) to reclaim the allocation.
+    #[must_use]
+    pub fn into_raw(self) -> *const ArcInner<T> {
+        let ptr = self.ptr.as_ptr();
+        core::mem::forget(self);
+        ptr
+    }
+
+    /// Rebuild an `Arc` from a raw pointer produced by
+    /// [`Arc::into_raw`].
+    ///
+    /// Takes over ownership of one strong reference; the strong count
+    /// is left unchanged.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must have been produced by [`Arc::into_raw`] (or cast
+    /// from one of a layout-compatible type — see
+    /// [`crate::blockio::Arc`]), must not have been freed, and the
+    /// strong count it points at must be non-zero.
+    pub unsafe fn from_raw(ptr: *const ArcInner<T>) -> Self {
+        Self {
+            ptr: NonNull::new(ptr as *mut ArcInner<T>).expect("Arc::from_raw on null pointer"),
+        }
+    }
+}
+
 impl<T: ?Sized> core::convert::AsRef<T> for Arc<T> {
     fn as_ref(&self) -> &T {
         &self
@@ -320,6 +359,24 @@ impl<T> Mutex<T> {
         } else {
             Err(TryLockError)
         }
+    }
+
+    /// Consume the mutex, returning the inner value (the
+    /// `std::sync::Mutex::into_inner` counterpart). The spinlock is never
+    /// poisoned, so this is infallible — no `Result`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lock is currently held by another thread (the guard
+    /// would still be outstanding) — a caller bug, exactly as with
+    /// `std::sync::Mutex::into_inner` on a locked mutex.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        assert!(
+            !self.locked.load(Ordering::Acquire),
+            "Mutex::into_inner on a locked mutex"
+        );
+        self.data
     }
 }
 

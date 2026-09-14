@@ -131,9 +131,10 @@ impl VdevKind {
 ///
 /// Values are ABI-stable: they must match the numeric values of the C enum
 /// exactly for interop with `zpool status` and imported pools.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum VdevState {
+    #[default]
     Unknown = 0,
     Closed = 1,
     Offline = 2,
@@ -179,9 +180,10 @@ impl VdevState {
 ///
 /// These discriminants are part of the on-disk / interop ABI and must match
 /// `include/sys/fs/zfs.h` (`enum vdev_aux`) exactly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum VdevAux {
+    #[default]
     None = 0,
     OpenFailed = 1,
     CorruptData = 2,
@@ -208,8 +210,11 @@ pub enum VdevAux {
 /// The vdev struct — the core SPA storage abstraction.
 ///
 /// This maps directly to OpenZFS's `vdev_t` (module/zfs/vdev.h) but uses
-/// enum dispatch instead of a vtable. All fields are ABI-stable and must
-/// match the C layout for byte-compatible pool import/export.
+/// enum dispatch instead of a vtable. The state machine fields
+/// (`state`, `aux`, geometry, allocation) live in [`VdevDyn`] behind a
+/// per-vdev mutex — OpenZFS guards all of `vdev_t`'s mutable state with
+/// the pool-wide `spa_lock`; here each vdev carries its own lock so the
+/// same invariants hold without a global lock.
 pub struct Vdev {
     /// Vdev kind (determines operation dispatch).
     pub kind: VdevKind,
@@ -220,28 +225,136 @@ pub struct Vdev {
     pub orig_guid: u64,
     pub path: Option<String>,
 
-    // State machine (§4.7)
-    pub state: VdevState,
-    pub prevstate: VdevState,
-    pub aux: VdevAux,
-    pub open_error: i32,
+    // State machine (§4.7), geometry, and allocation — locked (C
+    // `vdev_state` / `vdev_aux` / `vdev_ashift` / `vdev_meta` under
+    // `spa_lock`).
+    pub r#dyn: Mutex<VdevDyn>,
 
-    // Geometry
-    pub ashift: u32,
+    // Topology (immutable once the pool table is built)
     pub top: Option<NonZeroU64>,
     pub parent: Option<NonZeroU64>,
     pub children: Vec<NonZeroU64>,
-
-    // Allocation
-    pub meta_size: u64,
-    pub min_asize: u64,
-    pub metaslab: Option<u64>,
 
     // Stats (mirrored to oxidefs-core::vdev::VdevStats for status)
     pub stats: Mutex<VdevStats>,
 
     // Dirty txg list (unreplicated tracking, mirror I/O)
     pub dtl: Mutex<Dtl>,
+}
+
+/// A vdev's mutable state: the C `vdev_t` state machine plus geometry and
+/// allocation counters.
+///
+/// All fields are `Copy`; take a snapshot with [`Vdev::r#dyn`]. Mutations go
+/// through the accessors on [`Vdev`] so that the `prevstate` bookkeeping
+/// stays atomic with the state change (C `vdev_state_update`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VdevDyn {
+    /// Current state (C `vdev_state`).
+    pub state: VdevState,
+    /// Previous state (C `vdev_prevstate`).
+    pub prevstate: VdevState,
+    /// Auxiliary reason (C `vdev_aux`).
+    pub aux: VdevAux,
+    /// OS error from the last failed open (C `vdev_open_error`).
+    pub open_error: i32,
+
+    // Geometry
+    /// Logical ashift (C `vdev_ashift`).
+    pub ashift: u32,
+
+    // Allocation
+    /// Allocatable space in bytes (C `vdev_meta->va_space` sum).
+    pub meta_size: u64,
+    /// Minimum allocation size in bytes (C `vdev_min_asize`).
+    pub min_asize: u64,
+    /// Metaslab id (C `vdev_top` metaslab handle; `None` when not top).
+    pub metaslab: Option<u64>,
+}
+
+impl Vdev {
+    /// Snapshot of the current state/geometry/allocation (C
+    /// `vdev->vdev_state` et al., read under the pool lock).
+    #[must_use]
+    pub fn r#dyn(&self) -> VdevDyn {
+        *self.r#dyn.lock()
+    }
+
+    #[must_use]
+    pub fn state(&self) -> VdevState {
+        self.r#dyn.lock().state
+    }
+
+    #[must_use]
+    pub fn prevstate(&self) -> VdevState {
+        self.r#dyn.lock().prevstate
+    }
+
+    #[must_use]
+    pub fn aux(&self) -> VdevAux {
+        self.r#dyn.lock().aux
+    }
+
+    #[must_use]
+    pub fn open_error(&self) -> i32 {
+        self.r#dyn.lock().open_error
+    }
+
+    #[must_use]
+    pub fn ashift(&self) -> u32 {
+        self.r#dyn.lock().ashift
+    }
+
+    #[must_use]
+    pub fn meta_size(&self) -> u64 {
+        self.r#dyn.lock().meta_size
+    }
+
+    #[must_use]
+    pub fn min_asize(&self) -> u64 {
+        self.r#dyn.lock().min_asize
+    }
+
+    #[must_use]
+    pub fn metaslab(&self) -> Option<u64> {
+        self.r#dyn.lock().metaslab
+    }
+
+    /// Atomically set the state, prevstate, aux, and open error (C
+    /// `vdev_state_update` bookkeeping).
+    pub fn set_state(&self, state: VdevState, aux: VdevAux, error: i32) {
+        let mut d = self.r#dyn.lock();
+        d.prevstate = d.state;
+        d.state = state;
+        d.aux = aux;
+        d.open_error = error;
+    }
+
+    pub fn set_aux(&self, aux: VdevAux) {
+        self.r#dyn.lock().aux = aux;
+    }
+
+    pub fn set_open_error(&self, error: i32) {
+        self.r#dyn.lock().open_error = error;
+    }
+
+    pub fn set_ashift(&self, ashift: u32) {
+        self.r#dyn.lock().ashift = ashift;
+    }
+
+    /// Set the allocatable space (C `vdev_set_min_asize`-adjacent
+    /// bookkeeping; only used by the MVP space accounting).
+    pub fn set_meta_size(&self, meta_size: u64) {
+        self.r#dyn.lock().meta_size = meta_size;
+    }
+
+    pub fn set_min_asize(&self, min_asize: u64) {
+        self.r#dyn.lock().min_asize = min_asize;
+    }
+
+    pub fn set_metaslab(&self, metaslab: Option<u64>) {
+        self.r#dyn.lock().metaslab = metaslab;
+    }
 }
 
 /// Per-vdev I/O statistics.
@@ -292,17 +405,10 @@ impl Vdev {
             guid_sum: 0,
             orig_guid: 0,
             path: Some(path.to_string()),
-            state: VdevState::Unknown,
-            prevstate: VdevState::Unknown,
-            aux: VdevAux::None,
-            open_error: 0,
-            ashift: 0,
+            r#dyn: Mutex::new(VdevDyn::default()),
             top: None,
             parent: None,
             children: Vec::new(),
-            meta_size: 0,
-            min_asize: 0,
-            metaslab: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -316,17 +422,10 @@ impl Vdev {
             guid_sum: 0,
             orig_guid: 0,
             path: Some(path.to_string()),
-            state: VdevState::Unknown,
-            prevstate: VdevState::Unknown,
-            aux: VdevAux::None,
-            open_error: 0,
-            ashift: 0,
+            r#dyn: Mutex::new(VdevDyn::default()),
             top: None,
             parent: None,
             children: Vec::new(),
-            meta_size: 0,
-            min_asize: 0,
-            metaslab: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -340,17 +439,10 @@ impl Vdev {
             guid_sum: 0,
             orig_guid: 0,
             path: None,
-            state: VdevState::Unknown,
-            prevstate: VdevState::Unknown,
-            aux: VdevAux::None,
-            open_error: 0,
-            ashift: 0,
+            r#dyn: Mutex::new(VdevDyn::default()),
             top: None,
             parent: None,
             children: Vec::new(),
-            meta_size: 0,
-            min_asize: 0,
-            metaslab: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -364,17 +456,10 @@ impl Vdev {
             guid_sum: 0,
             orig_guid: 0,
             path: None,
-            state: VdevState::Unknown,
-            prevstate: VdevState::Unknown,
-            aux: VdevAux::None,
-            open_error: 0,
-            ashift: 0,
+            r#dyn: Mutex::new(VdevDyn::default()),
             top: None,
             parent: None,
             children: Vec::new(),
-            meta_size: 0,
-            min_asize: 0,
-            metaslab: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -393,7 +478,7 @@ impl Vdev {
 /// For file: validates size against the label regions, sets geometry.
 /// For root: opens children (delegates to `vdev_open_children`).
 /// For mirror: opens children (delegates).
-pub fn vdev_open(vdev: &mut Vdev, psize: u64) -> OxideResult<()> {
+pub fn vdev_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
     match vdev.kind {
         VdevKind::Disk => disk::disk_open(vdev, psize),
         VdevKind::File => file::file_open(vdev, psize),
@@ -421,7 +506,7 @@ pub fn vdev_open(vdev: &mut Vdev, psize: u64) -> OxideResult<()> {
 }
 
 /// Close a vdev and its children.
-pub fn vdev_close(vdev: &mut Vdev) -> OxideResult<()> {
+pub fn vdev_close(vdev: &Vdev) -> OxideResult<()> {
     match vdev.kind {
         VdevKind::Disk => disk::disk_close(vdev),
         VdevKind::File => file::file_close(vdev),
@@ -449,7 +534,7 @@ pub fn vdev_close(vdev: &mut Vdev) -> OxideResult<()> {
 }
 
 /// Open all children of a vdev.
-fn vdev_open_children(vdev: &mut Vdev) -> OxideResult<()> {
+fn vdev_open_children(vdev: &Vdev) -> OxideResult<()> {
     let _child_ids = vdev.children.clone();
     // Child open is handled by caller passing child Vdev objects.
     // This is a no-op stub; the pool layer opens children individually.
@@ -457,7 +542,7 @@ fn vdev_open_children(vdev: &mut Vdev) -> OxideResult<()> {
 }
 
 /// Close all children of a vdev.
-fn vdev_close_children(vdev: &mut Vdev) -> OxideResult<()> {
+fn vdev_close_children(vdev: &Vdev) -> OxideResult<()> {
     let _child_ids = vdev.children.clone();
     // Child close is handled by caller passing child Vdev objects.
     Ok(())
@@ -471,7 +556,7 @@ fn vdev_close_children(vdev: &mut Vdev) -> OxideResult<()> {
 /// For root: delegates to single child.
 /// For mirror: fan-out to all legs.
 pub fn vdev_io_start(
-    vdev: &mut Vdev,
+    vdev: &Vdev,
     zio: &mut Zio,
     executor: &impl crate::io::ZioExecutor,
 ) -> OxideResult<()> {
@@ -504,7 +589,7 @@ pub fn vdev_io_start(
 /// For disk: records stats, handles errors.
 /// For root: delegates to child.
 /// For mirror: aggregates child results.
-pub fn vdev_io_done(vdev: &mut Vdev, zio: &mut Zio) -> OxideResult<()> {
+pub fn vdev_io_done(vdev: &Vdev, zio: &mut Zio) -> OxideResult<()> {
     match vdev.kind {
         VdevKind::Disk => disk::disk_io_done(vdev, zio),
         VdevKind::File => file::file_io_done(vdev, zio),
@@ -536,11 +621,8 @@ pub fn vdev_io_done(vdev: &mut Vdev, zio: &mut Zio) -> OxideResult<()> {
 /// 1. Sets the new state and aux reason
 /// 2. Marks the config as dirty (needs label resync)
 /// 3. Propagates state up to root
-pub fn vdev_set_state(vdev: &mut Vdev, state: VdevState, aux: VdevAux, error: i32) {
-    vdev.prevstate = vdev.state;
-    vdev.state = state;
-    vdev.aux = aux;
-    vdev.open_error = error;
+pub fn vdev_set_state(vdev: &Vdev, state: VdevState, aux: VdevAux, error: i32) {
+    vdev.set_state(state, aux, error);
 
     // Config is now dirty (needs label resync)
     // In MVP, this is a no-op; the pool layer handles config sync.
@@ -550,7 +632,7 @@ pub fn vdev_set_state(vdev: &mut Vdev, state: VdevState, aux: VdevAux, error: i3
 ///
 /// For a single-disk pool: root mirrors the leaf state directly.
 /// For a mirror pool: root computes worst state across all children.
-pub fn vdev_propagate_state(_vdev: &mut Vdev) {
+pub fn vdev_propagate_state(_vdev: &Vdev) {
     // MVP: no-op for single-disk. Root state is set explicitly.
     // In a multi-vdev pool, this would walk up to root and
     // compute the aggregate state.
@@ -559,18 +641,19 @@ pub fn vdev_propagate_state(_vdev: &mut Vdev) {
 // -- Space accounting --
 
 /// Update vdev space (alloc/free).
-pub fn vdev_space_update(vdev: &mut Vdev, space: i64, meta: i64) -> OxideResult<()> {
+pub fn vdev_space_update(vdev: &Vdev, space: i64, meta: i64) -> OxideResult<()> {
     let space = if space < 0 { -space as u64 } else { 0 };
     let meta = if meta < 0 { -meta as u64 } else { 0 };
 
-    if space > vdev.meta_size {
+    let mut d = vdev.r#dyn.lock();
+    if space > d.meta_size {
         return OxideResult::Err(Error::Io);
     }
-    if meta > vdev.meta_size {
+    if meta > d.meta_size {
         return OxideResult::Err(Error::Io);
     }
 
-    vdev.meta_size = vdev.meta_size - space + meta;
+    d.meta_size = d.meta_size - space + meta;
     Ok(())
 }
 
@@ -609,7 +692,7 @@ pub fn vdev_name(vdev: &Vdev) -> String {
 /// Validate a vdev (for import).
 ///
 /// `psize` is the leaf size in bytes (see [`vdev_open`]).
-pub fn vdev_validate(vdev: &mut Vdev, psize: u64) -> OxideResult<()> {
+pub fn vdev_validate(vdev: &Vdev, psize: u64) -> OxideResult<()> {
     match vdev.kind {
         VdevKind::Disk => disk::disk_validate(vdev, psize),
         VdevKind::File => file::file_validate(vdev, psize),
@@ -620,29 +703,29 @@ pub fn vdev_validate(vdev: &mut Vdev, psize: u64) -> OxideResult<()> {
 // -- Vdev fault/online/offline --
 
 /// Fault a vdev.
-pub fn vdev_fault(vdev: &mut Vdev) {
+pub fn vdev_fault(vdev: &Vdev) {
     vdev_set_state(vdev, VdevState::Faulted, VdevAux::IoFailure, 0);
 }
 
 /// Bring a vdev back online.
-pub fn vdev_online(vdev: &mut Vdev) -> OxideResult<()> {
+pub fn vdev_online(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);
     Ok(())
 }
 
 /// Take a vdev offline.
-pub fn vdev_offline(vdev: &mut Vdev) {
+pub fn vdev_offline(vdev: &Vdev) {
     vdev_set_state(vdev, VdevState::Offline, VdevAux::None, 0);
 }
 
 // -- Config dirty tracking --
 
 /// Mark the vdev config as dirty (needs label resync).
-pub fn vdev_config_dirty(_vdev: &mut Vdev) {
+pub fn vdev_config_dirty(_vdev: &Vdev) {
     // In MVP, this is a no-op; the pool layer handles config sync.
 }
 
 /// Mark the vdev config as clean.
-pub fn vdev_config_clean(_vdev: &mut Vdev) {
+pub fn vdev_config_clean(_vdev: &Vdev) {
     // In MVP, this is a no-op.
 }

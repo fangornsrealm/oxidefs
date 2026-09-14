@@ -42,18 +42,33 @@
 //! write-through ARC write → store the *final* blkptr in the bptree) — the
 //! C `dbuf_write` + `dnode_alloc_block` pair, consolidated.
 //!
+//! ## Sharing (audit §3 — the C `dnode_t` model)
+//!
+//! A dnode is **one shared value per object** (C: every holder — the
+//! objset's `os_dnodes`, the tx's `tx_holds`, each dbuf's `db_dnode` —
+//! names the same `dnode_t *`). Its mutable state sits behind one kernel
+//! spinlock ([`Inner`]), and every handle (an `Objset`, a `Tx`, a
+//! `DmuBuf`) holds an `alloc::sync::Arc` to it. Staged writes and the
+//! dirty-record list live on the shared node (C `db_dirty` / `db_data` /
+//! `dn_dirty_records`), so a concurrent reader of the same block sees the
+//! staged write before commit (the C `dmu_read` → `db_dirty` path).
+//!
+//! **Lock discipline:** non-reentrant (one lock per public method);
+//! I/O (`sync_block` / `dnode_sync` / `load_blocks`) runs with the lock
+//! released — snapshot → write → install (PLAN §4.7: I/O outside DMU
+//! locks); lock order is pool → objset → dnode.
+//!
 //! ## no_std
 //!
-//! `no_std`-clean: `alloc` for the block map, `core::sync::atomic` for the
-//! refcounts, the kernel mutexes for the shared `Dmu` state — no `RefCell`,
-//! no `std`.
+//! `no_std`-clean: `alloc` for the block map, the kernel spinlock for the
+//! shared state — no `RefCell`, no `std`.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::mem;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
+use oxidefs_kernel::sync::Mutex;
 
 use crate::arc::ArcCache;
 use crate::bptree::Bptree;
@@ -213,34 +228,80 @@ pub(crate) fn zio_err(err: ZioError) -> Error {
 /// The DMU allocation unit (the C `dnode_t`, `include/sys/dnode.h`): the
 /// on-disk dnode plus its in-memory block map and refcounts.
 ///
-/// One per object in an objset; held through the `Objset`'s object registry
-/// (the C `os_dnodes` AVL tree). `Send + Sync`: the refcounts are atomics
-/// and the rest is owned data guarded by the caller's locks (PLAN §4.7
-/// lock order: pool → objset → dnode → dbuf).
+/// **One shared value per object** (C: the objset's `os_dnodes` registry,
+/// a transaction's `tx_holds`, and each dbuf's `db_dnode` all name the
+/// *same* `dnode_t *`). The mutable state sits behind one kernel spinlock
+/// ([`Inner`]); handles ([`crate::dmu::objset::Objset`],
+/// [`crate::dmu::tx::Tx`], [`crate::dmu::dbuf::DmuBuf`]) hold an
+/// `alloc::sync::Arc` to it. `Send + Sync` — all state is lock-guarded
+/// (PLAN §4.7 lock order: pool → objset → dnode; I/O runs outside the lock).
 pub struct Dnode {
     /// The objset id (the C `dn_objset`, kept as an id for bookmarks).
     pub objset: u64,
     /// The object id (the C `dn_object`).
     pub objid: u64,
-    /// The on-disk dnode (the C `dn_phys`).
-    pub phys: DnodePhys,
-    /// The in-memory `(level, blkid) → BlkPtr` block map (the C `dn_dbufs`
-    /// tree, consolidated into the [`Bptree`]).
-    pub bptree: Bptree,
     /// The dnode's offset within the vdev (from the pool allocator).
     pub dnode_offset: u64,
+    /// The mutable state (the C `dnode_t` fields past the identity, behind
+    /// the dnode lock).
+    inner: Mutex<Inner>,
+}
+
+/// The mutable dnode state (the C `dnode_t` fields past `dn_phys`), all
+/// behind the one dnode lock.
+///
+/// # Lock discipline
+///
+/// - **Non-reentrant** (the kernel spinlock): a public method locks once
+///   and works through unlocked helpers.
+/// - **I/O outside the lock**: `sync_block` / `dnode_sync` / `load_blocks`
+///   snapshot the state, run the executor with the lock released, and
+///   install the result (PLAN §4.7).
+/// - **`staged` + `dirty_records`** are the C `db_dirty` / `db_data` (the
+///   dirty dbufs) and `dn_dirty_records` consolidated on the shared node —
+///   the write-coherence point (audit §3): a staged write is visible to
+///   every concurrent reader of the block.
+struct Inner {
+    /// The on-disk dnode (the C `dn_phys`).
+    phys: DnodePhys,
+    /// The in-memory `(level, blkid) → BlkPtr` block map (the C `dn_dbufs`
+    /// tree, consolidated into the [`Bptree`]).
+    bptree: Bptree,
     /// The txg that allocated / reallocated this dnode (the C
     /// `dn_allocated_txg`).
-    pub allocated_txg: Txg,
-    /// The txg the dnode is being freed at (the C `dn_free_txg`;
+    allocated_txg: Txg,
+    /// The txg the dnode is being freed at (the C `dn_free_txg`; the
     /// [`Txg::INITIAL`] = not freeing).
-    pub free_txg: Txg,
+    free_txg: Txg,
     /// Open holds (the C `dn_holds` refcount).
-    holds: AtomicUsize,
+    holds: usize,
     /// Transaction holds (the C `dn_tx_holds` refcount).
-    tx_holds: AtomicUsize,
+    tx_holds: usize,
     /// Dirty in the open context (the C `dn_dirtycnt != 0`).
     dirty: bool,
+    /// Staged writes: `(level, blkid) → data` (C: the dirty dbufs' `db_dirty`
+    /// + `db_data`).
+    staged: BTreeMap<(u64, u64), Vec<u8>>,
+    /// The blocks this txg dirtied and that must (re)serialize at sync
+    /// (the C `dn_dirty_records`).
+    dirty_records: BTreeSet<(u64, u64)>,
+}
+
+impl Inner {
+    /// A fresh state (unallocated dnode) for `allocated_txg`.
+    fn fresh(allocated_txg: Txg) -> Self {
+        Self {
+            phys: DnodePhys::zeroed(),
+            bptree: Bptree::new(),
+            allocated_txg,
+            free_txg: Txg::INITIAL,
+            holds: 0,
+            tx_holds: 0,
+            dirty: false,
+            staged: BTreeMap::new(),
+            dirty_records: BTreeSet::new(),
+        }
+    }
 }
 
 impl Dnode {
@@ -253,14 +314,8 @@ impl Dnode {
         Self {
             objset,
             objid,
-            phys: DnodePhys::zeroed(),
-            bptree: Bptree::new(),
             dnode_offset,
-            allocated_txg: Txg::INITIAL,
-            free_txg: Txg::INITIAL,
-            holds: AtomicUsize::new(0),
-            tx_holds: AtomicUsize::new(0),
-            dirty: false,
+            inner: Mutex::new(Inner::fresh(Txg::INITIAL)),
         }
     }
 
@@ -270,19 +325,15 @@ impl Dnode {
     /// reads the top-level blocks) before reading or writing data.
     #[must_use]
     pub fn from_phys(objset: u64, objid: u64, dnode_offset: u64, phys: DnodePhys) -> Self {
+        let mut inner = Inner::fresh(Txg::MINIMUM);
+        // A committed value: this dnode is *not* newly allocated in any
+        // in-flight txg (the C `dn_allocated_txg` = the open txg).
+        inner.phys = phys;
         Self {
             objset,
             objid,
-            phys,
-            bptree: Bptree::new(),
             dnode_offset,
-            // A committed value: this dnode is *not* newly allocated in any
-            // in-flight txg (the C `dn_allocated_txg` = the open txg).
-            allocated_txg: Txg::MINIMUM,
-            free_txg: Txg::INITIAL,
-            holds: AtomicUsize::new(0),
-            tx_holds: AtomicUsize::new(0),
-            dirty: false,
+            inner: Mutex::new(inner),
         }
     }
 
@@ -290,7 +341,8 @@ impl Dnode {
 
     /// Take an open hold (C `dnode_add_ref`).
     pub fn hold(&self) {
-        self.holds.fetch_add(1, Ordering::SeqCst);
+        let mut inner = self.inner.lock();
+        inner.holds += 1;
     }
 
     /// Release an open hold (C `dnode_rele`).
@@ -300,19 +352,21 @@ impl Dnode {
     /// On a double release (a programming error — the C `del_reference`
     /// `PANIC`s too).
     pub fn rele(&self) {
-        let prev = self.holds.fetch_sub(1, Ordering::SeqCst);
-        assert!(prev >= 1, "dnode {} double rele", self.objid);
+        let mut inner = self.inner.lock();
+        assert!(inner.holds >= 1, "dnode {} double rele", self.objid);
+        inner.holds -= 1;
     }
 
     /// The open hold count (C `zfs_refcount_count(&dn->dn_holds)`).
     #[must_use]
     pub fn holds(&self) -> usize {
-        self.holds.load(Ordering::SeqCst)
+        self.inner.lock().holds
     }
 
     /// Take a transaction hold (C `dnode_add_ref` with a `dmu_tx_t` tag).
     pub fn tx_hold(&self) {
-        self.tx_holds.fetch_add(1, Ordering::SeqCst);
+        let mut inner = self.inner.lock();
+        inner.tx_holds += 1;
     }
 
     /// Release a transaction hold (C `dnode_remove_ref`).
@@ -321,38 +375,42 @@ impl Dnode {
     ///
     /// On a double release.
     pub fn tx_rele(&self) {
-        let prev = self.tx_holds.fetch_sub(1, Ordering::SeqCst);
-        assert!(prev >= 1, "dnode {} double tx_rele", self.objid);
+        let mut inner = self.inner.lock();
+        assert!(inner.tx_holds >= 1, "dnode {} double tx_rele", self.objid);
+        inner.tx_holds -= 1;
     }
 
     /// The transaction hold count.
     #[must_use]
     pub fn tx_holds(&self) -> usize {
-        self.tx_holds.load(Ordering::SeqCst)
+        self.inner.lock().tx_holds
     }
 
     /// Whether the dnode may be evicted (C: no refs at all).
     #[must_use]
     pub fn can_evict(&self) -> bool {
-        self.holds() == 0 && self.tx_holds() == 0
+        let inner = self.inner.lock();
+        inner.holds == 0 && inner.tx_holds == 0
     }
 
     // -- dirty state (C `dnode_setdirty` / `dnode_is_dirty`) ------------
 
     /// Mark the dnode dirty in the open context (C `dnode_setdirty`).
-    pub fn set_dirty(&mut self) {
-        self.dirty = true;
+    pub fn set_dirty(&self) {
+        let mut inner = self.inner.lock();
+        inner.dirty = true;
     }
 
     /// Whether the dnode is dirty (C `dnode_is_dirty`).
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.inner.lock().dirty
     }
 
     /// Clear the dirty state (C: after the txg's `dnode_sync`).
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
+    pub fn clear_dirty(&self) {
+        let mut inner = self.inner.lock();
+        inner.dirty = false;
     }
 
     // -- allocation (C `dnode_allocate` / `dnode_reallocate`) -----------
@@ -366,27 +424,28 @@ impl Dnode {
     /// - [`Error::AlreadyExists`] — the dnode is already allocated;
     /// - [`Error::InvalidArgument`] — a bad type / block size / bonus.
     pub fn allocate(
-        &mut self,
+        &self,
         txg: Txg,
         ot: u8,
         dblksz: u64,
         bonustype: u8,
         bonuslen: u16,
     ) -> OxideResult<()> {
-        if self.phys.dn_type != ot::NONE {
+        let mut inner = self.inner.lock();
+        if inner.phys.dn_type != ot::NONE {
             return Err(Error::AlreadyExists);
         }
         Self::validate_attributes(ot, dblksz, bonustype, bonuslen)?;
-        self.phys.dn_type = ot;
-        self.phys.set_dblksz(dblksz);
-        self.phys.dn_nlevels = 1; // corrected by `dnode_sync` as blocks land
-        self.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
-        self.phys.dn_bonustype = bonustype;
-        self.phys.set_bonuslen(bonuslen);
-        self.phys.dn_checksum = ZioChecksum::Inherit.as_u8();
-        self.phys.dn_compress = ZioCompress::Inherit.as_u8();
-        self.allocated_txg = txg;
-        self.dirty = true;
+        inner.phys.dn_type = ot;
+        inner.phys.set_dblksz(dblksz);
+        inner.phys.dn_nlevels = 1; // corrected by `dnode_sync` as blocks land
+        inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
+        inner.phys.dn_bonustype = bonustype;
+        inner.phys.set_bonuslen(bonuslen);
+        inner.phys.dn_checksum = ZioChecksum::Inherit.as_u8();
+        inner.phys.dn_compress = ZioCompress::Inherit.as_u8();
+        inner.allocated_txg = txg;
+        inner.dirty = true;
         Ok(())
     }
 
@@ -401,27 +460,28 @@ impl Dnode {
     /// - [`Error::NotSupported`] — it has data blocks;
     /// - [`Error::InvalidArgument`] — a bad type / block size / bonus.
     pub fn reallocate(
-        &mut self,
+        &self,
         txg: Txg,
         ot: u8,
         dblksz: u64,
         bonustype: u8,
         bonuslen: u16,
     ) -> OxideResult<()> {
-        if self.phys.dn_type == ot::NONE {
+        let mut inner = self.inner.lock();
+        if inner.phys.dn_type == ot::NONE {
             return Err(Error::NotFound);
         }
-        if !self.bptree.is_empty() {
+        if !inner.bptree.is_empty() {
             return Err(Error::NotSupported);
         }
         Self::validate_attributes(ot, dblksz, bonustype, bonuslen)?;
-        self.phys.dn_type = ot;
-        self.phys.set_dblksz(dblksz);
-        self.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
-        self.phys.dn_bonustype = bonustype;
-        self.phys.set_bonuslen(bonuslen);
-        self.allocated_txg = txg;
-        self.dirty = true;
+        inner.phys.dn_type = ot;
+        inner.phys.set_dblksz(dblksz);
+        inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
+        inner.phys.dn_bonustype = bonustype;
+        inner.phys.set_bonuslen(bonuslen);
+        inner.allocated_txg = txg;
+        inner.dirty = true;
         Ok(())
     }
 
@@ -468,24 +528,35 @@ impl Dnode {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] if `len` exceeds [`DN_OLD_MAX_BONUSLEN`].
-    pub fn set_bonuslen(&mut self, len: u16) -> OxideResult<()> {
+    pub fn set_bonuslen(&self, len: u16) -> OxideResult<()> {
         if len as usize > DN_OLD_MAX_BONUSLEN {
             return Err(Error::InvalidArgument);
         }
-        if (len as usize) < self.phys.dn_bonuslen as usize {
-            for b in self.phys.bonus_mut()[len as usize..].iter_mut() {
+        let mut inner = self.inner.lock();
+        if (len as usize) < inner.phys.dn_bonuslen as usize {
+            for b in inner.phys.bonus_mut()[len as usize..].iter_mut() {
                 *b = 0;
             }
         }
-        self.phys.set_bonuslen(len);
-        self.dirty = true;
+        inner.phys.set_bonuslen(len);
+        inner.dirty = true;
         Ok(())
     }
 
     /// Set the bonus (`sa`) layout type (C `dnode_setbonus_type`).
-    pub fn set_bonus_type(&mut self, typ: u8) {
-        self.phys.set_bonus_type(typ);
-        self.dirty = true;
+    pub fn set_bonus_type(&self, typ: u8) {
+        let mut inner = self.inner.lock();
+        inner.phys.set_bonus_type(typ);
+        inner.dirty = true;
+    }
+
+    /// Fill the bonus with `data` (C: the `dn_bonus` write through `sa`;
+    /// copies the first `min(data.len(), dn_bonuslen)` bytes).
+    pub fn set_bonus(&self, data: &[u8]) {
+        let mut inner = self.inner.lock();
+        let n = data.len().min(inner.phys.dn_bonuslen as usize);
+        inner.phys.bonus_mut()[..n].copy_from_slice(&data[..n]);
+        inner.dirty = true;
     }
 
     /// Set the data block size (C `dnode_setdblksz`, gated like C
@@ -495,22 +566,24 @@ impl Dnode {
     ///
     /// - [`Error::InvalidArgument`] — a bad size;
     /// - [`Error::NotSupported`] — blocks are already allocated.
-    pub fn set_dblksz(&mut self, bytes: u64) -> OxideResult<()> {
+    pub fn set_dblksz(&self, bytes: u64) -> OxideResult<()> {
         if bytes < MIN_BLKSIZE || bytes > SPA_MAXBLOCKSIZE || bytes % MIN_BLKSIZE != 0 {
             return Err(Error::InvalidArgument);
         }
-        if !self.bptree.is_empty() {
+        let mut inner = self.inner.lock();
+        if !inner.bptree.is_empty() {
             return Err(Error::NotSupported);
         }
-        self.phys.set_dblksz(bytes);
-        self.dirty = true;
+        inner.phys.set_dblksz(bytes);
+        inner.dirty = true;
         Ok(())
     }
 
     /// Remove the spill slot (C `dnode_rm_spill`).
-    pub fn rm_spill(&mut self) {
-        self.phys.rm_spill();
-        self.dirty = true;
+    pub fn rm_spill(&self) {
+        let mut inner = self.inner.lock();
+        inner.phys.rm_spill();
+        inner.dirty = true;
     }
 
     // -- block map (C `dnode_alloc_block` / `dnode_free`) ---------------
@@ -531,21 +604,28 @@ impl Dnode {
     /// - [`Error::NotSupported`] — above level 1;
     /// - [`Error::InvalidArgument`] — the blkid is out of range;
     /// - [`Error::NoSpaceLeft`] — the two-level extent is full (96 blocks).
-    pub fn alloc_block(&mut self, level: u64, blkid: u64) -> OxideResult<()> {
+    pub fn alloc_block(&self, level: u64, blkid: u64) -> OxideResult<()> {
         if level + 1 > MAX_NLEVELS as u64 {
             return Err(Error::NotSupported);
         }
+        let mut inner = self.inner.lock();
+        Self::alloc_block_locked(&mut inner, level, blkid)
+    }
+
+    /// The [`Self::alloc_block`] body on a locked state (unlocked helper —
+    /// no re-entrancy).
+    fn alloc_block_locked(inner: &mut Inner, level: u64, blkid: u64) -> OxideResult<()> {
         match level {
             0 => {
                 if blkid >= MAX_DATA_BLOCKS {
                     return Err(Error::InvalidArgument);
                 }
-                let promoted = self.bptree.top_level() >= 1;
+                let promoted = inner.bptree.top_level() >= 1;
                 if !promoted && blkid < DN_MAX_NBLKPTR as u64 {
                     // One-level tree: the dnode tail holds this blkptr
                     // directly (no interior block).
-                    if !self.bptree.contains(0, blkid) {
-                        self.bptree.insert(0, blkid, BlkPtr::ZERO);
+                    if !inner.bptree.contains(0, blkid) {
+                        inner.bptree.insert(0, blkid, BlkPtr::ZERO);
                     }
                 } else {
                     // Two-level tree (or the promotion just now): the top
@@ -554,14 +634,14 @@ impl Dnode {
                     if top >= DN_MAX_NBLKPTR as u64 {
                         return Err(Error::NoSpaceLeft);
                     }
-                    if !self.bptree.contains(1, top) {
-                        self.bptree.insert(1, top, BlkPtr::ZERO);
+                    if !inner.bptree.contains(1, top) {
+                        inner.bptree.insert(1, top, BlkPtr::ZERO);
                     }
-                    if !self.bptree.contains(0, blkid) {
-                        if self.bptree.level_maxblkid(0) + 1 >= MAX_DATA_BLOCKS {
+                    if !inner.bptree.contains(0, blkid) {
+                        if inner.bptree.level_maxblkid(0) + 1 >= MAX_DATA_BLOCKS {
                             return Err(Error::NoSpaceLeft);
                         }
-                        self.bptree.insert(0, blkid, BlkPtr::ZERO);
+                        inner.bptree.insert(0, blkid, BlkPtr::ZERO);
                     }
                 }
             }
@@ -569,8 +649,8 @@ impl Dnode {
                 if blkid >= DN_MAX_NBLKPTR as u64 {
                     return Err(Error::InvalidArgument);
                 }
-                if !self.bptree.contains(1, blkid) {
-                    self.bptree.insert(1, blkid, BlkPtr::ZERO);
+                if !inner.bptree.contains(1, blkid) {
+                    inner.bptree.insert(1, blkid, BlkPtr::ZERO);
                 }
             }
             _ => return Err(Error::NotSupported),
@@ -578,20 +658,88 @@ impl Dnode {
         Ok(())
     }
 
+    // -- staged writes (C `dbuf_write` / `db_dirty` / `db_data`) --------
+
+    /// Stage a write of block `(level, blkid)` (C `dbuf_write` on the dirty
+    /// path): reserve the slot (C `dnode_alloc_block`), hold the data, and
+    /// mark the containing interior block for (re)serialization in a
+    /// two-level tree. The staged write is **immediately visible** to
+    /// [`Self::staged_data`] on every handle to this dnode — the C
+    /// `dmu_read` → `db_dirty` write-coherence path (audit §3).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the tree is full;
+    /// - [`Error::InvalidArgument`] — a bad block id;
+    /// - [`Error::NotSupported`] — above level 1.
+    pub fn stage(&self, level: u64, blkid: u64, data: Vec<u8>) -> OxideResult<()> {
+        let mut inner = self.inner.lock();
+        Self::alloc_block_locked(&mut inner, level, blkid)?;
+        if level == 0 && inner.bptree.top_level() >= 1 {
+            // The child slot now lives in an interior block: it must be
+            // (re)serialized at sync.
+            inner.dirty_records.insert((1, blkid / IND_BLOCKPTRS));
+        }
+        inner.staged.insert((level, blkid), data);
+        inner.dirty = true;
+        Ok(())
+    }
+
+    /// The staged write of block `(level, blkid)`, if any (C `db_dirty` +
+    /// `db_data`) — the write-coherence point: a concurrent reader sees the
+    /// staged write without I/O.
+    #[must_use]
+    pub fn staged_data(&self, level: u64, blkid: u64) -> Option<Vec<u8>> {
+        self.inner.lock().staged.get(&(level, blkid)).cloned()
+    }
+
+    /// Whether the block has a staged write (C `db_dirty`).
+    #[must_use]
+    pub fn is_staged(&self, level: u64, blkid: u64) -> bool {
+        self.inner.lock().staged.contains_key(&(level, blkid))
+    }
+
+    /// Drop the staged write of block `(level, blkid)` (C: after the
+    /// `dbuf_sync` made it durable).
+    pub fn unstage(&self, level: u64, blkid: u64) {
+        let mut inner = self.inner.lock();
+        inner.staged.remove(&(level, blkid));
+    }
+
+    /// Drop all staged writes (C: after the txg's `dnode_sync`).
+    pub fn clear_staged(&self) {
+        let mut inner = self.inner.lock();
+        inner.staged.clear();
+    }
+
+    /// Mark block `(level, blkid)` dirty for the next [`Self::dnode_sync`]
+    /// (C `dn_dirty_records` bookkeeping). Idempotent.
+    pub fn mark_dirty_block(&self, level: u64, blkid: u64) {
+        let mut inner = self.inner.lock();
+        inner.dirty_records.insert((level, blkid));
+    }
+
+    /// The blocks marked dirty for the next sync (C `dn_dirty_records`).
+    #[must_use]
+    pub fn dirty_records(&self) -> BTreeSet<(u64, u64)> {
+        self.inner.lock().dirty_records.clone()
+    }
+
     /// Free every allocated block (C `dnode_free` + the `dnode_sync_free`
     /// collection): return the on-disk blocks to release to the pool and
     /// empty the block map. The caller (the tx) frees the space and marks
     /// the object's dnode record for the zeroed sync.
-    pub fn free_all(&mut self, txg: Txg) -> Vec<(u64, u64)> {
+    pub fn free_all(&self, txg: Txg) -> Vec<(u64, u64)> {
+        let mut inner = self.inner.lock();
         let mut freed = Vec::new();
-        for (_, _, bp) in self.bptree.iter() {
+        for (_, _, bp) in inner.bptree.iter() {
             if !bp.is_hole() {
                 freed.push((bp.blk_dva[0].offset, Self::block_size(bp)));
             }
         }
-        self.bptree.clear();
-        self.free_txg = txg;
-        self.dirty = true;
+        inner.bptree.clear();
+        inner.free_txg = txg;
+        inner.dirty = true;
         freed
     }
 
@@ -600,31 +748,38 @@ impl Dnode {
     /// partial head/tail blocks through `dbuf` writes first). Returns the
     /// on-disk blocks to release and leaves the freed slots as holes (the
     /// extent — and any containing interior block — survives).
-    pub fn free_range(&mut self, off: u64, len: u64) -> Vec<(u64, u64)> {
-        let blksz = self.phys.dblksz();
+    pub fn free_range(&self, off: u64, len: u64) -> Vec<(u64, u64)> {
+        let mut inner = self.inner.lock();
+        let blksz = inner.phys.dblksz();
         let mut freed = Vec::new();
         if blksz == 0 || len == 0 {
             return freed;
         }
         let first = off / blksz;
         let last = (off + len - 1) / blksz;
-        for blkid in first..=last.min(self.bptree.level_maxblkid(0)) {
-            if let Some(bp) = self.bptree.get(0, blkid) {
+        let two_level = inner.bptree.top_level() >= 1;
+        for blkid in first..=last.min(inner.bptree.level_maxblkid(0)) {
+            if let Some(bp) = inner.bptree.get(0, blkid) {
                 if !bp.is_hole() {
                     freed.push((bp.blk_dva[0].offset, Self::block_size(bp)));
-                    self.bptree.set(0, blkid, BlkPtr::ZERO);
+                    inner.bptree.set(0, blkid, BlkPtr::ZERO);
                     // The containing interior block now needs a rewrite
                     // (its child slot became a hole) — make sure the slot
                     // exists as a hole for the (re)serialization (only in a
-                    // two-level tree; a one-level dnode needs no interior).
+                    // two-level tree; a one-level dnode needs no interior),
+                    // and mark it dirty so `dnode_sync` re-serializes it
+                    // (C `dnode_free_range`).
                     let top = blkid / IND_BLOCKPTRS;
-                    if self.bptree.top_level() >= 1 && !self.bptree.contains(1, top) {
-                        self.bptree.insert(1, top, BlkPtr::ZERO);
+                    if two_level {
+                        if !inner.bptree.contains(1, top) {
+                            inner.bptree.insert(1, top, BlkPtr::ZERO);
+                        }
+                        inner.dirty_records.insert((1, top));
                     }
                 }
             }
         }
-        self.dirty = true;
+        inner.dirty = true;
         freed
     }
 
@@ -643,15 +798,64 @@ impl Dnode {
     /// allocated (non-hole) blocks' physical sizes, plus the bonus.
     #[must_use]
     pub fn space(&self, include_children: bool) -> u64 {
+        let inner = self.inner.lock();
         let mut s = 0u64;
         if include_children {
-            for (_, _, bp) in self.bptree.iter() {
+            for (_, _, bp) in inner.bptree.iter() {
                 if !bp.is_hole() {
                     s += Self::block_size(bp);
                 }
             }
         }
-        s + self.phys.dn_bonuslen as u64
+        s + inner.phys.dn_bonuslen as u64
+    }
+
+    // -- locked accessors (C `dn_phys` / `dn_dbufs` queries) -----------
+
+    /// A copy of the on-disk dnode (the C `dn_phys`).
+    #[must_use]
+    pub fn phys(&self) -> DnodePhys {
+        self.inner.lock().phys
+    }
+
+    /// The data block size (C `dn_get_dblksize`).
+    #[must_use]
+    pub fn dblksz(&self) -> u64 {
+        self.inner.lock().phys.dblksz()
+    }
+
+    /// The blkptr of block `(level, blkid)`, if the slot is allocated
+    /// (the C `dn_dbufs` lookup).
+    #[must_use]
+    pub fn block(&self, level: u64, blkid: u64) -> Option<BlkPtr> {
+        self.inner.lock().bptree.get(level, blkid).copied()
+    }
+
+    /// Install the blkptr of block `(level, blkid)` (the C `dn_dbufs` update;
+    /// the `sync_block` install after the write completes).
+    pub fn set_block(&self, level: u64, blkid: u64, bp: BlkPtr) {
+        let mut inner = self.inner.lock();
+        inner.bptree.set(level, blkid, bp);
+    }
+
+    /// The highest allocated level of the tree (`0` = one-level; the C
+    /// `dn_nlevels − 1`).
+    #[must_use]
+    pub fn top_level(&self) -> u64 {
+        self.inner.lock().bptree.top_level()
+    }
+
+    /// The highest allocated blkid at `level` (the C `bptree_maxblkid`).
+    #[must_use]
+    pub fn level_maxblkid(&self, level: u64) -> u64 {
+        self.inner.lock().bptree.level_maxblkid(level)
+    }
+
+    /// A snapshot of the whole block map (for queries that walk many
+    /// blocks without holding the lock between steps).
+    #[must_use]
+    pub fn bptree(&self) -> Bptree {
+        self.inner.lock().bptree.clone()
     }
 
     /// The next hole (unallocated or freed block) at or after `offset`
@@ -659,17 +863,18 @@ impl Dnode {
     /// the aligned offset).
     #[must_use]
     pub fn next_offset(&self, offset: u64) -> u64 {
-        let blksz = self.phys.dblksz();
+        let inner = self.inner.lock();
+        let blksz = inner.phys.dblksz();
         if blksz == 0 {
             return offset;
         }
-        let maxblkid = self.bptree.level_maxblkid(0);
+        let maxblkid = inner.bptree.level_maxblkid(0);
         let mut blkid = offset / blksz;
         loop {
             if blkid > maxblkid {
                 return blkid * blksz; // past the extent: a hole
             }
-            match self.bptree.get(0, blkid) {
+            match inner.bptree.get(0, blkid) {
                 Some(bp) if bp.is_hole() => return blkid * blksz,
                 None => return blkid * blksz, // unallocated slot: a hole
                 Some(_) => blkid += 1,
@@ -681,19 +886,21 @@ impl Dnode {
     /// `dnode_max_offset`, 0 for an empty object).
     #[must_use]
     pub fn max_offset(&self) -> u64 {
-        let blksz = self.phys.dblksz();
-        if blksz == 0 || self.bptree.is_empty() {
+        let inner = self.inner.lock();
+        let blksz = inner.phys.dblksz();
+        if blksz == 0 || inner.bptree.is_empty() {
             return 0;
         }
-        (self.bptree.level_maxblkid(0) + 1) * blksz
+        (inner.bptree.level_maxblkid(0) + 1) * blksz
     }
 
     /// The next allocated blkid at `level` at or after `blkid` (C
     /// `dnode_get_next_blkid`, forward search).
     #[must_use]
     pub fn get_next_blkid(&self, level: u64, blkid: u64) -> Option<u64> {
+        let inner = self.inner.lock();
         let mut found = None;
-        self.bptree.iterate(|lvl, id, _| {
+        inner.bptree.iterate(|lvl, id, _| {
             if lvl == level && id >= blkid {
                 found = Some(id);
                 false
@@ -708,21 +915,27 @@ impl Dnode {
     /// DMU_OT_NONE`).
     #[must_use]
     pub fn is_allocated(&self) -> bool {
-        self.phys.dn_type != ot::NONE
+        self.inner.lock().phys.dn_type != ot::NONE
     }
 
     /// Whether the dnode is being freed in an in-flight txg (C
     /// `dn_free_txg != 0`).
     #[must_use]
     pub fn is_freeing(&self) -> bool {
-        self.free_txg != Txg::INITIAL
+        self.inner.lock().free_txg != Txg::INITIAL
     }
 
     /// Whether this is a first-time allocation in the open context (C
     /// `dn_allocated_txg == tx->tx_txg` in `dnode_sync`).
     #[must_use]
     pub fn is_fresh_alloc(&self, txg: Txg) -> bool {
-        self.allocated_txg == txg
+        self.inner.lock().allocated_txg == txg
+    }
+
+    /// The txg that allocated / reallocated this dnode (C `dn_allocated_txg`).
+    #[must_use]
+    pub fn allocated_txg(&self) -> Txg {
+        self.inner.lock().allocated_txg
     }
 
     /// The `Zbookmark` of block `(level, blkid)` of this object (the C
@@ -755,7 +968,7 @@ impl Dnode {
     /// [`Error::NoSpaceLeft`] if the pool is exhausted; the mapped ZIO error
     /// otherwise (see [`zio_err`]).
     pub fn sync_block(
-        &mut self,
+        &self,
         level: u64,
         blkid: u64,
         data: &[u8],
@@ -766,11 +979,9 @@ impl Dnode {
     ) -> OxideResult<BlkPtr> {
         let lsize = data.len() as u64;
         let zb = self.bookmark(level, blkid);
-        let prev = self
-            .bptree
-            .get(level, blkid)
-            .copied()
-            .unwrap_or(BlkPtr::ZERO);
+        // Snapshot the previous blkptr — the I/O below runs with the dnode
+        // lock released (snapshot → write → install, PLAN §4.7).
+        let prev = self.block(level, blkid).unwrap_or(BlkPtr::ZERO);
         let offset = if prev.is_hole() {
             sb.alloc_block(lsize)?
         } else {
@@ -791,7 +1002,7 @@ impl Dnode {
         bp.compress = ZioCompress::Off.as_u8();
         bp.level = level as u8;
         let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
-        self.bptree.set(level, blkid, final_bp);
+        self.set_block(level, blkid, final_bp);
         Ok(final_bp)
     }
 
@@ -813,41 +1024,51 @@ impl Dnode {
     /// - [`Error::NotSupported`] — the tree exceeds two levels;
     /// - [`Error::NoSpaceLeft`] / the mapped ZIO error on a write failure.
     pub fn dnode_sync(
-        &mut self,
+        &self,
         dirty: &BTreeSet<(u64, u64)>,
         sb: &mut DmuSuperblock,
         arc: &ArcCache,
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        if self.bptree.is_empty() {
+        // Snapshot the block map (I/O runs with the dnode lock released —
+        // snapshot → write → install, PLAN §4.7). The map is only ever
+        // *appended to / upgraded* during this sync, so the slot set is
+        // stable across the walk.
+        let tree = self.bptree();
+        if tree.is_empty() {
             // No blocks: a zeroed extent (C: a freeing dnode syncs to
             // `dn_nlevels == 0`).
-            self.phys.dn_nlevels = 0;
-            self.phys.dn_nblkptr = 0;
-            self.phys.clear_blocks();
-            self.phys.dn_maxblkid = 0;
-            self.phys.dn_used = self.space(true);
+            let used = self.space(true);
+            let mut inner = self.inner.lock();
+            inner.phys.dn_nlevels = 0;
+            inner.phys.dn_nblkptr = 0;
+            inner.phys.clear_blocks();
+            inner.phys.dn_maxblkid = 0;
+            inner.phys.dn_used = used;
             return Ok(());
         }
 
-        let top = self.bptree.top_level();
+        let top = tree.top_level();
         if top + 1 > MAX_NLEVELS as u64 {
             return Err(Error::NotSupported);
         }
 
-        // 1) the interior blocks, child level before parent.
+        // 1) the interior blocks, child level before parent. Each block's
+        //    children are read from a *fresh* snapshot: a child level written
+        //    earlier in this walk carries its just-installed blkptrs (C
+        //    `dnode_sync` serializes on the live `dn_dbufs`).
         for level in 1..=top {
-            let maxblk = self.bptree.level_maxblkid(level);
+            let maxblk = tree.level_maxblkid(level);
             for i in 0..=maxblk {
                 if !dirty.contains(&(level, i)) {
                     continue; // an untouched interior block stays on disk
                 }
+                let children = self.bptree();
                 let mut buf = [0u8; IND_BLOCKSIZE as usize];
                 for j in 0..IND_BLOCKPTRS {
                     let cbid = i * IND_BLOCKPTRS + j;
-                    let cbp = self
-                        .bptree
+                    let cbp = children
                         .get(level - 1, cbid)
                         .copied()
                         .unwrap_or(BlkPtr::ZERO);
@@ -859,23 +1080,25 @@ impl Dnode {
             }
         }
 
-        // 2) the top-level blkptrs into the dnode tail.
-        self.phys.dn_nlevels = (top + 1) as u8;
-        let maxblk_top = self.bptree.level_maxblkid(top);
-        let ntop = (maxblk_top + 1).min(DN_MAX_NBLKPTR as u64) as usize;
+        // 2) the top-level blkptrs into the dnode tail (the live map: a top
+        //    block written in step 1 carries its final blkptr now).
+        let ntop = (tree.level_maxblkid(top) + 1).min(DN_MAX_NBLKPTR as u64) as usize;
+        let mut top_bps = Vec::with_capacity(ntop);
         for i in 0..ntop {
-            let bp = self
-                .bptree
-                .get(top, i as u64)
-                .copied()
-                .unwrap_or(BlkPtr::ZERO);
-            self.phys.set_blkptr(i, bp);
+            top_bps.push(self.block(top, i as u64).unwrap_or(BlkPtr::ZERO));
         }
-        self.phys.dn_nblkptr = ntop as u8;
 
         // 3) the accounting fields (C `dnode_sync`).
-        self.phys.dn_maxblkid = self.bptree.level_maxblkid(0);
-        self.phys.dn_used = self.space(true);
+        let maxblkid = tree.level_maxblkid(0);
+        let used = self.space(true);
+        let mut inner = self.inner.lock();
+        inner.phys.dn_nlevels = (top + 1) as u8;
+        for (i, bp) in top_bps.iter().enumerate() {
+            inner.phys.set_blkptr(i, *bp);
+        }
+        inner.phys.dn_nblkptr = ntop as u8;
+        inner.phys.dn_maxblkid = maxblkid;
+        inner.phys.dn_used = used;
         Ok(())
     }
 
@@ -892,23 +1115,27 @@ impl Dnode {
     /// - [`Error::Corrupt`] — a top-level block of the wrong size;
     /// - the mapped ZIO error on a read failure.
     pub fn load_blocks(
-        &mut self,
+        &self,
         arc: &ArcCache,
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        if self.phys.dn_nlevels == 0 || self.phys.dn_nblkptr == 0 {
+        let phys = self.phys();
+        if phys.dn_nlevels == 0 || phys.dn_nblkptr == 0 {
             return Ok(()); // an empty object
         }
-        if self.phys.dn_nlevels > MAX_NLEVELS {
+        if phys.dn_nlevels > MAX_NLEVELS {
             return Err(Error::NotSupported);
         }
-        let top = self.phys.dn_nlevels as u64 - 1;
-        let nblkptr = self.phys.dn_nblkptr as usize;
-        let maxblkid = self.phys.dn_maxblkid;
+        let top = phys.dn_nlevels as u64 - 1;
+        let nblkptr = phys.dn_nblkptr as usize;
+        let maxblkid = phys.dn_maxblkid;
+        // The blocks the on-disk dnode references (the I/O runs with the
+        // dnode lock released; they are installed into the map after).
+        let mut blocks = Vec::new();
         for i in 0..nblkptr {
-            let bp = self.phys.blkptr(i);
-            self.bptree.insert(top, i as u64, bp);
+            let bp = phys.blkptr(i);
+            blocks.push((top, i as u64, bp));
             if top > 0 && !bp.is_hole() {
                 let zb = self.bookmark(top, i as u64);
                 let data = arc.read(zb, &bp, txg, executor).map_err(zio_err)?;
@@ -922,9 +1149,15 @@ impl Dnode {
                     }
                     let off = j * mem::size_of::<BlkPtrRaw>();
                     let raw = blkptr_raw_from_bytes(&data[off..off + mem::size_of::<BlkPtrRaw>()]);
-                    self.bptree.insert(0, cbid, BlkPtr::from_raw(raw));
+                    blocks.push((0, cbid, BlkPtr::from_raw(raw)));
                 }
             }
+        }
+        // Install the whole map at once (C `dnode_hold` populates `dn_dbufs`
+        // after the reads complete).
+        let mut inner = self.inner.lock();
+        for (lvl, id, bp) in blocks {
+            inner.bptree.insert(lvl, id, bp);
         }
         Ok(())
     }
@@ -1017,7 +1250,7 @@ mod tests {
     /// Allocate + write `n` data blocks of `DBLKSZ` at blkids `0..n` (the
     /// tx commit body), then `dnode_sync`.
     fn write_n_blocks(
-        dn: &mut Dnode,
+        dn: &Dnode,
         n: u64,
         sb: &mut DmuSuperblock,
         arc: &ArcCache,
@@ -1031,7 +1264,7 @@ mod tests {
             dn.alloc_block(0, blkid)?;
             dirty.insert((0, blkid));
             // Only a two-level tree has interior blocks to rewrite.
-            if dn.bptree.top_level() >= 1 {
+            if dn.top_level() >= 1 {
                 dirty.insert((1, Dnode::top_of(blkid)));
             }
             dn.sync_block(0, blkid, &data, sb, arc, TXG, rec)?;
@@ -1071,16 +1304,16 @@ mod tests {
 
     #[test]
     fn allocate_validates_and_sets_phys() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         assert!(dn.is_allocated());
-        assert_eq!(dn.phys.dn_type, ot::PLAIN_FILE_CONTENTS);
-        assert_eq!(dn.phys.dblksz(), DBLKSZ);
-        assert_eq!(dn.phys.dn_nlevels, 1);
-        assert_eq!(dn.phys.dn_nblkptr, DN_MAX_NBLKPTR as u8); // no bonus → 3
+        assert_eq!(dn.phys().dn_type, ot::PLAIN_FILE_CONTENTS);
+        assert_eq!(dn.phys().dblksz(), DBLKSZ);
+        assert_eq!(dn.phys().dn_nlevels, 1);
+        assert_eq!(dn.phys().dn_nblkptr, DN_MAX_NBLKPTR as u8); // no bonus → 3
         assert!(dn.is_dirty());
-        assert_eq!(dn.allocated_txg, TXG);
+        assert_eq!(dn.allocated_txg(), TXG);
         // C parity: double-allocate is rejected.
         assert_eq!(
             dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0),
@@ -1091,7 +1324,7 @@ mod tests {
             Err(Error::AlreadyExists)
         );
 
-        let mut bad = Dnode::new(OS, OBJ, 4096);
+        let bad = Dnode::new(OS, OBJ, 4096);
         assert_eq!(
             bad.allocate(TXG, ot::PLAIN_FILE_CONTENTS, 256, ot::NONE, 0),
             Err(Error::InvalidArgument)
@@ -1111,34 +1344,32 @@ mod tests {
         // The C formula: nblkptr = MIN(3, 1 + (320 − bonuslen) / 128).
         // A zero-length bonus means `bonustype == NONE` (a non-NONE bonus type
         // with length 0 is rejected by `validate_attributes`).
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
-        assert_eq!(dn.phys.dn_nblkptr, 3);
+        assert_eq!(dn.phys().dn_nblkptr, 3);
 
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::UINT64_OTHER, 128)
             .unwrap();
-        assert_eq!(dn.phys.dn_nblkptr, 2);
+        assert_eq!(dn.phys().dn_nblkptr, 2);
 
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::UINT64_OTHER, 320)
             .unwrap();
-        assert_eq!(dn.phys.dn_nblkptr, 1);
+        assert_eq!(dn.phys().dn_nblkptr, 1);
     }
 
     #[test]
     fn setbonuslen_zeroes_the_dropped_tail() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::UINT64_OTHER, 320)
             .unwrap();
-        dn.phys
-            .bonus_mut()
-            .copy_from_slice(&[0xAB; DN_OLD_MAX_BONUSLEN]);
+        dn.set_bonus(&[0xAB; DN_OLD_MAX_BONUSLEN]);
         dn.set_bonuslen(128).unwrap();
-        assert_eq!(dn.phys.dn_bonuslen, 128);
-        assert_eq!(&dn.phys.bonus()[..128], &[0xAB; 128]);
-        assert_eq!(&dn.phys.bonus()[128..], &[0u8; 192]); // tail zeroed
+        assert_eq!(dn.phys().dn_bonuslen, 128);
+        assert_eq!(&dn.phys().bonus()[..128], &[0xAB; 128]);
+        assert_eq!(&dn.phys().bonus()[128..], &[0u8; 192]); // tail zeroed
         assert_eq!(
             dn.set_bonuslen(DN_OLD_MAX_BONUSLEN as u16 + 1),
             Err(Error::InvalidArgument)
@@ -1147,11 +1378,11 @@ mod tests {
 
     #[test]
     fn setdblksz_gated_on_no_blocks() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         dn.set_dblksz(8192).unwrap();
-        assert_eq!(dn.phys.dblksz(), 8192);
+        assert_eq!(dn.phys().dblksz(), 8192);
         dn.alloc_block(0, 0).unwrap();
         assert_eq!(dn.set_dblksz(512), Err(Error::NotSupported));
         assert_eq!(dn.set_dblksz(12345), Err(Error::InvalidArgument));
@@ -1159,14 +1390,14 @@ mod tests {
 
     #[test]
     fn reallocate_requires_allocated_and_empty() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         assert_eq!(
             dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0),
             Err(Error::NotFound)
         );
         dn.allocate(TXG, ot::ZVOL, DBLKSZ, ot::NONE, 0).unwrap();
         dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0).unwrap();
-        assert_eq!(dn.phys.dblksz(), 8192);
+        assert_eq!(dn.phys().dblksz(), 8192);
         dn.alloc_block(0, 0).unwrap();
         assert_eq!(
             dn.reallocate(TXG, ot::ZVOL, 512, ot::NONE, 0),
@@ -1178,7 +1409,7 @@ mod tests {
 
     #[test]
     fn alloc_block_maps_top_level_and_bounds() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         // Level 1 is out of the MVP.
@@ -1196,46 +1427,46 @@ mod tests {
         // dnode tail — no interior slots at all.
         for blkid in 0..3 {
             dn.alloc_block(0, blkid).unwrap();
-            assert!(dn.bptree.contains(0, blkid));
-            assert!(!dn.bptree.contains(1, 0));
+            assert!(dn.bptree().contains(0, blkid));
+            assert!(!dn.bptree().contains(1, 0));
         }
-        assert_eq!(dn.bptree.count(), 3);
+        assert_eq!(dn.bptree().count(), 3);
         // Blkid 3 promotes the tree (C `dnode_increase_indirection`): the
         // top slot enters the map; the existing coordinates are unchanged.
         dn.alloc_block(0, 3).unwrap();
-        assert!(dn.bptree.contains(0, 3));
-        assert!(dn.bptree.contains(1, 0));
-        assert!(!dn.bptree.contains(1, 1));
-        assert_eq!(dn.bptree.count(), 5); // 4 data + 1 interior
-                                          // Block 32 lands under top slot 1.
+        assert!(dn.bptree().contains(0, 3));
+        assert!(dn.bptree().contains(1, 0));
+        assert!(!dn.bptree().contains(1, 1));
+        assert_eq!(dn.bptree().count(), 5); // 4 data + 1 interior
+                                            // Block 32 lands under top slot 1.
         dn.alloc_block(0, 32).unwrap();
-        assert!(dn.bptree.contains(1, 1));
+        assert!(dn.bptree().contains(1, 1));
         // Re-allocation is idempotent.
         dn.alloc_block(0, 5).unwrap();
-        assert!(dn.bptree.contains(0, 5));
+        assert!(dn.bptree().contains(0, 5));
         // Fill level 0 up to the two-level extent (96 blocks).
         for blkid in 33..MAX_DATA_BLOCKS {
             dn.alloc_block(0, blkid).unwrap();
         }
-        assert_eq!(dn.bptree.level_maxblkid(0), MAX_DATA_BLOCKS - 1);
-        assert!(dn.bptree.contains(1, 2));
-        assert!(dn.bptree.contains(0, MAX_DATA_BLOCKS - 1));
+        assert_eq!(dn.level_maxblkid(0), MAX_DATA_BLOCKS - 1);
+        assert!(dn.bptree().contains(1, 2));
+        assert!(dn.bptree().contains(0, MAX_DATA_BLOCKS - 1));
     }
 
     // -- the commit path ---------------------------------------------------
 
     #[test]
     fn sync_one_level_serializes_top_blkptrs() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         let (mut sb, arc, rec) = pool();
-        write_n_blocks(&mut dn, 2, &mut sb, &arc, &rec).unwrap();
+        write_n_blocks(&dn, 2, &mut sb, &arc, &rec).unwrap();
 
-        assert_eq!(dn.phys.dn_nlevels, 1);
-        assert_eq!(dn.phys.dn_nblkptr, 2);
-        let bp0 = dn.phys.blkptr(0);
-        let bp1 = dn.phys.blkptr(1);
+        assert_eq!(dn.phys().dn_nlevels, 1);
+        assert_eq!(dn.phys().dn_nblkptr, 2);
+        let bp0 = dn.phys().blkptr(0);
+        let bp1 = dn.phys().blkptr(1);
         assert!(!bp0.is_hole() && !bp1.is_hole());
         assert_eq!(bp0.lsize, DBLKSZ);
         // The space allocator is first-fit from DATA_START.
@@ -1243,24 +1474,24 @@ mod tests {
         assert_eq!(bp0.blk_dva[0].offset, expect0);
         assert_eq!(bp1.blk_dva[0].offset, expect0 + DBLKSZ);
         // The accounting fields.
-        assert_eq!(dn.phys.dn_maxblkid, 1);
-        assert_eq!(dn.phys.dn_used, 2 * DBLKSZ);
+        assert_eq!(dn.phys().dn_maxblkid, 1);
+        assert_eq!(dn.phys().dn_used, 2 * DBLKSZ);
         assert_eq!(dn.space(true), 2 * DBLKSZ);
     }
 
     #[test]
     fn sync_two_levels_writes_data_then_interior() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         let (mut sb, arc, rec) = pool();
         // 33 data blocks → 2 interior blocks (top slots 0 and 1).
-        write_n_blocks(&mut dn, 33, &mut sb, &arc, &rec).unwrap();
+        write_n_blocks(&dn, 33, &mut sb, &arc, &rec).unwrap();
 
-        assert_eq!(dn.phys.dn_nlevels, 2);
-        assert_eq!(dn.phys.dn_nblkptr, 2);
-        assert_eq!(dn.phys.dn_maxblkid, 32);
-        assert_eq!(dn.phys.dn_used, 33 * DBLKSZ + 2 * IND_BLOCKSIZE);
+        assert_eq!(dn.phys().dn_nlevels, 2);
+        assert_eq!(dn.phys().dn_nblkptr, 2);
+        assert_eq!(dn.phys().dn_maxblkid, 32);
+        assert_eq!(dn.phys().dn_used, 33 * DBLKSZ + 2 * IND_BLOCKSIZE);
 
         // Commit order: the 33 data writes first, then the 2 interior
         // writes; with first-fit allocation the offsets are strictly
@@ -1274,7 +1505,10 @@ mod tests {
         // The dnode tail points at the two interior blocks, whose on-disk
         // content holds the child blkptrs.
         let mem = rec.mem();
-        for (i, top_bp) in [dn.phys.blkptr(0), dn.phys.blkptr(1)].iter().enumerate() {
+        for (i, top_bp) in [dn.phys().blkptr(0), dn.phys().blkptr(1)]
+            .iter()
+            .enumerate()
+        {
             let off = top_bp.blk_dva[0].offset as usize;
             for j in 0..IND_BLOCKPTRS as usize {
                 let offb = mem::size_of::<BlkPtrRaw>();
@@ -1282,8 +1516,8 @@ mod tests {
                 let cbp = BlkPtr::from_raw(raw);
                 let blkid = i as u64 * IND_BLOCKPTRS + j as u64;
                 if blkid <= 32 {
-                    let want = dn.bptree.get(0, blkid).unwrap();
-                    assert_eq!(cbp, *want, "child blkid {blkid} in top {i}");
+                    let want = dn.block(0, blkid).unwrap();
+                    assert_eq!(cbp, want, "child blkid {blkid} in top {i}");
                 } else {
                     assert!(cbp.is_hole());
                 }
@@ -1295,27 +1529,27 @@ mod tests {
     fn load_roundtrip_two_levels() {
         // Write + commit, then load a fresh dnode from the phys and check
         // the block map round-trips (the open path).
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         let (mut sb, arc, rec) = pool();
-        write_n_blocks(&mut dn, 33, &mut sb, &arc, &rec).unwrap();
-        let phys = dn.phys;
+        write_n_blocks(&dn, 33, &mut sb, &arc, &rec).unwrap();
+        let phys = dn.phys();
         let tree_before: Vec<(u64, u64, BlkPtr)> =
-            dn.bptree.iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+            dn.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
 
-        let mut dn2 = Dnode::from_phys(OS, OBJ, 8192, phys);
-        assert!(dn2.bptree.is_empty());
+        let dn2 = Dnode::from_phys(OS, OBJ, 8192, phys);
+        assert!(dn2.bptree().is_empty());
         dn2.load_blocks(&arc, TXG, &rec).unwrap();
 
         let tree_after: Vec<(u64, u64, BlkPtr)> =
-            dn2.bptree.iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+            dn2.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
         assert_eq!(tree_before, tree_after);
-        assert_eq!(dn2.phys, phys);
+        assert_eq!(dn2.phys(), phys);
 
         // And the data reads back through the ARC.
-        let bp = dn2.bptree.get(0, 33 - 1).unwrap();
-        let data = arc.read(dn2.bookmark(0, 32), bp, TXG, &rec).unwrap();
+        let bp = dn2.block(0, 33 - 1).unwrap();
+        let data = arc.read(dn2.bookmark(0, 32), &bp, TXG, &rec).unwrap();
         let want: Vec<u8> = (0..DBLKSZ as u32)
             .map(|b| ((32u64 * 7 + b as u64) & 0xFF) as u8)
             .collect();
@@ -1324,7 +1558,7 @@ mod tests {
 
     #[test]
     fn hole_block_reads_as_zeros() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         let (mut sb, arc, rec) = pool();
@@ -1344,16 +1578,16 @@ mod tests {
 
     #[test]
     fn free_all_collects_and_empties() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         let (mut sb, arc, rec) = pool();
-        write_n_blocks(&mut dn, 3, &mut sb, &arc, &rec).unwrap();
+        write_n_blocks(&dn, 3, &mut sb, &arc, &rec).unwrap();
         let free_after_write = sb.free_space();
 
         let freed = dn.free_all(TXG);
         assert!(dn.is_freeing());
-        assert!(dn.bptree.is_empty());
+        assert!(dn.bptree().is_empty());
         assert_eq!(freed.len(), 3);
         for (off, size) in &freed {
             sb.free_block(*off, *size);
@@ -1363,34 +1597,34 @@ mod tests {
         // The zeroed sync.
         let dirty: BTreeSet<(u64, u64)> = BTreeSet::new();
         dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
-        assert_eq!(dn.phys.dn_nlevels, 0);
-        assert_eq!(dn.phys.dn_nblkptr, 0);
-        assert_eq!(dn.phys.dn_maxblkid, 0);
-        assert!(dn.phys.blkptr(0).is_hole());
+        assert_eq!(dn.phys().dn_nlevels, 0);
+        assert_eq!(dn.phys().dn_nblkptr, 0);
+        assert_eq!(dn.phys().dn_maxblkid, 0);
+        assert!(dn.phys().blkptr(0).is_hole());
     }
 
     #[test]
     fn free_range_holes_the_middle_block() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         let (mut sb, arc, rec) = pool();
-        write_n_blocks(&mut dn, 3, &mut sb, &arc, &rec).unwrap();
+        write_n_blocks(&dn, 3, &mut sb, &arc, &rec).unwrap();
 
         // Free block 1 (bytes [4096, 8192)).
         let freed = dn.free_range(DBLKSZ, DBLKSZ);
         assert_eq!(freed.len(), 1);
-        assert!(dn.bptree.get(0, 1).unwrap().is_hole());
-        assert!(!dn.bptree.get(0, 0).unwrap().is_hole());
-        assert!(!dn.bptree.get(0, 2).unwrap().is_hole());
+        assert!(dn.block(0, 1).unwrap().is_hole());
+        assert!(!dn.block(0, 0).unwrap().is_hole());
+        assert!(!dn.block(0, 2).unwrap().is_hole());
         // The extent survives: blocks 0 and 2 are still allocated.
-        assert_eq!(dn.phys.dn_maxblkid, 2); // after resync
+        assert_eq!(dn.phys().dn_maxblkid, 2); // after resync
         let dirty: BTreeSet<(u64, u64)> = BTreeSet::from([(0, 1)]);
         dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
-        assert_eq!(dn.phys.dn_maxblkid, 2);
-        assert!(dn.phys.blkptr(1).is_hole());
-        assert!(!dn.phys.blkptr(0).is_hole());
-        assert!(!dn.phys.blkptr(2).is_hole());
+        assert_eq!(dn.phys().dn_maxblkid, 2);
+        assert!(dn.phys().blkptr(1).is_hole());
+        assert!(!dn.phys().blkptr(0).is_hole());
+        assert!(!dn.phys().blkptr(2).is_hole());
         sb.free_block(freed[0].0, freed[0].1);
     }
 
@@ -1398,7 +1632,7 @@ mod tests {
 
     #[test]
     fn next_offset_skips_to_the_hole() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         let (mut sb, arc, rec) = pool();
@@ -1421,7 +1655,7 @@ mod tests {
 
     #[test]
     fn try_claim_semantics() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
+        let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
         assert!(dn.try_claim(0));
@@ -1439,24 +1673,47 @@ mod tests {
 
     #[test]
     fn dnode_phys_bytes_roundtrip() {
-        let mut dn = Dnode::new(OS, OBJ, 4096);
-        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::UINT64_OTHER, 128)
-            .unwrap();
-        dn.phys
-            .bonus_mut()
-            .copy_from_slice(&[0xCD; DN_OLD_MAX_BONUSLEN]);
+        const BONUSLEN: usize = 128; // the allocated bonus length
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(
+            TXG,
+            ot::PLAIN_FILE_CONTENTS,
+            DBLKSZ,
+            ot::UINT64_OTHER,
+            BONUSLEN as u16,
+        )
+        .unwrap();
+        dn.set_bonus(&[0xCD; BONUSLEN]);
         let (mut sb, arc, rec) = pool();
-        // One block: only blkptr[0] (tail[0..128)) is used, so the 320-byte
-        // bonus (tail[128..448)) is untouched — the C union overlaps a second
-        // top-level blkptr with the bonus, so a bonus-holding dnode uses just
-        // blkptr[0] (see the dnode.h tail diagram).
-        write_n_blocks(&mut dn, 1, &mut sb, &arc, &rec).unwrap();
-        let bytes = dn.phys.to_bytes();
+        // One block: only blkptr[0] (tail[0..128)) is used, so the bonus
+        // (tail[128..128+BONUSLEN)) is untouched — the C union overlaps the
+        // extra top-level blkptrs with the bonus, so a bonus-holding dnode
+        // uses fewer blkptrs (see the dnode.h tail diagram).
+        write_n_blocks(&dn, 1, &mut sb, &arc, &rec).unwrap();
+        let bytes = dn.phys().to_bytes();
         assert_eq!(bytes.len(), crate::dmu::phys::DNODE_MIN_SIZE);
         let back = DnodePhys::from_bytes(&bytes);
-        assert_eq!(back, dn.phys); // POD roundtrip identity
-        assert_eq!(back.blkptr(0), dn.phys.blkptr(0));
+        assert_eq!(back, dn.phys()); // POD roundtrip identity
+        assert_eq!(back.blkptr(0), dn.phys().blkptr(0));
         assert!(!back.blkptr(0).is_hole()); // the data block's pointer
-        assert_eq!(&back.bonus(), &[0xCD; DN_OLD_MAX_BONUSLEN]); // bonus intact
+                                            // Only `dn_bonuslen` bytes are valid bonus — the C write clips to it
+                                            // (audit §3: the bonus lives in the shared dnode, sized by the sa).
+        assert_eq!(&back.bonus()[..BONUSLEN], &[0xCD; BONUSLEN]); // bonus intact
+    }
+
+    // -- shareability (audit §3) --------------------------------------------
+
+    /// Compile-time: the shared node and its handles cross threads.
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn dnode_and_its_handles_are_send_and_sync() {
+        // The pre-refactor `Dnode` was `Send + Sync` by accident (atomic
+        // refcounts); the shared design makes it *correctly* shareable:
+        // one node behind a kernel spinlock, handles behind a kernel `Arc`.
+        assert_send_sync::<Dnode>();
+        assert_send_sync::<crate::dmu::dbuf::DmuBuf>();
+        assert_send_sync::<crate::dmu::tx::Tx>();
+        assert_send_sync::<crate::dmu::objset::Objset>();
     }
 }

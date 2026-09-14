@@ -7,7 +7,7 @@
 //! - I/O dispatch through the ZIO engine
 //! - Error tracking and stats
 
-use super::{Vdev, VdevAux, VdevState};
+use super::{vdev_set_state, Vdev, VdevAux, VdevState};
 use crate::io::error::ZioError;
 use crate::io::types::ZioType;
 use crate::io::Zio;
@@ -36,7 +36,7 @@ const DEFAULT_ASHIFT: u32 = 12;
 ///
 /// `psize` is carried by the caller (the `Spa` layer); the MVP disk stub
 /// ignores it and reports a fixed allocatable size.
-pub fn disk_open(vdev: &mut Vdev, _psize: u64) -> OxideResult<()> {
+pub fn disk_open(vdev: &Vdev, _psize: u64) -> OxideResult<()> {
     // Validate the path is set
     let path = match &vdev.path {
         Some(p) => p,
@@ -48,7 +48,7 @@ pub fn disk_open(vdev: &mut Vdev, _psize: u64) -> OxideResult<()> {
 
     // In MVP with in-memory BlockIo (MockExecutor), geometry discovery is simulated.
     // ashift defaults to 12 (4096-byte sectors), which is standard for modern disks.
-    vdev.ashift = DEFAULT_ASHIFT;
+    vdev.set_ashift(DEFAULT_ASHIFT);
 
     // Validate minimum size (simulated: check that the path is non-empty)
     if path.is_empty() {
@@ -57,15 +57,15 @@ pub fn disk_open(vdev: &mut Vdev, _psize: u64) -> OxideResult<()> {
     }
 
     // Set the allocatable size to the device size minus label regions.
-    vdev.meta_size = 10 * 1024 * 1024 * 1024; // 10 GiB default
-    vdev.min_asize = 1 << vdev.ashift; // Minimum allocation = one physical sector
+    vdev.set_meta_size(10 * 1024 * 1024 * 1024); // 10 GiB default
+    vdev.set_min_asize(1u64 << vdev.ashift()); // Minimum allocation = one physical sector
 
     vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);
     Ok(())
 }
 
 /// Close the disk device.
-pub fn disk_close(vdev: &mut Vdev) -> OxideResult<()> {
+pub fn disk_close(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
     Ok(())
 }
@@ -74,7 +74,7 @@ pub fn disk_close(vdev: &mut Vdev) -> OxideResult<()> {
 
 /// Start I/O on the disk.
 pub fn disk_io_start(
-    vdev: &mut Vdev,
+    vdev: &Vdev,
     zio: &mut Zio,
     executor: &impl crate::io::ZioExecutor,
 ) -> OxideResult<()> {
@@ -105,7 +105,7 @@ pub fn disk_io_start(
 }
 
 /// Complete I/O on the disk.
-pub fn disk_io_done(vdev: &mut Vdev, zio: &mut Zio) -> OxideResult<()> {
+pub fn disk_io_done(vdev: &Vdev, zio: &mut Zio) -> OxideResult<()> {
     let err = zio.error();
     if err != ZioError::Ok {
         let mut stats = vdev.stats.lock();
@@ -142,7 +142,7 @@ pub fn disk_psize_to_asize(_vdev: &Vdev, offset: u64) -> u64 {
 // -- Validation --
 
 /// Validate a disk vdev for import.
-pub fn disk_validate(vdev: &mut Vdev, _psize: u64) -> OxideResult<()> {
+pub fn disk_validate(vdev: &Vdev, _psize: u64) -> OxideResult<()> {
     let path = match &vdev.path {
         Some(p) => p,
         None => {
@@ -157,13 +157,4 @@ pub fn disk_validate(vdev: &mut Vdev, _psize: u64) -> OxideResult<()> {
     }
 
     Ok(())
-}
-
-// -- Helper --
-
-fn vdev_set_state(vdev: &mut Vdev, state: VdevState, aux: VdevAux, error: i32) {
-    vdev.prevstate = vdev.state;
-    vdev.state = state;
-    vdev.aux = aux;
-    vdev.open_error = error;
 }

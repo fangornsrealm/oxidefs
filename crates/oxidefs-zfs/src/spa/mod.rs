@@ -12,10 +12,11 @@
 //! `NonZeroU64` internal ids (`flat index + 1`). This mirrors OpenZFS's
 //! `vdev_id` (0-based, pre-order) without requiring `Vdev: Clone`.
 //!
-//! Devices are **borrowed** (`&'a dyn BlockIo`): the caller owns the leaf
-//! devices for the pool's lifetime. (The kernel `Arc` has no
-//! `CoerceUnsized` / unsized `Clone`, so shared `dyn` ownership is not
-//! available; the label I/O surface already takes `&dyn BlockIo`.)
+//! Devices are **owned** (`Arc<dyn BlockIo>`): the pool keeps the leaf
+//! devices alive for its lifetime, exactly as OpenZFS keeps each vdev's
+//! `vd` reference (C `spa->spa_vdev->vd`, refcounted via the vdev
+//! reference API). Callers may keep their own `Arc` to the same device —
+//! see `Arc<dyn BlockIo>::from_concrete` (`oxidefs_kernel::blockio`).
 //!
 //! # Parity notes (pinned to the C reference)
 //!
@@ -73,9 +74,7 @@ pub enum SpaState {
 pub struct SpaFeatures;
 
 /// Storage Pool Abstraction: an open (or closed) pool.
-///
-/// `'a` is the lifetime of the borrowed leaf devices.
-pub struct Spa<'a> {
+pub struct Spa {
     /// Pool name.
     pub name: String,
 
@@ -88,8 +87,9 @@ pub struct Spa<'a> {
     /// Flat pre-order vdev table; index == the C `vdev_id` (root is 0).
     pub vdevs: Vec<Vdev>,
 
-    /// Per-vdev leaf device; `None` for non-leaf entries.
-    pub devices: Vec<Option<&'a dyn BlockIo>>,
+    /// Per-vdev leaf device (shared ownership; the pool keeps the device
+    /// alive); `None` for non-leaf entries.
+    pub devices: Vec<Option<Arc<dyn BlockIo>>>,
 
     /// Per-vdev leaf size in bytes (`psize`); 0 for non-leaf entries.
     pub psizes: Vec<u64>,
@@ -128,7 +128,7 @@ fn guid_from_seed(seed: &str, index: u64) -> u64 {
     }
 }
 
-impl<'a> Spa<'a> {
+impl Spa {
     /// Create a new pool over `leaves` (each `(path, kind, device, psize)`).
     ///
     /// Each leaf kind must be [`VdevKind::Disk`] or [`VdevKind::File`]; one
@@ -142,9 +142,9 @@ impl<'a> Spa<'a> {
     /// odd labels).
     pub fn create(
         name: &str,
-        leaves: Vec<(String, VdevKind, &'a dyn BlockIo, u64)>,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
-    ) -> OxideResult<Spa<'a>> {
+    ) -> OxideResult<Spa> {
         if name.is_empty() || leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -163,7 +163,7 @@ impl<'a> Spa<'a> {
 
         // ── Flat pre-order vdev table (root at index 0) ──────────────
         let mut vdevs: Vec<Vdev> = Vec::new();
-        let mut devices: Vec<Option<&'a dyn BlockIo>> = Vec::new();
+        let mut devices: Vec<Option<Arc<dyn BlockIo>>> = Vec::new();
         let mut psizes: Vec<u64> = Vec::new();
 
         let mut root = Vdev::new_root()?;
@@ -179,7 +179,7 @@ impl<'a> Spa<'a> {
             leaf.top = Some(top_id);
             leaf.parent = Some(root_id);
             vdevs.push(leaf);
-            devices.push(Some(*dev));
+            devices.push(Some(Arc::clone(dev)));
             psizes.push(*psize);
         } else {
             let mut mirror = Vdev::new_mirror()?;
@@ -195,7 +195,7 @@ impl<'a> Spa<'a> {
                 leaf.top = Some(top_id);
                 leaf.parent = Some(top_id);
                 vdevs.push(leaf);
-                devices.push(Some(*dev));
+                devices.push(Some(Arc::clone(dev)));
                 psizes.push(*psize);
             }
 
@@ -217,11 +217,11 @@ impl<'a> Spa<'a> {
 
         // ── Open the vdevs (children before parents) ─────────────
         for i in (0..vdevs.len()).rev() {
-            vdev_open(&mut vdevs[i], psizes[i])?;
+            vdev_open(&vdevs[i], psizes[i])?;
         }
-        propagate_ashift(&mut vdevs);
+        propagate_ashift(&vdevs);
 
-        // ── txg 1 ─────────────────────────────────────────────
+        // ── txg 1 ────────────────────────────────
         let txg = Arc::new(Mutex::new(TxgManager::new(name)));
         let txg_number = txg.lock().open().lock().number;
 
@@ -250,19 +250,20 @@ impl<'a> Spa<'a> {
         // txg forced to 0; a fresh pool has a zeroed uberblock.
         let template = Uberblock::new();
         for i in 0..vdevs.len() {
-            if let Some(dev) = devices[i] {
-                if vdev_label_read_best_config(dev, psizes[i])
+            if let Some(dev) = &devices[i] {
+                if vdev_label_read_best_config(dev.as_ref(), psizes[i])
                     .map_err(zio_err)?
                     .is_some()
                 {
                     return Err(Error::AlreadyExists); // C: EBUSY
                 }
-                vdev_label_init(dev, psizes[i], &config, &template).map_err(zio_err)?;
+                vdev_label_init(dev.as_ref(), psizes[i], &config, &template).map_err(zio_err)?;
             }
         }
         for i in 0..vdevs.len() {
-            if let Some(dev) = devices[i] {
-                vdev_config_sync(dev, psizes[i], vdevs[i].ashift, &config, &ub).map_err(zio_err)?;
+            if let Some(dev) = &devices[i] {
+                vdev_config_sync(dev.as_ref(), psizes[i], vdevs[i].ashift(), &config, &ub)
+                    .map_err(zio_err)?;
             }
         }
 
@@ -285,13 +286,13 @@ impl<'a> Spa<'a> {
     /// Reads the best label config from the first device, rebuilds the vdev
     /// table from `vdev_tree`, matches leaves by path, loads the best
     /// uberblock, and verifies the guid sum (C `BAD_GUID_SUM`).
-    pub fn import(leaves: Vec<(String, &'a dyn BlockIo, u64)>) -> OxideResult<Spa<'a>> {
+    pub fn import(leaves: Vec<(String, Arc<dyn BlockIo>, u64)>) -> OxideResult<Spa> {
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
 
         // ── Best config from the first device (`vdev_label_read_config`)
-        let config = vdev_label_read_best_config(leaves[0].1, leaves[0].2)
+        let config = vdev_label_read_best_config(leaves[0].1.as_ref(), leaves[0].2)
             .map_err(zio_err)?
             .ok_or(Error::PoolNotFound)?;
 
@@ -303,7 +304,7 @@ impl<'a> Spa<'a> {
 
         // ── Rebuild the flat pre-order table ──────────────────────────
         let mut vdevs: Vec<Vdev> = Vec::new();
-        let mut devices: Vec<Option<&'a dyn BlockIo>> = Vec::new();
+        let mut devices: Vec<Option<Arc<dyn BlockIo>>> = Vec::new();
         let mut psizes: Vec<u64> = Vec::new();
 
         if tree.get_string("type") == Some("root") {
@@ -339,16 +340,17 @@ impl<'a> Spa<'a> {
 
         // ── Open the vdevs (children before parents) ─────────────
         for i in (0..vdevs.len()).rev() {
-            vdev_open(&mut vdevs[i], psizes[i])?;
+            vdev_open(&vdevs[i], psizes[i])?;
         }
-        propagate_ashift(&mut vdevs);
+        propagate_ashift(&vdevs);
 
         // ── Best uberblock across all leaves (`vdev_uberblock_load`) ─
         let mut ub = None;
         for i in 0..vdevs.len() {
-            if let Some(dev) = devices[i] {
+            if let Some(dev) = &devices[i] {
                 if let Some(candidate) =
-                    vdev_uberblock_load(dev, psizes[i], vdevs[i].ashift).map_err(zio_err)?
+                    vdev_uberblock_load(dev.as_ref(), psizes[i], vdevs[i].ashift())
+                        .map_err(zio_err)?
                 {
                     if ub.as_ref().map_or(true, |b| {
                         Uberblock::compare(&candidate, b) > Ordering::Equal
@@ -413,9 +415,15 @@ impl<'a> Spa<'a> {
 
         let result = (|| -> OxideResult<()> {
             for i in 0..self.vdevs.len() {
-                if let Some(dev) = self.devices[i] {
-                    vdev_config_sync(dev, self.psizes[i], self.vdevs[i].ashift, &config, &ub)
-                        .map_err(zio_err)?;
+                if let Some(dev) = &self.devices[i] {
+                    vdev_config_sync(
+                        dev.as_ref(),
+                        self.psizes[i],
+                        self.vdevs[i].ashift(),
+                        &config,
+                        &ub,
+                    )
+                    .map_err(zio_err)?;
                 }
             }
             Ok(())
@@ -436,7 +444,7 @@ impl<'a> Spa<'a> {
 
         // Close children before parents (pre-order reversed).
         for i in (0..self.vdevs.len()).rev() {
-            vdev_close(&mut self.vdevs[i])?;
+            vdev_close(&self.vdevs[i])?;
         }
 
         self.state = SpaState::Closed;
@@ -452,8 +460,8 @@ impl<'a> Spa<'a> {
         }
 
         for i in 0..self.vdevs.len() {
-            if let Some(dev) = self.devices[i] {
-                vdev_label_clear(dev, self.psizes[i]).map_err(zio_err)?;
+            if let Some(dev) = &self.devices[i] {
+                vdev_label_clear(dev.as_ref(), self.psizes[i]).map_err(zio_err)?;
             }
         }
 
@@ -493,7 +501,7 @@ fn new_leaf(kind: VdevKind, path: &str, guid: u64) -> OxideResult<Vdev> {
 /// Set internal vdevs' `ashift` from their children, mirroring C
 /// `vdev_open` (`logical_ashift = MAX(children)` fed back to mirror/root
 /// parents by `vdev_mirror_open` / `vdev_root_open`).
-fn propagate_ashift(vdevs: &mut [Vdev]) {
+fn propagate_ashift(vdevs: &[Vdev]) {
     for i in (0..vdevs.len()).rev() {
         if vdevs[i].children.is_empty() {
             continue;
@@ -501,19 +509,19 @@ fn propagate_ashift(vdevs: &mut [Vdev]) {
         let max_child = vdevs[i]
             .children
             .iter()
-            .map(|c| vdevs[c.get() as usize - 1].ashift)
+            .map(|c| vdevs[c.get() as usize - 1].ashift())
             .max()
             .unwrap_or(0);
-        vdevs[i].ashift = vdevs[i].ashift.max(max_child);
+        vdevs[i].set_ashift(vdevs[i].ashift().max(max_child));
     }
 }
 
-fn build_node<'a>(
+fn build_node(
     node: &Nvlist,
     parent_id: Option<NonZeroU64>,
-    leaves: &[(String, &'a dyn BlockIo, u64)],
+    leaves: &[(String, Arc<dyn BlockIo>, u64)],
     vdevs: &mut Vec<Vdev>,
-    devices: &mut Vec<Option<&'a dyn BlockIo>>,
+    devices: &mut Vec<Option<Arc<dyn BlockIo>>>,
     psizes: &mut Vec<u64>,
 ) -> OxideResult<NonZeroU64> {
     let kind = match node.get_string("type").and_then(VdevKind::from_name) {
@@ -552,7 +560,7 @@ fn build_node<'a>(
     vdevs.push(vd);
     if is_leaf {
         if let Some((_, dev, psize)) = leaves.iter().find(|(p, _, _)| p.as_str() == path) {
-            devices.push(Some(*dev));
+            devices.push(Some(Arc::clone(dev)));
             psizes.push(*psize);
         } else {
             devices.push(None);
@@ -590,6 +598,13 @@ fn build_node<'a>(
 mod tests {
     use super::*;
     use oxidefs_kernel::blockio::{BlockIo, BlockIoError, FileBlockIo};
+    use oxidefs_kernel::sync::Arc;
+
+    /// Wrap a concrete device in the shared-ownership surface the pool
+    /// takes (`Arc<dyn BlockIo>`).
+    fn dev_arc(io: impl BlockIo + 'static) -> Arc<dyn BlockIo> {
+        Arc::from_concrete(Arc::new(io))
+    }
 
     /// An in-memory [`BlockIo`] backed by a byte vector (a full device).
     struct MemDevice {
@@ -653,15 +668,10 @@ mod tests {
 
     #[test]
     fn create_single_disk_pool() {
-        let dev = MemDevice::new(PSIZE);
+        let dev = dev_arc(MemDevice::new(PSIZE));
         let spa = Spa::create(
             "tank",
-            vec![(
-                "disk0".to_string(),
-                VdevKind::Disk,
-                &dev as &dyn BlockIo,
-                PSIZE,
-            )],
+            vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
             &FixedTime(T0),
         )
         .unwrap();
@@ -687,13 +697,17 @@ mod tests {
         assert_eq!(spa.guid, spa.vdevs[0].guid);
 
         // On-disk uberblock: txg 1, matching guid sum.
-        let ub = vdev_uberblock_load(&dev, PSIZE, 12).unwrap().unwrap();
+        let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 12)
+            .unwrap()
+            .unwrap();
         assert_eq!(ub.ub_txg, 1);
         assert_eq!(ub.ub_guid_sum, spa.vdevs[0].guid_sum);
         assert_eq!(ub.ub_software_version, crate::vdev::label::SPA_VERSION);
 
         // Config label: txg 1, root-shaped tree.
-        let cfg = vdev_label_read_best_config(&dev, PSIZE).unwrap().unwrap();
+        let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .unwrap();
         assert_eq!(cfg.get_u64("txg").unwrap(), 1);
         assert_eq!(cfg.get_u64("create_txg").unwrap(), 1);
         assert_eq!(
@@ -705,23 +719,13 @@ mod tests {
 
     #[test]
     fn create_mirror_pool_and_import() {
-        let d1 = MemDevice::new(PSIZE);
-        let d2 = MemDevice::new(PSIZE);
+        let d1 = dev_arc(MemDevice::new(PSIZE));
+        let d2 = dev_arc(MemDevice::new(PSIZE));
         let spa = Spa::create(
             "mirror",
             vec![
-                (
-                    "disk1".to_string(),
-                    VdevKind::Disk,
-                    &d1 as &dyn BlockIo,
-                    PSIZE,
-                ),
-                (
-                    "disk2".to_string(),
-                    VdevKind::Disk,
-                    &d2 as &dyn BlockIo,
-                    PSIZE,
-                ),
+                ("disk1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
+                ("disk2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
             ],
             &FixedTime(T0),
         )
@@ -749,8 +753,8 @@ mod tests {
 
         // Import from the same devices (same paths).
         let imported = Spa::import(vec![
-            ("disk1".to_string(), &d1 as &dyn BlockIo, PSIZE),
-            ("disk2".to_string(), &d2 as &dyn BlockIo, PSIZE),
+            ("disk1".to_string(), d1, PSIZE),
+            ("disk2".to_string(), d2, PSIZE),
         ])
         .unwrap();
         assert_eq!(imported.state, SpaState::Open);
@@ -765,13 +769,8 @@ mod tests {
 
     #[test]
     fn create_refuses_in_use_device() {
-        let dev = MemDevice::new(PSIZE);
-        let leaves = vec![(
-            "dup".to_string(),
-            VdevKind::Disk,
-            &dev as &dyn BlockIo,
-            PSIZE,
-        )];
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let leaves = vec![("dup".to_string(), VdevKind::Disk, dev, PSIZE)];
         let spa = Spa::create("used", leaves.clone(), &FixedTime(T0)).unwrap();
         drop(spa);
         let again = Spa::create("other", leaves, &FixedTime(T0));
@@ -780,22 +779,12 @@ mod tests {
 
     #[test]
     fn create_catches_duplicate_leaf_in_one_call() {
-        let dev = MemDevice::new(PSIZE);
+        let dev = dev_arc(MemDevice::new(PSIZE));
         let dup = Spa::create(
             "dup",
             vec![
-                (
-                    "dup2".to_string(),
-                    VdevKind::Disk,
-                    &dev as &dyn BlockIo,
-                    PSIZE,
-                ),
-                (
-                    "dup2".to_string(),
-                    VdevKind::Disk,
-                    &dev as &dyn BlockIo,
-                    PSIZE,
-                ),
+                ("dup2".to_string(), VdevKind::Disk, dev.clone(), PSIZE),
+                ("dup2".to_string(), VdevKind::Disk, dev.clone(), PSIZE),
             ],
             &FixedTime(T0),
         );
@@ -804,15 +793,10 @@ mod tests {
 
     #[test]
     fn sync_writes_current_txg() {
-        let dev = MemDevice::new(PSIZE);
+        let dev = dev_arc(MemDevice::new(PSIZE));
         let mut spa = Spa::create(
             "synctank",
-            vec![(
-                "sync".to_string(),
-                VdevKind::Disk,
-                &dev as &dyn BlockIo,
-                PSIZE,
-            )],
+            vec![("sync".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
             &FixedTime(T0),
         )
         .unwrap();
@@ -821,53 +805,47 @@ mod tests {
         spa.txg.lock().open();
         spa.sync(&FixedTime(T1)).unwrap();
 
-        let ub = vdev_uberblock_load(&dev, PSIZE, 12).unwrap().unwrap();
+        let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 12)
+            .unwrap()
+            .unwrap();
         assert_eq!(ub.ub_txg, 2);
         assert_eq!(ub.ub_timestamp, T1 / NANOS_PER_SEC);
         assert_eq!(ub.ub_guid_sum, spa.vdevs[0].guid_sum);
 
-        let cfg = vdev_label_read_best_config(&dev, PSIZE).unwrap().unwrap();
+        let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .unwrap();
         assert_eq!(cfg.get_u64("txg").unwrap(), 2);
         assert_eq!(cfg.get_string("name").unwrap(), "synctank");
     }
 
     #[test]
     fn export_closes_and_blocks_ops() {
-        let dev = MemDevice::new(PSIZE);
+        let dev = dev_arc(MemDevice::new(PSIZE));
         let mut spa = Spa::create(
             "exp",
-            vec![(
-                "exp".to_string(),
-                VdevKind::Disk,
-                &dev as &dyn BlockIo,
-                PSIZE,
-            )],
+            vec![("exp".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
             &FixedTime(T0),
         )
         .unwrap();
 
         spa.export().unwrap();
         assert_eq!(spa.state, SpaState::Closed);
-        assert_eq!(spa.vdevs[1].state, crate::vdev::VdevState::Closed);
+        assert_eq!(spa.vdevs[1].state(), crate::vdev::VdevState::Closed);
         assert!(matches!(spa.sync(&FixedTime(T1)), Err(Error::NotPermitted)));
         assert!(matches!(spa.destroy(), Err(Error::NotPermitted)));
 
         // The pool can still be imported afterwards.
-        let imported = Spa::import(vec![("exp".to_string(), &dev as &dyn BlockIo, PSIZE)]).unwrap();
+        let imported = Spa::import(vec![("exp".to_string(), dev, PSIZE)]).unwrap();
         assert_eq!(imported.state, SpaState::Open);
     }
 
     #[test]
     fn destroy_clears_labels() {
-        let dev = MemDevice::new(PSIZE);
+        let dev = dev_arc(MemDevice::new(PSIZE));
         let mut spa = Spa::create(
             "dst",
-            vec![(
-                "dst".to_string(),
-                VdevKind::Disk,
-                &dev as &dyn BlockIo,
-                PSIZE,
-            )],
+            vec![("dst".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
             &FixedTime(T0),
         )
         .unwrap();
@@ -876,33 +854,27 @@ mod tests {
         assert_eq!(spa.state, SpaState::Closed);
 
         // All four labels of the leaf are wiped.
-        assert!(vdev_label_read_best_config(&dev, PSIZE).unwrap().is_none());
-        assert!(vdev_uberblock_load(&dev, PSIZE, 12).unwrap().is_none());
+        assert!(vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .is_none());
+        assert!(vdev_uberblock_load(dev.as_ref(), PSIZE, 12)
+            .unwrap()
+            .is_none());
 
         // ...so the pool is gone.
-        let gone = Spa::import(vec![("dst".to_string(), &dev as &dyn BlockIo, PSIZE)]);
+        let gone = Spa::import(vec![("dst".to_string(), dev, PSIZE)]);
         assert!(matches!(gone, Err(Error::PoolNotFound)));
     }
 
     #[test]
     fn status_shape() {
-        let d1 = MemDevice::new(PSIZE);
-        let d2 = MemDevice::new(PSIZE);
+        let d1 = dev_arc(MemDevice::new(PSIZE));
+        let d2 = dev_arc(MemDevice::new(PSIZE));
         let spa = Spa::create(
             "shape",
             vec![
-                (
-                    "diskA".to_string(),
-                    VdevKind::Disk,
-                    &d1 as &dyn BlockIo,
-                    PSIZE,
-                ),
-                (
-                    "diskB".to_string(),
-                    VdevKind::Disk,
-                    &d2 as &dyn BlockIo,
-                    PSIZE,
-                ),
+                ("diskA".to_string(), VdevKind::Disk, d1, PSIZE),
+                ("diskB".to_string(), VdevKind::Disk, d2, PSIZE),
             ],
             &FixedTime(T0),
         )
@@ -942,15 +914,10 @@ mod tests {
 
     #[test]
     fn import_rejects_bad_guid_sum() {
-        let dev = MemDevice::new(PSIZE);
+        let dev = dev_arc(MemDevice::new(PSIZE));
         let mut spa = Spa::create(
             "badsum",
-            vec![(
-                "badsum".to_string(),
-                VdevKind::Disk,
-                &dev as &dyn BlockIo,
-                PSIZE,
-            )],
+            vec![("badsum".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
             &FixedTime(T0),
         )
         .unwrap();
@@ -959,11 +926,11 @@ mod tests {
         let mut ub = spa.uberblock.take().unwrap();
         ub.ub_guid_sum = 0xDEAD_BEEF;
         for _ in 0..4 {
-            crate::vdev::label::vdev_uberblock_sync(&dev, PSIZE, 12, &ub).unwrap();
+            crate::vdev::label::vdev_uberblock_sync(dev.as_ref(), PSIZE, 12, &ub).unwrap();
         }
         drop(spa);
 
-        let imported = Spa::import(vec![("badsum".to_string(), &dev as &dyn BlockIo, PSIZE)]);
+        let imported = Spa::import(vec![("badsum".to_string(), dev, PSIZE)]);
         assert!(matches!(imported, Err(Error::Corrupt)));
     }
 
@@ -991,16 +958,11 @@ mod tests {
         let path = temp_img("filepool");
         let path_str = path.display().to_string();
         pre_size(&path, PSIZE);
-        let dev = FileBlockIo::open(&path, 4096).unwrap();
+        let dev = dev_arc(FileBlockIo::open(&path, 4096).unwrap());
 
         let spa = Spa::create(
             "filepool",
-            vec![(
-                path_str.clone(),
-                VdevKind::File,
-                &dev as &dyn BlockIo,
-                PSIZE,
-            )],
+            vec![(path_str.clone(), VdevKind::File, dev.clone(), PSIZE)],
             &FixedTime(T0),
         )
         .unwrap();
@@ -1008,21 +970,21 @@ mod tests {
         // File leaf: real geometry from the real psize (unlike the disk stub).
         assert_eq!(spa.vdevs.len(), 2);
         assert!(matches!(spa.vdevs[1].kind, VdevKind::File));
-        assert_eq!(spa.vdevs[1].state, crate::vdev::VdevState::Healthy);
-        assert_eq!(spa.vdevs[1].ashift, 9); // SPA_MINBLOCKSHIFT (512B), not the disk default
+        assert_eq!(spa.vdevs[1].state(), crate::vdev::VdevState::Healthy);
+        assert_eq!(spa.vdevs[1].ashift(), 9); // SPA_MINBLOCKSHIFT (512B), not the disk default
         assert_eq!(
-            spa.vdevs[1].meta_size,
+            spa.vdevs[1].meta_size(),
             PSIZE - crate::vdev::VDEV_LABEL_START_SIZE
         );
 
         // Labels landed in all four slots.
         for l in 0..4 {
-            let cfg = crate::vdev::label::vdev_label_read_config(&dev, PSIZE, l).unwrap();
+            let cfg = crate::vdev::label::vdev_label_read_config(dev.as_ref(), PSIZE, l).unwrap();
             assert!(cfg.is_some(), "label {l} must carry the config");
         }
 
         // Import over the *same file*: identity + kind must survive.
-        let imported = Spa::import(vec![(path_str.clone(), &dev as &dyn BlockIo, PSIZE)]).unwrap();
+        let imported = Spa::import(vec![(path_str.clone(), dev.clone(), PSIZE)]).unwrap();
         assert_eq!(imported.state, SpaState::Open);
         assert_eq!(imported.name, "filepool");
         assert_eq!(imported.guid, spa.guid);
@@ -1031,7 +993,7 @@ mod tests {
             "a file vdev must stay a file vdev across import"
         );
         assert_eq!(imported.vdevs[1].path, Some(path_str.clone()));
-        assert_eq!(imported.vdevs[1].state, crate::vdev::VdevState::Healthy);
+        assert_eq!(imported.vdevs[1].state(), crate::vdev::VdevState::Healthy);
         assert_eq!(imported.create_txg, 1);
         let ub = imported.uberblock.as_ref().unwrap();
         assert_eq!(ub.ub_txg, 1);
@@ -1059,15 +1021,10 @@ mod tests {
         // Process A: create, sync, export, drop everything (closes the fd).
         {
             pre_size(&path, PSIZE);
-            let dev = FileBlockIo::open(&path, 4096).unwrap();
+            let dev = dev_arc(FileBlockIo::open(&path, 4096).unwrap());
             let mut spa = Spa::create(
                 "persist",
-                vec![(
-                    path_str.clone(),
-                    VdevKind::File,
-                    &dev as &dyn BlockIo,
-                    PSIZE,
-                )],
+                vec![(path_str.clone(), VdevKind::File, dev.clone(), PSIZE)],
                 &FixedTime(T0),
             )
             .unwrap();
@@ -1079,13 +1036,13 @@ mod tests {
         }
 
         // Process B: open the same file fresh and import.
-        let dev2 = FileBlockIo::open(&path, 4096).unwrap();
-        let imported = Spa::import(vec![(path_str.clone(), &dev2 as &dyn BlockIo, PSIZE)]).unwrap();
+        let dev2 = dev_arc(FileBlockIo::open(&path, 4096).unwrap());
+        let imported = Spa::import(vec![(path_str.clone(), dev2, PSIZE)]).unwrap();
         assert_eq!(imported.name, "persist");
         assert!(matches!(imported.vdevs[1].kind, VdevKind::File));
-        assert_eq!(imported.vdevs[1].state, crate::vdev::VdevState::Healthy);
+        assert_eq!(imported.vdevs[1].state(), crate::vdev::VdevState::Healthy);
         assert_eq!(
-            imported.vdevs[1].meta_size,
+            imported.vdevs[1].meta_size(),
             PSIZE - crate::vdev::VDEV_LABEL_START_SIZE
         );
         assert_eq!(imported.uberblock.unwrap().ub_txg, 2);
@@ -1098,7 +1055,7 @@ mod tests {
         let path = temp_img("filetoo_small");
         let small = 1 * 1024 * 1024;
         pre_size(&path, small);
-        let dev = FileBlockIo::open(&path, 4096).unwrap();
+        let dev = dev_arc(FileBlockIo::open(&path, 4096).unwrap());
 
         // Below FILE_MIN_SIZE (label start + end regions): refuse to create.
         let result = Spa::create(
@@ -1106,7 +1063,7 @@ mod tests {
             vec![(
                 path.display().to_string(),
                 VdevKind::File,
-                &dev as &dyn BlockIo,
+                dev.clone(),
                 small,
             )],
             &FixedTime(T0),
@@ -1114,24 +1071,21 @@ mod tests {
         assert!(result.is_err());
 
         // ...and it left no labels behind.
-        assert!(crate::vdev::label::vdev_label_read_best_config(&dev, small)
-            .unwrap()
-            .is_none());
+        assert!(
+            crate::vdev::label::vdev_label_read_best_config(dev.as_ref(), small)
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn create_rejects_non_leaf_kinds() {
-        let dev = MemDevice::new(PSIZE);
+        let dev = dev_arc(MemDevice::new(PSIZE));
         let result = Spa::create(
             "badkind",
-            vec![(
-                "raidz0".to_string(),
-                VdevKind::Raidz,
-                &dev as &dyn BlockIo,
-                PSIZE,
-            )],
+            vec![("raidz0".to_string(), VdevKind::Raidz, dev, PSIZE)],
             &FixedTime(T0),
         );
         assert!(matches!(result, Err(Error::NotSupported)));

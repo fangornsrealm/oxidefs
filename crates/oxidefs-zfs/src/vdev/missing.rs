@@ -4,7 +4,7 @@
 //! topology placeholders (hole). They parse but are never opened as a
 //! device and are non-allocatable.
 
-use super::{Vdev, VdevAux, VdevKind, VdevState};
+use super::{Vdev, VdevKind, VdevState};
 use alloc::vec::Vec;
 use oxidefs_core::OxideResult;
 
@@ -16,17 +16,14 @@ pub fn missing_new(guid: u64) -> OxideResult<Vdev> {
         guid_sum: 0,
         orig_guid: 0,
         path: None,
-        state: VdevState::Offline,
-        prevstate: VdevState::Offline,
-        aux: VdevAux::None,
-        open_error: 0,
-        ashift: 0,
+        r#dyn: oxidefs_kernel::sync::Mutex::new(super::VdevDyn {
+            state: VdevState::Offline,
+            prevstate: VdevState::Offline,
+            ..Default::default()
+        }),
         top: None,
         parent: None,
         children: Vec::new(),
-        meta_size: 0,
-        min_asize: 0,
-        metaslab: None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
@@ -40,17 +37,14 @@ pub fn hole_new(guid: u64) -> OxideResult<Vdev> {
         guid_sum: 0,
         orig_guid: 0,
         path: None,
-        state: VdevState::Offline,
-        prevstate: VdevState::Offline,
-        aux: VdevAux::None,
-        open_error: 0,
-        ashift: 0,
+        r#dyn: oxidefs_kernel::sync::Mutex::new(super::VdevDyn {
+            state: VdevState::Offline,
+            prevstate: VdevState::Offline,
+            ..Default::default()
+        }),
         top: None,
         parent: None,
         children: Vec::new(),
-        meta_size: 0,
-        min_asize: 0,
-        metaslab: None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
@@ -84,13 +78,13 @@ mod tests {
     fn missing_new_creates_vdev() {
         let vdev = missing_new(12345).unwrap();
         assert_eq!(vdev.kind, VdevKind::Missing);
-        assert_eq!(vdev.state, VdevState::Offline);
+        assert_eq!(vdev.state(), VdevState::Offline);
     }
 
     #[test]
     fn hole_new_creates_vdev() {
         let vdev = hole_new(12345).unwrap();
         assert_eq!(vdev.kind, VdevKind::Hole);
-        assert_eq!(vdev.state, VdevState::Offline);
+        assert_eq!(vdev.state(), VdevState::Offline);
     }
 }

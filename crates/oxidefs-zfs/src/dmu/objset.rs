@@ -14,8 +14,9 @@
 //! - **durable** — the [`ObjsetRecord`] in the superblock's registry
 //!   (`blocksize`, `quota`, `used`, the `objid → dnode offset` object registry)
 //!   + each dnode's 512-byte record on the vdev;
-//! - **in-memory** — the `objid → Dnode` map (C `os_dnodes`) with its B-tree
-//!   block maps, rebuilt from disk on [`Self::open`].
+//! - **in-memory** — the `objid → Arc<Dnode>` map (C `os_dnodes`: one shared
+//!   dnode per object — audit §3) with its B-tree block maps, rebuilt from
+//!   disk on [`Self::open`].
 //!
 //! [`Self::create`] starts a fresh pool and registers the objset (an already
 //! open handle); [`Self::open`] rebuilds the dnodes from the durable state
@@ -40,6 +41,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
 use crate::dmu::dnode::{ot, zio_err, Dnode, SPA_MAXBLOCKSIZE};
@@ -61,8 +63,9 @@ pub struct Objset {
     id: u64,
     /// The pool superblock (single source of truth for the record + space).
     sb: DmuSuperblock,
-    /// The in-memory dnodes: `objid → Dnode` (C `os_dnodes`).
-    dnodes: BTreeMap<u64, Dnode>,
+    /// The in-memory dnodes: `objid → Arc<Dnode>` (C `os_dnodes`; the shared
+    /// dnode every dbuf / tx of the object names — audit §3).
+    dnodes: BTreeMap<u64, Arc<Dnode>>,
     /// Open holds (C `os_hold`).
     holds: AtomicUsize,
 }
@@ -161,6 +164,10 @@ impl Objset {
     /// durably in the crash-consistent order (data → interior → dnode record →
     /// superblock). The dnode is allocated on first use (C `THT_NEWOBJECT`).
     ///
+    /// The write runs against the **shared** dnode handle (C: the same
+    /// `dnode_t *` the objset registry, the tx's holds, and every dbuf name)
+    /// — no value copy is made (audit §3).
+    ///
     /// # Errors
     ///
     /// - [`Error::NoSpaceLeft`] — the pool is full;
@@ -174,12 +181,14 @@ impl Objset {
         arc: &ArcCache,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        // Load (or allocate) the dnode into an owned local so the commit can
-        // run against `&mut self.sb` without a self-referential borrow.
-        let mut dn = if let Some(dn) = self.dnodes.remove(&objid) {
-            dn
+        // The shared dnode handle (C: the `os_dnodes` registry hands out the
+        // same `dnode_t *`; the commit below is `dnode_t` methods on it).
+        let dn = if let Some(dn) = self.dnodes.get(&objid) {
+            Arc::clone(dn)
         } else {
-            self.allocate_dnode(objid, txg)?
+            let dn = self.allocate_dnode(objid, txg)?;
+            self.dnodes.insert(objid, Arc::clone(&dn));
+            dn
         };
 
         // Reserve the block slot (C `dnode_alloc_block`), then make it durable.
@@ -190,16 +199,15 @@ impl Objset {
         // interior block for a two-level tree (a one-level tree has none).
         let mut dirty = BTreeSet::new();
         dirty.insert((0, blkid));
-        if dn.bptree.top_level() >= 1 {
+        if dn.top_level() >= 1 {
             dirty.insert((1, Dnode::top_of(blkid)));
         }
         dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)?;
 
-        // Capture the dnode record, re-store the dnode, and refresh `used`
-        // before the superblock so the durable record reflects the write.
-        let dnode_bytes = dn.phys.to_bytes();
+        // Capture the dnode record, and refresh `used`, before the superblock
+        // so the durable record reflects the write.
+        let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        self.dnodes.insert(objid, dn);
         self.refresh_used();
 
         // The dnode record, then the superblock (crash-consistent order).
@@ -208,9 +216,12 @@ impl Objset {
         Ok(())
     }
 
-    /// Read block `blkid` of object `objid` (C `dmu_read`): an unallocated
-    /// (hole) block reads as zeros of the objset's block size; otherwise the
-    /// block is read through the ARC (device on a miss, checksum verified).
+    /// Read block `blkid` of object `objid` (C `dmu_read`): a **staged**
+    /// write (held on the shared dnode by a `Tx` or another dbuf) is
+    /// returned without I/O — the C `dmu_read` → `db_dirty` write-coherence
+    /// path (audit §3); an unallocated (hole) block reads as zeros of the
+    /// objset's block size; otherwise the block is read through the ARC
+    /// (device on a miss, checksum verified).
     ///
     /// # Errors
     ///
@@ -233,10 +244,13 @@ impl Objset {
                 .ok_or(Error::NotFound)?;
             self.load_dnode(objid, offset, arc, txg, executor)?;
         }
-        let dn = self.dnodes.get(&objid).expect("dnode just loaded");
-        let bp = dn.bptree.get(0, blkid).copied().unwrap_or(BlkPtr::ZERO);
+        let dn = self.dnodes.get(&objid).expect("dnode just loaded").clone();
+        if let Some(data) = dn.staged_data(0, blkid) {
+            return Ok(data);
+        }
+        let bp = dn.block(0, blkid).unwrap_or(BlkPtr::ZERO);
         if bp.is_hole() {
-            return Ok(vec![0u8; dn.phys.dblksz() as usize]);
+            return Ok(vec![0u8; dn.dblksz() as usize]);
         }
         arc.read(dn.bookmark(0, blkid), &bp, txg, executor)
             .map_err(zio_err)
@@ -353,18 +367,19 @@ impl Objset {
     }
 
     /// Allocate a fresh dnode for `objid` (C `dnode_allocate`): reserve pool
-    /// space for its 512-byte record and register it in the durable record.
-    fn allocate_dnode(&mut self, objid: u64, txg: Txg) -> OxideResult<Dnode> {
+    /// space for its 512-byte record and register it in the durable record,
+    /// behind the shared handle every holder of the object will name.
+    fn allocate_dnode(&mut self, objid: u64, txg: Txg) -> OxideResult<Arc<Dnode>> {
         let offset = self.sb.alloc_block(DNODE_BYTES)?;
         let blocksize = self.record().blocksize;
-        let mut dn = Dnode::new(self.id, objid, offset);
+        let dn = Dnode::new(self.id, objid, offset);
         dn.allocate(txg, ot::PLAIN_FILE_CONTENTS, blocksize, ot::NONE, 0)?;
         self.record_mut().objects.insert(objid, offset);
-        Ok(dn)
+        Ok(Arc::new(dn))
     }
 
     /// Load one dnode from disk (record + block map) into the map (C
-    /// `dnode_hold`).
+    /// `dnode_hold`), behind the shared handle.
     fn load_dnode(
         &mut self,
         objid: u64,
@@ -375,9 +390,9 @@ impl Objset {
     ) -> OxideResult<()> {
         let bytes = read_raw(offset, DNODE_MIN_SIZE, txg, executor)?;
         let phys = DnodePhys::from_bytes(&bytes);
-        let mut dn = Dnode::from_phys(self.id, objid, offset, phys);
+        let dn = Dnode::from_phys(self.id, objid, offset, phys);
         dn.load_blocks(arc, txg, executor)?;
-        self.dnodes.insert(objid, dn);
+        self.dnodes.insert(objid, Arc::new(dn));
         Ok(())
     }
 }
@@ -611,6 +626,43 @@ mod tests {
         assert!(
             matches!(Objset::open(sb, &a, 99, TXG, &dev), Err(Error::NotFound)),
             "opening an unregistered objset must fail"
+        );
+    }
+
+    // -- performance (write → read throughput on the shared-handle path) ----
+
+    #[test]
+    fn perf_write_read_throughput() {
+        // 1000 sequential 4 KiB write+read round-trips through the shared
+        // dnode (the audit §3 path: `Objset::write`/`read` against the
+        // `Arc<Dnode>`). Objects hold up to 96 blocks (the C two-level
+        // extent), so the writes spread across ~11 objects and exercise the
+        // interior serialization too. Loose bound — this is a regression
+        // detector (an O(N²) blowup or accidental re-copy), not a benchmark.
+        const N: u64 = 1000;
+        const PER_OBJ: u64 = 96; // the per-object block capacity
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let start = std::time::Instant::now();
+        for i in 0..N {
+            let objid = 200 + i / PER_OBJ;
+            let blkid = i % PER_OBJ;
+            os.write(objid, blkid, vec![i as u8; DBLKSZ as usize], TXG, &a, &dev)
+                .unwrap_or_else(|e| panic!("write {objid}:{blkid}: {e:?}"));
+        }
+        for i in 0..N {
+            let objid = 200 + i / PER_OBJ;
+            let blkid = i % PER_OBJ;
+            let back = os
+                .read(objid, blkid, TXG, &a, &dev)
+                .unwrap_or_else(|e| panic!("read {objid}:{blkid}: {e:?}"));
+            assert_eq!(back[0], i as u8, "block content");
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{N} write+read pairs took {elapsed:?}"
         );
     }
 }

@@ -15,14 +15,13 @@ use super::{Vdev, VdevAux, VdevState};
 use crate::io::error::ZioError;
 use crate::io::types::ZioType;
 use crate::io::{Zio, ZioWaitType};
-use alloc::vec::Vec;
 use oxidefs_core::Txg;
 use oxidefs_core::{Error, OxideResult};
 use oxidefs_kernel::sync::Arc;
 
 /// Check if a mirror leg is readable (online and not rebuilding).
 pub fn mirror_child_readable(vdev: &Vdev) -> bool {
-    vdev.state == VdevState::Healthy || vdev.state == VdevState::Degraded
+    vdev.state() == VdevState::Healthy || vdev.state() == VdevState::Degraded
 }
 
 /// Select a physical offset for a specific leg of the mirror.
@@ -43,7 +42,7 @@ pub fn mirror_child_missing(_leg: &Vdev, _size: u64) -> bool {
 /// - All legs healthy → HEALTHY
 /// - At least one leg usable, some not → DEGRADED
 /// - No usable leg → FAULTED
-pub fn mirror_state_change(_mirror: &mut Vdev, children: &[&Vdev]) -> VdevState {
+pub fn mirror_state_change(_mirror: &Vdev, children: &[Vdev]) -> VdevState {
     if children.is_empty() {
         return VdevState::Closed;
     }
@@ -52,10 +51,10 @@ pub fn mirror_state_change(_mirror: &mut Vdev, children: &[&Vdev]) -> VdevState 
     let mut usable_count = 0;
 
     for child in children {
-        if child.state == VdevState::Healthy {
+        if child.state() == VdevState::Healthy {
             healthy_count += 1;
         }
-        if child.state == VdevState::Healthy || child.state == VdevState::Degraded {
+        if child.state() == VdevState::Healthy || child.state() == VdevState::Degraded {
             usable_count += 1;
         }
     }
@@ -79,9 +78,9 @@ pub fn mirror_state_change(_mirror: &mut Vdev, children: &[&Vdev]) -> VdevState 
 ///
 /// After execution, check `zio.error()` for the result.
 pub fn mirror_io_start(
-    mirror: &mut Vdev,
+    mirror: &Vdev,
     zio: &mut Arc<Zio>,
-    children: &mut [&mut Vdev],
+    children: &[Vdev],
     executor: &impl crate::io::ZioExecutor,
 ) -> OxideResult<()> {
     let is_write = zio.op() == ZioType::Write;
@@ -95,7 +94,7 @@ pub fn mirror_io_start(
 
     let mut any_child_started = false;
 
-    for child in &mut *children {
+    for child in children {
         if !mirror_child_readable(child) {
             continue;
         }
@@ -187,22 +186,21 @@ pub fn mirror_io_start(
 }
 
 /// Open the mirror vdev (opens children).
-pub fn mirror_open(mirror: &mut Vdev, children: &mut [&mut Vdev]) -> OxideResult<()> {
-    for child in &mut *children {
+pub fn mirror_open(mirror: &Vdev, children: &[Vdev]) -> OxideResult<()> {
+    for child in children {
         // psize 0: the MVP mirror legs are disk stubs that ignore it (a file
         // leg opened through this path would need the caller's real psize).
         super::vdev_open(child, 0)?;
     }
 
-    let child_refs: Vec<&Vdev> = children.iter().map(|c| *c as &Vdev).collect();
-    let state = mirror_state_change(mirror, &child_refs);
+    let state = mirror_state_change(mirror, children);
     super::vdev_set_state(mirror, state, VdevAux::None, 0);
     Ok(())
 }
 
 /// Close the mirror vdev (closes children).
-pub fn mirror_close(mirror: &mut Vdev, children: &mut [&mut Vdev]) -> OxideResult<()> {
-    for child in &mut *children {
+pub fn mirror_close(mirror: &Vdev, children: &[Vdev]) -> OxideResult<()> {
+    for child in children {
         super::vdev_close(child)?;
     }
 
@@ -218,8 +216,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     fn make_mirror_child(id: u64, path: &str) -> Vdev {
-        let mut v = Vdev::new_disk(path, id).unwrap();
-        v.state = VdevState::Healthy;
+        let v = Vdev::new_disk(path, id).unwrap();
+        v.set_state(VdevState::Healthy, VdevAux::None, 0);
         v
     }
 
@@ -239,53 +237,49 @@ mod tests {
 
     #[test]
     fn mirror_state_all_healthy() {
-        let (mut mirror, children) = make_mirror_with_children(2);
-        let child_refs: Vec<&Vdev> = children.iter().map(|c| c as &Vdev).collect();
-        let state = mirror_state_change(&mut mirror, &child_refs);
+        let (mirror, children) = make_mirror_with_children(2);
+        let state = mirror_state_change(&mirror, &children);
         assert_eq!(state, VdevState::Healthy);
     }
 
     #[test]
     fn mirror_state_one_degraded() {
-        let (mut mirror, mut children) = make_mirror_with_children(2);
-        children[0].state = VdevState::Degraded;
-        let child_refs: Vec<&Vdev> = children.iter().map(|c| c as &Vdev).collect();
-        let state = mirror_state_change(&mut mirror, &child_refs);
+        let (mirror, children) = make_mirror_with_children(2);
+        children[0].set_state(VdevState::Degraded, VdevAux::None, 0);
+        let state = mirror_state_change(&mirror, &children);
         assert_eq!(state, VdevState::Degraded);
     }
 
     #[test]
     fn mirror_state_all_faulted() {
-        let (mut mirror, mut children) = make_mirror_with_children(2);
-        children[0].state = VdevState::Faulted;
-        children[1].state = VdevState::Faulted;
-        let child_refs: Vec<&Vdev> = children.iter().map(|c| c as &Vdev).collect();
-        let state = mirror_state_change(&mut mirror, &child_refs);
+        let (mirror, children) = make_mirror_with_children(2);
+        children[0].set_state(VdevState::Faulted, VdevAux::None, 0);
+        children[1].set_state(VdevState::Faulted, VdevAux::None, 0);
+        let state = mirror_state_change(&mirror, &children);
         assert_eq!(state, VdevState::Faulted);
     }
 
     #[test]
     fn test_mirror_child_readable() {
-        let mut healthy = Vdev::new_disk("/dev/loop0", 1).unwrap();
-        healthy.state = VdevState::Healthy;
+        let healthy = Vdev::new_disk("/dev/loop0", 1).unwrap();
+        healthy.set_state(VdevState::Healthy, VdevAux::None, 0);
         assert!(super::mirror_child_readable(&healthy));
 
-        let mut degraded = Vdev::new_disk("/dev/loop1", 2).unwrap();
-        degraded.state = VdevState::Degraded;
+        let degraded = Vdev::new_disk("/dev/loop1", 2).unwrap();
+        degraded.set_state(VdevState::Degraded, VdevAux::None, 0);
         assert!(super::mirror_child_readable(&degraded));
 
-        let mut faulted = Vdev::new_disk("/dev/loop2", 3).unwrap();
-        faulted.state = VdevState::Faulted;
+        let faulted = Vdev::new_disk("/dev/loop2", 3).unwrap();
+        faulted.set_state(VdevState::Faulted, VdevAux::None, 0);
         assert!(!super::mirror_child_readable(&faulted));
     }
 
     #[test]
     fn mirror_write_fanout() {
-        let (mut mirror, mut children) = make_mirror_with_children(2);
+        let (mirror, children) = make_mirror_with_children(2);
         // MockExecutor needs to be large enough to accommodate offset translation
         // (VDEV_LABEL_START_SIZE = 4MB)
         let executor = MockExecutor::new(8 * 1024 * 1024);
-        let mut child_refs: Vec<&mut Vdev> = children.iter_mut().map(|c| c).collect();
 
         let mut zio = Zio::new(ZioType::Write, Txg(0), ZioPriority::SyncWrite);
         zio.set_offset(0);
@@ -294,7 +288,7 @@ mod tests {
         let buf = crate::io::ZioBuf::from_vec(vec![0xAA; 512]);
         zio.set_data_buf(buf);
 
-        let result = mirror_io_start(&mut mirror, &mut zio, &mut child_refs, &executor);
+        let result = mirror_io_start(&mirror, &mut zio, &children, &executor);
         assert!(result.is_ok());
         assert_eq!(zio.num_children(), 2);
         assert_eq!(zio.error(), ZioError::Ok);
@@ -302,16 +296,16 @@ mod tests {
 
     #[test]
     fn mirror_read_fanout() {
-        let (mut mirror, mut children) = make_mirror_with_children(2);
+        let (mirror, children) = make_mirror_with_children(2);
         // MockExecutor needs to be large enough to accommodate offset translation
+        // (VDEV_LABEL_START_SIZE = 4MB)
         let executor = MockExecutor::new(8 * 1024 * 1024);
-        let mut child_refs: Vec<&mut Vdev> = children.iter_mut().map(|c| c).collect();
 
         let mut zio = Zio::new(ZioType::Read, Txg(0), ZioPriority::SyncRead);
         zio.set_offset(0);
         zio.set_size(512);
 
-        let result = mirror_io_start(&mut mirror, &mut zio, &mut child_refs, &executor);
+        let result = mirror_io_start(&mirror, &mut zio, &children, &executor);
         assert!(result.is_ok());
         assert_eq!(zio.num_children(), 2);
         assert_eq!(zio.error(), ZioError::Ok);

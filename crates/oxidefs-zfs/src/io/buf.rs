@@ -4,9 +4,10 @@
 //! The single-segment case is the contiguous `abd` (the common path — the MVP
 //! single/mirror scope); multiple segments is the non-contiguous `abd` (the
 //! `abd_connect` / gang-assembly case, R8). The buffer is owned, `Send + Sync`,
-//! and can be grown as data is copied in. It is shared through
-//! `oxidefs_kernel::sync::Arc` so a parent and its children can share one
-//! buffer.
+//! and can be grown as data is copied in. `clone` is zero-copy: a clone
+//! shares each segment's backing storage (an `oxidefs_kernel::sync::Arc`),
+//! and any mutation through one clone first detaches a private copy
+//! (copy-on-write) — the C `abd` clone/share semantics.
 //!
 //! The linear (single-segment) fast path is exposed as `as_slice` /
 //! `as_mut_slice` / `Deref`; those **assert the buffer is linear** and panic
@@ -14,68 +15,129 @@
 //! (`num_segments` / `segment`) or use the flattened helpers (`as_flat`,
 //! `prefix`, `slice`, `copy_to_slice`).
 
+use core::default::Default;
 use core::fmt;
 
 use alloc::vec;
 use alloc::vec::Vec;
 
+use oxidefs_kernel::sync::Arc;
+
 /// One contiguous segment of an I/O buffer (a single `abd` segment).
 ///
-/// A thin owned wrapper over `Vec<u8>`; the unit of non-contiguity in a
-/// [`ZioBuf`].
-#[derive(Debug, Clone, Default)]
-pub struct ZioBufSeg(Vec<u8>);
+/// A view (`off`, `len`) into shared `Arc<Vec<u8>>` backing; the unit of
+/// non-contiguity in a [`ZioBuf`]. Clones (and sub-views from
+/// [`ZioBuf::slice`]) share the backing zero-copy; any mutation detaches a
+/// private copy first if the backing is shared (copy-on-write), matching
+/// the C `abd` share semantics.
+#[derive(Debug, Clone)]
+pub struct ZioBufSeg {
+    /// The shared backing storage.
+    buf: Arc<Vec<u8>>,
+    /// Offset of this segment's view within `buf`.
+    off: usize,
+    /// Length in bytes of this segment's view.
+    len: usize,
+}
+
+impl Default for ZioBufSeg {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ZioBufSeg {
     /// An empty segment.
-    pub const fn new() -> Self {
-        Self(Vec::new())
+    pub fn new() -> Self {
+        Self {
+            buf: Arc::new(Vec::new()),
+            off: 0,
+            len: 0,
+        }
     }
 
     /// A zero-filled segment of length `len`.
     pub fn with_len(len: usize) -> Self {
-        Self(vec![0u8; len])
+        Self {
+            buf: Arc::new(vec![0u8; len]),
+            off: 0,
+            len,
+        }
     }
 
     /// The number of bytes in the segment.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.0.len()
+        self.len
     }
 
     /// Returns `true` if the segment is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len == 0
     }
 
     /// The segment contents as a slice.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        &self.0
+        &self.buf[self.off..self.off + self.len]
     }
 
     /// The segment contents as a mutable slice.
+    ///
+    /// If the backing is shared with other owners, a private copy is
+    /// detached first (copy-on-write) so the write cannot leak into them.
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.0
+        self.detach_if_shared();
+        &mut self.buf[self.off..self.off + self.len]
     }
 
-    /// Construct from a `Vec<u8>`.
+    /// Construct from a `Vec<u8>` (freshly owned by this segment).
     pub fn from_vec(v: Vec<u8>) -> Self {
-        Self(v)
+        let len = v.len();
+        Self {
+            buf: Arc::new(v),
+            off: 0,
+            len,
+        }
     }
 
-    /// Consume, returning the underlying `Vec<u8>`.
+    /// Consume, returning the segment's bytes as a fresh `Vec<u8>`.
     pub fn into_vec(self) -> Vec<u8> {
-        self.0
+        self.as_slice().to_vec()
+    }
+
+    /// The shared backing storage (the unit of copy-on-write sharing).
+    #[must_use]
+    pub fn backing(&self) -> &Arc<Vec<u8>> {
+        &self.buf
+    }
+
+    /// Copy-on-write: if the backing is shared with other owners, replace
+    /// it with a private copy of just this segment's view so subsequent
+    /// mutations cannot leak into the other owners.
+    fn detach_if_shared(&mut self) {
+        if Arc::strong_count(&self.buf) > 1 {
+            let view = self.buf[self.off..self.off + self.len].to_vec();
+            self.buf = Arc::new(view);
+            self.off = 0;
+        }
+    }
+
+    /// Extend the segment by `extra` zero bytes (copy-on-write if shared).
+    fn grow_by(&mut self, extra: usize) {
+        self.detach_if_shared();
+        let new_len = self.len + extra;
+        self.buf.resize(self.off + new_len, 0);
+        self.len = new_len;
     }
 }
 
 impl core::ops::Deref for ZioBufSeg {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.0
+        self.as_slice()
     }
 }
 
@@ -164,8 +226,11 @@ impl ZioBuf {
     }
 
     /// Mutable access to the `i`-th segment (panics if `i` is out of range).
+    /// If the segment's backing is shared with another owner, a private copy
+    /// is detached first (copy-on-write).
     #[must_use]
     pub fn segment_mut(&mut self, i: usize) -> &mut ZioBufSeg {
+        self.0[i].detach_if_shared();
         &mut self.0[i]
     }
 
@@ -200,8 +265,12 @@ impl ZioBuf {
         out
     }
 
-    /// A copy of the byte range `[off, off + len)` as a fresh linear buffer
+    /// The byte range `[off, off + len)` as a fresh linear buffer
     /// (`self` is unchanged; panics if the range is out of bounds).
+    ///
+    /// When the range lies within a single segment, the result shares that
+    /// segment's backing (zero-copy sub-view). When it crosses segment
+    /// boundaries, the result is a flattened copy in one linear segment.
     #[must_use]
     pub fn slice(&self, off: usize, len: usize) -> ZioBuf {
         let total = self.len();
@@ -209,6 +278,23 @@ impl ZioBuf {
             off + len <= total,
             "ZioBuf::slice: offset {off} + len {len} exceeds len {total}"
         );
+        if len == 0 {
+            return ZioBuf::new();
+        }
+        let mut pos = 0usize;
+        for seg in self.0.iter() {
+            let seg_len = seg.len();
+            if off >= pos && off + len <= pos + seg_len {
+                // Within one segment: share the backing storage.
+                return ZioBuf(vec![ZioBufSeg {
+                    buf: Arc::clone(&seg.buf),
+                    off: seg.off + (off - pos),
+                    len,
+                }]);
+            }
+            pos += seg_len;
+        }
+        // Crosses segments: flatten (copy) into one linear segment.
         ZioBuf::from_vec(self.prefix(off + len).split_off(off))
     }
 
@@ -281,6 +367,8 @@ impl ZioBuf {
     /// Extend (or truncate) the buffer to exactly `len` total bytes, padding
     /// the tail with zeros. Extending grows the last segment (or adds one);
     /// truncating trims from the tail, dropping trailing segments as needed.
+    /// Mutations are copy-on-write: if the affected backing is shared with
+    /// another owner, a private copy is detached first.
     pub fn resize(&mut self, len: usize) {
         let cur = self.len();
         if len == cur {
@@ -289,29 +377,30 @@ impl ZioBuf {
         if len > cur {
             let extra = len - cur;
             match self.0.last_mut() {
-                Some(last) => last.0.resize(last.0.len() + extra, 0),
+                Some(last) => last.grow_by(extra),
                 None => self.0.push(ZioBufSeg::with_len(extra)),
             }
             return;
         }
-        // Truncate to `len` bytes, keeping whole segments and trimming the one
-        // that crosses the cut.
+        // Truncate to `len` bytes, keeping whole segments and trimming the
+        // one that crosses the cut. Kept segments retain (unmutated) shared
+        // backing.
         let mut remaining = len;
         let mut new_segs: Vec<ZioBufSeg> = Vec::new();
         for seg in self.0.drain(..) {
             if remaining == 0 {
                 break;
             }
-            let seg_len = seg.0.len();
+            let seg_len = seg.len();
             if seg_len <= remaining {
                 new_segs.push(seg);
                 remaining -= seg_len;
             } else {
-                let mut truncated = seg.0;
-                truncated.truncate(remaining);
-                if !truncated.is_empty() {
-                    new_segs.push(ZioBufSeg(truncated));
-                }
+                new_segs.push(ZioBufSeg {
+                    buf: Arc::clone(&seg.buf),
+                    off: seg.off,
+                    len: remaining,
+                });
                 remaining = 0;
             }
         }
@@ -349,7 +438,8 @@ impl ZioBuf {
         let mut after: Vec<u8> = Vec::new();
         let mut pos = 0usize;
         for seg in self.0.drain(..) {
-            let seg_len = seg.0.len();
+            let data = seg.as_slice();
+            let seg_len = data.len();
             let seg_start = pos;
             let seg_end = pos + seg_len;
             pos = seg_end;
@@ -360,16 +450,16 @@ impl ZioBuf {
                 let ls = ov_start - seg_start;
                 let le = ov_end - seg_start;
                 if ls > 0 {
-                    before.extend_from_slice(&seg.0[..ls]);
+                    before.extend_from_slice(&data[..ls]);
                 }
-                out.extend_from_slice(&seg.0[ls..le]);
+                out.extend_from_slice(&data[ls..le]);
                 if le < seg_len {
-                    after.extend_from_slice(&seg.0[le..]);
+                    after.extend_from_slice(&data[le..]);
                 }
             } else if seg_end <= off {
-                before.extend_from_slice(&seg.0[..]);
+                before.extend_from_slice(data);
             } else {
-                after.extend_from_slice(&seg.0[..]);
+                after.extend_from_slice(data);
             }
         }
         let mut new_segs = Vec::new();
@@ -608,5 +698,80 @@ mod tests {
         assert_eq!(b.as_flat(), vec![1, 2, 3]);
         let c = ZioBuf::default();
         assert!(c.is_empty());
+    }
+
+    // -- sharing + copy-on-write (the C `abd` clone semantics) -------------
+
+    #[test]
+    fn clone_shares_backing() {
+        let a = ZioBuf::from_vec(vec![1, 2, 3, 4]);
+        let b = a.clone();
+        assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
+        // Zero-copy: both point at the same allocation.
+        assert_eq!(Arc::strong_count(a.segment(0).backing()), 2);
+        assert!(Arc::ptr_eq(a.segment(0).backing(), b.segment(0).backing()));
+    }
+
+    #[test]
+    fn slice_in_segment_shares_backing() {
+        let a = ZioBuf::from_vec(vec![1, 2, 3, 4, 5]);
+        let s = a.slice(1, 3);
+        assert_eq!(s.num_segments(), 1);
+        assert_eq!(s.as_slice(), &[2, 3, 4]);
+        assert_eq!(Arc::strong_count(a.segment(0).backing()), 2);
+        assert!(Arc::ptr_eq(a.segment(0).backing(), s.segment(0).backing()));
+        // The source buffer is unchanged.
+        assert_eq!(a.as_slice(), &[1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn slice_across_segments_flattens() {
+        let mut a = ZioBuf::from_vec(vec![1, 2]);
+        a.connect(ZioBuf::from_vec(vec![3, 4, 5]));
+        // The range crosses the segment boundary: one linear, copied segment.
+        let s = a.slice(1, 3);
+        assert_eq!(s.num_segments(), 1);
+        assert_eq!(s.as_slice(), &[2, 3, 4]);
+    }
+
+    #[test]
+    fn cow_mutation_is_private() {
+        let mut a = ZioBuf::from_vec(vec![1, 2, 3, 4]);
+        let b = a.clone();
+        // Writing through `a` must not leak into the clone.
+        a.as_mut_slice()[0] = 99;
+        assert_eq!(a.as_slice(), &[99, 2, 3, 4]);
+        assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
+        // The clone is now the sole owner of the original backing.
+        assert_eq!(Arc::strong_count(b.segment(0).backing()), 1);
+
+        let mut c = ZioBuf::from_vec(vec![7, 8, 9]);
+        let d = c.clone();
+        c.segment_mut(0).as_mut_slice()[2] = 42;
+        assert_eq!(c.as_slice(), &[7, 8, 42]);
+        assert_eq!(d.as_slice(), &[7, 8, 9]);
+    }
+
+    #[test]
+    fn cow_resize_is_private() {
+        let mut a = ZioBuf::from_vec(vec![1, 2, 3]);
+        let b = a.clone();
+        a.resize(5);
+        assert_eq!(a.as_slice(), &[1, 2, 3, 0, 0]);
+        assert_eq!(b.as_slice(), &[1, 2, 3]);
+        // Truncating also leaves the clone untouched.
+        a.resize(1);
+        assert_eq!(a.as_slice(), &[1]);
+        assert_eq!(b.as_slice(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn cow_split_is_private() {
+        let mut a = ZioBuf::from_vec(vec![1, 2, 3, 4, 5, 6]);
+        let b = a.clone();
+        let mid = a.split(2, 2);
+        assert_eq!(mid.as_slice(), &[3, 4]);
+        assert_eq!(a.as_flat(), vec![1, 2, 5, 6]);
+        assert_eq!(b.as_slice(), &[1, 2, 3, 4, 5, 6]); // clone untouched
     }
 }
