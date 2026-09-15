@@ -5,8 +5,11 @@
 //! This crate contains **Layer 1 — ZIO: the I/O object model** (see
 //! `PLAN_LAYER_01_zio.md`), the single path through which all pool I/O flows,
 //! **Layer 2 — SPA: the pool lifecycle** (see `PLAN_LAYER_02_spa.md`),
-//! **Layer 3 — ARC: the buffer cache** (see `PLAN_LAYER_03_arc.md`), and
-//! **Layer 4 — DMU: the data-management unit** (see `PLAN_LAYER_04_dmu.md`).
+//! **Layer 3 — ARC: the buffer cache** (see `PLAN_LAYER_03_arc.md`),
+//! **Layer 4 — DMU: the data-management unit** (see `PLAN_LAYER_04_dmu.md`),
+//! **Layer 5 — ZAP: the on-disk dictionary** (see `PLAN_LAYER_05_zap.md`),
+//! **Layer 6 — ZIL: the intent log** (see `PLAN_LAYER_06_zil.md`), and
+//! **Layer 7 — DSL: the dataset layer** (see `PLAN_LAYER_07_dsl.md`).
 //!
 //! The ZIO layer provides:
 //!
@@ -119,6 +122,46 @@
 //!   ([`dmu::DnodePhys`] `dnode_phys_t`, [`dmu::ZilHeader`] `zil_header_t`,
 //!   [`dmu::ObjsetPhys`] `dmu_objset_phys_t`).
 //!
+//! The ZAP layer provides (Layer 5, see `PLAN_LAYER_05_zap.md`):
+//!
+//! - **`zap`** — the on-disk key→value dictionary the stack reads its name
+//!   maps, property tables, and feature ZAPs from: the micro (single-block)
+//!   and fat (header + leaves) shapes, string keys (byte-exact; Unicode NFC
+//!   normalization is recognized and rejected) and u64 keys, the salted
+//!   CRC64 name hash, the add / update / remove / lookup / count / cursor
+//!   surface, and the micro→fat upgrade + leaf split / transfer as a table
+//!   grows. The records are byte-for-byte against the C reference
+//!   ([`zap::abi::MzapHeader`] `mzap_phys_t`, [`zap::abi::ZapHeader`] `zap_phys_t`,
+//!   [`zap::abi::ZapLeafHeader`] `zap_leaf_phys_t`).
+//!
+//! The ZIL layer provides (Layer 6, see `PLAN_LAYER_06_zil.md`):
+//!
+//! - **`zil`** — the intent log (the transaction-log record model: the
+//!   `Lr` records, the `Itx` transaction wrapper, the `Lwb` write-block
+//!   allocator, the replay / commit protocol) that the DSL and filesystem
+//!   layers log their operations through, with the 56-byte `zil_header_t`
+//!   byte-for-byte against the C reference.
+//!
+//! The DSL layer provides (Layer 7, see `PLAN_LAYER_07_dsl.md`):
+//!
+//! - **`dsl`** — the dataset layer: the pool's dataset registry
+//!   ([`dsl::DslPool`] — the dataset map, the MOS (objset 1), the name ZAP
+//!   (full name → dsobj), the type-erased sync-task engine (early-first,
+//!   FIFO, wait vs nowait), the space accounting (quota → `QuotaExceeded`,
+//!   pool → `NoSpaceLeft`), dataset create / destroy (EBUSY on a hold, EBUSY
+//!   on children without `-r`, EPERM on the root, the inconsistent-dataset
+//!   sweep on open), and the GUID counter), the dataset object
+//!   ([`dsl::DslDataset`] — the 320-byte `dsl_dataset_phys_t` + 256-byte
+//!   `dsl_dir_phys_t` + `zil_header_t` 768-byte block-0 record, the
+//!   properties / user holds / snapnames / deadlist extras, the ZIL, the
+//!   hold / rele / own refcount model, and the K5/K6 shared-block hooks),
+//!   the property table ([`dsl::DslProps`]), the named user holds
+//!   ([`dsl::user_hold`] and kin, the EBUSY gates), the deadlist
+//!   ([`dsl::Deadlist`], the pending-free block list), and the sync-task
+//!   machinery ([`dsl::null_checkfunc`]). The on-disk records are
+//!   byte-for-byte against the C reference (the golden-offset oracles in
+//!   [`dsl::abi`]).
+//!
 //! ## Design invariants
 //!
 //! 1. **Byte-for-byte parity** (rule #4): everything this layer reads from or
@@ -137,7 +180,7 @@
 //! ## Crate dependency graph
 //!
 //! ```text
-//!  (future layers: ZAP/ZIL/DSL/ZPL/ZVOL)  ──►  oxidefs-zfs  ──►  oxidefs-safe
+//!  (future layers: ZPL/ZVOL)  ──►  oxidefs-zfs  ──►  oxidefs-safe
 //!                                                            ──►  oxidefs-kernel
 //!                                                            ──►  oxidefs-core
 //! ```
@@ -162,6 +205,7 @@ pub mod compress;
 pub mod crypt;
 pub mod ddt;
 pub mod dmu;
+pub mod dsl;
 pub mod io;
 pub mod metaslab;
 pub mod spa;
@@ -194,6 +238,7 @@ pub use dmu::objset::{DmuObjsetStats, Objset};
 pub use dmu::phys::{DnodePhys, ObjsetPhys, ZilHeader};
 pub use dmu::space::{DmuSpace, DmuSuperblock, ObjsetRecord};
 pub use dmu::tx::Tx;
+pub use dsl::{Deadlist, DslDataset, DslExecutor, DslPool, DslPropValue, DslProps};
 pub use io::{
     zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_read_phys, zio_rewrite, zio_root,
     zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,

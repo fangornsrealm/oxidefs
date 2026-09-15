@@ -1,0 +1,616 @@
+//! # Layer 7 — DSL dataset (C `dsl_dataset_t`, `module/zfs/dsl_dataset.c`)
+//!
+//! The in-memory dataset object (port of `dsl_dataset_t` per
+//! `PLAN_LAYER_07_dsl.md` §4.3): the identity (`dsobj` + name), the
+//! `DslDatasetPhys` / `DslDirPhys` records (the same MOS object carries both —
+//! C `ds_object`/`dd_object`), the per-dataset ZIL ([`Zilog`], the K5/K6 seam
+//! from §2), the stored property map ([`DslProps`]), the userhold and
+//! snapname maps, the deadlist, the refcount model
+//! (`dsl_dataset_hold`/`rele`/`own`/`disown`/`try_add_ref`/`long_hold`), and
+//! the shared-block hooks `dsl_dataset_block_born`/`kill`/`remapped` (no-ops
+//! beyond recording — the slots the K5 snapshot `try_claim` and K6 send hang
+//! off).
+//!
+//! ## Durability
+//!
+//! A dataset is one MOS object: **block 0** is the 768-byte combined header
+//! ([`DslDatasetHeader`]: `dsl_dataset_phys_t` + `dsl_dir_phys_t` +
+//! `zil_header_t`) followed by the length-prefixed extras — the property
+//! records, the named user holds, the snapshot names, and the deadlist
+//! (§4: "block 0 = 768-byte header + serialized props/userhold/snapnames/
+//! deadlist, padded to the 4096-byte MOS block"). [`DslDataset::header_bytes`]
+//! / [`DslDataset::from_block`] are the serializer; the pool
+//! ([`super::pool::DslPool`]) owns the durable write (the MVP stores the DSL
+//! phys in block 0, not the dnode bonus — a documented deviation).
+//!
+//! ## no_std
+//!
+//! `no_std`-clean: `alloc` for the maps and the name, `core` otherwise.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use oxidefs_core::{Error, OxideResult, Txg};
+
+use crate::zil::Zilog;
+
+use super::abi::{DslDatasetHeader, DslDatasetPhys, DslDirPhys, DSL_DATASET_HEADER_SIZE};
+use super::deadlist::Deadlist;
+use super::prop::{DslProps, KNOWN_PROPS};
+
+/// The MOS block size the dataset object's block 0 is written with (C
+/// `SPA_OLD_MAXBLOCKSIZE` for pool metadata objects).
+pub const DSL_DATASET_BLOCKSIZE: u64 = 4096;
+
+/// The space a dataset consumes in MOS when created (its 512-byte dnode
+/// record + its 4096-byte block 0).
+pub const DSL_DATASET_SPACE: u64 = 512 + DSL_DATASET_BLOCKSIZE;
+
+/// One in-memory dataset (C `dsl_dataset_t`).
+///
+/// The pool owns its `datasets` map (the object's existence); the
+/// [`Self::hold`] / [`Self::rele`] refcounts track *consumers* (C
+/// `dsl_dataset_hold_obj` / `rele`), the way `dsl_dir_hold` names a
+/// `dsl_dataset_t *` in C. [`Self::can_evict`] is the gate the destroy path
+/// and `dsl_pool_close` pass through (C `dsl_dataset_evict`).
+pub struct DslDataset {
+    /// The dataset object id (C `ds_object`), a MOS object id.
+    pub dsobj: u64,
+    /// The full dataset name (C `ds_name`).
+    pub name: String,
+    /// The dataset record (C `ds_phys`, `dsl_dataset_phys_t`).
+    pub ds: DslDatasetPhys,
+    /// The dir record (C `dd_phys`, `dsl_dir_phys_t` — the same MOS object).
+    pub dd: DslDirPhys,
+    /// The dataset's ZIL (C `ds_zil`, `zilog_t`; the K5/K6 seam).
+    pub zil: Zilog,
+    /// The stored properties (C: the props ZAP; MVP: the header extras).
+    pub props: DslProps,
+    /// Named user holds: `tag → hold time (seconds)` (C `dsl_userhold`;
+    /// MVP: the header extras).
+    pub userholds: BTreeMap<String, u64>,
+    /// Snapshot names: `name → snapshot dsobj` (C `ds_snapnames` ZAP;
+    /// MVP: the header extras).
+    pub snapnames: BTreeMap<String, u64>,
+    /// The deadlist (C `ds_deadlist`; MVP: the header extras).
+    pub deadlist: Deadlist,
+
+    // -- refcounts (C `ds_hold` / `ds_long_holds` / `ds_own`) ------------
+    holds: usize,
+    long_holds: usize,
+    owner: bool,
+
+    // -- shared-block hooks (C `dsl_dataset_block_born/kill/remapped`) ----
+    blocks_born: u64,
+    blocks_killed: u64,
+    blocks_remapped: u64,
+}
+
+impl DslDataset {
+    // -- construction (C `dsl_dataset_create_sync_dd` initial state) ------
+
+    /// A fresh dataset (C `dsl_dataset_create_sync_dd` + `zero_zil`): zeroed
+    /// phys with the identity / creation fields filled, a zeroed ZIL header
+    /// (C `dsl_dataset_zero_zil`), no props / holds / snapshots yet.
+    #[must_use]
+    pub fn new(dsobj: u64, name: String, creation_time: u64, creation_txg: Txg, guid: u64) -> Self {
+        let mut ds = DslDatasetPhys::zeroed();
+        ds.ds_guid = guid;
+        ds.ds_creation_time = creation_time;
+        ds.ds_creation_txg = creation_txg.to_u64();
+        let mut dd = DslDirPhys::zeroed();
+        dd.dd_head_dataset_obj = dsobj;
+        Self {
+            dsobj,
+            name,
+            ds,
+            dd,
+            zil: Zilog::new(dsobj, DSL_DATASET_BLOCKSIZE),
+            props: DslProps::new(),
+            userholds: BTreeMap::new(),
+            snapnames: BTreeMap::new(),
+            deadlist: Deadlist::new(),
+            holds: 0,
+            long_holds: 0,
+            owner: false,
+            blocks_born: 0,
+            blocks_killed: 0,
+            blocks_remapped: 0,
+        }
+    }
+
+    /// The dataset name bytes (C `ds_name`, NUL-less in the MVP).
+    #[must_use]
+    pub fn name_bytes(&self) -> &[u8] {
+        self.name.as_bytes()
+    }
+
+    /// The name length (C `dsl_dataset_namelen`).
+    #[must_use]
+    pub const fn namelen(&self) -> u64 {
+        self.name.len() as u64
+    }
+
+    // -- refcounts (C dsl_dataset_hold / rele / own / disown) --------------
+
+    /// Take a consumer hold (C `dsl_dataset_hold_obj`).
+    pub fn hold(&mut self) {
+        self.holds += 1;
+    }
+
+    /// Release a consumer hold (C `dsl_dataset_rele_obj`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] on a double release (a programming error —
+    /// returned, not panicked, so it is testable).
+    pub fn rele(&mut self) -> OxideResult<()> {
+        if self.holds == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        self.holds -= 1;
+        Ok(())
+    }
+
+    /// The open consumer holds.
+    #[must_use]
+    pub const fn holds(&self) -> usize {
+        self.holds
+    }
+
+    /// `dsl_dataset_try_add_ref` — add a hold and report whether it was the
+    /// first (C: the tag is recorded; the MVP counts only).
+    pub fn try_add_ref(&mut self) -> bool {
+        let first = self.holds == 0;
+        self.holds += 1;
+        first
+    }
+
+    /// `dsl_dataset_long_hold` — a hold that survives `dmu_tx` boundaries.
+    pub fn long_hold(&mut self) {
+        self.long_holds += 1;
+    }
+
+    /// Release a long hold.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] on a double release.
+    pub fn long_hold_rele(&mut self) -> OxideResult<()> {
+        if self.long_holds == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        self.long_holds -= 1;
+        Ok(())
+    }
+
+    /// The long holds.
+    #[must_use]
+    pub const fn long_holds(&self) -> usize {
+        self.long_holds
+    }
+
+    /// Become the exclusive writer (C `dsl_dataset_own`).
+    pub fn own(&mut self) {
+        self.owner = true;
+    }
+
+    /// Give up exclusive writer (C `dsl_dataset_disown`).
+    pub fn disown(&mut self) {
+        self.owner = false;
+    }
+
+    /// Whether this dataset is the exclusive writer (C `ds_own`).
+    #[must_use]
+    pub const fn is_owner(&self) -> bool {
+        self.owner
+    }
+
+    /// The evict gate (C `dsl_dataset_evict` precondition): no consumer
+    /// holds, no long holds, no owner.
+    #[must_use]
+    pub const fn can_evict(&self) -> bool {
+        self.holds == 0 && self.long_holds == 0 && !self.owner
+    }
+
+    // -- shared-block hooks (C dsl_dataset_block_born / kill / remapped) ---
+    //
+    // The K5/K6 seams (§2): DMU calls these for shared-block tracking. The
+    // MVP records the counters (and moves the used / referenced accounting),
+    // the slots `try_claim` (K5) and send (K6) hang off.
+
+    /// `dsl_dataset_block_born` — a block of `size` bytes is born into this
+    /// dataset (referenced by it).
+    pub fn block_born(&mut self, size: u64) {
+        self.blocks_born += size;
+        self.dd.dd_used_bytes += size;
+        self.ds.ds_referenced_bytes += size;
+        self.ds.ds_uncompressed_bytes += size;
+    }
+
+    /// `dsl_dataset_block_kill` — a block of `size` bytes leaves.
+    pub fn block_kill(&mut self, size: u64) {
+        self.blocks_killed += size;
+    }
+
+    /// `dsl_dataset_block_remapped` — a block is remapped (cloned out).
+    pub fn block_remapped(&mut self, size: u64) {
+        self.blocks_remapped += size;
+    }
+
+    /// The blocks born (K5/K6 seam).
+    #[must_use]
+    pub const fn blocks_born(&self) -> u64 {
+        self.blocks_born
+    }
+
+    /// The blocks killed (K5/K6 seam).
+    #[must_use]
+    pub const fn blocks_killed(&self) -> u64 {
+        self.blocks_killed
+    }
+
+    /// The blocks remapped (K5/K6 seam).
+    #[must_use]
+    pub const fn blocks_remapped(&self) -> u64 {
+        self.blocks_remapped
+    }
+
+    // -- snapshot name ops (K5 seams) --------------------------------------
+
+    /// `dsl_dataset_snap_lookup` — the snapshot dsobj for `name`, if any.
+    #[must_use]
+    pub fn snap_lookup(&self, name: &str) -> Option<u64> {
+        self.snapnames.get(name).copied()
+    }
+
+    /// `dsl_dataset_snap_remove` — drop the snapshot name, returning its dsobj.
+    pub fn snap_remove(&mut self, name: &str) -> Option<u64> {
+        self.snapnames.remove(name)
+    }
+
+    // -- derived property values (C `dsl_prop_get` derived resolvers) ------
+
+    /// `type` — the dataset type (MVP: always `filesystem`).
+    #[must_use]
+    pub const fn prop_type(&self) -> &'static str {
+        "filesystem"
+    }
+
+    /// `creation` — the creation time (seconds, C `ds_creation_time`).
+    #[must_use]
+    pub const fn prop_creation(&self) -> u64 {
+        self.ds.ds_creation_time
+    }
+
+    /// `origin` — the origin dataset's name (K5 clones; MVP: empty).
+    #[must_use]
+    pub const fn prop_origin(&self) -> &'static str {
+        ""
+    }
+
+    /// `used` — the head dir's used space (C `dd_used_bytes`).
+    #[must_use]
+    pub const fn prop_used(&self) -> u64 {
+        self.dd.dd_used_bytes
+    }
+
+    /// `refer` — the dataset's referenced bytes (C `ds_referenced_bytes`).
+    #[must_use]
+    pub const fn prop_refer(&self) -> u64 {
+        self.ds.ds_referenced_bytes
+    }
+
+    // -- serialization (a dataset object's block 0) -------------------------
+
+    /// Serialize to the object's block 0 (C `dsl_dataset_hold_obj`'s dnode
+    /// bonus, carried in the first block by the MVP): the 768-byte combined
+    /// header (phys + dir + ZIL) + the length-prefixed extras (props,
+    /// userholds, snapnames, deadlist), zero-padded to
+    /// [`DSL_DATASET_BLOCKSIZE`].
+    #[must_use]
+    pub fn header_bytes(&self) -> Vec<u8> {
+        let header = DslDatasetHeader {
+            ds: self.ds,
+            dd: self.dd,
+            zil: self.zil.header,
+        };
+        let mut v: Vec<u8> = Vec::with_capacity(DSL_DATASET_BLOCKSIZE as usize);
+        v.extend_from_slice(&header.to_bytes());
+
+        // props (self-describing blob).
+        let props = self.props.serialize();
+        v.extend_from_slice(&(props.len() as u64).to_le_bytes());
+        v.extend_from_slice(&props);
+
+        // userholds: tag → time.
+        v.extend_from_slice(&(self.userholds.len() as u64).to_le_bytes());
+        for (tag, time) in &self.userholds {
+            v.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            v.extend_from_slice(tag.as_bytes());
+            v.extend_from_slice(&time.to_le_bytes());
+        }
+
+        // snapnames: name → snapshot dsobj.
+        v.extend_from_slice(&(self.snapnames.len() as u64).to_le_bytes());
+        for (name, snap_obj) in &self.snapnames {
+            v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            v.extend_from_slice(name.as_bytes());
+            v.extend_from_slice(&snap_obj.to_le_bytes());
+        }
+
+        // deadlist (self-describing blob).
+        let dl = self.deadlist.serialize();
+        v.extend_from_slice(&(dl.len() as u64).to_le_bytes());
+        v.extend_from_slice(&dl);
+
+        v.resize(DSL_DATASET_BLOCKSIZE as usize, 0);
+        v
+    }
+
+    /// Reconstruct a dataset from its block 0 (the inverse of
+    /// [`Self::header_bytes`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] on a short block or a truncated / malformed extras
+    /// section.
+    pub fn from_block(dsobj: u64, name: String, block: &[u8]) -> OxideResult<Self> {
+        if block.len() < DSL_DATASET_HEADER_SIZE {
+            return Err(Error::Corrupt);
+        }
+        let header = DslDatasetHeader::from_bytes(&block[..DSL_DATASET_HEADER_SIZE]);
+        let mut ds = Self {
+            dsobj,
+            name,
+            ds: header.ds,
+            dd: header.dd,
+            zil: Zilog::with_header(dsobj, DSL_DATASET_BLOCKSIZE, header.zil),
+            props: DslProps::new(),
+            userholds: BTreeMap::new(),
+            snapnames: BTreeMap::new(),
+            deadlist: Deadlist::new(),
+            holds: 0,
+            long_holds: 0,
+            owner: false,
+            blocks_born: 0,
+            blocks_killed: 0,
+            blocks_remapped: 0,
+        };
+        ds.deserialize_extras(&block[DSL_DATASET_HEADER_SIZE..])?;
+        Ok(ds)
+    }
+
+    /// Parse the extras section (props / userholds / snapnames / deadlist).
+    fn deserialize_extras(&mut self, bytes: &[u8]) -> OxideResult<()> {
+        let mut r = Reader::new(bytes)?;
+
+        // props.
+        let props_len = r.u64()? as usize;
+        let props = r.take(props_len)?;
+        self.props = DslProps::deserialize(props)?;
+
+        // userholds.
+        for _ in 0..r.u64()? {
+            let tag = r.string()?;
+            let time = r.u64()?;
+            self.userholds.insert(tag, time);
+        }
+
+        // snapnames.
+        for _ in 0..r.u64()? {
+            let name = r.string()?;
+            let snap_obj = r.u64()?;
+            self.snapnames.insert(name, snap_obj);
+        }
+
+        // deadlist.
+        let dl_len = r.u64()? as usize;
+        let dl = r.take(dl_len)?;
+        self.deadlist = Deadlist::deserialize(dl)?;
+        Ok(())
+    }
+
+    /// The set of known properties this dataset can resolve (the registry —
+    /// every entry is valid on every dataset).
+    #[must_use]
+    pub fn known_props() -> &'static [super::prop::DslPropDesc] {
+        KNOWN_PROPS
+    }
+}
+
+/// A bounds-checked little-endian reader over a byte slice.
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> OxideResult<Self> {
+        Ok(Self { buf, pos: 0 })
+    }
+
+    fn take(&mut self, n: usize) -> OxideResult<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return Err(Error::Corrupt);
+        }
+        let out = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> OxideResult<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> OxideResult<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn string(&mut self) -> OxideResult<String> {
+        let len = self.u32()? as usize;
+        let b = self.take(len)?;
+        String::from_utf8(b.to_vec()).map_err(|_| Error::Corrupt)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+
+    const TXG: Txg = Txg::MINIMUM;
+
+    fn ds(name: &str) -> DslDataset {
+        DslDataset::new(7, name.to_string(), 1_700_000_000, TXG, 42)
+    }
+
+    #[test]
+    fn new_is_zeroed_with_identity() {
+        let d = ds("tank/data");
+        assert_eq!(d.dsobj, 7);
+        assert_eq!(d.ds.ds_guid, 42);
+        assert_eq!(d.ds.ds_creation_time, 1_700_000_000);
+        assert_eq!(d.ds.ds_creation_txg, TXG.to_u64());
+        assert_eq!(d.dd.dd_head_dataset_obj, 7);
+        assert_eq!(d.zil.header.zh_claim_txg, 0);
+        assert_eq!(d.props.len(), 0);
+        assert!(d.userholds.is_empty());
+        assert!(d.snapnames.is_empty());
+        assert!(d.deadlist.is_empty());
+        assert!(d.can_evict());
+    }
+
+    #[test]
+    fn namelen_matches_c_semantics() {
+        let d = ds("tank/data");
+        assert_eq!(d.namelen(), 9);
+        assert_eq!(d.name_bytes(), b"tank/data");
+    }
+
+    #[test]
+    fn refcounts_hold_rele_own() {
+        let mut d = ds("tank");
+        assert!(d.try_add_ref());
+        d.hold();
+        assert_eq!(d.holds(), 2);
+        d.own();
+        assert!(d.is_owner());
+        d.disown();
+        assert!(d.rele().is_ok());
+        assert!(d.rele().is_ok());
+        assert!(d.can_evict(), "no holds left → evictable");
+        assert_eq!(d.rele(), Err(Error::InvalidArgument), "double rele errors");
+    }
+
+    #[test]
+    fn long_hold_blocks_evict() {
+        let mut d = ds("tank");
+        d.long_hold();
+        assert!(!d.can_evict());
+        assert!(d.long_hold_rele().is_ok());
+        assert!(d.can_evict());
+        assert_eq!(d.long_hold_rele(), Err(Error::InvalidArgument));
+    }
+
+    #[test]
+    fn block_hooks_record_and_account() {
+        let mut d = ds("tank");
+        d.block_born(4096);
+        d.block_born(128);
+        d.block_kill(4096);
+        d.block_remapped(128);
+        assert_eq!(d.blocks_born(), 4224);
+        assert_eq!(d.blocks_killed(), 4096);
+        assert_eq!(d.blocks_remapped(), 128);
+        assert_eq!(d.dd.dd_used_bytes, 4224);
+        assert_eq!(d.ds.ds_referenced_bytes, 4224);
+    }
+
+    #[test]
+    fn snap_lookup_and_remove() {
+        let mut d = ds("tank");
+        d.snapnames.insert("s1".to_string(), 11);
+        d.snapnames.insert("s2".to_string(), 12);
+        assert_eq!(d.snap_lookup("s1"), Some(11));
+        assert_eq!(d.snap_lookup("nope"), None);
+        assert_eq!(d.snap_remove("s1"), Some(11));
+        assert!(d.snap_lookup("s1").is_none());
+        assert_eq!(d.snap_remove("s1"), None);
+    }
+
+    #[test]
+    fn derived_props_resolve() {
+        let mut d = ds("tank");
+        assert_eq!(d.prop_type(), "filesystem");
+        assert_eq!(d.prop_creation(), 1_700_000_000);
+        assert_eq!(d.prop_origin(), "");
+        d.dd.dd_used_bytes = 123;
+        assert_eq!(d.prop_used(), 123);
+        d.ds.ds_referenced_bytes = 456;
+        assert_eq!(d.prop_refer(), 456);
+    }
+
+    #[test]
+    fn header_roundtrip_is_byte_identical() {
+        let mut d = ds("tank/data");
+        d.props
+            .set(
+                "quota",
+                super::super::prop::DslPropValue::Int(10 * 1024 * 1024),
+            )
+            .unwrap();
+        d.userholds.insert("hold1".to_string(), 99);
+        d.snapnames.insert("s1".to_string(), 21);
+        d.deadlist.insert(0x1000, 4096);
+        d.block_born(4096);
+        let block = d.header_bytes();
+        assert_eq!(block.len(), DSL_DATASET_BLOCKSIZE as usize);
+
+        let d2 = DslDataset::from_block(7, "tank/data".to_string(), &block).unwrap();
+        assert_eq!(
+            d2.header_bytes(),
+            block,
+            "the round-trip must be byte-identical"
+        );
+        assert_eq!(d2.userholds, d.userholds);
+        assert_eq!(d2.snapnames, d.snapnames);
+        assert_eq!(d2.deadlist.space(), 4096);
+        assert_eq!(
+            d2.props.get("quota").unwrap(),
+            super::super::prop::DslPropValue::Int(10 * 1024 * 1024)
+        );
+        assert_eq!(d2.dd.dd_used_bytes, 4096);
+    }
+
+    #[test]
+    fn from_block_rejects_short_blocks() {
+        let short = vec![0u8; DSL_DATASET_HEADER_SIZE - 1];
+        let err = DslDataset::from_block(1, "x".to_string(), &short)
+            .err()
+            .expect("a short block is corrupt");
+        assert_eq!(err, Error::Corrupt);
+    }
+
+    #[test]
+    fn extras_truncation_is_corrupt() {
+        let d = ds("tank");
+        let mut block = d.header_bytes();
+        // Corrupt the props section length (right after the 768-byte header).
+        let len_pos = DSL_DATASET_HEADER_SIZE;
+        block[len_pos..len_pos + 8].copy_from_slice(&0xDEAD_DEAD_DEAD_DEADu64.to_le_bytes());
+        let err = DslDataset::from_block(7, "tank".to_string(), &block)
+            .err()
+            .expect("a corrupt extras length is corrupt");
+        assert_eq!(err, Error::Corrupt);
+    }
+}

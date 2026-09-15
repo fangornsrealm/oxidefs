@@ -1,0 +1,574 @@
+//! # Layer 7 — DSL properties (C `dsl_prop.c`)
+//!
+//! The dataset property table (port of `module/zfs/dsl_prop.c`): the
+//! registry of known properties (their type and default) and the per-dataset
+//! `dsl_prop_record_t` map (value + source). `PLAN_LAYER_07_dsl.md` §3.
+//!
+//! ## Property kinds
+//!
+//! - **derived** — computed from the dataset, never stored (`type`,
+//!   `creation`, `origin`, `used`, `refer`, `available`); resolved by the
+//!   dataset ([`crate::dsl::dataset`]), not here;
+//! - **stored integer** (`recordsize`, `quota`, `reserved`);
+//! - **stored string** (`mountpoint`, `compression`, `checksum`).
+//!
+//! The per-dataset map holds only the properties that deviate from the
+//! default (`dsl_prop_record_t`): a value and a [`DslPropSource`]
+//! (`default` / `local` / `inherited` / `temp`). The durable form (one of the
+//! length-prefixed sections of a dataset's block 0) is
+//! [`DslProps::serialize`] / [`DslProps::deserialize`].
+//!
+//! Deferred (K6): the `hasrecvd` / `received` receive-bookkeeping properties.
+//!
+//! ## no_std
+//!
+//! `no_std`-clean: `alloc` for the map and the strings, `core` otherwise.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use oxidefs_core::{Error, OxideResult};
+
+// ─────────────────────────────────────────────────────────────────────
+// Property value / source / record
+// ─────────────────────────────────────────────────────────────────────
+
+/// A property value (integer or string; C `dsl_prop_get` `data_type`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DslPropValue {
+    /// An integer value (C `ZPROP_TYPE_INTEGER`).
+    Int(u64),
+    /// A string value (C `ZPROP_TYPE_STRING`).
+    Str(String),
+}
+
+/// A property's value source (C `zprop_source_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DslPropSource {
+    /// The compile-time default (C `ZPROP_SRC_DEFAULT`).
+    Default,
+    /// Set locally on this dataset (C `ZPROP_SRC_LOCAL`).
+    Local,
+    /// Inherited from the parent dir (C `ZPROP_SRC_INHERITED`).
+    Inherited,
+    /// A temporary override (C `ZPROP_SRC_TEMPORARY`).
+    Temp,
+}
+
+/// A per-dataset property record (C `dsl_prop_record_t`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DslPropRecord {
+    /// The value.
+    pub value: DslPropValue,
+    /// The source.
+    pub source: DslPropSource,
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Registry
+// ─────────────────────────────────────────────────────────────────────
+
+/// A property's kind (its type in the registry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DslPropKind {
+    /// Derived (computed, not stored).
+    Derived,
+    /// Stored integer.
+    Int,
+    /// Stored string.
+    Str,
+}
+
+/// A const-constructible default for a known property (the MVP registry
+/// values are a fixed `&'static str` or an integer — see [`DslPropDesc::default`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DslPropDefault {
+    /// An integer default.
+    Int(u64),
+    /// A string default.
+    Str(&'static str),
+}
+
+impl DslPropDefault {
+    /// Materialize the default as a runtime [`DslPropValue`].
+    #[must_use]
+    pub fn to_value(self) -> DslPropValue {
+        match self {
+            Self::Int(v) => DslPropValue::Int(v),
+            Self::Str(s) => DslPropValue::Str(s.to_string()),
+        }
+    }
+}
+
+/// A known property descriptor (the C `dsl_prop_t` registry entry, MVP subset).
+#[derive(Debug, Clone, Copy)]
+pub struct DslPropDesc {
+    /// The property name (C `dp_name`).
+    pub name: &'static str,
+    /// The kind (type).
+    pub kind: DslPropKind,
+    /// The default value (C `dp_default`).
+    pub default: DslPropDefault,
+}
+
+/// The registry of known properties (C `dsl_prop_init` + the `props[]` table).
+///
+/// The MVP standard set: the six derived properties plus the stored
+/// `mountpoint` / `recordsize` / `compression` / `checksum` / `quota` /
+/// `reserved`.
+pub const KNOWN_PROPS: &[DslPropDesc] = &[
+    DslPropDesc {
+        name: "type",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Str("filesystem"),
+    },
+    DslPropDesc {
+        name: "creation",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "origin",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Str(""),
+    },
+    DslPropDesc {
+        name: "used",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "refer",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "available",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "mountpoint",
+        kind: DslPropKind::Str,
+        default: DslPropDefault::Str("legacy"),
+    },
+    DslPropDesc {
+        name: "recordsize",
+        kind: DslPropKind::Int,
+        default: DslPropDefault::Int(128 * 1024),
+    },
+    DslPropDesc {
+        name: "compression",
+        kind: DslPropKind::Str,
+        default: DslPropDefault::Str("off"),
+    },
+    DslPropDesc {
+        name: "checksum",
+        kind: DslPropKind::Str,
+        default: DslPropDefault::Str("fletcher4"),
+    },
+    DslPropDesc {
+        name: "quota",
+        kind: DslPropKind::Int,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "reserved",
+        kind: DslPropKind::Int,
+        default: DslPropDefault::Int(0),
+    },
+];
+
+/// Look up a known property descriptor (C `dsl_prop_get`'s registry lookup),
+/// or `None` for an unknown name.
+#[must_use]
+pub fn prop_desc(name: &str) -> Option<&'static DslPropDesc> {
+    KNOWN_PROPS.iter().find(|d| d.name == name)
+}
+
+/// Whether `name` is a known property (C `dsl_prop_known`).
+#[must_use]
+pub fn prop_known(name: &str) -> bool {
+    prop_desc(name).is_some()
+}
+
+/// Whether `name` is a derived (computed) property.
+#[must_use]
+pub fn prop_is_derived(name: &str) -> bool {
+    matches!(prop_desc(name), Some(d) if d.kind == DslPropKind::Derived)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// DslProps — the per-dataset property map
+// ─────────────────────────────────────────────────────────────────────
+
+/// The per-dataset property map (C `dd->dd_props`): the properties that
+/// deviate from the default, each with a value and a source.
+#[derive(Debug, Clone, Default)]
+pub struct DslProps {
+    /// `name → record` (ordered).
+    map: BTreeMap<String, DslPropRecord>,
+}
+
+impl DslProps {
+    /// An empty property map (all defaults).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The number of stored (non-default) records.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether there are no stored records.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// The record for `name`, if stored (C `dsl_prop_record_find`).
+    #[must_use]
+    pub fn record(&self, name: &str) -> Option<&DslPropRecord> {
+        self.map.get(name)
+    }
+
+    /// `dsl_prop_get` — resolve `name` to its value: the stored record, else
+    /// the registry default (derived properties are resolved by the dataset,
+    /// not here).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if `name` is not a known property.
+    pub fn get(&self, name: &str) -> OxideResult<DslPropValue> {
+        if let Some(rec) = self.map.get(name) {
+            return Ok(rec.value.clone());
+        }
+        match prop_desc(name) {
+            Some(desc) => Ok(desc.default.to_value()),
+            None => Err(Error::NotFound),
+        }
+    }
+
+    /// `dsl_prop_get_integer` — resolve `name` to an integer, or an error if
+    /// it is not an integer property.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — unknown property;
+    /// - [`Error::InvalidArgument`] — not an integer property.
+    pub fn get_integer(&self, name: &str) -> OxideResult<u64> {
+        match self.get(name)? {
+            DslPropValue::Int(v) => Ok(v),
+            DslPropValue::Str(_) => Err(Error::InvalidArgument),
+        }
+    }
+
+    /// `dsl_prop_set_iuv` — set `name` to `value` locally.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — unknown property;
+    /// - [`Error::InvalidArgument`] — derived property, or a value of the
+    ///   wrong type for the property.
+    pub fn set(&mut self, name: &str, value: DslPropValue) -> OxideResult<()> {
+        let desc = prop_desc(name).ok_or(Error::NotFound)?;
+        if desc.kind == DslPropKind::Derived {
+            return Err(Error::InvalidArgument);
+        }
+        if !value_matches_kind(&value, desc.kind) {
+            return Err(Error::InvalidArgument);
+        }
+        self.map.insert(
+            name.to_string(),
+            DslPropRecord {
+                value,
+                source: DslPropSource::Local,
+            },
+        );
+        Ok(())
+    }
+
+    /// `dsl_prop_inherit` — clear any local/temp value so `name` resolves to
+    /// the inherited (parent / default) value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if `name` is not a known (stored) property.
+    pub fn inherit(&mut self, name: &str) -> OxideResult<()> {
+        let desc = prop_desc(name).ok_or(Error::NotFound)?;
+        if desc.kind == DslPropKind::Derived {
+            return Err(Error::InvalidArgument);
+        }
+        // Drop the local record; the value now resolves to the default (the
+        // MVP has no parent to inherit from at the DSL layer).
+        self.map.remove(name);
+        Ok(())
+    }
+
+    /// `dsl_prop_predict` — the value a child dataset would see for `name`
+    /// (the current value, marked `inherited`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if `name` is not a known property.
+    pub fn predict(&self, name: &str) -> OxideResult<(DslPropValue, DslPropSource)> {
+        let value = self.get(name)?;
+        Ok((value, DslPropSource::Inherited))
+    }
+
+    /// `dsl_prop_get_all` — every known property with its resolved value and
+    /// source (derived properties are filled in by the dataset).
+    #[must_use]
+    pub fn get_all(&self) -> Vec<(String, DslPropValue, DslPropSource)> {
+        let mut out = Vec::with_capacity(KNOWN_PROPS.len());
+        for desc in KNOWN_PROPS {
+            let (value, source) = match self.map.get(desc.name) {
+                Some(rec) => (rec.value.clone(), rec.source),
+                None => (desc.default.to_value(), DslPropSource::Default),
+            };
+            out.push((desc.name.to_string(), value, source));
+        }
+        out
+    }
+
+    // -- persistence (a dataset block-0 section) ---------------------------
+
+    /// Serialize to a length-prefixed little-endian blob.
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = Vec::with_capacity(4 + self.map.len() * 40);
+        v.extend_from_slice(&(self.map.len() as u32).to_le_bytes());
+        for (name, rec) in &self.map {
+            let nb = name.as_bytes();
+            v.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            v.extend_from_slice(nb);
+            match &rec.value {
+                DslPropValue::Int(val) => {
+                    v.push(0);
+                    v.extend_from_slice(&val.to_le_bytes());
+                }
+                DslPropValue::Str(s) => {
+                    v.push(1);
+                    let sb = s.as_bytes();
+                    v.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+                    v.extend_from_slice(sb);
+                }
+            }
+            v.push(match rec.source {
+                DslPropSource::Default => 0,
+                DslPropSource::Local => 1,
+                DslPropSource::Inherited => 2,
+                DslPropSource::Temp => 3,
+            });
+        }
+        v
+    }
+
+    /// Reconstruct from a [`Self::serialize`] blob.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] on a truncated blob.
+    pub fn deserialize(bytes: &[u8]) -> OxideResult<Self> {
+        let mut r = Reader::new(bytes)?;
+        let count = r.u32()? as usize;
+        let mut map = BTreeMap::new();
+        for _ in 0..count {
+            let name = r.string()?;
+            let (value, source) = {
+                let tag = r.u8()?;
+                let value = match tag {
+                    0 => DslPropValue::Int(r.u64()?),
+                    1 => DslPropValue::Str(r.string()?),
+                    _ => return Err(Error::Corrupt),
+                };
+                let source = match r.u8()? {
+                    0 => DslPropSource::Default,
+                    1 => DslPropSource::Local,
+                    2 => DslPropSource::Inherited,
+                    3 => DslPropSource::Temp,
+                    _ => return Err(Error::Corrupt),
+                };
+                (value, source)
+            };
+            map.insert(name, DslPropRecord { value, source });
+        }
+        Ok(Self { map })
+    }
+}
+
+/// Whether `value` matches `kind` (type check for `set`).
+fn value_matches_kind(value: &DslPropValue, kind: DslPropKind) -> bool {
+    match (value, kind) {
+        (DslPropValue::Int(_), DslPropKind::Int) => true,
+        (DslPropValue::Str(_), DslPropKind::Str) => true,
+        _ => false,
+    }
+}
+
+/// A bounds-checked little-endian reader over a byte slice.
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> OxideResult<Self> {
+        if buf.len() < 4 {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self { buf, pos: 0 })
+    }
+
+    fn take(&mut self, n: usize) -> OxideResult<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return Err(Error::Corrupt);
+        }
+        let out = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> OxideResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> OxideResult<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self) -> OxideResult<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> OxideResult<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn string(&mut self) -> OxideResult<String> {
+        let len = self.u16()? as usize;
+        let b = self.take(len)?;
+        String::from_utf8(b.to_vec()).map_err(|_| Error::Corrupt)
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_covers_the_standard_set() {
+        assert!(prop_known("mountpoint"));
+        assert!(prop_known("quota"));
+        assert!(prop_known("type"));
+        assert!(prop_is_derived("type"));
+        assert!(prop_is_derived("used"));
+        assert!(!prop_is_derived("mountpoint"));
+        assert!(!prop_known("no_such_prop"));
+    }
+
+    #[test]
+    fn get_returns_stored_then_default() {
+        let mut p = DslProps::new();
+        // Default.
+        assert_eq!(
+            p.get("mountpoint").unwrap(),
+            DslPropValue::Str("legacy".into())
+        );
+        assert_eq!(p.get_integer("recordsize").unwrap(), 128 * 1024);
+        // Set.
+        p.set("mountpoint", DslPropValue::Str("/data".into()))
+            .unwrap();
+        p.set("quota", DslPropValue::Int(1024)).unwrap();
+        assert_eq!(
+            p.get("mountpoint").unwrap(),
+            DslPropValue::Str("/data".into())
+        );
+        assert_eq!(p.get_integer("quota").unwrap(), 1024);
+        // Unknown.
+        assert_eq!(p.get("nope"), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn set_rejects_derived_and_wrong_type() {
+        let mut p = DslProps::new();
+        assert_eq!(
+            p.set("used", DslPropValue::Int(5)),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            p.set("mountpoint", DslPropValue::Int(5)),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(p.set("nope", DslPropValue::Int(1)), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn inherit_clears_local() {
+        let mut p = DslProps::new();
+        p.set("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        assert_eq!(
+            p.get("compression").unwrap(),
+            DslPropValue::Str("lz4".into())
+        );
+        p.inherit("compression").unwrap();
+        assert_eq!(
+            p.get("compression").unwrap(),
+            DslPropValue::Str("off".into())
+        );
+    }
+
+    #[test]
+    fn predict_reports_inherited_source() {
+        let mut p = DslProps::new();
+        p.set("checksum", DslPropValue::Str("sha256".into()))
+            .unwrap();
+        let (value, source) = p.predict("checksum").unwrap();
+        assert_eq!(value, DslPropValue::Str("sha256".into()));
+        assert_eq!(source, DslPropSource::Inherited);
+    }
+
+    #[test]
+    fn get_all_returns_every_known_prop() {
+        let p = DslProps::new();
+        let all = p.get_all();
+        assert_eq!(all.len(), KNOWN_PROPS.len());
+        let names: Vec<&str> = all.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert!(names.contains(&"mountpoint"));
+        assert!(names.contains(&"type"));
+    }
+
+    #[test]
+    fn serialize_deserialize_roundtrip() {
+        let mut p = DslProps::new();
+        p.set("mountpoint", DslPropValue::Str("/a/b".into()))
+            .unwrap();
+        p.set("quota", DslPropValue::Int(4096)).unwrap();
+        p.set("compression", DslPropValue::Str("zle".into()))
+            .unwrap();
+        let bytes = p.serialize();
+        let back = DslProps::deserialize(&bytes).unwrap();
+        assert_eq!(back.map, p.map);
+    }
+
+    #[test]
+    fn deserialize_rejects_truncated() {
+        let mut p = DslProps::new();
+        p.set("quota", DslPropValue::Int(4096)).unwrap();
+        let bytes = p.serialize();
+        let err = DslProps::deserialize(&bytes[..bytes.len() - 2])
+            .expect_err("a truncated blob is corrupt");
+        assert_eq!(err, Error::Corrupt);
+    }
+}

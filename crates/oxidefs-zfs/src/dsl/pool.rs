@@ -1,0 +1,1167 @@
+//! # Layer 7 — DSL pool (C `dsl_pool_t`, `module/zfs/dsl_pool.c`)
+//!
+//! The pool's dataset layer (per `PLAN_LAYER_07_dsl.md` §4): the dataset
+//! registry (C `dp_map`), the name map (C `dp_names` — a name ZAP in MOS),
+//! the MOS (C `dp_mos` — objset [`MOS_OBJSET_ID`] of the [`DmuSuperblock`]),
+//! the sync engine (C `dsl_sync_task` / `dsl_early_sync_task` /
+//! `dsl_pool_sync`, over the type-erased [`SyncJob`] queues), the space
+//! accounting (C `dsl_pool_space_*` / `dsl_dataset_willuse_space`), dataset
+//! create / destroy (C `dsl_dataset_create` / `dsl_dataset_destroy`), the
+//! inconsistent-dataset sweep (C `dsl_destroy_inconsistent`), and the GUID
+//! counter (C `dp_guid`).
+//!
+//! ## The layout (MVP)
+//!
+//! One pool = one objset (the MOS, objset id [`MOS_OBJSET_ID`], 4096-byte
+//! blocks) inside a [`DmuSuperblock`]:
+//!
+//! - **object 1** — the name ZAP (C `dp_names`): full dataset name → dsobj,
+//!   plus the `free_bpobj` parity entry (C `free_bpobj_t` placeholder);
+//! - **object 2 and up** — one dataset each, whose block 0 is the 768-byte
+//!   combined header ([`super::abi::DslDatasetHeader`]) + the length-prefixed
+//!   extras ([`DslDataset::header_bytes`] / [`DslDataset::from_block`]).
+//!
+//! The dataset name is **not** in block 0 (C keeps it in the pool's name
+//! map) — it comes back from the name ZAP on reopen.
+//!
+//! Because [`Zap`] and [`Objset`] own their objset by value, every MOS
+//! operation is a small open→use→close dance around [`Self::sb`] (the single
+//! source of truth): open from a clone, act, and hand back the refreshed
+//! superblock through [`Zap::close`] / [`Objset::close`].
+//!
+//! ## C → Rust
+//!
+//! | C | Rust |
+//! |---|------|
+//! | `dsl_pool_t` (dsl_pool.h) | [`DslPool`] |
+//! | `dp_map` | `datasets` |
+//! | `dp_names` (ZAP) | the name ZAP, MOS object 1 |
+//! | `dp_mos` | objset [`MOS_OBJSET_ID`] |
+//! | `dsl_pool_create` / `dsl_pool_open` / `dsl_pool_close` | [`DslPool::create`] / [`DslPool::open`] / [`DslPool::close`] |
+//! | `dsl_dataset_create` (dsl_dataset.c:279) | [`DslPool::create_dataset`] |
+//! | `dsl_dataset_destroy` (dsl_dataset.c:647) | [`DslPool::destroy_dataset`] |
+//! | `dsl_destroy_inconsistent` (dsl_pool.c) | [`DslPool::destroy_inconsistent`] |
+//! | `dsl_sync_task` / `dsl_early_sync_task` (+ `_nowait`) | [`DslPool::sync_task`] / [`DslPool::early_sync_task`] (`wait` picks the path) |
+//! | `dsl_pool_sync` (dsl_pool.c) | [`DslPool::sync`] |
+//! | `dsl_pool_free_space` / `dsl_pool_space_available` | [`DslPool::free_space`] / [`DslPool::space_available`] |
+//! | `dsl_dataset_willuse_space` / `_diduse_space` / `dsl_pool_undirty_space` | [`DslPool::willuse_space`] / [`DslPool::diduse_space`] / [`DslPool::undirty_space`] |
+//! | `dsl_pool_next_guid` | [`DslPool::next_guid`] |
+//!
+//! ## no_std
+//!
+//! `no_std`-clean: `alloc` for the maps and the names, `core` otherwise.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use oxidefs_core::{Error, OxideResult, Txg};
+
+use crate::arc::ArcCache;
+use crate::dmu::dnode::zio_err;
+use crate::dmu::objset::Objset;
+use crate::dmu::space::{DmuSuperblock, DATA_START, SUPERBLOCK_OFFSET};
+use crate::io::api::zio_read_phys;
+use crate::io::error::ZioError;
+use crate::io::types::ZioPriority;
+use crate::io::zio::{Zio, ZioExecutor};
+use crate::zap::abi::MzapHeader;
+use crate::zap::core::{Zap, ZapIo};
+
+use super::abi::DS_FLAG_INCONSISTENT;
+use super::dataset::DslDataset;
+use super::prop::DslPropValue;
+use super::synctask::SyncJob;
+use super::userhold::{busy_message, user_hold_check};
+
+// ─────────────────────────────────────────────────────────────────────
+// Layout constants
+// ─────────────────────────────────────────────────────────────────────
+
+/// The MOS objset id (C `dp_mos` — the pool's metadata objset, id 1).
+pub const MOS_OBJSET_ID: u64 = 1;
+/// The name ZAP's object in MOS (C `dp_names`).
+const NAME_ZAP_OBJ: u64 = 1;
+/// The name ZAP's hash salt (non-zero; fixed so pools interoperate).
+const NAME_ZAP_SALT: u64 = 0x603d95c6a909b2e5;
+/// The MOS block size (C `SPA_OLD_MAXBLOCKSIZE`).
+const MOS_BLOCKSIZE: u64 = 4096;
+/// The superblock read window (the serialized body is self-terminating; the
+/// tail is ignored on deserialize).
+const SUPERBLOCK_READ_SIZE: u64 = 256 * 1024;
+
+// ─────────────────────────────────────────────────────────────────────
+// DslExecutor — the type-erased I/O backend
+// ─────────────────────────────────────────────────────────────────────
+
+/// A type-erased [`ZioExecutor`] (the [`crate::io::zio::BlockIoExecutor`]
+/// pattern): wraps any executor so the pool's public surface and the queued
+/// sync-task closures are non-generic.
+pub struct DslExecutor {
+    inner: Box<dyn ZioExecutor + Send + Sync>,
+}
+
+impl core::fmt::Debug for DslExecutor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // `Box<dyn ZioExecutor>` is not `Debug`; describe the wrapper by name.
+        f.debug_struct("DslExecutor").finish_non_exhaustive()
+    }
+}
+
+impl DslExecutor {
+    /// Wrap any executor.
+    #[must_use]
+    pub fn new(executor: impl ZioExecutor + Send + Sync + 'static) -> Self {
+        Self {
+            inner: Box::new(executor),
+        }
+    }
+}
+
+impl ZioExecutor for DslExecutor {
+    fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+        self.inner.read(zio)
+    }
+    fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+        self.inner.write(zio)
+    }
+    fn flush(&self) -> Result<(), ZioError> {
+        self.inner.flush()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// DslPool
+// ─────────────────────────────────────────────────────────────────────
+
+/// One pool's dataset layer (C `dsl_pool_t`).
+///
+/// The superblock is the single source of durable truth; the `datasets` map
+/// is its in-memory mirror (C `dp_map`). Every mutation that touches MOS is
+/// durable on return (write-through, in the crash-consistent order the
+/// DMU layer defines).
+pub struct DslPool {
+    /// The pool superblock (C: `dp_spa`'s durable state).
+    sb: DmuSuperblock,
+    /// The pool name (C `dp_name` — the root dataset's name).
+    name: String,
+    /// The root dataset's dsobj (C: the pool's root `dsl_dataset_t`).
+    root_dsobj: u64,
+    /// The datasets: `dsobj → dataset` (C `dp_map`).
+    datasets: BTreeMap<u64, DslDataset>,
+    /// The ARC (admission / read cache).
+    arc: ArcCache,
+    /// The (erased) I/O backend.
+    exec: DslExecutor,
+    /// Queued (nowait) sync tasks, FIFO (C `dp_sync_taskq`).
+    sync_jobs: Vec<SyncJob>,
+    /// Queued early sync tasks (C `dp_early_sync_taskq`) — run before the
+    /// regular queue at sync.
+    early_jobs: Vec<SyncJob>,
+    /// Space dirtied since the last sync (C `dp_dirty_sync`).
+    dirty_space: u64,
+    /// The last txg that completed a sync (C `dsl_pool_sync` bookkeeping).
+    last_sync_txg: Txg,
+    /// The highest GUID handed out (C `dp_guid`; the root took 1).
+    guid_counter: u64,
+}
+
+impl DslPool {
+    // -- lifecycle (C `dsl_pool_create` / `_open` / `_close`) ------------
+
+    /// Create a fresh pool (C `dsl_pool_create` + `dsl_dataset_create` for
+    /// the root dataset): a MOS (objset 1, 4096-byte blocks), the name ZAP
+    /// (MOS object 1) seeded with `free_bpobj` and the root name, and the
+    /// root dataset (MOS object 2, block 0 = the combined header + extras).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed pool name;
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the MOS.
+    pub fn create(
+        name: &str,
+        vdev_size: u64,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+    ) -> OxideResult<Self> {
+        if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+            return Err(Error::InvalidArgument);
+        }
+        let mut mos = Objset::create(vdev_size, MOS_BLOCKSIZE)?;
+
+        // The name ZAP (C `dp_names`): MOS object 1, micro, registered below.
+        let zap_obj = mos.next_object();
+        let header = MzapHeader::micro(NAME_ZAP_SALT, 0).to_bytes();
+        let mut zap_block0 = vec![0u8; MOS_BLOCKSIZE as usize];
+        zap_block0[..header.len()].copy_from_slice(&header);
+        mos.write(zap_obj, 0, zap_block0, txg, &arc, &exec)?;
+
+        // The root dataset (C `dsl_dataset_create_sync_dd`): the next object.
+        let root_dsobj = mos.next_object();
+        let mut root = DslDataset::new(root_dsobj, name.to_string(), 0, txg, 1);
+        root.props
+            .set("mountpoint", DslPropValue::Str("/".to_string()))?;
+        mos.write(root_dsobj, 0, root.header_bytes(), txg, &arc, &exec)?;
+
+        let mut sb = mos.close();
+
+        // Register the names (C `dsl_dataset_create_sync`'s name-map write).
+        let io = ZapIo::new(txg, &arc, &exec);
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, zap_obj, &io)?;
+        zap.update(b"free_bpobj", 1, &io)?;
+        zap.add(name.as_bytes(), root_dsobj, &io)?;
+        sb = zap.close();
+
+        Ok(Self {
+            sb,
+            name: name.to_string(),
+            root_dsobj,
+            datasets: BTreeMap::from([(root_dsobj, root)]),
+            arc,
+            exec,
+            sync_jobs: Vec::new(),
+            early_jobs: Vec::new(),
+            dirty_space: 0,
+            last_sync_txg: Txg::INITIAL,
+            guid_counter: 1,
+        })
+    }
+
+    /// Open an existing pool (C `dsl_pool_open`): read the superblock, walk
+    /// the name ZAP (full name → dsobj), and rebuild each dataset from its
+    /// block 0. A crashed create / destroy is swept on the way in (C
+    /// `dsl_destroy_inconsistent`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — no dataset is named `name` (the wrong
+    ///   pool for this device);
+    /// - [`Error::Corrupt`] — a bad superblock, name ZAP, or dataset block;
+    /// - the mapped ZIO error on a read failure.
+    pub fn open(name: &str, arc: ArcCache, exec: DslExecutor, txg: Txg) -> OxideResult<Self> {
+        if name.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let mut sb = read_superblock(&exec, txg)?;
+
+        // The name map (C `dp_names`): full name → dsobj.
+        let io = ZapIo::new(txg, &arc, &exec);
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+        let mut cursor = zap.cursor_init(&io)?;
+        let mut entries: Vec<(String, u64)> = Vec::new();
+        while let Some(attr) = cursor.next() {
+            if attr.name == b"free_bpobj" {
+                continue;
+            }
+            let dsname = core::str::from_utf8(&attr.name).map_err(|_| Error::Corrupt)?;
+            entries.push((dsname.to_string(), attr.value));
+        }
+        sb = zap.close();
+        entries.sort(); // the cursor yields HCD order; normalize by name
+
+        // Every dataset, from its block 0 (C `dsl_dataset_hold_obj`'s
+        // restore half).
+        let mut datasets = BTreeMap::new();
+        let mut mos = Objset::open(sb.clone(), &arc, MOS_OBJSET_ID, txg, &exec)?;
+        for (dsname, dsobj) in entries {
+            let block = mos.read(dsobj, 0, txg, &arc, &exec)?;
+            datasets.insert(dsobj, DslDataset::from_block(dsobj, dsname, &block)?);
+        }
+        sb = mos.close();
+
+        let root_dsobj = datasets
+            .values()
+            .find(|d| d.name == name)
+            .map(|d| d.dsobj)
+            .ok_or(Error::PoolNotFound)?;
+        let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
+
+        let mut pool = Self {
+            sb,
+            name: name.to_string(),
+            root_dsobj,
+            datasets,
+            arc,
+            exec,
+            sync_jobs: Vec::new(),
+            early_jobs: Vec::new(),
+            dirty_space: 0,
+            last_sync_txg: Txg::INITIAL,
+            guid_counter,
+        };
+        pool.destroy_inconsistent(txg)?;
+        Ok(pool)
+    }
+
+    /// Close the pool (C `dsl_pool_close`), handing back the superblock.
+    /// Every write is already durable (write-through), so this is a
+    /// hand-off, not a flush.
+    #[must_use]
+    pub fn close(self) -> DmuSuperblock {
+        self.sb
+    }
+
+    // -- accessors ---------------------------------------------------------
+
+    /// The pool (root dataset) name (C `dp_name`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The root dataset's dsobj.
+    #[must_use]
+    pub const fn root_dsobj(&self) -> u64 {
+        self.root_dsobj
+    }
+
+    /// All datasets: `dsobj → dataset` (C `dp_map`).
+    #[must_use]
+    pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {
+        &self.datasets
+    }
+
+    /// The dataset `dsobj`, if any (C `dsl_dataset_hold_obj`'s lookup half).
+    #[must_use]
+    pub fn dataset(&self, dsobj: u64) -> Option<&DslDataset> {
+        self.datasets.get(&dsobj)
+    }
+
+    /// Mutable access to `dsobj` (the sync-phase mutators ride on this).
+    #[must_use]
+    pub fn dataset_mut(&mut self, dsobj: u64) -> Option<&mut DslDataset> {
+        self.datasets.get_mut(&dsobj)
+    }
+
+    /// The dataset by full name (C `dsl_dataset_name_search`).
+    #[must_use]
+    pub fn dataset_by_name(&self, name: &str) -> Option<&DslDataset> {
+        self.datasets.values().find(|d| d.name == name)
+    }
+
+    /// The last txg that completed a [`Self::sync`] ([`Txg::INITIAL`] until
+    /// the first one).
+    #[must_use]
+    pub const fn last_sync_txg(&self) -> Txg {
+        self.last_sync_txg
+    }
+
+    /// The next GUID to hand out (C `dsl_pool_next_guid` — monotonic).
+    pub fn next_guid(&mut self) -> u64 {
+        self.guid_counter += 1;
+        self.guid_counter
+    }
+
+    // -- MOS helpers (the open→use→close dance) ----------------------------
+
+    /// The next free MOS object id (C `dmu_objset_next_object(dp_mos)`, over
+    /// the MOS object registry — in-memory only, no I/O).
+    fn mos_next_object(&self) -> u64 {
+        self.sb
+            .objsets
+            .get(&MOS_OBJSET_ID)
+            .map_or(1, |rec| rec.objects.keys().max().map_or(1, |m| m + 1))
+    }
+
+    /// Run `f` against the name ZAP (MOS object 1), refreshing the
+    /// superblock with the ZAP's durable state when done (C: operations on
+    /// `dp_names` run with the MOS held; the MVP's [`Zap`] owns its objset
+    /// by value, so it is opened and closed around each use).
+    fn with_name_zap<R>(
+        &mut self,
+        txg: Txg,
+        f: impl FnOnce(&mut Zap, &ZapIo<DslExecutor>) -> OxideResult<R>,
+    ) -> OxideResult<R> {
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let mut zap = Zap::open(self.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+        let r = f(&mut zap, &io)?;
+        self.sb = zap.close();
+        Ok(r)
+    }
+
+    /// The dsobj for `name`, if registered (C `dsl_dataset_name_search`
+    /// over `dp_names`). Part of the name-map trio (`name_add` / `name_lookup`
+    /// / `name_remove`); exercised by the unit tests (the pool's runtime paths
+    /// walk the map via the cursor or the in-memory registry).
+    #[allow(dead_code)]
+    fn name_lookup(&mut self, name: &str, txg: Txg) -> OxideResult<Option<u64>> {
+        self.with_name_zap(txg, |zap, io| match zap.lookup(name.as_bytes(), io) {
+            Ok(dsobj) => Ok(Some(dsobj)),
+            Err(Error::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Register `name` → `dsobj` (C `zap_add` on `dp_names`).
+    fn name_add(&mut self, name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        self.with_name_zap(txg, |zap, io| zap.add(name.as_bytes(), dsobj, io))
+    }
+
+    /// Remove `name` from the map (C `zap_remove` on `dp_names`).
+    fn name_remove(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        self.with_name_zap(txg, |zap, io| zap.remove(name.as_bytes(), io))
+    }
+
+    /// Persist the dataset's block 0 (C: the dataset's dnode sync through
+    /// the MOS — the MVP's stand-in for the dnode-bonus write).
+    pub(crate) fn write_dataset(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        let block = {
+            let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            ds.header_bytes()
+        };
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        mos.write(dsobj, 0, block, txg, &self.arc, &self.exec)?;
+        self.sb = mos.close();
+        Ok(())
+    }
+
+    // -- dataset create / destroy (C `dsl_dataset_create` / `_destroy`) ----
+
+    /// Create a dataset under the pool root (C `zfs_dataset_create` →
+    /// `dsl_dataset_create`): `name` is relative to the pool (e.g. `a/b` on
+    /// pool `tank` creates `tank/a/b`), the parent must exist (C
+    /// `dsl_dataset_create_sync_check` → `ENOENT`), and the dataset's
+    /// mountpoint inherits the parent's (`legacy` propagates).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::AlreadyExists`] — the dataset exists;
+    /// - [`Error::DatasetNotFound`] — the parent does not;
+    /// - the mapped ZIO / space error on a write failure.
+    pub fn create_dataset(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+            return Err(Error::InvalidArgument);
+        }
+        let full_name = format!("{}/{}", self.name, name);
+        if self.datasets.values().any(|d| d.name == full_name) {
+            return Err(Error::AlreadyExists);
+        }
+        let (parent_name, segment) = full_name
+            .rsplit_once('/')
+            .expect("a joined name always has a slash");
+        let segment = segment.to_string(); // own it: `full_name` is moved into `new`
+        let parent = self
+            .datasets
+            .values()
+            .find(|d| d.name == parent_name)
+            .ok_or(Error::DatasetNotFound)?;
+        let parent_dsobj = parent.dsobj;
+        let parent_mp = match parent.props.get("mountpoint")? {
+            DslPropValue::Str(mp) => mp,
+            DslPropValue::Int(_) => String::new(), // malformed; treat as legacy
+        };
+
+        let dsobj = self.mos_next_object();
+        let mut ds = DslDataset::new(dsobj, full_name, 0, txg, self.next_guid());
+        ds.dd.dd_parent_obj = parent_dsobj;
+        let mp = if parent_mp == "legacy" {
+            "legacy".to_string()
+        } else if parent_mp.ends_with('/') {
+            format!("{parent_mp}{segment}")
+        } else {
+            format!("{parent_mp}/{segment}")
+        };
+        ds.props.set("mountpoint", DslPropValue::Str(mp))?;
+
+        // Durability: the dataset object (MOS), then the name-map entry.
+        {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.write(dsobj, 0, ds.header_bytes(), txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
+        }
+        self.name_add(&ds.name, dsobj, txg)?;
+        self.datasets.insert(dsobj, ds);
+        Ok(())
+    }
+
+    /// Resolve a caller name to its full form (C `zfs_dataset_*`'s name
+    /// handling): the pool name and anything under it is taken as-is;
+    /// anything else is relative to the pool root.
+    fn resolve_name(&self, name: &str) -> OxideResult<String> {
+        if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+            return Err(Error::InvalidArgument);
+        }
+        if name == self.name || name.starts_with(&format!("{}/", self.name)) {
+            return Ok(name.to_string());
+        }
+        Ok(format!("{}/{}", self.name, name))
+    }
+
+    /// Destroy a dataset (C `dsl_dataset_destroy`, dsl_dataset.c:647): the
+    /// pool root is refused (C `zfs destroy` → `EPERM`), a held dataset is
+    /// refused (C `dsl_destroy_head_check` → `EBUSY`), a non-empty dataset
+    /// is refused without `recursive` (C `zfs_dataset_destroy`'s
+    /// "has children" check → `EBUSY`); otherwise the children are freed
+    /// deepest-first and the dataset itself is reclaimed (the name-map
+    /// entry first, then the MOS object — the C `dsl_destroy_sync` order).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotPermitted`] — the pool root;
+    /// - [`Error::TemporarilyUnavailable`] — held, or children without
+    ///   `recursive` (both EBUSY in C);
+    /// - the mapped ZIO error on a failure.
+    pub fn destroy_dataset(&mut self, name: &str, txg: Txg, recursive: bool) -> OxideResult<()> {
+        let full_name = self.resolve_name(name)?;
+        let dsobj = self
+            .dataset_by_name(&full_name)
+            .map(|d| d.dsobj)
+            .ok_or(Error::DatasetNotFound)?;
+        if dsobj == self.root_dsobj {
+            return Err(Error::NotPermitted);
+        }
+        user_hold_check(self, dsobj)?;
+
+        let prefix = format!("{full_name}/");
+        let children: Vec<String> = self
+            .datasets
+            .values()
+            .filter(|d| d.name.starts_with(&prefix))
+            .map(|d| d.name.clone())
+            .collect();
+        if !children.is_empty() && !recursive {
+            let _ = busy_message("destroy", &full_name); // the OpenZFS EBUSY wording
+            return Err(Error::TemporarilyUnavailable);
+        }
+        if recursive {
+            // Deepest first: in lexicographic order a dataset's
+            // descendants always sort after it, so reverse = deepest first.
+            let mut children = children;
+            children.sort();
+            children.reverse();
+            for child in children {
+                self.destroy_full(&child, txg)?;
+            }
+        }
+        self.free_dataset(&full_name, dsobj, txg)
+    }
+
+    /// Destroy by full name, re-checking existence (the recursive path's
+    /// entry point — the gates were already passed by the caller).
+    fn destroy_full(&mut self, full_name: &str, txg: Txg) -> OxideResult<()> {
+        let dsobj = self
+            .dataset_by_name(full_name)
+            .map(|d| d.dsobj)
+            .ok_or(Error::DatasetNotFound)?;
+        self.free_dataset(full_name, dsobj, txg)
+    }
+
+    /// Reclaim one dataset: the name-map entry, then the MOS object, then
+    /// the in-memory map (C `dsl_destroy_sync`'s durable order).
+    fn free_dataset(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        self.name_remove(full_name, txg)?;
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
+        self.sb = mos.close();
+        self.datasets.remove(&dsobj);
+        Ok(())
+    }
+
+    /// The pool-open sweep (C `dsl_destroy_inconsistent`, dsl_pool.c:930):
+    /// a crashed create / destroy leaves `DS_FLAG_INCONSISTENT` datasets
+    /// behind; reclaim them. The pool root is never swept (it cannot be
+    /// inconsistent in the MVP; a root failure is a pool failure).
+    pub fn destroy_inconsistent(&mut self, txg: Txg) -> OxideResult<()> {
+        let doomed: Vec<(u64, String)> = self
+            .datasets
+            .values()
+            .filter(|d| d.ds.ds_flags & DS_FLAG_INCONSISTENT != 0 && d.dsobj != self.root_dsobj)
+            .map(|d| (d.dsobj, d.name.clone()))
+            .collect();
+        // C: `(void) dsl_destroy_head_sync(dp, ds, NULL, txg)` — the sweep
+        // stops at (and reports) the first hard failure.
+        let mut first_err: Option<Error> = None;
+        for (dsobj, name) in doomed {
+            if first_err.is_some() {
+                continue;
+            }
+            if let Err(e) = self.free_dataset(&name, dsobj, txg) {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    // -- the sync engine (C `dsl_sync_task` / `dsl_pool_sync`) -------------
+
+    /// Queue (or, with `wait`, run immediately) a sync task (C
+    /// `dsl_sync_task` / `dsl_sync_task_nowait`, dsl_synctask.c): the check
+    /// phase runs first (and its failure aborts the task without running
+    /// the sync phase), the sync phase runs at [`Self::sync`] over the
+    /// already-resolved argument.
+    ///
+    /// The argument is handed to both closures by value (C: `void *arg`
+    /// resolved once) — the type bound is `T: Clone + 'static` (the
+    /// nowait path boxes the closures).
+    pub fn sync_task<T>(
+        &mut self,
+        txg: Txg,
+        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + 'static,
+        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + 'static,
+        arg: T,
+        wait: bool,
+    ) -> OxideResult<()>
+    where
+        T: Clone + 'static,
+    {
+        if wait {
+            // C `dsl_sync_task` (wait): run both phases inline, no queue.
+            check(self, arg.clone())?;
+            sync(self, arg, txg)?;
+            return Ok(());
+        }
+        // C `dsl_sync_task_nowait`: erase into the queue (one copy of the
+        // argument per closure — both cannot move the same value).
+        let arg_check = arg.clone();
+        self.sync_jobs.push(SyncJob {
+            check: Box::new(move |pool: &mut DslPool| check(pool, arg_check)),
+            sync: Box::new(move |pool: &mut DslPool, txg: Txg| sync(pool, arg, txg)),
+        });
+        Ok(())
+    }
+
+    /// Queue an early sync task (C `dsl_early_sync_task` /
+    /// `dsl_early_sync_task_nowait`) — run before the regular queue at
+    /// [`Self::sync`].
+    pub fn early_sync_task<T>(
+        &mut self,
+        txg: Txg,
+        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + 'static,
+        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + 'static,
+        arg: T,
+        wait: bool,
+    ) -> OxideResult<()>
+    where
+        T: Clone + 'static,
+    {
+        if wait {
+            check(self, arg.clone())?;
+            sync(self, arg, txg)?;
+            return Ok(());
+        }
+        let arg_check = arg.clone();
+        self.early_jobs.push(SyncJob {
+            check: Box::new(move |pool: &mut DslPool| check(pool, arg_check)),
+            sync: Box::new(move |pool: &mut DslPool, txg: Txg| sync(pool, arg, txg)),
+        });
+        Ok(())
+    }
+
+    /// The txg sync (C `dsl_pool_sync` → `dsl_pool_sync_done`): run the
+    /// early queue, then the regular queue, each FIFO, each task's check
+    /// phase before its sync phase. The batch is atomic: the first failure
+    /// stops the sync (the remaining jobs are dropped) and the txg is not
+    /// recorded; on success the dirty space is cleared and `txg` becomes
+    /// the last synced txg.
+    ///
+    /// # Errors
+    ///
+    /// The first task's check / sync error.
+    pub fn sync(&mut self, txg: Txg) -> OxideResult<()> {
+        for job in core::mem::take(&mut self.early_jobs) {
+            let check = job.check;
+            let sync = job.sync;
+            check(self)?;
+            sync(self, txg)?;
+        }
+        for job in core::mem::take(&mut self.sync_jobs) {
+            let check = job.check;
+            let sync = job.sync;
+            check(self)?;
+            sync(self, txg)?;
+        }
+        self.dirty_space = 0;
+        self.last_sync_txg = txg;
+        Ok(())
+    }
+
+    // -- space accounting (C `dsl_pool_space_*`) ----------------------------
+
+    /// The pool's free space (C `dsl_pool_free_space` — the allocator).
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.sb.free_space()
+    }
+
+    /// The pool's used space (C `dsl_pool_space_used`): the bytes of the
+    /// data region held by objects (the free space subtracted from the
+    /// allocatable region — the metadata headroom is not "used").
+    #[must_use]
+    pub fn used_space(&self) -> u64 {
+        (self.sb.vdev_size - DATA_START).saturating_sub(self.sb.free_space())
+    }
+
+    /// Space dirtied since the last [`Self::sync`] (C `dp_dirty_sync`).
+    #[must_use]
+    pub const fn dirty_space_used(&self) -> u64 {
+        self.dirty_space
+    }
+
+    /// Space a new write may still use (C `dsl_pool_space_available`): the
+    /// free space, minus the dirty (sync-pending) portion.
+    #[must_use]
+    pub fn space_available(&self) -> u64 {
+        self.sb.free_space().saturating_sub(self.dirty_space)
+    }
+
+    /// `dsl_dataset_willuse_space` — would `delta` bytes fit for `dsobj`?
+    /// The quota (C `dd_quota`) is checked first, then the pool.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - [`Error::QuotaExceeded`] — past the dataset's quota;
+    /// - [`Error::NoSpaceLeft`] — past the pool's available space.
+    pub fn willuse_space(&self, dsobj: u64, delta: u64) -> OxideResult<()> {
+        let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+        let quota = ds.dd.dd_quota;
+        if quota != 0 && ds.dd.dd_used_bytes + delta > quota {
+            return Err(Error::QuotaExceeded);
+        }
+        if delta > self.space_available() {
+            return Err(Error::NoSpaceLeft);
+        }
+        Ok(())
+    }
+
+    /// `dsl_dataset_diduse_space` — `delta` bytes are now used by `dsobj`
+    /// (dirty until the next [`Self::sync`]).
+    pub fn diduse_space(&mut self, dsobj: u64, delta: u64) {
+        if let Some(ds) = self.datasets.get_mut(&dsobj) {
+            ds.block_born(delta);
+        }
+        self.dirty_space += delta;
+    }
+
+    /// `dsl_pool_undirty_space` — cancel a [`Self::diduse_space`] (the C
+    /// undirty path on a rolled-back write).
+    pub fn undirty_space(&mut self, delta: u64) {
+        self.dirty_space = self.dirty_space.saturating_sub(delta);
+    }
+}
+
+/// Read + parse the pool superblock (C `dsl_pool_open`'s preread — the MVP's
+/// superblock is a self-terminating blob at offset 0).
+fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
+    let zio = zio_read_phys(
+        txg,
+        ZioPriority::SyncRead,
+        SUPERBLOCK_OFFSET,
+        SUPERBLOCK_READ_SIZE,
+    );
+    let err: ZioError = zio.execute(exec);
+    if !err.is_ok() {
+        return Err(zio_err(err));
+    }
+    DmuSuperblock::deserialize(&zio.data_slice())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests (the PLAN §6 green gate)
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+    use crate::dsl::dataset::DSL_DATASET_SPACE;
+    use crate::dsl::userhold::{user_get_holds, user_hold, user_release};
+    use crate::io::zio::MockExecutor;
+    use oxidefs_kernel::sync::{Arc, Mutex};
+
+    const VDEV: u64 = 8 << 20; // 8 MiB
+    const TXG: Txg = Txg::from_u64(1);
+
+    fn arc() -> ArcCache {
+        ArcCache::new(1 << 20)
+    }
+
+    fn make_pool() -> DslPool {
+        DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::new(VDEV as usize)),
+            TXG,
+        )
+        .expect("create pool")
+    }
+
+    #[test]
+    fn create_yields_root_dataset_and_name_zap() {
+        let mut pool = make_pool();
+        assert_eq!(pool.datasets().len(), 1);
+        let root = pool.root_dsobj();
+        let ds = pool.dataset(root).expect("root dataset");
+        assert_eq!(ds.name, "tank");
+        assert_eq!(ds.dd.dd_head_dataset_obj, root);
+        assert_eq!(
+            ds.props.get("mountpoint").expect("mountpoint"),
+            DslPropValue::Str("/".to_string())
+        );
+        // MOS holds exactly the name ZAP and the root dataset.
+        assert_eq!(pool.used_space(), 2 * DSL_DATASET_SPACE);
+        assert_eq!(
+            pool.name_lookup("free_bpobj", TXG).expect("name map"),
+            Some(1)
+        );
+        assert_eq!(pool.name_lookup("tank", TXG).expect("name map"), Some(root));
+        assert_eq!(pool.name_lookup("nope", TXG).expect("name map"), None);
+    }
+
+    #[test]
+    fn close_and_open_roundtrip_preserves_state() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        pool.create_dataset("a", TXG).expect("create a");
+        let root = pool.root_dsobj();
+        user_hold(&mut pool, root, "h1", 123, TXG).expect("hold");
+        let holds_before = user_get_holds(&pool, root).expect("holds");
+        let used_before = pool.used_space();
+        let _sb = pool.close();
+
+        // A second executor over the same device memory (the C
+        // "close, then import" path).
+        let pool2 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        assert_eq!(pool2.datasets().len(), 2);
+        assert_eq!(pool2.used_space(), used_before);
+        assert_eq!(pool2.root_dsobj(), root);
+        let child = pool2.dataset_by_name("tank/a").expect("tank/a");
+        assert_eq!(child.dd.dd_parent_obj, root);
+        assert_eq!(
+            child.props.get("mountpoint").expect("mountpoint"),
+            DslPropValue::Str("/a".to_string())
+        );
+        assert_eq!(user_get_holds(&pool2, root).expect("holds"), holds_before);
+    }
+
+    #[test]
+    fn open_rejects_a_wrong_pool_name() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        let _sb = pool.close();
+        let err = match DslPool::open(
+            "other",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        ) {
+            Ok(_) => panic!("a wrong pool name must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err, Error::PoolNotFound);
+    }
+
+    #[test]
+    fn create_dataset_builds_the_tree() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        pool.create_dataset("a/b", TXG).expect("a/b");
+        pool.create_dataset("a/b/c", TXG).expect("a/b/c");
+        assert_eq!(pool.datasets().len(), 4);
+        assert_eq!(pool.dataset_by_name("tank/a").expect("a").ds.ds_guid, 2);
+        assert_eq!(
+            pool.dataset_by_name("tank/a/b/c")
+                .expect("c")
+                .dd
+                .dd_parent_obj,
+            pool.dataset_by_name("tank/a/b").expect("b").dsobj
+        );
+
+        // The gates (C `dsl_dataset_create_sync_check`).
+        assert!(matches!(
+            pool.create_dataset("a", TXG),
+            Err(Error::AlreadyExists)
+        ));
+        assert!(matches!(
+            pool.create_dataset("x/y", TXG),
+            Err(Error::DatasetNotFound)
+        ));
+        assert!(matches!(
+            pool.create_dataset("a//b", TXG),
+            Err(Error::InvalidArgument)
+        ));
+        assert!(matches!(
+            pool.create_dataset("/a", TXG),
+            Err(Error::InvalidArgument)
+        ));
+    }
+
+    #[test]
+    fn destroy_refuses_root_held_and_nonrecursive() {
+        let mut pool = make_pool();
+        // The pool root (C `zfs destroy` → `EPERM`).
+        assert!(matches!(
+            pool.destroy_dataset("tank", TXG, false),
+            Err(Error::NotPermitted)
+        ));
+        assert!(matches!(
+            pool.destroy_dataset("tank", TXG, true),
+            Err(Error::NotPermitted)
+        ));
+
+        pool.create_dataset("a", TXG).expect("a");
+        let dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+
+        // A held dataset (C `dsl_destroy_head_check` → `EBUSY`), then the
+        // release clears the gate.
+        user_hold(&mut pool, dsobj, "h", 1, TXG).expect("hold");
+        assert!(matches!(
+            pool.destroy_dataset("a", TXG, false),
+            Err(Error::TemporarilyUnavailable)
+        ));
+        user_release(&mut pool, dsobj, "h", TXG).expect("release");
+
+        // Children without `-r` (C `zfs_dataset_destroy` → `EBUSY`).
+        pool.create_dataset("a/b", TXG).expect("a/b");
+        assert!(matches!(
+            pool.destroy_dataset("a", TXG, false),
+            Err(Error::TemporarilyUnavailable)
+        ));
+        assert!(pool.dataset_by_name("tank/a/b").is_some());
+
+        // Unknown / malformed.
+        assert!(matches!(
+            pool.destroy_dataset("nope", TXG, false),
+            Err(Error::DatasetNotFound)
+        ));
+        assert!(matches!(
+            pool.destroy_dataset("a//b", TXG, false),
+            Err(Error::InvalidArgument)
+        ));
+        // The release cleared the hold, so now the leaf is destroyable.
+        pool.destroy_dataset("a/b", TXG, false)
+            .expect("leaf destroy");
+    }
+
+    #[test]
+    fn destroy_recursive_reclaims_space() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        pool.create_dataset("a/b", TXG).expect("a/b");
+        pool.create_dataset("a/b/c", TXG).expect("a/b/c");
+        let before = pool.used_space();
+        assert_eq!(before, 5 * DSL_DATASET_SPACE);
+        pool.destroy_dataset("a", TXG, true).expect("destroy -r");
+        assert_eq!(pool.used_space(), before - 3 * DSL_DATASET_SPACE);
+        assert_eq!(pool.datasets().len(), 1);
+        // The name-map entries are gone too.
+        assert_eq!(pool.name_lookup("tank/a", TXG).expect("name map"), None);
+        assert_eq!(pool.name_lookup("tank/a/b/c", TXG).expect("name map"), None);
+        assert_eq!(
+            pool.name_lookup("tank", TXG).expect("name map"),
+            Some(pool.root_dsobj())
+        );
+    }
+
+    #[test]
+    fn sync_runs_early_first_then_fifo() {
+        let mut pool = make_pool();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let l = log.clone();
+            let l2 = l.clone();
+            pool.early_sync_task(
+                TXG,
+                move |_p, s: String| {
+                    l2.lock().push(format!("check:{s}"));
+                    Ok(())
+                },
+                move |_p, s: String, _txg| {
+                    l.lock().push(format!("sync:{s}"));
+                    Ok(())
+                },
+                "early".to_string(),
+                false,
+            )
+            .expect("queue early");
+        }
+        for i in 0..3u32 {
+            let l = log.clone();
+            let l2 = l.clone();
+            pool.sync_task(
+                TXG,
+                move |_p, s: String| {
+                    l2.lock().push(format!("check:{s}"));
+                    Ok(())
+                },
+                move |_p, s: String, _txg| {
+                    l.lock().push(format!("sync:{s}"));
+                    Ok(())
+                },
+                format!("task{i}").to_string(),
+                false,
+            )
+            .expect("queue task");
+        }
+        pool.sync(TXG).expect("sync");
+        let got: Vec<String> = log.lock().clone();
+        let want: Vec<String> = ["early", "task0", "task1", "task2"]
+            .iter()
+            .flat_map(|s| [format!("check:{s}"), format!("sync:{s}")])
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(pool.last_sync_txg(), TXG);
+        assert_eq!(pool.dirty_space_used(), 0);
+    }
+
+    #[test]
+    fn sync_stops_at_the_failing_job() {
+        let mut pool = make_pool();
+        pool.sync_task(
+            TXG,
+            |_p, s: String| {
+                if s == "bad" {
+                    Err(Error::Internal)
+                } else {
+                    Ok(())
+                }
+            },
+            |_p, _s: String, _txg| Ok(()),
+            "bad".to_string(),
+            false,
+        )
+        .expect("queue");
+        pool.sync_task(
+            TXG,
+            |_p, _s: String| Ok(()),
+            |_p, _s: String, _txg| Ok(()),
+            "good".to_string(),
+            false,
+        )
+        .expect("queue");
+        let err = pool.sync(TXG).expect_err("must fail");
+        assert_eq!(err, Error::Internal);
+        assert_eq!(pool.last_sync_txg(), Txg::INITIAL); // the batch did not commit
+    }
+
+    #[test]
+    fn wait_tasks_run_inline() {
+        let mut pool = make_pool();
+        pool.sync_task(
+            TXG,
+            |_p, s: String| {
+                assert_eq!(s, "inline");
+                Ok(())
+            },
+            |_p, _s: String, _txg| Ok(()),
+            "inline".to_string(),
+            true,
+        )
+        .expect("wait task");
+        // Nothing was queued (the queues are still empty after a sync).
+        assert!(matches!(pool.sync(TXG), Ok(())));
+    }
+
+    #[test]
+    fn space_willuse_boundaries_and_quota() {
+        let mut pool = make_pool();
+        let root = pool.root_dsobj();
+        let avail = pool.space_available();
+        assert!(avail > 0);
+        pool.willuse_space(root, avail)
+            .expect("the exact boundary fits");
+        assert!(matches!(
+            pool.willuse_space(root, avail + 1),
+            Err(Error::NoSpaceLeft)
+        ));
+        assert!(matches!(
+            pool.willuse_space(999, 8),
+            Err(Error::DatasetNotFound)
+        ));
+
+        // A quota is checked before the pool (C `dsl_dataset_willuse_space`).
+        pool.create_dataset("a", TXG).expect("a");
+        let dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        pool.dataset_mut(dsobj).expect("a").dd.dd_quota = 4096;
+        pool.willuse_space(dsobj, 4096)
+            .expect("the quota boundary fits");
+        assert!(matches!(
+            pool.willuse_space(dsobj, 4097),
+            Err(Error::QuotaExceeded)
+        ));
+    }
+
+    #[test]
+    fn diduse_undirty_balances_and_sync_clears_dirty() {
+        let mut pool = make_pool();
+        let root = pool.root_dsobj();
+        pool.diduse_space(root, 1024);
+        assert_eq!(pool.dirty_space_used(), 1024);
+        assert_eq!(pool.space_available(), pool.free_space() - 1024);
+        // The dataset's accounting moved with the block birth.
+        assert_eq!(pool.dataset(root).expect("root").prop_used(), 1024);
+        pool.undirty_space(1024);
+        assert_eq!(pool.dirty_space_used(), 0);
+        assert_eq!(pool.space_available(), pool.free_space());
+        pool.diduse_space(root, 512);
+        pool.sync(TXG).expect("sync");
+        assert_eq!(pool.dirty_space_used(), 0);
+        assert_eq!(pool.last_sync_txg(), TXG);
+    }
+
+    #[test]
+    fn inconsistent_dataset_is_swept_on_open() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        pool.create_dataset("broken", TXG).expect("broken");
+        let dsobj = pool.dataset_by_name("tank/broken").expect("broken").dsobj;
+        // A crash mid-create/destroy leaves the flag set (C
+        // `DS_IS_INCONSISTENT`) and the dataset persisted.
+        pool.dataset_mut(dsobj).expect("broken").ds.ds_flags |= DS_FLAG_INCONSISTENT;
+        pool.write_dataset(dsobj, TXG).expect("persist");
+        let used_before = pool.used_space();
+        let _sb = pool.close();
+
+        let mut pool2 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        assert!(pool2.dataset_by_name("tank/broken").is_none());
+        assert_eq!(pool2.used_space(), used_before - DSL_DATASET_SPACE);
+        assert_eq!(
+            pool2.name_lookup("tank/broken", TXG).expect("name map"),
+            None
+        );
+    }
+}

@@ -256,6 +256,61 @@ impl Objset {
             .map_err(zio_err)
     }
 
+    /// Free object `objid` entirely (the C `dmu_free` / `dnode_free_long`
+    /// path the DSL destroy rides on): the dnode's data + interior blocks are
+    /// returned to the pool allocator, the 512-byte dnode record is freed, and
+    /// the object is unregistered. The pool superblock is re-synced so the
+    /// state is durable (the freed blocks themselves need no write — the
+    /// allocator record is the source of truth).
+    ///
+    /// Returns the number of bytes returned to the pool.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn free_object(
+        &mut self,
+        objid: u64,
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<u64> {
+        // Ensure the dnode is in memory (load it if the object is durable but
+        // not yet held).
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        let freed = dn.free_all(txg);
+        let dnode_offset = dn.dnode_offset;
+
+        let mut freed_bytes = DNODE_BYTES; // the dnode record itself
+        for (offset, size) in freed {
+            self.sb.free_block(offset, size);
+            freed_bytes += size;
+        }
+        self.sb.free_block(dnode_offset, DNODE_BYTES);
+
+        self.record_mut().objects.remove(&objid);
+        self.dnodes.remove(&objid);
+        self.refresh_used();
+
+        // Durable: the superblock reflects the freed space.
+        write_raw(SUPERBLOCK_OFFSET, &self.sb.serialize(), txg, executor)?;
+        Ok(freed_bytes)
+    }
+
     // -- accounting (C `dmu_objset_space` / `_used`) ---------------------
 
     /// The objset's used and available space (C `dmu_objset_space`).

@@ -1319,6 +1319,13 @@ impl MockExecutor {
         }
     }
 
+    /// An in-memory device over an existing shared buffer (so several
+    /// executors see the same device — the close→reopen round-trip tests).
+    #[must_use]
+    pub fn with_memory(mem: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self { mem }
+    }
+
     /// A handle to the underlying memory (for test assertions).
     #[must_use]
     pub fn memory(&self) -> Arc<Mutex<Vec<u8>>> {
