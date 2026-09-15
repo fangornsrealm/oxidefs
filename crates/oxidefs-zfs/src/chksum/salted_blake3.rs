@@ -224,7 +224,7 @@ fn compress_xof(
 ) {
     let mut state = [0u32; 16];
     compress_pre(&mut state, cv, block, block_len, counter, flags);
-    store32(&mut out[0 * 4..(0 + 1) * 4], state[0] ^ state[8]);
+    store32(&mut out[0..4], state[0] ^ state[8]);
     store32(&mut out[1 * 4..(1 + 1) * 4], state[1] ^ state[9]);
     store32(&mut out[2 * 4..(2 + 1) * 4], state[2] ^ state[10]);
     store32(&mut out[3 * 4..(3 + 1) * 4], state[3] ^ state[11]);
