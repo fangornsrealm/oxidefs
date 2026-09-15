@@ -20,8 +20,9 @@
 //!
 //! The task argument is passed by value (C: `void *arg`). The type erasure
 //! hands both closures an independent copy of the argument, so the bound is
-//! `T: Clone + 'static` — every MVP argument type (`String`, `u64`,
-//! `(String, DslPropValue)`) satisfies it.
+//! `T: Clone + Send + Sync + 'static` — every MVP argument type (`String`,
+//! `u64`, `(String, DslPropValue)`) satisfies it, and the boxed closures
+//! (and the pool that carries them) stay `Send + Sync`.
 //!
 //! ## no_std
 //!
@@ -39,11 +40,15 @@ use super::pool::DslPool;
 ///
 /// The closures capture the task's own state (C: the `arg` pointer); the job
 /// itself holds no argument — the erasure is complete.
+///
+/// The closures are `Send + Sync` so the pool (and the queued jobs) can move
+/// and be shared across threads — the SPA composer (`spa::Spa`) owns a pool
+/// and is `Send + Sync` (PLAN §8.1).
 pub(crate) struct SyncJob {
     /// The check phase: `checkfunc(pool)` (C `st_check`).
-    pub check: Box<dyn FnOnce(&mut DslPool) -> OxideResult<()>>,
+    pub check: Box<dyn FnOnce(&mut DslPool) -> OxideResult<()> + Send + Sync>,
     /// The sync phase: `syncfunc(pool, txg)` (C `st_sync`).
-    pub sync: Box<dyn FnOnce(&mut DslPool, Txg) -> OxideResult<()>>,
+    pub sync: Box<dyn FnOnce(&mut DslPool, Txg) -> OxideResult<()> + Send + Sync>,
 }
 
 impl core::fmt::Debug for SyncJob {

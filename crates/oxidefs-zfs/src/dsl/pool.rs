@@ -601,18 +601,19 @@ impl DslPool {
     /// already-resolved argument.
     ///
     /// The argument is handed to both closures by value (C: `void *arg`
-    /// resolved once) — the type bound is `T: Clone + 'static` (the
-    /// nowait path boxes the closures).
+    /// resolved once) — the type bound is `T: Clone + Send + Sync + 'static` (the
+    /// nowait path boxes the closures, which must cross threads — see
+    /// [`SyncJob`]).
     pub fn sync_task<T>(
         &mut self,
         txg: Txg,
-        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + 'static,
-        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + 'static,
+        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + Send + Sync + 'static,
+        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + Send + Sync + 'static,
         arg: T,
         wait: bool,
     ) -> OxideResult<()>
     where
-        T: Clone + 'static,
+        T: Clone + Send + Sync + 'static,
     {
         if wait {
             // C `dsl_sync_task` (wait): run both phases inline, no queue.
@@ -636,13 +637,13 @@ impl DslPool {
     pub fn early_sync_task<T>(
         &mut self,
         txg: Txg,
-        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + 'static,
-        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + 'static,
+        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + Send + Sync + 'static,
+        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + Send + Sync + 'static,
         arg: T,
         wait: bool,
     ) -> OxideResult<()>
     where
-        T: Clone + 'static,
+        T: Clone + Send + Sync + 'static,
     {
         if wait {
             check(self, arg.clone())?;

@@ -1,9 +1,12 @@
 //! Storage Pool Abstraction (SPA) — Layer 2: the pool lifecycle.
 //!
 //! The SPA layer manages the lifecycle of storage pools: creation, import,
-//! sync, export, destruction, and status reporting. It coordinates the fixed
-//! Layer-1 foundation: the vdev tree, labels (on-disk identity,
-//! [`crate::vdev::label`]), the txg engine, and the metaslab group.
+//! sync, export, destruction, and status reporting. It composes the fixed
+//! lower layers into the pool (PLAN §8, the composer): the vdev tree,
+//! the labels (on-disk identity, [`crate::vdev::label`]), the txg engine —
+//! and the data layers the pool owns: the ARC ([`crate::arc`]), the DMU
+//! address space ([`crate::dmu`]), the ZAP name maps ([`crate::zap`]), and
+//! the dataset layer ([`DslPool`] — the MOS, objset 1).
 //!
 //! # Model
 //!
@@ -18,39 +21,71 @@
 //! reference API). Callers may keep their own `Arc` to the same device —
 //! see `Arc<dyn BlockIo>::from_concrete` (`oxidefs_kernel::blockio`).
 //!
+//! # The address space (the label translation)
+//!
+//! The data layers address the pool as `[0, data_region_size)` — the DMU
+//! superblock at pool offset 0, data from 1 MiB — where
+//! `data_region_size = psize − VDEV_LABEL_START_SIZE − VDEV_LABEL_END_SIZE`
+//! (a mirror's is bounded by its smallest leg). The leaf devices carry the
+//! on-disk identity (labels + uberblock ring) in their first and last
+//! `VDEV_LABEL_START_SIZE` / `VDEV_LABEL_END_SIZE` bytes, so the data
+//! region sits between the label regions, never touching them.
+//! [`PoolExecutor`] performs the translation (pool offset `o` → device
+//! `o + VDEV_LABEL_START_SIZE`) and the mirror fan-out (PLAN §4.6):
+//! writes to every leg, reads from the first good leg.
+//!
 //! # Parity notes (pinned to the C reference)
 //!
 //! - [`Spa::create`] mirrors `spa_create` → `vdev_state_update(OPEN)` →
-//!   `vdev_label_init` (in-use check + label write, sequentially per leaf so
-//!   a device appearing twice in one create is caught) → first `spa_sync` →
-//!   `vdev_config_sync`.
+//!   duplicate-leg check (a device passed as two legs in one create is
+//!   refused) + the per-leaf in-use check → `dsl_pool_create` (the MOS + name map
+//!   + root dataset, written to the data region) → `vdev_label_init` (the
+//!   label writes) → the first `spa_sync` → `vdev_config_sync`. The data
+//!   lands before the identity — the crash-consistent order: the labels
+//!   carry an importable (real) uberblock only once the data is in place.
 //! - [`Spa::import`] mirrors `spa_load`: read the best label config, rebuild
-//!   the vdev table, load the best uberblock, and verify `ub_guid_sum`.
-//! - [`Spa::sync`] mirrors `spa_sync`: update the uberblock for the current
-//!   txg, generate the config, and run the even/odd label sync protocol.
-//! - [`Spa::destroy`] clears the leaf labels (C `vdev_label_init(...,
-//!   VDEV_LABEL_REMOVE)` ends with unlabelled devices) and exports.
+//!   the vdev table, load the best uberblock, verify `ub_guid_sum`, then
+//!   `dsl_pool_init` (rebuild the datasets from the name map + block 0).
+//! - [`Spa::sync`] mirrors `spa_sync`: the data layers first (C
+//!   `dsl_pool_sync`), then update the uberblock for the current txg and
+//!   run the even/odd label sync protocol.
+//! - [`Spa::destroy`] mirrors `spa_destroy`: refuse with EBUSY while
+//!   non-root datasets remain (C `zpool destroy` without `-f`), reclaim
+//!   them on force, clear the leaf labels (C
+//!   `vdev_label_init(..., VDEV_LABEL_REMOVE)` ends with unlabelled
+//!   devices), and export.
+
+mod executor;
 
 use core::cmp::Ordering;
 use core::num::NonZeroU64;
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use oxidefs_core::{Error, OxideResult};
+use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_kernel::sync::{Arc, Mutex};
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_nvpair::Nvlist;
 
+use crate::arc::ArcCache;
+use crate::dmu::space::DATA_START;
+use crate::dsl::DslExecutor;
+use crate::dsl::{DslDataset, DslPool};
 use crate::io::error::ZioError;
 use crate::txg::TxgManager;
 use crate::vdev::label::{
     vdev_config_generate, vdev_config_sync, vdev_label_clear, vdev_label_init,
     vdev_label_read_best_config, vdev_uberblock_load, Uberblock, POOL_STATE_ACTIVE,
 };
-use crate::vdev::{vdev_close, vdev_open, Vdev, VdevKind};
+use crate::vdev::{
+    vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE, VDEV_LABEL_START_SIZE,
+};
+
+pub use executor::PoolExecutor;
 
 /// Map a ZIO error class to the workspace-wide error.
 fn zio_err(e: ZioError) -> Error {
@@ -105,6 +140,22 @@ pub struct Spa {
 
     /// Pool creation txg (`ZPOOL_CONFIG_CREATE_TXG`).
     pub create_txg: u64,
+
+    // ── The pool's data layers (PLAN §8: the composer) ─────────────────
+    /// The pool's address space as seen by the DMU/DSL layers: the smallest
+    /// leaf's `psize` minus the two label regions (a mirror's is bounded by
+    /// its smallest leg — C `vdev_mirror`).
+    pub data_region_size: u64,
+
+    /// The ARC admission target for the pool's buffers (bytes; C
+    /// `arc_target` — the MVP fixed target, a quarter of the data region).
+    pub arc_target: u64,
+
+    /// The pool's dataset layer (C `spa->spa_dsl`): the MOS (objset 1), the
+    /// name map, the datasets, the sync-task engine — and the pool's I/O
+    /// backend (the [`PoolExecutor`] over the leaf devices, which keeps the
+    /// leaves alive alongside [`Self::devices`]).
+    pub dsl: DslPool,
 }
 
 /// Deterministic non-zero 64-bit GUID derived from `seed` and `index`
@@ -137,9 +188,13 @@ impl Spa {
     /// vdev layer).
     ///
     /// Mirrors the C create path: build the vdev table, open the vdevs, open
-    /// txg 1, generate the config, then per leaf — in use check,
-    /// `vdev_label_init`, and `vdev_config_sync` (even labels → uberblock →
-    /// odd labels).
+    /// txg 1, generate the config, then the duplicate-leg check and the
+    /// per-leaf in-use check; then
+    /// `dsl_pool_create` (the MOS + name map + root dataset, written to the
+    /// data region); then — per leaf — `vdev_label_init` and
+    /// `vdev_config_sync` (even labels → uberblock → odd labels). The data
+    /// lands before the identity: the pool is importable only after the
+    /// final config sync has written the real uberblock.
     pub fn create(
         name: &str,
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
@@ -244,11 +299,23 @@ impl Spa {
             false,
         );
 
-        // ── Per leaf: in-use check + label init (sequential, C
-        //    `vdev_inuse` ordering), then the config sync protocol ────
-        // `vdev_label_init` writes the spa uberblock template with its
-        // txg forced to 0; a fresh pool has a zeroed uberblock.
-        let template = Uberblock::new();
+        // ── In-call duplicate leaves (C: `zpool create` rejects the same
+        //    device twice) ────────────────────────────────────
+        // The per-leaf `vdev_inuse` check below only sees *existing*
+        // labels; a device passed as two legs of one create is still
+        // fresh at check time, so detect the shared allocation before
+        // anything is written (the old label-first ordering caught this
+        // as a side effect of leg 1's label write).
+        let legs_arcs: Vec<&Arc<dyn BlockIo>> = devices.iter().flatten().collect();
+        for i in 0..legs_arcs.len() {
+            for j in (i + 1)..legs_arcs.len() {
+                if Arc::ptr_eq(legs_arcs[i], legs_arcs[j]) {
+                    return Err(Error::AlreadyExists); // C: EBUSY
+                }
+            }
+        }
+
+        // ── Per leaf: in-use check (C `vdev_inuse` ordering) ────────
         for i in 0..vdevs.len() {
             if let Some(dev) = &devices[i] {
                 if vdev_label_read_best_config(dev.as_ref(), psizes[i])
@@ -257,6 +324,34 @@ impl Spa {
                 {
                     return Err(Error::AlreadyExists); // C: EBUSY
                 }
+            }
+        }
+
+        // ── The pool's data layers (C `spa_create` → `dsl_pool_create`) ─
+        // The MOS (objset 1), the name map, and the root dataset are
+        // written to the data region *before* the pool's identity is
+        // committed to the labels — the crash-consistent order: the data
+        // first, the identity last (PLAN §7.4).
+        let data_region_size = data_region_size_of(&psizes).unwrap_or(0);
+        if data_region_size < DATA_START {
+            return Err(Error::NoSpaceLeft); // the leaf is too small for the pool
+        }
+        let arc_target = default_arc_target(data_region_size);
+        let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
+        let dsl = DslPool::create(
+            name,
+            data_region_size,
+            ArcCache::new(arc_target),
+            DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
+            Txg::from_u64(txg_number),
+        )?;
+
+        // ── Per leaf: label init, then the config sync protocol ────────
+        // `vdev_label_init` writes the spa uberblock template with its
+        // txg forced to 0; a fresh pool has a zeroed uberblock.
+        let template = Uberblock::new();
+        for i in 0..vdevs.len() {
+            if let Some(dev) = &devices[i] {
                 vdev_label_init(dev.as_ref(), psizes[i], &config, &template).map_err(zio_err)?;
             }
         }
@@ -278,6 +373,9 @@ impl Spa {
             uberblock: Some(ub),
             features: SpaFeatures,
             create_txg: txg_number,
+            data_region_size,
+            arc_target,
+            dsl,
         })
     }
 
@@ -369,7 +467,22 @@ impl Spa {
 
         // A fresh open txg (C `spa_sync` on the next change).
         let txg = Arc::new(Mutex::new(TxgManager::new(&name)));
-        let _txg_number = txg.lock().open().lock().number;
+        let txg_number = txg.lock().open().lock().number;
+
+        // ── The pool's data layers (C `spa_load` → `dsl_pool_init`) ──
+        // Rebuild the MOS + name map + datasets from the data region.
+        let data_region_size = data_region_size_of(&psizes).unwrap_or(0);
+        if data_region_size < DATA_START {
+            return Err(Error::PoolNotFound); // no allocatable data region on these leaves
+        }
+        let arc_target = default_arc_target(data_region_size);
+        let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
+        let dsl = DslPool::open(
+            &name,
+            ArcCache::new(arc_target),
+            DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
+            Txg::from_u64(txg_number),
+        )?;
 
         Ok(Spa {
             name,
@@ -382,11 +495,15 @@ impl Spa {
             uberblock: Some(ub),
             features: SpaFeatures,
             create_txg,
+            data_region_size,
+            arc_target,
+            dsl,
         })
     }
 
-    /// Sync the pool: write config + uberblock for the current txg (C
-    /// `spa_sync` → `vdev_config_sync`).
+    /// Sync the pool: commit the data layers, then write config +
+    /// uberblock for the current txg (C `spa_sync`: `dsl_pool_sync` →
+    /// `vdev_config_sync` — the data first, the identity last; PLAN §7.4).
     pub fn sync(&mut self, time: &dyn TimeSource) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
@@ -395,6 +512,11 @@ impl Spa {
         let txg_number = self.txg.lock().current_txg();
         self.txg.lock().begin_sync();
 
+        // 1. The data layers (C `spa_sync` → `dsl_pool_sync`): run the
+        //    queued sync tasks over the MOS.
+        let dsl_result = self.dsl.sync(Txg::from_u64(txg_number));
+
+        // 2. The label config sync (C `vdev_config_sync`).
         let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
         ub.update(
             txg_number,
@@ -413,7 +535,7 @@ impl Spa {
             self.create_txg,
         );
 
-        let result = (|| -> OxideResult<()> {
+        let labels_result = (|| -> OxideResult<()> {
             for i in 0..self.vdevs.len() {
                 if let Some(dev) = &self.devices[i] {
                     vdev_config_sync(
@@ -431,10 +553,13 @@ impl Spa {
 
         self.txg.lock().complete_sync();
         self.uberblock = Some(ub);
-        result
+        dsl_result.and(labels_result)
     }
 
     /// Export the pool: close all vdevs (C `spa_close`).
+    ///
+    /// Every data-layer write is already durable (write-through, PLAN §7
+    /// crash consistency), so the hand-off is a close, not a flush.
     ///
     /// Call [`Spa::sync`] first to commit any pending changes.
     pub fn export(&mut self) -> OxideResult<()> {
@@ -451,12 +576,45 @@ impl Spa {
         Ok(())
     }
 
-    /// Destroy the pool: clear the labels of every leaf, then export (C
-    /// `spa_destroy` → `vdev_label_init(..., VDEV_LABEL_REMOVE)` ends with
-    /// unlabelled devices).
-    pub fn destroy(&mut self) -> OxideResult<()> {
+    /// Destroy the pool (C `spa_destroy` → `spa_destroy_state` → the final
+    /// sync + `spa_unload`): reclaim the non-root datasets when `force`
+    /// (C `zpool destroy -f`), clear the labels of every leaf, and export.
+    ///
+    /// Without `force`, a pool with non-root datasets is refused (C
+    /// `zpool destroy` → EBUSY, “must use -f because dataset … exists”).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::TemporarilyUnavailable`] — non-root datasets remain and
+    ///   `force` is false (EBUSY, C “use `-f`”);
+    /// - the mapped ZIO error on a label clear.
+    pub fn destroy(&mut self, force: bool) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
+        }
+
+        let has_datasets = self.dsl.datasets().values().any(|d| d.name != self.name);
+        if has_datasets && !force {
+            return Err(Error::TemporarilyUnavailable); // C: EBUSY, use -f
+        }
+
+        if force && has_datasets {
+            // C `zpool destroy -f`: reclaim the top-level children (their
+            // descendants ride along recursively), at the current txg.
+            let txg_number = self.txg.lock().current_txg();
+            let root_dsobj = self.dsl.root_dsobj();
+            let children: Vec<String> = self
+                .dsl
+                .datasets()
+                .values()
+                .filter(|d| d.dsobj != root_dsobj && d.dd.dd_parent_obj == root_dsobj)
+                .map(|d| d.name.clone())
+                .collect();
+            for name in children {
+                self.dsl
+                    .destroy_dataset(&name, Txg::from_u64(txg_number), true)?;
+            }
         }
 
         for i in 0..self.vdevs.len() {
@@ -468,16 +626,89 @@ impl Spa {
         self.export()
     }
 
-    /// Pool status: the current pool config (`spa_config_generate`).
+    /// Pool status: the current pool config (C `spa_get_stats` /
+    /// `spa_config_generate`), plus the capacity surface (C
+    /// `spa_pool_size` / `spa_free` / `spa_space_update`):
+    ///
+    /// - `size` — the pool's address space (one leg's data region; a
+    ///   mirror's is bounded by its smallest leg);
+    /// - `allocated` / `free` — from the pool's data layers (C
+    ///   `dsl_pool_space_used` / `dsl_pool_free_space`).
     #[must_use]
     pub fn status(&self) -> Nvlist {
-        vdev_config_generate(
+        let mut nv = vdev_config_generate(
             &self.vdevs,
             &self.name,
             self.guid,
             self.txg.lock().current_txg(),
             POOL_STATE_ACTIVE,
             self.create_txg,
+        );
+        nv.set_u64("size", self.data_region_size);
+        nv.set_u64("allocated", self.dsl.used_space());
+        nv.set_u64("free", self.dsl.free_space());
+        nv
+    }
+
+    // ── The pool's data layers (the C `spa->spa_dsl` surface) ─────────────
+
+    /// The pool's dataset layer (C `spa->spa_dsl`).
+    #[must_use]
+    pub const fn dsl(&self) -> &DslPool {
+        &self.dsl
+    }
+
+    /// Mutable access to the pool's dataset layer. Pair with
+    /// [`Self::sync`] to commit any queued sync tasks.
+    #[must_use]
+    pub fn dsl_mut(&mut self) -> &mut DslPool {
+        &mut self.dsl
+    }
+
+    /// The pool's free space (C `dsl_pool_free_space`).
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.dsl.free_space()
+    }
+
+    /// The pool's used space (C `dsl_pool_space_used`).
+    #[must_use]
+    pub fn used_space(&self) -> u64 {
+        self.dsl.used_space()
+    }
+
+    /// Space a new write may still use (C `dsl_pool_space_available`).
+    #[must_use]
+    pub fn space_available(&self) -> u64 {
+        self.dsl.space_available()
+    }
+
+    /// The pool's datasets: `dsobj → dataset` (C `dp_map`).
+    #[must_use]
+    pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {
+        self.dsl.datasets()
+    }
+
+    /// Create a dataset under the pool root at the current txg (C
+    /// `zfs create` → `dsl_dataset_create`).
+    pub fn create_dataset(&mut self, name: &str) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl
+            .create_dataset(name, Txg::from_u64(self.txg.lock().current_txg()))
+    }
+
+    /// Destroy a dataset of the pool at the current txg (C
+    /// `zfs destroy` → `dsl_dataset_destroy`).
+    pub fn destroy_dataset(&mut self, name: &str, recursive: bool) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.destroy_dataset(
+            name,
+            Txg::from_u64(self.txg.lock().current_txg()),
+            recursive,
         )
     }
 }
@@ -490,6 +721,24 @@ fn new_leaf(kind: VdevKind, path: &str, guid: u64) -> OxideResult<Vdev> {
         VdevKind::File => Vdev::new_file(path, guid),
         _ => Err(Error::NotSupported),
     }
+}
+
+/// The pool's address-space size (the DMU/DSL `vdev_size`): the smallest
+/// leaf's `psize` minus the two label regions (a mirror's is bounded by its
+/// smallest leg — C `vdev_mirror`; `None` if there is no leaf).
+fn data_region_size_of(psizes: &[u64]) -> Option<u64> {
+    let min_leaf = psizes.iter().copied().filter(|p| *p > 0).min()?;
+    Some(
+        min_leaf
+            .saturating_sub(VDEV_LABEL_START_SIZE)
+            .saturating_sub(VDEV_LABEL_END_SIZE),
+    )
+}
+
+/// The pool's ARC admission target (C `arc_target`, MVP fixed target): a
+/// quarter of the pool's address space (the OpenZFS `arc_max` scale).
+fn default_arc_target(data_region_size: u64) -> u64 {
+    data_region_size / 4
 }
 
 /// Recursively rebuild one vdev (and its subtree) from a label config node.
@@ -833,7 +1082,7 @@ mod tests {
         assert_eq!(spa.state, SpaState::Closed);
         assert_eq!(spa.vdevs[1].state(), crate::vdev::VdevState::Closed);
         assert!(matches!(spa.sync(&FixedTime(T1)), Err(Error::NotPermitted)));
-        assert!(matches!(spa.destroy(), Err(Error::NotPermitted)));
+        assert!(matches!(spa.destroy(false), Err(Error::NotPermitted)));
 
         // The pool can still be imported afterwards.
         let imported = Spa::import(vec![("exp".to_string(), dev, PSIZE)]).unwrap();
@@ -850,7 +1099,7 @@ mod tests {
         )
         .unwrap();
 
-        spa.destroy().unwrap();
+        spa.destroy(false).unwrap();
         assert_eq!(spa.state, SpaState::Closed);
 
         // All four labels of the leaf are wiped.
@@ -1099,5 +1348,143 @@ mod tests {
         assert_ne!(a, 0);
         assert_ne!(guid_from_seed("tank", 3), guid_from_seed("tank", 4));
         assert_ne!(guid_from_seed("tank", 3), guid_from_seed("tank2", 3));
+    }
+
+    // ── PLAN §8.7: the composer's invariants (P01–P04) ────────────────
+
+    /// PLAN §8.1: `Spa` is `Send + Sync` (the pool is shared across threads).
+    #[test]
+    fn spa_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Spa>();
+    }
+
+    /// The pool's address space is the smallest leg's `psize` minus the two
+    /// label regions (a mirror is bounded by its smallest leg — C
+    /// `vdev_mirror`); the ARC target is a quarter of it.
+    #[test]
+    fn data_region_size_is_the_smallest_leg_minus_labels() {
+        let d1 = dev_arc(MemDevice::new(PSIZE));
+        let spa = Spa::create(
+            "dr1",
+            vec![("dr1".to_string(), VdevKind::Disk, d1, PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.data_region_size,
+            PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE
+        );
+        assert_eq!(spa.arc_target, spa.data_region_size / 4);
+
+        // A mirror is bounded by its *smallest* leg.
+        let big = PSIZE + 8 * 1024 * 1024;
+        let d2 = dev_arc(MemDevice::new(PSIZE));
+        let d3 = dev_arc(MemDevice::new(big));
+        let spa = Spa::create(
+            "dr2",
+            vec![
+                ("dr2a".to_string(), VdevKind::Disk, d2, PSIZE),
+                ("dr2b".to_string(), VdevKind::Disk, d3, big),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.data_region_size,
+            PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE
+        );
+    }
+
+    /// Create → datasets → sync → export → import: the dataset tree (names,
+    /// dsobjs, parent links) survives the round trip through the data
+    /// region — the pool exposes its datasets to upper layers (PLAN §8.4).
+    #[test]
+    fn create_import_round_trip_preserves_datasets() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "rt",
+            vec![("rt".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data/nested").unwrap();
+        assert_eq!(spa.datasets().len(), 3); // root + data + data/nested
+        spa.sync(&FixedTime(T1)).unwrap();
+        spa.export().unwrap();
+        drop(spa);
+
+        let imported = Spa::import(vec![("rt".to_string(), dev, PSIZE)]).unwrap();
+        let dsl = imported.dsl();
+        assert_eq!(dsl.datasets().len(), 3);
+        let root = dsl.dataset_by_name("rt").expect("the root dataset");
+        assert_eq!(dsl.root_dsobj(), root.dsobj);
+        let data = dsl.dataset_by_name("rt/data").expect("rt/data");
+        let nested = dsl
+            .dataset_by_name("rt/data/nested")
+            .expect("rt/data/nested");
+        assert_eq!(data.dd.dd_parent_obj, root.dsobj);
+        assert_eq!(nested.dd.dd_parent_obj, data.dsobj);
+    }
+
+    /// C `zpool destroy`: refused with EBUSY ("must use -f") while non-root
+    /// datasets remain; with `force` they are reclaimed, the labels are
+    /// cleared, and the pool exported.
+    #[test]
+    fn destroy_refuses_without_force_and_reclaims_with_force() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "dstds",
+            vec![("dstds".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        spa.create_dataset("data").unwrap();
+
+        // C `zpool destroy` (no -f): EBUSY — the dataset must go first.
+        assert!(matches!(
+            spa.destroy(false),
+            Err(Error::TemporarilyUnavailable)
+        ));
+
+        // The refusal left the pool untouched.
+        assert_eq!(spa.state, SpaState::Open);
+        assert!(spa.dsl().dataset_by_name("dstds/data").is_some());
+
+        // C `zpool destroy -f`: reclaimed, unlabelled, exported.
+        spa.destroy(true).unwrap();
+        assert_eq!(spa.state, SpaState::Closed);
+        assert!(vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .is_none());
+        let gone = Spa::import(vec![("dstds".to_string(), dev, PSIZE)]);
+        assert!(matches!(gone, Err(Error::PoolNotFound)));
+    }
+
+    /// The capacity surface (C `zpool status`: size / allocated / free).
+    #[test]
+    fn status_reports_capacity() {
+        let d1 = dev_arc(MemDevice::new(PSIZE));
+        let spa = Spa::create(
+            "cap",
+            vec![("cap".to_string(), VdevKind::Disk, d1, PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        let st = spa.status();
+        let size = st.get_u64("size").unwrap();
+        let allocated = st.get_u64("allocated").unwrap();
+        let free = st.get_u64("free").unwrap();
+
+        // size — the pool's address space (the data region).
+        assert_eq!(size, PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE);
+        // allocated — the name ZAP + the root dataset (each a dnode + block 0).
+        assert_eq!(allocated, 2 * crate::dsl::DSL_DATASET_SPACE);
+        // allocated + free covers the allocatable region (past DATA_START).
+        assert_eq!(allocated + free, size - DATA_START);
     }
 }

@@ -199,9 +199,11 @@ impl<T> Arc<T> {
             ptr: NonNull::new(mem).expect("alloc returned non-null"),
         }
     }
+}
 
+impl<T: ?Sized> Arc<T> {
     /// Get the raw pointer to the contained value (for FFI / `cabi`
-    /// interop).
+    /// interop, and for identity comparison via [`Self::ptr_eq`]).
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
         // SAFETY: see `deref`.
@@ -215,14 +217,14 @@ impl<T> Arc<T> {
         unsafe { (*self.ptr.as_ptr()).count.load(Ordering::Acquire) }
     }
 
-    /// Check whether two `Arc` pointers point to the same allocation.
+    /// Check whether two `Arc` pointers point to the same allocation
+    /// (address equality — `core::ptr::addr_eq`, metadata ignored; for a
+    /// given `T` two identical addresses carry identical metadata).
     #[must_use]
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
-        this.ptr.as_ptr() == other.ptr.as_ptr()
+        core::ptr::addr_eq(this.ptr.as_ptr(), other.ptr.as_ptr())
     }
-}
 
-impl<T: ?Sized> Arc<T> {
     /// Consume this `Arc`, returning a raw pointer to the allocation
     /// without decrementing the strong count.
     ///
@@ -260,8 +262,10 @@ impl<T: ?Sized> core::convert::AsRef<T> for Arc<T> {
     }
 }
 
-unsafe impl<T: Send + Sync> Send for Arc<T> {}
-unsafe impl<T: Send + Sync> Sync for Arc<T> {}
+// `?Sized` so `Arc<dyn Trait>` is `Send + Sync` when the trait is (std
+// matches this: `unsafe impl<T: ?Sized + Send + Sync> Send for Arc<T>`).
+unsafe impl<T: Send + Sync + ?Sized> Send for Arc<T> {}
+unsafe impl<T: Send + Sync + ?Sized> Sync for Arc<T> {}
 
 // ─────────────────────────────────────────────────────────────────────
 // Mutex (spinlock-based)

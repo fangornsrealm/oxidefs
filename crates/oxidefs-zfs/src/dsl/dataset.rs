@@ -32,6 +32,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_kernel::sync::Mutex;
 
 use crate::zil::Zilog;
 
@@ -63,8 +64,13 @@ pub struct DslDataset {
     pub ds: DslDatasetPhys,
     /// The dir record (C `dd_phys`, `dsl_dir_phys_t` — the same MOS object).
     pub dd: DslDirPhys,
-    /// The dataset's ZIL (C `ds_zil`, `zilog_t`; the K5/K6 seam).
-    pub zil: Zilog,
+    /// The dataset's ZIL (C `ds_zil`, `zilog_t`; the K5/K6 seam). Locked:
+    /// a [`Zilog`] is `Send` but intentionally **not** `Sync` (raw
+    /// pointers + `FnOnce` callbacks, see `zil::zlog`), and PLAN §0.2
+    /// requires the pool (and its datasets) to be `Send + Sync` — the lock
+    /// is the §0.2 way to make that hold (one thread at a time, safe to
+    /// share).
+    pub zil: Mutex<Zilog>,
     /// The stored properties (C: the props ZAP; MVP: the header extras).
     pub props: DslProps,
     /// Named user holds: `tag → hold time (seconds)` (C `dsl_userhold`;
@@ -106,7 +112,7 @@ impl DslDataset {
             name,
             ds,
             dd,
-            zil: Zilog::new(dsobj, DSL_DATASET_BLOCKSIZE),
+            zil: Mutex::new(Zilog::new(dsobj, DSL_DATASET_BLOCKSIZE)),
             props: DslProps::new(),
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
@@ -314,7 +320,7 @@ impl DslDataset {
         let header = DslDatasetHeader {
             ds: self.ds,
             dd: self.dd,
-            zil: self.zil.header,
+            zil: self.zil.lock().header,
         };
         let mut v: Vec<u8> = Vec::with_capacity(DSL_DATASET_BLOCKSIZE as usize);
         v.extend_from_slice(&header.to_bytes());
@@ -366,7 +372,7 @@ impl DslDataset {
             name,
             ds: header.ds,
             dd: header.dd,
-            zil: Zilog::with_header(dsobj, DSL_DATASET_BLOCKSIZE, header.zil),
+            zil: Mutex::new(Zilog::with_header(dsobj, DSL_DATASET_BLOCKSIZE, header.zil)),
             props: DslProps::new(),
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
@@ -482,7 +488,7 @@ mod tests {
         assert_eq!(d.ds.ds_creation_time, 1_700_000_000);
         assert_eq!(d.ds.ds_creation_txg, TXG.to_u64());
         assert_eq!(d.dd.dd_head_dataset_obj, 7);
-        assert_eq!(d.zil.header.zh_claim_txg, 0);
+        assert_eq!(d.zil.lock().header.zh_claim_txg, 0);
         assert_eq!(d.props.len(), 0);
         assert!(d.userholds.is_empty());
         assert!(d.snapnames.is_empty());
