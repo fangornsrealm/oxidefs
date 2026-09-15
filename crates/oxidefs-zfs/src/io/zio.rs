@@ -202,6 +202,11 @@ pub struct Zio {
     cksum: Mutex<ZioCksum>,
     error: Mutex<ZioError>,
     done: Mutex<Option<ZioDoneFn>>,
+    /// Opaque caller data passed through to the done callback (the C
+    /// `zio_t.io_private`). The caller **must guarantee the pointed-to data
+    /// outlives this ZIO's completion** (including on other threads in the
+    /// async `start` path): no ownership is transferred, the pointer is only
+    /// loaded atomically and passed opaquely.
     private: AtomicPtr<u8>,
     transforms: Mutex<Vec<ZioTransform>>,
     /// The per-ZIO crypto context (key / IV / AAD) for the encrypt transform,
@@ -233,7 +238,9 @@ pub struct Zio {
 
 // SAFETY: every interior-mutable field is guarded by a `Mutex` (spinlock) or is
 // an atomic; the sole raw pointer (`private`) is opaque and only ever read
-// through an atomic load and passed opaquely to the done callback. The only
+// through an atomic load and passed opaquely to the done callback — its
+// referent's lifetime is the caller's responsibility (no ownership transfer),
+// so sharing the `Zio` itself across threads is sound. The only
 // recursive fields are `children: Mutex<ChildLinks>` and
 // `parents: Mutex<Vec<Arc<Zio>>>`, whose `Arc<Zio>` is sound to share across
 // threads precisely because all of `Zio`'s state is lock-protected (the cycle
@@ -389,10 +396,23 @@ impl Zio {
     pub fn set_done(&self, done: Option<ZioDoneFn>) {
         *self.done.lock() = done;
     }
+    /// An opaque caller pointer passed through to the done callback (the C
+    /// `io_private`).
+    ///
+    /// # Ownership
+    ///
+    /// No ownership or lifetime tracking occurs: the ZIO only ever loads the
+    /// pointer and hands it to the callback. **The caller must guarantee the
+    /// pointed-to data outlives this ZIO's completion** — in the async
+    /// [`Zio::start`] path the callback may run on another thread, so stack
+    /// temporaries that die before completion are use-after-free.
     #[must_use]
     pub fn private_ptr(&self) -> *mut u8 {
         self.private.load(AtomicOrdering::SeqCst)
     }
+
+    /// Set the opaque caller pointer (see [`Zio::private_ptr`] for the
+    /// caller's lifetime obligation).
     pub fn set_private(&self, p: *mut u8) {
         self.private.store(p, AtomicOrdering::SeqCst);
     }
@@ -991,9 +1011,33 @@ impl Zio {
         }
     }
 
+    /// The attached children (live, then settled) as an owned `Vec`.
+    ///
+    /// Note the cost: this allocates a new `Vec` and clones every `Arc`
+    /// under the lock. Use [`Zio::with_children`] to process the children
+    /// without that allocation, or [`Zio::walk_children`] for a plain visit.
     #[must_use]
     pub fn children(&self) -> Vec<Arc<Zio>> {
         self.children.lock().all()
+    }
+
+    /// Process the attached children under the lock **without** the owned
+    /// `Vec` allocation that [`Zio::children`] performs: the closure
+    /// receives the live and settled child lists (both in attachment order)
+    /// as borrowed slices.
+    ///
+    /// # Soundness
+    ///
+    /// The closure runs while the (non-reentrant) `children` spinlock is
+    /// held. Do **not** call any method that re-locks `children` from
+    /// inside it — e.g. [`Zio::children`], [`Zio::num_children`],
+    /// [`Zio::walk_children`], [`Zio::with_children`] — or the call will
+    /// self-deadlock. Read any such values into a local *before* calling
+    /// this, and only touch the borrowed slices (and atomic accessors like
+    /// [`Zio::offset`]) inside the closure.
+    pub fn with_children<R, F: FnOnce(&[Arc<Zio>], &[Arc<Zio>]) -> R>(&self, f: F) -> R {
+        let links = self.children.lock();
+        f(&links.live, &links.settled)
     }
 
     /// The attached children whose contribution is still unclaimed (`live` only)
@@ -1019,6 +1063,15 @@ impl Zio {
 
     /// Visit every child of this ZIO in attachment order (OpenZFS
     /// `zio_walk_children`).
+    ///
+    /// # Soundness
+    ///
+    /// The visitor runs while the (non-reentrant) `children` spinlock is
+    /// held. Do **not** call any method that re-locks `children` from
+    /// inside it — e.g. [`Zio::children`], [`Zio::num_children`],
+    /// [`Zio::walk_children`], [`Zio::with_children`] — or the call will
+    /// self-deadlock. Only touch the visited child via atomic accessors
+    /// (e.g. [`Zio::offset`], [`Zio::error`]).
     pub fn walk_children<F: FnMut(&Zio)>(&self, mut visit: F) {
         let links = self.children.lock();
         for child in links.live.iter().chain(links.settled.iter()) {
@@ -1089,12 +1142,14 @@ impl Zio {
     }
 
     /// The worst error class across all children (after they've completed).
+    ///
+    /// Iterates the children under the lock (no owned-`Vec` allocation).
     #[must_use]
     pub fn inherit_child_errors(&self) -> ZioError {
         let mut worst = ZioError::Ok;
-        for child in self.children() {
+        self.walk_children(|child| {
             worst = worst_error(worst, child.error());
-        }
+        });
         worst
     }
 
@@ -1557,6 +1612,40 @@ mod tests {
         let mut count = 0usize;
         p1.walk_children(|_z| count += 1);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn with_children_visits_live_and_settled_without_owned_vec() {
+        let parent = Zio::new(ZioType::Null, Txg::from_u64(1), ZioPriority::SyncRead);
+        let c1 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        c1.set_offset(1);
+        let c2 = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        c2.set_offset(2);
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c1));
+        Zio::add_child(Arc::clone(&parent), Arc::clone(&c2));
+
+        // While nothing has settled, `live` holds both, in attachment order.
+        parent.with_children(|live, settled| {
+            assert_eq!(live.len(), 2);
+            assert_eq!(settled.len(), 0);
+            assert_eq!(
+                live.iter().map(|z| z.offset()).collect::<Vec<u64>>(),
+                vec![1, 2]
+            );
+        });
+
+        // Whether or not a child has since settled out of `live`, the two
+        // views must partition exactly the attached child set.
+        let mem = MockExecutor::new(64);
+        let _ = c1.execute(&mem);
+        // Read the total *outside* the closure: `with_children` holds the
+        // `children` lock while running it, and `num_children` re-locks it —
+        // calling it inside would self-deadlock the (non-reentrant) spinlock.
+        let total = parent.num_children();
+        assert_eq!(total, 2);
+        parent.with_children(|live, settled| {
+            assert_eq!(live.len() + settled.len(), total);
+        });
     }
 
     #[test]

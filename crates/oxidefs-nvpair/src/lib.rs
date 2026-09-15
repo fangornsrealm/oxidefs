@@ -1860,3 +1860,108 @@ mod tests {
         assert_eq!(nvl, unpacked);
     }
 }
+
+/// Property-based tests (proptest) for the pack/unpack round-trip.
+///
+/// These complement the fixed-value round-trip tests above by exploring the
+/// space of (name, value) combinations: for a generated `Nvlist` with unique
+/// names, `unpack(pack(nvl))` and `unpack_xdr(pack_xdr(nvl))` must reproduce
+/// it exactly (order and value).
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A random [`NvpairValue`] (scalar / array / string / finite float).
+    ///
+    /// Strings are restricted to those without interior NUL bytes: the wire
+    /// format is NUL-terminated, so a string containing `\0` is truncated on
+    /// unpack by design and cannot round-trip (that is a format limitation,
+    /// not a codec bug).
+    fn value() -> impl Strategy<Value = NvpairValue> {
+        let str_no_nul = any::<String>()
+            .prop_filter("no interior NUL", |s: &String| !s.contains('\0'))
+            .prop_map(NvpairValue::String);
+        prop_oneof![
+            any::<bool>().prop_map(NvpairValue::Bool),
+            any::<bool>().prop_map(NvpairValue::BoolValue),
+            any::<u8>().prop_map(NvpairValue::Byte),
+            any::<i8>().prop_map(NvpairValue::I8),
+            any::<u8>().prop_map(NvpairValue::U8),
+            any::<i16>().prop_map(NvpairValue::I16),
+            any::<u16>().prop_map(NvpairValue::U16),
+            any::<i32>().prop_map(NvpairValue::I32),
+            any::<u32>().prop_map(NvpairValue::U32),
+            any::<i64>().prop_map(NvpairValue::I64),
+            any::<u64>().prop_map(NvpairValue::U64),
+            any::<u64>().prop_map(NvpairValue::Htime),
+            // finite only: NaN would break the `PartialEq` round-trip (NaN != NaN)
+            any::<f64>()
+                .prop_filter("finite f64", |f: &f64| f.is_finite())
+                .prop_map(NvpairValue::F64),
+            str_no_nul,
+            proptest::collection::vec(any::<u8>(), 0..16).prop_map(NvpairValue::Data),
+            proptest::collection::vec(any::<bool>(), 0..8).prop_map(NvpairValue::BoolArray),
+            proptest::collection::vec(any::<i8>(), 0..8).prop_map(NvpairValue::I8Array),
+            proptest::collection::vec(any::<u8>(), 0..8).prop_map(NvpairValue::U8Array),
+            proptest::collection::vec(any::<i16>(), 0..8).prop_map(NvpairValue::I16Array),
+            proptest::collection::vec(any::<u16>(), 0..8).prop_map(NvpairValue::U16Array),
+            proptest::collection::vec(any::<i32>(), 0..8).prop_map(NvpairValue::I32Array),
+            proptest::collection::vec(any::<u32>(), 0..8).prop_map(NvpairValue::U32Array),
+            proptest::collection::vec(any::<i64>(), 0..8).prop_map(NvpairValue::I64Array),
+            proptest::collection::vec(any::<u64>(), 0..8).prop_map(NvpairValue::U64Array),
+            proptest::collection::vec(
+                any::<String>().prop_filter("no interior NUL", |s: &String| !s.contains('\0')),
+                0..8,
+            )
+            .prop_map(NvpairValue::StringArray),
+        ]
+    }
+
+    /// A random list of (unique-name, value) pairs.
+    fn pairs() -> impl Strategy<Value = Vec<(String, NvpairValue)>> {
+        proptest::collection::vec(value(), 0..12).prop_map(|vals| {
+            vals.into_iter()
+                .enumerate()
+                .map(|(i, v)| (format!("key{i}"), v))
+                .collect()
+        })
+    }
+
+    fn build_nvlist(pairs: Vec<(String, NvpairValue)>) -> Nvlist {
+        let mut nvl = Nvlist::new();
+        for (name, value) in pairs {
+            nvl.set(&name, value);
+        }
+        nvl
+    }
+
+    proptest! {
+        /// `unpack(pack(nvl)) == nvl` for the native wire format.
+        #[test]
+        fn native_pack_unpack_roundtrip(pairs in pairs()) {
+            let nvl = build_nvlist(pairs);
+            let unpacked = Nvlist::unpack(&nvl.pack()).unwrap();
+            prop_assert_eq!(nvl, unpacked);
+        }
+
+        /// `unpack_xdr(pack_xdr(nvl)) == nvl` for the XDR wire format.
+        #[test]
+        fn xdr_pack_unpack_roundtrip(pairs in pairs()) {
+            let nvl = build_nvlist(pairs);
+            let unpacked = Nvlist::unpack_xdr(&nvl.pack_xdr()).unwrap();
+            prop_assert_eq!(nvl, unpacked);
+        }
+
+        /// Nested `Nvlist` / `NvlistArray` values round-trip exactly.
+        #[test]
+        fn nested_nvlist_roundtrip(pairs in pairs()) {
+            let child = build_nvlist(pairs);
+            let mut nvl = Nvlist::new();
+            nvl.set("child", NvpairValue::Nvlist(child.clone()));
+            nvl.set("kids", NvpairValue::NvlistArray(vec![child.clone(), child]));
+            let unpacked = Nvlist::unpack(&nvl.pack()).unwrap();
+            prop_assert_eq!(nvl, unpacked);
+        }
+    }
+}

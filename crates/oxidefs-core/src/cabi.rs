@@ -2399,9 +2399,15 @@ pub struct ZfsCmd {
 impl ZfsCmd {
     /// Creates a zeroed `ZfsCmd` with the given pool/dataset name.
     ///
+    /// `zc_name` is always NUL-terminated: the name is copied byte-for-byte
+    /// (no NUL is required in `name`), and the terminator position
+    /// (`zc_name[name.len()]`) is explicitly written — the guarantee does
+    /// not depend on the zero-initialization below.
+    ///
     /// # Panics
     ///
-    /// Panics if `name` is longer than `MAXPATHLEN - 1` bytes (excluding NUL).
+    /// Panics if `name` is longer than `MAXPATHLEN - 1` bytes (the array is
+    /// `MAXPATHLEN` wide and must leave room for the NUL terminator).
     pub fn new(name: &str) -> Self {
         let bytes = name.as_bytes();
         assert!(
@@ -2493,9 +2499,14 @@ impl ZfsCmd {
             },
             zc_zoneid: 0,
         };
-        cmd.zc_name[..bytes.len()].copy_from_slice(unsafe {
-            core::slice::from_raw_parts(bytes.as_ptr() as *const c_char, bytes.len())
-        });
+        // Copy byte-for-byte (no `unsafe` needed: on this ABI `c_char` is a
+        // single byte, and the `MAXPATHLEN` bound above already keeps the
+        // copy within the array).
+        for (dst, &src) in cmd.zc_name[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src as c_char;
+        }
+        // Explicit NUL terminator (position `bytes.len()` < `MAXPATHLEN`).
+        cmd.zc_name[bytes.len()] = 0;
         cmd
     }
 }
@@ -2610,18 +2621,24 @@ mod ioctl_layout_tests {
 //
 // The C-ABI layer is the *wire format* and is inherently unsafe.
 
-// Explicit compile-time check: ensure the C-ABI types are NOT
-// accidentally marked Send/Sync.
+// Explicit documentation hook (intentionally a no-op function, not a
+// `#[test]`): the C-ABI wire types below must NOT be `Send`/`Sync`.
+// The compiler enforces this today — they contain raw C pointers (via
+// `Nvlist`), so the auto traits are refused unless someone adds an
+// explicit `unsafe impl Send`/`Sync`, which `#![deny(unsafe_op_in_unsafe_fn)]`
+// and review make visible. A true compile-time negative assertion would
+// require a compile-fail test harness (e.g. `trybuild`), which the
+// workspace does not use; the name of this item pins the expectation.
 #[cfg(test)]
-fn _assert_not_send_sync() {
-    // If these compile, it means the types are Send/Sync, which would
-    // be a bug (they contain raw C pointers).
-    fn assert_send<T: Send>() {}
-    fn assert_sync<T: Sync>() {}
+fn _cabi_wire_types_are_not_send_sync_by_default() {
+    // Intentional no-op; see the module comment above for the invariant:
+    // these types own C-side memory that is not safe to move or share
+    // across thread boundaries without explicit synchronization.
+    fn _assert_send<T: Send>() {}
+    fn _assert_sync<T: Sync>() {}
 
-    // We *cannot* call these with ZpoolStat etc. because they would
-    // fail to compile (which is what we want). Instead, we document
-    // the expectation here. The actual enforcement is by the compiler:
-    // if someone adds `unsafe impl Send for ZpoolStat`, the
-    // `#[deny(unsafe_op_in_unsafe_fn)]` lint will catch it.
+    // We *cannot* call these with `ZpoolStat` etc. because they would
+    // fail to compile (which is exactly what we want). If the invariant
+    // above is ever violated by an `unsafe impl`, that is a soundness
+    // regression and must be rejected in review.
 }

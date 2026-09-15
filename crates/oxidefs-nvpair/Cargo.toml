@@ -32,3 +32,4 @@ no_std = []
 
 [dev-dependencies]
 env_logger = { workspace = true }
+proptest = { workspace = true }

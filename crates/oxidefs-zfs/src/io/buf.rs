@@ -87,6 +87,14 @@ impl ZioBufSeg {
     ///
     /// If the backing is shared with other owners, a private copy is
     /// detached first (copy-on-write) so the write cannot leak into them.
+    ///
+    /// # Performance
+    ///
+    /// A CoW detach is a full heap allocation + memcpy of this segment's
+    /// view (`len` bytes, plus any unused backing the view covers). For the
+    /// multi-MiB block sizes the ARC cache holds (up to 128 MiB blocks), a
+    /// detach through a shared segment is a multi-MiB copy; callers that
+    /// will not mutate should keep using the zero-copy [`ZioBufSeg::as_slice`].
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.detach_if_shared();
@@ -369,6 +377,14 @@ impl ZioBuf {
     /// truncating trims from the tail, dropping trailing segments as needed.
     /// Mutations are copy-on-write: if the affected backing is shared with
     /// another owner, a private copy is detached first.
+    ///
+    /// # Performance
+    ///
+    /// Growing a shared segment detaches it — a full copy of the segment's
+    /// view (a multi-MiB allocation + memcpy for large ARC blocks) plus the
+    /// `extra` zero-fill. Repeated small grows of a shared buffer pay that
+    /// once per shared-owner transition; extending a private buffer is an
+    /// amortized `Vec::resize`.
     pub fn resize(&mut self, len: usize) {
         let cur = self.len();
         if len == cur {
@@ -422,6 +438,14 @@ impl ZioBuf {
     /// leaving the remaining bytes in `self` (the `abd_get_offset_size` /
     /// destructive-slice semantic). `self` is left holding the bytes before and
     /// after the removed range (at most two segments).
+    ///
+    /// # Performance
+    ///
+    /// This is a destructive copy, not a view: every byte of `self` is moved
+    /// into one of three fresh `Vec`s (`out`, `before`, `after`) — cost
+    /// proportional to the **whole** buffer, not just the removed range, and
+    /// independent of sharing. Use [`ZioBuf::slice`] (zero-copy views) when
+    /// the source must stay intact.
     #[must_use]
     pub fn split(&mut self, off: usize, size: usize) -> ZioBuf {
         let total = self.len();

@@ -45,11 +45,18 @@ struct MsInner {
     /// Current txg
     current_txg: Txg,
 
-    /// Weight for allocation preference (lower is preferred)
+    /// Weight for allocation preference (C `ms_weight`, lower is preferred).
+    ///
+    /// Reserved for the weighted allocation policy (C `metaslab_alloc`
+    /// orders candidates by weight before taking space). The current MVP
+    /// policy is "first region with enough space" and does not consult the
+    /// weight, so this is stored for C parity but intentionally unused.
     #[allow(dead_code)]
     weight: u64,
 
-    /// Activation weight (0 = primary, 1 = secondary, 2 = claim)
+    /// Activation weight (C `ms_activation_weight`: 0 = primary,
+    /// 1 = secondary, 2 = claim). Same status as [`MsInner::weight`]:
+    /// stored for parity, not yet consulted by the allocation policy.
     #[allow(dead_code)]
     activation_weight: u64,
 }
@@ -149,7 +156,22 @@ impl Metaslab {
     }
 
     /// Free space in this metaslab.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `offset` is not within this metaslab's region
+    /// (`[start, start + size)`): the within-region offset is derived by
+    /// subtraction, so an out-of-region offset would wrap (debug) or
+    /// underflow (release) and corrupt the free-space list. Group-level
+    /// [`MetaslabGroup::free`] range-checks before dispatching here; this
+    /// guard protects direct callers.
     pub fn free(&self, offset: u64, size: u64) {
+        assert!(
+            self.start <= offset && offset < self.start + self.size,
+            "metaslab free: offset {offset} outside region [{}..{}]",
+            self.start,
+            self.start + self.size
+        );
         // offset is within the vdev, convert to within-region
         let region_offset = offset - self.start;
         let mut st = self.inner.lock();
@@ -158,8 +180,19 @@ impl Metaslab {
     }
 
     /// Claim space (for mirror leg takeover).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `offset` is not within this metaslab's region
+    /// (`[start, start + size)`), for the same wrap/underflow reason as
+    /// [`Metaslab::free`].
     pub fn claim(&self, offset: u64, size: u64) {
-        // Remove from free list
+        assert!(
+            self.start <= offset && offset < self.start + self.size,
+            "metaslab claim: offset {offset} outside region [{}..{}]",
+            self.start,
+            self.start + self.size
+        );
         let region_offset = offset - self.start;
         let mut st = self.inner.lock();
         st.free_ranges.remove(region_offset, region_offset + size);
@@ -215,8 +248,19 @@ impl MetaslabGroup {
     }
 
     /// Add a metaslab to this group.
+    ///
+    /// This is the **single free-space accounting path**: adding a metaslab
+    /// increments the group's `free_space` counter by the amount that
+    /// metaslab reports free. [`MetaslabGroup::init`] and direct
+    /// construction both go through it, so the counter can never be
+    /// double-counted.
     pub fn add_metaslab(&self, ms: Metaslab) {
         let mut g = self.inner.lock();
+        Self::add_metaslab_locked(&mut g, ms);
+    }
+
+    /// The shared accounting step (call with the group lock held).
+    fn add_metaslab_locked(g: &mut MgInner, ms: Metaslab) {
         g.free_space += ms.free_space();
         g.metaslabs.push(ms);
     }
@@ -239,18 +283,42 @@ impl MetaslabGroup {
     }
 
     /// Initialize the group by adding metaslabs for each region.
+    ///
+    /// Metaslabs are created up front (outside the lock) and then added
+    /// through the same [`MetaslabGroup::add_metaslab`] accounting path, so
+    /// the group's `free_space` is counted exactly once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `meta_size` exceeds `vdev_size`, or if the group is
+    /// already initialized (init was called before, or a metaslab was
+    /// added): re-initializing would duplicate the accounting.
     pub fn init(&self, vdev_size: u64, meta_size: u64) {
+        assert!(
+            meta_size <= vdev_size,
+            "init: meta_size {meta_size} exceeds vdev_size {vdev_size}"
+        );
         let data_size = vdev_size - meta_size;
         let num_regions = (data_size + METASLAB_REGION_SIZE - 1) / METASLAB_REGION_SIZE;
 
-        let mut g = self.inner.lock();
+        // Build the metaslabs outside the lock, then add them all under a
+        // single acquisition (no per-iteration lock round-trips).
+        let mut regions: Vec<Metaslab> = Vec::with_capacity(num_regions as usize);
         for i in 0..num_regions {
             let start = meta_size + i * METASLAB_REGION_SIZE;
             let size = core::cmp::min(METASLAB_REGION_SIZE, data_size - i * METASLAB_REGION_SIZE);
             let ms = Metaslab::new(self.vd, i, start, size);
             ms.set_meta_size(0); // Already accounted for in data region
-            g.free_space += ms.free_space();
-            g.metaslabs.push(ms);
+            regions.push(ms);
+        }
+        let mut g = self.inner.lock();
+        assert!(
+            g.metaslabs.is_empty(),
+            "init: group already has {} metaslab(s); refusing to double-count",
+            g.metaslabs.len()
+        );
+        for ms in regions {
+            Self::add_metaslab_locked(&mut g, ms);
         }
     }
 
@@ -362,6 +430,49 @@ mod tests {
         ms.claim(0, 128);
         assert_eq!(ms.alloc_space(), 128);
         assert_eq!(ms.free_space(), 896);
+    }
+
+    // -- out-of-region guards (the subtraction below would otherwise wrap) --
+
+    #[test]
+    #[should_panic(expected = "outside region")]
+    fn free_out_of_region_panics() {
+        let ms = Metaslab::new(None, 0, 4096, 1024); // region [4096..5120)
+        ms.free(0, 128); // before the region
+    }
+
+    #[test]
+    #[should_panic(expected = "outside region")]
+    fn claim_out_of_region_panics() {
+        let ms = Metaslab::new(None, 0, 4096, 1024); // region [4096..5120)
+        ms.claim(5120, 128); // at/after the region end
+    }
+
+    // -- group accounting invariants -------------------------------------
+
+    #[test]
+    #[should_panic(expected = "already has")]
+    fn double_init_is_rejected() {
+        let mg = MetaslabGroup::new(None);
+        mg.init(1024 * 1024 * 128, 64 * 1024 * 1024);
+        mg.init(1024 * 1024 * 128, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn init_then_add_metaslab_counts_once() {
+        // `init` and `add_metaslab` share one accounting path, so adding a
+        // metaslab after init grows `free_space` by exactly its own free
+        // size (no double-counting).
+        let mg = MetaslabGroup::new(None);
+        mg.init(1024 * 1024 * 128, 64 * 1024 * 1024);
+        let base = mg.free_space();
+        mg.add_metaslab(Metaslab::new(None, 7, 0, 4096));
+        assert_eq!(mg.num_metaslabs(), 2);
+        assert_eq!(mg.free_space(), base + 4096);
+        // Allocation accounting still balances end to end.
+        mg.alloc(4096);
+        mg.free(base, 4096);
+        assert_eq!(mg.alloc_space(), 0);
     }
 
     // -- shared-handle semantics (C `metaslab_t` is a shared handle) -----

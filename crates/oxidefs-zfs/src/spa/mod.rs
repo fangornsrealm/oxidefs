@@ -516,6 +516,10 @@ impl Spa {
         //    queued sync tasks over the MOS.
         let dsl_result = self.dsl.sync(Txg::from_u64(txg_number));
 
+        // 1.5 The txg sync callbacks registered for this txg run during
+        //     sync, before the identity (config/uberblock) is committed.
+        self.txg.lock().run_sync_callbacks();
+
         // 2. The label config sync (C `vdev_config_sync`).
         let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
         ub.update(

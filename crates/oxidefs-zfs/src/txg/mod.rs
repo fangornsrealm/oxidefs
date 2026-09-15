@@ -78,8 +78,11 @@ impl TransactionGroup {
     }
 }
 
-/// Transaction group manager for a pool
-#[allow(dead_code)]
+/// Transaction group manager for a pool.
+///
+/// Wired into the SPA path: [`Spa::sync`](crate::spa::Spa::sync) drives the
+/// open → sync rotation (`begin_sync` / `complete_sync`) and runs the
+/// callbacks registered for the syncing txg ([`TxgManager::run_sync_callbacks`]).
 pub struct TxgManager {
     /// Pool name (for logging)
     pool_name: String,
@@ -113,6 +116,12 @@ impl TxgManager {
     /// Get the current open txg
     pub fn open_txg(&self) -> Option<Arc<Mutex<TransactionGroup>>> {
         self.open_txg.clone()
+    }
+
+    /// The pool name this manager was created for (for logging / diagnostics).
+    #[must_use]
+    pub fn pool_name(&self) -> &str {
+        &self.pool_name
     }
 
     /// Get the current txg number (lock-free atomic read).
@@ -153,14 +162,17 @@ impl TxgManager {
         }
     }
 
-    /// Add a sync callback to the open txg
+    /// Add a sync callback to the open txg (it runs during that txg's sync,
+    /// see [`TxgManager::run_sync_callbacks`]).
     pub fn add_sync_callback(&self, cb: fn()) {
         if let Some(open) = &self.open_txg {
             open.lock().add_sync_callback(cb);
         }
     }
 
-    /// Run sync callbacks for the syncing txg
+    /// Run the sync callbacks of the txg currently being synced. Called by
+    /// the SPA sync path between the data commit and the label/uberblock
+    /// write (C `spa_sync` runs the registered txg callbacks during sync).
     pub fn run_sync_callbacks(&self) {
         if let Some(sync) = &self.sync_txg {
             sync.lock().run_sync_callbacks();
@@ -196,5 +208,31 @@ mod tests {
         assert_eq!(txg1.lock().number, 1);
         let txg2 = tm.open();
         assert_eq!(txg2.lock().number, 2);
+    }
+
+    static CB_RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    fn mark_synced() {
+        CB_RAN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn sync_callbacks_run_in_sync_phase() {
+        let mut tm = TxgManager::new("cbpool");
+        tm.open();
+        // Registered while open; must not run until the txg is syncing.
+        tm.add_sync_callback(mark_synced);
+        assert_eq!(CB_RAN.load(core::sync::atomic::Ordering::SeqCst), 0);
+        let syncing = tm.begin_sync().unwrap();
+        assert_eq!(syncing.lock().number, 1);
+        tm.run_sync_callbacks();
+        assert_eq!(CB_RAN.load(core::sync::atomic::Ordering::SeqCst), 1);
+        tm.complete_sync();
+    }
+
+    #[test]
+    fn pool_name_is_exposed() {
+        let tm = TxgManager::new("diagnostic-pool");
+        assert_eq!(tm.pool_name(), "diagnostic-pool");
     }
 }

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ef2c1025b527bce465707c525eea7beb7c825561dd00d49df2ab2038f798e977 # shrinks to pairs = [("key0", Bool(false))]
+cc 6f7c92f79328ddae50e655a0d99ca53fe41f13fbc55c5e7aab6f3749bb958a88 # shrinks to pairs = [("key0", StringArray(["A"]))]

@@ -123,6 +123,12 @@ pub mod version {
 /// FUSE uses the **negative** errno convention (matching the kernel),
 /// so `0` means success and `-EIO` (i.e. `-5`) means an I/O error.
 ///
+/// The success type `T` is **unconstrained by design**: the value is
+/// dropped here because a FUSE reply carries its payload in the message
+/// body, written separately from the header's `error` field. When the
+/// success value is irrelevant, name it `()` to make that explicit
+/// (e.g. `fuse_errno::<()>(result)`).
+///
 /// # Example
 ///
 /// ```

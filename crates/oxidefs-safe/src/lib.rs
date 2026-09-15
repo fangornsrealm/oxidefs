@@ -154,17 +154,11 @@ impl<T> SharedCell<T> {
     }
 }
 
-impl<T: Clone> Clone for SharedCell<T> {
-    fn clone(&self) -> Self {
-        // NOTE: This does NOT deep-clone the inner value.
-        // The Arc shares the same Mutex. This is the intended
-        // semantics: multiple SharedCell<T> values can point to
-        // the same underlying data.
-        //
-        // If you need a deep clone, use `Self::new(self.lock().clone())`.
-        unimplemented!("Clone for SharedCell is a shallow Arc clone; use Arc::clone directly")
-    }
-}
+// NOTE: `SharedCell` deliberately does NOT implement `Clone`. A `Clone`
+// impl that panics (or silently shares the `Mutex`) violates the trait
+// contract; to get another handle, `Arc::clone(&shared_cell)` is the
+// correct idiom, and to deep-copy the inner value use
+// `SharedCell::new(shared_cell.get_ref())`.
 
 // ─────────────────────────────────────────────────────────────────────
 // SafePool

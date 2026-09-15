@@ -114,12 +114,27 @@ pub trait BlockIo: Send + Sync {
 ///
 /// The kernel `Arc` does not implement `CoerceUnsized`, so the
 /// conversion reinterprets the shared allocation through its raw
-/// pointer: `ArcInner<T>` and `ArcInner<dyn BlockIo>` are
-/// `#[repr(C)]` structs with the same `AtomicUsize` count field and
-/// the same data offset, provided `align_of::<T>()` does not exceed
-/// pointer alignment (`align_of::<dyn BlockIo>()`) — true for every
-/// current implementor (all `Send + Sync` types with pointer-sized
-/// fields).
+/// pointer. This is **sound for any pointee alignment** (not just
+/// pointer-aligned types) because the soundness does not depend on
+/// `ArcInner<T>` and `ArcInner<dyn BlockIo>` having identical layouts:
+///
+/// * `ArcInner` stores the exact [`Layout`] the allocation was made
+///   with as a fixed-size field *ahead of* the unsized `data` field
+///   (`ArcInner::layout`). That field sits at the same byte offset in
+///   every `ArcInner<…>` instantiation (concrete and trait-object
+///   alike), so the `Arc<dyn BlockIo>` that takes over the raw pointer
+///   reads back the layout the concrete allocation was actually made
+///   with.
+/// * [`Arc::drop`] deallocates with **that stored layout**, never a
+///   layout reconstructed from the pointee at drop time. So the
+///   dealloc uses the exact layout the alloc used — even if the
+///   pointee's alignment differs from the trait object's.
+///
+/// (The previous implementation reconstructed the drop layout from
+/// `size_of_val(&data)` / `align_of_val(&data)`, which was unsound the
+/// moment a `T` with alignment > pointer alignment was used — see the
+/// audit's finding #1. Storing the layout in the header removes that
+/// class of error entirely.)
 impl Arc<dyn BlockIo> {
     /// Build an `Arc<dyn BlockIo>` from a concrete `Arc<T>`.
     ///
@@ -128,13 +143,18 @@ impl Arc<dyn BlockIo> {
     /// reclaims the device.
     pub fn from_concrete<T: BlockIo + 'static>(t: Arc<T>) -> Self {
         let raw = t.into_raw();
-        // SAFETY: the cast is layout-compatible as documented above;
-        // `raw` is a valid live `ArcInner<T>` allocation with a
-        // non-zero strong count, and `ArcInner<dyn BlockIo>` has the
-        // same layout (same count offset, same data offset).
+        // SAFETY: the cast reinterprets the allocation's pointer as
+        // `*const ArcInner<dyn BlockIo>`. The fixed-size prefix fields
+        // (`count` and, critically, `layout`) are at identical offsets in
+        // `ArcInner<T>` and `ArcInner<dyn BlockIo>` (both `#[repr(C)]`
+        // with the same leading fixed-size fields, and `layout` precedes
+        // the unsized `data`), so `Arc::drop` — which only ever touches
+        // those prefix fields and deallocates with the stored `layout` —
+        // is well-formed for the trait-object type. `raw` is a valid live
+        // `ArcInner<T>` allocation with a non-zero strong count.
         let coerced = raw as *const ArcInner<dyn BlockIo>;
-        // SAFETY: see above — `coerced` was produced by
-        // `Arc::into_raw` of a live, non-freed allocation.
+        // SAFETY: `coerced` was produced by `Arc::into_raw` of a live,
+        // non-freed allocation; see the trait-object safety notes above.
         unsafe { Arc::from_raw(coerced) }
     }
 }
@@ -356,5 +376,35 @@ mod tests {
         fn assert_send_sync<T: Send + Sync + ?Sized>() {}
         assert_send_sync::<dyn BlockIo>();
         assert_send_sync::<FileBlockIo>();
+    }
+
+    #[test]
+    fn arc_dyn_trait_layout_is_preserved() {
+        // Audit finding #1: the Arc<dyn Trait> coercion must not lose the
+        // allocation layout. We verify that the layout stored in the header
+        // (ArcInner::layout) is identical before and after the coercion, and
+        // that the coerced Arc can be dropped without UB.
+        let concrete: Arc<FakeBlockIo> = Arc::new(FakeBlockIo {
+            block: 512,
+            err: BlockIoError::Io,
+        });
+        let concrete_layout = unsafe { concrete.debug_layout() };
+        let coerced: Arc<dyn BlockIo> = Arc::from_concrete(concrete);
+        let coerced_layout = unsafe { coerced.debug_layout() };
+        assert_eq!(
+            concrete_layout.size(),
+            coerced_layout.size(),
+            "allocation size must survive the Arc<dyn Trait> coercion"
+        );
+        assert_eq!(
+            concrete_layout.align(),
+            coerced_layout.align(),
+            "allocation alignment must survive the Arc<dyn Trait> coercion"
+        );
+        // The strong count must be 1 (the concrete Arc was moved, not cloned).
+        assert_eq!(coerced.strong_count(), 1);
+        // Dropping the coerced Arc must free the allocation cleanly (UB in the
+        // old code if align_of::<T>() != align_of::<dyn BlockIo>()).
+        drop(coerced);
     }
 }

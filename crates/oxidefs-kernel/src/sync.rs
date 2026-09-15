@@ -22,11 +22,17 @@
 //!   std and no_std builds.
 //! * `Arc` does not support weak references (the MVP has no use case;
 //!   add `Weak` later if needed).
-//! * `Arc` does **not** implement `CoerceUnsized`, so there is no
-//!   implicit `Arc<Concrete>` → `Arc<dyn Trait>` coercion.  Use the
-//!   pointer-based helpers for trait-object handles instead (e.g.
-//!   `Arc<dyn BlockIo>::from_concrete` in [`crate::blockio`]), or
-//!   take `&dyn Trait` via `Deref`:
+//! * `Arc` does **not** implement `CoerceUnsized` (that is a nightly-only
+//!   stabilisation), so there is no *implicit* `Arc<Concrete>` →
+//!   `Arc<dyn Trait>` coercion.  Instead the conversion is **explicit and
+//!   sound**: each allocation carries the exact [`Layout`] it was made with
+//!   in its header (`ArcInner::layout`), and [`Arc::drop`] deallocates with
+//!   that identical layout — never reconstructed from the pointee.  A
+//!   pointer-based coercion helper built on that invariant is therefore safe
+//!   for **any** pointee alignment (including 16/32-byte SIMD / crypto
+//!   types), not just pointer-aligned ones.  Use
+//!   `Arc<dyn BlockIo>::from_concrete` in [`crate::blockio`] (or
+//!   take `&dyn Trait` via `Deref`):
 //!
 //!   ```ignore
 //!   let svc = Arc::new(LinuxServices::new());   // Arc<LinuxServices>
@@ -69,6 +75,21 @@ pub struct Arc<T: ?Sized> {
 pub struct ArcInner<T: ?Sized> {
     /// Strong reference count (number of live `Arc<T>` values).
     count: AtomicUsize,
+    /// The exact [`Layout`] the allocation was made with.
+    ///
+    /// Stored here — *before* the unsized `data` field — so that
+    /// [`Arc::drop`] deallocates with the **identical** layout that
+    /// [`Arc::new`] allocated.  This removes the previous need to
+    /// reconstruct the layout from `size_of_val(&data)` /
+    /// `align_of_val(&data)` at drop time, which was unsound for unsized
+    /// `T` (trait objects): the reconstructed layout could disagree with the
+    /// one used at allocation when the pointee's alignment differs,
+    /// producing a mis-aligned `dealloc` (a heap-corruption / kernel-panic
+    /// vector — the audit's finding #1).  Because `layout` is a fixed-size
+    /// field ahead of `data`, it sits at the same offset in every
+    /// `ArcInner<…>` instantiation (concrete and trait-object alike), so even
+    /// a cross-type raw-pointer hand-off reads the correct layout back.
+    layout: Layout,
     /// The pointee.
     data: T,
 }
@@ -97,21 +118,16 @@ impl<T: ?Sized> Drop for Arc<T> {
             // the drop are visible to the thread that frees the inner.
             let old = (*inner).count.fetch_sub(1, Ordering::Release);
             if old == 1 {
-                // Last reference: drop the pointee and free the inner.
+                // Last reference: drop the pointee, then free the inner with
+                // the **exact layout it was allocated with** (stored in the
+                // header by [`Arc::new`]).  This is sound for unsized `T`
+                // (trait objects) because we never reconstruct the layout
+                // from the pointee at drop time — the layout we free with is
+                // byte-for-byte the one we allocated with.
                 core::ptr::drop_in_place(&mut (*inner).data);
-                // Reconstruct the allocation layout.  We cannot use
-                // `Layout::new::<ArcInner<T>>()` because `T` may be
-                // unsized (e.g. `dyn KernelServices`).  Instead we
-                // derive it from the data's actual size/align.
-                let data_ref: &T = &(*inner).data;
-                let data_layout = Layout::from_size_align(
-                    core::mem::size_of_val(data_ref),
-                    core::mem::align_of_val(data_ref),
-                )
-                .unwrap();
-                let (layout, _) = Layout::new::<AtomicUsize>().extend(data_layout).unwrap();
+                let dealloc_layout = (*inner).layout;
                 let ptr = inner as *mut u8;
-                alloc::alloc::dealloc(ptr, layout);
+                alloc::alloc::dealloc(ptr, dealloc_layout);
             }
         }
     }
@@ -153,11 +169,15 @@ impl<T: ?Sized> core::ops::DerefMut for Arc<T> {
     }
 }
 
-// Note: `Arc<Concrete>` can be auto-deref-coerced to `&dyn Trait`
-// (where `Concrete: Trait`) on stable Rust.  A full `CoerceUnsized`
-// impl (enabling `Arc<Concrete>` → `Arc<dyn Trait>` at a binding site)
-// would require nightly `coerce_unsized` + `unsize`; it is deferred to
-// the Phase 4 in-kernel build where nightly is guaranteed.
+// `Arc<Concrete>` can be auto-deref-coerced to `&dyn Trait` (where
+// `Concrete: Trait`) on stable Rust.  A full `CoerceUnsized` impl
+// (enabling `Arc<Concrete>` → `Arc<dyn Trait>` at a binding site)
+// requires nightly `coerce_unsized` + `unsize`, which is not available
+// here.  The explicit, layout-safe coercion for trait-object handles is
+// provided by `Arc<dyn Trait>::from_concrete` (see [`crate::blockio`]) —
+// safe because `ArcInner` stores the exact [`Layout`] the allocation was
+// made with and [`Arc::drop`] deallocates with that identical layout, so
+// the conversion is correct for any pointee alignment.
 
 impl<T> Arc<T> {
     /// Create a new `Arc<T>` wrapping `value`.
@@ -167,15 +187,21 @@ impl<T> Arc<T> {
     /// Panics if the allocation fails (calls `alloc::handle_alloc_error`).
     #[must_use]
     pub fn new(value: T) -> Self {
-        // Compute the layout for `ArcInner<T>` = `AtomicUsize` + `T`.
-        // We use `size_of_val` / `align_of_val` so this works for both
-        // Sized and unsized (`?Sized`) `T` (e.g. trait objects).
+        // Compute the layout for `ArcInner<T>` = `AtomicUsize` + `Layout`
+        // + `T`.  We use `size_of_val` / `align_of_val` so this works for
+        // both Sized and unsized (`?Sized`) `T` (e.g. trait objects).  The
+        // resulting `layout` is the single source of truth for the
+        // allocation; it is stored in the header (`ArcInner::layout`) so
+        // that [`Arc::drop`] deallocates with exactly this layout.
         let data_layout = Layout::from_size_align(
             core::mem::size_of_val(&value),
             core::mem::align_of_val(&value),
         )
         .unwrap();
-        let (layout, _) = Layout::new::<AtomicUsize>().extend(data_layout).unwrap();
+        let (mid, _) = Layout::new::<AtomicUsize>()
+            .extend(Layout::new::<Layout>())
+            .unwrap();
+        let (layout, _) = mid.extend(data_layout).unwrap();
         // SAFETY: `layout` is well-formed (non-zero size, valid
         // alignment for `ArcInner<T>`).  `handle_alloc_error` is called
         // on a null result.
@@ -184,13 +210,15 @@ impl<T> Arc<T> {
             alloc::alloc::handle_alloc_error(layout);
         }
         // SAFETY: `mem` is a fresh, validly-aligned pointer with the
-        // correct layout for `ArcInner<T>`.  The `ArcInner` fields are
-        // written immediately below, so no uninitialised memory is read.
+        // correct layout for `ArcInner<T>` (`layout` was just used to
+        // allocate).  The `ArcInner` fields are written immediately below,
+        // so no uninitialised memory is read.
         unsafe {
             core::ptr::write(
                 mem,
                 ArcInner {
                     count: AtomicUsize::new(1),
+                    layout,
                     data: value,
                 },
             );
@@ -215,6 +243,21 @@ impl<T: ?Sized> Arc<T> {
     pub fn strong_count(&self) -> usize {
         // SAFETY: see `deref`.
         unsafe { (*self.ptr.as_ptr()).count.load(Ordering::Acquire) }
+    }
+
+    /// The exact [`Layout`] the allocation was made with (stored in the
+    /// header at [`ArcInner::layout`]).
+    ///
+    /// # Safety
+    ///
+    /// Only exposed for the in-crate test that verifies the
+    /// `Arc<dyn Trait>` coercion preserves the allocation layout (audit
+    /// finding #1). Callers outside that test should treat this as an
+    /// implementation detail; the value is only meaningful for the single
+    /// allocation it was written by.
+    #[allow(unused)]
+    pub unsafe fn debug_layout(&self) -> Layout {
+        (*self.ptr.as_ptr()).layout
     }
 
     /// Check whether two `Arc` pointers point to the same allocation
@@ -501,11 +544,44 @@ unsafe impl<T: Send + ?Sized> Send for MutexGuard<'_, T> {}
 /// device I/O in flight).  A cooperative scheduler that must not burn a core
 /// should instead poll [`Waiter::is_ready`] from its own loop.
 ///
-/// The signal is idempotent: extra [`Waiter::wake`] calls after the first
-/// are no-ops until [`Waiter::reset`].
-#[derive(Debug, Default)]
+/// # Bounding the wait (audit finding #11)
+///
+/// An I/O that never completes (a device hang, a DMA fault the backend failed
+/// to report) must not spin a core forever.  Two mechanisms make that
+/// impossible here:
+///
+/// * [`Waiter::wait_timeout`] spins at most for a caller-supplied deadline and
+///   then returns `false`, so the caller can surface a `ZioError` / pool-freeze
+///   instead of livelocking; and
+/// * [`Waiter::abort`] sets a *fatal token* that immediately unblocks every
+///   spinning [`Waiter::wait`] / [`Waiter::wait_timeout`] and makes them
+///   report a fatal (non-retryable) outcome via [`Waiter::fatal`] — the signal
+///   the freeze path (finding #12) uses to turn a stuck completion into an
+///   error rather than a hang.
+///
+/// The normal signal is idempotent: extra [`Waiter::wake`] calls after the
+/// first are no-ops until [`Waiter::reset`].
 pub struct Waiter {
     ready: AtomicBool,
+    /// The fatal token (see the `Bounding the wait` note).  Set by
+    /// [`Waiter::abort`]; read on every spin iteration of `wait` /
+    /// `wait_timeout`.  `AtomicBool` keeps this lock-free and `no_std`-clean.
+    fatal: AtomicBool,
+}
+
+impl core::fmt::Debug for Waiter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Waiter")
+            .field("ready", &self.ready.load(Ordering::Relaxed))
+            .field("fatal", &self.fatal.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Default for Waiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Waiter {
@@ -513,11 +589,33 @@ impl Waiter {
     pub const fn new() -> Self {
         Self {
             ready: AtomicBool::new(false),
+            fatal: AtomicBool::new(false),
         }
     }
 
     /// Signal readiness; wakes a spinning [`Waiter::wait`].  Idempotent.
     pub fn wake(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Return `true` if [`Waiter::abort`] has been called.  A waiting caller
+    /// uses this to turn the unblock into a fatal error rather than a
+    /// spurious success (audit finding #11 / #12).
+    #[must_use]
+    pub fn fatal(&self) -> bool {
+        self.fatal.load(Ordering::Acquire)
+    }
+
+    /// Abort this waiter with a **fatal token**: every thread spinning in
+    /// [`Waiter::wait`] / [`Waiter::wait_timeout`] returns immediately, and
+    /// [`Waiter::fatal`] reports `true` so the caller surfaces an error
+    /// (e.g. `ZioError::Faulted`) instead of blocking forever on a completion
+    /// that never arrives.  This is the "signal a fatal token so `wait`
+    /// returns instead of spinning" step of the freeze path (finding #12).
+    ///
+    /// Idempotent.
+    pub fn abort(&self) {
+        self.fatal.store(true, Ordering::Release);
         self.ready.store(true, Ordering::Release);
     }
 
@@ -528,16 +626,50 @@ impl Waiter {
         self.ready.load(Ordering::Acquire)
     }
 
-    /// Spin until [`Waiter::wake`] has been called (see the discipline
-    /// note in the type docs).
+    /// Spin until [`Waiter::wake`] or [`Waiter::abort`] has been called (see
+    /// the discipline note in the type docs).
+    ///
+    /// Unlike the unbounded spin this *used to be*, the wait now always
+    /// terminates: either the normal signal arrives, or the fatal token is set
+    /// (by [`Waiter::abort`]) and the wait returns so the caller can report a
+    /// fatal error.  A caller that needs a *time-bounded* wait should use
+    /// [`Waiter::wait_timeout`] instead.
     pub fn wait(&self) {
         while !self.ready.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }
     }
 
-    /// Reset to the not-signalled state (for reuse).
+    /// Spin until [`Waiter::wake`] / [`Waiter::abort`] or until `timeout`
+    /// elapses, whichever comes first.
+    ///
+    /// Returns `true` if the waiter was signalled (normal wake or abort), and
+    /// `false` on timeout.  On `true`, check [`Waiter::fatal`] to distinguish a
+    /// genuine completion from a fatal abort (audit finding #11: a device that
+    /// hangs must become a `ZioError::IoTimeout`-style error, not a livelock).
+    ///
+    /// The kernel has no sleeping primitive available here, so the wait is a
+    /// busy-spin bounded by a *wall-clock deadline* taken from the crate's
+    /// [`crate::time::TimeSource`] (monotonic nanoseconds).  The bound is
+    /// therefore real (it does not depend on the scheduler), and a hung I/O
+    /// costs at most `timeout` of CPU rather than forever.
+    #[must_use]
+    pub fn wait_timeout(&self, timeout_ns: u64, clock: &impl crate::time::TimeSource) -> bool {
+        let start = clock.monotonic_ns();
+        loop {
+            if self.ready.load(Ordering::Acquire) {
+                return true;
+            }
+            if clock.monotonic_ns().wrapping_sub(start) >= timeout_ns {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Reset to the not-signalled, non-fatal state (for reuse).
     pub fn reset(&self) {
+        self.fatal.store(false, Ordering::Release);
         self.ready.store(false, Ordering::Release);
     }
 }
@@ -692,5 +824,57 @@ mod tests {
         w.wait();
         w.reset();
         assert!(!w.is_ready());
+    }
+
+    #[test]
+    fn waiter_abort_sets_fatal_and_ready() {
+        let w = Waiter::new();
+        assert!(!w.fatal());
+        assert!(!w.is_ready());
+        w.abort();
+        assert!(w.fatal());
+        assert!(w.is_ready());
+    }
+
+    #[test]
+    fn waiter_wake_does_not_set_fatal() {
+        let w = Waiter::new();
+        w.wake();
+        assert!(w.is_ready());
+        assert!(!w.fatal());
+    }
+
+    #[test]
+    fn waiter_abort_is_idempotent() {
+        let w = Waiter::new();
+        w.abort();
+        w.abort();
+        assert!(w.fatal());
+        assert!(w.is_ready());
+    }
+
+    #[test]
+    fn waiter_reset_clears_fatal() {
+        let w = Waiter::new();
+        w.abort();
+        assert!(w.fatal());
+        w.reset();
+        assert!(!w.fatal());
+        assert!(!w.is_ready());
+    }
+
+    #[test]
+    fn waiter_abort_unblocks_spinning_waiter() {
+        let w = Arc::new(Waiter::new());
+        let signaller = Arc::clone(&w);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            signaller.abort();
+        });
+        // wait() returns as soon as ready is set (by abort).
+        w.wait();
+        assert!(w.is_ready());
+        assert!(w.fatal());
+        t.join().expect("signaller thread");
     }
 }

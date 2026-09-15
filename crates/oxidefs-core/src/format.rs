@@ -89,4 +89,17 @@ mod tests {
         assert_eq!(zfs_nicenum(1879048192), "1.75G"); // available
         assert_eq!(zfs_nicenum(24576), "24K"); // referenced
     }
+
+    #[test]
+    fn near_u64_max_pins_f64_precision_loss() {
+        // The `f64` conversion loses precision near `u64::MAX` (53-bit
+        // mantissa), so pin the rendered output for boundary values:
+        // these must stay stable even if the rounding path changes.
+        // u64::MAX = 2^64-1 → rounds to 2^64 in f64 → 16.0; "16.00E" is 6
+        // chars, so precision drops to 1 → "16.0E".
+        assert_eq!(zfs_nicenum(u64::MAX), "16.0E");
+        // 2^60-1 → rounds to 2^60 in f64 → 1024.0; "1024.00P"/"1024.0P"
+        // exceed 5 characters, so precision drops to 0 → "1024P".
+        assert_eq!(zfs_nicenum(1024u64.pow(6) - 1), "1024P");
+    }
 }

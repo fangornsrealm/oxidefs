@@ -70,6 +70,15 @@ pub enum Error {
     /// Read-only filesystem (`EROFS`).
     ReadOnly,
 
+    /// Is a directory (`EISDIR`).
+    IsADirectory,
+
+    /// Not a directory (`ENOTDIR`).
+    NotADirectory,
+
+    /// Directory not empty (`ENOTEMPTY`).
+    NotEmpty,
+
     /// Device not a stream / wrong type (`ENXIO`).
     DeviceNotFound,
 
@@ -124,6 +133,9 @@ impl fmt::Display for Error {
             Self::NoSpaceLeft => write!(f, "no space left on device"),
             Self::TemporarilyUnavailable => write!(f, "resource temporarily unavailable"),
             Self::ReadOnly => write!(f, "read-only filesystem"),
+            Self::IsADirectory => write!(f, "is a directory"),
+            Self::NotADirectory => write!(f, "not a directory"),
+            Self::NotEmpty => write!(f, "directory not empty"),
             Self::DeviceNotFound => write!(f, "no such device"),
             Self::Corrupt => write!(f, "data corrupt or checksum mismatch"),
             Self::PoolNotFound => write!(f, "pool not found"),
@@ -163,6 +175,7 @@ impl Error {
             EINVAL => Self::InvalidArgument,
             EINTR => Self::Interrupted,
             EIO => Self::Io,
+            EISDIR => Self::IsADirectory,
             ELOOP => Self::NotSupported,
             EMFILE => Self::TemporarilyUnavailable,
             ENAMETOOLONG => Self::InvalidArgument,
@@ -172,8 +185,8 @@ impl Error {
             ENOMEM => Self::Internal,
             ENOSTR => Self::DeviceNotFound,
             ENOTBLK => Self::DeviceNotFound,
-            ENOTDIR => Self::InvalidArgument,
-            ENOTEMPTY => Self::InvalidArgument,
+            ENOTDIR => Self::NotADirectory,
+            ENOTEMPTY => Self::NotEmpty,
             ENOTRECOVERABLE => Self::Corrupt,
             ENXIO => Self::DeviceNotFound,
             EPERM => Self::NotPermitted,
@@ -210,6 +223,9 @@ impl Error {
             Self::NoSpaceLeft => ENOSPC,
             Self::TemporarilyUnavailable => EAGAIN,
             Self::ReadOnly => EROFS,
+            Self::IsADirectory => EISDIR,
+            Self::NotADirectory => ENOTDIR,
+            Self::NotEmpty => ENOTEMPTY,
             Self::DeviceNotFound => ENXIO,
             Self::Corrupt => EIO,
             Self::PoolNotFound => ENOENT,
@@ -271,7 +287,7 @@ mod tests {
     fn test_errno_roundtrip() {
         for errno in [
             ENOENT, EACCES, EPERM, EEXIST, EINVAL, EIO, EAGAIN, ENOSPC, ETIMEDOUT, EINTR, EROFS,
-            ESTALE, ENXIO, EDQUOT,
+            ESTALE, ENXIO, EDQUOT, EISDIR, ENOTDIR, ENOTEMPTY,
         ] {
             let err = Error::from_errno(errno)
                 .unwrap_or_else(|| panic!("from_errno({errno}) returned None"));
