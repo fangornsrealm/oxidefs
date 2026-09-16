@@ -10680,9 +10680,63 @@ The `lib.rs` for `oxidefs-zfs` is ~200 lines of doc comments before the first `p
 | **Low** | Rename `_assert_not_send_sync` test (§3.3.4) | Trivial |
 | **Low** | Move long `lib.rs` docs to linked files (§3.3.5) | Medium |
 
+> **Status note (remediation pass):** the `proptest` recommendation was
+> implemented for `oxidefs-nvpair` (native + XDR round-trip). It surfaced one
+> representability gap in the `Bool` type that **cannot** be fixed without a
+> wire-format change — recorded in §8 below. A second, wire-compatible bug
+> (missing `STRING_ARRAY` padding) was fixed during the same pass.
+
 ---
 
-## 8. Conclusion
+## 8. Known bugs (recorded during the proptest remediation)
+
+### 8.1 `NvpairValue::Bool(false)` cannot round-trip — **open, fix later**
+
+- **Symptom:** `Nvlist::unpack(&nvl.pack())` yields `Bool(true)` for a pair
+  that was `Bool(false)`; the proptest `prop_assert_eq!(nvl, unpacked)`
+  fails (minimal failing case: `[("key0", Bool(false))]`, seed
+  `ef2c1025…` in `crates/oxidefs-nvpair/proptest-regressions/lib.txt`).
+- **Root cause:** the wire format is presence-only. The C kernel's
+  `nvlist_add_boolean(nvl, name)` takes **no value parameter** and the
+  `DATA_TYPE_BOOLEAN` value region is 0 bytes (see
+  `module/nvpair/nvpair.c`, `i_get_value_size()`). `false` simply does not
+  exist in the format — "boolean is false" means *the pair is absent*.
+- **Decision:** the codec is **faithful to the C wire format** (pack and
+  unpack both match `module/nvpair/nvpair.c` exactly) and was deliberately
+  **not** changed: representing a stored `false` would require either a
+  wire-format change (breaking byte-for-byte parity with the C kernel) or an
+  API redesign (e.g. `Nvlist::set` rejecting `Bool(false)`, or making `Bool`
+  unit-like and steering callers to `BoolValue` / pair-absence for false).
+- **Mitigation in place:** the limitation is documented on
+  `NvpairValue::Bool` and the proptest strategy restricts `Bool` inputs to
+  `true` (with an explanatory comment). `BoolValue(bool)`
+  (`DATA_TYPE_BOOLEAN_VALUE`, a distinct type with a 1-byte value) round-trips
+  both `true` and `false` correctly.
+- **TODO (later):** decide the Rust API semantics for the presence-only
+  boolean and implement it; re-enable `any::<bool>()` for the `Bool` variant
+  in the proptest strategy once fixed.
+
+### 8.2 `pack_pair` dropped the trailing padding for `STRING_ARRAY` pairs — **fixed (wire-compatible)**
+
+- **Symptom:** `unpack(pack(nvl))` failed with `BufferTooShort` short by
+  `NV_ALIGN(data_sz) − data_sz` bytes whenever a `StringArray` pair was
+  present (minimal failing case: `[("key0", StringArray(["A"]))]`, seed
+  `6f7c92f7…` in the regression file).
+- **Root cause:** `pack_pair` wrote the zeroed pointer array and the
+  NUL-terminated strings but did not pad the value region up to
+  `NV_ALIGN(base_value_sz)`, while the recorded `nvp_size` — and the unpack
+  loop's advance — both use the aligned size. The C kernel copies the full
+  `nvp_size` per pair (`nvs_native_nvp_op()` in `module/nvpair/nvpair.c`),
+  i.e. the trailing zero padding **is part of the wire format**.
+- **Fix:** `pack_pair` now writes the zero padding so each pair occupies
+  exactly `nvp_size` bytes — making the packed bytes byte-for-byte identical
+  to the C kernel's. No wire-format change; the fix brings Rust into parity
+  with C. Pinned by the fixed-value test
+  `tests::native_string_array_wire_layout`.
+
+---
+
+## 9. Conclusion
 
 This is a **well-engineered, production-minded codebase**. The architectural layering is clean, the C-ABI fidelity is rigorously tested, the concurrency model is sound and well-documented, and the `no_std` portability is handled correctly. The three high-priority items (§3.1.1–3.1.3) are the only findings that could cause incorrect behavior in production, and all are localized to the `oxidefs-safe` and `metaslab` modules. Addressing those would bring the codebase to a solid **A** grade.
 

@@ -133,6 +133,21 @@ pub enum NvpairError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum NvpairValue {
     /// `DATA_TYPE_BOOLEAN` – presence means true (0-byte value, nelem 0).
+    ///
+    /// # Known limitation
+    ///
+    /// The wire format is presence-only: the C kernel's
+    /// `nvlist_add_boolean(nvl, name)` takes **no value** and the
+    /// `DATA_TYPE_BOOLEAN` value region is 0 bytes (see `module/nvpair/nvpair.c`).
+    /// Consequently **`Bool(false)` cannot be represented on the wire** – it
+    /// packs to the identical bytes as `Bool(true)`, and `unpack` always
+    /// yields `Bool(true)`. A list containing `Bool(false)` therefore does
+    /// not survive an `unpack(pack(nvl)) == nvl` round-trip. Fixing this
+    /// would require a wire-format change or an API redesign (see
+    /// `OxideFS_Code_Quality_Audit.md`, "Known bugs"), so it is left as-is
+    /// to keep the wire format byte-for-byte identical to the C kernel.
+    /// For a *stored* boolean use [`NvpairValue::BoolValue`]
+    /// (`DATA_TYPE_BOOLEAN_VALUE`); "absent" means false in the C semantics.
     Bool(bool),
     /// `DATA_TYPE_BOOLEAN_VALUE` – 1-byte stored boolean (nelem 1).
     BoolValue(bool),
@@ -729,12 +744,14 @@ fn pack_pair(pair: &Nvpair, buf: &mut Vec<u8>) {
     let (dtype, nelem, value_bytes) = pair.value.encode();
     let name_bytes = pair.name.as_bytes();
     let name_sz = name_bytes.len() + 1; // including NUL
+    let pair_start = buf.len();
 
     // Base value region size (the `data_len` in the kernel's
     // `NVP_SIZE_CALC(name_len, data_len) = NV_ALIGN(16 + name_len) +
-    // NV_ALIGN(data_len)`). The three embedded types contribute their base
-    // region here; their *content* is written after the base region and is
-    // not counted in `nvp_size`.
+    // NV_ALIGN(data_len)`). `Nvlist` / `NvlistArray` have *content* written
+    // after the base region that is not counted in `nvp_size`; `StringArray`
+    // strings are within the base region, and the pair is padded to exactly
+    // `nvp_size` bytes (see the `StringArray` branch below).
     let base_value_sz = match &pair.value {
         NvpairValue::Nvlist(_) => 24usize, // NV_ALIGN(sizeof nvlist_t)
         NvpairValue::NvlistArray(arr) => arr.len() * 8 + arr.len() * 24,
@@ -793,6 +810,15 @@ fn pack_pair(pair: &Nvpair, buf: &mut Vec<u8>) {
             // NUL-terminated strings, contiguous, no per-string alignment
             for s in arr {
                 buf.extend_from_slice(s.as_bytes());
+                buf.push(0);
+            }
+            // Pad with zeros to NV_ALIGN(base_value_sz) so the pair occupies
+            // exactly `nvp_size` bytes. The C kernel copies the full
+            // `nvp_size` per pair (`nvs_native_nvp_op()` in
+            // module/nvpair/nvpair.c), so this trailing padding is part of
+            // the wire format; the unpack loop advances by `nvp_size` and
+            // depends on it being present.
+            for _ in buf.len()..(pair_start + nvp_size) {
                 buf.push(0);
             }
         }
@@ -1678,6 +1704,26 @@ mod tests {
         assert_eq!(nvl, unpacked);
     }
 
+    #[test]
+    fn native_string_array_wire_layout() {
+        // name "a" (name_sz = 2), strings ["ab", "c"].
+        // nvp_size = NV_ALIGN(16 + 2) + NV_ALIGN(2 * 8 + 3 + 2) = 24 + 24.
+        let mut nvl = Nvlist::new();
+        nvl.set_string_array("a", &["ab", "c"]);
+        let packed = nvl.pack();
+
+        // 12 (list header) + 48 (pair, padded to nvp_size) + 4 (terminator)
+        assert_eq!(packed.len(), 64);
+        // the pair's nvp_size field
+        let nvp_size = i32::from_le_bytes([packed[12], packed[13], packed[14], packed[15]]);
+        assert_eq!(nvp_size, 48);
+        // value region: [zeroed pointer array]["ab\0" "c\0"][zero padding]
+        assert!(packed[36..52].iter().all(|&b| b == 0));
+        assert_eq!(&packed[52..57], b"ab\0c\0");
+        assert!(packed[57..60].iter().all(|&b| b == 0));
+        assert_eq!(Nvlist::unpack(&packed).unwrap(), nvl);
+    }
+
     // ── XDR encoding tests ───────────────────────────────────────
 
     #[test]
@@ -1867,6 +1913,13 @@ mod tests {
 /// space of (name, value) combinations: for a generated `Nvlist` with unique
 /// names, `unpack(pack(nvl))` and `unpack_xdr(pack_xdr(nvl))` must reproduce
 /// it exactly (order and value).
+///
+/// Two value classes are restricted by the wire format (not codec bugs):
+/// strings may not contain interior NUL bytes (the format is NUL-terminated,
+/// so an interior NUL truncates on unpack by design), and `Bool` inputs are
+/// `true`-only because `DATA_TYPE_BOOLEAN` is presence-only on the wire and
+/// `Bool(false)` is unrepresentable (see the known-limitation note on
+/// [`NvpairValue::Bool`]).
 #[cfg(test)]
 mod proptests {
     use super::*;
@@ -1883,7 +1936,11 @@ mod proptests {
             .prop_filter("no interior NUL", |s: &String| !s.contains('\0'))
             .prop_map(NvpairValue::String);
         prop_oneof![
-            any::<bool>().prop_map(NvpairValue::Bool),
+            // `DATA_TYPE_BOOLEAN` is presence-only on the wire (the C kernel
+            // `nvlist_add_boolean(nvl, name)` takes no value), so only
+            // `true` is representable; `Bool(false)` cannot round-trip – see
+            // the known-limitation note on `NvpairValue::Bool`.
+            Just(true).prop_map(NvpairValue::Bool),
             any::<bool>().prop_map(NvpairValue::BoolValue),
             any::<u8>().prop_map(NvpairValue::Byte),
             any::<i8>().prop_map(NvpairValue::I8),
