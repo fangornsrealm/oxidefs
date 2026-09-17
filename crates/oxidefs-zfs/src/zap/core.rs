@@ -28,7 +28,12 @@
 //!
 //! ## MVP simplifications
 //!
-//! - Values are a single `u64` (intlen 8, one integer); string keys store
+//! - Values are one `u64` (`add` / `update` / `lookup` / the int-key API),
+//!   or a multi-integer value of 4..=`ZAP_MAXVALUELEN` bytes via
+//!   `add_bytes` / `update_bytes` / `lookup_bytes` (U10; stored on disk as
+//!   4- or 8-byte integers — a 12-byte value is three u32s). Micro tables
+//!   hold u64 values only (a micro entry is one inline u64), so a
+//!   non-8-byte value forces the micro→fat upgrade. String keys store
 //!   `name + NUL` (intlen 1) and u64 keys store the 8 native key bytes
 //!   (intlen 8). Names compare byte-exact (Unicode NFC normalization is
 //!   recognized and rejected with [`oxidefs_core::Error::NotSupported`] —
@@ -97,14 +102,18 @@ impl<'a, E: ZioExecutor> ZapIo<'a, E> {
 // Public value types
 // ─────────────────────────────────────────────────────────────────────
 
-/// One entry (C `zap_attribute_t`, the MVP's string/u64 value shape).
+/// One entry (C `zap_attribute_t`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZapAttribute {
     /// The key (the name bytes, NUL stripped for string keys; the 8 key bytes
     /// for u64-key tables).
     pub name: Vec<u8>,
-    /// The stored value.
+    /// The stored value as a `u64` (an 8-byte value, little-endian; 0 for a
+    /// multi-integer value — use `value_bytes` for that).
     pub value: u64,
+    /// The full stored value (8 bytes for a u64 value; the whole byte
+    /// sequence for a multi-integer value, U10).
+    pub value_bytes: Vec<u8>,
     /// The collision differentiator.
     pub cd: u32,
     /// The (salted, masked) name hash.
@@ -130,6 +139,7 @@ impl ZapCursor {
                 ZapAttribute {
                     name: Vec::new(),
                     value: 0,
+                    value_bytes: Vec::new(),
                     cd: 0,
                     hash: 0,
                 },
@@ -477,11 +487,70 @@ impl Zap {
         }
         let mut os = Objset::create(vdev_size, blocksize)?;
         let obj = os.next_object();
+        Self::init_table(&mut os, obj, salt, flags, io)?;
+        Ok(Self {
+            os,
+            obj,
+            blocksize,
+            salt,
+            normflags: 0,
+            flags,
+        })
+    }
+
+    /// Claim the existing id `claimed_obj` in the pool as the ZAP's object
+    /// (C `zap_create_claim`; the MVP's `zap_create_hold` maps here): instead
+    /// of allocating the next free id, the table is written at the id the
+    /// caller already owns — K4 D01 (dataset re-claim after crash recovery)
+    /// and K5 S02 (snapshot re-claim) rely on the table landing at exactly
+    /// that id.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `salt` is zero or `claimed_obj` is 0;
+    /// - [`Error::NotFound`] — no objset with `os_id` in the pool;
+    /// - [`Error::AlreadyExists`] — the id is already taken in the objset.
+    pub fn create_claim<E: ZioExecutor>(
+        sb: DmuSuperblock,
+        os_id: u64,
+        claimed_obj: u64,
+        salt: u64,
+        flags: u64,
+        io: &ZapIo<E>,
+    ) -> OxideResult<Self> {
+        if salt == 0 || claimed_obj == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let mut os = Objset::open(sb, io.arc, os_id, io.txg, io.executor)?;
+        if os.contains_object(claimed_obj) {
+            return Err(Error::AlreadyExists);
+        }
+        let blocksize = os.blocksize();
+        Self::init_table(&mut os, claimed_obj, salt, flags, io)?;
+        Ok(Self {
+            os,
+            obj: claimed_obj,
+            blocksize,
+            salt,
+            normflags: 0,
+            flags,
+        })
+    }
+
+    /// Write a fresh micro / fat table into object `obj` — the shared
+    /// initialization of [`Self::create`] and [`Self::create_claim`].
+    fn init_table<E: ZioExecutor>(
+        os: &mut Objset,
+        obj: u64,
+        salt: u64,
+        flags: u64,
+        io: &ZapIo<E>,
+    ) -> OxideResult<()> {
+        let blocksize = os.blocksize();
         let bs = blocksize.trailing_zeros() as u32;
-        let normflags = 0;
         if flags != 0 {
             // Fat: header block + one empty leaf, embedded pointer table → 1.
-            let header = ZapHeader::fat((bs - 4) as u64, salt, normflags, flags);
+            let header = ZapHeader::fat((bs - 4) as u64, salt, 0, flags);
             let mut block0 = vec![0u8; blocksize as usize];
             block0[..104].copy_from_slice(&header.to_bytes());
             let base = 1u64 << (bs - 4);
@@ -489,23 +558,35 @@ impl Zap {
                 let off = ((base + i) * 8) as usize;
                 block0[off..off + 8].copy_from_slice(&1u64.to_le_bytes());
             }
-            io.write(&mut os, obj, 0, block0)?;
-            io.write(&mut os, obj, 1, Leaf::new(bs, false).to_block())?;
+            io.write(os, obj, 0, block0)?;
+            io.write(os, obj, 1, Leaf::new(bs, false).to_block())?;
         } else {
             // Micro: header block, zero entries.
-            let header = MzapHeader::micro(salt, normflags);
+            let header = MzapHeader::micro(salt, 0);
             let mut block0 = vec![0u8; blocksize as usize];
             block0[..64].copy_from_slice(&header.to_bytes());
-            io.write(&mut os, obj, 0, block0)?;
+            io.write(os, obj, 0, block0)?;
         }
-        Ok(Self {
-            os,
-            obj,
-            blocksize,
-            salt,
-            normflags,
-            flags,
-        })
+        Ok(())
+    }
+
+    /// Create a **link** ZAP (C `zap_create_link`): a string-key table with
+    /// `ZAP_FLAG_TYPE_LINK` set, so a reader (OpenZFS) can distinguish the
+    /// table's purpose (the DSL userref link table, K4 D03). The entry
+    /// semantics are the ordinary string-key / u64-value ones; the flag is
+    /// stored in the fat header (`zap_flags`) and survives close / open.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `salt` is zero or `blocksize` is invalid;
+    /// - [`Error::NoSpaceLeft`] — the pool is full.
+    pub fn create_link<E: ZioExecutor>(
+        vdev_size: u64,
+        blocksize: u64,
+        salt: u64,
+        io: &ZapIo<E>,
+    ) -> OxideResult<Self> {
+        Self::create(vdev_size, blocksize, salt, ZAP_FLAG_TYPE_LINK, io)
     }
 
     /// Open an existing ZAP (C `zap_open`).
@@ -562,6 +643,21 @@ impl Zap {
         self.os.close()
     }
 
+    /// Destroy the ZAP's object (C `zap_destroy`): the whole object — header
+    /// block, pointer-table blocks, leaf blocks, and the dnode record — is
+    /// returned to the pool allocator and the object unregistered (the C
+    /// `dmu_free_long_object` path). The handle must not be used afterwards.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object is already gone;
+    /// - the mapped ZIO error on a write failure.
+    pub fn destroy<E: ZioExecutor>(&mut self, io: &ZapIo<E>) -> OxideResult<()> {
+        self.os
+            .free_object(self.obj, io.txg, io.arc, io.executor)
+            .map(|_| ())
+    }
+
     // -- accessors ---------------------------------------------------------
 
     /// The hash salt.
@@ -583,6 +679,11 @@ impl Zap {
     #[must_use]
     pub const fn blocksize(&self) -> u64 {
         self.blocksize
+    }
+    /// The pool's free space (bytes) — the C `dmu_objset_space` available side.
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.os.free_space()
     }
 
     // -- string-key API ----------------------------------------------------
@@ -661,6 +762,97 @@ impl Zap {
         Ok(new)
     }
 
+    // -- multi-integer value API (U10) -------------------------------------
+
+    /// Add `name` to a multi-integer `value` (C `zfs_zap_add`, the byte-value
+    /// form): `value` must be 4..=`ZAP_MAXVALUELEN` bytes, a multiple of 4.
+    /// An 8-byte value behaves exactly like `add`; a longer value upgrades a
+    /// micro table to fat (a micro entry holds a single u64).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::AlreadyExists`] — `name` is already present;
+    /// - [`Error::InvalidArgument`] — a bad name or value shape;
+    /// - [`Error::NoSpaceLeft`] — the pool is full.
+    pub fn add_bytes<E: ZioExecutor>(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        io: &ZapIo<E>,
+    ) -> OxideResult<()> {
+        self.check_name(name)?;
+        Self::value_shape(value)?; // the on-disk shape is derived from the length
+        let block0 = io.read(&mut self.os, self.obj, 0)?;
+        match Self::shape_of(&block0)? {
+            Shape::Micro => {
+                if value.len() == 8 {
+                    let v = u64::from_le_bytes(value.try_into().expect("8 bytes"));
+                    return self.add(name, v, io);
+                }
+                let micro = Micro::parse(&block0, self.blocksize);
+                if micro.find(name).is_some() {
+                    return Err(Error::AlreadyExists);
+                }
+                self.micro_upgrade(io, micro, name, value)
+            }
+            Shape::Fat => self.fat_add_bytes(io, name, value, true),
+        }
+    }
+
+    /// Add or overwrite `name` to a multi-integer `value` (C
+    /// `zfs_zap_update`, the byte-value form).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a bad name or value shape;
+    /// - [`Error::NoSpaceLeft`] — the pool is full.
+    pub fn update_bytes<E: ZioExecutor>(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        io: &ZapIo<E>,
+    ) -> OxideResult<()> {
+        self.check_name(name)?;
+        Self::value_shape(value)?; // the on-disk shape is derived from the length
+        let block0 = io.read(&mut self.os, self.obj, 0)?;
+        match Self::shape_of(&block0)? {
+            Shape::Micro => {
+                if value.len() == 8 {
+                    let v = u64::from_le_bytes(value.try_into().expect("8 bytes"));
+                    return self.update(name, v, io);
+                }
+                // A micro table holds u64 values only: upgrade, re-driving the
+                // other entries (the one at `name`, if any, is dropped in
+                // favour of the new value).
+                let micro = Micro::parse(&block0, self.blocksize);
+                self.micro_upgrade(io, micro, name, value)
+            }
+            Shape::Fat => self.fat_add_bytes(io, name, value, false),
+        }
+    }
+
+    /// Look up `name`'s full value bytes (C `zfs_zap_lookup`, the byte-value
+    /// form) — 8 bytes for a u64 value, the whole sequence for a
+    /// multi-integer value — or [`Error::NotFound`].
+    pub fn lookup_bytes<E: ZioExecutor>(
+        &mut self,
+        name: &[u8],
+        io: &ZapIo<E>,
+    ) -> OxideResult<Vec<u8>> {
+        self.check_name(name)?;
+        let block0 = io.read(&mut self.os, self.obj, 0)?;
+        match Self::shape_of(&block0)? {
+            Shape::Micro => {
+                let micro = Micro::parse(&block0, self.blocksize);
+                match micro.find(name) {
+                    Some(i) => Ok(micro.entries[i].mze_value.to_le_bytes().to_vec()),
+                    None => Err(Error::NotFound),
+                }
+            }
+            Shape::Fat => self.fat_lookup_bytes(io, name),
+        }
+    }
+
     // -- u64-key API -------------------------------------------------------
 
     /// Add u64 `key` → `value`, erroring if present (C `zfs_zap_add_int_key`).
@@ -711,6 +903,39 @@ impl Zap {
         }
     }
 
+    /// The longest stored value's length in bytes (C `zap_length`): the max
+    /// `value_intlen × value_numints` across the entries (0 for an empty
+    /// table). A u64-value table answers 8; a multi-integer-value entry (U10)
+    /// contributes its full byte length.
+    pub fn length<E: ZioExecutor>(&mut self, io: &ZapIo<E>) -> OxideResult<u64> {
+        let block0 = io.read(&mut self.os, self.obj, 0)?;
+        match Self::shape_of(&block0)? {
+            Shape::Micro => {
+                let micro = Micro::parse(&block0, self.blocksize);
+                Ok(if micro.entries.iter().any(|e| e.is_used()) {
+                    8 // micro values are a single u64
+                } else {
+                    0
+                })
+            }
+            Shape::Fat => {
+                let bs = self.blocksize.trailing_zeros() as u32;
+                let fat = Fat::load(&mut self.os, io, self.obj, self.blocksize)?;
+                let mut max = 0u64;
+                for blk in fat.leaf_blocks() {
+                    let data = io.read(&mut self.os, self.obj, blk)?;
+                    let leaf = Leaf::from_block(&data, bs);
+                    for i in 0..leaf.num_chunks() as u16 {
+                        if let Some(e) = leaf.chunks[i as usize].as_entry() {
+                            max = max.max(e.le_value_intlen as u64 * e.le_value_numints as u64);
+                        }
+                    }
+                }
+                Ok(max)
+            }
+        }
+    }
+
     /// A cursor over all entries (C `zap_cursor_init`).
     pub fn cursor_init<E: ZioExecutor>(&mut self, io: &ZapIo<E>) -> OxideResult<ZapCursor> {
         let block0 = io.read(&mut self.os, self.obj, 0)?;
@@ -724,6 +949,7 @@ impl Zap {
                         attrs.push(ZapAttribute {
                             name: name.to_vec(),
                             value: e.mze_value,
+                            value_bytes: e.mze_value.to_le_bytes().to_vec(),
                             cd: e.mze_cd,
                             hash: zap_hash_str(name, self.salt, 0),
                         });
@@ -741,15 +967,21 @@ impl Zap {
                 for blk in fat.leaf_blocks() {
                     let data = io.read(&mut self.os, self.obj, blk)?;
                     let leaf = Leaf::from_block(&data, bs);
-                    for (h, cd, name_raw, value) in Self::iter_leaf(&leaf, name_intlen) {
+                    for (h, cd, name_raw, value_bytes) in Self::iter_leaf(&leaf, name_intlen) {
                         let name = if name_intlen == 1 {
                             name_raw[..name_raw.len().saturating_sub(1)].to_vec()
                         } else {
                             name_raw
                         };
+                        let value = if value_bytes.len() == 8 {
+                            u64::from_le_bytes(value_bytes[..8].try_into().expect("8 bytes"))
+                        } else {
+                            0
+                        };
                         attrs.push(ZapAttribute {
                             name,
                             value,
+                            value_bytes,
                             cd,
                             hash: h,
                         });
@@ -816,6 +1048,19 @@ impl Zap {
         Ok(())
     }
 
+    /// The on-disk integer shape for a byte value (C `zfs_zap_add`'s
+    /// `intlen` / `numints` pair): 8-byte-aligned values are stored as u64s,
+    /// 4-byte values as u32s. The value must be 4..=`ZAP_MAXVALUELEN` bytes
+    /// and a multiple of 4.
+    fn value_shape(value: &[u8]) -> OxideResult<(u8, u64)> {
+        let len = value.len() as u64;
+        if len < 4 || len > ZAP_MAXVALUELEN || len % 4 != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let intlen = if len % 8 == 0 { 8u8 } else { 4u8 };
+        Ok((intlen, len / intlen as u64))
+    }
+
     /// Classify block 0 (C `zap_open`'s shape dispatch).
     fn shape_of(block0: &[u8]) -> OxideResult<Shape> {
         let bt = u64::from_le_bytes(
@@ -833,16 +1078,21 @@ impl Zap {
     }
 
     /// Iterate one leaf's entries, reading each name with its true integer
-    /// size (1 for string keys, 8 for u64 keys).
+    /// size (1 for string keys, 8 for u64 keys) and each value with its
+    /// stored `intlen`/`numints` shape (U10).
     fn iter_leaf<'l>(
         leaf: &'l Leaf,
         name_intlen: u8,
-    ) -> impl Iterator<Item = (u64, u32, Vec<u8>, u64)> + 'l {
+    ) -> impl Iterator<Item = (u64, u32, Vec<u8>, Vec<u8>)> + 'l {
         (0..leaf.num_chunks() as u16).filter_map(move |i| {
             let c = &leaf.chunks[i as usize];
             let e = c.as_entry()?;
             let name = leaf.array_read(e.le_name_chunk, name_intlen, e.le_name_numints as u64);
-            let value = leaf.array_read_u64(e.le_value_chunk);
+            let value = leaf.array_read(
+                e.le_value_chunk,
+                e.le_value_intlen,
+                e.le_value_numints as u64,
+            );
             Some((e.le_hash, e.le_cd, name, value))
         })
     }
@@ -913,18 +1163,22 @@ impl Zap {
             micro.add(name, value)?;
             return io.write(&mut self.os, self.obj, 0, micro.serialize(self.blocksize));
         }
-        self.micro_upgrade(io, micro, name, value)
+        self.micro_upgrade(io, micro, name, &value.to_le_bytes())
     }
 
     /// Upgrade a micro table to a fat one, re-driving every existing entry
     /// (plus the new one) through the split-capable fat add path so the
     /// entries are distributed across leaves (C `mzap_upgrade`).
+    ///
+    /// `new_value` is the new entry's value bytes (its on-disk integer shape
+    /// is derived from the length). The entry at `new_name`, if already
+    /// micro-resident, is not re-driven — the new value replaces it.
     fn micro_upgrade<E: ZioExecutor>(
         &mut self,
         io: &ZapIo<E>,
         micro: Micro,
         new_name: &[u8],
-        new_value: u64,
+        new_value: &[u8],
     ) -> OxideResult<()> {
         let bs = self.blocksize.trailing_zeros() as u32;
         // 1. Establish the fat table: a header block + one empty leaf.
@@ -939,18 +1193,19 @@ impl Zap {
         io.write(&mut self.os, self.obj, 0, block0)?;
         io.write(&mut self.os, self.obj, 1, Leaf::new(bs, false).to_block())?;
 
-        // 2. Re-add every existing entry (insertion order ⇒ same cds).
+        // 2. Re-add every existing entry (insertion order ⇒ same cds),
+        //    skipping the new name if it is being replaced.
         let entries: Vec<(Vec<u8>, u64)> = micro
             .entries
             .iter()
-            .filter(|e| e.is_used())
+            .filter(|e| e.is_used() && e.name() != new_name)
             .map(|e| (e.name().to_vec(), e.mze_value))
             .collect();
         for (name, value) in entries {
             self.fat_add_str(io, &name, value, true)?;
         }
         // 3. Add the overflowing entry.
-        self.fat_add_str(io, new_name, new_value, true)
+        self.fat_add_bytes(io, new_name, new_value, true)
     }
 
     // -- fat path (string keys) --------------------------------------------
@@ -969,7 +1224,64 @@ impl Zap {
             v.push(0);
             v
         };
-        self.fat_entry_op(io, hash, &stored, 1, name.len() as u64 + 1, value, create)
+        self.fat_entry_op(
+            io,
+            hash,
+            &stored,
+            1,
+            name.len() as u64 + 1,
+            &value.to_le_bytes(),
+            8,
+            1,
+            create,
+        )
+    }
+
+    /// Add or update a string key to a multi-integer value in a fat table (U10).
+    fn fat_add_bytes<E: ZioExecutor>(
+        &mut self,
+        io: &ZapIo<E>,
+        name: &[u8],
+        value: &[u8],
+        create: bool,
+    ) -> OxideResult<()> {
+        let (value_intlen, value_numints) = Self::value_shape(value)?;
+        let hash = zap_hash_str(name, self.salt, self.flags);
+        let stored = {
+            let mut v = name.to_vec();
+            v.push(0);
+            v
+        };
+        self.fat_entry_op(
+            io,
+            hash,
+            &stored,
+            1,
+            name.len() as u64 + 1,
+            value,
+            value_intlen,
+            value_numints,
+            create,
+        )
+    }
+
+    /// Look up a string key's full value bytes in a fat table (U10).
+    fn fat_lookup_bytes<E: ZioExecutor>(
+        &mut self,
+        io: &ZapIo<E>,
+        name: &[u8],
+    ) -> OxideResult<Vec<u8>> {
+        let hash = zap_hash_str(name, self.salt, self.flags);
+        let stored = {
+            let mut v = name.to_vec();
+            v.push(0);
+            v
+        };
+        let (_fat, _leaf_blk, leaf) = self.fat_load_leaf(io, hash)?;
+        match leaf.lookup(hash, &stored, 1) {
+            Some(loc) => Ok(leaf.entry_value_bytes(&loc)),
+            None => Err(Error::NotFound),
+        }
     }
 
     fn fat_remove_str<E: ZioExecutor>(&mut self, io: &ZapIo<E>, name: &[u8]) -> OxideResult<()> {
@@ -1002,7 +1314,17 @@ impl Zap {
         create: bool,
     ) -> OxideResult<()> {
         let hash = zap_hash_u64(key, self.salt, self.flags);
-        self.fat_entry_op(io, hash, &key.to_le_bytes(), 8, 1, value, create)
+        self.fat_entry_op(
+            io,
+            hash,
+            &key.to_le_bytes(),
+            8,
+            1,
+            &value.to_le_bytes(),
+            8,
+            1,
+            create,
+        )
     }
 
     fn fat_remove_u64<E: ZioExecutor>(&mut self, io: &ZapIo<E>, key: u64) -> OxideResult<()> {
@@ -1040,7 +1362,9 @@ impl Zap {
         stored: &[u8],
         intlen: u8,
         name_numints: u64,
-        value: u64,
+        value: &[u8],
+        value_intlen: u8,
+        value_numints: u64,
         create: bool,
     ) -> OxideResult<()> {
         loop {
@@ -1050,12 +1374,21 @@ impl Zap {
                     return Err(Error::AlreadyExists);
                 }
                 let mut leaf = leaf;
-                leaf.entry_update(&loc, value)?;
+                leaf.entry_update(&loc, value, value_intlen, value_numints)?;
                 io.write(&mut self.os, self.obj, leaf_blk, leaf.to_block())?;
                 return fat.write_header(&mut self.os, io, self.obj, self.blocksize);
             }
             let mut leaf = leaf;
-            match leaf.entry_create(hash, stored, intlen, name_numints, value, ZAP_NEED_CD) {
+            match leaf.entry_create(
+                hash,
+                stored,
+                intlen,
+                name_numints,
+                value,
+                value_intlen,
+                value_numints,
+                ZAP_NEED_CD,
+            ) {
                 Ok(_) => {
                     fat.header.zap_num_entries += 1;
                     io.write(&mut self.os, self.obj, leaf_blk, leaf.to_block())?;
@@ -1080,7 +1413,14 @@ impl Zap {
     ) -> OxideResult<u64> {
         let (_fat, _leaf_blk, leaf) = self.fat_load_leaf(io, hash)?;
         match leaf.lookup(hash, stored, intlen) {
-            Some(loc) => Ok(leaf.entry_value(&loc)),
+            Some(loc) => {
+                // A multi-integer value is read via `lookup_bytes` (C
+                // `zfs_zap_lookup` requires a u64-sized value).
+                if loc.value_intlen as u64 * loc.value_numints != 8 {
+                    return Err(Error::InvalidArgument);
+                }
+                Ok(leaf.entry_value(&loc))
+            }
             None => Err(Error::NotFound),
         }
     }
@@ -1119,6 +1459,7 @@ enum Shape {
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
+    use crate::dmu::dnode::ot;
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
 
@@ -1196,6 +1537,150 @@ mod tests {
         let d = dev();
         let i = ctx(&a, &d);
         assert!(Zap::create(VDEV, 1024, 0, 0, &i).is_err());
+    }
+
+    #[test]
+    fn create_link_sets_and_persists_the_flag() {
+        // A link ZAP (C `zap_create_link`) is a string-key table carrying
+        // `ZAP_FLAG_TYPE_LINK`; the flag lives in the fat header, so it must
+        // survive close → open, and entries behave as an ordinary table.
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create_link(VDEV, 1024, SALT, &i).unwrap();
+        assert_eq!(z.flags() & ZAP_FLAG_TYPE_LINK, ZAP_FLAG_TYPE_LINK);
+        assert_eq!(z.add(b"1", 100, &i), Ok(()));
+        assert_eq!(z.add(b"2", 200, &i), Ok(()));
+        assert_eq!(z.lookup(b"1", &i), Ok(100));
+        assert_eq!(z.count(&i), Ok(2));
+
+        let sb = z.close();
+        // A fresh ARC, the same device: the reopen must read the durable
+        // blocks (flag included) from the device, not the cache.
+        let a2 = arc();
+        let i2 = ctx(&a2, &d);
+        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        assert_eq!(
+            z2.flags() & ZAP_FLAG_TYPE_LINK,
+            ZAP_FLAG_TYPE_LINK,
+            "the flag survives reopen"
+        );
+        assert_eq!(z2.lookup(b"2", &i2), Ok(200));
+        assert_eq!(z2.count(&i2), Ok(2));
+    }
+
+    #[test]
+    fn create_claim_places_the_table_at_the_claimed_id() {
+        // Claiming an id (C `zap_create_claim`; the MVP's `zap_create_hold`)
+        // puts the table at exactly that id — here 7, not the next free id 1
+        // — and the placement is durable (K4 D01 re-claim after recovery).
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let sb = Objset::create(VDEV, 1024).unwrap().close();
+        let mut z = Zap::create_claim(sb, 1, 7, SALT, 0, &i).unwrap();
+        assert_eq!(z.add(b"a", 1, &i), Ok(()));
+        assert_eq!(z.lookup(b"a", &i), Ok(1));
+        assert_eq!(z.count(&i), Ok(1));
+
+        // Reopen at the claimed id (a fresh id allocation would not find it).
+        let sb = z.close();
+        let a2 = arc();
+        let i2 = ctx(&a2, &d);
+        assert!(
+            Zap::open(sb.clone(), 1, 1, &i2).is_err(),
+            "no table at the un-claimed next free id"
+        );
+        let mut z2 = Zap::open(sb, 1, 7, &i2).unwrap();
+        assert_eq!(z2.lookup(b"a", &i2), Ok(1));
+    }
+
+    #[test]
+    fn create_claim_rejects_an_already_claimed_id() {
+        // Once the id is taken in the pool, a second claim of it fails —
+        // regardless of whether a ZAP (here) or a DMU object took it.
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let sb = Objset::create(VDEV, 1024).unwrap().close();
+        let z = Zap::create_claim(sb, 1, 7, SALT, 0, &i).unwrap();
+        let sb = z.close();
+        let a2 = arc();
+        let i2 = ctx(&a2, &d);
+        assert!(
+            matches!(
+                Zap::create_claim(sb, 1, 7, SALT, 0, &i2),
+                Err(Error::AlreadyExists)
+            ),
+            "the id is already taken in the pool"
+        );
+
+        // A non-ZAP DMU object claiming the id is equally respected.
+        let mut os = Objset::create(VDEV, 1024).unwrap();
+        os.create_object(
+            5,
+            1024,
+            ot::OBJECT_ARRAY,
+            ot::UINT64_OTHER,
+            &[0u8; 8],
+            TXG,
+            &d,
+        )
+        .unwrap();
+        let sb = os.close();
+        let a3 = arc();
+        let i3 = ctx(&a3, &d);
+        assert!(
+            matches!(
+                Zap::create_claim(sb, 1, 5, SALT, 0, &i3),
+                Err(Error::AlreadyExists)
+            ),
+            "a DMU-owned id is equally taken"
+        );
+    }
+
+    #[test]
+    fn destroy_frees_the_object_and_releases_its_space() {
+        // A 40-entry table (micro upgraded to fat, several leaves) is freed
+        // whole; a reopened objset cannot read the object, and the space is
+        // back in the pool allocator.
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        for k in 0..40u64 {
+            z.add(format!("k{k}").as_bytes(), k, &i).unwrap();
+        }
+        let free_before = z.free_space();
+        z.destroy(&i).unwrap();
+        let free_after = z.free_space();
+        assert!(
+            free_after > free_before,
+            "destroy returned blocks to the pool"
+        );
+        assert!(
+            free_after > free_before,
+            "destroy returned blocks to the pool"
+        );
+
+        // The object is gone for a later reader.
+        let sb = z.close();
+        let a2 = arc();
+        let mut os = Objset::open(sb, &a2, 1, TXG, &d).unwrap();
+        assert_eq!(os.read(1, 0, TXG, &a2, &d), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn length_tracks_the_longest_value() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        assert_eq!(z.length(&i), Ok(0), "empty table has no value length");
+        z.add(b"a", 1, &i).unwrap();
+        assert_eq!(z.length(&i), Ok(8), "u64 values are 8 bytes");
+        z.remove(b"a", &i).unwrap();
+        assert_eq!(z.length(&i), Ok(0), "back to empty");
     }
 
     // -- increment ---------------------------------------------------------
@@ -1360,6 +1845,132 @@ mod tests {
             cds.insert(a.cd);
         }
         assert_eq!(cds.len(), 2, "colliding keys must carry distinct cd");
+    }
+
+    // -- multi-integer values (U10) ---------------------------------------------
+
+    #[test]
+    fn bytes_value_roundtrips_and_length_tracks_it() {
+        // A 12-byte value on a fresh string-key table: the micro block can't
+        // hold it, so the table upgrades to fat and the value is stored as
+        // three 4-byte integers.
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let v: Vec<u8> = (1..=12u8).collect();
+        assert_eq!(z.add_bytes(b"multi", &v, &i), Ok(()));
+        assert_eq!(z.lookup_bytes(b"multi", &i).unwrap(), v);
+        assert_eq!(z.length(&i), Ok(12), "the longest value is 12 bytes");
+        assert_eq!(z.count(&i), Ok(1));
+        let sb = z.close();
+        let a2 = arc();
+        let i2 = ctx(&a2, &d);
+        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        assert_eq!(z2.lookup_bytes(b"multi", &i2).unwrap(), v);
+        assert_eq!(z2.length(&i2), Ok(12));
+    }
+
+    #[test]
+    fn mixing_u64_and_bytes_values() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        z.add(b"plain", 0xDEAD_BEEF, &i).unwrap();
+        let v: Vec<u8> = (0..12u8).collect();
+        z.add_bytes(b"multi", &v, &i).unwrap();
+        assert_eq!(z.lookup(b"plain", &i), Ok(0xDEAD_BEEF));
+        assert_eq!(
+            z.lookup_bytes(b"plain", &i).unwrap(),
+            0xDEAD_BEEFu64.to_le_bytes()
+        );
+        assert_eq!(z.lookup_bytes(b"multi", &i).unwrap(), v);
+        // The u64 API refuses a multi-integer value.
+        assert_eq!(z.lookup(b"multi", &i), Err(Error::InvalidArgument));
+        assert_eq!(z.length(&i), Ok(12));
+        // The cursor yields both shapes for each entry.
+        let mut c = z.cursor_init(&i).unwrap();
+        let mut seen: std::collections::HashMap<Vec<u8>, (u64, Vec<u8>)> =
+            std::collections::HashMap::new();
+        while let Some(attr) = c.next() {
+            seen.insert(attr.name.clone(), (attr.value, attr.value_bytes));
+        }
+        assert_eq!(
+            seen.get(&b"plain"[..]),
+            Some(&(0xDEAD_BEEF, 0xDEAD_BEEFu64.to_le_bytes().to_vec()))
+        );
+        assert_eq!(
+            seen.get(&b"multi"[..]),
+            Some(&(0, v)),
+            "value_bytes is canonical"
+        );
+    }
+
+    #[test]
+    fn update_bytes_resizes_the_value() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        z.add_bytes(b"k", &0x1122_3344_5566_7788u64.to_le_bytes(), &i)
+            .unwrap();
+        assert_eq!(z.lookup(b"k", &i), Ok(0x1122_3344_5566_7788));
+        // Grow 8 → 12 bytes.
+        let v12: Vec<u8> = (0..12u8).collect();
+        z.update_bytes(b"k", &v12, &i).unwrap();
+        assert_eq!(z.lookup_bytes(b"k", &i).unwrap(), v12);
+        assert_eq!(z.length(&i), Ok(12));
+        // Shrink 12 → 8 bytes.
+        let v8 = 0x0102_0304_0506_0708u64.to_le_bytes();
+        z.update_bytes(b"k", &v8, &i).unwrap();
+        assert_eq!(z.lookup(b"k", &i), Ok(0x0102_0304_0506_0708));
+        assert_eq!(z.length(&i), Ok(8));
+    }
+
+    #[test]
+    fn update_bytes_on_micro_upgrades_and_preserves_entries() {
+        // A micro table with u64 values; resizing one value to 12 bytes forces
+        // the micro→fat upgrade, and the other entries must survive.
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        z.add(b"one", 10, &i).unwrap();
+        z.add(b"two", 20, &i).unwrap();
+        z.add(b"three", 30, &i).unwrap();
+        let v12: Vec<u8> = (0..12u8).collect();
+        z.update_bytes(b"one", &v12, &i).unwrap();
+        assert_eq!(z.lookup_bytes(b"one", &i).unwrap(), v12);
+        assert_eq!(z.lookup(b"two", &i), Ok(20));
+        assert_eq!(z.lookup(b"three", &i), Ok(30));
+        assert_eq!(z.count(&i), Ok(3));
+        // add_bytes to a present name is an error.
+        assert_eq!(z.add_bytes(b"two", &v12, &i), Err(Error::AlreadyExists));
+    }
+
+    #[test]
+    fn add_bytes_rejects_bad_shapes() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        assert_eq!(z.add_bytes(b"k", &[], &i), Err(Error::InvalidArgument));
+        assert_eq!(
+            z.add_bytes(b"k", &[0u8; 3], &i),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            z.add_bytes(b"k", &[0u8; 5], &i),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            z.add_bytes(b"k", &[0u8; 6], &i),
+            Err(Error::InvalidArgument)
+        );
+        // 8 bytes is valid (a single u64) and reads back through both APIs.
+        assert_eq!(z.add_bytes(b"k", &[0u8; 8], &i), Ok(()));
+        assert_eq!(z.lookup(b"k", &i), Ok(0));
     }
 
     // -- close / reopen ----------------------------------------------------

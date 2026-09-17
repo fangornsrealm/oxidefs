@@ -28,7 +28,9 @@
 > or fat), supports add/lookup/update/remove/count/cursor/increment for both
 > string keys and u64 keys, transparently upgrades micro→fat, splits leaves,
 > grows the pointer table (embedded→external), and round-trips through
-> close/reopen. It is **not yet wired to the rest of the stack**: it runs on
+> close/reopen. The S3 completeness items are in: `create_link` (U6),
+> `destroy` (U7), `length` (U9), multi-integer byte values (U10), and
+> `create_claim` (U11 — see §0 table and §0.2). It is **not yet wired to the rest of the stack**: it runs on
 > the MVP `Objset` (custom `DmuSuperblock` format), not on a Layer-2 `Spa` MOS,
 > and no other crate depends on it. The parity path (K2/K4/K5 gates) requires
 > the DMU parity items D1–D4 (see `PLAN_LAYER_04_dmu.md` §8) and Layer 7 DSL
@@ -48,8 +50,8 @@
 | `zap_count` / `zap_contains` / `zap_increment` (§3) | **Done (MVP)** | `zap/core.rs` | `count`, `contains`, `increment`. Tested. |
 | `zap_get_stats` (§3) | **Done (MVP)** | `zap/core.rs` | `get_stats` returns total, num_leafs, histogram. Tested. |
 | `no_std` / locking (§4.5) | **Partial** | all `zap/*` | `no_std`-clean (uses `alloc`, no `RefCell`). **No per-ZAP rwlock** — the MVP is single-threaded (`&mut self`). The plan's "one `oxidefs-safe` spinlock rw per `Zap`" is not implemented. |
-| `zap_create` / `zap_open` / `close` (§3) | **Done (MVP)** | `zap/core.rs` | `Zap::create` (fresh micro or fat), `Zap::open` (from `DmuSuperblock`), `Zap::close` (returns `DmuSuperblock`). `zap_create_hold`/`zap_create_claim`/`zap_create_link`/`zap_destroy` are absent. |
-| Unit tests (§6.1) | **Mostly done** | `zap/*` `mod tests` | `abi` (22 tests), `hash` (5), `core` (9, incl. upgrade, splits/oracle, collisions, close/reopen), `leaf` (split test). All under the std build. |
+| `zap_create` / `zap_open` / `close` / `zap_destroy` / `zap_create_link` / `zap_create_claim` (§3) | **Done (MVP)** | `zap/core.rs` | `Zap::create` (fresh micro or fat), `Zap::create_claim` (**U11 done**: claims an existing object id in the pool — C `zap_create_claim`, the MVP's `zap_create_hold`; taken ids are rejected), `Zap::create_link` (**U6 done**: `ZAP_FLAG_TYPE_LINK`), `Zap::open` (from `DmuSuperblock`), `Zap::close` (returns `DmuSuperblock`), `Zap::destroy` (**U7 done**: frees the object and its space). |
+| Unit tests (§6.1) | **Mostly done** | `zap/*` `mod tests` | `abi` (23), `hash` (5), `micro` (7), `core` (20, incl. upgrade, splits/oracle, collisions, close/reopen, link/destroy/length/bytes/claim), `leaf` (10, incl. split + multi-integer values). All under the std build. |
 | ABI golden-offset gate (§6.2) | **Not met** | `tests/abi/` | The five ZAP structures are **not** in `abi_probe.c`/`abi_golden.txt`. The in-crate asserts in `abi.rs::tests` are a substitute but not the shared cross-check. |
 | Behavioral parity gate (§6.3) | **Not met** | — | Requires K2 P01/P02 (feature ZAPs at pool create), K4 D01/D02 (name map + props), K5 S01 (snapname ZAPs). All of these require the DMU parity path (D1–D4) + Layer 7 DSL + Layer 8 ZPL, which are not present. |
 | Consumers / integration | **Not wired** | — | `oxidefs-zfs` is a leaf crate: no other crate in the workspace depends on it. `oxidefs-fuse`, `oxidefs-user`, `commands/ofs`, `commands/opool` do not import it. The `ofs`/`opool` CLI and `oxidefs-fuse` therefore do not exercise this ZAP at all. |
@@ -77,6 +79,18 @@ Zap::count / cursor_init / get_stats
   → read block 0 → micro count or fat header count
   → cursor: read all leaves → collect entries → sort by (hash, cd)
 
+Zap::add_bytes / update_bytes / lookup_bytes  (U10)
+  → read block 0 → shape dispatch
+  → micro (8-byte value): the ordinary u64 path
+  → micro (other size): micro→fat upgrade, then the fat bytes path
+  → fat: fat_add_bytes / fat_lookup_bytes
+
+Zap::length / create_link / create_claim / destroy  (U9 / U6 / U11 / U7)
+  → length: micro count or the max fat value length
+  → create_link: create with ZAP_FLAG_TYPE_LINK
+  → create_claim: open the pool, claim the id (taken id → AlreadyExists)
+  → destroy: os.free_object(obj)
+
 Zap::close → DmuSuperblock
 Zap::open(sb, os_id, zap_obj, io) → rebuilt handle
 ```
@@ -86,9 +100,11 @@ and close→reopen round-trip are unit-tested.
 
 ### 0.2 Unimplemented features (deferred)
 
-The following features are in the plan (§2 "In-scope" or §3 port list) but are
-**not yet implemented** in the Rust code. Each entry lists the C reference, why
-it is deferred, how to implement it, and what it unblocks.
+The following features are in the plan (§2 "In-scope" or §3 port list); at
+the first review they were **not yet implemented** in the Rust code. The
+Status column tracks completion (the S3 items U6/U7/U9/U10/U11 are now
+Done). Each entry lists the C reference, the implementation, and what it
+unblocks.
 
 | # | Feature | C reference | Status | How to implement | Blocks |
 |---|---------|-------------|--------|-----------------|--------|
@@ -97,12 +113,12 @@ it is deferred, how to implement it, and what it unblocks.
 | U3 | **`zap_cursor_serialize`** | `zap.c` (`zap_cursor_serialize` / `_unserialize`) | **Absent** | Port the serialize/unserialize pair: the C cursor serializes the current `(leaf_blkid, chunk_id, hash, cd)` position into a byte stream. The Rust `ZapCursor` would gain a `serialize() -> Vec<u8>` and `ZapCursor::from_serialized(os, &bytes) -> Self`. Requires the cursor to track its position in the leaf/chunk space rather than a flat `Vec` snapshot. | K6 send/recv (X01) |
 | U4 | **`ZAP_FLAG_HASH64`** (48-bit hash tables) | `zap.h:107`, `zap_impl.c` | **Partially present** — `zap_hashbits(48)` works, but no consumer creates such tables and the ABI test doesn't exercise the 48-bit mask | Add a `Zap::create` variant that sets `ZAP_FLAG_HASH64`. The hash function already supports it (`zap_hashbits` returns 48). The pointer table and leaf geometry are unchanged (they use `bs`, not `hashbits`). The main work is a test: create a 48-bit table, add/lookup keys, verify the hash uses 48 bits. | Not MVP-critical (no K gate uses it); K8 parity completeness |
 | U5 | **`ZAP_FLAG_PRE_HASHED_KEY`** | `zap.h:114`, `zap.c` | **Absent** | The C `zap_add_by_dnode` accepts a pre-computed hash when this flag is set (the caller skips the `zap_hash` call). In Rust, add `Zap::add_prehashed(hash: u64, name: &[u8], value: u64)` that skips the `zap_hash_str` call and uses `hash` directly. The leaf entry ops are unchanged (they take `hash` as a parameter already). | K8 parity (the `sa` layer pre-hashes some attribute names) |
-| U6 | **`zap_create_link`** (`ZAP_FLAG_TYPE_LINK`) | `zap.c:135`, `zap.h:108` | **Absent** — the flag is not in `abi.rs` | Add `ZAP_FLAG_TYPE_LINK` to `abi.rs`. Add `Zap::create_link(vdev_size, blocksize, salt, io)` that creates a ZAP with `flags = ZAP_FLAG_TYPE_LINK`. The entry semantics are the same as a string-key table (name → u64 value), but the flag is stored in the header so OpenZFS can distinguish the table's purpose. No additional logic needed — the flag is informational. | K4 D03 (DSL userref link table, "EBUSY on hold") |
-| U7 | **`zap_destroy`** | `zap.c:210` | **Absent** | Add `Zap::destroy(io)` that frees the ZAP's object (all blocks: leaf blocks, pointer-table blocks, header block) and releases the dnode. On the MVP path: `os.free_object(self.obj)`. On the parity path: `dmu_tx_hold_zap` + `dmu_tx_commit` (the DMU plan C2/D3 items). | K4 D03 (dataset destroy frees the props ZAP), K5 S02 (snapshot destroy) |
+| U6 | **`zap_create_link`** (`ZAP_FLAG_TYPE_LINK`) | `zap.c:135`, `zap.h:108` | **Done (MVP)** | **Done.** `ZAP_FLAG_TYPE_LINK = 1<<3` in `abi.rs`; `Zap::create_link(vdev_size, blocksize, salt, io)` delegates to `create` with the flag. The flag lives in the fat header and persists across close → open. Verified: `create_link_sets_and_persists_the_flag`. | K4 D03 (DSL userref link table, "EBUSY on hold") |
+| U7 | **`zap_destroy`** | `zap.c:210` | **Done (MVP)** | **Done.** `Zap::destroy(io)` → `os.free_object(self.obj)` (the C `dmu_free_long_object` path): header, pointer-table, leaf blocks, and the dnode record return to the pool allocator. `Zap::free_space()` accessor added for the verification. Verified: `destroy_frees_the_object_and_releases_its_space` (free space grows; a reopened objset cannot read the object). | K4 D03 (dataset destroy frees the props ZAP), K5 S02 (snapshot destroy) |
 | U8 | **`zap_prefetch` / `zap_prefetch_object`** | `zap.c:402`, `zap.c:452` | **Absent** (the plan §2 defers this) | Port the C `zap_prefetch` (read the leaf block into the ARC without a `dbuf_hold`): `Zap::prefetch(name: &[u8])` → compute hash → `leaf_block` → `io.read` (discard the result, the ARC retains it). `zap_prefetch_object` prefetches a range of consecutive keys. This is a performance optimization, not a correctness requirement. | Performance (large-table cursor walks); not a K gate |
-| U9 | **`zap_length`** (longest value length) | `zap.c:697` | **Absent** (trivial for the MVP: always 8) | Add `Zap::length(io) -> u64` that returns the maximum `value_intlen * value_numints` across all entries. For the MVP (u64 values), this is always 8. For multi-integer values (U10), it walks the entries. | K8 parity (the C API surface; `zfs get` uses it to size buffers) |
-| U10 | **Multi-integer values** (`le_value_intlen ≠ 8`, `le_value_numints > 1`) | `zap_leaf.c` (`zap_entry_create`) | **Absent** — the MVP stores exactly one u64 per entry | Extend the public API: `Zap::add_bytes(name, value: &[u8])`, `Zap::lookup_bytes(name) -> Vec<u8>`. The leaf already supports arbitrary `intlen`/`numints` in `entry_create`/`array_read`; the MVP's `fat_entry_op` hardcodes `intlen=1` (name) and `value_numints=1, intlen=8` (value). Parameterize these. The cursor's `ZapAttribute` would gain `value_bytes: Vec<u8>` alongside `value: u64`. | K4 D02 (props that store multi-integer values), K8 parity |
-| U11 | **`zap_create_hold` / `zap_create_claim`** | `zap.c:122`, `zap.c:158` | **Absent** | Add `Zap::create_claim(vdev_size, blocksize, salt, flags, claimed_obj: u64, io)` that reuses an existing dnode id instead of allocating a new one. On the MVP path: `os.claim_object(claimed_obj)` (the DMU plan C4 item). On the parity path: `dmu_tx_hold_zap` + `dmu_tx_commit`. | K4 D01 (dataset re-claim after crash recovery), K5 S02 (snapshot re-claim) |
+| U9 | **`zap_length`** (longest value length) | `zap.c:697` | **Done (MVP)** | **Done.** `Zap::length(io) -> OxideResult<u64>`: micro returns 8 if any entry exists, else 0; fat returns the max `le_value_intlen * le_value_numints` across all leaves. Verified: `length_tracks_the_longest_value` (8 for u64 values, 12 after a 12-byte multi-integer value, 0 when empty). | K8 parity (the C API surface; `zfs get` uses it to size buffers) |
+| U10 | **Multi-integer values** (`le_value_intlen ≠ 8`, `le_value_numints > 1`) | `zap_leaf.c` (`zap_entry_create`) | **Done (MVP)** | **Done.** `Leaf::entry_create`/`entry_update` take `(value: &[u8], value_intlen ∈ {1,2,4,8}, value_numints)`; values stay big-endian on disk via `array_create`, a growing value that no longer fits the free chunks is `NoSpaceLeft`; `Leaf::entry_value_bytes` reads them back. Public: `Zap::add_bytes`/`update_bytes`/`lookup_bytes` — `value_shape` requires 4 ≤ len ≤ `ZAP_MAXVALUELEN` with len % 4 == 0, intlen is 8 when len % 8 == 0 else 4. Micro holds u64 values only, so a non-8-byte value forces the micro→fat upgrade. `ZapAttribute` gains `value_bytes: Vec<u8>` (consumers read the field; `dsl/pool.rs`, `zfsfs/fs.rs` unaffected). Verified: `entry_with_multinteger_value_roundtrips`, `bytes_value_roundtrips_and_length_tracks_it`, `mixing_u64_and_bytes_values`, `update_bytes_resizes_the_value`, `update_bytes_on_micro_upgrades_and_preserves_entries`, `add_bytes_rejects_bad_shapes`. | K4 D02 (props that store multi-integer values), K8 parity |
+| U11 | **`zap_create_hold` / `zap_create_claim`** | `zap.c:122`, `zap.c:158` | **Done (MVP)** | **Done.** `Zap::create_claim(sb, os_id, claimed_obj, salt, flags, io)` (the MVP's `zap_create_hold`): opens the pool, rejects a taken id (`Objset::contains_object`) with `AlreadyExists`, and writes a fresh micro/fat table at exactly the claimed id — the table initialization is shared with `create` (`init_table`). Verified: `create_claim_places_the_table_at_the_claimed_id` (the table lands on obj 7 and reopens there, not at the next free id) and `create_claim_rejects_an_already_claimed_id` (a ZAP-owned or a DMU-owned id is `AlreadyExists`). | K4 D01 (dataset re-claim after crash recovery), K5 S02 (snapshot re-claim) |
 | U12 | **Per-ZAP rwlock** (§4.5) | C: `zk_lock` (rwlock) | **Absent** — the MVP is single-threaded | Add an `oxidefs-safe` `RwLock` to `Zap`. Read ops (`lookup`, `contains`, `count`, `cursor_init`) take the shared half; mutation ops (`add`, `update`, `remove`, `increment`) take the exclusive half. The `&mut self` signature stays (the lock guards against concurrent access from different `Zap` handles that share the same objset/object). | K4/K5 (concurrent dataset operations) |
 | U13 | **`sa` overflow table** (ZAP as the `sa` spill storage) | `sa.c` (`sa_resize_spill`, `sa_handle_get`) | **Absent** (no `sa` module) | Implement `oxidefs-zfs::sa` (the DMU plan E1 item) using ZAP for the overflow table: `sa_setup` creates a ZAP (string-key, the `sa_layout_id` as the name), `sa_handle_get` reads an attribute (ZAP `lookup`), `sa_attr_op` writes (ZAP `update`), `sa_resize_spill` grows the ZAP. Wire `Dnode::bonus()` to the `sa` record. | K4 D02/D03 (dataset get/set), K4 D04 (znode metadata) |
 | U14 | **DMU parity path** (real `dmu_objset_phys_t`, metaslab, txg commit) | DMU plan D1–D4 | **Absent** — ZAP runs on the MVP `Objset` | Complete the DMU parity items (see `PLAN_LAYER_04_dmu.md` §8.2): D1 (real objset header), D2 (metaslab allocations), D3 (txg-driven commit), D4 (golden-offset ABI). Then re-point `Zap::open`/`Zap::create` to the real `Spa` MOS instead of `DmuSuperblock`. | K2 P01/P02, K4 D01–D03, K5 S01–S03 (all K gates) |
@@ -152,7 +168,7 @@ depending on which K gate they unblock.
 |--------|-------|-----------------|
 | **S1 — ABI lock** | U15 (golden-offset in shared probe) | The ZAP on-disk format is pinned by the cross-ABI test harness. A 1-byte offset drift is caught immediately. |
 | **S2 — DMU parity** (parallel to S3) | R1, R2, R3, R4 (DMU plan §8.2 D1–D4) | The DMU writes OpenZFS-readable pools. ZAP's `Objset` is the real MOS objset. |
-| **S3 — ZAP completeness** | U6 (`ZAP_FLAG_TYPE_LINK`), U7 (`zap_destroy`), U9 (`zap_length`), U11 (`zap_create_claim`), U10 (multi-integer values) | The ZAP API surface is complete against §2/§3. All K-gate consumers have the functions they need. |
+| **S3 — ZAP completeness** | U6 (`ZAP_FLAG_TYPE_LINK`), U7 (`zap_destroy`), U9 (`zap_length`), U11 (`zap_create_claim`), U10 (multi-integer values) | The ZAP API surface is complete against §2/§3. All K-gate consumers have the functions they need. — **Sprint done** (U6/U7/U9/U10/U11 green; §0.2). |
 | **S4 — Upper layers** | R5 (DSL), R6 (`sa`) | The K gates become runnable: feature ZAPs at pool create, name map, props, userref, snapnames. |
 | **S5 — Parity gates** | K2 P01/P02, K4 D01–D03, K5 S01–S03 (run against both backends) | The §6.3 behavioral gate is met. Cross-backend interop is verified. |
 | **S6 — Deferred features** | U1 (NFC normalization), U2 (`zap_value_search`), U3 (`zap_cursor_serialize`), U4 (HASH64), U5 (PRE_HASHED), U8 (prefetch), U12 (rwlock) | K8 parity completeness, K6 send/recv (U3), performance (U8, U12). |

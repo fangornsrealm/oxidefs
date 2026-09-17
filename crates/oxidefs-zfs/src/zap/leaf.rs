@@ -433,7 +433,8 @@ impl Leaf {
         None
     }
 
-    /// The value of a located entry (C `zap_entry_read`, the u64 MVP).
+    /// The value of a located entry as a single `u64` (C `zap_entry_read`,
+    /// the u64-value form) — the entry's value must be exactly 8 bytes.
     ///
     /// Reads the value array chained from the entry's `le_value_chunk`
     /// (the entry chunk itself is a `ZAP_CHUNK_ENTRY`, not an array).
@@ -445,18 +446,58 @@ impl Leaf {
         self.array_read_u64(le.le_value_chunk)
     }
 
-    /// Overwrite the value of a located entry (C `zap_entry_update`; the MVP's
-    /// value is always one u64, so no chunk-count delta).
-    pub fn entry_update(&mut self, loc: &EntryLoc, value: u64) -> OxideResult<()> {
+    /// The stored value of a located entry as its full byte sequence (C
+    /// `zap_entry_read`, the multi-integer form): the entry's
+    /// `value_intlen × value_numints` bytes, in native order.
+    #[must_use]
+    pub fn entry_value_bytes(&self, loc: &EntryLoc) -> Vec<u8> {
+        let le = self.chunks[loc.chunk as usize]
+            .as_entry()
+            .expect("entry chunk not entry");
+        self.array_read(
+            le.le_value_chunk,
+            le.le_value_intlen,
+            le.le_value_numints as u64,
+        )
+    }
+
+    /// Overwrite the value of a located entry (C `zap_entry_update`):
+    /// `value` is stored as `value_numints` integers of `value_intlen` bytes
+    /// (1/2/4/8), so a resize up may consume more array chunks than the old
+    /// value held.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the new value needs more array chunks than
+    ///   the old one and the leaf has no free chunks to spare;
+    /// - [`Error::InvalidArgument`] — the value shape is inconsistent.
+    pub fn entry_update(
+        &mut self,
+        loc: &EntryLoc,
+        value: &[u8],
+        value_intlen: u8,
+        value_numints: u64,
+    ) -> OxideResult<()> {
+        let value_len = value.len() as u64;
+        if value_len != value_intlen as u64 * value_numints
+            || !matches!(value_intlen, 1 | 2 | 4 | 8)
+        {
+            return Err(Error::InvalidArgument);
+        }
         let le = *self.chunks[loc.chunk as usize]
             .as_entry()
             .expect("entry chunk not entry");
+        let old_chunks = leaf_array_nchunks(le.le_value_intlen as u64 * le.le_value_numints as u64);
+        let new_chunks = leaf_array_nchunks(value_len);
+        if new_chunks > old_chunks && (self.header.lh_nfree as u64) < new_chunks - old_chunks {
+            return Err(Error::NoSpaceLeft);
+        }
         self.array_free(le.le_value_chunk);
-        let vc = self.array_create(&value.to_le_bytes(), 8, 1);
+        let vc = self.array_create(value, value_intlen, value_numints);
         let mut new_le = le;
         new_le.le_value_chunk = vc;
-        new_le.le_value_numints = 1;
-        new_le.le_value_intlen = 8;
+        new_le.le_value_numints = value_numints as u16;
+        new_le.le_value_intlen = value_intlen;
         self.chunks[loc.chunk as usize] = Chunk::Entry(new_le);
         Ok(())
     }
@@ -487,7 +528,8 @@ impl Leaf {
     }
 
     /// Create a new entry for hash `h`, name `name` (`name_numints` integers
-    /// of `intlen` bytes) and a u64 `value` (C `zap_entry_create`).
+    /// of `intlen` bytes), and a `value` of `value_numints` integers of
+    /// `value_intlen` bytes (C `zap_entry_create`).
     ///
     /// `cd` is the collision differentiator, or [`ZAP_NEED_CD`] to assign the
     /// lowest unused one.
@@ -496,18 +538,27 @@ impl Leaf {
     ///
     /// - [`Error::NoSpaceLeft`] — the leaf is too small / out of free chunks
     ///   (the C `E2BIG` / `EAGAIN`);
-    /// - [`Error::InvalidArgument`] — the entry is structurally too large.
+    /// - [`Error::InvalidArgument`] — the entry is structurally too large, or
+    ///   the value shape is inconsistent.
     pub fn entry_create(
         &mut self,
         h: u64,
         name: &[u8],
         intlen: u8,
         name_numints: u64,
-        value: u64,
+        value: &[u8],
+        value_intlen: u8,
+        value_numints: u64,
         cd: u32,
     ) -> OxideResult<EntryLoc> {
-        let valuelen: u64 = 8; // the MVP value: one u64
-        let numchunks = 1 + leaf_array_nchunks(name_numints) + leaf_array_nchunks(valuelen);
+        let value_len = value.len() as u64;
+        if value_len != value_intlen as u64 * value_numints
+            || !matches!(value_intlen, 1 | 2 | 4 | 8)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let numchunks =
+            1 + leaf_array_nchunks(intlen as u64 * name_numints) + leaf_array_nchunks(value_len);
         if numchunks > self.num_chunks() as u64 {
             return Err(Error::InvalidArgument);
         }
@@ -524,15 +575,15 @@ impl Leaf {
 
         let chunk = self.chunk_alloc();
         let name_chunk = self.array_create(name, intlen, name_numints);
-        let value_chunk = self.array_create(&value.to_le_bytes(), 8, 1);
+        let value_chunk = self.array_create(value, value_intlen, value_numints);
         let le = ChunkEntry {
             le_type: ZAP_CHUNK_ENTRY,
-            le_value_intlen: 8,
+            le_value_intlen: value_intlen,
             le_next: CHAIN_END,
             le_name_chunk: name_chunk,
             le_name_numints: name_numints as u16,
             le_value_chunk: value_chunk,
-            le_value_numints: 1,
+            le_value_numints: value_numints as u16,
             le_cd: cd,
             le_hash: h,
         };
@@ -560,8 +611,8 @@ impl Leaf {
             bucket,
             prev,
             name_numints,
-            value_intlen: 8,
-            value_numints: 1,
+            value_intlen,
+            value_numints,
         })
     }
 
@@ -738,8 +789,17 @@ mod tests {
             let _ = i;
             let nb = name_bytes(name);
             let h = hash_name(name);
-            l.entry_create(h, &nb, 1, nb.len() as u64, val, ZAP_NEED_CD)
-                .unwrap();
+            l.entry_create(
+                h,
+                &nb,
+                1,
+                nb.len() as u64,
+                &val.to_le_bytes(),
+                8,
+                1,
+                ZAP_NEED_CD,
+            )
+            .unwrap();
             oracle.insert(name.to_string(), val);
         }
         (l, oracle)
@@ -781,7 +841,7 @@ mod tests {
         let (mut l, mut oracle) = populated_leaf();
         let nb = name_bytes("alpha");
         let loc = l.lookup(hash_name("alpha"), &nb, 1).unwrap();
-        l.entry_update(&loc, 999).unwrap();
+        l.entry_update(&loc, &999u64.to_le_bytes(), 8, 1).unwrap();
         assert_eq!(l.entry_value(&loc), 999);
         oracle.insert("alpha".to_string(), 999);
         for (name, val) in &oracle {
@@ -830,7 +890,16 @@ mod tests {
             let nb = with_nul(name);
             let h = crate::zap::hash::zap_hash_str(name, SALT, 0);
             let loc = l
-                .entry_create(h, &nb, 1, nb.len() as u64, value, ZAP_NEED_CD)
+                .entry_create(
+                    h,
+                    &nb,
+                    1,
+                    nb.len() as u64,
+                    &value.to_le_bytes(),
+                    8,
+                    1,
+                    ZAP_NEED_CD,
+                )
                 .unwrap();
             assert!(loc.cd < ZAP_NEED_CD);
         }
@@ -855,7 +924,16 @@ mod tests {
             let name = format!("k{i}");
             let nb = name_bytes(&name);
             let h = hash_name(&name);
-            match l.entry_create(h, &nb, 1, nb.len() as u64, i, ZAP_NEED_CD) {
+            match l.entry_create(
+                h,
+                &nb,
+                1,
+                nb.len() as u64,
+                &i.to_le_bytes(),
+                8,
+                1,
+                ZAP_NEED_CD,
+            ) {
                 Ok(_) => {
                     oracle.insert(name, i);
                     added += 1;
@@ -891,7 +969,16 @@ mod tests {
         let nb = name_bytes(&name);
         let h = hash_name(&name);
         let loc = l
-            .entry_create(h, &nb, 1, nb.len() as u64, 7, ZAP_NEED_CD)
+            .entry_create(
+                h,
+                &nb,
+                1,
+                nb.len() as u64,
+                &7u64.to_le_bytes(),
+                8,
+                1,
+                ZAP_NEED_CD,
+            )
             .expect("53-byte name must fit a 512-byte leaf");
         assert_eq!(l.entry_value(&loc), 7);
         // Round-trip preserves the long name.
@@ -899,6 +986,44 @@ mod tests {
         let l2 = Leaf::from_block(&block, BS);
         let loc2 = l2.lookup(h, &nb, 1).expect("long name survives round-trip");
         assert_eq!(l2.entry_value(&loc2), 7);
+    }
+
+    #[test]
+    fn entry_with_multinteger_value_roundtrips() {
+        // A 12-byte value is stored as three 4-byte integers on disk (the
+        // golden U10 shape), and an update may resize it back to one u64.
+        let mut l = Leaf::new(BS, false);
+        let nb = name_bytes("prop");
+        let h = hash_name("prop");
+        let value: Vec<u8> = (0..12u8).collect();
+        let loc = l
+            .entry_create(h, &nb, 1, nb.len() as u64, &value, 4, 3, ZAP_NEED_CD)
+            .unwrap();
+        assert_eq!(loc.value_intlen, 4);
+        assert_eq!(loc.value_numints, 3);
+        assert_eq!(l.entry_value_bytes(&loc), value);
+        // The on-disk shape survives a block round-trip.
+        let block = l.to_block();
+        let mut l2 = Leaf::from_block(&block, BS);
+        let loc2 = l2.lookup(h, &nb, 1).expect("entry survives round-trip");
+        assert_eq!(loc2.value_intlen, 4, "le_value_intlen on disk");
+        assert_eq!(loc2.value_numints, 3, "le_value_numints on disk");
+        assert_eq!(l2.entry_value_bytes(&loc2), value);
+        // A resize down to a single u64 (intlen 8) also round-trips.
+        let v8 = 0x1122_3344_5566_7788u64.to_le_bytes();
+        l2.entry_update(&loc2, &v8, 8, 1).unwrap();
+        let loc3 = l2.lookup(h, &nb, 1).unwrap();
+        assert_eq!(loc3.value_intlen, 8);
+        assert_eq!(loc3.value_numints, 1);
+        assert_eq!(l2.entry_value_bytes(&loc3), v8);
+        assert_eq!(l2.entry_value(&loc3), 0x1122_3344_5566_7788);
+        // A bad value shape is rejected.
+        let mut l3 = Leaf::new(BS, false);
+        assert_eq!(
+            l3.entry_create(h, &nb, 1, nb.len() as u64, &[0u8; 3], 4, 1, ZAP_NEED_CD),
+            Err(Error::InvalidArgument),
+            "3 bytes is not a multiple of its intlen"
+        );
     }
 
     #[test]

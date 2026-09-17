@@ -34,10 +34,12 @@ pub const ZBT_MICRO: u64 = (1u64 << 63) + 3;
 /// `ZAP_NEED_CD` — the "assign a fresh collision differentiator" sentinel.
 pub const ZAP_NEED_CD: u32 = !0;
 
-/// `ZAP_FLAG_HASH64` / `ZAP_FLAG_UINT64_KEY` / `ZAP_FLAG_PRE_HASHED_KEY`.
+/// `ZAP_FLAG_HASH64` / `ZAP_FLAG_UINT64_KEY` / `ZAP_FLAG_PRE_HASHED_KEY` /
+/// `ZAP_FLAG_TYPE_LINK` (C `include/sys/zap.h`).
 pub const ZAP_FLAG_HASH64: u64 = 1 << 0;
 pub const ZAP_FLAG_UINT64_KEY: u64 = 1 << 1;
 pub const ZAP_FLAG_PRE_HASHED_KEY: u64 = 1 << 2;
+pub const ZAP_FLAG_TYPE_LINK: u64 = 1 << 3;
 
 /// `ZLF_ENTRIES_CDSORTED` — leaf flag: entry chains sorted by cd.
 pub const ZLF_ENTRIES_CDSORTED: u8 = 1 << 0;

@@ -394,6 +394,14 @@ impl Objset {
         self.dnodes.keys().max().map_or(DMU_FIRST_OBJECT, |m| m + 1)
     }
 
+    /// Whether object `objid` exists in this objset — held in memory or
+    /// registered in the durable record (the existence half of C
+    /// `dmu_objset_next_object` bookkeeping; used by `zap_create_claim`).
+    #[must_use]
+    pub fn contains_object(&self, objid: u64) -> bool {
+        self.dnodes.contains_key(&objid) || self.record().objects.contains_key(&objid)
+    }
+
     // -- statistics (C `dmu_objset_stats`) -------------------------------
 
     /// The objset's statistics (C `dmu_objset_stats`), mostly defaults for the
