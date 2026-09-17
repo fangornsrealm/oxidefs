@@ -687,6 +687,24 @@ pub struct LrAclCreate {
 impl LrAclCreate {
     /// `sizeof(lr_acl_create_t)` fixed prefix, in bytes.
     pub const SIZE: usize = 144;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.lr_create.byteswap();
+        self.lr_aclcnt = self.lr_aclcnt.swap_bytes();
+        self.lr_domcnt = self.lr_domcnt.swap_bytes();
+        self.lr_fuidcnt = self.lr_fuidcnt.swap_bytes();
+        self.lr_acl_bytes = self.lr_acl_bytes.swap_bytes();
+        self.lr_acl_flags = self.lr_acl_flags.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -825,6 +843,28 @@ pub struct LrRenameWhiteout {
 impl LrRenameWhiteout {
     /// `sizeof(lr_rename_whiteout_t)` fixed prefix, in bytes.
     pub const SIZE: usize = 112;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.lr_rename.byteswap();
+        self.lr_wfoid = self.lr_wfoid.swap_bytes();
+        self.lr_wmode = self.lr_wmode.swap_bytes();
+        self.lr_wuid = self.lr_wuid.swap_bytes();
+        self.lr_wgid = self.lr_wgid.swap_bytes();
+        self.lr_wgen = self.lr_wgen.swap_bytes();
+        for w in self.lr_wcrtime.iter_mut() {
+            *w = w.swap_bytes();
+        }
+        self.lr_wrdev = self.lr_wrdev.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -847,13 +887,28 @@ pub struct LrSetsaxattr {
 impl LrSetsaxattr {
     /// `sizeof(lr_setsaxattr_t)` fixed prefix, in bytes.
     pub const SIZE: usize = 48;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.common.byteswap();
+        self.lr_foid = self.lr_foid.swap_bytes();
+        self.lr_size = self.lr_size.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// LrAclV0 — the C `lr_acl_v0_t` fixed prefix (40 bytes)
+// LrAclV0 — the C `lr_acl_v0_t` fixed prefix (48 bytes)
 // ─────────────────────────────────────────────────────────────────────
 
-/// The C `lr_acl_v0_t` fixed prefix (40 bytes). The ACEs follow on disk.
+/// The C `lr_acl_v0_t` fixed prefix (48 bytes). The ACEs follow on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct LrAclV0 {
@@ -866,8 +921,23 @@ pub struct LrAclV0 {
 }
 
 impl LrAclV0 {
-    /// `sizeof(lr_acl_v0_t)` fixed prefix, in bytes.
-    pub const SIZE: usize = 40;
+    /// `sizeof(lr_acl_v0_t)` fixed prefix, in bytes (32 + 8 + 8).
+    pub const SIZE: usize = 48;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.common.byteswap();
+        self.lr_foid = self.lr_foid.swap_bytes();
+        self.lr_aclcnt = self.lr_aclcnt.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -897,13 +967,32 @@ pub struct LrAcl {
 impl LrAcl {
     /// `sizeof(lr_acl_t)` fixed prefix, in bytes.
     pub const SIZE: usize = 80;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.common.byteswap();
+        self.lr_foid = self.lr_foid.swap_bytes();
+        self.lr_aclcnt = self.lr_aclcnt.swap_bytes();
+        self.lr_domcnt = self.lr_domcnt.swap_bytes();
+        self.lr_fuidcnt = self.lr_fuidcnt.swap_bytes();
+        self.lr_acl_bytes = self.lr_acl_bytes.swap_bytes();
+        self.lr_acl_flags = self.lr_acl_flags.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
 // LrCloneRange — the C `lr_clone_range_t` fixed prefix (80 bytes)
 // ─────────────────────────────────────────────────────────────────────
 
-/// The C `lr_clone_range_t` fixed prefix (80 bytes). The `lr_nbps` block
+/// The C `lr_clone_range_t` fixed prefix (72 bytes). The `lr_nbps` block
 /// pointers follow on disk and are carried separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -923,8 +1012,8 @@ pub struct LrCloneRange {
 }
 
 impl LrCloneRange {
-    /// `sizeof(lr_clone_range_t)` fixed prefix, in bytes.
-    pub const SIZE: usize = 80;
+    /// `sizeof(lr_clone_range_t)` fixed prefix, in bytes (32 + 5·8).
+    pub const SIZE: usize = 72;
 
     /// Serialize the fixed prefix to its exact on-disk bytes.
     #[must_use]
@@ -932,9 +1021,19 @@ impl LrCloneRange {
         pod_to_bytes(self)
     }
 
-    /// Reconstruct the fixed prefix from ≥ 80 on-disk bytes.
+    /// Reconstruct the fixed prefix from ≥ 72 on-disk bytes.
     pub fn from_bytes(bytes: &[u8]) -> Self {
         pod_from_bytes::<Self>(bytes)
+    }
+
+    /// Byte-swap the multi-byte fields (C `byteswap_uint64_array`).
+    pub fn byteswap(&mut self) {
+        self.common.byteswap();
+        self.lr_foid = self.lr_foid.swap_bytes();
+        self.lr_offset = self.lr_offset.swap_bytes();
+        self.lr_length = self.lr_length.swap_bytes();
+        self.lr_blksz = self.lr_blksz.swap_bytes();
+        self.lr_nbps = self.lr_nbps.swap_bytes();
     }
 }
 
@@ -1071,5 +1170,404 @@ mod tests {
         let bytes = c.to_bytes();
         let back = ZilChain::from_bytes(&bytes);
         assert_eq!(back, c);
+    }
+
+    // ── P0.1 golden offsets: the 9 records previously without goldens ──
+
+    #[test]
+    fn lr_remove_golden() {
+        assert_eq!(core::mem::size_of::<LrRemove>(), 40);
+        assert_eq!(LrRemove::SIZE, 40);
+        assert_eq!(core::mem::offset_of!(LrRemove, common), 0);
+        assert_eq!(core::mem::offset_of!(LrRemove, lr_doid), 32);
+    }
+
+    #[test]
+    fn lr_link_golden() {
+        assert_eq!(core::mem::size_of::<LrLink>(), 48);
+        assert_eq!(LrLink::SIZE, 48);
+        assert_eq!(core::mem::offset_of!(LrLink, common), 0);
+        assert_eq!(core::mem::offset_of!(LrLink, lr_doid), 32);
+        assert_eq!(core::mem::offset_of!(LrLink, lr_link_obj), 40);
+    }
+
+    #[test]
+    fn lr_rename_golden() {
+        assert_eq!(core::mem::size_of::<LrRename>(), 48);
+        assert_eq!(LrRename::SIZE, 48);
+        assert_eq!(core::mem::offset_of!(LrRename, common), 0);
+        assert_eq!(core::mem::offset_of!(LrRename, lr_sdoid), 32);
+        assert_eq!(core::mem::offset_of!(LrRename, lr_tdoid), 40);
+    }
+
+    #[test]
+    fn lr_rename_whiteout_golden() {
+        assert_eq!(core::mem::size_of::<LrRenameWhiteout>(), 112);
+        assert_eq!(LrRenameWhiteout::SIZE, 112);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_rename), 0);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_wfoid), 48);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_wmode), 56);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_wuid), 64);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_wgid), 72);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_wgen), 80);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_wcrtime), 88);
+        assert_eq!(core::mem::offset_of!(LrRenameWhiteout, lr_wrdev), 104);
+    }
+
+    #[test]
+    fn lr_setsaxattr_golden() {
+        assert_eq!(core::mem::size_of::<LrSetsaxattr>(), 48);
+        assert_eq!(LrSetsaxattr::SIZE, 48);
+        assert_eq!(core::mem::offset_of!(LrSetsaxattr, common), 0);
+        assert_eq!(core::mem::offset_of!(LrSetsaxattr, lr_foid), 32);
+        assert_eq!(core::mem::offset_of!(LrSetsaxattr, lr_size), 40);
+    }
+
+    #[test]
+    fn lr_acl_v0_golden() {
+        assert_eq!(core::mem::size_of::<LrAclV0>(), 48);
+        assert_eq!(LrAclV0::SIZE, 48);
+        assert_eq!(core::mem::offset_of!(LrAclV0, common), 0);
+        assert_eq!(core::mem::offset_of!(LrAclV0, lr_foid), 32);
+        assert_eq!(core::mem::offset_of!(LrAclV0, lr_aclcnt), 40);
+    }
+
+    #[test]
+    fn lr_acl_golden() {
+        assert_eq!(core::mem::size_of::<LrAcl>(), 80);
+        assert_eq!(LrAcl::SIZE, 80);
+        assert_eq!(core::mem::offset_of!(LrAcl, common), 0);
+        assert_eq!(core::mem::offset_of!(LrAcl, lr_foid), 32);
+        assert_eq!(core::mem::offset_of!(LrAcl, lr_aclcnt), 40);
+        assert_eq!(core::mem::offset_of!(LrAcl, lr_domcnt), 48);
+        assert_eq!(core::mem::offset_of!(LrAcl, lr_fuidcnt), 56);
+        assert_eq!(core::mem::offset_of!(LrAcl, lr_acl_bytes), 64);
+        assert_eq!(core::mem::offset_of!(LrAcl, lr_acl_flags), 72);
+    }
+
+    #[test]
+    fn lr_acl_create_golden() {
+        assert_eq!(core::mem::size_of::<LrAclCreate>(), 144);
+        assert_eq!(LrAclCreate::SIZE, 144);
+        assert_eq!(core::mem::offset_of!(LrAclCreate, lr_create), 0);
+        assert_eq!(core::mem::offset_of!(LrAclCreate, lr_aclcnt), 104);
+        assert_eq!(core::mem::offset_of!(LrAclCreate, lr_domcnt), 112);
+        assert_eq!(core::mem::offset_of!(LrAclCreate, lr_fuidcnt), 120);
+        assert_eq!(core::mem::offset_of!(LrAclCreate, lr_acl_bytes), 128);
+        assert_eq!(core::mem::offset_of!(LrAclCreate, lr_acl_flags), 136);
+    }
+
+    #[test]
+    fn lr_clone_range_golden() {
+        assert_eq!(core::mem::size_of::<LrCloneRange>(), 72);
+        assert_eq!(LrCloneRange::SIZE, 72);
+        assert_eq!(core::mem::offset_of!(LrCloneRange, common), 0);
+        assert_eq!(core::mem::offset_of!(LrCloneRange, lr_foid), 32);
+        assert_eq!(core::mem::offset_of!(LrCloneRange, lr_offset), 40);
+        assert_eq!(core::mem::offset_of!(LrCloneRange, lr_length), 48);
+        assert_eq!(core::mem::offset_of!(LrCloneRange, lr_blksz), 56);
+        assert_eq!(core::mem::offset_of!(LrCloneRange, lr_nbps), 64);
+    }
+
+    // ── Round-trip (to_bytes / from_bytes) + byteswap involution ──
+
+    /// A non-palindromic common header so byteswap is observable on it too.
+    fn lr_common(txtype: u64, reclen: u64) -> Lr {
+        Lr {
+            lrc_txtype: txtype,
+            lrc_reclen: reclen,
+            lrc_txg: 0x0102030405060708,
+            lrc_seq: 0x090A0B0C0D0E0F10,
+        }
+    }
+
+    #[test]
+    fn lr_remove_roundtrip() {
+        let rec = LrRemove {
+            common: lr_common(TX_REMOVE, 40),
+            lr_doid: 0xAABBCCDDEEFF0011,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrRemove::SIZE);
+        assert_eq!(LrRemove::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_remove_byteswap() {
+        let rec = LrRemove {
+            common: lr_common(TX_REMOVE, 40),
+            lr_doid: 0xAABBCCDDEEFF0011,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_link_roundtrip() {
+        let rec = LrLink {
+            common: lr_common(TX_LINK, 48),
+            lr_doid: 0x1111111122222222,
+            lr_link_obj: 0x3333333344444444,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrLink::SIZE);
+        assert_eq!(LrLink::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_link_byteswap() {
+        let rec = LrLink {
+            common: lr_common(TX_LINK, 48),
+            lr_doid: 0x1111111122222222,
+            lr_link_obj: 0x3333333344444444,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_rename_roundtrip() {
+        let rec = LrRename {
+            common: lr_common(TX_RENAME, 48),
+            lr_sdoid: 0x5555555566666666,
+            lr_tdoid: 0x7777777788888888,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrRename::SIZE);
+        assert_eq!(LrRename::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_rename_byteswap() {
+        let rec = LrRename {
+            common: lr_common(TX_RENAME, 48),
+            lr_sdoid: 0x5555555566666666,
+            lr_tdoid: 0x7777777788888888,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_rename_whiteout_roundtrip() {
+        let rec = LrRenameWhiteout {
+            lr_rename: LrRename {
+                common: lr_common(TX_RENAME_WHITEOUT, 112),
+                lr_sdoid: 0x1122334455667788,
+                lr_tdoid: 0x99AABBCCDDEEFF00,
+            },
+            lr_wfoid: 0x0F0E0D0C0B0A0908,
+            lr_wmode: 0o100644,
+            lr_wuid: 0x1212121212121212,
+            lr_wgid: 0x3434343434343434,
+            lr_wgen: 0x5656565656565656,
+            lr_wcrtime: [0x7878787878787878, 0x9A9A9A9A9A9A9A9A],
+            lr_wrdev: 0,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrRenameWhiteout::SIZE);
+        assert_eq!(LrRenameWhiteout::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_rename_whiteout_byteswap() {
+        let rec = LrRenameWhiteout {
+            lr_rename: LrRename {
+                common: lr_common(TX_RENAME_WHITEOUT, 112),
+                lr_sdoid: 0x1122334455667788,
+                lr_tdoid: 0x99AABBCCDDEEFF00,
+            },
+            lr_wfoid: 0x0F0E0D0C0B0A0908,
+            lr_wmode: 0o100644,
+            lr_wuid: 0x1212121212121212,
+            lr_wgid: 0x3434343434343434,
+            lr_wgen: 0x5656565656565656,
+            lr_wcrtime: [0x7878787878787878, 0x9A9A9A9A9A9A9A9A],
+            lr_wrdev: 0,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_setsaxattr_roundtrip() {
+        let rec = LrSetsaxattr {
+            common: lr_common(TX_SETSAXATTR, 48),
+            lr_foid: 0xA1A2A3A4A5A6A7A8,
+            lr_size: 0xB1B2B3B4B5B6B7B8,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrSetsaxattr::SIZE);
+        assert_eq!(LrSetsaxattr::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_setsaxattr_byteswap() {
+        let rec = LrSetsaxattr {
+            common: lr_common(TX_SETSAXATTR, 48),
+            lr_foid: 0xA1A2A3A4A5A6A7A8,
+            lr_size: 0xB1B2B3B4B5B6B7B8,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_acl_v0_roundtrip() {
+        let rec = LrAclV0 {
+            common: lr_common(TX_ACL_V0, 48),
+            lr_foid: 0xC1C2C3C4C5C6C7C8,
+            lr_aclcnt: 0xD1D2D3D4D5D6D7D8,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrAclV0::SIZE);
+        assert_eq!(LrAclV0::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_acl_v0_byteswap() {
+        let rec = LrAclV0 {
+            common: lr_common(TX_ACL_V0, 48),
+            lr_foid: 0xC1C2C3C4C5C6C7C8,
+            lr_aclcnt: 0xD1D2D3D4D5D6D7D8,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_acl_roundtrip() {
+        let rec = LrAcl {
+            common: lr_common(TX_ACL, 80),
+            lr_foid: 0xE1E2E3E4E5E6E7E8,
+            lr_aclcnt: 4,
+            lr_domcnt: 2,
+            lr_fuidcnt: 3,
+            lr_acl_bytes: 96,
+            lr_acl_flags: 0xF1F2F3F4F5F6F7F8,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrAcl::SIZE);
+        assert_eq!(LrAcl::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_acl_byteswap() {
+        let rec = LrAcl {
+            common: lr_common(TX_ACL, 80),
+            lr_foid: 0xE1E2E3E4E5E6E7E8,
+            lr_aclcnt: 4,
+            lr_domcnt: 2,
+            lr_fuidcnt: 3,
+            lr_acl_bytes: 96,
+            lr_acl_flags: 0xF1F2F3F4F5F6F7F8,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_acl_create_roundtrip() {
+        let rec = LrAclCreate {
+            lr_create: LrCreate {
+                common: lr_common(TX_CREATE_ACL, 144),
+                lr_doid: 0x1111111122222222,
+                lr_foid: 0x3333333344444444,
+                lr_mode: 0o100644,
+                lr_uid: 0x5555555566666666,
+                lr_gid: 0x7777777788888888,
+                lr_gen: 0x99999999AAAABBBB,
+                lr_crtime: [0xCCCCCCCDDDDDEEEE, 0xFFFFFFFF00000000],
+                lr_rdev: 0x1122334455667788,
+            },
+            lr_aclcnt: 4,
+            lr_domcnt: 2,
+            lr_fuidcnt: 3,
+            lr_acl_bytes: 96,
+            lr_acl_flags: 0x123456789ABCDEF0,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrAclCreate::SIZE);
+        assert_eq!(LrAclCreate::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_acl_create_byteswap() {
+        let rec = LrAclCreate {
+            lr_create: LrCreate {
+                common: lr_common(TX_CREATE_ACL, 144),
+                lr_doid: 0x1111111122222222,
+                lr_foid: 0x3333333344444444,
+                lr_mode: 0o100644,
+                lr_uid: 0x5555555566666666,
+                lr_gid: 0x7777777788888888,
+                lr_gen: 0x99999999AAAABBBB,
+                lr_crtime: [0xCCCCCCCDDDDDEEEE, 0xFFFFFFFF00000000],
+                lr_rdev: 0x1122334455667788,
+            },
+            lr_aclcnt: 4,
+            lr_domcnt: 2,
+            lr_fuidcnt: 3,
+            lr_acl_bytes: 96,
+            lr_acl_flags: 0x123456789ABCDEF0,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
+    }
+
+    #[test]
+    fn lr_clone_range_roundtrip() {
+        let rec = LrCloneRange {
+            common: lr_common(TX_CLONE_RANGE, 72),
+            lr_foid: 0x0102030405060708,
+            lr_offset: 0x1000,
+            lr_length: 0x20000,
+            lr_blksz: 0x8000,
+            lr_nbps: 3,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes.len(), LrCloneRange::SIZE);
+        assert_eq!(LrCloneRange::from_bytes(&bytes), rec);
+    }
+
+    #[test]
+    fn lr_clone_range_byteswap() {
+        let rec = LrCloneRange {
+            common: lr_common(TX_CLONE_RANGE, 72),
+            lr_foid: 0x0102030405060708,
+            lr_offset: 0x1000,
+            lr_length: 0x20000,
+            lr_blksz: 0x8000,
+            lr_nbps: 3,
+        };
+        let mut sw = rec;
+        sw.byteswap();
+        assert_ne!(sw, rec);
+        sw.byteswap();
+        assert_eq!(sw, rec);
     }
 }

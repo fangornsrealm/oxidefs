@@ -121,24 +121,28 @@ I/O-taking methods rather than owned.
 
 **On-disk ABI (`abi.rs`) — the concrete gap set:**
 - ✓ Golden-offset tested: `ZilChain`, `Lr`, `LrOoo`, `LrWrite`, `LrTruncate`,
-  `LrSetattr`, `LrAttr` + `LrAttrEnd`, `LrCreate`.
-- ✗ **No golden-offset test** and **no `to_bytes`/`from_bytes`/`byteswap`**
-  (only a `SIZE` const): `LrAclCreate`, `LrRemove`, `LrLink`, `LrRename`,
-  `LrRenameWhiteout`, `LrSetsaxattr`, `LrAclV0`, `LrAcl`.
-- ~ `LrCloneRange` has `to_bytes`/`from_bytes` but **no `byteswap`** and no
-  golden test.
+  `LrSetattr`, `LrAttr` + `LrAttrEnd`, `LrCreate`, and — as of P0.1 — all
+  nine records that previously had no goldens: `LrAclCreate`, `LrRemove`,
+  `LrLink`, `LrRename`, `LrRenameWhiteout`, `LrSetsaxattr`, `LrAclV0`,
+  `LrAcl`, `LrCloneRange` (values verified against the OpenZFS C probe).
+- ✓ `to_bytes`/`from_bytes`/`byteswap` implemented and round-trip +
+  byteswap-involution tested for every one of the above. Closing the gap
+  also fixed two wrong `SIZE` constants (struct field layouts already matched
+  C): `LrAclV0::SIZE` 40 → **48** and `LrCloneRange::SIZE` 80 → **72**.
 - `ZilHeader` (`zil_header_t`, 192 B) is golden-tested in `src/dmu/phys.rs`
   (not redefined here).
 
 ### 0.3 Plan to implement the missing features
 
 **P0 — green-gate blockers (before K4/K5/K8):**
-1. **Close the ABI gap:** add golden-offset tests (size + `offset_of!` against
-   the C probe) for `LrAclCreate`, `LrRemove`, `LrLink`, `LrRename`,
-   `LrRenameWhiteout`, `LrSetsaxattr`, `LrAclV0`, `LrAcl`, `LrCloneRange`; add
-   the missing `to_bytes`/`from_bytes`/`byteswap` for the nine prefix-only
-   records (at minimum `to_bytes`/`from_bytes` for `LrAclCreate`). Cheap, and
-   it completes the §5/§6 ABI obligation for the replay surface.
+1. **Close the ABI gap** — **Done (P0.1).** Golden-offset tests (size +
+   `offset_of!` against the C probe) added for `LrAclCreate`, `LrRemove`,
+   `LrLink`, `LrRename`, `LrRenameWhiteout`, `LrSetsaxattr`, `LrAclV0`,
+   `LrAcl`, `LrCloneRange`, plus `to_bytes`/`from_bytes`/`byteswap` and
+   round-trip + byteswap-involution tests for each of the nine records.
+   Fixed two wrong `SIZE` constants along the way (`LrAclV0` 40 → 48,
+   `LrCloneRange` 80 → 72). Gate `cargo test -p oxidefs-zfs zil::abi` green
+   (38 passed); full lib suite green (621 passed); `no_std` check clean.
 2. **Wire `Zilog` into the DMU/txg + open path:** drive `Zilog::sync`/`clean`
    from the pool txg-sync hook, `Zilog::reset` from the open path, and
    `itx_assign` from `Tx` commit for sync-required data. Today `Zilog` is only
@@ -206,8 +210,8 @@ I/O-taking methods rather than owned.
 
 1. `cargo test -p oxidefs-zfs` — the §6 unit + ABI gates. **Currently green**
    (verified: 443 passed, 0 failed). Keep this as the baseline.
-2. Land 0.3 **P0.1** (golden tests). Gate: `cargo test -p oxidefs-zfs
-   zil::abi` green.
+2. Land 0.3 **P0.1** (golden tests). **Done** — gate `cargo test -p oxidefs-zfs
+   zil::abi` green (38 passed).
 3. Land 0.3 **P0.2** (DMU/txg + open-path integration). Gate: a `zil`
    integration test that `itx_assign` → `commit` → (crash) → `reset` replays,
    driven through `Tx`/`Objset` rather than test fakes.
