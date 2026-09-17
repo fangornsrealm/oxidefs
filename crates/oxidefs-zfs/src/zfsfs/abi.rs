@@ -20,6 +20,7 @@
 //! Zoids are object ids (C `zfs_object_t`), handed out by a persistent
 //! `next_zoid` counter in the [`ZfsHeader`] (not `dmu_objset_next_object`).
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::dmu::phys::ZilHeader;

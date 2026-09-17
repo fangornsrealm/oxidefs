@@ -248,11 +248,12 @@ impl Objset {
         dn.sync_block(0, blkid, &data, &mut self.sb, arc, txg, executor)?;
 
         // The dirty set (the C `dn_dirty_records`): the data block, and its
-        // interior block for a two-level tree (a one-level tree has none).
+        // full ancestor chain (the interior blocks a two-level tree has, and
+        // the deeper chain once the tree promotes past two levels).
         let mut dirty = BTreeSet::new();
         dirty.insert((0, blkid));
-        if dn.top_level() >= 1 {
-            dirty.insert((1, Dnode::top_of(blkid)));
+        for anc in dn.ancestor_chain(0, blkid) {
+            dirty.insert(anc);
         }
         dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)?;
 
@@ -656,6 +657,32 @@ mod tests {
         let mut os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
         let back = os2.read(101, 0, TXG, &a2, &dev).expect("read");
         assert_eq!(back, data);
+    }
+
+    #[test]
+    fn three_level_object_roundtrips_through_close_open() {
+        // A 100-block object exceeds the two-level extent (96 blocks), so it
+        // is a three-level B-tree (C1 — the N-level generalization; C5 — the
+        // parent-link/commit ordering at 3 levels). Each block carries its
+        // own byte; the data must survive close → open (fresh ARC: reads come
+        // from the device, through the reloaded interior blocks).
+        let a1 = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let id = os.id();
+        for blk in 0..100u64 {
+            let data = vec![blk as u8 ^ 0x80; DBLKSZ as usize];
+            os.write(101, blk, data, TXG, &a1, &dev).expect("write");
+        }
+        let sb = os.close();
+
+        let a2 = arc();
+        let mut os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        for blk in 0..100u64 {
+            let want = vec![blk as u8 ^ 0x80; DBLKSZ as usize];
+            let back = os2.read(101, blk, TXG, &a2, &dev).expect("read");
+            assert_eq!(back, want, "block {blk}");
+        }
     }
 
     #[test]

@@ -8,20 +8,22 @@
 //! `dn_tx_holds` refcounts, and the `dn_allocated_txg` / `dn_free_txg` /
 //! dirty state that drives `dmu_tx` commit.
 //!
-//! ## The block model (MVP, PLAN §4.4)
+//! ## The block model (PLAN §4.4)
 //!
-//! A full B-tree, capped at two levels:
+//! A full B-tree, up to [`MAX_NLEVELS`] (10) levels:
 //!
-//! - **level 0** — data blocks (the object's `dblksz`), at most
-//!   [`MAX_DATA_BLOCKS`] (96);
-//! - **level 1** — interior blocks (`IND_BLOCKSIZE` = 4096 B = 32 blkptrs
-//!   each), at most [`DN_MAX_NBLKPTR`] (3); the dnode tail holds the
-//!   top-level blkptrs (`dn_blkptr[0..nblkptr]`).
+//! - **level 0** — data blocks (the object's `dblksz`);
+//! - **levels 1…top** — interior blocks (`IND_BLOCKSIZE` = 4096 B = 32
+//!   blkptrs each). The dnode tail holds the **top** level's blkptrs
+//!   (`dn_blkptr[0..nblkptr]`); a bonus-holding dnode exposes only
+//!   `blkptr[0]` there (see [`Dnode::tail_nblkptr`]).
 //!
-//! Level-0 blkids are *global*: the block under top-level slot `i`, child
-//! slot `j` is blkid `i × 32 + j` (the C `dnode_next_offset_level`
-//! `(blkid << epbs) + index` mapping, `epbs = 5`). Levels above 1 are
-//! [`Error::NotSupported`].
+//! Level-0 blkids are *global*: the block under a level-1 slot `i`, child
+//! slot `j` is blkid `i × 32 + j`, and in general a level-`L` block `i` owns
+//! children `i × 32 + j` at level `L−1` (the C `dnode_next_offset_level`
+//! `(blkid << epbs) + index` mapping, `epbs = 5`). A level-0 block's parent
+//! slot is `blkid / 32` one level up (`Dnode::top_of`). Levels above
+//! [`MAX_NLEVELS` − 1] are [`Error::NotSupported`].
 //!
 //! ## Commit (`dnode_sync`)
 //!
@@ -77,9 +79,7 @@ use crate::compress::ZioCompress;
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
-use crate::dmu::space::{
-    DmuSuperblock, IND_BLOCKPTRS, IND_BLOCKSIZE, MAX_DATA_BLOCKS, MAX_NLEVELS, MIN_BLKSIZE,
-};
+use crate::dmu::space::{DmuSuperblock, IND_BLOCKPTRS, IND_BLOCKSIZE, MAX_NLEVELS, MIN_BLKSIZE};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
 use crate::io::error::ZioError;
 use crate::io::zio::ZioExecutor;
@@ -608,21 +608,21 @@ impl Dnode {
     // -- block map (C `dnode_alloc_block` / `dnode_free`) ---------------
 
     /// Reserve a block slot at `(level, blkid)` (C `dnode_alloc_block`),
-    /// promoting the tree to two levels when needed (the C
-    /// `dnode_increase_indirection`):
+    /// promoting the tree as needed (the C `dnode_increase_indirection`):
     ///
-    /// - while the tree is one level, blkids `0..DN_MAX_NBLKPTR` are held
-    ///   **directly** in the dnode tail (level-0 slots only);
-    /// - blkid `≥ DN_MAX_NBLKPTR` promotes the tree: its top-level ancestor
-    ///   slot (`blkid / 32`) is added and the existing data blocks become
-    ///   its children (the coordinates are unchanged — the interior block
-    ///   simply re-serializes them).
+    /// - while the tree is one level (no interior), blkids `0..nblkptr` are
+    ///   held **directly** in the dnode tail (level-0 slots only); a
+    ///   bonus-holding dnode has `nblkptr = 1`, so it always promotes;
+    /// - a level-0 blkid whose extent the current top can't hold promotes
+    ///   the tree to the smallest height that does, inserting every ancestor
+    ///   slot on the way (the coordinates are unchanged — the interior
+    ///   blocks simply (re)serialize them).
     ///
     /// # Errors
     ///
-    /// - [`Error::NotSupported`] — above level 1;
-    /// - [`Error::InvalidArgument`] — the blkid is out of range;
-    /// - [`Error::NoSpaceLeft`] — the two-level extent is full (96 blocks).
+    /// - [`Error::NotSupported`] — a level above the tree's top, or a level
+    ///   above [`MAX_NLEVELS`];
+    /// - [`Error::InvalidArgument`] — an interior blkid out of range.
     pub fn alloc_block(&self, level: u64, blkid: u64) -> OxideResult<()> {
         if level + 1 > MAX_NLEVELS as u64 {
             return Err(Error::NotSupported);
@@ -634,76 +634,136 @@ impl Dnode {
     /// The [`Self::alloc_block`] body on a locked state (unlocked helper —
     /// no re-entrancy).
     fn alloc_block_locked(inner: &mut Inner, level: u64, blkid: u64) -> OxideResult<()> {
+        let top = inner.bptree.top_level();
+        let ntop = Self::tail_nblkptr(inner.phys.dn_bonuslen);
+        if level > top {
+            // A block above the tree's current top has nowhere to hang off
+            // yet — a level-0 write below promotes first (the caller passes
+            // `level <= top` for an explicit interior slot).
+            return Err(Error::NotSupported);
+        }
         match level {
             0 => {
-                if blkid >= MAX_DATA_BLOCKS {
-                    return Err(Error::InvalidArgument);
-                }
-                let promoted = inner.bptree.top_level() >= 1;
-                // A bonus-holding dnode's tail is shared with the bonus, so
-                // it can never use the one-level (direct) layout — every
-                // data block lives in an interior block ([`Self::tail_nblkptr`]).
-                let one_level =
-                    !promoted && inner.phys.dn_bonuslen == 0 && blkid < DN_MAX_NBLKPTR as u64;
-                if one_level {
-                    // One-level tree: the dnode tail holds this blkptr
-                    // directly (no interior block).
+                // One-level (direct) layout: valid only while there is no
+                // interior level, no bonus, and the block fits a tail slot.
+                if top == 0 && inner.phys.dn_bonuslen == 0 && blkid < ntop {
                     if !inner.bptree.contains(0, blkid) {
                         inner.bptree.insert(0, blkid, BlkPtr::ZERO);
                     }
-                } else {
-                    // Two-level tree (or the promotion just now): the top
-                    // slot + the child.
-                    let top = blkid / IND_BLOCKPTRS;
-                    if top >= Self::tail_nblkptr(inner.phys.dn_bonuslen) {
-                        return Err(Error::NoSpaceLeft);
-                    }
-                    if !inner.bptree.contains(1, top) {
-                        inner.bptree.insert(1, top, BlkPtr::ZERO);
-                    }
-                    if !inner.bptree.contains(0, blkid) {
-                        if inner.bptree.level_maxblkid(0) + 1 >= MAX_DATA_BLOCKS {
-                            return Err(Error::NoSpaceLeft);
-                        }
-                        inner.bptree.insert(0, blkid, BlkPtr::ZERO);
+                    return Ok(());
+                }
+                // Interior-block layout: promote to the smallest height that
+                // holds this blkid, inserting every ancestor slot (C
+                // `dnode_increase_indirection`).
+                let t = Self::required_top(blkid, ntop);
+                if t + 1 > MAX_NLEVELS as u64 {
+                    return Err(Error::NotSupported);
+                }
+                for l in 1..=t {
+                    let anc = Self::ancestor_of(blkid, 0, l);
+                    if !inner.bptree.contains(l, anc) {
+                        inner.bptree.insert(l, anc, BlkPtr::ZERO);
                     }
                 }
+                if !inner.bptree.contains(0, blkid) {
+                    inner.bptree.insert(0, blkid, BlkPtr::ZERO);
+                }
+                Ok(())
             }
-            1 => {
-                if blkid >= DN_MAX_NBLKPTR as u64 {
+            _ => {
+                // An explicit interior slot at `level` (≤ top): valid iff it
+                // falls in the top level's span at this level —
+                // `ntop × 32^(top − level)` slots.
+                let mut span = ntop;
+                for _ in 0..(top - level) {
+                    span *= IND_BLOCKPTRS;
+                }
+                if blkid >= span {
                     return Err(Error::InvalidArgument);
                 }
-                if !inner.bptree.contains(1, blkid) {
-                    inner.bptree.insert(1, blkid, BlkPtr::ZERO);
+                if !inner.bptree.contains(level, blkid) {
+                    inner.bptree.insert(level, blkid, BlkPtr::ZERO);
                 }
+                Ok(())
             }
-            _ => return Err(Error::NotSupported),
         }
-        Ok(())
+    }
+
+    /// The C `dnode_next_offset_level` inverse: the slot at `top` that owns
+    /// a level-`level` block `blkid` is `blkid / 32^(top − level)` (for
+    /// `level = 0`, level 1's slot is `blkid / 32` = [`Self::top_of`]).
+    const fn ancestor_of(blkid: u64, level: u64, top: u64) -> u64 {
+        let mut shift = 1u64;
+        let mut i = 0u64;
+        while i < top - level {
+            shift *= IND_BLOCKPTRS;
+            i += 1;
+        }
+        blkid / shift
+    }
+
+    /// The top level (index) of the smallest tree that holds `blkid` level-0
+    /// blocks given `ntop` top-level tail slots: the smallest `top` with
+    /// `blkid < ntop × 32^top` (the C `dnode_increase_indirection` target).
+    /// `ntop ≥ 1`; `top ≤ MAX_NLEVELS − 1` (`32^9 ≈ 5.5e11`, no u64 overflow).
+    const fn required_top(blkid: u64, ntop: u64) -> u64 {
+        let mut top = 0u64;
+        let mut span = ntop;
+        while span <= blkid {
+            top += 1;
+            span *= IND_BLOCKPTRS;
+        }
+        top
+    }
+
+    /// The ancestor interior slots of a level-`level` block `blkid` (from
+    /// `level + 1` up to the tree's top) — the interior blocks a write/free
+    /// of this block must (re)serialize at [`Self::dnode_sync`].
+    #[must_use]
+    pub fn ancestor_chain(&self, level: u64, blkid: u64) -> Vec<(u64, u64)> {
+        let inner = self.inner.lock();
+        let top = inner.bptree.top_level();
+        let mut chain = Vec::new();
+        for l in (level + 1)..=top {
+            chain.push((l, Self::ancestor_of(blkid, level, l)));
+        }
+        chain
+    }
+
+    /// Mark the ancestor chain of level-`level` block `blkid` dirty on a
+    /// locked state (unlocked helper): every interior slot from `level + 1`
+    /// up to the top — inserting any that are missing so a freed child's
+    /// state can be (re)serialized. Idempotent.
+    fn mark_ancestors_locked(inner: &mut Inner, level: u64, blkid: u64) {
+        let top = inner.bptree.top_level();
+        for l in (level + 1)..=top {
+            let anc = Self::ancestor_of(blkid, level, l);
+            if !inner.bptree.contains(l, anc) {
+                inner.bptree.insert(l, anc, BlkPtr::ZERO);
+            }
+            inner.dirty_records.insert((l, anc));
+        }
     }
 
     // -- staged writes (C `dbuf_write` / `db_dirty` / `db_data`) --------
 
     /// Stage a write of block `(level, blkid)` (C `dbuf_write` on the dirty
     /// path): reserve the slot (C `dnode_alloc_block`), hold the data, and
-    /// mark the containing interior block for (re)serialization in a
-    /// two-level tree. The staged write is **immediately visible** to
+    /// mark the block's ancestor interior chain for (re)serialization.
+    /// The staged write is **immediately visible** to
     /// [`Self::staged_data`] on every handle to this dnode — the C
     /// `dmu_read` → `db_dirty` write-coherence path (audit §3).
     ///
     /// # Errors
     ///
-    /// - [`Error::NoSpaceLeft`] — the tree is full;
     /// - [`Error::InvalidArgument`] — a bad block id;
-    /// - [`Error::NotSupported`] — above level 1.
+    /// - [`Error::NotSupported`] — above [`MAX_NLEVELS`].
     pub fn stage(&self, level: u64, blkid: u64, data: Vec<u8>) -> OxideResult<()> {
         let mut inner = self.inner.lock();
         Self::alloc_block_locked(&mut inner, level, blkid)?;
-        if level == 0 && inner.bptree.top_level() >= 1 {
-            // The child slot now lives in an interior block: it must be
-            // (re)serialized at sync.
-            inner.dirty_records.insert((1, blkid / IND_BLOCKPTRS));
-        }
+        // The block sits under its ancestor interior slots (if the tree is
+        // promoted): they must (re)serialize at sync (C `dnode_sync` walk).
+        Self::mark_ancestors_locked(&mut inner, level, blkid);
         inner.staged.insert((level, blkid), data);
         inner.dirty = true;
         Ok(())
@@ -781,25 +841,15 @@ impl Dnode {
         }
         let first = off / blksz;
         let last = (off + len - 1) / blksz;
-        let two_level = inner.bptree.top_level() >= 1;
         for blkid in first..=last.min(inner.bptree.level_maxblkid(0)) {
             if let Some(bp) = inner.bptree.get(0, blkid) {
                 if !bp.is_hole() {
                     freed.push((bp.blk_dva[0].offset, Self::block_size(bp)));
                     inner.bptree.set(0, blkid, BlkPtr::ZERO);
-                    // The containing interior block now needs a rewrite
-                    // (its child slot became a hole) — make sure the slot
-                    // exists as a hole for the (re)serialization (only in a
-                    // two-level tree; a one-level dnode needs no interior),
-                    // and mark it dirty so `dnode_sync` re-serializes it
-                    // (C `dnode_free_range`).
-                    let top = blkid / IND_BLOCKPTRS;
-                    if two_level {
-                        if !inner.bptree.contains(1, top) {
-                            inner.bptree.insert(1, top, BlkPtr::ZERO);
-                        }
-                        inner.dirty_records.insert((1, top));
-                    }
+                    // The freed slot sits under its ancestor interior slots:
+                    // mark each for (re)serialization so `dnode_sync` re-writes
+                    // them (C `dnode_free_range`).
+                    Self::mark_ancestors_locked(&mut inner, 0, blkid);
                 }
             }
         }
@@ -1045,7 +1095,7 @@ impl Dnode {
     ///
     /// # Errors
     ///
-    /// - [`Error::NotSupported`] — the tree exceeds two levels;
+    /// - [`Error::NotSupported`] — the tree exceeds [`MAX_NLEVELS`];
     /// - [`Error::NoSpaceLeft`] / the mapped ZIO error on a write failure.
     pub fn dnode_sync(
         &self,
@@ -1131,15 +1181,15 @@ impl Dnode {
 
     // -- load path (C `dnode_hold` + the `dbuf` reads) -------------------
 
-    /// Load the block map from disk (C `dnode_hold_impl` + the top-level
-    /// `dbuf_read`s): materialize every `(level, blkid) → BlkPtr` the
-    /// on-disk dnode references. Must run right after [`Self::from_phys`],
-    /// before any read/write.
+    /// Load the block map from disk (C `dnode_hold_impl` + the interior-block
+    /// `dbuf_read`s): materialize every `(level, blkid) → BlkPtr` the on-disk
+    /// dnode references, expanding top-down. Must run right after
+    /// [`Self::from_phys`], before any read/write.
     ///
     /// # Errors
     ///
-    /// - [`Error::NotSupported`] — more than two levels on disk;
-    /// - [`Error::Corrupt`] — a top-level block of the wrong size;
+    /// - [`Error::NotSupported`] — more than [`MAX_NLEVELS`] levels on disk;
+    /// - [`Error::Corrupt`] — an interior block of the wrong size;
     /// - the mapped ZIO error on a read failure.
     pub fn load_blocks(
         &self,
@@ -1160,27 +1210,41 @@ impl Dnode {
         // so never read the (overlapping) higher slots as blkptrs.
         let nblkptr = (phys.dn_nblkptr as usize).min(Self::tail_nblkptr(phys.dn_bonuslen) as usize);
         let maxblkid = phys.dn_maxblkid;
-        // The blocks the on-disk dnode references (the I/O runs with the
-        // dnode lock released; they are installed into the map after).
-        let mut blocks = Vec::new();
-        for i in 0..nblkptr {
-            let bp = phys.blkptr(i);
-            blocks.push((top, i as u64, bp));
-            if top > 0 && !bp.is_hole() {
-                let zb = self.bookmark(top, i as u64);
-                let data = arc.read(zb, &bp, txg, executor).map_err(zio_err)?;
-                if data.len() != IND_BLOCKSIZE as usize {
-                    return Err(Error::Corrupt);
+
+        // Expand top-down (a stack): seed with the dnode tail's top-level
+        // slots, then each non-hole interior block decodes its level-(L−1)
+        // children. Only slots inside the on-disk extent are kept — level 0
+        // is bounded by `dn_maxblkid`, an intermediate level by its parent's
+        // 32-slot window — the rest are beyond the extent and unallocated.
+        // (The I/O runs with the dnode lock released — snapshot → read →
+        // install, PLAN §4.7.)
+        let mut blocks: Vec<(u64, u64, BlkPtr)> = Vec::new();
+        let mut frontier: Vec<(u64, u64, BlkPtr)> = (0..nblkptr)
+            .map(|i| (top, i as u64, phys.blkptr(i)))
+            .collect();
+        while let Some((lvl, id, bp)) = frontier.pop() {
+            blocks.push((lvl, id, bp));
+            if lvl == 0 || bp.is_hole() {
+                continue; // a leaf, or a hole (nothing below it)
+            }
+            let zb = self.bookmark(lvl, id);
+            let data = arc.read(zb, &bp, txg, executor).map_err(zio_err)?;
+            if data.len() != IND_BLOCKSIZE as usize {
+                return Err(Error::Corrupt);
+            }
+            let child_max = if lvl - 1 == 0 {
+                maxblkid
+            } else {
+                id * IND_BLOCKPTRS + (IND_BLOCKPTRS - 1)
+            };
+            for j in 0..IND_BLOCKPTRS as usize {
+                let cbid = id * IND_BLOCKPTRS + j as u64;
+                if cbid > child_max {
+                    continue; // beyond the on-disk extent: unallocated
                 }
-                for j in 0..IND_BLOCKPTRS as usize {
-                    let cbid = i as u64 * IND_BLOCKPTRS + j as u64;
-                    if cbid > maxblkid {
-                        continue; // beyond the on-disk extent: unallocated
-                    }
-                    let off = j * mem::size_of::<BlkPtrRaw>();
-                    let raw = blkptr_raw_from_bytes(&data[off..off + mem::size_of::<BlkPtrRaw>()]);
-                    blocks.push((0, cbid, BlkPtr::from_raw(raw)));
-                }
+                let off = j * mem::size_of::<BlkPtrRaw>();
+                let raw = blkptr_raw_from_bytes(&data[off..off + mem::size_of::<BlkPtrRaw>()]);
+                frontier.push((lvl - 1, cbid, BlkPtr::from_raw(raw)));
             }
         }
         // Install the whole map at once (C `dnode_hold` populates `dn_dbufs`
@@ -1219,6 +1283,7 @@ impl Dnode {
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
+    use crate::dmu::space::MAX_DATA_BLOCKS;
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
     use oxidefs_core::Txg;
@@ -1293,9 +1358,10 @@ mod tests {
                 .collect();
             dn.alloc_block(0, blkid)?;
             dirty.insert((0, blkid));
-            // Only a two-level tree has interior blocks to rewrite.
-            if dn.top_level() >= 1 {
-                dirty.insert((1, Dnode::top_of(blkid)));
+            // Every ancestor interior block (if the tree is promoted) must be
+            // (re)serialized at sync — the full parent chain, not just level 1.
+            for anc in dn.ancestor_chain(0, blkid) {
+                dirty.insert(anc);
             }
             dn.sync_block(0, blkid, &data, sb, arc, TXG, rec)?;
         }
@@ -1442,17 +1508,16 @@ mod tests {
         let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
-        // Level 1 is out of the MVP.
-        assert_eq!(dn.alloc_block(2, 0), Err(Error::NotSupported));
-        // Blkid bounds.
-        assert_eq!(
-            dn.alloc_block(0, MAX_DATA_BLOCKS),
-            Err(Error::InvalidArgument)
-        );
+        // Levels above the (empty) tree's top have no room to hang off yet
+        // (a level-0 write below promotes first) — `NotSupported`, not a
+        // blkid-bound error.
+        assert_eq!(dn.alloc_block(1, 0), Err(Error::NotSupported));
         assert_eq!(
             dn.alloc_block(1, DN_MAX_NBLKPTR as u64),
-            Err(Error::InvalidArgument)
+            Err(Error::NotSupported)
         );
+        assert_eq!(dn.alloc_block(2, 0), Err(Error::NotSupported));
+
         // While the tree is one level, data blocks are held directly in the
         // dnode tail — no interior slots at all.
         for blkid in 0..3 {
@@ -1481,6 +1546,16 @@ mod tests {
         assert_eq!(dn.level_maxblkid(0), MAX_DATA_BLOCKS - 1);
         assert!(dn.bptree().contains(1, 2));
         assert!(dn.bptree().contains(0, MAX_DATA_BLOCKS - 1));
+        assert_eq!(dn.top_level(), 1);
+
+        // Blkid 96 (one past the two-level extent) now PROMOTES the tree to
+        // level 2 instead of failing — the N-level generalization: the
+        // level-1 slot `96 / 32 = 3` and the top slot `(2, 0)` enter the map.
+        assert_eq!(dn.alloc_block(0, MAX_DATA_BLOCKS), Ok(()));
+        assert_eq!(dn.top_level(), 2);
+        assert!(dn.bptree().contains(0, MAX_DATA_BLOCKS));
+        assert!(dn.bptree().contains(1, MAX_DATA_BLOCKS / IND_BLOCKPTRS));
+        assert!(dn.bptree().contains(2, 0));
     }
 
     // -- the commit path ---------------------------------------------------
@@ -1584,6 +1659,97 @@ mod tests {
             .map(|b| ((32u64 * 7 + b as u64) & 0xFF) as u8)
             .collect();
         assert_eq!(data, want);
+    }
+
+    #[test]
+    fn sync_three_levels_writes_child_before_parent() {
+        // 100 data blocks → a three-level tree: data (level 0), interior
+        // (level 1), and the top interior (level 2).
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        write_n_blocks(&dn, 100, &mut sb, &arc, &rec).unwrap();
+
+        assert_eq!(dn.top_level(), 2);
+        assert_eq!(dn.phys().dn_nlevels, 3);
+        assert_eq!(dn.phys().dn_nblkptr, 1); // one level-2 top slot
+        assert_eq!(dn.phys().dn_maxblkid, 99);
+
+        // Commit order: the 100 data writes first, then the 4 level-1 blocks,
+        // then the 1 level-2 block; with first-fit allocation the offsets are
+        // strictly ascending (child-before-parent, PLAN §4.7).
+        let w = rec.writes();
+        assert_eq!(w.len(), 105, "100 data + 4 level-1 + 1 level-2");
+        for pair in w.windows(2) {
+            assert!(pair[0] < pair[1], "write order violated: {w:?}");
+        }
+
+        // The level-2 tail slot points at a level-1 block whose content holds
+        // the data blkptrs — the on-disk multi-level structure.
+        let top2_bp = dn.phys().blkptr(0);
+        assert!(!top2_bp.is_hole());
+        let mem = rec.mem();
+        let off = top2_bp.blk_dva[0].offset as usize;
+        let offb = mem::size_of::<BlkPtrRaw>();
+        for j in 0..IND_BLOCKPTRS as usize {
+            let raw = blkptr_raw_from_bytes(&mem[off + j * offb..off + (j + 1) * offb]);
+            let cbp = BlkPtr::from_raw(raw);
+            let l1_block = dn.block(1, j as u64);
+            if l1_block.map_or(false, |b| !b.is_hole()) {
+                assert_eq!(
+                    cbp,
+                    l1_block.unwrap(),
+                    "level-1 slot {j} in the level-2 block"
+                );
+            } else {
+                assert!(cbp.is_hole(), "unallocated level-1 slot {j} is a hole");
+            }
+        }
+    }
+
+    #[test]
+    fn load_roundtrip_three_levels() {
+        // Write + commit a 100-block (3-level) object, then load a fresh
+        // dnode from the committed phys and verify the data blocks
+        // round-trip. (On-disk interior blocks expand the full 32-slot
+        // window, so a loaded tree carries extra level-1 *holes* the in-memory
+        // write path never materialized — assert non-hole data equality, not
+        // full-map identity.)
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        write_n_blocks(&dn, 100, &mut sb, &arc, &rec).unwrap();
+        let phys = dn.phys();
+
+        let dn2 = Dnode::from_phys(OS, OBJ, 16384, phys);
+        assert!(dn2.bptree().is_empty());
+        dn2.load_blocks(&arc, TXG, &rec).unwrap();
+        assert_eq!(dn2.top_level(), 2);
+        assert_eq!(dn2.phys(), phys);
+
+        // Every data block is present, non-hole, at the same on-disk offset.
+        for blkid in 0..100u64 {
+            let bp1 = dn.block(0, blkid).expect("original data block");
+            let bp2 = dn2.block(0, blkid).expect("loaded data block");
+            assert!(!bp2.is_hole(), "block {blkid} loaded as a hole");
+            assert_eq!(
+                bp2.blk_dva[0].offset, bp1.blk_dva[0].offset,
+                "block {blkid} offset mismatch"
+            );
+        }
+
+        // And the data reads back through the ARC (spot-check the block
+        // boundaries that cross level-1 slots).
+        for blkid in [0u64, 31, 32, 63, 64, 99] {
+            let bp = dn2.block(0, blkid).unwrap();
+            let data = arc.read(dn2.bookmark(0, blkid), &bp, TXG, &rec).unwrap();
+            let want: Vec<u8> = (0..DBLKSZ as u32)
+                .map(|b| ((blkid * 7 + b as u64) & 0xFF) as u8)
+                .collect();
+            assert_eq!(data, want, "data for block {blkid}");
+        }
     }
 
     #[test]

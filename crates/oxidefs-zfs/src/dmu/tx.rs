@@ -137,7 +137,8 @@ impl Tx {
     ///
     /// - [`oxidefs_core::Error::NoSpaceLeft`] — the pool is full;
     /// - the mapped ZIO error on a write failure;
-    /// - [`oxidefs_core::Error::NotSupported`] — the tree exceeds two levels.
+    /// - [`oxidefs_core::Error::NotSupported`] — the tree exceeds the
+    ///   supported level count (`MAX_NLEVELS`).
     pub fn commit(
         &mut self,
         sb: &mut DmuSuperblock,
@@ -155,9 +156,9 @@ impl Tx {
         //    (the staged bytes come from the shared dnode — C `db_data`).
         for blkid in &self.staged {
             dirty.insert((0, *blkid));
-            // Only a two-level tree has an interior block to rewrite.
-            if self.dnode.top_level() >= 1 {
-                dirty.insert((1, Dnode::top_of(*blkid)));
+            // The full ancestor chain (a one-level tree has none).
+            for anc in self.dnode.ancestor_chain(0, *blkid) {
+                dirty.insert(anc);
             }
             let data = self
                 .dnode

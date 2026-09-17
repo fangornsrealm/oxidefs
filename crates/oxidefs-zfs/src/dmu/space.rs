@@ -48,11 +48,18 @@ pub const DNODE_BYTES: u64 = 512;
 pub const IND_BLOCKPTRS: u64 = 32;
 /// An interior block's size in bytes (`32 × sizeof(blkptr_t)` = 4096).
 pub const IND_BLOCKSIZE: u64 = 4096;
-/// The maximum indirection levels the MVP supports (top = level 1).
-pub const MAX_NLEVELS: u8 = 2;
+/// The maximum indirection levels a dnode's B-tree may have (the C
+/// `DNODE_MAX_LEVELS` = 10: top = level 9). A bonus-holding dnode's tail
+/// exposes only one top-level slot, so its extent shrinks by one level
+/// (see [`crate::dmu::dnode::Dnode::tail_nblkptr`]).
+pub const MAX_NLEVELS: u8 = 10;
 /// The top-level blkptrs a dnode tail holds (`DN_MAX_NBLKPTR` = 3).
 pub const DN_MAX_NBLKPTR: usize = 3;
-/// The maximum data blocks a dnode may reference (`3 × IND_BLOCKPTRS` = 96).
+/// The two-level data-block extent a *bonus-less* dnode's tail directly
+/// spans (`3 × IND_BLOCKPTRS` = 96) — the largest object that stays
+/// **one interior level** deep (levels 0–1). Objects beyond this promote to
+/// level 2 and up (up to [`MAX_NLEVELS`]), so this is a *boundary*, not a
+/// hard cap; retained as a named constant for the two-level boundary tests.
 pub const MAX_DATA_BLOCKS: u64 = (DN_MAX_NBLKPTR as u64) * IND_BLOCKPTRS;
 /// The offset of the superblock within the vdev (fixed).
 pub const SUPERBLOCK_OFFSET: u64 = 0;

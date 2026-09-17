@@ -31,6 +31,7 @@
 //! std build is for the unit tests (in-memory `MockExecutor` device).
 
 use alloc::boxed::Box;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use oxidefs_core::{Error, OxideResult, Txg};

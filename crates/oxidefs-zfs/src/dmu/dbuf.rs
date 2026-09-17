@@ -109,13 +109,21 @@ impl DmuBuf {
     // -- the parent link (C `db_parent`) ---------------------------------
 
     /// The parent block `(level, blkid)` for the commit ordering (the C
-    /// `db_parent`): a level-0 block's parent is its top-level slot
-    /// (`blkid / 32`, the C `dnode_next_offset_level` inverse); a top-level
+    /// `db_parent`): a block at `level` is owned by the `level + 1` slot
+    /// `blkid / 32` (the C `dnode_next_offset_level` inverse); a top-level
     /// block has no parent (the dnode tail holds its blkptr).
     #[must_use]
     pub fn parent(&self) -> Option<(u64, u64)> {
+        // A level-0 (data) block's parent is its level-1 slot (`blkid / 32`) —
+        // structural, even before the tree is promoted.
         if self.level == 0 {
-            Some((1, self.blkid / IND_BLOCKPTRS))
+            return Some((1, self.blkid / IND_BLOCKPTRS));
+        }
+        // A level-≥1 block's parent is one level up, unless this block is the
+        // top level (the dnode tail holds its blkptr — no block parent).
+        let top = self.dnode.top_level();
+        if self.level + 1 <= top {
+            Some((self.level + 1, self.blkid / IND_BLOCKPTRS))
         } else {
             None
         }
@@ -388,7 +396,10 @@ mod tests {
         let zeros = buf.read(&arc, TXG, &rec).expect("read");
         assert_eq!(zeros, vec![0u8; DBLKSZ as usize]);
         // The interior level sizes its hole by the interior block size.
+        // (Promote first: an interior slot can only exist under an interior
+        // top level — a level-0 write beyond the tail extent does that.)
         let dn2 = fresh_dnode();
+        dn2.alloc_block(0, 33).expect("promote to an interior top");
         dn2.alloc_block(1, 0).expect("alloc interior");
         let buf2 = DmuBuf::hold(dn2, 1, 0);
         let zeros2 = buf2.read(&arc, TXG, &rec).expect("read");
@@ -424,6 +435,24 @@ mod tests {
                                                 // A top-level block has no parent (the dnode tail holds it).
         let buf = DmuBuf::hold(fresh_dnode(), 1, 0);
         assert_eq!(buf.parent(), None);
+    }
+
+    #[test]
+    fn parent_link_orders_a_three_level_tree() {
+        // Promote the tree to three levels (top = 2): a level-1 block's
+        // parent is its level-2 slot, and the top level (2) has no parent.
+        let dn = fresh_dnode();
+        dn.alloc_block(0, 100).expect("promote to level 2");
+        assert_eq!(dn.top_level(), 2);
+
+        let buf = DmuBuf::hold(Arc::clone(&dn), 0, 100);
+        assert_eq!(buf.parent(), Some((1, 3))); // 100 / 32 = 3
+        let buf = DmuBuf::hold(Arc::clone(&dn), 1, 3);
+        assert_eq!(buf.parent(), Some((2, 0))); // 3 / 32 = 0, level 1 → 2
+        let buf = DmuBuf::hold(Arc::clone(&dn), 1, 33);
+        assert_eq!(buf.parent(), Some((2, 1))); // 33 / 32 = 1, level 1 → 2
+        let buf = DmuBuf::hold(Arc::clone(&dn), 2, 0);
+        assert_eq!(buf.parent(), None); // top level: the dnode tail holds it
     }
 
     // -- free (no double-free) ---------------------------------------------
