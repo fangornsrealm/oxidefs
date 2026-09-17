@@ -227,7 +227,8 @@ pub struct ZnodeRecord {
     pub zn_uid: u64,
     /// `zn_gid` — the owner gid.
     pub zn_gid: u64,
-    /// `zn_flags` — znode flags (0 in the MVP).
+    /// `zn_flags` — znode flags; the low bits hold the hard-link count
+    /// (`nlinks − 1`), so a fresh record reports exactly one link.
     pub zn_flags: u32,
     /// `zn_pad` — reserved.
     pub zn_pad: u32,
@@ -236,6 +237,10 @@ pub struct ZnodeRecord {
 impl ZnodeRecord {
     /// `sizeof` in bytes (80 + 5·8 + 4 + 4).
     pub const SIZE: usize = 120;
+
+    /// The `zn_flags` bits holding the hard-link count (`nlinks − 1`, so a
+    /// fresh record with `zn_flags == 0` reports one link — C `dn_nlinks`).
+    pub const NLINKS_BITS: u32 = 0x0000_FFFF;
 
     /// A zeroed record (a hole — `zn_mode == 0`).
     #[must_use]
@@ -270,6 +275,34 @@ impl ZnodeRecord {
 
     pub fn from_bytes(bytes: &[u8]) -> Self {
         pod_from_bytes::<Self>(bytes)
+    }
+
+    /// The hard-link count (C `dn_nlinks`), 1 + the [`zn_flags`](Self::zn_flags)
+    /// bits: a fresh record reports one link, and it saturates at 65536.
+    #[must_use]
+    pub const fn link_count(&self) -> u32 {
+        1 + (self.zn_flags & Self::NLINKS_BITS)
+    }
+
+    /// Whether this holds the object's last reference (an `unlink` of this
+    /// name must free the data blocks and the record).
+    #[must_use]
+    pub const fn is_last_link(&self) -> bool {
+        (self.zn_flags & Self::NLINKS_BITS) == 0
+    }
+
+    /// Record a new hard link (`nlinks += 1`, saturating at 65536).
+    pub fn bump_link(&mut self) {
+        if (self.zn_flags & Self::NLINKS_BITS) < Self::NLINKS_BITS {
+            self.zn_flags += 1;
+        }
+    }
+
+    /// Drop one hard link (`nlinks -= 1`, saturating at 1).
+    pub fn drop_link(&mut self) {
+        if (self.zn_flags & Self::NLINKS_BITS) > 0 {
+            self.zn_flags -= 1;
+        }
     }
 
     /// Byte-swap the multi-byte fields (an involution).
@@ -489,6 +522,30 @@ mod tests {
         g.byteswap();
         g.byteswap();
         assert_eq!(g, r);
+    }
+
+    #[test]
+    fn znode_link_count_bumps_and_drops() {
+        let mut r = ZnodeRecord::zeroed();
+        assert_eq!(r.link_count(), 1);
+        assert!(r.is_last_link());
+        r.bump_link();
+        r.bump_link();
+        assert_eq!(r.link_count(), 3);
+        assert!(!r.is_last_link());
+        r.drop_link();
+        assert_eq!(r.link_count(), 2);
+        r.drop_link();
+        assert_eq!(r.link_count(), 1);
+        assert!(r.is_last_link());
+        // Saturates at one link: dropping further is a no-op.
+        r.drop_link();
+        assert_eq!(r.link_count(), 1);
+        // Saturates at 65536 links.
+        r.zn_flags = ZnodeRecord::NLINKS_BITS;
+        assert_eq!(r.link_count(), 1 << 16);
+        r.bump_link();
+        assert_eq!(r.link_count(), 1 << 16);
     }
 
     #[test]

@@ -47,8 +47,8 @@ use crate::io::types::ZioPriority;
 use crate::io::zio::{MockExecutor, Zio, ZioExecutor};
 use crate::zap::{Zap, ZapIo};
 use crate::zil::abi::{
-    Lr, LrCreate, LrRemove, LrRename, LrSetattr, LrTruncate, LrWrite, WrState, TX_CREATE, TX_MKDIR,
-    TX_REMOVE, TX_RENAME, TX_RMDIR, TX_SETATTR, TX_TRUNCATE, TX_WRITE,
+    Lr, LrCreate, LrLink, LrRemove, LrRename, LrSetattr, LrTruncate, LrWrite, WrState, TX_CREATE,
+    TX_LINK, TX_MKDIR, TX_REMOVE, TX_RENAME, TX_RMDIR, TX_SETATTR, TX_TRUNCATE, TX_WRITE,
 };
 use crate::zil::zlog::{GetWriteData, Itx, Replay, Zilog};
 
@@ -530,14 +530,21 @@ impl Zfs {
         let c = &mut self.inner;
         check_dir(c, parent, txg)?;
         let zoid = dir_lookup(c, parent, name, txg)?;
-        let rec = read_znode_record(c, zoid, txg)?;
+        let mut rec = read_znode_record(c, zoid, txg)?;
         if rec.ftype() == S_IFDIR {
             return Err(Error::NotPermitted);
         }
         dir_remove(c, parent, name, txg)?;
-        // The MVP has no hard-link creation, so an unlinked name is always the
-        // last (only) name: free the object.
-        free_zoid(c, zoid, txg)?;
+        // Hard links: the object is freed only when this was its last name
+        // (C `dn_nlinks`); an unlinked name drops the link count and the data
+        // blocks stay for the surviving links.
+        let last = rec.is_last_link();
+        rec.drop_link();
+        if last {
+            free_zoid(c, zoid, txg)?;
+        } else {
+            write_znode_record(c, zoid, &rec, txg)?;
+        }
         let itx = build_remove_itx(parent, name, TX_REMOVE);
         self.commit_op(txg, zoid, itx)?;
         Ok(())
@@ -591,6 +598,45 @@ impl Zfs {
         dir_remove(c, sdir, sname, txg)?;
         dir_add(c, tdir, tname, zoid, txg)?;
         let itx = build_rename_itx(sdir, tdir, sname, tname);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(())
+    }
+
+    /// Create a hard link `tname` in directory `tdir` to the existing file
+    /// `sname` in `sdir` (C `zfs_vop_link` → `TX_LINK`). The target must be a
+    /// regular file; the link shares the file's data blocks and bumps its link
+    /// count (the C `dn_nlinks`). The link is removed (and only then freed) by
+    /// `unlink`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — `sname` is absent;
+    /// - [`Error::NotADirectory`] — `sdir` or `tdir` is not a directory;
+    /// - [`Error::AlreadyExists`] — `tname` already exists in `tdir`;
+    /// - [`Error::NotPermitted`] — the source is a directory.
+    pub fn link(
+        &mut self,
+        sdir: u64,
+        sname: &[u8],
+        tdir: u64,
+        tname: &[u8],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let c = &mut self.inner;
+        check_dir(c, sdir, txg)?;
+        check_dir(c, tdir, txg)?;
+        let zoid = dir_lookup(c, sdir, sname, txg)?;
+        let mut rec = read_znode_record(c, zoid, txg)?;
+        if rec.ftype() != S_IFREG {
+            return Err(Error::NotPermitted);
+        }
+        if dir_contains(c, tdir, tname, txg)? {
+            return Err(Error::AlreadyExists);
+        }
+        rec.bump_link();
+        write_znode_record(c, zoid, &rec, txg)?;
+        dir_add(c, tdir, tname, zoid, txg)?;
+        let itx = build_link_itx(tdir, tname, zoid);
         self.commit_op(txg, zoid, itx)?;
         Ok(())
     }
@@ -826,7 +872,14 @@ fn znode_to_stat(zoid: u64, rec: &ZnodeRecord) -> Zstat {
         st_mtime: rec.phys.zn_mtime,
         st_ctime: rec.phys.zn_ctime,
         st_crtime: rec.phys.zn_crtime,
-        st_nlink: if rec.ftype() == S_IFDIR { 2 } else { 1 },
+        // A regular file reports its real hard-link count (C `dn_nlinks`);
+        // a directory keeps its conventional 2 (its `.` entry + the parent's
+        // reference to it).
+        st_nlink: if rec.ftype() == S_IFDIR {
+            2
+        } else {
+            rec.link_count() as u64
+        },
     }
 }
 
@@ -1121,6 +1174,26 @@ fn build_remove_itx(doid: u64, name: &[u8], txtype: u64) -> Itx {
     new_itx(lr, 0)
 }
 
+/// A `TX_LINK` record (the 48-byte `lr_link_t` prefix + the NUL-terminated
+/// link name). The linked object's zoid is `lr_link_obj`.
+fn build_link_itx(doid: u64, name: &[u8], link_obj: u64) -> Itx {
+    let reclen = LrLink::SIZE as u64 + name.len() as u64 + 1;
+    let lr_link = LrLink {
+        common: Lr {
+            lrc_txtype: TX_LINK,
+            lrc_reclen: reclen,
+            lrc_txg: 0,
+            lrc_seq: 0,
+        },
+        lr_doid: doid,
+        lr_link_obj: link_obj,
+    };
+    let mut lr = lr_link.to_bytes();
+    lr.extend_from_slice(name);
+    lr.push(0);
+    new_itx(lr, link_obj)
+}
+
 /// A `TX_RENAME` record (the 48-byte prefix + two NUL-terminated names).
 fn build_rename_itx(sdoid: u64, tdoid: u64, sname: &[u8], tname: &[u8]) -> Itx {
     let reclen = LrRename::SIZE as u64 + sname.len() as u64 + 1 + tname.len() as u64 + 1;
@@ -1343,6 +1416,23 @@ impl ZfsReplay {
                 let mut zap_t = Zap::open(sb.clone(), shared.os_id, lr_rename.lr_tdoid, &io)?;
                 zap_t.update(&tname, zoid, &io)?; // idempotent
                 sb = zap_t.close();
+                write_superblock(&sb, txg, shared.exec.as_ref())?;
+            }
+            TX_LINK => {
+                let lr_link = LrLink::from_bytes(lr);
+                let name = record_name(lr, LrLink::SIZE);
+                // Idempotent (C `zfs_replay_link`): add-or-overwrite the dir
+                // entry and bump the link count once only. The zoid already
+                // exists (a link only ever points at a live object).
+                let io = ZapIo::new(txg, &shared.arc, shared.exec.as_ref());
+                let mut zap = Zap::open(sb.clone(), shared.os_id, lr_link.lr_doid, &io)?;
+                if !zap.contains(&name, &io)? {
+                    zap.add(&name, lr_link.lr_link_obj, &io)?;
+                    let mut rec = read_znode_record_shared(shared, &sb, lr_link.lr_link_obj, txg)?;
+                    rec.bump_link();
+                    write_znode_record_shared(shared, &mut sb, lr_link.lr_link_obj, &rec, txg)?;
+                }
+                sb = zap.close();
                 write_superblock(&sb, txg, shared.exec.as_ref())?;
             }
             TX_WRITE => {
@@ -1951,5 +2041,126 @@ mod tests {
             zfs.read(ZFS_ROOT_OBJECT, 0, 4, TXG),
             Err(Error::IsADirectory)
         ));
+    }
+
+    #[test]
+    fn link_creates_a_second_name_for_the_same_object() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"src", TXG, 100, 0, 0, 0o644).unwrap();
+        let data: Vec<u8> = (0..2048u16).map(|i| (i % 251) as u8).collect();
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        // Both names resolve to the same zoid.
+        zfs.link(root, b"src", root, b"dst", TXG).unwrap();
+        assert_eq!(zfs.lookup(root, b"src", TXG).unwrap(), zoid);
+        assert_eq!(zfs.lookup(root, b"dst", TXG).unwrap(), zoid);
+        // The data is shared: reading either name returns the same bytes.
+        let via_src = zfs.read(zoid, 0, 2048, TXG).unwrap();
+        assert_eq!(via_src, data);
+        let st = zfs.getattr(zoid, TXG).unwrap();
+        assert_eq!(st.st_nlink, 2);
+        // Both entries are visible in the directory.
+        let entries = zfs.readdir(root, TXG).unwrap();
+        assert!(entries.iter().any(|(n, z)| n == "src" && *z == zoid));
+        assert!(entries.iter().any(|(n, z)| n == "dst" && *z == zoid));
+    }
+
+    #[test]
+    fn link_unlink_first_name_keeps_the_second() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"a", TXG, 100, 0, 0, 0o644).unwrap();
+        let data: Vec<u8> = (0..1024usize).map(|i| i as u8).collect();
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        zfs.link(root, b"a", root, b"b", TXG).unwrap();
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_nlink, 2);
+        // Unlink one name: the object survives under the other name.
+        zfs.unlink(root, b"a", TXG).unwrap();
+        assert!(matches!(zfs.lookup(root, b"a", TXG), Err(Error::NotFound)));
+        assert_eq!(zfs.lookup(root, b"b", TXG).unwrap(), zoid);
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_nlink, 1);
+        // The data is still intact through the surviving name.
+        assert_eq!(zfs.read(zoid, 0, 1024, TXG).unwrap(), data);
+    }
+
+    #[test]
+    fn link_then_unlink_both_frees_the_object() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"a", TXG, 100, 0, 0, 0o644).unwrap();
+        let data: Vec<u8> = (0..1024usize).map(|i| i as u8).collect();
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        zfs.link(root, b"a", root, b"b", TXG).unwrap();
+        // First unlink drops the count to 1 (not freed yet).
+        zfs.unlink(root, b"a", TXG).unwrap();
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_nlink, 1);
+        // Second unlink is the last link: the object is freed.
+        zfs.unlink(root, b"b", TXG).unwrap();
+        // The record is gone (a freed zoid is a hole).
+        assert!(matches!(zfs.getattr(zoid, TXG), Err(Error::NotFound)));
+        assert!(zfs.readdir(root, TXG).unwrap().is_empty());
+    }
+
+    #[test]
+    fn link_refuses_a_directory() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        zfs.mkdir(root, b"d", TXG, 100, 0, 0, 0o755).unwrap();
+        assert!(matches!(
+            zfs.link(root, b"d", root, b"dlink", TXG),
+            Err(Error::NotPermitted)
+        ));
+    }
+
+    #[test]
+    fn link_refuses_an_existing_target() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"src", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.create(root, b"dst", TXG, 100, 0, 0, 0o644).unwrap();
+        assert!(matches!(
+            zfs.link(root, b"src", root, b"dst", TXG),
+            Err(Error::AlreadyExists)
+        ));
+        let _ = zoid;
+    }
+
+    #[test]
+    fn link_then_crash_reopen_effect_holds() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs
+            .create(root, b"crashsrc", TXG, 100, 0, 0, 0o644)
+            .unwrap();
+        let data: Vec<u8> = (0..1024usize).map(|i| i as u8).collect();
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        zfs.link(root, b"crashsrc", root, b"crashdst", TXG).unwrap();
+        // "crash": drop the dataset; the device survives.
+        drop(zfs);
+        // Reopen (crash-replays the ZIL, idempotently).
+        let zfs2 = reopen(&mem);
+        assert_eq!(zfs2.lookup(root, b"crashsrc", TXG).unwrap(), zoid);
+        assert_eq!(zfs2.lookup(root, b"crashdst", TXG).unwrap(), zoid);
+        assert_eq!(zfs2.getattr(zoid, TXG).unwrap().st_nlink, 2);
+        assert_eq!(zfs2.read(zoid, 0, 1024, TXG).unwrap(), data);
+    }
+
+    #[test]
+    fn link_writes_to_the_shared_object_through_either_name() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"src", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.write(zoid, 0, &vec![0x11u8; 1024], TXG, 200).unwrap();
+        zfs.link(root, b"src", root, b"dst", TXG).unwrap();
+        // Overwrite through the second name; the first sees the change.
+        zfs.write(zoid, 0, &vec![0x22u8; 1024], TXG, 300).unwrap();
+        assert_eq!(zfs.read(zoid, 0, 1024, TXG).unwrap(), vec![0x22u8; 1024]);
     }
 }
