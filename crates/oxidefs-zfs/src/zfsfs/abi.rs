@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn fuid_roundtrip_and_byteswap_involution() {
-        let mut f = Fuid::from_foid(0x1234_5678);
+        let f = Fuid::from_foid(0x1234_5678);
         let bytes = f.to_bytes();
         assert_eq!(bytes.len(), 16);
         assert_eq!(Fuid::from_bytes(&bytes), f);
@@ -514,7 +514,7 @@ mod tests {
         h.zh.zh_replay_seq = 99;
         h.zh.set_log(crate::io::blkptr::BlkPtr::from_raw({
             let mut raw = crate::io::blkptr::BlkPtrRaw::ZERO;
-            raw.blk_dva[0].offset = 0x4000;
+            raw.blk_dva[0].word1 = 0x4000 >> crate::io::blkptr::SPA_MINBLOCKSHIFT;
             raw
         }));
         let bytes = h.to_bytes();

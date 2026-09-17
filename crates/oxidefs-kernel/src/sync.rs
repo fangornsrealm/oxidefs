@@ -20,8 +20,10 @@
 //!   `MutexGuard::expect` method is present as a no-op so that call
 //!   sites that do `lock().expect("...")` compile identically in both
 //!   std and no_std builds.
-//! * `Arc` does not support weak references (the MVP has no use case;
-//!   add `Weak` later if needed).
+//! * `Arc` supports weak references ([`Weak`] via [`Arc::downgrade`]),
+//!   matching `std::sync`'s strong/weak count semantics: a [`Weak`] does not
+//!   keep the pointee alive, and [`Weak::upgrade`] is `None` once the last
+//!   [`Arc`] is gone.
 //! * `Arc` does **not** implement `CoerceUnsized` (that is a nightly-only
 //!   stabilisation), so there is no *implicit* `Arc<Concrete>` →
 //!   `Arc<dyn Trait>` coercion.  Instead the conversion is **explicit and
@@ -75,6 +77,9 @@ pub struct Arc<T: ?Sized> {
 pub struct ArcInner<T: ?Sized> {
     /// Strong reference count (number of live `Arc<T>` values).
     count: AtomicUsize,
+    /// Weak reference count (number of live [`Weak`] values, plus one base
+    /// count held by the allocation itself — see [`Weak`]).
+    weak: AtomicUsize,
     /// The exact [`Layout`] the allocation was made with.
     ///
     /// Stored here — *before* the unsized `data` field — so that
@@ -118,16 +123,17 @@ impl<T: ?Sized> Drop for Arc<T> {
             // the drop are visible to the thread that frees the inner.
             let old = (*inner).count.fetch_sub(1, Ordering::Release);
             if old == 1 {
-                // Last reference: drop the pointee, then free the inner with
-                // the **exact layout it was allocated with** (stored in the
-                // header by [`Arc::new`]).  This is sound for unsized `T`
-                // (trait objects) because we never reconstruct the layout
-                // from the pointee at drop time — the layout we free with is
-                // byte-for-byte the one we allocated with.
+                // Last strong reference: drop the pointee, then release the
+                // allocation's base weak slot.  The allocation is freed here
+                // only when no [`Weak`] remains; otherwise the last
+                // [`Weak::drop`] frees it (the pointee is already dropped).
                 core::ptr::drop_in_place(&mut (*inner).data);
-                let dealloc_layout = (*inner).layout;
-                let ptr = inner as *mut u8;
-                alloc::alloc::dealloc(ptr, dealloc_layout);
+                let old_weak = (*inner).weak.fetch_sub(1, Ordering::Acquire);
+                if old_weak == 1 {
+                    let dealloc_layout = (*inner).layout;
+                    let ptr = inner as *mut u8;
+                    alloc::alloc::dealloc(ptr, dealloc_layout);
+                }
             }
         }
     }
@@ -187,20 +193,22 @@ impl<T> Arc<T> {
     /// Panics if the allocation fails (calls `alloc::handle_alloc_error`).
     #[must_use]
     pub fn new(value: T) -> Self {
-        // Compute the layout for `ArcInner<T>` = `AtomicUsize` + `Layout`
-        // + `T`.  We use `size_of_val` / `align_of_val` so this works for
-        // both Sized and unsized (`?Sized`) `T` (e.g. trait objects).  The
-        // resulting `layout` is the single source of truth for the
-        // allocation; it is stored in the header (`ArcInner::layout`) so
-        // that [`Arc::drop`] deallocates with exactly this layout.
+        // Compute the layout for `ArcInner<T>` = `AtomicUsize` + `AtomicUsize`
+        // + `Layout` + `T`.  We use `size_of_val` / `align_of_val` so this
+        // works for both Sized and unsized (`?Sized`) `T` (e.g. trait
+        // objects).  The resulting `layout` is the single source of truth
+        // for the allocation; it is stored in the header
+        // (`ArcInner::layout`) so that [`Arc::drop`] deallocates with
+        // exactly this layout.
         let data_layout = Layout::from_size_align(
             core::mem::size_of_val(&value),
             core::mem::align_of_val(&value),
         )
         .unwrap();
         let (mid, _) = Layout::new::<AtomicUsize>()
-            .extend(Layout::new::<Layout>())
+            .extend(Layout::new::<AtomicUsize>())
             .unwrap();
+        let (mid, _) = mid.extend(Layout::new::<Layout>()).unwrap();
         let (layout, _) = mid.extend(data_layout).unwrap();
         // SAFETY: `layout` is well-formed (non-zero size, valid
         // alignment for `ArcInner<T>`).  `handle_alloc_error` is called
@@ -218,6 +226,10 @@ impl<T> Arc<T> {
                 mem,
                 ArcInner {
                     count: AtomicUsize::new(1),
+                    // The base weak slot: keeps the allocation (but not the
+                    // pointee) alive so a [`Weak`] outlives the last [`Arc`],
+                    // and is released by the last [`Arc`] (see `Drop`).
+                    weak: AtomicUsize::new(1),
                     layout,
                     data: value,
                 },
@@ -243,6 +255,23 @@ impl<T: ?Sized> Arc<T> {
     pub fn strong_count(&self) -> usize {
         // SAFETY: see `deref`.
         unsafe { (*self.ptr.as_ptr()).count.load(Ordering::Acquire) }
+    }
+
+    /// Create a new [`Weak`] reference to this allocation (std
+    /// `Arc::downgrade` semantics): the [`Weak`] does not keep the pointee
+    /// alive, and keeps the allocation live so a later [`Weak::upgrade`]
+    /// fails cleanly (returning `None`) once the last strong reference is
+    /// gone.
+    ///
+    /// [`Weak::upgrade`]: crate::sync::Weak::upgrade
+    #[must_use]
+    pub fn downgrade(this: &Self) -> Weak<T> {
+        // SAFETY: `this.ptr` is a valid, live pointer to an `ArcInner<T>`.
+        unsafe {
+            let inner = this.ptr.as_ptr();
+            (*inner).weak.fetch_add(1, Ordering::Acquire);
+        }
+        Weak { ptr: this.ptr }
     }
 
     /// The exact [`Layout`] the allocation was made with (stored in the
@@ -309,6 +338,169 @@ impl<T: ?Sized> core::convert::AsRef<T> for Arc<T> {
 // matches this: `unsafe impl<T: ?Sized + Send + Sync> Send for Arc<T>`).
 unsafe impl<T: Send + Sync + ?Sized> Send for Arc<T> {}
 unsafe impl<T: Send + Sync + ?Sized> Sync for Arc<T> {}
+
+// ─────────────────────────────────────────────────────────────────────
+// Weak
+// ─────────────────────────────────────────────────────────────────────
+
+/// A weak reference to an [`Arc`] allocation (no_std equivalent of
+/// `std::sync::Weak`): does **not** keep the pointee alive.
+///
+/// Made by [`Arc::downgrade`].  While the last [`Arc`] is alive,
+/// [`Self::upgrade`] yields a fresh [`Arc`]; once it is gone, `upgrade`
+/// returns `None`.  The allocation (counts + layout header) outlives the
+/// last [`Arc`] by one weak count, so a [`Weak`] that survives the last
+/// strong reference is dropped safely.
+///
+/// # Safety
+///
+/// `Weak<T>` is `Send + Sync` when `T: Send + Sync` (std matches this).
+pub struct Weak<T: ?Sized> {
+    ptr: NonNull<ArcInner<T>>,
+}
+
+impl<T: ?Sized> Clone for Weak<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` is a valid, live pointer to an `ArcInner<T>`
+        // (a live `Weak` always keeps the allocation alive).
+        unsafe {
+            let inner = self.ptr.as_ptr();
+            let old = (*inner).weak.fetch_add(1, Ordering::Acquire);
+            debug_assert!(old != 0, "Weak::clone on freed inner");
+        }
+        Self { ptr: self.ptr }
+    }
+}
+
+impl<T: ?Sized> Drop for Weak<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` is a valid, live pointer to an `ArcInner<T>`.
+        unsafe {
+            let inner = self.ptr.as_ptr();
+            let old = (*inner).weak.fetch_sub(1, Ordering::Release);
+            if old == 1 {
+                // Last weak reference.  The allocation is freed only when the
+                // strong count is already zero — in which case the pointee
+                // was dropped by the last `Arc::drop` (whose base-weak
+                // release found this count non-zero and deferred the free).
+                // If the strong count is non-zero the allocation stays alive
+                // (its base weak slot is still held), so nothing to do.
+                if (*inner).count.load(Ordering::Acquire) == 0 {
+                    let dealloc_layout = (*inner).layout;
+                    let ptr = inner as *mut u8;
+                    alloc::alloc::dealloc(ptr, dealloc_layout);
+                }
+            }
+        }
+    }
+}
+
+impl<T: ?Sized> Weak<T> {
+    /// Build a new [`Weak`] wrapping `value`, with zero strong references
+    /// (std `Weak::new` semantics: [`Self::upgrade`] is immediately
+    /// `None`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the allocation fails (calls `alloc::handle_alloc_error`).
+    #[must_use]
+    pub fn new(value: T) -> Self
+    where
+        T: Sized,
+    {
+        // `ArcInner<T>` with the strong count zeroed.  Same layout
+        // derivation as [`Arc::new`] (so `Drop` frees with the right
+        // layout); the pointee is placed, then the weak count is left at
+        // its base 1 so this `Weak` alone can reclaim the allocation.
+        let data_layout = Layout::from_size_align(
+            core::mem::size_of_val(&value),
+            core::mem::align_of_val(&value),
+        )
+        .unwrap();
+        let (mid, _) = Layout::new::<AtomicUsize>()
+            .extend(Layout::new::<AtomicUsize>())
+            .unwrap();
+        let (mid, _) = mid.extend(Layout::new::<Layout>()).unwrap();
+        let (layout, _) = mid.extend(data_layout).unwrap();
+        // SAFETY: `layout` is well-formed (non-zero size, valid alignment
+        // for `ArcInner<T>`).
+        let mem = unsafe { alloc::alloc::alloc(layout) } as *mut ArcInner<T>;
+        if mem.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `mem` is a fresh, validly-aligned pointer; every field is
+        // written below, so no uninitialised memory is read.
+        unsafe {
+            core::ptr::write(
+                mem,
+                ArcInner {
+                    count: AtomicUsize::new(0),
+                    weak: AtomicUsize::new(1),
+                    layout,
+                    data: value,
+                },
+            );
+        }
+        Self {
+            ptr: NonNull::new(mem).expect("alloc returned non-null"),
+        }
+    }
+
+    /// Attempt to obtain an [`Arc`], checking that the pointee is still
+    /// alive (std `Weak::upgrade` semantics): `Some` while at least one
+    /// strong reference remains, `None` after the last [`Arc`] was dropped.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<Arc<T>> {
+        // SAFETY: `self.ptr` is a valid, live pointer to an `ArcInner<T>`.
+        unsafe {
+            let inner = self.ptr.as_ptr();
+            loop {
+                let old = (*inner).count.load(Ordering::Acquire);
+                if old == 0 {
+                    return None;
+                }
+                // The compare-exchange is what keeps this race-free against
+                // a concurrent last-`Arc` drop: if the strong count has
+                // already hit zero the CAS fails and we re-check, so we
+                // never resurrect a dropped pointee.
+                match (*inner).count.compare_exchange_weak(
+                    old,
+                    old + 1,
+                    Ordering::Acquire,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        // The strong reference we just took carries the
+                        // allocation's base weak slot (released by its own
+                        // `Arc::drop`), so release this `Weak`'s claim.
+                        (*inner).weak.fetch_sub(1, Ordering::Acquire);
+                        return Some(Arc { ptr: self.ptr });
+                    }
+                    Err(_) => continue,
+                }
+            }
+        }
+    }
+
+    /// Get the number of live strong references to this allocation.
+    #[must_use]
+    pub fn strong_count(&self) -> usize {
+        // SAFETY: see `upgrade`.
+        unsafe { (*self.ptr.as_ptr()).count.load(Ordering::Acquire) }
+    }
+
+    /// Get the number of live weak references to this allocation.
+    #[must_use]
+    pub fn weak_count(&self) -> usize {
+        // SAFETY: a live `Weak` keeps the allocation alive.
+        unsafe { (*self.ptr.as_ptr()).weak.load(Ordering::Acquire) }
+    }
+}
+
+// `?Sized` so `Weak<dyn Trait>` is `Send + Sync` when the trait is (std
+// matches this: `unsafe impl<T: ?Sized + Send + Sync> Send for Weak<T>`).
+unsafe impl<T: Send + Sync + ?Sized> Send for Weak<T> {}
+unsafe impl<T: Send + Sync + ?Sized> Sync for Weak<T> {}
 
 // ─────────────────────────────────────────────────────────────────────
 // Mutex (spinlock-based)
@@ -792,6 +984,103 @@ mod tests {
         unsafe {
             assert_eq!(*raw, 99);
         }
+    }
+
+    #[test]
+    fn weak_upgrade_while_strong_is_alive() {
+        let a = Arc::new(String::from("data"));
+        let w = Arc::downgrade(&a);
+        let u = w.upgrade().expect("strong ref alive");
+        assert_eq!(&*u, "data");
+        assert_eq!(a.strong_count(), 2);
+        drop(u);
+        assert_eq!(a.strong_count(), 1);
+    }
+
+    #[test]
+    fn weak_does_not_extend_lifetime() {
+        use core::sync::atomic::AtomicUsize;
+        use core::sync::atomic::Ordering as AtomOrdering;
+
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        struct DropCounter;
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, AtomOrdering::Relaxed);
+            }
+        }
+
+        let a = Arc::new(DropCounter);
+        let w = Arc::downgrade(&a);
+        assert_eq!(w.strong_count(), 1);
+        drop(a); // last strong ref: the pointee is dropped now…
+        assert_eq!(DROPPED.load(AtomOrdering::Relaxed), 1);
+        // …and the Weak survives but upgrades to `None`.
+        assert!(w.upgrade().is_none());
+        drop(w); // …last weak ref frees the allocation.
+        assert_eq!(DROPPED.load(AtomOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn weak_survives_last_arc_when_multiple_weak() {
+        let a = Arc::new(7u8);
+        let w1 = Arc::downgrade(&a);
+        let w2 = w1.clone();
+        // base slot + the two weaks.
+        assert_eq!(w1.weak_count(), 3);
+        drop(a);
+        // Both weaks still valid: none of them is the last one yet.
+        assert!(w1.upgrade().is_none());
+        drop(w1);
+        assert!(w2.upgrade().is_none());
+        drop(w2);
+    }
+
+    #[test]
+    fn weak_new_has_no_strong() {
+        let w = Weak::new(42u32);
+        assert!(w.upgrade().is_none());
+        assert_eq!(w.strong_count(), 0);
+        assert_eq!(w.weak_count(), 1);
+    }
+
+    #[test]
+    fn weak_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Weak<String>>();
+        assert_send_sync::<Weak<i32>>();
+    }
+
+    #[test]
+    fn concurrent_weak_upgrade_smoke() {
+        // Smoke test: clone/upgrade/drop the weak handles from many
+        // "threads" (simulated sequentially) without corrupting the
+        // refcounts or double-dropping the pointee.
+        use core::sync::atomic::AtomicUsize;
+        use core::sync::atomic::Ordering as AtomOrdering;
+
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        struct DropCounter;
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, AtomOrdering::Relaxed);
+            }
+        }
+
+        let a = Arc::new(DropCounter);
+        let mut weaks: Vec<_> = (0..16).map(|_| Arc::downgrade(&a)).collect();
+        for _ in 0..8 {
+            for w in weaks.iter() {
+                assert!(w.upgrade().is_some());
+            }
+        }
+        let _ = weaks.pop().unwrap().clone(); // a live Weak outliving the Arc
+        drop(a);
+        for w in weaks.iter() {
+            assert!(w.upgrade().is_none());
+        }
+        drop(weaks);
+        assert_eq!(DROPPED.load(AtomOrdering::Relaxed), 1);
     }
 
     #[test]

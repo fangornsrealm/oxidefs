@@ -61,9 +61,9 @@ use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult, Txg};
 
 use crate::arc::ArcCache;
-use crate::dmu::dnode::zio_err;
+use crate::dmu::dnode::{ot, zio_err, SPA_MAXBLOCKSIZE};
 use crate::dmu::objset::Objset;
-use crate::dmu::space::{DmuSuperblock, DATA_START, SUPERBLOCK_OFFSET};
+use crate::dmu::space::{DmuSuperblock, DATA_START, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
 use crate::io::api::zio_read_phys;
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
@@ -89,6 +89,19 @@ const NAME_ZAP_OBJ: u64 = 1;
 const NAME_ZAP_SALT: u64 = 0x603d95c6a909b2e5;
 /// The MOS block size (C `SPA_OLD_MAXBLOCKSIZE`).
 const MOS_BLOCKSIZE: u64 = 4096;
+/// The volume data object's bonus length (C "ZVOL" SA layout: `volsize` +
+/// `volblocksize`, 8 bytes each — the MVP's raw bonus, FINDINGS D2).
+const ZVOL_BONUS_LEN: usize = 16;
+
+/// The volume data object's bonus bytes: `{volsize, volblocksize}`, LE
+/// (FINDINGS D2 — the C-parity payload without the `sa_handle_phys_t`
+/// prefix this engine has no `sa` layout for).
+fn zvol_bonus(volsize: u64, volblocksize: u64) -> [u8; ZVOL_BONUS_LEN] {
+    let mut b = [0u8; ZVOL_BONUS_LEN];
+    b[0..8].copy_from_slice(&volsize.to_le_bytes());
+    b[8..16].copy_from_slice(&volblocksize.to_le_bytes());
+    b
+}
 /// The superblock read window (the serialized body is self-terminating; the
 /// tail is ignored on deserialize).
 const SUPERBLOCK_READ_SIZE: u64 = 256 * 1024;
@@ -343,6 +356,38 @@ impl DslPool {
         self.datasets.values().find(|d| d.name == name)
     }
 
+    // -- crate-internal accessors (the zvol layer's open→use→close) ------
+
+    /// The pool superblock (crate-internal: the Layer 9 volume read/write
+    /// path runs the same open→use→close dance over the pool's MOS).
+    #[must_use]
+    pub(crate) const fn sb(&self) -> &DmuSuperblock {
+        &self.sb
+    }
+
+    /// The ARC (crate-internal, see [`Self::sb`]).
+    #[must_use]
+    pub(crate) const fn arc(&self) -> &ArcCache {
+        &self.arc
+    }
+
+    /// The I/O backend (crate-internal, see [`Self::sb`]).
+    #[must_use]
+    pub(crate) const fn exec(&self) -> &DslExecutor {
+        &self.exec
+    }
+
+    /// Adopt the superblock a caller advanced over this pool's MOS (C
+    /// `dmu_objset_close`'s hand-off, the way [`Self::create_volume`] /
+    /// [`Self::write_dataset`] take `mos.close()` back). The Layer 9 volume
+    /// read/write path runs the same open→use→close dance over the pool's MOS
+    /// from the sibling `zvol` module; it hands the refreshed superblock
+    /// (the advanced allocator cursor) back through this so the pool's space
+    /// accounting stays in step with the durable state.
+    pub(crate) fn adopt_superblock(&mut self, sb: DmuSuperblock) {
+        self.sb = sb;
+    }
+
     /// The last txg that completed a [`Self::sync`] ([`Txg::INITIAL`] until
     /// the first one).
     #[must_use]
@@ -479,10 +524,122 @@ impl DslPool {
         Ok(())
     }
 
+    /// Create a volume dataset (C `zvol_create` → `dsl_dataset_create` with
+    /// `DS_CREATE_ZVOL` + `dsl_dataset_diduse_space(ds, vsize)`, PLAN
+    /// §4.5): the **whole** `volsize` is reserved up front (not just what
+    /// gets written), the volume's data object is allocated with
+    /// `dblksz == volblocksize` (C `dn_datablkszsec`), `dn_type ==
+    /// DMU_OT_ZVOL`, and the 16-byte bonus `{volsize, volblocksize}`
+    /// (FINDINGS D2), and the dataset's [`DslDataset::vol_obj`] link and
+    /// the `volsize` / `volblocksize` props are persisted in its block 0.
+    /// Returns the dataset's dsobj.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name; `volsize` is zero
+    ///   or not a multiple of `volblocksize`; `volblocksize` is not a power
+    ///   of two in `[MIN_BLKSIZE, SPA_MAXBLOCKSIZE]`;
+    /// - [`Error::AlreadyExists`] — the dataset exists;
+    /// - [`Error::DatasetNotFound`] — the parent does not;
+    /// - [`Error::NoSpaceLeft`] — the pool cannot hold the full reservation;
+    /// - the mapped ZIO error on a write failure.
+    pub fn create_volume(
+        &mut self,
+        name: &str,
+        volsize: u64,
+        volblocksize: u64,
+        txg: Txg,
+    ) -> OxideResult<u64> {
+        if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+            return Err(Error::InvalidArgument);
+        }
+        // C `zvol_create`'s validation (zvol.c): a non-zero size that is a
+        // multiple of the block size; a power-of-two block size in range.
+        if volsize == 0
+            || volsize % volblocksize != 0
+            || !volblocksize.is_power_of_two()
+            || volblocksize < MIN_BLKSIZE
+            || volblocksize > SPA_MAXBLOCKSIZE
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let full_name = format!("{}/{}", self.name, name);
+        if self.datasets.values().any(|d| d.name == full_name) {
+            return Err(Error::AlreadyExists);
+        }
+        let (parent_name, _segment) = full_name
+            .rsplit_once('/')
+            .expect("a joined name always has a slash");
+        let parent = self
+            .datasets
+            .values()
+            .find(|d| d.name == parent_name)
+            .ok_or(Error::DatasetNotFound)?;
+        let parent_dsobj = parent.dsobj;
+
+        // PLAN §4.5: reserve the whole volume up front (C
+        // `dsl_dataset_willuse_space(ds, vsize)`; the fresh dataset's
+        // quota is zero, so the pool check is the binding one).
+        if volsize > self.space_available() {
+            return Err(Error::NoSpaceLeft);
+        }
+
+        let dsobj = self.mos_next_object();
+        let volobj = dsobj + 1; // object ids are unique and never reused
+
+        let mut ds = DslDataset::new(dsobj, full_name.clone(), 0, txg, self.next_guid());
+        ds.dd.dd_parent_obj = parent_dsobj;
+        ds.props
+            .set("mountpoint", DslPropValue::Str("none".to_string()))?;
+        ds.props.set("volsize", DslPropValue::Int(volsize))?;
+        ds.props
+            .set("volblocksize", DslPropValue::Int(volblocksize))?;
+        ds.vol_obj = volobj;
+
+        // Register before the durable work so the C
+        // `dsl_dataset_diduse_space(ds, vsize)` reservation (used ==
+        // volsize from birth) rides on the lookup, and the block-0 write
+        // below serializes the post-reservation accounting.
+        self.datasets.insert(dsobj, ds);
+        self.diduse_space(dsobj, volsize);
+
+        // Durable: (1) the volume data object (dnode record + superblock),
+        // (2) the dataset's block 0, (3) the name-map entry last (C
+        // `dsl_dataset_create_sync`'s order — the name is the
+        // commit point).
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        mos.create_object(
+            volobj,
+            volblocksize,
+            ot::ZVOL,
+            ot::UINT64_OTHER,
+            &zvol_bonus(volsize, volblocksize),
+            txg,
+            &self.exec,
+        )?;
+        let block = self
+            .datasets
+            .get(&dsobj)
+            .expect("just inserted")
+            .header_bytes();
+        mos.write(dsobj, 0, block, txg, &self.arc, &self.exec)?;
+        self.sb = mos.close();
+
+        if let Err(e) = self.name_add(&full_name, dsobj, txg) {
+            // Roll back the in-memory half (the durable half is an orphan
+            // MOS object, the same class as a crashed `create_dataset` —
+            // the sweep is the `DS_FLAG_INCONSISTENT` case).
+            self.datasets.remove(&dsobj);
+            self.undirty_space(volsize);
+            return Err(e);
+        }
+        Ok(dsobj)
+    }
+
     /// Resolve a caller name to its full form (C `zfs_dataset_*`'s name
     /// handling): the pool name and anything under it is taken as-is;
     /// anything else is relative to the pool root.
-    fn resolve_name(&self, name: &str) -> OxideResult<String> {
+    pub fn resolve_name(&self, name: &str) -> OxideResult<String> {
         if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
             return Err(Error::InvalidArgument);
         }
@@ -553,11 +710,16 @@ impl DslPool {
         self.free_dataset(full_name, dsobj, txg)
     }
 
-    /// Reclaim one dataset: the name-map entry, then the MOS object, then
-    /// the in-memory map (C `dsl_destroy_sync`'s durable order).
+    /// Reclaim one dataset: the name-map entry, then the MOS objects (a
+    /// volume's data object first — child before parent, C order), then the
+    /// in-memory map (C `dsl_destroy_sync`'s durable order).
     fn free_dataset(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        let vol_obj = self.datasets.get(&dsobj).map(|d| d.vol_obj).unwrap_or(0);
         self.name_remove(full_name, txg)?;
         let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        if vol_obj != 0 {
+            mos.free_object(vol_obj, txg, &self.arc, &self.exec)?;
+        }
         mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
         self.sb = mos.close();
         self.datasets.remove(&dsobj);
@@ -857,6 +1019,272 @@ mod tests {
             DslPropValue::Str("/a".to_string())
         );
         assert_eq!(user_get_holds(&pool2, root).expect("holds"), holds_before);
+    }
+
+    #[test]
+    fn release_clears_persisted_hold() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        pool.create_dataset("a", TXG).expect("create a");
+        let dsobj = pool.dataset_by_name("tank/a").expect("tank/a").dsobj;
+        user_hold(&mut pool, dsobj, "h", 123, TXG).expect("hold");
+        let _sb = pool.close();
+
+        // Reopen: the hold persists and destroy is EBUSY.
+        let mut pool2 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("open");
+        assert_eq!(user_get_holds(&pool2, dsobj).expect("holds").len(), 1);
+        assert!(
+            matches!(
+                pool2.destroy_dataset("tank/a", TXG, false),
+                Err(Error::TemporarilyUnavailable)
+            ),
+            "a held dataset is busy"
+        );
+        user_release(&mut pool2, dsobj, "h", TXG).expect("release");
+        let _sb = pool2.close();
+
+        // Reopen: the release persisted, so destroy now succeeds.
+        let mut pool3 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        assert!(
+            user_get_holds(&pool3, dsobj).expect("holds").is_empty(),
+            "the release must persist across a reopen"
+        );
+        pool3
+            .destroy_dataset("tank/a", TXG, false)
+            .expect("destroy after release");
+    }
+
+    // -- volumes (Layer 9, PLAN §4.5) --------------------------------------
+
+    #[test]
+    fn create_volume_reserves_and_links() {
+        let mut pool = make_pool();
+        let avail_before = pool.space_available();
+        let volsize: u64 = 1 << 20;
+        let volblocksize: u64 = 64 * 1024;
+        let dsobj = pool
+            .create_volume("vol", volsize, volblocksize, TXG)
+            .expect("create volume");
+        let ds = pool.dataset(dsobj).expect("volume dataset");
+        assert_eq!(ds.name, "tank/vol");
+        assert_eq!(ds.prop_type(), "volume");
+        assert_eq!(
+            ds.vol_obj,
+            dsobj + 1,
+            "the volume object is the next MOS object"
+        );
+        assert_eq!(
+            ds.props.get("mountpoint").expect("mountpoint"),
+            DslPropValue::Str("none".to_string())
+        );
+        assert_eq!(ds.props.get_integer("volsize").expect("volsize"), volsize);
+        assert_eq!(
+            ds.props.get_integer("volblocksize").expect("volblocksize"),
+            volblocksize
+        );
+        // The C `dsl_dataset_diduse_space(ds, vsize)`: used == volsize
+        // from birth.
+        assert_eq!(ds.prop_used(), volsize);
+        assert_eq!(ds.prop_refer(), volsize);
+        // The whole reservation is subtracted from the available space.
+        assert!(pool.space_available() <= avail_before - volsize);
+    }
+
+    #[test]
+    fn create_volume_validates() {
+        let mut pool = make_pool();
+        let blksz: u64 = 64 * 1024;
+        // A size that is not a multiple of the block size (C → EINVAL).
+        assert!(
+            matches!(
+                pool.create_volume("v1", (1 << 20) + 1, blksz, TXG),
+                Err(Error::InvalidArgument)
+            ),
+            "a non-multiple volsize is rejected"
+        );
+        // A non-power-of-two block size (C → EINVAL).
+        assert!(
+            matches!(
+                pool.create_volume("v2", 1 << 20, 60 * 1024, TXG),
+                Err(Error::InvalidArgument)
+            ),
+            "a non-power-of-two volblocksize is rejected"
+        );
+        // A zero size.
+        assert!(
+            matches!(
+                pool.create_volume("v3", 0, blksz, TXG),
+                Err(Error::InvalidArgument)
+            ),
+            "a zero volsize is rejected"
+        );
+        // A missing parent (C → ENOENT).
+        assert!(
+            matches!(
+                pool.create_volume("a/b/vol", 1 << 20, blksz, TXG),
+                Err(Error::DatasetNotFound)
+            ),
+            "a missing parent is rejected"
+        );
+        // A duplicate name (C → EEXIST).
+        pool.create_volume("vol", 1 << 20, blksz, TXG)
+            .expect("create");
+        assert!(
+            matches!(
+                pool.create_volume("vol", 1 << 20, blksz, TXG),
+                Err(Error::AlreadyExists)
+            ),
+            "a duplicate is rejected"
+        );
+        // A reservation the pool cannot hold (C → ENOSPC).
+        assert!(
+            matches!(
+                pool.create_volume("big", 16 << 20, blksz, TXG),
+                Err(Error::NoSpaceLeft)
+            ),
+            "an over-sized reservation is rejected"
+        );
+    }
+
+    #[test]
+    fn close_and_open_roundtrip_preserves_volume() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        let dsobj = pool
+            .create_volume("vol", 1 << 20, 64 * 1024, TXG)
+            .expect("create volume");
+        // One volume block of data (the data path through the MOS).
+        {
+            let mut mos = Objset::open(
+                pool.sb().clone(),
+                pool.arc(),
+                MOS_OBJSET_ID,
+                TXG,
+                pool.exec(),
+            )
+            .expect("mos");
+            let data = vec![0x5A; 64 * 1024];
+            mos.write(dsobj + 1, 0, data, TXG, pool.arc(), pool.exec())
+                .expect("write");
+        }
+        let _sb = pool.close();
+
+        let pool2 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        let ds2 = pool2
+            .dataset_by_name("tank/vol")
+            .expect("the volume survives a reopen");
+        assert_eq!(ds2.dsobj, dsobj);
+        assert_eq!(ds2.vol_obj, dsobj + 1, "the link survives");
+        assert_eq!(ds2.prop_type(), "volume");
+        assert_eq!(ds2.props.get_integer("volsize").expect("volsize"), 1 << 20);
+        // The data survives too.
+        let mut mos = Objset::open(
+            pool2.sb().clone(),
+            pool2.arc(),
+            MOS_OBJSET_ID,
+            TXG,
+            pool2.exec(),
+        )
+        .expect("mos");
+        let back = mos
+            .read(ds2.vol_obj, 0, TXG, pool2.arc(), pool2.exec())
+            .expect("read");
+        assert_eq!(back, vec![0x5A; 64 * 1024]);
+    }
+
+    #[test]
+    fn destroy_volume_frees_the_vol_obj() {
+        let mut pool = make_pool();
+        let used_before = pool.used_space();
+        let dsobj = pool
+            .create_volume("vol", 1 << 20, 64 * 1024, TXG)
+            .expect("create volume");
+        let volobj = dsobj + 1;
+        // Four real data blocks.
+        {
+            let mut mos = Objset::open(
+                pool.sb().clone(),
+                pool.arc(),
+                MOS_OBJSET_ID,
+                TXG,
+                pool.exec(),
+            )
+            .expect("mos");
+            for i in 0..4u64 {
+                mos.write(
+                    volobj,
+                    i,
+                    vec![i as u8; 64 * 1024],
+                    TXG,
+                    pool.arc(),
+                    pool.exec(),
+                )
+                .expect("write");
+            }
+            // Adopt the durable superblock the writes advanced (the four
+            // blocks were allocated out of the MOS copy, not this pool's).
+            pool.sb = mos.close();
+        }
+        let used_with_data = pool.used_space();
+        assert!(
+            used_with_data >= used_before + 4 * 64 * 1024,
+            "the blocks are allocated"
+        );
+
+        pool.destroy_dataset("vol", TXG, false).expect("destroy");
+        assert!(pool.dataset_by_name("tank/vol").is_none());
+        // The volume data object is gone from MOS.
+        let mut mos = Objset::open(
+            pool.sb().clone(),
+            pool.arc(),
+            MOS_OBJSET_ID,
+            TXG,
+            pool.exec(),
+        )
+        .expect("mos");
+        assert!(
+            matches!(
+                mos.read(volobj, 0, TXG, pool.arc(), pool.exec()),
+                Err(Error::NotFound)
+            ),
+            "the volume object is freed"
+        );
+        assert!(
+            pool.used_space() < used_with_data,
+            "the written blocks are reclaimed"
+        );
     }
 
     #[test]

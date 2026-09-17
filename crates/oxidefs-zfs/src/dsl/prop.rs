@@ -178,6 +178,16 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
     },
+    DslPropDesc {
+        name: "volsize",
+        kind: DslPropKind::Int,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "volblocksize",
+        kind: DslPropKind::Int,
+        default: DslPropDefault::Int(0),
+    },
 ];
 
 /// Look up a known property descriptor (C `dsl_prop_get`'s registry lookup),

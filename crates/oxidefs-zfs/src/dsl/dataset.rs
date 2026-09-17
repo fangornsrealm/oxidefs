@@ -81,6 +81,11 @@ pub struct DslDataset {
     pub snapnames: BTreeMap<String, u64>,
     /// The deadlist (C `ds_deadlist`; MVP: the header extras).
     pub deadlist: Deadlist,
+    /// The volume's data object (Layer 9, PLAN §4.5): `0` for a filesystem
+    /// dataset, otherwise the MOS object whose dnode carries the volume
+    /// (the `dblksz == volblocksize` blocks are the volume blocks). MVP:
+    /// the header extras.
+    pub vol_obj: u64,
 
     // -- refcounts (C `ds_hold` / `ds_long_holds` / `ds_own`) ------------
     holds: usize,
@@ -117,6 +122,7 @@ impl DslDataset {
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            vol_obj: 0,
             holds: 0,
             long_holds: 0,
             owner: false,
@@ -278,10 +284,16 @@ impl DslDataset {
 
     // -- derived property values (C `dsl_prop_get` derived resolvers) ------
 
-    /// `type` — the dataset type (MVP: always `filesystem`).
+    /// `type` — the dataset type (C `dsl_dataset_type`): a volume (a
+    /// non-zero [`Self::vol_obj`]) reports `"volume"`, everything else
+    /// `"filesystem"`.
     #[must_use]
-    pub const fn prop_type(&self) -> &'static str {
-        "filesystem"
+    pub fn prop_type(&self) -> &'static str {
+        if self.vol_obj != 0 {
+            "volume"
+        } else {
+            "filesystem"
+        }
     }
 
     /// `creation` — the creation time (seconds, C `ds_creation_time`).
@@ -351,6 +363,10 @@ impl DslDataset {
         v.extend_from_slice(&(dl.len() as u64).to_le_bytes());
         v.extend_from_slice(&dl);
 
+        // The volume link (Layer 9): last, so pre-existing (zero-padded)
+        // block-0 images read as `vol_obj == 0` — a filesystem dataset.
+        v.extend_from_slice(&self.vol_obj.to_le_bytes());
+
         v.resize(DSL_DATASET_BLOCKSIZE as usize, 0);
         v
     }
@@ -377,6 +393,7 @@ impl DslDataset {
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            vol_obj: 0,
             holds: 0,
             long_holds: 0,
             owner: false,
@@ -388,7 +405,8 @@ impl DslDataset {
         Ok(ds)
     }
 
-    /// Parse the extras section (props / userholds / snapnames / deadlist).
+    /// Parse the extras section (props / userholds / snapnames / deadlist /
+    /// the volume link).
     fn deserialize_extras(&mut self, bytes: &[u8]) -> OxideResult<()> {
         let mut r = Reader::new(bytes)?;
 
@@ -415,6 +433,9 @@ impl DslDataset {
         let dl_len = r.u64()? as usize;
         let dl = r.take(dl_len)?;
         self.deadlist = Deadlist::deserialize(dl)?;
+
+        // The volume link (a zero-padded pre-vol_obj image reads as 0).
+        self.vol_obj = r.u64()?;
         Ok(())
     }
 
@@ -596,6 +617,44 @@ mod tests {
             super::super::prop::DslPropValue::Int(10 * 1024 * 1024)
         );
         assert_eq!(d2.dd.dd_used_bytes, 4096);
+    }
+
+    #[test]
+    fn volume_dataset_roundtrip_preserves_vol_obj() {
+        let mut d = ds("tank/vol");
+        d.vol_obj = 9;
+        d.props
+            .set("volsize", super::super::prop::DslPropValue::Int(1 << 20))
+            .unwrap();
+        d.props
+            .set(
+                "volblocksize",
+                super::super::prop::DslPropValue::Int(64 * 1024),
+            )
+            .unwrap();
+        d.props
+            .set(
+                "mountpoint",
+                super::super::prop::DslPropValue::Str("none".into()),
+            )
+            .unwrap();
+        let block = d.header_bytes();
+
+        let d2 = DslDataset::from_block(7, "tank/vol".to_string(), &block).unwrap();
+        assert_eq!(d2.vol_obj, 9, "the volume link must survive");
+        assert_eq!(d2.prop_type(), "volume");
+        assert_eq!(
+            d2.header_bytes(),
+            block,
+            "the round-trip must be byte-identical"
+        );
+
+        // A filesystem dataset (no volume) still reports the old type.
+        let plain = ds("tank/data");
+        let block = plain.header_bytes();
+        let p2 = DslDataset::from_block(8, "tank/data".to_string(), &block).unwrap();
+        assert_eq!(p2.vol_obj, 0);
+        assert_eq!(p2.prop_type(), "filesystem");
     }
 
     #[test]

@@ -19,6 +19,10 @@ oxidefs-ioctl = { workspace = true }
 oxidefs-kernel = { workspace = true }
 oxidefs-safe = { workspace = true }
 
+# The ZFS engine (Layer 8/9: ZPL + ZVOL) that the file-backed `engine` module
+# bridges to. Only used from the `#[cfg(not(feature = "no_std"))]` engine path.
+oxidefs-zfs = { workspace = true }
+
 libc = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
@@ -28,3 +32,4 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }
+tempfile = { workspace = true }

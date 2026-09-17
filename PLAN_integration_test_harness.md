@@ -2,7 +2,10 @@
 
 > Part 8 of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §8).
 > This is the **shared verification harness** every K-phase gate references.
-> `tests/parity/` is currently empty — this is the first content.
+> **Status (2026-09-17): D01–D04 implemented and green on both backends**
+> (live OpenZFS + engine, `make parity`). I01/I02 remain K8-blocked
+> (C-ZFS on-disk binary compat + kernel-module swap) and self-skip under
+> `--interop`.
 
 ---
 
@@ -76,7 +79,11 @@ make parity [BACKEND=zfs|oxide] [--interop]
   loop devices are wiped on cleanup.
 
 **Notes**
-- `tests/parity/` currently contains no tests — this document is the first content.
+- **Implemented (2026-09-17):** D01–D04 — `run.sh` (driver: zfs → live
+  OpenZFS over a root-owned loop vdev + altroot; oxide → engine under
+  `OFS_ROOT`), `d01_create.sh`, `d02_list.sh`, `d03_destroy.sh`,
+  `d04_mount_io.sh`, `lib.sh` (shared helpers + assertions). Both backends
+  PASS; I01/I02 self-skip under `--interop` (K8 prerequisites).
 - Normalization for output diffs: mask `uuid`, `path`, `serial` (and any
   txg-dependent counters) before comparing, so the same logical pool matches across
   backends.

@@ -9,12 +9,16 @@
 //! - `ofs clone`     – clone a snapshot into a new writable dataset
 //! - `ofs send`      – build a send-stream descriptor (full / incremental)
 //! - `ofs receive`   – build a receive-stream descriptor
+//! - `ofs hold`      – hold a snapshot tag on a dataset (engine mode)
+//! - `ofs release`   – release a held tag (engine mode)
+//! - `ofs fs`        – ZPL file I/O: format / create / write / read / rm /
+//!                     rmdir / mv / ls / stat (engine mode)
 //!
-//! Each command validates its inputs against the `oxidefs-core` dataset
-//! model and emits a structured `CommandDescriptor` (the `IocCmd` name, its
-//! numeric `ZFS_IOC_*` code, and a JSON payload) that the Phase-3 FUSE /
-//! kernel backend can dispatch verbatim.  This mirrors the design of the
-//! `opool` pool-management CLI.
+//! With `OFS_ROOT` set, the dataset commands (`create` / `list` /
+//! `destroy` / `hold` / `release` / `fs`) drive the real ZFS engine
+//! (`oxidefs-fuse::engine`); otherwise they keep the wire-parity (live
+//! `zfs`) / descriptor behavior — the path the byte-parity contract tests
+//! exercise.  This mirrors the design of the `opool` pool-management CLI.
 
 use std::process::ExitCode;
 
@@ -23,7 +27,7 @@ use clap::{Parser, Subcommand};
 use oxidefs_core::dataset::{CloneInfo, DatasetType, ReceiveParams, SendParams, SnapshotInfo};
 use oxidefs_core::format::zfs_nicenum;
 use oxidefs_core::pool::PoolConfig;
-use oxidefs_core::DatasetId;
+use oxidefs_core::{DatasetId, Error, OxideResult, Txg};
 use oxidefs_ioctl::{
     IocCmd, ZFS_IOC_CLONE, ZFS_IOC_CREATE, ZFS_IOC_DESTROY, ZFS_IOC_SEND, ZFS_IOC_SNAPSHOT,
 };
@@ -168,6 +172,151 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+
+    /// Hold a snapshot tag on a dataset (engine mode, `OFS_ROOT`).
+    Hold {
+        /// The hold tag.
+        tag: String,
+
+        /// The dataset to hold.
+        dataset: String,
+    },
+
+    /// Release a held tag from a dataset (engine mode, `OFS_ROOT`).
+    Release {
+        /// The tag to release.
+        tag: String,
+
+        /// The dataset holding the tag.
+        dataset: String,
+    },
+
+    /// Drive the ZPL file-system I/O surface (engine mode, `OFS_ROOT`).
+    Fs {
+        /// The I/O operation.
+        #[command(subcommand)]
+        op: FsOp,
+    },
+}
+
+/// ZPL I/O operations — the D04 data plane over a ZPL dataset vdev under
+/// the engine root (`<root>/fs/<name>.vdev`, one vdev per dataset).
+#[derive(Subcommand, Debug)]
+enum FsOp {
+    /// Create a fresh ZPL dataset vdev (C `zfs create` + first mount).
+    Format {
+        /// The dataset name (e.g. `tank/data`).
+        dataset: String,
+
+        /// The vdev size (e.g. `8M`, `10M`).
+        #[arg(long = "size", value_name = "SIZE", default_value = "8M")]
+        size: String,
+    },
+
+    /// Create an empty regular file at `path`.
+    Create {
+        /// The dataset name.
+        dataset: String,
+
+        /// The file path (dataset-root-relative).
+        path: String,
+    },
+
+    /// Create an empty directory at `path`.
+    Mkdir {
+        /// The dataset name.
+        dataset: String,
+
+        /// The directory path (dataset-root-relative).
+        path: String,
+    },
+
+    /// Write data to the file at `path`.
+    Write {
+        /// The dataset name.
+        dataset: String,
+
+        /// The file path (dataset-root-relative).
+        path: String,
+
+        /// Literal data to write.
+        #[arg(short = 'd', long)]
+        data: Option<String>,
+
+        /// Read the data to write from this file.
+        #[arg(short = 'f', long)]
+        file: Option<String>,
+
+        /// Byte offset of the write (default 0).
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+    },
+
+    /// Read the file at `path` (bytes to stdout).
+    Read {
+        /// The dataset name.
+        dataset: String,
+
+        /// The file path (dataset-root-relative).
+        path: String,
+
+        /// Byte offset to start reading (default 0).
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+
+        /// Number of bytes to read (default: to end of file).
+        #[arg(long)]
+        len: Option<u64>,
+    },
+
+    /// Remove the file at `path`.
+    Rm {
+        /// The dataset name.
+        dataset: String,
+
+        /// The file path (dataset-root-relative).
+        path: String,
+    },
+
+    /// Remove the empty directory at `path`.
+    Rmdir {
+        /// The dataset name.
+        dataset: String,
+
+        /// The directory path (dataset-root-relative).
+        path: String,
+    },
+
+    /// Rename `src` to `dst` (both dataset-root-relative).
+    Mv {
+        /// The dataset name.
+        dataset: String,
+
+        /// The source path (dataset-root-relative).
+        src: String,
+
+        /// The destination path (dataset-root-relative).
+        dst: String,
+    },
+
+    /// List the entries of the directory at `path` (sorted by name).
+    Ls {
+        /// The dataset name.
+        dataset: String,
+
+        /// The directory (default: the dataset root).
+        #[arg(default_value = "/")]
+        path: String,
+    },
+
+    /// Show the attributes of the entry at `path`.
+    Stat {
+        /// The dataset name.
+        dataset: String,
+
+        /// The path (dataset-root-relative).
+        path: String,
+    },
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -272,6 +421,9 @@ fn run(cli: &Cli) -> Result<()> {
             cli.json,
             cli.mount.as_deref(),
         ),
+        Command::Hold { tag, dataset } => cmd_hold(tag, dataset),
+        Command::Release { tag, dataset } => cmd_release(tag, dataset),
+        Command::Fs { op } => cmd_fs(op),
     }
 }
 
@@ -306,6 +458,13 @@ fn dispatch_via_fuse(cmd: IocCmd, desc: &CommandDescriptor, json: bool) -> Resul
 // ─────────────────────────────────────────────────────────────────────
 // Validation / helpers
 // ─────────────────────────────────────────────────────────────────────
+
+/// Engine mode is active when the caller points `OFS_ROOT` at the engine
+/// root (the Layer-8/9 bridge).  When unset the CLI stays in the wire-parity
+/// (live `zfs`) backend — the path the byte-parity contract tests exercise.
+fn engine_mode() -> bool {
+    std::env::var_os("OFS_ROOT").is_some()
+}
 
 /// Validate a full dataset name (`pool/...`, optionally `@tag` for
 /// snapshots).  The pool component must be a valid pool name and the name
@@ -435,6 +594,56 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         return dispatch_via_fuse(IocCmd::Create, &desc, json);
     }
 
+    // Engine path (C `zfs create` — silent on success): active when
+    // `OFS_ROOT` names the engine root.  The dataset is created inside the
+    // named pool (C `zfs create tank/data` / `zfs create -V -s <size>`).
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+        let pool_name = name.split('/').next().unwrap_or(name);
+        let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            Ok(pool) => pool,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    oxidefs_fuse::engine::error_message("create", name, &e)
+                );
+                std::process::exit(1);
+            }
+        };
+        // `create_dataset` / `create_volume` take the name relative to the
+        // pool (they prepend the pool name themselves); the caller's name
+        // is kept for the error wording.
+        let rel = name.strip_prefix(&format!("{pool_name}/")).unwrap_or(name);
+        let res = if volume {
+            let size = size_bytes.expect("--volume requires --size (validated above)");
+            // C ZFS: `volblocksize` is a power of two ≤ `volsize` (default 4 KiB).
+            let mut volblocksize = oxidefs_fuse::engine::Pool::default_volblocksize();
+            while volblocksize > size {
+                volblocksize >>= 1;
+            }
+            pool.create_volume(rel, size, volblocksize, Txg::MINIMUM)
+                .map(|_| ())
+        } else {
+            pool.create_dataset(rel, Txg::MINIMUM)
+        };
+        match res {
+            Ok(()) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                }
+                // C `zfs create`: silent on success.
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    oxidefs_fuse::engine::error_message("create", name, &e)
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -561,6 +770,107 @@ fn cmd_list(
         dataset.iter().cloned().collect()
     };
 
+    // Engine path (C `zfs list`): active when `OFS_ROOT` names the engine
+    // root.  Every registered pool's datasets (or the named ones) render
+    // through the same `zfs list` table renderer as the wire-parity path.
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+        let pools: Vec<String> = if names.is_empty() {
+            oxidefs_fuse::engine::registered_pools(&root)
+        } else {
+            let mut pools: Vec<String> = names
+                .iter()
+                .map(|n| n.split('/').next().unwrap_or(n).to_string())
+                .collect();
+            pools.sort();
+            pools.dedup();
+            pools
+        };
+
+        if pools.is_empty() {
+            // C `zfs list` with no datasets: no table, message to stderr, rc 0.
+            eprintln!("no datasets available");
+            return Ok(());
+        }
+
+        // Selection: positional dataset names match exactly; `--pool`
+        // selects that pool's whole subtree; neither selects every row.
+        let by_name = !names.is_empty() && !dataset.is_empty();
+        let by_pool = !names.is_empty() && dataset.is_empty() && pool.is_some();
+
+        let mut rows: Vec<oxidefs_fuse::engine::DatasetRow> = Vec::new();
+        for p in &pools {
+            let pool_rows = match oxidefs_fuse::engine::Pool::open(&root, p, Txg::MINIMUM) {
+                Ok(pool) => oxidefs_fuse::engine::dataset_rows(&pool),
+                Err(_) => {
+                    if by_pool {
+                        // C `zfs list <pool>` on a missing pool.
+                        eprintln!("cannot open '{p}': dataset does not exist");
+                        std::process::exit(1);
+                    }
+                    continue;
+                }
+            };
+            rows.extend(
+                pool_rows
+                    .into_iter()
+                    .filter(|r| !by_name || names.iter().any(|n| n == &r.name)),
+            );
+        }
+
+        // Named datasets that matched no row are an error (C `zfs list`);
+        // the found rows still go to stdout first.
+        let missing: Vec<String> = if by_name {
+            names
+                .iter()
+                .filter(|n| !rows.iter().any(|r| &r.name == *n))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if rows.is_empty() && missing.is_empty() {
+            eprintln!("no datasets available");
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            // C `zfs list` lists in name order.
+            let mut rows = rows;
+            rows.sort_by(|a, b| a.name.cmp(&b.name));
+            if json {
+                let list: Vec<serde_json::Value> = rows
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "name": r.name,
+                            "type": r.r#type,
+                            "used": r.used,
+                            "available": r.available,
+                            "referenced": r.referenced,
+                            "mountpoint": r.mountpoint,
+                            "origin": r.origin,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                let cells: Vec<Vec<String>> =
+                    rows.iter().map(|r| engine_row_cells(r, &columns)).collect();
+                print!(
+                    "{}",
+                    oxidefs_user::dataset::render_dataset_list(&cells, &columns)
+                );
+            }
+        }
+        if !missing.is_empty() {
+            for n in &missing {
+                eprintln!("cannot open '{n}': dataset does not exist");
+            }
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let mut datasets: Vec<oxidefs_user::DatasetInfo> = Vec::new();
     let mut had_error = false;
     if names.is_empty() {
@@ -670,6 +980,27 @@ fn altroot_of(
     value
 }
 
+/// Map one engine [`oxidefs_fuse::engine::DatasetRow`] to the requested
+/// `zfs list` cells (in column order).
+fn engine_row_cells(
+    row: &oxidefs_fuse::engine::DatasetRow,
+    columns: &[oxidefs_user::dataset::ListColumn],
+) -> Vec<String> {
+    columns
+        .iter()
+        .map(|col| match col.header {
+            "NAME" => row.name.clone(),
+            "TYPE" => row.r#type.clone(),
+            "USED" => zfs_nicenum(row.used),
+            "AVAIL" => zfs_nicenum(row.available),
+            "REFER" => zfs_nicenum(row.referenced),
+            "MOUNTPOINT" => row.mountpoint.clone(),
+            "ORIGIN" => row.origin.clone(),
+            _ => "-".to_string(),
+        })
+        .collect()
+}
+
 fn cmd_destroy(
     name: &str,
     recursive: bool,
@@ -695,6 +1026,70 @@ fn cmd_destroy(
         return dispatch_via_fuse(IocCmd::Destroy, &desc, json);
     }
 
+    // Engine path (C `zfs destroy` — silent on success): active when
+    // `OFS_ROOT` names the engine root.  The pool root, a held dataset,
+    // and (without `-R`) a non-empty dataset are all refused with the
+    // OpenZFS wording (EPEM / EBUSY).
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+        let pool_name = name.split('/').next().unwrap_or(name);
+        let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            Ok(pool) => pool,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    oxidefs_fuse::engine::error_message("destroy", name, &e)
+                );
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = pool.destroy_dataset(name, Txg::MINIMUM, recursive || force) {
+            // Distinguish the refusal causes with the OpenZFS wording (C
+            // `zfs destroy`): the pool root reads "operation does not apply
+            // to pools" (EPERM); a live hold reads "dataset is busy" (EBUSY);
+            // surviving children read "filesystem has children" plus the
+            // child list (EBUSY).
+            let full = pool
+                .pool
+                .resolve_name(name)
+                .unwrap_or_else(|_| name.to_string());
+            let prefix = format!("{full}/");
+            let mut children: Vec<String> = pool
+                .pool
+                .datasets()
+                .values()
+                .filter(|d| d.name.starts_with(&prefix))
+                .map(|d| d.name.clone())
+                .collect();
+            children.sort();
+            let has_hold = pool.holds(name).map(|h| !h.is_empty()).unwrap_or(false);
+            let msg = if matches!(e, Error::NotPermitted) && name == pool_name {
+                format!(
+                    "cannot destroy '{name}': operation does not apply to pools\n\
+                     use 'zfs destroy -r {name}' to destroy all datasets in the pool\n\
+                     use 'zpool destroy {name}' to destroy the pool itself"
+                )
+            } else if matches!(e, Error::TemporarilyUnavailable)
+                && !has_hold
+                && !children.is_empty()
+            {
+                let list = children.join("\n");
+                format!(
+                    "cannot destroy '{name}': filesystem has children\n\
+                     use '-r' to destroy the following datasets:\n{list}"
+                )
+            } else {
+                oxidefs_fuse::engine::error_message("destroy", name, &e)
+            };
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&desc)?);
+        }
+        return Ok(());
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -711,6 +1106,288 @@ fn cmd_destroy(
         );
     }
     Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Engine-mode handlers (active when `OFS_ROOT` names the engine root)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Hold a snapshot tag on a dataset (C `zfs hold <tag> <ds>`) — engine
+/// mode only: holds gate `destroy` (C `dsl_destroy_head_check` → EBUSY).
+fn cmd_hold(tag: &str, dataset: &str) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: hold is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    validate_dataset_name(dataset)?;
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(pool) => pool,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("hold", dataset, &e)
+            );
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = pool.hold(dataset, tag, Txg::MINIMUM) {
+        eprintln!(
+            "{}",
+            oxidefs_fuse::engine::error_message("hold", dataset, &e)
+        );
+        std::process::exit(1);
+    }
+    // C `zfs hold`: silent on success.
+    Ok(())
+}
+
+/// Release a held tag from a dataset (C `zfs release <tag> <ds>`) —
+/// engine mode only.
+fn cmd_release(tag: &str, dataset: &str) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: release is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    validate_dataset_name(dataset)?;
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(pool) => pool,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("release", dataset, &e)
+            );
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = pool.release(dataset, tag, Txg::MINIMUM) {
+        let msg = if matches!(e, Error::NotFound) {
+            // The dataset exists but the tag is not held (C `zfs release`).
+            format!("cannot release '{dataset}@{tag}': hold does not exist")
+        } else {
+            oxidefs_fuse::engine::error_message("release", dataset, &e)
+        };
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+    // C `zfs release`: silent on success.
+    Ok(())
+}
+
+/// Split a dataset-root-relative `path` into (parent, leaf): the parent is
+/// root-relative (possibly empty, meaning the dataset root) and the leaf is
+/// the final component.
+fn split_path(path: &str) -> (&str, &str) {
+    let p = path.trim_start_matches('/').trim_end_matches('/');
+    match p.rsplit_once('/') {
+        Some((parent, leaf)) => (parent, leaf),
+        None => ("", p),
+    }
+}
+
+/// The POSIX-style error detail for a ZPL I/O failure (the wording the C
+/// tooling expects after `cannot <op> '<path>':`).
+fn fs_error_detail(e: &Error) -> String {
+    match e {
+        Error::NotFound | Error::DatasetNotFound => "no such file or directory".to_string(),
+        Error::AlreadyExists => "file exists".to_string(),
+        Error::NotEmpty => "directory not empty".to_string(),
+        Error::NotADirectory => "not a directory".to_string(),
+        Error::IsADirectory => "is a directory".to_string(),
+        Error::NotPermitted => "operation not permitted".to_string(),
+        Error::NotSupported => "operation not supported".to_string(),
+        Error::NoSpaceLeft => "no space left on device".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Open a ZPL dataset by name under the engine root (C `zfs_mount`),
+/// failing with the OpenZFS wording (rc 1) when it is missing.
+fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::Zfs {
+    let root = oxidefs_fuse::engine::default_root();
+    match oxidefs_fuse::engine::zpl_mount(&root, dataset, Txg::MINIMUM) {
+        Ok(zfs) => zfs,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("open", dataset, &e)
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Open the dataset and run `f` over it, mapping an engine error to the
+/// `cannot <op> '<path>': <detail>` line (rc 1) — silent on success.
+fn fs_run(
+    op: &str,
+    dataset: &str,
+    path: &str,
+    f: impl FnOnce(&mut oxidefs_fuse::engine::Zfs) -> OxideResult<()>,
+) {
+    let mut zfs = fs_mount(dataset);
+    if let Err(e) = f(&mut zfs) {
+        eprintln!("cannot {op} '{path}': {}", fs_error_detail(&e));
+        std::process::exit(1);
+    }
+}
+
+/// The ZPL file-system I/O surface (the D04 data plane): one sub-command
+/// per VFS op, driven through the engine's ZPL dataset vdev.
+fn cmd_fs(op: &FsOp) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: fs I/O is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    let txg = Txg::MINIMUM;
+    let now = oxidefs_fuse::engine::FIXED_NOW;
+    match op {
+        FsOp::Format { dataset, size } => {
+            validate_dataset_name(dataset)?;
+            let size = parse_volume_size(size)?;
+            let root = oxidefs_fuse::engine::default_root();
+            if let Err(e) = oxidefs_fuse::engine::zpl_create(&root, dataset, size, txg) {
+                eprintln!(
+                    "{}",
+                    oxidefs_fuse::engine::error_message("create", dataset, &e)
+                );
+                std::process::exit(1);
+            }
+            // C `zfs create`: silent on success.
+            Ok(())
+        }
+        FsOp::Create { dataset, path } => {
+            fs_run("create", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.create(parent_zoid, leaf.as_bytes(), txg, now, 0, 0, 0o644)?;
+                Ok(())
+            });
+            Ok(())
+        }
+        FsOp::Mkdir { dataset, path } => {
+            fs_run("mkdir", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.mkdir(parent_zoid, leaf.as_bytes(), txg, now, 0, 0, 0o755)?;
+                Ok(())
+            });
+            Ok(())
+        }
+        FsOp::Write {
+            dataset,
+            path,
+            data,
+            file,
+            offset,
+        } => {
+            let payload: Vec<u8> = match (data, file) {
+                (Some(d), None) => d.as_bytes().to_vec(),
+                (None, Some(f)) => {
+                    std::fs::read(f).map_err(|e| anyhow::anyhow!("cannot read '{f}': {e}"))?
+                }
+                _ => bail!("write requires exactly one of --data or --file"),
+            };
+            fs_run("write", dataset, path, |zfs| {
+                let zoid = oxidefs_fuse::engine::resolve_path(zfs, path, txg)?;
+                zfs.write(zoid, *offset, &payload, txg, now)?;
+                Ok(())
+            });
+            Ok(())
+        }
+        FsOp::Read {
+            dataset,
+            path,
+            offset,
+            len,
+        } => {
+            let zfs = fs_mount(dataset);
+            let data = (|| -> OxideResult<Vec<u8>> {
+                let zoid = oxidefs_fuse::engine::resolve_path(&zfs, path, txg)?;
+                let size = zfs.getattr(zoid, txg)?.st_size;
+                let len = len.unwrap_or_else(|| size.saturating_sub(*offset));
+                zfs.read(zoid, *offset, len, txg)
+            })()
+            .unwrap_or_else(|e| {
+                eprintln!("cannot read '{path}': {}", fs_error_detail(&e));
+                std::process::exit(1);
+            });
+            use std::io::Write as _;
+            std::io::stdout()
+                .lock()
+                .write_all(&data)
+                .map_err(|e| anyhow::anyhow!("cannot write stdout: {e}"))?;
+            Ok(())
+        }
+        FsOp::Rm { dataset, path } => {
+            fs_run("remove", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.unlink(parent_zoid, leaf.as_bytes(), txg)
+            });
+            Ok(())
+        }
+        FsOp::Rmdir { dataset, path } => {
+            fs_run("rmdir", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.rmdir(parent_zoid, leaf.as_bytes(), txg)
+            });
+            Ok(())
+        }
+        FsOp::Mv { dataset, src, dst } => {
+            fs_run("rename", dataset, src, |zfs| {
+                let (sp, sl) = split_path(src);
+                let (dp, dl) = split_path(dst);
+                let src_zoid = oxidefs_fuse::engine::resolve_path(zfs, sp, txg)?;
+                let dst_zoid = oxidefs_fuse::engine::resolve_path(zfs, dp, txg)?;
+                zfs.rename(src_zoid, sl.as_bytes(), dst_zoid, dl.as_bytes(), txg)
+            });
+            Ok(())
+        }
+        FsOp::Ls { dataset, path } => {
+            let zfs = fs_mount(dataset);
+            let zoid = oxidefs_fuse::engine::resolve_path(&zfs, path, txg).unwrap_or_else(|e| {
+                eprintln!("cannot ls '{path}': {}", fs_error_detail(&e));
+                std::process::exit(1);
+            });
+            let mut entries = zfs.readdir(zoid, txg).unwrap_or_else(|e| {
+                eprintln!("cannot ls '{path}': {}", fs_error_detail(&e));
+                std::process::exit(1);
+            });
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, _) in entries {
+                println!("{name}");
+            }
+            Ok(())
+        }
+        FsOp::Stat { dataset, path } => {
+            let zfs = fs_mount(dataset);
+            let st = oxidefs_fuse::engine::resolve_path(&zfs, path, txg)
+                .and_then(|zoid| zfs.getattr(zoid, txg))
+                .unwrap_or_else(|e| {
+                    eprintln!("cannot stat '{path}': {}", fs_error_detail(&e));
+                    std::process::exit(1);
+                });
+            const S_IFMT: u64 = 0o170000;
+            const S_IFDIR: u64 = 0o040000;
+            const S_IFREG: u64 = 0o100000;
+            let kind = match st.st_mode & S_IFMT {
+                S_IFDIR => "directory",
+                S_IFREG => "regular file",
+                _ => "other",
+            };
+            println!("path: {path}");
+            println!("size: {}", st.st_size);
+            println!("mode: {:04o} ({kind})", st.st_mode & 0o7777);
+            println!("uid: {}", st.st_uid);
+            println!("gid: {}", st.st_gid);
+            Ok(())
+        }
+    }
 }
 
 fn cmd_snapshot(
@@ -966,5 +1643,23 @@ mod tests {
 
         let inc = SendParams::incremental("tank/data", "tank/data@snap1");
         assert_eq!(inc.from_snapshot.as_deref(), Some("tank/data@snap1"));
+    }
+
+    #[test]
+    fn split_path_splits_parent_and_leaf() {
+        assert_eq!(split_path("/a/b/c"), ("a/b", "c"));
+        assert_eq!(split_path("top"), ("", "top"));
+        assert_eq!(split_path("/top"), ("", "top"));
+        assert_eq!(split_path("a/b/"), ("a", "b"));
+    }
+
+    #[test]
+    fn fs_error_detail_maps_to_posix_wording() {
+        assert_eq!(
+            fs_error_detail(&Error::NotFound),
+            "no such file or directory"
+        );
+        assert_eq!(fs_error_detail(&Error::NotEmpty), "directory not empty");
+        assert_eq!(fs_error_detail(&Error::AlreadyExists), "file exists");
     }
 }

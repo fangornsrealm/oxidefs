@@ -13,19 +13,19 @@
 //! and emits a structured command descriptor (the `IocCmd` + a JSON payload)
 //! that the Phase-3 FUSE / kernel backend can dispatch verbatim.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use oxidefs_core::pool::PoolConfig;
-use oxidefs_core::pool::{PoolCreateParams, PoolStats, VdevCreateSpec, VdevKind};
-use oxidefs_core::Txg;
+use oxidefs_core::pool::{PoolConfig, PoolCreateParams, PoolStats, VdevCreateSpec, VdevKind};
+use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_ioctl::{
     IocCmd, ZFS_IOC_POOL_CREATE, ZFS_IOC_POOL_DESTROY, ZFS_IOC_POOL_EXPORT, ZFS_IOC_POOL_IMPORT,
     ZFS_IOC_POOL_SCRUB, ZFS_IOC_POOL_STATS,
 };
-use oxidefs_user::pool::render_pool_status;
-use oxidefs_user::{pool_names, PoolStatus};
+use oxidefs_user::pool::{render_pool_status, VDEV_STATE_HEALTHY, VS_STATE};
+use oxidefs_user::{pool_names, Nvlist, PoolStatus};
 use serde::{Deserialize, Serialize};
 
 // ─────────────────────────────────────────────────────────────────────
@@ -68,8 +68,14 @@ enum Command {
         /// Pool name (no `/`, no leading `-`, ≤ 255 chars).
         name: String,
 
-        /// Device paths composing the vdev(s).
+        /// Device paths composing the vdev(s) (the engine creates its own
+        /// file-backed vdev under `$OFS_ROOT`; paths are accepted for
+        /// `zpool`-style invocations and recorded for the descriptor).
         paths: Vec<String>,
+
+        /// Pool size for the engine vdev (e.g. `128M`, `8G`; default 128M).
+        #[arg(long = "size", value_name = "SIZE", default_value = "128M")]
+        size: String,
 
         /// Treat all paths as a single mirror.
         #[arg(long)]
@@ -238,6 +244,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Create {
             name,
             paths,
+            size,
             mirror,
             raidz,
             parity,
@@ -248,6 +255,7 @@ fn run(cli: &Cli) -> Result<()> {
         } => cmd_create(CreateArgs {
             name,
             paths,
+            size,
             mirror: *mirror,
             raidz: *raidz,
             parity: *parity,
@@ -303,6 +311,7 @@ fn run(cli: &Cli) -> Result<()> {
 struct CreateArgs<'a> {
     name: &'a str,
     paths: &'a [String],
+    size: &'a str,
     mirror: bool,
     raidz: bool,
     parity: u8,
@@ -314,10 +323,45 @@ struct CreateArgs<'a> {
     mount: Option<&'a str>,
 }
 
+/// Engine mode is active when the caller points `OFS_ROOT` at the engine
+/// root (the Layer-8/9 bridge).  When unset the CLI stays in the wire-parity
+/// (live `zpool`) backend — the path the byte-parity contract tests exercise.
+fn engine_mode() -> bool {
+    std::env::var_os("OFS_ROOT").is_some()
+}
+
+/// Parse a pool size string (`512`, `10M`, `8G`) into bytes.
+fn parse_pool_size(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let last = *trimmed
+        .as_bytes()
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("empty size"))?;
+    let (digits, mult) = match last {
+        c if c.is_ascii_digit() => (trimmed, 1u64),
+        b'b' | b'B' => (&trimmed[..trimmed.len() - 1], 1u64),
+        b'k' | b'K' => (&trimmed[..trimmed.len() - 1], 1u64 << 10),
+        b'm' | b'M' => (&trimmed[..trimmed.len() - 1], 1u64 << 20),
+        b'g' | b'G' => (&trimmed[..trimmed.len() - 1], 1u64 << 30),
+        b't' | b'T' => (&trimmed[..trimmed.len() - 1], 1u64 << 40),
+        b'p' | b'P' => (&trimmed[..trimmed.len() - 1], 1u64 << 50),
+        _ => bail!("invalid size '{raw}': unknown suffix"),
+    };
+    let value: u64 = digits
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid size '{raw}'"))?;
+    if value == 0 {
+        bail!("size must be greater than zero");
+    }
+    Ok(value * mult)
+}
+
 fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     let CreateArgs {
         name,
         paths,
+        size,
         mirror,
         raidz,
         parity,
@@ -328,15 +372,67 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         json,
         mount,
     } = args;
-    if paths.is_empty() {
-        bail!("at least one device path is required");
-    }
     if mirror && raidz {
         bail!("--mirror and --raidz are mutually exclusive");
     }
 
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolCreate.to_string(),
+        cmd_num: ZFS_IOC_POOL_CREATE,
+        payload: serde_json::json!({
+            "name": name,
+            "size": size,
+            "paths": paths,
+            "mirror": mirror,
+            "raidz": raidz,
+            "parity": parity,
+            "log": log,
+            "cache": cache,
+            "force": force,
+            "properties": properties,
+        }),
+    };
+
+    // `--mount` mode: wire the command through the FUSE backend (the
+    // Phase-2 descriptor exercise, kept for the K1/K4 wire tests).
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolCreate, &desc, json);
+    }
+
+    // Engine path (Layers 8/9): active when `OFS_ROOT` names the engine
+    // root.  Create the pool on a file-backed vdev (C `zpool create` —
+    // silent on success).
+    if engine_mode() {
+        let size_bytes = parse_pool_size(size)?;
+        let root = oxidefs_fuse::engine::default_root();
+        match oxidefs_fuse::engine::Pool::create(&root, name, size_bytes, Txg::MINIMUM) {
+            Ok(_pool) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let msg = match &e {
+                    Error::AlreadyExists => {
+                        format!("cannot create '{name}': pool name already exists")
+                    }
+                    other => oxidefs_fuse::engine::error_message("create", name, other),
+                };
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Wire-parity / descriptor path (default): validate the vdev spec and
+    // emit the command descriptor (Phase-2 wire exercise).
+    if paths.is_empty() {
+        bail!("at least one device path is required");
+    }
 
     let kind = if raidz {
         VdevKind::Raidz
@@ -345,7 +441,6 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     } else {
         VdevKind::Single
     };
-
     let spec = VdevCreateSpec {
         kind,
         paths: paths.to_vec(),
@@ -373,16 +468,6 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         properties: props,
         alt_paths: Vec::new(),
     };
-
-    let desc = CommandDescriptor {
-        command: IocCmd::PoolCreate.to_string(),
-        cmd_num: ZFS_IOC_POOL_CREATE,
-        payload: serde_json::to_value(&params)?,
-    };
-
-    if let Some(_mp) = mount {
-        return dispatch_via_fuse(IocCmd::PoolCreate, &desc, json);
-    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -418,6 +503,28 @@ fn cmd_destroy(name: &str, force: bool, json: bool, mount: Option<&str>) -> Resu
 
     if let Some(_mp) = mount {
         return dispatch_via_fuse(IocCmd::PoolDestroy, &desc, json);
+    }
+
+    // Engine path (C `zpool destroy` — silent on success): active when
+    // `OFS_ROOT` names the engine root.
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+        match oxidefs_fuse::engine::Pool::destroy(&root, name) {
+            Ok(()) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let msg = match &e {
+                    Error::PoolNotFound => format!("cannot destroy '{name}': no such pool"),
+                    other => format!("cannot destroy '{name}': {other}"),
+                };
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if json {
@@ -595,7 +702,48 @@ fn cmd_status(
         return Ok(());
     }
 
-    // Wire-parity path: render exactly like `zpool status`.
+    // Engine path (C `zpool status`): active when `OFS_ROOT` names the
+    // engine root.  Render every registered pool (the named one, or all of
+    // them) exactly like `zpool status`.
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+        let pools: Vec<String> = match name {
+            Some(n) => {
+                PoolConfig::validate_name(n)
+                    .map_err(|e| anyhow::anyhow!("invalid pool name '{n}': {e}"))?;
+                vec![n.to_string()]
+            }
+            None => oxidefs_fuse::engine::registered_pools(&root),
+        };
+
+        if pools.is_empty() {
+            // C `zpool status` with no pools: message to stderr, rc 0.
+            eprintln!("no pools available");
+            return Ok(());
+        }
+
+        let mut first = true;
+        for pool in &pools {
+            // `zpool status` separates consecutive pool sections with a blank
+            // line.
+            if !first {
+                println!();
+            }
+            first = false;
+            let status = match engine_pool_status(&root, pool) {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!("cannot open '{pool}': no such pool");
+                    std::process::exit(1);
+                }
+            };
+            print!("{}", render_pool_status(&status));
+        }
+        return Ok(());
+    }
+
+    // Wire-parity path (default): render exactly like `zpool status`,
+    // reading the live pool via the ioctl backend.
     let pools: Vec<String> = match name {
         Some(n) => {
             PoolConfig::validate_name(n)
@@ -604,7 +752,11 @@ fn cmd_status(
         }
         None => pool_names()?,
     };
-
+    if pools.is_empty() {
+        // C `zpool status` with no pools: message to stderr, rc 0.
+        eprintln!("no pools available");
+        return Ok(());
+    }
     let mut first = true;
     for pool in &pools {
         // `zpool status` separates consecutive pool sections with a blank line.
@@ -622,6 +774,43 @@ fn cmd_status(
         print!("{}", render_pool_status(&status));
     }
     Ok(())
+}
+
+/// Synthesise the `zpool status` nvlist for a registered engine pool: a
+/// single `file` vdev (the backing vdev file) in the `ONLINE` state, no data
+/// errors — the shape `render_pool_status` (and C `zpool status`) expect.
+fn engine_pool_status(root: &Path, name: &str) -> OxideResult<PoolStatus> {
+    let pool = oxidefs_fuse::engine::Pool::open(root, name, Txg::MINIMUM)?;
+    let info = pool.info();
+
+    let vdev_stats = {
+        let mut s = [0u64; 35];
+        s[VS_STATE] = VDEV_STATE_HEALTHY; // vs_aux stays 0 (no aux text)
+        s
+    };
+
+    let mut file = Nvlist::new();
+    file.set_string("type", "file");
+    file.set_string("path", &info.vdev);
+    file.set_u64_array("vdev_stats", &vdev_stats);
+
+    let mut tree = Nvlist::new();
+    tree.set_string("type", "root");
+    tree.set_u64_array("vdev_stats", &vdev_stats);
+    tree.set_nvlist_array("children", vec![file]);
+
+    let mut config = Nvlist::new();
+    config.set_string("name", name);
+    config.set_u64("state", 0); // POOL_STATE_ACTIVE
+    config.set_nvlist("vdev_tree", tree);
+    config.set_u64("error_count", 0);
+
+    Ok(PoolStatus {
+        name: name.to_string(),
+        config,
+        props: Nvlist::new(),
+        cookie: 0,
+    })
 }
 
 fn cmd_scrub(
@@ -745,6 +934,7 @@ fn probe_dispatch(dev: &str, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxidefs_core::pool::{VdevCreateSpec, VdevKind};
 
     #[test]
     fn vdev_single_valid() {

@@ -75,6 +75,7 @@
 pub mod context;
 pub mod control;
 pub mod data;
+pub mod engine;
 pub mod protocol;
 
 // Re-export the core types that FUSE callbacks return / consume, so

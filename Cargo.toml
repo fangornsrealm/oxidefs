@@ -18,7 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "CDDL-1.0"
-repository = "https://github.com/oxidecomputer/oxidefs"
+repository = "https://github.com/fangornsrealm/oxidefs"
 
 [workspace.dependencies]
 # Internal crates
@@ -92,6 +92,10 @@ hkdf = { version = "0.12", default-features = false }
 # compress/decompress). Std-only by default, which is fine because it is only
 # ever compiled for the std test harness.
 proptest = "1"
+
+# File-backed I/O fixture for the FUSE engine bridge tests (dev-dependency only,
+# std test harness — never linked into the `no_std` build).
+tempfile = "3"
 
 # Kernel-related (for build/test harness, not for the actual module)
 bindgen = "0.69"

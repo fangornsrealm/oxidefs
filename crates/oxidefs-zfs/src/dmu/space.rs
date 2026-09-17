@@ -97,13 +97,13 @@ impl DmuSpace {
     /// The allocatable region size.
     #[must_use]
     pub const fn capacity(&self) -> u64 {
-        self.data_end - self.data_start
+        self.data_end.saturating_sub(self.data_start)
     }
 
     /// The bytes currently free (the tail past the cursor + the free holes).
     #[must_use]
     pub fn free_space(&self) -> u64 {
-        self.free.values().sum::<u64>() + (self.data_end - self.cursor)
+        self.free.values().sum::<u64>() + self.data_end.saturating_sub(self.cursor)
     }
 
     /// Allocate `size` bytes (rounded up to [`MIN_BLKSIZE`]) and return the
@@ -121,17 +121,19 @@ impl DmuSpace {
             return Err(Error::InvalidArgument);
         }
         let size = round_up(size, MIN_BLKSIZE);
-        if size > self.data_end - self.data_start {
+        if size > self.data_end.saturating_sub(self.data_start) {
             return Err(Error::NoSpaceLeft);
         }
 
         // First-fit: the lowest offset whose free block fits.
         if let Some((&off, &fsz)) = self.free.iter().find(|(_, fsz)| **fsz >= size) {
+            // Take the hole out of the free list first; only a split leaves a
+            // (smaller) tail entry behind. Leaving the original entry in place
+            // on the split path would double-allocate the overlapping region.
+            self.free.remove(&off);
             if fsz > size {
                 // Split: hand out the front, keep the tail.
                 self.free.insert(off + size, fsz - size);
-            } else {
-                self.free.remove(&off);
             }
             // A reused offset is below the cursor: also reclaim any
             // contiguous tail so the bump stays honest.
@@ -514,6 +516,40 @@ mod tests {
         // A 1024-byte request must fit in the coalesced hole.
         let d = sb.alloc_block(1024).unwrap();
         assert_eq!(d, a);
+    }
+
+    #[test]
+    fn split_does_not_double_allocate() {
+        // Regression: a split must remove the original hole from the free list,
+        // leaving only the (smaller) tail. Otherwise the full hole is handed
+        // out again and two live allocations overlap the same offset.
+        let mut sb = DmuSuperblock::new(VDEV);
+        // Carve out a 4096-byte hole (with a live block behind the cursor).
+        let hole = sb.alloc_block(4096).unwrap();
+        let _ = sb.alloc_block(512).unwrap();
+        sb.free_block(hole, 4096);
+        assert_eq!(sb.space.free.get(&hole), Some(&4096));
+
+        // Split the hole with a 512-byte request: the front is handed out and
+        // only the 3584-byte tail may remain as a free entry.
+        let front = sb.alloc_block(512).unwrap();
+        assert_eq!(front, hole);
+        assert_eq!(
+            sb.space.free.get(&hole),
+            None,
+            "the original hole must be gone after the split"
+        );
+        assert_eq!(sb.space.free.get(&(hole + 512)), Some(&3584));
+
+        // A 4096-byte request must not overlap the 512-byte allocation.
+        let big = sb.alloc_block(4096).unwrap();
+        let big_start = big;
+        let big_end = big + 4096;
+        let front_end = hole + 512;
+        assert!(
+            big_start >= hole + 4096 || big_end <= front_end,
+            "double allocation: 4096B at {big_start:#x} overlaps the 512B at {hole:#x}"
+        );
     }
 
     #[test]

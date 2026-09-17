@@ -633,8 +633,10 @@ dependencies = [
  "oxidefs-ioctl",
  "oxidefs-kernel",
  "oxidefs-safe",
+ "oxidefs-zfs",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 

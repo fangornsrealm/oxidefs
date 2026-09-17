@@ -158,6 +158,58 @@ impl Objset {
         self.sb
     }
 
+    // -- object allocation (C `dmu_object_alloc`) -------------------------
+
+    /// Create object `objid` with a **per-dnode** data block size and bonus
+    /// (C `dmu_object_alloc` + `dnode_allocate` with a non-default `dblksz`):
+    /// the dnode is allocated with `dblksz` (not the objset's default block
+    /// size), type `ot`, and a `bonus.len()`-byte bonus of type `bonustype`,
+    /// then made durable (dnode record, then superblock — the crash-
+    /// consistent order, an old superblock never references a missing
+    /// record). The object starts with no data blocks.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::AlreadyExists`] — the object is already allocated;
+    /// - [`Error::InvalidArgument`] — a bad block size, type, or a bonus /
+    ///   `bonustype` pairing the C `dnode_allocate` asserts reject;
+    /// - [`Error::NoSpaceLeft`] — the pool is full for the dnode record;
+    /// - the mapped ZIO error on a write failure.
+    ///
+    /// The signature takes only the `executor` (no ARC): creating an empty
+    /// object is raw dnode-record I/O, no cached block passes through the
+    /// cache.
+    pub fn create_object(
+        &mut self,
+        objid: u64,
+        dblksz: u64,
+        ot: u8,
+        bonustype: u8,
+        bonus: &[u8],
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        if self.dnodes.contains_key(&objid) {
+            return Err(Error::AlreadyExists);
+        }
+        // The bonus / type pairing (a bonus exists iff a type names it).
+        let paired = bonus.is_empty() == (bonustype == ot::NONE);
+        if !paired {
+            return Err(Error::InvalidArgument);
+        }
+        let dn = self.allocate_dnode_full(objid, dblksz, ot, bonustype, bonus, txg)?;
+        self.dnodes.insert(objid, Arc::clone(&dn));
+
+        // Durable: capture the dnode record and refresh `used`, then write
+        // the record before the superblock (the crash-consistent order).
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.refresh_used();
+        write_raw(offset, &dnode_bytes, txg, executor)?;
+        write_raw(SUPERBLOCK_OFFSET, &self.sb.serialize(), txg, executor)?;
+        Ok(())
+    }
+
     // -- data (C `dmu_write` / `dmu_read`) -------------------------------
 
     /// Write block `blkid` of object `objid` (C `dmu_write`), committing it
@@ -425,10 +477,33 @@ impl Objset {
     /// space for its 512-byte record and register it in the durable record,
     /// behind the shared handle every holder of the object will name.
     fn allocate_dnode(&mut self, objid: u64, txg: Txg) -> OxideResult<Arc<Dnode>> {
+        self.allocate_dnode_full(
+            objid,
+            self.record().blocksize,
+            ot::PLAIN_FILE_CONTENTS,
+            ot::NONE,
+            &[],
+            txg,
+        )
+    }
+
+    /// [`Self::allocate_dnode`] with explicit attributes (the
+    /// [`Self::create_object`] half — a per-dnode block size and bonus).
+    fn allocate_dnode_full(
+        &mut self,
+        objid: u64,
+        dblksz: u64,
+        ot: u8,
+        bonustype: u8,
+        bonus: &[u8],
+        txg: Txg,
+    ) -> OxideResult<Arc<Dnode>> {
         let offset = self.sb.alloc_block(DNODE_BYTES)?;
-        let blocksize = self.record().blocksize;
         let dn = Dnode::new(self.id, objid, offset);
-        dn.allocate(txg, ot::PLAIN_FILE_CONTENTS, blocksize, ot::NONE, 0)?;
+        dn.allocate(txg, ot, dblksz, bonustype, bonus.len() as u16)?;
+        if !bonus.is_empty() {
+            dn.set_bonus(bonus);
+        }
         self.record_mut().objects.insert(objid, offset);
         Ok(Arc::new(dn))
     }
@@ -592,6 +667,108 @@ mod tests {
             .expect("write");
         let hole = os.read(102, 1, TXG, &a, &dev).expect("read hole");
         assert_eq!(hole, vec![0u8; DBLKSZ as usize]);
+    }
+
+    // -- `create_object` (per-dnode block size + bonus) ---------------------
+
+    #[test]
+    fn create_object_roundtrips_dblksz_and_bonus() {
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let bonus = [0u8; 16];
+        os.create_object(
+            300,
+            128 << 10,
+            ot::ZVOL,
+            ot::UINT64_OTHER,
+            &bonus,
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        let dn = os.dnodes.get(&300).expect("object registered");
+        assert_eq!(dn.dblksz(), 128 << 10, "per-dnode block size");
+        assert_eq!(dn.phys().dn_type, ot::ZVOL);
+        assert_eq!(dn.phys().dn_bonustype, ot::UINT64_OTHER);
+        assert_eq!(dn.phys().dn_bonuslen as usize, 16);
+
+        // Close → reopen: the attributes must survive on disk.
+        let id = os.id();
+        let sb = os.close();
+        let a2 = arc();
+        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let dn2 = os2.dnodes.get(&300).expect("object durable");
+        assert_eq!(dn2.dblksz(), 128 << 10);
+        assert_eq!(dn2.phys().dn_type, ot::ZVOL);
+        assert_eq!(dn2.phys().dn_bonuslen as usize, 16);
+    }
+
+    #[test]
+    fn create_object_rejects_bad_attributes() {
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        // A bonus with no type, and a type with no bonus, are both unpaired.
+        assert!(
+            matches!(
+                os.create_object(301, 4096, ot::ZVOL, ot::NONE, &[0u8; 16], TXG, &dev),
+                Err(Error::InvalidArgument)
+            ),
+            "bonus without a type is rejected"
+        );
+        assert!(
+            matches!(
+                os.create_object(301, 4096, ot::ZVOL, ot::UINT64_OTHER, &[], TXG, &dev),
+                Err(Error::InvalidArgument)
+            ),
+            "a type without a bonus is rejected"
+        );
+        // A bad block size (the C `dnode_allocate` ASSERT).
+        assert!(
+            matches!(
+                os.create_object(301, 64, ot::ZVOL, ot::UINT64_OTHER, &[0u8; 16], TXG, &dev),
+                Err(Error::InvalidArgument)
+            ),
+            "a sub-512 block size is rejected"
+        );
+        // Create it once, then refuse the duplicate.
+        os.create_object(301, 4096, ot::ZVOL, ot::UINT64_OTHER, &[0u8; 16], TXG, &dev)
+            .expect("create_object");
+        assert!(
+            matches!(
+                os.create_object(301, 4096, ot::ZVOL, ot::UINT64_OTHER, &[0u8; 16], TXG, &dev),
+                Err(Error::AlreadyExists)
+            ),
+            "a duplicate object is rejected"
+        );
+    }
+
+    #[test]
+    fn create_object_writes_at_blocksize() {
+        let a = arc();
+        let dev = dev();
+        let blksz: u64 = 128 << 10;
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.create_object(
+            302,
+            blksz,
+            ot::ZVOL,
+            ot::UINT64_OTHER,
+            &[0u8; 16],
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        // A hole reads as `dblksz` zeros (the C `zvol_read` guarantee).
+        let hole = os.read(302, 0, TXG, &a, &dev).expect("read hole");
+        assert_eq!(hole, vec![0u8; blksz as usize]);
+        // A full-block write round-trips byte-for-byte.
+        let mut data = vec![0u8; blksz as usize];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        os.write(302, 0, data.clone(), TXG, &a, &dev)
+            .expect("write");
+        assert_eq!(os.read(302, 0, TXG, &a, &dev).expect("read"), data);
     }
 
     #[test]

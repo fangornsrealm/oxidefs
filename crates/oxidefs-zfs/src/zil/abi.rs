@@ -706,6 +706,20 @@ pub struct LrRemove {
 impl LrRemove {
     /// `sizeof(lr_remove_t)` fixed prefix, in bytes.
     pub const SIZE: usize = 40;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.common.byteswap();
+        self.lr_doid = self.lr_doid.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -727,6 +741,21 @@ pub struct LrLink {
 impl LrLink {
     /// `sizeof(lr_link_t)` fixed prefix, in bytes.
     pub const SIZE: usize = 48;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.common.byteswap();
+        self.lr_doid = self.lr_doid.swap_bytes();
+        self.lr_link_obj = self.lr_link_obj.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -749,6 +778,21 @@ pub struct LrRename {
 impl LrRename {
     /// `sizeof(_lr_rename_t)` fixed prefix, in bytes.
     pub const SIZE: usize = 48;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    pub fn byteswap(&mut self) {
+        self.common.byteswap();
+        self.lr_sdoid = self.lr_sdoid.swap_bytes();
+        self.lr_tdoid = self.lr_tdoid.swap_bytes();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────

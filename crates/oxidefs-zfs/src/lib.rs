@@ -50,7 +50,9 @@ pub mod spa;
 pub mod txg;
 pub mod vdev;
 pub mod zap;
+pub mod zfsfs;
 pub mod zil;
+pub mod zvol;
 
 // Convenience re-exports.
 pub use arc::{
@@ -82,3 +84,4 @@ pub use io::{
     zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
 };
 pub use spa::Spa;
+pub use zvol::{Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};

@@ -37,6 +37,13 @@ verify:
 gate-k1:
 	bash tests/kernel/gate_k1.sh
 
+# D01–D04 parity harness (PLAN_integration_test_harness.md §3):
+#   make parity                both backends (zfs needs root; oxide does not)
+#   make parity BACKEND=oxide  one backend
+#   make parity interop=1      also run the interop section (K8; documented)
+parity:
+	bash tests/parity/run.sh $(if $(BACKEND),--backend=$(BACKEND),) $(if $(interop),--interop,)
+
 # Clean build artifacts
 clean:
 	cargo clean

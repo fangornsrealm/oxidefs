@@ -1,0 +1,7 @@
+{
+  "pools": {
+    "tank": {
+      "vdev": "/ssd/src/rust/zfs/oxidefs/.e2e-ofs/tank.vdev"
+    }
+  }
+}

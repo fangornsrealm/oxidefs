@@ -1,0 +1,1955 @@
+//! # Layer 8 — ZPL: the POSIX file system engine (the `fs` half of `zfsfs`)
+//!
+//! The VFS operation set over one dataset's DMU objset (PLAN §1 row 8,
+//! `PLAN_LAYER_08_09_zpl_zvol.md` §4): a persistent dataset
+//! ([`ZfsHeader`]) in object 3, a znode table in object 1, ZAP-backed
+//! directory contents, block-backed file data, and a ZIL (intent log) for
+//! crash consistency of the multi-step metadata operations.
+//!
+//! ## The object map (per dataset objset)
+//!
+//! | object (== zoid) | role |
+//! |---|---|
+//! | [`ZFS_ZNODE_OBJECT`] (1) | the znode table: block `zoid` = one [`ZnodeRecord`] |
+//! | [`ZFS_ROOT_OBJECT`] (2)  | the root directory (a ZAP) |
+//! | [`ZFS_HEADER_OBJECT`] (3)| block 0 = the [`ZfsHeader`] (the ZIL header + the scalars) |
+//! | `≥ 5`                   | a file's data blocks, or a directory's ZAP |
+//!
+//! ## Durability (the crash-consistency spine)
+//!
+//! Every mutation is applied durably (the DMU substrate is write-through:
+//! data → dnode → superblock) and then logged to the ZIL, which is committed
+//! **synchronously** (the LWB is durable before the mutation returns). On
+//! [`Zfs::mount`], the ZIL is reset (the [`ZfsReplay`] vector re-applies
+//! every un-replayed record — idempotently — and the stale log space is
+//! crash-cleaned). That is the D04 `fsync`/`O_SYNC` guarantee.
+//!
+//! ## no_std
+//!
+//! `no_std`-clean: `alloc` for the name / block buffers, `core` otherwise.
+//! The engine is `Send` (the front-end shares it via `Arc + Mutex`); the
+//! std build is for the unit tests (in-memory `MockExecutor` device).
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_kernel::sync::{Arc, Weak};
+
+use crate::arc::ArcCache;
+use crate::dmu::objset::Objset;
+use crate::dmu::space::{DmuSuperblock, SUPERBLOCK_OFFSET};
+use crate::io::api::{zio_read_phys, zio_write_phys};
+use crate::io::blkptr::BlkPtrRaw;
+use crate::io::buf::ZioBuf;
+use crate::io::error::ZioError;
+use crate::io::types::ZioPriority;
+use crate::io::zio::{MockExecutor, Zio, ZioExecutor};
+use crate::zap::{Zap, ZapIo};
+use crate::zil::abi::{
+    Lr, LrCreate, LrRemove, LrRename, LrSetattr, LrTruncate, LrWrite, WrState, TX_CREATE, TX_MKDIR,
+    TX_REMOVE, TX_RENAME, TX_RMDIR, TX_SETATTR, TX_TRUNCATE, TX_WRITE,
+};
+use crate::zil::zlog::{GetWriteData, Itx, Replay, Zilog};
+
+use super::abi::{
+    Fuid, ZfsHeader, ZnodePhys, ZnodeRecord, Zstat, ZstatFs, S_IFDIR, S_IFMT, S_IFREG,
+    ZFS_DATASET_BLOCKSIZE, ZFS_FIRST_ZOID, ZFS_HEADER_MAGIC, ZFS_HEADER_OBJECT, ZFS_ROOT_OBJECT,
+    ZFS_SET_ATIME, ZFS_SET_GID, ZFS_SET_MODE, ZFS_SET_MTIME, ZFS_SET_SIZE, ZFS_SET_UID,
+    ZFS_ZAP_SALT, ZFS_ZNODE_OBJECT,
+};
+
+// ─────────────────────────────────────────────────────────────────────
+// Shared I/O context (owned by the dataset, reachable by the ZIL callbacks)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A type-erased [`ZioExecutor`] (the [`crate::dsl::pool::DslExecutor`]
+/// pattern): wraps any executor so [`Shared`] (and the ZIL callbacks that
+/// reach it) are non-generic.  The stack's I/O APIs take
+/// `&impl ZioExecutor`, and a concrete wrapper satisfies that with the
+/// executor behind the box — no trait-object `?Sized` bounds needed.
+struct ErasedExecutor {
+    inner: Box<dyn ZioExecutor + Send + Sync>,
+}
+
+impl ErasedExecutor {
+    /// Wrap any executor.
+    #[must_use]
+    fn new(executor: impl ZioExecutor + Send + Sync + 'static) -> Self {
+        Self {
+            inner: Box::new(executor),
+        }
+    }
+}
+
+impl ZioExecutor for ErasedExecutor {
+    fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+        self.inner.read(zio)
+    }
+    fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+        self.inner.write(zio)
+    }
+    fn flush(&self) -> Result<(), ZioError> {
+        self.inner.flush()
+    }
+}
+
+/// The immutable I/O context a [`Zfs`] dataset drives its substrate with.
+///
+/// It is shared (by `Arc`) with the [`Replay`](crate::zil::zlog::Replay) /
+/// [`GetWriteData`](crate::zil::zlog::GetWriteData) callbacks the ZIL invokes
+/// during commit / replay. Those callbacks reach it through a `Weak` handle
+/// (see [`ZfsReplay`] / [`ZfsGetData`]) so no reference cycle forms (this
+/// struct holds no pointer back to the dataset).
+struct Shared {
+    /// The ARC (admission / read cache).
+    arc: ArcCache,
+    /// The (erased) I/O backend.
+    exec: Arc<ErasedExecutor>,
+    /// The dataset's DMU objset id (== 1, the first).
+    os_id: u64,
+    /// The dataset's data block size (bytes).
+    blocksize: u64,
+    /// The vdev (pool) size in bytes (for `statfs`).
+    vdev_size: u64,
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Zfs — the dataset (the engine) + Inner — its state
+// ─────────────────────────────────────────────────────────────────────
+
+/// A mounted ZPL dataset: the VFS operation set over one DMU objset (C
+/// `zfs.h` / `zfs_vnops.c`), with ZIL-backed crash consistency.
+///
+/// The caller (the FUSE/CLI front-end) supplies the transaction group and the
+/// current time (seconds); the engine supplies the records and the durability.
+/// [`Zfs::init`] creates a fresh dataset; [`Zfs::mount`] opens (and
+/// crash-replays) an existing one.
+pub struct Zfs {
+    inner: Inner,
+}
+
+/// The dataset's state (the single source of durable truth is `sb`).
+struct Inner {
+    /// The pool superblock (the objset registry + space allocator).
+    sb: DmuSuperblock,
+    /// The dataset's DMU objset id.
+    os_id: u64,
+    /// The dataset header (persisted to object 3, block 0).
+    header: ZfsHeader,
+    /// The dataset's ZIL (restored from / written back to `header.zh`).
+    zil: Zilog,
+    /// The shared I/O context (also reachable by the ZIL callbacks).
+    shared: Arc<Shared>,
+    /// The dataset's data block size (bytes).
+    blocksize: u64,
+}
+
+/// An in-memory znode: the zoid plus the cached object-1 record (C
+/// `znode_t`, the `zn_phys` portion). [`Zfs::znode`] hands these out.
+pub struct Znode {
+    /// The zoid (the file-system inode number).
+    pub zoid: u64,
+    /// The znode record (size / mode / uid / gid / times).
+    pub rec: ZnodeRecord,
+}
+
+impl Znode {
+    /// Construct a znode from a zoid and its record.
+    #[must_use]
+    pub fn new(zoid: u64, rec: ZnodeRecord) -> Self {
+        Self { zoid, rec }
+    }
+    /// The file-type bits (`S_IFREG` / `S_IFDIR` / …).
+    #[must_use]
+    pub const fn ftype(&self) -> u64 {
+        self.rec.ftype()
+    }
+    /// Whether this is a directory.
+    #[must_use]
+    pub const fn is_dir(&self) -> bool {
+        self.rec.ftype() == S_IFDIR
+    }
+    /// Whether this is a regular file.
+    #[must_use]
+    pub const fn is_file(&self) -> bool {
+        self.rec.ftype() == S_IFREG
+    }
+    /// The `stat` projection of this znode.
+    #[must_use]
+    pub fn to_stat(&self) -> Zstat {
+        znode_to_stat(self.zoid, &self.rec)
+    }
+}
+
+impl Zfs {
+    // -- lifecycle (C `zfs_dataset_create` / `zfs_znode`) -----------------
+
+    /// Create a fresh dataset on a vdev of `vdev_size` (C `zfs_dataset_create`
+    /// + the objset/znode/ZAP bootstrap): the dataset's DMU objset, the
+    /// header object, the root-directory znode, and the root-directory ZAP.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the bootstrap;
+    /// - the mapped ZIO error on a write failure.
+    pub fn init(
+        vdev_size: u64,
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        txg: Txg,
+        now: u64,
+    ) -> OxideResult<Zfs> {
+        let os_id: u64 = 1;
+        let blocksize = ZFS_DATASET_BLOCKSIZE;
+        let mut os = Objset::create(vdev_size, blocksize)?;
+        debug_assert_eq!(os.id(), os_id);
+
+        // Object 3 block 0 — the dataset header (the ZIL header is zeroed;
+        // the `next_zoid` counter starts past the reserved 1..=4).
+        let header = ZfsHeader::new(1, ZFS_FIRST_ZOID);
+        os.write(
+            ZFS_HEADER_OBJECT,
+            0,
+            pad(header.to_bytes(), blocksize as usize),
+            txg,
+            &arc,
+            &exec,
+        )?;
+
+        // Object 1 block 2 — the root-directory znode record.
+        let root_rec = dir_record(ZFS_ROOT_OBJECT, now, 0, 0, 0o755);
+        os.write(
+            ZFS_ZNODE_OBJECT,
+            ZFS_ROOT_OBJECT,
+            pad(root_rec.to_bytes(), blocksize as usize),
+            txg,
+            &arc,
+            &exec,
+        )?;
+
+        // Object 2 block 0 — the root-directory ZAP (a fresh micro header).
+        let micro = micro_zap_block0(blocksize)?;
+        os.write(ZFS_ROOT_OBJECT, 0, micro, txg, &arc, &exec)?;
+
+        let sb = os.close();
+
+        let shared = Arc::new(Shared {
+            arc,
+            exec: Arc::new(ErasedExecutor::new(exec)),
+            os_id,
+            blocksize,
+            vdev_size,
+        });
+        let weak = Arc::downgrade(&shared);
+        let mut zil = Zilog::new(os_id, blocksize);
+        zil.set_replay(Box::new(ZfsReplay { core: weak.clone() }));
+        zil.get_data = Some(Box::new(ZfsGetData { core: weak }));
+
+        Ok(Zfs {
+            inner: Inner {
+                sb,
+                os_id,
+                header,
+                zil,
+                shared,
+                blocksize,
+            },
+        })
+    }
+
+    /// Open (mount) an existing dataset on the device (C `zfs_mount`): load
+    /// the superblock + header, restore the ZIL from the header, and
+    /// **crash-replay** any un-replayed intent-log records (idempotently)
+    /// before crash-cleaning the stale log space.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — a bad header (magic) or superblock;
+    /// - [`Error::Io`] / [`Error::NotSupported`] — a replayed record failed
+    ///   (the open aborts, matching the C `zil_replay` behavior);
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn mount(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        let os_id: u64 = 1;
+        let blocksize = ZFS_DATASET_BLOCKSIZE;
+        let mut sb = read_superblock(&exec, txg)?;
+
+        // The header (object 3, block 0).
+        let mut os = Objset::open(sb.clone(), &arc, os_id, txg, &exec)?;
+        let block = os.read(ZFS_HEADER_OBJECT, 0, txg, &arc, &exec)?;
+        sb = os.close();
+        if block.len() < ZfsHeader::SIZE {
+            return Err(Error::Corrupt);
+        }
+        let mut header = ZfsHeader::from_bytes(&block);
+        if header.magic != ZFS_HEADER_MAGIC {
+            return Err(Error::Corrupt);
+        }
+
+        let shared = Arc::new(Shared {
+            arc,
+            exec: Arc::new(ErasedExecutor::new(exec)),
+            os_id,
+            blocksize,
+            vdev_size: sb.vdev_size,
+        });
+        let weak = Arc::downgrade(&shared);
+        let mut zil = Zilog::with_header(os_id, blocksize, header.zh);
+        zil.set_replay(Box::new(ZfsReplay { core: weak.clone() }));
+        zil.get_data = Some(Box::new(ZfsGetData { core: weak }));
+
+        // The open path: replay the un-replayed records, then crash-clean.
+        zil.reset(&mut sb, shared.exec.as_ref())?;
+        header.zh = zil.header;
+
+        let inner = Inner {
+            sb,
+            os_id,
+            header,
+            zil,
+            shared,
+            blocksize,
+        };
+        let mut zfs = Zfs { inner };
+        // Persist the (crash-cleaned) header + superblock so the durable
+        // state reflects the replay.
+        zfs.persist_header_and_sb(txg)?;
+        Ok(zfs)
+    }
+
+    /// Close the dataset, handing back the pool superblock (every write is
+    /// already durable, so this is a hand-off, not a flush).
+    pub fn close(self) -> DmuSuperblock {
+        self.inner.sb
+    }
+
+    // -- read path (C `zfs_znode` / `zfs_vop_*`) --------------------------
+
+    /// Resolve `name` in directory `parent` to its zoid (C `zfs_znode`
+    /// lookup).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotADirectory`] if `parent` is not a directory;
+    /// [`Error::NotFound`] if `name` is absent.
+    pub fn lookup(&self, parent: u64, name: &[u8], txg: Txg) -> OxideResult<u64> {
+        let c = &self.inner;
+        check_dir(c, parent, txg)?;
+        dir_lookup(c, parent, name, txg)
+    }
+
+    /// The `stat` projection of the zoid's znode (C `zfs_vop_getattr`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the zoid is not a present znode.
+    pub fn getattr(&self, zoid: u64, txg: Txg) -> OxideResult<Zstat> {
+        let rec = read_znode_record(&self.inner, zoid, txg)?;
+        Ok(znode_to_stat(zoid, &rec))
+    }
+
+    /// The zoid's in-memory znode (record + zoid).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the zoid is not a present znode.
+    pub fn znode(&self, zoid: u64, txg: Txg) -> OxideResult<Znode> {
+        let rec = read_znode_record(&self.inner, zoid, txg)?;
+        Ok(Znode::new(zoid, rec))
+    }
+
+    /// Enumerate a directory's entries as `(name, child zoid)` pairs (C
+    /// `zfs_vop_readdir`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotADirectory`] if `zoid` is not a directory.
+    pub fn readdir(&self, zoid: u64, txg: Txg) -> OxideResult<Vec<(String, u64)>> {
+        let c = &self.inner;
+        check_dir(c, zoid, txg)?;
+        let io = zap_io(c, txg);
+        let mut zap = Zap::open(c.sb.clone(), c.os_id, zoid, &io)?;
+        let mut cursor = zap.cursor_init(&io)?;
+        let mut out = Vec::new();
+        while let Some(attr) = cursor.next() {
+            let name = core::str::from_utf8(&attr.name).map_err(|_| Error::Corrupt)?;
+            out.push((name.to_string(), attr.value));
+        }
+        Ok(out)
+    }
+
+    /// Read `len` bytes of the file at `offset` (C `zfs_vop_read`). A hole
+    /// block reads as zeros; a read past the end is clipped.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::IsADirectory`] — `zoid` is a directory;
+    /// - [`Error::NotFound`] — the zoid is not a present znode.
+    pub fn read(&self, zoid: u64, offset: u64, len: u64, txg: Txg) -> OxideResult<Vec<u8>> {
+        let c = &self.inner;
+        let rec = read_znode_record(c, zoid, txg)?;
+        if rec.ftype() == S_IFDIR {
+            return Err(Error::IsADirectory);
+        }
+        let len = len.min(rec.zn_size.saturating_sub(offset));
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let blocksize = c.blocksize;
+        let start_blk = offset / blocksize;
+        let end_blk = (offset + len - 1) / blocksize;
+        let mut out = Vec::with_capacity(len as usize);
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        for blk in start_blk..=end_blk {
+            let block = match os.read(zoid, blk, txg, &c.shared.arc, c.shared.exec.as_ref()) {
+                Ok(b) => b,
+                Err(Error::NotFound) => alloc::vec![0u8; blocksize as usize],
+                Err(e) => return Err(e),
+            };
+            let block_off = blk * blocksize;
+            let in_block = (offset.saturating_sub(block_off)) as usize;
+            let chunk = core::cmp::min(
+                len as usize - out.len(),
+                block.len().saturating_sub(in_block),
+            );
+            out.extend_from_slice(&block[in_block..in_block + chunk]);
+        }
+        out.truncate(len as usize);
+        Ok(out)
+    }
+
+    /// The `statfs` projection, sourced from the pool's free space (the min
+    /// mirror leg bounds `f_bfree`/`f_bavail`; C `zfs_statfs`).
+    #[must_use]
+    pub fn statfs(&self) -> ZstatFs {
+        let c = &self.inner;
+        let blocksize = c.blocksize;
+        let free = c.sb.free_space();
+        ZstatFs {
+            f_bsize: blocksize,
+            f_blocks: c.shared.vdev_size / blocksize,
+            f_bfree: free / blocksize,
+            f_bavail: free / blocksize,
+            f_files: c.header.next_zoid.saturating_sub(ZFS_FIRST_ZOID),
+            f_ffree: u64::MAX,
+            f_namemax: 255,
+        }
+    }
+
+    // -- mutation path (each: apply durably → log → commit) ---------------
+
+    /// Create a regular file `name` in directory `parent` (C
+    /// `zfs_vop_create` → `TX_CREATE`), returning its zoid.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyExists`], [`Error::NotADirectory`],
+    /// [`Error::NoSpaceLeft`].
+    pub fn create(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        txg: Txg,
+        now: u64,
+        uid: u64,
+        gid: u64,
+        mode: u64,
+    ) -> OxideResult<u64> {
+        let c = &mut self.inner;
+        check_dir(c, parent, txg)?;
+        if dir_contains(c, parent, name, txg)? {
+            return Err(Error::AlreadyExists);
+        }
+        if c.sb.free_space() < c.blocksize {
+            return Err(Error::NoSpaceLeft);
+        }
+        let zoid = c.header.next_zoid;
+        c.header.next_zoid = zoid.wrapping_add(1);
+        let rec = file_record(zoid, now, uid, gid, mode);
+        write_znode_record(c, zoid, &rec, txg)?;
+        dir_add(c, parent, name, zoid, txg)?;
+        let itx = build_create_itx(parent, zoid, &rec, name, now, TX_CREATE);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(zoid)
+    }
+
+    /// Create an empty directory `name` in directory `parent` (C
+    /// `zfs_vop_mkdir` → `TX_MKDIR`), returning its zoid.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyExists`], [`Error::NotADirectory`],
+    /// [`Error::NoSpaceLeft`].
+    pub fn mkdir(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        txg: Txg,
+        now: u64,
+        uid: u64,
+        gid: u64,
+        mode: u64,
+    ) -> OxideResult<u64> {
+        let c = &mut self.inner;
+        check_dir(c, parent, txg)?;
+        if dir_contains(c, parent, name, txg)? {
+            return Err(Error::AlreadyExists);
+        }
+        if c.sb.free_space() < 2 * c.blocksize {
+            return Err(Error::NoSpaceLeft);
+        }
+        let zoid = c.header.next_zoid;
+        c.header.next_zoid = zoid.wrapping_add(1);
+        let rec = dir_record(zoid, now, uid, gid, mode);
+        write_znode_record(c, zoid, &rec, txg)?;
+        init_dir_zap(c, zoid, txg)?;
+        dir_add(c, parent, name, zoid, txg)?;
+        let itx = build_create_itx(parent, zoid, &rec, name, now, TX_MKDIR);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(zoid)
+    }
+
+    /// Remove the file `name` from directory `parent` (C `zfs_vop_unlink`
+    /// → `TX_REMOVE`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`], [`Error::NotADirectory`],
+    /// [`Error::NotPermitted`] (a directory).
+    pub fn unlink(&mut self, parent: u64, name: &[u8], txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        check_dir(c, parent, txg)?;
+        let zoid = dir_lookup(c, parent, name, txg)?;
+        let rec = read_znode_record(c, zoid, txg)?;
+        if rec.ftype() == S_IFDIR {
+            return Err(Error::NotPermitted);
+        }
+        dir_remove(c, parent, name, txg)?;
+        // The MVP has no hard-link creation, so an unlinked name is always the
+        // last (only) name: free the object.
+        free_zoid(c, zoid, txg)?;
+        let itx = build_remove_itx(parent, name, TX_REMOVE);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(())
+    }
+
+    /// Remove the empty directory `name` from directory `parent` (C
+    /// `zfs_vop_rmdir` → `TX_RMDIR`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`], [`Error::NotADirectory`], [`Error::NotEmpty`].
+    pub fn rmdir(&mut self, parent: u64, name: &[u8], txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        check_dir(c, parent, txg)?;
+        let zoid = dir_lookup(c, parent, name, txg)?;
+        let rec = read_znode_record(c, zoid, txg)?;
+        if rec.ftype() != S_IFDIR {
+            return Err(Error::NotADirectory);
+        }
+        if dir_count(c, zoid, txg)? > 0 {
+            return Err(Error::NotEmpty);
+        }
+        dir_remove(c, parent, name, txg)?;
+        free_zoid(c, zoid, txg)?;
+        let itx = build_remove_itx(parent, name, TX_RMDIR);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(())
+    }
+
+    /// Rename `sname` in `sdir` to `tname` in `tdir` (C `zfs_vop_renamedir`
+    /// / `zfs_vop_rename` → `TX_RENAME`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`], [`Error::NotADirectory`], [`Error::AlreadyExists`].
+    pub fn rename(
+        &mut self,
+        sdir: u64,
+        sname: &[u8],
+        tdir: u64,
+        tname: &[u8],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let c = &mut self.inner;
+        check_dir(c, sdir, txg)?;
+        check_dir(c, tdir, txg)?;
+        let zoid = dir_lookup(c, sdir, sname, txg)?;
+        if dir_contains(c, tdir, tname, txg)? {
+            return Err(Error::AlreadyExists);
+        }
+        dir_remove(c, sdir, sname, txg)?;
+        dir_add(c, tdir, tname, zoid, txg)?;
+        let itx = build_rename_itx(sdir, tdir, sname, tname);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(())
+    }
+
+    /// Write `data` to the file `zoid` at `offset` (C `zfs_vop_write` →
+    /// `TX_WRITE`), returning the new file size. Sparse beyond `data` reads
+    /// as zeros; the write is logged in ≤ 2 KiB in-band chunks.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IsADirectory`], [`Error::NoSpaceLeft`], [`Error::NotFound`].
+    pub fn write(
+        &mut self,
+        zoid: u64,
+        offset: u64,
+        data: &[u8],
+        txg: Txg,
+        now: u64,
+    ) -> OxideResult<u64> {
+        let c = &mut self.inner;
+        let mut rec = read_znode_record(c, zoid, txg)?;
+        if rec.ftype() == S_IFDIR {
+            return Err(Error::IsADirectory);
+        }
+        let len = data.len() as u64;
+        let new_size = rec.zn_size.max(offset.saturating_add(len));
+        if len > c.sb.free_space() {
+            return Err(Error::NoSpaceLeft);
+        }
+        write_data(c, zoid, offset, data, txg)?;
+        rec.zn_size = new_size;
+        rec.phys.zn_mtime = now;
+        rec.phys.zn_atime = now;
+        write_znode_record(c, zoid, &rec, txg)?;
+        // One `TX_WRITE` per ≤ 2 KiB chunk (in-band `WR_COPIED`), all
+        // committed together below.
+        const CHUNK: u64 = 2048;
+        let mut pos = 0usize;
+        while (pos as u64) < len {
+            let n = core::cmp::min(CHUNK, len - pos as u64) as usize;
+            let itx = build_write_itx(zoid, offset + pos as u64, &data[pos..pos + n]);
+            c.zil.itx_assign(itx, txg.to_u64());
+            pos += n;
+        }
+        c.zil
+            .commit(&mut c.sb, c.shared.exec.as_ref(), txg.to_u64(), zoid, true)?;
+        c.header.zh = c.zil.header;
+        self.persist_header_and_sb(txg)?;
+        Ok(new_size)
+    }
+
+    /// Set the file `zoid`'s size to `newsize` (C `zfs_vop_setattr`
+    /// `FSET_SIZE` → `TX_TRUNCATE`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IsADirectory`], [`Error::NotFound`].
+    pub fn truncate(&mut self, zoid: u64, newsize: u64, txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        let mut rec = read_znode_record(c, zoid, txg)?;
+        if rec.ftype() == S_IFDIR {
+            return Err(Error::IsADirectory);
+        }
+        rec.zn_size = newsize;
+        write_znode_record(c, zoid, &rec, txg)?;
+        let itx = build_truncate_itx(zoid, newsize);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(())
+    }
+
+    /// Update `zoid`'s attributes per the `ZFS_SET_*` `mask` (C
+    /// `zfs_vop_setattr` → `TX_SETATTR`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`].
+    pub fn setattr(
+        &mut self,
+        zoid: u64,
+        mask: u64,
+        mode: u64,
+        uid: u64,
+        gid: u64,
+        size: u64,
+        atime: u64,
+        mtime: u64,
+        txg: Txg,
+        now: u64,
+    ) -> OxideResult<()> {
+        let c = &mut self.inner;
+        let mut rec = read_znode_record(c, zoid, txg)?;
+        if mask & ZFS_SET_MODE != 0 {
+            rec.zn_mode = (rec.zn_mode & S_IFMT) | mode;
+        }
+        if mask & ZFS_SET_UID != 0 {
+            rec.zn_uid = uid;
+        }
+        if mask & ZFS_SET_GID != 0 {
+            rec.zn_gid = gid;
+        }
+        if mask & ZFS_SET_SIZE != 0 {
+            rec.zn_size = size;
+        }
+        if mask & ZFS_SET_ATIME != 0 {
+            rec.phys.zn_atime = atime;
+        }
+        if mask & ZFS_SET_MTIME != 0 {
+            rec.phys.zn_mtime = mtime;
+        }
+        rec.phys.zn_ctime = now;
+        write_znode_record(c, zoid, &rec, txg)?;
+        let itx = build_setattr_itx(zoid, mask, mode, uid, gid, size, atime, mtime);
+        self.commit_op(txg, zoid, itx)?;
+        Ok(())
+    }
+
+    /// Commit (durable) the dataset's pending intent-log records for `zoid`
+    /// (C `zil_commit` / the `fsync`/`O_SYNC` path).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if a record exceeds the per-block budget, or
+    /// the pool is full.
+    pub fn fsync(&mut self, zoid: u64, txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        c.zil
+            .commit(&mut c.sb, c.shared.exec.as_ref(), txg.to_u64(), zoid, true)?;
+        c.header.zh = c.zil.header;
+        self.persist_header_and_sb(txg)
+    }
+
+    // -- internals ---------------------------------------------------------
+
+    /// Log `itx` and commit it durably, then persist the header + superblock.
+    fn commit_op(&mut self, txg: Txg, foid: u64, itx: Itx) -> OxideResult<()> {
+        let c = &mut self.inner;
+        if itx.txtype() != 0 {
+            c.zil.itx_assign(itx, txg.to_u64());
+        }
+        c.zil
+            .commit(&mut c.sb, c.shared.exec.as_ref(), txg.to_u64(), foid, true)?;
+        c.header.zh = c.zil.header;
+        self.persist_header_and_sb(txg)
+    }
+
+    /// Write the header (object 3, block 0) and then the superblock (last).
+    fn persist_header_and_sb(&mut self, txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        let header_bytes = pad(c.header.to_bytes(), c.blocksize as usize);
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        os.write(
+            ZFS_HEADER_OBJECT,
+            0,
+            header_bytes,
+            txg,
+            &c.shared.arc,
+            c.shared.exec.as_ref(),
+        )?;
+        c.sb = os.close();
+        write_superblock(&c.sb, txg, c.shared.exec.as_ref())
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Substrate helpers (drive the by-value Objset / Zap through the context)
+// ─────────────────────────────────────────────────────────────────────
+
+fn zap_io(c: &Inner, txg: Txg) -> ZapIo<'_, ErasedExecutor> {
+    ZapIo::new(txg, &c.shared.arc, c.shared.exec.as_ref())
+}
+
+/// Zero-pad `bytes` up to `blocksize`.
+fn pad(mut bytes: Vec<u8>, blocksize: usize) -> Vec<u8> {
+    bytes.resize(blocksize, 0);
+    bytes
+}
+
+/// A file znode record (type bits forced to `S_IFREG`).
+fn file_record(zoid: u64, now: u64, uid: u64, gid: u64, mode: u64) -> ZnodeRecord {
+    ZnodeRecord {
+        phys: ZnodePhys {
+            zn_fuid: Fuid::from_foid(zoid),
+            zn_atime: now,
+            zn_mtime: now,
+            zn_ctime: now,
+            zn_crtime: now,
+            zn_pad: [0; 4],
+        },
+        zn_size: 0,
+        zn_mode: S_IFREG | (mode & !S_IFMT),
+        zn_uid: uid,
+        zn_gid: gid,
+        zn_flags: 0,
+        zn_pad: 0,
+    }
+}
+
+/// A directory znode record (type bits forced to `S_IFDIR`).
+fn dir_record(zoid: u64, now: u64, uid: u64, gid: u64, mode: u64) -> ZnodeRecord {
+    ZnodeRecord {
+        phys: ZnodePhys {
+            zn_fuid: Fuid::from_foid(zoid),
+            zn_atime: now,
+            zn_mtime: now,
+            zn_ctime: now,
+            zn_crtime: now,
+            zn_pad: [0; 4],
+        },
+        zn_size: 0,
+        zn_mode: S_IFDIR | (mode & !S_IFMT),
+        zn_uid: uid,
+        zn_gid: gid,
+        zn_flags: 0,
+        zn_pad: 0,
+    }
+}
+
+/// The `stat` projection of a znode record.
+fn znode_to_stat(zoid: u64, rec: &ZnodeRecord) -> Zstat {
+    Zstat {
+        st_ino: zoid,
+        st_mode: rec.zn_mode,
+        st_size: rec.zn_size,
+        st_uid: rec.zn_uid,
+        st_gid: rec.zn_gid,
+        st_atime: rec.phys.zn_atime,
+        st_mtime: rec.phys.zn_mtime,
+        st_ctime: rec.phys.zn_ctime,
+        st_crtime: rec.phys.zn_crtime,
+        st_nlink: if rec.ftype() == S_IFDIR { 2 } else { 1 },
+    }
+}
+
+/// `ENOTDIR` gate: `zoid` must be a present directory.
+fn check_dir(c: &Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
+    let rec = read_znode_record(c, zoid, txg)?;
+    if rec.ftype() != S_IFDIR {
+        return Err(Error::NotADirectory);
+    }
+    Ok(())
+}
+
+/// Read the znode record at (object 1, block `zoid`); `ENOENT` if a hole.
+fn read_znode_record(c: &Inner, zoid: u64, txg: Txg) -> OxideResult<ZnodeRecord> {
+    let mut os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        txg,
+        c.shared.exec.as_ref(),
+    )?;
+    let block = os.read(
+        ZFS_ZNODE_OBJECT,
+        zoid,
+        txg,
+        &c.shared.arc,
+        c.shared.exec.as_ref(),
+    )?;
+    if block.len() < ZnodeRecord::SIZE {
+        return Err(Error::Corrupt);
+    }
+    let rec = ZnodeRecord::from_bytes(&block);
+    if !rec.is_present() {
+        return Err(Error::NotFound);
+    }
+    Ok(rec)
+}
+
+/// Write a znode record at (object 1, block `zoid`).
+fn write_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> OxideResult<()> {
+    let mut os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        txg,
+        c.shared.exec.as_ref(),
+    )?;
+    os.write(
+        ZFS_ZNODE_OBJECT,
+        zoid,
+        pad(rec.to_bytes(), c.blocksize as usize),
+        txg,
+        &c.shared.arc,
+        c.shared.exec.as_ref(),
+    )?;
+    c.sb = os.close();
+    Ok(())
+}
+
+/// Initialize a directory's ZAP (object `zoid`, block 0 = a micro header).
+fn init_dir_zap(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
+    let micro = micro_zap_block0(c.blocksize)?;
+    let mut os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        txg,
+        c.shared.exec.as_ref(),
+    )?;
+    os.write(zoid, 0, micro, txg, &c.shared.arc, c.shared.exec.as_ref())?;
+    c.sb = os.close();
+    Ok(())
+}
+
+/// A correct micro-ZAP block 0, built by creating a throwaway ZAP on a
+/// discard in-memory device and reading its first block back. (This produces
+/// the same byte-correct header for our fixed salt + blocksize without
+/// re-deriving the `MzapHeader` layout by hand.)
+fn micro_zap_block0(blocksize: u64) -> OxideResult<Vec<u8>> {
+    // The pool allocator reserves the first `DATA_START` (1 MiB) for the
+    // superblock, so the throwaway device must be at least that large.
+    let vdev_size = 4 * 1024 * 1024;
+    let discard = MockExecutor::new(vdev_size as usize);
+    let arc = ArcCache::new(4096);
+    let io = ZapIo::new(Txg::MINIMUM, &arc, &discard);
+    let zap = Zap::create(vdev_size, blocksize, ZFS_ZAP_SALT, 0, &io)?;
+    let sb = zap.close();
+    let mut os = Objset::open(sb, &arc, 1, Txg::MINIMUM, &discard)?;
+    os.read(1, 0, Txg::MINIMUM, &arc, &discard)
+}
+
+/// Add `name → zoid` to directory `doid`'s ZAP.
+fn dir_add(c: &mut Inner, doid: u64, name: &[u8], zoid: u64, txg: Txg) -> OxideResult<()> {
+    let io = zap_io(c, txg);
+    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
+    zap.add(name, zoid, &io)?;
+    c.sb = zap.close();
+    Ok(())
+}
+
+/// Whether `name` is present in directory `doid`'s ZAP.
+fn dir_contains(c: &Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<bool> {
+    let io = zap_io(c, txg);
+    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
+    Ok(zap.contains(name, &io)?)
+}
+
+/// Look up `name` in directory `doid`'s ZAP.
+fn dir_lookup(c: &Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<u64> {
+    let io = zap_io(c, txg);
+    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
+    Ok(zap.lookup(name, &io)?)
+}
+
+/// Remove `name` from directory `doid`'s ZAP.
+fn dir_remove(c: &mut Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<()> {
+    let io = zap_io(c, txg);
+    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
+    zap.remove(name, &io)?;
+    c.sb = zap.close();
+    Ok(())
+}
+
+/// The entry count of directory `doid`'s ZAP.
+fn dir_count(c: &Inner, doid: u64, txg: Txg) -> OxideResult<u64> {
+    let io = zap_io(c, txg);
+    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
+    Ok(zap.count(&io)?)
+}
+
+/// Write `data` to file `zoid` at `offset` (whole blocks; a partial first /
+/// last block is read-modify-written), updating the superblock.
+fn write_data(c: &mut Inner, zoid: u64, offset: u64, data: &[u8], txg: Txg) -> OxideResult<()> {
+    let blocksize = c.blocksize;
+    let len = data.len() as u64;
+    if len == 0 {
+        return Ok(());
+    }
+    let start_blk = offset / blocksize;
+    let end_blk = (offset + len - 1) / blocksize;
+    let mut os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        txg,
+        c.shared.exec.as_ref(),
+    )?;
+    let mut pos = 0usize;
+    let mut in_block = (offset % blocksize) as usize;
+    for blk in start_blk..=end_blk {
+        let slice_len = core::cmp::min(len - pos as u64, blocksize - in_block as u64) as usize;
+        let mut block = match os.read(zoid, blk, txg, &c.shared.arc, c.shared.exec.as_ref()) {
+            Ok(b) => b,
+            Err(Error::NotFound) => alloc::vec![0u8; blocksize as usize],
+            Err(e) => return Err(e),
+        };
+        block[in_block..in_block + slice_len].copy_from_slice(&data[pos..pos + slice_len]);
+        os.write(zoid, blk, block, txg, &c.shared.arc, c.shared.exec.as_ref())?;
+        pos += slice_len;
+        in_block = 0;
+    }
+    c.sb = os.close();
+    Ok(())
+}
+
+/// Free the zoid's data object (object `zoid`) and zero its znode record
+/// (object 1, block `zoid`). The shared znode table (object 1) is not freed.
+fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
+    let mut os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        txg,
+        c.shared.exec.as_ref(),
+    )?;
+    match os.free_object(zoid, txg, &c.shared.arc, c.shared.exec.as_ref()) {
+        Ok(_) | Err(Error::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    os.write(
+        ZFS_ZNODE_OBJECT,
+        zoid,
+        alloc::vec![0u8; c.blocksize as usize],
+        txg,
+        &c.shared.arc,
+        c.shared.exec.as_ref(),
+    )?;
+    c.sb = os.close();
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Raw superblock I/O (the crash-consistency commit point)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A read budget large enough for the MVP pool superblock body.
+const SB_READ_SIZE: u64 = 64 * 1024;
+
+/// Read + deserialize the pool superblock at [`SUPERBLOCK_OFFSET`].
+fn read_superblock(executor: &impl ZioExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
+    let z = zio_read_phys(txg, ZioPriority::SyncRead, SUPERBLOCK_OFFSET, SB_READ_SIZE);
+    z.set_data_buf(ZioBuf::with_len(SB_READ_SIZE as usize));
+    let err = z.execute(executor);
+    if !err.is_ok() {
+        return Err(err.to_oxidefs_error());
+    }
+    DmuSuperblock::deserialize(&z.data_slice())
+}
+
+/// Serialize + write the pool superblock (durable).
+fn write_superblock(sb: &DmuSuperblock, txg: Txg, executor: &impl ZioExecutor) -> OxideResult<()> {
+    let bytes = sb.serialize();
+    let z = zio_write_phys(
+        txg,
+        ZioPriority::SyncWrite,
+        SUPERBLOCK_OFFSET,
+        bytes.len() as u64,
+    );
+    z.set_data(&bytes);
+    let err = z.execute(executor);
+    if !err.is_ok() {
+        return Err(err.to_oxidefs_error());
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ZIL itx builders (C `zfs_create_itx` / `zfs_write_itx` / …)
+// ─────────────────────────────────────────────────────────────────────
+
+fn new_itx(lr: Vec<u8>, foid: u64) -> Itx {
+    Itx {
+        itx_private: core::ptr::null_mut(),
+        itx_gen: 0,
+        itx_wr_state: WrState::Indirect,
+        itx_sync: true,
+        itx_callback: None,
+        itx_oid: foid,
+        lr,
+    }
+}
+
+/// A `TX_CREATE` / `TX_MKDIR` record (the 104-byte prefix + NUL-terminated
+/// name).
+fn build_create_itx(
+    doid: u64,
+    foid: u64,
+    rec: &ZnodeRecord,
+    name: &[u8],
+    now: u64,
+    txtype: u64,
+) -> Itx {
+    let reclen = LrCreate::SIZE as u64 + name.len() as u64 + 1;
+    let lr_create = LrCreate {
+        common: Lr {
+            lrc_txtype: txtype,
+            lrc_reclen: reclen,
+            lrc_txg: 0,
+            lrc_seq: 0,
+        },
+        lr_doid: doid,
+        lr_foid: foid,
+        lr_mode: rec.zn_mode,
+        lr_uid: rec.zn_uid,
+        lr_gid: rec.zn_gid,
+        lr_gen: now,
+        lr_crtime: [now, 0],
+        lr_rdev: 0,
+    };
+    let mut lr = lr_create.to_bytes();
+    lr.extend_from_slice(name);
+    lr.push(0);
+    new_itx(lr, foid)
+}
+
+/// A `TX_REMOVE` / `TX_RMDIR` record (the 40-byte prefix + NUL-terminated
+/// name).
+fn build_remove_itx(doid: u64, name: &[u8], txtype: u64) -> Itx {
+    let reclen = LrRemove::SIZE as u64 + name.len() as u64 + 1;
+    let lr_remove = LrRemove {
+        common: Lr {
+            lrc_txtype: txtype,
+            lrc_reclen: reclen,
+            lrc_txg: 0,
+            lrc_seq: 0,
+        },
+        lr_doid: doid,
+    };
+    let mut lr = lr_remove.to_bytes();
+    lr.extend_from_slice(name);
+    lr.push(0);
+    new_itx(lr, 0)
+}
+
+/// A `TX_RENAME` record (the 48-byte prefix + two NUL-terminated names).
+fn build_rename_itx(sdoid: u64, tdoid: u64, sname: &[u8], tname: &[u8]) -> Itx {
+    let reclen = LrRename::SIZE as u64 + sname.len() as u64 + 1 + tname.len() as u64 + 1;
+    let lr_rename = LrRename {
+        common: Lr {
+            lrc_txtype: TX_RENAME,
+            lrc_reclen: reclen,
+            lrc_txg: 0,
+            lrc_seq: 0,
+        },
+        lr_sdoid: sdoid,
+        lr_tdoid: tdoid,
+    };
+    let mut lr = lr_rename.to_bytes();
+    lr.extend_from_slice(sname);
+    lr.push(0);
+    lr.extend_from_slice(tname);
+    lr.push(0);
+    new_itx(lr, 0)
+}
+
+/// A `TX_WRITE` record (`WR_COPIED`: the 192-byte prefix + in-band data).
+fn build_write_itx(foid: u64, offset: u64, data: &[u8]) -> Itx {
+    let reclen = LrWrite::SIZE as u64 + data.len() as u64;
+    let lrw = LrWrite {
+        common: Lr {
+            lrc_txtype: TX_WRITE,
+            lrc_reclen: reclen,
+            lrc_txg: 0,
+            lrc_seq: 0,
+        },
+        lr_foid: foid,
+        lr_offset: offset,
+        lr_length: data.len() as u64,
+        lr_blkoff: 0,
+        lr_blkptr: BlkPtrRaw::ZERO,
+    };
+    let mut lr = lrw.to_bytes();
+    lr.extend_from_slice(data);
+    let mut itx = new_itx(lr, foid);
+    itx.itx_wr_state = WrState::Copied;
+    itx
+}
+
+/// A `TX_TRUNCATE` record.
+fn build_truncate_itx(foid: u64, newsize: u64) -> Itx {
+    let lr_trunc = LrTruncate {
+        common: Lr {
+            lrc_txtype: TX_TRUNCATE,
+            lrc_reclen: LrTruncate::SIZE as u64,
+            lrc_txg: 0,
+            lrc_seq: 0,
+        },
+        lr_foid: foid,
+        lr_offset: 0,
+        lr_length: newsize,
+    };
+    new_itx(lr_trunc.to_bytes(), foid)
+}
+
+/// A `TX_SETATTR` record.
+fn build_setattr_itx(
+    foid: u64,
+    mask: u64,
+    mode: u64,
+    uid: u64,
+    gid: u64,
+    size: u64,
+    atime: u64,
+    mtime: u64,
+) -> Itx {
+    let lr_sa = LrSetattr {
+        common: Lr {
+            lrc_txtype: TX_SETATTR,
+            lrc_reclen: LrSetattr::SIZE as u64,
+            lrc_txg: 0,
+            lrc_seq: 0,
+        },
+        lr_foid: foid,
+        lr_mask: mask,
+        lr_mode: mode,
+        lr_uid: uid,
+        lr_gid: gid,
+        lr_size: size,
+        lr_atime: [atime, 0],
+        lr_mtime: [mtime, 0],
+    };
+    new_itx(lr_sa.to_bytes(), foid)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// The ZPL `Replay` vector (C `zfs_replay_*`) — applied on [`Zfs::mount`]
+// ─────────────────────────────────────────────────────────────────────
+
+/// The C `zfs_replay_*` vector: re-applies one intent-log record
+/// idempotently (the effect was already durable write-through; replay is the
+/// safety net for a torn / partial op). It reaches the dataset's I/O context
+/// through a `Weak` handle (no reference cycle: [`Shared`] points nowhere
+/// back).
+struct ZfsReplay {
+    core: Weak<Shared>,
+}
+
+impl ZfsReplay {
+    fn apply(shared: &Shared, txtype: u64, lr: &[u8], data: Option<&[u8]>) -> OxideResult<()> {
+        let txg = Txg::MINIMUM;
+        let mut sb = read_superblock(shared.exec.as_ref(), txg)?;
+        match txtype {
+            TX_CREATE | TX_MKDIR => {
+                let lr_create = LrCreate::from_bytes(lr);
+                let name = record_name(lr, LrCreate::SIZE);
+                let rec = record_from_create(&lr_create);
+                // Idempotency probe (C `zfs_replay_create`): the effect may
+                // already be durable — re-applying it unconditionally would
+                // clobber state a later op set (e.g., a `TX_WRITE`'s size,
+                // which postdates this record's own apply).
+                let record_present =
+                    match read_znode_record_shared(shared, &sb, lr_create.lr_foid, txg) {
+                        Ok(_) => true,
+                        Err(Error::NotFound) => false,
+                        Err(e) => return Err(e),
+                    };
+                if record_present {
+                    // A torn `mkdir` may have made the record durable before
+                    // the ZAP block: ensure the header block is present.
+                    if rec.ftype() == S_IFDIR {
+                        ensure_dir_zap(shared, &mut sb, lr_create.lr_foid, txg)?;
+                    }
+                } else {
+                    let mut os = Objset::open(
+                        sb.clone(),
+                        &shared.arc,
+                        shared.os_id,
+                        txg,
+                        shared.exec.as_ref(),
+                    )?;
+                    os.write(
+                        ZFS_ZNODE_OBJECT,
+                        lr_create.lr_foid,
+                        pad(rec.to_bytes(), shared.blocksize as usize),
+                        txg,
+                        &shared.arc,
+                        shared.exec.as_ref(),
+                    )?;
+                    if rec.ftype() == S_IFDIR {
+                        let micro = micro_zap_block0(shared.blocksize)?;
+                        os.write(
+                            lr_create.lr_foid,
+                            0,
+                            micro,
+                            txg,
+                            &shared.arc,
+                            shared.exec.as_ref(),
+                        )?;
+                    }
+                    sb = os.close();
+                }
+                let io = ZapIo::new(txg, &shared.arc, shared.exec.as_ref());
+                let mut zap = Zap::open(sb.clone(), shared.os_id, lr_create.lr_doid, &io)?;
+                // add-or-overwrite: idempotent
+                zap.update(&name, lr_create.lr_foid, &io)?;
+                sb = zap.close();
+                write_superblock(&sb, txg, shared.exec.as_ref())?;
+            }
+            TX_REMOVE | TX_RMDIR => {
+                let lr_remove = LrRemove::from_bytes(lr);
+                let name = record_name(lr, LrRemove::SIZE);
+                let io = ZapIo::new(txg, &shared.arc, shared.exec.as_ref());
+                let mut zap = Zap::open(sb.clone(), shared.os_id, lr_remove.lr_doid, &io)?;
+                // Remember the zoid before removing the name: the original
+                // `unlink`/`rmdir` frees the object, so the replay must too.
+                let removed_zoid = if zap.contains(&name, &io)? {
+                    let zoid = zap.lookup(&name, &io)?;
+                    zap.remove(&name, &io)?;
+                    Some(zoid)
+                } else {
+                    None
+                };
+                sb = zap.close();
+                // Free the object (idempotent). Without this, a `TX_CREATE`
+                // replayed earlier in the chain resurrects a record the
+                // original op had already freed, and the name-less record
+                // leaks (the zoid stays allocated and resolvable).
+                if let Some(zoid) = removed_zoid {
+                    let mut os = Objset::open(
+                        sb.clone(),
+                        &shared.arc,
+                        shared.os_id,
+                        txg,
+                        shared.exec.as_ref(),
+                    )?;
+                    match os.free_object(zoid, txg, &shared.arc, shared.exec.as_ref()) {
+                        Ok(_) | Err(Error::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                    os.write(
+                        ZFS_ZNODE_OBJECT,
+                        zoid,
+                        alloc::vec![0u8; shared.blocksize as usize],
+                        txg,
+                        &shared.arc,
+                        shared.exec.as_ref(),
+                    )?;
+                    sb = os.close();
+                }
+                write_superblock(&sb, txg, shared.exec.as_ref())?;
+            }
+            TX_RENAME => {
+                let lr_rename = LrRename::from_bytes(lr);
+                let (sname, tname) = record_two_names(lr, LrRename::SIZE);
+                let io = ZapIo::new(txg, &shared.arc, shared.exec.as_ref());
+                let mut zap_s = Zap::open(sb.clone(), shared.os_id, lr_rename.lr_sdoid, &io)?;
+                let zoid = if zap_s.contains(&sname, &io)? {
+                    zap_s.lookup(&sname, &io)?
+                } else {
+                    return Ok(()); // already gone: idempotent no-op
+                };
+                zap_s.remove(&sname, &io)?;
+                sb = zap_s.close();
+                let mut zap_t = Zap::open(sb.clone(), shared.os_id, lr_rename.lr_tdoid, &io)?;
+                zap_t.update(&tname, zoid, &io)?; // idempotent
+                sb = zap_t.close();
+                write_superblock(&sb, txg, shared.exec.as_ref())?;
+            }
+            TX_WRITE => {
+                let lrw = LrWrite::from_bytes(lr);
+                let d = match data {
+                    Some(d) => d.to_vec(),
+                    None => {
+                        // `WR_COPIED`: the payload is inline after the prefix.
+                        let end = (LrWrite::SIZE + lrw.lr_length as usize).min(lr.len());
+                        lr[LrWrite::SIZE..end].to_vec()
+                    }
+                };
+                replay_write(shared, &mut sb, lrw.lr_foid, lrw.lr_offset, &d, txg)?;
+            }
+            TX_TRUNCATE => {
+                let lr_trunc = LrTruncate::from_bytes(lr);
+                let mut rec = read_znode_record_shared(shared, &sb, lr_trunc.lr_foid, txg)?;
+                rec.zn_size = lr_trunc.lr_length;
+                write_znode_record_shared(shared, &mut sb, lr_trunc.lr_foid, &rec, txg)?;
+                write_superblock(&sb, txg, shared.exec.as_ref())?;
+            }
+            TX_SETATTR => {
+                let lr_sa = LrSetattr::from_bytes(lr);
+                let mut rec = read_znode_record_shared(shared, &sb, lr_sa.lr_foid, txg)?;
+                if lr_sa.lr_mask & ZFS_SET_MODE != 0 {
+                    rec.zn_mode = lr_sa.lr_mode;
+                }
+                if lr_sa.lr_mask & ZFS_SET_UID != 0 {
+                    rec.zn_uid = lr_sa.lr_uid;
+                }
+                if lr_sa.lr_mask & ZFS_SET_GID != 0 {
+                    rec.zn_gid = lr_sa.lr_gid;
+                }
+                if lr_sa.lr_mask & ZFS_SET_SIZE != 0 {
+                    rec.zn_size = lr_sa.lr_size;
+                }
+                if lr_sa.lr_mask & ZFS_SET_ATIME != 0 {
+                    rec.phys.zn_atime = lr_sa.lr_atime[0];
+                }
+                if lr_sa.lr_mask & ZFS_SET_MTIME != 0 {
+                    rec.phys.zn_mtime = lr_sa.lr_mtime[0];
+                }
+                write_znode_record_shared(shared, &mut sb, lr_sa.lr_foid, &rec, txg)?;
+                write_superblock(&sb, txg, shared.exec.as_ref())?;
+            }
+            _ => return Err(Error::NotSupported),
+        }
+        Ok(())
+    }
+}
+
+impl Replay for ZfsReplay {
+    fn replay(
+        &self,
+        txtype: u64,
+        lr: &[u8],
+        data: Option<&[u8]>,
+        _byteswap: bool,
+    ) -> OxideResult<()> {
+        let Some(shared) = self.core.upgrade() else {
+            return Err(Error::Internal);
+        };
+        ZfsReplay::apply(&shared, txtype, lr, data)
+    }
+}
+
+/// The C `zil_get_data_t` vector: resolve the in-band write payload for a
+/// `TX_WRITE` at commit time (the MVP writes are `WR_COPIED`, so this is
+/// registered for completeness / the `WR_NEED_COPY` path).
+struct ZfsGetData {
+    core: Weak<Shared>,
+}
+
+impl GetWriteData for ZfsGetData {
+    fn get_data(
+        &self,
+        oid: u64,
+        offset: u64,
+        length: u64,
+        _gen: u64,
+        _lrw: &mut LrWrite,
+        buf: &mut [u8],
+    ) -> OxideResult<()> {
+        let Some(shared) = self.core.upgrade() else {
+            return Err(Error::NotSupported);
+        };
+        if !buf.is_empty() {
+            // `WR_NEED_COPY`: fetch the payload from the file's (durable) block.
+            let txg = Txg::MINIMUM;
+            let sb = read_superblock(shared.exec.as_ref(), txg)?;
+            let mut os = Objset::open(sb, &shared.arc, shared.os_id, txg, shared.exec.as_ref())?;
+            let blk = offset / shared.blocksize;
+            let in_block = (offset % shared.blocksize) as usize;
+            let block = match os.read(oid, blk, txg, &shared.arc, shared.exec.as_ref()) {
+                Ok(b) => b,
+                Err(Error::NotFound) => alloc::vec![0u8; shared.blocksize as usize],
+                Err(e) => return Err(e),
+            };
+            let n = core::cmp::min(
+                buf.len(),
+                core::cmp::min(length as usize, block.len().saturating_sub(in_block)),
+            );
+            buf[..n].copy_from_slice(&block[in_block..in_block + n]);
+        }
+        Ok(())
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Replay-side helpers (Shared + a mutable sb)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A NUL-terminated name following a fixed-length record prefix.
+fn record_name(lr: &[u8], prefix: usize) -> Vec<u8> {
+    let rest = &lr[prefix..];
+    let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    rest[..nul].to_vec()
+}
+
+/// Two NUL-terminated names following a fixed-length record prefix.
+fn record_two_names(lr: &[u8], prefix: usize) -> (Vec<u8>, Vec<u8>) {
+    let rest = &lr[prefix..];
+    let nul1 = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let first = rest[..nul1].to_vec();
+    let second = if nul1 + 1 < rest.len() {
+        let r2 = &rest[nul1 + 1..];
+        let nul2 = r2.iter().position(|&b| b == 0).unwrap_or(r2.len());
+        r2[..nul2].to_vec()
+    } else {
+        Vec::new()
+    };
+    (first, second)
+}
+
+/// Reconstruct a znode record from an `LrCreate` (for replay).
+fn record_from_create(lr_create: &LrCreate) -> ZnodeRecord {
+    let crtime = lr_create.lr_crtime[0];
+    ZnodeRecord {
+        phys: ZnodePhys {
+            zn_fuid: Fuid::from_foid(lr_create.lr_foid),
+            zn_atime: crtime,
+            zn_mtime: crtime,
+            zn_ctime: crtime,
+            zn_crtime: crtime,
+            zn_pad: [0; 4],
+        },
+        zn_size: 0,
+        zn_mode: lr_create.lr_mode,
+        zn_uid: lr_create.lr_uid,
+        zn_gid: lr_create.lr_gid,
+        zn_flags: 0,
+        zn_pad: 0,
+    }
+}
+
+fn read_znode_record_shared(
+    shared: &Shared,
+    sb: &DmuSuperblock,
+    zoid: u64,
+    txg: Txg,
+) -> OxideResult<ZnodeRecord> {
+    let mut os = Objset::open(
+        sb.clone(),
+        &shared.arc,
+        shared.os_id,
+        txg,
+        shared.exec.as_ref(),
+    )?;
+    let block = os.read(
+        ZFS_ZNODE_OBJECT,
+        zoid,
+        txg,
+        &shared.arc,
+        shared.exec.as_ref(),
+    )?;
+    if block.len() < ZnodeRecord::SIZE {
+        return Err(Error::Corrupt);
+    }
+    let rec = ZnodeRecord::from_bytes(&block);
+    if !rec.is_present() {
+        return Err(Error::NotFound);
+    }
+    Ok(rec)
+}
+
+fn write_znode_record_shared(
+    shared: &Shared,
+    sb: &mut DmuSuperblock,
+    zoid: u64,
+    rec: &ZnodeRecord,
+    txg: Txg,
+) -> OxideResult<()> {
+    let mut os = Objset::open(
+        sb.clone(),
+        &shared.arc,
+        shared.os_id,
+        txg,
+        shared.exec.as_ref(),
+    )?;
+    os.write(
+        ZFS_ZNODE_OBJECT,
+        zoid,
+        pad(rec.to_bytes(), shared.blocksize as usize),
+        txg,
+        &shared.arc,
+        shared.exec.as_ref(),
+    )?;
+    *sb = os.close();
+    Ok(())
+}
+
+fn replay_write(
+    shared: &Shared,
+    sb: &mut DmuSuperblock,
+    zoid: u64,
+    offset: u64,
+    data: &[u8],
+    txg: Txg,
+) -> OxideResult<()> {
+    let blocksize = shared.blocksize;
+    let len = data.len() as u64;
+    if len == 0 {
+        return Ok(());
+    }
+    let start_blk = offset / blocksize;
+    let end_blk = (offset + len - 1) / blocksize;
+    let mut os = Objset::open(
+        sb.clone(),
+        &shared.arc,
+        shared.os_id,
+        txg,
+        shared.exec.as_ref(),
+    )?;
+    let mut pos = 0usize;
+    let mut in_block = (offset % blocksize) as usize;
+    for blk in start_blk..=end_blk {
+        let slice_len = core::cmp::min(len - pos as u64, blocksize - in_block as u64) as usize;
+        let mut block = match os.read(zoid, blk, txg, &shared.arc, shared.exec.as_ref()) {
+            Ok(b) => b,
+            Err(Error::NotFound) => alloc::vec![0u8; blocksize as usize],
+            Err(e) => return Err(e),
+        };
+        block[in_block..in_block + slice_len].copy_from_slice(&data[pos..pos + slice_len]);
+        os.write(zoid, blk, block, txg, &shared.arc, shared.exec.as_ref())?;
+        pos += slice_len;
+        in_block = 0;
+    }
+    *sb = os.close();
+    // A torn write may have made the data durable before the size update
+    // (`Zfs::write` writes the data block, then the record): restore the
+    // size idempotently (it only ever grows). A missing record (a write
+    // with no `TX_CREATE`) has nothing to size.
+    if let Ok(mut rec) = read_znode_record_shared(shared, sb, zoid, txg) {
+        let new_size = rec.zn_size.max(offset.saturating_add(len));
+        if rec.zn_size != new_size {
+            rec.zn_size = new_size;
+            write_znode_record_shared(shared, sb, zoid, &rec, txg)?;
+        }
+    }
+    write_superblock(sb, txg, shared.exec.as_ref())?;
+    Ok(())
+}
+
+/// Ensure the directory's ZAP object has its micro block 0 (idempotent):
+/// a torn `mkdir` may have made the znode record durable before the ZAP
+/// block, so replay re-writes the header block if the object is absent.
+fn ensure_dir_zap(shared: &Shared, sb: &mut DmuSuperblock, zoid: u64, txg: Txg) -> OxideResult<()> {
+    let mut os = Objset::open(
+        sb.clone(),
+        &shared.arc,
+        shared.os_id,
+        txg,
+        shared.exec.as_ref(),
+    )?;
+    match os.read(zoid, 0, txg, &shared.arc, shared.exec.as_ref()) {
+        Ok(_) => {} // the ZAP block is durable
+        Err(Error::NotFound) => {
+            let micro = micro_zap_block0(shared.blocksize)?;
+            os.write(zoid, 0, micro, txg, &shared.arc, shared.exec.as_ref())?;
+        }
+        Err(e) => return Err(e),
+    }
+    *sb = os.close();
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+    use oxidefs_kernel::sync::{Arc as KArc, Mutex};
+
+    const VDEV: u64 = 8 << 20;
+    const TXG: Txg = Txg::from_u64(1);
+
+    fn fresh_mem() -> KArc<Mutex<Vec<u8>>> {
+        KArc::new(Mutex::new(vec![0u8; VDEV as usize]))
+    }
+
+    fn make_fs(mem: KArc<Mutex<Vec<u8>>>) -> Zfs {
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+        Zfs::init(VDEV, arc, exec, TXG, 100).unwrap()
+    }
+
+    fn reopen(mem: &KArc<Mutex<Vec<u8>>>) -> Zfs {
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+        Zfs::mount(arc, exec, TXG).unwrap()
+    }
+
+    #[test]
+    fn init_then_mount_roundtrip() {
+        let mem = fresh_mem();
+        let zfs = make_fs(mem.clone());
+        let st = zfs.getattr(ZFS_ROOT_OBJECT, TXG).unwrap();
+        assert_eq!(st.st_mode & S_IFMT, S_IFDIR);
+        let fs = zfs.statfs();
+        assert_eq!(fs.f_bsize, ZFS_DATASET_BLOCKSIZE);
+        assert!(fs.f_blocks > 0);
+        drop(zfs);
+        let zfs2 = reopen(&mem);
+        let st2 = zfs2.getattr(ZFS_ROOT_OBJECT, TXG).unwrap();
+        assert_eq!(st2.st_mode & S_IFMT, S_IFDIR);
+    }
+
+    #[test]
+    fn create_write_read_roundtrip() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"hello", TXG, 100, 0, 0, 0o644).unwrap();
+        let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+        let newsize = zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        assert_eq!(newsize, 4096);
+        let got = zfs.read(zoid, 0, 4096, TXG).unwrap();
+        assert_eq!(got, data);
+        let st = zfs.getattr(zoid, TXG).unwrap();
+        assert_eq!(st.st_size, 4096);
+        assert_eq!(st.st_mode & S_IFMT, S_IFREG);
+        let entries = zfs.readdir(root, TXG).unwrap();
+        assert!(entries.iter().any(|(n, z)| n == "hello" && *z == zoid));
+    }
+
+    #[test]
+    fn write_survives_multi_mount_replay() {
+        // Regression (D04): a write committed in one mount must survive a
+        // remount that ZIL-replays it, even when the replay path frees blocks
+        // back into the shared allocator and a later mount reuses them. This
+        // exercises the `DmuSpace::alloc` split path (see
+        // `dmu::space::tests::split_does_not_double_allocate`).
+        let data: Vec<u8> = (0..512).map(|i| (i % 127) as u8).collect();
+        let mem = fresh_mem();
+        // process 1: init + mkdir + create.
+        {
+            let mut zfs = make_fs(mem.clone());
+            let dir = zfs
+                .mkdir(ZFS_ROOT_OBJECT, b"dir", TXG, 100, 0, 0, 0o755)
+                .unwrap();
+            zfs.create(dir, b"f1", TXG, 100, 0, 0, 0o644).unwrap();
+            drop(zfs);
+        }
+        // process 2: write dir/f1.
+        {
+            let mut zfs = reopen(&mem);
+            let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).unwrap();
+            let f1 = zfs.lookup(dir, b"f1", TXG).unwrap();
+            zfs.write(f1, 0, &data, TXG, 100).unwrap();
+            drop(zfs);
+        }
+        // process 3: read dir/f1 (the crash-replay boundary).
+        let zfs = reopen(&mem);
+        let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).unwrap();
+        let f1 = zfs.lookup(dir, b"f1", TXG).unwrap();
+        let got = zfs.read(f1, 0, 512, TXG).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn mkdir_readdir_unlink() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let d = zfs.mkdir(root, b"sub", TXG, 100, 0, 0, 0o755).unwrap();
+        assert_eq!(zfs.getattr(d, TXG).unwrap().st_mode & S_IFMT, S_IFDIR);
+        let f = zfs.create(d, b"inner", TXG, 100, 0, 0, 0o644).unwrap();
+        assert!(zfs
+            .readdir(d, TXG)
+            .unwrap()
+            .iter()
+            .any(|(n, _)| n == "inner"));
+        let _ = f;
+        zfs.unlink(d, b"inner", TXG).unwrap();
+        assert!(zfs.readdir(d, TXG).unwrap().is_empty());
+        zfs.rmdir(root, b"sub", TXG).unwrap();
+        assert!(zfs.readdir(root, TXG).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_moves_entry() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"old", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.rename(root, b"old", root, b"new", TXG).unwrap();
+        assert_eq!(zfs.lookup(root, b"new", TXG).unwrap(), zoid);
+        assert!(matches!(
+            zfs.lookup(root, b"old", TXG),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn sparse_read_is_zeros() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"sparse", TXG, 100, 0, 0, 0o644).unwrap();
+        // Write only the second 4 KiB block; the first is a hole.
+        let data = vec![0xABu8; 4096];
+        zfs.write(zoid, 4096, &data, TXG, 200).unwrap();
+        let first = zfs.read(zoid, 0, 4096, TXG).unwrap();
+        assert!(first.iter().all(|&b| b == 0));
+        let second = zfs.read(zoid, 4096, 4096, TXG).unwrap();
+        assert_eq!(second, data);
+    }
+
+    #[test]
+    fn truncate_sets_size() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"t", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.write(zoid, 0, &vec![0x5Au8; 4096], TXG, 200).unwrap();
+        zfs.truncate(zoid, 100, TXG).unwrap();
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 100);
+    }
+
+    #[test]
+    fn setattr_updates_mode_and_size() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"m", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.setattr(
+            zoid,
+            ZFS_SET_MODE | ZFS_SET_SIZE,
+            0o600,
+            0,
+            0,
+            1234,
+            0,
+            0,
+            TXG,
+            300,
+        )
+        .unwrap();
+        let st = zfs.getattr(zoid, TXG).unwrap();
+        assert_eq!(st.st_mode & !S_IFMT, 0o600);
+        assert_eq!(st.st_size, 1234);
+    }
+
+    #[test]
+    fn create_then_crash_reopen_effect_holds() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs
+            .create(root, b"crashfile", TXG, 100, 0, 0, 0o644)
+            .unwrap();
+        let data = vec![0xABu8; 1024];
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        // "crash": drop the dataset; the device survives.
+        drop(zfs);
+        // Reopen (crash-replays the ZIL, idempotently).
+        let zfs2 = reopen(&mem);
+        assert_eq!(zfs2.lookup(root, b"crashfile", TXG).unwrap(), zoid);
+        let got = zfs2.read(zoid, 0, 1024, TXG).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn mkdir_then_crash_reopen_effect_holds() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let dir = zfs.mkdir(root, b"sub", TXG, 100, 0, 0, 0o755).unwrap();
+        // "crash": drop the dataset; the device survives.
+        drop(zfs);
+        // Reopen (crash-replays the ZIL, idempotently).
+        let zfs2 = reopen(&mem);
+        assert_eq!(zfs2.lookup(root, b"sub", TXG).unwrap(), dir);
+        let st = zfs2.getattr(dir, TXG).unwrap();
+        assert_eq!(st.st_mode & S_IFMT, S_IFDIR);
+    }
+
+    #[test]
+    fn unlink_then_crash_reopen_effect_holds() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"victim", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.unlink(root, b"victim", TXG).unwrap();
+        drop(zfs);
+        let zfs2 = reopen(&mem);
+        // The name is gone and the zoid is no longer resolvable.
+        assert!(zfs2.lookup(root, b"victim", TXG).is_err());
+        assert!(zfs2.getattr(zoid, TXG).is_err());
+    }
+
+    #[test]
+    fn rename_then_crash_reopen_effect_holds() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let dir = zfs.mkdir(root, b"rd", TXG, 100, 0, 0, 0o755).unwrap();
+        let zoid = zfs.create(dir, b"old", TXG, 100, 0, 0, 0o644).unwrap();
+        let data = vec![0xC3u8; 512];
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        zfs.rename(dir, b"old", dir, b"new", TXG).unwrap();
+        drop(zfs);
+        let zfs2 = reopen(&mem);
+        let dir2 = zfs2.lookup(root, b"rd", TXG).unwrap();
+        // The new name resolves to the same zoid; the old name is gone.
+        assert_eq!(zfs2.lookup(dir2, b"new", TXG).unwrap(), zoid);
+        assert!(zfs2.lookup(dir2, b"old", TXG).is_err());
+        let got = zfs2.read(zoid, 0, 512, TXG).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn truncate_then_crash_reopen_effect_holds() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"trunc", TXG, 100, 0, 0, 0o644).unwrap();
+        let data = vec![0x5Au8; 4096];
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        // Shrink to 1024; the retained prefix must survive the replay.
+        zfs.truncate(zoid, 1024, TXG).unwrap();
+        drop(zfs);
+        let zfs2 = reopen(&mem);
+        let st = zfs2.getattr(zoid, TXG).unwrap();
+        assert_eq!(st.st_size, 1024);
+        let got = zfs2.read(zoid, 0, 1024, TXG).unwrap();
+        assert_eq!(got.len(), 1024);
+        assert!(got.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn setattr_then_crash_reopen_effect_holds() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"mode", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.setattr(zoid, ZFS_SET_MODE, 0o600, 0, 0, 0, 0, 0, TXG, 200)
+            .unwrap();
+        drop(zfs);
+        let zfs2 = reopen(&mem);
+        let st = zfs2.getattr(zoid, TXG).unwrap();
+        assert_eq!(st.st_mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn already_exists_is_rejected() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        zfs.create(root, b"x", TXG, 100, 0, 0, 0o644).unwrap();
+        assert!(matches!(
+            zfs.create(root, b"x", TXG, 100, 0, 0, 0o644),
+            Err(Error::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn unlink_refuses_a_directory() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        zfs.mkdir(root, b"d", TXG, 100, 0, 0, 0o755).unwrap();
+        assert!(matches!(
+            zfs.unlink(root, b"d", TXG),
+            Err(Error::NotPermitted)
+        ));
+    }
+
+    #[test]
+    fn rmdir_refuses_nonempty() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let d = zfs.mkdir(root, b"full", TXG, 100, 0, 0, 0o755).unwrap();
+        zfs.create(d, b"kid", TXG, 100, 0, 0, 0o644).unwrap();
+        assert!(matches!(
+            zfs.rmdir(root, b"full", TXG),
+            Err(Error::NotEmpty)
+        ));
+    }
+
+    #[test]
+    fn read_on_directory_is_eisdir() {
+        let mem = fresh_mem();
+        let zfs = make_fs(mem.clone());
+        assert!(matches!(
+            zfs.read(ZFS_ROOT_OBJECT, 0, 4, TXG),
+            Err(Error::IsADirectory)
+        ));
+    }
+}

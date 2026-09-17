@@ -100,7 +100,7 @@ The core MVP is complete. Reaching "done" (§6) still requires:
 | DMU (L4) — `dbuf` / `dnode` / `dmu_tx` consuming the ARC | **not built** | behavioral parity (P01–P04, D04); the corrupt-leg integration test |
 | ZAP (L5) — the dictionary used by DMU / `sa` / DSL | **not built** | the pool/dataset data path |
 | DSL (L7) — dataset create over DMU + ZAP | **not built** | P01 create, D01–D04 |
-| Parity harness (P/D/S/X/I test IDs) | **not built** (`tests/parity` empty) | the §6 behavioral gate |
+| Parity harness (P/D/S/X/I test IDs) | **partially built** — D01–D04 green on both backends (2026-09-17); P/S/X not started, I self-skips (K8) | the §6 behavioral gate (D04 now runnable; P01–P04 still missing) |
 
 > **Bottom line:** the ARC *implementation* is complete and unit-green. The
 > remaining "finish" work is **integration + parity proof**, and its critical

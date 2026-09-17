@@ -40,4 +40,4 @@ pub mod hash;
 pub mod leaf;
 pub mod micro;
 
-pub use core::{Zap, ZapAttribute, ZapCursor, ZapStats};
+pub use core::{Zap, ZapAttribute, ZapCursor, ZapIo, ZapStats};

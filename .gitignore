@@ -1,6 +1,7 @@
 .oracle/*
 target/*
 *~
+tests/parity/results/
 
 # cached patched kernel build tree (see kernel/Makefile 'prep')
 kernel/build-6.18.50-1-lts/

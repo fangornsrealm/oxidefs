@@ -1,0 +1,899 @@
+//! The ZFS engine bridge (Layers 8/9 — ZPL + ZVOL).
+//!
+//! The `ofs` / `opool` CLIs drive the real ZFS engine through this module:
+//! file-backed pools and datasets via [`DslPool`], volumes via
+//! [`oxidefs_zfs::Volume`], and ZPL datasets via [`oxidefs_zfs::Zfs`].
+//!
+//! ## Storage model (MVP)
+//!
+//! - One **pool** is one vdev file under the engine root (`$OFS_ROOT`,
+//!   default `./.oxidefs`): `<root>/<pool>.vdev`. A small JSON registry
+//!   (`<root>/pools.json`) maps pool name → vdev file so `open` and
+//!   `destroy` can find it again.
+//! - One **ZPL dataset** is one dedicated vdev file
+//!   (`<root>/fs/<name>.vdev`): the sanctioned "one vdev = one ZPL
+//!   dataset" model (PLAN_LAYER_08_09 §8). A ZPL dataset must **never**
+//!   share a vdev file with a pool — both claim objset 1.
+//!
+//! ## Determinism
+//!
+//! All engine operations take an explicit [`Txg`] (the CLIs use
+//! [`Txg::MINIMUM`]) and a fixed current time ([`FIXED_NOW`]) so that
+//! on-disk state — and therefore crash-replay behavior — is
+//! reproducible across runs.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_kernel::FileBlockIo;
+use oxidefs_zfs::dsl::{
+    busy_message, user_get_holds, user_hold, user_release, DslDataset, DslExecutor, DslPool,
+    DslPropValue, DslUserHold,
+};
+use oxidefs_zfs::io::BlockIoExecutor;
+// Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
+// without a direct `oxidefs-zfs` dependency.
+pub use oxidefs_zfs::zfsfs::{Zfs, ZFS_ROOT_OBJECT};
+use oxidefs_zfs::{ArcCache, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
+
+use serde::{Deserialize, Serialize};
+
+/// The vdev block size the engine I/Os with (the engine's minimum block).
+pub const BLOCK_SIZE: usize = 4096;
+
+/// The ARC target handed to every pool / dataset (64 MiB).
+pub const ARC_TARGET: u64 = 64 << 20;
+
+/// The fixed "current time" (seconds) for deterministic creation records.
+pub const FIXED_NOW: u64 = 1_700_000_000;
+
+// ─────────────────────────────────────────────────────────────────────
+// Engine root + pool registry
+// ─────────────────────────────────────────────────────────────────────
+
+/// The engine root directory: `$OFS_ROOT` if set, else `./.oxidefs`.
+#[must_use]
+pub fn default_root() -> PathBuf {
+    match std::env::var_os("OFS_ROOT") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from("./.oxidefs"),
+    }
+}
+
+fn registry_path(root: &Path) -> PathBuf {
+    root.join("pools.json")
+}
+
+/// One pool in the registry: its vdev file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PoolEntry {
+    /// Path to the vdev file (absolute, as created).
+    vdev: PathBuf,
+}
+
+/// The pool registry (pool name → vdev file).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Registry {
+    pools: BTreeMap<String, PoolEntry>,
+}
+
+fn map_io(_: std::io::Error) -> Error {
+    Error::Io
+}
+
+/// Load the pool registry (an empty one if it does not exist yet).
+fn load_registry(root: &Path) -> Registry {
+    match fs::read_to_string(registry_path(root)) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => Registry::default(),
+    }
+}
+
+/// Persist the pool registry (creating the root directory if needed).
+fn save_registry(root: &Path, reg: &Registry) -> OxideResult<()> {
+    fs::create_dir_all(root).map_err(map_io)?;
+    let text = serde_json::to_string_pretty(reg).map_err(|_| Error::Io)?;
+    fs::write(registry_path(root), text).map_err(map_io)?;
+    Ok(())
+}
+
+/// Is a pool registered under `name` (in `root`)?
+#[must_use]
+pub fn pool_registered(root: &Path, name: &str) -> bool {
+    load_registry(root).pools.contains_key(name)
+}
+
+/// The names of all pools registered in `root` (sorted).
+#[must_use]
+pub fn registered_pools(root: &Path) -> Vec<String> {
+    load_registry(root).pools.keys().cloned().collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Pools
+// ─────────────────────────────────────────────────────────────────────
+
+/// A pool opened over its vdev file, with its registry identity.
+pub struct Pool {
+    /// The pool name.
+    pub name: String,
+    /// The vdev file backing this pool.
+    pub vdev: PathBuf,
+    /// The dataset layer (datasets, space accounting, sync engine).
+    pub pool: DslPool,
+}
+
+/// Pool status snapshot (for `opool status`).
+#[derive(Debug, Clone)]
+pub struct PoolInfo {
+    /// The pool name.
+    pub name: String,
+    /// The vdev file backing the pool.
+    pub vdev: String,
+    /// The vdev size (bytes, the backing file's size).
+    pub size: u64,
+    /// Space used by datasets (bytes).
+    pub used: u64,
+    /// Free space (bytes).
+    pub free: u64,
+    /// Available (allocatable) space (bytes).
+    pub available: u64,
+}
+
+impl Pool {
+    /// Create a new pool on a fresh vdev file under `root`
+    /// (C `zpool create`): pre-size the file to `size`, create the
+    /// MOS + root dataset, and register the pool.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::AlreadyExists`] — the pool name is already registered
+    ///   (C `cannot create '{name}': pool name already exists`);
+    /// - [`Error::InvalidArgument`] — a malformed pool name;
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the MOS;
+    /// - [`Error::Io`] — a file-system error creating / pre-sizing the
+    ///   vdev file.
+    pub fn create(root: &Path, name: &str, size: u64, txg: Txg) -> OxideResult<Self> {
+        let vdev = root.join(format!("{name}.vdev"));
+        let mut reg = load_registry(root);
+        if reg.pools.contains_key(name) {
+            return Err(Error::AlreadyExists);
+        }
+        fs::create_dir_all(root).map_err(map_io)?;
+        fs::File::create(&vdev)
+            .map_err(map_io)?
+            .set_len(size)
+            .map_err(map_io)?;
+        let io = FileBlockIo::open(&vdev, BLOCK_SIZE).map_err(map_io)?;
+        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
+        let pool = DslPool::create(name, size, ArcCache::new(ARC_TARGET), exec, txg)?;
+        let name = pool.name().to_string();
+        reg.pools
+            .insert(name.clone(), PoolEntry { vdev: vdev.clone() });
+        save_registry(root, &reg)?;
+        Ok(Self { name, vdev, pool })
+    }
+
+    /// Open an existing registered pool (C `zpool import`'s fast path):
+    /// locate the vdev file in the registry and re-open the dataset layer
+    /// (crashed creates are swept on the way in).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — no such registered pool (C `cannot
+    ///   open '{name}': no such pool`);
+    /// - [`Error::Corrupt`] — a bad superblock or dataset block;
+    /// - [`Error::Io`] — a read failure on the vdev.
+    pub fn open(root: &Path, name: &str, txg: Txg) -> OxideResult<Self> {
+        let reg = load_registry(root);
+        let vdev = reg
+            .pools
+            .get(name)
+            .map(|e| e.vdev.clone())
+            .ok_or(Error::PoolNotFound)?;
+        if !vdev.is_file() {
+            return Err(Error::PoolNotFound);
+        }
+        let io = FileBlockIo::open(&vdev, BLOCK_SIZE).map_err(map_io)?;
+        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
+        let pool = DslPool::open(name, ArcCache::new(ARC_TARGET), exec, txg)?;
+        Ok(Self {
+            name: pool.name().to_string(),
+            vdev,
+            pool,
+        })
+    }
+
+    /// Destroy a registered pool and delete its vdev file (C
+    /// `zpool destroy`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — no such registered pool;
+    /// - [`Error::Io`] — the vdev file could not be removed.
+    pub fn destroy(root: &Path, name: &str) -> OxideResult<()> {
+        let mut reg = load_registry(root);
+        let entry = reg.pools.remove(name).ok_or(Error::PoolNotFound)?;
+        save_registry(root, &reg)?;
+        match fs::remove_file(&entry.vdev) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(Error::Io),
+        }
+    }
+
+    /// A snapshot of the pool's space accounting (C `zpool status`).
+    #[must_use]
+    pub fn info(&self) -> PoolInfo {
+        let size = fs::metadata(&self.vdev).map(|m| m.len()).unwrap_or(0);
+        PoolInfo {
+            name: self.name.clone(),
+            vdev: self.vdev.display().to_string(),
+            size,
+            used: self.pool.used_space(),
+            free: self.pool.free_space(),
+            available: self.pool.space_available(),
+        }
+    }
+
+    // -- datasets (C `zfs create` / `zfs destroy`) ------------------------
+
+    /// Create a filesystem dataset (C `zfs create <pool>/<name>`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::AlreadyExists`] — the dataset exists (C `cannot create
+    ///   '{name}': dataset already exists`);
+    /// - [`Error::DatasetNotFound`] — the parent does not (C `cannot
+    ///   create '{name}': could not find parent dataset`).
+    pub fn create_dataset(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        self.pool.create_dataset(name, txg)
+    }
+
+    /// Destroy a dataset (C `zfs destroy <pool>/<name>`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool root (C `cannot destroy
+    ///   '{name}': cannot destroy the pool root`);
+    /// - [`Error::TemporarilyUnavailable`] — a user hold, or children
+    ///   without `recursive` (C `cannot destroy '{name}': dataset is
+    ///   busy`);
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    pub fn destroy_dataset(&mut self, name: &str, txg: Txg, recursive: bool) -> OxideResult<()> {
+        self.pool.destroy_dataset(name, txg, recursive)
+    }
+
+    /// Resolve a caller name (`pool/...` or a relative `a/b`) to its
+    /// dataset object id.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    pub fn dataset_dsobj(&self, name: &str) -> OxideResult<u64> {
+        let full = self.pool.resolve_name(name)?;
+        self.pool
+            .dataset_by_name(&full)
+            .map(|d| d.dsobj)
+            .ok_or(Error::DatasetNotFound)
+    }
+
+    /// The dataset by caller name (full or relative), if present.
+    #[must_use]
+    pub fn dataset(&self, name: &str) -> Option<&DslDataset> {
+        self.pool
+            .resolve_name(name)
+            .ok()
+            .and_then(|full| self.pool.dataset_by_name(&full))
+    }
+
+    // -- user holds (C `zfs hold` / `zfs release`) ------------------------
+
+    /// Take a user hold on a dataset (C `zfs hold <tag> <pool>/<name>`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — the snapshot case (MVP: datasets only).
+    pub fn hold(&mut self, name: &str, tag: &str, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        user_hold(&mut self.pool, dsobj, tag, FIXED_NOW, txg)
+    }
+
+    /// Release a user hold (C `zfs release <tag> <pool>/<name>`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — the tag is not held.
+    pub fn release(&mut self, name: &str, tag: &str, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        user_release(&mut self.pool, dsobj, tag, txg)
+    }
+
+    /// The user holds on a dataset (C `zfs holds <pool>/<name>`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DatasetNotFound`] — no such dataset.
+    pub fn holds(&self, name: &str) -> OxideResult<Vec<DslUserHold>> {
+        let dsobj = self.dataset_dsobj(name)?;
+        user_get_holds(&self.pool, dsobj)
+    }
+
+    // -- volumes (C `zfs create -V -s`) -----------------------------------
+
+    /// Create a volume (zvol) dataset (C `zfs create -V -s <size>`): the
+    /// full `volsize` is reserved up front, the data object allocated at
+    /// `volblocksize`, and the volume re-opened by name (the round-trip
+    /// durability check).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name; a `volsize` that
+    ///   is zero or not a multiple of `volblocksize`; a `volblocksize`
+    ///   that is not a power of two in range;
+    /// - [`Error::AlreadyExists`] — the dataset exists;
+    /// - [`Error::NoSpaceLeft`] — the pool cannot hold the reservation;
+    /// - [`Error::DatasetNotFound`] — the parent does not.
+    pub fn create_volume(
+        &mut self,
+        name: &str,
+        volsize: u64,
+        volblocksize: u64,
+        txg: Txg,
+    ) -> OxideResult<Volume> {
+        Volume::create(&mut self.pool, name, volsize, volblocksize, txg)
+    }
+
+    /// Read `len` bytes at `offset` from a volume (C `zvol_read`): a hole
+    /// reads zeros; reading past the end is rejected.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — past the end;
+    /// - [`Error::Corrupt`] — a block of the wrong size.
+    pub fn volume_read(
+        &self,
+        vol: &Volume,
+        offset: u64,
+        len: u64,
+        txg: Txg,
+    ) -> OxideResult<Vec<u8>> {
+        vol.read(&self.pool, offset, len, txg)
+    }
+
+    /// Write `data` at `offset` into a volume (C `zvol_write`): a
+    /// partial block is read-modify-wrote at the `volblocksize` boundary.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — the write exceeds the volume;
+    /// - [`Error::Corrupt`] — a block of the wrong size.
+    pub fn volume_write(
+        &mut self,
+        vol: &Volume,
+        offset: u64,
+        data: Vec<u8>,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        vol.write(&mut self.pool, offset, data, txg)
+    }
+
+    /// The default zvol block size (`ZVOL_DEFAULT_VOLBLOCKSIZE`).
+    #[must_use]
+    pub fn default_volblocksize() -> u64 {
+        ZVOL_DEFAULT_VOLBLOCKSIZE
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// `zfs list` rows
+// ─────────────────────────────────────────────────────────────────────
+
+/// One `zfs list` row (the engine's canonical cell order: name, type,
+/// used, available, referenced, mountpoint, origin). Display-form cells:
+/// `origin` renders as `-` when the dataset has no origin (clones only).
+#[derive(Debug, Clone)]
+pub struct DatasetRow {
+    /// The full dataset name.
+    pub name: String,
+    /// `filesystem` or `volume`.
+    pub r#type: String,
+    /// Used space (bytes).
+    pub used: u64,
+    /// Available pool space (bytes).
+    pub available: u64,
+    /// Referenced space (bytes).
+    pub referenced: u64,
+    /// The mountpoint (`none` / `legacy` pass through; otherwise
+    /// `/<pool>[/<...>]`).
+    pub mountpoint: String,
+    /// The origin snapshot, or `-` (no clone).
+    pub origin: String,
+}
+
+/// The `zfs list` cells for every dataset in the pool (dsobj order),
+/// with the pool's `available` space in each row.
+#[must_use]
+pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
+    let avail = pool.pool.space_available();
+    let pool_name = pool.name.clone();
+    pool.pool
+        .datasets()
+        .values()
+        .map(|ds| DatasetRow {
+            name: ds.name.clone(),
+            r#type: ds.prop_type().to_string(),
+            used: ds.prop_used(),
+            available: avail,
+            referenced: ds.prop_refer(),
+            mountpoint: display_mountpoint(ds, &pool_name),
+            origin: {
+                let o = ds.prop_origin();
+                if o.is_empty() {
+                    "-".to_string()
+                } else {
+                    o.to_string()
+                }
+            },
+        })
+        .collect()
+}
+
+/// The `zfs list` mountpoint cell: explicit `none` / `legacy` props pass
+/// through; everything else is rendered as `/<pool>` (the pool itself) or
+/// `/<pool>/<relative>` (a child) — the OpenZFS layout for the default
+/// `altroot`.
+fn display_mountpoint(ds: &DslDataset, pool_name: &str) -> String {
+    let mp = ds
+        .props
+        .get("mountpoint")
+        .ok()
+        .map(|v| match v {
+            DslPropValue::Str(s) => s,
+            DslPropValue::Int(_) => String::new(),
+        })
+        .unwrap_or_default();
+    match mp.as_str() {
+        "none" | "legacy" => mp,
+        _ if ds.name == pool_name => format!("/{pool_name}"),
+        _ if ds.name.starts_with(pool_name)
+            && ds.name.as_bytes().get(pool_name.len()) == Some(&b'/') =>
+        {
+            let rel = &ds.name[pool_name.len() + 1..];
+            format!("/{pool_name}/{rel}")
+        }
+        other => other.to_string(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ZPL (Layer 8) — one dataset per vdev
+// ─────────────────────────────────────────────────────────────────────
+
+/// The vdev file backing a ZPL dataset named `name` under `root`
+/// (`<root>/fs/<name>.vdev`).
+#[must_use]
+pub fn zpl_vdev_path(root: &Path, name: &str) -> PathBuf {
+    root.join("fs").join(format!("{name}.vdev"))
+}
+
+/// Create a fresh ZPL dataset on a new vdev file (C `zfs create` + first
+/// mount): pre-size the file, write the bootstrap (header, root znode,
+/// root ZAP) with the fixed creation time.
+///
+/// # Errors
+///
+/// - [`Error::AlreadyExists`] — the vdev file already holds a dataset;
+/// - [`Error::NoSpaceLeft`] — the vdev is too small for the bootstrap;
+/// - [`Error::Io`] — a file-system error creating / pre-sizing the file.
+pub fn zpl_create(root: &Path, name: &str, size: u64, txg: Txg) -> OxideResult<Zfs> {
+    let path = zpl_vdev_path(root, name);
+    if path.is_file() {
+        return Err(Error::AlreadyExists);
+    }
+    fs::create_dir_all(path.parent().expect("a joined path has a parent")).map_err(map_io)?;
+    fs::File::create(&path)
+        .map_err(map_io)?
+        .set_len(size)
+        .map_err(map_io)?;
+    let io = FileBlockIo::open(&path, BLOCK_SIZE).map_err(map_io)?;
+    Zfs::init(
+        size,
+        ArcCache::new(ARC_TARGET),
+        BlockIoExecutor::new(Box::new(io)),
+        txg,
+        FIXED_NOW,
+    )
+}
+
+/// Mount (open) an existing ZPL dataset by name under `root` (C
+/// `zfs_mount`): load the superblock + header, crash-replay the ZIL, and
+/// crash-clean the stale log space.
+///
+/// # Errors
+///
+/// - [`Error::NotFound`] — no such dataset vdev file;
+/// - [`Error::Corrupt`] — a bad header or superblock;
+/// - [`Error::Io`] — a read failure on the vdev.
+pub fn zpl_mount(root: &Path, name: &str, txg: Txg) -> OxideResult<Zfs> {
+    let path = zpl_vdev_path(root, name);
+    if !path.is_file() {
+        return Err(Error::NotFound);
+    }
+    let io = FileBlockIo::open(&path, BLOCK_SIZE).map_err(map_io)?;
+    Zfs::mount(
+        ArcCache::new(ARC_TARGET),
+        BlockIoExecutor::new(Box::new(io)),
+        txg,
+    )
+}
+
+/// Resolve a `/`-separated path relative to the dataset root to a zoid
+/// (C `zfs_zget`'s name walk).
+///
+/// # Errors
+///
+/// - [`Error::NotADirectory`] — an intermediate component is not a
+///   directory;
+/// - [`Error::NotFound`] — a component does not exist.
+pub fn resolve_path(zfs: &Zfs, path: &str, txg: Txg) -> OxideResult<u64> {
+    let mut zoid = ZFS_ROOT_OBJECT;
+    for component in path.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            // MVP: refuse parent traversal (C `zfs_zget` would resolve it
+            // via the parent pointer; the CLI surface does not expose it).
+            return Err(Error::NotSupported);
+        }
+        zoid = zfs.lookup(zoid, component.as_bytes(), txg)?;
+    }
+    Ok(zoid)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Error wording parity helpers
+// ─────────────────────────────────────────────────────────────────────
+
+/// Map an engine error to its OpenZFS-worded message for the CLI (C
+/// `zfs_destroy` / `zfs_create` stderr lines).
+pub fn error_message(op: &str, name: &str, err: &Error) -> String {
+    match err {
+        Error::AlreadyExists => format!("cannot {op} '{name}': dataset already exists"),
+        Error::DatasetNotFound | Error::NotFound => {
+            format!("cannot {op} '{name}': dataset does not exist")
+        }
+        Error::PoolNotFound => format!("cannot {op} '{name}': no such pool"),
+        Error::NotPermitted => format!("cannot {op} '{name}': operation not permitted"),
+        Error::NotEmpty => format!("cannot {op} '{name}': must force to destroy children"),
+        Error::TemporarilyUnavailable => busy_message(op, name),
+        other => format!("cannot {op} '{name}': {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VDEV_SIZE: u64 = 8 << 20; // 8 MiB
+    const TXG: Txg = Txg::MINIMUM;
+
+    fn temp_root(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(label)
+            .tempdir()
+            .expect("tempdir")
+    }
+
+    /// Create a pool, a dataset, and a volume — then reopen the pool and
+    /// verify all three survived (the registry + the durable state).
+    #[test]
+    fn pool_roundtrip_datasets_survive_reopen() {
+        let root = temp_root("eng_pool_rt");
+        let root = root.path();
+
+        // Create + populate.
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create dataset");
+        let free_before = pool.pool.free_space();
+        let vol = pool
+            .create_volume("disk", 1 << 20, ZVOL_DEFAULT_VOLBLOCKSIZE, TXG)
+            .expect("create volume");
+        assert_eq!(vol.volsize(), 1 << 20);
+        assert!(pool.pool.free_space() < free_before);
+
+        // Reopen: the registry + durable state must agree.
+        let mut pool = Pool::open(root, "tank", TXG).expect("open pool");
+        let ds = pool.dataset("data").expect("dataset survived");
+        assert_eq!(ds.prop_type(), "filesystem");
+        let vol = pool.dataset("disk").expect("volume survived");
+        assert_eq!(vol.prop_type(), "volume");
+        // A held dataset must refuse destruction (C EBUSY).
+        pool.hold("data", "keep", TXG).expect("hold");
+        let err = pool.destroy_dataset("data", TXG, false).unwrap_err();
+        assert_eq!(err, Error::TemporarilyUnavailable);
+        pool.release("data", "keep", TXG).expect("release");
+        pool.destroy_dataset("data", TXG, false)
+            .expect("destroy dataset");
+        assert!(pool.dataset("data").is_none());
+    }
+
+    /// A held dataset refuses destruction, and a release persists across a
+    /// pool reopen (the `ofs hold` / `release` / `destroy` CLI sequence,
+    /// each command a separate process over the vdev file).
+    #[test]
+    fn hold_release_persist_across_reopen() {
+        let root = temp_root("eng_hold_rt");
+        let root = root.path();
+
+        // Process 1: create pool + dataset, hold it.
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+            pool.create_dataset("data", TXG).expect("dataset");
+            pool.hold("tank/data", "keep", TXG).expect("hold");
+        }
+
+        // Process 2: the hold must persist; destroy is EBUSY.
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            assert_eq!(pool.holds("tank/data").expect("holds").len(), 1);
+            let err = pool.destroy_dataset("tank/data", TXG, false).unwrap_err();
+            assert_eq!(err, Error::TemporarilyUnavailable);
+        }
+
+        // Process 3: release.
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.release("tank/data", "keep", TXG).expect("release");
+        }
+
+        // Process 4: the release must persist; destroy now succeeds.
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        assert!(pool.holds("tank/data").expect("holds").is_empty());
+        pool.destroy_dataset("tank/data", TXG, false)
+            .expect("destroy");
+    }
+
+    /// A duplicate pool name is refused (C `cannot create 'x': pool name
+    /// already exists`).
+    #[test]
+    fn duplicate_pool_name_is_refused() {
+        let root = temp_root("eng_pool_dup");
+        let root = root.path();
+        Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        let err = Pool::create(root, "tank", VDEV_SIZE, TXG)
+            .err()
+            .expect("duplicate create fails");
+        assert_eq!(err, Error::AlreadyExists);
+    }
+
+    /// `zfs list` rows: pool + dataset + volume, with the OpenZFS-style
+    /// mountpoints (`/tank`, `/tank/data`, `none`).
+    #[test]
+    fn list_rows_match_zfs_layout() {
+        let root = temp_root("eng_pool_list");
+        let root = root.path();
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        pool.create_dataset("data", TXG).expect("create data");
+        pool.create_dataset("data/deep", TXG).expect("create deep");
+        pool.create_volume("disk", 1 << 20, ZVOL_DEFAULT_VOLBLOCKSIZE, TXG)
+            .expect("create disk");
+
+        let rows = dataset_rows(&pool);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].name, "tank");
+        assert_eq!(rows[0].r#type, "filesystem");
+        assert_eq!(rows[0].mountpoint, "/tank");
+
+        let data = rows
+            .iter()
+            .find(|r| r.name == "tank/data")
+            .expect("data row");
+        assert_eq!(data.mountpoint, "/tank/data");
+
+        let deep = rows
+            .iter()
+            .find(|r| r.name == "tank/data/deep")
+            .expect("deep row");
+        assert_eq!(deep.mountpoint, "/tank/data/deep");
+
+        let disk = rows
+            .iter()
+            .find(|r| r.name == "tank/disk")
+            .expect("disk row");
+        assert_eq!(disk.r#type, "volume");
+        assert_eq!(disk.mountpoint, "none");
+        assert_eq!(disk.origin, "-");
+        // The volume reserved its full size up front (referenced == size).
+        assert!(disk.referenced >= (1 << 20));
+    }
+
+    /// A volume write is durable across a pool reopen: 4 KiB at offset 0,
+    /// a partial-block RMW mid-volume, and a hole read.
+    #[test]
+    fn volume_write_read_roundtrip_survives_reopen() {
+        let root = temp_root("eng_vol_rw");
+        let root = root.path();
+        let size = 1 << 20;
+
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+            let vol = pool
+                .create_volume("disk", size, ZVOL_DEFAULT_VOLBLOCKSIZE, TXG)
+                .expect("volume");
+            let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+            pool.volume_write(&vol, 0, data.clone(), TXG)
+                .expect("write 0");
+            // A partial-block write (the RMW path), past the first read.
+            let mid = vec![0xA5u8; 100];
+            pool.volume_write(&vol, 8000, mid.clone(), TXG)
+                .expect("write mid");
+            // A hole reads zeros.
+            let hole = pool.volume_read(&vol, 16384, 4096, TXG).expect("read hole");
+            assert!(hole.iter().all(|b| *b == 0));
+        }
+
+        // Reopen: the writes must be on disk.
+        let pool = Pool::open(root, "tank", TXG).expect("open");
+        let vol = Volume::open(&pool.pool, "tank/disk").expect("vol open");
+        let back = pool.volume_read(&vol, 0, 4096, TXG).expect("read back");
+        let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+        assert_eq!(back, data);
+        let mid_back = pool.volume_read(&vol, 8000, 100, TXG).expect("mid back");
+        assert_eq!(mid_back, vec![0xA5u8; 100]);
+    }
+
+    /// ZPL: init → ops → crash (drop) → remount (ZIL replay) → every
+    /// effect holds (mkdir / create / write / rename / unlink).
+    #[test]
+    fn zpl_ops_survive_crash_and_replay() {
+        let root = temp_root("eng_zpl_replay");
+        let root = root.path();
+
+        {
+            let mut zfs = zpl_create(root, "fs1", VDEV_SIZE, TXG).expect("zpl create");
+            let txg = TXG;
+            let root_obj = ZFS_ROOT_OBJECT;
+            let dir = zfs
+                .mkdir(root_obj, b"dir", txg, FIXED_NOW, 0, 0, 0o755)
+                .expect("mkdir");
+            let file = zfs
+                .create(dir, b"file", txg, FIXED_NOW, 0, 0, 0o644)
+                .expect("create");
+            let data: Vec<u8> = (0..4096).map(|i| (i % 127) as u8).collect();
+            let newsize = zfs.write(file, 0, &data, txg, FIXED_NOW).expect("write");
+            assert_eq!(newsize, data.len() as u64);
+            zfs.unlink(root_obj, b"gone", txg)
+                .expect_err("unlink of a missing file fails");
+            // rename dir/file → dir/file2, then drop without fsync/close:
+            // the ZIL must replay the rename on remount.
+            zfs.rename(dir, b"file", dir, b"file2", txg)
+                .expect("rename");
+            // Crash: drop without `close()`.
+        }
+
+        let zfs = zpl_mount(root, "fs1", TXG).expect("zpl remount");
+        let txg = TXG;
+        let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", txg).expect("dir holds");
+        let file2 = zfs.lookup(dir, b"file2", txg).expect("renamed file holds");
+        let back = zfs.read(file2, 0, 4096, txg).expect("read back");
+        let data: Vec<u8> = (0..4096).map(|i| (i % 127) as u8).collect();
+        assert_eq!(back, data);
+        // The old name must be gone (the replay renamed, not copied).
+        assert!(zfs.lookup(dir, b"file", txg).is_err());
+        // readdir sees exactly the one entry (the renamed file).
+        let entries = zfs.readdir(dir, txg).expect("readdir");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "file2");
+        // The root sees exactly the one directory.
+        let root_entries = zfs.readdir(ZFS_ROOT_OBJECT, txg).expect("root readdir");
+        assert_eq!(root_entries.len(), 1);
+        assert_eq!(root_entries[0].0, "dir");
+        // statfs works on the remounted dataset.
+        let st = zfs.statfs();
+        assert!(st.f_blocks > 0);
+    }
+
+    /// The `ofs fs` CLI sequence (each sub-command a separate process):
+    /// format → mkdir → create → mkdir → write(4 KiB) → read across the
+    /// crash-replay boundary.
+    #[test]
+    fn zpl_cli_sequence_write_survives() {
+        let root = temp_root("eng_zpl_cli");
+        let root = root.path();
+        let data: Vec<u8> = (0..512).map(|i| (i % 127) as u8).collect();
+
+        // process: format.
+        {
+            let _zfs = zpl_create(root, "d2", VDEV_SIZE, TXG).expect("format");
+        }
+        // process: mkdir dir.
+        {
+            let mut zfs = zpl_mount(root, "d2", TXG).expect("mount mkdir");
+            zfs.mkdir(ZFS_ROOT_OBJECT, b"dir", TXG, FIXED_NOW, 0, 0, 0o755)
+                .expect("mkdir");
+        }
+        // process: create dir/f1.
+        {
+            let mut zfs = zpl_mount(root, "d2", TXG).expect("mount create");
+            let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).expect("dir");
+            zfs.create(dir, b"f1", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("create");
+        }
+        // process: write dir/f1.
+        {
+            let mut zfs = zpl_mount(root, "d2", TXG).expect("mount write");
+            let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).expect("dir");
+            let f1 = zfs.lookup(dir, b"f1", TXG).expect("f1");
+            zfs.write(f1, 0, &data, TXG, FIXED_NOW).expect("write");
+        }
+        // process: read dir/f1 (the crash-replay boundary).
+        let zfs = zpl_mount(root, "d2", TXG).expect("mount read");
+        let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).expect("dir");
+        let f1 = zfs.lookup(dir, b"f1", TXG).expect("f1");
+        let back = zfs.read(f1, 0, data.len() as u64, TXG).expect("read");
+        assert_eq!(back, data);
+    }
+
+    /// `resolve_path` walks from the root and refuses parent traversal.
+    #[test]
+    fn resolve_path_walks_from_root() {
+        let root = temp_root("eng_zpl_path");
+        let root = root.path();
+        let mut zfs = zpl_create(root, "fs2", VDEV_SIZE, TXG).expect("zpl create");
+        let dir = zfs
+            .mkdir(ZFS_ROOT_OBJECT, b"dir", TXG, FIXED_NOW, 0, 0, 0o755)
+            .expect("mkdir");
+        let file = zfs
+            .create(dir, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create");
+
+        assert_eq!(resolve_path(&zfs, "/", TXG).expect("root"), ZFS_ROOT_OBJECT);
+        assert_eq!(resolve_path(&zfs, "/dir", TXG).expect("dir"), dir);
+        assert_eq!(resolve_path(&zfs, "/dir/f", TXG).expect("file"), file);
+        assert_eq!(resolve_path(&zfs, "dir/f", TXG).expect("relative"), file);
+        assert_eq!(
+            resolve_path(&zfs, "/missing", TXG).unwrap_err(),
+            Error::NotFound
+        );
+        assert_eq!(
+            resolve_path(&zfs, "/../etc", TXG).unwrap_err(),
+            Error::NotSupported
+        );
+    }
+
+    /// `destroy_pool` removes the registry entry and the vdev file.
+    #[test]
+    fn destroy_pool_removes_registry_and_file() {
+        let root = temp_root("eng_pool_dest");
+        let root = root.path();
+        let pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        let vdev = pool.vdev.clone();
+        assert!(vdev.is_file());
+        Pool::destroy(root, "tank").expect("destroy");
+        assert!(!vdev.is_file());
+        assert!(!pool_registered(root, "tank"));
+        let err = Pool::open(root, "tank", TXG).err().expect("open fails");
+        assert_eq!(err, Error::PoolNotFound);
+    }
+
+    /// The EBUSY wording matches C OpenZFS (`zfs_destroy` stderr).
+    #[test]
+    fn ebusy_wording_matches_openzfs() {
+        assert_eq!(
+            error_message("destroy", "tank/data", &Error::TemporarilyUnavailable),
+            "cannot destroy 'tank/data': dataset is busy"
+        );
+        assert_eq!(
+            error_message("create", "tank/data", &Error::AlreadyExists),
+            "cannot create 'tank/data': dataset already exists"
+        );
+    }
+}

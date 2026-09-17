@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# D01–D04 parity driver — PLAN_integration_test_harness.md §3.
+#
+#   make parity                  both backends (zfs, then oxide)
+#   make parity BACKEND=oxide    a single backend
+#   make parity interop=1        also run the interop section (last; §3)
+#
+# BACKEND=zfs  → ZPOOL=zpool ZFS=zfs over a root-owned loop device
+# BACKEND=oxide → ZPOOL=opool ZFS=ofs in engine mode (OFS_ROOT workdir)
+#
+# Results land in tests/parity/results/; exits non-zero on the first red.
+set -u
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+RESULTS="$HERE/results"
+WORK="$RESULTS/work"
+POOL="${POOL:-paritytank}"
+mkdir -p "$WORK"
+: > "$RESULTS/FAILURES"
+: > "$RESULTS/summary.tsv"
+
+# ── arguments ────────────────────────────────────────────────────────────
+BACKENDS="both"
+INTEROP=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --backend=*) BACKENDS="${1#--backend=}" ;;
+        BACKEND=*)   BACKENDS="${1#BACKEND=}" ;;
+        --interop)   INTEROP=1 ;;
+        interop=1)   INTEROP=1 ;;
+        *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
+    esac
+    shift
+done
+case "$BACKENDS" in zfs|oxide|both) ;; *) printf 'BACKEND must be zfs, oxide, or both (got %s)\n' "$BACKENDS" >&2; exit 2 ;; esac
+
+# ── root (the zfs backend) ───────────────────────────────────────────────
+if [ "$(id -u)" -eq 0 ]; then
+    SUDO=()
+else
+    SUDO_BIN="$(command -v sudo || true)"
+    [ -n "$SUDO_BIN" ] || { printf 'root required for the zfs backend (no sudo)\n' >&2; exit 1; }
+    SUDO=("$SUDO_BIN")
+fi
+
+# ── binaries ─────────────────────────────────────────────────────────────
+if [ ! -x "$ROOT/target/debug/ofs" ] || [ ! -x "$ROOT/target/debug/opool" ]; then
+    printf 'building ofs + opool ...\n'
+    (cd "$ROOT" && cargo build -p ofs -p opool) || exit 1
+fi
+BIN="$ROOT/target/debug"
+export BIN POOL WORK ALTROOT OFS_ROOT_DIR
+
+# ── shared reference payloads (the D04 data; identical for both backends)
+head -c 4096 /dev/urandom > "$WORK/ref4k.bin"
+head -c 2048 /dev/urandom > "$WORK/ref2k.bin"
+{ head -c 4096 /dev/zero; cat "$WORK/ref2k.bin"; } > "$WORK/sparse-ref-6k.bin"
+{ head -c 4096 /dev/zero; cat "$WORK/ref2k.bin"; head -c $((1048576 - 6144)) /dev/zero; } > "$WORK/sparse-ref-1m.bin"
+
+# ── teardown state (the EXIT trap covers every path) ─────────────────────
+LO_DEV=""
+ALTROOT="$WORK/altroot"
+OFS_ROOT_DIR="$WORK/ofs-root"
+VDEV_FILE="$WORK/vdev.img"
+ZFS_POOL_CREATED=0
+
+cleanup() {
+    if [ -n "$LO_DEV" ]; then "${SUDO[@]}" losetup -d "$LO_DEV" 2>/dev/null || true; fi
+    if [ "$ZFS_POOL_CREATED" = 1 ]; then
+        "${SUDO[@]}" zfs unmount -a "$POOL" 2>/dev/null || true
+        "${SUDO[@]}" zfs destroy -r "$POOL/data" 2>/dev/null || true
+        "${SUDO[@]}" zpool destroy "$POOL" 2>/dev/null || true
+    fi
+    rm -rf "$OFS_ROOT_DIR" 2>/dev/null || true
+    rm -f "$VDEV_FILE" 2>/dev/null || true
+    rm -rf "$ALTROOT" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+record() { # backend testid status
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RESULTS/summary.tsv"
+}
+
+run_d() { # backend testid script
+    local backend="$1" testid="$2" script="$3"
+    if SUDO_CMD="${SUDO[*]:-}" BACKEND="$backend" bash "$HERE/$script"; then
+        record "$backend" "$testid" PASS
+    else
+        record "$backend" "$testid" FAIL
+        exit 1 # first red (harness §3)
+    fi
+}
+
+# ── BACKEND=zfs (live OpenZFS, root) ────────────────────────────────────
+run_zfs_backend() {
+    printf '== backend: zfs (live OpenZFS) ==\n'
+    command -v zpool >/dev/null 2>&1 || { printf 'zpool not found; BACKEND=zfs needs OpenZFS\n' >&2; exit 1; }
+    command -v zfs >/dev/null 2>&1 || { printf 'zfs not found; BACKEND=zfs needs OpenZFS\n' >&2; exit 1; }
+
+    if "${SUDO[@]}" zpool list "$POOL" >/dev/null 2>&1; then
+        printf 'pool %s already exists; destroy it first (zpool destroy %s)\n' "$POOL" "$POOL" >&2
+        exit 1
+    fi
+
+    mkdir -p "$ALTROOT"
+    dd if=/dev/zero of="$VDEV_FILE" bs=1M count=64 status=none
+    LO_DEV="$("${SUDO[@]}" losetup -f --show "$VDEV_FILE")" || exit 1
+    if ! "${SUDO[@]}" zpool create -o altroot="$ALTROOT" "$POOL" "$LO_DEV"; then
+        exit 1
+    fi
+    ZFS_POOL_CREATED=1
+
+    run_d zfs D01 d01_create.sh
+    run_d zfs D02 d02_list.sh
+    run_d zfs D03 d03_destroy.sh
+    run_d zfs D04 d04_mount_io.sh
+    printf '== backend: zfs PASS ==\n'
+}
+
+# ── BACKEND=oxide (engine mode, no root) ────────────────────────────────
+run_oxide_backend() {
+    printf '== backend: oxide (ZPL engine) ==\n'
+    export OFS_ROOT="$OFS_ROOT_DIR"
+    if ! "$BIN/opool" create "$POOL" --size 64M; then
+        exit 1
+    fi
+
+    run_d oxide D01 d01_create.sh
+    run_d oxide D02 d02_list.sh
+    run_d oxide D03 d03_destroy.sh
+    run_d oxide D04 d04_mount_io.sh
+    printf '== backend: oxide PASS ==\n'
+}
+
+# ── interop (X/I tests — last, per harness §3) ──────────────────────────
+run_interop() {
+    printf '== interop (I01/I02) ==\n'
+    # The I tests (harness §2) require both:
+    #   (a) on-disk binary compatibility with C ZFS — the DMU/DSL
+    #       "not yet ZFS-compatible on-disk" status; the ZPL on-disk layout
+    #       is a documented deviation (PLAN_LAYER_08_09_zpl_zvol.md §5/§8);
+    #   (b) the kernel-module swap (rmmod/insmod) of the K1 gate.
+    # Neither is available in this sandbox → self-skip (documented).
+    printf 'SKIP  I01 full interop A->B (K8: C-ZFS on-disk binary compat + kernel module swap)\n'
+    printf 'SKIP  I02 full interop B->A (K8: same prerequisite)\n'
+    record interop I01 SKIP
+    record interop I02 SKIP
+}
+
+# ── go ───────────────────────────────────────────────────────────────────
+if [ "$BACKENDS" = zfs ] || [ "$BACKENDS" = both ]; then
+    run_zfs_backend
+fi
+if [ "$BACKENDS" = oxide ] || [ "$BACKENDS" = both ]; then
+    run_oxide_backend
+fi
+if [ "$INTEROP" = 1 ]; then
+    run_interop
+fi
+
+printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
+cat "$RESULTS/summary.tsv"
+printf 'D01–D04 parity: ALL PASS\n'

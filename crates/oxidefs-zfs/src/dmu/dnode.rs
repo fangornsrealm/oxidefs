@@ -519,6 +519,25 @@ impl Dnode {
         }
     }
 
+    /// The top-level blkptr slots a dnode may expose **in its tail**.
+    ///
+    /// The 448-byte tail is a C union of the block-pointer view and the
+    /// bonus view: `blkptr[0]` (the tail's first `BlkPtrRaw` bytes) is always
+    /// available, but the bonus is anchored immediately after it, so the
+    /// bonus occupies the region that would hold `blkptr[1]`/`blkptr[2]`. A
+    /// bonus-holding dnode therefore exposes only `blkptr[0]` in the tail —
+    /// its data blocks live in an interior (level-1) block, pointed to by
+    /// that single top-level slot. A bonus-less dnode exposes all
+    /// `DN_MAX_NBLKPTR` slots. Reading past this cap (e.g. in
+    /// [`Self::load_blocks`]) would decode bonus bytes as a blkptr.
+    const fn tail_nblkptr(bonuslen: u16) -> u64 {
+        if bonuslen > 0 {
+            1
+        } else {
+            DN_MAX_NBLKPTR as u64
+        }
+    }
+
     // -- attribute setters (C `dnode_setbonuslen` / `_setbonus_type` /
     //     `dnode_setdblksz` / `dnode_rm_spill`) --------------------------
 
@@ -621,7 +640,12 @@ impl Dnode {
                     return Err(Error::InvalidArgument);
                 }
                 let promoted = inner.bptree.top_level() >= 1;
-                if !promoted && blkid < DN_MAX_NBLKPTR as u64 {
+                // A bonus-holding dnode's tail is shared with the bonus, so
+                // it can never use the one-level (direct) layout — every
+                // data block lives in an interior block ([`Self::tail_nblkptr`]).
+                let one_level =
+                    !promoted && inner.phys.dn_bonuslen == 0 && blkid < DN_MAX_NBLKPTR as u64;
+                if one_level {
                     // One-level tree: the dnode tail holds this blkptr
                     // directly (no interior block).
                     if !inner.bptree.contains(0, blkid) {
@@ -631,7 +655,7 @@ impl Dnode {
                     // Two-level tree (or the promotion just now): the top
                     // slot + the child.
                     let top = blkid / IND_BLOCKPTRS;
-                    if top >= DN_MAX_NBLKPTR as u64 {
+                    if top >= Self::tail_nblkptr(inner.phys.dn_bonuslen) {
                         return Err(Error::NoSpaceLeft);
                     }
                     if !inner.bptree.contains(1, top) {
@@ -1081,8 +1105,11 @@ impl Dnode {
         }
 
         // 2) the top-level blkptrs into the dnode tail (the live map: a top
-        //    block written in step 1 carries its final blkptr now).
-        let ntop = (tree.level_maxblkid(top) + 1).min(DN_MAX_NBLKPTR as u64) as usize;
+        //    block written in step 1 carries its final blkptr now). A
+        //    bonus-holding dnode exposes only `blkptr[0]` in the tail.
+        let ntop = (tree.level_maxblkid(top) + 1)
+            .min(DN_MAX_NBLKPTR as u64)
+            .min(Self::tail_nblkptr(self.phys().dn_bonuslen)) as usize;
         let mut top_bps = Vec::with_capacity(ntop);
         for i in 0..ntop {
             top_bps.push(self.block(top, i as u64).unwrap_or(BlkPtr::ZERO));
@@ -1128,7 +1155,10 @@ impl Dnode {
             return Err(Error::NotSupported);
         }
         let top = phys.dn_nlevels as u64 - 1;
-        let nblkptr = phys.dn_nblkptr as usize;
+        // A bonus-holding dnode exposes only `blkptr[0]` in the tail (the
+        // interior-block pointer) — the bonus occupies the rest of the tail,
+        // so never read the (overlapping) higher slots as blkptrs.
+        let nblkptr = (phys.dn_nblkptr as usize).min(Self::tail_nblkptr(phys.dn_bonuslen) as usize);
         let maxblkid = phys.dn_maxblkid;
         // The blocks the on-disk dnode references (the I/O runs with the
         // dnode lock released; they are installed into the map after).
@@ -1699,6 +1729,53 @@ mod tests {
                                             // Only `dn_bonuslen` bytes are valid bonus — the C write clips to it
                                             // (audit §3: the bonus lives in the shared dnode, sized by the sa).
         assert_eq!(&back.bonus()[..BONUSLEN], &[0xCD; BONUSLEN]); // bonus intact
+    }
+
+    #[test]
+    fn bonus_dnode_routes_blocks_through_interior() {
+        // Regression: the 448-byte tail is a union — `bonus` overlaps
+        // `blkptr[1]`/`blkptr[2]`. A bonus-holding dnode exposes only
+        // `blkptr[0]` (see [`Dnode::tail_nblkptr`]), so ≥2 data blocks must
+        // go through an interior block. Previously, a 2nd block write exposed
+        // the bonus bytes as a non-hole `blkptr[1]` (the ZVOL "32 MiB offset"
+        // write was exactly this misdecode: `{volsize, volblocksize}` →
+        // DVA offset `volblocksize << 9`).
+        const BONUSLEN: usize = 16; // the ZVOL bonus: {volsize, volblocksize}
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::ZVOL, DBLKSZ, ot::UINT64_OTHER, BONUSLEN as u16)
+            .unwrap();
+        let bonus = [0xA5u8; BONUSLEN];
+        dn.set_bonus(&bonus);
+        let (mut sb, arc, rec) = pool();
+        // Four blocks: a bonusless dnode would hold them one level (3 in the
+        // tail + one promotion); with a bonus the tail holds only the interior
+        // pointer, so the tree is two-level from the first block.
+        write_n_blocks(&dn, 4, &mut sb, &arc, &rec).unwrap();
+
+        assert_eq!(dn.phys().dn_nlevels, 2);
+        assert_eq!(dn.phys().dn_nblkptr, 1); // the cap: only blkptr[0]
+        assert!(!dn.phys().blkptr(0).is_hole()); // the interior pointer
+        assert_eq!(&dn.phys().bonus()[..BONUSLEN], &bonus); // bonus intact
+
+        // Round-trip: a fresh dnode loaded from the committed phys reads
+        // exactly the capped slot (no bonus-byte blkptrs), and the data
+        // comes back through the ARC.
+        let phys = dn.phys();
+        let tree_before: Vec<(u64, u64, BlkPtr)> =
+            dn.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        let dn2 = Dnode::from_phys(OS, OBJ, 16384, phys);
+        assert_eq!(&dn2.phys().bonus()[..BONUSLEN], &bonus);
+        dn2.load_blocks(&arc, TXG, &rec).unwrap();
+        let tree_after: Vec<(u64, u64, BlkPtr)> =
+            dn2.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        assert_eq!(tree_before, tree_after);
+
+        let bp = dn2.block(0, 3).unwrap();
+        let data = arc.read(dn2.bookmark(0, 3), &bp, TXG, &rec).unwrap();
+        let want: Vec<u8> = (0..DBLKSZ as u32)
+            .map(|b| ((3u64 * 7 + b as u64) & 0xFF) as u8)
+            .collect();
+        assert_eq!(data, want);
     }
 
     // -- shareability (audit §3) --------------------------------------------
