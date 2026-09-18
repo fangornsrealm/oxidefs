@@ -113,6 +113,62 @@ fn map_io(_: std::io::Error) -> Error {
     Error::Io
 }
 
+/// The physical size (bytes) of a real-device vdev: a regular file's length,
+/// or a block device's size. Block devices report `st_size` as 0, so
+/// [`FileBlockIo::size`] (which reads `metadata().len()`) is unusable for
+/// them — the loop-device interop path (`zpool import` of a Rust-created
+/// pool) relies on this to get the true device size.
+///
+/// Block-device size is probed in two ways, in order:
+///
+/// 1. The `BLKGETSIZE64` ioctl (standard Linux — returns the size in bytes).
+/// 2. sysfs: `/sys/class/block/<dev>/size` holds the size in 512-byte sectors.
+///
+/// Both are needed: some kernel configurations (e.g. this VM's 6.18 kernel
+/// returns `EINVAL`/`ENOTTY` from the block-size ioctls on loop and virtio
+/// devices) only answer via sysfs — which is also what `lsblk` reads.
+fn device_size(path: &Path) -> std::io::Result<u64> {
+    let md = fs::metadata(path)?;
+    if !md.file_type().is_block_device() {
+        return Ok(md.len());
+    }
+
+    // 1) `BLKGETSIZE64` (0x80081268): return the device size in bytes.
+    use std::os::unix::io::AsRawFd;
+    if let Ok(fd) = fs::OpenOptions::new().read(true).open(path) {
+        let mut size: u64 = 0;
+        if unsafe { libc::ioctl(fd.as_raw_fd(), 0x80081268, &mut size) } == 0 {
+            return Ok(size);
+        }
+    }
+
+    // 2) sysfs fallback: `/sys/class/block/<name>/size` is 512-byte sectors.
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "block device node must be /dev/<name>",
+        )
+    })?;
+    let sectors = fs::read_to_string(format!("/sys/class/block/{name}/size")).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot read size of block device {path:?}: {e}"),
+        )
+    })?;
+    let sectors: u64 = sectors.trim().parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("bad block device size for {path:?}: {e}"),
+        )
+    })?;
+    sectors.checked_mul(512).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("block device {path:?} size overflow"),
+        )
+    })
+}
+
 /// Load the SPA pool registry (an empty one if it does not exist yet).
 fn load_registry(root: &Path) -> SpaRegistry {
     match fs::read_to_string(registry_path(root)) {
@@ -203,7 +259,7 @@ impl SpaPool {
         for path in devices {
             let kind = vdev_kind_of(path)?;
             let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
-            let psize = io.size().map_err(map_io)?;
+            let psize = device_size(path).map_err(map_io)?;
             let dev = Arc::from_concrete(Arc::new(io));
             leaves.push((path.display().to_string(), kind, dev, psize));
         }
@@ -250,7 +306,7 @@ impl SpaPool {
         let mut leaves = Vec::with_capacity(entry.vdevs.len());
         for path in &entry.vdevs {
             let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
-            let psize = io.size().map_err(map_io)?;
+            let psize = device_size(path).map_err(map_io)?;
             let dev = Arc::from_concrete(Arc::new(io));
             leaves.push((path.display().to_string(), dev, psize));
         }

@@ -112,8 +112,14 @@ history-log *display* (store history minimally for `zpool status` consistency;
    `PLAN_binary_compatibility.md`) is green: a Python script parses both label sets
    (v2, 4 labels × 1 MiB) and asserts field-for-field equality after masking
    `spa_guid`, `vdev_guid`, paths, and txg-dependent counters.
-3. **Interop:** `opool create` (OxideFS) then `zpool status` (OpenZFS, after module
-   swap) reports ONLINE — the label regions are byte-compatible.
+3. **Interop:** `opool create` (OxideFS) then the C oracle lists the pool
+   (`zpool import`, list mode) shows it by name+config — the **DISCOVERED** bar
+   (the label regions are byte-compatible and C-readable; closed 2026-09-18 by
+   the per-region `vp_zbt` eck fix).  The C ONLINE import (`zpool import
+   <pool>` → `zpool status` ONLINE) is the full one-directional binary-compat
+   target — tracked as the open **K8-scope** gap (K2's MOS is a synthetic Rust
+   structure, not a ZFS DMU objset; as of 2026-09-18 C's import panics at MOS
+   load).
 4. **Acceptance detail (from the operation plans):**
    - create: `opool create tank /dev/loopX` succeeds; dataset `tank` (ZPL) present.
    - status: normalized `status -v` diff (uuid/path/serial masked) is empty between

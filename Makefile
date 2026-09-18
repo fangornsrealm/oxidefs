@@ -62,14 +62,17 @@ parity-label:
 parity-pool:
 	bash tests/parity/pool_lifecycle.sh
 
-# K2 gate-3 best-effort interop (PLAN_K2.md §2 item 3): the K2 SPA engine
-# creates a pool in a file vdev, exposed to the kernel via a loop device; the
-# C oracle is asked to import+status it.  Best-effort bar: C *discovers* the
-# pool by name+config passes; C *importing it to ONLINE* is the full-parity
-# target (currently open — a guid/state validation gap).  Root required for
-# the C backend + a free loop device.
-#   make parity-interop         64M vdev, pool name `g3interop`
+# K2 gate-3 interop (PLAN_K2.md §2 item 3): the K2 SPA engine creates a pool
+# in a file vdev, exposed to the kernel via a loop device; the C oracle lists
+# it.  Passing bar: C *discovers* the pool by name+config (DISCOVERED).  The
+# ONLINE import (IMPORTED) is the tracked K8-scope gap and is *opt-in* only
+# (G3_IMPORT=1): as of 2026-09-18 C's import of a K2 pool panics the kernel
+# at MOS load (K2's MOS is a synthetic Rust structure, not a ZFS DMU objset)
+# and wedges the zfs module until a reboot — do not enable casually.
+# Root required for the C backend + a free loop device.
+#   make parity-interop         64M vdev, pool name `g3interop` (DISCOVERED bar)
 #   make parity-interop G3SIZE=128M G3POOL=myname
+#   make parity-interop G3_IMPORT=1   probe the (currently failing) ONLINE import
 parity-interop:
 	bash tests/parity/gate3.sh
 

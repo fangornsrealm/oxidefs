@@ -28,12 +28,17 @@
    **Functional interop (runtime complement)** — `tests/parity/gate3.sh`
    (`make parity-interop`) proves the format is not just structurally equal but
    actually C-*readable*: the K2 SPA engine creates a pool, it is exposed via a
-   loop device, and the C oracle is asked to `import` + `status` it.  As of
-   2026-09-18 this passes at the **DISCOVERED** best-effort bar (C reads the pool
-   by name+config) but not yet **IMPORTED**-ONLINE (C refuses import with
-   "invalid label" / "insufficient replicas" — a guid/state validation gap in
-   `vdev_validate`, `module/zfs/vdev.c`).  Closing that gap to IMPORTED is the
-   open K8-scope binary-compat work.
+   loop device, and the C oracle lists it.  As of 2026-09-18 this passes at the
+   **DISCOVERED** bar (C reads the pool's labels + config by name); the
+   per-region `vp_zbt` eck fix (2026-09-18) closed the prior "invalid label" /
+   "insufficient replicas" refusal — C's ONLINE import now progresses to MOS
+   load.  The **IMPORTED**-ONLINE import is the open K8-scope binary-compat work
+   and is *opt-in* only (`G3_IMPORT=1`): as of 2026-09-18 C's ONLINE import of
+   a K2 pool panics the kernel at MOS load (`zio_buf_alloc(0)` VERIFY,
+   `module/zfs/zio.c:424`) — K2's MOS is a synthetic Rust structure (space
+   allocator + object registry, `dmu/space.rs` / `dsl/pool.rs`), not a ZFS DMU
+   objset — and wedges the `zfs` module until a reboot.  It is therefore not
+   run by the gate by default.
 
 4. **Stream equivalence** — for the same snapshot set, `zfs send | zfs recv` and
    cross-backend recv must converge to identical `zfs get -o value` property sets

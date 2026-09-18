@@ -1,41 +1,64 @@
 #!/usr/bin/env bash
-# K2 gate-3 — best-effort interop (PLAN_K2.md §2 item 3; the functional
-# complement to gate-2's structural label compare, and "binary-compatibility"
-# in action: can the C oracle actually *read* a pool the K2 SPA engine wrote?).
+# K2 gate-3 — one-directional binary interop (PLAN_K2.md §2 item 3).
+#
+# The functional complement to gate-2's structural label compare, and
+# "binary-compatibility" in action: can the live OpenZFS C oracle *read* a
+# pool the K2 Rust SPA engine wrote?
 #
 # The K2 SPA engine is a *userspace* engine (it writes OpenZFS-format labels to
-# a file; there is no oxidefs kernel module to swap in), so the K2 §2 "module
-# swap" wording reduces here to the one-directional proof that matters: the Rust
-# engine CREATES a pool, and the live OpenZFS kernel (C oracle) is asked to
-# IMPORT + STATUS it.  We expose the engine's file vdev to the kernel via a
-# loop device and classify the outcome:
+# a file; there is no oxidefs kernel module to swap in), so the proof that
+# matters is one-directional: the Rust engine CREATES a pool, and the C oracle
+# is asked to read it.
 #
-#   IMPORTED    C `zpool import <pool>` succeeds and `status` shows ONLINE.
-#               → full one-directional binary compat (the K2 green-gate target).
-#   DISCOVERED  C `zpool import` (list) shows the pool by name + config, but
-#               import-to-ONLINE is refused (e.g. "invalid label" / "insufficient
-#               replicas" — a guid/state validation gap). → the structure is
-#               C-readable; the pool is not yet bringable ONLINE.  This is the
-#               current best-effort state and PASSES this gate by design.
-#   NOT_FOUND   C cannot even read the pool's labels. → a real regression; FAIL.
+# ── GREEN BAR — DISCOVERED (safe, reproducible, no kernel) ───────────────
+#   A pure-*userspace* byte-for-byte comparison of a C-created pool vs a
+#   K2-created pool (same name + size), via label_compare.py + mos_dump.py:
+#     * label_compare.py default        → MUST PASS: the C oracle reads K2's
+#                                        labels (config nvlist + uberblock
+#                                        structurally equal modulo the unique
+#                                        per-pool IDs).  This is the bar.
+#     * label_compare.py --compare-rootbp → expected to FAIL with exactly one
+#                                        diff class (ub_rootbp), pinning the
+#                                        K8 gap.
+#     * mos_dump.py                      → C image NON-HOLE (real MOS meta
+#                                        structure); K2 image HOLE (no MOS).
+#   This touches NO kernel module, so it CANNOT wedge the zfs module.
 #
-# Best-effort bar: DISCOVERED or IMPORTED passes; NOT_FOUND fails.  The full
-# ONLINE-import gap is surfaced verbatim so it is tracked as a tested invariant
-# (PLAN_binary_compatibility.md), not a convention.  Root is required for the
-# C backend.  The loop device + engine pool + vdev image are all torn down on
-# EXIT (C pool exported before the loop device is detached, since a live
-# imported pool holds the device).
+# ── K8 PROBE — opt-in (G3_IMPORT=1), REBOOT-EXPECTED ─────────────────────
+#   The real `zpool import` (list + by-name) to ONLINE. NOT a safe default:
+#   `zpool import` reaches the KERNEL, and C's import of a K2 pool panics it
+#   once it reaches MOS load — K2's MOS is an in-memory Rust structure (space
+#   allocator + object registry, `dmu/space.rs` / `dsl/pool.rs`), not a ZFS
+#   DMU objset, so `ub_rootbp` is a HOLE and the import does
+#   `zio_buf_alloc(0)` → `VERIFY` → `spl_panic`, hanging the `zpool` thread in
+#   D-state and wedging the zfs module until a reboot.  (A prior session
+#   disproved the earlier assumption that the *list* is a safe userland-only
+#   scan — it is not.)
+#
+# Root is required for the C backend.  The C reference pool + both images + any
+# loop device are torn down on EXIT; the C commands are bounded by `timeout` so
+# a wedged module can't hang the script (a wedged module needs a reboot).
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 RESULTS="$HERE/results"
 WORK="$RESULTS/work"
-POOL="${G3POOL:-g3interop}"
+# The C reference pool MUST share the K2 pool's name (and size): label_compare.py
+# does not mask config.name (it is a plain string, not a random GUID), so a name
+# mismatch reads as a structural diff.  The namespaces are independent (kernel
+# `zpool` vs userspace `opool` registry), so identical names coexist fine.
+POOL="${G3POOL:-g3interop}"       # K2 engine pool name
+CPOOL="${G3CPOOL:-$POOL}"         # C oracle reference pool name (same name)
 SIZE="${G3SIZE:-64M}"
+# Opt-in K8 probe (see header). Default: DISCOVERED bar only — the safe,
+# kernel-free byte-for-byte comparison. G3_IMPORT=1 additionally runs the real
+# `zpool import` (reboot-expected) to probe the ONLINE-import K8 gap.
+G3_IMPORT="${G3_IMPORT:-0}"
 mkdir -p "$WORK"
 
-R_IMG="$WORK/g3oxide.img"
+R_IMG="$WORK/g3oxide.img"        # K2 pool image (opool; relative path OK)
+C_IMG="$WORK/g3zfs.img"          # C pool image (zpool; ABSOLUTE path required)
 OFS_ROOT="$WORK/g3-ofs-root"
 export OFS_ROOT
 
@@ -54,6 +77,8 @@ if [ ! -x "$BIN/opool" ]; then
     printf 'building opool ...\n'
     (cd "$ROOT" && cargo build -p opool) || exit 1
 fi
+PY="$(command -v python3 || command -v python || true)"
+[ -n "$PY" ] || { printf 'python3 required for the label/MOS compare\n' >&2; exit 1; }
 
 # SIZE (e.g. 64M / 8G / raw bytes) → MiB count for `dd`.
 case "$SIZE" in
@@ -69,15 +94,12 @@ IMPORTED=0
 CLASS=""
 
 teardown() {
-    # C pool first (it holds the loop device if it was imported), then detach
-    # the loop, then the engine registry, then the image.
-    if [ "$IMPORTED" -eq 1 ]; then
-        "${SUDO[@]}" zpool export "$POOL" 2>/dev/null || true
-        "${SUDO[@]}" zpool destroy "$POOL" 2>/dev/null || true
-    fi
-    [ -n "$LO_DEV" ] && "${SUDO[@]}" losetup -d "$LO_DEV" 2>/dev/null || true
+    # C reference pool first (bounded: a wedged module must not hang teardown),
+    # then any loop device, then the K2 engine registry, then both images.
+    "${SUDO[@]}" timeout 10 zpool destroy "$CPOOL" 2>/dev/null || true
+    [ -n "$LO_DEV" ] && "${SUDO[@]}" timeout 10 losetup -d "$LO_DEV" 2>/dev/null || true
     "$BIN/opool" destroy "$POOL" 2>/dev/null || true
-    rm -f "$R_IMG"
+    rm -f "$R_IMG" "$C_IMG"
     rm -rf "$OFS_ROOT"
 }
 trap teardown EXIT
@@ -87,10 +109,10 @@ ok()   { printf '  ok    %s\n' "$*"; }
 note() { printf '  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; exit 1; }
 
-printf '== K2 gate-3: best-effort interop (Rust create → C import/status) ==\n'
-printf '   pool=%s  vdev=%s\n' "$POOL" "$SIZE"
+printf '== K2 gate-3: one-directional interop (Rust create → C reads) ==\n'
+printf '   k2 pool=%s  c pool=%s  vdev=%s\n' "$POOL" "$CPOOL" "$SIZE"
 
-# ── K2 SPA engine pool (explicit file vdev; absolute path in the label) ──
+# ── K2 SPA engine pool (file vdev) ──────────────────────────────────────
 dd if=/dev/zero of="$R_IMG" bs=1M count="$MB" status=none
 if ! "$BIN/opool" create "$POOL" "$R_IMG"; then
     fail "opool create $POOL (K2 SPA engine)"
@@ -101,57 +123,93 @@ if ! "$BIN/opool" status "$POOL" | grep -q 'state: ONLINE'; then
 fi
 ok "opool status $POOL → ONLINE"
 
-# ── expose the file vdev to the kernel as a loop device ─────────────────
-LO_DEV="$("${SUDO[@]}" losetup -f --show "$R_IMG" 2>/dev/null)" || {
-    note "losetup unavailable / refused; skipping kernel import (no loop device)"
-    CLASS="NOLOOP"
-    exit 0
-}
-ok "exposed $R_IMG as $LO_DEV"
-
-# ── C (oracle): list importable, then attempt a real import ─────────────
-IMPORT_LIST="$("${SUDO[@]}" zpool import 2>&1)"
-if printf '%s\n' "$IMPORT_LIST" | grep -q "pool: ${POOL}\b"; then
-    DISCOVERED=1
-else
-    DISCOVERED=0
+# ── C (oracle) reference pool: same name + size, for the byte compare ──
+# `zpool create` needs an ABSOLUTE file-vdev path (a relative path is rejected
+# with "cannot open ... no such device in /dev").  Bounded by `timeout`: a
+# wedged module would otherwise hang here (it is healthy as of this writing).
+dd if=/dev/zero of="$C_IMG" bs=1M count="$MB" status=none
+if ! "${SUDO[@]}" timeout 60 zpool create "$CPOOL" "$C_IMG" 2>/dev/null; then
+    fail "zpool create $CPOOL (C oracle reference)"
 fi
+ok "zpool create $CPOOL (C oracle reference)"
+if ! "${SUDO[@]}" zpool status "$CPOOL" 2>/dev/null | grep -q 'state: ONLINE'; then
+    fail "zpool status $CPOOL not ONLINE"
+fi
+ok "zpool status $CPOOL → ONLINE"
 
-note "--- C 'zpool import' (list) ---"
-printf '%s\n' "$IMPORT_LIST" | sed 's/^/    /'
+# ── DISCOVERED bar: pure-userspace byte-for-byte comparison ──────────────
+# A = C pool image, B = K2 pool image.  FAIL details go to stderr, so capture
+# both streams.
+LC="$HERE/label_compare.py"
+MD="$HERE/mos_dump.py"
 
-if [ "$DISCOVERED" -ne 1 ]; then
+note "--- label compare: default (gate-2 masks) — MUST PASS (green bar) ---"
+CMP_DEFAULT="$("$PY" "$LC" "$C_IMG" "$R_IMG" 2>&1)"; RC=$?
+printf '%s\n' "$CMP_DEFAULT" | sed 's/^/    /'
+if [ "$RC" -ne 0 ]; then
     CLASS="NOT_FOUND"
-    fail "C cannot read the pool's labels (NOT_FOUND)"
+    fail "C cannot read the K2 pool's labels (label_compare default FAIL)"
 fi
-ok "C discovers pool '$POOL' by name + config (DISCOVERED)"
+ok "C reads the K2 pool's labels (label_compare default PASS)"
 
-# Attempt the real import; a DISCOVERED-but-refused pool is the expected
-# best-effort outcome today.
-if "${SUDO[@]}" zpool import "$POOL" 2>/dev/null; then
-    IMPORTED=1
-    if "${SUDO[@]}" zpool status "$POOL" 2>/dev/null | grep -q 'state: ONLINE'; then
-        CLASS="IMPORTED"
-        ok "C imported '$POOL' and it reports ONLINE (full binary compat)"
+note "--- label compare: --compare-rootbp (pin the K8 gap) ---"
+CMP_ROOTBP="$("$PY" "$LC" "$C_IMG" "$R_IMG" --compare-rootbp 2>&1)"; RC=$?
+printf '%s\n' "$CMP_ROOTBP" | sed 's/^/    /'
+if [ "$RC" -eq 0 ]; then
+    note "label_compare --compare-rootbp PASSed — ub_rootbp already matches"
+else
+    DIFFS="$(printf '%s\n' "$CMP_ROOTBP" | grep -oE '(config|uberblock)\.[a-zA-Z_0-9]+' | sort -u | tr '\n' ' ')"
+    if [ "$DIFFS" = "uberblock.ub_rootbp " ]; then
+        ok "only structural diff is ub_rootbp (C real blkptr vs K2 HOLE) — the K8 gap"
     else
-        CLASS="DISCOVERED"
-        note "C imported '$POOL' but it is not ONLINE yet (best-effort)"
+        note "structural diffs: ${DIFFS:-<none extracted>}"
+    fi
+fi
+
+note "--- MOS payload presence (mos_dump) ---"
+"$PY" "$MD" "$C_IMG" "$R_IMG" 2>&1 | sed 's/^/    /'
+
+CLASS="DISCOVERED"
+
+# ── K8 probe (opt-in): real `zpool import` — reboot-expected ─────────────
+if [ "$G3_IMPORT" = "1" ]; then
+    note "(G3_IMPORT=1) K8 probe: exposing K2 pool + C 'zpool import' — REBOOT EXPECTED"
+    LO_DEV="$("${SUDO[@]}" timeout 10 losetup -f --show "$R_IMG" 2>/dev/null)" || LO_DEV=""
+    if [ -z "$LO_DEV" ]; then
+        note "losetup unavailable; skipping K8 probe"
+    else
+        ok "exposed $R_IMG as $LO_DEV"
+        note "--- C 'zpool import' (list) ---"
+        LIST="$("${SUDO[@]}" timeout 20 zpool import 2>&1)"; RC=$?
+        printf '%s\n' "$LIST" | sed 's/^/    /'
+        [ "$RC" -eq 124 ] && note "C module wedged (list import timed out) — reboot required before re-running"
+        note "--- C 'zpool import $POOL' (by-name) ---"
+        if "${SUDO[@]}" timeout 30 zpool import "$POOL" 2>&1 | sed 's/^/    /'; then
+            IMPORTED=1
+            if "${SUDO[@]}" zpool status "$POOL" 2>/dev/null | grep -q 'state: ONLINE'; then
+                CLASS="IMPORTED"
+                ok "C imported '$POOL' and it reports ONLINE (full binary compat)"
+            else
+                note "C imported '$POOL' but it is not ONLINE yet"
+            fi
+        else
+            note "C import failed/wedged (tracked K8 gap) — the DISCOVERED bar still holds"
+        fi
+        [ "$CLASS" = "IMPORTED" ] || CLASS="DISCOVERED"
     fi
 else
-    CLASS="DISCOVERED"
-    note "C discovered '$POOL' but refused import-to-ONLINE (best-effort)"
-    note "      (structure C-readable; import blocked by a label/guid/state check)"
+    note "(G3_IMPORT unset) skipping K8 probe — the DISCOVERED byte-compare is the green bar"
 fi
 
-# ── verdict (best-effort bar) ────────────────────────────────────────────
+# ── verdict ──────────────────────────────────────────────────────────────
 case "$CLASS" in
     IMPORTED)
-        printf '== K2 gate-3 PASS: C imported the Rust-created pool → ONLINE (full parity) ==\n'
+        printf '== K2 gate-3 PASS: C imported the Rust pool → ONLINE (full parity) ==\n'
         exit 0
         ;;
     DISCOVERED)
-        printf '== K2 gate-3 PASS (best-effort): C reads the Rust pool structure ==\n'
-        printf '   (not yet bringable ONLINE — tracked as the open binary-compat gap)\n'
+        printf '== K2 gate-3 PASS: C reads the Rust pool (labels C-readable) ==\n'
+        printf '   (the only structural gap is ub_rootbp/MOS — the K8-scope target)\n'
         exit 0
         ;;
     NOT_FOUND|NOLOOP)

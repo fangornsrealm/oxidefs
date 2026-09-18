@@ -7,19 +7,27 @@
 //!
 //! ```text
 //!   [0,   8K): vl_pad1          (skipped)
-//!   [8K, 16K): vl_be            (vdev_boot_envblock_t, zeroed here)
-//!   [16K, 128K): vl_vdev_phys   (vp_nvlist: XDR config | vp_zbt: 40 zero bytes)
-//!   [128K, 256K): vl_uberblock  (uberblock ring, 128 KiB)
+//!   [8K, 16K): vl_be            (vdev_boot_envblock_t, zeroed + eck trailer)
+//!   [16K, 128K): vl_vdev_phys   (vp_nvlist: XDR config | vp_zbt: 40-byte zio_eck_t)
+//!   [128K, 256K): vl_uberblock  (uberblock ring, 128 KiB, + whole-ring eck)
 //! ```
 //!
 //! # Parity notes (pinned to the C reference)
 //!
 //! - Labels are encoded with **XDR** (`nvlist_pack(..., NV_ENCODE_XDR, ...)`),
 //!   so we use [`Nvlist::pack_xdr`] / [`Nvlist::unpack_xdr`].
-//! - `vp_zbt` (the trailing 40-byte `zio_eck_t`) is **written zero and never
-//!   verified** — this OpenZFS fork does not populate or check it
-//!   (`vdev_label_sync` does `abd_zero(vp_abd, ...)` then packs only into
-//!   `vp_nvlist`; `vdev_label_read_config` only unpacks `vp_nvlist`).
+//! - Every region C writes through a `ZIO_CHECKSUM_LABEL` zio carries a
+//!   **`label`-type checksum** (`label_eck`) in its final 40 bytes (`zio_eck_t`):
+//!   the `vp_nvlist` (`vp_zbt`), the bootenv (`vl_be`), the whole 128 KiB
+//!   ring written by `vdev_label_init`, and each uberblock slot written by
+//!   `vdev_uberblock_sync`. C (`zio_checksum_compute`, the `label` branch)
+//!   fills the trailer with the verifier (`ZEC_MAGIC` + the block `io_offset`
+//!   in `zc_word[0]`, the rest zero), then runs `abd_checksum_sha256` over the
+//!   *whole* region (content + that trailer) and stores the result back, each
+//!   64-bit word byte-reversed. See [`label_eck`]; the digest depends on the
+//!   region's absolute `io_offset`, so each label carries its own trailer —
+//!   and C verifies these on read (`zpool import` of a pool whose uberblock
+//!   slots lack a valid eck fails with "no valid uberblock found").
 //! - The uberblock is **216 bytes / 12 fields** in this fork
 //!   (`ub_mmp_seq` / `ub_mmp_time` / `ub_mmp_host_id` do *not* exist).
 //!
@@ -36,6 +44,7 @@ use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_nvpair::Nvlist;
 
 use super::Vdev;
+use crate::io::eck::ZEC_MAGIC;
 use crate::io::error::ZioError;
 
 // ─────────────────────────────────────────────────────────────────────
@@ -54,7 +63,7 @@ pub const VDEV_PAD_SIZE: u64 = 8 * 1024;
 /// `vdev_phys_t` size (`vp_nvlist` + `vp_zbt`).
 pub const VDEV_PHYS_SIZE: u64 = 112 * 1024;
 
-/// `zio_eck_t` size (the `vp_zbt` trailer, written zero / never verified).
+/// `zio_eck_t` size: the `vp_zbt` trailer (`zec_magic` + 256-bit checksum).
 pub const VDEV_ZBT_SIZE: u64 = 40;
 
 /// `vp_nvlist` size: `VDEV_PHYS_SIZE - sizeof(zio_eck_t)`.
@@ -412,16 +421,66 @@ fn write_full_label(
 // vdev_phys (config nvlist) I/O
 // ─────────────────────────────────────────────────────────────────────
 
+/// Compute the 40-byte `zio_eck_t` trailer for a `ZIO_CHECKSUM_LABEL` region
+/// (`vp_zbt` for `vp_nvlist`, and the bootenv / ring / uberblock-slot ecks),
+/// matching OpenZFS `zio_checksum_compute`'s `label` branch.
+///
+/// `content` is the region *minus* its final 40 bytes, and `io_offset` is the
+/// region's absolute offset on the device.
+///
+/// C (`zio_checksum_compute`, `label` branch) pre-fills the trailer with the
+/// verifier — `ZEC_MAGIC` and `io_offset` in `zc_word[0]`, the other three
+/// words zero — then computes `abd_checksum_sha256` over the *entire* region
+/// (content + that trailer) and writes the digest back into the trailer.
+/// `sha2_zfs.c` stores each 64-bit digest word via `BE_64(...)`, which is a
+/// byte reversal on a little-endian host.
+///
+/// So: `digest = SHA-256(content ‖ LE(ZEC_MAGIC) ‖ LE(io_offset) ‖ 24·0)`, and
+/// the on-disk trailer is `LE(ZEC_MAGIC) ‖ rev(word0) ‖ … ‖ rev(word3)`, where
+/// `rev(w)` byte-reverses the 8 bytes of digest word `w`.
+#[must_use]
+pub(crate) fn label_eck(content: &[u8], io_offset: u64) -> [u8; VDEV_ZBT_SIZE as usize] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(content);
+    hasher.update(ZEC_MAGIC.to_le_bytes());
+    hasher.update(io_offset.to_le_bytes());
+    hasher.update([0u8; 24]);
+    let digest: [u8; 32] = hasher.finalize().into();
+
+    let mut zbt = [0u8; VDEV_ZBT_SIZE as usize];
+    zbt[..8].copy_from_slice(&ZEC_MAGIC.to_le_bytes());
+    for i in 0..4 {
+        let word = u64::from_be_bytes(digest[8 * i..8 * i + 8].try_into().unwrap());
+        zbt[8 + 8 * i..16 + 8 * i].copy_from_slice(&word.to_le_bytes());
+    }
+    zbt
+}
+
+/// Verify a region's 40-byte `zio_eck_t` trailer (the read side of C
+/// `zio_checksum_error_impl`'s `label` branch).
+#[must_use]
+pub(crate) fn label_eck_verify(content: &[u8], eck: &[u8], io_offset: u64) -> bool {
+    eck.len() == VDEV_ZBT_SIZE as usize
+        && eck[..8] == ZEC_MAGIC.to_le_bytes()
+        && eck == label_eck(content, io_offset).as_slice()
+}
+
 /// Pack `config` as XDR into a `vdev_phys_t` image (112 KiB): the packed
-/// nvlist in `vp_nvlist`, and 40 zero bytes in `vp_zbt` (never verified).
-fn build_vdev_phys(config: &Nvlist) -> Result<Vec<u8>, ZioError> {
+/// nvlist in `vp_nvlist`, and the `label`-type checksum in `vp_zbt`.
+///
+/// `io_offset` is the absolute offset of this `vdev_phys` region
+/// (`vdev_label_offset(psize, l) + VDEV_PHYS_OFFSET`); the trailer checksum
+/// depends on it, so each label carries its own `vp_zbt`.
+fn build_vdev_phys(config: &Nvlist, io_offset: u64) -> Result<Vec<u8>, ZioError> {
     let packed = config.pack_xdr();
     if packed.len() > VDEV_PHYS_NVLIST_SIZE as usize {
         return Err(ZioError::NameTooLong);
     }
     let mut vp = vec![0u8; VDEV_PHYS_SIZE as usize];
     vp[..packed.len()].copy_from_slice(&packed);
-    // vp_zbt (last 40 bytes) stays zero — parity with the C fork.
+    let zbt = label_eck(&vp[..VDEV_PHYS_NVLIST_SIZE as usize], io_offset);
+    vp[VDEV_PHYS_NVLIST_SIZE as usize..].copy_from_slice(&zbt);
     Ok(vp)
 }
 
@@ -440,6 +499,11 @@ pub fn vdev_label_read_config(
     if nv_bytes.iter().all(|b| *b == 0) {
         return Ok(None);
     }
+    // C reads this through a `ZIO_CHECKSUM_LABEL` zio, so a bad `vp_zbt`
+    // rejects the label (here: `None`).
+    if !label_eck_verify(nv_bytes, &vp[VDEV_PHYS_NVLIST_SIZE as usize..], offset) {
+        return Ok(None);
+    }
     match Nvlist::unpack_xdr(nv_bytes) {
         Ok(nv) => Ok(Some(nv)),
         Err(_) => Ok(None),
@@ -453,8 +517,8 @@ pub fn vdev_label_write_config(
     l: usize,
     config: &Nvlist,
 ) -> Result<(), ZioError> {
-    let vp = build_vdev_phys(config)?;
     let offset = vdev_label_offset(psize, l) + VDEV_PHYS_OFFSET;
+    let vp = build_vdev_phys(config, offset)?;
     write_region(block, offset, &vp)
 }
 
@@ -504,6 +568,14 @@ pub fn vdev_uberblock_load(
             if let Err(_) = ub.verify() {
                 continue; // bad magic → not a valid uberblock
             }
+            // C reads each slot through a `ZIO_CHECKSUM_LABEL` zio, so an
+            // invalid slot eck rejects it (the init-time template slot has no
+            // eck of its own and is skipped via `ub_magic == 0`).
+            let eck_off = slot_size - VDEV_ZBT_SIZE as usize;
+            let io_offset = base + n * (slot_size as u64);
+            if !label_eck_verify(&ub_bytes[..eck_off], &ub_bytes[eck_off..], io_offset) {
+                continue;
+            }
             if best
                 .as_ref()
                 .map_or(true, |b| Uberblock::compare(&ub, b) > Ordering::Equal)
@@ -518,7 +590,10 @@ pub fn vdev_uberblock_load(
 /// Sync `ub` to its slot on all four labels (the C `vdev_uberblock_sync`).
 ///
 /// The uberblock is copied into a slot-sized, zero-padded buffer and written
-/// to slot `txg % count` on every label.
+/// to slot `txg % count` on every label. C writes each slot through a
+/// `ZIO_CHECKSUM_LABEL` zio, so the slot's final 40 bytes carry the embedded
+/// checksum (`label_eck`) for that label's slot offset — without it, C
+/// verifies the slot read as failed and reports "no valid uberblock found".
 pub fn vdev_uberblock_sync(
     block: &dyn BlockIo,
     psize: u64,
@@ -528,10 +603,13 @@ pub fn vdev_uberblock_sync(
     let slot_size = vdev_uberblock_size(ashift);
     let n = vdev_uberblock_slot(ashift, ub.ub_txg);
     let ub_bytes = ub.to_bytes();
-    let mut slot = vec![0u8; slot_size as usize];
-    slot[..ub_bytes.len()].copy_from_slice(&ub_bytes);
+    let eck_off = (slot_size - VDEV_ZBT_SIZE) as usize;
     for l in 0..VDEV_LABELS {
         let offset = vdev_label_offset(psize, l) + vdev_uberblock_slot_offset(ashift, n);
+        let mut slot = vec![0u8; slot_size as usize];
+        slot[..ub_bytes.len()].copy_from_slice(&ub_bytes);
+        let eck = label_eck(&slot[..eck_off], offset);
+        slot[eck_off..].copy_from_slice(&eck);
         write_region(block, offset, &slot)?;
     }
     Ok(())
@@ -541,29 +619,47 @@ pub fn vdev_uberblock_sync(
 // vdev_label_init
 // ─────────────────────────────────────────────────────────────────────
 
-/// Assemble a fresh 256 KiB label image from a config and a (txg 0) uberblock
-/// template, matching `vdev_label_init`'s writes:
-///   - `vp` (112K) at 16K: XDR config + zeroed `vp_zbt`
-///   - bootenv (8K) at 8K: zeroed
-///   - uberblock ring (128K) at 128K: `ub` (txg 0) in slot 0, rest zeroed
+/// Assemble a fresh 256 KiB label image for label `l` (at `label_off`) from a
+/// config and a (txg 0) uberblock template, matching `vdev_label_init`'s writes
+/// (each region is one `ZIO_CHECKSUM_LABEL` zio in C, so each carries its own
+/// embedded checksum trailer):
+///   - `vp` (112K) at 16K: XDR config + `label`-type checksum trailer
+///   - bootenv (8K) at 8K: zeroed + checksum trailer
+///   - uberblock ring (128K) at 128K: `ub` (txg 0) in slot 0, rest zeroed,
+///     with the whole-ring checksum trailer in the final 40 bytes
 fn build_label_image(
     config: &Nvlist,
+    label_off: u64,
     template: &Uberblock,
 ) -> Result<[u8; VDEV_LABEL_SIZE as usize], ZioError> {
     let mut image = [0u8; VDEV_LABEL_SIZE as usize];
 
     // vl_pad1 [0, 8K) stays zero (fresh device).
-    // vl_be [8K, 16K): zeroed bootenv.
+
+    // vl_be [8K, 16K): zeroed bootenv + its embedded checksum.
+    let be_off = VDEV_BOOTENV_OFFSET as usize;
+    let be_eck_off = (VDEV_BOOTENV_OFFSET + VDEV_PAD_SIZE - VDEV_ZBT_SIZE) as usize;
+    let be_eck = label_eck(&image[be_off..be_eck_off], label_off + VDEV_BOOTENV_OFFSET);
+    image[be_eck_off..be_eck_off + VDEV_ZBT_SIZE as usize].copy_from_slice(&be_eck);
+
     // vl_vdev_phys [16K, 128K).
-    let vp = build_vdev_phys(config)?;
+    let vp = build_vdev_phys(config, label_off + VDEV_PHYS_OFFSET)?;
     let vp_off = VDEV_PHYS_OFFSET as usize;
     image[vp_off..vp_off + vp.len()].copy_from_slice(&vp);
 
     // vl_uberblock [128K, 256K): template in slot 0 (offset n=0 within the
-    // ring), rest zeroed. Slot 0 starts at VDEV_UBERBLOCK_OFFSET.
+    // ring), rest zeroed. C writes the whole ring as one region, so the
+    // trailer sits in the ring's final 40 bytes (the `vdev_uberblock_sync`
+    // slots overwrite their own final 40 bytes with per-slot checksums).
     let ub_bytes = template.to_bytes();
-    let slot0_off = VDEV_UBERBLOCK_OFFSET as usize;
-    image[slot0_off..slot0_off + ub_bytes.len()].copy_from_slice(&ub_bytes);
+    let ring_off = VDEV_UBERBLOCK_OFFSET as usize;
+    image[ring_off..ring_off + ub_bytes.len()].copy_from_slice(&ub_bytes);
+    let ring_eck_off = (VDEV_UBERBLOCK_OFFSET + VDEV_UBERBLOCK_RING - VDEV_ZBT_SIZE) as usize;
+    let ring_eck = label_eck(
+        &image[ring_off..ring_eck_off],
+        label_off + VDEV_UBERBLOCK_OFFSET,
+    );
+    image[ring_eck_off..ring_eck_off + VDEV_ZBT_SIZE as usize].copy_from_slice(&ring_eck);
 
     Ok(image)
 }
@@ -576,8 +672,12 @@ pub fn vdev_label_init(
     config: &Nvlist,
     template: &Uberblock,
 ) -> Result<(), ZioError> {
-    let image = build_label_image(config, template)?;
+    // Each label's embedded checksums depend on that label's region offsets,
+    // so build a per-label image (C does the same: one `vdev_label_write` per
+    // label with that label's own offset).
     for l in 0..VDEV_LABELS {
+        let label_off = vdev_label_offset(psize, l);
+        let image = build_label_image(config, label_off, template)?;
         write_full_label(block, psize, l, &image)?;
     }
     Ok(())

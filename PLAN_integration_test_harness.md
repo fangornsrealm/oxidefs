@@ -101,19 +101,23 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   path are masked, because the engine computes ALLOC/FRAG differently from C),
   and P04 (destroy is silent rc=0, then `status` → "no such pool" rc=1). Root is
   required for the C backend; both pools + both images are torn down on `EXIT`.
-- **`make parity-interop`** (K2 gate-3 best-effort interop, `gate3.sh`) is a
-  separate driver: the K2 SPA engine creates a pool in a file vdev (absolute
-  path), it is exposed to the kernel via `losetup`, and the C oracle is asked to
-  `zpool import` + `status` it.  The outcome is classified: **IMPORTED** (C
-  brings it ONLINE — full one-directional binary compat, the K2 green-gate
-  target), **DISCOVERED** (C reads the pool by name+config but refuses
-  import-to-ONLINE — structure C-readable; the current best-effort state, e.g.
-  "invalid label" / "insufficient replicas" from a guid/state validation gap),
-  or **NOT_FOUND** (C cannot read the labels — a real regression).  The
-  best-effort bar is DISCOVERED-or-better (PASS); NOT_FOUND FAILS.  Root and a
-  free loop device are required; the C pool (if imported) is exported before the
-  loop device is detached, then the engine registry + image are torn down on
-  `EXIT`.
+- **`make parity-interop`** (K2 gate-3 interop, `gate3.sh`) is a separate
+  driver: the K2 SPA engine creates a pool in a file vdev (absolute path), it
+  is exposed to the kernel via `losetup`, and the C oracle is asked to list it
+  (`zpool import`, list mode — a safe userland label scan).  The outcome is
+  classified: **IMPORTED** (C brings it ONLINE — full one-directional binary
+  compat; the tracked **K8-scope** gap — K2's MOS is a synthetic Rust structure,
+  not a ZFS DMU objset, so as of 2026-09-18 C's ONLINE import panics the kernel
+  at MOS load (`zio_buf_alloc(0)`) and wedges the `zfs` module until a
+  reboot), **DISCOVERED** (C reads the pool by name+config — structure
+  C-readable; **the passing bar**, closed 2026-09-18 by the per-region `vp_zbt`
+  eck fix), or **NOT_FOUND** (C cannot read the labels — a real regression).
+  The bar is DISCOVERED-or-better (PASS); NOT_FOUND FAILS.  The ONLINE import
+  is **opt-in** (`G3_IMPORT=1`) and not safe by default (see the gate header
+  warning).  Root and a free loop device are required; the C pool (if imported)
+  is exported before the loop device is detached, then the engine registry +
+  image are torn down on `EXIT` (C commands bounded by `timeout` so a wedged
+  module can't hang the script).
 
 **Notes**
 - **Implemented (2026-09-17):** D01–D04 — `run.sh` (driver: zfs → live
@@ -137,16 +141,21 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   (NAME/CKPOINT/EXPANDSZ/CAP/DEDUP/HEALTH/ALTROOT) must still match. Verified
   green: P01 create, P03 status/status -v/list, P04 destroy all pass, with clean
   teardown and no effect on the live reference pools.
-- **Implemented (2026-09-18):** K2 gate-3 best-effort interop — `gate3.sh`, a
+- **Implemented (2026-09-18):** K2 gate-3 interop — `gate3.sh`, a
   self-contained driver (gate2.sh pattern) proving the engine's on-disk format
   is C-readable: it creates a Rust pool in a file vdev, exposes it via a loop
-  device, and asks the C oracle to import+status it.  Verified: C **discovers**
-  the pool by name+config (structure parity holds) but **refuses import-to-ONLINE**
-  ("invalid label" / "insufficient replicas" — a guid/state validation gap in
-  `vdev_validate`, `module/zfs/vdev.c`), so it passes at the DISCOVERED
-  best-effort bar. The full ONLINE-import path is the open binary-compat gap
-  (K8 scope). The gate reports the exact C status so the gap is a tracked
-  invariant.
+  device, and asks the C oracle to list it (`zpool import`, list mode — safe
+  userland label scan).  The passing bar is **DISCOVERED** (C reads the pool's
+  labels + config by name); the per-region `vp_zbt` eck fix (2026-09-18) closed
+  the prior "invalid label" / "insufficient replicas" refusal, and C's ONLINE
+  import now progresses to MOS load.  **NOT_FOUND** (C cannot read the labels)
+  is a real regression and FAILs.  The **ONLINE import is opt-in**
+  (`G3_IMPORT=1`) and not safe by default: as of 2026-09-18 it panics the
+  kernel at MOS load (`zio_buf_alloc(0)`, `module/zfs/zio.c:424`) — K2's MOS is
+  a synthetic Rust structure, not a ZFS DMU objset — and wedges the `zfs`
+  module until a reboot (see the gate header warning).  The gate bounds the
+  C-side commands with `timeout` so a wedged module can't hang it, and reports
+  the exact C status so the K8 gap stays a tracked invariant.
 - Normalization for output diffs: mask `uuid`, `path`, `serial` (and any
   txg-dependent counters) before comparing, so the same logical pool matches across
   backends.

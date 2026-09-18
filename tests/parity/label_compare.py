@@ -37,7 +37,13 @@ Within a label: [16K, 128K) holds `vp_nvlist` (the XDR config),
 `1 << MIN(MAX(ashift, 10), 13)`, i.e. 1 KiB for ashift 9).  The uberblock
 is 216 bytes / 12 fields (`include/sys/uberblock_impl.h`), native-endian.
 
-Usage:  label_compare.py A_DEVICE B_DEVICE [--verbose]
+Usage:  label_compare.py A_DEVICE B_DEVICE [--verbose] [--compare-rootbp]
+
+--compare-rootbp also compares ub_rootbp (normally masked as pool-specific
+MOS data).  K2 does not persist a ZFS MOS, so its ub_rootbp is zero while a
+C pool's points into the data region — this flag surfaces that structural
+gap (the root cause of the gate-3 import failure).
+
 Exit:   0 all labels equal (modulo masks)
         1 any field mismatch
         2 usage / decode error
@@ -243,9 +249,14 @@ def compare(
 def main(argv: list[str]) -> int:
     args = [a for a in argv if not a.startswith("--")]
     verbose = any(a.startswith("--verbose") or a == "-v" for a in argv)
+    if "--compare-rootbp" in argv:
+        UB_MASKS.discard("ub_rootbp")
     if len(args) != 2:
         print(__doc__.strip().splitlines()[0])
-        print("usage: label_compare.py A_DEVICE B_DEVICE [--verbose]", file=sys.stderr)
+        print(
+            "usage: label_compare.py A_DEVICE B_DEVICE [--verbose] [--compare-rootbp]",
+            file=sys.stderr,
+        )
         return 2
     try:
         rc, problems = compare(args[0], args[1], verbose)
