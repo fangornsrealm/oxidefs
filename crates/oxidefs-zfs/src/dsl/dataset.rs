@@ -34,6 +34,8 @@ use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::Mutex;
 
+use crate::dmu::space::DmuSuperblock;
+use crate::io::zio::ZioExecutor;
 use crate::zil::Zilog;
 
 use super::abi::{DslDatasetHeader, DslDatasetPhys, DslDirPhys, DSL_DATASET_HEADER_SIZE};
@@ -403,6 +405,40 @@ impl DslDataset {
         };
         ds.deserialize_extras(&block[DSL_DATASET_HEADER_SIZE..])?;
         Ok(ds)
+    }
+
+    // -- ZIL lifecycle (C `zil_sync` / `zil_reset` via the pool) ------------
+
+    /// The dataset's txg-sync ZIL step (C `zil_sync` + `zil_clean`, driven
+    /// from the pool's sync path): mark the itxs of `txg` synced and advance
+    /// `zh_replay_seq` past every fully synced LWB, then free those blocks
+    /// back to `sb`. A block with an un-synced record is never freed.
+    pub fn zil_sync(&mut self, txg: u64, sb: &mut DmuSuperblock) {
+        let mut zil = self.zil.lock();
+        zil.sync(txg);
+        zil.clean(sb, txg);
+    }
+
+    /// The dataset's open/mount ZIL step (C `zil_reset` / `zil_replay` at
+    /// `zfs_mount` / `zvol_open`): replay the pending intent-log records
+    /// through the dataset's installed
+    /// [`Replay`](crate::zil::Replay) vector (the consumer seam — C
+    /// `zl_replayfunc`), then crash-clean: free the replayed log blocks back
+    /// to `sb` and reset the header to a clean state (hole `zh_log`,
+    /// `ZIL_REPLAY_NEEDED` cleared).
+    ///
+    /// A fresh dataset (hole log, no `ZIL_REPLAY_NEEDED`) is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the replay vector's errors (a failed replay aborts the
+    /// open).
+    pub fn zil_reset(
+        &mut self,
+        sb: &mut DmuSuperblock,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        self.zil.lock().reset(sb, executor)
     }
 
     /// Parse the extras section (props / userholds / snapnames / deadlist /

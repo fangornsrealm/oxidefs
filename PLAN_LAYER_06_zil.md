@@ -143,10 +143,20 @@ I/O-taking methods rather than owned.
    Fixed two wrong `SIZE` constants along the way (`LrAclV0` 40 → 48,
    `LrCloneRange` 80 → 72). Gate `cargo test -p oxidefs-zfs zil::abi` green
    (38 passed); full lib suite green (621 passed); `no_std` check clean.
-2. **Wire `Zilog` into the DMU/txg + open path:** drive `Zilog::sync`/`clean`
-   from the pool txg-sync hook, `Zilog::reset` from the open path, and
-   `itx_assign` from `Tx` commit for sync-required data. Today `Zilog` is only
-   exercised by test fakes; this is the seam §4.2/§4.3 describe.
+2. **Wire `Zilog` into the DMU/txg + open path:** — **Done (P0.2).**
+   `Zilog::sync`/`clean` driven from the pool txg-sync hook (`DslPool::sync`
+   → `DslDataset::zil_sync`, C `zil_sync`+`zil_clean` from
+   `dmu_objset_sync`/`dsl_pool_sync_done`; `Zfs::sync` for the ZPL stack),
+   `Zilog::reset` from the open/mount path (`DslPool::reset_zils` →
+   `DslDataset::zil_reset`, C `zil_reset`/`zil_replay` at `zfs_mount`), and
+   `itx_assign`+`commit` from the write path (the ZPL/ZVOL write path — C
+   calls `zil_itx_assign` there, **not** from `dmu_tx_commit`, so no `Tx`
+   change). Integration tests drive the flow through real `Objset` + a real
+   executor (consumer-seam `Replay` vector, real ABI `Itx` builders):
+   `zfsfs::fs::tests::sync_reclaims_lwb_then_remount_is_a_noop`,
+   `dsl::pool::tests::dsl_crash_before_sync_replays_on_reset`,
+   `dsl::pool::tests::dsl_sync_reclaims_lwb_and_remount_is_a_noop`.
+   Gate green (624 passed); `no_std` check clean.
 3. **D04 fsync end-to-end (K4):** a write + `fsync` → kill → remount →
    data-present test, on **both** a single and a mirror pool (same-backend
    via the harness). Exercises `commit` → `reset` → `replay` together.
@@ -212,9 +222,11 @@ I/O-taking methods rather than owned.
    (verified: 443 passed, 0 failed). Keep this as the baseline.
 2. Land 0.3 **P0.1** (golden tests). **Done** — gate `cargo test -p oxidefs-zfs
    zil::abi` green (38 passed).
-3. Land 0.3 **P0.2** (DMU/txg + open-path integration). Gate: a `zil`
-   integration test that `itx_assign` → `commit` → (crash) → `reset` replays,
-   driven through `Tx`/`Objset` rather than test fakes.
+3. Land 0.3 **P0.2** (DMU/txg + open-path integration). **Done** — the gate
+   (a `zil` integration test that `itx_assign` → `commit` → (crash) → `reset`
+   replays, driven through `Tx`/`Objset` rather than test fakes) is
+   `dsl::pool::tests::dsl_crash_before_sync_replays_on_reset` (+ the two
+   sibling tests above); green (624 passed), `no_std` clean.
 4. Land 0.3 **P0.3** (D04 kill/remount) for single **and** mirror. Gate: K4 D04
    parity.
 5. Confirm 0.3 **P0.4** (K5 claim/suspend, S01–S03) with the existing

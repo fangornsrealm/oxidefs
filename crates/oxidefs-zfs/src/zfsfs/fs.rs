@@ -769,6 +769,24 @@ impl Zfs {
         self.persist_header_and_sb(txg)
     }
 
+    /// The txg-sync hook for this dataset's ZIL (C `zil_sync` + `zil_clean`,
+    /// driven from the objset's txg-sync path): advance `zh_replay_seq` past
+    /// every fully-synced LWB and free those blocks back to the pool, then
+    /// persist the (possibly cleaned) header + superblock. After this, a crash
+    /// no longer needs to replay the synced records (the open path
+    /// [`Self::mount`] replays only what `sync` has not yet cleaned).
+    ///
+    /// # Errors
+    ///
+    /// The mapped ZIO error on a write failure.
+    pub fn sync(&mut self, txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        c.zil.sync(txg.to_u64());
+        c.zil.clean(&mut c.sb, txg.to_u64());
+        c.header.zh = c.zil.header;
+        self.persist_header_and_sb(txg)
+    }
+
     // -- internals ---------------------------------------------------------
 
     /// Log `itx` and commit it durably, then persist the header + superblock.
@@ -1810,6 +1828,44 @@ mod tests {
         let f1 = zfs.lookup(dir, b"f1", TXG).unwrap();
         let got = zfs.read(f1, 0, 512, TXG).unwrap();
         assert_eq!(got, data);
+    }
+
+    #[test]
+    fn sync_reclaims_lwb_then_remount_is_a_noop() {
+        // P0.2 (the txg-sync hook, C `zil_sync` + `zil_clean` from the
+        // objset's sync path): after `sync` the synced log blocks are freed
+        // back to the pool and the header is persisted clean — so a crash +
+        // remount (the open path's `Zilog::reset`) replays nothing, and the
+        // data the synced records described is present.
+        let data: Vec<u8> = (0..512).map(|i| (i % 127) as u8).collect();
+        let mem = fresh_mem();
+        {
+            let mut zfs = make_fs(mem.clone());
+            let zoid = zfs
+                .create(ZFS_ROOT_OBJECT, b"file", TXG, 100, 0, 0, 0o644)
+                .unwrap();
+            zfs.write(zoid, 0, &data, TXG, 100).unwrap();
+            assert!(
+                !zfs.inner.zil.header.log().is_hole(),
+                "create + write committed a log block"
+            );
+            let free_after_write = zfs.inner.sb.free_space();
+            zfs.sync(TXG).unwrap();
+            let free_after_sync = zfs.inner.sb.free_space();
+            assert!(
+                free_after_sync > free_after_write,
+                "sync + clean frees the synced log blocks"
+            );
+            assert!(
+                zfs.inner.zil.header.log().is_hole(),
+                "clean re-pointed the chain at a hole"
+            );
+            drop(zfs); // crash — after a clean sync
+        }
+        // Remount: the open path finds nothing to replay; the data is there.
+        let zfs = reopen(&mem);
+        let zoid = zfs.lookup(ZFS_ROOT_OBJECT, b"file", TXG).unwrap();
+        assert_eq!(zfs.read(zoid, 0, 512, TXG).unwrap(), data);
     }
 
     #[test]

@@ -824,8 +824,11 @@ impl DslPool {
     /// early queue, then the regular queue, each FIFO, each task's check
     /// phase before its sync phase. The batch is atomic: the first failure
     /// stops the sync (the remaining jobs are dropped) and the txg is not
-    /// recorded; on success the dirty space is cleared and `txg` becomes
-    /// the last synced txg.
+    /// recorded; on success the ZILs are synced + cleaned (C
+    /// `zil_sync` / `zil_clean`, from the objset's txg-sync path and
+    /// `dsl_pool_sync_done`), the datasets whose ZIL header changed are
+    /// persisted, the dirty space is cleared, and `txg` becomes the last
+    /// synced txg.
     ///
     /// # Errors
     ///
@@ -843,8 +846,57 @@ impl DslPool {
             check(self)?;
             sync(self, txg)?;
         }
+        // The ZIL sync / clean step (C `dmu_objset_sync` → `zil_sync` +
+        // `dsl_pool_sync_done` → `zil_clean`): per dataset, mark `txg`'s
+        // itxs synced, free the synced log blocks back to the pool's
+        // superblock, and collect the datasets whose ZIL header changed so
+        // the caller of `write_dataset` (after the loop) persists them.
+        let txg64 = txg.to_u64();
+        let mut changed: Vec<u64> = Vec::new();
+        for (dsobj, ds) in self.datasets.iter_mut() {
+            let before = ds.zil.lock().header;
+            ds.zil_sync(txg64, &mut self.sb);
+            if ds.zil.lock().header != before {
+                changed.push(*dsobj);
+            }
+        }
+        for dsobj in changed {
+            self.write_dataset(dsobj, txg)?;
+        }
         self.dirty_space = 0;
         self.last_sync_txg = txg;
+        Ok(())
+    }
+
+    /// The open/mount path's ZIL step (C `zil_reset` / `zil_replay` at
+    /// `zfs_mount` / `zvol_open`): per dataset, replay the pending
+    /// intent-log records through the dataset's installed
+    /// [`Replay`](crate::zil::Replay) vector (the consumer seam — C
+    /// `zl_replayfunc`) and crash-clean, freeing the replayed blocks back to
+    /// the pool and resetting the header to a clean state. The datasets
+    /// whose header changed are persisted. A fresh dataset (hole log, no
+    /// `ZIL_REPLAY_NEEDED`) is a no-op.
+    ///
+    /// The pool's open path ([`Self::open`]) deliberately does **not** call
+    /// this — C re-plays the ZIL at the consumer's mount (`zfs_mount`,
+    /// `zvol_open`), where the replay vector is installed, not at pool open.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the replay vector's errors (a failed replay aborts the
+    /// open).
+    pub fn reset_zils(&mut self, txg: Txg) -> OxideResult<()> {
+        let mut changed: Vec<u64> = Vec::new();
+        for (dsobj, ds) in self.datasets.iter_mut() {
+            let before = ds.zil.lock().header;
+            ds.zil_reset(&mut self.sb, &self.exec)?;
+            if ds.zil.lock().header != before {
+                changed.push(*dsobj);
+            }
+        }
+        for dsobj in changed {
+            self.write_dataset(dsobj, txg)?;
+        }
         Ok(())
     }
 
@@ -940,6 +992,7 @@ mod tests {
     use crate::dsl::dataset::DSL_DATASET_SPACE;
     use crate::dsl::userhold::{user_get_holds, user_hold, user_release};
     use crate::io::zio::MockExecutor;
+    use crate::zil::{Itx, Replay};
     use oxidefs_kernel::sync::{Arc, Mutex};
 
     const VDEV: u64 = 8 << 20; // 8 MiB
@@ -1592,5 +1645,205 @@ mod tests {
             pool2.name_lookup("tank/broken", TXG).expect("name map"),
             None
         );
+    }
+
+    // -- ZIL wiring (Layer 6, the P0.2 gate) ------------------------------
+
+    /// A consumer-seam replay vector (C `zl_replayfunc` table stand-in):
+    /// records the txtype of every record it is asked to re-apply. The real
+    /// ABI record bytes flow through — no test fakes.
+    struct RecordingReplay {
+        applied: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Replay for RecordingReplay {
+        fn replay(
+            &self,
+            txtype: u64,
+            _lr: &[u8],
+            _data: Option<&[u8]>,
+            _byteswap: bool,
+        ) -> OxideResult<()> {
+            self.applied.lock().push(txtype);
+            Ok(())
+        }
+    }
+
+    /// One `TX_TRUNCATE` itx, built from the real on-disk record types
+    /// (C `zfs_replay_truncate`'s input shape).
+    fn truncate_itx(foid: u64, newsize: u64) -> Itx {
+        use crate::zil::abi::{Lr, LrTruncate, TX_TRUNCATE};
+        let lr = LrTruncate {
+            common: Lr {
+                lrc_txtype: TX_TRUNCATE,
+                lrc_reclen: LrTruncate::SIZE as u64,
+                lrc_txg: 0,
+                lrc_seq: 0,
+            },
+            lr_foid: foid,
+            lr_offset: 0,
+            lr_length: newsize,
+        };
+        let mut itx = Itx::new(TX_TRUNCATE, LrTruncate::SIZE);
+        itx.lr = lr.to_bytes();
+        itx
+    }
+
+    #[test]
+    fn dsl_crash_before_sync_replays_on_reset() {
+        // P0.2 (the open path, C `zil_reset` / `zil_replay` at the consumer
+        // mount): a record committed but never pool-synced is replayed —
+        // in order, through the consumer's replay vector — on `reset_zils`,
+        // and the replayed log block is freed back to the pool.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        let root = pool.root_dsobj();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        pool.dataset_mut(root)
+            .expect("root")
+            .zil
+            .lock()
+            .set_replay(Box::new(RecordingReplay {
+                applied: applied.clone(),
+            }));
+        // A sync-required record, committed durably (the LWB is allocated
+        // from the pool's superblock), then the superblock + the dataset's
+        // ZIL header are persisted — a crash before the pool's txg sync.
+        // (Disjoint field borrows, staged first: the kernel `MutexGuard`
+        // keeps its borrow live across the drop that ends the record work.)
+        let mut sb = pool.sb.clone();
+        {
+            let ds = pool.datasets.get_mut(&root).expect("root");
+            let mut zil = ds.zil.lock();
+            zil.itx_assign(truncate_itx(5, 4096), TXG.to_u64());
+            zil.commit(&mut sb, &pool.exec, TXG.to_u64(), 0, true)
+                .expect("commit");
+        }
+        pool.sb = sb;
+        pool.write_dataset(root, TXG).expect("persist header");
+        assert!(applied.lock().is_empty(), "no replay before the crash");
+        drop(pool); // crash — the ZIL is unsynced, `ZIL_REPLAY_NEEDED` set
+
+        // Open + mount: the consumer installs its replay vector, then
+        // `reset_zils` re-applies the pending record and crash-cleans.
+        let mut pool = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        pool.dataset_mut(root)
+            .expect("root")
+            .zil
+            .lock()
+            .set_replay(Box::new(RecordingReplay {
+                applied: applied.clone(),
+            }));
+        pool.reset_zils(TXG).expect("reset");
+        assert_eq!(
+            *applied.lock(),
+            vec![crate::zil::TX_TRUNCATE],
+            "the unsynced record was replayed in order"
+        );
+        assert!(
+            pool.dataset(root)
+                .expect("root")
+                .zil
+                .lock()
+                .header
+                .log()
+                .is_hole(),
+            "crash_clean re-pointed the chain at a hole"
+        );
+    }
+
+    #[test]
+    fn dsl_sync_reclaims_lwb_and_remount_is_a_noop() {
+        // P0.2 (the txg-sync hook, C `zil_sync` + `zil_clean` from
+        // `dsl_pool_sync_done`): a pool `sync` frees the synced log blocks
+        // back to the pool and persists the dataset's (cleaned) ZIL header —
+        // so a crash + reopen + `reset_zils` replays nothing.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        let root = pool.root_dsobj();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        pool.dataset_mut(root)
+            .expect("root")
+            .zil
+            .lock()
+            .set_replay(Box::new(RecordingReplay {
+                applied: applied.clone(),
+            }));
+        let mut sb = pool.sb.clone();
+        {
+            let ds = pool.datasets.get_mut(&root).expect("root");
+            let mut zil = ds.zil.lock();
+            zil.itx_assign(truncate_itx(5, 4096), TXG.to_u64());
+            zil.commit(&mut sb, &pool.exec, TXG.to_u64(), 0, true)
+                .expect("commit");
+        }
+        pool.sb = sb;
+        pool.write_dataset(root, TXG).expect("persist header");
+        let free_after_commit = pool.free_space();
+        pool.sync(TXG).expect("sync");
+        assert!(
+            pool.free_space() > free_after_commit,
+            "sync + clean freed the synced log block"
+        );
+        assert!(
+            pool.dataset(root)
+                .expect("root")
+                .zil
+                .lock()
+                .header
+                .log()
+                .is_hole(),
+            "clean re-pointed the chain at a hole"
+        );
+        assert!(applied.lock().is_empty(), "no replay before the crash");
+        drop(pool); // crash — after a clean sync
+
+        let mut pool = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        pool.dataset_mut(root)
+            .expect("root")
+            .zil
+            .lock()
+            .set_replay(Box::new(RecordingReplay {
+                applied: applied.clone(),
+            }));
+        pool.reset_zils(TXG).expect("reset");
+        assert!(
+            applied.lock().is_empty(),
+            "a synced ZIL has nothing left to replay"
+        );
+        assert!(pool
+            .dataset(root)
+            .expect("root")
+            .zil
+            .lock()
+            .header
+            .log()
+            .is_hole());
     }
 }
