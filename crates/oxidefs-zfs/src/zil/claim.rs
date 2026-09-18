@@ -255,4 +255,67 @@ mod tests {
         let err = zl.check_log_chain(&pool.dev).unwrap_err();
         assert!(matches!(err, Error::Corrupt));
     }
+
+    /// (f) The K5 snapshot/clone seam as a whole (S01 → S02 → S03), driven
+    /// through the real commit/clean engine + a real superblock:
+    /// the stable-log window keeps the origin's state consistent while a
+    /// snapshot is created (S01); the clone claims the origin's un-synced
+    /// blocks, taking ownership of their pool space (S02); and the origin's
+    /// destroy leaves the first block readable as a record-less noop so a
+    /// crash between the destroy and the next open replays nothing (S03).
+    /// This is the ZIL-layer gate for K5 S01/S02: it composes the three
+    /// seams rather than testing each in isolation.
+    #[test]
+    fn snapshot_path_suspend_claim_destroy() {
+        let mut pool = Pool::new();
+        let mut origin = Zilog::new(OBJSET_ID, BLOCK_SIZE);
+
+        // S01 — snapshot creation freezes the log: the pending itx is held
+        // out of the commit path until the resume drains it (nothing durable
+        // while suspended).
+        origin.itx_assign(
+            make_itx(truncate_rec(100, 0, 512), WrState::Indirect, None),
+            TXG,
+        );
+        origin.suspend();
+        let free_before = pool.sb.free_space();
+        origin
+            .commit(&mut pool.sb, &pool.dev, TXG, 0, false)
+            .unwrap();
+        assert!(origin.lwbs.is_empty(), "the suspend defers the commit");
+        assert_eq!(pool.sb.free_space(), free_before, "nothing durable");
+        origin.itx_assign(
+            make_itx(setattr_rec(100, 1, 0o644), WrState::Indirect, None),
+            TXG,
+        );
+        origin.resume(&mut pool.sb, &pool.dev, TXG).unwrap();
+        assert_eq!(origin.lwbs.len(), 1);
+        assert_eq!(origin.lwbs[0].itxs.len(), 2, "the resume drains both");
+        let off = origin.lwbs[0].blk.blk_dva[0].offset;
+
+        // S02 — the clone claims the origin's un-synced block: the clone owns
+        // its pool space from here on (the itxs are re-applied via the
+        // clone's own replay, not carried over).
+        let mut clone = Zilog::new(OBJSET_ID, BLOCK_SIZE);
+        Zilog::claim(&origin, &mut clone, 7);
+        assert_eq!(clone.lwbs.len(), 1);
+        assert_eq!(clone.lwbs[0].blk.blk_dva[0].offset, off);
+        assert_eq!(clone.header.zh_claim_txg, 7);
+        assert!(clone.lwbs[0].itxs.is_empty());
+
+        // S03 — the origin is torn down with its first block still readable:
+        // the chain terminates in a record-less noop, so a crash between the
+        // destroy and the next open replays nothing.
+        origin.destroy_sync(&mut pool.sb, &pool.dev, TXG).unwrap();
+        assert_eq!(origin.lwbs.len(), 1);
+        assert!(origin.lwbs[0].itxs.is_empty());
+        let header = origin.header;
+        drop(origin);
+        let (_fake, applied) = FakeReplay::new();
+        let mut reopened = Zilog::with_header(OBJSET_ID, BLOCK_SIZE, header);
+        reopened.set_replay(Box::new(_fake));
+        reopened.reset(&mut pool.sb, &pool.dev).unwrap();
+        assert!(applied.lock().unwrap().is_empty());
+        assert!(reopened.header.log().is_hole());
+    }
 }

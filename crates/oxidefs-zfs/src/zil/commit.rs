@@ -287,6 +287,12 @@ impl Zilog {
     /// txgs ≤ `txg` (i.e. the itxs are synced, so a crash can no longer
     /// replay them). A block with an un-synced (un-replay-able) record is
     /// **never** freed.
+    ///
+    /// Note: this does **not** yet consult `zh_claim_txg` — the origin-side
+    /// gate that keeps a block claimed by a clone (see [`Self::claim`]) out
+    /// of the origin's reclaim. That gate lands with the DSL K5 clone path
+    /// (the only producer of claimed blocks); until then the clone is the
+    /// sole freeer of a claimed block, so the invariant holds.
     pub fn clean(&mut self, sb: &mut DmuSuperblock, txg: u64) {
         // Only free blocks whose every record is ≤ `txg` *and* the pool has
         // synced up to `txg` (the caller runs `sync(txg)` first — the C

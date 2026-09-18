@@ -111,6 +111,11 @@ I/O-taking methods rather than owned.
 | `zil_free_log_block` / `free_write` / `free_log_record` | `Zilog::free_log_block` / `free_write` / `free_log_record` | ✓ |
 | `zil_check_log_chain` | `Zilog::check_log_chain` | ✓ |
 
+> The origin-side `zh_claim_txg` gate in `Zilog::clean` (a claimed block's
+> space must survive the origin's reclaim) is pending the (unbuilt) DSL K5
+> clone path — the only producer of claimed blocks; today the clone is the
+> sole freeer of a claimed block, so the invariant holds. See §0.3 item 4.
+
 **Sizing / lifecycle:**
 
 | C symbol | Rust | Status |
@@ -175,11 +180,48 @@ I/O-taking methods rather than owned.
 4. **Snapshot path (K5):** confirm `claim` + `suspend`/`resume` are sufficient
    for S01–S03; add `zil_crash` / `zil_header_in_syncing_context` only if the
    snapshot path needs them, and document the omission otherwise.
+   — **Done (P0.4).** Confirmed the ZIL seams are sufficient for the
+   snapshot/clone path, mapped S01→`suspend`/`resume` (the stable-log window
+   freezes the origin while a snapshot is created), S02→`claim` (the clone
+   takes ownership of the origin's un-synced LWB space), S03→`destroy_sync`
+   + the free engines (the destroy leaves the first block readable as a
+   record-less noop, so a crash replays nothing). The three are composed in
+   a single gate — `zil::claim::tests::snapshot_path_suspend_claim_destroy`
+   (S01→S02→S03 through the real commit/clean engine + a real superblock,
+   not just the isolated unit tests). **Omission documented:**
+   `zil_header_in_syncing_context` is a trivial C syncing-context accessor
+   (`return zlog->zl_header`; the Rust port reads `self.header` directly)
+   and `zil_crash` is the *async commit-failure* recovery path
+   (`zl_restart_txg`, draining in-flight LWBs on a failed ZIO) — both are
+   async-commit concerns (P2), not part of the snapshot path, so neither is
+   added. **Latent finding (tracked, not fixed):** `clean`/`crash_clean`
+   do not yet gate on `zh_claim_txg`, so the origin-side "a claimed block's
+   space survives the origin's clean" invariant (claim.rs's documented intent)
+   is only currently guaranteed by the clone being the sole freeer — the
+   `zh_claim_txg` gate lands with the (unbuilt) DSL K5 clone path, the only
+   producer of claimed blocks; noted on [`Zilog::clean`]. Gate green
+   (628 passed); `no_std` check clean. Note: the full K5 S01/S02 (snapshot
+   create/clone/promote) is a separate DSL piece; P0.4 confirms the ZIL-layer
+   contribution to it.
 
 **P1 — OpenZFS behavioral parity:**
 5. **Replay tolerance:** per-record `EIO` skip-and-continue (matching
    OpenZFS) where C tolerates; currently a bad record aborts the walk. Tune
-   `replay_blocks` to the K8 parity sweep.
+   `replay_blocks` to the K8 parity sweep. — **Done (P1.5).** A record-level
+   failure (a corrupt `lrc_reclen`, a `WR_INDIRECT` data-read error, or a
+   replay-vector error) now records its EIO in `parse_error` and stops the
+   walk (the C `goto done`) **without aborting the open** (the C
+   `(void) zil_parse` in `zil_replay`) — `Zilog::replay`/`reset`/
+   `Zfs::mount` no longer abort on a bad record; only a corrupted/unreadable
+   **chain block** still aborts. This matches C: the §0.3 "skip-and-continue"
+   is read as "the open continues" (C stops the record *walk*, not the open).
+   Tests: `zil::replay::tests::crash_reopen_corrupt_record_is_tolerated`
+   (torn `lrc_reclen`) + `crash_reopen_dispatch_failure_is_tolerated` (a
+   well-formed record whose replay vector fails → EIO recorded, walk stops at
+   the failing record, later records not re-applied, open succeeds). Also fixed
+   a latent bug: the corrupt-record path hardcoded `parse_error = 10` (Linux
+   `ECHILD`) with a `// EIO` comment; it now uses `Error::Io.to_errno()`
+   (Linux `EIO` = 5). Green (629 passed); `no_std` clean.
 6. **Legacy (ZILOG) write path** + `zil_clear_log_block` /
    `zil_init_log_chain` if cross-backend interop requires rewriting legacy
    chains (the read path already handles legacy; the write path is slim-only).
@@ -246,10 +288,22 @@ I/O-taking methods rather than owned.
    read-back, single + mirror topologies, `PoolExecutor` legs); green
    (627 passed), `no_std` clean.
 5. Confirm 0.3 **P0.4** (K5 claim/suspend, S01–S03) with the existing
-   `claim` + `suspend`/`resume` tests; add `zil_crash` only if required. Gate:
-   K5 S01/S02.
-6. Land 0.3 **P1.5** (replay-tolerance parity). Gate: K8 crash-replay parity
-   sweep.
+   `claim` + `suspend`/`resume` tests; add `zil_crash` only if required.
+   **Done** — the K5 S01/S02 gate at the ZIL layer is the composed
+   `zil::claim::tests::snapshot_path_suspend_claim_destroy` (S01 stable-log
+   window → S02 clone claim → S03 destroy/noop) over the real commit/clean
+   engine + a real superblock; `zil_crash` / `zil_header_in_syncing_context`
+   confirmed **not** needed for the snapshot path (async-commit / C-accessor
+   artifacts) and their omission documented. Green (628 passed), `no_std`
+   clean. (The full K5 snapshot/clone/promote is a separate, later DSL piece.)
+6. Land 0.3 **P1.5** (replay-tolerance parity). — **Done** — the K8
+   crash-replay tolerance gate is
+   `zil::replay::tests::crash_reopen_corrupt_record_is_tolerated` (torn
+   `lrc_reclen`) + `crash_reopen_dispatch_failure_is_tolerated` (a failing
+   replay vector): a record-level EIO is now tolerated (recorded in
+   `parse_error`, the walk stops per the C `goto done`, the open succeeds)
+   instead of aborting the mount; a corrupted/unreadable chain block still
+   aborts. Green (629 passed), `no_std` clean.
 7. Only then take on P2 (async commit, SLOG, burst) — each a separate,
    ABI-neutral change.
 
@@ -452,10 +506,14 @@ dataset open (ZPL mount / ZVOL open, after dsl_dataset_hold)
 - **Noop log:** `zil_destroy_sync` + `zil_noop_log_record` keeps the *first*
   block valid so a crash between destroy and the next open doesn't replay
   stale data (D03 destroy + crash window).
-- **Replay error:** `zil_replay_error` (checksum/length mismatch) → the MVP
-  surfaces `EIO` on the affected record and continues (matching OpenZFS's
-  per-record tolerance); a corrupted chain head aborts the mount with the same
-  message family as OpenZFS (K8 parity sweep).
+- **Replay error (P1.5):** `zil_replay_error` (a corrupt `lrc_reclen`, a
+  `WR_INDIRECT` data-read failure, or a replay-vector error) → the MVP records
+  the EIO in `parse_error` and stops the walk (the C `goto done`) **without
+  aborting the open** (the C `(void) zil_parse` in `zil_replay`): the mount
+  proceeds. (The original "surfaces `EIO` … and continues" is read as "the
+  open continues" — C stops the record *walk*, not the open.) A corrupted or
+  unreadable **chain block** (the chain head) still aborts the mount (K8
+  parity sweep).
 
 ### 4.4 Claim (K5 clone — the seam)
 

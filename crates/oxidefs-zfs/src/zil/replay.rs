@@ -13,11 +13,13 @@
 //! Semantics (PLAN §4.3):
 //! - A block is skipped when its `zc_seq` (max record seq) is ≤
 //!   `zh_replay_seq`; a record when its `lrc_seq` is ≤ `zh_replay_seq`.
-//! - A per-record failure surfaces [`Error::Io`] (the C EIO class) and the
-//!   walk stops; the error is returned to the opener (mount abort) — the
-//!   C `zil_replay` behavior, with the `parse_error` recorded.
+//! - A per-record failure (corrupt `lrc_reclen`, a `WR_INDIRECT` data-read
+//!   error, or a replay-vector error) records its EIO in `parse_error` (the
+//!   C `zl_parse_error`) and stops the walk (the C `goto done`), but does
+//!   **not** abort the open (the C `(void) zil_parse`): the mount proceeds.
 //! - A corrupted or unreadable **block** (bad chain magic, out-of-bounds
-//!   `zc_nused`) is a hard error: the chain cannot be walked.
+//!   `zc_nused`) is a hard error: the chain cannot be walked, and the open
+//!   aborts.
 //! - `crash_clean` frees every replayed block and resets the header
 //!   (`zh_replay_seq = 0`, `zh_log` = hole, `ZIL_REPLAY_NEEDED` cleared).
 
@@ -226,17 +228,21 @@ impl Zilog {
     /// zh_replay_seq` in the `zh_log` chain (oldest block first, records in
     /// seq order), advancing `zh_replay_seq` past each applied record.
     ///
-    /// The replayed blocks are tracked for [`Self::crash_clean`]. Per-record
-    /// failures stop the walk and are returned (the opener aborts); a
-    /// corrupted block (chain) is always a hard error.
+    /// The replayed blocks are tracked for [`Self::crash_clean`].
+    ///
+    /// **Tolerance (P1.5 — the C `(void) zil_parse`):** a record-level
+    /// failure (a corrupt `lrc_reclen`, a `WR_INDIRECT` data-read error, or a
+    /// replay-vector error) records its EIO in [`Self::parse_error`] and stops
+    /// the walk (the C `goto done`), but does **not** abort the open: this
+    /// returns `Ok`, [`Self::reset`] still crash-cleans, and the mount
+    /// proceeds. Only a corrupted or unreadable **chain block** (a hard error
+    /// from [`read_log_block`]) aborts the open.
     ///
     /// # Errors
     ///
-    /// - [`Error::Io`] — a record failed to replay (per-record EIO class);
-    /// - [`Error::NotSupported`] — a record needs re-applying but no
-    ///   [`Replay`](super::zlog::Replay) table is registered;
-    /// - [`Error::Corrupt`] — a block's chain is invalid;
-    /// - the mapped ZIO error on a read failure.
+    /// - [`Error::Corrupt`] — a block's chain is invalid (a corrupted chain
+    ///   head aborts the open);
+    /// - the mapped ZIO error on a chain-block read failure.
     pub fn replay(&mut self, executor: &impl ZioExecutor) -> OxideResult<()> {
         if self.replay {
             // Already walking (C: `ASSERT(!zl->zl_replay)`); nothing to do.
@@ -274,18 +280,23 @@ impl Zilog {
         unsafe {
             *guard.flag = true;
         }
-        let result = self.replay_blocks(&blocks, executor);
-        result
+        self.replay_blocks(&blocks, executor);
+        // Any record-level failure was tolerated by `replay_blocks` (recorded
+        // in `parse_error`, walk stopped); the open succeeds.
+        Ok(())
     }
 
     /// The record walk over the (oldest-first) block list — split out of
     /// [`Self::replay`] for the `replay` flag bookkeeping.
-    fn replay_blocks(
-        &mut self,
-        blocks: &[(BlkPtr, LogBlock)],
-        executor: &impl ZioExecutor,
-    ) -> OxideResult<()> {
-        for (bp, lb) in blocks {
+    ///
+    /// A record-level failure (a corrupt `lrc_reclen`, a `WR_INDIRECT`
+    /// data-read error, or a replay-vector error) records its EIO in
+    /// [`Self::parse_error`] (the C `zl_parse_error`) and **stops the walk**
+    /// (the C `zil_parse` `goto done`). It does not return an error: the open
+    /// is tolerated (the C `(void) zil_parse`), so [`Self::replay`] still
+    /// returns `Ok` and [`Self::reset`] still crash-cleans.
+    fn replay_blocks(&mut self, blocks: &[(BlkPtr, LogBlock)], executor: &impl ZioExecutor) {
+        'blocks: for (bp, lb) in blocks {
             self.parse_blk_count += 1;
             self.parse_blk_seq = lb.chain.seq();
 
@@ -310,10 +321,12 @@ impl Zilog {
                 }
                 let reclen = lr.lrc_reclen as usize;
                 if reclen < Lr::SIZE || off + reclen > n {
-                    // `zil_replay_error`: a torn/corrupt record bounds the
-                    // walk (the next record's extent is unknowable).
-                    self.parse_error = 10; // EIO
-                    return Err(Error::Io);
+                    // `zil_replay_error`: a torn record (invalid `lrc_reclen`)
+                    // bounds the walk (the next record's extent is unknowable).
+                    // Tolerated (C `goto done`): record EIO, stop the walk,
+                    // keep the open.
+                    self.replay_error(Error::Io.to_errno());
+                    break 'blocks;
                 }
                 let seq = lr.lrc_seq;
                 let txtype = lr.lrc_txtype;
@@ -328,7 +341,16 @@ impl Zilog {
                 // `zil_replay_log_record` (+ `zil_read_log_data` for the
                 // `WR_INDIRECT` case: a 192-byte record with a data block).
                 let data = if txtype & !TX_CI == TX_WRITE && reclen == LrWrite::SIZE {
-                    self.read_log_data(executor, &records[off..off + reclen], lb.byteswap)?
+                    match self.read_log_data(executor, &records[off..off + reclen], lb.byteswap) {
+                        Ok(d) => d,
+                        // `zil_read_log_data` failed: tolerated (C
+                        // `zil_replay_error`) — record the EIO, stop the walk,
+                        // keep the open.
+                        Err(e) => {
+                            self.replay_error(e.to_errno());
+                            break 'blocks;
+                        }
+                    }
                 } else {
                     None
                 };
@@ -338,14 +360,16 @@ impl Zilog {
                     data.as_deref(),
                     lb.byteswap,
                 ) {
+                    // `zil_replay_error`: the replay vector failed (C retries
+                    // once after a sync, then gives up). Tolerated — record
+                    // the EIO, stop the walk, keep the open.
                     self.replay_error(e.to_errno());
-                    return Err(e);
+                    break 'blocks;
                 }
                 self.header.zh_replay_seq = core::cmp::max(self.header.zh_replay_seq, seq);
                 off += reclen;
             }
         }
-        Ok(())
     }
 
     // -- reset / crash clean (C `zil_reset` / `zil_crash_clean`) -----------
@@ -356,7 +380,10 @@ impl Zilog {
     ///
     /// # Errors
     ///
-    /// Propagates [`Self::replay`]'s errors (a failed replay aborts the open).
+    /// Propagates [`Self::replay`]'s hard errors — a corrupted or unreadable
+    /// chain block aborts the open. A record-level failure is **tolerated**
+    /// (see [`Self::replay`]): the open succeeds and the EIO is recorded in
+    /// [`Self::parse_error`].
     pub fn reset(
         &mut self,
         sb: &mut DmuSuperblock,
@@ -634,10 +661,12 @@ mod tests {
         assert_eq!(zl2.header.log().is_hole(), true);
     }
 
-    /// (c) A torn record (bounds-violating `lrc_reclen`) stops the walk with
-    /// a per-record `Error::Io` and no record applied.
+    /// (c) A torn record (bounds-violating `lrc_reclen`) is **tolerated**
+    /// (P1.5 — the C `(void) zil_parse`): the EIO is recorded in
+    /// `parse_error`, the walk stops (no record applied), but the open
+    /// succeeds — the mount does not abort.
     #[test]
-    fn crash_reopen_corrupt_record_is_io_error() {
+    fn crash_reopen_corrupt_record_is_tolerated() {
         let mut pool = Pool::new();
         let mut zl = Zilog::new(OBJSET_ID, BLOCK_SIZE);
         zl.itx_assign(
@@ -647,6 +676,7 @@ mod tests {
         zl.commit(&mut pool.sb, &pool.dev, TXG, 0, false).unwrap();
         let off = zl.lwbs[0].blk.blk_dva[0].offset;
         let header = zl.header;
+        let free_after_commit = pool.sb.free_space();
 
         // Simulate a torn write: the record's `lrc_reclen` (offset 8 in the
         // `Lr` header) is now below the header size.
@@ -660,13 +690,102 @@ mod tests {
         let (_fake, applied) = FakeReplay::new();
         let mut zl2 = Zilog::with_header(OBJSET_ID, BLOCK_SIZE, header);
         zl2.set_replay(Box::new(_fake));
-        let err = zl2.reset(&mut pool.sb, &pool.dev).unwrap_err();
-        assert!(matches!(err, Error::Io));
-        assert_eq!(zl2.parse_error, 10); // EIO
+        // Tolerated: the open succeeds (not aborted), the EIO is recorded in
+        // `parse_error`, and the corrupt record is not applied.
+        zl2.reset(&mut pool.sb, &pool.dev).unwrap();
+        assert_eq!(zl2.parse_error, Error::Io.to_errno()); // EIO
         assert!(applied.lock().unwrap().is_empty());
+        // Crash-clean still ran: the header is reset, the stale LWB freed.
+        assert!(zl2.header.log().is_hole());
+        assert_eq!(zl2.header.zh_flags & ZIL_REPLAY_NEEDED, 0);
+        assert_eq!(zl2.header.zh_replay_seq, 0);
+        assert_eq!(pool.sb.free_space(), free_after_commit + BLOCK_SIZE);
     }
 
-    /// (c2) A replay callback that **panics** mid-walk must not leave the
+    /// (c2) A well-formed record whose **replay vector fails** is tolerated
+    /// (P1.5 — the C `zil_replay_error` + `(void) zil_parse`): the EIO is
+    /// recorded in `parse_error`, the walk stops (later records are not
+    /// re-applied — the C `goto done`), but the open succeeds.
+    #[test]
+    fn crash_reopen_dispatch_failure_is_tolerated() {
+        use crate::zil::zlog::Replay;
+        use std::sync::{Arc, Mutex};
+
+        /// A replay vector that fails (`Error::Io`) on `TX_SETATTR` and
+        /// records the rest — simulating a replay vector that returns an
+        /// error for one record type.
+        struct FailSetattr {
+            applied: Arc<Mutex<Applied>>,
+        }
+        impl Replay for FailSetattr {
+            fn replay(
+                &self,
+                txtype: u64,
+                lr: &[u8],
+                data: Option<&[u8]>,
+                byteswap: bool,
+            ) -> oxidefs_core::OxideResult<()> {
+                if txtype == TX_SETATTR {
+                    return Err(Error::Io);
+                }
+                let seq = u64::from_le_bytes(lr[24..32].try_into().unwrap());
+                self.applied.lock().unwrap().push((
+                    txtype,
+                    seq,
+                    lr.len(),
+                    data.map(<[u8]>::to_vec),
+                    byteswap,
+                ));
+                Ok(())
+            }
+        }
+
+        let mut pool = Pool::new();
+        let data = vec![0x7Eu8; 32];
+        let mut zl = Zilog::new(OBJSET_ID, BLOCK_SIZE);
+        // Three records; the middle one (TX_SETATTR) will fail on replay.
+        zl.itx_assign(
+            make_itx(truncate_rec(100, 0, 512), WrState::Indirect, None),
+            TXG,
+        );
+        zl.itx_assign(
+            make_itx(setattr_rec(100, 1, 0o644), WrState::Indirect, None),
+            TXG,
+        );
+        zl.itx_assign(
+            make_itx(write_rec_copied(100, 0, &data), WrState::Copied, None),
+            TXG,
+        );
+        zl.commit(&mut pool.sb, &pool.dev, TXG, 0, false).unwrap();
+        let header = zl.header;
+        let free_after_commit = pool.sb.free_space();
+        drop(zl);
+
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let mut zl2 = Zilog::with_header(OBJSET_ID, BLOCK_SIZE, header);
+        zl2.set_replay(Box::new(FailSetattr {
+            applied: applied.clone(),
+        }));
+        // Tolerated: the open succeeds even though a record's replay failed.
+        zl2.reset(&mut pool.sb, &pool.dev).unwrap();
+
+        // EIO recorded; the walk stopped at the failing TX_SETATTR.
+        assert_eq!(zl2.parse_error, Error::Io.to_errno()); // EIO
+                                                           // Only the first record (TX_TRUNCATE) was applied; TX_SETATTR failed
+                                                           // and the later TX_WRITE was not re-applied (the walk stopped — the C
+                                                           // `goto done`).
+        let ap = applied.lock().unwrap().clone();
+        assert_eq!(ap.len(), 1, "the walk must stop at the failing record");
+        assert_eq!((ap[0].0, ap[0].1), (TX_TRUNCATE, 1));
+
+        // Crash-clean still ran: the header is reset, the stale LWB freed.
+        assert!(zl2.header.log().is_hole());
+        assert_eq!(zl2.header.zh_flags & ZIL_REPLAY_NEEDED, 0);
+        assert_eq!(zl2.header.zh_replay_seq, 0);
+        assert_eq!(pool.sb.free_space(), free_after_commit + BLOCK_SIZE);
+    }
+
+    /// (c3) A replay callback that **panics** mid-walk must not leave the
     /// `replay` flag stuck `true` — a stuck flag would make every later
     /// `replay()`/`reset()` call short-circuit the walk. The `ReplayGuard`
     /// clears the flag on the unwind path. (Under `no_std` panics abort, so
