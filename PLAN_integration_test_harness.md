@@ -3,11 +3,15 @@
 > Part 8 of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §8).
 > This is the **shared verification harness** every K-phase gate references.
 > **Status (2026-09-18): D01–D04 implemented and green on both backends**
-> (live OpenZFS + engine, `make parity`), and **K2 gate-2 structural label
-> parity** green on the C-oracle/K2-SPA-engine A/B pair (`make parity-label`,
-> `tests/parity/gate2.sh` → `label_compare.py`). I01/I02 remain K8-blocked
-> (C-ZFS on-disk binary compat + kernel-module swap) and self-skip under
-> `--interop`.
+> (live OpenZFS + engine, `make parity`), **K2 gate-2 structural label parity**
+> green on the C-oracle/K2-SPA-engine A/B pair (`make parity-label`,
+> `tests/parity/gate2.sh` → `label_compare.py`), **K2 pool-lifecycle CLI parity
+> (P01 create / P03 status / P04 destroy)** green on the same A/B pair
+> (`make parity-pool`, `tests/parity/pool_lifecycle.sh`), and **K2 gate-3
+> best-effort interop** (`make parity-interop`, `tests/parity/gate3.sh`) green at
+> the DISCOVERED bar (C reads the Rust pool's name+config; import-to-ONLINE is
+> the open binary-compat gap). I01/I02 remain K8-blocked (C-ZFS on-disk binary
+> compat + kernel-module swap) and self-skip under `--interop`.
 
 ---
 
@@ -74,6 +78,8 @@ the K-file whose green gate requires it.)*
 ```
 make parity [BACKEND=zfs|oxide] [--interop]
 make parity-label [G2SIZE=64M] [G2POOL=g2parity]
+make parity-pool [PLSIZE=64M] [PLPOOL=pooltest]
+make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
 ```
 - Results in `tests/parity/results/`.
 - Exit non-zero on first red.
@@ -87,6 +93,27 @@ make parity-label [G2SIZE=64M] [G2POOL=g2parity]
   / volatile fields (GUIDs, `path`, txg counters, `metaslab_array`, uberblock
   `ub_rootbp`). Root is required for the C backend; both pools + both images are
   torn down on `EXIT`.
+- **`make parity-pool`** (K2 pool-lifecycle, `pool_lifecycle.sh`) is a separate
+  driver over the *same-named* single file-vdev pool on live OpenZFS (C oracle)
+  and the K2 SPA engine: it asserts P01 (create is silent rc=0, `status` shows
+  ONLINE), P03 (`status` / `status -v` / `list` produce identical **normalized**
+  output — the nicenum columns SIZE/ALLOC/FREE plus the FRAG column and the vdev
+  path are masked, because the engine computes ALLOC/FRAG differently from C),
+  and P04 (destroy is silent rc=0, then `status` → "no such pool" rc=1). Root is
+  required for the C backend; both pools + both images are torn down on `EXIT`.
+- **`make parity-interop`** (K2 gate-3 best-effort interop, `gate3.sh`) is a
+  separate driver: the K2 SPA engine creates a pool in a file vdev (absolute
+  path), it is exposed to the kernel via `losetup`, and the C oracle is asked to
+  `zpool import` + `status` it.  The outcome is classified: **IMPORTED** (C
+  brings it ONLINE — full one-directional binary compat, the K2 green-gate
+  target), **DISCOVERED** (C reads the pool by name+config but refuses
+  import-to-ONLINE — structure C-readable; the current best-effort state, e.g.
+  "invalid label" / "insufficient replicas" from a guid/state validation gap),
+  or **NOT_FOUND** (C cannot read the labels — a real regression).  The
+  best-effort bar is DISCOVERED-or-better (PASS); NOT_FOUND FAILS.  Root and a
+  free loop device are required; the C pool (if imported) is exported before the
+  loop device is detached, then the engine registry + image are torn down on
+  `EXIT`.
 
 **Notes**
 - **Implemented (2026-09-17):** D01–D04 — `run.sh` (driver: zfs → live
@@ -101,6 +128,25 @@ make parity-label [G2SIZE=64M] [G2POOL=g2parity]
   own psize, so each file gets its own offset table) and asserts equality
   modulo the mask set. Verified: A/B pair passes (rc=0); a mismatched pair
   (e.g. a 48 M vs a 2 G pool) fails with the real field diffs (rc=1).
+- **Implemented (2026-09-18):** K2 pool-lifecycle (P01/P03/P04) —
+  `pool_lifecycle.sh`, a self-contained A/B driver (gate2.sh pattern) that
+  creates the same-named pool on the C oracle and the K2 SPA engine over
+  identical file vdevs and asserts the three pool operations. P03 normalization
+  masks the nicenum columns (SIZE/ALLOC/FREE), the FRAG column (the engine
+  reports `-`, C reports a percentage), and the vdev path; every other column
+  (NAME/CKPOINT/EXPANDSZ/CAP/DEDUP/HEALTH/ALTROOT) must still match. Verified
+  green: P01 create, P03 status/status -v/list, P04 destroy all pass, with clean
+  teardown and no effect on the live reference pools.
+- **Implemented (2026-09-18):** K2 gate-3 best-effort interop — `gate3.sh`, a
+  self-contained driver (gate2.sh pattern) proving the engine's on-disk format
+  is C-readable: it creates a Rust pool in a file vdev, exposes it via a loop
+  device, and asks the C oracle to import+status it.  Verified: C **discovers**
+  the pool by name+config (structure parity holds) but **refuses import-to-ONLINE**
+  ("invalid label" / "insufficient replicas" — a guid/state validation gap in
+  `vdev_validate`, `module/zfs/vdev.c`), so it passes at the DISCOVERED
+  best-effort bar. The full ONLINE-import path is the open binary-compat gap
+  (K8 scope). The gate reports the exact C status so the gap is a tracked
+  invariant.
 - Normalization for output diffs: mask `uuid`, `path`, `serial` (and any
   txg-dependent counters) before comparing, so the same logical pool matches across
   backends.

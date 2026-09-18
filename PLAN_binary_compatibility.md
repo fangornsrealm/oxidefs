@@ -25,6 +25,15 @@
    script parses both label sets (v2, 4 labels × 1 MiB) and asserts field-for-field
    equality after masking `spa_guid`, `vdev_guid`, paths, and txg-dependent
    counters. **Run as part of the K2 gate.**
+   **Functional interop (runtime complement)** — `tests/parity/gate3.sh`
+   (`make parity-interop`) proves the format is not just structurally equal but
+   actually C-*readable*: the K2 SPA engine creates a pool, it is exposed via a
+   loop device, and the C oracle is asked to `import` + `status` it.  As of
+   2026-09-18 this passes at the **DISCOVERED** best-effort bar (C reads the pool
+   by name+config) but not yet **IMPORTED**-ONLINE (C refuses import with
+   "invalid label" / "insufficient replicas" — a guid/state validation gap in
+   `vdev_validate`, `module/zfs/vdev.c`).  Closing that gap to IMPORTED is the
+   open K8-scope binary-compat work.
 
 4. **Stream equivalence** — for the same snapshot set, `zfs send | zfs recv` and
    cross-backend recv must converge to identical `zfs get -o value` property sets
@@ -53,6 +62,7 @@
 
 - `PLAN_K0.md` — checks 1 & 2 (golden probe, nvlist cross-encode).
 - `PLAN_K1.md` — check 5 (ioctl code table test).
-- `PLAN_K2.md` — check 3 (label structural compare).
+- `PLAN_K2.md` — check 3 (label structural compare) + the gate-3 functional
+  interop driver (`gate3.sh`, best-effort DISCOVERED bar as of 2026-09-18).
 - `PLAN_K6.md` — check 4 (stream equivalence).
 - `PLAN_K8.md` — CI wiring + fuzzing of the nvlist codec and `zfs_cmd_t` size invariance.

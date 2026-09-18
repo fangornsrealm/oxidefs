@@ -1,5 +1,6 @@
 .oracle/*
 target/*
+tests/parity/__pycache__
 *~
 tests/parity/results/
 

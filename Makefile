@@ -53,6 +53,26 @@ parity:
 parity-label:
 	bash tests/parity/gate2.sh
 
+# K2 pool-lifecycle CLI parity (PLAN_integration_test_harness.md §2; K2 green
+# gate P01/P03/P04): same-named pool on live OpenZFS (C oracle) + K2 SPA
+# engine; assert create/status/status -v/list/destroy parity.  Root required
+# for the C backend.
+#   make parity-pool            64M vdev, pool name `pooltest`
+#   make parity-pool PLSIZE=128M PLPOOL=myname
+parity-pool:
+	bash tests/parity/pool_lifecycle.sh
+
+# K2 gate-3 best-effort interop (PLAN_K2.md §2 item 3): the K2 SPA engine
+# creates a pool in a file vdev, exposed to the kernel via a loop device; the
+# C oracle is asked to import+status it.  Best-effort bar: C *discovers* the
+# pool by name+config passes; C *importing it to ONLINE* is the full-parity
+# target (currently open — a guid/state validation gap).  Root required for
+# the C backend + a free loop device.
+#   make parity-interop         64M vdev, pool name `g3interop`
+#   make parity-interop G3SIZE=128M G3POOL=myname
+parity-interop:
+	bash tests/parity/gate3.sh
+
 # Clean build artifacts
 clean:
 	cargo clean
