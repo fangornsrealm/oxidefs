@@ -58,8 +58,11 @@ pub fn file_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
     vdev.set_ashift(FILE_ASHIFT);
 
     // The file leaf has the identical 4-label layout to a disk: the
-    // allocatable space is everything after the label region.
+    // allocatable base is everything after the start label region, and the
+    // true allocatable size (`vdev_asize`, oracle: `psize − 4.5 MiB`) also
+    // excludes the end label region.
     vdev.set_meta_size(psize - VDEV_LABEL_START_SIZE);
+    vdev.set_asize(psize - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE);
     vdev.set_min_asize(1u64 << vdev.ashift()); // Minimum allocation = 512B
 
     super::vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);

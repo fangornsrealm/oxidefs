@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 oxidefs-core = { workspace = true }
 oxidefs-ioctl = { workspace = true }
 oxidefs-kernel = { workspace = true }
+oxidefs-nvpair = { workspace = true }
 oxidefs-safe = { workspace = true }
 
 # The ZFS engine (Layer 8/9: ZPL + ZVOL) that the file-backed `engine` module

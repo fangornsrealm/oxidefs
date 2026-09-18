@@ -275,6 +275,7 @@ impl Spa {
             vdev_open(&vdevs[i], psizes[i])?;
         }
         propagate_ashift(&vdevs);
+        propagate_asize(&vdevs);
 
         // ── txg 1 ────────────────────────────────
         let txg = Arc::new(Mutex::new(TxgManager::new(name)));
@@ -397,8 +398,13 @@ impl Spa {
         let name = config.get_string("name").ok_or(Error::Corrupt)?.to_string();
         let pool_guid = config.get_u64("pool_guid").ok_or(Error::Corrupt)?;
         let cfg_txg = config.get_u64("txg").ok_or(Error::Corrupt)?;
-        let create_txg = config.get_u64("create_txg").unwrap_or(cfg_txg);
         let tree = config.get_nvlist("vdev_tree").ok_or(Error::Corrupt)?;
+        // `create_txg` is stamped on the top vdev node (oracle label); older
+        // labels carry it at the top level — prefer the node's copy.
+        let create_txg = tree
+            .get_u64("create_txg")
+            .or_else(|| config.get_u64("create_txg"))
+            .unwrap_or(cfg_txg);
 
         // ── Rebuild the flat pre-order table ──────────────────────────
         let mut vdevs: Vec<Vdev> = Vec::new();
@@ -441,6 +447,7 @@ impl Spa {
             vdev_open(&vdevs[i], psizes[i])?;
         }
         propagate_ashift(&vdevs);
+        propagate_asize(&vdevs);
 
         // ── Best uberblock across all leaves (`vdev_uberblock_load`) ─
         let mut ub = None;
@@ -769,6 +776,23 @@ fn propagate_ashift(vdevs: &[Vdev]) {
     }
 }
 
+/// Set each non-leaf vdev's `asize` from its children (C `vdev_mirror_open`:
+/// the mirror's allocatable space is bounded by its smallest leg).
+fn propagate_asize(vdevs: &[Vdev]) {
+    for i in (0..vdevs.len()).rev() {
+        if vdevs[i].children.is_empty() {
+            continue;
+        }
+        let min_child = vdevs[i]
+            .children
+            .iter()
+            .map(|c| vdevs[c.get() as usize - 1].asize())
+            .min()
+            .unwrap_or(0);
+        vdevs[i].set_asize(min_child);
+    }
+}
+
 fn build_node(
     node: &Nvlist,
     parent_id: Option<NonZeroU64>,
@@ -801,13 +825,15 @@ fn build_node(
     vd.parent = parent_id;
 
     let own_id = NonZeroU64::try_from(vdevs.len() as u64 + 1).map_err(|_| Error::Internal)?;
+    // A node without `top_guid` is its own top (C `vd->vdev_top == vd`):
+    // the fork's oracle label carries no `top_guid` on the top node.
     vd.top = match top_guid {
         Some(tg) if tg == guid => Some(own_id),
         Some(tg) => vdevs
             .iter()
             .position(|v| v.guid == tg)
             .map(|i| NonZeroU64::try_from(i as u64 + 1).expect("vdev id fits")),
-        None => None,
+        None => Some(own_id),
     };
 
     vdevs.push(vd);
@@ -950,19 +976,23 @@ mod tests {
         assert_eq!(spa.guid, spa.vdevs[0].guid);
 
         // On-disk uberblock: txg 1, matching guid sum.
-        let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 12)
+        let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
             .unwrap()
             .unwrap();
         assert_eq!(ub.ub_txg, 1);
         assert_eq!(ub.ub_guid_sum, spa.vdevs[0].guid_sum);
         assert_eq!(ub.ub_software_version, crate::vdev::label::SPA_VERSION);
 
-        // Config label: txg 1, root-shaped tree.
+        // Config label: txg 1, top-leaf-shaped tree (the fork's oracle form);
+        // `create_txg` is stamped on the top vdev, not the top level.
         let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
             .unwrap()
             .unwrap();
         assert_eq!(cfg.get_u64("txg").unwrap(), 1);
-        assert_eq!(cfg.get_u64("create_txg").unwrap(), 1);
+        assert!(cfg.get_u64("create_txg").is_none());
+        let tree = cfg.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(tree.get_string("type").unwrap(), "disk");
+        assert_eq!(tree.get_u64("create_txg").unwrap(), 1);
         assert_eq!(
             cfg.get_u64("version").unwrap(),
             crate::vdev::label::SPA_VERSION
@@ -1058,7 +1088,7 @@ mod tests {
         spa.txg.lock().open();
         spa.sync(&FixedTime(T1)).unwrap();
 
-        let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 12)
+        let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
             .unwrap()
             .unwrap();
         assert_eq!(ub.ub_txg, 2);
@@ -1142,27 +1172,32 @@ mod tests {
         assert_eq!(st.get_u64("state").unwrap(), POOL_STATE_ACTIVE);
         assert_eq!(st.get_u64("pool_guid").unwrap(), spa.guid);
         assert_eq!(st.get_u64("vdev_children").unwrap(), 1);
+        // guid / top_guid are the top vdev's guid (oracle: == leaf guid).
+        assert_eq!(st.get_u64("top_guid").unwrap(), spa.vdevs[1].guid);
+        assert_eq!(st.get_u64("guid").unwrap(), spa.vdevs[1].guid);
 
+        // Single top vdev: `vdev_tree` is the mirror itself (no root node).
         let tree = st.get_nvlist("vdev_tree").unwrap();
-        assert_eq!(tree.get_string("type").unwrap(), "root");
+        assert_eq!(tree.get_string("type").unwrap(), "mirror");
         assert_eq!(tree.get_u64("id").unwrap(), 0);
-        assert_eq!(tree.get_u64("guid").unwrap(), spa.guid);
-        let kids = tree.get_nvlist_array("children").unwrap();
-        assert_eq!(kids.len(), 1);
-
-        let mirror = &kids[0];
-        assert_eq!(mirror.get_string("type").unwrap(), "mirror");
-        assert_eq!(mirror.get_u64("id").unwrap(), 1);
-        assert_eq!(mirror.get_u64("guid").unwrap(), spa.vdevs[1].guid);
+        assert_eq!(tree.get_u64("guid").unwrap(), spa.vdevs[1].guid);
         // Top-level vdev: metaslab surface present.
-        assert!(mirror.get_u64("metaslab_shift").is_some());
-        assert_eq!(mirror.get_u64("ashift").unwrap(), 12);
+        assert!(tree.get_u64("metaslab_shift").is_some());
+        assert_eq!(tree.get_u64("ashift").unwrap(), 9);
+        // The mirror's asize is its smallest leg's (psize − both label regions).
+        assert_eq!(
+            tree.get_u64("asize").unwrap(),
+            PSIZE - crate::vdev::VDEV_LABEL_START_SIZE - crate::vdev::VDEV_LABEL_END_SIZE
+        );
 
-        let disks = mirror.get_nvlist_array("children").unwrap();
+        let disks = tree.get_nvlist_array("children").unwrap();
         assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].get_string("path").unwrap(), "diskA");
-        assert_eq!(disks[0].get_u64("rotational").unwrap(), 1);
+        assert_eq!(disks[0].get_u64("whole_disk").unwrap(), 0);
         assert_eq!(disks[0].get_u64("top_guid").unwrap(), spa.vdevs[1].guid);
+        // Non-top vdevs carry no metaslab surface (top vdev only).
+        assert!(disks[0].get_u64("metaslab_shift").is_none());
+        assert!(disks[0].get_u64("rotational").is_none());
     }
 
     #[test]
@@ -1175,11 +1210,12 @@ mod tests {
         )
         .unwrap();
 
-        // Tamper with the on-disk uberblock's guid sum.
+        // Tamper with the on-disk uberblock's guid sum (the leaf's ashift
+        // drives the uberblock ring slot size: 9 → shift 10 → 1 KiB slots).
         let mut ub = spa.uberblock.take().unwrap();
         ub.ub_guid_sum = 0xDEAD_BEEF;
         for _ in 0..4 {
-            crate::vdev::label::vdev_uberblock_sync(dev.as_ref(), PSIZE, 12, &ub).unwrap();
+            crate::vdev::label::vdev_uberblock_sync(dev.as_ref(), PSIZE, 9, &ub).unwrap();
         }
         drop(spa);
 
@@ -1252,16 +1288,22 @@ mod tests {
         assert_eq!(ub.ub_txg, 1);
         assert_eq!(ub.ub_guid_sum, imported.vdevs[0].guid_sum);
 
-        // The config re-emits type "file" (byte-compat surface).
+        // The config re-emits the top leaf directly (no root wrapper):
+        // type "file", real `asize`, no `rotational` (byte-compat surface).
         let st = imported.status();
         let tree = st.get_nvlist("vdev_tree").unwrap();
-        assert_eq!(tree.get_string("type").unwrap(), "root");
-        let leaf = &tree.get_nvlist_array("children").unwrap()[0];
-        assert_eq!(leaf.get_string("type").unwrap(), "file");
-        assert_eq!(leaf.get_string("path").unwrap(), &path_str);
-        assert_eq!(leaf.get_u64("rotational").unwrap(), 0); // file vdevs are non-rotational
-        assert_eq!(leaf.get_u64("ashift").unwrap(), 9); // SPA_MINBLOCKSHIFT
-        assert_eq!(leaf.get_u64("min_alloc").unwrap(), 512); // 1 << 9
+        assert_eq!(tree.get_string("type").unwrap(), "file");
+        assert_eq!(tree.get_string("path").unwrap(), &path_str);
+        assert_eq!(tree.get_u64("ashift").unwrap(), 9); // SPA_MINBLOCKSHIFT
+        assert_eq!(tree.get_u64("min_alloc").unwrap(), 512); // 1 << 9
+        assert_eq!(
+            tree.get_u64("asize").unwrap(),
+            PSIZE - crate::vdev::VDEV_LABEL_START_SIZE - crate::vdev::VDEV_LABEL_END_SIZE
+        );
+        assert!(tree.get_u64("rotational").is_none());
+        // Top-level min_alloc/max_alloc == the leaf min_asize (fork oracle).
+        assert_eq!(st.get_u64("min_alloc").unwrap(), 512);
+        assert_eq!(st.get_u64("max_alloc").unwrap(), 512);
 
         let _ = std::fs::remove_file(&path);
     }

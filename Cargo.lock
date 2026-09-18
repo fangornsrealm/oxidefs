@@ -632,6 +632,7 @@ dependencies = [
  "oxidefs-core",
  "oxidefs-ioctl",
  "oxidefs-kernel",
+ "oxidefs-nvpair",
  "oxidefs-safe",
  "oxidefs-zfs",
  "serde",

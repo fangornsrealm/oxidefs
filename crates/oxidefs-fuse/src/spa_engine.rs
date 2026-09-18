@@ -1,0 +1,492 @@
+//! The SPA engine bridge (K2) — real-device pool lifecycle over
+//! [`oxidefs_zfs::Spa`].
+//!
+//! Modeled on the file-backed [`crate::engine`] bridge (same `$OFS_ROOT`
+//! registry discipline), but the vdevs are **real devices** (block devices
+//! or file images) and the pool's on-disk identity is the OpenZFS-compatible
+//! label set — the K2 parity target against live OpenZFS (the Klaras fork
+//! label shape, `PLAN_K2`).
+//!
+//! ## Storage model
+//!
+//! One pool is a set of leaf devices (the paths the user gave `zpool
+//! create`), recorded in the `spa_pools.json` registry under the engine
+//! root (`$OFS_ROOT`, default `./.oxidefs`): pool name → leaf paths.
+//! The pool's identity lives **on the devices** (the vdev labels), not in
+//! the registry — `open` is a re-import (`Spa::import`), exactly like
+//! `zpool import`.
+//!
+//! ## Status
+//!
+//! [`Spa::status`] emits the *label* config (what goes into the vdev
+//! labels). The `zpool status` renderer additionally expects the runtime
+//! surface — a root vdev node, `vdev_stats` on every node, `error_count` —
+//! so [`SpaPool::status`] layers that on: the pool's `vdev_tree` (the top
+//! vdev for a single-leaf pool, per the oracle) is wrapped in a `root`
+//! node, and every node gets `vdev_stats` with `vs_state =
+//! VDEV_STATE_HEALTHY` (the pool is open and healthy here — the MVP has no
+//! degraded path).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use oxidefs_core::{Error, OxideResult};
+use oxidefs_kernel::sync::Arc;
+use oxidefs_kernel::time::TimeSource;
+use oxidefs_kernel::FileBlockIo;
+use oxidefs_nvpair::Nvlist;
+use oxidefs_zfs::spa::Spa;
+use oxidefs_zfs::vdev::VdevKind;
+
+use serde::{Deserialize, Serialize};
+
+/// The block size the engine I/Os with for real devices (the sector size of
+/// ashift-9 loop devices and file images — the K2 parity baseline; larger
+/// sector devices stay 512-aligned for the label region).
+pub const BLOCK_SIZE: usize = 512;
+
+// ─────────────────────────────────────────────────────────────────────
+// Time
+// ─────────────────────────────────────────────────────────────────────
+
+/// The real time source (monotonic + wall-clock, for the SPA's on-disk
+/// metadata and TXG bookkeeping).
+#[derive(Debug, Default)]
+pub struct RealTime;
+
+impl RealTime {
+    /// Monotonic nanoseconds since first use.
+    fn monotonic() -> u64 {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = START.get_or_init(Instant::now);
+        start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    /// Wall-clock nanoseconds since the Unix epoch.
+    fn wallclock() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    }
+}
+
+impl TimeSource for RealTime {
+    fn monotonic_ns(&self) -> u64 {
+        Self::monotonic()
+    }
+
+    fn wallclock_ns(&self) -> u64 {
+        Self::wallclock()
+    }
+
+    fn name(&self) -> &'static str {
+        "real"
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Engine root + pool registry
+// ─────────────────────────────────────────────────────────────────────
+
+fn registry_path(root: &Path) -> PathBuf {
+    root.join("spa_pools.json")
+}
+
+/// One pool in the registry: its leaf devices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SpaPoolEntry {
+    /// The leaf device paths (absolute, as given at create time).
+    vdevs: Vec<PathBuf>,
+}
+
+/// The SPA pool registry (pool name → leaf devices).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SpaRegistry {
+    pools: BTreeMap<String, SpaPoolEntry>,
+}
+
+fn map_io(_: std::io::Error) -> Error {
+    Error::Io
+}
+
+/// Load the SPA pool registry (an empty one if it does not exist yet).
+fn load_registry(root: &Path) -> SpaRegistry {
+    match fs::read_to_string(registry_path(root)) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => SpaRegistry::default(),
+    }
+}
+
+/// Persist the SPA pool registry (creating the root directory if needed).
+fn save_registry(root: &Path, reg: &SpaRegistry) -> OxideResult<()> {
+    fs::create_dir_all(root).map_err(map_io)?;
+    let text = serde_json::to_string_pretty(reg).map_err(|_| Error::Io)?;
+    fs::write(registry_path(root), text).map_err(map_io)?;
+    Ok(())
+}
+
+/// Is an SPA pool registered under `name` (in `root`)?
+#[must_use]
+pub fn spa_pool_registered(root: &Path, name: &str) -> bool {
+    load_registry(root).pools.contains_key(name)
+}
+
+/// The names of all SPA pools registered in `root` (sorted).
+#[must_use]
+pub fn spa_registered_pools(root: &Path) -> Vec<String> {
+    load_registry(root).pools.keys().cloned().collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Pools
+// ─────────────────────────────────────────────────────────────────────
+
+/// A pool opened over its leaf devices, with its registry identity.
+pub struct SpaPool {
+    /// The pool name.
+    pub name: String,
+    /// The leaf device paths backing this pool.
+    pub leaves: Vec<String>,
+    /// The SPA layer (vdev table, labels, data layers).
+    pub spa: Spa,
+}
+
+/// Classify a vdev device path (C `zpool create`'s `S_ISBLK` / `S_ISREG`):
+/// block devices are `disk` vdevs, regular files are `file` vdevs.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for paths that exist but are neither
+/// (FIFOs, sockets, directories — C "not a valid vdev").
+fn vdev_kind_of(path: &Path) -> OxideResult<VdevKind> {
+    let ft = fs::metadata(path)
+        .map_err(|_| Error::InvalidArgument)?
+        .file_type();
+    if ft.is_block_device() {
+        Ok(VdevKind::Disk)
+    } else if ft.is_file() {
+        Ok(VdevKind::File)
+    } else {
+        Err(Error::InvalidArgument)
+    }
+}
+
+impl SpaPool {
+    /// Create a new pool over `devices` (C `zpool create <name> <vdev>…`)
+    /// and register it in `root`.
+    ///
+    /// Each device must be a block device or a regular file; one device
+    /// produces a single-leaf pool, more than one a mirror.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a bad pool name or an unusable device
+    ///   path (C "not a valid vdev" / "not a valid pool name");
+    /// - [`Error::AlreadyExists`] — the name is registered or a device is
+    ///   already part of a pool (C "pool name already exists" / EBUSY);
+    /// - [`Error::NoSpaceLeft`] — a device is too small for the pool
+    ///   (C "pool or one of the devices is too small");
+    /// - [`Error::Io`] — a device I/O failure.
+    pub fn create(root: &Path, name: &str, devices: &[PathBuf]) -> OxideResult<Self> {
+        if devices.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        if load_registry(root).pools.contains_key(name) {
+            return Err(Error::AlreadyExists);
+        }
+
+        let mut leaves = Vec::with_capacity(devices.len());
+        for path in devices {
+            let kind = vdev_kind_of(path)?;
+            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+            let psize = io.size().map_err(map_io)?;
+            let dev = Arc::from_concrete(Arc::new(io));
+            leaves.push((path.display().to_string(), kind, dev, psize));
+        }
+
+        let spa = Spa::create(name, leaves, &RealTime)?;
+        let name = spa.name.clone();
+
+        fs::create_dir_all(root).map_err(map_io)?;
+        let mut reg = load_registry(root);
+        reg.pools.insert(
+            name.clone(),
+            SpaPoolEntry {
+                vdevs: devices.to_vec(),
+            },
+        );
+        save_registry(root, &reg)?;
+
+        Ok(Self {
+            name,
+            leaves: devices.iter().map(|p| p.display().to_string()).collect(),
+            spa,
+        })
+    }
+
+    /// Open a registered pool: locate the leaf devices in the registry and
+    /// re-import the pool from the labels (C `zpool import`'s fast path).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — no such registered pool (C "cannot open
+    ///   '{name}': no such pool");
+    /// - [`Error::Corrupt`] — a bad label / guid sum;
+    /// - [`Error::Io`] — a read failure on a device.
+    pub fn open(root: &Path, name: &str) -> OxideResult<Self> {
+        let entry = load_registry(root)
+            .pools
+            .get(name)
+            .cloned()
+            .ok_or(Error::PoolNotFound)?;
+        if entry.vdevs.is_empty() {
+            return Err(Error::PoolNotFound);
+        }
+
+        let mut leaves = Vec::with_capacity(entry.vdevs.len());
+        for path in &entry.vdevs {
+            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+            let psize = io.size().map_err(map_io)?;
+            let dev = Arc::from_concrete(Arc::new(io));
+            leaves.push((path.display().to_string(), dev, psize));
+        }
+
+        let spa = Spa::import(leaves)?;
+        Ok(Self {
+            name: spa.name.clone(),
+            leaves: entry
+                .vdevs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            spa,
+        })
+    }
+
+    /// Pool status for `zpool status` rendering: the label config with the
+    /// runtime surface layered on (see the module docs).
+    #[must_use]
+    pub fn status(&self) -> Nvlist {
+        let mut config = self.spa.status();
+
+        let tree = {
+            let top = config
+                .get_nvlist("vdev_tree")
+                .expect("vdev_config_generate always emits a vdev_tree")
+                .clone();
+            let top = inject_vdev_stats(top);
+            if top.get_string("type") == Some("root") {
+                // Multi-top pools already carry the root wrapper.
+                top
+            } else {
+                // Single-top pools (the oracle shape): synthesize the root
+                // node the `zpool status` renderer expects.
+                let mut root = Nvlist::new();
+                root.set_string("type", "root");
+                root = inject_vdev_stats(root);
+                root.set_nvlist_array("children", vec![top]);
+                root
+            }
+        };
+        config.set_nvlist("vdev_tree", tree);
+        config.set_u64("error_count", 0);
+        config
+    }
+
+    /// Sync the pool (commit the data layers, then the labels).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - the mapped ZIO error on a label write.
+    pub fn sync(&mut self) -> OxideResult<()> {
+        self.spa.sync(&RealTime)
+    }
+
+    /// Destroy the pool (C `zpool destroy`, `-f` when `force`): refuse
+    /// with EBUSY while non-root datasets remain, then clear the labels
+    /// and export.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::TemporarilyUnavailable`] — non-root datasets remain and
+    ///   `force` is false (C "use -f");
+    /// - the mapped ZIO error on a label clear.
+    pub fn destroy(&mut self, force: bool) -> OxideResult<()> {
+        self.spa.destroy(force)
+    }
+}
+
+/// Open a registered pool, destroy it, and unregister it (C
+/// `zpool destroy` end-to-end).
+///
+/// # Errors
+///
+/// As in [`SpaPool::open`] / [`SpaPool::destroy`], plus [`Error::Io`] on
+/// the registry write.
+pub fn spa_destroy_pool(root: &Path, name: &str, force: bool) -> OxideResult<()> {
+    let mut pool = SpaPool::open(root, name)?;
+    pool.destroy(force)?;
+    let mut reg = load_registry(root);
+    reg.pools.remove(name);
+    save_registry(root, &reg)?;
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// vdev_stats injection (the `zpool status` runtime surface)
+// ─────────────────────────────────────────────────────────────────────
+
+/// `vs_state` (index 1 of the `vdev_stats` array).
+const VS_STATE: usize = 1;
+/// `VDEV_STATE_HEALTHY` (alias `VDEV_STATE_ONLINE`).
+const VDEV_STATE_HEALTHY: u64 = 7;
+/// The `vdev_stats` array length (up to `vs_slow_ios`, index 34).
+const VDEV_STATS_LEN: usize = 35;
+
+/// A fresh `vdev_stats` array: healthy, zero error counters.
+fn healthy_stats() -> [u64; VDEV_STATS_LEN] {
+    let mut stats = [0u64; VDEV_STATS_LEN];
+    stats[VS_STATE] = VDEV_STATE_HEALTHY;
+    stats
+}
+
+/// Stamps `vdev_stats` on `nv` and every `children` node (the pool is open
+/// and healthy — the MVP surface, matching the engine's status synthesis).
+fn inject_vdev_stats(mut nv: Nvlist) -> Nvlist {
+    nv.set_u64_array("vdev_stats", &healthy_stats());
+    if let Some(children) = nv.get_nvlist_array("children") {
+        let mut cloned: Vec<Nvlist> = children.to_vec();
+        for child in &mut cloned {
+            *child = inject_vdev_stats(std::mem::take(child));
+        }
+        nv.set_nvlist_array("children", cloned);
+    }
+    nv
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 64 MiB device file (the parity baseline pool size).
+    const DEV_SIZE: u64 = 64 << 20;
+
+    fn temp_root() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidefs-spa-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dev_file(dir: &Path, tag: &str) -> PathBuf {
+        let p = dir.join(format!("{tag}.vdev"));
+        fs::File::create(&p).unwrap().set_len(DEV_SIZE).unwrap();
+        p
+    }
+
+    #[test]
+    fn create_registers_and_status_renders() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        let pool = SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+        assert_eq!(pool.name, "spapool");
+        assert!(spa_pool_registered(&root, "spapool"));
+        drop(pool);
+
+        let re = SpaPool::open(&root, "spapool").unwrap();
+        let status = re.status();
+        assert_eq!(status.get_string("name"), Some("spapool"));
+        assert_eq!(status.get_u64("state"), Some(0)); // POOL_STATE_ACTIVE
+        assert_eq!(status.get_u64("error_count"), Some(0));
+
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(tree.get_string("type"), Some("root"));
+        assert_eq!(
+            tree.get_u64_array("vdev_stats").unwrap()[VS_STATE],
+            VDEV_STATE_HEALTHY
+        );
+        let leaf = &tree.get_nvlist_array("children").unwrap()[0];
+        assert_eq!(leaf.get_string("type"), Some("file"));
+        assert_eq!(
+            leaf.get_u64_array("vdev_stats").unwrap()[VS_STATE],
+            VDEV_STATE_HEALTHY
+        );
+        assert_eq!(
+            leaf.get_string("path"),
+            Some(dev.display().to_string().as_str())
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn duplicate_name_and_foreign_device_are_refused() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+        let other = dev_file(&root, "b");
+        // Same name twice — C "pool name already exists".
+        assert!(matches!(
+            SpaPool::create(&root, "spapool", &[other.clone()]),
+            Err(Error::AlreadyExists)
+        ));
+        // The same device in a second pool — C EBUSY.
+        assert!(matches!(
+            SpaPool::create(&root, "spapool2", &[dev.clone()]),
+            Err(Error::AlreadyExists)
+        ));
+        // A directory is not a vdev — C "not a valid vdev".
+        assert!(matches!(
+            SpaPool::create(&root, "spapool3", &[root.clone()]),
+            Err(Error::InvalidArgument)
+        ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn destroy_clears_labels_and_registry() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+        spa_destroy_pool(&root, "spapool", true).unwrap();
+        assert!(!spa_pool_registered(&root, "spapool"));
+        // The labels are cleared: the device can host a fresh pool.
+        SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+        // And the old name is gone.
+        assert!(matches!(
+            spa_destroy_pool(&root, "nope", true),
+            Err(Error::PoolNotFound)
+        ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn real_time_is_sane() {
+        let t = RealTime;
+        assert!(t.wallclock_ns() > 1_600_000_000_000_000_000); // after 2020
+        let m1 = t.monotonic_ns();
+        std::thread::sleep(Duration::from_micros(20));
+        assert!(t.monotonic_ns() >= m1);
+    }
+}

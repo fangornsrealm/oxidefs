@@ -7,13 +7,14 @@
 //! - I/O dispatch through the ZIO engine
 //! - Error tracking and stats
 
-use super::{vdev_set_state, Vdev, VdevAux, VdevState};
+use super::{vdev_set_state, Vdev, VdevAux, VdevState, VDEV_LABEL_END_SIZE};
 use crate::io::error::ZioError;
 use crate::io::types::ZioType;
 use crate::io::Zio;
 use oxidefs_core::{Error, OxideResult};
 
-/// The allocation offset into the device: skip the first 4MiB where the 4 labels live.
+/// The allocation offset into the device: skip the first 4MiB where the
+/// start labels live.
 /// (OpenZFS: VDEV_LABEL_START_SIZE in module/zfs/vdev_disk.c)
 pub const VDEV_LABEL_START_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB
 
@@ -27,16 +28,22 @@ pub const VDEV_LABEL_OFFSET: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const VDEV_LABELS: usize = 4;
 
 /// Default ashift (log2 of physical block size) for new disks.
-/// Modern disks are 4096-byte sectors → ashift=12.
-const DEFAULT_ASHIFT: u32 = 12;
+///
+/// Loop devices (and the 512-byte-sector class of devices) report a 512-byte
+/// logical sector, so `ashift = 9` — matching the fork's oracle labels for
+/// `/dev/loop*` and file pools (`SPA_MINBLOCKSHIFT`). The device's true
+/// sector shift is not yet discoverable through `BlockIo`.
+const DEFAULT_ASHIFT: u32 = 9; // SPA_MINBLOCKSHIFT
 
 // -- disk_open / disk_close --
 
 /// Open the disk device, discover geometry, and map to BlockIo.
 ///
-/// `psize` is carried by the caller (the `Spa` layer); the MVP disk stub
-/// ignores it and reports a fixed allocatable size.
-pub fn disk_open(vdev: &Vdev, _psize: u64) -> OxideResult<()> {
+/// `psize` is the device size carried by the caller (the `Spa` layer). The
+/// label regions are fixed and the ashift defaults to `SPA_MINBLOCKSHIFT`,
+/// so the geometry is derived from `psize` (mirrors `vdev/file.rs`):
+/// `asize = meta_size base = psize − label regions`, `min_asize = 1 << ashift`.
+pub fn disk_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
     // Validate the path is set
     let path = match &vdev.path {
         Some(p) => p,
@@ -46,19 +53,23 @@ pub fn disk_open(vdev: &Vdev, _psize: u64) -> OxideResult<()> {
         }
     };
 
-    // In MVP with in-memory BlockIo (MockExecutor), geometry discovery is simulated.
-    // ashift defaults to 12 (4096-byte sectors), which is standard for modern disks.
-    vdev.set_ashift(DEFAULT_ASHIFT);
-
-    // Validate minimum size (simulated: check that the path is non-empty)
-    if path.is_empty() {
+    // Validate minimum size: both label regions must fit.
+    let min_size = VDEV_LABEL_START_SIZE + VDEV_LABEL_END_SIZE;
+    if path.is_empty() || psize < min_size {
         vdev_set_state(vdev, VdevState::CantOpen, VdevAux::TooSmall, 0);
         return OxideResult::Err(Error::Io);
     }
 
-    // Set the allocatable size to the device size minus label regions.
-    vdev.set_meta_size(10 * 1024 * 1024 * 1024); // 10 GiB default
-    vdev.set_min_asize(1u64 << vdev.ashift()); // Minimum allocation = one physical sector
+    // Default ashift (512-byte sectors: loop devices, `SPA_MINBLOCKSHIFT`).
+    vdev.set_ashift(DEFAULT_ASHIFT);
+
+    // Geometry from the real device size (mirrors `vdev/file.rs`): the
+    // allocatable base is the device minus the start label region, the
+    // true allocatable size (`vdev_asize`) also minus the end label region,
+    // and the minimum allocation one logical sector.
+    vdev.set_meta_size(psize - VDEV_LABEL_START_SIZE);
+    vdev.set_asize(psize - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE);
+    vdev.set_min_asize(1u64 << vdev.ashift()); // Minimum allocation = 512B
 
     vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);
     Ok(())

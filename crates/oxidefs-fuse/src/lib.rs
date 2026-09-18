@@ -77,6 +77,7 @@ pub mod control;
 pub mod data;
 pub mod engine;
 pub mod protocol;
+pub mod spa_engine;
 
 // Re-export the core types that FUSE callbacks return / consume, so
 // downstream callers can `use oxidefs_fuse::{Error, OxideResult, …}`

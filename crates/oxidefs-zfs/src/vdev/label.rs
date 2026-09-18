@@ -72,8 +72,8 @@ pub const VDEV_PHYS_OFFSET: u64 = 2 * VDEV_PAD_SIZE;
 /// Offset of `vl_uberblock` within a label.
 pub const VDEV_UBERBLOCK_OFFSET: u64 = 2 * VDEV_PAD_SIZE + VDEV_PHYS_SIZE;
 
-/// Embedded boot loader size (`VDEV_BOOT_SIZE`).
-pub const VDEV_BOOT_SIZE: u64 = 7 * 1024 * 1024; // 3.5 MiB
+/// Embedded boot loader size (`VDEV_BOOT_SIZE` = 7 × 512 KiB = 3.5 MiB).
+pub const VDEV_BOOT_SIZE: u64 = 7u64 << 19; // 3.5 MiB
 
 /// Label region at the start of each leaf (`VDEV_LABEL_START_SIZE`).
 pub const VDEV_LABEL_START_SIZE: u64 = 2 * VDEV_LABEL_SIZE + VDEV_BOOT_SIZE; // 4 MiB
@@ -629,9 +629,6 @@ pub fn vdev_config_sync(
 /// Default metaslab shift (OpenZFS `metaslab` default granularity = 20).
 const DEFAULT_METASLAB_SHIFT: u64 = 20;
 
-/// Default max allocation (OpenZFS `SPA_MAXBLOCKSIZE` = 1 MiB).
-const DEFAULT_MAX_ALLOC: u64 = 1 * 1024 * 1024;
-
 /// A vdev is a leaf (has a path / device) for config-generation purposes.
 fn is_leaf(vd: &Vdev) -> bool {
     matches!(vd.kind, super::VdevKind::Disk | super::VdevKind::File)
@@ -644,48 +641,54 @@ fn is_top(vdevs: &[Vdev], idx: usize) -> bool {
 }
 
 /// Recursively build the per-vdev config nvlist (OpenZFS
-/// `vdev_config_generate`), using the flat pre-order vdev table where
-/// config `id` == flat index (== the C `vdev_id`).
+/// `vdev_config_generate`), over the flat pre-order vdev table.
+///
+/// The emitted `id` is the C `vdev_id` in the *pool's* table, which for the
+/// shapes we create excludes the implicit root: the top vdev is `id 0`, its
+/// descendants follow in pre-order (the Rust table carries the root at index
+/// 0, so emitted id = index − 1).
 fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
     let vd = &vdevs[idx];
     let mut nv = Nvlist::new();
     nv.set_string("type", vd.kind.name());
-    nv.set_u64("id", idx as u64);
+    nv.set_u64("id", idx.saturating_sub(1) as u64);
     nv.set_u64("guid", vd.guid);
-
-    if let Some(top_id) = vd.top {
-        let top_idx = top_id.get() as usize - 1;
-        if top_idx < vdevs.len() {
-            nv.set_u64("top_guid", vdevs[top_idx].guid);
-        }
-    }
 
     if let Some(path) = &vd.path {
         nv.set_string("path", path);
     }
 
-    if is_leaf(vd) {
-        // OpenZFS vdev_file.c: file vdevs are non-rotational
-        // (`vdev_nonrot = B_TRUE`), so the leaf config reports `rotational: 0`;
-        // disk leaves report `rotational: 1`.
-        let rotational = match vd.kind {
-            super::VdevKind::File => 0,
-            _ => 1, // Disk (the only other leaf kind)
-        };
-        nv.set_u64("rotational", rotational);
+    if is_leaf(vd) && matches!(vd.kind, super::VdevKind::Disk) {
+        // The fork's disk leaf reports `whole_disk: 0` (oracle label: the
+        // `/dev/loop2` disk node); file leaves omit the key entirely.
+        nv.set_u64("whole_disk", 0);
+    }
+
+    if let Some(top_id) = vd.top {
+        // `top_guid` appears only on non-top vdevs (C: `vd->vdev_top != vd`),
+        // pointing at the top vdev's guid.
+        let own_id = idx as u64 + 1;
+        if top_id.get() != own_id {
+            let top_idx = top_id.get() as usize - 1;
+            if top_idx < vdevs.len() {
+                nv.set_u64("top_guid", vdevs[top_idx].guid);
+            }
+        }
     }
 
     if is_top(vdevs, idx) {
+        // The top vdev carries the metaslab / allocatable-space surface.
         nv.set_u64("metaslab_array", 0);
         nv.set_u64("metaslab_shift", DEFAULT_METASLAB_SHIFT);
         nv.set_u64("ashift", vd.ashift() as u64);
-        nv.set_u64("asize", 0); // no data allocated yet
+        nv.set_u64("asize", vd.asize());
         nv.set_u64("min_alloc", min_alloc(vd));
         nv.set_u64("is_log", 0);
-    }
-
-    if create_txg != 0 {
-        nv.set_u64("create_txg", create_txg);
+        // `create_txg` is stamped on the top vdev only (C
+        // `vd->vdev_top == vd && vd->vdev_create_txg != 0`).
+        if create_txg != 0 {
+            nv.set_u64("create_txg", create_txg);
+        }
     }
 
     if !is_leaf(vd) {
@@ -705,11 +708,33 @@ fn min_alloc(vd: &Vdev) -> u64 {
     1u64 << ashift.min(16)
 }
 
+/// The pool's top-level `min_alloc`/`max_alloc` (bytes): the Klaras fork
+/// stamps **both** with the leaf `min_asize` (oracle label: 512/512 for an
+/// ashift-9 leaf), so both derive from the leaves' minimum allocation.
+fn pool_alloc(vdevs: &[Vdev]) -> u64 {
+    let mut min = u64::MAX;
+    for vd in vdevs.iter().filter(|v| is_leaf(v)) {
+        let a = min_alloc(vd);
+        if a < min {
+            min = a;
+        }
+    }
+    if min == u64::MAX {
+        1 << 12 // no leaf: the 4 KiB default
+    } else {
+        min
+    }
+}
+
 /// Generate the top-level pool config nvlist (OpenZFS
 /// `spa_config_generate`) from the flat pre-order vdev table.
 ///
-/// The table must be pre-order with the root at index 0 so that config `id`
-/// equals the flat index (the C `vdev_id`).
+/// The table must be pre-order with the root at index 0. The label's
+/// `vdev_tree` starts at the pool's *top* vdev — a single top vdev is
+/// emitted directly (C `vdev_tree_config` drops the root wrapper for a
+/// single-disk pool), multiple tops are emitted under a `root` node.
+/// `guid`/`top_guid` are the top vdev's guid (oracle: equal to the leaf
+/// guid and distinct from `pool_guid`).
 pub fn vdev_config_generate(
     vdevs: &[Vdev],
     name: &str,
@@ -719,6 +744,15 @@ pub fn vdev_config_generate(
     create_txg: u64,
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
+    let root = &vdevs[0];
+    let (top_idx, tree) = if root.children.len() == 1 {
+        let top = root.children[0].get() as usize - 1;
+        (top, node_config(vdevs, top, create_txg))
+    } else {
+        (0, node_config(vdevs, 0, create_txg))
+    };
+
+    let alloc = pool_alloc(vdevs);
     let mut config = Nvlist::new();
     config.set_u64("version", SPA_VERSION);
     config.set_string("name", name);
@@ -726,19 +760,14 @@ pub fn vdev_config_generate(
     config.set_u64("txg", txg);
     config.set_u64("pool_guid", pool_guid);
     config.set_u64("errata", 0);
-    config.set_u64("min_alloc", 8);
-    config.set_u64("max_alloc", DEFAULT_MAX_ALLOC);
+    config.set_u64("min_alloc", alloc);
+    config.set_u64("max_alloc", alloc);
     config.set_string("hostname", "oxidefs");
-    if create_txg != 0 {
-        config.set_u64("create_txg", create_txg);
-    }
-    config.set_u64("vdev_children", vdevs[0].children.len() as u64);
-
-    let tree = node_config(vdevs, 0, create_txg);
+    config.set_u64("top_guid", vdevs[top_idx].guid);
+    config.set_u64("guid", vdevs[top_idx].guid);
+    config.set_u64("vdev_children", root.children.len() as u64);
     config.set_nvlist("vdev_tree", tree);
-
-    let features = Nvlist::new();
-    config.set_nvlist("features_for_read", features);
+    config.set_nvlist("features_for_read", Nvlist::new());
 
     config
 }
@@ -995,21 +1024,32 @@ mod tests {
         assert_eq!(config.get_u64("version"), Some(SPA_VERSION));
         assert_eq!(config.get_string("name"), Some("mp"));
         assert_eq!(config.get_u64("pool_guid"), Some(1000));
+        assert_eq!(config.get_u64("min_alloc"), Some(1 << 12)); // leaf min_asize (ashift 12)
+        assert_eq!(config.get_u64("max_alloc"), Some(1 << 12)); // == min_alloc (fork oracle)
         assert_eq!(config.get_u64("vdev_children"), Some(1));
+        // guid / top_guid are the top vdev's guid (oracle: == leaf guid).
+        assert_eq!(config.get_u64("top_guid"), Some(2000));
+        assert_eq!(config.get_u64("guid"), Some(2000));
 
+        // Single top vdev: `vdev_tree` is the mirror itself (no root node).
         let tree = config.get_nvlist("vdev_tree").unwrap();
-        assert_eq!(tree.get_string("type"), Some("root"));
-        assert_eq!(tree.get_u64("id"), Some(0));
-        let children = tree.get_nvlist_array("children").unwrap();
-        assert_eq!(children.len(), 1);
-        let mirror_nv = &children[0];
-        assert_eq!(mirror_nv.get_string("type"), Some("mirror"));
-        assert_eq!(mirror_nv.get_u64("id"), Some(1));
-        assert_eq!(mirror_nv.get_u64("asize"), Some(0));
-        let disks = mirror_nv.get_nvlist_array("children").unwrap();
+        assert_eq!(tree.get_string("type"), Some("mirror"));
+        assert_eq!(tree.get_u64("id"), Some(0)); // the pool's vdev 0
+        assert_eq!(tree.get_u64("asize"), Some(0));
+        assert_eq!(tree.get_u64("create_txg"), Some(1)); // stamped on the top only
+        assert!(tree.get_u64("top_guid").is_none()); // a top vdev has no top_guid
+        let disks = tree.get_nvlist_array("children").unwrap();
         assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].get_string("path"), Some("/dev/d0"));
+        assert_eq!(disks[0].get_u64("id"), Some(1));
+        assert_eq!(disks[0].get_u64("top_guid"), Some(2000)); // the mirror's guid
         assert_eq!(disks[1].get_string("path"), Some("/dev/d1"));
-        assert_eq!(disks[0].get_u64("rotational"), Some(1));
+        assert_eq!(disks[1].get_u64("id"), Some(2));
+        // Disk leaves: `whole_disk: 0`, no metaslab surface, no rotational
+        // (the fork's oracle label carries none of the three).
+        assert_eq!(disks[0].get_u64("whole_disk"), Some(0));
+        assert!(disks[0].get_u64("metaslab_shift").is_none());
+        assert!(disks[0].get_u64("rotational").is_none());
+        assert!(disks[0].get_u64("create_txg").is_none()); // top vdev only
     }
 }

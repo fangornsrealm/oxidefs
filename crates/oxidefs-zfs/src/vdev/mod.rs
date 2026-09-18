@@ -262,6 +262,10 @@ pub struct VdevDyn {
     // Geometry
     /// Logical ashift (C `vdev_ashift`).
     pub ashift: u32,
+    /// Allocatable size in bytes (C `vdev_asize`): the device `psize` minus
+    /// both label regions (`VDEV_LABEL_START_SIZE` + `VDEV_LABEL_END_SIZE`);
+    /// a mirror's is its smallest leg's.
+    pub asize: u64,
 
     // Allocation
     /// Allocatable space in bytes (C `vdev_meta->va_space` sum).
@@ -306,6 +310,11 @@ impl Vdev {
     }
 
     #[must_use]
+    pub fn asize(&self) -> u64 {
+        self.r#dyn.lock().asize
+    }
+
+    #[must_use]
     pub fn meta_size(&self) -> u64 {
         self.r#dyn.lock().meta_size
     }
@@ -340,6 +349,11 @@ impl Vdev {
 
     pub fn set_ashift(&self, ashift: u32) {
         self.r#dyn.lock().ashift = ashift;
+    }
+
+    /// Set the allocatable size (C `vdev_asize` bookkeeping).
+    pub fn set_asize(&self, asize: u64) {
+        self.r#dyn.lock().asize = asize;
     }
 
     /// Set the allocatable space (C `vdev_set_min_asize`-adjacent
