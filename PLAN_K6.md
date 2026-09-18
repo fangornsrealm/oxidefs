@@ -2,6 +2,9 @@
 
 > One part of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §5/§6/§7-K6).
 > **Prerequisite: K5 green** (snapshots/clones — send streams are anchored on snapshots).
+> **Interop caveat:** the cross-backend half where **OpenZFS imports/reads an
+> OxideFS-created pool** (e.g. receiving a stream onto an OxideFS pool) is gated
+> on **K8a** (MOS persistence, `PLAN_K8.md` §2).
 
 **Phase goal / scope**
 - Stream a dataset between pools/hosts and reconstruct it: `send`
@@ -69,7 +72,9 @@ from `dmu_recv.h`, `zcp_get.h` → `oxidefs-core::cabi`.
 
 **Gate — K6 is done when ALL of the following hold:**
 1. **X01–X04** (test IDs in `PLAN_integration_test_harness.md`) green, **including
-   full cross-backend send→recv in both directions**, incremental chain, raw + replicate:
+   full cross-backend send→recv in both directions**, incremental chain, raw +
+   replicate — *the direction that imports/reads an OxideFS-created pool in OpenZFS
+   is **gated on K8a** (`PLAN_K8.md` §2):*
    - **X01** send full → receive: send; recv; `list`+md5 identical; cross-backend both directions.
    - **X02** send incremental → receive: s1→s2 chain on target; cross-backend both directions.
    - **X03** send raw / replicate → receive: flags `--raw`, `--replicate`; cross-backend both directions.
@@ -95,4 +100,5 @@ from `dmu_recv.h`, `zcp_get.h` → `oxidefs-core::cabi`.
 property sets, **not** byte equality (see `PLAN_binary_compatibility.md` item 4).
 
 **See also:** `PLAN_integration_test_harness.md` (X01–X04),
-`PLAN_K5.md` (snapshots it anchors on), `PLAN_K7.md` (scrub/vdev next).
+`PLAN_K5.md` (snapshots it anchors on), `PLAN_K8.md` §2 (K8a — gates the
+OpenZFS-reads-OxideFS interop half), `PLAN_K7.md` (scrub/vdev next).

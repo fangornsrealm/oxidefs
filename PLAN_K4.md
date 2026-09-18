@@ -2,6 +2,10 @@
 
 > One part of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §4/§5/§7-K4).
 > **Prerequisite: K3 green** (pool core + import/export working on both backends).
+> **Interop caveat:** the interop direction where **OpenZFS reads an
+> OxideFS-created pool** (e.g. `zfs mount` on an OxideFS pool) is gated on
+> **K8a** (MOS persistence, `PLAN_K8.md` §2) — K8a must be green for that half of
+> the interop tests to pass.
 
 **Phase goal / scope**
 - Dataset (ZPL) lifecycle on top of an existing pool: create, list, destroy
@@ -99,9 +103,11 @@ Rust targets:
    - **D02** dataset list: `list -o name,type,used,available,mountpoint,origin` normalized diff.
    - **D03** dataset destroy: destroy; recursive `-R`; EBUSY on hold; space reclaimed.
    - **D04** mount/unmount + I/O: `mount`; write 4 KiB + sparse + rename + rm + mkdir; `umount`; md5 match.
-2. **Interop (cross-backend mount):**
-   - `zfs mount` + file I/O on an **OxideFS** pool works.
-   - `ofs mount` + file I/O on an **OpenZFS** pool works.
+2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
+   OpenZFS-reads-OxideFS half):*
+   - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).
+   - `zfs mount` + file I/O on an **OxideFS** pool works (OpenZFS reads it —
+     **gated on K8a**, `PLAN_K8.md` §2; `gate3.sh G3_IMPORT=1` must be green).
 3. **Acceptance detail (from the operation plans):**
    - create: `ofs create tank/data` works on a pool created by the other backend;
      `zfs list` shows identical row.
@@ -121,4 +127,5 @@ port `zil.c` minimally in K4 (it is small); otherwise document that crash
 semantics differ.
 
 **See also:** `PLAN_integration_test_harness.md` (D01–D04),
-`PLAN_K3.md` (pools it builds on), `PLAN_K5.md` (snapshots/clones next).
+`PLAN_K3.md` (pools it builds on), `PLAN_K8.md` §2 (K8a — gates the
+OpenZFS-reads-OxideFS interop half), `PLAN_K5.md` (snapshots/clones next).

@@ -2,6 +2,9 @@
 
 > One part of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §5/§7-K7).
 > **Prerequisite: K6 green** (full dataset lifecycle + send/recv).
+> **Interop caveat:** the interop half where **OpenZFS reads an OxideFS-created
+> pool** (scrub/add/attach on a pool OxideFS created) is gated on **K8a**
+> (MOS persistence, `PLAN_K8.md` §2).
 
 **Phase goal / scope**
 - Pool maintenance and growth: `scrub` (start/status/wait) with mirror repair,
@@ -89,4 +92,5 @@ Rust targets:
 - **On-disk parity** — vdev topology and scrub state interchangeable across backends.
 
 **See also:** `PLAN_integration_test_harness.md` (P07–P09),
-`PLAN_K6.md` (builds on dataset/send-recv), `PLAN_K8.md` (hardening next).
+`PLAN_K6.md` (builds on dataset/send-recv), `PLAN_K8.md` §2 (K8a — gates the
+OpenZFS-reads-OxideFS interop half; §3 hardening is the final polish).

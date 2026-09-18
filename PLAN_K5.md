@@ -2,6 +2,9 @@
 
 > One part of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §5/§7-K5).
 > **Prerequisite: K4 green** (dataset lifecycle working, including mount/I/O).
+> **Interop caveat:** the cross-backend tests where **OpenZFS reads an
+> OxideFS-created pool** (e.g. cloning a snapshot taken by OxideFS) are gated on
+> **K8a** (MOS persistence, `PLAN_K8.md` §2).
 
 **Phase goal / scope**
 - Immutable point-in-time state and copy-on-write clones on top of a dataset:
@@ -55,7 +58,9 @@ Rust targets:
    - **S01** snapshot: create; appears in list; hold blocks destroy; same error text.
    - **S02** clone: clone; modify clone; origin unchanged; `promote`; **interop X (snap cross)**.
    - **S03** snapshot destroy: destroy by name, wildcard; order independence.
-2. **Cross-backend requirement:** clone a snapshot **taken by the other backend**.
+2. **Cross-backend requirement:** clone a snapshot **taken by the other backend**
+   — the **OpenZFS-reads-OxideFS** half is **gated on K8a** (`PLAN_K8.md` §2;
+   `gate3.sh G3_IMPORT=1` must be green).
 3. **Acceptance detail (from the operation plans):**
    - snapshot appears in `list -t snapshot`; hold blocks destroy with identical
      errno/message; destroy by name + wildcard identical.
@@ -67,4 +72,5 @@ Rust targets:
 - **On-disk parity** — snapshot/clone state is interchangeable across backends.
 
 **See also:** `PLAN_integration_test_harness.md` (S01–S03),
-`PLAN_K4.md` (datasets it builds on), `PLAN_K6.md` (send/recv next).
+`PLAN_K4.md` (datasets it builds on), `PLAN_K8.md` §2 (K8a — gates the
+OpenZFS-reads-OxideFS interop half), `PLAN_K6.md` (send/recv next).
