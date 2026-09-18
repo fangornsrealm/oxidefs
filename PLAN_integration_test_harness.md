@@ -2,8 +2,10 @@
 
 > Part 8 of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §8).
 > This is the **shared verification harness** every K-phase gate references.
-> **Status (2026-09-17): D01–D04 implemented and green on both backends**
-> (live OpenZFS + engine, `make parity`). I01/I02 remain K8-blocked
+> **Status (2026-09-18): D01–D04 implemented and green on both backends**
+> (live OpenZFS + engine, `make parity`), and **K2 gate-2 structural label
+> parity** green on the C-oracle/K2-SPA-engine A/B pair (`make parity-label`,
+> `tests/parity/gate2.sh` → `label_compare.py`). I01/I02 remain K8-blocked
 > (C-ZFS on-disk binary compat + kernel-module swap) and self-skip under
 > `--interop`.
 
@@ -71,12 +73,20 @@ the K-file whose green gate requires it.)*
 
 ```
 make parity [BACKEND=zfs|oxide] [--interop]
+make parity-label [G2SIZE=64M] [G2POOL=g2parity]
 ```
 - Results in `tests/parity/results/`.
 - Exit non-zero on first red.
 - **`--interop`** (the `X` tests and I01/I02) is **root-only** and runs **last**;
   `swap_backend()` is serialized with a pool-ownership check before each swap, and
   loop devices are wiped on cleanup.
+- **`make parity-label`** (K2 gate-2, `gate2.sh`) is a separate driver: it creates
+  the *same-named* single-vdev pool on live OpenZFS (C oracle) and on the K2 SPA
+  engine over two identically-sized file vdevs, then runs `label_compare.py` to
+  assert the four label sets are field-for-field equal after masking the per-pool
+  / volatile fields (GUIDs, `path`, txg counters, `metaslab_array`, uberblock
+  `ub_rootbp`). Root is required for the C backend; both pools + both images are
+  torn down on `EXIT`.
 
 **Notes**
 - **Implemented (2026-09-17):** D01–D04 — `run.sh` (driver: zfs → live
@@ -84,6 +94,13 @@ make parity [BACKEND=zfs|oxide] [--interop]
   `OFS_ROOT`), `d01_create.sh`, `d02_list.sh`, `d03_destroy.sh`,
   `d04_mount_io.sh`, `lib.sh` (shared helpers + assertions). Both backends
   PASS; I01/I02 self-skip under `--interop` (K8 prerequisites).
+- **Implemented (2026-09-18):** K2 gate-2 — `gate2.sh` + `label_compare.py`
+  (+ `nvlist_xdr.py`, the XDR nvlist decoder). `label_compare.py` reads the
+  four 256 KiB label sets of each vdev (config nvlist at `+16K`, the
+  128 KiB uberblock ring at `+128K`; back-label offsets depend on the vdev's
+  own psize, so each file gets its own offset table) and asserts equality
+  modulo the mask set. Verified: A/B pair passes (rc=0); a mismatched pair
+  (e.g. a 48 M vs a 2 G pool) fails with the real field diffs (rc=1).
 - Normalization for output diffs: mask `uuid`, `path`, `serial` (and any
   txg-dependent counters) before comparing, so the same logical pool matches across
   backends.

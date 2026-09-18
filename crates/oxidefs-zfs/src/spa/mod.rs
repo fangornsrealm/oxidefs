@@ -292,6 +292,10 @@ impl Spa {
         );
 
         let mut ub = Uberblock::new();
+        // C `spa_create` seeds the template with `spa_uberblock.ub_version =
+        // version` (SPA_VERSION); `uberblock_update` deliberately leaves
+        // `ub_version` alone, so the stamped value survives into every sync.
+        ub.ub_version = crate::vdev::label::SPA_VERSION;
         ub.update(
             txg_number,
             vdevs[0].guid_sum,

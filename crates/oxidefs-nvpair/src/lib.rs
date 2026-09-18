@@ -63,6 +63,13 @@ pub const NV_ENCODE_NATIVE: u8 = 0;
 pub const NV_ENCODE_XDR: u8 = 1;
 /// `NV_VERSION` – the nvlist version (0).
 pub const NV_VERSION: i32 = 0;
+/// `NV_UNIQUE_NAME` (nvpair.h) – nvlist holds unique names.
+///
+/// The ZFS kernel allocates every nvlist it persists to a vdev label via
+/// `fnvlist_alloc()`, which passes `NV_UNIQUE_NAME`; the flag is then
+/// serialized into the label (XDR `nvl_nvflag`, native `nvl_nvflag`), so
+/// on-disk label nvlists carry `nvl_nvflag = 1`. We mirror that on encode.
+pub const NV_UNIQUE_NAME: u32 = 1;
 
 // ─────────────────────────────────────────────────────────────────────
 // data_type_t values (from include/sys/nvpair.h)
@@ -624,8 +631,9 @@ impl Nvlist {
         buf.push(0);
         // nvl_version
         buf.extend_from_slice(&NV_VERSION.to_le_bytes());
-        // nvl_nvflag
-        buf.extend_from_slice(&0u32.to_le_bytes());
+        // nvl_nvflag (C fnvlist_alloc ⇒ NV_UNIQUE_NAME)
+        buf.extend_from_slice(&NV_UNIQUE_NAME.to_le_bytes());
+        // nvl_priv
         // pairs
         for pair in &self.pairs {
             pack_pair(pair, &mut buf);
@@ -838,7 +846,7 @@ fn pack_pair(pair: &Nvpair, buf: &mut Vec<u8>) {
 /// (version, nvflag, priv[zeroed], flag, pad).
 fn push_nvlist_header(buf: &mut Vec<u8>) {
     buf.extend_from_slice(&NV_VERSION.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&NV_UNIQUE_NAME.to_le_bytes()); // nvl_nvflag
     buf.extend_from_slice(&[0u8; 8]);
     buf.extend_from_slice(&0i32.to_le_bytes());
     buf.extend_from_slice(&0i32.to_le_bytes());
@@ -1328,7 +1336,7 @@ fn native_pair_size(pair: &Nvpair) -> usize {
 
 fn xdr_encode_nvlist_body(buf: &mut Vec<u8>, nvl: &Nvlist) {
     xdr_push_u32(buf, NV_VERSION as u32);
-    xdr_push_u32(buf, 0); // nvflag
+    xdr_push_u32(buf, NV_UNIQUE_NAME); // nvl_nvflag (C fnvlist_alloc ⇒ NV_UNIQUE_NAME)
     for pair in &nvl.pairs {
         xdr_encode_pair(buf, pair);
     }
@@ -1734,8 +1742,10 @@ mod tests {
 
         // header: encoding=XDR(1), endian=1, 0, 0
         assert_eq!(&packed[0..4], &[1, 1, 0, 0]);
-        // version (4) + nvflag (4) = 8 zero bytes
-        assert_eq!(&packed[4..12], &[0; 8]);
+        // version (4) = 0 ; nvflag (4) = NV_UNIQUE_NAME (1) — the ZFS kernel
+        // persists label nvlists with nvl_nvflag = 1
+        assert_eq!(&packed[4..8], &[0; 4]);
+        assert_eq!(&packed[8..12], [0, 0, 0, 1]);
 
         // pair at offset 12:
         // encode_len = 8+4+4+4+4+8 = 32 ; decode_len = native = 24+8 = 32

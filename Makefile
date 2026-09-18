@@ -44,6 +44,15 @@ gate-k1:
 parity:
 	bash tests/parity/run.sh $(if $(BACKEND),--backend=$(BACKEND),) $(if $(interop),--interop,)
 
+# K2 gate-2 structural label parity (PLAN_integration_test_harness.md §3):
+# create the same-named pool on live OpenZFS (C oracle) + the K2 SPA engine,
+# then byte-compare the four label sets (label_compare.py).  Root required
+# for the C backend.
+#   make parity-label            both backends, 64M vdev
+#   make parity-label G2SIZE=128M G2POOL=myname
+parity-label:
+	bash tests/parity/gate2.sh
+
 # Clean build artifacts
 clean:
 	cargo clean

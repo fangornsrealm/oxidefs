@@ -675,8 +675,10 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
 
     if is_top(vdevs, idx) {
         // The top vdev carries the metaslab / allocatable-space surface.
-        // `metaslab_array` is the MOS metaslab-array object number (arbitrary
-        // per pool; the oracle's happens to be 256) — masked in the label
+        // `metaslab_array` is the MOS metaslab-array **object number**
+        // (C `vd->vdev_ms_array`, a `dmu_object_alloc` result) — it varies
+        // per pool (observed 128/132/256 on oracle pools of the same size),
+        // so it is masked in the label comparison and we write 0 here.
         // compare. `metaslab_shift` is the Klaras geometry derived from
         // `asize` (C `vd->vdev_ms_shift`).
         nv.set_u64("metaslab_array", 0);
@@ -763,14 +765,44 @@ pub fn vdev_config_generate(
     config.set_u64("errata", 0);
     config.set_u64("min_alloc", alloc);
     config.set_u64("max_alloc", alloc);
-    config.set_string("hostname", "oxidefs");
+    config.set_string("hostname", &system_hostname());
     config.set_u64("top_guid", vdevs[top_idx].guid);
     config.set_u64("guid", vdevs[top_idx].guid);
     config.set_u64("vdev_children", root.children.len() as u64);
     config.set_nvlist("vdev_tree", tree);
-    config.set_nvlist("features_for_read", Nvlist::new());
+    config.set_nvlist("features_for_read", label_features());
 
     config
+}
+
+/// The pool config's `hostname` (OpenZFS `spa_config_generate`:
+/// `fnvlist_add_string(config, ZPOOL_CONFIG_HOSTNAME, utsname()->nodename)`).
+///
+/// In the std build we read the kernel's nodename
+/// (`/proc/sys/kernel/hostname`, identical to `uname -n`); the `no_std`
+/// build has no utsname access from this crate and keeps a fixed
+/// placeholder.
+fn system_hostname() -> alloc::string::String {
+    #[cfg(not(feature = "no_std"))]
+    if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let t = alloc::string::String::from(s.trim());
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    alloc::string::String::from("oxidefs")
+}
+
+/// The label's `features_for_read` — the MOS features a fresh pool enables
+/// (OpenZFS `spa_label_features`, activated on enable at create time):
+/// the same three booleans the oracle kernel stamps, in the same order
+/// (verified byte-for-byte on `tank`, `freshpool`, and a fresh 64 MiB pool).
+fn label_features() -> Nvlist {
+    let mut feats = Nvlist::new();
+    feats.set_bool("com.delphix:hole_birth", true);
+    feats.set_bool("com.delphix:embedded_data", true);
+    feats.set_bool("com.klarasystems:vdev_zaps_v2", true);
+    feats
 }
 
 // ─────────────────────────────────────────────────────────────────────
