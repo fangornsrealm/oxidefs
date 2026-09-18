@@ -461,6 +461,38 @@ impl ObjsetPhys {
         self.os_groupused_dnode.byteswap();
         self.os_projectused_dnode.byteswap();
     }
+
+    // -- on-disk serialization (POD copy) --------------------------------
+
+    /// Serialize the objset header to its on-disk [`OBJSET_PHYS_SIZE_V3`]
+    /// (4096-byte) record.
+    ///
+    /// `ObjsetPhys` is `#[repr(C)]` and plain-old-data (integer fields, raw
+    /// `BlkPtrRaw`s, and byte arrays), so a raw byte copy is well-defined (the
+    /// same pattern as [`DnodePhys::to_bytes`]).
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; OBJSET_PHYS_SIZE_V3] {
+        let mut out = [0u8; OBJSET_PHYS_SIZE_V3];
+        // SAFETY: `self` is a valid, live `ObjsetPhys`; `out` is a fresh,
+        // correctly sized array; the copy is within both objects' bounds.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const ObjsetPhys as *const u8,
+                out.as_mut_ptr(),
+                OBJSET_PHYS_SIZE_V3,
+            );
+        }
+        out
+    }
+
+    /// Reconstruct an objset header from its on-disk 4096-byte record (the
+    /// inverse of [`Self::to_bytes`]).
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        assert!(bytes.len() == OBJSET_PHYS_SIZE_V3);
+        // SAFETY: `bytes` holds a valid `ObjsetPhys` byte representation; it is
+        // `Copy` + POD, so the unaligned read is well-defined.
+        unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ObjsetPhys) }
+    }
 }
 
 impl Default for ObjsetPhys {

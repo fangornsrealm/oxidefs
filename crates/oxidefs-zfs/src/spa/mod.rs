@@ -72,6 +72,7 @@ use oxidefs_kernel::time::TimeSource;
 use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;
+use crate::dmu::phys::blkptr_raw_to_bytes;
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
 use crate::dsl::{DslDataset, DslPool};
@@ -343,13 +344,25 @@ impl Spa {
         }
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
-        let dsl = DslPool::create(
+        let mut dsl = DslPool::create(
             name,
             data_region_size,
             ArcCache::new(arc_target),
             DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
             Txg::from_u64(txg_number),
         )?;
+
+        // ── The C-compatible MOS root (K8a, PLAN_K8 §2 Step 1) ───────
+        // Assemble + write the `objset_phys_t` (the MOS meta-dnode + the
+        // dnode-array block(s) holding the MOS object dnodes) to the data
+        // region, then point the uberblock's `ub_rootbp` at it. This keeps
+        // the crash-consistent order: the data first, then the identity that
+        // references it (PLAN §7.4 — the labels are written after, below).
+        // Without this, `ub_rootbp` is a HOLE and a C `zpool import` panics
+        // in `zio_buf_alloc(0)` (the K8a first-hop wedge).
+        let mos_root = dsl.assemble_mos_root(Txg::from_u64(txg_number))?;
+        ub.ub_rootbp
+            .copy_from_slice(&blkptr_raw_to_bytes(&mos_root.to_raw()));
 
         // ── Per leaf: label init, then the config sync protocol ────────
         // `vdev_label_init` writes the spa uberblock template with its
@@ -1004,6 +1017,70 @@ mod tests {
         assert_eq!(cfg.get_string("name").unwrap(), "tank");
     }
 
+    // -- K8a: the uberblock's `ub_rootbp` (PLAN_K8 §2 Step 1) ------------
+
+    /// Decode the uberblock's 128-byte `ub_rootbp` into a [`BlkPtr`].
+    fn root_bp(ub: &Uberblock) -> crate::io::blkptr::BlkPtr {
+        crate::io::blkptr::BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(&ub.ub_rootbp))
+    }
+
+    #[test]
+    fn create_stamps_a_valid_mos_rootbp() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let spa = Spa::create(
+            "k8a",
+            vec![("k8a0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        // The loaded uberblock's `ub_rootbp` is a non-HOLE `DMU_OT_OBJSET`
+        // block (K8a Step 1: this was the all-zero HOLE that made a C
+        // `zpool import` panic in `zio_buf_alloc(0)`).
+        let ub = spa.uberblock.as_ref().unwrap();
+        assert_ne!(ub.ub_rootbp, [0u8; 128], "ub_rootbp must be non-HOLE");
+        let root = root_bp(ub);
+        assert!(!root.is_hole(), "root blkptr non-HOLE");
+        assert_eq!(root.type_, 11, "root block type == DMU_OT_OBJSET");
+        assert_eq!(root.level, 0, "root is a level-0 block");
+        assert_eq!(root.lsize, 4096, "root lsize == OBJSET_PHYS_SIZE_V3");
+
+        // The on-disk (label) uberblock carries the same root — the data is
+        // in place before the identity commits it.
+        let disk_ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            disk_ub.ub_rootbp, ub.ub_rootbp,
+            "label rootbp matches in-memory"
+        );
+    }
+
+    #[test]
+    fn sync_retains_the_mos_rootbp() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "k8a-sync",
+            vec![("k8a-sync0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        let before = spa.uberblock.as_ref().unwrap().ub_rootbp;
+
+        // Rotate to txg 2 and sync: the identity updates but the root is
+        // retained (C `uberblock_update` does not touch `ub_rootbp`).
+        spa.txg.lock().open();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        let after = spa.uberblock.as_ref().unwrap();
+        assert_eq!(after.ub_rootbp, before, "sync retains ub_rootbp");
+        let disk2 = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disk2.ub_txg, 2, "the txg advanced");
+        assert_eq!(disk2.ub_rootbp, before, "the on-disk rootbp is retained");
+    }
+
     #[test]
     fn create_mirror_pool_and_import() {
         let d1 = dev_arc(MemDevice::new(PSIZE));
@@ -1532,8 +1609,15 @@ mod tests {
 
         // size — the pool's address space (the data region).
         assert_eq!(size, PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE);
-        // allocated — the name ZAP + the root dataset (each a dnode + block 0).
-        assert_eq!(allocated, 2 * crate::dsl::DSL_DATASET_SPACE);
+        // allocated — the name ZAP + the root dataset (each a dnode + block 0),
+        // plus the C-compatible MOS root written at create (K8a Step 1): the
+        // 16 KiB dnode-array block + the 4096-byte `objset_phys_t`.
+        assert_eq!(
+            allocated,
+            2 * crate::dsl::DSL_DATASET_SPACE
+                + (1 << 14) // the MOS meta-dnode's 16 KiB dnode-array block
+                + crate::dmu::phys::OBJSET_PHYS_SIZE_V3 as u64
+        );
         // allocated + free covers the allocatable region (past DATA_START).
         assert_eq!(allocated + free, size - DATA_START);
     }

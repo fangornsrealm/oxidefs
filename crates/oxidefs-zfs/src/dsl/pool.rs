@@ -58,13 +58,21 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use oxidefs_core::{Error, OxideResult, Txg};
+use core::mem;
+
+use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
 
 use crate::arc::ArcCache;
+use crate::chksum::ZioChecksum;
+use crate::compress::ZioCompress;
 use crate::dmu::dnode::{ot, zio_err, SPA_MAXBLOCKSIZE};
 use crate::dmu::objset::Objset;
+use crate::dmu::phys::{
+    blkptr_raw_to_bytes, DnodePhys, ObjsetPhys, DNODE_MIN_SIZE, DN_MAX_NBLKPTR, OBJSET_PHYS_SIZE_V3,
+};
 use crate::dmu::space::{DmuSuperblock, DATA_START, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
 use crate::io::api::zio_read_phys;
+use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{Zio, ZioExecutor};
@@ -375,6 +383,187 @@ impl DslPool {
     #[must_use]
     pub(crate) const fn exec(&self) -> &DslExecutor {
         &self.exec
+    }
+
+    // -- the C-compatible MOS root (K8a, PLAN_K8 §2 Step 1) ---------------
+
+    /// Assemble and write the C-compatible MOS root block (the C
+    /// `dmu_objset_write_ready` + `spa_sync`'s `ub_rootbp`): a valid
+    /// [`ObjsetPhys`] (`objset_phys_t`, 4096 B) whose `os_meta_dnode` is a
+    /// valid [`DnodePhys`] (a `DMU_OT_DNODE` dnode) referencing the MOS
+    /// dnode-array block (the dnode records of the MOS objects), and return
+    /// the root [`BlkPtr`] (for `ub_rootbp`).
+    ///
+    /// The C oracle (a fresh `zpool create` pool, `zdb -ddd`) fixes the shape:
+    /// the meta-dnode is type 10 (`DMU_OT_DNODE`), interior block shift 17
+    /// (128 KiB), data block size 16 KiB (`dn_datablkszsec == 32`), and its
+    /// top blkptr(s) reference the dnode-array (the per-object `dnode_phys_t`
+    /// records, indexed by object id; object 0 itself lives in the
+    /// `objset_phys_t`). K2 writes the root **uncompressed** (Fletcher4,
+    /// `compress == off`) — C reads both compressed and uncompressed — so the
+    /// raw bytes at the root are a decodable `objset_phys_t` (the live C pool
+    /// happens to be LZ4 + edonr; that is not required for interop).
+    ///
+    /// Crash-consistent order (child before parent): the dnode-array block(s)
+    /// are written before the `objset_phys_t` they are referenced by. The
+    /// caller writes the uberblock (with the returned root blkptr) **last** —
+    /// an old uberblock never references a missing root (PLAN §7.4).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the root;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn assemble_mos_root(&mut self, txg: Txg) -> OxideResult<BlkPtr> {
+        let used = self
+            .sb
+            .objset(MOS_OBJSET_ID)
+            .expect("MOS objset present")
+            .used;
+        let objects: Vec<(u64, u64)> = {
+            let rec = self.sb.objset(MOS_OBJSET_ID).expect("MOS objset present");
+            rec.objects.iter().map(|(k, v)| (*k, *v)).collect()
+        };
+        let max_objid = objects.iter().map(|(k, _)| *k).max().unwrap_or(0);
+
+        // The dnode-array data-block size (the C meta-dnode's `dn_datablkszsec`
+        // == 32 → 16 KiB; 32 dnode slots per block).
+        const DNODE_ARRAY_BLK: u64 = 1 << 14; // 16 KiB
+        let slots_per_block = DNODE_ARRAY_BLK / DNODE_MIN_SIZE as u64; // 32
+                                                                       // Object 0 is in the `objset_phys_t`; the array still reserves its slot,
+                                                                       // so objects 0..=max_objid need `ceil((max_objid+1)/32)` blocks.
+        let n_blocks = (max_objid + 1).div_ceil(slots_per_block).max(1);
+
+        // 1) The level-0 dnode-array block(s), child-before-parent. Each block
+        //    packs the dnode records whose object id falls in its slot range.
+        let mut level0: Vec<BlkPtr> = Vec::with_capacity(n_blocks as usize);
+        for i in 0..n_blocks {
+            let off = self.sb.alloc_block(DNODE_ARRAY_BLK)?;
+            let mut block = vec![0u8; DNODE_ARRAY_BLK as usize];
+            for (objid, offset) in &objects {
+                let slot = *objid as usize;
+                if (slot / slots_per_block as usize) as u64 == i {
+                    let rec = self.read_dnode_record(*offset, txg)?;
+                    let within = (slot % slots_per_block as usize) * DNODE_MIN_SIZE;
+                    block[within..within + DNODE_MIN_SIZE].copy_from_slice(&rec);
+                }
+            }
+            level0.push(self.write_mos_block(
+                DNODE_ARRAY_BLK,
+                off,
+                ot::DNODE,
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, i),
+                &block,
+                txg,
+            )?);
+        }
+
+        // 2) The meta-dnode (object 0): type 10, interior shift 17, 16 KiB data.
+        let mut meta = DnodePhys::zeroed();
+        meta.dn_type = ot::DNODE;
+        meta.dn_indblkshift = 17; // 128 KiB interior blocks (C `DN_MAX_INDBLKSHIFT`)
+        meta.set_dblksz(DNODE_ARRAY_BLK); // 16 KiB data blocks
+        meta.dn_maxblkid = max_objid;
+        meta.dn_used = used;
+
+        if n_blocks as usize <= DN_MAX_NBLKPTR {
+            // One level: the dnode tail carries the level-0 blkptrs directly
+            // (≤ `DN_MAX_NBLKPTR` == 3, matching C's `dn_blkptr[3]`).
+            meta.dn_nlevels = 1;
+            meta.dn_nblkptr = n_blocks as u8;
+            for (i, bp) in level0.iter().enumerate() {
+                meta.set_blkptr(i, *bp);
+            }
+        } else {
+            // Two levels: one 128 KiB interior block holds the level-0 blkptrs
+            // (the C `dn_nlevels == 2` case once the array outgrows the tail).
+            const IND_BLK: u64 = 1 << 17; // 128 KiB
+            let ind_off = self.sb.alloc_block(IND_BLK)?;
+            let mut ind = vec![0u8; IND_BLK as usize];
+            for (i, bp) in level0.iter().enumerate() {
+                let raw = blkptr_raw_to_bytes(&bp.to_raw());
+                let off = i * mem::size_of::<BlkPtrRaw>();
+                ind[off..off + mem::size_of::<BlkPtrRaw>()].copy_from_slice(&raw);
+            }
+            let ind_bp = self.write_mos_block(
+                IND_BLK,
+                ind_off,
+                ot::DNODE,
+                1,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, 0),
+                &ind,
+                txg,
+            )?;
+            meta.dn_nlevels = 2;
+            meta.dn_nblkptr = 1;
+            meta.set_blkptr(0, ind_bp);
+        }
+
+        // 3) The `objset_phys_t` (the root): the meta-dnode first, the rest zero.
+        let mut os_phys = ObjsetPhys::zeroed();
+        os_phys.os_meta_dnode = meta;
+        let os_bytes = os_phys.to_bytes();
+
+        let os_off = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
+        let root_bp = self.write_mos_block(
+            OBJSET_PHYS_SIZE_V3 as u64,
+            os_off,
+            ot::OBJSET,
+            0,
+            Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+            &os_bytes,
+            txg,
+        )?;
+
+        Ok(root_bp)
+    }
+
+    /// Read one 512-byte dnode record verbatim from the vdev (a raw physical
+    /// read — the dnode record is not a checksummed data block).
+    fn read_dnode_record(&self, offset: u64, txg: Txg) -> OxideResult<[u8; DNODE_MIN_SIZE]> {
+        let zio = zio_read_phys(txg, ZioPriority::SyncRead, offset, DNODE_MIN_SIZE as u64);
+        let err: ZioError = zio.execute(&self.exec);
+        if !err.is_ok() {
+            return Err(zio_err(err));
+        }
+        let bytes = zio.data_slice();
+        if bytes.len() < DNODE_MIN_SIZE {
+            return Err(Error::InvalidArgument);
+        }
+        let mut out = [0u8; DNODE_MIN_SIZE];
+        out.copy_from_slice(&bytes[..DNODE_MIN_SIZE]);
+        Ok(out)
+    }
+
+    /// Allocate-free write of a MOS root-layer block through the ARC (a
+    /// Fletcher4-verified, uncompressed block of `size` bytes at `offset`,
+    /// block `type_` and `level`), returning the final [`BlkPtr`].
+    fn write_mos_block(
+        &mut self,
+        size: u64,
+        offset: u64,
+        type_: u8,
+        level: u8,
+        zb: Zbookmark,
+        data: &[u8],
+        txg: Txg,
+    ) -> OxideResult<BlkPtr> {
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: size,
+            vdev: 0,
+            offset,
+            gang: false,
+        };
+        bp.lsize = size;
+        bp.psize = size;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.compress = ZioCompress::Off.as_u8();
+        bp.type_ = type_;
+        bp.level = level;
+        self.arc
+            .write(zb, &bp, data, txg, &self.exec)
+            .map_err(zio_err)
     }
 
     /// Adopt the superblock a caller advanced over this pool's MOS (C
@@ -1033,6 +1222,104 @@ mod tests {
         );
         assert_eq!(pool.name_lookup("tank", TXG).expect("name map"), Some(root));
         assert_eq!(pool.name_lookup("nope", TXG).expect("name map"), None);
+    }
+
+    // -- K8a: the C-compatible MOS root (PLAN_K8 §2 Step 1) --------------
+
+    /// Read a block at the data-region `offset` (a raw physical read) off
+    /// the shared in-memory device.
+    fn read_block(mem: &Arc<Mutex<Vec<u8>>>, offset: u64, len: usize) -> Vec<u8> {
+        let z = zio_read_phys(TXG, ZioPriority::SyncRead, offset, len as u64);
+        let err = z.execute(&MockExecutor::with_memory(mem.clone()));
+        assert!(err.is_ok(), "read at {offset}");
+        z.data_slice()
+    }
+
+    #[test]
+    fn assemble_mos_root_is_a_valid_objset_header() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        let root = pool.assemble_mos_root(TXG).expect("assemble mos root");
+
+        // The root blkptr (for `ub_rootbp`): a non-HOLE, uncompressed,
+        // Fletcher4-verified, level-0 `DMU_OT_OBJSET` block.
+        assert!(!root.is_hole(), "root must be non-HOLE");
+        assert_eq!(root.type_, ot::OBJSET, "root block type == DMU_OT_OBJSET");
+        assert_eq!(root.level, 0, "root is a level-0 block");
+        assert_eq!(root.lsize, OBJSET_PHYS_SIZE_V3 as u64, "lsize == 4096");
+        assert_eq!(
+            root.psize, OBJSET_PHYS_SIZE_V3 as u64,
+            "psize == lsize (uncompressed)"
+        );
+        assert_eq!(
+            root.checksum,
+            ZioChecksum::Fletcher4.as_u8(),
+            "checksum == fletcher4"
+        );
+        assert_eq!(root.compress, ZioCompress::Off.as_u8(), "uncompressed");
+
+        // The block at the root DVA parses as an `objset_phys_t` whose
+        // `os_meta_dnode` is a valid `DMU_OT_DNODE` dnode (the shape C's
+        // `dmu_objset_open_impl` → `dnode_special_open` expects).
+        let bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+        let os = ObjsetPhys::from_bytes(&bytes);
+        assert_eq!(os.os_type, 0, "MOS os_type == 0");
+        let mdn = os.os_meta_dnode;
+        assert_eq!(mdn.dn_type, ot::DNODE, "meta-dnode type == DMU_OT_DNODE");
+        assert_eq!(mdn.dn_indblkshift, 17, "interior block shift == 128 KiB");
+        assert_eq!(mdn.dblksz(), 1 << 14, "data block size == 16 KiB");
+        assert_eq!(mdn.dn_datablkszsec, 32, "dn_datablkszsec == 32");
+        assert_eq!(mdn.dn_nlevels, 1, "two MOS objects fit in one level");
+        assert_eq!(mdn.dn_nblkptr, 1, "one level-0 block pointer");
+        assert_eq!(
+            mdn.dn_maxblkid, 2,
+            "max object id (name ZAP + root dataset)"
+        );
+        let l0 = mdn.blkptr(0);
+        assert!(
+            !l0.is_hole(),
+            "meta-dnode blkptr[0] (the dnode array) non-HOLE"
+        );
+        assert_eq!(
+            l0.type_,
+            ot::DNODE,
+            "dnode-array block type == DMU_OT_DNODE"
+        );
+        assert_eq!(l0.level, 0, "dnode-array is level 0");
+        assert_eq!(l0.lsize, 1 << 14, "dnode-array block is 16 KiB");
+        assert_eq!(l0.checksum, ZioChecksum::Fletcher4.as_u8());
+        assert_eq!(l0.compress, ZioCompress::Off.as_u8());
+    }
+
+    #[test]
+    fn objset_phys_to_bytes_from_bytes_roundtrip() {
+        let mut os = ObjsetPhys::zeroed();
+        os.os_meta_dnode.dn_type = ot::DNODE;
+        os.os_meta_dnode.dn_maxblkid = 7;
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: 16384,
+            vdev: 3,
+            offset: 0xdead_be00, // 512-aligned (Dva stores offset >> SPA_MINBLOCKSHIFT)
+            gang: false,
+        };
+        bp.lsize = 16384;
+        bp.psize = 16384;
+        os.os_meta_dnode.set_blkptr(0, bp);
+        os.os_type = 42;
+        let back = ObjsetPhys::from_bytes(&os.to_bytes());
+        assert_eq!(back.os_meta_dnode.dn_type, ot::DNODE);
+        assert_eq!(back.os_meta_dnode.dn_maxblkid, 7);
+        assert_eq!(back.os_meta_dnode.blkptr(0).blk_dva[0].offset, 0xdead_be00);
+        assert_eq!(back.os_meta_dnode.blkptr(0).blk_dva[0].vdev, 3);
+        assert_eq!(back.os_type, 42);
     }
 
     #[test]
