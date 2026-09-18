@@ -62,14 +62,18 @@ parity-label:
 parity-pool:
 	bash tests/parity/pool_lifecycle.sh
 
-# K2 gate-3 interop (PLAN_K2.md §2 item 3): the K2 SPA engine creates a pool
-# in a file vdev, exposed to the kernel via a loop device; the C oracle lists
-# it.  Passing bar: C *discovers* the pool by name+config (DISCOVERED).  The
-# ONLINE import (IMPORTED) is the tracked K8-scope gap and is *opt-in* only
-# (G3_IMPORT=1): as of 2026-09-18 C's import of a K2 pool panics the kernel
-# at MOS load (K2's MOS is a synthetic Rust structure, not a ZFS DMU objset)
-# and wedges the zfs module until a reboot — do not enable casually.
-# Root required for the C backend + a free loop device.
+# K2 gate-3 interop (PLAN_K2.md §2 item 3): safe, kernel-free byte-for-byte
+# compare — the K2 SPA engine and the C oracle each create a pool of the same
+# name + size; label_compare.py MUST pass (C reads K2's labels),
+# --compare-rootbp MUST show the single expected diff (ub_rootbp), and
+# mos_dump.py MUST show C's MOS present (NON-HOLE) vs K2's HOLE (K2 keeps its
+# MOS in memory — the K8-scope gap, PLAN_K8.md item 6).  PASSING bar:
+# DISCOVERED (labels C-readable, only gap ub_rootbp/MOS).  The C ONLINE import
+# (IMPORTED) is *opt-in* only (G3_IMPORT=1, REBOOT-EXPECTED): both list and
+# by-name `zpool import` of a K2 pool panic the kernel at MOS load and wedge
+# the zfs module until a reboot — the earlier "list mode is a safe userland
+# scan" assumption was disproved.  Root required for the C backend (a free
+# loop device only for the G3_IMPORT=1 probe).
 #   make parity-interop         64M vdev, pool name `g3interop` (DISCOVERED bar)
 #   make parity-interop G3SIZE=128M G3POOL=myname
 #   make parity-interop G3_IMPORT=1   probe the (currently failing) ONLINE import

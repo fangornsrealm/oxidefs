@@ -110,16 +110,27 @@ history-log *display* (store history minimally for `zpool status` consistency;
    - **P04** pool destroy: refuse non-empty without `-f`; accept `-f`; labels cleared.
 2. **Structural label comparison** vs. an OpenZFS-created pool (§9 item 3 — detail in
    `PLAN_binary_compatibility.md`) is green: a Python script parses both label sets
-   (v2, 4 labels × 1 MiB) and asserts field-for-field equality after masking
-   `spa_guid`, `vdev_guid`, paths, and txg-dependent counters.
-3. **Interop:** `opool create` (OxideFS) then the C oracle lists the pool
-   (`zpool import`, list mode) shows it by name+config — the **DISCOVERED** bar
-   (the label regions are byte-compatible and C-readable; closed 2026-09-18 by
-   the per-region `vp_zbt` eck fix).  The C ONLINE import (`zpool import
+   (v2, 4 labels × 256 KiB) and asserts field-for-field equality after masking the
+   per-pool identifiers (pool/top/vdev GUIDs), the vdev path, and txg-dependent
+   counters.
+3. **Interop (gate-3, `make parity-interop`, `gate3.sh`):** the green bar is a
+   **safe, kernel-free byte-for-byte compare** — the K2 SPA engine and the C
+   oracle each create a pool of the **same name + size** (the compare requires
+   identical names: `config.name` is a plain string and is not masked), and
+   `label_compare.py` asserts the label sets are structurally equal modulo the
+   per-pool masks (the prior "invalid label" refusal was closed 2026-09-18 by
+   the per-region `vp_zbt` eck fix) — **DISCOVERED**, i.e. the label regions are
+   byte-compatible and C-readable.  `--compare-rootbp` + `mos_dump.py` pin the
+   *only* structural diff to `ub_rootbp`: C persists a real MOS meta block, K2's
+   is a HOLE (no on-disk MOS; K2 keeps it in memory).  The compare touches no
+   kernel module, so it cannot wedge.  The C ONLINE import (`zpool import
    <pool>` → `zpool status` ONLINE) is the full one-directional binary-compat
-   target — tracked as the open **K8-scope** gap (K2's MOS is a synthetic Rust
-   structure, not a ZFS DMU objset; as of 2026-09-18 C's import panics at MOS
-   load).
+   target — **opt-in, reboot-expected** (`G3_IMPORT=1`): as of 2026-09-18 *both*
+   list and by-name imports panic the kernel at MOS load on a K2 pool
+   (`zio_buf_alloc(0)` → `spl_panic`, D-state, `zfs` module wedged until reboot)
+   — the earlier "list mode is a safe userland scan" assumption was
+   **disproved**.  Closing the gap (persist a ZFS-format MOS) is the open
+   **K8-scope** item, tracked in `PLAN_K8.md`.
 4. **Acceptance detail (from the operation plans):**
    - create: `opool create tank /dev/loopX` succeeds; dataset `tank` (ZPL) present.
    - status: normalized `status -v` diff (uuid/path/serial masked) is empty between

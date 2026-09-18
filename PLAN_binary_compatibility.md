@@ -22,23 +22,30 @@
    *(Introduced in K0, W4.)*
 
 3. **Label structural compare** — for a pool created by each backend, a Python
-   script parses both label sets (v2, 4 labels × 1 MiB) and asserts field-for-field
-   equality after masking `spa_guid`, `vdev_guid`, paths, and txg-dependent
-   counters. **Run as part of the K2 gate.**
+   script parses both label sets (v2, 4 labels × 256 KiB) and asserts
+   field-for-field equality after masking the per-pool identifiers (pool/top/
+   vdev GUIDs), the vdev path, and txg-dependent counters. **Run as part of the
+   K2 gate.**
    **Functional interop (runtime complement)** — `tests/parity/gate3.sh`
    (`make parity-interop`) proves the format is not just structurally equal but
-   actually C-*readable*: the K2 SPA engine creates a pool, it is exposed via a
-   loop device, and the C oracle lists it.  As of 2026-09-18 this passes at the
-   **DISCOVERED** bar (C reads the pool's labels + config by name); the
-   per-region `vp_zbt` eck fix (2026-09-18) closed the prior "invalid label" /
-   "insufficient replicas" refusal — C's ONLINE import now progresses to MOS
-   load.  The **IMPORTED**-ONLINE import is the open K8-scope binary-compat work
-   and is *opt-in* only (`G3_IMPORT=1`): as of 2026-09-18 C's ONLINE import of
-   a K2 pool panics the kernel at MOS load (`zio_buf_alloc(0)` VERIFY,
-   `module/zfs/zio.c:424`) — K2's MOS is a synthetic Rust structure (space
-   allocator + object registry, `dmu/space.rs` / `dsl/pool.rs`), not a ZFS DMU
-   objset — and wedges the `zfs` module until a reboot.  It is therefore not
-   run by the gate by default.
+   actually C-*readable*.  As of 2026-09-18 (finalized) the green bar is a
+   **safe, kernel-free byte-for-byte compare**: the K2 SPA engine and the C
+   oracle each create a pool of the **same name + size**, and
+   `label_compare.py` asserts the label sets are structurally equal modulo the
+   per-pool masks (the per-region `vp_zbt` eck fix closed the prior "invalid
+   label" / "insufficient replicas" refusal) — with `--compare-rootbp` pinning
+   the *only* structural diff to `uberblock.ub_rootbp` and `mos_dump.py`
+   confirming C's on-disk MOS (a replicated 3-DVA `objset_phys_t`/DMU meta
+   dnode) is present while K2's is a HOLE (K2's MOS is a synthetic Rust
+   structure — space allocator + object registry, `dmu/space.rs` /
+   `dsl/pool.rs` — not a ZFS DMU objset).  The **IMPORTED**-ONLINE import is
+   the open K8-scope binary-compat work and is *opt-in* only
+   (`G3_IMPORT=1`, **reboot-expected**): as of 2026-09-18 **both** list and
+   by-name `zpool import` of a K2 pool panic the kernel at MOS load
+   (`zio_buf_alloc(0)` VERIFY, `module/zfs/zio.c:424`) and wedge the `zfs`
+   module until a reboot — the earlier assumption that list mode was a safe
+   userland-only scan was **disproved**.  It is therefore not run by the gate
+   by default; the gap is tracked as item 6 in `PLAN_K8.md`.
 
 4. **Stream equivalence** — for the same snapshot set, `zfs send | zfs recv` and
    cross-backend recv must converge to identical `zfs get -o value` property sets

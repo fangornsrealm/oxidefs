@@ -26,6 +26,20 @@
    exit non-zero on first red.
 5. **Fuzzing** — fuzz the nvlist codec (`oxidefs-nvpair`) and assert
    `zfs_cmd_t` size invariance (guards against silent ABI drift).
+6. **Persist a ZFS-format MOS** (gate-3 K8 gap, tracked 2026-09-18) — the
+   K2 SPA engine keeps its MOS in memory (`dmu/space.rs` space allocator +
+   `dsl/pool.rs` object registry) and never writes `ub_rootbp`: a K2 pool
+   carries a HOLE root block where a C pool carries the replicated 3-DVA
+   `objset_phys_t`/DMU meta dnode (obj 0) → `dmu_superblock_t` →
+   pool-config/state ZAPs (verified by `tests/parity/mos_dump.py` + `zdb -dd`).
+   Until this lands, C's import of a K2 pool panics at MOS load
+   (`zio_buf_alloc(0)` → `spl_panic`) and wedges the `zfs` module until a
+   reboot — so gate-3's C ONLINE import stays the opt-in `G3_IMPORT=1`
+   reboot-expected probe, and I01/I02 cannot go green.  Work: at pool create,
+   allocate + persist the MOS objset in the data region (write `ub_rootbp` →
+   `objset_phys_t` → `dmu_superblock_t` → pool-config ZAP (obj 3) →
+   pool-state ZAP (obj 2) + metaslab array), then verify with
+   `gate3.sh G3_IMPORT=1` (`zpool import` → ONLINE) and `zdb -dd`.
 
 **Final end-to-end interop (the plan's ultimate proof):**
 - **I01** full interop A→B: OpenZFS: create pool, mirror, datasets, snap, clone,

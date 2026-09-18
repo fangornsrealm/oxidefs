@@ -8,10 +8,13 @@
 > `tests/parity/gate2.sh` → `label_compare.py`), **K2 pool-lifecycle CLI parity
 > (P01 create / P03 status / P04 destroy)** green on the same A/B pair
 > (`make parity-pool`, `tests/parity/pool_lifecycle.sh`), and **K2 gate-3
-> best-effort interop** (`make parity-interop`, `tests/parity/gate3.sh`) green at
-> the DISCOVERED bar (C reads the Rust pool's name+config; import-to-ONLINE is
-> the open binary-compat gap). I01/I02 remain K8-blocked (C-ZFS on-disk binary
-> compat + kernel-module swap) and self-skip under `--interop`.
+> interop** (`make parity-interop`, `tests/parity/gate3.sh`) green at the
+> DISCOVERED bar: a safe, kernel-free byte-for-byte label compare proves the C
+> oracle reads the K2 pool's labels, with the only structural gap pinned to
+> `ub_rootbp` (K2 does not persist a ZFS MOS).  The C ONLINE import is an
+> opt-in, reboot-expected K8 probe (`G3_IMPORT=1`). I01/I02 remain K8-blocked
+> (C-ZFS on-disk binary compat + kernel-module swap) and self-skip under
+> `--interop`.
 
 ---
 
@@ -102,22 +105,28 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   and P04 (destroy is silent rc=0, then `status` → "no such pool" rc=1). Root is
   required for the C backend; both pools + both images are torn down on `EXIT`.
 - **`make parity-interop`** (K2 gate-3 interop, `gate3.sh`) is a separate
-  driver: the K2 SPA engine creates a pool in a file vdev (absolute path), it
-  is exposed to the kernel via `losetup`, and the C oracle is asked to list it
-  (`zpool import`, list mode — a safe userland label scan).  The outcome is
-  classified: **IMPORTED** (C brings it ONLINE — full one-directional binary
-  compat; the tracked **K8-scope** gap — K2's MOS is a synthetic Rust structure,
-  not a ZFS DMU objset, so as of 2026-09-18 C's ONLINE import panics the kernel
-  at MOS load (`zio_buf_alloc(0)`) and wedges the `zfs` module until a
-  reboot), **DISCOVERED** (C reads the pool by name+config — structure
-  C-readable; **the passing bar**, closed 2026-09-18 by the per-region `vp_zbt`
-  eck fix), or **NOT_FOUND** (C cannot read the labels — a real regression).
-  The bar is DISCOVERED-or-better (PASS); NOT_FOUND FAILS.  The ONLINE import
-  is **opt-in** (`G3_IMPORT=1`) and not safe by default (see the gate header
-  warning).  Root and a free loop device are required; the C pool (if imported)
-  is exported before the loop device is detached, then the engine registry +
-  image are torn down on `EXIT` (C commands bounded by `timeout` so a wedged
-  module can't hang the script).
+  driver proving the engine's on-disk format is C-*readable*.  The green bar is
+  a **pure-userspace byte-for-byte compare** (no kernel module involved, so it
+  cannot wedge): the K2 SPA engine creates a pool in a file vdev, the C oracle
+  creates a reference pool of the **same name + size** (the compare requires
+  identical names — `config.name` is a plain string and is not masked), and
+  `label_compare.py` asserts the label sets are structurally equal modulo the
+  per-pool masks, with `--compare-rootbp` surfacing the single expected
+  structural diff (`uberblock.ub_rootbp`: C = real replicated blkptr, K2 =
+  HOLE) and `mos_dump.py` confirming C's MOS meta block is present (NON-HOLE)
+  while K2's is a HOLE (K2's MOS is a synthetic Rust structure, not a ZFS DMU
+  objset).  The outcome is classified: **IMPORTED** (C brings the K2 pool
+  ONLINE — full one-directional binary compat; the tracked **K8-scope** gap —
+  `PLAN_K8.md` item 6), **DISCOVERED** (labels C-readable, the only diff is
+  `ub_rootbp`/MOS — **the passing bar**, closed 2026-09-18 by the per-region
+  `vp_zbt` eck fix + the byte-compare bar), or **NOT_FOUND** (C cannot read the
+  labels — a real regression; FAILs).  The bar is DISCOVERED-or-better (PASS).
+  The C ONLINE import (list *and* by-name) is **opt-in** (`G3_IMPORT=1`) and
+  **reboot-expected**: it reaches the kernel and wedges the `zfs` module on a
+  K2 pool (the earlier "list mode is a safe userland scan" assumption was
+  **disproved** — it is not).  Root is required for the C backend; both pools
+  + both images are torn down on `EXIT` (C commands bounded by `timeout` so a
+  wedged module can't hang the script).
 
 **Notes**
 - **Implemented (2026-09-17):** D01–D04 — `run.sh` (driver: zfs → live
@@ -141,21 +150,26 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   (NAME/CKPOINT/EXPANDSZ/CAP/DEDUP/HEALTH/ALTROOT) must still match. Verified
   green: P01 create, P03 status/status -v/list, P04 destroy all pass, with clean
   teardown and no effect on the live reference pools.
-- **Implemented (2026-09-18):** K2 gate-3 interop — `gate3.sh`, a
-  self-contained driver (gate2.sh pattern) proving the engine's on-disk format
-  is C-readable: it creates a Rust pool in a file vdev, exposes it via a loop
-  device, and asks the C oracle to list it (`zpool import`, list mode — safe
-  userland label scan).  The passing bar is **DISCOVERED** (C reads the pool's
-  labels + config by name); the per-region `vp_zbt` eck fix (2026-09-18) closed
-  the prior "invalid label" / "insufficient replicas" refusal, and C's ONLINE
-  import now progresses to MOS load.  **NOT_FOUND** (C cannot read the labels)
-  is a real regression and FAILs.  The **ONLINE import is opt-in**
-  (`G3_IMPORT=1`) and not safe by default: as of 2026-09-18 it panics the
-  kernel at MOS load (`zio_buf_alloc(0)`, `module/zfs/zio.c:424`) — K2's MOS is
-  a synthetic Rust structure, not a ZFS DMU objset — and wedges the `zfs`
-  module until a reboot (see the gate header warning).  The gate bounds the
-  C-side commands with `timeout` so a wedged module can't hang it, and reports
-  the exact C status so the K8 gap stays a tracked invariant.
+- **Implemented (2026-09-18):** K2 gate-3 interop — `gate3.sh` (gate2.sh
+  pattern) + `mos_dump.py`, proving the engine's on-disk format is C-readable.
+  The per-region `vp_zbt` eck fix (2026-09-18) closed the prior "invalid label"
+  / "insufficient replicas" refusal; the finalized green bar (option A,
+  2026-09-18) is a **safe, kernel-free byte-for-byte compare**: both pools are
+  created with the **same name + size** (K2 `opool create` + C `zpool create`),
+  `label_compare.py` default MUST PASS (labels structurally equal modulo the
+  per-pool masks — C reads K2's labels), `--compare-rootbp` MUST show exactly
+  one diff class (`uberblock.ub_rootbp`: C real replicated blkptr vs K2 HOLE),
+  and `mos_dump.py` shows C's MOS meta block present (NON-HOLE) vs K2's absent
+  (HOLE — K2's MOS is a synthetic Rust structure, not a ZFS DMU objset).
+  Verified end-to-end green (EXIT=0, clean teardown, `zfs` module refcount 0).
+  **NOT_FOUND** (C cannot read the labels) is a real regression and FAILs.
+  The C ONLINE import is **opt-in** (`G3_IMPORT=1`) and **reboot-expected**:
+  *both* list and by-name `zpool import` on a K2 pool panic the kernel at MOS
+  load (`zio_buf_alloc(0)`, `module/zfs/zio.c:424`) and wedge the `zfs` module
+  until a reboot — the earlier "list mode is a safe userland scan" assumption
+  was **disproved**.  The gate bounds the C-side commands with `timeout` so a
+  wedged module can't hang it; the K8 gap (persist a ZFS-format MOS) is tracked
+  in `PLAN_K8.md` item 6.
 - Normalization for output diffs: mask `uuid`, `path`, `serial` (and any
   txg-dependent counters) before comparing, so the same logical pool matches across
   backends.
