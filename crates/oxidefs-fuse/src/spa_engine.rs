@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use oxidefs_core::{Error, OxideResult};
 use oxidefs_kernel::sync::Arc;
@@ -297,6 +297,19 @@ impl SpaPool {
         config
     }
 
+    /// The `zpool list` SIZE for this pool, in bytes: the top vdev's
+    /// allocatable space (`asize` = [`Spa::data_region_size`]) floored to the
+    /// metaslab boundary (C `metaslab_class_get_space`, with the Klaras
+    /// floor-24 metaslab sizing — see
+    /// [`oxidefs_zfs::vdev::metaslab_class_space`]).
+    ///
+    /// This is the parity-critical geometry: a 64 MiB vdev reports `48M`
+    /// (`3 × 16 MiB` metaslabs), not the raw `59M` of `asize`.
+    #[must_use]
+    pub fn list_size(&self) -> u64 {
+        oxidefs_zfs::vdev::metaslab_class_space(self.spa.data_region_size)
+    }
+
     /// Sync the pool (commit the data layers, then the labels).
     ///
     /// # Errors
@@ -377,6 +390,7 @@ fn inject_vdev_stats(mut nv: Nvlist) -> Nvlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// A 64 MiB device file (the parity baseline pool size).
     const DEV_SIZE: u64 = 64 << 20;

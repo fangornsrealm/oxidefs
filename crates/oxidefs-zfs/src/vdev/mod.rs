@@ -693,6 +693,75 @@ pub fn vdev_psize_to_asize(vdev: &Vdev, offset: u64) -> u64 {
     }
 }
 
+// -- Metaslab geometry --
+
+/// `highbit64(x)` — the position of the highest set bit, i.e.
+/// `1 + floor(log2(x))` (bit length). Returns 0 for `x == 0`.
+///
+/// Mirrors the C `highbit64` / `fls64` helper used by
+/// `vdev_metaslab_set_size`.
+fn highbit64(x: u64) -> u64 {
+    if x == 0 {
+        0
+    } else {
+        (64 - x.leading_zeros()) as u64
+    }
+}
+
+/// The Klaras-fork metaslab shift for a top vdev of allocatable size `asize`
+/// (bytes).
+///
+/// This is stock OpenZFS `vdev_metaslab_set_size` (min 16 metaslabs,
+/// default 200, default shift 29, clamped to `[16, 34]`) **plus** the Klaras
+/// minimum-metaslab-shift floor of 24 (minimum 16 MiB metaslabs). Verified
+/// against the live module across pool sizes 64 MiB → 512 GiB:
+///
+/// | `asize`  | shift | metaslabs |
+/// |----------|-------|-----------|
+/// | 64 MiB   | 24    | 3         |
+/// | 512 MiB  | 25    | 15        |
+/// | 2 GiB    | 27    | 15        |
+/// | 8 GiB    | 29    | 15        |
+/// | 64 GiB   | 29    | 127       |
+/// | 512 GiB  | 32    | 127       |
+pub fn metaslab_shift_for(asize: u64) -> u64 {
+    const DEFAULT_SHIFT: u64 = 29; // zfs_vdev_default_ms_shift
+    const MIN_COUNT: u64 = 16; // zfs_vdev_min_ms_count
+    const DEFAULT_COUNT: u64 = 200; // zfs_vdev_default_ms_count
+    const MAX_SHIFT: u64 = 34; // zfs_vdev_max_ms_shift
+    const COUNT_LIMIT: u64 = 1 << 17; // zfs_vdev_ms_count_limit
+    const MIN_BLOCKSHIFT: u64 = 16; // SPA_MAXBLOCKSHIFT
+    const KLARAS_MIN_SHIFT: u64 = 24; // Klaras floor (16 MiB metaslabs)
+
+    let ms_count = asize >> DEFAULT_SHIFT;
+    let mut ms_shift = if ms_count < MIN_COUNT {
+        highbit64(asize / MIN_COUNT)
+    } else if ms_count > DEFAULT_COUNT {
+        highbit64(asize / DEFAULT_COUNT)
+    } else {
+        DEFAULT_SHIFT
+    };
+
+    if ms_shift < MIN_BLOCKSHIFT {
+        ms_shift = MIN_BLOCKSHIFT;
+    } else if ms_shift > MAX_SHIFT {
+        ms_shift = MAX_SHIFT;
+        if (asize >> ms_shift) > COUNT_LIMIT {
+            ms_shift = highbit64(asize / COUNT_LIMIT);
+        }
+    }
+
+    ms_shift.max(KLARAS_MIN_SHIFT)
+}
+
+/// The `zpool list` SIZE for a top vdev of allocatable size `asize` (bytes):
+/// `asize` floored to the metaslab boundary, i.e.
+/// `(asize >> shift) << shift` (C `metaslab_class_get_space`).
+pub fn metaslab_class_space(asize: u64) -> u64 {
+    let shift = metaslab_shift_for(asize);
+    (asize >> shift) << shift
+}
+
 // -- Name / lookup --
 
 /// Get the vdev's name (path or kind identifier).
@@ -742,4 +811,74 @@ pub fn vdev_config_dirty(_vdev: &Vdev) {
 /// Mark the vdev config as clean.
 pub fn vdev_config_clean(_vdev: &Vdev) {
     // In MVP, this is a no-op.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `asize` for a leaf of `psize` bytes: `psize - (START + END)`
+    /// (4 MiB + 0.5 MiB label overhead), matching the oracle labels.
+    fn asize_of(psize: u64) -> u64 {
+        psize - (4u64 << 20) - (512 << 10)
+    }
+
+    #[test]
+    fn metaslab_shift_matches_live_module() {
+        // Pin to the live Klaras module's metaslab shift (verified via
+        // `zdb -mm <pool>` across pool sizes).
+        let cases: &[(u64, u64)] = &[
+            (64, 24),
+            (128, 24),
+            (256, 24),
+            (512, 25),
+            (1024, 26),
+            (2048, 27),
+            (4096, 28),
+            (8192, 29),
+            (16384, 29),
+            (32768, 29),
+            (65536, 29),
+            (256 * 1024, 31),
+            (512 * 1024, 32),
+        ];
+        for &(psize_mib, want_shift) in cases {
+            let a = asize_of(psize_mib << 20);
+            assert_eq!(
+                metaslab_shift_for(a),
+                want_shift,
+                "psize {psize_mib} MiB (asize {a})"
+            );
+        }
+    }
+
+    #[test]
+    fn metaslab_class_space_matches_zpool_list() {
+        // Pin to the live `zpool list` SIZE (nicenum of the returned bytes).
+        // 64 MiB pool -> 48 MiB; 2 GiB pool -> 1.875 GiB ("1.88G").
+        assert_eq!(metaslab_class_space(asize_of(64 << 20)), 3 << 24); // 48 MiB
+        assert_eq!(
+            metaslab_class_space(asize_of(2048 << 20)),
+            15 << 27 // 1.875 GiB
+        );
+        // Every returned space is a multiple of the metaslab size and ≤ asize.
+        for psize_mib in [64u64, 512, 2048, 8192, 65536] {
+            let a = asize_of(psize_mib << 20);
+            let shift = metaslab_shift_for(a);
+            let space = metaslab_class_space(a);
+            assert!(space <= a, "space {space} exceeds asize {a}");
+            assert_eq!(space & ((1 << shift) - 1), 0, "space not metaslab-aligned");
+        }
+    }
+
+    #[test]
+    fn highbit64_basic() {
+        assert_eq!(highbit64(0), 0);
+        assert_eq!(highbit64(1), 1);
+        assert_eq!(highbit64(2), 2);
+        assert_eq!(highbit64(3), 2);
+        assert_eq!(highbit64(4), 3);
+        assert_eq!(highbit64(8), 4);
+        assert_eq!(highbit64(u64::MAX), 64);
+    }
 }

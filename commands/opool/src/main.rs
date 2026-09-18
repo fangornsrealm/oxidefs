@@ -13,19 +13,20 @@
 //! and emits a structured command descriptor (the `IocCmd` + a JSON payload)
 //! that the Phase-3 FUSE / kernel backend can dispatch verbatim.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use oxidefs_core::format::zfs_nicenum;
 use oxidefs_core::pool::{PoolConfig, PoolCreateParams, PoolStats, VdevCreateSpec, VdevKind};
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_ioctl::{
-    IocCmd, ZFS_IOC_POOL_CREATE, ZFS_IOC_POOL_DESTROY, ZFS_IOC_POOL_EXPORT, ZFS_IOC_POOL_IMPORT,
-    ZFS_IOC_POOL_SCRUB, ZFS_IOC_POOL_STATS,
+    IocCmd, ZFS_IOC_POOL_CONFIGS, ZFS_IOC_POOL_CREATE, ZFS_IOC_POOL_DESTROY, ZFS_IOC_POOL_EXPORT,
+    ZFS_IOC_POOL_IMPORT, ZFS_IOC_POOL_SCRUB, ZFS_IOC_POOL_STATS,
 };
-use oxidefs_user::pool::{render_pool_status, VDEV_STATE_HEALTHY, VS_STATE};
-use oxidefs_user::{pool_names, Nvlist, PoolStatus};
+use oxidefs_user::pool::{render_pool_status, vdev_state_to_name, VDEV_STATE_HEALTHY, VS_STATE};
+use oxidefs_user::{pool_get_props, pool_names, Nvlist, PoolStatus};
 use serde::{Deserialize, Serialize};
 
 // ─────────────────────────────────────────────────────────────────────
@@ -175,6 +176,12 @@ enum Command {
         #[arg(short = 'T', long)]
         resilver: bool,
     },
+
+    /// List all active pools with their properties (mirrors `zpool list`).
+    List {
+        /// Pool name(s) to list (default: all active pools).
+        names: Vec<String>,
+    },
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -299,6 +306,7 @@ fn run(cli: &Cli) -> Result<()> {
             offline,
             resilver,
         } => cmd_scrub(name, *offline, *resilver, cli.json, cli.mount.as_deref()),
+        Command::List { names } => cmd_list(names, cli.json, cli.mount.as_deref()),
     }
 }
 
@@ -403,11 +411,40 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     }
 
     // Engine path (Layers 8/9): active when `OFS_ROOT` names the engine
-    // root.  Create the pool on a file-backed vdev (C `zpool create` —
-    // silent on success).
+    // root.  Device paths → the K2 SPA engine (real device / file vdevs, the
+    // parity target); `--size` only → the Phase-2 file-backed engine. Both
+    // mirror C `zpool create` — silent on success.
     if engine_mode() {
-        let size_bytes = parse_pool_size(size)?;
         let root = oxidefs_fuse::engine::default_root();
+
+        // K2 SPA engine: `zpool create <name> <vdev>…`.
+        if !paths.is_empty() {
+            let devices: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            match oxidefs_fuse::spa_engine::SpaPool::create(&root, name, &devices) {
+                Ok(_pool) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&desc)?);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let msg = match &e {
+                        Error::AlreadyExists => {
+                            format!("cannot create '{name}': pool name already exists")
+                        }
+                        Error::NoSpaceLeft => {
+                            format!("cannot create '{name}': device is too small")
+                        }
+                        other => format!("cannot create '{name}': {other}"),
+                    };
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // Phase-2 file-backed vdev (only `--size`).
+        let size_bytes = parse_pool_size(size)?;
         match oxidefs_fuse::engine::Pool::create(&root, name, size_bytes, Txg::MINIMUM) {
             Ok(_pool) => {
                 if json {
@@ -506,9 +543,35 @@ fn cmd_destroy(name: &str, force: bool, json: bool, mount: Option<&str>) -> Resu
     }
 
     // Engine path (C `zpool destroy` — silent on success): active when
-    // `OFS_ROOT` names the engine root.
+    // `OFS_ROOT` names the engine root.  K2 SPA pools first, then the
+    // Phase-2 file-backed engine.
     if engine_mode() {
         let root = oxidefs_fuse::engine::default_root();
+
+        // K2 SPA pool.
+        if oxidefs_fuse::spa_engine::spa_pool_registered(&root, name) {
+            match oxidefs_fuse::spa_engine::spa_destroy_pool(&root, name, force) {
+                Ok(()) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&desc)?);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let msg = match &e {
+                        Error::PoolNotFound => format!("cannot destroy '{name}': no such pool"),
+                        Error::TemporarilyUnavailable => format!(
+                            "cannot destroy '{name}': use -f because dataset exists on the pool"
+                        ),
+                        other => format!("cannot destroy '{name}': {other}"),
+                    };
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // Phase-2 file-backed engine pool.
         match oxidefs_fuse::engine::Pool::destroy(&root, name) {
             Ok(()) => {
                 if json {
@@ -707,13 +770,22 @@ fn cmd_status(
     // them) exactly like `zpool status`.
     if engine_mode() {
         let root = oxidefs_fuse::engine::default_root();
+        // The union of the K2 SPA registry and the Phase-2 file registry.
         let pools: Vec<String> = match name {
             Some(n) => {
                 PoolConfig::validate_name(n)
                     .map_err(|e| anyhow::anyhow!("invalid pool name '{n}': {e}"))?;
                 vec![n.to_string()]
             }
-            None => oxidefs_fuse::engine::registered_pools(&root),
+            None => {
+                let mut all: Vec<String> = oxidefs_fuse::spa_engine::spa_registered_pools(&root);
+                for p in oxidefs_fuse::engine::registered_pools(&root) {
+                    if !all.contains(&p) {
+                        all.push(p);
+                    }
+                }
+                all
+            }
         };
 
         if pools.is_empty() {
@@ -730,7 +802,7 @@ fn cmd_status(
                 println!();
             }
             first = false;
-            let status = match engine_pool_status(&root, pool) {
+            let status = match engine_status_for(&root, pool) {
                 Ok(s) => s,
                 Err(_) => {
                     eprintln!("cannot open '{pool}': no such pool");
@@ -813,6 +885,29 @@ fn engine_pool_status(root: &Path, name: &str) -> OxideResult<PoolStatus> {
     })
 }
 
+/// Resolve the `zpool status` nvlist for an engine-registered pool, preferring
+/// the K2 SPA engine and falling back to the Phase-2 file engine (the K4
+/// path).
+fn engine_status_for(root: &Path, name: &str) -> OxideResult<PoolStatus> {
+    if oxidefs_fuse::spa_engine::spa_pool_registered(root, name) {
+        return spa_pool_status(root, name);
+    }
+    engine_pool_status(root, name)
+}
+
+/// Synthesise the `zpool status` nvlist for a K2 SPA-registered pool: the
+/// label config with the runtime surface layered on ([`SpaPool::status`]).
+fn spa_pool_status(root: &Path, name: &str) -> OxideResult<PoolStatus> {
+    let pool = oxidefs_fuse::spa_engine::SpaPool::open(root, name)?;
+    let config = pool.status();
+    Ok(PoolStatus {
+        name: name.to_string(),
+        config,
+        props: Nvlist::new(),
+        cookie: 0,
+    })
+}
+
 fn cmd_scrub(
     name: &str,
     offline: bool,
@@ -855,6 +950,292 @@ fn cmd_scrub(
         ZFS_IOC_POOL_SCRUB
     );
     Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// `opool list` (C `zpool list`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A single `zpool list` row: the raw property values (formatted at render
+/// time so the formatting is unit-testable in isolation).
+#[derive(Debug, Clone)]
+struct ListRow {
+    name: String,
+    size: u64,
+    allocated: u64,
+    free: u64,
+    /// 0 renders as `"-"` (C `zpool_get_prop` checkpoint/expandsize).
+    checkpoint: u64,
+    /// 0 renders as `"-"`.
+    expandsize: u64,
+    /// `u64::MAX` (`ZFS_FRAG_INVALID`) renders as `"-"`; else `{n}%`.
+    fragmentation: u64,
+    /// Integer percent (`{n}%`).
+    capacity: u64,
+    /// `dedupratio` × 100 (`"1.00x"` for 100).
+    dedupratio: u64,
+    /// The root vdev state (7 == `VDEV_STATE_HEALTHY` → `"ONLINE"`).
+    health: u64,
+    /// `None` renders as `"-"` (a pool with no `altroot` set).
+    altroot: Option<String>,
+}
+
+/// Render the `zpool list` table (header + one row per pool), byte-for-byte
+/// identical to C `zpool list` (non-verbose, non-scripted).
+///
+/// Column widths: `NAME` is left-justified to `max(4, longest name)`; the
+/// numeric columns are **fixed** (`SIZE`/`ALLOC`/`FREE`/`FRAG`/`CAP`/`DEDUP`
+/// = 5, `CKPOINT` = 7, `EXPANDSZ` = 8, `HEALTH` = 8) and right-justified —
+/// they are *not* value-expanded in C (numeric props are `pl_fixed`); `ALTROOT`
+/// (the last, left-justified column) prints raw. Values longer than their
+/// width overflow (no truncation), matching C `printf("%*s", w, v)`.
+fn render_list(rows: &[ListRow]) -> String {
+    // Every column after NAME is fixed-width, right-justified (numeric props are
+    // `pl_fixed` in C and are *not* value-expanded); only the last column
+    // (ALTROOT, left-justified) prints raw with no width specifier.
+    let name_w = rows.iter().map(|r| r.name.len()).max().unwrap_or(0).max(4);
+
+    let mut out = String::new();
+    // Header: the column names, aligned exactly as the data rows.
+    out.push_str(&format!("{:<1$}", "NAME", name_w));
+    out.push_str(&format!(
+        "  {:>5}  {:>5}  {:>5}  {:>7}  {:>8}  {:>5}  {:>5}  {:>5}  {:>8}  {}",
+        "SIZE", "ALLOC", "FREE", "CKPOINT", "EXPANDSZ", "FRAG", "CAP", "DEDUP", "HEALTH", "ALTROOT"
+    ));
+    out.push('\n');
+
+    for r in rows {
+        let size = fmt_size(r.size);
+        let alloc = fmt_size(r.allocated);
+        let free = fmt_size(r.free);
+        let ckpt = fmt_ckpt(r.checkpoint);
+        let expand = fmt_ckpt(r.expandsize);
+        let frag = fmt_frag(r.fragmentation);
+        let cap = fmt_cap(r.capacity);
+        let dedup = fmt_dedup(r.dedupratio);
+        let health = fmt_health(r.health);
+        let altroot = r.altroot.clone().unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!("{:<1$}", r.name, name_w));
+        out.push_str(&format!(
+            "  {:>5}  {:>5}  {:>5}  {:>7}  {:>8}  {:>5}  {:>5}  {:>5}  {:>8}  {}",
+            size, alloc, free, ckpt, expand, frag, cap, dedup, health, altroot
+        ));
+        out.push('\n');
+    }
+
+    out
+}
+
+// `zpool list` value formatters (C `zpool_get_prop`, non-literal).
+
+/// `size` / `allocated` / `free` → `zfs_nicenum` (0 → `"0"`, never `-`).
+fn fmt_size(v: u64) -> String {
+    zfs_nicenum(v)
+}
+
+/// `checkpoint` / `expandsize` → `-` when 0, else `zfs_nicenum`.
+fn fmt_ckpt(v: u64) -> String {
+    if v == 0 {
+        "-".to_string()
+    } else {
+        zfs_nicenum(v)
+    }
+}
+
+/// `fragmentation` → `-` when `ZFS_FRAG_INVALID` (`u64::MAX`), else `{n}%`.
+fn fmt_frag(v: u64) -> String {
+    if v == u64::MAX {
+        "-".to_string()
+    } else {
+        format!("{v}%")
+    }
+}
+
+/// `capacity` → `{n}%`.
+fn fmt_cap(v: u64) -> String {
+    format!("{v}%")
+}
+
+/// `dedupratio` (×100) → `{v/100}.{v%100:02}x` (100 → `"1.00x"`).
+fn fmt_dedup(v: u64) -> String {
+    format!("{}.{:02}x", v / 100, v % 100)
+}
+
+/// `health` (root vdev state) → `ONLINE` / `DEGRADED` / `FAULTED` / ...
+fn fmt_health(v: u64) -> &'static str {
+    vdev_state_to_name(v, 0)
+}
+
+/// `opool list` — render the active pools exactly like C `zpool list`.
+///
+/// Contracts (verified byte-for-byte against a live `zpool list`):
+/// - No names → every active pool, in **system order**; with no pools at all,
+///   `no pools available` goes to **stdout** and the exit code is 0.
+/// - Named pools → the subset of active pools, in **system order** (not arg
+///   order); each unknown name emits `cannot open '<name>': no such pool` to
+///   stderr (in arg order). If at least one named pool is listed the exit
+///   code is 0; if none are, it is 1 (the errors are already printed).
+fn cmd_list(names: &[String], json: bool, mount: Option<&str>) -> Result<()> {
+    // FUSE / JSON-descriptor path (Phase-2 wire exercise).
+    if mount.is_some() || json {
+        let desc = CommandDescriptor {
+            command: IocCmd::PoolConfigs.to_string(),
+            cmd_num: ZFS_IOC_POOL_CONFIGS,
+            payload: serde_json::json!({ "names": names }),
+        };
+        if let Some(_mp) = mount {
+            return dispatch_via_fuse(IocCmd::PoolConfigs, &desc, json);
+        }
+        println!("{}", serde_json::to_string_pretty(&desc)?);
+        return Ok(());
+    }
+
+    // Engine path (active when `OFS_ROOT` names the engine root): the union
+    // of the K2 SPA registry and the Phase-2 file registry.
+    if engine_mode() {
+        return engine_list(names);
+    }
+
+    // Wire-parity path (default): read the live pools via the ioctl backend.
+    let all = pool_names()?;
+
+    if names.is_empty() {
+        if all.is_empty() {
+            println!("no pools available");
+            return Ok(());
+        }
+        let rows = all
+            .iter()
+            .map(|n| wire_row(n))
+            .collect::<Result<Vec<_>>>()?;
+        print!("{}", render_list(&rows));
+        return Ok(());
+    }
+
+    // Named subset: errors in arg order, rows in system order, rc per the
+    // contract above.
+    let wanted: std::collections::HashSet<&String> = names.iter().collect();
+    for n in names {
+        if !all.contains(n) {
+            eprintln!("cannot open '{n}': no such pool");
+        }
+    }
+    let rows: Vec<ListRow> = all
+        .iter()
+        .filter(|n| wanted.contains(n))
+        .map(|n| wire_row(n))
+        .collect::<Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        std::process::exit(1);
+    }
+    print!("{}", render_list(&rows));
+    Ok(())
+}
+
+/// Build a `zpool list` row from the kernel's `ZFS_IOC_POOL_GET_PROPS`
+/// nvlist (each property is an nvlist `{ source, value }`).
+///
+/// Defaults mirror C `zpool_get_prop`: missing numeric props read as their
+/// value-less default (0 → `-` for checkpoint/expandsize), `fragmentation`
+/// defaults to `ZFS_FRAG_INVALID` (`-`), `dedupratio` to 100 (`1.00x`), and
+/// a missing `altroot` renders as `-`.
+fn wire_row(name: &str) -> Result<ListRow> {
+    let props = pool_get_props(name)?;
+    let prop_u64 = |key: &str| props.get_nvlist(key).and_then(|n| n.get_u64("value"));
+    Ok(ListRow {
+        name: name.to_string(),
+        size: prop_u64("size").unwrap_or(0),
+        allocated: prop_u64("allocated").unwrap_or(0),
+        free: prop_u64("free").unwrap_or(0),
+        checkpoint: prop_u64("checkpoint").unwrap_or(0),
+        expandsize: prop_u64("expandsize").unwrap_or(0),
+        fragmentation: prop_u64("fragmentation").unwrap_or(u64::MAX),
+        capacity: prop_u64("capacity").unwrap_or(0),
+        dedupratio: prop_u64("dedupratio").unwrap_or(100),
+        health: prop_u64("health").unwrap_or(VDEV_STATE_HEALTHY),
+        altroot: props
+            .get_nvlist("altroot")
+            .and_then(|n| n.get_string("value"))
+            .map(|s| s.to_string()),
+    })
+}
+
+/// `zpool list` over the engine pools: the union of the K2 SPA registry and
+/// the Phase-2 file registry, with the same name-filter / rc semantics as the
+/// wire path.
+fn engine_list(names: &[String]) -> Result<()> {
+    let root = oxidefs_fuse::engine::default_root();
+    let mut all: Vec<String> = oxidefs_fuse::spa_engine::spa_registered_pools(&root);
+    for p in oxidefs_fuse::engine::registered_pools(&root) {
+        if !all.contains(&p) {
+            all.push(p);
+        }
+    }
+
+    if names.is_empty() {
+        if all.is_empty() {
+            println!("no pools available");
+            return Ok(());
+        }
+        let rows = all
+            .iter()
+            .map(|n| engine_row(&root, n))
+            .collect::<Result<Vec<_>>>()?;
+        print!("{}", render_list(&rows));
+        return Ok(());
+    }
+
+    let wanted: std::collections::HashSet<&String> = names.iter().collect();
+    for n in names {
+        if !all.contains(n) {
+            eprintln!("cannot open '{n}': no such pool");
+        }
+    }
+    let rows: Vec<ListRow> = all
+        .iter()
+        .filter(|n| wanted.contains(n))
+        .map(|n| engine_row(&root, n))
+        .collect::<Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        std::process::exit(1);
+    }
+    print!("{}", render_list(&rows));
+    Ok(())
+}
+
+/// Build a `zpool list` row for an engine-registered pool (K2 SPA first,
+/// then the Phase-2 file engine).
+///
+/// The engine does not track checkpoint / expandsize / fragmentation, so those
+/// render as `-` (C's invalid representation); capacity is derived as
+/// `alloc * 100 / size`; dedup is the default `1.00x`; the pool is `ONLINE`
+/// with no `altroot`.
+fn engine_row(root: &Path, name: &str) -> Result<ListRow> {
+    let (size, allocated, free) = if oxidefs_fuse::spa_engine::spa_pool_registered(root, name) {
+        let pool = oxidefs_fuse::spa_engine::SpaPool::open(root, name)?;
+        let status = pool.status();
+        let size = pool.list_size();
+        let allocated = status.get_u64("allocated").unwrap_or(0);
+        let free = status.get_u64("free").unwrap_or(0);
+        (size, allocated, free)
+    } else {
+        let info = oxidefs_fuse::engine::Pool::open(root, name, Txg::MINIMUM)?.info();
+        (info.size, info.used, info.free)
+    };
+    let capacity = if size == 0 { 0 } else { allocated * 100 / size };
+    Ok(ListRow {
+        name: name.to_string(),
+        size,
+        allocated,
+        free,
+        checkpoint: 0,
+        expandsize: 0,
+        fragmentation: u64::MAX,
+        capacity,
+        dedupratio: 100,
+        health: VDEV_STATE_HEALTHY,
+        altroot: None,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1055,5 +1436,112 @@ mod tests {
         let back: CommandDescriptor = serde_json::from_str(&json).unwrap();
         assert_eq!(back.command, "PoolCreate");
         assert_eq!(back.cmd_num, ZFS_IOC_POOL_CREATE);
+    }
+
+    // ── `zpool list` rendering ──────────────────────────────────────────────
+
+    /// A `zpool list` row pinned to the live `tank` pool's exact values
+    /// (`ZFS_IOC_POOL_GET_PROPS`), used to byte-compare the table.
+    fn tank_row() -> ListRow {
+        ListRow {
+            name: "tank".to_string(),
+            size: 2_013_265_920,
+            allocated: 247_296,
+            free: 2_013_018_624,
+            checkpoint: 0,
+            expandsize: 0,
+            fragmentation: 7,
+            capacity: 0,
+            dedupratio: 100,
+            health: VDEV_STATE_HEALTHY,
+            altroot: Some("/zfs".to_string()),
+        }
+    }
+
+    /// Byte-for-byte match of `render_list` against a live `zpool list tank`
+    /// (nameW = 4, the single pool's name length).
+    #[test]
+    fn render_list_tank_matches_zpool() {
+        let got = render_list(&[tank_row()]);
+        let want = concat!(
+            "NAME   SIZE  ALLOC   FREE  CKPOINT  EXPANDSZ   FRAG    CAP  DEDUP    HEALTH  ALTROOT\n",
+            "tank  1.88G   242K  1.87G        -         -     7%     0%  1.00x    ONLINE  /zfs\n"
+        );
+        assert_eq!(got, want);
+    }
+
+    /// The `NAME` column widens to the longest pool name (`max(4, maxlen)`);
+    /// the numeric columns stay fixed.
+    #[test]
+    fn render_list_name_width_follows_longest_name() {
+        let mut long = tank_row();
+        long.name = "p03abcdefghij".to_string(); // 13 chars
+        let got = render_list(&[long.clone(), tank_row()]);
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines.len(), 3);
+
+        let name_w = 13usize; // max(4, 13)
+        for line in &lines[1..] {
+            // Byte `name_w` is the start of the "  " separator for every row.
+            let ch: Vec<char> = line.chars().collect();
+            assert_eq!(ch[name_w], ' ');
+        }
+        // Long name fills the column exactly; the short one is left-padded.
+        assert_eq!(&lines[1][..name_w], "p03abcdefghij");
+        assert_eq!(&lines[2][..4], "tank");
+        for c in lines[2].chars().skip(4).take(name_w - 4) {
+            assert_eq!(c, ' ');
+        }
+        // The header's `NAME` is padded to the same width.
+        assert_eq!(&lines[0][..4], "NAME");
+        for c in lines[0].chars().skip(4).take(name_w - 4) {
+            assert_eq!(c, ' ');
+        }
+    }
+
+    /// Value formatting (C `zpool_get_prop`): `-` sentinels, percentages,
+    /// the `dedupratio` ×100 → `x` form, and the vdev-state health names.
+    #[test]
+    fn list_value_formats() {
+        assert_eq!(fmt_size(0), "0");
+        assert_eq!(fmt_size(247_296), "242K");
+        assert_eq!(fmt_ckpt(0), "-");
+        assert_eq!(fmt_ckpt(247_296), "242K");
+        assert_eq!(fmt_frag(u64::MAX), "-");
+        assert_eq!(fmt_frag(7), "7%");
+        assert_eq!(fmt_cap(0), "0%");
+        assert_eq!(fmt_cap(42), "42%");
+        assert_eq!(fmt_dedup(100), "1.00x");
+        assert_eq!(fmt_dedup(150), "1.50x");
+        assert_eq!(fmt_dedup(1_234), "12.34x");
+        assert_eq!(fmt_health(7), "ONLINE");
+        assert_eq!(fmt_health(6), "DEGRADED");
+        assert_eq!(fmt_health(5), "FAULTED");
+    }
+
+    /// A pool with no `altroot` renders `-` in the (raw) last column, and a
+    /// `fragmentation` of `u64::MAX` renders `-` in its fixed column.
+    #[test]
+    fn render_list_no_altroot_and_invalid_frag() {
+        let row = ListRow {
+            name: "x".to_string(),
+            size: 2_013_265_920,
+            allocated: 247_296,
+            free: 2_013_018_624,
+            checkpoint: 0,
+            expandsize: 0,
+            fragmentation: u64::MAX,
+            capacity: 0,
+            dedupratio: 100,
+            health: VDEV_STATE_HEALTHY,
+            altroot: None,
+        };
+        let got = render_list(&[row]);
+        // Byte-exact: `FRAG` = `-` (invalid), `ALTROOT` = `-` (raw, last col).
+        let want = concat!(
+            "NAME   SIZE  ALLOC   FREE  CKPOINT  EXPANDSZ   FRAG    CAP  DEDUP    HEALTH  ALTROOT\n",
+            "x     1.88G   242K  1.87G        -         -      -     0%  1.00x    ONLINE  -\n"
+        );
+        assert_eq!(got, want);
     }
 }

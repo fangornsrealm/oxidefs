@@ -626,9 +626,6 @@ pub fn vdev_config_sync(
 // Config generation
 // ─────────────────────────────────────────────────────────────────────
 
-/// Default metaslab shift (OpenZFS `metaslab` default granularity = 20).
-const DEFAULT_METASLAB_SHIFT: u64 = 20;
-
 /// A vdev is a leaf (has a path / device) for config-generation purposes.
 fn is_leaf(vd: &Vdev) -> bool {
     matches!(vd.kind, super::VdevKind::Disk | super::VdevKind::File)
@@ -678,8 +675,12 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
 
     if is_top(vdevs, idx) {
         // The top vdev carries the metaslab / allocatable-space surface.
+        // `metaslab_array` is the MOS metaslab-array object number (arbitrary
+        // per pool; the oracle's happens to be 256) — masked in the label
+        // compare. `metaslab_shift` is the Klaras geometry derived from
+        // `asize` (C `vd->vdev_ms_shift`).
         nv.set_u64("metaslab_array", 0);
-        nv.set_u64("metaslab_shift", DEFAULT_METASLAB_SHIFT);
+        nv.set_u64("metaslab_shift", super::metaslab_shift_for(vd.asize()));
         nv.set_u64("ashift", vd.ashift() as u64);
         nv.set_u64("asize", vd.asize());
         nv.set_u64("min_alloc", min_alloc(vd));
