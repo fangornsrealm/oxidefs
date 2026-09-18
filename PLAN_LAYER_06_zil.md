@@ -160,6 +160,18 @@ I/O-taking methods rather than owned.
 3. **D04 fsync end-to-end (K4):** a write + `fsync` → kill → remount →
    data-present test, on **both** a single and a mirror pool (same-backend
    via the harness). Exercises `commit` → `reset` → `replay` together.
+   — **Done (P0.3).** Engine-level tests in `zfsfs::fs::tests` drive the real
+   `Zfs` (create + write + `fsync` → drop-as-kill → `mount` open-path
+   replay → read-back) over a `spa::PoolExecutor` with one leg (single) or
+   two legs (mirror, `base = 0`), using the ZIL's own production `ZfsReplay`
+   vector — no test fakes:
+   `d04_fsync_kill_remount_single`,
+   `d04_fsync_kill_remount_mirror` (asserts the mirror write-to-all-legs
+   invariant: both legs byte-identical), and
+   `d04_fsync_kill_remount_mirror_survives_leg_death` (a failed leg's reads
+   are served by the surviving leg — the mirror read hook through the whole
+   ZPL + ZIL stack, which a single pool cannot survive). Gate green
+   (627 passed); `no_std` check clean.
 4. **Snapshot path (K5):** confirm `claim` + `suspend`/`resume` are sufficient
    for S01–S03; add `zil_crash` / `zil_header_in_syncing_context` only if the
    snapshot path needs them, and document the omission otherwise.
@@ -227,8 +239,12 @@ I/O-taking methods rather than owned.
    replays, driven through `Tx`/`Objset` rather than test fakes) is
    `dsl::pool::tests::dsl_crash_before_sync_replays_on_reset` (+ the two
    sibling tests above); green (624 passed), `no_std` clean.
-4. Land 0.3 **P0.3** (D04 kill/remount) for single **and** mirror. Gate: K4 D04
-   parity.
+4. Land 0.3 **P0.3** (D04 kill/remount) for single **and** mirror. **Done**
+   — the K4 D04 gate is
+   `zfsfs::fs::tests::d04_fsync_kill_remount_single` / `_mirror` /
+   `_mirror_survives_leg_death` (write + `fsync` → kill → remount →
+   read-back, single + mirror topologies, `PoolExecutor` legs); green
+   (627 passed), `no_std` clean.
 5. Confirm 0.3 **P0.4** (K5 claim/suspend, S01–S03) with the existing
    `claim` + `suspend`/`resume` tests; add `zil_crash` only if required. Gate:
    K5 S01/S02.
