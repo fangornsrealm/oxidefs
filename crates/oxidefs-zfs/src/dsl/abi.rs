@@ -34,6 +34,10 @@ use crate::io::blkptr::BlkPtrRaw;
 /// `DS_FLAG_INCONSISTENT` — the dataset is in an inconsistent (mid-destroy)
 /// state; recovered by `dsl_destroy_inconsistent` on the next pool open.
 pub const DS_FLAG_INCONSISTENT: u64 = 1 << 0;
+/// `DS_FLAG_UNIQUE_ACCURATE` — `ds_unique_bytes` is accurate (C
+/// `dsl_dataset.h`; set on every dataset created at pool version ≥ 9, which
+/// includes a v5000 pool — a C-importable dataset carries it).
+pub const DS_FLAG_UNIQUE_ACCURATE: u64 = 1 << 2;
 /// `DS_CREATE_FLAG_NODIRTY` — create without dirtying space accounting.
 pub const DS_CREATE_FLAG_NODIRTY: u64 = 1 << 24;
 

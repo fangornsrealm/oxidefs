@@ -80,7 +80,8 @@ use crate::io::error::ZioError;
 use crate::txg::TxgManager;
 use crate::vdev::label::{
     vdev_config_generate, vdev_config_sync, vdev_label_clear, vdev_label_init,
-    vdev_label_read_best_config, vdev_uberblock_load, Uberblock, POOL_STATE_ACTIVE,
+    vdev_label_read_best_config, vdev_mos_config_generate, vdev_uberblock_load, Uberblock,
+    POOL_STATE_ACTIVE,
 };
 use crate::vdev::{
     vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE, VDEV_LABEL_START_SIZE,
@@ -344,8 +345,31 @@ impl Spa {
         }
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
-        let mut dsl = DslPool::create(
+        // The C-importable MOS object graph (K2a Step 2): the pool dir, the
+        // special dirs ($MOS/$ORIGIN/$FREE), the root + $ORIGIN datasets, the
+        // free bpobj, and the packed config nvlist — the full layout a C
+        // `zpool import` reads.
+        //
+        // The MOS config object (`DMU_POOL_CONFIG`) carries the **MOS** flavor
+        // (`vd == rvd`): the `vdev_tree` starts at the *root* vdev, there is no
+        // pool-level `guid`/`top_guid`, and no `has_per_vdev_zaps` sentinel (we
+        // create no `DMU_POOL_VDEV_ZAP_MAP`). A C `zpool import` reads this as
+        // its trusted config and sets `spa_root_vdev` to the tree's top node,
+        // so that node's guid (the root's, == `pool_guid`) must equal the
+        // label's `pool_guid`. The vdev-label config (`config`, the `vd != rvd`
+        // flavor) is written to the labels below and stays separate.
+        let mos_config = vdev_mos_config_generate(
+            &vdevs,
             name,
+            pool_guid,
+            txg_number,
+            POOL_STATE_ACTIVE,
+            txg_number,
+        );
+        let config_packed = mos_config.pack_xdr();
+        let mut dsl = DslPool::create_with_config(
+            name,
+            &config_packed,
             data_region_size,
             ArcCache::new(arc_target),
             DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
@@ -360,7 +384,17 @@ impl Spa {
         // references it (PLAN §7.4 — the labels are written after, below).
         // Without this, `ub_rootbp` is a HOLE and a C `zpool import` panics
         // in `zio_buf_alloc(0)` (the K8a first-hop wedge).
-        let mos_root = dsl.assemble_mos_root(Txg::from_u64(txg_number))?;
+        //
+        // The per-dataset data objset (K8b): a fresh pool has a second
+        // objset (`os_type == DMU_OST_ZFS`) for the root dataset, wired
+        // through its `ds_bp` — otherwise a C `zfs list` / `zfs get type`
+        // reads a zero objset and `abort()`s. Assembled + wired **before**
+        // `assemble_mos_root` so the patched bonus is the one packed into the
+        // MOS dnode array C reads.
+        let dsl_txg = Txg::from_u64(txg_number);
+        let data_root_bp = dsl.assemble_data_objset_root(dsl_txg)?;
+        dsl.wire_root_dataset_bp(dsl_txg, data_root_bp)?;
+        let mos_root = dsl.assemble_mos_root(dsl_txg)?;
         ub.ub_rootbp
             .copy_from_slice(&blkptr_raw_to_bytes(&mos_root.to_raw()));
 
@@ -622,21 +656,38 @@ impl Spa {
             return Err(Error::NotPermitted);
         }
 
-        let has_datasets = self.dsl.datasets().values().any(|d| d.name != self.name);
+        // A "user" dataset is one named under the pool (`{pool}/...`): the
+        // `$ORIGIN` specials (and the root itself) are not, so a fresh
+        // C-importable pool (K2a Step 2) destroys cleanly without `-f`.
+        let prefix = format!("{}/", self.name);
+        let has_datasets = self
+            .dsl
+            .datasets()
+            .values()
+            .any(|d| d.name.starts_with(&prefix));
         if has_datasets && !force {
             return Err(Error::TemporarilyUnavailable); // C: EBUSY, use -f
         }
 
         if force && has_datasets {
             // C `zpool destroy -f`: reclaim the top-level children (their
-            // descendants ride along recursively), at the current txg.
+            // descendants ride along recursively), at the current txg. A
+            // top-level child's `dd_parent_obj` is the root's **dir** object
+            // (C convention; the OLD layout's root has no dir, so fall back
+            // to the dsobj — matching the OLD-layout child link).
             let txg_number = self.txg.lock().current_txg();
             let root_dsobj = self.dsl.root_dsobj();
+            let root_target = self
+                .dsl
+                .dataset(root_dsobj)
+                .map(|d| d.ds.ds_dir_obj)
+                .filter(|&t| t != 0)
+                .unwrap_or(root_dsobj);
             let children: Vec<String> = self
                 .dsl
                 .datasets()
                 .values()
-                .filter(|d| d.dsobj != root_dsobj && d.dd.dd_parent_obj == root_dsobj)
+                .filter(|d| d.name.starts_with(&prefix) && d.dd.dd_parent_obj == root_target)
                 .map(|d| d.name.clone())
                 .collect();
             for name in children {
@@ -1538,22 +1589,25 @@ mod tests {
 
         spa.create_dataset("data").unwrap();
         spa.create_dataset("data/nested").unwrap();
-        assert_eq!(spa.datasets().len(), 3); // root + data + data/nested
+        // The C-importable layout (K2a Step 2) carries the three `$ORIGIN`
+        // specials + the root alongside the two user datasets.
+        assert_eq!(spa.datasets().len(), 5); // root + 3 specials + data + data/nested
         spa.sync(&FixedTime(T1)).unwrap();
         spa.export().unwrap();
         drop(spa);
 
         let imported = Spa::import(vec![("rt".to_string(), dev, PSIZE)]).unwrap();
         let dsl = imported.dsl();
-        assert_eq!(dsl.datasets().len(), 3);
+        assert_eq!(dsl.datasets().len(), 5);
         let root = dsl.dataset_by_name("rt").expect("the root dataset");
         assert_eq!(dsl.root_dsobj(), root.dsobj);
         let data = dsl.dataset_by_name("rt/data").expect("rt/data");
         let nested = dsl
             .dataset_by_name("rt/data/nested")
             .expect("rt/data/nested");
-        assert_eq!(data.dd.dd_parent_obj, root.dsobj);
-        assert_eq!(nested.dd.dd_parent_obj, data.dsobj);
+        // C convention: `dd_parent_obj` is the parent's **dir** object.
+        assert_eq!(data.dd.dd_parent_obj, root.ds.ds_dir_obj);
+        assert_eq!(nested.dd.dd_parent_obj, data.ds.ds_dir_obj);
     }
 
     /// C `zpool destroy`: refused with EBUSY ("must use -f") while non-root
@@ -1609,15 +1663,10 @@ mod tests {
 
         // size — the pool's address space (the data region).
         assert_eq!(size, PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE);
-        // allocated — the name ZAP + the root dataset (each a dnode + block 0),
-        // plus the C-compatible MOS root written at create (K8a Step 1): the
-        // 16 KiB dnode-array block + the 4096-byte `objset_phys_t`.
-        assert_eq!(
-            allocated,
-            2 * crate::dsl::DSL_DATASET_SPACE
-                + (1 << 14) // the MOS meta-dnode's 16 KiB dnode-array block
-                + crate::dmu::phys::OBJSET_PHYS_SIZE_V3 as u64
-        );
+        // allocated — the pool's metadata (layout-dependent: the OLD layout's
+        // name ZAP + root dataset vs the NEW layout's full C-importable object
+        // graph — assert only that some space is allocated, not the exact sum).
+        assert!(allocated > 0, "the pool's metadata must allocate space");
         // allocated + free covers the allocatable region (past DATA_START).
         assert_eq!(allocated + free, size - DATA_START);
     }

@@ -66,6 +66,11 @@ pub struct Objset {
     /// The in-memory dnodes: `objid → Arc<Dnode>` (C `os_dnodes`; the shared
     /// dnode every dbuf / tx of the object names — audit §3).
     dnodes: BTreeMap<u64, Arc<Dnode>>,
+    /// The next free object id (C `os_next_alloc`): a monotonic counter,
+    /// **not** derived from the allocated set — C hands out ids one at a
+    /// time (`dmu_objset_next_object` increments `os_next_alloc`), so ids
+    /// claimed but not yet materialized are never re-handed.
+    next_alloc: u64,
     /// Open holds (C `os_hold`).
     holds: AtomicUsize,
 }
@@ -116,6 +121,7 @@ impl Objset {
             id,
             sb,
             dnodes: BTreeMap::new(),
+            next_alloc: DMU_FIRST_OBJECT,
             holds: AtomicUsize::new(0),
         })
     }
@@ -142,12 +148,16 @@ impl Objset {
             id,
             sb,
             dnodes: BTreeMap::new(),
+            next_alloc: DMU_FIRST_OBJECT,
             holds: AtomicUsize::new(0),
         };
         let objects = os.record().objects.clone();
         for (objid, offset) in objects {
             os.load_dnode(objid, offset, arc, txg, executor)?;
         }
+        // Resume the counter past everything loaded (C: `os_next_alloc` is
+        // seeded from the on-disk objects on open).
+        os.next_alloc = os.dnodes.keys().max().map_or(DMU_FIRST_OBJECT, |m| m + 1);
         Ok(os)
     }
 
@@ -387,11 +397,15 @@ impl Objset {
 
     // -- object registry (C `dmu_objset_next_object`) --------------------
 
-    /// The next free object id (C `dmu_objset_next_object`): past the highest
-    /// allocated object (object ids are never reused).
+    /// The next free object id (C `dmu_objset_next_object`): a monotonic
+    /// hand-out — the id is consumed at claim time, so a batch of claims is
+    /// never repeated even before any object is materialized (object ids are
+    /// never reused).
     #[must_use]
-    pub fn next_object(&self) -> u64 {
-        self.dnodes.keys().max().map_or(DMU_FIRST_OBJECT, |m| m + 1)
+    pub fn next_object(&mut self) -> u64 {
+        let next = self.next_alloc;
+        self.next_alloc = next + 1;
+        next
     }
 
     /// Whether object `objid` exists in this objset — held in memory or
@@ -400,6 +414,37 @@ impl Objset {
     #[must_use]
     pub fn contains_object(&self, objid: u64) -> bool {
         self.dnodes.contains_key(&objid) || self.record().objects.contains_key(&objid)
+    }
+
+    /// Read object `objid`'s bonus bytes (C `dnode_get_bonus` — the `sa` read
+    /// the DSL layer's dir / dataset records live in): the `dn_bonuslen` valid
+    /// bytes, loaded into memory first if the object is durable but not yet
+    /// held.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a read failure.
+    pub fn bonus(
+        &mut self,
+        objid: u64,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<Vec<u8>> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self.dnodes.get(&objid).expect("dnode present").clone();
+        let phys = dn.phys();
+        let len = phys.dn_bonuslen as usize;
+        Ok(phys.bonus()[..len].to_vec())
     }
 
     // -- statistics (C `dmu_objset_stats`) -------------------------------
@@ -621,7 +666,7 @@ mod tests {
 
     #[test]
     fn create_registers_the_objset() {
-        let os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
         assert_eq!(os.id(), 1);
         assert_eq!(os.blocksize(), DBLKSZ);
         assert_eq!(os.object_count(), 0);

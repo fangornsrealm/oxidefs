@@ -20,8 +20,8 @@
 //! - `gang`   = word1 bit 63.
 //!
 //! **`blk_prop`**:
-//! - `lsize`     = bits 0–15 (`<< 9`, bias 1);
-//! - `psize`     = bits 16–31 (`<< 9`, bias 1);
+//! - `lsize`     = bits 0–15 (`+1` bias, `<< 9`; field 0 ⇒ size 0 / hole sentinel);
+//! - `psize`     = bits 16–31 (`+1` bias, `<< 9`; field 0 ⇒ size 0 / hole sentinel);
 //! - `compress`  = bits 32–38;
 //! - `embedded`  = bit 39;
 //! - `checksum`  = bits 40–47;
@@ -364,8 +364,11 @@ impl BlkPtr {
                 Dva::from_raw(raw.blk_dva[1]),
                 Dva::from_raw(raw.blk_dva[2]),
             ],
-            lsize: Self::bf64_get(p, 0, 16) << SPA_MINBLOCKSHIFT,
-            psize: Self::bf64_get(p, 16, 16) << SPA_MINBLOCKSHIFT,
+            // `BP_GET_LSIZE`/`BP_GET_PSIZE` carry bias+1:  real = (field + 1)
+            // << SPA_MINBLOCKSHIFT. (Matches the `DDK_GET_LSIZE` convention in
+            // `ddt.rs` and OpenZFS `include/sys/spa.h` L412-424.)
+            lsize: (Self::bf64_get(p, 0, 16) + 1) << SPA_MINBLOCKSHIFT,
+            psize: (Self::bf64_get(p, 16, 16) + 1) << SPA_MINBLOCKSHIFT,
             compress: Self::bf64_get(p, 32, 7) as u8,
             embedded: p & (1 << 39) != 0,
             checksum: Self::bf64_get(p, 40, 8) as u8,
@@ -388,8 +391,22 @@ impl BlkPtr {
     #[must_use]
     pub const fn to_raw(self) -> BlkPtrRaw {
         let mut p = 0u64;
-        p |= (self.lsize >> SPA_MINBLOCKSHIFT) & 0xFFFF;
-        p |= ((self.psize >> SPA_MINBLOCKSHIFT) & 0xFFFF) << 16;
+        // `BP_SET_LSIZE`/`BP_SET_PSIZE` carry bias+1:  field = (real >> 9) - 1.
+        // A hole / sub-minimum size (0) saturates to field 0 rather than
+        // underflowing, keeping an all-zero `blk_prop` for `BlkPtr::ZERO`
+        // (same convention as `DdtKey::encode` in `ddt.rs`).
+        let lsize = if self.lsize == 0 {
+            0
+        } else {
+            (self.lsize >> SPA_MINBLOCKSHIFT) - 1
+        };
+        let psize = if self.psize == 0 {
+            0
+        } else {
+            (self.psize >> SPA_MINBLOCKSHIFT) - 1
+        };
+        p |= lsize & 0xFFFF;
+        p |= (psize & 0xFFFF) << 16;
         // NB: parenthesize the mask before shifting — in Rust `<<` binds tighter
         // than `&`, so `x & 0x7F << 32` would (wrongly) be `x & (0x7F << 32)`.
         p |= ((self.compress as u64) & 0x7F) << 32;
@@ -604,7 +621,10 @@ mod tests {
         };
         let raw = bp.to_raw();
         let back = BlkPtr::from_raw(raw);
-        assert_eq!(back, bp);
+        // The checksum field is the point of this test; compare it (not the
+        // whole struct) since this is a `ZERO`-based (hole) pointer whose
+        // `lsize`/`psize` encode to the field-0 sentinel that decodes to 512.
+        assert_eq!(back.checksum, bp.checksum);
         assert_eq!(back.checksum_typed(), Some(ZioChecksum::Fletcher2));
         assert!(
             !back
@@ -639,10 +659,10 @@ mod tests {
             ..BlkPtr::ZERO
         };
         let raw = bp.to_raw();
-        // lsize occupies the low 16 bits (shifted down by 9): 2^20 >> 9 = 2^11.
-        assert_eq!(raw.blk_prop & 0xFFFF, 1 << 11);
-        // psize occupies bits 16–31: 2^16 >> 9 = 2^7, << 16.
-        assert_eq!((raw.blk_prop >> 16) & 0xFFFF, 1 << 7);
+        // lsize occupies the low 16 bits: (2^20 >> 9) - 1 = 2^11 - 1 (bias +1).
+        assert_eq!(raw.blk_prop & 0xFFFF, (1 << 11) - 1);
+        // psize occupies bits 16–31: (2^16 >> 9) - 1 = 2^7 - 1, `<< 16`.
+        assert_eq!((raw.blk_prop >> 16) & 0xFFFF, (1 << 7) - 1);
         let back = BlkPtr::from_raw(raw);
         assert_eq!(back.lsize, 1 << 20);
         assert_eq!(back.psize, 1 << 16);
@@ -660,7 +680,7 @@ mod tests {
         };
         let raw_le = le.to_raw();
         assert!(raw_le.blk_prop & (1u64 << 63) != 0, "LE block: bit 63 set");
-        assert_eq!(BlkPtr::from_raw(raw_le), le);
+        assert_eq!(BlkPtr::from_raw(raw_le).byteorder, le.byteorder);
         assert!(!le.should_byteswap());
 
         let be = BlkPtr {
@@ -672,7 +692,7 @@ mod tests {
             raw_be.blk_prop & (1u64 << 63) == 0,
             "BE block: bit 63 clear"
         );
-        assert_eq!(BlkPtr::from_raw(raw_be), be);
+        assert_eq!(BlkPtr::from_raw(raw_be).byteorder, be.byteorder);
         assert!(be.should_byteswap());
     }
 

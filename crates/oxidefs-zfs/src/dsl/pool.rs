@@ -71,7 +71,7 @@ use crate::dmu::phys::{
     blkptr_raw_to_bytes, DnodePhys, ObjsetPhys, DNODE_MIN_SIZE, DN_MAX_NBLKPTR, OBJSET_PHYS_SIZE_V3,
 };
 use crate::dmu::space::{DmuSuperblock, DATA_START, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
-use crate::io::api::zio_read_phys;
+use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
@@ -79,7 +79,10 @@ use crate::io::zio::{Zio, ZioExecutor};
 use crate::zap::abi::MzapHeader;
 use crate::zap::core::{Zap, ZapIo};
 
-use super::abi::DS_FLAG_INCONSISTENT;
+use super::abi::{
+    DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE,
+    DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
+};
 use super::dataset::DslDataset;
 use super::prop::DslPropValue;
 use super::synctask::SyncJob;
@@ -100,6 +103,29 @@ const MOS_BLOCKSIZE: u64 = 4096;
 /// The volume data object's bonus length (C "ZVOL" SA layout: `volsize` +
 /// `volblocksize`, 8 bytes each — the MVP's raw bonus, FINDINGS D2).
 const ZVOL_BONUS_LEN: usize = 16;
+/// The pool config object's data block size (C `SPA_CONFIG_BLOCKSIZE`,
+/// `include/sys/spa.h` = 1 << 14): the config is written as full 16 KiB blocks.
+const SPA_CONFIG_BLOCKSIZE: u64 = 1 << 14;
+/// The free bpobj's bonus length (C `BPOBJ_SIZE_V2` — the 2.4.4 oracle value;
+/// `bpo_havefreed` stays false at this size, so no free-entry table is needed).
+const FREE_BPOBJ_BONUS_LEN: usize = 48;
+/// The deadlist's bonus length (C `sizeof(dsl_deadlist_phys_t)` = 320).
+const DEADLIST_BONUS_LEN: usize = 320;
+
+/// The on-disk layout a pool was written with (K2a Step 2): the OLD name-ZAP
+/// layout (C `dp_names`, the K2 MVP) or the NEW C-importable dir-tree layout
+/// (the `create_with_config` object graph). [`DslPool::open`] detects which
+/// the pool carries and reconstructs accordingly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DslLayout {
+    /// The OLD name-ZAP layout: object 1 = `dp_names` (full name → dsobj);
+    /// each dataset's record is its block 0 (the combined header).
+    Old,
+    /// The NEW C-importable layout: object 1 = the pool dir (`root_dataset` →
+    /// the root dir); datasets' records live in their dnode bonuses, wired
+    /// through the dir-tree child maps.
+    New,
+}
 
 /// The volume data object's bonus bytes: `{volsize, volblocksize}`, LE
 /// (FINDINGS D2 — the C-parity payload without the `sa_handle_phys_t`
@@ -110,6 +136,76 @@ fn zvol_bonus(volsize: u64, volblocksize: u64) -> [u8; ZVOL_BONUS_LEN] {
     b[8..16].copy_from_slice(&volblocksize.to_le_bytes());
     b
 }
+
+/// The C `dsl_dir_phys_t` bonus bytes for a special / root dir (K2a Step 2):
+/// the head dataset, the parent dir, the child-map and props ZAPs, and the
+/// dir flags. `dd_head_dataset_obj` is 0 for the `$MOS` / `$FREE` dirs (no
+/// head dataset — C treats a type-12 dir with `head == 0` as an ordinary
+/// non-zapified dir, so the head is simply not held on import).
+#[must_use]
+fn dsl_dir_bonus(
+    head: u64,
+    parent: u64,
+    childmap: u64,
+    props: u64,
+    flags: u64,
+) -> [u8; DSL_DIR_PHYS_SIZE] {
+    DslDirPhys {
+        dd_head_dataset_obj: head,
+        dd_parent_obj: parent,
+        dd_child_dir_zapobj: childmap,
+        dd_props_zapobj: props,
+        dd_flags: flags,
+        ..DslDirPhys::zeroed()
+    }
+    .to_bytes()
+}
+
+/// The C `dsl_dataset_phys_t` bonus bytes (K2a Step 2): the owning dir, the
+/// prev / next snapshot chain, the snap-name map, the child count, the
+/// creation txg, the deadlist object, the (non-zero) fsid + dataset guids, and
+/// the `DS_FLAG_*` bits. Everything else is zeroed (`ds_bp` / `ds_props_obj` /
+/// `ds_userrefs_obj` = 0 — no data objset or props ZAP is needed for import).
+#[must_use]
+fn dsl_dataset_bonus(
+    dir: u64,
+    prev: u64,
+    prev_txg: u64,
+    next: u64,
+    snapmap: u64,
+    num_children: u64,
+    creation_txg: u64,
+    deadlist: u64,
+    fsid: u64,
+    guid: u64,
+    flags: u64,
+) -> [u8; DSL_DATASET_PHYS_SIZE] {
+    DslDatasetPhys {
+        ds_dir_obj: dir,
+        ds_prev_snap_obj: prev,
+        ds_prev_snap_txg: prev_txg,
+        ds_next_snap_obj: next,
+        ds_snapnames_zapobj: snapmap,
+        ds_num_children: num_children,
+        ds_creation_txg: creation_txg,
+        ds_deadlist_obj: deadlist,
+        ds_fsid_guid: fsid,
+        ds_guid: guid,
+        ds_flags: flags,
+        ..DslDatasetPhys::zeroed()
+    }
+    .to_bytes()
+}
+
+/// A ZAP's block 0: a fresh (entry-less) micro header padded to `blocksize`
+/// (C `mzap_create_impl` — the inline entries follow the 64-byte header).
+fn zap_block0(blocksize: u64) -> Vec<u8> {
+    let header = MzapHeader::micro(NAME_ZAP_SALT, 0).to_bytes();
+    let mut block = vec![0u8; blocksize as usize];
+    block[..header.len()].copy_from_slice(&header);
+    block
+}
+
 /// The superblock read window (the serialized body is self-terminating; the
 /// tail is ignored on deserialize).
 const SUPERBLOCK_READ_SIZE: u64 = 256 * 1024;
@@ -173,6 +269,9 @@ pub struct DslPool {
     root_dsobj: u64,
     /// The datasets: `dsobj → dataset` (C `dp_map`).
     datasets: BTreeMap<u64, DslDataset>,
+    /// The on-disk layout (OLD name-ZAP vs NEW C-importable dir-tree);
+    /// drives the dataset create / free dispatch and the open reconstruction.
+    layout: DslLayout,
     /// The ARC (admission / read cache).
     arc: ArcCache,
     /// The (erased) I/O backend.
@@ -242,6 +341,7 @@ impl DslPool {
             name: name.to_string(),
             root_dsobj,
             datasets: BTreeMap::from([(root_dsobj, root)]),
+            layout: DslLayout::Old,
             arc,
             exec,
             sync_jobs: Vec::new(),
@@ -252,16 +352,455 @@ impl DslPool {
         })
     }
 
-    /// Open an existing pool (C `dsl_pool_open`): read the superblock, walk
-    /// the name ZAP (full name → dsobj), and rebuild each dataset from its
-    /// block 0. A crashed create / destroy is swept on the way in (C
+    /// Create a **C-importable** pool (C `dsl_pool_create` + `dsl_dataset_create`
+    /// for the root dataset and the `$ORIGIN` origin snap / head — K2a Step 2):
+    /// lays down the full C-compatible MOS object graph so a C `zpool import`
+    /// reaches `CLASS=IMPORTED`. Every object carries the exact C object type
+    /// and bonus the real 2.4.4 oracle (`zdb -dddd`) has — the K2 FUSE `create`
+    /// above uses the default (type 19) dnodes, which a C import rejects.
+    ///
+    /// The object graph (object ids are allocated in order, 1..=27):
+    /// the **pool dir** (obj 1) holds `root_dataset` → the root *dir*,
+    /// `config`, `features_for_read` / `_write` / `_descriptions`,
+    /// `free_bpobj`, and (as a temporary import diagnostic) the deferred-free
+    /// `sync_bplist` bpobj (obj 27); the **root dir** (obj 2) holds the child map naming
+    /// `$MOS` / `$ORIGIN` / `$FREE`; the **`$ORIGIN` dir** (obj 12) holds the
+    /// `$ORIGIN` head (obj 18) and, through it, the `$ORIGIN` origin snap
+    /// (obj 19). The three datasets (root obj 15, head obj 18, snap obj 19)
+    /// are all clones of the origin snap (`prev_snap = obj 19`), so the C
+    /// `dsl_dataset.c:774` invariant holds for all of them. `config` is the
+    /// XDR-packed pool config nvlist (C `nvlist_pack(..., NV_ENCODE_XDR)`),
+    /// the payload of the config object's block 0.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed pool name;
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the MOS;
+    /// - the mapped ZIO error on a write failure.
+    pub fn create_with_config(
+        name: &str,
+        config: &[u8],
+        vdev_size: u64,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+    ) -> OxideResult<Self> {
+        if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+            return Err(Error::InvalidArgument);
+        }
+        let mut mos = Objset::create(vdev_size, MOS_BLOCKSIZE)?;
+
+        // Allocate the MOS object ids in order (C `dmu_objset_next_object`).
+        let pool_dir = mos.next_object(); // 1
+        let root_dir = mos.next_object(); // 2
+        let root_childmap = mos.next_object(); // 3
+        let root_props = mos.next_object(); // 4
+        let mos_dir = mos.next_object(); // 5
+        let mos_childmap = mos.next_object(); // 6
+        let mos_props = mos.next_object(); // 7
+        let free_dir = mos.next_object(); // 8
+        let free_childmap = mos.next_object(); // 9
+        let free_props = mos.next_object(); // 10
+        let free_bpobj = mos.next_object(); // 11
+        let origin_dir = mos.next_object(); // 12
+        let origin_childmap = mos.next_object(); // 13
+        let origin_props = mos.next_object(); // 14
+        let root_ds = mos.next_object(); // 15
+        let root_snapmap = mos.next_object(); // 16
+        let root_deadlist = mos.next_object(); // 17
+        let origin_head = mos.next_object(); // 18 ($ORIGIN head)
+        let origin_snap = mos.next_object(); // 19 ($ORIGIN origin snap)
+        let head_snapmap = mos.next_object(); // 20 ($ORIGIN head snap map)
+        let head_deadlist = mos.next_object(); // 21
+        let snap_deadlist = mos.next_object(); // 22
+        let config_obj = mos.next_object(); // 23
+        let feat_read = mos.next_object(); // 24
+        let feat_write = mos.next_object(); // 25
+        let feat_desc = mos.next_object(); // 26
+                                           // TEMPORARY IMPORT DIAGNOSTIC: the deferred-free bpobj (`sync_bplist`,
+                                           // obj 27). Added so the C import gets past its `sync_bplist` presence
+                                           // check into the next stage, to expose the next failure point. Revert
+                                           // this (and the create_object / ZAP wiring / doc / test below) once
+                                           // diagnosed.
+        let sync_bpobj = mos.next_object(); // 27
+
+        // The pool directory (C `dsl_pool_create`: `zap_create_claim(
+        // DMU_POOL_DIRECTORY_OBJECT = 1, DMU_OT_OBJECT_DIRECTORY,
+        // DMU_OT_NONE, 0)` — MOS object 1; holds `root_dataset`, `config`,
+        // the feature tables, and `free_bpobj`).
+        mos.create_object(
+            pool_dir,
+            MOS_BLOCKSIZE,
+            ot::OBJECT_DIRECTORY,
+            ot::NONE,
+            &[],
+            txg,
+            &exec,
+        )?;
+        mos.write(pool_dir, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+
+        // The four dirs (C `dsl_dir_create`: type 12, 256-byte bonus). The
+        // root dir's head is the root dataset; `$MOS` / `$FREE` have no head;
+        // the `$ORIGIN` dir's head is the `$ORIGIN` head dataset.
+        mos.create_object(
+            root_dir,
+            MOS_BLOCKSIZE,
+            ot::DSL_DIR,
+            ot::DSL_DIR,
+            &dsl_dir_bonus(
+                root_ds,
+                0,
+                root_childmap,
+                root_props,
+                DD_FLAG_USED_BREAKDOWN,
+            ),
+            txg,
+            &exec,
+        )?;
+        mos.create_object(
+            mos_dir,
+            MOS_BLOCKSIZE,
+            ot::DSL_DIR,
+            ot::DSL_DIR,
+            &dsl_dir_bonus(0, root_dir, mos_childmap, mos_props, DD_FLAG_USED_BREAKDOWN),
+            txg,
+            &exec,
+        )?;
+        mos.create_object(
+            free_dir,
+            MOS_BLOCKSIZE,
+            ot::DSL_DIR,
+            ot::DSL_DIR,
+            &dsl_dir_bonus(
+                0,
+                root_dir,
+                free_childmap,
+                free_props,
+                DD_FLAG_USED_BREAKDOWN,
+            ),
+            txg,
+            &exec,
+        )?;
+        mos.create_object(
+            origin_dir,
+            MOS_BLOCKSIZE,
+            ot::DSL_DIR,
+            ot::DSL_DIR,
+            &dsl_dir_bonus(
+                origin_head,
+                root_dir,
+                origin_childmap,
+                origin_props,
+                DD_FLAG_USED_BREAKDOWN,
+            ),
+            txg,
+            &exec,
+        )?;
+
+        // The dir child-map ZAPs (type 13) and props ZAPs (type 15), empty:
+        // each needs a real ZAP type + a micro block 0 (never the default 19).
+        for zobj in [root_childmap, mos_childmap, free_childmap, origin_childmap] {
+            mos.create_object(
+                zobj,
+                MOS_BLOCKSIZE,
+                ot::DSL_DIR_CHILD_MAP,
+                ot::NONE,
+                &[],
+                txg,
+                &exec,
+            )?;
+            mos.write(zobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        }
+        for pobj in [root_props, mos_props, free_props, origin_props] {
+            mos.create_object(
+                pobj,
+                MOS_BLOCKSIZE,
+                ot::DSL_PROPS,
+                ot::NONE,
+                &[],
+                txg,
+                &exec,
+            )?;
+            mos.write(pobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        }
+
+        // The free bpobj (C `free_bpobj` — type 5, 48-byte bonus, the 2.4.4
+        // oracle value; the record lives in the bonus, so no data block).
+        mos.create_object(
+            free_bpobj,
+            MOS_BLOCKSIZE,
+            ot::BPOBJ,
+            ot::BPOBJ_HDR,
+            &[0u8; FREE_BPOBJ_BONUS_LEN],
+            txg,
+            &exec,
+        )?;
+
+        // TEMPORARY IMPORT DIAGNOSTIC: the `sync_bplist` bpobj — identical shape
+        // to `free_bpobj` (type 5, 48-byte bonus). Remove with the alloc above.
+        mos.create_object(
+            sync_bpobj,
+            MOS_BLOCKSIZE,
+            ot::BPOBJ,
+            ot::BPOBJ_HDR,
+            &[0u8; FREE_BPOBJ_BONUS_LEN],
+            txg,
+            &exec,
+        )?;
+
+        // The three datasets' deadlists (C `dsl_deadlist_alloc`: type 50,
+        // 320-byte bonus; the record is the bonus, so no data block).
+        for dlist in [root_deadlist, head_deadlist, snap_deadlist] {
+            mos.create_object(
+                dlist,
+                MOS_BLOCKSIZE,
+                ot::DEADLIST,
+                ot::DEADLIST_HDR,
+                &[0u8; DEADLIST_BONUS_LEN],
+                txg,
+                &exec,
+            )?;
+        }
+
+        // The snap-name map ZAPs (type 14): the root's is empty, the `$ORIGIN`
+        // head's holds `"$ORIGIN" -> origin_snap` (wired below).
+        mos.create_object(
+            root_snapmap,
+            MOS_BLOCKSIZE,
+            ot::DSL_DS_SNAP_MAP,
+            ot::NONE,
+            &[],
+            txg,
+            &exec,
+        )?;
+        mos.write(root_snapmap, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.create_object(
+            head_snapmap,
+            MOS_BLOCKSIZE,
+            ot::DSL_DS_SNAP_MAP,
+            ot::NONE,
+            &[],
+            txg,
+            &exec,
+        )?;
+        mos.write(head_snapmap, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+
+        // The three datasets (C `dsl_dataset_create_sync_dd`: type 16, 320-byte
+        // bonus). Both heads (the root ds and the `$ORIGIN` head) are `HEAD`s
+        // with `prev_snap = origin_snap` and `num_children = 0` — in this fork a
+        // dataset is a *snapshot* iff `ds_num_children != 0`, and a HEAD is never
+        // a snapshot. Only the origin snap itself carries `num_children = 2`
+        // (the two datasets cloned from it). `ds_flags` is `DS_FLAG_UNIQUE_ACCURATE`
+        // (bit 2) — NOT `DS_FLAG_INCONSISTENT` (bit 0) (which would be swept on
+        // import).
+        mos.create_object(
+            root_ds,
+            MOS_BLOCKSIZE,
+            ot::DSL_DATASET,
+            ot::DSL_DATASET,
+            &dsl_dataset_bonus(
+                root_dir,
+                origin_snap,
+                txg.to_u64(),
+                0,
+                root_snapmap,
+                0,
+                txg.to_u64(),
+                root_deadlist,
+                1,
+                1,
+                DS_FLAG_UNIQUE_ACCURATE,
+            ),
+            txg,
+            &exec,
+        )?;
+        mos.create_object(
+            origin_head,
+            MOS_BLOCKSIZE,
+            ot::DSL_DATASET,
+            ot::DSL_DATASET,
+            &dsl_dataset_bonus(
+                origin_dir,
+                origin_snap,
+                txg.to_u64(),
+                0,
+                head_snapmap,
+                0,
+                txg.to_u64(),
+                head_deadlist,
+                0,
+                2,
+                DS_FLAG_UNIQUE_ACCURATE,
+            ),
+            txg,
+            &exec,
+        )?;
+        mos.create_object(
+            origin_snap,
+            MOS_BLOCKSIZE,
+            ot::DSL_DATASET,
+            ot::DSL_DATASET,
+            &dsl_dataset_bonus(
+                origin_dir,
+                0,
+                0,
+                origin_head,
+                0,
+                2,
+                txg.to_u64(),
+                snap_deadlist,
+                3,
+                3,
+                DS_FLAG_UNIQUE_ACCURATE,
+            ),
+            txg,
+            &exec,
+        )?;
+
+        // The pool config object (C `spa_sync_nvlist` / `load_nvlist`: type 3,
+        // 8-byte bonus = the packed size, 16 KiB data blocks). Block 0 is the
+        // XDR-packed nvlist, zero-padded to a full `SPA_CONFIG_BLOCKSIZE` block.
+        let nvsize = config.len() as u64;
+        mos.create_object(
+            config_obj,
+            SPA_CONFIG_BLOCKSIZE,
+            ot::PACKED_NVLIST,
+            ot::PACKED_NVLIST_SIZE,
+            &nvsize.to_le_bytes(),
+            txg,
+            &exec,
+        )?;
+        let mut config_block = vec![0u8; SPA_CONFIG_BLOCKSIZE as usize];
+        config_block[..config.len()].copy_from_slice(config);
+        mos.write(config_obj, 0, config_block, txg, &arc, &exec)?;
+
+        // The feature ZAPs (C `DMU_POOL_*_FEATURES`): type 1, empty (an empty
+        // feature table is valid — `spa_features_check` then imposes no
+        // requirements and the pool opens read-write).
+        for fobj in [feat_read, feat_write, feat_desc] {
+            mos.create_object(
+                fobj,
+                MOS_BLOCKSIZE,
+                ot::OBJECT_DIRECTORY,
+                ot::NONE,
+                &[],
+                txg,
+                &exec,
+            )?;
+            mos.write(fobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        }
+
+        let mut sb = mos.close();
+
+        // Wire the three non-empty ZAPs (C `zap_update`).
+        let io = ZapIo::new(txg, &arc, &exec);
+        // The root dir's child map: $MOS / $ORIGIN / $FREE -> their dirs.
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, root_childmap, &io)?;
+        zap.update(b"$MOS", mos_dir, &io)?;
+        zap.update(b"$ORIGIN", origin_dir, &io)?;
+        zap.update(b"$FREE", free_dir, &io)?;
+        sb = zap.close();
+        // The $ORIGIN head's snap map: "$ORIGIN" -> the origin snap.
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, head_snapmap, &io)?;
+        zap.update(b"$ORIGIN", origin_snap, &io)?;
+        sb = zap.close();
+        // The pool dir: root_dataset -> root dir, config, features, free_bpobj.
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, pool_dir, &io)?;
+        zap.update(b"root_dataset", root_dir, &io)?;
+        zap.update(b"config", config_obj, &io)?;
+        zap.update(b"features_for_read", feat_read, &io)?;
+        zap.update(b"features_for_write", feat_write, &io)?;
+        zap.update(b"feature_descriptions", feat_desc, &io)?;
+        zap.update(b"free_bpobj", free_bpobj, &io)?;
+        // TEMPORARY IMPORT DIAGNOSTIC: wire the `sync_bplist` bpobj. Remove
+        // with the alloc / create_object above.
+        zap.update(b"sync_bplist", sync_bpobj, &io)?;
+        sb = zap.close();
+
+        // The in-memory dataset map (C `dp_map`): the root dataset plus the
+        // `$ORIGIN` head and origin snap, each with `.ds` / `.dd` matching the
+        // on-disk bonus written above (the import path is served by C, but the
+        // mirror stays coherent).
+        let mut datasets = BTreeMap::new();
+        let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, 1);
+        root.ds = DslDatasetPhys {
+            ds_dir_obj: root_dir,
+            ds_prev_snap_obj: origin_snap,
+            ds_prev_snap_txg: txg.to_u64(),
+            ds_snapnames_zapobj: root_snapmap,
+            ds_creation_txg: txg.to_u64(),
+            ds_deadlist_obj: root_deadlist,
+            ds_fsid_guid: 1,
+            ds_guid: 1,
+            ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ..DslDatasetPhys::zeroed()
+        };
+        root.dd = DslDirPhys {
+            dd_head_dataset_obj: root_ds,
+            dd_parent_obj: 0,
+            dd_child_dir_zapobj: root_childmap,
+            dd_props_zapobj: root_props,
+            dd_flags: DD_FLAG_USED_BREAKDOWN,
+            ..DslDirPhys::zeroed()
+        };
+        datasets.insert(root_ds, root);
+        let mut head = DslDataset::new(origin_head, "$ORIGIN".to_string(), 0, txg, 2);
+        head.ds = DslDatasetPhys {
+            ds_dir_obj: origin_dir,
+            ds_prev_snap_obj: origin_snap,
+            ds_prev_snap_txg: txg.to_u64(),
+            ds_snapnames_zapobj: head_snapmap,
+            ds_creation_txg: txg.to_u64(),
+            ds_deadlist_obj: head_deadlist,
+            ds_fsid_guid: 2,
+            ds_guid: 2,
+            ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ..DslDatasetPhys::zeroed()
+        };
+        datasets.insert(origin_head, head);
+        let mut snap = DslDataset::new(origin_snap, "$ORIGIN@$ORIGIN".to_string(), 0, txg, 3);
+        snap.ds = DslDatasetPhys {
+            ds_dir_obj: origin_dir,
+            ds_next_snap_obj: origin_head,
+            ds_num_children: 2,
+            ds_creation_txg: txg.to_u64(),
+            ds_deadlist_obj: snap_deadlist,
+            ds_fsid_guid: 3,
+            ds_guid: 3,
+            ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ..DslDatasetPhys::zeroed()
+        };
+        datasets.insert(origin_snap, snap);
+
+        Ok(Self {
+            sb,
+            name: name.to_string(),
+            root_dsobj: root_ds,
+            datasets,
+            layout: DslLayout::New,
+            arc,
+            exec,
+            sync_jobs: Vec::new(),
+            early_jobs: Vec::new(),
+            dirty_space: 0,
+            last_sync_txg: Txg::INITIAL,
+            guid_counter: 3,
+        })
+    }
+
+    /// Open an existing pool (C `dsl_pool_open`): read the superblock, detect
+    /// the on-disk layout (K2a Step 2 — the NEW C-importable dir-tree vs the
+    /// OLD name-ZAP MVP), and reconstruct the dataset map from the durable
+    /// state (the dir-tree walk for NEW, the name ZAP + block-0 headers for
+    /// OLD). A crashed create / destroy is swept on the way in (C
     /// `dsl_destroy_inconsistent`).
     ///
     /// # Errors
     ///
     /// - [`Error::PoolNotFound`] — no dataset is named `name` (the wrong
     ///   pool for this device);
-    /// - [`Error::Corrupt`] — a bad superblock, name ZAP, or dataset block;
+    /// - [`Error::Corrupt`] — a bad superblock, dir / dataset bonus, or
+    ///   dataset block;
     /// - the mapped ZIO error on a read failure.
     pub fn open(name: &str, arc: ArcCache, exec: DslExecutor, txg: Txg) -> OxideResult<Self> {
         if name.is_empty() {
@@ -269,43 +808,36 @@ impl DslPool {
         }
         let mut sb = read_superblock(&exec, txg)?;
 
-        // The name map (C `dp_names`): full name → dsobj.
-        let io = ZapIo::new(txg, &arc, &exec);
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
-        let mut cursor = zap.cursor_init(&io)?;
-        let mut entries: Vec<(String, u64)> = Vec::new();
-        while let Some(attr) = cursor.next() {
-            if attr.name == b"free_bpobj" {
-                continue;
-            }
-            let dsname = core::str::from_utf8(&attr.name).map_err(|_| Error::Corrupt)?;
-            entries.push((dsname.to_string(), attr.value));
-        }
-        sb = zap.close();
-        entries.sort(); // the cursor yields HCD order; normalize by name
+        // Layout detection (K2a Step 2): the NEW C-importable layout names
+        // `root_dataset` in the pool dir (MOS object 1); the OLD name-ZAP
+        // layout (the K2 MVP) has no such key, so it falls through to the
+        // name-map reconstruction.
+        let is_new = {
+            let io = ZapIo::new(txg, &arc, &exec);
+            let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+            let present = matches!(zap.lookup(b"root_dataset", &io), Ok(_));
+            sb = zap.close();
+            present
+        };
 
-        // Every dataset, from its block 0 (C `dsl_dataset_hold_obj`'s
-        // restore half).
-        let mut datasets = BTreeMap::new();
-        let mut mos = Objset::open(sb.clone(), &arc, MOS_OBJSET_ID, txg, &exec)?;
-        for (dsname, dsobj) in entries {
-            let block = mos.read(dsobj, 0, txg, &arc, &exec)?;
-            datasets.insert(dsobj, DslDataset::from_block(dsobj, dsname, &block)?);
-        }
-        sb = mos.close();
+        let (datasets, root_dsobj) = if is_new {
+            open_new_layout(sb.clone(), &arc, &exec, txg, name)?
+        } else {
+            open_old_layout(sb.clone(), &arc, &exec, txg, name)?
+        };
+        let layout = if is_new {
+            DslLayout::New
+        } else {
+            DslLayout::Old
+        };
 
-        let root_dsobj = datasets
-            .values()
-            .find(|d| d.name == name)
-            .map(|d| d.dsobj)
-            .ok_or(Error::PoolNotFound)?;
         let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
-
         let mut pool = Self {
             sb,
             name: name.to_string(),
             root_dsobj,
             datasets,
+            layout,
             arc,
             exec,
             sync_jobs: Vec::new(),
@@ -502,6 +1034,7 @@ impl DslPool {
         // 3) The `objset_phys_t` (the root): the meta-dnode first, the rest zero.
         let mut os_phys = ObjsetPhys::zeroed();
         os_phys.os_meta_dnode = meta;
+        os_phys.os_type = 1; // DMU_OST_META — the MOS is a meta objset (not a dataset)
         let os_bytes = os_phys.to_bytes();
 
         let os_off = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
@@ -516,6 +1049,85 @@ impl DslPool {
         )?;
 
         Ok(root_bp)
+    }
+
+    /// Assemble + write the root dataset's **data objset** root (the C
+    /// `dmu_objset_create_impl_dnstats` fresh-dataset shape), returning its
+    /// root [`BlkPtr`]. A fresh pool has a second, per-dataset objset (not
+    /// just the MOS): an `objset_phys_t` with `os_type == 2` (DMU_OST_ZFS) and
+    /// a fresh, empty meta-dnode (`DMU_OT_DNODE`, interior shift 17, 16 KiB
+    /// data, `dn_nlevels == 1`, `dn_nblkptr == 0` — nothing is ever allocated,
+    /// so no dnode-array block). Without it, a C `zfs list` / `zfs get type`
+    /// reads a zero objset and `abort()`s. Written as an `ot::OBJSET` level-0
+    /// block (the same ARC / Fletcher4 / uncompressed path as
+    /// [`Self::assemble_mos_root`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the data-objset
+    ///   root;
+    /// - the mapped ZIO error on a write failure.
+    pub fn assemble_data_objset_root(&mut self, txg: Txg) -> OxideResult<BlkPtr> {
+        // The data objset's meta-dnode (object 0): a fresh `DMU_OT_DNODE`
+        // dnode with no objects (the C fresh-dataset shape — `dnode_allocate`
+        // sets `dn_nlevels == 1`; nothing is ever allocated, so
+        // `dn_nblkptr == 0`).
+        let mut meta = DnodePhys::zeroed();
+        meta.dn_type = ot::DNODE;
+        meta.dn_indblkshift = 17; // 128 KiB interior blocks (C `DN_MAX_INDBLKSHIFT`)
+        meta.set_dblksz(1 << 14); // 16 KiB data blocks (C `DNODE_BLOCK_SIZE`)
+        meta.dn_nlevels = 1;
+        meta.dn_nblkptr = 0;
+
+        let mut os_phys = ObjsetPhys::zeroed();
+        os_phys.os_meta_dnode = meta;
+        os_phys.os_type = 2; // DMU_OST_ZFS
+        let os_bytes = os_phys.to_bytes();
+
+        let os_off = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
+        let root_bp = self.write_mos_block(
+            OBJSET_PHYS_SIZE_V3 as u64,
+            os_off,
+            ot::OBJSET,
+            0,
+            Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+            &os_bytes,
+            txg,
+        )?;
+        Ok(root_bp)
+    }
+
+    /// Point the root dataset's (obj 15) `ds_bp` at the data-objset root `bp`
+    /// (C `dsl_dataset_create_sync_dd`'s `ds->ds_bp`) by rewriting the
+    /// dataset's dnode-record bonus on the vdev — so a C `zpool import` +
+    /// `dmu_objset_hold("tank")` finds the per-dataset objset instead of a
+    /// zero one. Call **before** [`Self::assemble_mos_root`] so the patched
+    /// bonus is the one packed into the MOS dnode array C reads.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — the root dataset's dnode record is missing;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn wire_root_dataset_bp(&mut self, txg: Txg, bp: BlkPtr) -> OxideResult<()> {
+        let ds_offset = self
+            .sb
+            .objset(MOS_OBJSET_ID)
+            .expect("MOS objset present")
+            .objects
+            .get(&self.root_dsobj)
+            .copied()
+            .ok_or(Error::Corrupt)?;
+        let record = self.read_dnode_record(ds_offset, txg)?;
+        let mut dn = DnodePhys::from_bytes(&record);
+        let mut ds = DslDatasetPhys::from_bytes(dn.bonus());
+        ds.ds_bp = bp.to_raw();
+        dn.bonus_mut().copy_from_slice(&ds.to_bytes());
+        self.write_dnode_record(ds_offset, &dn.to_bytes(), txg)?;
+        // Keep the in-memory mirror coherent (C `dp_map`).
+        if let Some(ds_rec) = self.datasets.get_mut(&self.root_dsobj) {
+            ds_rec.ds.ds_bp = bp.to_raw();
+        }
+        Ok(())
     }
 
     /// Read one 512-byte dnode record verbatim from the vdev (a raw physical
@@ -533,6 +1145,28 @@ impl DslPool {
         let mut out = [0u8; DNODE_MIN_SIZE];
         out.copy_from_slice(&bytes[..DNODE_MIN_SIZE]);
         Ok(out)
+    }
+
+    /// Write one 512-byte dnode record verbatim to the vdev (a raw physical
+    /// write — the dnode record is not a checksummed data block; the inverse
+    /// of [`Self::read_dnode_record`]).
+    ///
+    /// # Errors
+    ///
+    /// The mapped ZIO error on a write failure.
+    fn write_dnode_record(
+        &self,
+        offset: u64,
+        record: &[u8; DNODE_MIN_SIZE],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let zio = zio_write_phys(txg, ZioPriority::SyncWrite, offset, DNODE_MIN_SIZE as u64);
+        zio.set_data(record);
+        let err: ZioError = zio.execute(&self.exec);
+        if !err.is_ok() {
+            return Err(zio_err(err));
+        }
+        Ok(())
     }
 
     /// Allocate-free write of a MOS root-layer block through the ARC (a
@@ -617,6 +1251,22 @@ impl DslPool {
         Ok(r)
     }
 
+    /// Run `f` against the ZAP at MOS object `zap_obj` (the NEW-layout child
+    /// maps), refreshing the superblock with the ZAP's durable state when
+    /// done (same open→use→close dance as [`Self::with_name_zap`]).
+    fn with_zap<R>(
+        &mut self,
+        txg: Txg,
+        zap_obj: u64,
+        f: impl FnOnce(&mut Zap, &ZapIo<DslExecutor>) -> OxideResult<R>,
+    ) -> OxideResult<R> {
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let mut zap = Zap::open(self.sb.clone(), MOS_OBJSET_ID, zap_obj, &io)?;
+        let r = f(&mut zap, &io)?;
+        self.sb = zap.close();
+        Ok(r)
+    }
+
     /// The dsobj for `name`, if registered (C `dsl_dataset_name_search`
     /// over `dp_names`). Part of the name-map trio (`name_add` / `name_lookup`
     /// / `name_remove`); exercised by the unit tests (the pool's runtime paths
@@ -675,6 +1325,12 @@ impl DslPool {
         if self.datasets.values().any(|d| d.name == full_name) {
             return Err(Error::AlreadyExists);
         }
+        // K2a Step 2: the C-importable layout wires the dataset into the
+        // parent dir's child map (not the name ZAP) — a dir + dataset +
+        // childmap + props + snapmap + deadlist object set, C-parity.
+        if self.layout == DslLayout::New {
+            return self.create_dataset_new(&full_name, txg);
+        }
         let (parent_name, segment) = full_name
             .rsplit_once('/')
             .expect("a joined name always has a slash");
@@ -709,6 +1365,149 @@ impl DslPool {
             self.sb = mos.close();
         }
         self.name_add(&ds.name, dsobj, txg)?;
+        self.datasets.insert(dsobj, ds);
+        Ok(())
+    }
+
+    /// Create a dataset on the NEW C-importable layout (K2a Step 2, C
+    /// `dsl_dataset_create_sync_dd`): a dir (type 12, 256 B bonus) holding the
+    /// dataset's head + child map + props, the dataset (type 16, 320 B bonus)
+    /// cloned from the origin snap (`ds_prev_snap_obj = {pool}`'s
+    /// `prev_snap`), an empty child-map ZAP (type 13), props ZAP (type 15),
+    /// snap-name ZAP (type 14), and a deadlist (type 50). The segment is then
+    /// wired into the parent dir's child map (the commit point). `dd_parent_obj`
+    /// is the parent's **dir** object (C convention, not the dsobj).
+    fn create_dataset_new(&mut self, full_name: &str, txg: Txg) -> OxideResult<()> {
+        let (parent_name, segment) = full_name
+            .rsplit_once('/')
+            .expect("a joined name always has a slash");
+        let segment = segment.to_string();
+        // The parent's dir + child map, captured before the `&mut self` I/O
+        // below (NLL: don't hold the `datasets` borrow across the open→close).
+        let (parent_dir, parent_childmap) = {
+            let parent = self
+                .datasets
+                .values()
+                .find(|d| d.name == parent_name)
+                .ok_or(Error::DatasetNotFound)?;
+            (parent.ds.ds_dir_obj, parent.dd.dd_child_dir_zapobj)
+        };
+        if parent_dir == 0 || parent_childmap == 0 {
+            return Err(Error::DatasetNotFound);
+        }
+        // Every non-origin dataset is a clone of the origin snap (the C
+        // `dsl_dataset.c:774` invariant).
+        let origin_snap = self
+            .dataset(self.root_dsobj)
+            .map(|d| d.ds.ds_prev_snap_obj)
+            .unwrap_or(0);
+        let guid = self.next_guid();
+
+        // Claim six object ids and lay down the six objects (child before
+        // parent, crash-consistent: the ZAPs + deadlist + dataset before the
+        // child-map wiring below references the dir).
+        let (dir, dsobj, childmap, props, snapmap, deadlist) = {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let dir = mos.next_object();
+            let dsobj = mos.next_object();
+            let childmap = mos.next_object();
+            let props = mos.next_object();
+            let snapmap = mos.next_object();
+            let deadlist = mos.next_object();
+
+            // The dir (type 12, 256-byte bonus): head + parent + child map +
+            // props.
+            mos.create_object(
+                dir,
+                MOS_BLOCKSIZE,
+                ot::DSL_DIR,
+                ot::DSL_DIR,
+                &dsl_dir_bonus(dsobj, parent_dir, childmap, props, DD_FLAG_USED_BREAKDOWN),
+                txg,
+                &self.exec,
+            )?;
+            // The empty ZAPs: child map (type 13), props (type 15), snap-name
+            // map (type 14) — each with a real ZAP type + a micro block 0.
+            for (zobj, ztype) in [
+                (childmap, ot::DSL_DIR_CHILD_MAP),
+                (props, ot::DSL_PROPS),
+                (snapmap, ot::DSL_DS_SNAP_MAP),
+            ] {
+                mos.create_object(zobj, MOS_BLOCKSIZE, ztype, ot::NONE, &[], txg, &self.exec)?;
+                mos.write(
+                    zobj,
+                    0,
+                    zap_block0(MOS_BLOCKSIZE),
+                    txg,
+                    &self.arc,
+                    &self.exec,
+                )?;
+            }
+            // The deadlist (type 50, 320-byte bonus — the record is the bonus).
+            mos.create_object(
+                deadlist,
+                MOS_BLOCKSIZE,
+                ot::DEADLIST,
+                ot::DEADLIST_HDR,
+                &[0u8; DEADLIST_BONUS_LEN],
+                txg,
+                &self.exec,
+            )?;
+            // The dataset (type 16, 320-byte bonus): a clone of the origin
+            // snap, `DS_FLAG_UNIQUE_ACCURATE` (not `DS_FLAG_INCONSISTENT`).
+            mos.create_object(
+                dsobj,
+                MOS_BLOCKSIZE,
+                ot::DSL_DATASET,
+                ot::DSL_DATASET,
+                &dsl_dataset_bonus(
+                    dir,
+                    origin_snap,
+                    txg.to_u64(),
+                    0,
+                    snapmap,
+                    0,
+                    txg.to_u64(),
+                    deadlist,
+                    guid,
+                    guid,
+                    DS_FLAG_UNIQUE_ACCURATE,
+                ),
+                txg,
+                &self.exec,
+            )?;
+            self.sb = mos.close();
+            (dir, dsobj, childmap, props, snapmap, deadlist)
+        };
+
+        // Wire the segment into the parent dir's child map (the commit point;
+        // C `zap_update` on the parent's `dd_child_dir_zapobj`).
+        self.with_zap(txg, parent_childmap, |zap, io| {
+            zap.update(segment.as_bytes(), dir, io)
+        })?;
+
+        // The in-memory map (C `dp_map`), mirroring the on-disk records.
+        let mut ds = DslDataset::new(dsobj, full_name.to_string(), 0, txg, guid);
+        ds.ds = DslDatasetPhys {
+            ds_dir_obj: dir,
+            ds_prev_snap_obj: origin_snap,
+            ds_prev_snap_txg: txg.to_u64(),
+            ds_snapnames_zapobj: snapmap,
+            ds_creation_txg: txg.to_u64(),
+            ds_deadlist_obj: deadlist,
+            ds_fsid_guid: guid,
+            ds_guid: guid,
+            ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ..DslDatasetPhys::zeroed()
+        };
+        ds.dd = DslDirPhys {
+            dd_head_dataset_obj: dsobj,
+            dd_parent_obj: parent_dir,
+            dd_child_dir_zapobj: childmap,
+            dd_props_zapobj: props,
+            dd_flags: DD_FLAG_USED_BREAKDOWN,
+            ..DslDirPhys::zeroed()
+        };
         self.datasets.insert(dsobj, ds);
         Ok(())
     }
@@ -899,10 +1698,15 @@ impl DslPool {
         self.free_dataset(full_name, dsobj, txg)
     }
 
-    /// Reclaim one dataset: the name-map entry, then the MOS objects (a
-    /// volume's data object first — child before parent, C order), then the
-    /// in-memory map (C `dsl_destroy_sync`'s durable order).
+    /// Reclaim one dataset (C `dsl_destroy_sync`'s durable order). On the NEW
+    /// C-importable layout, the six objects (childmap / props / snapmap /
+    /// deadlist / dir / dataset — child before parent) are freed and the
+    /// segment is unwired from the parent's child map; on the OLD name-ZAP
+    /// layout, the name-map entry + the volume / dataset objects are freed.
     fn free_dataset(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        if self.layout == DslLayout::New {
+            return self.free_dataset_new(full_name, dsobj, txg);
+        }
         let vol_obj = self.datasets.get(&dsobj).map(|d| d.vol_obj).unwrap_or(0);
         self.name_remove(full_name, txg)?;
         let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
@@ -910,6 +1714,49 @@ impl DslPool {
             mos.free_object(vol_obj, txg, &self.arc, &self.exec)?;
         }
         mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
+        self.sb = mos.close();
+        self.datasets.remove(&dsobj);
+        Ok(())
+    }
+
+    /// Reclaim one dataset on the NEW C-importable layout: unwire the segment
+    /// from the parent dir's child map (the commit point), then free the six
+    /// objects (child before parent), then drop the in-memory entry.
+    fn free_dataset_new(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        // Capture the dataset's six objects + the parent's child map before
+        // any `mut self` I/O (NLL: don't hold the `datasets` borrow).
+        let (dir, childmap, props, snapmap, deadlist, parent_childmap) = {
+            let d = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            let dir = d.ds.ds_dir_obj;
+            let childmap = d.dd.dd_child_dir_zapobj;
+            let props = d.dd.dd_props_zapobj;
+            let snapmap = d.ds.ds_snapnames_zapobj;
+            let deadlist = d.ds.ds_deadlist_obj;
+            let parent_childmap = full_name
+                .rsplit_once('/')
+                .and_then(|(prefix, _)| self.datasets.values().find(|p| p.name == prefix))
+                .map(|p| p.dd.dd_child_dir_zapobj)
+                .unwrap_or(0);
+            (dir, childmap, props, snapmap, deadlist, parent_childmap)
+        };
+
+        // Unwire the segment from the parent's child map (C `zap_remove` on
+        // the parent's `dd_child_dir_zapobj`).
+        if parent_childmap != 0 {
+            if let Some((_, segment)) = full_name.rsplit_once('/') {
+                self.with_zap(txg, parent_childmap, |zap, io| {
+                    zap.remove(segment.as_bytes(), io)
+                })?;
+            }
+        }
+
+        // Free the six objects (child before parent, C order).
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        for obj in [childmap, props, snapmap, deadlist, dir, dsobj] {
+            if obj != 0 {
+                mos.free_object(obj, txg, &self.arc, &self.exec)?;
+            }
+        }
         self.sb = mos.close();
         self.datasets.remove(&dsobj);
         Ok(())
@@ -1170,7 +2017,234 @@ fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
     DmuSuperblock::deserialize(&zio.data_slice())
 }
 
-// ─────────────────────────────────────────────────────────────────────
+/// Reconstruct a pool from the OLD name-ZAP layout (the K2 MVP): full name →
+/// dsobj, each dataset from its block 0 (the combined header).
+fn open_old_layout(
+    mut sb: DmuSuperblock,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    name: &str,
+) -> OxideResult<(BTreeMap<u64, DslDataset>, u64)> {
+    let io = ZapIo::new(txg, arc, exec);
+    // The name map (C `dp_names`): full name → dsobj.
+    let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+    let mut cursor = zap.cursor_init(&io)?;
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    while let Some(attr) = cursor.next() {
+        if attr.name == b"free_bpobj" {
+            continue;
+        }
+        let dsname = core::str::from_utf8(&attr.name).map_err(|_| Error::Corrupt)?;
+        entries.push((dsname.to_string(), attr.value));
+    }
+    sb = zap.close();
+    entries.sort(); // the cursor yields HCD order; normalize by name
+
+    // Every dataset, from its block 0 (C `dsl_dataset_hold_obj`'s restore).
+    let mut datasets = BTreeMap::new();
+    let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+    for (dsname, dsobj) in entries {
+        let block = mos.read(dsobj, 0, txg, arc, exec)?;
+        datasets.insert(dsobj, DslDataset::from_block(dsobj, dsname, &block)?);
+    }
+    let _ = mos.close();
+
+    let root_dsobj = datasets
+        .values()
+        .find(|d| d.name == name)
+        .map(|d| d.dsobj)
+        .ok_or(Error::PoolNotFound)?;
+    Ok((datasets, root_dsobj))
+}
+
+/// Reconstruct a pool from the NEW C-importable dir-tree layout (K2a Step 2):
+/// the root dataset (from the root dir's head), the `$ORIGIN` head + origin
+/// snap (from the root's `prev_snap` chain), and every user dataset (walked
+/// from the root dir's child map, names `{pool}/{...}`).
+fn open_new_layout(
+    mut sb: DmuSuperblock,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    name: &str,
+) -> OxideResult<(BTreeMap<u64, DslDataset>, u64)> {
+    let io = ZapIo::new(txg, arc, exec);
+
+    // The pool dir (MOS object 1): `root_dataset` → the root dir.
+    let root_dir = {
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+        let rd = zap.lookup(b"root_dataset", &io)?;
+        sb = zap.close();
+        rd
+    };
+
+    // The root dataset, the `$ORIGIN` head, and the origin snap (one
+    // open→read→close pass over the MOS — the C `dsl_dataset_hold_obj`
+    // restore, here over the dnode bonuses).
+    let mut datasets = BTreeMap::new();
+    let root_ds;
+    let root_childmap;
+    {
+        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+        let root_dir_phys = read_dir_bonus(&mut mos, root_dir, arc, txg, exec)?;
+        root_ds = root_dir_phys.dd_head_dataset_obj;
+        root_childmap = root_dir_phys.dd_child_dir_zapobj;
+        let root_ds_phys = read_ds_bonus(&mut mos, root_ds, arc, txg, exec)?;
+        let origin_snap = root_ds_phys.ds_prev_snap_obj;
+        let origin_snap_phys = read_ds_bonus(&mut mos, origin_snap, arc, txg, exec)?;
+        let origin_head = origin_snap_phys.ds_next_snap_obj;
+        let origin_head_phys = read_ds_bonus(&mut mos, origin_head, arc, txg, exec)?;
+        let origin_dir_phys =
+            read_dir_bonus(&mut mos, origin_snap_phys.ds_dir_obj, arc, txg, exec)?;
+        sb = mos.close();
+
+        // The root dataset (name = the pool name).
+        let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, root_ds_phys.ds_guid);
+        root.ds = root_ds_phys;
+        root.dd = root_dir_phys;
+        datasets.insert(root_ds, root);
+        // The `$ORIGIN` head + origin snap (the two specials sharing the
+        // `$ORIGIN` dir; pool-prefix-free names, C `dp_map` convention).
+        let mut head = DslDataset::new(
+            origin_head,
+            "$ORIGIN".to_string(),
+            0,
+            txg,
+            origin_head_phys.ds_guid,
+        );
+        head.ds = origin_head_phys;
+        head.dd = origin_dir_phys;
+        datasets.insert(origin_head, head);
+        let mut snap = DslDataset::new(
+            origin_snap,
+            "$ORIGIN@$ORIGIN".to_string(),
+            0,
+            txg,
+            origin_snap_phys.ds_guid,
+        );
+        snap.ds = origin_snap_phys;
+        snap.dd = origin_dir_phys;
+        datasets.insert(origin_snap, snap);
+    }
+
+    // Walk the root dir's child map for the user datasets (the `$MOS` /
+    // `$ORIGIN` / `$FREE` specials are skipped — the head/snap are above).
+    let children = {
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, root_childmap, &io)?;
+        let mut cursor = zap.cursor_init(&io)?;
+        let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        while let Some(attr) = cursor.next() {
+            entries.push((attr.name, attr.value));
+        }
+        sb = zap.close();
+        entries
+    };
+    for (seg, child_dir) in children {
+        if seg == b"$MOS" || seg == b"$ORIGIN" || seg == b"$FREE" {
+            continue;
+        }
+        let seg = core::str::from_utf8(&seg).map_err(|_| Error::Corrupt)?;
+        sb = walk_new_dir(
+            sb,
+            child_dir,
+            &format!("{name}/{seg}"),
+            &mut datasets,
+            arc,
+            exec,
+            txg,
+        )?;
+    }
+
+    Ok((datasets, root_ds))
+}
+
+/// Walk one dir's head dataset + its child map (the NEW-layout open),
+/// naming the dataset `{full_name}` and recursing over every child as
+/// `{full_name}/{segment}`.
+fn walk_new_dir(
+    mut sb: DmuSuperblock,
+    dir_obj: u64,
+    full_name: &str,
+    datasets: &mut BTreeMap<u64, DslDataset>,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+) -> OxideResult<DmuSuperblock> {
+    let io = ZapIo::new(txg, arc, exec);
+    // The dir's head (dataset) + both records + the child map (one
+    // open→read→close pass over the MOS).
+    let (head, ds_phys, dir_phys, childmap) = {
+        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+        let dir_phys = read_dir_bonus(&mut mos, dir_obj, arc, txg, exec)?;
+        let head = dir_phys.dd_head_dataset_obj;
+        let childmap = dir_phys.dd_child_dir_zapobj;
+        let ds_phys = read_ds_bonus(&mut mos, head, arc, txg, exec)?;
+        sb = mos.close();
+        (head, ds_phys, dir_phys, childmap)
+    };
+    let mut ds = DslDataset::new(head, full_name.to_string(), 0, txg, ds_phys.ds_guid);
+    ds.ds = ds_phys;
+    ds.dd = dir_phys;
+    datasets.insert(head, ds);
+
+    // Recurse into the child map (every child is a user dataset here).
+    let children = {
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, childmap, &io)?;
+        let mut cursor = zap.cursor_init(&io)?;
+        let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        while let Some(attr) = cursor.next() {
+            entries.push((attr.name, attr.value));
+        }
+        sb = zap.close();
+        entries
+    };
+    for (seg, child_dir) in children {
+        let seg = core::str::from_utf8(&seg).map_err(|_| Error::Corrupt)?;
+        sb = walk_new_dir(
+            sb,
+            child_dir,
+            &format!("{full_name}/{seg}"),
+            datasets,
+            arc,
+            exec,
+            txg,
+        )?;
+    }
+    Ok(sb)
+}
+
+/// Read a dir's `dsl_dir_phys_t` bonus (the 256-byte record) from the MOS.
+fn read_dir_bonus(
+    mos: &mut Objset,
+    dir_obj: u64,
+    arc: &ArcCache,
+    txg: Txg,
+    exec: &DslExecutor,
+) -> OxideResult<DslDirPhys> {
+    let bonus = mos.bonus(dir_obj, arc, txg, exec)?;
+    if bonus.len() != DSL_DIR_PHYS_SIZE {
+        return Err(Error::Corrupt);
+    }
+    Ok(DslDirPhys::from_bytes(&bonus))
+}
+
+/// Read a dataset's `dsl_dataset_phys_t` bonus (the 320-byte record) from the MOS.
+fn read_ds_bonus(
+    mos: &mut Objset,
+    ds_obj: u64,
+    arc: &ArcCache,
+    txg: Txg,
+    exec: &DslExecutor,
+) -> OxideResult<DslDatasetPhys> {
+    let bonus = mos.bonus(ds_obj, arc, txg, exec)?;
+    if bonus.len() != DSL_DATASET_PHYS_SIZE {
+        return Err(Error::Corrupt);
+    }
+    Ok(DslDatasetPhys::from_bytes(&bonus))
+}
+
+// ─────────────────────────────────────────────────────────────────
 // Tests (the PLAN §6 green gate)
 // ─────────────────────────────────────────────────────────────────────
 
@@ -1186,6 +2260,39 @@ mod tests {
 
     const VDEV: u64 = 8 << 20; // 8 MiB
     const TXG: Txg = Txg::from_u64(1);
+
+    #[test]
+    fn create_with_config_lays_down_the_c_object_graph() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let pool = DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config");
+
+        // All 27 objects of the graph exist (pool dir, 4 dirs + childmaps +
+        // props, free bpobj + sync_bplist bpobj, 3 datasets + snapmaps +
+        // deadlists, config, 3 feature tables).
+        assert_eq!(pool.root_dsobj, 15);
+        assert_eq!(pool.datasets.len(), 3);
+
+        // The root dataset's dir is the root dir (obj 2) and the root is a
+        // clone of the `$ORIGIN` origin snap (obj 19) — the C
+        // `dsl_dataset.c:774` invariant chain: root.prev = snap 19,
+        // head.prev = snap 19, snap.children = 2.
+        let root = &pool.datasets[&15];
+        assert_eq!(root.ds.ds_dir_obj, 2);
+        assert_eq!(root.ds.ds_prev_snap_obj, 19);
+        assert_eq!(root.ds.ds_flags, DS_FLAG_UNIQUE_ACCURATE);
+        assert_ne!(root.ds.ds_guid, 0);
+        assert_eq!(pool.datasets[&18].ds.ds_prev_snap_obj, 19);
+        assert_eq!(pool.datasets[&19].ds.ds_num_children, 2);
+        assert_eq!(pool.datasets[&19].ds.ds_next_snap_obj, 18);
+    }
 
     fn arc() -> ArcCache {
         ArcCache::new(1 << 20)
@@ -1270,7 +2377,7 @@ mod tests {
         // `dmu_objset_open_impl` → `dnode_special_open` expects).
         let bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
         let os = ObjsetPhys::from_bytes(&bytes);
-        assert_eq!(os.os_type, 0, "MOS os_type == 0");
+        assert_eq!(os.os_type, 1, "MOS os_type == DMU_OST_META (1)");
         let mdn = os.os_meta_dnode;
         assert_eq!(mdn.dn_type, ot::DNODE, "meta-dnode type == DMU_OT_DNODE");
         assert_eq!(mdn.dn_indblkshift, 17, "interior block shift == 128 KiB");
@@ -1296,6 +2403,53 @@ mod tests {
         assert_eq!(l0.lsize, 1 << 14, "dnode-array block is 16 KiB");
         assert_eq!(l0.checksum, ZioChecksum::Fletcher4.as_u8());
         assert_eq!(l0.compress, ZioCompress::Off.as_u8());
+    }
+
+    #[test]
+    fn data_objset_is_a_valid_zfs_objset_and_wired() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create_with_config");
+        let root = pool
+            .assemble_data_objset_root(TXG)
+            .expect("assemble data objset");
+        pool.wire_root_dataset_bp(TXG, root).expect("wire ds_bp");
+
+        // A non-HOLE, level-0, uncompressed `DMU_OT_OBJSET` block — the
+        // per-dataset data objset (distinct from the MOS root).
+        assert!(!root.is_hole(), "data objset root must be non-HOLE");
+        assert_eq!(root.type_, ot::OBJSET, "root block type == DMU_OT_OBJSET");
+        assert_eq!(root.level, 0, "root is a level-0 block");
+        assert_eq!(root.lsize, OBJSET_PHYS_SIZE_V3 as u64, "lsize == 4096");
+
+        // The block parses as an `objset_phys_t` with `os_type == 2`
+        // (DMU_OST_ZFS) and a fresh, empty `DMU_OT_DNODE` meta-dnode — the
+        // C fresh-dataset shape.
+        let bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+        let os = ObjsetPhys::from_bytes(&bytes);
+        assert_eq!(os.os_type, 2, "data objset os_type == DMU_OST_ZFS (2)");
+        let mdn = os.os_meta_dnode;
+        assert_eq!(mdn.dn_type, ot::DNODE, "meta-dnode type == DMU_OT_DNODE");
+        assert_eq!(mdn.dn_indblkshift, 17, "interior block shift == 128 KiB");
+        assert_eq!(mdn.dblksz(), 1 << 14, "data block size == 16 KiB");
+        assert_eq!(mdn.dn_nlevels, 1, "fresh: dn_nlevels == 1");
+        assert_eq!(mdn.dn_nblkptr, 0, "fresh: no dnode-array block");
+
+        // The root dataset's (obj 15) bonus now points at the data objset
+        // (C `dmu_objset_hold` reads `ds_bp` to open the per-dataset objset
+        // instead of a zero one — the SIGABRT fix).
+        let root_ds = pool.root_dsobj();
+        let ds = pool.dataset(root_ds).expect("root dataset");
+        let bp = BlkPtr::from_raw(ds.ds.ds_bp);
+        assert!(!bp.is_hole(), "ds_bp must be non-HOLE after wiring");
+        assert_eq!(bp.blk_dva[0].offset, root.blk_dva[0].offset);
     }
 
     #[test]

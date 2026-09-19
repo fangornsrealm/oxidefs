@@ -829,8 +829,29 @@ fn pool_alloc(vdevs: &[Vdev]) -> u64 {
     }
 }
 
-/// Generate the top-level pool config nvlist (OpenZFS
-/// `spa_config_generate`) from the flat pre-order vdev table.
+/// The pool-level config head shared by both the vdev-label config and the
+/// MOS config object (OpenZFS `spa_config_generate`): `version`, `name`,
+/// `state`, `txg`, `pool_guid`, `errata`, `min_alloc`/`max_alloc`,
+/// `hostname`. The two config flavors diverge only in the fields each adds
+/// after this head (see [`vdev_config_generate`] / [`vdev_mos_config_generate`]).
+fn config_head(name: &str, pool_guid: u64, txg: u64, state: u64, vdevs: &[Vdev]) -> Nvlist {
+    let alloc = pool_alloc(vdevs);
+    let mut config = Nvlist::new();
+    config.set_u64("version", SPA_VERSION);
+    config.set_string("name", name);
+    config.set_u64("state", state);
+    config.set_u64("txg", txg);
+    config.set_u64("pool_guid", pool_guid);
+    config.set_u64("errata", 0);
+    config.set_u64("min_alloc", alloc);
+    config.set_u64("max_alloc", alloc);
+    config.set_string("hostname", &system_hostname());
+    config
+}
+
+/// Generate the pool's **vdev-label** config nvlist (OpenZFS
+/// `spa_config_generate` with `vd != rvd`) from the flat pre-order vdev
+/// table.
 ///
 /// The table must be pre-order with the root at index 0. The label's
 /// `vdev_tree` starts at the pool's *top* vdev — a single top vdev is
@@ -855,21 +876,45 @@ pub fn vdev_config_generate(
         (0, node_config(vdevs, 0, create_txg))
     };
 
-    let alloc = pool_alloc(vdevs);
-    let mut config = Nvlist::new();
-    config.set_u64("version", SPA_VERSION);
-    config.set_string("name", name);
-    config.set_u64("state", state);
-    config.set_u64("txg", txg);
-    config.set_u64("pool_guid", pool_guid);
-    config.set_u64("errata", 0);
-    config.set_u64("min_alloc", alloc);
-    config.set_u64("max_alloc", alloc);
-    config.set_string("hostname", &system_hostname());
+    let mut config = config_head(name, pool_guid, txg, state, vdevs);
     config.set_u64("top_guid", vdevs[top_idx].guid);
     config.set_u64("guid", vdevs[top_idx].guid);
     config.set_u64("vdev_children", root.children.len() as u64);
     config.set_nvlist("vdev_tree", tree);
+    config.set_nvlist("features_for_read", label_features());
+
+    config
+}
+
+/// Generate the pool's **MOS config** nvlist (OpenZFS `spa_config_generate`
+/// with `vd == rvd`) — the config stored in the `DMU_POOL_CONFIG` object that
+/// a C `zpool import` reads as its *trusted* config (`spa_ld_trusted_config`).
+///
+/// The table must be pre-order with the root at index 0. Unlike the vdev-label
+/// config, the `vdev_tree` starts at the **root** vdev (whose guid is the
+/// `pool_guid`) and there is **no** pool-level `guid`/`top_guid` (C adds those
+/// only in the `vd != rvd` label branch).
+///
+/// The `has_per_vdev_zaps` sentinel is **deliberately omitted**: this pool does
+/// not create the `DMU_POOL_VDEV_ZAP_MAP` object, and on import the ENOENT
+/// zap-map path (`spa_ld_trusted_config`) runs
+/// `VERIFY(!nvlist_exists(mos_config, ZPOOL_CONFIG_HAS_PER_VDEV_ZAPS))` — so the
+/// sentinel must be absent here (C only stamps it together with the zap objects
+/// it creates on the writeable path).
+pub fn vdev_mos_config_generate(
+    vdevs: &[Vdev],
+    name: &str,
+    pool_guid: u64,
+    txg: u64,
+    state: u64,
+    create_txg: u64,
+) -> Nvlist {
+    assert!(!vdevs.is_empty(), "vdev table must not be empty");
+    let root = &vdevs[0];
+
+    let mut config = config_head(name, pool_guid, txg, state, vdevs);
+    config.set_u64("vdev_children", root.children.len() as u64);
+    config.set_nvlist("vdev_tree", node_config(vdevs, 0, create_txg));
     config.set_nvlist("features_for_read", label_features());
 
     config
@@ -1184,5 +1229,77 @@ mod tests {
         assert!(disks[0].get_u64("metaslab_shift").is_none());
         assert!(disks[0].get_u64("rotational").is_none());
         assert!(disks[0].get_u64("create_txg").is_none()); // top vdev only
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn mos_config_generate_structure() {
+        // Same vdev table as the label test: root -> mirror -> disk0, disk1.
+        // The MOS config differs from the label config in two ways:
+        //   1. `vdev_tree` starts at the *root* (guid == pool_guid), with the
+        //      top vdev as its single child; and
+        //   2. there is no pool-level `guid`/`top_guid` and no
+        //      `has_per_vdev_zaps` sentinel (the pool creates no zap map).
+        use crate::vdev::Vdev;
+        use core::num::NonZeroU64;
+        let mut root = Vdev::new_root().unwrap();
+        root.guid = 1000;
+        let mirror_id = NonZeroU64::new(2).unwrap();
+        let disk0_id = NonZeroU64::new(3).unwrap();
+        let disk1_id = NonZeroU64::new(4).unwrap();
+        root.children = vec![mirror_id];
+
+        let mut mirror = Vdev::new_mirror().unwrap();
+        mirror.guid = 2000;
+        mirror.top = NonZeroU64::new(2);
+        mirror.parent = NonZeroU64::new(1);
+        mirror.set_ashift(12);
+        mirror.children = vec![disk0_id, disk1_id];
+
+        let mut disk0 = Vdev::new_disk("/dev/d0", 3000).unwrap();
+        disk0.top = NonZeroU64::new(2);
+        disk0.parent = NonZeroU64::new(2);
+        disk0.set_ashift(12);
+
+        let mut disk1 = Vdev::new_disk("/dev/d1", 4000).unwrap();
+        disk1.top = NonZeroU64::new(2);
+        disk1.parent = NonZeroU64::new(2);
+        disk1.set_ashift(12);
+
+        let vdevs = vec![root, mirror, disk0, disk1];
+        let config = vdev_mos_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1);
+
+        // Shared pool head.
+        assert_eq!(config.get_u64("version"), Some(SPA_VERSION));
+        assert_eq!(config.get_string("name"), Some("mp"));
+        assert_eq!(config.get_u64("pool_guid"), Some(1000));
+        assert_eq!(config.get_u64("min_alloc"), Some(1 << 12));
+        assert_eq!(config.get_u64("max_alloc"), Some(1 << 12));
+        assert_eq!(config.get_u64("vdev_children"), Some(1));
+
+        // MOS config: NO pool-level guid / top_guid (C `vd == rvd` branch),
+        // and NO `has_per_vdev_zaps` sentinel (no DMU_POOL_VDEV_ZAP_MAP made).
+        assert!(config.get_u64("guid").is_none());
+        assert!(config.get_u64("top_guid").is_none());
+        assert!(config.get("has_per_vdev_zaps").is_none());
+
+        // The tree starts at the root vdev (guid == pool_guid), unlike the label.
+        let tree = config.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(tree.get_string("type"), Some("root"));
+        assert_eq!(tree.get_u64("guid"), Some(1000));
+        assert_eq!(tree.get_u64("id"), Some(0));
+        // features_for_read is present (same as the label config).
+        assert!(config.get_nvlist("features_for_read").is_some());
+
+        // The top vdev (mirror) is the root's single child, with the disks below.
+        let top = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].get_string("type"), Some("mirror"));
+        assert_eq!(top[0].get_u64("guid"), Some(2000));
+        assert!(top[0].get_u64("create_txg").is_some()); // stamped on the top
+        let disks = top[0].get_nvlist_array("children").unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].get_string("path"), Some("/dev/d0"));
+        assert_eq!(disks[1].get_string("path"), Some("/dev/d1"));
     }
 }

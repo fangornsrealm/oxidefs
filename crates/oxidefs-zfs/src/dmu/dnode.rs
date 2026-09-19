@@ -416,8 +416,8 @@ impl Dnode {
     // -- allocation (C `dnode_allocate` / `dnode_reallocate`) -----------
 
     /// Allocate a fresh dnode (C `dnode_allocate`): set the type, block
-    /// size, bonus, and the derived `dn_nblkptr` (the C formula
-    /// `MIN(DN_MAX_NBLKPTR, 1 + (bonus_space − bonuslen) / sizeof(blkptr))`).
+    /// the derived `dn_nblkptr` (1 for any bonus-holding dnode — C reads the
+    /// bonus after exactly one blkptr — all `DN_MAX_NBLKPTR` slots otherwise).
     ///
     /// # Errors
     ///
@@ -507,15 +507,22 @@ impl Dnode {
         Ok(())
     }
 
-    /// The C `dn_nblkptr` formula: how many top-level blkptr slots a
-    /// `bonuslen`-byte bonus leaves (a 512-byte dnode, no extra slots).
+    /// The on-disk `dn_nblkptr` a fresh (block-less) dnode must carry.
+    ///
+    /// C locates the bonus at `core(64) + dn_nblkptr * sizeof(blkptr_t)`
+    /// (the `DN_BONUS` macro in `include/sys/dnode.h`): the bonus sits
+    /// *after* `dn_nblkptr` top-level blkptrs. K2 anchors the bonus at a
+    /// **fixed** tail offset — after exactly one blkptr ([`DnodePhys::bonus`])
+    /// — so every bonus-holding dnode must serialize with `dn_nblkptr == 1`
+    /// for C to read the bonus bytes at the right offset (any bonus
+    /// `≤ DN_OLD_MAX_BONUSLEN` fits that one-blkptr layout). A bonus-less
+    /// dnode exposes all `DN_MAX_NBLKPTR` top-level slots. Mirrors
+    /// [`Self::tail_nblkptr`].
     const fn nblkptr_for_bonus(bonuslen: usize) -> usize {
-        let bonus_space = DN_OLD_MAX_BONUSLEN;
-        let extra = (bonus_space - bonuslen) / mem::size_of::<BlkPtrRaw>();
-        if extra >= DN_MAX_NBLKPTR - 1 {
-            DN_MAX_NBLKPTR
+        if bonuslen > 0 {
+            1
         } else {
-            1 + extra
+            DN_MAX_NBLKPTR
         }
     }
 
@@ -1112,12 +1119,14 @@ impl Dnode {
         let tree = self.bptree();
         if tree.is_empty() {
             // No blocks: a zeroed extent (C: a freeing dnode syncs to
-            // `dn_nlevels == 0`).
+            // `dn_nlevels == 0`). A bonus-holding dnode must still carry
+            // `dn_nblkptr == 1` so C reads the bonus at K2's fixed offset
+            // (after exactly one blkptr), not at the core.
             let used = self.space(true);
             let mut inner = self.inner.lock();
             inner.phys.dn_nlevels = 0;
-            inner.phys.dn_nblkptr = 0;
             inner.phys.clear_blocks();
+            inner.phys.dn_nblkptr = if inner.phys.dn_bonuslen > 0 { 1 } else { 0 };
             inner.phys.dn_maxblkid = 0;
             inner.phys.dn_used = used;
             return Ok(());
@@ -1436,24 +1445,30 @@ mod tests {
     }
 
     #[test]
-    fn bonus_limits_nblkptr_like_c() {
-        // The C formula: nblkptr = MIN(3, 1 + (320 − bonuslen) / 128).
-        // A zero-length bonus means `bonustype == NONE` (a non-NONE bonus type
-        // with length 0 is rejected by `validate_attributes`).
+    fn bonus_dnode_carries_exactly_one_blkptr() {
+        // C locates the bonus at `core(64) + dn_nblkptr * sizeof(blkptr_t)`;
+        // K2 anchors it after exactly one blkptr (fixed tail offset). So every
+        // bonus-holding dnode must serialize with `dn_nblkptr == 1` (a bonus of
+        // any length ≤ `DN_OLD_MAX_BONUSLEN` = 320 fits), and a bonus-less
+        // dnode exposes all `DN_MAX_NBLKPTR` slots. A non-NONE bonus type with
+        // length 0 is rejected by `validate_attributes`.
         let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
-        assert_eq!(dn.phys().dn_nblkptr, 3);
+        assert_eq!(dn.phys().dn_nblkptr, DN_MAX_NBLKPTR as u8); // no bonus → 3
 
-        let dn = Dnode::new(OS, OBJ, 4096);
-        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::UINT64_OTHER, 128)
+        for bonuslen in [1usize, 56, 128, 192, 320] {
+            let dn = Dnode::new(OS, OBJ, 4096);
+            dn.allocate(
+                TXG,
+                ot::PLAIN_FILE_CONTENTS,
+                DBLKSZ,
+                ot::UINT64_OTHER,
+                bonuslen as u16,
+            )
             .unwrap();
-        assert_eq!(dn.phys().dn_nblkptr, 2);
-
-        let dn = Dnode::new(OS, OBJ, 4096);
-        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::UINT64_OTHER, 320)
-            .unwrap();
-        assert_eq!(dn.phys().dn_nblkptr, 1);
+            assert_eq!(dn.phys().dn_nblkptr, 1, "bonuslen {bonuslen}");
+        }
     }
 
     #[test]

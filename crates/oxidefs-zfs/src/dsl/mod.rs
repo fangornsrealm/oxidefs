@@ -46,7 +46,7 @@ pub mod userhold;
 
 pub use abi::{
     DslDatasetHeader, DslDatasetPhys, DslDirPhys, DSL_DATASET_HEADER_SIZE, DSL_DATASET_PHYS_SIZE,
-    DSL_DIR_PHYS_SIZE, DS_FLAG_INCONSISTENT,
+    DSL_DIR_PHYS_SIZE, DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
 };
 pub use dataset::{DslDataset, DSL_DATASET_BLOCKSIZE, DSL_DATASET_SPACE};
 pub use deadlist::{Deadlist, DeadlistEntry};
