@@ -459,8 +459,11 @@ impl Zio {
     #[must_use]
     pub fn run_transforms(&self, dir: TransformDir) -> ZioError {
         // Transforms form an onion: applied in push order on the way in
-        // (`Apply`), and in reverse on the way back (`Revert`), so that
-        // e.g. decompression happens before checksum verification on a read.
+        // (`Apply`), and in reverse on the way back (`Revert`) — with the
+        // push order `[Compress, Checksum]` (see `install_transforms`), the
+        // checksum is computed/verified over the physical (compressed)
+        // bytes, and decompression happens *after* verification on a read
+        // (OpenZFS: `zio_write_compress` → `zio_checksum_generate`).
         let mut ts = self.transforms.lock().clone();
         if dir == TransformDir::Revert {
             ts.reverse();

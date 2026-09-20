@@ -200,6 +200,12 @@ pub struct BlkPtrRaw {
     pub blk_cksum: [u8; 32],
 }
 
+/// `BPE_PAYLOAD_SIZE` — the bytes of inline payload an embedded block pointer
+/// (`SPA_FEATURE_EMBEDDED_DATA`) carries: all 16 words of the block pointer
+/// EXCEPT word 6 (`blk_prop`) and word 10 (`blk_birth_word[1]`) = 14 words
+/// × 8 = 112 bytes (C `BPE_NUM_WORDS` / `BPE_PAYLOAD_SIZE`, `include/sys/spa.h`).
+pub const BPE_PAYLOAD_SIZE: usize = 112;
+
 impl BlkPtrRaw {
     /// A zeroed block pointer (a hole).
     pub const ZERO: Self = Self {
@@ -211,6 +217,59 @@ impl BlkPtrRaw {
         blk_fill: 0,
         blk_cksum: [0u8; 32],
     };
+
+    // -- embedded payload (SPA_FEATURE_EMBEDDED_DATA) ---------------------
+
+    /// `BPE_GET_LSIZE` (C `include/sys/spa.h`): the embedded logical size in
+    /// **bytes** — `BF64_GET_SB(blk_prop, 0, 25, 0, 1)`, i.e. bits 0–24 plus a
+    /// `+1` bias (no `SPA_MINBLOCKSHIFT` shift, unlike the normal block).
+    #[must_use]
+    pub const fn bpe_lsize(&self) -> u64 {
+        ((self.blk_prop >> 0) & ((1u64 << 25) - 1)) + 1
+    }
+
+    /// `BPE_GET_PSIZE` (C `include/sys/spa.h`): the embedded stored (physical)
+    /// size in **bytes** — `BF64_GET_SB(blk_prop, 25, 7, 0, 1)`, i.e. bits
+    /// 25–31 plus a `+1` bias (no `SPA_MINBLOCKSHIFT` shift).
+    #[must_use]
+    pub const fn bpe_psize(&self) -> u64 {
+        ((self.blk_prop >> 25) & 0x7F) + 1
+    }
+
+    /// `BP_GET_COMPRESS` — the embedded compression value (bits 32–38; the
+    /// same field a normal block uses, so `BP_GET_COMPRESS` applies verbatim).
+    #[must_use]
+    pub const fn bpe_compress(&self) -> u8 {
+        ((self.blk_prop >> 32) & 0x7F) as u8
+    }
+
+    /// The inline payload (C `BPE_IS_PAYLOADWORD` / `decode_embedded_bp_
+    /// compressed`): the 14 payload words of the block pointer — all 16 EXCEPT
+    /// word 6 (`blk_prop`) and word 10 (`blk_birth_word[1]`) — in order,
+    /// little-endian (a word's low byte is its first payload byte), 112 bytes.
+    ///
+    /// The block pointer's device vector (`blk_dva`) words are *not* an
+    /// address here; they carry payload data (that is why an embedded block
+    /// reads as if it pointed at a bogus vdev when followed as a normal bp).
+    #[must_use]
+    pub fn bpe_payload(&self) -> [u8; BPE_PAYLOAD_SIZE] {
+        let mut out = [0u8; BPE_PAYLOAD_SIZE];
+        // words 0–5: the three DVAs (`dva_word[0]`/`dva_word[1]` each).
+        for i in 0..3 {
+            out[i * 16..i * 16 + 8].copy_from_slice(&self.blk_dva[i].word0.to_le_bytes());
+            out[i * 16 + 8..i * 16 + 16].copy_from_slice(&self.blk_dva[i].word1.to_le_bytes());
+        }
+        // word 7 (`blk_prop2`), word 8 (`blk_pad`), word 9 (`blk_birth_word[0]`).
+        out[48..56].copy_from_slice(&self.blk_prop2.to_le_bytes());
+        out[56..64].copy_from_slice(&self.blk_pad.to_le_bytes());
+        out[64..72].copy_from_slice(&self.blk_birth_word[0].to_le_bytes());
+        // word 10 (`blk_birth_word[1]`) is NOT a payload word — skipped.
+        // word 11 (`blk_fill`).
+        out[72..80].copy_from_slice(&self.blk_fill.to_le_bytes());
+        // words 12–15 (`blk_cksum`, the 32-byte digest).
+        out[80..112].copy_from_slice(&self.blk_cksum);
+        out
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -842,5 +901,85 @@ mod tests {
         assert!(!hole.is_gang());
         assert_eq!(hole.n_dvas(), 0);
         assert_eq!(hole.count_gang(), 0);
+    }
+
+    #[test]
+    fn embedded_payload_and_sizes_match_c() {
+        // `BPE_GET_LSIZE`/`PSIZE` carry a `+1` bias (raw bytes, no shift):
+        // LSIZE 512 = raw bits 511, PSIZE 92 = raw bits 91.
+        let raw = BlkPtrRaw {
+            blk_dva: [
+                DvaRaw {
+                    word0: 0x11,
+                    word1: 0x22,
+                },
+                DvaRaw {
+                    word0: 0x33,
+                    word1: 0x44,
+                },
+                DvaRaw {
+                    word0: 0x55,
+                    word1: 0x66,
+                },
+            ],
+            blk_prop: 0x1FF | (0x5B << 25) | (0x0F << 32) | (1 << 39),
+            blk_prop2: 0x0A_0B_0C_0D_0E_0F_10_11,
+            blk_pad: 0x00_01_02_03_04_05_06_07,
+            blk_birth_word: [0x10, 0x20],
+            blk_fill: 0xFF,
+            blk_cksum: [0u8; 32],
+        };
+        assert_eq!(raw.bpe_lsize(), 512, "LSIZE carries the +1 bias");
+        assert_eq!(raw.bpe_psize(), 92, "PSIZE carries the +1 bias");
+        assert_eq!(raw.bpe_compress(), 15, "Klaras LZ4 = zio_compress 15");
+
+        // The 14 payload words in order, little-endian (word 6 + word 10
+        // skipped): dva0.0, dva0.1, dva1.0, dva1.1, dva2.0, dva2.1, prop2,
+        // pad, birth_word[0], fill, then the 32-byte checksum (words 12-15).
+        let words: [u64; 10] = [
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+            0x55,
+            0x66,
+            raw.blk_prop2,
+            raw.blk_pad,
+            raw.blk_birth_word[0],
+            raw.blk_fill,
+        ];
+        let payload = raw.bpe_payload();
+        assert_eq!(payload.len(), BPE_PAYLOAD_SIZE);
+        for (i, w) in words.iter().enumerate() {
+            assert_eq!(
+                &payload[i * 8..i * 8 + 8],
+                w.to_le_bytes().as_slice(),
+                "word {i}"
+            );
+        }
+        assert_eq!(&payload[80..112], raw.blk_cksum.as_slice());
+        // birth_word[0] (word 9) is a payload word; birth_word[1] (word 10)
+        // is NOT. The blk_prop (word 6) is also excluded.
+        let flat = payload.to_vec();
+        assert!(flat
+            .windows(8)
+            .any(|w| w == raw.blk_birth_word[0].to_le_bytes()));
+        assert!(!flat
+            .windows(8)
+            .any(|w| w == raw.blk_birth_word[1].to_le_bytes()));
+    }
+
+    #[test]
+    fn embedded_decode_matches_the_klaras_obj34_blkptr() {
+        // The actual Klaras obj-34 (MOS root child map) embedded blkptr:
+        // LSIZE 512 (the microzap block), PSIZE 92 (LZ4: BE 0x58 = 88 payload
+        // + 4 prefix), compress LZ4 (15).
+        let klaras = BlkPtrRaw {
+            blk_prop: 0x800d008fb60001ff,
+            ..BlkPtrRaw::ZERO
+        };
+        assert_eq!(klaras.bpe_lsize(), 512);
+        assert_eq!(klaras.bpe_psize(), 92);
+        assert_eq!(klaras.bpe_compress(), 15);
     }
 }

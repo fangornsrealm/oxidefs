@@ -1756,6 +1756,75 @@ fn read_code_lengths(
     Ok(lens)
 }
 
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod k9diag {
+    use super::*;
+
+    #[test]
+    fn decode_a2b_blocks() {
+        let img = "/tmp/k9_c_dbg/img/a2b.img";
+        let mut f = std::fs::File::open(img).unwrap();
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        f.read_to_end(&mut bytes).unwrap();
+        for (name, off, lsize, asize, out) in [
+            (
+                "root@0x1CE00",
+                0x1CE00usize,
+                4096usize,
+                145usize,
+                "/tmp/k9_c_dbg/root_dec.bin",
+            ),
+            (
+                "obj1blk0@0x13A00",
+                0x13A00usize,
+                16384usize,
+                512usize,
+                "/tmp/k9_c_dbg/obj1_blk0_dec.bin",
+            ),
+            (
+                "obj1blk1@0x8DE0",
+                0x8DE0usize,
+                16384usize,
+                3584usize,
+                "/tmp/k9_c_dbg/obj1_blk1_dec.bin",
+            ),
+            (
+                "obj1blk2@0x12A00",
+                0x12A00usize,
+                16384usize,
+                4096usize,
+                "/tmp/k9_c_dbg/obj1_blk2_dec.bin",
+            ),
+        ] {
+            let base = off + 4 * 1024 * 1024;
+            let block = &bytes[base..base + asize];
+            let plen = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+            match lz4_decompress(block, lsize) {
+                Ok(decoded) => {
+                    let std_out: std::vec::Vec<u8> = decoded.iter().copied().collect();
+                    std::fs::write(out, &std_out).unwrap();
+                    eprintln!(
+                        "[K9DIAG] {name}: BE-len={plen} DECODED {lsize}B head={}",
+                        std_out[..16]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    );
+                }
+                Err(e) => eprintln!(
+                    "[K9DIAG] {name}: BE-len={plen} FAIL {e:?} head={}",
+                    block[..16]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                ),
+            }
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────

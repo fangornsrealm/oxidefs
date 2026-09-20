@@ -10,6 +10,9 @@
 //! - [`space`] — the persistent space allocator + superblock (the MVP data
 //!   allocator, PLAN §4.2/§4.4: the reservation point that drives the
 //!   metaslab-style durable allocation at commit).
+//! - [`spacemap`] — the byte-for-byte space-map codec + allocator state
+//!   (C `space_map`, the durable per-metaslab space model that supersedes the
+//!   [`space::DmuSpace`] bump allocator; K9 Work Item A).
 //! - [`dnode`] — the allocation unit: the on-disk dnode + its in-memory
 //!   `bptree` (the `(level, blkid) → blkptr` map), refcounted
 //!   hold/rele/try-claim, allocate/reallocate/destroy, and the B-tree sync
@@ -40,4 +43,5 @@ pub mod dnode;
 pub mod objset;
 pub mod phys;
 pub mod space;
+pub mod spacemap;
 pub mod tx;

@@ -784,16 +784,24 @@ impl Drop for Buf<'_> {
 /// (`ZioError::Io`) rather than silently read unchecked. The compression
 /// transform is attached whenever the block requests one (the ZIO layer
 /// resolves `on` / `inherit` → the pool default and rejects the rest).
+///
+/// **Ordering**: compression is pushed *before* the checksum, so the
+/// checksum covers the physical (compressed) bytes — OpenZFS's write
+/// pipeline runs `zio_write_compress` → `zio_checksum_generate` (the last
+/// transform), and `zio_push_transform` swaps in the compressed buffer
+/// immediately. On a read (`Revert`) the pipeline reverses: the checksum is
+/// verified over the compressed block, *then* the block is decompressed.
 fn install_transforms(z: &Zio, bp: &BlkPtr) -> Result<(), ZioError> {
     let checksum = bp.checksum_typed().ok_or(ZioError::Io)?;
-    match checksum {
-        ZioChecksum::Off => {}
-        c if arc_cksum_needed(c) => z.push_transform(ZioTransform::Checksum),
-        _ => return Err(ZioError::Io),
+    if checksum != ZioChecksum::Off && !arc_cksum_needed(checksum) {
+        return Err(ZioError::Io);
     }
     let compress = bp.compress_typed().ok_or(ZioError::Io)?;
     if compress.needs_transform() {
         z.push_transform(ZioTransform::Compress);
+    }
+    if checksum != ZioChecksum::Off {
+        z.push_transform(ZioTransform::Checksum);
     }
     Ok(())
 }

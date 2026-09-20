@@ -30,6 +30,12 @@ pub const DNODE_CORE_SIZE: usize = 64;
 pub const DNODE_SHIFT: u32 = 9;
 /// `DNODE_MIN_SIZE` — 512 bytes.
 pub const DNODE_MIN_SIZE: usize = 1 << DNODE_SHIFT;
+/// The dnode-array data-block size — 16 KiB in the Klaras C pools (the meta
+/// dnode's `dn_datablkszsec == 32` sectors). The on-disk array packs
+/// [`DNODES_PER_ARRAY_BLOCK`] dnode records per block.
+pub const DNODE_ARRAY_BLOCK: u64 = 1 << 14;
+/// dnode slots per dnode-array block (16 KiB / 512 B = 32).
+pub const DNODES_PER_ARRAY_BLOCK: u64 = DNODE_ARRAY_BLOCK / DNODE_MIN_SIZE as u64;
 /// `DN_OLD_MAX_BONUSLEN` — the bonus length (`512 - 64 - sizeof(blkptr_t)`).
 pub const DN_OLD_MAX_BONUSLEN: usize =
     DNODE_MIN_SIZE - DNODE_CORE_SIZE - mem::size_of::<BlkPtrRaw>();
@@ -156,11 +162,21 @@ impl DnodePhys {
         ))
     }
 
-    /// Write the top-level blkptr at `i` (0-based, < `DN_MAX_NBLKPTR`).
+    /// Set the top-level blkptr at `i` (0-based, < `DN_MAX_NBLKPTR`).
     pub fn set_blkptr(&mut self, i: usize, bp: BlkPtr) {
         let off = i * mem::size_of::<BlkPtrRaw>();
         self.tail[off..off + mem::size_of::<BlkPtrRaw>()]
             .copy_from_slice(&blkptr_raw_to_bytes(&bp.to_raw()));
+    }
+
+    /// The raw (un-decoded) top-level blkptr at `i` (0-based, <
+    /// `DN_MAX_NBLKPTR`) — the on-disk 128-byte form, so the embedded-payload
+    /// fields (which the safe view decodes with the non-embedded size
+    /// convention) can be read verbatim.
+    #[must_use]
+    pub fn blkptr_raw(&self, i: usize) -> BlkPtrRaw {
+        let off = i * mem::size_of::<BlkPtrRaw>();
+        blkptr_raw_from_bytes(&self.tail[off..off + mem::size_of::<BlkPtrRaw>()])
     }
 
     // -- bonus (the union's bonus view) ----------------------------------

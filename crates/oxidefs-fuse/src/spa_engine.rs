@@ -430,7 +430,17 @@ impl SpaPool {
             );
             let dev = Arc::from_concrete(Arc::new(io));
             let entry = (path.display().to_string(), dev, psize);
-            if is_selected {
+            // The selected pool's *first* device leads (C `spa_import` reads
+            // the config from the first vdev). Retain any additional selected
+            // devices (a multi-leg pool's legs, or a stray same-guid sibling
+            // such as `pool_file.snap`) in `leaves` as well: `build_node`
+            // matches the label's recorded leaf path (by exact path, then
+            // basename) against the whole list to recover the device and
+            // `psize`, so dropping every but the last selected device here
+            // would leave a recorded path with no matching leaf (→ `psize 0`
+            // → `file_open` `Io`). Overwriting `lead` unconditionally was the
+            // bug.
+            if is_selected && lead.is_none() {
                 lead = Some(entry);
             } else {
                 leaves.push(entry);

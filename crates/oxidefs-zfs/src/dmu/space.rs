@@ -28,9 +28,14 @@
 //! lives on the [`crate::dmu::Dmu`] context, not here (this module is pure
 //! state + I/O-free allocation logic).
 
+use core::mem;
+
 use alloc::collections::BTreeMap;
 
 use oxidefs_core::{Error, OxideResult};
+
+use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
+use crate::io::blkptr::{BlkPtr, BlkPtrRaw};
 
 // ─────────────────────────────────────────────────────────────────────
 // Constants
@@ -263,6 +268,15 @@ pub struct DmuSuperblock {
     pub next_objset_id: u64,
     /// The objset registry: `objset_id → record`.
     pub objsets: BTreeMap<u64, ObjsetRecord>,
+    /// The A→B C-dnode-array view (K9 Work Item C): for an imported C pool,
+    /// `objid → (the dnode-array block's blkptr, the slot within it)` — the
+    /// object's 512-byte record lives *inside* the (possibly LZ4-compressed)
+    /// 16 KiB C dnode-array block at that slot, and
+    /// [`crate::dmu::objset::Objset`] reads it through the ARC (decompress +
+    /// verify) instead of a raw device offset. Empty for a B→A pool (whose
+    /// records are raw 512-byte regions addressed by
+    /// [`ObjsetRecord::objects`]).
+    pub c_views: BTreeMap<u64, (BlkPtr, u64)>,
 }
 
 impl DmuSuperblock {
@@ -276,6 +290,7 @@ impl DmuSuperblock {
             space: DmuSpace::new(DATA_START, vdev_size),
             next_objset_id: 1,
             objsets: BTreeMap::new(),
+            c_views: BTreeMap::new(),
         }
     }
 
@@ -348,6 +363,15 @@ impl DmuSuperblock {
                 v.extend_from_slice(&dnode_offset.to_le_bytes());
             }
         }
+        // The C-dnode-array view (a trailing, self-terminating section: a
+        // v1 blob without it deserializes with an empty view — backward-
+        // compatible). Zero for a B→A pool, so its on-disk form is unchanged.
+        v.extend_from_slice(&(self.c_views.len() as u32).to_le_bytes());
+        for (&objid, (bp, slot)) in &self.c_views {
+            v.extend_from_slice(&objid.to_le_bytes());
+            v.extend_from_slice(&slot.to_le_bytes());
+            v.extend_from_slice(&blkptr_raw_to_bytes(&bp.to_raw()));
+        }
         v
     }
 
@@ -405,6 +429,19 @@ impl DmuSuperblock {
             );
         }
 
+        // The C-dnode-array view: present only when the blob carries the
+        // trailing section (a v1 blob without it — or the zeroed tail of a
+        // 256 KiB device read — yields an empty view).
+        let mut c_views = BTreeMap::new();
+        if r.pos < r.buf.len() {
+            for _ in 0..r.u32()? {
+                let objid = r.u64()?;
+                let slot = r.u64()?;
+                let raw = blkptr_raw_from_bytes(r.take(mem::size_of::<BlkPtrRaw>())?);
+                c_views.insert(objid, (BlkPtr::from_raw(raw), slot));
+            }
+        }
+
         Ok(Self {
             magic,
             version,
@@ -417,6 +454,7 @@ impl DmuSuperblock {
             },
             next_objset_id,
             objsets,
+            c_views,
         })
     }
 }
@@ -598,10 +636,27 @@ mod tests {
         rec.used = 65536;
         rec.objects.insert(1, d1);
         rec.objects.insert(7, d2);
+        // The A→B C-dnode-array view (K9 C) round-trips too.
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = crate::io::blkptr::Dva {
+            asize: 1 << 14,
+            vdev: 2,
+            offset: 0x10_0000,
+            gang: false,
+        };
+        bp.lsize = 1 << 14;
+        bp.psize = 1 << 14;
+        sb.c_views.insert(3, (bp, 5));
 
         let bytes = sb.serialize();
         let back = DmuSuperblock::deserialize(&bytes).unwrap();
         assert_eq!(back, sb);
+
+        // A v1 blob without the trailing section (the old format — truncated
+        // at the `objsets` section) still deserializes: empty view.
+        let legacy = &bytes[..bytes.len() - 148]; // cut the whole `c_views` section (4 + 144)
+        let back = DmuSuperblock::deserialize(legacy).unwrap();
+        assert!(back.c_views.is_empty());
     }
 
     #[test]
@@ -613,8 +668,11 @@ mod tests {
 
         let good = DmuSuperblock::new(VDEV);
         let bytes = good.serialize();
+        // Truncate into the mandatory body (the `objsets` count): the
+        // trailing zero-count `c_views` section is optional, but a cut that
+        // leaves a partial mandatory field is still corrupt.
         assert_eq!(
-            DmuSuperblock::deserialize(&bytes[..bytes.len() - 4]),
+            DmuSuperblock::deserialize(&bytes[..bytes.len() - 20]),
             Err(Error::Corrupt)
         );
     }

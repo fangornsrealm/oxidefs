@@ -412,7 +412,22 @@ impl Leaf {
         while c != CHAIN_END {
             let e = self.chunks[c as usize]
                 .as_entry()
-                .expect("hash chain chunk not entry");
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "[K9DBG] Leaf::lookup PANIC h={h:#x} bucket={bucket} chain_pos c={c} chunk.ty={} key.len={} intlen={} header={{bt={:#x} magic={:#x} nfree={} nentries={} prefix={:#x} plen={} fl={}}}",
+                        self.chunks[c as usize].ty(),
+                        key.len(),
+                        intlen,
+                        self.header.lh_block_type,
+                        self.header.lh_magic,
+                        self.header.lh_nfree,
+                        self.header.lh_nentries,
+                        self.header.lh_prefix,
+                        self.header.lh_prefix_len,
+                        self.header.lh_freelist
+                    );
+                    panic!("hash chain chunk not entry")
+                });
             if e.le_hash == h
                 && self.array_match(key, intlen, e.le_name_chunk, e.le_name_numints as u64)
             {

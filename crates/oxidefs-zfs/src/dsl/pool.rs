@@ -834,10 +834,53 @@ impl DslPool {
     ///   dataset block;
     /// - the mapped ZIO error on a read failure.
     pub fn open(name: &str, arc: ArcCache, exec: DslExecutor, txg: Txg) -> OxideResult<Self> {
+        Self::open_impl(name, arc, exec, txg, None)
+    }
+
+    /// Open a pool whose durable state is the **C on-disk model** (the A→B
+    /// import, K9 Work Item C): there is no OxideFS superblock, so the MOS is
+    /// reconstructed from the label's `ub_rootbp` (the C `objset_phys_t` root
+    /// — [`c_root_superblock`]). `vdev_size` bounds the (legacy) allocator.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — the root is a hole (no C MOS on disk);
+    /// - [`Error::Corrupt`] — a bad `objset_phys_t` / dnode array;
+    /// - the mapped ZIO error on a read / verify failure.
+    pub fn open_from_c_root(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        root: BlkPtr,
+        vdev_size: u64,
+    ) -> OxideResult<Self> {
+        Self::open_impl(name, arc, exec, txg, Some((root, vdev_size)))
+    }
+
+    /// [`Self::open`] with an optional A→B C-state fallback (`c_state` = the
+    /// label's `ub_rootbp` + `vdev_size`): when the OxideFS superblock is
+    /// absent / corrupt, the durable state is rebuilt from the C MOS root.
+    fn open_impl(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        c_state: Option<(BlkPtr, u64)>,
+    ) -> OxideResult<Self> {
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
-        let mut sb = read_superblock(&exec, txg)?;
+        // The durable state: the OxideFS superblock, or (A→B) the C MOS root.
+        // A C pool has no OxideFS superblock at `SUPERBLOCK_OFFSET` (its magic
+        // check fails), so the legacy read falls through to the C path.
+        let mut sb = match read_superblock(&exec, txg) {
+            Ok(sb) => sb,
+            Err(_) => {
+                let (root, vdev_size) = c_state.ok_or(Error::PoolNotFound)?;
+                c_root_superblock(&arc, &exec, txg, root, vdev_size)?
+            }
+        };
 
         // Layout detection (K2a Step 2): the NEW C-importable layout names
         // `root_dataset` in the pool dir (MOS object 1); the OLD name-ZAP
@@ -845,16 +888,29 @@ impl DslPool {
         // name-map reconstruction.
         let is_new = {
             let io = ZapIo::new(txg, &arc, &exec);
-            let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+            let mut zap = match Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io) {
+                Ok(z) => z,
+                Err(e) => {
+                    eprintln!("[K9DBG] open_impl: is_new probe Zap::open FAILED: {e:?}");
+                    return Err(e);
+                }
+            };
             let present = matches!(zap.lookup(b"root_dataset", &io), Ok(_));
+            eprintln!("[K9DBG] open_impl: is_new={present}");
             sb = zap.close();
             present
         };
 
         let (datasets, root_dsobj) = if is_new {
-            open_new_layout(sb.clone(), &arc, &exec, txg, name)?
+            open_new_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
+                eprintln!("[K9DBG] open_impl: open_new_layout FAILED: {e:?}");
+                e
+            })?
         } else {
-            open_old_layout(sb.clone(), &arc, &exec, txg, name)?
+            open_old_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
+                eprintln!("[K9DBG] open_impl: open_old_layout FAILED: {e:?}");
+                e
+            })?
         };
         let layout = if is_new {
             DslLayout::New
@@ -2266,6 +2322,206 @@ fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
     DmuSuperblock::deserialize(&zio.data_slice())
 }
 
+/// Rebuild a [`DmuSuperblock`] from a C-created pool's MOS root (the A→B
+/// import fallback, K9 Work Item C): read the `objset_phys_t` (the `ub_rootbp`
+/// block, decompressed + checksum-verified by the ARC), confirm it is a meta
+/// objset (`os_type == DMU_OST_META == 1`), walk the meta-dnode's dnode-array
+/// block(s), and reconstruct the object registry.
+///
+/// The registry is a **view** over the C on-disk layout, not a copy: each
+/// object's 512-byte dnode record stays where C wrote it (in the dnode array,
+/// 32 records per 16 KiB block), and [`Objset`] reads exactly those bytes — its
+/// blkptrs already name the pool's data blocks at their C offsets, so no write
+/// is needed to import. A zero slot is a free object id (no record).
+///
+/// The allocator is seeded "all free in the data region" (the legacy baseline);
+/// the authoritative free/allocated accounting comes from the space maps (K9
+/// §3.2), which the caller loads on top.
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — the root is a hole (no C MOS on disk);
+/// - [`Error::Corrupt`] — a truncated / wrong-type `objset_phys_t`, a bad
+///   dnode array, or an empty object set;
+/// - the mapped ZIO error on a read / verify failure.
+fn c_root_superblock(
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    root: BlkPtr,
+    vdev_size: u64,
+) -> OxideResult<DmuSuperblock> {
+    if root.is_hole() {
+        return Err(Error::PoolNotFound);
+    }
+    eprintln!(
+        "[K9DBG] c_root: n_dvas={} gang={} raidz={} lsize={} psize={} compress={:?} cksum={:?} type_={} level={}",
+        root.n_dvas(),
+        root.is_gang(),
+        root.is_raidz(),
+        root.lsize,
+        root.psize,
+        root.compress_typed(),
+        root.checksum_typed(),
+        root.type_,
+        root.level
+    );
+    for (i, dva) in root.blk_dva.iter().enumerate() {
+        if dva.asize != 0 {
+            eprintln!(
+                "[K9DBG] c_root: dva[{}]: vdev={} asize={} offset={:#x} gang={}",
+                i, dva.vdev, dva.asize, dva.offset, dva.gang
+            );
+        }
+    }
+    // 1) The `objset_phys_t` (the ARC decompresses LZ4 + verifies Fletcher4).
+    //    The bookmark matches the B→A writer's keying (`assemble_mos_root`
+    //    writes the root as obj-0 level 2) so an ARC shared between the two
+    //    paths never aliases the root with a dnode-array block (obj-0 level
+    //    0) under the same key.
+    let root_bytes = match arc.read(
+        Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+        &root,
+        txg,
+        exec,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[K9DBG] c_root: root ARC read failed: {e:?}");
+            return Err(zio_err(e));
+        }
+    };
+    eprintln!(
+        "[K9DBG] c_root: root read OK, {} bytes, root={root:?}",
+        root_bytes.len()
+    );
+    eprintln!(
+        "[K9DBG] c_root: root read OK, {} bytes, root={root:?}",
+        root_bytes.len()
+    );
+    if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
+        return Err(Error::Corrupt);
+    }
+    let os_phys = ObjsetPhys::from_bytes(&root_bytes);
+    eprintln!(
+        "[K9DBG] c_root: os_type={} meta nlevels={} nblkptr={} maxblkid={}",
+        os_phys.os_type,
+        os_phys.os_meta_dnode.dn_nlevels,
+        os_phys.os_meta_dnode.dn_nblkptr,
+        os_phys.os_meta_dnode.dn_maxblkid
+    );
+    // C `dmu_objset_open_impl` requires the MOS to be a meta objset.
+    if os_phys.os_type != 1 {
+        return Err(Error::Corrupt);
+    }
+    let meta = os_phys.os_meta_dnode;
+    if meta.dn_nblkptr == 0 {
+        return Err(Error::Corrupt);
+    }
+
+    // 2) The dnode-array level-0 blocks (the meta-dnode's `dn_nlevels`).
+    const DNODE_ARRAY_BLK: u64 = 1 << 14; // 16 KiB (C `dn_datablkszsec == 32`)
+    const SLOTS_PER_BLOCK: u64 = DNODE_ARRAY_BLK / DNODE_MIN_SIZE as u64; // 32
+    let mut level0: Vec<BlkPtr> = Vec::new();
+    match meta.dn_nlevels {
+        1 => {
+            for i in 0..meta.dn_nblkptr as usize {
+                level0.push(meta.blkptr(i));
+            }
+        }
+        2 => {
+            // One interior block holds the level-0 blkptrs (C `dn_nlevels == 2`).
+            let ind_bp = meta.blkptr(0);
+            let ind_bytes = arc
+                .read(
+                    Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, 0),
+                    &ind_bp,
+                    txg,
+                    exec,
+                )
+                .map_err(zio_err)?;
+            let bs = mem::size_of::<BlkPtrRaw>();
+            for i in 0..ind_bytes.len() / bs {
+                let raw = blkptr_raw_from_bytes(&ind_bytes[i * bs..(i + 1) * bs]);
+                level0.push(BlkPtr::from_raw(raw));
+            }
+        }
+        _ => return Err(Error::Corrupt),
+    }
+    if level0.iter().all(|bp| bp.is_hole()) {
+        return Err(Error::Corrupt);
+    }
+
+    // 3) The object registry: `objid → device offset of its dnode record`
+    //    (a view into the C dnode array) + the C-view itself (`objid →`
+    //    array-block blkptr + slot) so [`Objset`] reads the record through
+    //    the ARC (decompress + verify) instead of a raw 512-byte read.
+    let mut objects = BTreeMap::new();
+    let mut c_views = BTreeMap::new();
+    let mut max_objid: u64 = 0;
+    for (bi, bp) in level0.iter().enumerate() {
+        if bp.is_hole() {
+            continue;
+        }
+        if (bi as u64) > meta.dn_maxblkid {
+            // `dn_maxblkid` is the meta dnode's highest allocated **block** id
+            // (a level-0 blkid), not an objid bound — past it, no array block
+            // is live. (It bounds the *blocks*, so objids may run far past
+            // it: 32 dnodes per block.)
+            break;
+        }
+        let block = arc
+            .read(
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, bi as u64),
+                bp,
+                txg,
+                exec,
+            )
+            .map_err(zio_err)?;
+        eprintln!(
+            "[K9DBG] c_root: array block {bi} read OK, {} bytes",
+            block.len()
+        );
+        let base = bp.blk_dva[0].offset;
+        let n_slots = core::cmp::min(
+            SLOTS_PER_BLOCK,
+            (block.len() as u64) / DNODE_MIN_SIZE as u64,
+        );
+        // A live dnode with `dn_extra_slots == e` occupies `e + 1` slots
+        // (C `dn_num_slots = dn_extra_slots + 1`) — skip its interior slots,
+        // they are bonus bytes, not dnodes.
+        let mut s = 0u64;
+        while s < n_slots {
+            let off = (s as usize) * DNODE_MIN_SIZE;
+            let rec = &block[off..off + DNODE_MIN_SIZE];
+            let phys = DnodePhys::from_bytes(rec);
+            if phys.dn_type == 0 {
+                s += 1; // a free slot (no record)
+                continue;
+            }
+            let objid = (bi as u64) * SLOTS_PER_BLOCK + s;
+            objects.insert(objid, base + s * DNODE_MIN_SIZE as u64);
+            c_views.insert(objid, (*bp, s));
+            max_objid = core::cmp::max(max_objid, objid);
+            s += 1 + phys.dn_extra_slots as u64;
+        }
+    }
+    if objects.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    // The next free id: one past the highest present (a C `dmu_object_alloc`
+    // free-tree scan hands out `max + 1` first).
+    let next_objset_id = max_objid.wrapping_add(1);
+
+    let mut rec = crate::dmu::space::ObjsetRecord::new(MOS_BLOCKSIZE);
+    rec.objects = objects;
+    let mut sb = DmuSuperblock::new(vdev_size);
+    sb.c_views = c_views;
+    sb.objsets.insert(MOS_OBJSET_ID, rec);
+    sb.next_objset_id = next_objset_id;
+    Ok(sb)
+}
+
 /// Reconstruct a pool from the OLD name-ZAP layout (the K2 MVP): full name →
 /// dsobj, each dataset from its block 0 (the combined header).
 fn open_old_layout(
@@ -2327,6 +2583,7 @@ fn open_new_layout(
         sb = zap.close();
         rd
     };
+    eprintln!("[K9DBG] open_new_layout: root_dir={root_dir}");
 
     // The root dataset, the `$ORIGIN` head, and the origin snap (one
     // open→read→close pass over the MOS — the C `dsl_dataset_hold_obj`
@@ -2376,6 +2633,7 @@ fn open_new_layout(
         snap.dd = origin_dir_phys;
         datasets.insert(origin_snap, snap);
     }
+    eprintln!("[K9DBG] open_new_layout: root_ds={root_ds} root_childmap={root_childmap}");
 
     // Walk the root dir's child map for the user datasets (the `$MOS` /
     // `$ORIGIN` / `$FREE` specials are skipped — the head/snap are above).
@@ -2471,8 +2729,19 @@ fn read_dir_bonus(
     txg: Txg,
     exec: &DslExecutor,
 ) -> OxideResult<DslDirPhys> {
-    let bonus = mos.bonus(dir_obj, arc, txg, exec)?;
+    let bonus = match mos.bonus(dir_obj, arc, txg, exec) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[K9DBG] read_dir_bonus dir_obj={dir_obj} FAILED: {e:?}");
+            return Err(e);
+        }
+    };
     if bonus.len() != DSL_DIR_PHYS_SIZE {
+        eprintln!(
+            "[K9DBG] read_dir_bonus dir_obj={dir_obj}: bonus.len()={} != DSL_DIR_PHYS_SIZE={}",
+            bonus.len(),
+            DSL_DIR_PHYS_SIZE
+        );
         return Err(Error::Corrupt);
     }
     Ok(DslDirPhys::from_bytes(&bonus))
@@ -2486,8 +2755,19 @@ fn read_ds_bonus(
     txg: Txg,
     exec: &DslExecutor,
 ) -> OxideResult<DslDatasetPhys> {
-    let bonus = mos.bonus(ds_obj, arc, txg, exec)?;
+    let bonus = match mos.bonus(ds_obj, arc, txg, exec) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[K9DBG] read_ds_bonus ds_obj={ds_obj} FAILED: {e:?}");
+            return Err(e);
+        }
+    };
     if bonus.len() != DSL_DATASET_PHYS_SIZE {
+        eprintln!(
+            "[K9DBG] read_ds_bonus ds_obj={ds_obj}: bonus.len()={} != DSL_DATASET_PHYS_SIZE={}",
+            bonus.len(),
+            DSL_DATASET_PHYS_SIZE
+        );
         return Err(Error::Corrupt);
     }
     Ok(DslDatasetPhys::from_bytes(&bonus))
@@ -3758,5 +4038,129 @@ mod tests {
             .header
             .log()
             .is_hole());
+    }
+
+    // -- K9 Work Item C: the A→B import (C MOS root → superblock) --------
+
+    /// Zero the OxideFS superblock region (a C pool never has one) so the
+    /// open's `read_superblock` fails into the C fallback path.
+    fn kill_superblock(mem: &Arc<Mutex<Vec<u8>>>) {
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        write_raw(
+            SUPERBLOCK_OFFSET,
+            &alloc::vec![0u8; SUPERBLOCK_READ_SIZE as usize],
+            TXG,
+            &exec,
+        )
+        .expect("zero the superblock region");
+    }
+
+    #[test]
+    fn c_root_superblock_reconstructs_the_object_registry() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (pool, root) = new_layout_pool(mem.clone());
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let sb = c_root_superblock(&arc(), &exec, TXG, root, VDEV).expect("c root sb");
+
+        // The reconstructed object set is exactly the MOS registry the pool
+        // wrote (the dnode array packs one slot per allocated object).
+        let want = pool
+            .sb()
+            .objset(MOS_OBJSET_ID)
+            .expect("the MOS")
+            .objects
+            .keys()
+            .copied()
+            .collect::<alloc::collections::BTreeSet<_>>();
+        let got = sb
+            .objset(MOS_OBJSET_ID)
+            .expect("the MOS")
+            .objects
+            .keys()
+            .copied()
+            .collect::<alloc::collections::BTreeSet<_>>();
+        assert_eq!(got, want);
+        assert_eq!(sb.next_objset_id, *want.iter().max().unwrap() + 1);
+
+        // The C view addresses every record inside its dnode-array block
+        // (slot < 32, a non-hole block pointer).
+        for objid in want.iter() {
+            let (bp, slot) = *sb.c_views.get(objid).expect("a c view per object");
+            assert!(!bp.is_hole(), "obj {objid}: a live array block");
+            assert!(slot < 32, "obj {objid}: slot within the 16 KiB block");
+        }
+    }
+
+    #[test]
+    fn open_from_c_root_roundtrips_the_datasets() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (_pool, root) = new_layout_pool(mem.clone());
+        kill_superblock(&mem); // a C pool has no OxideFS superblock
+
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let pool = DslPool::open_from_c_root("tank", arc(), exec, TXG, root, VDEV)
+            .expect("open_from_c_root");
+        let names = pool
+            .datasets
+            .values()
+            .map(|d| d.name.clone())
+            .collect::<alloc::collections::BTreeSet<_>>();
+        // The full NEW-layout graph, read through the C dnode-array view:
+        // the pool (root) + the $ORIGIN head + the origin snap.
+        assert_eq!(
+            names,
+            alloc::collections::BTreeSet::from([
+                "tank".to_string(),
+                "$ORIGIN".to_string(),
+                "$ORIGIN@$ORIGIN".to_string(),
+            ])
+        );
+        assert!(pool.root_dsobj > 0, "the root dataset is found");
+    }
+
+    #[test]
+    fn c_root_superblock_rejects_a_hole_root() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (_pool, _root) = new_layout_pool(mem.clone());
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let err = c_root_superblock(&arc(), &exec, TXG, BlkPtr::ZERO, VDEV).unwrap_err();
+        assert_eq!(err, Error::PoolNotFound);
+    }
+
+    #[test]
+    fn c_root_superblock_rejects_a_non_meta_root() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, root) = new_layout_pool(mem.clone());
+        // Rewrite the root as a ZFS objset (`os_type == 2`) — not a MOS.
+        let bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+        let mut bad = ObjsetPhys::from_bytes(&bytes);
+        bad.os_type = 2; // DMU_OST_ZFS — the MOS must be DMU_OST_META (1)
+        let off = root.blk_dva[0].offset;
+        let bad_bp = pool
+            .write_mos_block(
+                OBJSET_PHYS_SIZE_V3 as u64,
+                off,
+                ot::OBJSET,
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+                &bad.to_bytes(),
+                TXG,
+            )
+            .expect("rewrite the root");
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let err = c_root_superblock(&arc(), &exec, TXG, bad_bp, VDEV).unwrap_err();
+        assert_eq!(err, Error::Corrupt);
+    }
+
+    #[test]
+    fn open_from_c_root_rejects_a_hole_root() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (_pool, _root) = new_layout_pool(mem.clone());
+        kill_superblock(&mem); // force the C fallback
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let err = DslPool::open_from_c_root("tank", arc(), exec, TXG, BlkPtr::ZERO, VDEV)
+            .err()
+            .expect("a hole root must fail");
+        assert_eq!(err, Error::PoolNotFound);
     }
 }

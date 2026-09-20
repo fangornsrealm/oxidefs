@@ -77,6 +77,7 @@ pub use dmu::dnode::{Dnode, SPA_MAXBLOCKSIZE};
 pub use dmu::objset::{DmuObjsetStats, Objset};
 pub use dmu::phys::{DnodePhys, ObjsetPhys, ZilHeader};
 pub use dmu::space::{DmuSpace, DmuSuperblock, ObjsetRecord};
+pub use dmu::spacemap::{MapType, SpaceMap, SpaceMapEntry, SpaceMapPhys, SPACE_MAP_PHYS_SIZE};
 pub use dmu::tx::Tx;
 pub use dsl::{Deadlist, DslDataset, DslExecutor, DslPool, DslPropValue, DslProps};
 pub use io::{

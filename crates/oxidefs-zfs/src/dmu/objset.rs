@@ -40,15 +40,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
 use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
+use crate::compress::{lz4_decompress, ZioCompress};
 use crate::dmu::dnode::{ot, zio_err, Dnode, SPA_MAXBLOCKSIZE};
-use crate::dmu::phys::{DnodePhys, DNODE_MIN_SIZE};
+use crate::dmu::phys::{DnodePhys, DNODES_PER_ARRAY_BLOCK, DNODE_MIN_SIZE};
 use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DNODE_BYTES, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
 use crate::io::api::{zio_read_phys, zio_write_phys};
-use crate::io::blkptr::BlkPtr;
+use crate::io::blkptr::{BlkPtr, BlkPtrRaw, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::ZioExecutor;
@@ -152,8 +153,12 @@ impl Objset {
             holds: AtomicUsize::new(0),
         };
         let objects = os.record().objects.clone();
+        eprintln!("[K9DBG] Objset::open id={id} nobjects={}", objects.len());
         for (objid, offset) in objects {
-            os.load_dnode(objid, offset, arc, txg, executor)?;
+            if let Err(e) = os.load_dnode(objid, offset, arc, txg, executor) {
+                eprintln!("[K9DBG] Objset::open id={id}: load_dnode {objid} FAILED: {e:?}");
+                return Err(e);
+            }
         }
         // Resume the counter past everything loaded (C: `os_next_alloc` is
         // seeded from the on-disk objects on open).
@@ -312,11 +317,72 @@ impl Objset {
             return Ok(data);
         }
         let bp = dn.block(0, blkid).unwrap_or(BlkPtr::ZERO);
+        if bp.is_embedded() {
+            // Embedded block pointer (`SPA_FEATURE_EMBEDDED_DATA`): the block's
+            // data is carried inline in the block pointer (14 payload words),
+            // optionally compressed — not on the vdev. Decode it here instead of
+            // following the (nonsense) device address (C `decode_embedded_bp`).
+            return Self::decode_embedded(&dn.phys(), blkid);
+        }
         if bp.is_hole() {
             return Ok(vec![0u8; dn.dblksz() as usize]);
         }
-        arc.read(dn.bookmark(0, blkid), &bp, txg, executor)
-            .map_err(zio_err)
+        match arc.read(dn.bookmark(0, blkid), &bp, txg, executor) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                eprintln!(
+                    "[K9DBG] Objset::read os={} obj={objid} blkid={blkid} ARC READ FAILED: {e:?} bp={bp:?} dblksz={}",
+                    self.id,
+                    dn.dblksz()
+                );
+                Err(zio_err(e))
+            }
+        }
+    }
+
+    /// Decode an embedded block pointer (`SPA_FEATURE_EMBEDDED_DATA`) for a
+    /// top-level (`dn_nlevels == 1`) block: the block's data is carried inline
+    /// in the dnode's block pointer rather than pointing at a vdev block.
+    ///
+    /// In this port, embedded pointers occur only as a dnode's own top-level
+    /// data block (a microzap's single block), so the raw 128-byte pointer is
+    /// the dnode tail slot `blkid`; an embedded interior block (multi-level) is
+    /// not supported by the read path.
+    fn decode_embedded(phys: &DnodePhys, blkid: u64) -> OxideResult<Vec<u8>> {
+        if phys.dn_nlevels != 1 || blkid >= phys.dn_nblkptr as u64 {
+            return Err(Error::NotSupported);
+        }
+        Self::decode_embedded_blkptr(phys.blkptr_raw(blkid as usize))
+    }
+
+    /// Decode one embedded block pointer (C `decode_embedded_bp`): extract the
+    /// 14 payload words (112 bytes), take the first `PSIZE` stored bytes, and
+    /// expand them to the `LSIZE` logical bytes — a plain copy when
+    /// `compress == off`, a decompression (LZ4) otherwise.
+    fn decode_embedded_blkptr(raw: BlkPtrRaw) -> OxideResult<Vec<u8>> {
+        let lsize = raw.bpe_lsize() as usize;
+        let psize = raw.bpe_psize() as usize;
+        if lsize == 0 || psize > BPE_PAYLOAD_SIZE {
+            return Err(Error::Corrupt);
+        }
+        let payload = raw.bpe_payload();
+        match ZioCompress::from_u8(raw.bpe_compress()) {
+            Some(ZioCompress::Off) => {
+                // Uncompressed: the logical data is the first `lsize` stored
+                // bytes (C asserts `lsize == psize`).
+                if lsize > psize {
+                    return Err(Error::Corrupt);
+                }
+                Ok(payload[..lsize].to_vec())
+            }
+            Some(ZioCompress::Lz4) => {
+                // The `psize` stored bytes are `[4-byte BE length][LZ4 block]`.
+                lz4_decompress(&payload[..psize], lsize).map_err(|_| Error::Corrupt)
+            }
+            // `None` (unknown) or a recognized-but-unimplemented algorithm
+            // (zle / lzjb / gzip / zstd) on an embedded block.
+            _ => Err(Error::NotSupported),
+        }
     }
 
     /// Free object `objid` entirely (the C `dmu_free` / `dnode_free_long`
@@ -503,6 +569,23 @@ impl Objset {
         self.record().blocksize
     }
 
+    /// The per-object data block size of `objid` (C `dn_get_dblksize` — the
+    /// dnode's `dn_datablkszsec << 9`): the size the object's blocks actually
+    /// use.
+    ///
+    /// Unlike [`Self::blocksize`] (the objset's *default* block size), this
+    /// reflects a specific object — which is what a ZAP's geometry
+    /// (pointer-table offset, leaf layout) depends on. Returns `None` if the
+    /// object is not loaded or carries no explicit block size
+    /// (`dn_datablkszsec == 0`).
+    #[must_use]
+    pub fn object_blocksize(&self, objid: u64) -> Option<u64> {
+        self.dnodes
+            .get(&objid)
+            .map(|dn| dn.dblksz())
+            .filter(|&b| b != 0)
+    }
+
     /// The number of in-memory objects (the C `os_dnodes` count, MVP).
     #[must_use]
     pub fn object_count(&self) -> usize {
@@ -564,6 +647,13 @@ impl Objset {
 
     /// Load one dnode from disk (record + block map) into the map (C
     /// `dnode_hold`), behind the shared handle.
+    ///
+    /// A record may live in one of two places (K9 Work Item C): a raw
+    /// 512-byte region at `offset` (a B→A pool — the inverse of
+    /// [`write_raw`]), or **slot `c_views[objid]` inside a C dnode-array
+    /// block** (an A→B imported C pool — the record is packed 32-per-16-KiB
+    /// block, possibly LZ4-compressed, so it must be read through the ARC:
+    /// device transfer + decompress + checksum verify, then sliced out).
     fn load_dnode(
         &mut self,
         objid: u64,
@@ -572,10 +662,60 @@ impl Objset {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        let bytes = read_raw(offset, DNODE_MIN_SIZE, txg, executor)?;
+        let bytes = match self.sb.c_views.get(&objid) {
+            Some((bp, slot)) => {
+                // The ARC key names the **array block** (index `objid /
+                // DNODES_PER_ARRAY_BLOCK`), not the slot: `c_root_superblock`
+                // and the B→A writer (`assemble_mos_root`) key the same block
+                // at `(objset, 0, 0, block-index)`, so a slot-based key would
+                // alias a different array block already cached under that key
+                // (the ARC serves hits by key alone, never checking the
+                // blkptr).
+                let block = match arc.read(
+                    Zbookmark::from_parts(self.id, 0, 0, objid / DNODES_PER_ARRAY_BLOCK),
+                    bp,
+                    txg,
+                    executor,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!(
+                            "[K9DBG] load_dnode: view obj {objid} slot {slot} ARC READ FAILED: {e:?} bp={bp:?}"
+                        );
+                        return Err(zio_err(e));
+                    }
+                };
+                eprintln!(
+                    "[K9DBG] load_dnode: view obj {objid} slot {slot} read OK, {} bytes",
+                    block.len()
+                );
+                let off = (*slot as usize) * DNODE_MIN_SIZE;
+                block
+                    .get(off..off + DNODE_MIN_SIZE)
+                    .ok_or(Error::Corrupt)?
+                    .to_vec()
+            }
+            None => read_raw(offset, DNODE_MIN_SIZE, txg, executor)?,
+        };
         let phys = DnodePhys::from_bytes(&bytes);
+        let blkptrs: Vec<_> = (0..phys.dn_nblkptr as usize)
+            .map(|i| phys.blkptr(i))
+            .collect();
+        eprintln!(
+            "[K9DBG] load_dnode: obj {objid} phys: type={} nlevels={} nblkptr={} bonuslen={} maxblkid={} dblkszsec={} blkptrs={:?}",
+            phys.dn_type,
+            phys.dn_nlevels,
+            phys.dn_nblkptr,
+            phys.dn_bonuslen,
+            phys.dn_maxblkid,
+            phys.dn_datablkszsec,
+            blkptrs
+        );
         let dn = Dnode::from_phys(self.id, objid, offset, phys);
-        dn.load_blocks(arc, txg, executor)?;
+        if let Err(e) = dn.load_blocks(arc, txg, executor) {
+            eprintln!("[K9DBG] load_dnode: obj {objid} load_blocks FAILED: {e:?}");
+            return Err(e);
+        }
         self.dnodes.insert(objid, Arc::new(dn));
         Ok(())
     }

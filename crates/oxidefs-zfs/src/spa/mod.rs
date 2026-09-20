@@ -537,6 +537,7 @@ impl Spa {
         rename: Option<&str>,
         force: bool,
     ) -> OxideResult<Spa> {
+        eprintln!("[K9DBG] import_opts entered, {} leaves", leaves.len());
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -617,8 +618,15 @@ impl Spa {
 
         // ── Open the vdevs (children before parents) ─────
         for i in (0..vdevs.len()).rev() {
-            vdev_open(&vdevs[i], psizes[i])?;
+            match vdev_open(&vdevs[i], psizes[i]) {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("[K9DBG] import: vdev_open[{}] failed: {e:?}", i);
+                    return Err(e);
+                }
+            }
         }
+        eprintln!("[K9DBG] import: vdevs opened, {} vdevs", vdevs.len());
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
 
@@ -626,10 +634,15 @@ impl Spa {
         let mut ub = None;
         for i in 0..vdevs.len() {
             if let Some(dev) = &devices[i] {
-                if let Some(candidate) =
-                    vdev_uberblock_load(dev.as_ref(), psizes[i], vdevs[i].ashift())
-                        .map_err(zio_err)?
-                {
+                let candidate =
+                    match vdev_uberblock_load(dev.as_ref(), psizes[i], vdevs[i].ashift()) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("[K9DBG] import: uberblock_load[{}] failed: {e:?}", i);
+                            return Err(zio_err(e));
+                        }
+                    };
+                if let Some(candidate) = candidate {
                     if ub.as_ref().map_or(true, |b| {
                         Uberblock::compare(&candidate, b) > Ordering::Equal
                     }) {
@@ -639,6 +652,10 @@ impl Spa {
             }
         }
         let ub = ub.ok_or(Error::PoolNotFound)?;
+        eprintln!(
+            "[K9DBG] import: ub loaded, txg={:?} rootbp={:?}",
+            ub.ub_txg, ub.ub_rootbp
+        );
 
         // C `BAD_GUID_SUM`: the on-disk guid sum must match the rebuilt tree.
         if ub.ub_guid_sum != vdevs[0].guid_sum {
@@ -661,22 +678,48 @@ impl Spa {
         }
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
-        let mut dsl = DslPool::open(
+        // The C MOS root (the label's `ub_rootbp`): both the A→B import
+        // fallback (K9 Work Item C) and K4's `restore_mos_offsets` key off it.
+        let c_root = crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp));
+        let mut dsl = match DslPool::open(
             &label_name,
             ArcCache::new(arc_target),
-            DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
+            DslExecutor::new(PoolExecutor::new(legs.clone(), VDEV_LABEL_START_SIZE)),
             Txg::from_u64(txg_number),
-        )?;
+        ) {
+            Ok(dsl) => dsl,
+            Err(e) => {
+                eprintln!("[K9DBG] import: DslPool::open failed: {e:?}");
+                // A→B import (K9 Work Item C): there is no OxideFS superblock
+                // at `SUPERBLOCK_OFFSET`, so the durable state is the C MOS —
+                // rebuild the pool from the label's `ub_rootbp`. A hole rootbp
+                // means there is no C-MOS either (nothing to import).
+                if c_root.is_hole() {
+                    return Err(Error::PoolNotFound);
+                }
+                match DslPool::open_from_c_root(
+                    &label_name,
+                    ArcCache::new(arc_target),
+                    DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
+                    Txg::from_u64(txg_number),
+                    c_root,
+                    data_region_size,
+                ) {
+                    Ok(dsl) => dsl,
+                    Err(e) => {
+                        eprintln!("[K9DBG] import: open_from_c_root failed: {e:?}");
+                        return Err(e);
+                    }
+                }
+            }
+        };
         // K4: recover the last-assembled C-visible MOS block offsets from
         // the label's `ub_rootbp` (C `spa_load`'s rootbp): without this the
         // first re-assembly at sync would allocate fresh blocks and orphan
         // the previous ones (the in-place rewrite intent — a stale label's
         // rootbp stays valid across a crash, and the cursor does not
         // advance). A HOLE rootbp (a pool without a C-MOS) is a no-op.
-        dsl.restore_mos_offsets(
-            crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp)),
-            Txg::from_u64(txg_number),
-        )?;
+        dsl.restore_mos_offsets(c_root, Txg::from_u64(txg_number))?;
 
         Ok(Spa {
             name,
@@ -1138,7 +1181,21 @@ fn build_node(
 
     vdevs.push(vd);
     if is_leaf {
-        if let Some((_, dev, psize)) = leaves.iter().find(|(p, _, _)| p.as_str() == path) {
+        // Match the leaf device: the exact path first, then the basename —
+        // a C-created pool's label records the path as it was at `zpool
+        // create` time (often absolute), while an `import -d dir` supplies
+        // the dir-relative name (C's userland finds the device the same
+        // way: scan the directory, match the recorded leaf).
+        let matched = leaves
+            .iter()
+            .find(|(p, _, _)| p.as_str() == path)
+            .or_else(|| {
+                let base = path.rsplit('/').next();
+                leaves
+                    .iter()
+                    .find(|(p, _, _)| p.as_str().rsplit('/').next() == base)
+            });
+        if let Some((_, dev, psize)) = matched {
             devices.push(Some(Arc::clone(dev)));
             psizes.push(*psize);
         } else {
