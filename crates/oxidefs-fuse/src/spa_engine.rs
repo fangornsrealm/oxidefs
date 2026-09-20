@@ -42,6 +42,8 @@ use oxidefs_nvpair::Nvlist;
 use oxidefs_zfs::spa::Spa;
 use oxidefs_zfs::vdev::VdevKind;
 
+use super::engine::{display_mountpoint, hidden_dataset_name, DatasetRow};
+
 use serde::{Deserialize, Serialize};
 
 /// The block size the engine I/Os with for real devices (the sector size of
@@ -572,6 +574,40 @@ pub fn spa_export_pool(root: &Path, name: &str, force: bool) -> OxideResult<()> 
     reg.pools.remove(name);
     save_registry(root, &reg)?;
     Ok(())
+}
+
+/// The `zfs list` rows for a C-compatible SPA pool (the K8a importable
+/// path), rendered through the same [`DatasetRow`] cells as the engine
+/// bridge — so `ofs list` is uniform across both pool kinds.
+///
+/// C `zfs list` never shows hidden internal datasets (see
+/// [`hidden_dataset_name`]) and shows snapshots only when requested —
+/// `include_snaps` mirrors the `--snaps` flag.
+#[must_use]
+pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
+    let avail = pool.spa.space_available();
+    let pool_name = pool.name.clone();
+    pool.spa
+        .datasets()
+        .values()
+        .filter(|ds| !hidden_dataset_name(&ds.name) && (include_snaps || !ds.name.contains('@')))
+        .map(|ds| DatasetRow {
+            name: ds.name.clone(),
+            r#type: ds.prop_type().to_string(),
+            used: ds.prop_used(),
+            available: avail,
+            referenced: ds.prop_refer(),
+            mountpoint: display_mountpoint(ds, &pool_name),
+            origin: {
+                let o = ds.prop_origin();
+                if o.is_empty() {
+                    "-".to_string()
+                } else {
+                    o.to_string()
+                }
+            },
+        })
+        .collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────

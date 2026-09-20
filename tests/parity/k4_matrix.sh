@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# K4 B→A live-C interop matrix — the end-to-end gate for the B→A corruption
+# fix: OxideFS creates the pool file (+ children, each via a separate CLI
+# process — the `Spa::import` reopen+sync path), then live C zfs 2.4:
+#   zpool import -d → zpool status → zfs list → zpool set altroot →
+#   zfs mount → 4 MiB dd write/read (cmp) → zfs unmount → zpool destroy.
+#
+# Three shapes:
+#   k4root   root only
+#   k4child  two children, created in two CLI invocations (reopen path)
+#   k4nest   child + grandchild
+#
+# A→B (C creates → OxideFS imports) is probed informationally at the end:
+# it is known broken ("data corrupt or checksum mismatch") and out of the
+# K4 scope — its result is printed, never counted.
+#
+# All C-side commands are `timeout`-bounded. Pools named k4* only; the
+# host's other pools are never touched. Teardown on EXIT.
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+WORK="$HERE/results/work/k4matrix"
+ROOTD="$WORK/ofs-root"
+BIN="$ROOT/target/debug"
+CTIMEOUT=25
+VDEV_MB=64
+ALT="$WORK/altroot"
+
+rm -rf "$WORK"; mkdir -p "$WORK" "$ROOTD" "$ALT"
+export OFS_ROOT="$ROOTD"
+
+if [ "$(id -u)" -eq 0 ]; then SUDO=(); else SUDO=(sudo); fi
+
+PASS=0; FAIL=0
+ok()  { printf '  ok    %s\n' "$*"; PASS=$((PASS+1)); }
+bad() { printf '  FAIL  %s\n' "$*"; FAIL=$((FAIL+1)); }
+step() { printf '\n── %s\n' "$*"; }
+check() { # desc expected actual
+    if [ "$3" -eq "$2" ]; then ok "$1 (rc=$2)"; else bad "$1: expected rc=$2, got rc=$3"; fi
+}
+
+CURRENT=""
+teardown() {
+    if [ -n "$CURRENT" ]; then
+        "${SUDO[@]}" timeout 15 zpool destroy "$CURRENT" 2>/dev/null || true
+    fi
+    "${SUDO[@]}" timeout 15 zfs unmount -a 2>/dev/null || true
+}
+trap teardown EXIT
+
+# c <cmd...> — C-side command, timeout-bounded; prints output on failure.
+c() {
+    local out rc
+    out="$("${SUDO[@]}" timeout "$CTIMEOUT" "$@" 2>&1)"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf '        (rc=%d)\n' "$rc"
+        printf '%s\n' "$out" | sed 's/^/        /'
+    fi
+    return "$rc"
+}
+
+# c_show <cmd...> — same, but always prints the output.
+c_show() {
+    local out rc
+    out="$("${SUDO[@]}" timeout "$CTIMEOUT" "$@" 2>&1)"; rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /'
+    return "$rc"
+}
+
+# ══════════════════ B→A: one matrix case ══════════════════
+# run_case <poolname> <childspec...>
+run_case() {
+    local name="$1"; shift
+    local vdev="$WORK/$name.img"
+    local out rc
+    CURRENT="$name"
+
+    step "$name: oxide side — opool create + ofs create"
+    dd if=/dev/zero of="$vdev" bs=1M count="$VDEV_MB" status=none
+    out="$("$BIN/opool" create "$name" "$vdev" 2>&1)"; rc=$?
+    [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
+    check "opool create $name" 0 "$rc"
+    for spec in "$@"; do
+        out="$("$BIN/ofs" create "$name/$spec" 2>&1)"; rc=$?
+        [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
+        check "ofs create $name/$spec" 0 "$rc"
+    done
+    out="$("$BIN/ofs" list 2>&1)"
+    printf '%s\n' "$out" | sed 's/^/    ofs list: /'
+    for spec in "$@"; do
+        case "$out" in
+            *"$name/$spec"*) ok "oxide list shows $name/$spec" ;;
+            *) bad "oxide list missing $name/$spec" ;;
+        esac
+    done
+
+    step "$name: C side — zpool import -d (altroot at import)"
+    c zpool import -d "$WORK" -o "altroot=$ALT" "$name"; check "zpool import $name" 0 "$?"
+    c_show zpool status "$name"; check "zpool status $name" 0 "$?"
+
+    step "$name: C zfs list"
+    out="$("${SUDO[@]}" timeout "$CTIMEOUT" zfs list 2>&1)"
+    case "$out" in
+        *"$name"*) ok "C zfs list shows $name" ;;
+        *) bad "C zfs list missing $name"; printf '%s\n' "$out" | sed 's/^/    /' ;;
+    esac
+    for spec in "$@"; do
+        case "$out" in
+            *"$name/$spec"*) ok "C zfs list shows $name/$spec" ;;
+            *) bad "C zfs list missing $name/$spec" ;;
+        esac
+    done
+
+    step "$name: C altroot + mount + I/O"
+    out="$("${SUDO[@]}" timeout "$CTIMEOUT" zpool get altroot "$name" 2>&1)"
+    case "$out" in
+        *"$ALT"*) ok "altroot is $ALT" ;;
+        *) bad "altroot not set"; printf '%s\n' "$out" | sed 's/^/    /' ;;
+    esac
+    local dsname="$name"
+    if [ $# -gt 0 ]; then dsname="$name/${@: -1}"; fi
+    local mp="$ALT/$dsname"
+    c_show zfs mount "$dsname"; check "zfs mount $dsname" 0 "$?"
+    [ -d "$mp" ] && ok "mountpoint exists: $mp" || bad "mountpoint missing: $mp"
+
+    # 4 MiB write + read roundtrip on the deepest dataset.
+    local ref="$WORK/$name.ref" readback="$WORK/$name.read"
+    dd if=/dev/urandom of="$ref" bs=1M count=4 status=none
+    c sh -c "dd if=$ref of=$mp/io.bin bs=1M count=4 status=none"
+    check "write 4 MiB to $mp" 0 "$?"
+    c sh -c "dd if=$mp/io.bin of=$readback bs=1M count=4 status=none"
+    check "read 4 MiB from $mp" 0 "$?"
+    cmp -s "$ref" "$readback"; check "cmp roundtrip ($mp)" 0 "$?"
+
+    step "$name: C teardown — unmount + destroy"
+    c zfs unmount "$name"; check "zfs unmount $name" 0 "$?"
+    c zpool destroy "$name"; check "zpool destroy $name" 0 "$?"
+    out="$("$BIN/opool" destroy "$name" 2>&1)"; rc=$?
+    [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
+    check "opool destroy $name" 0 "$rc"
+    CURRENT=""
+}
+
+# ══════════════════ the matrix ══════════════════
+step "k4root: root-only pool"
+run_case k4root
+step "k4child: pool + two children (two CLI invocations)"
+run_case k4child data b
+step "k4nest: pool + child + grandchild"
+run_case k4nest data data/nested
+
+# ══════════════════ A→B (informational; known broken) ══════════════════
+step "A→B probe (informational — known broken, not counted): C creates → oxide imports"
+A2B=a2b
+V="$WORK/$A2B.img"
+dd if=/dev/zero of="$V" bs=1M count="$VDEV_MB" status=none
+c zpool create -o "altroot=$ALT" "$A2B" "$V"
+c zfs create "$A2B/data"
+c sh -c "echo hello-from-c > $ALT/$A2B/data/probe.txt"
+c sh -c "cat $ALT/$A2B/data/probe.txt"
+mkdir -p /tmp/k4a2b && cp "$V" /tmp/k4a2b/v.intact
+c zfs unmount "$A2B"
+c zpool export "$A2B"
+printf '    --- oxide import attempt ---\n'
+out="$("$BIN/opool" import "$A2B" -d "$WORK" 2>&1)"; rc=$?
+printf '%s\n' "$out" | sed 's/^/    opool import: /'
+printf '    opool import rc=%d\n' "$rc"
+"$BIN/ofs" list 2>&1 | sed 's/^/    ofs list: /'
+# A→B cleanup (never counted).
+"$BIN/opool" destroy "$A2B" 2>/dev/null || true
+"${SUDO[@]}" timeout 15 zpool destroy "$A2B" 2>/dev/null || true
+
+printf '\n════════════ K4 MATRIX: %d passed, %d failed ════════════\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

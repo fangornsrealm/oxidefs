@@ -417,6 +417,14 @@ pub struct DatasetRow {
     pub origin: String,
 }
 
+/// C `zfs_dataset_name_hidden` (module/zcommon/zfs_comutil.c): dataset
+/// names containing `$` (internal: `$MOS` / `$ORIGIN` / `$FREE`) or `%`
+/// (temporary) are skipped by `zfs list`.
+#[must_use]
+pub fn hidden_dataset_name(name: &str) -> bool {
+    name.contains('$') || name.contains('%')
+}
+
 /// The `zfs list` cells for every dataset in the pool (dsobj order),
 /// with the pool's `available` space in each row.
 #[must_use]
@@ -449,7 +457,7 @@ pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
 /// through; everything else is rendered as `/<pool>` (the pool itself) or
 /// `/<pool>/<relative>` (a child) — the OpenZFS layout for the default
 /// `altroot`.
-fn display_mountpoint(ds: &DslDataset, pool_name: &str) -> String {
+pub fn display_mountpoint(ds: &DslDataset, pool_name: &str) -> String {
     let mp = ds
         .props
         .get("mountpoint")

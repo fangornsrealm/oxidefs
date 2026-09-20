@@ -609,7 +609,12 @@ fn read_raw(
 /// # Errors
 ///
 /// The mapped ZIO error on a write failure.
-fn write_raw(offset: u64, data: &[u8], txg: Txg, executor: &impl ZioExecutor) -> OxideResult<()> {
+pub(crate) fn write_raw(
+    offset: u64,
+    data: &[u8],
+    txg: Txg,
+    executor: &impl ZioExecutor,
+) -> OxideResult<()> {
     let z = zio_write_phys(txg, ZioPriority::SyncWrite, offset, data.len() as u64);
     z.set_data(data);
     let err: ZioError = z.execute(executor);

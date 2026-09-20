@@ -80,7 +80,7 @@ use oxidefs_kernel::time::TimeSource;
 use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;
-use crate::dmu::phys::blkptr_raw_to_bytes;
+use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
 use crate::dsl::{DslDataset, DslPool};
@@ -403,6 +403,14 @@ impl Spa {
         let data_root_bp = dsl.assemble_data_objset_root(dsl_txg)?;
         dsl.wire_root_dataset_bp(dsl_txg, data_root_bp)?;
         let mos_root = dsl.assemble_mos_root(dsl_txg)?;
+        // The durable allocator state must account for the C-MOS blocks
+        // just allocated: without this commit, a reopen resumes the bump
+        // cursor at the C-MOS zone's start and hands those blocks to new
+        // objects (the K4 B→A clobber — the child dataset's objects
+        // overwrote the C-visible dnode array). Crash order: the data is
+        // all durable now, so the superblock (the data's commit point)
+        // precedes the labels that reference it.
+        dsl.persist_superblock(dsl_txg)?;
         ub.ub_rootbp
             .copy_from_slice(&blkptr_raw_to_bytes(&mos_root.to_raw()));
 
@@ -607,7 +615,7 @@ impl Spa {
             vdevs[i].guid_sum = sum;
         }
 
-        // ── Open the vdevs (children before parents) ─────────────
+        // ── Open the vdevs (children before parents) ─────
         for i in (0..vdevs.len()).rev() {
             vdev_open(&vdevs[i], psizes[i])?;
         }
@@ -653,10 +661,20 @@ impl Spa {
         }
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
-        let dsl = DslPool::open(
+        let mut dsl = DslPool::open(
             &label_name,
             ArcCache::new(arc_target),
             DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
+            Txg::from_u64(txg_number),
+        )?;
+        // K4: recover the last-assembled C-visible MOS block offsets from
+        // the label's `ub_rootbp` (C `spa_load`'s rootbp): without this the
+        // first re-assembly at sync would allocate fresh blocks and orphan
+        // the previous ones (the in-place rewrite intent — a stale label's
+        // rootbp stays valid across a crash, and the cursor does not
+        // advance). A HOLE rootbp (a pool without a C-MOS) is a no-op.
+        dsl.restore_mos_offsets(
+            crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp)),
             Txg::from_u64(txg_number),
         )?;
 
@@ -705,6 +723,17 @@ impl Spa {
             0,
             false,
         );
+        // K4: the DSL sync may have re-assembled the C-visible MOS (a new
+        // dataset's `ds_bp` wiring + the re-packed dnode array) — refresh
+        // `ub_rootbp` so the labels C reads point at the new root (C
+        // `spa_sync`'s rootbp update). Only on a clean DSL commit: a failed
+        // sync keeps the (still valid) prior rootbp.
+        if dsl_result.is_ok() {
+            if let Some(root) = self.dsl.last_mos_root() {
+                ub.ub_rootbp
+                    .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
+            }
+        }
 
         let config = vdev_config_generate(
             &self.vdevs,
@@ -770,7 +799,15 @@ impl Spa {
         // 2. The label sync with the EXPORTED state (C `spa_unload` →
         //    `vdev_config_sync`): the existing uberblock is re-written as
         //    is (the txg is not advanced).
-        let ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
+        let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
+        // K4: same `ub_rootbp` refresh as the sync path — a dataset created
+        // since the last label write must be C-visible at export.
+        if dsl_result.is_ok() {
+            if let Some(root) = self.dsl.last_mos_root() {
+                ub.ub_rootbp
+                    .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
+            }
+        }
         let config = vdev_config_generate(
             &self.vdevs,
             &self.name,
@@ -1325,6 +1362,45 @@ mod tests {
             .unwrap();
         assert_eq!(disk2.ub_txg, 2, "the txg advanced");
         assert_eq!(disk2.ub_rootbp, before, "the on-disk rootbp is retained");
+    }
+
+    // -- K4: the C-visible MOS refresh across the reopen ------------------
+
+    #[test]
+    fn import_then_create_keeps_the_mos_root_in_place() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let spa = Spa::create(
+            "k4",
+            vec![("k40".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        let root_before = root_bp(spa.uberblock.as_ref().unwrap());
+        assert!(!root_before.is_hole(), "create stamped a rootbp");
+
+        // Reopen (the CLI `ofs create pool/data` path): the import restores
+        // the C-MOS offsets the label records, so the next sync's
+        // re-assembly rewrites the same blocks in place instead of
+        // allocating fresh ones (orphaning the previous C-MOS).
+        let mut spa = Spa::import(vec![("k40".to_string(), dev.clone(), PSIZE)]).unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        // The label's rootbp *offset* is unchanged across the reopen + sync —
+        // the stale rootbp stayed valid (the in-place rewrite). The checksum
+        // legitimately changes with the array content.
+        let root_after = root_bp(spa.uberblock.as_ref().unwrap());
+        assert_eq!(
+            root_after.blk_dva[0].offset, root_before.blk_dva[0].offset,
+            "import's sync re-writes the C-MOS in place (no leaked re-assembly)"
+        );
+
+        // The child is C-visible: its dnode record (re-packed into the MOS
+        // dnode array the label's rootbp reaches) carries a non-HOLE
+        // `ds_bp` — a C `zfs list` sees the dataset.
+        let child = spa.dsl.dataset_by_name("k4/data").expect("the child");
+        let bp = crate::io::blkptr::BlkPtr::from_raw(child.ds.ds_bp);
+        assert!(!bp.is_hole(), "the child's ds_bp is wired");
     }
 
     #[test]
