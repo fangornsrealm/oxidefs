@@ -423,6 +423,42 @@ fn push_vdev_row(out: &mut String, pool_name: &str, nv: &Nvlist, depth: usize, n
     }
 }
 
+/// `SPA_VERSION_FEATURES` (`include/sys/fs/zfs.h`): the first pool version
+/// that supports the pool-features mechanism.
+const SPA_VERSION_FEATURES: u64 = 5000;
+
+/// Number of pool features this ZFS build registers and can enable via
+/// `zpool upgrade` (all registered features except the one flagged
+/// `ZFEATURE_FLAG_NO_UPGRADE`). See the `zfeature_register()` calls in
+/// `module/zcommon/zfeature_common.c`. A feature-capable pool whose
+/// `ZPOOL_CONFIG_FEATURE_STATS` holds fewer than this is missing at least one
+/// requested feature — the C `ZPOOL_STATUS_FEAT_DISABLED` reason.
+const ZPOOL_FEATURE_STATS_REQUIRED: usize = 47;
+
+/// True when the pool triggers the C `ZPOOL_STATUS_FEAT_DISABLED` reason, i.e.
+/// it is feature-capable (`version >= SPA_VERSION_FEATURES`) yet has at least
+/// one requested feature not enabled. `zpool status` prints a `status:` /
+/// `action:` block in that case; a fully upgraded pool (every registered
+/// feature enabled) or a pre-features pool does not.
+///
+/// Mirrors `check_status()` in `lib/libzfs/libzfs_status.c`: with the default
+/// `compatibility` (`off` → all features requested), the reason fires when a
+/// module-supported, upgradable feature is absent from
+/// `ZPOOL_CONFIG_FEATURE_STATS`.
+fn has_disabled_feature(config: &Nvlist) -> bool {
+    let version = config.get_u64("version").unwrap_or(0);
+    if version < SPA_VERSION_FEATURES {
+        return false;
+    }
+    match config.get_nvlist("feature_stats") {
+        // Fewer enabled features than the build requires means at least one
+        // requested feature is not enabled.
+        Some(fs) => fs.len() < ZPOOL_FEATURE_STATS_REQUIRED,
+        // Feature-capable but no `feature_stats` at all: nothing is enabled.
+        None => true,
+    }
+}
+
 /// Renders the full `zpool status <name>` text block for one pool (without a
 /// leading blank line). Byte-for-byte compatible with `zpool status` for the
 /// plain, non-verbose, non-tty case.
@@ -447,6 +483,16 @@ pub fn render_pool_status(status: &PoolStatus) -> String {
     let mut out = String::new();
     out.push_str(&format!("  pool: {pool_name}\n"));
     out.push_str(&format!(" state: {health}\n"));
+    if has_disabled_feature(&status.config) {
+        // C `zpool status` `ZPOOL_STATUS_FEAT_DISABLED` reason + action.
+        out.push_str(
+            "status: Some supported and requested features are not enabled on the pool.\n",
+        );
+        out.push_str("\tThe pool can still be used, but some features are unavailable.\n");
+        out.push_str("action: Enable all features using 'zpool upgrade'. Once this is done,\n");
+        out.push_str("\tthe pool may no longer be accessible by software that does not support\n");
+        out.push_str("\tthe features. See zpool-features(7) for details.\n");
+    }
     out.push_str("config:\n\n");
     out.push('\t');
     out.push_str(&format!(

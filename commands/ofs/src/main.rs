@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use oxidefs_core::dataset::{CloneInfo, DatasetType, ReceiveParams, SendParams, SnapshotInfo};
-use oxidefs_core::format::zfs_nicenum;
+use oxidefs_core::format::{zfs_nicenum, zfs_nicenum_bytes};
 use oxidefs_core::pool::PoolConfig;
 use oxidefs_core::{DatasetId, Error, OxideResult, Txg};
 use oxidefs_ioctl::{
@@ -773,9 +773,9 @@ fn cmd_list(
                     name,
                     typ,
                     state,
-                    zfs_nicenum(used),
-                    zfs_nicenum(ref_),
-                    zfs_nicenum(avail),
+                    zfs_nicenum_bytes(used),
+                    zfs_nicenum_bytes(ref_),
+                    zfs_nicenum_bytes(avail),
                 );
             }
         }
@@ -1038,7 +1038,8 @@ fn altroot_of(
 }
 
 /// Map one engine [`oxidefs_fuse::engine::DatasetRow`] to the requested
-/// `zfs list` cells (in column order).
+/// `zfs list` cells (in column order).  Size cells use the `ZFS_NICENUM_BYTES`
+/// variant (e.g. `0` → `"0B"`), matching `zfs list`.
 fn engine_row_cells(
     row: &oxidefs_fuse::engine::DatasetRow,
     columns: &[oxidefs_user::dataset::ListColumn],
@@ -1048,9 +1049,9 @@ fn engine_row_cells(
         .map(|col| match col.header {
             "NAME" => row.name.clone(),
             "TYPE" => row.r#type.clone(),
-            "USED" => zfs_nicenum(row.used),
-            "AVAIL" => zfs_nicenum(row.available),
-            "REFER" => zfs_nicenum(row.referenced),
+            "USED" => zfs_nicenum_bytes(row.used),
+            "AVAIL" => zfs_nicenum_bytes(row.available),
+            "REFER" => zfs_nicenum_bytes(row.referenced),
             "MOUNTPOINT" => row.mountpoint.clone(),
             "ORIGIN" => row.origin.clone(),
             _ => "-".to_string(),

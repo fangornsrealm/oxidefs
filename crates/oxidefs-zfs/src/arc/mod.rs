@@ -974,10 +974,13 @@ mod tests {
     }
 
     #[test]
-    fn compress_roundtrip_preserves_uncompressed_checksum() {
+    fn compress_roundtrip_checksums_compressed_block() {
         // `fill` / `untransform` round-trip (PLAN §4.4): the compressed
-        // form is stored, but the checksum is over the **uncompressed**
-        // data and the read path returns the original bytes.
+        // form is stored, the checksum is over the **compressed** (on-disk)
+        // bytes, and the read path returns the original (uncompressed) bytes.
+        // (OpenZFS: on write `zio_write_compress` runs before
+        // `zio_checksum_generate`, so the digest covers the stored block; on
+        // read `zio_checksum_verify` runs before `zio_decompress`.)
         let exec = MockExecutor::new(64 * 1024);
         let arc = ArcCache::new(1 << 20);
         let key = zb(1, 7, 0, 9);
@@ -1001,19 +1004,20 @@ mod tests {
             "a compressible block must be stored compressed"
         );
         assert_eq!(out_bp.lsize, 8192);
-        // The checksum is over the **uncompressed** data.
-        assert_eq!(out_bp.cksum, fletcher4_compute(&data));
 
-        // The on-device bytes are the compressed form, not the raw data.
+        // The on-device bytes are the compressed form, not the raw data — and
+        // the checksum is over exactly those compressed (on-disk) bytes, not
+        // the uncompressed data.
         {
             let m = exec.memory();
             let mem = m.lock().expect("mem");
             let n = out_bp.psize as usize;
             assert_ne!(&mem[..n], &data[..n]);
+            assert_eq!(out_bp.cksum, fletcher4_compute(&mem[..n]));
         }
 
         // Read it back: drop the cache first so the miss path (device +
-        // decompress + verify) is exercised.
+        // verify over the compressed bytes + decompress) is exercised.
         arc.buf_free(key);
         let got = arc.read(key, &out_bp, TXG, &exec).unwrap();
         assert_eq!(got, data);

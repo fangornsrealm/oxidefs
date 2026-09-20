@@ -6,7 +6,7 @@
 //! `zfs list` table layout.
 
 use oxidefs_core::cabi::DmuObjsetStats;
-use oxidefs_core::format::zfs_nicenum;
+use oxidefs_core::format::zfs_nicenum_bytes;
 use oxidefs_nvpair::Nvlist;
 
 /// Dataset information retrieved from the kernel.
@@ -188,6 +188,9 @@ pub fn default_list_columns() -> Vec<ListColumn> {
 ///
 /// `altroot` is the pool `altroot` to use for computing `mountpoint` (the
 /// dataset's own inherited `altroot` takes precedence if present).
+///
+/// Size columns use the `ZFS_NICENUM_BYTES` variant (`zfs list` rendering,
+/// e.g. `0` → `"0B"`), not the bare `zfs_nicenum`.
 pub fn dataset_list_row(
     ds: &DatasetInfo,
     columns: &[ListColumn],
@@ -198,9 +201,9 @@ pub fn dataset_list_row(
         .map(|col| match col.header {
             "NAME" => ds.name.clone(),
             "TYPE" => ds.type_str().to_string(),
-            "USED" => zfs_nicenum(ds.used()),
-            "AVAIL" => zfs_nicenum(ds.available()),
-            "REFER" => zfs_nicenum(ds.referenced()),
+            "USED" => zfs_nicenum_bytes(ds.used()),
+            "AVAIL" => zfs_nicenum_bytes(ds.available()),
+            "REFER" => zfs_nicenum_bytes(ds.referenced()),
             "MOUNTPOINT" => ds.mountpoint(altroot).unwrap_or_else(|| "-".to_string()),
             "ORIGIN" => ds.origin().unwrap_or_else(|| "-".to_string()),
             _ => "-".to_string(),

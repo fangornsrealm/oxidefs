@@ -8,9 +8,12 @@
 //! `Zio::compute_checksum`.
 //!
 //! **Invariants:** `verify(fill(x)) == Ok`; `verify(corrupt(fill(x))) ==
-//! ZioError::BadChecksum`; the digest is always computed over the
-//! *uncompressed* data (the ZIO transform pipeline verifies after the
-//! decompress step).
+//! ZioError::BadChecksum`; the digest is computed over the **on-disk
+//! (compressed)** bytes, not the uncompressed data — the ZIO transform
+//! pipeline generates the checksum after compress on write, and verifies it
+//! over the compressed block *before* decompress on read (OpenZFS
+//! `zio_write_compress` → `zio_checksum_generate`, and `zio_read_bp_init` →
+//! `zio_checksum_verify` → `zio_decompress`).
 
 use crate::chksum::{
     fletcher4_compute, fletcher4_compute_byteswap, sha256_compute, sha512_compute,

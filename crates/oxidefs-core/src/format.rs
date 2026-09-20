@@ -6,6 +6,9 @@
 //!
 //! - [`zfs_nicenum`] — port of `zfs_nicenum_format(ZFS_NICENUM_1024)` from
 //!   `lib/libzutil/zutil_nicenum.c`.
+//! - [`zfs_nicenum_bytes`] — port of `zfs_nicenum_format(ZFS_NICENUM_BYTES)`
+//!   (the variant `zfs list` / `zfs get` use for size properties, where
+//!   sub-1024 values render with a `B` suffix: `0` → `"0B"`).
 
 use alloc::format;
 use alloc::string::String;
@@ -22,7 +25,26 @@ use alloc::string::String;
 /// - `1879048192`   → `"1.75G"` (1.75 × 1024³)
 /// - `10239`        → `"10.0K"` (9.999K → rounded at 1 decimal)
 pub fn zfs_nicenum(num: u64) -> String {
-    const UNITS: [&str; 7] = ["", "K", "M", "G", "T", "P", "E"];
+    nicenum(num, "")
+}
+
+/// Format a byte count the way OpenZFS `zfs list` / `zfs get` render size
+/// properties (`ZFS_NICENUM_BYTES`): identical to [`zfs_nicenum`] except the
+/// base unit is `"B"`, so sub-1024 values get a `B` suffix.
+///
+/// Examples:
+/// - `0`     → `"0B"`
+/// - `512`   → `"512B"`
+/// - `24576` → `"24K"`
+/// - `10239` → `"10.0K"`
+pub fn zfs_nicenum_bytes(num: u64) -> String {
+    nicenum(num, "B")
+}
+
+/// Shared implementation of [`zfs_nicenum`] / [`zfs_nicenum_bytes`];
+/// `base_unit` is the unit for values below 1024 (C `units[ZFS_NICENUM_*][0]`).
+fn nicenum(num: u64, base_unit: &str) -> String {
+    const UNITS: [&str; 6] = ["K", "M", "G", "T", "P", "E"];
     const MAX_INDEX: usize = 6;
     const K: u64 = 1024;
 
@@ -32,7 +54,11 @@ pub fn zfs_nicenum(num: u64) -> String {
         n /= K;
         index += 1;
     }
-    let unit = UNITS[index];
+    let unit = if index == 0 {
+        base_unit
+    } else {
+        UNITS[index - 1]
+    };
 
     // An even multiple of the base is always shown without decimals.
     if index == 0 || num % K.pow(index as u32) == 0 {
@@ -88,6 +114,25 @@ mod tests {
         assert_eq!(zfs_nicenum(212032), "207K"); // used
         assert_eq!(zfs_nicenum(1879048192), "1.75G"); // available
         assert_eq!(zfs_nicenum(24576), "24K"); // referenced
+    }
+
+    #[test]
+    fn bytes_variant_sub_k() {
+        // ZFS_NICENUM_BYTES: sub-1024 values get a `B` suffix, including 0.
+        assert_eq!(zfs_nicenum_bytes(0), "0B");
+        assert_eq!(zfs_nicenum_bytes(1), "1B");
+        assert_eq!(zfs_nicenum_bytes(512), "512B");
+        assert_eq!(zfs_nicenum_bytes(1023), "1023B");
+    }
+
+    #[test]
+    fn bytes_variant_at_and_above_k_matches_nicenum() {
+        assert_eq!(zfs_nicenum_bytes(1024), "1K");
+        assert_eq!(zfs_nicenum_bytes(24576), "24K");
+        assert_eq!(zfs_nicenum_bytes(212032), "207K");
+        assert_eq!(zfs_nicenum_bytes(1024 * 1024), "1M");
+        assert_eq!(zfs_nicenum_bytes(1879048192), "1.75G");
+        assert_eq!(zfs_nicenum_bytes(10239), "10.0K");
     }
 
     #[test]
