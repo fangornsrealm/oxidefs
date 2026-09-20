@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use oxidefs_core::{Error, OxideResult};
+use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_kernel::sync::Arc;
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::FileBlockIo;
@@ -323,6 +324,139 @@ impl SpaPool {
         })
     }
 
+    /// Probe for importable pools over `devices` (C `zpool import`'s
+    /// list-mode pre-pass, `spa_tryimport`): read-only, no registry
+    /// access — the candidates live in the labels. Candidates are deduped
+    /// by `pool_guid` and sorted by name.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — no devices;
+    /// - [`Error::Io`] — a device read failure.
+    pub fn tryimport(devices: &[PathBuf]) -> OxideResult<Vec<Nvlist>> {
+        if devices.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let mut leaves = Vec::with_capacity(devices.len());
+        for path in devices {
+            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+            let psize = device_size(path).map_err(map_io)?;
+            let dev = Arc::from_concrete(Arc::new(io));
+            leaves.push((path.display().to_string(), dev, psize));
+        }
+        Spa::tryimport(leaves)
+    }
+
+    /// Import a pool from `devices` (C `zpool import [newname] [vdev]…`):
+    /// probe the candidates (read-only), select by `name` (or the unique
+    /// candidate), import with the candidate's guid (C `zc_guid`), the
+    /// rename, and `force`, and register the result under its final name.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — no importable pool on the devices, or
+    ///   `name` matches no candidate among several (a rename import
+    ///   selects the unique candidate) (C "cannot import: no such pool");
+    /// - [`Error::InvalidArgument`] — no `name` with several candidates
+    ///   (C "cannot determine which pool to import") or a guid mismatch;
+    /// - [`Error::AlreadyExists`] — the final name is already registered
+    ///   (C `spa_import`'s namespace EEXIST);
+    /// - [`Error::TemporarilyUnavailable`] — the labels say ACTIVE and
+    ///   `force` is false (C "use -F");
+    /// - [`Error::Io`] — a device read failure.
+    pub fn import(
+        root: &Path,
+        name: Option<&str>,
+        devices: &[PathBuf],
+        force: bool,
+    ) -> OxideResult<Self> {
+        let candidates = Self::tryimport(devices)?;
+        if candidates.is_empty() {
+            return Err(Error::PoolNotFound);
+        }
+
+        // C `zpool import [newname]`: the name (if given) is the target
+        // namespace name, so it may differ from the candidate's label name
+        // (a rename import). Match it against the candidates first, then
+        // fall back to the unique candidate; with several candidates and
+        // no name match there is nothing to select (C "cannot import:
+        // no such pool").
+        let selected = match name {
+            Some(n) => match candidates.iter().find(|c| c.get_string("name") == Some(n)) {
+                Some(c) => c.clone(),
+                None => {
+                    if candidates.len() != 1 {
+                        return Err(Error::PoolNotFound);
+                    }
+                    candidates.into_iter().next().expect("checked non-empty")
+                }
+            },
+            None => {
+                if candidates.len() != 1 {
+                    // C `zpool import` (no name): list mode — the engine
+                    // has no list target here, so refuse the ambiguity.
+                    return Err(Error::InvalidArgument);
+                }
+                candidates.into_iter().next().expect("checked non-empty")
+            }
+        };
+        let label_name = selected
+            .get_string("name")
+            .ok_or(Error::Corrupt)?
+            .to_string();
+        let guid = selected.get_u64("pool_guid").ok_or(Error::Corrupt)?;
+        let final_name = name.map_or_else(|| label_name.clone(), |n| n.to_string());
+        let rename = (final_name != label_name).then(|| final_name.as_str());
+
+        // C `spa_import`: the namespace name must be free (EEXIST).
+        if load_registry(root).pools.contains_key(&final_name) {
+            return Err(Error::AlreadyExists);
+        }
+
+        // Order the leaves so the selected pool's device leads — C
+        // `spa_import` reads the config from the first vdev, and a
+        // directory can hold several pools at once.
+        let mut leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::with_capacity(devices.len());
+        let mut lead: Option<(String, Arc<dyn BlockIo>, u64)> = None;
+        for path in devices {
+            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+            let psize = device_size(path).map_err(map_io)?;
+            let block: &dyn BlockIo = &io;
+            let is_selected = matches!(
+                oxidefs_zfs::vdev::label::vdev_label_read_best_config(block, psize),
+                Ok(Some(cfg)) if cfg.get_u64("pool_guid") == Some(guid)
+            );
+            let dev = Arc::from_concrete(Arc::new(io));
+            let entry = (path.display().to_string(), dev, psize);
+            if is_selected {
+                lead = Some(entry);
+            } else {
+                leaves.push(entry);
+            }
+        }
+        if let Some(entry) = lead {
+            leaves.insert(0, entry);
+        }
+
+        let spa = Spa::import_opts(leaves, Some(guid), rename, force)?;
+
+        fs::create_dir_all(root).map_err(map_io)?;
+        let mut reg = load_registry(root);
+        reg.pools.insert(
+            final_name.clone(),
+            SpaPoolEntry {
+                vdevs: devices.to_vec(),
+            },
+        );
+        save_registry(root, &reg)?;
+
+        Ok(Self {
+            name: final_name,
+            leaves: devices.iter().map(|p| p.display().to_string()).collect(),
+            spa,
+        })
+    }
+
     /// Pool status for `zpool status` rendering: the label config with the
     /// runtime surface layered on (see the module docs).
     #[must_use]
@@ -376,6 +510,17 @@ impl SpaPool {
         self.spa.sync(&RealTime)
     }
 
+    /// Export the pool (C `zpool export`): commit the data layers, write
+    /// the `POOL_STATE_EXPORTED` labels, and close the vdevs.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open (re-export);
+    /// - the mapped ZIO error on a label write.
+    pub fn export(&mut self, force: bool) -> OxideResult<()> {
+        self.spa.export(force)
+    }
+
     /// Destroy the pool (C `zpool destroy`, `-f` when `force`): refuse
     /// with EBUSY while non-root datasets remain, then clear the labels
     /// and export.
@@ -401,6 +546,28 @@ impl SpaPool {
 pub fn spa_destroy_pool(root: &Path, name: &str, force: bool) -> OxideResult<()> {
     let mut pool = SpaPool::open(root, name)?;
     pool.destroy(force)?;
+    let mut reg = load_registry(root);
+    reg.pools.remove(name);
+    save_registry(root, &reg)?;
+    Ok(())
+}
+
+/// Open a registered pool, export it, and unregister it (C
+/// `zpool export` end-to-end: the namespace entry is dropped last — a
+/// second export sees ENOENT, here [`Error::PoolNotFound`]).
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — no such registered pool (C "cannot export
+///   '{name}': no such pool");
+/// - as in [`SpaPool::open`] / [`SpaPool::export`], plus [`Error::Io`] on
+///   the registry write.
+pub fn spa_export_pool(root: &Path, name: &str, force: bool) -> OxideResult<()> {
+    if !load_registry(root).pools.contains_key(name) {
+        return Err(Error::PoolNotFound);
+    }
+    let mut pool = SpaPool::open(root, name)?;
+    pool.export(force)?;
     let mut reg = load_registry(root);
     reg.pools.remove(name);
     save_registry(root, &reg)?;
@@ -558,5 +725,90 @@ mod tests {
         let m1 = t.monotonic_ns();
         std::thread::sleep(Duration::from_micros(20));
         assert!(t.monotonic_ns() >= m1);
+    }
+
+    // ── K3: export / import / tryimport ──────────────────────────────
+
+    #[test]
+    fn export_import_round_trip() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        SpaPool::create(&root, "rt", &[dev.clone()]).unwrap();
+        spa_export_pool(&root, "rt", false).unwrap();
+        // The pool left the namespace; the labels remain importable.
+        assert!(!spa_pool_registered(&root, "rt"));
+
+        let found = SpaPool::tryimport(&[dev.clone()]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].get_string("name"), Some("rt"));
+        // The label now says EXPORTED (state 1), not ACTIVE (0).
+        assert_eq!(found[0].get_u64("state"), Some(1));
+
+        let pool = SpaPool::import(&root, Some("rt"), &[dev.clone()], false).unwrap();
+        assert_eq!(pool.name, "rt");
+        assert!(spa_pool_registered(&root, "rt"));
+        assert_eq!(pool.status().get_string("name"), Some("rt"));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn import_renames_the_pool() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        SpaPool::create(&root, "orig", &[dev.clone()]).unwrap();
+        spa_export_pool(&root, "orig", false).unwrap();
+
+        let pool = SpaPool::import(&root, Some("renamed"), &[dev.clone()], false).unwrap();
+        assert_eq!(pool.name, "renamed");
+        assert!(spa_pool_registered(&root, "renamed"));
+        assert!(!spa_pool_registered(&root, "orig"));
+        // The on-disk identity keeps the original name (K3 rename import).
+        assert_eq!(pool.spa.dsl().name(), "orig");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn import_refuses_active_pool_without_force() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        // The pool stays registered (labels say ACTIVE): importing it
+        // under another name requires the C `-F` force.
+        SpaPool::create(&root, "live", &[dev.clone()]).unwrap();
+        assert!(matches!(
+            SpaPool::import(&root, Some("other"), &[dev.clone()], false),
+            Err(Error::TemporarilyUnavailable)
+        ));
+        let pool = SpaPool::import(&root, Some("other"), &[dev.clone()], true).unwrap();
+        assert_eq!(pool.name, "other");
+        assert!(spa_pool_registered(&root, "other"));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn export_refuses_unregistered_and_reexport() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        // C `spa_lookup`: no namespace entry → ENOENT.
+        assert!(matches!(
+            spa_export_pool(&root, "ghost", false),
+            Err(Error::PoolNotFound)
+        ));
+
+        SpaPool::create(&root, "twice", &[dev.clone()]).unwrap();
+        spa_export_pool(&root, "twice", false).unwrap();
+        // A second export sees the dropped namespace entry.
+        assert!(matches!(
+            spa_export_pool(&root, "twice", false),
+            Err(Error::PoolNotFound)
+        ));
+
+        fs::remove_dir_all(&root).ok();
     }
 }

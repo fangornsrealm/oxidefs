@@ -84,6 +84,11 @@ pub mod spa_engine;
 // without a second `oxidefs_core` import.
 pub use oxidefs_core::{DatasetId, Error, ObjId, OxideResult, PoolId, Txg, VdevId};
 
+// Re-export the nvpair type so engine callers (the `opool` CLI)
+// can name `SpaPool::tryimport`'s candidate lists without a second
+// `oxidefs_nvpair` import.
+pub use oxidefs_nvpair::Nvlist;
+
 // Re-export the control-plane command identifiers so that the dispatch
 // table in `control` can be written as a match over
 // `IocCmd::PoolCreate` etc. without importing `oxidefs_ioctl` directly
@@ -636,7 +641,6 @@ mod tests {
     fn dispatch_unsupported_commands_report_not_supported() {
         let ctx = ctx_with_pool("tank");
         for cmd in [
-            IocCmd::PoolTryImport,
             IocCmd::PoolScan,
             IocCmd::PoolFreeze,
             IocCmd::PoolUpgrade,

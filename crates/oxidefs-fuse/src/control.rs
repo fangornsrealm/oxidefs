@@ -91,7 +91,7 @@ pub fn dispatch_control(
         IocCmd::ObjToStats => Err(Error::NotSupported),
 
         // ── Pool introspection ─────────────────────────────────────
-        IocCmd::PoolTryImport => Err(Error::NotSupported),
+        IocCmd::PoolTryImport => pool_tryimport(ctx, payload),
         IocCmd::PoolScan => Err(Error::NotSupported),
         IocCmd::PoolFreeze => Err(Error::NotSupported),
         IocCmd::PoolUpgrade => Err(Error::NotSupported),
@@ -230,6 +230,32 @@ pub fn normalize_payload(cmd: IocCmd, payload: &str) -> Option<String> {
             Some(out.to_string())
         }
         // ofs destroy: handler already reads "name" — no change needed.
+        // opool import: CLI serialises { name: Option, dir: Option, … };
+        // handler expects PoolImportParams { name: String, alt_root: String, … }.
+        IocCmd::PoolImport => {
+            let name = v
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let dir = v
+                .get("dir")
+                .and_then(|d| d.as_str())
+                .or_else(|| v.get("alt_root").and_then(|d| d.as_str()))
+                .unwrap_or_default()
+                .to_string();
+            let readonly = v.get("readonly").and_then(|r| r.as_bool()).unwrap_or(false);
+            let force = v.get("force").and_then(|f| f.as_bool()).unwrap_or(false);
+            let hostid = v.get("hostid").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
+            let out = serde_json::json!({
+                "name": name,
+                "readonly": readonly,
+                "force": force,
+                "alt_root": dir,
+                "hostid": hostid,
+            });
+            Some(out.to_string())
+        }
         _ => None,
     }
 }
@@ -358,6 +384,46 @@ fn pool_export(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> 
         command: IocCmd::PoolExport.to_string(),
         cmd_num: IocCmd::PoolExport.to_u32(),
         payload: serde_json::json!({ "exported": exported }).to_string(),
+    })
+}
+
+/// `ZFS_IOC_POOL_TRYIMPORT` against the in-memory pool registry (C
+/// `spa_tryimport`, read-only): the importable candidates are the pools
+/// sitting in the `Exported` state (a live `Active` pool is not a
+/// candidate — C refuses it with EBUSY until it is exported). An empty
+/// list is a valid answer (C: "no pools available for import").
+fn pool_tryimport(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
+    let only = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.is_empty());
+
+    let mut candidates = Vec::new();
+    for name in ctx.pool_names() {
+        if let Some(n) = only {
+            if name != n {
+                continue;
+            }
+        }
+        if let Some(pool) = ctx.get_pool(&name) {
+            if pool.state() == PoolState::Exported {
+                candidates.push(serde_json::json!({
+                    "name": name,
+                    "state": "Exported",
+                }));
+            }
+        }
+    }
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolTryImport.to_string(),
+        cmd_num: IocCmd::PoolTryImport.to_u32(),
+        payload: serde_json::json!({
+            "readonly": true,
+            "candidates": candidates,
+        })
+        .to_string(),
     })
 }
 
@@ -1290,6 +1356,49 @@ mod tests {
         assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Active);
     }
 
+    #[test]
+    fn pool_tryimport_lists_exported_pools_readonly() {
+        let ctx = setup_ctx_with_pool();
+
+        // While active: not a candidate (C: EBUSY until exported).
+        let payload = serde_json::json!({ "dir": "/" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::PoolTryImport, &payload).unwrap();
+        assert_eq!(result.command, "PoolTryImport");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert_eq!(
+            v.get("readonly"),
+            Some(&serde_json::json!(true)),
+            "tryimport is read-only"
+        );
+        let candidates = v.get("candidates").and_then(|c| c.as_array()).unwrap();
+        assert!(candidates.is_empty(), "an active pool is not importable");
+
+        // After export: listed as a candidate.
+        let payload = serde_json::json!({ "names": ["tank"] }).to_string();
+        dispatch_control(&ctx, IocCmd::PoolExport, &payload).unwrap();
+        let result = dispatch_control(&ctx, IocCmd::PoolTryImport, &payload).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        let candidates = v.get("candidates").and_then(|c| c.as_array()).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].get("name").unwrap(), "tank");
+        assert_eq!(candidates[0].get("state").unwrap(), "Exported");
+
+        // The probe is read-only: the pool stays exported, not active.
+        assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Exported);
+
+        // A name filter narrows the list.
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::PoolTryImport, &payload).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        let candidates = v.get("candidates").and_then(|c| c.as_array()).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let payload = serde_json::json!({ "name": "ghost" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::PoolTryImport, &payload).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        let candidates = v.get("candidates").and_then(|c| c.as_array()).unwrap();
+        assert!(candidates.is_empty());
+    }
+
     // ── PoolScrub ──────────────────────────────────────────────────
 
     #[test]
@@ -1583,7 +1692,6 @@ mod tests {
         let payload = serde_json::json!({ "name": "tank" }).to_string();
 
         for cmd in [
-            IocCmd::PoolTryImport,
             IocCmd::PoolScan,
             IocCmd::PoolFreeze,
             IocCmd::PoolUpgrade,
@@ -1717,6 +1825,34 @@ mod tests {
         let norm = normalize_payload(IocCmd::Receive, &cli).unwrap();
         let v: serde_json::Value = serde_json::from_str(&norm).unwrap();
         assert_eq!(v["target"], "tank/received");
+    }
+
+    #[test]
+    fn normalize_import_cli_payload() {
+        // opool import sends {name: Option, dir, readonly, force, hostid}.
+        // Handler expects PoolImportParams {name, alt_root, readonly, force, hostid}.
+        let cli = serde_json::json!({
+            "name": "tank",
+            "dir": "/alt",
+            "readonly": false,
+            "force": true,
+            "hostid": 0,
+        })
+        .to_string();
+        let norm = normalize_payload(IocCmd::PoolImport, &cli).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&norm).unwrap();
+        assert_eq!(v["name"], "tank");
+        assert_eq!(v["alt_root"], "/alt");
+        assert_eq!(v["force"], true);
+        assert_eq!(v["readonly"], false);
+
+        // A null name (list mode) normalises to the empty string.
+        let cli = serde_json::json!({ "name": null, "dir": null, "readonly": false, "force": false, "hostid": 0 })
+            .to_string();
+        let norm = normalize_payload(IocCmd::PoolImport, &cli).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&norm).unwrap();
+        assert_eq!(v["name"], "");
+        assert_eq!(v["alt_root"], "");
     }
 
     #[test]

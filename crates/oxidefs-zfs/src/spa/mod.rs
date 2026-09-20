@@ -46,9 +46,17 @@
 //! - [`Spa::import`] mirrors `spa_load`: read the best label config, rebuild
 //!   the vdev table, load the best uberblock, verify `ub_guid_sum`, then
 //!   `dsl_pool_init` (rebuild the datasets from the name map + block 0).
+//!   [`Spa::import_opts`] adds the `zpool import` surface: the guid check
+//!   (C `zfs_ioc_pool_import`), the ACTIVE-state gate (C `-F`), and the
+//!   rename (C `newname`, on-disk identity keeps the original name).
+//! - [`Spa::tryimport`] mirrors `spa_tryimport`: read-only label probe,
+//!   deduped by `pool_guid`, no state change.
 //! - [`Spa::sync`] mirrors `spa_sync`: the data layers first (C
 //!   `dsl_pool_sync`), then update the uberblock for the current txg and
 //!   run the even/odd label sync protocol.
+//! - [`Spa::export`] mirrors `spa_export`: commit the data layers, write
+//!   the labels with `POOL_STATE_EXPORTED` (C `spa_unload`), close the
+//!   vdevs; a second export is refused (C `spa_lookup` ENOENT).
 //! - [`Spa::destroy`] mirrors `spa_destroy`: refuse with EBUSY while
 //!   non-root datasets remain (C `zpool destroy` without `-f`), reclaim
 //!   them on force, clear the leaf labels (C
@@ -81,7 +89,7 @@ use crate::txg::TxgManager;
 use crate::vdev::label::{
     vdev_config_generate, vdev_config_sync, vdev_label_clear, vdev_label_init,
     vdev_label_read_best_config, vdev_mos_config_generate, vdev_uberblock_load, Uberblock,
-    POOL_STATE_ACTIVE,
+    POOL_STATE_ACTIVE, POOL_STATE_EXPORTED,
 };
 use crate::vdev::{
     vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE, VDEV_LABEL_START_SIZE,
@@ -431,12 +439,96 @@ impl Spa {
         })
     }
 
-    /// Import (open) an existing pool over `leaves`.
+    /// Import (open) an existing pool over `leaves` — the engine bridge's
+    /// fast path ([`crate::SpaPool::open`]'s re-import).
     ///
     /// Reads the best label config from the first device, rebuilds the vdev
     /// table from `vdev_tree`, matches leaves by path, loads the best
     /// uberblock, and verifies the guid sum (C `BAD_GUID_SUM`).
+    ///
+    /// Check-free by design: no guid verification, no rename, and the
+    /// ACTIVE-state gate is bypassed — this is the re-import fast path
+    /// (the bridge has already committed to this pool; C's registered-pool
+    /// open never requires `-F`). Use [`Self::import_opts`] for the
+    /// `zpool import` option surface.
     pub fn import(leaves: Vec<(String, Arc<dyn BlockIo>, u64)>) -> OxideResult<Spa> {
+        Self::import_opts(leaves, None, None, true)
+    }
+
+    /// Probe for importable pools (C `spa_tryimport`): read each leaf's
+    /// best label config (read-only — nothing is opened, written, or
+    /// mutated), keep the configs that carry a pool name + guid (C's
+    /// tryimport nvlist: `POOL_NAME` + `pool_guid`), and dedupe by
+    /// `pool_guid` (a mirror's legs all report the same pool).
+    ///
+    /// The result is sorted by pool name (deterministic CLI rendering).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — no devices;
+    /// - the mapped ZIO error on a label read.
+    pub fn tryimport(leaves: Vec<(String, Arc<dyn BlockIo>, u64)>) -> OxideResult<Vec<Nvlist>> {
+        if leaves.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let mut candidates: BTreeMap<u64, Nvlist> = BTreeMap::new();
+        for (_, dev, psize) in &leaves {
+            let config = match vdev_label_read_best_config(dev.as_ref(), *psize).map_err(zio_err)? {
+                Some(config) => config,
+                None => continue,
+            };
+            // A parsable pool config carries both (C `spa_tryimport`
+            // nvlist: `POOL_NAME` + `pool_guid`); a partial one is not a
+            // candidate.
+            match config.get_string("name") {
+                Some(n) if !n.is_empty() => {}
+                _ => continue,
+            }
+            let guid = match config.get_u64("pool_guid") {
+                Some(guid) => guid,
+                None => continue,
+            };
+            candidates.entry(guid).or_insert_with(|| config.clone());
+        }
+        let mut out: Vec<Nvlist> = candidates.into_values().collect();
+        out.sort_by(|a, b| {
+            a.get_string("name")
+                .unwrap_or("")
+                .cmp(b.get_string("name").unwrap_or(""))
+        });
+        Ok(out)
+    }
+
+    /// Import (open) an existing pool over `leaves` with the
+    /// `zpool import` option surface (C `zfs_ioc_pool_import` →
+    /// `spa_import`):
+    ///
+    /// - `expect_guid` — when `Some`, the label's `pool_guid` must match
+    ///   (C `zfs_ioctl.c`: `zc_guid` must equal the config's guid →
+    ///   EINVAL);
+    /// - `rename` — import under a different name (C's `newname` pool
+    ///   property). The on-disk dataset identity (the MOS name map / dir
+    ///   tree) keeps the **original** name — only the namespace name
+    ///   changes;
+    /// - `force` — import a pool whose labels still say ACTIVE (C
+    ///   `zpool import -F`: "force import of an active or exported pool");
+    ///   without it, an ACTIVE-state pool is refused (EBUSY).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — no parsable pool on the first device
+    ///   (the caller probes with [`Self::tryimport`]);
+    /// - [`Error::InvalidArgument`] — a guid mismatch or a bad rename;
+    /// - [`Error::TemporarilyUnavailable`] — the labels say ACTIVE and
+    ///   `force` is false (EBUSY, C's "use -F");
+    /// - [`Error::Corrupt`] — a bad label / guid sum;
+    /// - the mapped ZIO error on a label read.
+    pub fn import_opts(
+        leaves: Vec<(String, Arc<dyn BlockIo>, u64)>,
+        expect_guid: Option<u64>,
+        rename: Option<&str>,
+        force: bool,
+    ) -> OxideResult<Spa> {
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -446,10 +538,32 @@ impl Spa {
             .map_err(zio_err)?
             .ok_or(Error::PoolNotFound)?;
 
-        let name = config.get_string("name").ok_or(Error::Corrupt)?.to_string();
+        let label_name = config.get_string("name").ok_or(Error::Corrupt)?.to_string();
         let pool_guid = config.get_u64("pool_guid").ok_or(Error::Corrupt)?;
         let cfg_txg = config.get_u64("txg").ok_or(Error::Corrupt)?;
         let tree = config.get_nvlist("vdev_tree").ok_or(Error::Corrupt)?;
+
+        // C `zfs_ioc_pool_import`: the userland-passed guid (from the
+        // tryimport result) must match the label's pool guid.
+        if let Some(expected) = expect_guid {
+            if expected != pool_guid {
+                return Err(Error::InvalidArgument);
+            }
+        }
+
+        // C `zpool import -F`: refuse a pool whose labels still say ACTIVE
+        // unless forced (it is live on this host — exporting it first is
+        // the sanctioned path).
+        if !force && config.get_u64("state") == Some(POOL_STATE_ACTIVE) {
+            return Err(Error::TemporarilyUnavailable);
+        }
+
+        // The namespace name (C's `newname`): the rename, or the label's.
+        let name = match rename {
+            Some(new) if !new.is_empty() => new.to_string(),
+            _ => label_name.clone(),
+        };
+
         // `create_txg` is stamped on the top vdev node (oracle label); older
         // labels carry it at the top level — prefer the node's copy.
         let create_txg = tree
@@ -524,11 +638,15 @@ impl Spa {
         }
 
         // A fresh open txg (C `spa_sync` on the next change).
-        let txg = Arc::new(Mutex::new(TxgManager::new(&name)));
+        let txg = Arc::new(Mutex::new(TxgManager::new(&label_name)));
         let txg_number = txg.lock().open().lock().number;
 
         // ── The pool's data layers (C `spa_load` → `dsl_pool_init`) ──
         // Rebuild the MOS + name map + datasets from the data region.
+        // The data layers keep the **original** label name: the MOS name
+        // map / dir tree on disk is rooted at it (a rename import changes
+        // only the namespace name — C `spa_import`'s `newname`), and the
+        // OLD layout's root match is by that name.
         let data_region_size = data_region_size_of(&psizes).unwrap_or(0);
         if data_region_size < DATA_START {
             return Err(Error::PoolNotFound); // no allocatable data region on these leaves
@@ -536,7 +654,7 @@ impl Spa {
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
         let dsl = DslPool::open(
-            &name,
+            &label_name,
             ArcCache::new(arc_target),
             DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
             Txg::from_u64(txg_number),
@@ -618,29 +736,90 @@ impl Spa {
         dsl_result.and(labels_result)
     }
 
-    /// Export the pool: close all vdevs (C `spa_close`).
+    /// Export the pool (C `spa_export` → `spa_export_common` → the final
+    /// `spa_unload` label sync): commit the data layers for the current
+    /// txg (C `txg_wait_synced`), write the config labels with
+    /// `state = POOL_STATE_EXPORTED` (C `spa_unload` → `vdev_config_sync`),
+    /// and close every vdev (C `spa_close`). The txg is **not** advanced
+    /// (C export writes the current txg's identity).
     ///
-    /// Every data-layer write is already durable (write-through, PLAN §7
-    /// crash consistency), so the hand-off is a close, not a flush.
+    /// `force` mirrors C's `zc_cookie`: in the reference it only overrides
+    /// the active-shared-spare refusal — spares are outside the MVP surface,
+    /// so it is accepted and ignored.
     ///
-    /// Call [`Spa::sync`] first to commit any pending changes.
-    pub fn export(&mut self) -> OxideResult<()> {
+    /// A second export is refused ([`Error::NotPermitted`] — C
+    /// `spa_lookup`'s ENOENT once the namespace entry is dropped).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open (re-export);
+    /// - the mapped ZIO error on a label write.
+    pub fn export(&mut self, force: bool) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
+        let _ = force; // C: overrides the active-shared-spare check (no spares here)
 
-        // Close children before parents (pre-order reversed).
+        // 1. Commit the data layers for the current txg (C `spa_sync`:
+        //    `dsl_pool_sync` + the sync callbacks), with no new txg.
+        let txg_number = self.txg.lock().current_txg();
+        self.txg.lock().begin_sync();
+        let dsl_result = self.dsl.sync(Txg::from_u64(txg_number));
+        self.txg.lock().run_sync_callbacks();
+
+        // 2. The label sync with the EXPORTED state (C `spa_unload` →
+        //    `vdev_config_sync`): the existing uberblock is re-written as
+        //    is (the txg is not advanced).
+        let ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
+        let config = vdev_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            txg_number,
+            POOL_STATE_EXPORTED,
+            self.create_txg,
+        );
+        let labels_result = (|| -> OxideResult<()> {
+            for i in 0..self.vdevs.len() {
+                if let Some(dev) = &self.devices[i] {
+                    vdev_config_sync(
+                        dev.as_ref(),
+                        self.psizes[i],
+                        self.vdevs[i].ashift(),
+                        &config,
+                        &ub,
+                    )
+                    .map_err(zio_err)?;
+                }
+            }
+            Ok(())
+        })();
+
+        self.txg.lock().complete_sync();
+        self.uberblock = Some(ub);
+
+        // 3. Close children before parents (C `spa_close`).
+        self.close_vdevs()?;
+
+        self.state = SpaState::Closed;
+        dsl_result.and(labels_result)
+    }
+
+    /// Close every vdev, children before parents (C `spa_close`).
+    fn close_vdevs(&mut self) -> OxideResult<()> {
         for i in (0..self.vdevs.len()).rev() {
             vdev_close(&self.vdevs[i])?;
         }
-
-        self.state = SpaState::Closed;
         Ok(())
     }
 
     /// Destroy the pool (C `spa_destroy` → `spa_destroy_state` → the final
-    /// sync + `spa_unload`): reclaim the non-root datasets when `force`
-    /// (C `zpool destroy -f`), clear the labels of every leaf, and export.
+    /// sync): reclaim the non-root datasets when `force`
+    /// (C `zpool destroy -f`), clear the labels of every leaf, and close.
+    ///
+    /// Unlike [`Self::export`], the label clear is the **final** step
+    /// (C `spa_destroy` wipes the labels after its last sync — the pool
+    /// is gone, so no `POOL_STATE_EXPORTED` state is written).
     ///
     /// Without `force`, a pool with non-root datasets is refused (C
     /// `zpool destroy` → EBUSY, “must use -f because dataset … exists”).
@@ -659,7 +838,9 @@ impl Spa {
         // A "user" dataset is one named under the pool (`{pool}/...`): the
         // `$ORIGIN` specials (and the root itself) are not, so a fresh
         // C-importable pool (K2a Step 2) destroys cleanly without `-f`.
-        let prefix = format!("{}/", self.name);
+        // The prefix comes from the data layer's (original) name — a
+        // rename import keeps the on-disk identity (K3).
+        let prefix = format!("{}/", self.dsl.name());
         let has_datasets = self
             .dsl
             .datasets()
@@ -696,13 +877,27 @@ impl Spa {
             }
         }
 
+        // The final sync (C `spa_destroy`'s `spa_sync`): commit the
+        // queued reclaim tasks — no label sync (the labels are cleared
+        // next, last).
+        let txg_number = self.txg.lock().current_txg();
+        self.txg.lock().begin_sync();
+        let dsl_result = self.dsl.sync(Txg::from_u64(txg_number));
+        self.txg.lock().run_sync_callbacks();
+        self.txg.lock().complete_sync();
+
+        // Clear the leaf labels (C `vdev_label_init(..., VDEV_LABEL_REMOVE)`
+        // ends with unlabelled devices) — the final step, after which the
+        // pool no longer exists on these devices.
         for i in 0..self.vdevs.len() {
             if let Some(dev) = &self.devices[i] {
                 vdev_label_clear(dev.as_ref(), self.psizes[i]).map_err(zio_err)?;
             }
         }
 
-        self.export()
+        self.close_vdevs()?;
+        self.state = SpaState::Closed;
+        dsl_result
     }
 
     /// Pool status: the current pool config (C `spa_get_stats` /
@@ -1244,7 +1439,7 @@ mod tests {
         )
         .unwrap();
 
-        spa.export().unwrap();
+        spa.export(false).unwrap();
         assert_eq!(spa.state, SpaState::Closed);
         assert_eq!(spa.vdevs[1].state(), crate::vdev::VdevState::Closed);
         assert!(matches!(spa.sync(&FixedTime(T1)), Err(Error::NotPermitted)));
@@ -1457,7 +1652,7 @@ mod tests {
             .unwrap();
             spa.txg.lock().open(); // rotate to txg 2
             spa.sync(&FixedTime(T1)).unwrap();
-            spa.export().unwrap();
+            spa.export(false).unwrap();
             drop(spa);
             drop(dev);
         }
@@ -1593,7 +1788,7 @@ mod tests {
         // specials + the root alongside the two user datasets.
         assert_eq!(spa.datasets().len(), 5); // root + 3 specials + data + data/nested
         spa.sync(&FixedTime(T1)).unwrap();
-        spa.export().unwrap();
+        spa.export(false).unwrap();
         drop(spa);
 
         let imported = Spa::import(vec![("rt".to_string(), dev, PSIZE)]).unwrap();
@@ -1669,5 +1864,193 @@ mod tests {
         assert!(allocated > 0, "the pool's metadata must allocate space");
         // allocated + free covers the allocatable region (past DATA_START).
         assert_eq!(allocated + free, size - DATA_START);
+    }
+
+    // ── K3: import / export / tryimport ──────────────────────────────────────
+
+    /// C `spa_tryimport`: a read-only label probe; a mirror's legs are
+    /// deduped by `pool_guid`; an unlabelled device is silently skipped;
+    /// the result is sorted by pool name.
+    #[test]
+    fn tryimport_finds_and_dedupes_candidates() {
+        let a = dev_arc(MemDevice::new(PSIZE));
+        let b = dev_arc(MemDevice::new(PSIZE));
+        let blank = dev_arc(MemDevice::new(PSIZE));
+        let m1 = dev_arc(MemDevice::new(PSIZE));
+        let m2 = dev_arc(MemDevice::new(PSIZE));
+
+        Spa::create(
+            "alpha",
+            vec![("a".to_string(), VdevKind::Disk, a.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        Spa::create(
+            "beta",
+            vec![("b".to_string(), VdevKind::Disk, b.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        // A mirror: both legs report the same pool.
+        Spa::create(
+            "mirror",
+            vec![
+                ("m1".to_string(), VdevKind::Disk, m1.clone(), PSIZE),
+                ("m2".to_string(), VdevKind::Disk, m2.clone(), PSIZE),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        let found = Spa::tryimport(vec![
+            ("a".to_string(), a, PSIZE),
+            ("b".to_string(), b, PSIZE),
+            ("blank".to_string(), blank, PSIZE),
+            ("m1".to_string(), m1, PSIZE),
+            ("m2".to_string(), m2, PSIZE),
+        ])
+        .unwrap();
+
+        // alpha + beta + mirror (deduped from two legs); the blank device
+        // contributes nothing.
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].get_string("name"), Some("alpha"));
+        assert_eq!(found[1].get_string("name"), Some("beta"));
+        assert_eq!(found[2].get_string("name"), Some("mirror"));
+        for cfg in &found {
+            assert!(cfg.get_u64("pool_guid").is_some());
+            // Read-only probe: the label's state is untouched (ACTIVE).
+            assert_eq!(cfg.get_u64("state"), Some(POOL_STATE_ACTIVE));
+        }
+
+        // No devices: nothing to probe.
+        assert!(matches!(
+            Spa::tryimport(vec![]),
+            Err(Error::InvalidArgument)
+        ));
+    }
+
+    /// C `zpool import -F` / `zc_guid`: a pool whose labels still say ACTIVE
+    /// is refused without `force` (EBUSY); a guid mismatch is refused
+    /// (EINVAL); the correct guid + `force` imports.
+    #[test]
+    fn import_opts_gates_active_state_and_guid() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let spa = Spa::create(
+            "gate",
+            vec![("gate".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        let guid = spa.guid;
+
+        let leaves = || vec![("gate".to_string(), dev.clone(), PSIZE)];
+
+        // The create-time label says ACTIVE: refused without force.
+        assert!(matches!(
+            Spa::import_opts(leaves(), None, None, false),
+            Err(Error::TemporarilyUnavailable)
+        ));
+        // Guid mismatch → the EINVAL surface (C `zfs_ioc_pool_import`).
+        assert!(matches!(
+            Spa::import_opts(leaves(), Some(0xdead_beef), None, true),
+            Err(Error::InvalidArgument)
+        ));
+        // Correct guid + force → imported.
+        let imported = Spa::import_opts(leaves(), Some(guid), None, true).unwrap();
+        assert_eq!(imported.name, "gate");
+        assert_eq!(imported.guid, guid);
+        drop(imported);
+    }
+
+    /// C `zpool import <newname>`: the namespace name changes, but the
+    /// on-disk dataset identity (the MOS name map) keeps the original name.
+    #[test]
+    fn import_opts_renames_the_namespace_name() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+        spa.export(false).unwrap();
+        drop(spa);
+
+        // The label now says EXPORTED → no force needed.
+        let imported = Spa::import_opts(
+            vec![("tank".to_string(), dev, PSIZE)],
+            None,
+            Some("tank2"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported.name, "tank2");
+        // The data layer keeps the on-disk identity (the original name).
+        assert_eq!(imported.dsl().name(), "tank");
+        assert!(imported.dsl().dataset_by_name("tank").is_some());
+        assert!(imported.dsl().dataset_by_name("tank/data").is_some());
+        assert!(imported.dsl().dataset_by_name("tank2").is_none());
+    }
+
+    /// C `spa_export`: the labels end `POOL_STATE_EXPORTED` (C `spa_unload`
+    /// label sync, txg not advanced), and a second export is refused (C
+    /// `spa_lookup` ENOENT).
+    #[test]
+    fn export_marks_labels_exported_and_refuses_reexport() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "exp2",
+            vec![("exp2".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        // Before the export: the label says ACTIVE (the create state).
+        let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.get_u64("state"), Some(POOL_STATE_ACTIVE));
+
+        spa.export(false).unwrap();
+        assert_eq!(spa.state, SpaState::Closed);
+        // C `spa_lookup`: the namespace entry is gone → ENOENT surface.
+        assert!(matches!(spa.export(false), Err(Error::NotPermitted)));
+
+        // The label now says EXPORTED; the txg was not advanced.
+        let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.get_u64("state"), Some(POOL_STATE_EXPORTED));
+        assert_eq!(cfg.get_u64("txg"), Some(1));
+
+        // ...and the pool still imports (the plain fast path is check-free).
+        let imported = Spa::import(vec![("exp2".to_string(), dev, PSIZE)]).unwrap();
+        assert_eq!(imported.state, SpaState::Open);
+    }
+
+    /// C `zpool export` → `txg_wait_synced`: the export's flush commits
+    /// pending dataset work, so an un-synced dataset survives
+    /// export → import.
+    #[test]
+    fn export_flushes_unsynced_datasets() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "flush",
+            vec![("flush".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        // Create a dataset without an explicit `sync` (C `zpool export`
+        // runs `txg_wait_synced` itself).
+        spa.create_dataset("data").unwrap();
+        spa.export(false).unwrap();
+        drop(spa);
+
+        let imported = Spa::import(vec![("flush".to_string(), dev, PSIZE)]).unwrap();
+        assert!(imported.dsl().dataset_by_name("flush/data").is_some());
     }
 }

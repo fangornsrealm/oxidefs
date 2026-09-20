@@ -112,6 +112,9 @@ pub const SPA_VERSION: u64 = 5000;
 /// `pool_state_t::POOL_STATE_ACTIVE` (`include/sys/fs/zfs.h`).
 pub const POOL_STATE_ACTIVE: u64 = 0;
 
+/// `pool_state_t::POOL_STATE_EXPORTED` (`include/sys/fs/zfs.h`).
+pub const POOL_STATE_EXPORTED: u64 = 1;
+
 // MMP bit-field helpers (non-multihost pools leave `ub_mmp_config == 0`).
 const MMP_INTERVAL_VALID: u64 = 0x01;
 const MMP_SEQ_VALID: u64 = 0x02;

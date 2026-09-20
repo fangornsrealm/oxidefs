@@ -6,6 +6,7 @@
 //! - `opool destroy`   – destroy a pool
 //! - `opool import`    – import a pool
 //! - `opool export`    – export a pool (or list importable pools)
+//! - `opool tryimport` – list importable pools without importing (read-only)
 //! - `opool status`    – show pool status (human or JSON)
 //! - `opool scrub`     – start a scrub / resilver
 //!
@@ -130,8 +131,9 @@ enum Command {
         #[arg(short, long)]
         readonly: bool,
 
-        /// Force import (e.g. across hostid mismatch).
-        #[arg(short, long)]
+        /// Force import (e.g. across hostid mismatch).  `-F` mirrors C
+        /// `zpool import -F`; `-f` is kept for the wire-path invocations.
+        #[arg(short = 'f', long, visible_short_alias = 'F')]
         force: bool,
 
         /// Hostid to stamp (default 0).
@@ -151,6 +153,22 @@ enum Command {
         /// Force export.
         #[arg(short, long)]
         force: bool,
+
+        /// Device directory to probe with `-a` (engine mode).
+        #[arg(short = 'd', long)]
+        dir: Option<String>,
+    },
+
+    /// List importable pools without importing them (read-only probe, C
+    /// `spa_tryimport` / `zpool import` list mode).
+    #[command(name = "tryimport")]
+    TryImport {
+        /// Pool name to filter the candidates by (optional).
+        name: Option<String>,
+
+        /// Directory to search for pool labels (required in engine mode).
+        #[arg(short = 'd', long)]
+        dir: Option<String>,
     },
 
     /// Show pool status.
@@ -291,9 +309,25 @@ fn run(cli: &Cli) -> Result<()> {
             cli.json,
             cli.mount.as_deref(),
         ),
-        Command::Export { names, list, force } => {
-            cmd_export(names, *list, *force, cli.json, cli.mount.as_deref())
-        }
+        Command::Export {
+            names,
+            list,
+            force,
+            dir,
+        } => cmd_export(
+            names,
+            *list,
+            *force,
+            dir.as_deref(),
+            cli.json,
+            cli.mount.as_deref(),
+        ),
+        Command::TryImport { name, dir } => cmd_tryimport(
+            name.as_deref(),
+            dir.as_deref(),
+            cli.json,
+            cli.mount.as_deref(),
+        ),
         Command::Status { name, verbose } => cmd_status(
             name.as_deref(),
             *verbose,
@@ -637,6 +671,45 @@ fn cmd_import(
         return dispatch_via_fuse(IocCmd::PoolImport, &desc, json);
     }
 
+    // Engine path (C `zpool import [name] -d dir` — silent on success):
+    // probe the device directory for importable pools, select by name (or
+    // the unique candidate — a rename import), and register the result
+    // under its final name.
+    if engine_mode() {
+        let dir = dir.ok_or_else(|| anyhow::anyhow!("opool import: -d <dir> is required"))?;
+        let devices = list_pool_devices(dir)?;
+        if devices.is_empty() {
+            bail!("opool import: no devices found in '{dir}'");
+        }
+        let root = oxidefs_fuse::engine::default_root();
+        match oxidefs_fuse::spa_engine::SpaPool::import(&root, name, &devices, force) {
+            Ok(_pool) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let subject = name.map_or(String::new(), |n| format!("'{n}'"));
+                let msg = match &e {
+                    Error::PoolNotFound => {
+                        format!("cannot import {subject}: no such pool available")
+                    }
+                    Error::AlreadyExists => {
+                        format!("cannot import {subject}: a pool with that name already exists")
+                    }
+                    Error::TemporarilyUnavailable => {
+                        format!("cannot import {subject}: pool is active, use -F")
+                    }
+                    Error::InvalidArgument => format!("cannot import {subject}: {e}"),
+                    other => format!("cannot import {subject}: {other}"),
+                };
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -669,10 +742,42 @@ fn cmd_export(
     names: &[String],
     list: bool,
     force: bool,
+    dir: Option<&str>,
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
     if list {
+        // Engine mode: with `-d`, list the importable candidates on that
+        // device directory (`spa_tryimport` probe); without it, list the
+        // registered (exportable) pools.
+        if engine_mode() {
+            let root = oxidefs_fuse::engine::default_root();
+            match dir {
+                Some(d) => {
+                    let devices = list_pool_devices(d)?;
+                    if devices.is_empty() {
+                        bail!("opool export: no devices found in '{d}'");
+                    }
+                    let candidates = oxidefs_fuse::spa_engine::SpaPool::tryimport(&devices)
+                        .map_err(|e| anyhow::anyhow!("cannot probe '{d}': {e}"))?;
+                    return render_importable(&candidates, json);
+                }
+                None => {
+                    let pools = oxidefs_fuse::spa_engine::spa_registered_pools(&root);
+                    if json {
+                        println!("{}", serde_json::json!({ "pools": pools }));
+                    } else if pools.is_empty() {
+                        println!("exportable pools (none)");
+                    } else {
+                        println!("exportable pools:");
+                        for p in &pools {
+                            println!("  {p}");
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if json {
             let desc = CommandDescriptor {
                 command: IocCmd::PoolExport.to_string(),
@@ -705,6 +810,29 @@ fn cmd_export(
         return dispatch_via_fuse(IocCmd::PoolExport, &desc, json);
     }
 
+    // Engine path (C `zpool export name…` — silent on success): flush the
+    // pool, mark its labels `POOL_STATE_EXPORTED`, and unregister it.
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+        for n in names {
+            match oxidefs_fuse::spa_engine::spa_export_pool(&root, n, force) {
+                Ok(()) => {}
+                Err(e) => {
+                    let msg = match &e {
+                        Error::PoolNotFound => format!("cannot export '{n}': no such pool"),
+                        other => format!("cannot export '{n}': {other}"),
+                    };
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&desc)?);
+        }
+        return Ok(());
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -718,6 +846,204 @@ fn cmd_export(
         );
     }
     Ok(())
+}
+
+/// `zpool import` list mode / K3 `spa_tryimport` handler: a read-only
+/// probe of the device directory — the candidates live in the labels,
+/// deduped by pool guid and sorted by name. Nothing is opened, written,
+/// or registered. C parity: an empty device directory is *not* an error —
+/// `no pools available to import` (stderr, rc=0).
+fn cmd_tryimport(
+    name: Option<&str>,
+    dir: Option<&str>,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    if mount.is_some() {
+        bail!("opool tryimport: --mount is not supported (read-only probe)");
+    }
+    let dir = dir.ok_or_else(|| anyhow::anyhow!("opool tryimport: -d <dir> is required"))?;
+    let devices = list_pool_devices(dir)?;
+    let candidates = if devices.is_empty() {
+        Vec::new()
+    } else {
+        oxidefs_fuse::spa_engine::SpaPool::tryimport(&devices)
+            .map_err(|e| anyhow::anyhow!("cannot probe '{dir}': {e}"))?
+    };
+    let filtered: Vec<_> = match name {
+        Some(n) => candidates
+            .into_iter()
+            .filter(|c| c.get_string("name") == Some(n))
+            .collect(),
+        None => candidates,
+    };
+    render_importable(&filtered, json)
+}
+
+/// Enumerate the pool device candidates in `dir` (the C
+/// `zpool import -d` directory scan): regular files only, sorted for
+/// deterministic candidate ordering.
+fn list_pool_devices(dir: &str) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let rd = std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("cannot read '{dir}': {e}"))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| anyhow::anyhow!("cannot read '{dir}': {e}"))?;
+        if entry.file_type()?.is_file() {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Render importable-pool candidates in the C `zpool import` list-mode
+/// format (C `show_import` + `print_import_config`,
+/// `cmd/zpool/zpool_main.c`): one detail block per candidate, separated
+/// by a blank line when there are several:
+///
+/// ```text
+///   pool: tank
+///     id: 1234567890123456789
+///  state: ONLINE
+/// action: The pool can be imported using its name or numeric identifier.
+/// config:
+///
+/// \ttank            ONLINE
+/// \t  /path/to/img  ONLINE
+/// ```
+///
+/// The engine MVP reports healthy pools, so the pool and vdev states are
+/// `ONLINE` (C `zpool_state_to_name` on a tryimport probe). Zero
+/// candidates is C parity: `no pools available to import` on stderr with
+/// rc=0 (a nameless list is not an error in C).
+fn render_importable(candidates: &[oxidefs_fuse::Nvlist], json: bool) -> Result<()> {
+    if json {
+        let arr: Vec<serde_json::Value> = candidates
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.get_string("name"),
+                    "state": c.get_u64("state").map(pool_state_name),
+                    "pool_guid": c.get_u64("pool_guid"),
+                    "txg": c.get_u64("txg"),
+                    "location": first_leaf_path(c),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&arr)?);
+        return Ok(());
+    }
+    if candidates.is_empty() {
+        eprintln!("no pools available to import");
+        return Ok(());
+    }
+    for (i, c) in candidates.iter().enumerate() {
+        if i > 0 {
+            // C `import_pools`: a blank line separates consecutive blocks.
+            println!();
+        }
+        render_import_block(c);
+    }
+    Ok(())
+}
+
+/// One C `show_import` detail block (the engine MVP shape: a healthy pool,
+/// no comment/status lines).
+fn render_import_block(candidate: &oxidefs_fuse::Nvlist) {
+    let name = candidate.get_string("name").unwrap_or("");
+    let guid = candidate.get_u64("pool_guid").unwrap_or(0);
+
+    // (depth, display name) rows — C prints the pool name at depth 0 and
+    // each vdev at depth 2·level. The C tryimport config's `vdev_tree`
+    // starts at the root vdev (the engine label tree starts at the top
+    // vdev), so a literal `root` node is unwrapped and its children are
+    // walked from depth 2.
+    let mut rows: Vec<(usize, String)> = vec![(0, name.to_string())];
+    if let Some(tree) = candidate.get_nvlist("vdev_tree") {
+        let tops: Vec<&oxidefs_fuse::Nvlist> = if tree.get_string("type") == Some("root") {
+            tree.get_nvlist_array("children")
+                .map(|a| a.iter().collect())
+                .unwrap_or_default()
+        } else {
+            vec![tree]
+        };
+        for top in tops {
+            walk_import_rows(top, 2, &mut rows);
+        }
+    }
+
+    // C `max_width`: the max of `strlen(name) + depth` over the vdev
+    // names and the pool name, minimum 10.
+    let width = rows
+        .iter()
+        .map(|(d, n)| n.len() + d)
+        .max()
+        .unwrap_or(0)
+        .max(10);
+
+    println!("  pool: {name}");
+    println!("    id: {guid}");
+    println!(" state: ONLINE");
+    println!("action: The pool can be imported using its name or numeric identifier.");
+    println!("config:");
+    println!();
+    for (depth, display) in &rows {
+        println!(
+            "\t{:pad$}{:<w$}  ONLINE",
+            "",
+            display,
+            pad = depth,
+            w = width - depth
+        );
+    }
+}
+
+/// Append the `(depth, display name)` rows for `node` and its children
+/// (C `print_import_config` recurses at `depth + 2`; the display name is
+/// the leaf `path`, or `<type>-<id>` for an internal vdev — C
+/// `zpool_vdev_name` with `VDEV_NAME_TYPE_ID`, where the id is the pool
+/// table's id, i.e. the label id + 1 since the label table omits the
+/// root vdev).
+fn walk_import_rows(node: &oxidefs_fuse::Nvlist, depth: usize, rows: &mut Vec<(usize, String)>) {
+    let display = match node.get_string("path") {
+        Some(p) => p.to_string(),
+        None => {
+            let ty = node.get_string("type").unwrap_or("vdev");
+            let id = node.get_u64("id").unwrap_or(0) + 1;
+            format!("{ty}-{id}")
+        }
+    };
+    rows.push((depth, display));
+    for child in node.get_nvlist_array("children").unwrap_or_default() {
+        walk_import_rows(child, depth + 2, rows);
+    }
+}
+
+/// `pool_state_t` name for the label `state` field (0 = ACTIVE,
+/// 1 = EXPORTED).
+fn pool_state_name(state: u64) -> &'static str {
+    match state {
+        0 => "active",
+        1 => "exported",
+        _ => "unknown",
+    }
+}
+
+/// The first leaf's `path` in the candidate's `vdev_tree` (the C list-mode
+/// LOCATION column), or `None` when the config carries no leaf paths.
+fn first_leaf_path(candidate: &oxidefs_fuse::Nvlist) -> Option<String> {
+    fn walk(nv: &oxidefs_fuse::Nvlist) -> Option<String> {
+        if let Some(p) = nv.get_string("path") {
+            return Some(p.to_string());
+        }
+        for child in nv.get_nvlist_array("children").unwrap_or_default() {
+            if let Some(p) = walk(child) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    candidate.get_nvlist("vdev_tree").and_then(walk)
 }
 
 /// `zpool status` parity handler: byte-identical output to `zpool status`

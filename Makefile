@@ -62,6 +62,17 @@ parity-label:
 parity-pool:
 	bash tests/parity/pool_lifecycle.sh
 
+# K3 import/export CLI parity (PLAN_K3.md green gate P05/P06): same-named
+# pool on live OpenZFS (C oracle) + K3 SPA engine in *separate* device
+# directories (the C backend must never probe the Rust-created pool);
+# assert export/re-export parity, tryimport-list parity, import/rename
+# parity, and the engine ACTIVE gate (`-F`).  Root required for the C
+# backend; C kernel calls are timeout-bounded (kernel-module wedge guard).
+#   make parity-io              64M vdev, pool name `ioexp`
+#   make parity-io IOSIZE=128M IOPOOL=myname IOCTIMEOUT=30
+parity-io:
+	bash tests/parity/import_export.sh
+
 # K2 gate-3 interop (PLAN_K2.md §2 item 3): safe, kernel-free byte-for-byte
 # compare — the K2 SPA engine and the C oracle each create a pool of the same
 # name + size; label_compare.py MUST pass (C reads K2's labels),
