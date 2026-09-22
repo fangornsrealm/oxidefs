@@ -61,22 +61,26 @@ use alloc::vec::Vec;
 use core::mem;
 
 use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
+use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
 use crate::chksum::ZioChecksum;
 use crate::compress::ZioCompress;
 use crate::dmu::dnode::{ot, zio_err, SPA_MAXBLOCKSIZE};
-use crate::dmu::objset::{write_raw, Objset};
+use crate::dmu::objset::Objset;
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, ObjsetPhys, DNODE_MIN_SIZE,
     DN_MAX_NBLKPTR, OBJSET_PHYS_SIZE_V3,
 };
 use crate::dmu::space::{DmuSuperblock, DATA_START, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
+use crate::dmu::spacemap::SpaceMapPhys;
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{Zio, ZioExecutor};
+use crate::metaslab::{array_from_bytes, array_to_bytes, MetaslabGroup};
+use crate::vdev::metaslab_shift_for;
 use crate::zap::abi::MzapHeader;
 use crate::zap::core::{Zap, ZapIo};
 
@@ -107,6 +111,27 @@ const ZVOL_BONUS_LEN: usize = 16;
 /// The pool config object's data block size (C `SPA_CONFIG_BLOCKSIZE`,
 /// `include/sys/spa.h` = 1 << 14): the config is written as full 16 KiB blocks.
 const SPA_CONFIG_BLOCKSIZE: u64 = 1 << 14;
+/// The pool directory object (C `DMU_POOL_DIRECTORY_OBJECT` = 1): the NEW
+/// layout's root ZAP holding `root_dataset`, `config`, and the feature ZAPs.
+const POOL_DIR_OBJ: u64 = 1;
+/// The MOS config object (C `DMU_POOL_CONFIG`) — object 23 in
+/// [`Self::create_with_config`]'s fixed allocation order (C looks it up by
+/// name in the pool-dir ZAP, so its number is not a parity pin; ours is
+/// stable with the create sequence).
+const MOS_CONFIG_OBJ: u64 = 23;
+/// The space-map object's data block size (C `space_map.c`:
+/// `sm->sm_datablksz = 1 << 17`): the entry-word body is written as full
+/// 128 KiB blocks (the oracle `dblksz`).
+const SPACE_MAP_BLOCKSIZE: u64 = 1 << 17;
+/// The metaslab-array object's data block size (C: the object array is the
+/// default `MIN_BLKSIZE`; the body is one LE u64 per metaslab, padded).
+const METASLAB_ARRAY_BLOCKSIZE: u64 = MIN_BLKSIZE;
+/// The space-map body's encode→write fixed-point cap (K9 item 4): a space map
+/// records its **own** body-block allocations, so each write grows the body a
+/// little until the reused blocks stop adding new entries — with in-place
+/// reuse this converges in a couple of passes (C `space_map_sync` re-syncs the
+/// txg until no new space is allocated). The cap guards against a runaway map.
+const SYNC_SPACE_MAP_MAX_PASSES: usize = 8;
 /// The free bpobj's bonus length (C `BPOBJ_SIZE_V2` — the 2.4.4 oracle value;
 /// `bpo_havefreed` stays false at this size, so no free-entry table is needed).
 const FREE_BPOBJ_BONUS_LEN: usize = 48;
@@ -299,13 +324,26 @@ pub struct DslPool {
     mos_ind_off: Option<u64>,
     /// The last-assembled `objset_phys_t` offset (the MOS root).
     mos_root_off: Option<u64>,
-    /// The C-visible MOS is stale (the dataset graph changed since the last
-    /// assembly) — repack it at the next [`Self::sync`].
+    /// The C-visible MOS is stale (the dataset graph changed, or a record /
+    /// body was rewritten in place since the last assembly) — repack it at
+    /// the next [`Self::sync`].
     mos_dirty: bool,
     /// The root [`BlkPtr`] of the last-assembled C-visible MOS (`None`
     /// until the first assembly) — the `ub_rootbp` refresh the `Spa` sync
     /// path reads after [`Self::sync`].
     last_mos_root: Option<BlkPtr>,
+    /// K9 item 4 (B→A sync write-back): the space-map object per metaslab
+    /// (`space_map_objs[m]` = the space-map object id for metaslab `m`,
+    /// `None` = still all-free — the C lazy-open contract: entry `0`), and
+    /// the `metaslab_array` object itself (C `vd->vdev_ms_array` — the
+    /// `DMU_OT_OBJECT_ARRAY` whose body is the entries).
+    space_map_objs: Vec<Option<u64>>,
+    metaslab_array_obj: Option<u64>,
+    /// K9 item 4: the last-written space-map state per metaslab
+    /// (`(header bytes, entry body)`), the `sync_space_maps` skip / fixed-
+    /// point comparison (C `space_map_sync` re-syncs the txg until no new
+    /// space is allocated — an unchanged map is never re-written).
+    space_map_state: Vec<Option<(Vec<u8>, Vec<u8>)>>,
 }
 
 impl DslPool {
@@ -374,6 +412,9 @@ impl DslPool {
             mos_root_off: None,
             mos_dirty: false,
             last_mos_root: None,
+            space_map_objs: Vec::new(),
+            metaslab_array_obj: None,
+            space_map_state: Vec::new(),
         })
     }
 
@@ -406,6 +447,7 @@ impl DslPool {
         name: &str,
         config: &[u8],
         vdev_size: u64,
+        ashift: u64,
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
@@ -414,6 +456,30 @@ impl DslPool {
             return Err(Error::InvalidArgument);
         }
         let mut mos = Objset::create(vdev_size, MOS_BLOCKSIZE)?;
+
+        // K9 Work Item E (B→A seeding): install the C-compatible space
+        // allocator as the pool's source of truth for space. The geometry is
+        // the C one, in the C **asize** space (C allocates from asize 0 up —
+        // `data_start = 0`, `asize = vdev_size` = C `asize`), metaslabs of
+        // `2^metaslab_shift_for(vdev_size)` (the C `vdev_metaslab_init` shift)
+        // and unit `2^ashift` (`sm_shift = vdev_ashift`). From here on every
+        // MOS / ZIL / dataset allocation routes through the group's space maps
+        // (C policy + `2^ashift` rounding), and the legacy [`DmuSpace`] bump
+        // allocator (and the superblock blob at [`SUPERBLOCK_OFFSET`]) are
+        // inert — a C-model pool must not write that blob, or it would clobber
+        // C-managed space at offset 0 (`DmuSuperblock::persist` no-ops it).
+        let group = MetaslabGroup::from_geometry(
+            None,
+            ashift,
+            metaslab_shift_for(vdev_size),
+            0,         // data_start: the C asize space (C allocates from 0 up)
+            vdev_size, // asize
+        )?;
+        // The per-metaslab bookkeeping arrays (K9 item 4) are sized to the
+        // group's metaslab count — the `metaslab_array` entry count C
+        // checks on import.
+        let ms_count = group.metaslab_count() as usize;
+        mos.set_c_space(Arc::new(group));
 
         // Allocate the MOS object ids in order (C `dmu_objset_next_object`).
         let pool_dir = mos.next_object(); // 1
@@ -816,6 +882,9 @@ impl DslPool {
             mos_root_off: None,
             mos_dirty: false,
             last_mos_root: None,
+            space_map_objs: alloc::vec![None; ms_count],
+            metaslab_array_obj: None,
+            space_map_state: alloc::vec![None; ms_count],
         })
     }
 
@@ -840,7 +909,13 @@ impl DslPool {
     /// Open a pool whose durable state is the **C on-disk model** (the A→B
     /// import, K9 Work Item C): there is no OxideFS superblock, so the MOS is
     /// reconstructed from the label's `ub_rootbp` (the C `objset_phys_t` root
-    /// — [`c_root_superblock`]). `vdev_size` bounds the (legacy) allocator.
+    /// — [`c_root_superblock`]), and the C space allocator is seeded from the
+    /// pool's space maps (K9 Work Item D / item 3). `vdev_size` bounds the
+    /// geometry; `ashift` + `metaslab_array` are the label config's
+    /// (`vd->vdev_ashift` / `vd->vdev_ms_array`): `metaslab_array = None`
+    /// (or `0`) means a fresh pool — the group is all-free and lazy (C
+    /// `vdev_metaslab_create`), otherwise its `metaslab_array` object's
+    /// entries name each metaslab's space-map object.
     ///
     /// # Errors
     ///
@@ -854,19 +929,28 @@ impl DslPool {
         txg: Txg,
         root: BlkPtr,
         vdev_size: u64,
+        ashift: u64,
+        metaslab_array: Option<u64>,
     ) -> OxideResult<Self> {
-        Self::open_impl(name, arc, exec, txg, Some((root, vdev_size)))
+        Self::open_impl(
+            name,
+            arc,
+            exec,
+            txg,
+            Some((root, vdev_size, ashift, metaslab_array.filter(|&a| a != 0))),
+        )
     }
 
     /// [`Self::open`] with an optional A→B C-state fallback (`c_state` = the
-    /// label's `ub_rootbp` + `vdev_size`): when the OxideFS superblock is
-    /// absent / corrupt, the durable state is rebuilt from the C MOS root.
+    /// label's `ub_rootbp` + `vdev_size` + `ashift` + `metaslab_array`):
+    /// when the OxideFS superblock is absent / corrupt, the durable state is
+    /// rebuilt from the C MOS root.
     fn open_impl(
         name: &str,
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
-        c_state: Option<(BlkPtr, u64)>,
+        c_state: Option<(BlkPtr, u64, u64, Option<u64>)>,
     ) -> OxideResult<Self> {
         if name.is_empty() {
             return Err(Error::InvalidArgument);
@@ -874,11 +958,12 @@ impl DslPool {
         // The durable state: the OxideFS superblock, or (A→B) the C MOS root.
         // A C pool has no OxideFS superblock at `SUPERBLOCK_OFFSET` (its magic
         // check fails), so the legacy read falls through to the C path.
-        let mut sb = match read_superblock(&exec, txg) {
-            Ok(sb) => sb,
+        let (mut sb, space_map_objs, metaslab_array_obj) = match read_superblock(&exec, txg) {
+            Ok(sb) => (sb, Vec::new(), None),
             Err(_) => {
-                let (root, vdev_size) = c_state.ok_or(Error::PoolNotFound)?;
-                c_root_superblock(&arc, &exec, txg, root, vdev_size)?
+                let (root, vdev_size, ashift, metaslab_array) =
+                    c_state.ok_or(Error::PoolNotFound)?;
+                c_root_superblock(&arc, &exec, txg, root, vdev_size, ashift, metaslab_array)?
             }
         };
 
@@ -891,26 +976,18 @@ impl DslPool {
             let mut zap = match Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io) {
                 Ok(z) => z,
                 Err(e) => {
-                    eprintln!("[K9DBG] open_impl: is_new probe Zap::open FAILED: {e:?}");
                     return Err(e);
                 }
             };
             let present = matches!(zap.lookup(b"root_dataset", &io), Ok(_));
-            eprintln!("[K9DBG] open_impl: is_new={present}");
             sb = zap.close();
             present
         };
 
         let (datasets, root_dsobj) = if is_new {
-            open_new_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
-                eprintln!("[K9DBG] open_impl: open_new_layout FAILED: {e:?}");
-                e
-            })?
+            open_new_layout(sb.clone(), &arc, &exec, txg, name)?
         } else {
-            open_old_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
-                eprintln!("[K9DBG] open_impl: open_old_layout FAILED: {e:?}");
-                e
-            })?
+            open_old_layout(sb.clone(), &arc, &exec, txg, name)?
         };
         let layout = if is_new {
             DslLayout::New
@@ -919,6 +996,7 @@ impl DslPool {
         };
 
         let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
+        let space_map_len = space_map_objs.len();
         let mut pool = Self {
             sb,
             name: name.to_string(),
@@ -938,6 +1016,9 @@ impl DslPool {
             mos_root_off: None,
             mos_dirty: false,
             last_mos_root: None,
+            space_map_objs,
+            metaslab_array_obj,
+            space_map_state: alloc::vec![None; space_map_len],
         };
         // K4: recover the recorded data-objset root offsets from the on-disk
         // `ds_bp`s (the in-memory `data_root_offs` was reset above) so a
@@ -1330,15 +1411,19 @@ impl DslPool {
         Ok(())
     }
 
-    /// Persist the pool superblock to [`SUPERBLOCK_OFFSET`] (a raw write —
-    /// the durable state's commit point, the crash-consistent order's last
-    /// data step: an old superblock never references a missing record).
+    /// Persist the pool superblock (the durable state's commit point, the
+    /// crash-consistent order's last data step: an old superblock never
+    /// references a missing record).
+    ///
+    /// A C-model pool's [`DmuSuperblock::persist`] is a no-op — the legacy
+    /// blob at [`SUPERBLOCK_OFFSET`] must not exist (C allocates from asize 0
+    /// up); a legacy (Old-layout) pool writes it to [`SUPERBLOCK_OFFSET`].
     ///
     /// # Errors
     ///
-    /// The mapped ZIO error on a write failure.
+    /// The mapped ZIO error on a write failure (legacy pools only).
     pub(crate) fn persist_superblock(&self, txg: Txg) -> OxideResult<()> {
-        write_raw(SUPERBLOCK_OFFSET, &self.sb.serialize(), txg, &self.exec)
+        self.sb.persist(txg, &self.exec)
     }
 
     /// The root [`BlkPtr`] of the last-assembled C-visible MOS (`None` until
@@ -1347,6 +1432,57 @@ impl DslPool {
     #[must_use]
     pub(crate) const fn last_mos_root(&self) -> Option<BlkPtr> {
         self.last_mos_root
+    }
+
+    /// The `metaslab_array` object id (C `vd->vdev_ms_array`; `None` until
+    /// the first [`Self::sync`] that persisted the space maps) — the value
+    /// the `Spa` create/sync paths stamp into the vdev config (K9 item 5).
+    #[must_use]
+    pub fn metaslab_array_obj(&self) -> Option<u64> {
+        self.metaslab_array_obj
+    }
+
+    /// Rewrite the MOS config object (C `DMU_POOL_CONFIG`)'s body with a new
+    /// XDR-packed nvlist, refreshing the 8-byte `nvsize` bonus (K9 item 5):
+    /// after the first [`Self::sync`] creates the `metaslab_array` object,
+    /// the trusted config a C `zpool import` reads must carry its id — a
+    /// stale `0` makes C re-seed all-free space maps and double-allocate.
+    ///
+    /// Crash-consistent order: the body block first, then the bonus (the
+    /// dnode record) as the commit point — the inverse of
+    /// [`Self::create_with_config`]'s config-object write.
+    ///
+    /// Both writes land on blocks already packed into the C-MOS (the
+    /// record's bytes and its body block change after the last pack), so
+    /// the packed array's checksums are stale until the next
+    /// [`Self::assemble_mos_root`] — the caller re-packs (in place) before
+    /// committing any label that references this C-MOS.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `config` exceeds the 16 KiB block;
+    /// - the MOS write error.
+    pub(crate) fn rewrite_mos_config(&mut self, config: &[u8], txg: Txg) -> OxideResult<()> {
+        if config.len() > SPA_CONFIG_BLOCKSIZE as usize {
+            return Err(Error::InvalidArgument);
+        }
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut config_block = vec![0u8; SPA_CONFIG_BLOCKSIZE as usize];
+        config_block[..config.len()].copy_from_slice(config);
+        mos.write(MOS_CONFIG_OBJ, 0, config_block, txg, &self.arc, &self.exec)?;
+        mos.set_bonus(
+            MOS_CONFIG_OBJ,
+            &(config.len() as u64).to_le_bytes(),
+            &self.arc,
+            txg,
+            &self.exec,
+        )?;
+        // The packed C-MOS is stale (the record + body changed after the
+        // last pack) — the C-visible MOS must be re-packed before it is
+        // referenced by any label.
+        self.mos_dirty = true;
+        self.sb = mos.close();
+        Ok(())
     }
 
     /// Recover the last-assembled C-visible MOS block offsets (K4):
@@ -2133,6 +2269,189 @@ impl DslPool {
         Ok(())
     }
 
+    // -- K9 item 4: the space-map sync (C `space_map_sync`) ----------------
+
+    /// The space-map sync (K9 item 4, B→A persistence — C `space_map_sync`
+    /// and `vdev_sync`'s `metaslab_group_sync` / `vdev_metaslab_array_sync`):
+    /// make a C-model pool's space allocator durable in the MOS —
+    ///
+    /// - one **space-map object** per metaslab that is not all-free (the C
+    ///   lazy-open contract: an all-free metaslab has no object and its
+    ///   `metaslab_array` entry stays `0`), with the 320-byte
+    ///   `space_map_phys_t` bonus (the header) and the entry-word body
+    ///   written as full 128 KiB blocks;
+    /// - the **`metaslab_array` object** (a `DMU_OT_OBJECT_ARRAY`, one LE u64
+    ///   per metaslab) written as full 512-byte blocks.
+    ///
+    /// The write is a **fixed point** (C re-syncs the txg until no new space
+    /// is allocated): writing a map body — and the array body — allocates
+    /// blocks from *this same* group, so every write dirties the maps until
+    /// the allocations land on blocks the maps already record (in-place
+    /// rewrites, converging in a couple of passes). A map whose encoding
+    /// matches its last write is never re-written (C `space_map_sync` skips
+    /// a stable map).
+    ///
+    /// Crash-consistent order per object: body blocks first, then the dnode
+    /// record (the bonus header) as the commit point — a crash in between
+    /// orphans body blocks, never leaves a header referencing a missing body.
+    ///
+    /// A legacy (non-C) pool (no `c_space`) is a no-op.
+    ///
+    /// Returns `(added, wrote)`: whether this call **created** new MOS
+    /// objects (the `metaslab_array` or a space-map object), and whether it
+    /// **(re)wrote** any map body / header — a pack that ran before those
+    /// writes copied stale dnode records into the C-MOS array (the packed
+    /// slot's blkptr checksum no longer verifies), so the pack must run
+    /// again after the last write.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Internal`] — the maps do not reach a fixed point within
+    ///   [`SYNC_SPACE_MAP_MAX_PASSES`] passes (a runaway map);
+    /// - the MOS write error.
+    fn sync_space_maps(&mut self, txg: Txg) -> OxideResult<(bool, bool)> {
+        let Some(group) = &self.sb.c_space else {
+            return Ok((false, false));
+        };
+        if self.space_map_objs.is_empty() {
+            return Ok((false, false));
+        }
+
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut added = false;
+        let mut wrote = false;
+
+        // The `metaslab_array` object (C `vd->vdev_ms_array`): ensure it
+        // exists — a `DMU_OT_OBJECT_ARRAY`, no bonus, `MIN_BLKSIZE` blocks.
+        let array_obj = match self.metaslab_array_obj {
+            Some(objid) => objid,
+            None => {
+                let objid = mos.next_object();
+                mos.create_object(
+                    objid,
+                    METASLAB_ARRAY_BLOCKSIZE,
+                    ot::OBJECT_ARRAY,
+                    ot::NONE,
+                    &[],
+                    txg,
+                    &self.exec,
+                )?;
+                self.metaslab_array_obj = Some(objid);
+                added = true;
+                objid
+            }
+        };
+
+        // The fixed point: each pass re-writes the `metaslab_array` body
+        // (cheap, in-place once the blocks exist), then re-encodes every map;
+        // a map whose encoding moved (its own body's first write, or the
+        // array body's) is re-written, and a stable set ends the loop. A map
+        // whose encoding matches its last write is skipped (C `space_map_sync`
+        // never re-writes a map that allocated nothing new).
+        let mut passes = 0;
+        loop {
+            passes += 1;
+
+            // The `metaslab_array` body: entry `m` = the space-map object id
+            // for metaslab `m` (`0` = still all-free), padded to full blocks.
+            let entries: Vec<u64> = self.space_map_objs.iter().map(|o| o.unwrap_or(0)).collect();
+            let mut array_body = array_to_bytes(&entries);
+            let array_blksz = METASLAB_ARRAY_BLOCKSIZE as usize;
+            if array_body.len() % array_blksz != 0 {
+                array_body.resize(
+                    ((array_body.len() + array_blksz - 1) / array_blksz) * array_blksz,
+                    0,
+                );
+            }
+            write_full_blocks(
+                &mut mos,
+                &self.arc,
+                &self.exec,
+                array_obj,
+                &array_body,
+                array_blksz,
+                txg,
+            )?;
+
+            // The space-map objects (body blocks first, then the header as
+            // the commit point).
+            let mut changed = false;
+            for (m, slot) in self.space_map_objs.iter_mut().enumerate() {
+                let Some((phys, body)) = group
+                    .encode_maps(SPACE_MAP_BLOCKSIZE)
+                    .get(m)
+                    .cloned()
+                    .flatten()
+                else {
+                    continue; // still all-free — no object (C lazy-open)
+                };
+                let header = phys.to_bytes().to_vec();
+                if self.space_map_state[m].as_ref() == Some(&(header.clone(), body.clone())) {
+                    continue; // unchanged since the last write
+                }
+                changed = true;
+                wrote = true;
+                let objid = match *slot {
+                    Some(objid) => objid,
+                    None => {
+                        let objid = mos.next_object();
+                        // The header is fully precomputable, so create the
+                        // object carrying it; the loop corrects it later if
+                        // the body grows.
+                        mos.create_object(
+                            objid,
+                            SPACE_MAP_BLOCKSIZE,
+                            ot::SPACE_MAP,
+                            ot::SPACE_MAP_HEADER,
+                            &header,
+                            txg,
+                            &self.exec,
+                        )?;
+                        *slot = Some(objid);
+                        added = true;
+                        objid
+                    }
+                };
+                // The body's entry words are zero-padded to full 128 KiB
+                // blocks — `sync_block` allocates `data.len()` bytes, so an
+                // unpadded (e.g. 16-byte) body would hand out a sub-512-byte
+                // block (an underflowing blkptr) instead of the oracle
+                // `dblksz` block.
+                let body_blksz = SPACE_MAP_BLOCKSIZE as usize;
+                let mut body_padded = body.clone();
+                if body_padded.len() % body_blksz != 0 {
+                    body_padded.resize(
+                        ((body_padded.len() + body_blksz - 1) / body_blksz) * body_blksz,
+                        0,
+                    );
+                }
+                write_full_blocks(
+                    &mut mos,
+                    &self.arc,
+                    &self.exec,
+                    objid,
+                    &body_padded,
+                    body_blksz,
+                    txg,
+                )?;
+                // Commit: the header (the dnode record) last.
+                mos.set_bonus(objid, &header, &self.arc, txg, &self.exec)?;
+                self.space_map_state[m] = Some((header, body));
+            }
+
+            if !changed {
+                break;
+            }
+            if passes >= SYNC_SPACE_MAP_MAX_PASSES {
+                self.sb = mos.close();
+                return Err(Error::Internal);
+            }
+        }
+
+        self.sb = mos.close();
+        Ok((added, wrote))
+    }
+
     /// The txg sync (C `dsl_pool_sync` → `dsl_pool_sync_done`): run the
     /// early queue, then the regular queue, each FIFO, each task's check
     /// phase before its sync phase. The batch is atomic: the first failure
@@ -2195,10 +2514,43 @@ impl DslPool {
             for dsobj in holes {
                 self.wire_dataset_data_root(dsobj, txg)?;
             }
-            if self.mos_dirty {
-                self.assemble_mos_root(txg)?;
+            // K9 item 4 (B→A persistence) + item 3 (A→B import): the
+            // C-model pool's space allocator lives only in the space-map
+            // objects, and the durable C-MOS (which the import reads) is
+            // the *packed* dnode array — so the two must be reconciled:
+            //
+            //   map pass → pack → map pass → … until the maps are stable.
+            //
+            // The map pass may create objects (first sync) and may write
+            // bodies after the pack (capturing the pack's own
+            // allocations — C `vdev_sync` runs `space_map_sync` after all
+            // `dmu`/`dsl` work, exactly this order). A pack that runs
+            // before a map write copies stale dnode records into the
+            // array (the packed slot's blkptr checksum no longer verifies
+            // — the import's `BadChecksum`), so the pack re-runs after the
+            // last write. Once a map pass writes nothing, the last pack
+            // holds the final records and the loop ends. Each pack after
+            // the first allocates nothing (recorded offsets are reused),
+            // so the sequence converges; the guard is the runaway brake.
+            let mut guard = 0;
+            loop {
+                guard += 1;
+                let (added, wrote) = self.sync_space_maps(txg)?;
+                if self.mos_dirty || added || wrote {
+                    self.assemble_mos_root(txg)?;
+                } else {
+                    break;
+                }
+                if guard >= 4 {
+                    return Err(Error::Internal);
+                }
             }
+        } else {
+            // A legacy pool has no `c_space`; the call is a no-op, but keep
+            // it so the space-map path is exercised identically everywhere.
+            self.sync_space_maps(txg)?;
         }
+
         // Commit the durable state (the ZIL step above may have advanced
         // the allocator; the refresh just wrote new blocks) before the
         // labels — the crash-consistent order (data first, identity last).
@@ -2249,11 +2601,16 @@ impl DslPool {
         self.sb.free_space()
     }
 
-    /// The pool's used space (C `dsl_pool_space_used`): the bytes of the
-    /// data region held by objects (the free space subtracted from the
-    /// allocatable region — the metadata headroom is not "used").
+    /// The pool's used space (C `dsl_pool_space_used`): the bytes held by
+    /// objects. A C-model pool (`c_space` set) is its space map's allocated
+    /// space — the allocator uses the full `asize`, from 0 up, so there is no
+    /// `DATA_START` headroom to exclude. A legacy (Old-layout) pool is the free
+    /// space subtracted from the allocatable region past `DATA_START`.
     #[must_use]
     pub fn used_space(&self) -> u64 {
+        if let Some(group) = &self.sb.c_space {
+            return group.alloc_space();
+        }
         (self.sb.vdev_size - DATA_START).saturating_sub(self.sb.free_space())
     }
 
@@ -2306,6 +2663,32 @@ impl DslPool {
     }
 }
 
+/// Write `data` (a whole number of `blocksize` bytes) to object `objid` as
+/// full blocks (block 0, 1, …) — the space-map / `metaslab_array` body
+/// layout (K9 item 4). A rewrite of an existing block reuses its recorded
+/// offset (in-place), so a stale label's block pointers stay valid across
+/// a crash.
+///
+/// # Errors
+///
+/// The MOS write error (propagated from [`Objset::write`]).
+fn write_full_blocks(
+    mos: &mut Objset,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    objid: u64,
+    data: &[u8],
+    blocksize: usize,
+    txg: Txg,
+) -> OxideResult<()> {
+    let mut blkid: u64 = 0;
+    for chunk in data.chunks(blocksize) {
+        mos.write(objid, blkid, chunk.to_vec(), txg, arc, exec)?;
+        blkid += 1;
+    }
+    Ok(())
+}
+
 /// Read + parse the pool superblock (C `dsl_pool_open`'s preread — the MVP's
 /// superblock is a self-terminating blob at offset 0).
 fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
@@ -2334,15 +2717,20 @@ fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
 /// blkptrs already name the pool's data blocks at their C offsets, so no write
 /// is needed to import. A zero slot is a free object id (no record).
 ///
-/// The allocator is seeded "all free in the data region" (the legacy baseline);
-/// the authoritative free/allocated accounting comes from the space maps (K9
-/// §3.2), which the caller loads on top.
+/// The space allocator is seeded from the pool's space maps (K9 Work Item D /
+/// item 3, A→B import): the geometry is the C one (`ashift = vdev_ashift`,
+/// `ms_shift = metaslab_shift_for(vdev_size)`, `data_start = 0`,
+/// `asize = vdev_size` — C allocates from asize 0 up). A `metaslab_array`
+/// object names each metaslab's space-map object (entry `0` = all-free / no
+/// map yet, the C lazy-open contract); with it the group is decoded from the
+/// on-disk maps (so a re-import never re-hands-out already-allocated bytes —
+/// the B→A clobber regression), and without it the group is all-free and lazy.
 ///
 /// # Errors
 ///
 /// - [`Error::PoolNotFound`] — the root is a hole (no C MOS on disk);
 /// - [`Error::Corrupt`] — a truncated / wrong-type `objset_phys_t`, a bad
-///   dnode array, or an empty object set;
+///   dnode array, an empty object set, or a space map that does not decode;
 /// - the mapped ZIO error on a read / verify failure.
 fn c_root_superblock(
     arc: &ArcCache,
@@ -2350,29 +2738,11 @@ fn c_root_superblock(
     txg: Txg,
     root: BlkPtr,
     vdev_size: u64,
-) -> OxideResult<DmuSuperblock> {
+    ashift: u64,
+    metaslab_array: Option<u64>,
+) -> OxideResult<(DmuSuperblock, Vec<Option<u64>>, Option<u64>)> {
     if root.is_hole() {
         return Err(Error::PoolNotFound);
-    }
-    eprintln!(
-        "[K9DBG] c_root: n_dvas={} gang={} raidz={} lsize={} psize={} compress={:?} cksum={:?} type_={} level={}",
-        root.n_dvas(),
-        root.is_gang(),
-        root.is_raidz(),
-        root.lsize,
-        root.psize,
-        root.compress_typed(),
-        root.checksum_typed(),
-        root.type_,
-        root.level
-    );
-    for (i, dva) in root.blk_dva.iter().enumerate() {
-        if dva.asize != 0 {
-            eprintln!(
-                "[K9DBG] c_root: dva[{}]: vdev={} asize={} offset={:#x} gang={}",
-                i, dva.vdev, dva.asize, dva.offset, dva.gang
-            );
-        }
     }
     // 1) The `objset_phys_t` (the ARC decompresses LZ4 + verifies Fletcher4).
     //    The bookmark matches the B→A writer's keying (`assemble_mos_root`
@@ -2386,30 +2756,12 @@ fn c_root_superblock(
         exec,
     ) {
         Ok(b) => b,
-        Err(e) => {
-            eprintln!("[K9DBG] c_root: root ARC read failed: {e:?}");
-            return Err(zio_err(e));
-        }
+        Err(e) => return Err(zio_err(e)),
     };
-    eprintln!(
-        "[K9DBG] c_root: root read OK, {} bytes, root={root:?}",
-        root_bytes.len()
-    );
-    eprintln!(
-        "[K9DBG] c_root: root read OK, {} bytes, root={root:?}",
-        root_bytes.len()
-    );
     if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
         return Err(Error::Corrupt);
     }
     let os_phys = ObjsetPhys::from_bytes(&root_bytes);
-    eprintln!(
-        "[K9DBG] c_root: os_type={} meta nlevels={} nblkptr={} maxblkid={}",
-        os_phys.os_type,
-        os_phys.os_meta_dnode.dn_nlevels,
-        os_phys.os_meta_dnode.dn_nblkptr,
-        os_phys.os_meta_dnode.dn_maxblkid
-    );
     // C `dmu_objset_open_impl` requires the MOS to be a meta objset.
     if os_phys.os_type != 1 {
         return Err(Error::Corrupt);
@@ -2418,7 +2770,6 @@ fn c_root_superblock(
     if meta.dn_nblkptr == 0 {
         return Err(Error::Corrupt);
     }
-
     // 2) The dnode-array level-0 blocks (the meta-dnode's `dn_nlevels`).
     const DNODE_ARRAY_BLK: u64 = 1 << 14; // 16 KiB (C `dn_datablkszsec == 32`)
     const SLOTS_PER_BLOCK: u64 = DNODE_ARRAY_BLK / DNODE_MIN_SIZE as u64; // 32
@@ -2478,10 +2829,6 @@ fn c_root_superblock(
                 exec,
             )
             .map_err(zio_err)?;
-        eprintln!(
-            "[K9DBG] c_root: array block {bi} read OK, {} bytes",
-            block.len()
-        );
         let base = bp.blk_dva[0].offset;
         let n_slots = core::cmp::min(
             SLOTS_PER_BLOCK,
@@ -2519,7 +2866,52 @@ fn c_root_superblock(
     sb.c_views = c_views;
     sb.objsets.insert(MOS_OBJSET_ID, rec);
     sb.next_objset_id = next_objset_id;
-    Ok(sb)
+
+    // Seed the C space allocator from the pool's space maps (K9 Work Item D /
+    // item 3, A→B import): decode each metaslab's space-map object (bonus
+    // header + entry body) so a re-import never re-hands-out already-allocated
+    // bytes — the B→A clobber regression. A fresh pool (no `metaslab_array`)
+    // is all-free and lazy (C `vdev_metaslab_create`).
+    let ms_shift = metaslab_shift_for(vdev_size);
+    let (group, space_map_objs) = match metaslab_array {
+        Some(array_obj) => {
+            let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+            let body = mos.read(array_obj, 0, txg, arc, exec)?;
+            let mut entries = array_from_bytes(&body)?;
+            // The body is stored zero-padded to full blocks, and the on-disk
+            // object carries no explicit count — trim to the geometry's
+            // metaslab count (`ms_count = asize >> ms_shift`, floored at 1;
+            // C derives the length from its geometry too).
+            let count = (vdev_size >> ms_shift).max(1) as usize;
+            if entries.len() > count {
+                entries.truncate(count);
+            }
+            let group = MetaslabGroup::decode_from_array(
+                None,
+                ashift,
+                ms_shift,
+                0,
+                vdev_size,
+                &entries,
+                |map_obj| {
+                    let bonus = mos.bonus(map_obj, arc, txg, exec)?;
+                    let phys = SpaceMapPhys::from_bytes(&bonus)?;
+                    let body = mos.read(map_obj, 0, txg, arc, exec)?;
+                    Ok((phys, body))
+                },
+            )?;
+            let space_map_objs: Vec<Option<u64>> =
+                entries.iter().map(|&e| (e != 0).then_some(e)).collect();
+            (group, space_map_objs)
+        }
+        None => {
+            let group = MetaslabGroup::from_geometry(None, ashift, ms_shift, 0, vdev_size)?;
+            let count = group.metaslab_count() as usize;
+            (group, vec![None; count])
+        }
+    };
+    sb.set_c_space(Arc::new(group));
+    Ok((sb, space_map_objs, metaslab_array))
 }
 
 /// Reconstruct a pool from the OLD name-ZAP layout (the K2 MVP): full name →
@@ -2583,7 +2975,6 @@ fn open_new_layout(
         sb = zap.close();
         rd
     };
-    eprintln!("[K9DBG] open_new_layout: root_dir={root_dir}");
 
     // The root dataset, the `$ORIGIN` head, and the origin snap (one
     // open→read→close pass over the MOS — the C `dsl_dataset_hold_obj`
@@ -2633,7 +3024,6 @@ fn open_new_layout(
         snap.dd = origin_dir_phys;
         datasets.insert(origin_snap, snap);
     }
-    eprintln!("[K9DBG] open_new_layout: root_ds={root_ds} root_childmap={root_childmap}");
 
     // Walk the root dir's child map for the user datasets (the `$MOS` /
     // `$ORIGIN` / `$FREE` specials are skipped — the head/snap are above).
@@ -2732,16 +3122,10 @@ fn read_dir_bonus(
     let bonus = match mos.bonus(dir_obj, arc, txg, exec) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("[K9DBG] read_dir_bonus dir_obj={dir_obj} FAILED: {e:?}");
             return Err(e);
         }
     };
     if bonus.len() != DSL_DIR_PHYS_SIZE {
-        eprintln!(
-            "[K9DBG] read_dir_bonus dir_obj={dir_obj}: bonus.len()={} != DSL_DIR_PHYS_SIZE={}",
-            bonus.len(),
-            DSL_DIR_PHYS_SIZE
-        );
         return Err(Error::Corrupt);
     }
     Ok(DslDirPhys::from_bytes(&bonus))
@@ -2758,16 +3142,10 @@ fn read_ds_bonus(
     let bonus = match mos.bonus(ds_obj, arc, txg, exec) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("[K9DBG] read_ds_bonus ds_obj={ds_obj} FAILED: {e:?}");
             return Err(e);
         }
     };
     if bonus.len() != DSL_DATASET_PHYS_SIZE {
-        eprintln!(
-            "[K9DBG] read_ds_bonus ds_obj={ds_obj}: bonus.len()={} != DSL_DATASET_PHYS_SIZE={}",
-            bonus.len(),
-            DSL_DATASET_PHYS_SIZE
-        );
         return Err(Error::Corrupt);
     }
     Ok(DslDatasetPhys::from_bytes(&bonus))
@@ -2788,6 +3166,7 @@ mod tests {
     use oxidefs_kernel::sync::{Arc, Mutex};
 
     const VDEV: u64 = 8 << 20; // 8 MiB
+    const ASHIFT: u64 = 12; // 4 KiB sectors (the mock device's ashift)
     const TXG: Txg = Txg::from_u64(1);
 
     #[test]
@@ -2797,6 +3176,7 @@ mod tests {
             "tank",
             &[1, 2, 3, 4],
             VDEV,
+            ASHIFT,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -2825,6 +3205,128 @@ mod tests {
 
     fn arc() -> ArcCache {
         ArcCache::new(1 << 20)
+    }
+
+    // -- K9 Work Item E (B→A create seeding): the C space allocator ---------
+
+    #[test]
+    fn create_installs_the_c_space_allocator() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let pool = DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            ASHIFT,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config");
+
+        // A B→A-created pool installs the C-compatible space allocator as the
+        // pool's source of truth for space (K9 Work Item E), replacing the
+        // legacy bump allocator and the superblock blob at `SUPERBLOCK_OFFSET`.
+        let group = pool
+            .sb()
+            .c_space
+            .as_ref()
+            .expect("a B→A-created pool installs a C space allocator");
+
+        // The MOS object graph (the dnode records + C-MOS blocks allocated
+        // during create) consumed space — a created pool is NOT "entirely
+        // free" (the C allocator hands out space from asize 0 up as the graph
+        // is built, unlike the legacy bump allocator's 1 MiB `DATA_START`).
+        assert!(group.num_metaslabs() >= 1, "at least one metaslab");
+        assert!(
+            group.alloc_space() > 0,
+            "the MOS object graph consumed space"
+        );
+
+        // The space accounting is self-consistent: free + alloc == the pool's
+        // total (the geometry's `asize`).
+        assert_eq!(
+            group.free_space() + group.alloc_space(),
+            VDEV,
+            "free + alloc == the pool's total space"
+        );
+    }
+
+    #[test]
+    fn create_allocates_via_the_c_map() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            ASHIFT,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config");
+        let before = pool.free_space();
+
+        // A new allocation routes to the C space map (not the legacy bump
+        // allocator) and is marked allocated there.
+        let off = pool.sb.alloc_block(4096).expect("the allocation");
+        {
+            let group = pool.sb().c_space.as_ref().expect("the C space allocator");
+            assert!(
+                group.is_allocated(off),
+                "the allocated offset is marked in the C space map"
+            );
+        }
+        assert_eq!(
+            pool.free_space(),
+            before - 4096,
+            "the free space decreases by the allocated size"
+        );
+
+        // The metaslab holding the allocation is no longer all-free, so
+        // `encode_maps` emits a space-map object for it (the lazy-open
+        // contract: an all-free metaslab has no object, a dirty one does).
+        {
+            let group = pool.sb().c_space.as_ref().expect("the C space allocator");
+            assert!(
+                group.encode_maps(1 << 14).iter().any(|m| m.is_some()),
+                "a dirty metaslab produces a space-map object"
+            );
+        }
+    }
+
+    #[test]
+    fn create_alloc_free_roundtrip_is_consistent() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            ASHIFT,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config");
+        let before = pool.free_space();
+
+        // Allocate two blocks through the routing entry point; each lowers the
+        // free space by exactly its (unit-rounded) size.
+        let a = pool.sb.alloc_block(4096).expect("alloc a");
+        let b = pool.sb.alloc_block(8192).expect("alloc b");
+        assert_ne!(a, b, "distinct allocations land at distinct offsets");
+        assert_eq!(
+            pool.free_space(),
+            before - 4096 - 8192,
+            "the free space tracks the two allocations"
+        );
+
+        // Free one block: exactly its space returns (no leak, no double count).
+        pool.sb.free_block(a, 4096);
+        assert_eq!(
+            pool.free_space(),
+            before - 8192,
+            "freeing one block restores exactly its space"
+        );
     }
 
     fn make_pool() -> DslPool {
@@ -2941,6 +3443,7 @@ mod tests {
             "tank",
             &[1, 2, 3, 4],
             VDEV,
+            ASHIFT,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem.clone())),
             TXG,
@@ -3016,6 +3519,7 @@ mod tests {
             "tank",
             &[1, 2, 3, 4],
             VDEV,
+            ASHIFT,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -3032,20 +3536,18 @@ mod tests {
         (pool, mos_root)
     }
 
-    /// The durable superblock at `SUPERBLOCK_OFFSET` (what a reopen reads —
-    /// the reopened pool's allocator state).
-    fn durable_sb(mem: &Arc<Mutex<Vec<u8>>>) -> DmuSuperblock {
-        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        read_superblock(&exec, TXG).expect("read the durable superblock")
-    }
-
     /// The K4 invariants after a C-MOS commit (the `Spa::create` commit or a
-    /// [`DslPool::sync`] refresh), read back off the device: (1) the durable
-    /// allocator cursor is past every C-MOS block — a reopen's allocator can
-    /// never hand those offsets out (the B→A clobber); (2) no MOS object's
-    /// dnode record collides with a C-MOS block; (3) the C-MOS dnode array
-    /// packs every checked dataset's record verbatim (the child is
-    /// C-visible to a `zpool import` + `zfs list`).
+    /// [`DslPool::sync`] refresh): (1) every C-MOS block is marked allocated in
+    /// the C space map — a re-allocation can never hand those offsets out again
+    /// (the B→A clobber, now via the space map instead of the bump cursor);
+    /// (2) no MOS object's dnode record collides with a C-MOS block; (3) the
+    /// C-MOS dnode array packs every checked dataset's record verbatim (the
+    /// child is C-visible to a `zpool import` + `zfs list`).
+    ///
+    /// A C-model pool has no durable superblock blob (its space state lives in
+    /// the space maps), so the in-memory [`DslPool::sb`] is the source of truth
+    /// here — the same state a reopen would reconstruct from the space maps
+    /// (K9 Work Item F / A→B import).
     fn assert_cmos_consistent(
         mem: &Arc<Mutex<Vec<u8>>>,
         pool: &DslPool,
@@ -3084,33 +3586,46 @@ mod tests {
             }
         }
 
-        let sb = durable_sb(mem);
-        let recs = sb
+        let recs = pool
+            .sb()
             .objset(MOS_OBJSET_ID)
             .expect("the MOS objset")
             .objects
             .clone();
 
-        // (1) The durable cursor is past every C-MOS block.
+        // (1) Every C-MOS block is allocated in the C space map — a re-allocation
+        //     can never hand those offsets out again (the B→A clobber
+        //     regression, now via the space map instead of the bump cursor).
+        let c_space = pool
+            .sb()
+            .c_space
+            .as_ref()
+            .expect("a C-model pool has a space allocator");
         for off in &cmos {
             assert!(
-                sb.space.cursor > *off,
-                "the durable cursor {:#x} is past the C-MOS block {:#x}",
-                sb.space.cursor,
-                off
+                c_space.is_allocated(*off),
+                "the space map marks the C-MOS block {off:#x} allocated (no clobber)"
             );
         }
 
         // (2) No MOS object's dnode record collides with a C-MOS block.
+        //     The one legitimate exception is the import layout (A→B,
+        //     `c_root_superblock`): the registry is keyed at the packed
+        //     array slot — inside the object's *own* array block — which is
+        //     the record's durable home, not a collision.
+        const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64; // 32
         for (objid, off) in &recs {
+            let within = ((*objid % SLOTS_PER_BLOCK) as usize) * DNODE_MIN_SIZE;
+            let own_slot = arrays
+                .get((*objid / SLOTS_PER_BLOCK) as usize)
+                .map_or(false, |a| *off == a + within as u64);
             assert!(
-                !cmos.contains(off),
+                !cmos.contains(off) || own_slot,
                 "MOS object {objid}'s dnode record at {off:#x} collides with a C-MOS block"
             );
         }
 
         // (3) The dnode array packs every checked dataset's record verbatim.
-        const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64; // 32
         for dsobj in checked_dsobjs {
             let record_off = recs.get(dsobj).expect("the dataset's dnode record");
             let record = read_block(mem, *record_off, DNODE_MIN_SIZE);
@@ -3162,10 +3677,18 @@ mod tests {
     #[test]
     fn reopen_then_create_twice_does_not_clobber_cmos() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
-        let (mut pool, root) = new_layout_pool(mem.clone());
+        let (mut pool, _root) = new_layout_pool(mem.clone());
         pool.create_dataset("data", TXG)
             .expect("create the first child");
         pool.sync(TXG).expect("sync the first child");
+        // The label's `ub_rootbp` is the **last committed** root: the first
+        // sync re-wrote the C-MOS in place, so the pre-sync rootblkptr's
+        // checksum no longer verifies against that offset (a stale label
+        // rootbp is the C `zio_read` checksum-fail, exactly what a real
+        // `zpool import` rejects).
+        let root = pool
+            .last_mos_root()
+            .expect("the MOS root after the first sync");
         let child1_dsobj = pool
             .dataset_by_name("tank/data")
             .expect("the first child")
@@ -3183,12 +3706,19 @@ mod tests {
 
         // Reopen from the same device (the CLI `ofs create pool/data` path),
         // restoring the C-MOS offsets the label records (the `Spa` import
-        // path's `ub_rootbp`).
-        let mut pool = DslPool::open(
+        // path's `ub_rootbp`). A C-model pool is blob-less (`persist` is a
+        // no-op), so the durable state is the C-MOS: open from the label's
+        // root and seed the C space allocator from the space maps (item 3).
+        let ms_array = pool.metaslab_array_obj();
+        let mut pool = DslPool::open_from_c_root(
             "tank",
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem.clone())),
             TXG,
+            root,
+            VDEV,
+            ASHIFT,
+            ms_array,
         )
         .expect("reopen the pool");
         assert_eq!(
@@ -4042,25 +4572,13 @@ mod tests {
 
     // -- K9 Work Item C: the A→B import (C MOS root → superblock) --------
 
-    /// Zero the OxideFS superblock region (a C pool never has one) so the
-    /// open's `read_superblock` fails into the C fallback path.
-    fn kill_superblock(mem: &Arc<Mutex<Vec<u8>>>) {
-        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        write_raw(
-            SUPERBLOCK_OFFSET,
-            &alloc::vec![0u8; SUPERBLOCK_READ_SIZE as usize],
-            TXG,
-            &exec,
-        )
-        .expect("zero the superblock region");
-    }
-
     #[test]
     fn c_root_superblock_reconstructs_the_object_registry() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (pool, root) = new_layout_pool(mem.clone());
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let sb = c_root_superblock(&arc(), &exec, TXG, root, VDEV).expect("c root sb");
+        let (sb, _space_map_objs, _ms_array) =
+            c_root_superblock(&arc(), &exec, TXG, root, VDEV, ASHIFT, None).expect("c root sb");
 
         // The reconstructed object set is exactly the MOS registry the pool
         // wrote (the dnode array packs one slot per allocated object).
@@ -4095,10 +4613,14 @@ mod tests {
     fn open_from_c_root_roundtrips_the_datasets() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (_pool, root) = new_layout_pool(mem.clone());
-        kill_superblock(&mem); // a C pool has no OxideFS superblock
+        // A B→A-created pool has no OxideFS superblock blob (item 2: `persist`
+        // is a no-op for a C-model pool), so the open's `read_superblock` fails
+        // into the C fallback path naturally. (`kill_superblock` zeroing the
+        // blob region is now harmful: the C data is allocated from asize 0 up,
+        // so that region is live C-MOS, not an absent superblock.)
 
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let pool = DslPool::open_from_c_root("tank", arc(), exec, TXG, root, VDEV)
+        let pool = DslPool::open_from_c_root("tank", arc(), exec, TXG, root, VDEV, ASHIFT, None)
             .expect("open_from_c_root");
         let names = pool
             .datasets
@@ -4123,7 +4645,8 @@ mod tests {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (_pool, _root) = new_layout_pool(mem.clone());
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let err = c_root_superblock(&arc(), &exec, TXG, BlkPtr::ZERO, VDEV).unwrap_err();
+        let err =
+            c_root_superblock(&arc(), &exec, TXG, BlkPtr::ZERO, VDEV, ASHIFT, None).unwrap_err();
         assert_eq!(err, Error::PoolNotFound);
     }
 
@@ -4148,7 +4671,7 @@ mod tests {
             )
             .expect("rewrite the root");
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let err = c_root_superblock(&arc(), &exec, TXG, bad_bp, VDEV).unwrap_err();
+        let err = c_root_superblock(&arc(), &exec, TXG, bad_bp, VDEV, ASHIFT, None).unwrap_err();
         assert_eq!(err, Error::Corrupt);
     }
 
@@ -4156,11 +4679,13 @@ mod tests {
     fn open_from_c_root_rejects_a_hole_root() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (_pool, _root) = new_layout_pool(mem.clone());
-        kill_superblock(&mem); // force the C fallback
+        // No `kill_superblock`: a B→A-created pool has no superblock blob
+        // (item 2), so `read_superblock` already fails into the C fallback.
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let err = DslPool::open_from_c_root("tank", arc(), exec, TXG, BlkPtr::ZERO, VDEV)
-            .err()
-            .expect("a hole root must fail");
+        let err =
+            DslPool::open_from_c_root("tank", arc(), exec, TXG, BlkPtr::ZERO, VDEV, ASHIFT, None)
+                .err()
+                .expect("a hole root must fail");
         assert_eq!(err, Error::PoolNotFound);
     }
 }

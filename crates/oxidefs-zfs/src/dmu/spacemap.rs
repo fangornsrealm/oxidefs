@@ -621,6 +621,15 @@ impl SpaceMap {
             .sum()
     }
 
+    /// Whether the unit `offset` is allocated (falls within an ALLOC run).
+    ///
+    /// Introspection helper (the C parity check a re-import must agree with):
+    /// `true` iff the single unit at `offset` is part of an ALLOC run.
+    #[must_use]
+    pub fn is_allocated(&self, offset: u64) -> bool {
+        self.region_is(offset, 1, MapType::Alloc)
+    }
+
     /// The free-region histogram (bucket `i` = number of FREE runs whose run is
     /// in `[2^i, 2^(i+1))`, in units of `2^shift`).
     #[must_use]

@@ -47,7 +47,7 @@ use crate::arc::ArcCache;
 use crate::compress::{lz4_decompress, ZioCompress};
 use crate::dmu::dnode::{ot, zio_err, Dnode, SPA_MAXBLOCKSIZE};
 use crate::dmu::phys::{DnodePhys, DNODES_PER_ARRAY_BLOCK, DNODE_MIN_SIZE};
-use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DNODE_BYTES, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
+use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DNODE_BYTES, MIN_BLKSIZE};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
@@ -153,10 +153,8 @@ impl Objset {
             holds: AtomicUsize::new(0),
         };
         let objects = os.record().objects.clone();
-        eprintln!("[K9DBG] Objset::open id={id} nobjects={}", objects.len());
         for (objid, offset) in objects {
             if let Err(e) = os.load_dnode(objid, offset, arc, txg, executor) {
-                eprintln!("[K9DBG] Objset::open id={id}: load_dnode {objid} FAILED: {e:?}");
                 return Err(e);
             }
         }
@@ -171,6 +169,16 @@ impl Objset {
     /// state (record + dnode records + data) is unchanged.
     pub fn close(self) -> DmuSuperblock {
         self.sb
+    }
+
+    /// Install the C-compatible metaslab group as this pool's space allocator
+    /// (K9 Work Item D, B→A creation seeding): from then on every allocation
+    /// in this objset routes through the group's space maps (C policy and
+    /// `2^ashift` unit rounding) instead of the legacy bump allocator. The
+    /// handle is shared with the pool, so a group installed here is the same
+    /// state the pool syncs / the labels reference.
+    pub fn set_c_space(&mut self, group: Arc<crate::metaslab::MetaslabGroup>) {
+        self.sb.set_c_space(group);
     }
 
     // -- object allocation (C `dmu_object_alloc`) -------------------------
@@ -221,7 +229,7 @@ impl Objset {
         let offset = dn.dnode_offset;
         self.refresh_used();
         write_raw(offset, &dnode_bytes, txg, executor)?;
-        write_raw(SUPERBLOCK_OFFSET, &self.sb.serialize(), txg, executor)?;
+        self.sb.persist(txg, executor)?;
         Ok(())
     }
 
@@ -280,7 +288,7 @@ impl Objset {
 
         // The dnode record, then the superblock (crash-consistent order).
         write_raw(offset, &dnode_bytes, txg, executor)?;
-        write_raw(SUPERBLOCK_OFFSET, &self.sb.serialize(), txg, executor)?;
+        self.sb.persist(txg, executor)?;
         Ok(())
     }
 
@@ -327,17 +335,8 @@ impl Objset {
         if bp.is_hole() {
             return Ok(vec![0u8; dn.dblksz() as usize]);
         }
-        match arc.read(dn.bookmark(0, blkid), &bp, txg, executor) {
-            Ok(b) => Ok(b),
-            Err(e) => {
-                eprintln!(
-                    "[K9DBG] Objset::read os={} obj={objid} blkid={blkid} ARC READ FAILED: {e:?} bp={bp:?} dblksz={}",
-                    self.id,
-                    dn.dblksz()
-                );
-                Err(zio_err(e))
-            }
-        }
+        arc.read(dn.bookmark(0, blkid), &bp, txg, executor)
+            .map_err(zio_err)
     }
 
     /// Decode an embedded block pointer (`SPA_FEATURE_EMBEDDED_DATA`) for a
@@ -436,7 +435,7 @@ impl Objset {
         self.refresh_used();
 
         // Durable: the superblock reflects the freed space.
-        write_raw(SUPERBLOCK_OFFSET, &self.sb.serialize(), txg, executor)?;
+        self.sb.persist(txg, executor)?;
         Ok(freed_bytes)
     }
 
@@ -511,6 +510,48 @@ impl Objset {
         let phys = dn.phys();
         let len = phys.dn_bonuslen as usize;
         Ok(phys.bonus()[..len].to_vec())
+    }
+
+    /// Rewrite object `objid`'s bonus in place and make the dnode record
+    /// durable (C: the `sa` rewrite + the record sync): the space-map
+    /// header update (K9 item 4) — `dn_bonuslen` already covers `data`
+    /// (the header size is fixed at object creation), so this only
+    /// refreshes the bytes and the record.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - [`Error::InvalidArgument`] — `data` exceeds the dnode's bonuslen;
+    /// - the mapped ZIO error on a write failure.
+    pub fn set_bonus(
+        &mut self,
+        objid: u64,
+        data: &[u8],
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self.dnodes.get(&objid).expect("dnode present").clone();
+        if data.len() > dn.phys().dn_bonuslen as usize {
+            return Err(Error::InvalidArgument);
+        }
+        dn.set_bonus(data);
+        // Durable: the dnode record (bonus) is the commit point — the
+        // crash-consistent order (the body blocks, if any, are written
+        // before the caller invokes this).
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        write_raw(offset, &dnode_bytes, txg, executor)?;
+        self.sb.persist(txg, executor)
     }
 
     // -- statistics (C `dmu_objset_stats`) -------------------------------
@@ -679,16 +720,9 @@ impl Objset {
                 ) {
                     Ok(b) => b,
                     Err(e) => {
-                        eprintln!(
-                            "[K9DBG] load_dnode: view obj {objid} slot {slot} ARC READ FAILED: {e:?} bp={bp:?}"
-                        );
                         return Err(zio_err(e));
                     }
                 };
-                eprintln!(
-                    "[K9DBG] load_dnode: view obj {objid} slot {slot} read OK, {} bytes",
-                    block.len()
-                );
                 let off = (*slot as usize) * DNODE_MIN_SIZE;
                 block
                     .get(off..off + DNODE_MIN_SIZE)
@@ -698,22 +732,8 @@ impl Objset {
             None => read_raw(offset, DNODE_MIN_SIZE, txg, executor)?,
         };
         let phys = DnodePhys::from_bytes(&bytes);
-        let blkptrs: Vec<_> = (0..phys.dn_nblkptr as usize)
-            .map(|i| phys.blkptr(i))
-            .collect();
-        eprintln!(
-            "[K9DBG] load_dnode: obj {objid} phys: type={} nlevels={} nblkptr={} bonuslen={} maxblkid={} dblkszsec={} blkptrs={:?}",
-            phys.dn_type,
-            phys.dn_nlevels,
-            phys.dn_nblkptr,
-            phys.dn_bonuslen,
-            phys.dn_maxblkid,
-            phys.dn_datablkszsec,
-            blkptrs
-        );
         let dn = Dnode::from_phys(self.id, objid, offset, phys);
         if let Err(e) = dn.load_blocks(arc, txg, executor) {
-            eprintln!("[K9DBG] load_dnode: obj {objid} load_blocks FAILED: {e:?}");
             return Err(e);
         }
         self.dnodes.insert(objid, Arc::new(dn));

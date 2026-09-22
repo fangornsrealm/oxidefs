@@ -747,7 +747,7 @@ fn is_top(vdevs: &[Vdev], idx: usize) -> bool {
 /// shapes we create excludes the implicit root: the top vdev is `id 0`, its
 /// descendants follow in pre-order (the Rust table carries the root at index
 /// 0, so emitted id = index − 1).
-fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
+fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64, metaslab_array: Option<u64>) -> Nvlist {
     let vd = &vdevs[idx];
     let mut nv = Nvlist::new();
     nv.set_string("type", vd.kind.name());
@@ -781,10 +781,13 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
         // `metaslab_array` is the MOS metaslab-array **object number**
         // (C `vd->vdev_ms_array`, a `dmu_object_alloc` result) — it varies
         // per pool (observed 128/132/256 on oracle pools of the same size),
-        // so it is masked in the label comparison and we write 0 here.
-        // compare. `metaslab_shift` is the Klaras geometry derived from
+        // so it is masked in the label comparison; a C `zpool import` reads
+        // it to open the existing space maps (`0` = none yet — all-free,
+        // the C `vdev_metaslab_create` lazy contract), so after the first
+        // space-map sync it is stamped with the real object id.
+        // `metaslab_shift` is the Klaras geometry derived from
         // `asize` (C `vd->vdev_ms_shift`).
-        nv.set_u64("metaslab_array", 0);
+        nv.set_u64("metaslab_array", metaslab_array.unwrap_or(0));
         nv.set_u64("metaslab_shift", super::metaslab_shift_for(vd.asize()));
         nv.set_u64("ashift", vd.ashift() as u64);
         nv.set_u64("asize", vd.asize());
@@ -801,7 +804,7 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64) -> Nvlist {
         let children: Vec<Nvlist> = vd
             .children
             .iter()
-            .map(|c| node_config(vdevs, c.get() as usize - 1, create_txg))
+            .map(|c| node_config(vdevs, c.get() as usize - 1, create_txg, metaslab_array))
             .collect();
         nv.set_nvlist_array("children", children);
     }
@@ -862,6 +865,10 @@ fn config_head(name: &str, pool_guid: u64, txg: u64, state: u64, vdevs: &[Vdev])
 /// single-disk pool), multiple tops are emitted under a `root` node.
 /// `guid`/`top_guid` are the top vdev's guid (oracle: equal to the leaf
 /// guid and distinct from `pool_guid`).
+///
+/// `metaslab_array` (the top vdev's `metaslab_array` entry) is the
+/// `metaslab_array` object id (C `vd->vdev_ms_array`); `None` stamps `0`
+/// (none yet — the C all-free lazy contract).
 pub fn vdev_config_generate(
     vdevs: &[Vdev],
     name: &str,
@@ -869,14 +876,15 @@ pub fn vdev_config_generate(
     txg: u64,
     state: u64,
     create_txg: u64,
+    metaslab_array: Option<u64>,
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
     let root = &vdevs[0];
     let (top_idx, tree) = if root.children.len() == 1 {
         let top = root.children[0].get() as usize - 1;
-        (top, node_config(vdevs, top, create_txg))
+        (top, node_config(vdevs, top, create_txg, metaslab_array))
     } else {
-        (0, node_config(vdevs, 0, create_txg))
+        (0, node_config(vdevs, 0, create_txg, metaslab_array))
     };
 
     let mut config = config_head(name, pool_guid, txg, state, vdevs);
@@ -911,13 +919,17 @@ pub fn vdev_mos_config_generate(
     txg: u64,
     state: u64,
     create_txg: u64,
+    metaslab_array: Option<u64>,
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
     let root = &vdevs[0];
 
     let mut config = config_head(name, pool_guid, txg, state, vdevs);
     config.set_u64("vdev_children", root.children.len() as u64);
-    config.set_nvlist("vdev_tree", node_config(vdevs, 0, create_txg));
+    config.set_nvlist(
+        "vdev_tree",
+        node_config(vdevs, 0, create_txg, metaslab_array),
+    );
     config.set_nvlist("features_for_read", label_features());
 
     config
@@ -1201,7 +1213,7 @@ mod tests {
         disk1.set_ashift(12);
 
         let vdevs = vec![root, mirror, disk0, disk1];
-        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1);
+        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None);
         assert_eq!(config.get_u64("version"), Some(SPA_VERSION));
         assert_eq!(config.get_string("name"), Some("mp"));
         assert_eq!(config.get_u64("pool_guid"), Some(1000));
@@ -1270,7 +1282,7 @@ mod tests {
         disk1.set_ashift(12);
 
         let vdevs = vec![root, mirror, disk0, disk1];
-        let config = vdev_mos_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1);
+        let config = vdev_mos_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None);
 
         // Shared pool head.
         assert_eq!(config.get_u64("version"), Some(SPA_VERSION));

@@ -181,8 +181,9 @@ impl Tx {
         write_raw(self.dnode.dnode_offset, &dnode_bytes, self.txg, executor)?;
 
         // 4) the pool superblock (C `dmu_sync_pool` → `spa_sync`).
-        let sb_bytes = sb.serialize();
-        write_raw(SUPERBLOCK_OFFSET, &sb_bytes, self.txg, executor)?;
+        //    A C-model pool's `persist` is a no-op (the blob must not exist
+        //    — C allocates from asize 0 up); a legacy pool writes it.
+        sb.persist(self.txg, executor)?;
 
         self.committed = true;
         Ok(())

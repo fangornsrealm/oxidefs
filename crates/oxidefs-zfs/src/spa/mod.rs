@@ -291,16 +291,7 @@ impl Spa {
         let txg = Arc::new(Mutex::new(TxgManager::new(name)));
         let txg_number = txg.lock().open().lock().number;
 
-        // ── Config + uberblock (the first `spa_sync`'s payload) ──────
-        let config = vdev_config_generate(
-            &vdevs,
-            name,
-            pool_guid,
-            txg_number,
-            POOL_STATE_ACTIVE,
-            txg_number,
-        );
-
+        // ── uberblock (the first `spa_sync`'s payload) ──────────────────
         let mut ub = Uberblock::new();
         // C `spa_create` seeds the template with `spa_uberblock.ub_version =
         // version` (SPA_VERSION); `uberblock_update` deliberately leaves
@@ -373,12 +364,14 @@ impl Spa {
             txg_number,
             POOL_STATE_ACTIVE,
             txg_number,
+            None, // the metaslab_array object does not exist until the first sync
         );
         let config_packed = mos_config.pack_xdr();
         let mut dsl = DslPool::create_with_config(
             name,
             &config_packed,
             data_region_size,
+            vdevs[0].ashift() as u64,
             ArcCache::new(arc_target),
             DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
             Txg::from_u64(txg_number),
@@ -402,7 +395,49 @@ impl Spa {
         let dsl_txg = Txg::from_u64(txg_number);
         let data_root_bp = dsl.assemble_data_objset_root(dsl_txg)?;
         dsl.wire_root_dataset_bp(dsl_txg, data_root_bp)?;
-        let mos_root = dsl.assemble_mos_root(dsl_txg)?;
+        dsl.assemble_mos_root(dsl_txg)?;
+        // K9 item 5 (B→A persistence at create): the C-model pool's space
+        // allocator exists only in the space-map objects — the first sync
+        // persists them (and creates the `metaslab_array` object) with the
+        // C-MOS blocks' allocations captured. Before the labels, so a crash
+        // after the labels never references maps that do not exist yet.
+        dsl.sync(dsl_txg)?;
+        // K9 item 5 (config stamp): the `metaslab_array` object created by
+        // the sync above must be named in both configs the C reader sees —
+        // the vdev-label config (written below) and the MOS config object
+        // (the trusted config a C `zpool import` prefers over the labels).
+        // A stale `0` makes C re-seed all-free space maps and
+        // double-allocate the C-MOS blocks.
+        let ms_array = dsl.metaslab_array_obj();
+        if let Some(ms_array) = ms_array {
+            let updated_mos_config = vdev_mos_config_generate(
+                &vdevs,
+                name,
+                pool_guid,
+                txg_number,
+                POOL_STATE_ACTIVE,
+                txg_number,
+                Some(ms_array),
+            );
+            dsl.rewrite_mos_config(&updated_mos_config.pack_xdr(), dsl_txg)?;
+            // The rewrite changed packed bytes (the config record + body
+            // block) after the sync's last pack — re-pack in place to
+            // refresh the array's checksums over the new bytes (a C reader
+            // verifies the record's block checksum when it reads the
+            // config object; the stale one would fail verify).
+            dsl.assemble_mos_root(dsl_txg)?;
+        }
+        // The sync above (and the config stamp, when it ran) repacked the
+        // C-MOS in place — the last pack is now the pool's final durable
+        // root. The label's `ub_rootbp` must be *that* root: the
+        // pre-sync root carried here before would hold stale block
+        // checksums (the sync's pack re-wrote the array with the
+        // space-map objects' records), and the import's root read would
+        // fail verify (`BadChecksum`). The offset is stable (in-place);
+        // only the checksums refresh.
+        let mos_root = dsl
+            .last_mos_root()
+            .expect("a C-model pool has a packed root after the create sync");
         // The durable allocator state must account for the C-MOS blocks
         // just allocated: without this commit, a reopen resumes the bump
         // cursor at the C-MOS zone's start and hands those blocks to new
@@ -413,6 +448,15 @@ impl Spa {
         dsl.persist_superblock(dsl_txg)?;
         ub.ub_rootbp
             .copy_from_slice(&blkptr_raw_to_bytes(&mos_root.to_raw()));
+        let config = vdev_config_generate(
+            &vdevs,
+            name,
+            pool_guid,
+            txg_number,
+            POOL_STATE_ACTIVE,
+            txg_number,
+            ms_array,
+        );
 
         // ── Per leaf: label init, then the config sync protocol ────────
         // `vdev_label_init` writes the spa uberblock template with its
@@ -537,7 +581,6 @@ impl Spa {
         rename: Option<&str>,
         force: bool,
     ) -> OxideResult<Spa> {
-        eprintln!("[K9DBG] import_opts entered, {} leaves", leaves.len());
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -621,12 +664,10 @@ impl Spa {
             match vdev_open(&vdevs[i], psizes[i]) {
                 Ok(()) => {}
                 Err(e) => {
-                    eprintln!("[K9DBG] import: vdev_open[{}] failed: {e:?}", i);
                     return Err(e);
                 }
             }
         }
-        eprintln!("[K9DBG] import: vdevs opened, {} vdevs", vdevs.len());
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
 
@@ -638,7 +679,6 @@ impl Spa {
                     match vdev_uberblock_load(dev.as_ref(), psizes[i], vdevs[i].ashift()) {
                         Ok(c) => c,
                         Err(e) => {
-                            eprintln!("[K9DBG] import: uberblock_load[{}] failed: {e:?}", i);
                             return Err(zio_err(e));
                         }
                     };
@@ -652,10 +692,6 @@ impl Spa {
             }
         }
         let ub = ub.ok_or(Error::PoolNotFound)?;
-        eprintln!(
-            "[K9DBG] import: ub loaded, txg={:?} rootbp={:?}",
-            ub.ub_txg, ub.ub_rootbp
-        );
 
         // C `BAD_GUID_SUM`: the on-disk guid sum must match the rebuilt tree.
         if ub.ub_guid_sum != vdevs[0].guid_sum {
@@ -681,6 +717,21 @@ impl Spa {
         // The C MOS root (the label's `ub_rootbp`): both the A→B import
         // fallback (K9 Work Item C) and K4's `restore_mos_offsets` key off it.
         let c_root = crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp));
+        // The top vdev's space-map geometry (the label config's `vdev_ashift`
+        // / `vdev_ms_array`, K9 item 3 A→B import): seed the C space allocator
+        // on import so a re-import never re-hands-out already-allocated bytes
+        // (the B→A clobber regression). `metaslab_array = 0` (a fresh pool) means
+        // the group is all-free and lazy (C `vdev_metaslab_create`).
+        let top_node = if tree.get_string("type") == Some("root") {
+            tree.get_nvlist_array("children")
+                .ok_or(Error::Corrupt)?
+                .first()
+                .ok_or(Error::Corrupt)?
+        } else {
+            &tree
+        };
+        let c_ashift = top_node.get_u64("ashift").unwrap_or(12);
+        let c_ms_array = top_node.get_u64("metaslab_array").filter(|&a| a != 0);
         let mut dsl = match DslPool::open(
             &label_name,
             ArcCache::new(arc_target),
@@ -688,8 +739,7 @@ impl Spa {
             Txg::from_u64(txg_number),
         ) {
             Ok(dsl) => dsl,
-            Err(e) => {
-                eprintln!("[K9DBG] import: DslPool::open failed: {e:?}");
+            Err(_) => {
                 // A→B import (K9 Work Item C): there is no OxideFS superblock
                 // at `SUPERBLOCK_OFFSET`, so the durable state is the C MOS —
                 // rebuild the pool from the label's `ub_rootbp`. A hole rootbp
@@ -704,10 +754,11 @@ impl Spa {
                     Txg::from_u64(txg_number),
                     c_root,
                     data_region_size,
+                    c_ashift,
+                    c_ms_array,
                 ) {
                     Ok(dsl) => dsl,
                     Err(e) => {
-                        eprintln!("[K9DBG] import: open_from_c_root failed: {e:?}");
                         return Err(e);
                     }
                 }
@@ -785,6 +836,7 @@ impl Spa {
             txg_number,
             POOL_STATE_ACTIVE,
             self.create_txg,
+            self.dsl.metaslab_array_obj(),
         );
 
         let labels_result = (|| -> OxideResult<()> {
@@ -858,6 +910,7 @@ impl Spa {
             txg_number,
             POOL_STATE_EXPORTED,
             self.create_txg,
+            self.dsl.metaslab_array_obj(),
         );
         let labels_result = (|| -> OxideResult<()> {
             for i in 0..self.vdevs.len() {
@@ -997,6 +1050,7 @@ impl Spa {
             self.txg.lock().current_txg(),
             POOL_STATE_ACTIVE,
             self.create_txg,
+            self.dsl.metaslab_array_obj(),
         );
         nv.set_u64("size", self.data_region_size);
         nv.set_u64("allocated", self.dsl.used_space());
@@ -1991,12 +2045,14 @@ mod tests {
 
         // size — the pool's address space (the data region).
         assert_eq!(size, PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE);
-        // allocated — the pool's metadata (layout-dependent: the OLD layout's
-        // name ZAP + root dataset vs the NEW layout's full C-importable object
-        // graph — assert only that some space is allocated, not the exact sum).
+        // allocated — the pool's metadata (the MOS object graph; a C-model
+        // pool's space map allocates from asize 0 up, so some is always used).
         assert!(allocated > 0, "the pool's metadata must allocate space");
-        // allocated + free covers the allocatable region (past DATA_START).
-        assert_eq!(allocated + free, size - DATA_START);
+        // allocated + free covers the whole address space: a C-model pool's
+        // space map uses the full `asize` (from 0 up), so there is no
+        // `DATA_START` headroom to exclude (unlike the legacy bump allocator's
+        // 1 MiB superblock-blob head).
+        assert_eq!(allocated + free, size);
     }
 
     // ── K3: import / export / tryimport ──────────────────────────────────────

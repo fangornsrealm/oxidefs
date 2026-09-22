@@ -212,22 +212,6 @@ impl Fat {
             return Err(Error::Corrupt);
         }
         let pt = Self::read_pt(os, io, &header, obj, blocksize)?;
-        let nz: Vec<u64> = pt.iter().copied().filter(|b| *b != 0).collect();
-        eprintln!(
-            "[K9DBG] Fat::load obj={obj}: salt={:#x} normflags={:#x} flags={:#x} zt_blk={} zt_numblks={} zt_shift={} zt_nextblk={} zt_blks_copied={} freeblk={} num_leafs={} num_entries={} nonzero_pt={:?}",
-            header.zap_salt,
-            header.zap_normflags,
-            header.zap_flags,
-            header.zap_ptrtbl.zt_blk,
-            header.zap_ptrtbl.zt_numblks,
-            header.zap_ptrtbl.zt_shift,
-            header.zap_ptrtbl.zt_nextblk,
-            header.zap_ptrtbl.zt_blks_copied,
-            header.zap_freeblk,
-            header.zap_num_leafs,
-            header.zap_num_entries,
-            nz
-        );
         Ok(Self { header, pt })
     }
 
@@ -630,15 +614,9 @@ impl Zap {
         let block0 = match io.read(&mut os, zap_obj, 0) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("[K9DBG] Zap::open zap_obj={zap_obj}: io.read block0 FAILED: {e:?}");
                 return Err(e);
             }
         };
-        eprintln!(
-            "[K9DBG] Zap::open zap_obj={zap_obj}: block0 OK, {} bytes, head={:?}",
-            block0.len(),
-            block0.get(..16)
-        );
         let bt = u64::from_le_bytes(
             block0
                 .get(..8)
@@ -659,11 +637,9 @@ impl Zap {
                 (h.zap_salt, h.zap_normflags, h.zap_flags)
             }
             _ => {
-                eprintln!("[K9DBG] Zap::open zap_obj={zap_obj}: bad bt {bt:#x}");
                 return Err(Error::Corrupt);
             }
         };
-        eprintln!("[K9DBG] Zap::open zap_obj={zap_obj}: header OK salt={salt:#x}");
         if salt == 0 {
             return Err(Error::Corrupt);
         }
@@ -1387,13 +1363,6 @@ impl Zap {
         let fat = Fat::load(&mut self.os, io, self.obj, self.blocksize)?;
         let leaf_blk = fat.leaf_block(hash);
         let data = io.read(&mut self.os, self.obj, leaf_blk)?;
-        eprintln!(
-            "[K9DBG] fat_load_leaf hash={hash:#x} idx={} leaf_blk={} data.len={} head48={:02x?}",
-            fat.idx(hash),
-            leaf_blk,
-            data.len(),
-            &data[..48.min(data.len())]
-        );
         let leaf = Leaf::from_block(&data, self.blocksize.trailing_zeros() as u32);
         Ok((fat, leaf_blk, leaf))
     }

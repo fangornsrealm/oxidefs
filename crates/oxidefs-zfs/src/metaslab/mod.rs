@@ -55,6 +55,7 @@ pub type Txg = TxgNumber;
 
 /// Per-metaslab mutable state, guarded by a [`Mutex`] so [`Metaslab`] is a
 /// shared, `Send + Sync` handle (the C `metaslab_t`).
+#[derive(Debug)]
 struct MsInner {
     /// The per-metaslab space map: the coalesced ALLOC/FREE entry list over
     /// `[start, start + 2^shift · size)`. This is both the working set for
@@ -90,6 +91,7 @@ struct MsInner {
 /// methods. `start`/`size`/`shift` describe the region in **bytes** and the
 /// allocation granularity (`2^shift` = `2^ashift`); the underlying
 /// [`SpaceMap`] tracks the same region in `2^shift`-byte units.
+#[derive(Debug)]
 pub struct Metaslab {
     /// vdev id this metaslab belongs to (`None` when unattached / standalone).
     ///
@@ -117,6 +119,7 @@ pub struct Metaslab {
 
 /// Per-group mutable state, guarded by a [`Mutex`] so [`MetaslabGroup`] is
 /// a shared, `Send + Sync` handle (the C `metaslab_group_t`).
+#[derive(Debug)]
 struct MgInner {
     /// Metaslabs in this group
     metaslabs: Vec<Metaslab>,
@@ -130,6 +133,7 @@ struct MgInner {
 }
 
 /// A metaslab group manages all metaslabs for a vdev.
+#[derive(Debug)]
 pub struct MetaslabGroup {
     /// vdev id this group belongs to (`None` when unattached / standalone).
     pub vd: Option<u64>,
@@ -329,6 +333,19 @@ impl Metaslab {
         self.inner.lock().map.alloc_space() == 0
     }
 
+    /// Whether the vdev byte `offset` is allocated in this metaslab (C: the
+    /// space map marks it ALLOC). `false` for an offset outside the region
+    /// `[start, start + size)`. Introspection helper — the durable allocation
+    /// set a re-import must agree with (never re-hand-out the same bytes).
+    #[must_use]
+    pub fn is_allocated(&self, offset: u64) -> bool {
+        if !((self.start..self.start + self.size).contains(&offset)) {
+            return false;
+        }
+        let st = self.inner.lock();
+        st.map.is_allocated(self.local_units_from_offset(offset))
+    }
+
     /// Encode this metaslab's space map for the on-disk space-map object: the
     /// `space_map_phys_t` header (the dnode bonus) plus the packed entry bytes
     /// (the object body). Round-trips through `SpaceMap::decode_phys`; see
@@ -507,6 +524,7 @@ impl MetaslabGroup {
     ///
     /// [`Error::InvalidArgument`] if the geometry is invalid;
     /// [`Error::Corrupt`] if `array.len()` does not match the geometry's
+    /// `array.len()` does not match the geometry's
     /// metaslab count; any error from [`SpaceMap::decode_phys`] or
     /// `fetch_map`.
     pub fn decode_from_array(
@@ -516,7 +534,7 @@ impl MetaslabGroup {
         data_start: u64,
         asize: u64,
         array: &[u64],
-        fetch_map: impl Fn(u64) -> OxideResult<(SpaceMapPhys, Vec<u8>)>,
+        mut fetch_map: impl FnMut(u64) -> OxideResult<(SpaceMapPhys, Vec<u8>)>,
     ) -> OxideResult<Self> {
         if asize == 0 || ms_shift < ashift {
             return Err(Error::InvalidArgument);
@@ -589,6 +607,26 @@ impl MetaslabGroup {
         self.inner.lock().alloc_space
     }
 
+    /// Whether the vdev byte `offset` is allocated in this group: `true` iff
+    /// the containing metaslab's space map marks it ALLOC (an offset no
+    /// metaslab covers is `false`). Introspection helper for the no-double-
+    /// allocation parity check (a re-import must never re-hand-out these bytes).
+    #[must_use]
+    pub fn is_allocated(&self, offset: u64) -> bool {
+        let g = self.inner.lock();
+        g.metaslabs
+            .iter()
+            .any(|ms| ms.start <= offset && offset < ms.start + ms.size && ms.is_allocated(offset))
+    }
+
+    /// The group's metaslab count (the `metaslab_array` entry count — the
+    /// `space_map_objs` / `metaslab_array` array length the DMU layer sizes
+    /// its bookkeeping to).
+    #[must_use]
+    pub fn metaslab_count(&self) -> u64 {
+        self.inner.lock().metaslabs.len() as u64
+    }
+
     /// Open all metaslabs for a new txg.
     pub fn open(&self, txg: Txg) {
         let g = self.inner.lock();
@@ -643,11 +681,20 @@ impl Geometry {
         1u64 << self.ms_shift
     }
 
-    /// `ms_count = asize >> ms_shift` (C `vdev.c`); rounded up so a span that
-    /// is not a whole number of metaslabs still covers every byte.
+    /// `ms_count = asize >> ms_shift` — C `vdev_metaslab_init` computes
+    /// `newc = vdev_asize >> vdev_ms_shift` (a floor) and each metaslab is
+    /// exactly `1 << ms_shift` bytes (`metaslab_init`), so a span that is not
+    /// a whole number of metaslabs leaves the tail bytes unallocated on the C
+    /// side too. Round-up would produce an extra metaslab whose
+    /// `metaslab_array` entry C never has (import length-check failure) and
+    /// whose entry C would read as the space map of a non-existent last
+    /// metaslab (B→A corruption).
+    ///
+    /// C also guards `if (newc == 0) newc = 1;`: a pool smaller than one
+    /// metaslab still gets exactly one (spanning the whole `asize`), so the
+    /// metaslab count is floored at 1.
     fn ms_count(&self) -> u64 {
-        let ms_size = self.ms_size();
-        (self.asize + ms_size - 1) / ms_size
+        (self.asize >> self.ms_shift).max(1)
     }
 
     /// `(start, size)` in bytes for metaslab `m` (C: `ms_start = id << ms_shift`,
@@ -997,5 +1044,42 @@ mod tests {
         // Freeing allocated space works.
         ms.free(off, 4096);
         assert_eq!(ms.alloc_space(), 4096);
+    }
+
+    #[test]
+    fn cpool_geometry_floors_to_three_metaslabs() {
+        // The cpool oracle (`/tmp/cpool/p.img`, C-created): `asize=62390272`
+        // (0x3C80000), `ashift=9`, `metaslab_shift=24`. C computes
+        // `ms_count = asize >> ms_shift` = 0x3C80000 >> 24 = **3** metaslabs of
+        // 16 MiB, leaving the 512 KiB tail (0x3C80000 - 3·0x1000000) outside
+        // every metaslab — C never allocates it. A round-up count (4) would
+        // break import (array length mismatch) and B→A (a 4th entry C never
+        // reads) — cpool proves floor is the C contract.
+        const ASIZE: u64 = 62_390_272;
+        let mg = MetaslabGroup::from_geometry(None, 9, 24, 0, ASIZE).unwrap();
+        assert_eq!(mg.num_metaslabs(), 3);
+        // Free space is what C would report: 3 · 16 MiB, not `asize`.
+        assert_eq!(mg.free_space(), 3 * (1 << 24));
+        assert_eq!(mg.alloc_space(), 0);
+        // `encode_maps` must emit exactly three entries — the same width as
+        // C's `metaslab_array` object (3 × u64).
+        let maps = mg.encode_maps(1 << 14);
+        assert_eq!(maps.len(), 3);
+        // And a decoded array of C's width accepts it (C's cpool array is
+        // `[132, 0, 0]` after its first write).
+        let mg2 = MetaslabGroup::decode_from_array(None, 9, 24, 0, ASIZE, &[0, 0, 0], |_| {
+            panic!("all-zero array must not fetch")
+        })
+        .unwrap();
+        assert_eq!(mg2.free_space(), 3 * (1 << 24));
+        // A 4-entry array (what the old round-up geometry wrote) is corrupt
+        // for this geometry.
+        assert!(matches!(
+            MetaslabGroup::decode_from_array(None, 9, 24, 0, ASIZE, &[0, 0, 0, 0], |_| Ok((
+                SpaceMapPhys::zeroed(),
+                Vec::new()
+            ))),
+            Err(Error::Corrupt)
+        ));
     }
 }

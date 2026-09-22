@@ -32,10 +32,13 @@ use core::mem;
 
 use alloc::collections::BTreeMap;
 
-use oxidefs_core::{Error, OxideResult};
+use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_kernel::sync::Arc;
 
+use crate::dmu::objset::write_raw;
 use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw};
+use crate::io::zio::ZioExecutor;
 
 // ─────────────────────────────────────────────────────────────────────
 // Constants
@@ -254,7 +257,10 @@ impl ObjsetRecord {
 /// structure serialized to / deserialized from the vdev at
 /// [`SUPERBLOCK_OFFSET`] — the crash-consistency commit point the DMU
 /// commits through (PLAN §4.4: data → interior → dnode → **superblock**).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` / `Eq` are not derived: a C-model pool carries a
+/// `c_space` group handle, which is not comparable by value.
+#[derive(Debug, Clone)]
 pub struct DmuSuperblock {
     /// [`DMU_SUPERBLOCK_MAGIC`].
     pub magic: u64,
@@ -277,6 +283,17 @@ pub struct DmuSuperblock {
     /// records are raw 512-byte regions addressed by
     /// [`ObjsetRecord::objects`]).
     pub c_views: BTreeMap<u64, (BlkPtr, u64)>,
+    /// The C-compatible space allocator (K9 Work Items D/E/F): the
+    /// per-metaslab space-map group whose `alloc` / `free` are routed through
+    /// [`Self::alloc_block`] / [`Self::free_block`] / [`Self::free_space`].
+    ///
+    /// `None` = a legacy (Old-layout) pool, where the [`DmuSpace`] bump
+    /// allocator above is the source of truth and the superblock blob at
+    /// [`SUPERBLOCK_OFFSET`] is persisted on sync. `Some` = a C-model pool:
+    /// space state lives in the per-metaslab space-map objects (not in this
+    /// blob, which is *not* persisted — C allocates from offset 0 up), so
+    /// every allocator entry point routes to the group instead of `space`.
+    pub c_space: Option<Arc<crate::metaslab::MetaslabGroup>>,
 }
 
 impl DmuSuperblock {
@@ -291,6 +308,7 @@ impl DmuSuperblock {
             next_objset_id: 1,
             objsets: BTreeMap::new(),
             c_views: BTreeMap::new(),
+            c_space: None,
         }
     }
 
@@ -319,17 +337,66 @@ impl DmuSuperblock {
     /// The free space in the pool (bytes).
     #[must_use]
     pub fn free_space(&self) -> u64 {
+        if let Some(group) = &self.c_space {
+            return group.free_space();
+        }
         self.space.free_space()
     }
 
     /// Allocate `size` bytes from the pool (see [`DmuSpace::alloc`]).
+    ///
+    /// A C-model pool routes to its metaslab group (allocation policy and
+    /// unit rounding are the C ones: the lowest contiguous free region of at
+    /// least `size` bytes, rounded up to the vdev's `2^ashift` unit); a
+    /// legacy pool uses the [`DmuSpace`] bump + first-fit allocator.
     pub fn alloc_block(&mut self, size: u64) -> OxideResult<u64> {
+        if let Some(group) = &self.c_space {
+            return group.alloc(size).ok_or(Error::NoSpaceLeft);
+        }
         self.space.alloc(size)
     }
 
     /// Free a block (see [`DmuSpace::free`]).
+    ///
+    /// A C-model pool routes to its metaslab group (the owning metaslab's
+    /// space map marks the region free, unit-rounded); a legacy pool uses the
+    /// [`DmuSpace`] free list.
     pub fn free_block(&mut self, offset: u64, size: u64) {
+        if let Some(group) = &self.c_space {
+            group.free(offset, size);
+            return;
+        }
         self.space.free(offset, size);
+    }
+
+    /// Install the C-compatible metaslab group as this pool's space allocator
+    /// (K9 Work Item D: B→A creation seeds a fresh all-free group from the
+    /// pool geometry; A→B import decodes one from the `metaslab_array`).
+    /// From then on, [`Self::alloc_block`] / [`Self::free_block`] /
+    /// [`Self::free_space`] route to the group, and the legacy [`DmuSpace`]
+    /// (and the superblock blob at [`SUPERBLOCK_OFFSET`]) are inert.
+    pub fn set_c_space(&mut self, group: Arc<crate::metaslab::MetaslabGroup>) {
+        self.c_space = Some(group);
+    }
+
+    /// Persist this superblock durably (the crash-consistent commit point the
+    /// DMU drives every mutation through).
+    ///
+    /// A **C-model pool** (`c_space` set) does **not** write the legacy
+    /// superblock blob: its space state lives in the per-metaslab space-map
+    /// objects, and C allocates from asize 0 up — a blob at
+    /// [`SUPERBLOCK_OFFSET`] would clobber C-managed space (every DMU mutation
+    /// writes it). So this is a no-op for such a pool. A legacy (Old-layout)
+    /// pool writes the serialized blob to [`SUPERBLOCK_OFFSET`], as before.
+    ///
+    /// # Errors
+    ///
+    /// The mapped ZIO error on a write failure (legacy pools only).
+    pub fn persist(&self, txg: Txg, executor: &impl ZioExecutor) -> OxideResult<()> {
+        if self.c_space.is_some() {
+            return Ok(()); // C-model: the blob must not exist (see above)
+        }
+        write_raw(SUPERBLOCK_OFFSET, &self.serialize(), txg, executor)
     }
 
     // -- serialization ----------------------------------------------------
@@ -455,6 +522,9 @@ impl DmuSuperblock {
             next_objset_id,
             objsets,
             c_views,
+            // In-memory only: never serialized (a C-model pool's space state
+            // lives in its space-map objects, rebuilt at open — K9 Work Item C).
+            c_space: None,
         })
     }
 }
@@ -650,7 +720,7 @@ mod tests {
 
         let bytes = sb.serialize();
         let back = DmuSuperblock::deserialize(&bytes).unwrap();
-        assert_eq!(back, sb);
+        assert_eq!(back.serialize(), bytes);
 
         // A v1 blob without the trailing section (the old format — truncated
         // at the `objsets` section) still deserializes: empty view.
@@ -664,7 +734,10 @@ mod tests {
         let sb = DmuSuperblock::new(VDEV);
         let mut bytes = sb.serialize();
         bytes[0] ^= 0xFF; // corrupt the magic
-        assert_eq!(DmuSuperblock::deserialize(&bytes), Err(Error::Corrupt));
+        assert_eq!(
+            DmuSuperblock::deserialize(&bytes).unwrap_err(),
+            Error::Corrupt
+        );
 
         let good = DmuSuperblock::new(VDEV);
         let bytes = good.serialize();
@@ -672,8 +745,8 @@ mod tests {
         // trailing zero-count `c_views` section is optional, but a cut that
         // leaves a partial mandatory field is still corrupt.
         assert_eq!(
-            DmuSuperblock::deserialize(&bytes[..bytes.len() - 20]),
-            Err(Error::Corrupt)
+            DmuSuperblock::deserialize(&bytes[..bytes.len() - 20]).unwrap_err(),
+            Error::Corrupt
         );
     }
 
