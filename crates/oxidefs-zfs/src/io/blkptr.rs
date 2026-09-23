@@ -270,6 +270,73 @@ impl BlkPtrRaw {
         out[80..112].copy_from_slice(&self.blk_cksum);
         out
     }
+
+    /// `BPE_SET_LSIZE` / `BPE_SET_PSIZE` (C `include/sys/spa.h`): set the
+    /// embedded logical / physical size in **bytes** — lsize in bits 0–24,
+    /// psize in bits 25–31, each with the `−1` bias (a 0 size stays field 0);
+    /// every other `blk_prop` bit is preserved.
+    pub fn bpe_set_sizes(&mut self, lsize: u64, psize: u64) {
+        let l = if lsize == 0 { 0 } else { lsize - 1 };
+        let p = if psize == 0 { 0 } else { psize - 1 };
+        self.blk_prop =
+            (self.blk_prop & 0xFFFF_FFFF_0000_0000) | (l & 0x01FF_FFFF) | ((p & 0x7F) << 25);
+    }
+
+    /// The inverse of [`Self::bpe_payload`] (C `encode_embedded_bp
+    /// _compressed`, `module/zfs/blkptr.c`): pack a byte array (up to
+    /// [`BPE_PAYLOAD_SIZE`]) into the 14 payload words — little-endian, in
+    /// order, skipping word 6 (`blk_prop`) and word 10 (`blk_birth_word[1]`).
+    ///
+    /// Words past the payload are left untouched: the caller starts from a
+    /// zeroed [`BlkPtrRaw`], as C starts from `memset(bp, 0, sizeof (*bp))`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `payload.len() > BPE_PAYLOAD_SIZE` (the C `ASSERT3U`).
+    pub fn bpe_set_payload(&mut self, payload: &[u8]) {
+        assert!(
+            payload.len() <= BPE_PAYLOAD_SIZE,
+            "embedded payload of {} bytes exceeds {}",
+            payload.len(),
+            BPE_PAYLOAD_SIZE
+        );
+        let mut word = 0u64;
+        let mut word_idx = 0usize;
+        for (i, &b) in payload.iter().enumerate() {
+            word |= (b as u64) << ((i % 8) * 8);
+            if i % 8 == 7 {
+                self.store_payload_word(word_idx, word);
+                word_idx += 1;
+                word = 0;
+            }
+        }
+        // Write the last partial word (C: `if (bp64 < bp + 1) *bp64 = w`).
+        if payload.len() % 8 != 0 {
+            self.store_payload_word(word_idx, word);
+        }
+    }
+
+    /// Store payload word `i` (0..14) into the backing field — the inverse
+    /// of the word order in [`Self::bpe_payload`].
+    fn store_payload_word(&mut self, i: usize, word: u64) {
+        match i {
+            0..=5 => {
+                if i % 2 == 0 {
+                    self.blk_dva[i / 2].word0 = word;
+                } else {
+                    self.blk_dva[i / 2].word1 = word;
+                }
+            }
+            6 => self.blk_prop2 = word,
+            7 => self.blk_pad = word,
+            8 => self.blk_birth_word[0] = word,
+            9 => self.blk_fill = word,
+            _ => {
+                let off = (i - 10) * 8;
+                self.blk_cksum[off..off + 8].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -326,6 +393,17 @@ pub struct BlkPtr {
     pub fill: u64,
     /// `blk_cksum` — the 256-bit digest.
     pub cksum: ZioCksum,
+    /// The `dva_t` bits the safe view does **not** reconstruct — per DVA:
+    /// byte 0 = word0 bits 24–31, byte 1 = word0 bits 56–63 (undefined in the
+    /// DVA format), byte 2 = word1 bits 55–62 (discarded by the `offset << 9`
+    /// shift when the word carries payload, not a real offset).
+    ///
+    /// Zero for every regular block (the C `dva_t` never sets them), but
+    /// **payload** for an embedded block pointer, whose DVA words carry the
+    /// inline data: carried so that `from_raw` / `to_raw` round-trips an
+    /// embedded blkptr byte-exactly (`decode_embedded_bp_compressed` sees
+    /// the exact compressed bytes).
+    pub dva_reserved: [u64; 3],
 }
 
 impl BlkPtr {
@@ -347,12 +425,33 @@ impl BlkPtr {
         birth_word: [0; 2],
         fill: 0,
         cksum: ZioCksum::ZERO,
+        dva_reserved: [0; 3],
     };
 
     // -- bit-field helpers (BF64_GET / BF64_GET_SB) --------------------
 
     const fn bf64_get(x: u64, low: u32, len: u32) -> u64 {
         (x >> low) & ((1u64 << len) - 1)
+    }
+
+    /// The `dva_t` bits the safe view does not reconstruct — word0 bits 24–31
+    /// and 56–63 (undefined in the DVA format), plus word1 bits 55–62 (lost by
+    /// the `offset << 9` shift when the word carries payload, not a real
+    /// offset). Packed as byte 0 = word0 bits 24–31, byte 1 = word0 bits
+    /// 56–63, byte 2 = word1 bits 55–62.
+    const fn dva_reserved_bits(dva: DvaRaw) -> u64 {
+        ((dva.word0 >> 24) & 0xFF)
+            | (((dva.word0 >> 56) & 0xFF) << 8)
+            | (((dva.word1 >> 55) & 0xFF) << 16)
+    }
+
+    /// Restore the DVA bits the safe view does not reconstruct (an embedded
+    /// bp's payload).
+    const fn apply_reserved(dva: DvaRaw, res: u64) -> DvaRaw {
+        DvaRaw {
+            word0: dva.word0 | ((res & 0xFF) << 24) | (((res >> 8) & 0xFF) << 56),
+            word1: dva.word1 | (((res >> 16) & 0xFF) << 55),
+        }
     }
 
     /// `BP_IS_EMBEDDED`.
@@ -443,6 +542,11 @@ impl BlkPtr {
             birth_word: raw.blk_birth_word,
             fill: raw.blk_fill,
             cksum: ZioCksum::from_bytes(raw.blk_cksum),
+            dva_reserved: [
+                Self::dva_reserved_bits(raw.blk_dva[0]),
+                Self::dva_reserved_bits(raw.blk_dva[1]),
+                Self::dva_reserved_bits(raw.blk_dva[2]),
+            ],
         }
     }
 
@@ -481,9 +585,11 @@ impl BlkPtr {
 
         BlkPtrRaw {
             blk_dva: [
-                self.blk_dva[0].to_raw(),
-                self.blk_dva[1].to_raw(),
-                self.blk_dva[2].to_raw(),
+                // An embedded bp's DVA words carry payload: restore the word0
+                // bits the DVA format does not define (zero for regular bps).
+                Self::apply_reserved(self.blk_dva[0].to_raw(), self.dva_reserved[0]),
+                Self::apply_reserved(self.blk_dva[1].to_raw(), self.dva_reserved[1]),
+                Self::apply_reserved(self.blk_dva[2].to_raw(), self.dva_reserved[2]),
             ],
             blk_prop: p,
             blk_prop2: self.prop2,
@@ -652,6 +758,7 @@ mod tests {
             birth_word: [100, 0],
             fill: 7,
             cksum: ZioCksum::ZERO,
+            dva_reserved: [0; 3], // a regular bp's DVA word0 undefined bits are 0
         };
 
         let raw = bp.to_raw();
@@ -971,15 +1078,109 @@ mod tests {
 
     #[test]
     fn embedded_decode_matches_the_klaras_obj34_blkptr() {
-        // The actual Klaras obj-34 (MOS root child map) embedded blkptr:
-        // LSIZE 512 (the microzap block), PSIZE 92 (LZ4: BE 0x58 = 88 payload
-        // + 4 prefix), compress LZ4 (15).
+        // The actual Klaras obj-34 (MOS root child map) embedded blkptr, read
+        // off the live vdev (zdb -dddd reports `EMBEDDED et=0 200L/5eP`):
+        // LSIZE 512 (the microzap block), PSIZE 94 (LZ4: BE 0x5A = 90 payload
+        // + 4 prefix), compress LZ4 (15). `BF64_GET_SB` carries a `+1` bias,
+        // so the stored low word is 0xBA0001FF (LSIZE bits 0x1FF, PSIZE 0x5D).
         let klaras = BlkPtrRaw {
-            blk_prop: 0x800d008fb60001ff,
+            blk_prop: 0x800d008fba0001ff,
             ..BlkPtrRaw::ZERO
         };
         assert_eq!(klaras.bpe_lsize(), 512);
-        assert_eq!(klaras.bpe_psize(), 92);
+        assert_eq!(klaras.bpe_psize(), 94);
         assert_eq!(klaras.bpe_compress(), 15);
+    }
+
+    #[test]
+    fn embedded_setters_roundtrip_through_the_getters() {
+        // The encode half of C `encode_embedded_bp_compressed`: zero the
+        // blkptr, set the raw-byte sizes, pack the compressed bytes into the
+        // payload words. The getters must read them back exactly.
+        let mut raw = BlkPtrRaw::ZERO;
+        let compressed = vec![0xA5u8; 94]; // 4B BE length + 90B lz4 (live obj-34 shape)
+        raw.bpe_set_sizes(512, 94);
+        raw.bpe_set_payload(&compressed);
+        assert_eq!(raw.bpe_lsize(), 512, "BPE_GET_LSIZE (bits 0–24, +1 bias)");
+        assert_eq!(raw.bpe_psize(), 94, "BPE_GET_PSIZE (bits 25–31, +1 bias)");
+
+        // The payload unpacks back to the original bytes, in order.
+        let payload = raw.bpe_payload();
+        assert_eq!(&payload[..94], compressed.as_slice());
+        assert!(
+            payload[94..].iter().all(|&b| b == 0),
+            "words past the payload stay zeroed"
+        );
+
+        // The non-payload words are untouched by the pack: `blk_prop` (the
+        // sizes themselves) and `blk_birth_word[1]` (the logical birth) must
+        // not appear in the payload stream.
+        raw.blk_birth_word[1] = 42;
+        let payload = raw.bpe_payload();
+        assert!(!payload.windows(8).any(|w| w == 42u64.to_le_bytes()));
+    }
+
+    #[test]
+    fn safe_view_roundtrips_an_embedded_payload_byte_exactly() {
+        // Regression guard for `dva_reserved`. The safe view decodes the DVA
+        // words (which carry *payload* for an embedded bp) into `asize` /
+        // `vdev` / `offset` / `gang`; two paths are lossy for arbitrary
+        // payload bytes and are restored via `dva_reserved`:
+        //   - word0 bits 24–31 and 56–63 (undefined in the DVA format);
+        //   - word1 bits 55–62 (discarded by the `offset << 9` shift, which
+        //     overflows a `u64` when the word is payload, not a real offset).
+        // A 512-byte constant block compresses to a 17-byte payload whose
+        // word1 is `0x5a5a5a5a5a60e7ff` (byte 7 = `0x5a`), exercising exactly
+        // the word1 overflow; the round-trip must come back byte-identical.
+        let data = vec![0x5Au8; 512];
+        let compressed = crate::compress::lz4_compress(&data).unwrap();
+        let mut raw = BlkPtrRaw::ZERO;
+        raw.bpe_set_sizes(512, compressed.len() as u64);
+        raw.blk_prop |= (15u64 << 32) | (1u64 << 39) | (1u64 << 63); // lz4, embedded, LE
+        raw.blk_prop |= 13u64 << 48; // type
+        raw.blk_birth_word[1] = 7; // logical birth (a non-payload word)
+        raw.bpe_set_payload(&compressed);
+
+        // The safe view round-trips the raw form byte-identically …
+        let back = BlkPtr::from_raw(raw).to_raw();
+        assert_eq!(
+            back, raw,
+            "embedded blkptr must round-trip byte-identically"
+        );
+
+        // … and the payload unpacks back to the exact compressed bytes (so
+        // `decode_embedded_bp_compressed` + `lz4_decompress` recover the data).
+        let payload = back.bpe_payload();
+        assert_eq!(
+            &payload[..compressed.len()],
+            compressed.as_slice(),
+            "the inline payload survives the safe view"
+        );
+
+        // And the whole point: the payload decompresses to the original data.
+        let plen = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let decoded = crate::compress::lz4_decompress(&payload[..plen + 4], 512).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn bpe_set_sizes_preserves_the_other_prop_bits() {
+        // `BPE_SET_LSIZE/PSIZE` must touch only the size bits (0–31) — the
+        // embedded/type/level/byteorder bits C sets around it survive.
+        let mut raw = BlkPtrRaw::ZERO;
+        raw.blk_prop = 1u64 << 39 | (15u64 << 32) | (13u64 << 48) | 1u64 << 63; // embedded, lz4, type 13, LE byteorder
+        raw.bpe_set_sizes(512, 94);
+        let p = raw.blk_prop;
+        assert_eq!(p & (1 << 39), 1 << 39, "embedded bit preserved");
+        assert_eq!((p >> 32) & 0x7F, 15, "compress preserved");
+        assert_eq!((p >> 48) & 0xFF, 13, "type preserved");
+        assert_eq!(p >> 63, 1, "byteorder preserved");
+        assert_eq!(raw.bpe_lsize(), 512);
+        assert_eq!(raw.bpe_psize(), 94);
+        // And the safe view round-trips the prop byte-identically (lsize
+        // bits 0–15 + psize bits 16–31 leave bits 16–24 clear, so the normal
+        // layout's encoding cannot corrupt the BPE fields).
+        let bp = BlkPtr::from_raw(raw);
+        assert_eq!(bp.to_raw().blk_prop, raw.blk_prop);
     }
 }

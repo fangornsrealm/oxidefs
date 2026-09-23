@@ -13,10 +13,12 @@
 > on-disk divergence** (no double-allocation, no id collision).
 >
 > **Status line (audit 2026-09-23): K9 items 1–5 are IMPLEMENTED and most interop
-> gates pass; two live defects remain — a B→A destroy-after-C-destroy regression
-> (G1), invalid mount/I/O evidence in the current session (G2), plus the A→B
-> write path and id-hole-reuse parity (G3/G4).** `cargo test --workspace` green
-> (704 in `oxidefs-zfs`). k4 matrix: 56 pass / 9 fail — see §4.
+> gates pass. G1 (B→A destroy-after-C-destroy) is ✅ DONE (§3.8); G2 (mount/I/O
+> evidence) is harness-fixed, in-session re-validation pending (§3.9); G3 (A→B
+> write) has its **embedded-block branch implemented** (§3.7 — the live
+> `ofs create a2b/data2` `I/O error` root cause, 711 green), the full dnode
+> array-block write-back + id-hole-reuse parity (G4) remain.** `cargo test
+> -p oxidefs-zfs --lib` green (711). k4 matrix: 56 pass / 9 fail — see §4.
 
 **Phase goal / scope**
 - Make OxideFS's **space accounting and id allocation** a genuine C-compatible
@@ -190,6 +192,51 @@ against the pool-dir ZAP. **Verify:** extend the k4 A→B gate — after `opool 
 shows `a2b/data2` → `dd`/`cmp` both directions; no clobber on a third oxide
 re-import.
 
+**Milestone (2026-09-23): the embedded-block write branch — the specific
+`ofs create a2b/data2` `I/O error` root cause, fixed.** On a C pool the
+child-map / small blocks are **embedded** blkptrs (`SPA_FEATURE_EMBEDDED_DATA`):
+their `blk_dva` words carry the inline compressed payload, *not* an address. The
+old A→B write took `prev.blk_dva[0].offset` for *any* non-hole bp — reading the
+payload bytes as a vdev offset and writing a bogus device block → the `I/O error`.
+Fix (C-faithful, `module/zfs/blkptr.c:49` `encode_embedded_bp_compressed` mirror):
+- `BlkPtrRaw::bpe_set_sizes` (BPE size bits 0–24 / 25–31, `−1` bias, other
+  `blk_prop` bits preserved), `bpe_set_payload` (pack ≤112 B into the 14 payload
+  words, LE, skipping word 6 `blk_prop` + word 10 `blk_birth_word[1]`),
+  `store_payload_word` (inverse of `bpe_payload`'s word order). Verified the
+  encoded prop is byte-identical to Klaras's live obj-34 (`0x800d008fba0001ff`).
+- `Dnode::sync_block` embedded branch: on `prev.is_embedded()`, `lz4_compress` →
+  if `≤ BPE_PAYLOAD_SIZE` build a fresh embedded blkptr (no device I/O, no
+  allocation — the dnode tail re-written by `dnode_sync` + `sync_dnode_record`
+  carries it); else **freshly allocate** a regular block (the slot's DVA words are
+  payload, never an address) via the new `write_regular` helper (shared by the
+  regular path). This also fixes the fallback's `Error::Io` (old code read the
+  payload as an offset even on fallback).
+- **Root cause #2 (latent, found by the tests): the safe view is a lossy carrier
+  for embedded blkptrs.** `Dva` decodes `dva_word[0]` to `asize` (bits 0–23) +
+  `vdev` (bits 32–55) only — bits **24–31 and 56–63 are silently dropped** on
+  `to_raw` (word0), *and* `dva_word[1]` bits **55–62 are lost by the
+  `offset << 9` shift overflowing a `u64`** when the word is payload, not a real
+  offset (word1). Added `BlkPtr::dva_reserved: [u64; 3]` (byte 0 = word0
+  bits 24–31, byte 1 = word0 bits 56–63, byte 2 = word1 bits 55–62), wired into
+  `from_raw` (`dva_reserved_bits`) / `to_raw` (`apply_reserved`); zero for every
+  regular block, payload for embedded. `from_raw`/`to_raw` are now byte-exact for
+  embedded blkptrs without touching the `Dva` type (26 `Dva {` literals across 7
+  files stay untouched).
+- **Tests:** `embedded_setters_roundtrip_through_the_getters`,
+  `bpe_set_sizes_preserves_the_other_prop_bits`,
+  `safe_view_roundtrips_an_embedded_payload_byte_exactly` (regression guard — a
+  512-byte constant compresses to a 17-B payload whose word1 is
+  `0x5a5a5a5a5a60e7ff`, exercising the word1 overflow),
+  `sync_block_rewrites_an_embedded_block_in_place` (no device I/O / allocation,
+  payload decompresses to the original),
+  `sync_block_falls_back_to_a_regular_block_when_the_payload_is_too_large`.
+  `cargo test -p oxidefs-zfs --lib`: **711 green** (was 707/1-fail → 711/0).
+- **Live recipe (user):** `cargo build` → `ofs create a2b/data2` (expect rc=0)
+  → `ofs list` → `sudo zpool export a2b` → re-import → `zfs list` shows `data1`
+  AND `data2`; confirm `zdb -dddd a2b` still shows `EMBEDDED` for the child-map
+  blkptr (proof of byte-faithful re-encode). `a2b` is currently ONLINE with only
+  `data1` (the failing state this fixes).
+
 ### 3.8 G1 (P0, bug) — B→A destroy-after-C-destroy — ✅ DONE (2026-09-23)
 **Repro (verified 2026-09-23, `/tmp/diag_d2`):** oxide `create` → C `import` →
 C `zpool destroy -f` → oxide `opool destroy` ⇒
@@ -233,24 +280,39 @@ pool available" (C's exact message). k4 matrix: the 3 `opool destroy` FAILs
 cleared (56/9 → **59/6**; the 6 remaining are G2's environmental
 mount/unmount). `cargo test --workspace` green (705 in `oxidefs-zfs`).
 
-### 3.9 G2 (P0, test-validity) — the matrix's mount/I/O gates are false positives in this session
+### 3.9 G2 (P0, test-validity) — the matrix's mount/I/O gates are false positives — ✅ DONE (harness; in-session I/O re-validation pending)
 **Evidence (verified 2026-09-23):** `zfs mount <ds>` fails on every case with
-"cannot mount …: No such file or directory" (6 of the 9 FAILs are mount/unmount);
-zfsd is not running, `zfs-mount.service` inactive, and **`/proc/fs/zfs` is absent in
-this session** (the zfs VFS is registered in `/proc/filesystems` but its procfs is
-not reachable here — environment state, e.g. after a module reload). Crucially, the
-matrix's "write 4 MiB / read / cmp" checks **still pass** — because the dd lands on
-the **ext4 mountpoint stub directory**, not the ZFS pool. Those PASSes prove
-nothing about ZFS interop. (The "C wrote to an oxide pool" evidence,
-`zdb_ctest.txt` unflushed state, predates this environment state.)
-**Work:** harness preflight in `k4_matrix.sh` (and `import_export.sh`): require
-`test -d /proc/fs/zfs` + a successful scratch `zfs mount`; if unavailable, run the
-mount-dependent gates as **INVALID (report, don't pass)** instead of PASS/FAIL.
-Also make teardown robust to zfsd auto-mount races (check `zfs list -o mounted`
-before `zfs mount`; `zfs unmount` only if mounted).
-**Verify:** with ZFS mounting available, re-run the matrix — the I/O round-trips
-must be re-validated for real (this is the strongest B→A gate and it has not
-actually been exercised in the current session).
+"cannot mount …: No such file or directory"; **this host has no `zfsd` binary and
+no zfs systemd units at all** (checked 2026-09-23: `zfsd.service` not found,
+`find / -name 'zfsd*'` empty) and **`/proc/fs/zfs` is absent** — ZFS mounting is
+unavailable in this environment, not repairable here. Crucially, C `zfs mount`
+returns **rc=0 even when the mount fails** (observed: "cannot mount 'g1'…" +
+rc=0), and the mountpoint stub dir still exists — so the matrix's "write 4 MiB /
+read / cmp" checks passed while the dd landed on the **ext4 stub**, not ZFS.
+Those PASSes proved nothing about ZFS interop.
+**Fix (implemented 2026-09-23, `tests/parity/k4_matrix.sh`):**
+1. **Capability preflight** (`zfs_mount_capability`, before the cases): require
+   `/proc/fs/zfs` + a scratch `zpool create zzcap` → `zfs create` → `zfs mount`
+   with the mountpoint verified as a **real `zfs` filesystem** (`stat -f -c %T` —
+   the rc=0-on-failure trap) → a **clean `zfs unmount`**; any failure ⇒
+   `ZFS_MOUNT_OK=0`, scratch cleaned up, banner printed.
+2. **INVALID reporting** (`inval()`, separate counter): when the capability is
+   absent, the mount-dependent gates (B→A `zfs mount`/`zfs unmount`/4 MiB
+   write-read-cmp; A→B probe write+cmp, `zfs unmount`, no-clobber mount+cmp)
+   report **INVAL — not PASS (false positive) and not FAIL (not a product
+   regression)**. All non-mount gates (create/import/status/list/destroy) still
+   gate normally.
+3. **Footer** prints the invalid count + an explicit NOTE that the I/O
+   round-trips were **not** verified in that run.
+(`import_export.sh` audited: no mount-dependent gates — its `dd` use is only
+image zero-filling; no change needed.)
+**Result this session:** k4 matrix **42 passed / 0 failed / 13 invalid** (rc=0),
+13 INVALs are exactly the mount/I-O gates; banner + NOTE make the deferred
+validation visible.
+**Remaining (blocked by environment):** with ZFS mounting available, re-run the
+matrix — the I/O round-trips must then run as real gates (the capable branch is
+the pre-G2 logic, unchanged) and be cited as B→A I/O evidence; gate 2/3 in §4
+close on that run.
 
 ### 3.10 G4 (P1, parity) — id allocation must reuse holes (C `dmu_object_alloc`)
 **Current:** `c_root_superblock` seeds `next_objset_id = max_objid + 1`; runtime
@@ -300,12 +362,13 @@ oxide `open_from_c_root` → next object id == the hole; cross-check with C's
    (G4; `max+1` seed, no hole reuse).
 5. **`cargo test --workspace` green.** — ✅ **PASSES NOW** (705 in `oxidefs-zfs`,
    0 failures; 2026-09-23 run, incl. the two G1 tests).
-6. **`tests/parity/k4_matrix.sh` green both backends.** — ⚠️ **59 pass / 6 fail**
-   (2026-09-23, post-G1): the only remaining FAILs are `zfs mount` + `zfs
-   unmount` per B→A case (**environmental — G2**: zfsd/procfs down this session;
-   the mount-dependent dd/cmp PASSes behind them are false positives until G2
-   lands). `opool destroy` after C destroy now passes all 3 cases (G1 fixed);
-   A→B section fully green.
+6. **`tests/parity/k4_matrix.sh` green both backends.** — ✅ **42 pass / 0 fail /
+   13 INVAL (environment)** (2026-09-23, post-G1+G2, rc=0): all product gates
+   green (B→A create/import/status/list/destroy incl. the G1 destroy-after-C-
+   destroy; A→B import/status/list/no-clobber/teardown). The 13 INVALs are the
+   mount/I-O gates — **the 4 MiB I/O round-trips remain unverified until ZFS
+   mounting is available** (G2 preflight reports this honestly; re-run then and
+   cite as B→A I/O evidence for gates 2–3).
 
 **Non-goals / deferred (explicit):** Edonr/Blake3 & Zstd codecs (unless a C pool
 requires them — the MOS root here is LZ4/Fletcher4); log-spacemap /

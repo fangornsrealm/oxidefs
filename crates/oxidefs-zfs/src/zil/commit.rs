@@ -314,7 +314,14 @@ impl Zilog {
         // Re-point the chain head at the first surviving (oldest) block.
         if let Some(first) = self.lwbs.first() {
             self.header.set_log(first.blk);
-        } else {
+        } else if !self.header.log().is_hole() {
+            // The chain was non-empty, so the header pointed at a real
+            // block: clear it to a hole. If it already points at a hole
+            // (an empty log), leave `zh_log` byte-for-byte alone: on a
+            // little-endian host `BlkPtr::ZERO` encodes the byte-order
+            // bit, so re-pointing a hole at `BlkPtr::ZERO` would flip a
+            // bit in `zh_log` and dirty the objset dnode on every sync
+            // (C leaves an all-zero `zh_log` untouched).
             self.header.set_log(BlkPtr::ZERO);
         }
     }

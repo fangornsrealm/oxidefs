@@ -26,14 +26,15 @@ CTIMEOUT=25
 VDEV_MB=64
 ALT="$WORK/altroot"
 
-rm -rf "$WORK"; mkdir -p "$WORK" "$ROOTD" "$ALT"
+rm -rf "$WORK" 2>/dev/null || true; mkdir -p "$WORK" "$ROOTD" "$ALT"
 export OFS_ROOT="$ROOTD"
 
 if [ "$(id -u)" -eq 0 ]; then SUDO=(); else SUDO=(sudo); fi
 
-PASS=0; FAIL=0
+PASS=0; FAIL=0; INVALID=0
 ok()  { printf '  ok    %s\n' "$*"; PASS=$((PASS+1)); }
 bad() { printf '  FAIL  %s\n' "$*"; FAIL=$((FAIL+1)); }
+inval() { printf '  INVAL %s\n' "$*"; INVALID=$((INVALID+1)); }
 step() { printf '\n── %s\n' "$*"; }
 check() { # desc expected actual
     if [ "$3" -eq "$2" ]; then ok "$1 (rc=$2)"; else bad "$1: expected rc=$2, got rc=$3"; fi
@@ -68,6 +69,58 @@ c_show() {
     printf '%s\n' "$out" | sed 's/^/    /'
     return "$rc"
 }
+
+# ══════════════════ ZFS mount capability preflight (G2) ══════════════════
+# In a session where the ZFS VFS is unreachable (/proc/fs/zfs absent, no
+# zfsd), `zfs mount` is unreliable — it can return rc=0 while the dataset
+# never mounts, the mountpoint directory still gets created, and dd/cmp
+# round-trips land on the *underlying* filesystem (the ext4 stub). Those
+# PASSes prove nothing about ZFS interop. Verify the capability with a
+# scratch pool (a real `zfs`-typed mount + a clean unmount); when it is
+# absent, the mount-dependent gates below report INVAL — not PASS (false
+# positive) and not FAIL (not a product regression).
+ZFS_MOUNT_OK=1
+zfs_mount_capability() {
+    local img="$WORK/zzcap.img"
+    local alt="$WORK/zzcap-mp"
+    local ds="$alt/zzcap/ds"
+    local rc=0
+    [ -d /proc/fs/zfs ] || rc=1
+    if [ "$rc" -eq 0 ]; then
+        dd if=/dev/zero of="$img" bs=1M count=32 status=none
+        "${SUDO[@]}" timeout "$CTIMEOUT" zpool create -o "altroot=$alt" zzcap "$img" >/dev/null 2>&1 || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        "${SUDO[@]}" timeout "$CTIMEOUT" zfs create zzcap/ds >/dev/null 2>&1 || rc=1
+        "${SUDO[@]}" timeout "$CTIMEOUT" zfs mount zzcap/ds >/dev/null 2>&1 || rc=1
+        # A genuine ZFS mount, not the underlying filesystem's stub dir.
+        if [ "$rc" -eq 0 ] && [ "$(stat -f -c %T "$ds" 2>/dev/null)" != "zfs" ]; then
+            rc=1
+        fi
+        # A clean unmount proves the dataset was really mounted.
+        if [ "$rc" -eq 0 ]; then
+            "${SUDO[@]}" timeout "$CTIMEOUT" zfs unmount zzcap/ds >/dev/null 2>&1 || rc=1
+        fi
+        "${SUDO[@]}" timeout "$CTIMEOUT" zpool destroy -f zzcap >/dev/null 2>&1 || true
+    fi
+    rm -f "$img"
+    rm -rf "$alt"
+    if [ "$rc" -eq 0 ]; then
+        ZFS_MOUNT_OK=1
+        return 0
+    fi
+    ZFS_MOUNT_OK=0
+    return 1
+}
+
+zfs_mount_capability
+if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
+    echo "  (preflight) ZFS mount capability: OK — the I/O gates below are valid"
+else
+    echo "  (preflight) ZFS mount capability: UNAVAILABLE (no /proc/fs/zfs or"
+    echo "              scratch mount failed) — mount-dependent gates report"
+    echo "              INVAL, not PASS/FAIL; re-run when zfsd is available"
+fi
 
 # ══════════════════ B→A: one matrix case ══════════════════
 # run_case <poolname> <childspec...>
@@ -122,20 +175,29 @@ run_case() {
     local dsname="$name"
     if [ $# -gt 0 ]; then dsname="$name/${@: -1}"; fi
     local mp="$ALT/$dsname"
-    c_show zfs mount "$dsname"; check "zfs mount $dsname" 0 "$?"
-    [ -d "$mp" ] && ok "mountpoint exists: $mp" || bad "mountpoint missing: $mp"
+    if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
+        c_show zfs mount "$dsname"; check "zfs mount $dsname" 0 "$?"
+        [ -d "$mp" ] && ok "mountpoint exists: $mp" || bad "mountpoint missing: $mp"
 
-    # 4 MiB write + read roundtrip on the deepest dataset.
-    local ref="$WORK/$name.ref" readback="$WORK/$name.read"
-    dd if=/dev/urandom of="$ref" bs=1M count=4 status=none
-    c sh -c "dd if=$ref of=$mp/io.bin bs=1M count=4 status=none"
-    check "write 4 MiB to $mp" 0 "$?"
-    c sh -c "dd if=$mp/io.bin of=$readback bs=1M count=4 status=none"
-    check "read 4 MiB from $mp" 0 "$?"
-    cmp -s "$ref" "$readback"; check "cmp roundtrip ($mp)" 0 "$?"
+        # 4 MiB write + read roundtrip on the deepest dataset.
+        local ref="$WORK/$name.ref" readback="$WORK/$name.read"
+        dd if=/dev/urandom of="$ref" bs=1M count=4 status=none
+        c sh -c "dd if=$ref of=$mp/io.bin bs=1M count=4 status=none"
+        check "write 4 MiB to $mp" 0 "$?"
+        c sh -c "dd if=$mp/io.bin of=$readback bs=1M count=4 status=none"
+        check "read 4 MiB from $mp" 0 "$?"
+        cmp -s "$ref" "$readback"; check "cmp roundtrip ($mp)" 0 "$?"
+    else
+        inval "zfs mount $dsname (ZFS mount unavailable)"
+        inval "write/read/cmp 4 MiB roundtrip on $mp (would land on the ext4 stub)"
+    fi
 
     step "$name: C teardown — unmount + destroy"
-    c zfs unmount "$name"; check "zfs unmount $name" 0 "$?"
+    if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
+        c zfs unmount "$name"; check "zfs unmount $name" 0 "$?"
+    else
+        inval "zfs unmount $name (ZFS mount unavailable)"
+    fi
     c zpool destroy "$name"; check "zpool destroy $name" 0 "$?"
     out="$("$BIN/opool" destroy "$name" 2>&1)"; rc=$?
     [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
@@ -159,11 +221,17 @@ dd if=/dev/zero of="$V" bs=1M count="$VDEV_MB" status=none
 c zpool create -o "altroot=$ALT" "$A2B" "$V"; check "zpool create $A2B" 0 "$?"
 c zfs create "$A2B/data"; check "zfs create $A2B/data" 0 "$?"
 echo hello-from-c > "$WORK/$A2B.probe.exp"
-c sh -c "echo hello-from-c > $ALT/$A2B/data/probe.txt"
-check "C write $A2B/data/probe.txt" 0 "$?"
-c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
-check "C cmp probe.txt" 0 "$?"
-c zfs unmount "$A2B"; check "zfs unmount $A2B" 0 "$?"
+if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
+    c sh -c "echo hello-from-c > $ALT/$A2B/data/probe.txt"
+    check "C write $A2B/data/probe.txt" 0 "$?"
+    c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
+    check "C cmp probe.txt" 0 "$?"
+    c zfs unmount "$A2B"; check "zfs unmount $A2B" 0 "$?"
+else
+    inval "C write $A2B/data/probe.txt via mount (ZFS mount unavailable)"
+    inval "C cmp probe.txt (ZFS mount unavailable)"
+    inval "zfs unmount $A2B (ZFS mount unavailable)"
+fi
 c zpool export "$A2B"; check "zpool export $A2B" 0 "$?"
 
 step "A→B: oxide import + status + list"
@@ -184,12 +252,16 @@ esac
 
 step "A→B: no clobber — C re-imports the pool oxide just opened"
 c zpool import -d "$WORK" -o "altroot=$ALT" "$A2B"; check "C re-import $A2B" 0 "$?"
-# C auto-mounts the datasets on import; unmount (if present) so the mount
-# step is deterministic either way.
-"${SUDO[@]}" timeout 15 zfs unmount "$A2B/data" 2>/dev/null || true
-c zfs mount "$A2B/data"; check "C mount $A2B/data" 0 "$?"
-c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
-check "C cmp probe.txt after oxide import" 0 "$?"
+if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
+    # C auto-mounts the datasets on import; unmount (if present) so the
+    # mount step is deterministic either way.
+    "${SUDO[@]}" timeout 15 zfs unmount "$A2B/data" 2>/dev/null || true
+    c zfs mount "$A2B/data"; check "C mount $A2B/data" 0 "$?"
+    c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
+    check "C cmp probe.txt after oxide import" 0 "$?"
+else
+    inval "C mount $A2B/data + cmp probe.txt after oxide import (ZFS mount unavailable)"
+fi
 
 # A→B cleanup.  OxideFS can read a C-origin MOS but not write it (the MOS
 # write path assumes OxideFS's raw dnode layout, not C's packed dnode
@@ -203,5 +275,10 @@ out="$("$BIN/opool" unregister "$A2B" 2>&1)"; rc=$?
 [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
 check "opool unregister $A2B" 0 "$rc"
 
-printf '\n════════════ K4 MATRIX: %d passed, %d failed ════════════\n' "$PASS" "$FAIL"
+printf '\n════════════ K4 MATRIX: %d passed, %d failed, %d invalid (environment) ════════════\n' "$PASS" "$FAIL" "$INVALID"
+if [ "$INVALID" -gt 0 ]; then
+    echo "NOTE: $INVALID gate(s) INVAL (ZFS mount unavailable this session) — the"
+    echo "      4 MiB I/O round-trips were NOT verified in this run; re-run when"
+    echo "      zfsd is available before citing them as ZFS-interop evidence."
+fi
 [ "$FAIL" -eq 0 ]

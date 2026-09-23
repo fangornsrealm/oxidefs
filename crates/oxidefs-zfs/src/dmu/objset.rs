@@ -223,13 +223,12 @@ impl Objset {
         let dn = self.allocate_dnode_full(objid, dblksz, ot, bonustype, bonus, txg)?;
         self.dnodes.insert(objid, Arc::clone(&dn));
 
-        // Durable: capture the dnode record and refresh `used`, then write
+        // Durable: capture the dnode record and refresh `used`, then commit
         // the record before the superblock (the crash-consistent order).
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
         self.refresh_used();
-        write_raw(offset, &dnode_bytes, txg, executor)?;
-        self.sb.persist(txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
         Ok(())
     }
 
@@ -280,15 +279,14 @@ impl Objset {
         }
         dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)?;
 
-        // Capture the dnode record, and refresh `used`, before the superblock
-        // so the durable record reflects the write.
+        // Capture the dnode record, and refresh `used`, so the durable record
+        // reflects the write.
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
         self.refresh_used();
 
         // The dnode record, then the superblock (crash-consistent order).
-        write_raw(offset, &dnode_bytes, txg, executor)?;
-        self.sb.persist(txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
         Ok(())
     }
 
@@ -550,8 +548,7 @@ impl Objset {
         // before the caller invokes this).
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        write_raw(offset, &dnode_bytes, txg, executor)?;
-        self.sb.persist(txg, executor)
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
     }
 
     // -- statistics (C `dmu_objset_stats`) -------------------------------
@@ -686,6 +683,64 @@ impl Objset {
         Ok(Arc::new(dn))
     }
 
+    /// Persist a dnode's 512-byte record (the commit point of
+    /// [`Self::create_object`] / [`Self::write`] / [`Self::set_bonus`]) and
+    /// the superblock, in the crash-consistent order (record, then pool
+    /// state).
+    ///
+    /// A **C-view** dnode (an A→B imported C pool — the record is a slot in a
+    /// packed, possibly LZ4-compressed dnode-array block, `sb.c_views` names
+    /// it) must **not** be written as a raw 512-byte slot slice: the on-disk
+    /// bytes at that offset are the block's *compressed payload*, so a raw
+    /// write corrupts the whole block (and its checksum). Instead the record
+    /// is rewritten to a **fresh raw offset** and the registry updated; the
+    /// pool's `DslPool::assemble_mos_root` repacks it into the C array (in
+    /// place) at sync — the same raw-record + array-copy model the B→A path
+    /// uses, so both directions converge to one on-disk form. The fresh 512
+    /// byte and the array block are distinct offsets, so no double-allocation.
+    ///
+    /// A **raw** dnode (B→A / legacy — the record already lives at a
+    /// standalone 512-byte offset, `offset`) is written in place. "In
+    /// place" is the **registry's** offset, not the caller's
+    /// `dn.dnode_offset`: once a C-view rewrite above has moved the record
+    /// to a fresh offset, the registry names it and the caller's offset is
+    /// stale (the old array slot). `assemble_mos_root` packs from the same
+    /// registry, so both must agree on which bytes are authoritative.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the pool is full for the record;
+    /// - the mapped ZIO error on a write failure.
+    fn sync_dnode_record(
+        &mut self,
+        objid: u64,
+        dnode_bytes: &[u8],
+        offset: u64,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        if self.sb.c_views.contains_key(&objid) {
+            // C-view: rewrite to a fresh raw offset (see above) and drop the
+            // array-slot view so a later `load_dnode` reads the raw record.
+            let fresh = self.sb.alloc_block(DNODE_BYTES)?;
+            write_raw(fresh, dnode_bytes, txg, executor)?;
+            self.record_mut().objects.insert(objid, fresh);
+            self.sb.c_views.remove(&objid);
+        } else {
+            // RAW: the registry is the authoritative record location. A prior
+            // C-view rewrite (an earlier `sync_dnode_record` on this object)
+            // moved the record to a fresh offset and updated the registry,
+            // while the caller's `dn.dnode_offset` still names the original
+            // array slot. Writing there would leave the fresh record stale —
+            // and clobber the original packed array block, whose in-place
+            // repack then discards those bytes, desyncing the packed record's
+            // checksum from the re-written body (corrupt on re-import).
+            let offset = self.record().objects.get(&objid).copied().unwrap_or(offset);
+            write_raw(offset, dnode_bytes, txg, executor)?;
+        }
+        self.sb.persist(txg, executor)
+    }
+
     /// Load one dnode from disk (record + block map) into the map (C
     /// `dnode_hold`), behind the shared handle.
     ///
@@ -705,7 +760,7 @@ impl Objset {
     ) -> OxideResult<()> {
         let bytes = match self.sb.c_views.get(&objid) {
             Some((bp, slot)) => {
-                // The ARC key names the **array block** (index `objid /
+                // The ARC key names the **array block** (index `objid /`
                 // DNODES_PER_ARRAY_BLOCK`), not the slot: `c_root_superblock`
                 // and the B→A writer (`assemble_mos_root`) key the same block
                 // at `(objset, 0, 0, block-index)`, so a slot-based key would

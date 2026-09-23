@@ -2277,6 +2277,34 @@ mod tests {
             .is_empty());
     }
 
+    /// Regression: the fuse `spa_export_pool` flow — create → re-import
+    /// (the re-open `spa_export_pool` performs) → export (on the re-imported
+    /// pool) → import. The intermediate reopen leaves C-view MOS records in
+    /// the pool being exported, so the export's space-map sync + MOS repack
+    /// must converge: the re-imported pool's space-map bodies verify cleanly.
+    #[test]
+    fn export_import_round_trip_after_reopen() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        Spa::create(
+            "rt",
+            vec![("rt".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        // `spa_export_pool` re-opens the pool before exporting it.
+        let mut spa2 = Spa::import(vec![("rt".to_string(), dev.clone(), PSIZE)]).unwrap();
+        spa2.export(false).unwrap();
+        drop(spa2);
+        let imported = Spa::import_opts(
+            vec![("rt".to_string(), dev, PSIZE)],
+            None,
+            Some("rt2"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported.dsl().name(), "rt");
+    }
+
     /// C `zpool export` → `txg_wait_synced`: the export's flush commits
     /// pending dataset work, so an un-synced dataset survives
     /// export → import.

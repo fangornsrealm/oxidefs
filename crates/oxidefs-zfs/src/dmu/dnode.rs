@@ -75,12 +75,12 @@ use oxidefs_kernel::sync::Mutex;
 use crate::arc::ArcCache;
 use crate::bptree::Bptree;
 use crate::chksum::ZioChecksum;
-use crate::compress::ZioCompress;
+use crate::compress::{lz4_compress, ZioCompress};
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
 use crate::dmu::space::{DmuSuperblock, IND_BLOCKPTRS, IND_BLOCKSIZE, MAX_NLEVELS, MIN_BLKSIZE};
-use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
+use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::zio::ZioExecutor;
 
@@ -1063,11 +1063,70 @@ impl Dnode {
         // Snapshot the previous blkptr — the I/O below runs with the dnode
         // lock released (snapshot → write → install, PLAN §4.7).
         let prev = self.block(level, blkid).unwrap_or(BlkPtr::ZERO);
+
+        // -- Klaras embedded block (C `encode_embedded_bp_compressed`) ----
+        // A slot that already holds an **embedded** block must be re-written
+        // as an embedded block (the C `zio_compress` path): the compressed
+        // payload is packed into the blkptr's 112 payload words — no device
+        // I/O, no allocation. C reads the bytes back from the blkptr words
+        // (`decode_embedded_bp_compressed`), and the dnode record (the tail
+        // carrying this blkptr) is re-written by the caller (C `dnode_sync`
+        // + the record write in `Objset::sync_dnode_record`). The encoding
+        // mirrors C byte-for-byte: `memset(bp, 0)` → embedded/compress/
+        // byteorder → `BPE_SET_LSIZE/PSIZE` → payload → etype 0 /
+        // `BP_SET_TYPE` (the dnode type) / `BP_SET_LEVEL` → logical birth.
+        // If LZ4 is unavailable or the on-disk form (4-byte BE length +
+        // payload) exceeds the 112-byte payload, C falls back to a regular
+        // block — the regular path below, which must *allocate* (the
+        // embedded slot's `blk_dva` words are payload, not an address).
+        if prev.is_embedded() {
+            if let Some(compressed) = lz4_compress(data).filter(|c| c.len() <= BPE_PAYLOAD_SIZE) {
+                let mut raw = BlkPtrRaw::ZERO; // C: `memset(bp, 0, sizeof (*bp))`
+                raw.bpe_set_sizes(lsize, compressed.len() as u64);
+                raw.blk_prop |= ((ZioCompress::Lz4.as_u8() as u64) & 0x7F) << 32;
+                raw.blk_prop |= 1u64 << 39; // `BP_SET_EMBEDDED`
+                raw.blk_prop |= 1u64 << 63; // `BP_SET_BYTEORDER(ZFS_HOST_BYTEORDER)` (LE)
+                                            // `BPE_SET_ETYPE(bp, BP_EMBEDDED_TYPE_DATA)` — 0 (bits 40–47).
+                raw.blk_prop |= (self.phys().dn_type as u64 & 0xFF) << 48; // `BP_SET_TYPE`
+                raw.blk_prop |= ((level & 0x1F) as u64) << 56; // `BP_SET_LEVEL`
+                                                               // `BP_SET_LOGICAL_BIRTH(bp, zio->io_txg)` — `blk_birth_word[1]`
+                                                               // (a non-payload word; the physical birth stays 0 — C
+                                                               // `BP_GET_PHYSICAL_BIRTH` falls back to the logical birth).
+                raw.blk_birth_word[1] = txg.0.max(1);
+                raw.bpe_set_payload(&compressed);
+                let new_bp = BlkPtr::from_raw(raw);
+                self.set_block(level, blkid, new_bp);
+                return Ok(new_bp);
+            }
+            // Fallback: the slot is not a hole — but its DVA words are
+            // payload, so a regular block must be freshly allocated.
+            let offset = sb.alloc_block(lsize)?;
+            return self.write_regular(zb, lsize, offset, level, data, txg, arc, executor);
+        }
+
         let offset = if prev.is_hole() {
             sb.alloc_block(lsize)?
         } else {
             prev.blk_dva[0].offset
         };
+        self.write_regular(zb, lsize, offset, level, data, txg, arc, executor)
+    }
+
+    /// The regular (non-embedded) block write: build the MVP blkptr and drive
+    /// the write-through ARC write (C `dbuf_write`), installing the final
+    /// blkptr in the bptree. Split out so the embedded branch (above) can
+    /// share it.
+    fn write_regular(
+        &self,
+        zb: Zbookmark,
+        lsize: u64,
+        offset: u64,
+        level: u64,
+        data: &[u8],
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<BlkPtr> {
         // The MVP write blkptr: an uncompressible, Fletcher4-verified block
         // (the ARC's `install_transforms` must resolve both).
         let mut bp = BlkPtr::ZERO;
@@ -1087,7 +1146,7 @@ impl Dnode {
         // write carries the logical birth (txg) in `blk_birth_word[1]`.
         bp.birth_word = [0, txg.0.max(1)];
         let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
-        self.set_block(level, blkid, final_bp);
+        self.set_block(level, zb.blkid, final_bp);
         Ok(final_bp)
     }
 
@@ -1789,6 +1848,107 @@ mod tests {
         hole_bp.psize = DBLKSZ;
         let zeros = arc.read(dn.bookmark(0, 1), &hole_bp, TXG, &rec).unwrap();
         assert_eq!(zeros, vec![0u8; DBLKSZ as usize]);
+    }
+
+    #[test]
+    fn sync_block_rewrites_an_embedded_block_in_place() {
+        // Klaras A→B (C writes, Rust re-writes): block 0 is an **embedded**
+        // microzap (the live obj-34 shape: LSIZE 512, LZ4, type 13). The
+        // rewrite must re-encode into the blkptr's payload words — no device
+        // I/O, no allocation (C `encode_embedded_bp_compressed`).
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::DSL_DIR_CHILD_MAP, 512, ot::NONE, 0)
+            .unwrap();
+        dn.alloc_block(0, 0).unwrap();
+        // Seed the on-disk embedded bp (what `load_blocks` installs from the
+        // dnode tail).
+        let mut prev = BlkPtrRaw::ZERO;
+        prev.bpe_set_sizes(512, 94);
+        prev.blk_prop |= (15u64 << 32) | (1u64 << 39) | (1u64 << 63); // lz4, embedded, LE
+        prev.blk_prop |= (ot::DSL_DIR_CHILD_MAP as u64) << 48;
+        dn.set_block(0, 0, BlkPtr::from_raw(prev));
+
+        let (mut sb, arc, rec) = pool();
+        let free_before = sb.free_space();
+        let data = vec![0x5Au8; 512]; // a 512B microzap
+        let bp = dn
+            .sync_block(0, 0, &data, &mut sb, &arc, TXG, &rec)
+            .unwrap();
+
+        // No device I/O, no allocation: the write lands in the blkptr only.
+        assert!(
+            rec.writes().is_empty(),
+            "an embedded rewrite must not write a device block"
+        );
+        assert_eq!(
+            sb.free_space(),
+            free_before,
+            "an embedded block allocates nothing"
+        );
+
+        // The installed bp is the fresh embedded encoding (C byte layout).
+        let raw = bp.to_raw();
+        assert!(bp.is_embedded());
+        assert_eq!(raw.bpe_lsize(), 512);
+        assert!(raw.bpe_psize() <= BPE_PAYLOAD_SIZE as u64);
+        assert_eq!(raw.bpe_compress(), ZioCompress::Lz4.as_u8());
+        assert_eq!(
+            (raw.blk_prop >> 48) & 0xFF,
+            ot::DSL_DIR_CHILD_MAP as u64,
+            "type = the dnode type"
+        );
+        assert_eq!((raw.blk_prop >> 56) & 0x1F, 0, "level 0");
+        assert_eq!(raw.blk_prop >> 63, 1, "byteorder LE");
+        assert_eq!(
+            raw.blk_birth_word[1], TXG.0,
+            "logical birth (C `BP_SET_LOGICAL_BIRTH`)"
+        );
+        assert_eq!(raw.blk_birth_word[0], 0, "physical birth stays 0");
+        assert!(
+            dn.block(0, 0).unwrap().is_embedded(),
+            "the installed slot is embedded"
+        );
+
+        // The payload: [4B BE length][lz4 stream] expanding to the 512B data
+        // (C `decode_embedded_bp_compressed` + `zfs_lz4_decompress` see the
+        // exact mzap bytes).
+        let payload = raw.bpe_payload();
+        let plen = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+        assert_eq!(plen + 4, raw.bpe_psize() as usize);
+        let decoded = crate::compress::lz4_decompress(&payload[..plen + 4], 512).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn sync_block_falls_back_to_a_regular_block_when_the_payload_is_too_large() {
+        // C's `zio_compress` fallback: the slot was embedded, but the
+        // rewritten data cannot compress into the 112-byte payload — a
+        // regular block is *freshly allocated* (the embedded slot's DVA
+        // words are payload, never an address).
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        dn.alloc_block(0, 0).unwrap();
+        let mut prev = BlkPtrRaw::ZERO;
+        prev.bpe_set_sizes(DBLKSZ, 100);
+        prev.blk_prop |= 1u64 << 39; // embedded
+        prev.blk_prop |= (ot::PLAIN_FILE_CONTENTS as u64) << 48;
+        dn.set_block(0, 0, BlkPtr::from_raw(prev));
+
+        let (mut sb, arc, rec) = pool();
+        // Randomish data: LZ4 cannot shrink a 4 KiB block into 112 bytes.
+        let data: Vec<u8> = (0..DBLKSZ as u32)
+            .map(|b| b.wrapping_mul(2654435761) as u8)
+            .collect();
+        let bp = dn
+            .sync_block(0, 0, &data, &mut sb, &arc, TXG, &rec)
+            .unwrap();
+        assert!(!bp.is_embedded(), "the fallback is a regular block");
+        assert!(
+            !rec.writes().is_empty(),
+            "a regular block is written to the device"
+        );
+        assert_eq!(dn.block(0, 0).unwrap().lsize, DBLKSZ);
     }
 
     #[test]
