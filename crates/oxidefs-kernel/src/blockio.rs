@@ -210,6 +210,17 @@ impl FileBlockIo {
         })
     }
 
+    /// Open an existing file (no truncation) as a **read-only** block device
+    /// (probe paths — C's `spa_tryimport` reads labels without write access;
+    /// a file the caller may not write must not be an error there).
+    pub fn open_ro(path: &std::path::Path, block: usize) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().read(true).open(path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+            block,
+        })
+    }
+
     /// The current size of the backing file in bytes.
     pub fn size(&self) -> std::io::Result<u64> {
         Ok(self.file.lock().unwrap().metadata()?.len())

@@ -2,9 +2,11 @@
 //!
 //! Commands (mirroring the MVP subset of `zpool`):
 //!
-//! - `opool create`    – create a pool (single / mirror / raidz vdevs)
-//! - `opool destroy`   – destroy a pool
-//! - `opool import`    – import a pool
+//! - `opool create`     – create a pool (single / mirror / raidz vdevs)
+//! - `opool destroy`    – destroy a pool
+//! - `opool unregister` – unregister a C-origin pool (registry-only; C
+//!                          `zpool destroy` reclaims its datasets)
+//! - `opool import`     – import a pool
 //! - `opool export`    – export a pool (or list importable pools)
 //! - `opool tryimport` – list importable pools without importing (read-only)
 //! - `opool status`    – show pool status (human or JSON)
@@ -116,6 +118,16 @@ enum Command {
         /// Force destroy.
         #[arg(short, long)]
         force: bool,
+    },
+
+    /// Unregister a pool (drop its registry entry, no on-disk changes).
+    ///
+    /// For C-origin (A→B) pools whose datasets C `zpool destroy` already
+    /// reclaimed: OxideFS reads their MOS but cannot write it, so a full
+    /// `destroy` cannot run to completion — C destroys, this unregisters.
+    Unregister {
+        /// Pool name.
+        name: String,
     },
 
     /// Import an existing pool.
@@ -294,6 +306,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Destroy { name, force } => {
             cmd_destroy(name, *force, cli.json, cli.mount.as_deref())
         }
+        Command::Unregister { name } => cmd_unregister(name, cli.json, cli.mount.as_deref()),
         Command::Import {
             name,
             dir,
@@ -639,6 +652,38 @@ fn cmd_destroy(name: &str, force: bool, json: bool, mount: Option<&str>) -> Resu
         );
     }
     Ok(())
+}
+
+/// Unregister a C-origin (A→B) pool: drop its registry entry without any
+/// on-disk change — the engine-mode bookkeeping half of "C destroys, oxide
+/// unregisters" (OxideFS reads a C MOS but cannot write it, so `destroy`
+/// cannot complete on these pools).
+fn cmd_unregister(name: &str, json: bool, mount: Option<&str>) -> Result<()> {
+    let _ = mount; // registry bookkeeping has no wire path (44-MVP `IocCmd` set)
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+
+    if !engine_mode() {
+        bail!("unregister requires the engine mode (set OFS_ROOT)");
+    }
+
+    let root = oxidefs_fuse::engine::default_root();
+    match oxidefs_fuse::spa_engine::spa_unregister_pool(&root, name) {
+        Ok(()) => {
+            if json {
+                println!("{{\"command\": \"PoolUnregister\", \"name\": \"{name}\"}}");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let msg = match &e {
+                Error::PoolNotFound => format!("cannot unregister '{name}': no such pool"),
+                other => format!("cannot unregister '{name}': {other}"),
+            };
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn cmd_import(

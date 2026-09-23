@@ -341,8 +341,17 @@ impl SpaPool {
         }
         let mut leaves = Vec::with_capacity(devices.len());
         for path in devices {
-            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
-            let psize = device_size(path).map_err(map_io)?;
+            // A read-only probe (C `spa_tryimport`): a file the caller
+            // cannot open (e.g. another user's read-only file) is not a
+            // candidate and must not abort the scan.
+            let io = match FileBlockIo::open_ro(path, BLOCK_SIZE) {
+                Ok(io) => io,
+                Err(_) => continue,
+            };
+            let psize = match device_size(path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
             let dev = Arc::from_concrete(Arc::new(io));
             leaves.push((path.display().to_string(), dev, psize));
         }
@@ -420,14 +429,38 @@ impl SpaPool {
         // directory can hold several pools at once.
         let mut leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::with_capacity(devices.len());
         let mut lead: Option<(String, Arc<dyn BlockIo>, u64)> = None;
+        // The selected pool's actual vdev files (its labels carry the pool
+        // guid): these — and only these — are the pool's devices, so they
+        // are what the registry records (C's import config lists the pool's
+        // own vdevs, not every file in the directory).
+        let mut selected: Vec<PathBuf> = Vec::new();
         for path in devices {
-            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
-            let psize = device_size(path).map_err(map_io)?;
+            // Read-only probe first (C `spa_tryimport`): a file the caller
+            // cannot open is not part of the import and must not abort it
+            // (the directory can hold other users' read-only files).
+            let io = match FileBlockIo::open_ro(path, BLOCK_SIZE) {
+                Ok(io) => io,
+                Err(_) => continue,
+            };
+            let psize = match device_size(path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
             let block: &dyn BlockIo = &io;
             let is_selected = matches!(
                 oxidefs_zfs::vdev::label::vdev_label_read_best_config(block, psize),
                 Ok(Some(cfg)) if cfg.get_u64("pool_guid") == Some(guid)
             );
+            // C `spa_import` opens the vdevs O_RDWR: only the selected
+            // pool's devices need write access (a failure there is a
+            // genuine import error); the other files stay probe-only and
+            // are inert in the final open (the label's vdev tree never
+            // names them).
+            let io = if is_selected {
+                FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?
+            } else {
+                io
+            };
             let dev = Arc::from_concrete(Arc::new(io));
             let entry = (path.display().to_string(), dev, psize);
             // The selected pool's *first* device leads (C `spa_import` reads
@@ -440,8 +473,13 @@ impl SpaPool {
             // would leave a recorded path with no matching leaf (→ `psize 0`
             // → `file_open` `Io`). Overwriting `lead` unconditionally was the
             // bug.
-            if is_selected && lead.is_none() {
-                lead = Some(entry);
+            if is_selected {
+                selected.push(path.clone());
+                if lead.is_none() {
+                    lead = Some(entry);
+                } else {
+                    leaves.push(entry);
+                }
             } else {
                 leaves.push(entry);
             }
@@ -457,14 +495,14 @@ impl SpaPool {
         reg.pools.insert(
             final_name.clone(),
             SpaPoolEntry {
-                vdevs: devices.to_vec(),
+                vdevs: selected.clone(),
             },
         );
         save_registry(root, &reg)?;
 
         Ok(Self {
             name: final_name,
-            leaves: devices.iter().map(|p| p.display().to_string()).collect(),
+            leaves: selected.iter().map(|p| p.display().to_string()).collect(),
             spa,
         })
     }
@@ -560,6 +598,30 @@ pub fn spa_destroy_pool(root: &Path, name: &str, force: bool) -> OxideResult<()>
     pool.destroy(force)?;
     let mut reg = load_registry(root);
     reg.pools.remove(name);
+    save_registry(root, &reg)?;
+    Ok(())
+}
+
+/// Drop a pool's registry entry **without touching its on-disk state** —
+/// namespace bookkeeping only (no open, no label writes).
+///
+/// For C-origin (A→B) pools: OxideFS can *read* their MOS (through the ARC
+/// views) but not *write* it (the MOS write path assumes OxideFS's raw
+/// dnode layout, not C's packed dnode-array blocks), so a full
+/// [`Spa::destroy`] cannot reclaim their datasets. C `zpool destroy -f`
+/// reclaims them; this drops the registry entry so the pool no longer
+/// shows up in `opool status` / `ofs list`.
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — no such registered pool (C "cannot
+///   unregister '{name}': no such pool");
+/// - [`Error::Io`] — on the registry write.
+pub fn spa_unregister_pool(root: &Path, name: &str) -> OxideResult<()> {
+    let mut reg = load_registry(root);
+    if reg.pools.remove(name).is_none() {
+        return Err(Error::PoolNotFound);
+    }
     save_registry(root, &reg)?;
     Ok(())
 }

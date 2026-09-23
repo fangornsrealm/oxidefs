@@ -922,8 +922,8 @@ mod tests {
         let mg = MetaslabGroup::from_geometry(None, A_SHIFT, MS_SHIFT, DATA_START, ASIZE).unwrap();
         mg.alloc(4096).unwrap(); // 1 unit allocated in metaslab 0
         let (phys, body) = mg.encode_maps(1 << 14)[0].clone().unwrap();
-        // The phys header is the authoritative allocated-space counter (units).
-        assert_eq!(phys.smp_alloc, 1);
+        // The phys header is the authoritative allocated-space counter (bytes).
+        assert_eq!(phys.smp_alloc, 1 << A_SHIFT);
         assert_eq!(body.len(), phys.smp_length as usize);
         assert_eq!(body.len() % 8, 0);
         // Decoding over the all-FREE base recovers the allocation.

@@ -661,12 +661,7 @@ impl Spa {
 
         // ── Open the vdevs (children before parents) ─────
         for i in (0..vdevs.len()).rev() {
-            match vdev_open(&vdevs[i], psizes[i]) {
-                Ok(()) => {}
-                Err(e) => {
-                    return Err(e);
-                }
-            }
+            vdev_open(&vdevs[i], psizes[i])?;
         }
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
@@ -747,7 +742,7 @@ impl Spa {
                 if c_root.is_hole() {
                     return Err(Error::PoolNotFound);
                 }
-                match DslPool::open_from_c_root(
+                DslPool::open_from_c_root(
                     &label_name,
                     ArcCache::new(arc_target),
                     DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
@@ -756,12 +751,7 @@ impl Spa {
                     data_region_size,
                     c_ashift,
                     c_ms_array,
-                ) {
-                    Ok(dsl) => dsl,
-                    Err(e) => {
-                        return Err(e);
-                    }
-                }
+                )?
             }
         };
         // K4: recover the last-assembled C-visible MOS block offsets from

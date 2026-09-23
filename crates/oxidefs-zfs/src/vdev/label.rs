@@ -489,14 +489,26 @@ fn build_vdev_phys(config: &Nvlist, io_offset: u64) -> Result<Vec<u8>, ZioError>
 
 /// Read the config nvlist from label `l` of a device (XDR decode of `vp_nvlist`).
 ///
-/// Returns `Ok(None)` when the region is zeroed / not a valid config.
+/// Returns `Ok(None)` when the region is zeroed / not a valid config, or when
+/// the region cannot be read (a device too short to hold it): C's
+/// `vdev_label_read` returns `NULL` on read failure, and `spa_tryimport`
+/// skips such labels — a non-pool file in the import directory must not
+/// poison the scan.
 pub fn vdev_label_read_config(
     block: &dyn BlockIo,
     psize: u64,
     l: usize,
 ) -> Result<Option<Nvlist>, ZioError> {
+    // A device shorter than the end-label region cannot hold the trailing
+    // labels (C's wrapped offset there just fails the read → `NULL`).
+    if l >= VDEV_LABELS / 2 && psize < VDEV_LABEL_END_SIZE {
+        return Ok(None);
+    }
     let offset = vdev_label_offset(psize, l) + VDEV_PHYS_OFFSET;
-    let vp = read_region(block, offset, VDEV_PHYS_SIZE)?;
+    let vp = match read_region(block, offset, VDEV_PHYS_SIZE) {
+        Ok(vp) => vp,
+        Err(_) => return Ok(None),
+    };
     let nv_bytes = &vp[..VDEV_PHYS_NVLIST_SIZE as usize];
     // A zeroed (never-initialised) label decodes to nothing.
     if nv_bytes.iter().all(|b| *b == 0) {

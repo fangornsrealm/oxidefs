@@ -156,7 +156,9 @@ pub struct SpaceMapPhys {
     /// `smp_length` — the length of the **entry data** in bytes (grows by 8
     /// per word written, including debug pads; 0 for a fresh unwritten map).
     pub smp_length: u64,
-    /// `smp_alloc` — space allocated from the map (units of `2^sm_shift`).
+    /// `smp_alloc` — space allocated from the map, in **bytes** (C
+    /// `space_map_write` maintains it as `zfs_range_tree_space(rt)`, which is
+    /// byte-based for a metaslab range tree).
     pub smp_alloc: u64,
     /// `smp_pad[5]` — reserved.
     pub smp_pad: [u64; 5],
@@ -766,12 +768,16 @@ impl SpaceMap {
     /// Encode the entries into a packed byte buffer (one/two words each, in
     /// entry order; runs split into encodable chunks; no block padding).
     ///
+    /// Emits only ALLOC entries: the on-disk form is C's **delta log over an
+    /// all-FREE base**, so FREE runs are implicit (the complement of the ALLOC
+    /// runs) and must not be written — see [`Self::encode`].
+    ///
     /// Test helper — for the on-disk encoding (with block-boundary padding
     /// and the phys header) use [`Self::encode`].
     #[must_use]
     pub fn encode_entries(&self) -> Vec<u8> {
         let mut v = Vec::new();
-        for e in &self.entries {
+        for e in self.entries.iter().filter(|e| e.typ == MapType::Alloc) {
             let w = encode_entry(e);
             v.extend_from_slice(&w[0].to_le_bytes());
             // A two-word entry's second word may legitimately be zero (ALLOC
@@ -788,25 +794,36 @@ impl SpaceMap {
     /// [`SpaceMapPhys`] header (the dnode bonus) together with the packed
     /// entry bytes.
     ///
-    /// C-faithful encoding: runs longer than a single one-word entry holds
-    /// are split into ≤ [`SM_RUN_MAX`]-unit one-word entries (C's default,
-    /// non-`SPACEMAP_V2` form); a two-word entry is emitted only when the
-    /// offset needs 47 bits or the run needs > 15 bits, and a debug pad word
-    /// is inserted before a two-word entry that would otherwise straddle a
-    /// `blocksize`-byte block boundary (C guarantees a two-word entry never
-    /// straddles a block).
+    /// **C-faithful on-disk form:** the space map is a *delta log over an
+    /// all-FREE base* — C's `space_map_load_length(SM_FREE)` pre-adds the whole
+    /// `[sm_start, sm_start+sm_size)` range as free and then, per entry,
+    /// **adds** FREE runs and **removes** ALLOC runs (a FREE entry overlapping
+    /// the all-free base overflows `sm_size` and trips the `VERIFY` in
+    /// `space_map_load_callback`). So only the ALLOC runs are written (the
+    /// delta relative to the all-free base); the free space is implicit. This
+    /// is exactly symmetric with [`Self::decode`], which applies the entries
+    /// to an all-FREE base. A fully-free map encodes to an empty body
+    /// (`smp_length == 0`), matching C's lazy space-map contract.
+    ///
+    /// Runs longer than a single one-word entry holds are split into ≤
+    /// [`SM_RUN_MAX`]-unit one-word entries (C's default, non-`SPACEMAP_V2`
+    /// form); a two-word entry is emitted only when the offset needs 47 bits
+    /// or the run needs > 15 bits, and a debug pad word is inserted before a
+    /// two-word entry that would otherwise straddle a `blocksize`-byte block
+    /// boundary (C guarantees a two-word entry never straddles a block).
     ///
     /// The header is complete and authoritative: `smp_length` = the byte
-    /// length of the entry data, `smp_alloc` = the allocated space (units of
-    /// `2^shift`), `smp_histogram` = the recomputed free-region histogram.
-    /// (The caller may set `phys.smp_object` to the space-map object id — C
-    /// does so for backwards compatibility; this codec does not know it.)
+    /// length of the entry data, `smp_alloc` = the allocated space in **bytes**
+    /// (`alloc_space` units × `2^shift`, matching C's byte-based
+    /// `zfs_range_tree_space`), `smp_histogram` = the recomputed free-region
+    /// histogram. (The caller may set `phys.smp_object` to the space-map object
+    /// id — C does so for backwards compatibility; this codec does not know it.)
     #[must_use]
     pub fn encode(&self, blocksize: u64) -> (SpaceMapPhys, Vec<u8>) {
         let words_per_block = (blocksize / 8) as usize;
         let mut out = Vec::new();
         let mut in_block = 0usize;
-        for e in &self.entries {
+        for e in self.entries.iter().filter(|e| e.typ == MapType::Alloc) {
             let two_word = !e.fits_1word();
             let max_run = if two_word { SM2_RUN_MAX } else { SM_RUN_MAX };
             let mut off = e.offset;
@@ -834,7 +851,9 @@ impl SpaceMap {
         }
         let mut phys = SpaceMapPhys::zeroed();
         phys.smp_length = out.len() as u64;
-        phys.smp_alloc = self.alloc_space();
+        // C maintains smp_alloc in bytes (zfs_range_tree_space is byte-based
+        // for a metaslab range tree); alloc_space() is in units of 2^shift.
+        phys.smp_alloc = self.alloc_space() << self.shift;
         phys.smp_histogram = self.histogram();
         (phys, out)
     }
@@ -1338,9 +1357,9 @@ mod tests {
         )
         .unwrap();
         let bytes = sm.encode_entries();
-        // ALLOC (vdev set) takes the two-word form; FREE (run 2^15) one word:
-        // 2 + 1 words = 24 bytes.
-        assert_eq!(bytes.len(), 24);
+        // ALLOC (vdev set) takes the two-word form: 2 words = 16 bytes. The
+        // FREE run is implicit over the all-FREE base and is not emitted.
+        assert_eq!(bytes.len(), 16);
         assert_eq!(
             sm_prefix(u64::from_le_bytes(bytes[0..8].try_into().unwrap())),
             3
@@ -1432,7 +1451,9 @@ mod tests {
 
     #[test]
     fn decode_phys_rejects_short_or_misaligned() {
-        let (phys, _) = SpaceMap::new(0, 64, ASHIFT).unwrap().encode(1024);
+        let mut sm = SpaceMap::new(0, 64, ASHIFT).unwrap();
+        sm.alloc(8).unwrap(); // a map with an allocation → smp_length > 0
+        let (phys, _) = sm.encode(1024);
         assert!(matches!(
             SpaceMap::decode_phys(&phys, b"abc", 0, 64, ASHIFT),
             Err(Error::Corrupt)
@@ -1450,7 +1471,8 @@ mod tests {
         // C's default (non-SPACEMAP_V2) encoding splits runs longer than
         // SM_RUN_MAX = 2^15 units into consecutive one-word entries.
         let total = SM_RUN_MAX + 100;
-        let sm = SpaceMap::new(0, total, ASHIFT).unwrap(); // one FREE run
+        let mut sm = SpaceMap::new(0, total, ASHIFT).unwrap();
+        sm.alloc(total).unwrap(); // one ALLOC run of `total` units
         let (phys, body) = sm.encode(1024);
         // Two one-word entries: 2^15 units + 100 units.
         assert_eq!(body.len(), 16);
@@ -1465,8 +1487,8 @@ mod tests {
         sm.alloc(64).unwrap();
         let (phys, body) = sm.encode(4096);
         assert_eq!(phys.smp_length as usize, body.len());
-        assert_eq!(phys.smp_alloc, 64);
-        // One FREE run of 936 units → bucket 9 (2^9 = 512 ≤ 936 < 1024 = 2^10).
+        assert_eq!(phys.smp_alloc, 64 << ASHIFT); // bytes, not units (C parity)
+                                                  // One FREE run of 936 units → bucket 9 (2^9 = 512 ≤ 936 < 1024 = 2^10).
         let h = phys.smp_histogram;
         assert_eq!(h.iter().sum::<u64>(), 1);
         assert_eq!(h[9], 1);
@@ -1493,10 +1515,10 @@ mod tests {
 
     #[test]
     fn encode_pads_two_word_at_block_boundary() {
-        // A one-word entry (ALLOC, 1 unit) immediately followed by a two-word
-        // entry (FREE, run 2^15, vdev set). At a 16-byte block (2 words), the
-        // two-word entry would straddle the boundary, so a debug pad word must
-        // be inserted before it.
+        // A one-word ALLOC entry followed by a two-word ALLOC entry (a vdev id
+        // forces the two-word form). At a 16-byte block (2 words), the two-word
+        // entry would straddle the boundary, so a debug pad word must be
+        // inserted before it.
         let blocksize = 16u64; // 2 words per block
         let sm = SpaceMap::from_entries(
             0,
@@ -1510,15 +1532,15 @@ mod tests {
                     run: 1, // one-word
                 },
                 SpaceMapEntry {
-                    typ: MapType::Free,
-                    vdev: 1, // forces the two-word form
-                    offset: 1,
+                    typ: MapType::Alloc,
+                    vdev: 1,   // forces the two-word form
+                    offset: 5, // non-adjacent to entry 1 → not coalesced
                     run: 1 << 15,
                 },
             ],
         )
         .unwrap();
-        assert_eq!(sm.entries().len(), 2); // not coalesced (different types)
+        assert_eq!(sm.entries().len(), 2); // not coalesced (non-adjacent)
         let (phys, padded) = sm.encode(blocksize);
         // in_block=1 when the two-word entry arrives → 1 pad word inserted → 4 words.
         assert_eq!(padded.len(), 32);
@@ -1526,7 +1548,6 @@ mod tests {
         assert_eq!(phys.smp_length, 32);
         // Round-trips through decode (the debug pad is skipped).
         let rt = SpaceMap::decode_phys(&phys, &padded, 0, 1u64 << 16, ASHIFT).unwrap();
-        assert_eq!(rt.entries().len(), 2);
-        assert_eq!(rt.entries()[1].typ, MapType::Free);
+        assert_eq!(rt.alloc_space(), 1 + (1 << 15));
     }
 }

@@ -1503,11 +1503,23 @@ impl DslPool {
             return Ok(());
         }
         self.mos_root_off = Some(root.blk_dva[0].offset);
-        let os = ObjsetPhys::from_bytes(&self.read_raw(
-            root.blk_dva[0].offset,
-            OBJSET_PHYS_SIZE_V3 as u64,
-            txg,
-        )?);
+        // The `objset_phys_t` and the interior block go through the ARC
+        // (decompress + checksum-verify — the A→B C pools carry LZ4-compressed
+        // roots, whose raw bytes are not a parseable `objset_phys_t`; the
+        // same bookmark keying as [`c_root_superblock`] / the B→A writer).
+        let root_bytes = self
+            .arc
+            .read(
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+                &root,
+                txg,
+                &self.exec,
+            )
+            .map_err(zio_err)?;
+        if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
+            return Err(Error::Corrupt);
+        }
+        let os = ObjsetPhys::from_bytes(&root_bytes);
         let mdn = os.os_meta_dnode;
         if (mdn.dn_nlevels as usize) <= 1 {
             for i in 0..mdn.dn_nblkptr as usize {
@@ -1517,7 +1529,15 @@ impl DslPool {
             // Two levels: the interior block holds the level-0 blkptrs.
             let ind = mdn.blkptr(0);
             self.mos_ind_off = Some(ind.blk_dva[0].offset);
-            let bytes = self.read_raw(ind.blk_dva[0].offset, ind.lsize, txg)?;
+            let bytes = self
+                .arc
+                .read(
+                    Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, 0),
+                    &ind,
+                    txg,
+                    &self.exec,
+                )
+                .map_err(zio_err)?;
             for chunk in bytes.chunks_exact(mem::size_of::<BlkPtrRaw>()) {
                 let bp = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
                 if bp.is_hole() {

@@ -611,12 +611,7 @@ impl Zap {
             Some(b) => b,
             None => os.blocksize(),
         };
-        let block0 = match io.read(&mut os, zap_obj, 0) {
-            Ok(b) => b,
-            Err(e) => {
-                return Err(e);
-            }
-        };
+        let block0 = io.read(&mut os, zap_obj, 0)?;
         let bt = u64::from_le_bytes(
             block0
                 .get(..8)

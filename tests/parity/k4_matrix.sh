@@ -10,11 +10,11 @@
 #   k4child  two children, created in two CLI invocations (reopen path)
 #   k4nest   child + grandchild
 #
-# A→B (C creates → OxideFS imports) is probed informationally at the end:
-# it is known broken ("data corrupt or checksum mismatch") and out of the
-# K4 scope — its result is printed, never counted.
+# A→B (C creates → OxideFS imports) is gated at the end (K9 Work Item C):
+# C writes a file → export → oxide `opool import` + `status` ONLINE +
+# `ofs list` parity → C re-import + cmp (no clobber by the oxide import).
 #
-# All C-side commands are `timeout`-bounded. Pools named k4* only; the
+# All C-side commands are `timeout`-bounded. Pools named k4*/a2b only; the
 # host's other pools are never touched. Teardown on EXIT.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,8 +42,10 @@ check() { # desc expected actual
 CURRENT=""
 teardown() {
     if [ -n "$CURRENT" ]; then
-        "${SUDO[@]}" timeout 15 zpool destroy "$CURRENT" 2>/dev/null || true
+        "${SUDO[@]}" timeout 15 zpool destroy -f "$CURRENT" 2>/dev/null || true
     fi
+    # A→B pool (if a mid-run abort left it imported in C).
+    "${SUDO[@]}" timeout 15 zpool destroy -f a2b 2>/dev/null || true
     "${SUDO[@]}" timeout 15 zfs unmount -a 2>/dev/null || true
 }
 trap teardown EXIT
@@ -149,26 +151,57 @@ run_case k4child data b
 step "k4nest: pool + child + grandchild"
 run_case k4nest data data/nested
 
-# ══════════════════ A→B (informational; known broken) ══════════════════
-step "A→B probe (informational — known broken, not counted): C creates → oxide imports"
+# ══════════════════ A→B (gate; K9 Work Item C) ══════════════════
+step "A→B: C creates → oxide imports (K9 Work Item C gate)"
 A2B=a2b
 V="$WORK/$A2B.img"
 dd if=/dev/zero of="$V" bs=1M count="$VDEV_MB" status=none
-c zpool create -o "altroot=$ALT" "$A2B" "$V"
-c zfs create "$A2B/data"
+c zpool create -o "altroot=$ALT" "$A2B" "$V"; check "zpool create $A2B" 0 "$?"
+c zfs create "$A2B/data"; check "zfs create $A2B/data" 0 "$?"
+echo hello-from-c > "$WORK/$A2B.probe.exp"
 c sh -c "echo hello-from-c > $ALT/$A2B/data/probe.txt"
-c sh -c "cat $ALT/$A2B/data/probe.txt"
-mkdir -p /tmp/k4a2b && cp "$V" /tmp/k4a2b/v.intact
-c zfs unmount "$A2B"
-c zpool export "$A2B"
-printf '    --- oxide import attempt ---\n'
+check "C write $A2B/data/probe.txt" 0 "$?"
+c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
+check "C cmp probe.txt" 0 "$?"
+c zfs unmount "$A2B"; check "zfs unmount $A2B" 0 "$?"
+c zpool export "$A2B"; check "zpool export $A2B" 0 "$?"
+
+step "A→B: oxide import + status + list"
 out="$("$BIN/opool" import "$A2B" -d "$WORK" 2>&1)"; rc=$?
-printf '%s\n' "$out" | sed 's/^/    opool import: /'
-printf '    opool import rc=%d\n' "$rc"
-"$BIN/ofs" list 2>&1 | sed 's/^/    ofs list: /'
-# A→B cleanup (never counted).
-"$BIN/opool" destroy "$A2B" 2>/dev/null || true
-"${SUDO[@]}" timeout 15 zpool destroy "$A2B" 2>/dev/null || true
+[ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
+check "opool import $A2B" 0 "$rc"
+out="$("$BIN/opool" status "$A2B" 2>&1)"
+case "$out" in
+    *ONLINE*) ok "opool status $A2B ONLINE" ;;
+    *) bad "opool status $A2B not ONLINE"; printf '%s\n' "$out" | sed 's/^/    /' ;;
+esac
+out="$("$BIN/ofs" list 2>&1)"
+printf '%s\n' "$out" | sed 's/^/    ofs list: /'
+case "$out" in
+    *"$A2B/data"*) ok "oxide list shows $A2B/data" ;;
+    *) bad "oxide list missing $A2B/data" ;;
+esac
+
+step "A→B: no clobber — C re-imports the pool oxide just opened"
+c zpool import -d "$WORK" -o "altroot=$ALT" "$A2B"; check "C re-import $A2B" 0 "$?"
+# C auto-mounts the datasets on import; unmount (if present) so the mount
+# step is deterministic either way.
+"${SUDO[@]}" timeout 15 zfs unmount "$A2B/data" 2>/dev/null || true
+c zfs mount "$A2B/data"; check "C mount $A2B/data" 0 "$?"
+c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
+check "C cmp probe.txt after oxide import" 0 "$?"
+
+# A→B cleanup.  OxideFS can read a C-origin MOS but not write it (the MOS
+# write path assumes OxideFS's raw dnode layout, not C's packed dnode
+# arrays), so `opool destroy -f` cannot reclaim C's datasets — C destroys,
+# oxide unregisters (registry-only).  rc is captured from the command
+# itself, never from a `| sed` pipeline (sed's rc is always 0).
+step "A→B teardown: C destroys, oxide unregisters"
+c zfs unmount "$A2B/data" 2>/dev/null || true
+c zpool destroy -f "$A2B"; check "C zpool destroy -f $A2B" 0 "$?"
+out="$("$BIN/opool" unregister "$A2B" 2>&1)"; rc=$?
+[ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
+check "opool unregister $A2B" 0 "$rc"
 
 printf '\n════════════ K4 MATRIX: %d passed, %d failed ════════════\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

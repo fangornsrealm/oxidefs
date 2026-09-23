@@ -1764,6 +1764,12 @@ mod k9diag {
     #[test]
     fn decode_a2b_blocks() {
         let img = "/tmp/k9_c_dbg/img/a2b.img";
+        // Host-scratch diagnostic (K9 LZ4 bring-up): skip where the
+        // scratch capture is absent (it is not committed to the tree).
+        if !std::path::Path::new(img).exists() {
+            eprintln!("[K9DIAG] {img} absent — skipping (host-scratch capture)");
+            return;
+        }
         let mut f = std::fs::File::open(img).unwrap();
         let mut bytes = Vec::new();
         use std::io::Read;
