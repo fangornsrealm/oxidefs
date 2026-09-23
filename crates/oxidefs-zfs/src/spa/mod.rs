@@ -89,7 +89,7 @@ use crate::txg::TxgManager;
 use crate::vdev::label::{
     vdev_config_generate, vdev_config_sync, vdev_label_clear, vdev_label_init,
     vdev_label_read_best_config, vdev_mos_config_generate, vdev_uberblock_load, Uberblock,
-    POOL_STATE_ACTIVE, POOL_STATE_EXPORTED,
+    POOL_STATE_ACTIVE, POOL_STATE_DESTROYED, POOL_STATE_EXPORTED,
 };
 use crate::vdev::{
     vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE, VDEV_LABEL_START_SIZE,
@@ -501,8 +501,10 @@ impl Spa {
     /// Check-free by design: no guid verification, no rename, and the
     /// ACTIVE-state gate is bypassed — this is the re-import fast path
     /// (the bridge has already committed to this pool; C's registered-pool
-    /// open never requires `-F`). Use [`Self::import_opts`] for the
-    /// `zpool import` option surface.
+    /// open never requires `-F`). A `POOL_STATE_DESTROYED` pool is
+    /// refused on **every** path (C never re-imports a destroyed pool
+    /// except via `zpool import -Df`, which is unsupported). Use
+    /// [`Self::import_opts`] for the `zpool import` option surface.
     pub fn import(leaves: Vec<(String, Arc<dyn BlockIo>, u64)>) -> OxideResult<Spa> {
         Self::import_opts(leaves, None, None, true)
     }
@@ -529,6 +531,14 @@ impl Spa {
                 Some(config) => config,
                 None => continue,
             };
+            // C `zpool import` never lists a destroyed pool as a
+            // candidate (only `zpool import -Df` sees it, which this
+            // probe has no surface for) — skip it, so a pool C
+            // `zpool destroy`ed stays out of the scan (C: "no pools
+            // available to import").
+            if config.get_u64("state") == Some(POOL_STATE_DESTROYED) {
+                continue;
+            }
             // A parsable pool config carries both (C `spa_tryimport`
             // nvlist: `POOL_NAME` + `pool_guid`); a partial one is not a
             // candidate.
@@ -569,7 +579,9 @@ impl Spa {
     /// # Errors
     ///
     /// - [`Error::PoolNotFound`] — no parsable pool on the first device
-    ///   (the caller probes with [`Self::tryimport`]);
+    ///   (the caller probes with [`Self::tryimport`]), or the label says
+    ///   `POOL_STATE_DESTROYED` (C never imports a destroyed pool on the
+    ///   non-`-D` path, regardless of `force`);
     /// - [`Error::InvalidArgument`] — a guid mismatch or a bad rename;
     /// - [`Error::TemporarilyUnavailable`] — the labels say ACTIVE and
     ///   `force` is false (EBUSY, C's "use -F");
@@ -608,6 +620,16 @@ impl Spa {
         // the sanctioned path).
         if !force && config.get_u64("state") == Some(POOL_STATE_ACTIVE) {
             return Err(Error::TemporarilyUnavailable);
+        }
+
+        // C `zpool destroy` stamps `POOL_STATE_DESTROYED` in the surviving
+        // labels and frees the MOS objects; C's `zpool import` refuses
+        // such a pool on every non-`-D` path (the userland state filter,
+        // and `vdev_validate`'s `state != POOL_STATE_ACTIVE` gate —
+        // EBADF). `-Df` (verbatim import) is unsupported here, so a
+        // destroyed pool never imports — even with `force`.
+        if config.get_u64("state") == Some(POOL_STATE_DESTROYED) {
+            return Err(Error::PoolNotFound);
         }
 
         // The namespace name (C's `newname`): the rename, or the label's.
@@ -2208,6 +2230,51 @@ mod tests {
         // ...and the pool still imports (the plain fast path is check-free).
         let imported = Spa::import(vec![("exp2".to_string(), dev, PSIZE)]).unwrap();
         assert_eq!(imported.state, SpaState::Open);
+    }
+
+    /// C `zpool destroy` stamps `POOL_STATE_DESTROYED` in the surviving
+    /// labels and frees the MOS objects; C's `zpool import` refuses such
+    /// a pool on every non-`-D` path (userland state filter +
+    /// `vdev_validate`'s `state != POOL_STATE_ACTIVE` gate), and the
+    /// scan never lists it. So: import is refused with or without force,
+    /// and the probe returns no candidate.
+    #[test]
+    fn destroyed_labels_are_never_importable() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        Spa::create(
+            "gone",
+            vec![("gone".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        // Simulate C `zpool destroy`: re-stamp the labels DESTROYED
+        // (state 2), everything else left intact.
+        let config = vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .unwrap();
+        let mut config = config;
+        config.set_u64("state", POOL_STATE_DESTROYED);
+        for l in 0..crate::vdev::VDEV_LABELS {
+            crate::vdev::label::vdev_label_write_config(dev.as_ref(), PSIZE, l, &config).unwrap();
+        }
+
+        // Import is refused — even with force (C's `-Df` verbatim import
+        // is the only path that sees a destroyed pool; unsupported here).
+        let leaves = || vec![("gone".to_string(), dev.clone(), PSIZE)];
+        assert!(matches!(
+            Spa::import_opts(leaves(), None, None, false),
+            Err(Error::PoolNotFound)
+        ));
+        assert!(matches!(
+            Spa::import_opts(leaves(), None, None, true),
+            Err(Error::PoolNotFound)
+        ));
+        // And the scan never lists the pool (C: "no pools available
+        // to import").
+        assert!(Spa::tryimport(vec![("gone".to_string(), dev, PSIZE)])
+            .unwrap()
+            .is_empty());
     }
 
     /// C `zpool export` → `txg_wait_synced`: the export's flush commits

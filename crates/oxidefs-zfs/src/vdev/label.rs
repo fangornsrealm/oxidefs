@@ -115,6 +115,11 @@ pub const POOL_STATE_ACTIVE: u64 = 0;
 /// `pool_state_t::POOL_STATE_EXPORTED` (`include/sys/fs/zfs.h`).
 pub const POOL_STATE_EXPORTED: u64 = 1;
 
+/// `pool_state_t::POOL_STATE_DESTROYED` (`include/sys/fs/zfs.h`):
+/// C `zpool destroy` stamps it in the surviving label and frees the
+/// pool's MOS objects.
+pub const POOL_STATE_DESTROYED: u64 = 2;
+
 // MMP bit-field helpers (non-multihost pools leave `ub_mmp_config == 0`).
 const MMP_INTERVAL_VALID: u64 = 0x01;
 const MMP_SEQ_VALID: u64 = 0x02;

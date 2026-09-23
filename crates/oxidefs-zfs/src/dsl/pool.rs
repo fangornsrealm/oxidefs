@@ -1620,6 +1620,13 @@ impl DslPool {
         bp.compress = ZioCompress::Off.as_u8();
         bp.type_ = type_;
         bp.level = level;
+        // Klaras requires every non-embedded blkptr to carry a non-zero birth
+        // (`BP_GET_PHYSICAL_BIRTH` = `blk_birth_word[0] ? [0] : [1]` is asserted
+        // non-zero in `arc.c:1097 buf_hash_insert` when a block is read). For a
+        // fresh (non-dedup, non-rewrite) write the physical birth is 0 and the
+        // logical birth is the allocating txg — set `blk_birth_word[1]` = txg
+        // (guarding a degenerate txg 0 to a valid 1).
+        bp.birth_word = [0, txg.0.max(1)];
         self.arc
             .write(zb, &bp, data, txg, &self.exec)
             .map_err(zio_err)

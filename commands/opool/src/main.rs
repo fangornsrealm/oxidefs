@@ -737,6 +737,11 @@ fn cmd_import(
             Err(e) => {
                 let subject = name.map_or(String::new(), |n| format!("'{n}'"));
                 let msg = match &e {
+                    // C `zpool import` (list mode, no pool found):
+                    // "no pools available to import".
+                    Error::PoolNotFound if name.is_none() => {
+                        "no pools available to import".to_string()
+                    }
                     Error::PoolNotFound => {
                         format!("cannot import {subject}: no such pool available")
                     }

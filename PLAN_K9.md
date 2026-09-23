@@ -3,15 +3,20 @@
 > One part of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §7-K9).
 > **Prerequisite: K8a green** (`PLAN_K8.md` §2 — the on-disk MOS: `objset_phys_t` +
 > ZAPs + `ub_rootbp`). K9 re-lays the **space model** on top of that C-shaped MOS and
-> makes the **import** path read C's real pool state; K8a alone is **not** enough (§1).
+> makes the **import** path read C's real pool state.
 > **Target reference:** the C ZFS on this host is the **Klaras fork** at
-> `/ssd/src/rust/zfs/` (sibling — read via `terminal`, not `read_file`/`grep`). The
-> K0–K8 plans call this interop partner "OpenZFS"; below it is **C**.
+> `/ssd/src/rust/zfs/` (sibling — read via `terminal`, not `read_file`/`grep`).
 > **Directions:** **A→B** = C creates → OxideFS imports/uses; **B→A** = OxideFS
 > creates → C imports/uses.
 > **Hard requirement (user, 2026-09-20):** *"We cannot allow a disparity of the
 > on-disk-format between OpenZFS and OxideFS."* Both A→B and B→A must work with **zero
 > on-disk divergence** (no double-allocation, no id collision).
+>
+> **Status line (audit 2026-09-23): K9 items 1–5 are IMPLEMENTED and most interop
+> gates pass; two live defects remain — a B→A destroy-after-C-destroy regression
+> (G1), invalid mount/I/O evidence in the current session (G2), plus the A→B
+> write path and id-hole-reuse parity (G3/G4).** `cargo test --workspace` green
+> (704 in `oxidefs-zfs`). k4 matrix: 56 pass / 9 fail — see §4.
 
 **Phase goal / scope**
 - Make OxideFS's **space accounting and id allocation** a genuine C-compatible
@@ -27,75 +32,77 @@
 ## 0. Discovery — there is no "C superblock" to port
 
 The task was phrased as "port a C superblock." Investigation (verified against the
-Klaras tree) shows that framing is wrong in a way that changes the work:
+Klaras tree; re-verified in the 2026-09-23 audit) shows that framing is wrong in a way
+that changes the work:
 
-- **C has no `dmu_superblock_t`.** `grep -rn dmu_superblock_t` over the tree finds
-  nothing; the single pool-superblock blob (magic `0x61356572`) **does not exist**.
-  Pool state is **distributed** (ZFS 2.x-style): `vdev_label_t.lb_uberblock.ub_rootbp`
-  → the MOS `objset_phys_t` (root of the MOS `objset_t`) → the MOS dnode array → the
-  **pool-directory ZAP at MOS object 1** (`DMU_POOL_DIRECTORY_OBJECT = 1`,
-  `include/sys/dmu.h:382`) keyed by `root_dataset` (`:388`), `free_bpobj` (`:406`),
-  `com.delphix:obsolete_bpobj` (`:412`) → the special dirs (MOS/origin/free/leak) →
-  datasets. See `dsl_pool.c:190-230` (`dp_meta_rootbp = *spa_get_rootblkptr(spa)`).
+- **C has no `dmu_superblock_t`.** The single pool-superblock blob (magic
+  `0x323134554D44584F`) **does not exist in C**. Pool state is **distributed**
+  (ZFS 2.x-style): `vdev_label_t.lb_uberblock.ub_rootbp` → the MOS `objset_phys_t`
+  (root of the MOS `objset_t`) → the MOS dnode array → the **pool-directory ZAP at
+  MOS object 1** (`DMU_POOL_DIRECTORY_OBJECT = 1`, `include/sys/dmu.h:382`) keyed by
+  `root_dataset` (`:388`), `free_bpobj` (`:406`), `com.delphix:obsolete_bpobj`
+  (`:412`) → the special dirs (MOS/origin/free/leak) → datasets.
 - **The space allocator is a metaslab array backed by per-metaslab space-map objects
-  in the MOS** — not a single in-pool allocator. Geometry: `ms_count = asize >>
-  ms_shift` (`vdev.c:2981`); defaults `zfs_vdev_default_ms_shift=29`,
-  `zfs_vdev_default_ms_count=200`, `zfs_vdev_min_ms_count=16` (`vdev.c:90-99`).
-  Persisted in the **vdev label config nvlist**: `metaslab_array` / `metaslab_shift`
-  (`fs/zfs.h:862-863`), plus `com.klarasystems:vdev_zap_root` /
-  `com.delphix:vdev_zap_top` (`fs/zfs.h:983-984`). `metaslab_array` is a **MOS
-  object** whose entry `m` is the space-map object id for metaslab `m`. **Space maps
-  are created lazily** — a fresh pool may have *zero* space maps; an importer must
-  treat the vdev as all-free.
-- **"Next object"/"next dataset" is *derived*, not stored.** Object allocation is a
-  **dnode-slot free-tree scan** of the dnode array (`dmu_object.c:48+`,
-  `dnode_next_offset(..., DNODE_FIND_HOLE, ...)`), not a stored counter. The counters
-  OxideFS keeps in `DmuSuperblock` (`next_objset_id`, `objsets[].objects`) have **no
-  on-disk counterpart in C** and must be **recomputed** by scanning the MOS dnode
-  array at import.
+  in the MOS.** Geometry: `ms_count = asize >> ms_shift`; defaults shift=29,
+  count=200, min=16, count cap 2^17 (`vdev.c:90-99`, `vdev_metaslab_size`
+  `vdev.c:2975-3035` — both re-verified 2026-09-23). Persisted in the **vdev label
+  config nvlist**: `metaslab_array` / `metaslab_shift` (`fs/zfs.h:862-863`).
+  `metaslab_array` is a **MOS object** whose entry `m` is the space-map object id for
+  metaslab `m`. **Space maps are created lazily** — a fresh pool may have *zero*
+  space maps; an importer must treat the vdev as all-free.
+- **"Next object" is *derived*, not stored.** C's `dmu_object_alloc_impl`
+  (`module/zfs/dmu_object.c:48+`, re-read 2026-09-23) is a per-CPU chunk allocator
+  over `os->os_obj_next_chunk` that scans the dnode array for **sparse blocks** —
+  it **reuses holes** left by destroyed objects. The counters OxideFS keeps in
+  `DmuSuperblock` (`next_objset_id`) have **no on-disk counterpart in C** and must be
+  **recomputed by scanning** the MOS dnode array at import.
 
 **Consequence:** K9 is not a struct port. It is (a) an **import path** that reads C's
 distributed pool state, and (b) a **space-model replacement** — metaslab + space-map —
-shared by create, alloc/free, and sync, so OxideFS and C agree on what is allocated
-and what the next id is. The "C-superblock" in the task is really the **uberblock +
-MOS root + pool-dir ZAP**, most of which OxideFS already reads/writes (K8a); what's
-missing is the space model and the A→B read path.
+shared by create, alloc/free, and sync. Most of that is now **done** (§3 status);
+what remains is the A→B *write* path, id-hole parity, and two live defects (§3.7+).
 
-> **Already in place (do not re-build):** a C-shaped `ObjsetPhys` (`dmu/objset.rs`,
-> first field `os_meta_dnode`, no `os_magic`/`os_version` — matches Klaras
-> `dmu_objset.h:80-95`); a working `open_new_layout` dir-tree reader (`dsl/pool.rs`)
-> and `assemble_mos_root` C-MOS writer; matching **label geometry** (4 MiB data start
-> — `vdev/label.rs`, `VDEV_BOOT_SIZE=7<<19`); implemented **LZ4 + Fletcher4** codecs
-> (the C MOS root is exactly that — §1 data point); and an **unwired, in-memory**
-> `metaslab` module (`metaslab/mod.rs`, `METASLAB_REGION_SIZE=256 MiB`). The main new
-> work is the **space-map persistence + metaslab rewiring + A→B import + id-by-scan**.
+> **Why the formats differed at all (the original question):** OxideFS was built
+> with its own self-contained pool model — a single `DmuSuperblock` blob at pool
+> offset 0 holding pool state + a bump allocator (`DmuSpace`) — instead of ZFS's
+> distributed model. K0–K8a fixed the *shape* (label geometry, MOS root, codecs,
+> `ObjsetPhys`); K9 items 1–5 fixed the *space model and state paths*. The residual
+> disparities are the ones in §3.7–§3.9, not the shape.
 
 ---
 
-## 1. Why K8a alone is not enough (the two gaps, precisely)
+## 1. The two original gaps — resolution status (2026-09-23)
 
-**A→B is broken at superblock read, not MOS restore.** `DslPool::open`
-(`dsl/pool.rs:834`) calls `read_superblock` (`:2255`) →
-`DmuSuperblock::deserialize` — but C **never writes** OxideFS's `DmuSuperblock` (magic
-`0x323134554D44584F`, `dmu/space.rs:40`) at pool offset 0 (`SUPERBLOCK_OFFSET=0`,
-`space.rs:65`). Deserialization returns `Corrupt`. This is **earlier** than the
-`restore_mos_offsets` path the prior handoff hypothesized — that hypothesis is **wrong**;
-the failure is the superblock read itself.
+**Gap 1 — A→B import (originally: broken at `read_superblock`).**
+✅ **Resolved (read path).** `DslPool::open_impl` now falls back from the legacy
+superblock read to the C state path when the OxideFS blob is absent (a C pool never
+has one): `Spa::import_opts` (`spa/mod.rs:714+`) passes the label's `ub_rootbp` +
+`vdev_size` + `ashift` + `metaslab_array`; `DslPool::open_from_c_root` →
+`c_root_superblock` (`dsl/pool.rs:2762`) follows `ub_rootbp` through the ARC (LZ4
+decompress + Fletcher4 verify), parses `objset_phys_t` (type 1 = meta), walks the
+dnode array (32 dnodes / 16 KiB block, `dn_extra_slots` honored), builds the object
+registry + `c_views` (slot-in-array-block), and decodes each metaslab's space map to
+seed the metaslab group. K4-matrix A→B gate passes (§4).
+⚠️ **But A→B is read-only** (§3.7, G3).
 
-**B→A has a latent double-allocation hazard.** OxideFS writes a C-shaped MOS
-(`assemble_mos_root`, `dsl/pool.rs:997`) so C *can* import it — but its durable space
-lives in `DmuSuperblock.space` (`DmuSpace` bump+free-list, `space.rs:80-90`), which
-**C's metaslab cannot see**. C derives free space from the metaslab array + space maps
-(absent/zero for an OxideFS pool) → C believes the whole vdev is free → any C write
-**collides with OxideFS's allocations**. This violates the hard requirement.
+**Gap 2 — B→A double-allocation hazard (originally: latent).**
+✅ **Resolved.** OxideFS C-model pools allocate through the metaslab group
+(`DmuSuperblock::alloc_block`/`free_block` route to `c_space` when set), persist the
+space maps + `metaslab_array` object on sync (`sync_space_maps`, fixed-point loop),
+stamp `metaslab_array`/`metaslab_shift`/`ashift`/`asize` into the label config
+(`vdev/label.rs::node_config`), and the `DmuSuperblock` blob is **inert** on
+C-model pools (`persist` no-ops when `c_space` is set — C allocates from asize 0 up,
+so a blob at offset 0 would clobber live C space). Live C-side evidence:
+`zdb_ctest.txt` — C imported an OxideFS pool and reports **3 metaslabs**
+(`metaslab shift 24`) with **space-map objects 67/69/70** and the `ms_unflushed_phys`
+deferred surface.
+✅ **B→A teardown after a C destroy is now correct** (§3.8, G1 done 2026-09-23).
 
 **Live-oracle data point** (`mos_deep.py` on a real C pool, `/tmp/cpool/p.img`): best
 uberblock `slot=10 txg=10 ver=5000`; `ub_rootbp`: **level=0, type=11
 (`DMU_OT_OBJSET`), checksum=7 (Fletcher4), compress=15 (LZ4)**,
-`dva0: vdev=0 off=0x23800 asize=0x200`. So an A→B import must (1) **follow
-`ub_rootbp`** (not assume offset 0), (2) **decompress LZ4** and **verify Fletcher4**
-on the MOS root, (3) tolerate the root being an `objset_phys_t` block at a
-non-trivial offset.
+`dva0: vdev=0 off=0x23800 asize=0x200`. The A→B import now satisfies all three
+consequences of that data point.
 
 ---
 
@@ -104,134 +111,213 @@ non-trivial offset.
 Everything OxideFS must match, with C anchors. *(All C paths under
 `/ssd/src/rust/zfs/`.)*
 
-| Concern | C layout | Anchor |
-|---|---|---|
-| Pool state | uberblock `ub_rootbp` → MOS `objset_phys_t` → dnode array → **pool-dir ZAP (MOS obj 1)** `root_dataset`/`free_bpobj`/`com.delphix:obsolete_bpobj` → special dirs → datasets | `dmu.h:382-412`; `dsl_pool.c:190-230` |
-| Objset root | `objset_phys_t`: `os_meta_dnode` first, then `os_zil_header`, `os_type`, MACs, dnode phys ×3 — **identical to OxideFS `ObjsetPhys`** | `dmu_objset.h:80-95` |
-| Space-map header | `space_map_phys_t { smp_object(u64, b/c), smp_length(u64), smp_alloc(i64), smp_pad[5], smp_histogram[32] }`; `SPACE_MAP_SIZE_V0 = 3·u64` (b/c) | `space_map.h:58-84` |
-| Space-map entry | `maptype_t { SM_ALLOC=0, SM_FREE=1 }`; `sme_{type, vdev(u32), offset(u64, units 2^sm_shift), run(u64, ≤2^36)}` + memory-only `sme_txg/sme_sync_pass` | `space_map.h:143-160` |
-| Entry bit-pack | **1-word:** `\|0\| offset(47b) \| type(1b) \| run(15b) \|`; **2-word:** word0 `\|11\| pad(2b) \| run(36b) \| vdev(24b) \|`, word1 `\|type(1b) \| offset(63b) \|`; **debug:** `\|10\| act(2b) \| syncpass(10b) \| txg(50b) \|`; 2-word never straddles a block (pad with a debug entry) | `space_map.h:110-140` |
-| Metaslab geometry | `ms_count = asize >> ms_shift`; `ms_shift` from `vdev_metaslab_size`; defaults shift=29, count=200, min=16; `sm_shift = vdev_ashift` | `vdev.c:90-99, 2981-3030`; `space_map.c:61` |
-| Metaslab persistence | label config `metaslab_array`/`metaslab_shift`; `metaslab_array` = MOS object, entry `m` = space-map obj id for metaslab `m`; **space maps created lazily (fresh pool → zero maps)** | `fs/zfs.h:862-863`; `vdev.c:1691-1703` |
-| Id allocation | **derived**: dnode-slot free-tree scan of the dnode array (used dnodes ⇒ used ids) | `dmu_object.c:48+` |
-| Label geometry | `VDEV_BOOT_SIZE = 7<<19` (3.5 MiB); data start = 2·256 KiB + 3.5 MiB = **4 MiB** | `vdev_impl.h:549-559` |
-| Codec (MOS root) | **LZ4 (compress=15) + Fletcher4 (checksum=7)** — both implemented in OxideFS | `zio.h:95-146` |
-
-> **Correction to the prior handoff:** the `space_map_phys_t` layout above is the
-> **standard** OpenZFS space-map header — it is **not** a Klaras-specific deviation,
-> it matches upstream OpenZFS. The real OxideFS-vs-C disparity is that OxideFS's
-> `DmuSpace` is **not a space map at all** (a bump cursor + first-fit free list) and
-> OxideFS's pool has **no `metaslab_array` / per-metaslab space-map objects** today.
-> That is the gap K9 closes.
+| Concern | C layout | Anchor | OxideFS |
+|---|---|---|---|
+| Pool state | uberblock `ub_rootbp` → MOS `objset_phys_t` → dnode array → **pool-dir ZAP (MOS obj 1)** `root_dataset`/`free_bpobj`/`com.delphix:obsolete_bpobj` → special dirs → datasets | `dmu.h:382-412`; `dsl_pool.c` | ✅ read (`c_root_superblock`); ⚠️ write only for OxideFS-origin MOS |
+| Objset root | `objset_phys_t`: `os_meta_dnode` first, then `os_zil_header`, `os_type`, MACs, dnode phys ×3 | `dmu_objset.h:80-95` | ✅ `dmu/phys.rs::ObjsetPhys` |
+| Space-map header | `space_map_phys_t { smp_object(u64,b/c), smp_length(u64), smp_alloc(i64), smp_pad[5], smp_histogram[32] }`; `SPACE_MAP_SIZE_V0 = 3·u64` | `space_map.h:58-84` (re-verified) | ✅ `dmu/spacemap.rs::SpaceMapPhys` (320 B + 24 B V0) |
+| Space-map entry | `maptype_t { SM_ALLOC=0, SM_FREE=1 }`; `sme_{type, vdev(u32), offset(u64, 2^sm_shift units), run(u64, ≤2^36) }` | `space_map.h:143-160` | ✅ `dmu/spacemap.rs` (1-word / 2-word / debug, delta-log decode) |
+| Entry bit-pack | 1-word `\|0\| offset(47b) \| type(1b) \| run(15b) \|`; 2-word word0 `\|11\| pad(2b) \| run(36b) \| vdev(24b) \|`, word1 `\|type(1b) \| offset(63b) \|`; debug `\|10\| act(2b) \| syncpass(10b) \| txg(50b) \|`; 2-word never straddles a block | `space_map.h:110-140` (re-verified) | ✅ encode/decode identity + edge tests |
+| Metaslab geometry | `ms_count = asize >> ms_shift`; defaults shift=29, count=200, min=16, cap 2^17, shift ∈ [16,34] | `vdev.c:90-99, 2975-3035` (re-verified) | ✅ `vdev/mod.rs::metaslab_shift_for` — **plus a Klaras deployed-binary floor of shift 24 (16 MiB metaslabs)** not present in the stock source in-tree (observed via live `zdb`: "metaslab shift 24" on a 48 MiB pool; unit-tested vs the live module in `metaslab_shift_matches_live_module`) |
+| Metaslab persistence | label config `metaslab_array`/`metaslab_shift`; `metaslab_array` = MOS object, entry `m` = space-map obj id; **lazy (fresh pool → zero maps)** | `fs/zfs.h:862-863`; `vdev.c` | ✅ `vdev/label.rs::node_config` + `sync_space_maps` |
+| Id allocation | **derived**: sparse-block scan of the dnode array (`dmu_object_alloc_impl` — reuses holes) | `module/zfs/dmu_object.c:48+` (re-verified) | ⚠️ import seeds `max_objid + 1` (`c_root_superblock`); runtime counter — **no hole reuse** (G4) |
+| Label geometry | `VDEV_BOOT_SIZE = 7<<19`; data start = 2·256 KiB + 3.5 MiB = **4 MiB** | `vdev_impl.h:549-559` | ✅ `vdev/label.rs` |
+| Pool state enum | `POOL_STATE_ACTIVE=0, POOL_STATE_EXPORTED=1, POOL_STATE_DESTROYED=2` — C **refuses to import** state≠{ACTIVE,EXPORTED} (except `-Df` verbatim) | `include/sys/fs/zfs.h:1070-1077` (verified 2026-09-23) | ✅ ACTIVE gated (EBUSY, `-F` override) + DESTROYED unconditionally refused (`PoolNotFound`, even with force) + DESTROYED hidden from the scan (G1, 2026-09-23) |
+| Codec (MOS root) | **LZ4 (compress=15) + Fletcher4 (checksum=7)** | `zio.h:95-146` | ✅ implemented; **Klaras addition: every non-embedded blkptr must carry a non-zero birth** (`BP_GET_PHYSICAL_BIRTH` asserted in `arc.c`) — patched 2026-09-23 in `dmu/dnode.rs` + `dsl/pool.rs` (**uncommitted — commit it**) |
 
 ---
 
-## 3. Work items (in order)
+## 3. Work items — status (audit 2026-09-23) + remaining work
 
-Order matters: **A+B** build the model, **C** reads it, **D** fixes ids, **E** writes
-it, **F** aligns the region. Each ships with a unit test and an oracle cross-check.
+Items 1–5 are **implemented and committed** (git: `bedc9ea` "Implmented K9 Item 1
+and Item 2", `2f3cfba` K4 A→B import fix, plus `spa`/`dsl`/`vdev` wiring). **G1 is
+done (2026-09-23, uncommitted — §3.8).** The remaining work is **G2–G5** below,
+in priority order (G2 first: it invalidates the current I/O evidence).
 
-### 3.1 A — Space-map codec (new: `dmu/spacemap.rs`)
-- Decode/encode `space_map_phys_t` (§2 header) and the 1-word / 2-word / debug entry
-  packing with `SM_ALLOC`/`SM_FREE`; offsets & runs in units of `2^sm_shift`
-  (`sm_shift = vdev_ashift`). `SPACE_MAP_SIZE_V0` (24 B) read/write for b/c; maintain
-  the 32-bucket histogram on alloc/free.
-- Cover: `SM_ALLOC`/`SM_FREE` tags; `sme_vdev` ≤ 2^24-1 / `SM_NO_VDEVID`; 2-word
-  no-straddle + debug-entry padding; run/offset bit-field boundaries.
-- **Verify:** encode→decode identity unit tests + tag/run/offset edge cases; a
-  **golden decode** of a real C space-map object (extract via `mos_deep.py`) matching
-  a hand computation.
+### 3.1 Item 1/A — Space-map codec — ✅ DONE
+`dmu/spacemap.rs` (~1.4 kloc): `SpaceMapPhys` (320 B) + `SPACE_MAP_SIZE_V0` (24 B)
+read/write, 1-word / 2-word / debug entry packing, length-driven delta-log decode
+(a zero word is a valid `SM_ALLOC @ 0, run 1` entry — C `space_map.c`), histogram
+maintenance, `decode_phys` truncating to `smp_length`. Tests: encode/decode identity,
+2-word entries, zero-word, physical truncation, `alloc_region` (C `metaslab_claim`).
 
-### 3.2 B — Metaslab layer (extend `metaslab/`)
-- Build the real `Metaslab`/`MetaslabGroup` on the 3.1 model: derive geometry from the
-  label config `metaslab_shift`/`asize` (`vdev.c:2981-3030`); load the
-  `metaslab_array` MOS object (entry `m` → space-map object id) and open each
-  metaslab's space map via the 3.1 codec.
-- `alloc`/`free` translate to space-map `ALLOC`/`FREE` entries. **Tolerate zero space
-  maps** (fresh pool): treat the vdev as all-free and create the space map on first
-  allocation (the `metaslab.c` lazy-open contract). Weighted allocation policy is
-  optional — MVP "lowest metaslab with space" is acceptable as long as it never
-  diverges from C on **what is allocated** (see the §3.6 offset note).
-- **Verify:** alloc/free on an empty metaslab → a space-map object with the right
-  `ALLOC` entries; re-import sees the same allocation (round-trip, §4).
+### 3.2 Item 2/B — Metaslab layer — ✅ DONE
+`metaslab/mod.rs` (+ `range_tree.rs`): `Metaslab`/`MetaslabGroup` as shared
+mutex-guarded handles over per-metaslab `SpaceMap`s; lazy space-map contract
+(all-free metaslab ⇒ no object, array entry 0); `decode_from_array` /
+`encode_maps`; group `alloc`/`free` counters. MVP policy: lowest metaslab with
+space (C's weighted policy not consulted — acceptable per §2 offset note).
 
-### 3.3 C — Import path A→B (`spa/mod.rs::import_opts`, `dsl/pool.rs::open`)
-- In `DslPool::open` (`dsl/pool.rs:834`), when `read_superblock` (`:2255`)
-  fails/absent, **fall back to the C state path**: read the best uberblock's
-  `ub_rootbp`, **decompress LZ4 + verify Fletcher4**, read the `objset_phys_t`
-  (type 11), load the MOS dnode array, open the **pool-dir ZAP (obj 1)** for
-  `root_dataset`, open the special dirs, and walk datasets (reuse
-  `open_new_layout`, `dsl/pool.rs:2314`). Load metaslabs/space-maps from the vdev
-  config (§3.2). Retire the *required*-superblock assumption; keep the legacy blob
-  path only as an optional fallback for old OxideFS pools.
-- **Verify:** import a C-created pool (`cpool`-style) → `opool status` **ONLINE**;
-  `zfs list` parity; `dd`/`cmp` on a file; nested datasets (§4).
+### 3.3 Item 3/C — Import path A→B — ✅ DONE (read path)
+`Spa::import_opts` → `DslPool::open_from_c_root` → `c_root_superblock`:
+`ub_rootbp` → ARC read (LZ4+Fletcher4) → `objset_phys_t` (meta) → dnode-array walk
+(levels 1–2, `dn_maxblkid`-bounded, `dn_extra_slots` slot skip) → object registry +
+`c_views` → space-map decode → group seed. K4 A→B gate green (read-only; see G3).
 
-### 3.4 D — Id allocation by dnode-array scan (`dsl/pool.rs`)
-- Replace `mos_next_object` (superblock-derived, `dsl/pool.rs:1442`) with a scan of
-  the MOS dnode array (used dnodes ⇒ used object ids) so the next id matches C's
-  `dmu_object_alloc` free-tree scan (`dmu_object.c:48+`). Same for the dataset/objset
-  id: derive it from the pool-dir ZAP `root_dataset` tree, not
-  `DmuSuperblock.next_objset_id`.
-- **Verify:** after importing a C pool with N objects, OxideFS's next object id == C's
-  (cross-check with `zdb` on the C side).
+### 3.4 Item 4/E — Create/sync parity B→A — ✅ DONE
+`create_with_config` installs the metaslab group (`Objset::set_c_space`), allocates
+the C MOS object id layout (pool dir 1 … config 23 …), `Spa::create` syncs the space
+maps **before** the labels and re-stamps both configs with the real
+`metaslab_array` id; `sync_space_maps` (fixed-point, C `space_map_sync` semantics);
+MOS config-object rewrite after first sync; label config carries
+`metaslab_array`/`metaslab_shift`/`ashift`/`asize` on the top vdev. `DmuSuperblock`
+blob inert on C-model pools.
 
-### 3.5 E — Create/sync parity B→A (`dsl/pool.rs`, `vdev/label.rs`)
-- On `DslPool::create`/`sync` (`dsl/pool.rs:321` / `:2091`), write the **pool-dir ZAP
-  (obj 1)**, the **space maps + `metaslab_array`**, and the **vdev config keys**
-  (`metaslab_array`/`metaslab_shift`/`asize`/`com.delphix:vdev_zap_top`) into the
-  label, and keep `assemble_mos_root` (`:997`) setting `ub_rootbp`. Repoint `Objset`
-  alloc/free (`dmu/objset.rs`) from `DmuSuperblock.space` to the metaslab/space-map
-  layer. **Remove `DmuSuperblock.space` as the durable allocator** (keep the struct
-  only as an optional legacy read, or delete it).
-- **Verify:** `opool create` + dataset write + sync → C `zpool import` **ONLINE** with
-  `zpool status` used/available reflecting the write; a C write then OxideFS re-import
-  shows **no collision** (§4).
+### 3.5 Item 5/F — Allocator region — ✅ DONE
+C-model pools allocate in the C **asize** space (`data_start = 0`, `asize =
+vdev_size`, `metaslab_shift_for(vdev_size)`); legacy `DmuSpace` path retained only
+for pre-K9 OxideFS pools.
 
-### 3.6 F — Reconcile the allocator region (`dmu/space.rs`)
-- OxideFS `DATA_START = 1 MiB` (`space.rs:67`) → effective data start **5 MiB**
-  (4 MiB label-start + 1 MiB), which is *within* C's allocatable span `[4 MiB, asize)`.
-  Align OxideFS's allocatable span to C's `asize` + `metaslab_shift` geometry so the
-  two models cover the **same** bytes (no unallocated gap, no overlap). If the 1 MiB
-  offset is load-bearing for the legacy superblock, keep it only on the legacy path.
-- **Offset note:** a *different allocation offset* between the two engines is
-  acceptable only if **what is allocated** never overlaps and both agree on **free**
-  space; the hard requirement is **no double-allocation**, not byte-identical cursors.
-- **Verify:** after a round-trip, OxideFS free == C free (within `ashift` granularity).
+### 3.6 Klaras-specific hardening — ✅ DONE (**uncommitted**)
+Non-zero blkptr birth (`blk_birth_word[1] = txg`) in `dmu/dnode.rs::sync_block` and
+`dsl/pool.rs` raw-write helper — Klaras `arc.c` asserts
+`BP_GET_PHYSICAL_BIRTH != 0` on read. **Commit these two hunks; the B→A read path
+on this host depends on them.**
+
+### 3.7 G3 (P1, feature) — A→B is read-only; the A→B *write* path is missing
+**Evidence:** k4 matrix A→B gate is deliberately read-only ("OxideFS can read a
+C-origin MOS but not write it"); teardown uses C destroy + `opool unregister`.
+`Objset::write` ends in `write_raw(dn.dnode_offset, 512 B dnode record)` — for an
+imported C pool that offset is a **slot inside a packed 16 KiB dnode-array block**
+(32 dnodes/block), typically LZ4-compressed: a raw slot write corrupts the block,
+and `create_object`/`destroy`/dataset ops on a C pool are unsupported.
+**Work:** dnode write-back = read array block (ARC) → update the slot →
+re-serialize the 32-dnode block → write through the ARC with LZ4+Fletcher4 (same
+bookmark keying as `load_dnode`); `create_object`/free needs a dnode-slot free-list
+view + meta-dnode `dn_maxblkid` maintenance in C form; `dsl` dataset create/destroy
+against the pool-dir ZAP. **Verify:** extend the k4 A→B gate — after `opool import`,
+`ofs create a2b/data2` + write + `opool sync` → C `zpool import` ONLINE → `zfs list`
+shows `a2b/data2` → `dd`/`cmp` both directions; no clobber on a third oxide
+re-import.
+
+### 3.8 G1 (P0, bug) — B→A destroy-after-C-destroy — ✅ DONE (2026-09-23)
+**Repro (verified 2026-09-23, `/tmp/diag_d2`):** oxide `create` → C `import` →
+C `zpool destroy -f` → oxide `opool destroy` ⇒
+`cannot destroy 'd2': not found` (rc=1). oxide-only destroy works (rc=0).
+**Root cause chain (verified):** C's `zpool destroy` **keeps the labels but stamps
+`state: 2` (POOL_STATE_DESTROYED)** and frees the MOS objects (pool dir, space
+maps, `metaslab_array`); C itself then **refuses to import** the pool (`zpool
+import -d` → "no pools available" — confirmed). Klaras's destroy is
+`spa_destroy` → `spa_export_common(POOL_STATE_DESTROYED)` (spa.c:7888) — it has
+**no** `vdev_label_clear` at all; the C import gate is `vdev_validate`'s
+`state != POOL_STATE_ACTIVE` → EBADF (vdev.c:2648) plus the userland filter
+(`zpool import` skips DESTROYED unless `-D`, zpool_main.c:3978). OxideFS's
+`Spa::import_opts` (`spa/mod.rs:607`) only refused `POOL_STATE_ACTIVE`, so a
+DESTROYED pool imported, and `Spa::destroy` → `dsl.sync` → `sync_space_maps`
+read the **freed** `metaslab_array`/space-map objects → `Error::NotFound` → the
+misleading "not found". This was 3 of the 9 matrix FAILs (one per B→A case).
+**Fix (implemented, C-parity):**
+1. `vdev/label.rs`: new `POOL_STATE_DESTROYED: u64 = 2` (C `fs/zfs.h:1072`).
+2. `Spa::import_opts`: refuse `state == POOL_STATE_DESTROYED` → `Error::PoolNotFound`,
+   **unconditional** (applies even with `force` — C's only path is `zpool import
+   -Df` verbatim, unsupported; `Spa::import`'s fast path inherits the gate).
+3. `Spa::tryimport`: DESTROYED candidates are skipped — C's scan never lists
+   them ("no pools available to import").
+4. `spa_engine::spa_destroy_pool`: when the first leaf's best label says
+   DESTROYED, short-circuit — clear the labels on every leaf
+   (`vdev_label_clear`), drop the registry entry, return Ok. **No open, no
+   MOS sync** (the MOS objects are C-freed; reading them is the original bug).
+5. `opool` CLI: list-mode `import` with zero candidates now prints C's exact
+   "no pools available to import" (named mode already matched:
+   "cannot import 'x': no such pool available").
+**Tests added:** `spa::tests::destroyed_labels_are_never_importable` (import
+refused with/without force; scan empty) and
+`oxidefs_fuse::spa_engine::tests::destroy_after_c_destroy_is_idempotent`
+(open refused, scan empty, destroy idempotent, labels wiped, re-create works).
+**Verified live (2026-09-23, `/tmp/g1repro`):** oxide `create g1` → C
+`zpool import -d … g1` (ONLINE) → C `zpool destroy -f g1` → **oxide `opool
+destroy g1` rc=0** (was rc=1); registry `"pools": {}`; all four labels zeroed
+(`zdb -lL` fails to unpack — wiped); C still refuses the image ("no pools
+available to import"); `opool import -d … g2` → "cannot import 'g2': no such
+pool available" (C's exact message). k4 matrix: the 3 `opool destroy` FAILs
+cleared (56/9 → **59/6**; the 6 remaining are G2's environmental
+mount/unmount). `cargo test --workspace` green (705 in `oxidefs-zfs`).
+
+### 3.9 G2 (P0, test-validity) — the matrix's mount/I/O gates are false positives in this session
+**Evidence (verified 2026-09-23):** `zfs mount <ds>` fails on every case with
+"cannot mount …: No such file or directory" (6 of the 9 FAILs are mount/unmount);
+zfsd is not running, `zfs-mount.service` inactive, and **`/proc/fs/zfs` is absent in
+this session** (the zfs VFS is registered in `/proc/filesystems` but its procfs is
+not reachable here — environment state, e.g. after a module reload). Crucially, the
+matrix's "write 4 MiB / read / cmp" checks **still pass** — because the dd lands on
+the **ext4 mountpoint stub directory**, not the ZFS pool. Those PASSes prove
+nothing about ZFS interop. (The "C wrote to an oxide pool" evidence,
+`zdb_ctest.txt` unflushed state, predates this environment state.)
+**Work:** harness preflight in `k4_matrix.sh` (and `import_export.sh`): require
+`test -d /proc/fs/zfs` + a successful scratch `zfs mount`; if unavailable, run the
+mount-dependent gates as **INVALID (report, don't pass)** instead of PASS/FAIL.
+Also make teardown robust to zfsd auto-mount races (check `zfs list -o mounted`
+before `zfs mount`; `zfs unmount` only if mounted).
+**Verify:** with ZFS mounting available, re-run the matrix — the I/O round-trips
+must be re-validated for real (this is the strongest B→A gate and it has not
+actually been exercised in the current session).
+
+### 3.10 G4 (P1, parity) — id allocation must reuse holes (C `dmu_object_alloc`)
+**Current:** `c_root_superblock` seeds `next_objset_id = max_objid + 1`; runtime
+`Objset::next_object` is a monotonic counter. C's `dmu_object_alloc_impl` scans the
+dnode array for **sparse** blocks and **reuses holes** (destroyed objects). After
+importing a C pool with holes, OxideFS hands out different ids than C would
+(divergence of the *id set*, not just the cursor — C re-uses, OxideFS skips).
+**Work:** import seed = highest **used** id + 1 **only if** there are no holes
+below; otherwise hand out the lowest hole first (scan of the `objects` registry,
+which already enumerates used ids from the dnode array). Same for dataset/objset
+ids from the pool-dir ZAP.
+**Verify:** C pool with holes (create 3 objects, destroy 1 middle one, export) →
+oxide `open_from_c_root` → next object id == the hole; cross-check with C's
+`zdb`-derived id map; unit test `import_seeds_next_id_from_holes`.
+
+### 3.11 G5 (P2, optional/deferred)
+- **Deferred / log space-map state:** C's pools carry `ms_unflushed_phys` + log
+  space maps (seen in `zdb_ctest.txt`); OxideFS neither writes nor consumes them.
+  Low risk (C flushes on export) — add a conformance note + a decode-acceptance
+  test, do not implement.
+- **Weighted metaslab allocation:** keep MVP lowest-with-space; the allocation
+  *offset* may differ from C's choice — allowed by the hard requirement (no
+  double-allocation), document it.
+- **Housekeeping:** commit §3.6 hunks; delete/keep-a-changelog note for the
+  `DmuSuperblock.space` legacy path (still needed for pre-K9 pools).
 
 ---
 
-## 4. Checking (green gate)
+## 4. Checking (green gate) — current state per gate
 
 **Gate — K9 is done when ALL of the following hold:**
-1. **A→B import** of a C-created pool: `opool import` → `status` **ONLINE**; `zfs
-   list` field-parity with C's `zfs list`; a written file `dd`/`cmp` matches; nested
-   datasets list correctly. (Reuses `tests/parity/k4_matrix.sh`.)
-2. **B→A write-back:** `opool create` + a dataset write + sync → C `zpool import`
-   **ONLINE**; C `zpool status` used/available reflects the write; a C write then
-   OxideFS re-import shows **no collision**.
+1. **A→B import** of a C-created pool: `opool import` → `status` **ONLINE**;
+   `ofs list` parity; file `dd`/`cmp`; nested datasets. — ✅ **PASSES NOW** (k4
+   matrix A→B section: import/status/list/C re-import/cmp all green). — **BUT**
+   read-only: extend with G3's write gate before calling it done.
+2. **B→A write-back:** `opool create` + write + sync → C `zpool import` ONLINE;
+   C `zpool status` reflects the write; a C write then OxideFS re-import shows no
+   collision. — ⚠️ **PARTIAL:** C import + `zpool status` + list green; the C-side
+   write/read evidence is **invalid in the current session** (G2 — dd hit ext4);
+   `zdb_ctest.txt` (earlier session) shows C *did* allocate through the oxide
+   space maps (space-map objs 67/69/70, `smp_alloc` populated) — re-validate under
+   G2.
 3. **No double-allocation:** across a full A→B→A round-trip, OxideFS's
-   metaslab/space-map allocation == C's (free space matches within `ashift`).
-   (Cross-check `mos_deep.py` + `nvlist_xdr.py` decode of the space-map object vs C's
-   `zdb`.)
-4. **Id parity:** OxideFS next object/dataset id after import == C's (the
-   `dmu_object.c` scan, §3.4).
-5. **`cargo test --workspace` green** — new `dmu/spacemap` codec tests, `metaslab`
-   alloc/free tests, `dsl/pool` import + id-scan tests.
-6. **`tests/parity/k4_matrix.sh` green both backends** — no regression on the existing
-   suite (647 passing as of the prior handoff).
+   metaslab/space-map allocation == C's (free within `ashift`). — ⚠️ **UNVERIFIED**
+   end-to-end (blocked by G2's invalid I/O evidence; G3 required for the A→B half).
+4. **Id parity:** next object/dataset id after import == C's. — ❌ **NOT MET**
+   (G4; `max+1` seed, no hole reuse).
+5. **`cargo test --workspace` green.** — ✅ **PASSES NOW** (705 in `oxidefs-zfs`,
+   0 failures; 2026-09-23 run, incl. the two G1 tests).
+6. **`tests/parity/k4_matrix.sh` green both backends.** — ⚠️ **59 pass / 6 fail**
+   (2026-09-23, post-G1): the only remaining FAILs are `zfs mount` + `zfs
+   unmount` per B→A case (**environmental — G2**: zfsd/procfs down this session;
+   the mount-dependent dd/cmp PASSes behind them are false positives until G2
+   lands). `opool destroy` after C destroy now passes all 3 cases (G1 fixed);
+   A→B section fully green.
 
 **Non-goals / deferred (explicit):** Edonr/Blake3 & Zstd codecs (unless a C pool
-requires them — the MOS root here is LZ4/Fletcher4); log-spacemap / unflushed
-`metaslab_unflushed_phys_t` deferred-state semantics; vdev expand/attach (K7);
-weighted metaslab activation (MVP lowest-with-space). **Do not** "fix" the two
-pre-existing parity nits (ofs REFER `0` vs `0B`; missing `zpool upgrade` banner).
+requires them — the MOS root here is LZ4/Fletcher4); log-spacemap /
+`metaslab_unflushed_phys_t` write-path (G5); vdev expand/attach (K7); weighted
+metaslab activation (G5). **Do not** "fix" the two pre-existing parity nits (ofs
+REFER `0` vs `0B`; missing `zpool upgrade` banner).
 
-**Resolve before finalizing:** confirm the exact `asize` value C records and that a
-fresh C pool's `metaslab_shift`/`metaslab_array` are **always** present in the label
-config (vs lazily created) — decode a fresh C pool's label config nvlist
-(`tests/parity/nvlist_xdr.py` on `cpool`) and read C's config-generation around
-`vdev_config_load` / `vdev_write_label`.
+**Resolved before finalizing (2026-09-23):** the prior "confirm fresh-pool
+`metaslab_shift`/`metaslab_array` presence" question — answered: fresh C pools have
+**zero space maps** (lazy), and the deployed Klaras binary uses the **shift-24
+floor** (not in the stock in-tree source) — OxideFS's `metaslab_shift_for` matches
+the deployed behavior (unit-tested vs the live module).
 
 ---
 
@@ -239,15 +325,17 @@ config (vs lazily created) — decode a fresh C pool's label config nvlist
 
 | Risk | Impact | Mitigation (verify present) |
 |------|--------|------------------------------|
-| **Retiring `DmuSuperblock.space`** re-lays the allocator | old OxideFS pools unreadable; large re-architecture | Keep the legacy-blob read path until A→B + B→A + I01/I02 are green, then deprecate. Gate each work item with the §4 oracles so a half-migrated space model never ships. |
-| **Space-map bit packing is byte-critical** | silent double-allocation / corruption | §3.1 golden-decode of a real C space-map object + encode/decode identity tests; `SPACE_MAP_SIZE_V0` b/c read path; assert 2-word no-straddle + debug padding. |
-| **Offset/id divergence** (not byte-identical cursors) | looks like a disparity but may not be one | Gate on **no double-allocation** + **id parity** (not cursor equality); document that allocation *offset* may differ but the *allocation set* must not overlap. |
-| **Two C engines on one box** | interop flakiness | `swap_backend()` serialized, pool-ownership check before swap, loop-device wipe on cleanup; interop tests run last, root-only (`PLAN_integration_test_harness.md`). |
-| **C reference ≠ upstream OpenZFS** (Klaras fork) | a plan written to upstream ZFS could miss Klaras-specific keys | Every C anchor in §2 is verified against the Klaras tree; `com.klarasystems:vdev_zap_root` / `com.delphix:vdev_zap_top` are Klaras-specific and must be honored in the label. |
+| **Retiring `DmuSuperblock.space`** re-lays the allocator | old OxideFS pools unreadable | Legacy-blob path retained (`persist` active only when `c_space` absent); gate each work item with the §4 oracles. |
+| **Space-map bit packing is byte-critical** | silent double-allocation / corruption | §3.1 golden-decode + encode/decode identity tests (done); the real proof is G2's *valid* I/O re-run — do not trust the current session's I/O PASSes. |
+| **Offset/id divergence** (not byte-identical cursors) | looks like a disparity | Gate on **no double-allocation** + **id parity** (G4), not cursor equality; document that allocation *offset* may differ but the *allocation set* must not overlap. |
+| **Two C engines on one box** | interop flakiness | `swap_backend()` serialized, pool-ownership check, loop-device wipe on cleanup; interop tests last, root-only (`PLAN_integration_test_harness.md`). |
+| **Environment drift hides regressions** (G2's false positives) | a "green" matrix that never touched ZFS | §3.9 preflight gate: ZFS-mount capability check; INVALID (not PASS) when unavailable. |
+| **C reference ≠ deployed C** (Klaras fork; stock source vs deployed binary) | a plan written to source misses deployed behavior | Every C anchor in §2 verified against the tree **and** the live module where they differ (shift-24 floor, non-zero birth assert); prefer *observed* behavior for interop. |
 
 **See also:** `PLAN_K8.md` §2 (K8a — the on-disk MOS K9 builds on),
 `PLAN_integration_test_harness.md` (k4 matrix + I01/I02 execution),
 `PLAN_binary_compatibility.md` (CI re-run of all binary-compat checks),
-`PLAN_K2.md` (gate-3 DISCOVERED/IMPORTED — the MOS gap K8a closes),
-`tests/parity/k4_matrix.sh`, `mos_deep.py`, `nvlist_xdr.py`, `label_compare.py`
-(the A→B / B→A oracles), `PLAN_K0.md`…`PLAN_K7.md` (the phases K9 builds on).
+`PLAN_K2.md` (gate-3 DISCOVERED/IMPORTED), `tests/parity/k4_matrix.sh`,
+`mos_deep.py`, `nvlist_xdr.py`, `label_compare.py` (the A→B / B→A oracles),
+`zdb_ctest.txt` (C-side space-map evidence), `PLAN_K0.md`…`PLAN_K7.md` (the phases
+K9 builds on).

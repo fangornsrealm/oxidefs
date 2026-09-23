@@ -39,7 +39,11 @@ use oxidefs_kernel::sync::Arc;
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_nvpair::Nvlist;
+use oxidefs_zfs::io::ZioError;
 use oxidefs_zfs::spa::Spa;
+use oxidefs_zfs::vdev::label::{
+    vdev_label_clear, vdev_label_read_best_config, POOL_STATE_DESTROYED,
+};
 use oxidefs_zfs::vdev::VdevKind;
 
 use super::engine::{display_mountpoint, hidden_dataset_name, DatasetRow};
@@ -114,6 +118,11 @@ struct SpaRegistry {
 
 fn map_io(_: std::io::Error) -> Error {
     Error::Io
+}
+
+/// Map a ZIO error class to the workspace-wide error.
+fn zio_err(e: ZioError) -> Error {
+    e.to_oxidefs_error()
 }
 
 /// The physical size (bytes) of a real-device vdev: a regular file's length,
@@ -589,17 +598,68 @@ impl SpaPool {
 /// Open a registered pool, destroy it, and unregister it (C
 /// `zpool destroy` end-to-end).
 ///
+/// A pool already destroyed by **C** is completed here instead: C
+/// `zpool destroy` stamps `POOL_STATE_DESTROYED` in the surviving labels
+/// and frees the pool's MOS objects, so it can no longer be imported
+/// (the [`Spa::import_opts`] gate) and a data-layer destroy would read
+/// those freed objects. Destroying it again is therefore idempotent —
+/// the labels are cleared and the registry entry dropped, with no
+/// data-layer work (C itself never re-opens a destroyed pool either;
+/// its second `zpool destroy` is just a namespace lookup miss).
+///
 /// # Errors
 ///
 /// As in [`SpaPool::open`] / [`SpaPool::destroy`], plus [`Error::Io`] on
-/// the registry write.
+/// the registry write or a label clear.
 pub fn spa_destroy_pool(root: &Path, name: &str, force: bool) -> OxideResult<()> {
+    let entry = load_registry(root)
+        .pools
+        .get(name)
+        .cloned()
+        .ok_or(Error::PoolNotFound)?;
+    if entry.vdevs.is_empty() {
+        return Err(Error::PoolNotFound);
+    }
+
+    // C `zpool destroy`'s on-disk signature: a label stamped
+    // `POOL_STATE_DESTROYED`. No open (it would be refused, and reading
+    // the freed MOS objects must not even be attempted).
+    if best_label_config(&entry.vdevs)?
+        .as_ref()
+        .and_then(|c| c.get_u64("state"))
+        == Some(POOL_STATE_DESTROYED)
+    {
+        for path in &entry.vdevs {
+            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+            let psize = device_size(path).map_err(map_io)?;
+            vdev_label_clear(&io, psize).map_err(zio_err)?;
+        }
+        let mut reg = load_registry(root);
+        reg.pools.remove(name);
+        save_registry(root, &reg)?;
+        return Ok(());
+    }
+
     let mut pool = SpaPool::open(root, name)?;
     pool.destroy(force)?;
     let mut reg = load_registry(root);
     reg.pools.remove(name);
     save_registry(root, &reg)?;
     Ok(())
+}
+
+/// The best label config of a registered pool's first leaf (read-only
+/// probe; `Ok(None)` when the labels are blank — a fresh device).
+///
+/// # Errors
+///
+/// [`Error::Io`] when the leaf cannot be opened/read, or a mapped ZIO
+/// error on the label read.
+fn best_label_config(vdevs: &[PathBuf]) -> OxideResult<Option<Nvlist>> {
+    let path = &vdevs[0];
+    let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+    let psize = device_size(path).map_err(map_io)?;
+    Ok(vdev_label_read_best_config(&io, psize).map_err(zio_err)?)
 }
 
 /// Drop a pool's registry entry **without touching its on-disk state** —
@@ -822,6 +882,53 @@ mod tests {
             spa_destroy_pool(&root, "nope", true),
             Err(Error::PoolNotFound)
         ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// G1 (B→A destroy-after-C-destroy): C `zpool destroy` leaves a label
+    /// stamped `POOL_STATE_DESTROYED` (with the MOS objects freed) — the
+    /// pool can no longer be opened or listed, and a second destroy must
+    /// complete idempotently (labels cleared, registry dropped) instead
+    /// of reading the freed objects.
+    #[test]
+    fn destroy_after_c_destroy_is_idempotent() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+
+        // Simulate C `zpool destroy`: re-stamp the labels DESTROYED
+        // (state 2); everything else left intact.
+        {
+            let io = FileBlockIo::open(&dev, BLOCK_SIZE).unwrap();
+            let psize = device_size(&dev).unwrap();
+            let config = vdev_label_read_best_config(&io, psize).unwrap().unwrap();
+            let mut config = config;
+            config.set_u64("state", POOL_STATE_DESTROYED);
+            for l in 0..oxidefs_zfs::vdev::VDEV_LABELS {
+                oxidefs_zfs::vdev::label::vdev_label_write_config(&io, psize, l, &config).unwrap();
+            }
+        }
+
+        // C's on-disk state: re-import is refused, the scan lists nothing.
+        assert!(matches!(
+            SpaPool::open(&root, "spapool"),
+            Err(Error::PoolNotFound)
+        ));
+        assert!(SpaPool::tryimport(&[dev.clone()]).unwrap().is_empty());
+
+        // Our destroy completes the job idempotently: labels wiped,
+        // registry entry dropped — no data-layer work.
+        spa_destroy_pool(&root, "spapool", true).unwrap();
+        assert!(!spa_pool_registered(&root, "spapool"));
+        {
+            let io = FileBlockIo::open(&dev, BLOCK_SIZE).unwrap();
+            let psize = device_size(&dev).unwrap();
+            assert!(vdev_label_read_best_config(&io, psize).unwrap().is_none());
+        }
+        // And the device can host a fresh pool (the labels are gone).
+        SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
 
         fs::remove_dir_all(&root).ok();
     }

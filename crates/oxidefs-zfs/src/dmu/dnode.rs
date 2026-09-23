@@ -1082,6 +1082,10 @@ impl Dnode {
         bp.checksum = ZioChecksum::Fletcher4.as_u8();
         bp.compress = ZioCompress::Off.as_u8();
         bp.level = level as u8;
+        // Klaras requires a non-zero birth on every non-embedded blkptr it
+        // reads (`BP_GET_PHYSICAL_BIRTH` asserted `!= 0` in arc.c); a fresh
+        // write carries the logical birth (txg) in `blk_birth_word[1]`.
+        bp.birth_word = [0, txg.0.max(1)];
         let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
         self.set_block(level, blkid, final_bp);
         Ok(final_bp)
