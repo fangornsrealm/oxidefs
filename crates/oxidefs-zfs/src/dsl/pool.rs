@@ -73,14 +73,14 @@ use crate::dmu::phys::{
     DN_MAX_NBLKPTR, OBJSET_PHYS_SIZE_V3,
 };
 use crate::dmu::space::{DmuSuperblock, DATA_START, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
-use crate::dmu::spacemap::SpaceMapPhys;
+use crate::dmu::spacemap::{decode_entries, DecodedEntry, MapType, SpaceMapPhys};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{Zio, ZioExecutor};
 use crate::metaslab::{array_from_bytes, array_to_bytes, MetaslabGroup};
-use crate::vdev::metaslab_shift_for;
+use crate::vdev::{metaslab_shift_for, ASHIFT_MAX, ASHIFT_MIN};
 use crate::zap::abi::MzapHeader;
 use crate::zap::core::{Zap, ZapIo};
 
@@ -111,9 +111,6 @@ const ZVOL_BONUS_LEN: usize = 16;
 /// The pool config object's data block size (C `SPA_CONFIG_BLOCKSIZE`,
 /// `include/sys/spa.h` = 1 << 14): the config is written as full 16 KiB blocks.
 const SPA_CONFIG_BLOCKSIZE: u64 = 1 << 14;
-/// The pool directory object (C `DMU_POOL_DIRECTORY_OBJECT` = 1): the NEW
-/// layout's root ZAP holding `root_dataset`, `config`, and the feature ZAPs.
-const POOL_DIR_OBJ: u64 = 1;
 /// The MOS config object (C `DMU_POOL_CONFIG`) — object 23 in
 /// [`Self::create_with_config`]'s fixed allocation order (C looks it up by
 /// name in the pool-dir ZAP, so its number is not a parity pin; ours is
@@ -911,11 +908,17 @@ impl DslPool {
     /// reconstructed from the label's `ub_rootbp` (the C `objset_phys_t` root
     /// — [`c_root_superblock`]), and the C space allocator is seeded from the
     /// pool's space maps (K9 Work Item D / item 3). `vdev_size` bounds the
-    /// geometry; `ashift` + `metaslab_array` are the label config's
-    /// (`vd->vdev_ashift` / `vd->vdev_ms_array`): `metaslab_array = None`
-    /// (or `0`) means a fresh pool — the group is all-free and lazy (C
-    /// `vdev_metaslab_create`), otherwise its `metaslab_array` object's
-    /// entries name each metaslab's space-map object.
+    /// geometry. `ashift_hint` / `ms_shift_hint` are the label config's
+    /// top-vdev `ashift` / `metaslab_shift` (C persists its own
+    /// `vd->vdev_ashift` / `vd->vdev_ms_shift` there) — **hints**, not
+    /// decode re-derives them from the pool's own data: `ashift` from the
+    /// space maps' `smp_alloc` ([`resolve_ashift`]); `ms_shift` is a
+    /// deterministic function of the vdev size ([`metaslab_shift_for`]), so the
+    /// label hint (the same value C stored) only breaks the absent case.
+    /// `metaslab_array = None` (or `0`) means a fresh pool — the group is
+    /// all-free and lazy (C `vdev_metaslab_create`), otherwise its
+    /// `metaslab_array` object's entries name each metaslab's space-map
+    /// object.
     ///
     /// # Errors
     ///
@@ -929,7 +932,8 @@ impl DslPool {
         txg: Txg,
         root: BlkPtr,
         vdev_size: u64,
-        ashift: u64,
+        ashift_hint: Option<u64>,
+        ms_shift_hint: Option<u64>,
         metaslab_array: Option<u64>,
     ) -> OxideResult<Self> {
         Self::open_impl(
@@ -937,20 +941,26 @@ impl DslPool {
             arc,
             exec,
             txg,
-            Some((root, vdev_size, ashift, metaslab_array.filter(|&a| a != 0))),
+            Some((
+                root,
+                vdev_size,
+                ashift_hint,
+                ms_shift_hint,
+                metaslab_array.filter(|&a| a != 0),
+            )),
         )
     }
 
     /// [`Self::open`] with an optional A→B C-state fallback (`c_state` = the
-    /// label's `ub_rootbp` + `vdev_size` + `ashift` + `metaslab_array`):
-    /// when the OxideFS superblock is absent / corrupt, the durable state is
-    /// rebuilt from the C MOS root.
+    /// label's `ub_rootbp` + `vdev_size` + `ashift` hint + `metaslab_shift`
+    /// hint + `metaslab_array`): when the OxideFS superblock is absent /
+    /// corrupt, the durable state is rebuilt from the C MOS root.
     fn open_impl(
         name: &str,
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
-        c_state: Option<(BlkPtr, u64, u64, Option<u64>)>,
+        c_state: Option<(BlkPtr, u64, Option<u64>, Option<u64>, Option<u64>)>,
     ) -> OxideResult<Self> {
         if name.is_empty() {
             return Err(Error::InvalidArgument);
@@ -961,10 +971,18 @@ impl DslPool {
         let (mut sb, space_map_objs, metaslab_array_obj) = match read_superblock(&exec, txg) {
             Ok(sb) => (sb, Vec::new(), None),
             Err(_) => {
-                let (root, vdev_size, ashift, metaslab_array) =
+                let (root, vdev_size, ashift_hint, ms_shift_hint, metaslab_array) =
                     c_state.ok_or(Error::PoolNotFound)?;
-                let r =
-                    c_root_superblock(&arc, &exec, txg, root, vdev_size, ashift, metaslab_array);
+                let r = c_root_superblock(
+                    &arc,
+                    &exec,
+                    txg,
+                    root,
+                    vdev_size,
+                    ashift_hint,
+                    ms_shift_hint,
+                    metaslab_array,
+                );
                 match r {
                     Ok(v) => v,
                     Err(e) => return Err(e),
@@ -1526,24 +1544,38 @@ impl DslPool {
                 self.mos_array_offs.push(mdn.blkptr(i).blk_dva[0].offset);
             }
         } else {
-            // Two levels: the interior block holds the level-0 blkptrs.
-            let ind = mdn.blkptr(0);
-            self.mos_ind_off = Some(ind.blk_dva[0].offset);
-            let bytes = self
-                .arc
-                .read(
-                    Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, 0),
-                    &ind,
-                    txg,
-                    &self.exec,
-                )
-                .map_err(zio_err)?;
-            for chunk in bytes.chunks_exact(mem::size_of::<BlkPtrRaw>()) {
-                let bp = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
-                if bp.is_hole() {
-                    break;
+            // Two levels: `dn_nblkptr > 1` means several interior blocks
+            // (C `dn_blkptr[3]`) — their level-0 blkptrs concatenate in
+            // blkptr order, so walk them all. Only the **first** non-hole
+            // interior can be reused by [`Self::assemble_mos_root`] (it writes
+            // a single 128 KiB interior block); the rest are already accounted
+            // as allocated in the C space map, so leaving them in place is safe
+            // (no double-allocation, a little space left behind). The bookmark
+            // matches [`c_root_superblock`] / the B→A writer keying `(MOS,0,1,i)`.
+            for i in 0..mdn.dn_nblkptr as usize {
+                let ind = mdn.blkptr(i);
+                if ind.is_hole() {
+                    continue;
                 }
-                self.mos_array_offs.push(bp.blk_dva[0].offset);
+                if self.mos_ind_off.is_none() {
+                    self.mos_ind_off = Some(ind.blk_dva[0].offset);
+                }
+                let bytes = self
+                    .arc
+                    .read(
+                        Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, i as u64),
+                        &ind,
+                        txg,
+                        &self.exec,
+                    )
+                    .map_err(zio_err)?;
+                for chunk in bytes.chunks_exact(mem::size_of::<BlkPtrRaw>()) {
+                    let bp = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
+                    if bp.is_hole() {
+                        break;
+                    }
+                    self.mos_array_offs.push(bp.blk_dva[0].offset);
+                }
             }
         }
         Ok(())
@@ -1668,9 +1700,11 @@ impl DslPool {
         // logical birth is the allocating txg — set `blk_birth_word[1]` = txg
         // (guarding a degenerate txg 0 to a valid 1).
         bp.birth_word = [0, txg.0.max(1)];
-        self.arc
+        let final_bp = self
+            .arc
             .write(zb, &bp, data, txg, &self.exec)
-            .map_err(zio_err)
+            .map_err(zio_err)?;
+        Ok(final_bp)
     }
 
     /// Adopt the superblock a caller advanced over this pool's MOS (C
@@ -2806,7 +2840,8 @@ fn c_root_superblock(
     txg: Txg,
     root: BlkPtr,
     vdev_size: u64,
-    ashift: u64,
+    ashift_hint: Option<u64>,
+    ms_shift_hint: Option<u64>,
     metaslab_array: Option<u64>,
 ) -> OxideResult<(DmuSuperblock, Vec<Option<u64>>, Option<u64>)> {
     if root.is_hole() {
@@ -2839,6 +2874,9 @@ fn c_root_superblock(
         return Err(Error::Corrupt);
     }
     // 2) The dnode-array level-0 blocks (the meta-dnode's `dn_nlevels`).
+    //    `dn_nblkptr > 1` means several interior blocks (C `dn_blkptr[3]`):
+    //    their level-0 blkptrs concatenate **in blkptr order** — walking
+    //    only `blkptr(0)` drops the rest of the array (and its objects).
     const DNODE_ARRAY_BLK: u64 = 1 << 14; // 16 KiB (C `dn_datablkszsec == 32`)
     const SLOTS_PER_BLOCK: u64 = DNODE_ARRAY_BLK / DNODE_MIN_SIZE as u64; // 32
     let mut level0: Vec<BlkPtr> = Vec::new();
@@ -2849,20 +2887,23 @@ fn c_root_superblock(
             }
         }
         2 => {
-            // One interior block holds the level-0 blkptrs (C `dn_nlevels == 2`).
-            let ind_bp = meta.blkptr(0);
-            let ind_bytes = arc
-                .read(
-                    Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, 0),
-                    &ind_bp,
-                    txg,
-                    exec,
-                )
-                .map_err(zio_err)?;
-            let bs = mem::size_of::<BlkPtrRaw>();
-            for i in 0..ind_bytes.len() / bs {
-                let raw = blkptr_raw_from_bytes(&ind_bytes[i * bs..(i + 1) * bs]);
-                level0.push(BlkPtr::from_raw(raw));
+            for i in 0..meta.dn_nblkptr as usize {
+                let ind_bp = meta.blkptr(i);
+                if ind_bp.is_hole() {
+                    continue;
+                }
+                let ind_bytes = arc
+                    .read(
+                        Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, i as u64),
+                        &ind_bp,
+                        txg,
+                        exec,
+                    )
+                    .map_err(zio_err)?;
+                let bs = mem::size_of::<BlkPtrRaw>();
+                for chunk in ind_bytes.chunks_exact(bs) {
+                    level0.push(BlkPtr::from_raw(blkptr_raw_from_bytes(chunk)));
+                }
             }
         }
         _ => return Err(Error::Corrupt),
@@ -2940,20 +2981,48 @@ fn c_root_superblock(
     // header + entry body) so a re-import never re-hands-out already-allocated
     // bytes — the B→A clobber regression. A fresh pool (no `metaslab_array`)
     // is all-free and lazy (C `vdev_metaslab_create`).
-    let ms_shift = metaslab_shift_for(vdev_size);
+    //
+    // `ashift` is a genuine install-time tunable (`vdev_file_logical_ashift`),
+    // so it is re-derived from the space maps' `smp_alloc` (bytes vs. units) —
+    // see [`resolve_ashift`]. `ms_shift` is **not** a user tunable: C computes
+    // it from the vdev's allocatable size (`vdev_metaslab_init` →
+    // [`metaslab_shift_for`]), so it is a deterministic function of `vdev_size`
+    // (the label hint, if present, is the very same value C stored). The
+    // `metaslab_array` body must **not** be used to infer it — C writes that
+    // body in full blocks (padded to a multiple of 64 entries), so its length
+    // is the block-padded width, not the metaslab count.
+    let ms_shift = ms_shift_hint
+        .unwrap_or_else(|| metaslab_shift_for(vdev_size))
+        .clamp(MS_SHIFT_MIN, MS_SHIFT_MAX);
     let (group, space_map_objs) = match metaslab_array {
         Some(array_obj) => {
             let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
             let body = mos.read(array_obj, 0, txg, arc, exec)?;
             let mut entries = array_from_bytes(&body)?;
-            // The body is stored zero-padded to full blocks, and the on-disk
-            // object carries no explicit count — trim to the geometry's
-            // metaslab count (`ms_count = asize >> ms_shift`, floored at 1;
-            // C derives the length from its geometry too).
+            // The real metaslab count (C `vdev_mscount = vdev_asize >>
+            // vdev_ms_shift`); the block-padded body carries extra zero
+            // entries beyond it, so keep exactly `count` (pad if the body was
+            // somehow shorter than the geometry demands).
             let count = (vdev_size >> ms_shift).max(1) as usize;
-            if entries.len() > count {
+            if entries.len() < count {
+                entries.resize(count, 0);
+            } else {
                 entries.truncate(count);
             }
+            // Fetch each non-zero map once; the ashift probe and the decode
+            // both consume it.
+            let mut fetched: BTreeMap<u64, (SpaceMapPhys, Vec<u8>)> = BTreeMap::new();
+            for &object in &entries {
+                if object == 0 {
+                    continue;
+                }
+                let bonus = mos.bonus(object, arc, txg, exec)?;
+                let phys = SpaceMapPhys::from_bytes(&bonus)?;
+                let body = mos.read(object, 0, txg, arc, exec)?;
+                fetched.insert(object, (phys, body));
+            }
+            let present: Vec<&(SpaceMapPhys, Vec<u8>)> = fetched.values().collect();
+            let ashift = resolve_ashift(ashift_hint, &present);
             let group = MetaslabGroup::decode_from_array(
                 None,
                 ashift,
@@ -2961,18 +3030,16 @@ fn c_root_superblock(
                 0,
                 vdev_size,
                 &entries,
-                |map_obj| {
-                    let bonus = mos.bonus(map_obj, arc, txg, exec)?;
-                    let phys = SpaceMapPhys::from_bytes(&bonus)?;
-                    let body = mos.read(map_obj, 0, txg, arc, exec)?;
-                    Ok((phys, body))
-                },
+                |map_obj| fetched.get(&map_obj).cloned().ok_or(Error::Corrupt),
             )?;
             let space_map_objs: Vec<Option<u64>> =
                 entries.iter().map(|&e| (e != 0).then_some(e)).collect();
             (group, space_map_objs)
         }
         None => {
+            let ashift = ashift_hint
+                .filter(|h| (*h).ge(&ASHIFT_MIN) && (*h).le(&ASHIFT_MAX))
+                .unwrap_or(ASHIFT_MIN);
             let group = MetaslabGroup::from_geometry(None, ashift, ms_shift, 0, vdev_size)?;
             let count = group.metaslab_count() as usize;
             (group, vec![None; count])
@@ -2980,6 +3047,52 @@ fn c_root_superblock(
     };
     sb.set_c_space(Arc::new(group));
     Ok((sb, space_map_objs, metaslab_array))
+}
+
+/// The valid C `metaslab_shift` range: `zfs_vdev_min_ms_shift` ..
+/// `zfs_vdev_max_ms_shift` (16 .. 34 — see [`metaslab_shift_for`]).
+const MS_SHIFT_MIN: u64 = 16;
+const MS_SHIFT_MAX: u64 = 34;
+
+/// The space-map unit shift (`vdev_ashift`) for a C pool. C writes `smp_alloc`
+/// in **bytes** but the on-disk entries in units of `2^ashift` — exactly one
+/// shift in `[9, 16]` satisfies `smp_alloc == alloc_units << ashift` for every
+/// map with allocated space, so the on-disk data pins it. The label hint breaks
+/// an all-free pool's ambiguity; C's default (`SPA_MINBLOCKSHIFT`) is the
+/// fallback (the file/disk auto-ashift both default to it).
+fn resolve_ashift(hint: Option<u64>, maps: &[&(SpaceMapPhys, Vec<u8>)]) -> u64 {
+    const DEFAULT: u64 = ASHIFT_MIN;
+    let hinted = hint.filter(|h| (*h).ge(&ASHIFT_MIN) && (*h).le(&ASHIFT_MAX));
+    let mut matching: Vec<u64> = Vec::new();
+    'candidate: for shift in ASHIFT_MIN..=ASHIFT_MAX {
+        for (phys, body) in maps {
+            if phys.smp_alloc == 0 {
+                continue; // all-free: carries no unit-size information
+            }
+            let len = core::cmp::min(phys.smp_length as usize, body.len());
+            if len % 8 != 0 {
+                continue; // undecodable: skip this map's evidence
+            }
+            let alloc_units: u64 = decode_entries(&body[..len])
+                .into_iter()
+                .filter_map(|de| match de {
+                    DecodedEntry::Data(e) if e.typ == MapType::Alloc => Some(e.run),
+                    _ => None,
+                })
+                .sum();
+            if alloc_units.checked_mul(1u64 << shift) != Some(phys.smp_alloc) {
+                continue 'candidate;
+            }
+        }
+        matching.push(shift);
+    }
+    match matching.len() {
+        1 => matching[0],
+        0 => hinted.unwrap_or(DEFAULT),
+        _ => hinted
+            .filter(|h| matching.contains(h))
+            .unwrap_or(matching[0]),
+    }
 }
 
 /// Reconstruct a pool from the OLD name-ZAP layout (the K2 MVP): full name →
@@ -3786,7 +3899,8 @@ mod tests {
             TXG,
             root,
             VDEV,
-            ASHIFT,
+            Some(ASHIFT),
+            None,
             ms_array,
         )
         .expect("reopen the pool");
@@ -4647,7 +4761,8 @@ mod tests {
         let (pool, root) = new_layout_pool(mem.clone());
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
         let (sb, _space_map_objs, _ms_array) =
-            c_root_superblock(&arc(), &exec, TXG, root, VDEV, ASHIFT, None).expect("c root sb");
+            c_root_superblock(&arc(), &exec, TXG, root, VDEV, Some(ASHIFT), None, None)
+                .expect("c root sb");
 
         // The reconstructed object set is exactly the MOS registry the pool
         // wrote (the dnode array packs one slot per allocated object).
@@ -4689,8 +4804,18 @@ mod tests {
         // so that region is live C-MOS, not an absent superblock.)
 
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let pool = DslPool::open_from_c_root("tank", arc(), exec, TXG, root, VDEV, ASHIFT, None)
-            .expect("open_from_c_root");
+        let pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+        )
+        .expect("open_from_c_root");
         let names = pool
             .datasets
             .values()
@@ -4735,9 +4860,18 @@ mod tests {
         // root, so every MOS record is a *view* into the packed dnode array
         // (`c_views`), not a standalone 512-byte allocation.
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let mut pool =
-            DslPool::open_from_c_root("tank", arc(), exec, TXG, root, VDEV, ASHIFT, Some(ms_array))
-                .expect("open_from_c_root");
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("open_from_c_root");
         pool.restore_mos_offsets(root, TXG)
             .expect("restore the mos offsets");
         assert!(
@@ -4805,7 +4939,8 @@ mod tests {
             TXG,
             new_root,
             VDEV,
-            ASHIFT,
+            Some(ASHIFT),
+            None,
             Some(ms_array),
         )
         .expect("re-import after the A→B sync");
@@ -4833,8 +4968,17 @@ mod tests {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (_pool, _root) = new_layout_pool(mem.clone());
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let err =
-            c_root_superblock(&arc(), &exec, TXG, BlkPtr::ZERO, VDEV, ASHIFT, None).unwrap_err();
+        let err = c_root_superblock(
+            &arc(),
+            &exec,
+            TXG,
+            BlkPtr::ZERO,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err, Error::PoolNotFound);
     }
 
@@ -4859,8 +5003,183 @@ mod tests {
             )
             .expect("rewrite the root");
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let err = c_root_superblock(&arc(), &exec, TXG, bad_bp, VDEV, ASHIFT, None).unwrap_err();
+        let err = c_root_superblock(&arc(), &exec, TXG, bad_bp, VDEV, Some(ASHIFT), None, None)
+            .unwrap_err();
         assert_eq!(err, Error::Corrupt);
+    }
+
+    #[test]
+    fn resolve_ashift_pinned_by_smp_alloc() {
+        // A map written at ashift 12 (4 KiB units): `smp_alloc` is bytes while
+        // the on-disk runs are units, so `alloc_units << ashift == smp_alloc`
+        // holds for exactly one shift — the true one. On-disk evidence must
+        // pin it and beat a wrong label hint.
+        let mg = MetaslabGroup::from_geometry(None, 12, 24, 0, 1 << 24).expect("group");
+        mg.alloc(1 << 12).expect("one 4 KiB unit");
+        let (phys, body) = mg.encode_maps(1 << 14)[0]
+            .clone()
+            .expect("metaslab 0 is allocated");
+        assert_ne!(phys.smp_alloc, 0, "the map carries allocated space");
+        let maps = vec![(phys, body)];
+        let refs: Vec<&(SpaceMapPhys, Vec<u8>)> = maps.iter().collect();
+        assert_eq!(
+            resolve_ashift(Some(12), &refs),
+            12,
+            "on-disk evidence pins 12"
+        );
+        assert_eq!(
+            resolve_ashift(Some(9), &refs),
+            12,
+            "on-disk evidence beats a wrong hint"
+        );
+
+        // An all-free map has no unit-size information: the label hint decides,
+        // and with no maps at all the C default (`SPA_MINBLOCKSHIFT`) applies.
+        let free = vec![(SpaceMapPhys::zeroed(), Vec::new())];
+        let free_refs: Vec<&(SpaceMapPhys, Vec<u8>)> = free.iter().collect();
+        assert_eq!(
+            resolve_ashift(Some(9), &free_refs),
+            9,
+            "all-free: the hint decides"
+        );
+        assert_eq!(
+            resolve_ashift(None, &[]),
+            ASHIFT_MIN,
+            "no evidence: the C default"
+        );
+    }
+
+    #[test]
+    fn c_root_superblock_multi_interior_blocks() {
+        // C's meta dnode outgrows the 3-blkptr tail into interior blocks
+        // (`dn_nlevels == 2`). Each interior holds `1 << (indblkshift -
+        // SPA_BLKPTRSHIFT)` level-0 blkptrs (128 KiB / 128 B = 1024), and the
+        // level-0 dnode-array blocks are addressed by a **flat** block id:
+        // `interior * 1024 + local` (C `dnode_new_blkid` / `dbuf_whichblock`).
+        // `dn_maxblkid` is the highest flat block id, and a record's object id
+        // is `flat_block_id * 32 + slot`. The reader must therefore walk
+        // **every** interior (not just `blkptr(0)`) and key objects by the flat
+        // id — a first-interior-only walk, or an objid keyed on the logical
+        // block count, would drop or misaddress the second interior's records.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+
+        const L0: u64 = 1 << 14; // 16 KiB dnode-array block
+        const IND: u64 = 1 << 17; // 128 KiB interior block
+        const SLOTS: u64 = L0 / DNODE_MIN_SIZE as u64; // 32 records per block
+
+        // Two live level-0 blocks per interior. Flat ids: interior 0 = {0, 1},
+        // interior 1 = {1024, 1025}. One dnode record per block, placed so a
+        // record exists in BOTH interiors (a first-interior-only walk drops
+        // the second interior's objects).
+        let recs: [(u64, u64); 4] = [
+            (0, 5),     // flat 0    (int0, local 0), slot 5  -> objid     5
+            (1, 7),     // flat 1    (int0, local 1), slot 7  -> objid    39
+            (1024, 11), // flat 1024 (int1, local 0), slot 11 -> objid 32779
+            (1025, 2),  // flat 1025 (int1, local 1), slot 2  -> objid 32802
+        ];
+
+        // 1) The level-0 dnode-array blocks (one live record each), keyed by
+        //    their flat block id (the reader's bookmark `blkid`).
+        let mut l0_bps = [BlkPtr::ZERO; 4];
+        for (i, &(flat, slot)) in recs.iter().enumerate() {
+            let off = pool.sb.alloc_block(L0).expect("alloc a level-0 block");
+            let mut block = vec![0u8; L0 as usize];
+            let mut dn = DnodePhys::zeroed();
+            dn.dn_type = ot::DNODE; // a live record (non-zero type)
+            let rec = dn.to_bytes();
+            let o = (slot as usize) * DNODE_MIN_SIZE;
+            block[o..o + DNODE_MIN_SIZE].copy_from_slice(&rec);
+            l0_bps[i] = pool
+                .write_mos_block(
+                    L0,
+                    off,
+                    ot::DNODE,
+                    0,
+                    Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, flat),
+                    &block,
+                    TXG,
+                )
+                .expect("write a level-0 array block");
+        }
+
+        // 2) The two interior blocks (two live level-0 blkptrs each, at local
+        //    slots 0 and 1; the rest of the 1024-slot block is a hole).
+        let mut ind_bps = [BlkPtr::ZERO; 2];
+        for i in 0..2usize {
+            let off = pool.sb.alloc_block(IND).expect("alloc an interior block");
+            let mut ind = vec![0u8; IND as usize];
+            for (local, l0_bp) in [l0_bps[i * 2], l0_bps[i * 2 + 1]].iter().enumerate() {
+                let raw = blkptr_raw_to_bytes(&l0_bp.to_raw());
+                let o = local * mem::size_of::<BlkPtrRaw>();
+                ind[o..o + mem::size_of::<BlkPtrRaw>()].copy_from_slice(&raw);
+            }
+            ind_bps[i] = pool
+                .write_mos_block(
+                    IND,
+                    off,
+                    ot::DNODE,
+                    1,
+                    Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, i as u64),
+                    &ind,
+                    TXG,
+                )
+                .expect("write an interior block");
+        }
+
+        // 3) The `objset_phys_t` root: `dn_nlevels == 2`, two interiors, and
+        //    `dn_maxblkid` = the highest flat block id (1025) — C's extent
+        //    bound (`dnode_new_blkid`).
+        let mut meta = DnodePhys::zeroed();
+        meta.dn_type = ot::DNODE;
+        meta.dn_indblkshift = 17;
+        meta.set_dblksz(L0);
+        meta.dn_nlevels = 2;
+        meta.dn_nblkptr = 2;
+        meta.dn_maxblkid = 1025;
+        meta.set_blkptr(0, ind_bps[0]);
+        meta.set_blkptr(1, ind_bps[1]);
+        let mut os_phys = ObjsetPhys::zeroed();
+        os_phys.os_meta_dnode = meta;
+        os_phys.os_type = 1; // DMU_OST_META
+        let root_off = pool
+            .sb
+            .alloc_block(OBJSET_PHYS_SIZE_V3 as u64)
+            .expect("alloc the root");
+        let root_bp = pool
+            .write_mos_block(
+                OBJSET_PHYS_SIZE_V3 as u64,
+                root_off,
+                ot::OBJSET,
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+                &os_phys.to_bytes(),
+                TXG,
+            )
+            .expect("write the root");
+
+        // 4) The A→B import: the registry is keyed by the **flat** block id, so
+        //    every interior's records land at their flat-addressed objids.
+        let (sb, _smos, _msa) =
+            c_root_superblock(&arc(), &exec, TXG, root_bp, VDEV, Some(ASHIFT), None, None)
+                .expect("the c root");
+        let got: alloc::collections::BTreeSet<u64> = sb
+            .objset(MOS_OBJSET_ID)
+            .expect("the MOS")
+            .objects
+            .keys()
+            .copied()
+            .collect();
+        let want: alloc::collections::BTreeSet<u64> = recs
+            .iter()
+            .map(|&(flat, slot)| flat * SLOTS + slot)
+            .collect();
+        assert_eq!(
+            got, want,
+            "every interior's records, keyed by the flat block id"
+        );
+        assert_eq!(sb.next_objset_id, *want.iter().max().unwrap() + 1);
     }
 
     #[test]
@@ -4870,10 +5189,19 @@ mod tests {
         // No `kill_superblock`: a B→A-created pool has no superblock blob
         // (item 2), so `read_superblock` already fails into the C fallback.
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let err =
-            DslPool::open_from_c_root("tank", arc(), exec, TXG, BlkPtr::ZERO, VDEV, ASHIFT, None)
-                .err()
-                .expect("a hole root must fail");
+        let err = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            BlkPtr::ZERO,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+        )
+        .err()
+        .expect("a hole root must fail");
         assert_eq!(err, Error::PoolNotFound);
     }
 }

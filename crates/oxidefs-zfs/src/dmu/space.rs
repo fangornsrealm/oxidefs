@@ -351,7 +351,8 @@ impl DmuSuperblock {
     /// legacy pool uses the [`DmuSpace`] bump + first-fit allocator.
     pub fn alloc_block(&mut self, size: u64) -> OxideResult<u64> {
         if let Some(group) = &self.c_space {
-            return group.alloc(size).ok_or(Error::NoSpaceLeft);
+            let off = group.alloc(size).ok_or(Error::NoSpaceLeft)?;
+            return Ok(off);
         }
         self.space.alloc(size)
     }

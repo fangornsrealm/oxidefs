@@ -113,6 +113,22 @@ impl TxgManager {
         }
     }
 
+    /// Create a txg manager seeded from an existing txg number (an imported
+    /// pool's loaded uberblock `ub_txg`). The first `open()` then returns
+    /// `initial_txg + 1`, matching C `spa_ld_select_uberblock_done`'s
+    /// `spa_first_txg = spa_last_synced_txg + 1`. Stamping a lower txg on the
+    /// first sync after import would make the best-uberblock selection (max
+    /// `ub_txg`) ignore this sync's `ub_rootbp` on every later import.
+    pub fn new_with_txg(pool_name: &str, initial_txg: u64) -> Self {
+        TxgManager {
+            pool_name: pool_name.to_string(),
+            current_txg: AtomicU64::new(initial_txg),
+            open_txg: None,
+            sync_txg: None,
+            wait_txg: None,
+        }
+    }
+
     /// Get the current open txg
     pub fn open_txg(&self) -> Option<Arc<Mutex<TransactionGroup>>> {
         self.open_txg.clone()
@@ -208,6 +224,19 @@ mod tests {
         assert_eq!(txg1.lock().number, 1);
         let txg2 = tm.open();
         assert_eq!(txg2.lock().number, 2);
+    }
+
+    #[test]
+    fn txg_manager_seeded_open() {
+        // A pool imported at ub_txg 20 must continue at txg 21, not 1 —
+        // matching C `spa_ld_select_uberblock_done`'s `spa_first_txg =
+        // spa_last_synced_txg + 1`.
+        let mut tm = TxgManager::new_with_txg("importpool", 20);
+        assert_eq!(tm.current_txg(), 20);
+        let txg1 = tm.open();
+        assert_eq!(txg1.lock().number, 21);
+        let txg2 = tm.open();
+        assert_eq!(txg2.lock().number, 22);
     }
 
     static CB_RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

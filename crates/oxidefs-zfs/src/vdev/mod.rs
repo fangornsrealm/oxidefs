@@ -762,6 +762,36 @@ pub fn metaslab_class_space(asize: u64) -> u64 {
     (asize >> shift) << shift
 }
 
+// -- vdev ashift candidates (cross-install robustness) ---------------------
+
+/// The valid C `vdev_ashift` range: `zfs_vdev_min_auto_ashift` ..
+/// `zfs_vdev_max_auto_ashift` (SPA_MINBLOCKSHIFT .. SPA_MAXBLOCKSHIFT).
+/// C clamps every leaf into it (`vdev_leaf_open`), so a pool written
+/// anywhere has an ashift in `[9, 16]` — but the exact value is an
+/// install-time tunable (`vdev_file_logical_ashift`, the auto-ashift
+/// bounds, …), so it must be *read* from the pool, never assumed.
+pub const ASHIFT_MIN: u64 = 9;
+pub const ASHIFT_MAX: u64 = 16;
+
+/// The candidate ashifts for reading a pool (uberblock ring, space-map
+/// units), best evidence first: the pool's own label-config hint (if
+/// within C's valid range), then the rest of the range in C's default
+/// order (9 first — `vdev_file_logical_ashift` / `vdev_disk_auto_ashift`
+/// default to SPA_MINBLOCKSHIFT).
+#[must_use]
+pub fn ashift_candidates(hint: Option<u64>) -> Vec<u64> {
+    let mut out = Vec::with_capacity((ASHIFT_MAX - ASHIFT_MIN + 1) as usize);
+    if let Some(h) = hint.filter(|h| (*h).ge(&ASHIFT_MIN) && (*h).le(&ASHIFT_MAX)) {
+        out.push(h);
+    }
+    for a in ASHIFT_MIN..=ASHIFT_MAX {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
 // -- Name / lookup --
 
 /// Get the vdev's name (path or kind identifier).

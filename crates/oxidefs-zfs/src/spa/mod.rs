@@ -92,7 +92,8 @@ use crate::vdev::label::{
     POOL_STATE_ACTIVE, POOL_STATE_DESTROYED, POOL_STATE_EXPORTED,
 };
 use crate::vdev::{
-    vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE, VDEV_LABEL_START_SIZE,
+    ashift_candidates, vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE,
+    VDEV_LABEL_START_SIZE,
 };
 
 pub use executor::PoolExecutor;
@@ -688,57 +689,14 @@ impl Spa {
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
 
-        // ── Best uberblock across all leaves (`vdev_uberblock_load`) ─
-        let mut ub = None;
-        for i in 0..vdevs.len() {
-            if let Some(dev) = &devices[i] {
-                let candidate =
-                    match vdev_uberblock_load(dev.as_ref(), psizes[i], vdevs[i].ashift()) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return Err(zio_err(e));
-                        }
-                    };
-                if let Some(candidate) = candidate {
-                    if ub.as_ref().map_or(true, |b| {
-                        Uberblock::compare(&candidate, b) > Ordering::Equal
-                    }) {
-                        ub = Some(candidate);
-                    }
-                }
-            }
-        }
-        let ub = ub.ok_or(Error::PoolNotFound)?;
-
-        // C `BAD_GUID_SUM`: the on-disk guid sum must match the rebuilt tree.
-        if ub.ub_guid_sum != vdevs[0].guid_sum {
-            return Err(Error::Corrupt);
-        }
-
-        // A fresh open txg (C `spa_sync` on the next change).
-        let txg = Arc::new(Mutex::new(TxgManager::new(&label_name)));
-        let txg_number = txg.lock().open().lock().number;
-
-        // ── The pool's data layers (C `spa_load` → `dsl_pool_init`) ──
-        // Rebuild the MOS + name map + datasets from the data region.
-        // The data layers keep the **original** label name: the MOS name
-        // map / dir tree on disk is rooted at it (a rename import changes
-        // only the namespace name — C `spa_import`'s `newname`), and the
-        // OLD layout's root match is by that name.
-        let data_region_size = data_region_size_of(&psizes).unwrap_or(0);
-        if data_region_size < DATA_START {
-            return Err(Error::PoolNotFound); // no allocatable data region on these leaves
-        }
-        let arc_target = default_arc_target(data_region_size);
-        let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
-        // The C MOS root (the label's `ub_rootbp`): both the A→B import
-        // fallback (K9 Work Item C) and K4's `restore_mos_offsets` key off it.
-        let c_root = crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp));
-        // The top vdev's space-map geometry (the label config's `vdev_ashift`
-        // / `vdev_ms_array`, K9 item 3 A→B import): seed the C space allocator
-        // on import so a re-import never re-hands-out already-allocated bytes
-        // (the B→A clobber regression). `metaslab_array = 0` (a fresh pool) means
-        // the group is all-free and lazy (C `vdev_metaslab_create`).
+        // The top vdev's label-config hints (Klaras stamps `ashift`,
+        // `metaslab_shift`, `asize`, `metaslab_array` on the top node): the
+        // pool's own settings — install-time tunables that differ per C
+        // installation (`vdev_file_logical_ashift`, the auto-ashift bounds,
+        // `zfs_vdev_default_ms_shift`, …). They are the first source of truth
+        // but are never *assumed*: the uberblock ring (below) and the space
+        // maps (`c_root_superblock`'s `resolve_ms_shift` / `resolve_ashift`)
+        // are on-disk evidence that confirms or overrides them.
         let top_node = if tree.get_string("type") == Some("root") {
             tree.get_nvlist_array("children")
                 .ok_or(Error::Corrupt)?
@@ -747,8 +705,96 @@ impl Spa {
         } else {
             &tree
         };
-        let c_ashift = top_node.get_u64("ashift").unwrap_or(12);
+        let c_ashift_hint = top_node.get_u64("ashift");
+        let c_ms_shift_hint = top_node.get_u64("metaslab_shift");
         let c_ms_array = top_node.get_u64("metaslab_array").filter(|&a| a != 0);
+        let c_asize_hint = top_node.get_u64("asize").filter(|&a| a > 0);
+
+        // ── Best uberblock across all leaves (`vdev_uberblock_load`) ─
+        // The uberblock ring's slot size is `1 << (ashift + 1)` — a function
+        // of the pool's `vdev_ashift`, an install-time tunable. C loads each
+        // slot with its own ashift (a pool written with
+        // `vdev_file_logical_ashift = 12` has 8 KiB slots that a hardcoded-9
+        // read rejects at the embedded checksum → `PoolNotFound`), so probe
+        // the valid range (label hint first, `ashift_candidates`) and keep the
+        // best valid uberblock across every (leaf, candidate) pair. The
+        // candidate that wins is the pool's actual ashift — apply it to the
+        // leaves so the sync path writes matching slot sizes.
+        let mut ub = None;
+        let mut ub_ashift: Option<u64> = None;
+        for i in 0..vdevs.len() {
+            if let Some(dev) = &devices[i] {
+                for candidate in ashift_candidates(c_ashift_hint) {
+                    let loaded =
+                        match vdev_uberblock_load(dev.as_ref(), psizes[i], candidate as u32) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return Err(zio_err(e));
+                            }
+                        };
+                    if let Some(loaded) = loaded {
+                        let better = ub
+                            .as_ref()
+                            .map_or(true, |b| Uberblock::compare(&loaded, b) > Ordering::Equal);
+                        if better {
+                            ub = Some(loaded);
+                            ub_ashift = Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        let ub = ub.ok_or(Error::PoolNotFound)?;
+        // Apply the winning ashift to every leaf (all legs of a pool share one
+        // ashift — C propagates the max up to the mirror/root): the sync path
+        // keys the uberblock slot size and the metaslab / space-map units off
+        // it, so it must match what the pool was written with.
+        if let Some(a) = ub_ashift {
+            for i in 0..vdevs.len() {
+                if vdevs[i].children.is_empty() {
+                    vdevs[i].set_ashift(a as u32);
+                    vdevs[i].set_min_asize(1u64 << a);
+                }
+            }
+            propagate_ashift(&vdevs);
+        }
+
+        // C `BAD_GUID_SUM`: the on-disk guid sum must match the rebuilt tree.
+        if ub.ub_guid_sum != vdevs[0].guid_sum {
+            return Err(Error::Corrupt);
+        }
+
+        // A fresh open txg (C `spa_sync` on the next change).
+        //
+        // C `spa_ld_select_uberblock_done`: the open txg continues from the
+        // loaded uberblock's txg + 1 — stamping a lower txg makes the
+        // best-uberblock selection (max `ub_txg`) ignore this sync's `ub_rootbp`
+        // on every later import (the A→B dataset-create-loss defect).
+        let txg = Arc::new(Mutex::new(TxgManager::new_with_txg(&label_name, ub.ub_txg)));
+        let txg_number = txg.lock().open().lock().number;
+
+        // ── The pool's data layers (C `spa_load` → `dsl_pool_init`) ──
+        // Rebuild the MOS + name map + datasets from the data region.
+        // The data layers keep the **original** label name: the MOS name
+        // map / dir tree on disk is rooted at it (a rename import changes
+        // only the namespace name — C `spa_import`'s `newname`), and the
+        // OLD layout's root match is by that name.
+        let mut data_region_size = data_region_size_of(&psizes).unwrap_or(0);
+        // The label's `asize` is the pool's own allocatable-space bound (C
+        // derives it from the vdev's bookkeeping); our `psize − labels` is an
+        // independent estimate. Cap to the smaller so the allocator never
+        // exceeds the pool's own accounting.
+        if let Some(a) = c_asize_hint {
+            data_region_size = a.min(data_region_size);
+        }
+        if data_region_size < DATA_START {
+            return Err(Error::PoolNotFound); // no allocatable data region on these leaves
+        }
+        let arc_target = default_arc_target(data_region_size);
+        let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
+        // The C MOS root (the label's `ub_rootbp`): both the A→B import
+        // fallback (K9 Work Item C) and K4's `restore_mos_offsets` key off it.
+        let c_root = crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp));
         let mut dsl = match DslPool::open(
             &label_name,
             ArcCache::new(arc_target),
@@ -771,7 +817,8 @@ impl Spa {
                     Txg::from_u64(txg_number),
                     c_root,
                     data_region_size,
-                    c_ashift,
+                    c_ashift_hint,
+                    c_ms_shift_hint,
                     c_ms_array,
                 )?
             }
@@ -1524,6 +1571,55 @@ mod tests {
         let child = spa.dsl.dataset_by_name("k4/data").expect("the child");
         let bp = crate::io::blkptr::BlkPtr::from_raw(child.ds.ds_bp);
         assert!(!bp.is_hole(), "the child's ds_bp is wired");
+    }
+
+    /// Import must continue the txg counter from the loaded uberblock's
+    /// `ub_txg` (C `spa_ld_select_uberblock_done`: `spa_first_txg =
+    /// spa_last_synced_txg + 1`), not restart at 1. Restarting at 1 stamps the
+    /// first post-import sync at a *lower* txg, so the best-uberblock
+    /// selection (max `ub_txg`) on every later import (oxide's and C's) ignores
+    /// that sync's `ub_rootbp` — the A→B dataset-create-loss defect.
+    #[test]
+    fn import_continues_the_txg_counter_from_the_loaded_uberblock() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        // Create, then advance the pool to ub_txg 2 (create @ txg 1, one more
+        // open + sync @ txg 2).
+        let mut spa = Spa::create(
+            "txgseed",
+            vec![("txgseed0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.txg.lock().open();
+        spa.sync(&FixedTime(T1)).unwrap();
+        let loaded_ub_txg = spa.uberblock.as_ref().unwrap().ub_txg;
+        assert_eq!(loaded_ub_txg, 2, "pre-import uberblock is at txg 2");
+        drop(spa);
+
+        // Reopen + create + sync (the CLI `ofs create pool/data` path).
+        let mut imported = Spa::import(vec![("txgseed0".to_string(), dev.clone(), PSIZE)]).unwrap();
+        imported.create_dataset("data").unwrap();
+        imported.sync(&FixedTime(T1)).unwrap();
+
+        // The post-create sync must be stamped at a HIGHER txg than the
+        // imported uberblock (txg 3), not a lower one (txg 1). A lower stamp is
+        // what made the max-ub_txg selection drop this sync's rootbp.
+        let after = imported.uberblock.as_ref().unwrap();
+        assert_eq!(
+            after.ub_txg,
+            loaded_ub_txg + 1,
+            "import's sync continues from the loaded uberblock's txg, not 1"
+        );
+        assert!(
+            after.ub_txg > loaded_ub_txg,
+            "a lower txg would be ignored by best-uberblock selection"
+        );
+        // The on-disk (label) uberblock carries the same higher txg, so a C
+        // `zpool import` selecting the max-ub_txg slot lands on this root.
+        let disk = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disk.ub_txg, after.ub_txg, "the label's ub_txg advanced");
     }
 
     #[test]

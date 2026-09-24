@@ -46,7 +46,7 @@ use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
 use crate::dmu::dnode::{zio_err, Dnode};
-use crate::dmu::space::{DmuSuperblock, SUPERBLOCK_OFFSET};
+use crate::dmu::space::DmuSuperblock;
 use crate::io::api::zio_write_phys;
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
@@ -275,7 +275,7 @@ fn write_raw(offset: u64, data: &[u8], txg: Txg, executor: &impl ZioExecutor) ->
 mod tests {
     use super::*;
     use crate::dmu::dnode::ot;
-    use crate::dmu::space::DATA_START;
+    use crate::dmu::space::{DATA_START, SUPERBLOCK_OFFSET};
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
 
