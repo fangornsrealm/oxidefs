@@ -145,6 +145,23 @@ impl TxgManager {
         self.current_txg.load(AtomicOrdering::SeqCst)
     }
 
+    /// Ensure an open (unsynced) txg is active, opening — i.e. advancing to —
+    /// a fresh one when the current txg has been retired by a completed sync.
+    /// Returns the active txg number.
+    ///
+    /// C parity: a txg is single-use. `txg_sync_done` retires it and the next
+    /// transaction takes `last_synced + 1` (`txg_hold_open`). Without this, every
+    /// `sync` under one import stamps the same txg and clobbers the same
+    /// uberblock ring slot, so the "a fallback uberblock at a new slot per
+    /// write" guarantee (C `vdev_uberblock_slot = txg % count`) is lost: a
+    /// second sync overwrites the first instead of adding a fallback.
+    pub fn ensure_open_txg(&mut self) -> TxgNumber {
+        if self.open_txg.is_none() {
+            self.open();
+        }
+        self.current_txg()
+    }
+
     /// Open a new transaction group
     pub fn open(&mut self) -> Arc<Mutex<TransactionGroup>> {
         // Rotate: wait -> sync -> open
@@ -237,6 +254,27 @@ mod tests {
         assert_eq!(txg1.lock().number, 21);
         let txg2 = tm.open();
         assert_eq!(txg2.lock().number, 22);
+    }
+
+    #[test]
+    fn ensure_open_txg_is_idempotent_and_advances_after_retire() {
+        // A fresh txg: `ensure_open_txg` opens it, and is idempotent while it
+        // is still open (no double-advance).
+        let mut tm = TxgManager::new_with_txg("syncpool", 20);
+        assert_eq!(tm.current_txg(), 20);
+        assert_eq!(tm.ensure_open_txg(), 21, "opens the import's fresh txg");
+        assert_eq!(tm.ensure_open_txg(), 21, "idempotent while the txg is open");
+
+        // A completed sync retires the txg (C `txg_sync_done`); the next
+        // ensure must open a fresh txg, never re-stamp the retired one (which
+        // would clobber the same uberblock ring slot).
+        tm.begin_sync().unwrap();
+        tm.complete_sync();
+        assert_eq!(
+            tm.ensure_open_txg(),
+            22,
+            "a retired txg is never re-stamped"
+        );
     }
 
     static CB_RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

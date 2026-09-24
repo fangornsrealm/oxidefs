@@ -856,7 +856,10 @@ impl Spa {
             return Err(Error::NotPermitted);
         }
 
-        let txg_number = self.txg.lock().current_txg();
+        // C parity: a synced txg is retired, so a fresh one is opened here
+        // (a second `sync` under one import must take a new txg → a new
+        // uberblock ring slot, not clobber the previous sync's fallback).
+        let txg_number = self.txg.lock().ensure_open_txg();
         self.txg.lock().begin_sync();
 
         // 1. The data layers (C `spa_sync` → `dsl_pool_sync`): run the
@@ -1163,7 +1166,7 @@ impl Spa {
             return Err(Error::NotPermitted);
         }
         self.dsl
-            .create_dataset(name, Txg::from_u64(self.txg.lock().current_txg()))
+            .create_dataset(name, Txg::from_u64(self.txg.lock().ensure_open_txg()))
     }
 
     /// Destroy a dataset of the pool at the current txg (C
@@ -1174,7 +1177,7 @@ impl Spa {
         }
         self.dsl.destroy_dataset(
             name,
-            Txg::from_u64(self.txg.lock().current_txg()),
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
             recursive,
         )
     }
@@ -1620,6 +1623,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(disk.ub_txg, after.ub_txg, "the label's ub_txg advanced");
+    }
+
+    /// C parity: a synced txg is retired, so a second `sync` under one import
+    /// takes a *fresh* txg — landing its uberblock in a distinct ring slot
+    /// (`txg % count`) rather than clobbering the first sync's fallback.
+    ///
+    /// This is the long-running (FUSE) path: one `open`, then repeated
+    /// create + sync rounds. Without the retired-txg guard, both rounds stamp
+    /// the import's txg and the second round overwrites the first's
+    /// uberblock, so there is no fallback to fall back to.
+    #[test]
+    fn two_syncs_under_one_import_take_distinct_txgs() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let spa = Spa::create(
+            "dualsync",
+            vec![("dualsync0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        drop(spa);
+
+        // One import, two create + sync rounds (no re-import between them).
+        let mut imported =
+            Spa::import(vec![("dualsync0".to_string(), dev.clone(), PSIZE)]).unwrap();
+        imported.create_dataset("a").unwrap();
+        imported.sync(&FixedTime(T1)).unwrap();
+        let first_txg = imported.uberblock.as_ref().unwrap().ub_txg;
+
+        imported.create_dataset("b").unwrap();
+        imported.sync(&FixedTime(T1)).unwrap();
+        let second_txg = imported.uberblock.as_ref().unwrap().ub_txg;
+
+        assert!(
+            second_txg > first_txg,
+            "the second sync under one import takes a fresh txg ({} -> {}), \
+             not a re-stamp of the first sync's slot",
+            first_txg,
+            second_txg
+        );
+        // The best-uberblock load (max `ub_txg`) must land on the second
+        // round's root, so both fallbacks are recoverable and the newest
+        // wins.
+        let best = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            best.ub_txg, second_txg,
+            "best-ub load picks the newest sync"
+        );
     }
 
     #[test]
