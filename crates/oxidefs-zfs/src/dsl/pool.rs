@@ -1520,7 +1520,18 @@ impl DslPool {
         if self.layout != DslLayout::New || root.is_hole() {
             return Ok(());
         }
-        self.mos_root_off = Some(root.blk_dva[0].offset);
+        // Reuse the C root offset only if C reserved at least as many bytes
+        // as oxide writes for the root. C stores the `objset_phys_t`
+        // LZ4-compressed (its `asize` is a few hundred bytes against oxide's
+        // uncompressed `OBJSET_PHYS_SIZE_V3`), so blindly reusing that offset
+        // writes past C's reservation and clobbers the neighbour — the g9
+        // self-overlapping double-allocation. A too-small reservation is left
+        // un-restored so [`Self::assemble_mos_root`] allocates a correctly
+        // sized fresh block instead.
+        const ROOT_BLK: u64 = OBJSET_PHYS_SIZE_V3 as u64;
+        if root.blk_dva[0].asize >= ROOT_BLK {
+            self.mos_root_off = Some(root.blk_dva[0].offset);
+        }
         // The `objset_phys_t` and the interior block go through the ARC
         // (decompress + checksum-verify — the A→B C pools carry LZ4-compressed
         // roots, whose raw bytes are not a parseable `objset_phys_t`; the
@@ -1540,8 +1551,19 @@ impl DslPool {
         let os = ObjsetPhys::from_bytes(&root_bytes);
         let mdn = os.os_meta_dnode;
         if (mdn.dn_nlevels as usize) <= 1 {
+            // One level: the level-0 blocks are the meta-dnode tail. Reuse each
+            // offset only if C reserved the full 16 KiB oxide writes (a
+            // compressed, smaller-`asize` block must not be reused — the same
+            // guard as the two-level leaf walk below).
+            const LEAF_BLK: u64 = 1 << 14; // 16 KiB level-0 dnode-array block
             for i in 0..mdn.dn_nblkptr as usize {
-                self.mos_array_offs.push(mdn.blkptr(i).blk_dva[0].offset);
+                let bp = mdn.blkptr(i);
+                if bp.is_hole() {
+                    continue;
+                }
+                if bp.blk_dva[0].asize >= LEAF_BLK {
+                    self.mos_array_offs.push(bp.blk_dva[0].offset);
+                }
             }
         } else {
             // Two levels: `dn_nblkptr > 1` means several interior blocks
@@ -1552,12 +1574,20 @@ impl DslPool {
             // as allocated in the C space map, so leaving them in place is safe
             // (no double-allocation, a little space left behind). The bookmark
             // matches [`c_root_superblock`] / the B→A writer keying `(MOS,0,1,i)`.
+            //
+            // An interior offset is reused only if C reserved the full 128 KiB
+            // oxide writes (`asize >= IND_BLK`): C compresses its interior
+            // (a ~1 KiB `asize`), so a smaller reservation must not be reused
+            // (see the root guard above) — it would be written past and clobber
+            // the level-0 blocks it overlaps.
+            const IND_BLK: u64 = 1 << 17; // 128 KiB (matches `assemble_mos_root`)
+            const LEAF_BLK: u64 = 1 << 14; // 16 KiB level-0 dnode-array block
             for i in 0..mdn.dn_nblkptr as usize {
                 let ind = mdn.blkptr(i);
                 if ind.is_hole() {
                     continue;
                 }
-                if self.mos_ind_off.is_none() {
+                if self.mos_ind_off.is_none() && ind.blk_dva[0].asize >= IND_BLK {
                     self.mos_ind_off = Some(ind.blk_dva[0].offset);
                 }
                 let bytes = self
@@ -1572,9 +1602,19 @@ impl DslPool {
                 for chunk in bytes.chunks_exact(mem::size_of::<BlkPtrRaw>()) {
                     let bp = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
                     if bp.is_hole() {
-                        break;
+                        // C frees a level-0 block without shifting the rest, so
+                        // the interior carries interior holes — skip them and
+                        // keep walking (a `break` here dropped every later
+                        // block, desyncing `mos_array_offs`).
+                        continue;
                     }
-                    self.mos_array_offs.push(bp.blk_dva[0].offset);
+                    // Reuse only if C reserved the full 16 KiB oxide writes;
+                    // a compressed (smaller `asize`) block must not be reused
+                    // (it would be written past its reservation and clobber the
+                    // neighbours — the g9 leaf-over-leaf overlap).
+                    if bp.blk_dva[0].asize >= LEAF_BLK {
+                        self.mos_array_offs.push(bp.blk_dva[0].offset);
+                    }
                 }
             }
         }
@@ -2918,7 +2958,6 @@ fn c_root_superblock(
     //    the ARC (decompress + verify) instead of a raw 512-byte read.
     let mut objects = BTreeMap::new();
     let mut c_views = BTreeMap::new();
-    let mut max_objid: u64 = 0;
     for (bi, bp) in level0.iter().enumerate() {
         if bp.is_hole() {
             continue;
@@ -2958,16 +2997,18 @@ fn c_root_superblock(
             let objid = (bi as u64) * SLOTS_PER_BLOCK + s;
             objects.insert(objid, base + s * DNODE_MIN_SIZE as u64);
             c_views.insert(objid, (*bp, s));
-            max_objid = core::cmp::max(max_objid, objid);
             s += 1 + phys.dn_extra_slots as u64;
         }
     }
     if objects.is_empty() {
         return Err(Error::Corrupt);
     }
-    // The next free id: one past the highest present (a C `dmu_object_alloc`
-    // free-tree scan hands out `max + 1` first).
-    let next_objset_id = max_objid.wrapping_add(1);
+    // The next free id (C `dmu_object_alloc`'s lowest-free scan): the lowest
+    // hole left by a freed object, or one past the highest used id when the
+    // low range is contiguous (G4 — a `max + 1` seed is C-parity only in the
+    // contiguous case, and would skip a reuseable hole otherwise).
+    let used_ids: alloc::collections::BTreeSet<u64> = objects.keys().copied().collect();
+    let next_objset_id = crate::dmu::space::next_free_id(&used_ids);
 
     let mut rec = crate::dmu::space::ObjsetRecord::new(MOS_BLOCKSIZE);
     rec.objects = objects;
@@ -4794,6 +4835,100 @@ mod tests {
     }
 
     #[test]
+    fn import_seeds_next_id_from_holes() {
+        // G4 (C `dmu_object_alloc` reuses holes left by freed objects): C
+        // creates three objects (ids 1, 2, 3), frees the middle one (id 2) and
+        // exports — the low run is now {1, 3} with a **hole** at 2. OxideFS's
+        // import must seed the next id at that hole (2), not at `max + 1`
+        // (4): the old `max + 1` seed skipped the id C would hand out.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+
+        const L0: u64 = 1 << 14; // 16 KiB dnode-array block
+
+        // One level-0 dnode-array block (flat id 0): live records at slots 1
+        // and 3 (objids 1 and 3 — here `objid = flat_block_id * 32 + slot` =
+        // slot); slot 2 (objid 2) is a free slot — the freed middle object.
+        let off = pool
+            .sb
+            .alloc_block(L0)
+            .expect("alloc the dnode-array block");
+        let mut block = vec![0u8; L0 as usize];
+        for slot in [1u64, 3] {
+            let mut dn = DnodePhys::zeroed();
+            dn.dn_type = ot::DNODE; // a live record (non-zero type)
+            let rec = dn.to_bytes();
+            let o = (slot as usize) * DNODE_MIN_SIZE;
+            block[o..o + DNODE_MIN_SIZE].copy_from_slice(&rec);
+        }
+        let l0_bp = pool
+            .write_mos_block(
+                L0,
+                off,
+                ot::DNODE,
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
+                &block,
+                TXG,
+            )
+            .expect("write the dnode-array block");
+
+        // Meta dnode: a single level-0 block (flat id 0), highest live block 0.
+        let mut meta = DnodePhys::zeroed();
+        meta.dn_type = ot::DNODE;
+        meta.set_dblksz(L0);
+        meta.dn_nlevels = 1;
+        meta.dn_nblkptr = 1;
+        meta.dn_maxblkid = 0;
+        meta.set_blkptr(0, l0_bp);
+        let mut os_phys = ObjsetPhys::zeroed();
+        os_phys.os_meta_dnode = meta;
+        os_phys.os_type = 1; // DMU_OST_META
+        let root_off = pool
+            .sb
+            .alloc_block(OBJSET_PHYS_SIZE_V3 as u64)
+            .expect("alloc the root");
+        let root_bp = pool
+            .write_mos_block(
+                OBJSET_PHYS_SIZE_V3 as u64,
+                root_off,
+                ot::OBJSET,
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+                &os_phys.to_bytes(),
+                TXG,
+            )
+            .expect("write the root");
+
+        let (sb, _smos, _msa) =
+            c_root_superblock(&arc(), &exec, TXG, root_bp, VDEV, Some(ASHIFT), None, None)
+                .expect("the c root");
+        let got: alloc::collections::BTreeSet<u64> = sb
+            .objset(MOS_OBJSET_ID)
+            .expect("the MOS")
+            .objects
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            got,
+            alloc::collections::BTreeSet::from([1u64, 3]),
+            "the two live records, with the freed middle id (2) as a hole"
+        );
+        // G4: the next id is the **hole** (2), not `max + 1` (4).
+        assert_eq!(
+            sb.next_objset_id, 2,
+            "the freed middle id is re-seeded (G4)"
+        );
+        assert_eq!(
+            sb.next_objset_id,
+            crate::dmu::space::next_free_id(&got),
+            "lowest-free, matching C dmu_object_alloc"
+        );
+    }
+
+    #[test]
     fn open_from_c_root_roundtrips_the_datasets() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (_pool, root) = new_layout_pool(mem.clone());
@@ -5179,7 +5314,15 @@ mod tests {
             got, want,
             "every interior's records, keyed by the flat block id"
         );
-        assert_eq!(sb.next_objset_id, *want.iter().max().unwrap() + 1);
+        // G4: the next id is the **lowest free** (this synthetic pool leaves
+        // the low range — including id 1 — as holes), not `max + 1`. A
+        // `max + 1` seed would skip the reusable holes C `dmu_object_alloc`
+        // re-uses.
+        assert_eq!(
+            sb.next_objset_id,
+            crate::dmu::space::next_free_id(&want),
+            "next id reuses the lowest hole (G4)"
+        );
     }
 
     #[test]

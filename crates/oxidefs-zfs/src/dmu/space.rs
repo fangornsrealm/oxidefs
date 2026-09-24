@@ -30,7 +30,7 @@
 
 use core::mem;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::Arc;
@@ -294,6 +294,33 @@ pub struct DmuSuperblock {
     /// blob, which is *not* persisted — C allocates from offset 0 up), so
     /// every allocator entry point routes to the group instead of `space`.
     pub c_space: Option<Arc<crate::metaslab::MetaslabGroup>>,
+}
+
+/// The lowest object id at or above 1 not in `used` — a hole a freed object
+/// left behind — or one past the highest used id when the low range is full.
+///
+/// C `dmu_object_alloc` hands out ids in this **lowest-free order** (a
+/// sparse-block scan over the dnode array), so an imported pool with holes
+/// must reuse them before extending past the cursor (G4 — the `max + 1`
+/// seed is C-parity only when the low range is contiguous).
+pub fn next_free_id(used: &BTreeSet<u64>) -> u64 {
+    let mut candidate = 1;
+    loop {
+        if used.contains(&candidate) {
+            candidate = candidate.saturating_add(1);
+            // Past the highest used id there is nothing left that can be a
+            // hole: the next id is one past it.
+            if let Some(max) = used.iter().next_back() {
+                if candidate > *max {
+                    return max.saturating_add(1);
+                }
+            } else {
+                return candidate;
+            }
+        } else {
+            return candidate;
+        }
+    }
 }
 
 impl DmuSuperblock {
@@ -573,6 +600,45 @@ mod tests {
     use super::*;
 
     const VDEV: u64 = 1 << 24; // 16 MiB
+
+    // -- G4: `next_free_id` (C `dmu_object_alloc` lowest-free scan) --------
+
+    #[test]
+    fn next_free_id_of_an_empty_set_is_first() {
+        let used: BTreeSet<u64> = BTreeSet::new();
+        assert_eq!(next_free_id(&used), 1);
+    }
+
+    #[test]
+    fn next_free_id_extends_past_a_contiguous_low_range() {
+        // No holes: one past the highest used id (the old `max + 1` behavior,
+        // still correct when the low range is contiguous).
+        let used = BTreeSet::from([1u64, 2, 3, 4, 5]);
+        assert_eq!(next_free_id(&used), 6);
+    }
+
+    #[test]
+    fn next_free_id_reuses_the_lowest_hole() {
+        // Objects 1, 2, 4 — a hole at 3 (the G4 scenario: C creates three
+        // objects, frees the middle one; the next hand-out is the hole, not
+        // `max + 1 == 5`).
+        let used = BTreeSet::from([1u64, 2, 4]);
+        assert_eq!(next_free_id(&used), 3);
+    }
+
+    #[test]
+    fn next_free_id_walks_a_gap_below_the_first_used() {
+        // A hole below the lowest used id: the low range itself is a hole.
+        let used = BTreeSet::from([7u64, 8]);
+        assert_eq!(next_free_id(&used), 1);
+    }
+
+    #[test]
+    fn next_free_id_reuses_the_lowest_of_several_holes() {
+        // Holes at 2 and 4: the lowest (2) is handed out first.
+        let used = BTreeSet::from([1u64, 3, 5]);
+        assert_eq!(next_free_id(&used), 2);
+    }
 
     #[test]
     fn fresh_pool_has_expected_geometry() {

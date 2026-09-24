@@ -54,10 +54,6 @@ use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::ZioExecutor;
 
-/// The first object id the MVP hands out (C `DMU_FIRST_FREE_OBJECT`, relaxed
-/// to 1 — the MVP does not reserve the low ids).
-const DMU_FIRST_OBJECT: u64 = 1;
-
 /// The DMU address space of one dataset (C `objset_t`).
 pub struct Objset {
     /// The objset id (C `os_id`).
@@ -67,11 +63,12 @@ pub struct Objset {
     /// The in-memory dnodes: `objid → Arc<Dnode>` (C `os_dnodes`; the shared
     /// dnode every dbuf / tx of the object names — audit §3).
     dnodes: BTreeMap<u64, Arc<Dnode>>,
-    /// The next free object id (C `os_next_alloc`): a monotonic counter,
-    /// **not** derived from the allocated set — C hands out ids one at a
-    /// time (`dmu_objset_next_object` increments `os_next_alloc`), so ids
-    /// claimed but not yet materialized are never re-handed.
-    next_alloc: u64,
+    /// Object ids handed out by [`Self::next_object`] but not yet materialized
+    /// by a `create_object` / `write` — so a batch of claims is never
+    /// re-handed before its owner commits (C `dmu_object_alloc` claims the id
+    /// at hand-out time). A freed object's id leaves this set and becomes a
+    /// hole the next hand-out reuses (G4).
+    claimed: BTreeSet<u64>,
     /// Open holds (C `os_hold`).
     holds: AtomicUsize,
 }
@@ -122,7 +119,7 @@ impl Objset {
             id,
             sb,
             dnodes: BTreeMap::new(),
-            next_alloc: DMU_FIRST_OBJECT,
+            claimed: BTreeSet::new(),
             holds: AtomicUsize::new(0),
         })
     }
@@ -149,7 +146,7 @@ impl Objset {
             id,
             sb,
             dnodes: BTreeMap::new(),
-            next_alloc: DMU_FIRST_OBJECT,
+            claimed: BTreeSet::new(),
             holds: AtomicUsize::new(0),
         };
         let objects = os.record().objects.clone();
@@ -158,9 +155,9 @@ impl Objset {
                 return Err(e);
             }
         }
-        // Resume the counter past everything loaded (C: `os_next_alloc` is
-        // seeded from the on-disk objects on open).
-        os.next_alloc = os.dnodes.keys().max().map_or(DMU_FIRST_OBJECT, |m| m + 1);
+        // The hand-out is derived from the used set (C `dmu_object_alloc`
+        // lowest-free scan), not a persisted cursor: holes left by freed
+        // objects are reused before extending (G4), so nothing to resume here.
         Ok(os)
     }
 
@@ -430,6 +427,9 @@ impl Objset {
 
         self.record_mut().objects.remove(&objid);
         self.dnodes.remove(&objid);
+        // The id is a hole again (C `dmu_object_alloc` reuses freed dnodes):
+        // drop the claim so the next hand-out can take it (G4).
+        self.claimed.remove(&objid);
         self.refresh_used();
 
         // Durable: the superblock reflects the freed space.
@@ -460,15 +460,23 @@ impl Objset {
 
     // -- object registry (C `dmu_objset_next_object`) --------------------
 
-    /// The next free object id (C `dmu_objset_next_object`): a monotonic
-    /// hand-out — the id is consumed at claim time, so a batch of claims is
-    /// never repeated even before any object is materialized (object ids are
-    /// never reused).
+    /// The next free object id (C `dmu_objset_next_object` / `dmu_object_alloc`):
+    /// the **lowest-free** id — a hole a freed object left behind is reused
+    /// before the cursor extends (G4). Ids already handed out but not yet
+    /// materialized are never re-handed (claim set).
     #[must_use]
     pub fn next_object(&mut self) -> u64 {
-        let next = self.next_alloc;
-        self.next_alloc = next + 1;
-        next
+        let mut used = self
+            .record()
+            .objects
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        used.extend(self.dnodes.keys().copied());
+        used.extend(self.claimed.iter().copied());
+        let id = crate::dmu::space::next_free_id(&used);
+        self.claimed.insert(id);
+        id
     }
 
     /// Whether object `objid` exists in this objset — held in memory or
@@ -1125,6 +1133,34 @@ mod tests {
         os.write(first, 0, vec![3u8; DBLKSZ as usize], TXG, &a, &dev)
             .expect("write");
         assert_eq!(os.next_object(), first + 1);
+    }
+
+    #[test]
+    fn next_object_reuses_holes_left_by_freed_objects() {
+        // C `dmu_object_alloc` reuses the holes a freed object leaves (G4):
+        // hand out ids in lowest-free order, so freeing the middle of a run
+        // puts it back in the pool before the cursor extends past the run.
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let o1 = os.next_object();
+        let o2 = os.next_object();
+        let o3 = os.next_object();
+        assert!(
+            (o1 < o2) && (o2 < o3),
+            "ids are handed out in ascending order"
+        );
+        os.write(o1, 0, vec![1u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w1");
+        os.write(o2, 0, vec![2u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w2");
+        os.write(o3, 0, vec![3u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w3");
+        // Free the middle object -> a hole at `o2`.
+        os.free_object(o2, TXG, &a, &dev).expect("free the middle");
+        // The next hand-out is the hole, not one past `o3` (the old
+        // monotonic `max + 1` behavior skipped it).
+        assert_eq!(os.next_object(), o2, "G4: the freed id is reused");
     }
 
     #[test]

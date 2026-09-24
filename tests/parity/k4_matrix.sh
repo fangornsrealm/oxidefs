@@ -71,21 +71,24 @@ c_show() {
 }
 
 # ══════════════════ ZFS mount capability preflight (G2) ══════════════════
-# In a session where the ZFS VFS is unreachable (/proc/fs/zfs absent, no
-# zfsd), `zfs mount` is unreliable — it can return rc=0 while the dataset
-# never mounts, the mountpoint directory still gets created, and dd/cmp
-# round-trips land on the *underlying* filesystem (the ext4 stub). Those
-# PASSes prove nothing about ZFS interop. Verify the capability with a
-# scratch pool (a real `zfs`-typed mount + a clean unmount); when it is
-# absent, the mount-dependent gates below report INVAL — not PASS (false
-# positive) and not FAIL (not a product regression).
+# In a session where the ZFS VFS is unreachable (no zfs kstat, no zfsd),
+# `zfs mount` is unreliable — it can return rc=0 while the dataset never
+# mounts, the mountpoint directory still gets created, and dd/cmp round-trips
+# land on the *underlying* filesystem (the ext4 stub). Those PASSes prove
+# nothing about ZFS interop. Verify the capability with a scratch pool (a
+# real `zfs`-typed mount + a clean unmount); when it is absent, the
+# mount-dependent gates below report INVAL — not PASS (false positive) and
+# not FAIL (not a product regression).
 ZFS_MOUNT_OK=1
 zfs_mount_capability() {
     local img="$WORK/zzcap.img"
     local alt="$WORK/zzcap-mp"
     local ds="$alt/zzcap/ds"
     local rc=0
-    [ -d /proc/fs/zfs ] || rc=1
+    # The zfs kstat: /proc/fs/zfs on illumos, /proc/spl/kstat/zfs on Linux.
+    # (Linux has no /proc/fs/zfs — accept the SPL path too, else the preflight
+    # reports ZFS unavailable even though mounting works.)
+    [ -d /proc/fs/zfs ] || [ -d /proc/spl/kstat/zfs ] || rc=1
     if [ "$rc" -eq 0 ]; then
         dd if=/dev/zero of="$img" bs=1M count=32 status=none
         "${SUDO[@]}" timeout "$CTIMEOUT" zpool create -o "altroot=$alt" zzcap "$img" >/dev/null 2>&1 || rc=1
@@ -117,9 +120,10 @@ zfs_mount_capability
 if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
     echo "  (preflight) ZFS mount capability: OK — the I/O gates below are valid"
 else
-    echo "  (preflight) ZFS mount capability: UNAVAILABLE (no /proc/fs/zfs or"
-    echo "              scratch mount failed) — mount-dependent gates report"
-    echo "              INVAL, not PASS/FAIL; re-run when zfsd is available"
+    echo "  (preflight) ZFS mount capability: UNAVAILABLE (no zfs kstat —"
+    echo "              /proc/fs/zfs and /proc/spl/kstat/zfs — or scratch"
+    echo "              mount failed) — mount-dependent gates report"
+    echo "              INVAL, not PASS/FAIL; re-run when the zfs VFS is up"
 fi
 
 # ══════════════════ B→A: one matrix case ══════════════════
