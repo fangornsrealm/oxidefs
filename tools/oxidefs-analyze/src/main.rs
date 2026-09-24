@@ -9,10 +9,14 @@
 //!   layer know which fields must become `Option<Arc<Mutex<T>>>`.
 //!
 //! - `data/exported-symbols.json` – every `EXPORT_SYMBOL[_GPL](sym)` entry,
-//!   the kernel-visible API surface the module must re-implement.
+//!   the kernel-visible API surface the module must re-implement, plus the
+//!   full runtime-tunable surface (see below) under `"tunables"`.
 //!
-//! - `data/module-params.json` – every `module_param[_call](name, …)` entry,
-//!   the runtime tunables exposed by the module.
+//! - `data/module-params.json` – every runtime tunable: the raw
+//!   `module_param[_call](name, …)` declarations *and* the
+//!   `ZFS_MODULE_PARAM[_CALL](_VIRTUAL_PARAM_CALL)(…)` declarations that
+//!   make up most of the `zfs_*` tunables. Where the C source declares an
+//!   initializer, the tunable's default value is resolved into `"default"`.
 //!
 //! The extractor is deliberately lexical (comment stripping, line scanning,
 //! and brace matching) rather than a full C parser. It is accurate enough
@@ -20,7 +24,7 @@
 //! symbols are exported) and is trivial to extend as the safe-Rust layer
 //! matures.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -129,21 +133,60 @@ struct ExportedSymbolsReport {
     count: usize,
     /// All exported symbols, sorted by name.
     symbols: Vec<ExportedSymbol>,
+    /// Number of runtime tunables.
+    tunable_count: usize,
+    /// All runtime tunables (module parameters), sorted by name — the
+    /// `module_param[_call]` and `ZFS_MODULE_PARAM[_CALL]` surface, with
+    /// best-effort resolved default values. Same data as `module-params.json`.
+    tunables: Vec<ModuleParam>,
 }
 
-/// A single `module_param` entry.
+/// A single runtime tunable (module parameter).
+///
+/// Covers both the raw `module_param[_call](…)` declarations (used for
+/// `spl_*`, `icp_*`, and some `zfs_*` parameters) and the
+/// `ZFS_MODULE_PARAM[_CALL](_VIRTUAL_PARAM_CALL)(…)` declarations that make
+/// up most of the `zfs_*` tunables.
 #[derive(Debug, Clone, Serialize)]
 struct ModuleParam {
-    /// The parameter name.
+    /// The parameter name as exposed by the kernel module
+    /// (`prefix + name` for `ZFS_MODULE_PARAM`).
     name: String,
-    /// The C type declared for the parameter (e.g. `int`, `uint`).
+    /// The C type declared for the parameter (e.g. `int`, `uint`, `UINT`,
+    /// `U64`), or `custom` when a custom setter is used.
     param_type: String,
-    /// `true` if declared with `module_param_call` (custom set/get).
+    /// `true` if declared with custom set/get functions.
     is_call: bool,
     /// The source file.
     file: String,
-    /// The 1-based line number.
+    /// The 1-based line number of the declaration.
     line: usize,
+    /// The kernel module that would register this parameter
+    /// (`zfs`, `spl`, `freebsd`, …), derived from the file location.
+    module: String,
+    /// The sysctl scope prefix (e.g. `zfs_metaslab`), for
+    /// `ZFS_MODULE_PARAM` declarations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    /// Permission: `ZMOD_RW`/`ZMOD_RD` or the octal mode (`0644`, …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    perm: Option<String>,
+    /// Human-readable description, when one is available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// Custom setter function (`ZFS_MODULE_PARAM_CALL` / `module_param_call`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setfunc: Option<String>,
+    /// Custom getter function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    getfunc: Option<String>,
+    /// The C variable backing the tunable (null for virtual parameters).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    var: Option<String>,
+    /// The default (initial) value, best-effort resolved from the C source.
+    /// An empty string means "declared without an initializer" (C zero-init).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    r#default: Option<String>,
 }
 
 /// The full module-params report.
@@ -291,7 +334,14 @@ fn collect_files(root: &Path, include_sources: bool) -> Result<Vec<PathBuf>> {
                     || name == "oxidefs"
                     || name == "TEST"
                     || name == "tests";
-                if !skip {
+                // Skip nested checkouts of other ZFS trees — either a full
+                // git checkout (carries its own `.git`) or a bare source
+                // copy (recognized by the OpenZFS repo layout of a
+                // top-level `cmd/` + `module/` pair) — so their duplicate
+                // sources are not scanned.
+                let nested_repo = path.join(".git").exists()
+                    || (path.join("module").is_dir() && path.join("cmd").is_dir());
+                if !skip && !nested_repo {
                     stack.push(path);
                 }
             } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -575,7 +625,7 @@ fn extract_exports(src: &str, file: &str) -> Vec<ExportedSymbol> {
 // Module-param extraction
 // ─────────────────────────────────────────────────────────────────────
 
-/// Extract `module_param(_call)(name, type, perm)` entries from a file.
+/// Extract `module_param(_call)(name, …)` entries from a file.
 fn extract_module_params(src: &str, file: &str) -> Vec<ModuleParam> {
     let cleaned = strip_block_comments(src);
     let lines: Vec<&str> = cleaned.split('\n').collect();
@@ -608,15 +658,546 @@ fn extract_module_params(src: &str, file: &str) -> Vec<ModuleParam> {
             None => continue,
         };
         let param_type = rest[..second_comma].trim().to_string();
+        let mut setfunc = None;
+        let mut getfunc = None;
+        let mut perm = None;
+        if is_call {
+            // `module_param_call(name, set, get, perm)`
+            setfunc = Some(param_type.clone());
+            let r2 = rest[second_comma + 1..].trim();
+            if let Some(c) = r2.find(',') {
+                getfunc = Some(r2[..c].trim().to_string());
+                perm = Some(clean_mode(r2[c + 1..].trim()));
+            }
+        } else {
+            // `module_param(name, type, perm)`
+            perm = Some(clean_mode(rest[second_comma + 1..].trim()));
+        }
         out.push(ModuleParam {
-            name,
+            name: name.clone(),
             param_type,
             is_call,
             file: file.to_string(),
             line: idx + 1,
+            module: module_for_path(file).to_string(),
+            scope: None,
+            perm,
+            description: find_module_parm_desc(&cleaned, &name),
+            setfunc,
+            getfunc,
+            var: Some(name),
+            r#default: None,
         });
     }
     out
+}
+
+/// Trim a permission token down to its digits (e.g. `0644` from `0644)`).
+fn clean_mode(tok: &str) -> String {
+    tok.chars().take_while(|c| c.is_ascii_digit()).collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ZFS_MODULE_PARAM extraction
+// ─────────────────────────────────────────────────────────────────────
+
+/// The kernel module a source file belongs to, derived from its path.
+///
+/// `module/os/linux/spl/*` compiles into the `spl` module; the rest of
+/// `module/` (Linux and the generic parts) into `zfs`; platform-specific
+/// trees get their own tag.
+fn module_for_path(file: &str) -> &'static str {
+    if file.starts_with("module/os/linux/spl/") {
+        "spl"
+    } else if file.starts_with("module/os/linux/") {
+        "zfs"
+    } else if file.starts_with("module/os/freebsd/") {
+        "freebsd"
+    } else if file.starts_with("module/os/illumos/") || file.starts_with("module/os/solaris/") {
+        "illumos"
+    } else if file.starts_with("module/") {
+        "zfs"
+    } else {
+        "other"
+    }
+}
+
+/// True if the byte can appear in a C identifier.
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Strip one layer of surrounding double quotes from a C string literal
+/// and unescape `\"` / `\\` sequences.
+fn unquote(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        t.to_string()
+    }
+}
+
+/// Join a run of adjacent C string literals — `"a " "b"` becomes `a b` —
+/// the form ZFS uses for long descriptions. Returns `None` when the text
+/// is not composed solely of string literals.
+fn join_string_literals(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut any = false;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            return if any { Some(out) } else { None };
+        }
+        let mut j = i + 1;
+        let mut closed = false;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                closed = true;
+                break;
+            }
+            j += 1;
+        }
+        if !closed {
+            return None;
+        }
+        out.push_str(&unquote(&t[i..j + 1]));
+        any = true;
+        i = j + 1;
+    }
+    Some(out)
+}
+
+/// Split a macro argument list on top-level (depth-0) commas, honoring C
+/// string literals and nested brackets.
+fn split_top_level_args(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 1; // skip the escaped character
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(s[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Given the index of an opening `(`, return the index of the matching
+/// `)`, honoring string literals and nested brackets.
+fn closing_paren(src: &str, open_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Decide whether a `ZFS_MODULE_PARAM*(` occurrence is a real declaration
+/// site (as opposed to the `#define` of the macro itself or part of a
+/// longer identifier).
+fn is_decl_site(before: &str) -> bool {
+    // An identifier character immediately adjacent to the macro name
+    // (no whitespace between) means a longer identifier, e.g.
+    // `MY_ZFS_MODULE_PARAM(`.
+    if let Some(b) = before.as_bytes().last() {
+        if is_ident_char(*b) {
+            return false;
+        }
+    }
+    // A preceding `#define` word means this is the macro's definition.
+    let last_word = before
+        .trim_end()
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or("");
+    last_word != "define" && last_word != "#define"
+}
+
+/// Parse one `ZFS_MODULE_PARAM*` call's argument list.
+///
+/// `ZFS_MODULE_PARAM(scope, prefix, name, type, perm, desc)` has 6 args;
+/// `ZFS_MODULE_PARAM_CALL` / `ZFS_MODULE_VIRTUAL_PARAM_CALL` replace
+/// `type` with `setfunc, getfunc` (7 args). The Linux parameter name —
+/// and, for non-virtual parameters, the backing C variable — is
+/// `prefix ## name` (see `mod_compat.h`).
+fn parse_zfs_module_param(
+    args: &[String],
+    is_call: bool,
+    is_virtual: bool,
+    file: &str,
+    line: usize,
+) -> Option<ModuleParam> {
+    let (perm_arg, desc_arg) = if is_call {
+        if args.len() != 7 {
+            return None;
+        }
+        (&args[5], &args[6])
+    } else {
+        if args.len() != 6 {
+            return None;
+        }
+        (&args[4], &args[5])
+    };
+    let name = format!("{}{}", args[1].trim(), args[2].trim());
+    let (param_type, setfunc, getfunc) = if is_call {
+        (
+            "custom".to_string(),
+            Some(args[3].trim().to_string()),
+            Some(args[4].trim().to_string()),
+        )
+    } else {
+        (args[3].trim().to_string(), None, None)
+    };
+    let var = if is_virtual { None } else { Some(name.clone()) };
+    Some(ModuleParam {
+        name,
+        param_type,
+        is_call,
+        file: file.to_string(),
+        line,
+        module: module_for_path(file).to_string(),
+        scope: Some(args[0].trim().to_string()),
+        perm: Some(perm_arg.trim().to_string()),
+        description: join_string_literals(desc_arg).or_else(|| {
+            let t = desc_arg.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }),
+        setfunc,
+        getfunc,
+        var,
+        r#default: None,
+    })
+}
+
+/// Extract every `ZFS_MODULE_PARAM[_CALL]` / `ZFS_MODULE_VIRTUAL_PARAM_CALL`
+/// declaration from a single source file.
+fn extract_zfs_module_params(src: &str, file: &str) -> Vec<ModuleParam> {
+    let cleaned = strip_block_comments(src);
+    const MACROS: &[(&str, bool, bool)] = &[
+        ("ZFS_MODULE_PARAM(", false, false),
+        ("ZFS_MODULE_PARAM_CALL(", true, false),
+        ("ZFS_MODULE_VIRTUAL_PARAM_CALL(", true, true),
+    ];
+    let mut out = Vec::new();
+    for (macro_name, is_call, is_virtual) in MACROS {
+        let mut from = 0usize;
+        while let Some(rel) = cleaned[from..].find(macro_name) {
+            let open_idx = from + rel;
+            if is_decl_site(&cleaned[..open_idx]) {
+                let paren = open_idx + macro_name.len() - 1;
+                if let Some(close) = closing_paren(&cleaned, paren) {
+                    let inner = &cleaned[open_idx + macro_name.len()..close];
+                    let line = cleaned[..open_idx].matches('\n').count() + 1;
+                    let args = split_top_level_args(inner);
+                    if let Some(p) =
+                        parse_zfs_module_param(&args, *is_call, *is_virtual, file, line)
+                    {
+                        out.push(p);
+                    }
+                    from = close + 1;
+                    continue;
+                }
+            }
+            from = open_idx + 1;
+        }
+    }
+    out
+}
+
+/// Find a `MODULE_PARM_DESC(name, "...")` description for a raw
+/// `module_param` declaration.
+fn find_module_parm_desc(cleaned: &str, name: &str) -> Option<String> {
+    let needle = format!("MODULE_PARM_DESC({}, ", name);
+    let mut from = 0usize;
+    while let Some(rel) = cleaned[from..].find(&needle) {
+        let start = from + rel + needle.len();
+        let rest = cleaned[start..].trim_start();
+        if let Some(q) = rest.find('"') {
+            let s = &rest[q..];
+            let bytes = s.as_bytes();
+            let mut k = 1usize;
+            while k < bytes.len() {
+                if bytes[k] == b'\\' {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] == b'"' {
+                    return Some(unquote(&s[..k + 1]));
+                }
+                k += 1;
+            }
+        }
+        from = start;
+    }
+    None
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Default (initial) value resolution
+// ─────────────────────────────────────────────────────────────────────
+
+/// Scalar type words that may legally precede a tunable's definition.
+const TYPE_WORDS: &[&str] = &[
+    "void",
+    "char",
+    "signed",
+    "unsigned",
+    "short",
+    "long",
+    "int",
+    "float",
+    "double",
+    "bool",
+    "boolean",
+    "uchar",
+    "uint",
+    "int_t",
+    "uint_t",
+    "int8_t",
+    "uint8_t",
+    "int16_t",
+    "uint16_t",
+    "int32_t",
+    "uint32_t",
+    "int64_t",
+    "uint64_t",
+    "size_t",
+    "ssize_t",
+    "off_t",
+    "intptr_t",
+    "uintptr_t",
+    "caddr_t",
+];
+
+/// True when the identifier at `pos` is the name in a definition whose
+/// type is one of `TYPE_WORDS` (optionally preceded by storage-class
+/// specifiers) — as opposed to a use, a call, an `extern` declaration,
+/// or an array.
+fn is_definition_site(cleaned: &str, pos: usize) -> bool {
+    let bytes = cleaned.as_bytes();
+    let mut words: Vec<&str> = Vec::new();
+    let mut i = pos;
+    while i > 0 && words.len() < 3 {
+        while i > 0
+            && (bytes[i - 1] == b' '
+                || bytes[i - 1] == b'\t'
+                || bytes[i - 1] == b'\n'
+                || bytes[i - 1] == b'\r')
+        {
+            i -= 1;
+        }
+        if i == 0 {
+            break;
+        }
+        let mut j = i;
+        while j > 0 && is_ident_char(bytes[j - 1]) {
+            j -= 1;
+        }
+        if j == i {
+            break; // preceded by a non-identifier (e.g. `(` or `&`)
+        }
+        words.push(&cleaned[j..i]);
+        i = j;
+    }
+    if words.iter().any(|w| *w == "extern") {
+        return false; // extern declaration, not a definition
+    }
+    words.iter().any(|w| TYPE_WORDS.contains(w))
+}
+
+/// Given the start of a definition-site variable name, capture its
+/// initializer: `= <expr>` (returned verbatim) or a bare `;` (C
+/// zero-initialization, returned as an empty string).
+fn definition_initializer(cleaned: &str, pos: usize, var_len: usize) -> Option<String> {
+    let bytes = cleaned.as_bytes();
+    let mut i = pos + var_len;
+    while i < bytes.len()
+        && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r')
+    {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    match bytes[i] {
+        b';' => Some(String::new()),
+        b'=' if i + 1 < bytes.len() && bytes[i + 1] != b'=' => {
+            let end = scan_to_statement_end(bytes, i + 1)?;
+            Some(cleaned[i + 1..end].trim().to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Scan to the first `;` at bracket depth 0 (string-literal aware).
+fn scan_to_statement_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the definition of `var` in one (comment-stripped) file and return
+/// its initializer (empty string for C zero-initialization), or `None`.
+fn find_default_in(cleaned: &str, var: &str) -> Option<String> {
+    let bytes = cleaned.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = cleaned[from..].find(var) {
+        let pos = from + rel;
+        let end = pos + var.len();
+        let before_ok = pos == 0 || !is_ident_char(bytes[pos - 1]);
+        let after_ok = end >= bytes.len() || !is_ident_char(bytes[end]);
+        if before_ok && after_ok && is_definition_site(cleaned, pos) {
+            if let Some(init) = definition_initializer(cleaned, pos, var.len()) {
+                return Some(init);
+            }
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+/// Resolve the default values of a set of tunable variables across all
+/// sources (first definition, in file order, wins).
+fn resolve_defaults(vars: &HashSet<String>, cleaned_sources: &[String]) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut sorted: Vec<&String> = vars.iter().collect();
+    sorted.sort();
+    for var in sorted {
+        for src in cleaned_sources {
+            if let Some(init) = find_default_in(src, var) {
+                out.insert(var.clone(), init);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Number of populated optional fields — used to keep the richer of two
+/// entries that share a kernel parameter name.
+fn param_info_score(p: &ModuleParam) -> usize {
+    let mut n = 0usize;
+    if p.scope.is_some() {
+        n += 1;
+    }
+    if p.perm.is_some() {
+        n += 1;
+    }
+    if p.description.is_some() {
+        n += 1;
+    }
+    if p.setfunc.is_some() {
+        n += 1;
+    }
+    if p.getfunc.is_some() {
+        n += 1;
+    }
+    if p.var.is_some() {
+        n += 1;
+    }
+    n
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -660,38 +1241,67 @@ fn analyze(cli: &Cli) -> Result<()> {
         entries: struct_entries,
     };
 
-    // ── exported symbols ───────────────────────────────────────────────
-    let mut exports = Vec::new();
+    // Read every source once; exports, tunables, and default-value
+    // resolution all operate on the same text.
+    let mut srcs: Vec<(String, String)> = Vec::new();
     for path in &sources {
         let rel = rel_path(&cli.tree, path);
-        let src = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        exports.extend(extract_exports(&src, &rel));
+        if let Ok(src) = fs::read_to_string(path) {
+            srcs.push((rel, src));
+        }
+    }
+
+    // ── tunables (module parameters) ───────────────────────────────────
+    let mut params = Vec::new();
+    for (rel, src) in &srcs {
+        params.extend(extract_module_params(src, rel));
+        params.extend(extract_zfs_module_params(src, rel));
+    }
+    // Dedupe by kernel parameter name, keeping the richer entry (the one
+    // with more of the optional fields populated).
+    let mut best: HashMap<String, ModuleParam> = HashMap::new();
+    for p in params {
+        match best.get(&p.name) {
+            Some(existing) if param_info_score(existing) >= param_info_score(&p) => {}
+            _ => {
+                best.insert(p.name.clone(), p);
+            }
+        }
+    }
+    let mut tunables: Vec<ModuleParam> = best.into_values().collect();
+    tunables.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Resolve default (initial) values from the C definitions.
+    let vars: HashSet<String> = tunables.iter().filter_map(|p| p.var.clone()).collect();
+    let cleaned_sources: Vec<String> = srcs.iter().map(|(_, s)| strip_block_comments(s)).collect();
+    let defaults = resolve_defaults(&vars, &cleaned_sources);
+    for p in tunables.iter_mut() {
+        if p.r#default.is_none() {
+            let key = p.var.clone().unwrap_or_else(|| p.name.clone());
+            if let Some(d) = defaults.get(&key) {
+                p.r#default = Some(d.clone());
+            }
+        }
+    }
+
+    // ── exported symbols ───────────────────────────────────────────────
+    let mut exports = Vec::new();
+    for (rel, src) in &srcs {
+        exports.extend(extract_exports(src, rel));
     }
     exports.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     let export_report = ExportedSymbolsReport {
         root: cli.tree.display().to_string(),
         count: exports.len(),
         symbols: exports,
+        tunable_count: tunables.len(),
+        tunables: tunables.clone(),
     };
 
-    // ── module params ──────────────────────────────────────────────────
-    let mut params = Vec::new();
-    for path in &sources {
-        let rel = rel_path(&cli.tree, path);
-        let src = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        params.extend(extract_module_params(&src, &rel));
-    }
-    params.sort_by(|a, b| a.name.cmp(&b.name));
     let param_report = ModuleParamsReport {
         root: cli.tree.display().to_string(),
-        count: params.len(),
-        params,
+        count: tunables.len(),
+        params: tunables.clone(),
     };
 
     // ── write outputs ──────────────────────────────────────────────────
@@ -719,12 +1329,13 @@ fn analyze(cli: &Cli) -> Result<()> {
         struct_report.total_children
     );
     println!(
-        "wrote {} ({} symbols)",
+        "wrote {} ({} symbols, {} tunables)",
         export_path.display(),
-        export_report.count
+        export_report.count,
+        export_report.tunable_count
     );
     println!(
-        "wrote {} ({} params)",
+        "wrote {} ({} tunables)",
         param_path.display(),
         param_report.count
     );
@@ -837,5 +1448,141 @@ mod tests {
     fn strip_line_comment_basic() {
         assert_eq!(strip_line_comment("int x; // tail"), "int x; ");
         assert_eq!(strip_line_comment("int x;"), "int x;");
+    }
+
+    #[test]
+    fn extract_zfs_module_params_basic() {
+        let src = r#"
+uint_t zfs_vdev_default_ms_count = 1;
+ZFS_MODULE_PARAM(zfs_vdev, zfs_vdev_, default_ms_count, UINT, ZMOD_RW,
+	"Target number of metaslabs per top-level vdev");
+
+uint_t zfs_arc_min = 8 * 1024 * 1024;
+ZFS_MODULE_PARAM_CALL(zfs_arc, zfs_arc_, min, param_set_arc_min,
+	param_get_uint, ZMOD_RW,
+	"Minimum size of the arc cache in bytes. "
+	"A value of 0 disables the arc cache.");
+"#;
+        let out = extract_zfs_module_params(src, "module/zfs/vdev.c");
+        assert_eq!(out.len(), 2);
+
+        let p = &out[0];
+        assert_eq!(p.name, "zfs_vdev_default_ms_count");
+        assert_eq!(p.param_type, "UINT");
+        assert!(!p.is_call);
+        assert_eq!(p.scope.as_deref(), Some("zfs_vdev"));
+        assert_eq!(p.perm.as_deref(), Some("ZMOD_RW"));
+        assert_eq!(
+            p.description.as_deref(),
+            Some("Target number of metaslabs per top-level vdev")
+        );
+        assert_eq!(p.var.as_deref(), Some("zfs_vdev_default_ms_count"));
+        assert!(p.r#default.is_none());
+        assert_eq!(p.module, "zfs");
+
+        let p = &out[1];
+        assert_eq!(p.name, "zfs_arc_min");
+        assert_eq!(p.param_type, "custom");
+        assert!(p.is_call);
+        assert_eq!(p.setfunc.as_deref(), Some("param_set_arc_min"));
+        assert_eq!(p.getfunc.as_deref(), Some("param_get_uint"));
+        assert_eq!(
+            p.description.as_deref(),
+            Some(
+                "Minimum size of the arc cache in bytes. \
+                 A value of 0 disables the arc cache."
+            )
+        );
+        assert_eq!(p.var.as_deref(), Some("zfs_arc_min"));
+    }
+
+    #[test]
+    fn extract_zfs_module_params_virtual() {
+        let src = "ZFS_MODULE_VIRTUAL_PARAM_CALL(zfs_zio, zio_, taskq_read,\n\
+                   \tpriority_setfunc, priority_getfunc, ZMOD_RW,\n\
+                   \t\"virtual parameter\");\n";
+        let out = extract_zfs_module_params(src, "module/zfs/spa.c");
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.name, "zio_taskq_read");
+        assert!(p.var.is_none());
+        assert_eq!(p.setfunc.as_deref(), Some("priority_setfunc"));
+        assert_eq!(p.getfunc.as_deref(), Some("priority_getfunc"));
+        assert_eq!(p.perm.as_deref(), Some("ZMOD_RW"));
+    }
+
+    #[test]
+    fn extract_zfs_module_params_skips_define() {
+        let src = concat!(
+            "#define ZFS_MODULE_PARAM(a, b, c, d, e, f) module_param(c, d, e)\n",
+            "int zfs_foo = 1;\n",
+            "ZFS_MODULE_PARAM(zfs_foo, zfs_, foo, INT, ZMOD_RW, \"desc\");\n",
+        );
+        let out = extract_zfs_module_params(src, "module/zfs/foo.c");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "zfs_foo");
+        assert_eq!(out[0].description.as_deref(), Some("desc"));
+    }
+    #[test]
+    fn extract_zfs_module_params_after_ifdef() {
+        // A declaration right after `#ifdef _KERNEL` must not be rejected
+        // by the `is_decl_site` adjacency check.
+        let src = concat!(
+            "#ifdef _KERNEL\n",
+            "ZFS_MODULE_VIRTUAL_PARAM_CALL(zfs_zio, zio_, taskq_read,\n",
+            "\tpa, pb, ZMOD_RW, \"desc\");\n",
+            "#endif\n",
+        );
+        let out = extract_zfs_module_params(src, "module/zfs/spa.c");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "zio_taskq_read");
+    }
+
+    #[test]
+    fn split_top_level_args_with_punctuated_desc() {
+        let args = split_top_level_args(
+            "zfs_metaslab, zfs_metaslab_, rebalance_delay, INT, ZMOD_RW, \
+             \"delay between each metaslab rebalance, in (ms)\"",
+        );
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[0], "zfs_metaslab");
+        assert_eq!(
+            join_string_literals(&args[5]).as_deref(),
+            Some("delay between each metaslab rebalance, in (ms)")
+        );
+    }
+
+    #[test]
+    fn resolve_defaults_finds_initializers() {
+        let srcs = vec![
+            "int unused;\nstatic int zfs_a = 3;\n".to_string(),
+            "uint_t zfs_b;\n".to_string(),
+            "int zfs_c = 1 + 2;\n".to_string(),
+        ];
+        let vars: HashSet<String> = ["zfs_a", "zfs_b", "zfs_c", "zfs_missing"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let d = resolve_defaults(&vars, &srcs);
+        assert_eq!(d.get("zfs_a").map(String::as_str), Some("3"));
+        assert_eq!(d.get("zfs_b").map(String::as_str), Some(""));
+        assert_eq!(d.get("zfs_c").map(String::as_str), Some("1 + 2"));
+        assert!(!d.contains_key("zfs_missing"));
+    }
+
+    #[test]
+    fn find_default_in_rejects_non_definitions() {
+        let uses = "if (zfs_var) { return; }\n\
+                   foo(zfs_var);\n\
+                   bar(&zfs_var);\n\
+                   extern uint_t zfs_var;\n";
+        assert_eq!(find_default_in(uses, "zfs_var"), None);
+
+        let def = "uint_t zfs_var = 7;\nif (zfs_var) {}\n";
+        assert_eq!(find_default_in(def, "zfs_var"), Some("7".to_string()));
+
+        // A bare declaration is C zero-initialization.
+        let def2 = "int zfs_var;\n";
+        assert_eq!(find_default_in(def2, "zfs_var"), Some(String::new()));
     }
 }
