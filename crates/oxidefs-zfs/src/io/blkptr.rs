@@ -777,12 +777,12 @@ mod tests {
 
     #[test]
     fn blkptr_unknown_checksum_preserved_but_rejected() {
-        // A blkptr naming a *known-but-unimplemented* checksum (fletcher2 = 6)
-        // is recognized (decodes to a known value) but the transform is
-        // rejected. (fletcher4/sha256/sha512/skein/edonr/blake3 are now all
-        // implemented; fletcher2, zilog, zilog2 and noparity are not.)
+        // A blkptr naming an *unknown* checksum byte (200) is preserved
+        // byte-for-byte and decodes to `None` (rejected on the I/O path,
+        // never misread). After T1, all 12 known algorithms are
+        // implemented — including fletcher2 / zilog / zilog2 / noparity.
         let bp = BlkPtr {
-            checksum: ZioChecksum::Fletcher2.as_u8(),
+            checksum: 200,
             ..BlkPtr::ZERO
         };
         let raw = bp.to_raw();
@@ -791,14 +791,15 @@ mod tests {
         // whole struct) since this is a `ZERO`-based (hole) pointer whose
         // `lsize`/`psize` encode to the field-0 sentinel that decodes to 512.
         assert_eq!(back.checksum, bp.checksum);
+        assert_eq!(back.checksum_typed(), None);
+        // A *known* checksum decodes to its variant and is accepted.
+        let fp = BlkPtr {
+            checksum: ZioChecksum::Fletcher2.as_u8(),
+            ..BlkPtr::ZERO
+        };
+        let back = BlkPtr::from_raw(fp.to_raw());
         assert_eq!(back.checksum_typed(), Some(ZioChecksum::Fletcher2));
-        assert!(
-            !back
-                .checksum_typed()
-                .map(|c| c.is_implemented())
-                .unwrap_or(false),
-            "fletcher2 must be recognized and rejected, not misread"
-        );
+        assert!(ZioChecksum::Fletcher2.is_implemented());
     }
 
     #[test]

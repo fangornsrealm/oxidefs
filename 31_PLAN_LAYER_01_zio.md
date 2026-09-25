@@ -36,7 +36,8 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 |---|---|---|---|
 | fletcher4 | implement (rule #7) | ported scalar reference, `chksum::fletcher4_compute/verify` | ✅ |
 | sha256 / sha512 (SHA-512/256) | optional (rule #10) | implemented via `sha2` `no_std` crate | ✅ *(beyond plan)* |
-| fletcher2 / zilog / zilog2 / noparity / skein / edonr / blake3 | known, rejected | known, rejected (recognized, never misread) | ✅ |
+| fletcher2 / zilog / zilog2 / noparity | known, rejected | implemented (T1): **fletcher-2** is a 2-lane parallel checksum over 64-bit words (`chksum::fletcher2_compute[_byteswap]`, C-oracle golden vectors `tests/oracle/fletcher2_golden.c`); **zilog** = fletcher-2 + embedded `ZioEck` trailer; **zilog2** = fletcher-4 + embedded trailer; **noparity** = `abd_checksum_off` (compute → zero digest, verify → inert) | ✅ *(beyond plan)* |
+| skein / edonr / blake3 | known, rejected | implemented at the `chksum` level (salted digests ported + C-oracle verified), but the I/O path stores a zero digest for them and the ARC surface (`arc_cksum_needed`) still rejects them — the keyed digests need the pool salt, which is outside the ZIO/ARC data path (recognized, never misread) | ✅ |
 | lz4 | optional (rule #10) | implemented via `lz4_flex` (v1 block + 4-byte BE prefix) | ✅ *(beyond plan)* |
 | zstd | optional (rule #10) | implemented via `zstd-pure-rs` (OpenZFS's 8-byte header + `ZSTD_f_zstd1_magicless` frame) behind an **opt-in, std-only `zstd` feature** (the crate is std-only, so it never enters the `no_std` build); parity = on-disk format + **decompressed-byte identity** (compressed bytes need not match C zstd), C-oracle verified (`tests/oracle/`) | ✅ *(beyond plan)* |
 | zle / lzjb | known, rejected | implemented as pure-Rust ports (no deps, `no_std`-safe) | ✅ *(beyond plan)* |
@@ -114,11 +115,17 @@ readable reference implementation** — not a fast one. (All rules below are
    value / registry slot is *known* and representable) but **only implements the
    transforms it needs**. An unimplemented option is *recognized and rejected* with
    OpenZFS-identical behavior — never silently misread.
-7. **Checksum = fletcher4 (required); sha256/sha512 (added).** **fletcher4 is the
-   one we implement for parity** (OpenZFS pool default). It is implemented by a
-   small pure-Rust port (no dependency). **sha256 / sha512 (SHA-512/256) are
-   additionally implemented** behind the same thin interface via the `sha2`
-   `no_std` crate (rule #10), so pools using those checksums also work. See §4.2.
+7. **Checksum = fletcher4 (required); fletcher2/sha256/sha512 (added).**
+   **fletcher4 is the one we implement for parity** (OpenZFS pool default).
+   It is implemented by a small pure-Rust port (no dependency). **fletcher-2**
+   is implemented as a 1:1 port of the C 2-lane (`a0,a1,b0,b1`) algorithm
+   (T1 — see `43_PLAN_LAYER_01_missing_algorithms.md`), with `zilog`
+   (fletcher-2 + embedded trailer), `zilog2` (fletcher-4 + embedded trailer),
+   `label` / `gang_header` (sha256 + embedded trailer) and `noparity`
+   (`abd_checksum_off`: zero digest, inert verify). **sha256 / sha512
+   (SHA-512/256) are additionally implemented** behind the same thin interface
+   via the `sha2` `no_std` crate (rule #10), so pools using those checksums
+   also work. See §4.2.
 8. **Compression + encryption = implemented where a byte-compatible crate exists
    (or the C routine is small enough to port); otherwise known, not
    implemented.** **lz4** (the OpenZFS pool default) is implemented via

@@ -20,8 +20,9 @@ use super::eck::ZioEck;
 use super::error::{worst_error, ZioError};
 use super::types::{ZioFlags, ZioPriority, ZioType};
 use crate::chksum::{
-    fletcher4_compute, fletcher4_compute_byteswap, sha256_compute, sha512_compute,
-    sha512_compute_byteswap, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
+    fletcher2_compute, fletcher2_compute_byteswap, fletcher4_compute, fletcher4_compute_byteswap,
+    sha256_compute, sha512_compute, sha512_compute_byteswap, ZioChecksum, ZioCksum,
+    ZIO_CHECKSUM_ON_VALUE,
 };
 use crate::compress::{
     gzip_compress, gzip_decompress, lz4_compress, lz4_decompress, lzjb_compress, lzjb_decompress,
@@ -507,20 +508,34 @@ impl Zio {
     /// Dispatch a checksum algorithm `t` over `bytes`, in the native or
     /// byte-swapped (big-endian) variant.
     ///
-    /// - **fletcher4**: [`fletcher4_compute`] / [`fletcher4_compute_byteswap`]
+    /// - **fletcher2 / zilog**: [`fletcher2_compute`] /
+    ///   [`fletcher2_compute_byteswap`]
+    /// - **zilog2**: [`fletcher4_compute`] / [`fletcher4_compute_byteswap`]
+    ///   (OpenZFS registers fletcher-4 for `zilog2`)
     /// - **sha512**: [`sha512_compute`] / [`sha512_compute_byteswap`]
-    /// - **sha256**: [`sha256_compute`] for *both* — OpenZFS registers the
-    ///   same function in both table slots (the digest is already in canonical
-    ///   big-endian word order), so there is no byteswap variant.
+    /// - **sha256 / label / gang_header**: [`sha256_compute`] for *both* —
+    ///   OpenZFS registers the same function in both table slots (the digest
+    ///   is already in canonical big-endian word order), so there is no
+    ///   byteswap variant.
+    /// - **noparity**: `ZioCksum::ZERO` (`abd_checksum_off`).
     fn compute_checksum(t: ZioChecksum, byteswap: bool, bytes: &[u8]) -> ZioCksum {
         match (t, byteswap) {
+            (ZioChecksum::Fletcher2 | ZioChecksum::Zilog, false) => fletcher2_compute(bytes),
+            (ZioChecksum::Fletcher2 | ZioChecksum::Zilog, true) => {
+                fletcher2_compute_byteswap(bytes)
+            }
+            (ZioChecksum::Zilog2, false) => fletcher4_compute(bytes),
+            (ZioChecksum::Zilog2, true) => fletcher4_compute_byteswap(bytes),
             (ZioChecksum::Fletcher4, false) => fletcher4_compute(bytes),
             (ZioChecksum::Fletcher4, true) => fletcher4_compute_byteswap(bytes),
-            (ZioChecksum::Sha256, _) => sha256_compute(bytes),
+            (ZioChecksum::Sha256 | ZioChecksum::Label | ZioChecksum::GangHeader, _) => {
+                sha256_compute(bytes)
+            }
             (ZioChecksum::Sha512, false) => sha512_compute(bytes),
             (ZioChecksum::Sha512, true) => sha512_compute_byteswap(bytes),
-            // `resolve_checksum` only ever returns implemented algorithms.
-            _ => ZioCksum::ZERO,
+            // `resolve_checksum` only ever returns implemented algorithms;
+            // `noparity` (`abd_checksum_off`) computes the zero digest.
+            (ZioChecksum::NoParity, _) | _ => ZioCksum::ZERO,
         }
     }
 
@@ -555,14 +570,65 @@ impl Zio {
     }
 
     fn checksum_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
-        // NB: read the reference and byte order, *then* resolve —
-        // `resolve_checksum` re-locks `bp`, and the kernel `Mutex` is a
-        // non-reentrant spinlock.
-        let reference = self.bp.lock().cksum;
+        // NB: read the byte order, *then* resolve — `resolve_checksum`
+        // re-locks `bp`, and the kernel `Mutex` is a non-reentrant spinlock.
         let byteswap = self.bp.lock().should_byteswap();
         let Some(checksum_type) = self.resolve_checksum()? else {
             return Ok(());
         };
+        // `noparity` (`abd_checksum_off`): the write path stores the zero
+        // digest and the read path is inert — any reference passes (C
+        // registers the no-op functions in both table slots).
+        if checksum_type == ZioChecksum::NoParity {
+            if dir == TransformDir::Apply {
+                *self.cksum.lock() = ZioCksum::ZERO;
+                self.bp.lock().cksum = ZioCksum::ZERO;
+            }
+            return Ok(());
+        }
+        // Embedded transport (`zilog` / `zilog2` / `label` /
+        // `gang_header`, `ZCHECKSUM_FLAG_EMBEDDED`): the reference digest
+        // lives in the `zio_eck_t` trailer, whose *magic* selects the byte
+        // order (`zio_checksum_error_impl`: `byteswap = (zec_magic ==
+        // BSWAP_64(ZEC_MAGIC))`).
+        if checksum_type.is_embedded() {
+            return match dir {
+                TransformDir::Apply => {
+                    let computed = self.cksum_of(checksum_type, byteswap);
+                    *self.cksum.lock() = computed;
+                    self.bp.lock().cksum = computed;
+                    *self.eck.lock() = ZioEck::new(computed);
+                    Ok(())
+                }
+                TransformDir::Revert => {
+                    let eck = self.eck();
+                    // A missing/zeroed trailer is a corrupt embedded block
+                    // (C: `io_eck->zec_magic == 0` → `ECKSUM`).
+                    if !eck.is_valid() && !eck.is_byteswapped() {
+                        return Err(ZioError::BadChecksum);
+                    }
+                    let byteswap = eck.is_byteswapped();
+                    let computed = self.cksum_of(checksum_type, byteswap);
+                    // C `byteswap_cksum(&eck.zec_cksum)` when the magic is
+                    // the byte-swapped form: swap each 64-bit word of the
+                    // reference before comparing.
+                    let expected = if byteswap {
+                        eck.cksum.bswap()
+                    } else {
+                        eck.cksum
+                    };
+                    if computed == expected {
+                        *self.cksum.lock() = computed;
+                        Ok(())
+                    } else {
+                        Err(ZioError::BadChecksum)
+                    }
+                }
+            };
+        }
+        // Non-embedded (`fletcher2` / `fletcher4` / `sha256` / `sha512`):
+        // the reference digest is `bp.cksum`.
+        let reference = self.bp.lock().cksum;
         let computed = self.cksum_of(checksum_type, byteswap);
         match dir {
             TransformDir::Apply => {
@@ -2080,6 +2146,223 @@ mod tests {
         w.set_data(&[0u8; 512]);
         w.push_transform(ZioTransform::Checksum);
         assert_eq!(w.execute(&mem), ZioError::Io);
+    }
+
+    // ── T1 — fletcher-2 / zilog / zilog2 / noparity / label / gang_header ──
+
+    /// A 512-byte read ZIO of checksum type `ck`, with the given trailer
+    /// attached (the embedded-transport reference).
+    fn embedded_read(
+        mem: &MockExecutor,
+        ck: ZioChecksum,
+        eck: ZioEck,
+    ) -> (ZioError, Option<Vec<u8>>) {
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(cksum_bp(ck, ZioCksum::ZERO));
+        r.set_eck(eck);
+        r.push_transform(ZioTransform::Checksum);
+        let err = r.execute(mem);
+        (
+            err,
+            if err.is_ok() {
+                Some(r.data_slice())
+            } else {
+                None
+            },
+        )
+    }
+
+    #[test]
+    fn fletcher2_write_read_roundtrip_and_bitflip() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        // write: non-embedded fletcher-2 — the reference digest is `bp.cksum`.
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(cksum_bp(ZioChecksum::Fletcher2, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let checksum = w.cksum();
+        assert_eq!(checksum, fletcher2_compute(&data));
+        // fletcher-2 is *not* embedded: no trailer is generated.
+        assert!(!w.eck().is_valid());
+        // read and verify.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(cksum_bp(ZioChecksum::Fletcher2, checksum));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+        // Flip one byte on the device → the recomputed digest must disagree.
+        {
+            let dev = mem.memory();
+            let mut m = dev.lock();
+            m[10] ^= 0xFF;
+        }
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(cksum_bp(ZioChecksum::Fletcher2, checksum));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::BadChecksum);
+    }
+
+    #[test]
+    fn zilog_write_read_roundtrip_via_trailer() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        // zilog = fletcher-2 + embedded transport: the digest is carried in
+        // the `zio_eck_t` trailer.
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(cksum_bp(ZioChecksum::Zilog, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let eck = w.eck();
+        assert!(eck.is_valid());
+        assert_eq!(eck.cksum, fletcher2_compute(&data));
+        // read: the reference digest comes from the trailer, *not*
+        // `bp.cksum` (which may be anything, e.g. the zero placeholder).
+        let (err, rd) = embedded_read(&mem, ZioChecksum::Zilog, eck);
+        assert_eq!(err, ZioError::Ok);
+        assert_eq!(rd, Some(data));
+    }
+
+    #[test]
+    fn zilog2_write_read_roundtrip_via_trailer() {
+        // zilog2 = fletcher-4 + embedded transport.
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(cksum_bp(ZioChecksum::Zilog2, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let eck = w.eck();
+        assert!(eck.is_valid());
+        assert_eq!(eck.cksum, fletcher4_compute(&data));
+        let (err, rd) = embedded_read(&mem, ZioChecksum::Zilog2, eck);
+        assert_eq!(err, ZioError::Ok);
+        assert_eq!(rd, Some(data));
+    }
+
+    #[test]
+    fn zilog_trailer_corruption_is_bad_checksum() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(cksum_bp(ZioChecksum::Zilog, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let eck = w.eck();
+        // 1. a missing (zeroed) trailer.
+        let (err, _) = embedded_read(&mem, ZioChecksum::Zilog, ZioEck::default());
+        assert_eq!(err, ZioError::BadChecksum);
+        // 2. a bad magic.
+        let bad_magic = ZioEck::from_raw(crate::io::eck::ZioEckRaw {
+            zec_magic: 0xDEAD_BEEF_CAFE_BABE,
+            zec_cksum: eck.cksum.as_bytes(),
+        });
+        let (err, _) = embedded_read(&mem, ZioChecksum::Zilog, bad_magic);
+        assert_eq!(err, ZioError::BadChecksum);
+        // 3. a valid magic with the wrong digest.
+        let (err, _) = embedded_read(&mem, ZioChecksum::Zilog, ZioEck::new(ZioCksum::ZERO));
+        assert_eq!(err, ZioError::BadChecksum);
+        // 4. the intact trailer still verifies.
+        let (err, rd) = embedded_read(&mem, ZioChecksum::Zilog, eck);
+        assert_eq!(err, ZioError::Ok);
+        assert_eq!(rd, Some(data));
+    }
+
+    #[test]
+    fn zilog_byteswapped_trailer_verifies() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        // Place the data on the device.
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(cksum_bp(ZioChecksum::Zilog, ZioCksum::ZERO));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        // A big-endian-originated block presents its trailer with the
+        // byte-swapped magic; the digest words it computed read here as
+        // byte-swapped — so the on-disk words are `bswap` of the
+        // byteswap-variant digest.
+        let variant = fletcher2_compute_byteswap(&data);
+        let (err, rd) = embedded_read(
+            &mem,
+            ZioChecksum::Zilog,
+            ZioEck::new_byteswapped(variant.bswap()),
+        );
+        assert_eq!(err, ZioError::Ok);
+        assert_eq!(rd, Some(data.clone()));
+        // ...but the digest *without* the word swap must not verify.
+        let (err, _) = embedded_read(&mem, ZioChecksum::Zilog, ZioEck::new_byteswapped(variant));
+        assert_eq!(err, ZioError::BadChecksum);
+    }
+
+    #[test]
+    fn label_and_gang_header_use_sha256() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        for ck in [ZioChecksum::Label, ZioChecksum::GangHeader] {
+            let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+            w.set_size(512);
+            w.set_offset(0);
+            w.set_bp(cksum_bp(ck, ZioCksum::ZERO));
+            w.set_data(&data);
+            w.push_transform(ZioTransform::Checksum);
+            assert_eq!(w.execute(&mem), ZioError::Ok, "checksum {ck:?}");
+            // sha256 digest, carried in the trailer (embedded transport).
+            assert_eq!(w.cksum(), sha256_compute(&data), "checksum {ck:?}");
+            let eck = w.eck();
+            assert!(eck.is_valid(), "checksum {ck:?}");
+            assert_eq!(eck.cksum, sha256_compute(&data), "checksum {ck:?}");
+            let (err, rd) = embedded_read(&mem, ck, eck);
+            assert_eq!(err, ZioError::Ok, "checksum {ck:?}");
+            assert_eq!(rd, Some(data.clone()), "checksum {ck:?}");
+        }
+    }
+
+    #[test]
+    fn noparity_write_is_zero_and_read_is_inert() {
+        let mem = MockExecutor::new(512);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        // `noparity` (`abd_checksum_off`): compute → the zero digest.
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(cksum_bp(
+            ZioChecksum::NoParity,
+            ZioCksum::from_words([1, 2, 3, 4]),
+        ));
+        w.set_data(&data);
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        assert_eq!(w.cksum(), ZioCksum::ZERO);
+        // verify → inert: even a deliberately wrong reference passes.
+        let garbage = ZioCksum::from_words([0xDEAD, 0xBEEF, 0xCAFE, 0xBABE]);
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(cksum_bp(ZioChecksum::NoParity, garbage));
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
     }
 
     // ── R1: AES-GCM encrypt transform ─────────────────────────────────────

@@ -16,8 +16,9 @@
 //! `zio_checksum_verify` → `zio_decompress`).
 
 use crate::chksum::{
-    fletcher4_compute, fletcher4_compute_byteswap, sha256_compute, sha512_compute,
-    sha512_compute_byteswap, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
+    fletcher2_compute, fletcher2_compute_byteswap, fletcher4_compute, fletcher4_compute_byteswap,
+    sha256_compute, sha512_compute, sha512_compute_byteswap, ZioChecksum, ZioCksum,
+    ZIO_CHECKSUM_ON_VALUE,
 };
 use crate::io::ZioError;
 
@@ -28,16 +29,19 @@ use crate::io::ZioError;
 /// `On` / `Inherit` resolve to the pool default ([`ZIO_CHECKSUM_ON_VALUE`],
 /// fletcher4). `Off` and every special / salted / unimplemented value is
 /// **not** computed here — recognized, never misread (the caller must reject
-/// them rather than silently skip the verification).
+/// them rather than silently skip the verification). `NoParity` is accepted
+/// (the `abd_checksum_off` no-op: zero digest, inert verify).
 #[must_use]
 pub const fn arc_cksum_needed(c: ZioChecksum) -> bool {
     matches!(
         c,
         ZioChecksum::Inherit
             | ZioChecksum::On
+            | ZioChecksum::Fletcher2
             | ZioChecksum::Fletcher4
             | ZioChecksum::Sha256
             | ZioChecksum::Sha512
+            | ZioChecksum::NoParity
     )
 }
 
@@ -61,9 +65,11 @@ pub const fn arc_cksum_resolve(c: ZioChecksum) -> Option<ZioChecksum> {
 ///
 /// - `Off` → the all-zero digest (nothing was checked);
 /// - `On` / `Inherit` → the pool default (fletcher4);
-/// - fletcher4 / sha256 / sha512 → the `crate::chksum` free functions, in the
-///   native or byte-swapped (big-endian) variant selected by `byteswap`
-///   (sha256 has no byteswap variant — the digest is already canonical);
+/// - fletcher2 / fletcher4 / sha256 / sha512 → the `crate::chksum` free
+///   functions, in the native or byte-swapped (big-endian) variant selected
+///   by `byteswap` (sha256 has no byteswap variant — the digest is already
+///   canonical);
+/// - `NoParity` → the all-zero digest (`abd_checksum_off`);
 /// - any other value → `ZioError::Io` (recognized, never misread).
 #[must_use]
 pub fn arc_cksum_compute(
@@ -87,9 +93,10 @@ pub fn arc_cksum_compute(
 /// `arc_cksum_verify`): `Ok(())` on a match, `ZioError::BadChecksum` on a
 /// mismatch.
 ///
-/// `Off` has nothing to verify → `Ok(())`. A checksum the MVP does not
-/// compute → `ZioError::Io` (the caller must not fall back to an unchecked
-/// accept).
+/// `Off` has nothing to verify → `Ok(())`. `NoParity` (`abd_checksum_off`)
+/// is likewise inert — any digest passes (C registers the no-op function in
+/// both table slots). A checksum the MVP does not compute → `ZioError::Io`
+/// (the caller must not fall back to an unchecked accept).
 #[must_use]
 pub fn arc_cksum_verify(
     data: &[u8],
@@ -97,6 +104,9 @@ pub fn arc_cksum_verify(
     byteswap: bool,
     expected: ZioCksum,
 ) -> Result<(), ZioError> {
+    if c == ZioChecksum::NoParity {
+        return Ok(());
+    }
     match arc_cksum_resolve(c) {
         Some(alg) => {
             if compute(alg, byteswap, data) == expected {
@@ -124,6 +134,8 @@ pub fn arc_cksum_is_equal(a: ZioCksum, b: ZioCksum) -> bool {
 /// The concrete dispatch, mirroring `Zio::compute_checksum`.
 fn compute(alg: ZioChecksum, byteswap: bool, data: &[u8]) -> ZioCksum {
     match (alg, byteswap) {
+        (ZioChecksum::Fletcher2, false) => fletcher2_compute(data),
+        (ZioChecksum::Fletcher2, true) => fletcher2_compute_byteswap(data),
         (ZioChecksum::Fletcher4, false) => fletcher4_compute(data),
         (ZioChecksum::Fletcher4, true) => fletcher4_compute_byteswap(data),
         // sha256 registers the same function in both table slots in OpenZFS
@@ -131,6 +143,8 @@ fn compute(alg: ZioChecksum, byteswap: bool, data: &[u8]) -> ZioCksum {
         (ZioChecksum::Sha256, _) => sha256_compute(data),
         (ZioChecksum::Sha512, false) => sha512_compute(data),
         (ZioChecksum::Sha512, true) => sha512_compute_byteswap(data),
+        // `NoParity` (`abd_checksum_off`) computes the zero digest.
+        (ZioChecksum::NoParity, _) => ZioCksum::ZERO,
         // `arc_cksum_resolve` only ever returns the implemented algorithms.
         _ => ZioCksum::ZERO,
     }
@@ -211,7 +225,7 @@ mod tests {
             ZioChecksum::Label,
             ZioChecksum::GangHeader,
             ZioChecksum::Zilog,
-            ZioChecksum::Fletcher2,
+            ZioChecksum::Zilog2,
             ZioChecksum::Skein,
             ZioChecksum::Edonr,
             ZioChecksum::Blake3,
@@ -223,6 +237,58 @@ mod tests {
                 Err(ZioError::Io)
             );
         }
+    }
+
+    #[test]
+    fn fletcher2_roundtrip_and_bitflip() {
+        let data = sample();
+        let zc = arc_cksum_compute(&data, ZioChecksum::Fletcher2, false).unwrap();
+        assert_eq!(zc, crate::chksum::fletcher2_compute(&data));
+        assert!(!zc.is_zero());
+        assert_eq!(
+            arc_cksum_verify(&data, ZioChecksum::Fletcher2, false, zc),
+            Ok(())
+        );
+        // byteswap variant: computes/verifies in the big-endian-word form.
+        let zc_bs = arc_cksum_compute(&data, ZioChecksum::Fletcher2, true).unwrap();
+        assert_eq!(zc_bs, crate::chksum::fletcher2_compute_byteswap(&data));
+        assert_ne!(zc, zc_bs);
+        assert_eq!(
+            arc_cksum_verify(&data, ZioChecksum::Fletcher2, true, zc_bs),
+            Ok(())
+        );
+        // A single-bit flip must be detected.
+        let mut bad = data.clone();
+        bad[7] ^= 0x01;
+        assert_eq!(
+            arc_cksum_verify(&bad, ZioChecksum::Fletcher2, false, zc),
+            Err(ZioError::BadChecksum)
+        );
+        // Cross-checking with the wrong variant fails.
+        assert_eq!(
+            arc_cksum_verify(&data, ZioChecksum::Fletcher2, true, zc),
+            Err(ZioError::BadChecksum)
+        );
+    }
+
+    #[test]
+    fn noparity_inert() {
+        let data = sample();
+        assert!(arc_cksum_needed(ZioChecksum::NoParity));
+        // compute → the zero digest; verify → inert (any digest passes).
+        assert_eq!(
+            arc_cksum_compute(&data, ZioChecksum::NoParity, false),
+            Ok(ZioCksum::ZERO)
+        );
+        let garbage = ZioCksum::from_words([0xDEAD, 0xBEEF, 0xCAFE, 0xBABE]);
+        assert_eq!(
+            arc_cksum_verify(&data, ZioChecksum::NoParity, false, garbage),
+            Ok(())
+        );
+        assert_eq!(
+            arc_cksum_verify(&data, ZioChecksum::NoParity, true, garbage),
+            Ok(())
+        );
     }
 
     #[test]

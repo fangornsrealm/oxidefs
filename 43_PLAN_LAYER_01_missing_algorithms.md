@@ -25,8 +25,8 @@
 > *names* differ on older releases — `GZIP_1..10` skipping 7 — but the **enum
 > values 5..13 are identical in all three trees**, which is the parity target).
 >
-> **Document status:** planning document; no code has been written for these
-> items yet. Status legend:
+> **Document status:** planning document; **T4a** (zstd format) and **T1**
+> (checksums) are **done** — see their ✅ markers. Status legend:
 > **✅ done · 🐛 bug · ⏳ planned · ➖ rejected (stays recognized, never misread).**
 
 ---
@@ -35,11 +35,11 @@
 
 | Option (C value) | C reference | Rust state now | Needed | Task |
 |---|---|---|---|---|
-| checksum `fletcher2` (6) | `module/zcommon/zfs_fletcher.c` `fletcher_2_native/byteswap` (L238-302) | recognized, rejected | pure-Rust port + wiring | **T1** |
-| checksum `zilog` (5) | `zio_checksum_table`: fletcher-2 + `ZCHECKSUM_FLAG_EMBEDDED` | recognized, rejected | fletcher2 + embedded-trailer semantics | **T1** |
-| checksum `zilog2` (9) | `zio_checksum_table`: fletcher-4 + `ZCHECKSUM_FLAG_EMBEDDED` | recognized, rejected | fletcher4 (exists) + embedded-trailer semantics | **T1** |
-| checksum `noparity` (10) | `zio_checksum_table`: `abd_checksum_off` (no-op) | recognized, rejected | zero-digest / always-verify no-op | **T1** |
-| checksum `label` (3) / `gang_header` (4) | `zio_checksum_table`: sha256 + `METADATA|EMBEDDED` | recognized, rejected | optional: sha256 alias + embedded semantics | **T1** (optional) |
+| checksum `fletcher2` (6) | `module/zcommon/zfs_fletcher.c` `fletcher_2_native/byteswap` (L238-302) | ✅ **implemented (T1)**: 1:1 port of the C **2-lane u64** algorithm (see §1.1), `chksum::fletcher2_compute[_byteswap]`, C-oracle golden vectors pinned | pure-Rust port + wiring | **T1** ✅ |
+| checksum `zilog` (5) | `zio_checksum_table`: fletcher-2 + `ZCHECKSUM_FLAG_EMBEDDED` | ✅ **implemented (T1)**: fletcher2 + embedded-`ZioEck`-trailer semantics (trailer magic selects the byteswap variant) | fletcher2 + embedded-trailer semantics | **T1** ✅ |
+| checksum `zilog2` (9) | `zio_checksum_table`: fletcher-4 + `ZCHECKSUM_FLAG_EMBEDDED` | ✅ **implemented (T1)**: fletcher4 (existing) + embedded-trailer semantics | fletcher4 (exists) + embedded-trailer semantics | **T1** ✅ |
+| checksum `noparity` (10) | `zio_checksum_table`: `abd_checksum_off` (no-op) | ✅ **implemented (T1)**: compute → zero digest, verify → inert | zero-digest / always-verify no-op | **T1** ✅ |
+| checksum `label` (3) / `gang_header` (4) | `zio_checksum_table`: sha256 + `METADATA|EMBEDDED` | ✅ **implemented (T1)**: sha256 + embedded semantics | sha256 alias + embedded semantics | **T1** ✅ |
 | cipher `aes-192-gcm` | `module/icp/io/aes.c` `CKM_AES_GCM`; kernel `module/os/linux/zfs/zio_crypt.c` | recognized, rejected (stale claim: "no 192-bit variant" — see §2.1) | `AesGcm<aes::Aes192, U12>` + 24-byte key derivation | **T2** |
 | cipher `aes-{128,192,256}-ccm` | `module/icp/algs/modes/ccm.c` (904 lines) + `module/icp/io/aes.c` (`CKM_AES_CCM`) | recognized, rejected (`aes-ccm` crate is 13-byte-nonce-locked) | in-crate CCM per NIST SP 800-38C (12-byte nonce, 16-byte MAC, 32-byte AAD) | **T3** |
 | compression `zstd` (16) | `module/zstd/zfs_zstd.c` (L541/L689), `include/sys/zstd/zstd.h` (`zfs_get_hdrmeta` L156) | ✅ **wired, format fixed (T4a)**: 8-byte header + `ZSTD_f_zstd1_magicless` frame, verified against system `libzstd` by the C-oracle round-trip test (`tests/oracle/zstd_oracle_test.rs`, both directions) | (b) `no_std` decoder, (c) minimal `no_std` encoder | **T4** (T4a ✅) |
@@ -95,9 +95,22 @@ Inherited from `31_PLAN_LAYER_01_zio.md` §0 and binding here:
 
 ---
 
-## 1. T1 — Checksums: `fletcher2`, `zilog`, `zilog2`, `noparity` (+ optional `label`/`gang_header`)
+## 1. T1 — Checksums: `fletcher2`, `zilog`, `zilog2`, `noparity` (+ optional `label`/`gang_header`) — ✅ **DONE**
 
 **Effort: 1–2 days. Risk: low. `no_std`: yes (no dependencies).**
+
+> **✅ Done:** `chksum/mod.rs` gained `fletcher2_compute[_byteswap]` /
+> `fletcher2_verify[_byteswap]` (a 1:1 port of the C 2-lane algorithm, with a
+> trailing-unpaired-word guard where C reads one word past the buffer), the
+> six checksums added to `is_implemented()`, new `is_embedded()` predicate,
+> `io/zio.rs` dispatch + embedded-trailer / `noparity` paths in
+> `checksum_transform`, and `Fletcher2`/`NoParity` accepted on the ARC surface
+> (`zilog`/`zilog2`/`label`/`gang_header` stay rejected there, as in C). The
+> C-oracle golden vectors (19 sizes, native + byteswap) are pinned in
+> `chksum/golden_vectors.rs` and consumed by `fletcher2_matches_c_oracle`;
+> the oracle source is `tests/oracle/fletcher2_golden.c`. All gates green
+> (`cargo test -p oxidefs-zfs`, `no_std` warning-clean, `cargo test
+> --workspace`).
 
 ### 1.1 C reference (verified)
 
@@ -114,13 +127,22 @@ Inherited from `31_PLAN_LAYER_01_zio.md` §0 and binding here:
 
 (`ZCHECKSUM_FLAG_EMBEDDED = 1<<2`, `include/sys/zio_checksum.h` L54.)
 
-- **fletcher-2** is the first two stages of the fletcher-4 recurrence —
-  `module/zcommon/zfs_fletcher.c` L238-302 (`fletcher_2_incremental_native`,
-  `fletcher_2_native`, `fletcher_2_incremental_byteswap`,
-  `fletcher_2_byteswap`): for each little-endian 32-bit word `w` (trailing
-  <4 bytes ignored, as in the already-ported fletcher4), `a += w; b += a;`;
-  digest = `{a, b}` (the other two `zio_cksum_t` words are zero/unused).
-  The byteswap variant reads the words big-endian.
+- **fletcher-2** — ⚠️ **corrected (T1):** this is **not** "the first two
+  stages of the fletcher-4 recurrence over 32-bit words" as originally
+  described here (that description was wrong). The C implementation
+  (`module/zcommon/zfs_fletcher.c` L238-302, identical in `zfs_git/` and
+  `zfs-zfs-2.4.4/`; confirmed by the C unit tests in
+  `zfs_git/tests/unit/test_fletcher.c`) is a **2-lane parallel checksum over
+  little-endian 64-bit words**: per pair `(w0, w1)`, `a0 += w0; a1 += w1;
+  b0 += a0; b1 += a1;`, digest = `ZIO_SET_CHECKSUM(zcp, a0, a1, b0, b1)` —
+  word order **a0, a1, b0, b1** (all four words used). The byteswap variant
+  reads the words big-endian. Known vectors: pair `{1,2}` → `{1,2,1,2}`;
+  two pairs `{1,2,3,4}` → `{4,6,5,8}`; empty → zero.
+  **Deviation (guarded):** the C loop `for (ip < ipend; ip += 2)` reads one
+  word *past* the buffer when the word count is odd (benign on kernel
+  page-backed buffers); the Rust port and the C oracle instead let the
+  trailing unpaired word update **lane 0 only** (equivalent to zero-pad).
+  Trailing <8 bytes are ignored (word count = `len/8`).
 - **`noparity`**: both compute and verify are C no-ops (`abd_checksum_off`) —
   the digest stays zero and verification always succeeds. It is a *selectable*
   checksum (used on datasets where integrity is guaranteed elsewhere), so it
@@ -173,10 +195,14 @@ Inherited from `31_PLAN_LAYER_01_zio.md` §0 and binding here:
   named `fletcher2_matches_c_oracle`. The oracle mirrors the `zio_cksum_t`
   layout directly (as `_golden_gen.c` does for `blkptr_t`) so it compiles
   standalone with `gcc` — no kernel headers.
-- **Cross-implementation invariant:** for identical inputs, the fletcher2
-  digest `(a, b)` must equal the **first two words** of the fletcher4 digest —
-  the two algorithms share the `a`, `b` recurrence, so any divergence is an
-  implementation bug in one of the two. Test across several sizes.
+- **Cross-implementation invariant — DROPPED (T1):** the original plan here
+  proposed testing that the fletcher2 digest equals the first two words of
+  the fletcher4 digest over the same input. That invariant is **false** —
+  fletcher-2 is a different (2-lane u64) algorithm, not a prefix of the
+  fletcher-4 recurrence (see the §1.1 correction), and the test would fail.
+  It was replaced by the C unit-test known vectors, the C-oracle golden
+  vectors, and lane-semantics invariants (lane-0-only inputs, lane-swap
+  symmetry).
 - **Known vectors + corruption:** single-word / two-word vectors; bit-flip
   detection at single bits and adjacent double bits (fletcher-2 detects all
   single-bit and all adjacent double-bit errors); the empty-input digest is
@@ -574,7 +600,7 @@ end in `_matches_c_oracle` (existing convention in `chksum`).
 | Order | Task | Effort | Notes |
 |---|---|---|---|
 | 1 | ✅ **T4a** zstd format fix (bug) | 2–3 days | Correctness defect in shipped code — **done**: 8-byte header + magicless frame, C-oracle gate green (`tests/oracle/`, both directions) |
-| 2 | **T1** fletcher2/zilog/zilog2/noparity (+label/gang_header) | 1–2 days | Small, `no_std`, no deps; highest feature-per-effort |
+| 2 | ✅ **T1** fletcher2/zilog/zilog2/noparity (+label/gang_header) | 1–2 days | **done**: 2-lane u64 fletcher-2 port + embedded-trailer + noparity paths, C-oracle golden vectors, all gates green |
 | 3 | **T2** AES-192-GCM | ~1 day | One generic-alias line + key-length plumbing |
 | 4 | **T5** `ZIO_CHECKSUM_VERIFY` + `empty` pin + ABI table | 1–2 days | The `ZIO_CHECKSUM_VERIFY` fix is the other shipped-defect |
 | 5 | **T3** AES-CCM 128/192/256 | 3–5 days | Spec port + ICP oracle; the largest *cipher* item |
@@ -594,7 +620,7 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
 | **CCM flag byte / nonce traps** (B0 `0xB7`; 12- vs 13-byte nonce) | silent wrong ciphertext or MAC — exactly the class of bug that makes a *valid-looking* parity test pass by accident | NIST CAVS vectors (layer 1) + ICP C-oracle (layer 2) + explicit B0 unit test; the `aes-ccm` crate stays *out* (13-byte-nonce-locked) and its exclusion is documented in `crypt.rs` |
 | **`aes-ccm`/`aes-gcm` crate interface assumptions** (the "no 192-bit variant" claim that proved stale) | over-rejection of implementable options | re-verify every "rejected because the crate can't" claim against the actual registry source (this plan did, for T2/T3) and record the verified interface in the module docs |
 | **zstd fork (Option A) license/audit failure** | schedule slip on T4b | the gate is a 2–3-day spike with a hard fallback (Option B); both options share the same acceptance tests, so the slip costs time, not rework |
-| **fletcher2/zilog are legacy (read-path in practice)** | low test coverage in the wild | they are cheap; the C-oracle vectors and the fletcher2⊂fletcher4 invariant make a wrong port impossible to ship; live-C interop (layer 5) covers the real-pool case |
+| **fletcher2/zilog are legacy (read-path in practice)** | low test coverage in the wild | they are cheap; the C unit-test vectors, the C-oracle golden vectors (19 sizes, both variants) and the lane-semantics tests make a wrong port impossible to ship (the originally-planned fletcher2⊂fletcher4 invariant was dropped — it was false, see §1.1/§1.3); live-C interop (layer 5) covers the real-pool case |
 | **`ZIO_CHECKSUM_VERIFY` decode fix interacts with the enum pins** | a careless `from_u8` change could accept *new* high bits (e.g. 1<<9) that C rejects | mask **exactly** bit 8 (0x100) and keep rejecting every other value ≥ 15 (with bit 8 masked); pin both directions in tests |
 | **HKDF key length for 192-bit keys** (24-byte output) | key-derivation mismatch → every 192-bit block fails MAC | `key_len()` on `ZioCrypt` (T2.2); C-oracle pins the derived-key path end-to-end |
 

@@ -1,4 +1,5 @@
-//! # Checksum: the ZFS checksum option surface + fletcher4 / sha256 / sha512
+//! # Checksum: the ZFS checksum option surface + fletcher2 / fletcher4 /
+//! # sha256 / sha512
 //!
 //! This module ports `module/zfs/zio_checksum.c` (the option surface) and
 //! `module/zfs/zfs_chksum.c` / `module/zcommon/zfs_fletcher.c` (the algorithm),
@@ -10,9 +11,40 @@
 //! [`ZioChecksum`] carries the **full** `zio_checksum` enum from
 //! `include/sys/zio.h`, with the exact C values (these appear in `blkptr_t`
 //! and kstat surfaces — they are data, not Rust idioms). Per the layer rules,
-//! the *full* surface is known and recognized, but **only fletcher4, sha256
-//! and sha512 are implemented**: any other checksum is recognized and
-//! **rejected** (never silently misread).
+//! the *full* surface is known and recognized, but only a subset implements a
+//! transform: **fletcher2, fletcher4, sha256, sha512, label, gang_header,
+//! zilog, zilog2 and noparity are implemented** (T1); the salted trio
+//! (skein / edonr / blake3) is recognized and **rejected** on the data path
+//! (its keyed digest needs the pool salt, which is outside this surface) —
+//! never silently misread.
+//!
+//! ## fletcher2 (implemented)
+//!
+//! The OpenZFS scalar reference (`fletcher_2_incremental_native`,
+//! `module/zcommon/zfs_fletcher.c` L238-302) is a **two-lane parallel
+//! checksum over little-endian 64-bit words** — *not* the first two stages of
+//! fletcher4 (a common misreading): for each pair of u64 words `(w0, w1)`
+//! (`a0 = a1 = b0 = b1 = 0` initially),
+//!
+//! ```text
+//! a0 += w0
+//! a1 += w1
+//! b0 += a0
+//! b1 += a1
+//! digest = { a0, a1, b0, b1 }   (`ZIO_SET_CHECKSUM(zcp, a0, a1, b0, b1)`)
+//! ```
+//!
+//! Known vectors (from `tests/unit/test_fletcher.c`):
+//! - one pair `{1, 2}`           → `{1, 2, 1, 2}`
+//! - two pairs `{1, 2, 3, 4}`    → `{4, 6, 5, 8}`
+//! - empty                       → all zero
+//!
+//! Tail word: the C loop steps the pointer two words at a time and would
+//! read one word past the buffer for an odd word count (benign in kernel
+//! page-backed buffers). The Rust port (and the C oracle) let a trailing
+//! unpaired word update **lane 0 only** — well-defined, equivalent to
+//! zero-padding. Real ZIL records are padded to `ZIL_MIN_BLKSZ` (512 bytes
+//! → an even word count), so on real data the guard never fires.
 //!
 //! ## fletcher4 (implemented)
 //!
@@ -33,6 +65,12 @@
 //! - single word `0x01020304`  → all four words `0x01020304`
 //! - words `{1, 2}`            → `{3, 4, 5, 6}`
 //! - empty                     → all zero
+//!
+//! `zilog` (5) is fletcher-2 with the **embedded** transport (the digest
+//! rides in the `zio_eck_t` trailer); `zilog2` (9) is fletcher-4 the same
+//! way; `label` / `gang_header` (3 / 4) are sha256 + embedded + metadata;
+//! `noparity` (10) is a no-op (`abd_checksum_off`) — the digest stays zero
+//! and verification always succeeds. See [`ZioChecksum::is_embedded`].
 //!
 //! ## sha256 / sha512 (implemented)
 //!
@@ -194,21 +232,27 @@ pub enum ZioChecksum {
     On = 1,
     /// Checksum "off" (no checksum / identity).
     Off = 2,
-    /// A label / non-data checksum.
+    /// **A label / non-data checksum (implemented — sha256 + embedded**
+    /// transport; legacy zpool labels).
     Label = 3,
-    /// Gang header checksum.
+    /// **Gang header checksum (implemented — sha256 + embedded transport**;
+    /// legacy gang I/O headers).
     GangHeader = 4,
-    /// ZIL (ZFS intent log) checksum.
+    /// **ZIL (ZFS intent log) checksum (implemented — fletcher-2 digest with
+    /// the embedded (`zio_eck_t` trailer) transport**.
     Zilog = 5,
-    /// Fletcher-2 (known; not implemented — rejected).
+    /// **Fletcher-2 (implemented — two-lane u64 parallel checksum**;
+    /// `module/zcommon/zfs_fletcher.c` L238-302).
     Fletcher2 = 6,
     /// **Fletcher-4 — the pool-default checksum (implemented).**
     Fletcher4 = 7,
     /// **SHA-256 (implemented — `sha2` `no_std` crate, rule #10).**
     Sha256 = 8,
-    /// Zilog-2 (known; not implemented — rejected).
+    /// **Zilog-2 (implemented — fletcher-4 digest with the embedded**
+    /// (`zio_eck_t` trailer) transport).
     Zilog2 = 9,
-    /// No parity (known; not implemented — rejected).
+    /// **No parity (implemented — no-op digest:** compute → zero,
+    /// verify → always succeeds, mirroring C `abd_checksum_off`).
     NoParity = 10,
     /// **SHA-512/256 (implemented — `sha2` `no_std` crate, rule #10).**
     /// OpenZFS `ZIO_CHECKSUM_SHA512` is the 256-bit SHA-512/256 digest
@@ -277,21 +321,52 @@ impl ZioChecksum {
     ///
     /// Returns `true` if a transform for this checksum is **implemented**.
     ///
+    /// - `fletcher2` — the two-lane u64 checksum (ZIL records, `zilog`).
     /// - `fletcher4` — the pool-default, scalar reference (always).
     /// - `sha256` / `sha512` — the `sha2` `no_std` crate (rule #10).
+    /// - `label` / `gang_header` — sha256 + embedded transport (legacy).
+    /// - `zilog` / `zilog2` — fletcher-2 / fletcher-4 with the embedded
+    ///   (`zio_eck_t` trailer) transport ([`ZioChecksum::is_embedded`]).
+    /// - `noparity` — a no-op (compute → zero, verify → always succeeds,
+    ///   mirroring C `abd_checksum_off`), selectable and inert.
     /// - `skein` / `edonr` / `blake3` — the salted (keyed) checksums, ported
     ///   from the OpenZFS C references (`module/icp/algs/{skein,edonr,blake3}`)
-    ///   and byte-for-byte verified against them (rule #10, §9 R4).
+    ///   and byte-for-byte verified against them (rule #10, §9 R4); their keyed
+    ///   digests need the pool salt, which is outside the ZIO/ARC data path.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            ZioChecksum::Fletcher4
+            ZioChecksum::Fletcher2
+                | ZioChecksum::Fletcher4
                 | ZioChecksum::Sha256
                 | ZioChecksum::Sha512
+                | ZioChecksum::Label
+                | ZioChecksum::GangHeader
+                | ZioChecksum::Zilog
+                | ZioChecksum::Zilog2
+                | ZioChecksum::NoParity
                 | ZioChecksum::Skein
                 | ZioChecksum::Edonr
                 | ZioChecksum::Blake3
+        )
+    }
+
+    /// Returns `true` if this checksum carries the digest in the embedded
+    /// `zio_eck_t` trailer (`ZEC_MAGIC` + 32-byte digest) rather than (only)
+    /// the `blkptr_t` checksum field.
+    ///
+    /// Mirrors the C `ZCHECKSUM_FLAG_EMBEDDED` flag (`1 << 2`,
+    /// `include/sys/zio_checksum.h`) set on the `zio_checksum_table` entries
+    /// for `zilog`, `zilog2`, `label` and `gang_header`
+    /// (`module/zfs/zio_checksum.c` L174-205). The ZIO pipeline uses this to
+    /// select the trailer write/verify path (see
+    /// [`crate::io::Zio::checksum_transform`]).
+    #[must_use]
+    pub const fn is_embedded(self) -> bool {
+        matches!(
+            self,
+            ZioChecksum::Label | ZioChecksum::GangHeader | ZioChecksum::Zilog | ZioChecksum::Zilog2
         )
     }
 
@@ -325,9 +400,72 @@ impl fmt::Display for ZioChecksum {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// fletcher4 (implemented)
-// ─────────────────────────────────────────────────────────────────────
+// ────────────────────────────────────────────────────────────────
+// fletcher2 / fletcher4 (implemented)
+// ────────────────────────────────────────────────────────────────
+
+/// Compute the **fletcher2** checksum over `data`.
+///
+/// Port of `fletcher_2_incremental_native` (`module/zcommon/zfs_fletcher.c`
+/// L238-302): a two-lane parallel checksum over little-endian **64-bit**
+/// words, for each pair `(w0, w1)`: `a0 += w0; a1 += w1; b0 += a0;
+/// b1 += a1;`, digest = `{a0, a1, b0, b1}`. This is *not* the first two
+/// stages of fletcher4 (which folds 32-bit words).
+///
+/// Tail word: the C loop steps the pointer two words at a time and would
+/// read one word past the buffer for an odd word count (benign in kernel
+/// page-backed buffers). Here a trailing unpaired word updates **lane 0
+/// only** (equivalent to zero-padding), so the digest is well-defined.
+/// Real ZIL records are padded to `ZIL_MIN_BLKSZ` (512 bytes → an even
+/// word count), so on real data the guard never fires and the Rust and C
+/// results agree.
+///
+/// ```
+/// use oxidefs_zfs::chksum::fletcher2_compute;
+/// let mut buf = Vec::new();
+/// buf.extend_from_slice(&1u64.to_le_bytes());
+/// buf.extend_from_slice(&2u64.to_le_bytes());
+/// assert_eq!(fletcher2_compute(&buf).as_words(), [1, 2, 1, 2]);
+/// ```
+#[must_use]
+pub fn fletcher2_compute(data: &[u8]) -> ZioCksum {
+    let mut a0: u64 = 0;
+    let mut a1: u64 = 0;
+    let mut b0: u64 = 0;
+    let mut b1: u64 = 0;
+
+    let n_words = data.len() / 8;
+    let mut i = 0;
+    while i + 1 < n_words {
+        let base = i * 8;
+        let w0 = u64::from_le_bytes(data[base..base + 8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(data[base + 8..base + 16].try_into().unwrap());
+        a0 = a0.wrapping_add(w0);
+        a1 = a1.wrapping_add(w1);
+        b0 = b0.wrapping_add(a0);
+        b1 = b1.wrapping_add(a1);
+        i += 2;
+    }
+    if i < n_words {
+        // Trailing unpaired word: lane 0 only (the C reference would read
+        // one word past the buffer here; see the docs above).
+        let w0 = u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+        a0 = a0.wrapping_add(w0);
+        b0 = b0.wrapping_add(a0);
+    }
+
+    ZioCksum::from_words([a0, a1, b0, b1])
+}
+
+/// Verify `data` against a previously computed fletcher2 digest `zc`.
+///
+/// Returns `true` if the recomputed checksum equals `zc`. This is a
+/// deterministic test: a single-bit flip in `data` changes the digest and
+/// returns `false` (→ `E_BADCKSUM`).
+#[must_use]
+pub fn fletcher2_verify(data: &[u8], zc: ZioCksum) -> bool {
+    fletcher2_compute(data) == zc
+}
 
 /// Compute the **fletcher4** checksum over `data`.
 ///
@@ -460,6 +598,60 @@ pub fn sha512_verify(data: &[u8], zc: ZioCksum) -> bool {
 // so a digest computed here over a big-endian-originated block matches the
 // one a big-endian host computed natively over the same bytes.
 // ─────────────────────────────────────────────────────────────────────
+
+/// Compute the **fletcher2 byteswap** checksum over `data`.
+///
+/// Port of `fletcher_2_incremental_byteswap` (`module/zcommon/zfs_fletcher.c`
+/// L274-302): identical to [`fletcher2_compute`] except each 64-bit word is
+/// added as `BSWAP_64(w)`. On a little-endian host that reads the words as
+/// big-endian (i.e. `u64::from_be_bytes` words instead of
+/// `u64::from_le_bytes`). The tail-word guard of [`fletcher2_compute`]
+/// applies identically.
+///
+/// ```
+/// use oxidefs_zfs::chksum::fletcher2_compute_byteswap;
+/// // Bytes [01 02 03 04 05 06 07 08]: native (little-endian) reads the
+/// // word as 0x0807060504030201; the byteswap variant reads the same
+/// // bytes as a big-endian word, 0x0102030405060708.
+/// let zc = fletcher2_compute_byteswap(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+/// assert_eq!(zc.as_words(), [0x0102030405060708, 0, 0x0102030405060708, 0]);
+/// ```
+#[must_use]
+pub fn fletcher2_compute_byteswap(data: &[u8]) -> ZioCksum {
+    let mut a0: u64 = 0;
+    let mut a1: u64 = 0;
+    let mut b0: u64 = 0;
+    let mut b1: u64 = 0;
+
+    let n_words = data.len() / 8;
+    let mut i = 0;
+    while i + 1 < n_words {
+        let base = i * 8;
+        let w0 = u64::from_be_bytes(data[base..base + 8].try_into().unwrap());
+        let w1 = u64::from_be_bytes(data[base + 8..base + 16].try_into().unwrap());
+        a0 = a0.wrapping_add(w0);
+        a1 = a1.wrapping_add(w1);
+        b0 = b0.wrapping_add(a0);
+        b1 = b1.wrapping_add(a1);
+        i += 2;
+    }
+    if i < n_words {
+        // Trailing unpaired word: lane 0 only (see [`fletcher2_compute`]).
+        let w0 = u64::from_be_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+        a0 = a0.wrapping_add(w0);
+        b0 = b0.wrapping_add(a0);
+    }
+
+    ZioCksum::from_words([a0, a1, b0, b1])
+}
+
+/// Verify `data` against a fletcher2 byteswap digest `zc`.
+///
+/// Returns `true` if the recomputed byteswap checksum equals `zc`.
+#[must_use]
+pub fn fletcher2_verify_byteswap(data: &[u8], zc: ZioCksum) -> bool {
+    fletcher2_compute_byteswap(data) == zc
+}
 
 /// Compute the **fletcher4 byteswap** checksum over `data`.
 ///
@@ -716,6 +908,140 @@ mod tests {
         }
     }
 
+    /// Build a byte slice from a sequence of 64-bit little-endian words.
+    fn words64(ks: &[u64]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for k in ks {
+            v.extend_from_slice(&k.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn fletcher2_known_vectors() {
+        // Vectors from `tests/unit/test_fletcher.c` (C `test_fletcher2_known`):
+        // one pair {x, y} yields {x, y, x, y}.
+        let zc = fletcher2_compute(&words64(&[1, 2]));
+        assert_eq!(zc.as_words(), [1, 2, 1, 2]);
+
+        // two pairs {w, x, y, z} yield {w+y, x+z, 2w+y, 2x+z}.
+        let zc = fletcher2_compute(&words64(&[1, 2, 3, 4]));
+        assert_eq!(zc.as_words(), [4, 6, 5, 8]);
+    }
+
+    #[test]
+    fn fletcher2_empty_is_zero() {
+        assert_eq!(fletcher2_compute(&[]), ZioCksum::ZERO);
+        assert_eq!(fletcher2_compute(&[0u8; 8]), ZioCksum::ZERO);
+        assert_eq!(fletcher2_compute(&[0u8; 16]), ZioCksum::ZERO);
+    }
+
+    #[test]
+    fn fletcher2_trailing_partial_word_ignored() {
+        // Only whole 64-bit words are processed: 8B == 15B (1 word + 7 extra
+        // bytes) and 16B == 23B (2 words + 7 extra bytes).
+        let a = words64(&[0xDEAD_BEEF_CAFE_BABE]);
+        let mut b = a.clone();
+        b.extend_from_slice(&[0xAA; 7]);
+        assert_eq!(fletcher2_compute(&a), fletcher2_compute(&b));
+
+        let c = words64(&[1, 2, 3, 4]);
+        let mut d = c.clone();
+        d.extend_from_slice(&[0xBB; 7]);
+        assert_eq!(fletcher2_compute(&c), fletcher2_compute(&d));
+    }
+
+    #[test]
+    fn fletcher2_verify_roundtrip_and_bitflip() {
+        let data = words64(&[0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF, 5]);
+        let zc = fletcher2_compute(&data);
+        assert!(fletcher2_verify(&data, zc));
+
+        // A single-bit flip in any word must be detected: the word's delta
+        // is non-zero, so both its lane's `a` and `b` move.
+        for i in 0..16usize {
+            for bit in 0..8u8 {
+                let mut b = data.clone();
+                b[i] ^= 1 << bit;
+                assert!(
+                    !fletcher2_verify(&b, zc),
+                    "bit {bit} in byte {i} not detected"
+                );
+            }
+        }
+
+        // An adjacent double-bit flip (two bits in one word) must also be
+        // detected.
+        for i in 0..16usize {
+            for b1 in 0..7u8 {
+                let mut bad = data.clone();
+                bad[i] ^= (1 << b1) | (1 << (b1 + 1));
+                assert!(
+                    !fletcher2_verify(&bad, zc),
+                    "adjacent bits {b1}/{} in byte {i} not detected",
+                    b1 + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fletcher2_lane_semantics() {
+        // Lane structure: over words [e0, o0, e1, o1, …] lane 0 folds the
+        // even-indexed words and lane 1 the odd-indexed ones, each with its
+        // own (a, b) recurrence — the digest words are {a0, a1, b0, b1}.
+        let zc = fletcher2_compute(&words64(&[10, 1, 20, 2]));
+        // a0 = 10+20 = 30; a1 = 1+2 = 3; b0 = 30+10 = 40; b1 = 3+1 = 4.
+        assert_eq!(zc.as_words(), [30, 3, 40, 4]);
+
+        // All-odd lane empty (words [e0, 0, e1, 0]): lane 1 is zero.
+        let zc = fletcher2_compute(&words64(&[7, 0, 9, 0]));
+        assert_eq!(zc.as_words(), [16, 0, 23, 0]);
+
+        // Lane-swap symmetry: swapping even/odd word positions swaps the
+        // digest pairs ({a0, a1, b0, b1} → {a1, a0, b1, b0}).
+        let ab = fletcher2_compute(&words64(&[11, 5, 13, 7, 17, 3]));
+        let ba = fletcher2_compute(&words64(&[5, 11, 7, 13, 3, 17]));
+        let a = ab.as_words();
+        let b = ba.as_words();
+        assert_eq!((a[0], a[1], a[2], a[3]), (b[1], b[0], b[3], b[2]));
+
+        // A single word (odd word count): the tail-word guard updates lane 0
+        // only — the digest is {w, 0, w, 0} (the C reference would read one
+        // word past the buffer for the missing lane-1 partner).
+        let zc = fletcher2_compute(&words64(&[0xA5A5_A5A5_A5A5_A5A5]));
+        assert_eq!(
+            zc.as_words(),
+            [0xA5A5_A5A5_A5A5_A5A5, 0, 0xA5A5_A5A5_A5A5_A5A5, 0]
+        );
+    }
+
+    /// Proves the Rust **fletcher2** port is byte-for-byte identical to the
+    /// OpenZFS C reference for the golden-vector inputs (prefixes of the
+    /// shared deterministic input, incl. the trailing-partial-word cases),
+    /// in both the native and the byteswap variant.
+    #[test]
+    fn fletcher2_matches_c_oracle() {
+        use super::golden_vectors as g;
+        let input: Vec<u8> = (0..g::FLETCHER2_INPUT_LEN as u32)
+            .map(g::fletcher2_input_byte)
+            .collect();
+        for v in g::FLETCHER2_VECTORS {
+            assert_eq!(
+                fletcher2_compute(&input[..v.len]).as_bytes(),
+                v.native,
+                "fletcher2 native mismatch at len={}",
+                v.len
+            );
+            assert_eq!(
+                fletcher2_compute_byteswap(&input[..v.len]).as_bytes(),
+                v.byteswap,
+                "fletcher2 byteswap mismatch at len={}",
+                v.len
+            );
+        }
+    }
+
     #[test]
     fn zio_cksum_layout_is_32_bytes() {
         assert_eq!(core::mem::size_of::<ZioCksum>(), 32);
@@ -765,27 +1091,51 @@ mod tests {
 
     #[test]
     fn checksum_implemented_set() {
-        // Implemented: the pool default, the two unsalted SHA-2, and the three
+        // Implemented: the pool default, the two-lane fletcher2 (ZIL), the
+        // embedded-transport aliases (zilog / zilog2 / label / gang_header),
+        // noparity (the C no-op), the two unsalted SHA-2, and the three
         // salted checksums (R4).
+        assert!(ZioChecksum::Fletcher2.is_implemented());
         assert!(ZioChecksum::Fletcher4.is_implemented());
         assert!(ZioChecksum::Sha256.is_implemented());
         assert!(ZioChecksum::Sha512.is_implemented());
+        assert!(ZioChecksum::Label.is_implemented());
+        assert!(ZioChecksum::GangHeader.is_implemented());
+        assert!(ZioChecksum::Zilog.is_implemented());
+        assert!(ZioChecksum::Zilog2.is_implemented());
+        assert!(ZioChecksum::NoParity.is_implemented());
         assert!(ZioChecksum::Skein.is_implemented());
         assert!(ZioChecksum::Edonr.is_implemented());
         assert!(ZioChecksum::Blake3.is_implemented());
         // Not implemented (recognized, rejected with OpenZFS behaviour).
+        for v in [ZioChecksum::Inherit, ZioChecksum::On, ZioChecksum::Off] {
+            assert!(!v.is_implemented(), "{} must be rejected", v.name());
+        }
+
+        // The embedded transport (`ZCHECKSUM_FLAG_EMBEDDED`) is exactly the
+        // zilog / zilog2 / label / gang_header set.
+        for v in [
+            ZioChecksum::Label,
+            ZioChecksum::GangHeader,
+            ZioChecksum::Zilog,
+            ZioChecksum::Zilog2,
+        ] {
+            assert!(v.is_embedded(), "{} must be embedded", v.name());
+        }
         for v in [
             ZioChecksum::Inherit,
             ZioChecksum::On,
             ZioChecksum::Off,
-            ZioChecksum::Label,
-            ZioChecksum::GangHeader,
-            ZioChecksum::Zilog,
             ZioChecksum::Fletcher2,
-            ZioChecksum::Zilog2,
+            ZioChecksum::Fletcher4,
+            ZioChecksum::Sha256,
+            ZioChecksum::Sha512,
             ZioChecksum::NoParity,
+            ZioChecksum::Skein,
+            ZioChecksum::Edonr,
+            ZioChecksum::Blake3,
         ] {
-            assert!(!v.is_implemented(), "{} must be rejected", v.name());
+            assert!(!v.is_embedded(), "{} must not be embedded", v.name());
         }
     }
 
@@ -1051,6 +1401,69 @@ mod tests {
         bad[2] ^= 0x40;
         assert!(
             !fletcher4_verify_byteswap(&bad, zc),
+            "single-bit flip must be detected"
+        );
+    }
+
+    /// Reverse a buffer's bytes within each 8-byte group (the transform that
+    /// maps a little-endian u64 word stream to the big-endian word stream).
+    fn reverse_8_groups(b: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(b.len());
+        for chunk in b.chunks(8) {
+            out.extend(chunk.iter().rev());
+        }
+        out
+    }
+
+    #[test]
+    fn fletcher2_byteswap_known_vector() {
+        // Bytes [01 02 03 04 05 06 07 08]: native (little-endian word) reads
+        // 0x0807060504030201; the byteswap variant reads the same bytes as a
+        // big-endian word, 0x0102030405060708. A single word updates lane 0
+        // only ({w, 0, w, 0}).
+        assert_eq!(
+            fletcher2_compute(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]).as_words(),
+            [0x0807_0605_0403_0201, 0, 0x0807_0605_0403_0201, 0]
+        );
+        assert_eq!(
+            fletcher2_compute_byteswap(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+                .as_words(),
+            [0x0102_0304_0506_0708, 0, 0x0102_0304_0506_0708, 0]
+        );
+        assert!(fletcher2_verify_byteswap(
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+            fletcher2_compute_byteswap(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+        ));
+    }
+
+    #[test]
+    fn fletcher2_byteswap_equals_native_over_word_swapped() {
+        // Core interop invariant: the byteswap variant over the host bytes
+        // equals the native fletcher2 over the same bytes with each 8-byte
+        // group reversed (i.e. native over big-endian word order).
+        let data = words64(&[
+            0x0102_0304_0506_0708,
+            0xDEAD_BEEF_CAFE_BABE,
+            0x0123_4567_89AB_CDEF,
+            5,
+        ]);
+        let swapped = fletcher2_compute_byteswap(&data);
+        let native_over_reversed = fletcher2_compute(&reverse_8_groups(&data));
+        assert_eq!(swapped, native_over_reversed);
+        // And the digests differ on non-palindromic data (otherwise the
+        // byte-order bit would be meaningless).
+        assert_ne!(fletcher2_compute(&data), fletcher2_compute_byteswap(&data));
+    }
+
+    #[test]
+    fn fletcher2_byteswap_verify_bitflip() {
+        let data = words64(&[0xDEAD_BEEF_CAFE_BABE, 0x1234_5678_9ABC_DEF0]);
+        let zc = fletcher2_compute_byteswap(&data);
+        assert!(fletcher2_verify_byteswap(&data, zc));
+        let mut bad = data.clone();
+        bad[2] ^= 0x40;
+        assert!(
+            !fletcher2_verify_byteswap(&bad, zc),
             "single-bit flip must be detected"
         );
     }
