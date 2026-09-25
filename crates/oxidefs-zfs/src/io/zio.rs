@@ -31,7 +31,8 @@ use crate::compress::{
 #[cfg(feature = "zstd")]
 use crate::compress::{zstd_compress, zstd_decompress, ZIO_ZSTD_LEVEL_DEFAULT};
 use crate::crypt::{
-    aes_gcm_decrypt, aes_gcm_encrypt, CryptoContext, CryptoError, ZioCrypt, ZIO_CRYPT_ON_VALUE,
+    aes_ccm_decrypt, aes_ccm_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, CryptoContext, CryptoError,
+    ZioCrypt, ZIO_CRYPT_ON_VALUE,
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -921,8 +922,8 @@ impl Zio {
         }
     }
 
-    /// The encrypt transform (OpenZFS `zio_do_encrypt`): AES-128/256-GCM with
-    /// a 12-byte IV and a 16-byte postfix MAC, AAD = the 32-byte
+    /// The encrypt transform (OpenZFS `zio_do_encrypt`): AES-GCM or AES-CCM
+    /// with a 12-byte IV and a 16-byte postfix MAC, AAD = the 32-byte
     /// `blkptr_auth_buf_t` (from the attached [`crate::crypt::CryptoContext`]).
     ///
     /// The checksum is over the **plaintext** (computed by the checksum
@@ -949,8 +950,7 @@ impl Zio {
             ZioCrypt::Off => return Ok(()),
             ZioCrypt::Inherit | ZioCrypt::On => ZIO_CRYPT_ON_VALUE,
             c if c.is_implemented() => c,
-            // AES-CCM: recognized, rejected (nonce-length parity, §8) —
-            // never misread.
+            // Non-cipher options (e.g. `Functions`) are never valid here.
             _ => return Err(ZioError::Io),
         };
         match dir {
@@ -963,9 +963,15 @@ impl Zio {
         let data = self.data_slice();
         let lsize = data.len();
         // On-disk form: `ciphertext || mac` (the MAC postfix,
-        // `cipherdata.cd_length = datalen + maclen`).
-        let cipher = aes_gcm_encrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &data)
-            .map_err(zio_error_from_crypto)?;
+        // `cipherdata.cd_length = datalen + maclen`). CCM and GCM are
+        // distinct modes — dispatch on the option, never through the wrong
+        // entry point.
+        let cipher = if crypt.is_ccm() {
+            aes_ccm_encrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &data)
+        } else {
+            aes_gcm_encrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &data)
+        }
+        .map_err(zio_error_from_crypto)?;
         {
             let mut bp = self.bp.lock();
             bp.crypt = true;
@@ -997,8 +1003,12 @@ impl Zio {
                 return Err(ZioError::BadChecksum);
             }
         }
-        let plain = aes_gcm_decrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &cipher)
-            .map_err(zio_error_from_crypto)?;
+        let plain = if crypt.is_ccm() {
+            aes_ccm_decrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &cipher)
+        } else {
+            aes_gcm_decrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &cipher)
+        }
+        .map_err(zio_error_from_crypto)?;
         self.set_data(&plain);
         Ok(())
     }
@@ -2524,35 +2534,220 @@ mod tests {
         );
     }
 
+    // ── R2: AES-CCM encrypt transform ────────────────────────────────────
+
     #[test]
-    fn ccm_rejected() {
+    fn aes256_ccm_encrypted_write_read_roundtrip() {
         let mem = MockExecutor::new(528);
-        // Recognized, but not wired: AES-CCM (nonce-length parity, §8)
-        // must be rejected, never misread.
-        for crypt in [
-            ZioCrypt::Aes128Ccm,
-            ZioCrypt::Aes192Ccm,
-            ZioCrypt::Aes256Ccm,
-        ] {
-            let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-            w.set_size(512);
-            w.set_offset(0);
-            w.set_bp(BlkPtr::ZERO);
-            w.set_data(&[0u8; 512]);
-            w.set_crypto(CryptoContext {
-                crypt,
-                key: (0..32u8).collect(),
-                iv: [0u8; 12],
-                aad: Vec::new(),
-            });
-            w.push_transform(ZioTransform::Encrypt);
-            assert_eq!(
-                w.execute(&mem),
-                ZioError::Io,
-                "{} must be rejected",
-                crypt.name()
-            );
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let cksum = fletcher4_compute(&data);
+        let mut wbp = fletcher4_bp(cksum);
+        wbp.crypt = true;
+        let ctx = CryptoContext {
+            crypt: ZioCrypt::Aes256Ccm,
+            key: (0..32u8).collect(),
+            iv: [0x11u8; 12],
+            aad: wbp.auth_buf().to_vec(),
+        };
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        assert!(w.bp().crypt);
+        assert_eq!(w.bp().lsize, 512);
+        assert_eq!(w.bp().psize, 528, "ciphertext + 16-byte CCM tag");
+        assert_eq!(w.bp().cksum, cksum, "the checksum is over the plaintext");
+        // The on-device bytes must be ciphertext, not the plaintext.
+        let stored = {
+            let dev = mem.memory();
+            let m = dev.lock();
+            m[..528].to_vec()
+        };
+        assert_ne!(&stored[..512], &data[..]);
+        // Read back with the on-disk block pointer — `psize == 528` selects
+        // the full ciphertext + tag for the device read (the pre-write `wbp`
+        // has `psize == 0` and would truncate the read to 512 bytes, dropping
+        // the stored tag). Decrypt first, then verify the plaintext checksum.
+        let rbp = w.bp();
+        assert_eq!(
+            encrypted_read(&mem, rbp, ctx.clone()),
+            ZioError::Ok,
+            "AES-256-CCM must round-trip"
+        );
+        // (Re-)read and compare the restored plaintext.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(rbp);
+        r.set_crypto(ctx);
+        r.push_transform(ZioTransform::Checksum);
+        r.push_transform(ZioTransform::Encrypt);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+        assert_eq!(r.cksum(), cksum);
+    }
+
+    #[test]
+    fn aes128_ccm_encrypted_write_read_roundtrip() {
+        let mem = MockExecutor::new(528);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let cksum = fletcher4_compute(&data);
+        let mut wbp = fletcher4_bp(cksum);
+        wbp.crypt = true;
+        let ctx = CryptoContext {
+            crypt: ZioCrypt::Aes128Ccm,
+            key: (0..16u8).collect(),
+            iv: [0x22u8; 12],
+            aad: wbp.auth_buf().to_vec(),
+        };
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        assert!(w.bp().crypt);
+        assert_eq!(w.bp().psize, 528);
+        assert_eq!(
+            encrypted_read(&mem, w.bp(), ctx),
+            ZioError::Ok,
+            "the 16-byte-key AES-128-CCM path must round-trip"
+        );
+    }
+
+    #[test]
+    fn aes192_ccm_encrypted_write_read_roundtrip() {
+        let mem = MockExecutor::new(528);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let cksum = fletcher4_compute(&data);
+        let mut wbp = fletcher4_bp(cksum);
+        wbp.crypt = true;
+        let ctx = CryptoContext {
+            crypt: ZioCrypt::Aes192Ccm,
+            key: (0..24u8).collect(),
+            iv: [0x33u8; 12],
+            aad: wbp.auth_buf().to_vec(),
+        };
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        assert!(w.bp().crypt);
+        assert_eq!(w.bp().psize, 528, "ciphertext + 16-byte CCM tag");
+        assert_eq!(w.bp().cksum, cksum, "the checksum is over the plaintext");
+        assert_eq!(
+            encrypted_read(&mem, w.bp(), ctx),
+            ZioError::Ok,
+            "the 24-byte-key AES-192-CCM path must round-trip"
+        );
+    }
+
+    #[test]
+    fn aes256_ccm_tamper_is_bad_checksum() {
+        // The CCM tag binds key, IV, AAD and payload: a single flipped bit
+        // in the stored block or a wrong key must fail (E_BADCKSUM).
+        let mem = MockExecutor::new(528);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let mut wbp = fletcher4_bp(fletcher4_compute(&data));
+        wbp.crypt = true;
+        let ctx = CryptoContext {
+            crypt: ZioCrypt::Aes256Ccm,
+            key: (0..32u8).collect(),
+            iv: [0x11u8; 12],
+            aad: wbp.auth_buf().to_vec(),
+        };
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let rbp = w.bp();
+        // A wrong key for the same stored block → invalid tag.
+        let mut wrong = ctx.clone();
+        wrong.key[0] ^= 0xFF;
+        assert_eq!(
+            encrypted_read(&mem, rbp, wrong),
+            ZioError::BadChecksum,
+            "a wrong AES-256-CCM key must be rejected"
+        );
+        // Flip a single bit in the on-device ciphertext → tag verification
+        // must fail (E_BADCKSUM).
+        {
+            let dev = mem.memory();
+            let mut m = dev.lock();
+            m[10] ^= 0x01;
         }
+        assert_eq!(encrypted_read(&mem, rbp, ctx), ZioError::BadChecksum);
+    }
+
+    #[test]
+    fn aes256_ccm_aad_change_is_bad_checksum() {
+        // The AAD binds the plaintext checksum to the ciphertext: reading
+        // with a *different* auth buffer must fail.
+        let mem = MockExecutor::new(528);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let mut wbp = fletcher4_bp(fletcher4_compute(&data));
+        wbp.crypt = true;
+        let ctx = CryptoContext {
+            crypt: ZioCrypt::Aes256Ccm,
+            key: (0..32u8).collect(),
+            iv: [0x11u8; 12],
+            aad: wbp.auth_buf().to_vec(),
+        };
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let mut bad_aad = wbp.auth_buf().to_vec();
+        bad_aad[20] ^= 0xFF; // inside the checksum portion of the auth buffer
+        assert_eq!(
+            encrypted_read(
+                &mem,
+                wbp,
+                CryptoContext {
+                    aad: bad_aad,
+                    ..ctx
+                }
+            ),
+            ZioError::BadChecksum,
+            "a different CCM AAD must be rejected"
+        );
+    }
+
+    #[test]
+    fn ccm_and_gcm_differ_for_identical_inputs() {
+        // CCM and GCM are distinct modes: identical key/IV/AAD/PT must give
+        // different on-disk bytes — a mis-dispatch between the two entry
+        // points would silently corrupt the block.
+        let key = (0..32u8).collect::<Vec<u8>>();
+        let iv = [0x11u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let gcm = aes_gcm_encrypt(ZioCrypt::Aes256Gcm, &key, &iv, &aad, &pt).unwrap();
+        let ccm = aes_ccm_encrypt(ZioCrypt::Aes256Ccm, &key, &iv, &aad, &pt).unwrap();
+        assert_ne!(gcm, ccm, "CCM and GCM must not collide");
     }
 
     #[test]

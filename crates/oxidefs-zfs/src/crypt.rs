@@ -13,10 +13,14 @@
 //!   directions (rule #4). AES-192 uses the `aes-gcm` *generic* `AesGcm`
 //!   struct with `aes::Aes192` (24-byte key) — the `Aes128Gcm` / `Aes256Gcm`
 //!   aliases are merely `AesGcm<Aes128/Aes256, U12>`.
-//! - **AES-CCM (128/192/256) is recognized but rejected.** OpenZFS CCM uses a
-//!   12-byte nonce (`ZIO_DATA_IV_LEN`), but the `aes-ccm` `no_std` crate is
-//!   fixed to a **13-byte** nonce — not byte-compatible (rule #4), so it is
-//!   never wired.
+//! - **AES-CCM (128/192/256) is implemented** (rule #10) as an in-crate
+//!   NIST SP 800-38C / RFC 3610 block-structure core over the `aes` crate's
+//!   AES block ciphers (the `aes-ccm` `no_std` crate is fixed to a 13-byte
+//!   nonce and does not match OpenZFS's 12-byte nonce, rule #4). OpenZFS
+//!   runs CCM with a **12-byte nonce** (`q = 3`), a 32-byte AAD and a
+//!   **16-byte postfix MAC** — the same on-disk layout as GCM. The core is
+//!   byte-pinned against the RFC 3610 §8 published vector and cross-checked
+//!   against OpenSSL EVP CCM (`tests/oracle/ccm_golden.c`).
 //! - **Key derivation** (HKDF-SHA512, HMAC-SHA512) is provided via the
 //!   `hkdf` + `hmac` + `sha2` `no_std` crates, mirroring OpenZFS
 //!   `hkdf_sha512` / `SUN_CKM_SHA512_HMAC`.
@@ -41,6 +45,7 @@ use core::fmt;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use aes::cipher::{consts::U16, Block, BlockEncrypt};
 use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use hkdf::Hkdf;
@@ -82,7 +87,7 @@ pub const ZIO_CRYPT_KEY_CURRENT_VERSION: u64 = 1;
 pub enum ZioCryptType {
     /// `ZC_TYPE_NONE` — no cipher (inherit / on / off).
     None = 0,
-    /// `ZC_TYPE_CCM` — AES-CCM (recognized but not wired — nonce parity).
+    /// `ZC_TYPE_CCM` — AES-CCM (implemented, in-crate SP 800-38C core).
     Ccm = 1,
     /// `ZC_TYPE_GCM` — AES-GCM (implemented).
     Gcm = 2,
@@ -127,11 +132,14 @@ pub enum ZioCrypt {
     On = 1,
     /// Encryption "off" (no encryption / identity).
     Off = 2,
-    /// AES-128-CCM (known; not implemented — rejected, nonce parity).
+    /// **AES-128-CCM (implemented — in-crate SP 800-38C core over `aes`,
+    /// rule #10).**
     Aes128Ccm = 3,
-    /// AES-192-CCM (known; not implemented — rejected, nonce parity).
+    /// **AES-192-CCM (implemented — in-crate SP 800-38C core over `aes`,
+    /// rule #10).**
     Aes192Ccm = 4,
-    /// AES-256-CCM (known; not implemented — rejected, nonce parity).
+    /// **AES-256-CCM (implemented — in-crate SP 800-38C core over `aes`,
+    /// rule #10).**
     Aes256Ccm = 5,
     /// **AES-128-GCM (implemented — `aes-gcm` `no_std` crate, rule #10).**
     Aes128Gcm = 6,
@@ -184,16 +192,21 @@ impl ZioCrypt {
     }
 
     /// Returns `true` if a transform for this option is **implemented**
-    /// (rule #10): `Off` is a no-op, and AES-128/192/256-GCM are backed by
-    /// the `aes-gcm` `no_std` crate. AES-CCM (nonce-length parity) is
-    /// recognized but rejected; `Inherit` / `On` resolve via
-    /// [`ZIO_CRYPT_ON_VALUE`] before dispatch, so they are not "implemented"
-    /// on their own.
+    /// (rule #10): `Off` is a no-op, AES-128/192/256-GCM are backed by the
+    /// `aes-gcm` `no_std` crate, and AES-128/192/256-CCM by the in-crate
+    /// SP 800-38C core. `Inherit` / `On` resolve via [`ZIO_CRYPT_ON_VALUE`]
+    /// before dispatch, so they are not "implemented" on their own.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            ZioCrypt::Off | ZioCrypt::Aes128Gcm | ZioCrypt::Aes192Gcm | ZioCrypt::Aes256Gcm
+            ZioCrypt::Off
+                | ZioCrypt::Aes128Ccm
+                | ZioCrypt::Aes192Ccm
+                | ZioCrypt::Aes256Ccm
+                | ZioCrypt::Aes128Gcm
+                | ZioCrypt::Aes192Gcm
+                | ZioCrypt::Aes256Gcm
         )
     }
 
@@ -206,7 +219,7 @@ impl ZioCrypt {
         )
     }
 
-    /// Returns `true` if this is an AES-CCM option (recognized, not wired).
+    /// Returns `true` if this is an AES-CCM option.
     #[must_use]
     pub const fn is_ccm(self) -> bool {
         matches!(
@@ -284,7 +297,9 @@ pub enum CryptoError {
     BadIv,
     /// The HKDF salt length is not [`ZIO_DATA_SALT_LEN`].
     BadSalt,
-    /// The requested cipher is not wired (AES-CCM, or a non-cipher option).
+    /// The requested cipher is not valid for this entry point (a non-cipher
+    /// option, or a CCM option handed to a GCM entry point / and vice
+    /// versa).
     UnsupportedCipher,
     /// A key-derivation / cipher step failed (expand/encode error).
     Crypto,
@@ -434,9 +449,296 @@ pub fn aes_gcm_decrypt(
                 )
                 .map_err(|_| CryptoError::InvalidTag)
         }
-        // All CCM variants: recognized, not wired (see above).
+        // All CCM variants: handled by [`aes_ccm_encrypt`] / [`aes_ccm_decrypt`].
         _ => Err(CryptoError::UnsupportedCipher),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// AES-CCM (implemented, rule #10)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The B0 flag byte of a CCM message (NIST SP 800-38C §4.2):
+/// `A' = (AAD present) << 6`, `B' = ((t - 2) / 2) << 3`, `C' = q - 1`.
+///
+/// `pub(crate)` so the tests can pin the exact bytes — `0x7A` for the
+/// OpenZFS parameter set (AAD, `t = 16`, `q = 3`) and `0x59` for the
+/// RFC 3610 §8 vector (AAD, `t = 8`, `q = 2`): a wrong flag byte changes
+/// the MAC and breaks decrypt.
+#[must_use]
+pub(crate) fn ccm_b0_flags(has_aad: bool, mac_len: usize, q: usize) -> u8 {
+    debug_assert!(
+        (4..=16).contains(&mac_len) && mac_len % 2 == 0,
+        "CCM MAC length"
+    );
+    debug_assert!((1..=8).contains(&q), "CCM q = 15 - nonce_len");
+    (u8::from(has_aad) << 6) | ((((mac_len - 2) / 2) as u8) << 3) | (q - 1) as u8
+}
+
+/// One AES-CCM encryption step (the `E` of the SP 800-38C block structure).
+fn ccm_enc_block<B: BlockEncrypt<BlockSize = U16>>(cipher: &B, blk: &[u8; 16]) -> [u8; 16] {
+    let mut b = Block::<B>::from(*blk);
+    cipher.encrypt_block(&mut b);
+    b.into()
+}
+
+/// The CCM keystream (`E(cb1) || E(cb2) || ...`, `m_len` bytes), where
+/// `cb = [q - 1][nonce][counter as q BE bytes]` with counters starting at 1.
+///
+/// It depends only on the key and nonce (not the message), so the same
+/// keystream XORs over the plaintext on encrypt and the ciphertext on
+/// decrypt.
+#[must_use]
+fn ccm_keystream<B: BlockEncrypt<BlockSize = U16>>(
+    cipher: &B,
+    nonce: &[u8],
+    m_len: usize,
+) -> Vec<u8> {
+    debug_assert!((7..=13).contains(&nonce.len()), "CCM nonce length");
+    let q = 15 - nonce.len();
+    let mut cb = [0u8; 16];
+    cb[0] = (q - 1) as u8;
+    cb[1..1 + nonce.len()].copy_from_slice(nonce);
+    let mut ks = Vec::with_capacity(m_len);
+    for _ in 0..(m_len + 15) / 16 {
+        for byte in cb[16 - q..].iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                break;
+            }
+        }
+        ks.extend_from_slice(&ccm_enc_block(cipher, &cb));
+    }
+    ks
+}
+
+/// The CCM MAC (`tag = (E(cb0) ^ S)[:mac_len]`) over the **plaintext**:
+///
+/// ```text
+/// B0  = [flags][nonce][|m| as q BE bytes]
+/// S   = E(B0)
+/// S   = CBC-MAC over [2B BE aad len][AAD]  (if AAD present)
+/// S   = CBC-MAC over m                     (last block zero-padded)
+/// ```
+///
+/// Decrypt must call this over the *recovered* plaintext, never the
+/// ciphertext (the MAC authenticates the plaintext).
+#[must_use]
+fn ccm_mac<B: BlockEncrypt<BlockSize = U16>>(
+    cipher: &B,
+    nonce: &[u8],
+    aad: &[u8],
+    m: &[u8],
+    mac_len: usize,
+) -> Vec<u8> {
+    debug_assert!((7..=13).contains(&nonce.len()), "CCM nonce length");
+    debug_assert!(
+        (4..=16).contains(&mac_len) && mac_len % 2 == 0,
+        "CCM MAC length"
+    );
+
+    let q = 15 - nonce.len();
+
+    // B0: flags, nonce, |m| as q BE bytes.
+    let mut b0 = [0u8; 16];
+    b0[0] = ccm_b0_flags(!aad.is_empty(), mac_len, q);
+    b0[1..1 + nonce.len()].copy_from_slice(nonce);
+    let len = m.len().to_be_bytes();
+    b0[16 - q..16].copy_from_slice(&len[8 - q..]);
+    let mut s = ccm_enc_block(cipher, &b0);
+
+    // AAD data blocks: the **first** block carries the 2-byte AAD length
+    // prefix (the AAD starts at block offset 2), continuation blocks carry
+    // 16 AAD bytes each; the last block is zero-padded.
+    if !aad.is_empty() {
+        let n = aad.len();
+        let mut pos = 0usize;
+        while pos < n {
+            let first = pos == 0;
+            let take = (if first { 14 } else { 16 }).min(n - pos);
+            let mut blk = [0u8; 16];
+            if first {
+                blk[0] = (n >> 8) as u8;
+                blk[1] = (n & 0xff) as u8;
+                blk[2..2 + take].copy_from_slice(&aad[..take]);
+            } else {
+                blk[..take].copy_from_slice(&aad[pos..pos + take]);
+            }
+            for (a, b) in blk.iter_mut().zip(&s) {
+                *a ^= *b;
+            }
+            s = ccm_enc_block(cipher, &blk);
+            pos += take;
+        }
+    }
+
+    // P data blocks: CBC-MAC over m, last partial block zero-padded.
+    let mut pos = 0usize;
+    while pos < m.len() {
+        let take = 16usize.min(m.len() - pos);
+        let mut blk = [0u8; 16];
+        blk[..take].copy_from_slice(&m[pos..pos + take]);
+        for (a, b) in blk.iter_mut().zip(&s) {
+            *a ^= *b;
+        }
+        s = ccm_enc_block(cipher, &blk);
+        pos += take;
+    }
+
+    // tag = (E(cb, 0) ^ S)[:mac_len].
+    let mut cb = [0u8; 16];
+    cb[0] = (q - 1) as u8;
+    cb[1..1 + nonce.len()].copy_from_slice(nonce);
+    let mut t = ccm_enc_block(cipher, &cb);
+    for (a, b) in t.iter_mut().zip(&s) {
+        *a ^= *b;
+    }
+    t[..mac_len].to_vec()
+}
+
+/// The AES-CCM core (NIST SP 800-38C / RFC 3610, block structure identical
+/// to OpenZFS `module/icp/algs/modes/ccm.c`): the MAC over `m` plus the
+/// keystream — `ct = m ^ keystream`, `cipher = ct || tag`.
+///
+/// Only the AES **encrypt** block function is used (CCM never inverts).
+/// `nonce` must be 7..=13 bytes, `mac_len` an even 4..=16, and the AAD must
+/// fit the 2-byte length form (< 2^16 - 2^8 — OpenZFS AADs are 32 bytes).
+#[must_use]
+fn ccm_core<B: BlockEncrypt<BlockSize = U16>>(
+    cipher: &B,
+    nonce: &[u8],
+    aad: &[u8],
+    m: &[u8],
+    mac_len: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    (
+        ccm_mac(cipher, nonce, aad, m, mac_len),
+        ccm_keystream(cipher, nonce, m.len()),
+    )
+}
+
+/// Encrypt `plaintext` with AES-CCM (an OpenZFS `ZIO_CRYPT_AES_*_CCM`
+/// option), returning the on-disk cipher `ciphertext || mac` — the exact
+/// layout `zio_do_crypt_uio` produces (`cipherdata.cd_length = datalen +
+/// maclen`, MAC postfix).
+///
+/// `iv` must be [`ZIO_DATA_IV_LEN`] (12) bytes (the CCM nonce, `q = 3`) and
+/// `aad` the `blkptr_auth_buf_t` (32 bytes) associated data.
+///
+/// Returns [`CryptoError::UnsupportedCipher`] for a GCM or non-cipher
+/// option (CCM must go through this entry point, never
+/// [`aes_gcm_encrypt`]) and [`CryptoError::BadKey`] /
+/// [`CryptoError::BadIv`] for a mis-sized key / IV.
+pub fn aes_ccm_encrypt(
+    crypt: ZioCrypt,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if iv.len() != ZIO_DATA_IV_LEN {
+        return Err(CryptoError::BadIv);
+    }
+    let (tag, ks) = match crypt {
+        ZioCrypt::Aes128Ccm => {
+            let cipher = aes::Aes128::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            ccm_core(&cipher, iv, aad, plaintext, ZIO_DATA_MAC_LEN)
+        }
+        ZioCrypt::Aes192Ccm => {
+            let cipher = aes::Aes192::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            ccm_core(&cipher, iv, aad, plaintext, ZIO_DATA_MAC_LEN)
+        }
+        ZioCrypt::Aes256Ccm => {
+            let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            ccm_core(&cipher, iv, aad, plaintext, ZIO_DATA_MAC_LEN)
+        }
+        // GCM and non-cipher options are rejected here (and vice versa in
+        // the GCM entry points).
+        _ => return Err(CryptoError::UnsupportedCipher),
+    };
+    let mut cipher = Vec::with_capacity(plaintext.len() + tag.len());
+    for (p, k) in plaintext.iter().zip(ks) {
+        cipher.push(p ^ k);
+    }
+    cipher.extend_from_slice(&tag);
+    Ok(cipher)
+}
+
+/// Decrypt an on-disk cipher `ciphertext || mac` (an OpenZFS
+/// `ZIO_CRYPT_AES_*_CCM` block) back to `plaintext`, verifying the
+/// [`ZIO_DATA_MAC_LEN`]-byte postfix tag against `aad`.
+///
+/// The tag comparison is constant-time (XOR-accumulate; no `subtle`
+/// dependency). A tag mismatch returns [`CryptoError::InvalidTag`] (→
+/// `E_BADCKSUM`); a mis-sized key / IV returns
+/// [`CryptoError::BadKey`] / [`CryptoError::BadIv`].
+pub fn aes_ccm_decrypt(
+    crypt: ZioCrypt,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if iv.len() != ZIO_DATA_IV_LEN {
+        return Err(CryptoError::BadIv);
+    }
+    if !crypt.is_ccm() {
+        return Err(CryptoError::UnsupportedCipher);
+    }
+    if ciphertext.len() < ZIO_DATA_MAC_LEN {
+        return Err(CryptoError::InvalidTag);
+    }
+    let ct_len = ciphertext.len() - ZIO_DATA_MAC_LEN;
+    let (ct, mac) = ciphertext.split_at(ct_len);
+    let plain: Vec<u8> = match crypt {
+        ZioCrypt::Aes128Ccm => {
+            let cipher = aes::Aes128::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            let ks = ccm_keystream(&cipher, iv, ct_len);
+            xor_slices(ct, &ks)
+        }
+        ZioCrypt::Aes192Ccm => {
+            let cipher = aes::Aes192::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            let ks = ccm_keystream(&cipher, iv, ct_len);
+            xor_slices(ct, &ks)
+        }
+        ZioCrypt::Aes256Ccm => {
+            let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            let ks = ccm_keystream(&cipher, iv, ct_len);
+            xor_slices(ct, &ks)
+        }
+        _ => unreachable!("verified above"),
+    };
+    // The MAC authenticates the **plaintext** — verify it over the recovered
+    // bytes, not the ciphertext.
+    let tag = match crypt {
+        ZioCrypt::Aes128Ccm => {
+            let cipher = aes::Aes128::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN)
+        }
+        ZioCrypt::Aes192Ccm => {
+            let cipher = aes::Aes192::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN)
+        }
+        ZioCrypt::Aes256Ccm => {
+            let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN)
+        }
+        _ => unreachable!("verified above"),
+    };
+    let mut diff = 0u8;
+    for (a, b) in mac.iter().zip(&tag) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(plain)
+}
+
+/// XOR a ciphertext over a keystream of the same length.
+#[must_use]
+fn xor_slices(ct: &[u8], ks: &[u8]) -> Vec<u8> {
+    ct.iter().zip(ks).map(|(c, k)| c ^ k).collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -556,24 +858,19 @@ mod tests {
     #[test]
     fn crypto_implemented_set() {
         assert!(ZioCrypt::Off.is_implemented());
-        assert!(ZioCrypt::Aes128Gcm.is_implemented());
-        assert!(ZioCrypt::Aes192Gcm.is_implemented());
-        assert!(ZioCrypt::Aes256Gcm.is_implemented());
-        // CCM is recognized but rejected (nonce-length parity);
-        // On/Inherit are resolution markers, not implementations.
         for c in [
-            ZioCrypt::Inherit,
-            ZioCrypt::On,
             ZioCrypt::Aes128Ccm,
             ZioCrypt::Aes192Ccm,
             ZioCrypt::Aes256Ccm,
+            ZioCrypt::Aes128Gcm,
+            ZioCrypt::Aes192Gcm,
+            ZioCrypt::Aes256Gcm,
         ] {
-            assert!(
-                !c.is_implemented(),
-                "{} must not be directly implemented",
-                c.name()
-            );
+            assert!(c.is_implemented(), "{} must be implemented", c.name());
         }
+        // On/Inherit are resolution markers, not implementations.
+        assert!(!ZioCrypt::Inherit.is_implemented());
+        assert!(!ZioCrypt::On.is_implemented());
     }
 
     #[test]
@@ -773,6 +1070,306 @@ mod tests {
         assert_eq!(plain, pt);
     }
 
+    // ── AES-CCM ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn ccm_b0_flags_pinned() {
+        // OpenZFS set: AAD present, t = 16, q = 3 → 0x7A.
+        assert_eq!(ccm_b0_flags(true, 16, 3), 0x7A);
+        // RFC 3610 §8 vector #1: AAD present, t = 8, q = 2 → 0x59.
+        assert_eq!(ccm_b0_flags(true, 8, 2), 0x59);
+        // No AAD, t = 16, q = 3 → 0x3A (the EVP cross-check axis).
+        assert_eq!(ccm_b0_flags(false, 16, 3), 0x3A);
+    }
+
+    #[test]
+    fn ccm_rfc3610_packet_vector_1() {
+        // RFC 3610 §8 "Packet Vector #1" — the published byte-for-byte
+        // anchor (AES-128, 13-byte nonce, 8-byte AAD, 23-byte payload,
+        // 8-octet tag). Its published intermediates pin the AAD CBC-MAC
+        // chain, including the 2-byte length prefix inside AAD block 0.
+        let key = [
+            0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd,
+            0xce, 0xcf,
+        ];
+        let nonce = [
+            0x00, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
+        ];
+        let aad = [0, 1, 2, 3, 4, 5, 6, 7];
+        let pt = [
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+            0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        ];
+        let expected_ct = [
+            0x58, 0x8c, 0x97, 0x9a, 0x61, 0xc6, 0x63, 0xd2, 0xf0, 0x66, 0xd0, 0xc2, 0xc0, 0xf9,
+            0x89, 0x80, 0x6d, 0x5f, 0x6b, 0x61, 0xda, 0xc3, 0x84,
+        ];
+        let expected_tag = [0x17, 0xe8, 0xd1, 0x2c, 0xfd, 0xf9, 0x26, 0xe0];
+
+        let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+        let (tag, ks) = ccm_core(&cipher, &nonce, &aad, &pt, 8);
+        assert_eq!(tag, expected_tag);
+        let ct: Vec<u8> = pt.iter().zip(ks).map(|(p, k)| p ^ k).collect();
+        assert_eq!(ct, expected_ct);
+    }
+
+    #[test]
+    fn ccm128_matches_c_oracle() {
+        // Golden vector pinned from `tests/oracle/ccm_golden.c` (CCM per
+        // SP 800-38C over OpenSSL AES-ECB, the exact OpenZFS parameter set:
+        // 16-byte key, 12-byte IV, 32-byte AAD, 16-byte postfix MAC — the
+        // standard `CKM_AES_CCM` mechanism `module/icp/io/aes.c` issues).
+        let key: Vec<u8> = (0..16u8).collect();
+        let iv = [1u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/ccm128_512.hex");
+        // `expected` = hex-decoded `ciphertext || mac` (512 + 16 bytes).
+        let expected = hex_decode(expected).expect("oracle hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_ccm_encrypt(ZioCrypt::Aes128Ccm, &key, &iv, &aad, &pt).expect("ccm encrypt");
+        assert_eq!(cipher, expected, "AES-128-CCM must match the C oracle");
+
+        let plain =
+            aes_ccm_decrypt(ZioCrypt::Aes128Ccm, &key, &iv, &aad, &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn ccm192_matches_c_oracle() {
+        // The 24-byte-key axis, same OpenZFS parameter set.
+        let key: Vec<u8> = (0..24u8).collect();
+        let iv = [1u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/ccm192_512.hex");
+        let expected = hex_decode(expected).expect("oracle hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &key, &iv, &aad, &pt).expect("ccm encrypt");
+        assert_eq!(cipher, expected, "AES-192-CCM must match the C oracle");
+
+        let plain =
+            aes_ccm_decrypt(ZioCrypt::Aes192Ccm, &key, &iv, &aad, &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn ccm256_matches_c_oracle() {
+        // The 32-byte-key axis, same OpenZFS parameter set.
+        let key: Vec<u8> = (0..32u8).collect();
+        let iv = [1u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/ccm256_512.hex");
+        let expected = hex_decode(expected).expect("oracle hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_ccm_encrypt(ZioCrypt::Aes256Ccm, &key, &iv, &aad, &pt).expect("ccm encrypt");
+        assert_eq!(cipher, expected, "AES-256-CCM must match the C oracle");
+
+        let plain =
+            aes_ccm_decrypt(ZioCrypt::Aes256Ccm, &key, &iv, &aad, &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn ccm128_noadad_matches_evp_crosscheck() {
+        // Pinned from the oracle's self-check 2: the q = 3 / no-AAD axis,
+        // cross-checked against OpenSSL EVP CCM (an independent
+        // implementation) — 12-byte nonce `01×12`, 512-byte pt `i%251`,
+        // M = 16, key `i`.
+        let key: Vec<u8> = (0..16u8).collect();
+        let iv = [1u8; 12];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/ccm128_noadad_512.hex");
+        let expected = hex_decode(expected).expect("cross-check hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_ccm_encrypt(ZioCrypt::Aes128Ccm, &key, &iv, b"", &pt).expect("ccm encrypt");
+        assert_eq!(
+            cipher, expected,
+            "no-AAD AES-128-CCM must match the EVP cross-check"
+        );
+
+        let plain =
+            aes_ccm_decrypt(ZioCrypt::Aes128Ccm, &key, &iv, b"", &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn ccm192_noadad_matches_evp_crosscheck() {
+        let key: Vec<u8> = (0..24u8).collect();
+        let iv = [1u8; 12];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/ccm192_noadad_512.hex");
+        let expected = hex_decode(expected).expect("cross-check hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &key, &iv, b"", &pt).expect("ccm encrypt");
+        assert_eq!(
+            cipher, expected,
+            "no-AAD AES-192-CCM must match the EVP cross-check"
+        );
+
+        let plain =
+            aes_ccm_decrypt(ZioCrypt::Aes192Ccm, &key, &iv, b"", &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn ccm256_noadad_matches_evp_crosscheck() {
+        let key: Vec<u8> = (0..32u8).collect();
+        let iv = [1u8; 12];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/ccm256_noadad_512.hex");
+        let expected = hex_decode(expected).expect("cross-check hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_ccm_encrypt(ZioCrypt::Aes256Ccm, &key, &iv, b"", &pt).expect("ccm encrypt");
+        assert_eq!(
+            cipher, expected,
+            "no-AAD AES-256-CCM must match the EVP cross-check"
+        );
+
+        let plain =
+            aes_ccm_decrypt(ZioCrypt::Aes256Ccm, &key, &iv, b"", &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn ccm_mac_length_variants_roundtrip() {
+        // M = 4..=16 (even): each must round-trip and produce a *different*
+        // tag (the B' flag nibble encodes the MAC length).
+        let cipher = aes::Aes256::new_from_slice(&[0u8; 32]).unwrap();
+        let nonce = [7u8; 12];
+        let aad = b"aad";
+        let pt = b"mac length variants";
+        let mut first_tag = None;
+        for m in [4usize, 6, 8, 10, 12, 14, 16] {
+            let (tag, ks) = ccm_core(&cipher, &nonce, aad, pt, m);
+            assert_eq!(tag.len(), m, "tag length M={m}");
+            let enc: Vec<u8> = pt.iter().zip(&ks).map(|(p, k)| p ^ k).collect();
+            assert_ne!(enc, pt, "M={m} must actually encrypt");
+            let dec: Vec<u8> = enc.iter().zip(ks).map(|(c, k)| c ^ k).collect();
+            assert_eq!(dec, pt, "M={m} round-trip");
+            match first_tag {
+                Some(ref f) => assert_ne!(f, &tag, "distinct MAC lengths must differ (M={m})"),
+                None => first_tag = Some(tag),
+            }
+        }
+    }
+
+    #[test]
+    fn ccm_key_and_iv_size_gates() {
+        let iv = [0u8; 12];
+        let pt = b"data";
+        assert_eq!(
+            aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &[0u8; 16], &iv, b"aad", pt).unwrap_err(),
+            CryptoError::BadKey
+        );
+        assert_eq!(
+            aes_ccm_encrypt(ZioCrypt::Aes128Ccm, &[0u8; 32], &iv, b"aad", pt).unwrap_err(),
+            CryptoError::BadKey
+        );
+        let key = [0u8; 24];
+        assert_eq!(
+            aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &key, &[0u8; 11], b"aad", pt).unwrap_err(),
+            CryptoError::BadIv
+        );
+        assert_eq!(
+            aes_ccm_decrypt(ZioCrypt::Aes192Ccm, &key, &[0u8; 13], b"aad", pt).unwrap_err(),
+            CryptoError::BadIv
+        );
+        // Cross-wired entry points are rejected both directions.
+        assert_eq!(
+            aes_ccm_encrypt(ZioCrypt::Aes192Gcm, &key, &iv, b"aad", pt).unwrap_err(),
+            CryptoError::UnsupportedCipher
+        );
+        assert_eq!(
+            aes_ccm_decrypt(ZioCrypt::Aes192Gcm, &key, &iv, b"aad", pt).unwrap_err(),
+            CryptoError::UnsupportedCipher
+        );
+    }
+
+    #[test]
+    fn ccm_tag_tamper_is_invalid_tag() {
+        let key = [4u8; 24];
+        let iv = [9u8; 12];
+        let aad = b"aad";
+        let pt = b"tamper me";
+        // Flip one bit in the ciphertext body → the tag must not verify.
+        let mut cipher = aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &key, &iv, aad, pt).expect("enc");
+        cipher[0] ^= 0x01;
+        assert_eq!(
+            aes_ccm_decrypt(ZioCrypt::Aes192Ccm, &key, &iv, aad, &cipher).unwrap_err(),
+            CryptoError::InvalidTag
+        );
+        // Flip one bit in the tag itself.
+        let mut cipher = aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &key, &iv, aad, pt).expect("enc");
+        let last = cipher.len() - 1;
+        cipher[last] ^= 0x80;
+        assert_eq!(
+            aes_ccm_decrypt(ZioCrypt::Aes192Ccm, &key, &iv, aad, &cipher).unwrap_err(),
+            CryptoError::InvalidTag
+        );
+        // A cipher shorter than the tag is rejected, not misread.
+        assert_eq!(
+            aes_ccm_decrypt(ZioCrypt::Aes192Ccm, &key, &iv, aad, &[0u8; 4]).unwrap_err(),
+            CryptoError::InvalidTag
+        );
+    }
+
+    #[test]
+    fn ccm_aad_change_is_invalid_tag() {
+        let key = [4u8; 24];
+        let iv = [9u8; 12];
+        let pt = b"aad sensitive";
+        let cipher = aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &key, &iv, b"aad-one", pt).expect("enc");
+        assert_eq!(
+            aes_ccm_decrypt(ZioCrypt::Aes192Ccm, &key, &iv, b"aad-two", &cipher).unwrap_err(),
+            CryptoError::InvalidTag
+        );
+    }
+
+    #[test]
+    fn ccm_cross_cipher_key_sizes_differ() {
+        // With identical (key-prefix, IV, AAD, pt) the three key sizes must
+        // produce *different* ciphertexts — a copy-paste bug where all
+        // aliases silently point at the same cipher would pass the
+        // single-size tests but fail this.
+        let iv = [0x33u8; 12];
+        let aad = b"aad";
+        let pt = b"cross cipher";
+        let c128 = aes_ccm_encrypt(ZioCrypt::Aes128Ccm, &[0u8; 16], &iv, aad, pt).unwrap();
+        let c192 = aes_ccm_encrypt(ZioCrypt::Aes192Ccm, &[0u8; 24], &iv, aad, pt).unwrap();
+        let c256 = aes_ccm_encrypt(ZioCrypt::Aes256Ccm, &[0u8; 32], &iv, aad, pt).unwrap();
+        assert_ne!(c128, c192, "AES-128 vs AES-192 must differ");
+        assert_ne!(c192, c256, "AES-192 vs AES-256 must differ");
+        assert_ne!(c128, c256, "AES-128 vs AES-256 must differ");
+    }
+
+    #[test]
+    fn ccm_and_gcm_differ_for_identical_inputs() {
+        // CCM and GCM are distinct modes: identical key/IV/AAD/pt must give
+        // different on-disk bytes — a mis-dispatch between the two entry
+        // points would silently corrupt the block.
+        let key = (0..32u8).collect::<Vec<u8>>();
+        let iv = [0x11u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let gcm = aes_gcm_encrypt(ZioCrypt::Aes256Gcm, &key, &iv, &aad, &pt).unwrap();
+        let ccm = aes_ccm_encrypt(ZioCrypt::Aes256Ccm, &key, &iv, &aad, &pt).unwrap();
+        assert_ne!(gcm, ccm, "CCM and GCM must not collide");
+    }
+
     #[test]
     fn gcm_cross_cipher_key_sizes_differ() {
         // Sanity: with identical (key-prefix, IV, AAD, pt) the three key sizes
@@ -891,7 +1488,8 @@ mod tests {
     fn gcm_rejects_ccm_and_bad_sizes() {
         let key = [0u8; 16];
         let iv = [0u8; 12];
-        // CCM is parity-blocked, never wired.
+        // The GCM entry points never accept CCM options (CCM is handled by
+        // `aes_ccm_*`) — and vice versa in the CCM entry points.
         assert_eq!(
             aes_gcm_encrypt(ZioCrypt::Aes128Ccm, &key, &iv, b"", b"x").unwrap_err(),
             CryptoError::UnsupportedCipher
