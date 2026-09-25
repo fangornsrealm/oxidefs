@@ -619,7 +619,9 @@ touches must byte-match:
 3. **`ZIO_CHECKSUM_*` / `zio_compress` / `zio_encrypt` enum values** used in
    `blkptr_t` fields — must match the C enum exactly (ABI); value tests green for
    checksum, compress, crypt, `ZioType`, `ZioPriority`, and the `ZioFlags` bit
-   positions. ✅ (harden via §9 R9)
+   positions. ✅ — **hardened (T5#3):** the hand-written value pins are now backed
+   by the C-generated `data/zio-enum-tables.json`, pinned by
+   `tests/abi/enum_tables_test.rs` (`make check-data` is the freshness hook)
 4. **`blkptr_t` / `dva_t` bit-field layout** — `from_raw`/`to_raw` round-trip +
    full-surface (incl. unknown-checksum preservation) tests green. ✅
 5. **Byte order** — little-endian native (rule #9); the byte-order field
@@ -658,8 +660,11 @@ unit-tested to round-trip without changing a byte.
 
 **Still pending (gate close-out):**
 4. **ABI hardening:** replace the hand-written value tests with a **generated table
-   from the C header** (K0 W1 style) so the values cannot drift; add a **live
-   cross-check** of a fletcher4/sha256 digest against an OpenZFS pool. ⏳ (§9 R9)
+   from the C header** (K0 W1 style) so the values cannot drift; ✅ **done (T5#3):**
+   `oxidefs-analyze` emits `data/zio-enum-tables.json`, pinned by
+   `tests/abi/enum_tables_test.rs` (the remaining **live cross-check** of a
+   fletcher4/sha256 digest against an OpenZFS pool is the interop item, ⏳,
+   gated on Layer 2). (§9 R9)
 5. **Interop (later, via SPA P01/P02):** a pool created here imports on OpenZFS and
    reads back identical data — proving the checksum/compress **on-disk** bytes are
    OpenZFS-compatible. Gated on Layer 2. ⏳
@@ -874,11 +879,16 @@ The `ZioBuf` + `Zio` seams are now in place, and R8 lands on them without a rewr
   `gang_issue` / `zio_gang_clone`, gang read-repair). The classic surface above is
   what the single/mirror + DDT/dedup write path build on.
 
-**R9 — ABI hardening (⏳).** Replace the hand-written enum/flag value tests with a
-**build-time table generated from the C header** (K0 W1 style) so the values cannot
-drift; add a **live cross-check** of a fletcher4/sha256 digest and an encrypted
-block against an OpenZFS pool. This is the strongest parity guarantee and the last
-"done" item before the SPA interop gate.
+**R9 — ABI hardening (generated table ✅ T5#3; live cross-check ⏳).** Replace the
+hand-written enum/flag value tests with a **build-time table generated from the C
+header** (K0 W1 style) so the values cannot drift; ✅ **done (T5#3):**
+`oxidefs-analyze` (Makefile `analyze`/`check-data`) emits
+`data/zio-enum-tables.json` (the three enums with resolved values incl. the
+`FUNCTIONS` sentinels, plus both dispatch tables with flags/levels), pinned by
+the `tests/abi/enum_tables_test.rs` golden test. The **live cross-check** of a
+fletcher4/sha256 digest and an encrypted block against an OpenZFS pool is the
+strongest remaining guarantee and the last "done" item before the SPA interop
+gate (⏳, gated on Layer 2).
 
 **R10 — Cleanup (✅ done).** Removed the `unused import: Digest` warning under the
 `no_std` build in `crypt.rs` — the `no_std` build is now warning-clean.

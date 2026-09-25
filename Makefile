@@ -11,14 +11,16 @@ build:
 test:
 	cargo test --workspace
 
-# Regenerate data/ JSON files from the C tree
+# Regenerate data/ JSON files from the C tree.
+# NB: `--tree ..` is the committed convention — the generated `root` field
+# must stay `".."` or `check-data` will diff.
 analyze:
-	cargo run -p oxidefs-analyze -- --tree /ssd/src/rust/zfs --out data
+	cargo run -p oxidefs-analyze -- --tree .. --out data
 
 # Verify that data/ files are up-to-date (CI hook for 2.7)
 # Regenerates the JSON files, then checks that git sees no diff.
 check-data:
-	cargo run -p oxidefs-analyze -- --tree /ssd/src/rust/zfs --out data
+	cargo run -p oxidefs-analyze -- --tree .. --out data
 	git diff --exit-code data/
 
 # Phase 2 exit gate: DAG coverage assertion + full test suite

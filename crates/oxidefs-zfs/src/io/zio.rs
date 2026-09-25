@@ -2099,6 +2099,64 @@ mod tests {
         assert_eq!(r.data_slice(), data);
     }
 
+    // ── T5 — `empty` compression (value 4): pin the rejection parity ──
+
+    /// C has **NULL** compress/decompress for `empty` (`zio_compress_table`,
+    /// `module/zfs/zio_compress.c` L49): writing it is an
+    /// `ASSERT3P(ci->ci_compress != NULL)` (never selectable) and reading a
+    /// block named `empty` fails in `zio_decompress_data` with `EINVAL`.
+    /// Rust recognizes the value but rejects it on **both** the Apply (write)
+    /// and Revert (read) paths with `ZioError::Io` — and, critically, never
+    /// decodes it as the identity (`Off`) transform. This test pins that
+    /// parity so a future refactor can't accidentally make `empty` a no-op.
+    #[test]
+    fn compress_empty_rejected_both_directions() {
+        let lsize: usize = 512;
+
+        // The value is *recognized* (not an unknown byte) — it decodes to the
+        // `Empty` variant, so it is not silently misread as `Off` (identity).
+        let mut bp = BlkPtr::ZERO;
+        bp.compress = ZioCompress::Empty.as_u8();
+        assert_eq!(bp.compress_typed(), Some(ZioCompress::Empty));
+        // …and it is explicitly *not* implemented (no transform exists for it).
+        assert!(!ZioCompress::Empty.is_implemented());
+
+        // Write (Apply): rejected with `ZioError::Io`, and the compress flag
+        // is left as `Empty` (not rewritten to `Off` / a real algorithm).
+        let mem_w = MockExecutor::new(lsize);
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(lsize as u64);
+        w.set_offset(0);
+        w.set_bp(bp);
+        w.set_data(&[0xABu8; 512]);
+        w.push_transform(ZioTransform::Compress);
+        assert_eq!(w.execute(&mem_w), ZioError::Io, "write must reject `empty`");
+        assert_eq!(
+            w.bp().compress,
+            ZioCompress::Empty.as_u8(),
+            "the compress flag must not be rewritten as an identity"
+        );
+
+        // Read (Revert): rejected with `ZioError::Io`, data left untouched (the
+        // raw read bytes — never "decoded" by an identity transform).
+        let lsize64 = lsize as u64;
+        let dev = Arc::new(Mutex::new(vec![0xCDu8; lsize]));
+        let mem_r = MockExecutor::with_memory(Arc::clone(&dev));
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(lsize64);
+        r.set_offset(0);
+        let mut rbp = BlkPtr::ZERO;
+        rbp.compress = ZioCompress::Empty.as_u8();
+        rbp.psize = lsize64; // the block is stored at full size
+        r.set_bp(rbp);
+        r.set_data(&[0u8; 512]); // sized to receive the leg bytes
+        r.push_transform(ZioTransform::Compress);
+        assert_eq!(r.execute(&mem_r), ZioError::Io, "read must reject `empty`");
+        // The data is the raw read bytes (0xCD), untouched by any transform.
+        assert_eq!(r.data_slice(), vec![0xCDu8; lsize]);
+        assert_eq!(r.bp().compress, ZioCompress::Empty.as_u8());
+    }
+
     #[test]
     #[cfg(feature = "zstd")]
     fn zstd_incompressible_stored_uncompressed() {

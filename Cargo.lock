@@ -722,6 +722,8 @@ dependencies = [
  "oxidefs-nvpair",
  "oxidefs-safe",
  "proptest",
+ "serde",
+ "serde_json",
  "sha2",
  "zstd-pure-rs",
 ]

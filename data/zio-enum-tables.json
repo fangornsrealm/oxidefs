@@ -1,0 +1,449 @@
+{
+  "root": "..",
+  "enums": [
+    {
+      "name": "zio_checksum",
+      "file": "include/sys/zio.h",
+      "members": [
+        {
+          "name": "ZIO_CHECKSUM_INHERIT",
+          "value": 0
+        },
+        {
+          "name": "ZIO_CHECKSUM_ON",
+          "value": 1
+        },
+        {
+          "name": "ZIO_CHECKSUM_OFF",
+          "value": 2
+        },
+        {
+          "name": "ZIO_CHECKSUM_LABEL",
+          "value": 3
+        },
+        {
+          "name": "ZIO_CHECKSUM_GANG_HEADER",
+          "value": 4
+        },
+        {
+          "name": "ZIO_CHECKSUM_ZILOG",
+          "value": 5
+        },
+        {
+          "name": "ZIO_CHECKSUM_FLETCHER_2",
+          "value": 6
+        },
+        {
+          "name": "ZIO_CHECKSUM_FLETCHER_4",
+          "value": 7
+        },
+        {
+          "name": "ZIO_CHECKSUM_SHA256",
+          "value": 8
+        },
+        {
+          "name": "ZIO_CHECKSUM_ZILOG2",
+          "value": 9
+        },
+        {
+          "name": "ZIO_CHECKSUM_NOPARITY",
+          "value": 10
+        },
+        {
+          "name": "ZIO_CHECKSUM_SHA512",
+          "value": 11
+        },
+        {
+          "name": "ZIO_CHECKSUM_SKEIN",
+          "value": 12
+        },
+        {
+          "name": "ZIO_CHECKSUM_EDONR",
+          "value": 13
+        },
+        {
+          "name": "ZIO_CHECKSUM_BLAKE3",
+          "value": 14
+        },
+        {
+          "name": "ZIO_CHECKSUM_FUNCTIONS",
+          "value": 15
+        }
+      ]
+    },
+    {
+      "name": "zio_compress",
+      "file": "include/sys/zio_compress.h",
+      "members": [
+        {
+          "name": "ZIO_COMPRESS_INHERIT",
+          "value": 0
+        },
+        {
+          "name": "ZIO_COMPRESS_ON",
+          "value": 1
+        },
+        {
+          "name": "ZIO_COMPRESS_OFF",
+          "value": 2
+        },
+        {
+          "name": "ZIO_COMPRESS_LZJB",
+          "value": 3
+        },
+        {
+          "name": "ZIO_COMPRESS_EMPTY",
+          "value": 4
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_1",
+          "value": 5
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_2",
+          "value": 6
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_3",
+          "value": 7
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_4",
+          "value": 8
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_5",
+          "value": 9
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_6",
+          "value": 10
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_7",
+          "value": 11
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_8",
+          "value": 12
+        },
+        {
+          "name": "ZIO_COMPRESS_GZIP_9",
+          "value": 13
+        },
+        {
+          "name": "ZIO_COMPRESS_ZLE",
+          "value": 14
+        },
+        {
+          "name": "ZIO_COMPRESS_LZ4",
+          "value": 15
+        },
+        {
+          "name": "ZIO_COMPRESS_ZSTD",
+          "value": 16
+        },
+        {
+          "name": "ZIO_COMPRESS_FUNCTIONS",
+          "value": 17
+        }
+      ]
+    },
+    {
+      "name": "zio_encrypt",
+      "file": "include/sys/fs/zfs.h",
+      "members": [
+        {
+          "name": "ZIO_CRYPT_INHERIT",
+          "value": 0
+        },
+        {
+          "name": "ZIO_CRYPT_ON",
+          "value": 1
+        },
+        {
+          "name": "ZIO_CRYPT_OFF",
+          "value": 2
+        },
+        {
+          "name": "ZIO_CRYPT_AES_128_CCM",
+          "value": 3
+        },
+        {
+          "name": "ZIO_CRYPT_AES_192_CCM",
+          "value": 4
+        },
+        {
+          "name": "ZIO_CRYPT_AES_256_CCM",
+          "value": 5
+        },
+        {
+          "name": "ZIO_CRYPT_AES_128_GCM",
+          "value": 6
+        },
+        {
+          "name": "ZIO_CRYPT_AES_192_GCM",
+          "value": 7
+        },
+        {
+          "name": "ZIO_CRYPT_AES_256_GCM",
+          "value": 8
+        },
+        {
+          "name": "ZIO_CRYPT_FUNCTIONS",
+          "value": 9
+        }
+      ]
+    }
+  ],
+  "checksum_table": [
+    {
+      "value": 0,
+      "name": "inherit",
+      "flags": []
+    },
+    {
+      "value": 1,
+      "name": "on",
+      "flags": []
+    },
+    {
+      "value": 2,
+      "name": "off",
+      "native": "abd_checksum_off",
+      "byteswap": "abd_checksum_off",
+      "flags": []
+    },
+    {
+      "value": 3,
+      "name": "label",
+      "native": "abd_checksum_sha256",
+      "byteswap": "abd_checksum_sha256",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA",
+        "ZCHECKSUM_FLAG_EMBEDDED"
+      ]
+    },
+    {
+      "value": 4,
+      "name": "gang_header",
+      "native": "abd_checksum_sha256",
+      "byteswap": "abd_checksum_sha256",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA",
+        "ZCHECKSUM_FLAG_EMBEDDED"
+      ]
+    },
+    {
+      "value": 5,
+      "name": "zilog",
+      "native": "abd_fletcher_2_native",
+      "byteswap": "abd_fletcher_2_byteswap",
+      "flags": [
+        "ZCHECKSUM_FLAG_EMBEDDED"
+      ]
+    },
+    {
+      "value": 6,
+      "name": "fletcher2",
+      "native": "abd_fletcher_2_native",
+      "byteswap": "abd_fletcher_2_byteswap",
+      "flags": []
+    },
+    {
+      "value": 7,
+      "name": "fletcher4",
+      "native": "abd_fletcher_4_native",
+      "byteswap": "abd_fletcher_4_byteswap",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA"
+      ]
+    },
+    {
+      "value": 8,
+      "name": "sha256",
+      "native": "abd_checksum_sha256",
+      "byteswap": "abd_checksum_sha256",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA",
+        "ZCHECKSUM_FLAG_DEDUP",
+        "ZCHECKSUM_FLAG_NOPWRITE"
+      ]
+    },
+    {
+      "value": 9,
+      "name": "zilog2",
+      "native": "abd_fletcher_4_native",
+      "byteswap": "abd_fletcher_4_byteswap",
+      "flags": [
+        "ZCHECKSUM_FLAG_EMBEDDED"
+      ]
+    },
+    {
+      "value": 10,
+      "name": "noparity",
+      "native": "abd_checksum_off",
+      "byteswap": "abd_checksum_off",
+      "flags": []
+    },
+    {
+      "value": 11,
+      "name": "sha512",
+      "native": "abd_checksum_sha512_native",
+      "byteswap": "abd_checksum_sha512_byteswap",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA",
+        "ZCHECKSUM_FLAG_DEDUP",
+        "ZCHECKSUM_FLAG_NOPWRITE"
+      ]
+    },
+    {
+      "value": 12,
+      "name": "skein",
+      "native": "abd_checksum_skein_native",
+      "byteswap": "abd_checksum_skein_byteswap",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA",
+        "ZCHECKSUM_FLAG_DEDUP",
+        "ZCHECKSUM_FLAG_SALTED",
+        "ZCHECKSUM_FLAG_NOPWRITE"
+      ]
+    },
+    {
+      "value": 13,
+      "name": "edonr",
+      "native": "abd_checksum_edonr_native",
+      "byteswap": "abd_checksum_edonr_byteswap",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA",
+        "ZCHECKSUM_FLAG_SALTED",
+        "ZCHECKSUM_FLAG_NOPWRITE"
+      ]
+    },
+    {
+      "value": 14,
+      "name": "blake3",
+      "native": "abd_checksum_blake3_native",
+      "byteswap": "abd_checksum_blake3_byteswap",
+      "flags": [
+        "ZCHECKSUM_FLAG_METADATA",
+        "ZCHECKSUM_FLAG_DEDUP",
+        "ZCHECKSUM_FLAG_SALTED",
+        "ZCHECKSUM_FLAG_NOPWRITE"
+      ]
+    }
+  ],
+  "compress_table": [
+    {
+      "value": 0,
+      "name": "inherit",
+      "level": "0"
+    },
+    {
+      "value": 1,
+      "name": "on",
+      "level": "0"
+    },
+    {
+      "value": 2,
+      "name": "uncompressed",
+      "level": "0"
+    },
+    {
+      "value": 3,
+      "name": "lzjb",
+      "level": "0",
+      "compress": "zfs_lzjb_compress",
+      "decompress": "zfs_lzjb_decompress"
+    },
+    {
+      "value": 4,
+      "name": "empty",
+      "level": "0"
+    },
+    {
+      "value": 5,
+      "name": "gzip-1",
+      "level": "1",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 6,
+      "name": "gzip-2",
+      "level": "2",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 7,
+      "name": "gzip-3",
+      "level": "3",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 8,
+      "name": "gzip-4",
+      "level": "4",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 9,
+      "name": "gzip-5",
+      "level": "5",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 10,
+      "name": "gzip-6",
+      "level": "6",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 11,
+      "name": "gzip-7",
+      "level": "7",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 12,
+      "name": "gzip-8",
+      "level": "8",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 13,
+      "name": "gzip-9",
+      "level": "9",
+      "compress": "zfs_gzip_compress",
+      "decompress": "zfs_gzip_decompress"
+    },
+    {
+      "value": 14,
+      "name": "zle",
+      "level": "64",
+      "compress": "zfs_zle_compress",
+      "decompress": "zfs_zle_decompress"
+    },
+    {
+      "value": 15,
+      "name": "lz4",
+      "level": "0",
+      "compress": "zfs_lz4_compress",
+      "decompress": "zfs_lz4_decompress"
+    },
+    {
+      "value": 16,
+      "name": "zstd",
+      "level": "ZIO_ZSTD_LEVEL_DEFAULT",
+      "compress": "zfs_zstd_compress",
+      "decompress": "zfs_zstd_decompress"
+    }
+  ]
+}

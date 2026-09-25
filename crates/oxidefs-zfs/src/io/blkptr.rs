@@ -467,6 +467,14 @@ impl BlkPtr {
     }
 
     /// The checksum value decoded as a known [`ZioChecksum`] (if any).
+    ///
+    /// This decodes the **8-bit** on-disk `blkprop` checksum byte
+    /// (`BP_GET_CHECKSUM` = `BF64_GET(blk_prop, 40, 8)`,
+    /// `include/sys/spa.h` L438) strictly — values `>=
+    /// [`ZioChecksum::FUNCTIONS`] decode to `None`. The
+    /// `ZIO_CHECKSUM_VERIFY` bit (bit 8) can **never** appear here: it lives
+    /// only in the 16-bit *option* value, which is decoded by
+    /// [`ZioChecksum::from_option_u16`], not this 8-bit byte.
     #[must_use]
     pub const fn checksum_typed(self) -> Option<ZioChecksum> {
         ZioChecksum::from_u8(self.checksum)

@@ -45,8 +45,15 @@ proptest = { workspace = true }
 # `flock(2)` for the C-oracle test's compile serialisation (mirrors
 # `tests/abi/abi_test.rs`; dev-only, never linked into the `no_std` build).
 libc = { workspace = true }
+# JSON deserialization for the T5 enum/ABI-table golden test (dev-only).
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [[test]]
 name = "zstd_oracle"
 path = "../../tests/oracle/zstd_oracle_test.rs"
 required-features = ["zstd"]
+
+[[test]]
+name = "enum_tables"
+path = "../../tests/abi/enum_tables_test.rs"

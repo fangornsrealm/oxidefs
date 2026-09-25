@@ -26,7 +26,8 @@
 > values 5..13 are identical in all three trees**, which is the parity target).
 >
 > **Document status:** planning document; **T4a** (zstd format), **T1**
-> (checksums) and **T2** (AES-192-GCM) are **done** — see their ✅ markers.
+> (checksums), **T2** (AES-192-GCM) and **T5** (parity hardening) are
+> **done** — see their ✅ markers.
 > Status legend:
 > **✅ done · 🐛 bug · ⏳ planned · ➖ rejected (stays recognized, never misread).**
 
@@ -44,13 +45,12 @@
 | cipher `aes-192-gcm` | `module/icp/io/aes.c` `CKM_AES_GCM`; kernel `module/os/linux/zfs/zio_crypt.c` | ✅ **implemented (T2)**: `AesGcm<aes::Aes192, U12>` + 24-byte key derivation; NIST zero-vector, C-oracle golden, pipeline round-trip, cross-cipher invariants all pinned | `AesGcm<aes::Aes192, U12>` + 24-byte key derivation | **T2** ✅ |
 | cipher `aes-{128,192,256}-ccm` | `module/icp/algs/modes/ccm.c` (904 lines) + `module/icp/io/aes.c` (`CKM_AES_CCM`) | recognized, rejected (`aes-ccm` crate is 13-byte-nonce-locked) | in-crate CCM per NIST SP 800-38C (12-byte nonce, 16-byte MAC, 32-byte AAD) | **T3** |
 | compression `zstd` (16) | `module/zstd/zfs_zstd.c` (L541/L689), `include/sys/zstd/zstd.h` (`zfs_get_hdrmeta` L156) | ✅ **wired, format fixed (T4a)**: 8-byte header + `ZSTD_f_zstd1_magicless` frame, verified against system `libzstd` by the C-oracle round-trip test (`tests/oracle/zstd_oracle_test.rs`, both directions) | (b) `no_std` decoder, (c) minimal `no_std` encoder | **T4** (T4a ✅) |
-| compression `empty` (4) | `zio_compress_table`: **NULL** compress/decompress (`module/zfs/zio_compress.c` table) | recognized, rejected — **matches C** (write: `ASSERT3P(ci_compress != NULL)`; read: `zio_decompress_data` → `EINVAL`) | pin the parity with a test | **T5** |
-| checksum byte with `ZIO_CHECKSUM_VERIFY` (bit 8, `include/sys/zio.h` L123) | `module/zfs/zio_checksum.c` (dedup-verify path) | 🐛 decoded as unknown (`from_u8` rejects ≥ 15) → `EIO`, where C would verify | decode-tolerate the bit + flag | **T5** |
+| compression `empty` (4) | `zio_compress_table`: **NULL** compress/decompress (`module/zfs/zio_compress.c` table) | ✅ **parity pinned (T5)**: recognized, rejected in both directions — `compress_empty_rejected_both_directions` (`io/zio.rs`); the NULL/NULL row is pinned in the generated ABI table (`tests/abi/enum_tables_test.rs`) | pin the parity with a test | **T5** ✅ |
+| checksum option with `ZIO_CHECKSUM_VERIFY` (bit 8, `include/sys/zio.h` L123) | `module/zfs/dmu_objset.c` `dedup_changed_cb`; `module/zfs/zio_checksum.c` L251-269 | ✅ **fixed (T5)**: new pure 16-bit **option** decode `ZioChecksum::from_option_u16` → `ChecksumOption { checksum, verify }`; `from_u8` stays strict (the on-disk blkptr byte is 8 bits — VERIFY can never appear in it) | decode-tolerate the bit + flag | **T5** ✅ |
 
-**Bottom line:** one of the ten rows is a **behavior defect in code that is
-already shipped** (`ZIO_CHECKSUM_VERIFY` decode; the zstd format defect was
-fixed by T4a) and must be fixed before anything else is built on top; the
-rest is additive. Total estimate:
+**Bottom line:** both shipped defects are now **fixed** (the
+`ZIO_CHECKSUM_VERIFY` decode — T5; the zstd format defect — T4a); the
+remaining work is additive. Total estimate:
 **~2.5–5 weeks**, dominated by T4b (the `no_std` zstd decoder).
 
 ---
@@ -577,7 +577,46 @@ identity and header decode for the minimal frame.
 
 ---
 
-## 5. T5 — Parity hardening (small, cross-cutting)
+## 5. T5 — Parity hardening (small, cross-cutting) — ✅ **DONE**
+
+> **✅ Done (T5 session):**
+>
+> 1. **`ZIO_CHECKSUM_VERIFY` (16-bit option surface).** ⚠️ **plan-text
+>    correction:** the on-disk blkptr checksum field is **8 bits**
+>    (`BP_GET_CHECKSUM` = `BF64_GET(blk_prop, 40, 8)`, `include/sys/spa.h`
+>    L438), and C rejects `BP_GET_CHECKSUM(bp) >= ZIO_CHECKSUM_FUNCTIONS`
+>    (`module/zfs/zio.c` L1211) — so bit 8 **never appears in a blkptr
+>    byte**. It appears only in the 16-bit *option* value (the `dedup`
+>    property → `os_dedup_checksum`, which `dedup_changed_cb` splits with
+>    `ZIO_CHECKSUM_MASK` / `ZIO_CHECKSUM_VERIFY`). Implemented as a **new
+>    pure decode** `ZioChecksum::from_option_u16(v: u16) -> Option<
+>    ChecksumOption>` (`chksum/mod.rs`): bit 8 → `verify`, bits 9–15
+>    rejected, low byte decoded with the strict `from_u8`; `from_u8`
+>    itself is unchanged. **Also corrects this plan's test pins:** 257/
+>    261 are the C *select*-resolved values (257 == `On`, 261 == `Zilog`
+>    through the select layer); the *decode* pins are **0x107 →
+>    fletcher4+verify, 0x108 → sha256+verify, 0x101 → on+verify** — all
+>    pinned in `checksum_option_u16_pinned_decodes` (plus the exhaustive
+>    and reserved-bit tests).
+> 2. **`empty` (4).** `compress_empty_rejected_both_directions`
+>    (`io/zio.rs`) pins: recognized (`compress_typed() == Some(Empty)`),
+>    not implemented, rejected on Apply (write) **and** Revert (read) with
+>    `ZioError::Io`, compress flag not rewritten to identity. The NULL/
+>    NULL row is additionally pinned by the generated ABI table (item 3).
+> 3. **Generated enum/ABI table.** `oxidefs-analyze` now emits
+>    `data/zio-enum-tables.json`: the three enums (`zio_checksum` /
+>    `zio_compress` / `zio_encrypt`) with resolved values incl. the
+>    `FUNCTIONS` sentinels, plus both dispatch tables (names, `ZCHECKSUM_
+>    FLAG_*` flags, native/byteswap vectors, `ci_level` incl. the
+>    `ZIO_ZSTD_LEVEL_DEFAULT` token, verbatim). The golden test
+>    `tests/abi/enum_tables_test.rs` (6 tests) pins the Rust enums'
+>    `as_u8`/`from_u8` round-trips against the C value sequences and the
+>    table semantics (`EMBEDDED` ⇔ `is_embedded()`; DEDUP = {sha256,
+>    sha512, skein, blake3}; `empty` = NULL/NULL; gzip levels 1–9; zle =
+>    64; lz4 = 0). `make analyze` / `make check-data` are green (the
+>    Makefile targets now use `--tree ..`, matching the committed `root`
+>    field).
+
 
 **Effort: 1–2 days. Risk: low.**
 
@@ -636,7 +675,7 @@ end in `_matches_c_oracle` (existing convention in `chksum`).
 | 1 | ✅ **T4a** zstd format fix (bug) | 2–3 days | Correctness defect in shipped code — **done**: 8-byte header + magicless frame, C-oracle gate green (`tests/oracle/`, both directions) |
 | 2 | ✅ **T1** fletcher2/zilog/zilog2/noparity (+label/gang_header) | 1–2 days | **done**: 2-lane u64 fletcher-2 port + embedded-trailer + noparity paths, C-oracle golden vectors, all gates green |
 | 3 | ✅ **T2** AES-192-GCM | ~1 day | **done**: generic `AesGcm<aes::Aes192, U12>` alias + 24-byte key path; NIST vector (two-implementation-verified) + C-oracle golden + pipeline round-trip/tamper + cross-cipher invariants, all gates green |
-| 4 | **T5** `ZIO_CHECKSUM_VERIFY` + `empty` pin + ABI table | 1–2 days | The `ZIO_CHECKSUM_VERIFY` fix is the other shipped-defect |
+| 4 | ✅ **T5** `ZIO_CHECKSUM_VERIFY` + `empty` pin + ABI table | 1–2 days | **done**: 16-bit option decode (`from_option_u16` + `ChecksumOption`), `empty` rejection pinned both directions, `data/zio-enum-tables.json` + `tests/abi/enum_tables_test.rs` golden test, `check-data` green |
 | 5 | **T3** AES-CCM 128/192/256 | 3–5 days | Spec port + ICP oracle; the largest *cipher* item |
 | 6 | **T4b/T4c** `no_std` zstd decoder (+ minimal encoder) | 1–2 weeks | Long pole; decision-gated (fork vs. port); lands last, feature-gated until green |
 
@@ -655,7 +694,8 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
 | **`aes-ccm`/`aes-gcm` crate interface assumptions** (the "no 192-bit variant" claim that proved stale) | over-rejection of implementable options | re-verify every "rejected because the crate can't" claim against the actual registry source (this plan did, for T2/T3) and record the verified interface in the module docs |
 | **zstd fork (Option A) license/audit failure** | schedule slip on T4b | the gate is a 2–3-day spike with a hard fallback (Option B); both options share the same acceptance tests, so the slip costs time, not rework |
 | **fletcher2/zilog are legacy (read-path in practice)** | low test coverage in the wild | they are cheap; the C unit-test vectors, the C-oracle golden vectors (19 sizes, both variants) and the lane-semantics tests make a wrong port impossible to ship (the originally-planned fletcher2⊂fletcher4 invariant was dropped — it was false, see §1.1/§1.3); live-C interop (layer 5) covers the real-pool case |
-| **`ZIO_CHECKSUM_VERIFY` decode fix interacts with the enum pins** | a careless `from_u8` change could accept *new* high bits (e.g. 1<<9) that C rejects | mask **exactly** bit 8 (0x100) and keep rejecting every other value ≥ 15 (with bit 8 masked); pin both directions in tests |
+| **`ZIO_CHECKSUM_VERIFY` decode fix interacts with the enum pins** | a careless `from_u8` change could accept *new* high bits (e.g. 1<<9) that C rejects | ✅ **done (T5):** the fixed surface is the *new* `from_option_u16` (bit 8 → `verify`; bits 9–15 rejected), while `from_u8` stays strict (`< 15`) — both directions pinned in `checksum_option_u16_*` tests |
+| **`empty` compression silently becoming an identity transform in a future refactor** | a block named `empty` would be "decompressed" to its raw bytes — corruption the checksum cannot flag | ✅ **done (T5):** `compress_empty_rejected_both_directions` pins the Apply/Revert rejection (`ZioError::Io`); the generated ABI table pins `empty` as NULL/NULL (`tests/abi/enum_tables_test.rs`) |
 | **HKDF key length for 192-bit keys** (24-byte output) | key-derivation mismatch → every 192-bit block fails MAC | `key_len()` on `ZioCrypt` (T2.2 ✅ done); C-oracle pins the derived-key path end-to-end (`hkdf_derives_24_byte_key`) |
 
 ---
@@ -679,8 +719,9 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
   format section); `crypt.rs` module docs (T2/T3 — the stale rejection
   claims are replaced with the verified interface notes); `chksum/mod.rs`
   module docs (the implemented set).
-- The generated enum tables (`data/` + `tests/abi`) include the three enums
-  and their flags, with `check-data` green.
+- ✅ **Done (T5):** the generated enum tables (`data/zio-enum-tables.json`
+  + `tests/abi/enum_tables_test.rs`) include the three enums and both
+  dispatch tables, with `check-data` green.
 
 ---
 

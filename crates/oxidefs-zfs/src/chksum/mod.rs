@@ -18,6 +18,21 @@
 //! (its keyed digest needs the pool salt, which is outside this surface) —
 //! never silently misread.
 //!
+//! ### The 16-bit option surface (`ZIO_CHECKSUM_VERIFY`)
+//!
+//! The on-disk `blkprop` checksum field is **8 bits** (`BP_GET_CHECKSUM` =
+//! `BF64_GET(blk_prop, 40, 8)`, `include/sys/spa.h` L438), so a block-pointer
+//! byte only ever carries a function value (`0..[ZioChecksum::FUNCTIONS]`);
+//! [`ZioChecksum::from_u8`] decodes that byte strictly. The **option** value
+//! (the `dedup` property / `os_dedup_checksum` selection,
+//! `module/zfs/dmu_objset.c` `dedup_changed_cb`) is a **16-bit** surface:
+//! the low 8 bits select the function (`ZIO_CHECKSUM_MASK`,
+//! `include/sys/zio.h` L122) and bit 8 (`ZIO_CHECKSUM_VERIFY`, L123) requests
+//! dedup verification. [`ZioChecksum::from_option_u16`] decodes that 16-bit
+//! option into a [`ChecksumOption`] — a bug-fix for the case where C would
+//! *verify* a `FUNCTION | VERIFY` option but a naive strict decode would
+//! reject it.
+//!
 //! ## fletcher2 (implemented)
 //!
 //! The OpenZFS scalar reference (`fletcher_2_incremental_native`,
@@ -272,6 +287,40 @@ pub enum ZioChecksum {
 /// to.
 pub const ZIO_CHECKSUM_ON_VALUE: ZioChecksum = ZioChecksum::Fletcher4;
 
+/// `ZIO_CHECKSUM_MASK` (`include/sys/zio.h` L122): the low 8 bits of the
+/// **16-bit checksum option** value select the checksum function.
+pub const ZIO_CHECKSUM_MASK: u16 = 0x00ff;
+
+/// `ZIO_CHECKSUM_VERIFY` (`include/sys/zio.h` L123, `(1U << 8)`): bit 8 of
+/// the 16-bit option value requests dedup verification.
+pub const ZIO_CHECKSUM_VERIFY: u16 = 1 << 8;
+
+/// A decoded 16-bit checksum option ([`ZIO_CHECKSUM_MASK`] +
+/// [`ZIO_CHECKSUM_VERIFY`]): the checksum function plus the dedup-verify
+/// request bit.
+///
+/// The on-disk `blkprop` checksum field is only **8 bits**
+/// (`BP_GET_CHECKSUM` = `BF64_GET(blk_prop, 40, 8)`, `include/sys/spa.h`
+/// L438), so the VERIFY bit can never appear in a block-pointer byte — the
+/// strict [`ZioChecksum::from_u8`] decode of that byte is unchanged. The
+/// VERIFY bit appears only in the 16-bit *option* value (the `dedup`
+/// property / `os_dedup_checksum` selection, `module/zfs/dmu_objset.c`
+/// `dedup_changed_cb` L238-239):
+///
+/// ```c
+/// os->os_dedup_checksum = checksum & ZIO_CHECKSUM_MASK;
+/// os->os_dedup_verify   = !!(checksum & ZIO_CHECKSUM_VERIFY);
+/// ```
+///
+/// Decode that 16-bit option with [`ZioChecksum::from_option_u16`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChecksumOption {
+    /// The checksum function (the low 8 bits of the option value).
+    pub checksum: ZioChecksum,
+    /// Whether the `ZIO_CHECKSUM_VERIFY` bit (bit 8) is set.
+    pub verify: bool,
+}
+
 impl ZioChecksum {
     /// The number of real checksum values (the C `ZIO_CHECKSUM_FUNCTIONS`).
     pub const FUNCTIONS: u8 = ZioChecksum::Functions as u8;
@@ -309,6 +358,61 @@ impl ZioChecksum {
             14 => ZioChecksum::Blake3,
             _ => return None,
         })
+    }
+
+    /// Decode a **16-bit checksum option** value into its function and the
+    /// `ZIO_CHECKSUM_VERIFY` bit.
+    ///
+    /// Mirrors the C split in `dedup_changed_cb` (`module/zfs/dmu_objset.c`
+    /// L238-239):
+    ///
+    /// ```c
+    /// os->os_dedup_checksum = checksum & ZIO_CHECKSUM_MASK;
+    /// os->os_dedup_verify   = !!(checksum & ZIO_CHECKSUM_VERIFY);
+    /// ```
+    ///
+    /// The low 8 bits select the function (decoded strictly via
+    /// [`Self::from_u8`], so `>= [`Self::FUNCTIONS`]` is rejected); bit 8 is
+    /// the `ZIO_CHECKSUM_VERIFY` flag; any bit above bit 8 is **reserved**
+    /// and rejected.
+    ///
+    /// This is distinct from [`Self::from_u8`], which decodes the 8-bit
+    /// on-disk `blkprop` byte and therefore can never carry the VERIFY bit
+    /// (the field is `BF64_GET(blk_prop, 40, 8)`, `include/sys/spa.h` L438).
+    ///
+    /// This is a *pure decode*: it does **not** apply the C `select`
+    /// resolution (`ON` → `ZIO_CHECKSUM_ON_VALUE`; the `dedup` default → the
+    /// spa dedup checksum — `module/zfs/zio_checksum.c`
+    /// `zio_checksum_select` / `zio_checksum_dedup_select`). That resolution
+    /// is a higher-layer concern (it needs the spa / parent context) and is
+    /// not part of the ABI decode.
+    ///
+    /// ```
+    /// use oxidefs_zfs::chksum::{ChecksumOption, ZioChecksum, ZIO_CHECKSUM_VERIFY};
+    /// // fletcher4 (7) with the VERIFY bit (0x100) set → 0x107.
+    /// let opt = ZioChecksum::from_option_u16(0x107).unwrap();
+    /// assert_eq!(opt, ChecksumOption { checksum: ZioChecksum::Fletcher4, verify: true });
+    /// // The plain value decodes with verify cleared.
+    /// assert_eq!(ZioChecksum::from_option_u16(7).unwrap(),
+    ///            ChecksumOption { checksum: ZioChecksum::Fletcher4, verify: false });
+    /// // `ON | VERIFY` (0x101) decodes to `On` + verify (no `On`→fletcher4
+    /// // resolution here — that is the C `select` layer's job).
+    /// assert_eq!(ZioChecksum::from_option_u16(0x101).unwrap(),
+    ///            ChecksumOption { checksum: ZioChecksum::On, verify: true });
+    /// ```
+    #[must_use]
+    pub const fn from_option_u16(v: u16) -> Option<ChecksumOption> {
+        if (v & !(ZIO_CHECKSUM_MASK | ZIO_CHECKSUM_VERIFY)) != 0 {
+            // Bits 9-15 are reserved — reject the whole value.
+            return None;
+        }
+        match Self::from_u8(v as u8) {
+            Some(checksum) => Some(ChecksumOption {
+                checksum,
+                verify: (v & ZIO_CHECKSUM_VERIFY) != 0,
+            }),
+            None => None,
+        }
     }
 
     /// Returns `true` if this value is a *known* checksum (a value the enum
@@ -1087,6 +1191,105 @@ mod tests {
         );
         assert!(ZioChecksum::from_u8(16).is_none());
         assert!(ZioChecksum::from_u8(255).is_none());
+    }
+
+    #[test]
+    fn checksum_option_u16_pinned_decodes() {
+        // `FUNCTION | VERIFY` option values decode to the function + verify.
+        // fletcher4 (7) | 0x100 = 0x107 → (Fletcher4, verify).
+        assert_eq!(
+            ZioChecksum::from_option_u16(0x107),
+            Some(ChecksumOption {
+                checksum: ZioChecksum::Fletcher4,
+                verify: true
+            })
+        );
+        // sha256 (8) | 0x100 = 0x108 → (Sha256, verify).
+        assert_eq!(
+            ZioChecksum::from_option_u16(0x108),
+            Some(ChecksumOption {
+                checksum: ZioChecksum::Sha256,
+                verify: true
+            })
+        );
+        // ON | VERIFY (0x101) decodes to `On` + verify — a pure decode, with no
+        // On→fletcher4 resolution (that is the C `select` layer's job).
+        assert_eq!(
+            ZioChecksum::from_option_u16(0x101),
+            Some(ChecksumOption {
+                checksum: ZioChecksum::On,
+                verify: true
+            })
+        );
+        // Plain (un-verified) values decode with verify cleared.
+        assert_eq!(
+            ZioChecksum::from_option_u16(0),
+            Some(ChecksumOption {
+                checksum: ZioChecksum::Inherit,
+                verify: false
+            })
+        );
+        assert_eq!(
+            ZioChecksum::from_option_u16(7),
+            Some(ChecksumOption {
+                checksum: ZioChecksum::Fletcher4,
+                verify: false
+            })
+        );
+        // ZIO_CHECKSUM_VERIFY is exactly bit 8; MASK is the low 8 bits.
+        assert_eq!(ZIO_CHECKSUM_VERIFY, 1 << 8);
+        assert_eq!(ZIO_CHECKSUM_MASK, 0x00ff);
+    }
+
+    #[test]
+    fn checksum_option_u16_exhaustive_functions_both_ways() {
+        // Every real function value (0..15) decodes with verify = false…
+        for v in 0..15u8 {
+            let expect = ZioChecksum::from_u8(v).expect("in-range");
+            assert_eq!(
+                ZioChecksum::from_option_u16(v as u16),
+                Some(ChecksumOption {
+                    checksum: expect,
+                    verify: false
+                }),
+                "plain value {v}"
+            );
+        }
+        // …and the same set decodes with verify = true when bit 8 is set.
+        for v in 0..15u8 {
+            let expect = ZioChecksum::from_u8(v).expect("in-range");
+            let opt = v as u16 | ZIO_CHECKSUM_VERIFY;
+            assert_eq!(
+                ZioChecksum::from_option_u16(opt),
+                Some(ChecksumOption {
+                    checksum: expect,
+                    verify: true
+                }),
+                "verify value {opt:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_option_u16_rejects_reserved_bits_and_sentinels() {
+        // `Functions` (15) is not a real checksum → rejected, with or
+        // without the VERIFY bit.
+        assert!(ZioChecksum::from_option_u16(15).is_none());
+        assert!(ZioChecksum::from_option_u16(15 | ZIO_CHECKSUM_VERIFY).is_none());
+        // A value above `Functions` in the low byte → rejected.
+        assert!(ZioChecksum::from_option_u16(16).is_none());
+        // Any reserved bit (9-15) set → rejected.
+        assert!(ZioChecksum::from_option_u16(1 << 9).is_none());
+        assert!(ZioChecksum::from_option_u16(0x107 | (1 << 10)).is_none());
+        assert!(ZioChecksum::from_option_u16(0xFFFF).is_none());
+        // `from_u8` (the 8-bit blkprop byte) remains strict: it rejects
+        // everything >= FUNCTIONS and never sees the VERIFY bit.
+        for v in 15..=255u8 {
+            assert!(
+                ZioChecksum::from_u8(v).is_none(),
+                "from_u8({v}) must be None"
+            );
+        }
     }
 
     #[test]

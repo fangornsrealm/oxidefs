@@ -201,6 +201,80 @@ struct ModuleParamsReport {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// ZIO enum / ABI tables (T5: drift-proof enum-value pins)
+// ─────────────────────────────────────────────────────────────────────
+
+/// One member of a C `enum`.
+#[derive(Debug, Clone, Serialize)]
+struct EnumMember {
+    /// The C enumerator name (e.g. `ZIO_CHECKSUM_FLETCHER_4`).
+    name: String,
+    /// Its integer value (explicit, or resolved by incrementing from the
+    /// previous member).
+    value: u64,
+}
+
+/// A parsed C `enum` block.
+#[derive(Debug, Clone, Serialize)]
+struct EnumTable {
+    /// The enum tag (e.g. `zio_checksum`).
+    name: String,
+    /// The file where the enum is defined.
+    file: String,
+    /// The members, in declaration order (with resolved values).
+    members: Vec<EnumMember>,
+}
+
+/// One row of the C `zio_checksum_table[]` (`module/zfs/zio_checksum.c`).
+#[derive(Debug, Clone, Serialize)]
+struct ChecksumTableEntry {
+    /// The index into the table (= the `enum zio_checksum` value).
+    value: u64,
+    /// The `ci_name` string (last field of the initializer).
+    name: String,
+    /// The native-order checksum function, or null (`None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native: Option<String>,
+    /// The byteswap-order checksum function, or null (`None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byteswap: Option<String>,
+    /// The `ZCHECKSUM_FLAG_*` tokens set in `ci_flags` (empty for a `0` field).
+    flags: Vec<String>,
+}
+
+/// One row of the C `zio_compress_table[]` (`module/zfs/zio_compress.c`).
+#[derive(Debug, Clone, Serialize)]
+struct CompressTableEntry {
+    /// The index into the table (= the `enum zio_compress` value).
+    value: u64,
+    /// The `ci_name` string.
+    name: String,
+    /// The `ci_level` field — a decimal literal, or a `#define` token such as
+    /// `ZIO_ZSTD_LEVEL_DEFAULT` (captured verbatim, not resolved).
+    level: String,
+    /// The `ci_compress` function, or null (`None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compress: Option<String>,
+    /// The `ci_decompress` function, or null (`None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decompress: Option<String>,
+}
+
+/// The ZIO enum / ABI-table report: the three `zio_*` enums plus the two
+/// dispatch tables, for the drift-proof ABI golden test.
+#[derive(Debug, Serialize)]
+struct ZioEnumTablesReport {
+    /// The tree root that was analyzed.
+    root: String,
+    /// The `zio_checksum` / `zio_compress` / `zio_encrypt` enums.
+    enums: Vec<EnumTable>,
+    /// The `zio_checksum_table[]` rows (one per `enum zio_checksum` value).
+    checksum_table: Vec<ChecksumTableEntry>,
+    /// The `zio_compress_table[]` rows (one per `enum zio_compress` value).
+    compress_table: Vec<CompressTableEntry>,
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Scalar-type set
 // ─────────────────────────────────────────────────────────────────────
 
@@ -886,8 +960,10 @@ fn split_top_level_args(s: &str) -> Vec<String> {
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            if b == b'\\' {
-                i += 1; // skip the escaped character
+            match b {
+                b'\\' => i += 1, // skip the escaped character
+                b'"' => in_str = false,
+                _ => {}
             }
             i += 1;
             continue;
@@ -945,6 +1021,219 @@ fn closing_paren(src: &str, open_idx: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ZIO enum / ABI-table extraction (T5)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Find the index of the opening `{` of `enum <name> {`, ensuring the
+/// `enum` keyword is a whole word (not part of a longer identifier).
+fn find_enum_open(src: &str, enum_name: &str) -> Option<usize> {
+    let needle = format!("enum {} {{", enum_name);
+    let mut start = 0usize;
+    while let Some(rel) = src[start..].find(&needle) {
+        let idx = start + rel;
+        if idx == 0 || !is_ident_char(src.as_bytes()[idx - 1]) {
+            // `idx + needle.len() - 1` is the index of the `{`.
+            return Some(idx + needle.len() - 1);
+        }
+        start = idx + 1;
+    }
+    None
+}
+
+/// Parse the body of a C `enum` (between the outer braces) into members,
+/// resolving implicit values by incrementing from the previous member.
+fn parse_enum_members(body: &str) -> Vec<EnumMember> {
+    let body = strip_block_comments(body);
+    let mut members = Vec::new();
+    let mut next_value: u64 = 0;
+    for piece in split_top_level_args(&body) {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let (name, explicit) = match piece.split_once('=') {
+            Some((n, v)) => (n.trim(), Some(v.trim())),
+            None => (piece, None),
+        };
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+            // Not an enumerator (a stray token) — skip.
+            continue;
+        }
+        let value = match explicit {
+            Some(v) => v.parse::<u64>().unwrap_or(next_value),
+            None => next_value,
+        };
+        next_value = value + 1;
+        members.push(EnumMember {
+            name: name.to_string(),
+            value,
+        });
+    }
+    members
+}
+
+/// Extract `enum <name>` from `src` as a list of members with resolved
+/// values, or `None` when the enum is not present.
+fn extract_enum(src: &str, enum_name: &str) -> Option<Vec<EnumMember>> {
+    let open = find_enum_open(src, enum_name)?;
+    let close = closing_paren(src, open)?;
+    let members = parse_enum_members(&src[open + 1..close]);
+    (!members.is_empty()).then_some(members)
+}
+
+/// Every `ZCHECKSUM_FLAG_*` token in `s`, in order.
+fn flag_tokens(s: &str) -> Vec<String> {
+    const NEEDLE: &str = "ZCHECKSUM_FLAG_";
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = s[start..].find(NEEDLE) {
+        let idx = start + rel;
+        let mut j = idx + NEEDLE.len();
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        out.push(s[idx..j].to_string());
+        start = j;
+    }
+    out
+}
+
+/// The top-level comma-separated fields of a table-entry initializer, with
+/// the outer braces stripped.
+fn entry_fields(entry: &str) -> Vec<String> {
+    let t = entry.trim();
+    let inner = if t.starts_with('{') && t.ends_with('}') {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    };
+    split_top_level_args(inner)
+}
+
+/// Find the index of the opening `{` of the `table_name[… ] = { … }` array
+/// initializer, ensuring `table_name` is a whole word.
+fn find_table_open(src: &str, table_name: &str) -> Option<usize> {
+    let needle = format!("{}[", table_name);
+    let mut start = 0usize;
+    let table_start = loop {
+        match src[start..].find(&needle) {
+            Some(rel) => {
+                let idx = start + rel;
+                if idx == 0 || !is_ident_char(src.as_bytes()[idx - 1]) {
+                    break idx;
+                }
+                start = idx + 1;
+            }
+            None => return None,
+        }
+    };
+    let after = table_start + needle.len();
+    let eq_rel = src[after..].find('=')?;
+    let bytes = src.as_bytes();
+    // Start *just after* the `=`, then skip whitespace to the opening `{`.
+    let mut i = after + eq_rel + 1;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'{' {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+/// Extract the `zio_checksum_table[]` rows from `src`, or `None` when the
+/// table is not present.
+fn extract_checksum_table(src: &str) -> Option<Vec<ChecksumTableEntry>> {
+    let open = find_table_open(src, "zio_checksum_table")?;
+    let close = closing_paren(src, open)?;
+    let mut entries = Vec::new();
+    for entry in split_top_level_args(&src[open + 1..close]) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let fields = entry_fields(entry);
+        if fields.len() < 2 {
+            continue;
+        }
+        // `ci_name` is the last field (a string literal); `ci_flags` is the
+        // field immediately before it.
+        let name = unquote(&fields[fields.len() - 1]);
+        let flags = flag_tokens(&fields[fields.len() - 2]);
+        // `ci_native` / `ci_byteswap` are the first field: a `{a, b}` group.
+        // Strip the group braces first so the inner comma splits.
+        let first = fields[0].trim();
+        let group = if first.starts_with('{') && first.ends_with('}') {
+            first[1..first.len() - 1].to_string()
+        } else {
+            first.to_string()
+        };
+        let gb = split_top_level_args(&group);
+        let native = gb
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| *s != "NULL")
+            .map(|s| s.to_string());
+        let byteswap = gb
+            .get(1)
+            .map(|s| s.trim())
+            .filter(|s| *s != "NULL")
+            .map(|s| s.to_string());
+        entries.push(ChecksumTableEntry {
+            value: entries.len() as u64,
+            name,
+            native,
+            byteswap,
+            flags,
+        });
+    }
+    (!entries.is_empty()).then_some(entries)
+}
+
+/// Extract the `zio_compress_table[]` rows from `src`, or `None` when the
+/// table is not present.
+fn extract_compress_table(src: &str) -> Option<Vec<CompressTableEntry>> {
+    let open = find_table_open(src, "zio_compress_table")?;
+    let close = closing_paren(src, open)?;
+    let mut entries = Vec::new();
+    for entry in split_top_level_args(&src[open + 1..close]) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let fields = entry_fields(entry);
+        if fields.len() < 4 {
+            continue;
+        }
+        // `ci_name`, `ci_level`, `ci_compress`, `ci_decompress` are the first
+        // four fields (the `ci_tmpl` field, if any, is ignored here).
+        let name = unquote(&fields[0]);
+        let level = fields[1].trim().to_string();
+        let compress = if fields[2].trim() == "NULL" {
+            None
+        } else {
+            Some(fields[2].trim().to_string())
+        };
+        let decompress = if fields[3].trim() == "NULL" {
+            None
+        } else {
+            Some(fields[3].trim().to_string())
+        };
+        entries.push(CompressTableEntry {
+            value: entries.len() as u64,
+            name,
+            level,
+            compress,
+            decompress,
+        });
+    }
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// Decide whether a `ZFS_MODULE_PARAM*(` occurrence is a real declaration
@@ -1429,16 +1718,76 @@ fn analyze(cli: &Cli) -> Result<()> {
         params: tunables.clone(),
     };
 
+    // ── ZIO enums / ABI tables (T5) ─────────────────────────────────
+    // The three `zio_*` enums live in headers; the two dispatch tables
+    // live in `.c` sources. Search each surface and assemble the drift-proof
+    // ABI report (`data/zio-enum-tables.json`).
+    const WANTED_ENUMS: [&str; 3] = ["zio_checksum", "zio_compress", "zio_encrypt"];
+    let mut enum_tables: Vec<EnumTable> = Vec::new();
+    for path in &headers {
+        let rel = rel_path(&cli.tree, path);
+        if let Ok(src) = fs::read_to_string(path) {
+            for name in &WANTED_ENUMS {
+                if enum_tables.iter().any(|e| e.name == *name) {
+                    continue;
+                }
+                if let Some(members) = extract_enum(&src, name) {
+                    enum_tables.push(EnumTable {
+                        name: name.to_string(),
+                        file: rel.clone(),
+                        members,
+                    });
+                }
+            }
+        }
+    }
+    // Stable order: checksum, compress, encrypt.
+    enum_tables.sort_by(|a, b| {
+        let ia = WANTED_ENUMS
+            .iter()
+            .position(|n| n == &a.name)
+            .unwrap_or(usize::MAX);
+        let ib = WANTED_ENUMS
+            .iter()
+            .position(|n| n == &b.name)
+            .unwrap_or(usize::MAX);
+        ia.cmp(&ib)
+    });
+
+    let mut checksum_table = Vec::new();
+    let mut compress_table = Vec::new();
+    for (_rel, src) in &srcs {
+        if checksum_table.is_empty() {
+            if let Some(t) = extract_checksum_table(src) {
+                checksum_table = t;
+            }
+        }
+        if compress_table.is_empty() {
+            if let Some(t) = extract_compress_table(src) {
+                compress_table = t;
+            }
+        }
+    }
+
+    let enum_report = ZioEnumTablesReport {
+        root: cli.tree.display().to_string(),
+        enums: enum_tables.clone(),
+        checksum_table: checksum_table.clone(),
+        compress_table: compress_table.clone(),
+    };
+
     // ── write outputs ──────────────────────────────────────────────────
     fs::create_dir_all(&cli.out)
         .with_context(|| format!("creating output dir {}", cli.out.display()))?;
     let struct_path = cli.out.join("struct-children.json");
     let export_path = cli.out.join("exported-symbols.json");
     let param_path = cli.out.join("module-params.json");
+    let enum_path = cli.out.join("zio-enum-tables.json");
 
     let struct_json = serde_json::to_string_pretty(&struct_report)?;
     let export_json = serde_json::to_string_pretty(&export_report)?;
     let param_json = serde_json::to_string_pretty(&param_report)?;
+    let enum_json = serde_json::to_string_pretty(&enum_report)?;
 
     fs::write(&struct_path, struct_json)
         .with_context(|| format!("writing {}", struct_path.display()))?;
@@ -1446,6 +1795,7 @@ fn analyze(cli: &Cli) -> Result<()> {
         .with_context(|| format!("writing {}", export_path.display()))?;
     fs::write(&param_path, param_json)
         .with_context(|| format!("writing {}", param_path.display()))?;
+    fs::write(&enum_path, enum_json).with_context(|| format!("writing {}", enum_path.display()))?;
 
     println!(
         "wrote {} ({} structs, {} children)",
@@ -1463,6 +1813,13 @@ fn analyze(cli: &Cli) -> Result<()> {
         "wrote {} ({} tunables)",
         param_path.display(),
         param_report.count
+    );
+    println!(
+        "wrote {} ({} enums, {} checksum rows, {} compress rows)",
+        enum_path.display(),
+        enum_report.enums.len(),
+        enum_report.checksum_table.len(),
+        enum_report.compress_table.len()
     );
     Ok(())
 }
@@ -1784,5 +2141,118 @@ ZFS_MODULE_PARAM_CALL(zfs_arc, zfs_arc_, min, param_set_arc_min,
         // A bare declaration is C zero-initialization.
         let def2 = "int zfs_var;\n";
         assert_eq!(find_default_in(def2, "zfs_var"), Some(String::new()));
+    }
+
+    // ── T5: ZIO enum / ABI-table extraction ─────────────────────────
+
+    #[test]
+    fn extract_enum_resolves_explicit_and_implicit_values() {
+        let src = "enum zio_checksum {\n\
+                   \tZIO_CHECKSUM_INHERIT = 0,\n\
+                   \tZIO_CHECKSUM_ON,\n\
+                   \tZIO_CHECKSUM_FLETCHER_4,\n\
+                   \tZIO_CHECKSUM_FUNCTIONS\n\
+                   };\n";
+        let members = extract_enum(src, "zio_checksum").unwrap();
+        let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "ZIO_CHECKSUM_INHERIT",
+                "ZIO_CHECKSUM_ON",
+                "ZIO_CHECKSUM_FLETCHER_4",
+                "ZIO_CHECKSUM_FUNCTIONS"
+            ]
+        );
+        let values: Vec<_> = members.iter().map(|m| m.value).collect();
+        assert_eq!(values, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn extract_enum_missing_returns_none() {
+        let src = "enum zio_compress { ZIO_COMPRESS_INHERIT = 0 };\n";
+        assert!(extract_enum(src, "zio_checksum").is_none());
+    }
+
+    #[test]
+    fn extract_checksum_table_rows() {
+        let src = "zio_checksum_info_t zio_checksum_table[ZIO_CHECKSUM_FUNCTIONS] = {\n\
+                   \t{{NULL, NULL}, NULL, NULL, 0, \"inherit\"},\n\
+                   \t{{abd_checksum_sha256,\tabd_checksum_sha256},\n\
+                   \t    NULL, NULL, ZCHECKSUM_FLAG_METADATA | ZCHECKSUM_FLAG_EMBEDDED,\n\
+                   \t    \"label\"},\n\
+                   \t{{abd_fletcher_4_native,\tabd_fletcher_4_byteswap},\n\
+                   \t    NULL, NULL, ZCHECKSUM_FLAG_METADATA, \"fletcher4\"},\n\
+                   };\n";
+        let table = extract_checksum_table(src).unwrap();
+        assert_eq!(table.len(), 3);
+
+        assert_eq!(table[0].value, 0);
+        assert_eq!(table[0].name, "inherit");
+        assert!(table[0].native.is_none());
+        assert!(table[0].byteswap.is_none());
+        assert!(table[0].flags.is_empty());
+
+        assert_eq!(table[1].value, 1);
+        assert_eq!(table[1].name, "label");
+        assert_eq!(table[1].native.as_deref(), Some("abd_checksum_sha256"));
+        assert_eq!(table[1].byteswap.as_deref(), Some("abd_checksum_sha256"));
+        assert_eq!(
+            table[1].flags,
+            vec!["ZCHECKSUM_FLAG_METADATA", "ZCHECKSUM_FLAG_EMBEDDED"]
+        );
+
+        assert_eq!(table[2].name, "fletcher4");
+        assert_eq!(table[2].native.as_deref(), Some("abd_fletcher_4_native"));
+        assert_eq!(
+            table[2].byteswap.as_deref(),
+            Some("abd_fletcher_4_byteswap")
+        );
+        assert_eq!(table[2].flags, vec!["ZCHECKSUM_FLAG_METADATA"]);
+    }
+
+    #[test]
+    fn extract_compress_table_rows() {
+        let src = "zio_compress_info_t zio_compress_table[ZIO_COMPRESS_FUNCTIONS] = {\n\
+                   \t{\"inherit\",\t0,\tNULL,\tNULL, NULL},\n\
+                   \t{\"empty\",\t0,\tNULL,\tNULL, NULL},\n\
+                   \t{\"lzjb\",\t0,\n\
+                   \t    zfs_lzjb_compress,\tzfs_lzjb_decompress, NULL},\n\
+                   \t{\"zstd\",\tZIO_ZSTD_LEVEL_DEFAULT,\n\
+                   \t    zfs_zstd_compress,\tzfs_zstd_decompress, zfs_zstd_decompress_level},\n\
+                   };\n";
+        let table = extract_compress_table(src).unwrap();
+        assert_eq!(table.len(), 4);
+
+        assert_eq!(table[0].value, 0);
+        assert_eq!(table[0].name, "inherit");
+        assert_eq!(table[0].level, "0");
+        assert!(table[0].compress.is_none());
+        assert!(table[0].decompress.is_none());
+
+        // `empty` is the T5#2 pin: NULL compress + decompress.
+        assert_eq!(table[1].value, 1);
+        assert_eq!(table[1].name, "empty");
+        assert!(table[1].compress.is_none(), "empty must have NULL compress");
+        assert!(
+            table[1].decompress.is_none(),
+            "empty must have NULL decompress"
+        );
+
+        assert_eq!(table[2].name, "lzjb");
+        assert_eq!(table[2].compress.as_deref(), Some("zfs_lzjb_compress"));
+        assert_eq!(table[2].decompress.as_deref(), Some("zfs_lzjb_decompress"));
+
+        assert_eq!(table[3].name, "zstd");
+        assert_eq!(table[3].level, "ZIO_ZSTD_LEVEL_DEFAULT");
+        assert_eq!(table[3].compress.as_deref(), Some("zfs_zstd_compress"));
+        assert_eq!(table[3].decompress.as_deref(), Some("zfs_zstd_decompress"));
+    }
+
+    #[test]
+    fn extract_tables_missing_return_none() {
+        let src = "int main(void) { return 0; }\n";
+        assert!(extract_checksum_table(src).is_none());
+        assert!(extract_compress_table(src).is_none());
     }
 }
