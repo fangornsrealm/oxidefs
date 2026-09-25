@@ -41,3 +41,11 @@ hkdf = { workspace = true }
 [dev-dependencies]
 env_logger = { workspace = true }
 proptest = { workspace = true }
+# `flock(2)` for the C-oracle test's compile serialisation (mirrors
+# `tests/abi/abi_test.rs`; dev-only, never linked into the `no_std` build).
+libc = { workspace = true }
+
+[[test]]
+name = "zstd_oracle"
+path = "../../tests/oracle/zstd_oracle_test.rs"
+required-features = ["zstd"]

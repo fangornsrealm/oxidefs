@@ -69,6 +69,7 @@ use core::cmp::Ordering;
 use core::num::NonZeroU64;
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;

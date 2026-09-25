@@ -38,7 +38,7 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 | sha256 / sha512 (SHA-512/256) | optional (rule #10) | implemented via `sha2` `no_std` crate | ✅ *(beyond plan)* |
 | fletcher2 / zilog / zilog2 / noparity / skein / edonr / blake3 | known, rejected | known, rejected (recognized, never misread) | ✅ |
 | lz4 | optional (rule #10) | implemented via `lz4_flex` (v1 block + 4-byte BE prefix) | ✅ *(beyond plan)* |
-| zstd | optional (rule #10) | implemented via `zstd-pure-rs` (raw ZSTD frame) behind an **opt-in, std-only `zstd` feature** (the crate is std-only, so it never enters the `no_std` build); parity = standard frame format + **decompressed-byte identity** (compressed bytes need not match C zstd) | ✅ *(beyond plan)* |
+| zstd | optional (rule #10) | implemented via `zstd-pure-rs` (OpenZFS's 8-byte header + `ZSTD_f_zstd1_magicless` frame) behind an **opt-in, std-only `zstd` feature** (the crate is std-only, so it never enters the `no_std` build); parity = on-disk format + **decompressed-byte identity** (compressed bytes need not match C zstd), C-oracle verified (`tests/oracle/`) | ✅ *(beyond plan)* |
 | zle / lzjb | known, rejected | implemented as pure-Rust ports (no deps, `no_std`-safe) | ✅ *(beyond plan)* |
 | gzip | known, rejected | implemented as a pure-Rust port of `module/zfs/gzip.c` (zlib frame: 2-byte header + DEFLATE + adler-32), unconditional/`no_std`-safe; parity = zlib frame format + **decompressed-byte identity** | ✅ *(beyond plan)* |
 | AES-128/256-GCM | optional (rule #10) | implemented via `aes-gcm` (12-byte IV, 16-byte MAC) | ✅ *(beyond plan)* |
@@ -418,7 +418,9 @@ surface is complete**; the implemented transforms today are:
   stay recognized-and-rejected (§5/§8). 8 pipeline tests (round-trip, bit-flip,
   AAD/IV tamper, CCM/192 rejection, AES-128, embedded `ZioEck`, no-context). ✅
 - **zstd — implemented** (rule #10, via `zstd-pure-rs` behind the opt-in, std-only
-  `zstd` feature; raw ZSTD frame per `zfs_zstd_compress_buf`/`_decompress_buf`;
+  `zstd` feature; OpenZFS's 8-byte header (`c_len` BE + `raw_version_level` BE)
+  + `ZSTD_f_zstd1_magicless` frame per `zfs_zstd_compress_impl`/
+  `zfs_zstd_decompress_level_buf`, C-oracle verified in `tests/oracle/`;
   parity is decompressed-data byte-for-byte identity, not compressed-bytes): the
   transform slot resolves the `bp.compress` value and compresses on `Apply` /
   decompresses on `Revert`; when the feature is off it stays recognized-and-rejected.
@@ -454,7 +456,8 @@ compression. ✅
 
 **Optional tasks (rule #10) — crate-backed transforms (compression all ✅; encryption ⏳; §9 R4–R6):**
 - **zstd:** implemented (✅) behind the opt-in, std-only `zstd` feature via
-  `zstd-pure-rs` (raw ZSTD frame, decompressed-data parity); stays
+  `zstd-pure-rs` (OpenZFS 8-byte header + `ZSTD_f_zstd1_magicless` frame,
+  decompressed-data parity, C-oracle verified); stays
   recognized-and-rejected when the feature is off (e.g. the `no_std` build). §9 R5.
 - **zle / lzjb:** implemented (✅) as pure-Rust ports (no deps, `no_std`-safe);
   round-trip, corrupt-block, and determinism tests. §9 R5.
@@ -770,8 +773,9 @@ fletcher4a). Until one lands, they stay recognized-and-rejected. Flip
 
 **R5 — Optional compression: all done (lz4 ✅, zstd ✅, zle ✅, lzjb ✅, gzip ✅).**
 **zstd** is **implemented** behind the opt-in, std-only `zstd` feature (via
-`zstd-pure-rs`; raw ZSTD frame; decompressed-data parity, not compressed-bytes
-parity) — it stays recognized-and-rejected when the feature is off, e.g. in the
+`zstd-pure-rs`; OpenZFS 8-byte header + `ZSTD_f_zstd1_magicless` frame;
+decompressed-data parity, not compressed-bytes parity; C-oracle verified in
+`tests/oracle/`) — it stays recognized-and-rejected when the feature is off, e.g. in the
 `no_std` build. **zle** and **lzjb** are **implemented** as pure-Rust ports of
 the OpenZFS C routines (no deps, `no_std`-safe, unconditional). **gzip** is
 **implemented** as a pure-Rust port of the OpenZFS C routines

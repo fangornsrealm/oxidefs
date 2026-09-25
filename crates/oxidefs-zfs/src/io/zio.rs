@@ -28,7 +28,7 @@ use crate::compress::{
     zle_compress, zle_decompress, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
 #[cfg(feature = "zstd")]
-use crate::compress::{zstd_compress, zstd_decompress, ZSTD_DEFAULT_LEVEL};
+use crate::compress::{zstd_compress, zstd_decompress, ZIO_ZSTD_LEVEL_DEFAULT};
 use crate::crypt::{
     aes_gcm_decrypt, aes_gcm_encrypt, CryptoContext, CryptoError, ZioCrypt, ZIO_CRYPT_ON_VALUE,
 };
@@ -656,10 +656,11 @@ impl Zio {
         }
     }
 
-    /// The zstd transform (OpenZFS `zio_do_compress` / `zfs_zstd_decompress_buf`)
-    /// via the `zstd-pure-rs` crate (rule #10, opt-in std-only `zstd` feature).
-    /// The on-disk form is a **raw ZSTD frame** (`ZSTD_compress` output, no
-    /// prefix). The *compressed bytes* need not match OpenZFS's C zstd
+    /// The zstd transform (OpenZFS `zio_do_compress` /
+    /// `zfs_zstd_decompress_level_buf`) via the `zstd-pure-rs` crate (rule
+    /// #10, opt-in std-only `zstd` feature). The on-disk form is the OpenZFS
+    /// zstd block: `[c_len: BE32][raw_version_level: BE32][magicless ZSTD
+    /// frame]`. The *compressed bytes* need not match OpenZFS's C zstd
     /// (different implementation / version); the decompressed data is
     /// byte-for-byte identical (the parity gate, pinned by tests).
     #[cfg(feature = "zstd")]
@@ -673,7 +674,7 @@ impl Zio {
                 // uncompressed and clear the blkptr compress flag to `OFF`
                 // (`zio_write_compress` / `zio_get_compression_max_size`).
                 let max_compressed = lsize - (lsize >> 3);
-                match zstd_compress(&data, ZSTD_DEFAULT_LEVEL) {
+                match zstd_compress(&data, ZIO_ZSTD_LEVEL_DEFAULT) {
                     Some(block) if block.len() <= max_compressed => {
                         let mut bp = self.bp.lock();
                         bp.compress = ZioCompress::Zstd.as_u8();

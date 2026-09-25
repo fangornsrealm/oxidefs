@@ -4,6 +4,7 @@ tests/parity/__pycache__
 _*
 *~
 tests/parity/results/
+tools/parity/
 
 # cached patched kernel build tree (see kernel/Makefile 'prep')
 kernel/build-6.18.50-1-lts/

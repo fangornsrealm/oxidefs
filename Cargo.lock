@@ -713,6 +713,7 @@ dependencies = [
  "env_logger",
  "hkdf",
  "hmac",
+ "libc",
  "log",
  "lz4_flex",
  "oxidefs-core",
