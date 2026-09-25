@@ -92,6 +92,7 @@ impl fmt::Display for Zbookmark {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

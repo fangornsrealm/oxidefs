@@ -60,6 +60,7 @@ pub mod duration {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use core::time::Duration;

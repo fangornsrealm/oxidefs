@@ -279,6 +279,7 @@ impl From<&str> for Error {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use libc::*;

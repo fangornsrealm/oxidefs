@@ -151,6 +151,7 @@ pub trait FdIo: Send + Sync {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;

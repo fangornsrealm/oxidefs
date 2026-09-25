@@ -456,6 +456,7 @@ impl crate::backend::KernelServices for FreeBsdServices {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use crate::backend::KernelServices;

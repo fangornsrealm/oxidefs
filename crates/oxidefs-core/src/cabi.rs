@@ -1293,6 +1293,7 @@ fn c_array_to_string(arr: &[c_char; MAXNAMELEN]) -> String {
 // Linux with the OpenZFS 2.2.x headers.
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod layout_tests {
     use super::*;
 
@@ -1533,6 +1534,7 @@ mod layout_tests {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod conversion_tests {
     use super::*;
     use crate::pool::{Pool, VdevChildConfig, VdevConfig, VdevKind};
@@ -2516,6 +2518,7 @@ impl ZfsCmd {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod ioctl_layout_tests {
     use super::*;
 

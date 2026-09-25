@@ -875,6 +875,7 @@ unsafe impl Sync for Waiter {}
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

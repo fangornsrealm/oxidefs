@@ -306,6 +306,7 @@ impl fmt::Display for Txg {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

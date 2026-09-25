@@ -230,6 +230,7 @@ pub trait KernelServices: Send + Sync {
 pub type ServicesHandle = crate::Arc<dyn KernelServices>;
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

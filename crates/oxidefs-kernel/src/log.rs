@@ -386,6 +386,7 @@ impl KernelLogger for CapturingLogger {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

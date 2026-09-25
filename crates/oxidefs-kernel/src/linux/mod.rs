@@ -59,6 +59,10 @@ mod ffi {
         pub fn ktime_get_realtime_ns() -> u64;
         /// `printk` with a pre-formatted level prefix.
         /// `level` is the `KERN_*` numeric value (0 = ALERT … 7 = DEBUG).
+        ///
+        /// Declared for the in-kernel logging path (`LinuxLogger` today
+        /// forwards to the `log` facade); not yet called from Rust.
+        #[allow(dead_code)]
         pub fn printk(level: u32, fmt: *const u8) -> u32;
         /// `PAGE_SIZE` — the kernel's page size in bytes.
         pub static PAGE_SIZE: usize;
@@ -433,6 +437,7 @@ impl crate::backend::KernelServices for LinuxServices {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use crate::backend::KernelServices;

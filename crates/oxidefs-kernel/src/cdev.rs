@@ -245,6 +245,7 @@ pub const fn name_check(name: &[u8], max: usize) -> Result<usize, IocNameError> 
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

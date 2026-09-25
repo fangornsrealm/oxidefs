@@ -79,6 +79,7 @@ fn nicenum(num: u64, base_unit: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

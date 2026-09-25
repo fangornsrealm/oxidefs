@@ -258,6 +258,7 @@ impl BlockIo for FileBlockIo {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 
