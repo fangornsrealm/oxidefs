@@ -503,7 +503,9 @@ impl ArcCache {
     /// - **Miss** — a [`Zio`] read is driven through
     ///   [`Zio::execute`] (device transfer + decompress + checksum verify —
     ///   the Layer 1 transform pipeline); on success the buffer is inserted
-    ///   and the verified bytes returned.
+    ///   and the verified bytes returned. A block with multiple replica DVAs
+    ///   (triplication / mirrors) is tried leg-by-leg in order until one
+    ///   verifies — a zeroed or corrupt primary does not fail the read.
     /// - **Failure** — the error propagates and the buffer is **never
     ///   cached** (the mirror hook: a leg that fails verification must not
     ///   poison the cache).
@@ -533,25 +535,34 @@ impl ArcCache {
 
         // Miss: drive the ZIO read (device + decompress + verify checksum).
         let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
-        let offset = bp.blk_dva[0].offset;
 
-        let z = zio_read(txg, ZioPriority::SyncRead, offset, psize);
-        z.set_bp(*bp);
-        install_transforms(&z, bp)?;
-        let err = z.execute(executor);
-        if !err.is_ok() {
-            // The mirror hook: propagate the failure (e.g.
-            // `ZioError::BadChecksum`) and do **not** cache the buffer.
-            return Err(err);
+        // Mirror failover (C `spa_read` over the mirror vdev): try each
+        // non-empty replica DVA in order. A triplicated block (Klaras
+        // `vdev_zaps` / Delphix redundancy) can have its primary replica
+        // (`blk_dva[0]`) sitting on zeroed space while a later replica still
+        // holds the data — the replicas share one checksum, so the first
+        // leg that verifies wins. A buffer that fails on every leg is
+        // dropped, never cached (the mirror hook).
+        let mut last_err = ZioError::Io;
+        for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
+            let z = zio_read(txg, ZioPriority::SyncRead, dva.offset, psize);
+            z.set_bp(*bp);
+            install_transforms(&z, bp)?;
+            let err = z.execute(executor);
+            if err.is_ok() {
+                let data = z.data_buf();
+                let final_bp = z.bp();
+                let bytes = data.as_flat();
+                self.commit(zb, data, &final_bp);
+                drop(buf); // release the reference before the over-target eviction
+                let _ = self.evict(); // the just-verified buffer is evictable now
+                return Ok(bytes);
+            }
+            last_err = err;
         }
-
-        let data = z.data_buf();
-        let final_bp = z.bp();
-        let bytes = data.as_flat();
-        self.commit(zb, data, &final_bp);
-        drop(buf); // release the reference before the over-target eviction
-        let _ = self.evict(); // the just-verified buffer is evictable now (PLAN §4.2)
-        Ok(bytes)
+        // No valid leg (or every leg failed): propagate the failure and do
+        // **not** cache the buffer.
+        Err(last_err)
     }
 
     // -- the write path (write-through, PLAN §4.3) ---------------------
