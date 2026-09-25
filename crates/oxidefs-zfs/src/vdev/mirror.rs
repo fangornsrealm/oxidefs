@@ -209,6 +209,7 @@ pub fn mirror_close(mirror: &Vdev, children: &[Vdev]) -> OxideResult<()> {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use crate::io::types::ZioPriority;

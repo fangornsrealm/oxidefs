@@ -107,6 +107,7 @@ pub mod salted_skein;
 /// (`module/icp/algs/{edonr,skein,blake3}`). Used only by the tests that prove
 /// the Rust ports are byte-for-byte identical to the C versions.
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod golden_vectors;
 
 // ─────────────────────────────────────────────────────────────────────

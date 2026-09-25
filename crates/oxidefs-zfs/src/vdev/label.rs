@@ -989,6 +989,7 @@ fn label_features() -> Nvlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "no_std"))]
     use oxidefs_kernel::blockio::BlockIoError;
 
     /// An in-memory [`BlockIo`] backed by a byte vector, sized to a full

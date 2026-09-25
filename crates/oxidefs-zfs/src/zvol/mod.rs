@@ -268,6 +268,7 @@ impl Volume {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use crate::arc::ArcCache;

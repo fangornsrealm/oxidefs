@@ -28,6 +28,7 @@ pub mod replay;
 pub mod zlog;
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod testutil;
 
 pub use abi::{
