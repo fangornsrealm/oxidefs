@@ -1,0 +1,659 @@
+# K7 — Scrub / resilver + vdev add / attach
+
+> One part of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §5/§7-K7).
+> **Prerequisites (both currently open — verified 2026-09-25):**
+> - **K5 green** (snapshots/clones — `60_PLAN_K5.md`; not yet implemented).
+> - **K6 green** (send/recv — `61_PLAN_K6.md` §0: all stubs today).
+>
+> The K7 **engine** work (scan, repair, add, rebuild, status) does not depend
+> on K5/K6 to *start*; the **gate** does (P07–P09 assume a working pool
+> lifecycle + dataset ops). See §3, deps K7-D1/K7-D2.
+>
+> **Interop caveat:** the cross-backend half of the gate splits in two:
+> - **OpenZFS reads an OxideFS pool** (import, `status`, scrub) — **K8a is
+>   DONE** (MOS persistence, commit `cc89b3c`, `41_PLAN_K8.md` §2), so this
+>   direction is testable **now**.
+> - **OxideFS writes on a C-origin pool / mutates it** (scrub repair writes,
+>   `add`, `attach` on a pool created by C) — gated on **K9 G3** (full A→B
+>   write path; `42_PLAN_K9.md` §3.7: dnode slot free-list / meta-dnode
+>   maintenance still missing).
+
+**Phase goal / scope**
+- Pool maintenance and growth: `scrub` (start / status / cancel / wait) with
+  **mirror repair**, **resilver** on `vdev attach` (single → mirror), and
+  `vdev add` (single or mirror as a new top-level vdev). This exercises the
+  scan engine (`dsl_scan`), the DTL/resilver machinery, and vdev topology
+  changes.
+- **CLI parity** for `zpool scrub` / `zpool add` / `zpool attach`, including
+  the `zpool status` scrub block and vdev states (`RESILVERING`,
+  `REPLACING`, `REPAIRING`).
+- **On-disk parity** — vdev topology and scan state interchangeable across
+  backends (B→A now; A→B write half gated per the caveat above).
+
+> **Status note (2026-09-25):** the previous draft of this plan referenced
+> `dsl_scan_start` / `dsl_scrub_setup` and the `oxidefs-kmodule::ioc` crate.
+> **Both are wrong for this tree:** this Klaras tree's `dsl_scan.c` uses
+> `dsl_scan_init` / `dsl_scan_setup_check` / `dsl_scan_setup_sync` (verified
+> below), and no `oxidefs-kmodule` crate exists — the real crates are
+> `oxidefs-ioctl` (constants), `oxidefs-fuse` (control plane / engine), and
+> `oxidefs-zfs` (the engine). All anchors in this revision were re-verified
+> against the tree on the stated date.
+
+---
+
+## 0. Baseline — what already exists (verified against the tree, 2026-09-25)
+
+| Piece | State | Where |
+|-------|-------|-------|
+| ioctl constants — `ZFS_IOC_VDEV_ADD` 0x5a0b, `ZFS_IOC_VDEV_ATTACH` 0x5a0e, `ZFS_IOC_WAIT` 0x5a53, `ZFS_IOC_POOL_SCRUB` 0x5a57, `ZFS_IOC_POOL_SCAN` 0x5a07 + `IocCmd::{PoolScrub, PoolScan, VdevAdd, VdevAttach, ...}` and `from_u32`/`to_u32` | present, byte-exact with the C header (layout test `all_constants_match_header`) | `oxidefs/crates/oxidefs-ioctl/src/lib.rs` (L68-77, L214-225, L367-377) |
+| `ZpoolScrubStat` (zs_state 0=idle…4=resilver, byte counters, errors, pct) + `zeroed()` + size/alignment layout test | **present but zero-only**: nothing in the tree ever populates it | `oxidefs/crates/oxidefs-core/src/cabi.rs` (L687+, L732, L1372) |
+| Scan state constants — `POOL_SCAN_SCRUB/RESILVER/ERRORSCRUB`, `DSS_NONE/SCANNING/FINISHED/CANCELED/ERRORSCRUBBING`, `PSS_FUNC..PSS_ISSUED` indices | present (mirrors C `sys/zfs_ioctl.h`) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L146-258) |
+| `vdev_state_to_name` | present with 8 states; **no** `REPAIRING` / `RESILVERING` / `REPLACING` names (C `vdev.h` `vdev_state_t` has them) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L273-283) |
+| `render_pool_status` | present (config tree + capacity); **no scrub block** (C `zpool status` prints a "scan" section with state/Start/End/Operation/Progress/Total/Errors) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L465+) |
+| `Dtl` (Device Teardown List — the "which ranges need resilvering" set) | **counter stub only**: `unreplicated_bytes: u64`, `add_range(size)` saturating add, `need_resilver(_)` = counter > 0. C is a **range set** (`vdev_rebuild_phys_t` in `include/sys/vdev_rebuild.h`; membership tests in `dsl_scan_need_resilver`, `dsl_scan.c:3769`) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L393-408) |
+| `Vdev` flat pre-order table (root idx 0; `children`/`parent`/`top` = `NonZeroU64` internal ids); `VdevKind::{Disk,File,Mirror,Missing,Replacing,Top,…}`; `VdevState` (8 states, no resilvering/replacing) | present; `Replacing` kind exists, unused by any code path | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` |
+| `mirror_io_start` — correctable-error + DTL path (a failed leg on a healthy mirror records DTL + returns the good copy) | present (the repair-visibility seam K7-3 hangs off) | `oxidefs/crates/oxidefs-zfs/src/vdev/mirror.rs` |
+| `vdev_config_generate` / `vdev_config_sync` / `vdev_mos_config_generate` / `vdev_label_init` / `vdev_label_clear` / `vdev_uberblock_load` + `Uberblock` (even/odd label protocol, `ub_rootbp`, slot ring) | present (K2/K8a) — the config-sync machinery `add`/`attach` must reuse | `oxidefs/crates/oxidefs-zfs/src/vdev/label.rs` |
+| ZIO layer — `zio_read`/`zio_write`/`zio_read_phys`/`zio_write_phys`/`zio_claim`/`zio_subblock`; `ZioFlags::{IO_REPAIR, SELF_HEAL, RESILVER, SCRUB}`; fletcher-4 + checksum verify (test `read_of_corrupted_block_is_bad_checksum`) | present (K1/K9) — the physical read/write + repair-flag plumbing the scan and repair paths need is **already there** | `oxidefs/crates/oxidefs-zfs/src/io/api.rs`, `src/chksum/` |
+| DMU read API for the scan walk — dnode `block(level,blkid)` / `top_level()` / `level_maxblkid()` / `get_next_blkid()` / `max_offset()` / `sync_block()` / `load_blocks()` / `try_claim()`; `Objset::{next_object,read,write,bonus}` | present (K9) — `dsl_scan_recurse`'s iteration target exists | `oxidefs/crates/oxidefs-zfs/src/dmu/{dnode,objset}.rs` |
+| DSL sync-task machinery — `DslPool::{sync_task, early_sync_task, sync}` (`SyncJob` check + sync closures) | present (K4) — the C `dsl_pool_sync_task` hook the scan's per-txg setup/sync needs | `oxidefs/crates/oxidefs-zfs/src/dsl/synctask.rs` |
+| DSL pool ops — `create_dataset`/`destroy_dataset`, `rewrite_mos_config`, `metaslab_array_obj()`, space accounting | present (K4/K9) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool.rs` |
+| Metaslab — `MetaslabGroup::{new, add_metaslab, alloc, free, claim, sync, encode_maps, from_geometry}`, `Metaslab::{alloc, claim, unclaim}` + spacemap codec | present (K9) — the growth path `vdev add` needs (`add_metaslab`) exists; the `rewrite_mos_config`-wired array growth must be verified (K7-D11) | `oxidefs/crates/oxidefs-zfs/src/metaslab/` |
+| `Spa` — `create`/`import_opts`/`export`/`destroy`/`status`; **`Spa::sync` (L854+) is the scan hook point**: `run_sync_callbacks` (L871) → `vdev_config_sync` (L906-915) — data first, identity last (C `spa_sync` order) | present (K2); **no scan state, no scrub/add/attach verbs** | `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` |
+| Engine verbs — `SpaPool::{create,open,tryimport,import,status,sync,export,destroy}` | present; **no** `scrub` / `cancel` / `add` / `attach` / `wait` verbs | `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` |
+| Control plane — `pool_scrub` (fakes "scrub started", bumps `scrub_count`, sets `last_scrub=0`); `vdev_add` (pushes a fake vdev row); `vdev_attach` (pushes a fake child row) | **fakes** over the old `oxidefs_core::Pool`, not the K2 SPA engine — must be re-routed to real verbs | `oxidefs/crates/oxidefs-fuse/src/control.rs` (L459, L565, L587) |
+| CLI — `opool scrub` subcommand: `Command::Scrub {name, offline, resilver}` dispatch (L351), `cmd_scrub` (L1287) **print-only** ("would start scrub…"); has `-o`/`-T`; **no `-w`/`-s`/`-c`** (C has wait/status/cancel/pause/resume); **no `add` / `attach` subcommands at all** | print-only stubs; `engine_mode()` = `OFS_ROOT` set; status rendered via `render_pool_status` (no scrub line) | `oxidefs/commands/opool/src/main.rs` |
+| Harness P07/P08/P09 | **defined** (`03_PLAN_integration_test_harness.md` §2), **not implemented** (only D01–D04, gate2/gate3, k4_matrix + `lib.sh`/`run.sh` exist) | `oxidefs/tests/parity/` |
+
+**Consequence:** the *plumbing* (ioctl constants, stat structs, ZIO repair
+flags, mirror DTL seam, config-sync, DMU traversal, metaslab growth) largely
+exists; the *machinery* does not — there is no scan engine, no repair path,
+no add/attach, no status population, no CLI verbs, and the control-plane
+handlers are fakes. K7 = DTL/states (K7-1) → scan engine + sync hook
+(K7-2/K7-6) → repair (K7-3) → add (K7-4) → attach/rebuild (K7-5) → engine
+verbs + status/wait (K7-7/K7-8) → CLI (K7-9) → harness (K7-10) → interop
+(K7-11).
+
+---
+
+## 1. Semantics — what K7 must get right
+
+**Scrub = a per-txg scan state machine** (C `dsl_scan.c`, 5394 L in this
+tree). The scan is not one I/O burst: it is a `dsl_scan_t` (state + cursor in
+`dsl_scan_phys_t`: `scn_state`, `scn_txg_start`, `scn_txg_state`,
+`scn_bucket`/`scn_obj`/`scn_nextobj`/`scn_nextblkid`,
+`scn_next_level`/`scn_blkid`, `scn_dnode`, flags) that advances **one txg
+slice per `spa_sync`**, driven by two per-txg callbacks:
+`dsl_scan_setup_check` (:854, runs early, before data sync — C
+`dsl_pool_sync_task`'s check phase) and `dsl_scan_setup_sync` (:868, runs
+late — the sync phase). States: `INITIALIZE → STARTING → STARTED →
+RESTARTING → FINISHED` (+ `SUSPENDED` for pause — C `dsl_scan.h`; the
+`DSS_*` values are already mirrored in `oxidefs-user/src/pool.rs` L156-168).
+A scrub started at txg *T* covers every block in every dataset whose birth
+txg ≥ `scn_txg_start`; iteration order is object → level (top-down) → blkid
+(C `dsl_scan_recurse` :2211 → `dsl_scan_visitdnode` :2335 →
+`dsl_scan_visitbp` :2364). Stats accumulate into the `zpool_scrub_stat_t`
+surface (`zs_bytes_to_scan` / `_scanned` / `_skipped` / `_errors`, pct) —
+the `ZpoolScrubStat` mirror already exists (`oxidefs-core/src/cabi.rs` L687);
+nothing fills it yet.
+
+**Repair** (C `dsl_scan_scrub_cb` :4833, `dsl_scan_scrub_done` :4895, I/O in
+`scan_io_queue_*` :3222-3542): for each visited block the scan issues a raw
+physical read per leaf vdev leg; if one leg fails checksum (the
+`read_of_corrupted_block_is_bad_checksum` case) the good leg's bytes are
+written back to the bad leg via **physical** I/O with
+`ZioFlags::IO_REPAIR | SELF_HEAL` (both flags already exist in
+`oxidefs-zfs/src/io/api.rs`) — the repair bypasses the DMU/ARC write path
+deliberately (C `scan_io_queue_write`). A repaired block counts as *error +
+repaired*; an unrecoverable one as *error only*. The `mirror_io_start`
+DTL path (`vdev/mirror.rs`) already records "this leg is stale" — K7-3
+turns that record into a real repair.
+
+**Resilver** (C `vdev_rebuild.c:1028 vdev_rebuild`, ranges in
+`vdev_rebuild_phys_t`): `vdev attach target new-child` marks `target`
+(replaceable single-disk vdev), adds `new-child` to its **mirror** parent as
+a `replacing` child, and starts a scan in `RESILVER` mode that copies
+`target → replacing` for exactly the DTL ranges (a fresh child starts with
+the **whole device** as DTL — safe over-copy, C default). On scan
+completion the mirror swaps children (`vdev_mirror_state_change`,
+`vdev_mirror.c:939`), DTL is cleared, config is synced. Writes that land on
+the mirror while the child is missing are recorded to the DTL (the
+`Dtl::add_range` stub — K7-1 upgrades it to a range set, C
+`dsl_scan_need_resilver` :3769 is the membership reference).
+
+**Add** (C `zfs_ioc_vdev_add` `zfs_ioctl.c:2045` → `spa_vdev_add`
+`spa.c:7941`): open new vdev(s) (label init — `vdev_label_init` exists),
+attach them under the root as a new **top-level** vdev (C
+`vdev_add_parent`/`vdev_add_child`), grow the metaslab array
+(`MetaslabGroup::add_metaslab` exists), recompute the config **`guid_sum`**
+(the config nvlist is imported into C by its `guid_sum`, so a hand-edited
+tree that doesn't recompute is rejected at import — this is the classic
+`vdev add` parity trap), and `vdev_config_sync` the new tree
+(even → uberblock → odd, the existing K2 protocol). The MOS config
+(`rewrite_mos_config`, `dsl/pool.rs`) must list the new metaslab array. One
+transaction: data/identity land before the label identity (existing
+create/export discipline in `spa/mod.rs`).
+
+**Wait** (C `zfs_ioc_wait` `zfs_ioctl.c:4691`, `ZFS_IOC_WAIT` 0x5a53 —
+constant already present): block until the pool's in-flight op (scan)
+reaches `DSS_FINISHED`/`DSS_CANCELED`. `opool scrub -w` is the C
+`zpool scrub -w` parity (C `zpool_do_scrub` `zpool_main.c:8526`).
+
+**Crash consistency.** A successful `add`/`attach` is one config-sync
+transaction (labels last) — a crash mid-`add` leaves the old topology
+importable. Scan state: C persists it (MOS scan ZAP + per-vdev rebuild
+ZAP) so a crash mid-scrub **restarts** the scan (`dsl_scan_restart_resilver`
+:1443, eligibility via `dsl_scan_assess_vdev` :5296 + DTL). **MVP decision:
+scan state is in-memory on `Spa`** (status surface + per-txg advancement),
+and a reopen with an in-flight scan resets it to idle — a documented
+deviation; persisted-scan restart is the K8b refinement (K7-D6). The gate
+(P07–P09) does not test crash-mid-scrub.
+
+**Error-text parity.** `scrub start` on a scanning pool, `attach` on an
+already-mirrored vdev, `add` with a bad device, `wait` with no op in flight
+all carry C's exact stderr text + rc (S01/S03 precedent: the harness diffs
+stderr — texts live in `lib/libzfs/libzfs_pool_scrub.c` and
+`cmd/zpool/zpool_main.c`, grab at port time).
+
+---
+
+## 2. Implementation (work items)
+
+Order matters: **1 (DTL/states) → 2/6 (scan engine + hook) → 3 (repair) →
+4 (add) → 5 (attach) → 7/8 (engine verbs + status) → 9 (CLI) → 10 (harness)
+→ 11 (interop)**. Each item lists the C reference, the state today, where it
+lands in *this repo*, and the unit test that must exist when it's done.
+
+### 2.1 DTL range set + vdev state machine (K7-1)
+
+- **C reference:** `include/sys/vdev_rebuild.h` (`vdev_rebuild_phys_t` —
+  the DTL range layout), `dsl_scan.c:3769 dsl_scan_need_resilver` (range
+  membership semantics), `vdev.h` `vdev_state_t` (`VDEV_STATE_RESILVERING` /
+  `REPLACING` / `REPAIRING`), `vdev_mirror.c:939 vdev_mirror_state_change`
+  (the transition table), `vdev_mirror.c:605 vdev_mirror_io_start` (the DTL
+  write-path record).
+- **State today:** `Dtl` is a `u64` counter (`vdev/mod.rs` L393-408 —
+  `need_resilver` returns "anything unreplicated"); `VdevState` has no
+  resilvering/replacing; `vdev_state_to_name` (`pool.rs` L273) can't name
+  them.
+- **Where:** `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` — replace the
+  counter with a sorted, coalesced **range set** (`add_range(start, end)`,
+  `need_resilver(start, end) -> bool`, `clear_range`, `full_range()` for a
+  fresh child, `size_bytes()`); keep the public method names so the existing
+  `mirror_io_start` call sites keep compiling. `vdev/mirror.rs` — add the
+  RESILVERING/REPLACING transitions to `vdev_mirror_state_change`'s port.
+  `oxidefs/crates/oxidefs-user/src/pool.rs` — `vdev_state_to_name`
+  gains `REPAIRING`/`RESILVERING`/`REPLACING` (C `vdev_state_string` text).
+- **Acceptance test:** `dtl.rs` unit tests — interval add/merge
+  (adjacent + overlapping + contained), exact containment queries
+  (`dsl_scan_need_resilver` parity on a fixed case list),
+  `full_range` ⇒ every byte needs-resilver; a mirror state-transition table
+  test pinning C `vdev_mirror_state_change` outputs for (ONLINE, DEGRADED,
+  FAULTED, OFFLINE, RESILVERING, REPLACING) × (child online, offline,
+  faulted).
+
+### 2.2 The scan engine — `dsl_scan` port (K7-2)
+
+- **C reference:** `module/zfs/dsl_scan.c` — `dsl_scan_init` :478,
+  `dsl_scan_sync_state` :807, `dsl_scan_setup_check` :854,
+  `dsl_scan_setup_sync` :868, `dsl_scan` (common start) :992,
+  `dsl_scan_done` :1089, `dsl_scan_recurse` :2211,
+  `dsl_scan_visitdnode` :2335, `dsl_scan_visitbp` :2364,
+  `dsl_scan_sync` :4354; state/cursor layout in
+  `include/sys/dsl_scan.h` (`dsl_scan_phys_t`).
+- **State today:** nothing scan-shaped exists. The iteration target is
+  ready: dnode `top_level()`/`block(level,blkid)`/`level_maxblkid()`/
+  `get_next_blkid()`/`max_offset()` (`dmu/dnode.rs`), `objset::next_object`
+  (`dmu/objset.rs`); the per-txg hook is ready: `DslPool::{sync_task,
+  early_sync_task}` (`dsl/synctask.rs`); the stats sink is ready:
+  `ZpoolScrubStat` (`oxidefs-core/src/cabi.rs` L687).
+- **Where:** new `oxidefs/crates/oxidefs-zfs/src/dsl/scan.rs` (+ `mod.rs`
+  declaration): a `DslScan` struct mirroring `dsl_scan_phys_t` (state,
+  `txg_start`, `txg_state`, cursor: bucket/obj/nextobj/level/blkid, dnode
+  handle, flags) + `ScanStats` accumulating into a `ZpoolScrubStat`.
+  Methods: `init(dp, txg)`, `setup_check(tx)` (early sync closure: advance
+  the cursor through one txg's objects/blocks, issue per-leg physical reads),
+  `setup_sync(tx)` (late sync closure: fold results, count repaired/errors,
+  advance `scn_txg_state`), `done(complete, tx)` (→ `FINISHED`, stats final),
+  `status() -> ZpoolScrubStat`. The per-txg slice advances via the existing
+  `SyncJob` check/sync closures; **no new sync machinery**.
+- **Acceptance test:** engine-level test — a 2-dataset pool with known
+  block layout: `init` at txg T, run N `sync()`s until `FINISHED`; assert
+  every non-hole block was visited exactly once (`to_examined == examined +
+  skipped`, examined count equals the planted block count), cursor advanced
+  monotonically, and the `ZpoolScrubStat` surface matches (state, pct,
+  counters). A "scan over a clean mirror" test asserts **zero** repair I/O.
+
+### 2.3 Scrub repair — read-from-good-leg + rewrite (K7-3)
+
+- **C reference:** `dsl_scan.c:4833 dsl_scan_scrub_cb`, `:4895
+  dsl_scan_scrub_done`, `:3222-3542 scan_io_queue_read/_write`; the mirror
+  compare in `vdev_mirror.c:605 vdev_mirror_io_start`.
+- **State today:** `ZioFlags::{IO_REPAIR, SELF_HEAL}` +
+  `zio_read_phys`/`zio_write_phys` exist (`io/api.rs`); checksum
+  verification exists (test `read_of_corrupted_block_is_bad_checksum`);
+  `mirror_io_start` already has the correctable-error + DTL record path.
+- **Where:** inside the K7-2 scan loop's per-block step: (1) physical read
+  of the block on each mirror leg; (2) on checksum mismatch, compare the
+  good leg's bytes against the block's expected checksum; (3) write the good
+  bytes to the bad leg with `zio_write_phys` +
+  `IO_REPAIR | SELF_HEAL`; (4) count: `errors += 1` and the repaired
+  counter (C `processed`/`repaired` semantics — the `zpool status` "Errors"
+  + "repaired" fields). Unrecoverable (both legs bad) → error only, scan
+  continues (C: a scan survives per-block failure; the *pool* may fault).
+- **Acceptance test:** the P07 corruption unit test — mirror pool, write a
+  file, corrupt one leg's bytes in the backing `MemDevice` (or file) with a
+  known pattern, start scrub, `sync()` to `FINISHED`; assert: the bad leg's
+  bytes now match the good leg, the data reads back with correct md5,
+  `errors == 1` with repair counted, second scrub is clean (zero errors).
+
+### 2.4 `vdev add` — single + mirror as new top-level vdev (K7-4)
+
+- **C reference:** `zfs_ioctl.c:2045 zfs_ioc_vdev_add` → `spa.c:7941
+  spa_vdev_add` (`vdev_add_parent`, `vdev_add_child`, metaslab grow, config
+  sync); CLI text `cmd/zpool/zpool_vdev.c` (`zpool_do_add`).
+- **State today:** everything the add path needs exists individually —
+  `vdev_label_init`, `vdev_config_sync`, `Uberblock` (all
+  `vdev/label.rs`); `MetaslabGroup::new`/`add_metaslab` (K9);
+  `rewrite_mos_config` + `metaslab_array_obj()` (`dsl/pool.rs`);
+  `VdevKind::Top` (the table already models a top vdev — `Spa::create`
+  builds exactly this tree). What's missing: the *operation* on an existing
+  open pool.
+- **Where:** `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` —
+  `Spa::vdev_add(devices: &[DeviceSpec]) -> OxideResult<()>`:
+  1. open/label-init each new leaf (`vdev_label_init`);
+  2. build the new top vdev in the `Vdev` table (children of root idx 0,
+     `top` pointers, `VdevKind::Top` or `Mirror` for a mirror spec);
+  3. create its metaslab group (`MetaslabGroup::new`/`from_geometry`) and
+     extend the array (K7-D11 verification of the `rewrite_mos_config`
+     path);
+  4. recompute the config nvlist via `vdev_config_generate` — **`guid_sum`
+     must be recomputed from the new tree** (the parity trap);
+  5. `vdev_config_sync` (even → uberblock → odd).
+  Single transaction; failure before the config sync leaves the pool
+  unchanged (no partial labels: `vdev_label_clear` the new leaves on error).
+- **Acceptance test:** engine-level test — single-vdev pool + data:
+  `vdev_add([disk])` then `vdev_add([disk, disk])` (mirror); assert: config
+  has 2 top vdevs, `guid_sum` equals the recomputed sum (pin the formula in
+  a unit test on a synthetic tree), `status` shape shows both tops, existing
+  data md5 intact, pool re-imports from labels after `destroy`/re-`import`.
+  Interop half (C imports + `zpool status -v` the added tree) runs in K7-11
+  (B→A gated by K9-G3 write path).
+
+### 2.5 `vdev attach` / rebuild — single → mirror + resilver (K7-5)
+
+- **C reference:** `zfs_ioctl.c:2137 zfs_ioc_vdev_attach` →
+  `vdev_rebuild.c:1028 vdev_rebuild`; `include/sys/vdev_rebuild.h`
+  (`vdev_rebuild` API: `vdev_rebuild_stop_wait` / `_restart` /
+  `_clear_sync` / `_get_stats`); resilver range selection in
+  `dsl_scan.c:3769 dsl_scan_need_resilver`; completion in
+  `vdev_mirror.c:939 vdev_mirror_state_change`.
+- **State today:** `VdevKind::Replacing` exists (unused); the DTL is a
+  counter (K7-1 fixes); the RESILVER scan mode is the K7-2 engine with a
+  `RESILVER` flag + a range source (C `dsl_scan` RESILVER mode copies
+  source→dest for DTL ranges only).
+- **Where:** new `oxidefs/crates/oxidefs-zfs/src/vdev/rebuild.rs`:
+  `attach(pool, target_leaf, new_device, txg)`:
+  1. label-init the new device;
+  2. insert it into the target's mirror parent as a `replacing` child (or
+     create the mirror — a single-disk "pool vdev" becomes
+     `mirror(replacing(source), child)` per C);
+  3. DTL = `full_range()` (fresh child) or union with existing (C default);
+  4. start the K7-2 scan in RESILVER mode, range source = the target's DTL:
+     for each range, physical read from source, physical write to the child
+     (`IO_REPAIR | RESILVER`);
+  5. on `FINISHED`: mirror state change → child `ONLINE`, source unmarked,
+     DTL cleared, config sync.
+  `Spa::vdev_attach(...)` in `spa/mod.rs` drives it; `Spa::sync` runs the
+  per-txg slices (K7-6).
+- **Acceptance test:** engine-level test — single-disk pool + data:
+  `vdev_attach(target, newdev)`; assert: config shows mirror with new child
+  in RESILVERING, after N `sync()`s child is ONLINE + DTL empty, data md5
+  intact; attach onto an already-mirrored vdev fails with the C parity
+  error; a write landing on the mirror *during* resilver is recorded to the
+  DTL and covered by the final pass (plant it, assert the child's bytes
+  match afterwards).
+
+### 2.6 Scan hook into `Spa::sync` + crash consistency (K7-6)
+
+- **C reference:** the C ordering in `spa_sync` — the scan's
+  `setup_check`/`setup_sync` run as per-txg tasks *inside* the pool sync,
+  before `vdev_config_sync`; restart on open in
+  `dsl_scan.c:1443 dsl_scan_restart_resilver` (eligibility
+  `dsl_scan_assess_vdev` :5296).
+- **State today:** `Spa::sync` (`spa/mod.rs` L854+) already runs the
+  `run_sync_callbacks` (L871) → `vdev_config_sync` (L906-915) sequence — the
+  hook point is there; there is no scan state on `Spa`.
+- **Where:** `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` — `Spa` gains
+  `scan: Option<DslScan>`; `sync()` routes: if scan active → run its
+  `setup_check` slice before the DSL data callbacks, `setup_sync` after,
+  then `vdev_config_sync` as today (C order preserved: scan bookkeeping
+  commits with the txg, labels last); `scrub(mode, flags)` /
+  `cancel_scrub()` / `scan_status()` verbs on `Spa` delegate to
+  `DslScan`. Reopen semantics: import finds no persisted scan state (MVP) →
+  scan idle; the in-flight scan is *dropped*, not resumed (documented,
+  K7-D6).
+- **Acceptance test:** unit tests — `sync()` with an active scan advances
+  exactly one txg slice and then `FINISHED`; `sync()` with no scan is
+  behavior-identical to today's (existing `sync_*` tests stay green — the
+  hook must be a no-op when idle); `cancel` mid-scan → `DSS_CANCELED` with
+  partial stats, pool still importable and data intact.
+
+### 2.7 Engine verbs + control-plane re-route (K7-7)
+
+- **C reference:** `zfs_ioctl.c:1815 zfs_ioc_pool_scrub`, `:1778
+  zfs_ioc_pool_scan` (legacy), `:2045 zfs_ioc_vdev_add`, `:2137
+  zfs_ioc_vdev_attach`, `:4691 zfs_ioc_wait`.
+- **State today:** `SpaPool` (`spa_engine.rs`) exposes
+  `create/open/tryimport/import/status/sync/export/destroy` — no
+  scrub/add/attach/wait. The control plane's
+  `pool_scrub`/`vdev_add`/`vdev_attach` (`control.rs` L459/565/587) are
+  **fakes** over the old `oxidefs_core::Pool` (bump `scrub_count`, push fake
+  vdev rows) and are what the CLI's `opool scrub` print-path hits today.
+- **Where:** `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` —
+  `SpaPool::{scrub(flags), cancel_scrub(), scan_status() -> ZpoolScrubStat,
+  add(specs), attach(target, path), wait_op()}` wrapping the K7-2…K7-5
+  `Spa` verbs (flags = C's `zc_flags`: offline / resilver; `wait_op` =
+  poll `scan_status()` across `sync()` until terminal — C
+  `zfs_ioc_wait` semantics). `oxidefs/crates/oxidefs-fuse/src/control.rs` —
+  re-route `IocCmd::PoolScrub` / `VdevAdd` / `VdevAttach` to the `SpaPool`
+  verbs when the pool is a SPA-engine pool; the fake path is removed (or
+  gated off behind the non-engine mode — decide at port time; prefer
+  removal: two behaviors for one verb is how the current drift started).
+- **Acceptance test:** `oxidefs-fuse` unit tests — `PoolScrub` dispatch →
+  `scan_status().zs_state == DSS_SCANNING`; `VdevAdd` → `status` shows one
+  more top vdev; `VdevAttach` → mirror with a RESILVERING child;
+  `wait_op` returns only after `FINISHED`; the three existing fake-path
+  tests (`control.rs` L1403+, L1628+) are rewritten to assert the real
+  effects (and `lib.rs` L613's `dispatch_pool_scrub_increments` too).
+
+### 2.8 Status population + wait + render (K7-8)
+
+- **C reference:** `zpool status` scrub block text (`cmd/zpool/zpool_main.c`
+  `zpool_do_scrub` :8526 / the status printer; `lib/libzfs/libzfs_vdev.c`
+  `pool_status_update` for the `psc_*` fields); `zfs_ioctl.c:4691
+  zfs_ioc_wait` (0x5a53 — constant already in `oxidefs-ioctl`).
+- **State today:** `ZpoolScrubStat` struct + `zeroed()` exist
+  (`cabi.rs` L687/L732) but nothing fills them; `POOL_SCAN_*`/`DSS_*`/
+  `PSS_*` constants exist (`pool.rs` L146-258); `render_pool_status`
+  (`pool.rs` L465) has no scrub section; `vdev_state_to_name` (L273) lacks
+  the three repair states (K7-1); no `ZFS_IOC_WAIT` handler in the control
+  plane.
+- **Where:** `oxidefs-user/src/pool.rs` — `render_pool_status` gains the
+  C scrub block (`state: SCANNING` / `Start: …` / `End: …` /
+  `Operation: Scrub` / `Elapsed: …` / `Scan: …` / `Progress: xx%` /
+  `Total: …` / `Errors: x`) when the status nvlist carries the `scan`
+  fields — **byte parity with C `zpool status`** (the harness diffs the
+  block); `vdev_state_to_name` per K7-1. `oxidefs-fuse/src/spa_engine.rs` —
+  `scan_status()` → engine → `ZpoolScrubStat` → status nvlist (the
+  `psc_*`/`zs_*` surface); the `ZFS_IOC_WAIT` dispatch maps to
+  `SpaPool::wait_op`.
+- **Acceptance test:** unit tests — a rendered status for (a) idle, (b)
+  scanning at ~50%, (c) finished-with-1-error matches the C text fixtures
+  (fixtures captured from C `zpool status` at harness-build time, pinned in
+  `tests/parity/fixtures/`); `vdev_state_to_name(RESILVERING, _) ==
+  "RESILVERING"` etc.
+
+### 2.9 CLI — real `scrub`, new `add` / `attach` (K7-9)
+
+- **C reference:** `cmd/zpool/zpool_main.c` — `zpool_do_scrub` :8526 (flags
+  `-o` offline, `-T` resilver, `-w` wait, `-s` status, `-c` cancel, `-p`
+  pause, `-r` resume); `cmd/zpool/zpool_vdev.c` — `zpool_do_add`,
+  `zpool_do_attach` (arg parsing + error texts: "invalid vdev", "invalid
+  target", already-mirrored, etc.).
+- **State today:** `Command::Scrub {name, offline, resilver}` dispatch at
+  `main.rs` L351, `cmd_scrub` L1287 — **print-only** ("would start scrub"),
+  has `-o`/`-T`, **no `-w`/`-s`/`-c`**; **no `add`/`attach` subcommands**.
+  `engine_mode()` (`OFS_ROOT` set) already decides engine vs stub routing.
+- **Where:** `oxidefs/commands/opool/src/main.rs` — extend
+  `Command::Scrub` with `wait: bool, status: bool, cancel: bool,
+  pause: bool, resume: bool` (pause/resume can map to C's
+  `SUSPENDED` state — at minimum accept the flags with C parity text);
+  `cmd_scrub` routes in engine mode to `SpaPool::{scrub, scan_status,
+  cancel_scrub, wait_op}` (in stub mode keep the print path for tests
+  without `OFS_ROOT`). New `Command::Add {name, vdev_specs}` and
+  `Command::Attach {name, target, new_path}` with C arg-shape
+  (`opool add tank mirror /dev/a /dev/b`, `opool add tank /dev/c`,
+  `opool attach tank /dev/old /dev/new`) and C parity error texts;
+  `cmd_add`/`cmd_attach` route to `SpaPool::{add, attach}`.
+- **Acceptance test:** CLI-level tests (in-engine or with the engine
+  `Pool` mock) — `opool scrub tank -w` returns only after the scan is
+  finished; `-s` prints the C scrub block; `-c` cancels; `add`/`attach`
+  print the C success text and `status -v` shows the new topology; each
+  error case diffed against C stderr.
+
+### 2.10 Harness drivers P07–P09 (K7-10)
+
+- **C reference:** n/a — defined in `03_PLAN_integration_test_harness.md`
+  §2: **P07** pool scrub (start; status shows scanning; `-w` waits; corrupt
+  leg → repair; count); **P08** vdev add (add mirror to existing pool;
+  `status -v` topology; interop X); **P09** vdev attach (single→mirror
+  attach; resilver completes; data md5 intact; interop X).
+- **State today:** `tests/parity/` has D01–D04, gate2/gate3, k4_matrix,
+  `lib.sh`, `run.sh` — **no P07/P08/P09 drivers**.
+- **Where:** `oxidefs/tests/parity/` — `p07_scrub.sh`, `p08_add.sh`,
+  `p09_attach.sh` following the D0x driver pattern (both backends as
+  parametrized legs: `zpool` vs `opool`), `lib.sh` helpers
+  (`corrupt_leg`, `pool_md5`, `scrub_status_block`, `wait_scan`),
+  `Makefile`/`run.sh` registration (gate3 discipline: `timeout` on every C
+  command, loopback setup/teardown).
+- **Acceptance test:** the gate itself (§4) — P07/P08/P09 green, both
+  backends, including the corruption-repair leg and the interop legs
+  (K7-11).
+
+### 2.11 Interop verification (K7-11, gated)
+
+- **B→A (OxideFS pool → OpenZFS):** `zpool import`, `zpool status -v`
+  topology after `add`/`attach`, `zpool scrub` on an OxideFS pool, scrub
+  block text — **K8a is done** (commit `cc89b3c`), so this half is testable
+  *now* (import + read + status; scrub *writes* on a B-created pool are
+  fine — the pool is B-origin).
+- **A→B (C pool → OxideFS):** OxideFS imports a C-created pool, then
+  `scrub` (repair **writes** go through the A→B write path), `add`
+  (metaslab growth + MOS config rewrite on foreign geometry), `attach`
+  (resilver write path) — **gated on K9 G3** (`42_PLAN_K9.md` §3.7: dnode
+  slot free-list / meta-dnode maintenance still missing).
+- **Where:** the K7-10 drivers carry the interop legs (the harness already
+  has the both-backend pattern); no new engine code is *expected* here —
+  interop findings land as fixes in K7-1…K7-8.
+- **Acceptance test:** P08/P09's "interop X" sub-assertions green in the
+  allowed directions; the A→B half is marked `SKIPPED (K9-G3)` in
+  `run.sh` output until K9 G3 is green (gate wording below).
+
+---
+
+## 3. Unmet dependencies — and where they have to be implemented
+
+Every K7 work item traces to one of these gaps. "Where" is the file/module
+in *this repo* that must change (the C function is the reference to port
+from).
+
+| # | Unmet dependency (C reference) | State today | Where to implement | Blocks |
+|---|--------------------------------|-------------|--------------------|--------|
+| K7-D1 | **K5 green** — snapshots/clones/promote (`60_PLAN_K5.md` D1–D11) | **not implemented** | per `60_PLAN_K5.md` sequencing | the gate (P07–P09 assume a working dataset lifecycle); scan/add/attach engine work itself does **not** block on it |
+| K7-D2 | **K6 green** — send/recv (`61_PLAN_K6.md`, all stubs per its §0) | **not implemented** | per `61_PLAN_K6.md` sequencing | the gate (K6 is K7's stated prerequisite); engine work does not block on it |
+| K7-D3 | **K9 G3 — full A→B write path** (dnode slot free-list + meta-dnode maintenance, `42_PLAN_K9.md` §3.7) | **partial** (embedded-block write fixed; slot/meta-dnode maintenance missing) | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` per `42_PLAN_K9.md` | the **A→B interop half** of P07–P09: OxideFS scrub repair-writes / `add` / `attach` on a C-origin pool |
+| K7-D4 | **DTL range set** — C `vdev_rebuild_phys_t` + `dsl_scan_need_resilver` (dsl_scan.c:3769) | counter stub (`oxidefs-zfs/src/vdev/mod.rs` L393-408) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (K7-1) | K7-2/3/5 (resilver range selection, "which bytes to copy") |
+| K7-D5 | **vdev state machine** — `RESILVERING`/`REPLACING`/`REPAIRING` + transition table (C `vdev.h`, `vdev_mirror.c:939`) | 8 states; names missing in the renderer | `oxidefs-zfs/src/vdev/{mod,mirror}.rs` + `oxidefs-user/src/pool.rs` `vdev_state_to_name` (K7-1) | status parity (P08/P09 `status -v`), repair visibility |
+| K7-D6 | **Scan-state persistence in MOS** (C `dsl_scan` ZAP object + per-vdev rebuild ZAP; `include/sys/dsl_scan.h` `dsl_scan_phys_t` on disk) | absent | `oxidefs-zfs/src/dsl/scan.rs` + `dsl/pool.rs` — **K8b refinement, out of MVP scope** | crash-restart of an in-flight scan (MVP: in-memory state, reopen resets; documented deviation — not in the gate) |
+| K7-D7 | **`ZpoolScrubStat` population** (C `zfs_ioc_pool_stats` scan fields → `psc_*`/`zs_*`) | struct + `zeroed()` exist (`oxidefs-core/src/cabi.rs` L687), nothing fills it | `oxidefs-zfs/src/spa/mod.rs` → `oxidefs-fuse/src/spa_engine.rs` (K7-8) | P07 status/`-w`, the status scrub block |
+| K7-D8 | **`ZFS_IOC_WAIT` plumbing** (C `zfs_ioctl.c:4691 zfs_ioc_wait`) | constant present (`oxidefs-ioctl` L214), no handler | `oxidefs-fuse/src/{control.rs,spa_engine.rs}` (K7-7/K7-8) | `opool scrub -w` |
+| K7-D9 | **Status-render scrub line** (C `zpool status` scan block, `zpool_main.c:8526`) | `render_pool_status` has none (`oxidefs-user/src/pool.rs` L465) | `oxidefs/crates/oxidefs-user/src/pool.rs` (K7-8) | P07 status assertion, CLI parity |
+| K7-D10 | **CLI `add`/`attach` verbs** + `scrub -w/-s/-c` (C `zpool_vdev.c`, `zpool_do_scrub`) | `opool scrub` print-only (`commands/opool/src/main.rs` L1287); no add/attach | `oxidefs/commands/opool/src/main.rs` (K7-9) | P08, P09 |
+| K7-D11 | **Metaslab array growth on add** (C `spa_vdev_add` metaslab grow, spa.c:7941) | `MetaslabGroup::new`/`add_metaslab` exist (K9); the `rewrite_mos_config`-wired array extension for a *new* vdev is **unverified** | `oxidefs-zfs/src/metaslab/` + `dsl/pool.rs` (K7-4, verify-first) | K7-4 (`vdev add`) |
+
+> Note 1: the old draft's `oxidefs-kmodule::ioc::{pool_scrub, wait}` targets
+> a crate that **does not exist** in this tree. The real split:
+> `oxidefs-ioctl` (constants — all present), `oxidefs-fuse` (control plane
+> + `SpaPool` engine verbs — where the new verbs land), `oxidefs-zfs`
+> (the engine — where scan/repair/add/attach land).
+>
+> Note 2: K7-D1/D2 are *gate* dependencies, not *implementation*
+> dependencies — K7's engine work can (and should) start now against the
+> K4-green pool, with the P07–P09 gate deferred until K5/K6 are green.
+> K7-D3 gates only the A→B interop half; B→A is open (K8a, commit
+> `cc89b3c`).
+
+---
+
+## 4. Checking (green gate)
+
+**Gate — K7 is done when ALL of the following hold:**
+
+1. **P07 / P08 / P09** (test IDs in `03_PLAN_integration_test_harness.md`
+   §2) green **both backends + corruption-repair test + interop**:
+   - **P07** pool scrub: start; `status` shows scanning (C scrub block);
+     `-w` waits; corrupt one mirror leg → scrub repairs it; error/repair
+     count correct; a second scrub is clean.
+   - **P08** vdev add: add single and mirror to an existing pool;
+     `status -v` topology; data intact; interop X.
+   - **P09** vdev attach: single→mirror attach; resilver completes (child
+     ONLINE, DTL cleared); data md5 intact; interop X.
+2. **Corruption-repair test** (P07's leg, explicit): corrupt one mirror leg
+   with `dd`, scrub → data correct, `status` shows scan complete with the
+   repair count, good leg byte-identical throughout.
+3. **Acceptance detail (from the operation plans):**
+   - scrub: `opool scrub -w` waits (parity with `zpool scrub -w`);
+     `opool scrub -s` / `-c` parity; interop: OpenZFS scrub on an OxideFS
+     pool and vice versa (vice-versa write half gated on K9 G3, §3 K7-D3).
+   - add: `opool add tank mirror /dev/loopA /dev/loopB` on a pool created
+     by the *other* backend; `status -v` shows identical topology
+     (`guid_sum` recomputed — the C import accepts the tree).
+   - attach: single-disk pool → `opool attach tank /dev/loop1 /dev/loop2` →
+     status shows mirror with resilver complete; data intact (md5); interop.
+4. **Interop directions:** B→A (OpenZFS imports/reads/scrubs an OxideFS
+   pool) is in scope **now** (K8a done, commit `cc89b3c`); A→B (OxideFS
+   mutates a C-origin pool) may be `SKIPPED (K9-G3)` until
+   `42_PLAN_K9.md` §3.7 is closed — the gate's wording allows this only for
+   that half, and only with the skip marker visible in `run.sh`.
+
+**Success criteria this phase satisfies:**
+- **CLI parity** for `scrub`, `add`, `attach` (incl. the `status` scrub
+  block and repair vdev states).
+- **On-disk parity** — vdev topology (post-add/attach) and scan state
+  interchangeable across backends (B→A fully; A→B write half per K7-D3).
+
+---
+
+## 5. Risks & mitigations
+
+| Risk | Mitigation |
+|------|------------|
+| **Scan/write ordering** — the scan advances per-txg inside `spa_sync`; a wrong hook point (after config sync, or skipping the DSL data commit) desyncs scan txg accounting and breaks the `FINISHED` invariant | hook via the existing `DslPool::{sync_task, early_sync_task}` closures inside `Spa::sync`'s current `run_sync_callbacks` position (L871) — C `spa_sync` order: scan check early, data sync, scan sync late, labels last (K7-6); acceptance: N-`sync()` completion test + existing sync tests stay green (no-op when idle) |
+| **`guid_sum` on add** — the config nvlist's `guid_sum` is checked at C import; a hand-built tree that doesn't recompute it is rejected — the classic `vdev add` interop killer | `vdev_config_generate` is the single source for the tree + sum (never hand-assemble); K7-4 acceptance pins the recomputation on a synthetic tree; B→A import test in K7-11 catches any drift |
+| **DTL correctness** — an under-recording DTL silently skips resilver bytes (silent divergence); an over-recording one wastes I/O (harmless) | K7-1 range-set unit tests against C `dsl_scan_need_resilver` cases; fresh child defaults to `full_range()` (safe over-copy, C default); the P09 mid-resilver write leg (K7-5 acceptance) pins the write-path record |
+| **In-memory scan state lost on crash** | documented MVP deviation (K7-D6): reopen resets to idle; crash-mid-scrub is not in the gate; persisted-scan restart is the K8b refinement — do not let this scope-creep into K7 |
+| **A→B write gap (K9 G3)** — repair writes / metaslab growth / MOS rewrite on foreign geometry may hit the missing slot/meta-dnode maintenance | the A→B interop half is explicitly `SKIPPED (K9-G3)` (gate 4); B→A (the direction K8a unblocked) carries the interop signal; interop findings are filed against K7-D3, not "fixed" ad hoc |
+| **Status text byte parity** — C's scrub block (state/Start/End/Operation/Elapsed/Scan/Progress/Total/Errors) is diffed by the harness | capture C fixtures at harness build time and pin them (`tests/parity/fixtures/`); K7-8 unit tests diff against the fixtures; `vdev_state_to_name` additions are table-driven (K7-1) |
+| **Repair I/O bypassing DMU/ARC** — `zio_write_phys` with `IO_REPAIR\|SELF_HEAL` writes the bad leg directly; a mistake here corrupts the good leg or the label region | the repair path is confined to the scan's per-block step (K7-3) and only ever targets the *failing* leg's DVA (checksum-verified against the good leg first); acceptance: the corrupted-leg test asserts good-leg bytes unchanged; the existing `read_of_corrupted_block_is_bad_checksum` test keeps guarding the detection side |
+| **`replacing` vdev config encoding** — the mirror-with-replacing-child tree must encode identically to C's (C keeps it in the rebuild ZAP + config tree); a drift shows up only at C import | the K7-5 config tree is built through `vdev_config_generate` with the new `replacing` node kind; the B→A import leg of P09 is the oracle; the A→B leg (K9-G3) is the second |
+| **K5/K6 not green** — the gate assumes a working dataset lifecycle + send/recv | sequencing (§6) runs K7 engine work first (independent), defers only the gate; K7-D1/D2 tracked in §3, not silently assumed |
+
+---
+
+## 6. Suggested sequencing
+
+1. **K7-1** — DTL range set + vdev state machine (`vdev/{mod,mirror}.rs`,
+   `oxidefs-user/src/pool.rs`). Acceptance: the K7-1 unit tests.
+   Everything downstream (scan, repair, attach) consumes this.
+2. **K7-2 + K7-6** — `dsl_scan` port + the `Spa::sync` hook
+   (`dsl/scan.rs`, `spa/mod.rs`). Acceptance: the clean-pool full-scan test
+   finishes in N `sync()`s with correct stats; idle sync unchanged.
+3. **K7-3** — repair path. Acceptance: the corrupted-leg unit test (the P07
+   leg at unit level).
+4. **K7-4** — `vdev add` (verify K7-D11 first: the metaslab-array growth
+   path through `rewrite_mos_config`). Acceptance: the add + `guid_sum`
+   tests.
+5. **K7-5** — attach/rebuild + RESILVER scan mode. Acceptance: the
+   single→mirror test + the mid-resilver write leg.
+6. **K7-7 + K7-8** — `SpaPool` verbs, control-plane re-route (retire the
+   fakes), status population, `ZFS_IOC_WAIT`, the scrub-block render.
+   Acceptance: the K7-7/K7-8 unit tests incl. the C text fixtures.
+7. **K7-9** — CLI verbs (`opool scrub -w/-s/-c`, `opool add`,
+   `opool attach`) + error-text parity.
+8. **K7-10** — harness drivers P07–P09 + `lib.sh` helpers + `run.sh`/
+   `Makefile` registration.
+9. **K7-11** — interop legs: B→A now (K8a green); A→B after K9 G3.
+10. **Gate** — with K5 + K6 green (K7-D1/D2), run P07/P08/P09 both
+    backends; close the gate.
+
+K5/K6 (K7-D1/D2) proceed in parallel per their own plans; they are gate
+prerequisites, not implementation blockers.
+
+---
+
+## 7. Reference anchors (verified)
+
+C reference (Klaras/OpenZFS tree at `/ssd/src/rust/zfs`, line numbers
+re-verified 2026-09-25):
+- `module/zfs/dsl_scan.c` (5394 L) — `dsl_scan_init` :478;
+  `dsl_scan_sync_state` :807; `dsl_scan_setup_check` :854;
+  `dsl_scan_setup_sync` :868; `dsl_scan` (common start) :992;
+  `dsl_scan_done` :1089; `dsl_scan_restart_resilver` :1443;
+  `dsl_scan_recurse` :2211; `dsl_scan_visitdnode` :2335;
+  `dsl_scan_visitbp` :2364; `scan_io_queue_*` :3222-3542;
+  `dsl_scan_need_resilver` :3769; `dsl_scan_sync` :4354;
+  `dsl_scan_scrub_cb` :4833; `dsl_scan_scrub_done` :4895;
+  `dsl_scan_assess_vdev` :5296
+- `include/sys/dsl_scan.h` — `dsl_scan_phys_t` (state + cursor layout),
+  public API (`dsl_scan_init`/`setup_check`/`setup_sync`/`fini`/`sync`/
+  `cancel`/`restart_resilver`)
+- `module/zfs/zfs_ioctl.c` — `zfs_ioc_pool_scan` :1778;
+  `zfs_ioc_pool_scrub` :1815; `zfs_ioc_vdev_add` :2045;
+  `zfs_ioc_vdev_attach` :2137; `zfs_ioc_wait` :4691
+- `module/zfs/spa.c` — `spa_vdev_add` :7941 (the `vdev add` path — this
+  fork has **no** `dsl_pool_vdev_add`; `module/zfs/dsl_pool.c` is 1496 L)
+- `module/zfs/vdev_rebuild.c` — `vdev_rebuild` :1028 (1209 L file);
+  `include/sys/vdev_rebuild.h` — `vdev_rebuild` API (:94) +
+  `vdev_rebuild_phys_t` (on-disk DTL state)
+- `module/zfs/vdev_mirror.c` — `vdev_mirror_child_missing` :508;
+  `vdev_mirror_io_start` :605; `vdev_mirror_state_change` :939
+- `cmd/zpool/zpool_main.c` — `zpool_do_scrub` :8526 (flag set + text);
+  `cmd/zpool/zpool_vdev.c` — `zpool_do_add` / `zpool_do_attach` (arg
+  parsing + error text)
+- `lib/libzfs/libzfs_pool_scrub.c` — CLI-side scrub error text (grab at
+  port time)
+
+In-tree (verified 2026-09-25):
+- `oxidefs/crates/oxidefs-ioctl/src/lib.rs` — `ZFS_IOC_VDEV_ADD` 0x5a0b
+  (L68-71); `ZFS_IOC_VDEV_ATTACH` 0x5a0e (L74-77); `ZFS_IOC_WAIT` 0x5a53
+  (L214-219); `ZFS_IOC_POOL_SCRUB` 0x5a57 (L222-225); `IocCmd::from_u32`
+  mappings (L367-377)
+- `oxidefs/crates/oxidefs-core/src/cabi.rs` — `ZpoolScrubStat` (L687+),
+  `zeroed()` (L732), layout test (L1372)
+- `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` — `Dtl` counter stub
+  (L393-408); `Vdev` table / `VdevKind` / `VdevState`
+- `oxidefs/crates/oxidefs-zfs/src/vdev/{mirror,label}.rs` —
+  `mirror_io_start` DTL seam; `vdev_config_generate`/`_sync`,
+  `vdev_label_init`/`clear`, `Uberblock`
+- `oxidefs/crates/oxidefs-zfs/src/io/api.rs` — `zio_*_phys`,
+  `ZioFlags::{IO_REPAIR,SELF_HEAL,RESILVER,SCRUB}`
+- `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` — `Spa::sync` (L854+;
+  `run_sync_callbacks` L871; `vdev_config_sync` L906-915) — the scan hook
+  point; `Spa::status` (L1105+)
+- `oxidefs/crates/oxidefs-zfs/src/dmu/{dnode,objset}.rs` — the scan
+  iteration target; `dsl/synctask.rs` — the per-txg hook;
+  `dsl/pool.rs` — `rewrite_mos_config`; `metaslab/` —
+  `MetaslabGroup::add_metaslab` (K9)
+- `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` — `SpaPool` verbs (the
+  home of the new verbs); `oxidefs/crates/oxidefs-fuse/src/control.rs` —
+  the `pool_scrub`/`vdev_add`/`vdev_attach` fakes (L459/565/587) to retire
+- `oxidefs/crates/oxidefs-user/src/pool.rs` — `POOL_SCAN_*`/`DSS_*`/`PSS_*`
+  (L146-258); `vdev_state_to_name` (L273); `render_pool_status` (L465)
+- `oxidefs/commands/opool/src/main.rs` — `Command::Scrub` dispatch (L351),
+  `cmd_scrub` print-only (L1287); no add/attach
+- `oxidefs/tests/parity/` — D01–D04, gate2/gate3, k4_matrix, `lib.sh`,
+  `run.sh`; P07–P09 drivers absent
+
+## 8. See also
+
+`03_PLAN_integration_test_harness.md` (P07–P09 definitions),
+`60_PLAN_K5.md` (snapshots/clones — gate prerequisite, K7-D1),
+`61_PLAN_K6.md` (send/recv — gate prerequisite, K7-D2),
+`02_PLAN_binary_compatibility.md` (status/config parity method),
+`41_PLAN_K8.md` §2 (K8a — **done**, commit `cc89b3c`; unblocks the B→A
+interop half), `42_PLAN_K9.md` §3.7 (K9 G3 — gates the A→B interop half,
+K7-D3), `41_PLAN_K8.md` §3 (K8b — hardening; the likely home for the
+persisted-scan-state refinement, K7-D6), `62_PLAN_K7.md` is this file
+(scrub/resilver + vdev add/attach — prerequisite: K5/K6 green for the
+gate).
