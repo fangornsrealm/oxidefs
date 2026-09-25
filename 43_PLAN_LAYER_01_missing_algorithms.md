@@ -26,8 +26,9 @@
 > values 5..13 are identical in all three trees**, which is the parity target).
 >
 > **Document status:** planning document; **T4a** (zstd format), **T1**
-> (checksums), **T2** (AES-192-GCM) and **T5** (parity hardening) are
-> **done** — see their ✅ markers.
+> (checksums), **T2** (AES-192-GCM), **T3** (AES-CCM) and **T5** (parity
+> hardening) are **done** — see their ✅ markers. Only **T4b/T4c** (the
+> `no_std` zstd codec) remain.
 > Status legend:
 > **✅ done · 🐛 bug · ⏳ planned · ➖ rejected (stays recognized, never misread).**
 
@@ -43,7 +44,7 @@
 | checksum `noparity` (10) | `zio_checksum_table`: `abd_checksum_off` (no-op) | ✅ **implemented (T1)**: compute → zero digest, verify → inert | zero-digest / always-verify no-op | **T1** ✅ |
 | checksum `label` (3) / `gang_header` (4) | `zio_checksum_table`: sha256 + `METADATA|EMBEDDED` | ✅ **implemented (T1)**: sha256 + embedded semantics | sha256 alias + embedded semantics | **T1** ✅ |
 | cipher `aes-192-gcm` | `module/icp/io/aes.c` `CKM_AES_GCM`; kernel `module/os/linux/zfs/zio_crypt.c` | ✅ **implemented (T2)**: `AesGcm<aes::Aes192, U12>` + 24-byte key derivation; NIST zero-vector, C-oracle golden, pipeline round-trip, cross-cipher invariants all pinned | `AesGcm<aes::Aes192, U12>` + 24-byte key derivation | **T2** ✅ |
-| cipher `aes-{128,192,256}-ccm` | `module/icp/algs/modes/ccm.c` (904 lines) + `module/icp/io/aes.c` (`CKM_AES_CCM`) | recognized, rejected (`aes-ccm` crate is 13-byte-nonce-locked) | in-crate CCM per NIST SP 800-38C (12-byte nonce, 16-byte MAC, 32-byte AAD) | **T3** |
+| cipher `aes-{128,192,256}-ccm` | `module/icp/algs/modes/ccm.c` (904 lines) + `module/icp/io/aes.c` (`CKM_AES_CCM`) | ✅ **implemented (T3)**: in-crate CCM per NIST SP 800-38C / RFC 3610 over the `aes` crate (12-byte nonce, 16-byte MAC, 32-byte AAD, MAC postfix — same iovec layout as GCM); RFC 3610 §8 vector pinned byte-for-byte, C-oracle golden vectors, 21 tests green | in-crate CCM per NIST SP 800-38C (12-byte nonce, 16-byte MAC, 32-byte AAD) | **T3** ✅ |
 | compression `zstd` (16) | `module/zstd/zfs_zstd.c` (L541/L689), `include/sys/zstd/zstd.h` (`zfs_get_hdrmeta` L156) | ✅ **wired, format fixed (T4a)**: 8-byte header + `ZSTD_f_zstd1_magicless` frame, verified against system `libzstd` by the C-oracle round-trip test (`tests/oracle/zstd_oracle_test.rs`, both directions) | (b) `no_std` decoder, (c) minimal `no_std` encoder | **T4** (T4a ✅) |
 | compression `empty` (4) | `zio_compress_table`: **NULL** compress/decompress (`module/zfs/zio_compress.c` table) | ✅ **parity pinned (T5)**: recognized, rejected in both directions — `compress_empty_rejected_both_directions` (`io/zio.rs`); the NULL/NULL row is pinned in the generated ABI table (`tests/abi/enum_tables_test.rs`) | pin the parity with a test | **T5** ✅ |
 | checksum option with `ZIO_CHECKSUM_VERIFY` (bit 8, `include/sys/zio.h` L123) | `module/zfs/dmu_objset.c` `dedup_changed_cb`; `module/zfs/zio_checksum.c` L251-269 | ✅ **fixed (T5)**: new pure 16-bit **option** decode `ZioChecksum::from_option_u16` → `ChecksumOption { checksum, verify }`; `from_u8` stays strict (the on-disk blkptr byte is 8 bits — VERIFY can never appear in it) | decode-tolerate the bit + flag | **T5** ✅ |
@@ -331,11 +332,36 @@ plumbing already carries generically.
 
 ---
 
-## 3. T3 — AES-CCM (128 / 192 / 256)
+## 3. T3 — AES-CCM (128 / 192 / 256) — ✅ **DONE**
 
 **Effort: 3–5 days. Risk: medium (CCM flag-byte and nonce traps). `no_std`: yes (pure-Rust over the `aes` crate).**
 
-### 3.1 C reference (verified) and why no crate is used
+> **✅ Done (T3 session):** `crypt.rs` implements CCM in-crate over the
+> `aes` crate — `ccm_core` / `ccm_mac` / `ccm_keystream` /
+> `ccm_b0_flags` plus `aes_ccm_encrypt/decrypt` (12-byte IV, 16-byte
+> postfix MAC, 32-byte AAD, MAC-postfix layout identical to the GCM path),
+> dispatched from `io/zio.rs` `aes_encrypt`/`aes_decrypt` via
+> `crypt.is_ccm()`. Proven by 21 tests: the **RFC 3610 §8 Packet Vector
+> #1** byte-for-byte pin (ciphertext *and* tag), `ccm_b0_flags_pinned`
+> (B0 = `0x7A` for the OpenZFS set), the
+> `ccm{128,192,256}_matches_c_oracle` golden vectors (self-checking C
+> oracle `tests/oracle/ccm_golden.c`), pipeline round-trips, tamper gates
+> and cross-cipher invariants — all green.
+>
+> ⚠️ **Verification note (keep):** the local OpenSSL build's **EVP-CCM
+> AAD path is broken** — it silently drops the AAD (with-AAD and no-AAD
+> runs produce byte-identical ciphertext *and* tag, which is impossible
+> for correct CCM; reproduced and pinned in
+> `tests/oracle/ccm_golden.c`). The oracle therefore self-checks its own
+> AAD-capable CCM against the RFC 3610 vector before emitting, and
+> cross-checks only the *no-AAD* axis against EVP. Do **not** use this
+> build's EVP-CCM with AAD as an oracle.
+>
+> ⚠️ **Plan-text correction:** the original §3.2 pin (B0 = `0xB7`) was
+> wrong; the correct flag byte for the OpenZFS set is **`0x7A`** (see the
+> corrected formula below; the code and tests were right all along).
+
+### 3.1 ✅ **Done** C reference (verified) and why no crate is used
 
 - OpenZFS runs AES-CCM through its in-tree ICP provider:
   `module/icp/algs/modes/ccm.c` (904 lines — CCM implemented over plain AES
@@ -360,14 +386,20 @@ plumbing already carries generically.
 A new `crypt_ccm` module (or a section of `crypt.rs`) implementing **CCM per
 NIST SP 800-38C**, parameterized for the OpenZFS configuration:
 
-- Nonce length 12 (L = 1-byte length field, `L-1 = 2`); MAC length 16
-  (`(M-2)/2 = 7`); AAD length 32 (`A0 = (32-2)/4 = 7`, `(A0-1) = 6`);
-  → **B0 flags byte = `0x80 | 0x30 | 0x07 = 0xB7`** (pinned by a unit test —
-  the most common CCM bug is exactly this byte).
-- CBC-MAC over `B0 ‖ B1.. ‖ AAD blocks` (AAD length as a 16-bit BE prefix per
-  the spec, index-prefixed blocks), then `S = E_K(B0) ⊕ …`, then CTR-mode
-  encryption with counter starting at 1 for the plaintext and counter 0 for
-  the MAC block.
+- Nonce length 12 → `L = 3` (3-byte payload-length field, `L' = L-1 = 2`);
+  MAC length 16 → `M' = (M-2)/2 = 7`; AAD present → `Adata = 1`.
+  **B0 flags byte = `0x40·Adata + 8·M' + L' = 0x40 | 0x38 | 0x02 = 0x7A`**
+  (NIST SP 800-38C / RFC 3610 §2.2: bit 7 reserved = 0, bit 6 `Adata`,
+  bits 5–3 `M'`, bits 2–0 `L'`) — pinned by a unit test
+  (`ccm_b0_flags_pinned`, including the no-AAD axis `0x3A` and the
+  RFC 3610 vector's `0x59` axis); the most common CCM bug is exactly this
+  byte.
+- MAC chain: `S = E_K(B0)`; then fold the AAD chain — AAD block 0 is
+  `[2-byte BE AAD length][first 14 AAD bytes]`, continuation blocks hold 16
+  AAD bytes each — and then the payload blocks (last partial block
+  zero-padded), each XOR-folded into `S` over the AES block cipher;
+  `MAC = (E_K(cb0) ⊕ S)[:M]`; payload ciphertext = `PT ⊕ E_K(cb1) ⊕
+  E_K(cb2) ⊕ …`.
 - Build over the existing `aes` crate (`aead::cipher::BlockCipher`), ~250–400
   lines, `no_std`, `Send + Sync` (stateless per-call, like the GCM path).
 - Expose `aes_ccm_encrypt(plaintext, key /*16/24/32*/, iv /*12*/, aad /*32*/)
@@ -394,8 +426,11 @@ NIST SP 800-38C**, parameterized for the OpenZFS configuration:
   nonce, 32-byte AAD, 16-byte MAC; all three key sizes; a few IV/pt lengths)
   and emits `ciphertext||mac` hex — pin as `ccm_matches_c_oracle` golden
   vectors. This exercises the *exact C code the kernel loads*.
-- **Flag-byte / parameter pinning:** B0 = `0xB7` for (L=3, A0=7, M=16); a
-  deliberately-wrong B0 (e.g. `0x97`) must produce a *different* (and
+- **Flag-byte / parameter pinning:** B0 = `0x7A` for the OpenZFS set
+  (L=3, AAD present, M=16; `0x40 + 8·7 + 2`), B0 = `0x59` for the
+  RFC 3610 vector axis (L=2, AAD present, M=8), B0 = `0x3A` for the no-AAD
+  axis (L=3, M=16) — all pinned in `ccm_b0_flags_pinned`; a
+  deliberately-wrong B0 (e.g. `0xB7`) must produce a *different* (and
   failing) MAC — a regression tripwire on the most common CCM bug.
 - **Pipeline:** ZIO round-trip with each of `Aes128Ccm`/`Aes192Ccm`/
   `Aes256Ccm` (AAD = `auth_buf`, MAC postfix layout identical to GCM —
@@ -676,7 +711,7 @@ end in `_matches_c_oracle` (existing convention in `chksum`).
 | 2 | ✅ **T1** fletcher2/zilog/zilog2/noparity (+label/gang_header) | 1–2 days | **done**: 2-lane u64 fletcher-2 port + embedded-trailer + noparity paths, C-oracle golden vectors, all gates green |
 | 3 | ✅ **T2** AES-192-GCM | ~1 day | **done**: generic `AesGcm<aes::Aes192, U12>` alias + 24-byte key path; NIST vector (two-implementation-verified) + C-oracle golden + pipeline round-trip/tamper + cross-cipher invariants, all gates green |
 | 4 | ✅ **T5** `ZIO_CHECKSUM_VERIFY` + `empty` pin + ABI table | 1–2 days | **done**: 16-bit option decode (`from_option_u16` + `ChecksumOption`), `empty` rejection pinned both directions, `data/zio-enum-tables.json` + `tests/abi/enum_tables_test.rs` golden test, `check-data` green |
-| 5 | **T3** AES-CCM 128/192/256 | 3–5 days | Spec port + ICP oracle; the largest *cipher* item |
+| 5 | ✅ **T3** AES-CCM 128/192/256 | 3–5 days | **done**: in-crate CCM over the `aes` crate (RFC 3610 §8 vector byte-for-byte, self-checking C-oracle golden vectors, 21 tests green); note the §3 verification finding — the local OpenSSL build's EVP-CCM AAD path is broken and was excluded from oracle duty |
 | 6 | **T4b/T4c** `no_std` zstd decoder (+ minimal encoder) | 1–2 weeks | Long pole; decision-gated (fork vs. port); lands last, feature-gated until green |
 
 **Total: ~2.5–5 weeks** (a focused single engineer, test-first). Steps 1–4
@@ -690,7 +725,7 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
 | Risk | Impact | Mitigation |
 |---|---|---|
 | **zstd header drift across OpenZFS versions** (the 4 legacy bitfield layouts exist precisely because it drifted once) | a future release stores yet another layout → our reader rejects real blocks | port `zfs_get_hdrmeta` **exactly** (all 4 cases); pin all 4 as golden vectors; the reader is a superset — adding case 5 later is additive |
-| **CCM flag byte / nonce traps** (B0 `0xB7`; 12- vs 13-byte nonce) | silent wrong ciphertext or MAC — exactly the class of bug that makes a *valid-looking* parity test pass by accident | NIST CAVS vectors (layer 1) + ICP C-oracle (layer 2) + explicit B0 unit test; the `aes-ccm` crate stays *out* (13-byte-nonce-locked) and its exclusion is documented in `crypt.rs` |
+| **CCM flag byte / nonce traps** (B0 `0x7A`; 12- vs 13-byte nonce) | silent wrong ciphertext or MAC — exactly the class of bug that makes a *valid-looking* parity test pass by accident | ✅ **done (T3):** RFC 3610 §8 vector pinned byte-for-byte (ciphertext + tag) + `ccm_b0_flags_pinned` + C-oracle golden vectors; the `aes-ccm` crate stays *out* (13-byte-nonce-locked) and its exclusion is documented in `crypt.rs` |
 | **`aes-ccm`/`aes-gcm` crate interface assumptions** (the "no 192-bit variant" claim that proved stale) | over-rejection of implementable options | re-verify every "rejected because the crate can't" claim against the actual registry source (this plan did, for T2/T3) and record the verified interface in the module docs |
 | **zstd fork (Option A) license/audit failure** | schedule slip on T4b | the gate is a 2–3-day spike with a hard fallback (Option B); both options share the same acceptance tests, so the slip costs time, not rework |
 | **fletcher2/zilog are legacy (read-path in practice)** | low test coverage in the wild | they are cheap; the C unit-test vectors, the C-oracle golden vectors (19 sizes, both variants) and the lane-semantics tests make a wrong port impossible to ship (the originally-planned fletcher2⊂fletcher4 invariant was dropped — it was false, see §1.1/§1.3); live-C interop (layer 5) covers the real-pool case |
@@ -704,10 +739,11 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
 
 - `cargo test` green for the workspace (std build) **and**
   `cargo test --features zstd` green (the T4a format + T4b/4c codec tests).
-- `cargo check --features no_std` compiles **warning-clean** — and after
-  T1/T2/T3 land, those algorithms are available in the `no_std` build (they
-  must be; that is the point of the plan). zstd stays feature-gated until
-  T4b/4c.
+- `cargo check --features no_std` compiles **warning-clean** — and with
+  T1/T2/T3 **landed**, the checksums and ciphers (fletcher2/zilog/zilog2/
+  noparity, AES-192-GCM, AES-128/192/256-CCM) are available in the `no_std`
+  build (they must be; that is the point of the plan). zstd stays
+  feature-gated until T4b/4c.
 - `make golden` (new) regenerates the C-oracle golden modules with **no diff**
   (the CI hook, `check-data`-style `git diff --exit-code`).
 - The `tests/parity` interop matrix (§6 layer 5) passes for every newly

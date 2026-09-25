@@ -19,8 +19,10 @@
 //!   nonce and does not match OpenZFS's 12-byte nonce, rule #4). OpenZFS
 //!   runs CCM with a **12-byte nonce** (`q = 3`), a 32-byte AAD and a
 //!   **16-byte postfix MAC** — the same on-disk layout as GCM. The core is
-//!   byte-pinned against the RFC 3610 §8 published vector and cross-checked
-//!   against OpenSSL EVP CCM (`tests/oracle/ccm_golden.c`).
+//!   byte-pinned against the RFC 3610 §8 published vector; the no-AAD axis
+//!   is cross-checked against OpenSSL EVP CCM (`tests/oracle/ccm_golden.c`
+//!   — this local OpenSSL build's EVP-CCM *AAD* path silently drops the
+//!   AAD, so it is never used as an oracle for AAD-bound vectors).
 //! - **Key derivation** (HKDF-SHA512, HMAC-SHA512) is provided via the
 //!   `hkdf` + `hmac` + `sha2` `no_std` crates, mirroring OpenZFS
 //!   `hkdf_sha512` / `SUN_CKM_SHA512_HMAC`.
