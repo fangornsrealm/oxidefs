@@ -7144,12 +7144,12 @@
     },
     {
       "name": "icp_aes_impl",
-      "param_type": "icp_aes_impl_set",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/icp/algs/aes/aes_impl.c",
       "line": 440,
       "module": "zfs",
-      "perm": "",
+      "perm": "0644",
       "description": "Select aes implementation.",
       "setfunc": "icp_aes_impl_set",
       "getfunc": "icp_aes_impl_get",
@@ -7158,22 +7158,26 @@
     },
     {
       "name": "icp_gcm_avx_chunk_size",
-      "param_type": "icp_gcm_avx_set_chunk_size",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/icp/algs/modes/gcm.c",
       "line": 1730,
       "module": "zfs",
+      "perm": "0644",
+      "description": "How many bytes to process while owning the FPU",
       "setfunc": "icp_gcm_avx_set_chunk_size",
-      "var": "icp_gcm_avx_chunk_size"
+      "getfunc": "param_get_uint",
+      "var": "gcm_avx_chunk_size",
+      "default": "((32 * 1024) / GCM_AVX_MIN_DECRYPT_BYTES) * GCM_AVX_MIN_DECRYPT_BYTES"
     },
     {
       "name": "icp_gcm_impl",
-      "param_type": "icp_gcm_impl_set",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/icp/algs/modes/gcm.c",
       "line": 991,
       "module": "zfs",
-      "perm": "",
+      "perm": "0644",
       "description": "Select gcm implementation.",
       "setfunc": "icp_gcm_impl_set",
       "getfunc": "icp_gcm_impl_get",
@@ -7849,6 +7853,7 @@
       "line": 61,
       "module": "spl",
       "perm": "0644",
+      "description": "Maximum size in bytes for a kmem_alloc()",
       "var": "spl_kmem_alloc_max",
       "default": "(KMALLOC_MAX_SIZE >> 2)"
     },
@@ -7860,6 +7865,7 @@
       "line": 46,
       "module": "spl",
       "perm": "0644",
+      "description": "Warning threshold in bytes for a kmem_alloc()",
       "var": "spl_kmem_alloc_warn",
       "default": "MIN(16 * PAGE_SIZE, 64 * 1024)"
     },
@@ -7871,6 +7877,7 @@
       "line": 97,
       "module": "spl",
       "perm": "0444",
+      "description": "Number of spl_kmem_cache threads",
       "var": "spl_kmem_cache_kmem_threads",
       "default": "4"
     },
@@ -7882,6 +7889,7 @@
       "line": 67,
       "module": "spl",
       "perm": "0444",
+      "description": "Default magazine size (2-256), set automatically (0)",
       "var": "spl_kmem_cache_magazine_size",
       "default": "0"
     },
@@ -7917,6 +7925,7 @@
       "line": 88,
       "module": "spl",
       "perm": "0644",
+      "description": "Objects less than N bytes use the Linux slab",
       "var": "spl_kmem_cache_slab_limit",
       "default": "SPL_MAX_KMEM_ORDER_NR_PAGES * PAGE_SIZE"
     },
@@ -7934,23 +7943,27 @@
     },
     {
       "name": "spl_schedule_hrtimeout_slack_us",
-      "param_type": "param_set_hrtimeout_slack",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/os/linux/spl/spl-condvar.c",
       "line": 60,
       "module": "spl",
+      "perm": "0644",
+      "description": "schedule_hrtimeout_range() delta/slack value in us, default(0)",
       "setfunc": "param_set_hrtimeout_slack",
+      "getfunc": "param_get_uint",
       "var": "spl_schedule_hrtimeout_slack_us",
       "default": "0"
     },
     {
       "name": "spl_taskq_kick",
-      "param_type": "param_set_taskq_kick",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/os/linux/spl/spl-taskq.c",
       "line": 1716,
       "module": "spl",
-      "perm": "",
+      "perm": "0644",
+      "description": "Write nonzero to kick stuck taskqs to spawn more threads",
       "setfunc": "param_set_taskq_kick",
       "getfunc": "param_get_uint",
       "var": "spl_taskq_kick",
@@ -7988,6 +8001,7 @@
       "line": 136,
       "module": "spl",
       "perm": "0644",
+      "description": "Allow non-default priority for taskq threads",
       "var": "spl_taskq_thread_priority",
       "default": "1"
     },
@@ -7999,6 +8013,7 @@
       "line": 141,
       "module": "spl",
       "perm": "0644",
+      "description": "Create new taskq threads after N sequential tasks",
       "var": "spl_taskq_thread_sequential",
       "default": "4"
     },
@@ -8010,6 +8025,7 @@
       "line": 127,
       "module": "spl",
       "perm": "0644",
+      "description": "Minimum idle threads exit interval for dynamic taskqs",
       "var": "spl_taskq_thread_timeout_ms",
       "default": "5000"
     },
@@ -8254,6 +8270,7 @@
       "line": 1216,
       "module": "zfs",
       "perm": "0644",
+      "description": "Toggle whether ABD allocations must be linear.",
       "var": "zfs_abd_scatter_enabled",
       "default": "B_TRUE"
     },
@@ -8265,6 +8282,7 @@
       "line": 1222,
       "module": "zfs",
       "perm": "0644",
+      "description": "Maximum order allocation used for a scatter ABD.",
       "var": "zfs_abd_scatter_max_order",
       "default": "ABD_MAX_ORDER - 1"
     },
@@ -8276,8 +8294,9 @@
       "line": 1219,
       "module": "zfs",
       "perm": "0644",
+      "description": "Minimum size of scatter allocations.",
       "var": "zfs_abd_scatter_min_size",
-      "default": "PAGE_SIZE + 1"
+      "default": "512 * 3"
     },
     {
       "name": "zfs_active_allocator",
@@ -8701,7 +8720,7 @@
       "module": "zfs",
       "scope": "zfs",
       "perm": "ZMOD_RW",
-      "description": "\\\n\t\"Select BLAKE3 implementation.\"",
+      "description": "Select BLAKE3 implementation.",
       "setfunc": "blake3_param_set",
       "getfunc": "blake3_param_get"
     },
@@ -9352,6 +9371,7 @@
       "line": 1280,
       "module": "zfs",
       "perm": "0644",
+      "description": "Percentage of length to use for the available capacity check",
       "var": "zfs_fallocate_reserve_percent",
       "default": "110"
     },
@@ -9366,7 +9386,7 @@
       "perm": "ZMOD_RW",
       "description": "Set additional debugging flags",
       "var": "zfs_flags",
-      "default": "VTOZ(vp)->z_pflags"
+      "default": "~(ZFS_DEBUG_DPRINTF | ZFS_DEBUG_SET_ERROR | ZFS_DEBUG_INDIRECT_REMAP | ZFS_DEBUG_RAIDZ_RECONSTRUCT)"
     },
     {
       "name": "zfs_fletcher_4_impl",
@@ -10046,37 +10066,43 @@
     },
     {
       "name": "zfs_qat_checksum_disable",
-      "param_type": "param_set_qat_checksum",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/os/linux/zfs/qat_crypt.c",
       "line": 627,
       "module": "zfs",
+      "perm": "0644",
       "description": "Enable/Disable QAT checksumming",
       "setfunc": "param_set_qat_checksum",
+      "getfunc": "param_get_int",
       "var": "zfs_qat_checksum_disable",
       "default": "0"
     },
     {
       "name": "zfs_qat_compress_disable",
-      "param_type": "param_set_qat_compress",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/os/linux/zfs/qat_compress.c",
       "line": 549,
       "module": "zfs",
+      "perm": "0644",
       "description": "Enable/Disable QAT compression",
       "setfunc": "param_set_qat_compress",
+      "getfunc": "param_get_int",
       "var": "zfs_qat_compress_disable",
       "default": "0"
     },
     {
       "name": "zfs_qat_encrypt_disable",
-      "param_type": "param_set_qat_encrypt",
+      "param_type": "custom",
       "is_call": true,
       "file": "module/os/linux/zfs/qat_crypt.c",
       "line": 623,
       "module": "zfs",
+      "perm": "0644",
       "description": "Enable/Disable QAT encryption",
       "setfunc": "param_set_qat_encrypt",
+      "getfunc": "param_get_int",
       "var": "zfs_qat_encrypt_disable",
       "default": "0"
     },
@@ -10596,7 +10622,7 @@
       "module": "zfs",
       "scope": "zfs",
       "perm": "ZMOD_RW",
-      "description": "\\\n\t\"Select SHA256 implementation.\"",
+      "description": "Select SHA256 implementation.",
       "setfunc": "sha256_param_set",
       "getfunc": "sha256_param_get"
     },
@@ -10609,7 +10635,7 @@
       "module": "zfs",
       "scope": "zfs",
       "perm": "ZMOD_RW",
-      "description": "\\\n\t\"Select SHA512 implementation.\"",
+      "description": "Select SHA512 implementation.",
       "setfunc": "sha512_param_set",
       "getfunc": "sha512_param_get"
     },
@@ -10647,6 +10673,7 @@
       "line": 1528,
       "module": "zfs",
       "perm": "0644",
+      "description": "Disable setuid/setgid for automounts in .zfs/snapshot",
       "var": "zfs_snapshot_no_setuid",
       "default": "0"
     },
@@ -11872,6 +11899,7 @@
       "line": 1896,
       "module": "zfs",
       "perm": "0644",
+      "description": "Process volblocksize blocks per thread",
       "var": "zvol_blk_mq_blocks_per_thread",
       "default": "8"
     },

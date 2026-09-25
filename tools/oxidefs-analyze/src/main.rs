@@ -626,70 +626,139 @@ fn extract_exports(src: &str, file: &str) -> Vec<ExportedSymbol> {
 // ─────────────────────────────────────────────────────────────────────
 
 /// Extract `module_param(_call)(name, …)` entries from a file.
+///
+/// Uses a multi-line-capable scan (matching-paren + top-level argument
+/// split) so declarations that wrap across lines parse correctly, e.g.
+///
+/// ```c
+/// module_param_call(icp_gcm_avx_chunk_size, icp_gcm_avx_set_chunk_size,
+///     param_get_uint, &gcm_avx_chunk_size, 0644);
+/// ```
+///
+/// Supported forms:
+///   `module_param(name, type, perm)`
+///   `module_param_call(name, set, get, perm)`            (NULL addr)
+///   `module_param_call(name, set, get, &var | NULL, perm)`
 fn extract_module_params(src: &str, file: &str) -> Vec<ModuleParam> {
     let cleaned = strip_block_comments(src);
-    let lines: Vec<&str> = cleaned.split('\n').collect();
     let mut out = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        let line = strip_line_comment(line).trim();
-        let (is_call, after) = if let Some(a) = line.strip_prefix("module_param_call(") {
-            (true, a)
-        } else if let Some(a) = line.strip_prefix("module_param(") {
-            (false, a)
-        } else {
-            continue;
-        };
-        let after = after.trim();
-        let first_comma = match after.find(',') {
-            Some(c) => c,
-            None => continue,
-        };
-        let name: String = after[..first_comma]
-            .trim()
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if name.is_empty() {
+    let mut from = 0usize;
+    while let Some(rel) = cleaned[from..].find("module_param") {
+        let start = from + rel;
+        // Guard against a longer identifier (`foo_module_param`).
+        if start > 0 && is_ident_char(cleaned.as_bytes()[start - 1]) {
+            from = start + "module_param".len();
             continue;
         }
-        let rest = after[first_comma + 1..].trim();
-        let second_comma = match rest.find(',') {
-            Some(c) => c,
-            None => continue,
+        let after = start + "module_param".len();
+        let is_call = cleaned[after..].starts_with("_call(");
+        let paren = if is_call {
+            after + "_call".len()
+        } else {
+            after
         };
-        let param_type = rest[..second_comma].trim().to_string();
-        let mut setfunc = None;
-        let mut getfunc = None;
-        let mut perm = None;
-        if is_call {
-            // `module_param_call(name, set, get, perm)`
-            setfunc = Some(param_type.clone());
-            let r2 = rest[second_comma + 1..].trim();
-            if let Some(c) = r2.find(',') {
-                getfunc = Some(r2[..c].trim().to_string());
-                perm = Some(clean_mode(r2[c + 1..].trim()));
+        if paren >= cleaned.len() || cleaned.as_bytes()[paren] != b'(' {
+            // Not a `module_param(` / `module_param_call(` declaration.
+            from = start + "module_param".len();
+            continue;
+        }
+        let args = match closing_paren(&cleaned, paren) {
+            Some(close) => split_top_level_args(&cleaned[paren + 1..close]),
+            None => {
+                from = start + "module_param".len();
+                continue;
             }
-        } else {
-            // `module_param(name, type, perm)`
-            perm = Some(clean_mode(rest[second_comma + 1..].trim()));
+        };
+        let line = cleaned[..start].matches('\n').count() + 1;
+        if let Some(mut p) = parse_module_param(&args, is_call, file, line) {
+            p.description = find_module_parm_desc(&cleaned, &p.name);
+            out.push(p);
         }
-        out.push(ModuleParam {
+        from = paren + 1;
+    }
+    out
+}
+
+/// Parse one raw `module_param[_call]` argument list into a `ModuleParam`
+/// (the description is filled in by the caller from `MODULE_PARM_DESC`).
+fn parse_module_param(
+    args: &[String],
+    is_call: bool,
+    file: &str,
+    line: usize,
+) -> Option<ModuleParam> {
+    let name: String = args
+        .first()?
+        .trim()
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+
+    if !is_call {
+        // `module_param(name, type, perm)` — the backing variable is `name`.
+        if args.len() != 3 {
+            return None;
+        }
+        return Some(ModuleParam {
             name: name.clone(),
-            param_type,
-            is_call,
+            param_type: args[1].trim().to_string(),
+            is_call: false,
             file: file.to_string(),
-            line: idx + 1,
+            line,
             module: module_for_path(file).to_string(),
             scope: None,
-            perm,
-            description: find_module_parm_desc(&cleaned, &name),
-            setfunc,
-            getfunc,
+            perm: Some(clean_mode(args[2].trim())),
+            description: None,
+            setfunc: None,
+            getfunc: None,
             var: Some(name),
             r#default: None,
         });
     }
-    out
+
+    // `module_param_call(name, set, get, [addr,] perm)` — custom setter, no
+    // C type.
+    let (addr, perm) = match args.len() {
+        4 => (None, args[3].trim().to_string()),
+        5 => (Some(args[3].trim()), args[4].trim().to_string()),
+        _ => return None,
+    };
+    // `&var` → that variable; `NULL` (or the 4-arg form) → fall back to the
+    // parameter name so a same-named backing variable's default still
+    // resolves (e.g. `icp_aes_impl`).
+    let var = match addr {
+        Some(a) if a.starts_with('&') => {
+            let v: String = a[1..]
+                .trim()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if v.is_empty() {
+                Some(name.clone())
+            } else {
+                Some(v)
+            }
+        }
+        _ => Some(name.clone()),
+    };
+    Some(ModuleParam {
+        name,
+        param_type: "custom".to_string(),
+        is_call: true,
+        file: file.to_string(),
+        line,
+        module: module_for_path(file).to_string(),
+        scope: None,
+        perm: Some(clean_mode(&perm)),
+        description: None,
+        setfunc: Some(args[1].trim().to_string()),
+        getfunc: Some(args[2].trim().to_string()),
+        var,
+        r#default: None,
+    })
 }
 
 /// Trim a permission token down to its digits (e.g. `0644` from `0644)`).
@@ -763,10 +832,21 @@ fn join_string_literals(s: &str) -> Option<String> {
     let mut i = 0usize;
     let mut any = false;
     while i < bytes.len() {
-        while i < bytes.len()
-            && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r')
-        {
-            i += 1;
+        // Skip inter-literal whitespace, including a C line-continuation
+        // (a backslash immediately before a newline) that ZFS uses to wrap
+        // long descriptions across lines.
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                i += 1;
+            } else if b == b'\\'
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r')
+            {
+                i += 2;
+            } else {
+                break;
+            }
         }
         if i >= bytes.len() || bytes[i] != b'"' {
             return if any { Some(out) } else { None };
@@ -986,7 +1066,10 @@ fn extract_zfs_module_params(src: &str, file: &str) -> Vec<ModuleParam> {
 /// Find a `MODULE_PARM_DESC(name, "...")` description for a raw
 /// `module_param` declaration.
 fn find_module_parm_desc(cleaned: &str, name: &str) -> Option<String> {
-    let needle = format!("MODULE_PARM_DESC({}, ", name);
+    // The comma immediately after the name disambiguates from longer
+    // parameter names; do not require a specific following space so that
+    // descriptions wrapped onto the next line are still found.
+    let needle = format!("MODULE_PARM_DESC({},", name);
     let mut from = 0usize;
     while let Some(rel) = cleaned[from..].find(&needle) {
         let start = from + rel + needle.len();
@@ -1084,6 +1167,13 @@ fn is_definition_site(cleaned: &str, pos: usize) -> bool {
     words.iter().any(|w| TYPE_WORDS.contains(w))
 }
 
+/// Collapse runs of whitespace to single spaces. C initializers are
+/// whitespace-insensitive, so this keeps multi-line initializers tidy in
+/// the JSON without changing their value.
+fn normalize_ws(s: &str) -> String {
+    s.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Given the start of a definition-site variable name, capture its
 /// initializer: `= <expr>` (returned verbatim) or a bare `;` (C
 /// zero-initialization, returned as an empty string).
@@ -1102,7 +1192,7 @@ fn definition_initializer(cleaned: &str, pos: usize, var_len: usize) -> Option<S
         b';' => Some(String::new()),
         b'=' if i + 1 < bytes.len() && bytes[i + 1] != b'=' => {
             let end = scan_to_statement_end(bytes, i + 1)?;
-            Some(cleaned[i + 1..end].trim().to_string())
+            Some(normalize_ws(cleaned[i + 1..end].trim()))
         }
         _ => None,
     }
@@ -1159,17 +1249,39 @@ fn find_default_in(cleaned: &str, var: &str) -> Option<String> {
 }
 
 /// Resolve the default values of a set of tunable variables across all
-/// sources (first definition, in file order, wins).
-fn resolve_defaults(vars: &HashSet<String>, cleaned_sources: &[String]) -> HashMap<String, String> {
+/// sources. For each variable, the file where the parameter is *declared*
+/// (the preferred file) is searched first, then the remaining sources in
+/// file order (preserving the cross-file behavior for parameters whose
+/// backing variable is defined elsewhere, e.g. a platform-split
+/// declaration).
+fn resolve_defaults(
+    vars: &HashSet<String>,
+    preferred: &HashMap<String, String>,
+    cleaned: &[(String, String)],
+) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::new();
     let mut sorted: Vec<&String> = vars.iter().collect();
     sorted.sort();
     for var in sorted {
-        for src in cleaned_sources {
-            if let Some(init) = find_default_in(src, var) {
-                out.insert(var.clone(), init);
-                break;
+        let mut init = None;
+        if let Some(pref) = preferred.get(var) {
+            for (f, src) in cleaned {
+                if f == pref {
+                    init = find_default_in(src, var);
+                    break;
+                }
             }
+        }
+        if init.is_none() {
+            for (_, src) in cleaned {
+                if let Some(d) = find_default_in(src, var) {
+                    init = Some(d);
+                    break;
+                }
+            }
+        }
+        if let Some(d) = init {
+            out.insert(var.clone(), d);
         }
     }
     out
@@ -1271,10 +1383,23 @@ fn analyze(cli: &Cli) -> Result<()> {
     let mut tunables: Vec<ModuleParam> = best.into_values().collect();
     tunables.sort_by(|a, b| a.name.cmp(&b.name));
 
-    // Resolve default (initial) values from the C definitions.
+    // Resolve default (initial) values from the C definitions. Each
+    // parameter's own declaration file is searched first (so a
+    // platform-split declaration like `zfs_flags` picks up its own
+    // platform's initializer rather than the first one in file order),
+    // then the remaining sources in file order.
     let vars: HashSet<String> = tunables.iter().filter_map(|p| p.var.clone()).collect();
-    let cleaned_sources: Vec<String> = srcs.iter().map(|(_, s)| strip_block_comments(s)).collect();
-    let defaults = resolve_defaults(&vars, &cleaned_sources);
+    let mut preferred: HashMap<String, String> = HashMap::new();
+    for p in &tunables {
+        if let Some(v) = p.var.clone() {
+            preferred.entry(v).or_insert_with(|| p.file.clone());
+        }
+    }
+    let cleaned: Vec<(String, String)> = srcs
+        .iter()
+        .map(|(rel, s)| (rel.clone(), strip_block_comments(s)))
+        .collect();
+    let defaults = resolve_defaults(&vars, &preferred, &cleaned);
     for p in tunables.iter_mut() {
         if p.r#default.is_none() {
             let key = p.var.clone().unwrap_or_else(|| p.name.clone());
@@ -1415,8 +1540,51 @@ mod tests {
         assert_eq!(out[0].name, "zfs_debug");
         assert_eq!(out[0].param_type, "int");
         assert!(!out[0].is_call);
+        assert_eq!(out[0].perm.as_deref(), Some("0644"));
+        assert_eq!(out[0].var.as_deref(), Some("zfs_debug"));
         assert_eq!(out[1].name, "zfs_feature");
         assert!(out[1].is_call);
+        assert_eq!(out[1].param_type, "custom");
+        assert_eq!(out[1].perm.as_deref(), Some("0644"));
+        assert_eq!(out[1].setfunc.as_deref(), Some("zfs_set"));
+        assert_eq!(out[1].getfunc.as_deref(), Some("zfs_get"));
+        // A `NULL`-address `module_param_call` keeps the parameter name as the
+        // backing-variable guess so a same-named default can still resolve.
+        assert_eq!(out[1].var.as_deref(), Some("zfs_feature"));
+    }
+
+    #[test]
+    fn extract_module_params_multiline_call_with_var() {
+        // A declaration that wraps across lines, with a `&var` address — the
+        // parser must capture set/get functions, perm, and the backing var.
+        let src = "module_param_call(icp_gcm_avx_chunk_size, icp_gcm_avx_set_chunk_size,\n\
+                   param_get_uint, &gcm_avx_chunk_size, 0644);\n\
+                   MODULE_PARM_DESC(icp_gcm_avx_chunk_size,\n\t\"How many bytes\");\n";
+        let out = extract_module_params(src, "module/icp/algs/modes/gcm.c");
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.name, "icp_gcm_avx_chunk_size");
+        assert!(p.is_call);
+        assert_eq!(p.param_type, "custom");
+        assert_eq!(p.setfunc.as_deref(), Some("icp_gcm_avx_set_chunk_size"));
+        assert_eq!(p.getfunc.as_deref(), Some("param_get_uint"));
+        assert_eq!(p.perm.as_deref(), Some("0644"));
+        assert_eq!(p.var.as_deref(), Some("gcm_avx_chunk_size"));
+        assert_eq!(p.description.as_deref(), Some("How many bytes"));
+    }
+
+    #[test]
+    fn join_string_literals_allows_line_continuation() {
+        // ZFS wraps long descriptions with a backslash at end-of-line before
+        // the literal; the leading continuation must be skipped.
+        assert_eq!(
+            join_string_literals("\\\n\"Select SHA256 implementation.\"").as_deref(),
+            Some("Select SHA256 implementation.")
+        );
+        // A plain concatenated run still works.
+        assert_eq!(join_string_literals("\"a \" \"b\"").as_deref(), Some("a b"));
+        // A bare identifier is not a string literal.
+        assert_eq!(join_string_literals("FOO_BAR"), None);
     }
 
     #[test]
@@ -1554,20 +1722,52 @@ ZFS_MODULE_PARAM_CALL(zfs_arc, zfs_arc_, min, param_set_arc_min,
 
     #[test]
     fn resolve_defaults_finds_initializers() {
-        let srcs = vec![
-            "int unused;\nstatic int zfs_a = 3;\n".to_string(),
-            "uint_t zfs_b;\n".to_string(),
-            "int zfs_c = 1 + 2;\n".to_string(),
+        let cleaned = vec![
+            (
+                "f_a.c".to_string(),
+                "int unused;\nstatic int zfs_a = 3;\n".to_string(),
+            ),
+            ("f_b.c".to_string(), "uint_t zfs_b;\n".to_string()),
+            ("f_c.c".to_string(), "int zfs_c = 1 + 2;\n".to_string()),
         ];
         let vars: HashSet<String> = ["zfs_a", "zfs_b", "zfs_c", "zfs_missing"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let d = resolve_defaults(&vars, &srcs);
+        let preferred = HashMap::new();
+        let d = resolve_defaults(&vars, &preferred, &cleaned);
         assert_eq!(d.get("zfs_a").map(String::as_str), Some("3"));
         assert_eq!(d.get("zfs_b").map(String::as_str), Some(""));
         assert_eq!(d.get("zfs_c").map(String::as_str), Some("1 + 2"));
         assert!(!d.contains_key("zfs_missing"));
+    }
+
+    #[test]
+    fn resolve_defaults_prefers_the_declarations_file() {
+        // A shadow definition in another file must not win over the variable's
+        // initializer in the file where the parameter is declared.
+        let cleaned = vec![
+            (
+                "shadow.c".to_string(),
+                "int zfs_flags = VTOZ(vp)->z_pflags;\n".to_string(),
+            ),
+            (
+                "spa.c".to_string(),
+                "int zfs_flags = ~(A | B | C);\n".to_string(),
+            ),
+        ];
+        let vars: HashSet<String> = ["zfs_flags".to_string()].into_iter().collect();
+        let mut preferred = HashMap::new();
+        preferred.insert("zfs_flags".to_string(), "spa.c".to_string());
+        let d = resolve_defaults(&vars, &preferred, &cleaned);
+        assert_eq!(d.get("zfs_flags").map(String::as_str), Some("~(A | B | C)"));
+
+        // Without a preferred file, the first definition in file order wins.
+        let d2 = resolve_defaults(&vars, &HashMap::new(), &cleaned);
+        assert_eq!(
+            d2.get("zfs_flags").map(String::as_str),
+            Some("VTOZ(vp)->z_pflags")
+        );
     }
 
     #[test]
