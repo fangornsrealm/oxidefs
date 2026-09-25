@@ -34,6 +34,7 @@ log = { workspace = true }
 sha2 = { workspace = true }
 lz4_flex = { workspace = true }
 zstd-pure-rs = { workspace = true, optional = true }
+aes = { workspace = true }
 aes-gcm = { workspace = true }
 hmac = { workspace = true }
 hkdf = { workspace = true }

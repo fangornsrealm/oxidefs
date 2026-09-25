@@ -6,14 +6,13 @@
 //!
 //! - The **full option surface** is known and recognized (every `enum
 //!   zio_encrypt` value is representable and decodable from the raw C value).
-//! - **AES-128/256-GCM is implemented** (rule #10) behind the transform
+//! - **AES-128/192/256-GCM is implemented** (rule #10) behind the transform
 //!   slot, via the `aes-gcm` `no_std` crate. OpenZFS runs AES-GCM with a
 //!   **12-byte IV** and a **16-byte postfix MAC**, which matches the `aes-gcm`
-//!   `Aes128/256Gcm` ciphers (`U12` nonce, `U16` tag) exactly —
-//!   byte-compatible in both directions (rule #4).
-//!   **AES-192-GCM is recognized but rejected:** `aes-gcm 0.10` ships only the
-//!   128- and 256-bit ciphers (no 192-bit variant), so there is no `no_std`
-//!   `Aes192Gcm` to drop in (rule #4).
+//!   ciphers (`U12` nonce, `U16` tag) exactly — byte-compatible in both
+//!   directions (rule #4). AES-192 uses the `aes-gcm` *generic* `AesGcm`
+//!   struct with `aes::Aes192` (24-byte key) — the `Aes128Gcm` / `Aes256Gcm`
+//!   aliases are merely `AesGcm<Aes128/Aes256, U12>`.
 //! - **AES-CCM (128/192/256) is recognized but rejected.** OpenZFS CCM uses a
 //!   12-byte nonce (`ZIO_DATA_IV_LEN`), but the `aes-ccm` `no_std` crate is
 //!   fixed to a **13-byte** nonce — not byte-compatible (rule #4), so it is
@@ -43,10 +42,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha512;
+
+/// AES-192-GCM — the `aes-gcm` **generic** cipher over `aes::Aes192`
+/// (24-byte key), `U12` nonce, `U16` tag: interface-identical to the
+/// `Aes128Gcm` / `Aes256Gcm` aliases (which are just
+/// `AesGcm<Aes128/Aes256, U12>`). `no_std`-safe.
+pub type Aes192Gcm = AesGcm<aes::Aes192, aes::cipher::consts::U12>;
 
 // ─────────────────────────────────────────────────────────────────────
 // Constants (`include/sys/zio_crypt.h`, `include/sys/fs/zfs.h`)
@@ -130,8 +135,8 @@ pub enum ZioCrypt {
     Aes256Ccm = 5,
     /// **AES-128-GCM (implemented — `aes-gcm` `no_std` crate, rule #10).**
     Aes128Gcm = 6,
-    /// AES-192-GCM (known; not implemented — rejected, no `no_std` 192-bit
-    /// `aes-gcm` cipher, rule #4).
+    /// **AES-192-GCM (implemented — `aes-gcm` `no_std` crate, rule #10;**
+    /// `AesGcm<aes::Aes192, U12>`, 24-byte key).
     Aes192Gcm = 7,
     /// **AES-256-GCM (implemented — `aes-gcm` `no_std` crate, rule #10; the
     /// pool default).**
@@ -179,16 +184,16 @@ impl ZioCrypt {
     }
 
     /// Returns `true` if a transform for this option is **implemented**
-    /// (rule #10): `Off` is a no-op, and AES-128/256-GCM are backed by the
-    /// `aes-gcm` `no_std` crate. AES-CCM (nonce-length parity) and AES-192-GCM
-    /// (no `no_std` 192-bit cipher) are recognized but rejected; `Inherit` /
-    /// `On` resolve via [`ZIO_CRYPT_ON_VALUE`] before dispatch, so they are not
-    /// "implemented" on their own.
+    /// (rule #10): `Off` is a no-op, and AES-128/192/256-GCM are backed by
+    /// the `aes-gcm` `no_std` crate. AES-CCM (nonce-length parity) is
+    /// recognized but rejected; `Inherit` / `On` resolve via
+    /// [`ZIO_CRYPT_ON_VALUE`] before dispatch, so they are not "implemented"
+    /// on their own.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            ZioCrypt::Off | ZioCrypt::Aes128Gcm | ZioCrypt::Aes256Gcm
+            ZioCrypt::Off | ZioCrypt::Aes128Gcm | ZioCrypt::Aes192Gcm | ZioCrypt::Aes256Gcm
         )
     }
 
@@ -354,8 +359,20 @@ pub fn aes_gcm_encrypt(
                 )
                 .map_err(|_| CryptoError::Crypto)
         }
-        // AES-192-GCM + all CCM variants: recognized, not wired (no `no_std`
-        // 192-bit AES-GCM cipher; CCM nonce parity).
+        ZioCrypt::Aes192Gcm => {
+            let cipher = Aes192Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            let nonce = Nonce::<Aes192Gcm>::from_slice(iv);
+            cipher
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: plaintext,
+                        aad,
+                    },
+                )
+                .map_err(|_| CryptoError::Crypto)
+        }
+        // All CCM variants: recognized, not wired (nonce-length parity).
         _ => Err(CryptoError::UnsupportedCipher),
     }
 }
@@ -404,7 +421,20 @@ pub fn aes_gcm_decrypt(
                 )
                 .map_err(|_| CryptoError::InvalidTag)
         }
-        // AES-192-GCM + all CCM variants: recognized, not wired (see above).
+        ZioCrypt::Aes192Gcm => {
+            let cipher = Aes192Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+            let nonce = Nonce::<Aes192Gcm>::from_slice(iv);
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
+                .map_err(|_| CryptoError::InvalidTag)
+        }
+        // All CCM variants: recognized, not wired (see above).
         _ => Err(CryptoError::UnsupportedCipher),
     }
 }
@@ -527,9 +557,9 @@ mod tests {
     fn crypto_implemented_set() {
         assert!(ZioCrypt::Off.is_implemented());
         assert!(ZioCrypt::Aes128Gcm.is_implemented());
+        assert!(ZioCrypt::Aes192Gcm.is_implemented());
         assert!(ZioCrypt::Aes256Gcm.is_implemented());
-        // CCM is recognized but rejected (nonce-length parity); AES-192-GCM is
-        // recognized but rejected (no `no_std` 192-bit `aes-gcm` cipher);
+        // CCM is recognized but rejected (nonce-length parity);
         // On/Inherit are resolution markers, not implementations.
         for c in [
             ZioCrypt::Inherit,
@@ -537,7 +567,6 @@ mod tests {
             ZioCrypt::Aes128Ccm,
             ZioCrypt::Aes192Ccm,
             ZioCrypt::Aes256Ccm,
-            ZioCrypt::Aes192Gcm,
         ] {
             assert!(
                 !c.is_implemented(),
@@ -664,9 +693,10 @@ mod tests {
     }
 
     #[test]
-    fn gcm_128_roundtrip() {
+    fn gcm_128_192_256_roundtrip() {
         for (crypt, klen) in [
             (ZioCrypt::Aes128Gcm, 16usize),
+            (ZioCrypt::Aes192Gcm, 24usize),
             (ZioCrypt::Aes256Gcm, 32usize),
         ] {
             let key = (0..klen).map(|i| i as u8).collect::<Vec<u8>>();
@@ -683,20 +713,143 @@ mod tests {
     }
 
     #[test]
-    fn aes192_gcm_is_rejected() {
-        // AES-192-GCM has no `no_std` `aes-gcm` cipher, so both directions are
-        // rejected (rule #4 / #6), not misread.
+    fn gcm_nist_vector_aes192() {
+        // NIST SP 800-38D GCM test set (McGrew–Viega), AES-192 case 8:
+        // all-zero key / IV / plaintext, no AAD. The vector was
+        // cross-checked against two independent vetted implementations
+        // (OpenSSL 3.6.4 EVP and PyCA `cryptography 50.0.1`) before
+        // pinning. Proves the 24-byte-key axis of the `aes` crate against
+        // the reference vectors (the `Aes128/256Gcm` paths are pinned the
+        // same way by the CAVS `ExtIV256` vectors above).
         let key = [0u8; 24];
-        let iv = [7u8; 12];
+        let iv = [0u8; 12];
+        let pt = [0u8; 16];
+        let expected_ct = [
+            0x98, 0xe7, 0x24, 0x7c, 0x07, 0xf0, 0xfe, 0x41, 0x1c, 0x26, 0x7e, 0x43, 0x84, 0xb0,
+            0xf6, 0x00,
+        ];
+        let expected_tag = [
+            0x2f, 0xf5, 0x8d, 0x80, 0x03, 0x39, 0x27, 0xab, 0x8e, 0xf4, 0xd4, 0x58, 0x75, 0x14,
+            0xf0, 0xfb,
+        ];
+
+        let cipher =
+            aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &key, &iv, b"", &pt).expect("gcm encrypt");
+        assert_eq!(cipher.len(), 16 + 16);
+        assert_eq!(&cipher[..16], &expected_ct[..]);
+        assert_eq!(&cipher[16..], &expected_tag[..]);
+
+        let plain =
+            aes_gcm_decrypt(ZioCrypt::Aes192Gcm, &key, &iv, b"", &cipher).expect("gcm decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn aes192_gcm_matches_c_oracle() {
+        // Golden vector pinned from the C oracle `tests/oracle/aes192_gcm_golden.c`
+        // (OpenSSL EVP `EVP_aes_192_gcm` with the exact OpenZFS parameter set:
+        // 24-byte key, 12-byte IV, 32-byte AAD, 16-byte postfix MAC — the
+        // standard `CKM_AES_GCM` mechanism `module/icp/io/aes.c` issues),
+        // cross-checked against an independent implementation (PyCA
+        // `cryptography 50.0.1`) before pinning.
+        let key: [u8; 24] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        ];
+        let iv = [1u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/aes192_gcm_512.hex");
+        // `expected` = hex-decoded `ciphertext || tag` (512 + 16 bytes).
+        let expected = hex_decode(expected).expect("oracle hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &key, &iv, &aad, &pt).expect("gcm encrypt");
+        assert_eq!(cipher, expected, "AES-192-GCM must match the C oracle");
+
+        let plain =
+            aes_gcm_decrypt(ZioCrypt::Aes192Gcm, &key, &iv, &aad, &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn gcm_cross_cipher_key_sizes_differ() {
+        // Sanity: with identical (key-prefix, IV, AAD, pt) the three key sizes
+        // must produce *different* ciphertexts — a copy-paste bug where all
+        // aliases silently point at the same cipher would pass the
+        // single-size tests but fail this.
+        let iv = [0x33u8; 12];
+        let aad = b"aad";
+        let pt = b"cross cipher";
+        let c128 = aes_gcm_encrypt(ZioCrypt::Aes128Gcm, &[0u8; 16], &iv, aad, pt).unwrap();
+        let c192 = aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &[0u8; 24], &iv, aad, pt).unwrap();
+        let c256 = aes_gcm_encrypt(ZioCrypt::Aes256Gcm, &[0u8; 32], &iv, aad, pt).unwrap();
+        assert_ne!(c128, c192, "AES-128 vs AES-192 must differ");
+        assert_ne!(c192, c256, "AES-192 vs AES-256 must differ");
+        assert_ne!(c128, c256, "AES-128 vs AES-256 must differ");
+    }
+
+    #[test]
+    fn aes192_gcm_key_and_iv_size_gates() {
+        // A mis-sized key (16 / 32 bytes instead of 24) or IV must be
+        // rejected, not misread.
+        let iv = [0u8; 12];
         let pt = b"data";
         assert_eq!(
-            aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &key, &iv, b"aad", pt).unwrap_err(),
-            CryptoError::UnsupportedCipher
+            aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &[0u8; 16], &iv, b"aad", pt).unwrap_err(),
+            CryptoError::BadKey
         );
         assert_eq!(
-            aes_gcm_decrypt(ZioCrypt::Aes192Gcm, &key, &iv, b"aad", pt).unwrap_err(),
-            CryptoError::UnsupportedCipher
+            aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &[0u8; 32], &iv, b"aad", pt).unwrap_err(),
+            CryptoError::BadKey
         );
+        let key = [0u8; 24];
+        assert_eq!(
+            aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &key, &[0u8; 11], b"aad", pt).unwrap_err(),
+            CryptoError::BadIv
+        );
+        assert_eq!(
+            aes_gcm_decrypt(ZioCrypt::Aes192Gcm, &key, &[0u8; 13], b"aad", pt).unwrap_err(),
+            CryptoError::BadIv
+        );
+    }
+
+    #[test]
+    fn hkdf_derives_24_byte_key() {
+        // The OpenZFS data-key derivation must produce the *cipher's* key
+        // length: 24 bytes for AES-192 (16 / 32 for AES-128 / 256).
+        let master = (0..32u8).collect::<Vec<u8>>();
+        let salt = [0x11u8; 8];
+        for (klen, name) in [
+            (16usize, "aes-128"),
+            (24usize, "aes-192"),
+            (32usize, "aes-256"),
+        ] {
+            let dk = derive_data_key(&master, &salt, klen).expect("derive");
+            assert_eq!(dk.len(), klen, "{} key length", name);
+        }
+        // A 24-byte derived key must actually drive AES-192-GCM end-to-end.
+        let dk = derive_data_key(&master, &salt, 24).unwrap();
+        let iv = [0x42u8; 12];
+        let pt = b"hkdf 24-byte key round trip";
+        let cipher = aes_gcm_encrypt(ZioCrypt::Aes192Gcm, &dk, &iv, b"aad", pt).unwrap();
+        let plain = aes_gcm_decrypt(ZioCrypt::Aes192Gcm, &dk, &iv, b"aad", &cipher).unwrap();
+        assert_eq!(plain, pt);
+    }
+
+    fn hex_decode(s: &[u8]) -> Option<Vec<u8>> {
+        let t = core::str::from_utf8(s).ok()?.trim();
+        let mut out = Vec::with_capacity(t.len() / 2);
+        let b = t.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let hi = (b[i] as char).to_digit(16)?;
+            let lo = (b[i + 1] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 2;
+        }
+        Some(out)
     }
 
     #[test]

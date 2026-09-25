@@ -949,8 +949,8 @@ impl Zio {
             ZioCrypt::Off => return Ok(()),
             ZioCrypt::Inherit | ZioCrypt::On => ZIO_CRYPT_ON_VALUE,
             c if c.is_implemented() => c,
-            // AES-CCM / AES-192-GCM: recognized, rejected (parity-blocked,
-            // §5/§8) — never misread.
+            // AES-CCM: recognized, rejected (nonce-length parity, §8) —
+            // never misread.
             _ => return Err(ZioError::Io),
         };
         match dir {
@@ -2467,11 +2467,15 @@ mod tests {
     }
 
     #[test]
-    fn ccm_and_aes192_gcm_rejected() {
+    fn ccm_rejected() {
         let mem = MockExecutor::new(528);
-        // Recognized, but not wired: CCM (nonce-length parity) and AES-192-GCM
-        // (no `no_std` cipher) must be rejected, never misread.
-        for crypt in [ZioCrypt::Aes256Ccm, ZioCrypt::Aes192Gcm] {
+        // Recognized, but not wired: AES-CCM (nonce-length parity, §8)
+        // must be rejected, never misread.
+        for crypt in [
+            ZioCrypt::Aes128Ccm,
+            ZioCrypt::Aes192Ccm,
+            ZioCrypt::Aes256Ccm,
+        ] {
             let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
             w.set_size(512);
             w.set_offset(0);
@@ -2547,6 +2551,88 @@ mod tests {
             ZioError::Ok,
             "the 16-byte-key AES-128-GCM path must round-trip"
         );
+    }
+
+    #[test]
+    fn aes192_gcm_encrypted_write_read_roundtrip() {
+        let mem = MockExecutor::new(528);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let cksum = fletcher4_compute(&data);
+        let mut wbp = fletcher4_bp(cksum);
+        wbp.crypt = true;
+        let ctx = CryptoContext {
+            crypt: ZioCrypt::Aes192Gcm,
+            key: (0..24u8).collect(),
+            iv: [0x33u8; 12],
+            aad: wbp.auth_buf().to_vec(),
+        };
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        assert!(w.bp().crypt);
+        assert_eq!(w.bp().psize, 528, "ciphertext + 16-byte GCM tag");
+        assert_eq!(w.bp().cksum, cksum, "the checksum is over the plaintext");
+        // The on-device bytes must be ciphertext, not the plaintext.
+        let stored = {
+            let dev = mem.memory();
+            let m = dev.lock();
+            m[..528].to_vec()
+        };
+        assert_ne!(&stored[..512], &data[..]);
+        // Read back: decrypt first, then verify the plaintext checksum.
+        assert_eq!(
+            encrypted_read(&mem, w.bp(), ctx),
+            ZioError::Ok,
+            "the 24-byte-key AES-192-GCM path must round-trip"
+        );
+    }
+
+    #[test]
+    fn aes192_gcm_tamper_and_wrong_key_rejected() {
+        // The GCM tag binds key, IV, AAD and payload: a wrong key must be
+        // rejected, and so must a single bit flipped in the stored block.
+        let mem = MockExecutor::new(528);
+        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
+        let mut wbp = fletcher4_bp(fletcher4_compute(&data));
+        wbp.crypt = true;
+        let ctx = CryptoContext {
+            crypt: ZioCrypt::Aes192Gcm,
+            key: (0..24u8).collect(),
+            iv: [0x33u8; 12],
+            aad: wbp.auth_buf().to_vec(),
+        };
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&data);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Checksum);
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        let rbp = w.bp();
+        // A different key for the same stored block → invalid tag.
+        let mut wrong = ctx.clone();
+        wrong.key[0] ^= 0xFF;
+        assert_eq!(
+            encrypted_read(&mem, rbp, wrong),
+            ZioError::BadChecksum,
+            "a wrong AES-192 key must be rejected"
+        );
+        // Flip a single bit in the on-device ciphertext → tag verification
+        // must fail (E_BADCKSUM).
+        {
+            let dev = mem.memory();
+            let mut m = dev.lock();
+            m[10] ^= 0x01;
+        }
+        assert_eq!(encrypted_read(&mem, rbp, ctx), ZioError::BadChecksum);
     }
 
     #[test]

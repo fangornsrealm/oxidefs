@@ -32,11 +32,13 @@ The ZIO layer provides:
   e.g. in the `no_std` build); the other algorithms are recognized and
   rejected with OpenZFS-identical behaviour.
 - **`crypt`** – the encryption option surface (`ZioCrypt`) with the
-  **AES-128/256-GCM** transforms implemented (12-byte IV, 16-byte postfix
-  MAC, AAD = the `blkptr_auth_buf_t`) via the `aes-gcm` `no_std` crate, plus
+  **AES-128/192/256-GCM** transforms implemented (12-byte IV, 16-byte postfix
+  MAC, AAD = the `blkptr_auth_buf_t`) via the `aes-gcm` `no_std` crate (AES-192
+  as the generic `AesGcm<aes::Aes192, U12>`, 24-byte key), plus
   `hkdf_sha512` / `derive_data_key` / `hmac_sha512` key derivation; wired
-  into the ZIO transform pipeline (the `Encrypt` slot). CCM and
-  AES-192-GCM are recognized and rejected with OpenZFS-identical behaviour.
+  into the ZIO transform pipeline (the `Encrypt` slot). CCM is recognized and
+  rejected with OpenZFS-identical behaviour (the `aes-ccm` crate is
+  13-byte-nonce-locked; OpenZFS uses a 12-byte nonce).
 - **`io`** – the ZIO request object and framework:
   - `BlkPtr` / `Dva` – the on-disk block pointer, dual
     representation (`BlkPtrRaw` C-ABI ↔ safe) with `from_raw`/`to_raw`.

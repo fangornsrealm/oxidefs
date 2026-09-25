@@ -84,9 +84,13 @@ zstd-pure-rs = { version = "0.1.2", default-features = false, features = ["std"]
 # NB: pinned to the `digest 0.10` ecosystem (`sha2 0.10` / `hmac 0.12` /
 # `hkdf 0.12`) so the key-derivation primitives compose with the existing
 # `sha2 0.10` checksum code on one shared `digest` version.
-# NB: AES-192-GCM is *not* wired either — `aes-gcm 0.10` only ships the 128- and
-# 256-bit ciphers (no 192-bit variant), so there is no `no_std` 192-bit AES-GCM
-# crate to drop in. `ZIO_CRYPT_AES_192_GCM` stays recognized-but-rejected.
+# NB: AES-192-GCM *is* wired (T2) — the `Aes128Gcm` / `Aes256Gcm` aliases are
+# just `AesGcm<Aes128/Aes256, U12>` over the *public generic* `AesGcm<Aes,
+# NonceSize, TagSize>` struct, so AES-192 is `AesGcm<aes::Aes192, U12>`:
+# `aes 0.8` defines `Aes192` (24-byte key). `aes` is therefore a direct
+# dependency of `oxidefs-zfs` (it is also the transitive provider of the
+# `cipher` re-export used for `U12`).
+aes = { version = "0.8", default-features = false }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 hmac = { version = "0.12", default-features = false }
 hkdf = { version = "0.12", default-features = false }

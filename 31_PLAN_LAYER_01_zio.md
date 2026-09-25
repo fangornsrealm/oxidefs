@@ -43,7 +43,8 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 | zle / lzjb | known, rejected | implemented as pure-Rust ports (no deps, `no_std`-safe) | ✅ *(beyond plan)* |
 | gzip | known, rejected | implemented as a pure-Rust port of `module/zfs/gzip.c` (zlib frame: 2-byte header + DEFLATE + adler-32), unconditional/`no_std`-safe; parity = zlib frame format + **decompressed-byte identity** | ✅ *(beyond plan)* |
 | AES-128/256-GCM | optional (rule #10) | implemented via `aes-gcm` (12-byte IV, 16-byte MAC) | ✅ *(beyond plan)* |
-| AES-192-GCM / AES-CCM | known, rejected | known, rejected (parity-blocked, §5) | ✅ |
+| AES-192-GCM | known, rejected | implemented (T2) via `aes-gcm`'s generic `AesGcm<aes::Aes192, U12>` (24-byte key; NIST vector + C-oracle golden + pipeline parity — see `43_PLAN_LAYER_01_missing_algorithms.md` §2) | ✅ |
+| AES-CCM | known, rejected | known, rejected (parity-blocked, §5 — the `aes-ccm` crate is 13-byte-nonce-locked, OpenZFS uses a 12-byte nonce) | ⏳ |
 | HKDF-SHA512 / HMAC-SHA512 key derivation | (implied by crypt) | implemented via `hkdf` + `hmac` + `sha2` | ✅ |
 | **encrypt transform wired into the ZIO pipeline** | slot present, rejected | wired: `encrypt_transform` (AES-128/256-GCM, AAD = `auth_buf`, `bp.crypt`, `ZioEck` for embedded, `InvalidTag → BadChecksum`), 8 pipeline tests | ✅ *(beyond plan)* |
 | `BlkPtr` / `Dva` dual-rep (raw ↔ safe) | implement | implemented + round-trip tested | ✅ |
@@ -135,9 +136,12 @@ readable reference implementation** — not a fast one. (All rules below are
    of the C routines (no deps, `no_std`-safe); **gzip** is a pure-Rust port of
    `module/zfs/gzip.c` (zlib frame, no deps, `no_std`-safe, unconditional);
    **AES-128/256-GCM** is implemented via `aes-gcm` (plus
-   HKDF/HMAC key derivation). The *remaining* options (AES-CCM; AES-192-GCM)
-   are **recognized and rejected** with OpenZFS-identical error behavior, never
-   misread (parity-blocked — see §5). See §4.3.
+   HKDF/HMAC key derivation); **AES-192-GCM** is implemented (T2) via
+   `aes-gcm`'s public generic `AesGcm<aes::Aes192, U12>` (the earlier
+   "no 192-bit variant" claim was true only of the type aliases). The
+   *remaining* option (AES-CCM) is **recognized and rejected** with
+   OpenZFS-identical error behavior, never misread (parity-blocked — see §5).
+   See §4.3.
 9. **Little-endian native.** Target **little-endian hosts** (x86_64, aarch64-LE);
    native little-endian is the on-the-wire default. The byte-order field is
    represented (`BlkPtr.byteorder`) and the big-endian/byteswap *conversion*
@@ -206,7 +210,7 @@ The **status** column records what is shipped today.
 | Buffer: `zio_buf_alloc/free`, `ZioBuf` (contig + multi-segment), data copy-out | ✅ | `abd_t` multi-segment (contig + non-contig) — implemented (R8, `ZioBuf::connect`/`split`) | ✅ (R8) |
 | Checksum: **fletcher4 + sha256 + sha512 implemented**; full `ZIO_CHECKSUM_*` surface known | ✅ | skein / edonr / blake3 / fletcher4a — recognized, **rejected** (no byte-compatible `no_std` crate yet) | ⏳ |
 | Compress: **lz4 + zstd + zle + lzjb + gzip implemented** (zstd behind the std-only `zstd` feature; zle/lzjb/gzip pure-Rust, `no_std`-safe); full `zio_compress` surface known | ✅ | (none — all five algorithms accepted) | — |
-| Encrypt: **AES-128/256-GCM primitives + HKDF/HMAC implemented**; full `zio_encrypt` surface known | ✅ (primitives) | AES-CCM / AES-192-GCM — recognized, **rejected** (parity-blocked) | ⏳ |
+| Encrypt: **AES-128/192/256-GCM primitives + HKDF/HMAC implemented** (AES-192 via the generic `AesGcm<aes::Aes192, U12>`, T2); full `zio_encrypt` surface known | ✅ | AES-CCM — recognized, **rejected** (parity-blocked, 13-byte-nonce crate) | ⏳ |
 | Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point (decompress is inside the lz4 transform today) | ⏳ |
 | `subblock` (per-block fan-out + per-block checksum) | ✅ | `zio_wait` on a *specific* child subset (raidz select) | ➖ |
 | Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table): core `ddt_*` landed (R8, in-memory); ZIO read/write integration | ✅ (R8) core / ⏳ integration |
@@ -214,8 +218,8 @@ The **status** column records what is shipped today.
 
 **Feature posture (rules #6–#9):** the *full option surface* is known and
 recognized — checksums (fletcher4/sha256/sha512 implemented; the rest rejected),
-compress (lz4 implemented; the rest rejected), encrypt (AES-128/256-GCM
-implemented at the primitive level; the transform slot and AES-CCM/192 rejected),
+compress (lz4 implemented; the rest rejected), encrypt (AES-128/192/256-GCM
+implemented, transform wired, AES-CCM rejected),
 and **byte order** (little-endian native; the big-endian/byteswap conversion
 path is implemented — R7, so a `bp_byteorder` block is checksummed with the
 big-endian variant). Only the necessary
@@ -272,8 +276,9 @@ module/zfs/zio_compress.c   → oxidefs-zfs::compress (dispatch + registry)
   lzjb (✅ pure-Rust port); gzip (✅, pure-Rust port of module/zfs/gzip.c)
 
 module/zfs/zio_crypt.c      → oxidefs-zfs::crypt
-  AES-128/256-GCM (✅, `aes-gcm`), HKDF-SHA512/HMAC-SHA512 (✅, `hkdf`/`hmac`)
-  AES-CCM/AES-192-GCM (⏳ recognized, rejected)
+  AES-128/256-GCM (✅, `aes-gcm`), AES-192-GCM (✅, `aes-gcm` generic `AesGcm<aes::Aes192, U12>`, T2),
+  HKDF-SHA512/HMAC-SHA512 (✅, `hkdf`/`hmac`)
+  AES-CCM (⏳ recognized, rejected — the `aes-ccm` crate is 13-byte-nonce-locked)
   **wiring the encrypt transform into the ZIO pipeline ✅ (R1)**
 
 include/sys/zio_impl.h      → oxidefs-zfs::io (ZioType, ZioPriority, ZioFlags) ✅
@@ -421,9 +426,11 @@ surface is complete**; the implemented transforms today are:
   `ZioError::BadChecksum`). The AAD is caller-attached (`CryptoContext.aad`,
   built from `BlkPtr::auth_buf()` with the plaintext checksum in place), binding
   the plaintext checksum — plus the portable `blk_prop` — to the ciphertext.
-  `On`/`Inherit` resolve to `ZIO_CRYPT_ON_VALUE` (AES-256-GCM); CCM / AES-192-GCM
-  stay recognized-and-rejected (§5/§8). 8 pipeline tests (round-trip, bit-flip,
-  AAD/IV tamper, CCM/192 rejection, AES-128, embedded `ZioEck`, no-context). ✅
+  `On`/`Inherit` resolve to `ZIO_CRYPT_ON_VALUE` (AES-256-GCM); AES-128/192/256-GCM
+  are implemented (AES-192 via the generic alias, T2); CCM stays
+  recognized-and-rejected (§5/§8). 10 pipeline tests (round-trips, bit-flip,
+  AAD/IV tamper, CCM rejection, AES-128, AES-192 round-trip + tamper/wrong-key,
+  embedded `ZioEck`, no-context). ✅
 - **zstd — implemented** (rule #10, via `zstd-pure-rs` behind the opt-in, std-only
   `zstd` feature; OpenZFS's 8-byte header (`c_len` BE + `raw_version_level` BE)
   + `ZSTD_f_zstd1_magicless` frame per `zfs_zstd_compress_impl`/
@@ -461,7 +468,7 @@ compression. ✅
    `ZIO_FLAG_IO_REWRITE`) and `zio_claim` (re-own space). Both present; their
    *policy* lives in SPA. ✅
 
-**Optional tasks (rule #10) — crate-backed transforms (compression all ✅; encryption ⏳; §9 R4–R6):**
+**Optional tasks (rule #10) — crate-backed transforms (compression all ✅; encryption: AES-GCM 128/192/256 ✅, AES-CCM ⏳; §9 R4–R6):**
 - **zstd:** implemented (✅) behind the opt-in, std-only `zstd` feature via
   `zstd-pure-rs` (OpenZFS 8-byte header + `ZSTD_f_zstd1_magicless` frame,
   decompressed-data parity, C-oracle verified); stays
@@ -470,8 +477,9 @@ compression. ✅
   round-trip, corrupt-block, and determinism tests. §9 R5.
 - **gzip:** implemented (✅) as a pure-Rust port of `module/zfs/gzip.c`
   (zlib frame, no deps, `no_std`-safe). §9 R5.
-- **encryption (AES-CCM / AES-192-GCM):** only with a `no_std` crate that matches
+- **encryption (AES-CCM):** only with a `no_std` crate that matches
   OpenZFS's nonce/tag lengths (currently none do — parity-blocked, §5).
+  (AES-192-GCM is already implemented, T2, via the generic `AesGcm` alias.)
 
 ### 4.4 Error model (the mirror's retry/skip/repair depends on this) — ✅
 
@@ -554,7 +562,7 @@ have already done as the worked examples:
 | 1 | **Use an existing `no_std` crate** | A pure-Rust `no_std` (or `std`-feature) crate exists **and** is byte-compatible with OpenZFS on-disk | `sha2` (sha256/sha512), `lz4_flex` (lz4 v1 block), `aes-gcm` (AES-128/256-GCM), `hkdf`+`hmac` (HKDF/HMAC), `zstd-pure-rs` (zstd — std-only, so opt-in behind the `zstd` feature) |
 | 2 | **Port the small C routine** | The feature is tiny and self-contained (a few hundred lines), so a port is lower-risk than any dependency (no version/API drift) | `fletcher4` (ported scalar, zero deps), the `BF64_GET` bit helpers (in `blkptr`) |
 | 3 | **Vendor + patch a fork** | The crate is actually `core`/`alloc`-only but is **missing** the `no_std` attribute (see the "does it use std?" test below) | (none yet — reserved for §9 R4–R6 candidates) |
-| 4 | **Recognize-and-reject** | No crate is byte-compatible or `no_std`-able without pulling in `std` | AES-CCM, AES-192-GCM, skein/edonr/blake3 (until a crate lands) |
+| 4 | **Recognize-and-reject** | No crate is byte-compatible or `no_std`-able without pulling in `std` | AES-CCM, skein/edonr/blake3 (until a crate lands) |
 
 **Prefer #1, then #2; #3 only with the guard in the box; #4 is the safe floor.**
 Every dependency we add must keep `default-features = false` (so the defaults don't
@@ -635,8 +643,9 @@ unit-tested to round-trip without changing a byte.
      recognized and rejected — not misread (preserved raw). ✅
    - **lz4** compress/decompress round-trip + incompressible-stored-uncompressed +
      corrupt-block rejection. ✅
-   - **AES-GCM** NIST vectors + round-trip + tamper → invalid tag + CCM/AES-192
-     rejection; HKDF-SHA512 (RFC 5869) + HMAC-SHA512 vectors. ✅
+   - **AES-GCM** NIST vectors + round-trip + tamper → invalid tag + CCM
+     rejection; AES-192-GCM NIST + C-oracle golden + pipeline round-trip/tamper (T2);
+     HKDF-SHA512 (RFC 5869) + HMAC-SHA512 vectors. ✅
    - `subblock` split counts at 16 KiB/128 KiB/32 KiB (per-block checksums). ✅
    - DAG: parent with N children completes when all report in; `WaitAnyOk` returns
      on first success and drops losers; `inherit_child_errors` picks worst. ✅
@@ -673,7 +682,7 @@ covered once SPA lands.
 | `blkptr_t` / `zio_eck_t` layout drift | silent mismatch vs OpenZFS | Round-trip + layout tests now; **hardened by a C-header-generated table** (§9 R9) + a live cross-check on a shared pool. |
 | Threading / lock-free DAG in `no_std` | deadlock / use-after-free on cancel | All state under spinlocks + atomics; the `WaitAnyOk` short-circuit path is std-tested; the async path (R3) is implemented — event-driven aggregation via `Waiter` + `on_child_done` — and std-thread tested. |
 | Transform ordering (checksum vs compress vs encrypt) | verify against wrong data | Onion order (apply push-order, revert reverse-order); the stored checksum is over the *final* data; compress is a transport layer. lz4 round-trip and the encrypt pipeline (checksum over plaintext, `ZioEck` over ciphertext) are both tested. |
-| `no_std` crate availability / parity | parity for sha256/encrypt blocked if no byte-compatible `no_std` crate | **Policy §5:** prefer existing crates (done), else port (done for fletcher4), else a vetted fork, else reject. CCM/AES-192 rejected until a byte-compatible `no_std` crate exists. |
+| `no_std` crate availability / parity | parity for sha256/encrypt blocked if no byte-compatible `no_std` crate | **Policy §5:** prefer existing crates (done), else port (done for fletcher4), else a vetted fork, else reject. CCM rejected until a byte-compatible `no_std` crate exists (AES-192-GCM unblocked by T2 — the `aes-gcm` crate had the cipher all along; the "no 192-bit variant" claim was stale, true only of the type aliases). |
 | Depending on a crate that *links* `std` even if it never *calls* it | kernel-module link failure only at link time | The "does it use std?" test in §5: vendor+patch as a fork with `#![no_std]`, or port; never a bare `cargo` dep on a non-`no_std` crate. |
 
 ---
@@ -694,13 +703,15 @@ closed:
 - `bp.crypt` set on the blkptr; `lsize`/`psize` (`psize = lsize + 16`); the
   `ZioEck` trailer (`Zio::eck()` / `Zio::set_eck()`) emitted over the ciphertext
   for encrypted embedded blocks and verified before decrypting;
-  `CryptoError::InvalidTag → ZioError::BadChecksum`; CCM / AES-192-GCM stay
-  recognized-and-rejected (parity-blocked, §5/§8).
+  `CryptoError::InvalidTag → ZioError::BadChecksum`; AES-192-GCM implemented
+  in T2 (generic `AesGcm<aes::Aes192, U12>`); CCM stays recognized-and-rejected
+  (parity-blocked, §5/§8).
 - **Tests (8, all in `io::zio::tests`, all green):** AES-256-GCM encrypted
   write→read round-trip through `execute()` (ciphertext ≠ plaintext on the
   device, `bp.crypt` set, checksum over the plaintext); a single-bit flip →
-  `E_BADCKSUM`; CCM/AES-192 rejected; AAD/IV tamper → invalid tag
-  (`E_BADCKSUM`); AES-128-GCM round-trip; embedded block → valid `ZioEck` over
+  `E_BADCKSUM`; CCM rejected; AAD/IV tamper → invalid tag
+  (`E_BADCKSUM`); AES-128-GCM round-trip; AES-192-GCM round-trip +
+  tamper/wrong-key rejection (T2); embedded block → valid `ZioEck` over
   the ciphertext + stale trailer → `E_BADCKSUM`; `bp.crypt` with no context →
   `E_IO`.
 
@@ -793,10 +804,13 @@ verification two hand-port decoder bugs were found and fixed (regression-pinned
 in the test suite): `lzjb_decompress`'s copy loop must advance the copy source,
 and `zle_decompress`'s literal branch must advance the source past the run.
 
-**R6 — Optional encryption: AES-CCM, AES-192-GCM (⏳, parity-blocked).**
-Blocked today: the only `no_std` CCM crate is fixed to a 13-byte nonce (OpenZFS
-uses 12) and there is no `no_std` 192-bit AES-GCM cipher. Implement only with a
-byte-compatible `no_std` crate or a vetted port; otherwise keep rejected (§5/§8).
+**R6 — Optional encryption: AES-192-GCM (✅ implemented, T2) · AES-CCM (⏳, parity-blocked).**
+AES-192-GCM is implemented via `aes-gcm`'s public generic
+`AesGcm<aes::Aes192, U12>` (24-byte key; NIST + C-oracle + pipeline parity —
+the earlier "no 192-bit variant" claim was true only of the type aliases).
+CCM is still blocked: the only `no_std` CCM crate is fixed to a 13-byte nonce
+(OpenZFS uses 12). Implement only with a byte-compatible `no_std` crate or a
+vetted port; otherwise keep rejected (§5/§8).
 
 **R7 — Byte-order (BE) conversion path (✅ done).**
 Rule #9 pins *native* little-endian as the on-the-wire default, but the

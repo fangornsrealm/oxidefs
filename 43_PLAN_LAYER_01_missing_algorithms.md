@@ -25,8 +25,9 @@
 > *names* differ on older releases — `GZIP_1..10` skipping 7 — but the **enum
 > values 5..13 are identical in all three trees**, which is the parity target).
 >
-> **Document status:** planning document; **T4a** (zstd format) and **T1**
-> (checksums) are **done** — see their ✅ markers. Status legend:
+> **Document status:** planning document; **T4a** (zstd format), **T1**
+> (checksums) and **T2** (AES-192-GCM) are **done** — see their ✅ markers.
+> Status legend:
 > **✅ done · 🐛 bug · ⏳ planned · ➖ rejected (stays recognized, never misread).**
 
 ---
@@ -40,7 +41,7 @@
 | checksum `zilog2` (9) | `zio_checksum_table`: fletcher-4 + `ZCHECKSUM_FLAG_EMBEDDED` | ✅ **implemented (T1)**: fletcher4 (existing) + embedded-trailer semantics | fletcher4 (exists) + embedded-trailer semantics | **T1** ✅ |
 | checksum `noparity` (10) | `zio_checksum_table`: `abd_checksum_off` (no-op) | ✅ **implemented (T1)**: compute → zero digest, verify → inert | zero-digest / always-verify no-op | **T1** ✅ |
 | checksum `label` (3) / `gang_header` (4) | `zio_checksum_table`: sha256 + `METADATA|EMBEDDED` | ✅ **implemented (T1)**: sha256 + embedded semantics | sha256 alias + embedded semantics | **T1** ✅ |
-| cipher `aes-192-gcm` | `module/icp/io/aes.c` `CKM_AES_GCM`; kernel `module/os/linux/zfs/zio_crypt.c` | recognized, rejected (stale claim: "no 192-bit variant" — see §2.1) | `AesGcm<aes::Aes192, U12>` + 24-byte key derivation | **T2** |
+| cipher `aes-192-gcm` | `module/icp/io/aes.c` `CKM_AES_GCM`; kernel `module/os/linux/zfs/zio_crypt.c` | ✅ **implemented (T2)**: `AesGcm<aes::Aes192, U12>` + 24-byte key derivation; NIST zero-vector, C-oracle golden, pipeline round-trip, cross-cipher invariants all pinned | `AesGcm<aes::Aes192, U12>` + 24-byte key derivation | **T2** ✅ |
 | cipher `aes-{128,192,256}-ccm` | `module/icp/algs/modes/ccm.c` (904 lines) + `module/icp/io/aes.c` (`CKM_AES_CCM`) | recognized, rejected (`aes-ccm` crate is 13-byte-nonce-locked) | in-crate CCM per NIST SP 800-38C (12-byte nonce, 16-byte MAC, 32-byte AAD) | **T3** |
 | compression `zstd` (16) | `module/zstd/zfs_zstd.c` (L541/L689), `include/sys/zstd/zstd.h` (`zfs_get_hdrmeta` L156) | ✅ **wired, format fixed (T4a)**: 8-byte header + `ZSTD_f_zstd1_magicless` frame, verified against system `libzstd` by the C-oracle round-trip test (`tests/oracle/zstd_oracle_test.rs`, both directions) | (b) `no_std` decoder, (c) minimal `no_std` encoder | **T4** (T4a ✅) |
 | compression `empty` (4) | `zio_compress_table`: **NULL** compress/decompress (`module/zfs/zio_compress.c` table) | recognized, rejected — **matches C** (write: `ASSERT3P(ci_compress != NULL)`; read: `zio_decompress_data` → `EINVAL`) | pin the parity with a test | **T5** |
@@ -225,9 +226,42 @@ Inherited from `31_PLAN_LAYER_01_zio.md` §0 and binding here:
 
 ---
 
-## 2. T2 — AES-192-GCM
+## 2. T2 — AES-192-GCM — ✅ **DONE**
 
 **Effort: ~1 day. Risk: low. `no_std`: yes (already-vendored crates).**
+
+> **✅ Done:** `crypt.rs` gained `pub type Aes192Gcm = AesGcm<aes::Aes192,
+> U12>;` (the §2.1 generic alias; `aes` promoted to a direct dependency),
+> `Aes192Gcm` accepted in `is_implemented()` and the
+> `aes_gcm_encrypt/decrypt` dispatch (24-byte key), and the stale
+> rejection claims are out of the module docs. Parity evidence, layered:
+> (1) **NIST vector** — the AES-192 all-zero vector (K=IV=P=0, no AAD) is
+> pinned in `gcm_nist_vector_aes192`; the value (`98e7247c 07f0fe41 1c267e43
+> 84b0f600` / tag `2ff58d80 033927ab 8ef4d458 7514f0fb`) was verified against
+> two independent implementations (OpenSSL 3.6.4 EVP + PyCA
+> `cryptography 50.0.1`) before pinning — the widely-cited "`cea7403d…`"
+> all-zero value is the AES-**128** case, a known misread of the GCM
+> vector tables. (2) **C-oracle golden vector** — `tests/oracle/
+> aes192_gcm_golden.c` (OpenSSL EVP, the exact OpenZFS parameter set:
+> 24-byte key, 12-byte IV, 32-byte AAD, 512-byte payload, 16-byte postfix
+> MAC) self-checks against the NIST vector before emitting, and pinned its
+> output to `tests/oracle/golden/aes192_gcm_512.hex`, consumed byte-for-byte
+> by `aes192_gcm_matches_c_oracle` (and cross-checked against the
+> independent Python implementation). (3) **Pipeline** — `io/zio.rs` gained
+> `aes192_gcm_encrypted_write_read_roundtrip` (24-byte key, `psize` 512→528,
+> checksum over the plaintext) and `aes192_gcm_tamper_and_wrong_key_rejected`
+> (wrong key → `BadChecksum`; single-bit flip → `BadChecksum`);
+> `hkdf_derives_24_byte_key` pins the HKDF 24-byte output length. (4)
+> **Cross-cipher invariant** — `gcm_cross_cipher_key_sizes_differ`: identical
+> (IV, AAD, pt) over the three key sizes yields three different ciphertexts.
+> Key/IV size gates: `aes192_gcm_key_and_iv_size_gates` (16/32-byte keys
+> rejected, 11/13-byte IVs rejected). All gates green (`cargo test -p
+> oxidefs-zfs`, `no_std` warning-clean, `cargo test --workspace`).
+> **Note:** the C-oracle self-check-before-emit pattern proved its worth —
+> it caught a wrong hardcoded NIST vector; and a separate OpenSSL 3.x
+> quirk (the AAD-via-`out==NULL` call sets `*outl` to the AAD length)
+> required a throwaway counter in the oracle, verified by the Python
+> cross-check.
 
 ### 2.1 The current rejection is stale (verified)
 
@@ -601,7 +635,7 @@ end in `_matches_c_oracle` (existing convention in `chksum`).
 |---|---|---|---|
 | 1 | ✅ **T4a** zstd format fix (bug) | 2–3 days | Correctness defect in shipped code — **done**: 8-byte header + magicless frame, C-oracle gate green (`tests/oracle/`, both directions) |
 | 2 | ✅ **T1** fletcher2/zilog/zilog2/noparity (+label/gang_header) | 1–2 days | **done**: 2-lane u64 fletcher-2 port + embedded-trailer + noparity paths, C-oracle golden vectors, all gates green |
-| 3 | **T2** AES-192-GCM | ~1 day | One generic-alias line + key-length plumbing |
+| 3 | ✅ **T2** AES-192-GCM | ~1 day | **done**: generic `AesGcm<aes::Aes192, U12>` alias + 24-byte key path; NIST vector (two-implementation-verified) + C-oracle golden + pipeline round-trip/tamper + cross-cipher invariants, all gates green |
 | 4 | **T5** `ZIO_CHECKSUM_VERIFY` + `empty` pin + ABI table | 1–2 days | The `ZIO_CHECKSUM_VERIFY` fix is the other shipped-defect |
 | 5 | **T3** AES-CCM 128/192/256 | 3–5 days | Spec port + ICP oracle; the largest *cipher* item |
 | 6 | **T4b/T4c** `no_std` zstd decoder (+ minimal encoder) | 1–2 weeks | Long pole; decision-gated (fork vs. port); lands last, feature-gated until green |
@@ -622,7 +656,7 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
 | **zstd fork (Option A) license/audit failure** | schedule slip on T4b | the gate is a 2–3-day spike with a hard fallback (Option B); both options share the same acceptance tests, so the slip costs time, not rework |
 | **fletcher2/zilog are legacy (read-path in practice)** | low test coverage in the wild | they are cheap; the C unit-test vectors, the C-oracle golden vectors (19 sizes, both variants) and the lane-semantics tests make a wrong port impossible to ship (the originally-planned fletcher2⊂fletcher4 invariant was dropped — it was false, see §1.1/§1.3); live-C interop (layer 5) covers the real-pool case |
 | **`ZIO_CHECKSUM_VERIFY` decode fix interacts with the enum pins** | a careless `from_u8` change could accept *new* high bits (e.g. 1<<9) that C rejects | mask **exactly** bit 8 (0x100) and keep rejecting every other value ≥ 15 (with bit 8 masked); pin both directions in tests |
-| **HKDF key length for 192-bit keys** (24-byte output) | key-derivation mismatch → every 192-bit block fails MAC | `key_len()` on `ZioCrypt` (T2.2); C-oracle pins the derived-key path end-to-end |
+| **HKDF key length for 192-bit keys** (24-byte output) | key-derivation mismatch → every 192-bit block fails MAC | `key_len()` on `ZioCrypt` (T2.2 ✅ done); C-oracle pins the derived-key path end-to-end (`hkdf_derives_24_byte_key`) |
 
 ---
 

@@ -709,6 +709,7 @@ dependencies = [
 name = "oxidefs-zfs"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "env_logger",
  "hkdf",
