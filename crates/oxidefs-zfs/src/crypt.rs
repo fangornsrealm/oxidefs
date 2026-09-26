@@ -389,7 +389,8 @@ pub fn aes_gcm_encrypt(
                 )
                 .map_err(|_| CryptoError::Crypto)
         }
-        // All CCM variants: recognized, not wired (nonce-length parity).
+        // CCM variants + non-cipher options: wrong entry point — AES-CCM is
+        // implemented (see [`aes_ccm_encrypt`]); it is not a GCM cipher.
         _ => Err(CryptoError::UnsupportedCipher),
     }
 }

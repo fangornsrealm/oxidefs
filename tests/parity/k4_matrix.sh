@@ -14,8 +14,9 @@
 # C writes a file → export → oxide `opool import` + `status` ONLINE +
 # `ofs list` parity → C re-import + cmp (no clobber by the oxide import).
 #
-# All C-side commands are `timeout`-bounded. Pools named k4*/a2b only; the
-# host's other pools are never touched. Teardown on EXIT.
+# All C-side commands are `timeout`-bounded. Only k4*-named pools are touched
+# (incl. the k4a2b A→B pool); the host's other pools are never touched.
+# Teardown on EXIT.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -45,8 +46,9 @@ teardown() {
     if [ -n "$CURRENT" ]; then
         "${SUDO[@]}" timeout 15 zpool destroy -f "$CURRENT" 2>/dev/null || true
     fi
-    # A→B pool (if a mid-run abort left it imported in C).
-    "${SUDO[@]}" timeout 15 zpool destroy -f a2b 2>/dev/null || true
+    # A→B pool (if a mid-run abort left it imported in C). Named k4a2b so the
+    # teardown can never collide with a real host pool named a2b.
+    "${SUDO[@]}" timeout 15 zpool destroy -f k4a2b 2>/dev/null || true
     "${SUDO[@]}" timeout 15 zfs unmount -a 2>/dev/null || true
 }
 trap teardown EXIT
@@ -90,11 +92,21 @@ zfs_mount_capability() {
     # reports ZFS unavailable even though mounting works.)
     [ -d /proc/fs/zfs ] || [ -d /proc/spl/kstat/zfs ] || rc=1
     if [ "$rc" -eq 0 ]; then
-        dd if=/dev/zero of="$img" bs=1M count=32 status=none
+        # 64M: this ZFS build enforces a 64M minimum vdev size ("one or more
+        # devices is less than the minimum size (64M)"), so a 32M scratch vdev
+        # makes pool create fail and the capability probe false-negative
+        # (reporting ZFS mount unavailable when it is in fact available).
+        dd if=/dev/zero of="$img" bs=1M count=64 status=none
         "${SUDO[@]}" timeout "$CTIMEOUT" zpool create -o "altroot=$alt" zzcap "$img" >/dev/null 2>&1 || rc=1
     fi
     if [ "$rc" -eq 0 ]; then
         "${SUDO[@]}" timeout "$CTIMEOUT" zfs create zzcap/ds >/dev/null 2>&1 || rc=1
+        # The dataset is auto-mounted at create time, so a naive `zfs mount`
+        # returns rc=1 "filesystem already mounted" and this probe false-negatives
+        # (reporting ZFS mount unavailable when it is in fact available). Unmount
+        # best-effort first so the explicit mount below is deterministic — the
+        # same pattern the parity-algs harness (alg_matrix.sh) uses.
+        "${SUDO[@]}" timeout "$CTIMEOUT" zfs unmount zzcap/ds >/dev/null 2>&1 || true
         "${SUDO[@]}" timeout "$CTIMEOUT" zfs mount zzcap/ds >/dev/null 2>&1 || rc=1
         # A genuine ZFS mount, not the underlying filesystem's stub dir.
         if [ "$rc" -eq 0 ] && [ "$(stat -f -c %T "$ds" 2>/dev/null)" != "zfs" ]; then
@@ -181,16 +193,28 @@ run_case() {
     local mp="$ALT/$dsname"
     if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
         c_show zfs mount "$dsname"; check "zfs mount $dsname" 0 "$?"
-        [ -d "$mp" ] && ok "mountpoint exists: $mp" || bad "mountpoint missing: $mp"
-
-        # 4 MiB write + read roundtrip on the deepest dataset.
-        local ref="$WORK/$name.ref" readback="$WORK/$name.read"
-        dd if=/dev/urandom of="$ref" bs=1M count=4 status=none
-        c sh -c "dd if=$ref of=$mp/io.bin bs=1M count=4 status=none"
-        check "write 4 MiB to $mp" 0 "$?"
-        c sh -c "dd if=$mp/io.bin of=$readback bs=1M count=4 status=none"
-        check "read 4 MiB from $mp" 0 "$?"
-        cmp -s "$ref" "$readback"; check "cmp roundtrip ($mp)" 0 "$?"
+        # The mount must be a GENUINE ZFS mount (fstype == zfs) before any I/O.
+        # OxideFS-created datasets currently fail to mount under C — C reads the
+        # pool as 16E used / 0 avail (a space-accounting interop mismatch), so the
+        # mount can't allocate metadata ("out of space") — leaving the mountpoint
+        # dir as a plain ext4/tmpfs stub. Running dd/cmp there would "pass" on the
+        # underlying filesystem and prove nothing about ZFS interop. So assert a
+        # real ZFS mount; if it is not one, report the I/O as skipped (honest).
+        local fstype
+        fstype="$(stat -f -c %T "$mp" 2>/dev/null)"
+        if [ "$fstype" = "zfs" ]; then
+            ok "genuine ZFS mount at $mp (fstype=zfs)"
+            # 4 MiB write + read roundtrip on the deepest dataset.
+            local ref="$WORK/$name.ref" readback="$WORK/$name.read"
+            dd if=/dev/urandom of="$ref" bs=1M count=4 status=none
+            c sh -c "dd if=$ref of=$mp/io.bin bs=1M count=4 status=none"
+            check "write 4 MiB to $mp" 0 "$?"
+            c sh -c "dd if=$mp/io.bin of=$readback bs=1M count=4 status=none"
+            check "read 4 MiB from $mp" 0 "$?"
+            cmp -s "$ref" "$readback"; check "cmp roundtrip ($mp)" 0 "$?"
+        else
+            inval "I/O roundtrip on $mp SKIPPED: not a genuine ZFS mount (fstype='${fstype:-none}') — dd/cmp here would land on the underlying filesystem and prove nothing about ZFS interop (the C mount above failed: C reads the OxideFS pool as 16E used / 0 avail)"
+        fi
     else
         inval "zfs mount $dsname (ZFS mount unavailable)"
         inval "write/read/cmp 4 MiB roundtrip on $mp (would land on the ext4 stub)"
@@ -198,9 +222,10 @@ run_case() {
 
     step "$name: C teardown — unmount + destroy"
     if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
-        c zfs unmount "$name"; check "zfs unmount $name" 0 "$?"
-    else
-        inval "zfs unmount $name (ZFS mount unavailable)"
+        # Best-effort: the dataset may not be mounted (the C mount above can fail
+        # on an OxideFS-created dataset). A failed unmount here is expected, not a
+        # regression — the honest gate above already reported the mount result.
+        c zfs unmount "$name" 2>/dev/null || true
     fi
     c zpool destroy "$name"; check "zpool destroy $name" 0 "$?"
     out="$("$BIN/opool" destroy "$name" 2>&1)"; rc=$?
@@ -219,7 +244,10 @@ run_case k4nest data data/nested
 
 # ══════════════════ A→B (gate; K9 Work Item C) ══════════════════
 step "A→B: C creates → oxide imports (K9 Work Item C gate)"
-A2B=a2b
+# k4a2b, not a2b: the harness's other pools are k4root/k4child/k4nest. A bare
+# a2b collides with a real host pool of that name (e.g. the user's forensic a2b)
+# — which this run would otherwise create a dataset in and export.
+A2B=k4a2b
 V="$WORK/$A2B.img"
 dd if=/dev/zero of="$V" bs=1M count="$VDEV_MB" status=none
 c zpool create -o "altroot=$ALT" "$A2B" "$V"; check "zpool create $A2B" 0 "$?"
@@ -279,10 +307,15 @@ out="$("$BIN/opool" unregister "$A2B" 2>&1)"; rc=$?
 [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
 check "opool unregister $A2B" 0 "$rc"
 
-printf '\n════════════ K4 MATRIX: %d passed, %d failed, %d invalid (environment) ════════════\n' "$PASS" "$FAIL" "$INVALID"
+printf '\n════════════ K4 MATRIX: %d passed, %d failed, %d invalid (skipped) ════════════\n' "$PASS" "$FAIL" "$INVALID"
 if [ "$INVALID" -gt 0 ]; then
-    echo "NOTE: $INVALID gate(s) INVAL (ZFS mount unavailable this session) — the"
-    echo "      4 MiB I/O round-trips were NOT verified in this run; re-run when"
-    echo "      zfsd is available before citing them as ZFS-interop evidence."
+    echo "NOTE: $INVALID I/O gate(s) INVAL (skipped) — the 4 MiB round-trips were NOT"
+    echo "      verified in this run, so they must NOT be cited as ZFS-interop"
+    echo "      evidence. Each is INVAL (not PASS, not FAIL) because one of:"
+    echo "        (a) the ZFS VFS was unreachable this session (no zfs kstat / zfsd); or"
+    echo "        (b) the dataset is not a GENUINE ZFS mount — C could not mount the"
+    echo "            OxideFS-created pool (it reads it as 16E used / 0 avail, a"
+    echo "            space-accounting interop mismatch), so dd/cmp would land on the"
+    echo "            underlying filesystem and prove nothing."
 fi
 [ "$FAIL" -eq 0 ]
