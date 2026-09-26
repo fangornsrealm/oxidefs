@@ -78,9 +78,13 @@ zstd-pure-rs = { version = "0.1.2", default-features = false, features = ["std"]
 # defaults pull `getrandom` / `rand_core`); `aes-gcm` re-enables the `aes`
 # block-cipher feature (which gates the `Aes…Gcm` aliases) and `alloc` (so its
 # `Ciphertext`/`Plaintext` are `Vec<u8>`).
-# NB: AES-CCM (the other OpenZFS cipher mode) is *not* wired — the only no_std
-# crate (`aes-ccm`) is fixed to a 13-byte nonce, which does not match OpenZFS's
-# 12-byte CCM nonce, so it cannot be used with byte-for-byte parity.
+# NB: AES-CCM (the other OpenZFS cipher mode) *is* wired (T3) — implemented
+# in-crate per NIST SP 800-38C / RFC 3610 over the same `aes` crate
+# (12-byte nonce, 16-byte postfix MAC, 32-byte AAD — the layout OpenZFS uses
+# in `module/icp/io/aes.c` `CK_AES_CCM_PARAMS`; see `crypt.rs` and
+# `43_PLAN_LAYER_01_missing_algorithms.md` §3). The `aes-ccm` crate stays
+# *out*: it is fixed to a 13-byte nonce, which does not match OpenZFS's
+# 12-byte CCM nonce, so it cannot provide byte-for-byte parity.
 # NB: pinned to the `digest 0.10` ecosystem (`sha2 0.10` / `hmac 0.12` /
 # `hkdf 0.12`) so the key-derivation primitives compose with the existing
 # `sha2 0.10` checksum code on one shared `digest` version.

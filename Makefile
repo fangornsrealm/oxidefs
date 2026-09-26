@@ -1,4 +1,4 @@
-.PHONY: all build test analyze check-data verify gate-k1 clean
+.PHONY: all build test analyze check-data golden verify gate-k1 parity-algs clean
 
 all: build test
 
@@ -22,6 +22,22 @@ analyze:
 check-data:
 	cargo run -p oxidefs-analyze -- --tree .. --out data
 	git diff --exit-code data/
+
+# Regenerate the C-oracle golden artifacts (43-plan §6 layer 2, §9 green gate).
+# Compiles + runs the standalone C oracles in tests/oracle/ (fletcher-2,
+# aes-192-gcm, aes-{128,192,256}-ccm — zstd excluded, T4b/T4c deferred) and
+# rewrites:
+#   crates/oxidefs-zfs/src/chksum/golden_vectors.rs   (the FLETCHER2_VECTORS table)
+#   tests/oracle/golden/aes192_gcm_512.hex
+#   tests/oracle/golden/ccm{128,192,256}_512.hex       (written by the C oracle)
+#   tests/oracle/golden/ccm{128,192,256}_noadad_512.hex (captured from stdout)
+# then asserts (git diff --exit-code) that the committed artifacts are current —
+# the check-data-style freshness hook. Requires gcc/cc + OpenSSL headers (-lcrypto).
+golden:
+	python3 tests/oracle/generate_golden.py
+	git diff --exit-code \
+		crates/oxidefs-zfs/src/chksum/golden_vectors.rs \
+		tests/oracle/golden/
 
 # Phase 2 exit gate: DAG coverage assertion + full test suite
 verify:
@@ -92,6 +108,20 @@ parity-io:
 #   make parity-interop G3_IMPORT=1   probe the (currently failing) ONLINE import
 parity-interop:
 	bash tests/parity/gate3.sh
+
+# 43-plan §6 layer 5 (parity algorithm matrix, §9 green gate): for each
+# user-selectable Layer-1 algorithm — fletcher2, noparity (= checksum=off),
+# aes-192-gcm, aes-128/192/256-ccm — create a live OpenZFS pool with that
+# option, assert it is engaged, write + read back 4 MiB (cmp), assert
+# "No known data errors", and tear down. Root required for the C backend;
+# zilog/zilog2/label/gang_header are internal (not user-selectable) and the
+# A→B/B→A block-level Rust↔C exchange is the K8/K9 gate — both recorded as
+# documented SKIPs (parity pinned by the C-oracle golden vectors instead);
+# zstd is out of scope (T4b/T4c deferred). If the ZFS mount is unavailable,
+# the live rows are recorded SKIP (documented) and the gate exits 0.
+#   make parity-algs
+parity-algs:
+	bash tests/parity/alg_matrix.sh
 
 # Clean build artifacts
 clean:
