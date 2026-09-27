@@ -1,0 +1,32 @@
+[package]
+name = "oxidefs-zstd"
+description = "OxideFS ZSTD codec — a self-contained, `no_std` + `alloc` pure-Rust port of the C libzstd compressor and decompressor so the kernel module can read/write OpenZFS zstd blocks without linking `std`."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "oxidefs_zstd"
+path = "src/lib.rs"
+
+[features]
+# `no_std` build: when enabled the crate compiles without linking `std`, using
+# `core` + `alloc`. Off by default so the standard build (unit tests) can still
+# use `std` helpers — `std::is_x86_feature_detected!` for the BMI2 runtime
+# probe, `std::collections::HashSet` in tests, and `std::error::Error`.
+no_std = []
+# `std` — enables the thread-pool binding API (`ZSTD_CCtx_refThreadPool`).
+# Off by default; not used in the kernel (`no_std`) build.
+std = []
+# `mt` — multi-threaded compression (references `zstdmt_compress` and
+# `rayon`). Off by default; not used in the kernel build.
+mt = []
+
+[dev-dependencies]
+# Property-based testing (dev-only, std test harness — never linked into the
+# `no_std`/production build). Reserved for the round-trip / invariant tests
+# of the wire codecs (compress → decompress identity, header decode, and the
+# corruption gates).
+proptest = { workspace = true }

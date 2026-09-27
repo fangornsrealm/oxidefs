@@ -568,10 +568,11 @@ pub fn zstd_header(block: &[u8]) -> Option<(u32, u8, u32)> {
 #[must_use]
 #[cfg(feature = "zstd")]
 pub fn zstd_compress(data: &[u8], level: u8) -> Option<Vec<u8>> {
-    use zstd_pure_rs::prelude::{
+    use oxidefs_zstd::{
         ZSTD_CCtx_setFormat, ZSTD_CCtx_setParameter, ZSTD_cParameter, ZSTD_compress2,
-        ZSTD_createCCtx, ZSTD_format_e, ZSTD_isError, ZSTD_VERSION_NUMBER,
+        ZSTD_createCCtx, ZSTD_format_e, ZSTD_isError,
     };
+    use oxidefs_zstd::common::zstd_common::ZSTD_VERSION_NUMBER;
 
     // Skip compression if the level is invalid (C: `zstd_enum_to_level`
     // fails → `return s_len`, i.e. "store uncompressed").
@@ -635,7 +636,8 @@ pub fn zstd_compress(data: &[u8], level: u8) -> Option<Vec<u8>> {
 #[must_use]
 #[cfg(feature = "zstd")]
 pub fn zstd_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, ZstdError> {
-    use zstd_pure_rs::prelude::{ZSTD_decompress, ZSTD_isError, ZSTD_MAGICNUMBER};
+    use oxidefs_zstd::{ZSTD_decompress, ZSTD_isError};
+    use oxidefs_zstd::ZSTD_MAGICNUMBER;
 
     let (c_len, level, _version) = zstd_header(block).ok_or(ZstdError::Corrupt)?;
     // An invalid level is a strong indicator of corruption (C: the
@@ -654,7 +656,7 @@ pub fn zstd_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, ZstdErro
     src.extend_from_slice(&block[ZSTD_HDR_LEN..ZSTD_HDR_LEN + c_len as usize]);
 
     let mut out = vec![0u8; out_len];
-    let decoded = ZSTD_decompress(&mut out, &src);
+    let decoded = unsafe { ZSTD_decompress(&mut out, &src) };
     if ZSTD_isError(decoded) || decoded != out_len {
         return Err(ZstdError::Corrupt);
     }
@@ -2223,7 +2225,7 @@ mod tests {
     fn zstd_compress_has_the_openzfs_8_byte_header() {
         // The on-disk form is **not** a raw ZSTD frame: it is
         // `[c_len: BE32][raw_version_level: BE32][magicless frame]`.
-        use zstd_pure_rs::prelude::ZSTD_VERSION_NUMBER;
+        use oxidefs_zstd::common::zstd_common::ZSTD_VERSION_NUMBER;
 
         let data = b"hello hello hello hello hello hello";
         let block = zstd_compress(data, ZIO_ZSTD_LEVEL_DEFAULT).expect("compressible");
@@ -2458,7 +2460,7 @@ mod tests {
             /// proptest cases stay fast with the pure-Rust level-3 codec.)
             #[test]
             fn zstd_roundtrip_proptest(len in 1usize..=64 * 1024, seed in any::<u64>()) {
-                use zstd_pure_rs::prelude::ZSTD_VERSION_NUMBER;
+                use oxidefs_zstd::common::zstd_common::ZSTD_VERSION_NUMBER;
 
                 // SplitMix64 — cheap deterministic pseudo-random payload.
                 let mut data = vec![0u8; len];

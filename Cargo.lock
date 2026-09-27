@@ -721,11 +721,19 @@ dependencies = [
  "oxidefs-kernel",
  "oxidefs-nvpair",
  "oxidefs-safe",
+ "oxidefs-zstd",
  "proptest",
  "serde",
  "serde_json",
  "sha2",
  "zstd-pure-rs",
+]
+
+[[package]]
+name = "oxidefs-zstd"
+version = "0.1.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]

@@ -16,7 +16,12 @@ path = "src/lib.rs"
 # Synchronization primitives come from `oxidefs-kernel::sync` (core + alloc
 # backed); buffer allocation is via `alloc`. The std build is for unit
 # tests only (in-memory `BlockIo` backend).
-no_std = ["oxidefs-core/no_std", "oxidefs-kernel/no_std", "oxidefs-safe/no_std"]
+no_std = [
+    "oxidefs-core/no_std",
+    "oxidefs-kernel/no_std",
+    "oxidefs-safe/no_std",
+    "oxidefs-zstd/no_std",
+]
 # `zstd` compression (rule #10). Backed by the **std-only** `zstd-pure-rs`
 # crate, so this is an opt-in feature that is *never* enabled by the `no_std`
 # / kernel build: it adds a std-linking dependency, which the kernel module
@@ -30,6 +35,7 @@ oxidefs-core = { workspace = true }
 oxidefs-kernel = { workspace = true }
 oxidefs-safe = { workspace = true }
 oxidefs-nvpair = { workspace = true }
+oxidefs-zstd = { workspace = true }
 log = { workspace = true }
 sha2 = { workspace = true }
 lz4_flex = { workspace = true }

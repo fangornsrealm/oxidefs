@@ -52,6 +52,7 @@ pub mod vdev;
 pub mod zap;
 pub mod zfsfs;
 pub mod zil;
+pub use oxidefs_zstd as zstd;
 pub mod zvol;
 
 // Convenience re-exports.
@@ -69,6 +70,16 @@ pub use compress::{
     zle_compress, zle_decompress, GzipError, Lz4Error, LzjbError, ZioCompress, ZleError,
     ZIO_COMPRESS_LZ4_ON_VALUE,
 };
+// ZSTD codec (now the separate `oxidefs-zstd` crate): available in every
+// build, including the kernel module. Exposes the raw ZSTD decompression API
+// so the `no_std` build can read OpenZFS zstd blocks without linking `std`.
+pub use zstd::{
+    ZSTD_DCtx, ZSTD_createDCtx, ZSTD_decompress, ZSTD_freeDCtx, ZSTD_isError, ZSTD_MAGICNUMBER,
+};
+// The high-level ZFS zstd wrappers: `zstd_compress` still uses the std-only
+// `zstd-pure-rs` backend (Phase 2 will replace it with the in-crate
+// compressor). `zstd_decompress` / `ZstdError` will be ungated once
+// `compress.rs` is reworked to call the in-crate decompressor above.
 #[cfg(feature = "zstd")]
 pub use compress::{zstd_compress, zstd_decompress, ZstdError, ZIO_COMPRESS_ZSTD_ON_VALUE};
 pub use ddt::{Ddt, DdtEntry, DdtInsert, DdtKey, DdtStats};
