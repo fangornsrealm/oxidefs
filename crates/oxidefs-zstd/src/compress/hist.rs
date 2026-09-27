@@ -114,73 +114,45 @@ pub fn HIST_count_parallel_wksp(
         // Pipeline the first u32 like upstream's `cached` variable.
         let mut ip = 4usize;
         // Counter arrays c1/c2/c3/c4 are 256 entries; all symbols are u8 so
-        // indices are in 0..256.
+        // indices are in 0..256 — safe to index directly.
         let mut cached: u32 = MEM_read32(src);
         // Process in stripes of 16 bytes (4 × u32 loads).
         while ip + 15 < iend {
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
-            unsafe {
-                let v = c1.get_unchecked_mut((c & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c2.get_unchecked_mut(((c >> 8) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c3.get_unchecked_mut(((c >> 16) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c4.get_unchecked_mut((c >> 24) as usize);
-                *v = (*v).wrapping_add(1);
-            }
+            c1[(c & 0xFF) as usize] = c1[(c & 0xFF) as usize].wrapping_add(1);
+            c2[((c >> 8) & 0xFF) as usize] = c2[((c >> 8) & 0xFF) as usize].wrapping_add(1);
+            c3[((c >> 16) & 0xFF) as usize] = c3[((c >> 16) & 0xFF) as usize].wrapping_add(1);
+            c4[((c >> 24) & 0xFF) as usize] = c4[((c >> 24) & 0xFF) as usize].wrapping_add(1);
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
-            unsafe {
-                let v = c1.get_unchecked_mut((c & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c2.get_unchecked_mut(((c >> 8) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c3.get_unchecked_mut(((c >> 16) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c4.get_unchecked_mut((c >> 24) as usize);
-                *v = (*v).wrapping_add(1);
-            }
+            c1[(c & 0xFF) as usize] = c1[(c & 0xFF) as usize].wrapping_add(1);
+            c2[((c >> 8) & 0xFF) as usize] = c2[((c >> 8) & 0xFF) as usize].wrapping_add(1);
+            c3[((c >> 16) & 0xFF) as usize] = c3[((c >> 16) & 0xFF) as usize].wrapping_add(1);
+            c4[((c >> 24) & 0xFF) as usize] = c4[((c >> 24) & 0xFF) as usize].wrapping_add(1);
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
-            unsafe {
-                let v = c1.get_unchecked_mut((c & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c2.get_unchecked_mut(((c >> 8) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c3.get_unchecked_mut(((c >> 16) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c4.get_unchecked_mut((c >> 24) as usize);
-                *v = (*v).wrapping_add(1);
-            }
+            c1[(c & 0xFF) as usize] = c1[(c & 0xFF) as usize].wrapping_add(1);
+            c2[((c >> 8) & 0xFF) as usize] = c2[((c >> 8) & 0xFF) as usize].wrapping_add(1);
+            c3[((c >> 16) & 0xFF) as usize] = c3[((c >> 16) & 0xFF) as usize].wrapping_add(1);
+            c4[((c >> 24) & 0xFF) as usize] = c4[((c >> 24) & 0xFF) as usize].wrapping_add(1);
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
-            unsafe {
-                let v = c1.get_unchecked_mut((c & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c2.get_unchecked_mut(((c >> 8) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c3.get_unchecked_mut(((c >> 16) & 0xFF) as usize);
-                *v = (*v).wrapping_add(1);
-                let v = c4.get_unchecked_mut((c >> 24) as usize);
-                *v = (*v).wrapping_add(1);
-            }
+            c1[(c & 0xFF) as usize] = c1[(c & 0xFF) as usize].wrapping_add(1);
+            c2[((c >> 8) & 0xFF) as usize] = c2[((c >> 8) & 0xFF) as usize].wrapping_add(1);
+            c3[((c >> 16) & 0xFF) as usize] = c3[((c >> 16) & 0xFF) as usize].wrapping_add(1);
+            c4[((c >> 24) & 0xFF) as usize] = c4[((c >> 24) & 0xFF) as usize].wrapping_add(1);
         }
         // Roll back the "cached" prefetch: its 4 bytes weren't yet
         // counted.
         ip -= 4;
         // Tail: remaining bytes counted scalar.
         while ip < iend {
-            // SAFETY: ip < iend == src.len(). c1 is 256 entries.
-            unsafe {
-                let v = c1.get_unchecked_mut(*src.get_unchecked(ip) as usize);
-                *v = (*v).wrapping_add(1);
-            }
+            c1[src[ip] as usize] = c1[src[ip] as usize].wrapping_add(1);
             ip += 1;
         }
     }

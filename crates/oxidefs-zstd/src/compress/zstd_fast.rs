@@ -14,7 +14,7 @@
 #[cfg(feature = "no_std")]
 use alloc::vec::Vec;
 
-use crate::common::mem::MEM_read32;
+use crate::common::mem::{MEM_read32, MEM_readLE32, MEM_readLE64};
 use crate::compress::match_state::{
     ZSTD_MatchState_t, ZSTD_comparePackedTags, ZSTD_index_overlap_check, ZSTD_window_hasExtDict,
     ZSTD_writeTaggedIndex, ZSTD_SHORT_CACHE_TAG_BITS,
@@ -71,6 +71,21 @@ pub fn ZSTD_getLowestMatchIndex(ms: &ZSTD_MatchState_t, curr: u32, windowLog: u3
     }
 }
 
+/// Safe slice-based version of the per-position hash used by the fast
+/// matcher. Reads the LE word at `pos` and feeds it to the MLS-specific
+/// hash. Callers guarantee `pos + word ≤ buf.len()` via the `ilimit`
+/// loop invariant, so the slice read is always in bounds.
+#[inline(always)]
+fn fast_hash_at<const MLS: u32>(buf: &[u8], pos: usize, hlog: u32) -> usize {
+    match MLS {
+        5 => ZSTD_hash5(MEM_readLE64(&buf[pos..]), hlog, 0),
+        6 => ZSTD_hash6(MEM_readLE64(&buf[pos..]), hlog, 0),
+        7 => ZSTD_hash7(MEM_readLE64(&buf[pos..]), hlog, 0),
+        8 => ZSTD_hash8(MEM_readLE64(&buf[pos..]), hlog, 0),
+        _ => ZSTD_hash4(MEM_readLE32(&buf[pos..]), hlog, 0) as usize,
+    }
+}
+
 /// Port of `ZSTD_match4Found_branch` — validates a candidate match
 /// via an explicit early-out branch + 32-bit compare. Faster than the
 /// CMOV-friendly variant when `match_idx >= idx_low_limit` is
@@ -88,11 +103,11 @@ pub fn ZSTD_match4Found_branch(
     if match_idx < idx_low_limit || match_pos >= current_pos {
         return false;
     }
-    // SAFETY: when the candidate is in-range and before `current_pos`,
-    // the caller's loop invariant guarantees `match_pos + 4 ≤ buf.len()`.
-    // `current_pos` is the matcher's `ip0` ≤ `ilimit < buf.len() - 4`.
-    let m = unsafe { (buf.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned() };
-    let c = unsafe { (buf.as_ptr().wrapping_add(current_pos) as *const u32).read_unaligned() };
+    // When the candidate is in-range and before `current_pos`, the caller's
+    // loop invariant guarantees `match_pos + 4 ≤ buf.len()`. `current_pos` is
+    // the matcher's `ip0` ≤ `ilimit < buf.len() - 4`.
+    let m = crate::common::mem::MEM_read32(&buf[match_pos..]);
+    let c = crate::common::mem::MEM_read32(&buf[current_pos..]);
     m == c
 }
 
@@ -116,22 +131,21 @@ pub fn ZSTD_match4Found_cmov(
     static DUMMY: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
     // Mirror upstream's `ZSTD_selectAddr(matchIdx, idxLowLimit, real,
     // dummy)`: pick the read source via a CMOV-style predicate, then
-    // unconditionally load 4 bytes from it. The slice-bounds-check
-    // version emits a `cmp/jb` pair before each load, breaking CMOV
-    // codegen. Caller ensures: when the candidate is in-range and
-    // before `current_pos`, `match_pos + 4 ≤ buf.len()`. `current_pos`
-    // is `ip0`, which is similarly ≤ ilimit < buf.len() - 4.
-    let real_ptr = buf.as_ptr().wrapping_add(match_pos);
-    let dummy_ptr = DUMMY.as_ptr();
+    // unconditionally load 4 bytes from it. Caller ensures: when the
+    // candidate is in-range and before `current_pos`, `match_pos + 4 ≤
+    // buf.len()`. `current_pos` is `ip0`, which is similarly ≤
+    // ilimit < buf.len() - 4.
     let in_range = match_idx >= idx_low_limit && match_pos < current_pos;
-    let m_ptr = if in_range { real_ptr } else { dummy_ptr };
-    let c_ptr = buf.as_ptr().wrapping_add(current_pos);
-    // SAFETY: see comment above. `m_ptr` is either DUMMY (4 bytes
-    // valid) or `buf[match_pos..match_pos+4]` (in-range when the
-    // predicate is true). `c_ptr` is `buf[current_pos..current_pos+4]`
-    // which is in-range by the caller's loop invariant.
-    let m = unsafe { (m_ptr as *const u32).read_unaligned() };
-    let c = unsafe { (c_ptr as *const u32).read_unaligned() };
+    // `m` is either DUMMY (4 valid bytes) or `buf[match_pos..match_pos+4]`
+    // (in-range when the predicate is true). `c` is
+    // `buf[current_pos..current_pos+4]` which is in-range by the caller's
+    // loop invariant.
+    let m = if in_range {
+        crate::common::mem::MEM_read32(&buf[match_pos..])
+    } else {
+        crate::common::mem::MEM_read32(&DUMMY)
+    };
+    let c = crate::common::mem::MEM_read32(&buf[current_pos..]);
     if m != c {
         return false;
     }
@@ -365,7 +379,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
     // Without this, every per-byte `ms.hashTable[h]` chases the Vec
     // pointer through the matchState struct each iteration —
     // measurable overhead on the L1 inner loop.
-    let hashTable = ms.hashTable.as_mut_ptr();
+    let hashTable = ms.hashTable.as_mut_slice();
     'search: loop {
         let mut step = stepSize;
         let mut nextStep = ip0 + kStepIncr;
@@ -377,36 +391,19 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             break 'search;
         }
 
-        // SAFETY: outer-loop check `ip3 < ilimit = iend - 8` gives
-        // `ip0 < ilimit - 1 < iend - 8`, so `ip0 + 8 < iend = src.len()`.
-        // `ip1 = ip0 + 1` is similarly bounded. `MLS` is in {4,5,6,7}
-        // — for MLS=4 we need 4 bytes, else 8.
-        let mut hash0 = unsafe {
-            let p = src.as_ptr().wrapping_add(ip0);
-            match MLS {
-                5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
-            }
-        };
-        let mut hash1 = unsafe {
-            let p = src.as_ptr().wrapping_add(ip1);
-            match MLS {
-                5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
-            }
-        };
+        // The `ip3 < ilimit = iend - 8` loop invariant gives
+        // `ip0 + 8 < iend = src.len()` and `ip1 + 8 < src.len()`, so the
+        // 8-byte LE reads below are always in bounds.
+        let mut hash0 = fast_hash_at::<MLS>(src, ip0, hlog);
+        let mut hash1 = fast_hash_at::<MLS>(src, ip1, hlog);
         // SAFETY: every hash value is bounded by `1 << hlog`, and
         // `hashTable.len() == 1 << hlog` by allocation. The slice
         // bounds check is a per-iter `cmp 0x20(%rsp), %rax; jae`
         // pair (~7% of L1 cycles) that LLVM can't elide because it
         // doesn't track the post-shift hash value range.
-        let mut matchIdx = unsafe { *hashTable.add(hash0) };
+        // `hash0` is bounded by `1 << hlog == hashTable.len()` by hash
+        // construction, so plain indexing is in bounds.
+        let mut matchIdx = hashTable[hash0];
         let mut current0: u32;
 
         // Search-only inner loop. Mirrors upstream's structure where a
@@ -417,11 +414,9 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
         // shrinking the I-cache footprint of the hot search path.
         let (match0, mut mLength, offcode) = loop {
             current0 = base_off.wrapping_add(ip0 as u32);
-            // SAFETY: hash0 < (1 << hlog) == hashTable.len(), by hash
+            // `hash0 < (1 << hlog) == hashTable.len()`, by hash
             // construction. See top-of-loop comment on `matchIdx`.
-            unsafe {
-                *hashTable.add(hash0) = current0;
-            }
+            hashTable[hash0] = current0;
 
             // Repcode check at ip2. Mirror upstream's
             // `const U32 rval = MEM_read32(ip2 - rep_offset1);` exactly:
@@ -432,16 +427,14 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             // preamble so `ip2 - rep_offset1 >= prefixStart`. Dropping the
             // `if rep_safe { … } else { ip2 }` select removes a CMOV from
             // the hottest loop body (this check runs every search step).
-            // SAFETY: loop invariant `ip3 < ilimit = iend - 8` gives
-            // `ip2 + 4 < iend - 4 ≤ src.len()`; `ip2.wrapping_sub(
-            // rep_offset1) ≤ ip2` for the in-window cases above, so the
-            // 4-byte read stays in-bounds (identical to the address the
-            // prior `rep_safe` branch already read from).
+            // Loop invariant `ip3 < ilimit = iend - 8` gives
+            // `ip2 + 4 < iend - 4 ≤ src.len()`; `rep_read_pos ≤ ip2` for the
+            // in-window cases above, so both 4-byte reads are in bounds
+            // (identical to the address the prior `rep_safe` branch already
+            // read from).
             let rep_read_pos = ip2.wrapping_sub(rep_offset1 as usize);
-            let rep_rval =
-                unsafe { (src.as_ptr().wrapping_add(rep_read_pos) as *const u32).read_unaligned() };
-            let rep_cval =
-                unsafe { (src.as_ptr().wrapping_add(ip2) as *const u32).read_unaligned() };
+            let rep_rval = MEM_read32(&src[rep_read_pos..]);
+            let rep_cval = MEM_read32(&src[ip2..]);
             if ZSTD_fastTraceEnabled(istart, ip2, base_off.wrapping_add(ip2 as u32)) {
                 { /* eprintln removed for no_std */ }
             }
@@ -454,10 +447,8 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                 if ZSTD_fastTraceEnabled(istart, ip0, base_off.wrapping_add(ip0 as u32)) {
                     { /* eprintln removed for no_std */ }
                 }
-                // SAFETY: hash1 < hashTable.len() as above.
-                unsafe {
-                    *hashTable.add(hash1) = base_off.wrapping_add(ip1 as u32);
-                }
+                // `hash1 < hashTable.len()` as above.
+                hashTable[hash1] = base_off.wrapping_add(ip1 as u32);
                 break (match0, back + 4, REPCODE_TO_OFFBASE(1));
             }
 
@@ -475,9 +466,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                 { /* eprintln removed for no_std */ }
             }
             if match0_found {
-                unsafe {
-                    *hashTable.add(hash1) = base_off.wrapping_add(ip1 as u32);
-                }
+                hashTable[hash1] = base_off.wrapping_add(ip1 as u32);
                 let mut match0 = match0_pos;
                 rep_offset2 = rep_offset1;
                 rep_offset1 = (ip0 - match0) as u32;
@@ -495,28 +484,17 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             }
 
             // Shift positions for the second hash check.
-            matchIdx = unsafe { *hashTable.add(hash1) };
+            matchIdx = hashTable[hash1];
             hash0 = hash1;
-            // SAFETY: `ip2 < ilimit = iend - 8` by loop invariant, so
+            // `ip2 < ilimit = iend - 8` by loop invariant, so
             // `ip2 + 8 < iend = src.len()`.
-            hash1 = unsafe {
-                let p = src.as_ptr().wrapping_add(ip2);
-                match MLS {
-                    5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
-                }
-            };
+            hash1 = fast_hash_at::<MLS>(src, ip2, hlog);
             ip0 = ip1;
             ip1 = ip2;
             ip2 = ip3;
 
             current0 = base_off.wrapping_add(ip0 as u32);
-            unsafe {
-                *hashTable.add(hash0) = current0;
-            }
+            hashTable[hash0] = current0;
 
             // Second hash check at the shifted ip0.
             let match0_pos2 = matchIdx.wrapping_sub(base_off) as usize;
@@ -530,9 +508,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             }
             if match0_found2 {
                 if step <= 4 {
-                    unsafe {
-                        *hashTable.add(hash1) = base_off.wrapping_add(ip1 as u32);
-                    }
+                    hashTable[hash1] = base_off.wrapping_add(ip1 as u32);
                 }
                 let mut match0 = matchIdx.wrapping_sub(base_off) as usize;
                 rep_offset2 = rep_offset1;
@@ -552,19 +528,10 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
 
             // No match: step-advance and loop again. When we reach
             // `ilimit`, exit the outer search entirely (skipping emit).
-            matchIdx = unsafe { *hashTable.add(hash1) };
+            matchIdx = hashTable[hash1];
             hash0 = hash1;
-            // SAFETY: `ip2 < ilimit = iend - 8` by loop invariant.
-            hash1 = unsafe {
-                let p = src.as_ptr().wrapping_add(ip2);
-                match MLS {
-                    5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
-                }
-            };
+            // `ip2 < ilimit = iend - 8` by loop invariant.
+            hash1 = fast_hash_at::<MLS>(src, ip2, hlog);
             ip0 = ip1;
             ip1 = ip2;
             ip2 = ip0 + step;
@@ -591,48 +558,20 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
         if ip0 <= ilimit {
             // Hash table fill at curr0+2 (for next iter's first hash).
             let curr_plus2_pos = current0.wrapping_sub(base_off).wrapping_add(2) as usize;
-            // SAFETY: upstream reaches this block only when `ip0 <= ilimit`;
+            // Upstream reaches this block only when `ip0 <= ilimit`;
             // `current0 + 2` is the pre-match `ip0 + 2`, which is still
             // within the same matchable block window.
-            let h = unsafe {
-                let p = src.as_ptr().wrapping_add(curr_plus2_pos);
-                match MLS {
-                    5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
-                }
-            };
-            unsafe {
-                *hashTable.add(h) = current0.wrapping_add(2);
-            }
-            // SAFETY: `ip0 <= ilimit = iend - 8` gives `ip0 - 2 + 8 <= iend`;
+            let h = fast_hash_at::<MLS>(src, curr_plus2_pos, hlog);
+            hashTable[h] = current0.wrapping_add(2);
+            // `ip0 <= ilimit = iend - 8` gives `ip0 - 2 + 8 <= iend`;
             // after a stored match, `ip0 >= anchor + 4`, so `ip0 >= 2`.
-            let h = unsafe {
-                let p = src.as_ptr().wrapping_add(ip0 - 2);
-                match MLS {
-                    5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                    _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
-                }
-            };
-            unsafe {
-                *hashTable.add(h) = base_off.wrapping_add((ip0 - 2) as u32);
-            }
+            let h = fast_hash_at::<MLS>(src, ip0 - 2, hlog);
+            hashTable[h] = base_off.wrapping_add((ip0 - 2) as u32);
             while ip0 <= ilimit && rep_offset2 > 0 {
-                // SAFETY: `ip0 ≤ ilimit = iend - 8`, so `ip0 + 4 ≤ iend
+                // `ip0 ≤ ilimit = iend - 8`, so `ip0 + 4 ≤ iend
                 // = src.len()`; `ip0 - rep_offset2 ≤ ip0` so same bound.
-                let cval =
-                    unsafe { (src.as_ptr().wrapping_add(ip0) as *const u32).read_unaligned() };
-                let rval = unsafe {
-                    (src.as_ptr()
-                        .wrapping_add(ip0.wrapping_sub(rep_offset2 as usize))
-                        as *const u32)
-                        .read_unaligned()
-                };
+                let cval = MEM_read32(&src[ip0..]);
+                let rval = MEM_read32(&src[ip0.wrapping_sub(rep_offset2 as usize)..]);
                 if cval != rval {
                     break;
                 }
@@ -640,23 +579,10 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                     ZSTD_count_unchecked(src, ip0 + 4, ip0 + 4 - rep_offset2 as usize, iend)
                 } + 4;
                 core::mem::swap(&mut rep_offset1, &mut rep_offset2);
-                // SAFETY: `ip0 ≤ ilimit < iend = src.len()`.
-                let h = unsafe {
-                    let p = src.as_ptr().wrapping_add(ip0);
-                    match MLS {
-                        5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                        6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                        7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                        8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-                        _ => {
-                            ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize
-                        }
-                    }
-                };
-                // SAFETY: h < (1 << hlog) == hashTable.len(), by hash construction.
-                unsafe {
-                    *hashTable.add(h) = base_off.wrapping_add(ip0 as u32);
-                }
+                // `ip0 ≤ ilimit < iend = src.len()`.
+                let h = fast_hash_at::<MLS>(src, ip0, hlog);
+                // h < (1 << hlog) == hashTable.len(), by hash construction.
+                hashTable[h] = base_off.wrapping_add(ip0 as u32);
                 ZSTD_storeSeq(
                     seqStore,
                     0,

@@ -14,9 +14,11 @@
 //! requirement.
 
 use crate::common::bits::ZSTD_NbCommonBytes;
+use crate::common::mem::{
+    MEM_64bits, MEM_read16, MEM_read32, MEM_readLE32, MEM_readLE64, MEM_readST,
+};
 #[cfg(feature = "no_std")]
 use alloc::vec;
-use crate::common::mem::{MEM_64bits, MEM_readLE32, MEM_readLE64};
 
 // Primes from upstream — must not drift.
 pub const PRIME_3BYTES: u32 = 506_832_829;
@@ -335,24 +337,16 @@ fn ZSTD_count_2segments_first_segment(
     let in_limit = vend_pos.min(input_buf.len());
     let match_limit = mend_pos.min(dict_buf.len());
     let inLoopLimit = in_limit.saturating_sub(word - 1);
-    let input_base = input_buf.as_ptr();
-    let dict_base = dict_buf.as_ptr();
 
     if pIn < inLoopLimit && pIn + word <= input_buf.len() && pMatch + word <= match_limit {
-        let diff = unsafe {
-            (dict_base.add(pMatch) as *const usize).read_unaligned()
-                ^ (input_base.add(pIn) as *const usize).read_unaligned()
-        };
+        let diff = MEM_readST(&dict_buf[pMatch..]) ^ MEM_readST(&input_buf[pIn..]);
         if diff != 0 {
             return ZSTD_NbCommonBytes(diff) as usize;
         }
         pIn += word;
         pMatch += word;
         while pIn < inLoopLimit && pIn + word <= input_buf.len() && pMatch + word <= match_limit {
-            let diff = unsafe {
-                (dict_base.add(pMatch) as *const usize).read_unaligned()
-                    ^ (input_base.add(pIn) as *const usize).read_unaligned()
-            };
+            let diff = MEM_readST(&dict_buf[pMatch..]) ^ MEM_readST(&input_buf[pIn..]);
             if diff == 0 {
                 pIn += word;
                 pMatch += word;
@@ -363,33 +357,29 @@ fn ZSTD_count_2segments_first_segment(
         }
     }
 
-    unsafe {
-        if MEM_64bits() != 0
-            && pIn + 3 < in_limit
-            && pIn + 4 <= input_buf.len()
-            && pMatch + 4 <= match_limit
-            && (dict_base.add(pMatch) as *const u32).read_unaligned()
-                == (input_base.add(pIn) as *const u32).read_unaligned()
-        {
-            pIn += 4;
-            pMatch += 4;
-        }
-        if pIn + 1 < in_limit
-            && pIn + 2 <= input_buf.len()
-            && pMatch + 2 <= match_limit
-            && (dict_base.add(pMatch) as *const u16).read_unaligned()
-                == (input_base.add(pIn) as *const u16).read_unaligned()
-        {
-            pIn += 2;
-            pMatch += 2;
-        }
-        if pIn < in_limit
-            && pIn < input_buf.len()
-            && pMatch < match_limit
-            && *dict_base.add(pMatch) == *input_base.add(pIn)
-        {
-            pIn += 1;
-        }
+    if MEM_64bits() != 0
+        && pIn + 3 < in_limit
+        && pIn + 4 <= input_buf.len()
+        && pMatch + 4 <= match_limit
+        && MEM_read32(&dict_buf[pMatch..]) == MEM_read32(&input_buf[pIn..])
+    {
+        pIn += 4;
+        pMatch += 4;
+    }
+    if pIn + 1 < in_limit
+        && pIn + 2 <= input_buf.len()
+        && pMatch + 2 <= match_limit
+        && MEM_read16(&dict_buf[pMatch..]) == MEM_read16(&input_buf[pIn..])
+    {
+        pIn += 2;
+        pMatch += 2;
+    }
+    if pIn < in_limit
+        && pIn < input_buf.len()
+        && pMatch < match_limit
+        && dict_buf[pMatch] == input_buf[pIn]
+    {
+        pIn += 1;
     }
 
     pIn - start
@@ -478,23 +468,16 @@ pub fn ZSTD_count(buf: &[u8], in_pos: usize, match_pos: usize, in_limit: usize) 
     let in_limit = in_limit.min(buf.len());
     debug_assert!(in_limit >= word - 1);
     let inLoopLimit = in_limit.saturating_sub(word - 1);
-    let base = buf.as_ptr();
 
     if pIn < inLoopLimit && pIn + word <= buf.len() && pMatch + word <= buf.len() {
-        let diff = unsafe {
-            (base.add(pMatch) as *const usize).read_unaligned()
-                ^ (base.add(pIn) as *const usize).read_unaligned()
-        };
+        let diff = MEM_readST(&buf[pMatch..]) ^ MEM_readST(&buf[pIn..]);
         if diff != 0 {
             return ZSTD_NbCommonBytes(diff) as usize;
         }
         pIn += word;
         pMatch += word;
         while pIn < inLoopLimit && pIn + word <= buf.len() && pMatch + word <= buf.len() {
-            let diff = unsafe {
-                (base.add(pMatch) as *const usize).read_unaligned()
-                    ^ (base.add(pIn) as *const usize).read_unaligned()
-            };
+            let diff = MEM_readST(&buf[pMatch..]) ^ MEM_readST(&buf[pIn..]);
             if diff == 0 {
                 pIn += word;
                 pMatch += word;
@@ -504,33 +487,25 @@ pub fn ZSTD_count(buf: &[u8], in_pos: usize, match_pos: usize, in_limit: usize) 
             return pIn - start;
         }
     }
-    unsafe {
-        if MEM_64bits() != 0
-            && pIn + 3 < in_limit
-            && pIn + 4 <= buf.len()
-            && pMatch + 4 <= buf.len()
-            && (base.add(pMatch) as *const u32).read_unaligned()
-                == (base.add(pIn) as *const u32).read_unaligned()
-        {
-            pIn += 4;
-            pMatch += 4;
-        }
-        if pIn + 1 < in_limit
-            && pIn + 2 <= buf.len()
-            && pMatch + 2 <= buf.len()
-            && (base.add(pMatch) as *const u16).read_unaligned()
-                == (base.add(pIn) as *const u16).read_unaligned()
-        {
-            pIn += 2;
-            pMatch += 2;
-        }
-        if pIn < in_limit
-            && pIn < buf.len()
-            && pMatch < buf.len()
-            && *base.add(pMatch) == *base.add(pIn)
-        {
-            pIn += 1;
-        }
+    if MEM_64bits() != 0
+        && pIn + 3 < in_limit
+        && pIn + 4 <= buf.len()
+        && pMatch + 4 <= buf.len()
+        && MEM_read32(&buf[pMatch..]) == MEM_read32(&buf[pIn..])
+    {
+        pIn += 4;
+        pMatch += 4;
+    }
+    if pIn + 1 < in_limit
+        && pIn + 2 <= buf.len()
+        && pMatch + 2 <= buf.len()
+        && MEM_read16(&buf[pMatch..]) == MEM_read16(&buf[pIn..])
+    {
+        pIn += 2;
+        pMatch += 2;
+    }
+    if pIn < in_limit && pIn < buf.len() && pMatch < buf.len() && buf[pMatch] == buf[pIn] {
+        pIn += 1;
     }
     pIn - start
 }
