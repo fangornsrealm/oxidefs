@@ -25,8 +25,9 @@ check-data:
 
 # Regenerate the C-oracle golden artifacts (43-plan §6 layer 2, §9 green gate).
 # Compiles + runs the standalone C oracles in tests/oracle/ (fletcher-2,
-# aes-192-gcm, aes-{128,192,256}-ccm — zstd excluded, T4b/T4c deferred) and
-# rewrites:
+# aes-192-gcm, aes-{128,192,256}-ccm — zstd parity is pinned by the
+# `zstd_oracle` integration test instead, `cargo test -p oxidefs-zfs
+# --features zstd`) and rewrites:
 #   crates/oxidefs-zfs/src/chksum/golden_vectors.rs   (the FLETCHER2_VECTORS table)
 #   tests/oracle/golden/aes192_gcm_512.hex
 #   tests/oracle/golden/ccm{128,192,256}_512.hex       (written by the C oracle)
@@ -111,13 +112,15 @@ parity-interop:
 
 # 43-plan §6 layer 5 (parity algorithm matrix, §9 green gate): for each
 # user-selectable Layer-1 algorithm — fletcher2, noparity (= checksum=off),
-# aes-192-gcm, aes-128/192/256-ccm — create a live OpenZFS pool with that
-# option, assert it is engaged, write + read back 4 MiB (cmp), assert
-# "No known data errors", and tear down. Root required for the C backend;
-# zilog/zilog2/label/gang_header are internal (not user-selectable) and the
-# A→B/B→A block-level Rust↔C exchange is the K8/K9 gate — both recorded as
-# documented SKIPs (parity pinned by the C-oracle golden vectors instead);
-# zstd is out of scope (T4b/T4c deferred). If the ZFS mount is unavailable,
+# aes-192-gcm, aes-128/192/256-ccm, zstd (compression=zstd) — create a live
+# OpenZFS pool with that option, assert it is engaged, write + read back
+# 4 MiB (cmp), assert "No known data errors", and tear down. Root required
+# for the C backend; zilog/zilog2/label/gang_header are internal (not
+# user-selectable) and the A→B/B→A block-level Rust↔C exchange is the K8/K9
+# gate — both recorded as documented SKIPs (parity pinned by the C-oracle
+# golden vectors instead); zstd byte-parity is additionally pinned by the
+# `zstd_oracle` C-oracle test (both directions) + the `no_std`+`zstd`
+# round-trip tests (T4b/T4c done). If the ZFS mount is unavailable,
 # the live rows are recorded SKIP (documented) and the gate exits 0.
 #   make parity-algs
 parity-algs:

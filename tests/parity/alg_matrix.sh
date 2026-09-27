@@ -17,6 +17,7 @@
 #   algs-aes-128-ccm    zpool create -O encryption=aes-128-ccm
 #   algs-aes-192-ccm    zpool create -O encryption=aes-192-ccm
 #   algs-aes-256-ccm    zpool create -O encryption=aes-256-ccm
+#   algs-zstd           zpool create -O compression=zstd
 #
 # Recorded SKIP (not exercisable as user options on a live pool):
 #   algs-zilog / algs-zilog2 / algs-label / algs-gang_header — internal
@@ -29,7 +30,10 @@
 #     self-skip in run.sh). The Rust engine's transforms are byte-pinned
 #     by the C-oracle golden vectors (layer 2) and the pipeline tests.
 #
-# zstd is intentionally out of scope (T4b/T4c deferred — user instruction).
+# zstd (T4b/T4c) is implemented: the live row above proves the C side
+# accepts a `compression=zstd` pool + I/O; the Rust-side byte parity is
+# pinned by the C-oracle integration test (`zstd_oracle`, both directions)
+# and the `no_std` + `zstd` round-trip tests (43-plan §4.3).
 #
 # Prerequisites (otherwise all rows are recorded SKIP, documented):
 #   zpool + zfs, root or sudo, a writable vdev location, and a working
@@ -293,6 +297,45 @@ run_cipher_row() {
     ok "$row: PASS"
 }
 
+# run_compress_row <row> <propval> <pool>
+run_compress_row() {
+    local row="$1" propval="$2" pool="$3"
+    local vdev="$WORK/$pool.img"
+    step "row: compression $row"
+
+    dd if=/dev/zero of="$vdev" bs=1M count="$VDEV_MB" status=none
+    if ! c zpool create -O "compression=$propval" -o "altroot=$ALT" "$pool" "$vdev"; then
+        bad "$row: zpool create (compression=$propval)"; record "$row" FAIL; return 1
+    fi
+    CURRENT="$pool"
+    # `compression` is a dataset property (pool-root dataset carries it).
+    if ! c_get zfs get -H -o value compression "$pool"; then
+        bad "$row: zfs get compression"; record "$row" FAIL; return 1
+    fi
+    if [ "$CGOUT" != "$propval" ]; then
+        bad "$row: expected compression=$propval, got $CGOUT"; record "$row" FAIL; return 1
+    fi
+    ok "$row: engaged (compression=$CGOUT)"
+    # Auto-mounted at create time: unmount (best-effort) so the mount below is deterministic.
+    "${SUDO[@]}" timeout 15 zfs unmount "$pool" >/dev/null 2>&1 || true
+    if ! c zfs mount "$pool"; then
+        bad "$row: zfs mount"; record "$row" FAIL; return 1
+    fi
+    if ! roundtrip "$pool" "$row"; then
+        bad "$row: 4 MiB write/read/cmp"; record "$row" FAIL; return 1
+    fi
+    if ! pool_status_ok "$pool" "$row"; then
+        bad "$row: zpool status (data errors)"; record "$row" FAIL; return 1
+    fi
+    c zfs unmount "$pool" 2>/dev/null || true
+    if ! c zpool destroy "$pool"; then
+        bad "$row: zpool destroy (teardown)"; record "$row" FAIL; return 1
+    fi
+    CURRENT=""
+    record "$row" PASS
+    ok "$row: PASS"
+}
+
 # ── documented SKIP rows (recorded on every run) ───────────────────────
 record_documented_skips() {
     skip "algs-zilog: internal ZIL checksum — not user-selectable (zfs set rejects it); parity pinned by C-oracle golden vectors + unit tests (43-plan §1)"
@@ -313,7 +356,7 @@ record_documented_skips() {
 if ! check_prereqs; then
     printf '\n(prereqs) %s — recording all rows SKIP (documented)\n' "$PREFLIGHT_REASON"
     record_documented_skips
-    for row in algs-fletcher2 algs-noparity algs-aes-192-gcm algs-aes-128-ccm algs-aes-192-ccm algs-aes-256-ccm; do
+    for row in algs-fletcher2 algs-noparity algs-aes-192-gcm algs-aes-128-ccm algs-aes-192-ccm algs-aes-256-ccm algs-zstd; do
         skip "$row: prereqs: $PREFLIGHT_REASON"
         record "$row" SKIP
     done
@@ -330,6 +373,7 @@ run_cipher_row   algs-aes-192-gcm aes-192-gcm algt_g192
 run_cipher_row   algs-aes-128-ccm aes-128-ccm algt_c128
 run_cipher_row   algs-aes-192-ccm aes-192-ccm algt_c192
 run_cipher_row   algs-aes-256-ccm aes-256-ccm algt_c256
+run_compress_row algs-zstd        zstd        algt_zstd
 
 record_documented_skips
 

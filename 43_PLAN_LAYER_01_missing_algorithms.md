@@ -26,9 +26,10 @@
 > values 5..13 are identical in all three trees**, which is the parity target).
 >
 > **Document status:** planning document; **T4a** (zstd format), **T1**
-> (checksums), **T2** (AES-192-GCM), **T3** (AES-CCM) and **T5** (parity
-> hardening) are **done** — see their ✅ markers. Only **T4b/T4c** (the
-> `no_std` zstd codec) remain.
+> (checksums), **T2** (AES-192-GCM), **T3** (AES-CCM), **T5** (parity
+> hardening) and **T4b/T4c** (`no_std` zstd codec + minimal encoder —
+> superseded by a full `no_std` compressor + decompressor port) are **done**
+> — see their ✅ markers. **All tasks in this plan are complete.**
 > Status legend:
 > **✅ done · 🐛 bug · ⏳ planned · ➖ rejected (stays recognized, never misread).**
 
@@ -45,18 +46,18 @@
 | checksum `label` (3) / `gang_header` (4) | `zio_checksum_table`: sha256 + `METADATA|EMBEDDED` | ✅ **implemented (T1)**: sha256 + embedded semantics | sha256 alias + embedded semantics | **T1** ✅ |
 | cipher `aes-192-gcm` | `module/icp/io/aes.c` `CKM_AES_GCM`; kernel `module/os/linux/zfs/zio_crypt.c` | ✅ **implemented (T2)**: `AesGcm<aes::Aes192, U12>` + 24-byte key derivation; NIST zero-vector, C-oracle golden, pipeline round-trip, cross-cipher invariants all pinned | `AesGcm<aes::Aes192, U12>` + 24-byte key derivation | **T2** ✅ |
 | cipher `aes-{128,192,256}-ccm` | `module/icp/algs/modes/ccm.c` (904 lines) + `module/icp/io/aes.c` (`CKM_AES_CCM`) | ✅ **implemented (T3)**: in-crate CCM per NIST SP 800-38C / RFC 3610 over the `aes` crate (12-byte nonce, 16-byte MAC, 32-byte AAD, MAC postfix — same iovec layout as GCM); RFC 3610 §8 vector pinned byte-for-byte, C-oracle golden vectors, 21 tests green | in-crate CCM per NIST SP 800-38C (12-byte nonce, 16-byte MAC, 32-byte AAD) | **T3** ✅ |
-| compression `zstd` (16) | `module/zstd/zfs_zstd.c` (L541/L689), `include/sys/zstd/zstd.h` (`zfs_get_hdrmeta` L156) | ✅ **wired, format fixed (T4a)**: 8-byte header + `ZSTD_f_zstd1_magicless` frame, verified against system `libzstd` by the C-oracle round-trip test (`tests/oracle/zstd_oracle_test.rs`, both directions) | (b) `no_std` decoder, (c) minimal `no_std` encoder | **T4** (T4a ✅) |
+| compression `zstd` (16) | `module/zstd/zfs_zstd.c` (L541/L689), `include/sys/zstd/zstd.h` (`zfs_get_hdrmeta` L156) | ✅ **wired, format fixed (T4a), `no_std` codec landed (T4b/T4c)**: 8-byte header + `ZSTD_f_zstd1_magicless` frame; the codec is now the in-tree **`no_std` + `alloc` `oxidefs-zstd` crate** (pure-Rust port of C libzstd, compressor + decompressor), enabled by the `zstd` feature in **every** build incl. `no_std`; C-oracle round-trip test (`tests/oracle/zstd_oracle_test.rs`, both directions) + `no_std`+`zstd` round-trip tests + live matrix row (`algs-zstd`) | — (done) | **T4** ✅ (T4a ✅, T4b/T4c ✅) |
 | compression `empty` (4) | `zio_compress_table`: **NULL** compress/decompress (`module/zfs/zio_compress.c` table) | ✅ **parity pinned (T5)**: recognized, rejected in both directions — `compress_empty_rejected_both_directions` (`io/zio.rs`); the NULL/NULL row is pinned in the generated ABI table (`tests/abi/enum_tables_test.rs`) | pin the parity with a test | **T5** ✅ |
 | checksum option with `ZIO_CHECKSUM_VERIFY` (bit 8, `include/sys/zio.h` L123) | `module/zfs/dmu_objset.c` `dedup_changed_cb`; `module/zfs/zio_checksum.c` L251-269 | ✅ **fixed (T5)**: new pure 16-bit **option** decode `ZioChecksum::from_option_u16` → `ChecksumOption { checksum, verify }`; `from_u8` stays strict (the on-disk blkptr byte is 8 bits — VERIFY can never appear in it) | decode-tolerate the bit + flag | **T5** ✅ |
 
 **Bottom line:** both shipped defects are now **fixed** (the
-`ZIO_CHECKSUM_VERIFY` decode — T5; the zstd format defect — T4a); the
-remaining work is additive. **T4b/T4c (the `no_std` zstd decoder +
-minimal encoder) are intentionally deferred** — zstd is out of scope per
-user instruction, and the parity tooling (`make golden`, `make
-parity-algs`) excludes it accordingly. Total estimate for the deferred
-remainder:
-**~2.5–5 weeks**, dominated by T4b (the `no_std` zstd decoder).
+`ZIO_CHECKSUM_VERIFY` decode — T5; the zstd format defect — T4a), and the
+remaining additive work (T4b/T4c — the `no_std` zstd decoder + minimal
+encoder) is **done**: the in-tree `oxidefs-zstd` crate (a `no_std` + `alloc`
+pure-Rust port of the C libzstd compressor **and** decompressor) replaces
+the std-only `zstd-pure-rs` backend, the `zstd` feature works in every build
+(including `no_std`), and the live C matrix gained an `algs-zstd` row.
+**This plan is complete — every task is ✅.**
 
 ---
 
@@ -562,10 +563,26 @@ now proceed on correct foundations.
   identity, and the emitted header always decodes to a valid (version,
   level) under the 4-case reader.
 
-### 4.2 T4b — a `no_std` zstd decoder (decision gate)
+### 4.2 ✅ T4b — a `no_std` zstd decoder (decision gate) — **DONE**
 
-This is the actual "no `no_std` pure-Rust module exists" gap. Options, in
-§5-policy order:
+> **✅ Done:** landed as **Option A**, and a bit further: the `no_std` +
+> `alloc` pure-Rust codec port lives in the in-tree **`oxidefs-zstd`**
+> crate (`crates/oxidefs-zstd/`, a faithful port of the `zstd-pure-rs`
+> v0.1.2 codec — GPL-2.0, the same license class as the OpenZFS code it
+> mirrors — with the `std`-only artifacts (thread-local scratch,
+> `OnceLock` caches, the `rayon`/`mt` paths, the `ZSTD_customMem` hooks)
+> replaced by per-context owned tables or dropped, and the trivially-
+> `unsafe` C idioms replaced with safe Rust). Both the **decoder and the
+> full compressor** (`ZSTD_compress2`, magicless-frame capable) are
+> `no_std`, so the T4c minimal encoder was **absorbed** (Option A's fork
+> already contains an encoder, per §4.3). Acceptance: the full T4a parity
+> suite is green under `--features zstd` **and** `--features no_std,zstd`
+> (oracle round-trips both directions, legacy headers, corruption pins,
+> level mapping, round-trip identity + header decode), and the
+> `is_implemented()` gate now passes `Zstd` in the `no_std` build.
+
+This was the actual “no `no_std` pure-Rust module exists” gap. Options, in
+§5-policy order (kept as the historical record of the decision):
 
 - **Option A — vendored `no_std` fork of a core-only pure-Rust codec.**
   `zstd-pure-rs` (already the std-only backend) uses `std::thread::local`
@@ -589,7 +606,15 @@ options share the **same test suite** (T4a's parity proofs are the
 acceptance gate for either — the codec must make them green under
 `--no-default-features`/`no_std`).
 
-### 4.3 T4c — a minimal `no_std` zstd encoder
+### 4.3 ✅ T4c — a minimal `no_std` zstd encoder — **DONE (absorbed by T4b)**
+
+> **✅ Done:** the `oxidefs-zstd` port contains the **full** single-threaded
+> C libzstd compressor (superset of the planned minimal encoder), so the
+> `zstd_compress` writer path (header + `ZSTD_f_zstd1_magicless` frame,
+> `checksumFlag=0`, `contentSizeFlag=0`) is fully functional in the `no_std`
+> build. The T4c acceptance tests landed as `compress.rs::no_std_tests`
+> (round-trip identity, level variants incl. FAST, header decode, corruption
+> gates), run under `cargo test -p oxidefs-zfs --features no_std,zstd`.
 
 Per the reference-implementation rule, a **valid** frame is the bar, not a
 competitive ratio (the documented zstd parity policy — frame format +
@@ -700,7 +725,7 @@ Five layers, in increasing strength and decreasing frequency:
 | 2 | **C-oracle golden vectors** | byte-for-byte identity with the *exact* C code the kernel loads (`module/icp` for ciphers, `zfs_fletcher.c`/`zfs_zstd.c`-equivalent logic for the rest) | standalone C oracles in the `_golden_gen.c` style (mirror the C type layouts, emit hex via `printf`), compiled with `gcc`; extend into a `tests/oracle/` directory with a `make golden` target that **regenerates** the Rust golden modules; CI hook `git diff --exit-code` after regeneration (the existing `check-data` pattern) |
 | 3 | **Cross-implementation invariants** | internal consistency that survives even without the oracle (e.g. fletcher2 `(a,b)` == fletcher4's first two words; CCM ≠ GCM for identical inputs; 192-GCM key length 24) | plain unit tests |
 | 4 | **Fuzz round-trips** | no input shape breaks encode→decode or corrupts tamper detection | `proptest` (already a dev-dependency) — random sizes/payloads, bit-flips, truncation |
-| 5 | **Live-C interop (opt-in)** | the end-to-end story: OpenZFS reads what we write and vice versa, through a real pool | extend `tests/parity/run.sh` (the `make parity*` harness) with an **algorithm matrix**: for each of {fletcher2, zilog, zilog2, noparity, aes-192-gcm, aes-*-ccm, zstd}, create an OpenZFS pool with that option, write known data, and (i) read it back through the Rust engine / compare the dumped block bytes, (ii) have the Rust engine write a block and have OpenZFS read it — mirroring the existing `_diag_f4.c`/`_diag_lz4.c` diagnostic style. Requires root + the C backend, so it stays opt-in like `make parity-io`. **✅ DONE (C-side matrix):** `tests/parity/alg_matrix.sh` (`make parity-algs`) — for each user-selectable option (fletcher2, noparity=`checksum=off`, aes-192-gcm, aes-128/192/256-ccm): live OpenZFS pool created with the option → engaged asserted (`zfs`/`zpool get`) → 4 MiB urandom write/read + `cmp` through a genuine ZFS mount (k4-style preflight) → "No known data errors" → teardown. Recorded SKIPs: **zilog/zilog2/label/gang_header** are internal ZIL/label/gang-header checksums — not user-selectable (this build's `zfs set` rejects them; allowed: on\|off\|fletcher2\|fletcher4\|sha256\|sha512\|skein\|edonr\|blake3) — parity is pinned by the C-oracle golden vectors (layer 2) instead; **A→B/B→A** block-level Rust↔C exchange = the K8/K9 ZPL binary-compat gate (separate effort, cf. I01/I02 in `run.sh`); **zstd** out of scope (T4b/T4c deferred). |
+| 5 | **Live-C interop (opt-in)** | the end-to-end story: OpenZFS reads what we write and vice versa, through a real pool | extend `tests/parity/run.sh` (the `make parity*` harness) with an **algorithm matrix**: for each of {fletcher2, zilog, zilog2, noparity, aes-192-gcm, aes-*-ccm, zstd}, create an OpenZFS pool with that option, write known data, and (i) read it back through the Rust engine / compare the dumped block bytes, (ii) have the Rust engine write a block and have OpenZFS read it — mirroring the existing `_diag_f4.c`/`_diag_lz4.c` diagnostic style. Requires root + the C backend, so it stays opt-in like `make parity-io`. **✅ DONE (C-side matrix + zstd row):** `tests/parity/alg_matrix.sh` (`make parity-algs`) — for each user-selectable option (fletcher2, noparity=`checksum=off`, aes-192-gcm, aes-128/192/256-ccm, **zstd=`compression=zstd`**): live OpenZFS pool created with the option → engaged asserted (`zfs`/`zpool get`) → 4 MiB urandom write/read + `cmp` through a genuine ZFS mount (k4-style preflight) → "No known data errors" → teardown. Recorded SKIPs: **zilog/zilog2/label/gang_header** are internal ZIL/label/gang-header checksums — not user-selectable (this build's `zfs set` rejects them; allowed: on\|off\|fletcher2\|fletcher4\|sha256\|sha512\|skein\|edonr\|blake3) — parity is pinned by the C-oracle golden vectors (layer 2) instead; **A→B/B→A** block-level Rust↔C exchange = the K8/K9 ZPL binary-compat gate (separate effort, cf. I01/I02 in `run.sh`); zstd byte-parity is pinned by the C-oracle round-trip test (`zstd_oracle`) + the `no_std`+`zstd` round-trip tests (T4b/T4c done) — the live row proves the C side accepts a `compression=zstd` pool. |
 
 **Naming convention (kept):** tests that prove identity with the C reference
 end in `_matches_c_oracle` (existing convention in `chksum`).
@@ -716,11 +741,12 @@ end in `_matches_c_oracle` (existing convention in `chksum`).
 | 3 | ✅ **T2** AES-192-GCM | ~1 day | **done**: generic `AesGcm<aes::Aes192, U12>` alias + 24-byte key path; NIST vector (two-implementation-verified) + C-oracle golden + pipeline round-trip/tamper + cross-cipher invariants, all gates green |
 | 4 | ✅ **T5** `ZIO_CHECKSUM_VERIFY` + `empty` pin + ABI table | 1–2 days | **done**: 16-bit option decode (`from_option_u16` + `ChecksumOption`), `empty` rejection pinned both directions, `data/zio-enum-tables.json` + `tests/abi/enum_tables_test.rs` golden test, `check-data` green |
 | 5 | ✅ **T3** AES-CCM 128/192/256 | 3–5 days | **done**: in-crate CCM over the `aes` crate (RFC 3610 §8 vector byte-for-byte, self-checking C-oracle golden vectors, 21 tests green); note the §3 verification finding — the local OpenSSL build's EVP-CCM AAD path is broken and was excluded from oracle duty |
-| 6 | **T4b/T4c** `no_std` zstd decoder (+ minimal encoder) | 1–2 weeks | Long pole; decision-gated (fork vs. port); lands last, feature-gated until green — ⏸ **deferred** (zstd out of scope per user instruction) |
+| 6 | ✅ **T4b/T4c** `no_std` zstd decoder (+ encoder) | 1–2 weeks | **done**: the in-tree `oxidefs-zstd` crate (Option A, full codec port) — the `zstd` feature now works in every build incl. `no_std`; `zstd_oracle` + `no_std`+`zstd` round-trip tests green; `algs-zstd` live row green |
 
 **Total: ~2.5–5 weeks** (a focused single engineer, test-first). Steps 1–4
 are independent of step 6 and can be merged incrementally; step 6's test
 suite is fixed by step 1's oracle, so it proceeds without further design.
+**Status: all six steps done.**
 
 ---
 
@@ -742,23 +768,28 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
 ## 9. Green gate (definition of done)
 
 - `cargo test` green for the workspace (std build) **and**
-  `cargo test --features zstd` green (the T4a format + T4b/4c codec tests).
+  `cargo test --features zstd` green (the T4a format + T4b/4c codec tests)
+  **and** `cargo test --features no_std,zstd` green (the T4c `no_std` gate:
+  encode → decode identity + header decode in the kernel-style build).
 - `cargo check --features no_std` compiles **warning-clean** — and with
   T1/T2/T3 **landed**, the checksums and ciphers (fletcher2/zilog/zilog2/
   noparity, AES-192-GCM, AES-128/192/256-CCM) are available in the `no_std`
-  build (they must be; that is the point of the plan). zstd stays
-  feature-gated until T4b/4c.
+  build (they must be; that is the point of the plan). zstd is available in
+  the `no_std` build too (T4b/T4c done): `cargo check --features no_std,zstd`
+  is green.
 - ✅ **Done** `make golden` (Makefile) + `tests/oracle/generate_golden.py`
   regenerate the C-oracle golden modules with **no diff**
   (the CI hook, `check-data`-style `git diff --exit-code`) — green; zstd
-  excluded (T4b/T4c deferred).
+  byte-parity is pinned by the `zstd_oracle` integration test instead
+  (T4b/T4c done).
 - ✅ **Done** `tests/parity/alg_matrix.sh` (`make parity-algs`, the §6
   layer-5 matrix) passes for every newly implemented option that is
-  user-selectable (fletcher2, noparity, aes-192-gcm, aes-128/192/256-ccm)
-  (opt-in, root + C backend). Documented SKIPs: zilog/zilog2/label/
-  gang_header are internal (not selectable via `zfs set`) — parity pinned
-  by the C-oracle golden vectors; A→B/B→A block-level Rust↔C exchange =
-  the K8/K9 gate; zstd out of scope (T4b/T4c deferred).
+  user-selectable (fletcher2, noparity, aes-192-gcm, aes-128/192/256-ccm,
+  **zstd**) (opt-in, root + C backend). Documented SKIPs:
+  zilog/zilog2/label/gang_header are internal (not selectable via
+  `zfs set`) — parity pinned by the C-oracle golden vectors; A→B/B→A
+  block-level Rust↔C exchange = the K8/K9 gate; zstd byte-parity pinned by
+  the C-oracle round-trip test + `no_std`+`zstd` round-trip tests.
 - **Docs synced:** `31_PLAN_LAYER_01_zio.md` STATUS table (the
   fletcher2/zilog/zilog2/noparity row and the AES-192-GCM/AES-CCM row
   move from "known, rejected" to "implemented"; the zstd row gains the
@@ -791,10 +822,10 @@ suite is fixed by step 1's oracle, so it proceeds without further design.
 
 ## Appendix B — Decisions and open gates
 
-1. **T4b codec source (gate):** vendored `no_std` fork of the pure-Rust codec
-   (Option A) vs. in-crate port of the Zstandard reference decoder (Option B).
-   Decision at the end of the 2–3-day spike; acceptance is the identical test
-   suite either way (§4.2).
+1. **T4b codec source (gate) — ✅ resolved:** Option A landed (vendored
+   `no_std` port of the pure-Rust codec, in-tree as `oxidefs-zstd`, decoder
+   **and** full compressor). Acceptance — the identical test suite — is
+   green under both `--features zstd` and `--features no_std,zstd` (§4.2).
 2. **`label` / `gang_header` (T1, optional):** recommended **implement**
    (sha256 alias + embedded flag; one line each) — they are in the C surface,
    cost ~15 minutes, and keep the "recognized and rejected" set minimal;
