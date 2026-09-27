@@ -43,6 +43,7 @@ pub mod pool;
 pub mod prop;
 pub mod synctask;
 pub mod userhold;
+pub mod zpl_fixture;
 
 pub use abi::{
     DslDatasetHeader, DslDatasetPhys, DslDirPhys, DSL_DATASET_HEADER_SIZE, DSL_DATASET_PHYS_SIZE,

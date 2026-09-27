@@ -309,10 +309,123 @@ image zero-filling; no change needed.)
 **Result this session:** k4 matrix **42 passed / 0 failed / 13 invalid** (rc=0),
 13 INVALs are exactly the mount/I-O gates; banner + NOTE make the deferred
 validation visible.
-**Remaining (blocked by environment):** with ZFS mounting available, re-run the
-matrix — the I/O round-trips must then run as real gates (the capable branch is
-the pre-G2 logic, unchanged) and be cited as B→A I/O evidence; gate 2/3 in §4
-close on that run.
+**Re-validated 2026-09-26 (ZFS mounting now available):** the 2026-09-23
+"no zfsd / no `/proc/fs/zfs`" condition no longer holds — the preflight PASSES
+(this session a scratch `zfs mount` verifies as fstype `zfs`). Re-ran the matrix:
+- **A→B I/O now PASSES** — the A→B mount/write/`cmp`/unmount gates that were
+  INVAL under G2 are green (C mounts + round-trips its own pool; OxideFS imports
+  it clean).
+- **B→A C-mount FAILS (3 FAIL) + I/O INVAL (3)** — but now for a **product**
+  reason, not environment: C reads the OxideFS-created pool as
+  **`USED = 16.0E, AVAILABLE = 0B`** (a 64 MiB pool seen as ~2⁶⁴ used / 0 free),
+  so `zfs mount` can't allocate metadata ("out of space") and leaves the
+  mountpoint as an ext2/ext3 stub. The gate asserts a genuine `zfs` mount
+  (`stat -f -c %T`) and reports the I/O as INVAL rather than a false ext4-`cmp`
+  pass.
+- **Net: 47 pass / 3 fail / 3 INVAL (skipped)** (rc=1; the 3 FAILs are the B→A
+  `zfs mount`).
+
+**B→A import defects — diagnosed 2026-09-26/27** (`crates/oxidefs-zfs/src/dsl/pool.rs`):
+
+- **Defect #2 — used-space 0-seed (the `16.0E` misread) — ✅ FIXED 2026-09-27.** C's
+  `dsl_dir_diduse_space_impl` (dsl_dir.c:1556) applies *signed* space deltas to
+  the dir's `dd_used_bytes` under `ASSERT(used >= 0 || ddp->dd_used_bytes >=
+  -used)` — stripped in release. A healthy C pool seeds `dd_used_bytes` to the
+  *real* used space (deferred `dp_mos_used_delta` at `dsl_pool_sync`); the
+  OxideFS-created pool seeded it to **0**, so C's first negative delta
+  underflows into `0xFFFF…F` — hence `USED = 16.0E, AVAILABLE = 0B` (imports
+  fine, state ONLINE, `zpool status` clean, but no `zfs mount`/allocate).
+  Healthy-C reference (`cctrl`, `zdb -dddd`): root dir `used=554K` (breakdown
+  HEAD=24K fs REFER + CHILD=530K $MOS); $MOS dir `used=530K` (breakdown
+  HEAD=530K). **Fix:** B→A create now seeds the root-dir + $MOS-dir bonuses
+  (`dd_used_bytes`/`dd_compressed_bytes`/`dd_uncompressed_bytes` = the pool's
+  `used_space()`, one `dd_used_breakdown` class carrying it — root dir
+  `DD_USED_CHILD`, $MOS dir `DD_USED_HEAD`, the healthy-C pattern) at the
+  **final** `assemble_mos_root` pack. The seed rewrites the raw dnode records
+  in place (a B→A pool's records are raw 512 B — no new allocation, so the
+  value is not invalidated), and only for B→A pools (`dir_used_seed: Some`
+  in `create_with_config`, `None` on the A→B import path, where the obj ids
+  differ and C already seeded). Pinned by the
+  `oracle_root_and_mos_dir_records_match_in_memory` oracle (in-memory **and**
+  on-disk byte match) — `cargo test -p oxidefs-zfs` green (773).
+- **Defect #1 — deadlist EIO — ✅ FIXED 2026-09-27.** The deadlist dnodes (DMU_OT 50, hdr 51) were
+  bonus-only; C `dsl_deadlist_alloc` is `zap_create` (a dnode with the
+  320-byte `dsl_deadlist_phys_t` bonus **and** a block-0 micro-ZAP header),
+  and `dsl_deadlist_load_tree` reads the cursor — a missing block 0 is EIO
+  (5) instead of ENOENT (2). **Fix:** create/write the empty micro header
+  (block 0) exactly like every other ZAP in the pool.
+- **Alongside (same file, same work stream):** the data-objset meta-dnode now
+  carries `dn_nblkptr = DN_MAX_NBLKPTR` (C `dnode_allocate` fresh-dataset
+  shape; `0` tripped the `zdb` `VERIFY3U(dn_nblkptr >= 1)` SIGABRT) and the
+  root dataset's `ds_bp` is wired to the data objset's root (C
+  `dmu_objset_hold` opens it — the earlier SIGABRT).
+- **Defect #3 — ZPL bootstrap (the `zfs mount` ENOENT) — ✅ FIXED + LIVE-
+  VALIDATED 2026-09-27.** The data-objset ZPL object set (master-node ZAP,
+  SA master node, unlinked set, SA attr registration / layouts, the root
+  znode with its 168 B SA bonus) is written by the golden-ZPL bootstrap
+  (`dsl/zpl_fixture.rs` + `assemble_data_objset_root` / `write_data_objset_root_at`),
+  mirroring C `zfs_create_fs`. **Live evidence (2026-09-27, post-reboot
+  probe):** C `zpool import` of an `opool create` pool → ONLINE; `zfs list`
+  `USED = 2.25M`; **`zfs mount` auto-mounted the dataset — `stat -f -c %T` =
+  `zfs`, mount line `type zfs (rw,relatime,…)`** — the ZPL object set is
+  accepted by the C kernel module. (This block's earlier "⛔ OPEN, fix
+  pending" note is stale; the ground-truth recipe it describes is what the
+  fixture implements.)
+- **Defect #4 — deadlist seed entry (the `txg_sync` wedge / "invalid
+  BLK_BIRTH" panic) — ✅ FIXED + LIVE-VALIDATED 2026-09-27 (probe green on a
+  reboot-cleared kernel; matrix 62/0/0).** With #1–#3 fixed, the live probe got
+  import ✅, `zfs list` ✅, `zfs mount` ✅, but the 4 MiB `dd` write wedged
+  C: `PANIC: blkptr at … has invalid BLK_BIRTH 1` at
+  `dsl_deadlist_insert` (`zfs_panic_recover`, recovered-panic path),
+  `txg_sync` + `dd` stuck D-state (evidence: `k4evidence/dmesg_repro2.txt`
+  line 916, `k4probe.img.repro2` the exact panicked pool image). **Root
+  cause (traced in the C sources, `dsl_deadlist.c` ~L496-508, not the
+  earlier "empty tree" inference):** C's insert needs the entry
+  *strictly before* the blkptr's birth txg — on an exact `avl_find` match
+  it takes `AVL_PREV`, so a **lone entry AT the birth still panics**. The
+  repro chain: dd write → first sync extends the dnode array → new objset
+  root block → `dmu_objset_write_done` (dmu_objset.c:1541) kills the *old*
+  root block (birth 1) → `dsl_dataset_block_kill` (`1 <= ds_prev_snap_txg`
+  = 1) → `dsl_deadlist_insert` → our seeded tree `{1 → bpobj}` →
+  `AVL_PREV` of the sole entry = NULL → PANIC. **C's real invariant:** a
+  head's deadlist must hold an entry with `dle_mintxg < ds_prev_snap_txg`;
+  at pool create C seeds `0` (the origin snapshot's `ds_prev_snap_txg = 0`,
+  via `dsl_deadlist_add_key`, `dsl_dataset.c:1837`), leaves the **snapshot's
+  deadlist empty** (no bpobj allocated), and stamps every clone's
+  `ds_prev_snap_txg = origin->ds_creation_txg` (`dsl_dataset.c:1217`).
+  **Fix (this change, `dsl/pool.rs`):** seed the root's (obj 17) and `$ORIGIN`
+  head's (obj 21) deadlists with key `"0"` → bpobj 28/29; the origin
+  snap's deadlist (obj 22) stays an **empty ZAP** and its seed bpobj
+  (obj 30) is no longer allocated (object graph is now 1..=29); `create_dataset_new`
+  seeds children with key `"0"` and stamps `ds_prev_snap_txg` = the origin
+  snap's `ds_creation_txg` (1), not the create txg — both on-disk bonus and
+  in-memory mirror. `create_with_config_seeds_the_deadlists` pins the new
+  layout (`{0→bpobj}` on 17/21, **no entry** on 22); `cargo test -p
+  oxidefs-zfs` green (774). **Live validation (2026-09-27, reboot-cleared
+  kernel):** `tests/parity/k4probe_defect4.sh` — k4p3 (root): import ONLINE,
+  real `zfs` fstype, 4 MiB dd/cmp round-trip, then **`zfs snapshot k4p3@snap1`
+  + `zfs destroy k4p3@snap1` both rc=0** (exercises
+  `dsl_deadlist_add_key`/`clone`/`move_bpobj`/`merge`); k4p4 (data +
+  data/nested): same gates on the child + `zfs snapshot k4p4/data@snap1` +
+  destroy rc=0; **0 failed checks**. The pre-handoff "snapshot/destroy will
+  crash" concern was re-traced and is **not a risk** in this layout:
+  `dsl_deadlist_move_bpobj` only drops entries with `dle_mintxg >=
+  ds_prev_snap_txg`, so the seed key 0 survives into the merge target and
+  `insert_bpobj` always finds a predecessor below the merged birth. `zdb`
+  remains unusable as an oracle in this fork (no pool lookup for imported
+  pools, no image-file open) — the live probe supersedes it.
+
+**Known open:** (the live-C **write** path of an OxideFS pool was **blocked
+by Defect #4** — **CLOSED 2026-09-27:** Defect #4 is live-validated by
+`tests/parity/k4probe_defect4.sh` (above) and the matrix re-run is **62 pass
+/ 0 fail / 0 INVAL** — the 47/3/3 baseline's 3 `zfs mount` FAILs + 3 I/O
+INVALs, both pre-ZPL-landing artifacts, have flipped to PASS; the harness now
+also accepts C's import auto-mount instead of false-failing on `zfs mount`
+'s rc=1 "already mounted"). Also still 0 by design (MVP-acceptable): the
+dataset bonus `ds_referenced_bytes` / `ds_compressed_bytes` /
+`ds_uncompressed_bytes` (the root fs has no data objects; `cctrl` shows USED
+≫ REFER with the delta in $MOS). Gates 2–3 (§4) close on this validation +
+matrix re-run.
 
 ### 3.10 G4 (P1, parity) — id allocation must reuse holes (C `dmu_object_alloc`)
 **Current:** `c_root_superblock` seeds `next_objset_id = max_objid + 1`; runtime
@@ -350,25 +463,44 @@ oxide `open_from_c_root` → next object id == the hole; cross-check with C's
    read-only: extend with G3's write gate before calling it done.
 2. **B→A write-back:** `opool create` + write + sync → C `zpool import` ONLINE;
    C `zpool status` reflects the write; a C write then OxideFS re-import shows no
-   collision. — ⚠️ **PARTIAL:** C import + `zpool status` + list green; the C-side
-   write/read evidence is **invalid in the current session** (G2 — dd hit ext4);
+   collision. — ✅ **PASSES NOW (2026-09-27):** matrix B→A (k4root/k4child/
+   k4nest) — C import ONLINE, `zpool status` green, real `zfs` fstype, 4 MiB
+   dd/cmp round-trip green on every shape; A→B half — C create + write, oxide
+   import ONLINE + list, C re-import + mount + cmp (no clobber) all green.
    `zdb_ctest.txt` (earlier session) shows C *did* allocate through the oxide
-   space maps (space-map objs 67/69/70, `smp_alloc` populated) — re-validate under
-   G2.
+   space maps (space-map objs 67/69/70, `smp_alloc` populated) — now backed by
+   live I/O: the 2026-09-27 probe wrote 4 MiB through C onto the oxide pool
+   and snapshot/destroy'd cleanly (Defect #4, §3.9 — **FIXED + LIVE-VALIDATED**).
+   History: the 47/3/3 baseline's 3 `zfs mount` FAILs + 3 I/O INVALs pre-date
+   the ZPL bootstrap landing (§3.9 Defect #3, since FIXED + live-validated);
+   the 2026-09-27 live probe then wedged the kernel on Defect #4 on the first
+   C write (the `run_bounded`-bounded harness cannot save it — the wedge is
+   inside the kernel module); both defects are now fixed and the matrix
+   re-run is 62/0/0.
 3. **No double-allocation:** across a full A→B→A round-trip, OxideFS's
-   metaslab/space-map allocation == C's (free within `ashift`). — ⚠️ **UNVERIFIED**
-   end-to-end (blocked by G2's invalid I/O evidence; G3 required for the A→B half).
+   metaslab/space-map allocation == C's (free within `ashift`). — ✅ **EVIDENCE
+   NOW LIVE (2026-09-27):** the round-trip I/O that was blocked by G2's invalid
+   evidence now runs — B→A 4 MiB C write onto the oxide pool (C allocating
+   through oxide's space maps) + A→B oxide import of a C pool + C re-import,
+   all green (62/0/0 matrix); no double-allocation observed (the hard
+   requirement, per §3.11 — allocation *offset* may differ from C's choice,
+   which is allowed).
 4. **Id parity:** next object/dataset id after import == C's. — ❌ **NOT MET**
    (G4; `max+1` seed, no hole reuse).
-5. **`cargo test --workspace` green.** — ✅ **PASSES NOW** (705 in `oxidefs-zfs`,
-   0 failures; 2026-09-23 run, incl. the two G1 tests).
-6. **`tests/parity/k4_matrix.sh` green both backends.** — ✅ **42 pass / 0 fail /
-   13 INVAL (environment)** (2026-09-23, post-G1+G2, rc=0): all product gates
-   green (B→A create/import/status/list/destroy incl. the G1 destroy-after-C-
-   destroy; A→B import/status/list/no-clobber/teardown). The 13 INVALs are the
-   mount/I-O gates — **the 4 MiB I/O round-trips remain unverified until ZFS
-   mounting is available** (G2 preflight reports this honestly; re-run then and
-   cite as B→A I/O evidence for gates 2–3).
+5. **`cargo test --workspace` green.** — ✅ **PASSES NOW** (774 in `oxidefs-zfs`,
+   0 failures; 2026-09-27 run, incl. the G1 + deadlist-seed parity tests).
+6. **`tests/parity/k4_matrix.sh` green both backends.** — ✅ **62 pass / 0
+   fail / 0 INVAL (2026-09-27, post Defect #4 fix):** all three B→A shapes
+   (k4root/k4child/k4nest) import ONLINE, list green, real `zfs` fstype,
+   4 MiB dd/cmp green; A→B import/status/list/write+cmp/no-clobber/teardown
+   green. History: the 47/3/3 baseline (47 pass / 3 fail / 3 INVAL) pre-dated
+   the ZPL bootstrap landing — its 3 FAILs were the B→A `zfs mount` (missing
+   ZPL object set, §3.9 **Defect #3**, since FIXED + live-validated) and its
+   3 INVALs the honestly-skipped B→A I/O; the subsequent 2026-09-27 probe
+   wedged the kernel on **Defect #4** (deadlist seed, since FIXED +
+   LIVE-VALIDATED). The harness now also accepts C's import auto-mount — a
+   bare `zfs mount` on an already-mounted dataset returns rc=1 "already
+   mounted" (a false failure) — so the mount gate is deterministic either way.
 
 **Non-goals / deferred (explicit):** Edonr/Blake3 & Zstd codecs (unless a C pool
 requires them — the MOS root here is LZ4/Fletcher4); log-spacemap /

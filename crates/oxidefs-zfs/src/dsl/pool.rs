@@ -85,8 +85,8 @@ use crate::zap::abi::MzapHeader;
 use crate::zap::core::{Zap, ZapIo};
 
 use super::abi::{
-    DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE,
-    DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
+    DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DD_USED_CHILD, DD_USED_HEAD,
+    DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE, DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
 };
 use super::dataset::DslDataset;
 use super::prop::DslPropValue;
@@ -229,6 +229,21 @@ fn zap_block0(blocksize: u64) -> Vec<u8> {
     block
 }
 
+/// A deadlist ZAP key in C's `zap_add_int_key` byte form: the txg as ASCII
+/// hex, NUL-padded to 8 bytes (`snprintf(name, 20, "%llx", key)` +
+/// `zap_add(..., name, 8, ...)`; C reads it back base-16 with
+/// `zfs_strtonum`). C pools carry the seed key `0` (the origin snapshot's
+/// `ds_prev_snap_txg`) — strictly below every blkptr birth (>= 1), which
+/// `dsl_deadlist_insert` requires as the entry *before* the birth.
+#[must_use]
+fn deadlist_key(txg: u64) -> [u8; 8] {
+    let mut key = [0u8; 8];
+    for (slot, byte) in format!("{:x}", txg).bytes().take(8).enumerate() {
+        key[slot] = byte;
+    }
+    key
+}
+
 /// The superblock read window (the serialized body is self-terminating; the
 /// tail is ignored on deserialize).
 const SUPERBLOCK_READ_SIZE: u64 = 256 * 1024;
@@ -329,6 +344,13 @@ pub struct DslPool {
     /// until the first assembly) — the `ub_rootbp` refresh the `Spa` sync
     /// path reads after [`Self::sync`].
     last_mos_root: Option<BlkPtr>,
+    /// The (root dir, $MOS dir) MOS obj ids for the used-space seed (C
+    /// `dp_mos_used_delta`, applied at [`Self::sync`]): `Some` only for a
+    /// B→A pool created by [`Self::create_with_config`] (whose dir obj ids are
+    /// fixed), `None` for OLD-layout and imported (A→B) pools (whose ids
+    /// differ and whose bonuses C already seeded) — so the seed never rewrites
+    /// the wrong records.
+    dir_used_seed: Option<(u64, u64)>,
     /// K9 item 4 (B→A sync write-back): the space-map object per metaslab
     /// (`space_map_objs[m]` = the space-map object id for metaslab `m`,
     /// `None` = still all-free — the C lazy-open contract: entry `0`), and
@@ -409,6 +431,7 @@ impl DslPool {
             mos_root_off: None,
             mos_dirty: false,
             last_mos_root: None,
+            dir_used_seed: None,
             space_map_objs: Vec::new(),
             metaslab_array_obj: None,
             space_map_state: Vec::new(),
@@ -422,16 +445,23 @@ impl DslPool {
     /// and bonus the real 2.4.4 oracle (`zdb -dddd`) has — the K2 FUSE `create`
     /// above uses the default (type 19) dnodes, which a C import rejects.
     ///
-    /// The object graph (object ids are allocated in order, 1..=27):
+    /// The object graph (object ids are allocated in order, 1..=29):
     /// the **pool dir** (obj 1) holds `root_dataset` → the root *dir*,
     /// `config`, `features_for_read` / `_write` / `_descriptions`,
-    /// `free_bpobj`, and (as a temporary import diagnostic) the deferred-free
-    /// `sync_bplist` bpobj (obj 27); the **root dir** (obj 2) holds the child map naming
-    /// `$MOS` / `$ORIGIN` / `$FREE`; the **`$ORIGIN` dir** (obj 12) holds the
+    /// `free_bpobj`, and the deferred-free `sync_bplist` bpobj (obj 27,
+    /// required by the C import — `spa_ld_get_props` reads it, spa.c:5342);
+    /// the **root dir** (obj 2) holds the child map naming `$MOS` / `$ORIGIN`
+    /// / `$FREE`; the **`$ORIGIN` dir** (obj 12) holds the
     /// `$ORIGIN` head (obj 18) and, through it, the `$ORIGIN` origin snap
     /// (obj 19). The three datasets (root obj 15, head obj 18, snap obj 19)
     /// are all clones of the origin snap (`prev_snap = obj 19`), so the C
-    /// `dsl_dataset.c:774` invariant holds for all of them. `config` is the
+    /// `dsl_dataset.c:774` invariant holds for all of them. Each dataset's
+    /// deadlist ZAP (obj 17 / 21 / 22); the root's and `$ORIGIN` head's
+    /// carry the C `dsl_deadlist_add_key` seed entry (`mintxg 0 -> empty
+    /// bpobj`, obj 28 / 29 — strictly below any blkptr birth, the entry
+    /// *before* the birth that C's `dsl_deadlist_insert` requires), and the
+    /// origin snap's stays an empty ZAP (C allocates no bpobj for it).
+    /// `config` is the
     /// XDR-packed pool config nvlist (C `nvlist_pack(..., NV_ENCODE_XDR)`),
     /// the payload of the config object's block 0.
     ///
@@ -505,12 +535,23 @@ impl DslPool {
         let feat_read = mos.next_object(); // 24
         let feat_write = mos.next_object(); // 25
         let feat_desc = mos.next_object(); // 26
-                                           // TEMPORARY IMPORT DIAGNOSTIC: the deferred-free bpobj (`sync_bplist`,
-                                           // obj 27). Added so the C import gets past its `sync_bplist` presence
-                                           // check into the next stage, to expose the next failure point. Revert
-                                           // this (and the create_object / ZAP wiring / doc / test below) once
-                                           // diagnosed.
+                                           // The deferred-free bpobj (C `sync_bplist`, obj 27). Required by the
+                                           // C import, not optional: `spa_ld_get_props` (spa.c:5342) does
+                                           // `spa_dir_prop(spa, DMU_POOL_SYNC_BPOBJ, &obj, B_TRUE)` — required,
+                                           // unlike the ENOENT-tolerated optional pool-dir entries — and
+                                           // `bpobj_open`s it as the pool's deferred-frees bpobj; a missing
+                                           // `sync_bplist` aborts the import with EIO ("error opening
+                                           // deferred-frees bpobj"). C's create-time shape (spa.c:7304): a
+                                           // `bpobj_alloc` (16 KiB, compression off) wired into the pool dir.
         let sync_bpobj = mos.next_object(); // 27
+                                            // The root's and `$ORIGIN` head's deadlist seed bpobjs (C
+                                            // `dsl_deadlist_add_key` → `bpobj_alloc_empty`: this pool does
+                                            // not claim the `empty_bpobj` feature, so C allocates one fresh
+                                            // empty bpobj per seeded key — `bpobj_alloc`, the `free_bpobj`
+                                            // / `sync_bpobj` shape below). C allocates none for the origin
+                                            // snap's deadlist — it stays an empty ZAP.
+        let root_dl_bpobj = mos.next_object(); // 28
+        let head_dl_bpobj = mos.next_object(); // 29
 
         // The pool directory (C `dsl_pool_create`: `zap_create_claim(
         // DMU_POOL_DIRECTORY_OBJECT = 1, DMU_OT_OBJECT_DIRECTORY,
@@ -624,8 +665,10 @@ impl DslPool {
             &exec,
         )?;
 
-        // TEMPORARY IMPORT DIAGNOSTIC: the `sync_bplist` bpobj — identical shape
-        // to `free_bpobj` (type 5, 48-byte bonus). Remove with the alloc above.
+        // The `sync_bplist` bpobj (required by the C import — see the
+        // `sync_bpobj` allocation above): identical shape to `free_bpobj`
+        // (type 5, 48-byte bonus, the record lives in the bonus, so no data
+        // block).
         mos.create_object(
             sync_bpobj,
             MOS_BLOCKSIZE,
@@ -636,8 +679,32 @@ impl DslPool {
             &exec,
         )?;
 
-        // The three datasets' deadlists (C `dsl_deadlist_alloc`: type 50,
-        // 320-byte bonus; the record is the bonus, so no data block).
+        // The deadlists' seed bpobjs (C `dsl_deadlist_add_key`'s value —
+        // `bpobj_alloc_empty` → `bpobj_alloc` fallback): identical shape to
+        // `free_bpobj` (type 5, the 48-byte `bpobj_phys_t` bonus, no data
+        // block — an empty bpobj's record lives entirely in the bonus). The
+        // origin snap's deadlist gets none (C leaves it an empty ZAP).
+        for dlbp in [root_dl_bpobj, head_dl_bpobj] {
+            mos.create_object(
+                dlbp,
+                MOS_BLOCKSIZE,
+                ot::BPOBJ,
+                ot::BPOBJ_HDR,
+                &[0u8; FREE_BPOBJ_BONUS_LEN],
+                txg,
+                &exec,
+            )?;
+        }
+
+        // The three datasets' deadlists. C `dsl_deadlist_alloc` is
+        // `zap_create(os, DMU_OT_DEADLIST, DMU_OT_DEADLIST_HDR,
+        // sizeof(dsl_deadlist_phys_t), tx)`: a **ZAP** — a dnode with the
+        // 320-byte `dsl_deadlist_phys_t` bonus AND a block-0 micro-ZAP header.
+        // C's `dsl_deadlist_load_tree` (dsl_deadlist.c:183) iterates the
+        // deadlist via `zap_cursor_retrieve` and `VERIFY3U(error, ==, ENOENT)`;
+        // a bonus-only dnode (no block 0) makes that read EIO (5) instead of
+        // ENOENT (2), so the empty micro header must be written exactly like
+        // every other ZAP in this pool (child map, props, snap map, pool dir).
         for dlist in [root_deadlist, head_deadlist, snap_deadlist] {
             mos.create_object(
                 dlist,
@@ -648,6 +715,7 @@ impl DslPool {
                 txg,
                 &exec,
             )?;
+            mos.write(dlist, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
         }
 
         // The snap-name map ZAPs (type 14): the root's is empty, the `$ORIGIN`
@@ -800,10 +868,34 @@ impl DslPool {
         zap.update(b"features_for_write", feat_write, &io)?;
         zap.update(b"feature_descriptions", feat_desc, &io)?;
         zap.update(b"free_bpobj", free_bpobj, &io)?;
-        // TEMPORARY IMPORT DIAGNOSTIC: wire the `sync_bplist` bpobj. Remove
-        // with the alloc / create_object above.
+        // The `sync_bplist` entry (C `spa_ld_get_props` reads it as the pool's
+        // deferred-frees bpobj — required on import, spa.c:5342).
         zap.update(b"sync_bplist", sync_bpobj, &io)?;
         sb = zap.close();
+        // Seed the root's and the `$ORIGIN` head's deadlist ZAPs with C's
+        // `dsl_deadlist_add_key` entry — `mintxg 0 -> empty bpobj` (C
+        // `zap_add_int_key`: the key is the txg as ASCII hex, NUL-padded to
+        // 8 bytes; the value is the seed bpobj's object id). The seed key
+        // is `0`, NOT the creation txg: C's `dsl_deadlist_insert`
+        // (dsl_deadlist.c:496-508) needs the entry *strictly before* the
+        // blkptr's birth txg — on an exact `avl_find` match it takes
+        // `AVL_PREV`, so a lone entry AT the birth still panics ("blkptr at
+        // ... has invalid BLK_BIRTH") and wedges C's `txg_sync` on the
+        // first block kill. C seeds `0` at the origin snapshot
+        // (`dsl_dataset.c:1837`: `add_key(ds_prev_snap_txg = 0)`); since C
+        // txgs start at 1, entry `0` is strictly below every insertable
+        // blkptr's birth (>= 1). The origin snap's deadlist (obj 22) stays
+        // an **empty** ZAP — the snapshot inherits the head's pre-snapshot
+        // (empty) deadlist and C allocates no bpobj for it.
+        let seed_key = deadlist_key(0);
+        for (dlist, dlbp) in [
+            (root_deadlist, root_dl_bpobj),
+            (head_deadlist, head_dl_bpobj),
+        ] {
+            let mut zap = Zap::open(sb, MOS_OBJSET_ID, dlist, &io)?;
+            zap.update(&seed_key, dlbp, &io)?;
+            sb = zap.close();
+        }
 
         // The in-memory dataset map (C `dp_map`): the root dataset plus the
         // `$ORIGIN` head and origin snap, each with `.ds` / `.dd` matching the
@@ -879,6 +971,7 @@ impl DslPool {
             mos_root_off: None,
             mos_dirty: false,
             last_mos_root: None,
+            dir_used_seed: Some((root_dir, mos_dir)),
             space_map_objs: alloc::vec![None; ms_count],
             metaslab_array_obj: None,
             space_map_state: alloc::vec![None; ms_count],
@@ -1034,6 +1127,7 @@ impl DslPool {
             mos_root_off: None,
             mos_dirty: false,
             last_mos_root: None,
+            dir_used_seed: None,
             space_map_objs,
             metaslab_array_obj,
             space_map_state: alloc::vec![None; space_map_len],
@@ -1152,6 +1246,15 @@ impl DslPool {
     /// - [`Error::NoSpaceLeft`] — the vdev is too small for the root;
     /// - the mapped ZIO error on a read / write failure.
     pub fn assemble_mos_root(&mut self, txg: Txg) -> OxideResult<BlkPtr> {
+        // Seed the dir used-space bonuses with the pool's allocated space
+        // (C `dp_mos_used_delta`) **before** the records are packed — the
+        // seed rewrites the raw dnode records in place, and this pack carries
+        // them into the C-visible array. Runs only for a B→A pool (the known
+        // dir obj ids); the last pack of the create sequence sees the final
+        // `used_space()`, so the durable bonus equals the pool's used space.
+        if self.dir_used_seed.is_some() {
+            self.seed_dir_used_space(txg)?;
+        }
         let used = self
             .sb
             .objset(MOS_OBJSET_ID)
@@ -1301,59 +1404,218 @@ impl DslPool {
         Ok(root_bp)
     }
 
-    /// Allocate + write the root dataset's data objset (C
-    /// `dmu_objset_create_impl_dnstats` fresh-dataset shape), returning its
-    /// root [`BlkPtr`]. A fresh pool has a second, per-dataset objset (not
-    /// just the MOS): an `objset_phys_t` with `os_type == 2` (DMU_OST_ZFS)
-    /// and a fresh, empty meta-dnode (`DMU_OT_DNODE`, interior shift 17,
-    /// 16 KiB data, `dn_nlevels == 1`, `dn_nblkptr == 0` — nothing is ever
-    /// allocated, so no dnode-array block). Without it, a C `zfs list` /
-    /// `zfs get type` reads a zero objset and `abort()`s. Written as an
-    /// `ot::OBJSET` level-0 block (the same ARC / Fletcher4 / uncompressed
-    /// path as [`Self::assemble_mos_root`]). The offset is recorded (K4) so
-    /// a later re-assembly rewrites it in place.
+    /// Seed the root dir's and $MOS dir's used-space bonuses to the pool's
+    /// allocated space — the C `dp_mos_used_delta` a healthy pool carries
+    /// after `dsl_pool_sync`. A fresh pool writes `dd_used_bytes` = 0, and C's
+    /// `dsl_dir_diduse_space_impl` (dsl_dir.c:1556) applies *signed* deltas to
+    /// it with `ASSERT(used >= 0 || ddp->dd_used_bytes >= -used)` — stripped in
+    /// release, so the first negative delta underflows the 0-seed into
+    /// `0xFFFF…F` (`used=16.0E` / `available=0B`). Seeding to the real used
+    /// space removes the underflow and makes `available = size - used` sane.
+    /// Each dir's `dd_used_breakdown` is a single class carrying the whole
+    /// `used` (so it sums to `dd_used_bytes`, C's `ZFS_DEBUG` assert): the
+    /// root dir's class is `DD_USED_CHILD` (the $MOS child) and the $MOS dir's
+    /// is `DD_USED_HEAD` (its own footprint) — the healthy-C-pool pattern
+    /// (`zdb -dddd`: root dir `used` = head REFER + $MOS child; $MOS dir
+    /// `used` = its footprint).
+    fn seed_dir_used_space(&mut self, txg: Txg) -> OxideResult<()> {
+        let (root_dir, mos_dir) = self.dir_used_seed.expect("dir seed is set");
+        let used = self.used_space();
+        if used != 0 {
+            self.seed_dir_bonus(root_dir, DD_USED_CHILD, used, txg)?;
+            self.seed_dir_bonus(mos_dir, DD_USED_HEAD, used, txg)?;
+        }
+        // Keep the in-memory mirror coherent (C `dp_map`) so `prop_used()` and
+        // the final-pack re-read agree with the durable bonus.
+        if let Some(ds) = self.datasets.get_mut(&self.root_dsobj) {
+            ds.dd.dd_used_bytes = used;
+            ds.dd.dd_compressed_bytes = used;
+            ds.dd.dd_uncompressed_bytes = used;
+            ds.dd.dd_flags |= DD_FLAG_USED_BREAKDOWN;
+            ds.dd.dd_used_breakdown[DD_USED_CHILD] = used;
+        }
+        Ok(())
+    }
+
+    /// Set one dir record's used-space bonus fields to `used` (the
+    /// `breakdown_idx` class carrying the whole `used` so the breakdown sums
+    /// to `dd_used_bytes`), preserving the record's other fields (the head /
+    /// parent / child-map / props wiring from [`Self::create_with_config`]).
+    /// The dnode record is rewritten in place (a B→A pool's records are raw
+    /// 512-byte regions, so no new space is allocated and the value is not
+    /// invalidated), and the next [`Self::assemble_mos_root`] pack carries it
+    /// into the C-visible dnode array.
+    fn seed_dir_bonus(
+        &self,
+        dir_obj: u64,
+        breakdown_idx: usize,
+        used: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let offset = self
+            .sb
+            .objset(MOS_OBJSET_ID)
+            .expect("MOS objset present")
+            .objects
+            .get(&dir_obj)
+            .copied()
+            .ok_or(Error::Corrupt)?;
+        let record = self.read_dnode_record(offset, txg)?;
+        let mut dn = DnodePhys::from_bytes(&record);
+        let bonuslen = dn.dn_bonuslen as usize;
+        let mut dd = DslDirPhys::from_bytes(&dn.bonus()[..bonuslen]);
+        dd.dd_used_bytes = used;
+        dd.dd_compressed_bytes = used;
+        dd.dd_uncompressed_bytes = used;
+        dd.dd_flags |= DD_FLAG_USED_BREAKDOWN;
+        dd.dd_used_breakdown[breakdown_idx] = used;
+        dn.bonus_mut()[..bonuslen].copy_from_slice(&dd.to_bytes());
+        self.write_dnode_record(offset, &dn.to_bytes(), txg)
+    }
+
+    /// Allocate + write the root dataset's data objset — the **golden ZPL
+    /// tree** (C `dmu_objset_create_impl_dnstats` fresh-dataset shape, taken
+    /// byte-for-byte from a C-created pool and re-pointed at this pool's
+    /// fresh allocations, [`super::zpl_fixture`]) — returning its root [`BlkPtr`].
+    /// A fresh pool has a second, per-dataset objset (not just the MOS):
+    /// an `objset_phys_t` with `os_type == 2` (DMU_OST_ZFS) and the 6-level
+    /// meta-dnode tree holding the ZPL skeleton objects (obj 1 master node,
+    /// objs 32..36 SA / unlinked / root-znode). Without the full tree a C
+    /// `zfs list` / `zfs mount` reads the empty-meta objset and fails (the
+    /// Defect #3 gate: the B→A `zfs mount` / I-O matrix).
+    ///
+    /// The blocks are written **plain** (`comp == 0`) — the C-legal form of
+    /// a `compression=off` pool — with C's `fill` / `type` / `level` fields
+    /// carried verbatim; the ARC path recomputes the fletcher4 digests over
+    /// the (re-pointed) bytes. Crash-consistent order: the four bodies,
+    /// then the two leaves, then the level blocks bottom-up (L1→L5), and
+    /// the objset root **last** (referencing them all) at the recorded
+    /// offset (K4), so a later re-assembly rewrites the root in place.
     ///
     /// # Errors
     ///
-    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the data-objset
-    ///   root;
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the ZPL tree;
     /// - the mapped ZIO error on a write failure.
     pub fn assemble_data_objset_root(&mut self, txg: Txg) -> OxideResult<BlkPtr> {
         let os_off = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
         self.data_root_offs.insert(self.root_dsobj, os_off);
-        self.write_data_objset_root_at(os_off, txg)
+        self.write_data_objset_root_at(self.root_dsobj, os_off, txg)
     }
 
-    /// The C fresh-dataset `objset_phys_t` (K4): `os_type == 2`
-    /// (DMU_OST_ZFS) with an empty `DMU_OT_DNODE` meta-dnode — written at
-    /// `offset` (the ARC / Fletcher4 / uncompressed path, an
-    /// `ot::OBJSET` level-0 block) and the resulting [`BlkPtr`] returned.
-    fn write_data_objset_root_at(&mut self, offset: u64, txg: Txg) -> OxideResult<BlkPtr> {
-        // The data objset's meta-dnode (object 0): a fresh `DMU_OT_DNODE`
-        // dnode with no objects (the C fresh-dataset shape — `dnode_allocate`
-        // sets `dn_nlevels == 1`; nothing is ever allocated, so
-        // `dn_nblkptr == 0`).
-        let mut meta = DnodePhys::zeroed();
-        meta.dn_type = ot::DNODE;
-        meta.dn_indblkshift = 17; // 128 KiB interior blocks (C `DN_MAX_INDBLKSHIFT`)
-        meta.set_dblksz(1 << 14); // 16 KiB data blocks (C `DNODE_BLOCK_SIZE`)
-        meta.dn_nlevels = 1;
-        meta.dn_nblkptr = 0;
+    /// Assemble `dsobj`'s data objset (the [`super::zpl_fixture`] golden ZPL tree)
+    /// at `offset`, returning the root [`BlkPtr`] (an `ot::OBJSET` level-0
+    /// block, `fill == 6` — C's value for this tree).
+    fn write_data_objset_root_at(
+        &mut self,
+        dsobj: u64,
+        offset: u64,
+        txg: Txg,
+    ) -> OxideResult<BlkPtr> {
+        use super::zpl_fixture as z;
 
-        let mut os_phys = ObjsetPhys::zeroed();
-        os_phys.os_meta_dnode = meta;
-        os_phys.os_type = 2; // DMU_OST_ZFS
-        let os_bytes = os_phys.to_bytes();
+        // The four body blocks (no bps inside — written as-is).
+        let b1 = self.zpl_block(dsobj, 1, z::OBJ1, ot::MASTER_NODE, 0, z::BODY_FILL, txg)?;
+        let b35 = self.zpl_block(
+            dsobj,
+            2,
+            z::OBJ35,
+            ot::SA_ATTR_REGISTRATION,
+            0,
+            z::BODY_FILL,
+            txg,
+        )?;
+        let b36a = self.zpl_block(
+            dsobj,
+            3,
+            z::OBJ36_0,
+            ot::SA_ATTR_LAYOUTS,
+            0,
+            z::BODY_FILL,
+            txg,
+        )?;
+        let b36b = self.zpl_block(
+            dsobj,
+            4,
+            z::OBJ36_1,
+            ot::SA_ATTR_LAYOUTS,
+            0,
+            z::BODY_FILL,
+            txg,
+        )?;
 
-        self.write_mos_block(
+        // The two leaves (re-point their dnode slot bps; the embedded
+        // payloads of objs 32/33/34 travel verbatim in the leaf bytes).
+        let mut l0a = z::L0A.to_vec();
+        zpl_patch_bp(&mut l0a, z::L0A_OBJ1_SLOT0, &b1);
+        let bl0a = self.zpl_block(dsobj, 5, &l0a, ot::DNODE, 0, z::L0A_FILL, txg)?;
+
+        let mut l0b = z::L0B.to_vec();
+        zpl_patch_bp(&mut l0b, z::L0B_OBJ35_SLOT0, &b35);
+        zpl_patch_bp(&mut l0b, z::L0B_OBJ36_SLOT0, &b36a);
+        zpl_patch_bp(&mut l0b, z::L0B_OBJ36_SLOT1, &b36b);
+        let bl0b = self.zpl_block(dsobj, 6, &l0b, ot::DNODE, 0, z::L0B_FILL, txg)?;
+
+        // The level blocks bottom-up (re-point slot 0 / slots 0-1).
+        let mut l1 = z::L1.to_vec();
+        zpl_patch_bp(&mut l1, 0, &bl0a);
+        zpl_patch_bp(&mut l1, BP_SIZE, &bl0b);
+        let bl1 = self.zpl_block(dsobj, 7, &l1, ot::DNODE, 1, z::LEVEL_FILL, txg)?;
+
+        let mut l2 = z::L2.to_vec();
+        zpl_patch_bp(&mut l2, 0, &bl1);
+        let bl2 = self.zpl_block(dsobj, 8, &l2, ot::DNODE, 2, z::LEVEL_FILL, txg)?;
+
+        let mut l3 = z::L3.to_vec();
+        zpl_patch_bp(&mut l3, 0, &bl2);
+        let bl3 = self.zpl_block(dsobj, 9, &l3, ot::DNODE, 3, z::LEVEL_FILL, txg)?;
+
+        let mut l4 = z::L4.to_vec();
+        zpl_patch_bp(&mut l4, 0, &bl3);
+        let bl4 = self.zpl_block(dsobj, 10, &l4, ot::DNODE, 4, z::LEVEL_FILL, txg)?;
+
+        let mut l5 = z::L5.to_vec();
+        zpl_patch_bp(&mut l5, 0, &bl4);
+        let bl5 = self.zpl_block(dsobj, 11, &l5, ot::DNODE, 5, z::LEVEL_FILL, txg)?;
+
+        // The objset root last (at the recorded offset — in place on
+        // re-assembly): re-point the meta-dnode's slot 0 at L5.
+        let mut root = z::ROOT.to_vec();
+        zpl_patch_bp(&mut root, z::ROOT_META_SLOT0, &bl5);
+        let zb = Zbookmark::from_parts(dsobj, 0, 0, 0);
+        let mut bp = self.write_mos_block(
             OBJSET_PHYS_SIZE_V3 as u64,
             offset,
             ot::OBJSET,
             0,
-            Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
-            &os_bytes,
+            zb,
+            &root,
             txg,
-        )
+        )?;
+        bp.fill = z::ROOT_FILL;
+        Ok(bp)
+    }
+
+    /// Allocate + write one plain (uncompressed, fletcher4) block of the
+    /// golden ZPL tree, returning the block pointer that references it
+    /// (C's `fill` carried verbatim; the ARC path fills the digest).
+    fn zpl_block(
+        &mut self,
+        dsobj: u64,
+        slot: u64,
+        data: &[u8],
+        type_: u8,
+        level: u8,
+        fill: u64,
+        txg: Txg,
+    ) -> OxideResult<BlkPtr> {
+        let off = self.sb.alloc_block(data.len() as u64)?;
+        // The data objset's id is the dataset's dnode id in the MOS (C
+        // `dp_map` key) — the ARC key space of its blocks (unique per
+        // (dataset, slot)).
+        let zb = Zbookmark::from_parts(dsobj, slot, 0, 0);
+        let mut bp = self.write_mos_block(data.len() as u64, off, type_, level, zb, data, txg)?;
+        bp.fill = fill;
+        Ok(bp)
     }
 
     /// Allocate (or reuse the recorded offset of) `dsobj`'s data-objset
@@ -1377,7 +1639,7 @@ impl DslPool {
                 o
             }
         };
-        let bp = self.write_data_objset_root_at(off, txg)?;
+        let bp = self.write_data_objset_root_at(dsobj, off, txg)?;
         self.wire_dataset_bp(dsobj, txg, bp)?;
         Ok(bp)
     }
@@ -1943,17 +2205,24 @@ impl DslPool {
             return Err(Error::DatasetNotFound);
         }
         // Every non-origin dataset is a clone of the origin snap (the C
-        // `dsl_dataset.c:774` invariant).
+        // `dsl_dataset.c:774` invariant). C stamps
+        // `ds_prev_snap_txg = dsl_dataset_phys(origin)->ds_creation_txg`
+        // (dsl_dataset.c:1217) — the snapshot's *creation* txg (1 for the
+        // origin snap), not the child's create txg.
         let origin_snap = self
             .dataset(self.root_dsobj)
             .map(|d| d.ds.ds_prev_snap_obj)
             .unwrap_or(0);
+        let origin_creation_txg = self
+            .dataset(origin_snap)
+            .map(|d| d.ds.ds_creation_txg)
+            .unwrap_or(0);
         let guid = self.next_guid();
 
-        // Claim six object ids and lay down the six objects (child before
-        // parent, crash-consistent: the ZAPs + deadlist + dataset before the
-        // child-map wiring below references the dir).
-        let (dir, dsobj, childmap, props, snapmap, deadlist) = {
+        // Claim seven object ids and lay down the seven objects (child before
+        // parent, crash-consistent: the ZAPs + deadlist + seed bpobj +
+        // dataset before the child-map wiring below references the dir).
+        let (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj) = {
             let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             let dir = mos.next_object();
             let dsobj = mos.next_object();
@@ -1961,6 +2230,11 @@ impl DslPool {
             let props = mos.next_object();
             let snapmap = mos.next_object();
             let deadlist = mos.next_object();
+            // The deadlist's seed bpobj (C `dsl_deadlist_add_key`'s value —
+            // `bpobj_alloc_empty` → `bpobj_alloc` fallback: the pool does not
+            // claim the `empty_bpobj` feature, so the seed key names a fresh
+            // empty bpobj).
+            let dl_bpobj = mos.next_object();
 
             // The dir (type 12, 256-byte bonus): head + parent + child map +
             // props.
@@ -1990,13 +2264,35 @@ impl DslPool {
                     &self.exec,
                 )?;
             }
-            // The deadlist (type 50, 320-byte bonus — the record is the bonus).
+            // The deadlist (type 50, 320-byte bonus + a micro-ZAP header block
+            // 0): C `dsl_deadlist_alloc` is `zap_create`, so the dnode carries
+            // the `dsl_deadlist_phys_t` bonus AND a block-0 micro header; C's
+            // `dsl_deadlist_load_tree` iterates the deadlist as a ZAP.
             mos.create_object(
                 deadlist,
                 MOS_BLOCKSIZE,
                 ot::DEADLIST,
                 ot::DEADLIST_HDR,
                 &[0u8; DEADLIST_BONUS_LEN],
+                txg,
+                &self.exec,
+            )?;
+            mos.write(
+                deadlist,
+                0,
+                zap_block0(MOS_BLOCKSIZE),
+                txg,
+                &self.arc,
+                &self.exec,
+            )?;
+            // The seed bpobj (type 5, the 48-byte `bpobj_phys_t` bonus, no
+            // data block — an empty bpobj's record lives in the bonus).
+            mos.create_object(
+                dl_bpobj,
+                MOS_BLOCKSIZE,
+                ot::BPOBJ,
+                ot::BPOBJ_HDR,
+                &[0u8; FREE_BPOBJ_BONUS_LEN],
                 txg,
                 &self.exec,
             )?;
@@ -2010,7 +2306,7 @@ impl DslPool {
                 &dsl_dataset_bonus(
                     dir,
                     origin_snap,
-                    txg.to_u64(),
+                    origin_creation_txg,
                     0,
                     snapmap,
                     0,
@@ -2024,7 +2320,7 @@ impl DslPool {
                 &self.exec,
             )?;
             self.sb = mos.close();
-            (dir, dsobj, childmap, props, snapmap, deadlist)
+            (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj)
         };
 
         // Wire the segment into the parent dir's child map (the commit point;
@@ -2032,13 +2328,21 @@ impl DslPool {
         self.with_zap(txg, parent_childmap, |zap, io| {
             zap.update(segment.as_bytes(), dir, io)
         })?;
+        // Seed the deadlist ZAP with the C `dsl_deadlist_add_key` entry —
+        // `mintxg 0 -> empty bpobj`, strictly below any blkptr birth (>= 1),
+        // the entry *before* the birth C's `dsl_deadlist_insert` needs (a
+        // lone key AT a blkptr's birth still panics — see
+        // `create_with_config`).
+        self.with_zap(txg, deadlist, |zap, io| {
+            zap.update(&deadlist_key(0), dl_bpobj, io)
+        })?;
 
         // The in-memory map (C `dp_map`), mirroring the on-disk records.
         let mut ds = DslDataset::new(dsobj, full_name.to_string(), 0, txg, guid);
         ds.ds = DslDatasetPhys {
             ds_dir_obj: dir,
             ds_prev_snap_obj: origin_snap,
-            ds_prev_snap_txg: txg.to_u64(),
+            ds_prev_snap_txg: origin_creation_txg,
             ds_snapnames_zapobj: snapmap,
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: deadlist,
@@ -2805,6 +3109,18 @@ impl DslPool {
     }
 }
 
+/// One on-disk block pointer (C `blkptr_t`, 128 bytes).
+const BP_SIZE: usize = mem::size_of::<BlkPtrRaw>();
+
+/// Overwrite one 128-byte block-pointer slot of a fixture block's bytes
+/// with `bp`'s on-disk form (the re-point: the parent's bp bytes are what
+/// the C reader follows, so its DVA / sizes / digest / fill must match the
+/// freshly written child).
+fn zpl_patch_bp(buf: &mut [u8], offset: usize, bp: &BlkPtr) {
+    let raw = blkptr_raw_to_bytes(&bp.to_raw());
+    buf[offset..offset + BP_SIZE].copy_from_slice(&raw);
+}
+
 /// Write `data` (a whole number of `blocksize` bytes) to object `objid` as
 /// full blocks (block 0, 1, …) — the space-map / `metaslab_array` body
 /// layout (K9 item 4). A rewrite of an existing block reuses its recorded
@@ -3405,9 +3721,9 @@ mod tests {
         )
         .expect("create_with_config");
 
-        // All 27 objects of the graph exist (pool dir, 4 dirs + childmaps +
+        // All 29 objects of the graph exist (pool dir, 4 dirs + childmaps +
         // props, free bpobj + sync_bplist bpobj, 3 datasets + snapmaps +
-        // deadlists, config, 3 feature tables).
+        // deadlists + the 2 deadlist seed bpobjs, config, 3 feature tables).
         assert_eq!(pool.root_dsobj, 15);
         assert_eq!(pool.datasets.len(), 3);
 
@@ -3423,6 +3739,63 @@ mod tests {
         assert_eq!(pool.datasets[&18].ds.ds_prev_snap_obj, 19);
         assert_eq!(pool.datasets[&19].ds.ds_num_children, 2);
         assert_eq!(pool.datasets[&19].ds.ds_next_snap_obj, 18);
+    }
+
+    #[test]
+    fn create_with_config_seeds_the_deadlists() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let pool = DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            ASHIFT,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config");
+
+        // The root's and `$ORIGIN` head's deadlist ZAPs carry the C
+        // `dsl_deadlist_add_key` seed entry — mintxg `0` (C `zap_add_int_key`:
+        // ASCII hex, NUL-padded to 8 bytes) naming an empty bpobj (C
+        // `bpobj_alloc` form: the 48-byte `bpobj_phys_t` bonus; a deadlist's
+        // own would be 320). `0` (the origin snapshot's `ds_prev_snap_txg`)
+        // is strictly below every blkptr birth (>= 1), which C's
+        // `dsl_deadlist_insert` requires as the entry *before* the birth —
+        // a lone key AT the birth still panics — so this entry is a C parity
+        // pin.
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        for (dlist, dlbp) in [(17u64, 28u64), (21u64, 29u64)] {
+            let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, dlist, &io)
+                .expect("the deadlist ZAP opens");
+            let key = deadlist_key(0);
+            let value = zap
+                .lookup(&key, &io)
+                .unwrap_or_else(|_| panic!("deadlist {dlist} is missing the mintxg-0 seed key"));
+            assert_eq!(
+                value, dlbp,
+                "deadlist {dlist}'s seed key names its empty bpobj"
+            );
+            let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+                .expect("the MOS");
+            assert_eq!(
+                mos.bonus(dlbp, &pool.arc, TXG, &pool.exec)
+                    .map(|b| b.len())
+                    .unwrap_or(0),
+                FREE_BPOBJ_BONUS_LEN,
+                "the seed value is a bpobj (48-byte bonus), not the deadlist ZAP (320)"
+            );
+        }
+
+        // The origin snap's deadlist (obj 22) is the C-parity **empty** ZAP:
+        // no seed entry at all (the snapshot inherits the head's
+        // pre-snapshot, empty, deadlist — C allocates no bpobj for it).
+        let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 22, &io)
+            .expect("the snap deadlist ZAP opens");
+        assert!(
+            zap.lookup(&deadlist_key(0), &io).is_err(),
+            "the origin snap's deadlist stays empty (no seeded key)"
+        );
     }
 
     fn arc() -> ArcCache {
@@ -3685,17 +4058,41 @@ mod tests {
         assert_eq!(root.lsize, OBJSET_PHYS_SIZE_V3 as u64, "lsize == 4096");
 
         // The block parses as an `objset_phys_t` with `os_type == 2`
-        // (DMU_OST_ZFS) and a fresh, empty `DMU_OT_DNODE` meta-dnode — the
-        // C fresh-dataset shape.
+        // (DMU_OST_ZFS) and the golden ZPL meta-dnode (C's fresh-dataset
+        // shape: `dn_nlevels == 6`, 128 KiB interiors, 16 KiB dnode arrays).
         let bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
         let os = ObjsetPhys::from_bytes(&bytes);
         assert_eq!(os.os_type, 2, "data objset os_type == DMU_OST_ZFS (2)");
+        assert_eq!(
+            root.fill,
+            crate::dsl::zpl_fixture::ROOT_FILL,
+            "root fill == 6 (C's value for this tree)"
+        );
         let mdn = os.os_meta_dnode;
         assert_eq!(mdn.dn_type, ot::DNODE, "meta-dnode type == DMU_OT_DNODE");
         assert_eq!(mdn.dn_indblkshift, 17, "interior block shift == 128 KiB");
         assert_eq!(mdn.dblksz(), 1 << 14, "data block size == 16 KiB");
-        assert_eq!(mdn.dn_nlevels, 1, "fresh: dn_nlevels == 1");
-        assert_eq!(mdn.dn_nblkptr, 0, "fresh: no dnode-array block");
+        assert_eq!(mdn.dn_nlevels, 6, "golden ZPL tree: dn_nlevels == 6");
+        // C's fresh meta-dnode exposes all `DN_MAX_NBLKPTR == 3` top-level
+        // slots (slot 0 → L5, slots 1/2 holes); `0` trips C's open-path
+        // `dn_nblkptr >= 1` check (the `zdb` `SIGABRT`).
+        assert_eq!(
+            mdn.dn_nblkptr, DN_MAX_NBLKPTR as u8,
+            "DN_MAX_NBLKPTR top-level slots (C dnode_allocate)"
+        );
+        // Slot 0 is the level-5 block (C: `type == DNODE`, `level == 5`,
+        // `fill == 6`); the other two slots are holes.
+        let l5 = mdn.blkptr(0);
+        assert!(!l5.is_hole(), "meta-dnode slot 0 (L5) non-HOLE");
+        assert_eq!(l5.type_, ot::DNODE, "slot 0 type == DMU_OT_DNODE");
+        assert_eq!(l5.level, 5, "slot 0 points at level 5");
+        assert_eq!(
+            l5.fill,
+            crate::dsl::zpl_fixture::LEVEL_FILL,
+            "slot 0 fill == 6"
+        );
+        assert!(mdn.blkptr(1).is_hole(), "slot 1 is a hole");
+        assert!(mdn.blkptr(2).is_hole(), "slot 2 is a hole");
 
         // The root dataset's (obj 15) bonus now points at the data objset
         // (C `dmu_objset_hold` reads `ds_bp` to open the per-dataset objset
@@ -3705,6 +4102,120 @@ mod tests {
         let bp = BlkPtr::from_raw(ds.ds.ds_bp);
         assert!(!bp.is_hole(), "ds_bp must be non-HOLE after wiring");
         assert_eq!(bp.blk_dva[0].offset, root.blk_dva[0].offset);
+    }
+
+    /// Defect #2 oracle — the used-space seed: after the full C-MOS commit +
+    /// sync + final pack, the packed dnode-array block's root-dir (obj 2) and
+    /// $MOS-dir (obj 5) records must byte-match the in-memory bonuses and
+    /// carry the C `dp_mos_used_delta` seed (used/compressed/uncompressed ==
+    /// the pool's `used_space()`, the `DD_USED_CHILD` breakdown class summing
+    /// to it). Prints the exact divergent bonus-relative byte ranges on
+    /// failure.
+    #[test]
+    fn oracle_root_and_mos_dir_records_match_in_memory() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        pool.sync(TXG).expect("sync");
+        pool.rewrite_mos_config(&[9, 9, 9, 9], TXG)
+            .expect("config stamp");
+        pool.assemble_mos_root(TXG).expect("final pack");
+        let root = pool.last_mos_root().expect("final root");
+
+        let root_bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+        let os = ObjsetPhys::from_bytes(&root_bytes);
+        let arr_bp = os.os_meta_dnode.blkptr(0);
+        assert!(!arr_bp.is_hole(), "the array blkptr is non-HOLE");
+        let arr = read_block(&mem, arr_bp.blk_dva[0].offset, (1 << 14) as usize);
+
+        // The used-space seed (C `dp_mos_used_delta`): both dirs carry the
+        // pool's allocated space, with a single-class breakdown that sums to
+        // it (the root dir under `DD_USED_CHILD`, the $MOS dir under
+        // `DD_USED_HEAD`).
+        let used = pool.used_space();
+        assert!(used > 0, "a fresh pool has allocated space");
+        let used3: Vec<u8> = [used, used, used]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let used8 = used.to_le_bytes();
+        let check = |objid: u64, expected: &DslDirPhys, label: &str| {
+            let rec =
+                &arr[(objid as usize) * DNODE_MIN_SIZE..(objid as usize + 1) * DNODE_MIN_SIZE];
+            let phys = DnodePhys::from_bytes(rec);
+            assert_eq!(phys.dn_type, ot::DSL_DIR, "{label}: type is dsl_dir");
+            assert_eq!(
+                phys.dn_bonuslen as usize, DSL_DIR_PHYS_SIZE,
+                "{label}: bonuslen == 256"
+            );
+            assert_eq!(phys.dn_nblkptr, 1, "{label}: nblkptr == 1 (bonus)");
+            let on_disk = &rec[192..192 + DSL_DIR_PHYS_SIZE];
+            let in_mem = expected.to_bytes();
+            if on_disk != in_mem.as_slice() {
+                let mut ranges: Vec<(usize, usize)> = Vec::new();
+                let mut i = 0;
+                while i < on_disk.len() {
+                    if on_disk[i] != in_mem[i] {
+                        let start = i;
+                        while i < on_disk.len() && on_disk[i] != in_mem[i] {
+                            i += 1;
+                        }
+                        ranges.push((start, i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                panic!("{label}: bonus mismatch; divergent bonus-relative ranges: {ranges:?}");
+            }
+            // The used-space seed: used / compressed / uncompressed all carry
+            // the pool's allocated space, and the root dir's `DD_USED_CHILD`
+            // breakdown class (offset 120) sums to it.
+            assert_eq!(
+                &in_mem[40..64],
+                used3.as_slice(),
+                "{label}: used/compressed/uncompressed == used_space()"
+            );
+            assert_eq!(
+                &in_mem[120..128],
+                &used8,
+                "{label}: breakdown[CHILD] == used_space()"
+            );
+            assert_eq!(
+                &on_disk[40..64],
+                used3.as_slice(),
+                "{label}: on-disk used/compressed/uncompressed == used_space()"
+            );
+            assert_eq!(
+                &on_disk[120..128],
+                &used8,
+                "{label}: on-disk breakdown[CHILD] == used_space()"
+            );
+        };
+
+        check(
+            2,
+            &pool.dataset(pool.root_dsobj()).expect("root dataset").dd,
+            "root dir (obj 2)",
+        );
+        // The $MOS dir (obj 5) has no head dataset (no `DslDataset` view),
+        // but it carries the same used-space seed under `DD_USED_HEAD`
+        // (its own footprint), so the packed on-disk bytes must match.
+        let mos_rec = &arr[5 * DNODE_MIN_SIZE..6 * DNODE_MIN_SIZE];
+        assert_eq!(
+            DnodePhys::from_bytes(mos_rec).dn_type,
+            ot::DSL_DIR,
+            "obj 5 is dsl_dir"
+        );
+        let mos_bonus = &mos_rec[192..192 + DSL_DIR_PHYS_SIZE];
+        assert_eq!(
+            &mos_bonus[40..64],
+            used3.as_slice(),
+            "$MOS dir: on-disk used/compressed/uncompressed == used_space()"
+        );
+        assert_eq!(
+            &mos_bonus[104..112],
+            &used8,
+            "$MOS dir: on-disk breakdown[HEAD] == used_space()"
+        );
     }
 
     #[test]

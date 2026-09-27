@@ -55,7 +55,11 @@ pub fn zap_hashbits(flags: u64) -> u32 {
 
 /// Compute the ZAP hash of a **string** key (the C `zap_hash` for a name).
 ///
-/// The terminating NUL is *not* hashed (C iterates `strlen(name)` bytes).
+/// The hash covers only the bytes up to the first NUL (C: `len =
+/// zn->zn_key_norm_numints - 1`, i.e. `strlen(name)` — "We previously stored
+/// the terminating null on disk, but didn't hash it, so we need to continue
+/// to not hash it", `zap_impl.c`). A key with embedded NULs therefore hashes
+/// as its C-string prefix, which is exactly how C treats it.
 /// The low `64 - hashbits` bits are cleared, so the result only depends on the
 /// top `hashbits` bits.
 #[must_use]
@@ -63,6 +67,9 @@ pub fn zap_hash_str(name: &[u8], salt: u64, flags: u64) -> u64 {
     let table = crc64_table();
     let mut h = salt;
     for &b in name {
+        if b == 0 {
+            break; // C stops at the first NUL (strlen semantics)
+        }
         h = (h >> 8) ^ table[((h ^ b as u64) & 0xFF) as usize] as u64;
     }
     let bits = zap_hashbits(flags) as u32;

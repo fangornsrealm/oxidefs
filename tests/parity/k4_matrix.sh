@@ -43,32 +43,82 @@ check() { # desc expected actual
 
 CURRENT=""
 teardown() {
+    # Every step bounded: a wedged (D-state) zpool must never hang the EXIT
+    # trap (a D-state child ignores SIGKILL and any blocking wait hangs).
     if [ -n "$CURRENT" ]; then
-        "${SUDO[@]}" timeout 15 zpool destroy -f "$CURRENT" 2>/dev/null || true
+        run_bounded 15 zpool destroy -f "$CURRENT"
+        if [ "$RUNB_RC" -ne 0 ]; then
+            printf '  (teardown) zpool destroy %s: rc=%d\n' "$CURRENT" "$RUNB_RC"
+            [ -n "$RUNB_OUT" ] && printf '%s\n' "$RUNB_OUT" | sed 's/^/    /'
+        fi
     fi
     # A→B pool (if a mid-run abort left it imported in C). Named k4a2b so the
     # teardown can never collide with a real host pool named a2b.
-    "${SUDO[@]}" timeout 15 zpool destroy -f k4a2b 2>/dev/null || true
-    "${SUDO[@]}" timeout 15 zfs unmount -a 2>/dev/null || true
+    run_bounded 15 zpool destroy -f k4a2b || true
+    # Scope the unmount to the matrix's altroot — `zfs unmount -a` would also
+    # unmount the host's own datasets (e.g. cctrl), which this harness must
+    # never touch.
+    run_bounded 15 umount -R "$ALT" || true
 }
 trap teardown EXIT
 
+# ═══ bounded execution of C-side commands ═══
+# run_bounded <secs> <cmd...> — run a command without ever letting it block
+# the harness. It defends against both failure modes of the 2026-09-27
+# kernel wedge:
+#   - a $(...) pipe held open by an orphaned grandchild blocks command
+#     substitution forever → capture to a temp file (redirect), never a pipe;
+#   - a child wedged in an unkillable D-state (the txg_sync panic): SIGKILL
+#     does not land and ANY blocking wait(2) hangs forever — this includes
+#     `timeout`'s own waitpid. So the child is launched detached, polled
+#     against a deadline, and on expiry the direct child is killed WITHOUT
+#     being reaped; the wedged task is left for a reboot.
+#
+# Results in RUNB_RC (the child's rc; 124 = timed out) and RUNB_OUT (output).
+run_bounded() {
+    local secs="$1"; shift
+    local tmp pid deadline rc=124 st
+    tmp="$(mktemp)"
+    "${SUDO[@]}" timeout "$secs" "$@" >"$tmp" 2>&1 &
+    pid=$!
+    deadline=$((SECONDS + secs + 5))
+    while kill -0 "$pid" 2>/dev/null; do
+        [ "$SECONDS" -ge "$deadline" ] && break
+        sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        # Still visible: either a zombie (wait returns the real rc instantly)
+        # or a live/wedged child (kill best-effort, do NOT wait on it).
+        st="$(ps -o state= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+        case "$st" in
+            Z*) wait "$pid" 2>/dev/null; rc=$? ;;
+            *)  kill -KILL "$pid" 2>/dev/null; rc=124 ;;
+        esac
+    else
+        wait "$pid" 2>/dev/null; rc=$?
+    fi
+    RUNB_RC=$rc
+    RUNB_OUT="$(cat "$tmp" 2>/dev/null)"
+    rm -f "$tmp"
+    return "$RUNB_RC"
+}
+
 # c <cmd...> — C-side command, timeout-bounded; prints output on failure.
 c() {
-    local out rc
-    out="$("${SUDO[@]}" timeout "$CTIMEOUT" "$@" 2>&1)"; rc=$?
+    run_bounded "$CTIMEOUT" "$@"
+    local rc=$RUNB_RC
     if [ "$rc" -ne 0 ]; then
         printf '        (rc=%d)\n' "$rc"
-        printf '%s\n' "$out" | sed 's/^/        /'
+        [ -n "$RUNB_OUT" ] && printf '%s\n' "$RUNB_OUT" | sed 's/^/        /'
     fi
     return "$rc"
 }
 
 # c_show <cmd...> — same, but always prints the output.
 c_show() {
-    local out rc
-    out="$("${SUDO[@]}" timeout "$CTIMEOUT" "$@" 2>&1)"; rc=$?
-    printf '%s\n' "$out" | sed 's/^/    /'
+    run_bounded "$CTIMEOUT" "$@"
+    local rc=$RUNB_RC
+    [ -n "$RUNB_OUT" ] && printf '%s\n' "$RUNB_OUT" | sed 's/^/    /'
     return "$rc"
 }
 
@@ -97,26 +147,26 @@ zfs_mount_capability() {
         # makes pool create fail and the capability probe false-negative
         # (reporting ZFS mount unavailable when it is in fact available).
         dd if=/dev/zero of="$img" bs=1M count=64 status=none
-        "${SUDO[@]}" timeout "$CTIMEOUT" zpool create -o "altroot=$alt" zzcap "$img" >/dev/null 2>&1 || rc=1
+        run_bounded "$CTIMEOUT" zpool create -o "altroot=$alt" zzcap "$img" || rc=1
     fi
     if [ "$rc" -eq 0 ]; then
-        "${SUDO[@]}" timeout "$CTIMEOUT" zfs create zzcap/ds >/dev/null 2>&1 || rc=1
+        run_bounded "$CTIMEOUT" zfs create zzcap/ds || rc=1
         # The dataset is auto-mounted at create time, so a naive `zfs mount`
         # returns rc=1 "filesystem already mounted" and this probe false-negatives
         # (reporting ZFS mount unavailable when it is in fact available). Unmount
         # best-effort first so the explicit mount below is deterministic — the
         # same pattern the parity-algs harness (alg_matrix.sh) uses.
-        "${SUDO[@]}" timeout "$CTIMEOUT" zfs unmount zzcap/ds >/dev/null 2>&1 || true
-        "${SUDO[@]}" timeout "$CTIMEOUT" zfs mount zzcap/ds >/dev/null 2>&1 || rc=1
+        run_bounded "$CTIMEOUT" zfs unmount zzcap/ds || true
+        run_bounded "$CTIMEOUT" zfs mount zzcap/ds || rc=1
         # A genuine ZFS mount, not the underlying filesystem's stub dir.
         if [ "$rc" -eq 0 ] && [ "$(stat -f -c %T "$ds" 2>/dev/null)" != "zfs" ]; then
             rc=1
         fi
         # A clean unmount proves the dataset was really mounted.
         if [ "$rc" -eq 0 ]; then
-            "${SUDO[@]}" timeout "$CTIMEOUT" zfs unmount zzcap/ds >/dev/null 2>&1 || rc=1
+            run_bounded "$CTIMEOUT" zfs unmount zzcap/ds || rc=1
         fi
-        "${SUDO[@]}" timeout "$CTIMEOUT" zpool destroy -f zzcap >/dev/null 2>&1 || true
+        run_bounded "$CTIMEOUT" zpool destroy -f zzcap || true
     fi
     rm -f "$img"
     rm -rf "$alt"
@@ -148,15 +198,15 @@ run_case() {
 
     step "$name: oxide side — opool create + ofs create"
     dd if=/dev/zero of="$vdev" bs=1M count="$VDEV_MB" status=none
-    out="$("$BIN/opool" create "$name" "$vdev" 2>&1)"; rc=$?
+    out="$(timeout 30 "$BIN/opool" create "$name" "$vdev" 2>&1)"; rc=$?
     [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
     check "opool create $name" 0 "$rc"
     for spec in "$@"; do
-        out="$("$BIN/ofs" create "$name/$spec" 2>&1)"; rc=$?
+        out="$(timeout 30 "$BIN/ofs" create "$name/$spec" 2>&1)"; rc=$?
         [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
         check "ofs create $name/$spec" 0 "$rc"
     done
-    out="$("$BIN/ofs" list 2>&1)"
+    out="$(timeout 30 "$BIN/ofs" list 2>&1)"
     printf '%s\n' "$out" | sed 's/^/    ofs list: /'
     for spec in "$@"; do
         case "$out" in
@@ -192,14 +242,26 @@ run_case() {
     if [ $# -gt 0 ]; then dsname="$name/${@: -1}"; fi
     local mp="$ALT/$dsname"
     if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
-        c_show zfs mount "$dsname"; check "zfs mount $dsname" 0 "$?"
-        # The mount must be a GENUINE ZFS mount (fstype == zfs) before any I/O.
-        # OxideFS-created datasets currently fail to mount under C — C reads the
-        # pool as 16E used / 0 avail (a space-accounting interop mismatch), so the
-        # mount can't allocate metadata ("out of space") — leaving the mountpoint
-        # dir as a plain ext4/tmpfs stub. Running dd/cmp there would "pass" on the
-        # underlying filesystem and prove nothing about ZFS interop. So assert a
-        # real ZFS mount; if it is not one, report the I/O as skipped (honest).
+        # C auto-mounts datasets at import, so a bare `zfs mount` on an
+        # already-mounted dataset returns rc=1 "filesystem already mounted" — a
+        # false failure (the dataset IS a genuine ZFS mount). Only run the
+        # explicit mount when the mountpoint is not already a zfs-typed mount;
+        # otherwise accept the auto-mount. (The genuine-ZFS assertion below
+        # still gates any I/O.)
+        local fstype0
+        fstype0="$(stat -f -c %T "$mp" 2>/dev/null)"
+        if [ "$fstype0" = "zfs" ]; then
+            ok "zfs mount $dsname (already auto-mounted at import, fstype=zfs)"
+        else
+            c_show zfs mount "$dsname"; check "zfs mount $dsname" 0 "$?"
+        fi
+        # The mount must be a GENUINE ZFS mount (fstype == zfs) before any I/O:
+        # if C's mount fails, the mountpoint dir is a plain ext4/tmpfs stub and
+        # running dd/cmp there would "pass" on the underlying filesystem and
+        # prove nothing about ZFS interop. So assert a real ZFS mount; if it is
+        # not one, report the I/O as skipped (honest). (Defect #3 — the missing
+        # ZPL object set — is fixed and live-validated, 42_PLAN_K9.md §3.9; a
+        # mount failure here now indicates a NEW defect.)
         local fstype
         fstype="$(stat -f -c %T "$mp" 2>/dev/null)"
         if [ "$fstype" = "zfs" ]; then
@@ -213,7 +275,7 @@ run_case() {
             check "read 4 MiB from $mp" 0 "$?"
             cmp -s "$ref" "$readback"; check "cmp roundtrip ($mp)" 0 "$?"
         else
-            inval "I/O roundtrip on $mp SKIPPED: not a genuine ZFS mount (fstype='${fstype:-none}') — dd/cmp here would land on the underlying filesystem and prove nothing about ZFS interop (the C mount above failed: C reads the OxideFS pool as 16E used / 0 avail)"
+            inval "I/O roundtrip on $mp SKIPPED: not a genuine ZFS mount (fstype='${fstype:-none}') — dd/cmp here would land on the underlying filesystem and prove nothing about ZFS interop (the C mount above failed — Defect #3's ZPL gap is fixed, 42_PLAN_K9.md §3.9, so this is a NEW defect to diagnose)"
         fi
     else
         inval "zfs mount $dsname (ZFS mount unavailable)"
@@ -228,7 +290,7 @@ run_case() {
         c zfs unmount "$name" 2>/dev/null || true
     fi
     c zpool destroy "$name"; check "zpool destroy $name" 0 "$?"
-    out="$("$BIN/opool" destroy "$name" 2>&1)"; rc=$?
+    out="$(timeout 30 "$BIN/opool" destroy "$name" 2>&1)"; rc=$?
     [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
     check "opool destroy $name" 0 "$rc"
     CURRENT=""
@@ -267,15 +329,15 @@ fi
 c zpool export "$A2B"; check "zpool export $A2B" 0 "$?"
 
 step "A→B: oxide import + status + list"
-out="$("$BIN/opool" import "$A2B" -d "$WORK" 2>&1)"; rc=$?
+out="$(timeout 30 "$BIN/opool" import "$A2B" -d "$WORK" 2>&1)"; rc=$?
 [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
 check "opool import $A2B" 0 "$rc"
-out="$("$BIN/opool" status "$A2B" 2>&1)"
+out="$(timeout 30 "$BIN/opool" status "$A2B" 2>&1)"
 case "$out" in
     *ONLINE*) ok "opool status $A2B ONLINE" ;;
     *) bad "opool status $A2B not ONLINE"; printf '%s\n' "$out" | sed 's/^/    /' ;;
 esac
-out="$("$BIN/ofs" list 2>&1)"
+out="$(timeout 30 "$BIN/ofs" list 2>&1)"
 printf '%s\n' "$out" | sed 's/^/    ofs list: /'
 case "$out" in
     *"$A2B/data"*) ok "oxide list shows $A2B/data" ;;
@@ -287,7 +349,7 @@ c zpool import -d "$WORK" -o "altroot=$ALT" "$A2B"; check "C re-import $A2B" 0 "
 if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
     # C auto-mounts the datasets on import; unmount (if present) so the
     # mount step is deterministic either way.
-    "${SUDO[@]}" timeout 15 zfs unmount "$A2B/data" 2>/dev/null || true
+    run_bounded 15 zfs unmount "$A2B/data" || true
     c zfs mount "$A2B/data"; check "C mount $A2B/data" 0 "$?"
     c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
     check "C cmp probe.txt after oxide import" 0 "$?"
@@ -301,9 +363,9 @@ fi
 # oxide unregisters (registry-only).  rc is captured from the command
 # itself, never from a `| sed` pipeline (sed's rc is always 0).
 step "A→B teardown: C destroys, oxide unregisters"
-c zfs unmount "$A2B/data" 2>/dev/null || true
+run_bounded 15 zfs unmount "$A2B/data" || true
 c zpool destroy -f "$A2B"; check "C zpool destroy -f $A2B" 0 "$?"
-out="$("$BIN/opool" unregister "$A2B" 2>&1)"; rc=$?
+out="$(timeout 30 "$BIN/opool" unregister "$A2B" 2>&1)"; rc=$?
 [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
 check "opool unregister $A2B" 0 "$rc"
 
@@ -314,8 +376,8 @@ if [ "$INVALID" -gt 0 ]; then
     echo "      evidence. Each is INVAL (not PASS, not FAIL) because one of:"
     echo "        (a) the ZFS VFS was unreachable this session (no zfs kstat / zfsd); or"
     echo "        (b) the dataset is not a GENUINE ZFS mount — C could not mount the"
-    echo "            OxideFS-created pool (it reads it as 16E used / 0 avail, a"
-    echo "            space-accounting interop mismatch), so dd/cmp would land on the"
-    echo "            underlying filesystem and prove nothing."
+    echo "            OxideFS-created dataset (Defect #3's ZPL gap is fixed —"
+    echo "            42_PLAN_K9.md §3.9 — so this is a NEW defect to diagnose),"
+    echo "            and dd/cmp would land on the underlying filesystem anyway."
 fi
 [ "$FAIL" -eq 0 ]

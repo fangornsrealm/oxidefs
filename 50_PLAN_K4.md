@@ -108,6 +108,25 @@ Rust targets:
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).
    - `zfs mount` + file I/O on an **OxideFS** pool works (OpenZFS reads it —
      **gated on K8a**, `PLAN_K8.md` §2; `gate3.sh G3_IMPORT=1` must be green).
+     **Status (2026-09-27): ✅ GREEN.** `k4_matrix.sh` **62 pass / 0 fail /
+     0 INVAL** — both halves: A→B (C→OxideFS) import/status/list/write+cmp/
+     no-clobber green; B→A (OpenZFS reads an OxideFS pool) import ONLINE,
+     real `zfs` fstype, 4 MiB dd/cmp green on all three shapes. Defect #4
+     (the deadlist seed entry — the `invalid BLK_BIRTH 1` wedge of the
+     2026-09-27 baseline) is **FIXED + LIVE-VALIDATED** (deadlists seeded
+     with mintxg `0`, the C invariant; `42_PLAN_K9.md` §3.9), and the
+     dedicated probe `tests/parity/k4probe_defect4.sh` additionally exercised
+     `zfs snapshot` + `zfs destroy` (add_key/clone/move_bpobj/merge) cleanly
+     on root + child trees. History: the 47/3/3 baseline's 3 `zfs mount`
+     FAILs + 3 I/O INVALs pre-dated the ZPL bootstrap landing (Defect #3 —
+     the missing ZPL object set — since FIXED + live-validated); the harness
+     now accepts C's import auto-mount instead of false-failing on `zfs
+     mount`'s rc=1 "already mounted".
+     **Fixed 2026-09-27 (earlier blocker):** the 0-seeded `dd_used_bytes`
+     dir bonus that underflowed C's signed space delta
+     (`dsl_dir_diduse_space_impl` — the `16.0E` used / `0` avail misread); B→A
+     create now seeds it + the breakdown to the pool's real used space
+     (matching a healthy C pool) — `42_PLAN_K9.md` §3.9 / §4 gate 6.
 3. **Acceptance detail (from the operation plans):**
    - create: `ofs create tank/data` works on a pool created by the other backend;
      `zfs list` shows identical row.

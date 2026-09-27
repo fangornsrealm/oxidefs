@@ -18,6 +18,18 @@ use oxidefs_core::{Error, OxideResult};
 use crate::zap::abi::*;
 use crate::zap::hash::zap_hash_str;
 
+/// The C-string prefix of `name`: the bytes up to (not including) the first
+/// NUL, or the whole slice if it has none.
+///
+/// C micro keys are NUL-terminated strings — `mzap` stores them with
+/// `strlcpy` and `mze_find` → `zap_match` compares them with `strcmp` — so a
+/// key like `b"1\0\0\0\0\0\0\0"` is the same key as `b"1"` in C.
+#[must_use]
+pub(crate) fn cstr_prefix(name: &[u8]) -> &[u8] {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    &name[..end]
+}
+
 /// A parsed micro ZAP (the header + its inline entries), plus a derived hash
 /// index for collision-differentiator and can-fit queries.
 pub struct Micro {
@@ -77,13 +89,16 @@ impl Micro {
         self.entries.iter().filter(|e| e.is_used()).count() as u64
     }
 
-    /// Find the entry with `name` (C `mze_find`): the definitive test is name
-    /// equality (the hash only narrows the b-tree walk in C).
+    /// Find the entry with `name` (C `mze_find` → `zap_match`): the
+    /// definitive test is **C-string** equality (C compares with `strcmp`,
+    /// i.e. up to the first NUL), so a caller key with embedded NULs like
+    /// `b"1\0\0\0\0\0\0\0"` matches the stored `"1"`.
     #[must_use]
     pub fn find(&self, name: &[u8]) -> Option<usize> {
+        let key = cstr_prefix(name);
         self.entries
             .iter()
-            .position(|e| e.is_used() && e.name() == name)
+            .position(|e| e.is_used() && e.name() == key)
     }
 
     /// The lowest collision differentiator in `name`'s hash chain that is not
@@ -147,8 +162,11 @@ impl Micro {
         let mut e = MzapEntPhys::empty();
         e.mze_value = value;
         e.mze_cd = cd;
-        let len = name.len().min(49); // room for the NUL terminator
-        e.mze_name[..len].copy_from_slice(&name[..len]);
+        // C stores the key with strlcpy: only the C-string prefix (up to the
+        // first NUL) is meaningful; the rest of the 50-byte slot is NUL.
+        let key = cstr_prefix(name);
+        let len = key.len().min(49); // room for the NUL terminator
+        e.mze_name[..len].copy_from_slice(&key[..len]);
         e.mze_name[len] = 0;
         self.hashes[slot] = hash;
         self.entries[slot] = e;

@@ -59,7 +59,7 @@ use crate::io::zio::ZioExecutor;
 use super::abi::*;
 use super::hash::{zap_hash_str, zap_hash_u64, zap_hashbits};
 use super::leaf::Leaf;
-use super::micro::Micro;
+use super::micro::{cstr_prefix, Micro};
 
 // ─────────────────────────────────────────────────────────────────────
 // ZapIo — the shared I/O context for a ZAP operation
@@ -1167,7 +1167,9 @@ impl Zap {
         value: u64,
     ) -> OxideResult<()> {
         let has_free = micro.entries.iter().any(|e| !e.is_used());
-        let name_fits_inline = name.len() < MZAP_NAME_LEN as usize;
+        // C fits the key when `strlen(key) + 1 <= MZAP_NAME_LEN` (a key is a
+        // C string; bytes past its first NUL are not stored or compared).
+        let name_fits_inline = cstr_prefix(name).len() < MZAP_NAME_LEN as usize;
         if has_free && name_fits_inline {
             let mut micro = micro;
             micro.add(name, value)?;
@@ -1204,7 +1206,10 @@ impl Zap {
         io.write(&mut self.os, self.obj, 1, Leaf::new(bs, false).to_block())?;
 
         // 2. Re-add every existing entry (insertion order ⇒ same cds),
-        //    skipping the new name if it is being replaced.
+        //    skipping the new name if it is being replaced. Keys compare as
+        //    C strings (see `cstr_prefix`), so the filter and the re-driven
+        //    names must use the same C-string form.
+        let new_name = cstr_prefix(new_name);
         let entries: Vec<(Vec<u8>, u64)> = micro
             .entries
             .iter()
