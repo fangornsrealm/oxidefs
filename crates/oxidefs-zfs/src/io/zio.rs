@@ -724,10 +724,10 @@ impl Zio {
     }
 
     /// The zstd transform (OpenZFS `zio_do_compress` /
-    /// `zfs_zstd_decompress_level_buf`) via the `zstd-pure-rs` crate (rule
-    /// #10, opt-in std-only `zstd` feature). The on-disk form is the OpenZFS
-    /// zstd block: `[c_len: BE32][raw_version_level: BE32][magicless ZSTD
-    /// frame]`. The *compressed bytes* need not match OpenZFS's C zstd
+    /// `zfs_zstd_decompress_level_buf`) via the `oxidefs-zstd` `no_std`
+    /// crate (rule #10, opt-in `zstd` feature). The on-disk form is the
+    /// OpenZFS zstd block: `[c_len: BE32][raw_version_level: BE32][magicless
+    /// ZSTD frame]`. The *compressed bytes* need not match OpenZFS's C zstd
     /// (different implementation / version); the decompressed data is
     /// byte-for-byte identical (the parity gate, pinned by tests).
     #[cfg(feature = "zstd")]

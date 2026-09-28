@@ -206,6 +206,30 @@ pub mod ot {
 /// `SPA_MAXBLOCKSIZE` — the largest data block (1 MiB, `include/sys/spa.h`).
 pub const SPA_MAXBLOCKSIZE: u64 = 1 << 20;
 
+/// The clone-tracking bits of `dn_flags` (C `include/sys/dnode.h` `DNODE_*`;
+/// MVP placement: the dnode's stored phys block, the `dn_flags` field):
+///
+/// | Flag                 | Meaning                                          |
+/// |----------------------|--------------------------------------------------|
+/// | [`CLONE`]            | this dnode is a clone (its blocks COW on write)  |
+/// | [`CLONED`]           | this dnode's blocks are shared with a clone      |
+/// | [`CLONED_OBJECT`]    | the object (dataset) is a clone                  |
+/// | [`CLONE_OBJECT`]     | the object (dataset) is the origin of a clone    |
+pub mod dnode_flags {
+    /// `DNODE_CLONE` — this dnode is a clone: its blocks are (partially)
+    /// shared with the origin and are copy-on-written on write.
+    pub const CLONE: u8 = 0x01;
+    /// `DNODE_CLONED` — this dnode's blocks are shared with at least one
+    /// clone (freeing must be birth-gated so the shared blocks survive).
+    pub const CLONED: u8 = 0x02;
+    /// `DNODE_CLONED_OBJECT` — the object (dataset) is a clone (the clone
+    /// dataset's root dnode; C `dsl_dataset_clone`).
+    pub const CLONED_OBJECT: u8 = 0x04;
+    /// `DNODE_CLONE_OBJECT` — the object (dataset) is the origin of at least
+    /// one clone (the origin dataset's root dnode; C `dsl_dataset_clone`).
+    pub const CLONE_OBJECT: u8 = 0x08;
+}
+
 /// Map a Layer-1 ZIO error onto the crate-wide error (the DMU's boundary:
 /// the C `zio_error` → errno translation at `dmu_buf_write` /
 /// `dbuf_read`).
@@ -871,6 +895,213 @@ impl Dnode {
         } else {
             bp.lsize
         }
+    }
+
+    // -- clone mechanics (K5: C `dnode_sync_clone` / `dnode_block_*`) ----
+
+    /// The dnode flags (C `dn_flags`).
+    #[must_use]
+    pub fn flags(&self) -> u8 {
+        self.inner.lock().phys.dn_flags
+    }
+
+    /// Whether this dnode is a clone (C `DNODE_CLONE`).
+    #[must_use]
+    pub fn is_clone(&self) -> bool {
+        self.flags() & dnode_flags::CLONE != 0
+    }
+
+    /// Whether this dnode's blocks are shared with a clone (C `DNODE_CLONED`).
+    #[must_use]
+    pub fn is_cloned(&self) -> bool {
+        self.flags() & dnode_flags::CLONED != 0
+    }
+
+    /// Make this dnode a clone of `origin` (C `dnode_sync_clone`, driven by
+    /// `dsl_dataset_clone_sync`): copy the origin's on-disk geometry (type /
+    /// data block size / bonus / checksum / compress) and its block map —
+    /// the **shared** blkptrs, birth included — and set the clone flags on
+    /// both sides:
+    ///
+    /// - this dnode gains [`dnode_flags::CLONE`] | [`dnode_flags::CLONED_OBJECT`]
+    ///   (it is a clone, and its object is a clone object);
+    /// - `origin` gains [`dnode_flags::CLONED`] | [`dnode_flags::CLONE_OBJECT`]
+    ///   (it has been cloned, and its object is a clone origin).
+    ///
+    /// The clone's block map is a **point-in-time snapshot** of the origin's
+    /// (the C `dn_dnext` read-through equivalent): the clone sees exactly the
+    /// origin's state at clone time, so blocks the origin allocates after
+    /// the clone are outside the clone's extent and read as holes.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::AlreadyExists`] — this dnode is already allocated;
+    /// - [`Error::NotFound`] — the origin is not allocated.
+    pub fn sync_clone(&self, origin: &Dnode) -> OxideResult<()> {
+        {
+            let inner = self.inner.lock();
+            if inner.phys.dn_type != ot::NONE {
+                return Err(Error::AlreadyExists);
+            }
+        }
+        let (op_phys, op_tree) = {
+            let inner = origin.inner.lock();
+            if inner.phys.dn_type == ot::NONE {
+                return Err(Error::NotFound);
+            }
+            (inner.phys, inner.bptree.clone())
+        };
+        {
+            let mut inner = self.inner.lock();
+            // The whole phys (geometry + the tail's top-level blkptrs), then
+            // the clone flags (the origin's flags — if any — are not a clone's).
+            inner.phys = op_phys;
+            inner.phys.dn_flags |= dnode_flags::CLONE | dnode_flags::CLONED_OBJECT;
+            for (level, blkid, bp) in op_tree.iter() {
+                if !bp.is_hole() {
+                    inner.bptree.insert(level, blkid, *bp);
+                }
+            }
+            inner.dirty = true;
+        }
+        {
+            let mut inner = origin.inner.lock();
+            inner.phys.dn_flags |= dnode_flags::CLONED | dnode_flags::CLONE_OBJECT;
+            inner.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Copy-on-write a shared block into this dnode (C
+    /// `dnode_block_remapped`): read the block's current contents — decoding
+    /// an embedded payload (LZ4 included) or reading a regular block through
+    /// the ARC — and write them to a **freshly allocated** block carrying the
+    /// write's birth. The shared block (the origin's copy) is left untouched.
+    ///
+    /// A hole slot has nothing to copy: the write path allocates fresh
+    /// anyway, so this is a no-op returning the hole.
+    ///
+    /// Callers should invoke this only for blocks shared with a snapshot or
+    /// clone (birth ≤ the last snapshot's txg) — for an already-owned block
+    /// the in-place [`Self::sync_block`] rewrite is cheaper.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] / [`Error::NotSupported`] — an embedded block
+    ///   that cannot be decoded;
+    /// - [`Error::NoSpaceLeft`] — the pool is exhausted for the fresh block;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn block_remapped(
+        &self,
+        level: u64,
+        blkid: u64,
+        sb: &mut DmuSuperblock,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<BlkPtr> {
+        let prev = self.block(level, blkid).unwrap_or(BlkPtr::ZERO);
+        if prev.is_hole() {
+            return Ok(BlkPtr::ZERO);
+        }
+        // The shared contents (the C `dbuf_read` of the block being remapped).
+        let data = if prev.is_embedded() {
+            crate::dmu::objset::Objset::decode_embedded_blkptr(prev.to_raw())
+        } else {
+            arc.read(self.bookmark(level, blkid), &prev, txg, executor)
+                .map_err(zio_err)
+        }?;
+        // The slot no longer points at the shared block: the write below
+        // allocates a fresh one and installs the new blkptr with the write's
+        // birth (the C `dnode_block_remapped` new-bp install).
+        self.set_block(level, blkid, BlkPtr::ZERO);
+        self.sync_block(level, blkid, &data, sb, arc, txg, executor)
+    }
+
+    /// Adopt a shared block (C `dnode_block_claim`, the `promote` path): the
+    /// block's contents are unchanged — claiming is pure bookkeeping. The
+    /// block's logical birth moves to `txg` (the promotion txg), marking it
+    /// as owned by this dnode from `txg` on, and [`dnode_flags::CLONE`] is
+    /// set on this dnode (its blocks are shared with the former origin —
+    /// which becomes a clone of this one on promotion).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] — the slot is not allocated (beyond the extent)
+    /// or is a hole.
+    pub fn block_claim(&self, level: u64, blkid: u64, txg: Txg) -> OxideResult<()> {
+        let mut inner = self.inner.lock();
+        let bp = match inner.bptree.get(level, blkid).copied() {
+            Some(bp) if !bp.is_hole() => bp,
+            _ => return Err(Error::NotFound),
+        };
+        let mut bp = bp;
+        bp.birth_word[1] = txg.0.max(1);
+        inner.bptree.set(level, blkid, bp);
+        inner.phys.dn_flags |= dnode_flags::CLONE;
+        inner.dirty = true;
+        Ok(())
+    }
+
+    /// Birth-gated free of one block (C `dnode_block_kill`): free the block
+    /// only if it is not shared — i.e. its birth txg is strictly after
+    /// `snap_txg` (the last snapshot before the destroyed one;
+    /// [`Txg::INITIAL`] when there is no earlier snapshot). A shared block
+    /// (birth ≤ `snap_txg`) survives on disk — the other holder still
+    /// references it — and its slot is left untouched.
+    ///
+    /// Returns the on-disk blocks to release to the pool. Embedded blocks
+    /// return nothing: their space lives in the dnode record, not on the
+    /// device. The caller re-serializes the block's ancestor interior chain
+    /// at sync and frees the returned space.
+    pub fn block_kill(&self, level: u64, blkid: u64, snap_txg: Txg) -> Vec<(u64, u64)> {
+        let mut inner = self.inner.lock();
+        let mut freed = Vec::new();
+        let bp = match inner.bptree.get(level, blkid).copied() {
+            Some(bp) if !bp.is_hole() => bp,
+            _ => return freed, // a hole (or missing slot): nothing to free
+        };
+        if bp.birth_word[1] <= snap_txg.0 {
+            return freed; // shared with a snapshot at/after this txg
+        }
+        if !bp.is_embedded() {
+            freed.push((bp.blk_dva[0].offset, Self::block_size(&bp)));
+        }
+        inner.bptree.set(level, blkid, BlkPtr::ZERO);
+        Self::mark_ancestors_locked(&mut inner, level, blkid);
+        inner.dirty = true;
+        freed
+    }
+
+    /// Free the object's blocks with sharing awareness (C
+    /// `dnode_free_object` with the `dnode_block_kill` gate): each non-hole
+    /// block is freed only if its birth txg is strictly after `snap_txg`
+    /// (the last snapshot before the destroyed one; [`Txg::INITIAL`] when
+    /// there is none earlier). Shared blocks (birth ≤ `snap_txg`) survive on
+    /// disk — a snapshot, clone, or the origin still references them — and
+    /// stay in the block map; unique blocks are holed out and returned.
+    ///
+    /// The caller (the objset / DSL destroy path) returns the freed blocks
+    /// to the pool allocator, frees the 512-byte dnode record, and re-syncs
+    /// the durable state (the shared blocks themselves need no write — the
+    /// allocator record is the source of truth).
+    pub fn free_object(&self, txg: Txg, snap_txg: Txg) -> Vec<(u64, u64)> {
+        let mut inner = self.inner.lock();
+        let mut freed = Vec::new();
+        let slots: Vec<(u64, u64, BlkPtr)> =
+            inner.bptree.iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        for (level, blkid, bp) in slots {
+            if bp.is_hole() || bp.birth_word[1] <= snap_txg.0 {
+                continue; // unallocated, or shared — the other holder keeps it
+            }
+            if !bp.is_embedded() {
+                freed.push((bp.blk_dva[0].offset, Self::block_size(&bp)));
+            }
+            inner.bptree.set(level, blkid, BlkPtr::ZERO);
+        }
+        inner.free_txg = txg;
+        inner.dirty = true;
+        freed
     }
 
     // -- queries (C `dnode_next_offset` / `dnused`) ----------------------
@@ -2137,5 +2368,361 @@ mod tests {
         assert_send_sync::<crate::dmu::dbuf::DmuBuf>();
         assert_send_sync::<crate::dmu::tx::Tx>();
         assert_send_sync::<crate::dmu::objset::Objset>();
+    }
+
+    // -- clone mechanics (K5 D1/D2: C `dnode_sync_clone` / `dnode_block_*`) --
+
+    const TXG2: Txg = Txg::from_u64(2);
+
+    #[test]
+    fn sync_clone_maps_the_origin_blocks_and_reads_them() {
+        let origin = Dnode::new(OS, OBJ, 4096);
+        origin
+            .allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        write_n_blocks(&origin, 3, &mut sb, &arc, &rec).unwrap();
+
+        let clone = Dnode::new(OS, OBJ + 100, 4096);
+        clone.sync_clone(&origin).unwrap();
+
+        // Geometry copied: the clone dnode matches the origin's on-disk form.
+        let cp = clone.phys();
+        let op = origin.phys();
+        assert_eq!(cp.dn_type, op.dn_type);
+        assert_eq!(cp.dblksz(), op.dblksz());
+        assert_eq!(cp.dn_bonuslen, op.dn_bonuslen);
+        assert_eq!(clone.dblksz(), DBLKSZ);
+
+        // The clone flags are set on both sides (C `dn_flags`).
+        assert!(clone.is_clone());
+        assert_ne!(clone.flags() & dnode_flags::CLONED_OBJECT, 0);
+        assert!(origin.is_cloned());
+        assert_ne!(origin.flags() & dnode_flags::CLONE_OBJECT, 0);
+
+        // Shared blkptrs: the same address and birth on both sides.
+        for blkid in 0..3u64 {
+            let cb = clone.block(0, blkid).unwrap();
+            let ob = origin.block(0, blkid).unwrap();
+            assert!(!ob.is_hole());
+            assert_eq!(cb.blk_dva[0].offset, ob.blk_dva[0].offset);
+            assert_eq!(cb.lsize, ob.lsize);
+            assert_eq!(cb.birth_word, ob.birth_word);
+        }
+
+        // The clone reads the shared data through its own bookmark.
+        let bp = clone.block(0, 1).unwrap();
+        let data = arc.read(clone.bookmark(0, 1), &bp, TXG, &rec).unwrap();
+        let want: Vec<u8> = (0..DBLKSZ as u32)
+            .map(|b| ((1u64 * 7 + b as u64) & 0xFF) as u8)
+            .collect();
+        assert_eq!(data, want);
+
+        // Round-trip: the committed phys (tail blkptrs + flags) loads into a
+        // fresh dnode with the identical map (C `dnode_create` + `dnode_load`).
+        let reloaded = Dnode::from_phys(OS, OBJ + 100, 0, cp);
+        reloaded.load_blocks(&arc, TXG, &rec).unwrap();
+        for blkid in 0..3u64 {
+            assert_eq!(reloaded.block(0, blkid), clone.block(0, blkid));
+        }
+    }
+
+    #[test]
+    fn sync_clone_rejects_an_allocated_dnode_and_an_unallocated_origin() {
+        let origin = Dnode::new(OS, OBJ, 4096);
+        origin
+            .allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+
+        // An already-allocated dnode cannot be turned into a clone.
+        let a = Dnode::new(OS, OBJ + 1, 4096);
+        a.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        assert_eq!(a.sync_clone(&origin), Err(Error::AlreadyExists));
+
+        // An unallocated origin has nothing to clone.
+        let b = Dnode::new(OS, OBJ + 2, 4096);
+        let empty = Dnode::new(OS, OBJ + 3, 4096);
+        assert_eq!(b.sync_clone(&empty), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn block_remapped_cows_a_regular_block() {
+        let origin = Dnode::new(OS, OBJ, 4096);
+        origin
+            .allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        let data_a: Vec<u8> = (0..DBLKSZ as u32).map(|b| (b & 0xFF) as u8).collect();
+        origin.alloc_block(0, 0).unwrap();
+        origin
+            .sync_block(0, 0, &data_a, &mut sb, &arc, TXG, &rec)
+            .unwrap();
+        origin
+            .dnode_sync(&BTreeSet::from([(0, 0)]), &mut sb, &arc, TXG, &rec)
+            .unwrap();
+        let shared = origin.block(0, 0).unwrap();
+
+        let clone = Dnode::new(OS, OBJ + 100, 4096);
+        clone.sync_clone(&origin).unwrap();
+
+        // COW at TXG2: the shared contents are copied to a fresh block.
+        let new_bp = clone
+            .block_remapped(0, 0, &mut sb, &arc, TXG2, &rec)
+            .unwrap();
+        assert_ne!(
+            new_bp.blk_dva[0].offset, shared.blk_dva[0].offset,
+            "the COW allocates a fresh block"
+        );
+        assert_eq!(new_bp.birth_word[1], TXG2.0.max(1));
+        assert_eq!(
+            arc.read(clone.bookmark(0, 0), &new_bp, TXG2, &rec).unwrap(),
+            data_a,
+            "the remapped block holds the shared contents"
+        );
+
+        // The new data lands in the same fresh block (in-place rewrite).
+        let data_b: Vec<u8> = (0..DBLKSZ as u32)
+            .map(|b| (b.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let final_bp = clone
+            .sync_block(0, 0, &data_b, &mut sb, &arc, TXG2, &rec)
+            .unwrap();
+        assert_eq!(
+            final_bp.blk_dva[0].offset, new_bp.blk_dva[0].offset,
+            "the in-place rewrite keeps the COW'd block"
+        );
+        assert_eq!(final_bp.birth_word[1], TXG2.0.max(1));
+        assert_eq!(
+            arc.read(clone.bookmark(0, 0), &final_bp, TXG2, &rec)
+                .unwrap(),
+            data_b
+        );
+
+        // The origin's copy is untouched and still reads the original data.
+        assert_eq!(
+            origin.block(0, 0).unwrap().blk_dva[0].offset,
+            shared.blk_dva[0].offset
+        );
+        assert_eq!(
+            arc.read(origin.bookmark(0, 0), &shared, TXG, &rec).unwrap(),
+            data_a
+        );
+    }
+
+    #[test]
+    fn block_remapped_cows_an_embedded_lz4_block() {
+        let origin = Dnode::new(OS, OBJ, 4096);
+        origin
+            .allocate(TXG, ot::PLAIN_FILE_CONTENTS, 512, ot::NONE, 0)
+            .unwrap();
+        origin.alloc_block(0, 0).unwrap();
+        // Seed the on-disk embedded slot (the C `encode_embedded_bp_compressed`
+        // form) so `sync_block` re-encodes it with the real LZ4 payload.
+        let mut prev = BlkPtrRaw::ZERO;
+        prev.bpe_set_sizes(512, 94);
+        prev.blk_prop |= (15u64 << 32) | (1u64 << 39) | (1u64 << 63);
+        prev.blk_prop |= (ot::PLAIN_FILE_CONTENTS as u64) << 48;
+        origin.set_block(0, 0, BlkPtr::from_raw(prev));
+
+        let (mut sb, arc, rec) = pool();
+        let data_a = vec![0x5Au8; 512];
+        let bp_a = origin
+            .sync_block(0, 0, &data_a, &mut sb, &arc, TXG, &rec)
+            .unwrap();
+        assert!(bp_a.is_embedded(), "the origin's block is embedded LZ4");
+        origin
+            .dnode_sync(&BTreeSet::from([(0, 0)]), &mut sb, &arc, TXG, &rec)
+            .unwrap();
+        let origin_raw_before = origin.phys().blkptr(0).to_raw();
+
+        let clone = Dnode::new(OS, OBJ + 100, 4096);
+        clone.sync_clone(&origin).unwrap();
+        assert!(
+            clone.block(0, 0).unwrap().is_embedded(),
+            "the clone slot is the shared embedded block"
+        );
+
+        // COW: decode the embedded LZ4 payload into a fresh regular block.
+        let new_bp = clone
+            .block_remapped(0, 0, &mut sb, &arc, TXG2, &rec)
+            .unwrap();
+        assert!(!new_bp.is_embedded(), "a COW'd block is a regular block");
+        assert_eq!(new_bp.birth_word[1], TXG2.0.max(1));
+        assert_eq!(
+            arc.read(clone.bookmark(0, 0), &new_bp, TXG2, &rec).unwrap(),
+            data_a,
+            "the remapped block holds the decoded shared contents"
+        );
+
+        // The new data lands in the same fresh block.
+        let data_b: Vec<u8> = (0..512u32)
+            .map(|b| (b.wrapping_mul(131) & 0xFF) as u8)
+            .collect();
+        let final_bp = clone
+            .sync_block(0, 0, &data_b, &mut sb, &arc, TXG2, &rec)
+            .unwrap();
+        assert_eq!(
+            final_bp.blk_dva[0].offset, new_bp.blk_dva[0].offset,
+            "the in-place rewrite keeps the COW'd block"
+        );
+        assert_eq!(final_bp.birth_word[1], TXG2.0.max(1));
+        assert_eq!(
+            arc.read(clone.bookmark(0, 0), &final_bp, TXG2, &rec)
+                .unwrap(),
+            data_b
+        );
+
+        // The origin's embedded block is byte-identical and still decodes.
+        let origin_raw_after = origin.phys().blkptr(0).to_raw();
+        assert_eq!(
+            origin_raw_before, origin_raw_after,
+            "the origin's tail blkptr is unchanged"
+        );
+        let payload = origin_raw_after.bpe_payload();
+        let plen = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let decoded = crate::compress::lz4_decompress(&payload[..plen + 4], 512).unwrap();
+        assert_eq!(decoded, data_a);
+    }
+
+    #[test]
+    fn block_kill_is_birth_gated() {
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        write_n_blocks(&dn, 2, &mut sb, &arc, &rec).unwrap();
+        // Rewrite block 1 at TXG2 → birth 2 (in-place; no fresh allocation).
+        let data: Vec<u8> = (0..DBLKSZ as u32)
+            .map(|b| ((1u64 * 7 + b as u64) & 0xFF) as u8)
+            .collect();
+        dn.sync_block(0, 1, &data, &mut sb, &arc, TXG2, &rec)
+            .unwrap();
+        assert_eq!(dn.block(0, 0).unwrap().birth_word[1], TXG.0.max(1));
+        assert_eq!(dn.block(0, 1).unwrap().birth_word[1], TXG2.0.max(1));
+
+        // Shared (birth ≤ snap_txg): the block survives on disk.
+        assert!(dn.block_kill(0, 0, TXG).is_empty());
+        assert!(!dn.block(0, 0).unwrap().is_hole());
+        assert!(dn.block_kill(0, 1, TXG2).is_empty());
+        assert!(!dn.block(0, 1).unwrap().is_hole());
+
+        // A missing slot (beyond the extent): nothing to free, no error.
+        assert!(dn.block_kill(0, 7, TXG).is_empty());
+
+        // Unique (birth > snap_txg): freed and holed out.
+        let freed0 = dn.block_kill(0, 0, Txg::INITIAL);
+        assert_eq!(freed0.len(), 1);
+        assert!(dn.block(0, 0).unwrap().is_hole());
+        let freed1 = dn.block_kill(0, 1, TXG);
+        assert_eq!(freed1.len(), 1);
+        assert!(dn.block(0, 1).unwrap().is_hole());
+        for (off, size) in freed0.iter().chain(freed1.iter()) {
+            sb.free_block(*off, *size);
+        }
+    }
+
+    #[test]
+    fn block_claim_transfers_ownership() {
+        let origin = Dnode::new(OS, OBJ, 4096);
+        origin
+            .allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        write_n_blocks(&origin, 1, &mut sb, &arc, &rec).unwrap();
+        let shared = origin.block(0, 0).unwrap();
+
+        let clone = Dnode::new(OS, OBJ + 100, 4096);
+        clone.sync_clone(&origin).unwrap();
+
+        // Promote: adopt the shared block — same address, the birth moves.
+        clone.block_claim(0, 0, TXG2).unwrap();
+        let bp = clone.block(0, 0).unwrap();
+        assert_eq!(bp.blk_dva[0].offset, shared.blk_dva[0].offset);
+        assert_eq!(bp.birth_word[1], TXG2.0.max(1));
+        assert!(clone.is_clone());
+
+        // The claimed block survives a destroy up to its new birth…
+        assert!(
+            clone.block_kill(0, 0, TXG2).is_empty(),
+            "birth ≤ snap_txg: still shared with the former origin"
+        );
+        // …and is freed once the last holding snapshot is gone.
+        let freed = clone.block_kill(0, 0, TXG);
+        assert_eq!(freed.len(), 1);
+        assert!(clone.block(0, 0).unwrap().is_hole());
+        for (off, size) in freed {
+            sb.free_block(off, size);
+        }
+
+        // Claiming a hole (beyond the extent) is a no-such-block.
+        assert_eq!(clone.block_claim(0, 7, TXG2), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn free_object_keeps_shared_blocks_and_reclaims_unique() {
+        let origin = Dnode::new(OS, OBJ, 4096);
+        origin
+            .allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        write_n_blocks(&origin, 3, &mut sb, &arc, &rec).unwrap();
+
+        let clone = Dnode::new(OS, OBJ + 100, 4096);
+        clone.sync_clone(&origin).unwrap();
+        let free_before_cow = sb.free_space();
+
+        // The clone COWs block 0 at TXG2 — its only unique block.
+        let data_b: Vec<u8> = (0..DBLKSZ as u32)
+            .map(|b| (b.wrapping_mul(211) & 0xFF) as u8)
+            .collect();
+        let new_bp = clone
+            .block_remapped(0, 0, &mut sb, &arc, TXG2, &rec)
+            .unwrap();
+        clone
+            .sync_block(0, 0, &data_b, &mut sb, &arc, TXG2, &rec)
+            .unwrap();
+
+        // Destroy the clone: only the unique (birth > TXG) block is freed.
+        let freed = clone.free_object(TXG2, TXG);
+        assert_eq!(freed.len(), 1, "only the COW block is unique");
+        assert_eq!(freed[0].0, new_bp.blk_dva[0].offset);
+        assert_ne!(
+            freed[0].0,
+            origin.block(0, 0).unwrap().blk_dva[0].offset,
+            "the freed block is the clone's copy, not the origin's"
+        );
+        assert!(clone.is_freeing());
+        assert!(clone.block(0, 0).unwrap().is_hole());
+        assert!(
+            !clone.block(0, 1).unwrap().is_hole(),
+            "shared block 1 survives"
+        );
+        assert!(
+            !clone.block(0, 2).unwrap().is_hole(),
+            "shared block 2 survives"
+        );
+
+        for (off, size) in &freed {
+            sb.free_block(*off, *size);
+        }
+        assert_eq!(
+            sb.free_space(),
+            free_before_cow,
+            "only the unique block's space is reclaimed"
+        );
+
+        // The origin is fully intact: all three blocks read back correctly.
+        for blkid in 0..3u64 {
+            let bp = origin.block(0, blkid).unwrap();
+            assert!(!bp.is_hole());
+            let want: Vec<u8> = (0..DBLKSZ as u32)
+                .map(|b| ((blkid * 7 + b as u64) & 0xFF) as u8)
+                .collect();
+            assert_eq!(
+                arc.read(origin.bookmark(0, blkid), &bp, TXG, &rec).unwrap(),
+                want
+            );
+        }
     }
 }

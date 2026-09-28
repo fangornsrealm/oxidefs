@@ -12,8 +12,10 @@
 //!   `std` dependency, so they are implemented in every build, including
 //!   `no_std` (like lz4).
 //! - **zstd is implemented** (rule #10) behind the same transform slot, via
-//!   the `zstd-pure-rs` crate — an **opt-in, std-only** `zstd` feature (see
-//!   below). When the feature is off, `zstd` stays recognized-and-rejected.
+//!   the `oxidefs-zstd` crate — a pure-Rust, **`no_std` + `alloc`** port of
+//!   the C libzstd compressor and decompressor — behind the opt-in `zstd`
+//!   feature (works in every build, including `no_std`; see below). When the
+//!   feature is off, `zstd` stays recognized-and-rejected.
 //! - **gzip is implemented** (rule #10) behind the same transform slot, as a
 //!   self-contained pure-Rust port of `module/zfs/gzip.c`: an in-crate
 //!   DEFLATE codec (lazy LZ77 + fixed Huffman blocks, with a stored-block
@@ -96,15 +98,18 @@
 //!   identity (the decode direction is pinned against C-zlib reference
 //!   vectors).
 //!
-//! ## The `zstd` feature (std-only backend)
+//! ## The `zstd` feature (`no_std`-safe backend)
 //!
-//! `zstd-pure-rs` is **std-only**: it `compile_error!`s without its `std`
-//! feature and uses `std::thread::local` / `Vec` throughout. The kernel
-//! (`no_std`) build cannot link it (the §5 "does it use std anyway?" guard),
-//! so every zstd item here is gated behind the `zstd` cargo feature. The std
-//! build (unit tests) enables it; the `no_std` build leaves it off and keeps
-//! `zstd` recognized-and-rejected. (`gzip` needs no such feature: its
-//! pure-Rust port links nothing beyond `core` + `alloc`.)
+//! The `zstd` codec lives in the in-tree `oxidefs-zstd` crate — a
+//! pure-Rust port of the C libzstd compressor and decompressor built on
+//! `core` + `alloc` only, with **no** `std` linkage (the §5 "does it use std
+//! anyway?" guard passes). It is wired behind the opt-in `zstd` feature as a
+//! pure compile gate (the crate itself is a mandatory dependency, like
+//! `sha2` / `lz4_flex`), so the feature can be enabled in **every** build,
+//! including the kernel (`no_std`) one — zstd is no longer std-only. The
+//! std build (unit tests) enables it with `cargo test --features zstd`; the
+//! kernel build enables it together with `no_std`. (`gzip` needs no such
+//! feature: its pure-Rust port links nothing beyond `core` + `alloc`.)
 
 use core::fmt;
 
@@ -153,9 +158,9 @@ pub enum ZioCompress {
     /// **LZ4 (implemented — `lz4_flex` `no_std` crate, rule #10; the OpenZFS
     /// pool default).**
     Lz4 = 15,
-    /// **Zstandard (implemented — `zstd-pure-rs` crate behind the opt-in,
-    /// std-only `zstd` feature, rule #10; recognized-and-rejected when the
-    /// feature is off, e.g. in the `no_std` build).**
+    /// **Zstandard (implemented — `oxidefs-zstd` `no_std` crate behind the
+    /// opt-in `zstd` feature, rule #10; works in every build including
+    /// `no_std`; recognized-and-rejected when the feature is off).**
     Zstd = 16,
     /// Sentinel: the number of real compression values (not selectable).
     Functions = 17,
@@ -218,11 +223,11 @@ impl ZioCompress {
     /// **implemented** in this crate (rule #10): `Off` is a no-op; `Lz4` is
     /// backed by the `lz4_flex` `no_std` crate; `Zle`, `Lzjb`, and the nine
     /// `Gzip*` levels are self-contained pure-Rust ports (no `std` dependency,
-    /// so they are implemented in every build, including `no_std`); `Zstd` is
-    /// implemented only when the opt-in `zstd` feature is enabled (the
-    /// `zstd-pure-rs` backend is std-only and never enters the `no_std`
-    /// build). Every other value is recognized but rejected, never silently
-    /// misread.
+    /// so they are implemented in every build, including `no_std`); `Zstd`
+    /// is backed by the `oxidefs-zstd` `no_std` crate and is implemented
+    /// whenever the opt-in `zstd` feature is enabled — in every build,
+    /// including `no_std`. Every other value is recognized but rejected,
+    /// never silently misread.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
         match self {
@@ -568,11 +573,11 @@ pub fn zstd_header(block: &[u8]) -> Option<(u32, u8, u32)> {
 #[must_use]
 #[cfg(feature = "zstd")]
 pub fn zstd_compress(data: &[u8], level: u8) -> Option<Vec<u8>> {
+    use oxidefs_zstd::common::zstd_common::ZSTD_VERSION_NUMBER;
     use oxidefs_zstd::{
         ZSTD_CCtx_setFormat, ZSTD_CCtx_setParameter, ZSTD_cParameter, ZSTD_compress2,
         ZSTD_createCCtx, ZSTD_format_e, ZSTD_isError,
     };
-    use oxidefs_zstd::common::zstd_common::ZSTD_VERSION_NUMBER;
 
     // Skip compression if the level is invalid (C: `zstd_enum_to_level`
     // fails → `return s_len`, i.e. "store uncompressed").
@@ -619,7 +624,7 @@ pub fn zstd_compress(data: &[u8], level: u8) -> Option<Vec<u8>> {
 
 /// Decompress an OpenZFS on-disk zstd block into exactly `out_len` bytes
 /// (the logical block size), mirroring `zfs_zstd_decompress_level_buf`
-/// (`module/zstd/zfs_zstd.c`) via the `zstd-pure-rs` crate (rule #10):
+/// (`module/zstd/zfs_zstd.c`) via the `oxidefs-zstd` crate (rule #10):
 ///
 /// 1. the block must hold the 8-byte header;
 /// 2. the header's level must be a valid `enum zio_zstd_levels` value — an
@@ -636,8 +641,8 @@ pub fn zstd_compress(data: &[u8], level: u8) -> Option<Vec<u8>> {
 #[must_use]
 #[cfg(feature = "zstd")]
 pub fn zstd_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, ZstdError> {
-    use oxidefs_zstd::{ZSTD_decompress, ZSTD_isError};
     use oxidefs_zstd::ZSTD_MAGICNUMBER;
+    use oxidefs_zstd::{ZSTD_decompress, ZSTD_isError};
 
     let (c_len, level, _version) = zstd_header(block).ok_or(ZstdError::Corrupt)?;
     // An invalid level is a strong indicator of corruption (C: the
@@ -2861,5 +2866,84 @@ mod tests {
         assert_eq!(ZioCompress::Gzip10.gzip_level(), Some(9));
         assert_eq!(ZioCompress::Zle.gzip_level(), None);
         assert_eq!(ZioCompress::Lz4.gzip_level(), None);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// no_std zstd tests (43-plan T4c gate: the `no_std` + `zstd` build must
+// round-trip encode → decode and decode the header). The `mod tests` above
+// is `std`-only (proptest and friends), so these plain-`core` tests are the
+// zstd coverage in the kernel-style build. Run with:
+//   `cargo test -p oxidefs-zfs --features no_std,zstd`
+// ─────────────────────────────────────────────────────────────────────
+
+#[cfg(all(test, feature = "no_std", feature = "zstd"))]
+mod no_std_tests {
+    use super::*;
+
+    /// The T4c gate: in the `no_std` build the zstd encoder + decoder must
+    /// round-trip (decompressed data byte-identical) and the on-disk header
+    /// must decode to the intended (level, version).
+    #[test]
+    fn zstd_no_std_roundtrip_is_byte_identical() {
+        use oxidefs_zstd::common::zstd_common::ZSTD_VERSION_NUMBER;
+
+        for len in [64usize, 4096, 65536] {
+            let mut data = vec![0u8; len];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = (i % 16) as u8;
+            }
+            let block = zstd_compress(&data, ZIO_ZSTD_LEVEL_DEFAULT).expect("compressible");
+            // The 8-byte OpenZFS header decodes to the intended level and
+            // the pinned ZSTD version.
+            let (c_len, level, version) = zstd_header(&block).expect("header parses");
+            assert_eq!(
+                level, ZIO_ZSTD_LEVEL_DEFAULT,
+                "header stores the enum level"
+            );
+            assert_eq!(version, ZSTD_VERSION_NUMBER & 0x00FF_FFFF);
+            assert_eq!(c_len as usize, block.len() - ZSTD_HDR_LEN);
+            let decoded = zstd_decompress(&block, data.len()).expect("valid block decodes");
+            assert_eq!(decoded, data, "decompressed data must be byte-identical");
+        }
+    }
+
+    /// Levels (incl. a FAST level) round-trip in the `no_std` build and the
+    /// header stores the **enum** level each time.
+    #[test]
+    fn zstd_no_std_level_variants_roundtrip() {
+        let data: Vec<u8> = (0..8192u16).map(|i| (i % 31) as u8).collect();
+        for level in [1u8, ZIO_ZSTD_LEVEL_DEFAULT, 19, 103] {
+            let block = zstd_compress(&data, level).expect("compressible at any level");
+            let (_, l, _) = zstd_header(&block).expect("header parses");
+            assert_eq!(l, level, "header must store the enum level");
+            let decoded = zstd_decompress(&block, data.len()).expect("decodes at any level");
+            assert_eq!(decoded, data, "level {level} must round-trip exactly");
+        }
+    }
+
+    /// The `no_std` build keeps the same corruption gates as the std build:
+    /// invalid level, `c_len` overrun, truncated frame, wrong length.
+    #[test]
+    fn zstd_no_std_rejects_corrupt_blocks() {
+        let data: Vec<u8> = (0..4096u16).map(|i| (i % 7) as u8).collect();
+        let block = zstd_compress(&data, ZIO_ZSTD_LEVEL_DEFAULT).expect("compressible");
+        // Invalid level byte (C: fails — corruption indicator).
+        let mut bad_level = block.clone();
+        bad_level[4] = 200;
+        assert!(zstd_decompress(&bad_level, data.len()).is_err());
+        // `c_len` off by one past the actual frame (padding guard).
+        let mut bad_clen = block.clone();
+        let c_len = u32::from_be_bytes([bad_clen[0], bad_clen[1], bad_clen[2], bad_clen[3]]);
+        bad_clen[3] = (bad_clen[3] + 1) & 0xFF; // least-significant byte
+        let new_clen = u32::from_be_bytes([bad_clen[0], bad_clen[1], bad_clen[2], bad_clen[3]]);
+        assert_eq!(new_clen, c_len.wrapping_add(1));
+        assert!(zstd_decompress(&bad_clen, data.len()).is_err());
+        // Truncated frame.
+        assert!(zstd_decompress(&block[..block.len() - 4], data.len()).is_err());
+        // Wrong expected (logical) length.
+        assert!(zstd_decompress(&block, data.len() + 1).is_err());
+        // A block shorter than the header.
+        assert!(zstd_decompress(&block[..4], data.len()).is_err());
     }
 }

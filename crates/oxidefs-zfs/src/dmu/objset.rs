@@ -353,7 +353,7 @@ impl Objset {
     /// 14 payload words (112 bytes), take the first `PSIZE` stored bytes, and
     /// expand them to the `LSIZE` logical bytes — a plain copy when
     /// `compress == off`, a decompression (LZ4) otherwise.
-    fn decode_embedded_blkptr(raw: BlkPtrRaw) -> OxideResult<Vec<u8>> {
+    pub(crate) fn decode_embedded_blkptr(raw: BlkPtrRaw) -> OxideResult<Vec<u8>> {
         let lsize = raw.bpe_lsize() as usize;
         let psize = raw.bpe_psize() as usize;
         if lsize == 0 || psize > BPE_PAYLOAD_SIZE {
