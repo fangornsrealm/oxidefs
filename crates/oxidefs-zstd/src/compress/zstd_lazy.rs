@@ -16,6 +16,7 @@ use crate::common::bits::{
     ZSTD_countTrailingZeros64, ZSTD_highbit32, ZSTD_rotateRight_U16, ZSTD_rotateRight_U32,
     ZSTD_rotateRight_U64,
 };
+use crate::common::mem::{MEM_read32, MEM_readLE64, MEM_readLEST};
 use crate::compress::match_state::{
     ZSTD_MatchState_t, ZSTD_dictMode_e, ZSTD_index_overlap_check, ZSTD_ROW_HASH_CACHE_SIZE,
 };
@@ -131,36 +132,25 @@ pub fn ZSTD_row_fillHashCache(
         // SAFETY: `lim` is bounded by `iLimit + 1` and `iLimit ≤
         // base.len() - 8` (matcher invariant), so each iteration's
         // `off + 8 ≤ base.len()`.
-        let hash = unsafe {
-            let p = base.as_ptr().wrapping_add(off);
-            (match mls {
-                5 => ZSTD_hash5(
-                    (p as *const u64).read_unaligned().to_le(),
-                    hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                    ms.hashSalt,
-                ),
-                6 => ZSTD_hash6(
-                    (p as *const u64).read_unaligned().to_le(),
-                    hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                    ms.hashSalt,
-                ),
-                7 => ZSTD_hash7(
-                    (p as *const u64).read_unaligned().to_le(),
-                    hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                    ms.hashSalt,
-                ),
-                8 => ZSTD_hash8(
-                    (p as *const u64).read_unaligned().to_le(),
-                    hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                    ms.hashSalt,
-                ),
-                _ => ZSTD_hash4(
-                    (p as *const u32).read_unaligned().to_le(),
-                    hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                    ms.hashSalt as u32,
-                ) as usize,
-            }) as u32
+        // The `lim ≤ iLimit + 1` and `iLimit ≤ base.len() - 8` matcher
+        // invariants give `off + 8 ≤ base.len()` for each iteration, so the
+        // 8-byte LE read is always in bounds.
+        let v = if mls == 4 {
+            MEM_read32(&base[off..]) as u64
+        } else {
+            MEM_readLE64(&base[off..])
         };
+        let hash = (match mls {
+            5 => ZSTD_hash5(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+            6 => ZSTD_hash6(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+            7 => ZSTD_hash7(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+            8 => ZSTD_hash8(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+            _ => ZSTD_hash4(
+                v as u32,
+                hashLog + ZSTD_ROW_HASH_TAG_BITS,
+                ms.hashSalt as u32,
+            ) as usize,
+        }) as u32;
         let row = (hash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog;
         ZSTD_row_prefetch(&ms.hashTable, &ms.tagTable, row, rowLog);
         ms.hashCache[idx as usize & ZSTD_ROW_HASH_CACHE_MASK] = hash;
@@ -187,47 +177,27 @@ pub fn ZSTD_row_nextCachedHash(
 ) -> u32 {
     let off = idx.wrapping_sub(base_off) as usize
         + crate::compress::match_state::ZSTD_ROW_HASH_CACHE_SIZE;
-    // SAFETY: caller's row-hash matcher invariant gives
-    // `idx - base_off + CACHE_SIZE + 8 ≤ base.len()` — i.e.,
-    // `ip + CACHE_SIZE + 8 ≤ iend` is implied by the matcher's
-    // `ip ≤ ilimit = iend - 8 - CACHE_SIZE` bound.
-    let newHash = unsafe {
-        let p = base.as_ptr().wrapping_add(off);
-        (match mls {
-            5 => ZSTD_hash5(
-                (p as *const u64).read_unaligned().to_le(),
-                hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                hashSalt,
-            ),
-            6 => ZSTD_hash6(
-                (p as *const u64).read_unaligned().to_le(),
-                hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                hashSalt,
-            ),
-            7 => ZSTD_hash7(
-                (p as *const u64).read_unaligned().to_le(),
-                hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                hashSalt,
-            ),
-            8 => ZSTD_hash8(
-                (p as *const u64).read_unaligned().to_le(),
-                hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                hashSalt,
-            ),
-            _ => ZSTD_hash4(
-                (p as *const u32).read_unaligned().to_le(),
-                hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                hashSalt as u32,
-            ) as usize,
-        }) as u32
+    // The caller's row-hash matcher invariant gives
+    // `idx - base_off + CACHE_SIZE + 8 ≤ base.len()`, so the 8-byte LE
+    // read is in bounds.
+    let v = if mls == 4 {
+        MEM_read32(&base[off..]) as u64
+    } else {
+        MEM_readLE64(&base[off..])
     };
+    let newHash = (match mls {
+        5 => ZSTD_hash5(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, hashSalt),
+        6 => ZSTD_hash6(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, hashSalt),
+        7 => ZSTD_hash7(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, hashSalt),
+        8 => ZSTD_hash8(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, hashSalt),
+        _ => ZSTD_hash4(v as u32, hashLog + ZSTD_ROW_HASH_TAG_BITS, hashSalt as u32) as usize,
+    }) as u32;
     let row = (newHash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog;
     ZSTD_row_prefetch(hashTable, tagTable, row, rowLog);
     let slot = idx as usize & ZSTD_ROW_HASH_CACHE_MASK;
-    let hash = unsafe { *cache.get_unchecked(slot) };
-    unsafe {
-        *cache.get_unchecked_mut(slot) = newHash;
-    }
+    // `slot = idx & MASK < ZSTD_ROW_HASH_CACHE_SIZE == cache.len()`.
+    let hash = cache[slot];
+    cache[slot] = newHash;
     hash
 }
 
@@ -267,60 +237,39 @@ pub fn ZSTD_row_update_internalImpl(
                 ms.hashSalt,
             )
         } else {
-            // SAFETY: caller passes `base = input_buf` (the source) and
-            // `updateStartIdx ≤ target = base_off + ip`. `ip` is bounded
+            // `updateStartIdx ≤ target = base_off + ip` and `ip` is bounded
             // by the row-hash matcher's `ilimit < base.len() - 8`, so
-            // `slice_off + 8 ≤ base.len()`.
-            unsafe {
-                let p = base.as_ptr().wrapping_add(slice_off);
-                (match mls {
-                    5 => ZSTD_hash5(
-                        (p as *const u64).read_unaligned().to_le(),
-                        hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                        ms.hashSalt,
-                    ),
-                    6 => ZSTD_hash6(
-                        (p as *const u64).read_unaligned().to_le(),
-                        hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                        ms.hashSalt,
-                    ),
-                    7 => ZSTD_hash7(
-                        (p as *const u64).read_unaligned().to_le(),
-                        hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                        ms.hashSalt,
-                    ),
-                    8 => ZSTD_hash8(
-                        (p as *const u64).read_unaligned().to_le(),
-                        hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                        ms.hashSalt,
-                    ),
-                    _ => ZSTD_hash4(
-                        (p as *const u32).read_unaligned().to_le(),
-                        hashLog + ZSTD_ROW_HASH_TAG_BITS,
-                        ms.hashSalt as u32,
-                    ) as usize,
-                }) as u32
-            }
+            // `slice_off + 8 ≤ base.len()` — the 8-byte LE read is in bounds.
+            let v = if mls == 4 {
+                MEM_read32(&base[slice_off..]) as u64
+            } else {
+                MEM_readLE64(&base[slice_off..])
+            };
+            (match mls {
+                5 => ZSTD_hash5(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+                6 => ZSTD_hash6(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+                7 => ZSTD_hash7(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+                8 => ZSTD_hash8(v, hashLog + ZSTD_ROW_HASH_TAG_BITS, ms.hashSalt),
+                _ => ZSTD_hash4(
+                    v as u32,
+                    hashLog + ZSTD_ROW_HASH_TAG_BITS,
+                    ms.hashSalt as u32,
+                ) as usize,
+            }) as u32
         };
         let relRow = ((hash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog) as usize;
-        // SAFETY: `relRow + (1 << rowLog) ≤ tagTable.len()` by table
-        // sizing — `relRow = (hash >> TAG_BITS) << rowLog` where the
-        // shifted hash fits in `(rowHashLog + rowLog)` bits, matching
+        // `relRow + (1 << rowLog) ≤ tagTable.len()` by table sizing —
+        // `relRow = (hash >> TAG_BITS) << rowLog` where the shifted hash fits
+        // in `(rowHashLog + rowLog)` bits, matching
         // `tagTable.len() = 1 << (rowHashLog + rowLog)`. Same for the
-        // hashTable. `pos < rowEntries = 1 << rowLog`. The bounds-
-        // checked slice indexing emits per-call `cmp/jb` pairs that
-        // dominate this per-byte hot loop (~17% of L7 cycles).
-        let pos = unsafe {
-            let head = ms.tagTable.get_unchecked_mut(relRow);
-            let mut next = (*head as u32).wrapping_sub(1) & rowMask;
-            next += ((next == 0) as u32) * rowMask;
-            *head = next as u8;
-            next as usize
-        };
-        unsafe {
-            *ms.tagTable.get_unchecked_mut(relRow + pos) = (hash & ZSTD_ROW_HASH_TAG_MASK) as u8;
-            *ms.hashTable.get_unchecked_mut(relRow + pos) = updateStartIdx;
-        }
+        // hashTable. `pos < rowEntries = 1 << rowLog`, so the indexing is
+        // in bounds.
+        let mut next = (ms.tagTable[relRow] as u32).wrapping_sub(1) & rowMask;
+        next += ((next == 0) as u32) * rowMask;
+        ms.tagTable[relRow] = next as u8;
+        let pos = next as usize;
+        ms.tagTable[relRow + pos] = (hash & ZSTD_ROW_HASH_TAG_MASK) as u8;
+        ms.hashTable[relRow + pos] = updateStartIdx;
         updateStartIdx = updateStartIdx.wrapping_add(1);
     }
 }
@@ -445,8 +394,10 @@ fn ZSTD_row_getMatchMask_scalar(
     while i >= 0 {
         let off = i as usize;
         debug_assert!(off + CHUNK_SIZE <= src.len());
-        let mut chunk = unsafe { (src.as_ptr().add(off) as *const usize).read_unaligned() };
-        chunk = chunk.to_le();
+        // `off + CHUNK_SIZE <= src.len()` (asserted above), so reading
+        // `size_of::<usize>()` LE bytes at `off` is in bounds. The native
+        // read followed by `.to_le()` is equivalent to a LE `size_t` read.
+        let mut chunk = MEM_readLEST(&src[off..]);
         chunk ^= splat_char;
         chunk = (((chunk | x80).wrapping_sub(x01)) | chunk) & x80;
         matches <<= CHUNK_SIZE;
@@ -666,9 +617,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
         let matchPos = matchIndex as usize;
         let mut currentMl = 0usize;
         debug_assert!(matchPos + 4 <= dict_buf.len());
-        if unsafe { (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned() }
-            == unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() }
-        {
+        if MEM_read32(&dict_buf[matchPos..]) == MEM_read32(&input_buf[ip..]) {
             currentMl = ZSTD_count_2segments(
                 input_buf,
                 ip + 4,
@@ -700,9 +649,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
         let mut currentMl = 0usize;
         debug_assert!(matchIndex >= ddsLowestIndex);
         debug_assert!(matchPos + 4 <= dict_buf.len());
-        if unsafe { (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned() }
-            == unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() }
-        {
+        if MEM_read32(&dict_buf[matchPos..]) == MEM_read32(&input_buf[ip..]) {
             currentMl = ZSTD_count_2segments(
                 input_buf,
                 ip + 4,
@@ -837,25 +784,24 @@ pub fn ZSTD_RowFindBestMatch(
     {
         let relRow = ((hash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog) as usize;
         let tag = (hash & ZSTD_ROW_HASH_TAG_MASK) as u8;
-        let tag_row = unsafe {
-            let ptr = ms.tagTable.as_ptr().add(relRow);
-            core::slice::from_raw_parts(ptr, rowEntries as usize)
-        };
-        let headGrouped = (unsafe { *tag_row.get_unchecked(0) } as u32 & rowMask) * groupWidth;
+        let tag_row = &ms.tagTable[relRow..relRow + rowEntries as usize];
+        let headGrouped = (tag_row[0] as u32 & rowMask) * groupWidth;
         let matches = ZSTD_row_getMatchMask(tag_row, tag, headGrouped, rowEntries);
         // The no-dict row-hash path is the dominant L10 hot loop. It
         // still mirrors upstream's collect-then-insert-then-score order
         // so row state and candidate attempt consumption stay identical.
         if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
-            let hash_row = unsafe { ms.hashTable.as_ptr().add(relRow) };
-            let mut matchBuffer: [MaybeUninit<u32>; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
-                unsafe { MaybeUninit::uninit().assume_init() };
+            let hash_row = &ms.hashTable[relRow..relRow + rowEntries as usize];
+            // `numMatches` is bounded by `nbAttempts` and the row's match-bit count
+            // (≤ rowEntries ≤ ZSTD_ROW_HASH_MAX_ENTRIES), so a fixed array suffices.
+            let mut matchBuffer: [u32; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
+                [0u32; ZSTD_ROW_HASH_MAX_ENTRIES as usize];
             let mut numMatches = 0usize;
             let mut mask = matches;
 
             while mask > 0 && nbAttempts > 0 {
                 let matchPos = ((headGrouped + ZSTD_VecMask_next(mask)) / groupWidth) & rowMask;
-                let matchIndex = unsafe { *hash_row.add(matchPos as usize) };
+                let matchIndex = hash_row[matchPos as usize];
                 if matchPos != 0 {
                     if matchIndex < lowLimit {
                         break;
@@ -864,36 +810,34 @@ pub fn ZSTD_RowFindBestMatch(
                     if off < input_buf.len() {
                         crate::common::zstd_internal::prefetchSliceByte(input_buf, off);
                     }
-                    unsafe {
-                        matchBuffer.get_unchecked_mut(numMatches).write(matchIndex);
-                    }
+                    matchBuffer[numMatches] = matchIndex;
                     numMatches += 1;
                     nbAttempts -= 1;
                 }
                 mask &= mask - 1;
             }
 
-            let pos = unsafe {
-                let head = ms.tagTable.get_unchecked_mut(relRow);
-                let mut next = (*head as u32).wrapping_sub(1) & rowMask;
-                next += ((next == 0) as u32) * rowMask;
-                *head = next as u8;
-                next as usize
-            };
-            unsafe {
-                *ms.tagTable.get_unchecked_mut(relRow + pos) = tag;
-                *ms.hashTable.get_unchecked_mut(relRow + pos) = ms.nextToUpdate;
-            }
+            // `relRow + rowEntries ≤ tagTable.len()` and `hashTable.len()` by
+            // table sizing, and `pos < rowEntries`, so this indexing is in bounds.
+            let mut next = (ms.tagTable[relRow] as u32).wrapping_sub(1) & rowMask;
+            next += ((next == 0) as u32) * rowMask;
+            ms.tagTable[relRow] = next as u8;
+            let pos = next as usize;
+            ms.tagTable[relRow + pos] = tag;
+            ms.hashTable[relRow + pos] = ms.nextToUpdate;
             ms.nextToUpdate = ms.nextToUpdate.wrapping_add(1);
 
             for match_num in 0..numMatches {
-                let matchIndex = unsafe { matchBuffer.get_unchecked(match_num).assume_init() };
+                let matchIndex = matchBuffer[match_num];
                 let matchBytePos = matchIndex.wrapping_sub(base_off) as usize;
                 // SAFETY: no-dict row candidates are collected before
                 // inserting `curr`, so `matchIndex < curr`; `ml` starts
                 // at 3 and any best-possible `ip + ml == iLimit` breaks
                 // immediately. This mirrors upstream's unchecked
-                // `MEM_read32(match + ml - 3)` prefilter.
+                // `MEM_read32(match + ml - 3)` prefilter, a deliberate
+                // guarded over-read whose bound is guaranteed only by the
+                // matcher invariant (not trivially expressible as a slice
+                // read), so it stays a raw read.
                 let m_val = unsafe {
                     (input_buf.as_ptr().wrapping_add(matchBytePos + ml - 3) as *const u32)
                         .read_unaligned()

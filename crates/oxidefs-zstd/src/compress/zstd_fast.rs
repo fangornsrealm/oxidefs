@@ -23,8 +23,8 @@ use crate::compress::seq_store::{
     SeqStore_t, ZSTD_storeSeq, OFFSET_TO_OFFBASE, REPCODE_TO_OFFBASE, ZSTD_REP_NUM,
 };
 use crate::compress::zstd_hashes::{
-    ZSTD_count_2segments, ZSTD_count_2segments_unchecked, ZSTD_count_unchecked, ZSTD_hash4,
-    ZSTD_hash5, ZSTD_hash6, ZSTD_hash7, ZSTD_hash8, ZSTD_hashPtr,
+    ZSTD_count, ZSTD_count_2segments, ZSTD_hash4, ZSTD_hash5, ZSTD_hash6, ZSTD_hash7, ZSTD_hash8,
+    ZSTD_hashPtr,
 };
 #[cfg(debug_assertions)]
 
@@ -76,7 +76,7 @@ pub fn ZSTD_getLowestMatchIndex(ms: &ZSTD_MatchState_t, curr: u32, windowLog: u3
 /// hash. Callers guarantee `pos + word ≤ buf.len()` via the `ilimit`
 /// loop invariant, so the slice read is always in bounds.
 #[inline(always)]
-fn fast_hash_at<const MLS: u32>(buf: &[u8], pos: usize, hlog: u32) -> usize {
+pub(crate) fn fast_hash_at<const MLS: u32>(buf: &[u8], pos: usize, hlog: u32) -> usize {
     match MLS {
         5 => ZSTD_hash5(MEM_readLE64(&buf[pos..]), hlog, 0),
         6 => ZSTD_hash6(MEM_readLE64(&buf[pos..]), hlog, 0),
@@ -549,7 +549,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
         };
 
         // Shared emit tail (mirrors upstream's `_match` label).
-        mLength += unsafe { ZSTD_count_unchecked(src, ip0 + mLength, match0 + mLength, iend) };
+        mLength += ZSTD_count(src, ip0 + mLength, match0 + mLength, iend);
         // `&src[anchor..]` (not `..ip0`) gives storeSeq's wildcopy a
         // 16-byte over-read window past the literal end.
         ZSTD_storeSeq(seqStore, ip0 - anchor, &src[anchor..], offcode, mLength);
@@ -575,9 +575,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                 if cval != rval {
                     break;
                 }
-                let rLength = unsafe {
-                    ZSTD_count_unchecked(src, ip0 + 4, ip0 + 4 - rep_offset2 as usize, iend)
-                } + 4;
+                let rLength = ZSTD_count(src, ip0 + 4, ip0 + 4 - rep_offset2 as usize, iend) + 4;
                 core::mem::swap(&mut rep_offset1, &mut rep_offset2);
                 // `ip0 ≤ ilimit < iend = src.len()`.
                 let h = fast_hash_at::<MLS>(src, ip0, hlog);
@@ -802,7 +800,7 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
                 && ZSTD_match4Found_cmov(src, ip0, match_pos, matchIndex, prefixStartIndex)
             {
                 let offset = curr.wrapping_sub(matchIndex);
-                mLength = unsafe { ZSTD_count_unchecked(src, ip0 + 4, match_pos + 4, iend) } + 4;
+                mLength = ZSTD_count(src, ip0 + 4, match_pos + 4, iend) + 4;
                 let mut catch_ip = ip0;
                 let mut catch_match = match_pos;
                 while catch_ip > anchor
@@ -960,19 +958,18 @@ pub fn ZSTD_compressBlock_fast_extDict_generic_with_start(
 }
 
 #[inline(always)]
-unsafe fn ZSTD_countBack_noDict_unchecked(
+fn ZSTD_countBack_noDict(
     src: &[u8],
     ip: &mut usize,
     match_pos: &mut usize,
     anchor: usize,
     low_match: usize,
 ) -> usize {
-    let base = src.as_ptr();
+    // Callers guarantee `*ip > anchor` and `*match_pos > low_match >= 0`,
+    // so `*ip - 1` and `*match_pos - 1` are valid slice indices.
     let mut count = 0usize;
     while *ip > anchor && *match_pos > low_match {
-        let in_byte = unsafe { *base.add(*ip - 1) };
-        let match_byte = unsafe { *base.add(*match_pos - 1) };
-        if in_byte != match_byte {
+        if src[*ip - 1] != src[*match_pos - 1] {
             break;
         }
         *ip -= 1;
@@ -983,7 +980,7 @@ unsafe fn ZSTD_countBack_noDict_unchecked(
 }
 
 #[inline(always)]
-unsafe fn ZSTD_countBack_extDict_unchecked(
+fn ZSTD_countBack_extDict(
     src: &[u8],
     dict: &[u8],
     ip: &mut usize,
@@ -991,13 +988,11 @@ unsafe fn ZSTD_countBack_extDict_unchecked(
     anchor: usize,
     low_match: usize,
 ) -> usize {
-    let src_base = src.as_ptr();
-    let dict_base = dict.as_ptr();
+    // Callers guarantee `*ip > anchor` and `*match_pos > low_match >= 0`,
+    // so `*ip - 1` and `*match_pos - 1` are valid slice indices.
     let mut count = 0usize;
     while *ip > anchor && *match_pos > low_match {
-        let in_byte = unsafe { *src_base.add(*ip - 1) };
-        let match_byte = unsafe { *dict_base.add(*match_pos - 1) };
-        if in_byte != match_byte {
+        if src[*ip - 1] != dict[*match_pos - 1] {
             break;
         }
         *ip -= 1;
@@ -1009,16 +1004,9 @@ unsafe fn ZSTD_countBack_extDict_unchecked(
 
 #[inline(always)]
 fn ZSTD_fastHash<const MLS: u32>(src: &[u8], pos: usize, hlog: u32) -> usize {
-    unsafe {
-        let p = src.as_ptr().wrapping_add(pos);
-        match MLS {
-            5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hlog, 0),
-            6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hlog, 0),
-            7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hlog, 0),
-            8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hlog, 0),
-            _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
-        }
-    }
+    // Safe slice-based read: callers guarantee `pos + word ≤ src.len()` via
+    // the `ilimit` loop invariant, so the LE read is always in bounds.
+    fast_hash_at::<MLS>(src, pos, hlog)
 }
 
 #[inline(never)]
@@ -1079,7 +1067,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
     debug_assert!(dictEnd <= dict.len());
     debug_assert!(dictStart <= dictEnd);
 
-    let hashTable = ms.hashTable.as_mut_ptr();
+    let hashTable = ms.hashTable.as_mut_slice();
     let mut ip0 = istart;
     'outer: loop {
         let mut step = stepSize;
@@ -1094,7 +1082,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
 
         let mut hash0 = ZSTD_fastHash::<MLS>(src, ip0, hlog);
         let mut hash1 = ZSTD_fastHash::<MLS>(src, ip1, hlog);
-        let mut idx = unsafe { *hashTable.add(hash0) };
+        let mut idx = hashTable[hash0];
 
         let (match_local, match_in_dict, mut mLength, offcode, current0_for_fill) = 'search: loop {
             let current2 = base_off.wrapping_add(ip2 as u32);
@@ -1107,19 +1095,17 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
             };
 
             let current0 = base_off.wrapping_add(ip0 as u32);
-            unsafe {
-                *hashTable.add(hash0) = current0;
-            }
+            hashTable[hash0] = current0;
 
             let rep_candidate = offset_1 > 0 && prefixStartIndex.wrapping_sub(repIndex) >= 4;
-            let cval = unsafe { (src.as_ptr().wrapping_add(ip2) as *const u32).read_unaligned() };
+            let cval = MEM_read32(&src[ip2..]);
             let rval = if rep_candidate {
                 if repInDict {
                     debug_assert!(repLocal + 4 <= dictEnd);
-                    unsafe { (dict.as_ptr().wrapping_add(repLocal) as *const u32).read_unaligned() }
+                    MEM_read32(&dict[repLocal..])
                 } else {
                     debug_assert!(repLocal + 4 <= src.len());
-                    unsafe { (src.as_ptr().wrapping_add(repLocal) as *const u32).read_unaligned() }
+                    MEM_read32(&src[repLocal..])
                 }
             } else {
                 cval ^ 1
@@ -1160,14 +1146,12 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                 };
                 let mval = if idxInDict {
                     debug_assert!(idxLocal + 4 <= dictEnd);
-                    unsafe { (dict.as_ptr().wrapping_add(idxLocal) as *const u32).read_unaligned() }
+                    MEM_read32(&dict[idxLocal..])
                 } else {
                     debug_assert!(idxLocal + 4 <= src.len());
-                    unsafe { (src.as_ptr().wrapping_add(idxLocal) as *const u32).read_unaligned() }
+                    MEM_read32(&src[idxLocal..])
                 };
-                let found =
-                    unsafe { (src.as_ptr().wrapping_add(ip0) as *const u32).read_unaligned() }
-                        == mval;
+                let found = MEM_read32(&src[ip0..]) == mval;
                 if ZSTD_fastTraceEnabled(istart, ip0, current0) {
                     { /* eprintln removed for no_std */ }
                 }
@@ -1177,26 +1161,16 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                     let lowMatchPtr = if idxInDict { dictStart } else { prefixStart };
                     let mut mLength = 4usize;
                     mLength += if idxInDict {
-                        unsafe {
-                            ZSTD_countBack_extDict_unchecked(
-                                src,
-                                dict,
-                                &mut ip0,
-                                &mut match_local,
-                                anchor,
-                                lowMatchPtr,
-                            )
-                        }
+                        ZSTD_countBack_extDict(
+                            src,
+                            dict,
+                            &mut ip0,
+                            &mut match_local,
+                            anchor,
+                            lowMatchPtr,
+                        )
                     } else {
-                        unsafe {
-                            ZSTD_countBack_noDict_unchecked(
-                                src,
-                                &mut ip0,
-                                &mut match_local,
-                                anchor,
-                                lowMatchPtr,
-                            )
-                        }
+                        ZSTD_countBack_noDict(src, &mut ip0, &mut match_local, anchor, lowMatchPtr)
                     };
                     offset_2 = offset_1;
                     offset_1 = offset;
@@ -1217,7 +1191,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
             };
             let _ = hash0_found;
 
-            idx = unsafe { *hashTable.add(hash1) };
+            idx = hashTable[hash1];
             hash0 = hash1;
             hash1 = ZSTD_fastHash::<MLS>(src, ip2, hlog);
             ip0 = ip1;
@@ -1225,9 +1199,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
             ip2 = ip3;
 
             let current0 = base_off.wrapping_add(ip0 as u32);
-            unsafe {
-                *hashTable.add(hash0) = current0;
-            }
+            hashTable[hash0] = current0;
 
             if idx >= dictStartIndex {
                 let idxInDict = idx < prefixStartIndex;
@@ -1238,14 +1210,12 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                 };
                 let mval = if idxInDict {
                     debug_assert!(idxLocal + 4 <= dictEnd);
-                    unsafe { (dict.as_ptr().wrapping_add(idxLocal) as *const u32).read_unaligned() }
+                    MEM_read32(&dict[idxLocal..])
                 } else {
                     debug_assert!(idxLocal + 4 <= src.len());
-                    unsafe { (src.as_ptr().wrapping_add(idxLocal) as *const u32).read_unaligned() }
+                    MEM_read32(&src[idxLocal..])
                 };
-                let found =
-                    unsafe { (src.as_ptr().wrapping_add(ip0) as *const u32).read_unaligned() }
-                        == mval;
+                let found = MEM_read32(&src[ip0..]) == mval;
                 if ZSTD_fastTraceEnabled(istart, ip0, current0) {
                     { /* eprintln removed for no_std */ }
                 }
@@ -1255,26 +1225,16 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                     let lowMatchPtr = if idxInDict { dictStart } else { prefixStart };
                     let mut mLength = 4usize;
                     mLength += if idxInDict {
-                        unsafe {
-                            ZSTD_countBack_extDict_unchecked(
-                                src,
-                                dict,
-                                &mut ip0,
-                                &mut match_local,
-                                anchor,
-                                lowMatchPtr,
-                            )
-                        }
+                        ZSTD_countBack_extDict(
+                            src,
+                            dict,
+                            &mut ip0,
+                            &mut match_local,
+                            anchor,
+                            lowMatchPtr,
+                        )
                     } else {
-                        unsafe {
-                            ZSTD_countBack_noDict_unchecked(
-                                src,
-                                &mut ip0,
-                                &mut match_local,
-                                anchor,
-                                lowMatchPtr,
-                            )
-                        }
+                        ZSTD_countBack_noDict(src, &mut ip0, &mut match_local, anchor, lowMatchPtr)
                     };
                     offset_2 = offset_1;
                     offset_1 = offset;
@@ -1290,7 +1250,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                 { /* eprintln removed for no_std */ }
             }
 
-            idx = unsafe { *hashTable.add(hash1) };
+            idx = hashTable[hash1];
             hash0 = hash1;
             hash1 = ZSTD_fastHash::<MLS>(src, ip2, hlog);
             ip0 = ip1;
@@ -1309,19 +1269,17 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
         };
 
         mLength += if match_in_dict {
-            unsafe {
-                ZSTD_count_2segments_unchecked(
-                    src,
-                    ip0 + mLength,
-                    iend,
-                    prefixStart,
-                    dict,
-                    match_local + mLength,
-                    dictEnd,
-                )
-            }
+            ZSTD_count_2segments(
+                src,
+                ip0 + mLength,
+                iend,
+                prefixStart,
+                dict,
+                match_local + mLength,
+                dictEnd,
+            )
         } else {
-            unsafe { ZSTD_count_unchecked(src, ip0 + mLength, match_local + mLength, iend) }
+            ZSTD_count(src, ip0 + mLength, match_local + mLength, iend)
         };
         ZSTD_storeSeq(seqStore, ip0 - anchor, &src[anchor..], offcode, mLength);
         if ZSTD_fastTraceEnabled(istart, ip0, base_off.wrapping_add(ip0 as u32)) {
@@ -1330,9 +1288,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
         ip0 += mLength;
         anchor = ip0;
         if ip1 < ip0 {
-            unsafe {
-                *hashTable.add(hash1) = base_off.wrapping_add(ip1 as u32);
-            }
+            hashTable[hash1] = base_off.wrapping_add(ip1 as u32);
         }
         if ip0 <= ilimit {
             let h = ZSTD_fastHash::<MLS>(
@@ -1340,13 +1296,9 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                 (current0_for_fill.wrapping_add(2).wrapping_sub(base_off)) as usize,
                 hlog,
             );
-            unsafe {
-                *hashTable.add(h) = current0_for_fill.wrapping_add(2);
-            }
+            hashTable[h] = current0_for_fill.wrapping_add(2);
             let h = ZSTD_fastHash::<MLS>(src, ip0 - 2, hlog);
-            unsafe {
-                *hashTable.add(h) = base_off.wrapping_add((ip0 - 2) as u32);
-            }
+            hashTable[h] = base_off.wrapping_add((ip0 - 2) as u32);
             while ip0 <= ilimit {
                 let repIndex2 = base_off.wrapping_add(ip0 as u32).wrapping_sub(offset_2);
                 let repInDict2 = repIndex2 < prefixStartIndex;
@@ -1359,39 +1311,29 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                     && ZSTD_index_overlap_check(prefixStartIndex, repIndex2)
                     && if repInDict2 {
                         if repLocal2 + 4 <= dictEnd {
-                            unsafe {
-                                (dict.as_ptr().wrapping_add(repLocal2) as *const u32)
-                                    .read_unaligned()
-                                    == (src.as_ptr().wrapping_add(ip0) as *const u32)
-                                        .read_unaligned()
-                            }
+                            MEM_read32(&dict[repLocal2..]) == MEM_read32(&src[ip0..])
                         } else {
                             false
                         }
                     } else if repLocal2 + 4 <= src.len() {
-                        unsafe {
-                            (src.as_ptr().wrapping_add(repLocal2) as *const u32).read_unaligned()
-                                == (src.as_ptr().wrapping_add(ip0) as *const u32).read_unaligned()
-                        }
+                        MEM_read32(&src[repLocal2..]) == MEM_read32(&src[ip0..])
                     } else {
                         false
                     }
                 {
                     let repEnd2 = if repInDict2 { dictEnd } else { iend };
                     let repLength2 = if repInDict2 {
-                        unsafe {
-                            ZSTD_count_2segments_unchecked(
-                                src,
-                                ip0 + 4,
-                                iend,
-                                prefixStart,
-                                dict,
-                                repLocal2 + 4,
-                                repEnd2,
-                            )
-                        }
+                        ZSTD_count_2segments(
+                            src,
+                            ip0 + 4,
+                            iend,
+                            prefixStart,
+                            dict,
+                            repLocal2 + 4,
+                            repEnd2,
+                        )
                     } else {
-                        unsafe { ZSTD_count_unchecked(src, ip0 + 4, repLocal2 + 4, iend) }
+                        ZSTD_count(src, ip0 + 4, repLocal2 + 4, iend)
                     } + 4;
                     core::mem::swap(&mut offset_2, &mut offset_1);
                     ZSTD_storeSeq(
@@ -1402,9 +1344,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
                         repLength2,
                     );
                     let h = ZSTD_fastHash::<MLS>(src, ip0, hlog);
-                    unsafe {
-                        *hashTable.add(h) = base_off.wrapping_add(ip0 as u32);
-                    }
+                    hashTable[h] = base_off.wrapping_add(ip0 as u32);
                     ip0 += repLength2;
                     anchor = ip0;
                     continue;
