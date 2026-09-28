@@ -75,6 +75,24 @@ impl DatasetInfo {
         self.prop_u64("referenced").unwrap_or(0)
     }
 
+    /// Returns the `usedsnap` property (bytes): the snapshots' share of the
+    /// head's used space (C `usedbysnapshots`; `usedsnap` is the zprop
+    /// alias). Snapshots themselves show `-` in `zfs list` (not 0).
+    pub fn usedsnap(&self) -> u64 {
+        self.prop_u64("usedsnap")
+            .or_else(|| self.prop_u64("usedbysnapshots"))
+            .unwrap_or(0)
+    }
+
+    /// Returns the `usedrefreserv` property (bytes): the space reserved for
+    /// this head's clones (C `usedbyrefreservation`; `usedrefreserv` is the
+    /// zprop alias). Snapshots themselves show `-` in `zfs list` (not 0).
+    pub fn usedrefreserv(&self) -> u64 {
+        self.prop_u64("usedrefreserv")
+            .or_else(|| self.prop_u64("usedbyrefreservation"))
+            .unwrap_or(0)
+    }
+
     /// The pool `altroot` inherited into this dataset's props, if present.
     pub fn altroot(&self) -> Option<String> {
         self.prop_str("altroot").map(|s| s.to_string())
@@ -146,6 +164,10 @@ pub fn parse_list_columns(spec: &str) -> Result<Vec<ListColumn>, String> {
             "used" => ("USED", true),
             "available" | "avail" => ("AVAIL", true),
             "referenced" | "refer" => ("REFER", true),
+            // C zprop aliases: `usedsnap` → `usedbysnapshots`,
+            // `usedrefreserv` → `usedbyrefreservation`.
+            "usedsnap" | "usedbysnapshots" => ("USEDSNAP", true),
+            "usedrefreserv" | "usedbyrefreservation" => ("USEDREFRESERV", true),
             "mountpoint" => ("MOUNTPOINT", false),
             "origin" => ("ORIGIN", false),
             other => return Err(other.to_string()),
@@ -202,8 +224,31 @@ pub fn dataset_list_row(
             "NAME" => ds.name.clone(),
             "TYPE" => ds.type_str().to_string(),
             "USED" => zfs_nicenum_bytes(ds.used()),
-            "AVAIL" => zfs_nicenum_bytes(ds.available()),
+            // C `zfs list` renders a snapshot's `AVAIL` as `-` (a snapshot
+            // reports no pool availability); `USEDSNAP` / `USEDREFRESERV`
+            // likewise show `-` on a snapshot row (live C pinned).
+            "AVAIL" => {
+                if ds.is_snapshot() {
+                    "-".to_string()
+                } else {
+                    zfs_nicenum_bytes(ds.available())
+                }
+            }
             "REFER" => zfs_nicenum_bytes(ds.referenced()),
+            "USEDSNAP" => {
+                if ds.is_snapshot() {
+                    "-".to_string()
+                } else {
+                    zfs_nicenum_bytes(ds.usedsnap())
+                }
+            }
+            "USEDREFRESERV" => {
+                if ds.is_snapshot() {
+                    "-".to_string()
+                } else {
+                    zfs_nicenum_bytes(ds.usedrefreserv())
+                }
+            }
             "MOUNTPOINT" => ds.mountpoint(altroot).unwrap_or_else(|| "-".to_string()),
             "ORIGIN" => ds.origin().unwrap_or_else(|| "-".to_string()),
             _ => "-".to_string(),

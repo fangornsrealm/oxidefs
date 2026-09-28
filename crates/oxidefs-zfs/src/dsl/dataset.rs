@@ -38,7 +38,10 @@ use crate::dmu::space::DmuSuperblock;
 use crate::io::zio::ZioExecutor;
 use crate::zil::Zilog;
 
-use super::abi::{DslDatasetHeader, DslDatasetPhys, DslDirPhys, DSL_DATASET_HEADER_SIZE};
+use super::abi::{
+    DslDatasetHeader, DslDatasetPhys, DslDirPhys, DD_USED_CHILD, DD_USED_REFRSRV, DD_USED_SNAP,
+    DSL_DATASET_HEADER_SIZE,
+};
 use super::deadlist::Deadlist;
 use super::prop::{DslProps, KNOWN_PROPS};
 
@@ -83,6 +86,11 @@ pub struct DslDataset {
     pub snapnames: BTreeMap<String, u64>,
     /// The deadlist (C `ds_deadlist`; MVP: the header extras).
     pub deadlist: Deadlist,
+    /// The origin snapshot's name (K5 clones; C `dsl_dataset_origin_snapname`
+    /// resolution): non-empty for a clone (`dd_origin_obj != 0`), resolved
+    /// from the pool's name map at clone time and on reopen. Not a wire
+    /// field — the durable record is `dd_origin_obj`, the name is derived.
+    pub origin_name: String,
     /// The volume's data object (Layer 9, PLAN §4.5): `0` for a filesystem
     /// dataset, otherwise the MOS object whose dnode carries the volume
     /// (the `dblksz == volblocksize` blocks are the volume blocks). MVP:
@@ -124,6 +132,7 @@ impl DslDataset {
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            origin_name: String::new(),
             vol_obj: 0,
             holds: 0,
             long_holds: 0,
@@ -286,12 +295,15 @@ impl DslDataset {
 
     // -- derived property values (C `dsl_prop_get` derived resolvers) ------
 
-    /// `type` — the dataset type (C `dsl_dataset_type`): a volume (a
-    /// non-zero [`Self::vol_obj`]) reports `"volume"`, everything else
+    /// `type` — the dataset type (C `dsl_dataset_type`): a snapshot (a name
+    /// carrying the `@tag`) reports `"snapshot"`, a volume (a non-zero
+    /// [`Self::vol_obj`]) reports `"volume"`, everything else
     /// `"filesystem"`.
     #[must_use]
     pub fn prop_type(&self) -> &'static str {
-        if self.vol_obj != 0 {
+        if self.name.contains('@') {
+            "snapshot"
+        } else if self.vol_obj != 0 {
             "volume"
         } else {
             "filesystem"
@@ -304,10 +316,39 @@ impl DslDataset {
         self.ds.ds_creation_time
     }
 
-    /// `origin` — the origin dataset's name (K5 clones; MVP: empty).
+    /// `origin` — the origin dataset's name (K5 clones): the name of the
+    /// snapshot this dataset was cloned from (`dd_origin_obj`), empty for a
+    /// non-clone (C `dsl_dataset_origin_snapname`'s "not a clone" case).
     #[must_use]
-    pub const fn prop_origin(&self) -> &'static str {
-        ""
+    pub fn prop_origin(&self) -> &str {
+        if self.dd.dd_origin_obj != 0 {
+            &self.origin_name
+        } else {
+            ""
+        }
+    }
+
+    /// `usedsnap` — the snapshots' share of the head's used space (C
+    /// `dd_used_breakdown[DD_USED_SNAP]`, the `usedsnap` property).
+    #[must_use]
+    pub const fn prop_usedsnap(&self) -> u64 {
+        self.dd.dd_used_breakdown[DD_USED_SNAP]
+    }
+
+    /// `usedrefreserv` — the referenced space reserved for this head's
+    /// clones (C `dd_used_breakdown[DD_USED_REFRSRV]`, the
+    /// `usedrefreserv` property): non-zero while a clone depends on the
+    /// origin.
+    #[must_use]
+    pub const fn prop_usedrefreserv(&self) -> u64 {
+        self.dd.dd_used_breakdown[DD_USED_REFRSRV]
+    }
+
+    /// `usedchild` — the children's share of the head's used space (C
+    /// `dd_used_breakdown[DD_USED_CHILD]`, the `usedchild` property).
+    #[must_use]
+    pub const fn prop_usedchild(&self) -> u64 {
+        self.dd.dd_used_breakdown[DD_USED_CHILD]
     }
 
     /// `used` — the head dir's used space (C `dd_used_bytes`).
@@ -395,6 +436,7 @@ impl DslDataset {
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            origin_name: String::new(),
             vol_obj: 0,
             holds: 0,
             long_holds: 0,
@@ -616,11 +658,24 @@ mod tests {
         let mut d = ds("tank");
         assert_eq!(d.prop_type(), "filesystem");
         assert_eq!(d.prop_creation(), 1_700_000_000);
-        assert_eq!(d.prop_origin(), "");
+        assert_eq!(d.prop_origin(), "", "a non-clone has no origin");
         d.dd.dd_used_bytes = 123;
         assert_eq!(d.prop_used(), 123);
         d.ds.ds_referenced_bytes = 456;
         assert_eq!(d.prop_refer(), 456);
+        // The K5 breakdown props (D3): each resolves its own index.
+        d.dd.dd_used_breakdown[DD_USED_SNAP] = 1000;
+        d.dd.dd_used_breakdown[DD_USED_REFRSRV] = 2000;
+        d.dd.dd_used_breakdown[DD_USED_CHILD] = 3000;
+        assert_eq!(d.prop_usedsnap(), 1000);
+        assert_eq!(d.prop_usedrefreserv(), 2000);
+        assert_eq!(d.prop_usedchild(), 3000);
+        // `origin` resolves only while `dd_origin_obj` is set (a clone).
+        d.dd.dd_origin_obj = 11;
+        d.origin_name = "tank/a@s1".to_string();
+        assert_eq!(d.prop_origin(), "tank/a@s1");
+        d.dd.dd_origin_obj = 0;
+        assert_eq!(d.prop_origin(), "", "the origin clears when un-cloned");
     }
 
     #[test]

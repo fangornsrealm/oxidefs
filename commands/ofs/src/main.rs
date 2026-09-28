@@ -11,11 +11,12 @@
 //! - `ofs receive`   – build a receive-stream descriptor
 //! - `ofs hold`      – hold a snapshot tag on a dataset (engine mode)
 //! - `ofs release`   – release a held tag (engine mode)
+//! - `ofs promote`   – promote a clone to the head (engine mode)
 //! - `ofs fs`        – ZPL file I/O: format / create / write / read / rm /
 //!                     rmdir / mv / ls / stat (engine mode)
 //!
 //! With `OFS_ROOT` set, the dataset commands (`create` / `list` /
-//! `destroy` / `hold` / `release` / `fs`) drive the real ZFS engine
+//! `destroy` / `hold` / `release` / `promote` / `fs`) drive the real ZFS engine
 //! (`oxidefs-fuse::engine`); otherwise they keep the wire-parity (live
 //! `zfs`) / descriptor behavior — the path the byte-parity contract tests
 //! exercise.  This mirrors the design of the `opool` pool-management CLI.
@@ -116,6 +117,11 @@ enum Command {
         #[arg(short, long)]
         recursive: bool,
 
+        /// C `zfs destroy -R`: recursive including dependent clones
+        /// (accepted like `-r` / `--recursive`).
+        #[arg(short = 'R', hide = true)]
+        recursive_upper: bool,
+
         /// Force destruction even if children exist (implies recursive).
         #[arg(short, long)]
         force: bool,
@@ -137,6 +143,12 @@ enum Command {
         snapshot: String,
 
         /// The name of the clone to create.
+        clone: String,
+    },
+
+    /// Promote a clone: it becomes the head (engine mode, `OFS_ROOT`).
+    Promote {
+        /// The clone dataset to promote (e.g. `tank/cl1`).
         clone: String,
     },
 
@@ -389,14 +401,22 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Destroy {
             name,
             recursive,
+            recursive_upper,
             force,
-        } => cmd_destroy(name, *recursive, *force, cli.json, cli.mount.as_deref()),
+        } => cmd_destroy(
+            name,
+            *recursive || *recursive_upper,
+            *force,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
         Command::Snapshot { names, name } => {
             cmd_snapshot(names, name.as_deref(), cli.json, cli.mount.as_deref())
         }
         Command::Clone { snapshot, clone } => {
             cmd_clone(snapshot, clone, cli.json, cli.mount.as_deref())
         }
+        Command::Promote { clone } => cmd_promote(clone),
         Command::Send {
             dataset,
             from,
@@ -868,11 +888,18 @@ fn cmd_list(
                     }
                 }
             };
-            rows.extend(
-                pool_rows
-                    .into_iter()
-                    .filter(|r| !by_name || names.iter().any(|n| n == &r.name)),
-            );
+            rows.extend(pool_rows.into_iter().filter(|r| {
+                if by_name {
+                    // Explicit names always list (C `zfs list
+                    // head@tag`) — snapshots included.
+                    names.iter().any(|n| n == &r.name)
+                } else {
+                    // Pool-tree enumeration: snapshots only with
+                    // `--snaps` (C `zfs list` shows them only via
+                    // `-r -t snapshot`).
+                    snaps || !r.name.contains('@')
+                }
+            }));
         }
 
         // Named datasets that matched no row are an error (C `zfs list`);
@@ -904,6 +931,8 @@ fn cmd_list(
                             "used": r.used,
                             "available": r.available,
                             "referenced": r.referenced,
+                            "usedsnap": r.usedsnap,
+                            "usedrefreserv": r.usedrefreserv,
                             "mountpoint": r.mountpoint,
                             "origin": r.origin,
                         })
@@ -1037,21 +1066,95 @@ fn altroot_of(
     value
 }
 
+/// Resolve a C `zfs destroy` snapshot spec (`tag`, `A%B`, `%A`, `A%`,
+/// `%`, comma lists) against the head's snapshot names — the C
+/// `zfs_iter_snapspec_v2` semantics: each comma part resolves
+/// independently; a part whose endpoint the head does not have contributes
+/// nothing (C swallows the per-part ENOENT in `gather_snapshots`), and only
+/// a spec that matches nothing reads `could not find any snapshots to
+/// destroy`.  `*` is a literal tag in C (never a wildcard).
+fn resolve_snap_tags(
+    snapnames: &std::collections::BTreeMap<String, u64>,
+    spec: &str,
+) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for part in spec.split(',') {
+        if part.is_empty() {
+            // C: an empty part fails to open (ENOENT) and contributes
+            // nothing; the other parts still resolve.
+            continue;
+        }
+        if let Some(p) = part.find('%') {
+            let first = &part[..p];
+            let last = &part[p + 1..];
+            // C: a named last endpoint the head lacks makes the part
+            // ENOENT (it contributes nothing; the others still do).
+            if !last.is_empty() && !snapnames.contains_key(last) {
+                continue;
+            }
+            let mut part_tags: Vec<String> = Vec::new();
+            let mut seen_first = first.is_empty(); // `%…` starts at the earliest
+            for tag in snapnames.keys() {
+                if !seen_first && !first.is_empty() && tag.as_str() == first {
+                    seen_first = true;
+                }
+                if seen_first {
+                    part_tags.push(tag.clone());
+                }
+                if !last.is_empty() && tag.as_str() == last {
+                    break; // `…%` ends at the last (inclusive)
+                }
+            }
+            // A first endpoint the head lacks matches nothing.
+            if seen_first {
+                tags.extend(part_tags);
+            }
+        } else if snapnames.contains_key(part) {
+            // C: a single name the head lacks contributes nothing (the
+            // per-part ENOENT is swallowed; the others still resolve).
+            tags.push(part.to_string());
+        }
+    }
+    tags
+}
+
 /// Map one engine [`oxidefs_fuse::engine::DatasetRow`] to the requested
 /// `zfs list` cells (in column order).  Size cells use the `ZFS_NICENUM_BYTES`
-/// variant (e.g. `0` → `"0B"`), matching `zfs list`.
+/// variant (e.g. `0` → `"0B"`), matching `zfs list`.  A snapshot row renders
+/// `AVAIL` / `USEDSNAP` / `USEDREFRESERV` as `-` (C `zfs list`).
 fn engine_row_cells(
     row: &oxidefs_fuse::engine::DatasetRow,
     columns: &[oxidefs_user::dataset::ListColumn],
 ) -> Vec<String> {
+    let is_snap = row.r#type == "snapshot";
     columns
         .iter()
         .map(|col| match col.header {
             "NAME" => row.name.clone(),
             "TYPE" => row.r#type.clone(),
             "USED" => zfs_nicenum_bytes(row.used),
-            "AVAIL" => zfs_nicenum_bytes(row.available),
+            "AVAIL" => {
+                if is_snap {
+                    "-".to_string()
+                } else {
+                    zfs_nicenum_bytes(row.available)
+                }
+            }
             "REFER" => zfs_nicenum_bytes(row.referenced),
+            "USEDSNAP" => {
+                if is_snap {
+                    "-".to_string()
+                } else {
+                    zfs_nicenum_bytes(row.usedsnap)
+                }
+            }
+            "USEDREFRESERV" => {
+                if is_snap {
+                    "-".to_string()
+                } else {
+                    zfs_nicenum_bytes(row.usedrefreserv)
+                }
+            }
             "MOUNTPOINT" => row.mountpoint.clone(),
             "ORIGIN" => row.origin.clone(),
             _ => "-".to_string(),
@@ -1118,6 +1221,91 @@ fn cmd_destroy(
             }
             return Ok(());
         }
+
+        // K5 (C `zfs destroy head@spec`): the snapshot path.  The tag
+        // spec follows C `zfs_iter_snapspec_v2` (`tag`, `A%B`, `%A`,
+        // `A%`, `%`, comma lists; `*` is a LITERAL tag, never a
+        // wildcard).  The clone gate wins over the hold gate (probed).
+        if name.contains('@') {
+            let (head, spec) = name.rsplit_once('@').expect("checked above");
+            let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+                Ok(p) => p,
+                Err(_) => {
+                    eprintln!("cannot open '{head}': dataset does not exist");
+                    std::process::exit(1);
+                }
+            };
+            let doomed: Vec<String> = match pool.dataset(head) {
+                Some(head_ds) => resolve_snap_tags(&head_ds.snapnames, spec),
+                None => {
+                    eprintln!("cannot open '{head}': dataset does not exist");
+                    std::process::exit(1);
+                }
+            };
+            if doomed.is_empty() {
+                eprintln!("could not find any snapshots to destroy; check snapshot names.");
+                std::process::exit(1);
+            }
+            // Pass 1: the clone gate (C checks dependent clones before
+            // holds — a snapshot with both reads the clone message).
+            for tag in &doomed {
+                let snap = format!("{head}@{tag}");
+                let mut clones: Vec<String> = pool
+                    .pool
+                    .datasets()
+                    .values()
+                    .filter(|d| d.prop_origin() == snap)
+                    .map(|d| d.name.clone())
+                    .collect();
+                if clones.is_empty() {
+                    continue;
+                }
+                if recursive || force {
+                    clones.sort();
+                    for c in &clones {
+                        if let Err(e) = pool.destroy_dataset(c, Txg::MINIMUM, true) {
+                            eprintln!("{}", oxidefs_fuse::engine::error_message("destroy", c, &e));
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    clones.sort();
+                    let list = clones.join("\n");
+                    eprintln!(
+                        "cannot destroy '{snap}': snapshot has dependent clones\n\
+                         use '-R' to destroy the following datasets:\n{list}"
+                    );
+                    std::process::exit(1);
+                }
+            }
+            // Pass 2: the hold gate (C wording: no quotes, `destroy
+            // snapshot <name>`).
+            for tag in &doomed {
+                let snap = format!("{head}@{tag}");
+                if pool.holds(&snap).map(|h| !h.is_empty()).unwrap_or(false) {
+                    eprintln!(
+                        "cannot destroy snapshot {snap}: it's being held. Run 'zfs holds -r {snap}' to see holders."
+                    );
+                    std::process::exit(1);
+                }
+            }
+            // The destroys (C `zfs destroy head@tag`: silent on success).
+            for tag in &doomed {
+                let snap = format!("{head}@{tag}");
+                if let Err(e) = pool.destroy_dataset(&snap, Txg::MINIMUM, false) {
+                    eprintln!(
+                        "{}",
+                        oxidefs_fuse::engine::error_message("destroy", &snap, &e)
+                    );
+                    std::process::exit(1);
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&desc)?);
+            }
+            return Ok(());
+        }
+
         let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
             Ok(pool) => pool,
             Err(e) => {
@@ -1147,6 +1335,14 @@ fn cmd_destroy(
                 .map(|d| d.name.clone())
                 .collect();
             children.sort();
+            // C lists the head's own snapshots (tag order) after the
+            // children — a head with only snapshots still reads
+            // "filesystem has children".
+            if let Some(head_ds) = pool.pool.datasets().values().find(|d| d.name == full) {
+                for tag in head_ds.snapnames.keys() {
+                    children.push(format!("{full}@{tag}"));
+                }
+            }
             let has_hold = pool.holds(name).map(|h| !h.is_empty()).unwrap_or(false);
             let msg = if matches!(e, Error::NotPermitted) && name == pool_name {
                 format!(
@@ -1475,6 +1671,10 @@ fn cmd_fs(op: &FsOp) -> Result<()> {
     }
 }
 
+/// C `zfs snapshot` usage text (stderr on a malformed name, rc 2) —
+/// probed from live OpenZFS (the `snapshot` line is tab-indented).
+const SNAPSHOT_USAGE: &str = "usage:\n\tsnapshot [-r] [-o property=value] ... <filesystem|volume>@<snap> ...\n\nFor the property list, run: zfs set|get\n\nFor the delegated permission list, run: zfs allow|unallow\n\nFor further help on a command or topic, run: zfs help [<topic>]";
+
 fn cmd_snapshot(
     names: &[String],
     tag: Option<&str>,
@@ -1512,6 +1712,65 @@ fn cmd_snapshot(
         return dispatch_via_fuse(IocCmd::Snapshot, &desc, json);
     }
 
+    // Engine path (C `zfs snapshot` — silent on success): active when
+    // `OFS_ROOT` names the engine root.  The tag comes from the `head@tag`
+    // name (C syntax); `--name` is the CLI fallback.
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+        for n in names {
+            if n.matches('@').count() >= 2 {
+                eprintln!(
+                    "cannot create snapshot '{n}': multiple '@' and/or '#' delimiters in name"
+                );
+                std::process::exit(1);
+            }
+            let (head, tag_part) = match n.split_once('@') {
+                Some((h, t)) if !t.is_empty() => (h, t.to_string()),
+                _ => match tag {
+                    Some(t) if !t.is_empty() => (n.as_str(), t.to_string()),
+                    _ => {
+                        // C `zfs snapshot` without a `head@tag` name:
+                        // usage on stderr, rc 2.
+                        eprintln!("{SNAPSHOT_USAGE}");
+                        std::process::exit(2);
+                    }
+                },
+            };
+            let pool_name = head.split('/').next().unwrap_or(head);
+            let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+                Ok(p) => p,
+                Err(_) => {
+                    // C: the head (or its pool) is missing —
+                    // cannot-open + usage, rc 2.
+                    eprintln!("cannot open '{head}': dataset does not exist");
+                    eprintln!("{SNAPSHOT_USAGE}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = pool.snapshot(head, &tag_part, Txg::MINIMUM) {
+                let (msg, rc) = match e {
+                    Error::AlreadyExists => (
+                        format!("cannot create snapshot '{n}': dataset already exists"),
+                        1,
+                    ),
+                    Error::DatasetNotFound | Error::NotFound => {
+                        (format!("cannot open '{head}': dataset does not exist"), 2)
+                    }
+                    _ => (oxidefs_fuse::engine::error_message("snapshot", n, &e), 1),
+                };
+                eprintln!("{msg}");
+                if rc == 2 {
+                    eprintln!("{SNAPSHOT_USAGE}");
+                }
+                std::process::exit(rc);
+            }
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&desc)?);
+        }
+        return Ok(());
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
@@ -1529,10 +1788,77 @@ fn cmd_snapshot(
 }
 
 fn cmd_clone(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Result<()> {
+    validate_dataset_name(clone)?;
+
+    // Engine path (C `zfs clone` — silent on success): active when
+    // `OFS_ROOT` names the engine root.  C opens the origin first (the
+    // `@` delimiter, then its existence), then checks the target (pool
+    // → exists → parent).
+    if engine_mode() {
+        let origin = snapshot;
+        if !origin.contains('@') {
+            eprintln!("cannot open '{origin}': missing '@' delimiter in snapshot name");
+            std::process::exit(1);
+        }
+        let origin_pool = origin.split('/').next().unwrap_or(origin);
+        let root = oxidefs_fuse::engine::default_root();
+        let mut pool = match oxidefs_fuse::engine::Pool::open(&root, origin_pool, Txg::MINIMUM) {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("cannot open '{origin}': dataset does not exist");
+                std::process::exit(1);
+            }
+        };
+        if pool.dataset(origin).is_none() {
+            eprintln!("cannot open '{origin}': dataset does not exist");
+            std::process::exit(1);
+        }
+        let target_pool = clone.split('/').next().unwrap_or(clone);
+        if target_pool != origin_pool {
+            // MVP: same-pool clones only (C allows cross-pool; a
+            // different target pool reads "no such pool").
+            eprintln!("cannot create '{clone}': no such pool '{target_pool}'");
+            std::process::exit(1);
+        }
+        if pool.dataset(clone).is_some() {
+            eprintln!("cannot create '{clone}': dataset already exists");
+            std::process::exit(1);
+        }
+        if let Some((parent, _)) = clone.rsplit_once('/') {
+            if pool.dataset(parent).is_none() {
+                eprintln!("cannot create '{clone}': parent does not exist");
+                std::process::exit(1);
+            }
+        }
+        if let Err(e) = pool.clone(origin, clone, Txg::MINIMUM) {
+            let msg = match e {
+                Error::AlreadyExists => format!("cannot create '{clone}': dataset already exists"),
+                Error::DatasetNotFound | Error::NotFound => {
+                    format!("cannot create '{clone}': parent does not exist")
+                }
+                _ => oxidefs_fuse::engine::error_message("clone", clone, &e),
+            };
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+        if json {
+            let payload = serde_json::json!({
+                "snapshot": snapshot,
+                "clone": clone,
+            });
+            let desc = CommandDescriptor {
+                command: IocCmd::Clone.to_string(),
+                cmd_num: ZFS_IOC_CLONE,
+                payload,
+            };
+            println!("{}", serde_json::to_string_pretty(&desc)?);
+        }
+        return Ok(());
+    }
+
     // The source must be a valid snapshot name: `pool/...@tag`.
     SnapshotInfo::parse_name(snapshot)
         .map_err(|e| anyhow::anyhow!("invalid snapshot '{snapshot}': {e}"))?;
-    validate_dataset_name(clone)?;
 
     let info = CloneInfo {
         name: clone.to_string(),
@@ -1560,6 +1886,44 @@ fn cmd_clone(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Re
         println!("{clone} will be cloned from snapshot {snapshot}");
         println!("  command:  {} (0x{:06x})", IocCmd::Clone, ZFS_IOC_CLONE);
     }
+    Ok(())
+}
+
+/// Promote a clone (C `zfs promote` — silent on success): the clone
+/// becomes the head; the origin head becomes a clone of the (renamed)
+/// snapshot.  Engine mode only (like `hold` / `release` — there is no
+/// wire `IocCmd::Promote`).
+fn cmd_promote(clone: &str) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: promote is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    validate_dataset_name(clone)?;
+    if clone.contains('@') {
+        eprintln!("cannot open '{clone}': snapshot delimiter '@' is not expected here");
+        std::process::exit(1);
+    }
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = clone.split('/').next().unwrap_or(clone);
+    let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(p) => p,
+        Err(_) => {
+            eprintln!("cannot open '{clone}': dataset does not exist");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = pool.promote(clone, Txg::MINIMUM) {
+        let msg = match e {
+            Error::NotSupported => format!("cannot promote '{clone}': not a cloned filesystem"),
+            Error::DatasetNotFound | Error::NotFound => {
+                format!("cannot open '{clone}': dataset does not exist")
+            }
+            _ => oxidefs_fuse::engine::error_message("promote", clone, &e),
+        };
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+    // C `zfs promote`: silent on success.
     Ok(())
 }
 
@@ -1746,5 +2110,66 @@ mod tests {
         );
         assert_eq!(fs_error_detail(&Error::NotEmpty), "directory not empty");
         assert_eq!(fs_error_detail(&Error::AlreadyExists), "file exists");
+    }
+
+    #[test]
+    fn snap_tags_resolve_per_part() {
+        let snaps = || {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("a1".to_string(), 1u64);
+            m.insert("a2".to_string(), 2u64);
+            m.insert("a3".to_string(), 3u64);
+            m
+        };
+        // Single name.
+        assert_eq!(resolve_snap_tags(&snaps(), "a2"), vec!["a2".to_string()]);
+        // `*` is a literal tag (never a wildcard).
+        assert!(resolve_snap_tags(&snaps(), "*").is_empty());
+        // Ranges (inclusive endpoints; `first%` / `%last` open-ended).
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "a1%a3"),
+            vec!["a1".to_string(), "a2".to_string(), "a3".to_string()]
+        );
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "%a2"),
+            vec!["a1".to_string(), "a2".to_string()]
+        );
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "a2%"),
+            vec!["a2".to_string(), "a3".to_string()]
+        );
+        // `%` is all.
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "%"),
+            vec!["a1".to_string(), "a2".to_string(), "a3".to_string()]
+        );
+        // C parity: a missing endpoint fails only its own comma part
+        // (C swallows the per-part ENOENT); the rest still resolves.
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "a2,ghost"),
+            vec!["a2".to_string()]
+        );
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "a1,ghost%a3"),
+            vec!["a1".to_string()]
+        );
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "ghost%a2,a3"),
+            vec!["a3".to_string()]
+        );
+        // Nothing matched → empty (the caller reads "could not find any
+        // snapshots to destroy").
+        assert!(resolve_snap_tags(&snaps(), "ghost").is_empty());
+        assert!(resolve_snap_tags(&snaps(), "*").is_empty());
+        assert!(resolve_snap_tags(&snaps(), "*,ghost").is_empty());
+        assert_eq!(
+            resolve_snap_tags(&snaps(), "a1,a2,a3,ghost,a1"),
+            vec![
+                "a1".to_string(),
+                "a2".to_string(),
+                "a3".to_string(),
+                "a1".to_string()
+            ]
+        );
     }
 }

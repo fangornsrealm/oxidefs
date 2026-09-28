@@ -114,9 +114,10 @@ pub struct DslPropDesc {
 
 /// The registry of known properties (C `dsl_prop_init` + the `props[]` table).
 ///
-/// The MVP standard set: the six derived properties plus the stored
-/// `mountpoint` / `recordsize` / `compression` / `checksum` / `quota` /
-/// `reserved`.
+/// The MVP standard set: the derived properties (`type` / `creation` /
+/// `origin` / `used` / `refer` / `available` / `usedsnap` /
+/// `usedrefreserv` / `usedchild`) plus the stored `mountpoint` /
+/// `recordsize` / `compression` / `checksum` / `quota` / `reserved`.
 pub const KNOWN_PROPS: &[DslPropDesc] = &[
     DslPropDesc {
         name: "type",
@@ -145,6 +146,21 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
     },
     DslPropDesc {
         name: "available",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "usedsnap",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "usedrefreserv",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "usedchild",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
     },
@@ -485,6 +501,17 @@ mod tests {
         assert!(prop_is_derived("used"));
         assert!(!prop_is_derived("mountpoint"));
         assert!(!prop_known("no_such_prop"));
+        // The K5 clone / snapshot breakdown props (D3): all derived, all
+        // zero-default (they resolve from `dd_used_breakdown`, not storage).
+        for name in ["usedsnap", "usedrefreserv", "usedchild"] {
+            assert!(prop_known(name), "{name} is a known prop");
+            assert!(prop_is_derived(name), "{name} is derived");
+            assert_eq!(
+                prop_desc(name).expect(name).default.to_value(),
+                DslPropValue::Int(0),
+                "{name} defaults to 0"
+            );
+        }
     }
 
     #[test]

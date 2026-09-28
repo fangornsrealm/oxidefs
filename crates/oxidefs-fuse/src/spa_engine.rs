@@ -723,21 +723,30 @@ pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
         .datasets()
         .values()
         .filter(|ds| !hidden_dataset_name(&ds.name) && (include_snaps || !ds.name.contains('@')))
-        .map(|ds| DatasetRow {
-            name: ds.name.clone(),
-            r#type: ds.prop_type().to_string(),
-            used: ds.prop_used(),
-            available: avail,
-            referenced: ds.prop_refer(),
-            mountpoint: display_mountpoint(ds, &pool_name),
-            origin: {
-                let o = ds.prop_origin();
-                if o.is_empty() {
+        .map(|ds| {
+            let is_snap = ds.name.contains('@');
+            DatasetRow {
+                name: ds.name.clone(),
+                r#type: ds.prop_type().to_string(),
+                used: ds.prop_used(),
+                available: avail,
+                referenced: ds.prop_refer(),
+                usedsnap: if is_snap { 0 } else { ds.prop_usedsnap() },
+                usedrefreserv: if is_snap { 0 } else { ds.prop_usedrefreserv() },
+                mountpoint: if is_snap {
                     "-".to_string()
                 } else {
-                    o.to_string()
-                }
-            },
+                    display_mountpoint(ds, &pool_name)
+                },
+                origin: {
+                    let o = ds.prop_origin();
+                    if o.is_empty() {
+                        "-".to_string()
+                    } else {
+                        o.to_string()
+                    }
+                },
+            }
         })
         .collect()
 }

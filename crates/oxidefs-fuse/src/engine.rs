@@ -255,6 +255,10 @@ impl Pool {
 
     /// Destroy a dataset (C `zfs destroy <pool>/<name>`).
     ///
+    /// A destroyed **clone**'s ZPL vdev file (`<root>/fs/<name>.vdev`) is
+    /// removed too (the data plane: each ZPL dataset owns its vdev, so a
+    /// clone's copy goes with the registry record).
+    ///
     /// # Errors
     ///
     /// - [`Error::NotPermitted`] — the pool root (C `cannot destroy
@@ -264,7 +268,27 @@ impl Pool {
     ///   busy`);
     /// - [`Error::DatasetNotFound`] — no such dataset.
     pub fn destroy_dataset(&mut self, name: &str, txg: Txg, recursive: bool) -> OxideResult<()> {
-        self.pool.destroy_dataset(name, txg, recursive)
+        // The destroyed dataset's ZPL vdev file (full name), captured before
+        // the registry record goes (NLL).
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        let zv = self
+            .pool
+            .resolve_name(name)
+            .ok()
+            .map(|full| zpl_vdev_path(root, &full));
+        match self.pool.destroy_dataset(name, txg, recursive) {
+            Ok(()) => {
+                if let Some(path) = zv {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(Error::Io),
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Resolve a caller name (`pool/...` or a relative `a/b`) to its
@@ -289,6 +313,83 @@ impl Pool {
             .resolve_name(name)
             .ok()
             .and_then(|full| self.pool.dataset_by_name(&full))
+    }
+
+    // -- snapshots / clones / promote (C `zfs snapshot|clone|promote`) ----
+
+    /// Create a snapshot (C `zfs snapshot <head>@<tag>`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name or tag;
+    /// - [`Error::DatasetNotFound`] — no such head;
+    /// - [`Error::NotSupported`] — the head is itself a snapshot;
+    /// - [`Error::AlreadyExists`] — the snapshot already exists.
+    pub fn snapshot(&mut self, head: &str, tag: &str, txg: Txg) -> OxideResult<()> {
+        self.pool.snapshot(head, tag, txg).map(|_| ())
+    }
+
+    /// Clone a snapshot into a new writable dataset (C `zfs clone
+    /// <head>@<tag> <target>`).
+    ///
+    /// The data plane follows COW isolation: when the origin head has a
+    /// ZPL vdev file (`<root>/fs/<head>.vdev`, an `ofs fs format`'d
+    /// dataset), the clone gets its **own** copy of that file (the
+    /// sanctioned one-vdev-per-ZPL-dataset model) — writes to the clone
+    /// can not touch the origin's bytes. The copy is rolled back if the
+    /// registry clone fails.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotSupported`] — the origin is not a `head@tag` snapshot;
+    /// - [`Error::AlreadyExists`] — the target exists;
+    /// - [`Error::DatasetNotFound`] — the origin snapshot, or the target's
+    ///   parent, does not exist.
+    pub fn clone(&mut self, origin_snap: &str, target: &str, txg: Txg) -> OxideResult<()> {
+        // Resolve to full names for the vdev paths (the DSL resolves them
+        // the same way).
+        let origin_full = self.pool.resolve_name(origin_snap)?;
+        let target_full = self.pool.resolve_name(target)?;
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        let src = origin_full
+            .split_once('@')
+            .map(|(head, _)| zpl_vdev_path(root, head));
+        let dst = zpl_vdev_path(root, &target_full);
+        let copied = if let Some(src) = src {
+            if src.is_file() && !dst.is_file() {
+                fs::create_dir_all(dst.parent().expect("a joined path has a parent"))
+                    .map_err(map_io)?;
+                fs::copy(&src, &dst).map_err(map_io)?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        match self.pool.clone_dataset(&origin_full, &target_full, txg) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Roll the data-plane half back (the registry half failed).
+                if copied {
+                    let _ = fs::remove_file(&dst);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Promote a clone (C `zfs promote <clone>`): the clone becomes the
+    /// head, the origin head becomes a clone of the (renamed) snapshot.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotSupported`] — the target is a snapshot, or not a
+    ///   clone (C `cannot promote '{name}': ...`);
+    /// - [`Error::DatasetNotFound`] — no such dataset (or its origin
+    ///   snapshot is gone).
+    pub fn promote(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        self.pool.promote_dataset(name, txg)
     }
 
     // -- user holds (C `zfs hold` / `zfs release`) ------------------------
@@ -396,22 +497,30 @@ impl Pool {
 // ─────────────────────────────────────────────────────────────────────
 
 /// One `zfs list` row (the engine's canonical cell order: name, type,
-/// used, available, referenced, mountpoint, origin). Display-form cells:
-/// `origin` renders as `-` when the dataset has no origin (clones only).
+/// used, available, referenced, usedsnap, usedrefreserv, mountpoint,
+/// origin). Display-form cells: `origin` renders as `-` when the dataset
+/// has no origin (clones only).
 #[derive(Debug, Clone)]
 pub struct DatasetRow {
     /// The full dataset name.
     pub name: String,
-    /// `filesystem` or `volume`.
+    /// `filesystem`, `volume`, or `snapshot`.
     pub r#type: String,
     /// Used space (bytes).
     pub used: u64,
-    /// Available pool space (bytes).
+    /// Available pool space (bytes) — rendered `-` on a snapshot row
+    /// (C `zfs list` shows snapshots no availability).
     pub available: u64,
     /// Referenced space (bytes).
     pub referenced: u64,
+    /// The snapshots' share of the head's used space (bytes); `0` on a
+    /// snapshot row (rendered `-`).
+    pub usedsnap: u64,
+    /// The space reserved for this head's clones (bytes; `0` in the MVP);
+    /// `0` on a snapshot row (rendered `-`).
+    pub usedrefreserv: u64,
     /// The mountpoint (`none` / `legacy` pass through; otherwise
-    /// `/<pool>[/<...>]`).
+    /// `/<pool>[/<...>]`; `-` on a snapshot row).
     pub mountpoint: String,
     /// The origin snapshot, or `-` (no clone).
     pub origin: String,
@@ -426,7 +535,9 @@ pub fn hidden_dataset_name(name: &str) -> bool {
 }
 
 /// The `zfs list` cells for every dataset in the pool (dsobj order),
-/// with the pool's `available` space in each row.
+/// with the pool's `available` space in each row. Snapshot rows carry
+/// their own zeros for `usedsnap` / `usedrefreserv` (C renders them as
+/// `-`; the CLI decides the cell from the row's type).
 #[must_use]
 pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
     let avail = pool.pool.space_available();
@@ -434,21 +545,31 @@ pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
     pool.pool
         .datasets()
         .values()
-        .map(|ds| DatasetRow {
-            name: ds.name.clone(),
-            r#type: ds.prop_type().to_string(),
-            used: ds.prop_used(),
-            available: avail,
-            referenced: ds.prop_refer(),
-            mountpoint: display_mountpoint(ds, &pool_name),
-            origin: {
-                let o = ds.prop_origin();
-                if o.is_empty() {
+        .map(|ds| {
+            let is_snap = ds.name.contains('@');
+            DatasetRow {
+                name: ds.name.clone(),
+                r#type: ds.prop_type().to_string(),
+                used: ds.prop_used(),
+                available: avail,
+                referenced: ds.prop_refer(),
+                usedsnap: if is_snap { 0 } else { ds.prop_usedsnap() },
+                usedrefreserv: if is_snap { 0 } else { ds.prop_usedrefreserv() },
+                mountpoint: if is_snap {
+                    // C `zfs list`: a snapshot's mountpoint is `-`.
                     "-".to_string()
                 } else {
-                    o.to_string()
-                }
-            },
+                    display_mountpoint(ds, &pool_name)
+                },
+                origin: {
+                    let o = ds.prop_origin();
+                    if o.is_empty() {
+                        "-".to_string()
+                    } else {
+                        o.to_string()
+                    }
+                },
+            }
         })
         .collect()
 }
@@ -903,5 +1024,239 @@ mod tests {
             error_message("create", "tank/data", &Error::AlreadyExists),
             "cannot create 'tank/data': dataset already exists"
         );
+    }
+
+    /// K5 round-trip: snapshot → clone (COW isolation) → promote → the
+    /// renamed snapshot + role swap — every step durable across a
+    /// `Pool::open` reopen (each CLI verb is a separate process over the
+    /// vdev file).
+    #[test]
+    fn snapshot_clone_promote_roundtrip() {
+        let root = temp_root("eng_k5_rt");
+        let root = root.path();
+
+        // Create the head + ZPL data.
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+            pool.create_dataset("data", TXG).expect("create data");
+        }
+        {
+            let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("zpl format");
+            let f = zfs
+                .create(ZFS_ROOT_OBJECT, b"hello", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("create file");
+            zfs.write(f, 0, b"origin-data", TXG, FIXED_NOW)
+                .expect("write");
+        }
+
+        // Snapshot (the verb errors: duplicate + missing head).
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.snapshot("data", "s1", TXG).expect("snapshot");
+        assert_eq!(
+            pool.snapshot("data", "s1", TXG).unwrap_err(),
+            Error::AlreadyExists
+        );
+        assert_eq!(
+            pool.snapshot("nope", "s1", TXG).unwrap_err(),
+            Error::DatasetNotFound
+        );
+        let snap = pool.dataset("tank/data@s1").expect("snapshot row");
+        assert_eq!(snap.prop_type(), "snapshot");
+
+        // Clone: COW isolation — the clone owns its own ZPL vdev copy.
+        pool.clone("tank/data@s1", "cl1", TXG).expect("clone");
+        assert!(zpl_vdev_path(root, "tank/cl1").is_file());
+        let cl = pool.dataset("tank/cl1").expect("clone row");
+        assert_eq!(cl.prop_origin(), "tank/data@s1");
+
+        // A write to the clone must not touch the origin's bytes.
+        {
+            let mut zc = zpl_mount(root, "tank/cl1", TXG).expect("mount clone");
+            let zf = zc
+                .lookup(ZFS_ROOT_OBJECT, b"hello", TXG)
+                .expect("clone file");
+            zc.write(zf, 0, b"clone-data", TXG, FIXED_NOW)
+                .expect("write clone");
+        }
+        {
+            let zo = zpl_mount(root, "tank/data", TXG).expect("mount origin");
+            let fo = zo
+                .lookup(ZFS_ROOT_OBJECT, b"hello", TXG)
+                .expect("origin file");
+            let got = zo.read(fo, 0, 4096, TXG).expect("read origin");
+            assert_eq!(&got[..11], b"origin-data");
+        }
+
+        // A cloned snapshot refuses destruction (EBUSY).
+        assert_eq!(
+            pool.destroy_dataset("tank/data@s1", TXG, false)
+                .unwrap_err(),
+            Error::TemporarilyUnavailable
+        );
+
+        // Promote: the clone becomes the head; the snapshot is renamed.
+        pool.promote("cl1", TXG).expect("promote");
+        let new_head = pool.dataset("tank/cl1").expect("new head");
+        assert_eq!(new_head.prop_origin(), "");
+        let old_head = pool.dataset("tank/data").expect("old head");
+        assert_eq!(old_head.prop_origin(), "tank/cl1@s1");
+        assert!(
+            pool.dataset("tank/data@s1").is_none(),
+            "old snapshot name is gone"
+        );
+        assert!(
+            pool.dataset("tank/cl1@s1").is_some(),
+            "snapshot renamed to clone@tag"
+        );
+
+        // Durability: the promote + rename survive a reopen.
+        {
+            let pool = Pool::open(root, "tank", TXG).expect("reopen");
+            assert_eq!(pool.dataset("tank/cl1").expect("head").prop_origin(), "");
+            assert_eq!(
+                pool.dataset("tank/data").expect("old").prop_origin(),
+                "tank/cl1@s1"
+            );
+            assert!(pool.dataset("tank/cl1@s1").is_some());
+        }
+
+        // Promote errors: non-clone, a snapshot name, a missing dataset.
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.create_dataset("plain", TXG).expect("plain");
+        assert_eq!(pool.promote("plain", TXG).unwrap_err(), Error::NotSupported);
+        assert_eq!(
+            pool.promote("tank/cl1@s1", TXG).unwrap_err(),
+            Error::NotSupported
+        );
+        assert_eq!(
+            pool.promote("ghost", TXG).unwrap_err(),
+            Error::DatasetNotFound
+        );
+
+        // Hold gate on the (renamed) snapshot; then the destroy sequence:
+        // the clone ref drops when the old head goes, freeing the
+        // snapshot, then the head.
+        pool.hold("tank/cl1@s1", "keep", TXG).expect("hold snap");
+        assert_eq!(
+            pool.destroy_dataset("tank/cl1@s1", TXG, false).unwrap_err(),
+            Error::TemporarilyUnavailable
+        );
+        pool.release("tank/cl1@s1", "keep", TXG)
+            .expect("release snap");
+        pool.destroy_dataset("tank/data", TXG, false)
+            .expect("destroy old head (drops the clone ref)");
+        pool.destroy_dataset("tank/cl1@s1", TXG, false)
+            .expect("destroy renamed snapshot");
+        pool.destroy_dataset("tank/cl1", TXG, false)
+            .expect("destroy new head");
+        pool.destroy_dataset("tank/plain", TXG, false)
+            .expect("destroy plain");
+
+        let pool = Pool::open(root, "tank", TXG).expect("reopen");
+        assert!(pool.dataset("tank/data").is_none());
+        assert!(pool.dataset("tank/cl1").is_none());
+        assert!(pool.dataset("tank/cl1@s1").is_none());
+    }
+
+    /// A hold on a snapshot persists across a reopen and blocks the
+    /// snapshot's destruction (C `zfs hold` + `destroy` EBUSY), until
+    /// released.
+    #[test]
+    fn snapshot_hold_blocks_destroy() {
+        let root = temp_root("eng_k5_hold");
+        let root = root.path();
+
+        // Process 1: head + snapshot + hold.
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+            pool.create_dataset("data", TXG).expect("data");
+            pool.snapshot("data", "s1", TXG).expect("snap");
+            pool.hold("tank/data@s1", "keep", TXG).expect("hold snap");
+        }
+
+        // Process 2: the hold persists; the snapshot refuses (EBUSY).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            assert_eq!(pool.holds("tank/data@s1").expect("holds").len(), 1);
+            assert_eq!(
+                pool.destroy_dataset("tank/data@s1", TXG, false)
+                    .unwrap_err(),
+                Error::TemporarilyUnavailable
+            );
+        }
+
+        // Process 3: release; the snapshot is destroyable again.
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.release("tank/data@s1", "keep", TXG).expect("release");
+        assert!(pool.holds("tank/data@s1").expect("holds").is_empty());
+        pool.destroy_dataset("tank/data@s1", TXG, false)
+            .expect("destroy snap");
+        assert!(pool.dataset("tank/data@s1").is_none());
+    }
+
+    /// The clone's ZPL data plane: a failed clone rolls the vdev copy
+    /// back; a successful clone copies the head's vdev; destroying the
+    /// clone removes the copy (the origin's vdev is untouched).
+    #[test]
+    fn clone_destroy_removes_zpl_vdev() {
+        let root = temp_root("eng_k5_zpl");
+        let root = root.path();
+
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+            pool.create_dataset("data", TXG).expect("data");
+        }
+        {
+            let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("format");
+            let f = zfs
+                .create(ZFS_ROOT_OBJECT, b"x", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("file");
+            zfs.write(f, 0, b"payload", TXG, FIXED_NOW).expect("write");
+        }
+
+        let clone_vdev = zpl_vdev_path(root, "tank/cl1");
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+
+        // Failed clones: the (partially copied) vdev must be rolled back,
+        // and the registry must have no `cl1`.
+        assert_eq!(
+            pool.clone("tank/data@missing", "cl1", TXG).unwrap_err(),
+            Error::DatasetNotFound
+        );
+        assert!(!clone_vdev.is_file(), "failed clone leaves no vdev copy");
+        assert_eq!(
+            pool.clone("tank/data", "cl1", TXG).unwrap_err(),
+            Error::NotSupported
+        );
+        assert!(
+            !clone_vdev.is_file(),
+            "non-snapshot origin leaves no vdev copy"
+        );
+        assert_eq!(
+            pool.clone("tank/data@nope", "data", TXG).unwrap_err(),
+            Error::AlreadyExists
+        );
+        assert_eq!(
+            pool.clone("tank/data@nope", "ghost/cl1", TXG).unwrap_err(),
+            Error::DatasetNotFound
+        );
+
+        // The successful clone: the vdev is copied and COW-separated.
+        pool.snapshot("data", "s1", TXG).expect("snap");
+        pool.clone("tank/data@s1", "cl1", TXG).expect("clone");
+        assert!(clone_vdev.is_file());
+        {
+            let zc = zpl_mount(root, "tank/cl1", TXG).expect("mount clone");
+            let zf = zc.lookup(ZFS_ROOT_OBJECT, b"x", TXG).expect("file");
+            let got = zc.read(zf, 0, 64, TXG).expect("read");
+            assert_eq!(&got[..7], b"payload");
+        }
+
+        // Destroying the clone removes its vdev file (the origin keeps
+        // its own).
+        pool.destroy_dataset("tank/cl1", TXG, false)
+            .expect("destroy clone");
+        assert!(!clone_vdev.is_file());
+        assert!(zpl_vdev_path(root, "tank/data").is_file());
     }
 }

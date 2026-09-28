@@ -115,6 +115,9 @@ run_zfs_backend() {
     run_d zfs D02 d02_list.sh
     run_d zfs D03 d03_destroy.sh
     run_d zfs D04 d04_mount_io.sh
+    run_d zfs S01 s01_snapshot.sh
+    run_d zfs S02 s02_clone.sh
+    run_d zfs S03 s03_destroy_snap.sh
     printf '== backend: zfs PASS ==\n'
 }
 
@@ -130,6 +133,9 @@ run_oxide_backend() {
     run_d oxide D02 d02_list.sh
     run_d oxide D03 d03_destroy.sh
     run_d oxide D04 d04_mount_io.sh
+    run_d oxide S01 s01_snapshot.sh
+    run_d oxide S02 s02_clone.sh
+    run_d oxide S03 s03_destroy_snap.sh
     printf '== backend: oxide PASS ==\n'
 }
 
@@ -161,4 +167,4 @@ fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01–D04 parity: ALL PASS\n'
+printf 'D01\u2013D04 + S01\u2013S03 parity: ALL PASS\n'

@@ -172,6 +172,7 @@ fn dsl_dir_bonus(
     childmap: u64,
     props: u64,
     flags: u64,
+    origin: u64,
 ) -> [u8; DSL_DIR_PHYS_SIZE] {
     DslDirPhys {
         dd_head_dataset_obj: head,
@@ -179,6 +180,7 @@ fn dsl_dir_bonus(
         dd_child_dir_zapobj: childmap,
         dd_props_zapobj: props,
         dd_flags: flags,
+        dd_origin_obj: origin,
         ..DslDirPhys::zeroed()
     }
     .to_bytes()
@@ -595,6 +597,7 @@ impl DslPool {
                 root_childmap,
                 root_props,
                 DD_FLAG_USED_BREAKDOWN,
+                0,
             ),
             txg,
             &exec,
@@ -604,7 +607,14 @@ impl DslPool {
             MOS_BLOCKSIZE,
             ot::DSL_DIR,
             ot::DSL_DIR,
-            &dsl_dir_bonus(0, root_dir, mos_childmap, mos_props, DD_FLAG_USED_BREAKDOWN),
+            &dsl_dir_bonus(
+                0,
+                root_dir,
+                mos_childmap,
+                mos_props,
+                DD_FLAG_USED_BREAKDOWN,
+                0,
+            ),
             txg,
             &exec,
         )?;
@@ -619,6 +629,7 @@ impl DslPool {
                 free_childmap,
                 free_props,
                 DD_FLAG_USED_BREAKDOWN,
+                0,
             ),
             txg,
             &exec,
@@ -634,6 +645,7 @@ impl DslPool {
                 origin_childmap,
                 origin_props,
                 DD_FLAG_USED_BREAKDOWN,
+                0,
             ),
             txg,
             &exec,
@@ -1108,7 +1120,7 @@ impl DslPool {
             present
         };
 
-        let (datasets, root_dsobj) = if is_new {
+        let (mut datasets, root_dsobj) = if is_new {
             open_new_layout(sb.clone(), &arc, &exec, txg, name)?
         } else {
             open_old_layout(sb.clone(), &arc, &exec, txg, name)?
@@ -1118,6 +1130,23 @@ impl DslPool {
         } else {
             DslLayout::Old
         };
+
+        // Derive each clone's origin name (C `dsl_dataset_origin_snapname`):
+        // `dd_origin_obj` is the durable record, the name is derived from the
+        // pool's name map at open — `origin_name` is not a wire field (see
+        // [`DslDataset::origin_name`]), so it does not survive a reopen unless
+        // resolved here.
+        let obj_to_name: BTreeMap<u64, String> = datasets
+            .iter()
+            .map(|(obj, d)| (*obj, d.name.clone()))
+            .collect();
+        for ds in datasets.values_mut() {
+            if ds.dd.dd_origin_obj != 0 {
+                if let Some(name) = obj_to_name.get(&ds.dd.dd_origin_obj) {
+                    ds.origin_name = name.clone();
+                }
+            }
+        }
 
         let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
         let space_map_len = space_map_objs.len();
@@ -2294,7 +2323,14 @@ impl DslPool {
                 MOS_BLOCKSIZE,
                 ot::DSL_DIR,
                 ot::DSL_DIR,
-                &dsl_dir_bonus(dsobj, parent_dir, childmap, props, DD_FLAG_USED_BREAKDOWN),
+                &dsl_dir_bonus(
+                    dsobj,
+                    parent_dir,
+                    childmap,
+                    props,
+                    DD_FLAG_USED_BREAKDOWN,
+                    0,
+                ),
                 txg,
                 &self.exec,
             )?;
@@ -2639,19 +2675,40 @@ impl DslPool {
     /// deadlist / dir / dataset — child before parent) are freed and the
     /// segment is unwired from the parent's child map; on the OLD name-ZAP
     /// layout, the name-map entry + the volume / dataset objects are freed.
+    ///
+    /// A destroyed **clone** also releases one of its origin snapshot's clone
+    /// refs (C `dsl_destroy.c`'s `remove_clones_key` — the origin snapshot's
+    /// `dd_clones` decrement), so a formerly-cloned snapshot becomes
+    /// destroyable again (the [`Self::destroy_one_snap`] gate).
     fn free_dataset(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        // The destroyed dataset's origin snapshot (0 if it is not a clone),
+        // captured before the record goes (NLL).
+        let origin_snap_dsobj = self
+            .datasets
+            .get(&dsobj)
+            .map(|d| d.dd.dd_origin_obj)
+            .unwrap_or(0);
         if self.layout == DslLayout::New {
-            return self.free_dataset_new(full_name, dsobj, txg);
+            self.free_dataset_new(full_name, dsobj, txg)?;
+        } else {
+            let vol_obj = self.datasets.get(&dsobj).map(|d| d.vol_obj).unwrap_or(0);
+            self.name_remove(full_name, txg)?;
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            if vol_obj != 0 {
+                mos.free_object(vol_obj, txg, &self.arc, &self.exec)?;
+            }
+            mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
+            self.datasets.remove(&dsobj);
         }
-        let vol_obj = self.datasets.get(&dsobj).map(|d| d.vol_obj).unwrap_or(0);
-        self.name_remove(full_name, txg)?;
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
-        if vol_obj != 0 {
-            mos.free_object(vol_obj, txg, &self.arc, &self.exec)?;
+        // The clone's origin snapshot loses a clone ref (C `remove_clones_key`
+        // + the `dd_clones` decrement) — now destroyable if it has no holds.
+        if origin_snap_dsobj != 0 {
+            if let Some(snap) = self.datasets.get_mut(&origin_snap_dsobj) {
+                snap.dd.dd_clones = snap.dd.dd_clones.saturating_sub(1);
+            }
+            self.write_dataset(origin_snap_dsobj, txg)?;
         }
-        mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
-        self.sb = mos.close();
-        self.datasets.remove(&dsobj);
         Ok(())
     }
 
@@ -2914,7 +2971,7 @@ impl DslPool {
                 MOS_BLOCKSIZE,
                 ot::DSL_DIR,
                 ot::DSL_DIR,
-                &dsl_dir_bonus(dsobj, head_dir, childmap, props, DD_FLAG_USED_BREAKDOWN),
+                &dsl_dir_bonus(dsobj, head_dir, childmap, props, DD_FLAG_USED_BREAKDOWN, 0),
                 txg,
                 &self.exec,
             )?;
@@ -3235,6 +3292,472 @@ impl DslPool {
                 head.dd.dd_used_breakdown[DD_USED_SNAP].saturating_sub(delta);
         }
         self.dirty_space = self.dirty_space.saturating_sub(delta);
+    }
+
+    // -- clones + promote (C `zfs clone` / `zfs promote`) ------------------
+
+    /// Create a clone of a snapshot (C `zfs clone` → `zfs_do_clone` →
+    /// `zfs_ioc_clone` → `dsl_dataset_create_sync_dd` over the origin):
+    /// `origin` is a `head@tag` snapshot (C `ENOTSUP`: "cannot clone, it is
+    /// not a snapshot"), `target` is the new writable dataset's name (C
+    /// `EEXIST`: "already exists"), and the target's parent must exist (C
+    /// `ENOENT`). The clone is a **record**, not data: the MVP lays down the
+    /// clone's own object set (NEW layout) or block-0 record (OLD layout),
+    /// stamps `dd_origin_obj` = the snapshot's dsobj (the `origin` property),
+    /// links `ds_prev_snap_obj/txg` to the snapshot, and increments the
+    /// snapshot's `dd_clones` count (the [`Self::destroy_one_snap`] gate reads
+    /// it, so a cloned snapshot is `EBUSY`). C does **not** charge the head
+    /// on clone create (the live probe pinned `usedrefreserv == 0` — that
+    /// breakdown slot is the `refreservation` property, not clone space).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::NotSupported`] — the origin is not a `head@tag` snapshot;
+    /// - [`Error::AlreadyExists`] — the target exists;
+    /// - [`Error::DatasetNotFound`] — the origin snapshot, or the target's
+    ///   parent, does not exist;
+    /// - the mapped ZIO error on a write failure.
+    pub fn clone_dataset(
+        &mut self,
+        origin_snap_name: &str,
+        target_name: &str,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        // -- check phase (C `zfs_do_clone`'s checks) ----------------------
+        let origin_full = self.resolve_name(origin_snap_name)?;
+        let (origin_head, tag) = origin_full.rsplit_once('@').ok_or(Error::NotSupported)?;
+        let target_full = self.resolve_name(target_name)?;
+        if self.datasets.values().any(|d| d.name == target_full) {
+            return Err(Error::AlreadyExists);
+        }
+        let (parent_name, segment) = target_full
+            .rsplit_once('/')
+            .expect("a joined name always has a slash");
+        let segment = segment.to_string();
+        // Capture the origin snapshot + the target's parent before any
+        // `&mut self` I/O (NLL: don't hold the `datasets` borrow).
+        let (snap_dsobj, snap_name, parent_dir, parent_childmap) = {
+            let head = self
+                .datasets
+                .values()
+                .find(|d| d.name == origin_head)
+                .ok_or(Error::DatasetNotFound)?;
+            let snap_dsobj = head.snap_lookup(tag).ok_or(Error::DatasetNotFound)?;
+            let snap_name = format!("{origin_head}@{tag}");
+            let parent = self
+                .datasets
+                .values()
+                .find(|d| d.name == parent_name)
+                .ok_or(Error::DatasetNotFound)?;
+            (
+                snap_dsobj,
+                snap_name,
+                parent.ds.ds_dir_obj,
+                parent.dd.dd_child_dir_zapobj,
+            )
+        };
+
+        // -- sync phase (C `dsl_dataset_create_sync_dd` over the origin) ---
+        if self.layout == DslLayout::New {
+            self.clone_dataset_new(
+                &target_full,
+                &segment,
+                &snap_name,
+                snap_dsobj,
+                parent_dir,
+                parent_childmap,
+                txg,
+            )
+        } else {
+            self.clone_dataset_old(&target_full, &snap_name, snap_dsobj, txg)
+        }
+    }
+
+    /// The NEW C-importable layout's clone record (C
+    /// `dsl_dataset_create_sync_dd` with `origin` set): the full dir +
+    /// dataset + ZAPs object set, the dir's `dd_origin_obj` = the snapshot's
+    /// dsobj, the dataset's `ds_prev_snap_obj/txg` = the snapshot's, and the
+    /// segment wired into the parent dir's child map (the commit point).
+    fn clone_dataset_new(
+        &mut self,
+        target_full: &str,
+        segment: &str,
+        snap_name: &str,
+        snap_dsobj: u64,
+        parent_dir: u64,
+        parent_childmap: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        if parent_dir == 0 || parent_childmap == 0 {
+            return Err(Error::DatasetNotFound);
+        }
+        // The snapshot's creation txg (C `dsl_dataset.c:1217` — the origin's
+        // `ds_creation_txg`, not the clone's create txg).
+        let origin_creation_txg = self
+            .dataset(snap_dsobj)
+            .map(|s| s.ds.ds_creation_txg)
+            .unwrap_or(0);
+        let guid = self.next_guid();
+
+        // Claim seven object ids and lay down the seven objects (child before
+        // parent, crash-consistent), exactly as `create_dataset_new` does —
+        // but the dir carries the origin (the 6th `dsl_dir_bonus` arg).
+        let (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj) = {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let dir = mos.next_object();
+            let dsobj = mos.next_object();
+            let childmap = mos.next_object();
+            let props = mos.next_object();
+            let snapmap = mos.next_object();
+            let deadlist = mos.next_object();
+            let dl_bpobj = mos.next_object();
+
+            mos.create_object(
+                dir,
+                MOS_BLOCKSIZE,
+                ot::DSL_DIR,
+                ot::DSL_DIR,
+                &dsl_dir_bonus(
+                    dsobj,
+                    parent_dir,
+                    childmap,
+                    props,
+                    DD_FLAG_USED_BREAKDOWN,
+                    snap_dsobj, // `dd_origin_obj` — the clone's origin
+                ),
+                txg,
+                &self.exec,
+            )?;
+            for (zobj, ztype) in [
+                (childmap, ot::DSL_DIR_CHILD_MAP),
+                (props, ot::DSL_PROPS),
+                (snapmap, ot::DSL_DS_SNAP_MAP),
+            ] {
+                mos.create_object(zobj, MOS_BLOCKSIZE, ztype, ot::NONE, &[], txg, &self.exec)?;
+                mos.write(
+                    zobj,
+                    0,
+                    zap_block0(MOS_BLOCKSIZE),
+                    txg,
+                    &self.arc,
+                    &self.exec,
+                )?;
+            }
+            mos.create_object(
+                deadlist,
+                MOS_BLOCKSIZE,
+                ot::DEADLIST,
+                ot::DEADLIST_HDR,
+                &[0u8; DEADLIST_BONUS_LEN],
+                txg,
+                &self.exec,
+            )?;
+            mos.write(
+                deadlist,
+                0,
+                zap_block0(MOS_BLOCKSIZE),
+                txg,
+                &self.arc,
+                &self.exec,
+            )?;
+            mos.create_object(
+                dl_bpobj,
+                MOS_BLOCKSIZE,
+                ot::BPOBJ,
+                ot::BPOBJ_HDR,
+                &[0u8; FREE_BPOBJ_BONUS_LEN],
+                txg,
+                &self.exec,
+            )?;
+            // The dataset: a clone of the origin snapshot (`ds_prev_snap_obj`
+            // = the snapshot's dsobj, `ds_prev_snap_txg` = its creation txg).
+            mos.create_object(
+                dsobj,
+                MOS_BLOCKSIZE,
+                ot::DSL_DATASET,
+                ot::DSL_DATASET,
+                &dsl_dataset_bonus(
+                    dir,
+                    snap_dsobj,
+                    origin_creation_txg,
+                    0,
+                    snapmap,
+                    0,
+                    txg.to_u64(),
+                    deadlist,
+                    guid,
+                    guid,
+                    DS_FLAG_UNIQUE_ACCURATE,
+                ),
+                txg,
+                &self.exec,
+            )?;
+            self.sb = mos.close();
+            (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj)
+        };
+
+        // Wire the segment into the parent dir's child map (the commit point;
+        // C `zap_update` on the parent's `dd_child_dir_zapobj`).
+        self.with_zap(txg, parent_childmap, |zap, io| {
+            zap.update(segment.as_bytes(), dir, io)
+        })?;
+        // Seed the deadlist ZAP with the C `dsl_deadlist_add_key` entry.
+        self.with_zap(txg, deadlist, |zap, io| {
+            zap.update(&deadlist_key(0), dl_bpobj, io)
+        })?;
+
+        // The in-memory record (C `dp_map`), mirroring the on-disk records.
+        let mut clone = DslDataset::new(dsobj, target_full.to_string(), 0, txg, guid);
+        clone.ds = DslDatasetPhys {
+            ds_dir_obj: dir,
+            ds_prev_snap_obj: snap_dsobj,
+            ds_prev_snap_txg: origin_creation_txg,
+            ds_snapnames_zapobj: snapmap,
+            ds_creation_txg: txg.to_u64(),
+            ds_deadlist_obj: deadlist,
+            ds_fsid_guid: guid,
+            ds_guid: guid,
+            ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ..DslDatasetPhys::zeroed()
+        };
+        clone.dd = DslDirPhys {
+            dd_head_dataset_obj: dsobj,
+            dd_parent_obj: parent_dir,
+            dd_child_dir_zapobj: childmap,
+            dd_props_zapobj: props,
+            dd_flags: DD_FLAG_USED_BREAKDOWN,
+            dd_origin_obj: snap_dsobj,
+            ..DslDirPhys::zeroed()
+        };
+        clone.origin_name = snap_name.to_string();
+        self.datasets.insert(dsobj, clone);
+
+        // The origin snapshot gains a clone (C `origin.ds_num_children++` —
+        // the MVP's `dd_clones` count; the `destroy_one_snap` gate reads it,
+        // so a cloned snapshot is `EBUSY`).
+        if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
+            snap.dd.dd_clones = snap.dd.dd_clones.saturating_add(1);
+        }
+        self.write_dataset(snap_dsobj, txg)?;
+
+        // The dataset graph changed: the C-visible MOS must be re-packed
+        // (dnode array) at the next sync (K4).
+        self.mos_dirty = true;
+        Ok(())
+    }
+
+    /// The OLD name-ZAP layout's clone record (C `dsl_dataset_create_sync`
+    /// over `dp_names`): one MOS object, block 0 = the combined header with
+    /// `dd_origin_obj` set, then the name-map entry (C durability order).
+    fn clone_dataset_old(
+        &mut self,
+        target_full: &str,
+        snap_name: &str,
+        snap_dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.mos_next_object();
+        let guid = self.next_guid();
+        let mut clone = DslDataset::new(dsobj, target_full.to_string(), 0, txg, guid);
+        clone.ds.ds_prev_snap_obj = snap_dsobj;
+        clone.ds.ds_prev_snap_txg = self
+            .dataset(snap_dsobj)
+            .map(|s| s.ds.ds_creation_txg)
+            .unwrap_or(0);
+        clone.dd.dd_origin_obj = snap_dsobj;
+        clone.origin_name = snap_name.to_string();
+        // Durability: the record object, then the name-map entry.
+        {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.write(dsobj, 0, clone.header_bytes(), txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
+        }
+        self.name_add(target_full, dsobj, txg)?;
+        self.datasets.insert(dsobj, clone);
+        // The origin snapshot gains a clone (same gate as the NEW layout).
+        if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
+            snap.dd.dd_clones = snap.dd.dd_clones.saturating_add(1);
+        }
+        self.write_dataset(snap_dsobj, txg)?;
+        Ok(())
+    }
+
+    /// Promote a clone (C `zfs promote` → `zfs_do_promote` →
+    /// `dsl_dataset_promote_check`/`_sync`): the clone is a clone (C `EXDEV`:
+    /// "cannot promote 'NAME': not a cloned filesystem"), a **swap** of roles
+    /// — the clone becomes the head, the origin head becomes a clone of the
+    /// (renamed) snapshot, and the snapshot moves from the origin head's
+    /// `snapnames`/child map to the clone's (so `prop_type` /
+    /// `dataset_by_name` / `--snaps` listing follow it). The snapshot's name
+    /// changes from `origin_head@tag` to `clone@tag` (C: the snap name is
+    /// derived from the containing dir — the promoted clone is now the
+    /// containing head). `dd_clones` on the snapshot is unchanged (it still
+    /// counts one live clone — now the old head).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::NotSupported`] — the target is a snapshot, or not a clone
+    ///   (both `cannot promote 'NAME': ...` in C);
+    /// - [`Error::DatasetNotFound`] — the clone's origin snapshot is gone;
+    /// - the mapped ZIO error on a write failure.
+    pub fn promote_dataset(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        let clone_full = self.resolve_name(name)?;
+        if clone_full.contains('@') {
+            // A snapshot can not be promoted (C
+            // "cannot promote 'NAME': snapshots can not be promoted").
+            let _ = busy_message("promote", &clone_full);
+            return Err(Error::NotSupported);
+        }
+        let clone_dsobj = self
+            .dataset_by_name(&clone_full)
+            .map(|d| d.dsobj)
+            .ok_or(Error::DatasetNotFound)?;
+        // Capture the clone's origin + the origin head/snapshot before any
+        // `&mut self` I/O (NLL).
+        let (origin_snap_dsobj, origin_head_name) = {
+            let clone = self
+                .datasets
+                .get(&clone_dsobj)
+                .expect("the clone is in the map");
+            let origin_snap_dsobj = clone.dd.dd_origin_obj;
+            if origin_snap_dsobj == 0 {
+                let _ = busy_message("promote", &clone_full);
+                return Err(Error::NotSupported); // not a cloned filesystem
+            }
+            // The origin head is the snapshot's containing head: resolve it
+            // from the snapshot's name (`origin_head@tag`).
+            let origin_head_name = self
+                .dataset(origin_snap_dsobj)
+                .map(|s| s.name.rsplit_once('@').map(|(h, _)| h.to_string()))
+                .flatten()
+                .unwrap_or_default();
+            (origin_snap_dsobj, origin_head_name)
+        };
+        let origin_head_dsobj = self
+            .dataset_by_name(&origin_head_name)
+            .map(|d| d.dsobj)
+            .ok_or(Error::DatasetNotFound)?;
+        let (tag, snap_next) = {
+            let head = self
+                .datasets
+                .get(&origin_head_dsobj)
+                .expect("the origin head is in the map");
+            let (tag, snap_next) = head
+                .snapnames
+                .iter()
+                .find(|(_, o)| **o == origin_snap_dsobj)
+                .map(|(t, _)| (t.clone(), 0))
+                .unwrap_or_else(|| (String::new(), 0));
+            (tag, snap_next)
+        };
+        if tag.is_empty() {
+            return Err(Error::DatasetNotFound);
+        }
+
+        // -- the swap (C `dsl_dataset_promote_sync`) ----------------------
+        // (1) Swap the origin bookkeeping: the clone takes the origin head's
+        //     old origin (usually 0 → the new head is a "root"); the origin
+        //     head becomes a clone of the (renamed) snapshot.
+        let clone_old_origin = {
+            let clone = self.datasets.get_mut(&clone_dsobj).expect("the clone");
+            let old = clone.dd.dd_origin_obj;
+            clone.dd.dd_origin_obj = 0;
+            clone.origin_name.clear();
+            old
+        };
+        let new_snap_name = format!("{clone_full}@{tag}");
+        {
+            let head = self.datasets.get_mut(&origin_head_dsobj).expect("the head");
+            head.dd.dd_origin_obj = origin_snap_dsobj;
+            head.origin_name = new_snap_name.clone();
+        }
+        let _ = clone_old_origin; // C: the clone inherits the head's old origin; MVP: 0
+
+        // (2) Move the snapshot record from the origin head to the clone.
+        {
+            let head = self.datasets.get_mut(&origin_head_dsobj).expect("the head");
+            let _ = head.snapnames.remove(&tag);
+            head.ds.ds_num_children = head.ds.ds_num_children.saturating_sub(1);
+            if head.ds.ds_next_snap_obj == origin_snap_dsobj {
+                head.ds.ds_next_snap_obj = snap_next;
+            }
+            let clone = self.datasets.get_mut(&clone_dsobj).expect("the clone");
+            clone.snapnames.insert(tag.clone(), origin_snap_dsobj);
+            clone.ds.ds_num_children = clone.ds.ds_num_children.saturating_add(1);
+            clone.ds.ds_next_snap_obj = origin_snap_dsobj;
+        }
+        // (3) Rename the snapshot + repoint its containing dir (the clone).
+        let clone_dir = self
+            .dataset(clone_dsobj)
+            .map(|c| c.ds.ds_dir_obj)
+            .unwrap_or(0);
+        {
+            let snap = self
+                .datasets
+                .get_mut(&origin_snap_dsobj)
+                .expect("the snapshot");
+            snap.name = new_snap_name.clone();
+            if self.layout == DslLayout::New {
+                snap.dd.dd_parent_obj = clone_dir;
+            }
+        }
+
+        // (4) Move the child-map / name-map entry (layout-dispatched).
+        if self.layout == DslLayout::New {
+            let (head_childmap, clone_childmap, old_key, new_key, snap_dir) = {
+                let head = self.datasets.get(&origin_head_dsobj).expect("the head");
+                let clone = self.datasets.get(&clone_dsobj).expect("the clone");
+                let head_seg = self.snap_segment(&origin_head_name);
+                let clone_seg = self.snap_segment(&clone_full);
+                let snap_dir = self
+                    .datasets
+                    .get(&origin_snap_dsobj)
+                    .expect("the snap")
+                    .ds
+                    .ds_dir_obj;
+                (
+                    head.dd.dd_child_dir_zapobj,
+                    clone.dd.dd_child_dir_zapobj,
+                    format!("{}@{}", head_seg, tag),
+                    format!("{}@{}", clone_seg, tag),
+                    snap_dir,
+                )
+            };
+            if head_childmap != 0 {
+                self.with_zap(txg, head_childmap, |zap, io| {
+                    zap.remove(old_key.as_bytes(), io)
+                })?;
+            }
+            if clone_childmap != 0 {
+                self.with_zap(txg, clone_childmap, |zap, io| {
+                    zap.update(new_key.as_bytes(), snap_dir, io)
+                })?;
+            }
+        } else {
+            let old_snap_name = format!("{origin_head_name}@{tag}");
+            self.name_remove(&old_snap_name, txg)?;
+            self.name_add(&new_snap_name, origin_snap_dsobj, txg)?;
+        }
+
+        // (5) Persist all three records + the graph change.
+        self.write_dataset(clone_dsobj, txg)?;
+        self.write_dataset(origin_head_dsobj, txg)?;
+        self.write_dataset(origin_snap_dsobj, txg)?;
+        self.mos_dirty = true;
+        Ok(())
+    }
+
+    /// A head name's last path segment (`tank/data` → `data`; the pool root's
+    /// segment is the pool name) — the child-map key prefix a snapshot is
+    /// wired under (C `dsl_dataset_get_snapname`'s `{head}@tag` form).
+    fn snap_segment(&self, head_name: &str) -> String {
+        head_name
+            .rsplit_once('/')
+            .map(|(_, seg)| seg)
+            .unwrap_or(head_name)
+            .to_string()
     }
 
     /// The pool-open sweep (C `dsl_destroy_inconsistent`, dsl_pool.c:930):
@@ -6893,8 +7416,7 @@ mod tests {
         // Precondition: newest-first chain — head -> s2 -> s1 -> tail.
         let head = pool.dataset(head_dsobj).expect("a");
         assert_eq!(
-            head.ds.ds_next_snap_obj,
-            s2,
+            head.ds.ds_next_snap_obj, s2,
             "the head points at the newest"
         );
         assert_eq!(head.ds.ds_num_children, 2, "two snapshots");
@@ -6928,15 +7450,10 @@ mod tests {
         // the durable record — the consequence-2 regression this guards).
         let head2 = pool2.dataset(head_dsobj).expect("a");
         assert_eq!(
-            head2.ds.ds_next_snap_obj,
-            s2,
+            head2.ds.ds_next_snap_obj, s2,
             "the head's newest link survives"
         );
-        assert_eq!(
-            head2.ds.ds_num_children,
-            2,
-            "the child count survives"
-        );
+        assert_eq!(head2.ds.ds_num_children, 2, "the child count survives");
         assert_eq!(
             pool2.dataset(s2).expect("s2").ds.ds_next_snap_obj,
             s1,
@@ -6947,5 +7464,261 @@ mod tests {
             0,
             "the oldest is still the tail"
         );
+    }
+
+    // -- K5 clones + promote (the S02 gate) ----------------------------
+
+    /// A shared setup: `tank/a` with a snapshot `tank/a@s1` and a clone
+    /// `tank/a-clone` of that snapshot (OLD layout).
+    fn clone_setup() -> (DslPool, u64, u64, u64) {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        let head_dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        let snap_dsobj = pool.snapshot("a", "s1", TXG).expect("s1");
+        pool.clone_dataset("a@s1", "a-clone", TXG).expect("clone");
+        let clone_dsobj = pool.dataset_by_name("tank/a-clone").expect("clone").dsobj;
+        (pool, head_dsobj, snap_dsobj, clone_dsobj)
+    }
+
+    #[test]
+    fn clone_create_sets_origin_and_gates_snapshot_destroy() {
+        let (mut pool, head_dsobj, snap_dsobj, clone_dsobj) = clone_setup();
+
+        // The clone's `origin` property + `dd_origin_obj` (C `dsl_dataset.c`
+        // `dd_origin_obj = origin->ds_object`).
+        let clone = pool.dataset(clone_dsobj).expect("clone");
+        assert_eq!(
+            clone.prop_origin(),
+            "tank/a@s1",
+            "the origin is the snapshot name"
+        );
+        assert_eq!(
+            clone.dd.dd_origin_obj, snap_dsobj,
+            "dd_origin_obj == the snapshot dsobj"
+        );
+        assert_eq!(
+            clone.prop_type(),
+            "filesystem",
+            "a clone is a writable filesystem"
+        );
+        assert_eq!(
+            clone.ds.ds_prev_snap_obj, snap_dsobj,
+            "ds_prev_snap_obj links to the origin snapshot"
+        );
+
+        // The origin is a snapshot (type snapshot, the `@` name).
+        let snap = pool.dataset(snap_dsobj).expect("snap");
+        assert_eq!(snap.prop_type(), "snapshot");
+
+        // The snapshot gains a clone ref — the `destroy_one_snap` gate.
+        assert_eq!(pool.dataset(snap_dsobj).expect("snap").dd.dd_clones, 1);
+        assert!(
+            matches!(
+                pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+                Err(Error::TemporarilyUnavailable)
+            ),
+            "a cloned snapshot is EBUSY (the dd_clones gate)"
+        );
+        assert_eq!(pool.datasets().len(), 4, "root + a + a@s1 + a-clone");
+
+        // The origin head is untouched (no usedrefreserv charge — the live
+        // C probe pinned `usedrefreserv == 0` for clones; that slot is the
+        // `refreservation` property, not clone space).
+        let head = pool.dataset(head_dsobj).expect("a");
+        assert_eq!(head.prop_usedrefreserv(), 0, "no clone charge");
+    }
+
+    #[test]
+    fn clone_create_rejects_bad_origin_and_existing_target() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+
+        // The origin must be a `head@tag` snapshot (C `ENOTSUP`: "cannot
+        // clone, it is not a snapshot").
+        assert!(matches!(
+            pool.clone_dataset("a", "a-clone", TXG),
+            Err(Error::NotSupported)
+        ));
+        assert!(matches!(
+            pool.clone_dataset("tank/a", "a-clone", TXG),
+            Err(Error::NotSupported)
+        ));
+
+        // A missing parent (C `ENOENT`).
+        assert!(matches!(
+            pool.clone_dataset("a@s1", "nope/clone", TXG),
+            Err(Error::DatasetNotFound)
+        ));
+
+        // Now with a real snapshot: the target must be absent (C `EEXIST`).
+        pool.snapshot("a", "s1", TXG).expect("s1");
+        pool.clone_dataset("a@s1", "a-clone", TXG).expect("clone");
+        assert!(matches!(
+            pool.clone_dataset("a@s1", "a-clone", TXG),
+            Err(Error::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn clone_destroy_decrements_dd_clones_and_unblocks_snapshot() {
+        let (mut pool, head_dsobj, snap_dsobj, clone_dsobj) = clone_setup();
+        let _ = head_dsobj;
+        assert_eq!(pool.dataset(snap_dsobj).expect("snap").dd.dd_clones, 1);
+
+        // Destroying the clone releases the snapshot's clone ref, so the
+        // snapshot becomes destroyable (C `remove_clones_key` + the
+        // `dd_clones` decrement).
+        pool.destroy_dataset("a-clone", TXG, false)
+            .expect("destroy the clone");
+        assert!(pool.dataset(clone_dsobj).is_none(), "the clone is gone");
+        assert_eq!(
+            pool.dataset(snap_dsobj).expect("snap").dd.dd_clones,
+            0,
+            "the clone ref is released"
+        );
+        assert_eq!(pool.datasets().len(), 3, "root + a + a@s1");
+
+        // The snapshot now destroys cleanly.
+        pool.destroy_snaps("a", vec!["s1".to_string()], TXG)
+            .expect("destroy the snap");
+        assert_eq!(pool.datasets().len(), 2, "root + a");
+    }
+
+    #[test]
+    fn promote_swaps_roles_and_renames_the_snapshot() {
+        let (mut pool, head_dsobj, snap_dsobj, clone_dsobj) = clone_setup();
+
+        pool.promote_dataset("a-clone", TXG).expect("promote");
+
+        // The clone is now the head: its origin clears.
+        let new_head = pool.dataset(clone_dsobj).expect("clone");
+        assert_eq!(
+            new_head.prop_origin(),
+            "",
+            "the promoted clone's origin clears"
+        );
+        assert_eq!(new_head.dd.dd_origin_obj, 0);
+        assert_eq!(new_head.prop_type(), "filesystem");
+
+        // The origin head is now a clone of the (renamed) snapshot.
+        let old_head = pool.dataset(head_dsobj).expect("a");
+        assert_eq!(
+            old_head.prop_origin(),
+            "tank/a-clone@s1",
+            "the old head clones the renamed snap"
+        );
+        assert_eq!(
+            old_head.dd.dd_origin_obj, snap_dsobj,
+            "the old head's origin is the snap"
+        );
+        assert!(
+            old_head.dd.dd_origin_obj != 0,
+            "the old head is now a clone"
+        );
+
+        // The snapshot moved to the new head + was renamed `tank/a@s1` →
+        // `tank/a-clone@s1` (C: the snap name is derived from the containing
+        // head, which is now the promoted clone).
+        assert!(
+            pool.dataset_by_name("tank/a@s1").is_none(),
+            "the old snapshot name is gone"
+        );
+        let new_snap = pool
+            .dataset_by_name("tank/a-clone@s1")
+            .expect("renamed snap");
+        assert_eq!(new_snap.dsobj, snap_dsobj, "same snapshot record");
+        assert_eq!(new_snap.name, "tank/a-clone@s1");
+        assert_eq!(
+            new_snap.dd.dd_clones, 1,
+            "still one clone — now the old head"
+        );
+
+        // The snapshot now belongs to the promoted clone (the snapnames map).
+        assert_eq!(
+            new_head.snap_lookup("s1"),
+            Some(snap_dsobj),
+            "the promoted clone owns the snapshot"
+        );
+        assert!(old_head.snap_lookup("s1").is_none(), "the old head lost it");
+
+        // The renamed snapshot is still destroyable only via its new head,
+        // and is EBUSY while the old head (its clone) lives.
+        assert!(matches!(
+            pool.destroy_snaps("a-clone", vec!["s1".to_string()], TXG),
+            Err(Error::TemporarilyUnavailable)
+        ));
+        assert!(
+            matches!(
+                pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+                Err(Error::DatasetNotFound)
+            ),
+            "the old head no longer has the snapshot"
+        );
+    }
+
+    #[test]
+    fn promote_rejects_non_clone_and_snapshot() {
+        let (mut pool, _head, _snap, _clone) = clone_setup();
+
+        // Promoting a non-clone (C: "cannot promote 'NAME': not a cloned
+        // filesystem").
+        assert!(matches!(
+            pool.promote_dataset("a", TXG),
+            Err(Error::NotSupported)
+        ));
+        // Promoting a snapshot (C: "cannot promote 'NAME': snapshots can not
+        // be promoted").
+        assert!(matches!(
+            pool.promote_dataset("a@s1", TXG),
+            Err(Error::NotSupported)
+        ));
+        // A missing dataset.
+        assert!(matches!(
+            pool.promote_dataset("nope", TXG),
+            Err(Error::DatasetNotFound)
+        ));
+        // The pool is unchanged.
+        assert_eq!(pool.datasets().len(), 4);
+    }
+
+    #[test]
+    fn new_layout_clone_and_promote_roundtrip() {
+        // The NEW C-importable layout: the clone's `dd_origin_obj` lives in
+        // the dir bonus, the child-map wiring + the promote swap + the
+        // snapshot rename all ride on the dir tree.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem);
+        pool.create_dataset("a", TXG).expect("a");
+        let head_dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        let snap_dsobj = pool.snapshot("a", "s1", TXG).expect("s1");
+        pool.clone_dataset("a@s1", "a-clone", TXG).expect("clone");
+        let clone_dsobj = pool.dataset_by_name("tank/a-clone").expect("clone").dsobj;
+
+        let clone = pool.dataset(clone_dsobj).expect("clone");
+        assert_eq!(clone.prop_origin(), "tank/a@s1");
+        assert_eq!(clone.dd.dd_origin_obj, snap_dsobj);
+        assert_eq!(clone.prop_type(), "filesystem");
+        assert_eq!(pool.dataset(snap_dsobj).expect("snap").dd.dd_clones, 1);
+
+        // The snapshot is EBUSY while cloned (the gate rides the NEW layout
+        // record too).
+        assert!(matches!(
+            pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+            Err(Error::TemporarilyUnavailable)
+        ));
+
+        // Promote: the swap + the snapshot rename.
+        pool.promote_dataset("a-clone", TXG).expect("promote");
+        let new_head = pool.dataset(clone_dsobj).expect("clone");
+        assert_eq!(new_head.prop_origin(), "");
+        let old_head = pool.dataset(head_dsobj).expect("a");
+        assert_eq!(old_head.prop_origin(), "tank/a-clone@s1");
+        assert!(pool.dataset_by_name("tank/a@s1").is_none());
+        let new_snap = pool
+            .dataset_by_name("tank/a-clone@s1")
+            .expect("renamed snap");
+        assert_eq!(new_snap.dsobj, snap_dsobj);
+        assert_eq!(new_snap.name, "tank/a-clone@s1");
+        assert_eq!(new_snap.dd.dd_clones, 1);
     }
 }

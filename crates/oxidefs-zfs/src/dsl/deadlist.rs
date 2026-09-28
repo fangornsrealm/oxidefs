@@ -23,8 +23,9 @@
 //! - [`Deadlist::serialize`] / [`Deadlist::deserialize`] (the durable form,
 //!   the `free_bpobj` / per-dataset deadlist object).
 //!
-//! Deferred (K5/K6): `dsl_deadlist_clone`, the `insert_bpobj` /
-//! `prefetch_bpobj` / `insert_cb` / `move_bpobj` indirect-block paths.
+//! Deferred (K6): the `insert_bpobj` / `prefetch_bpobj` / `insert_cb` /
+//! `move_bpobj` indirect-block paths. `dsl_deadlist_clone` (K5 D5) is
+//! [`Deadlist::clone_from`].
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -119,6 +120,15 @@ impl Deadlist {
     pub fn regenerate(&mut self) {
         // The in-memory tree is already the regenerated form (C's regenerate
         // re-drives a pending list into the tree; the MVP inserts directly).
+    }
+
+    /// `dsl_deadlist_clone` (dsl_deadlist.c:711, K5 D5): the clone inherits
+    /// a copy of the origin's pending-free entries so a later origin destroy
+    /// attributes the free to the right dir (the clone's dir must not lose
+    /// the attribution when the origin goes first).
+    #[must_use]
+    pub fn clone_from(&self) -> Self {
+        self.clone()
     }
 
     /// `dsl_deadlist_merge` — fold `other`'s entries into `self`.
@@ -354,5 +364,25 @@ mod tests {
         d.insert(1000, 512);
         d.regenerate();
         assert_eq!(d.space(), 512);
+    }
+
+    #[test]
+    fn clone_from_copies_the_origin_entries() {
+        // C `dsl_deadlist_clone`: the clone carries the origin's
+        // pending-free entries (an independent copy — mutating one must not
+        // touch the other).
+        let mut origin = Deadlist::new();
+        origin.insert(1000, 512);
+        origin.insert(2000, 1024);
+        let cloned = origin.clone_from();
+        assert_eq!(cloned.iterate(), origin.iterate());
+        assert_eq!(cloned.space(), 512 + 1024);
+        origin.insert(3000, 4096);
+        assert_eq!(origin.len(), 3, "the origin grows independently");
+        assert_eq!(
+            cloned.len(),
+            2,
+            "the clone keeps the origin's set at clone time"
+        );
     }
 }
