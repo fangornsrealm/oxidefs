@@ -98,16 +98,7 @@ impl SeqStore_t {
 
 #[inline(always)]
 fn extend_literals(dst: &mut Vec<u8>, src: &[u8]) {
-    let old_len = dst.len();
-    let new_len = old_len + src.len();
-    if new_len <= dst.capacity() {
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(old_len), src.len());
-            dst.set_len(new_len);
-        }
-    } else {
-        dst.extend_from_slice(src);
-    }
+    dst.extend_from_slice(src);
 }
 
 /// Port of `ZSTD_storeLastLiterals`. Appends a trailing-literals run

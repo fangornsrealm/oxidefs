@@ -859,8 +859,10 @@ pub fn ZSTD_RowFindBestMatch(
             return ml;
         }
 
-        let mut matchBuffer: [MaybeUninit<u32>; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
-            unsafe { MaybeUninit::uninit().assume_init() };
+        // `numMatches` is bounded by the row's match-bit count (≤ rowEntries ≤
+        // ZSTD_ROW_HASH_MAX_ENTRIES), so a fixed array suffices.
+        let mut matchBuffer: [u32; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
+            [0u32; ZSTD_ROW_HASH_MAX_ENTRIES as usize];
         let mut numMatches = 0usize;
         let mut mask = matches;
         // Hoist the row sub-slice and `dictBase_offset` read out of the
@@ -893,9 +895,7 @@ pub fn ZSTD_RowFindBestMatch(
                         crate::common::zstd_internal::prefetchSliceByte(dict_buf, off);
                     }
                 }
-                unsafe {
-                    matchBuffer.get_unchecked_mut(numMatches).write(matchIndex);
-                }
+                matchBuffer[numMatches] = matchIndex;
                 numMatches += 1;
                 nbAttempts -= 1;
             }
@@ -904,25 +904,18 @@ pub fn ZSTD_RowFindBestMatch(
         // End of immutable borrow on ms.hashTable.
         let _ = hash_row;
 
-        // SAFETY: `relRow + (1 << rowLog) ≤ tagTable.len()` by table
-        // sizing (same invariant as in `ZSTD_row_update_internalImpl`).
-        // `pos < rowEntries`. Inline `ZSTD_row_nextIndex` accessing
-        // only `tagRow[0]` so we can target a single byte.
-        let pos = unsafe {
-            let head = ms.tagTable.get_unchecked_mut(relRow);
-            let mut next = (*head as u32).wrapping_sub(1) & rowMask;
-            next += ((next == 0) as u32) * rowMask;
-            *head = next as u8;
-            next as usize
-        };
-        unsafe {
-            *ms.tagTable.get_unchecked_mut(relRow + pos) = tag;
-            *ms.hashTable.get_unchecked_mut(relRow + pos) = ms.nextToUpdate;
-        }
+        // `relRow + rowEntries ≤ tagTable.len()` and `hashTable.len()` by table
+        // sizing, and `pos < rowEntries`, so this indexing is in bounds.
+        let mut next = (ms.tagTable[relRow] as u32).wrapping_sub(1) & rowMask;
+        next += ((next == 0) as u32) * rowMask;
+        ms.tagTable[relRow] = next as u8;
+        let pos = next as usize;
+        ms.tagTable[relRow + pos] = tag;
+        ms.hashTable[relRow + pos] = ms.nextToUpdate;
         ms.nextToUpdate = ms.nextToUpdate.wrapping_add(1);
 
         for match_num in 0..numMatches {
-            let matchIndex = unsafe { matchBuffer.get_unchecked(match_num).assume_init() };
+            let matchIndex = matchBuffer[match_num];
             let mut currentMl = 0usize;
             if dictMode != ZSTD_dictMode_e::ZSTD_extDict || matchIndex >= dictLimit {
                 let matchPos = matchIndex.wrapping_sub(base_off) as usize;
@@ -948,11 +941,10 @@ pub fn ZSTD_RowFindBestMatch(
                 // `dictBase_offset` for the conversion.
                 let dict_base_off = ms.window.dictBase_offset;
                 let matchPos = matchIndex.wrapping_sub(dict_base_off) as usize;
-                if unsafe {
-                    (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned()
-                } == unsafe {
-                    (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                } {
+                // `matchPos + 4 ≤ dict_buf.len()` and `ip + 4 ≤ iLimit ≤
+                // input_buf.len()` (the subsequent `ZSTD_count_2segments`
+                // call reads past both), so the 4-byte reads are in bounds.
+                if MEM_read32(&dict_buf[matchPos..]) == MEM_read32(&input_buf[ip..]) {
                     currentMl = ZSTD_count_2segments(
                         input_buf,
                         ip + 4,
@@ -1002,8 +994,10 @@ pub fn ZSTD_RowFindBestMatch(
                 headGrouped,
                 rowEntries,
             );
-            let mut matchBuffer: [MaybeUninit<u32>; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
-                unsafe { MaybeUninit::uninit().assume_init() };
+            // `numMatches` is bounded by the row's match-bit count (≤ rowEntries ≤
+            // ZSTD_ROW_HASH_MAX_ENTRIES), so a fixed array suffices.
+            let mut matchBuffer: [u32; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
+                [0u32; ZSTD_ROW_HASH_MAX_ENTRIES as usize];
             let mut numMatches = 0usize;
             let mut mask = matches;
             while mask > 0 && nbAttempts > 0 {
@@ -1013,23 +1007,17 @@ pub fn ZSTD_RowFindBestMatch(
                     if matchIndex < dmsLowestIndex {
                         break;
                     }
-                    unsafe {
-                        matchBuffer.get_unchecked_mut(numMatches).write(matchIndex);
-                    }
+                    matchBuffer[numMatches] = matchIndex;
                     numMatches += 1;
                     nbAttempts -= 1;
                 }
                 mask &= mask - 1;
             }
             for match_num in 0..numMatches {
-                let matchIndex = unsafe { matchBuffer.get_unchecked(match_num).assume_init() };
+                let matchIndex = matchBuffer[match_num];
                 let matchPos = matchIndex.wrapping_sub(dms.window.base_offset) as usize;
                 let mut currentMl = 0usize;
-                if unsafe {
-                    (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned()
-                } == unsafe {
-                    (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                } {
+                if MEM_read32(&dict_buf[matchPos..]) == MEM_read32(&input_buf[ip..]) {
                     currentMl = ZSTD_count_2segments(
                         input_buf,
                         ip + 4,
@@ -1124,15 +1112,20 @@ pub fn ZSTD_insertAndFindFirstIndex_internal(
         // Callers invoke HC search only while `ip` is inside the
         // matchable block window, and this catch-up loop inserts
         // positions strictly before `target = base + ip`.
-        let h = unsafe {
-            let p = src.as_ptr().wrapping_add(rel);
-            match mls {
-                5 => ZSTD_hash5((p as *const u64).read_unaligned().to_le(), hashLog, 0),
-                6 => ZSTD_hash6((p as *const u64).read_unaligned().to_le(), hashLog, 0),
-                7 => ZSTD_hash7((p as *const u64).read_unaligned().to_le(), hashLog, 0),
-                8 => ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hashLog, 0),
-                _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hashLog, 0) as usize,
-            }
+        // `rel < target - base_off = ip` and `ip ≤ ilimit ≤ src.len() - 8`,
+        // so the 8-byte LE read at `rel` is always in bounds. `mls` is a
+        // runtime value here (not a const generic), so dispatch on it.
+        let v = if mls == 4 {
+            MEM_read32(&src[rel..]) as u64
+        } else {
+            MEM_readLE64(&src[rel..])
+        };
+        let h = match mls {
+            5 => ZSTD_hash5(v, hashLog, 0),
+            6 => ZSTD_hash6(v, hashLog, 0),
+            7 => ZSTD_hash7(v, hashLog, 0),
+            8 => ZSTD_hash8(v, hashLog, 0),
+            _ => ZSTD_hash4(v as u32, hashLog, 0) as usize,
         };
         let slot = (idx & chainMask) as usize;
         ms.chainTable[slot] = ms.hashTable[h];
@@ -1296,10 +1289,10 @@ pub fn ZSTD_HcFindBestMatch(
             }
         } else {
             let match_pos = matchIndex.wrapping_sub(dict_base_off) as usize;
-            if unsafe {
-                (ms.dictContent.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned()
-            } == unsafe { (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() }
-            {
+            // `match_pos + 4 ≤ dictEnd ≤ dictContent.len()` and
+            // `ip + 4 ≤ iLimit ≤ src.len()` (the `ZSTD_count_2segments`
+            // below reads past both), so the 4-byte reads are in bounds.
+            if MEM_read32(&ms.dictContent[match_pos..]) == MEM_read32(&src[ip..]) {
                 ZSTD_count_2segments(
                     src,
                     ip + 4,
@@ -1363,24 +1356,23 @@ pub fn ZSTD_HcFindBestMatch(
             while matchIndex >= dmsLowestIndex && nbAttempts > 0 {
                 nbAttempts -= 1;
                 let match_pos = matchIndex.wrapping_sub(dmsBaseOff) as usize;
-                let currentMl = if unsafe {
-                    (dms.dictContent.as_ptr().wrapping_add(match_pos) as *const u32)
-                        .read_unaligned()
-                } == unsafe {
-                    (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                } {
-                    ZSTD_count_2segments(
-                        src,
-                        ip + 4,
-                        iLimit,
-                        prefixStart,
-                        &dms.dictContent,
-                        match_pos + 4,
-                        dms.dictContent.len(),
-                    ) + 4
-                } else {
-                    0
-                };
+                // `match_pos + 4 ≤ dms.dictContent.len()` and `ip + 4 ≤ iLimit
+                // ≤ src.len()` (the `ZSTD_count_2segments` below reads past both),
+                // so the 4-byte reads are in bounds.
+                let currentMl =
+                    if MEM_read32(&dms.dictContent[match_pos..]) == MEM_read32(&src[ip..]) {
+                        ZSTD_count_2segments(
+                            src,
+                            ip + 4,
+                            iLimit,
+                            prefixStart,
+                            &dms.dictContent,
+                            match_pos + 4,
+                            dms.dictContent.len(),
+                        ) + 4
+                    } else {
+                        0
+                    };
 
                 if currentMl > ml {
                     ml = currentMl;
@@ -1471,14 +1463,8 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
 
         // 1. Repcode at ip+1 (depth-0 baseline).
         if rep_offset1 > 0
-            && unsafe {
-                (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
-                    == (src
-                        .as_ptr()
-                        .wrapping_add((ip + 1).wrapping_sub(rep_offset1 as usize))
-                        as *const u32)
-                        .read_unaligned()
-            }
+            && MEM_read32(&src[ip + 1..])
+                == MEM_read32(&src[(ip + 1).wrapping_sub(rep_offset1 as usize)..])
         {
             matchLength = ZSTD_count(src, ip + 1 + 4, ip + 1 + 4 - rep_offset1 as usize, iend) + 4;
             depth0_rep_match = depth == 0;
@@ -1511,14 +1497,8 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
                 ip += 1;
                 // 3a. Repcode check at the advanced ip.
                 if rep_offset1 > 0
-                    && unsafe {
-                        (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                            == (src
-                                .as_ptr()
-                                .wrapping_add(ip.wrapping_sub(rep_offset1 as usize))
-                                as *const u32)
-                                .read_unaligned()
-                    }
+                    && MEM_read32(&src[ip..])
+                        == MEM_read32(&src[ip.wrapping_sub(rep_offset1 as usize)..])
                 {
                     let mlRep = ZSTD_count(src, ip + 4, ip + 4 - rep_offset1 as usize, iend) + 4;
                     let gain2 = (mlRep as i32) * 3;
@@ -1551,14 +1531,8 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
                 if depth == 2 && ip < ilimit {
                     ip += 1;
                     if rep_offset1 > 0
-                        && unsafe {
-                            (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                                == (src
-                                    .as_ptr()
-                                    .wrapping_add(ip.wrapping_sub(rep_offset1 as usize))
-                                    as *const u32)
-                                    .read_unaligned()
-                        }
+                        && MEM_read32(&src[ip..])
+                            == MEM_read32(&src[ip.wrapping_sub(rep_offset1 as usize)..])
                     {
                         let mlRep =
                             ZSTD_count(src, ip + 4, ip + 4 - rep_offset1 as usize, iend) + 4;
@@ -1595,13 +1569,15 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
         // Back-extend for full-offset matches.
         if offBase > ZSTD_REP_NUM as u32 {
             let offset = (offBase - ZSTD_REP_NUM as u32) as usize;
-            while start > anchor
-                && start.wrapping_sub(offset) > prefixStart
-                && unsafe {
-                    *src.as_ptr().add(start - 1)
-                        == *src.as_ptr().add(start.wrapping_sub(offset) - 1)
+            // Back-extend the match: walk backwards while the byte just before
+            // `start` equals the byte at the corresponding offset position.
+            // `start - offset - 1 >= prefixStart >= 0` (guarded above) and
+            // `start - 1 < src.len()`, so both byte reads are in bounds.
+            while start > anchor && start.wrapping_sub(offset) > prefixStart {
+                let match_byte = start.wrapping_sub(offset) - 1;
+                if src[start - 1] != src[match_byte] {
+                    break;
                 }
-            {
                 start -= 1;
                 matchLength += 1;
             }
@@ -1622,14 +1598,7 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
         // Immediate repcode at new anchor.
         while ip <= ilimit
             && rep_offset2 > 0
-            && unsafe {
-                (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                    == (src
-                        .as_ptr()
-                        .wrapping_add(ip.wrapping_sub(rep_offset2 as usize))
-                        as *const u32)
-                        .read_unaligned()
-            }
+            && MEM_read32(&src[ip..]) == MEM_read32(&src[ip.wrapping_sub(rep_offset2 as usize)..])
         {
             let r = ZSTD_count(src, ip + 4, ip + 4 - rep_offset2 as usize, iend) + 4;
             core::mem::swap(&mut rep_offset1, &mut rep_offset2);
@@ -1780,21 +1749,11 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
     } else {
         0
     };
-    let extDict_ptr = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
-        ms.dictContent.as_ptr()
-    } else {
-        core::ptr::null()
-    };
-    let extDict_len = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
-        ms.dictContent.len()
-    } else {
-        0
-    };
+    // Borrow `ms.dictContent` as a slice for the ext-dict path. The lazy
+    // parser updates match tables only; it does not mutate or reallocate
+    // `ms.dictContent`, so the borrow is sound.
     let extDict: &[u8] = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
-        // SAFETY: Mirrors upstream's borrowed `ms->window.dictBase`
-        // pointer. The lazy parser updates match tables only; it does
-        // not mutate or reallocate `ms.dictContent`.
-        unsafe { core::slice::from_raw_parts(extDict_ptr, extDict_len) }
+        &ms.dictContent
     } else {
         &[]
     };
@@ -1862,15 +1821,12 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
             };
             if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                 && if repInDict {
-                    unsafe {
-                        (dictBase.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                            == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
-                    }
+                    // `repMatch + 4 ≤ dictBase.len()` and `ip + 1 + 4 ≤ iend ≤
+                    // src.len()` (the `ZSTD_count_2segments` below reads past
+                    // both), so the 4-byte reads are in bounds.
+                    MEM_read32(&dictBase[repMatch..]) == MEM_read32(&src[ip + 1..])
                 } else {
-                    unsafe {
-                        (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                            == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
-                    }
+                    MEM_read32(&src[repMatch..]) == MEM_read32(&src[ip + 1..])
                 }
             {
                 let repMatchEnd = if repInDict { dictBase.len() } else { iend };
@@ -1899,15 +1855,12 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
             if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                 && offset_1 <= curr.wrapping_add(1).wrapping_sub(windowLow)
                 && if repInDict {
-                    unsafe {
-                        (extDict.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                            == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
-                    }
+                    // `repMatch + 4 ≤ extDict.len()` and `ip + 1 + 4 ≤ iend ≤
+                    // src.len()` (the `ZSTD_count_2segments` below reads past
+                    // both), so the 4-byte reads are in bounds.
+                    MEM_read32(&extDict[repMatch..]) == MEM_read32(&src[ip + 1..])
                 } else {
-                    unsafe {
-                        (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                            == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
-                    }
+                    MEM_read32(&src[repMatch..]) == MEM_read32(&src[ip + 1..])
                 }
             {
                 let repMatchEnd = if repInDict { extDict.len() } else { iend };
@@ -1923,13 +1876,8 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                 depth0_rep_match = depth == 0;
             }
         } else if offset_1 > 0
-            && unsafe {
-                (src.as_ptr()
-                    .wrapping_add((ip + 1).wrapping_sub(offset_1 as usize))
-                    as *const u32)
-                    .read_unaligned()
-                    == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
-            }
+            && MEM_read32(&src[(ip + 1).wrapping_sub(offset_1 as usize)..])
+                == MEM_read32(&src[ip + 1..])
         {
             matchLength = ZSTD_count(src, ip + 1 + 4, ip + 1 + 4 - offset_1 as usize, iend) + 4;
             depth0_rep_match = depth == 0;
@@ -1981,13 +1929,8 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                 if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
                     if offBase != 0
                         && offset_1 > 0
-                        && unsafe {
-                            (src.as_ptr()
-                                .wrapping_add(ip.wrapping_sub(offset_1 as usize))
-                                as *const u32)
-                                .read_unaligned()
-                                == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                        }
+                        && MEM_read32(&src[ip.wrapping_sub(offset_1 as usize)..])
+                            == MEM_read32(&src[ip..])
                     {
                         let mlRep = ZSTD_count(src, ip + 4, ip + 4 - offset_1 as usize, iend) + 4;
                         let gain2 = (mlRep * 3) as i32;
@@ -2012,18 +1955,12 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                     if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                         && offset_1 <= curr.wrapping_sub(windowLow)
                         && if repInDict {
-                            unsafe {
-                                (extDict.as_ptr().wrapping_add(repMatch) as *const u32)
-                                    .read_unaligned()
-                                    == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                        .read_unaligned()
-                            }
+                            // `repMatch + 4 ≤ extDict.len()` and `ip + 4 ≤ iend ≤
+                            // src.len()` (the `ZSTD_count_2segments` below reads
+                            // past both), so the 4-byte reads are in bounds.
+                            MEM_read32(&extDict[repMatch..]) == MEM_read32(&src[ip..])
                         } else {
-                            unsafe {
-                                (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                                    == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                        .read_unaligned()
-                            }
+                            MEM_read32(&src[repMatch..]) == MEM_read32(&src[ip..])
                         }
                     {
                         let repMatchEnd = if repInDict { extDict.len() } else { iend };
@@ -2057,18 +1994,12 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                     };
                     if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                         && if repInDict {
-                            unsafe {
-                                (dictBase.as_ptr().wrapping_add(repMatch) as *const u32)
-                                    .read_unaligned()
-                                    == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                        .read_unaligned()
-                            }
+                            // `repMatch + 4 ≤ dictBase.len()` and `ip + 4 ≤ iend ≤
+                            // src.len()` (the `ZSTD_count_2segments` below reads
+                            // past both), so the 4-byte reads are in bounds.
+                            MEM_read32(&dictBase[repMatch..]) == MEM_read32(&src[ip..])
                         } else {
-                            unsafe {
-                                (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                                    == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                        .read_unaligned()
-                            }
+                            MEM_read32(&src[repMatch..]) == MEM_read32(&src[ip..])
                         }
                     {
                         let repMatchEnd = if repInDict { dictBase.len() } else { iend };
@@ -2124,14 +2055,8 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                     if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
                         if offBase != 0
                             && offset_1 > 0
-                            && unsafe {
-                                (src.as_ptr()
-                                    .wrapping_add(ip.wrapping_sub(offset_1 as usize))
-                                    as *const u32)
-                                    .read_unaligned()
-                                    == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                        .read_unaligned()
-                            }
+                            && MEM_read32(&src[ip.wrapping_sub(offset_1 as usize)..])
+                                == MEM_read32(&src[ip..])
                         {
                             let mlRep =
                                 ZSTD_count(src, ip + 4, ip + 4 - offset_1 as usize, iend) + 4;
@@ -2158,19 +2083,12 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                         if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                             && offset_1 <= curr.wrapping_sub(windowLow)
                             && if repInDict {
-                                unsafe {
-                                    (extDict.as_ptr().wrapping_add(repMatch) as *const u32)
-                                        .read_unaligned()
-                                        == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                            .read_unaligned()
-                                }
+                                // `repMatch + 4 ≤ extDict.len()` and `ip + 4 ≤ iend ≤
+                                // src.len()` (the `ZSTD_count_2segments` below reads
+                                // past both), so the 4-byte reads are in bounds.
+                                MEM_read32(&extDict[repMatch..]) == MEM_read32(&src[ip..])
                             } else {
-                                unsafe {
-                                    (src.as_ptr().wrapping_add(repMatch) as *const u32)
-                                        .read_unaligned()
-                                        == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                            .read_unaligned()
-                                }
+                                MEM_read32(&src[repMatch..]) == MEM_read32(&src[ip..])
                             }
                         {
                             let repMatchEnd = if repInDict { extDict.len() } else { iend };
@@ -2205,19 +2123,12 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                         };
                         if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                             && if repInDict {
-                                unsafe {
-                                    (dictBase.as_ptr().wrapping_add(repMatch) as *const u32)
-                                        .read_unaligned()
-                                        == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                            .read_unaligned()
-                                }
+                                // `repMatch + 4 ≤ dictBase.len()` and `ip + 4 ≤ iend ≤
+                                // src.len()` (the `ZSTD_count_2segments` below reads
+                                // past both), so the 4-byte reads are in bounds.
+                                MEM_read32(&dictBase[repMatch..]) == MEM_read32(&src[ip..])
                             } else {
-                                unsafe {
-                                    (src.as_ptr().wrapping_add(repMatch) as *const u32)
-                                        .read_unaligned()
-                                        == (src.as_ptr().wrapping_add(ip) as *const u32)
-                                            .read_unaligned()
-                                }
+                                MEM_read32(&src[repMatch..]) == MEM_read32(&src[ip..])
                             }
                         {
                             let repMatchEnd = if repInDict { dictBase.len() } else { iend };
@@ -2275,13 +2186,15 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
         if OFFBASE_IS_OFFSET(offBase) {
             if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
                 let offset = OFFBASE_TO_OFFSET(offBase) as usize;
-                while start > anchor
-                    && start.wrapping_sub(offset) > prefixLowest
-                    && unsafe {
-                        *src.as_ptr().add(start - 1)
-                            == *src.as_ptr().add(start.wrapping_sub(offset) - 1)
+                // Back-extend the match: walk backwards while the byte just before
+                // `start` equals the byte at the corresponding offset position.
+                // `start - offset - 1 >= prefixLowest >= 0` (guarded above) and
+                // `start - 1 < src.len()`, so both byte reads are in bounds.
+                while start > anchor && start.wrapping_sub(offset) > prefixLowest {
+                    let match_byte = start.wrapping_sub(offset) - 1;
+                    if src[start - 1] != src[match_byte] {
+                        break;
                     }
-                {
                     start -= 1;
                     matchLength += 1;
                 }
@@ -2455,16 +2368,13 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
                 {
                     break;
                 }
+                // `repMatch + 4 ≤ extDict.len()` (or `src.len()`) and `ip + 4 ≤
+                // iend ≤ src.len()` (the `ZSTD_count_2segments` below reads past
+                // both), so the 4-byte reads are in bounds.
                 let matches = if repInDict {
-                    unsafe {
-                        (extDict.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                            == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                    }
+                    MEM_read32(&extDict[repMatch..]) == MEM_read32(&src[ip..])
                 } else {
-                    unsafe {
-                        (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
-                            == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
-                    }
+                    MEM_read32(&src[repMatch..]) == MEM_read32(&src[ip..])
                 };
                 if !matches {
                     break;

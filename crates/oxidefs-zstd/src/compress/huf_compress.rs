@@ -1364,14 +1364,7 @@ pub fn HUF_compress1X_usingCTable_body_loop_specialized<
         while rem > 0 {
             rem -= 1;
             n -= 1;
-            // SAFETY: n < ip.len() since n started at srcSize == ip.len() and decrements.
-            HUF_encodeSymbol(
-                bitC,
-                unsafe { *ip.get_unchecked(n) } as u32,
-                ctable,
-                0,
-                false,
-            );
+            HUF_encodeSymbol(bitC, ip[n] as u32, ctable, 0, false);
         }
         HUF_flushBits(bitC, KFF);
     }
@@ -1380,22 +1373,10 @@ pub fn HUF_compress1X_usingCTable_body_loop_specialized<
     if !n.is_multiple_of(2 * KU) {
         let mut u = 1usize;
         while u < KU {
-            HUF_encodeSymbol(
-                bitC,
-                unsafe { *ip.get_unchecked(n - u) } as u32,
-                ctable,
-                0,
-                true,
-            );
+            HUF_encodeSymbol(bitC, ip[n - u] as u32, ctable, 0, true);
             u += 1;
         }
-        HUF_encodeSymbol(
-            bitC,
-            unsafe { *ip.get_unchecked(n - KU) } as u32,
-            ctable,
-            0,
-            KLF,
-        );
+        HUF_encodeSymbol(bitC, ip[n - KU] as u32, ctable, 0, KLF);
         HUF_flushBits(bitC, KFF);
         n -= KU;
     }
@@ -1404,43 +1385,19 @@ pub fn HUF_compress1X_usingCTable_body_loop_specialized<
     while n > 0 {
         let mut u = 1usize;
         while u < KU {
-            HUF_encodeSymbol(
-                bitC,
-                unsafe { *ip.get_unchecked(n - u) } as u32,
-                ctable,
-                0,
-                true,
-            );
+            HUF_encodeSymbol(bitC, ip[n - u] as u32, ctable, 0, true);
             u += 1;
         }
-        HUF_encodeSymbol(
-            bitC,
-            unsafe { *ip.get_unchecked(n - KU) } as u32,
-            ctable,
-            0,
-            KLF,
-        );
+        HUF_encodeSymbol(bitC, ip[n - KU] as u32, ctable, 0, KLF);
         HUF_flushBits(bitC, KFF);
 
         HUF_zeroIndex1(bitC);
         let mut u = 1usize;
         while u < KU {
-            HUF_encodeSymbol(
-                bitC,
-                unsafe { *ip.get_unchecked(n - KU - u) } as u32,
-                ctable,
-                1,
-                true,
-            );
+            HUF_encodeSymbol(bitC, ip[n - KU - u] as u32, ctable, 1, true);
             u += 1;
         }
-        HUF_encodeSymbol(
-            bitC,
-            unsafe { *ip.get_unchecked(n - (2 * KU)) } as u32,
-            ctable,
-            1,
-            KLF,
-        );
+        HUF_encodeSymbol(bitC, ip[n - (2 * KU)] as u32, ctable, 1, KLF);
         HUF_mergeIndex1(bitC);
         HUF_flushBits(bitC, KFF);
         n -= 2 * KU;

@@ -9,8 +9,6 @@
 #![allow(non_snake_case)]
 
 use crate::common::bitstream::{BIT_addBits, BIT_closeCStream, BIT_flushBits, BIT_initCStream};
-#[cfg(feature = "no_std")]
-use alloc::vec;
 use crate::common::error::{ERR_isError, ErrorCode, ERROR};
 use crate::common::mem::MEM_32bits;
 use crate::compress::fse_compress::{
@@ -20,6 +18,8 @@ use crate::compress::fse_compress::{
 };
 use crate::compress::seq_store::SeqDef;
 use crate::decompress::decompress_block::{LLFSELog, LL_bits, MLFSELog, ML_bits, OffFSELog};
+#[cfg(feature = "no_std")]
+use alloc::vec;
 
 /// Port of `FSE_repeat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,12 +487,12 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
         // are FSE-table symbol indices ≤ MaxLL=35 / MaxML=52 (we constrain
         // ll/ml codes to ≤35; ofCode is its own bit count, no LUT needed).
         for n in (0..=nbSeq - 2).rev() {
-            let llCode = unsafe { *llCodeTable.get_unchecked(n) };
-            let ofCode = unsafe { *ofCodeTable.get_unchecked(n) };
-            let mlCode = unsafe { *mlCodeTable.get_unchecked(n) };
-            let llBits = unsafe { *LL_bits.get_unchecked(llCode as usize) } as u32;
+            let llCode = llCodeTable[n];
+            let ofCode = ofCodeTable[n];
+            let mlCode = mlCodeTable[n];
+            let llBits = LL_bits[llCode as usize] as u32;
             let ofBits = ofCode as u32;
-            let mlBits = unsafe { *ML_bits.get_unchecked(mlCode as usize) } as u32;
+            let mlBits = ML_bits[mlCode as usize] as u32;
             FSE_encodeSymbol(
                 &mut blockStream,
                 &mut stateOffsetBits,
@@ -519,7 +519,7 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
             {
                 BIT_flushBits(&mut blockStream);
             }
-            let seq = unsafe { sequences.get_unchecked(n) };
+            let seq = &sequences[n];
             BIT_addBits(&mut blockStream, seq.litLength as usize, llBits);
             if MEM_32bits() != 0 && (llBits + mlBits) > 24 {
                 BIT_flushBits(&mut blockStream);
@@ -612,7 +612,11 @@ pub fn ZSTD_encodeSequences_default(
 ///
 /// SAFETY: caller must have verified `bmi1`+`bmi2`+`lzcnt` are present
 /// at runtime (the `ZSTD_encodeSequences_bmi2` dispatcher does this).
-#[cfg(all(target_arch = "x86_64", target_pointer_width = "64", not(feature = "no_std")))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    not(feature = "no_std")
+))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn ZSTD_encodeSequences_body_bmi2_impl(
@@ -672,7 +676,11 @@ pub fn ZSTD_encodeSequences_bmi2(
     nbSeq: usize,
     longOffsets: i32,
 ) -> usize {
-    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64", not(feature = "no_std")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        not(feature = "no_std")
+    ))]
     {
         if std::is_x86_feature_detected!("bmi1")
             && std::is_x86_feature_detected!("bmi2")

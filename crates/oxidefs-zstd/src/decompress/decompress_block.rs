@@ -316,10 +316,7 @@ pub fn ZSTD_updateFseStateWithDInfo(
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 #[allow(unsafe_op_in_unsafe_fn)]
-fn BIT_readBitsFast_bmi2(
-    bitD: &mut crate::common::bitstream::BIT_DStream_t,
-    nbBits: u32,
-) -> usize {
+fn BIT_readBitsFast_bmi2(bitD: &mut crate::common::bitstream::BIT_DStream_t, nbBits: u32) -> usize {
     debug_assert!(nbBits >= 1);
     let reg_mask = 63u32;
     let v = ((bitD.bitContainer as u64) << (bitD.bitsConsumed & reg_mask))
@@ -333,10 +330,7 @@ fn BIT_readBitsFast_bmi2(
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 #[allow(unsafe_op_in_unsafe_fn)]
-fn BIT_readBits_bmi2(
-    bitD: &mut crate::common::bitstream::BIT_DStream_t,
-    nbBits: u32,
-) -> usize {
+fn BIT_readBits_bmi2(bitD: &mut crate::common::bitstream::BIT_DStream_t, nbBits: u32) -> usize {
     let v = if bitD.bitsConsumed + nbBits <= 64 {
         let start = 64 - bitD.bitsConsumed - nbBits;
         core::arch::x86_64::_bextr_u64(bitD.bitContainer as u64, start, nbBits) as usize
@@ -1692,8 +1686,7 @@ impl Default for ZSTD_DCtx {
             stream_dict: Vec::new(),
             historyBuffer: Vec::new(),
             d_windowLogMax: crate::decompress::decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT,
-            d_maxWindowSize: (1u64
-                << crate::decompress::decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT)
+            d_maxWindowSize: (1u64 << crate::decompress::decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT)
                 + 1,
             d_maxWindowSizeSet: false,
             format: super::decompress::ZSTD_format_e::ZSTD_f_zstd1,
@@ -3642,13 +3635,12 @@ pub unsafe fn ZSTD_decompressBlock_internal_with_ext_history(
         + override_history_len.max(dctx.historyBuffer.len())
         + op_start
         + blockSizeMax;
-    let mut isLongOffset = if crate::common::mem::MEM_32bits() != 0
-        && totalHistorySize > ZSTD_maxShortOffset()
-    {
-        ZSTD_longOffset_e::ZSTD_lo_isLongOffset
-    } else {
-        ZSTD_longOffset_e::ZSTD_lo_isRegularOffset
-    };
+    let mut isLongOffset =
+        if crate::common::mem::MEM_32bits() != 0 && totalHistorySize > ZSTD_maxShortOffset() {
+            ZSTD_longOffset_e::ZSTD_lo_isLongOffset
+        } else {
+            ZSTD_longOffset_e::ZSTD_lo_isRegularOffset
+        };
     let mut usePrefetchDecoder = dctx.ddictIsCold != 0;
     if isLongOffset == ZSTD_longOffset_e::ZSTD_lo_isLongOffset
         || (!usePrefetchDecoder && totalHistorySize > (1usize << 24) && nbSeq > 8)
@@ -4668,39 +4660,25 @@ pub fn ZSTD_buildFSETable(
 
     // Rust: stack-allocate the scratch that C takes via workspace.
     // Both buffers are fully written in their used ranges before being read.
-    let mut symbolNext: [core::mem::MaybeUninit<u16>; (MaxSeq + 1) as usize] =
-        unsafe { core::mem::MaybeUninit::uninit().assume_init() };
-    let mut spread: [core::mem::MaybeUninit<u8>; 1 << 9] =
-        unsafe { core::mem::MaybeUninit::uninit().assume_init() }; // MaxFSELog
-    let dt_ptr = dt.as_mut_ptr();
-    let nc_ptr = normalizedCounter.as_ptr();
-    let base_value_ptr = baseValue.as_ptr();
-    let nb_additional_bits_ptr = nbAdditionalBits.as_ptr();
-    let symbol_next_ptr = symbolNext.as_mut_ptr() as *mut u16;
-    let spread_ptr = spread.as_mut_ptr() as *mut u8;
+    let mut symbolNext: [u16; (MaxSeq + 1) as usize] = [0; (MaxSeq + 1) as usize];
+    let mut spread: [u8; 1 << 9] = [0; 1 << 9]; // MaxFSELog
     let mut highThreshold: i64 = tableSize as i64 - 1;
     let mut fastMode: u32 = 1;
     let largeLimit: i16 = 1 << (tableLog - 1);
 
     for s in 0..maxSV1 {
-        let nc = unsafe { *nc_ptr.add(s) };
+        let nc = normalizedCounter[s];
         if nc == -1 {
             // Lowprob symbol: place it at `highThreshold` and walk the
             // sink index down.
-            unsafe {
-                (*dt_ptr.add(1 + highThreshold as usize)).baseValue = s as u32;
-            }
+            dt[1 + highThreshold as usize].baseValue = s as u32;
             highThreshold -= 1;
-            unsafe {
-                *symbol_next_ptr.add(s) = 1;
-            }
+            symbolNext[s] = 1;
         } else {
             if nc >= largeLimit {
                 fastMode = 0;
             }
-            unsafe {
-                *symbol_next_ptr.add(s) = nc as u16;
-            }
+            symbolNext[s] = nc as u16;
         }
     }
     seq_header_write(dt, fastMode, tableLog);
@@ -4713,12 +4691,10 @@ pub fn ZSTD_buildFSETable(
         // Fast path: lay down in order, then spread.
         let mut pos: usize = 0;
         for s in 0..maxSV1 {
-            let nc = unsafe { *nc_ptr.add(s) };
+            let nc = normalizedCounter[s];
             let n = nc as i32;
             for i in 0..n as usize {
-                unsafe {
-                    *spread_ptr.add(pos + i) = s as u8;
-                }
+                spread[pos + i] = s as u8;
             }
             if n > 0 {
                 pos += n as usize;
@@ -4729,9 +4705,7 @@ pub fn ZSTD_buildFSETable(
         while s < tableSize {
             for u in 0..2 {
                 let uPos = (position + (u * step)) & tableMask;
-                unsafe {
-                    (*dt_ptr.add(1 + uPos)).baseValue = *spread_ptr.add(s + u) as u32;
-                }
+                dt[1 + uPos].baseValue = spread[s + u] as u32;
             }
             position = (position + (2 * step)) & tableMask;
             s += 2;
@@ -4740,11 +4714,9 @@ pub fn ZSTD_buildFSETable(
         // Slow path with lowprob region skipping.
         let mut position: usize = 0;
         for s in 0..maxSV1 {
-            let nc = unsafe { *nc_ptr.add(s) };
+            let nc = normalizedCounter[s];
             for _ in 0..nc {
-                unsafe {
-                    (*dt_ptr.add(1 + position)).baseValue = s as u32;
-                }
+                dt[1 + position].baseValue = s as u32;
                 position = (position + step) & tableMask;
                 while position as i64 > highThreshold {
                     position = (position + step) & tableMask;
@@ -4755,21 +4727,16 @@ pub fn ZSTD_buildFSETable(
 
     // Build decoding entries.
     for u in 0..tableSize {
-        let entry = unsafe { &mut *dt_ptr.add(1 + u) };
-        let symbol = entry.baseValue as usize;
-        let nextState = unsafe { *symbol_next_ptr.add(symbol) };
-        unsafe {
-            *symbol_next_ptr.add(symbol) = nextState + 1;
-        }
+        let symbol = dt[1 + u].baseValue as usize;
+        let nextState = symbolNext[symbol];
+        symbolNext[symbol] = nextState + 1;
         let hb = crate::common::bits::ZSTD_highbit32(nextState as u32);
         let nbBits = (tableLog - hb) as u8;
         let newState = (((nextState as u32) << nbBits) - tableSize as u32) as u16;
-        entry.nbBits = nbBits;
-        entry.nextState = newState;
-        unsafe {
-            entry.nbAdditionalBits = *nb_additional_bits_ptr.add(symbol);
-            entry.baseValue = *base_value_ptr.add(symbol);
-        }
+        dt[1 + u].nbBits = nbBits;
+        dt[1 + u].nextState = newState;
+        dt[1 + u].nbAdditionalBits = nbAdditionalBits[symbol];
+        dt[1 + u].baseValue = baseValue[symbol];
     }
 }
 
