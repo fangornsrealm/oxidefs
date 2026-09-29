@@ -660,6 +660,7 @@ name = "oxidefs-kernel"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "libc",
  "log",
  "oxidefs-core",
  "spin",

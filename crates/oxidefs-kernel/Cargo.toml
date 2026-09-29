@@ -25,3 +25,6 @@ spin = { version = "0.10", optional = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }
+# `pipe(2)` / `close(2)` for the `RawFdIo` tests (dev-only — the crate
+# itself stays dependency-free; `RawFdIo` uses `std::os::unix::io`).
+libc = { workspace = true }

@@ -21,6 +21,13 @@
 
 use core::fmt;
 
+#[cfg(not(feature = "no_std"))]
+use std::collections::BTreeMap;
+#[cfg(not(feature = "no_std"))]
+use std::sync::Mutex;
+#[cfg(not(feature = "no_std"))]
+use std::vec::Vec;
+
 // ─────────────────────────────────────────────────────────────────────
 // Errors
 // ─────────────────────────────────────────────────────────────────────
@@ -147,83 +154,249 @@ pub trait FdIo: Send + Sync {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Tests (in-memory backend, std-clean)
+// Backends (std builds)
+// ─────────────────────────────────────────────────────────────────────
+
+/// [`FdIo`] backend over a raw POSIX descriptor (`read(2)` / `write(2)`).
+///
+/// For this backend the `fd` argument of every [`FdIo`] call **is** a
+/// POSIX file descriptor (a pipe end, stdout, a file — e.g. the target of
+/// a `zfs send` / `zfs receive` stream).  It is a unit struct: the
+/// descriptor is passed per call, like the trait's kernel backend.
+///
+/// ## Error mapping (C send/recv parity)
+///
+/// * `read` returns `Ok(0)` on EOF (the peer closed the stream);
+/// * `EINTR` is retried transparently (inside `std::io`);
+/// * `EAGAIN` / `EWOULDBLOCK` on a non-blocking fd →
+///   [`FdIoError::WouldBlock`];
+/// * `EPIPE` — the reader went away mid-transfer (C `zfs send` dies with
+///   "Broken pipe") → [`FdIoError::Canceled`] so the engine aborts;
+/// * anything else → [`FdIoError::Io`].
+#[cfg(not(feature = "no_std"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RawFdIo;
+
+#[cfg(not(feature = "no_std"))]
+impl RawFdIo {
+    /// Construct the raw-fd backend (the descriptor is supplied per call).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(feature = "no_std"))]
+impl FdIo for RawFdIo {
+    fn read(&self, fd: u64, buf: &mut [u8]) -> Result<usize, FdIoError> {
+        let raw = validate_fd(fd)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            // SAFETY: `raw` was validated above, `buf` is a valid, in-bounds
+            // region of `buf.len()` bytes, and POSIX `read` honors `count`.
+            let n = unsafe { sys::read(raw, buf.as_mut_ptr(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = map_os_error();
+            // EINTR: retry (what `std::io` does internally for you).
+            if !matches!(err, FdIoError::Interrupted) {
+                return Err(err);
+            }
+        }
+    }
+
+    fn write(&self, fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
+        let raw = validate_fd(fd)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            // SAFETY: as in `read` — valid fd, valid in-bounds buffer.
+            let n = unsafe { sys::write(raw, buf.as_ptr(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = map_os_error();
+            if !matches!(err, FdIoError::Interrupted) {
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// POSIX `read`/`write(2)` (raw `extern "C"`, matching this crate's style;
+/// std's `BorrowedFd` does not carry `Read`/`Write` impls, and adding the
+/// `libc` crate for two syscalls is not worth a dependency).
+#[cfg(not(feature = "no_std"))]
+mod sys {
+    pub(super) type RawFd = std::os::unix::io::RawFd;
+
+    unsafe extern "C" {
+        pub(super) fn read(fd: RawFd, buf: *mut u8, count: usize) -> isize;
+        pub(super) fn write(fd: RawFd, buf: *const u8, count: usize) -> isize;
+    }
+}
+
+#[cfg(not(feature = "no_std"))]
+fn validate_fd(fd: u64) -> Result<std::os::unix::io::RawFd, FdIoError> {
+    if fd > std::os::unix::io::RawFd::MAX as u64 {
+        return Err(FdIoError::InvalidFd);
+    }
+    Ok(fd as std::os::unix::io::RawFd)
+}
+
+#[cfg(not(feature = "no_std"))]
+fn map_io_error(e: std::io::Error) -> FdIoError {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::WouldBlock => FdIoError::WouldBlock,
+        // The peer went away mid-stream: "Broken pipe" → abort the
+        // transfer (C parity: `zfs send` dies on `EPIPE`).
+        ErrorKind::BrokenPipe => FdIoError::Canceled,
+        ErrorKind::Interrupted => FdIoError::Interrupted,
+        ErrorKind::UnexpectedEof => FdIoError::Eof,
+        _ => FdIoError::Io,
+    }
+}
+
+/// Map the thread's `errno` (set by a failed `read(2)`/`write(2)`) into an
+/// [`FdIoError`].  The errno → [`std::io::ErrorKind`] translation is done by
+/// `std` itself (`Error::last_os_error().kind()`), so the mapping is correct
+/// on every supported OS without hard-coding errno numbers.
+///
+/// POSIX `read`/`write` signal failure with a `-1` return **and** the error
+/// in `errno` (they do not return a negative errno like a kernel ABI), so
+/// the errno must be fetched separately.
+#[cfg(not(feature = "no_std"))]
+fn map_os_error() -> FdIoError {
+    map_io_error(std::io::Error::last_os_error())
+}
+
+/// In-memory [`FdIo`] backend for tests and tooling: each `fd` id maps
+/// to a read queue (FIFO of bytes) and a write sink (append-only
+/// capture).  Lets stream code run without a real descriptor — and, with
+/// a real pipe, compare against [`RawFdIo`].
+///
+/// State lives behind a [`Mutex`] (not `RefCell`) because the [`FdIo`
+/// supertrait bounds require implementors to be `Send + Sync`, so the
+/// trait can be used as `dyn FdIo`.
+#[cfg(not(feature = "no_std"))]
+#[derive(Debug, Default)]
+pub struct MemFdIo {
+    state: Mutex<BTreeMap<u64, (Vec<u8>, Vec<u8>)>>,
+    /// If set, `read`/`write` return this error instead.
+    forced: Mutex<Option<FdIoError>>,
+}
+
+#[cfg(not(feature = "no_std"))]
+impl MemFdIo {
+    /// Construct an empty in-memory backend (no fds registered).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register `fd` with `read_data` as its initial read queue.
+    pub fn register(&self, fd: u64, read_data: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .insert(fd, (read_data, Vec::new()));
+    }
+
+    /// Force every subsequent `read`/`write` to fail with `err`.
+    pub fn set_error(&self, err: FdIoError) {
+        *self.forced.lock().unwrap() = Some(err);
+    }
+
+    /// Clear a previously forced error.
+    pub fn clear_error(&self) {
+        *self.forced.lock().unwrap() = None;
+    }
+
+    /// The bytes written to `fd` so far (the write sink).
+    pub fn written(&self, fd: u64) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .get(&fd)
+            .map(|(_, w)| w.clone())
+            .unwrap_or_default()
+    }
+
+    /// The bytes still queued for reading on `fd`.
+    pub fn queued(&self, fd: u64) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .get(&fd)
+            .map(|(r, _)| r.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(not(feature = "no_std"))]
+impl FdIo for MemFdIo {
+    fn read(&self, fd: u64, buf: &mut [u8]) -> Result<usize, FdIoError> {
+        if let Some(e) = *self.forced.lock().unwrap() {
+            return Err(e);
+        }
+        let mut st = self.state.lock().unwrap();
+        let (rq, _) = st.get_mut(&fd).ok_or(FdIoError::InvalidFd)?;
+        let n = rq.len().min(buf.len());
+        buf[..n].copy_from_slice(&rq[..n]);
+        rq.drain(..n);
+        Ok(n)
+    }
+
+    fn write(&self, fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
+        if let Some(e) = *self.forced.lock().unwrap() {
+            return Err(e);
+        }
+        let mut st = self.state.lock().unwrap();
+        let (_, w) = st.get_mut(&fd).ok_or(FdIoError::InvalidFd)?;
+        let n = buf.len();
+        w.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Cap each primitive `read` at `n` bytes (forces the exact-read loops
+/// to run).  A test double for backends that hand over more bytes than
+/// requested; used by the stream codec tests in `oxidefs-zfs`.
+#[cfg(not(feature = "no_std"))]
+pub struct Limiting<I: FdIo> {
+    /// The wrapped backend.
+    pub inner: I,
+    /// Maximum bytes a single primitive `read` may return.
+    pub cap: usize,
+}
+
+#[cfg(not(feature = "no_std"))]
+impl<I: FdIo> FdIo for Limiting<I> {
+    fn read(&self, fd: u64, buf: &mut [u8]) -> Result<usize, FdIoError> {
+        let want = self.cap.min(buf.len()).max(1);
+        let mut head = vec![0u8; want];
+        let n = self.inner.read(fd, &mut head)?;
+        buf[..n].copy_from_slice(&head[..n]);
+        Ok(n)
+    }
+    fn write(&self, fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
+        self.inner.write(fd, buf)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
-    use alloc::collections::BTreeMap;
-    use alloc::vec::Vec;
-    use std::sync::Mutex;
-
-    /// In-memory fd backend: each `fd` id maps to a read queue and a
-    /// write sink.  Lets the trait's loop semantics be tested without a
-    /// real descriptor.
-    ///
-    /// State lives behind a [`Mutex`] (not `RefCell`) because the
-    /// [`FdIo`] supertrait bounds require the implementor to be
-    /// `Send + Sync`, so the trait can be used as `dyn FdIo`.
-    struct MemFdIo {
-        state: Mutex<BTreeMap<u64, (Vec<u8>, Vec<u8>)>>,
-        /// If set, `read`/`write` return this error instead.
-        forced: Mutex<Option<FdIoError>>,
-    }
-
-    impl MemFdIo {
-        fn new() -> Self {
-            Self {
-                state: Mutex::new(BTreeMap::new()),
-                forced: Mutex::new(None),
-            }
-        }
-
-        fn register(&self, fd: u64, read_data: Vec<u8>) {
-            self.state
-                .lock()
-                .unwrap()
-                .insert(fd, (read_data, Vec::new()));
-        }
-
-        fn set_error(&self, err: FdIoError) {
-            *self.forced.lock().unwrap() = Some(err);
-        }
-
-        fn written(&self, fd: u64) -> Vec<u8> {
-            self.state
-                .lock()
-                .unwrap()
-                .get(&fd)
-                .map(|(_, w)| w.clone())
-                .unwrap_or_default()
-        }
-    }
-
-    impl FdIo for MemFdIo {
-        fn read(&self, fd: u64, buf: &mut [u8]) -> Result<usize, FdIoError> {
-            if let Some(e) = *self.forced.lock().unwrap() {
-                return Err(e);
-            }
-            let mut st = self.state.lock().unwrap();
-            let (rq, _) = st.get_mut(&fd).ok_or(FdIoError::InvalidFd)?;
-            let n = rq.len().min(buf.len());
-            buf[..n].copy_from_slice(&rq[..n]);
-            rq.drain(..n);
-            Ok(n)
-        }
-
-        fn write(&self, fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
-            if let Some(e) = *self.forced.lock().unwrap() {
-                return Err(e);
-            }
-            let mut st = self.state.lock().unwrap();
-            let (_, w) = st.get_mut(&fd).ok_or(FdIoError::InvalidFd)?;
-            let n = buf.len();
-            w.extend_from_slice(&buf[..n]);
-            Ok(n)
-        }
-    }
 
     #[test]
     fn read_fills_from_queue() {
@@ -253,37 +426,9 @@ mod tests {
         let io = MemFdIo::new();
         io.register(1, vec![1, 2, 3, 4]);
         let mut buf = [0u8; 4];
-        // Simulate partial reads by forcing the primitive to hand over
-        // one byte at a time: wrap with a limiting reader that holds
-        // back surplus bytes so the next call can still see them.
-        struct Limit1 {
-            inner: MemFdIo,
-            held: Mutex<Vec<u8>>,
-        }
-        impl FdIo for Limit1 {
-            fn read(&self, fd: u64, buf: &mut [u8]) -> Result<usize, FdIoError> {
-                let mut held = self.held.lock().unwrap();
-                if held.is_empty() {
-                    let mut tmp = [0u8; 1];
-                    let n = self.inner.read(fd, &mut tmp)?;
-                    if n == 0 {
-                        return Ok(0);
-                    }
-                    held.extend_from_slice(&tmp[..n]);
-                }
-                let take = held.len().min(buf.len());
-                buf[..take].copy_from_slice(&held[..take]);
-                held.drain(..take);
-                Ok(take)
-            }
-            fn write(&self, fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
-                self.inner.write(fd, buf)
-            }
-        }
-        let limited = Limit1 {
-            inner: io,
-            held: Mutex::new(Vec::new()),
-        };
+        // Simulate partial reads by capping the primitive to one byte at
+        // a time so the next call can still see the rest.
+        let limited = Limiting { inner: io, cap: 1 };
         let n = limited.read_exact(1, &mut buf).unwrap();
         assert_eq!(n, 4);
         assert_eq!(buf, [1, 2, 3, 4]);
@@ -334,5 +479,79 @@ mod tests {
         assert_eq!(dyn_io.read(42, &mut buf), Err(FdIoError::InvalidFd));
         fn assert_send_sync<T: Send + Sync + ?Sized>() {}
         assert_send_sync::<dyn FdIo>();
+    }
+
+    // ── RawFdIo over a real pipe(2) ──
+
+    #[test]
+    fn raw_fd_pipe_roundtrip() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2)");
+        let io = RawFdIo::new();
+
+        let data: &[u8] = b"hello oxidefs send stream";
+        let n = io.write(fds[1] as u64, data).expect("write to pipe");
+        assert_eq!(n, data.len());
+
+        let mut buf = vec![0u8; data.len()];
+        let n = io
+            .read_exact(fds[0] as u64, &mut buf)
+            .expect("read from pipe");
+        assert_eq!(n, data.len());
+        assert_eq!(&buf, data);
+
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn raw_fd_eof_after_writer_closes() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2)");
+        let io = RawFdIo::new();
+
+        assert_eq!(io.write(fds[1] as u64, b"ab").unwrap(), 2);
+        unsafe { libc::close(fds[1]) };
+
+        // Drain, then EOF (0 bytes).
+        let mut buf = [0u8; 8];
+        assert_eq!(io.read(fds[0] as u64, &mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ab");
+        assert_eq!(io.read(fds[0] as u64, &mut buf).unwrap(), 0, "EOF");
+
+        unsafe { libc::close(fds[0]) };
+    }
+
+    #[test]
+    fn raw_fd_broken_pipe_is_canceled() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2)");
+        let io = RawFdIo::new();
+
+        // Close the read end → writes get EPIPE → Canceled (C parity:
+        // "Broken pipe" aborts a `zfs send`).
+        unsafe { libc::close(fds[0]) };
+        assert_eq!(
+            io.write(fds[1] as u64, b"stream bytes"),
+            Err(FdIoError::Canceled),
+            "EPIPE must map to Canceled"
+        );
+
+        unsafe { libc::close(fds[1]) };
+    }
+
+    #[test]
+    fn raw_fd_invalid_and_out_of_range() {
+        let io = RawFdIo::new();
+        let mut buf = [0u8; 4];
+        // Out-of-range handle → InvalidFd without a syscall.
+        assert_eq!(
+            io.read(i32::MAX as u64 + 1, &mut buf),
+            Err(FdIoError::InvalidFd)
+        );
+        // Closed/unopened descriptor → an I/O error (EBADF), not a panic.
+        assert!(io.read(999_999, &mut buf).is_err());
     }
 }

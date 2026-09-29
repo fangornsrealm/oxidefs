@@ -24,6 +24,11 @@
 //!   committing every dirty block in **data → interior → dnode** order.
 //! - [`objset`] — the DMU address space: create/open/close, quota/used
 //!   accounting, and `dmu_objset_stats`.
+//! - [`sendrecv`] — the `zfs send` / `zfs receive` stream codec (K6-2):
+//!   record framing over any [`oxidefs_kernel::fdio::FdIo`] backend, the
+//!   cumulative fletcher-4 stream checksum, and the BEGIN..END sequence
+//!   rules — [`sendrecv::StreamWriter`] (C `dump_record`) and
+//!   [`sendrecv::StreamReader`] (C `receive_read_payload_and_next_header`).
 //!
 //! ## Design invariants (PLAN §4.7)
 //!
@@ -42,6 +47,7 @@ pub mod dbuf;
 pub mod dnode;
 pub mod objset;
 pub mod phys;
+pub mod sendrecv;
 pub mod space;
 pub mod spacemap;
 pub mod tx;

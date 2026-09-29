@@ -572,11 +572,39 @@ pub fn fletcher2_verify(data: &[u8], zc: ZioCksum) -> bool {
     fletcher2_compute(data) == zc
 }
 
+/// Accumulate the **fletcher4** checksum over `data` into the incremental
+/// state `state` = `(a, b, c, d)`.
+///
+/// Port of `fletcher_4_scalar_native` (`module/zcommon/zfs_fletcher.c`
+/// L318): the same little-endian 32-bit word loop as [`fletcher4_compute`]
+/// (`a += w; b += a; c += b; d += c;`, trailing partial word ignored), but
+/// continuing an existing four-word state.  C uses this to checksum the
+/// `zfs send` stream incrementally — record header, checksum tail, payload —
+/// without buffering the whole stream.  With a zero initial state the
+/// resulting state equals [`fletcher4_compute`].
+pub fn fletcher4_accumulate(state: &mut [u64; 4], data: &[u8]) {
+    let n_words = data.len() / 4;
+    let mut i = 0;
+    while i < n_words {
+        let base = i * 4;
+        let w =
+            u32::from_le_bytes([data[base], data[base + 1], data[base + 2], data[base + 3]]) as u64;
+
+        state[0] = state[0].wrapping_add(w);
+        state[1] = state[1].wrapping_add(state[0]);
+        state[2] = state[2].wrapping_add(state[1]);
+        state[3] = state[3].wrapping_add(state[2]);
+        i += 1;
+    }
+}
+
 /// Compute the **fletcher4** checksum over `data`.
 ///
-/// Port of `fletcher_4_scalar_native` (`module/zcommon/zfs_fletcher.c`): four
-/// 64-bit accumulators, processing little-endian 32-bit words over
+/// Port of `fletcher_4_scalar_native` (`module/zcommon/zfs_fletcher.c`):
+/// four 64-bit accumulators, processing little-endian 32-bit words over
 /// `data.len() / 4` words (a trailing partial word is ignored).
+///
+/// Implemented as [`fletcher4_accumulate`] over a zero initial state.
 ///
 /// ```
 /// use oxidefs_zfs::chksum::fletcher4_compute;
@@ -585,26 +613,9 @@ pub fn fletcher2_verify(data: &[u8], zc: ZioCksum) -> bool {
 /// ```
 #[must_use]
 pub fn fletcher4_compute(data: &[u8]) -> ZioCksum {
-    let mut a: u64 = 0;
-    let mut b: u64 = 0;
-    let mut c: u64 = 0;
-    let mut d: u64 = 0;
-
-    let n_words = data.len() / 4;
-    let mut i = 0;
-    while i < n_words {
-        let base = i * 4;
-        let w =
-            u32::from_le_bytes([data[base], data[base + 1], data[base + 2], data[base + 3]]) as u64;
-
-        a = a.wrapping_add(w);
-        b = b.wrapping_add(a);
-        c = c.wrapping_add(b);
-        d = d.wrapping_add(c);
-        i += 1;
-    }
-
-    ZioCksum::from_words([a, b, c, d])
+    let mut state = [0u64; 4];
+    fletcher4_accumulate(&mut state, data);
+    ZioCksum::from_words(state)
 }
 
 /// Verify `data` against a previously computed fletcher4 digest `zc`.
@@ -1011,6 +1022,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fletcher4_accumulate_zero_state_equals_compute() {
+        for len in 0..=13usize {
+            let data: Vec<u8> = (0..len as u32).map(|i| (i * 7 + 3) as u8).collect();
+            let mut state = [0u64; 4];
+            fletcher4_accumulate(&mut state, &data);
+            assert_eq!(
+                ZioCksum::from_words(state),
+                fletcher4_compute(&data),
+                "zero-state accumulate must equal compute (len {len})"
+            );
+        }
+    }
+
+    #[test]
+    fn fletcher4_accumulate_concatenation() {
+        // C invariant the stream codec relies on: extending state over `a`
+        // then over `b` equals one extension over `a‖b`.
+        let a = words(&[0x1111_1111, 0x2222_2222, 0x3333_3333]);
+        let b = words(&[0x4444_4444, 0x5555_5555]);
+        let mut ab = a.clone();
+        ab.extend_from_slice(&b);
+
+        let mut state = [0u64; 4];
+        fletcher4_accumulate(&mut state, &a);
+        fletcher4_accumulate(&mut state, &b);
+        assert_eq!(
+            ZioCksum::from_words(state),
+            fletcher4_compute(&ab),
+            "accumulate(a) then accumulate(b) must equal compute(a‖b)"
+        );
     }
 
     /// Build a byte slice from a sequence of 64-bit little-endian words.
