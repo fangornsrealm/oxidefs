@@ -1749,11 +1749,11 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
     } else {
         0
     };
-    // Borrow `ms.dictContent` as a slice for the ext-dict path. The lazy
+    // Clone `ms.dictContent` as a slice for the ext-dict path. The lazy
     // parser updates match tables only; it does not mutate or reallocate
-    // `ms.dictContent`, so the borrow is sound.
+    // `ms.dictContent`, because the immutable borrow isn't possible.
     let extDict: &[u8] = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
-        &ms.dictContent
+        &ms.dictContent.clone()
     } else {
         &[]
     };
