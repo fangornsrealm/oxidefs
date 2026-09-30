@@ -1,0 +1,347 @@
+//! K6-11 end-to-end: in engine mode (`OFS_ROOT` set), `ofs send` /
+//! `ofs receive` drive the real engine verbs (`Pool::send` / `Pool::receive`)
+//! over real file descriptors (fd 1 / fd 0, or `-o` / `-i` files).
+//!
+//! The fixture mirrors the K6-10 engine fixture: a formatted source
+//! dataset, written + synced (ZIL-clean — the send precondition).
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use oxidefs_core::Txg;
+use oxidefs_fuse::engine::{self, Pool, ResumeToken};
+
+const EXE: &str = env!("CARGO_BIN_EXE_ofs");
+const VDEV_SIZE: u64 = 8 << 20;
+
+/// Run `ofs` in engine mode rooted at `dir` (stdin nulled).
+fn ofs(dir: &Path, args: &[&str]) -> Output {
+    Command::new(EXE)
+        .env("OFS_ROOT", dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap_or_else(|e| panic!("running `ofs {args:?}`: {e}"))
+}
+
+/// Run `ofs` in engine mode rooted at `dir`, feeding `stream` on stdin.
+fn ofs_stdin(dir: &Path, args: &[&str], stream: &[u8]) -> Output {
+    let mut child = Command::new(EXE)
+        .env("OFS_ROOT", dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawning `ofs {args:?}`: {e}"));
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stream).expect("write stream to stdin");
+        stdin.flush().expect("flush stdin");
+    }
+    child.wait_with_output().expect("wait for ofs")
+}
+
+/// A formatted source dataset `tank/data` (payload written + ZIL-clean),
+/// plus an unformatted `tank/plain` for the send-refusal case.
+fn make_source(dir: &Path) -> Vec<u8> {
+    let payload: Vec<u8> = (0..4096 * 3).map(|i| (i % 251) as u8).collect();
+    {
+        let mut pool = Pool::create(dir, "tank", VDEV_SIZE, Txg::MINIMUM).expect("create pool");
+        pool.create_dataset("data", Txg::MINIMUM)
+            .expect("create dataset");
+        pool.create_dataset("plain", Txg::MINIMUM)
+            .expect("create unformatted dataset");
+    }
+    let mut zfs = engine::zpl_create(dir, "tank/data", VDEV_SIZE, Txg::MINIMUM).expect("format");
+    let f = zfs
+        .create(
+            engine::ZFS_ROOT_OBJECT,
+            b"f",
+            Txg::MINIMUM,
+            engine::FIXED_NOW,
+            0,
+            0,
+            0o644,
+        )
+        .expect("create file");
+    zfs.write(f, 0, &payload, Txg::MINIMUM, engine::FIXED_NOW)
+        .expect("write");
+    zfs.fsync(f, Txg::MINIMUM).expect("fsync");
+    zfs.sync(Txg::MINIMUM).expect("sync (ZIL-clean)");
+    payload
+}
+
+/// rc 1, empty stdout, and the exact single-line C-parity stderr text.
+fn expect_fail(out: &Output, stderr_line: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected rc 1, stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected no stdout: {:?}",
+        out.stdout
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{stderr_line}\n"),
+    );
+}
+
+/// A resumable send/receive roundtrip into `tank/copy`; returns the resume
+/// token printed on the receive's stderr.
+fn obtain_token(dir: &Path) -> String {
+    let stream = dir.join("token-stream.bin");
+    let stream_s = stream.to_string_lossy().into_owned();
+    let send = ofs(dir, &["send", "tank/data", "--resumable", "-o", &stream_s]);
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr),
+    );
+    let recv = ofs(
+        dir,
+        &["receive", "--target", "tank/copy", "-s", "-i", &stream_s],
+    );
+    assert_eq!(
+        recv.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr),
+    );
+    let line = String::from_utf8_lossy(&recv.stderr)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    line.strip_prefix("resume token: ")
+        .expect("the receive's stderr line carries the token")
+        .to_string()
+}
+
+#[test]
+fn send_stdout_receive_stdin_roundtrip() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    let payload = make_source(dir);
+
+    // Send: rc 0, the stream on stdout, silent stderr (C `zfs send`).
+    let send = ofs(dir, &["send", "tank/data"]);
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr),
+    );
+    assert!(
+        send.stdout.len() > 1024,
+        "stream non-empty: {} bytes",
+        send.stdout.len()
+    );
+    assert!(
+        send.stderr.is_empty(),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr)
+    );
+
+    // Receive the stream from piped stdin into a fresh target: rc 0, silent
+    // (a non-resumable receive yields no token).
+    let recv = ofs_stdin(dir, &["receive", "--target", "tank/copy"], &send.stdout);
+    assert_eq!(
+        recv.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr),
+    );
+    assert!(recv.stdout.is_empty());
+    assert!(
+        recv.stderr.is_empty(),
+        "no resume token expected; stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr)
+    );
+
+    // The target is listable and the payload survives the roundtrip.
+    let list = ofs(dir, &["list", "tank/copy"]);
+    assert_eq!(
+        list.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains("tank/copy"),
+        "list stdout: {:?}",
+        String::from_utf8_lossy(&list.stdout),
+    );
+
+    let zfs = engine::zpl_mount(dir, "tank/copy", Txg::MINIMUM).expect("mount copy");
+    let f = zfs
+        .lookup(engine::ZFS_ROOT_OBJECT, b"f", Txg::MINIMUM)
+        .expect("lookup");
+    assert_eq!(
+        zfs.read(f, 0, payload.len() as u64, Txg::MINIMUM)
+            .expect("read"),
+        payload
+    );
+}
+
+#[test]
+fn send_o_file_receive_i_file_roundtrip() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    make_source(dir);
+
+    let stream = dir.join("stream.bin");
+    let stream_s = stream.to_string_lossy().into_owned();
+
+    // `-o FILE`: the stream goes to the file, stdout stays empty.
+    let send = ofs(dir, &["send", "tank/data", "-o", &stream_s]);
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr),
+    );
+    assert!(send.stdout.is_empty(), "stdout must stay empty with -o");
+    let bytes = std::fs::read(&stream).expect("stream file");
+    assert!(bytes.len() > 1024, "stream file non-empty");
+
+    // `-i FILE`: the stream comes from the file (no stdin involved).
+    let recv = ofs(dir, &["receive", "--target", "tank/copy", "-i", &stream_s]);
+    assert_eq!(
+        recv.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr),
+    );
+    assert!(recv.stdout.is_empty());
+    assert!(recv.stderr.is_empty());
+
+    let list = ofs(dir, &["list", "tank/copy"]);
+    assert_eq!(list.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("tank/copy"));
+}
+
+#[test]
+fn resumable_send_receive_s_token_on_stderr() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    make_source(dir);
+
+    let stream = dir.join("stream.bin");
+    let stream_s = stream.to_string_lossy().into_owned();
+
+    let send = ofs(dir, &["send", "tank/data", "--resumable", "-o", &stream_s]);
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr),
+    );
+
+    // A resumable receive (`-s`) prints exactly one line on stderr: the
+    // resume token.
+    let recv = ofs(
+        dir,
+        &["receive", "--target", "tank/copy", "-s", "-i", &stream_s],
+    );
+    assert_eq!(
+        recv.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr),
+    );
+    assert!(recv.stdout.is_empty(), "stdout stays stream-only");
+    let err = String::from_utf8_lossy(&recv.stderr);
+    let line = err.lines().next().expect("a token line on stderr");
+    let token = line
+        .strip_prefix("resume token: ")
+        .expect("the line is `resume token: <token>`");
+    assert!(
+        err.lines().count() == 1,
+        "exactly one stderr line, got: {err:?}"
+    );
+
+    // The token is a well-formed resume token pointing at the send origin:
+    // `toname` is the stream's name (the *source*), with the begin-state
+    // object / bytes set.  A head send origin is normalized to
+    // `<name>@--head--` (C `zfs_send`'s `drr_toname` convention).
+    let rt = ResumeToken::decode(token).expect("the CLI's token decodes");
+    assert!(token.starts_with("1-"), "token version frame: {token}");
+    assert_eq!(rt.to_name.as_deref(), Some("tank/data@--head--"));
+    assert!(rt.object.is_some(), "begin state carries the resume object");
+    assert!(
+        rt.bytes.is_some(),
+        "begin state carries the received-bytes count"
+    );
+}
+
+#[test]
+fn send_error_texts() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    make_source(dir);
+
+    // Unknown pool (C `cannot send '…': no such pool`).
+    expect_fail(
+        &ofs(dir, &["send", "ghost/data"]),
+        "cannot send 'ghost/data': no such pool",
+    );
+
+    // A corrupt token is the C `zfs_error_aux` class, pinned exactly.
+    expect_fail(
+        &ofs(dir, &["send", "tank/data", "-t", "1-2-x"]),
+        "cannot resume send: resume token is corrupt (invalid format)",
+    );
+
+    // A valid token: honest not-supported-yet (engine resume lands in K6-12).
+    let token = obtain_token(dir);
+    expect_fail(
+        &ofs(dir, &["send", "tank/data", "-t", &token]),
+        "cannot resume send: resuming from a token is not supported yet",
+    );
+
+    // Incremental send is not supported yet.
+    expect_fail(
+        &ofs(dir, &["send", "tank/data", "--from", "tank/data@base"]),
+        "cannot send 'tank/data': incremental send from 'tank/data@base' is not supported yet",
+    );
+
+    // An unformatted dataset cannot be sent (C `operation not supported`).
+    expect_fail(
+        &ofs(dir, &["send", "tank/plain"]),
+        "cannot send 'tank/plain': operation not supported",
+    );
+}
+
+#[test]
+fn receive_error_texts() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    make_source(dir);
+
+    // C `zfs receive` requires the target argument.
+    expect_fail(&ofs(dir, &["receive"]), "missing snapshot argument");
+
+    // Unknown pool.
+    expect_fail(
+        &ofs(dir, &["receive", "--target", "ghost/copy"]),
+        "cannot receive 'ghost/copy': no such pool",
+    );
+
+    // An existing target without force is refused (C `dataset already exists`).
+    {
+        let mut pool = Pool::open(dir, "tank", Txg::MINIMUM).expect("open");
+        pool.create_dataset("copy", Txg::MINIMUM).expect("target");
+    }
+    expect_fail(
+        &ofs(dir, &["receive", "--target", "tank/copy"]),
+        "cannot receive 'tank/copy': dataset already exists",
+    );
+}

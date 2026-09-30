@@ -29,6 +29,10 @@ use std::path::{Path, PathBuf};
 use oxidefs_core::cabi::{DMU_BACKUP_FEATURE_RESUMING, DMU_OST_ZFS};
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::fdio::FdIo;
+// Re-export the raw-fd stream backend so the CLIs can drive `send` /
+// `receive` over a real descriptor without a direct `oxidefs-kernel`
+// dependency.
+pub use oxidefs_kernel::fdio::RawFdIo;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_full, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
@@ -38,7 +42,7 @@ use oxidefs_zfs::dsl::{
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
 // without a direct `oxidefs-zfs` dependency.
-use oxidefs_zfs::resume::ResumeToken;
+pub use oxidefs_zfs::resume::ResumeToken;
 pub use oxidefs_zfs::zfsfs::{Zfs, ZFS_ROOT_OBJECT};
 use oxidefs_zfs::{ArcCache, Objset, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
 

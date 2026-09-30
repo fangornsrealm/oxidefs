@@ -7,8 +7,10 @@
 //! - `ofs destroy`   – destroy a dataset
 //! - `ofs snapshot`  – create one or more snapshots
 //! - `ofs clone`     – clone a snapshot into a new writable dataset
-//! - `ofs send`      – build a send-stream descriptor (full / incremental)
-//! - `ofs receive`   – build a receive-stream descriptor
+//! - `ofs send`      – stream a `zfs send` stream to stdout (engine mode),
+//!                     or build a send-stream descriptor
+//! - `ofs receive`   – stream a `zfs receive` from stdin (engine mode), or
+//!                     build a receive-stream descriptor
 //! - `ofs hold`      – hold a snapshot tag on a dataset (engine mode)
 //! - `ofs release`   – release a held tag (engine mode)
 //! - `ofs promote`   – promote a clone to the head (engine mode)
@@ -169,6 +171,20 @@ enum Command {
         /// Include properties and snapshots (replicate).
         #[arg(long = "replicate")]
         replicate: bool,
+
+        /// Resume an interrupted receive with this token (C `zfs send -t`).
+        #[arg(short = 't', long = "token", value_name = "TOKEN")]
+        token: Option<String>,
+
+        /// Mark the stream resumable so a `receive -s` can track its resume
+        /// state (C carries `DMU_BACKUP_FEATURE_RESUMING` only on `zfs send
+        /// -t` streams; engine mode only).
+        #[arg(long = "resumable")]
+        resumable: bool,
+
+        /// Write the stream to FILE instead of stdout (engine mode).
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<String>,
     },
 
     /// Build a `zfs receive` stream descriptor.
@@ -184,6 +200,15 @@ enum Command {
         /// Overwrite an existing target dataset.
         #[arg(long)]
         overwrite: bool,
+
+        /// Save the partially received state on interruption (C
+        /// `zfs receive -s`; engine mode).
+        #[arg(short = 's', long = "resumable")]
+        resumable: bool,
+
+        /// Read the stream from FILE instead of stdin (engine mode).
+        #[arg(short = 'i', long = "input", value_name = "FILE")]
+        input: Option<String>,
     },
 
     /// Hold a snapshot tag on a dataset (engine mode, `OFS_ROOT`).
@@ -423,11 +448,17 @@ fn run(cli: &Cli) -> Result<()> {
             from,
             raw,
             replicate,
+            token,
+            resumable,
+            output,
         } => cmd_send(
             dataset,
             from.as_deref(),
             *raw,
             *replicate,
+            token.as_deref(),
+            *resumable,
+            output.as_deref(),
             cli.json,
             cli.mount.as_deref(),
         ),
@@ -435,10 +466,14 @@ fn run(cli: &Cli) -> Result<()> {
             target,
             force,
             overwrite,
+            resumable,
+            input,
         } => cmd_receive(
             target.as_deref(),
             *force,
             *overwrite,
+            *resumable,
+            input.as_deref(),
             cli.json,
             cli.mount.as_deref(),
         ),
@@ -1928,15 +1963,214 @@ fn cmd_promote(clone: &str) -> Result<()> {
     Ok(())
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// Engine-mode send / receive (K6-11, C `zfs send` / `zfs receive`)
+//
+// The stream bytes go to stdout (fd 1) / from stdin (fd 0) — or to /
+// from the files named with `-o` / `-i`.  stdout carries **only** stream
+// bytes (the harness pipes it straight into `receive`); every diagnostic,
+// including the resume token, goes to stderr.
+// ─────────────────────────────────────────────────────────────────────
+
+/// The engine's default ZPL vdev size for a freshly received dataset
+/// (the engine's test-fixture size — a fixed file, like `ofs fs format`).
+const ZPL_DEFAULT_SIZE: u64 = 8 << 20;
+
+/// Engine mode: drive the real `zfs send` (C `libzfs_sendrecv`'s full
+/// path) over the engine's [`oxidefs_fuse::engine::Pool`].
+///
+/// rc 0 on success (C `zfs send` is silent), rc 1 + C-parity text on
+/// failure.
+fn send_engine(
+    dataset: &str,
+    from: Option<&str>,
+    raw: bool,
+    replicate: bool,
+    token: Option<&str>,
+    resumable: bool,
+    output: Option<&str>,
+) {
+    use std::os::fd::AsRawFd;
+
+    use oxidefs_fuse::engine::{Pool, RawFdIo, ResumeToken};
+
+    // C `zfs send -t`: the token is decoded and validated first — a corrupt
+    // token is the C `zfs_error_aux` failure class (golden-pinned in
+    // `oxidefs_zfs::resume`).
+    if let Some(t) = token {
+        match ResumeToken::decode(t) {
+            Err(e) => {
+                eprintln!("cannot resume send: {}", e.to_c_aux());
+                std::process::exit(1);
+            }
+            Ok(_) => {
+                // A valid token resumes from its object/offset — the engine
+                // resume-from-position path lands in K6-12; today only the
+                // full stream is driven.
+                eprintln!("cannot resume send: resuming from a token is not supported yet");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // The engine's full-path send carries no incremental anchor, raw, or
+    // replicate records yet (K6-12/13) — refuse honestly rather than emit
+    // a stream that silently lacks them.
+    if let Some(f) = from {
+        eprintln!("cannot send '{dataset}': incremental send from '{f}' is not supported yet");
+        std::process::exit(1);
+    }
+    if raw {
+        eprintln!("cannot send '{dataset}': raw send is not supported yet");
+        std::process::exit(1);
+    }
+    if replicate {
+        eprintln!("cannot send '{dataset}': replicate send is not supported yet");
+        std::process::exit(1);
+    }
+
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("send", dataset, &e)
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // The stream goes to stdout (fd 1) unless `-o FILE` names a file.  Keep
+    // the file open for the whole send (the descriptor is passed per call).
+    let file = match output {
+        Some(path) => match std::fs::File::create(path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("cannot create '{path}': {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let fd = file.as_ref().map_or(1, |f| f.as_raw_fd() as u64);
+
+    // A full stream (C `zfs send <ds>`), resumable when `--resumable`
+    // (`DMU_BACKUP_FEATURE_RESUMING` — what a `receive -s` needs to track
+    // its resume state); `Pool::send` mounts the dataset first (ZIL-clean
+    // — the send precondition).
+    match pool.send(dataset, Txg::MINIMUM, RawFdIo::new(), fd, resumable) {
+        Ok(_) => {
+            // C `zfs send`: silent on success.
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("send", dataset, &e)
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Engine mode: drive the real `zfs receive` (C `libzfs_sendrecv`'s
+/// receive path) over the engine's [`oxidefs_fuse::engine::Pool`].
+///
+/// rc 0 on success (with the resume token on stderr when the receive
+/// tracked one), rc 1 + C-parity text on failure.
+fn receive_engine(
+    target: Option<&str>,
+    force: bool,
+    overwrite: bool,
+    resumable: bool,
+    input: Option<&str>,
+) {
+    use std::os::fd::AsRawFd;
+
+    use oxidefs_fuse::engine::{Pool, RawFdIo};
+
+    // C `zfs receive` requires the target argument.
+    let target = match target {
+        Some(t) => t,
+        None => {
+            eprintln!("missing snapshot argument");
+            std::process::exit(1);
+        }
+    };
+
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = target.split('/').next().unwrap_or(target);
+    let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("receive", target, &e)
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // The stream comes from stdin (fd 0) unless `-i FILE` names a file.
+    // Keep the file open for the whole receive.
+    let file = match input {
+        Some(path) => match std::fs::File::open(path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("cannot open '{path}': {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let fd = file.as_ref().map_or(0, |f| f.as_raw_fd() as u64);
+
+    match pool.receive(
+        target,
+        ZPL_DEFAULT_SIZE,
+        Txg::MINIMUM,
+        RawFdIo::new(),
+        fd,
+        force || overwrite,
+        resumable,
+    ) {
+        Ok(state) => {
+            // The resume token (a resumable stream received with `-s`) goes
+            // to stderr — the harness captures it from there, and stdout
+            // stays stream-only.  C surfaces the same state as the
+            // `receive_resume_token` property.
+            if let Some(token) = state {
+                eprintln!("resume token: {}", token.encode());
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("receive", target, &e)
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 fn cmd_send(
     dataset: &str,
     from: Option<&str>,
     raw: bool,
     replicate: bool,
+    token: Option<&str>,
+    resumable: bool,
+    output: Option<&str>,
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
     validate_dataset_name(dataset)?;
+
+    if engine_mode() {
+        send_engine(dataset, from, raw, replicate, token, resumable, output);
+        return Ok(());
+    }
 
     let params = if let Some(from) = from {
         if !from.contains('@') {
@@ -1985,11 +2219,18 @@ fn cmd_receive(
     target: Option<&str>,
     force: bool,
     overwrite: bool,
+    resumable: bool,
+    input: Option<&str>,
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
     if let Some(t) = target {
         validate_dataset_name(t)?;
+    }
+
+    if engine_mode() {
+        receive_engine(target, force, overwrite, resumable, input);
+        return Ok(());
     }
 
     let params = ReceiveParams {
@@ -2177,5 +2418,89 @@ mod tests {
                 "a1".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn send_stream_flags_parse() {
+        use clap::Parser;
+
+        use oxidefs_fuse::engine::ResumeToken;
+
+        let cli = Cli::parse_from([
+            "ofs",
+            "send",
+            "tank/data",
+            "--resumable",
+            "-t",
+            "1-aa-2-bb",
+            "-o",
+            "out.bin",
+        ]);
+        let Command::Send {
+            from,
+            raw,
+            replicate,
+            token,
+            resumable,
+            output,
+            ..
+        } = cli.command
+        else {
+            panic!("expected the Send subcommand");
+        };
+        assert!(from.is_none());
+        assert!(!raw);
+        assert!(!replicate);
+        assert_eq!(token.as_deref(), Some("1-aa-2-bb"));
+        assert!(resumable);
+        assert_eq!(output.as_deref(), Some("out.bin"));
+
+        // The `ofs send -t` stderr text is the C `zfs_error_aux` class
+        // (golden-pinned against the installed libzfs in tests/abi/):
+        // `cannot resume send: <aux>`.
+        let cases = [
+            ("1-2-x", "resume token is corrupt (invalid format)"),
+            ("2-1-2-aa", "resume token is corrupt (invalid version 2)"),
+            (
+                "1-1-1-zz",
+                "resume token is corrupt (payload is not hex-encoded)",
+            ),
+            ("1-2-3", "resume token is corrupt (incorrect checksum)"),
+        ];
+        for (token, aux) in cases {
+            let err = ResumeToken::decode(token).expect_err("hostile token rejected");
+            assert_eq!(err.to_c_aux(), aux, "aux text for {token:?}");
+        }
+    }
+
+    #[test]
+    fn receive_stream_flags_parse() {
+        use clap::Parser;
+
+        let cli = Cli::parse_from([
+            "ofs",
+            "receive",
+            "--target",
+            "tank/copy",
+            "-f",
+            "-s",
+            "-i",
+            "in.bin",
+        ]);
+        let Command::Receive {
+            target,
+            force,
+            overwrite,
+            resumable,
+            input,
+        } = cli.command
+        else {
+            panic!("expected the Receive subcommand");
+        };
+        assert_eq!(target.as_deref(), Some("tank/copy"));
+        assert!(force);
+        assert!(resumable);
+        assert!(!overwrite);
+        assert_eq!(input.as_deref(), Some("in.bin"));
     }
 }
