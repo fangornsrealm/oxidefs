@@ -216,9 +216,140 @@ impl Default for DslDatasetPhys {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────────
+// ZfsBookmarkPhys — the C `zfs_bookmark_phys_t` (96 bytes)
+// ─────────────────────────────────────────────────────────────────────────────────
+
+/// The on-disk bookmark record size (96 bytes; C `BOOKMARK_PHYS_SIZE_V2`).
+pub const ZFS_BOOKMARK_PHYS_SIZE: usize = 96;
+
+/// `ZBM_FLAG_HAS_FBN` (C `zbm_flags_t`): the bookmark carries the
+/// first-block-number / written-size metadata.
+pub const ZBM_FLAG_HAS_FBN: u64 = 1 << 0;
+/// `ZBM_FLAG_SNAPSHOT_EXISTS` (C `zbm_flags_t`): the bookmarked snapshot still
+/// exists.
+pub const ZBM_FLAG_SNAPSHOT_EXISTS: u64 = 1 << 1;
+
+/// The C `zfs_bookmark_phys_t` — the on-disk bookmark record (96 bytes; C
+/// `BOOKMARK_PHYS_SIZE_V2`). A bookmark names the snapshot it points at (via
+/// `zbm_guid` / `zbm_creation_txg` / `zbm_creation_time`) and carries the
+/// redaction / written-size / raw-send metadata. Stored in the owning dataset's
+/// `ds_bookmarks` ZAP (C `dsl_bookmark_t`; the MVP keeps it in the head's block
+/// 0 extras, see [`super::dataset::DslDataset`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct ZfsBookmarkPhys {
+    /// `zbm_guid` — the guid of the bookmarked dataset.
+    pub zbm_guid: u64,
+    /// `zbm_creation_txg` — the birth txg of the bookmarked snapshot.
+    pub zbm_creation_txg: u64,
+    /// `zbm_creation_time` — the bookmarked snapshot's creation time.
+    pub zbm_creation_time: u64,
+    /// `zbm_redaction_obj` — the redaction-list object (0 for a plain bookmark).
+    pub zbm_redaction_obj: u64,
+    /// `zbm_flags` — the `ZBM_FLAG_*` bits (0 for a plain bookmark; set only
+    /// with the `BOOKMARK_WRITTEN` feature, which the MVP does not track).
+    pub zbm_flags: u64,
+    /// `zbm_referenced_bytes_refd` — referenced bytes at the bookmark (v2).
+    pub zbm_referenced_bytes_refd: u64,
+    /// `zbm_compressed_bytes_refd` — compressed referenced bytes (v2).
+    pub zbm_compressed_bytes_refd: u64,
+    /// `zbm_uncompressed_bytes_refd` — uncompressed referenced bytes (v2).
+    pub zbm_uncompressed_bytes_refd: u64,
+    /// `zbm_referenced_freed_before_next_snap` — referenced freed before the
+    /// next snapshot (v2).
+    pub zbm_referenced_freed_before_next_snap: u64,
+    /// `zbm_compressed_freed_before_next_snap` — compressed freed before the
+    /// next snapshot (v2).
+    pub zbm_compressed_freed_before_next_snap: u64,
+    /// `zbm_uncompressed_freed_before_next_snap` — uncompressed freed before
+    /// the next snapshot (v2).
+    pub zbm_uncompressed_freed_before_next_snap: u64,
+    /// `zbm_ivset_guid` — the IVset guid (raw sends; 0 unless encrypted with
+    /// the `BOOKMARK_V2` feature).
+    pub zbm_ivset_guid: u64,
+}
+
+impl ZfsBookmarkPhys {
+    /// A zeroed bookmark record (a plain v1 bookmark: no flags, no metadata).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            zbm_guid: 0,
+            zbm_creation_txg: 0,
+            zbm_creation_time: 0,
+            zbm_redaction_obj: 0,
+            zbm_flags: 0,
+            zbm_referenced_bytes_refd: 0,
+            zbm_compressed_bytes_refd: 0,
+            zbm_uncompressed_bytes_refd: 0,
+            zbm_referenced_freed_before_next_snap: 0,
+            zbm_compressed_freed_before_next_snap: 0,
+            zbm_uncompressed_freed_before_next_snap: 0,
+            zbm_ivset_guid: 0,
+        }
+    }
+
+    /// Serialize to the on-disk 96-byte record (POD copy).
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; ZFS_BOOKMARK_PHYS_SIZE] {
+        let mut out = [0u8; ZFS_BOOKMARK_PHYS_SIZE];
+        // SAFETY: `Self` is `#[repr(C)]` POD (integers only); the copy stays
+        // within both objects' bounds.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                out.as_mut_ptr(),
+                ZFS_BOOKMARK_PHYS_SIZE,
+            );
+        }
+        out
+    }
+
+    /// Reconstruct from the on-disk 96-byte record.
+    ///
+    /// # Panics
+    ///
+    /// If `bytes` is not exactly [`ZFS_BOOKMARK_PHYS_SIZE`] bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        assert_eq!(
+            bytes.len(),
+            ZFS_BOOKMARK_PHYS_SIZE,
+            "zfs_bookmark_phys size"
+        );
+        // SAFETY: `bytes` holds a valid `ZfsBookmarkPhys`; `Copy` + POD.
+        unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const Self) }
+    }
+
+    /// Byte-swap the multi-byte fields (an involution).
+    pub fn byteswap(&mut self) {
+        self.zbm_guid = self.zbm_guid.swap_bytes();
+        self.zbm_creation_txg = self.zbm_creation_txg.swap_bytes();
+        self.zbm_creation_time = self.zbm_creation_time.swap_bytes();
+        self.zbm_redaction_obj = self.zbm_redaction_obj.swap_bytes();
+        self.zbm_flags = self.zbm_flags.swap_bytes();
+        self.zbm_referenced_bytes_refd = self.zbm_referenced_bytes_refd.swap_bytes();
+        self.zbm_compressed_bytes_refd = self.zbm_compressed_bytes_refd.swap_bytes();
+        self.zbm_uncompressed_bytes_refd = self.zbm_uncompressed_bytes_refd.swap_bytes();
+        self.zbm_referenced_freed_before_next_snap =
+            self.zbm_referenced_freed_before_next_snap.swap_bytes();
+        self.zbm_compressed_freed_before_next_snap =
+            self.zbm_compressed_freed_before_next_snap.swap_bytes();
+        self.zbm_uncompressed_freed_before_next_snap =
+            self.zbm_uncompressed_freed_before_next_snap.swap_bytes();
+        self.zbm_ivset_guid = self.zbm_ivset_guid.swap_bytes();
+    }
+}
+
+impl Default for ZfsBookmarkPhys {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────
 // DslDirPhys — the C `dsl_dir_phys_t` (256 bytes)
-// ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────────
 
 /// The on-disk dir record size (256 bytes; the golden-offset oracle).
 pub const DSL_DIR_PHYS_SIZE: usize = 256;
@@ -517,6 +648,53 @@ mod tests {
     }
 
     #[test]
+    fn zfs_bookmark_phys_is_96_bytes() {
+        assert_eq!(core::mem::size_of::<ZfsBookmarkPhys>(), 96);
+        assert_eq!(ZFS_BOOKMARK_PHYS_SIZE, 96);
+    }
+
+    #[test]
+    fn zfs_bookmark_phys_field_offsets_match_c() {
+        let b = ZfsBookmarkPhys::zeroed();
+        assert_eq!(offset_of(&b, &b.zbm_guid), 0);
+        assert_eq!(offset_of(&b, &b.zbm_creation_txg), 8);
+        assert_eq!(offset_of(&b, &b.zbm_creation_time), 16);
+        assert_eq!(offset_of(&b, &b.zbm_redaction_obj), 24);
+        assert_eq!(offset_of(&b, &b.zbm_flags), 32);
+        assert_eq!(offset_of(&b, &b.zbm_referenced_bytes_refd), 40);
+        assert_eq!(offset_of(&b, &b.zbm_compressed_bytes_refd), 48);
+        assert_eq!(offset_of(&b, &b.zbm_uncompressed_bytes_refd), 56);
+        assert_eq!(offset_of(&b, &b.zbm_referenced_freed_before_next_snap), 64);
+        assert_eq!(offset_of(&b, &b.zbm_compressed_freed_before_next_snap), 72);
+        assert_eq!(
+            offset_of(&b, &b.zbm_uncompressed_freed_before_next_snap),
+            80
+        );
+        assert_eq!(offset_of(&b, &b.zbm_ivset_guid), 88);
+    }
+
+    #[test]
+    fn zfs_bookmark_phys_roundtrip_is_byte_identical() {
+        let mut b = ZfsBookmarkPhys::zeroed();
+        b.zbm_guid = 0xdeadbeefcafe;
+        b.zbm_creation_txg = 1234;
+        b.zbm_creation_time = 0x0102_0304_0506_0708;
+        b.zbm_redaction_obj = 56;
+        b.zbm_flags = ZBM_FLAG_SNAPSHOT_EXISTS;
+        b.zbm_referenced_bytes_refd = 1;
+        b.zbm_compressed_bytes_refd = 2;
+        b.zbm_uncompressed_bytes_refd = 3;
+        b.zbm_referenced_freed_before_next_snap = 4;
+        b.zbm_compressed_freed_before_next_snap = 5;
+        b.zbm_uncompressed_freed_before_next_snap = 6;
+        b.zbm_ivset_guid = 7;
+        let bytes = b.to_bytes();
+        assert_eq!(bytes.len(), ZFS_BOOKMARK_PHYS_SIZE);
+        let back = ZfsBookmarkPhys::from_bytes(&bytes);
+        assert_eq!(back, b);
+    }
+
+    #[test]
     fn byteswap_is_an_involution() {
         let mut d = DslDatasetPhys::zeroed();
         d.ds_dir_obj = 0x0102_0304_0506_0708;
@@ -532,5 +710,13 @@ mod tests {
         dd.byteswap();
         dd.byteswap();
         assert_eq!(dd, orig);
+
+        let mut b = ZfsBookmarkPhys::zeroed();
+        b.zbm_guid = 0x0102_0304_0506_0708;
+        b.zbm_ivset_guid = 0xa5a5_a5a5_a5a5_a5a5;
+        let orig = b;
+        b.byteswap();
+        b.byteswap();
+        assert_eq!(b, orig);
     }
 }

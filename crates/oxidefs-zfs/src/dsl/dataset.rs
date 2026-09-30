@@ -43,8 +43,8 @@ use crate::resume::ResumeToken;
 use crate::zil::Zilog;
 
 use super::abi::{
-    DslDatasetHeader, DslDatasetPhys, DslDirPhys, DD_USED_CHILD, DD_USED_REFRSRV, DD_USED_SNAP,
-    DSL_DATASET_HEADER_SIZE,
+    DslDatasetHeader, DslDatasetPhys, DslDirPhys, ZfsBookmarkPhys, DD_USED_CHILD, DD_USED_REFRSRV,
+    DD_USED_SNAP, DSL_DATASET_HEADER_SIZE, ZFS_BOOKMARK_PHYS_SIZE,
 };
 use super::deadlist::Deadlist;
 use super::feature::{feature_desc, SpaFeature, SpaFeatureType};
@@ -89,6 +89,11 @@ pub struct DslDataset {
     /// Snapshot names: `name → snapshot dsobj` (C `ds_snapnames` ZAP;
     /// MVP: the header extras).
     pub snapnames: BTreeMap<String, u64>,
+    /// Named bookmarks: `name → bookmark record` (C `ds_bookmarks` ZAP of
+    /// `zfs_bookmark_phys_t`; K6-8). MVP: the header extras (the C ZAP is a
+    /// separate MOS object; the MVP keeps it inline in block 0, the same way
+    /// as `snapnames`).
+    pub bookmarks: BTreeMap<String, ZfsBookmarkPhys>,
     /// The deadlist (C `ds_deadlist`; MVP: the header extras).
     pub deadlist: Deadlist,
     /// The active per-dataset features (C `ds->ds_feature[f]`, loaded from
@@ -149,6 +154,7 @@ impl DslDataset {
             props: DslProps::new(),
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
+            bookmarks: BTreeMap::new(),
             deadlist: Deadlist::new(),
             features: BTreeMap::new(),
             origin_name: String::new(),
@@ -313,6 +319,55 @@ impl DslDataset {
         self.snapnames.remove(name)
     }
 
+    // -- bookmark ops (K6-8; C `dsl_bookmark.c`) ---------------------------
+
+    /// `dsl_bookmark_set_phys` (`dsl_bookmark.c:345`) — the plain-bookmark
+    /// subset: the record names the snapshot it points at (guid, birth txg,
+    /// creation time); the redaction / written-size / `ivset` fields stay
+    /// zero (C sets them only in the `BOOKMARK_WRITTEN` / redaction branches
+    /// this MVP defers).
+    #[must_use]
+    pub fn set_bookmark_phys(snap: &DslDataset) -> ZfsBookmarkPhys {
+        let mut b = ZfsBookmarkPhys::zeroed();
+        b.zbm_guid = snap.ds.ds_guid;
+        b.zbm_creation_txg = snap.ds.ds_creation_txg;
+        b.zbm_creation_time = snap.ds.ds_creation_time;
+        b
+    }
+
+    /// `dsl_bookmark_create_sync_impl_snap` (`dsl_bookmark.c:441`) — record a
+    /// plain bookmark `name` pointing at snapshot `snap`. A later call with
+    /// the same name overwrites it (C rewrites the ZAP entry).
+    pub fn create_bookmark(&mut self, name: String, snap: &DslDataset) {
+        self.bookmarks.insert(name, Self::set_bookmark_phys(snap));
+    }
+
+    /// `dsl_bookmark_lookup_impl` — the bookmark `name`, if present.
+    #[must_use]
+    pub fn bookmark(&self, name: &str) -> Option<&ZfsBookmarkPhys> {
+        self.bookmarks.get(name)
+    }
+
+    /// Whether a bookmark `name` exists (C `dsl_bookmark_lookup_impl` hit).
+    #[must_use]
+    pub fn has_bookmark(&self, name: &str) -> bool {
+        self.bookmarks.contains_key(name)
+    }
+
+    /// `dsl_bookmark_destroy_sync_impl` — drop the bookmark, returning its
+    /// record (and the C `zfs_destroy_bookmark`-style space reclaim is a no-op
+    /// here: a plain bookmark stores no block pointers).
+    pub fn remove_bookmark(&mut self, name: &str) -> Option<ZfsBookmarkPhys> {
+        self.bookmarks.remove(name)
+    }
+
+    /// `dsl_get_bookmarks_impl` — all bookmarks, name-ordered (a `BTreeMap`,
+    /// so already sorted by name).
+    #[must_use]
+    pub fn bookmarks(&self) -> &BTreeMap<String, ZfsBookmarkPhys> {
+        &self.bookmarks
+    }
+
     // -- per-dataset features (K6-9; C dsl_dataset.c / spa_feature.c) ------
 
     /// `dsl_dataset_feature_is_active` — whether `feature` is active on this
@@ -472,7 +527,8 @@ impl DslDataset {
     /// Serialize to the object's block 0 (C `dsl_dataset_hold_obj`'s dnode
     /// bonus, carried in the first block by the MVP): the 768-byte combined
     /// header (phys + dir + ZIL) + the length-prefixed extras (props,
-    /// userholds, snapnames, deadlist), zero-padded to
+    /// userholds, snapnames, deadlist, the volume link, the active features,
+    /// the named bookmarks), zero-padded to
     /// [`DSL_DATASET_BLOCKSIZE`].
     #[must_use]
     pub fn header_bytes(&self) -> Vec<u8> {
@@ -514,8 +570,7 @@ impl DslDataset {
         // image.
         v.extend_from_slice(&self.vol_obj.to_le_bytes());
 
-        // Active features (K6-9): id + value array. Last, so pre-existing
-        // (zero-padded) block-0 images read as an empty feature set.
+        // Active features (K6-9): id + value array.
         v.extend_from_slice(&(self.features.len() as u64).to_le_bytes());
         for (id, values) in &self.features {
             v.extend_from_slice(&(*id).to_le_bytes());
@@ -523,6 +578,17 @@ impl DslDataset {
             for value in values {
                 v.extend_from_slice(&value.to_le_bytes());
             }
+        }
+
+        // Named bookmarks (K6-8): name → the 96-byte `zfs_bookmark_phys_t`
+        // record (a native-POD copy, the same convention as the 768-byte
+        // header). Last, so pre-existing (zero-padded) block-0 images read
+        // as an empty bookmark set.
+        v.extend_from_slice(&(self.bookmarks.len() as u64).to_le_bytes());
+        for (name, record) in &self.bookmarks {
+            v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            v.extend_from_slice(name.as_bytes());
+            v.extend_from_slice(&record.to_bytes());
         }
 
         v.resize(DSL_DATASET_BLOCKSIZE as usize, 0);
@@ -550,6 +616,7 @@ impl DslDataset {
             props: DslProps::new(),
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
+            bookmarks: BTreeMap::new(),
             deadlist: Deadlist::new(),
             features: BTreeMap::new(),
             origin_name: String::new(),
@@ -633,7 +700,7 @@ impl DslDataset {
     }
 
     /// Parse the extras section (props / userholds / snapnames / deadlist /
-    /// the volume link / the active features).
+    /// the volume link / the active features / the named bookmarks).
     fn deserialize_extras(&mut self, bytes: &[u8]) -> OxideResult<()> {
         let mut r = Reader::new(bytes)?;
 
@@ -674,6 +741,14 @@ impl DslDataset {
                 values.push(r.u64()?);
             }
             self.features.insert(id, values);
+        }
+
+        // Named bookmarks (K6-8): a zero-padded pre-K6-8 image reads as an
+        // empty set.
+        for _ in 0..r.u64()? {
+            let name = r.string()?;
+            let record = ZfsBookmarkPhys::from_bytes(r.take(ZFS_BOOKMARK_PHYS_SIZE)?);
+            self.bookmarks.insert(name, record);
         }
         Ok(())
     }
@@ -865,6 +940,122 @@ mod tests {
         assert_eq!(d.snap_remove("s1"), Some(11));
         assert!(d.snap_lookup("s1").is_none());
         assert_eq!(d.snap_remove("s1"), None);
+    }
+
+    #[test]
+    fn set_bookmark_phys_populates_snapshot_identity() {
+        // A snapshot dataset carries its identity; the bookmark record names it
+        // (guid / birth txg / creation time) and nothing else is set.
+        let snap = ds("tank/a@s1");
+        let b = DslDataset::set_bookmark_phys(&snap);
+        assert_eq!(b.zbm_guid, snap.ds.ds_guid);
+        assert_eq!(b.zbm_creation_txg, snap.ds.ds_creation_txg);
+        assert_eq!(b.zbm_creation_time, snap.ds.ds_creation_time);
+        // A plain bookmark: no redaction object, no flags, no written-size
+        // metadata, no ivset.
+        assert_eq!(b.zbm_redaction_obj, 0);
+        assert_eq!(b.zbm_flags, 0);
+        assert_eq!(b.zbm_referenced_bytes_refd, 0);
+        assert_eq!(b.zbm_compressed_bytes_refd, 0);
+        assert_eq!(b.zbm_uncompressed_bytes_refd, 0);
+        assert_eq!(b.zbm_referenced_freed_before_next_snap, 0);
+        assert_eq!(b.zbm_compressed_freed_before_next_snap, 0);
+        assert_eq!(b.zbm_uncompressed_freed_before_next_snap, 0);
+        assert_eq!(b.zbm_ivset_guid, 0);
+    }
+
+    #[test]
+    fn bookmark_create_lookup_has_remove() {
+        let snap = ds("tank/a@s1");
+        let mut d = ds("tank/a");
+        assert!(!d.has_bookmark("bm1"));
+        assert_eq!(d.bookmark("bm1"), None);
+
+        d.create_bookmark("bm1".to_string(), &snap);
+        assert!(d.has_bookmark("bm1"));
+        let b = d.bookmark("bm1").expect("present");
+        assert_eq!(b.zbm_guid, snap.ds.ds_guid);
+
+        // A second bookmark; an overwrite replaces the record (C rewrites the
+        // ZAP entry).
+        d.create_bookmark("bm1".to_string(), &snap);
+        d.create_bookmark("bm2".to_string(), &snap);
+        assert_eq!(d.bookmarks().len(), 2);
+
+        let removed = d.remove_bookmark("bm1").expect("removed");
+        assert_eq!(removed.zbm_guid, snap.ds.ds_guid);
+        assert!(!d.has_bookmark("bm1"));
+        assert_eq!(d.bookmarks().len(), 1);
+        assert!(d.remove_bookmark("bm1").is_none(), "double-remove is None");
+        assert!(d.remove_bookmark("nope").is_none());
+    }
+
+    #[test]
+    fn bookmarks_listed_sorted_by_name() {
+        let snap = ds("tank/a@s1");
+        let mut d = ds("tank/a");
+        d.create_bookmark("z".to_string(), &snap);
+        d.create_bookmark("a".to_string(), &snap);
+        d.create_bookmark("m".to_string(), &snap);
+        let names: Vec<&str> = d.bookmarks().keys().map(String::as_str).collect();
+        assert_eq!(names, ["a", "m", "z"], "a BTreeMap is name-ordered");
+    }
+
+    #[test]
+    fn header_roundtrip_preserves_bookmarks() {
+        let snap = ds("tank/a@s1");
+        let mut d = ds("tank/data");
+        d.create_bookmark("bk1".to_string(), &snap);
+        d.create_bookmark("bk2".to_string(), &snap);
+        let block = d.header_bytes();
+
+        let d2 = DslDataset::from_block(7, "tank/data".to_string(), &block).unwrap();
+        assert_eq!(d2.bookmarks, d.bookmarks);
+        assert_eq!(d2.bookmarks.len(), 2);
+        // The full round-trip is still byte-identical with bookmarks present.
+        assert_eq!(
+            d2.header_bytes(),
+            block,
+            "the round-trip must be byte-identical"
+        );
+    }
+
+    #[test]
+    fn fresh_dataset_has_empty_bookmarks() {
+        let d = ds("tank/data");
+        assert!(d.bookmarks.is_empty());
+        let block = d.header_bytes();
+        let d2 = DslDataset::from_block(7, "tank/data".to_string(), &block).unwrap();
+        assert!(d2.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn old_block0_image_reads_no_bookmarks() {
+        // Simulate a pre-K6-8 block 0: the same content minus both the
+        // features and the bookmark sections (the old writer never emitted
+        // them), zero-padded to the block size. The new reader reads the zero
+        // counts as empty sets (features AND bookmarks).
+        let bare = ds("tank");
+        let content_end = DSL_DATASET_HEADER_SIZE as usize
+            + 8 // props length
+            + bare.props.serialize().len()
+            + 8 // userholds count
+            + 8 // snapnames count
+            + 8 + bare.deadlist.serialize().len() // deadlist
+            + 8; // vol_obj
+        let mut block = vec![0u8; DSL_DATASET_BLOCKSIZE as usize];
+        block[..content_end].copy_from_slice(&bare.header_bytes()[..content_end]);
+
+        let d = DslDataset::from_block(7, "tank".to_string(), &block).unwrap();
+        assert!(
+            d.features.is_empty(),
+            "a pre-K6-9 image carries no features"
+        );
+        assert!(
+            d.bookmarks.is_empty(),
+            "a pre-K6-8 image carries no bookmarks"
+        );
+        assert_eq!(d.vol_obj, 0);
     }
 
     #[test]
@@ -1098,30 +1289,5 @@ mod tests {
             block,
             "the round-trip must be byte-identical"
         );
-    }
-
-    #[test]
-    fn old_block0_image_reads_no_features() {
-        // Simulate a pre-K6-9 block 0: the same content minus the features
-        // section (which the old writer never emitted), zero-padded to the
-        // block size. The new reader must read the zero count as an empty
-        // feature set.
-        let bare = ds("tank");
-        let content_end = DSL_DATASET_HEADER_SIZE as usize
-            + 8 // props length
-            + bare.props.serialize().len()
-            + 8 // userholds count
-            + 8 // snapnames count
-            + 8 + bare.deadlist.serialize().len() // deadlist
-            + 8; // vol_obj
-        let mut block = vec![0u8; DSL_DATASET_BLOCKSIZE as usize];
-        block[..content_end].copy_from_slice(&bare.header_bytes()[..content_end]);
-
-        let d = DslDataset::from_block(7, "tank".to_string(), &block).unwrap();
-        assert!(
-            d.features.is_empty(),
-            "a pre-K6-9 image carries no features"
-        );
-        assert_eq!(d.vol_obj, 0);
     }
 }
