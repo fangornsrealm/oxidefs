@@ -546,6 +546,113 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_preserves_spill_block() {
+        use crate::dmu::dnode::{dnode_flags, ot, SPILL_BLKID};
+
+        let a = arc();
+        let d = dev();
+        // Source: an SA object — a dnode with a block size, no data blocks,
+        // and the spill block holding the system-attribute values.
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.create_object(1, DBLKSZ, ot::SA, ot::NONE, &[], TXG, &d)
+            .expect("create_object");
+        let spill_data: Vec<u8> = (0..DBLKSZ as usize).map(|i| (i % 251) as u8).collect();
+        src.write_spill(1, DBLKSZ, &spill_data, TXG, &a, &d)
+            .expect("write_spill");
+
+        let bytes = capture_send(src, &a, &d, &SendBegin::default());
+        let target = receive_into(bytes.clone(), &a, &d).expect("receive");
+
+        // The target's object carries the spill blkptr flag, and the spill
+        // block read back through the ARC is byte-identical.
+        let dn = target.dnode(1).expect("dnode");
+        let dnp = dn.phys();
+        assert_ne!(
+            dnp.dn_flags & dnode_flags::SPILL_BLKPTR,
+            0,
+            "target object carries DNODE_FLAG_SPILL_BLKPTR"
+        );
+        let spill_bp = dnp.spill();
+        let got = a
+            .read(dn.bookmark(0, SPILL_BLKID), &spill_bp, TXG, &d)
+            .expect("read spill");
+        assert_eq!(got, spill_data, "spill block content preserved");
+
+        // Re-send the target and confirm the stream is byte-identical.
+        let rebytes = capture_send(target, &a, &d, &SendBegin::default());
+        assert_eq!(
+            rebytes, bytes,
+            "re-send of the received target is identical"
+        );
+    }
+
+    #[test]
+    fn roundtrip_preserves_embedded_block() {
+        use crate::compress::ZioCompress;
+        use crate::dmu::dnode::ot;
+        use oxidefs_core::cabi::DMU_BACKUP_FEATURE_EMBED_DATA;
+
+        let a = arc();
+        let d = dev();
+        // Source: a plain-file object whose block 0 is an **embedded** block
+        // (etype DATA, uncompressed, a 94-byte inline payload) — the case C
+        // sends as `DRR_WRITE_EMBEDDED` once the sender advertises the
+        // `EMBED_DATA` feature (C `send_do_embed`).
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.create_object(1, DBLKSZ, ot::PLAIN_FILE_CONTENTS, ot::NONE, &[], TXG, &d)
+            .expect("create_object");
+        let lsize = 512u64;
+        let psize = 94u64; // ≤ 112 (BPE_PAYLOAD_SIZE), not 8-aligned
+        let data: Vec<u8> = (0..psize as usize).map(|i| (i * 3 + 1) as u8).collect();
+        src.write_embedded(
+            1,
+            0,
+            0, // etype: BP_EMBEDDED_TYPE_DATA
+            ZioCompress::Off.as_u8(),
+            lsize,
+            psize,
+            &data,
+            TXG,
+            &d,
+        )
+        .expect("write_embedded");
+
+        let begin = SendBegin {
+            featureflags: DMU_BACKUP_FEATURE_EMBED_DATA,
+            ..SendBegin::default()
+        };
+        let bytes = capture_send(src, &a, &d, &begin);
+        let target = receive_into(bytes.clone(), &a, &d).expect("receive");
+
+        // The target's block 0 is an embedded block with the same etype,
+        // compression, sizes, and inline payload.
+        let dn = target.dnode(1).expect("dnode");
+        let bp = dn.block(0, 0).expect("embedded block present");
+        assert!(bp.is_embedded(), "block 0 is embedded on the target");
+        assert_eq!(bp.checksum, 0, "etype DATA preserved");
+        assert_eq!(
+            bp.compress,
+            ZioCompress::Off.as_u8(),
+            "compression preserved"
+        );
+        let raw = bp.to_raw();
+        assert_eq!(raw.bpe_lsize(), lsize, "embedded lsize preserved");
+        assert_eq!(raw.bpe_psize(), psize, "embedded psize preserved");
+        assert_eq!(
+            &raw.bpe_payload()[..psize as usize],
+            &data[..],
+            "embedded payload preserved"
+        );
+
+        // Re-send the target and confirm the stream is byte-identical.
+        let rebytes = capture_send(target, &a, &d, &begin);
+        assert_eq!(
+            rebytes, bytes,
+            "re-send of the received target is identical"
+        );
+    }
+
+    #[test]
     fn truncated_stream_is_rejected() {
         let a = arc();
         let d = dev();
@@ -561,6 +668,38 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err, Error::Corrupt, "truncated stream maps to Corrupt");
+    }
+
+    #[test]
+    fn checksum_mismatch_is_rejected() {
+        let a = arc();
+        let d = dev();
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.write(5, 0, vec![0x22u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w0");
+        let mut bytes = capture_send(src, &a, &d, &SendBegin::default());
+        // Corrupt one byte in the first body record's checksummed head. BEGIN
+        // occupies the first 312 bytes (zero payload), so the first body
+        // record's header starts at byte 312; its fletcher-4 head is
+        // `[320, 592)`. A flip there makes the reader's running state diverge
+        // from the record's stored checksum (C `dmu_recv_parse_checksum`
+        // → `ECKSUM`), aborting the receive before any object is replayed.
+        let corrupt = DmuReplayRecord::SIZE + 24;
+        assert!(
+            corrupt < bytes.len(),
+            "stream long enough to corrupt a body record"
+        );
+        bytes[corrupt] ^= 0xFF;
+
+        let err = match receive_into(bytes, &a, &d) {
+            Ok(_) => panic!("a checksum-mismatched stream must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err,
+            Error::Corrupt,
+            "checksum mismatch maps to Corrupt (C ECKSUM parity)"
+        );
     }
 
     #[test]
