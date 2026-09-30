@@ -35,8 +35,12 @@
 #
 # `--replicate` requires a `@snap` target ("Unsupported flag with filesystem
 # or bookmark" on a bare filesystem). The oxide branch is a documented SKIP:
-# the engine has no incremental send/receive (K6-13/K5); the CLI pins the
-# refusal instead.
+# the engine has no incremental *receive* (K5/K6-5/6: replaying a delta into an
+# existing dataset), so the full send→receive round-trip cannot run. The
+# `--from` *send* half is now implemented (K6-13 send side) and is pinned by
+# the CLI (`incremental_send_from_snapshot_produces_delta`, the
+# `send_error_texts` missing-snapshot / cross-head pins) plus the engine and
+# send.rs unit tests; cross-backend receive is K8a-gated (ZPL layout).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 DS="$POOL/isrc"
@@ -118,7 +122,7 @@ if [ "$BACKEND" = zfs ]; then
 
 elif [ "$BACKEND" = oxide ]; then
     printf 'X02 [oxide]\n'
-    skip 'engine incremental send/receive not implemented (K6-13/K5: from-snapshot anchor + the -i walk); the CLI pins the refusal (cannot send ... incremental send from ... is not supported yet)'
+    skip 'incremental receive not implemented (K5/K6-5/6); the `--from` send half now works (K6-13 send side, pinned by the CLI + engine + send.rs unit tests) — cross-backend receive is K8a-gated'
 
 else
     fail "X02: unknown BACKEND $BACKEND"

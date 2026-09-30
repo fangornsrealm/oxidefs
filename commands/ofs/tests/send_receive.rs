@@ -44,8 +44,10 @@ fn ofs_stdin(dir: &Path, args: &[&str], stream: &[u8]) -> Output {
     child.wait_with_output().expect("wait for ofs")
 }
 
-/// A formatted source dataset `tank/data` (payload written + ZIL-clean),
-/// plus an unformatted `tank/plain` for the send-refusal case.
+/// A formatted source dataset `tank/data` (payload written + ZIL-clean), an
+/// unformatted `tank/plain` for the send-refusal case, a cross-head
+/// `tank/other`, the base snapshots `tank/data@base` / `tank/other@base`, and
+/// a post-snapshot modification (so the `--from` delta carries one newer block).
 fn make_source(dir: &Path) -> Vec<u8> {
     let payload: Vec<u8> = (0..4096 * 3).map(|i| (i % 251) as u8).collect();
     {
@@ -54,23 +56,57 @@ fn make_source(dir: &Path) -> Vec<u8> {
             .expect("create dataset");
         pool.create_dataset("plain", Txg::MINIMUM)
             .expect("create unformatted dataset");
+        pool.create_dataset("other", Txg::MINIMUM)
+            .expect("create cross-head dataset");
     }
-    let mut zfs = engine::zpl_create(dir, "tank/data", VDEV_SIZE, Txg::MINIMUM).expect("format");
-    let f = zfs
-        .create(
-            engine::ZFS_ROOT_OBJECT,
-            b"f",
-            Txg::MINIMUM,
+    {
+        let mut zfs =
+            engine::zpl_create(dir, "tank/data", VDEV_SIZE, Txg::MINIMUM).expect("format");
+        let f = zfs
+            .create(
+                engine::ZFS_ROOT_OBJECT,
+                b"f",
+                Txg::MINIMUM,
+                engine::FIXED_NOW,
+                0,
+                0,
+                0o644,
+            )
+            .expect("create file");
+        zfs.write(f, 0, &payload, Txg::MINIMUM, engine::FIXED_NOW)
+            .expect("write");
+        zfs.fsync(f, Txg::MINIMUM).expect("fsync");
+        zfs.sync(Txg::MINIMUM).expect("sync (ZIL-clean)");
+    }
+    // Base snapshots: the `--from` anchors. `tank/data@base` is the same-head
+    // delta anchor; `tank/other@base` is a cross-head snapshot (refused).
+    {
+        let mut pool = Pool::open(dir, "tank", Txg::MINIMUM).expect("open pool");
+        pool.snapshot("tank/data", "base", Txg::MINIMUM)
+            .expect("snap data@base");
+        pool.snapshot("tank/other", "base", Txg::MINIMUM)
+            .expect("snap other@base");
+    }
+    // A post-snapshot modification at a later txg: the `--from` delta carries
+    // this newer block (born after the snapshot); the full stream carries both
+    // the base blocks and the delta block.
+    const TXG2: Txg = Txg::from_u64(2);
+    {
+        let mut zfs = engine::zpl_mount(dir, "tank/data", Txg::MINIMUM).expect("remount");
+        let f = zfs
+            .lookup(engine::ZFS_ROOT_OBJECT, b"f", Txg::MINIMUM)
+            .expect("lookup");
+        zfs.write(
+            f,
+            payload.len() as u64,
+            b"delta-bytes",
+            TXG2,
             engine::FIXED_NOW,
-            0,
-            0,
-            0o644,
         )
-        .expect("create file");
-    zfs.write(f, 0, &payload, Txg::MINIMUM, engine::FIXED_NOW)
-        .expect("write");
-    zfs.fsync(f, Txg::MINIMUM).expect("fsync");
-    zfs.sync(Txg::MINIMUM).expect("sync (ZIL-clean)");
+        .expect("delta write");
+        zfs.fsync(f, TXG2).expect("delta fsync");
+        zfs.sync(TXG2).expect("delta sync (ZIL-clean)");
+    }
     payload
 }
 
@@ -229,6 +265,68 @@ fn send_o_file_receive_i_file_roundtrip() {
 }
 
 #[test]
+fn incremental_send_from_snapshot_produces_delta() {
+    // K6-13: `ofs send <ds> --from <ds>@<snap>` drives a real birth-gated
+    // delta (C `zfs send -i`): the same-head anchor is accepted, the stream
+    // is a valid `BEGIN … END` carrying the ancestor guid, and the delta is
+    // smaller than the full stream (pre-snapshot blocks are dropped).
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    make_source(dir);
+
+    let full = dir.join("full.bin");
+    let full_s = full.to_string_lossy().into_owned();
+    let full_send = ofs(dir, &["send", "tank/data", "-o", &full_s]);
+    assert_eq!(
+        full_send.status.code(),
+        Some(0),
+        "full send stderr: {:?}",
+        String::from_utf8_lossy(&full_send.stderr),
+    );
+    assert!(full_send.stderr.is_empty(), "full send silent");
+    let full_len = std::fs::read(&full).expect("full stream file").len();
+
+    let delta = dir.join("delta.bin");
+    let delta_s = delta.to_string_lossy().into_owned();
+    let delta_send = ofs(
+        dir,
+        &[
+            "send",
+            "tank/data",
+            "--from",
+            "tank/data@base",
+            "-o",
+            &delta_s,
+        ],
+    );
+    assert_eq!(
+        delta_send.status.code(),
+        Some(0),
+        "delta send stderr: {:?}",
+        String::from_utf8_lossy(&delta_send.stderr),
+    );
+    assert!(delta_send.stderr.is_empty(), "delta send silent");
+    let delta_bytes = std::fs::read(&delta).expect("delta stream file");
+    let delta_len = delta_bytes.len();
+
+    assert!(delta_len > 0, "delta non-empty");
+    assert!(
+        delta_len < full_len,
+        "delta ({delta_len} bytes) < full ({full_len} bytes) — pre-snapshot blocks dropped",
+    );
+
+    // The delta's `DRR_BEGIN` carries a nonzero ancestor guid (`drr_fromguid`
+    // = the from-snapshot's guid). File offset 48 = the 8-byte record header
+    // + `drr_fromguid` at `#[repr(C)]` offset 40 in `DrrBegin` (verified
+    // against `drr_union_write` and the 312-byte record layout).
+    let fromguid = u64::from_le_bytes(delta_bytes[48..56].try_into().unwrap());
+    assert!(
+        fromguid != 0,
+        "delta carries the ancestor guid, got {fromguid}"
+    );
+}
+
+#[test]
 fn receive_stream_larger_than_eight_mib_roundtrips() {
     // Regression (2026-09-30): the receive target's region must be sized to
     // the pool (C: receive capacity is bounded by the pool), not a hardcoded
@@ -376,10 +474,18 @@ fn send_error_texts() {
         "cannot resume send: resuming from a token is not supported yet",
     );
 
-    // Incremental send is not supported yet.
+    // A missing from-snapshot is the C `zfs_open` failure class (existence
+    // is checked before the same-head test, mirroring C).
     expect_fail(
-        &ofs(dir, &["send", "tank/data", "--from", "tank/data@base"]),
-        "cannot send 'tank/data': incremental send from 'tank/data@base' is not supported yet",
+        &ofs(dir, &["send", "tank/data", "--from", "tank/data@nosuch"]),
+        "cannot send 'tank/data': dataset does not exist",
+    );
+
+    // A cross-head anchor is refused (C `snapshot_is_before` failure, aux
+    // `not an earlier snapshot from the same fs`).
+    expect_fail(
+        &ofs(dir, &["send", "tank/data", "--from", "tank/other@base"]),
+        "cannot send 'tank/data': not an earlier snapshot from the same fs",
     );
 
     // An unformatted dataset cannot be sent (C `operation not supported`).

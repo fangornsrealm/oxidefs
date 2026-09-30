@@ -325,22 +325,32 @@ impl Pool {
 
     // -- send / receive (K6-10, C `zfs send` / `zfs receive`) -------------
 
-    /// `zfs send` driver (C `libzfs_sendrecv`'s full path): mount the dataset
+    /// `zfs send` driver (C `libzfs_sendrecv`'s send path): mount the dataset
     /// (ZIL-clean — the send precondition), then walk its objects in ascending
     /// id order and emit the `BEGIN … END` replay stream to `fd` over `io`.
+    ///
+    /// With `from` set (`-i from`), the stream is a birth-gated delta against
+    /// that snapshot (C `zfs send -i`): `from` must name an earlier snapshot
+    /// of this head (C `snapshot_is_before`); the ancestor guid and the
+    /// sender-internal birth gate (`dsc_fromtxg`) come from the snapshot's
+    /// `ds_guid` / `ds_creation_txg`.
     ///
     /// The recovered `io` is returned so the caller (a test's [`MemFdIo`], or
     /// the CLI's real descriptor) can read the captured stream back.
     ///
     /// # Errors
     ///
-    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::DatasetNotFound`] — no such dataset, or a missing
+    ///   `from`-snapshot;
+    /// - [`Error::Other`] — the `from` anchor is not an earlier snapshot of
+    ///   the same filesystem (C `not an earlier snapshot from the same fs`);
     /// - [`Error::NotSupported`] — not a filesystem, or unformatted (no data
     ///   plane to send);
     /// - the mapped send error (a backend failure, an unreadable object).
     pub fn send<Io: FdIo>(
         &mut self,
         name: &str,
+        from: Option<&str>,
         txg: Txg,
         io: Io,
         fd: u64,
@@ -360,6 +370,33 @@ impl Pool {
             return Err(Error::NotSupported);
         }
 
+        // Incremental (`-i from`): resolve the anchor to the ancestor guid +
+        // the sender-internal birth gate (C `zfs_send_one_cb_impl` →
+        // `snapshot_is_before`; `dsc_fromtxg = ancestor_zb.zbm_creation_txg`).
+        // `from` must name an earlier snapshot of THIS head; a different head
+        // is cross-fs, a missing snapshot is `DatasetNotFound` (existence is
+        // checked before the same-head test, mirroring C's `zfs_open` then
+        // `snapshot_is_before`).
+        let (fromguid, from_txg) = match from {
+            None => (0, 0),
+            Some(from_name) => {
+                let from_full = self.pool.resolve_name(from_name)?;
+                let (from_head, _tag) = from_full.rsplit_once('@').ok_or_else(|| {
+                    Error::Other("not an earlier snapshot from the same fs".to_string())
+                })?;
+                let snap = self
+                    .pool
+                    .dataset_by_name(&from_full)
+                    .ok_or(Error::DatasetNotFound)?;
+                if from_head != full {
+                    return Err(Error::Other(
+                        "not an earlier snapshot from the same fs".to_string(),
+                    ));
+                }
+                (snap.ds.ds_guid, snap.ds.ds_creation_txg)
+            }
+        };
+
         // Mount (ZIL-clean) the dataset, then drive the send over `io`.
         let zfs = zpl_mount(root, &full, txg)?;
         let begin = SendBegin {
@@ -370,7 +407,8 @@ impl Pool {
                 0
             },
             toguid: ds.ds.ds_guid,
-            fromguid: 0,
+            fromguid,
+            from_txg,
             creation_time: ds.ds.ds_creation_time,
             toname: full,
             is_snapshot: false,
@@ -1451,7 +1489,9 @@ mod tests {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
-            let io = pool.send("tank/data", TXG, io, FD, false).expect("send");
+            let io = pool
+                .send("tank/data", None, TXG, io, FD, false)
+                .expect("send");
             io.written(FD)
         };
         assert!(!bytes.is_empty());
@@ -1507,7 +1547,9 @@ mod tests {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
-            let io = pool.send("tank/data", TXG, io, FD, false).expect("send");
+            let io = pool
+                .send("tank/data", None, TXG, io, FD, false)
+                .expect("send");
             let bytes = io.written(FD);
 
             let io = MemFdIo::new();
@@ -1540,7 +1582,9 @@ mod tests {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
-            let io = pool.send("tank/data", TXG, io, FD, true).expect("send");
+            let io = pool
+                .send("tank/data", None, TXG, io, FD, true)
+                .expect("send");
             let bytes = io.written(FD);
 
             let io = MemFdIo::new();
@@ -1554,6 +1598,97 @@ mod tests {
                 .dataset("tank/copy")
                 .expect("ds")
                 .has_resume_receive_state());
+        }
+    }
+
+    // -- K6-13: engine incremental send (`-i from`) -------------------------
+
+    /// K6-13: `Pool::send(.., Some(from), ..)` drives a real birth-gated delta.
+    /// The anchor must be an earlier snapshot of the same head; the stream is a
+    /// valid `BEGIN … END` carrying the ancestor guid, keeps only the blocks
+    /// born after the snapshot (smaller than the full send), and a cross-head
+    /// anchor is refused (C `not an earlier snapshot from the same fs`).
+    #[test]
+    fn incremental_send_from_snapshot_engine() {
+        use oxidefs_kernel::fdio::MemFdIo;
+        const FD: u64 = 7;
+        const TXG2: Txg = Txg::from_u64(2);
+
+        let root = temp_root("eng_k613_send");
+        let root = root.path();
+        make_source_dataset(root); // base state, written + synced at TXG
+
+        // A from-snapshot at TXG, then a modification at a later txg (new
+        // blocks born after the snapshot).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.snapshot("tank/data", "base", TXG).expect("snap base");
+        }
+        {
+            let mut zfs = zpl_mount(root, "tank/data", TXG).expect("mount");
+            let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("file");
+            zfs.write(f, 3 * 4096, b"delta-bytes", TXG2, FIXED_NOW)
+                .expect("after");
+            zfs.fsync(f, TXG2).expect("fsync");
+            zfs.sync(TXG2).expect("sync"); // ZIL-clean
+        }
+
+        // The full send: every block (base + delta).
+        let full = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool
+                .send("tank/data", None, TXG, io, FD, false)
+                .expect("full");
+            io.written(FD)
+        };
+
+        // The delta send: only the blocks born after the snapshot.
+        let delta = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool
+                .send("tank/data", Some("tank/data@base"), TXG, io, FD, false)
+                .expect("delta");
+            io.written(FD)
+        };
+
+        assert!(!delta.is_empty(), "delta is non-empty");
+        assert!(
+            delta.len() < full.len(),
+            "delta ({} bytes) < full ({} bytes) — pre-snapshot blocks dropped",
+            delta.len(),
+            full.len()
+        );
+
+        // The delta's BEGIN record carries a nonzero ancestor guid.
+        {
+            let io = MemFdIo::new();
+            io.register(FD, delta.clone());
+            let mut r = StreamReader::new(io, FD);
+            let rec = r.next_record().expect("delta BEGIN").expect("a record");
+            assert_eq!(rec.header.drr_type, 0, "first record is DRR_BEGIN");
+            let b = rec.header.as_drr_begin();
+            assert!(b.drr_fromguid != 0, "delta carries the ancestor guid");
+        }
+
+        // A cross-head anchor is refused (C `not an earlier snapshot…`).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.create_dataset("other", TXG).expect("other");
+            pool.snapshot("tank/other", "base", TXG)
+                .expect("snap other");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let err = pool
+                .send("tank/data", Some("tank/other@base"), TXG, io, FD, false)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                Error::Other("not an earlier snapshot from the same fs".to_string())
+            );
         }
     }
 }

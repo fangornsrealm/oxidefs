@@ -197,7 +197,7 @@ run_cross() {
     #   zfs→oxide: `zfs send` rc0 → `ofs receive --target` rc1 —
     #               "cannot receive '<t>': invalid argument".
     printf 'SKIP  X01 cross (oxide->zfs + zfs->oxide): cross-backend ZPL divergence (K8a) — see rationale above\n'
-    printf 'SKIP  X02 cross: cross-backend ZPL divergence (K8a) + engine incremental unimplemented (K6-13/K5)\n'
+    printf 'SKIP  X02 cross: cross-backend ZPL divergence (K8a) + engine incremental *receive* unimplemented (K5/K6-5/6); the `--from` *send* half is implemented (K6-13 send side)\n'
     printf 'SKIP  X03 cross: cross-backend ZPL divergence (K8a) + engine raw/replicate unimplemented (K6-13/K5)\n'
     printf 'SKIP  X04 cross: cross-backend ZPL divergence (K8a) + engine resume unimplemented (K6-13/K5)\n'
     record cross X01 SKIP

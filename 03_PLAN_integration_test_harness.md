@@ -201,7 +201,10 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
     state (a non-matching-GUID target silently no-ops with rc 0 + a junk
     `@--head--` snapshot) and pins the negative wording (`cannot receive
     incremental stream: destination '…' does not exist`).  Oxide self-SKIPs
-    (engine incremental unimplemented, K6-13/K5; the CLI pins the refusal).
+    (incremental *receive* unimplemented, K5/K6-5/6; the `--from` *send* half
+    is now implemented, K6-13 send side, and is pinned by the CLI
+    `incremental_send_from_snapshot_produces_delta` + the missing-snapshot /
+    cross-head `send_error_texts` pins).
   - **X03** is real on C (`--raw` into a fresh target; `--replicate @s1` into
     a fresh target with the snapshot carried — `--replicate` without `@snap`
     is invalid in C).  Oxide self-SKIPs (engine raw/replicate unimplemented,

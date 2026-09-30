@@ -58,11 +58,24 @@ while off < len(data):
         u = off + 8
         obj, otype, blksz = struct.unpack_from("<QII", data, u)
         extra = f" obj={obj} otype={otype} blksz={blksz}"
-    elif t == 3:
+    elif t == 3:  # WRITE
         u = off + 8
         obj = struct.unpack_from("<Q", data, u)[0]
         oset_off, logical = struct.unpack_from("<QQ", data, u + 16)
         extra = f" obj={obj} off={oset_off} logical={logical}"
+    elif t == 4:  # FREE
+        u = off + 8
+        obj, foff, flen = struct.unpack_from("<QQQ", data, u)
+        extra = f" obj={obj} off={foff} len={flen if flen != 0xFFFFFFFFFFFFFFFF else 'END'}"
+    elif t == 2:  # FREEOBJECTS
+        u = off + 8
+        fo, no = struct.unpack_from("<QQ", data, u)
+        extra = f" firstobj={fo} numobjs={no}"
+    elif t == 8:  # WRITE_EMBEDDED
+        u = off + 8
+        obj, eoff = struct.unpack_from("<QQ", data, u)
+        elen = struct.unpack_from("<Q", data, u + 16)[0]
+        extra = f" obj={obj} off={eoff} len={elen}"
     ps = payload_size(t, None, data, off)
     print(f"[{i}] off={off} {name}{extra} payload={ps}")
     off += 8 + UNION + ps

@@ -9,10 +9,34 @@
 //!
 //! ## Scope
 //!
-//! Only the full (non-incremental), non-raw path is implemented here. The
-//! incremental (`-i`), redact, and raw (`-R`) paths are later milestones
-//! (K6-13 / K6-6) and out of scope; the [`StreamWriter`] codec they share is
-//! the K6-2 module.
+//! The full (non-incremental) path and the **incremental send** (`-i`,
+//! birth-gated delta) path are implemented here (K6-13, send side); the
+//! redact and raw (`-R`) paths, and **incremental receive**, are later
+//! milestones and out of scope. The [`StreamWriter`] codec they share is the
+//! K6-2 module.
+//!
+//! ## Incremental send (C `zfs send -i`, `traverse_visitbp`)
+//!
+//! With `SendBegin::from_txg > 0` the stream is a delta against the
+//! from-snapshot (whose `drr_fromguid` is carried in `DRR_BEGIN`). C gates the
+//! traversal on logical birth (`traverse_visitbp`, `dmu_traverse.c`):
+//!
+//! * an **allocated object is included** (a `DRR_OBJECT` + past-EOF `DRR_FREE`
+//!   emitted) only if it was *modified* since the from-snapshot — it carries a
+//!   level-0 data block or a spill block whose logical birth is after
+//!   `from_txg`. Unmodified objects are omitted entirely (no `DRR_OBJECT`);
+//! * each **level-0 data block** is emitted as `DRR_WRITE` / `DRR_WRITE_EMBEDDED`
+//!   only if its logical birth is after `from_txg`; holes are always `DRR_FREE`d;
+//! * a **spill block** is emitted with `DRR_SPILL_UNMODIFIED` when its logical
+//!   birth is at/before `from_txg` (C `zfs_send_unmodified_spill_blocks`, on by
+//!   default).
+//!
+//! `from_txg` is sender-internal (0 = full send): C 2.4.4 does **not** put it
+//! in the `DRR_BEGIN` wire record, only the ancestor `drr_fromguid`. Known
+//! divergence: an object whose *only* change is a dnode-only modification with
+//! no changed level-0/spill block (e.g. inline-ZAP growth) is not detectable
+//! from the oxide blkptr birth model, so it is omitted — C would emit its dnode.
+//! This matches C for every new/modified *data-block* scenario (the X02 case).
 //!
 //! ## Walk order (C `dmu_traverse` / `traverse_dnode`)
 //!
@@ -60,7 +84,7 @@ use oxidefs_kernel::fdio::FdIo;
 
 use crate::arc::ArcCache;
 use crate::ddt::DdtKey as EngineDdtKey;
-use crate::dmu::dnode::zio_err;
+use crate::dmu::dnode::{zio_err, Dnode};
 use crate::dmu::objset::Objset;
 use crate::dmu::phys::DnodePhys;
 use crate::dmu::sendrecv::stream::{StreamError, StreamWriter};
@@ -107,14 +131,15 @@ const DMU_SPILL_BLKID: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 // Send parameters (C `struct dmu_send_params`, the caller-supplied half)
 // ─────────────────────────────────────────────────────────────────────
 
-/// User-supplied parameters for a **full** (non-incremental) `zfs send`
-/// stream — the dataset-identity fields that populate `DRR_BEGIN` and the
-/// feature flags that gate `DRR_WRITE_EMBEDDED` / `DRR_OBJECT` block-size
-/// behaviour (C `create_begin_record` + `dmu_send_get_featureflags`).
+/// User-supplied parameters for a `zfs send` stream (full or incremental) —
+/// the dataset-identity fields that populate `DRR_BEGIN` and the feature flags
+/// that gate `DRR_WRITE_EMBEDDED` / `DRR_OBJECT` block-size behaviour (C
+/// `create_begin_record` + `dmu_send_get_featureflags`).
 ///
-/// Incremental fields (`from` txg / redact book) are out of scope (K6-13);
-/// `fromguid` is the one incremental field C always writes (zero for a full
-/// send), so it is present here.
+/// `from_txg` (0 = full send) is the sender-internal birth gate for an
+/// incremental (`-i`) delta; C 2.4.4 keeps it out of the `DRR_BEGIN` wire
+/// record — only `fromguid` (the ancestor guid) is written. `from_txg` is
+/// derived on the sender as `from_snapshot.ds_creation_txg`.
 #[derive(Debug, Clone)]
 pub struct SendBegin {
     /// `DRR_BEGIN.drr_type` — the object-set type (`dmu_objset_type_t`);
@@ -127,6 +152,12 @@ pub struct SendBegin {
     pub toguid: u64,
     /// `DRR_BEGIN.drr_fromguid` — the ancestor GUID (0 for a full send).
     pub fromguid: u64,
+    /// The incremental birth gate: the from-snapshot's creation txg.
+    /// **Sender-internal only** — `0` means a full (non-incremental) send;
+    /// `> 0` gates objects / level-0 blocks / spill by logical birth (C
+    /// `dsc_fromtxg` = `ancestor_zb.zbm_creation_txg`). Not written to the
+    /// `DRR_BEGIN` wire record (C 2.4.4 keeps it sender-internal).
+    pub from_txg: u64,
     /// `DRR_BEGIN.drr_creation_time` — seconds since the epoch.
     pub creation_time: u64,
     /// The dataset name for `DRR_BEGIN.drr_toname`.
@@ -145,6 +176,7 @@ impl Default for SendBegin {
             featureflags: 0,
             toguid: 0,
             fromguid: 0,
+            from_txg: 0,
             creation_time: 0,
             toname: String::new(),
             is_snapshot: false,
@@ -214,6 +246,8 @@ struct Cookie<'a, Io: FdIo> {
     toguid: u64,
     featureflags: u64,
     maxobj: u64,
+    /// The incremental birth gate (C `dsc_fromtxg`): `0` = full send.
+    from_txg: u64,
     pending: Option<PendingOp>,
     last_data_object: u64,
     last_data_offset: u64,
@@ -513,7 +547,7 @@ impl<'a, Io: FdIo> Cookie<'a, Io> {
         self.flush_pending()?;
 
         let mut drr_flags: u8 = 0;
-        if birth <= 0 {
+        if birth <= self.from_txg {
             drr_flags |= DRR_SPILL_UNMODIFIED;
         }
 
@@ -578,7 +612,31 @@ fn stream_err_to_error(e: StreamError) -> Error {
     }
 }
 
-/// `zfs send` (full, non-incremental, non-raw) driver: walk every object of
+/// `dmu_traverse` incremental inclusion (C `traverse_visitbp`, the
+/// `get_birth_time(td, bp) <= td_min_txg >> skip` rule): is this allocated
+/// object *modified* since `from_txg` — does it carry a level-0 data block or a
+/// spill block whose logical birth is after `from_txg`? A `zfs send -i` delta
+/// omits unmodified objects entirely (no `DRR_OBJECT`); only touched objects
+/// are emitted.
+///
+/// (The oxide blkptr model carries no dnode-level birth, so a dnode-only
+/// modification with no changed level-0/spill block is not detectable here and
+/// is omitted — a documented divergence from C for that class of object.)
+fn object_is_touched(dn: &Dnode, dnp: &DnodePhys, from_txg: u64) -> bool {
+    if (dnp.dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0 && dnp.spill().birth_word[1] > from_txg {
+        return true;
+    }
+    for blkid in 0..=dnp.dn_maxblkid {
+        if let Some(bp) = dn.block(0, blkid) {
+            if !bp.is_hole() && bp.birth_word[1] > from_txg {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `zfs send` (full or incremental, non-raw) driver: walk every object of
 /// `os` in ascending id order and emit the replay stream to `out`.
 ///
 /// # Arguments
@@ -620,10 +678,16 @@ pub fn send_full<Io: FdIo>(
         toguid: begin.toguid,
         featureflags: begin.featureflags,
         maxobj,
+        from_txg: begin.from_txg,
         pending: None,
         last_data_object: 0,
         last_data_offset: 0,
     };
+
+    // Incremental (`-i`): gate objects / blocks / spill on logical birth
+    // (C `dsc_fromtxg = ancestor_zb.zbm_creation_txg`); a full send has
+    // `from_txg == 0` and emits everything (the walk below, unchanged).
+    let incremental = begin.from_txg > 0;
 
     for object_id in 1..maxobj {
         if !allocated.contains(&object_id) {
@@ -640,6 +704,14 @@ pub fn send_full<Io: FdIo>(
         } else {
             os.blocksize()
         };
+
+        // C `dmu_traverse` (incremental): an object appears in the delta only
+        // if it was modified since the from-snapshot (a level-0 data block or a
+        // spill with logical birth after `from_txg`). Unmodified objects are
+        // omitted entirely (no `DRR_OBJECT` / past-EOF `FREE`).
+        if incremental && !object_is_touched(&dn, &dnp, begin.from_txg) {
+            continue;
+        }
 
         // Bonus payload, zero-padded to `P2ROUNDUP(dn_bonuslen, 8)` (C
         // `dump_dnode`; the `DRR_OBJECT` payload size the codec asserts).
@@ -670,29 +742,36 @@ pub fn send_full<Io: FdIo>(
                 // Unallocated (never-written) slot: C does not visit it — no
                 // record.
                 None => {}
-                // A freed block (a retained hole blkptr): DRR_FREE.
+                // A freed block (a retained hole blkptr): DRR_FREE (always).
                 Some(bp) if bp.is_hole() => {
                     cookie.dump_free(object_id, blkid.wrapping_mul(dblksz), dblksz)?
                 }
-                // An embedded block the flags allow to send inline.
-                Some(bp) if send_do_embed(&bp, begin.featureflags) => cookie.dump_write_embedded(
-                    object_id,
-                    blkid.wrapping_mul(dblksz),
-                    dblksz,
-                    &bp,
-                )?,
-                // A real data block: DRR_WRITE (payload read through the ARC).
-                Some(bp) => {
-                    let data = os.read(object_id, blkid, txg, arc, executor)?;
-                    cookie.dump_write(
-                        dnp.dn_type as u32,
-                        object_id,
-                        blkid.wrapping_mul(dblksz),
-                        dblksz,
-                        &bp,
-                        &data,
-                    )?
+                // A block born after `from_txg` (or a full send): WRITE / EMBEDDED.
+                Some(bp) if !incremental || bp.birth_word[1] > begin.from_txg => {
+                    // An embedded block the flags allow to send inline.
+                    if send_do_embed(&bp, begin.featureflags) {
+                        cookie.dump_write_embedded(
+                            object_id,
+                            blkid.wrapping_mul(dblksz),
+                            dblksz,
+                            &bp,
+                        )?;
+                    } else {
+                        // A real data block: DRR_WRITE (payload read through the ARC).
+                        let data = os.read(object_id, blkid, txg, arc, executor)?;
+                        cookie.dump_write(
+                            dnp.dn_type as u32,
+                            object_id,
+                            blkid.wrapping_mul(dblksz),
+                            dblksz,
+                            &bp,
+                            &data,
+                        )?;
+                    }
                 }
+                // A block born at/before `from_txg`: C omits it
+                // (`traverse_visitbp`, its data is already in the base stream).
+                Some(_) => {}
             }
         }
     }
@@ -770,15 +849,28 @@ mod tests {
     /// Run `send_full` over a fresh objset and hand back the (readable)
     /// backend plus the bytes written.
     fn send_and_capture(
-        mut os: Objset,
+        os: Objset,
         arc: &ArcCache,
         dev: &Plain,
         begin: &SendBegin,
     ) -> (MemFdIo, Vec<u8>) {
+        send_and_capture_at(os, arc, dev, begin, TXG)
+    }
+
+    /// `send_and_capture` at an explicit read `txg` (needed to test the
+    /// incremental birth gate: blocks written at distinct txgs, read at the
+    /// latest).
+    fn send_and_capture_at(
+        mut os: Objset,
+        arc: &ArcCache,
+        dev: &Plain,
+        begin: &SendBegin,
+        read_txg: Txg,
+    ) -> (MemFdIo, Vec<u8>) {
         let io = MemFdIo::new();
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
-        send_full(&mut os, arc, TXG, dev, &mut w, begin).expect("send_full");
+        send_full(&mut os, arc, read_txg, dev, &mut w, begin).expect("send_full");
         let io = w.into_inner();
         let bytes = io.written(FD);
         (io, bytes)
@@ -977,6 +1069,130 @@ mod tests {
         assert_eq!(fo_trail.drr_numobjs, 21);
     }
 
+    // ── incremental send (K6-13): the birth gate ──
+
+    #[test]
+    fn incremental_send_gates_blocks_by_birth() {
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let a = arc();
+        let dev = dev();
+        // Object 10: block 0 born at txg 5 (before the from-snapshot), block 1
+        // born at txg 10 (after it). Read at the latest txg (10) so both are
+        // visible; `from_txg` (7) sits between them.
+        let d0 = vec![0x11u8; DBLKSZ as usize];
+        let d1 = vec![0x22u8; DBLKSZ as usize];
+        os.write(10, 0, d0, Txg::from_u64(5), &a, &dev).expect("w0");
+        os.write(10, 1, d1.clone(), Txg::from_u64(10), &a, &dev)
+            .expect("w1");
+
+        let begin = SendBegin {
+            fromguid: 99,
+            from_txg: 7,
+            toname: "tank/stream".to_string(),
+            is_snapshot: false,
+            toguid: 42,
+            ..SendBegin::default()
+        };
+        let (io, _) = send_and_capture_at(os, &a, &dev, &begin, Txg::from_u64(10));
+        let recs = read_stream(io);
+
+        // BEGIN, FREEOBJECTS(1,9), OBJECT(10), FREE(past-EOF), WRITE(block1),
+        // FREEOBJECTS(11,21), END — block 0 (birth 5 <= 7) is dropped.
+        let t = types(&recs);
+        assert_eq!(
+            t,
+            vec![
+                DRR_BEGIN,
+                DRR_FREEOBJECTS,
+                DRR_OBJECT,
+                DRR_FREE,
+                DRR_WRITE,
+                DRR_FREEOBJECTS,
+                DRR_END
+            ]
+        );
+
+        // `drr_fromguid` is the ancestor guid (nonzero for a delta), and the
+        // name carries `@--head--` (a head send, not a snapshot).
+        let b = recs[0].header.as_drr_begin();
+        assert_eq!(b.drr_fromguid, 99);
+        let name: String = b
+            .drr_toname
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|c| *c as u8)
+            .map(|b| b as char)
+            .collect();
+        assert_eq!(name, "tank/stream@--head--");
+
+        // The single WRITE is block 1 (offset DBLKSZ), the later-born block.
+        let w = recs[4].header.as_drr_write();
+        assert_eq!(w.drr_object, 10);
+        assert_eq!(w.drr_offset, DBLKSZ);
+        assert_eq!(w.drr_logical_size, DBLKSZ);
+        assert_eq!(recs[4].payload, d1);
+    }
+
+    #[test]
+    fn incremental_send_omits_unmodified_objects() {
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let a = arc();
+        let dev = dev();
+        // Object 10: a block born at txg 5 (before `from_txg` 7) — unmodified.
+        // Object 20: a block born at txg 10 (after) — modified.
+        os.write(
+            10,
+            0,
+            vec![0x11u8; DBLKSZ as usize],
+            Txg::from_u64(5),
+            &a,
+            &dev,
+        )
+        .expect("w10");
+        let d20 = vec![0x22u8; DBLKSZ as usize];
+        os.write(20, 0, d20.clone(), Txg::from_u64(10), &a, &dev)
+            .expect("w20");
+
+        let begin = SendBegin {
+            fromguid: 7,
+            from_txg: 7,
+            toname: "tank/stream".to_string(),
+            is_snapshot: false,
+            ..SendBegin::default()
+        };
+        let (io, _) = send_and_capture_at(os, &a, &dev, &begin, Txg::from_u64(10));
+        let recs = read_stream(io);
+
+        // Object 10 (unmodified) is omitted entirely — no DRR_OBJECT. Only
+        // object 20 (modified) is emitted:
+        // BEGIN, FREEOBJECTS(1,9), FREEOBJECTS(11,9), OBJECT(20), FREE, WRITE,
+        // FREEOBJECTS(21,11), END.
+        let t = types(&recs);
+        assert_eq!(
+            t,
+            vec![
+                DRR_BEGIN,
+                DRR_FREEOBJECTS,
+                DRR_FREEOBJECTS,
+                DRR_OBJECT,
+                DRR_FREE,
+                DRR_WRITE,
+                DRR_FREEOBJECTS,
+                DRR_END
+            ]
+        );
+
+        // The one OBJECT is object 20 (not 10).
+        let obj = recs[3].header.as_drr_object();
+        assert_eq!(obj.drr_object, 20);
+
+        // The one WRITE is object 20's block 0, payload intact.
+        let w = recs[5].header.as_drr_write();
+        assert_eq!(w.drr_object, 20);
+        assert_eq!(w.drr_offset, 0);
+        assert_eq!(recs[5].payload, d20);
+    }
+
     // ── an SA object with a spill block ──
 
     #[test]
@@ -1092,6 +1308,7 @@ mod tests {
             toguid: 0,
             featureflags: 0,
             maxobj: DNODES_PER_BLOCK,
+            from_txg: 0,
             pending: None,
             last_data_object: 0,
             last_data_offset: 0,
@@ -1159,6 +1376,7 @@ mod tests {
             toguid: 0,
             featureflags: 0,
             maxobj: DNODES_PER_BLOCK,
+            from_txg: 0,
             pending: None,
             last_data_object: 0,
             last_data_offset: 0,
@@ -1227,6 +1445,7 @@ mod tests {
             toguid: 0,
             featureflags: begin.featureflags,
             maxobj: DNODES_PER_BLOCK,
+            from_txg: 0,
             pending: None,
             last_data_object: 0,
             last_data_offset: 0,
@@ -1303,6 +1522,7 @@ mod tests {
             toguid: 0,
             featureflags: 0,
             maxobj: DNODES_PER_BLOCK,
+            from_txg: 0,
             pending: None,
             last_data_object: 0,
             last_data_offset: 0,
@@ -1355,6 +1575,7 @@ mod tests {
             toguid: 0,
             featureflags: 0,
             maxobj: 64, // dnode space: objects 1..63
+            from_txg: 0,
             pending: None,
             last_data_object: 0,
             last_data_offset: 0,

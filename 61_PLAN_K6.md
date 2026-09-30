@@ -83,12 +83,15 @@ compression/etype/lsize/psize + payload (C `dmu_send_embedded_block`). The
 receiver must reconstruct a byte-identical dataset: `list` + file md5s
 identical (X01).
 
-**Incremental send.** Anchored on a snapshot (K5): `drr_begin` carries
-`drr_fromsnap_obj` / `drr_fromsnap_txg` + `drr_fromguid`; only objects/blocks
-whose birth txg is newer than the from-snapshot's txg are replayed — the K5
-birth-gated accounting (`dsl_dataset_block_born/kill`, the seam
-`60_PLAN_K5.md` §2.4.3 keeps open for K6). The receiver requires the
-from-snapshot to exist, else the C parity error (X02).
+**Incremental send.** Anchored on a snapshot: `drr_begin` carries the ancestor
+`drr_fromguid` (C 2.4.4's wire record has **no** `drr_fromsnap_obj`/`_txg`
+— verified against `sys/zfs_ioctl.h:235`; `from_txg` is sender-internal, = the
+from-snapshot's `ds_creation_txg`). Only objects/blocks whose birth txg is newer
+than the from-snapshot's txg are replayed (C `traverse_visitbp` birth gate;
+oxide's blkptr logical-birth analogue). The **send half is implemented**
+(K6-13 send side, X02); the receiver still requires the from-snapshot to exist
+and to be an earlier snapshot of the same head, else the C parity error — and
+incremental *receive* into an existing dataset remains open (K5/K6-5/6).
 
 **Raw send.** `DRR_WRITE_BYREF` (blkptr inlined, no payload),
 `DRR_FREEOBJECTS`/`DRR_OBJECT_RANGE` for holes; **can only be received on the
@@ -410,8 +413,10 @@ Work items:
    discipline; root-only, run last, `timeout`-bounded C commands).
    **K6-12 status (2026-09-30): implemented, full gate green** — the
    same-backend rows are live on both backends (X01/X02/X03/X04 zfs;
-   X01/X04-force oxide; X02/X03 oxide + X04-resume oxide self-SKIP on the
-   K6-13/K5 engine gaps).  The cross rows are recorded SKIPs: live probing
+   X01/X04-force oxide; oxide self-SKIPs: X02 on the missing incremental
+   *receive* (the `--from` *send* half is now implemented, K6-13 send side),
+   X03 on raw/replicate, X04-resume on resume).  The cross rows are
+   recorded SKIPs: live probing
    showed **both** directions fail at the ZPL layer (the DMU stream is
    wire-compatible in both directions, but the dnode/bonus layout diverges —
    C MASTER_NODE SA dnode vs oxide plain layout): oxide→zfs receives (rc 0,
@@ -442,6 +447,15 @@ Work items:
      `receive` even on a fresh pool, despite `FREE` ≈ 63M) — an engine
      space-accounting defect (K5-class follow-up).  The harness payload is
      therefore 4 MiB (X01 oxide already proves that headroom).
+
+   **Superseded (2026-09-30, commit `e9470fe`)**: the "space-accounting
+   defect" was the CLI's hardcoded `ZPL_DEFAULT_SIZE` = 8 MiB target vdev
+   (every receive target was capped at 8 MiB regardless of pool).  Fixed by
+   sizing the target to the pool's vdev (`pool.info().size`); the harness
+   payload is back to **8 MiB** and a CLI regression test
+   (`receive_stream_larger_than_eight_mib_roundtrips`) pins it.  The ~2×
+   in-flight write cost (data + in-band ZIL records, SLOG deferred) is the
+   engine's intended model, not a defect.
 2. **Stream equivalence** (binary-compat check 4,
    `00_PLAN_binary_compatibility.md`): for the same snapshot set,
    same-backend and cross-backend recv converge to **identical `list` +
@@ -470,7 +484,7 @@ Every K6 work item traces to one of these gaps. "Where" is the file/module in
 | K6-10 | Engine verbs + control-plane routing (`Pool::send`/`Pool::receive`; replace the fake `dataset_send`/`dataset_receive` stubs) | stubs return `"sent": true` / a fake `Dataset` row (`oxidefs-fuse/src/control.rs:873/897`); `SendProgress`/`SendSpace` → `NotSupported` | `oxidefs/crates/oxidefs-fuse/src/{engine.rs,control.rs}` | CLI → engine at all |
 | K6-11 | CLI streaming — `ofs send` → stdout, `ofs receive` ← stdin; `-t` token; **fix `cmd_receive` cmd_num bug** (sets `ZFS_IOC_SEND`, main.rs:1644) | print-only stubs (`commands/ofs/src/main.rs:1566/1618`); `ZFS_IOC_RECEIVE` not imported | `oxidefs/commands/ofs/src/main.rs` (+ K6-10 routing) | all of X01–X04 |
 | K6-12 | Harness X01–X04 drivers | **implemented (2026-09-30)**: x01–x04 drivers + `skip()`/`run_x` + `--cross`; same-backend rows live on both backends (X02/X03 oxide + X04-resume oxide self-SKIP on the K6-13/K5 engine gaps); cross rows recorded SKIPs pending K8a (ZPL layout divergence — oxide→zfs receives rc0 but mount fails "unable to fetch ZFS version"; zfs→oxide receive refuses "invalid argument") | `oxidefs/tests/parity/x0[1-4]_*.sh` + `lib.sh` helpers + Makefile targets | the green gate |
-| K6-13 | **K5 green** — snapshots/clones/promote, birth-gated free, `block_born/kill/remapped` accounting, `@tag` resolution | **not implemented** (60_PLAN_K5.md D1–D11) | `oxidefs/crates/oxidefs-zfs/src/{dmu/dnode.rs, dsl/*}` per `60_PLAN_K5.md` | incremental send/receive (from-snapshot anchor), replicate clone receive, `-F` rollback (snapshot destroy), *all* of X01–X04 |
+| K6-13 | **K5 green** — snapshots/clones/promote, birth-gated free, `block_born/kill/remapped` accounting, `@tag` resolution | **send half done (2026-09-30)**: the `--from` from-snapshot anchor + the birth-gated `-i` walk are implemented (K6-13 send side — `SendBegin::from_txg`, `object_is_touched`, `Pool::send(Some(from))` + CLI/engine/send.rs tests); the rest (birth-gated free, `block_born/kill` accounting, incremental *receive*, clones/promote) **not implemented** (60_PLAN_K5.md D1–D11) | send: `oxidefs/crates/oxidefs-zfs/src/dmu/sendrecv/send.rs` + `oxidefs-fuse/src/engine.rs`; rest: `dmu/dnode.rs, dsl/*` per `60_PLAN_K5.md` | incremental **receive** (from-snapshot anchor), replicate clone receive, `-F` rollback (snapshot destroy), the X02 receive half, X03/X04 |
 | K6-14 | ZAP cursor serialize — `zap_cursor_serialize` (`module/zfs/zap.c`) | absent (`35_PLAN_LAYER_05_zap.md` U3 claims it blocks K6 X01) | `oxidefs/crates/oxidefs-zfs/src/zap/core.rs` — **verify first** (§2.6.3); likely K8 parity | possibly X03 (replicate snapnames walk) |
 | K6-15 | **K8a — MOS persistence** (`41_PLAN_K8.md` §2): OpenZFS reads an OxideFS pool | open; `ub_rootbp` = HOLE today | `41_PLAN_K8.md` §2 (SPA/MOS layer) — **external to K6**, K6 does not implement it | the **OpenZFS-reads-OxideFS half** of X01–X04 (incl. all cross-backend raw/replicate receiving) |
 

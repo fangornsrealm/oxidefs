@@ -2009,13 +2009,10 @@ fn send_engine(
         }
     }
 
-    // The engine's full-path send carries no incremental anchor, raw, or
-    // replicate records yet (K6-12/13) — refuse honestly rather than emit
-    // a stream that silently lacks them.
-    if let Some(f) = from {
-        eprintln!("cannot send '{dataset}': incremental send from '{f}' is not supported yet");
-        std::process::exit(1);
-    }
+    // The engine's raw and replicate sends are not implemented yet (K6-12/13)
+    // — refuse honestly rather than emit a stream that silently lacks them.
+    // (The incremental anchor (`--from`) is real: it drives a birth-gated
+    // delta, C `zfs send -i`; `Pool::send` validates it.)
     if raw {
         eprintln!("cannot send '{dataset}': raw send is not supported yet");
         std::process::exit(1);
@@ -2052,11 +2049,11 @@ fn send_engine(
     };
     let fd = file.as_ref().map_or(1, |f| f.as_raw_fd() as u64);
 
-    // A full stream (C `zfs send <ds>`), resumable when `--resumable`
-    // (`DMU_BACKUP_FEATURE_RESUMING` — what a `receive -s` needs to track
-    // its resume state); `Pool::send` mounts the dataset first (ZIL-clean
-    // — the send precondition).
-    match pool.send(dataset, Txg::MINIMUM, RawFdIo::new(), fd, resumable) {
+    // A full stream (C `zfs send <ds>`) or a birth-gated delta (`--from`,
+    // C `zfs send -i`), resumable when `--resumable` (`DMU_BACKUP_FEATURE_RESUMING`
+    // — what a `receive -s` needs to track its resume state); `Pool::send`
+    // mounts the dataset first (ZIL-clean — the send precondition).
+    match pool.send(dataset, from, Txg::MINIMUM, RawFdIo::new(), fd, resumable) {
         Ok(_) => {
             // C `zfs send`: silent on success.
         }
