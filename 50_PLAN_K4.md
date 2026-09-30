@@ -1,4 +1,4 @@
-# K4 — Datasets: create / list / destroy / mount / unmount
+# K4 — Datasets: full lifecycle, properties, delegation, quotas
 
 > One part of the split MVP-parity plan (formerly `PLAN_mvp_parity.md` §4/§5/§7-K4).
 > **Prerequisite: K3 green** (pool core + import/export working on both backends).
@@ -9,7 +9,17 @@
 
 **Phase goal / scope**
 - Dataset (ZPL) lifecycle on top of an existing pool: create, list, destroy
-  (incl. recursive), and real filesystem mount/unmount with working file I/O.
+  (incl. recursive), rename, and real filesystem mount/unmount with working
+  file I/O.
+- Property management: set, get, inherit (full inheritance chain: dataset →
+  parent dir → pool → compile-time default).
+- Delegation: allow / unallow (per-dataset permission ACLs).
+- Quota introspection: userspace / groupspace / projectspace (read-only
+  enumeration), project (per-inode xattr).
+- Pool-level: upgrade (feature-flag enablement).
+- Sharing: share / unshare (NFS / SMB export management).
+- Snapshot-adjacent operations (planned here for completeness; implementation
+  gated on **K5**): rollback, bookmark, diff.
 - This is the first phase that needs the DSL + ZPL + VFS layers.
 
 ---
@@ -21,9 +31,12 @@
 dsl_pool.c, dsl_dataset.c, dsl_dir.c,
 dsl_prop.c, dsl_synctask.c,
 dsl_destroy.c, dsl_deadlist.c,
-dsl_userhold.c, dsl_bookmark.c     → oxidefs-zfs::dsl      (K4)
-zfs_sa.c (objset), zfs_znode.c,
+dsl_userhold.c, dsl_bookmark.c,
+dsl_deleg.c,                       → oxidefs-zfs::dsl      (K4)
+dmu_diff.c,                        → oxidefs-zfs::dmu      (K4)
+zfs_sa.c, zfs_znode.c, zfs_quota.c,
 zfs_vnops.c, zil.c, zfs_fuid.c     → oxidefs-zfs::zfsfs    (K4)
+libzfs_share.c                     → oxidefs-user          (K4)
 ```
 
 ### 1.2 Operations
@@ -86,23 +99,507 @@ Rust targets:
                             #   FUSE mount — CLI behavior identical, documented deviation
 ```
 
+### 1.3 Additional dataset operations
+
+The following operations complete the `zfs` dataset command surface. They are
+ordered by dependency level: operations that build only on the K4 base
+(create / list / destroy / mount) come first; operations that need K5
+(snapshots) are last and marked **K5-gated**.
+
+---
+
+**Dataset rename (§5.13)**
+```
+C path:
+  zfs_do_rename (cmd/zfs/zfs_main.c:4092) → zfs_rename (libzfs_dataset.c)
+    → ZFS_IOC_RENAME (0x5a1a) → zfs_ioc_rename (zfs_ioctl.c:5224)
+    → dataset:    dsl_dir.c dsl_dir_rename (rename the name in the dir ZAP,
+                 update parent's child_dir_zapobj, update mountpoint prop)
+    → snapshot:   dsl_dataset.c dsl_dataset_rename_snapshot (dsl_dataset.c:3103,
+                 sync-task check+sync: update the head's ds_snapnames ZAP key,
+                 unmount old name if mounted, -r recurses into children)
+Rust targets:
+  oxidefs-zfs::dsl::pool::rename_dataset     # dataset rename (name ZAP + mountpoint)
+  oxidefs-zfs::dsl::pool::rename_snapshot    # snapshot tag rename (snapnames map)
+  oxidefs-user::ioctl::rename                # CLI plumbing (ZFS_IOC_RENAME)
+  oxidefs-user::dataset                      # output formatting
+Dependencies:
+  K4 base (create / list / destroy / name ZAP). No K5 dependency for
+  dataset rename. Snapshot rename requires the snapnames map populated by K5.
+Implementation notes:
+  - Dataset rename: remove the old name from the pool's name ZAP, insert the
+    new name → same dsobj, update the dataset's stored `name` field, and
+    re-derive the `mountpoint` property (C `dsl_dir_rename` at dsl_dir.c:104).
+    If the dataset is mounted, unmount the old path and remount at the new
+    path (C `zfs_ioc_rename` checks `dmu_objset_type` for this).
+  - Snapshot rename: update the `snapnames` BTreeMap key in the head dataset
+    (C `dsl_dataset_rename_snapshot_sync_impl`, dsl_dataset.c:3038). The
+    `-r` flag renames all child snapshots (C: `dsl_dataset_rename_snapshot`
+    with `recursive=true` iterates `ds_next_snap_obj` chain).
+  - Error parity: ENOENT (source not found), EEXIST (target exists),
+    EXDEV (snapshot rename across datasets — "cannot rename: snapshots
+    must be in the same filesystem").
+```
+
+**Property set (§5.14)**
+```
+C path:
+  zfs_do_set (cmd/zfs/zfs_main.c:4560) → zfs_prop_set (libzfs_dataset.c)
+    → ZFS_IOC_SET_PROP (0x5a16) → zfs_ioc_set_prop (zfs_ioctl.c:3397)
+    → zfs_set_prop_nvlist (zfs_ioctl.c:3154)
+       → zfs_check_settable (zfs_ioctl.c:5292)  # per-prop validation
+       → dsl_prop.c dsl_prop_set (store value + source=LOCAL in dd_props)
+    → ZPL-specific: zfs_znode.c zfs_setattr, zfs_sa.c (recordsize, compression
+       are applied at the objset level, not per-znode)
+Rust targets:
+  oxidefs-zfs::dsl::prop::set              # store in DslProps with source=Local
+  oxidefs-zfs::dsl::prop::validate         # port of zfs_check_settable
+  oxidefs-user::ioctl::set_prop            # CLI plumbing (ZFS_IOC_SET_PROP)
+Dependencies:
+  K4 base. The property registry (KNOWN_PROPS) and DslProps::set are
+  already in dsl/prop.rs. The validation logic (zfs_check_settable) is
+  the new work: per-property type checks, range checks, cross-property
+  constraints (e.g. reservation ≤ available, quota ≥ referenced).
+Implementation notes:
+  - set stores the value with `DslPropSource::Local` in the dataset's
+    `DslProps` map (already supports this — `DslProps::set` exists).
+  - Validation (port `zfs_check_settable`, zfs_ioctl.c:5292):
+    * `recordsize` must be a power of 2 in [4096, 1 MiB].
+    * `quota` / `reserved` must be 0 or ≥ 128 KiB.
+    * `reservation` ≤ `available` space (C checks `dsl_dir_willuse_space`).
+    * `compression` must be a known algorithm name.
+    * `checksum` must be a known checksum name.
+    * Snapshots: only a subset of props are settable (C: `zfs_prop_settable`
+      returns false for many props on snapshots — e.g. quota, reservation).
+  - User properties (`com.sun.*` / arbitrary dot-prefixed): stored as
+    `DslPropKind::Str` with source `Local`. C uses `ZPROP_USERPROP`.
+```
+
+**Property get (§5.15)**
+```
+C path:
+  zfs_do_get (cmd/zfs/zfs_main.c:2223) → zfs_prop_get (libzfs_dataset.c)
+    → ZFS_IOC_OBJSET_STATS (0x5a12) + ZFS_IOC_OBJSET_ZPLPROPS (0x5a13)
+    → dsl_prop.c dsl_prop_get (resolve the inheritance chain)
+       → dsl_prop.c dsl_prop_inherit (walk up: ds → parent dir → pool → default)
+    → zfs_util.c zfs_prop_get_numeric / _string (format the value)
+Rust targets:
+  oxidefs-zfs::dsl::prop::get              # resolve a single prop (value + source)
+  oxidefs-zfs::dsl::prop::get_all          # iterate all known + user props
+  oxidefs-zfs::dsl::prop::inherit          # walk the chain (already stubbed)
+  oxidefs-user::dataset::DatasetInfo       # already has prop accessors
+  oxidefs-user::ioctl::get_props           # CLI plumbing
+Dependencies:
+  K4 base. `DslProps` and `KNOWN_PROPS` exist. The inheritance chain
+  (dataset → parent → pool → default) is the new work.
+Implementation notes:
+  - `get` for a single property: check the dataset's `DslProps` map for a
+    `Local` or `Inherited` record; if absent, walk up to the parent dir's
+    dataset (C `dsl_prop_inherit`, dsl_prop.c:700), then to the pool
+    (C: pool-level props in `dsl_pool_t`), then to the compile-time default
+    (`DslPropDesc::default`).
+  - `get` for all properties (`zfs get -a`): iterate `KNOWN_PROPS`, resolve
+    each, and also include any user properties in the `DslProps` map.
+  - The `source` column: `local` / `default` / `inherited` / `received` /
+    `none` (C `zprop_source_t` → `DslPropSource`, already defined).
+  - Output format: C `zfs_get_cbdata` in zfs_util.c — columns are
+    `name, property, value, source` (or `-H` for scriptable). The existing
+    `oxidefs-user::dataset::dataset_list_row` / `render_dataset_list`
+    pattern can be extended.
+```
+
+**Property inherit (§5.16)**
+```
+C path:
+  zfs_do_inherit (cmd/zfs/zfs_main.c:2519) → zfs_prop_inherit (libzfs_dataset.c)
+    → ZFS_IOC_INHERIT_PROP (0x5a2b) → zfs_ioc_inherit_prop (zfs_ioctl.c:3444)
+    → zfs_set_prop_nvlist with source=ZPROP_SRC_INHERITED (clears the local
+      value, falls through to the inherited/default value)
+    → -r (recursive): applies to all descendants
+    → -S (set to received): reverts to the received value (K6-gated)
+Rust targets:
+  oxidefs-zfs::dsl::prop::inherit          # clear Local record, re-resolve
+  oxidefs-user::ioctl::inherit_prop        # CLI plumbing (ZFS_IOC_INHERIT_PROP)
+Dependencies:
+  K4 base. Requires `prop::set` (§5.14) and `prop::get` (§5.15).
+  The `-S` (received) variant requires K6 (receive).
+Implementation notes:
+  - inherit = delete the `Local` record for the property from `DslProps`,
+    then re-resolve via the inheritance chain (which now finds the
+    inherited or default value). C does this by calling
+    `zfs_set_prop_nvlist` with `ZPROP_SRC_INHERITED`, which clears the
+    local value.
+  - Recursive (`-r`): iterate all descendant datasets (C: `zfs_for_each`
+    with `ZFS_ITER_RECURSE`), call inherit on each.
+  - Inheritability check: C `zfs_prop_inheritable` returns false for
+    `quota`, `reservation`, `volsize` — these cannot be inherited (they
+    have no meaningful parent value). Return EINVAL for those.
+```
+
+**Snapshot holds — list (§5.17)**
+```
+C path:
+  zfs_do_holds (cmd/zfs/zfs_main.c:6910) → zfs_snapshot_get_holds
+    (libzfs_dataset.c) → zfs_for_each over snapshots → dsl_userhold.c
+    dsl_userhold_get_holds (enumerate the holds ZAP / map)
+  → print_holds (zfs_main.c:6960) — format "DATASET  TAG  TIME  CREATOR"
+Rust targets:
+  oxidefs-zfs::dsl::userhold::user_get_holds   # already exists
+  oxidefs-user::dataset::DatasetInfo           # add holds accessor
+  oxidefs-user::holds (new)                    # CLI formatting
+Dependencies:
+  K4 base. `user_hold` / `user_release` / `user_get_holds` are already
+  in `dsl/userhold.rs`. The new work is the CLI listing command and
+  the formatting.
+Implementation notes:
+  - `ofs holds tank/data@snap1`: resolve the snapshot, read its
+    `DslDataset::userholds` BTreeMap, print each tag with its hold time.
+  - `ofs holds -r tank/data`: iterate all snapshots of `tank/data` (the
+    `snapnames` map), collect holds for each, print with dataset column.
+  - Output format (C `print_holds`): columns are `DATASET`, `TAG`,
+    `TIME`, `CREATOR`. The `CREATOR` field is the uid of the process
+    that placed the hold — in the MVP, store the uid in the hold record
+    (C stores it in the holds ZAP value; the MVP `DslUserHold` struct
+    already has a `uid` field).
+```
+
+**Allow / unallow — delegation (§5.18)**
+```
+C path:
+  zfs_do_allow (cmd/zfs/zfs_main.c:6676) / zfs_do_unallow (:6682)
+    → zfs_do_allow_unallow_impl (:6571) → dsl_deleg.c
+       dsl_deleg_set / dsl_deleg_unset (dsl_deleg.c:274)
+         → dsl_deleg_set_sync / dsl_deleg_unset_sync (sync-task)
+            → store in the dataset's dd_acl_zapobj (a ZAP object)
+    → dsl_deleg_get (dsl_deleg.c:306) — read the delegation entries
+    → dsl_deleg_access (dsl_deleg.c:385+) — permission check at runtime
+Rust targets:
+  oxidefs-zfs::dsl::deleg::{set, unset, get}   # new module (dsl/deleg.rs)
+  oxidefs-user::ioctl::allow / unallow         # CLI plumbing
+Dependencies:
+  K4 base. The delegation records are stored in the dataset's block 0
+  (MVP: header extras, same pattern as userholds). The sync-task
+  machinery (`DslPool::sync_task`) is already in place.
+Implementation notes:
+  - A delegation entry is: `{principal (user/group/name), permissions
+    (snapshot|mount|share|userquota|allow|userprop), inherit (bool)}`.
+    C stores these in a ZAP object (`dd_acl_zapobj`); the MVP stores
+    them in the dataset's block-0 extras (same as `userholds`).
+  - `allow` (dsl_deleg_set): parse the ACL string
+    (e.g. `local=rx` → principal="local", perm="rx"), validate each
+    permission against the dataset's type (snapshots can't have
+    `mount`/`share`), insert into the delegation map.
+  - `unallow` (dsl_deleg_unset): remove matching entries.
+  - `zfs allow` output: `DATASET  PRINCIPAL  PERMS  INHERIT`.
+  - The `dsl_deleg_access` runtime check (dsl_deleg.c:385) is only needed
+    if OxideFS enforces delegation at the VFS layer; for the MVP, the
+    delegation records are stored and displayed but not enforced (the
+    VFS layer does not check ACLs — a documented deviation).
+  - Error parity: EPERM (no `allow` permission on the parent),
+    EINVAL (invalid principal or permission string).
+```
+
+**Pool upgrade (§5.19)**
+```
+C path:
+  zfs_do_upgrade (cmd/zfs/zfs_main.c:2734) → zpool_upgrade (libzfs_pool.c)
+    → ZFS_IOC_POOL_UPGRADE (0x5a09) → zfs_ioctl.c:1830
+    → zfeature.c: set the pool's feature flags (spa_feature_table)
+    → dmu_objset.c: upgrade the objset (grow objset_phys_t if needed)
+Rust targets:
+  oxidefs-zfs::dsl::pool::upgrade            # set feature flags in the pool
+  oxidefs-user::pool::upgrade                # CLI plumbing (ZFS_IOC_POOL_UPGRADE)
+Dependencies:
+  K3 (pool core). The pool's superblock and feature table must be
+  read/writable. The MVP pool already stores the feature flags in the
+  superblock (K3).
+Implementation notes:
+  - `zfs upgrade tank`: set the pool's `spa_feature` bitflags to the
+    target version (C: `zfeature_upgrade_pool` at zfeature.c). In the
+    MVP, this means setting the `DmuSuperblock::feature` field to the
+    requested feature set and re-writing the superblock.
+  - `zfs upgrade -v` (list available versions): enumerate the known
+    feature names and their status (enabled / not enabled). C reads
+    `spa_feature_table` from the superblock and compares against the
+    kernel's compiled-in feature table.
+  - The upgrade is largely a no-op in the MVP (the on-disk format is
+    fixed), but the CLI must accept the command and report success
+    (or ENOSUP for feature names not in the MVP table) to satisfy
+    CLI parity.
+```
+
+**Share / unshare (§5.20)**
+```
+C path:
+  zfs_do_share (cmd/zfs/zfs_main.c:7674) → zfs_share_nfs / zfs_share_smb
+    (lib/libzfs/libzfs_share_nfs.c / libzfs_share.c)
+    → set `sharenfs` / `sharesmb` props → invoke OS-level share management
+       (NFS: `exportfs -a` or `mountd`; SMB: `smbd` / `samba`)
+  zfs_do_unshare (:8106) → reverse
+Rust targets:
+  oxidefs-user::share::{share, unshare}      # set sharenfs/sharesmb props +
+                                              # invoke OS-level export
+  oxidefs-user::ioctl::share                 # CLI plumbing (ZFS_IOC_SHARE 0x5a2a)
+Dependencies:
+  K4 base (property set). NFS/SMB share management is OS-level
+  (e.g. `exportfs` on Linux); the OxideFS side only sets the
+  `sharenfs` / `sharesmb` dataset properties and invokes the OS tool.
+Implementation notes:
+  - `ofs share -n tank/data`: set `sharenfs=on` on the dataset, then
+    invoke the OS-level NFS export (C: `libzfs_share_nfs.c` calls
+    `zfs_share_nfs` which uses `rpcbind` + `exportfs`).
+  - `ofs unshare -n tank/data`: set `sharenfs=off`, remove the NFS export.
+  - The MVP can stub the OS-level share management (set the prop,
+    print a message) and document that actual NFS/SMB export is
+    delegated to the host OS. The prop set/get is the OxideFS part.
+  - Error parity: "cannot share 'NAME': filesystem is not mounted"
+    (C checks the mountpoint is not "legacy" before sharing).
+```
+
+**Userspace / groupspace / projectspace — quota queries (§5.21)**
+```
+C path:
+  zfs_do_userspace (cmd/zfs/zfs_main.c:3391) → zfs_userspace_cb (libzfs_iter.c)
+    → ZFS_IOC_USERSPACE_ONE (0x5a2d) → zfs_ioc_userspace_one (zfs_ioctl.c:6783)
+       → zfs_quota.c zfs_userspace_one (line 262)
+         → zfs_userquota_prop_to_obj (zfs_quota.c:138) — resolve the
+           userquota ZAP object id from the zfsvfs
+         → zap_lookup_int64 — read the per-uid/gid/proj quota from the ZAP
+    → ZFS_IOC_USERSPACE_MANY (0x5a2e) → zfs_ioc_userspace_many (zfs_ioctl.c:6816)
+       → zfs_quota.c zfs_userspace_many (line 189)
+         → zap_cursor_init / zap_cursor_next — enumerate all entries
+         → batch of 1000 entries per call (C `batch_limit`)
+    → ZFS_IOC_USERSPACE_UPGRADE (0x5a2f) → zfs_ioc_userspace_upgrade
+       (zfs_ioctl.c:6856) — enable the userused feature (grow objset_phys_t)
+Rust targets:
+  oxidefs-zfs::zfsfs::quota::{userspace_one, userspace_many}
+  oxidefs-user::ioctl::userspace_one / userspace_many
+Dependencies:
+  K4 ZPL (mounted dataset). The per-inode uid/gid/projid are stored in
+  the znode record (SA — synthetic attributes, `zfs_sa.c` znode fields
+  `zp_uid` / `zp_gid` / `zp_projid`). The userquota ZAP object is
+  allocated at objset creation time (C: `zfs_userquota_prop_to_obj`
+  resolves it from `zfsvfs->z_qsa` — the SA attribute array).
+  The MVP must allocate the userquota ZAP object at dataset creation
+  (object 101 for userquota, 102 for groupquota, etc. — C uses
+  `ZFS_ZAP_SALT` + offset) and store the per-uid/gid/projid values
+  there when `zfs set userquota@uid=SIZE` is called.
+Implementation notes:
+  - `userspace_one(uid)`: look up the uid in the userquota ZAP, return
+    the quota + used space. C reads from `zfsvfs->z_qsa` (the SA
+    attribute table) to find the ZAP object id.
+  - `userspace_many()`: enumerate all entries in the userquota ZAP
+    (C: `zap_cursor_init` → `zap_cursor_next` loop, 1000-entry batches).
+    Return a sorted list of `{uid, quota, used}`.
+  - `used` space: C tracks this via `dsl_dataset_space_delt` + the
+    per-inode `zp_uid` / `zp_gid` / `zp_projid` fields in the znode
+    record. The MVP must maintain per-uid/gid/projid space counters
+    (a ZAP object: uid → bytes). On file create/write/delete, update
+    the counter. On read, return the counter value.
+  - This is the most complex of the K4 additions: it requires the SA
+    (synthetic attribute) layer (`zfs_sa.c`, `zfs_quota.c`) to be
+    functional, the per-inode uid/gid/projid to be stored in the znode
+    record, and the space counters to be maintained on every I/O.
+  - Error parity: "invalid user" / "invalid group" for unknown ids;
+    "feature not enabled" if the userused feature is not active.
+```
+
+**Project — per-inode xattr (§5.22)**
+```
+C path:
+  zfs_do_project (cmd/zfs/zfs_main.c) → zfs_project (libzfs_dataset.c)
+    → set / get the `security.zfs.projectid` xattr on a znode
+    → zfs_vnops.c zfs_setxattr / zfs_getxattr (the xattr VFS ops)
+    → zfs_znode.c: zp_projid field (SA attribute ZPL_PROJID)
+Rust targets:
+  oxidefs-zfs::zfsfs::znode::set_projid / get_projid
+  oxidefs-user::fs::set_project / get_project
+Dependencies:
+  K4 ZPL (mounted dataset). The znode record must carry the projid
+  (C: `zp_projid` in the SA attribute `ZPL_PROJID`, zfs_sa.c:73).
+  The VFS xattr path (`zfs_setxattr` / `zfs_getxattr`) must route
+  `security.zfs.projectid` to the znode's projid field.
+Implementation notes:
+  - `zfs project -s tank/data/file 1234`: set the projid on the znode.
+    C: `zfs_setxattr(zp, "security.zfs.projectid", "1234")` →
+    `zfs_znode.c zfs_setattr` → `zp_projid = 1234` (SA update).
+  - `zfs project -g tank/data/file`: get the projid. C: `zfs_getxattr`.
+  - The projid is stored in the znode's SA record (C: `ZPL_PROJID`
+    attribute, index 22 in the `zfs_attr_table`, zfs_sa.c:73). In the
+    MVP znode record, add a `projid: u64` field (or use the existing
+    SA mechanism if present).
+  - Error parity: EPERM (no write permission), ENOATTR (not set).
+```
+
+**Rollback (§5.23) — K5-gated**
+```
+C path:
+  zfs_do_rollback (cmd/zfs/zfs_main.c) → zfs_rollback (libzfs_dataset.c)
+    → ZFS_IOC_ROLLBACK (0x5a19) → zfs_ioc_rollback (zfs_ioctl.c:5123)
+    → dsl_dataset.c dsl_dataset_rollback (line 3325)
+       → dsl_dataset_rollback_check (line 3156) — validate target exists,
+         check for dependent snapshots/clones
+       → dsl_dataset_rollback_sync (line 3284) — destroy all snapshots
+         after the target, remap the head's dnode to the target's state
+Rust targets:
+  oxidefs-zfs::dsl::pool::rollback          # new (K5)
+  oxidefs-user::ioctl::rollback             # CLI plumbing (ZFS_IOC_ROLLBACK)
+Dependencies:
+  **K5** (snapshots must exist to roll back to). The rollback operation
+  destroys all snapshots after the target and remaps the head dataset's
+  dnode to the target snapshot's object state. This requires the
+  snapshot chain (`ds_prev_snap_obj` / `ds_next_snap_obj`), the
+  deadlist (to free blocks that become unreachable), and the dnode
+  remap machinery (C: `dnode_sync_clone` + `dnode_block_remapped`).
+  All of these are K5 work items (60_PLAN_K5.md §2.1–2.3).
+Implementation notes:
+  - `zfs rollback tank/data@snap1`: destroy all snapshots of
+    `tank/data` created after `snap1` (C: `dsl_dataset_rollback_check`
+    iterates the `ds_next_snap_obj` chain from `snap1`, destroying each).
+    Then remap the head's dnode to `snap1`'s state (C:
+    `dsl_dataset_rollback_sync` calls `dsl_dir_remap` +
+    `dnode_sync_clone`).
+  - `-R` (recursive): also destroy dependent clones (C:
+    `dsl_dataset_rollback_check` checks `dd_clones`).
+  - Error parity: "cannot rollback: snapshot 'NAME' not found",
+    "cannot rollback: dependent clones exist (use -R)",
+    "cannot rollback: snapshot has holds (use -f)".
+  - This is planned here for completeness; the implementation lands in
+    K5 (60_PLAN_K5.md).
+```
+
+**Bookmark (§5.24) — K5-gated**
+```
+C path:
+  zfs_do_bookmark (cmd/zfs/zfs_main.c:8305) → zfs_snapshot_create_bookmark
+    (libzfs_dataset.c) → ZFS_IOC_BOOKMARK (0x5a43) → zfs_ioctl.c
+    → dsl_bookmark.c
+       dsl_bookmark_create (dsl_bookmark.c:214)
+         → dsl_bookmark_create_check / _sync (sync-task)
+            → store the bookmark in the head dataset's ds_bookmarks ZAP
+       dsl_bookmark_lookup (dsl_bookmark.c:105)
+         → read the bookmark from the ZAP
+       dsl_bookmark_destroy (dsl_bookmark.c)
+         → remove the bookmark from the ZAP
+    → zfs_ioc_get_bookmarks (zfs_ioctl.c:4503) — enumerate
+    → zfs_ioc_get_bookmark_props (zfs_ioctl.c:4521) — read a single
+Rust targets:
+  oxidefs-zfs::dsl::bookmark::{create, lookup, destroy, list}  # new (K5)
+  oxidefs-user::ioctl::bookmark / get_bookmarks
+Dependencies:
+  **K5** (the bookmark references a snapshot, which must exist).
+  The bookmark record is stored in the head dataset's block 0
+  (MVP: header extras, same pattern as userholds) or in a dedicated
+  ZAP (C: `ds_bookmarks_zapobj`).
+Implementation notes:
+  - `zfs bookmark tank/data@snap1 tank/data@bm1`: create a bookmark
+    `bm1` pointing to the same txg/state as snapshot `snap1`.
+    C: `dsl_bookmark_create_check` validates the source snapshot
+    exists, then `dsl_bookmark_create_sync` stores
+    `{bookmark_name → (objset_id, object, level, blkid)}` in the
+    head's bookmarks ZAP.
+  - `zfs bookmark tank/data` (list): enumerate all bookmarks.
+    C: `zfs_ioc_get_bookmarks` → `dsl_bookmark_get_all`.
+  - `zfs destroy tank/data@bm1`: destroy the bookmark (not the
+    snapshot). C: `dsl_bookmark_destroy`.
+  - Error parity: "cannot create bookmark: snapshot not found",
+    "cannot create bookmark: bookmark already exists".
+  - This is planned here for completeness; the implementation lands in
+    K5 (60_PLAN_K5.md).
+```
+
+**Diff (§5.25) — K5-gated**
+```
+C path:
+  zfs_do_diff (cmd/zfs/zfs_main.c:8129) → zfs_diff (libzfs_dataset.c)
+    → ZFS_IOC_DIFF (0x5a36) → zfs_ioc_diff (zfs_ioctl.c:7047)
+    → dmu_diff.c dmu_diff (line 168)
+       → dmu_diff_walk (dmu_diff.c:117) — traverse the DMU object space
+         between two snapshots, reporting:
+         C (create), M (modify), D (delete), U (unchanged) per object
+       → report_dnode (dmu_diff.c:90) — format each record
+Rust targets:
+  oxidefs-zfs::dmu::diff::diff              # new (K5)
+  oxidefs-user::ioctl::diff                 # CLI plumbing (ZFS_IOC_DIFF)
+Dependencies:
+  **K5** (two snapshots to diff). The diff operation requires:
+  - The DMU object traversal API (C: `dmu_diff_walk` uses
+    `dmu_object_next` + `dnode_sync` to compare two object spaces).
+    The Rust DMU dnode has `allocate` / `sync_block` / `free_all`
+    but no object-space comparison API.
+  - The birth-txg tracking (C: `bpobj` / `dnode` birth records) to
+    determine which objects were created / modified / deleted between
+    the two snapshots. This is K5 work item D1 (60_PLAN_K5.md).
+Implementation notes:
+  - `zfs diff tank/data@snap1 tank/data@snap2`: traverse the DMU
+    object space of both snapshots, compare, and report:
+    `C  /path/to/newfile` (created)
+    `M  /path/to/modifiedfile` (modified)
+    `D  /path/to/deletedfile` (deleted)
+  - The output is a list of `{action, path}` tuples, sorted by path.
+  - This is the most complex of the K5-gated features: it requires a
+    full DMU object-space diff engine.
+  - This is planned here for completeness; the implementation lands in
+    K5 (60_PLAN_K5.md).
+```
+
 **Reference anchors (verified):**
 - `module/zfs/zfs_ioctl.c:3998` — `zfs_ioc_create`
 - `module/zfs/zfs_ioctl.c:2585` — `zfs_ioc_objset_stats`
 - `module/zfs/zfs_ioctl.c:4713` — `zfs_ioc_destroy`
+- `module/zfs/zfs_ioctl.c:5224` — `zfs_ioc_rename`
+- `module/zfs/zfs_ioctl.c:3397` — `zfs_ioc_set_prop`
+- `module/zfs/zfs_ioctl.c:3444` — `zfs_ioc_inherit_prop`
+- `module/zfs/zfs_ioctl.c:5123` — `zfs_ioc_rollback`
+- `module/zfs/zfs_ioctl.c:6716` — `zfs_ioc_promote`
+- `module/zfs/zfs_ioctl.c:7047` — `zfs_ioc_diff`
+- `module/zfs/zfs_ioctl.c:7087` — `zfs_ioc_hold`
+- `module/zfs/zfs_ioctl.c:7161` — `zfs_ioc_release`
+- `module/zfs/zfs_ioctl.c:6783` — `zfs_ioc_userspace_one`
+- `module/zfs/zfs_ioctl.c:6816` — `zfs_ioc_userspace_many`
+- `module/zfs/zfs_ioctl.c:6856` — `zfs_ioc_userspace_upgrade`
+- `module/zfs/zfs_ioctl.c:4503` — `zfs_ioc_get_bookmarks`
+- `module/zfs/dsl_dir.c` — `dsl_dir_rename`
+- `module/zfs/dsl_dataset.c:3103` — `dsl_dataset_rename_snapshot`
+- `module/zfs/dsl_dataset.c:3325` — `dsl_dataset_rollback`
+- `module/zfs/dsl_dataset.c:3451` — `dsl_dataset_promote_check`
+- `module/zfs/dsl_deleg.c:274` — `dsl_deleg_set`
+- `module/zfs/dsl_deleg.c:306` — `dsl_deleg_get`
+- `module/zfs/dsl_bookmark.c:105` — `dsl_bookmark_lookup`
+- `module/zfs/dsl_bookmark.c:214` — `dsl_bookmark_create_check`
+- `module/zfs/dmu_diff.c:168` — `dmu_diff`
+- `module/zfs/zfs_quota.c:189` — `zfs_userspace_many`
+- `module/zfs/zfs_quota.c:262` — `zfs_userspace_one`
+- `module/zfs/zfs_quota.c:138` — `zfs_userquota_prop_to_obj`
 - `module/zfs/zfs_vnops.c`, `module/zfs/zfs_znode.c`, `module/zfs/zfs_sa.c`,
   `module/zfs/zil.c`, `module/zfs/zfs_fuid.c`
+- `lib/libzfs/libzfs_share_nfs.c` — NFS share management
+- `cmd/zfs/zfs_main.c:4092` — `zfs_do_rename`
+- `cmd/zfs/zfs_main.c:4560` — `zfs_do_set`
+- `cmd/zfs/zfs_main.c:2223` — `zfs_do_get`
+- `cmd/zfs/zfs_main.c:2519` — `zfs_do_inherit`
+- `cmd/zfs/zfs_main.c:6910` — `zfs_do_holds`
+- `cmd/zfs/zfs_main.c:6676` — `zfs_do_allow`
+- `cmd/zfs/zfs_main.c:2734` — `zfs_do_upgrade`
+- `cmd/zfs/zfs_main.c:7674` — `zfs_do_share`
+- `cmd/zfs/zfs_main.c:3391` — `zfs_do_userspace`
 
 ---
 
 ## 2. Checking (green gate)
 
 **Gate — K4 is done when ALL of the following hold:**
-1. **D01–D04** (test IDs in `PLAN_integration_test_harness.md`) green on OxideFS:
+1. **D01–D10** (test IDs in `PLAN_integration_test_harness.md`) green on OxideFS:
    - **D01** dataset create: create `tank/data`; nested create; duplicate → same error as zfs.
    - **D02** dataset list: `list -o name,type,used,available,mountpoint,origin` normalized diff.
    - **D03** dataset destroy: destroy; recursive `-R`; EBUSY on hold; space reclaimed.
    - **D04** mount/unmount + I/O: `mount`; write 4 KiB + sparse + rename + rm + mkdir; `umount`; md5 match.
+   - **D05** dataset rename: `ofs rename tank/data tank/data2`; `ofs list` shows new name; old name → ENOENT; snapshot rename `ofs rename tank/data@snap1 tank/data@snap2` updates the tag; cross-dataset snap rename → EXDEV.
+   - **D06** property set/get/inherit: `ofs set tank/data quota=1G`; `ofs get tank/data quota` → `1G local`; `ofs get tank/data recordsize` → `128K default`; `ofs inherit tank/data quota` → value falls to inherited/default; `ofs set tank/data com.sun.test=hello` (user prop); `ofs get -o name,property,value,source -r tank` normalized diff vs `zfs get`.
+   - **D07** holds list: `ofs hold tank/data@snap1`; `ofs holds tank/data` shows the tag; `ofs holds -r tank/data` shows all snapshot holds; `ofs release` clears it.
+   - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
+   - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.
+   - **D10** userspace/groupspace/projectspace: create a file as uid 1000; `ofs userspace tank/data 1000` shows quota + used; `ofs groupspace tank/data 1000` shows group quota; `ofs project -s tank/data/file 42` sets projid; `ofs project -g tank/data/file` → 42. (Gated on K4 ZPL + SA layer; if SA is not yet complete, D10 is marked INVAL and documented.)
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).
@@ -138,13 +635,19 @@ Rust targets:
      sparse files, EIO paths); `umount` clean (no stale state after module reload).
 
 **Success criteria this phase satisfies:**
-- **CLI parity** for dataset `create, list, destroy, mount, unmount`.
+- **CLI parity** for dataset `create, list, destroy, rename, mount, unmount,
+  set, get, inherit, holds, allow, unallow, upgrade, share, unshare,
+  userspace, groupspace, projectspace, project`.
 - **On-disk parity** — datasets are readable/writable across backends.
+- **K5-gated operations** (rollback, bookmark, diff) are planned and
+  specified; their implementation and tests land in K5.
 
 **Risk (this phase):** ZIL omission changes crash-consistency semantics →
 port `zil.c` minimally in K4 (it is small); otherwise document that crash
 semantics differ.
 
-**See also:** `PLAN_integration_test_harness.md` (D01–D04),
+**See also:** `PLAN_integration_test_harness.md` (D01–D10),
 `PLAN_K3.md` (pools it builds on), `PLAN_K8.md` §2 (K8a — gates the
-OpenZFS-reads-OxideFS interop half), `PLAN_K5.md` (snapshots/clones next).
+OpenZFS-reads-OxideFS interop half), `PLAN_K5.md` (snapshots/clones —
+rollback, bookmark, diff are K5-gated and specified in §5.23–5.25).
+
