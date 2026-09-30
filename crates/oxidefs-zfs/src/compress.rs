@@ -1136,6 +1136,24 @@ pub fn gzip_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, GzipErro
         pos += 2;
     }
 
+    // Expansion cap (allocation / DoS guard). A *valid* DEFLATE stream of P
+    // bytes expands to at most 1032*P bytes: the worst case is a
+    // dynamic-Huffman block of length-258 matches, each encoded in 2 bits
+    // (a 1-bit length code + a 1-bit distance code, zero extra bits), i.e.
+    // 258 bytes of output per 0.25 byte of input = 1032:1 — the bound the
+    // zlib project states for DEFLATE. Stored bytes and literals expand
+    // < 1:1, block headers and the 2-byte zlib header + 4-byte adler-32
+    // expand not at all, so the whole stream expands to at most
+    // 1032 * block.len(). A declared `out_len` beyond that cannot be the
+    // result of decompressing `block`: it is corrupt input. Reject it
+    // instead of allocating it (C would `zfs_alloc(packed_len)` and OOM on
+    // the same input — here the contract is a clean `Corrupt`, never a
+    // capacity-overflow panic). The `+ 64` slack covers the header/adler
+    // slack in the 1032*P bound without ever accepting an invalid stream.
+    if out_len as u128 > block.len() as u128 * 1032 + 64 {
+        return Err(GzipError::Corrupt);
+    }
+
     let mut out = vec![0u8; out_len];
     let mut written = 0usize;
     let mut bits = BitReader::new(&block[pos..]);

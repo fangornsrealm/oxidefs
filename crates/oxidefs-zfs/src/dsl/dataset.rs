@@ -39,6 +39,7 @@ use oxidefs_kernel::sync::Mutex;
 
 use crate::dmu::space::DmuSuperblock;
 use crate::io::zio::ZioExecutor;
+use crate::resume::ResumeToken;
 use crate::zil::Zilog;
 
 use super::abi::{
@@ -106,6 +107,13 @@ pub struct DslDataset {
     /// (the `dblksz == volblocksize` blocks are the volume blocks). MVP:
     /// the header extras.
     pub vol_obj: u64,
+    /// The dataset's resumable-receive state (C `dsl_dataset_t`'s
+    /// `DS_FIELD_RESUME_*` ZAP entries — the `object` / `offset` / `bytes`
+    /// the last resumable `zfs receive` reached, the target identity, and the
+    /// capability flags). `None` until a resumable receive writes an initial
+    /// state (C `dmu_recv_begin_sync`). MVP: in-memory (like the other
+    /// "header extras", not yet durable in block 0).
+    pub resume_state: Option<ResumeToken>,
 
     // -- refcounts (C `ds_hold` / `ds_long_holds` / `ds_own`) ------------
     holds: usize,
@@ -145,6 +153,7 @@ impl DslDataset {
             features: BTreeMap::new(),
             origin_name: String::new(),
             vol_obj: 0,
+            resume_state: None,
             holds: 0,
             long_holds: 0,
             owner: false,
@@ -529,6 +538,7 @@ impl DslDataset {
             features: BTreeMap::new(),
             origin_name: String::new(),
             vol_obj: 0,
+            resume_state: None,
             holds: 0,
             long_holds: 0,
             owner: false,
@@ -538,6 +548,38 @@ impl DslDataset {
         };
         ds.deserialize_extras(&block[DSL_DATASET_HEADER_SIZE..])?;
         Ok(ds)
+    }
+
+    // -- resumable receive state (K6-7b) -----------------------------------
+
+    /// The dataset's resumable-receive state (C `dsl_dataset_t`'s
+    /// `DS_FIELD_RESUME_*` ZAP entries), if a resumable receive has written
+    /// one (C `dmu_recv_begin_sync`), else `None`.
+    #[must_use]
+    pub fn resume_state(&self) -> Option<&ResumeToken> {
+        self.resume_state.as_ref()
+    }
+
+    /// Record / advance the resumable-receive state (C `save_resume_state`):
+    /// the `object` / `offset` the receive reached plus the cumulative
+    /// `bytes` read, the target identity, and the capability flags.
+    pub fn set_resume_state(&mut self, state: ResumeToken) {
+        self.resume_state = Some(state);
+    }
+
+    /// Whether the dataset carries resumable-receive state (C
+    /// `dsl_dataset_has_resume_receive_state`).
+    #[must_use]
+    pub fn has_resume_receive_state(&self) -> bool {
+        self.resume_state.is_some()
+    }
+
+    /// The dataset's `receive_resume_token` (C `get_receive_resume_token_impl`):
+    /// the saved resume state encoded by [`ResumeToken::encode`], or `None`
+    /// when no state is stored.
+    #[must_use]
+    pub fn get_receive_resume_token(&self) -> Option<String> {
+        self.resume_state.as_ref().map(ResumeToken::encode)
     }
 
     // -- ZIL lifecycle (C `zil_sync` / `zil_reset` via the pool) ------------
@@ -700,6 +742,35 @@ mod tests {
         assert!(d.snapnames.is_empty());
         assert!(d.deadlist.is_empty());
         assert!(d.can_evict());
+    }
+
+    #[test]
+    fn fresh_dataset_has_no_resume_state() {
+        let d = ds("tank/data");
+        assert!(!d.has_resume_receive_state());
+        assert!(d.resume_state().is_none());
+        assert!(d.get_receive_resume_token().is_none());
+    }
+
+    #[test]
+    fn resume_state_roundtrips_to_token() {
+        use crate::resume::ResumeToken;
+        let mut d = ds("tank/data");
+        let tok = ResumeToken {
+            object: Some(900),
+            offset: Some(4096),
+            bytes: Some(16384),
+            to_guid: Some(87654321),
+            to_name: Some("tank/dst".to_string()),
+            largeblock_ok: true,
+            ..ResumeToken::default()
+        };
+        d.set_resume_state(tok.clone());
+        assert!(d.has_resume_receive_state());
+        assert_eq!(d.resume_state().map(|t| t.object), Some(Some(900)));
+        let encoded = d.get_receive_resume_token().expect("a token");
+        // The stored state encodes to a token that decodes back to it (K6-7a codec).
+        assert_eq!(ResumeToken::decode(&encoded).expect("decode"), tok);
     }
 
     #[test]

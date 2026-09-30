@@ -691,6 +691,15 @@ impl Nvlist {
             }
             let (pair, next) = unpack_pair(buf, off)?;
             pairs.push(pair);
+            // A valid pair always advances at least 16 bytes; a non-advancing
+            // (or backwards) offset means the wire data is corrupt. Without
+            // this guard a wrapped `next` would loop forever on the same pair.
+            if next <= off {
+                return Err(NvpairError::InvalidPair {
+                    size: 0,
+                    offset: off,
+                });
+            }
             off = next;
         }
         Ok(Nvlist { pairs })
@@ -895,6 +904,14 @@ fn decode_embedded_nvl(buf: &[u8], mut off: usize) -> Result<(Nvlist, usize), Nv
         }
         let (pair, next) = unpack_pair(buf, off)?;
         pairs.push(pair);
+        // Same monotonicity guard as the top-level loop: a valid pair always
+        // advances at least 16 bytes.
+        if next <= off {
+            return Err(NvpairError::InvalidPair {
+                size: 0,
+                offset: off,
+            });
+        }
         off = next;
     }
     Ok((Nvlist { pairs }, off))
@@ -911,21 +928,27 @@ fn unpack_pair(buf: &[u8], start: usize) -> Result<(Nvpair, usize), NvpairError>
             have: buf.len(),
         });
     }
-    let nvp_size =
-        i32::from_le_bytes([buf[start], buf[start + 1], buf[start + 2], buf[start + 3]]) as usize;
-    if nvp_size < 16 {
+    let nvp_size_i =
+        i32::from_le_bytes([buf[start], buf[start + 1], buf[start + 2], buf[start + 3]]);
+    if nvp_size_i < 16 {
         return Err(NvpairError::InvalidPair {
-            size: nvp_size,
+            size: nvp_size_i as usize,
             offset: start,
         });
     }
-    if start + nvp_size > buf.len() {
+    let nvp_size = nvp_size_i as usize; // non-negative: safe `as usize`
+    let base_end = start
+        .checked_add(nvp_size)
+        .ok_or(NvpairError::BufferTooShort {
+            need: usize::MAX,
+            have: buf.len(),
+        })?;
+    if base_end > buf.len() {
         return Err(NvpairError::BufferTooShort {
-            need: start + nvp_size,
+            need: base_end,
             have: buf.len(),
         });
     }
-    let base_end = start + nvp_size;
 
     let name_sz = i16::from_le_bytes([buf[start + 4], buf[start + 5]]) as usize;
     let elem = i32::from_le_bytes([
@@ -1020,13 +1043,28 @@ fn unpack_pair(buf: &[u8], start: usize) -> Result<(Nvpair, usize), NvpairError>
 
 /// Reads exactly `len` bytes at `offset`, erroring if the buffer is short.
 fn read_bytes(buf: &[u8], offset: usize, len: usize) -> Result<&[u8], NvpairError> {
-    if offset + len > buf.len() {
+    let end = offset.checked_add(len).ok_or(NvpairError::BufferTooShort {
+        need: usize::MAX,
+        have: buf.len(),
+    })?;
+    if end > buf.len() {
         return Err(NvpairError::BufferTooShort {
-            need: offset + len,
+            need: end,
             have: buf.len(),
         });
     }
-    Ok(&buf[offset..offset + len])
+    Ok(&buf[offset..end])
+}
+
+/// Multiplies a wire-declared array length by its element size, erroring on
+/// overflow (a hostile `nvp_value_elem` could otherwise wrap on 32-bit
+/// targets and pass the bounds check in [`read_bytes`]).
+fn array_len(len: usize, elem_size: usize, buf: &[u8]) -> Result<usize, NvpairError> {
+    len.checked_mul(elem_size)
+        .ok_or(NvpairError::BufferTooShort {
+            need: usize::MAX,
+            have: buf.len(),
+        })
 }
 
 /// Decodes a scalar / string / flat-array value at `buf[offset]`.
@@ -1123,7 +1161,7 @@ fn decode_value(
         }
         DATA_TYPE_INT16_ARRAY => {
             let len = elem as usize;
-            let b = read_bytes(buf, offset, len * 2)?;
+            let b = read_bytes(buf, offset, array_len(len, 2, buf)?)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(i16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
@@ -1132,7 +1170,7 @@ fn decode_value(
         }
         DATA_TYPE_UINT16_ARRAY => {
             let len = elem as usize;
-            let b = read_bytes(buf, offset, len * 2)?;
+            let b = read_bytes(buf, offset, array_len(len, 2, buf)?)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
@@ -1141,7 +1179,7 @@ fn decode_value(
         }
         DATA_TYPE_INT32_ARRAY => {
             let len = elem as usize;
-            let b = read_bytes(buf, offset, len * 4)?;
+            let b = read_bytes(buf, offset, array_len(len, 4, buf)?)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(i32::from_le_bytes([
@@ -1155,7 +1193,7 @@ fn decode_value(
         }
         DATA_TYPE_UINT32_ARRAY => {
             let len = elem as usize;
-            let b = read_bytes(buf, offset, len * 4)?;
+            let b = read_bytes(buf, offset, array_len(len, 4, buf)?)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(u32::from_le_bytes([
@@ -1169,7 +1207,7 @@ fn decode_value(
         }
         DATA_TYPE_INT64_ARRAY => {
             let len = elem as usize;
-            let b = read_bytes(buf, offset, len * 8)?;
+            let b = read_bytes(buf, offset, array_len(len, 8, buf)?)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(i64::from_le_bytes([
@@ -1187,7 +1225,7 @@ fn decode_value(
         }
         DATA_TYPE_UINT64_ARRAY => {
             let len = elem as usize;
-            let b = read_bytes(buf, offset, len * 8)?;
+            let b = read_bytes(buf, offset, array_len(len, 8, buf)?)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(u64::from_le_bytes([
@@ -1924,6 +1962,100 @@ mod tests {
         assert!(unpacked.is_empty());
         assert_eq!(nvl, unpacked);
     }
+
+    // ── hostile wire buffers (decode must fail cleanly, never panic) ──
+
+    /// The 12-byte native list header (encoding, endian, 0, 0, version,
+    /// nvflag) — the prefix every crafted hostile buffer needs.
+    fn list_header() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(NV_ENCODE_NATIVE);
+        buf.push(host_endian());
+        buf.push(0);
+        buf.push(0);
+        buf.extend_from_slice(&NV_VERSION.to_le_bytes());
+        buf.extend_from_slice(&NV_UNIQUE_NAME.to_le_bytes());
+        buf
+    }
+
+    /// A 24-byte pair header (nvp_size, name_sz, reserve, elem, type, name
+    /// "a\0", padding to NV_ALIGN(16 + 2) = 24) with the fields the hostile
+    /// case under test.
+    fn pair(nvp_size: i32, name_sz: i16, elem: i32, dtype: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&nvp_size.to_le_bytes());
+        p.extend_from_slice(&name_sz.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&elem.to_le_bytes());
+        p.extend_from_slice(&dtype.to_le_bytes());
+        p.extend_from_slice(b"a\0");
+        p.extend_from_slice(&[0u8; 6]);
+        p
+    }
+
+    #[test]
+    fn hostile_negative_pair_size_is_rejected() {
+        // nvp_size = -1: the decode loop must reject it (InvalidPair), not
+        // wrap the negative into a `usize` and walk off the buffer.
+        let mut buf = list_header();
+        buf.extend_from_slice(&(-1i32).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 12]);
+        assert!(Nvlist::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn hostile_huge_pair_size_is_rejected() {
+        // nvp_size = i32::MAX (2 GiB) in a small buffer: the bounds check
+        // must fail cleanly. Pre-fix, `start + nvp_size` was an unchecked
+        // `usize` addition (debug overflow panic / release wrap).
+        let mut buf = list_header();
+        buf.extend_from_slice(&pair(i32::MAX, 2, 0, DATA_TYPE_UINT64));
+        assert!(Nvlist::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn hostile_huge_name_sz_is_rejected() {
+        // A plausibly-sized pair (nvp_size = 100) whose name_sz is
+        // i16::MAX: the name region cannot fit — BufferTooShort, no panic.
+        let mut buf = list_header();
+        buf.extend_from_slice(&pair(100, i16::MAX, 0, DATA_TYPE_UINT64));
+        buf.extend_from_slice(&[0u8; 100]);
+        assert!(Nvlist::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn hostile_huge_array_elem_is_rejected() {
+        // elem = u32::MAX (4 G elements): the `offset + len` and `len * 8`
+        // arithmetic in the array arms must be checked (a 32-bit wrap would
+        // otherwise pass the bounds check) and fail with BufferTooShort.
+        for dtype in [
+            DATA_TYPE_BYTE_ARRAY,
+            DATA_TYPE_INT16_ARRAY,
+            DATA_TYPE_INT32_ARRAY,
+            DATA_TYPE_INT64_ARRAY,
+            DATA_TYPE_UINT64_ARRAY,
+        ] {
+            let mut buf = list_header();
+            buf.extend_from_slice(&pair(100, 2, u32::MAX as i32, dtype));
+            buf.extend_from_slice(&[0u8; 100]); // so base_end (112) fits
+            assert!(Nvlist::unpack(&buf).is_err(), "dtype {dtype}");
+        }
+    }
+
+    #[test]
+    fn hostile_embedded_nvlist_pair_is_rejected() {
+        // A pair whose value is an embedded nvlist whose first inner pair
+        // has nvp_size = -1: the embedded decode must fail, not loop.
+        // Layout: list header (12) + pair header (24) + the 24-byte
+        // `nvlist_t` value region (within the 48-byte `nvp_size`, mirroring
+        // `pack_pair`'s NVLIST branch) + the inner pair at base_end = 60.
+        let mut buf = list_header();
+        buf.extend_from_slice(&pair(48, 2, 0, DATA_TYPE_NVLIST));
+        buf.extend_from_slice(&[0u8; 24]); // nvlist_t value region
+        buf.extend_from_slice(&(-1i32).to_le_bytes()); // inner nvp_size = -1
+        buf.extend_from_slice(&[0u8; 12]);
+        assert!(Nvlist::unpack(&buf).is_err());
+    }
 }
 
 /// Property-based tests (proptest) for the pack/unpack round-trip.
@@ -2038,6 +2170,14 @@ mod proptests {
             nvl.set("kids", NvpairValue::NvlistArray(vec![child.clone(), child]));
             let unpacked = Nvlist::unpack(&nvl.pack()).unwrap();
             prop_assert_eq!(nvl, unpacked);
+        }
+
+        /// No-panic / no-hang gate: any raw byte buffer must either decode
+        /// or fail with a `NvpairError` — never panic on an arithmetic
+        /// overflow and never loop forever on a non-advancing pair offset.
+        #[test]
+        fn unpack_never_panics(buf in proptest::collection::vec(any::<u8>(), 0..256)) {
+            let _ = Nvlist::unpack(&buf);
         }
     }
 }

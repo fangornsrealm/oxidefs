@@ -295,6 +295,97 @@ fn c_rust_encoded_token_decodes_in_c() {
 }
 
 // ---------------------------------------------------------------------------
+// E — the K6-7b receive-state shapes must not crash the genuine C decoder
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e_receive_state_shapes_survive_c_decode() {
+    use oxidefs_core::cabi::{
+        DMU_BACKUP_FEATURE_COMPRESSED, DMU_BACKUP_FEATURE_EMBED_DATA,
+        DMU_BACKUP_FEATURE_LARGE_BLOCKS, DMU_BACKUP_FEATURE_RAW,
+    };
+    use oxidefs_zfs::resume::zfs_send_saved;
+
+    let flags = DMU_BACKUP_FEATURE_LARGE_BLOCKS
+        | DMU_BACKUP_FEATURE_EMBED_DATA
+        | DMU_BACKUP_FEATURE_COMPRESSED
+        | DMU_BACKUP_FEATURE_RAW;
+
+    let shapes: Vec<(&str, ResumeToken)> = vec![
+        (
+            "receive_begin (no origin)",
+            ResumeToken::receive_begin_state(flags, 87654321, "tank/dst", 0),
+        ),
+        (
+            "receive_begin (origin)",
+            ResumeToken::receive_begin_state(flags, 87654321, "tank/dst", 1123581321358),
+        ),
+        ("saved after OBJECT", {
+            let mut t = ResumeToken::receive_begin_state(flags, 87654321, "tank/dst", 0);
+            t.save_resume_state(900, 0, 4096);
+            t
+        }),
+        ("saved after WRITE", {
+            let mut t = ResumeToken::receive_begin_state(flags, 87654321, "tank/dst", 0);
+            t.save_resume_state(900, 4096, 16384);
+            t
+        }),
+        (
+            "send_saved merge (no provided)",
+            zfs_send_saved(
+                ResumeToken::receive_begin_state(flags, 87654321, "tank/dst", 0),
+                None,
+                "tank/dst",
+            )
+            .expect("merge"),
+        ),
+        ("empty token", ResumeToken::default()),
+        (
+            "savedok only",
+            ResumeToken {
+                saved_ok: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "all-zero u64s",
+            ResumeToken {
+                object: Some(0),
+                offset: Some(0),
+                bytes: Some(0),
+                to_guid: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            "long toname",
+            ResumeToken {
+                to_name: Some("a".repeat(300)),
+                ..Default::default()
+            },
+        ),
+        (
+            "10-elem redact_snaps",
+            ResumeToken {
+                redact_snaps: (0..10).collect(),
+                ..Default::default()
+            },
+        ),
+        ("full + savedok", full_token()),
+    ];
+
+    let bin = compile_probe();
+    for (label, shape) in shapes {
+        let token = shape.encode();
+        let (status, out) = run_probe(&bin, &["check".to_string(), token.clone()]);
+        assert!(
+            status == 0,
+            "C decoder did not accept the {label} token (status {status})\ntoken: {token}\n{out}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // D — failure-class parity (both sides reject, same user-visible text)
 // ---------------------------------------------------------------------------
 

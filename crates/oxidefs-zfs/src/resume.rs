@@ -46,6 +46,11 @@ use alloc::{
     vec::Vec,
 };
 
+use oxidefs_core::cabi::{
+    DMU_BACKUP_FEATURE_COMPRESSED, DMU_BACKUP_FEATURE_EMBED_DATA, DMU_BACKUP_FEATURE_LARGE_BLOCKS,
+    DMU_BACKUP_FEATURE_RAW,
+};
+use oxidefs_core::{Error, OxideResult};
 use oxidefs_nvpair::Nvlist;
 
 use crate::chksum::fletcher4_compute;
@@ -333,6 +338,175 @@ impl ResumeToken {
     }
 }
 
+// ---------------------------------------------------------------------------
+// K6-7b — resumable-receive state machine (C `dmu_recv.c`) + saved-send
+// ---------------------------------------------------------------------------
+/// The base error message C's `zfs_send_saved` wraps every saved-send
+/// failure in (`libzfs_sendrecv.c`: `snprintf(errbuf, …, "saved send
+/// failed")`, passed as the `zfs_error` action). The CLI prints it as
+/// `<base>: <aux>` (`zfs_verror` → `"%s: %s\n"`, action then
+/// `libzfs_error_description` = the aux when one is set), so the aux texts
+/// in [`SendSavedError::to_c_aux`] are the *specific* reason and this base
+/// is what the CLI (K6-11) prepends.
+pub const ZFS_SEND_SAVED_BASE: &str = "saved send failed";
+
+/// A saved-send (`zfs send -t`) rejected by the dataset-state checks C's
+/// `zfs_send_saved` performs after decoding both tokens
+/// (`libzfs_sendrecv.c`). Each variant's [`Self::to_c_aux`] is the exact
+/// `zfs_error_aux` text; the base is [`ZFS_SEND_SAVED_BASE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendSavedError {
+    /// The provided token lacks `object` / `offset` / `bytes` / `toguid` —
+    /// C `zfs_error_aux("provided resume token is corrupt")`.
+    ProvidedTokenCorrupt,
+    /// The dataset's saved token has no `toguid` — C
+    /// `zfs_error_aux("dataset's resume token is corrupt")`.
+    SavedTokenCorrupt,
+    /// The provided token's `toguid` differs from the dataset's saved
+    /// `toguid` — C `zfs_error_aux("provided resume token does not match
+    /// dataset")`.
+    GuidMismatch,
+}
+
+impl SendSavedError {
+    /// The exact C `zfs_error_aux` text for this failure (the CLI stderr
+    /// parity text; the CLI prepends [`ZFS_SEND_SAVED_BASE`]).
+    #[must_use]
+    pub fn to_c_aux(&self) -> String {
+        match self {
+            Self::ProvidedTokenCorrupt => "provided resume token is corrupt".to_string(),
+            Self::SavedTokenCorrupt => "dataset's resume token is corrupt".to_string(),
+            Self::GuidMismatch => "provided resume token does not match dataset".to_string(),
+        }
+    }
+}
+
+impl ResumeToken {
+    /// The initial resumable-receive state a resumable receive writes when it
+    /// begins (C `dmu_recv_begin_sync`, the `drc->drc_resumable` branch):
+    /// `OBJECT = 1`, `OFFSET = 0`, `BYTES = 0`, `TOGUID = to_guid`,
+    /// `TONAME = to_name`, `FROMGUID = from_guid` **only when non-zero**, and
+    /// the capability booleans set exactly when their feature flag is
+    /// present. The redacted-snapshot arrays are left empty — C fills
+    /// `book_redact_snaps` from the stream's `BEGINNV_REDACT_FROM_SNAPS`
+    /// nvlist, which the caller (the recv driver) attaches afterwards.
+    #[must_use]
+    pub fn receive_begin_state(
+        featureflags: u64,
+        to_guid: u64,
+        to_name: &str,
+        from_guid: u64,
+    ) -> Self {
+        Self {
+            from_guid: (from_guid != 0).then_some(from_guid),
+            object: Some(1),
+            offset: Some(0),
+            bytes: Some(0),
+            to_guid: Some(to_guid),
+            to_name: Some(to_name.to_string()),
+            largeblock_ok: (featureflags & DMU_BACKUP_FEATURE_LARGE_BLOCKS) != 0,
+            embed_ok: (featureflags & DMU_BACKUP_FEATURE_EMBED_DATA) != 0,
+            compress_ok: (featureflags & DMU_BACKUP_FEATURE_COMPRESSED) != 0,
+            raw_ok: (featureflags & DMU_BACKUP_FEATURE_RAW) != 0,
+            ..Default::default()
+        }
+    }
+
+    /// Advance the resumable-receive state to the object / offset / bytes
+    /// just received (C `save_resume_state`). C's invariants — `object`
+    /// non-zero (we only resume from data records), and `object` / `offset`
+    /// / `bytes` monotonic non-decreasing in stream order — are `ASSERT`s
+    /// (debug-only in C), so they are `debug_assert!`s here: `release`
+    /// builds just record the new state, exactly as C does.
+    ///
+    /// C also `ASSERT`s `bytes_read != 0` because it uses `bytes != 0` as a
+    /// "state written" flag on the ZAP entries. That flag is unneeded here —
+    /// this state's presence is carried by the surrounding `Option` (it is
+    /// `Some` as soon as a resumable receive begins) — so `bytes` may
+    /// legitimately be `0` at the first record (the stream start).
+    pub fn save_resume_state(&mut self, object: u64, offset: u64, bytes_read: u64) {
+        debug_assert!(object != 0, "C ASSERT(object != 0)");
+        debug_assert!(
+            object >= self.object.unwrap_or(0),
+            "C ASSERT3U(object, >=, ds_resume_object)"
+        );
+        debug_assert!(
+            object != self.object.unwrap_or(0) || offset >= self.offset.unwrap_or(0),
+            "C ASSERT(object != ds_resume_object || offset >= ds_resume_offset)"
+        );
+        debug_assert!(
+            bytes_read >= self.bytes.unwrap_or(0),
+            "C ASSERT3U(rwa->bytes_read, >=, ds_resume_bytes)"
+        );
+        self.object = Some(object);
+        self.offset = Some(offset);
+        self.bytes = Some(bytes_read);
+    }
+
+    /// Verify a resumed send's `BEGIN` record matches the saved state (C
+    /// `resume_check`): the stream's `resume_object` / `resume_offset` must
+    /// both be present and equal the saved `object` / `offset`. C returns
+    /// `EINVAL` for both a missing field and a mismatch, so both map to
+    /// [`Error::InvalidArgument`].
+    pub fn resume_check(
+        &self,
+        provided_object: Option<u64>,
+        provided_offset: Option<u64>,
+    ) -> OxideResult<()> {
+        let provided_object = provided_object.ok_or(Error::InvalidArgument)?;
+        let provided_offset = provided_offset.ok_or(Error::InvalidArgument)?;
+        let stored_object = self.object.ok_or(Error::InvalidArgument)?;
+        let stored_offset = self.offset.ok_or(Error::InvalidArgument)?;
+        if provided_object != stored_object || provided_offset != stored_offset {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(())
+    }
+}
+
+/// The `zfs send -t` merge C's `zfs_send_saved` performs:
+///
+/// 1. If a `provided` resume token is given, require `object` / `offset` /
+///    `bytes` / `toguid` all present ([`SendSavedError::ProvidedTokenCorrupt`]);
+/// 2. require the dataset's `saved` token to have a `toguid`
+///    ([`SendSavedError::SavedTokenCorrupt`]);
+/// 3. require the two `toguid`s to match ([`SendSavedError::GuidMismatch`])
+///    — in that exact order;
+/// 4. unconditionally rewrite `object` / `offset` / `bytes` (from the
+///    provided token, or `0` when none was given) and `toname` to the
+///    dataset's own name, returning the merged token that `zfs_send_resume`
+///    then feeds to the stream.
+///
+/// Both tokens arrive already decoded (a decode failure is
+/// [`ResumeTokenError`], its aux carried by [`ResumeTokenError::to_c_aux`],
+/// base [`ZFS_SEND_SAVED_BASE`]).
+#[must_use]
+pub fn zfs_send_saved(
+    saved: ResumeToken,
+    provided: Option<ResumeToken>,
+    dataset_name: &str,
+) -> Result<ResumeToken, SendSavedError> {
+    let mut object = 0;
+    let mut offset = 0;
+    let mut bytes = 0;
+    if let Some(resume) = provided {
+        object = resume.object.ok_or(SendSavedError::ProvidedTokenCorrupt)?;
+        offset = resume.offset.ok_or(SendSavedError::ProvidedTokenCorrupt)?;
+        bytes = resume.bytes.ok_or(SendSavedError::ProvidedTokenCorrupt)?;
+        let resume_guid = resume.to_guid.ok_or(SendSavedError::ProvidedTokenCorrupt)?;
+        let saved_guid = saved.to_guid.ok_or(SendSavedError::SavedTokenCorrupt)?;
+        if resume_guid != saved_guid {
+            return Err(SendSavedError::GuidMismatch);
+        }
+    }
+    let mut merged = saved;
+    merged.object = Some(object);
+    merged.offset = Some(offset);
+    merged.bytes = Some(bytes);
+    merged.to_name = Some(dataset_name.to_string());
+    Ok(merged)
+}
+
 /// Encode `bytes` as lowercase hex (C's `%02x` per byte).
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -383,6 +557,7 @@ fn sscanf_hex(s: &str) -> Option<(u64, &str)> {
 mod tests {
     use super::*;
     use oxidefs_nvpair::NvpairValue;
+    use proptest::prelude::*;
 
     /// A full-featured resume state (every field present) — the same state
     /// the C golden probe (`tests/abi/resume_token_probe.c`) encodes, so
@@ -546,6 +721,61 @@ mod tests {
     }
 
     #[test]
+    fn decode_huge_packed_len_is_decompression_failed_not_panic() {
+        // Regression: a frame with a valid fletcher-4 checksum and a valid
+        // zlib payload, but a declared packed length of u64::MAX. Before the
+        // expansion cap in `gzip_decompress`, this allocated `usize::MAX`
+        // bytes (capacity-overflow panic — a process crash); now it fails
+        // with C's own failure class.
+        let payload =
+            gzip_compress(b"hello world, this is a packed nvlist", 6).expect("compresses");
+        let cksum = fletcher4_compute(&payload).as_words()[0];
+        let token = format!("1-{cksum:x}-ffffffffffffffff-{}", hex_encode(&payload));
+        assert_eq!(
+            ResumeToken::decode(&token),
+            Err(ResumeTokenError::DecompressionFailed)
+        );
+    }
+
+    #[test]
+    fn decode_valid_stream_tiny_declared_len_is_decompression_failed() {
+        // A valid zlib payload (the recomputed checksum passes) whose
+        // declared packed length (1) is far *below* its expansion: the
+        // decompressor requires the exact declared length, so this is a
+        // clean DecompressionFailed — never truncated data, never a panic.
+        let payload =
+            gzip_compress(b"hello world, this is a packed nvlist", 6).expect("compresses");
+        let cksum = fletcher4_compute(&payload).as_words()[0];
+        let token = format!("1-{cksum:x}-1-{}", hex_encode(&payload));
+        assert_eq!(
+            ResumeToken::decode(&token),
+            Err(ResumeTokenError::DecompressionFailed)
+        );
+    }
+
+    // -- no-panic gate (proptest) ------------------------------------------
+
+    proptest!(
+        /// Arbitrary frames — random version / checksum / packed length /
+        /// payload bytes — must never panic [`ResumeToken::decode`]: they
+        /// either decode or fail with a [`ResumeTokenError`]. (The pre-fix
+        /// huge-`packed_len` frame instead panicked with capacity overflow.)
+        #[test]
+        fn decode_never_panics(
+            version in 0u32..=u32::MAX,
+            cksum in any::<u64>(),
+            packed_len in any::<u64>(),
+            payload in proptest::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let token = format!(
+                "{version}-{cksum:x}-{packed_len:x}-{}",
+                hex_encode(&payload)
+            );
+            let _ = ResumeToken::decode(&token);
+        }
+    );
+
+    #[test]
     fn packed_nvlist_is_stable() {
         let t = full_token();
         assert_eq!(t.packed_nvlist(), t.to_nvlist().pack());
@@ -563,5 +793,237 @@ mod tests {
         let nvl = full_token().to_nvlist();
         let v = nvl.get(FIELD_LARGEBLOCKOK).expect("present");
         assert_eq!(*v, NvpairValue::Bool(true));
+    }
+
+    // -- K6-7b: resumable-receive state machine (C dmu_recv.c) -------------
+
+    #[test]
+    fn receive_begin_state_initial_values() {
+        let t = ResumeToken::receive_begin_state(0, 87654321, "tank/dst", 0);
+        // C dmu_recv_begin_sync: OBJECT=1, OFFSET=0, BYTES=0, TOGUID, TONAME.
+        assert_eq!(t.object, Some(1));
+        assert_eq!(t.offset, Some(0));
+        assert_eq!(t.bytes, Some(0));
+        assert_eq!(t.to_guid, Some(87654321));
+        assert_eq!(t.to_name.as_deref(), Some("tank/dst"));
+        // FROMGUID is written only when non-zero (drrb->drr_fromguid != 0).
+        assert_eq!(t.from_guid, None);
+        // No capability flags → no capability booleans set.
+        assert!(!t.largeblock_ok && !t.embed_ok && !t.compress_ok && !t.raw_ok);
+    }
+
+    #[test]
+    fn receive_begin_state_fromguid_only_when_nonzero() {
+        assert_eq!(
+            ResumeToken::receive_begin_state(0, 1, "d", 1123581321358).from_guid,
+            Some(1123581321358)
+        );
+        assert_eq!(
+            ResumeToken::receive_begin_state(0, 1, "d", 0).from_guid,
+            None
+        );
+    }
+
+    #[test]
+    fn receive_begin_state_capability_flag_mapping() {
+        use oxidefs_core::cabi::{
+            DMU_BACKUP_FEATURE_COMPRESSED, DMU_BACKUP_FEATURE_EMBED_DATA,
+            DMU_BACKUP_FEATURE_LARGE_BLOCKS, DMU_BACKUP_FEATURE_RAW,
+        };
+        // Each flag independently maps to its capability boolean.
+        let all = ResumeToken::receive_begin_state(
+            DMU_BACKUP_FEATURE_LARGE_BLOCKS
+                | DMU_BACKUP_FEATURE_EMBED_DATA
+                | DMU_BACKUP_FEATURE_COMPRESSED
+                | DMU_BACKUP_FEATURE_RAW,
+            1,
+            "d",
+            0,
+        );
+        assert!(all.largeblock_ok && all.embed_ok && all.compress_ok && all.raw_ok);
+
+        let one = ResumeToken::receive_begin_state(DMU_BACKUP_FEATURE_EMBED_DATA, 1, "d", 0);
+        assert!(!one.largeblock_ok);
+        assert!(one.embed_ok);
+        assert!(!one.compress_ok);
+        assert!(!one.raw_ok);
+    }
+
+    #[test]
+    fn save_resume_state_advances() {
+        let mut t = ResumeToken::receive_begin_state(0, 1, "tank/dst", 0);
+        assert_eq!(t.object, Some(1));
+        assert_eq!(t.offset, Some(0));
+        assert_eq!(t.bytes, Some(0));
+        t.save_resume_state(900, 4096, 16384);
+        assert_eq!(t.object, Some(900));
+        assert_eq!(t.offset, Some(4096));
+        assert_eq!(t.bytes, Some(16384));
+        // The identity fields survive the advance.
+        assert_eq!(t.to_guid, Some(1));
+        assert_eq!(t.to_name.as_deref(), Some("tank/dst"));
+    }
+
+    #[test]
+    fn save_resume_state_is_monotonic() {
+        let mut t = ResumeToken::receive_begin_state(0, 1, "d", 0);
+        t.save_resume_state(100, 0, 1024);
+        t.save_resume_state(100, 512, 2048); // same object, higher offset
+        t.save_resume_state(200, 0, 4096); // higher object
+        assert_eq!(t.object, Some(200));
+        assert_eq!(t.offset, Some(0));
+        assert_eq!(t.bytes, Some(4096));
+    }
+
+    #[test]
+    fn resume_check_matches() {
+        let mut t = ResumeToken::receive_begin_state(0, 1, "d", 0);
+        t.save_resume_state(900, 4096, 16384);
+        assert_eq!(t.resume_check(Some(900), Some(4096)), Ok(()));
+    }
+
+    #[test]
+    fn resume_check_mismatch_is_einval() {
+        let mut t = ResumeToken::receive_begin_state(0, 1, "d", 0);
+        t.save_resume_state(900, 4096, 16384);
+        assert_eq!(
+            t.resume_check(Some(901), Some(4096)),
+            Err(Error::InvalidArgument),
+            "object mismatch"
+        );
+        assert_eq!(
+            t.resume_check(Some(900), Some(4097)),
+            Err(Error::InvalidArgument),
+            "offset mismatch"
+        );
+    }
+
+    #[test]
+    fn resume_check_missing_provided_is_einval() {
+        let mut t = ResumeToken::receive_begin_state(0, 1, "d", 0);
+        t.save_resume_state(900, 4096, 16384);
+        assert_eq!(
+            t.resume_check(None, Some(4096)),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(t.resume_check(Some(900), None), Err(Error::InvalidArgument));
+        assert_eq!(t.resume_check(None, None), Err(Error::InvalidArgument));
+    }
+
+    // -- K6-7b: zfs send -t (C zfs_send_saved) -----------------------------
+
+    /// A saved state as a resumable receive would leave it: identity + an
+    /// advanced object/offset/bytes.
+    fn saved_state() -> ResumeToken {
+        let mut t = ResumeToken::receive_begin_state(0, 87654321, "tank/orig", 0);
+        t.save_resume_state(900, 4096, 16384);
+        t
+    }
+
+    #[test]
+    fn zfs_send_saved_no_provided_resets_to_stream_start() {
+        // C: obj/off/bytes default to 0 and toname is the dataset's own name.
+        let merged = zfs_send_saved(saved_state(), None, "tank/resumed").expect("ok");
+        assert_eq!(merged.object, Some(0));
+        assert_eq!(merged.offset, Some(0));
+        assert_eq!(merged.bytes, Some(0));
+        assert_eq!(merged.to_guid, Some(87654321));
+        assert_eq!(merged.to_name.as_deref(), Some("tank/resumed"));
+    }
+
+    #[test]
+    fn zfs_send_saved_with_provided_uses_its_position() {
+        let mut provided = ResumeToken::default();
+        provided.object = Some(900);
+        provided.offset = Some(4096);
+        provided.bytes = Some(16384);
+        provided.to_guid = Some(87654321);
+        let merged = zfs_send_saved(saved_state(), Some(provided), "tank/resumed").expect("ok");
+        assert_eq!(merged.object, Some(900));
+        assert_eq!(merged.offset, Some(4096));
+        assert_eq!(merged.bytes, Some(16384));
+        assert_eq!(merged.to_name.as_deref(), Some("tank/resumed"));
+    }
+
+    #[test]
+    fn zfs_send_saved_rejects_provided_without_fields() {
+        // A provided token must carry object/offset/bytes/toguid; missing any
+        // one is ProvidedTokenCorrupt. Strip each field, in turn.
+        let base = || ResumeToken {
+            object: Some(900),
+            offset: Some(4096),
+            bytes: Some(16384),
+            to_guid: Some(87654321),
+            ..Default::default()
+        };
+        let mut p = base();
+        p.object = None;
+        assert_eq!(
+            zfs_send_saved(saved_state(), Some(p), "d").unwrap_err(),
+            SendSavedError::ProvidedTokenCorrupt
+        );
+        let mut p = base();
+        p.offset = None;
+        assert_eq!(
+            zfs_send_saved(saved_state(), Some(p), "d").unwrap_err(),
+            SendSavedError::ProvidedTokenCorrupt
+        );
+        let mut p = base();
+        p.bytes = None;
+        assert_eq!(
+            zfs_send_saved(saved_state(), Some(p), "d").unwrap_err(),
+            SendSavedError::ProvidedTokenCorrupt
+        );
+        let mut p = base();
+        p.to_guid = None;
+        assert_eq!(
+            zfs_send_saved(saved_state(), Some(p), "d").unwrap_err(),
+            SendSavedError::ProvidedTokenCorrupt
+        );
+    }
+
+    #[test]
+    fn zfs_send_saved_rejects_saved_without_toguid() {
+        let mut saved = saved_state();
+        saved.to_guid = None;
+        let mut provided = ResumeToken::default();
+        provided.object = Some(900);
+        provided.offset = Some(4096);
+        provided.bytes = Some(16384);
+        provided.to_guid = Some(1);
+        assert_eq!(
+            zfs_send_saved(saved, Some(provided), "d").unwrap_err(),
+            SendSavedError::SavedTokenCorrupt
+        );
+    }
+
+    #[test]
+    fn zfs_send_saved_rejects_guid_mismatch() {
+        let mut provided = ResumeToken::default();
+        provided.object = Some(900);
+        provided.offset = Some(4096);
+        provided.bytes = Some(16384);
+        provided.to_guid = Some(999); // ≠ saved's 87654321
+        assert_eq!(
+            zfs_send_saved(saved_state(), Some(provided), "d").unwrap_err(),
+            SendSavedError::GuidMismatch
+        );
+    }
+
+    #[test]
+    fn send_saved_error_aux_texts_match_c() {
+        assert_eq!(ZFS_SEND_SAVED_BASE, "saved send failed");
+        assert_eq!(
+            SendSavedError::ProvidedTokenCorrupt.to_c_aux(),
+            "provided resume token is corrupt"
+        );
+        assert_eq!(
+            SendSavedError::SavedTokenCorrupt.to_c_aux(),
+            "dataset's resume token is corrupt"
+        );
+        assert_eq!(
+            SendSavedError::GuidMismatch.to_c_aux(),
+            "provided resume token does not match dataset"
+        );
     }
 }
