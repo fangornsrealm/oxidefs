@@ -950,7 +950,17 @@ fn unpack_pair(buf: &[u8], start: usize) -> Result<(Nvpair, usize), NvpairError>
         });
     }
 
-    let name_sz = i16::from_le_bytes([buf[start + 4], buf[start + 5]]) as usize;
+    let name_sz_i = i16::from_le_bytes([buf[start + 4], buf[start + 5]]);
+    if name_sz_i < 0 {
+        // A negative name size is an invalid pair; letting it sign-extend
+        // into a `usize` would overflow the bounds-check addition on 32-bit
+        // (debug panic) and silently truncate the name on 32-bit release.
+        return Err(NvpairError::InvalidPair {
+            size: name_sz_i as usize,
+            offset: start,
+        });
+    }
+    let name_sz = name_sz_i as usize;
     let elem = i32::from_le_bytes([
         buf[start + 8],
         buf[start + 9],
@@ -990,7 +1000,22 @@ fn unpack_pair(buf: &[u8], start: usize) -> Result<(Nvpair, usize), NvpairError>
     if dtype == DATA_TYPE_NVLIST_ARRAY {
         let nelem = elem as usize;
         // value region = [nelem*8 pointer array][nelem*24 nvlist_t headers]
-        let content_start = value_offset + nelem * 8 + nelem * 24;
+        // The region must exist before any allocation: a hostile `elem`
+        // must not be able to reserve `nelem * sizeof(Nvlist)` bytes — a
+        // failed reservation aborts the process, while C libnvpair
+        // rejects the same input with a clean error.
+        let content_start = value_offset.checked_add(array_len(nelem, 32, buf)?).ok_or(
+            NvpairError::BufferTooShort {
+                need: usize::MAX,
+                have: buf.len(),
+            },
+        )?;
+        if content_start > buf.len() {
+            return Err(NvpairError::BufferTooShort {
+                need: content_start,
+                have: buf.len(),
+            });
+        }
         let mut arr = Vec::with_capacity(nelem);
         let mut off = content_start;
         for _ in 0..nelem {
@@ -1008,7 +1033,34 @@ fn unpack_pair(buf: &[u8], start: usize) -> Result<(Nvpair, usize), NvpairError>
     }
     if dtype == DATA_TYPE_STRING_ARRAY {
         let nelem = elem as usize;
-        let str_start = value_offset + nelem * 8;
+        let str_start = value_offset.checked_add(array_len(nelem, 8, buf)?).ok_or(
+            NvpairError::BufferTooShort {
+                need: usize::MAX,
+                have: buf.len(),
+            },
+        )?;
+        if str_start > buf.len() {
+            return Err(NvpairError::BufferTooShort {
+                need: str_start,
+                have: buf.len(),
+            });
+        }
+        // Each element needs at least its NUL terminator, so `nelem` is
+        // bounded by the bytes left in the buffer: a hostile `elem` must
+        // not be able to reserve `nelem * sizeof(String)` bytes (a failed
+        // reservation aborts the process).
+        let strings_end = str_start
+            .checked_add(nelem)
+            .ok_or(NvpairError::BufferTooShort {
+                need: usize::MAX,
+                have: buf.len(),
+            })?;
+        if strings_end > buf.len() {
+            return Err(NvpairError::BufferTooShort {
+                need: strings_end,
+                have: buf.len(),
+            });
+        }
         let mut strings = Vec::with_capacity(nelem);
         let mut off = str_start;
         for _ in 0..nelem {
@@ -1065,6 +1117,29 @@ fn array_len(len: usize, elem_size: usize, buf: &[u8]) -> Result<usize, NvpairEr
             need: usize::MAX,
             have: buf.len(),
         })
+}
+
+/// Ensures an XDR array of `len` elements (each at least 4 bytes on the
+/// wire) is actually present in `buf` from `off`.
+///
+/// Bounds the per-element allocation *before* it happens: a hostile
+/// `nelem` could otherwise reserve `len * sizeof(element)` bytes via
+/// `Vec::with_capacity`, and a failed reservation aborts the process
+/// (C's `zalloc` failure surfaces as a clean error for the same input).
+fn xdr_array_fits(off: usize, len: usize, buf: &[u8]) -> Result<(), NvpairError> {
+    let end = off
+        .checked_add(array_len(len, 4, buf)?)
+        .ok_or(NvpairError::BufferTooShort {
+            need: usize::MAX,
+            have: buf.len(),
+        })?;
+    if end > buf.len() {
+        return Err(NvpairError::BufferTooShort {
+            need: end,
+            have: buf.len(),
+        });
+    }
+    Ok(())
 }
 
 /// Decodes a scalar / string / flat-array value at `buf[offset]`.
@@ -1582,6 +1657,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_BOOLEAN_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1592,6 +1668,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_INT8_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1602,6 +1679,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_UINT8_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1612,6 +1690,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_INT16_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1622,6 +1701,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_UINT16_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1632,6 +1712,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_INT32_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1642,6 +1723,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_UINT32_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1652,6 +1734,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_INT64_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1662,6 +1745,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_UINT64_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off + 4, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off + 4;
             for _ in 0..len {
@@ -1672,6 +1756,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_STRING_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off;
             for _ in 0..len {
@@ -1688,6 +1773,7 @@ fn xdr_decode_value(
         }
         DATA_TYPE_NVLIST_ARRAY => {
             let len = nelem as usize;
+            xdr_array_fits(off, len, buf)?;
             let mut out = Vec::with_capacity(len);
             let mut o = off;
             for _ in 0..len {
@@ -2055,6 +2141,64 @@ mod tests {
         buf.extend_from_slice(&(-1i32).to_le_bytes()); // inner nvp_size = -1
         buf.extend_from_slice(&[0u8; 12]);
         assert!(Nvlist::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn hostile_string_array_huge_elem_is_rejected() {
+        // elem = i32::MAX (2 G strings): the STRING_ARRAY branch must validate
+        // the array against the buffer before reserving `nelem * sizeof(String)`
+        // — an oversized reservation fails and aborts the process, while C
+        // libnvpair returns a clean error for the same input.
+        let mut buf = list_header();
+        buf.extend_from_slice(&pair(124, 2, i32::MAX, DATA_TYPE_STRING_ARRAY));
+        buf.extend_from_slice(&[0u8; 124]); // so base_end (136) fits
+        assert!(Nvlist::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn hostile_nvlist_array_huge_elem_is_rejected() {
+        // elem = i32::MAX: the same unbounded-reservation defect in the
+        // NVLIST_ARRAY branch (and its unchecked `nelem * 8 + nelem * 24`
+        // offset arithmetic).
+        let mut buf = list_header();
+        buf.extend_from_slice(&pair(124, 2, i32::MAX, DATA_TYPE_NVLIST_ARRAY));
+        buf.extend_from_slice(&[0u8; 124]); // so base_end (136) fits
+        assert!(Nvlist::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn hostile_negative_name_sz_is_rejected() {
+        // name_sz = -1 must be rejected as an invalid pair, not sign-extended
+        // to a huge `usize` (on 32-bit that overflows the bounds-check
+        // addition in debug and silently truncates the name in release).
+        let mut buf = list_header();
+        buf.extend_from_slice(&pair(32, -1, 0, DATA_TYPE_UINT64));
+        buf.extend_from_slice(&[0u8; 20]);
+        assert!(Nvlist::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn hostile_xdr_array_huge_nelem_is_rejected() {
+        // Pool-label (XDR) pair with nelem = i32::MAX: the XDR array branches
+        // must bound the reservation by the buffer before allocating.
+        for dtype in [
+            DATA_TYPE_UINT8_ARRAY,
+            DATA_TYPE_STRING_ARRAY,
+            DATA_TYPE_NVLIST_ARRAY,
+        ] {
+            let mut buf = vec![NV_ENCODE_XDR, host_endian(), 0, 0];
+            buf.extend_from_slice(&NV_VERSION.to_le_bytes()); // version
+            buf.extend_from_slice(&NV_UNIQUE_NAME.to_le_bytes()); // nvflag
+            buf.extend_from_slice(&100u32.to_be_bytes()); // pair encode_len
+            buf.extend_from_slice(&100u32.to_be_bytes()); // pair decode_len
+            buf.extend_from_slice(&1u32.to_be_bytes()); // name_len
+            buf.push(b'a');
+            buf.extend_from_slice(&[0u8; 3]); // pad name to 4
+            buf.extend_from_slice(&(dtype as u32).to_be_bytes());
+            buf.extend_from_slice(&(i32::MAX as u32).to_be_bytes()); // nelem
+            buf.extend_from_slice(&[0u8; 16]);
+            assert!(Nvlist::unpack_xdr(&buf).is_err(), "dtype {dtype}");
+        }
     }
 }
 

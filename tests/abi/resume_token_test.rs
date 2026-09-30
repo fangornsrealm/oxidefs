@@ -386,6 +386,220 @@ fn e_receive_state_shapes_survive_c_decode() {
 }
 
 // ---------------------------------------------------------------------------
+// F — crash battery: the genuine C decoder must not crash (exit by signal)
+// on any Rust-encoded token shape, including ones the real send/receive
+// flow produces.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f_crash_battery_no_signal() {
+    let bin = compile_probe();
+    let shapes: Vec<(String, ResumeToken)> = vec![
+        (
+            "empty array redact_snaps".into(),
+            ResumeToken {
+                redact_snaps: vec![],
+                ..Default::default()
+            },
+        ),
+        (
+            "empty array bookmark".into(),
+            ResumeToken {
+                bookmark_redact_snaps: vec![],
+                ..Default::default()
+            },
+        ),
+        (
+            "both arrays empty".into(),
+            ResumeToken {
+                redact_snaps: vec![],
+                bookmark_redact_snaps: vec![],
+                ..Default::default()
+            },
+        ),
+        (
+            "single zero redact".into(),
+            ResumeToken {
+                redact_snaps: vec![0],
+                ..Default::default()
+            },
+        ),
+        (
+            "redact 100 elems".into(),
+            ResumeToken {
+                redact_snaps: (0..100).collect(),
+                ..Default::default()
+            },
+        ),
+        (
+            "redact 1000 elems".into(),
+            ResumeToken {
+                redact_snaps: (0..1000).collect(),
+                ..Default::default()
+            },
+        ),
+        (
+            "toname 10k".into(),
+            ResumeToken {
+                to_name: Some("a".repeat(10_000)),
+                ..Default::default()
+            },
+        ),
+        (
+            "toname 1 char".into(),
+            ResumeToken {
+                to_name: Some("a".to_string()),
+                ..Default::default()
+            },
+        ),
+        (
+            "only fromguid".into(),
+            ResumeToken {
+                from_guid: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            "only object".into(),
+            ResumeToken {
+                object: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            "only offset".into(),
+            ResumeToken {
+                offset: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            "only bytes".into(),
+            ResumeToken {
+                bytes: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            "only toguid".into(),
+            ResumeToken {
+                to_guid: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            "fromguid zero present".into(),
+            ResumeToken {
+                from_guid: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            "u64 max values".into(),
+            ResumeToken {
+                object: Some(u64::MAX),
+                offset: Some(u64::MAX),
+                bytes: Some(u64::MAX),
+                to_guid: Some(u64::MAX),
+                ..Default::default()
+            },
+        ),
+        (
+            "savedok+redact".into(),
+            ResumeToken {
+                saved_ok: true,
+                redact_snaps: vec![1, 2],
+                ..Default::default()
+            },
+        ),
+        (
+            "savedok+bookmark".into(),
+            ResumeToken {
+                saved_ok: true,
+                bookmark_redact_snaps: vec![3],
+                ..Default::default()
+            },
+        ),
+        (
+            "max token".into(),
+            ResumeToken {
+                from_guid: Some(1),
+                object: Some(2),
+                offset: Some(3),
+                bytes: Some(4),
+                to_guid: Some(5),
+                to_name: Some("tank/x".into()),
+                largeblock_ok: true,
+                embed_ok: true,
+                compress_ok: true,
+                raw_ok: true,
+                saved_ok: true,
+                redact_snaps: vec![1, 2, 3],
+                bookmark_redact_snaps: vec![4],
+            },
+        ),
+    ];
+    let frames: Vec<String> = vec![
+        "1-0-0-".into(),                                      // empty payload
+        "1-2-3-abc".into(),                                   // odd-length hex
+        "1-2-3-ggg".into(),                                   // non-hex payload
+        "4294967295-0-0-".into(),                             // version max u32
+        "4294967296-0-0-".into(),                             // version overflow
+        "-1-0-0-".into(),                                     // negative version
+        "1-0-ffffffffffffffff-".into(),                       // packed_len u64 max
+        "1-0-0-".repeat(2).trim_end_matches('-').to_string(), // weird dash
+        " 1-0-0-".into(),                                     // leading space
+        "1-0-0- \n".into(),                                   // trailing space+newline in payload
+    ];
+    let mut crashed: Vec<String> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    for (label, shape) in &shapes {
+        let token = shape.encode();
+        let output = std::process::Command::new(&bin)
+            .args(["check", token.as_str()])
+            .output()
+            .unwrap_or_else(|e| panic!("probe exec failed for {label}: {e}"));
+        let status = output.status;
+        if status.code().is_none() {
+            crashed.push(format!("SHAPE {label}: token={token}"));
+        } else if status.code() != Some(0) {
+            rejected.push(format!(
+                "SHAPE {label}: rc={} out={}",
+                status.code().unwrap(),
+                String::from_utf8_lossy(&output.stdout)
+            ));
+        }
+    }
+    for frame in &frames {
+        let output = std::process::Command::new(&bin)
+            .args(["check", frame.as_str()])
+            .output()
+            .unwrap_or_else(|e| panic!("probe exec failed for {frame:?}: {e}"));
+        let status = output.status;
+        if status.code().is_none() {
+            crashed.push(format!("FRAME {frame:?}"));
+        } else if status.code() != Some(0) {
+            rejected.push(format!(
+                "FRAME {frame:?}: rc={} out={}",
+                status.code().unwrap(),
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    for r in &rejected {
+        eprintln!("REJECTED (ok): {r}");
+    }
+    assert!(
+        crashed.is_empty(),
+        "C decoder crashed on:\n{}",
+        crashed.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // D — failure-class parity (both sides reject, same user-visible text)
 // ---------------------------------------------------------------------------
 
