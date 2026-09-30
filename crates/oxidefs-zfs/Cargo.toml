@@ -64,3 +64,9 @@ required-features = ["zstd"]
 [[test]]
 name = "enum_tables"
 path = "../../tests/abi/enum_tables_test.rs"
+
+# K6-7 resume-token golden (pinned against the installed OpenZFS C libraries;
+# see tests/abi/resume_token_test.rs for the host requirements).
+[[test]]
+name = "resume_token"
+path = "../../tests/abi/resume_token_test.rs"

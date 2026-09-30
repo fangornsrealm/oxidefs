@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn array_feature_rejects_boolean_feature() {
-        let mut d = ds("tank");
+        let d = ds("tank");
         let err = d
             .get_uint64_array_feature(SPA_FEATURE_LONGNAME)
             .err()

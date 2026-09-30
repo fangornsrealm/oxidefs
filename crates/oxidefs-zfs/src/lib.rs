@@ -46,6 +46,7 @@ pub mod dmu;
 pub mod dsl;
 pub mod io;
 pub mod metaslab;
+pub mod resume;
 pub mod spa;
 pub mod txg;
 pub mod vdev;

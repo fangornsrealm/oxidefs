@@ -622,6 +622,11 @@ impl Nvlist {
     // ── pack ─────────────────────────────────────────────────────
 
     /// Serializes this nvlist into the native wire format.
+    ///
+    /// Pairs are emitted in **insertion order**: the C `nvlist_t` keeps its
+    /// `nvpair` linked list (`priv->nvp_list`) in insertion order (`nvlist_
+    /// add_nvpair` appends at `nvp_last`), and `nvlist_pack` walks that
+    /// order, so a byte-for-byte compatible encode must preserve it.
     pub fn pack(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
         // 4-byte nvs_header
@@ -634,7 +639,7 @@ impl Nvlist {
         // nvl_nvflag (C fnvlist_alloc ⇒ NV_UNIQUE_NAME)
         buf.extend_from_slice(&NV_UNIQUE_NAME.to_le_bytes());
         // nvl_priv
-        // pairs
+        // pairs (C nvlist order: insertion order)
         for pair in &self.pairs {
             pack_pair(pair, &mut buf);
         }
@@ -853,6 +858,10 @@ fn push_nvlist_header(buf: &mut Vec<u8>) {
 }
 
 /// Writes the embedded pairs of an nvlist followed by the 4-byte terminator.
+///
+/// The embedded C `nvlist_t` keeps its pairs in insertion order as well
+/// (`nvs_native_nvpair` packs the pair in the order of its `nvpair` linked
+/// list), so the embedded content is emitted in that order.
 fn push_embedded_pairs(nvl: &Nvlist, buf: &mut Vec<u8>) {
     for inner_pair in &nvl.pairs {
         pack_pair(inner_pair, buf);
