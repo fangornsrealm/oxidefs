@@ -4,6 +4,9 @@
 #   make parity                  both backends (zfs, then oxide)
 #   make parity BACKEND=oxide    a single backend
 #   make parity interop=1        also run the interop section (last; §3)
+#   make parity cross=1          also run the cross section (last; §3)
+#                                 — implies BACKEND=both; the X01–X04 cross
+#                                 rows are documented SKIPs (K8a / K6-13)
 #
 # BACKEND=zfs  → ZPOOL=zpool ZFS=zfs over a root-owned loop device
 # BACKEND=oxide → ZPOOL=opool ZFS=ofs in engine mode (OFS_ROOT workdir)
@@ -23,16 +26,21 @@ mkdir -p "$WORK"
 # ── arguments ────────────────────────────────────────────────────────────
 BACKENDS="both"
 INTEROP=0
+CROSS=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --backend=*) BACKENDS="${1#--backend=}" ;;
         BACKEND=*)   BACKENDS="${1#BACKEND=}" ;;
         --interop)   INTEROP=1 ;;
         interop=1)   INTEROP=1 ;;
+        --cross)     CROSS=1 ;;
+        cross=1)     CROSS=1 ;;
         *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
     shift
 done
+# The cross section exercises both backends — it implies BACKEND=both.
+if [ "$CROSS" = 1 ]; then BACKENDS=both; fi
 case "$BACKENDS" in zfs|oxide|both) ;; *) printf 'BACKEND must be zfs, oxide, or both (got %s)\n' "$BACKENDS" >&2; exit 2 ;; esac
 
 # ── root (the zfs backend) ───────────────────────────────────────────────
@@ -92,6 +100,16 @@ run_d() { # backend testid script
     fi
 }
 
+run_x() { # backend testid script — X rows may self-SKIP (exit 99 → SKIP)
+    local backend="$1" testid="$2" script="$3" rc=0
+    SUDO_CMD="${SUDO[*]:-}" BACKEND="$backend" bash "$HERE/$script" || rc=$?
+    case "$rc" in
+        0)  record "$backend" "$testid" PASS ;;
+        99) record "$backend" "$testid" SKIP ;; # documented engine/K8a gap
+        *)  record "$backend" "$testid" FAIL; exit 1 ;; # first red (harness §3)
+    esac
+}
+
 # ── BACKEND=zfs (live OpenZFS, root) ────────────────────────────────────
 run_zfs_backend() {
     printf '== backend: zfs (live OpenZFS) ==\n'
@@ -118,7 +136,11 @@ run_zfs_backend() {
     run_d zfs S01 s01_snapshot.sh
     run_d zfs S02 s02_clone.sh
     run_d zfs S03 s03_destroy_snap.sh
-    printf '== backend: zfs PASS ==\n'
+    run_x zfs X01 x01_send_recv.sh
+    run_x zfs X02 x02_incremental.sh
+    run_x zfs X03 x03_raw_replicate.sh
+    run_x zfs X04 x04_force_resume.sh
+    printf '== backend: zfs complete ==\n'
 }
 
 # ── BACKEND=oxide (engine mode, no root) ────────────────────────────────
@@ -136,7 +158,11 @@ run_oxide_backend() {
     run_d oxide S01 s01_snapshot.sh
     run_d oxide S02 s02_clone.sh
     run_d oxide S03 s03_destroy_snap.sh
-    printf '== backend: oxide PASS ==\n'
+    run_x oxide X01 x01_send_recv.sh
+    run_x oxide X02 x02_incremental.sh
+    run_x oxide X03 x03_raw_replicate.sh
+    run_x oxide X04 x04_force_resume.sh
+    printf '== backend: oxide complete ==\n'
 }
 
 # ── interop (X/I tests — last, per harness §3) ──────────────────────────
@@ -154,6 +180,32 @@ run_interop() {
     record interop I02 SKIP
 }
 
+# ── cross (X01–X04 cross-backend — last, per harness §3) ─────────────────
+run_cross() {
+    printf '== cross (X01–X04 cross-backend) ==\n'
+    # Cross-backend send→receive is not green in either direction.  The DMU
+    # stream is wire-compatible (magic / versioninfo / drr layout match C
+    # byte-for-byte), but the two ZPL implementations diverge at the dnode
+    # / bonus layout (C: MASTER_NODE SA dnode; oxide: plain layout), so
+    # neither side can interpret the other's ZPL (the K8a / K6-15 class of
+    # gap — 61_PLAN_K6.md §5 "MVP persistence deviation").
+    #
+    # Live evidence (K6-12 probe, 2026-09-30, scratch pools torn down):
+    #   oxide→zfs: `ofs send` rc0 (valid stream) → `zfs receive` rc0
+    #               (the dataset is created) but `mount` fails —
+    #               "unable to fetch ZFS version for filesystem";
+    #   zfs→oxide: `zfs send` rc0 → `ofs receive --target` rc1 —
+    #               "cannot receive '<t>': invalid argument".
+    printf 'SKIP  X01 cross (oxide->zfs + zfs->oxide): cross-backend ZPL divergence (K8a) — see rationale above\n'
+    printf 'SKIP  X02 cross: cross-backend ZPL divergence (K8a) + engine incremental unimplemented (K6-13/K5)\n'
+    printf 'SKIP  X03 cross: cross-backend ZPL divergence (K8a) + engine raw/replicate unimplemented (K6-13/K5)\n'
+    printf 'SKIP  X04 cross: cross-backend ZPL divergence (K8a) + engine resume unimplemented (K6-13/K5)\n'
+    record cross X01 SKIP
+    record cross X02 SKIP
+    record cross X03 SKIP
+    record cross X04 SKIP
+}
+
 # ── go ───────────────────────────────────────────────────────────────────
 if [ "$BACKENDS" = zfs ] || [ "$BACKENDS" = both ]; then
     run_zfs_backend
@@ -164,7 +216,10 @@ fi
 if [ "$INTEROP" = 1 ]; then
     run_interop
 fi
+if [ "$CROSS" = 1 ]; then
+    run_cross
+fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01\u2013D04 + S01\u2013S03 parity: ALL PASS\n'
+printf 'D01\u2013D04 + S01\u2013S03 + X01\u2013X04 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'

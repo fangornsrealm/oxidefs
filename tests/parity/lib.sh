@@ -52,3 +52,12 @@ assert_contains() { # desc needle haystack
 }
 
 md5of() { md5sum "$1" | cut -d' ' -f1; }
+
+# skip() — a test (or subpath) inapplicable to this backend: an engine gap
+# (K6-13/K5) or a K8a gate. Prints SKIP and exits 99; run.sh's run_x records
+# the row as SKIP and continues (the exit-99 convention — not a failure,
+# so nothing is recorded in FAILURES).
+skip() {
+    printf '  SKIP  %s\n' "$*"
+    exit 99
+}

@@ -408,6 +408,40 @@ Work items:
    **both backends + cross**. The cross direction where **OpenZFS reads an
    OxideFS-created pool** is gated on K8a (`gate3.sh` `G3_IMPORT=1`
    discipline; root-only, run last, `timeout`-bounded C commands).
+   **K6-12 status (2026-09-30): implemented, full gate green** — the
+   same-backend rows are live on both backends (X01/X02/X03/X04 zfs;
+   X01/X04-force oxide; X02/X03 oxide + X04-resume oxide self-SKIP on the
+   K6-13/K5 engine gaps).  The cross rows are recorded SKIPs: live probing
+   showed **both** directions fail at the ZPL layer (the DMU stream is
+   wire-compatible in both directions, but the dnode/bonus layout diverges —
+   C MASTER_NODE SA dnode vs oxide plain layout): oxide→zfs receives (rc 0,
+   dataset created) but `mount` fails ("unable to fetch ZFS version for
+   filesystem"); zfs→oxide refuses (`cannot receive '…': invalid
+   argument`).  Unblocked when the ZPL on-disk layout converges (K8a
+   class).
+   Verified C-protocol pins (gate green, 2026-09-30):
+   * **X02**: a replicate-received head is *non-deterministically* "modified
+     since" its own snapshot (`dsl_dataset_modified_since_snap`,
+     `dsl_dataset.c:2940` — txg-dependent on the replicate receive), so a
+     delta onto it flaps `ETXTBSY`.  The deterministic protocol: write the
+     incremental data **before** the base send, then **`zfs rollback dst
+     dst@s1`** after the base receive (head coalesces onto the snapshot ⇒
+     the gate passes).  Clone-of-received-snap is a dead end (`ENODEV` — the
+     snapshot is not in the clone's own dir).
+   * **X04**: the resume-send form in ZFS 2.4.4 is `zfs send -t <token>` —
+     **no dataset argument** (the token identifies the source; `<token> <ds>`
+     is "too many arguments").  The token comes from
+     `zfs get -H -o value receive_resume_token <dst>` — **`-H` is required**
+     (this build prints a `VALUE` header line with `-o value`, and the
+     header poisons the token → "resume token is corrupt (invalid format)").
+     The resume-hint aux text is lower-case: "A **resuming** stream can be
+     generated on the sending system by running: / zfs send -t …" (C
+     `libzfs_sendrecv.c` `recv_ecksum_set_aux`).
+   * **X04 (oxide)**: the 64M oxide pool holds only ~12–14 MiB of *concurrent*
+     live data (6 MiB source+target pair receives; 7/8 MiB ENOSPC at
+     `receive` even on a fresh pool, despite `FREE` ≈ 63M) — an engine
+     space-accounting defect (K5-class follow-up).  The harness payload is
+     therefore 4 MiB (X01 oxide already proves that headroom).
 2. **Stream equivalence** (binary-compat check 4,
    `00_PLAN_binary_compatibility.md`): for the same snapshot set,
    same-backend and cross-backend recv converge to **identical `list` +
@@ -435,7 +469,7 @@ Every K6 work item traces to one of these gaps. "Where" is the file/module in
 | K6-9 | Received-property family — `dsl_prop_get_received` / `dsl_prop_hasrecvd` + `dsl_dataset_deactivate_feature` | deferred to K6 (`37_PLAN_LAYER_07_dsl.md` §2) | `oxidefs/crates/oxidefs-zfs/src/dsl/{prop,dataset}.rs` | X03 (replicate: received props + snapshot bookkeeping) |
 | K6-10 | Engine verbs + control-plane routing (`Pool::send`/`Pool::receive`; replace the fake `dataset_send`/`dataset_receive` stubs) | stubs return `"sent": true` / a fake `Dataset` row (`oxidefs-fuse/src/control.rs:873/897`); `SendProgress`/`SendSpace` → `NotSupported` | `oxidefs/crates/oxidefs-fuse/src/{engine.rs,control.rs}` | CLI → engine at all |
 | K6-11 | CLI streaming — `ofs send` → stdout, `ofs receive` ← stdin; `-t` token; **fix `cmd_receive` cmd_num bug** (sets `ZFS_IOC_SEND`, main.rs:1644) | print-only stubs (`commands/ofs/src/main.rs:1566/1618`); `ZFS_IOC_RECEIVE` not imported | `oxidefs/commands/ofs/src/main.rs` (+ K6-10 routing) | all of X01–X04 |
-| K6-12 | Harness X01–X04 drivers | defined (harness §2), not implemented (only D01–D04 + K2 gates in `tests/parity/`) | `oxidefs/tests/parity/x0[1-4]_*.sh` + `lib.sh` helpers + Makefile targets | the green gate |
+| K6-12 | Harness X01–X04 drivers | **implemented (2026-09-30)**: x01–x04 drivers + `skip()`/`run_x` + `--cross`; same-backend rows live on both backends (X02/X03 oxide + X04-resume oxide self-SKIP on the K6-13/K5 engine gaps); cross rows recorded SKIPs pending K8a (ZPL layout divergence — oxide→zfs receives rc0 but mount fails "unable to fetch ZFS version"; zfs→oxide receive refuses "invalid argument") | `oxidefs/tests/parity/x0[1-4]_*.sh` + `lib.sh` helpers + Makefile targets | the green gate |
 | K6-13 | **K5 green** — snapshots/clones/promote, birth-gated free, `block_born/kill/remapped` accounting, `@tag` resolution | **not implemented** (60_PLAN_K5.md D1–D11) | `oxidefs/crates/oxidefs-zfs/src/{dmu/dnode.rs, dsl/*}` per `60_PLAN_K5.md` | incremental send/receive (from-snapshot anchor), replicate clone receive, `-F` rollback (snapshot destroy), *all* of X01–X04 |
 | K6-14 | ZAP cursor serialize — `zap_cursor_serialize` (`module/zfs/zap.c`) | absent (`35_PLAN_LAYER_05_zap.md` U3 claims it blocks K6 X01) | `oxidefs/crates/oxidefs-zfs/src/zap/core.rs` — **verify first** (§2.6.3); likely K8 parity | possibly X03 (replicate snapnames walk) |
 | K6-15 | **K8a — MOS persistence** (`41_PLAN_K8.md` §2): OpenZFS reads an OxideFS pool | open; `ub_rootbp` = HOLE today | `41_PLAN_K8.md` §2 (SPA/MOS layer) — **external to K6**, K6 does not implement it | the **OpenZFS-reads-OxideFS half** of X01–X04 (incl. all cross-backend raw/replicate receiving) |

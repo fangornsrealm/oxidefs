@@ -56,12 +56,15 @@ verify:
 gate-k1:
 	bash tests/kernel/gate_k1.sh
 
-# D01–D04 parity harness (PLAN_integration_test_harness.md §3):
+# D01–D04 + S01–S03 + X01–X04 parity harness (PLAN_integration_test_harness.md §3):
 #   make parity                both backends (zfs needs root; oxide does not)
 #   make parity BACKEND=oxide  one backend
 #   make parity interop=1      also run the interop section (K8; documented)
+#   make parity cross=1        also run the cross section (implies both
+#                              backends; the X01–X04 rows are documented
+#                              SKIPs — K8a / K6-13 engine gaps)
 parity:
-	bash tests/parity/run.sh $(if $(BACKEND),--backend=$(BACKEND),) $(if $(interop),--interop,)
+	bash tests/parity/run.sh $(if $(BACKEND),--backend=$(BACKEND),) $(if $(interop),--interop,) $(if $(cross),--cross,)
 
 # K2 gate-2 structural label parity (PLAN_integration_test_harness.md §3):
 # create the same-named pool on live OpenZFS (C oracle) + the K2 SPA engine,
