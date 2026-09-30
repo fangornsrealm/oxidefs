@@ -14,17 +14,33 @@
 //!
 //! The per-dataset map holds only the properties that deviate from the
 //! default (`dsl_prop_record_t`): a value and a [`DslPropSource`]
-//! (`default` / `local` / `inherited` / `temp`). The durable form (one of the
-//! length-prefixed sections of a dataset's block 0) is
+//! (`default` / `local` / `inherited` / `temp` / `received`). The durable form
+//! (one of the length-prefixed sections of a dataset's block 0) is
 //! [`DslProps::serialize`] / [`DslProps::deserialize`].
 //!
-//! Deferred (K6): the `hasrecvd` / `received` receive-bookkeeping properties.
+//! ## Received properties (K6-9)
+//!
+//! The `zfs receive` property family (C `dsl_prop_get_received` /
+//! `dsl_prop_set_hasrecvd` / `dsl_prop_unset_hasrecvd`, the
+//! `ZPROP_SRC_RECEIVED` / `ZPROP_SRC_NONE | ZPROP_SRC_RECEIVED` set sources
+//! of `dsl_prop_set_impl`) is the C on-disk model: a received value is a
+//! separate `<name>$recvd` record next to the local `<name>` record, the
+//! explicit-inherit marker `<name>$inherit` blocks the received fallback,
+//! and the `$hasrecvd` sentinel marks that the dataset has received
+//! properties (C `SPA_VERSION_RECVD_PROPS`). Effective-value resolution
+//! follows C `dsl_prop_get_ds_impl`: local → (no inherit marker) received →
+//! default.
+//!
+//! MVP deviations: the C `$iuv` (informational) entries and the parent-dir
+//! inheritance chain have no MVP equivalent — the dataset's own records and
+//! the registry default are the whole resolution chain.
 //!
 //! ## no_std
 //!
 //! `no_std`-clean: `alloc` for the map and the strings, `core` otherwise.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -54,6 +70,9 @@ pub enum DslPropSource {
     Inherited,
     /// A temporary override (C `ZPROP_SRC_TEMPORARY`).
     Temp,
+    /// Set as a *received* property by `zfs receive` (C `ZPROP_SRC_RECEIVED`;
+    /// the stored record is the `<name>$recvd` entry).
+    Received,
 }
 
 /// A per-dataset property record (C `dsl_prop_record_t`).
@@ -225,6 +244,16 @@ pub fn prop_is_derived(name: &str) -> bool {
     matches!(prop_desc(name), Some(d) if d.kind == DslPropKind::Derived)
 }
 
+/// C `ZPROP_RECVD_SUFFIX` — the suffix of a received-value record
+/// (`<name>$recvd`).
+pub const RECVD_SUFFIX: &str = "$recvd";
+/// C `ZPROP_INHERIT_SUFFIX` — the suffix of the explicit-inherit marker
+/// record (`<name>$inherit`); its presence blocks the received fallback.
+pub const INHERIT_SUFFIX: &str = "$inherit";
+/// C `ZPROP_HAS_RECVD` — the sentinel record marking that the dataset has
+/// received properties (C `SPA_VERSION_RECVD_PROPS` and later).
+pub const HAS_RECVD: &str = "$hasrecvd";
+
 // ─────────────────────────────────────────────────────────────────────
 // DslProps — the per-dataset property map
 // ─────────────────────────────────────────────────────────────────────
@@ -273,6 +302,14 @@ impl DslProps {
         if let Some(rec) = self.map.get(name) {
             return Ok(rec.value.clone());
         }
+        // C `dsl_prop_get_ds_impl`: with no local value and no explicit
+        // inherit marker, the received value (`<name>$recvd`) is the
+        // effective value.
+        if !self.map.contains_key(&format!("{name}{INHERIT_SUFFIX}")) {
+            if let Some(rec) = self.map.get(&format!("{name}{RECVD_SUFFIX}")) {
+                return Ok(rec.value.clone());
+            }
+        }
         match prop_desc(name) {
             Some(desc) => Ok(desc.default.to_value()),
             None => Err(Error::NotFound),
@@ -315,6 +352,9 @@ impl DslProps {
                 source: DslPropSource::Local,
             },
         );
+        // C `dsl_prop_set_impl` `ZPROP_SRC_LOCAL`: a local setting clears the
+        // explicit-inherit marker.
+        self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
         Ok(())
     }
 
@@ -332,6 +372,20 @@ impl DslProps {
         // Drop the local record; the value now resolves to the default (the
         // MVP has no parent to inherit from at the DSL layer).
         self.map.remove(name);
+        // C `dsl_prop_set_impl` `ZPROP_SRC_INHERITED`: once the dataset has
+        // received properties, the explicit-inherit marker (`<name>$inherit`)
+        // blocks the received-value fallback.
+        if self.hasrecvd() {
+            self.map.insert(
+                format!("{name}{INHERIT_SUFFIX}"),
+                DslPropRecord {
+                    value: DslPropValue::Int(0),
+                    source: DslPropSource::Inherited,
+                },
+            );
+        } else {
+            self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
+        }
         Ok(())
     }
 
@@ -354,9 +408,130 @@ impl DslProps {
         for desc in KNOWN_PROPS {
             let (value, source) = match self.map.get(desc.name) {
                 Some(rec) => (rec.value.clone(), rec.source),
-                None => (desc.default.to_value(), DslPropSource::Default),
+                None if self
+                    .map
+                    .contains_key(&format!("{}{INHERIT_SUFFIX}", desc.name)) =>
+                {
+                    (desc.default.to_value(), DslPropSource::Default)
+                }
+                None => match self.map.get(&format!("{}{RECVD_SUFFIX}", desc.name)) {
+                    Some(rec) => (rec.value.clone(), rec.source),
+                    None => (desc.default.to_value(), DslPropSource::Default),
+                },
             };
             out.push((desc.name.to_string(), value, source));
+        }
+        out
+    }
+
+    // -- the received-property family (K6-9; C dsl_prop_get_received / --
+    // -- dsl_prop_set_hasrecvd / dsl_prop_unset_hasrecvd) ------------------
+
+    /// The stored received value for `name` (the `<name>$recvd` record), if
+    /// any.
+    #[must_use]
+    pub fn received(&self, name: &str) -> Option<&DslPropValue> {
+        self.map
+            .get(&format!("{name}{RECVD_SUFFIX}"))
+            .map(|r| &r.value)
+    }
+
+    /// `dsl_prop_set_int(..., ZPROP_SRC_RECEIVED, ...)` — set the received
+    /// value for `name` (the `<name>$recvd` record), leaving any local
+    /// setting in place (a local record keeps winning over the received one).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — unknown property;
+    /// - [`Error::InvalidArgument`] — derived property, or a value of the
+    ///   wrong type for the property.
+    pub fn set_received(&mut self, name: &str, value: DslPropValue) -> OxideResult<()> {
+        let desc = prop_desc(name).ok_or(Error::NotFound)?;
+        if desc.kind == DslPropKind::Derived {
+            return Err(Error::InvalidArgument);
+        }
+        if !value_matches_kind(&value, desc.kind) {
+            return Err(Error::InvalidArgument);
+        }
+        self.map.insert(
+            format!("{name}{RECVD_SUFFIX}"),
+            DslPropRecord {
+                value,
+                source: DslPropSource::Received,
+            },
+        );
+        Ok(())
+    }
+
+    /// `dsl_prop_set_int(..., ZPROP_SRC_NONE | ZPROP_SRC_RECEIVED, ...)` —
+    /// clear the received value for `name` (a local setting, if any, remains
+    /// the effective value).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — unknown property;
+    /// - [`Error::InvalidArgument`] — derived property.
+    pub fn clear_received(&mut self, name: &str) -> OxideResult<()> {
+        let desc = prop_desc(name).ok_or(Error::NotFound)?;
+        if desc.kind == DslPropKind::Derived {
+            return Err(Error::InvalidArgument);
+        }
+        self.map.remove(&format!("{name}{RECVD_SUFFIX}"));
+        Ok(())
+    }
+
+    /// `dsl_prop_get_hasrecvd` — whether the dataset has received properties
+    /// (C `SPA_VERSION_RECVD_PROPS` and later): the `$hasrecvd` sentinel is
+    /// present.
+    #[must_use]
+    pub fn hasrecvd(&self) -> bool {
+        self.map.contains_key(HAS_RECVD)
+    }
+
+    /// `dsl_prop_set_hasrecvd` — idempotently set the `$hasrecvd` sentinel
+    /// (C: call after a successful `zfs receive` with properties).
+    pub fn set_hasrecvd(&mut self) {
+        if !self.hasrecvd() {
+            self.map.insert(
+                HAS_RECVD.to_string(),
+                DslPropRecord {
+                    value: DslPropValue::Int(0),
+                    source: DslPropSource::Local,
+                },
+            );
+        }
+    }
+
+    /// `dsl_prop_unset_hasrecvd` — drop the `$hasrecvd` sentinel (C: the
+    /// first-receive rollback path).
+    pub fn unset_hasrecvd(&mut self) {
+        self.map.remove(HAS_RECVD);
+    }
+
+    /// `dsl_prop_get_received` — the dataset's received properties.
+    ///
+    /// With the `$hasrecvd` sentinel set, the entries with a received value
+    /// are returned (each marked [`DslPropSource::Received`]), skipping the
+    /// properties that are locally overridden or explicitly inherited (C
+    /// `DSL_PROP_GET_RECEIVED`). With it unset, the stored local properties
+    /// are returned (C `DSL_PROP_GET_LOCAL`) — no defaults are filled in.
+    #[must_use]
+    pub fn get_received(&self) -> Vec<(String, DslPropValue, DslPropSource)> {
+        let mut out = Vec::new();
+        for desc in KNOWN_PROPS {
+            if self.hasrecvd() {
+                if let Some(rec) = self.map.get(&format!("{}{RECVD_SUFFIX}", desc.name)) {
+                    let local = self.map.contains_key(desc.name);
+                    let inherited = self
+                        .map
+                        .contains_key(&format!("{}{INHERIT_SUFFIX}", desc.name));
+                    if !local && !inherited {
+                        out.push((desc.name.to_string(), rec.value.clone(), rec.source));
+                    }
+                }
+            } else if let Some(rec) = self.map.get(desc.name) {
+                out.push((desc.name.to_string(), rec.value.clone(), rec.source));
+            }
         }
         out
     }
@@ -389,6 +564,7 @@ impl DslProps {
                 DslPropSource::Local => 1,
                 DslPropSource::Inherited => 2,
                 DslPropSource::Temp => 3,
+                DslPropSource::Received => 4,
             });
         }
         v
@@ -417,6 +593,7 @@ impl DslProps {
                     1 => DslPropSource::Local,
                     2 => DslPropSource::Inherited,
                     3 => DslPropSource::Temp,
+                    4 => DslPropSource::Received,
                     _ => return Err(Error::Corrupt),
                 };
                 (value, source)
@@ -607,5 +784,143 @@ mod tests {
         let err = DslProps::deserialize(&bytes[..bytes.len() - 2])
             .expect_err("a truncated blob is corrupt");
         assert_eq!(err, Error::Corrupt);
+    }
+
+    // -- the received-property family (K6-9) --------------------------------
+
+    #[test]
+    fn received_value_is_effective_when_no_local() {
+        let mut p = DslProps::new();
+        p.set_received("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        assert_eq!(
+            p.get("compression").unwrap(),
+            DslPropValue::Str("lz4".into())
+        );
+        let rec = p
+            .get_all()
+            .into_iter()
+            .find(|(n, _, _)| n == "compression")
+            .unwrap();
+        assert_eq!(rec.2, DslPropSource::Received);
+    }
+
+    #[test]
+    fn local_overrides_received() {
+        let mut p = DslProps::new();
+        p.set_received("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        p.set("compression", DslPropValue::Str("off".into()))
+            .unwrap();
+        assert_eq!(
+            p.get("compression").unwrap(),
+            DslPropValue::Str("off".into())
+        );
+        assert_eq!(
+            p.received("compression").unwrap(),
+            &DslPropValue::Str("lz4".into())
+        );
+    }
+
+    #[test]
+    fn inherit_blocks_received_fallback() {
+        let mut p = DslProps::new();
+        p.set_hasrecvd();
+        p.set_received("checksum", DslPropValue::Str("sha256".into()))
+            .unwrap();
+        p.inherit("checksum").unwrap();
+        // The explicit-inherit marker blocks the received fallback: the
+        // value resolves to the default.
+        assert_eq!(
+            p.get("checksum").unwrap(),
+            DslPropValue::Str("fletcher4".into())
+        );
+    }
+
+    #[test]
+    fn hasrecvd_lifecycle() {
+        let mut p = DslProps::new();
+        assert!(!p.hasrecvd());
+        p.set_hasrecvd();
+        assert!(p.hasrecvd());
+        p.set_hasrecvd(); // idempotent (C `dsl_prop_set_hasrecvd`)
+        assert_eq!(p.len(), 1);
+        p.unset_hasrecvd();
+        assert!(!p.hasrecvd());
+        assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn clear_received_keeps_local() {
+        let mut p = DslProps::new();
+        p.set_hasrecvd();
+        p.set_received("quota", DslPropValue::Int(1024)).unwrap();
+        p.set("quota", DslPropValue::Int(2048)).unwrap();
+        p.clear_received("quota").unwrap();
+        assert_eq!(p.get("quota").unwrap(), DslPropValue::Int(2048));
+        assert!(p.received("quota").is_none());
+    }
+
+    #[test]
+    fn set_received_rejects_derived_and_wrong_type() {
+        let mut p = DslProps::new();
+        assert_eq!(
+            p.set_received("used", DslPropValue::Int(5)),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            p.set_received("mountpoint", DslPropValue::Int(5)),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            p.set_received("nope", DslPropValue::Int(1)),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn get_received_modes() {
+        let mut p = DslProps::new();
+        p.set("recordsize", DslPropValue::Int(131072)).unwrap();
+        p.set_received("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        p.set_received("quota", DslPropValue::Int(1024)).unwrap();
+        p.set("quota", DslPropValue::Int(2048)).unwrap(); // locally overridden
+        p.set_received("checksum", DslPropValue::Str("sha256".into()))
+            .unwrap();
+        p.set_hasrecvd();
+        p.inherit("compression").unwrap(); // explicitly inherited
+
+        // Received mode: only the non-overridden, non-inherited received
+        // entries (C `DSL_PROP_GET_RECEIVED`).
+        let names: Vec<String> = p.get_received().into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(names, vec!["checksum".to_string()]);
+
+        // Local mode (sentinel unset): the stored local entries (C
+        // `DSL_PROP_GET_LOCAL`), in the registry order.
+        p.unset_hasrecvd();
+        let names: Vec<String> = p.get_received().into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(names, vec!["recordsize".to_string(), "quota".to_string()]);
+    }
+
+    #[test]
+    fn received_and_hasrecvd_survive_serialization() {
+        let mut p = DslProps::new();
+        p.set_hasrecvd();
+        p.set_received("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        p.set_received("quota", DslPropValue::Int(1024)).unwrap();
+        let bytes = p.serialize();
+        let back = DslProps::deserialize(&bytes).unwrap();
+        assert!(back.hasrecvd());
+        assert_eq!(back.map, p.map);
+        assert_eq!(
+            back.get("compression").unwrap(),
+            DslPropValue::Str("lz4".into())
+        );
+        assert_eq!(
+            back.record("compression$recvd").unwrap().source,
+            DslPropSource::Received
+        );
     }
 }

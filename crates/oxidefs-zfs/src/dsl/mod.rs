@@ -39,6 +39,7 @@
 pub mod abi;
 pub mod dataset;
 pub mod deadlist;
+pub mod feature;
 pub mod pool;
 pub mod prop;
 pub mod synctask;
@@ -51,6 +52,11 @@ pub use abi::{
 };
 pub use dataset::{DslDataset, DSL_DATASET_BLOCKSIZE, DSL_DATASET_SPACE};
 pub use deadlist::{Deadlist, DeadlistEntry};
+pub use feature::{
+    feature_desc, SpaFeature, SpaFeatureDesc, SpaFeatureType, SPA_FEATURE_BOOKMARKS,
+    SPA_FEATURE_LARGE_BLOCKS, SPA_FEATURE_LARGE_DNODE, SPA_FEATURE_LARGE_MICROZAP,
+    SPA_FEATURE_LONGNAME, SPA_FEATURE_REDACTED_DATASETS, SPFEATURES,
+};
 pub use pool::{DslExecutor, DslPool, MOS_OBJSET_ID};
 pub use prop::{
     DslPropDefault, DslPropDesc, DslPropKind, DslPropRecord, DslPropSource, DslPropValue, DslProps,

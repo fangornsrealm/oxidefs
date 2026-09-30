@@ -5,7 +5,10 @@
 //! `DslDatasetPhys` / `DslDirPhys` records (the same MOS object carries both —
 //! C `ds_object`/`dd_object`), the per-dataset ZIL ([`Zilog`], the K5/K6 seam
 //! from §2), the stored property map ([`DslProps`]), the userhold and
-//! snapname maps, the deadlist, the refcount model
+//! snapname maps, the deadlist, the per-dataset feature set (K6-9 — the C
+//! `dsl_dataset_feature_is_active` / `activate_feature` /
+//! `deactivate_feature` / `get_uint64_array_feature` family the receive path
+//! calls), the refcount model
 //! (`dsl_dataset_hold`/`rele`/`own`/`disown`/`try_add_ref`/`long_hold`), and
 //! the shared-block hooks `dsl_dataset_block_born`/`kill`/`remapped` (no-ops
 //! beyond recording — the slots the K5 snapshot `try_claim` and K6 send hang
@@ -43,6 +46,7 @@ use super::abi::{
     DSL_DATASET_HEADER_SIZE,
 };
 use super::deadlist::Deadlist;
+use super::feature::{feature_desc, SpaFeature, SpaFeatureType};
 use super::prop::{DslProps, KNOWN_PROPS};
 
 /// The MOS block size the dataset object's block 0 is written with (C
@@ -86,6 +90,12 @@ pub struct DslDataset {
     pub snapnames: BTreeMap<String, u64>,
     /// The deadlist (C `ds_deadlist`; MVP: the header extras).
     pub deadlist: Deadlist,
+    /// The active per-dataset features (C `ds->ds_feature[f]`, loaded from
+    /// the dataset's feature ZAP at hold time): `feature id → value` (a
+    /// boolean feature is stored as `[1]`, the C `t` argument; a
+    /// uint64-array feature carries its array). MVP: the header extras
+    /// (C stores them in the dataset's MOS feature entries).
+    pub features: BTreeMap<SpaFeature, Vec<u64>>,
     /// The origin snapshot's name (K5 clones; C `dsl_dataset_origin_snapname`
     /// resolution): non-empty for a clone (`dd_origin_obj != 0`), resolved
     /// from the pool's name map at clone time and on reopen. Not a wire
@@ -132,6 +142,7 @@ impl DslDataset {
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            features: BTreeMap::new(),
             origin_name: String::new(),
             vol_obj: 0,
             holds: 0,
@@ -293,6 +304,74 @@ impl DslDataset {
         self.snapnames.remove(name)
     }
 
+    // -- per-dataset features (K6-9; C dsl_dataset.c / spa_feature.c) ------
+
+    /// `dsl_dataset_feature_is_active` — whether `feature` is active on this
+    /// dataset (its value is stored; C `zfeature_active`).
+    #[must_use]
+    pub fn feature_is_active(&self, feature: SpaFeature) -> bool {
+        self.features.contains_key(&feature)
+    }
+
+    /// `dsl_dataset_activate_feature` — activate `feature` on this dataset
+    /// with `value` (a boolean feature is stored as `[1]`, the C `t`
+    /// argument; a uint64-array feature carries its array).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — `feature` is not in the MVP table;
+    /// - [`Error::InvalidArgument`] — not a per-dataset feature (C
+    ///   `VERIFY(ZFEATURE_FLAG_PER_DATASET)`).
+    pub fn activate_feature(&mut self, feature: SpaFeature, value: Vec<u64>) -> OxideResult<()> {
+        let desc = feature_desc(feature).ok_or(Error::NotFound)?;
+        if !desc.per_dataset {
+            return Err(Error::InvalidArgument);
+        }
+        self.features.insert(feature, value);
+        Ok(())
+    }
+
+    /// `dsl_dataset_deactivate_feature` — deactivate `feature` on this
+    /// dataset. The `dmu_recv.c` `recv_begin_sync` redacted-clone case: a
+    /// clone of a redacted origin inherits the feature, and the receive path
+    /// clears it here.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — `feature` is not in the MVP table;
+    /// - [`Error::InvalidArgument`] — not a per-dataset feature.
+    pub fn deactivate_feature(&mut self, feature: SpaFeature) -> OxideResult<()> {
+        let desc = feature_desc(feature).ok_or(Error::NotFound)?;
+        if !desc.per_dataset {
+            return Err(Error::InvalidArgument);
+        }
+        self.features.remove(&feature);
+        Ok(())
+    }
+
+    /// `dsl_dataset_get_uint64_array_feature` — the feature's uint64-array
+    /// value (C: `(length, array)`), or `None` while the feature is inactive.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — `feature` is not in the MVP table;
+    /// - [`Error::InvalidArgument`] — not a uint64-array feature (C
+    ///   `VERIFY(ZFEATURE_TYPE_UINT64_ARRAY)`).
+    pub fn get_uint64_array_feature(
+        &self,
+        feature: SpaFeature,
+    ) -> OxideResult<Option<(u64, Vec<u64>)>> {
+        let desc = feature_desc(feature).ok_or(Error::NotFound)?;
+        if desc.tpe != SpaFeatureType::Uint64Array {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(self
+            .features
+            .get(&feature)
+            .filter(|v| !v.is_empty())
+            .map(|v| (v.len() as u64, v.clone())))
+    }
+
     // -- derived property values (C `dsl_prop_get` derived resolvers) ------
 
     /// `type` — the dataset type (C `dsl_dataset_type`): a snapshot (a name
@@ -406,9 +485,20 @@ impl DslDataset {
         v.extend_from_slice(&(dl.len() as u64).to_le_bytes());
         v.extend_from_slice(&dl);
 
-        // The volume link (Layer 9): last, so pre-existing (zero-padded)
-        // block-0 images read as `vol_obj == 0` — a filesystem dataset.
+        // The volume link (Layer 9): the trailing section of the pre-K6-9
+        // image.
         v.extend_from_slice(&self.vol_obj.to_le_bytes());
+
+        // Active features (K6-9): id + value array. Last, so pre-existing
+        // (zero-padded) block-0 images read as an empty feature set.
+        v.extend_from_slice(&(self.features.len() as u64).to_le_bytes());
+        for (id, values) in &self.features {
+            v.extend_from_slice(&(*id).to_le_bytes());
+            v.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            for value in values {
+                v.extend_from_slice(&value.to_le_bytes());
+            }
+        }
 
         v.resize(DSL_DATASET_BLOCKSIZE as usize, 0);
         v
@@ -436,6 +526,7 @@ impl DslDataset {
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            features: BTreeMap::new(),
             origin_name: String::new(),
             vol_obj: 0,
             holds: 0,
@@ -484,7 +575,7 @@ impl DslDataset {
     }
 
     /// Parse the extras section (props / userholds / snapnames / deadlist /
-    /// the volume link).
+    /// the volume link / the active features).
     fn deserialize_extras(&mut self, bytes: &[u8]) -> OxideResult<()> {
         let mut r = Reader::new(bytes)?;
 
@@ -514,6 +605,18 @@ impl DslDataset {
 
         // The volume link (a zero-padded pre-vol_obj image reads as 0).
         self.vol_obj = r.u64()?;
+
+        // Active features (K6-9): a zero-padded pre-K6-9 image reads as an
+        // empty set.
+        for _ in 0..r.u64()? {
+            let id = r.u32()?;
+            let count = r.u32()? as usize;
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                values.push(r.u64()?);
+            }
+            self.features.insert(id, values);
+        }
         Ok(())
     }
 
@@ -571,6 +674,10 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {
+    use super::super::feature::{
+        SPA_FEATURE_BOOKMARKS, SPA_FEATURE_LARGE_BLOCKS, SPA_FEATURE_LONGNAME,
+        SPA_FEATURE_REDACTED_DATASETS,
+    };
     use super::*;
 
     const TXG: Txg = Txg::MINIMUM;
@@ -768,5 +875,146 @@ mod tests {
             .err()
             .expect("a corrupt extras length is corrupt");
         assert_eq!(err, Error::Corrupt);
+    }
+
+    // -- per-dataset features (K6-9) --------------------------------------
+
+    #[test]
+    fn feature_activate_is_active_deactivate() {
+        let mut d = ds("tank");
+        assert!(!d.feature_is_active(SPA_FEATURE_LARGE_BLOCKS));
+
+        d.activate_feature(SPA_FEATURE_LARGE_BLOCKS, vec![1])
+            .unwrap();
+        assert!(d.feature_is_active(SPA_FEATURE_LARGE_BLOCKS));
+
+        // Re-activation updates the stored value (C: the feature is already
+        // active, this is the value change path).
+        d.activate_feature(SPA_FEATURE_LARGE_BLOCKS, vec![2])
+            .unwrap();
+        assert_eq!(d.features[&SPA_FEATURE_LARGE_BLOCKS], vec![2]);
+
+        d.deactivate_feature(SPA_FEATURE_LARGE_BLOCKS).unwrap();
+        assert!(!d.feature_is_active(SPA_FEATURE_LARGE_BLOCKS));
+
+        // Deactivating twice is a clean no-op (the entry is already gone).
+        assert!(d.deactivate_feature(SPA_FEATURE_LARGE_BLOCKS).is_ok());
+    }
+
+    #[test]
+    fn feature_activation_rejects_unknown_and_pool_level() {
+        let mut d = ds("tank");
+        let err = d
+            .activate_feature(999, vec![1])
+            .err()
+            .expect("unknown feature is NotFound");
+        assert_eq!(err, Error::NotFound);
+
+        let err = d
+            .activate_feature(SPA_FEATURE_BOOKMARKS, vec![1])
+            .err()
+            .expect("pool-level feature is rejected");
+        assert_eq!(err, Error::InvalidArgument);
+
+        let err = d
+            .deactivate_feature(SPA_FEATURE_BOOKMARKS)
+            .err()
+            .expect("pool-level feature is rejected");
+        assert_eq!(err, Error::InvalidArgument);
+    }
+
+    #[test]
+    fn redacted_dataset_array_feature() {
+        let mut d = ds("tank");
+        d.activate_feature(SPA_FEATURE_REDACTED_DATASETS, vec![7, 9])
+            .unwrap();
+        assert_eq!(
+            d.get_uint64_array_feature(SPA_FEATURE_REDACTED_DATASETS)
+                .unwrap()
+                .unwrap(),
+            (2, vec![7, 9])
+        );
+
+        d.deactivate_feature(SPA_FEATURE_REDACTED_DATASETS).unwrap();
+        assert!(
+            d.get_uint64_array_feature(SPA_FEATURE_REDACTED_DATASETS)
+                .unwrap()
+                .is_none(),
+            "an inactive feature has no array value"
+        );
+    }
+
+    #[test]
+    fn array_feature_rejects_boolean_feature() {
+        let mut d = ds("tank");
+        let err = d
+            .get_uint64_array_feature(SPA_FEATURE_LONGNAME)
+            .err()
+            .expect("a boolean feature is not an array");
+        assert_eq!(err, Error::InvalidArgument);
+    }
+
+    #[test]
+    fn block0_roundtrip_preserves_features_and_received_props() {
+        let mut d = ds("tank/data");
+        d.props
+            .set_received(
+                "checksum",
+                super::super::prop::DslPropValue::Str("sha256".into()),
+            )
+            .unwrap();
+        d.props.set_hasrecvd();
+        d.props
+            .set("recordsize", super::super::prop::DslPropValue::Int(131072))
+            .unwrap();
+        d.activate_feature(SPA_FEATURE_LARGE_BLOCKS, vec![1])
+            .unwrap();
+        d.activate_feature(SPA_FEATURE_REDACTED_DATASETS, vec![42])
+            .unwrap();
+        let block = d.header_bytes();
+
+        let d2 = DslDataset::from_block(7, "tank/data".to_string(), &block).unwrap();
+        assert!(d2.feature_is_active(SPA_FEATURE_LARGE_BLOCKS));
+        assert_eq!(
+            d2.get_uint64_array_feature(SPA_FEATURE_REDACTED_DATASETS)
+                .unwrap()
+                .unwrap(),
+            (1, vec![42])
+        );
+        assert_eq!(
+            d2.props.received("checksum"),
+            Some(&super::super::prop::DslPropValue::Str("sha256".into()))
+        );
+        assert!(d2.props.hasrecvd());
+        assert_eq!(
+            d2.header_bytes(),
+            block,
+            "the round-trip must be byte-identical"
+        );
+    }
+
+    #[test]
+    fn old_block0_image_reads_no_features() {
+        // Simulate a pre-K6-9 block 0: the same content minus the features
+        // section (which the old writer never emitted), zero-padded to the
+        // block size. The new reader must read the zero count as an empty
+        // feature set.
+        let bare = ds("tank");
+        let content_end = DSL_DATASET_HEADER_SIZE as usize
+            + 8 // props length
+            + bare.props.serialize().len()
+            + 8 // userholds count
+            + 8 // snapnames count
+            + 8 + bare.deadlist.serialize().len() // deadlist
+            + 8; // vol_obj
+        let mut block = vec![0u8; DSL_DATASET_BLOCKSIZE as usize];
+        block[..content_end].copy_from_slice(&bare.header_bytes()[..content_end]);
+
+        let d = DslDataset::from_block(7, "tank".to_string(), &block).unwrap();
+        assert!(
+            d.features.is_empty(),
+            "a pre-K6-9 image carries no features"
+        );
+        assert_eq!(d.vol_obj, 0);
     }
 }
