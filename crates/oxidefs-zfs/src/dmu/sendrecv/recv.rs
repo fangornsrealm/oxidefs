@@ -1,19 +1,19 @@
-//! # DMU receive — the `zfs receive` full-path driver (K6-5)
+//! # DMU receive — the `zfs receive` full + raw driver (K6-5 / K6-6)
 //!
-//! The **receive side** of OpenZFS 2.4.4 `module/zfs/dmu_recv.c`: it replays a
-//! `zfs send` stream (`BEGIN … OBJECT/FREEOBJECTS/FREE/WRITE/WRITE_EMBEDDED/
-//! SPILL … END`) into a target dataset's objects, building them through the
-//! [`Objset`] write path (`create_object` / `write` / `free_range` /
-//! `free_object` / `write_spill` / `write_embedded`). It is the exact mirror
-//! of the [`crate::dmu::sendrecv::send::send_full`] driver and, like it,
-//! operates at the **engine level** — the target is an `Objset`, and each
-//! record is made durable as it is received (C `dmu_recv_*` commits a `dmu_tx`
-//! per record).
+//! The **receive side** of OpenZFS `module/zfs/dmu_recv.c`: it replays a
+//! `zfs send` stream (`BEGIN … OBJECT_RANGE/OBJECT/FREEOBJECTS/FREE/
+//! WRITE/WRITE_EMBEDDED/SPILL/REDACT … END`) into a target dataset's objects,
+//! building them through the [`Objset`] write path (`create_object` / `write`
+//! / `free_range` / `free_object` / `write_spill` / `write_embedded`). It is
+//! the exact mirror of the [`crate::dmu::sendrecv::send::send_full`] driver
+//! and, like it, operates at the **engine level** — the target is an `Objset`,
+//! and each record is made durable as it is received (C `dmu_recv_*` commits a
+//! `dmu_tx` per record).
 //!
 //! ## Scope
 //!
-//! Only the **full, non-incremental, non-raw** path is implemented — the record
-//! set a non-raw `zfs send` emits:
+//! The **full, non-incremental** path, both the non-raw and the raw
+//! (`-R`) record sets:
 //!
 //! * `DRR_OBJECT` → allocate the object (type / block size / bonus) + payload;
 //! * `DRR_WRITE` → write the block (the level-0 slot, C `dmu_write`);
@@ -22,21 +22,65 @@
 //! * `DRR_FREEOBJECTS` → free a run of objects (C `dmu_free_long_object`);
 //! * `DRR_SPILL` → install the object's spill block (C `dmu_recv_spill`);
 //! * `DRR_WRITE_EMBEDDED` → install an embedded block (C
-//!   `dmu_recv_write_embedded`).
+//!   `dmu_recv_write_embedded`);
+//! * `DRR_OBJECT_RANGE` → raw-only: declare the dnode-block range the
+//!   following `DRR_OBJECT` records must fall in (C `receive_object_range`);
+//! * `DRR_REDACT` → redact (invalidate) a byte range; C processes these
+//!   as frees (`receive_redact` is an exact alias of `receive_free`), and
+//!   so does this driver.
 //!
-//! The raw (`-R`, `DRR_OBJECT_RANGE` / `DRR_WRITE_BYREF`), replicate
-//! (`DRR_REDACT`), and incremental (`-i`) records are later milestones
-//! (K6-6 / K6-9 / K6-13) and out of scope; a stream carrying them is rejected
-//! with the C parity error ([`Error::NotSupported`]).
+//! The replicate (`-R` properties / clone) and incremental (`-i`) record
+//! handling are later milestones (K6-9 / K6-13) and out of scope.
+//!
+//! ## Raw receive (K6-6) — what it means here
+//!
+//! In the current reference tree the raw path does **not** transmit
+//! blkptrs (`DRR_WRITE_BYREF` was removed upstream and is not dispatched in
+//! `receive_process_record`): a raw `DRR_WRITE` carries the block's
+//! **verbatim on-disk bytes** plus its original checksum / compression /
+//! encryption parameters, and C replays it with `ZIO_FLAG_RAW` ("blkptr
+//! adoption" = a verbatim block write with the original `zio_prop_t`).
+//! That is exactly what the engine's [`Objset::write`] does for an
+//! unencrypted, uncompressed block: the payload bytes are stored verbatim.
+//! So the raw slice implemented here is:
+//!
+//! * `DRR_OBJECT_RANGE` — validated (C `EINVAL` parity) and used to gate
+//!   every raw `DRR_OBJECT`;
+//! * raw `DRR_OBJECT` — C's raw bounds checks; the dnode-structure fields
+//!   (`drr_indblkshift` / `drr_nlevels` / `drr_nblkptr` / `drr_maxblkid`)
+//!   are validated but not stored (the engine's bptree does not expose them);
+//! * raw `DRR_WRITE` / `DRR_SPILL` — the payload is written verbatim (the
+//!   uncompressed, unencrypted case — an unencrypted source pool produces
+//!   exactly this);
+//! * `DRR_REDACT` — processed as a free (C parity).
+//!
+//! ## Decisions (C-parity choices recorded per plan §2.6)
+//!
+//! * **Protected (encrypted) raw records are rejected** with
+//!   [`Error::NotSupported`]: a raw `DRR_OBJECT_RANGE` / `DRR_WRITE` /
+//!   `DRR_SPILL` carrying a non-zero `drr_salt` / `drr_iv` / `drr_mac` is
+//!   an encrypted source block, and this engine has no crypto.
+//! * **`DRR_RAW_BYTESWAP` records are rejected** with
+//!   [`Error::NotSupported`]: byteorder conversion is not implemented (an
+//!   little-endian source pool never sets the flag).
+//! * **Raw compressed records are rejected** with [`Error::NotSupported`]:
+//!   `drr_compressiontype != 0` in a raw `DRR_WRITE` / `DRR_SPILL` would
+//!   require storing the compressed bytes with the original compression
+//!   state, which the engine's write path (deterministic checksum, compress
+//!   off) cannot represent.
+//! * **`recv_free` / `recv_redact` are lenient for an unallocated object**
+//!   (a no-op) where C's `dmu_object_info != 0 → EINVAL` rejects: valid
+//!   streams always allocate before freeing, so the leniency only widens
+//!   acceptance of malformed streams.
 //!
 //! ## Version gate (C `dmu_recv_begin_check`)
 //!
 //! The [`StreamReader`] codec has already verified the BEGIN magic, the
 //! substream type, and the cumulative checksum before the first record is
-//! handed here. This driver then rejects a **raw** stream
-//! (`DMU_BACKUP_FEATURE_RAW`) and any stream whose feature flags this receiver
-//! does not understand (`dmu_stream_supported`) — the C `ENOTSUP` /
-//! `EINVAL` parity.
+//! handed here. This driver then classifies the stream as raw or non-raw
+//! (`DMU_BACKUP_FEATURE_RAW` in `drr_versioninfo`) and rejects any stream
+//! whose feature flags this receiver does not understand
+//! (`dmu_stream_supported`) — the C `ENOTSUP` parity.
 //!
 //! ## no_std
 //!
@@ -47,17 +91,21 @@
 use alloc::vec::Vec;
 
 use oxidefs_core::cabi::{
-    dmu_get_featureflags, dmu_stream_supported, DrrFree, DrrFreeobjects, DrrObject, DrrSpill,
-    DrrWrite, DrrWriteEmbedded, DMU_BACKUP_FEATURE_RAW, DMU_SUBSTREAM, DRR_FREE, DRR_FREEOBJECTS,
-    DRR_OBJECT, DRR_SPILL, DRR_SPILL_UNMODIFIED, DRR_WRITE, DRR_WRITE_EMBEDDED,
+    dmu_get_featureflags, dmu_stream_supported, DrrFree, DrrFreeobjects, DrrObject, DrrObjectRange,
+    DrrRedact, DrrSpill, DrrWrite, DrrWriteEmbedded, DMU_BACKUP_FEATURE_RAW, DMU_SUBSTREAM,
+    DRR_END, DRR_FREE, DRR_FREEOBJECTS, DRR_OBJECT, DRR_OBJECT_RANGE, DRR_RAW_BYTESWAP, DRR_REDACT,
+    DRR_SPILL, DRR_SPILL_UNMODIFIED, DRR_WRITE, DRR_WRITE_EMBEDDED,
 };
 use oxidefs_core::cabi::{dmu_get_stream_hdrtype, DmuReplayRecord};
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::fdio::FdIo;
 
 use crate::arc::ArcCache;
+use crate::dmu::dnode::SPA_MAXBLOCKSIZE;
 use crate::dmu::objset::Objset;
+use crate::dmu::phys::{DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN};
 use crate::dmu::sendrecv::stream::{StreamError, StreamReader};
+use crate::dmu::space::{MAX_NLEVELS, MIN_BLKSIZE};
 use crate::io::blkptr::BPE_PAYLOAD_SIZE;
 use crate::io::zio::ZioExecutor;
 
@@ -78,6 +126,23 @@ const DMU_MAX_OBJECT: u64 = 1 << 62;
 /// sender's `zfs send` legitimately carried).
 const COMPRESS_FIELD_BOUND: u8 = 0x80;
 
+/// `DNODES_PER_BLOCK` — the dnodes per dnode block (C `include/sys/dnode.h`;
+/// 32 in both the 2.4.4 and the current reference layout — the value the
+/// raw `DRR_OBJECT_RANGE` records must carry).
+const DNODES_PER_BLOCK: u64 = 32;
+
+/// `SPA_MAXBLOCKSHIFT` — the engine's maximum data-block size shift (the
+/// engine's [`SPA_MAXBLOCKSIZE`] is 1 MiB; the C `drr_indblkshift` bound).
+const SPA_MAXBLOCKSHIFT: u8 = 20;
+
+/// `DN_SLOTS_TO_BONUSLEN(slots)` (C `include/sys/dnode.h`) — the largest
+/// bonus length a dnode of `slots` slots can carry: the engine's minimum
+/// dnode (`DN_OLD_MAX_BONUSLEN`, one min slot) plus one min slot (512 B)
+/// per extra slot.
+fn dn_slots_to_bonuslen(slots: u8) -> u64 {
+    (DN_OLD_MAX_BONUSLEN as u64).saturating_add((slots.saturating_sub(1) as u64) * MIN_BLKSIZE)
+}
+
 /// Map a codec [`StreamError`] to the unified [`Error`] surface (the C
 /// `dmu_recv` error mapping: I/O → `EIO`, a corrupt / truncated stream →
 /// `ECKSUM`, a sequence violation → `EINVAL`).
@@ -92,7 +157,7 @@ fn stream_err_to_error(e: StreamError) -> Error {
 }
 
 /// The receive state for one record pass (C `struct receive_writer_arg`, the
-/// subset the full non-raw path needs).
+/// subset the full path needs).
 struct RecvCookie<'a, E: ZioExecutor> {
     os: &'a mut Objset,
     arc: &'a ArcCache,
@@ -100,38 +165,97 @@ struct RecvCookie<'a, E: ZioExecutor> {
     executor: &'a E,
     /// `DRR_FLAG_SPILL_BLOCK` was set in the BEGIN record (C `rwa->spill`).
     spill: bool,
+    /// The stream is raw (`DMU_BACKUP_FEATURE_RAW`; C `rwa->raw`).
+    raw: bool,
+    /// The most recent `DRR_OBJECT_RANGE` bounds (C `rwa->or_firstobj` /
+    /// `rwa->or_numslots`); zero until the first range record.
+    or_firstobj: u64,
+    or_numslots: u64,
     /// The highest object id seen so far (C `rwa->max_object`).
     max_object: u64,
 }
 
 impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
-    /// `DRR_OBJECT` → `receive_object` (C `dmu_recv_progress`, non-raw):
-    /// validate the record, allocate the object with its type / block size /
-    /// bonus, and store the checksum / compression it names. A fresh target
-    /// only ever sees the "allocate a new object" branch (the re-claim /
+    /// `DRR_OBJECT` → `receive_object` (C `dmu_recv_progress`): validate the
+    /// record, allocate the object with its type / block size / bonus, and
+    /// store the checksum / compression it names. A fresh target only ever
+    /// sees the "allocate a new object" branch (the re-claim /
     /// `dmu_object_reclaim` path is a later milestone).
     fn recv_object(&mut self, o: &DrrObject, bonus: &[u8]) -> OxideResult<()> {
-        // Structural validation (C `receive_object`, non-raw branch).
-        if o.drr_blksz == 0
-            || (o.drr_flags & !DRR_OBJECT_SPILL_MASK) != 0
+        // Structural validation (C `receive_object`, the shared branch).
+        let dblksz = u64::from(o.drr_blksz);
+        if dblksz < MIN_BLKSIZE
+            || dblksz > SPA_MAXBLOCKSIZE
+            || !dblksz.is_power_of_two()
             || o.drr_checksumtype >= COMPRESS_FIELD_BOUND
             || o.drr_compress >= COMPRESS_FIELD_BOUND
         {
             return Err(Error::InvalidArgument);
         }
-        // Non-raw streams carry no raw dnode fields (C: `drr_raw_bonuslen` /
-        // `drr_nblkptr` / `drr_indblkshift` / `drr_nlevels` must be zero).
-        if o.drr_raw_bonuslen != 0
-            || o.drr_nblkptr != 0
-            || o.drr_indblkshift != 0
-            || o.drr_nlevels != 0
-        {
+        // A bonus payload requires a bonus type (`create_object` enforces the
+        // pairing on the write path).
+        if o.drr_bonuslen != 0 && o.drr_bonustype == 0 {
             return Err(Error::InvalidArgument);
         }
-        // A spill flag requires the stream to have opted in (C:
-        // `rwa->spill && DRR_OBJECT_HAS_SPILL`).
-        if o.drr_flags & DRR_OBJECT_SPILL_MASK != 0 && !self.spill {
+        // Bonus payload size (C `DRR_OBJECT_PAYLOAD_SIZE`):
+        // `raw_bonuslen` when raw, else `P2ROUNDUP(bonuslen, 8)`.
+        let expected_payload = if o.drr_raw_bonuslen != 0 {
+            o.drr_raw_bonuslen as usize
+        } else {
+            ((o.drr_bonuslen as usize) + 7) & !7
+        };
+        if bonus.len() != expected_payload {
             return Err(Error::InvalidArgument);
+        }
+
+        if self.raw {
+            // Raw branch (C `receive_object` raw checks): the object must
+            // fall inside the most recent `DRR_OBJECT_RANGE`.
+            if self.or_numslots == 0
+                || o.drr_object < self.or_firstobj
+                || o.drr_object >= self.or_firstobj + self.or_numslots
+            {
+                return Err(Error::InvalidArgument);
+            }
+            // The raw dnode-structure fields (validated; the engine's bptree
+            // does not store them — see the module docs).
+            if o.drr_raw_bonuslen < o.drr_bonuslen
+                || o.drr_indblkshift > SPA_MAXBLOCKSHIFT
+                || o.drr_nlevels > MAX_NLEVELS
+                || o.drr_nblkptr > DN_MAX_NBLKPTR as u8
+                || dn_slots_to_bonuslen(if o.drr_dn_slots != 0 {
+                    o.drr_dn_slots
+                } else {
+                    1
+                }) < u64::from(o.drr_raw_bonuslen)
+            {
+                return Err(Error::InvalidArgument);
+            }
+            // Raw record flags: C ignores all but the byteswap bit on raw
+            // `DRR_OBJECT` records — and that bit is rejected here (no
+            // byteorder conversion; module docs).
+            if o.drr_flags & DRR_RAW_BYTESWAP != 0 {
+                return Err(Error::NotSupported);
+            }
+        } else {
+            // Non-raw streams carry no raw dnode fields (C: `drr_raw_bonuslen`
+            // / `drr_nblkptr` / `drr_indblkshift` / `drr_nlevels` must be
+            // zero), and only the spill flag may be set in `drr_flags`.
+            if (o.drr_flags & !DRR_OBJECT_SPILL_MASK) != 0 {
+                return Err(Error::InvalidArgument);
+            }
+            if o.drr_raw_bonuslen != 0
+                || o.drr_nblkptr != 0
+                || o.drr_indblkshift != 0
+                || o.drr_nlevels != 0
+            {
+                return Err(Error::InvalidArgument);
+            }
+            // A spill flag requires the stream to have opted in (C:
+            // `rwa->spill && DRR_OBJECT_HAS_SPILL`).
+            if o.drr_flags & DRR_OBJECT_SPILL_MASK != 0 && !self.spill {
+                return Err(Error::InvalidArgument);
+            }
         }
 
         if o.drr_object > self.max_object {
@@ -168,10 +292,33 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
     }
 
     /// `DRR_WRITE` → `receive_process_write_record` (C `dmu_write`): write the
-    /// block at `drr_offset` into the level-0 slot. The payload is the
-    /// (decompressed) block bytes; a non-raw stream always carries the logical
-    /// size.
+    /// block at `drr_offset` into the level-0 slot. The payload is the block
+    /// bytes; a non-raw stream always carries the (decompressed) logical
+    /// size, while a raw stream carries the verbatim on-disk bytes (the
+    /// uncompressed, unencrypted case — see the module docs).
     fn recv_write(&mut self, w: &DrrWrite, payload: &[u8]) -> OxideResult<()> {
+        if w.drr_offset + w.drr_logical_size < w.drr_offset {
+            return Err(Error::InvalidArgument);
+        }
+        if self.raw {
+            // Raw slice (module docs): verbatim block, so the record must be
+            // uncompressed, unencrypted, and exactly one logical block.
+            if w.drr_flags & DRR_RAW_BYTESWAP != 0
+                || w.drr_salt != [0u8; 8]
+                || w.drr_iv != [0u8; 12]
+                || w.drr_mac != [0u8; 16]
+            {
+                return Err(Error::NotSupported);
+            }
+            if w.drr_compressiontype != 0 {
+                return Err(Error::NotSupported);
+            }
+            if w.drr_compressed_size != w.drr_logical_size
+                || payload.len() as u64 != w.drr_logical_size
+            {
+                return Err(Error::InvalidArgument);
+            }
+        }
         let dblksz = self
             .os
             .object_blocksize(w.drr_object)
@@ -252,9 +399,10 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
         Ok(())
     }
 
-    /// `DRR_SPILL` → `receive_spill` (C `dmu_recv_spill`, non-raw): install the
+    /// `DRR_SPILL` → `receive_spill` (C `dmu_recv_spill`): install the
     /// object's spill block from the record payload. The object must be
-    /// allocated (C `dmu_object_info` succeeds).
+    /// allocated (C `dmu_object_info` succeeds). The raw slice is the
+    /// uncompressed, unencrypted case (module docs).
     fn recv_spill(&mut self, s: &DrrSpill, payload: &[u8]) -> OxideResult<()> {
         if s.drr_length < 512 || s.drr_length > (1 << 20) {
             return Err(Error::InvalidArgument);
@@ -263,6 +411,23 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
         // `DRR_SPILL_IS_UNMODIFIED`).
         if self.spill && s.drr_flags & DRR_SPILL_UNMODIFIED != 0 {
             return Ok(());
+        }
+        if self.raw {
+            // Raw checks (C `receive_spill` raw branch): the record must name
+            // its payload size and be uncompressed / unencrypted (module docs).
+            if s.drr_compressiontype != 0 {
+                return Err(Error::NotSupported);
+            }
+            if s.drr_flags & DRR_RAW_BYTESWAP != 0
+                || s.drr_salt != [0u8; 8]
+                || s.drr_iv != [0u8; 12]
+                || s.drr_mac != [0u8; 16]
+            {
+                return Err(Error::NotSupported);
+            }
+            if s.drr_compressed_size != s.drr_length || payload.len() as u64 != s.drr_length {
+                return Err(Error::InvalidArgument);
+            }
         }
         if !self.os.contains_object(s.drr_object) {
             return Err(Error::InvalidArgument);
@@ -281,9 +446,12 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
     }
 
     /// `DRR_WRITE_EMBEDDED` → `receive_write_embedded` (C
-    /// `dmu_write_embedded`, non-raw): install the embedded block from the
-    /// record's fields + payload.
+    /// `dmu_write_embedded`): install the embedded block from the record's
+    /// fields + payload. C rejects the record outright in raw mode.
     fn recv_write_embedded(&mut self, e: &DrrWriteEmbedded, payload: &[u8]) -> OxideResult<()> {
+        if self.raw {
+            return Err(Error::InvalidArgument);
+        }
         if e.drr_offset + e.drr_length < e.drr_offset || e.drr_psize as usize > BPE_PAYLOAD_SIZE {
             return Err(Error::InvalidArgument);
         }
@@ -305,11 +473,50 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             self.executor,
         )
     }
+
+    /// `DRR_OBJECT_RANGE` → `receive_object_range` (C): a raw-only record
+    /// declaring the dnode-block range the following `DRR_OBJECT` records must
+    /// fall in. C's arithmetic checks (the dnode block layout is fixed):
+    /// exactly `DNODES_PER_BLOCK` slots, aligned to it. The record also
+    /// carries the dnode block's encryption parameters — non-zero values mean
+    /// an encrypted source (module docs: rejected).
+    fn recv_object_range(&mut self, r: &DrrObjectRange) -> OxideResult<()> {
+        if !self.raw || r.drr_numslots != DNODES_PER_BLOCK || r.drr_firstobj % DNODES_PER_BLOCK != 0
+        {
+            return Err(Error::InvalidArgument);
+        }
+        if r.drr_salt != [0u8; 8] || r.drr_iv != [0u8; 12] || r.drr_mac != [0u8; 16] {
+            return Err(Error::NotSupported);
+        }
+        if r.drr_flags & DRR_RAW_BYTESWAP != 0 {
+            return Err(Error::NotSupported);
+        }
+        if r.drr_firstobj > self.max_object {
+            self.max_object = r.drr_firstobj;
+        }
+        self.or_firstobj = r.drr_firstobj;
+        self.or_numslots = r.drr_numslots;
+        Ok(())
+    }
+
+    /// `DRR_REDACT` → `receive_redact` (C): until large-range redaction
+    /// exists, C processes these records as frees — `receive_redact` is an
+    /// exact alias of `receive_free`, and so is this.
+    fn recv_redact(&mut self, r: &DrrRedact) -> OxideResult<()> {
+        self.recv_free(&DrrFree {
+            drr_object: r.drr_object,
+            drr_offset: r.drr_offset,
+            drr_length: r.drr_length,
+            drr_toguid: r.drr_toguid,
+        })
+    }
 }
 
-/// `zfs receive` (full, non-incremental, non-raw) driver: replay the stream
-/// from `in` into `os` (the C `objset_t *` target), building each object
-/// through the `Objset` write path.
+/// `zfs receive` (full, non-incremental) driver: replay the stream from
+/// `in` into `os` (the C `objset_t *` target), building each object through
+/// the `Objset` write path. Both the non-raw and the raw (`-R`) record sets
+/// are accepted (see the module docs for the raw slice and the rejected
+/// sub-cases).
 ///
 /// # Arguments
 ///
@@ -321,10 +528,10 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::NotSupported`] for a raw / incremental stream,
-/// [`Error::InvalidArgument`] for a malformed record, [`Error::Corrupt`] for a
-/// truncated / checksum-mismatched stream, and the mapped I/O error on a
-/// backend failure.
+/// Returns [`Error::NotSupported`] for a stream with unknown feature flags or
+/// a protected / byteswapped / compressed raw record, [`Error::InvalidArgument`
+/// ] for a malformed record, [`Error::Corrupt`] for a truncated /
+/// checksum-mismatched stream, and the mapped I/O error on a backend failure.
 pub fn recv_full<Io: FdIo, E: ZioExecutor>(
     os: &mut Objset,
     arc: &ArcCache,
@@ -347,10 +554,9 @@ pub fn recv_full<Io: FdIo, E: ZioExecutor>(
         return Err(Error::InvalidArgument);
     }
     let featureflags = dmu_get_featureflags(begin.drr_versioninfo);
-    if featureflags & DMU_BACKUP_FEATURE_RAW != 0 {
-        // Raw receive (`-R`) is a later milestone (K6-6).
-        return Err(Error::NotSupported);
-    }
+    // Raw streams (the `DMU_BACKUP_FEATURE_RAW` bit) are supported (K6-6);
+    // they are classified, not rejected.
+    let raw = featureflags & DMU_BACKUP_FEATURE_RAW != 0;
     if !dmu_stream_supported(featureflags) {
         // The sender used a feature this receiver does not understand (C
         // `dmu_recv_begin_check` → `ENOTSUP`).
@@ -363,6 +569,9 @@ pub fn recv_full<Io: FdIo, E: ZioExecutor>(
         txg,
         executor,
         spill: (begin.drr_flags & 0x08) != 0, // DRR_FLAG_SPILL_BLOCK (1 << 3)
+        raw,
+        or_firstobj: 0,
+        or_numslots: 0,
         max_object: 0,
     };
 
@@ -382,14 +591,19 @@ fn dispatch<'a, E: ZioExecutor>(
 ) -> OxideResult<()> {
     match header.drr_type {
         DRR_OBJECT => cookie.recv_object(&header.as_drr_object(), &payload),
+        DRR_OBJECT_RANGE => cookie.recv_object_range(&header.as_drr_object_range()),
         DRR_FREEOBJECTS => cookie.recv_freeobjects(&header.as_drr_freeobjects()),
         DRR_WRITE => cookie.recv_write(&header.as_drr_write(), &payload),
         DRR_FREE => cookie.recv_free(&header.as_drr_free()),
         DRR_SPILL => cookie.recv_spill(&header.as_drr_spill(), &payload),
         DRR_WRITE_EMBEDDED => cookie.recv_write_embedded(&header.as_drr_write_embedded(), &payload),
+        DRR_REDACT => cookie.recv_redact(&header.as_drr_redact()),
         // `DRR_BEGIN` was already consumed; `DRR_END` closes the stream (the
-        // codec verified its checksum and advances to the ended phase).
-        _ => Ok(()),
+        // codec verified its checksum and advanced to the ended phase).
+        DRR_END => Ok(()),
+        // `DRR_WRITE_BYREF` was removed upstream (not dispatched in the C
+        // `receive_process_record` either) — a stream carrying it is invalid.
+        _ => Err(Error::InvalidArgument),
     }
 }
 
@@ -399,9 +613,12 @@ const DRR_OBJECT_SPILL_MASK: u8 = 1 << 2;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxidefs_core::cabi::{dmu_set_featureflags, dmu_set_stream_hdrtype, DrrEnd};
+    use oxidefs_core::cabi::{
+        dmu_set_featureflags, dmu_set_stream_hdrtype, DdtKey, DrrBegin, DrrEnd, DMU_SUBSTREAM,
+    };
     use oxidefs_kernel::fdio::MemFdIo;
 
+    use crate::dmu::dnode::ot;
     use crate::dmu::sendrecv::send::{send_full, SendBegin};
     use crate::io::zio::{MockExecutor, Zio};
 
@@ -703,38 +920,364 @@ mod tests {
     }
 
     #[test]
-    fn raw_stream_is_rejected() {
+    fn raw_begin_is_accepted() {
+        // K6-6: the RAW feature classifies the stream — it no longer trips
+        // the version gate. A raw BEGIN/END stream is a valid (empty) raw
+        // receive.
         let a = arc();
         let d = dev();
-        // A BEGIN record with the RAW feature flag set, then END — enough to
-        // reach the driver's version gate.
-        let io = MemFdIo::new();
-        io.register(FD, Vec::new());
-        let mut w = crate::dmu::sendrecv::stream::StreamWriter::new(io, FD);
-        let versioninfo = dmu_set_stream_hdrtype(
-            dmu_set_featureflags(0, DMU_BACKUP_FEATURE_RAW),
-            DMU_SUBSTREAM,
-        );
+        let mut w = stream_writer();
+        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        receive_into(bytes, &a, &d).expect("a raw BEGIN/END stream is accepted");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // K6-6: raw receive
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// A `DRR_BEGIN` record with the given feature flags (RAW included in
+    /// `drr_versioninfo`).
+    fn raw_begin_with(featureflags: u64) -> DrrBegin {
         let begin = SendBegin {
-            featureflags: DMU_BACKUP_FEATURE_RAW,
+            featureflags,
             ..SendBegin::default()
         };
-        // Force the RAW bit into the BEGIN the codec writes.
-        let mut raw_begin = begin.to_drr_begin();
-        raw_begin.drr_versioninfo = versioninfo;
-        w.write_begin(&raw_begin).expect("BEGIN");
-        w.write_end(&DrrEnd {
+        let versioninfo =
+            dmu_set_stream_hdrtype(dmu_set_featureflags(0, featureflags), DMU_SUBSTREAM);
+        let mut d = begin.to_drr_begin();
+        d.drr_versioninfo = versioninfo;
+        d
+    }
+
+    /// A raw `DRR_BEGIN` (the `DMU_BACKUP_FEATURE_RAW` bit set).
+    fn raw_begin() -> DrrBegin {
+        raw_begin_with(DMU_BACKUP_FEATURE_RAW)
+    }
+
+    /// A fresh `StreamWriter` over an unregistered in-memory file.
+    fn stream_writer() -> crate::dmu::sendrecv::stream::StreamWriter<MemFdIo> {
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        crate::dmu::sendrecv::stream::StreamWriter::new(io, FD)
+    }
+
+    /// A zeroed `DRR_END` (the codec accepts a zero checksum state).
+    fn drr_end() -> DrrEnd {
+        DrrEnd {
             drr_checksum: oxidefs_core::cabi::ZioCksum::zero(),
             drr_toguid: 0,
+        }
+    }
+
+    /// A raw `DRR_OBJECT` record for `obj` (one min slot, a single top-level
+    /// blkptr, no bonus) with the source's checksum / compression values.
+    fn raw_object(obj: u64, checksum: u8, compress: u8) -> DrrObject {
+        DrrObject {
+            drr_object: obj,
+            drr_type: ot::PLAIN_FILE_CONTENTS as u32,
+            drr_bonustype: 0,
+            drr_blksz: DBLKSZ as u32,
+            drr_bonuslen: 0,
+            drr_checksumtype: checksum,
+            drr_compress: compress,
+            drr_dn_slots: 1,
+            drr_flags: 0,
+            drr_raw_bonuslen: 0,
+            drr_toguid: 0,
+            drr_indblkshift: 12,
+            drr_nlevels: 1,
+            drr_nblkptr: 3,
+            drr_pad: [0; 5],
+            drr_maxblkid: 0,
+        }
+    }
+
+    /// A raw `DRR_WRITE` record: one uncompressed, unencrypted block at
+    /// `off` (raw streams carry `drr_compressed_size` = psize; for an
+    /// uncompressed block psize == lsize).
+    fn raw_write(obj: u64, off: u64, lsize: u64) -> DrrWrite {
+        DrrWrite {
+            drr_object: obj,
+            drr_type: ot::PLAIN_FILE_CONTENTS as u32,
+            drr_pad: 0,
+            drr_offset: off,
+            drr_logical_size: lsize,
+            drr_toguid: 0,
+            drr_checksumtype: 0,
+            drr_flags: 0,
+            drr_compressiontype: 0,
+            drr_pad2: [0; 5],
+            drr_key: DdtKey::default(),
+            drr_compressed_size: lsize,
+            drr_salt: [0; 8],
+            drr_iv: [0; 12],
+            drr_mac: [0; 16],
+        }
+    }
+
+    /// A `DRR_OBJECT_RANGE` record (zero crypt params).
+    fn object_range(firstobj: u64, numslots: u64) -> DrrObjectRange {
+        DrrObjectRange {
+            drr_firstobj: firstobj,
+            drr_numslots: numslots,
+            drr_toguid: 0,
+            drr_salt: [0; 8],
+            drr_iv: [0; 12],
+            drr_mac: [0; 16],
+            drr_flags: 0,
+            drr_pad: [0; 3],
+        }
+    }
+
+    /// BEGIN(`featureflags`) + one `DRR_OBJECT_RANGE` + END; returns the
+    /// driver's error (panicking if the stream is accepted).
+    fn range_stream_err(featureflags: u64, r: &DrrObjectRange, a: &ArcCache, d: &Plain) -> Error {
+        let mut w = stream_writer();
+        w.write_begin(&raw_begin_with(featureflags)).expect("BEGIN");
+        w.write_object_range(r).expect("OBJECT_RANGE");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        match receive_into(io.written(FD), a, d) {
+            Ok(_) => panic!("the OBJECT_RANGE stream must be rejected"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn raw_roundtrip_single_object() {
+        use crate::dmu::dnode::ot;
+
+        let a = arc();
+        let d = dev();
+        // Source: one file object, one written block — the same shape the
+        // raw stream below will describe.
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.create_object(1, DBLKSZ, ot::PLAIN_FILE_CONTENTS, ot::NONE, &[], TXG, &d)
+            .expect("create_object");
+        let block: Vec<u8> = (0..DBLKSZ as usize).map(|i| (i % 251) as u8).collect();
+        src.write(1, 0, block.clone(), TXG, &a, &d).expect("w0");
+        let src_fp = fingerprint(&mut src, &a, &d);
+
+        // The raw stream: BEGIN(raw), OBJECT_RANGE(0..32), OBJECT(1),
+        // WRITE(1, 0), a past-EOF FREE, END.
+        let dnp = src.dnode(1).expect("dnode").phys();
+        let mut w = stream_writer();
+        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
+            .expect("OBJECT_RANGE");
+        w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
+            .expect("OBJECT");
+        w.write_write(&raw_write(1, 0, DBLKSZ), &block)
+            .expect("WRITE");
+        w.write_free(&DrrFree {
+            drr_object: 1,
+            drr_offset: DBLKSZ,
+            drr_length: u64::MAX,
+            drr_toguid: 0,
         })
-        .expect("END");
+        .expect("FREE");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        // The raw receive builds the identical object set.
+        let mut target = receive_into(bytes, &a, &d).expect("raw receive");
+        assert_eq!(
+            fingerprint(&mut target, &a, &d),
+            src_fp,
+            "raw receive reproduces the source"
+        );
+        assert_eq!(
+            target.read(1, 0, TXG, &a, &d).expect("r0"),
+            block,
+            "raw block content preserved"
+        );
+        // A non-raw re-send of the target is byte-identical to a non-raw
+        // send of the source.
+        let src_bytes = capture_send(src, &a, &d, &SendBegin::default());
+        let target_bytes = capture_send(target, &a, &d, &SendBegin::default());
+        assert_eq!(src_bytes, target_bytes, "re-sends are byte-identical");
+    }
+
+    #[test]
+    fn raw_object_outside_range_rejected() {
+        let a = arc();
+        let d = dev();
+        let mut w = stream_writer();
+        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
+            .expect("OBJECT_RANGE");
+        // Object 33 is outside the declared [0, 32) range (C → EINVAL).
+        w.write_object(&raw_object(33, 0, 0), &[]).expect("OBJECT");
+        w.write_end(&drr_end()).expect("END");
         let io = w.into_inner();
         let bytes = io.written(FD);
 
         let err = match receive_into(bytes, &a, &d) {
-            Ok(_) => panic!("a raw stream must be rejected"),
+            Ok(_) => panic!("an out-of-range raw object must be rejected"),
             Err(e) => e,
         };
-        assert_eq!(err, Error::NotSupported, "raw stream maps to NotSupported");
+        assert_eq!(err, Error::InvalidArgument);
+    }
+
+    #[test]
+    fn raw_object_range_checks() {
+        let a = arc();
+        let d = dev();
+        // (a) `drr_numslots` must equal `DNODES_PER_BLOCK` (C → EINVAL).
+        assert_eq!(
+            range_stream_err(DMU_BACKUP_FEATURE_RAW, &object_range(0, 16), &a, &d),
+            Error::InvalidArgument,
+            "numslots must equal DNODES_PER_BLOCK"
+        );
+        // (b) `drr_firstobj` must be aligned to `DNODES_PER_BLOCK` (C
+        // `P2PHASE` → EINVAL).
+        assert_eq!(
+            range_stream_err(
+                DMU_BACKUP_FEATURE_RAW,
+                &object_range(1, DNODES_PER_BLOCK),
+                &a,
+                &d
+            ),
+            Error::InvalidArgument,
+            "firstobj must be aligned to DNODES_PER_BLOCK"
+        );
+        // (c) A non-raw stream cannot carry the record (C `!rwa->raw` →
+        // EINVAL).
+        assert_eq!(
+            range_stream_err(0, &object_range(0, DNODES_PER_BLOCK), &a, &d),
+            Error::InvalidArgument,
+            "non-raw stream: OBJECT_RANGE is invalid"
+        );
+    }
+
+    #[test]
+    fn raw_redact_frees_range() {
+        use crate::dmu::dnode::ot;
+
+        let a = arc();
+        let d = dev();
+        // Source shape: one object, two written blocks.
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.create_object(1, DBLKSZ, ot::PLAIN_FILE_CONTENTS, ot::NONE, &[], TXG, &d)
+            .expect("create_object");
+        let b0: Vec<u8> = vec![0xA5u8; DBLKSZ as usize];
+        let b1: Vec<u8> = vec![0x5Au8; DBLKSZ as usize];
+        src.write(1, 0, b0.clone(), TXG, &a, &d).expect("w0");
+        src.write(1, 1, b1.clone(), TXG, &a, &d).expect("w1");
+
+        // BEGIN(raw), OBJECT_RANGE, OBJECT, WRITE 0, WRITE 1, REDACT
+        // [4096, 8192) — C `receive_redact` processes these as frees.
+        let dnp = src.dnode(1).expect("dnode").phys();
+        let mut w = stream_writer();
+        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
+            .expect("OBJECT_RANGE");
+        w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
+            .expect("OBJECT");
+        w.write_write(&raw_write(1, 0, DBLKSZ), &b0).expect("W0");
+        w.write_write(&raw_write(1, DBLKSZ, DBLKSZ), &b1)
+            .expect("W1");
+        w.write_redact(&DrrRedact {
+            drr_object: 1,
+            drr_offset: DBLKSZ,
+            drr_length: DBLKSZ,
+            drr_toguid: 0,
+        })
+        .expect("REDACT");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        let mut target = receive_into(bytes, &a, &d).expect("receive");
+        // Block 0 survives; block 1 was redacted (freed) to a hole.
+        assert_eq!(target.read(1, 0, TXG, &a, &d).expect("r0"), b0);
+        let dn = target.dnode(1).expect("dnode");
+        assert!(
+            dn.block(0, 1).map_or(true, |bp| bp.is_hole()),
+            "block 1 redacted to a hole"
+        );
+    }
+
+    #[test]
+    fn raw_protected_or_byteswapped_rejected() {
+        use crate::dmu::dnode::ot;
+
+        let a = arc();
+        let d = dev();
+        // (a) An OBJECT_RANGE carrying the dnode block's salt → encrypted
+        // source block → NotSupported (module docs).
+        let mut r = object_range(0, DNODES_PER_BLOCK);
+        r.drr_salt = [7u8; 8];
+        assert_eq!(
+            range_stream_err(DMU_BACKUP_FEATURE_RAW, &r, &a, &d),
+            Error::NotSupported,
+            "a non-zero salt means an encrypted source"
+        );
+
+        // (b) A raw WRITE carrying DRR_RAW_BYTESWAP → NotSupported (no
+        // byteorder conversion).
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.create_object(1, DBLKSZ, ot::PLAIN_FILE_CONTENTS, ot::NONE, &[], TXG, &d)
+            .expect("create_object");
+        src.write(1, 0, vec![0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w0");
+        let dnp = src.dnode(1).expect("dnode").phys();
+        let mut w = stream_writer();
+        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
+            .expect("OBJECT_RANGE");
+        w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
+            .expect("OBJECT");
+        let mut wrec = raw_write(1, 0, DBLKSZ);
+        wrec.drr_flags = DRR_RAW_BYTESWAP;
+        w.write_write(&wrec, &[0u8; DBLKSZ as usize])
+            .expect("WRITE");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        let err = match receive_into(bytes, &a, &d) {
+            Ok(_) => panic!("a byteswapped raw write must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err, Error::NotSupported);
+    }
+
+    #[test]
+    fn raw_compressed_write_rejected() {
+        use crate::dmu::dnode::ot;
+
+        let a = arc();
+        let d = dev();
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.create_object(1, DBLKSZ, ot::PLAIN_FILE_CONTENTS, ot::NONE, &[], TXG, &d)
+            .expect("create_object");
+        let dnp = src.dnode(1).expect("dnode").phys();
+        let mut w = stream_writer();
+        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
+            .expect("OBJECT_RANGE");
+        w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
+            .expect("OBJECT");
+        // A compressed raw block would need verbatim compressed storage
+        // (module docs: NotSupported).
+        let mut wrec = raw_write(1, 0, DBLKSZ);
+        wrec.drr_compressiontype = 3; // ZIO_COMPRESS_LZJB
+        wrec.drr_compressed_size = 100;
+        w.write_write(&wrec, &[0u8; 100]).expect("WRITE");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        let err = match receive_into(bytes, &a, &d) {
+            Ok(_) => panic!("a compressed raw write must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err, Error::NotSupported);
     }
 }
