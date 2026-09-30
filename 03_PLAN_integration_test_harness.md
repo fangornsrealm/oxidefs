@@ -220,10 +220,13 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
     Oxide is real for the `-f` subpath (the
     one-line `cannot receive '…': dataset already exists` refusal, then
     `-f` + md5 parity) and SKIPs the resume subpath (`ofs send -t` pinned
-    not-supported, K6-13/K5).  The payload is 4 MiB: the 64M oxide pool
-    holds only ~12–14 MiB of *concurrent* live data (7/8 MiB source+target
-    pairs ENOSPC at `receive` even on a fresh pool, despite `FREE` ≈ 63M —
-    an engine space-accounting defect, K5-class follow-up).
+    not-supported, K6-13/K5).  The payload is 8 MiB: the earlier 4 MiB
+    cap hid an engine defect — `ofs receive` hardcoded the target
+    dataset's vdev to 8 MiB (`ZPL_DEFAULT_SIZE`, `main.rs`), so streams
+    needing >~7 MiB of allocatable space ENOSPC'd at `receive` even on a
+    fresh pool despite `FREE` ≈ 63M; fixed (2026-09-30) by sizing the
+    target to the pool's vdev size (`pool.info().size`), the same
+    convention the engine tests use (target size == pool size).
   - **Cross rows** (`--cross`, runs last, implies both backends) are
     documented SKIPs: the DMU stream is wire-compatible in both directions
     (magic / versioninfo / drr layout match C byte-for-byte), but the two

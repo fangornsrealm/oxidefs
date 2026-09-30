@@ -23,12 +23,8 @@ FULL="$WORK/x4-full.stream"
 PART="$WORK/x4-partial.stream"
 RESUME="$WORK/x4-resume.stream"
 
-# The 4 MiB payload (shared; generated once in the workdir).
-# 4 MiB, not 8: the 64M oxide pool holds only ~12–14 MiB of *concurrent* live
-# data (probe, 2026-09-30: a 6M source+target pair receives; 7M/8M ENOSPC at
-# `receive`, even on a fresh pool — an engine space-accounting defect, the
-# 63M `FREE` is not allocatable). Keep the payload under that ceiling.
-[ -f "$WORK/x4-4m.bin" ] || head -c 4M /dev/urandom > "$WORK/x4-4m.bin"
+# The 8 MiB payload (shared; generated once in the workdir).
+[ -f "$WORK/x4-8m.bin" ] || head -c 8M /dev/urandom > "$WORK/x4-8m.bin"
 
 if [ "$BACKEND" = zfs ]; then
     SUDO=( $SUDO_CMD )
@@ -37,8 +33,8 @@ if [ "$BACKEND" = zfs ]; then
 
     run_cmd "${SUDO[@]}" zfs create "$DS"
     assert_rc 0 "$RC" "create $DS"
-    run_cmd "${SUDO[@]}" cp "$WORK/x4-4m.bin" "$MP/f.bin"
-    assert_rc 0 "$RC" "write f.bin (4 MiB)"
+    run_cmd "${SUDO[@]}" cp "$WORK/x4-8m.bin" "$MP/f.bin"
+    assert_rc 0 "$RC" "write f.bin (8 MiB)"
     run_cmd "${SUDO[@]}" zfs unmount "$DS"
     assert_rc 0 "$RC" "unmount before send"
 
@@ -82,7 +78,7 @@ if [ "$BACKEND" = zfs ]; then
     assert_rc 0 "$RC" "receive the resume stream (plain, no -F)"
 
     MP_COPY="$ALTROOT/$CP"
-    assert_eq "f.bin content parity after resume" "$(md5of "$WORK/x4-4m.bin")" "$(md5of "$MP_COPY/f.bin")"
+    assert_eq "f.bin content parity after resume" "$(md5of "$WORK/x4-8m.bin")" "$(md5of "$MP_COPY/f.bin")"
 
     run_cmd "${SUDO[@]}" zfs get -H -o value receive_resume_token "$CP"
     assert_rc 0 "$RC" "re-read the receive_resume_token property"
@@ -115,7 +111,7 @@ must specify -F to overwrite it" "$ERR"
     # -F leaves the target unmounted — mount before reading.
     run_cmd "${SUDO[@]}" zfs mount "$FORCE"
     assert_rc 0 "$RC" "mount $FORCE (-F leaves it unmounted)"
-    assert_eq "f.bin content parity after -F" "$(md5of "$WORK/x4-4m.bin")" "$(md5of "$ALTROOT/$FORCE/f.bin")"
+    assert_eq "f.bin content parity after -F" "$(md5of "$WORK/x4-8m.bin")" "$(md5of "$ALTROOT/$FORCE/f.bin")"
 
     run_cmd "${SUDO[@]}" zfs destroy -r "$FORCE"
     assert_rc 0 "$RC" "destroy -r $FORCE"
@@ -133,8 +129,8 @@ elif [ "$BACKEND" = oxide ]; then
     assert_rc 0 "$RC" "format $DS"
     run_cmd "$OFS" fs create "$DS" f.bin
     assert_rc 0 "$RC" "create f.bin"
-    run_cmd "$OFS" fs write "$DS" f.bin --file "$WORK/x4-4m.bin"
-    assert_rc 0 "$RC" "write f.bin (4 MiB)"
+    run_cmd "$OFS" fs write "$DS" f.bin --file "$WORK/x4-8m.bin"
+    assert_rc 0 "$RC" "write f.bin (8 MiB)"
 
     # The diverged target (different content) — the refusal surface.
     run_cmd "$OFS" create "$FORCE"
@@ -163,7 +159,7 @@ elif [ "$BACKEND" = oxide ]; then
     "$OFS" fs read "$FORCE" f.bin > "$WORK/x4-oxide-f.bin" 2> "$WORK/err.txt"
     RC=$?; ERR="$(cat "$WORK/err.txt")"
     assert_rc 0 "$RC" "fs read $FORCE/f.bin"
-    assert_eq "f.bin content parity after -f" "$(md5of "$WORK/x4-4m.bin")" "$(md5of "$WORK/x4-oxide-f.bin")"
+    assert_eq "f.bin content parity after -f" "$(md5of "$WORK/x4-8m.bin")" "$(md5of "$WORK/x4-oxide-f.bin")"
 
     run_cmd "$OFS" destroy "$FORCE"
     assert_rc 0 "$RC" "destroy $FORCE"

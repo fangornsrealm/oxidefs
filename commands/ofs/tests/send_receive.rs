@@ -229,6 +229,75 @@ fn send_o_file_receive_i_file_roundtrip() {
 }
 
 #[test]
+fn receive_stream_larger_than_eight_mib_roundtrips() {
+    // Regression (2026-09-30): the receive target's region must be sized to
+    // the pool (C: receive capacity is bounded by the pool), not a hardcoded
+    // fixture size.  Before the fix, `ofs receive` created the target with a
+    // fixed 8 MiB vdev (`ZPL_DEFAULT_SIZE`), so any stream larger than the
+    // 8 MiB region's allocatable space ENOSPC'd at `receive` even on a
+    // larger pool.  A 9 MiB payload (beyond the old cap) on a 32 MiB pool
+    // pins the invariant.  (The pool must also clear the engine's in-flight
+    // write cost — the data plus its in-band ZIL records — hence 32 MiB,
+    // not 16.)
+    const BIG_VDEV: u64 = 32 << 20;
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+
+    let payload: Vec<u8> = (0..9u64 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    {
+        let mut pool = Pool::create(dir, "tank", BIG_VDEV, Txg::MINIMUM).expect("create pool");
+        pool.create_dataset("data", Txg::MINIMUM)
+            .expect("create dataset");
+    }
+    let mut zfs = engine::zpl_create(dir, "tank/data", BIG_VDEV, Txg::MINIMUM).expect("format");
+    let f = zfs
+        .create(
+            engine::ZFS_ROOT_OBJECT,
+            b"f",
+            Txg::MINIMUM,
+            engine::FIXED_NOW,
+            0,
+            0,
+            0o644,
+        )
+        .expect("create file");
+    zfs.write(f, 0, &payload, Txg::MINIMUM, engine::FIXED_NOW)
+        .expect("write");
+    zfs.fsync(f, Txg::MINIMUM).expect("fsync");
+    zfs.sync(Txg::MINIMUM).expect("sync (ZIL-clean)");
+
+    let stream = dir.join("stream.bin");
+    let stream_s = stream.to_string_lossy().into_owned();
+    let send = ofs(dir, &["send", "tank/data", "-o", &stream_s]);
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr),
+    );
+
+    // The pre-fix failure was `cannot receive 'tank/copy': no space left on
+    // device` here (the target's region was the 8 MiB fixture size).
+    let recv = ofs(dir, &["receive", "--target", "tank/copy", "-i", &stream_s]);
+    assert_eq!(
+        recv.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr),
+    );
+
+    let zfs = engine::zpl_mount(dir, "tank/copy", Txg::MINIMUM).expect("mount copy");
+    let f = zfs
+        .lookup(engine::ZFS_ROOT_OBJECT, b"f", Txg::MINIMUM)
+        .expect("lookup");
+    assert_eq!(
+        zfs.read(f, 0, payload.len() as u64, Txg::MINIMUM)
+            .expect("read"),
+        payload
+    );
+}
+
+#[test]
 fn resumable_send_receive_s_token_on_stderr() {
     let dir = tempfile::tempdir().expect("temp root");
     let dir = dir.path();

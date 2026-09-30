@@ -1972,10 +1972,6 @@ fn cmd_promote(clone: &str) -> Result<()> {
 // including the resume token, goes to stderr.
 // ─────────────────────────────────────────────────────────────────────
 
-/// The engine's default ZPL vdev size for a freshly received dataset
-/// (the engine's test-fixture size — a fixed file, like `ofs fs format`).
-const ZPL_DEFAULT_SIZE: u64 = 8 << 20;
-
 /// Engine mode: drive the real `zfs send` (C `libzfs_sendrecv`'s full
 /// path) over the engine's [`oxidefs_fuse::engine::Pool`].
 ///
@@ -2126,9 +2122,16 @@ fn receive_engine(
     };
     let fd = file.as_ref().map_or(0, |f| f.as_raw_fd() as u64);
 
+    // The target dataset's capacity is bounded by the pool (C `zfs
+    // receive`: the stream must fit the pool's free space).  In this
+    // engine each dataset gets its own vdev file, so the target is
+    // sized to the pool's vdev — the same convention as `ofs fs format
+    // --size <pool-size>`.
+    let size = pool.info().size;
+
     match pool.receive(
         target,
-        ZPL_DEFAULT_SIZE,
+        size,
         Txg::MINIMUM,
         RawFdIo::new(),
         fd,
