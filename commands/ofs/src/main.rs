@@ -30,7 +30,8 @@ use oxidefs_core::format::{zfs_nicenum, zfs_nicenum_bytes};
 use oxidefs_core::pool::PoolConfig;
 use oxidefs_core::{DatasetId, Error, OxideResult, Txg};
 use oxidefs_ioctl::{
-    IocCmd, ZFS_IOC_CLONE, ZFS_IOC_CREATE, ZFS_IOC_DESTROY, ZFS_IOC_SEND, ZFS_IOC_SNAPSHOT,
+    IocCmd, ZFS_IOC_CLONE, ZFS_IOC_CREATE, ZFS_IOC_DESTROY, ZFS_IOC_RECEIVE, ZFS_IOC_SEND,
+    ZFS_IOC_SNAPSHOT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2003,7 +2004,7 @@ fn cmd_receive(
 
     let desc = CommandDescriptor {
         command: IocCmd::Receive.to_string(),
-        cmd_num: ZFS_IOC_SEND,
+        cmd_num: ZFS_IOC_RECEIVE,
         payload,
     };
 
@@ -2018,7 +2019,11 @@ fn cmd_receive(
         println!("will receive stream into {dest}");
         println!("  force:     {}", if force { "yes" } else { "no" });
         println!("  overwrite: {}", if overwrite { "yes" } else { "no" });
-        println!("  command:   {} (0x{:06x})", IocCmd::Receive, ZFS_IOC_SEND);
+        println!(
+            "  command:   {} (0x{:06x})",
+            IocCmd::Receive,
+            ZFS_IOC_RECEIVE
+        );
     }
     Ok(())
 }
@@ -2068,6 +2073,7 @@ mod tests {
         assert_eq!(ZFS_IOC_CLONE, 0x5a42);
         assert_eq!(ZFS_IOC_SNAPSHOT, 0x5a23);
         assert_eq!(ZFS_IOC_SEND, 0x5a1c);
+        assert_eq!(ZFS_IOC_RECEIVE, 0x5a1b);
     }
 
     #[test]
