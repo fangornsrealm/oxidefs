@@ -508,6 +508,96 @@ impl Objset {
         Ok(())
     }
 
+    /// Re-claim an existing object's attributes (C `dmu_object_reclaim_dnsize`):
+    /// free the object's data blocks (emptying the bptree — the `reallocate`
+    /// precondition, C `do_free_range`), re-allocate the dnode with the
+    /// received type / block size / bonus, and make the dnode record durable.
+    /// The object keeps its id and registry entry (only its data and
+    /// attributes are replaced).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object is not allocated;
+    /// - [`Error::NotSupported`] — a constraint the `reallocate` asserts reject;
+    /// - [`Error::InvalidArgument`] — a bad type / block size / bonus;
+    /// - the mapped ZIO error on a write failure.
+    pub fn reclaim_object(
+        &mut self,
+        objid: u64,
+        ot: u8,
+        dblksz: u64,
+        bonustype: u8,
+        bonus: &[u8],
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        // Free the object's data blocks (emptying the bptree — the
+        // `reallocate` precondition; C `do_free_range`'s `DMU_OBJECT_END` free).
+        let freed = dn.free_all(txg);
+        for (offset, size) in freed {
+            self.sb.free_block(offset, size);
+        }
+        // Re-allocate the dnode's attributes (C `dnode_reallocate`).
+        dn.reallocate(txg, ot, dblksz, bonustype, bonus.len() as u16)?;
+        if !bonus.is_empty() {
+            dn.set_bonus(bonus);
+        }
+        self.refresh_used();
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
+    }
+
+    /// Remove object `objid`'s spill block (C `dmu_object_rm_spill`) and make
+    /// the dnode record durable. A no-op if the object carries no spill block.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object is not allocated;
+    /// - the mapped ZIO error on a write failure.
+    pub fn rm_spill(
+        &mut self,
+        objid: u64,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        dn.rm_spill();
+        self.refresh_used();
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
+    }
+
     /// Write an embedded block for object `objid` at `offset` (C
     /// `dmu_recv_write_embedded` / `dmu_write_embedded`, non-raw): pack `data`
     /// into an embedded blkptr in the level-0 slot and install it — durable

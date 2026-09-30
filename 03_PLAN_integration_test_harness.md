@@ -63,7 +63,7 @@ cross-backend.
 | S02 | clone                           | clone; modify clone; origin unchanged; `promote`; interop X (snap cross) | K5 |
 | S03 | snapshot destroy                | destroy by name, wildcard; order independence                             | K5 |
 | X01 | send full → receive             | send; recv; `list`+md5 identical; cross-backend both directions          | K6 |
-| X02 | send incremental → receive      | s1→s2 chain on target; cross-backend both directions                     | K6 |
+| X02 | send incremental → receive      | s1→s2 chain on target; cross-backend both directions (cross is K8a-gated; same-backend: zfs via replicate+rollback, oxide via same-head delta round-trip — K6-13) | K6 |
 | X03 | send raw / replicate → receive  | flags `--raw`, `--replicate`; cross-backend both directions              | K6 |
 | X04 | receive -F / resume             | recv onto diverged target with -F; resume token on interrupted send      | K6 |
 | I01 | full interop A→B                | OpenZFS: create pool, mirror, datasets, snap, clone, file md5 → export → | K8 |
@@ -175,70 +175,6 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   backends.
 - Interop flakiness mitigation: never swap while a pool is active on the other
   backend; run interop tests last, root-only.
-- **Implemented (2026-09-30):** K6-12 X01–X04 — `x01_send_recv.sh`,
-  `x02_incremental.sh`, `x03_raw_replicate.sh`, `x04_force_resume.sh` (+ the
-  `skip()` helper in `lib.sh`, the `run_x()` exit-99→SKIP convention in
-  `run.sh`, and `--cross` / `make parity cross=1`). Every assertion is on the
-  *received state* (normalized `list` + file md5s + pinned CLI error texts) —
-  never stream-byte equality.
-  - **X01** is real on both backends (full send→receive; C: unmount before
-    send, receive silent, state parity; oxide: `send -o` / `receive --target
-    -i`, `fs read` md5s).
-  - **X02** is real on C using the live-verified working protocol: a
-    `--replicate` compound stream first (it carries the from-snapshot, so the
-    target's `dst@s1` has the *matching GUID* the receiver matches the delta's
-    `drr_fromguid` against), the incremental data written **before** the base
-    send, then **`zfs rollback dst dst@s1`** after the base receive.  The
-    rollback is load-bearing: a replicate-received head is
-    *non-deterministically* "modified since" its own snapshot (`C`
-    `dsl_dataset_modified_since_snap`, `dsl_dataset.c:2940` — the txg layout
-    of the replicate receive decides), so without it the delta flaps
-    `ETXTBSY` ("destination has been modified since most recent
-    snapshot"); the rollback coalesces head onto snapshot (shared root
-    block ⇒ the gate passes deterministically).  Cloning the received
-    snapshot is a dead end (`ENODEV` — the snapshot is not in the clone's
-    own dir).  The driver asserts
-    state (a non-matching-GUID target silently no-ops with rc 0 + a junk
-    `@--head--` snapshot) and pins the negative wording (`cannot receive
-    incremental stream: destination '…' does not exist`).  Oxide self-SKIPs
-    (incremental *receive* unimplemented, K5/K6-5/6; the `--from` *send* half
-    is now implemented, K6-13 send side, and is pinned by the CLI
-    `incremental_send_from_snapshot_produces_delta` + the missing-snapshot /
-    cross-head `send_error_texts` pins).
-  - **X03** is real on C (`--raw` into a fresh target; `--replicate @s1` into
-    a fresh target with the snapshot carried — `--replicate` without `@snap`
-    is invalid in C).  Oxide self-SKIPs (engine raw/replicate unimplemented,
-    K6-13/K5).
-  - **X04** is real on C in both subpaths: resume (partial `-s` receive
-    refused with the pinned four stderr lines, the `receive_resume_token`
-    property, `send -t` resume stream, plain receive, token clears) and `-F`
-    (the pinned two-line refusal onto a diverged target; `-F` silent; the
-    target is left unmounted).  Verified ZFS-2.4.4 protocol pins: the
-    resume-send form is `zfs send -t <token>` with **no dataset argument**
-    (the token identifies the source), and the token must be read with
-    `zfs get -H -o value receive_resume_token <dst>` — this build prints a
-    `VALUE` header line with plain `-o value`, and the header poisons the
-    token ("resume token is corrupt (invalid format)").  The resume-hint
-    aux text is lower-case ("A resuming stream …", C `recv_ecksum_set_aux`).
-    Oxide is real for the `-f` subpath (the
-    one-line `cannot receive '…': dataset already exists` refusal, then
-    `-f` + md5 parity) and SKIPs the resume subpath (`ofs send -t` pinned
-    not-supported, K6-13/K5).  The payload is 8 MiB: the earlier 4 MiB
-    cap hid an engine defect — `ofs receive` hardcoded the target
-    dataset's vdev to 8 MiB (`ZPL_DEFAULT_SIZE`, `main.rs`), so streams
-    needing >~7 MiB of allocatable space ENOSPC'd at `receive` even on a
-    fresh pool despite `FREE` ≈ 63M; fixed (2026-09-30) by sizing the
-    target to the pool's vdev size (`pool.info().size`), the same
-    convention the engine tests use (target size == pool size).
-  - **Cross rows** (`--cross`, runs last, implies both backends) are
-    documented SKIPs: the DMU stream is wire-compatible in both directions
-    (magic / versioninfo / drr layout match C byte-for-byte), but the two
-    ZPL implementations diverge at the dnode/bonus layout (C: MASTER_NODE SA
-    dnode; oxide: plain layout), so neither side can interpret the other's
-    ZPL (K8a class).  Live evidence (2026-09-30 probe): oxide→zfs —
-    `zfs receive` rc0 (dataset created) but `mount` fails ("unable to fetch
-    ZFS version for filesystem"); zfs→oxide — `ofs receive --target` rc1
-    ("cannot receive '…': invalid argument").
 
 **Referenced by:** `PLAN_K0.md` (P03/D02), `PLAN_K2.md` (P01/P03/P04),
 `PLAN_K3.md` (P05/P06), `PLAN_K4.md` (D01–D04), `PLAN_K5.md` (S01–S03),

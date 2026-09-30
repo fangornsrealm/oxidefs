@@ -510,13 +510,87 @@ fn receive_error_texts() {
         "cannot receive 'ghost/copy': no such pool",
     );
 
-    // An existing target without force is refused (C `dataset already exists`).
+    // An existing target without force is refused (C `dataset already
+    // exists`). The target check runs once the stream type is known (C reads
+    // the BEGIN first), so the fixture drives a real full stream.
     {
         let mut pool = Pool::open(dir, "tank", Txg::MINIMUM).expect("open");
         pool.create_dataset("copy", Txg::MINIMUM).expect("target");
     }
+    let full = dir.join("full.bin");
+    let full_s = full.to_string_lossy().into_owned();
+    let full_send = ofs(dir, &["send", "tank/data", "-o", &full_s]);
+    assert_eq!(
+        full_send.status.code(),
+        Some(0),
+        "full send stderr: {:?}",
+        String::from_utf8_lossy(&full_send.stderr),
+    );
     expect_fail(
-        &ofs(dir, &["receive", "--target", "tank/copy"]),
+        &ofs(dir, &["receive", "--target", "tank/copy", "-i", &full_s]),
         "cannot receive 'tank/copy': dataset already exists",
+    );
+}
+
+#[test]
+fn incremental_send_receive_roundtrip() {
+    // K6-13: `ofs send --from … | ofs receive` applies the delta onto the
+    // target head (the target's most-recent snapshot is the delta's anchor —
+    // here the source's own head, whose `@base` is its most-recent
+    // snapshot), and the C gate wording is pinned for the absent-target and
+    // mismatched-anchor refusals.
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    make_source(dir);
+
+    let delta = dir.join("delta.bin");
+    let delta_s = delta.to_string_lossy().into_owned();
+    let delta_send = ofs(
+        dir,
+        &[
+            "send",
+            "tank/data",
+            "--from",
+            "tank/data@base",
+            "-o",
+            &delta_s,
+        ],
+    );
+    assert_eq!(
+        delta_send.status.code(),
+        Some(0),
+        "delta send stderr: {:?}",
+        String::from_utf8_lossy(&delta_send.stderr),
+    );
+    assert!(delta_send.stderr.is_empty(), "delta send silent");
+    assert!(!std::fs::read(&delta).expect("delta stream file").is_empty());
+
+    // The delta applies onto the head: rc 0, silent (non-resumable → no
+    // token).
+    let recv = ofs(dir, &["receive", "--target", "tank/data", "-i", &delta_s]);
+    assert_eq!(
+        recv.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr),
+    );
+    assert!(recv.stderr.is_empty(), "receive silent");
+
+    // An absent target is refused (C wording, pinned).
+    expect_fail(
+        &ofs(dir, &["receive", "--target", "tank/nodst", "-i", &delta_s]),
+        "cannot receive incremental stream: destination 'tank/nodst' does not exist",
+    );
+
+    // A target whose most-recent snapshot is not the delta's anchor (C
+    // wording, pinned): `tank/other@base` is a local snapshot (a fresh guid),
+    // and `tank/plain` has no snapshot at all.
+    expect_fail(
+        &ofs(dir, &["receive", "--target", "tank/other", "-i", &delta_s]),
+        "cannot receive incremental stream: most recent snapshot of tank/other does not match incremental source",
+    );
+    expect_fail(
+        &ofs(dir, &["receive", "--target", "tank/plain", "-i", &delta_s]),
+        "cannot receive incremental stream: most recent snapshot of tank/plain does not match incremental source",
     );
 }

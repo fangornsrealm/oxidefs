@@ -2145,10 +2145,18 @@ fn receive_engine(
             }
         }
         Err(e) => {
-            eprintln!(
-                "{}",
-                oxidefs_fuse::engine::error_message("receive", target, &e)
-            );
+            // The engine's incremental gate returns the complete C-parity
+            // line as `Error::Other` (e.g. `cannot receive incremental
+            // stream: destination ... does not exist`) — print it verbatim
+            // rather than letting `error_message` wrap it.
+            if let Error::Other(msg) = &e {
+                eprintln!("{msg}");
+            } else {
+                eprintln!(
+                    "{}",
+                    oxidefs_fuse::engine::error_message("receive", target, &e)
+                );
+            }
             std::process::exit(1);
         }
     }

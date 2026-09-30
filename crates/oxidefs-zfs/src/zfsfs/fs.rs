@@ -40,7 +40,9 @@ use oxidefs_kernel::sync::{Arc, Weak};
 
 use crate::arc::ArcCache;
 use crate::dmu::objset::Objset;
-use crate::dmu::sendrecv::{send_full, SendBegin, StreamWriter};
+use crate::dmu::sendrecv::{
+    recv_into, send_full, RecvBegin, SendBegin, StreamReader, StreamWriter,
+};
 use crate::dmu::space::{DmuSuperblock, SUPERBLOCK_OFFSET};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::BlkPtrRaw;
@@ -48,6 +50,7 @@ use crate::io::buf::ZioBuf;
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{MockExecutor, Zio, ZioExecutor};
+use crate::resume::ResumeToken;
 use crate::zap::{Zap, ZapIo};
 use crate::zil::abi::{
     Lr, LrCreate, LrLink, LrRemove, LrRename, LrSetattr, LrTruncate, LrWrite, WrState, TX_CREATE,
@@ -842,6 +845,61 @@ impl Zfs {
             begin,
         );
         drop(os);
+        res
+    }
+
+    /// `zfs receive` driver for this dataset (C `dmu_recv.c`): open the
+    /// dataset's objset, have [`recv_into`] replay the stream's body into it
+    /// (its `DRR_BEGIN` was consumed by the caller — [`recv_begin`](crate::dmu::sendrecv::recv_begin)
+    /// — so the engine's incremental target checks ran before any record was
+    /// applied), then close the objset, handing back the updated pool
+    /// superblock (each record was made durable as it was received; the
+    /// close is a hand-off, not a flush).
+    ///
+    /// # Arguments
+    ///
+    /// * `txg` — the transaction group the receive commits in.
+    /// * `stream` — the codec to read the records from (positioned just
+    ///   past the `DRR_BEGIN` record).
+    /// * `begin` — the validated `DRR_BEGIN` (its flags and resume state
+    ///   seed the receive; `fromguid != 0` gates the incremental reconcile).
+    ///
+    /// # Returns
+    ///
+    /// The resumable-receive state the receive reached, for the caller (the
+    /// dataset) to store — `None` when the stream is not resumable.
+    ///
+    /// # Errors
+    ///
+    /// The mapped codec error on a backend failure, [`Error::NotSupported`]
+    /// for a protected / byteswapped / compressed raw record, [`Error::InvalidArgument`]
+    /// for a malformed record or a full stream re-declaring an existing
+    /// object, [`Error::AlreadyExists`] in the latter case, [`Error::Corrupt`]
+    /// for a truncated / checksum-mismatched stream, or
+    /// [`Error::NotFound`] if the objset cannot be opened.
+    pub fn recv<Io: FdIo>(
+        &mut self,
+        txg: Txg,
+        stream: &mut StreamReader<Io>,
+        begin: RecvBegin,
+    ) -> OxideResult<Option<ResumeToken>> {
+        let c = &mut self.inner;
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        let res = recv_into(
+            &mut os,
+            &c.shared.arc,
+            txg,
+            c.shared.exec.as_ref(),
+            stream,
+            begin,
+        );
+        c.sb = os.close();
         res
     }
 

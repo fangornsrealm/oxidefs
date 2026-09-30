@@ -34,7 +34,7 @@ use oxidefs_kernel::fdio::FdIo;
 // dependency.
 pub use oxidefs_kernel::fdio::RawFdIo;
 use oxidefs_kernel::FileBlockIo;
-use oxidefs_zfs::dmu::sendrecv::{recv_full, SendBegin, StreamReader, StreamWriter};
+use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
     busy_message, user_get_holds, user_hold, user_release, DslDataset, DslExecutor, DslPool,
     DslPropValue, DslUserHold,
@@ -421,18 +421,35 @@ impl Pool {
     }
 
     /// `zfs receive` driver (C `libzfs_sendrecv`'s receive path): replay the
-    /// stream on `fd` over `io` into a **fresh** dataset at `name`, register it
-    /// in the pool, and (when the stream is resumable and the receive intended
-    /// it) store the resume state on the dataset.
+    /// stream on `fd` over `io` into the dataset at `name` and (when the stream
+    /// is resumable and the receive intended it) store the resume state on the
+    /// dataset.
     ///
-    /// Receive goes into a fresh objset (not an existing [`Zfs`]) — the stream
-    /// carries the dataset's own objects 1,2,3, which an already-bootstrapped
-    /// dataset would reject as `AlreadyExists`.
+    /// A **full** stream (`drr_fromguid == 0`) goes into a **fresh** objset
+    /// (not an existing [`Zfs`]) — the stream carries the dataset's own objects
+    /// 1,2,3, which an already-bootstrapped dataset would reject as
+    /// `AlreadyExists`. The target is created (or, with `force`, destroyed and
+    /// recreated), and a failed receive is rolled back (no half-created
+    /// dataset).
+    ///
+    /// An **incremental** stream (`drr_fromguid != 0`) is a delta onto an
+    /// **existing** head (C `zfs_receive`'s incremental gate): the target must
+    /// exist, and its most-recent snapshot (the chain is newest-first, so the
+    /// head's `ds_next_snap_obj`) must carry `drr_fromguid`'s guid. The body is
+    /// then replayed onto the head's own objset — objects whose attributes
+    /// are unchanged are no-ops, changed attributes are re-claimed, and
+    /// dropped spills are re-dropped — and the target is never created or
+    /// destroyed.
     ///
     /// # Errors
     ///
-    /// - [`Error::AlreadyExists`] — the target exists and `force` is false;
+    /// - [`Error::AlreadyExists`] — a full stream's target exists and `force`
+    ///   is false;
     /// - [`Error::DatasetNotFound`] — the target's parent does not;
+    /// - [`Error::Other`] — an incremental target is absent (C `cannot receive
+    ///   incremental stream: destination ... does not exist`) or its
+    ///   most-recent snapshot does not match the delta's anchor (C `... does
+    ///   not match incremental source`);
     /// - the mapped receive error (an unknown feature flag, a malformed record,
     ///   a truncated / checksum-mismatched stream, a backend failure).
     pub fn receive<Io: FdIo>(
@@ -451,48 +468,90 @@ impl Pool {
             .unwrap_or(&full)
             .to_string();
 
-        // The target's pre-state (C `zfs_receive`'s target check): exists +
-        // !force → refuse; exists + force → destroy + recreate.
-        if self.pool.dataset_by_name(&full).is_some() {
-            if !force {
-                return Err(Error::AlreadyExists);
-            }
-            self.destroy_dataset(&full, txg, true)?;
-        }
-
-        // The registry record (C `zfs receive` creates the dataset first, then
-        // replays the stream into its objset). This enforces "the parent must
-        // exist" (a missing parent is a `DatasetNotFound`).
-        self.pool.create_dataset(&rel, txg)?;
-
-        // The data plane: a fresh vdev file + objset, replayed from the
-        // stream (durable — the Objset write path commits data → dnode →
-        // superblock on every record).
-        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
-        let vpath = zpl_vdev_path(root, &full);
-        if let Some(parent) = vpath.parent() {
-            fs::create_dir_all(parent).map_err(map_io)?;
-        }
-        fs::File::create(&vpath)
-            .map_err(map_io)?
-            .set_len(size)
-            .map_err(map_io)?;
-        let bio = FileBlockIo::open(&vpath, BLOCK_SIZE).map_err(map_io)?;
-        let exec = BlockIoExecutor::new(Box::new(bio));
-        let arc = ArcCache::new(ARC_TARGET);
-        let mut os = Objset::create(size, BLOCK_SIZE as u64)?;
+        // Consume the BEGIN before anything else: the stream is read-once
+        // (it can't be peeked and un-read), and `drr_fromguid` is what selects
+        // the path (0 → a full stream into a fresh objset; non-zero → a delta
+        // onto an existing head). C reads the BEGIN first too — the target's
+        // pre-state is only checked once the stream type is known.
         let mut r = StreamReader::new(io, fd);
-        let state = match recv_full(&mut os, &arc, txg, &exec, &mut r, resumable) {
-            Ok(st) => st,
-            Err(e) => {
-                // Roll back: the registry record + the vdev file, so a failed
-                // receive leaves no half-created dataset behind.
-                let _ = self.destroy_dataset(&full, txg, true);
-                let _ = fs::remove_file(&vpath);
-                return Err(e);
+        let begin = recv_begin(&mut r, resumable)?;
+
+        let state = if begin.fromguid == 0 {
+            // ── full stream: fresh dataset + fresh vdev + fresh objset ──
+
+            // The target's pre-state (C `zfs_receive`'s target check): exists +
+            // !force → refuse; exists + force → destroy + recreate.
+            if self.pool.dataset_by_name(&full).is_some() {
+                if !force {
+                    return Err(Error::AlreadyExists);
+                }
+                self.destroy_dataset(&full, txg, true)?;
             }
+
+            // The registry record (C `zfs receive` creates the dataset first,
+            // then replays the stream into its objset). This enforces "the
+            // parent must exist" (a missing parent is a `DatasetNotFound`).
+            self.pool.create_dataset(&rel, txg)?;
+
+            // The data plane: a fresh vdev file + objset, replayed from the
+            // stream (durable — the Objset write path commits data → dnode →
+            // superblock on every record).
+            let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+            let vpath = zpl_vdev_path(root, &full);
+            if let Some(parent) = vpath.parent() {
+                fs::create_dir_all(parent).map_err(map_io)?;
+            }
+            fs::File::create(&vpath)
+                .map_err(map_io)?
+                .set_len(size)
+                .map_err(map_io)?;
+            let bio = FileBlockIo::open(&vpath, BLOCK_SIZE).map_err(map_io)?;
+            let exec = BlockIoExecutor::new(Box::new(bio));
+            let arc = ArcCache::new(ARC_TARGET);
+            let mut os = Objset::create(size, BLOCK_SIZE as u64)?;
+            let state = match recv_into(&mut os, &arc, txg, &exec, &mut r, begin) {
+                Ok(st) => st,
+                Err(e) => {
+                    // Roll back: the registry record + the vdev file, so a
+                    // failed receive leaves no half-created dataset behind.
+                    let _ = self.destroy_dataset(&full, txg, true);
+                    let _ = fs::remove_file(&vpath);
+                    return Err(e);
+                }
+            };
+            let _sb = os.close();
+            state
+        } else {
+            // ── incremental stream: a delta onto an existing head ──
+
+            // C `zfs_receive`: an incremental stream can't create its
+            // destination — the target must exist.
+            let Some(head) = self.pool.dataset_by_name(&full) else {
+                return Err(Error::Other(format!(
+                    "cannot receive incremental stream: destination '{full}' does not exist"
+                )));
+            };
+            // Its most-recent snapshot (the chain is newest-first: the head's
+            // `ds_next_snap_obj`) must be the delta's anchor — the stream
+            // carries `drr_fromguid`, and only a head whose newest snapshot
+            // matches it can apply the delta.
+            let anchored = (head.ds.ds_next_snap_obj != 0)
+                && self
+                    .pool
+                    .dataset(head.ds.ds_next_snap_obj)
+                    .is_some_and(|snap| snap.ds.ds_guid == begin.fromguid);
+            if !anchored {
+                return Err(Error::Other(format!(
+                    "cannot receive incremental stream: most recent snapshot of {full} does not match incremental source"
+                )));
+            }
+
+            // Apply the delta onto the head (its own vdev + objset — nothing is
+            // created or destroyed, so there is nothing to roll back).
+            let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+            let mut zfs = zpl_mount(root, &full, txg)?;
+            zfs.recv(txg, &mut r, begin)?
         };
-        let _sb = os.close();
 
         // Store the resume state (C `receive_resume_state`) if the receive
         // tracked one.
@@ -1518,7 +1577,9 @@ mod tests {
     }
 
     /// K6-10: receiving over an existing target is refused without `force`,
-    /// and replaced with it (C `zfs receive`'s `-F`).
+    /// and replaced with it (C `zfs receive`'s `-F`). The target check runs
+    /// once the stream type is known (C reads the BEGIN first), so the
+    /// fixture drives a real full stream.
     #[test]
     fn receive_refuses_existing_and_forces() {
         use oxidefs_kernel::fdio::MemFdIo;
@@ -1528,6 +1589,18 @@ mod tests {
         let root = root.path();
         let payload = make_source_dataset(root);
 
+        // A full stream of the source (the target check needs the stream
+        // type, which is only known after the BEGIN).
+        let bytes = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool
+                .send("tank/data", None, TXG, io, FD, false)
+                .expect("send");
+            io.written(FD)
+        };
+
         // A pre-existing target: non-force is refused.
         {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
@@ -1535,7 +1608,7 @@ mod tests {
             zpl_create(root, "tank/copy", VDEV_SIZE, TXG).expect("format target");
 
             let io = MemFdIo::new();
-            io.register(FD, Vec::new());
+            io.register(FD, bytes.clone());
             let err = pool
                 .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, false)
                 .unwrap_err();
@@ -1545,13 +1618,6 @@ mod tests {
         // ...and force destroys + replaces it with the received content.
         {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
-            let io = MemFdIo::new();
-            io.register(FD, Vec::new());
-            let io = pool
-                .send("tank/data", None, TXG, io, FD, false)
-                .expect("send");
-            let bytes = io.written(FD);
-
             let io = MemFdIo::new();
             io.register(FD, bytes);
             pool.receive("tank/copy", VDEV_SIZE, TXG, io, FD, true, false)
@@ -1688,6 +1754,171 @@ mod tests {
             assert_eq!(
                 err,
                 Error::Other("not an earlier snapshot from the same fs".to_string())
+            );
+        }
+    }
+
+    // -- K6-13: engine incremental receive (a delta onto an existing head) --
+
+    /// K6-13: an incremental stream (`drr_fromguid != 0`) is applied onto an
+    /// existing head: the target's most-recent snapshot (the chain is
+    /// newest-first) must be the delta's anchor, and the delta's blocks are
+    /// replayed onto the head (the base state preserved).
+    ///
+    /// This engine does not implement C's "modified since the most recent
+    /// snapshot" gate (C `ETXTBSY`; it needs the head's birth txg, which this
+    /// engine doesn't track), so the only fixture that passes the guid gate
+    /// is the source's **own** head — whose `@base` snapshot is its most
+    /// recent (a locally-created snapshot on a second head would carry a
+    /// fresh guid and be refused, as C refuses it too).
+    #[test]
+    fn incremental_receive_onto_existing_head() {
+        use oxidefs_kernel::fdio::MemFdIo;
+        const FD: u64 = 7;
+        const TXG2: Txg = Txg::from_u64(2);
+
+        let root = temp_root("eng_k613_recv");
+        let root = root.path();
+        let payload = make_source_dataset(root); // base state (file `f`)
+
+        // A from-snapshot at TXG, then a modification at a later txg (new
+        // blocks born after the snapshot).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.snapshot("tank/data", "base", TXG).expect("snap base");
+        }
+        {
+            let mut zfs = zpl_mount(root, "tank/data", TXG).expect("mount");
+            let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("file");
+            zfs.write(f, 3 * 4096, b"delta-bytes", TXG2, FIXED_NOW)
+                .expect("after");
+            zfs.fsync(f, TXG2).expect("fsync");
+            zfs.sync(TXG2).expect("sync"); // ZIL-clean
+        }
+
+        // The delta stream, anchored at `tank/data@base`'s guid.
+        let delta = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool
+                .send("tank/data", Some("tank/data@base"), TXG, io, FD, false)
+                .expect("delta send");
+            io.written(FD)
+        };
+        assert!(!delta.is_empty(), "delta is non-empty");
+
+        // The gate passes (`tank/data`'s most-recent snapshot is `@base` —
+        // the delta's anchor): the delta applies onto the head.
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, delta);
+            let state = pool
+                .receive("tank/data", VDEV_SIZE, TXG, io, FD, false, false)
+                .expect("incremental receive");
+            assert!(state.is_none());
+        }
+
+        // The head carries both the base and the delta (the base state
+        // survived — this catches a loss-of-base and a silent no-op).
+        let zfs = zpl_mount(root, "tank/data", TXG).expect("mount");
+        let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("file");
+        let got = zfs.read(f, 0, (3 * 4096 + 11) as u64, TXG).expect("read");
+        assert_eq!(&got[..payload.len()], payload.as_slice());
+        assert_eq!(&got[3 * 4096..], b"delta-bytes");
+    }
+
+    /// K6-13: the incremental gate — an absent target is refused with the C
+    /// `cannot receive incremental stream: destination … does not exist`
+    /// wording, and a target whose most-recent snapshot is not the delta's
+    /// anchor is refused with the C `… most recent snapshot of … does not
+    /// match incremental source` wording (a locally-created snapshot carries
+    /// a fresh guid; a snapshot-less head has no anchor at all).
+    #[test]
+    fn incremental_receive_gates_the_target() {
+        use oxidefs_kernel::fdio::MemFdIo;
+        const FD: u64 = 7;
+        const TXG2: Txg = Txg::from_u64(2);
+
+        let root = temp_root("eng_k613_recv_gate");
+        let root = root.path();
+        make_source_dataset(root);
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.snapshot("tank/data", "base", TXG).expect("snap base");
+        }
+        {
+            let mut zfs = zpl_mount(root, "tank/data", TXG).expect("mount");
+            let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("file");
+            zfs.write(f, 3 * 4096, b"delta-bytes", TXG2, FIXED_NOW)
+                .expect("after");
+            zfs.fsync(f, TXG2).expect("fsync");
+            zfs.sync(TXG2).expect("sync");
+        }
+        let delta = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool
+                .send("tank/data", Some("tank/data@base"), TXG, io, FD, false)
+                .expect("delta send");
+            io.written(FD)
+        };
+
+        // An absent target.
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, delta.clone());
+            let err = pool
+                .receive("tank/nodst", VDEV_SIZE, TXG, io, FD, false, false)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                Error::Other(
+                    "cannot receive incremental stream: destination 'tank/nodst' does not exist"
+                        .to_string()
+                )
+            );
+        }
+
+        // A target whose most-recent snapshot is a local one (a fresh guid).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.create_dataset("dst", TXG).expect("dst");
+            zpl_create(root, "tank/dst", VDEV_SIZE, TXG).expect("format dst");
+            pool.snapshot("tank/dst", "base", TXG).expect("snap dst");
+            let io = MemFdIo::new();
+            io.register(FD, delta.clone());
+            let err = pool
+                .receive("tank/dst", VDEV_SIZE, TXG, io, FD, false, false)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                Error::Other(
+                    "cannot receive incremental stream: most recent snapshot of tank/dst does not match incremental source"
+                        .to_string()
+                )
+            );
+        }
+
+        // A snapshot-less head (no anchor at all).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.create_dataset("plain", TXG).expect("plain");
+            zpl_create(root, "tank/plain", VDEV_SIZE, TXG).expect("format");
+            let io = MemFdIo::new();
+            io.register(FD, delta);
+            let err = pool
+                .receive("tank/plain", VDEV_SIZE, TXG, io, FD, false, false)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                Error::Other(
+                    "cannot receive incremental stream: most recent snapshot of tank/plain does not match incremental source"
+                        .to_string()
+                )
             );
         }
     }

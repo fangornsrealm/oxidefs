@@ -13,13 +13,14 @@
 //!   result type.
 //! - [`send`] — the `zfs send` full-path driver (C `dmu_send.c`), walking a
 //!   dataset's objects and emitting the `BEGIN … END` replay stream.
-//! - [`recv`] — the `zfs receive` full-path driver (C `dmu_recv.c`), the
-//!   mirror of [`send`]: it replays a `zfs send` stream into a target dataset.
+//! - [`recv`] — the `zfs receive` driver (C `dmu_recv.c`), the mirror of
+//!   [`send`]: it replays a `zfs send` stream (full or incremental, raw or
+//!   non-raw) into a target dataset.
 
 pub mod recv;
 pub mod send;
 pub mod stream;
 
-pub use recv::recv_full;
+pub use recv::{recv_begin, recv_full, recv_into, RecvBegin};
 pub use send::{send_full, SendBegin};
 pub use stream::{RecvRecord, StreamError, StreamReader, StreamWriter};

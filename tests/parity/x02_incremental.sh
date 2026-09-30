@@ -37,10 +37,11 @@
 # or bookmark" on a bare filesystem). The oxide branch is a documented SKIP:
 # the engine has no incremental *receive* (K5/K6-5/6: replaying a delta into an
 # existing dataset), so the full send→receive round-trip cannot run. The
-# `--from` *send* half is now implemented (K6-13 send side) and is pinned by
-# the CLI (`incremental_send_from_snapshot_produces_delta`, the
-# `send_error_texts` missing-snapshot / cross-head pins) plus the engine and
-# send.rs unit tests; cross-backend receive is K8a-gated (ZPL layout).
+# The `--from` *send* half is implemented (K6-13 send side), and the
+# *receive* half landed in K6-13 slice 2 (replay a delta onto an existing
+# head; the target's most-recent snapshot must be the delta's anchor). The
+# oxide branch below runs the same-backend delta round-trip; cross-backend
+# receive is K8a-gated (ZPL layout).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 DS="$POOL/isrc"
@@ -121,8 +122,80 @@ if [ "$BACKEND" = zfs ]; then
     assert_rc 0 "$RC" "destroy -r $DS (with its $SNAP)"
 
 elif [ "$BACKEND" = oxide ]; then
+    OFS="$BIN/ofs"
     printf 'X02 [oxide]\n'
-    skip 'incremental receive not implemented (K5/K6-5/6); the `--from` send half now works (K6-13 send side, pinned by the CLI + engine + send.rs unit tests) — cross-backend receive is K8a-gated'
+
+    # Same-backend delta round-trip (K6-13 slice 2): the head itself is the
+    # receive target — its most-recent snapshot (@s1) is the delta's anchor,
+    # the only fixture that passes the engine's guid gate (a second head's
+    # locally-created snapshot carries a fresh guid, which the engine refuses
+    # exactly as C does — pinned below). No C rollback trick is needed: this
+    # engine has no `dsl_dataset_modified_since_snap` gate to defeat (the
+    # C `ETXTBSY` "modified since" check is a documented engine limitation —
+    # the head's birth txg is not tracked).
+    run_cmd "$OFS" create "$DS"
+    assert_rc 0 "$RC" "create $DS"
+    run_cmd "$OFS" fs format "$DS" --size 64M
+    assert_rc 0 "$RC" "format $DS"
+    run_cmd "$OFS" fs create "$DS" a.bin
+    assert_rc 0 "$RC" "create a.bin"
+    run_cmd "$OFS" fs write "$DS" a.bin --file "$WORK/ref4k.bin"
+    assert_rc 0 "$RC" "write a.bin (4 KiB) — the base"
+    run_cmd "$OFS" snapshot "$SNAP"
+    assert_rc 0 "$RC" "snapshot $SNAP"
+    run_cmd "$OFS" fs create "$DS" b.bin
+    assert_rc 0 "$RC" "create b.bin"
+    run_cmd "$OFS" fs write "$DS" b.bin --file "$WORK/ref2k.bin"
+    assert_rc 0 "$RC" "write b.bin (2 KiB) — the s1→head delta"
+
+    # The `-i` delta stream (from-snapshot anchored).
+    run_cmd "$OFS" send "$DS" --from "$SNAP" -o "$DELTA"
+    assert_rc 0 "$RC" "send --from $SNAP -o delta stream"
+    [ -s "$DELTA" ] || fail "incremental send produced an empty stream"
+
+    # The delta applies onto the head (silent on success).
+    OUT=$("$OFS" receive --target "$DS" -i "$DELTA" 2> "$WORK/err.txt")
+    RC=$?; ERR="$(cat "$WORK/err.txt")"
+    assert_rc 0 "$RC" "receive the delta into $DS"
+    assert_eq "receive is silent (stdout)" "" "$OUT"
+    assert_eq "receive is silent (stderr)" "" "$ERR"
+
+    # State (not just rc): the base survived AND the delta is present.
+    "$OFS" fs read "$DS" a.bin > "$WORK/x2-a.bin" 2> "$WORK/err.txt"
+    RC=$?; ERR="$(cat "$WORK/err.txt")"
+    assert_rc 0 "$RC" "fs read $DS/a.bin"
+    "$OFS" fs read "$DS" b.bin > "$WORK/x2-b.bin" 2> "$WORK/err.txt"
+    RC=$?; ERR="$(cat "$WORK/err.txt")"
+    assert_rc 0 "$RC" "fs read $DS/b.bin"
+    assert_eq "a.bin parity after the delta" "$(md5of "$WORK/ref4k.bin")" "$(md5of "$WORK/x2-a.bin")"
+    assert_eq "b.bin parity after the delta" "$(md5of "$WORK/ref2k.bin")" "$(md5of "$WORK/x2-b.bin")"
+
+    # Negative pin — a delta into an absent target is refused (the pinned C
+    # wording, live-verified in the zfs branch).
+    OUT=$("$OFS" receive --target "$POOL/ifresh" -i "$DELTA" 2> "$WORK/err.txt")
+    RC=$?; ERR="$(cat "$WORK/err.txt")"
+    assert_rc 1 "$RC" "delta into an absent target refused"
+    assert_eq "absent-target wording (C parity)" \
+        "cannot receive incremental stream: destination '$POOL/ifresh' does not exist" "$ERR"
+
+    # Negative pin — a second head whose most-recent snapshot is local (a
+    # fresh guid) is refused (the pinned C wording).
+    run_cmd "$OFS" create "$CP"
+    assert_rc 0 "$RC" "create $CP"
+    run_cmd "$OFS" fs format "$CP" --size 64M
+    assert_rc 0 "$RC" "format $CP"
+    run_cmd "$OFS" snapshot "$CP@s1"
+    assert_rc 0 "$RC" "snapshot $CP@s1 (a local, fresh guid)"
+    OUT=$("$OFS" receive --target "$CP" -i "$DELTA" 2> "$WORK/err.txt")
+    RC=$?; ERR="$(cat "$WORK/err.txt")"
+    assert_rc 1 "$RC" "delta into a mismatched-anchor target refused"
+    assert_eq "mismatched-anchor wording (C parity)" \
+        "cannot receive incremental stream: most recent snapshot of $CP does not match incremental source" "$ERR"
+
+    run_cmd "$OFS" destroy -r "$CP"
+    assert_rc 0 "$RC" "destroy -r $CP"
+    run_cmd "$OFS" destroy -r "$DS"
+    assert_rc 0 "$RC" "destroy -r $DS (with its $SNAP)"
 
 else
     fail "X02: unknown BACKEND $BACKEND"

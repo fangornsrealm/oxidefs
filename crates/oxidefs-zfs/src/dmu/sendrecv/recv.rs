@@ -1,4 +1,4 @@
-//! # DMU receive — the `zfs receive` full + raw driver (K6-5 / K6-6)
+//! # DMU receive — the `zfs receive` full / raw / incremental driver (K6-5 / K6-6 / K6-13)
 //!
 //! The **receive side** of OpenZFS `module/zfs/dmu_recv.c`: it replays a
 //! `zfs send` stream (`BEGIN … OBJECT_RANGE/OBJECT/FREEOBJECTS/FREE/
@@ -12,8 +12,8 @@
 //!
 //! ## Scope
 //!
-//! The **full, non-incremental** path, both the non-raw and the raw
-//! (`-R`) record sets:
+//! The **full** and **incremental** (`-i`) paths, both the non-raw and the
+//! raw (`-R`) record sets:
 //!
 //! * `DRR_OBJECT` → allocate the object (type / block size / bonus) + payload;
 //! * `DRR_WRITE` → write the block (the level-0 slot, C `dmu_write`);
@@ -29,8 +29,13 @@
 //!   as frees (`receive_redact` is an exact alias of `receive_free`), and
 //!   so does this driver.
 //!
-//! The replicate (`-R` properties / clone) and incremental (`-i`) record
-//! handling are later milestones (K6-9 / K6-13) and out of scope.
+//! The replicate (`-R` properties / clone) record handling is a later
+//! milestone (K6-9) and out of scope. Incremental receive (K6-13) replays a
+//! `zfs send -i` delta stream onto an existing dataset: a `DRR_OBJECT` that
+//! re-declares an already-allocated object is reconciled (re-claimed when
+//! its properties differ, C `dmu_object_reclaim_dnsize`), and a stale spill
+//! block is removed when the delta does not carry one (C
+//! `dmu_object_rm_spill`).
 //!
 //! ## Raw receive (K6-6) — what it means here
 //!
@@ -180,6 +185,11 @@ struct RecvCookie<'a, E: ZioExecutor> {
     spill: bool,
     /// The stream is raw (`DMU_BACKUP_FEATURE_RAW`; C `rwa->raw`).
     raw: bool,
+    /// The stream's incremental source guid (`BEGIN.drr_fromguid`): zero for
+    /// a full send, the ancestor snapshot's guid for an incremental one (C
+    /// `drc_fromguid`). A non-zero value gates the re-claim of an object that
+    /// already exists on the target (the incremental-receive reconcile).
+    fromguid: u64,
     /// The most recent `DRR_OBJECT_RANGE` bounds (C `rwa->or_firstobj` /
     /// `rwa->or_numslots`); zero until the first range record.
     or_firstobj: u64,
@@ -197,10 +207,11 @@ struct RecvCookie<'a, E: ZioExecutor> {
 
 impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
     /// `DRR_OBJECT` → `receive_object` (C `dmu_recv_progress`): validate the
-    /// record, allocate the object with its type / block size / bonus, and
-    /// store the checksum / compression it names. A fresh target only ever
-    /// sees the "allocate a new object" branch (the re-claim /
-    /// `dmu_object_reclaim` path is a later milestone).
+    /// record, allocate the object with its type / block size / bonus (a
+    /// fresh target), or — for an incremental stream (`fromguid != 0`) —
+    /// reconcile an existing object (C `dmu_object_reclaim_dnsize`, see
+    /// [`Self::reconcile_object`]), and store the checksum / compression it
+    /// names.
     fn recv_object(&mut self, o: &DrrObject, bonus: &[u8]) -> OxideResult<()> {
         // Structural validation (C `receive_object`, the shared branch).
         let dblksz = u64::from(o.drr_blksz);
@@ -282,36 +293,84 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             self.max_object = o.drr_object;
         }
 
-        // A fresh target: the object is not (yet) allocated. Allocate it with
-        // the received attributes (C `dmu_object_claim_dnsize`).
         if self.os.contains_object(o.drr_object) {
-            // Re-claiming / property-matching an existing object
-            // (`dmu_object_reclaim_dnsize`) is a later milestone — a
-            // full-path receive into a fresh dataset never hits this.
-            return Err(Error::AlreadyExists);
-        }
-
-        let dblksz = u64::from(o.drr_blksz);
-        self.os.create_object(
-            o.drr_object,
-            dblksz,
-            o.drr_type as u8,
-            o.drr_bonustype as u8,
-            bonus,
-            self.txg,
-            self.executor,
-        )?;
-
-        // The object's checksum / compression algorithms (C
-        // `dmu_object_set_checksum` / `_compress`).
-        if let Some(dn) = self.os.dnode(o.drr_object) {
-            dn.set_checksum(o.drr_checksumtype);
-            dn.set_compress(o.drr_compress);
+            if self.fromguid == 0 {
+                // A full stream must not re-declare an object that already
+                // exists on the target (C: a full receive's target dataset
+                // is expected to be empty).
+                return Err(Error::AlreadyExists);
+            }
+            // Incremental (C `receive_object`'s re-claim branch): the object
+            // survives from the ancestor snapshot; reconcile its attributes.
+            self.reconcile_object(o, bonus, dblksz)?;
+        } else {
+            // A fresh object: allocate it with the received attributes
+            // (C `dmu_object_claim_dnsize`).
+            self.os.create_object(
+                o.drr_object,
+                dblksz,
+                o.drr_type as u8,
+                o.drr_bonustype as u8,
+                bonus,
+                self.txg,
+                self.executor,
+            )?;
+            // The object's checksum / compression algorithms (C
+            // `dmu_object_set_checksum` / `_compress`).
+            if let Some(dn) = self.os.dnode(o.drr_object) {
+                dn.set_checksum(o.drr_checksumtype);
+                dn.set_compress(o.drr_compress);
+            }
         }
         // C `save_resume_state(rwa, drro->drr_object, 0, tx)` — the object
         // handler records the resume point at the object boundary (offset 0).
         if let Some(state) = &mut self.resume_state {
             state.save_resume_state(o.drr_object, 0, self.bytes_read);
+        }
+        Ok(())
+    }
+
+    /// Reconcile a `DRR_OBJECT` record against an already-allocated object
+    /// (C `receive_object`'s incremental branch, `dmu_object_reclaim_dnsize`)
+    /// — the object survives from the ancestor snapshot. When its type /
+    /// block size / bonus type / bonus length all match the record, the
+    /// record merely re-declares it — a no-op (the payload records follow).
+    /// Otherwise the object's data is freed and the dnode's attributes are
+    /// re-claimed with the received ones (C `dnode_reallocate`), and the
+    /// record's checksum / compression algorithms are stored. A record
+    /// without the spill flag on a spill stream also removes any stale spill
+    /// block (C `dmu_object_rm_spill` — the ancestor carried one this delta
+    /// does not).
+    fn reconcile_object(&mut self, o: &DrrObject, bonus: &[u8], dblksz: u64) -> OxideResult<()> {
+        let dn = self.os.dnode(o.drr_object).ok_or(Error::NotFound)?;
+        let phys = dn.phys();
+        let props_match = phys.dn_type == o.drr_type as u8
+            && phys.dblksz() == dblksz
+            && phys.dn_bonustype == o.drr_bonustype as u8
+            && u64::from(phys.dn_bonuslen) == u64::from(o.drr_bonuslen);
+        if !props_match {
+            // Free the object's data and re-allocate the dnode's attributes
+            // with the received ones (C `dmu_object_reclaim_dnsize`).
+            self.os.reclaim_object(
+                o.drr_object,
+                o.drr_type as u8,
+                dblksz,
+                o.drr_bonustype as u8,
+                bonus,
+                self.arc,
+                self.txg,
+                self.executor,
+            )?;
+            // The record's checksum / compression algorithms (C
+            // `dmu_object_set_checksum` / `_compress`).
+            dn.set_checksum(o.drr_checksumtype);
+            dn.set_compress(o.drr_compress);
+        }
+        // A spill-flag-free record on a spill stream removes the stale spill
+        // block (C `dmu_object_rm_spill`).
+        if self.spill && o.drr_flags & DRR_OBJECT_SPILL_MASK == 0 {
+            self.os
+                .rm_spill(o.drr_object, self.arc, self.txg, self.executor)?;
         }
         Ok(())
     }
@@ -551,43 +610,64 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
     }
 }
 
-/// `zfs receive` (full, non-incremental) driver: replay the stream from
-/// `in` into `os` (the C `objset_t *` target), building each object through
-/// the `Objset` write path. Both the non-raw and the raw (`-R`) record sets
-/// are accepted (see the module docs for the raw slice and the rejected
-/// sub-cases).
+/// The validated `DRR_BEGIN` of a receive stream (C `dmu_recv_begin_check`
+///'s classification) — the post-BEGIN state the caller needs to decide how
+/// to receive, returned by [`recv_begin`] and consumed by [`recv_into`].
+///
+/// The split exists because the stream is **read-once**: the engine must
+/// inspect the BEGIN — in particular [`RecvBegin::fromguid`] (`0` for a
+/// full stream, the ancestor snapshot's guid for an incremental one) — and
+/// run its C-parity target checks (does the target exist? does its newest
+/// snapshot match the ancestor?) **before** the body is replayed.
+#[derive(Debug, Clone)]
+pub struct RecvBegin {
+    /// The stream is raw (`DMU_BACKUP_FEATURE_RAW`; C `rwa->raw`).
+    pub raw: bool,
+    /// `DRR_FLAG_SPILL_BLOCK` was set in the BEGIN record (C `rwa->spill`).
+    pub spill: bool,
+    /// The stream's incremental source guid (`BEGIN.drr_fromguid`): `0` for
+    /// a full send, the ancestor snapshot's guid for an incremental one (C
+    /// `drc_fromguid`). A non-zero value gates the re-claim of an object
+    /// that already exists on the target (the incremental-receive
+    /// reconcile).
+    pub fromguid: u64,
+    /// The resumable-receive state seeded by the BEGIN record (C
+    /// `dmu_recv_begin_sync`'s initial state), `None` when the stream is
+    /// not resumable — advanced by `save_resume_state` as records are
+    /// applied in [`recv_into`].
+    pub resume_state: Option<ResumeToken>,
+    /// Cumulative stream payload bytes read (the BEGIN record's payload;
+    /// C `drc_bytes_read`).
+    pub bytes_read: u64,
+}
+
+/// Read and validate the stream's `DRR_BEGIN` record (C
+/// `dmu_recv_begin_check`) and classify the stream, **without** touching
+/// the target dataset: the caller (the engine) inspects the result — in
+/// particular [`RecvBegin::fromguid`] — and runs its C-parity target
+/// checks before [`recv_into`] replays the body (the stream is read-once,
+/// so the BEGIN must be consumed before any check that may reject the
+/// stream).
 ///
 /// # Arguments
 ///
-/// * `os` — the target dataset to receive into (the C `objset_t *`).
-/// * `arc` — the ARC the block writes pass through.
-/// * `txg` — the transaction group the receive commits in.
-/// * `executor` — the ZIO executor backing the ARC writes.
-/// * `stream` — the codec to read the records from.
+/// * `stream` — the codec to read the BEGIN from (positioned at the
+///   stream's start).
 /// * `resumable` — the receive intends to track a resumable-receive state
-///   (`zfs receive -s`; C `drc_resumable`). The state is only built when the
-///   stream also carries `DMU_BACKUP_FEATURE_RESUMING` (a resumable send).
-///
-/// # Returns
-///
-/// The resumable-receive state the receive reached (C `dmu_recv_begin_sync`
-/// initial state advanced by `save_resume_state`), for the caller (the
-/// dataset) to store — `None` when the stream is not resumable.
+///   (`zfs receive -s`; C `drc_resumable`). The state is only seeded when
+///   the stream also carries `DMU_BACKUP_FEATURE_RESUMING` (a resumable
+///   send).
 ///
 /// # Errors
 ///
-/// Returns [`Error::NotSupported`] for a stream with unknown feature flags or
-/// a protected / byteswapped / compressed raw record, [`Error::InvalidArgument`
-/// ] for a malformed record, [`Error::Corrupt`] for a truncated /
-/// checksum-mismatched stream, and the mapped I/O error on a backend failure.
-pub fn recv_full<Io: FdIo, E: ZioExecutor>(
-    os: &mut Objset,
-    arc: &ArcCache,
-    txg: Txg,
-    executor: &E,
+/// [`Error::InvalidArgument`] for a non-substream / malformed BEGIN,
+/// [`Error::NotSupported`] for a stream with unknown feature flags,
+/// [`Error::Corrupt`] for a truncated / checksum-mismatched stream, and
+/// the mapped I/O error on a backend failure.
+pub fn recv_begin<Io: FdIo>(
     stream: &mut StreamReader<Io>,
     resumable: bool,
-) -> OxideResult<Option<ResumeToken>> {
+) -> OxideResult<RecvBegin> {
     // The first record is always `DRR_BEGIN` (the codec enforces it); read it
     // and validate the stream's identity / feature flags (C
     // `dmu_recv_begin_check`).
@@ -613,11 +693,11 @@ pub fn recv_full<Io: FdIo, E: ZioExecutor>(
     }
 
     // A resumable stream (C `DMU_BACKUP_FEATURE_RESUMING`) received with the
-    // resumable intent (`zfs receive -s`) builds a resume state (C
+    // resumable intent (`zfs receive -s`) seeds the resume state here (C
     // `dmu_recv_begin_sync` writes the initial state; `save_resume_state`
-    // advances it as records are applied). It is returned for the caller (the
-    // dataset) to store. C gates the initial write on the stream flag and the
-    // per-record advance on `drc_resumable`; we require both.
+    // advances it as records are applied in [`recv_into`]). C gates the
+    // initial write on the stream flag and the per-record advance on
+    // `drc_resumable`; we require both.
     let resuming = resumable && featureflags & DMU_BACKUP_FEATURE_RESUMING != 0;
     let resume_state = if resuming {
         Some(ResumeToken::receive_begin_state(
@@ -630,26 +710,122 @@ pub fn recv_full<Io: FdIo, E: ZioExecutor>(
         None
     };
 
+    Ok(RecvBegin {
+        raw,
+        spill: (begin.drr_flags & 0x08) != 0, // DRR_FLAG_SPILL_BLOCK (1 << 3)
+        fromguid: begin.drr_fromguid,
+        resume_state,
+        bytes_read: first.payload.len() as u64,
+    })
+}
+
+/// `zfs receive` body driver: replay the stream's records — the body after
+/// the `DRR_BEGIN` [`recv_begin`] already consumed — into `os` (the C
+/// `objset_t *` target), building each object through the `Objset` write
+/// path. Both the non-raw and the raw (`-R`) record sets are accepted (see
+/// the module docs for the raw slice and the rejected sub-cases); the
+/// incremental reconcile (a `DRR_OBJECT` re-declaring an existing object)
+/// is gated by `begin.fromguid != 0`.
+///
+/// # Arguments
+///
+/// * `os` — the target dataset to receive into (the C `objset_t *`).
+/// * `arc` — the ARC the block writes pass through.
+/// * `txg` — the transaction group the receive commits in.
+/// * `executor` — the ZIO executor backing the ARC writes.
+/// * `stream` — the codec to read the records from (positioned just past
+///   the `DRR_BEGIN` [`recv_begin`] consumed).
+/// * `begin` — the validated BEGIN (its flags and resume state seed the
+///   receive).
+///
+/// # Returns
+///
+/// The resumable-receive state the receive reached (C `dmu_recv_begin_sync`
+/// initial state advanced by `save_resume_state`), for the caller (the
+/// dataset) to store — `None` when the stream is not resumable.
+///
+/// # Errors
+///
+/// Returns [`Error::NotSupported`] for a protected / byteswapped / compressed
+/// raw record, [`Error::InvalidArgument`] for a malformed record, or a full
+/// stream re-declaring an existing object, [`Error::Corrupt`] for a
+/// truncated / checksum-mismatched stream, and the mapped I/O error on a
+/// backend failure.
+pub fn recv_into<Io: FdIo, E: ZioExecutor>(
+    os: &mut Objset,
+    arc: &ArcCache,
+    txg: Txg,
+    executor: &E,
+    stream: &mut StreamReader<Io>,
+    begin: RecvBegin,
+) -> OxideResult<Option<ResumeToken>> {
     let mut cookie = RecvCookie {
         os,
         arc,
         txg,
         executor,
-        spill: (begin.drr_flags & 0x08) != 0, // DRR_FLAG_SPILL_BLOCK (1 << 3)
-        raw,
+        spill: begin.spill,
+        raw: begin.raw,
+        fromguid: begin.fromguid,
         or_firstobj: 0,
         or_numslots: 0,
         max_object: 0,
-        resume_state,
-        bytes_read: first.payload.len() as u64,
+        resume_state: begin.resume_state,
+        bytes_read: begin.bytes_read,
     };
-
-    // The body: dispatch each record until the clean EOF after `DRR_END`
-    // (`next_record` returns `Ok(None)` only in that case).
-    while let Some(rec) = stream.next_record().map_err(stream_err_to_error)? {
-        dispatch(&mut cookie, rec.header, rec.payload)?;
-    }
+    recv_body(&mut cookie, stream)?;
     Ok(cookie.resume_state)
+}
+
+/// The body loop: dispatch each record until the clean EOF after `DRR_END`
+/// (`next_record` returns `Ok(None)` only in that case).
+fn recv_body<Io: FdIo, E: ZioExecutor>(
+    cookie: &mut RecvCookie<E>,
+    stream: &mut StreamReader<Io>,
+) -> OxideResult<()> {
+    while let Some(rec) = stream.next_record().map_err(stream_err_to_error)? {
+        dispatch(cookie, rec.header, rec.payload)?;
+    }
+    Ok(())
+}
+
+/// `zfs receive` driver: read and validate the stream's BEGIN (C
+/// `dmu_recv_begin_check`), then replay its body into `os`. The full /
+/// incremental convenience form of [`recv_begin`] + [`recv_into`] — callers
+/// that need the C-parity target checks between the BEGIN and the body (the
+/// engine, whose incremental checks reject before any record is applied)
+/// drive those two steps themselves.
+///
+/// # Arguments
+///
+/// * `os` — the target dataset to receive into (the C `objset_t *`).
+/// * `arc` — the ARC the block writes pass through.
+/// * `txg` — the transaction group the receive commits in.
+/// * `executor` — the ZIO executor backing the ARC writes.
+/// * `stream` — the codec to read the records from.
+/// * `resumable` — the receive intends to track a resumable-receive state
+///   (`zfs receive -s`; C `drc_resumable`). The state is only built when the
+///   stream also carries `DMU_BACKUP_FEATURE_RESUMING` (a resumable send).
+///
+/// # Returns
+///
+/// The resumable-receive state the receive reached (C `dmu_recv_begin_sync`
+/// initial state advanced by `save_resume_state`), for the caller (the
+/// dataset) to store — `None` when the stream is not resumable.
+///
+/// # Errors
+///
+/// As [`recv_begin`] for the BEGIN, and as [`recv_into`] for the body.
+pub fn recv_full<Io: FdIo, E: ZioExecutor>(
+    os: &mut Objset,
+    arc: &ArcCache,
+    txg: Txg,
+    executor: &E,
+    stream: &mut StreamReader<Io>,
+    resumable: bool,
+) -> OxideResult<Option<ResumeToken>> {
+    let begin = recv_begin(stream, resumable)?;
+    recv_into(os, arc, txg, executor, stream, begin)
 }
 
 /// Dispatch one body record (C `receive_process_record`'s `switch`).
@@ -1421,5 +1597,241 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err, Error::NotSupported);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // K6-13: incremental receive
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// A `DRR_BEGIN` for an incremental stream (a non-zero `drr_fromguid`; `to_drr_begin` always ORs in `DRR_FLAG_SPILL_BLOCK`).
+    fn inc_begin(fromguid: u64) -> DrrBegin {
+        SendBegin {
+            fromguid,
+            ..SendBegin::default()
+        }
+        .to_drr_begin()
+    }
+
+    /// A non-raw `DRR_OBJECT` record for `obj` (no bonus, no spill flag; the raw dnode fields are zero, as a non-raw stream requires).
+    fn plain_object(obj: u64, ot_: u8, blksz: u64, checksum: u8, compress: u8) -> DrrObject {
+        DrrObject {
+            drr_object: obj,
+            drr_type: ot_ as u32,
+            drr_bonustype: 0,
+            drr_blksz: blksz as u32,
+            drr_bonuslen: 0,
+            drr_checksumtype: checksum,
+            drr_compress: compress,
+            drr_dn_slots: 0,
+            drr_flags: 0,
+            drr_raw_bonuslen: 0,
+            drr_toguid: 0,
+            drr_indblkshift: 0,
+            drr_nlevels: 0,
+            drr_nblkptr: 0,
+            drr_pad: [0; 5],
+            drr_maxblkid: 0,
+        }
+    }
+
+    /// A non-raw `DRR_WRITE` record: one uncompressed block at `off`.
+    fn plain_write(obj: u64, off: u64, lsize: u64) -> DrrWrite {
+        DrrWrite {
+            drr_object: obj,
+            drr_type: ot::PLAIN_FILE_CONTENTS as u32,
+            drr_pad: 0,
+            drr_offset: off,
+            drr_logical_size: lsize,
+            drr_toguid: 0,
+            drr_checksumtype: 0,
+            drr_flags: 0,
+            drr_compressiontype: 0,
+            drr_pad2: [0; 5],
+            drr_key: DdtKey::default(),
+            drr_compressed_size: lsize,
+            drr_salt: [0; 8],
+            drr_iv: [0; 12],
+            drr_mac: [0; 16],
+        }
+    }
+
+    /// Receive `bytes` into an existing target `os` (the incremental path — the object may already be allocated).
+    fn receive_bytes_into(
+        os: &mut Objset,
+        bytes: Vec<u8>,
+        arc: &ArcCache,
+        dev: &Plain,
+    ) -> OxideResult<()> {
+        let io = MemFdIo::new();
+        io.register(FD, bytes);
+        let mut r = StreamReader::new(io, FD);
+        recv_full(os, arc, TXG, dev, &mut r, false)?;
+        Ok(())
+    }
+
+    /// K6-13: an incremental delta re-declaring an existing object (props
+    /// match → no-op) and writing a new block is applied onto the existing
+    /// object (C `receive_object`'s re-claim no-op + `dmu_write`).
+    #[test]
+    fn incremental_delta_onto_existing_object() {
+        let a = arc();
+        let d = dev();
+        // Target (the ancestor snapshot's dataset): object 10, three blocks.
+        let mut target = Objset::create(VDEV, DBLKSZ).expect("create");
+        target
+            .write(10, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w0");
+        target
+            .write(10, 1, vec![0xB0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w1");
+        target
+            .write(10, 2, vec![0xC0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w2");
+
+        // The delta: BEGIN(fromguid), OBJECT(10, same props),
+        // WRITE(10, block 3), END.
+        let mut w = stream_writer();
+        w.write_begin(&inc_begin(42)).expect("BEGIN");
+        w.write_object(
+            &plain_object(10, ot::PLAIN_FILE_CONTENTS, DBLKSZ, 0, 0),
+            &[],
+        )
+        .expect("OBJECT");
+        w.write_write(
+            &plain_write(10, 3 * DBLKSZ, DBLKSZ),
+            &[0xD0u8; DBLKSZ as usize],
+        )
+        .expect("WRITE");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        receive_bytes_into(&mut target, bytes, &a, &d).expect("incremental receive");
+        // The delta's block landed; the ancestor's blocks are untouched.
+        assert_eq!(
+            target.read(10, 3, TXG, &a, &d).expect("r3"),
+            vec![0xD0u8; DBLKSZ as usize],
+            "the delta's block is applied"
+        );
+        assert_eq!(
+            target.read(10, 0, TXG, &a, &d).expect("r0"),
+            vec![0xA0u8; DBLKSZ as usize],
+            "an ancestor block survives"
+        );
+    }
+
+    /// K6-13: an incremental delta re-declaring an object with **different**
+    /// properties re-claims it: the data is freed and the dnode's attributes
+    /// take the record's values (C `dmu_object_reclaim_dnsize` →
+    /// `dnode_reallocate`).
+    #[test]
+    fn incremental_reclaim_when_props_differ() {
+        let a = arc();
+        let d = dev();
+        // Target: object 10 at 4 KiB blocks, two written blocks.
+        let mut target = Objset::create(VDEV, DBLKSZ).expect("create");
+        target
+            .write(10, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w0");
+        target
+            .write(10, 1, vec![0xB0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w1");
+
+        // The delta re-declares object 10 at 8 KiB (props differ).
+        let mut w = stream_writer();
+        w.write_begin(&inc_begin(42)).expect("BEGIN");
+        w.write_object(
+            &plain_object(10, ot::PLAIN_FILE_CONTENTS, 2 * DBLKSZ, 0, 0),
+            &[],
+        )
+        .expect("OBJECT");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        receive_bytes_into(&mut target, bytes, &a, &d).expect("incremental receive");
+        // The dnode's attributes took the record's values, and the old data
+        // was freed to holes.
+        let dn = target.dnode(10).expect("dnode");
+        let phys = dn.phys();
+        assert_eq!(phys.dblksz(), 2 * DBLKSZ, "re-claimed block size");
+        assert_eq!(phys.dn_type, ot::PLAIN_FILE_CONTENTS, "re-claimed type");
+        for blkid in 0..2 {
+            assert!(
+                dn.block(0, blkid).map_or(true, |bp| bp.is_hole()),
+                "block {blkid} is a hole after the reclaim"
+            );
+        }
+    }
+
+    /// K6-13: a delta whose `DRR_OBJECT` carries no spill flag removes the
+    /// target object's stale spill block (C `dmu_object_rm_spill`), while a
+    /// props-matching record leaves the object's other attributes untouched.
+    #[test]
+    fn incremental_rm_spill_when_not_carried() {
+        let a = arc();
+        let d = dev();
+        // Target: an SA object with a spill block (the ancestor's state).
+        let mut target = Objset::create(VDEV, DBLKSZ).expect("create");
+        target
+            .create_object(1, DBLKSZ, ot::SA, ot::NONE, &[], TXG, &d)
+            .expect("create_object");
+        target
+            .write_spill(1, DBLKSZ, &[0x5Au8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("write_spill");
+        assert!(
+            !target.dnode(1).expect("dnode").phys().spill().is_hole(),
+            "precondition: a spill block is installed"
+        );
+
+        // The delta: the same object re-declared **without** the spill flag.
+        let mut w = stream_writer();
+        w.write_begin(&inc_begin(42)).expect("BEGIN");
+        w.write_object(&plain_object(1, ot::SA, DBLKSZ, 0, 0), &[])
+            .expect("OBJECT");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        receive_bytes_into(&mut target, bytes, &a, &d).expect("incremental receive");
+        // The props-matching record left the attributes; the stale spill
+        // block was removed.
+        let phys = target.dnode(1).expect("dnode").phys();
+        assert_eq!(phys.dn_type, ot::SA, "type unchanged");
+        assert_eq!(phys.dblksz(), DBLKSZ, "block size unchanged");
+        assert!(phys.spill().is_hole(), "the stale spill block is removed");
+    }
+
+    /// K6-13: a **full** stream (`fromguid == 0`) re-declaring an existing
+    /// object is rejected (`AlreadyExists` — a full receive's target is
+    /// expected to be empty); the gate is the `fromguid`, not the record.
+    #[test]
+    fn full_stream_into_existing_object_rejected() {
+        let a = arc();
+        let d = dev();
+        // Target: object 10 exists.
+        let mut target = Objset::create(VDEV, DBLKSZ).expect("create");
+        target
+            .write(10, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w0");
+
+        // A full stream (fromguid 0) re-declaring object 10.
+        let mut w = stream_writer();
+        w.write_begin(&SendBegin::default().to_drr_begin())
+            .expect("BEGIN");
+        w.write_object(
+            &plain_object(10, ot::PLAIN_FILE_CONTENTS, DBLKSZ, 0, 0),
+            &[],
+        )
+        .expect("OBJECT");
+        w.write_end(&drr_end()).expect("END");
+        let io = w.into_inner();
+        let bytes = io.written(FD);
+
+        let err = match receive_bytes_into(&mut target, bytes, &a, &d) {
+            Ok(_) => panic!("a full stream into an existing object must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err, Error::AlreadyExists);
     }
 }
