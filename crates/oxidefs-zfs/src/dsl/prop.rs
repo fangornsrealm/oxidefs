@@ -135,8 +135,9 @@ pub struct DslPropDesc {
 ///
 /// The MVP standard set: the derived properties (`type` / `creation` /
 /// `origin` / `used` / `refer` / `available` / `usedsnap` /
-/// `usedrefreserv` / `usedchild`) plus the stored `mountpoint` /
-/// `recordsize` / `compression` / `checksum` / `quota` / `reserved`.
+/// `usedrefreserv` / `usedchild` / `receive_resume_token`) plus the stored
+/// `mountpoint` / `recordsize` / `compression` / `checksum` / `quota` /
+/// `reserved`.
 pub const KNOWN_PROPS: &[DslPropDesc] = &[
     DslPropDesc {
         name: "type",
@@ -182,6 +183,11 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         name: "usedchild",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "receive_resume_token",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Str("-"),
     },
     DslPropDesc {
         name: "mountpoint",
@@ -689,6 +695,19 @@ mod tests {
                 "{name} defaults to 0"
             );
         }
+        // The resumable-receive token (K6-7b): a derived string property,
+        // and C displays `-` when no resume state is stored (C registers
+        // the default as NULL, rendered as `-` by `zfs get`).
+        assert!(prop_known("receive_resume_token"));
+        assert!(prop_is_derived("receive_resume_token"));
+        assert_eq!(
+            prop_desc("receive_resume_token")
+                .expect("receive_resume_token")
+                .default
+                .to_value(),
+            DslPropValue::Str("-".into()),
+            "receive_resume_token defaults to -"
+        );
     }
 
     #[test]

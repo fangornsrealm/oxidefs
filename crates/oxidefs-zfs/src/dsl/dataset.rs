@@ -451,6 +451,22 @@ impl DslDataset {
         self.ds.ds_referenced_bytes
     }
 
+    /// `receive_resume_token` — the resumable-receive token (C
+    /// `get_receive_resume_token`): the saved resume state
+    /// ([`Self::get_receive_resume_token`]) encoded as the
+    /// `<version>-<cksum>-<packed_len>-<hex>` token, or `"-"` when the
+    /// dataset carries no resume state (C returns `NULL`; `zfs get` renders
+    /// a missing token as `-`).
+    ///
+    /// C also falls back to a `name/%recv` child dataset's state (a failed
+    /// incremental resumable receive); that child lookup needs the pool and
+    /// is not available from the dataset here.
+    #[must_use]
+    pub fn prop_receive_resume_token(&self) -> String {
+        self.get_receive_resume_token()
+            .unwrap_or_else(|| String::from("-"))
+    }
+
     // -- serialization (a dataset object's block 0) -------------------------
 
     /// Serialize to the object's block 0 (C `dsl_dataset_hold_obj`'s dnode
@@ -771,6 +787,26 @@ mod tests {
         let encoded = d.get_receive_resume_token().expect("a token");
         // The stored state encodes to a token that decodes back to it (K6-7a codec).
         assert_eq!(ResumeToken::decode(&encoded).expect("decode"), tok);
+    }
+
+    #[test]
+    fn prop_receive_resume_token_resolves_state_or_dash() {
+        use crate::resume::ResumeToken;
+        // No state → the C "no token" display: `-`.
+        assert_eq!(ds("tank/data").prop_receive_resume_token(), "-");
+
+        // A stored state → the encoded token (equal to the accessor source).
+        let mut d = ds("tank/dst");
+        d.set_resume_state(ResumeToken {
+            object: Some(42),
+            offset: Some(8),
+            bytes: Some(1234),
+            to_guid: Some(7),
+            to_name: Some("tank/dst".to_string()),
+            ..ResumeToken::default()
+        });
+        let expected = d.get_receive_resume_token().expect("a token");
+        assert_eq!(d.prop_receive_resume_token(), expected);
     }
 
     #[test]
