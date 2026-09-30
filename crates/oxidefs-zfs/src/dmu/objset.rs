@@ -437,6 +437,115 @@ impl Objset {
         Ok(freed_bytes)
     }
 
+    /// Free the range `[off, off + len)` of object `objid` (C `dmu_free_long_range`),
+    /// durable: the freed blocks are released to the pool and the dnode record +
+    /// superblock re-written in the crash-consistent order. A range that covers
+    /// no allocated block (a fresh object, or a past-EOF free) is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a write failure.
+    pub fn free_range(
+        &mut self,
+        objid: u64,
+        off: u64,
+        len: u64,
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        let freed = dn.free_range(off, len);
+        for (offset, size) in freed {
+            self.sb.free_block(offset, size);
+        }
+        self.refresh_used();
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
+        Ok(())
+    }
+
+    /// Write `data` as object `objid`'s spill block (C `dmu_recv_spill`, non-raw)
+    /// and install it in the dnode's spill slot, durable (block, then record +
+    /// superblock). The object must already be allocated (C `dmu_object_info`
+    /// succeeds in `receive_spill`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object is not allocated;
+    /// - [`Error::NoSpaceLeft`] — the pool is full;
+    /// - the mapped ZIO error on a write failure.
+    pub fn write_spill(
+        &mut self,
+        objid: u64,
+        blksz: u64,
+        data: &[u8],
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let dn = self.dnodes.get(&objid).cloned().ok_or(Error::NotFound)?;
+        dn.sync_spill(blksz, data, &mut self.sb, arc, txg, executor)?;
+        self.refresh_used();
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
+        Ok(())
+    }
+
+    /// Write an embedded block for object `objid` at `offset` (C
+    /// `dmu_recv_write_embedded` / `dmu_write_embedded`, non-raw): pack `data`
+    /// into an embedded blkptr in the level-0 slot and install it — durable
+    /// (record + superblock; no device block). `offset` must be block-aligned
+    /// and the object must be allocated.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object is not allocated;
+    /// - [`Error::InvalidArgument`] — a non-aligned `offset` or an over-size payload;
+    /// - the mapped ZIO error on a write failure.
+    pub fn write_embedded(
+        &mut self,
+        objid: u64,
+        offset: u64,
+        etype: u8,
+        compression: u8,
+        lsize: u64,
+        psize: u64,
+        data: &[u8],
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let dn = self.dnodes.get(&objid).cloned().ok_or(Error::NotFound)?;
+        let dblksz = dn.dblksz();
+        if dblksz == 0 || offset % dblksz != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let blkid = offset / dblksz;
+        dn.alloc_block(0, blkid)?;
+        dn.set_embedded_block(blkid, etype, compression, lsize, psize, data, txg)?;
+        self.refresh_used();
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset_rec = dn.dnode_offset;
+        self.sync_dnode_record(objid, &dnode_bytes, offset_rec, txg, executor)?;
+        Ok(())
+    }
+
     // -- accounting (C `dmu_objset_space` / `_used`) ---------------------
 
     /// The objset's used and available space (C `dmu_objset_space`).

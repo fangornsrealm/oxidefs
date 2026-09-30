@@ -206,6 +206,12 @@ pub mod ot {
 /// `SPA_MAXBLOCKSIZE` — the largest data block (1 MiB, `include/sys/spa.h`).
 pub const SPA_MAXBLOCKSIZE: u64 = 1 << 20;
 
+/// The pseudo block id of a dnode's spill block (C `DMU_SPILL_BLKID ==
+/// (-2ULL)`). The spill block is not in the level-0 block tree — it lives
+/// only in the dnode's spill slot, and is addressed by this sentinel blkid
+/// when it is read/written through the ARC.
+pub const SPILL_BLKID: u64 = u64::MAX - 1;
+
 /// The clone-tracking bits of `dn_flags` (C `include/sys/dnode.h` `DNODE_*`;
 /// MVP placement: the dnode's stored phys block, the `dn_flags` field):
 ///
@@ -630,6 +636,22 @@ impl Dnode {
         inner.phys.set_dblksz(bytes);
         inner.dirty = true;
         Ok(())
+    }
+
+    /// Set the object's checksum algorithm (C `dmu_object_set_checksum` →
+    /// `dnode_set_checksum`).
+    pub fn set_checksum(&self, ck: u8) {
+        let mut inner = self.inner.lock();
+        inner.phys.dn_checksum = ck;
+        inner.dirty = true;
+    }
+
+    /// Set the object's compression algorithm (C `dmu_object_set_compress` →
+    /// `dnode_set_compress`).
+    pub fn set_compress(&self, compress: u8) {
+        let mut inner = self.inner.lock();
+        inner.phys.dn_compress = compress;
+        inner.dirty = true;
     }
 
     /// Remove the spill slot (C `dnode_rm_spill`).
@@ -1391,6 +1413,90 @@ impl Dnode {
         let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
         self.set_block(level, zb.blkid, final_bp);
         Ok(final_bp)
+    }
+
+    /// Write a spill block (C `dnode_set_spill` + the spill dbuf write): allocate
+    /// a device block, write `data` through the ARC at the spill bookmark
+    /// ([`SPILL_BLKID`]), and install the resulting blkptr in the dnode's spill
+    /// slot. The spill block is not in the level-0 tree — it is named only by
+    /// the spill slot (C `dmu_recv_spill` / `dbuf_spill_set_blksz`).
+    ///
+    /// The dnode record (carrying the new spill slot) is re-written by the
+    /// caller (C `dnode_sync` + the record write in `Objset::sync_dnode_record`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the pool is full;
+    /// - the mapped ZIO error on a write failure.
+    pub fn sync_spill(
+        &self,
+        blksz: u64,
+        data: &[u8],
+        sb: &mut DmuSuperblock,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let zb = self.bookmark(0, SPILL_BLKID);
+        let offset = sb.alloc_block(blksz)?;
+        // The MVP spill blkptr: an uncompressible, Fletcher4-verified block.
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: blksz,
+            vdev: 0,
+            offset,
+            gang: false,
+        };
+        bp.lsize = blksz;
+        bp.psize = blksz;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.compress = ZioCompress::Off.as_u8();
+        bp.level = 0;
+        bp.birth_word = [0, txg.0.max(1)];
+        let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
+        self.set_spill(final_bp);
+        Ok(())
+    }
+
+    /// Install an **embedded** block at level 0 / `blkid` (C `encode_embedded_bp`
+    /// / `encode_embedded_bp_compressed`): pack `payload` into the blkptr's
+    /// inline payload words — no device I/O, no allocation (the `blk_dva` words
+    /// carry the payload, not an address). The caller allocates the slot first
+    /// (C `dnode_alloc_block`) and re-writes the dnode record after (C
+    /// `dnode_sync` + `Objset::sync_dnode_record`).
+    ///
+    /// `etype`, `compression`, `lsize` and `psize` are taken verbatim from the
+    /// received `DRR_WRITE_EMBEDDED` record (C `dmu_write_embedded`), so a
+    /// re-send of the reconstructed blkptr is byte-identical to the source.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `psize` exceeds the inline payload size.
+    pub fn set_embedded_block(
+        &self,
+        blkid: u64,
+        etype: u8,
+        compression: u8,
+        lsize: u64,
+        psize: u64,
+        payload: &[u8],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        if psize as usize > BPE_PAYLOAD_SIZE {
+            return Err(Error::InvalidArgument);
+        }
+        let mut raw = BlkPtrRaw::ZERO; // C: `memset(bp, 0, sizeof (*bp))`
+        raw.bpe_set_sizes(lsize, psize);
+        raw.blk_prop |= ((compression as u64) & 0x7F) << 32; // compress
+        raw.blk_prop |= 1u64 << 39; // `BP_SET_EMBEDDED`
+        raw.blk_prop |= ((etype as u64) & 0xFF) << 40; // `BPE_SET_ETYPE`
+        raw.blk_prop |= ((self.phys().dn_type as u64) & 0xFF) << 48; // `BP_SET_TYPE`
+        raw.blk_prop |= (0u64 & 0x1F) << 56; // `BP_SET_LEVEL(0)`
+        raw.blk_prop |= 1u64 << 63; // `BP_SET_BYTEORDER(ZFS_HOST_BYTEORDER)` (LE)
+        raw.blk_birth_word[1] = txg.0.max(1); // `BP_SET_LOGICAL_BIRTH(bp, zio->io_txg)`
+        raw.bpe_set_payload(&payload[..(psize as usize).min(payload.len())]);
+        self.set_block(0, blkid, BlkPtr::from_raw(raw));
+        Ok(())
     }
 
     /// Serialize the block map into the on-disk dnode (C `dnode_sync`):
