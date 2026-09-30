@@ -43,8 +43,10 @@
 //!   (hence collision discriminators).
 //! - The pointer-table growth copy is done in full (the C `zt_nextblk` /
 //!   `zt_blks_copied` incremental-copy protocol is retained in the ABI but not
-//!   used); `zap_shrink`, `zap_value_search`, `zap_cursor_serialize`, and the
-//!   `zap_prefetch` heuristics are out of scope.
+//!   used); `zap_shrink`, `zap_value_search`, and the `zap_prefetch`
+//!   heuristics are out of scope. The cursor position cookie
+//!   ([`zap_cursor_serialize`] / `cursor_init_serialized`) is implemented
+//!   C-faithfully (K6-14).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -127,6 +129,9 @@ pub struct ZapAttribute {
 pub struct ZapCursor {
     attrs: Vec<ZapAttribute>,
     pos: usize,
+    /// The significant hash bits for the owning table (C `zap_hashbits(zap)`),
+    /// captured at init and needed to (de)serialize the position cookie.
+    hashbits: u32,
 }
 
 impl ZapCursor {
@@ -156,6 +161,46 @@ impl ZapCursor {
     pub fn remaining(&self) -> usize {
         self.attrs.len() - self.pos
     }
+
+    /// The C `zap_cursor_serialize` cookie for the cursor's current position
+    /// (the entry the next [`Self::next`] would yield). An exhausted cursor
+    /// returns the `u64::MAX` sentinel (C `-1ULL`).
+    #[must_use]
+    pub fn serialize(&self) -> u64 {
+        match self.attrs.get(self.pos) {
+            Some(a) => zap_cursor_serialize(a.hash, a.cd, self.hashbits),
+            None => u64::MAX,
+        }
+    }
+}
+
+/// The C `zap_cursor_serialize` cookie (`zap_micro.c:1928`).
+///
+/// The significant bits of the name hash live in the **top** `hashbits` bits
+/// (C `zap_hash` masks the low `64 - hashbits` bits off — `zap_impl.c`: `h &=
+/// ~((1ULL << (64 - zap_hashbits(zap))) - 1)`). The cookie places those top
+/// `hashbits` bits in the cookie's low `hashbits` positions and the collision
+/// differentiator (`cd`) above them. Because `hash` is already masked to its
+/// top `hashbits` bits, `hash >> (64 - hashbits)` recovers exactly that
+/// `hashbits`-bit key — so the cookie losslessly encodes the entry's
+/// `(hash, cd)` sort key (a genuine 28-bit-hash collision group, two names
+/// mapping to the same top-hash with the same `cd`, is addressed at its group
+/// head, matching C `zfs_btree_find`/`zfs_btree_next`).
+///
+/// C's formula is
+/// `(zc_hash >> (64 - hashbits)) | ((uint64_t)zc_cd << hashbits)`; `hashbits`
+/// is 48 for a `ZAP_FLAG_HASH64` table, else 28 (`zap_impl.c:481`).
+#[must_use]
+pub fn zap_cursor_serialize(hash: u64, cd: u32, hashbits: u32) -> u64 {
+    (hash >> (64 - hashbits)) | ((cd as u64) << hashbits)
+}
+
+/// The inverse of [`zap_cursor_serialize`]: recover the `(hash, cd)` pair from
+/// a position cookie (the C `zap_cursor_init_serialized` decode).
+#[must_use]
+pub fn zap_cursor_deserialize(cookie: u64, hashbits: u32) -> (u64, u32) {
+    let mask = (1u64 << hashbits) - 1;
+    (cookie & mask, (cookie >> hashbits) as u32)
 }
 
 /// A ZAP's statistics (C `zap_get_stats`), the MVP's shape.
@@ -946,8 +991,9 @@ impl Zap {
         }
     }
 
-    /// A cursor over all entries (C `zap_cursor_init`).
-    pub fn cursor_init<E: ZioExecutor>(&mut self, io: &ZapIo<E>) -> OxideResult<ZapCursor> {
+    /// Materialize the table's entries in C `HCD` order (shared by
+    /// [`Self::cursor_init`] and [`Self::cursor_init_serialized`]).
+    fn build_attrs<E: ZioExecutor>(&mut self, io: &ZapIo<E>) -> OxideResult<Vec<ZapAttribute>> {
         let block0 = io.read(&mut self.os, self.obj, 0)?;
         let mut attrs: Vec<ZapAttribute> = Vec::new();
         match Self::shape_of(&block0)? {
@@ -1000,7 +1046,59 @@ impl Zap {
             }
         }
         attrs.sort_by(|a, b| (a.hash, a.cd).cmp(&(b.hash, b.cd)));
-        Ok(ZapCursor { attrs, pos: 0 })
+        Ok(attrs)
+    }
+
+    /// A cursor over all entries, starting at the beginning (C
+    /// `zap_cursor_init`).
+    pub fn cursor_init<E: ZioExecutor>(&mut self, io: &ZapIo<E>) -> OxideResult<ZapCursor> {
+        let attrs = self.build_attrs(io)?;
+        Ok(ZapCursor {
+            attrs,
+            pos: 0,
+            hashbits: zap_hashbits(self.flags),
+        })
+    }
+
+    /// A cursor positioned at the entry recorded by a
+    /// [`ZapCursor::serialize`] cookie (C `zap_cursor_init_serialized`). A
+    /// cookie of `0` starts at the beginning (equivalent to
+    /// [`Self::cursor_init`]); the exhausted sentinel (`u64::MAX`, C `-1ULL`)
+    /// yields an empty cursor; otherwise the cursor resumes at the first entry
+    /// whose masked `(hash, cd)` sort key is `>=` the cookie's (the C
+    /// `zap_cursor_retrieve` `zfs_btree_find` + `zfs_btree_next` lower-bound).
+    /// For a valid cookie the entry is present, so this is exactly that entry.
+    pub fn cursor_init_serialized<E: ZioExecutor>(
+        &mut self,
+        io: &ZapIo<E>,
+        serialized: u64,
+    ) -> OxideResult<ZapCursor> {
+        let attrs = self.build_attrs(io)?;
+        let hashbits = zap_hashbits(self.flags);
+        let shift = 64 - hashbits;
+        let pos = if serialized == 0 {
+            0
+        } else if serialized == u64::MAX {
+            attrs.len()
+        } else {
+            let (hash, cd) = zap_cursor_deserialize(serialized, hashbits);
+            // The cookie's `hash` is the entry's top-`hashbits` bits (C
+            // `zap_hash` masks the low bits off), so position at the first
+            // entry whose masked `(hash, cd)` key is `>=` the cookie's — the
+            // C `zap_cursor_retrieve` `zfs_btree_find` + `zfs_btree_next`
+            // lower-bound. For a valid cookie the entry is present and this is
+            // exactly that entry (a genuine top-hash collision group resumes at
+            // its head, matching C).
+            attrs
+                .iter()
+                .position(|a| (a.hash >> shift, a.cd) >= (hash, cd))
+                .unwrap_or(attrs.len())
+        };
+        Ok(ZapCursor {
+            attrs,
+            pos,
+            hashbits,
+        })
     }
 
     /// The ZAP's statistics (C `zap_get_stats`).
@@ -1860,6 +1958,136 @@ mod tests {
             cds.insert(a.cd);
         }
         assert_eq!(cds.len(), 2, "colliding keys must carry distinct cd");
+    }
+
+    // -- cursor serialize / deserialize (K6-14; C `zap_cursor_serialize`) ----
+
+    #[test]
+    fn zap_cursor_serialize_matches_c_formula() {
+        // C `zap_cursor_serialize` (zap_micro.c:1928): the *top* `hashbits`
+        // bits of the (masked) hash go in the low `hashbits` cookie bits; `cd`
+        // sits above them — `(hash >> (64 - hashbits)) | (cd << hashbits)`. A
+        // real stored hash has its low `64 - hashbits` bits masked off (C
+        // `zap_hash`), so its significant bits are exactly the top `hashbits`.
+        //
+        // 28-bit hash (default): significant bits 36..63, cookie = (hash >> 36)
+        // | (cd << 28).
+        assert_eq!(
+            zap_cursor_serialize(0x5195_58C0_0000_0000, 0, 28),
+            0x519558C,
+            "28-bit: the top 28 bits are extracted"
+        );
+        assert_eq!(
+            zap_cursor_serialize(0x5195_58C0_0000_0000, 0x12, 28),
+            0x519558C | (0x12u64 << 28),
+            "28-bit: cd in the bits above the hash"
+        );
+        // A full 28-bit hash (all 28 significant bits set, bits 36..63) stays
+        // in the low 28 cookie bits.
+        assert_eq!(
+            zap_cursor_serialize(((1u64 << 28) - 1) << 36, 0, 28),
+            0x0FFF_FFFF
+        );
+        // cd occupies the 32 bits above the hash (28 + 32 = 60-bit payload).
+        assert_eq!(
+            zap_cursor_serialize(0, 0xFFFF_FFFF, 28),
+            0xFFFF_FFFFu64 << 28
+        );
+
+        // 48-bit hash (ZAP_FLAG_HASH64): significant bits 16..63, cookie =
+        // (hash >> 16) | (cd << 48); cd is 16 bits (C `zap_maxcd` = 0xFFFF).
+        assert_eq!(
+            zap_cursor_serialize(0x1234_5678_9ABC_0000, 0, 48),
+            0x1234_5678_9ABC,
+            "48-bit: the top 48 bits are extracted"
+        );
+        assert_eq!(
+            zap_cursor_serialize(0x1234_5678_9ABC_0000, 0xABCD, 48),
+            0x1234_5678_9ABC | (0xABCDu64 << 48),
+            "48-bit: cd in the top 16 bits"
+        );
+        assert_eq!(
+            zap_cursor_serialize(0, 0xFFFF, 48),
+            0xFFFFu64 << 48,
+            "48-bit: cd is 16 bits"
+        );
+    }
+
+    #[test]
+    fn zap_cursor_serialize_deserialize_roundtrip() {
+        // The cookie losslessly encodes (top-`hashbits`-hash, cd); the inverse
+        // recovers the `hashbits`-bit hash key (in the low bits) and the cd:
+        // `deserialize(serialize(hash, cd, hb), hb) == (hash >> (64 - hb), cd)`.
+        // For a real (masked) stored hash the low `64 - hb` bits are zero, so
+        // this is exactly its `hashbits`-bit key.
+        for (hash, cd) in [
+            (0u64, 0u32),
+            (0x5195_58C0_0000_0000, 0),
+            (0x3892_E030_0000_0000, 7),
+            (0x0FFF_FFFF_0000_0000, 0xFFFF_FFFF),
+            (0, 0xFFFF_FFFF),
+        ] {
+            let (h, c) = zap_cursor_deserialize(zap_cursor_serialize(hash, cd, 28), 28);
+            assert_eq!((h, c), (hash >> 36, cd), "28-bit hash={hash:#x} cd={cd:#x}");
+        }
+        for (hash, cd) in [
+            (0u64, 0u32),
+            (0x1234_5678_9ABC_0000, 0),
+            (0x0000_FFFF_FFFF_0000, 0xFFFF),
+            (0, 0xFFFF),
+        ] {
+            let (h, c) = zap_cursor_deserialize(zap_cursor_serialize(hash, cd, 48), 48);
+            assert_eq!((h, c), (hash >> 16, cd), "48-bit hash={hash:#x} cd={cd:#x}");
+        }
+    }
+
+    #[test]
+    fn cursor_serialize_init_serialized_roundtrip() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let keys = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        for (idx, k) in keys.iter().enumerate() {
+            z.add(k.as_bytes(), idx as u64 * 10, &i).unwrap();
+        }
+        // The full entry list, in cursor order (stable (hash, cd)).
+        let mut c_all = z.cursor_init(&i).unwrap();
+        let mut all: Vec<ZapAttribute> = Vec::new();
+        while let Some(e) = c_all.next() {
+            all.push(e);
+        }
+        assert_eq!(all.len(), keys.len());
+
+        // Every position serializes to the C cookie of its entry, and resuming
+        // from that cookie lands on exactly that entry.
+        for p in 0..all.len() {
+            let mut c = z.cursor_init(&i).unwrap();
+            for _ in 0..p {
+                c.next().unwrap();
+            }
+            let cookie = c.serialize();
+            assert_eq!(
+                cookie,
+                zap_cursor_serialize(all[p].hash, all[p].cd, 28),
+                "position {p}: cookie must be the entry's C cookie"
+            );
+            let mut c2 = z.cursor_init_serialized(&i, cookie).unwrap();
+            assert_eq!(c2.next().unwrap(), all[p], "position {p}: resume");
+            assert_eq!(c.next().unwrap(), all[p], "position {p}: original cursor");
+        }
+
+        // An exhausted cursor is the u64::MAX sentinel (C `-1ULL`); resuming
+        // from it yields an empty cursor.
+        let mut c = z.cursor_init(&i).unwrap();
+        while c.next().is_some() {}
+        assert_eq!(c.serialize(), u64::MAX);
+        let mut c_end = z.cursor_init_serialized(&i, u64::MAX).unwrap();
+        assert!(c_end.next().is_none());
+
+        // A cookie of 0 is `cursor_init` (start at the beginning).
+        let mut c0 = z.cursor_init_serialized(&i, 0).unwrap();
+        assert_eq!(c0.next().unwrap(), all[0]);
     }
 
     // -- multi-integer values (U10) ---------------------------------------------
