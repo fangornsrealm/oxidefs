@@ -35,10 +35,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_kernel::fdio::FdIo;
 use oxidefs_kernel::sync::{Arc, Weak};
 
 use crate::arc::ArcCache;
 use crate::dmu::objset::Objset;
+use crate::dmu::sendrecv::{send_full, SendBegin, StreamWriter};
 use crate::dmu::space::{DmuSuperblock, SUPERBLOCK_OFFSET};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::BlkPtrRaw;
@@ -785,6 +787,62 @@ impl Zfs {
         c.zil.clean(&mut c.sb, txg.to_u64());
         c.header.zh = c.zil.header;
         self.persist_header_and_sb(txg)
+    }
+
+    // -- send (K6-10, C `dmu_send.c` full path) ----------------------------
+
+    /// `zfs send` (full, non-incremental) driver for this dataset (C
+    /// `dmu_send.c`): open the dataset's objset, have [`send_full`] walk its
+    /// objects in ascending id order and emit the `BEGIN … END` replay stream
+    /// to `out`, then close the objset (a send is read-only, so the close is
+    /// a hand-off, not a flush).
+    ///
+    /// # Preconditions
+    ///
+    /// The dataset must be **ZIL-clean** at send time (C `zfs send` →
+    /// `zfs_sync`): the ZIL log blocks live in pool space and are *not* part
+    /// of the stream, so a committed-but-uncleaned ZIL would leave a dangling
+    /// `zh_log` in the received header. The pool layer satisfies this by
+    /// mounting first ([`Self::mount`] cleans the ZIL) or by a [`Self::sync`].
+    ///
+    /// # Arguments
+    ///
+    /// * `txg` — the transaction group to read at.
+    /// * `out` — the stream codec to write the records to (C the send
+    ///   callback's file descriptor).
+    /// * `begin` — the caller-supplied dataset-identity / feature-flag
+    ///   parameters (the pool layer builds them from the dataset's DSL
+    ///   identity; C `dsl_dataset` → `dump_begin`).
+    ///
+    /// # Errors
+    ///
+    /// The mapped codec error on a backend failure, [`Error::NotFound`] if
+    /// an allocated object's dnode cannot be loaded, or [`Error::Corrupt`]
+    /// for an unreadable block.
+    pub fn send<Io: FdIo>(
+        &self,
+        txg: Txg,
+        out: &mut StreamWriter<Io>,
+        begin: &SendBegin,
+    ) -> OxideResult<()> {
+        let c = &self.inner;
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        let res = send_full(
+            &mut os,
+            &c.shared.arc,
+            txg,
+            c.shared.exec.as_ref(),
+            out,
+            begin,
+        );
+        drop(os);
+        res
     }
 
     // -- internals ---------------------------------------------------------
@@ -2382,5 +2440,116 @@ mod tests {
         // Overwrite through the second name; the first sees the change.
         zfs.write(zoid, 0, &vec![0x22u8; 1024], TXG, 300).unwrap();
         assert_eq!(zfs.read(zoid, 0, 1024, TXG).unwrap(), vec![0x22u8; 1024]);
+    }
+
+    // -- send (K6-10) ------------------------------------------------------
+
+    use oxidefs_core::cabi::{DMU_BACKUP_FEATURE_RESUMING, DMU_OST_ZFS};
+    use oxidefs_kernel::fdio::MemFdIo;
+
+    use crate::dmu::sendrecv::recv_full;
+    use crate::dmu::sendrecv::stream::StreamReader;
+    use crate::resume::ResumeToken;
+
+    const SEND_FD: u64 = 7;
+
+    /// Capture a `zfs send` stream of `zfs` over an in-memory pipe (the C
+    /// send-to-fd path, stood in by [`MemFdIo`]).
+    fn capture_send(zfs: &Zfs, begin: &SendBegin) -> Vec<u8> {
+        let io = MemFdIo::new();
+        io.register(SEND_FD, Vec::new());
+        let mut w = StreamWriter::new(io, SEND_FD);
+        zfs.send(TXG, &mut w, begin).expect("Zfs::send");
+        let io = w.into_inner();
+        io.written(SEND_FD)
+    }
+
+    /// Receive `bytes` into a fresh device (C `zfs receive` into a new
+    /// dataset: a new objset, not an existing `Zfs`) and mount the result as
+    /// a `Zfs` (validating the ZIL-replay-on-mount path of a received
+    /// dataset).
+    fn receive_and_mount(bytes: &[u8], resumable: bool) -> (Zfs, Option<ResumeToken>) {
+        let mem = fresh_mem();
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+        let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("create");
+        let io = MemFdIo::new();
+        io.register(SEND_FD, bytes.to_vec());
+        let mut r = StreamReader::new(io, SEND_FD);
+        let state = recv_full(&mut os, &arc, TXG, &exec, &mut r, resumable).expect("recv_full");
+        drop(os);
+        (Zfs::mount(arc, exec, TXG).expect("mount"), state)
+    }
+
+    #[test]
+    fn send_roundtrip_mounts_and_reads_back() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        zfs.mkdir(root, b"sub", TXG, 100, 0, 0, 0o755).unwrap();
+        let zoid = zfs.create(root, b"a", TXG, 100, 0, 0, 0o644).unwrap();
+        let data: Vec<u8> = (0..10_000usize).map(|i| (i % 251) as u8).collect();
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        zfs.fsync(zoid, TXG).unwrap();
+
+        // The send precondition (C `zfs send` → `zfs_sync`): a ZIL-clean
+        // dataset. The real flow mounts first — and [`Zfs::mount`] cleans the
+        // ZIL — so remount to drop the in-flight log before sending. (The ZIL
+        // log blocks live in pool space and are *not* part of the stream, so
+        // a dirty ZIL would leave a dangling `zh_log` after receive.)
+        drop(zfs);
+        let zfs = reopen(&mem);
+
+        let begin = SendBegin {
+            drr_type: DMU_OST_ZFS,
+            toguid: 0xDEAD,
+            creation_time: 100,
+            toname: "tank/data".to_string(),
+            ..Default::default()
+        };
+        let bytes = capture_send(&zfs, &begin);
+        assert!(!bytes.is_empty());
+
+        // The received dataset mounts as a valid ZPL dataset with the same
+        // contents.
+        let (recv, state) = receive_and_mount(&bytes, false);
+        assert!(state.is_none());
+        assert_eq!(recv.lookup(root, b"a", TXG).unwrap(), zoid);
+        assert_eq!(recv.read(zoid, 0, 10_000, TXG).unwrap(), data);
+        let entries = recv.readdir(root, TXG).unwrap();
+        assert!(entries.iter().any(|(n, _)| n == "a"));
+        assert!(entries.iter().any(|(n, _)| n == "sub"));
+    }
+
+    #[test]
+    fn send_resumable_stream_yields_a_resume_state() {
+        let mem = fresh_mem();
+        let zfs = make_fs(mem.clone());
+        let begin = SendBegin {
+            drr_type: DMU_OST_ZFS,
+            featureflags: DMU_BACKUP_FEATURE_RESUMING,
+            toname: "tank/data".to_string(),
+            ..Default::default()
+        };
+        let bytes = capture_send(&zfs, &begin);
+        // The resumable intent on a resumable stream builds the state.
+        let (_recv, state) = receive_and_mount(&bytes, true);
+        assert!(state.is_some());
+        // …but the same stream without the intent yields none.
+        let (_recv, state) = receive_and_mount(&bytes, false);
+        assert!(state.is_none());
+    }
+
+    #[test]
+    fn send_nonresumable_stream_yields_no_state() {
+        let mem = fresh_mem();
+        let zfs = make_fs(mem.clone());
+        let begin = SendBegin {
+            drr_type: DMU_OST_ZFS,
+            ..Default::default()
+        };
+        let bytes = capture_send(&zfs, &begin);
+        let (_recv, state) = receive_and_mount(&bytes, true);
+        assert!(state.is_none());
     }
 }

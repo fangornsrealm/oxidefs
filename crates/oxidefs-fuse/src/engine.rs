@@ -26,8 +26,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use oxidefs_core::cabi::{DMU_BACKUP_FEATURE_RESUMING, DMU_OST_ZFS};
 use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_kernel::fdio::FdIo;
 use oxidefs_kernel::FileBlockIo;
+use oxidefs_zfs::dmu::sendrecv::{recv_full, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
     busy_message, user_get_holds, user_hold, user_release, DslDataset, DslExecutor, DslPool,
     DslPropValue, DslUserHold,
@@ -35,8 +38,9 @@ use oxidefs_zfs::dsl::{
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
 // without a direct `oxidefs-zfs` dependency.
+use oxidefs_zfs::resume::ResumeToken;
 pub use oxidefs_zfs::zfsfs::{Zfs, ZFS_ROOT_OBJECT};
-use oxidefs_zfs::{ArcCache, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
+use oxidefs_zfs::{ArcCache, Objset, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
 
 use serde::{Deserialize, Serialize};
 
@@ -313,6 +317,151 @@ impl Pool {
             .resolve_name(name)
             .ok()
             .and_then(|full| self.pool.dataset_by_name(&full))
+    }
+
+    // -- send / receive (K6-10, C `zfs send` / `zfs receive`) -------------
+
+    /// `zfs send` driver (C `libzfs_sendrecv`'s full path): mount the dataset
+    /// (ZIL-clean — the send precondition), then walk its objects in ascending
+    /// id order and emit the `BEGIN … END` replay stream to `fd` over `io`.
+    ///
+    /// The recovered `io` is returned so the caller (a test's [`MemFdIo`], or
+    /// the CLI's real descriptor) can read the captured stream back.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotSupported`] — not a filesystem, or unformatted (no data
+    ///   plane to send);
+    /// - the mapped send error (a backend failure, an unreadable object).
+    pub fn send<Io: FdIo>(
+        &mut self,
+        name: &str,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        resumable: bool,
+    ) -> OxideResult<Io> {
+        let full = self.pool.resolve_name(name)?;
+        let ds = self
+            .pool
+            .dataset_by_name(&full)
+            .ok_or(Error::DatasetNotFound)?;
+        if ds.prop_type() != "filesystem" {
+            return Err(Error::NotSupported);
+        }
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        if !zpl_vdev_path(root, &full).is_file() {
+            // A create-only (unformatted) dataset has no data plane to send.
+            return Err(Error::NotSupported);
+        }
+
+        // Mount (ZIL-clean) the dataset, then drive the send over `io`.
+        let zfs = zpl_mount(root, &full, txg)?;
+        let begin = SendBegin {
+            drr_type: DMU_OST_ZFS,
+            featureflags: if resumable {
+                DMU_BACKUP_FEATURE_RESUMING
+            } else {
+                0
+            },
+            toguid: ds.ds.ds_guid,
+            fromguid: 0,
+            creation_time: ds.ds.ds_creation_time,
+            toname: full,
+            is_snapshot: false,
+            flags: 0,
+        };
+        let mut w = StreamWriter::new(io, fd);
+        let res = zfs.send(txg, &mut w, &begin);
+        let io = w.into_inner();
+        res.map(|_| io)
+    }
+
+    /// `zfs receive` driver (C `libzfs_sendrecv`'s receive path): replay the
+    /// stream on `fd` over `io` into a **fresh** dataset at `name`, register it
+    /// in the pool, and (when the stream is resumable and the receive intended
+    /// it) store the resume state on the dataset.
+    ///
+    /// Receive goes into a fresh objset (not an existing [`Zfs`]) — the stream
+    /// carries the dataset's own objects 1,2,3, which an already-bootstrapped
+    /// dataset would reject as `AlreadyExists`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::AlreadyExists`] — the target exists and `force` is false;
+    /// - [`Error::DatasetNotFound`] — the target's parent does not;
+    /// - the mapped receive error (an unknown feature flag, a malformed record,
+    ///   a truncated / checksum-mismatched stream, a backend failure).
+    pub fn receive<Io: FdIo>(
+        &mut self,
+        name: &str,
+        size: u64,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        force: bool,
+        resumable: bool,
+    ) -> OxideResult<Option<ResumeToken>> {
+        let full = self.pool.resolve_name(name)?;
+        let rel = full
+            .strip_prefix(&format!("{}/", self.name))
+            .unwrap_or(&full)
+            .to_string();
+
+        // The target's pre-state (C `zfs_receive`'s target check): exists +
+        // !force → refuse; exists + force → destroy + recreate.
+        if self.pool.dataset_by_name(&full).is_some() {
+            if !force {
+                return Err(Error::AlreadyExists);
+            }
+            self.destroy_dataset(&full, txg, true)?;
+        }
+
+        // The registry record (C `zfs receive` creates the dataset first, then
+        // replays the stream into its objset). This enforces "the parent must
+        // exist" (a missing parent is a `DatasetNotFound`).
+        self.pool.create_dataset(&rel, txg)?;
+
+        // The data plane: a fresh vdev file + objset, replayed from the
+        // stream (durable — the Objset write path commits data → dnode →
+        // superblock on every record).
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        let vpath = zpl_vdev_path(root, &full);
+        if let Some(parent) = vpath.parent() {
+            fs::create_dir_all(parent).map_err(map_io)?;
+        }
+        fs::File::create(&vpath)
+            .map_err(map_io)?
+            .set_len(size)
+            .map_err(map_io)?;
+        let bio = FileBlockIo::open(&vpath, BLOCK_SIZE).map_err(map_io)?;
+        let exec = BlockIoExecutor::new(Box::new(bio));
+        let arc = ArcCache::new(ARC_TARGET);
+        let mut os = Objset::create(size, BLOCK_SIZE as u64)?;
+        let mut r = StreamReader::new(io, fd);
+        let state = match recv_full(&mut os, &arc, txg, &exec, &mut r, resumable) {
+            Ok(st) => st,
+            Err(e) => {
+                // Roll back: the registry record + the vdev file, so a failed
+                // receive leaves no half-created dataset behind.
+                let _ = self.destroy_dataset(&full, txg, true);
+                let _ = fs::remove_file(&vpath);
+                return Err(e);
+            }
+        };
+        let _sb = os.close();
+
+        // Store the resume state (C `receive_resume_state`) if the receive
+        // tracked one.
+        if let Some(token) = &state {
+            if let Some(dsobj) = self.pool.dataset_by_name(&full).map(|d| d.dsobj) {
+                if let Some(ds) = self.pool.dataset_mut(dsobj) {
+                    ds.set_resume_state(token.clone());
+                }
+            }
+        }
+        Ok(state)
     }
 
     // -- snapshots / clones / promote (C `zfs snapshot|clone|promote`) ----
@@ -1258,5 +1407,149 @@ mod tests {
             .expect("destroy clone");
         assert!(!clone_vdev.is_file());
         assert!(zpl_vdev_path(root, "tank/data").is_file());
+    }
+
+    // -- K6-10: engine send / receive verbs ---------------------------------
+
+    /// A formatted source dataset, written + synced (ZIL-clean), so the send
+    /// precondition (C `zfs send` → `zfs_sync`) holds.
+    fn make_source_dataset(root: &Path) -> Vec<u8> {
+        let payload: Vec<u8> = (0..4096 * 3).map(|i| (i % 251) as u8).collect();
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+            pool.create_dataset("data", TXG).expect("data");
+        }
+        {
+            let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("format");
+            let f = zfs
+                .create(ZFS_ROOT_OBJECT, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("file");
+            zfs.write(f, 0, &payload, TXG, FIXED_NOW).expect("write");
+            zfs.fsync(f, TXG).expect("fsync");
+            zfs.sync(TXG).expect("sync"); // ZIL-clean (the send precondition)
+        }
+        payload
+    }
+
+    /// K6-10: `Pool::send` → capture the stream; `Pool::receive` → replay
+    /// into a fresh dataset; the received dataset mounts and reads back.
+    #[test]
+    fn send_receive_roundtrip_engine() {
+        use oxidefs_kernel::fdio::MemFdIo;
+        const FD: u64 = 7;
+
+        let root = temp_root("eng_k6_send_recv");
+        let root = root.path();
+        let payload = make_source_dataset(root);
+
+        // Send: capture the stream over an in-memory pipe.
+        let bytes = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool.send("tank/data", TXG, io, FD, false).expect("send");
+            io.written(FD)
+        };
+        assert!(!bytes.is_empty());
+
+        // Receive: replay the stream into a fresh dataset (non-resumable → no
+        // resume state).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, bytes.clone());
+            let state = pool
+                .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, false)
+                .expect("receive");
+            assert!(state.is_none());
+        }
+
+        // The received dataset mounts as a valid ZPL dataset with the payload.
+        let zfs = zpl_mount(root, "tank/copy", TXG).expect("mount copy");
+        let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("lookup");
+        assert_eq!(
+            zfs.read(f, 0, payload.len() as u64, TXG).expect("read"),
+            payload
+        );
+    }
+
+    /// K6-10: receiving over an existing target is refused without `force`,
+    /// and replaced with it (C `zfs receive`'s `-F`).
+    #[test]
+    fn receive_refuses_existing_and_forces() {
+        use oxidefs_kernel::fdio::MemFdIo;
+        const FD: u64 = 7;
+
+        let root = temp_root("eng_k6_recv_force");
+        let root = root.path();
+        let payload = make_source_dataset(root);
+
+        // A pre-existing target: non-force is refused.
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            pool.create_dataset("copy", TXG).expect("target");
+            zpl_create(root, "tank/copy", VDEV_SIZE, TXG).expect("format target");
+
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let err = pool
+                .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, false)
+                .unwrap_err();
+            assert_eq!(err, Error::AlreadyExists);
+        }
+
+        // ...and force destroys + replaces it with the received content.
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool.send("tank/data", TXG, io, FD, false).expect("send");
+            let bytes = io.written(FD);
+
+            let io = MemFdIo::new();
+            io.register(FD, bytes);
+            pool.receive("tank/copy", VDEV_SIZE, TXG, io, FD, true, false)
+                .expect("force receive");
+        }
+        let zfs = zpl_mount(root, "tank/copy", TXG).expect("mount copy");
+        let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("lookup");
+        assert_eq!(
+            zfs.read(f, 0, payload.len() as u64, TXG).expect("read"),
+            payload
+        );
+    }
+
+    /// K6-10: a resumable send (`DMU_BACKUP_FEATURE_RESUMING`) received with
+    /// the resumable intent yields a stored resume state.
+    #[test]
+    fn send_receive_resumable_yields_state() {
+        use oxidefs_kernel::fdio::MemFdIo;
+        const FD: u64 = 7;
+
+        let root = temp_root("eng_k6_recv_resume");
+        let root = root.path();
+        make_source_dataset(root);
+
+        // Resumable send → resumable receive → a resume state, stored on the
+        // dataset (C `receive_resume_state`).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool.send("tank/data", TXG, io, FD, true).expect("send");
+            let bytes = io.written(FD);
+
+            let io = MemFdIo::new();
+            io.register(FD, bytes);
+            let state = pool
+                .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, true)
+                .expect("receive");
+            assert!(state.is_some());
+            // The resume state is persisted on the received dataset.
+            assert!(pool
+                .dataset("tank/copy")
+                .expect("ds")
+                .has_resume_receive_state());
+        }
     }
 }
