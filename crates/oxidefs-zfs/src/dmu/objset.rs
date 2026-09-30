@@ -638,6 +638,37 @@ impl Objset {
         self.dnodes.len()
     }
 
+    /// The full set of allocated object ids in ascending order — the union of
+    /// the durable `objid → dnode offset` registry, the in-memory dnodes, and
+    /// any claimed-but-unmaterialized ids (the K6-3 send seam).
+    ///
+    /// The send driver walks this to enumerate a full send's objects (C
+    /// `dnode_traverse`); object 0 (the DMU meta dnode) is excluded by the
+    /// caller, and any gap between two allocated ids becomes a `DRR_FREEOBJECTS`
+    /// run (C `dump_dnode` with `dnp == NULL`).
+    #[must_use]
+    pub fn object_ids(&self) -> Vec<u64> {
+        let mut used = self
+            .record()
+            .objects
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        used.extend(self.dnodes.keys().copied());
+        used.extend(self.claimed.iter().copied());
+        used.into_iter().collect()
+    }
+
+    /// The shared in-memory dnode handle for `objid`, if it is loaded
+    /// (C `os_dnodes` lookup) — the K6-3 send seam. A prior [`Self::bonus`]
+    /// / [`Self::read`] / [`Self::write`] loads the dnode, after which this
+    /// hands back the shared handle so the send driver can read the object's
+    /// attributes and walk its level-0 blocks.
+    #[must_use]
+    pub fn dnode(&self, objid: u64) -> Option<Arc<Dnode>> {
+        self.dnodes.get(&objid).cloned()
+    }
+
     // -- internals -------------------------------------------------------
 
     /// The durable record for this objset (panics if absent — an invariant).

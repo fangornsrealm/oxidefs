@@ -1946,6 +1946,15 @@ pub const DMU_BACKUP_MAGIC: u64 = 0x2F5bacbac;
 pub const DMU_SUBSTREAM: u64 = 0x1;
 pub const DMU_COMPOUNDSTREAM: u64 = 0x2;
 
+/// Object-set types (`dmu_objset_type_t`, `include/sys/fs/zfs.h`) — the
+/// value of `drr_begin.drr_type`.
+pub const DMU_OST_NONE: u32 = 0;
+pub const DMU_OST_META: u32 = 1;
+pub const DMU_OST_ZFS: u32 = 2;
+pub const DMU_OST_ZVOL: u32 = 3;
+pub const DMU_OST_OTHER: u32 = 4;
+pub const DMU_OST_ANY: u32 = 5;
+
 /// Feature flags stored in `drr_versioninfo` (`DMU_BACKUP_FEATURE_*`).
 pub const DMU_BACKUP_FEATURE_DEDUP: u64 = 1 << 0;
 pub const DMU_BACKUP_FEATURE_DEDUPPROPS: u64 = 1 << 1;

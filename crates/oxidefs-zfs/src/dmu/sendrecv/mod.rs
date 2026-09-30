@@ -11,7 +11,11 @@
 //!   C `receive_read_payload_and_next_header`), the
 //!   [`stream::StreamError`] surface, and the [`stream::RecvRecord`]
 //!   result type.
+//! - [`send`] — the `zfs send` full-path driver (C `dmu_send.c`), walking a
+//!   dataset's objects and emitting the `BEGIN … END` replay stream.
 
+pub mod send;
 pub mod stream;
 
+pub use send::{send_full, SendBegin};
 pub use stream::{RecvRecord, StreamError, StreamReader, StreamWriter};
