@@ -228,6 +228,9 @@ pub mod dnode_flags {
     /// `DNODE_CLONE_OBJECT` — the object (dataset) is the origin of at least
     /// one clone (the origin dataset's root dnode; C `dsl_dataset_clone`).
     pub const CLONE_OBJECT: u8 = 0x08;
+    /// `DNODE_FLAG_SPILL_BLKPTR` — the dnode references a spill block
+    /// (`include/sys/dnode.h`; its `dn_spill` slot is a valid blkptr).
+    pub const SPILL_BLKPTR: u8 = 0x04;
 }
 
 /// Map a Layer-1 ZIO error onto the crate-wide error (the DMU's boundary:
@@ -633,6 +636,15 @@ impl Dnode {
     pub fn rm_spill(&self) {
         let mut inner = self.inner.lock();
         inner.phys.rm_spill();
+        inner.dirty = true;
+    }
+
+    /// Install the spill slot (C `dnode_set_spill`): store `bp` in the
+    /// dnode's `dn_spill` slot and set `DNODE_FLAG_SPILL_BLKPTR`.
+    pub fn set_spill(&self, bp: BlkPtr) {
+        let mut inner = self.inner.lock();
+        inner.phys.set_spill(bp);
+        inner.phys.dn_flags |= dnode_flags::SPILL_BLKPTR;
         inner.dirty = true;
     }
 

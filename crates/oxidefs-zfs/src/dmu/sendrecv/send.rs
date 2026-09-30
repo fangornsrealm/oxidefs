@@ -21,11 +21,13 @@
 //! `DMU_META_DNODE(os)->dn_maxblkid`):
 //!
 //! * **allocated** — emit `DRR_OBJECT` (with the zero-padded bonus), then the
-//!   past-EOF `DRR_FREE` (immediately, C `dump_dnode`), then the object's
-//!   level-0 blocks in ascending blkid order: a real block → `DRR_WRITE`,
-//!   a freed block (hole blkptr) → `DRR_FREE`, an embedded block (when the
-//!   feature flags allow it) → `DRR_WRITE_EMBEDDED`. An **unallocated**
-//!   (never-written) level-0 slot emits **no record** (C does not visit it).
+//!   past-EOF `DRR_FREE` (C `dump_dnode`), then — if the dnode carries a
+//!   spill block — a `DRR_SPILL` with the block's payload (C `dump_spill`;
+//!   it flushes the pending past-EOF `FREE`), then the object's level-0
+//!   blocks in ascending blkid order: a real block → `DRR_WRITE`, a freed
+//!   block (hole blkptr) → `DRR_FREE`, an embedded block (when the feature
+//!   flags allow it) → `DRR_WRITE_EMBEDDED`. An **unallocated** (never-written)
+//!   level-0 slot emits **no record** (C does not visit it).
 //! * **unallocated** — a `DRR_FREEOBJECTS` run (aggregated with the adjacent
 //!   unallocated ids on either side, C `dump_freeobjects`).
 //!
@@ -48,16 +50,17 @@ use core::ffi::c_char;
 
 use oxidefs_core::cabi::{
     dmu_set_featureflags, dmu_set_stream_hdrtype, DdtKey as CabiDdtKey, DrrBegin, DrrEnd, DrrFree,
-    DrrFreeobjects, DrrObject, DrrWrite, DrrWriteEmbedded, ZioCksum as CabiCksum,
+    DrrFreeobjects, DrrObject, DrrSpill, DrrWrite, DrrWriteEmbedded, ZioCksum as CabiCksum,
     DMU_BACKUP_FEATURE_EMBED_DATA, DMU_BACKUP_FEATURE_LARGE_BLOCKS, DMU_BACKUP_FEATURE_LZ4,
     DMU_BACKUP_FEATURE_ZSTD, DMU_BACKUP_MAGIC, DMU_OST_ZFS, DMU_SUBSTREAM, DRR_CHECKSUM_DEDUP,
-    DRR_FLAG_FREERECORDS, DRR_FLAG_SPILL_BLOCK, DRR_OBJECT_SPILL, MAXNAMELEN,
+    DRR_FLAG_FREERECORDS, DRR_FLAG_SPILL_BLOCK, DRR_OBJECT_SPILL, DRR_SPILL_UNMODIFIED, MAXNAMELEN,
 };
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::fdio::FdIo;
 
 use crate::arc::ArcCache;
 use crate::ddt::DdtKey as EngineDdtKey;
+use crate::dmu::dnode::zio_err;
 use crate::dmu::objset::Objset;
 use crate::dmu::phys::DnodePhys;
 use crate::dmu::sendrecv::stream::{StreamError, StreamWriter};
@@ -95,6 +98,10 @@ const ZIO_COMPRESS_ZSTD: u8 = 16;
 
 /// `BP_EMBEDDED_TYPE_DATA` — the first embedded type (`include/sys/spa.h`).
 const BP_EMBEDDED_TYPE_DATA: u8 = 0;
+
+/// `DMU_SPILL_BLKID` — the block id a dnode's spill block is named by
+/// (`include/sys/dmu.h`: `(-2ULL)`, the second-highest possible id).
+const DMU_SPILL_BLKID: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 
 // ─────────────────────────────────────────────────────────────────────
 // Send parameters (C `struct dmu_send_params`, the caller-supplied half)
@@ -491,6 +498,40 @@ impl<'a, Io: FdIo> Cookie<'a, Io> {
             .write_write_embedded(&e, &buf)
             .map_err(stream_err_to_error)
     }
+
+    /// `dump_spill` — emit a `DRR_SPILL` (C `dump_spill`, non-raw): the
+    /// block's logical size as `drr_length`, no compression fields (the block
+    /// is sent decompressed), the `DRR_SPILL_UNMODIFIED` flag, and the full
+    /// (uncompressed) spill-block payload. `drr_type` is left zero, matching
+    /// C — the receiver takes the object type from the preceding `DRR_OBJECT`.
+    ///
+    /// `DRR_SPILL_UNMODIFIED` mirrors C exactly: set when the tunable is on
+    /// (default) **and** the block's logical birth is `<= fromtxg`. A full
+    /// send has `fromtxg == 0`, so the flag is set only for a zero-birth
+    /// block (a pool written before logical-birth was enabled).
+    fn dump_spill(&mut self, object: u64, blksz: u64, birth: u64, data: &[u8]) -> OxideResult<()> {
+        self.flush_pending()?;
+
+        let mut drr_flags: u8 = 0;
+        if birth <= 0 {
+            drr_flags |= DRR_SPILL_UNMODIFIED;
+        }
+
+        let s = DrrSpill {
+            drr_object: object,
+            drr_length: blksz,
+            drr_toguid: self.toguid,
+            drr_flags,
+            drr_compressiontype: 0,
+            drr_pad: [0; 6],
+            drr_compressed_size: 0,
+            drr_salt: [0; 8],
+            drr_iv: [0; 12],
+            drr_mac: [0; 16],
+            drr_type: 0,
+        };
+        self.out.write_spill(&s, data).map_err(stream_err_to_error)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -609,6 +650,20 @@ pub fn send_full<Io: FdIo>(
 
         cookie.dump_object(object_id, &dnp, &bonus_pad, dblksz)?;
 
+        // The dnode's spill block (C `do_dump`): the OBJECT range dumps
+        // `dump_dnode` (the `DRR_OBJECT` + the pending past-EOF `DRR_FREE`)
+        // and *then* the spill **before** any data block — `dump_spill`
+        // flushes the pending `FREE`. Read through the ARC at the spill
+        // bookmark (`DMU_SPILL_BLKID`); it is not in the level-0 tree.
+        if (dnp.dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0 {
+            let spill_bp = dnp.spill();
+            let spill_data = arc
+                .read(dn.bookmark(0, DMU_SPILL_BLKID), &spill_bp, txg, executor)
+                .map_err(zio_err)?;
+            let blksz = spill_data.len() as u64;
+            cookie.dump_spill(object_id, blksz, spill_bp.birth_word[1], &spill_data)?;
+        }
+
         // The object's level-0 blocks, ascending (C `traverse_dnode`).
         for blkid in 0..=dnp.dn_maxblkid {
             match dn.block(0, blkid) {
@@ -663,11 +718,14 @@ mod tests {
     use oxidefs_core::cabi::{
         dmu_get_featureflags, dmu_get_stream_hdrtype, DdtKey as CabiDdtKey, ZioCksum as CabiCksum,
         DRR_BEGIN, DRR_END, DRR_FLAG_CI_DATA, DRR_FLAG_CLONE, DRR_FREE, DRR_FREEOBJECTS,
-        DRR_OBJECT, DRR_WRITE, DRR_WRITE_EMBEDDED,
+        DRR_OBJECT, DRR_SPILL, DRR_WRITE, DRR_WRITE_EMBEDDED,
     };
     use oxidefs_kernel::fdio::{FdIoError, MemFdIo};
 
+    use crate::chksum::ZioChecksum;
+    use crate::compress::ZioCompress;
     use crate::dmu::dnode::ot;
+    use crate::io::blkptr::Dva;
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
 
@@ -917,6 +975,90 @@ mod tests {
         let fo_trail = recs[7].header.as_drr_freeobjects();
         assert_eq!(fo_trail.drr_firstobj, 11);
         assert_eq!(fo_trail.drr_numobjs, 21);
+    }
+
+    // ── an SA object with a spill block ──
+
+    #[test]
+    fn sa_object_emits_spill() {
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let a = arc();
+        let dev = dev();
+
+        // An SA object: a dnode with a block size but **no data blocks**, plus
+        // the spill block that holds the system-attribute values.
+        os.create_object(1, DBLKSZ, ot::SA, ot::NONE, &[], TXG, &dev)
+            .expect("create_object");
+        let dn = os.dnode(1).expect("dnode");
+
+        // Seed the spill block in the ARC (write-through) at the spill
+        // bookmark, then install the resolved blkptr in the dnode's spill slot
+        // (which also sets `DNODE_FLAG_SPILL_BLKPTR`).
+        let spill_data = vec![0x5Au8; DBLKSZ as usize];
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: DBLKSZ,
+            vdev: 0,
+            offset: 1 << 20,
+            gang: false,
+        };
+        bp.lsize = DBLKSZ;
+        bp.psize = DBLKSZ;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.compress = ZioCompress::Off.as_u8();
+        bp.birth_word = [0, TXG.0.max(1)];
+        let final_bp = a
+            .write(dn.bookmark(0, DMU_SPILL_BLKID), &bp, &spill_data, TXG, &dev)
+            .expect("arc.write spill");
+        dn.set_spill(final_bp);
+
+        let begin = SendBegin::default();
+        let (io, _) = send_and_capture(os, &a, &dev, &begin);
+        let recs = read_stream(io);
+
+        // BEGIN, OBJECT(1, SA, SPILL flag), FREE(past-EOF), SPILL,
+        // FREEOBJECTS(2, 30), END.
+        let t = types(&recs);
+        assert_eq!(
+            t,
+            vec![
+                DRR_BEGIN,
+                DRR_OBJECT,
+                DRR_FREE,
+                DRR_SPILL,
+                DRR_FREEOBJECTS,
+                DRR_END
+            ]
+        );
+
+        // The OBJECT record carries the SA type and the SPILL flag.
+        let obj = recs[1].header.as_drr_object();
+        assert_eq!(obj.drr_object, 1);
+        assert_eq!(obj.drr_type, ot::SA as u32);
+        assert_ne!(obj.drr_flags & DRR_OBJECT_SPILL, 0);
+        assert_eq!(obj.drr_blksz, DBLKSZ as u32);
+
+        // Past-EOF FREE (maxblkid == 0 → offset dblksz), flushed before SPILL.
+        let free = recs[2].header.as_drr_free();
+        assert_eq!(free.drr_object, 1);
+        assert_eq!(free.drr_offset, DBLKSZ);
+        assert_eq!(free.drr_length, DMU_OBJECT_END);
+
+        // The SPILL record: length = the block size, no compression, no
+        // UNMODIFIED flag (full send: fromtxg == 0 < the block's birth),
+        // object type zero (C leaves it unset), payload intact.
+        let sp = recs[3].header.as_drr_spill();
+        assert_eq!(sp.drr_object, 1);
+        assert_eq!(sp.drr_length, DBLKSZ);
+        assert_eq!(sp.drr_compressiontype, 0);
+        assert_eq!(sp.drr_compressed_size, 0);
+        assert_eq!(sp.drr_flags, 0);
+        assert_eq!(sp.drr_type, 0);
+        assert_eq!(recs[3].payload, spill_data);
+
+        let fo = recs[4].header.as_drr_freeobjects();
+        assert_eq!(fo.drr_firstobj, 2);
+        assert_eq!(fo.drr_numobjs, 30);
     }
 
     // ── DRR_WRITE checksum + DDK (dedup-capable sha256) ──
