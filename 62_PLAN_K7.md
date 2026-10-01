@@ -546,6 +546,31 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.7 Engine verbs + control-plane re-route (K7-7)
 
+- **Status (2026-10-01):** DONE (SpaPool engine verbs) and committed:
+  six new methods on `SpaPool` in `spa_engine.rs` wrapping the K7-2…K7-6
+  `Spa` verbs — `scrub()` (→ `Spa::start_scan(POOL_SCAN_SCRUB)`),
+  `cancel_scrub()` (→ `Spa::cancel_scan`), `scan_status()
+  -> Option<ZpoolScrubStat>` (→ `Spa::scan_status`), `add(devices)
+  -> OxideResult<()>` (→ `Spa::vdev_add`), `attach(target, new_path)
+  -> OxideResult<()>` (→ `Spa::vdev_attach`), and `wait_op()
+  -> OxideResult<ZpoolScrubStat>` (poll `scan_status()` across `sync()`
+  until terminal — C `zfs_ioc_wait` semantics). Three acceptance tests in
+  `spa_engine::tests`:
+  `scrub_starts_scan_and_wait_op_completes_it` (start scrub → assert
+  `zs_state == 3` → `wait_op` → assert `zs_state == 0` / `zs_pct == 100`),
+  `add_grows_the_vdev_tree` (single-leaf pool → `add` a second device →
+  status shows ≥ 2 top vdevs), and `attach_single_to_mirror` (single-leaf
+  pool → `attach` a new leg → status shows a mirror with 2 legs).
+  `cargo test -p oxidefs-fuse` green (182/182, was 179; +3);
+  `cargo test -p oxidefs-zfs` green (955/955, unchanged).
+  **Scope decision:** the control-plane re-route (`control.rs` —
+  `IocCmd::PoolScrub` / `VdevAdd` / `VdevAttach` → `SpaPool` verbs) is
+  **deferred**: the `FuseContext` currently holds only `SafePool` objects
+  (the old `oxidefs_core::Pool`); re-routing requires the context to be
+  aware of SPA-engine pools, which is an architectural change beyond the
+  MVP. The `SpaPool` verbs are the engine surface; the control-plane
+  wiring is the K7-8+ scope.
+
 - **C reference:** `zfs_ioctl.c:1815 zfs_ioc_pool_scrub`, `:1778
   zfs_ioc_pool_scan` (legacy), `:2045 zfs_ioc_vdev_add`, `:2137
   zfs_ioc_vdev_attach`, `:4691 zfs_ioc_wait`.

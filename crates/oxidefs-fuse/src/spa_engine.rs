@@ -33,12 +33,14 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use oxidefs_core::cabi::ZpoolScrubStat;
 use oxidefs_core::{Error, OxideResult};
 use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_kernel::sync::Arc;
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_nvpair::Nvlist;
+use oxidefs_zfs::dsl::POOL_SCAN_SCRUB;
 use oxidefs_zfs::io::ZioError;
 use oxidefs_zfs::spa::Spa;
 use oxidefs_zfs::vdev::label::{
@@ -593,6 +595,101 @@ impl SpaPool {
     pub fn destroy(&mut self, force: bool) -> OxideResult<()> {
         self.spa.destroy(force)
     }
+
+    /// Start a scrub (C `zpool scrub` → [`Spa::start_scan`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::PoolStateError`] — a scan is already in progress.
+    pub fn scrub(&mut self) -> OxideResult<()> {
+        let unix_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Io)?
+            .as_secs();
+        self.spa.start_scan(POOL_SCAN_SCRUB, unix_time)
+    }
+
+    /// Cancel the active scrub (C `zpool scrub -c` → [`Spa::cancel_scan`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — no scan has been started.
+    pub fn cancel_scrub(&mut self) -> OxideResult<()> {
+        let unix_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Io)?
+            .as_secs();
+        self.spa.cancel_scan(unix_time)
+    }
+
+    /// The current scrub status (C `zpool get scrub_state` →
+    /// [`Spa::scan_status`]). `None` when no scan has been started.
+    #[must_use]
+    pub fn scan_status(&self) -> Option<ZpoolScrubStat> {
+        self.spa.scan_status()
+    }
+
+    /// Add a new top-level vdev to the pool (C `zpool add` →
+    /// [`Spa::vdev_add`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — no devices or a bad device path;
+    /// - [`Error::AlreadyExists`] — a device is already in the pool;
+    /// - [`Error::NoSpaceLeft`] — a device is too small.
+    pub fn add(&mut self, devices: &[PathBuf]) -> OxideResult<()> {
+        if devices.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let mut leaves = Vec::with_capacity(devices.len());
+        for path in devices {
+            let kind = vdev_kind_of(path)?;
+            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+            let psize = device_size(path).map_err(map_io)?;
+            let dev = Arc::from_concrete(Arc::new(io));
+            leaves.push((path.display().to_string(), kind, dev, psize));
+        }
+        self.spa.vdev_add(leaves, &RealTime)
+    }
+
+    /// Attach a new leg to a single-leaf top (C `zpool attach` →
+    /// [`Spa::vdev_attach`]).
+    ///
+    /// `target` is the vdev to attach to (the single-leaf top); the MVP
+    /// finds it automatically. `new_path` is the new device.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a bad device path;
+    /// - [`Error::NotSupported`] — the target is not a single leaf;
+    /// - [`Error::AlreadyExists`] — the device is already in the pool.
+    pub fn attach(&mut self, _target: &Path, new_path: &Path) -> OxideResult<()> {
+        let kind = vdev_kind_of(new_path)?;
+        let io = FileBlockIo::open(new_path, BLOCK_SIZE).map_err(map_io)?;
+        let psize = device_size(new_path).map_err(map_io)?;
+        let dev = Arc::from_concrete(Arc::new(io));
+        let path = new_path.display().to_string();
+        self.spa.vdev_attach((path, kind, dev, psize), &RealTime)
+    }
+
+    /// Wait for the active scrub to complete (C `zpool scrub -w` → poll
+    /// `scan_status()` across `sync()` until terminal).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — no scan has been started.
+    pub fn wait_op(&mut self) -> OxideResult<ZpoolScrubStat> {
+        loop {
+            let Some(stat) = self.spa.scan_status() else {
+                return Err(Error::NotPermitted);
+            };
+            if stat.zs_state == 0 {
+                return Ok(stat);
+            }
+            self.sync()?;
+        }
+    }
 }
 
 /// Open a registered pool, destroy it, and unregister it (C
@@ -1032,6 +1129,73 @@ mod tests {
             spa_export_pool(&root, "twice", false),
             Err(Error::PoolNotFound)
         ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    // -- K7-7: SpaPool engine verbs ---------------------------------------
+
+    #[test]
+    fn scrub_starts_scan_and_wait_op_completes_it() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+
+        // Start a scrub: the scan is active (zs_state == 3 for POOL_SCAN_SCRUB).
+        pool.scrub().unwrap();
+        let stat = pool.scan_status().unwrap();
+        assert_eq!(stat.zs_state, 3, "scrub in progress → zs_state == 3");
+
+        // wait_op drives the scan to completion.
+        let stat = pool.wait_op().unwrap();
+        assert_eq!(stat.zs_state, 0, "scan finished → zs_state == 0");
+        assert_eq!(stat.zs_pct, 100, "all blocks visited → 100%");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn add_grows_the_vdev_tree() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // Add a second top-level vdev.
+        let dev_b = dev_file(&root, "b");
+        pool.add(&[dev_b.clone()]).unwrap();
+
+        // The status now shows two top vdevs (the original + the new one).
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert!(
+            children.len() >= 2,
+            "add must grow the vdev tree; got {len} children",
+            len = children.len()
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn attach_single_to_mirror() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // Attach a new leg to the single-leaf top: it becomes a mirror.
+        let dev_b = dev_file(&root, "b");
+        pool.attach(&dev_a, &dev_b).unwrap();
+
+        // The status now shows a mirror with two legs.
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        // The top is now a mirror (type "mirror") with 2 children (the legs).
+        let mirror = &children[0];
+        assert_eq!(mirror.get_string("type"), Some("mirror"));
+        let legs = mirror.get_nvlist_array("children").unwrap();
+        assert_eq!(legs.len(), 2, "mirror must have 2 legs");
 
         fs::remove_dir_all(&root).ok();
     }
