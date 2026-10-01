@@ -376,7 +376,14 @@ fn max_width(pool_name: &str, nv: &Nvlist, depth: usize) -> usize {
 }
 
 /// Render one vdev row (and its non-log/child rows) for `zpool status`.
-fn push_vdev_row(out: &mut String, pool_name: &str, nv: &Nvlist, depth: usize, namewidth: usize) {
+fn push_vdev_row(
+    out: &mut String,
+    pool_name: &str,
+    nv: &Nvlist,
+    depth: usize,
+    namewidth: usize,
+    scan: Option<&[u64]>,
+) {
     let type_ = nv.get_string("type").unwrap_or("").to_string();
     if type_ == "indirect" {
         return;
@@ -403,6 +410,33 @@ fn push_vdev_row(out: &mut String, pool_name: &str, nv: &Nvlist, depth: usize, n
     } else if let Some(aux) = vdev_aux_text(vdev_stat(nv, VS_AUX)) {
         out.push_str(&format!("  {aux}"));
     }
+
+    // C `zpool status` per-leaf overlay (`zpool_main.c:3124-3139`): a healthy
+    // leaf vdev while the root is `DSS_SCANNING` shows `(resilvering)`
+    // (resilver), `(repairing)` (scrub), or `(awaiting resilver)` — driven by
+    // the leaf's `vs_scan_processed` / `vs_resilver_deferred`. These are
+    // display-only suffixes, not `vdev_state_t` values (the `STATE` column
+    // stays `ONLINE`); they ride on the leaf counters, which the MVP engine
+    // leaves at 0 (so a real / C-read scanning pool is what triggers them).
+    if let Some(scan) = scan {
+        let is_leaf = nv
+            .get_nvlist_array("children")
+            .map_or(true, |c| c.is_empty());
+        if is_leaf
+            && scan_stat(Some(scan), PSS_STATE) == DSS_SCANNING
+            && vdev_stat(nv, VS_STATE) == VDEV_STATE_HEALTHY
+        {
+            if vdev_stat(nv, VS_SCAN_PROCESSED) != 0 {
+                out.push_str(if scan_stat(Some(scan), PSS_FUNC) == POOL_SCAN_RESILVER {
+                    "  (resilvering)"
+                } else {
+                    "  (repairing)"
+                });
+            } else if vdev_stat(nv, VS_RESILVER_DEFERRED) != 0 {
+                out.push_str("  (awaiting resilver)");
+            }
+        }
+    }
     out.push('\n');
 
     if let Some(children) = nv.get_nvlist_array("children") {
@@ -418,7 +452,7 @@ fn push_vdev_row(out: &mut String, pool_name: &str, nv: &Nvlist, depth: usize, n
             if child.contains("allocation_bias") {
                 continue;
             }
-            push_vdev_row(out, pool_name, child, depth + 2, namewidth);
+            push_vdev_row(out, pool_name, child, depth + 2, namewidth, scan);
         }
     }
 }
@@ -459,6 +493,166 @@ fn has_disabled_feature(config: &Nvlist) -> bool {
     }
 }
 
+/// Reads the `idx`-th element of a `scan_stats` uint64 array (0 if absent or
+/// out of range) — the C `pool_scan_stat_t` surface indexed by the `PSS_*`
+/// constants.
+fn scan_stat(pss: Option<&[u64]>, idx: usize) -> u64 {
+    pss.and_then(|a| a.get(idx)).copied().unwrap_or(0)
+}
+
+/// C `secs_to_dhms` (`zpool_main.c`): format a duration in seconds as
+/// `hh:mm:ss`, or `N days hh:mm:ss` when it exceeds a day.
+fn secs_to_dhms(total: u64) -> String {
+    let days = total / 60 / 60 / 24;
+    let hours = (total / 60 / 60) % 24;
+    let mins = (total / 60) % 60;
+    let secs = total % 60;
+    if days > 0 {
+        format!("{days} days {hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    }
+}
+
+/// C `ctime(&t)` (`zpool_main.c` uses it for the `scan:` block timestamps):
+/// `Www Mmm dd hh:mm:ss yyyy\n`, using the system-local epoch (UTC here, as
+/// the `zpool`/`opool` parity fixtures are captured in a fixed timezone).
+///
+/// Pure `no_std` (Howard Hinnant's `civil_from_days` over the unix epoch).
+fn fmt_ctime(unix: u64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let days = unix / 86400;
+    let secs_of_day = unix % 86400;
+    let hh = secs_of_day / 3600;
+    let mm = (secs_of_day % 3600) / 60;
+    let ss = secs_of_day % 60;
+
+    // 1970-01-01 was a Thursday (tm_wday 4); the index is `(days + 4) % 7`.
+    let weekday = WEEKDAYS[((days + 4) % 7) as usize];
+
+    // civil_from_days (days since 1970-01-01 → y/m/d).
+    let z = (days as i64).wrapping_add(719468);
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 });
+
+    format!(
+        "{weekday} {mon} {day:2} {hh:02}:{mm:02}:{ss:02} {year}\n",
+        weekday = weekday,
+        mon = MONTHS[month as usize - 1],
+        day = day,
+        hh = hh,
+        mm = mm,
+        ss = ss,
+        year = year,
+    )
+}
+
+/// Render the C `zpool status` `scan:` block (C `print_scan_scrub_resilver_status`) for
+/// the `scan_stats` array, or nothing when there is no scan (C prints no block
+/// when `ZPOOL_CONFIG_SCAN_STATS` is absent).
+///
+/// The terminal cases (`DSS_FINISHED` / `DSS_CANCELED`) are byte-for-byte
+/// faithful to C. The in-progress case mirrors C's structure using the fields
+/// the engine tracks; the per-pass rate/estimate lines are omitted (the MVP is
+/// single-pass and the `no_std` renderer has no pass clock to derive a rate).
+fn render_scan_block(out: &mut String, pss: Option<&[u64]>) {
+    let Some(pss) = pss else {
+        return;
+    };
+    let func = scan_stat(Some(pss), PSS_FUNC);
+    let state = scan_stat(Some(pss), PSS_STATE);
+    let start = scan_stat(Some(pss), PSS_START_TIME);
+    let end = scan_stat(Some(pss), PSS_END_TIME);
+    let to_examine = scan_stat(Some(pss), PSS_TO_EXAMINE);
+    let examined = scan_stat(Some(pss), PSS_EXAMINED);
+    let skipped = scan_stat(Some(pss), PSS_SKIPPED);
+    let processed = scan_stat(Some(pss), PSS_PROCESSED);
+    let errors = scan_stat(Some(pss), PSS_ERRORS);
+    let issued = scan_stat(Some(pss), PSS_ISSUED);
+
+    // C: no scan function recorded → "none requested" (a defensive fallback;
+    // the engine only emits `scan_stats` after `start_scan`).
+    if func == POOL_SCAN_NONE || func >= POOL_SCAN_FUNCS {
+        out.push_str("  scan: none requested\n");
+        return;
+    }
+    let is_resilver = func == POOL_SCAN_RESILVER;
+
+    out.push_str("  scan: ");
+    match state {
+        DSS_FINISHED => {
+            let dur = end.saturating_sub(start);
+            out.push_str(if is_resilver {
+                "resilvered "
+            } else {
+                "scrub repaired "
+            });
+            out.push_str(&format!(
+                "{} in {} with {} errors on {}",
+                zfs_nicenum(processed),
+                secs_to_dhms(dur),
+                errors,
+                fmt_ctime(end),
+            ));
+        }
+        DSS_CANCELED => {
+            out.push_str(if is_resilver {
+                "resilver canceled on "
+            } else {
+                "scrub canceled on "
+            });
+            out.push_str(&fmt_ctime(end));
+        }
+        _ => {
+            // DSS_SCANNING / DSS_ERRORSCRUBBING — in progress.
+            out.push_str(if is_resilver {
+                "resilver in progress since "
+            } else {
+                "scrub in progress since "
+            });
+            out.push_str(&fmt_ctime(start));
+
+            let total_i = to_examine.saturating_sub(skipped);
+            let pct = if total_i > 0 {
+                (issued as f64 / total_i as f64) * 100.0
+            } else {
+                0.0
+            };
+            out.push('\t');
+            out.push_str(&format!(
+                "{} / {} scanned, {} / {} issued",
+                zfs_nicenum(examined),
+                zfs_nicenum(to_examine),
+                zfs_nicenum(issued),
+                zfs_nicenum(total_i),
+            ));
+            out.push('\n');
+            out.push('\t');
+            out.push_str(&format!(
+                "{} {done}, {:.2}% done, no estimated completion time",
+                zfs_nicenum(processed),
+                pct,
+                done = if is_resilver {
+                    "resilvered"
+                } else {
+                    "repaired"
+                },
+            ));
+        }
+    }
+    out.push('\n');
+}
+
 /// Renders the full `zpool status <name>` text block for one pool (without a
 /// leading blank line). Byte-for-byte compatible with `zpool status` for the
 /// plain, non-verbose, non-tty case.
@@ -493,6 +687,11 @@ pub fn render_pool_status(status: &PoolStatus) -> String {
         out.push_str("\tthe pool may no longer be accessible by software that does not support\n");
         out.push_str("\tthe features. See zpool-features(7) for details.\n");
     }
+    // C prints the `scan:` block here (after `state:` / status reason, before
+    // `config:`) when the config carries `scan_stats` (K7-8). The same array
+    // drives the per-leaf `(resilvering)/(repairing)` overlay below.
+    let scan = config.get_u64_array("scan_stats");
+    render_scan_block(&mut out, scan);
     out.push_str("config:\n\n");
     out.push('\t');
     out.push_str(&format!(
@@ -505,7 +704,7 @@ pub fn render_pool_status(status: &PoolStatus) -> String {
         width = namewidth,
     ));
     out.push('\n');
-    push_vdev_row(&mut out, &pool_name, nvroot, 0, namewidth);
+    push_vdev_row(&mut out, &pool_name, nvroot, 0, namewidth, scan);
 
     if let Some(nerr) = config.get_u64("error_count") {
         out.push('\n');
@@ -632,5 +831,216 @@ mod tests {
         assert_eq!(PSS_STATE, 1);
         assert_eq!(PSS_ERRORS, 8);
         assert_eq!(PSS_PROCESSED, 7);
+    }
+
+    // ── K7-8: `zpool status` scan-block rendering ──────────────────────
+
+    fn healthy_stats() -> Vec<u64> {
+        let mut vs = vec![0u64; 35];
+        vs[VS_STATE] = VDEV_STATE_HEALTHY;
+        vs[VS_AUX] = VDEV_AUX_NONE;
+        vs
+    }
+
+    /// A minimal healthy `tank` pool, optionally carrying a `scan_stats`
+    /// array (the C `ZPOOL_CONFIG_SCAN_STATS` surface).
+    fn pool_status_with_scan(scan: Option<Vec<u64>>) -> PoolStatus {
+        let mut leaf = Nvlist::new();
+        leaf.set_string("type", "disk");
+        leaf.set_string("path", "/dev/da0");
+        leaf.set_u64_array("vdev_stats", &healthy_stats());
+
+        let mut top = Nvlist::new();
+        top.set_string("type", "mirror");
+        top.set_u64_array("vdev_stats", &healthy_stats());
+        top.set_nvlist_array("children", vec![leaf]);
+
+        let mut root = Nvlist::new();
+        root.set_string("type", "root");
+        root.set_u64_array("vdev_stats", &healthy_stats());
+        root.set_nvlist_array("children", vec![top]);
+
+        let mut config = Nvlist::new();
+        config.set_string("name", "tank");
+        config.set_nvlist("vdev_tree", root);
+        config.set_u64("error_count", 0);
+        if let Some(scan) = scan {
+            config.set_u64_array("scan_stats", &scan);
+        }
+        PoolStatus {
+            name: "tank".to_string(),
+            config,
+            props: Nvlist::new(),
+            cookie: 0,
+        }
+    }
+
+    #[test]
+    fn k78_secs_to_dhms_matches_c() {
+        assert_eq!(secs_to_dhms(0), "00:00:00");
+        assert_eq!(secs_to_dhms(60), "00:01:00");
+        assert_eq!(secs_to_dhms(3661), "01:01:01");
+        assert_eq!(secs_to_dhms(86_400), "1 days 00:00:00");
+        assert_eq!(secs_to_dhms(90_061), "1 days 01:01:01");
+    }
+
+    #[test]
+    fn k78_fmt_ctime_matches_c() {
+        // 0 and 1e9 are the canonical `ctime` examples; 1.6e9 cross-checks
+        // the civil_from_days path across a month and year boundary.
+        assert_eq!(fmt_ctime(0), "Thu Jan  1 00:00:00 1970\n");
+        assert_eq!(fmt_ctime(1_000_000_000), "Sun Sep  9 01:46:40 2001\n");
+        assert_eq!(fmt_ctime(1_600_000_000), "Sun Sep 13 12:26:40 2020\n");
+    }
+
+    #[test]
+    fn k78_no_scan_stats_prints_no_scan_block() {
+        let out = render_pool_status(&pool_status_with_scan(None));
+        assert!(
+            !out.contains("scan:"),
+            "C prints no `scan:` line when there is no `scan_stats`; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn k78_render_scan_block_scanning_halfway() {
+        let mut pss = [0u64; 15];
+        pss[PSS_FUNC] = POOL_SCAN_SCRUB;
+        pss[PSS_STATE] = DSS_SCANNING;
+        pss[PSS_START_TIME] = 1_000_000_000;
+        pss[PSS_TO_EXAMINE] = 1_048_576; // 1M
+        pss[PSS_EXAMINED] = 524_288; // 512K
+        pss[PSS_PROCESSED] = 0;
+        pss[PSS_ISSUED] = 524_288;
+        let out = render_pool_status(&pool_status_with_scan(Some(pss.to_vec())));
+        let expected = "  scan: scrub in progress since Sun Sep  9 01:46:40 2001\n\t512K / 1M scanned, 512K / 1M issued\n\t0 repaired, 50.00% done, no estimated completion time\n";
+        assert!(out.contains(expected), "missing block in:\n{out}");
+    }
+
+    #[test]
+    fn k78_render_scan_block_finished_with_one_error() {
+        let mut pss = [0u64; 15];
+        pss[PSS_FUNC] = POOL_SCAN_SCRUB;
+        pss[PSS_STATE] = DSS_FINISHED;
+        pss[PSS_START_TIME] = 1_000_000_000;
+        pss[PSS_END_TIME] = 1_000_000_060;
+        pss[PSS_TO_EXAMINE] = 1_048_576;
+        pss[PSS_EXAMINED] = 1_048_576;
+        pss[PSS_PROCESSED] = 1024; // 1K
+        pss[PSS_ERRORS] = 1;
+        pss[PSS_ISSUED] = 1_048_576;
+        let out = render_pool_status(&pool_status_with_scan(Some(pss.to_vec())));
+        let expected =
+            "  scan: scrub repaired 1K in 00:01:00 with 1 errors on Sun Sep  9 01:47:40 2001\n";
+        assert!(out.contains(expected), "missing line in:\n{out}");
+    }
+
+    #[test]
+    fn k78_render_scan_block_resilver_finished() {
+        let mut pss = [0u64; 15];
+        pss[PSS_FUNC] = POOL_SCAN_RESILVER;
+        pss[PSS_STATE] = DSS_FINISHED;
+        pss[PSS_START_TIME] = 1_000_000_000;
+        pss[PSS_END_TIME] = 1_000_000_005;
+        pss[PSS_TO_EXAMINE] = 2_097_152; // 2M
+        pss[PSS_EXAMINED] = 2_097_152;
+        pss[PSS_PROCESSED] = 2_097_152;
+        pss[PSS_ERRORS] = 0;
+        pss[PSS_ISSUED] = 2_097_152;
+        let out = render_pool_status(&pool_status_with_scan(Some(pss.to_vec())));
+        let expected =
+            "  scan: resilvered 2M in 00:00:05 with 0 errors on Sun Sep  9 01:46:45 2001\n";
+        assert!(out.contains(expected), "missing line in:\n{out}");
+    }
+
+    /// A pool whose root `scan_stats` is in `state` with function `func`, and
+    /// whose single leaf carries `leaf_stats` — for the per-leaf
+    /// `(resilvering)/(repairing)/(awaiting resilver)` overlay
+    /// (C `zpool_main.c:3124-3139`). The leaf is a healthy disk under a mirror
+    /// under the root, the shape a scanning single-disk pool has.
+    fn scan_pool(func: u64, state: u64, leaf_stats: Vec<u64>) -> PoolStatus {
+        let mut leaf = Nvlist::new();
+        leaf.set_string("type", "disk");
+        leaf.set_string("path", "/dev/da1");
+        leaf.set_u64_array("vdev_stats", &leaf_stats);
+
+        let mut top = Nvlist::new();
+        top.set_string("type", "mirror");
+        top.set_u64_array("vdev_stats", &healthy_stats());
+        top.set_nvlist_array("children", vec![leaf]);
+
+        let mut root = Nvlist::new();
+        root.set_string("type", "root");
+        root.set_u64_array("vdev_stats", &healthy_stats());
+        root.set_nvlist_array("children", vec![top]);
+
+        let mut pss = [0u64; 15];
+        pss[PSS_FUNC] = func;
+        pss[PSS_STATE] = state;
+
+        let mut config = Nvlist::new();
+        config.set_string("name", "tank");
+        config.set_nvlist("vdev_tree", root);
+        config.set_u64("error_count", 0);
+        config.set_u64_array("scan_stats", &pss);
+        PoolStatus {
+            name: "tank".to_string(),
+            config,
+            props: Nvlist::new(),
+            cookie: 0,
+        }
+    }
+
+    // ── K7-8: per-leaf `(resilvering)/(repairing)/(awaiting resilver)` ──
+
+    #[test]
+    fn k78_leaf_overlay_resilvering() {
+        let mut vs = healthy_stats();
+        vs[VS_SCAN_PROCESSED] = 4_096;
+        let out = render_pool_status(&scan_pool(POOL_SCAN_RESILVER, DSS_SCANNING, vs));
+        assert!(
+            out.contains("  (resilvering)"),
+            "missing overlay in:\n{out}"
+        );
+    }
+
+    #[test]
+    fn k78_leaf_overlay_repairing() {
+        let mut vs = healthy_stats();
+        vs[VS_SCAN_PROCESSED] = 4_096;
+        let out = render_pool_status(&scan_pool(POOL_SCAN_SCRUB, DSS_SCANNING, vs));
+        assert!(out.contains("  (repairing)"), "missing overlay in:\n{out}");
+    }
+
+    #[test]
+    fn k78_leaf_overlay_awaiting_resilver() {
+        let mut vs = healthy_stats();
+        vs[VS_RESILVER_DEFERRED] = 1_024; // scan_processed still 0
+        let out = render_pool_status(&scan_pool(POOL_SCAN_RESILVER, DSS_SCANNING, vs));
+        assert!(
+            out.contains("  (awaiting resilver)"),
+            "missing overlay in:\n{out}"
+        );
+        assert!(
+            !out.contains("(resilvering)"),
+            "must not also be resilvering:\n{out}"
+        );
+    }
+
+    #[test]
+    fn k78_leaf_overlay_absent_when_scan_finished() {
+        // A finished scan never shows the overlay (the guard requires
+        // `DSS_SCANNING`), even on a healthy leaf carrying scan counters.
+        let mut vs = healthy_stats();
+        vs[VS_SCAN_PROCESSED] = 4_096;
+        let out = render_pool_status(&scan_pool(POOL_SCAN_RESILVER, DSS_FINISHED, vs));
+        assert!(
+            !out.contains("(resilvering)"),
+            "no overlay after finished:\n{out}"
+        );
+        assert!(
+            !out.contains("(repairing)"),
+            "no overlay after finished:\n{out}"
+        );
     }
 }

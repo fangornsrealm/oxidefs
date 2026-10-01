@@ -1724,6 +1724,21 @@ impl Spa {
         self.scan.as_ref().map(|a| a.scan.status())
     }
 
+    /// The `zpool status` scan-stat array (C `pool_scan_stat_t` /
+    /// `ZPOOL_CONFIG_SCAN_STATS`), for the active or last-reached-a-terminal
+    /// scan. `None` when no scan has ever been started — the `zpool status`
+    /// renderer then omits the `scan:` block (matching C's
+    /// `spa_scan_get_stats` → `ENOENT` → no `scan_stats` key).
+    ///
+    /// Unlike [`Self::scan_status`] (the `zpool_scrub_stat_t` ioctl surface,
+    /// whose `zs_state` collapses a terminal scan back to 0), this carries the
+    /// full `pss_state` (`DSS_FINISHED` / `DSS_CANCELED`) the renderer needs
+    /// to print the "scrub repaired … / … errors on …" line.
+    #[must_use]
+    pub fn pool_scan_stat(&self) -> Option<[u64; 15]> {
+        self.scan.as_ref().map(|a| a.scan.pool_scan_stat())
+    }
+
     /// Cancel the active scan (C `zpool scrub` cancel → `dsl_scan_cancel`
     /// → `DSS_CANCELED`). The partial stats remain queryable via
     /// [`Self::scan_status`]; the pool is unaffected (data intact,

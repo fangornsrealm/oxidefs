@@ -545,6 +545,12 @@ impl SpaPool {
         };
         config.set_nvlist("vdev_tree", tree);
         config.set_u64("error_count", 0);
+        // The `zpool status` scan block (C `ZPOOL_CONFIG_SCAN_STATS`): present
+        // when a scan is active or reached a terminal state (K7-8), which the
+        // renderer (`render_pool_status`) reads to print the `scan:` block.
+        if let Some(scan) = self.spa.pool_scan_stat() {
+            config.set_u64_array("scan_stats", &scan);
+        }
         config
     }
 

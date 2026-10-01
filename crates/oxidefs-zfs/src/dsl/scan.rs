@@ -623,6 +623,44 @@ impl DslScan {
         s
     }
 
+    /// The `zpool status` scan-stat array (C `pool_scan_stat_t`, populated by
+    /// `spa_scan_get_stats`, exposed as the `ZPOOL_CONFIG_SCAN_STATS` uint64
+    /// array), in C field order — the first 15 fields (`pss_func` …
+    /// `pss_issued`), which is the full range the renderer reads:
+    ///
+    /// `pss_func`, `pss_state`, `pss_start_time`, `pss_end_time`,
+    /// `pss_to_examine`, `pss_examined`, `pss_skipped`, `pss_processed`,
+    /// `pss_errors`, `pss_pass_exam`, `pss_pass_start`,
+    /// `pss_pass_scrub_pause`, `pss_pass_scrub_spent_paused`,
+    /// `pss_pass_issued`, `pss_issued`.
+    ///
+    /// The MVP tracks only the on-disk fields (C `scn_phys`): there is a
+    /// single pass and no separate issued/repair counter, so the pass fields
+    /// are filled from the same counters — `pss_issued`/`pss_pass_exam`/
+    /// `pss_pass_issued` reflect `examined` (every examined byte had its read
+    /// I/O issued), and `pss_pass_start` is the scan start time. This is the
+    /// surface the `zpool status` renderer diffs against C.
+    #[must_use]
+    pub fn pool_scan_stat(&self) -> [u64; 15] {
+        [
+            self.func,           // pss_func
+            self.state.as_u64(), // pss_state
+            self.start_time,     // pss_start_time
+            self.end_time,       // pss_end_time
+            self.to_examine,     // pss_to_examine
+            self.examined,       // pss_examined
+            self.skipped,        // pss_skipped
+            self.processed,      // pss_processed
+            self.errors,         // pss_errors
+            self.examined,       // pss_pass_exam
+            self.start_time,     // pss_pass_start
+            0,                   // pss_pass_scrub_pause
+            0,                   // pss_pass_scrub_spent_paused
+            self.examined,       // pss_pass_issued
+            self.examined,       // pss_issued
+        ]
+    }
+
     // -- Persistence seam (K7-D6) -----------------------------------------
 
     /// Serialize into the on-disk record (C `scn_phys`). `scn_queue_obj` is
@@ -717,6 +755,40 @@ mod tests {
         // zbookmark_phys_t: 4 x 8 = 32 bytes.
         assert_eq!(core::mem::size_of::<ZbookmarkPhys>(), 32);
         assert_eq!(core::mem::align_of::<ZbookmarkPhys>(), 8);
+    }
+
+    #[test]
+    fn pool_scan_stat_array_matches_c_layout() {
+        // The `zpool status` surface (C `pool_scan_stat_t`, the first 15
+        // `pss_*` fields) must be in C field order — the renderer reads it by
+        // those indices (K7-8).
+        let mut s = DslScan::new(POOL_SCAN_SCRUB, 100);
+        s.set_start_time(1_000);
+        s.set_to_examine(4_096);
+        s.visit(Zbookmark::ZERO, 1_024, false); // examined
+        s.visit(Zbookmark::ZERO, 512, true); // skipped
+        s.record_processed(256); // processed
+        s.record_error(); // errors = 1
+        s.finish(); // → DSS_FINISHED
+        s.set_end_time(1_300);
+
+        let arr = s.pool_scan_stat();
+        assert_eq!(arr.len(), 15);
+        assert_eq!(arr[0], POOL_SCAN_SCRUB, "pss_func");
+        assert_eq!(arr[1], DslScanState::Finished.as_u64(), "pss_state");
+        assert_eq!(arr[2], 1_000, "pss_start_time");
+        assert_eq!(arr[3], 1_300, "pss_end_time");
+        assert_eq!(arr[4], 4_096, "pss_to_examine");
+        assert_eq!(arr[5], 1_024, "pss_examined");
+        assert_eq!(arr[6], 512, "pss_skipped");
+        assert_eq!(arr[7], 256, "pss_processed");
+        assert_eq!(arr[8], 1, "pss_errors");
+        assert_eq!(arr[9], 1_024, "pss_pass_exam (= examined)");
+        assert_eq!(arr[10], 1_000, "pss_pass_start (= start)");
+        assert_eq!(arr[11], 0, "pss_pass_scrub_pause");
+        assert_eq!(arr[12], 0, "pss_pass_scrub_spent_paused");
+        assert_eq!(arr[13], 1_024, "pss_pass_issued (= examined)");
+        assert_eq!(arr[14], 1_024, "pss_issued (= examined)");
     }
 
     #[test]

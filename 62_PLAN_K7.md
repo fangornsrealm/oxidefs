@@ -599,6 +599,44 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.8 Status population + wait + render (K7-8)
 
+- **Status (2026-10-01):** DONE and code-complete: the `zpool status` scan
+  surface is populated and rendered. **Plumbing** — `DslScan::pool_scan_stat()`
+  (`dsl/scan.rs`) and `Spa::pool_scan_stat()` (`spa/mod.rs`) expose the C
+  `pool_scan_stat_t` first-15 array in field order (pass/issued fields filled
+  from `examined` — the MVP is single-pass); `SpaPool::status()`
+  (`spa_engine.rs`) emits it as `scan_stats` in the config nvlist (`None` →
+  no key, matching C `spa_scan_get_stats` → `ENOENT`). **Render** — `pool.rs`
+  gains `render_scan_block()` between the status-reason block and `config:`,
+  plus pure-`no_std` time helpers `secs_to_dhms()` and `fmt_ctime()` (Hinnant
+  `civil_from_days`). Terminal states (`DSS_FINISHED` / `DSS_CANCELED`) render
+  byte-exact to C; the in-progress block mirrors C's structure but omits the
+  per-pass rate/estimate lines (no pass clock in the `no_std` MVP). **Leaf
+  overlay** — `push_vdev_row` now threads the root's `scan_stats` through the
+  recursion and, for a healthy leaf while the root is `DSS_SCANNING`, appends
+  `(resilvering)` (resilver) / `(repairing)` (scrub) / `(awaiting resilver)`
+  per C `zpool_main.c:3124-3139` (driven by the leaf's `vs_scan_processed` /
+  `vs_resilver_deferred`). **Key design findings:** the renderer reads the
+  `pool_scan_stat_t` nvlist array — **not** the `ZpoolScrubStat` ioctl surface
+  — because `DslScan::status()` collapses `Finished`/`Canceled` →
+  `zs_state=0`, but the array preserves `DSS_FINISHED`/`DSS_CANCELED`; and
+  **"RESILVERING" is a scan-derived leaf display overlay, not a
+  `vdev_state_t` value** (the 8-state `vdev_state_to_name` mapping is
+  unchanged). **Scope note:** the MVP engine synthesizes `healthy_stats()` with
+  `vs_scan_processed`/`vs_resilver_deferred` = 0, so the overlay is inert
+  against engine-synthesized status; it is exercised by renderer-level tests
+  and would fire on a real/C-read scanning pool. **Tests:** `oxidefs-user`
+  28/28 (was 18 before K7-8; +6 core `k78_secs_to_dhms_matches_c`,
+  `k78_fmt_ctime_matches_c`, `k78_no_scan_stats_prints_no_scan_block`,
+  `k78_render_scan_block_scanning_halfway`,
+  `k78_render_scan_block_finished_with_one_error`,
+  `k78_render_scan_block_resilver_finished`; +4 overlay
+  `k78_leaf_overlay_resilvering` / `_repairing` / `_awaiting_resilver` /
+  `_absent_when_scan_finished`); `oxidefs-zfs` 956/956 (was 955; +1
+  `pool_scan_stat_array_matches_c_layout`); `oxidefs-fuse` 182/182 (unchanged).
+  `cargo check -p oxidefs-zfs --features no_std` clean; clippy clean on all
+  edited regions (the 5 pre-existing `dmu/` `panicking_overflow_checks` lints
+  are a newer-toolchain artifact, not K7-8).
+
 - **C reference:** `zpool status` scrub block text (`cmd/zpool/zpool_main.c`
   `zpool_do_scrub` :8526 / the status printer; `lib/libzfs/libzfs_vdev.c`
   `pool_status_update` for the `psc_*` fields); `zfs_ioctl.c:4691
