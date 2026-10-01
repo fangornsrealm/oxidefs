@@ -50,7 +50,7 @@
 | Scan state constants — `POOL_SCAN_SCRUB/RESILVER/ERRORSCRUB`, `DSS_NONE/SCANNING/FINISHED/CANCELED/ERRORSCRUBBING`, `PSS_FUNC..PSS_ISSUED` indices | present (mirrors C `sys/zfs_ioctl.h`) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L146-258) |
 | `vdev_state_to_name` | present with 8 states; **no** `REPAIRING` / `RESILVERING` / `REPLACING` names (C `vdev.h` `vdev_state_t` has them) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L273-283) |
 | `render_pool_status` | present (config tree + capacity); **no scrub block** (C `zpool status` prints a "scan" section with state/Start/End/Operation/Progress/Total/Errors) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L465+) |
-| `Dtl` (Device Teardown List — the "which ranges need resilvering" set) | **counter stub only**: `unreplicated_bytes: u64`, `add_range(size)` saturating add, `need_resilver(_)` = counter > 0. C is a **range set** (`vdev_rebuild_phys_t` in `include/sys/vdev_rebuild.h`; membership tests in `dsl_scan_need_resilver`, `dsl_scan.c:3769`) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L393-408) |
+| `Dtl` (Device Teardown List — the "which ranges need resilvering" set) | **DONE (K7-1, `55ab3d9`)**: now a sorted, coalesced half-open interval set (`add_range(start,end)`, `need_resilver(start,end)` overlap test, `clear_range`, `full_range`, `size_bytes`, ...), 6 unit tests | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L390-520); seam `vdev/mirror.rs` (L158-166) |
 | `Vdev` flat pre-order table (root idx 0; `children`/`parent`/`top` = `NonZeroU64` internal ids); `VdevKind::{Disk,File,Mirror,Missing,Replacing,Top,…}`; `VdevState` (8 states, no resilvering/replacing) | present; `Replacing` kind exists, unused by any code path | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` |
 | `mirror_io_start` — correctable-error + DTL path (a failed leg on a healthy mirror records DTL + returns the good copy) | present (the repair-visibility seam K7-3 hangs off) | `oxidefs/crates/oxidefs-zfs/src/vdev/mirror.rs` |
 | `vdev_config_generate` / `vdev_config_sync` / `vdev_mos_config_generate` / `vdev_label_init` / `vdev_label_clear` / `vdev_uberblock_load` + `Uberblock` (even/odd label protocol, `ub_rootbp`, slot ring) | present (K2/K8a) — the config-sync machinery `add`/`attach` must reuse | `oxidefs/crates/oxidefs-zfs/src/vdev/label.rs` |
@@ -166,6 +166,20 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.1 DTL range set + vdev state machine (K7-1)
 
+- **Status (2026-10-01):** Part 1 (DTL range set) is DONE and committed
+  (`55ab3d9`). `Dtl` is now a sorted, coalesced half-open interval set
+  (`add_range(start,end)` merges overlapping/adjacent, `need_resilver(start,end)`
+  is the overlap test, `clear_range` excises/splits, `full_range(size)`,
+  `size_bytes()`, `is_empty()`, `range_count()`, `ranges()`); `mirror_io_start`
+  records the real `[offset, offset+size)` asize interval on the
+  correctable-error path. 6 unit tests in `vdev/mod.rs` cover single/merge,
+  order-independence, overlap semantics, full-range, clear splits, and size
+  summing. Parts 2-3 (RESILVERING/REPLACING/REPAIRING in `VdevState`, the
+  `vdev_mirror_state_change` transition table, and `vdev_state_to_name`) are
+  DEFERRED pending a call: this checkout's C `vdev_state_t` is the old 8-state
+  enum (no RESILVERING/REPAIRING/REPLACING), and the `VdevState` invariant is
+  "match C exactly" (ABI-stable), so adding those states would invent ABI
+  values absent from the reference.
 - **C reference:** `include/sys/vdev_rebuild.h` (`vdev_rebuild_phys_t` —
   the DTL range layout), `dsl_scan.c:3769 dsl_scan_need_resilver` (range
   membership semantics), `vdev.h` `vdev_state_t` (`VDEV_STATE_RESILVERING` /
