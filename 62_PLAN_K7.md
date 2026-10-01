@@ -421,6 +421,41 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.5 `vdev attach` / rebuild — single → mirror + resilver (K7-5)
 
+- **Status (2026-10-01):** DONE (single→mirror + resilver MVP) and
+  committed (`a0522af`): `Spa::vdev_attach(path, kind, dev, psize, time)
+  -> OxideResult<()>` in `spa/mod.rs` — attaches a fresh Disk or File leg
+  to an existing single-leaf top, transforming it into a 2-leg mirror, then
+  synchronously resilvers the fresh leg from the source leg (a physical byte
+  copy, one block at a time, via the MOS object/bptree walk); the fresh leg's
+  DTL is set to `full_range(data_region_size)` before the copy and cleared to
+  empty after; the config nvlist + `guid_sum` are recomputed bottom-up and
+  committed to all legs via `self.sync(time)`. New
+  `resilver_block` + `pub fn resilver_blocks(source, dest, base, txg, blocks,
+  dtl) -> Result<usize, ZioError>` in `dsl/scrub.rs` (per-block:
+  `leg_read_verify` the source, write physical bytes to dest with
+  `ZioPriority::Rebuild` + `IO_REPAIR|SELF_HEAL|RESILVER`; skips
+  holes/embedded and already-cleared DTL ranges). C-parity refusals:
+  non-leaf target → `Error::NotSupported` (C `!vdev_op_leaf → ENOTSUP`);
+  in-use or duplicate device → `Error::AlreadyExists`; fresh leg smaller
+  than source → `Error::NoSpaceLeft`. Three acceptance tests in
+  `spa::tests`: `vdev_attach_single_to_mirror_resilvers_the_new_leg` (4-vdev
+  table, mirror with 2 Healthy legs, DTL empty, byte-identical MOS blocks on
+  both legs, `used_space`/`data_region_size` unchanged, dataset intact,
+  export → re-import shows the mirror),
+  `vdev_attach_refuses_a_non_leaf_target` (mirror top → `NotSupported`),
+  and `vdev_attach_refuses_in_use_and_duplicate` (→ `AlreadyExists`);
+  one unit test in `dsl::scrub`:
+  `resilver_copies_the_good_leg_byte_exact_to_the_fresh_leg`.
+  `cargo test -p oxidefs-zfs` green (952/952, was 948; +4).
+  **Scope decision:** the MVP is **synchronous** — the entire resilver runs
+  in one call before returning; per-txg slicing, crash-consistent DTL
+  resumption, and mid-resilver write fan-out are deferred to K7-6 (scan hook
+  into `Spa::sync`). The fresh leg is a cold replica kept current by future
+  scrubs, not yet wired into the write path. Attaching to an existing mirror
+  (multi-leg) is refused per C (`!vdev_op_leaf`). No `VdevKind::Replacing`
+  node is used — the plain 2-leg mirror is simpler, re-importable, and
+  tracked by the child's DTL + state.
+
 - **C reference:** `zfs_ioctl.c:2137 zfs_ioc_vdev_attach` →
   `vdev_rebuild.c:1028 vdev_rebuild`; `include/sys/vdev_rebuild.h`
   (`vdev_rebuild` API: `vdev_rebuild_stop_wait` / `_restart` /
@@ -685,7 +720,7 @@ from).
 | **A→B write gap (K9 G3)** — repair writes / metaslab growth / MOS rewrite on foreign geometry may hit the missing slot/meta-dnode maintenance | the A→B interop half is explicitly `SKIPPED (K9-G3)` (gate 4); B→A (the direction K8a unblocked) carries the interop signal; interop findings are filed against K7-D3, not "fixed" ad hoc |
 | **Status text byte parity** — C's scrub block (state/Start/End/Operation/Elapsed/Scan/Progress/Total/Errors) is diffed by the harness | capture C fixtures at harness build time and pin them (`tests/parity/fixtures/`); K7-8 unit tests diff against the fixtures; `vdev_state_to_name` additions are table-driven (K7-1) |
 | **Repair I/O bypassing DMU/ARC** — `zio_write_phys` with `IO_REPAIR\|SELF_HEAL` writes the bad leg directly; a mistake here corrupts the good leg or the label region | the repair path is confined to the scan's per-block step (K7-3) and only ever targets the *failing* leg's DVA (checksum-verified against the good leg first); acceptance: the corrupted-leg test asserts good-leg bytes unchanged; the existing `read_of_corrupted_block_is_bad_checksum` test keeps guarding the detection side |
-| **`replacing` vdev config encoding** — the mirror-with-replacing-child tree must encode identically to C's (C keeps it in the rebuild ZAP + config tree); a drift shows up only at C import | the K7-5 config tree is built through `vdev_config_generate` with the new `replacing` node kind; the B→A import leg of P09 is the oracle; the A→B leg (K9-G3) is the second |
+| **`replacing` vdev config encoding** — C uses a `replacing` child node in the config tree during rebuild; a drift shows up only at C import | K7-5 MVP uses a plain 2-leg mirror (no `replacing` node), built through `vdev_config_generate` — simpler and re-importable; the full `replacing` path is deferred to K7-6; B→A import leg of P09 remains the oracle |
 | **K5/K6 not green** — the gate assumes a working dataset lifecycle + send/recv | sequencing (§6) runs K7 engine work first (independent), defers only the gate; K7-D1/D2 tracked in §3, not silently assumed |
 
 ---
