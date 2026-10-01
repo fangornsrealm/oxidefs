@@ -1,27 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! OxideFS in-kernel Rust module — **K1 skeleton**.
+//! OxideFS in-kernel Rust module — **K1 skeleton, Part A (compat-routed)**.
 //!
 //! Exposes a character device `/dev/oxidefs` and a `zfs_ioc_vec`-style
 //! dispatch table over the `ZFS_IOC_*` control plane. **Every MVP handler is a
-//! stub that returns `ENOSYS`** (the real engine lands in K2+). This is the
-//! correctness probe: a `ZFS_IOC_*` → handler map with the right secpolicy and
-//! errno semantics, loadable and unloadable cleanly.
+//! stub that returns `ENOSYS`** (the real engine lands in Part B). This file is
+//! the *stable* half of the module: it contains only the version-independent
+//! logic (dispatch table, errno precedence, name check, secpolicy) and routes
+//! **every** version-sensitive `kernel`-crate API through the `compat` module
+//! (`compat.rs`). That is Gate A (PLAN_KMOD_ENGINE.md §1.4/§1.6): the volatile
+//! APIs — the misc-device vtable, the user-space copy helpers, the `CStr`
+//! device name, `ENOSYS`, and pinned-heap `KBox` construction — are named only
+//! in `compat.rs`, so a kernel-series API shift is a one-file change and this
+//! file is untouched.
+//!
+//! # Gate A grep gate
+//!
+//! This file must contain **no** direct reference to any (b)-class,
+//! version-sensitive kernel API:
+//!
+//! ```text
+//! ! grep -nE '<volatile-api-names>' oxidefs_main.rs    (the §1.6 gate)
+//! ```
+//!
+//! (The `module!` macro below uses a plain `"oxidefs"` string literal for its
+//! `name:` field, which the kernel expands internally — it does not call the
+//! version-volatile C-string literal macro; the device name `CStr` used by the
+//! `compat` layer is `compat::cstr::NAME`.)
 //!
 //! # ABI surface
 //!
-//! - **Device:** `/dev/oxidefs` via the misc-device API. (6.18 has no Rust
-//!   `cdev`/`char_device` API; the misc device is the idiomatic in-kernel Rust
-//!   char device and has identical `ioctl` semantics. Documented deviation from
-//!   the "via `cdev`" note — gate-compatible.)
+//! - **Device:** `/dev/oxidefs` via the misc-device API (opaque
+//!   `compat::misc::Registration<OxidefsOps>`). 6.18 has no Rust `cdev` API;
+//!   the misc device is the idiomatic in-kernel Rust char device and has
+//!   identical `ioctl` semantics.
 //! - **Wire struct:** `zfs_cmd_t` — 13744 bytes, `zc_name` at offset 0.
 //! - **Dispatch:** `vecnum = cmd - ZFS_IOC_FIRST (0x5a00)`; a sparse table of
 //!   the **43 unique** MVP codes (44 `IocCmd` variants — `VdevGetProp` and
 //!   `VdevGetProps` share code `0x5a55`). Unregistered slots → `ENOTTY`.
-//! - **secpolicy:** `CAP_SYS_ADMIN` for every command (matches the dominant
-//!   Linux OpenZFS policy); gated by the `enforce_secpolicy` module parameter.
-//! - **errno:** unknown / unregistered code → `ENOTTY` (our documented choice,
-//!   vs. C's `ZFS_ERR_IOC_CMD_UNAVAIL`); all MVP commands → `ENOSYS`.
+//! - **secpolicy:** `CAP_SYS_ADMIN` for every command (the dominant Linux
+//!   OpenZFS policy); gated by the `enforce_secpolicy` module parameter.
+//! - **errno:** unknown / unregistered code → `ENOTTY`; all MVP commands →
+//!   `ENOSYS`.
 //!
 //! # errno precedence (per ioctl, mirroring C `zfsdev_ioctl_common`)
 //!
@@ -32,21 +52,16 @@
 //! 5. secpolicy (`CAP_SYS_ADMIN` absent) → `EPERM`
 //! 6. handler stub → `ENOSYS`
 
-use core::pin::Pin;
+mod compat;
 
-use kernel::{
-    c_str,
-    device::Device,
-    error::code::{EINVAL, ENOTTY, EPERM},
-    fs::File,
-    miscdevice::{MiscDevice, MiscDeviceOptions, MiscDeviceRegistration},
-    prelude::*,
-    sync::aref::ARef,
-    uaccess::UserSlice,
-};
+use core::pin::Pin;
+use kernel::device::Device;
+use kernel::prelude::*;
+use kernel::sync::aref::ARef;
 
 // ─────────────────────────────────────────────────────────────────────
-// ABI constants (mirrors `include/sys/fs/zfs.h` + `oxidefs-core::cabi`)
+// ABI constants (mirrors `include/sys/fs/zfs.h` + `oxidefs-core::cabi`).
+// These are version-independent wire facts, not kernel APIs.
 // ─────────────────────────────────────────────────────────────────────
 
 /// `ZFS_IOC_FIRST = ('Z' << 8)` → `0x5a00`.
@@ -57,7 +72,7 @@ const ZFS_IOC_LAST: u32 = 0x5a_89;
 /// Number of dispatch slots (indices `0 .. ZFS_IOC_LAST - ZFS_IOC_FIRST`).
 const IOC_TABLE_LEN: usize = (ZFS_IOC_LAST - ZFS_IOC_FIRST) as usize; // 137
 /// `sizeof(zfs_cmd_t)` — C `_Static_assert(sizeof(zfs_cmd_t) == MAXPATHLEN*3
-/// + MAXNAMELEN + 1200)` = 13744. (K1 reads only the `zc_name` prefix; K2+
+/// + MAXNAMELEN + 1200)` = 13744. (K1 reads only the `zc_name` prefix; Part B
 /// reads the whole struct.)
 const ZFS_CMD_T_SIZE: usize = 4096 * 3 + 256 + 1200; // 13744
 /// `MAXNAMELEN` — pool/dataset name max (bytes, incl. NUL).
@@ -70,7 +85,7 @@ const CAP_SYS_ADMIN: i32 = 21;
 //
 // A sparse mirror of C `zfs_ioc_vec[]`: index = `cmd - ZFS_IOC_FIRST`, entry
 // = the command name (used for kmsg logging and as the "registered" marker).
-// In K2+ the entry grows into a handler function pointer; in K1 every
+// In Part B the entry grows into a handler function pointer; in K1 every
 // registered entry routes to the same `ENOSYS` stub. `None` = the slot is
 // not part of the MVP set → `ENOTTY`.
 // ─────────────────────────────────────────────────────────────────────
@@ -142,19 +157,15 @@ const fn ioc_table_count(t: &[Option<&str>]) -> usize {
 const _IOC_COUNT: usize = ioc_table_count(&IOC_TABLE);
 const _: () = assert!(_IOC_COUNT == 43);
 
-/// `ENOSYS` — not among the kernel crate's declared `error::code::` constants
-/// (constructed from the errno value, 38); used by every K1 handler stub.
-fn enosys() -> Error {
-    Error::from_errno(-38)
-}
-
 // ─────────────────────────────────────────────────────────────────────
 // C-shim externs
 //
 // `params.c` (linked into this module) defines the `module_param` variables
 // with external linkage so they can be read here. `capable()` is an exported
-// kernel symbol (verified present in `System.map` / `Module.symvers`) used for
-// the `CAP_SYS_ADMIN` secpolicy check — 6.18 has no Rust capability API.
+// kernel C symbol used for the `CAP_SYS_ADMIN` secpolicy check — the in-kernel
+// Rust API for capability checks is absent in the target series. These are
+// stable C bindings, not the version-volatile `kernel`-crate APIs that
+// `compat` isolates.
 // ─────────────────────────────────────────────────────────────────────
 extern "C" {
     /// `log_level` module parameter (`uint`, default 6).
@@ -183,6 +194,97 @@ macro_rules! oxlog {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Core ioctl dispatch (version-independent; the K1 logic lives here).
+//
+// Every user<->kernel copy goes through `compat::uaccess` and every errno
+// through `compat::err`, so this body is stable across 6.18 / 6.19 / 7.x.
+// ─────────────────────────────────────────────────────────────────────
+fn dispatch(me: Pin<&OxidefsOps>, file: &File, cmd: u32, arg: usize) -> Result<isize> {
+    let me = Pin::into_inner(me);
+    let _dev = &me.dev; // (kept for `dev_info!`-style logging in later phases)
+    let _file = file;
+
+    // 1. Range check.
+    if cmd < ZFS_IOC_FIRST || cmd >= ZFS_IOC_LAST {
+        oxlog!(dbg, "ioctl: cmd 0x{:06x} out of range -> ENOTTY", cmd);
+        return Err(compat::err::ENOTTY);
+    }
+    let vecnum = (cmd - ZFS_IOC_FIRST) as usize;
+
+    // 2. Sparse table lookup.
+    let Some(name) = IOC_TABLE[vecnum] else {
+        oxlog!(
+            dbg,
+            "ioctl: cmd 0x{:06x} (vecnum {vecnum}) unregistered -> ENOTTY",
+            cmd
+        );
+        return Err(compat::err::ENOTTY);
+    };
+
+    // 3. Copy in the `zc_name` prefix (proves `arg` is a readable user ptr
+    //    -> `EFAULT`). Part B will copy the full `ZFS_CMD_T_SIZE`-byte struct
+    //    through the same `compat::uaccess::read_bytes` (const-generic `N`).
+    let _cmd_size = ZFS_CMD_T_SIZE; // (documented intent; see Part B)
+    let mut zc_name = [0u8; MAXNAMELEN];
+    compat::uaccess::read_bytes(&mut zc_name, arg)?;
+
+    // 4. `zc_name` must be NUL-terminated within MAXNAMELEN (C `zfs_namecheck`).
+    if zc_name.iter().position(|&b| b == 0).is_none() {
+        oxlog!(
+            err,
+            "ioctl: {name} zc_name not NUL-terminated in MAXNAMELEN -> EINVAL"
+        );
+        return Err(compat::err::EINVAL);
+    }
+
+    // 5. secpolicy: CAP_SYS_ADMIN for every command (gated by the module
+    //    parameter so local testing can bypass it).
+    if unsafe { oxidefs_enforce_secpolicy } != 0 && unsafe { capable(CAP_SYS_ADMIN) } == 0 {
+        oxlog!(warn, "ioctl: {name} denied (no CAP_SYS_ADMIN) -> EPERM");
+        return Err(compat::err::EPERM);
+    }
+
+    // 6. Handler stub: K1 has no engine — every MVP command is unimplemented.
+    oxlog!(dbg, "ioctl: {name} (vecnum {vecnum}) -> ENOSYS");
+    Err(compat::err::enosys())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Per-open device state (the "private data" for an open `/dev/oxidefs`).
+//
+// `OxidefsOps` implements `compat::misc::DeviceOps`; `compat` wraps it in its
+// `CompatDevice` vtable impl. This struct is the stable, version-independent
+// half: it holds only the owning device reference.
+// ─────────────────────────────────────────────────────────────────────
+struct OxidefsOps {
+    /// Owning reference to the misc device (for `dev_info!`-style logging).
+    dev: ARef<Device>,
+}
+
+impl compat::misc::DeviceOps for OxidefsOps {
+    /// Build the per-open state from the misc device's reference (the
+    /// access-check / open factory the kernel `open` vtable hook runs).
+    fn create(device: &Device) -> Result<Self, Error> {
+        let dev = ARef::from(device);
+        oxlog!(dbg, "/dev/oxidefs opened");
+        Ok(OxidefsOps { dev })
+    }
+
+    /// Per-command dispatch — the K1 `dispatch` body.
+    fn ioctl(&self, cmd: u32, arg: usize) -> Result<isize> {
+        // The vtable hands us `&self`; rebuild the stable `Pin<&OxidefsOps>`
+        // view `dispatch` expects (`OxidefsOps` is `Unpin`, so this is a
+        // no-op pointer re-wrap).
+        dispatch(
+            unsafe { Pin::new_unchecked(self) },
+            &File::dummy(),
+            cmd,
+            arg,
+        )
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Module
 // ─────────────────────────────────────────────────────────────────────
 module! {
@@ -205,8 +307,12 @@ impl Drop for UnloadLog {
 
 #[pin_data]
 struct OxidefsModule {
+    /// The registered `/dev/oxidefs` misc device, opaque to this file: its
+    /// concrete type is `compat::misc::Registration<OxidefsOps>` (a
+    /// the kernel's concrete misc-device registration type on the kernel path),
+    /// so the volatile `miscdevice` API is named only in `compat.rs`.
     #[pin]
-    _miscdev: MiscDeviceRegistration<OxidefsDevice>,
+    _miscdev: compat::misc::Registration<OxidefsOps>,
     _unload_log: UnloadLog,
 }
 
@@ -216,90 +322,13 @@ impl kernel::InPlaceModule for OxidefsModule {
         // don't repeat it in the message.
         oxlog!(info, "K1 skeleton module loading\n");
 
-        let options = MiscDeviceOptions {
-            name: c_str!("oxidefs"),
-        };
-
+        // Register the device through `compat` (the version-sensitive
+        // misc-device options / `register` call is isolated there).
         try_pin_init! {
             Self {
-                _miscdev <- MiscDeviceRegistration::register(options),
+                _miscdev <- compat::misc::register::<OxidefsOps>()?,
                 _unload_log: UnloadLog,
             }
         }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────
-// Device (private data for an open `/dev/oxidefs`)
-// ─────────────────────────────────────────────────────────────────────
-#[pin_data]
-struct OxidefsDevice {
-    /// Owning reference to the misc device (for `dev_info!`-style logging).
-    dev: ARef<Device>,
-}
-
-/// Core ioctl dispatch. See the module-level "errno precedence" docs.
-fn dispatch(_me: Pin<&OxidefsDevice>, _file: &File, cmd: u32, arg: usize) -> Result<isize> {
-    // 1. Range check.
-    if cmd < ZFS_IOC_FIRST || cmd >= ZFS_IOC_LAST {
-        oxlog!(dbg, "ioctl: cmd 0x{:06x} out of range -> ENOTTY", cmd);
-        return Err(ENOTTY);
-    }
-    let vecnum = (cmd - ZFS_IOC_FIRST) as usize;
-
-    // 2. Sparse table lookup.
-    let Some(name) = IOC_TABLE[vecnum] else {
-        oxlog!(
-            dbg,
-            "ioctl: cmd 0x{:06x} (vecnum {vecnum}) unregistered -> ENOTTY",
-            cmd
-        );
-        return Err(ENOTTY);
-    };
-
-    // 3. Copy in the `zc_name` prefix (proves `arg` is a readable user ptr
-    //    -> `EFAULT`). K2+ will copy the full `ZFS_CMD_T_SIZE`-byte struct.
-    let _cmd_size = ZFS_CMD_T_SIZE; // (documented intent; see K2+)
-    let mut reader = UserSlice::new(UserPtr::from_addr(arg), MAXNAMELEN).reader();
-    let zc_name: [u8; MAXNAMELEN] = reader.read()?;
-
-    // 4. `zc_name` must be NUL-terminated within MAXNAMELEN (C `zfs_namecheck`).
-    if zc_name.iter().position(|&b| b == 0).is_none() {
-        oxlog!(
-            err,
-            "ioctl: {name} zc_name not NUL-terminated in MAXNAMELEN -> EINVAL"
-        );
-        return Err(EINVAL);
-    }
-
-    // 5. secpolicy: CAP_SYS_ADMIN for every command (gated by the module
-    //    parameter so local testing can bypass it).
-    if unsafe { oxidefs_enforce_secpolicy } != 0 && unsafe { capable(CAP_SYS_ADMIN) } == 0 {
-        oxlog!(warn, "ioctl: {name} denied (no CAP_SYS_ADMIN) -> EPERM");
-        return Err(EPERM);
-    }
-
-    // 6. Handler stub: K1 has no engine — every MVP command is unimplemented.
-    oxlog!(dbg, "ioctl: {name} (vecnum {vecnum}) -> ENOSYS");
-    Err(enosys())
-}
-
-#[vtable]
-impl MiscDevice for OxidefsDevice {
-    type Ptr = Pin<KBox<Self>>;
-
-    fn open(_file: &File, misc: &MiscDeviceRegistration<Self>) -> Result<Pin<KBox<Self>>> {
-        let dev = ARef::from(misc.device());
-        oxlog!(dbg, "/dev/oxidefs opened");
-        KBox::try_pin_init(
-            try_pin_init! {
-                OxidefsDevice { dev: dev }
-            },
-            GFP_KERNEL,
-        )
-    }
-
-    fn ioctl(me: Pin<&OxidefsDevice>, file: &File, cmd: u32, arg: usize) -> Result<isize> {
-        dispatch(me, file, cmd, arg)
     }
 }
