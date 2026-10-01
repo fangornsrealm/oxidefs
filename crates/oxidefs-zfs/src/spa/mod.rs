@@ -927,6 +927,178 @@ impl Spa {
         dsl_result.and(labels_result)
     }
 
+    /// Add a new top-level vdev to the pool (C `spa_vdev_add` →
+    /// `vdev_create`): a single disk/file leaf, or a mirror of several, becomes
+    /// a **new child of the root** (a new vdev top). The pool's config is
+    /// regenerated to carry the new top, the new leaves' labels are
+    /// initialized, and the identity (the config + the uberblock with the
+    /// **recomputed** `ub_guid_sum`) is committed to every leaf by the
+    /// following sync.
+    ///
+    /// # MVP scope (config / identity)
+    ///
+    /// This single-address-space architecture (the DMU/DSL layers address the
+    /// pool as one contiguous `[0, data_region_size)`, the DVA's `vdev` field
+    /// is always 0, and the space allocator is one global `MetaslabGroup`)
+    /// cannot yet give an added top its **own** allocatable space — that
+    /// requires the DVA vdev-id routing + per-top metaslabs C uses, which is
+    /// out of scope here. K7-4 therefore commits the new top to the pool's
+    /// **config / identity**: it appears in the config (`vdev_tree`), in
+    /// [`Self::status`], in the uberblock's `ub_guid_sum`, and survives export
+    /// → re-import. It is **not** yet wired into the pool's allocatable space,
+    /// and its leaves start unpopulated (a scrub, K7-5, would replicate them).
+    /// The existing data is untouched (the I/O path is unchanged).
+    ///
+    /// Mirrors the C crash-consistent order: the new leaves' labels are
+    /// initialized, then the config + uberblock (the new identity) are synced
+    /// to **every** leaf (C `vdev_config_sync`), so a crash never leaves a pool
+    /// whose identity references a vdev its labels do not carry.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — no devices;
+    /// - [`Error::NotSupported`] — a leaf kind other than disk / file;
+    /// - [`Error::AlreadyExists`] — a device is passed twice, is already in the
+    ///   pool, or already carries a pool label (C `vdev_add`'s EBUSY duplicate
+    ///   / in-use checks);
+    /// - the mapped ZIO error on a label write.
+    pub fn vdev_add(
+        &mut self,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        if leaves.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        for (_, kind, _, _) in &leaves {
+            if !matches!(kind, VdevKind::Disk | VdevKind::File) {
+                return Err(Error::NotSupported);
+            }
+        }
+
+        // In-call duplicate legs (C: the same device twice in one add is
+        // refused) — against each other and against the pool's existing legs.
+        let new_arcs: Vec<&Arc<dyn BlockIo>> = leaves.iter().map(|l| &l.2).collect();
+        for i in 0..new_arcs.len() {
+            for j in (i + 1)..new_arcs.len() {
+                if Arc::ptr_eq(new_arcs[i], new_arcs[j]) {
+                    return Err(Error::AlreadyExists); // C: EBUSY
+                }
+            }
+            for existing in self.devices.iter().flatten() {
+                if Arc::ptr_eq(new_arcs[i], existing) {
+                    return Err(Error::AlreadyExists); // C: EBUSY
+                }
+            }
+        }
+
+        // Per-leaf in-use check (C `vdev_inuse`): the device already carries a
+        // pool label (it belongs to a pool).
+        for (_, _, dev, psize) in &leaves {
+            if vdev_label_read_best_config(dev.as_ref(), *psize)
+                .map_err(zio_err)?
+                .is_some()
+            {
+                return Err(Error::AlreadyExists); // C: EBUSY
+            }
+        }
+
+        // ── Build the new top vdev + its leaves (a new child of the root) ──
+        // The new top's index in the *final* table (root(0) + existing(1..len)
+        // + new entries), and its internal id (index + 1).
+        let top_index = self.vdevs.len();
+        let root_id = NonZeroU64::try_from(1).expect("constant fits");
+        let top_id = NonZeroU64::try_from(top_index as u64 + 1).expect("vdev id fits");
+
+        let mut new_vdevs: Vec<Vdev> = Vec::new();
+        let mut new_devices: Vec<Option<Arc<dyn BlockIo>>> = Vec::new();
+        let mut new_psizes: Vec<u64> = Vec::new();
+
+        if leaves.len() == 1 {
+            let (path, kind, dev, psize) = &leaves[0];
+            let mut leaf = new_leaf(*kind, path, guid_from_seed(path, top_index as u64))?;
+            // Single-disk add: the leaf is its own vdev top (C `vd == vdev_top`).
+            leaf.top = Some(top_id);
+            leaf.parent = Some(root_id);
+            new_vdevs.push(leaf);
+            new_devices.push(Some(Arc::clone(dev)));
+            new_psizes.push(*psize);
+        } else {
+            let mut mirror = Vdev::new_mirror()?;
+            mirror.guid = guid_from_seed(&self.name, top_index as u64);
+            mirror.top = Some(top_id); // the mirror is its own top
+            mirror.parent = Some(root_id);
+            new_vdevs.push(mirror);
+            new_devices.push(None);
+            new_psizes.push(0);
+            for (path, kind, dev, psize) in &leaves {
+                let index = top_index + new_vdevs.len();
+                let mut leaf = new_leaf(*kind, path, guid_from_seed(path, index as u64))?;
+                leaf.top = Some(top_id);
+                leaf.parent = Some(top_id);
+                new_vdevs.push(leaf);
+                new_devices.push(Some(Arc::clone(dev)));
+                new_psizes.push(*psize);
+            }
+            let children = (top_index + 1..top_index + new_vdevs.len())
+                .map(|i| NonZeroU64::try_from(i as u64 + 1).expect("vdev id fits"))
+                .collect();
+            new_vdevs[0].children = children;
+        }
+
+        // ── Append to the pool's table (the new top is a new child of the root)
+        self.vdevs.extend(new_vdevs);
+        self.devices.extend(new_devices);
+        self.psizes.extend(new_psizes);
+        self.vdevs[0].children.push(top_id);
+
+        // ── guid sums, bottom-up (C `vdev->vdev_guid_sum` — the parity trap:
+        //    the root's sum grows with the new top, and the uberblock's
+        //    `ub_guid_sum` must match the rebuilt tree on every re-import).
+        for i in (0..self.vdevs.len()).rev() {
+            let mut sum = self.vdevs[i].guid;
+            for &c in &self.vdevs[i].children {
+                sum = sum.wrapping_add(self.vdevs[c.get() as usize - 1].guid_sum);
+            }
+            self.vdevs[i].guid_sum = sum;
+        }
+
+        // ── Open the new vdevs (children before parents) ─────────────
+        for i in (top_index..self.vdevs.len()).rev() {
+            vdev_open(&self.vdevs[i], self.psizes[i])?;
+        }
+        propagate_ashift(&self.vdevs);
+        propagate_asize(&self.vdevs);
+
+        // ── The new leaves' labels (C `vdev_label_init`), then the identity
+        //    (config + uberblock with the new guid sum) is synced to every
+        //    leaf by the following sync (C `vdev_config_sync`).
+        let txg_number = self.txg.lock().ensure_open_txg();
+        let template = Uberblock::new();
+        let config = vdev_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            txg_number,
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+        );
+        for i in top_index..self.vdevs.len() {
+            if let Some(dev) = &self.devices[i] {
+                vdev_label_init(dev.as_ref(), self.psizes[i], &config, &template)
+                    .map_err(zio_err)?;
+            }
+        }
+
+        // Commit the identity to every leaf (config + uberblock, new guid sum).
+        self.sync(time)
+    }
+
     /// Export the pool (C `spa_export` → `spa_export_common` → the final
     /// `spa_unload` label sync): commit the data layers for the current
     /// txg (C `txg_wait_synced`), write the config labels with
@@ -2672,5 +2844,179 @@ mod tests {
 
         let imported = Spa::import(vec![("flush".to_string(), dev, PSIZE)]).unwrap();
         assert!(imported.dsl().dataset_by_name("flush/data").is_some());
+    }
+
+    // -- K7-4: vdev add (config / identity MVP) -----------------------------
+
+    #[test]
+    fn vdev_add_single_and_mirror_updates_config_identity() {
+        // A single-disk pool with data (a dataset + a sync).
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let dev2 = dev_arc(MemDevice::new(PSIZE));
+        let dev3 = dev_arc(MemDevice::new(PSIZE));
+
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        let used_before = spa.used_space();
+        let data_region_before = spa.data_region_size;
+        assert_eq!(spa.vdevs[0].children.len(), 1, "one top after create");
+
+        // ── Add a single-disk top ──────────────────────────────────────
+        spa.vdev_add(
+            vec![("add1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE)],
+            &FixedTime(T1),
+        )
+        .unwrap();
+        assert_eq!(spa.vdevs.len(), 3, "root + original disk + new disk");
+        assert_eq!(
+            spa.vdevs[0].children.len(),
+            2,
+            "two tops after the single add"
+        );
+        assert!(matches!(spa.vdevs[2].kind, VdevKind::Disk));
+        assert_eq!(
+            spa.vdevs[2].top,
+            Some(NonZeroU64::try_from(3).unwrap()),
+            "the new disk is its own top"
+        );
+        assert_eq!(
+            spa.vdevs[2].parent,
+            Some(NonZeroU64::try_from(1).unwrap()),
+            "child of the root"
+        );
+
+        // ── Add a mirror top ───────────────────────────────────────────
+        spa.vdev_add(
+            vec![
+                ("add2".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
+                ("add3".to_string(), VdevKind::Disk, dev3.clone(), PSIZE),
+            ],
+            &FixedTime(T1),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.vdevs.len(),
+            6,
+            "root + 2 disk tops + mirror + 2 mirror legs"
+        );
+        assert!(matches!(spa.vdevs[3].kind, VdevKind::Mirror));
+        assert_eq!(spa.vdevs[3].children.len(), 2, "the mirror has 2 legs");
+        assert_eq!(spa.vdevs[0].children.len(), 3, "three tops after both adds");
+
+        // ── The guid_sum formula (the parity trap), pinned on the real tree:
+        //    root = root.guid + Σ tops; each top = its guid + Σ children.
+        assert_eq!(
+            spa.vdevs[0].guid_sum,
+            spa.vdevs[0]
+                .guid
+                .wrapping_add(spa.vdevs[1].guid_sum)
+                .wrapping_add(spa.vdevs[2].guid_sum)
+                .wrapping_add(spa.vdevs[3].guid_sum),
+            "root guid_sum = root.guid + the three tops' sums"
+        );
+        assert_eq!(
+            spa.vdevs[3].guid_sum,
+            spa.vdevs[3]
+                .guid
+                .wrapping_add(spa.vdevs[4].guid_sum)
+                .wrapping_add(spa.vdevs[5].guid_sum),
+            "mirror guid_sum = mirror.guid + its two legs' sums"
+        );
+
+        // ── status() shows the three tops ──────────────────────────────
+        let status = spa.status();
+        let tree = status.get_nvlist("vdev_tree").expect("vdev_tree");
+        assert_eq!(
+            tree.get_string("type"),
+            Some("root"),
+            "multi-top config: the tree is the root"
+        );
+        let tops = tree.get_nvlist_array("children").expect("tops");
+        assert_eq!(tops.len(), 3, "status shows three tops");
+        assert!(tops.iter().any(|t| t.get_string("type") == Some("disk")));
+        assert!(tops.iter().any(|t| t.get_string("type") == Some("mirror")));
+
+        // ── The on-disk config (a C reader's view) carries the same tree.
+        let cfg = vdev_label_read_best_config(dev0.as_ref(), PSIZE)
+            .unwrap()
+            .unwrap();
+        let tree = cfg.get_nvlist("vdev_tree").expect("vdev_tree");
+        assert_eq!(tree.get_string("type"), Some("root"));
+        let tops = tree.get_nvlist_array("children").expect("tops");
+        assert_eq!(tops.len(), 3);
+
+        // ── The existing data is untouched (the I/O path is unchanged) ──
+        assert_eq!(spa.used_space(), used_before, "used space unchanged");
+        assert_eq!(
+            spa.data_region_size, data_region_before,
+            "the address space is unchanged"
+        );
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Export → re-import: the identity carries the new tops ──────
+        spa.export(false).unwrap();
+        drop(spa);
+        let imported = Spa::import(vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("add1".to_string(), dev1, PSIZE),
+            ("add2".to_string(), dev2, PSIZE),
+            ("add3".to_string(), dev3, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(
+            imported.vdevs[0].children.len(),
+            3,
+            "three tops after re-import"
+        );
+        assert_eq!(
+            imported.used_space(),
+            used_before,
+            "data intact after re-import"
+        );
+        assert!(imported.dsl().dataset_by_name("tank/data").is_some());
+    }
+
+    #[test]
+    fn vdev_add_refuses_in_use_and_duplicate() {
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        // A device already in the pool is refused (C `vdev_add` EBUSY).
+        let err = spa
+            .vdev_add(
+                vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+                &FixedTime(T1),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::AlreadyExists));
+
+        // A device passed twice in one add is refused (C EBUSY duplicate).
+        let err = spa
+            .vdev_add(
+                vec![
+                    ("dup".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+                    ("dup".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+                ],
+                &FixedTime(T1),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::AlreadyExists));
     }
 }
