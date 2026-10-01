@@ -236,6 +236,39 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.2 The scan engine — `dsl_scan` port (K7-2)
 
+- **Status (2026-10-01):** The **core is DONE** and committed: new
+  `oxidefs/crates/oxidefs-zfs/src/dsl/scan.rs` (+ `dsl/mod.rs` declaration
+  and re-exports), 14 unit tests, `cargo test --workspace` green
+  (oxidefs-zfs 935/935) and the `no_std` check clean. What it provides:
+  - `DslScanState` - C `dsl_scan_state_t` (5 values, `as_u64` /
+    `from_u64` round-trip verified).
+  - `DdtBookmark` (32 B), `ZbookmarkPhys` (32 B) and `DslScanPhys` -
+    byte-for-byte mirrors of C `dsl_scan_phys_t` (24 u64 = 192 B,
+    `SCAN_PHYS_NUMINTS` = 24; layout test asserts size/align).
+  - `DslScan` - the in-memory state + stats machine: `new(func, txg_start)`
+    (state = Scanning, TXG window `[txg_start, txg_start]`),
+    `setup_sync(txg)` (widens `scn_max_txg`/`scn_cur_max_txg`, C
+    `dsl_scan_setup_sync`; no-op once terminal),
+    `advance_cur_min_txg(txg)`, `set_start_time`/`set_end_time` (the
+    machine is clock-free - `no_std`), `visit(bm, size, hole)` (hole ->
+    `scn_skipped`, else `scn_examined`, cursor advances; C
+    `dsl_scan_visitbp`), `set_to_examine(bytes)`, `record_processed(bytes)`
+    / `record_error()` (the K7-3 repair folds), `finish()` / `cancel()`
+    (terminal states are absorbing), `pct()` (= `min(100,
+    (examined+skipped)*100/to_examine)`, 0 when nothing to examine),
+    flag get/set/clear with only `DSL_SCAN_FLAGS_MASK` persisted (C keeps
+    `DSF_SCRUB_PAUSED` in-memory), `status() -> ZpoolScrubStat`
+    (`zs_state`: RESILVER scanning -> 4, SCRUB/ERRORSCRUB scanning -> 3,
+    other scanning -> 1, terminal/none -> 0 idle; byte counters, txgs,
+    times, pct), and `to_phys()`/`from_phys()` (the K7-D6 persistence seam;
+    unknown `scn_state` degrades to `DSS_NONE`).
+  - **Left for K7-3:** the per-txg traversal (`dsl_scan_recurse` /
+    `dsl_scan_visitdnode` over the dnode/objset iteration target) and the
+    per-leg physical read/repair I/O (`scan_io_queue_read/_write`), whose
+    results fold into `record_processed`/`record_error`; the DDT scrub
+    phase (the `scn_ddt_class_max`/`scn_ddt_bookmark` fields are carried
+    through losslessly, unused by the MVP paths).
+
 - **C reference:** `module/zfs/dsl_scan.c` — `dsl_scan_init` :478,
   `dsl_scan_sync_state` :807, `dsl_scan_setup_check` :854,
   `dsl_scan_setup_sync` :868, `dsl_scan` (common start) :992,
@@ -243,8 +276,10 @@ lands in *this repo*, and the unit test that must exist when it's done.
   `dsl_scan_visitdnode` :2335, `dsl_scan_visitbp` :2364,
   `dsl_scan_sync` :4354; state/cursor layout in
   `include/sys/dsl_scan.h` (`dsl_scan_phys_t`).
-- **State today:** nothing scan-shaped exists. The iteration target is
-  ready: dnode `top_level()`/`block(level,blkid)`/`level_maxblkid()`/
+- **State today:** the K7-2 **core** (above) is in
+  `oxidefs-zfs/src/dsl/scan.rs`; nothing else scan-shaped exists yet -
+  no traversal, no per-leg I/O (K7-3), no engine verb (K7-7), no status
+  population (K7-8). The iteration target is ready: dnode `top_level()`/`block(level,blkid)`/`level_maxblkid()`/
   `get_next_blkid()`/`max_offset()` (`dmu/dnode.rs`), `objset::next_object`
   (`dmu/objset.rs`); the per-txg hook is ready: `DslPool::{sync_task,
   early_sync_task}` (`dsl/synctask.rs`); the stats sink is ready:
