@@ -23,8 +23,10 @@
 //! reproducible across runs.
 
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidefs_core::cabi::{DMU_BACKUP_FEATURE_RESUMING, DMU_OST_ZFS};
 use oxidefs_core::{Error, OxideResult, Txg};
@@ -56,6 +58,17 @@ pub const ARC_TARGET: u64 = 64 << 20;
 
 /// The fixed "current time" (seconds) for deterministic creation records.
 pub const FIXED_NOW: u64 = 1_700_000_000;
+
+/// The wall-clock "current time" (seconds since 1970) — used for records that
+/// C ZFS stamps with `time(NULL)`: a user hold (C `zfs hold` stores the moment
+/// it was taken, and `zfs holds` prints it back).
+#[must_use]
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(FIXED_NOW)
+}
 
 // ─────────────────────────────────────────────────────────────────────
 // Engine root + pool registry
@@ -148,6 +161,19 @@ pub struct PoolInfo {
     pub free: u64,
     /// Available (allocatable) space (bytes).
     pub available: u64,
+}
+
+/// K5 §8 D15 — the outcome of a recursive snapshot (C `zfs snapshot -r`):
+/// success, or the snapshots that already existed (all-or-nothing — nothing
+/// was created when these exist).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecursiveSnapshot {
+    /// Every node's snapshot was created (C: silent success, rc 0).
+    Created,
+    /// One or more nodes already carried the snapshot — **nothing was
+    /// created**; the names are in tree order (head first, then
+    /// descendants), as C reports them.
+    AlreadyExists(Vec<String>),
 }
 
 impl Pool {
@@ -579,6 +605,45 @@ impl Pool {
         self.pool.snapshot(head, tag, txg).map(|_| ())
     }
 
+    /// K5 §8 D15 — `zfs snapshot -r <head>@<tag>`: create `head@tag` and
+    /// `child@tag` for every descendant filesystem (C `zfs_snapshot`
+    /// recursive: `zfs_snapshot_cb` head + `zfs_iter_filesystems_v2`
+    /// descendants → one `zfs_snapshot_nvl` batch).
+    ///
+    /// **All-or-nothing, all errors reported**: the check phase collects
+    /// every node that already carries the snapshot; if any exist, C prints
+    /// `cannot create snapshot '<name>': dataset already exists` for **each**
+    /// of them (tree order) and creates **nothing** — surfaced here as
+    /// [`RecursiveSnapshot::AlreadyExists`] (a first-error-wins
+    /// [`Error::AlreadyExists`] would drop the rest).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the head is missing (C: `cannot open
+    ///   '<head>': dataset does not exist`, before any creation);
+    /// - [`Error::QuotaExceeded`] / [`Error::NoSpaceLeft`] — the space gate;
+    /// - the mapped ZIO error on a write failure.
+    pub fn snapshot_recursive(
+        &mut self,
+        head: &str,
+        tag: &str,
+        txg: Txg,
+    ) -> OxideResult<RecursiveSnapshot> {
+        let nodes = self.pool.descendants_of(head)?;
+        let existing: Vec<String> = nodes
+            .iter()
+            .filter(|n| self.pool.dataset_by_name(&format!("{n}@{tag}")).is_some())
+            .map(|n| format!("{n}@{tag}"))
+            .collect();
+        if !existing.is_empty() {
+            return Ok(RecursiveSnapshot::AlreadyExists(existing));
+        }
+        for n in &nodes {
+            self.pool.snapshot(n, tag, txg)?;
+        }
+        Ok(RecursiveSnapshot::Created)
+    }
+
     /// Clone a snapshot into a new writable dataset (C `zfs clone
     /// <head>@<tag> <target>`).
     ///
@@ -652,7 +717,7 @@ impl Pool {
     /// - [`Error::NotFound`] — the snapshot case (MVP: datasets only).
     pub fn hold(&mut self, name: &str, tag: &str, txg: Txg) -> OxideResult<()> {
         let dsobj = self.dataset_dsobj(name)?;
-        user_hold(&mut self.pool, dsobj, tag, FIXED_NOW, txg)
+        user_hold(&mut self.pool, dsobj, tag, now_secs(), txg)
     }
 
     /// Release a user hold (C `zfs release <tag> <pool>/<name>`).
@@ -674,6 +739,54 @@ impl Pool {
     pub fn holds(&self, name: &str) -> OxideResult<Vec<DslUserHold>> {
         let dsobj = self.dataset_dsobj(name)?;
         user_get_holds(&self.pool, dsobj)
+    }
+
+    /// K5 §8 D14 — `zfs holds [-r] <head>@<snap>`: the holds on the named
+    /// head snapshot and, when `recursive`, on every descendant
+    /// `child@<snap>` that exists — head first, then the descendants in name
+    /// order (C `zfs_do_holds` → `zfs_for_each` + `holds_callback`).
+    ///
+    /// The head-existence discriminator mirrors C `zfs_for_each`: the
+    /// non-recursive path opens `head@snap` (missing → [`Error::DatasetNotFound`]);
+    /// the recursive path opens the *head* (missing → [`Error::DatasetNotFound`])
+    /// and otherwise collects from the descendants — an empty collection is a
+    /// **success** (C rc 0, `no datasets available`), not an error.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `snap_name` is not a `head@snap` form;
+    /// - [`Error::DatasetNotFound`] — the head (recursive) or the
+    ///   `head@snap` snapshot (non-recursive) does not exist.
+    #[must_use]
+    pub fn holds_on(
+        &self,
+        snap_name: &str,
+        recursive: bool,
+    ) -> OxideResult<Vec<(String, Vec<DslUserHold>)>> {
+        let (head, snap) = snap_name.split_once('@').ok_or(Error::InvalidArgument)?;
+        let full_head = self.pool.resolve_name(head)?;
+        if !recursive {
+            let full = format!("{full_head}@{snap}");
+            let ds = self
+                .pool
+                .dataset_by_name(&full)
+                .ok_or(Error::DatasetNotFound)?;
+            let holds = user_get_holds(&self.pool, ds.dsobj)?;
+            return Ok(vec![(full, holds)]);
+        }
+        // Recursive: `descendants_of` is the head-existence check (C
+        // `zfs_for_each` opens the truncated head); a missing head is
+        // `DatasetNotFound`, a present head with no `@snap` node is `Ok([])`.
+        let fs_list = self.pool.descendants_of(&full_head)?;
+        let mut rows = Vec::new();
+        for fs in fs_list {
+            let full = format!("{fs}@{snap}");
+            if let Some(ds) = self.pool.dataset_by_name(&full) {
+                let holds = user_get_holds(&self.pool, ds.dsobj)?;
+                rows.push((full, holds));
+            }
+        }
+        Ok(rows)
     }
 
     /// K5 §8 D12 — `zfs hold -r <tag> <head>@<snap>`: hold `tag` on the head
@@ -701,7 +814,7 @@ impl Pool {
         if dsobjs.is_empty() {
             return Err(Error::DatasetNotFound);
         }
-        user_hold_many(&mut self.pool, &dsobjs, tag, FIXED_NOW, txg)
+        user_hold_many(&mut self.pool, &dsobjs, tag, now_secs(), txg)
     }
 
     /// K5 §8 D13 — `zfs release -r <tag> <head>@<snap>`: release `tag` from
@@ -1007,6 +1120,85 @@ pub fn zpl_mount(root: &Path, name: &str, txg: Txg) -> OxideResult<Zfs> {
         BlockIoExecutor::new(Box::new(io)),
         txg,
     )
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// `zfs holds` rendering (C `print_holds`, zfs_main.c)
+// ─────────────────────────────────────────────────────────────────────
+
+/// K5 §8 D14 — render `zfs holds` rows exactly like C `print_holds`
+/// (zfs_main.c): non-scripted output pads the `NAME`/`TAG` columns to the
+/// longest name / tag (+2 spaces between columns) and shows a locale
+/// `strftime("%a %b %e %H:%M %Y")` timestamp; scripted (`-H`) is
+/// tab-separated with no padding; parsable (`-p`) shows the epoch seconds.
+/// An empty row set yields the zero-width header (`NAME  TAG  TIMESTAMP`).
+#[must_use]
+pub fn holds_stdout(rows: &[(String, Vec<DslUserHold>)], scripted: bool, parsable: bool) -> String {
+    let mut nwidth: usize = 0;
+    let mut tagwidth: usize = 0;
+    for (name, holds) in rows {
+        nwidth = nwidth.max(name.len());
+        for h in holds {
+            tagwidth = tagwidth.max(h.tag.len());
+        }
+    }
+    let mut out = String::new();
+    if !scripted {
+        out.push_str(&format!(
+            "{:<w$}  {:<tw$}  TIMESTAMP\n",
+            "NAME",
+            "TAG",
+            w = nwidth,
+            tw = tagwidth
+        ));
+    }
+    for (name, holds) in rows {
+        for h in holds {
+            let ts = if parsable {
+                h.time.to_string()
+            } else {
+                hold_timestamp(h.time)
+            };
+            if scripted {
+                out.push_str(&format!("{}\t{}\t{}\n", name, h.tag, ts));
+            } else {
+                out.push_str(&format!(
+                    "{:<w$}  {:<tw$}  {}\n",
+                    name,
+                    h.tag,
+                    ts,
+                    w = nwidth,
+                    tw = tagwidth
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// C `print_holds`'s non-parsable timestamp: `strftime("%a %b %e %H:%M %Y",
+/// localtime_r(&t))` — locale-aware, so it is run through libc to match C
+/// byte-for-byte. `setlocale(LC_ALL, "")` first adopts the environment locale
+/// (as real `zfs` does in `main`) so `%a`/`%b` are not pinned to the
+/// process-default "C" (English) locale.
+fn hold_timestamp(epoch: u64) -> String {
+    unsafe {
+        libc::setlocale(libc::LC_ALL, CString::new("").unwrap().as_ptr());
+        let t = libc::time_t::try_from(epoch).unwrap_or(0);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
+        let fmt = CString::new("%a %b %e %H:%M %Y").unwrap();
+        let mut buf = [0u8; 64];
+        let n = libc::strftime(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            fmt.as_ptr(),
+            &tm,
+        );
+        String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+    }
 }
 
 /// Resolve a `/`-separated path relative to the dataset root to a zoid

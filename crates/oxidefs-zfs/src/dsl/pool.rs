@@ -2925,27 +2925,6 @@ impl DslPool {
         Ok(snap_dsobj)
     }
 
-    /// K5 §8 D15 — `zfs snapshot -r <head>@<tag>`: snapshot the head and every
-    /// descendant filesystem (C `zfs_snapshot` recursive — one `zfs_snapshot_nvl`
-    /// nvlist → one batched ioctl). **First-error-wins** (C reports the first
-    /// per-name failure; a missing child snapshot is not an error — only the
-    /// head is required to exist, and `descendants_of` enforces that).
-    ///
-    /// # Errors
-    ///
-    /// The first of: [`Error::InvalidArgument`] (a bad tag/name),
-    /// [`Error::DatasetNotFound`] (the head is missing),
-    /// [`Error::NotSupported`] (a head is itself a snapshot),
-    /// [`Error::AlreadyExists`] (a snapshot already exists),
-    /// [`Error::QuotaExceeded`] / [`Error::NoSpaceLeft`] (the space gate).
-    pub fn snapshot_recursive(&mut self, head_name: &str, tag: &str, txg: Txg) -> OxideResult<()> {
-        let heads = self.descendants_of(head_name)?;
-        for head in &heads {
-            self.snapshot(head, tag, txg)?;
-        }
-        Ok(())
-    }
-
     /// The OLD name-ZAP layout's snapshot record (C `dsl_dataset_create_sync`
     /// over `dp_names`): one MOS object, block 0 = the combined header, then
     /// the name-map entry (C durability order: record before name).

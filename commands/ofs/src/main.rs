@@ -132,6 +132,11 @@ enum Command {
 
     /// Create one or more snapshots.
     Snapshot {
+        /// Recursive: the head and every descendant filesystem get the
+        /// snapshot (C `zfs snapshot -r`).
+        #[arg(short, long)]
+        recursive: bool,
+
         /// Datasets to snapshot (may be a single name or several).
         names: Vec<String>,
 
@@ -237,6 +242,27 @@ enum Command {
         /// (C `zfs release -r`).
         #[arg(short = 'r', long = "recursive")]
         recursive: bool,
+    },
+
+    /// List the user holds on a snapshot (C `zfs holds [-rHp] <snap>`).
+    Holds {
+        /// The snapshot whose holds are listed (e.g. `tank/data@s1`).
+        #[arg(value_name = "SNAPSHOT")]
+        snap: String,
+
+        /// Recurse: also list the holds on every descendant `child@<snapname>`
+        /// that exists (C `zfs holds -r`).
+        #[arg(short = 'r', long = "recursive")]
+        recursive: bool,
+
+        /// Scripted mode: elide the header and separate columns by tabs
+        /// (C `zfs holds -H`).
+        #[arg(short = 'H')]
+        scripted: bool,
+
+        /// Show the timestamp in parsable (epoch) form (C `zfs holds -p`).
+        #[arg(short = 'p')]
+        parsable: bool,
     },
 
     /// Drive the ZPL file-system I/O surface (engine mode, `OFS_ROOT`).
@@ -446,9 +472,17 @@ fn run(cli: &Cli) -> Result<()> {
             cli.json,
             cli.mount.as_deref(),
         ),
-        Command::Snapshot { names, name } => {
-            cmd_snapshot(names, name.as_deref(), cli.json, cli.mount.as_deref())
-        }
+        Command::Snapshot {
+            names,
+            name,
+            recursive,
+        } => cmd_snapshot(
+            names,
+            *recursive,
+            name.as_deref(),
+            cli.json,
+            cli.mount.as_deref(),
+        ),
         Command::Clone { snapshot, clone } => {
             cmd_clone(snapshot, clone, cli.json, cli.mount.as_deref())
         }
@@ -497,6 +531,12 @@ fn run(cli: &Cli) -> Result<()> {
             dataset,
             recursive,
         } => cmd_release(tag, dataset, *recursive),
+        Command::Holds {
+            snap,
+            recursive,
+            scripted,
+            parsable,
+        } => cmd_holds(snap, *recursive, *scripted, *parsable),
         Command::Fs { op } => cmd_fs(op),
     }
 }
@@ -1549,6 +1589,84 @@ fn cmd_release(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
     Ok(())
 }
 
+/// List the user holds on a snapshot (C `zfs holds [-rHp] <snap>`) — engine
+/// mode only.
+///
+/// C `zfs_do_holds` order: (1) the `@`-delimited check — a non-snapshot
+/// argument is `'<x>' is not a snapshot` (rc 1); (2) `zfs_for_each` collects
+/// the holds — a missing head reads `cannot open '<name>': dataset does not
+/// exist` (rc 1); (3) the rows are printed (C `print_holds`); (4) an empty
+/// collection prints `no datasets available` (stderr). Every error case is rc
+/// 1, except the recursive "head exists but no node carries the snapshot" case
+/// (C `zfs_for_each` over a present head succeeds → rc 0).
+fn cmd_holds(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: holds is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    // C `zfs_do_holds`: the `@` check precedes any open (C `strchr`).
+    if snap.split_once('@').is_none() {
+        eprintln!("'{snap}' is not a snapshot");
+        print!(
+            "{}",
+            oxidefs_fuse::engine::holds_stdout(&[], scripted, parsable)
+        );
+        eprintln!("no datasets available");
+        std::process::exit(1);
+    }
+    let head = snap.split_once('@').map(|(h, _)| h).unwrap();
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = head.split('/').next().unwrap_or(head);
+    let pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(p) => p,
+        Err(_) => {
+            // The pool (hence the head) is missing — C `zfs_for_each` →
+            // `cannot open '<name>': dataset does not exist`.
+            let name = if recursive { head } else { snap };
+            eprintln!("cannot open '{name}': dataset does not exist");
+            print!(
+                "{}",
+                oxidefs_fuse::engine::holds_stdout(&[], scripted, parsable)
+            );
+            eprintln!("no datasets available");
+            std::process::exit(1);
+        }
+    };
+    match pool.holds_on(snap, recursive) {
+        Ok(rows) => {
+            print!(
+                "{}",
+                oxidefs_fuse::engine::holds_stdout(&rows, scripted, parsable)
+            );
+            if rows.is_empty() {
+                // Recursive: the head exists but no node has `@snap` — C
+                // `zfs_for_each` succeeded (rc 0) with an empty collection.
+                // (Non-recursive can't reach here: it either returns one row
+                // or errored above.)
+                eprintln!("no datasets available");
+                return Ok(());
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if matches!(e, Error::DatasetNotFound) {
+                // Head missing (recursive) or `head@snap` missing
+                // (non-recursive) — C names the truncated head for `-r`.
+                let name = if recursive { head } else { snap };
+                eprintln!("cannot open '{name}': dataset does not exist");
+            } else {
+                eprintln!("{}", oxidefs_fuse::engine::error_message("holds", snap, &e));
+            }
+            print!(
+                "{}",
+                oxidefs_fuse::engine::holds_stdout(&[], scripted, parsable)
+            );
+            eprintln!("no datasets available");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// K5 §8 D12 — the recursive-hold error text (C `zfs hold -r` /
 /// `zfs_hold_nvl`), distinct from the shared `error_message` (which maps
 /// `AlreadyExists` → "dataset already exists" — correct for create/clone, but
@@ -1838,6 +1956,7 @@ const SNAPSHOT_USAGE: &str = "usage:\n\tsnapshot [-r] [-o property=value] ... <f
 
 fn cmd_snapshot(
     names: &[String],
+    recursive: bool,
     tag: Option<&str>,
     json: bool,
     mount: Option<&str>,
@@ -1878,6 +1997,86 @@ fn cmd_snapshot(
     // name (C syntax); `--name` is the CLI fallback.
     if engine_mode() {
         let root = oxidefs_fuse::engine::default_root();
+        if recursive {
+            // C `zfs snapshot -r <head>@<tag>`: the head and every
+            // descendant filesystem gets `@<tag>` (C `zfs_snapshot_cb` +
+            // `zfs_iter_filesystems_v2` → one `zfs_snapshot_nvl` batch).
+            // All-or-nothing, **all** per-node EEXIST errors reported
+            // (tree order, head first), then `no snapshots were created`
+            // (C `zfs_do_snapshot`, stderr, rc 1; `-r` sets
+            // `multiple_snaps`). MVP: a single head (C accepts several
+            // names, each a head).
+            let n = &names[0];
+            let (head, tag_part) = match n.split_once('@') {
+                Some((h, t)) if !t.is_empty() => (h, t),
+                _ => match tag {
+                    Some(t) if !t.is_empty() => (n.as_str(), t),
+                    _ => {
+                        // C: no `head@tag` name → usage, rc 2.
+                        eprintln!("{SNAPSHOT_USAGE}");
+                        std::process::exit(2);
+                    }
+                },
+            };
+            let pool_name = head.split('/').next().unwrap_or(head);
+            let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+                Ok(p) => p,
+                Err(_) => {
+                    // C: the head (or its pool) is missing →
+                    // cannot-open + usage, rc 2.
+                    eprintln!("cannot open '{head}': dataset does not exist");
+                    eprintln!("{SNAPSHOT_USAGE}");
+                    std::process::exit(2);
+                }
+            };
+            if pool.dataset(head).is_none() {
+                // C `zfs_open` in the argv loop: a missing head is
+                // cannot-open + usage, rc 2 — checked BEFORE the name
+                // validation (probed: `pp/ghost@a@b` reports the open
+                // error, not the invalid-name one).
+                eprintln!("cannot open '{head}': dataset does not exist");
+                eprintln!("{SNAPSHOT_USAGE}");
+                std::process::exit(2);
+            }
+            if n.matches('@').count() >= 2 {
+                // C `zfs_validate_name` (EZFS_INVALIDNAME) — and, because
+                // `-r` set `multiple_snaps`, the trailing `no snapshots
+                // were created` (probed byte-exact).
+                eprintln!(
+                    "cannot create snapshot '{n}': multiple '@' and/or '#' delimiters in name"
+                );
+                eprintln!("no snapshots were created");
+                std::process::exit(1);
+            }
+            match pool.snapshot_recursive(head, tag_part, Txg::MINIMUM) {
+                Ok(oxidefs_fuse::engine::RecursiveSnapshot::Created) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&desc)?);
+                    }
+                    return Ok(());
+                }
+                Ok(oxidefs_fuse::engine::RecursiveSnapshot::AlreadyExists(snapshots)) => {
+                    for s in &snapshots {
+                        eprintln!("cannot create snapshot '{s}': dataset already exists");
+                    }
+                    eprintln!("no snapshots were created");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    let (msg, rc) = match e {
+                        Error::DatasetNotFound | Error::NotFound => {
+                            (format!("cannot open '{head}': dataset does not exist"), 2)
+                        }
+                        _ => (oxidefs_fuse::engine::error_message("snapshot", n, &e), 1),
+                    };
+                    eprintln!("{msg}");
+                    if rc == 2 {
+                        eprintln!("{SNAPSHOT_USAGE}");
+                    }
+                    std::process::exit(rc);
+                }
+            }
+        }
         for n in names {
             if n.matches('@').count() >= 2 {
                 eprintln!(
