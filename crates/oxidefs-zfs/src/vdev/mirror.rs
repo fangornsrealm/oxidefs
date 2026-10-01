@@ -155,9 +155,13 @@ pub fn mirror_io_start(
                 stats.correctable_errors += 1;
                 drop(stats);
 
-                // Record DTL entry (K7: needs resilver)
+                // Record the DTL range (K7: needs resilver) — the exact
+                // [offset, offset+size) asize interval so the scan can later
+                // re-issue it for the leg that failed.
                 let mut dtl = mirror.dtl.lock();
-                dtl.add_range(zio.size());
+                let off = zio.offset();
+                let size = zio.size();
+                dtl.add_range(off, off.saturating_add(size));
                 drop(dtl);
             }
         }

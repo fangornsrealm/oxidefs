@@ -387,24 +387,135 @@ pub struct VdevStats {
     pub fragmentation: u64,
 }
 
-/// Dirty Transaction Group list — tracks blocks written while a
-/// vdev was offline (for mirror unreplicated-space accounting).
-#[derive(Clone, Debug, Default)]
+/// A single half-open `[start, end)` byte range tracked by the DTL, in the
+/// top-level vdev's asize space (the offset the scan walks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DtlRange {
+    start: u64,
+    /// Exclusive upper bound.
+    end: u64,
+}
+
+/// Dirty Transaction Group list — the set of byte ranges written to a vdev
+/// while it was not participating in its mirror, i.e. the ranges that must be
+/// copied from a healthy leg when that vdev is resilvered (K7).
+///
+/// Rust port of C's per-vdev DTL (`vdev_t::vdev_dtl`, a `zfs_rangelist_t` /
+/// `zfs_range_tree_t`). A visited block needs resilvering iff its
+/// `[asize, asize+size)` interval **overlaps** a stored range (C
+/// `dsl_scan_need_resilver`). The set stays sorted by `start` and
+/// **coalesced** (no two stored ranges overlap or are adjacent), so a fresh
+/// child starts as one `[0, asize)` range and `add_range`/`clear_range`
+/// preserve the invariant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dtl {
-    // MVP: simple size counter for unreplicated bytes
-    pub unreplicated_bytes: u64,
+    ranges: Vec<DtlRange>,
 }
 
 impl Dtl {
-    /// Record that a range of bytes was written to this vdev while it
-    /// was not participating in the mirror (K7: needs resilver).
-    pub fn add_range(&mut self, size: u64) {
-        self.unreplicated_bytes = self.unreplicated_bytes.saturating_add(size);
+    /// Create an empty DTL (nothing needs resilvering).
+    pub fn new() -> Self {
+        Self { ranges: Vec::new() }
     }
 
-    /// Check if this vdev needs resilvering for the given block.
-    pub fn need_resilver(&self, _size: u64) -> bool {
-        self.unreplicated_bytes > 0
+    /// Record that the half-open range `[start, end)` was written to this vdev
+    /// while it was not participating in its mirror. Merges with any
+    /// overlapping or adjacent stored range to keep the set coalesced.
+    pub fn add_range(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return; // empty range: nothing to record
+        }
+        let mut lo = start;
+        let mut hi = end;
+        let mut out = Vec::with_capacity(self.ranges.len() + 1);
+        let mut placed = false;
+        for r in core::mem::take(&mut self.ranges) {
+            if placed {
+                out.push(r); // merged range already emitted; keep the rest
+            } else if r.end < start {
+                out.push(r); // strictly before (gap)
+            } else if r.start > end {
+                out.push(DtlRange { start: lo, end: hi });
+                placed = true;
+                out.push(r); // strictly after (gap)
+            } else {
+                lo = lo.min(r.start); // overlaps / is adjacent: absorb
+                hi = hi.max(r.end);
+            }
+        }
+        if !placed {
+            out.push(DtlRange { start: lo, end: hi });
+        }
+        self.ranges = out;
+    }
+
+    /// Check whether `[start, end)` needs resilvering, i.e. overlaps any
+    /// stored range (C `dsl_scan_need_resilver`).
+    pub fn need_resilver(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        self.ranges.iter().any(|r| r.end > start && r.start < end)
+    }
+
+    /// Remove the intersection of `[start, end)` from the stored ranges (C
+    /// `zfs_rangelist_excise`), splitting any stored range it crosses.
+    pub fn clear_range(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.ranges.len());
+        for r in core::mem::take(&mut self.ranges) {
+            if r.end <= start || r.start >= end {
+                out.push(r); // disjoint
+            } else {
+                if r.start < start {
+                    out.push(DtlRange {
+                        start: r.start,
+                        end: start,
+                    });
+                }
+                if r.end > end {
+                    out.push(DtlRange {
+                        start: end,
+                        end: r.end,
+                    });
+                }
+            }
+        }
+        self.ranges = out;
+    }
+
+    /// Mark the whole `[0, size)` device as needing resilvering — the DTL a
+    /// fresh (empty) child starts with, so the scan over-copies safely.
+    pub fn full_range(&mut self, size: u64) {
+        self.ranges.clear();
+        if size != 0 {
+            self.ranges.push(DtlRange {
+                start: 0,
+                end: size,
+            });
+        }
+    }
+
+    /// Total number of bytes covered by the stored ranges.
+    pub fn size_bytes(&self) -> u64 {
+        self.ranges.iter().map(|r| r.end - r.start).sum()
+    }
+
+    /// Whether the DTL is empty (nothing needs resilvering).
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// The number of stored (coalesced) ranges.
+    pub fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// The stored ranges in order, as `(start, end)` pairs (tests/diagnostics).
+    pub fn ranges(&self) -> Vec<(u64, u64)> {
+        self.ranges.iter().map(|r| (r.start, r.end)).collect()
     }
 }
 
@@ -910,5 +1021,144 @@ mod tests {
         assert_eq!(highbit64(4), 3);
         assert_eq!(highbit64(8), 4);
         assert_eq!(highbit64(u64::MAX), 64);
+    }
+
+    // -- K7-1 — DTL range set (C `zfs_rangelist` / `dsl_scan_need_resilver`) --
+
+    #[test]
+    fn dtl_add_range_single_and_merge() {
+        let mut d = Dtl::new();
+        d.add_range(100, 200);
+        assert_eq!(d.ranges(), vec![(100, 200)]);
+        assert_eq!(d.size_bytes(), 100);
+        assert!(!d.is_empty());
+
+        // Overlapping: [150, 250) absorbs into [100, 250).
+        d.add_range(150, 250);
+        assert_eq!(d.ranges(), vec![(100, 250)]);
+
+        // Contained: [120, 130) is already covered; unchanged.
+        d.add_range(120, 130);
+        assert_eq!(d.ranges(), vec![(100, 250)]);
+
+        // Adjacent: [250, 300) touches [100, 250) -> [100, 300).
+        d.add_range(250, 300);
+        assert_eq!(d.ranges(), vec![(100, 300)]);
+
+        // Disjoint before: [0, 50) is a separate range.
+        d.add_range(0, 50);
+        assert_eq!(d.ranges(), vec![(0, 50), (100, 300)]);
+
+        // Disjoint after: [400, 500) is a separate range.
+        d.add_range(400, 500);
+        assert_eq!(d.ranges(), vec![(0, 50), (100, 300), (400, 500)]);
+    }
+
+    #[test]
+    fn dtl_add_range_is_order_independent() {
+        let seqs: [&[(u64, u64)]; 2] = [
+            &[
+                (0, 50),
+                (100, 300),
+                (150, 250),
+                (250, 300),
+                (10, 20),
+                (400, 500),
+            ],
+            &[
+                (400, 500),
+                (10, 20),
+                (250, 300),
+                (150, 250),
+                (100, 300),
+                (0, 50),
+            ],
+        ];
+        let mut reference = Dtl::new();
+        for &(a, b) in seqs[0] {
+            reference.add_range(a, b);
+        }
+        let expected = reference.ranges();
+        for seq in seqs {
+            let mut d = Dtl::new();
+            for &(a, b) in seq {
+                d.add_range(a, b);
+            }
+            assert_eq!(
+                d.ranges(),
+                expected,
+                "coalesced result must be order-independent"
+            );
+        }
+    }
+
+    #[test]
+    fn dtl_need_resilver_overlap_semantics() {
+        let mut d = Dtl::new();
+        d.add_range(0, 50);
+        d.add_range(100, 300);
+        d.add_range(400, 500);
+
+        // Fully inside a stored range -> needs resilver.
+        assert!(d.need_resilver(150, 250));
+        assert!(d.need_resilver(0, 50));
+        // Partially overlapping (straddles the right edge of [100,300)).
+        assert!(d.need_resilver(290, 410));
+        // Adjacent in the gap [300,400) -> NO overlap (half-open).
+        assert!(!d.need_resilver(300, 400));
+        // Fully inside a gap -> no.
+        assert!(!d.need_resilver(50, 100));
+        // Zero-length -> never needs resilver.
+        assert!(!d.need_resilver(100, 100));
+    }
+
+    #[test]
+    fn dtl_full_range_covers_every_byte() {
+        let size = 1u64 << 40; // 1 TiB device
+        let mut d = Dtl::new();
+        d.full_range(size);
+        assert_eq!(d.ranges(), vec![(0, size)]);
+        assert_eq!(d.size_bytes(), size);
+        // Every possible block in the device needs resilvering.
+        assert!(d.need_resilver(0, 1));
+        assert!(d.need_resilver(size / 2, size / 2 + 512));
+        assert!(d.need_resilver(size - 4096, size));
+        // After clearing the whole range, nothing is left.
+        d.clear_range(0, size);
+        assert!(d.is_empty());
+        assert_eq!(d.size_bytes(), 0);
+    }
+
+    #[test]
+    fn dtl_clear_range_splits_and_excises() {
+        let mut d = Dtl::new();
+        d.full_range(1000);
+        assert_eq!(d.ranges(), vec![(0, 1000)]);
+
+        // Excise the middle -> two halves.
+        d.clear_range(300, 700);
+        assert_eq!(d.ranges(), vec![(0, 300), (700, 1000)]);
+        assert_eq!(d.size_bytes(), 600);
+        assert!(!d.need_resilver(350, 650));
+        assert!(d.need_resilver(100, 200));
+        assert!(d.need_resilver(800, 900));
+
+        // Clear one half entirely.
+        d.clear_range(0, 300);
+        assert_eq!(d.ranges(), vec![(700, 1000)]);
+
+        // Clear across the whole device -> empty.
+        d.clear_range(0, 1000);
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn dtl_size_bytes_sums_ranges() {
+        let mut d = Dtl::new();
+        d.add_range(0, 50);
+        d.add_range(100, 300);
+        d.add_range(400, 500);
+        assert_eq!(d.size_bytes(), 50 + 200 + 100);
+        assert_eq!(d.range_count(), 3);
     }
 }
