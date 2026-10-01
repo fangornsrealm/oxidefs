@@ -1557,7 +1557,11 @@ fn cmd_hold(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
         pool.hold(dataset, tag, Txg::MINIMUM)
     };
     if let Err(e) = result {
-        let msg = if recursive {
+        let msg = if matches!(e, Error::TagTooLong) {
+            // C `zfs_hold_nvl` E2BIG → `EZFS_TAGTOOLONG` (byte-pinned in S08;
+            // holds-only, so it is *not* the shared `error_message`).
+            format!("cannot hold snapshot '{dataset}': tag too long")
+        } else if recursive {
             hold_recursive_error(&pool, dataset, tag, &e)
         } else {
             oxidefs_fuse::engine::error_message("hold", dataset, &e)
@@ -1715,6 +1719,11 @@ fn hold_recursive_error(
     e: &Error,
 ) -> String {
     match e {
+        Error::TagTooLong => {
+            // C `zfs_hold_nvl` E2BIG → `EZFS_TAGTOOLONG` (the recursive
+            // check phase rejects it in the first node).
+            format!("cannot hold snapshot '{dataset}': tag too long")
+        }
         Error::AlreadyExists => {
             let name = pool
                 .first_held_recursive(dataset, tag)

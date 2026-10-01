@@ -513,6 +513,11 @@ length cap matching the on-disk tag field). Call it at the top of
 
 **Dependencies:** none (pure validation).
 
+**Status (done):** `validate_hold_tag` rejects an empty/`.`-prefixed tag
+(`InvalidArgument`) and a tag wider than 255 bytes (`TagTooLong`, C E2BIG →
+`tag too long`); the CLI prints the `tag too long` wording for the latter and
+the `.`-tag `usage` (rc 2) for the former. Gated by **S08**.
+
 #### D18 — hold-already errno + error-text parity
 
 **C:** holding a tag that already exists on a snapshot returns **EEXIST** →
@@ -537,6 +542,10 @@ libzfs_dataset.c).
 **Dependencies:** a new/mapped variant in `oxidefs_core::Error` (verify the
 existing `AlreadyExists` is distinct enough; if not, add `AlreadyHeld` in
 `oxidefs_core`).
+
+**Status (done):** the duplicate-tag branch maps to `Error::AlreadyExists`
+(EEXIST) → `cannot hold snapshot '<name>': tag already exists on this dataset`;
+`busy_message` (EBUSY) is kept only for the destroy-side gate. Gated by **S05**.
 
 ### 8.3 Dependencies that must land first (ordering)
 
@@ -573,7 +582,7 @@ objects.
 - **Unit** (`engine`, std build): `Pool::holds` / `holds_recursive` rows carry
   `(name, tag, time)`; the timestamp formatter matches `"%a %b %e %H:%M %Y"`
   for a fixed epoch (guard against `%e` space-padding).
-- **Integration** (`tests/parity/`, new IDs S04–S07 per §8.6):
+- **Integration** (`tests/parity/`, new IDs S04–S08 per §8.6):
   - **S04** `holds` listing: `zfs hold t snap` → `zfs holds -r snap` lists it
     with the same `NAME/TAG/TIMESTAMP` columns both backends; `-H -p` parsable
     form byte-matches.
@@ -589,6 +598,11 @@ objects.
     stay pinned); flag/name-level refusals byte-match; a clean snapshot is
     destroyed immediately. Reclaim nuance (C defers to a later txg) tracks
     to D5 and is **not** asserted.
+  - **S08** tag validation: `hold .t snap` is refused before the kernel with
+    the `.`-tag `usage` (rc 2, byte-exact, both backends); a 256-byte tag is
+    `tag too long` (E2BIG) and a 255-byte tag is accepted (oxide branch only —
+    the live C 256-byte probe wedged the kernel, so it is pinned out of the
+    zfs branch).
 
 ### 8.5 Extended unmet-dependency table (D12–D18)
 
@@ -617,6 +631,11 @@ objects.
    head + every descendant; **S07** defer destroy: `zfs destroy -d <snap>`
    bypasses the hold/clone gates (silent rc 0) while the plain-`destroy`
    refusals keep the pinned S03 wordings (reclaim nuance → D5, not asserted).
+7. **S08** tag validation: `hold .t <snap>` is refused with the `.`-tag
+   `usage` (rc 2, byte-exact) on both backends; on the oxide branch a
+   256-byte tag is `tag too long` (E2BIG) and a 255-byte tag is accepted
+   (the live C 256-byte probe wedged the kernel, so it is pinned out of the
+   zfs branch).
 
 These extend, not replace, the §4 S01–S03 gate. They are **not** gated on
 K8a (no OpenZFS-reads-OxideFS interop) — they run both backends + cross on an
@@ -624,7 +643,7 @@ OxideFS-created pool.
 
 ## 9. See also
 
-`PLAN_integration_test_harness.md` (S01–S03, plus the new **S04–S06** from §8.6),
+`PLAN_integration_test_harness.md` (S01–S03, plus the new **S04–S08** from §8.6),
 `PLAN_K4.md` (datasets it builds on), `PLAN_LAYER_07_dsl.md` (DSL design + the
 K5-deferred items; §4.4 is the userhold D03 surface extended by D12–D18),
 `PLAN_LAYER_04_dmu.md` (dnode/txg), `PLAN_K8.md` §2

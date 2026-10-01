@@ -66,11 +66,15 @@ pub fn busy_message(op: &str, name: &str) -> String {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`] — an empty tag, a `.`-prefixed tag, or a tag
-/// wider than 255 bytes.
+/// [`Error::InvalidArgument`] — an empty or `.`-prefixed tag (the reserved
+/// userref prefix); [`Error::TagTooLong`] — a tag wider than 255 bytes (C
+/// E2BIG → `EZFS_TAGTOOLONG`, rendered `tag too long`).
 pub fn validate_hold_tag(tag: &str) -> OxideResult<()> {
-    if tag.is_empty() || tag.starts_with('.') || tag.len() > 255 {
+    if tag.is_empty() || tag.starts_with('.') {
         return Err(Error::InvalidArgument);
+    }
+    if tag.len() > 255 {
+        return Err(Error::TagTooLong);
     }
     Ok(())
 }
@@ -84,7 +88,10 @@ pub fn validate_hold_tag(tag: &str) -> OxideResult<()> {
 /// # Errors
 ///
 /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
-/// - [`Error::InvalidArgument`] — a tag failing [`validate_hold_tag`];
+/// - [`Error::InvalidArgument`] — a tag failing [`validate_hold_tag`] (empty
+///   or `.`-prefixed);
+/// - [`Error::TagTooLong`] — a tag wider than 255 bytes (C E2BIG →
+///   `tag too long`);
 /// - [`Error::AlreadyExists`] — the tag is already held (K5 §8 D18: C
 ///   `zfs_hold_nvl` reports **EEXIST**, `cannot hold snapshot '<name>': tag
 ///   already exists on this dataset` — *not* the destroy-side EBUSY).

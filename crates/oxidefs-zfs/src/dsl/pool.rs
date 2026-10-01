@@ -5792,7 +5792,7 @@ mod tests {
     // -- K5 §8 D12/D13 — recursive hold / release (_many verbs) ----------
 
     /// D17 — tag validation: non-empty, no `.` prefix, within the on-disk
-    /// width.
+    /// width (C `MAXNAMELEN` = 255; a wider tag is E2BIG → `TagTooLong`).
     #[test]
     fn validate_hold_tag_rejects_reserved_and_oversized() {
         assert!(validate_hold_tag("x").is_ok());
@@ -5802,9 +5802,12 @@ mod tests {
             validate_hold_tag(".x"),
             Err(Error::InvalidArgument)
         ));
+        // 256 bytes is one past MAXNAMELEN → E2BIG (`TagTooLong`), a distinct
+        // errno class from the `.`/empty `InvalidArgument` (C `EZFS_TAGTOOLONG`
+        // renders `tag too long`).
         assert!(matches!(
             validate_hold_tag(&"a".repeat(256)),
-            Err(Error::InvalidArgument)
+            Err(Error::TagTooLong)
         ));
         // 255 is the width itself — accepted.
         assert!(validate_hold_tag(&"a".repeat(255)).is_ok());
@@ -6091,7 +6094,8 @@ mod tests {
             "the blocks are allocated"
         );
 
-        pool.destroy_dataset("vol", TXG, false, false).expect("destroy");
+        pool.destroy_dataset("vol", TXG, false, false)
+            .expect("destroy");
         assert!(pool.dataset_by_name("tank/vol").is_none());
         // The volume data object is gone from MOS.
         let mut mos = Objset::open(
@@ -6229,7 +6233,8 @@ mod tests {
         pool.create_dataset("a/b/c", TXG).expect("a/b/c");
         let before = pool.used_space();
         assert_eq!(before, 5 * DSL_DATASET_SPACE);
-        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false)
+            .expect("destroy -r");
         assert_eq!(pool.used_space(), before - 3 * DSL_DATASET_SPACE);
         assert_eq!(pool.datasets().len(), 1);
         // The name-map entries are gone too.
@@ -7397,7 +7402,8 @@ mod tests {
         // And an empty tag list is the wildcard too.
         pool.snapshot("a", "s5", TXG).expect("s5");
         pool.snapshot("a", "s6", TXG).expect("s6");
-        pool.destroy_snaps("a", vec![], TXG, false).expect("destroy (all)");
+        pool.destroy_snaps("a", vec![], TXG, false)
+            .expect("destroy (all)");
         assert_eq!(pool.datasets().len(), 2);
         assert_eq!(pool.free_space(), free_before);
     }
@@ -7455,7 +7461,8 @@ mod tests {
         assert_eq!(pool.datasets().len(), 4, "root + a + a@s1 + a@s2");
 
         // With `-r`: the snapshots go first, then the head.
-        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false)
+            .expect("destroy -r");
         assert_eq!(pool.datasets().len(), 1, "only the root remains");
         assert_eq!(
             pool.free_space(),
@@ -7481,7 +7488,8 @@ mod tests {
             pool.destroy_dataset("a", TXG, false, false),
             Err(Error::TemporarilyUnavailable)
         ));
-        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false)
+            .expect("destroy -r");
         assert_eq!(pool.datasets().len(), 1, "only the root remains");
         assert_eq!(
             pool.free_space(),
@@ -7571,7 +7579,8 @@ mod tests {
             pool.destroy_dataset("a", TXG, false, false),
             Err(Error::TemporarilyUnavailable)
         ));
-        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false)
+            .expect("destroy -r");
         assert_eq!(
             pool.datasets().len(),
             3,

@@ -140,6 +140,7 @@ run_zfs_backend() {
     run_d zfs S05 s05_recursive_hold_release.sh
     run_d zfs S06 s06_recursive_snapshot.sh
     run_d zfs S07 s07_defer_destroy.sh
+    run_d zfs S08 s08_tag_validation.sh
     run_x zfs X01 x01_send_recv.sh
     run_x zfs X02 x02_incremental.sh
     run_x zfs X03 x03_raw_replicate.sh
@@ -166,6 +167,7 @@ run_oxide_backend() {
     run_d oxide S05 s05_recursive_hold_release.sh
     run_d oxide S06 s06_recursive_snapshot.sh
     run_d oxide S07 s07_defer_destroy.sh
+    run_d oxide S08 s08_tag_validation.sh
     run_x oxide X01 x01_send_recv.sh
     run_x oxide X02 x02_incremental.sh
     run_x oxide X03 x03_raw_replicate.sh
@@ -230,4 +232,4 @@ fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01–D04 + S01–S07 + X01–X04 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'
+printf 'D01–D04 + S01–S08 + X01–X04 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'

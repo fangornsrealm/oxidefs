@@ -43,6 +43,11 @@ pub enum Error {
     /// Invalid argument (`EINVAL`).
     InvalidArgument,
 
+    /// Argument too long (`E2BIG`) — e.g. a hold tag beyond the on-disk
+    /// width (C `dsl_userhold.c` `strlen(htag) > MAXNAMELEN` → E2BIG →
+    /// `EZFS_TAGTOOLONG`).
+    TagTooLong,
+
     /// I/O error (`EIO`).
     Io,
 
@@ -124,6 +129,7 @@ impl fmt::Display for Error {
             Self::NotPermitted => write!(f, "operation not permitted"),
             Self::AlreadyExists => write!(f, "already exists"),
             Self::InvalidArgument => write!(f, "invalid argument"),
+            Self::TagTooLong => write!(f, "tag too long"),
             Self::Io => write!(f, "I/O error"),
             Self::NotSupported => write!(f, "operation not supported"),
             Self::QuotaExceeded => write!(f, "disk quota exceeded"),
@@ -170,6 +176,7 @@ impl Error {
             EBUSY => Self::TemporarilyUnavailable,
             EDEADLK => Self::TemporarilyUnavailable,
             EEXIST => Self::AlreadyExists,
+            E2BIG => Self::TagTooLong,
             EFAULT => Self::InvalidArgument,
             EFBIG => Self::NoSpaceLeft,
             EINVAL => Self::InvalidArgument,
@@ -213,6 +220,7 @@ impl Error {
             Self::PermissionDenied => EACCES,
             Self::NotPermitted => EPERM,
             Self::AlreadyExists => EEXIST,
+            Self::TagTooLong => E2BIG,
             Self::InvalidArgument => EINVAL,
             Self::Io => EIO,
             Self::NotSupported => EOPNOTSUPP,
@@ -287,8 +295,8 @@ mod tests {
     #[test]
     fn test_errno_roundtrip() {
         for errno in [
-            ENOENT, EACCES, EPERM, EEXIST, EINVAL, EIO, EAGAIN, ENOSPC, ETIMEDOUT, EINTR, EROFS,
-            ESTALE, ENXIO, EDQUOT, EISDIR, ENOTDIR, ENOTEMPTY,
+            ENOENT, EACCES, EPERM, EEXIST, E2BIG, EINVAL, EIO, EAGAIN, ENOSPC, ETIMEDOUT, EINTR,
+            EROFS, ESTALE, ENXIO, EDQUOT, EISDIR, ENOTDIR, ENOTEMPTY,
         ] {
             let err = Error::from_errno(errno)
                 .unwrap_or_else(|| panic!("from_errno({errno}) returned None"));
