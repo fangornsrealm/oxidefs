@@ -352,6 +352,42 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.4 `vdev add` — single + mirror as new top-level vdev (K7-4)
 
+- **Status (2026-10-01):** DONE (config/identity MVP) and committed
+  (`97f194d`): `Spa::vdev_add(leaves, time) -> OxideResult<()>` in
+  `spa/mod.rs` — adds a single disk/file leaf (its own top) or a mirror of
+  several (a `Mirror` top + its legs) as a **new child of the root**. It
+  builds the new vdev(s) in the flat table, **recomputes `guid_sum`
+  bottom-up over the whole tree** (the parity trap), opens the new vdevs
+  (children before parents), regenerates the config nvlist
+  (`vdev_config_generate`), label-inits the new leaves (`vdev_label_init`),
+  then commits the config + the uberblock (with the new `ub_guid_sum`) to
+  **every** leaf via `self.sync(time)` (C `vdev_config_sync` order — identity
+  last, so a crash never references a vdev its labels don't carry). The C
+  `vdev_add` EBUSY checks are preserved: an in-call duplicate leg, a leg
+  already in the pool, or a leg that already carries a pool label is refused
+  (`Error::AlreadyExists`). Two acceptance tests in `spa::tests`:
+  `vdev_add_single_and_mirror_updates_config_identity` (single-disk pool +
+  data; add one disk then a mirror; assert the flat table + the three tops in
+  `status()` + the on-disk config, `guid_sum` pinned to the recomputed
+  root/tops/legs formula, existing data / `data_region_size` / dataset intact,
+  and export → re-import still shows the three tops with data intact) and
+  `vdev_add_refuses_in_use_and_duplicate` (a leg already in the pool and a
+  leg passed twice → `AlreadyExists`). `cargo test -p oxidefs-zfs` green
+  (948/948, was 946; +2); the three integration targets pass.
+  **Scope decision:** this single-address-space architecture (the DVA's
+  `vdev` field is always 0, space is one contiguous `[0, data_region_size)`,
+  the allocator is one global `MetaslabGroup`) **cannot** yet give an added
+  top its **own** allocatable space — that needs the DVA vdev-id routing +
+  per-top metaslabs C uses, which is **out of scope / high-risk** against the
+  existing test base. K7-4 therefore commits the new top to the pool's
+  **config + identity only** (it appears in the config, `status`, the
+  uberblock `ub_guid_sum`, and survives export → re-import); its leaves start
+  unpopulated (a K7-5 scrub would replicate them), and the "Where" step-3
+  metaslab growth + K7-D11 array-growth verification is **deferred** to the
+  multi-address-space work. This matches the acceptance test's intent (config
+  carries the tops, `guid_sum` recomputed, `status` shows them, data intact,
+  re-import works); the interop half stays in K7-11.
+
 - **C reference:** `zfs_ioctl.c:2045 zfs_ioc_vdev_add` → `spa.c:7941
   spa_vdev_add` (`vdev_add_parent`, `vdev_add_child`, metaslab grow, config
   sync); CLI text `cmd/zpool/zpool_vdev.c` (`zpool_do_add`).
@@ -664,9 +700,11 @@ from).
    finishes in N `sync()`s with correct stats; idle sync unchanged.
 3. **K7-3** — repair path. Acceptance: the corrupted-leg unit test (the P07
    leg at unit level).
-4. **K7-4** — `vdev add` (verify K7-D11 first: the metaslab-array growth
-   path through `rewrite_mos_config`). Acceptance: the add + `guid_sum`
-   tests.
+4. **K7-4** — `vdev add` (config/identity MVP — the new top lands in the
+   config + identity, `guid_sum` recomputed; the K7-D11 metaslab-array
+   growth / own-address-space path is **deferred** to the
+   multi-address-space work, so it is *not* a K7-4 prerequisite).
+   Acceptance: the add + `guid_sum` tests.
 5. **K7-5** — attach/rebuild + RESILVER scan mode. Acceptance: the
    single→mirror test + the mid-resilver write leg.
 6. **K7-7 + K7-8** — `SpaPool` verbs, control-plane re-route (retire the
