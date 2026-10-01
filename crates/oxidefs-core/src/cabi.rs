@@ -704,6 +704,10 @@ pub struct ZpoolScrubStat {
     /// Bytes skipped (already scrubbed).
     pub zs_bytes_skipped: u64,
 
+    /// Bytes repaired (rewritten from a good leg — the C `scn_processed`
+    /// fold, the `zpool status` "repaired" field).
+    pub zs_bytes_processed: u64,
+
     /// Bytes examined (scanned + skipped).
     pub zs_bytes_examined: u64,
 
@@ -739,6 +743,7 @@ impl ZpoolScrubStat {
             zs_bytes_to_scan: 0,
             zs_bytes_scanned: 0,
             zs_bytes_skipped: 0,
+            zs_bytes_processed: 0,
             zs_bytes_examined: 0,
             zs_errors: 0,
             zs_checksum_errors: 0,
@@ -1372,8 +1377,8 @@ mod layout_tests {
     #[test]
     fn zpool_scrub_stat_size() {
         let size = mem::size_of::<ZpoolScrubStat>();
-        // u32 + u32 + 7*u64 + u32 + u32
-        assert!(size >= 8 + 56 + 8, "zpool_scrub_stat_t too small: {size}");
+        // u32 + u32 + 8*u64 + u32 + u32
+        assert!(size >= 8 + 64 + 8, "zpool_scrub_stat_t too small: {size}");
         assert_eq!(size % 8, 0, "zpool_scrub_stat_t not 8-byte aligned: {size}");
     }
 

@@ -591,10 +591,10 @@ impl DslScan {
     /// |---|---|
     /// | `zs_state` | `0` idle (terminal / none); `4` resilver (scanning, func = `POOL_SCAN_RESILVER`); `3` scrub (scanning, func = `POOL_SCAN_SCRUB` / `_ERRORSCRUB`, or error-scrubbing); `1` in-progress (any other scanning func) |
     /// | `zs_txgs` | `max_txg - min_txg + 1` |
-    /// | `zs_bytes_to_scan` / `_scanned` / `_skipped` | `to_examine` / `examined` / `skipped` |
+    /// | `zs_bytes_to_scan` / `_scanned` / `_skipped` / `_processed` | `to_examine` / `examined` / `skipped` / `processed` |
     /// | `zs_bytes_examined` | `examined + skipped` |
-    /// | `zs_errors` | the error count |
-    /// | `zs_checksum_errors` / `_correctable_errors` | 0 (folded by K7-3) |
+    /// | `zs_errors` | the error count (K7-3 folds a repaired or unrecoverable block in here; C tracks a single `scn_errors`) |
+    /// | `zs_checksum_errors` / `_correctable_errors` | 0 (C's scan state carries no per-category counter) |
     /// | `zs_start_time` / `_end_time` | the recorded times |
     /// | `zs_pct` | [`DslScan::pct`] |
     #[must_use]
@@ -614,6 +614,7 @@ impl DslScan {
         s.zs_bytes_to_scan = self.to_examine;
         s.zs_bytes_scanned = self.examined;
         s.zs_bytes_skipped = self.skipped;
+        s.zs_bytes_processed = self.processed;
         s.zs_bytes_examined = self.examined.saturating_add(self.skipped);
         s.zs_errors = self.errors;
         s.zs_start_time = self.start_time;
@@ -828,6 +829,7 @@ mod tests {
         assert_eq!(s.errors(), 2);
         let st = s.status();
         assert_eq!(st.zs_errors, 2);
+        assert_eq!(st.zs_bytes_processed, 4 * 4096);
         assert_eq!(st.zs_bytes_to_scan, 0);
     }
 

@@ -74,17 +74,21 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use oxidefs_core::{Error, OxideResult, Txg};
+use oxidefs_core::cabi::ZpoolScrubStat;
+use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
 use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_kernel::sync::{Arc, Mutex};
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;
+use crate::dmu::objset::Objset;
 use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
+use crate::dsl::{scrub_blocks, DslScan, MOS_OBJSET_ID, POOL_SCAN_SCRUB};
 use crate::dsl::{DslDataset, DslPool};
+use crate::io::blkptr::BlkPtr;
 use crate::io::error::ZioError;
 use crate::txg::TxgManager;
 use crate::vdev::label::{
@@ -97,7 +101,7 @@ use crate::vdev::{
     VDEV_LABEL_START_SIZE,
 };
 
-pub use executor::PoolExecutor;
+pub use executor::{LegExecutor, PoolExecutor};
 
 /// Map a ZIO error class to the workspace-wide error.
 fn zio_err(e: ZioError) -> Error {
@@ -1121,6 +1125,76 @@ impl Spa {
         nv
     }
 
+    /// Scrub the pool's MOS (K7-3, C `dsl_scan_scrub_cb` +
+    /// `vdev_mirror_io_start`): read + checksum-verify every block on every
+    /// mirror leg, repair the bad legs from a good one's **physical** bytes,
+    /// and return the finished scan's C-ABI statistics (C
+    /// `zpool_scrub_stat_t`).
+    ///
+    /// The MVP scope is the MOS (objset 1); the dataset data objsets are
+    /// added with the engine verbs (K7-7/K7-8). `unix_time` is the
+    /// caller-supplied clock (the scan machine is `no_std`-clean and
+    /// clock-free; C `scn_start_time` / `scn_end_time`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — no leaf devices (nothing to scrub);
+    /// - [`Error::NotFound`] — the MOS is missing from the pool;
+    /// - the mapped ZIO / load error on a failed MOS open / block read.
+    pub fn scrub(&self, unix_time: u64) -> OxideResult<ZpoolScrubStat> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+
+        // The mirror legs (the leaf devices, in config order).
+        let legs: Vec<Arc<dyn BlockIo>> = self.devices.iter().flatten().cloned().collect();
+        if legs.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+
+        let base = VDEV_LABEL_START_SIZE;
+        let txg = Txg::from_u64(self.txg.lock().current_txg());
+
+        // The scan machine (C `dsl_scan_setup`): a scrub at the current txg.
+        let mut scan = DslScan::new(POOL_SCAN_SCRUB, txg.to_u64());
+        scan.set_start_time(unix_time);
+
+        // Open the MOS read-only (the C `dsl_scan` traversal target; the
+        // pool's I/O backend fans out the reads to the legs).
+        let os = Objset::open(
+            self.dsl.sb().clone(),
+            self.dsl.arc(),
+            MOS_OBJSET_ID,
+            txg,
+            self.dsl.exec(),
+        )?;
+
+        // Gather the (bookmark, block pointer) pairs — the C
+        // `dsl_scan_recurse` traversal (object → dnode → block tree).
+        let mut blocks: Vec<(Zbookmark, BlkPtr)> = Vec::new();
+        for objid in os.object_ids() {
+            let Some(dn) = os.dnode(objid) else {
+                continue;
+            };
+            let tree = dn.bptree();
+            for (level, blkid, bp) in tree.iter() {
+                blocks.push((dn.bookmark(level, blkid), *bp));
+            }
+        }
+
+        // The per-block read/verify/repair step (K7-3) + the K7-2 folds.
+        // (The per-block outcomes are the acceptance surface; the stats are
+        // the returned `status()`.)
+        let _ = scrub_blocks(&legs, base, txg, &blocks, &mut scan);
+
+        // Complete the scan (C `dsl_scan_done` → `DSS_FINISHED`) and stamp
+        // the end time (the caller supplies the clock).
+        scan.finish();
+        scan.set_end_time(unix_time);
+        Ok(scan.status())
+    }
+
     // ── The pool's data layers (the C `spa->spa_dsl` surface) ─────────────
 
     /// The pool's dataset layer (C `spa->spa_dsl`).
@@ -1372,6 +1446,14 @@ mod tests {
                 buf: std::sync::Mutex::new(vec![0u8; size as usize]),
                 block: 4096,
             }
+        }
+        fn bytes(&self, offset: u64, len: usize) -> Vec<u8> {
+            let data = self.buf.lock().unwrap();
+            data[offset as usize..offset as usize + len].to_vec()
+        }
+        fn put(&self, offset: u64, bytes: &[u8]) {
+            let mut data = self.buf.lock().unwrap();
+            data[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
         }
     }
 
@@ -1724,6 +1806,120 @@ mod tests {
         let ub = imported.uberblock.unwrap();
         assert_eq!(ub.ub_txg, 1);
         assert_eq!(ub.ub_guid_sum, imported.vdevs[0].guid_sum);
+    }
+
+    // -- K7-3: the scrub repair step (plan §2.3 / harness P07) -----------
+
+    /// A fresh 2-leg mirror with concrete handles to both legs (for the
+    /// byte-level corruption and verification).
+    fn fresh_mirror() -> (Spa, Arc<MemDevice>, Arc<MemDevice>) {
+        let l0 = Arc::new(MemDevice::new(PSIZE));
+        let l1 = Arc::new(MemDevice::new(PSIZE));
+        let spa = Spa::create(
+            "mirror",
+            vec![
+                (
+                    "disk1".to_string(),
+                    VdevKind::Disk,
+                    Arc::from_concrete(Arc::clone(&l0)),
+                    PSIZE,
+                ),
+                (
+                    "disk2".to_string(),
+                    VdevKind::Disk,
+                    Arc::from_concrete(Arc::clone(&l1)),
+                    PSIZE,
+                ),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        (spa, l0, l1)
+    }
+
+    /// The first real (non-hole, non-embedded, level-0) MOS block as an
+    /// `(objid, blkid, blkptr)` triple — a fresh pool's MOS has real
+    /// fletcher4 device blocks (the MVP write path's shape).
+    fn first_real_mos_block(spa: &Spa) -> (u64, u64, BlkPtr) {
+        let txg = Txg::from_u64(spa.txg.lock().current_txg());
+        let os = Objset::open(
+            spa.dsl.sb().clone(),
+            spa.dsl.arc(),
+            MOS_OBJSET_ID,
+            txg,
+            spa.dsl.exec(),
+        )
+        .unwrap();
+        for objid in os.object_ids() {
+            if let Some(dn) = os.dnode(objid) {
+                for (level, blkid, bp) in dn.bptree().iter() {
+                    if level == 0 && !bp.is_hole() && !bp.is_embedded() {
+                        return (objid, blkid, *bp);
+                    }
+                }
+            }
+        }
+        panic!("a fresh pool's MOS has real blocks");
+    }
+
+    #[test]
+    fn scrub_of_clean_mirror_issues_no_repair_io() {
+        let (spa, _, _) = fresh_mirror();
+        let stat = spa.scrub(T0).unwrap();
+        assert_eq!(stat.zs_state, 0); // Finished -> idle (0)
+        assert_eq!(stat.zs_errors, 0);
+        assert_eq!(stat.zs_bytes_processed, 0);
+        assert!(
+            stat.zs_bytes_examined > 0,
+            "the MOS's real blocks were examined"
+        );
+    }
+
+    #[test]
+    fn scrub_repairs_a_corrupted_mirror_leg_and_is_clean_on_rescan() {
+        let (spa, l0, l1) = fresh_mirror();
+        let (objid, blkid, bp) = first_real_mos_block(&spa);
+        let dev_off = bp.blk_dva[0].offset + VDEV_LABEL_START_SIZE;
+        let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+
+        // Corrupt leg 1 with a known pattern (the first 8 bytes).
+        let good = l0.bytes(dev_off, psize as usize);
+        let mut bad = good.clone();
+        for b in bad.iter_mut().take(8) {
+            *b ^= 0xFF;
+        }
+        l1.put(dev_off, &bad);
+
+        let stat = spa.scrub(T0).unwrap();
+        assert_eq!(stat.zs_state, 0); // Finished -> idle (0)
+        assert_eq!(stat.zs_errors, 1); // the one bad block (the K7 fold)
+        assert_eq!(stat.zs_bytes_processed, psize); // repair counted
+        assert!(stat.zs_bytes_examined >= psize);
+
+        // The bad leg is byte-identical to the good leg again.
+        assert_eq!(l1.bytes(dev_off, psize as usize), good);
+
+        // The data reads back through the ARC, checksum verified.
+        let txg = Txg::from_u64(spa.txg.lock().current_txg());
+        let mut os = Objset::open(
+            spa.dsl.sb().clone(),
+            spa.dsl.arc(),
+            MOS_OBJSET_ID,
+            txg,
+            spa.dsl.exec(),
+        )
+        .unwrap();
+        let data = os
+            .read(objid, blkid, txg, spa.dsl.arc(), spa.dsl.exec())
+            .unwrap();
+        assert_eq!(data.len(), bp.lsize as usize);
+
+        // The second scrub: zero errors, zero repair I/O.
+        let stat2 = spa.scrub(T1).unwrap();
+        assert_eq!(stat2.zs_state, 0);
+        assert_eq!(stat2.zs_errors, 0);
+        assert_eq!(stat2.zs_bytes_processed, 0);
+        assert!(stat2.zs_bytes_examined >= psize);
     }
 
     #[test]

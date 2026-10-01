@@ -47,6 +47,7 @@ pub mod feature;
 pub mod pool;
 pub mod prop;
 pub mod scan;
+pub mod scrub;
 pub mod synctask;
 pub mod userhold;
 pub mod zpl_fixture;
@@ -72,6 +73,7 @@ pub use scan::{
     DSF_VISIT_DS_AGAIN, DSL_SCAN_FLAGS_MASK, POOL_SCAN_ERRORSCRUB, POOL_SCAN_FUNCS, POOL_SCAN_NONE,
     POOL_SCAN_RESILVER, POOL_SCAN_SCRUB, SCAN_PHYS_NUMINTS,
 };
+pub use scrub::{scrub_blocks, ScrubBlockOutcome};
 pub use synctask::null_checkfunc;
 pub use userhold::{
     busy_message, user_get_holds, user_hold, user_hold_check, user_hold_many,

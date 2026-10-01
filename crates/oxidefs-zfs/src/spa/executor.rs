@@ -149,6 +149,73 @@ impl ZioExecutor for PoolExecutor {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// LegExecutor — one leg at a time (K7-3 scrub repair)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A [`ZioExecutor`] over a **single** leaf device (C `vdev_disk_io_start` /
+/// `vdev_file_io_start` for one leg). [`PoolExecutor`] aggregates all legs of
+/// a mirror (first-good-read / all-legs-write); a scrub instead must read and
+/// verify **each leg independently** and rewrite a single bad leg from a good
+/// one, so the per-leg I/O goes through this one rather than the aggregate.
+///
+/// The offset translation is the same as [`PoolExecutor`] (pool offset `o`
+/// → device offset `o + VDEV_LABEL_START_SIZE`): a mirror's legs are
+/// lockstep, so the same pool offset addresses the same block on every leg.
+pub struct LegExecutor {
+    /// The single leaf device (one mirror leg).
+    leaf: Arc<dyn BlockIo>,
+    /// The label-region skip (pool offset → device offset).
+    base: u64,
+}
+
+impl core::fmt::Debug for LegExecutor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LegExecutor")
+            .field("base", &self.base)
+            .finish()
+    }
+}
+
+impl LegExecutor {
+    /// Wrap one leaf device with the label-region skip `base` (C
+    /// [`crate::vdev::VDEV_LABEL_START_SIZE`]).
+    #[must_use]
+    pub fn new(leaf: Arc<dyn BlockIo>, base: u64) -> Self {
+        Self { leaf, base }
+    }
+}
+
+impl ZioExecutor for LegExecutor {
+    fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+        let size = zio.phys_size() as usize;
+        let offset = zio.offset() + self.base;
+        let mut tmp = vec![0u8; size];
+        self.leaf
+            .read(offset, &mut tmp)
+            .map_err(ZioError::from_blockio_error)?;
+        zio.set_data_buf(ZioBuf::from_vec(tmp));
+        Ok(())
+    }
+
+    fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+        let size = zio.phys_size() as usize;
+        let offset = zio.offset() + self.base;
+        let mut bytes = zio.data_slice();
+        if bytes.len() < size {
+            return Err(ZioError::Io);
+        }
+        bytes.truncate(size);
+        self.leaf
+            .write(offset, &bytes)
+            .map_err(ZioError::from_blockio_error)
+    }
+
+    fn flush(&self) -> Result<(), ZioError> {
+        self.leaf.flush().map_err(ZioError::from_blockio_error)
+    }
+}
+
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {
