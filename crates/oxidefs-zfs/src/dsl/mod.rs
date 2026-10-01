@@ -32,6 +32,10 @@
 //!   space-reclaim step).
 //! - **[`null_checkfunc`]** — the sync-task null check (C
 //!   `dsl_null_checkfunc`).
+//! - **[`DslScan`]** — the scan engine core (K7-2, [`scan`]): the
+//!   `dsl_scan_phys_t` on-disk record (24 u64 = 192 bytes), the
+//!   `dsl_scan_state_t` state machine, the visit accounting, the repair
+//!   seams (K7-3), and the `ZpoolScrubStat` status sink (K7-8).
 //!
 //! The ABI records are byte-for-byte against the C reference (the
 //! golden-offset oracles in [`abi`]).
@@ -42,6 +46,7 @@ pub mod deadlist;
 pub mod feature;
 pub mod pool;
 pub mod prop;
+pub mod scan;
 pub mod synctask;
 pub mod userhold;
 pub mod zpl_fixture;
@@ -61,6 +66,11 @@ pub use pool::{DslExecutor, DslPool, MOS_OBJSET_ID};
 pub use prop::{
     DslPropDefault, DslPropDesc, DslPropKind, DslPropRecord, DslPropSource, DslPropValue, DslProps,
     KNOWN_PROPS,
+};
+pub use scan::{
+    DdtBookmark, DslScan, DslScanPhys, DslScanState, ZbookmarkPhys, DSF_SCRUB_PAUSED,
+    DSF_VISIT_DS_AGAIN, DSL_SCAN_FLAGS_MASK, POOL_SCAN_ERRORSCRUB, POOL_SCAN_FUNCS, POOL_SCAN_NONE,
+    POOL_SCAN_RESILVER, POOL_SCAN_SCRUB, SCAN_PHYS_NUMINTS,
 };
 pub use synctask::null_checkfunc;
 pub use userhold::{
