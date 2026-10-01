@@ -664,6 +664,46 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.9 CLI — real `scrub`, new `add` / `attach` (K7-9)
 
+- **Status (2026-10-01):** DONE and code-complete: the `opool` CLI
+  (`commands/opool/src/main.rs`) now drives the real engine verbs. **`scrub`**
+  — `Command::Scrub` exposes the K7-9 flag set `-w` wait, `-s` status, `-c`
+  cancel, `-p` pause, `-r` resume (plus `-o` offline / `-T` resilver, accepted
+  but MVP-routed to the plain scrub); `cmd_scrub` → `validate_scrub_flags()`
+  → `scrub_engine()` in `engine_mode()`. `scrub_engine` maps: pause/resume →
+  bail "not supported by the engine" (the MVP tracks only the SCRUB scan verb);
+  status → `spa_pool_status` + `print!(render_scan_status(...))` (the C `scan:`
+  block; nothing when idle); cancel → `SpaPool::cancel_scrub()`; wait →
+  `scrub()` if none started + `wait_op()`; default → `scrub()`. **`add` /
+  `attach`** — new `Command::Add {name, vdevs}` and `Command::Attach {name,
+  target, new_device}` route via `cmd_add()`/`cmd_attach()` to
+  `SpaPool::{add, attach}`, then `spa_engine::spa_register_device()` records
+  the new device / leg in the registry so a *subsequent* `opool status`
+  re-opens it (cross-invocation persistence for the K7-10 P08/P09 topology
+  checks). **Support** — `pool.rs` gains `render_scan_status()` (the
+  standalone `scan:` block for `scrub -s`); `validate_scrub_flags()` (7-arg:
+  `-o`+`-T` exclusive; `-s`/`-c`/`-p`/`-r` mutually exclusive; `-w` exclusive
+  with a control verb); `parse_add_vdevs()` (strips a leading `mirror`/`raidz`/
+  `log`/`cache` grouping keyword — the MVP adds each device as a top-level
+  vdev); `engine_err_text()` (maps `oxidefs_core::Error` → C `zpool` stderr).
+  The no-`OFS_ROOT` stub / print path for `scrub` is retained for tests.
+  **Real-C note:** the real `zpool_do_scrub` (`zpool_main.c:8532`, getopt
+  `"aspweCE:S:"`) maps `-s`→stop, has `-p`/`-w`, and no `-c`/`-r`/`-o`/`-T`;
+  this MVP follows the plan's extended flag set (`-s`=status, `-c`=cancel,
+  `-r`=resume) rather than C's — the K7-10 harness (P07) drives start / `-w`
+  / `-c` / status, all of which land on real engine verbs. **Tests:** `opool`
+  22/22 (was 13; +9 — `scrub_flags_valid_combos`, `scrub_flags_mutual_exclusions`,
+  `add_vdevs_passthrough_single`, `add_vdevs_strips_leading_mirror`,
+  `add_vdevs_strips_leading_raidz`, `add_vdevs_type_only_is_empty`,
+  `add_vdevs_only_first_index_stripped`, `engine_err_text_maps_variants`,
+  `engine_err_text_fallback_uses_display`); a new `tests/k79_cli.rs` CLI
+  integration suite 9/9 (`scrub` flag validation, engine-mode bogus-pool
+  parity, `scrub -w` completion, `add`/`attach` topology persistence via
+  `spa_register_device`); `parity_list` 4/4, `parity_status`
+  3/3 unchanged; `oxidefs-fuse` 182/182, `oxidefs-user` 28/28 green. `cargo
+  test -p opool` green; `cargo fmt --check` clean; clippy clean on `opool`
+  (the 5 `oxidefs-zfs` overflow lints are a pre-existing newer-toolchain
+  artifact, not K7-9).
+
 - **C reference:** `cmd/zpool/zpool_main.c` — `zpool_do_scrub` :8526 (flags
   `-o` offline, `-T` resilver, `-w` wait, `-s` status, `-c` cancel, `-p`
   pause, `-r` resume); `cmd/zpool/zpool_vdev.c` — `zpool_do_add`,

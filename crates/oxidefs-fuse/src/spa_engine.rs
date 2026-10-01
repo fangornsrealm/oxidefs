@@ -789,6 +789,31 @@ pub fn spa_unregister_pool(root: &Path, name: &str) -> OxideResult<()> {
     Ok(())
 }
 
+/// Record a newly-attached device path in the pool's registry device list
+/// (deduplicated), so a later [`SpaPool::open`] re-opens it — the
+/// cross-invocation persistence for C `zpool add` / `zpool attach`.
+///
+/// The on-disk config already carries the new top vdev (`Spa::vdev_add` /
+/// `Spa::vdev_attach` rewrite the labels), but `SpaPool::open` reconstructs
+/// the leaves from this registry list, so the new device must be recorded
+/// here for a *subsequent* `opool status` to see it.
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — no such registered pool (C "cannot open
+///   '{name}': no such pool");
+/// - [`Error::Io`] — on the registry write.
+pub fn spa_register_device(root: &Path, name: &str, path: &Path) -> OxideResult<()> {
+    let mut reg = load_registry(root);
+    let Some(entry) = reg.pools.get_mut(name) else {
+        return Err(Error::PoolNotFound);
+    };
+    if !entry.vdevs.iter().any(|p| p == path) {
+        entry.vdevs.push(path.to_path_buf());
+    }
+    save_registry(root, &reg)
+}
+
 /// Open a registered pool, export it, and unregister it (C
 /// `zpool export` end-to-end: the namespace entry is dropped last — a
 /// second export sees ENOENT, here [`Error::PoolNotFound`]).

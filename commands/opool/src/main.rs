@@ -193,18 +193,65 @@ enum Command {
         verbose: bool,
     },
 
-    /// Start a scrub / resilver.
+    /// Start / control a scrub (C `zpool scrub`; plan K7-9 flag set: `-w`
+    /// wait, `-s` status, `-c` cancel, `-p` pause, `-r` resume). The status is
+    /// also surfaced by `opool status` (K7-8 renders the scan block).
     Scrub {
         /// Pool name.
         name: String,
 
-        /// Offline scrub.
+        /// Offline scrub (accepted; the MVP engine routes to the plain scrub).
         #[arg(short = 'o', long)]
         offline: bool,
 
-        /// Resilver instead of scrub.
+        /// Resilver instead of scrub (accepted; the MVP engine routes to the
+        /// plain scrub).
         #[arg(short = 'T', long)]
         resilver: bool,
+
+        /// Wait for the scan to finish before returning (C `-w`).
+        #[arg(short = 'w', long)]
+        wait: bool,
+
+        /// Show the scan status (C `-s`): print the `scan:` block.
+        #[arg(short = 's', long)]
+        status: bool,
+
+        /// Cancel the active scan (C `-c`).
+        #[arg(short = 'c', long)]
+        cancel: bool,
+
+        /// Pause the active scan (C `-p`).
+        #[arg(short = 'p', long)]
+        pause: bool,
+
+        /// Resume a paused scan (C `-r`).
+        #[arg(short = 'r', long)]
+        resume: bool,
+    },
+
+    /// Add vdev(s) to an existing pool (C `zpool add`).
+    Add {
+        /// Pool name.
+        name: String,
+
+        /// Vdev specification: one or more device paths, optionally led by a
+        /// vdev type (`mirror`, `raidz`). e.g. `opool add tank /dev/c` or
+        /// `opool add tank mirror /dev/a /dev/b`.
+        #[arg(num_args = 0..)]
+        vdevs: Vec<String>,
+    },
+
+    /// Attach a new device to an existing vdev (C `zpool attach`).
+    Attach {
+        /// Pool name.
+        name: String,
+
+        /// The existing vdev to attach to (device path).
+        target: String,
+
+        /// The new device to attach.
+        new_device: String,
     },
 
     /// List all active pools with their properties (mirrors `zpool list`).
@@ -352,7 +399,29 @@ fn run(cli: &Cli) -> Result<()> {
             name,
             offline,
             resilver,
-        } => cmd_scrub(name, *offline, *resilver, cli.json, cli.mount.as_deref()),
+            wait,
+            status,
+            cancel,
+            pause,
+            resume,
+        } => cmd_scrub(
+            name,
+            *offline,
+            *resilver,
+            *wait,
+            *status,
+            *cancel,
+            *pause,
+            *resume,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
+        Command::Add { name, vdevs } => cmd_add(name, vdevs),
+        Command::Attach {
+            name,
+            target,
+            new_device,
+        } => cmd_attach(name, target, new_device),
         Command::List { names } => cmd_list(names, cli.json, cli.mount.as_deref()),
     }
 }
@@ -1288,19 +1357,38 @@ fn cmd_scrub(
     name: &str,
     offline: bool,
     resilver: bool,
+    wait: bool,
+    status: bool,
+    cancel: bool,
+    pause: bool,
+    resume: bool,
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
-    if offline && resilver {
-        bail!("-o (offline) and -T (resilver) are mutually exclusive");
+    validate_scrub_flags(offline, resilver, wait, status, cancel, pause, resume)?;
+
+    // Engine path (C `zpool scrub`): a real start / wait / cancel / status on
+    // the SPA pool. Prints nothing on success (matching C `zpool scrub`).
+    if engine_mode() {
+        return scrub_engine(name, wait, status, cancel, pause, resume);
     }
 
+    // Stub / wire path (no `OFS_ROOT`): describe the command.
     let desc = CommandDescriptor {
         command: IocCmd::PoolScrub.to_string(),
         cmd_num: ZFS_IOC_POOL_SCRUB,
-        payload: serde_json::json!({ "name": name, "offline": offline, "resilver": resilver }),
+        payload: serde_json::json!({
+            "name": name,
+            "offline": offline,
+            "resilver": resilver,
+            "wait": wait,
+            "status": status,
+            "cancel": cancel,
+            "pause": pause,
+            "resume": resume,
+        }),
     };
 
     if let Some(_mp) = mount {
@@ -1312,20 +1400,203 @@ fn cmd_scrub(
         return Ok(());
     }
 
-    let verb = if resilver {
-        "resilver"
+    let (verb, is_status) = if status {
+        ("status", true)
+    } else if cancel {
+        ("cancel scrub", false)
+    } else if wait {
+        ("scrub (wait)", false)
+    } else if pause {
+        ("pause scrub", false)
+    } else if resume {
+        ("resume scrub", false)
+    } else if resilver {
+        ("resilver", false)
     } else if offline {
-        "offline scrub"
+        ("offline scrub", false)
     } else {
-        "scrub"
+        ("scrub", false)
     };
-    println!("start {verb} of pool '{name}'");
+    if is_status {
+        println!("show {verb} of pool '{name}'");
+    } else {
+        println!("start {verb} of pool '{name}'");
+    }
     println!(
         "  command:  {} (0x{:06x})",
         IocCmd::PoolScrub,
         ZFS_IOC_POOL_SCRUB
     );
     Ok(())
+}
+
+/// Engine-mode `opool scrub` (C `zpool scrub`): start / wait / cancel a real
+/// scan, or print the scan status, on the SPA pool. `-p` (pause) and `-r`
+/// (resume) are accepted for C-parity but the MVP engine implements only the
+/// SCRUB scan verb (K7-6 scope), so they report "not supported".
+fn scrub_engine(
+    name: &str,
+    wait: bool,
+    status: bool,
+    cancel: bool,
+    pause: bool,
+    resume: bool,
+) -> Result<()> {
+    let root = oxidefs_fuse::engine::default_root();
+    if !oxidefs_fuse::spa_engine::spa_pool_registered(&root, name) {
+        eprintln!("cannot open '{name}': no such pool");
+        std::process::exit(1);
+    }
+
+    // The MVP engine implements only the SCRUB scan verb; pause/resume map to
+    // a `SUSPENDED` state it does not track yet (K7-6 scope).
+    if pause || resume {
+        let flag = if pause { "-p (pause)" } else { "-r (resume)" };
+        eprintln!("cannot scrub '{name}': {flag} is not supported by the engine");
+        std::process::exit(1);
+    }
+
+    if status {
+        // C `zpool scrub -s`: print the `scan:` block (nothing when idle).
+        let ps = spa_pool_status(&root, name)
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "scrub", &e)))?;
+        print!("{}", oxidefs_user::pool::render_scan_status(&ps));
+        return Ok(());
+    }
+
+    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "scrub", &e)))?;
+
+    if cancel {
+        pool.cancel_scrub()
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "cancel scrub", &e)))?;
+        return Ok(());
+    }
+
+    if wait {
+        // C `zpool scrub -w`: start (if not already scanning), then wait.
+        if pool.scan_status().is_none() {
+            pool.scrub()
+                .map_err(|e| anyhow::anyhow!(engine_err_text(name, "scrub", &e)))?;
+        }
+        pool.wait_op()
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "wait for scrub", &e)))?;
+        return Ok(());
+    }
+
+    // Default: start a scrub (C `zpool scrub`).
+    pool.scrub()
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "scrub", &e)))?;
+    Ok(())
+}
+
+/// `opool add` (C `zpool add`): add the specified vdev(s) to an existing pool
+/// via `SpaPool::add` in engine mode.
+fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    if !engine_mode() {
+        bail!("opool add requires the engine mode (set OFS_ROOT)");
+    }
+    let devices = parse_add_vdevs(vdevs);
+    if devices.is_empty() {
+        bail!("missing vdev specification");
+    }
+    let root = oxidefs_fuse::engine::default_root();
+    let paths: Vec<PathBuf> = devices.iter().map(PathBuf::from).collect();
+    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
+    pool.add(&paths)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
+    // Record the new device(s) in the registry so a *subsequent* `opool status`
+    // re-opens them (cross-invocation persistence for C `zpool add`).
+    for p in &paths {
+        oxidefs_fuse::spa_engine::spa_register_device(&root, name, p)
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
+    }
+    Ok(())
+}
+
+/// `opool attach` (C `zpool attach`): attach `new_device` to `target` via
+/// `SpaPool::attach` in engine mode.
+fn cmd_attach(name: &str, target: &str, new_device: &str) -> Result<()> {
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    if !engine_mode() {
+        bail!("opool attach requires the engine mode (set OFS_ROOT)");
+    }
+    let root = oxidefs_fuse::engine::default_root();
+    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
+    pool.attach(Path::new(target), Path::new(new_device))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
+    // Record the new leg in the registry so a *subsequent* `opool status`
+    // re-opens it (cross-invocation persistence for C `zpool attach`).
+    oxidefs_fuse::spa_engine::spa_register_device(&root, name, Path::new(new_device))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
+    Ok(())
+}
+
+/// Validate the `opool scrub` flag combination: `-o`/`-T` are mutually
+/// exclusive, the control verbs (`-s`/`-c`/`-p`/`-r`) are mutually exclusive,
+/// and `-w` cannot be combined with a control verb.
+fn validate_scrub_flags(
+    offline: bool,
+    resilver: bool,
+    wait: bool,
+    status: bool,
+    cancel: bool,
+    pause: bool,
+    resume: bool,
+) -> Result<()> {
+    if offline && resilver {
+        bail!("-o (offline) and -T (resilver) are mutually exclusive");
+    }
+    let controls = [status, cancel, pause, resume];
+    if controls.iter().filter(|b| **b).count() > 1 {
+        bail!("invalid option combination: -s, -c, -p, and -r are mutually exclusive");
+    }
+    if wait && (status || cancel || pause || resume) {
+        bail!("invalid option combination: -w cannot be used with -s, -c, -p, or -r");
+    }
+    Ok(())
+}
+
+/// Extract the device paths from an `opool add` vdev specification, stripping
+/// a leading vdev-type keyword (`mirror`, `raidz`, `log`, `cache`, …). The MVP
+/// engine adds each device as a top-level vdev, so only the device paths are
+/// forwarded (the grouping keyword is a documented no-op).
+fn parse_add_vdevs(specs: &[String]) -> Vec<String> {
+    const TYPES: &[&str] = &[
+        "mirror", "raidz", "raidze", "raidz1", "raidz2", "raidz3", "raidz4", "log", "cache",
+    ];
+    let mut out = Vec::new();
+    for (i, s) in specs.iter().enumerate() {
+        if i == 0 && TYPES.contains(&s.as_str()) {
+            continue;
+        }
+        out.push(s.clone());
+    }
+    out
+}
+
+/// Map an engine [`oxidefs_core::Error`] from a scrub/add/attach verb to a
+/// C-`zpool`-style error text (C `zpool_do_scrub` / `zpool_do_add` /
+/// `zpool_do_attach` stderr).
+fn engine_err_text(name: &str, verb: &str, err: &Error) -> String {
+    match err {
+        Error::PoolNotFound => format!("cannot open '{name}': no such pool"),
+        Error::NotPermitted => format!("cannot {verb} '{name}': no scan in progress"),
+        Error::PoolStateError => {
+            format!("cannot {verb} '{name}': scrub or resilver in progress")
+        }
+        Error::AlreadyExists => format!("cannot {verb} '{name}': device already exists in pool"),
+        Error::NotSupported => format!("cannot {verb} '{name}': unsupported vdev configuration"),
+        Error::VdevNotFound => format!("cannot {verb} '{name}': invalid target vdev"),
+        Error::NoSpaceLeft => format!("cannot {verb} '{name}': insufficient capacity in pool"),
+        Error::InvalidArgument => format!("cannot {verb} '{name}': invalid vdev"),
+        other => format!("cannot {verb} '{name}': {other}"),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1919,5 +2190,151 @@ mod tests {
             "x     1.88G   242K  1.87G        -         -      -     0%  1.00x    ONLINE  -\n"
         );
         assert_eq!(got, want);
+    }
+
+    // ── `zpool scrub` flag validation (C `zpool_do_scrub`) ──────────────────
+
+    /// Acceptable `opool scrub` flag combinations (C `zpool scrub`): no flags,
+    /// and each of `-w` / `-s` / `-c` / `-p` / `-r` / `-o` / `-T` alone.
+    #[test]
+    fn scrub_flags_valid_combos() {
+        assert!(validate_scrub_flags(false, false, false, false, false, false, false).is_ok());
+        assert!(validate_scrub_flags(false, false, true, false, false, false, false).is_ok()); // -w
+        assert!(validate_scrub_flags(false, false, false, true, false, false, false).is_ok()); // -s
+        assert!(validate_scrub_flags(false, false, false, false, true, false, false).is_ok()); // -c
+        assert!(validate_scrub_flags(false, false, false, false, false, true, false).is_ok()); // -p
+        assert!(validate_scrub_flags(false, false, false, false, false, false, true).is_ok()); // -r
+        assert!(validate_scrub_flags(true, false, false, false, false, false, false).is_ok()); // -o
+        assert!(validate_scrub_flags(false, true, false, false, false, false, false).is_ok());
+        // -T
+    }
+
+    /// The mutually-exclusive `opool scrub` combinations: `-o`+`-T`; any two of
+    /// the control verbs (`-s`/`-c`/`-p`/`-r`); and `-w` with a control verb.
+    #[test]
+    fn scrub_flags_mutual_exclusions() {
+        let e = validate_scrub_flags(true, true, false, false, false, false, false).unwrap_err();
+        assert!(e.to_string().contains("-o (offline) and -T (resilver)"));
+
+        let e = validate_scrub_flags(false, false, false, true, true, false, false).unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("-s, -c, -p, and -r are mutually exclusive"));
+
+        let e = validate_scrub_flags(false, false, true, true, false, false, false).unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("-w cannot be used with -s, -c, -p, or -r"));
+
+        let e = validate_scrub_flags(false, false, true, false, false, true, false).unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("-w cannot be used with -s, -c, -p, or -r"));
+    }
+
+    // ── `zpool add` vdev parsing ─────────────────────────────────────────────
+
+    /// A bare device path is passed through unchanged.
+    #[test]
+    fn add_vdevs_passthrough_single() {
+        assert_eq!(
+            parse_add_vdevs(&["/dev/c".to_string()]),
+            vec!["/dev/c".to_string()]
+        );
+    }
+
+    /// A leading `mirror` grouping keyword is stripped; the devices remain.
+    #[test]
+    fn add_vdevs_strips_leading_mirror() {
+        let got = parse_add_vdevs(&[
+            "mirror".to_string(),
+            "/dev/a".to_string(),
+            "/dev/b".to_string(),
+        ]);
+        assert_eq!(got, vec!["/dev/a".to_string(), "/dev/b".to_string()]);
+    }
+
+    /// A leading `raidz` grouping keyword is stripped; all three devices remain.
+    #[test]
+    fn add_vdevs_strips_leading_raidz() {
+        let got = parse_add_vdevs(&[
+            "raidz".to_string(),
+            "/dev/a".to_string(),
+            "/dev/b".to_string(),
+            "/dev/c".to_string(),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                "/dev/a".to_string(),
+                "/dev/b".to_string(),
+                "/dev/c".to_string()
+            ]
+        );
+    }
+
+    /// A type keyword with no devices yields an empty device list (the caller
+    /// reports `missing vdev specification`).
+    #[test]
+    fn add_vdevs_type_only_is_empty() {
+        assert!(parse_add_vdevs(&["mirror".to_string()]).is_empty());
+    }
+
+    /// Only the *first* token may be a grouping keyword; a later `mirror` is a
+    /// device name and is preserved.
+    #[test]
+    fn add_vdevs_only_first_index_stripped() {
+        let got = parse_add_vdevs(&["mirror".to_string(), "mirror".to_string()]);
+        assert_eq!(got, vec!["mirror".to_string()]);
+    }
+
+    // ── engine error text (C `zpool` stderr) ─────────────────────────────────
+
+    /// Dedicated [`oxidefs_core::Error`] arms map to C-`zpool`-style messages
+    /// (C `zpool_do_scrub` / `zpool_do_add` / `zpool_do_attach`).
+    #[test]
+    fn engine_err_text_maps_variants() {
+        assert_eq!(
+            engine_err_text("tank", "scrub", &Error::PoolNotFound),
+            "cannot open 'tank': no such pool"
+        );
+        assert_eq!(
+            engine_err_text("tank", "add", &Error::AlreadyExists),
+            "cannot add 'tank': device already exists in pool"
+        );
+        assert_eq!(
+            engine_err_text("tank", "attach", &Error::VdevNotFound),
+            "cannot attach 'tank': invalid target vdev"
+        );
+        assert_eq!(
+            engine_err_text("tank", "add", &Error::NotSupported),
+            "cannot add 'tank': unsupported vdev configuration"
+        );
+        assert_eq!(
+            engine_err_text("tank", "attach", &Error::InvalidArgument),
+            "cannot attach 'tank': invalid vdev"
+        );
+        assert_eq!(
+            engine_err_text("tank", "cancel scrub", &Error::NotPermitted),
+            "cannot cancel scrub 'tank': no scan in progress"
+        );
+        assert_eq!(
+            engine_err_text("tank", "scrub", &Error::PoolStateError),
+            "cannot scrub 'tank': scrub or resilver in progress"
+        );
+        assert_eq!(
+            engine_err_text("tank", "scrub", &Error::NoSpaceLeft),
+            "cannot scrub 'tank': insufficient capacity in pool"
+        );
+    }
+
+    /// A variant without a dedicated arm (e.g. `Io`) falls through to the
+    /// `Error::Display` text.
+    #[test]
+    fn engine_err_text_fallback_uses_display() {
+        assert_eq!(
+            engine_err_text("tank", "scrub", &Error::Io),
+            "cannot scrub 'tank': I/O error"
+        );
     }
 }

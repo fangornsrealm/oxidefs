@@ -648,9 +648,21 @@ fn render_scan_block(out: &mut String, pss: Option<&[u64]>) {
                     "repaired"
                 },
             ));
+            // In-progress has no trailing `\n` of its own (unlike the
+            // terminal cases, whose `ctime()` already ends in one).
+            out.push('\n');
         }
     }
-    out.push('\n');
+}
+
+/// Render just the C `zpool status` `scan:` block for a pool — empty when the
+/// config carries no `scan_stats` (C prints no block when the scan key is
+/// absent). The standalone surface for the CLI's `scrub -s` (C `zpool scrub -s`).
+#[must_use]
+pub fn render_scan_status(status: &PoolStatus) -> String {
+    let mut out = String::new();
+    render_scan_block(&mut out, status.config.get_u64_array("scan_stats"));
+    out
 }
 
 /// Renders the full `zpool status <name>` text block for one pool (without a
@@ -899,6 +911,36 @@ mod tests {
         assert!(
             !out.contains("scan:"),
             "C prints no `scan:` line when there is no `scan_stats`; got:\n{out}"
+        );
+    }
+
+    // ── K7-9: `scrub -s` standalone scan-block render ──────────────────
+
+    #[test]
+    fn k79_render_scan_status_empty_when_idle() {
+        // No `scan_stats` → the standalone surface renders nothing (C prints no
+        // block when the scan key is absent).
+        assert_eq!(render_scan_status(&pool_status_with_scan(None)), "");
+    }
+
+    #[test]
+    fn k79_render_scan_status_is_just_the_scan_block() {
+        let mut pss = [0u64; 15];
+        pss[PSS_FUNC] = POOL_SCAN_SCRUB;
+        pss[PSS_STATE] = DSS_FINISHED;
+        pss[PSS_START_TIME] = 1_000_000_000;
+        pss[PSS_END_TIME] = 1_000_000_060;
+        pss[PSS_TO_EXAMINE] = 1_048_576;
+        pss[PSS_EXAMINED] = 1_048_576;
+        pss[PSS_PROCESSED] = 1024;
+        pss[PSS_ERRORS] = 1;
+        pss[PSS_ISSUED] = 1_048_576;
+        let out = render_scan_status(&pool_status_with_scan(Some(pss.to_vec())));
+        // The standalone surface is *exactly* the `scan:` line (no `pool:`/`
+        // state:`/`config:` scaffolding), matching C `zpool scrub -s`.
+        assert_eq!(
+            out,
+            "  scan: scrub repaired 1K in 00:01:00 with 1 errors on Sun Sep  9 01:47:40 2001\n"
         );
     }
 
