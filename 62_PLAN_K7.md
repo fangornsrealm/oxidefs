@@ -25,8 +25,9 @@
   scan engine (`dsl_scan`), the DTL/resilver machinery, and vdev topology
   changes.
 - **CLI parity** for `zpool scrub` / `zpool add` / `zpool attach`, including
-  the `zpool status` scrub block and vdev states (`RESILVERING`,
-  `REPLACING`, `REPAIRING`).
+  the `zpool status` scan block and the scan/rebuild-derived vdev labels
+  (`resilvering` / `repairing` / `awaiting resilver` are display overlays from
+  scan stats; `replacing` is a vdev type - none are `vdev_state_t` values).
 - **On-disk parity** — vdev topology and scan state interchangeable across
   backends (B→A now; A→B write half gated per the caveat above).
 
@@ -48,7 +49,7 @@
 | ioctl constants — `ZFS_IOC_VDEV_ADD` 0x5a0b, `ZFS_IOC_VDEV_ATTACH` 0x5a0e, `ZFS_IOC_WAIT` 0x5a53, `ZFS_IOC_POOL_SCRUB` 0x5a57, `ZFS_IOC_POOL_SCAN` 0x5a07 + `IocCmd::{PoolScrub, PoolScan, VdevAdd, VdevAttach, ...}` and `from_u32`/`to_u32` | present, byte-exact with the C header (layout test `all_constants_match_header`) | `oxidefs/crates/oxidefs-ioctl/src/lib.rs` (L68-77, L214-225, L367-377) |
 | `ZpoolScrubStat` (zs_state 0=idle…4=resilver, byte counters, errors, pct) + `zeroed()` + size/alignment layout test | **present but zero-only**: nothing in the tree ever populates it | `oxidefs/crates/oxidefs-core/src/cabi.rs` (L687+, L732, L1372) |
 | Scan state constants — `POOL_SCAN_SCRUB/RESILVER/ERRORSCRUB`, `DSS_NONE/SCANNING/FINISHED/CANCELED/ERRORSCRUBBING`, `PSS_FUNC..PSS_ISSUED` indices | present (mirrors C `sys/zfs_ioctl.h`) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L146-258) |
-| `vdev_state_to_name` | present with 8 states; **no** `REPAIRING` / `RESILVERING` / `REPLACING` names (C `vdev.h` `vdev_state_t` has them) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L273-283) |
+| `vdev_state_to_name` | present with 8 states, mirrors C `zpool_state_to_name` exactly. C `vdev_state_t` is exactly these 8 values (RESILVERING/REPAIRING are `zpool_main.c` scan-stats display overlays; REPLACING is the `VDEV_TYPE_REPLACING` vdev type - none are states) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L273-287) |
 | `render_pool_status` | present (config tree + capacity); **no scrub block** (C `zpool status` prints a "scan" section with state/Start/End/Operation/Progress/Total/Errors) | `oxidefs/crates/oxidefs-user/src/pool.rs` (L465+) |
 | `Dtl` (Device Teardown List — the "which ranges need resilvering" set) | **DONE (K7-1, `55ab3d9`)**: now a sorted, coalesced half-open interval set (`add_range(start,end)`, `need_resilver(start,end)` overlap test, `clear_range`, `full_range`, `size_bytes`, ...), 6 unit tests | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L390-520); seam `vdev/mirror.rs` (L158-166) |
 | `Vdev` flat pre-order table (root idx 0; `children`/`parent`/`top` = `NonZeroU64` internal ids); `VdevKind::{Disk,File,Mirror,Missing,Replacing,Top,…}`; `VdevState` (8 states, no resilvering/replacing) | present; `Replacing` kind exists, unused by any code path | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` |
@@ -174,37 +175,64 @@ lands in *this repo*, and the unit test that must exist when it's done.
   records the real `[offset, offset+size)` asize interval on the
   correctable-error path. 6 unit tests in `vdev/mod.rs` cover single/merge,
   order-independence, overlap semantics, full-range, clear splits, and size
-  summing. Parts 2-3 (RESILVERING/REPLACING/REPAIRING in `VdevState`, the
-  `vdev_mirror_state_change` transition table, and `vdev_state_to_name`) are
-  DEFERRED pending a call: this checkout's C `vdev_state_t` is the old 8-state
-  enum (no RESILVERING/REPAIRING/REPLACING), and the `VdevState` invariant is
-  "match C exactly" (ABI-stable), so adding those states would invent ABI
-  values absent from the reference.
-- **C reference:** `include/sys/vdev_rebuild.h` (`vdev_rebuild_phys_t` —
+  summing. **Parts 2-3 (the "state machine" additions) were a misreading of C
+  and are DROPPED from K7-1** (verified against `/ssd/src/rust/zfs` =
+  `/home/alexander/zfs`, OpenZFS 2.4.99/master, which agrees with the vendored
+  2.4.4): `vdev_state_t` is exactly 8 values (UNKNOWN..HEALTHY) in both, and
+  `vdev_aux_t` has no RESILVERING/REPAIRING either. C never represents these
+  three as vdev states:
+  - **RESILVERING / REPAIRING / "awaiting resilver"** are DISPLAY overlays in
+    `zpool status` derived from **scan stats** (`dsl_scan_stat_t`), not stored
+    states. C `zpool_main.c:3131` prints "(resilvering)" when
+    `pss_state==DSS_SCANNING && vs_state==VDEV_STATE_HEALTHY &&
+    vs_scan_processed!=0 && pss_func==POOL_SCAN_RESILVER`, "(repairing)" for a
+    scrub/error scan with work pending on that vdev, and "(awaiting resilver)"
+    when `vs_resilver_deferred` is set. The pool-level
+    `ZPOOL_STATUS_RESILVERING` is the same scan-derived fact
+    (`pss_func==POOL_SCAN_RESILVER && pss_state==DSS_SCANNING`).
+  - **REPLACING** is a **vdev type** (`VDEV_TYPE_REPLACING`="replacing", a
+    config-tree node type), already modeled as `VdevKind::Replacing`. Rebuild
+    progress is the `vdev_rebuild` subsystem (`vdev_rebuild_stat_t` /
+    `vdev_rebuild_state_t` {NONE,ACTIVE,CANCELED,COMPLETE}; pool-level
+    `ZPOOL_STATUS_REBUILDING` from `vrs_state==VDEV_REBUILD_ACTIVE`).
+  - **REPAIRING as a stored state does not exist** in C (no
+    `VDEV_AUX_REPAIRING`, no `ZPOOL_STATUS_REPAIRING`); "repairing" is only
+    the scan-derived display label above.
+  So there is nothing to add to `VdevState` (it already matches the 8-state C
+  enum, and the "match C exactly" ABI invariant holds with no conflict).
+  RESILVERING/REPAIRING display re-scopes to **K7-2 (scan engine) + K7-8
+  (`render_pool_status`)** - the raw fields already exist in
+  `oxidefs-user/src/pool.rs` (`VS_SCAN_PROCESSED`, `VS_RESILVER_DEFERRED`,
+  `PSS_FUNC`/`PSS_STATE`, `POOL_SCAN_RESILVER`, `DSS_SCANNING`); REPLACING (a
+  vdev kind, already done) + rebuild stats belong to **K7-5**.
+- **C reference:** `include/sys/vdev_rebuild.h` (`vdev_rebuild_phys_t` -
   the DTL range layout), `dsl_scan.c:3769 dsl_scan_need_resilver` (range
-  membership semantics), `vdev.h` `vdev_state_t` (`VDEV_STATE_RESILVERING` /
-  `REPLACING` / `REPAIRING`), `vdev_mirror.c:939 vdev_mirror_state_change`
-  (the transition table), `vdev_mirror.c:605 vdev_mirror_io_start` (the DTL
-  write-path record).
+  membership semantics), `vdev_mirror.c:605 vdev_mirror_io_start` (the DTL
+  write-path record). The state surface is the 8-value `vdev_state_t`
+  (`include/sys/fs/zfs.h`) - unchanged; RESILVERING/REPAIRING are
+  `zpool_main.c` scan-stats overlays and REPLACING is the
+  `VDEV_TYPE_REPLACING` vdev type (see status note).
 - **State today:** `Dtl` is a `u64` counter (`vdev/mod.rs` L393-408 —
-  `need_resilver` returns "anything unreplicated"); `VdevState` has no
-  resilvering/replacing; `vdev_state_to_name` (`pool.rs` L273) can't name
-  them.
+  `need_resilver` returns "anything unreplicated"). `VdevState` (8 states)
+  and `VdevAux` (21) already match C; `vdev_state_to_name` (`pool.rs` L273)
+  mirrors C `zpool_state_to_name`; `VdevKind::Replacing` already exists.
 - **Where:** `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` — replace the
   counter with a sorted, coalesced **range set** (`add_range(start, end)`,
   `need_resilver(start, end) -> bool`, `clear_range`, `full_range()` for a
-  fresh child, `size_bytes()`); keep the public method names so the existing
-  `mirror_io_start` call sites keep compiling. `vdev/mirror.rs` — add the
-  RESILVERING/REPLACING transitions to `vdev_mirror_state_change`'s port.
-  `oxidefs/crates/oxidefs-user/src/pool.rs` — `vdev_state_to_name`
-  gains `REPAIRING`/`RESILVERING`/`REPLACING` (C `vdev_state_string` text).
-- **Acceptance test:** `dtl.rs` unit tests — interval add/merge
-  (adjacent + overlapping + contained), exact containment queries
-  (`dsl_scan_need_resilver` parity on a fixed case list),
-  `full_range` ⇒ every byte needs-resilver; a mirror state-transition table
-  test pinning C `vdev_mirror_state_change` outputs for (ONLINE, DEGRADED,
-  FAULTED, OFFLINE, RESILVERING, REPLACING) × (child online, offline,
-  faulted).
+  fresh child, `size_bytes()`, `is_empty()`, `range_count()`, `ranges()`);
+  keep the public method names so the existing `mirror_io_start` call sites
+  keep compiling. `vdev/mirror.rs` — record the real `[offset, offset+size)`
+  interval on the correctable-error path. **No change to `VdevState` or
+  `vdev_state_to_name`** (see status note: C does not add those states); the
+  RESILVERING/REPAIRING overlay is a K7-8 `render_pool_status` concern and
+  REPLACING is the existing `VdevKind`.
+- **Acceptance test:** `vdev/mod.rs` unit tests (done) — interval add/merge
+  (adjacent + overlapping + contained), order-independence, exact containment
+  queries (`dsl_scan_need_resilver` parity on a fixed case list),
+  `full_range` ⇒ every byte needs-resilver, `clear_range` split/excise, and
+  size summing. (The original spec's "mirror state-transition table ...
+  RESILVERING, REPLACING" test is dropped: those are not `vdev_state_t`
+  values in C - see status note.)
 
 ### 2.2 The scan engine — `dsl_scan` port (K7-2)
 
