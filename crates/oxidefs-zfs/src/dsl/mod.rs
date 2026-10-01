@@ -64,6 +64,6 @@ pub use prop::{
 };
 pub use synctask::null_checkfunc;
 pub use userhold::{
-    busy_message, user_get_holds, user_hold, user_hold_check, user_hold_onexit_cleanup,
-    user_release, DslUserHold,
+    busy_message, user_get_holds, user_hold, user_hold_check, user_hold_many,
+    user_hold_onexit_cleanup, user_release, user_release_many, DslUserHold,
 };

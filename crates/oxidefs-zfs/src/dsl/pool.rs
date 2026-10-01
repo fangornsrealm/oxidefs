@@ -1232,6 +1232,40 @@ impl DslPool {
         self.datasets.get_mut(&dsobj)
     }
 
+    /// K5 §8 — the head `name` plus every nested descendant **filesystem** in
+    /// name order (C `zfs_iter_filesystems_v2`): the shared prerequisite for
+    /// the recursive verbs (`hold -r` / `release -r` / `snapshot -r` /
+    /// `holds -r`). Snapshots (`…@tag`) are excluded — only writable
+    /// filesystems / clones are iterated.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed `name`, or a `name` that is
+    ///   itself a snapshot;
+    /// - [`Error::DatasetNotFound`] — the head does not exist (C `lzc_exists`
+    ///   on the head).
+    pub fn descendants_of(&self, name: &str) -> OxideResult<Vec<String>> {
+        let head = self.resolve_name(name)?;
+        if head.contains('@') {
+            return Err(Error::InvalidArgument);
+        }
+        if !self.datasets.values().any(|d| d.name == head) {
+            return Err(Error::DatasetNotFound);
+        }
+        let mut children: Vec<String> = self
+            .datasets
+            .values()
+            .filter(|d| d.name.len() > head.len())
+            .filter(|d| d.name.as_bytes().starts_with(head.as_bytes()))
+            .filter(|d| d.name.as_bytes()[head.len()] == b'/')
+            .filter(|d| !d.name.contains('@'))
+            .map(|d| d.name.clone())
+            .collect();
+        children.sort();
+        children.insert(0, head);
+        Ok(children)
+    }
+
     /// The dataset by full name (C `dsl_dataset_name_search`): the plain
     /// name scan first (a snapshot is a `datasets` entry named
     /// `pool/head@tag`, so the scan already finds it), then the `head@tag`
@@ -2889,6 +2923,27 @@ impl DslPool {
         self.snapshot_diduse_space(head_dsobj, DSL_DATASET_SPACE);
         self.write_dataset(head_dsobj, txg)?;
         Ok(snap_dsobj)
+    }
+
+    /// K5 §8 D15 — `zfs snapshot -r <head>@<tag>`: snapshot the head and every
+    /// descendant filesystem (C `zfs_snapshot` recursive — one `zfs_snapshot_nvl`
+    /// nvlist → one batched ioctl). **First-error-wins** (C reports the first
+    /// per-name failure; a missing child snapshot is not an error — only the
+    /// head is required to exist, and `descendants_of` enforces that).
+    ///
+    /// # Errors
+    ///
+    /// The first of: [`Error::InvalidArgument`] (a bad tag/name),
+    /// [`Error::DatasetNotFound`] (the head is missing),
+    /// [`Error::NotSupported`] (a head is itself a snapshot),
+    /// [`Error::AlreadyExists`] (a snapshot already exists),
+    /// [`Error::QuotaExceeded`] / [`Error::NoSpaceLeft`] (the space gate).
+    pub fn snapshot_recursive(&mut self, head_name: &str, tag: &str, txg: Txg) -> OxideResult<()> {
+        let heads = self.descendants_of(head_name)?;
+        for head in &heads {
+            self.snapshot(head, tag, txg)?;
+        }
+        Ok(())
     }
 
     /// The OLD name-ZAP layout's snapshot record (C `dsl_dataset_create_sync`
@@ -4837,7 +4892,10 @@ fn read_ds_bonus(
 mod tests {
     use super::*;
     use crate::dsl::dataset::DSL_DATASET_SPACE;
-    use crate::dsl::userhold::{user_get_holds, user_hold, user_release};
+    use crate::dsl::userhold::{
+        user_get_holds, user_hold, user_hold_many, user_release, user_release_many,
+        validate_hold_tag,
+    };
     use crate::io::zio::MockExecutor;
     use crate::zil::{Itx, Replay};
     use oxidefs_kernel::sync::{Arc, Mutex};
@@ -5721,6 +5779,118 @@ mod tests {
         pool3
             .destroy_dataset("tank/a", TXG, false)
             .expect("destroy after release");
+    }
+
+    // -- K5 §8 D12/D13 — recursive hold / release (_many verbs) ----------
+
+    /// D17 — tag validation: non-empty, no `.` prefix, within the on-disk
+    /// width.
+    #[test]
+    fn validate_hold_tag_rejects_reserved_and_oversized() {
+        assert!(validate_hold_tag("x").is_ok());
+        assert!(validate_hold_tag("x.y-z_9").is_ok());
+        assert!(matches!(validate_hold_tag(""), Err(Error::InvalidArgument)));
+        assert!(matches!(
+            validate_hold_tag(".x"),
+            Err(Error::InvalidArgument)
+        ));
+        assert!(matches!(
+            validate_hold_tag(&"a".repeat(256)),
+            Err(Error::InvalidArgument)
+        ));
+        // 255 is the width itself — accepted.
+        assert!(validate_hold_tag(&"a".repeat(255)).is_ok());
+    }
+
+    /// D12 — `user_hold_many`: first-error-wins, head first (the head is the
+    /// first entry); the later entries are untouched when the head fails.
+    #[test]
+    fn user_hold_many_first_error_wins_head_first() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("create a");
+        pool.create_dataset("b", TXG).expect("create b");
+        let a = pool.dataset_by_name("tank/a").expect("tank/a").dsobj;
+        let b = pool.dataset_by_name("tank/b").expect("tank/b").dsobj;
+        user_hold(&mut pool, a, "t", 1, TXG).expect("pre-hold a");
+
+        // The head (first entry) is already held → `AlreadyExists` wins, and
+        // the later entry (`b`) must not have been modified.
+        let err = user_hold_many(&mut pool, &[a, b], "t", 2, TXG).unwrap_err();
+        assert_eq!(err, Error::AlreadyExists);
+        assert!(
+            user_get_holds(&pool, b).expect("b holds").is_empty(),
+            "first-error-wins: the later entry is untouched"
+        );
+
+        // A fresh tag lands on both.
+        user_hold_many(&mut pool, &[a, b], "u", 3, TXG).expect("hold both");
+        assert_eq!(user_get_holds(&pool, a).expect("a holds").len(), 2);
+        assert_eq!(user_get_holds(&pool, b).expect("b holds").len(), 1);
+    }
+
+    /// D13 — `user_release_many`: each node is classified (missing snapshot
+    /// → `DatasetNotFound`, not held → `NotFound`, held → released) and the
+    /// iteration continues (C `zfs_release_one`); a non-empty release set
+    /// releases all — silent, even when other nodes erred; an empty release
+    /// set reports the **last** node's error (head first): not held →
+    /// `NotFound` (C ESRCH), missing snapshot → `DatasetNotFound` (C
+    /// ENOENT). No tag validation — a dot-tag is a plain (unheld) name (C
+    /// `zfs_release` has no `.`-reserved check; that is hold-only).
+    #[test]
+    fn user_release_many_partial_and_last_error_wins() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("create a");
+        pool.create_dataset("a/b", TXG).expect("create a/b");
+        pool.snapshot("a", "s", TXG).expect("snap head");
+        pool.snapshot("a/b", "s", TXG).expect("snap child");
+        let head = pool.dataset_by_name("tank/a@s").expect("tank/a@s").dsobj;
+        let child = pool
+            .dataset_by_name("tank/a/b@s")
+            .expect("tank/a/b@s")
+            .dsobj;
+
+        // 1. Partial release: the head is held, the child is not → the head
+        //    releases silently, the child is untouched.
+        user_hold(&mut pool, head, "t", 1, TXG).expect("hold head");
+        user_release_many(&mut pool, "a", "s", "t", TXG).expect("partial release");
+        assert!(
+            user_get_holds(&pool, head).expect("head holds").is_empty(),
+            "the held node is released"
+        );
+        assert!(
+            user_get_holds(&pool, child)
+                .expect("child holds")
+                .is_empty(),
+            "the unheld node is untouched"
+        );
+
+        // 2. Empty release set, both nodes present but not held → the last
+        //    node's ESRCH.
+        assert_eq!(
+            user_release_many(&mut pool, "a", "s", "t", TXG),
+            Err(Error::NotFound)
+        );
+        // A dot-tag is not validated on the release side — the same ESRCH.
+        assert_eq!(
+            user_release_many(&mut pool, "a", "s", ".x", TXG),
+            Err(Error::NotFound)
+        );
+
+        // 3. Empty release set, the child lacks the snapshot → the child's
+        //    ENOENT is the last node's error.
+        pool.create_dataset("c", TXG).expect("create c");
+        pool.create_dataset("c/d", TXG).expect("create c/d");
+        pool.snapshot("c", "s", TXG).expect("snap c (head only)");
+        assert_eq!(
+            user_release_many(&mut pool, "c", "s", "t", TXG),
+            Err(Error::DatasetNotFound)
+        );
+
+        // 4. A missing head is `DatasetNotFound`.
+        assert_eq!(
+            user_release_many(&mut pool, "nope", "s", "t", TXG),
+            Err(Error::DatasetNotFound)
+        );
     }
 
     // -- volumes (Layer 9, PLAN §4.5) --------------------------------------

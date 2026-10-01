@@ -216,8 +216,13 @@ enum Command {
         /// The hold tag.
         tag: String,
 
-        /// The dataset to hold.
+        /// The dataset (or `head@snap`) to hold.
         dataset: String,
+
+        /// Recurse: also hold the tag on every descendant `child@snap` that
+        /// exists (C `zfs hold -r`).
+        #[arg(short = 'r', long = "recursive")]
+        recursive: bool,
     },
 
     /// Release a held tag from a dataset (engine mode, `OFS_ROOT`).
@@ -225,8 +230,13 @@ enum Command {
         /// The tag to release.
         tag: String,
 
-        /// The dataset holding the tag.
+        /// The dataset (or `head@snap`) holding the tag.
         dataset: String,
+
+        /// Recurse: also release the tag from every descendant `child@snap`
+        /// (C `zfs release -r`).
+        #[arg(short = 'r', long = "recursive")]
+        recursive: bool,
     },
 
     /// Drive the ZPL file-system I/O surface (engine mode, `OFS_ROOT`).
@@ -477,8 +487,16 @@ fn run(cli: &Cli) -> Result<()> {
             cli.json,
             cli.mount.as_deref(),
         ),
-        Command::Hold { tag, dataset } => cmd_hold(tag, dataset),
-        Command::Release { tag, dataset } => cmd_release(tag, dataset),
+        Command::Hold {
+            tag,
+            dataset,
+            recursive,
+        } => cmd_hold(tag, dataset, *recursive),
+        Command::Release {
+            tag,
+            dataset,
+            recursive,
+        } => cmd_release(tag, dataset, *recursive),
         Command::Fs { op } => cmd_fs(op),
     }
 }
@@ -1429,12 +1447,28 @@ fn cmd_destroy(
 // Engine-mode handlers (active when `OFS_ROOT` names the engine root)
 // ─────────────────────────────────────────────────────────────────────
 
+/// The C `zfs hold` usage text (stderr after `tag may not start with '.'`,
+/// rc 2) — probed byte-exact from live OpenZFS 2.4.4 (the `hold` line is
+/// tab-indented; `zfs_main.c` line 412 + the `usage()` footer).
+const HOLD_USAGE: &str = "usage:\n\thold [-r] <tag> <snapshot> ...\n\nFor the property list, run: zfs set|get\n\nFor the delegated permission list, run: zfs allow|unallow\n\nFor further help on a command or topic, run: zfs help [<topic>]";
+
 /// Hold a snapshot tag on a dataset (C `zfs hold <tag> <ds>`) — engine
 /// mode only: holds gate `destroy` (C `dsl_destroy_head_check` → EBUSY).
-fn cmd_hold(tag: &str, dataset: &str) -> Result<()> {
+///
+/// With `-r` (C `zfs hold -r`, K5 §8 D12) the tag is held on `<head>@<snap>`
+/// and on every descendant `child@snap` that exists.
+fn cmd_hold(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
     if !engine_mode() {
         eprintln!("ofs: hold is available in engine mode (set OFS_ROOT to the engine root)");
         std::process::exit(1);
+    }
+    // D17 (C `zfs_do_hold_rele_impl`, hold-only): the `.`-reserved tag
+    // prefix is a command-level error — real zfs prints this, the usage,
+    // and exits 2 (C `usage(B_FALSE)`; the release side has no such check).
+    if tag.starts_with('.') {
+        eprintln!("tag may not start with '.'");
+        eprintln!("{HOLD_USAGE}");
+        std::process::exit(2);
     }
     validate_dataset_name(dataset)?;
     let root = oxidefs_fuse::engine::default_root();
@@ -1449,20 +1483,34 @@ fn cmd_hold(tag: &str, dataset: &str) -> Result<()> {
             std::process::exit(1);
         }
     };
-    if let Err(e) = pool.hold(dataset, tag, Txg::MINIMUM) {
-        eprintln!(
-            "{}",
+    let result = if recursive {
+        pool.hold_recursive(dataset, tag, Txg::MINIMUM)
+    } else {
+        pool.hold(dataset, tag, Txg::MINIMUM)
+    };
+    if let Err(e) = result {
+        let msg = if recursive {
+            hold_recursive_error(&pool, dataset, tag, &e)
+        } else {
             oxidefs_fuse::engine::error_message("hold", dataset, &e)
-        );
+        };
+        eprintln!("{msg}");
         std::process::exit(1);
     }
     // C `zfs hold`: silent on success.
     Ok(())
 }
 
-/// Release a held tag from a dataset (C `zfs release <tag> <ds>`) —
-/// engine mode only.
-fn cmd_release(tag: &str, dataset: &str) -> Result<()> {
+/// Release a held tag from a dataset (C `zfs release <tag> <ds>`) — engine
+/// mode only.
+///
+/// With `-r` (C `zfs release -r`, K5 §8 D13) the tag is released from
+/// `<head>@<snap>` and every descendant `child@snap` that exists.
+///
+/// Note: unlike `hold`, C `zfs release` has **no** `.`-reserved tag check
+/// (C `zfs_do_hold_rele_impl`: the check is `holding`-only) — a dot-tag
+/// release is a plain not-held tag, `no such tag on this dataset`.
+fn cmd_release(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
     if !engine_mode() {
         eprintln!("ofs: release is available in engine mode (set OFS_ROOT to the engine root)");
         std::process::exit(1);
@@ -1480,8 +1528,15 @@ fn cmd_release(tag: &str, dataset: &str) -> Result<()> {
             std::process::exit(1);
         }
     };
-    if let Err(e) = pool.release(dataset, tag, Txg::MINIMUM) {
-        let msg = if matches!(e, Error::NotFound) {
+    let result = if recursive {
+        pool.release_recursive(dataset, tag, Txg::MINIMUM)
+    } else {
+        pool.release(dataset, tag, Txg::MINIMUM)
+    };
+    if let Err(e) = result {
+        let msg = if recursive {
+            release_recursive_error(&pool, dataset, &e)
+        } else if matches!(e, Error::NotFound) {
             // The dataset exists but the tag is not held (C `zfs release`).
             format!("cannot release '{dataset}@{tag}': hold does not exist")
         } else {
@@ -1492,6 +1547,76 @@ fn cmd_release(tag: &str, dataset: &str) -> Result<()> {
     }
     // C `zfs release`: silent on success.
     Ok(())
+}
+
+/// K5 §8 D12 — the recursive-hold error text (C `zfs hold -r` /
+/// `zfs_hold_nvl`), distinct from the shared `error_message` (which maps
+/// `AlreadyExists` → "dataset already exists" — correct for create/clone, but
+/// a hold reports the already-held tag, `tag already exists on this dataset`).
+///
+/// The error names the *specific* snapshot (C `zfs_hold_nvl` reports the
+/// kernel's per-snapshot EEXIST with that snapshot's name — probed: a
+/// child-only hold reads `cannot hold snapshot '<child>@<snap>'`), and the
+/// two missing-dataset cases keep the C wording (probed, zfs 2.4.4):
+/// the head itself is missing → `cannot open '<head>': dataset does not
+/// exist` (the `@snap` suffix is *not* in the reported name); the head exists
+/// but no node carries the snapshot → `cannot hold snapshot '<head>@<snap>':
+/// dataset does not exist` (C `zfs_hold`'s empty collection, ENOENT).
+fn hold_recursive_error(
+    pool: &oxidefs_fuse::engine::Pool,
+    dataset: &str,
+    tag: &str,
+    e: &Error,
+) -> String {
+    match e {
+        Error::AlreadyExists => {
+            let name = pool
+                .first_held_recursive(dataset, tag)
+                .unwrap_or_else(|| dataset.to_string());
+            format!("cannot hold snapshot '{name}': tag already exists on this dataset")
+        }
+        Error::DatasetNotFound => {
+            let head = dataset.rsplit_once('@').map(|(h, _)| h).unwrap_or(dataset);
+            if pool.dataset(head).is_none() {
+                format!("cannot open '{head}': dataset does not exist")
+            } else {
+                format!("cannot hold snapshot '{dataset}': dataset does not exist")
+            }
+        }
+        Error::InvalidArgument if !dataset.contains('@') => {
+            format!("'{dataset}' is not a snapshot")
+        }
+        other => oxidefs_fuse::engine::error_message("hold", dataset, other),
+    }
+}
+
+/// K5 §8 D13 — the recursive-release error text (C `zfs release -r`).
+///
+/// The message always names the **head** snapshot (C `zfs_release` builds
+/// the error from `zhp->zfs_name`); the *wording* is the **last** node's
+/// error (C `ha.error`, overwritten per node, head first) — probed, zfs
+/// 2.4.4: not-held (C ESRCH) → `no such tag on this dataset`, snapshot
+/// missing (C ENOENT) → `dataset does not exist`; a missing head reads
+/// `cannot open '<head>': dataset does not exist` (the `@snap` suffix is not
+/// in the reported name).
+fn release_recursive_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> String {
+    match e {
+        Error::NotFound => {
+            format!("cannot release hold from snapshot '{dataset}': no such tag on this dataset")
+        }
+        Error::DatasetNotFound => {
+            let head = dataset.rsplit_once('@').map(|(h, _)| h).unwrap_or(dataset);
+            if pool.dataset(head).is_none() {
+                format!("cannot open '{head}': dataset does not exist")
+            } else {
+                format!("cannot release hold from snapshot '{dataset}': dataset does not exist")
+            }
+        }
+        Error::InvalidArgument if !dataset.contains('@') => {
+            format!("'{dataset}' is not a snapshot")
+        }
+        other => oxidefs_fuse::engine::error_message("release", dataset, other),
+    }
 }
 
 /// Split a dataset-root-relative `path` into (parent, leaf): the parent is

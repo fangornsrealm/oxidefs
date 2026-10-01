@@ -36,8 +36,8 @@ pub use oxidefs_kernel::fdio::RawFdIo;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
-    busy_message, user_get_holds, user_hold, user_release, DslDataset, DslExecutor, DslPool,
-    DslPropValue, DslUserHold,
+    busy_message, user_get_holds, user_hold, user_hold_many, user_release, user_release_many,
+    DslDataset, DslExecutor, DslPool, DslPropValue, DslUserHold,
 };
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
@@ -674,6 +674,102 @@ impl Pool {
     pub fn holds(&self, name: &str) -> OxideResult<Vec<DslUserHold>> {
         let dsobj = self.dataset_dsobj(name)?;
         user_get_holds(&self.pool, dsobj)
+    }
+
+    /// K5 §8 D12 — `zfs hold -r <tag> <head>@<snap>`: hold `tag` on the head
+    /// snapshot `<head>@<snap>` and on every descendant snapshot
+    /// `<child>@<snap>` that exists (C `zfs_hold`: each node is added "if
+    /// it exists" — a missing head snapshot is **not** an error when a
+    /// descendant carries the snapshot; only a zero-entry collection fails,
+    /// C `zfs_hold`'s ENOENT). The kernel check phase is all-or-nothing:
+    /// the first already-held snapshot aborts, nothing is applied (C
+    /// `dsl_dataset_user_hold`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `snap_name` is not a `head@snap`
+    ///   snapshot, or a tag failing [`validate_hold_tag`](oxidefs_zfs::dsl);
+    /// - [`Error::DatasetNotFound`] — the head dataset is missing, or no
+    ///   node in the tree carries the snapshot (C `zfs_hold`'s empty
+    ///   collection → ENOENT);
+    /// - [`Error::AlreadyExists`] — the tag is already held on a snapshot
+    ///   (C EEXIST, `cannot hold snapshot '<name>': tag already exists on
+    ///   this dataset` — `<name>` is *that* snapshot, see
+    ///   [`Self::first_held_recursive`]).
+    pub fn hold_recursive(&mut self, snap_name: &str, tag: &str, txg: Txg) -> OxideResult<()> {
+        let dsobjs = self.recursive_snap_dsobjs(snap_name)?;
+        if dsobjs.is_empty() {
+            return Err(Error::DatasetNotFound);
+        }
+        user_hold_many(&mut self.pool, &dsobjs, tag, FIXED_NOW, txg)
+    }
+
+    /// K5 §8 D13 — `zfs release -r <tag> <head>@<snap>`: release `tag` from
+    /// the head snapshot and every descendant snapshot that exists (C
+    /// `zfs_release` / `zfs_release_one`): per-node classification (missing
+    /// snapshot / not held / held) with the iteration continuing; a
+    /// non-empty release set releases all (silent); an empty one reports
+    /// the **last** node's error (head first) — not-held → `NotFound` (C
+    /// ESRCH, `no such tag on this dataset`), missing snapshot →
+    /// `DatasetNotFound` (C ENOENT, `dataset does not exist`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `snap_name` is not a `head@snap`
+    ///   snapshot;
+    /// - [`Error::DatasetNotFound`] — the head dataset is missing, or
+    ///   nothing was released and the last node's snapshot is missing;
+    /// - [`Error::NotFound`] — nothing was released and the last node is
+    ///   not held (C ESRCH).
+    pub fn release_recursive(&mut self, snap_name: &str, tag: &str, txg: Txg) -> OxideResult<()> {
+        let (head, snap) = snap_name.rsplit_once('@').ok_or(Error::InvalidArgument)?;
+        user_release_many(&mut self.pool, head, snap, tag, txg)
+    }
+
+    /// K5 §8 D12 — the recursive collection (C `zfs_hold_one` /
+    /// `zfs_release_one` over `zfs_iter_filesystems_v2`): the dsobjs of
+    /// every node in the head's tree carrying the snapshot — head first,
+    /// then the descendants in name order. A node without the snapshot is
+    /// **skipped** (C adds each "if it exists"), the head included: a
+    /// missing head snapshot yields an empty collection, which is the C
+    /// `zfs_hold` ENOENT case the caller reports.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `snap_name` has no `head@snap` form;
+    /// - [`Error::DatasetNotFound`] — the head dataset is missing.
+    fn recursive_snap_dsobjs(&self, snap_name: &str) -> OxideResult<Vec<u64>> {
+        let (head, snap) = snap_name.rsplit_once('@').ok_or(Error::InvalidArgument)?;
+        let full_head = self.pool.resolve_name(head)?;
+        let heads = self.pool.descendants_of(&full_head)?;
+        let mut dsobjs = Vec::new();
+        for fs in &heads {
+            let snap_full = format!("{fs}@{snap}");
+            if let Some(ds) = self.pool.dataset_by_name(&snap_full) {
+                dsobjs.push(ds.dsobj);
+            }
+        }
+        Ok(dsobjs)
+    }
+
+    /// K5 §8 D12 — the first snapshot (head first) of the recursive
+    /// collection already holding `tag`, if any. C `zfs_hold_nvl` reports
+    /// the per-snapshot EEXIST with *that* snapshot's name — probed:
+    /// `cannot hold snapshot '<child>@<snap>': tag already exists on this
+    /// dataset` when only the child is held.
+    #[must_use]
+    pub fn first_held_recursive(&self, snap_name: &str, tag: &str) -> Option<String> {
+        let (head, snap) = snap_name.rsplit_once('@')?;
+        let full_head = self.pool.resolve_name(head).ok()?;
+        let fs_list = self.pool.descendants_of(&full_head).ok()?;
+        fs_list
+            .into_iter()
+            .map(|fs| format!("{fs}@{snap}"))
+            .find(|name| {
+                self.pool
+                    .dataset_by_name(name)
+                    .is_some_and(|ds| ds.userholds.contains_key(tag))
+            })
     }
 
     // -- volumes (C `zfs create -V -s`) -----------------------------------
@@ -1442,6 +1538,170 @@ mod tests {
         pool.destroy_dataset("tank/data@s1", TXG, false)
             .expect("destroy snap");
         assert!(pool.dataset("tank/data@s1").is_none());
+    }
+
+    /// K5 §8 D12/D13 — recursive hold / release (C `zfs hold -r` /
+    /// `zfs release -r`): the tag lands on the head snapshot **and** every
+    /// descendant snapshot that exists (a descendant without the snapshot
+    /// is skipped, not an error); a head snapshot that is missing is an
+    /// error only when *no* node carries it (C `zfs_hold`'s empty
+    /// collection → ENOENT; a child-only snapshot is held fine); the kernel
+    /// check phase is all-or-nothing (`AlreadyExists`, nothing applied, the
+    /// error naming the first held snapshot); release classifies each node
+    /// and continues — a partial release succeeds silently, and an empty
+    /// release set reports the **last** node's error (head first):
+    /// not-held → `NotFound` (C ESRCH), missing snapshot →
+    /// `DatasetNotFound` (C ENOENT); a non-snapshot name is
+    /// `InvalidArgument`.
+    #[test]
+    fn hold_release_recursive_follows_descendants() {
+        let root = temp_root("eng_k5_rhold");
+        let root = root.path();
+
+        // Two-deep tree; both snapshots exist.
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+            pool.create_dataset("data", TXG).expect("data");
+            pool.create_dataset("data/b", TXG).expect("data/b");
+            pool.snapshot("data", "s1", TXG).expect("snap head");
+            pool.snapshot("data/b", "s1", TXG).expect("snap child");
+
+            // The tag lands on both snapshots.
+            pool.hold_recursive("tank/data@s1", "keep", TXG)
+                .expect("hold -r");
+            assert_eq!(pool.holds("tank/data@s1").expect("head holds").len(), 1);
+            assert_eq!(pool.holds("tank/data/b@s1").expect("child holds").len(), 1);
+
+            // Already held → `AlreadyExists` (C EEXIST, all-or-nothing).
+            assert_eq!(
+                pool.hold_recursive("tank/data@s1", "keep", TXG)
+                    .unwrap_err(),
+                Error::AlreadyExists
+            );
+            // The EEXIST error names the first held snapshot (C
+            // `zfs_hold_nvl`'s per-snapshot name).
+            assert_eq!(
+                pool.first_held_recursive("tank/data@s1", "keep"),
+                Some("tank/data@s1".to_string())
+            );
+
+            // Release clears both.
+            pool.release_recursive("tank/data@s1", "keep", TXG)
+                .expect("release -r");
+            assert!(pool.holds("tank/data@s1").expect("head holds").is_empty());
+            assert!(pool
+                .holds("tank/data/b@s1")
+                .expect("child holds")
+                .is_empty());
+
+            // Not held (both nodes) → the last node's ESRCH (C: `no such
+            // tag on this dataset`).
+            assert_eq!(
+                pool.release_recursive("tank/data@s1", "keep", TXG)
+                    .unwrap_err(),
+                Error::NotFound
+            );
+
+            // Missing head snapshot (both nodes) / missing head dataset →
+            // `DatasetNotFound` (C ENOENT / `cannot open`).
+            assert_eq!(
+                pool.hold_recursive("tank/data@ghost", "keep", TXG)
+                    .unwrap_err(),
+                Error::DatasetNotFound
+            );
+            assert_eq!(
+                pool.release_recursive("tank/data@ghost", "keep", TXG)
+                    .unwrap_err(),
+                Error::DatasetNotFound
+            );
+            assert_eq!(
+                pool.hold_recursive("tank/ghost@s1", "keep", TXG)
+                    .unwrap_err(),
+                Error::DatasetNotFound
+            );
+            assert_eq!(
+                pool.release_recursive("tank/ghost@s1", "keep", TXG)
+                    .unwrap_err(),
+                Error::DatasetNotFound
+            );
+
+            // A non-snapshot name is refused (C `'x' is not a snapshot`).
+            assert_eq!(
+                pool.hold_recursive("tank/data", "keep", TXG).unwrap_err(),
+                Error::InvalidArgument
+            );
+            assert_eq!(
+                pool.release_recursive("tank/data", "keep", TXG)
+                    .unwrap_err(),
+                Error::InvalidArgument
+            );
+        }
+
+        // A descendant without the snapshot is skipped, not an error (C
+        // `zfs_hold_one` / `zfs_release_one`: add each "if it exists"); the
+        // head snapshot missing is fine when a descendant carries it (C
+        // `zfs_hold` collects what exists — the child is held, rc0), and a
+        // partial release succeeds silently when any node is held.
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.create_dataset("data/c", TXG).expect("data/c"); // no @s1
+        pool.hold_recursive("tank/data@s1", "again", TXG)
+            .expect("hold -r (c skipped)");
+        assert_eq!(pool.holds("tank/data@s1").expect("head holds").len(), 1);
+        assert_eq!(pool.holds("tank/data/b@s1").expect("child holds").len(), 1);
+        assert!(
+            pool.dataset("tank/data/c@s1").is_none(),
+            "the missing descendant snapshot is not created or held"
+        );
+        // Partial release: the child lacks @again — its ENOENT is recorded
+        // but the head's hold releases (C: the non-empty set wins, silent).
+        pool.release_recursive("tank/data@s1", "again", TXG)
+            .expect("release -r (c skipped)");
+        assert!(pool.holds("tank/data@s1").expect("head holds").is_empty());
+        assert!(pool
+            .holds("tank/data/b@s1")
+            .expect("child holds")
+            .is_empty());
+
+        // A child-only snapshot: the head lacks the tag — the child is
+        // held, rc0 (probed on zfs 2.4.4); the EEXIST names the child.
+        pool.create_dataset("data/d", TXG).expect("data/d");
+        pool.snapshot("data/d", "solo", TXG)
+            .expect("snap child-only");
+        pool.hold_recursive("tank/data@solo", "solo-t", TXG)
+            .expect("child-only hold (C holds the child)");
+        assert_eq!(pool.holds("tank/data/d@solo").expect("d holds").len(), 1);
+        assert_eq!(
+            pool.hold_recursive("tank/data@solo", "solo-t", TXG)
+                .unwrap_err(),
+            Error::AlreadyExists
+        );
+        assert_eq!(
+            pool.first_held_recursive("tank/data@solo", "solo-t"),
+            Some("tank/data/d@solo".to_string()),
+            "the EEXIST names the first held snapshot (the child)"
+        );
+        pool.release_recursive("tank/data@solo", "solo-t", TXG)
+            .expect("child-only release");
+        assert!(pool.holds("tank/data/d@solo").expect("d holds").is_empty());
+
+        // Last-error-wins discriminators: head not-held + child missing the
+        // snapshot → the child's ENOENT is last (`DatasetNotFound`); a leaf
+        // head not held → the leaf's ESRCH is last (`NotFound`).
+        pool.snapshot("data", "headonly", TXG)
+            .expect("snap head only");
+        assert_eq!(
+            pool.release_recursive("tank/data@headonly", "x", TXG)
+                .unwrap_err(),
+            Error::DatasetNotFound,
+            "the child's missing snapshot is the last node's error"
+        );
+        pool.snapshot("data/d", "leaf", TXG).expect("snap d (leaf)");
+        assert_eq!(
+            pool.release_recursive("tank/data/d@leaf", "x", TXG)
+                .unwrap_err(),
+            Error::NotFound,
+            "a leaf head that is not held is ESRCH (no such tag)"
+        );
     }
 
     /// The clone's ZPL data plane: a failed clone rolls the vdev copy
