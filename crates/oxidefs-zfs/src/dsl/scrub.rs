@@ -44,6 +44,7 @@ use crate::io::error::ZioError;
 use crate::io::types::{ZioFlags, ZioPriority};
 use crate::io::zio::ZioTransform;
 use crate::spa::LegExecutor;
+use crate::vdev::Dtl;
 
 use super::scan::DslScan;
 
@@ -198,6 +199,92 @@ pub fn scrub_blocks(
         .iter()
         .map(|(bm, bp)| scrub_block(legs, base, txg, *bm, bp, scan))
         .collect()
+}
+
+/// Resilver one block from a good (source) leg to a not-yet-participating
+/// (destination) leg (K7-5, the single→mirror attach): read + verify the
+/// source leg's copy, then write those **physical** bytes to the destination
+/// leg.
+///
+/// This is the same raw physical copy K7-3's scrub repair does
+/// ([`leg_read_verify`] + a `ZIO_FLAG_IO_REPAIR | ZIO_FLAG_SELF_HEAL` write),
+/// but driven with the resilver semantics: the source is a known-good leg
+/// (the mirror serves from it) and the destination is the fresh leg being
+/// brought up (C `vdev_mirror`'s `ZIO_FLAG_RESILVER` rebuild).
+///
+/// `Err` if the source leg failed verification (no good bytes to copy) or
+/// the write to the destination leg failed.
+fn resilver_block(
+    source: &Arc<dyn BlockIo>,
+    dest: &Arc<dyn BlockIo>,
+    base: u64,
+    txg: Txg,
+    offset: u64,
+    psize: u64,
+    bp: &BlkPtr,
+) -> Result<(), ZioError> {
+    // The source leg is good (the mirror serves from it): read + verify to
+    // obtain the physical bytes to copy (K7-3's `leg_read_verify`).
+    let good = leg_read_verify(source, base, txg, offset, psize, bp)?;
+
+    // A raw physical write to the destination leg (no re-compress) — the
+    // resilver rebuild (C `ZIO_FLAG_IO_REPAIR | ZIO_FLAG_SELF_HEAL |
+    // ZIO_FLAG_RESILVER`).
+    let w = zio_write_phys(txg, ZioPriority::Rebuild, offset, psize);
+    w.set_bp(*bp);
+    w.set_data(&good);
+    w.set_flags(
+        w.flags()
+            .union(ZioFlags::IO_REPAIR)
+            .union(ZioFlags::SELF_HEAL)
+            .union(ZioFlags::RESILVER),
+    );
+    let executor = LegExecutor::new(Arc::clone(dest), base);
+    match w.execute(&executor) {
+        ZioError::Ok => Ok(()),
+        e => Err(e),
+    }
+}
+
+/// Resilver a block list from a good (source) leg to a fresh (destination)
+/// leg (K7-5): for every `(bookmark, block pointer)` pair whose range the
+/// destination's DTL still marks un-resilvered, copy the source's physical
+/// bytes over. Holes and embedded blocks carry no data of their own (C
+/// `dsl_scan_scrub_cb` skips them — no I/O), so they are left to the
+/// caller's full-range clear (a fresh leg's DTL starts as one `[0, asize)`
+/// range and is emptied when the resilver completes).
+///
+/// `dtl` is the destination leg's dirty-txg list; a block is skipped when its
+/// `[offset, offset+psize)` range is already clear (a prior partial resilver
+/// — C `dsl_scan_need_resilver`). Returns the number of blocks copied.
+pub fn resilver_blocks(
+    source: &Arc<dyn BlockIo>,
+    dest: &Arc<dyn BlockIo>,
+    base: u64,
+    txg: Txg,
+    blocks: &[(Zbookmark, BlkPtr)],
+    dtl: &mut Dtl,
+) -> Result<usize, ZioError> {
+    let mut count = 0usize;
+    for (_bm, bp) in blocks {
+        // Holes and embedded blocks: no I/O of their own (C
+        // `dsl_scan_scrub_cb` skip) — their data lives in the containing
+        // block, so a fresh leg is trivially in sync here.
+        if bp.is_hole() || bp.is_embedded() {
+            continue;
+        }
+        let offset = bp.blk_dva[0].offset;
+        let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+        // The destination already has this range (a prior partial resilver):
+        // skip the copy (C `dsl_scan_need_resilver`).
+        if !dtl.need_resilver(offset, offset + psize) {
+            continue;
+        }
+        resilver_block(source, dest, base, txg, offset, psize, bp)?;
+        dtl.clear_range(offset, offset + psize);
+        count += 1;
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -545,5 +632,50 @@ mod tests {
         assert_eq!(out, ScrubBlockOutcome::Repaired);
         assert_eq!(b.bytes(BASE + OFF, SIZE as usize), data);
         assert_eq!(a.bytes(BASE + OFF, SIZE as usize), data);
+    }
+
+    #[test]
+    fn resilver_copies_the_good_leg_byte_exact_to_the_fresh_leg() {
+        // A non-uniform payload on the good (source) leg; the fresh (dest) leg
+        // is empty. The resilver must copy every byte to the fresh leg and
+        // clear the DTL's range for the block.
+        let mut data = Vec::with_capacity(SIZE as usize);
+        for i in 0..SIZE as usize {
+            data.push((i & 0xFF) as u8);
+        }
+        let src_mem = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        let dst_mem = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        src_mem.put(BASE + OFF, &data);
+        let source = Arc::from_concrete(Arc::clone(&src_mem));
+        let dest = Arc::from_concrete(Arc::clone(&dst_mem));
+
+        let mut bp = fletcher4_bp();
+        bp.cksum = fletcher4_compute(&data);
+
+        // The fresh leg starts as "fully un-resilvered" (one `[0, size)` range).
+        let mut dtl = Dtl::new();
+        dtl.full_range(OFF + SIZE);
+        assert!(
+            dtl.need_resilver(OFF, OFF + SIZE),
+            "the block needs resilvering"
+        );
+
+        let copied = resilver_blocks(&source, &dest, BASE, TXG, &[(bm(), bp)], &mut dtl).unwrap();
+
+        assert_eq!(copied, 1, "one block was copied");
+        assert_eq!(
+            dst_mem.bytes(BASE + OFF, SIZE as usize),
+            data,
+            "the fresh leg is byte-exact"
+        );
+        assert_eq!(
+            src_mem.bytes(BASE + OFF, SIZE as usize),
+            data,
+            "the good leg is untouched"
+        );
+        assert!(
+            !dtl.need_resilver(OFF, OFF + SIZE),
+            "the block's range is clear after the resilver"
+        );
     }
 }
