@@ -128,6 +128,12 @@ enum Command {
         /// Force destruction even if children exist (implies recursive).
         #[arg(short, long)]
         force: bool,
+
+        /// C `zfs destroy -d`: defer destruction of a snapshot — the hold
+        /// and dependent-clone gates are bypassed (C `lzc_destroy_snaps`
+        /// `defer`). Snapshot-only; a name without `@` is refused.
+        #[arg(short, long)]
+        defer: bool,
     },
 
     /// Create one or more snapshots.
@@ -465,10 +471,12 @@ fn run(cli: &Cli) -> Result<()> {
             recursive,
             recursive_upper,
             force,
+            defer,
         } => cmd_destroy(
             name,
             *recursive || *recursive_upper,
             *force,
+            *defer,
             cli.json,
             cli.mount.as_deref(),
         ),
@@ -1260,6 +1268,7 @@ fn cmd_destroy(
     name: &str,
     recursive: bool,
     force: bool,
+    defer: bool,
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
@@ -1269,6 +1278,9 @@ fn cmd_destroy(
         "name": name,
         "recursive": recursive,
         "force": force || recursive,
+        // D16: the fuse/dispatch path keeps its pre-`-d` behavior; the flag
+        // is recorded for the payload consumer.
+        "defer": defer,
     });
 
     let desc = CommandDescriptor {
@@ -1288,13 +1300,20 @@ fn cmd_destroy(
     if engine_mode() {
         let root = oxidefs_fuse::engine::default_root();
         let pool_name = name.split('/').next().unwrap_or(name);
+        // D16 (C `destroy -d` sets `type = ZFS_TYPE_SNAPSHOT`): a name
+        // without `@` is refused BEFORE any pool open (probed: the message
+        // fires even for an existing filesystem).
+        if defer && !name.contains('@') {
+            eprintln!("cannot open '{name}': missing '@' delimiter in snapshot name");
+            std::process::exit(1);
+        }
         // C-compatible SPA pools (spa_pools.json) route through the
         // Spa/DslPool path, matching `ofs create`.
         if oxidefs_fuse::spa_engine::spa_pool_registered(&root, pool_name) {
             let res =
                 oxidefs_fuse::spa_engine::SpaPool::open(&root, pool_name).and_then(|mut pool| {
                     pool.spa
-                        .destroy_dataset(name, recursive || force)
+                        .destroy_dataset(name, recursive || force, defer)
                         .and_then(|_| {
                             // Commit the reclamation (K4): the txg sync
                             // re-packs the C-visible MOS (dropping the
@@ -1342,51 +1361,60 @@ fn cmd_destroy(
             }
             // Pass 1: the clone gate (C checks dependent clones before
             // holds — a snapshot with both reads the clone message).
-            for tag in &doomed {
-                let snap = format!("{head}@{tag}");
-                let mut clones: Vec<String> = pool
-                    .pool
-                    .datasets()
-                    .values()
-                    .filter(|d| d.prop_origin() == snap)
-                    .map(|d| d.name.clone())
-                    .collect();
-                if clones.is_empty() {
-                    continue;
-                }
-                if recursive || force {
-                    clones.sort();
-                    for c in &clones {
-                        if let Err(e) = pool.destroy_dataset(c, Txg::MINIMUM, true) {
-                            eprintln!("{}", oxidefs_fuse::engine::error_message("destroy", c, &e));
-                            std::process::exit(1);
-                        }
+            // Skipped by `-d` (C `lzc_destroy_snaps(nv, defer, &err)`
+            // bypasses the gates in the kernel — probed: both a held
+            // snapshot and a cloned one defer silently).
+            if !defer {
+                for tag in &doomed {
+                    let snap = format!("{head}@{tag}");
+                    let mut clones: Vec<String> = pool
+                        .pool
+                        .datasets()
+                        .values()
+                        .filter(|d| d.prop_origin() == snap)
+                        .map(|d| d.name.clone())
+                        .collect();
+                    if clones.is_empty() {
+                        continue;
                     }
-                } else {
-                    clones.sort();
-                    let list = clones.join("\n");
-                    eprintln!(
-                        "cannot destroy '{snap}': snapshot has dependent clones\n\
-                         use '-R' to destroy the following datasets:\n{list}"
-                    );
-                    std::process::exit(1);
+                    if recursive || force {
+                        clones.sort();
+                        for c in &clones {
+                            if let Err(e) = pool.destroy_dataset(c, Txg::MINIMUM, true, false) {
+                                eprintln!(
+                                    "{}",
+                                    oxidefs_fuse::engine::error_message("destroy", c, &e)
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        clones.sort();
+                        let list = clones.join("\n");
+                        eprintln!(
+                            "cannot destroy '{snap}': snapshot has dependent clones\n\
+                             use '-R' to destroy the following datasets:\n{list}"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                // Pass 2: the hold gate (C wording: no quotes, `destroy
+                // snapshot <name>`).
+                for tag in &doomed {
+                    let snap = format!("{head}@{tag}");
+                    if pool.holds(&snap).map(|h| !h.is_empty()).unwrap_or(false) {
+                        eprintln!(
+                            "cannot destroy snapshot {snap}: it's being held. Run 'zfs holds -r {snap}' to see holders."
+                        );
+                        std::process::exit(1);
+                    }
                 }
             }
-            // Pass 2: the hold gate (C wording: no quotes, `destroy
-            // snapshot <name>`).
+            // The destroys (C `zfs destroy head@tag`: silent on success;
+            // `-d` rides C's deferred path — the gates above are skipped).
             for tag in &doomed {
                 let snap = format!("{head}@{tag}");
-                if pool.holds(&snap).map(|h| !h.is_empty()).unwrap_or(false) {
-                    eprintln!(
-                        "cannot destroy snapshot {snap}: it's being held. Run 'zfs holds -r {snap}' to see holders."
-                    );
-                    std::process::exit(1);
-                }
-            }
-            // The destroys (C `zfs destroy head@tag`: silent on success).
-            for tag in &doomed {
-                let snap = format!("{head}@{tag}");
-                if let Err(e) = pool.destroy_dataset(&snap, Txg::MINIMUM, false) {
+                if let Err(e) = pool.destroy_dataset(&snap, Txg::MINIMUM, false, defer) {
                     eprintln!(
                         "{}",
                         oxidefs_fuse::engine::error_message("destroy", &snap, &e)
@@ -1410,7 +1438,7 @@ fn cmd_destroy(
                 std::process::exit(1);
             }
         };
-        if let Err(e) = pool.destroy_dataset(name, Txg::MINIMUM, recursive || force) {
+        if let Err(e) = pool.destroy_dataset(name, Txg::MINIMUM, recursive || force, false) {
             // Distinguish the refusal causes with the OpenZFS wording (C
             // `zfs destroy`): the pool root reads "operation does not apply
             // to pools" (EPERM); a live hold reads "dataset is busy" (EBUSY);

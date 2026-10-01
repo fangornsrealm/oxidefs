@@ -1069,7 +1069,7 @@ impl Spa {
                 .collect();
             for name in children {
                 self.dsl
-                    .destroy_dataset(&name, Txg::from_u64(txg_number), true)?;
+                    .destroy_dataset(&name, Txg::from_u64(txg_number), true, false)?;
             }
         }
 
@@ -1172,7 +1172,7 @@ impl Spa {
 
     /// Destroy a dataset of the pool at the current txg (C
     /// `zfs destroy` → `dsl_dataset_destroy`).
-    pub fn destroy_dataset(&mut self, name: &str, recursive: bool) -> OxideResult<()> {
+    pub fn destroy_dataset(&mut self, name: &str, recursive: bool, defer: bool) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
@@ -1180,6 +1180,7 @@ impl Spa {
             name,
             Txg::from_u64(self.txg.lock().ensure_open_txg()),
             recursive,
+            defer,
         )
     }
 }

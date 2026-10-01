@@ -573,7 +573,7 @@ objects.
 - **Unit** (`engine`, std build): `Pool::holds` / `holds_recursive` rows carry
   `(name, tag, time)`; the timestamp formatter matches `"%a %b %e %H:%M %Y"`
   for a fixed epoch (guard against `%e` space-padding).
-- **Integration** (`tests/parity/`, new IDs S04–S06 per §8.6):
+- **Integration** (`tests/parity/`, new IDs S04–S07 per §8.6):
   - **S04** `holds` listing: `zfs hold t snap` → `zfs holds -r snap` lists it
     with the same `NAME/TAG/TIMESTAMP` columns both backends; `-H -p` parsable
     form byte-matches.
@@ -582,10 +582,13 @@ objects.
     `destroy` each snap → EBUSY while held (same text), succeeds after
     release; `hold` on an already-held tag returns the C EEXIST text, not the
     EBUSY "busy" text.
-  - **S06** recursive snapshot + defer: `snapshot -r snap` creates `snap` on
-    head + every descendant; `destroy -d head@snap` removes the name with the
-    same `used` convergence as a non-deferred destroy (S03 order independence
-    still holds).
+  - **S06** recursive snapshot: `snapshot -r snap` creates `snap` on head +
+    every descendant (all-or-nothing on pre-existing nodes).
+  - **S07** defer destroy: `destroy -d head@snap` bypasses the hold and
+    dependent-clone gates (silent rc 0; the plain-`destroy` refusal wordings
+    stay pinned); flag/name-level refusals byte-match; a clean snapshot is
+    destroyed immediately. Reclaim nuance (C defers to a later txg) tracks
+    to D5 and is **not** asserted.
 
 ### 8.5 Extended unmet-dependency table (D12–D18)
 
@@ -595,7 +598,7 @@ objects.
 | D13 | Recursive release — `zfs_release` / `zfs_release_one` (libzfs_dataset.c:4959/4928) | `Pool::release` single-snapshot | same as D12 | S05 |
 | D14 | `zfs holds` listing — `zfs_do_holds` (zfs_main.c:6910) → `zfs_get_holds` | no CLI verb; `Pool::holds` single | `main.rs` (+ `cmd_holds`), `engine.rs`, a timestamp helper | S04; the S01 "hold blocks destroy" text already exists (main.rs:1287) |
 | D15 | Recursive snapshot — `zfs_snapshot` recursive (libzfs_dataset.c:4112) | `snapshot` single head (pool.rs:2821) | `dsl/pool.rs` (`snapshot_recursive`), `main.rs` | S06 |
-| D16 | Defer destroy — `zfs_destroy(defer)` / `zfs_destroy_snaps_nvl(defer)` (libzfs_dataset.c:3701/3793) | `Destroy` no `-d` | `main.rs` (flag + route); true defer → D5 | S06 (flag parity; reclaim nuance) |
+| D16 | Defer destroy — `zfs_destroy(defer)` / `zfs_destroy_snaps_nvl(defer)` (libzfs_dataset.c:3701/3793) | `Destroy` no `-d` | `main.rs` (flag + route); true defer → D5 | S07 (flag parity; reclaim nuance) |
 | D17 | Tag validation (`.`-reserved, E2BIG) — zfs_main.c:6723; libzfs_dataset.c (`zfs_hold_nvl`) | absent | `dsl/userhold.rs` (`validate_hold_tag`), `main.rs` | S04/S05 error-text parity |
 | D18 | hold-already **EEXIST** + text — libzfs_dataset.c (`zfs_hold_nvl`) | mapped to EBUSY "dataset is busy" (`dsl/userhold.rs`) | `dsl/userhold.rs`, `oxidefs-core::Error`, `main.rs`, `engine.rs` | S05 error-text parity |
 
@@ -610,10 +613,10 @@ objects.
    `destroy` with the **identical** EBUSY text; `release -r` clears all and
    `destroy` then succeeds; `hold` on an already-held tag returns the C
    `cannot hold snapshot '<name>'` (EEXIST) text, not the EBUSY "busy" text.
-6. **S06** recursive snapshot + defer: `zfs snapshot -r <snap>` creates the
-   snap on head + every descendant; `zfs destroy -d <snap>` removes the name
-   with the same `used` convergence as a non-deferred destroy (S03 order
-   independence preserved).
+6. **S06** recursive snapshot: `zfs snapshot -r <snap>` creates the snap on
+   head + every descendant; **S07** defer destroy: `zfs destroy -d <snap>`
+   bypasses the hold/clone gates (silent rc 0) while the plain-`destroy`
+   refusals keep the pinned S03 wordings (reclaim nuance → D5, not asserted).
 
 These extend, not replace, the §4 S01–S03 gate. They are **not** gated on
 K8a (no OpenZFS-reads-OxideFS interop) — they run both backends + cross on an

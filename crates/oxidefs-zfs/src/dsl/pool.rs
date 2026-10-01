@@ -2636,12 +2636,20 @@ impl DslPool {
     /// - [`Error::TemporarilyUnavailable`] — held, or children / snapshots
     ///   without `recursive` (all EBUSY in C);
     /// - the mapped ZIO error on a failure.
-    pub fn destroy_dataset(&mut self, name: &str, txg: Txg, recursive: bool) -> OxideResult<()> {
+    pub fn destroy_dataset(
+        &mut self,
+        name: &str,
+        txg: Txg,
+        recursive: bool,
+        defer: bool,
+    ) -> OxideResult<()> {
         let full_name = self.resolve_name(name)?;
         // `zfs destroy head@tag` — the snapshot path (C routes `@`-names to
         // the snapshot destroy; the head's chain + charge-back ride on it).
+        // C's `-d` is snapshot-only (`type = ZFS_TYPE_SNAPSHOT`), so only
+        // this branch honors `defer`.
         if let Some((head, tag)) = full_name.rsplit_once('@') {
-            return self.destroy_snaps(head, vec![tag.to_string()], txg);
+            return self.destroy_snaps(head, vec![tag.to_string()], txg, defer);
         }
         let dsobj = self
             .dataset_by_name(&full_name)
@@ -2680,7 +2688,7 @@ impl DslPool {
             // The snapshots first (direct children of the head — destroyed
             // before the head itself), then the dataset children.
             for tag in snap_tags {
-                self.destroy_one_snap(dsobj, &tag, txg)?;
+                self.destroy_one_snap(dsobj, &tag, txg, false)?;
             }
             // Deepest first: in lexicographic order a dataset's
             // descendants always sort after it, so reverse = deepest first.
@@ -2737,11 +2745,14 @@ impl DslPool {
         }
         // The clone's origin snapshot loses a clone ref (C `remove_clones_key`
         // + the `dd_clones` decrement) — now destroyable if it has no holds.
+        // The origin may already be gone (a deferred destroy freed it first);
+        // the write is guarded by the same lookup (`write_dataset` would
+        // otherwise error `DatasetNotFound` on the freed dsobj).
         if origin_snap_dsobj != 0 {
             if let Some(snap) = self.datasets.get_mut(&origin_snap_dsobj) {
                 snap.dd.dd_clones = snap.dd.dd_clones.saturating_sub(1);
+                self.write_dataset(origin_snap_dsobj, txg)?;
             }
-            self.write_dataset(origin_snap_dsobj, txg)?;
         }
         Ok(())
     }
@@ -3149,6 +3160,7 @@ impl DslPool {
         head_name: &str,
         tags: Vec<String>,
         txg: Txg,
+        defer: bool,
     ) -> OxideResult<()> {
         let head_full = self.resolve_name(head_name)?;
         if head_full.contains('@') {
@@ -3180,7 +3192,7 @@ impl DslPool {
             tags
         };
         for tag in doomed {
-            self.destroy_one_snap(head_dsobj, &tag, txg)?;
+            self.destroy_one_snap(head_dsobj, &tag, txg, defer)?;
         }
         Ok(())
     }
@@ -3189,7 +3201,21 @@ impl DslPool {
     /// `dsl_dataset_destroy`'s snapshot path): the gates (a hold or a clone
     /// is EBUSY), the layout-dispatched record reclaim, and the head's
     /// unchain + charge-back (C `dsl_dataset_destroy_snap_sync`).
-    fn destroy_one_snap(&mut self, head_dsobj: u64, tag: &str, txg: Txg) -> OxideResult<()> {
+    ///
+    /// `defer` (C `zfs destroy -d` → `lzc_destroy_snaps(nv, defer, &err)`)
+    /// skips both gates: the kernel parks the snapshot on the pool's
+    /// deferred-destroy list (C `dd_deferred`) and reclaims its blocks at a
+    /// later txg. The MVP has no background reclamation, so the snapshot is
+    /// freed inline — the observable difference (it lingering in `zfs list`
+    /// with `defer_destroy: on`) is the documented D5 nuance, not a gate
+    /// mismatch.
+    fn destroy_one_snap(
+        &mut self,
+        head_dsobj: u64,
+        tag: &str,
+        txg: Txg,
+        defer: bool,
+    ) -> OxideResult<()> {
         let (snap_name, snap_dsobj, next_snap_obj) = {
             let head = self
                 .datasets
@@ -3204,14 +3230,17 @@ impl DslPool {
                 .unwrap_or(0);
             (snap_name, snap_dsobj, next_snap_obj)
         };
-        // The gates (C `EBUSY` for both, [`busy_message`]'s wording).
-        user_hold_check(self, snap_dsobj)?;
-        if self
-            .dataset(snap_dsobj)
-            .is_some_and(|s| s.dd.dd_clones != 0)
-        {
-            let _ = busy_message("destroy", &snap_name); // the OpenZFS EBUSY wording
-            return Err(Error::TemporarilyUnavailable);
+        // The gates (C `EBUSY` for both, [`busy_message`]'s wording) —
+        // skipped by a deferred destroy (see above).
+        if !defer {
+            user_hold_check(self, snap_dsobj)?;
+            if self
+                .dataset(snap_dsobj)
+                .is_some_and(|s| s.dd.dd_clones != 0)
+            {
+                let _ = busy_message("destroy", &snap_name); // the OpenZFS EBUSY wording
+                return Err(Error::TemporarilyUnavailable);
+            }
         }
         // The record reclaim (layout-dispatched, child before parent).
         if self.layout == DslLayout::New {
@@ -5735,7 +5764,7 @@ mod tests {
         assert_eq!(user_get_holds(&pool2, dsobj).expect("holds").len(), 1);
         assert!(
             matches!(
-                pool2.destroy_dataset("tank/a", TXG, false),
+                pool2.destroy_dataset("tank/a", TXG, false, false),
                 Err(Error::TemporarilyUnavailable)
             ),
             "a held dataset is busy"
@@ -5756,7 +5785,7 @@ mod tests {
             "the release must persist across a reopen"
         );
         pool3
-            .destroy_dataset("tank/a", TXG, false)
+            .destroy_dataset("tank/a", TXG, false, false)
             .expect("destroy after release");
     }
 
@@ -6062,7 +6091,7 @@ mod tests {
             "the blocks are allocated"
         );
 
-        pool.destroy_dataset("vol", TXG, false).expect("destroy");
+        pool.destroy_dataset("vol", TXG, false, false).expect("destroy");
         assert!(pool.dataset_by_name("tank/vol").is_none());
         // The volume data object is gone from MOS.
         let mut mos = Objset::open(
@@ -6150,11 +6179,11 @@ mod tests {
         let mut pool = make_pool();
         // The pool root (C `zfs destroy` → `EPERM`).
         assert!(matches!(
-            pool.destroy_dataset("tank", TXG, false),
+            pool.destroy_dataset("tank", TXG, false, false),
             Err(Error::NotPermitted)
         ));
         assert!(matches!(
-            pool.destroy_dataset("tank", TXG, true),
+            pool.destroy_dataset("tank", TXG, true, false),
             Err(Error::NotPermitted)
         ));
 
@@ -6165,7 +6194,7 @@ mod tests {
         // release clears the gate.
         user_hold(&mut pool, dsobj, "h", 1, TXG).expect("hold");
         assert!(matches!(
-            pool.destroy_dataset("a", TXG, false),
+            pool.destroy_dataset("a", TXG, false, false),
             Err(Error::TemporarilyUnavailable)
         ));
         user_release(&mut pool, dsobj, "h", TXG).expect("release");
@@ -6173,22 +6202,22 @@ mod tests {
         // Children without `-r` (C `zfs_dataset_destroy` → `EBUSY`).
         pool.create_dataset("a/b", TXG).expect("a/b");
         assert!(matches!(
-            pool.destroy_dataset("a", TXG, false),
+            pool.destroy_dataset("a", TXG, false, false),
             Err(Error::TemporarilyUnavailable)
         ));
         assert!(pool.dataset_by_name("tank/a/b").is_some());
 
         // Unknown / malformed.
         assert!(matches!(
-            pool.destroy_dataset("nope", TXG, false),
+            pool.destroy_dataset("nope", TXG, false, false),
             Err(Error::DatasetNotFound)
         ));
         assert!(matches!(
-            pool.destroy_dataset("a//b", TXG, false),
+            pool.destroy_dataset("a//b", TXG, false, false),
             Err(Error::InvalidArgument)
         ));
         // The release cleared the hold, so now the leaf is destroyable.
-        pool.destroy_dataset("a/b", TXG, false)
+        pool.destroy_dataset("a/b", TXG, false, false)
             .expect("leaf destroy");
     }
 
@@ -6200,7 +6229,7 @@ mod tests {
         pool.create_dataset("a/b/c", TXG).expect("a/b/c");
         let before = pool.used_space();
         assert_eq!(before, 5 * DSL_DATASET_SPACE);
-        pool.destroy_dataset("a", TXG, true).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
         assert_eq!(pool.used_space(), before - 3 * DSL_DATASET_SPACE);
         assert_eq!(pool.datasets().len(), 1);
         // The name-map entries are gone too.
@@ -7288,7 +7317,7 @@ mod tests {
 
         // Destroy the oldest (s1): the head's chain (newest-first) keeps
         // pointing at s2, and s2's link skips the freed record.
-        pool.destroy_snaps("a", vec!["s1".to_string()], TXG)
+        pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false)
             .expect("destroy s1");
         let head = pool.dataset(head_dsobj).expect("a");
         assert_eq!(
@@ -7323,13 +7352,13 @@ mod tests {
         // Destroy of a missing tag (C `zfs destroy a@nope` → `ENOENT`), and
         // a partial failure does not touch the survivors.
         assert!(matches!(
-            pool.destroy_snaps("a", vec!["nope".to_string()], TXG),
+            pool.destroy_snaps("a", vec!["nope".to_string()], TXG, false),
             Err(Error::DatasetNotFound)
         ));
         assert_eq!(pool.datasets().len(), 3, "nothing was freed");
 
         // Destroy the last one: the head is fully clean again.
-        pool.destroy_snaps("a", vec!["s2".to_string()], TXG)
+        pool.destroy_snaps("a", vec!["s2".to_string()], TXG, false)
             .expect("destroy s2");
         let head = pool.dataset(head_dsobj).expect("a");
         assert_eq!(head.prop_used(), 0, "all charges back");
@@ -7351,7 +7380,7 @@ mod tests {
         assert_eq!(pool.datasets().len(), 5, "root + a + 3 snapshots");
 
         // `@*` (wildcard) reclaims every snapshot.
-        pool.destroy_snaps("a", vec!["*".to_string()], TXG)
+        pool.destroy_snaps("a", vec!["*".to_string()], TXG, false)
             .expect("destroy @*");
         let head_dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
         assert_eq!(pool.dataset(head_dsobj).expect("a").prop_used(), 0);
@@ -7360,7 +7389,7 @@ mod tests {
 
         // `destroy_dataset` with an `@` name routes to the snapshot path.
         pool.snapshot("a", "s4", TXG).expect("s4");
-        pool.destroy_dataset("a@s4", TXG, false)
+        pool.destroy_dataset("a@s4", TXG, false, false)
             .expect("destroy via @");
         assert_eq!(pool.datasets().len(), 2);
         assert_eq!(pool.free_space(), free_before);
@@ -7368,7 +7397,7 @@ mod tests {
         // And an empty tag list is the wildcard too.
         pool.snapshot("a", "s5", TXG).expect("s5");
         pool.snapshot("a", "s6", TXG).expect("s6");
-        pool.destroy_snaps("a", vec![], TXG).expect("destroy (all)");
+        pool.destroy_snaps("a", vec![], TXG, false).expect("destroy (all)");
         assert_eq!(pool.datasets().len(), 2);
         assert_eq!(pool.free_space(), free_before);
     }
@@ -7382,7 +7411,7 @@ mod tests {
         // A user hold (C `EBUSY`: "cannot destroy 'NAME': dataset is busy").
         user_hold(&mut pool, s1, "h", 1, TXG).expect("hold");
         assert!(matches!(
-            pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+            pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false),
             Err(Error::TemporarilyUnavailable)
         ));
         assert_eq!(
@@ -7396,14 +7425,14 @@ mod tests {
         // A clone (C `EBUSY` — `dd_clones` stays 0 until the D5 clone op).
         pool.dataset_mut(s1).expect("s1").dd.dd_clones = 1;
         assert!(matches!(
-            pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+            pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false),
             Err(Error::TemporarilyUnavailable)
         ));
         assert_eq!(pool.datasets().len(), 3);
         pool.dataset_mut(s1).expect("s1").dd.dd_clones = 0;
 
         // With both gates clear the destroy goes through.
-        pool.destroy_snaps("a", vec!["s1".to_string()], TXG)
+        pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false)
             .expect("destroy after the gates clear");
         assert_eq!(pool.datasets().len(), 2, "root + a");
     }
@@ -7420,13 +7449,13 @@ mod tests {
         // (the name-prefix scan not matching `head@tag`) would have orphaned
         // the snapshots; the gate refuses instead.
         assert!(matches!(
-            pool.destroy_dataset("a", TXG, false),
+            pool.destroy_dataset("a", TXG, false, false),
             Err(Error::TemporarilyUnavailable)
         ));
         assert_eq!(pool.datasets().len(), 4, "root + a + a@s1 + a@s2");
 
         // With `-r`: the snapshots go first, then the head.
-        pool.destroy_dataset("a", TXG, true).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
         assert_eq!(pool.datasets().len(), 1, "only the root remains");
         assert_eq!(
             pool.free_space(),
@@ -7449,10 +7478,10 @@ mod tests {
         let free_after_a = pool.free_space();
         // No `-r`: busy (the snapshots gate first, then the children would).
         assert!(matches!(
-            pool.destroy_dataset("a", TXG, false),
+            pool.destroy_dataset("a", TXG, false, false),
             Err(Error::TemporarilyUnavailable)
         ));
-        pool.destroy_dataset("a", TXG, true).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
         assert_eq!(pool.datasets().len(), 1, "only the root remains");
         assert_eq!(
             pool.free_space(),
@@ -7473,9 +7502,9 @@ mod tests {
             let head_dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
             pool.snapshot("a", "s1", TXG).expect("s1");
             pool.snapshot("a", "s2", TXG).expect("s2");
-            pool.destroy_snaps("a", vec![order.0.to_string()], TXG)
+            pool.destroy_snaps("a", vec![order.0.to_string()], TXG, false)
                 .expect(order.0);
-            pool.destroy_snaps("a", vec![order.1.to_string()], TXG)
+            pool.destroy_snaps("a", vec![order.1.to_string()], TXG, false)
                 .expect(order.1);
             let head = pool.dataset(head_dsobj).expect("a");
             (
@@ -7526,7 +7555,7 @@ mod tests {
 
         // `@`-name destroy routes through the snapshot path and converges
         // (the seed bpobj is freed with the rest).
-        pool.destroy_dataset("a@s1", TXG, false)
+        pool.destroy_dataset("a@s1", TXG, false, false)
             .expect("destroy via @");
         assert_eq!(pool.datasets().len(), 4, "base (root + $ORIGIN pair) + a");
         assert_eq!(pool.free_space(), free_after_a, "the space converged");
@@ -7539,10 +7568,10 @@ mod tests {
         // full recursive destroy converges.
         pool.snapshot("a", "s2", TXG).expect("s2");
         assert!(matches!(
-            pool.destroy_dataset("a", TXG, false),
+            pool.destroy_dataset("a", TXG, false, false),
             Err(Error::TemporarilyUnavailable)
         ));
-        pool.destroy_dataset("a", TXG, true).expect("destroy -r");
+        pool.destroy_dataset("a", TXG, true, false).expect("destroy -r");
         assert_eq!(
             pool.datasets().len(),
             3,
@@ -7663,7 +7692,7 @@ mod tests {
         assert_eq!(pool.dataset(snap_dsobj).expect("snap").dd.dd_clones, 1);
         assert!(
             matches!(
-                pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+                pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false),
                 Err(Error::TemporarilyUnavailable)
             ),
             "a cloned snapshot is EBUSY (the dd_clones gate)"
@@ -7717,7 +7746,7 @@ mod tests {
         // Destroying the clone releases the snapshot's clone ref, so the
         // snapshot becomes destroyable (C `remove_clones_key` + the
         // `dd_clones` decrement).
-        pool.destroy_dataset("a-clone", TXG, false)
+        pool.destroy_dataset("a-clone", TXG, false, false)
             .expect("destroy the clone");
         assert!(pool.dataset(clone_dsobj).is_none(), "the clone is gone");
         assert_eq!(
@@ -7728,7 +7757,7 @@ mod tests {
         assert_eq!(pool.datasets().len(), 3, "root + a + a@s1");
 
         // The snapshot now destroys cleanly.
-        pool.destroy_snaps("a", vec!["s1".to_string()], TXG)
+        pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false)
             .expect("destroy the snap");
         assert_eq!(pool.datasets().len(), 2, "root + a");
     }
@@ -7793,12 +7822,12 @@ mod tests {
         // The renamed snapshot is still destroyable only via its new head,
         // and is EBUSY while the old head (its clone) lives.
         assert!(matches!(
-            pool.destroy_snaps("a-clone", vec!["s1".to_string()], TXG),
+            pool.destroy_snaps("a-clone", vec!["s1".to_string()], TXG, false),
             Err(Error::TemporarilyUnavailable)
         ));
         assert!(
             matches!(
-                pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+                pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false),
                 Err(Error::DatasetNotFound)
             ),
             "the old head no longer has the snapshot"
@@ -7852,7 +7881,7 @@ mod tests {
         // The snapshot is EBUSY while cloned (the gate rides the NEW layout
         // record too).
         assert!(matches!(
-            pool.destroy_snaps("a", vec!["s1".to_string()], TXG),
+            pool.destroy_snaps("a", vec!["s1".to_string()], TXG, false),
             Err(Error::TemporarilyUnavailable)
         ));
 

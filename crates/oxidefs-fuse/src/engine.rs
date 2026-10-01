@@ -301,7 +301,16 @@ impl Pool {
     ///   without `recursive` (C `cannot destroy '{name}': dataset is
     ///   busy`);
     /// - [`Error::DatasetNotFound`] — no such dataset.
-    pub fn destroy_dataset(&mut self, name: &str, txg: Txg, recursive: bool) -> OxideResult<()> {
+    ///
+    /// `defer` (C `zfs destroy -d`, snapshot-only) skips the hold / clone
+    /// gates — see [`DslPool::destroy_one_snap`]'s deferred path.
+    pub fn destroy_dataset(
+        &mut self,
+        name: &str,
+        txg: Txg,
+        recursive: bool,
+        defer: bool,
+    ) -> OxideResult<()> {
         // The destroyed dataset's ZPL vdev file (full name), captured before
         // the registry record goes (NLL).
         let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
@@ -310,7 +319,7 @@ impl Pool {
             .resolve_name(name)
             .ok()
             .map(|full| zpl_vdev_path(root, &full));
-        match self.pool.destroy_dataset(name, txg, recursive) {
+        match self.pool.destroy_dataset(name, txg, recursive, defer) {
             Ok(()) => {
                 if let Some(path) = zv {
                     match fs::remove_file(&path) {
@@ -511,7 +520,7 @@ impl Pool {
                 if !force {
                     return Err(Error::AlreadyExists);
                 }
-                self.destroy_dataset(&full, txg, true)?;
+                self.destroy_dataset(&full, txg, true, false)?;
             }
 
             // The registry record (C `zfs receive` creates the dataset first,
@@ -540,7 +549,7 @@ impl Pool {
                 Err(e) => {
                     // Roll back: the registry record + the vdev file, so a
                     // failed receive leaves no half-created dataset behind.
-                    let _ = self.destroy_dataset(&full, txg, true);
+                    let _ = self.destroy_dataset(&full, txg, true, false);
                     let _ = fs::remove_file(&vpath);
                     return Err(e);
                 }
@@ -1284,10 +1293,10 @@ mod tests {
         assert_eq!(vol.prop_type(), "volume");
         // A held dataset must refuse destruction (C EBUSY).
         pool.hold("data", "keep", TXG).expect("hold");
-        let err = pool.destroy_dataset("data", TXG, false).unwrap_err();
+        let err = pool.destroy_dataset("data", TXG, false, false).unwrap_err();
         assert_eq!(err, Error::TemporarilyUnavailable);
         pool.release("data", "keep", TXG).expect("release");
-        pool.destroy_dataset("data", TXG, false)
+        pool.destroy_dataset("data", TXG, false, false)
             .expect("destroy dataset");
         assert!(pool.dataset("data").is_none());
     }
@@ -1311,7 +1320,9 @@ mod tests {
         {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
             assert_eq!(pool.holds("tank/data").expect("holds").len(), 1);
-            let err = pool.destroy_dataset("tank/data", TXG, false).unwrap_err();
+            let err = pool
+                .destroy_dataset("tank/data", TXG, false, false)
+                .unwrap_err();
             assert_eq!(err, Error::TemporarilyUnavailable);
         }
 
@@ -1324,7 +1335,7 @@ mod tests {
         // Process 4: the release must persist; destroy now succeeds.
         let mut pool = Pool::open(root, "tank", TXG).expect("open");
         assert!(pool.holds("tank/data").expect("holds").is_empty());
-        pool.destroy_dataset("tank/data", TXG, false)
+        pool.destroy_dataset("tank/data", TXG, false, false)
             .expect("destroy");
     }
 
@@ -1627,7 +1638,7 @@ mod tests {
 
         // A cloned snapshot refuses destruction (EBUSY).
         assert_eq!(
-            pool.destroy_dataset("tank/data@s1", TXG, false)
+            pool.destroy_dataset("tank/data@s1", TXG, false, false)
                 .unwrap_err(),
             Error::TemporarilyUnavailable
         );
@@ -1676,18 +1687,19 @@ mod tests {
         // snapshot, then the head.
         pool.hold("tank/cl1@s1", "keep", TXG).expect("hold snap");
         assert_eq!(
-            pool.destroy_dataset("tank/cl1@s1", TXG, false).unwrap_err(),
+            pool.destroy_dataset("tank/cl1@s1", TXG, false, false)
+                .unwrap_err(),
             Error::TemporarilyUnavailable
         );
         pool.release("tank/cl1@s1", "keep", TXG)
             .expect("release snap");
-        pool.destroy_dataset("tank/data", TXG, false)
+        pool.destroy_dataset("tank/data", TXG, false, false)
             .expect("destroy old head (drops the clone ref)");
-        pool.destroy_dataset("tank/cl1@s1", TXG, false)
+        pool.destroy_dataset("tank/cl1@s1", TXG, false, false)
             .expect("destroy renamed snapshot");
-        pool.destroy_dataset("tank/cl1", TXG, false)
+        pool.destroy_dataset("tank/cl1", TXG, false, false)
             .expect("destroy new head");
-        pool.destroy_dataset("tank/plain", TXG, false)
+        pool.destroy_dataset("tank/plain", TXG, false, false)
             .expect("destroy plain");
 
         let pool = Pool::open(root, "tank", TXG).expect("reopen");
@@ -1717,7 +1729,7 @@ mod tests {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
             assert_eq!(pool.holds("tank/data@s1").expect("holds").len(), 1);
             assert_eq!(
-                pool.destroy_dataset("tank/data@s1", TXG, false)
+                pool.destroy_dataset("tank/data@s1", TXG, false, false)
                     .unwrap_err(),
                 Error::TemporarilyUnavailable
             );
@@ -1727,9 +1739,61 @@ mod tests {
         let mut pool = Pool::open(root, "tank", TXG).expect("open");
         pool.release("tank/data@s1", "keep", TXG).expect("release");
         assert!(pool.holds("tank/data@s1").expect("holds").is_empty());
-        pool.destroy_dataset("tank/data@s1", TXG, false)
+        pool.destroy_dataset("tank/data@s1", TXG, false, false)
             .expect("destroy snap");
         assert!(pool.dataset("tank/data@s1").is_none());
+    }
+
+    /// K5 §8 D16 — deferred destroy (C `zfs destroy -d` →
+    /// `lzc_destroy_snaps(nv, defer, &err)`): the hold and dependent-clone
+    /// gates are bypassed (probed on OpenZFS: both a held and a cloned
+    /// snapshot defer silently); the hold is dropped with the record, the
+    /// clone survives — and destroying that clone afterwards still works
+    /// (its `dd_origin_obj` now dangles; the clone-ref write in
+    /// `free_dataset` must tolerate the freed origin).
+    #[test]
+    fn deferred_destroy_bypasses_hold_and_clone_gates() {
+        let root = temp_root("eng_k5_defer");
+        let root = root.path();
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        pool.create_dataset("data", TXG).expect("data");
+
+        // The hold gate: refused without `-d`, bypassed with it.
+        pool.snapshot("data", "s1", TXG).expect("snap");
+        pool.hold("tank/data@s1", "keep", TXG).expect("hold snap");
+        assert_eq!(
+            pool.destroy_dataset("tank/data@s1", TXG, false, false)
+                .unwrap_err(),
+            Error::TemporarilyUnavailable
+        );
+        pool.destroy_dataset("tank/data@s1", TXG, false, true)
+            .expect("deferred destroy bypasses the hold gate");
+        assert!(pool.dataset("tank/data@s1").is_none());
+        assert!(pool.holds("tank/data@s1").is_err());
+
+        // The clone gate: refused without `-d`, bypassed with it; the
+        // clone survives and is still destroyable (its origin dsobj is
+        // already freed — the `free_dataset` clone-ref write must not
+        // error on it).
+        pool.snapshot("data", "s2", TXG).expect("snap");
+        pool.clone("tank/data@s2", "cl1", TXG).expect("clone");
+        assert_eq!(
+            pool.destroy_dataset("tank/data@s2", TXG, false, false)
+                .unwrap_err(),
+            Error::TemporarilyUnavailable
+        );
+        pool.destroy_dataset("tank/data@s2", TXG, false, true)
+            .expect("deferred destroy bypasses the clone gate");
+        assert!(pool.dataset("tank/data@s2").is_none());
+        assert!(pool.dataset("tank/cl1").is_some());
+        pool.destroy_dataset("tank/cl1", TXG, false, false)
+            .expect("clone destroy after the origin was deferred away");
+        assert!(pool.dataset("tank/cl1").is_none());
+
+        // The head (and its surviving snapshot) are untouched.
+        assert!(pool.dataset("tank/data").is_some());
+        pool.destroy_dataset("tank/data", TXG, true, false)
+            .expect("destroy head");
     }
 
     /// K5 §8 D12/D13 — recursive hold / release (C `zfs hold -r` /
@@ -1956,7 +2020,7 @@ mod tests {
 
         // Destroying the clone removes its vdev file (the origin keeps
         // its own).
-        pool.destroy_dataset("tank/cl1", TXG, false)
+        pool.destroy_dataset("tank/cl1", TXG, false, false)
             .expect("destroy clone");
         assert!(!clone_vdev.is_file());
         assert!(zpl_vdev_path(root, "tank/data").is_file());
