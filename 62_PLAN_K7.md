@@ -303,6 +303,32 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.3 Scrub repair — read-from-good-leg + rewrite (K7-3)
 
+- **Status (2026-10-01):** DONE and committed (`a76149a`): new
+  `oxidefs/crates/oxidefs-zfs/src/dsl/scrub.rs` (`ScrubBlockOutcome` +
+  per-leg read + verify + repair, 9 unit tests), `LegExecutor` in
+  `spa/executor.rs` (a single-leaf `ZioExecutor`, exported from `spa/mod.rs`),
+  `Spa::scrub(unix_time) -> ZpoolScrubStat` in `spa/mod.rs` (opens the MOS
+  read-only via the existing `DslPool::{sb,arc,exec}` accessors, enumerates
+  the (bookmark, block pointer) pairs, drives `scrub_blocks`, finishes the
+  K7-2 scan), and the previously-missing C-ABI field
+  `ZpoolScrubStat.zs_bytes_processed` (`oxidefs-core/src/cabi.rs`, mapped
+  from `DslScan::processed` in `scan.rs` - the `zpool status` "repaired"
+  field; the layout test updated accordingly). Fold (the K7 contract, plan
+  §2.3): clean -> examined; repaired -> examined + error +
+  `processed += psize` (once per block, not per leg); unrecoverable (no good
+  leg, or the repair write fails) -> examined + error only; hole/embedded ->
+  skipped, no I/O. Two P07 acceptance tests in `spa/mod.rs` (plan §2.3
+  "Acceptance test", MOS-scoped until the K7-7/K7-8 engine verbs add the
+  dataset data objsets): `scrub_of_clean_mirror_issues_no_repair_io`
+  (fresh mirror: `zs_errors == 0`, `zs_bytes_processed == 0`,
+  `zs_bytes_examined > 0`) and
+  `scrub_repairs_a_corrupted_mirror_leg_and_is_clean_on_rescan` (corrupt leg
+  1's bytes at the block's device offset -> `zs_errors == 1`,
+  `zs_bytes_processed == psize`, the bad leg byte-identical to the good leg,
+  the block reads back through the ARC with checksum verified, second scrub
+  `zs_errors == 0` / `zs_bytes_processed == 0`). `cargo test --workspace`
+  green (oxidefs-zfs 946/946), `no_std` check clean.
+
 - **C reference:** `dsl_scan.c:4833 dsl_scan_scrub_cb`, `:4895
   dsl_scan_scrub_done`, `:3222-3542 scan_io_queue_read/_write`; the mirror
   compare in `vdev_mirror.c:605 vdev_mirror_io_start`.
