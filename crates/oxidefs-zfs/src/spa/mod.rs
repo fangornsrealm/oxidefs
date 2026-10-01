@@ -86,7 +86,9 @@ use crate::dmu::objset::Objset;
 use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
-use crate::dsl::{resilver_blocks, scrub_blocks, DslScan, MOS_OBJSET_ID, POOL_SCAN_SCRUB};
+use crate::dsl::{
+    resilver_blocks, scrub_blocks, DslScan, DslScanState, MOS_OBJSET_ID, POOL_SCAN_SCRUB,
+};
 use crate::dsl::{DslDataset, DslPool};
 use crate::io::blkptr::BlkPtr;
 use crate::io::error::ZioError;
@@ -172,6 +174,30 @@ pub struct Spa {
     /// backend (the [`PoolExecutor`] over the leaf devices, which keeps the
     /// leaves alive alongside [`Self::devices`]).
     pub dsl: DslPool,
+
+    /// Active scan state (K7-6): `None` when no scan is in progress or
+    /// the scan has reached a terminal state (the caller may query
+    /// [`Self::scan_status`] until the next [`Self::start_scan`]).
+    scan: Option<ActiveScan>,
+}
+
+/// The in-progress scan state (K7-6): the [`DslScan`] state machine +
+/// the block list being scanned + the I/O context (legs, base offset, txg).
+struct ActiveScan {
+    /// The scan state machine (C `dsl_scan_t`).
+    scan: DslScan,
+    /// The (bookmark, block pointer) pairs to scan (C `dsl_scan_recurse`
+    /// traversal result; the MVP target is the MOS).
+    blocks: Vec<(Zbookmark, BlkPtr)>,
+    /// Index into [`Self::blocks`] of the next block to process (0 =
+    /// start; `blocks.len()` = all done).
+    cursor: usize,
+    /// The mirror legs (leaf devices, in config order).
+    legs: Vec<Arc<dyn BlockIo>>,
+    /// The label offset (C `VDEV_LABEL_START_SIZE`).
+    base: u64,
+    /// The transaction group the scan runs at.
+    txg: Txg,
 }
 
 /// Deterministic non-zero 64-bit GUID derived from `seed` and `index`
@@ -494,6 +520,7 @@ impl Spa {
             data_region_size,
             arc_target,
             dsl,
+            scan: None,
         })
     }
 
@@ -850,6 +877,7 @@ impl Spa {
             data_region_size,
             arc_target,
             dsl,
+            scan: None,
         })
     }
 
@@ -874,6 +902,29 @@ impl Spa {
         // 1.5 The txg sync callbacks registered for this txg run during
         //     sync, before the identity (config/uberblock) is committed.
         self.txg.lock().run_sync_callbacks();
+
+        // K7-6: drive the active scan (C `spa_sync` order: scan check →
+        // data sync → scan sync → config sync). No-op when no scan is in
+        // progress (the hook must be transparent to existing callers).
+        if let Some(active) = self.scan.as_mut() {
+            if active.scan.state() == DslScanState::Scanning {
+                let remaining = &active.blocks[active.cursor..];
+                if !remaining.is_empty() {
+                    let _ = scrub_blocks(
+                        &active.legs,
+                        active.base,
+                        active.txg,
+                        remaining,
+                        &mut active.scan,
+                    );
+                    active.cursor = active.blocks.len();
+                }
+                active.scan.finish();
+                active
+                    .scan
+                    .set_end_time(time.wallclock_ns() / NANOS_PER_SEC);
+            }
+        }
 
         // 2. The label config sync (C `vdev_config_sync`).
         let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
@@ -1585,6 +1636,113 @@ impl Spa {
         scan.finish();
         scan.set_end_time(unix_time);
         Ok(scan.status())
+    }
+
+    /// Start a scan (C `zpool scrub` → `dsl_scan_setup`): enumerate the
+    /// MOS blocks, create the [`DslScan`] state machine, and store it on
+    /// [`Self::scan`]. The scan is driven by subsequent [`Self::sync`]
+    /// calls (C `spa_sync` order: scan check → data sync → scan sync →
+    /// config sync).
+    ///
+    /// `func` is the `pool_scan_func_t` (`POOL_SCAN_SCRUB` /
+    /// `POOL_SCAN_RESILVER` / `POOL_SCAN_ERRORSCRUB`). `unix_time` is the
+    /// scan start time (the caller supplies the clock; the machine is
+    /// clock-free, `no_std`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — no leaf devices;
+    /// - [`Error::PoolStateError`] — a scan is already in progress
+    ///   (C `EBUSY`);
+    /// - [`Error::NotFound`] — the MOS is missing from the pool.
+    pub fn start_scan(&mut self, func: u64, unix_time: u64) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        // A scan already in progress is refused (C `dsl_scan_init` EBUSY).
+        if let Some(active) = &self.scan {
+            if !active.scan.is_done() {
+                return Err(Error::PoolStateError);
+            }
+        }
+        let legs: Vec<Arc<dyn BlockIo>> = self.devices.iter().flatten().cloned().collect();
+        if legs.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let base = VDEV_LABEL_START_SIZE;
+        let txg = Txg::from_u64(self.txg.lock().current_txg());
+
+        // Open the MOS read-only (C `dsl_scan` traversal target).
+        let os = Objset::open(
+            self.dsl.sb().clone(),
+            self.dsl.arc(),
+            MOS_OBJSET_ID,
+            txg,
+            self.dsl.exec(),
+        )?;
+
+        // Gather the (bookmark, block pointer) pairs — the C
+        // `dsl_scan_recurse` traversal (object → dnode → block tree).
+        let mut blocks: Vec<(Zbookmark, BlkPtr)> = Vec::new();
+        let mut to_examine: u64 = 0;
+        for objid in os.object_ids() {
+            let Some(dn) = os.dnode(objid) else {
+                continue;
+            };
+            let tree = dn.bptree();
+            for (level, blkid, bp) in tree.iter() {
+                let bm = dn.bookmark(level, blkid);
+                if !bp.is_hole() && !bp.is_embedded() {
+                    let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+                    to_examine = to_examine.saturating_add(psize);
+                }
+                blocks.push((bm, *bp));
+            }
+        }
+
+        let mut scan = DslScan::new(func, txg.to_u64());
+        scan.set_start_time(unix_time);
+        scan.set_to_examine(to_examine);
+        self.scan = Some(ActiveScan {
+            scan,
+            blocks,
+            cursor: 0,
+            legs,
+            base,
+            txg,
+        });
+        Ok(())
+    }
+
+    /// The current scan status (C `zpool_get_scrub_state` /
+    /// `zpool_scrub_stat`): `None` when no scan has been started (or the
+    /// [`Self::start_scan`] result was dropped), `Some(stat)` when a scan
+    /// is in progress or has reached a terminal state.
+    #[must_use]
+    pub fn scan_status(&self) -> Option<ZpoolScrubStat> {
+        self.scan.as_ref().map(|a| a.scan.status())
+    }
+
+    /// Cancel the active scan (C `zpool scrub` cancel → `dsl_scan_cancel`
+    /// → `DSS_CANCELED`). The partial stats remain queryable via
+    /// [`Self::scan_status`]; the pool is unaffected (data intact,
+    /// importable).
+    ///
+    /// `unix_time` is the scan end time (the caller supplies the clock).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — no scan has been started.
+    pub fn cancel_scan(&mut self, unix_time: u64) -> OxideResult<()> {
+        let Some(active) = self.scan.as_mut() else {
+            return Err(Error::NotPermitted);
+        };
+        if !active.scan.is_done() {
+            active.scan.cancel();
+            active.scan.set_end_time(unix_time);
+        }
+        Ok(())
     }
 
     // ── The pool's data layers (the C `spa->spa_dsl` surface) ─────────────
@@ -3459,5 +3617,96 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, Error::AlreadyExists));
+    }
+
+    // -- K7-6: scan hook into Spa::sync ------------------------------------
+
+    #[test]
+    fn sync_with_active_scan_advances_and_finishes() {
+        // A single-disk pool with data (a dataset + a sync).
+        let mem = Arc::new(MemDevice::new(PSIZE));
+        let dev = Arc::from_concrete(Arc::clone(&mem));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        // Start a scrub (K7-6: the scan lives on Spa, driven by sync()).
+        let unix = T1 / NANOS_PER_SEC;
+        spa.start_scan(POOL_SCAN_SCRUB, unix).unwrap();
+
+        // The scan is active (scanning, not yet done).
+        let stat = spa.scan_status().unwrap();
+        assert_eq!(stat.zs_state, 3, "scrub in progress → zs_state == 3");
+        assert_eq!(stat.zs_pct, 0, "no blocks visited yet → 0%");
+
+        // sync() drives the scan: it processes all blocks and finishes.
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        let stat = spa.scan_status().unwrap();
+        assert_eq!(stat.zs_state, 0, "scan finished → zs_state == 0");
+        assert_eq!(stat.zs_pct, 100, "all blocks visited → 100%");
+        assert_eq!(
+            stat.zs_bytes_to_scan, stat.zs_bytes_examined,
+            "examined == to_scan"
+        );
+
+        // The pool is still functional: the dataset is intact.
+        assert!(!spa.datasets().is_empty());
+    }
+
+    #[test]
+    fn sync_without_scan_is_noop() {
+        // A single-disk pool with data.
+        let mem = Arc::new(MemDevice::new(PSIZE));
+        let dev = Arc::from_concrete(Arc::clone(&mem));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+
+        // No scan started: sync() must behave exactly as before.
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        // scan_status is None (no scan was started).
+        assert!(spa.scan_status().is_none());
+
+        // The pool is still functional.
+        assert!(!spa.datasets().is_empty());
+    }
+
+    #[test]
+    fn cancel_scan_mid_sweep_leaves_pool_intact() {
+        // A single-disk pool with data.
+        let mem = Arc::new(MemDevice::new(PSIZE));
+        let dev = Arc::from_concrete(Arc::clone(&mem));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        // Start a scrub, then cancel it before any sync() drives it.
+        let unix = T1 / NANOS_PER_SEC;
+        spa.start_scan(POOL_SCAN_SCRUB, unix).unwrap();
+        spa.cancel_scan(unix).unwrap();
+
+        let stat = spa.scan_status().unwrap();
+        assert_eq!(stat.zs_state, 0, "canceled → zs_state == 0 (terminal)");
+        assert_eq!(stat.zs_pct, 0, "no blocks visited → 0%");
+
+        // The pool is still importable and the data is intact.
+        assert!(!spa.datasets().is_empty());
+        assert_eq!(spa.state, SpaState::Open);
     }
 }

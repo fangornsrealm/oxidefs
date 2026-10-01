@@ -490,6 +490,37 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.6 Scan hook into `Spa::sync` + crash consistency (K7-6)
 
+- **Status (2026-10-01):** DONE (scan hook + start/cancel/status verbs) and
+  committed: `Spa` gains a private `scan: Option<ActiveScan>` field
+  (the `DslScan` state machine + the block list + I/O context), and
+  `sync()` drives an active scan via `scrub_blocks` after the DSL data
+  callbacks and before the config sync (C `spa_sync` order: scan check →
+  data sync → scan sync → labels last; a no-op when no scan is in
+  progress). Three new verbs: `start_scan(func, unix_time)` (enumerates
+  the MOS blocks, computes `to_examine`, creates the `DslScan`, stores it
+  on `Spa`; refuses with `PoolStateError` if a scan is already active —
+  C `EBUSY`), `scan_status() -> Option<ZpoolScrubStat>` (`None` when no
+  scan; the in-progress or terminal stats when one exists), and
+  `cancel_scan(unix_time)` (moves to `DSS_CANCELED`, pool unaffected). MVP
+  reopen semantics: import finds no persisted scan state → scan idle;
+  the in-flight scan is dropped, not resumed (K7-D6, documented). Three
+  acceptance tests in `spa::tests`:
+  `sync_with_active_scan_advances_and_finishes` (start scrub → assert
+  `zs_state == 3` / `zs_pct == 0` → `sync()` → assert `zs_state == 0` /
+  `zs_pct == 100` / `zs_bytes_to_scan == zs_bytes_examined`, dataset
+  intact), `sync_without_scan_is_noop` (no scan started → `sync()`
+  behaves as before, `scan_status()` is `None`, pool functional), and
+  `cancel_scan_mid_sweep_leaves_pool_intact` (start scrub → `cancel_scan`
+  → assert `zs_state == 0` / `zs_pct == 0`, pool still open and dataset
+  intact). `cargo test -p oxidefs-zfs` green (955/955, was 952; +3).
+  **Scope decision:** the MVP scan is driven by `sync()` but completes in
+  a single slice (the MVP target is the MOS only — one objset, all blocks
+  processed in one pass); per-txg incremental slicing across multiple
+  `sync()` calls (C `dsl_scan_setup_check` / `dsl_scan_setup_sync` per-txg
+  hooks) and crash-consistent DTL resumption are deferred to the full
+  engine-verb work (K7-7+). The one-shot `Spa::scrub` (K7-3) is
+  unchanged and remains available as the synchronous path.
+
 - **C reference:** the C ordering in `spa_sync` — the scan's
   `setup_check`/`setup_sync` run as per-txg tasks *inside* the pool sync,
   before `vdev_config_sync`; restart on open in
