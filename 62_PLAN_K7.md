@@ -699,10 +699,18 @@ lands in *this repo*, and the unit test that must exist when it's done.
   integration suite 9/9 (`scrub` flag validation, engine-mode bogus-pool
   parity, `scrub -w` completion, `add`/`attach` topology persistence via
   `spa_register_device`); `parity_list` 4/4, `parity_status`
-  3/3 unchanged; `oxidefs-fuse` 182/182, `oxidefs-user` 28/28 green. `cargo
-  test -p opool` green; `cargo fmt --check` clean; clippy clean on `opool`
-  (the 5 `oxidefs-zfs` overflow lints are a pre-existing newer-toolchain
-  artifact, not K7-9).
+  3/3 unchanged; `oxidefs-fuse` 182/182, `oxidefs-user` 30/30 (+2: `k79_
+  render_scan_status_empty_when_idle`, `k79_render_scan_status_is_just_the_
+  scan_block`). **`render_scan_block` fix:** the K7-9 `scrub -s` surface
+  exposed a latent byte-parity bug — the terminal (`DSS_FINISHED` /
+  `DSS_CANCELED`) branches emitted a spurious blank line (a trailing `\n`
+  after `ctime()`'s own `\n`), diverging from C `print_scan_scrub_resilver_
+  status` (which ends the finished/canceled block on `ctime()`'s single `\n`).
+  The trailing newline now belongs only in the in-progress branch (whose last
+  line has no `\n`), so `  scan: …` is immediately followed by `config:` —
+  byte-exact to C. `cargo test -p opool` green; `cargo fmt --check` clean;
+  clippy clean on `opool`/`oxidefs-user` (the `oxidefs-zstd` / `oxidefs-core`
+  lints are pre-existing newer-toolchain artifacts, not K7-9).
 
 - **C reference:** `cmd/zpool/zpool_main.c` — `zpool_do_scrub` :8526 (flags
   `-o` offline, `-T` resilver, `-w` wait, `-s` status, `-c` cancel, `-p`
