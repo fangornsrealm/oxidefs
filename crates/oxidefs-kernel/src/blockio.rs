@@ -223,7 +223,11 @@ impl FileBlockIo {
 
     /// The current size of the backing file in bytes.
     pub fn size(&self) -> std::io::Result<u64> {
-        Ok(self.file.lock().unwrap().metadata()?.len())
+        // Recover the inner `File` even if the lock is poisoned: the guarded
+        // value stays usable, and panicking on a poisoned lock would kill the
+        // daemon instead of degrading to an I/O error.
+        let f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f.metadata()?.len())
     }
 }
 
@@ -233,23 +237,20 @@ impl BlockIo for FileBlockIo {
         self.block
     }
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), BlockIoError> {
-        let mut f = self.file.lock().unwrap();
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
         f.seek(SeekFrom::Start(offset))
             .map_err(|_| BlockIoError::Io)?;
         f.read_exact(buf).map_err(|_| BlockIoError::Io)
     }
     fn write(&self, offset: u64, buf: &[u8]) -> Result<(), BlockIoError> {
-        let mut f = self.file.lock().unwrap();
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
         f.seek(SeekFrom::Start(offset))
             .map_err(|_| BlockIoError::Io)?;
         f.write_all(buf).map_err(|_| BlockIoError::Io)
     }
     fn flush(&self) -> Result<(), BlockIoError> {
-        self.file
-            .lock()
-            .unwrap()
-            .flush()
-            .map_err(|_| BlockIoError::Io)
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        f.flush().map_err(|_| BlockIoError::Io)
     }
 }
 

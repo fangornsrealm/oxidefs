@@ -221,6 +221,67 @@ fn guid_from_seed(seed: &str, index: u64) -> u64 {
     }
 }
 
+/// Create-failure rollback (audit finding: a create that dies between the
+/// first data write and the final label sync leaves each leaf with a MOS
+/// blob but no labels — not importable, but no longer fresh, i.e. an
+/// invisible pool the device claims to carry). Clearing all four labels of
+/// every leaf restores the fresh, unlabelled state — the same end state C
+/// `zpool create`'s error path reaches — so a re-create (or any other user)
+/// sees clean devices again.
+///
+/// Owned by [`Spa::create`] for the whole failure window; disowned on
+/// success so [`Drop`] is a no-op. Cleanup is best-effort (it runs on the
+/// way out, and its own I/O may fail) — the failures are counted into the
+/// conclusive log line instead of panicking (a panic here would be a kernel
+/// oops).
+struct CreateRollback<'a> {
+    /// Leaf devices and their `psize` (only entries with a device).
+    leaves: &'a [(Arc<dyn BlockIo>, u64)],
+    /// Pool name (for the log line).
+    name: &'a str,
+    /// `true` once create succeeded and the rollback is no longer owed.
+    disowned: bool,
+}
+
+impl<'a> CreateRollback<'a> {
+    fn new(leaves: &'a [(Arc<dyn BlockIo>, u64)], name: &'a str) -> Self {
+        Self {
+            leaves,
+            name,
+            disowned: false,
+        }
+    }
+
+    /// Release the rollback obligation (create succeeded).
+    fn disown(&mut self) {
+        self.disowned = true;
+    }
+}
+
+impl Drop for CreateRollback<'_> {
+    fn drop(&mut self) {
+        if self.disowned {
+            return;
+        }
+        let mut cleared = 0usize;
+        let mut failed = 0usize;
+        for (dev, psize) in self.leaves {
+            if vdev_label_clear(dev.as_ref(), *psize).is_ok() {
+                cleared += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        log::error!(
+            "pool `{}`: create failed before the identity was committed; \
+             cleared {cleared} of {} leaf labels ({failed} failures) — the \
+             leaves are back to their fresh, unlabelled state",
+            self.name,
+            self.leaves.len(),
+        );
+    }
+}
+
 impl Spa {
     /// Create a new pool over `leaves` (each `(path, kind, device, psize)`).
     ///
@@ -255,8 +316,14 @@ impl Spa {
         }
 
         let pool_guid = guid_from_seed(name, 0);
-        let top_id = NonZeroU64::try_from(2).expect("constant fits");
-        let root_id = NonZeroU64::try_from(1).expect("constant fits");
+        // The constants 1 and 2 always fit; the `let-else` form keeps the
+        // conversion panic-free (a panic here would be a kernel oops).
+        let Ok(top_id) = NonZeroU64::try_from(2) else {
+            return Err(Error::InvalidArgument);
+        };
+        let Ok(root_id) = NonZeroU64::try_from(1) else {
+            return Err(Error::InvalidArgument);
+        };
 
         // ── Flat pre-order vdev table (root at index 0) ──────────────
         let mut vdevs: Vec<Vdev> = Vec::new();
@@ -297,9 +364,18 @@ impl Spa {
             }
 
             let mirror_idx = top_id.get() as usize - 1;
-            vdevs[mirror_idx].children = (mirror_idx + 1..vdevs.len())
-                .map(|i| NonZeroU64::try_from(i as u64 + 1).expect("vdev id fits"))
-                .collect();
+            // The vdev ids are 1-based positions; `i < vdevs.len() <=
+            // usize::MAX`, so `i + 1` is nonzero and cannot overflow. In the
+            // (impossible) case it could, return an error instead of
+            // panicking — a panic here would be a kernel oops.
+            let mut children = Vec::with_capacity(vdevs.len() - mirror_idx - 1);
+            for i in mirror_idx + 1..vdevs.len() {
+                let Some(id) = NonZeroU64::new(i.saturating_add(1) as u64) else {
+                    return Err(Error::InvalidArgument);
+                };
+                children.push(id);
+            }
+            vdevs[mirror_idx].children = children;
         }
         vdevs[0].children = vec![top_id];
 
@@ -399,6 +475,17 @@ impl Spa {
             None, // the metaslab_array object does not exist until the first sync
         );
         let config_packed = mos_config.pack_xdr();
+        // The `DslPool::create_with_config` below is the first write to the
+        // leaves; anything from here to the final label sync that fails must
+        // not leave half-labelled devices (the pool would be neither
+        // importable nor fresh). The guard owns that rollback for every
+        // remaining `?` in this function, and is disowned on success.
+        let label_leaves: Vec<(Arc<dyn BlockIo>, u64)> = devices
+            .iter()
+            .zip(psizes.iter())
+            .filter_map(|(dev, psize)| dev.as_ref().map(|d| (Arc::clone(d), *psize)))
+            .collect();
+        let mut rollback = CreateRollback::new(&label_leaves, name);
         let mut dsl = DslPool::create_with_config(
             name,
             &config_packed,
@@ -467,9 +554,12 @@ impl Spa {
         // space-map objects' records), and the import's root read would
         // fail verify (`BadChecksum`). The offset is stable (in-place);
         // only the checksums refresh.
-        let mos_root = dsl
-            .last_mos_root()
-            .expect("a C-model pool has a packed root after the create sync");
+        // A C-model pool has a packed root after the sync above; the
+        // `let-else` form keeps this failure panic-free (a panic here would
+        // be a kernel oops).
+        let Some(mos_root) = dsl.last_mos_root() else {
+            return Err(Error::Io);
+        };
         // The durable allocator state must account for the C-MOS blocks
         // just allocated: without this commit, a reopen resumes the bump
         // cursor at the C-MOS zone's start and hands those blocks to new
@@ -505,6 +595,10 @@ impl Spa {
                     .map_err(zio_err)?;
             }
         }
+
+        // The identity is committed to every leaf; the pool is importable and
+        // the rollback obligation is over.
+        rollback.disown();
 
         Ok(Spa {
             name: name.to_string(),
@@ -696,7 +790,8 @@ impl Spa {
             psizes.push(0);
             let top = build_node(
                 tree,
-                Some(NonZeroU64::try_from(1).expect("constant fits")),
+                // `1` always fits; the `Option` form keeps this panic-free.
+                NonZeroU64::try_from(1).ok(),
                 &leaves,
                 &mut vdevs,
                 &mut devices,
@@ -976,6 +1071,73 @@ impl Spa {
         self.txg.lock().complete_sync();
         self.uberblock = Some(ub);
         dsl_result.and(labels_result)
+    }
+
+    /// Freeze the pool after an unrecoverable error (the **freeze-and-stop**
+    /// requirement):
+    ///
+    /// 1. **Flush** — while the pool is still open, [`Self::sync`] the
+    ///    current txg so the pool's last correct state is durable (the C
+    ///    freeze path also syncs before stopping: data first, state last).
+    ///    A flush failure is logged conclusively but does **not** abort the
+    ///    freeze — the freeze must always complete.
+    /// 2. **Stop** — transition to [`SpaState::Closed`]. Every subsequent
+    ///    operation on this pool (`sync`, `vdev_add`, `vdev_attach`,
+    ///    `export`, `destroy`, and all I/O routed through this `Spa`) is
+    ///    refused by its `state != Open` guard with [`Error::NotPermitted`].
+    /// 3. **Log** — emit a conclusive `log::error!` naming the pool, the
+    ///    last committed txg, and the reason, so the system log
+    ///    distinguishes "catastrophic failure" from "clean unmount".
+    ///
+    /// A frozen pool holds its last correct state: in memory (this `Spa`
+    /// refuses further mutation) and on disk (the labels and uberblock from
+    /// the final sync remain valid; after a reboot the operator can inspect
+    /// and decide how to proceed). This mirrors C ZFS's frozen pool, which
+    /// likewise stops I/O rather than destroying anything.
+    ///
+    /// # Idempotence
+    ///
+    /// Freezing a pool that is already closed is a logged no-op.
+    ///
+    /// # Errors
+    ///
+    /// This method always returns `Ok(())`: it is a safety action and must
+    /// never fail. Only the flush may fail, and that is reported through
+    /// the conclusive log (the state transition itself is in-memory).
+    pub fn freeze(&mut self, time: &dyn TimeSource, reason: &str) -> OxideResult<()> {
+        let last_txg = self.txg.lock().current_txg();
+
+        if self.state != SpaState::Open {
+            // Already stopped (exported, destroyed, or frozen earlier):
+            // the state is final either way — record it and be done.
+            log::error!(
+                "spa: FATAL — pool '{}' already closed; freeze (txg {last_txg}) recorded: {reason}",
+                self.name
+            );
+            return Ok(());
+        }
+
+        // 1. Flush the last correct state. A failure here means the on-disk
+        //    state may lag the in-memory one — conclusive, but the stop
+        //    (step 2) is what protects the pool; proceed with it.
+        if let Err(e) = self.sync(time) {
+            log::error!(
+                "spa: FATAL — pool '{}': final flush failed at txg {last_txg}: {e}; freezing anyway",
+                self.name
+            );
+        }
+
+        // 2. Stop: refuse all further mutation / I/O (the `state` guards).
+        self.state = SpaState::Closed;
+
+        // 3. The conclusive message (requirement: "a conclusive message in
+        //    the system log").
+        log::error!(
+            "spa: FATAL — freezing pool '{}' at txg {last_txg}: {reason}; \
+             all further I/O on this pool will be refused",
+            self.name
+        );
+        Ok(())
     }
 
     /// Add a new top-level vdev to the pool (C `spa_vdev_add` →
@@ -2272,6 +2434,104 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(disk.ub_txg, after.ub_txg, "the label's ub_txg advanced");
+    }
+
+    #[test]
+    fn freeze_stops_the_pool_and_is_idempotent() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "frozen",
+            vec![("frozen0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(spa.state, SpaState::Open);
+
+        // Freeze always succeeds (it is a safety action, not an I/O).
+        spa.freeze(&FixedTime(T1), "test: simulated unrecoverable error")
+            .unwrap();
+
+        // Stopped: every mutating path is refused by its `state != Open`
+        // guard (in production the caller maps this to EIO for the client).
+        assert_eq!(spa.state, SpaState::Closed);
+        assert!(spa.sync(&FixedTime(T1)).is_err());
+        assert!(spa
+            .vdev_add(
+                vec![("more0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+                &FixedTime(T1),
+            )
+            .is_err());
+        assert!(spa.export(false).is_err());
+        assert!(spa.destroy(false).is_err());
+
+        // Idempotent: a second freeze is a logged no-op, not an error.
+        spa.freeze(&FixedTime(T1), "second freeze").unwrap();
+        assert_eq!(spa.state, SpaState::Closed);
+
+        // The last correct state is held: the on-disk identity (create txg
+        // 1) is intact — freezing stops the pool, it does not destroy it.
+        let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ub.ub_txg, 1);
+    }
+
+    /// A leaf whose *non-zero* label writes fail (a mid-create I/O error)
+    /// must end up with its labels zeroed again after the failed create:
+    /// the device is back to the fresh, unlabelled state, so no invisible
+    /// partially-labelled pool is left behind (audit finding #9).
+    #[test]
+    fn create_failure_rolls_back_partial_labels() {
+        /// A device that rejects non-zero writes into the two label regions
+        /// (the rest of the surface — reads, flush, data-region writes, and
+        /// the rollback's zero label writes — behaves like a normal device).
+        struct FlakyLabelDevice {
+            inner: MemDevice,
+            psize: u64,
+        }
+
+        impl BlockIo for FlakyLabelDevice {
+            fn block_size(&self) -> usize {
+                self.inner.block_size()
+            }
+            fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), BlockIoError> {
+                self.inner.read(offset, buf)
+            }
+            fn write(&self, offset: u64, buf: &[u8]) -> Result<(), BlockIoError> {
+                let in_labels =
+                    offset < VDEV_LABEL_START_SIZE || offset >= self.psize - VDEV_LABEL_END_SIZE;
+                if in_labels && buf.iter().any(|b| *b != 0) {
+                    return Err(BlockIoError::Io);
+                }
+                self.inner.write(offset, buf)
+            }
+            fn flush(&self) -> Result<(), BlockIoError> {
+                self.inner.flush()
+            }
+        }
+
+        let dev = dev_arc(FlakyLabelDevice {
+            inner: MemDevice::new(PSIZE),
+            psize: PSIZE,
+        });
+        // The data layers write fine (they live in the data region), but the
+        // first non-zero label write fails — create must return an error
+        // rather than panic.
+        let created = Spa::create(
+            "halfmade",
+            vec![("half0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        );
+        assert!(created.is_err(), "create fails when a label write fails");
+
+        // The rollback restored the fresh-device state: every label is
+        // zeroed again, so the leaf is unlabelled — an in-use probe sees no
+        // pool and a re-create of the device is clean.
+        assert_eq!(
+            vdev_label_read_best_config(dev.as_ref(), PSIZE).unwrap(),
+            None,
+            "the rollback cleared every label — the leaf is unlabelled again"
+        );
     }
 
     /// C parity: a synced txg is retired, so a second `sync` under one import

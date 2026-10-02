@@ -122,6 +122,41 @@ impl BufState {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// ArcError (reference-count invariant violations)
+// ─────────────────────────────────────────────────────────────────────
+
+/// An ARC reference-count / lifetime invariant violation.
+///
+/// C ZFS `PANIC()`s on these (a `programming error`). The kernel module
+/// must not: a panic in kernel context is a **kernel oops** (data and OS
+/// both harmed). These are therefore returned as errors and logged
+/// conclusively; the ZIO path maps them to `E_IO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArcError {
+    /// Release of a buffer reference that no longer exists (double release).
+    DoubleRelease,
+    /// Release / freeze / thaw of a buffer that is not in the cache.
+    UnknownBuffer,
+    /// Free of a buffer that still has outstanding references.
+    OutstandingReferences,
+    /// A referenced buffer vanished from the cache (an invariant broken
+    /// elsewhere — the `Buf` holder can no longer read its metadata).
+    Vanished,
+}
+
+impl core::fmt::Display for ArcError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let s = match self {
+            Self::DoubleRelease => "double release of an ARC buffer",
+            Self::UnknownBuffer => "ARC buffer not present in the cache",
+            Self::OutstandingReferences => "ARC buffer freed with outstanding references",
+            Self::Vanished => "ARC buffer vanished while referenced",
+        };
+        f.write_str(s)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // BufHdr (the C `arc_buf_hdr_t`)
 // ─────────────────────────────────────────────────────────────────────
 
@@ -399,68 +434,84 @@ impl ArcCache {
 
     /// Release one reference to the buffer for `zb` (C `del_reference`).
     ///
-    /// # Panics
-    ///
-    /// Panics on a double release or a release of an unknown buffer
-    /// (a programming error — the C `del_reference` `PANIC`s too).
-    pub fn buf_rele(&self, zb: Zbookmark) {
+    /// On a double release or a release of an unknown buffer (a programming
+    /// error — the C `del_reference` `PANIC`s) this logs a conclusive
+    /// message and returns an [`ArcError`] instead of panicking.
+    pub fn buf_rele(&self, zb: Zbookmark) -> Result<(), ArcError> {
         let mut inner = self.inner.lock();
         match inner.hash.get_mut(&zb) {
             Some(hdr) => {
                 if hdr.hold_count == 0 {
-                    panic!("arc: double release of {zb}");
+                    log::error!("arc: double release of {zb}");
+                    return Err(ArcError::DoubleRelease);
                 }
                 hdr.hold_count -= 1;
             }
-            None => panic!("arc: release of unknown buffer {zb}"),
+            None => {
+                log::error!("arc: release of unknown buffer {zb}");
+                return Err(ArcError::UnknownBuffer);
+            }
         }
+        Ok(())
     }
 
     /// Remove the buffer for `zb` from the cache entirely (C
     /// `arc_buf_free`, e.g. the block was freed on disk).
     ///
-    /// # Panics
-    ///
-    /// Panics if the buffer still has outstanding references.
-    pub fn buf_free(&self, zb: Zbookmark) {
+    /// If the buffer still has outstanding references, this logs a
+    /// conclusive message and returns [`ArcError::OutstandingReferences`]
+    /// instead of panicking (the C `arc_buf_free` `PANIC`s).
+    pub fn buf_free(&self, zb: Zbookmark) -> Result<(), ArcError> {
         let mut inner = self.inner.lock();
         let Some(hdr) = inner.hash.remove(&zb) else {
-            return; // already gone — idempotent
+            return Ok(()); // already gone — idempotent
         };
         if hdr.hold_count != 0 {
-            panic!(
+            log::error!(
                 "arc: freeing buffer {zb} with {} outstanding reference(s)",
                 hdr.hold_count
             );
+            return Err(ArcError::OutstandingReferences);
         }
         inner.lru.remove(&(hdr.lru_seq, zb));
         inner.size = inner.size.saturating_sub(hdr.lsize);
+        Ok(())
     }
 
     /// Freeze the buffer for `zb` (C `arc_buf_freeze`): protect it from
     /// eviction for the duration of a write.
     ///
-    /// # Panics
-    ///
-    /// Panics if there is no buffer for `zb`.
-    pub fn buf_freeze(&self, zb: Zbookmark) {
+    /// If there is no buffer for `zb`, this logs a conclusive message and
+    /// returns [`ArcError::UnknownBuffer`] instead of panicking.
+    pub fn buf_freeze(&self, zb: Zbookmark) -> Result<(), ArcError> {
         let mut inner = self.inner.lock();
         match inner.hash.get_mut(&zb) {
-            Some(hdr) => hdr.frozen = true,
-            None => panic!("arc: freeze of unknown buffer {zb}"),
+            Some(hdr) => {
+                hdr.frozen = true;
+                Ok(())
+            }
+            None => {
+                log::error!("arc: freeze of unknown buffer {zb}");
+                Err(ArcError::UnknownBuffer)
+            }
         }
     }
 
     /// Thaw the buffer for `zb` (C `arc_buf_thaw`).
     ///
-    /// # Panics
-    ///
-    /// Panics if there is no buffer for `zb`.
-    pub fn buf_thaw(&self, zb: Zbookmark) {
+    /// If there is no buffer for `zb`, this logs a conclusive message and
+    /// returns [`ArcError::UnknownBuffer`] instead of panicking.
+    pub fn buf_thaw(&self, zb: Zbookmark) -> Result<(), ArcError> {
         let mut inner = self.inner.lock();
         match inner.hash.get_mut(&zb) {
-            Some(hdr) => hdr.frozen = false,
-            None => panic!("arc: thaw of unknown buffer {zb}"),
+            Some(hdr) => {
+                hdr.frozen = false;
+                Ok(())
+            }
+            None => {
+                log::error!("arc: thaw of unknown buffer {zb}");
+                Err(ArcError::UnknownBuffer)
+            }
         }
     }
 
@@ -590,9 +641,21 @@ impl ArcCache {
         executor: &impl ZioExecutor,
     ) -> Result<BlkPtr, ZioError> {
         let buf = self.buf_hold(zb);
-        buf.freeze(); // protect the buffer for the duration of the write
+        // Freeze protects the buffer from eviction for the duration of the
+        // write (C `B_FREEZE`). A freeze failure is an invariant violation:
+        // abort the write with `E_IO` (logged conclusively by `buf_freeze`)
+        // rather than panicking.
+        if let Err(e) = buf.freeze() {
+            log::error!("arc: write of {zb} aborted: freeze failed: {e}");
+            drop(buf);
+            return Err(ZioError::Io);
+        }
         let result = self.write_inner(zb, bp, data, txg, executor);
-        buf.thaw();
+        // Thaw: if the buffer is gone, the write already left the cache in a
+        // consistent state; the violation is logged by `buf_thaw`.
+        if let Err(e) = buf.thaw() {
+            log::error!("arc: thaw of {zb} after write failed: {e}");
+        }
         drop(buf); // release the reference before the over-target eviction
         let _ = self.evict(); // the just-written buffer is evictable now (PLAN §4.3)
         result
@@ -717,67 +780,81 @@ impl<'a> Buf<'a> {
         self.data().is_some()
     }
 
-    /// Logical (uncompressed) block size in bytes.
+    /// Logical (uncompressed) block size in bytes, if the buffer is still
+    /// in the cache; `None` if it vanished (an invariant violation — see
+    /// [`ArcError::Vanished`]).
     #[must_use]
-    pub fn lsize(&self) -> u64 {
+    pub fn lsize(&self) -> Option<u64> {
         self.field(|h| h.lsize)
     }
 
-    /// Physical (on-disk) block size in bytes.
+    /// Physical (on-disk) block size in bytes (see [`Buf::lsize`]).
     #[must_use]
-    pub fn psize(&self) -> u64 {
+    pub fn psize(&self) -> Option<u64> {
         self.field(|h| h.psize)
     }
 
-    /// The block's digest, over the uncompressed data (the C `b_cksum`).
+    /// The block's digest, over the uncompressed data (the C `b_cksum`)
+    /// (see [`Buf::lsize`]).
     #[must_use]
-    pub fn cksum(&self) -> ZioCksum {
+    pub fn cksum(&self) -> Option<ZioCksum> {
         self.field(|h| h.cksum)
     }
 
-    /// The checksum algorithm.
+    /// The checksum algorithm (see [`Buf::lsize`]).
     #[must_use]
-    pub fn checksum(&self) -> ZioChecksum {
+    pub fn checksum(&self) -> Option<ZioChecksum> {
         self.field(|h| h.checksum)
     }
 
-    /// The stored compression.
+    /// The stored compression (see [`Buf::lsize`]).
     #[must_use]
-    pub fn compress(&self) -> ZioCompress {
+    pub fn compress(&self) -> Option<ZioCompress> {
         self.field(|h| h.compress)
     }
 
-    /// Returns `true` while the buffer is frozen (a write in flight).
+    /// `true` while the buffer is frozen (a write in flight), `false` if
+    /// not frozen, `None` if the buffer vanished (see [`Buf::lsize`]).
     #[must_use]
-    pub fn is_frozen(&self) -> bool {
+    pub fn is_frozen(&self) -> Option<bool> {
         self.field(|h| h.frozen)
     }
 
     /// Freeze the buffer (protect it from eviction mid-write; C
-    /// `arc_buf_freeze`).
-    pub fn freeze(&self) {
-        self.cache.buf_freeze(self.zb);
+    /// `arc_buf_freeze`). Fails with [`ArcError::UnknownBuffer`] if the
+    /// buffer is not in the cache (logged conclusively there).
+    pub fn freeze(&self) -> Result<(), ArcError> {
+        self.cache.buf_freeze(self.zb)
     }
 
-    /// Thaw the buffer (C `arc_buf_thaw`).
-    pub fn thaw(&self) {
-        self.cache.buf_thaw(self.zb);
+    /// Thaw the buffer (C `arc_buf_thaw`). See [`Buf::freeze`].
+    pub fn thaw(&self) -> Result<(), ArcError> {
+        self.cache.buf_thaw(self.zb)
     }
 
-    /// Read one `Copy` field of the buffer (panics if it vanished — it
-    /// cannot: a referenced buffer is never evicted or freed).
-    fn field<R: Copy>(&self, f: impl FnOnce(&BufHdr) -> R) -> R {
+    /// Read one `Copy` field of the buffer. Returns `None` (and logs a
+    /// conclusive message) if the buffer vanished while referenced — a
+    /// broken invariant that must not panic (a panic here would be a
+    /// kernel oops mid-operation).
+    fn field<R: Copy>(&self, f: impl FnOnce(&BufHdr) -> R) -> Option<R> {
         let inner = self.cache.inner.lock();
         match inner.hash.get(&self.zb) {
-            Some(h) => f(h),
-            None => panic!("arc: buffer {:?} vanished while referenced", self.zb),
+            Some(h) => Some(f(h)),
+            None => {
+                log::error!("arc: buffer {:?} vanished while referenced", self.zb);
+                None
+            }
         }
     }
 }
 
 impl Drop for Buf<'_> {
     fn drop(&mut self) {
-        self.cache.buf_rele(self.zb);
+        // A `Drop` cannot propagate an error, and must not panic (in kernel
+        // context that would be a kernel oops inside another operation).
+        // Invariant violations are already logged conclusively by
+        // `buf_rele`.
+        let _ = self.cache.buf_rele(self.zb);
     }
 }
 
@@ -897,11 +974,11 @@ mod tests {
         // The inserted buffer carries the resolved metadata.
         let b = arc.buf_hold(key);
         assert_eq!(b.data(), Some(data.clone()));
-        assert_eq!(b.lsize(), 512);
-        assert_eq!(b.psize(), 512);
-        assert_eq!(b.cksum(), fletcher4_compute(&data));
-        assert_eq!(b.checksum(), ZioChecksum::Fletcher4);
-        assert_eq!(b.compress(), ZioCompress::Off);
+        assert_eq!(b.lsize(), Some(512));
+        assert_eq!(b.psize(), Some(512));
+        assert_eq!(b.cksum(), Some(fletcher4_compute(&data)));
+        assert_eq!(b.checksum(), Some(ZioChecksum::Fletcher4));
+        assert_eq!(b.compress(), Some(ZioCompress::Off));
         assert_eq!(b.bookmark(), key);
     }
 
@@ -1029,7 +1106,7 @@ mod tests {
 
         // Read it back: drop the cache first so the miss path (device +
         // verify over the compressed bytes + decompress) is exercised.
-        arc.buf_free(key);
+        arc.buf_free(key).expect("buf_free");
         let got = arc.read(key, &out_bp, TXG, &exec).unwrap();
         assert_eq!(got, data);
     }
@@ -1137,13 +1214,13 @@ mod tests {
 
         // Frozen → the over-target write of k1 can only evict k1.
         let b = arc.buf_hold(k0);
-        b.freeze();
-        assert!(b.is_frozen());
+        b.freeze().expect("freeze");
+        assert_eq!(b.is_frozen(), Some(true));
         arc.write(k1, &fletcher4_bp(512, 512, &data), &data, TXG, &exec)
             .unwrap();
         assert!(arc.has_data(k0), "a frozen buffer must never be evicted");
         assert!(!arc.has_data(k1));
-        b.thaw();
+        b.thaw().expect("thaw");
         drop(b);
 
         // Unfrozen and unreferenced now: the next over-target write
@@ -1202,7 +1279,7 @@ mod tests {
             .unwrap();
         assert_eq!(arc.stats().size, 512);
 
-        arc.buf_free(key);
+        arc.buf_free(key).expect("buf_free");
         assert_eq!(arc.stats().size, 0, "the size accounting must stay exact");
         assert!(!arc.has_data(key));
 
@@ -1214,13 +1291,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "double release")]
-    fn double_release_panics() {
+    fn double_release_is_rejected() {
         let arc = ArcCache::new(1024);
         let key = zb(1, 7, 0, 12);
         let b = arc.buf_hold(key);
         drop(b); // first (RAII) release
-        arc.buf_rele(key); // second — a programming error
+                 // Second release is a programming error: rejected with a conclusive
+                 // error, never a panic (a panic would be a kernel oops).
+        let err = arc
+            .buf_rele(key)
+            .expect_err("double release must be rejected");
+        assert!(
+            matches!(err, ArcError::DoubleRelease | ArcError::UnknownBuffer),
+            "unexpected error: {err:?}"
+        );
     }
 
     // -- no_std / threading invariants ---------------------------------

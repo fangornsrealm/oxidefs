@@ -609,6 +609,15 @@ pub fn dispatch(
     wire: &mut ZfsCmdWire,
     txg: Txg,
 ) -> OxideResult<()> {
+    // Freeze-and-stop: once the module has aborted (an unrecoverable error
+    // — see `OxidefsContext::abort`), refuse **every** ioctl with `EIO`
+    // (`Error::Io`) before touching any pool — the pools hold their last
+    // correct state and no further mutation is possible through the
+    // module ("safely stop operation").
+    if ctx.is_aborted() {
+        return Err(Error::Io);
+    }
+
     // 1. Decode the input nvlist (or an empty one if `zc_nvlist_src_size`
     //    is 0 — the "no input" state, valid for most commands).
     let input = wire.src_nvlist()?;
@@ -805,6 +814,36 @@ mod tests {
             handle_pool_stats(&ctx, "nope", Txg::MINIMUM),
             Err(Error::PoolNotFound)
         ));
+    }
+
+    #[test]
+    fn abort_refuses_every_ioctl_with_eio() {
+        let (ctx, backend, _dir) = setup();
+        create_test_pool(&ctx, &backend, "tank");
+
+        // A successful ioctl before the abort…
+        let (mut ok_wire, _buf) = make_wire("tank", 4096);
+        dispatch(
+            &ctx,
+            &backend,
+            ZFS_IOC_POOL_STATS,
+            &mut ok_wire,
+            Txg::MINIMUM,
+        )
+        .expect("pool stats succeeds while the module is live");
+
+        // …then the module aborts (an unrecoverable error), and every
+        // further ioctl is refused with EIO before touching the pool —
+        // freeze-and-stop ("safely stop operation").
+        ctx.abort("test: simulated unrecoverable error");
+        assert!(ctx.is_aborted());
+
+        let (mut wire, _buf) = make_wire("tank", 4096);
+        let result = dispatch(&ctx, &backend, ZFS_IOC_POOL_STATS, &mut wire, Txg::MINIMUM);
+        assert!(
+            matches!(result, Err(Error::Io)),
+            "aborted module must answer EIO (Error::Io), got: {result:?}"
+        );
     }
 
     // ── Dataset lifecycle ───────────────────────────────────────────

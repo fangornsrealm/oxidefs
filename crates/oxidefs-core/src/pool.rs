@@ -51,6 +51,10 @@ use crate::types::{DatasetId, PoolId, Txg, VdevId};
 ///   │           (offline)                │
 ///   │                                   │
 ///   └──────────►  UNAVAILABLE ◄─────────┘
+///
+///   Any online state (ACTIVE/DEGRADED/FAULTED) may also enter the
+///   terminal FROZEN state (freeze-and-stop after an unrecoverable
+///   error); no state may leave FROZEN.
 /// ```
 ///
 /// Additional states (`DEGRADED`, `FAULTED`, `OFFLINE`, `REMOVED`) exist in
@@ -75,6 +79,14 @@ pub enum PoolState {
     /// Pool is active but a vdev has faulted to the point that data is
     /// lost; reads may return errors.
     Faulted,
+    /// Pool was **frozen after an unrecoverable error** (the
+    /// freeze-and-stop requirement): it holds its last correct state,
+    /// refuses all further I/O, and never leaves this state. Terminal.
+    ///
+    /// There is no C `pool_state_t` equivalent (frozen is a
+    /// driver-internal state, not a ZFS pool state); it serialises as
+    /// `FROZEN` and reports as `POOL_STATE_UNAVAIL` over the C ABI.
+    Frozen,
 }
 
 impl PoolState {
@@ -98,6 +110,14 @@ impl PoolState {
         matches!(self, Self::Creating | Self::Unavailable)
     }
 
+    /// Returns `true` if the pool was frozen after an unrecoverable error
+    /// (freeze-and-stop). Frozen is terminal: no transition may leave it,
+    /// and I/O must be rejected while it holds.
+    #[must_use]
+    pub const fn is_frozen(self) -> bool {
+        matches!(self, Self::Frozen)
+    }
+
     /// Convert from the C `pool_state_t` numeric value.
     ///
     /// The numeric mapping matches the C enum in `include/libzfs.h`:
@@ -116,6 +136,8 @@ impl PoolState {
     /// Note: the C source uses a *different* numbering than the older
     /// `pool_state_t` in `include/libzfs.h`.  We map the most common
     /// values; unknown values fall back to `Unavailable`.
+    ///
+    /// `Frozen` has no C counterpart and is never produced here.
     #[must_use]
     pub fn from_c_state(val: u32) -> Self {
         match val {
@@ -135,6 +157,9 @@ impl PoolState {
     }
 
     /// Convert to the C `pool_state_t` numeric value.
+    ///
+    /// `Frozen` reports as `POOL_STATE_UNAVAIL` (the closest value: the
+    /// pool is present but can no longer be brought online).
     #[must_use]
     pub fn to_c_state(self) -> u32 {
         match self {
@@ -144,6 +169,7 @@ impl PoolState {
             Self::Unavailable => 6, // POOL_STATE_UNAVAIL
             Self::Creating => 7,    // POOL_STATE_PENDING
             Self::Exported => 4,    // POOL_STATE_OFFLINE (closest match)
+            Self::Frozen => 6,      // POOL_STATE_UNAVAIL (closest match)
         }
     }
 }
@@ -157,6 +183,7 @@ impl fmt::Display for PoolState {
             Self::Unavailable => write!(f, "unavailable"),
             Self::Degraded => write!(f, "degraded"),
             Self::Faulted => write!(f, "faulted"),
+            Self::Frozen => write!(f, "frozen"),
         }
     }
 }
@@ -514,11 +541,16 @@ pub struct Pool {
 impl Pool {
     /// Create a new pool in the `Creating` state.
     ///
+    /// **Convenience (test) constructor** — hidden from the docs: it
+    /// panics on invalid input, which is unacceptable in the engine
+    /// (kernel context), so production code must use [`Pool::try_new`].
+    ///
     /// # Panics
     ///
     /// Panics if `name` is invalid (see [`PoolConfig::validate_name`]).
     /// Use [`Pool::try_new`] for a fallible version.
     #[must_use]
+    #[doc(hidden)]
     pub fn new(id: PoolId, name: impl Into<String>, hostid: u32, vdevs: Vec<VdevConfig>) -> Self {
         let name = name.into();
         let _ = PoolConfig::validate_name(&name).expect("invalid pool name");
@@ -567,8 +599,20 @@ impl Pool {
     /// - `Exported → Active` (re-import)
     /// - `Unavailable → Active` (recovery / re-import)
     /// - `Faulted → Active` (recovery, rare)
+    /// - `Active → Frozen` / `Degraded → Frozen` / `Faulted → Frozen`
+    ///   (freeze-and-stop after an unrecoverable error)
+    ///
+    /// `Frozen` is **terminal**: no transition may leave it, and any
+    /// attempt to do so is refused. (A pool that has frozen holds its
+    /// last correct state and must be left exactly as it was.)
     pub fn transition_to(&mut self, target: PoolState) -> crate::error::OxideResult<()> {
         use crate::error::Error;
+
+        // A frozen pool is terminal: refuse every transition out of it
+        // before consulting the legal-pairs table below.
+        if self.state.is_frozen() {
+            return Err(Error::PoolStateError.into());
+        }
 
         let legal = matches!(
             (self.state, target),
@@ -582,6 +626,10 @@ impl Pool {
                 | (PoolState::Exported, PoolState::Active)
                 | (PoolState::Unavailable, PoolState::Active)
                 | (PoolState::Faulted, PoolState::Active)
+                // Freeze-and-stop: any online state may enter Frozen.
+                | (PoolState::Active, PoolState::Frozen)
+                | (PoolState::Degraded, PoolState::Frozen)
+                | (PoolState::Faulted, PoolState::Frozen)
         );
 
         if !legal {
@@ -662,6 +710,9 @@ mod tests {
         assert!(!PoolState::Creating.is_online());
         assert!(!PoolState::Exported.is_online());
         assert!(!PoolState::Unavailable.is_online());
+        assert!(!PoolState::Frozen.is_online());
+        assert!(PoolState::Frozen.is_frozen());
+        assert!(!PoolState::Active.is_frozen());
     }
 
     #[test]
@@ -672,6 +723,47 @@ mod tests {
         assert_eq!(PoolState::Exported.to_string(), "exported");
         assert_eq!(PoolState::Faulted.to_string(), "faulted");
         assert_eq!(PoolState::Unavailable.to_string(), "unavailable");
+        assert_eq!(PoolState::Frozen.to_string(), "frozen");
+    }
+
+    #[test]
+    fn pool_state_frozen_is_terminal() {
+        // Every online state may freeze…
+        for initial in [PoolState::Active, PoolState::Degraded, PoolState::Faulted] {
+            let mut pool = sample_pool();
+            pool.state = initial;
+            assert!(pool.transition_to(PoolState::Frozen).is_ok());
+            assert_eq!(pool.state, PoolState::Frozen);
+
+            // …and no state may leave it (frozen holds the last correct
+            // state; any mutation out of it is a programming error).
+            for target in [
+                PoolState::Active,
+                PoolState::Exported,
+                PoolState::Unavailable,
+                PoolState::Frozen,
+            ] {
+                assert!(
+                    pool.transition_to(target).is_err(),
+                    "frozen → {target:?} must be refused"
+                );
+            }
+            assert_eq!(pool.state, PoolState::Frozen);
+        }
+
+        // Offline / transitional states never freeze.
+        for initial in [
+            PoolState::Creating,
+            PoolState::Exported,
+            PoolState::Unavailable,
+        ] {
+            let mut pool = sample_pool();
+            pool.state = initial;
+            assert!(pool.transition_to(PoolState::Frozen).is_err());
+        }
+
+        // Over the C ABI, frozen reports as POOL_STATE_UNAVAIL.
+        assert_eq!(PoolState::Frozen.to_c_state(), 6);
     }
 
     // -- PoolConfig::validate_name ------------------------------------------

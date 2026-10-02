@@ -521,7 +521,13 @@ impl<Io: FdIo> StreamReader<Io> {
                     return Err(StreamError::InvalidRecordSequence);
                 }
             }
-            Phase::Ended => unreachable!("checked above"),
+            Phase::Ended => {
+                // A record arriving after the stream has ended is a malformed
+                // record sequence (truncated / corrupt stream); C returns
+                // EINVAL. Return the error instead of panicking — a panic in
+                // kernel context is a kernel oops.
+                return Err(StreamError::InvalidRecordSequence);
+            }
         }
 
         // Cumulative checksum (C `receive_read_payload_and_next_header`):

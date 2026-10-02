@@ -50,7 +50,7 @@ use std::string::{String, ToString};
 use oxidefs_core::{Error, OxideResult};
 use oxidefs_zfs::DslPool;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────
 // PoolHandle — one live pool, locked per-pool
@@ -188,6 +188,13 @@ pub struct OxidefsContext {
     /// Cumulative count of dispatch failures (errno ≠ 0), for the status /
     /// hardening gates (E5).
     total_errors: AtomicU64,
+
+    /// Freeze-and-stop: set (once) when the module aborts after an
+    /// unrecoverable error. From that moment on, [`crate::dispatch::dispatch`]
+    /// refuses **every** ioctl with EIO and no pool is mutated further —
+    /// the in-kernel half of the "freeze and stop" requirement (the
+    /// kernel module's `#[panic_handler]` is the caller of [`Self::abort`]).
+    aborted: AtomicBool,
 }
 
 impl OxidefsContext {
@@ -200,6 +207,7 @@ impl OxidefsContext {
             next_file_id: AtomicU64::new(1),
             inflight: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
+            aborted: AtomicBool::new(false),
         }
     }
 
@@ -247,6 +255,36 @@ impl OxidefsContext {
     #[must_use]
     pub fn pool_count(&self) -> usize {
         self.pools.lock().len()
+    }
+
+    // -- freeze-and-stop -------------------------------------------------
+
+    /// Abort the module after an unrecoverable error (the in-kernel
+    /// freeze-and-stop requirement):
+    ///
+    /// - emits a conclusive `log::error!` naming the reason (in-kernel the
+    ///   `log` facade maps to the kernel log, i.e. dmesg — the "system
+    ///   log" the requirement asks for), and
+    /// - flips the `aborted` flag; from that moment on, every
+    ///   [`crate::dispatch::dispatch`] call is refused with `EIO`
+    ///   (`Error::Io`) before touching a pool, so the pools hold their
+    ///   last correct state ("freeze" + "safely stop").
+    ///
+    /// The flag is sticky (once aborted, always aborted). The kernel
+    /// module's `#[panic_handler]` — which must live in the module binary
+    /// itself — calls this with the panic message, then stops.
+    pub fn abort(&self, reason: &str) {
+        if !self.aborted.swap(true, Ordering::SeqCst) {
+            log::error!(
+                "oxidefs: FATAL — {reason}; aborting: all further ioctls will be refused with EIO"
+            );
+        }
+    }
+
+    /// Whether the module has been aborted (freeze-and-stop).
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
     }
 
     // -- open files -----------------------------------------------------

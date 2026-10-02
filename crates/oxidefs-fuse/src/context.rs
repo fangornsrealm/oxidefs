@@ -11,7 +11,7 @@
 
 use oxidefs_kernel::sync::{Arc, Mutex};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oxidefs_safe::{SafeDataset, SafePool};
 
@@ -69,6 +69,15 @@ pub struct FuseContext {
 
     /// Total number of errors returned to the kernel.
     total_errors: AtomicU64,
+
+    /// Freeze-and-stop: set (once) when the daemon aborts after an
+    /// unrecoverable error; from then on `dispatch` rejects every
+    /// request with `EIO` and no pool is mutated further.
+    aborted: AtomicBool,
+
+    /// The reason recorded by the first [`Self::abort`] call
+    /// (`None` until an abort happens), for diagnostics.
+    fatal_reason: Mutex<Option<String>>,
 }
 
 impl FuseContext {
@@ -81,6 +90,8 @@ impl FuseContext {
             next_file_id: AtomicU64::new(1),
             inflight: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
+            aborted: AtomicBool::new(false),
+            fatal_reason: Mutex::new(None),
         }
     }
 
@@ -187,6 +198,82 @@ impl FuseContext {
     pub fn total_errors(&self) -> u64 {
         self.total_errors.load(Ordering::SeqCst)
     }
+
+    // ── Freeze-and-stop (fatal-error containment) ─────────────
+
+    /// Abort the daemon after an unrecoverable error (the freeze-and-stop
+    /// requirement, requirement 1 of the three-part stop):
+    ///
+    /// - records `reason` (first call wins),
+    /// - emits a conclusive `log::error!` with the reason, and
+    /// - flips the `aborted` flag; from that moment on, [`dispatch`](
+    ///   crate::data::dispatch) rejects **every** request with `EIO` —
+    ///   no further mutation of any pool is possible through this context.
+    ///
+    /// The flag is sticky: once aborted, the context stays aborted.
+    pub fn abort(&self, reason: &str) {
+        {
+            let mut fatal = self
+                .fatal_reason
+                .lock()
+                .expect("fatal_reason lock poisoned");
+            if fatal.is_none() {
+                *fatal = Some(reason.to_string());
+            }
+        }
+        // The flag flip is the one-way commit (SeqCst: every thread that
+        // observes the abort afterwards must also see the recorded reason).
+        self.aborted.store(true, Ordering::SeqCst);
+        let reason = self.fatal_reason().unwrap_or_default();
+        log::error!(
+            "oxidefs_fuse: FATAL — aborting daemon: {reason}; \
+             all subsequent I/O will be rejected with EIO"
+        );
+    }
+
+    /// Whether the daemon has been aborted (freeze-and-stop).
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
+    /// The reason recorded by the first [`Self::abort`] call, if any.
+    #[must_use]
+    pub fn fatal_reason(&self) -> Option<String> {
+        self.fatal_reason
+            .lock()
+            .expect("fatal_reason lock poisoned")
+            .clone()
+    }
+
+    /// Full freeze-and-stop sequence for this context:
+    ///
+    /// 1. [`Self::abort`] — stop new I/O immediately (requirement: "safely
+    ///    stop operation": from this instant, `dispatch` rejects everything
+    ///    with `EIO`), and
+    /// 2. freeze every registered pool into its terminal `Frozen` state so
+    ///    the pool models hold their last correct state and report it as
+    ///    such (requirement: "freeze the pools in their last correct
+    ///    state"). A pool that refuses the transition (e.g. it was never
+    ///    online) is logged; the abort itself has already taken effect.
+    pub fn abort_all_pools(&self, reason: &str) {
+        self.abort(reason);
+        let pools = self
+            .pools
+            .lock()
+            .expect("pools lock poisoned")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for pool in &pools {
+            if let Err(e) = pool.freeze() {
+                log::error!(
+                    "oxidefs_fuse: FATAL — could not freeze pool '{}': {e} (daemon is still aborted)",
+                    pool.name()
+                );
+            }
+        }
+    }
 }
 
 impl Default for FuseContext {
@@ -203,7 +290,7 @@ impl Default for FuseContext {
 mod tests {
     use super::*;
     use oxidefs_core::dataset::{Dataset, DatasetType};
-    use oxidefs_core::pool::Pool;
+    use oxidefs_core::pool::{Pool, PoolState};
     use oxidefs_core::types::{DatasetId, PoolId};
 
     fn make_pool(name: &str) -> SafePool {
@@ -311,6 +398,55 @@ mod tests {
         ctx.record_error();
         ctx.record_error();
         assert_eq!(ctx.total_errors(), 2);
+    }
+
+    // ── freeze-and-stop ──────────────────────────────────────
+
+    #[test]
+    fn abort_is_sticky_and_records_first_reason() {
+        let ctx = FuseContext::new();
+        assert!(!ctx.is_aborted());
+        assert_eq!(ctx.fatal_reason(), None);
+
+        ctx.abort("reason one");
+        assert!(ctx.is_aborted());
+        assert_eq!(ctx.fatal_reason().as_deref(), Some("reason one"));
+
+        // Second abort: the flag is already set and the first reason wins.
+        ctx.abort("reason two");
+        assert!(ctx.is_aborted());
+        assert_eq!(ctx.fatal_reason().as_deref(), Some("reason one"));
+    }
+
+    #[test]
+    fn abort_all_pools_freezes_online_pools() {
+        let ctx = FuseContext::new();
+        let tank = ctx.register_pool(make_pool("tank"));
+        tank.transition_to(PoolState::Active).unwrap();
+
+        ctx.abort_all_pools("simulated daemon crash");
+
+        assert!(ctx.is_aborted());
+        assert_eq!(
+            ctx.fatal_reason().as_deref(),
+            Some("simulated daemon crash")
+        );
+        assert_eq!(tank.state(), PoolState::Frozen);
+
+        // Frozen is terminal: nothing may un-freeze the pool.
+        assert!(tank.transition_to(PoolState::Active).is_err());
+        assert_eq!(tank.state(), PoolState::Frozen);
+    }
+
+    #[test]
+    fn abort_all_pools_tolerates_offline_pools() {
+        // A pool that was never brought online cannot transition to
+        // Frozen — that must not stop the abort itself.
+        let ctx = FuseContext::new();
+        let tank = ctx.register_pool(make_pool("tank")); // stays Creating
+        ctx.abort_all_pools("simulated daemon crash");
+        assert!(ctx.is_aborted());
+        assert_eq!(tank.state(), PoolState::Creating);
     }
 
     // ── Send + Sync ────────────────────────────────────────────────

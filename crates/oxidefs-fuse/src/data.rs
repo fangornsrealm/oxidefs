@@ -332,6 +332,16 @@ pub fn rename(_ctx: &FuseContext, old: &str, new: &str) -> OxideResult<()> {
 /// errors are translated into the negative-errno `DataReply.err` field
 /// so the daemon can always respond to the kernel.
 pub fn dispatch(ctx: &FuseContext, msg: &InMessage) -> DataReply {
+    // Freeze-and-stop: once the daemon has aborted (an unrecoverable
+    // error), **every** request is refused with EIO and no pool is
+    // touched — the pools keep their last correct state (requirement:
+    // "safely stop operation", with the conclusive log emitted by the
+    // caller of `FuseContext::abort`).
+    if ctx.is_aborted() {
+        ctx.record_error();
+        return DataReply::err(libc::EIO);
+    }
+
     match &msg.payload {
         Some(Message::Init(init)) => {
             if init.major < protocol::FUSE_KERNEL_VERSION {
@@ -936,6 +946,32 @@ mod tests {
         assert_eq!(r.err, 0);
         let stat = protocol::Stat::from_bytes(&r.payload).unwrap();
         assert_eq!(stat.st_mode & 0o170000, 0o040000);
+    }
+
+    #[test]
+    fn dispatch_rejects_everything_after_abort() {
+        // Freeze-and-stop: once the daemon aborts, **every** request —
+        // read or write — is refused with EIO before any pool is touched.
+        let ctx = ctx_with_pool("tank");
+        ctx.abort("test: simulated unrecoverable error");
+        assert!(ctx.is_aborted());
+
+        let msg = InMessage {
+            header: protocol::InHeader {
+                len: 40,
+                opcode: protocol::OP_GETATTR,
+                unique: 42,
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            },
+            payload: Some(Message::Getattr),
+            name: None,
+            raw_payload: Vec::new(),
+        };
+        let r = dispatch(&ctx, &msg);
+        assert_eq!(r.err, -(libc::EIO as i32), "aborted daemon must answer EIO");
+        assert!(r.payload.is_empty());
     }
 
     #[test]

@@ -202,13 +202,77 @@ impl Default for RunOptions {
 ///
 /// Panics if the FUSE protocol version negotiated with the kernel is
 /// incompatible with [`version::KERNEL_MAJOR`].
+///
+/// # Freeze-and-stop
+///
+/// Before entering the loop, the process-wide panic hook is replaced
+/// with the freeze-and-stop handler ([`install_freeze_and_stop_hook`]):
+/// any panic in the daemon logs a conclusive message, freezes every
+/// registered pool in its last correct state, and leaves the daemon in
+/// an aborted state (all I/O refused with `EIO`).
 pub fn run(ctx: FuseContext) -> OxideResult<()> {
     run_with_options(ctx, RunOptions::default())
+}
+
+/// Install the daemon's freeze-and-stop panic handler (the userspace half
+/// of the "freeze and stop" requirement).
+///
+/// Replaces the process-wide `std::panic` hook with one that, on **any**
+/// panic:
+///
+/// 1. emits a conclusive fatal message (the `log` facade **and** stderr,
+///    so it survives even if no logger is installed — in the FUSE daemon
+///    stderr is the system log),
+/// 2. calls [`FuseContext::abort_all_pools`] — the daemon becomes aborted
+///    (every later `dispatch` is refused with `EIO`) and each registered
+///    pool transitions to its terminal `Frozen` state, holding its last
+///    correct state, and
+/// 3. lets the normal unwind/abort proceed (the "safe stop" itself: the
+///    panicking thread dies and the FUSE mount stops serving the client).
+///
+/// The in-kernel counterpart lives in the kernel module's own
+/// `#[panic_handler]` (a handler can only be defined in the final binary),
+/// which must do the same: log the message, freeze the registered pools
+/// (via `oxidefs_kmod_adapter::OxidefsContext::abort`), and stop.
+///
+/// # Note
+///
+/// This is a process-wide override: calling it twice (for example from
+/// another crate) replaces the previous handler. It must be called with
+/// the same context the daemon loop will dispatch with.
+pub fn install_freeze_and_stop_hook(shared: &std::sync::Arc<FuseContext>) {
+    let shared = std::sync::Arc::clone(shared);
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        let loc = info
+            .location()
+            .map(std::string::ToString::to_string)
+            .unwrap_or_else(|| "<unknown location>".to_string());
+        let reason = format!("panic at {loc}: {payload}");
+        // `log` first (journald / configured sink), then stderr so the
+        // message is conclusive even without a logger in this process.
+        log::error!("oxidefs_fuse: FATAL — {reason}; freezing all pools in their last correct state (subsequent I/O will be refused with EIO)");
+        eprintln!("oxidefs_fuse: FATAL — {reason}; freezing all pools in their last correct state (subsequent I/O will be refused with EIO)");
+        shared.abort_all_pools(&reason);
+    }));
 }
 
 /// Internal: enter the message loop with explicit options.
 fn run_with_options(ctx: FuseContext, opts: RunOptions) -> OxideResult<()> {
     use std::os::unix::io::RawFd;
+
+    // Freeze-and-stop: a panic anywhere in this process is a fatal event.
+    // Install the handler (shared through an `Arc` so it outlives this
+    // frame) before any I/O can be in flight.
+    let shared = std::sync::Arc::new(ctx);
+    install_freeze_and_stop_hook(&shared);
+    // All later uses are read-only through the shared context.
+    let ctx: &FuseContext = &*shared;
 
     // ── Open /dev/fuse ───────────────────────────────────────────────
     let fd: RawFd = unsafe {
@@ -424,6 +488,50 @@ mod tests {
     fn fuse_context_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<FuseContext>();
+    }
+
+    #[test]
+    fn freeze_and_stop_panic_hook_aborts_daemon() {
+        // Integration: a panic in the daemon (simulated here and caught)
+        // must leave the daemon aborted and its pool frozen — the
+        // freeze-and-stop requirement end to end.
+        let ctx = ctx_with_pool("tank"); // registered Active
+        let shared = std::sync::Arc::new(ctx);
+        install_freeze_and_stop_hook(&shared);
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic!("test: simulated unrecoverable engine failure");
+        }));
+        assert!(res.is_err(), "the simulated panic must fire");
+
+        // The daemon is aborted with a conclusive reason…
+        assert!(shared.is_aborted());
+        assert!(shared
+            .fatal_reason()
+            .unwrap()
+            .contains("simulated unrecoverable engine failure"));
+
+        // …the pool holds its last correct state (frozen, terminal)…
+        let tank = shared.get_pool("tank").unwrap();
+        assert_eq!(tank.state(), PoolState::Frozen);
+        assert!(tank.transition_to(PoolState::Active).is_err());
+
+        // …and dispatch now refuses everything with EIO.
+        let msg = InMessage {
+            header: InHeader {
+                len: 40,
+                opcode: protocol::OP_GETATTR,
+                unique: 99,
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            },
+            payload: Some(Message::Getattr),
+            name: None,
+            raw_payload: Vec::new(),
+        };
+        let r = data::dispatch(&shared, &msg);
+        assert_eq!(r.err, -(libc::EIO as i32));
     }
 
     #[test]

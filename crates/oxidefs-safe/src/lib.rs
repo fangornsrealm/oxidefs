@@ -345,6 +345,30 @@ impl SafePool {
         p.transition_to(target)
     }
 
+    /// Freeze the pool after an unrecoverable error (freeze-and-stop):
+    /// transition it to [`PoolState::Frozen`], the terminal state that
+    /// refuses all further I/O and never leaves.
+    ///
+    /// This records the frozen state in the pool model (and therefore in
+    /// every [`to_capi`](Self::to_capi) snapshot taken afterwards); the
+    /// engine-level flush + stop lives in `oxidefs_zfs` (`Spa::freeze`),
+    /// which the caller performs on its own `Spa` before / alongside this.
+    ///
+    /// # Errors
+    ///
+    /// [`oxidefs_core::Error::PoolStateError`] if the pool is not in an
+    /// online state (an offline pool has nothing to freeze). A pool that
+    /// is **already** frozen is refused as well — freezing is a one-way
+    /// transition and the state is already final.
+    pub fn freeze(&self) -> OxideResult<()> {
+        if self.state().is_frozen() {
+            return Err(oxidefs_core::Error::PoolStateError.into());
+        }
+        self.transition_to(PoolState::Frozen).inspect_err(|e| {
+            log::error!("safe: FATAL — failed to freeze pool '{}': {e}", self.name());
+        })
+    }
+
     // ── C-ABI conversion ────────────────────────────────────────────
 
     /// Convert to the C-ABI `ZpoolStat` (for FFI / ioctl).
@@ -803,6 +827,34 @@ mod tests {
         pool.transition_to(PoolState::Creating).unwrap_err();
         // State should be unchanged
         assert_eq!(pool.state(), PoolState::Active);
+    }
+
+    #[test]
+    fn safe_pool_freeze_is_terminal() {
+        let pool = SafePool::new(sample_pool());
+        pool.transition_to(PoolState::Active).unwrap();
+
+        // Online → Frozen is legal; the state is final.
+        pool.freeze().unwrap();
+        assert_eq!(pool.state(), PoolState::Frozen);
+        assert!(pool.state().is_frozen());
+
+        // Nothing may leave Frozen, not even a transition attempt.
+        pool.transition_to(PoolState::Active).unwrap_err();
+        assert_eq!(pool.state(), PoolState::Frozen);
+
+        // Freezing an already-frozen pool is refused (one-way).
+        pool.freeze().unwrap_err();
+        assert_eq!(pool.state(), PoolState::Frozen);
+    }
+
+    #[test]
+    fn safe_pool_freeze_refused_when_offline() {
+        // A pool that was never brought online has nothing to freeze.
+        let pool = SafePool::new(sample_pool());
+        assert_eq!(pool.state(), PoolState::Creating);
+        pool.freeze().unwrap_err();
+        assert_eq!(pool.state(), PoolState::Creating);
     }
 
     #[test]

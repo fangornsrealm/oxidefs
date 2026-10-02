@@ -547,10 +547,19 @@ impl<T> Mutex<T> {
     /// responsible for setting up the appropriate execution context
     /// before invoking code that takes this lock.
     ///
+    /// # Deadlock (re-entrancy)
+    ///
+    /// This mutex is **non-reentrant** and does **not** detect re-entrant
+    /// acquisition: if the current thread calls `lock()` while it already
+    /// holds the lock, it spins forever (self-deadlock — in the kernel this
+    /// hangs the CPU).  Never acquire a `Mutex` from a critical section of
+    /// the same `Mutex` (directly or through a helper), and keep the lock
+    /// hierarchy consistent (see the `oxidefs-safe` layer: Pool → Vdev →
+    /// Dataset).
+    ///
     /// # Panics
     ///
-    /// Panics if the current thread already holds the lock
-    /// (non-reentrant).
+    /// This method never panics.
     #[must_use]
     pub fn lock(&self) -> MutexGuard<'_, T> {
         // Spin until we acquire the lock.

@@ -404,15 +404,27 @@ impl Leaf {
     /// Find the entry for hash `h` whose name matches `key` (C
     /// `zap_leaf_lookup`). `key` is the stored form (a NUL-terminated string,
     /// or the native u64 key bytes); `intlen` is the key's integer size.
+    ///
+    /// A corrupt leaf (bit-flip, torn write) can carry a chain pointer that
+    /// is out of bounds or points at a non-entry chunk: that is reported to
+    /// the log and treated as a miss (`None`) — never a panic (in kernel
+    /// context a panic is a kernel oops).
     #[must_use]
     pub fn lookup(&self, h: u64, key: &[u8], intlen: u8) -> Option<EntryLoc> {
         let bucket = self.leaf_hash(h);
         let mut c = self.hash[bucket];
         let mut prev = CHAIN_END;
         while c != CHAIN_END {
-            let e = self.chunks[c as usize]
-                .as_entry()
-                .unwrap_or_else(|| panic!("hash chain chunk not entry"));
+            let Some(chunk) = self.chunks.get(c as usize) else {
+                log::error!(
+                    "zap: leaf hash chain points at chunk {c} out of bounds (corrupt leaf)"
+                );
+                return None;
+            };
+            let Some(e) = chunk.as_entry() else {
+                log::error!("zap: leaf hash chain chunk {c} is not an entry (corrupt leaf)");
+                return None;
+            };
             if e.le_hash == h
                 && self.array_match(key, intlen, e.le_name_chunk, e.le_name_numints as u64)
             {

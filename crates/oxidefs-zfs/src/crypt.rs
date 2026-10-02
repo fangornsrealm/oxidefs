@@ -709,7 +709,10 @@ pub fn aes_ccm_decrypt(
             let ks = ccm_keystream(&cipher, iv, ct_len);
             xor_slices(ct, &ks)
         }
-        _ => unreachable!("verified above"),
+        // Defensively unreachable (the `is_ccm()` guard above admits only the
+        // three CCM variants): return an error instead of panicking, because
+        // in kernel context a panic is a kernel oops.
+        _ => return Err(CryptoError::UnsupportedCipher),
     };
     // The MAC authenticates the **plaintext** — verify it over the recovered
     // bytes, not the ciphertext.
@@ -726,7 +729,9 @@ pub fn aes_ccm_decrypt(
             let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
             ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN)
         }
-        _ => unreachable!("verified above"),
+        // Defensive, as above: never panic on a cipher value that slipped
+        // past the guard.
+        _ => return Err(CryptoError::UnsupportedCipher),
     };
     let mut diff = 0u8;
     for (a, b) in mac.iter().zip(&tag) {

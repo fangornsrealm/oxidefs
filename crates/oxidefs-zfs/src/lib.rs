@@ -58,8 +58,8 @@ pub mod zvol;
 
 // Convenience re-exports.
 pub use arc::{
-    arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify, ArcCache, ArcStats, Buf, BufHdr,
-    BufState,
+    arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify, ArcCache, ArcError, ArcStats, Buf,
+    BufHdr, BufState,
 };
 pub use bptree::{BpKey, Bptree};
 pub use chksum::{
