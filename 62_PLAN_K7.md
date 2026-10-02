@@ -819,6 +819,22 @@ lands in *this repo*, and the unit test that must exist when it's done.
     new `registry_save_is_atomic_to_concurrent_reads` regression test (it
     fails 3/3 on the old non-atomic write with a "torn registry?" assert,
     and passes with the atomic replace).
+  - **ZIL 2 KiB `TX_WRITE` chunking — perf-evaluated, no change (2026-10-02).**
+    The write log-chunking (one in-band `TX_WRITE` per ≤ 2 KiB ⇒ 8 192
+    records for a 16 MiB write) was flagged as a possible `WR_INDIRECT`
+    optimization (reference the already-durable data blocks instead of
+    carrying the data in-band). Post-fix the record count no longer
+    affects open cost (the log is crash-cleaned before the next open), so
+    only the write itself was measured, 1/8/16/32 MiB: **release**
+    `ofs fs write` 0.012 / 0.224 / 0.856 / 4.346 s (debug 0.076 / 2.29 /
+    9.96 / 49.2 s — a debug-build artifact), `fs stat` after each write
+    ≤ 0.018 s (release) at every size. The harness's largest write is
+    16 MiB (P08) — 0.86 s release / ~10 s debug — both green across the
+    two-run validation. A `WR_INDIRECT` record would risk the currently
+    green write/replay path (`build_write_itx` / `replay_write` / the
+    LWB commit path) for a gain that at harness scale is debug-only, so
+    it is **not** implemented; revisit if a workload drives multi-GB
+    writes through the CLI.
   - **P07** — zfs: the full corruption→repair gate on a 2-leg mirror
     (`primarycache=none` keeps the 4 MiB file out of the ARC so the scrub
     deterministically reads the corrupted disk bytes; `zpool scrub -w`
