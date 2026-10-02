@@ -26,7 +26,6 @@ use crate::compress::zstd_hashes::{
     ZSTD_count, ZSTD_count_2segments, ZSTD_hash4, ZSTD_hash5, ZSTD_hash6, ZSTD_hash7, ZSTD_hash8,
     ZSTD_hashPtr,
 };
-#[cfg(debug_assertions)]
 
 /// Upstream `kSearchStrength` — controls how aggressively the
 /// match finder widens its step when mismatches are common.
