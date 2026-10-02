@@ -513,11 +513,24 @@ unsafe impl<T: Send + Sync + ?Sized> Sync for Weak<T> {}
 /// spinlock).  `lock()` is therefore infallible and returns a
 /// [`MutexGuard`] directly.
 ///
+/// Re-entrant acquisition — `lock()`/`try_lock()` by the thread that
+/// already holds the lock — is **detected and panics immediately**
+/// with a diagnostic message instead of spinning forever
+/// (self-deadlock, which hangs the CPU in the kernel), matching
+/// `std::sync::Mutex`'s own behavior for recursive acquisition.  In
+/// `no_std` builds there is no portable "current task" primitive in
+/// `core`, so detection is disabled there and an in-kernel backend
+/// must supply a task id if it wants the same guarantee.
+///
 /// The `MutexGuard` carries a no-op `expect` method so that call sites
 /// written for `std::sync::Mutex` (i.e. `m.lock().expect("...")`)
 /// compile unchanged.
 pub struct Mutex<T: ?Sized> {
     locked: AtomicBool,
+    /// Id of the thread currently holding the lock ([`OWNER_NONE`] when
+    /// unlocked or when no owner identity is available).  Used only for
+    /// re-entrancy detection.
+    owner: AtomicUsize,
     data: T,
 }
 
@@ -525,6 +538,7 @@ impl<T> fmt::Debug for Mutex<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Mutex")
             .field("locked", &self.locked.load(Ordering::Relaxed))
+            .field("owner", &self.owner.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -535,7 +549,23 @@ impl<T> Mutex<T> {
     pub fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            owner: AtomicUsize::new(OWNER_NONE),
             data: value,
+        }
+    }
+
+    /// Fail fast on re-entrant acquisition, which would otherwise spin
+    /// forever (self-deadlock — a hung CPU in the kernel).  Matches
+    /// `std::sync::Mutex`, which panics on recursive acquisition.
+    fn check_reentrancy(&self) {
+        let me = current_owner_id();
+        if me != OWNER_NONE && self.owner.load(Ordering::Acquire) == me {
+            panic!(
+                "Mutex re-entrancy: the current thread already holds this lock. \
+                 This spinlock is non-reentrant and the recursive lock() would \
+                 otherwise spin forever (in the kernel: a hung CPU). \
+                 Drop the outstanding guard before locking again."
+            );
         }
     }
 
@@ -547,21 +577,23 @@ impl<T> Mutex<T> {
     /// responsible for setting up the appropriate execution context
     /// before invoking code that takes this lock.
     ///
-    /// # Deadlock (re-entrancy)
+    /// # Re-entrancy
     ///
-    /// This mutex is **non-reentrant** and does **not** detect re-entrant
-    /// acquisition: if the current thread calls `lock()` while it already
-    /// holds the lock, it spins forever (self-deadlock — in the kernel this
-    /// hangs the CPU).  Never acquire a `Mutex` from a critical section of
-    /// the same `Mutex` (directly or through a helper), and keep the lock
-    /// hierarchy consistent (see the `oxidefs-safe` layer: Pool → Vdev →
-    /// Dataset).
+    /// This mutex is **non-reentrant** and **detects** re-entrant
+    /// acquisition: if the current thread calls `lock()` while it
+    /// already holds the lock, it panics immediately (see `# Panics`)
+    /// instead of spinning forever.  Never acquire a `Mutex` from a
+    /// critical section of the same `Mutex` (directly or through a
+    /// helper), and keep the lock hierarchy consistent (see the
+    /// `oxidefs-safe` layer: Pool → Vdev → Dataset).
     ///
     /// # Panics
     ///
-    /// This method never panics.
+    /// Panics if the current thread already holds this lock (re-entrant
+    /// acquisition).  Otherwise never panics.
     #[must_use]
     pub fn lock(&self) -> MutexGuard<'_, T> {
+        self.check_reentrancy();
         // Spin until we acquire the lock.
         loop {
             // `compare_exchange_weak` is preferred in a spin loop:
@@ -580,6 +612,9 @@ impl<T> Mutex<T> {
             // compiler may insert an appropriate hint.
             core::hint::spin_loop();
         }
+        // Record ownership for re-entrancy detection (Release so the
+        // next re-acquirer's Acquire load observes it).
+        self.owner.store(current_owner_id(), Ordering::Release);
         MutexGuard {
             mutex: self,
             _phantom: PhantomData,
@@ -594,12 +629,20 @@ impl<T> Mutex<T> {
     /// This matches the `std::sync::Mutex::try_lock` signature
     /// (`Result<MutexGuard, TryLockError>`), so code written for
     /// `std::sync` compiles unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the current thread already holds this lock (re-entrant
+    /// acquisition) — exactly as `std::sync::Mutex::try_lock` panics on
+    /// recursive acquisition.
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryLockError> {
+        self.check_reentrancy();
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            self.owner.store(current_owner_id(), Ordering::Release);
             Ok(MutexGuard {
                 mutex: self,
                 _phantom: PhantomData,
@@ -703,7 +746,56 @@ impl<T: ?Sized> Drop for MutexGuard<'_, T> {
 impl<T: ?Sized> Mutex<T> {
     /// Internal: release the lock (called from `MutexGuard::drop`).
     fn locked_release(&self) {
+        // Clear ownership first, then the lock itself; both `Release`
+        // so a next acquirer that `Acquire`-CASes on `locked` observes
+        // the cleared owner and re-entrancy detection stays accurate.
+        self.owner.store(OWNER_NONE, Ordering::Release);
         self.locked.store(false, Ordering::Release);
+    }
+}
+
+/// `Mutex::owner` sentinel meaning "unlocked" (also the value used
+/// when no owner identity is available, i.e. detection is disabled).
+/// Reserved: never a real owner id, since a `me == OWNER_NONE` thread
+/// skips the re-entrancy check entirely (no false positives).
+const OWNER_NONE: usize = 0;
+
+#[cfg(not(feature = "no_std"))]
+std::thread_local! {
+    /// Per-thread stable non-zero owner id, self-assigned on first
+    /// contact with any `Mutex` (so the re-entrancy check can never
+    /// false-positive across threads).
+    static MUTEX_OWNER_ID: std::cell::Cell<usize> = std::cell::Cell::new(OWNER_NONE);
+}
+
+/// Counter handing out unique owner ids in std builds (starts at 1;
+/// [`OWNER_NONE`] is reserved).
+#[cfg(not(feature = "no_std"))]
+static NEXT_MUTEX_OWNER_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// Identity of the calling thread, for re-entrancy detection.
+///
+/// In std builds each thread self-assigns a unique non-zero id on its
+/// first `Mutex` interaction, so owner comparisons are collision-free.
+/// In `no_std` builds there is no portable "current task" primitive in
+/// `core`, so this returns [`OWNER_NONE`], which **disables**
+/// detection: a kernel backend can later supply a task id here (the
+/// in-kernel module binary owns that interface).
+#[inline]
+fn current_owner_id() -> usize {
+    #[cfg(not(feature = "no_std"))]
+    {
+        MUTEX_OWNER_ID.with(|id| {
+            let mine = id.get();
+            if mine == OWNER_NONE {
+                id.set(NEXT_MUTEX_OWNER_ID.fetch_add(1, Ordering::Relaxed));
+            }
+            id.get()
+        })
+    }
+    #[cfg(feature = "no_std")]
+    {
+        OWNER_NONE
     }
 }
 
@@ -941,13 +1033,64 @@ mod tests {
     }
 
     #[test]
-    fn mutex_try_lock_contention() {
-        let m = Mutex::new(0i32);
+    #[should_panic(expected = "re-entrancy")]
+    fn mutex_recursive_lock_panics_instead_of_hanging() {
+        let m = Mutex::new(0u8);
+        let _guard = m.lock();
+        m.lock(); // panics: this thread already holds the lock
+    }
+
+    #[test]
+    #[should_panic(expected = "re-entrancy")]
+    fn mutex_recursive_try_lock_panics_instead_of_hanging() {
+        let m = Mutex::new(0u8);
+        let _guard = m.lock();
+        let _ = m.try_lock(); // panics: this thread already holds the lock
+    }
+
+    #[test]
+    fn mutex_relock_after_guard_drop() {
+        let m = Mutex::new(0u8);
         {
-            let _guard = m.lock();
-            assert!(m.try_lock().is_err(), "try_lock should fail while held");
+            let g = m.lock();
+            assert_eq!(*g, 0);
         }
-        // After the guard is dropped, try_lock should succeed.
+        // Guard dropped → ownership cleared → re-lock must succeed
+        // (detection must not fire for sequential acquisition).
+        assert_eq!(*m.lock(), 0);
+    }
+
+    #[test]
+    fn mutex_try_lock_contention() {
+        // Contention is a cross-thread property: hold the lock on one
+        // thread, and a *different* thread must get `Err` (never a
+        // panic).  Same-thread re-entrancy is covered by
+        // `mutex_recursive_try_lock_panics_instead_of_hanging`.
+        let m = Arc::new(Mutex::new(0i32));
+        let other = m.clone();
+        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_flag = acquired.clone();
+        let release_flag = release.clone();
+        let t = std::thread::spawn(move || {
+            let _g = other.lock();
+            acquired_flag.store(true, std::sync::atomic::Ordering::Release);
+            // Hold until the test signals, so there is no sleep/timing
+            // race.
+            while !release_flag.load(std::sync::atomic::Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        });
+        while !acquired.load(std::sync::atomic::Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        assert!(
+            m.try_lock().is_err(),
+            "try_lock should fail while held by another thread"
+        );
+        release.store(true, std::sync::atomic::Ordering::Release);
+        t.join().expect("worker thread");
+        // Once the holder is gone, try_lock succeeds again.
         assert!(m.try_lock().is_ok());
     }
 

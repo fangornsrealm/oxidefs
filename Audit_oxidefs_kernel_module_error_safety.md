@@ -14,7 +14,7 @@ I audited the OxideFS codebase for error safety in the context of an in-kernel s
 
 Below are the specific findings, organized by severity. Findings marked **✅ Fixed** have been implemented and validated (workspace build + full test suite pass); open items are marked as such.
 
-> **Implementation status (2026-10-02):** Findings **#1, #2, #3, #4, #5, #6, #7, #9, #10, #11, #14** are **fixed**; #8 (false "# Panics" doc) is **partially fixed**.
+> **Implementation status (2026-10-02):** Findings **#1, #2, #3, #4, #5, #6, #7, #8, #9, #10, #11, #14** are **fixed**; #12/#13 are triaged **low-risk, left as-is** (each site is guarded by an immediately-preceding length/emptiness/invariant check, so the `unwrap`/`expect` cannot actually fail).
 
 ---
 
@@ -219,7 +219,9 @@ This is the **data path** for file-backed vdevs (the `file` vdev kind). If a thr
 
 ### 8. Kernel `Mutex::lock` Can Deadlock (Spin Forever) on Re-entrancy
 
-**Status: ⚠️ Partially fixed (docs only).** The inaccurate `# Panics` section of the `lock()` docs (which claimed a non-reentrancy panic that never happens) has been replaced with an accurate `# Deadlock (re-entrancy)` section plus "This method never panics." The recommended re-entrancy detection itself (per-thread flag / hierarchical lock manager) is **not implemented** and remains open.
+**Status: ✅ Fixed.** Re-entrancy detection is implemented in `crates/oxidefs-kernel/src/sync.rs`: `Mutex` now records the owning thread's id in an `AtomicUsize` owner slot (a per-thread, self-assigned non-zero id in std builds, cleared on release), and both `lock()` and `try_lock()` **panic immediately with a diagnostic message** if the calling thread already owns the lock — matching `std::sync::Mutex`'s own behavior on recursive acquisition, and replacing the previous spin-forever self-deadlock (a hung CPU in the kernel). This is a fail-fast on a caller bug (not a data-derived panic), strictly better than an indefinite hang. In `no_std` builds there is no portable "current task" primitive in `core`, so detection is disabled there (owner id 0): the in-kernel module binary can supply a task id at the documented hook point. The `oxidefs-safe` lock-hierarchy convention (Pool → Vdev → Dataset) remains the primary prevention; detection converts its violation from a hang into a loud, diagnosable failure. The inaccurate `# Panics` doc from the original report is also gone (`# Panics` now states exactly the re-entrancy case, and `# Re-entrancy` describes the detection). Regression tests: `mutex_recursive_lock_panics_instead_of_hanging`, `mutex_recursive_try_lock_panics_instead_of_hanging`, `mutex_relock_after_guard_drop` (no false positive on sequential acquisition), and the rewritten `mutex_try_lock_contention` / `shared_cell_try_lock` (cross-thread contention still returns `Err`, never panics).
+
+The description below is the **pre-fix** state.
 
 **Location:** `crates/oxidefs-kernel/src/sync.rs:564`
 
@@ -316,7 +318,7 @@ These are in the import and status paths. The two "checked non-empty" sites (lin
 4. **Convert ZAP leaf panics to errors** (Finding #4) — reachable via corrupt disk. **✅ DONE** (lookup + `ldv`/`stv` + read path: `Error::Corrupt` propagation, cycle detection against lockups/silent re-read, `OxideResult` APIs; and the write path on a corrupt leaf — allocator, array copy/free, entry update/remove, rehash/transfer/split all fallible with cycle-safe chain walks; four regression tests)
 5. **Fix `FileBlockIo` poison-lock panics** (Finding #7, userspace-only `std::sync::Mutex`) — cascade failure risk. **✅ DONE**
 6. **Drop the no-op `expect("...poisoned")` sites** (Finding #6, hygiene) — the daemon's other `expect("...poisoned")` sites were no-ops on the infallible kernel mutex and could not panic. **✅ DONE** (all 36 no-op calls dropped; call sites now bare `.lock()`, matching `zio.rs`/`fdio.rs`; the stale `oxidefs-fuse` design comment corrected)
-7. **Add re-entrancy detection to the kernel `Mutex`** (Finding #8) — deadlock risk. **⚠️ PARTIAL** (false "# Panics" doc corrected; detection itself open)
+7. **Add re-entrancy detection to the kernel `Mutex`** (Finding #8) — deadlock risk. **✅ DONE** (owner tracking via per-thread ids; recursive `lock()`/`try_lock()` now panics with a diagnostic message instead of spinning forever — std-parity, fail-fast on a caller bug; detection disabled in `no_std` builds with a documented backend hook; regression tests incl. `should_panic` recursion cases and a cross-thread contention rewrite)
 8. **Add partial-failure rollback to `Spa::create`/`Spa::import`** (Finding #9) — data-loss risk. **✅ DONE** (create path: RAII label-rollback guard; the flagged `last_mos_root` panic site in the same window de-panicked)
 9. **Remove the panicking `Pool::new`** (Finding #10) — hygiene. **✅ DONE** (`#[doc(hidden)]`)
 10. **De-panic the remaining data-derived length sites** (Finding #14) — ZIL replay short-record parse/name-slice + dnode bonus read/write slices. **✅ DONE** (per-type length guard in `ZfsReplay::apply` → tolerated `Error::Io`; `Objset::bonus` / `seed_dir_bonus` → `Error::Corrupt`; `Dnode::set_bonus` capped; `free_log_record` match-guards; regression test `corrupt_short_record_is_error_not_panic`)

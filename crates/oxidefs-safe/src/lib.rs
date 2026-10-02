@@ -761,13 +761,40 @@ mod tests {
 
     #[test]
     fn shared_cell_try_lock() {
+        // Contention is cross-thread: another thread holds the lock,
+        // so `try_lock` must return `Err` (never panic).
+        let cell = SharedCell::new(42u64);
+        let other = cell.clone();
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_flag = acquired.clone();
+        let release_flag = release.clone();
+        let t = std::thread::spawn(move || {
+            let _g = other.lock();
+            acquired_flag.store(true, std::sync::atomic::Ordering::Release);
+            while !release_flag.load(std::sync::atomic::Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        });
+        while !acquired.load(std::sync::atomic::Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        // While held by another thread, try_lock should fail
+        assert!(cell.try_lock().is_err());
+        release.store(true, std::sync::atomic::Ordering::Release);
+        t.join().expect("worker thread");
+        // After releasing, it should succeed
+        assert!(cell.try_lock().is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "re-entrancy")]
+    fn shared_cell_recursive_try_lock_panics() {
         let cell = SharedCell::new(42u64);
         let _guard = cell.lock();
-        // While the lock is held, try_lock should fail
-        assert!(cell.try_lock().is_err());
-        // After releasing, it should succeed
-        drop(_guard);
-        assert!(cell.try_lock().is_ok());
+        // Same-thread re-entrancy is detected and panics (std parity)
+        // instead of deadlocking.
+        let _ = cell.try_lock();
     }
 
     // -- SafePool ----------------------------------------------------------
