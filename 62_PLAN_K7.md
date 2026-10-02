@@ -740,6 +740,98 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 ### 2.10 Harness drivers P07–P09 (K7-10)
 
+- **Status (2026-10-02):** DONE and verified live on both backends
+  (2026-10-02: `bash tests/parity/run.sh --backend=zfs` → **all 19 rows
+  PASS** incl. P07/P08/P09; `--backend=oxide` → **all PASS** except
+  P07 = SKIP (the documented engine gap below) and X03 = SKIP (pre-existing
+  K6-13), **identical across two consecutive runs**). The three drivers +
+  the `lib.sh` helpers (`corrupt_leg`, `pool_file_md5`, `scan_line`,
+  `repaired_size`, `leg_cksum`, `wait_scan_zfs`) + `run.sh` registration
+  (`run_d`/`run_x` after the X0x block) are in `tests/parity/`. Each driver
+  owns a scratch pool (P07 `p07z`/`p07o`, P08 `p08tank`, P09 `p09tank`) —
+  the harness `$POOL` (single vdev / Phase-2 `--size`) fits neither the
+  mirror nor the single-attach shape, and the oxide scrub/add/attach verbs
+  run only on SPA-engine pools.
+  - **Oxide flakiness root-caused + fixed (2026-10-02).** The earlier
+    "oxide flaky / `ofs fs read` hang" was **not** a read-path loop (the
+    original hypothesis was wrong — `Zio::execute` and the whole
+    DMU/ARC/bptree/dnode read path are bounded and innocent). The hang was
+    in the **ZIL replay on dataset open**: `Zfs::write` logs one `TX_WRITE`
+    per ≤ 2 KiB chunk (a 16 MiB write ⇒ 8 192 records spread across
+    thousands of log blocks) and committed them durable **but never
+    `sync`/`clean`ed**, so the chain was never freed and **every subsequent
+    open** (`Zfs::mount` → `zil.reset` → `Zilog::replay`) re-walked and
+    re-applied the whole chain — O(file size) per open: `stat` **and**
+    `read` on a 16 MiB file hung (rc 124 timeout, 99.6% CPU user-space
+    spin), while a 1-block file passed (the "small OK / large hang" shape;
+    a `stat` firing thousands of `Write` ops was the tell-tale).
+    **Fix:** (a) `Zfs::write` now crash-cleans after the commit — the data
+    blocks and the znode record are already durable above the commit and
+    `replay_write` is idempotent (rewrites the same bytes, size only ever
+    grows via `max`), so the committed records are pure recovery
+    redundancy; freeing the LWBs (the `Zfs::sync` `sync`+`clean` path)
+    leaves the pool ZIL-clean and the next open replays nothing
+    (`crates/oxidefs-zfs/src/zfsfs/fs.rs`); (b) defense-in-depth: the
+    `Zilog::replay` chain walk now detects a **cyclic** chain (a revisited
+    block offset) and fails the open with `Error::Corrupt` instead of
+    walking forever (`crates/oxidefs-zfs/src/zil/replay.rs`).
+    `sync_reclaims_lwb_then_remount_is_a_noop` updated to the new contract:
+    a `write` no longer leaves a dirty log, so the dirty producer is a
+    `truncate` on the *next* txg (a synced txg's itx can't re-enter the
+    commit list — `oldest_unsynced_txg` = `last_synced_txg + 1` — the C txg
+    lifecycle). Live evidence: 16 MiB write → `fs stat` 0.03 s / `fs read`
+    0.15 s (previously an infinite hang), md5-identical read-back, and
+    offset/partial writes across re-opens byte-exact; full `cargo test`
+    green (956 `oxidefs-zfs` lib tests).
+  - **P09 zfs `SUDO` scope fix (2026-10-02):** `p09_attach.sh` ran `zpool
+    attach` (and the loop-detach cleanup) with `${SUDO[@]}` — undefined in
+    the driver (run.sh passes `SUDO_CMD`; the driver defines `S`) — so
+    under a non-root harness the attach ran unprivileged and failed
+    "cannot open '/dev/loop2': Permission denied" (invisible when the
+    harness itself runs as root — how the 2026-10-01 "all PASS" was
+    obtained). Now `"${S[@]}"`, matching the sibling drivers.
+  - **Still open:** the X04 oxide `ofs receive` "no such pool" flake from
+    an earlier session — both 2026-10-02 runs passed; tracked as
+    intermittent, not yet root-caused.
+  - **P07** — zfs: the full corruption→repair gate on a 2-leg mirror
+    (`primarycache=none` keeps the 4 MiB file out of the ARC so the scrub
+    deterministically reads the corrupted disk bytes; `zpool scrub -w`
+    reports `scan: scrub repaired 4.0M … with 0 errors`, the corrupt leg's
+    CKSUM counter rises from 0 to >0, the file md5 is intact — a mirror with one
+    good leg repairs the bad leg and reports **0 unrecoverable errors**, so
+    the signal is the nonzero `repaired <size>`, not "N errors"; a second
+    scrub is `repaired 0B`). oxide: clean `opool scrub -w` (rc 0) + mirror
+    topology + md5 intact; the corruption-repair leg self-`skip()`s (K7-D4/
+    K7-D5 — the oxide scan *detects* the mismatch but fails with "data
+    corrupt or checksum mismatch" instead of repairing; never corrupt an
+    oxide leg — a failed scrub can leave the pool unopenable).
+  - **P08** — zfs: `zpool add <pool> mirror <lo> <lo>` (C enforces a
+    matching top-level replication level — a bare single on a mirror pool
+    is refused "mismatched replication level" unless forced, which the
+    driver also exercises: `zpool add -f <pool> <lo>`); `status -v` shows
+    mirror-0 + mirror-1 + the added single leg; md5 intact. oxide:
+    `opool add <pool> mirror <dev> <dev>` (FRESH devices — a device already
+    in the pool is rejected) → two top-level `mirror` vdevs, all legs
+    ONLINE, md5 intact — the K7-D11 metaslab-growth path is **verified
+    green** on the MVP path (see the §3 row update below).
+  - **P09** — zfs: single-disk pool → `zpool attach <pool> <existing> <new>`
+    → single becomes a mirror; the background resilver is waited on by
+    polling `zpool status -v` until the scan quiesces (`wait_scan_zfs` —
+    this build's `zpool wait` has no `-s`), the finished scan line
+    ("resilvered …") is asserted, md5 intact. oxide: `opool attach <pool>
+    <existing> <new>` (FRESH new device) completes synchronously → mirror
+    with both legs ONLINE, md5 intact.
+  - **Interop A→B half:** marked `SKIP … (K9-G3), 62_PLAN_K7.md §2.11`
+    inline in each driver's output (add/attach/scrub-repair on a C-origin
+    pool stays gated on the A→B write path; the B→A half is K7-11's
+    §2.11 gate, not exercised here).
+  - **Oxide hygiene:** the oxide legs use DEDICATED scratch roots
+    (`$WORK/p07o-root`, `$WORK/p08o-root`) and wipe them on exit instead of
+    calling `opool destroy` — `destroy -f` on a formatted SPA dataset
+    panics (metaslab reclaim) and corrupts the root registry. The zfs legs
+    best-effort `rm -rf $ALTROOT/<pool>` before create — a stale
+    mountpoint dir from an aborted run makes create fail with "mountpoint
+    … exists and is not empty".
 - **C reference:** n/a — defined in `03_PLAN_integration_test_harness.md`
   §2: **P07** pool scrub (start; status shows scanning; `-w` waits; corrupt
   leg → repair; count); **P08** vdev add (add mirror to existing pool;

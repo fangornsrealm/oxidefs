@@ -145,6 +145,10 @@ run_zfs_backend() {
     run_x zfs X02 x02_incremental.sh
     run_x zfs X03 x03_raw_replicate.sh
     run_x zfs X04 x04_force_resume.sh
+    # K7-10 (P07–P09): the zfs gate is fully exercised here (no skips).
+    run_d zfs P07 p07_scrub.sh
+    run_d zfs P08 p08_add.sh
+    run_d zfs P09 p09_attach.sh
     printf '== backend: zfs complete ==\n'
 }
 
@@ -172,6 +176,14 @@ run_oxide_backend() {
     run_x oxide X02 x02_incremental.sh
     run_x oxide X03 x03_raw_replicate.sh
     run_x oxide X04 x04_force_resume.sh
+    # K7-10 (P07–P09): P07 runs its clean scrub, then self-SKIPs the
+    # corruption-repair leg (oxide scan has no DTL repair/resilver ranges —
+    # K7-D4/K7-D5) → run_x records the row as SKIP. P08 (add → 2 top-level
+    # mirrors) and P09 (attach → mirror + md5 intact) fully pass on oxide →
+    # run_d (stop on first red).
+    run_x oxide P07 p07_scrub.sh
+    run_d oxide P08 p08_add.sh
+    run_d oxide P09 p09_attach.sh
     printf '== backend: oxide complete ==\n'
 }
 
