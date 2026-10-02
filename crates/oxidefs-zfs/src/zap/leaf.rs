@@ -167,31 +167,41 @@ impl Leaf {
 
     /// Allocate a free chunk (C `zap_leaf_chunk_alloc`).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If the leaf is out of free chunks.
-    pub fn chunk_alloc(&mut self) -> u16 {
-        assert!(self.header.lh_nfree > 0, "leaf out of free chunks");
+    /// [`Error::NoSpaceLeft`] if the leaf is out of free chunks, or
+    /// [`Error::Corrupt`] if the freelist head is corrupt (a missing or
+    /// non-free chunk) — reported rather than panicked (a panic in kernel
+    /// context is an oops).
+    pub fn chunk_alloc(&mut self) -> OxideResult<u16> {
+        if self.header.lh_nfree == 0 {
+            log::error!("zap: leaf out of free chunks");
+            return Err(Error::NoSpaceLeft);
+        }
         let chunk = self.header.lh_freelist;
-        assert!(
-            (chunk as u32) < self.num_chunks(),
-            "freelist chunk out of range"
-        );
-        let next = self.chunks[chunk as usize]
-            .as_free()
-            .expect("freelist chunk not free")
-            .lf_next;
+        let Some(f) = self.chunks.get(chunk as usize).and_then(Chunk::as_free) else {
+            log::error!(
+                "zap: freelist head chunk {chunk} is missing or not a free chunk (corrupt leaf)"
+            );
+            return Err(Error::Corrupt);
+        };
+        let next = f.lf_next;
         self.header.lh_freelist = next;
         self.header.lh_nfree -= 1;
-        chunk
+        Ok(chunk)
     }
 
     /// Free a chunk to the head of the free list (C `zap_leaf_chunk_free`).
-    pub fn chunk_free(&mut self, chunk: u16) {
-        assert!(
-            (chunk as u32) < self.num_chunks(),
-            "freed chunk out of range"
-        );
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the chunk index is out of range (a corrupt
+    /// caller-supplied index) — reported rather than panicked.
+    pub fn chunk_free(&mut self, chunk: u16) -> OxideResult<()> {
+        if (chunk as u32) >= self.num_chunks() {
+            log::error!("zap: freeing chunk {chunk} out of range (corrupt leaf)");
+            return Err(Error::Corrupt);
+        }
         let next = self.header.lh_freelist;
         let fr = ChunkFree {
             lf_type: ZAP_CHUNK_FREE,
@@ -201,6 +211,7 @@ impl Leaf {
         self.chunks[chunk as usize] = Chunk::Free(fr);
         self.header.lh_freelist = chunk;
         self.header.lh_nfree += 1;
+        Ok(())
     }
 
     // ── array chunks (C `zap_leaf_array_*`) ───────────────────────────
@@ -208,19 +219,33 @@ impl Leaf {
     /// Create an array chain holding `numints` integers of `intlen` bytes,
     /// reading them (native order) from `buf` and encoding them **big-endian**
     /// on disk (C `zap_leaf_array_create`).
-    pub fn array_create(&mut self, buf: &[u8], intlen: u8, numints: u64) -> u16 {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for an inconsistent shape (an `intlen`
+    /// other than 1/2/4/8, a `buf` shorter than the array, or an array over
+    /// `ZAP_MAXVALUELEN`) — reported rather than panicked (a panic in kernel
+    /// context is an oops).
+    pub fn array_create(&mut self, buf: &[u8], intlen: u8, numints: u64) -> OxideResult<u16> {
         let intlen = intlen as usize;
+        if !matches!(intlen, 1 | 2 | 4 | 8) {
+            return Err(Error::InvalidArgument);
+        }
         let total = intlen * numints as usize;
-        assert!(
-            total <= ZAP_MAXVALUELEN as usize,
-            "array exceeds ZAP_MAXVALUELEN"
-        );
+        if total > ZAP_MAXVALUELEN as usize {
+            return Err(Error::InvalidArgument);
+        }
+        if buf.len() < total {
+            return Err(Error::InvalidArgument);
+        }
         // Read every integer (native order).
         let mut ints: Vec<u64> = Vec::with_capacity(numints as usize);
         let mut off = 0;
         while off < total {
-            let slice = &buf[off..off + intlen];
-            ints.push(ldv(slice, intlen));
+            let Some(v) = ldv(&buf[off..off + intlen], intlen) else {
+                return Err(Error::InvalidArgument);
+            };
+            ints.push(v);
             off += intlen;
         }
         // Encode the integers big-endian into a flat byte stream.
@@ -234,7 +259,7 @@ impl Leaf {
         let nchunks = (total + ZAP_LEAF_ARRAY_BYTES - 1) / ZAP_LEAF_ARRAY_BYTES;
         let mut ids: Vec<u16> = Vec::with_capacity(nchunks);
         for _ in 0..nchunks {
-            ids.push(self.chunk_alloc());
+            ids.push(self.chunk_alloc()?);
         }
         for (i, &c) in ids.iter().enumerate() {
             let start = i * ZAP_LEAF_ARRAY_BYTES;
@@ -252,17 +277,32 @@ impl Leaf {
             }
             self.chunks[c as usize] = Chunk::Array(a);
         }
-        ids[0]
+        Ok(ids[0])
     }
 
     /// Copy an array chain from this leaf to `nl` (C `zap_leaf_array_copy`).
-    pub fn array_copy(&self, chunk: u16, nl: &mut Leaf) -> u16 {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the source chain is corrupt (a missing or
+    /// non-array chunk, or a cycle), or [`Error::NoSpaceLeft`] if `nl` is out
+    /// of free chunks — reported rather than panicked or looped on.
+    pub fn array_copy(&self, chunk: u16, nl: &mut Leaf) -> OxideResult<u16> {
         let mut src: Vec<[u8; 21]> = Vec::new();
+        // A legitimate chain never revisits a chunk; a revisit is a cycle
+        // (corrupt `la_next` data) — detect it instead of looping forever.
+        let mut visited = vec![false; self.chunks.len()];
         let mut c = chunk;
         loop {
-            let a = self.chunks[c as usize]
-                .as_array()
-                .expect("array chunk not array");
+            let Some(a) = self.chunks.get(c as usize).and_then(Chunk::as_array) else {
+                log::error!("zap: array chain chunk {c} is missing or not an array (corrupt leaf)");
+                return Err(Error::Corrupt);
+            };
+            if visited[c as usize] {
+                log::error!("zap: array chain revisited chunk {c} — a cycle (corrupt leaf)");
+                return Err(Error::Corrupt);
+            }
+            visited[c as usize] = true;
             src.push(a.la_array);
             if a.la_next == CHAIN_END {
                 break;
@@ -271,7 +311,7 @@ impl Leaf {
         }
         let mut new_ids: Vec<u16> = Vec::with_capacity(src.len());
         for _ in 0..src.len() {
-            new_ids.push(nl.chunk_alloc());
+            new_ids.push(nl.chunk_alloc()?);
         }
         for (i, &nc) in new_ids.iter().enumerate() {
             let mut na = ChunkArray {
@@ -284,20 +324,34 @@ impl Leaf {
             }
             nl.chunks[nc as usize] = Chunk::Array(na);
         }
-        new_ids[0]
+        Ok(new_ids[0])
     }
 
     /// Free an array chain, appending its chunks to the free-list tail to keep
     /// the freelist ordered (C `zap_leaf_array_free`).
-    pub fn array_free(&mut self, chunk: u16) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the chain is corrupt (a missing or non-array
+    /// chunk, or a cycle) — reported rather than panicked or looped on.
+    pub fn array_free(&mut self, chunk: u16) -> OxideResult<()> {
         let oldfree = self.header.lh_freelist;
+        // A legitimate chain never revisits a chunk; a revisit is a cycle
+        // (corrupt `la_next` data) — detect it instead of looping forever.
+        let mut visited = vec![false; self.chunks.len()];
         let mut c = chunk;
         let mut first = true;
         loop {
-            let next = self.chunks[c as usize]
-                .as_array()
-                .expect("array chunk not array")
-                .la_next;
+            let Some(a) = self.chunks.get(c as usize).and_then(Chunk::as_array) else {
+                log::error!("zap: array chain chunk {c} is missing or not an array (corrupt leaf)");
+                return Err(Error::Corrupt);
+            };
+            if visited[c as usize] {
+                log::error!("zap: array chain revisited chunk {c} — a cycle (corrupt leaf)");
+                return Err(Error::Corrupt);
+            }
+            visited[c as usize] = true;
+            let next = a.la_next;
             let at_tail = next == CHAIN_END;
             let fr = ChunkFree {
                 lf_type: ZAP_CHUNK_FREE,
@@ -315,23 +369,51 @@ impl Leaf {
             }
             c = next;
         }
+        Ok(())
     }
 
     /// Read `numints` integers of `intlen` bytes (encoded big-endian on disk)
     /// from an array chain, returning them as a native byte buffer
     /// (C `zap_leaf_array_read`).
-    #[must_use]
-    pub fn array_read(&self, chunk: u16, intlen: u8, numints: u64) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// Corrupt leaf data is reported as [`Error::Corrupt`] and logged — an
+    /// `intlen` other than 1/2/4/8 (C only ever creates one of those), a
+    /// chain chunk that is missing or not an array, or a chain that
+    /// revisits a chunk (a cycle) — never a panic (a kernel oops) or an
+    /// infinite loop (a lockup).
+    pub fn array_read(&self, chunk: u16, intlen: u8, numints: u64) -> OxideResult<Vec<u8>> {
         let intlen = intlen as usize;
+        if !matches!(intlen, 1 | 2 | 4 | 8) {
+            log::error!(
+                "zap: leaf array read with corrupt intlen {intlen} (only 1/2/4/8 are valid)"
+            );
+            return Err(Error::Corrupt);
+        }
         let mut out = Vec::with_capacity(intlen * numints as usize);
         let mut byten = 0usize;
         let mut value = 0u64;
         let mut c = chunk;
         let mut remaining = numints as usize;
+        // A legitimate chain never revisits a chunk; a revisit is a cycle
+        // (corrupt `la_next` data). Detect it on first revisit rather than
+        // looping — a re-read cycle could otherwise serve a long value out
+        // of the repeated chunk (silent corruption), and an undetected
+        // cycle hangs in kernel context.
+        let mut visited = vec![false; self.chunks.len()];
         while remaining > 0 {
-            let a = self.chunks[c as usize]
-                .as_array()
-                .expect("array chunk not array");
+            let Some(a) = self.chunks.get(c as usize).and_then(Chunk::as_array) else {
+                log::error!(
+                    "zap: leaf array chain chunk {c} is missing or not an array (corrupt leaf)"
+                );
+                return Err(Error::Corrupt);
+            };
+            if visited[c as usize] {
+                log::error!("zap: leaf array chain revisited chunk {c} — a cycle (corrupt leaf)");
+                return Err(Error::Corrupt);
+            }
+            visited[c as usize] = true;
             for &b in a.la_array.iter() {
                 value = (value << 8) | b as u64;
                 byten += 1;
@@ -348,23 +430,38 @@ impl Leaf {
             }
             c = a.la_next;
         }
-        out
+        Ok(out)
     }
 
     /// The stored value as a single `u64` (the MVP's value shape: intlen 8,
     /// one integer).
-    #[must_use]
-    pub fn array_read_u64(&self, chunk: u16) -> u64 {
-        let bytes = self.array_read(chunk, 8, 1);
-        u64::from_le_bytes(bytes.try_into().expect("exactly 8 bytes"))
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the value array chain is corrupt (a broken
+    /// chain or a chunk that is not an array) — never a panic.
+    pub fn array_read_u64(&self, chunk: u16) -> OxideResult<u64> {
+        let bytes = self.array_read(chunk, 8, 1)?;
+        Ok(u64::from_le_bytes(
+            bytes.as_slice().try_into().map_err(|_| Error::Corrupt)?,
+        ))
     }
 
     /// True if the array chain (read back as native bytes) equals `key`
     /// (C `zap_leaf_array_match`, the exact-match fast path).
-    #[must_use]
-    pub fn array_match(&self, key: &[u8], intlen: u8, chunk: u16, numints: u64) -> bool {
-        let stored = self.array_read(chunk, intlen, numints);
-        stored == key
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the array chain is corrupt — never a panic.
+    pub fn array_match(
+        &self,
+        key: &[u8],
+        intlen: u8,
+        chunk: u16,
+        numints: u64,
+    ) -> OxideResult<bool> {
+        let stored = self.array_read(chunk, intlen, numints)?;
+        Ok(stored == key)
     }
 
     // ── cd assignment (C `zap_entry_create`, the unsorted path) ───────
@@ -372,17 +469,35 @@ impl Leaf {
     /// The lowest collision differentiator in `h`'s chain not yet used
     /// (C `zap_entry_create`'s `ZAP_NEED_CD` search, the unsorted form that is
     /// correct regardless of chain order).
-    #[must_use]
-    pub fn find_unused_cd(&self, h: u64) -> u32 {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the hash chain is corrupt (a pointer to a
+    /// missing or non-entry chunk, or a cycle) — reported rather than
+    /// panicked (a kernel oops) or looped on (a lockup).
+    pub fn find_unused_cd(&self, h: u64) -> OxideResult<u32> {
         let bucket = self.leaf_hash(h);
         let mut cd = 0u32;
         loop {
             let mut in_use = false;
+            // A legitimate chain never revisits a chunk; a revisit is a
+            // cycle (corrupt `le_next` data) — detect it instead of looping
+            // forever. Fresh per walk: re-walking the same chain for the next
+            // cd candidate is legitimate.
+            let mut visited = vec![false; self.chunks.len()];
             let mut c = self.hash[bucket];
             while c != CHAIN_END {
-                let e = self.chunks[c as usize]
-                    .as_entry()
-                    .expect("hash chain chunk not entry");
+                let Some(e) = self.chunks.get(c as usize).and_then(Chunk::as_entry) else {
+                    log::error!(
+                        "zap: hash chain chunk {c} is missing or not an entry (corrupt leaf)"
+                    );
+                    return Err(Error::Corrupt);
+                };
+                if visited[c as usize] {
+                    log::error!("zap: hash chain revisited chunk {c} — a cycle (corrupt leaf)");
+                    return Err(Error::Corrupt);
+                }
+                visited[c as usize] = true;
                 if e.le_hash == h && e.le_cd == cd {
                     in_use = true;
                     break;
@@ -390,11 +505,11 @@ impl Leaf {
                 c = e.le_next;
             }
             if !in_use {
-                return cd;
+                return Ok(cd);
             }
             cd += 1;
             if cd == ZAP_NEED_CD {
-                return ZAP_NEED_CD; // collision-differentiator exhaustion
+                return Ok(ZAP_NEED_CD); // collision-differentiator exhaustion
             }
         }
     }
@@ -406,14 +521,18 @@ impl Leaf {
     /// or the native u64 key bytes); `intlen` is the key's integer size.
     ///
     /// A corrupt leaf (bit-flip, torn write) can carry a chain pointer that
-    /// is out of bounds or points at a non-entry chunk: that is reported to
-    /// the log and treated as a miss (`None`) — never a panic (in kernel
-    /// context a panic is a kernel oops).
+    /// is out of bounds, points at a non-entry chunk, or revisits a chunk
+    /// (a cycle): each is reported to the log and treated as a miss
+    /// (`None`) — never a panic (in kernel context a panic is a kernel oops)
+    /// or an infinite loop (a lockup).
     #[must_use]
     pub fn lookup(&self, h: u64, key: &[u8], intlen: u8) -> Option<EntryLoc> {
         let bucket = self.leaf_hash(h);
         let mut c = self.hash[bucket];
         let mut prev = CHAIN_END;
+        // A legitimate chain never revisits a chunk; a revisit is a cycle
+        // (corrupt `le_next` data) — detect it instead of looping forever.
+        let mut visited = vec![false; self.chunks.len()];
         while c != CHAIN_END {
             let Some(chunk) = self.chunks.get(c as usize) else {
                 log::error!(
@@ -421,23 +540,43 @@ impl Leaf {
                 );
                 return None;
             };
+            if visited[c as usize] {
+                log::error!("zap: leaf hash chain revisited chunk {c} — a cycle (corrupt leaf)");
+                return None;
+            }
+            visited[c as usize] = true;
             let Some(e) = chunk.as_entry() else {
                 log::error!("zap: leaf hash chain chunk {c} is not an entry (corrupt leaf)");
                 return None;
             };
-            if e.le_hash == h
-                && self.array_match(key, intlen, e.le_name_chunk, e.le_name_numints as u64)
-            {
-                return Some(EntryLoc {
-                    hash: h,
-                    cd: e.le_cd,
-                    chunk: c,
-                    bucket: bucket as u16,
-                    prev,
-                    name_numints: e.le_name_numints as u64,
-                    value_intlen: e.le_value_intlen,
-                    value_numints: e.le_value_numints as u64,
-                });
+            if e.le_hash == h {
+                // A corrupt name array (an invalid on-disk `intlen`, a broken
+                // chain) is reported to the log and treated as a miss —
+                // never a panic (in kernel context a panic is a kernel oops).
+                let matched = match self.array_match(
+                    key,
+                    intlen,
+                    e.le_name_chunk,
+                    e.le_name_numints as u64,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        log::error!("zap: leaf entry {c} name compare failed: {e} (corrupt leaf)");
+                        return None;
+                    }
+                };
+                if matched {
+                    return Some(EntryLoc {
+                        hash: h,
+                        cd: e.le_cd,
+                        chunk: c,
+                        bucket: bucket as u16,
+                        prev,
+                        name_numints: e.le_name_numints as u64,
+                        value_intlen: e.le_value_intlen,
+                        value_numints: e.le_value_numints as u64,
+                    });
+                }
             }
             prev = c;
             c = e.le_next;
@@ -450,22 +589,46 @@ impl Leaf {
     ///
     /// Reads the value array chained from the entry's `le_value_chunk`
     /// (the entry chunk itself is a `ZAP_CHUNK_ENTRY`, not an array).
-    #[must_use]
-    pub fn entry_value(&self, loc: &EntryLoc) -> u64 {
-        let le = self.chunks[loc.chunk as usize]
-            .as_entry()
-            .expect("entry chunk not entry");
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the value array chain is corrupt — never a
+    /// panic.
+    pub fn entry_value(&self, loc: &EntryLoc) -> OxideResult<u64> {
+        let Some(le) = self
+            .chunks
+            .get(loc.chunk as usize)
+            .and_then(Chunk::as_entry)
+        else {
+            log::error!(
+                "zap: entry chunk {} is missing or not an entry (corrupt leaf)",
+                loc.chunk
+            );
+            return Err(Error::Corrupt);
+        };
         self.array_read_u64(le.le_value_chunk)
     }
 
     /// The stored value of a located entry as its full byte sequence (C
     /// `zap_entry_read`, the multi-integer form): the entry's
     /// `value_intlen × value_numints` bytes, in native order.
-    #[must_use]
-    pub fn entry_value_bytes(&self, loc: &EntryLoc) -> Vec<u8> {
-        let le = self.chunks[loc.chunk as usize]
-            .as_entry()
-            .expect("entry chunk not entry");
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the value shape is corrupt (an `intlen` other
+    /// than 1/2/4/8, or a broken array chain) — never a panic.
+    pub fn entry_value_bytes(&self, loc: &EntryLoc) -> OxideResult<Vec<u8>> {
+        let Some(le) = self
+            .chunks
+            .get(loc.chunk as usize)
+            .and_then(Chunk::as_entry)
+        else {
+            log::error!(
+                "zap: entry chunk {} is missing or not an entry (corrupt leaf)",
+                loc.chunk
+            );
+            return Err(Error::Corrupt);
+        };
         self.array_read(
             le.le_value_chunk,
             le.le_value_intlen,
@@ -482,7 +645,9 @@ impl Leaf {
     ///
     /// - [`Error::NoSpaceLeft`] — the new value needs more array chunks than
     ///   the old one and the leaf has no free chunks to spare;
-    /// - [`Error::InvalidArgument`] — the value shape is inconsistent.
+    /// - [`Error::InvalidArgument`] — the value shape is inconsistent;
+    /// - [`Error::Corrupt`] — the located entry or its old value chain is
+    ///   corrupt (a missing or non-entry chunk, a cycle).
     pub fn entry_update(
         &mut self,
         loc: &EntryLoc,
@@ -496,16 +661,25 @@ impl Leaf {
         {
             return Err(Error::InvalidArgument);
         }
-        let le = *self.chunks[loc.chunk as usize]
-            .as_entry()
-            .expect("entry chunk not entry");
+        let Some(le) = self
+            .chunks
+            .get(loc.chunk as usize)
+            .and_then(Chunk::as_entry)
+        else {
+            log::error!(
+                "zap: entry chunk {} is missing or not an entry (corrupt leaf)",
+                loc.chunk
+            );
+            return Err(Error::Corrupt);
+        };
+        let le = *le;
         let old_chunks = leaf_array_nchunks(le.le_value_intlen as u64 * le.le_value_numints as u64);
         let new_chunks = leaf_array_nchunks(value_len);
         if new_chunks > old_chunks && (self.header.lh_nfree as u64) < new_chunks - old_chunks {
             return Err(Error::NoSpaceLeft);
         }
-        self.array_free(le.le_value_chunk);
-        let vc = self.array_create(value, value_intlen, value_numints);
+        self.array_free(le.le_value_chunk)?;
+        let vc = self.array_create(value, value_intlen, value_numints)?;
         let mut new_le = le;
         new_le.le_value_chunk = vc;
         new_le.le_value_numints = value_numints as u16;
@@ -516,27 +690,55 @@ impl Leaf {
 
     /// Remove a located entry, freeing its value, name, and entry chunk
     /// (C `zap_entry_remove`).
-    pub fn entry_remove(&mut self, loc: &EntryLoc) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the located entry, its prev chunk, or one of its
+    /// arrays is corrupt (a missing or non-entry chunk, a cycle) — reported
+    /// rather than panicked or looped on.
+    pub fn entry_remove(&mut self, loc: &EntryLoc) -> OxideResult<()> {
         // Copy the entry out (it is `Copy`) so we don't hold a borrow into
         // `self.chunks` while we mutate the table below.
-        let le = *self.chunks[loc.chunk as usize]
-            .as_entry()
-            .expect("entry chunk not entry");
+        let Some(le) = self
+            .chunks
+            .get(loc.chunk as usize)
+            .and_then(Chunk::as_entry)
+        else {
+            log::error!(
+                "zap: entry chunk {} is missing or not an entry (corrupt leaf)",
+                loc.chunk
+            );
+            return Err(Error::Corrupt);
+        };
+        let le = *le;
         let next = le.le_next;
         if loc.prev == CHAIN_END {
+            if loc.bucket as usize >= self.hash.len() {
+                log::error!(
+                    "zap: entry bucket {} is out of range (corrupt leaf)",
+                    loc.bucket
+                );
+                return Err(Error::Corrupt);
+            }
             self.hash[loc.bucket as usize] = next;
         } else {
-            let mut pe = *self.chunks[loc.prev as usize]
-                .as_entry()
-                .expect("prev chunk not entry");
+            let Some(pe) = self.chunks.get(loc.prev as usize).and_then(Chunk::as_entry) else {
+                log::error!(
+                    "zap: prev chain chunk {} is missing or not an entry (corrupt leaf)",
+                    loc.prev
+                );
+                return Err(Error::Corrupt);
+            };
+            let mut pe = *pe;
             pe.le_next = next;
             self.chunks[loc.prev as usize] = Chunk::Entry(pe);
         }
         // Free in the opposite order to allocation to reduce fragmentation.
-        self.array_free(le.le_value_chunk);
-        self.array_free(le.le_name_chunk);
-        self.chunk_free(loc.chunk);
+        self.array_free(le.le_value_chunk)?;
+        self.array_free(le.le_name_chunk)?;
+        self.chunk_free(loc.chunk)?;
         self.header.lh_nentries -= 1;
+        Ok(())
     }
 
     /// Create a new entry for hash `h`, name `name` (`name_numints` integers
@@ -576,7 +778,7 @@ impl Leaf {
         }
         let mut cd = cd;
         if cd == ZAP_NEED_CD {
-            cd = self.find_unused_cd(h);
+            cd = self.find_unused_cd(h)?;
             if cd == ZAP_NEED_CD {
                 return Err(Error::NoSpaceLeft);
             }
@@ -585,9 +787,9 @@ impl Leaf {
             return Err(Error::NoSpaceLeft);
         }
 
-        let chunk = self.chunk_alloc();
-        let name_chunk = self.array_create(name, intlen, name_numints);
-        let value_chunk = self.array_create(value, value_intlen, value_numints);
+        let chunk = self.chunk_alloc()?;
+        let name_chunk = self.array_create(name, intlen, name_numints)?;
+        let value_chunk = self.array_create(value, value_intlen, value_numints)?;
         let le = ChunkEntry {
             le_type: ZAP_CHUNK_ENTRY,
             le_value_intlen: value_intlen,
@@ -599,22 +801,39 @@ impl Leaf {
             le_cd: cd,
             le_hash: h,
         };
-        self.rehash_entry(&le, chunk);
+        self.rehash_entry(&le, chunk)?;
         self.header.lh_nentries += 1;
 
         let bucket = self.leaf_hash(h) as u16;
         // Recover the previous-in-chain slot (C returns the exact `chunkp`).
+        // The chain was just mutated by `rehash_entry`, so this is expected
+        // to succeed; report corruption rather than panic if it does not.
         let mut c = self.hash[bucket as usize];
         let mut prev = CHAIN_END;
+        let mut found = false;
+        let mut visited = vec![false; self.chunks.len()];
         while c != CHAIN_END {
-            let e = self.chunks[c as usize]
-                .as_entry()
-                .expect("hash chain chunk not entry");
+            let Some(e) = self.chunks.get(c as usize).and_then(Chunk::as_entry) else {
+                log::error!("zap: chain chunk {c} is missing or not an entry (corrupt leaf)");
+                return Err(Error::Corrupt);
+            };
+            if visited[c as usize] {
+                log::error!("zap: chain revisited chunk {c} — a cycle (corrupt leaf)");
+                return Err(Error::Corrupt);
+            }
+            visited[c as usize] = true;
             if c == chunk {
+                found = true;
                 break;
             }
             prev = c;
             c = e.le_next;
+        }
+        if !found {
+            log::error!(
+                "zap: newly created entry chunk {chunk} not found in its chain (corrupt leaf)"
+            );
+            return Err(Error::Corrupt);
         }
         Ok(EntryLoc {
             hash: h,
@@ -633,14 +852,35 @@ impl Leaf {
 
     /// Link `entry` (already at `chunks[entry]`) into its hash chain, keeping
     /// the chain sorted by `cd` (C `zap_leaf_rehash_entry`).
-    pub fn rehash_entry(&mut self, le: &ChunkEntry, entry: u16) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the hash chain is corrupt (a missing or
+    /// non-entry chunk, or a cycle) — reported rather than panicked or
+    /// looped on.
+    pub fn rehash_entry(&mut self, le: &ChunkEntry, entry: u16) -> OxideResult<()> {
+        if (entry as u32) >= self.num_chunks() {
+            log::error!("zap: entry chunk {entry} out of range (corrupt leaf)");
+            return Err(Error::Corrupt);
+        }
         let bucket = self.leaf_hash(le.le_hash);
         let mut pos = self.hash[bucket];
         let mut prev: u16 = CHAIN_END;
+        // A legitimate chain never revisits a chunk; a revisit is a cycle
+        // (corrupt `le_next` data) — detect it instead of looping forever.
+        let mut visited = vec![false; self.chunks.len()];
         while pos != CHAIN_END {
-            let e = self.chunks[pos as usize]
-                .as_entry()
-                .expect("hash chain chunk not entry");
+            let Some(e) = self.chunks.get(pos as usize).and_then(Chunk::as_entry) else {
+                log::error!(
+                    "zap: hash chain chunk {pos} is missing or not an entry (corrupt leaf)"
+                );
+                return Err(Error::Corrupt);
+            };
+            if visited[pos as usize] {
+                log::error!("zap: hash chain revisited chunk {pos} — a cycle (corrupt leaf)");
+                return Err(Error::Corrupt);
+            }
+            visited[pos as usize] = true;
             if e.le_cd > le.le_cd {
                 break;
             }
@@ -652,40 +892,59 @@ impl Leaf {
         if prev == CHAIN_END {
             self.hash[bucket] = entry;
         } else {
-            let mut pe = *self.chunks[prev as usize]
-                .as_entry()
-                .expect("prev chunk not entry");
+            let Some(pe) = self.chunks.get(prev as usize).and_then(Chunk::as_entry) else {
+                log::error!(
+                    "zap: prev chain chunk {prev} is missing or not an entry (corrupt leaf)"
+                );
+                return Err(Error::Corrupt);
+            };
+            let mut pe = *pe;
             pe.le_next = entry;
             self.chunks[prev as usize] = Chunk::Entry(pe);
         }
         self.chunks[entry as usize] = Chunk::Entry(new_le);
+        Ok(())
     }
 
     /// Copy an entry (and its name / value arrays) from this leaf to `nl`,
     /// freeing it from this one (C `zap_leaf_transfer_entry`).
-    pub fn transfer_entry(&mut self, entry: u16, nl: &mut Leaf) {
-        let le = *self.chunks[entry as usize]
-            .as_entry()
-            .expect("entry chunk not entry");
-        let nchunk = nl.chunk_alloc();
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the entry or one of its arrays is corrupt, or
+    /// [`Error::NoSpaceLeft`] if `nl` is out of free chunks — reported rather
+    /// than panicked or looped on.
+    pub fn transfer_entry(&mut self, entry: u16, nl: &mut Leaf) -> OxideResult<()> {
+        let Some(le) = self.chunks.get(entry as usize).and_then(Chunk::as_entry) else {
+            log::error!("zap: entry chunk {entry} is missing or not an entry (corrupt leaf)");
+            return Err(Error::Corrupt);
+        };
+        let le = *le;
+        let nchunk = nl.chunk_alloc()?;
         let mut nle = le;
-        nle.le_name_chunk = self.array_copy(le.le_name_chunk, nl);
-        nle.le_value_chunk = self.array_copy(le.le_value_chunk, nl);
+        nle.le_name_chunk = self.array_copy(le.le_name_chunk, nl)?;
+        nle.le_value_chunk = self.array_copy(le.le_value_chunk, nl)?;
         nl.chunks[nchunk as usize] = Chunk::Entry(nle);
-        nl.rehash_entry(&nle, nchunk);
+        nl.rehash_entry(&nle, nchunk)?;
 
         // Free from the old leaf, in the opposite order to reduce fragmentation.
-        self.array_free(le.le_value_chunk);
-        self.array_free(le.le_name_chunk);
-        self.chunk_free(entry);
+        self.array_free(le.le_value_chunk)?;
+        self.array_free(le.le_name_chunk)?;
+        self.chunk_free(entry)?;
         self.header.lh_nentries -= 1;
         nl.header.lh_nentries += 1;
+        Ok(())
     }
 
     /// Split this leaf into `nl` (which must be a fresh leaf): extend the
     /// prefix by one bit, move the entries whose new bit is set to `nl`, and
     /// rehash the rest (C `zap_leaf_split`).
-    pub fn split(&mut self, nl: &mut Leaf, sort: bool) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if an entry or hash chain is corrupt — reported
+    /// rather than panicked or looped on.
+    pub fn split(&mut self, nl: &mut Leaf, sort: bool) -> OxideResult<()> {
         let bit = 64 - 1 - self.header.lh_prefix_len as u32;
         self.header.lh_prefix <<= 1;
         self.header.lh_prefix_len += 1;
@@ -705,27 +964,38 @@ impl Leaf {
             .filter(|&i| self.chunks[i as usize].ty() == ZAP_CHUNK_ENTRY)
             .collect();
         for &i in &entries {
-            let le = *self.chunks[i as usize]
-                .as_entry()
-                .expect("entry chunk not entry");
+            let Some(le) = self.chunks.get(i as usize).and_then(Chunk::as_entry) else {
+                log::error!("zap: entry chunk {i} is missing or not an entry (corrupt leaf)");
+                return Err(Error::Corrupt);
+            };
+            let le = *le;
             if le.le_hash & (1u64 << bit) != 0 {
-                self.transfer_entry(i, nl);
+                self.transfer_entry(i, nl)?;
             } else {
-                self.rehash_entry(&le, i);
+                self.rehash_entry(&le, i)?;
             }
         }
+        Ok(())
     }
 
     /// Iterate every entry in this leaf (for the cursor).
     ///
-    /// Yields `(hash, cd, name_bytes, value)`.
-    pub fn iter_entries<'l>(&'l self) -> impl Iterator<Item = (u64, u32, Vec<u8>, u64)> + 'l {
+    /// Yields `(hash, cd, name_bytes, value)`; a corrupt entry (an invalid
+    /// on-disk `intlen`, a broken array chain) yields `Err(Error::Corrupt)`
+    /// rather than panicking.
+    pub fn iter_entries<'l>(
+        &'l self,
+    ) -> impl Iterator<Item = OxideResult<(u64, u32, Vec<u8>, u64)>> + 'l {
         (0..self.num_chunks() as u16).filter_map(move |i| {
             let c = &self.chunks[i as usize];
             let e = c.as_entry()?;
-            let name = self.array_read(e.le_name_chunk, 1, e.le_name_numints as u64);
-            let value = self.array_read_u64(e.le_value_chunk);
-            Some((e.le_hash, e.le_cd, name, value))
+            Some(
+                self.array_read(e.le_name_chunk, 1, e.le_name_numints as u64)
+                    .and_then(|name| {
+                        self.array_read_u64(e.le_value_chunk)
+                            .map(|value| (e.le_hash, e.le_cd, name, value))
+                    }),
+            )
         })
     }
 
@@ -737,26 +1007,57 @@ impl Leaf {
 }
 
 /// Read a native `intlen`-byte integer from `buf` (C `ldv`).
-fn ldv(buf: &[u8], intlen: usize) -> u64 {
-    match intlen {
-        1 => buf[0] as u64,
-        2 => u16::from_le_bytes([buf[0], buf[1]]) as u64,
-        4 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
-        8 => u64::from_le_bytes([
-            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-        ]),
-        _ => panic!("bad int len {intlen}"),
-    }
+///
+/// Total, as C's is: its `default:` treats every length other than 1/2/4 as
+/// an 8-byte read, so an invalid `intlen` cannot panic (a panic in kernel
+/// context is an oops). `None` if `buf` is shorter than the integer — C
+/// would read past the buffer there; we must not.
+#[must_use]
+fn ldv(buf: &[u8], intlen: usize) -> Option<u64> {
+    let width = match intlen {
+        1 | 2 | 4 => intlen,
+        _ => 8, // C `default:`
+    };
+    let b = buf.get(..width)?;
+    Some(match width {
+        1 => b[0] as u64,
+        2 => u16::from_le_bytes([b[0], b[1]]) as u64,
+        4 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64,
+        _ => u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+    })
 }
 
 /// Write a `u64` to `out` as a native `intlen`-byte integer (C `stv`).
+///
+/// Total, as C's is: its `default:` writes 8 bytes for every length other
+/// than 1/2/4, so an invalid `intlen` cannot panic (a panic in kernel
+/// context is an oops); bytes beyond `out` are left untouched.
 fn stv(value: u64, intlen: usize, out: &mut [u8]) {
-    match intlen {
-        1 => out[0] = value as u8,
-        2 => out[..2].copy_from_slice(&(value as u16).to_le_bytes()),
-        4 => out[..4].copy_from_slice(&(value as u32).to_le_bytes()),
-        8 => out[..8].copy_from_slice(&value.to_le_bytes()),
-        _ => panic!("bad int len {intlen}"),
+    let width = match intlen {
+        1 | 2 | 4 => intlen,
+        _ => 8, // C `default:`
+    };
+    match width {
+        1 => {
+            if let Some(b) = out.get_mut(0) {
+                *b = value as u8;
+            }
+        }
+        2 => {
+            if let Some(s) = out.get_mut(..2) {
+                s.copy_from_slice(&(value as u16).to_le_bytes());
+            }
+        }
+        4 => {
+            if let Some(s) = out.get_mut(..4) {
+                s.copy_from_slice(&(value as u32).to_le_bytes());
+            }
+        }
+        _ => {
+            if let Some(s) = out.get_mut(..8) {
+                s.copy_from_slice(&value.to_le_bytes());
+            }
+        }
     }
 }
 
@@ -837,7 +1138,7 @@ mod tests {
         for (name, val) in &oracle {
             let nb = name_bytes(name);
             let loc = l2.lookup(hash_name(name), &nb, 1).expect("entry present");
-            assert_eq!(l2.entry_value(&loc), *val, "value for {name}");
+            assert_eq!(l2.entry_value(&loc).unwrap(), *val, "value for {name}");
         }
     }
 
@@ -854,12 +1155,12 @@ mod tests {
         let nb = name_bytes("alpha");
         let loc = l.lookup(hash_name("alpha"), &nb, 1).unwrap();
         l.entry_update(&loc, &999u64.to_le_bytes(), 8, 1).unwrap();
-        assert_eq!(l.entry_value(&loc), 999);
+        assert_eq!(l.entry_value(&loc).unwrap(), 999);
         oracle.insert("alpha".to_string(), 999);
         for (name, val) in &oracle {
             let nb = name_bytes(name);
             let loc = l.lookup(hash_name(name), &nb, 1).unwrap();
-            assert_eq!(l.entry_value(&loc), *val);
+            assert_eq!(l.entry_value(&loc).unwrap(), *val);
         }
     }
 
@@ -869,7 +1170,7 @@ mod tests {
         let before = l.header.lh_nfree;
         let nb = name_bytes("alpha");
         let loc = l.lookup(hash_name("alpha"), &nb, 1).unwrap();
-        l.entry_remove(&loc);
+        l.entry_remove(&loc).unwrap();
         oracle.remove("alpha");
         assert_eq!(l.nentries(), oracle.len() as u16);
         // The entry's chunk (1) + name (1) + value (1) = 3 chunks freed.
@@ -879,7 +1180,7 @@ mod tests {
         for (name, val) in &oracle {
             let nb = name_bytes(name);
             let loc = l.lookup(hash_name(name), &nb, 1).unwrap();
-            assert_eq!(l.entry_value(&loc), *val);
+            assert_eq!(l.entry_value(&loc).unwrap(), *val);
         }
     }
 
@@ -920,8 +1221,8 @@ mod tests {
         let la = l.lookup(ha, &with_nul(COL_A), 1).unwrap();
         let lb = l.lookup(hb, &with_nul(COL_B), 1).unwrap();
         assert_ne!(la.cd, lb.cd, "colliding entries must differ in cd");
-        assert_eq!(l.entry_value(&la), 1);
-        assert_eq!(l.entry_value(&lb), 2);
+        assert_eq!(l.entry_value(&la).unwrap(), 1);
+        assert_eq!(l.entry_value(&lb).unwrap(), 2);
     }
 
     #[test]
@@ -957,7 +1258,7 @@ mod tests {
         assert!(added >= 3, "should be able to add several entries");
 
         let mut nl = Leaf::new(BS, false);
-        l.split(&mut nl, false);
+        l.split(&mut nl, false).unwrap();
         assert_eq!(l.header.lh_prefix_len, 1);
         assert_eq!(nl.header.lh_prefix_len, 1);
         assert_eq!(nl.header.lh_prefix, l.header.lh_prefix | 1);
@@ -992,12 +1293,12 @@ mod tests {
                 ZAP_NEED_CD,
             )
             .expect("53-byte name must fit a 512-byte leaf");
-        assert_eq!(l.entry_value(&loc), 7);
+        assert_eq!(l.entry_value(&loc).unwrap(), 7);
         // Round-trip preserves the long name.
         let block = l.to_block();
         let l2 = Leaf::from_block(&block, BS);
         let loc2 = l2.lookup(h, &nb, 1).expect("long name survives round-trip");
-        assert_eq!(l2.entry_value(&loc2), 7);
+        assert_eq!(l2.entry_value(&loc2).unwrap(), 7);
     }
 
     #[test]
@@ -1013,22 +1314,22 @@ mod tests {
             .unwrap();
         assert_eq!(loc.value_intlen, 4);
         assert_eq!(loc.value_numints, 3);
-        assert_eq!(l.entry_value_bytes(&loc), value);
+        assert_eq!(l.entry_value_bytes(&loc).unwrap(), value);
         // The on-disk shape survives a block round-trip.
         let block = l.to_block();
         let mut l2 = Leaf::from_block(&block, BS);
         let loc2 = l2.lookup(h, &nb, 1).expect("entry survives round-trip");
         assert_eq!(loc2.value_intlen, 4, "le_value_intlen on disk");
         assert_eq!(loc2.value_numints, 3, "le_value_numints on disk");
-        assert_eq!(l2.entry_value_bytes(&loc2), value);
+        assert_eq!(l2.entry_value_bytes(&loc2).unwrap(), value);
         // A resize down to a single u64 (intlen 8) also round-trips.
         let v8 = 0x1122_3344_5566_7788u64.to_le_bytes();
         l2.entry_update(&loc2, &v8, 8, 1).unwrap();
         let loc3 = l2.lookup(h, &nb, 1).unwrap();
         assert_eq!(loc3.value_intlen, 8);
         assert_eq!(loc3.value_numints, 1);
-        assert_eq!(l2.entry_value_bytes(&loc3), v8);
-        assert_eq!(l2.entry_value(&loc3), 0x1122_3344_5566_7788);
+        assert_eq!(l2.entry_value_bytes(&loc3).unwrap(), v8);
+        assert_eq!(l2.entry_value(&loc3).unwrap(), 0x1122_3344_5566_7788);
         // A bad value shape is rejected.
         let mut l3 = Leaf::new(BS, false);
         assert_eq!(
@@ -1043,16 +1344,156 @@ mod tests {
         let mut l = Leaf::new(BS, false);
         // intlen 8, one int
         let v: u64 = 0x0102_0304_0506_0708;
-        let c = l.array_create(&v.to_le_bytes(), 8, 1);
-        assert_eq!(l.array_read(c, 8, 1), v.to_le_bytes());
+        let c = l.array_create(&v.to_le_bytes(), 8, 1).unwrap();
+        assert_eq!(l.array_read(c, 8, 1).unwrap(), v.to_le_bytes());
         // intlen 1, several ints
         let bytes: Vec<u8> = (0..30u8).collect();
-        let c2 = l.array_create(&bytes, 1, bytes.len() as u64);
-        assert_eq!(l.array_read(c2, 1, bytes.len() as u64), bytes);
+        let c2 = l.array_create(&bytes, 1, bytes.len() as u64).unwrap();
+        assert_eq!(l.array_read(c2, 1, bytes.len() as u64).unwrap(), bytes);
         // intlen 2
         let words: Vec<u16> = vec![0xAABB, 0xCCDD, 0xEEFF];
         let flat: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let c3 = l.array_create(&flat, 2, words.len() as u64);
-        assert_eq!(l.array_read(c3, 2, words.len() as u64), flat);
+        let c3 = l.array_create(&flat, 2, words.len() as u64).unwrap();
+        assert_eq!(l.array_read(c3, 2, words.len() as u64).unwrap(), flat);
+    }
+
+    /// A corrupt on-disk `intlen` (only 1/2/4/8 are legal — C only ever
+    /// creates one of those) must be reported as `Error::Corrupt` and
+    /// logged, never a panic (a panic in kernel context is an oops).
+    #[test]
+    fn corrupt_value_intlen_is_corrupt_not_panic() {
+        let mut l = Leaf::new(BS, false);
+        let name = "c";
+        let nb = name_bytes(name);
+        let loc = l
+            .entry_create(
+                hash_name(name),
+                &nb,
+                1,
+                nb.len() as u64,
+                &[7u8; 8],
+                8,
+                1,
+                ZAP_NEED_CD,
+            )
+            .unwrap();
+        // Corrupt the entry's stored value integer length.
+        if let Chunk::Entry(e) = &mut l.chunks[loc.chunk as usize] {
+            e.le_value_intlen = 3; // illegal: only 1/2/4/8 exist
+        }
+        // Every read path reports corruption — none panic.
+        assert_eq!(
+            l.entry_value_bytes(&loc),
+            Err(Error::Corrupt),
+            "the corrupt stored intlen is a corruption error"
+        );
+        assert!(
+            matches!(l.array_read(loc.chunk, 3, 1), Err(Error::Corrupt)),
+            "an illegal intlen argument is a corruption error"
+        );
+        // And a short buffer on the write path is an argument error, not a
+        // panic (C would read past the buffer there).
+        assert_eq!(
+            l.array_create(&[1u8; 2], 8, 1),
+            Err(Error::InvalidArgument),
+            "a short buffer is rejected, not read past"
+        );
+    }
+
+    /// A corrupt array chain (a chunk pointing at itself, or an out-of-range
+    /// head) must terminate as `Error::Corrupt` — never an infinite loop (a
+    /// hang in kernel context is a lockup) or a panic (an oops).
+    #[test]
+    fn corrupt_array_chain_is_corrupt_not_hang() {
+        let mut l = Leaf::new(BS, false);
+        let name = "cyc";
+        let nb = name_bytes(name);
+        // The value needs several array chunks (each holds 21 bytes), so
+        // the reader must follow the head's `la_next` — where the cycle
+        // is.
+        let loc = l
+            .entry_create(
+                hash_name(name),
+                &nb,
+                1,
+                nb.len() as u64,
+                &[7u8; 64],
+                8,
+                8,
+                ZAP_NEED_CD,
+            )
+            .unwrap();
+        let e = *l.chunks[loc.chunk as usize].as_entry().unwrap();
+        // Corrupt the head of the value's array chain to point at itself
+        // (a cycle).
+        let head = e.le_value_chunk;
+        if let Chunk::Array(a) = &mut l.chunks[head as usize] {
+            a.la_next = head; // head cycles on itself
+        }
+        assert_eq!(
+            l.array_read(e.le_value_chunk, 8, 8),
+            Err(Error::Corrupt),
+            "a cyclic chain is corrupt, not an infinite loop"
+        );
+        // A chain head beyond the leaf's chunk table.
+        assert_eq!(
+            l.array_read(u16::MAX, 8, 1),
+            Err(Error::Corrupt),
+            "an out-of-range chain chunk is corrupt, not a panic"
+        );
+    }
+
+    /// A corrupt freelist head (the count says a chunk is free, the chunk
+    /// says it is not) must be reported, never panicked (a panic in kernel
+    /// context is an oops).
+    #[test]
+    fn corrupt_freelist_head_is_error_not_panic() {
+        let mut l = Leaf::new(BS, false);
+        assert!(l.header.lh_nfree > 0, "a fresh leaf has free chunks");
+        let head = l.header.lh_freelist;
+        assert!(
+            (head as u32) < l.num_chunks(),
+            "a fresh leaf's freelist head is in range"
+        );
+        // Overwrite the freelist head with an array chunk.
+        l.chunks[head as usize] = Chunk::Array(ChunkArray {
+            la_type: ZAP_CHUNK_ARRAY,
+            la_array: [0u8; 21],
+            la_next: CHAIN_END,
+        });
+        assert_eq!(
+            l.chunk_alloc(),
+            Err(Error::Corrupt),
+            "a freelist head that is not a free chunk is corrupt"
+        );
+    }
+
+    /// A hash-chain cycle (`le_next` pointing back at an ancestor) must be
+    /// reported — a miss for `lookup`, `Error::Corrupt` for cd assignment —
+    /// never an infinite loop (a hang in kernel context is a lockup).
+    #[test]
+    fn corrupt_hash_chain_cycle_is_miss_not_hang() {
+        let mut l = Leaf::new(BS, false);
+        let name = "hc";
+        let nb = name_bytes(name);
+        let h = hash_name(name);
+        let loc = l
+            .entry_create(h, &nb, 1, nb.len() as u64, &[1u8; 8], 8, 1, ZAP_NEED_CD)
+            .unwrap();
+        // Corrupt the sole entry: a self-cycle, plus a wrong hash so the
+        // reader must follow `le_next` into the cycle.
+        if let Chunk::Entry(e) = &mut l.chunks[loc.chunk as usize] {
+            e.le_next = loc.chunk;
+            e.le_hash = 0xDEAD_BEEF;
+        }
+        assert!(
+            l.lookup(h, &nb, 1).is_none(),
+            "a hash-chain cycle must be a miss, not a hang"
+        );
+        assert_eq!(
+            l.find_unused_cd(h),
+            Err(Error::Corrupt),
+            "a hash-chain cycle is corrupt for cd assignment, not a hang"
+        );
     }
 }

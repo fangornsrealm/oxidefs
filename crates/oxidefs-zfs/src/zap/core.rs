@@ -475,7 +475,7 @@ impl Fat {
 
         // The split extends the old leaf's prefix; entries with the new bit set
         // move to `nl`.
-        leaf.split(&mut nl, false);
+        leaf.split(&mut nl, false)?;
 
         // Repoint the "1"-branch slots at the new leaf.
         for i in 0..(1u64 << prefix_diff) {
@@ -1023,7 +1023,7 @@ impl Zap {
                 for blk in fat.leaf_blocks() {
                     let data = io.read(&mut self.os, self.obj, blk)?;
                     let leaf = Leaf::from_block(&data, bs);
-                    for (h, cd, name_raw, value_bytes) in Self::iter_leaf(&leaf, name_intlen) {
+                    for (h, cd, name_raw, value_bytes) in Self::iter_leaf(&leaf, name_intlen)? {
                         let name = if name_intlen == 1 {
                             name_raw[..name_raw.len().saturating_sub(1)].to_vec()
                         } else {
@@ -1188,21 +1188,27 @@ impl Zap {
     /// Iterate one leaf's entries, reading each name with its true integer
     /// size (1 for string keys, 8 for u64 keys) and each value with its
     /// stored `intlen`/`numints` shape (U10).
-    fn iter_leaf<'l>(
-        leaf: &'l Leaf,
-        name_intlen: u8,
-    ) -> impl Iterator<Item = (u64, u32, Vec<u8>, Vec<u8>)> + 'l {
-        (0..leaf.num_chunks() as u16).filter_map(move |i| {
-            let c = &leaf.chunks[i as usize];
-            let e = c.as_entry()?;
-            let name = leaf.array_read(e.le_name_chunk, name_intlen, e.le_name_numints as u64);
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if an entry's stored value shape is corrupt (an
+    /// `intlen` other than 1/2/4/8, or a broken array chain) — reported
+    /// rather than panicked (a panic in kernel context is an oops).
+    fn iter_leaf(leaf: &Leaf, name_intlen: u8) -> OxideResult<Vec<(u64, u32, Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for i in 0..leaf.num_chunks() as u16 {
+            let Some(e) = leaf.chunks[i as usize].as_entry() else {
+                continue;
+            };
+            let name = leaf.array_read(e.le_name_chunk, name_intlen, e.le_name_numints as u64)?;
             let value = leaf.array_read(
                 e.le_value_chunk,
                 e.le_value_intlen,
                 e.le_value_numints as u64,
-            );
-            Some((e.le_hash, e.le_cd, name, value))
-        })
+            )?;
+            out.push((e.le_hash, e.le_cd, name, value));
+        }
+        Ok(out)
     }
 
     // -- micro path --------------------------------------------------------
@@ -1392,7 +1398,7 @@ impl Zap {
         };
         let (_fat, _leaf_blk, leaf) = self.fat_load_leaf(io, hash)?;
         match leaf.lookup(hash, &stored, 1) {
-            Some(loc) => Ok(leaf.entry_value_bytes(&loc)),
+            Some(loc) => Ok(leaf.entry_value_bytes(&loc)?),
             None => Err(Error::NotFound),
         }
     }
@@ -1532,7 +1538,7 @@ impl Zap {
                 if loc.value_intlen as u64 * loc.value_numints != 8 {
                     return Err(Error::InvalidArgument);
                 }
-                Ok(leaf.entry_value(&loc))
+                Ok(leaf.entry_value(&loc)?)
             }
             None => Err(Error::NotFound),
         }
@@ -1549,7 +1555,7 @@ impl Zap {
         match leaf.lookup(hash, stored, intlen) {
             Some(loc) => {
                 let mut leaf = leaf;
-                leaf.entry_remove(&loc);
+                leaf.entry_remove(&loc)?;
                 fat.header.zap_num_entries -= 1;
                 io.write(&mut self.os, self.obj, leaf_blk, leaf.to_block())?;
                 fat.write_header(&mut self.os, io, self.obj, self.blocksize)

@@ -14,7 +14,7 @@ I audited the OxideFS codebase for error safety in the context of an in-kernel s
 
 Below are the specific findings, organized by severity. Findings marked **✅ Fixed** have been implemented and validated (workspace build + full test suite pass); open items are marked as such.
 
-> **Implementation status (2026-10-02):** Findings **#1, #2, #3, #5, #7, #9, #10, #11** are **fixed**; #4 (lookup site) and #8 (false "# Panics" doc) are **partially fixed**; #6 (hygiene) is unchanged.
+> **Implementation status (2026-10-02):** Findings **#1, #2, #3, #4, #5, #7, #9, #10, #11** are **fixed**; #8 (false "# Panics" doc) is **partially fixed**; #6 (hygiene) is unchanged.
 
 ---
 
@@ -104,7 +104,14 @@ The "verified above" refers to the `if !crypt.is_ccm() { return Err(CryptoError:
 
 ### 4. Panics in the ZAP Leaf Lookup Path
 
-**Status: ⚠️ Partially fixed.** `ZapLeaf::lookup` (line 415) now bounds-checks the chunk index and logs + returns `None` (the natural "not found" path) for out-of-range or non-entry chunks. The `ldv`/`stv` panics (lines 736, 747) remain open — they are reachable via corrupt `intlen` and should be converted to `Err` in a follow-up.
+**Status: ✅ Fixed (full read path).** `ZapLeaf::lookup` (line 415) bounds-checks the chunk index and logs + returns `None` (the natural "not found" path) for out-of-range or non-entry chunks. The remaining leaf read-path panics are de-panicked end-to-end:
+
+- `ldv`/`stv` (lines 736, 747) are now **total**: any `intlen` other than 1/2/4/8 falls back to the 8-byte path (mirroring C's `default:`), short buffers yield `None` (ldv) / no write (stv) instead of an index panic.
+- `array_create`/`array_read`/`array_read_u64`/`array_match`/`entry_value`/`entry_value_bytes`/`iter_entries` all return `OxideResult`, reporting corrupt on-disk `intlen` or broken chains as `Error::Corrupt` (logged) instead of panicking.
+- `array_read` detects a **cyclic array chain** (corrupt `la_next`) via a visited-chunk set and returns `Error::Corrupt` — an undetected cycle is an infinite loop (kernel lockup), and a *short* cycle can re-serve its repeated chunk into a long value (silent corruption), so the check fires on first revisit, not after a hop cap.
+- Callers propagate: `iter_leaf` (core.rs) is now an eager `OxideResult<Vec<…>>`, and `build_attrs`/`fat_lookup_bytes`/`fat_entry_lookup` forward the error (`?`).
+- The **write path on a possibly-corrupt leaf** is de-panicked too: `chunk_alloc`/`chunk_free`/`array_copy`/`array_free`/`entry_update`/`entry_remove`/`rehash_entry`/`transfer_entry`/`split` all return `OxideResult`, reporting a corrupt freelist head, chain, or entry as `Error::Corrupt` (or `Error::NoSpaceLeft`) instead of `assert!`/`expect!`; every chain walk (hash chains and array chains, in both read and write direction) now detects a revisit — a cycle is a corruption error, not an infinite loop or a panic. `entry_create`'s post-insert prev-recovery walk is guarded the same way (and verifies it actually finds the new chunk).
+- Regression tests: `corrupt_value_intlen_is_corrupt_not_panic`, `corrupt_array_chain_is_corrupt_not_hang`, `corrupt_freelist_head_is_error_not_panic`, `corrupt_hash_chain_cycle_is_miss_not_hang` (`zap/leaf.rs`).
 
 **Location:** `crates/oxidefs-zfs/src/zap/leaf.rs:415,736,747`
 
@@ -282,7 +289,7 @@ These are in the import and status paths. The two "checked non-empty" sites (lin
 1. **Add a "freeze-and-stop" mechanism** (Finding #1) — this is the core requirement that is currently missing. **✅ DONE** (`PoolState::Frozen` + `Spa::freeze` + `FuseContext::abort`/`abort_all_pools` + `EIO` rejection in both dispatchers + daemon panic hook + kernel `OxidefsContext::abort`; the kernel `#[panic_handler]` lives in the module binary, outside this repo)
 2. **Convert ARC panics to errors** (Finding #2) — highest-risk panic in the data path. **✅ DONE**
 3. **Convert crypto-path `unreachable!` to errors** (Finding #3) — data-integrity critical. **✅ DONE**
-4. **Convert ZAP leaf panics to errors** (Finding #4) — reachable via corrupt disk. **⚠️ PARTIAL** (lookup fixed; `ldv`/`stv` open)
+4. **Convert ZAP leaf panics to errors** (Finding #4) — reachable via corrupt disk. **✅ DONE** (lookup + `ldv`/`stv` + read path: `Error::Corrupt` propagation, cycle detection against lockups/silent re-read, `OxideResult` APIs; and the write path on a corrupt leaf — allocator, array copy/free, entry update/remove, rehash/transfer/split all fallible with cycle-safe chain walks; four regression tests)
 5. **Fix `FileBlockIo` poison-lock panics** (Finding #7, userspace-only `std::sync::Mutex`) — cascade failure risk. **✅ DONE** Finding #6 is a hygiene issue: the daemon's other `expect("...poisoned")` sites are no-ops on the infallible kernel mutex and cannot panic. **⬜ OPEN (hygiene)**
 6. **Add re-entrancy detection to the kernel `Mutex`** (Finding #8) — deadlock risk. **⚠️ PARTIAL** (false "# Panics" doc corrected; detection itself open)
 7. **Add partial-failure rollback to `Spa::create`/`Spa::import`** (Finding #9) — data-loss risk. **✅ DONE** (create path: RAII label-rollback guard; the flagged `last_mos_root` panic site in the same window de-panicked)
