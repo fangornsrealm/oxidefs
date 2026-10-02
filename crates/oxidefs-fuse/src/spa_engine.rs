@@ -192,10 +192,25 @@ fn load_registry(root: &Path) -> SpaRegistry {
 }
 
 /// Persist the SPA pool registry (creating the root directory if needed).
+///
+/// The replace is **atomic** (sibling temp file + `rename`): a torn
+/// `spa_pools.json` would be misread by [`load_registry`] as an empty
+/// registry and surface as a spurious `PoolNotFound` ("no such pool").
 fn save_registry(root: &Path, reg: &SpaRegistry) -> OxideResult<()> {
     fs::create_dir_all(root).map_err(map_io)?;
     let text = serde_json::to_string_pretty(reg).map_err(|_| Error::Io)?;
-    fs::write(registry_path(root), text).map_err(map_io)?;
+    let path = registry_path(root);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = "spa_pools.json";
+    let tmp = dir.join(format!("{stem}.{}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, text.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(map_io(e));
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(map_io(e));
+    }
     Ok(())
 }
 

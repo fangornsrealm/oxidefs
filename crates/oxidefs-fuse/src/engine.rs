@@ -113,10 +113,40 @@ fn load_registry(root: &Path) -> Registry {
 }
 
 /// Persist the pool registry (creating the root directory if needed).
+///
+/// The replace is **atomic**: the bytes are written to a sibling temp file
+/// first, then `rename`d over the registry (atomic on POSIX — a concurrent
+/// reader sees either the old or the new complete file, never a truncated
+/// one). A torn `pools.json` would be misread by [`load_registry`] as an
+/// empty registry and surface as a spurious `PoolNotFound` ("no such pool")
+/// on the next open — the X04 oxide `ofs receive` flake.
 fn save_registry(root: &Path, reg: &Registry) -> OxideResult<()> {
     fs::create_dir_all(root).map_err(map_io)?;
     let text = serde_json::to_string_pretty(reg).map_err(|_| Error::Io)?;
-    fs::write(registry_path(root), text).map_err(map_io)?;
+    write_atomic(&registry_path(root), text.as_bytes()).map_err(map_io)
+}
+
+/// Write `bytes` to `path` atomically (sibling temp file + `rename`).
+///
+/// The temp file lives in `path`'s directory (same filesystem, so `rename`
+/// is atomic — a cross-filesystem rename is a non-atomic copy). The name
+/// carries the PID so concurrent writers in distinct processes never collide
+/// on the temp path.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("registry");
+    let tmp = dir.join(format!("{stem}.{}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -1350,6 +1380,61 @@ mod tests {
             .err()
             .expect("duplicate create fails");
         assert_eq!(err, Error::AlreadyExists);
+    }
+
+    /// The registry write is **atomic**: a concurrent reader must never
+    /// observe a truncated / empty `pools.json`. The pre-fix `fs::write`
+    /// (truncate→write) window let [`load_registry`] misread a torn file as
+    /// an empty registry → a spurious `PoolNotFound` ("no such pool") — the
+    /// X04 oxide `ofs receive` flake. Hammer [`save_registry`] in a thread
+    /// while the main thread reads; the stable pool must always be present.
+    #[test]
+    fn registry_save_is_atomic_to_concurrent_reads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let root = temp_root("eng_reg_atomic");
+        let root = root.path();
+
+        let make_reg = |root: &std::path::Path| -> Registry {
+            let mut r = Registry::default();
+            r.pools.insert(
+                "tank".to_string(),
+                PoolEntry {
+                    vdev: root.join("tank.vdev"),
+                },
+            );
+            r
+        };
+        let reg = make_reg(root);
+
+        // Seed the registry so the first read has a complete file to see.
+        save_registry(root, &reg).expect("seed registry");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let wstop = stop.clone();
+            let wroot = root.to_path_buf();
+            let wreg = make_reg(&wroot);
+            thread::spawn(move || {
+                while !wstop.load(Ordering::Relaxed) {
+                    save_registry(&wroot, &wreg).expect("save_registry");
+                }
+            })
+        };
+
+        // Reader: the stable pool must always be present (no torn reads).
+        for _ in 0..2000 {
+            let seen = load_registry(root);
+            assert!(
+                seen.pools.contains_key("tank"),
+                "concurrent read saw a missing pool (torn registry?)"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread");
     }
 
     /// `zfs list` rows: pool + dataset + volume, with the OpenZFS-style

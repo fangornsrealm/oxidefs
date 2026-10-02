@@ -790,9 +790,35 @@ lands in *this repo*, and the unit test that must exist when it's done.
     "cannot open '/dev/loop2': Permission denied" (invisible when the
     harness itself runs as root — how the 2026-10-01 "all PASS" was
     obtained). Now `"${S[@]}"`, matching the sibling drivers.
-  - **Still open:** the X04 oxide `ofs receive` "no such pool" flake from
-    an earlier session — both 2026-10-02 runs passed; tracked as
-    intermittent, not yet root-caused.
+  - **X04 oxide `ofs receive` "no such pool" flake — root-caused + fixed
+    (2026-10-02).** The intermittent "no such pool" surfaced by an
+    `ofs`/`opool` open of an existing pool was a **torn pool-registry
+    read**. `Engine`'s `save_registry` persisted `pools.json` with a
+    non-atomic `fs::write` (truncate-then-write), and `load_registry`
+    **silently fell back to an empty registry** on a parse failure — so a
+    concurrent reader landing in the truncate→write window saw an empty
+    `pools.json` → `Pool::open` → `Error::PoolNotFound` → "no such pool"
+    (`PoolNotFound` is only ever produced by the registry read in
+    `crates/oxidefs-fuse/src/engine.rs`; the DSL never returns it). The
+    vector is real: the harness `OFS_ROOT` is a **fixed shared path**
+    (`tests/parity/results/work/ofs-root`), so concurrent `run.sh`
+    invocations (or a stray agent process) share the same `pools.json`.
+    **Fix:** make the registry replace **atomic** — write a sibling temp
+    file, then `fs::rename` over it (atomic on POSIX: a reader sees either
+    the old or the new complete file, never a truncated one) — in both
+    `crates/oxidefs-fuse/src/engine.rs` (`pools.json`) and
+    `crates/oxidefs-fuse/src/spa_engine.rs` (`spa_pools.json`).
+    **Live evidence (concurrency stress:** one stable pool `p1` always in a
+    correct registry, a background writer hammering `p2` create/destroy
+    (each a `pools.json` write), a foreground reader repeatedly opening
+    `p1`):** old non-atomic code → **6 then 5 spurious "no such pool"**
+    over 1 500 reader iterations; atomic code → **0** over 1 500
+    (and 0 over 500). `--backend=oxide` green across **two** runs (X04
+    PASS, X03/P07 documented SKIPs) and `--backend=zfs` **19/19 PASS**;
+    full `cargo test --workspace` green (2 241 passed, 0 failed), incl. the
+    new `registry_save_is_atomic_to_concurrent_reads` regression test (it
+    fails 3/3 on the old non-atomic write with a "torn registry?" assert,
+    and passes with the atomic replace).
   - **P07** — zfs: the full corruption→repair gate on a 2-leg mirror
     (`primarycache=none` keeps the 4 MiB file out of the ARC so the scrub
     deterministically reads the corrupted disk bytes; `zpool scrub -w`
