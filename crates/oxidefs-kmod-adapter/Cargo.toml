@@ -1,0 +1,37 @@
+[package]
+name = "oxidefs-kmod-adapter"
+description = "In-kernel OxideFS adapter: maps zfs_cmd_t/nvlist ioctls onto the oxidefs-zfs engine (Part B, 44_PLAN_KMOD_ENGINE.md §2.3–§2.8)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "oxidefs_kmod_adapter"
+path = "src/lib.rs"
+
+[features]
+# `no_std` port: when enabled the crate builds without linking `std`.
+# The engine + wire crates are `no_std`-clean; this adapter adds the
+# in-kernel `OxidefsContext` (§2.6), the `zfs_cmd_t`/nvlist wire (§2.3),
+# the 43-command dispatch (§2.4), and the `core`-only errno table (§2.8).
+no_std = [
+    "oxidefs-core/no_std",
+    "oxidefs-kernel/no_std",
+    "oxidefs-nvpair/no_std",
+    "oxidefs-zfs/no_std",
+]
+# Forward the zstd feature to the engine (opt-in compression codec).
+zstd = ["oxidefs-zfs/zstd"]
+
+[dependencies]
+oxidefs-core = { workspace = true }
+oxidefs-kernel = { workspace = true }
+oxidefs-nvpair = { workspace = true }
+oxidefs-zfs = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }
+tempfile = { workspace = true }
