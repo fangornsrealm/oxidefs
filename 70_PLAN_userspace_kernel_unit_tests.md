@@ -1,6 +1,3 @@
-oxidefs/70_PLAN_userspace_kernel_unit_tests.md
-```
-
 # 70 — Plan: user-space unit tests for in-kernel functionality (ioctl C-ABI + nvlist wire + byte-vector replay)
 
 > Part of the split MVP-parity plan family. Companion to
@@ -11,7 +8,13 @@ oxidefs/70_PLAN_userspace_kernel_unit_tests.md
 > C-ABI surface and the nvlist wire codec that the kernel module speaks)
 > **entirely in user space**, with no kernel module loaded and no root.
 >
-> **Status:** planned (not yet implemented).
+> **Status:** implemented. L0 (§5.4 unit suites) + L1 (§5 the 44-row
+> `dispatch_control` matrix, `crates/oxidefs-fuse/tests/userspace.rs`) + the
+> `record.sh`/`replay.sh`/`mask_compare.py`/`decode_resp.py` harness
+> (`tests/userspace-kernel/`) are in place. G1–G3 are green (no root); G4 (the
+> L2 kernel-replay leg) is structural and degrades to a documented SKIP in the
+> MVP (the K1 stub module returns `ENOSYS` for every handler) with refcount 0
+> at exit. Run: `make userspace-test` (G1–G3) / `make userspace-replay` (G4).
 >
 > **Why this is separable from `tests/parity/`:** `tests/parity/` asserts
 > CLI *behaviour* (exit codes, rendered output, file md5) and needs root +
@@ -437,5 +440,8 @@ wrong"* from *"C is stricter than we thought."*
 
 ---
 
-*See the directory `oxidefs/tests/userspace-kernel/` (created) for the
-harness home; the `fixtures/` tree and `*.sh` / `*.py` land per §7.*
+*See the directory `oxidefs/tests/userspace-kernel/` (the harness home):
+`README.md`, `record.sh`, `replay.sh`, `mask_compare.py`, `decode_resp.py`,
+`_record.py`, `lib.sh`, and the `fixtures/` tree (44 `.req`/`.resp` pairs +
+`manifest.tsv`), all landed per §7. Makefile targets: `userspace-test` (G1–G3,
+no root) and `userspace-replay` (G4, opt-in).*

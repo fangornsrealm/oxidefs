@@ -73,6 +73,7 @@ pub use alloc::vec::Vec;
 // callers can write `oxidefs_core::PoolId` rather than
 // `oxidefs_core::types::PoolId`.
 pub mod cabi;
+pub mod cabi_fields;
 pub mod dataset;
 pub mod error;
 pub mod format;

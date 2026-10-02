@@ -2049,6 +2049,125 @@ mod tests {
         assert_eq!(nvl, unpacked);
     }
 
+    // ── pack→unpack→pack idempotence + cross-encoding goldens ─────
+    // (70_PLAN §5.4: the on-disk label path uses XDR, the ioctl path uses
+    // native — pin both, and pin that `pack` is a fixed point so a
+    // decode/re-encode cycle never changes the byte vector.)
+
+    /// A representative mixed-type list (both scalars and a nested nvlist)
+    /// used by the idempotence / cross-encoding tests below.
+    fn idempotence_fixture() -> Nvlist {
+        let mut child = Nvlist::new();
+        child.set_string("type", "disk");
+        child.set_u64("guid", 0x1122_3344_5566_7788);
+
+        let mut nvl = Nvlist::new();
+        nvl.set_u64("prop", 0x0102_0304_0506_0708);
+        nvl.set_string("name", "tank");
+        nvl.set_bool_value("flag", true);
+        nvl.set_u32("small", 42);
+        nvl.set_nvlist("nested", child);
+        nvl
+    }
+
+    #[test]
+    fn pack_unpack_pack_idempotent_native() {
+        let nvl = idempotence_fixture();
+        let once = nvl.pack();
+        let twice = Nvlist::unpack(&once).unwrap().pack();
+        assert_eq!(once, twice, "native `pack` must be a fixed point");
+    }
+
+    #[test]
+    fn pack_unpack_pack_idempotent_xdr() {
+        let nvl = idempotence_fixture();
+        let once = nvl.pack_xdr();
+        let twice = Nvlist::unpack_xdr(&once).unwrap().pack_xdr();
+        assert_eq!(once, twice, "xdr `pack` must be a fixed point");
+    }
+
+    /// Native (ioctl-path) golden bytes for `{ prop: u64 0x0102…0708 }`.
+    ///
+    /// Mirrors `xdr_u64_known_bytes` for the `NV_ENCODE_NATIVE` layout:
+    /// this is the encoding `zc_nvlist_src`/`zc_nvlist_dst` cross the ioctl
+    /// boundary with, so the exact bytes are ABI-relevant, not incidental.
+    #[test]
+    fn native_u64_known_bytes() {
+        let mut nvl = Nvlist::new();
+        nvl.set_u64("prop", 0x0102_0304_0506_0708);
+        let packed = nvl.pack();
+
+        // header: encoding=NATIVE(0), endian=1, 0, 0
+        assert_eq!(&packed[0..4], &[0, 1, 0, 0]);
+        // version (4) = 0 ; nvflag (4) = NV_UNIQUE_NAME (1)
+        assert_eq!(&packed[4..8], &[0; 4]);
+        assert_eq!(&packed[8..12], [1, 0, 0, 0]);
+
+        // pair at offset 12 (all fields little-endian):
+        // nvp_size = NV_ALIGN(16 + 5) + NV_ALIGN(8) = 24 + 8 = 32
+        assert_eq!(
+            i32::from_le_bytes([packed[12], packed[13], packed[14], packed[15]]),
+            32
+        );
+        // name_sz = 5 ("prop" + NUL)
+        assert_eq!(i16::from_le_bytes([packed[16], packed[17]]), 5);
+        // reserve = 0 ; elem = 1
+        assert_eq!(&packed[18..20], &[0; 2]);
+        assert_eq!(
+            i32::from_le_bytes([packed[20], packed[21], packed[22], packed[23]]),
+            1
+        );
+        // type = UINT64 (8)
+        assert_eq!(
+            i32::from_le_bytes([packed[24], packed[25], packed[26], packed[27]]),
+            DATA_TYPE_UINT64
+        );
+        // name "prop" + NUL, then 3 pad bytes to NV_ALIGN(16 + 5) = 24
+        assert_eq!(&packed[28..33], b"prop\0");
+        assert_eq!(&packed[33..36], &[0; 3]);
+        // value = little-endian u64
+        assert_eq!(&packed[36..44], &[8, 7, 6, 5, 4, 3, 2, 1]);
+
+        // terminator: nvp_size = 0
+        assert_eq!(&packed[44..48], &[0; 4]);
+        assert_eq!(packed.len(), 48);
+
+        // round-trips
+        let unpacked = Nvlist::unpack(&packed).unwrap();
+        assert_eq!(unpacked.get_u64("prop"), Some(0x0102_0304_0506_0708));
+        assert_eq!(nvl, unpacked);
+    }
+
+    /// Cross-encoding golden: the *same logical* nvlist produces two
+    /// distinct byte vectors (native = ioctl path, XDR = on-disk label path)
+    /// that decode back to the same value. Pinning both — and their
+    /// divergence — is what stops a future change from silently merging the
+    /// two encodings (or the XDR layout drifting from the C label format).
+    #[test]
+    fn cross_encoding_goldens_diverge_and_agree() {
+        let nvl = idempotence_fixture();
+        let native = nvl.pack();
+        let xdr = nvl.pack_xdr();
+
+        // The two encodings are different on-disk layouts, not variants of
+        // one byte stream: the header encoding byte and the pair bodies
+        // must differ.
+        assert_eq!(native[0], NV_ENCODE_NATIVE);
+        assert_eq!(xdr[0], NV_ENCODE_XDR);
+        assert_ne!(native, xdr);
+
+        // …but they carry the same logical content.
+        let from_native = Nvlist::unpack(&native).unwrap();
+        let from_xdr = Nvlist::unpack_xdr(&xdr).unwrap();
+        assert_eq!(nvl, from_native);
+        assert_eq!(nvl, from_xdr);
+        assert_eq!(from_native, from_xdr);
+
+        // And the decoders stay strict about which encoding they were fed.
+        assert!(Nvlist::unpack(&xdr).is_err());
+        assert!(Nvlist::unpack_xdr(&native).is_err());
+    }
+
     // ── hostile wire buffers (decode must fail cleanly, never panic) ──
 
     /// The 12-byte native list header (encoding, endian, 0, 0, version,

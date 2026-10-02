@@ -668,6 +668,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidefs-kmod-adapter"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "oxidefs-core",
+ "oxidefs-kernel",
+ "oxidefs-nvpair",
+ "oxidefs-zfs",
+ "tempfile",
+]
+
+[[package]]
 name = "oxidefs-nvpair"
 version = "0.1.0"
 dependencies = [

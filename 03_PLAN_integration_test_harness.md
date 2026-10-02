@@ -175,7 +175,18 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   backends.
 - Interop flakiness mitigation: never swap while a pool is active on the other
   backend; run interop tests last, root-only.
+- **Byte-level layer** (`70_PLAN_userspace_kernel_unit_tests.md`): the in-kernel
+  `ioctl(2)` C-ABI + nvlist wire contract is pinned *beneath* this CLI harness by
+  the root-free harness in `tests/userspace-kernel/`. `make userspace-test`
+  runs L0 (unit suites) + L1 (the 44-row `dispatch_control` matrix,
+  `crates/oxidefs-fuse/tests/userspace.rs`) + G3 (`record.sh` emits the
+  CRC'd `fixtures/*.req`/`*.resp` envelopes); `make userspace-replay` runs the
+  opt-in L2 leg (`replay.sh`, `REPLAY_KERNEL=1`, timeout-bounded oracle probe,
+  PASS/DIFF/SKIP → `summary.tsv`, module refcount 0 at exit). The mask set above
+  is shared verbatim with `mask_compare.py` / `userspace.rs::mask`, so L1/L2 and
+  this harness agree on "equal".
 
 **Referenced by:** `PLAN_K0.md` (P03/D02), `PLAN_K2.md` (P01/P03/P04),
 `PLAN_K3.md` (P05/P06), `PLAN_K4.md` (D01–D04), `PLAN_K5.md` (S01–S03),
-`PLAN_K6.md` (X01–X04), `PLAN_K7.md` (P07–P09), `PLAN_K8.md` (I01/I02).
+`PLAN_K6.md` (X01–X04), `PLAN_K7.md` (P07–P09), `PLAN_K8.md` (I01/I02),
+`70_PLAN_userspace_kernel_unit_tests.md` (byte-level L0/L1/L2 beneath this CLI layer).

@@ -6,6 +6,7 @@ members = [
     "crates/oxidefs-ioctl",
     "crates/oxidefs-nvpair",
     "crates/oxidefs-kernel",
+    "crates/oxidefs-kmod-adapter",
     "crates/oxidefs-zfs",
     "crates/oxidefs-zstd",
     "crates/oxidefs-safe",
@@ -27,6 +28,7 @@ oxidefs-core = { path = "crates/oxidefs-core" }
 oxidefs-ioctl = { path = "crates/oxidefs-ioctl" }
 oxidefs-nvpair = { path = "crates/oxidefs-nvpair" }
 oxidefs-kernel = { path = "crates/oxidefs-kernel" }
+oxidefs-kmod-adaptoer = { path = "crates/oxidefs-kmod-adapter" }
 oxidefs-zfs = { path = "crates/oxidefs-zfs" }
 oxidefs-zstd = { path = "crates/oxidefs-zstd" }
 oxidefs-safe = { path = "crates/oxidefs-safe" }

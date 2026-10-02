@@ -445,4 +445,219 @@ mod tests {
         assert!(err.to_string().contains("POOL_STATS"));
         assert!(err.to_string().contains("5"));
     }
+
+    // ── Strategy B on the request side (70_PLAN §5.4) ────────────
+    // A `RequestRecord` (the recorded byte vector) must reconstruct the
+    // exact `ZfsCmd` the kernel would have read, and the reconstructed
+    // `ZfsCmd` must serialize back to the same scalars — the record is the
+    // single source of truth for "which bytes are the request".
+
+    /// Applies a record's scalar in-fields to a `ZfsCmd` (the Strategy B
+    /// rebuild: bytes → struct, via the stable `FieldId` table).
+    fn apply_scalars(zc: &mut ZfsCmd, scalars: &[oxidefs_core::cabi_fields::Scalar]) {
+        use oxidefs_core::cabi_fields::FieldId as F;
+        for s in scalars {
+            match s.id {
+                F::ZcNvlistSrc => zc.zc_nvlist_src = s.value,
+                F::ZcNvlistSrcSize => zc.zc_nvlist_src_size = s.value,
+                F::ZcNvlistDst => zc.zc_nvlist_dst = s.value,
+                F::ZcNvlistDstSize => zc.zc_nvlist_dst_size = s.value,
+                F::ZcNvlistDstFilled => zc.zc_nvlist_dst_filled = s.value as u32,
+                F::ZcHistory => zc.zc_history = s.value,
+                F::ZcGuid => zc.zc_guid = s.value,
+                F::ZcNvlistConf => zc.zc_nvlist_conf = s.value,
+                F::ZcNvlistConfSize => zc.zc_nvlist_conf_size = s.value,
+                F::ZcCookie => zc.zc_cookie = s.value,
+                F::ZcObjsetType => zc.zc_objset_type = s.value,
+                F::ZcPermAction => zc.zc_perm_action = s.value,
+                F::ZcHistoryLen => zc.zc_history_len = s.value,
+                F::ZcHistoryOffset => zc.zc_history_offset = s.value,
+                F::ZcObj => zc.zc_obj = s.value,
+                F::ZcIfFlags => zc.zc_iflags = s.value,
+                F::ZcCleanupFd => zc.zc_cleanup_fd = s.value as i32,
+                F::ZcSimple => zc.zc_simple = s.value as u8,
+                F::ZcSendobj => zc.zc_sendobj = s.value,
+                F::ZcFromobj => zc.zc_fromobj = s.value,
+                F::ZcCreatetxg => zc.zc_createtxg = s.value,
+                F::ZcZoneid => zc.zc_zoneid = s.value,
+                F::ZcShareExportdata => zc.zc_share.z_exportdata = s.value,
+                F::ZcShareSharedata => zc.zc_share.z_sharedata = s.value,
+                F::ZcShareSharetype => zc.zc_share.z_sharetype = s.value,
+                F::ZcShareSharemax => zc.zc_share.z_sharemax = s.value,
+                F::DdsNumClones => zc.zc_objset_stats.dds_num_clones = s.value,
+                F::DdsCreationTxg => zc.zc_objset_stats.dds_creation_txg = s.value,
+                F::DdsGuid => zc.zc_objset_stats.dds_guid = s.value,
+                F::DdsType => zc.zc_objset_stats.dds_type = s.value as u32,
+                F::DdsIsSnapshot => zc.zc_objset_stats.dds_is_snapshot = s.value as u8,
+                F::DdsInconsistent => zc.zc_objset_stats.dds_inconsistent = s.value as u8,
+                F::DdsRedacted => zc.zc_objset_stats.dds_redacted = s.value as u8,
+                F::DdsFlags => zc.zc_objset_stats.dds_flags = s.value as u8,
+                F::DrrMagic => zc.zc_begin_record.drr_magic = s.value,
+                F::DrrVersioninfo => zc.zc_begin_record.drr_versioninfo = s.value,
+                F::DrrCreationTime => zc.zc_begin_record.drr_creation_time = s.value,
+                F::DrrType => zc.zc_begin_record.drr_type = s.value as u32,
+                F::DrrFlags => zc.zc_begin_record.drr_flags = s.value as u32,
+                F::DrrToguid => zc.zc_begin_record.drr_toguid = s.value,
+                F::DrrFromguid => zc.zc_begin_record.drr_fromguid = s.value,
+                F::ZsGen => zc.zc_stat.zs_gen = s.value,
+                F::ZsMode => zc.zc_stat.zs_mode = s.value,
+                F::ZsLinks => zc.zc_stat.zs_links = s.value,
+                F::ZsCtimeSec => zc.zc_stat.zs_ctime[0] = s.value,
+                F::ZsCtimeNsec => zc.zc_stat.zs_ctime[1] = s.value,
+            }
+        }
+    }
+
+    /// The inverse of [`apply_scalars`]: reads the same scalar fields back
+    /// out of a `ZfsCmd`, zero-valued fields omitted (the record only carries
+    /// fields the producer set).
+    fn read_scalars(zc: &ZfsCmd) -> Vec<oxidefs_core::cabi_fields::Scalar> {
+        use oxidefs_core::cabi_fields::{FieldId as F, Scalar};
+        let mut out = Vec::new();
+        let add = |f: F, v: u64, out: &mut Vec<Scalar>| {
+            if v != 0 {
+                out.push(Scalar::new(f, v));
+            }
+        };
+        add(F::ZcNvlistSrc, zc.zc_nvlist_src, &mut out);
+        add(F::ZcNvlistSrcSize, zc.zc_nvlist_src_size, &mut out);
+        add(F::ZcNvlistDst, zc.zc_nvlist_dst, &mut out);
+        add(F::ZcNvlistDstSize, zc.zc_nvlist_dst_size, &mut out);
+        add(
+            F::ZcNvlistDstFilled,
+            zc.zc_nvlist_dst_filled as u64,
+            &mut out,
+        );
+        add(F::ZcHistory, zc.zc_history, &mut out);
+        add(F::ZcGuid, zc.zc_guid, &mut out);
+        add(F::ZcNvlistConf, zc.zc_nvlist_conf, &mut out);
+        add(F::ZcNvlistConfSize, zc.zc_nvlist_conf_size, &mut out);
+        add(F::ZcCookie, zc.zc_cookie, &mut out);
+        add(F::ZcObjsetType, zc.zc_objset_type, &mut out);
+        add(F::ZcPermAction, zc.zc_perm_action, &mut out);
+        add(F::ZcHistoryLen, zc.zc_history_len, &mut out);
+        add(F::ZcHistoryOffset, zc.zc_history_offset, &mut out);
+        add(F::ZcObj, zc.zc_obj, &mut out);
+        add(F::ZcIfFlags, zc.zc_iflags, &mut out);
+        add(F::ZcCleanupFd, zc.zc_cleanup_fd as u64, &mut out);
+        add(F::ZcSimple, zc.zc_simple as u64, &mut out);
+        add(F::ZcSendobj, zc.zc_sendobj, &mut out);
+        add(F::ZcFromobj, zc.zc_fromobj, &mut out);
+        add(F::ZcCreatetxg, zc.zc_createtxg, &mut out);
+        add(F::ZcZoneid, zc.zc_zoneid, &mut out);
+        add(F::ZcShareExportdata, zc.zc_share.z_exportdata, &mut out);
+        add(F::ZcShareSharedata, zc.zc_share.z_sharedata, &mut out);
+        add(F::ZcShareSharetype, zc.zc_share.z_sharetype, &mut out);
+        add(F::ZcShareSharemax, zc.zc_share.z_sharemax, &mut out);
+        add(F::DdsNumClones, zc.zc_objset_stats.dds_num_clones, &mut out);
+        add(
+            F::DdsCreationTxg,
+            zc.zc_objset_stats.dds_creation_txg,
+            &mut out,
+        );
+        add(F::DdsGuid, zc.zc_objset_stats.dds_guid, &mut out);
+        add(F::DdsType, zc.zc_objset_stats.dds_type as u64, &mut out);
+        add(
+            F::DdsIsSnapshot,
+            zc.zc_objset_stats.dds_is_snapshot as u64,
+            &mut out,
+        );
+        add(
+            F::DdsInconsistent,
+            zc.zc_objset_stats.dds_inconsistent as u64,
+            &mut out,
+        );
+        add(
+            F::DdsRedacted,
+            zc.zc_objset_stats.dds_redacted as u64,
+            &mut out,
+        );
+        add(F::DdsFlags, zc.zc_objset_stats.dds_flags as u64, &mut out);
+        add(F::DrrMagic, zc.zc_begin_record.drr_magic, &mut out);
+        add(
+            F::DrrVersioninfo,
+            zc.zc_begin_record.drr_versioninfo,
+            &mut out,
+        );
+        add(
+            F::DrrCreationTime,
+            zc.zc_begin_record.drr_creation_time,
+            &mut out,
+        );
+        add(F::DrrType, zc.zc_begin_record.drr_type as u64, &mut out);
+        add(F::DrrFlags, zc.zc_begin_record.drr_flags as u64, &mut out);
+        add(F::DrrToguid, zc.zc_begin_record.drr_toguid, &mut out);
+        add(F::DrrFromguid, zc.zc_begin_record.drr_fromguid, &mut out);
+        add(F::ZsGen, zc.zc_stat.zs_gen, &mut out);
+        add(F::ZsMode, zc.zc_stat.zs_mode, &mut out);
+        add(F::ZsLinks, zc.zc_stat.zs_links, &mut out);
+        add(F::ZsCtimeSec, zc.zc_stat.zs_ctime[0], &mut out);
+        add(F::ZsCtimeNsec, zc.zc_stat.zs_ctime[1], &mut out);
+        out
+    }
+
+    #[test]
+    fn zfs_cmd_reconstructed_from_record_matches_direct_build() {
+        use oxidefs_core::cabi_fields::{FieldId as F, RequestRecord, Scalar};
+
+        // The recorded request: a `Create` (0x5a17) for `tank/data` with a
+        // few non-trivial scalar in-fields (top-level, share, objset stats,
+        // begin record, zpl stats).
+        let record = RequestRecord {
+            cmd_num: IocCmd::Create.to_u32(),
+            name: "tank/data".to_string(),
+            flags: 0,
+            src: br#"{"type":"filesystem"}"#.to_vec(),
+            scalars: vec![
+                Scalar::new(F::ZcCookie, 0x1122_3344_5566_7788),
+                Scalar::new(F::ZcObjsetType, 2),
+                Scalar::new(F::ZcShareSharetype, 1),
+                Scalar::new(F::ZcShareSharemax, 256),
+                Scalar::new(F::DdsNumClones, 3),
+                Scalar::new(F::DdsType, 1),
+                Scalar::new(F::DrrMagic, 0x3895_9F69_F99A_9895),
+                Scalar::new(F::DrrToguid, 0xDEAD_BEEF),
+                Scalar::new(F::ZsGen, 7),
+                Scalar::new(F::ZsCtimeSec, 1_700_000_000),
+            ],
+        };
+
+        // Decode from the *bytes* (not the in-memory struct) so the test
+        // exercises the actual wire form.
+        let bytes = record.encode().unwrap();
+        let rec = RequestRecord::decode(&bytes).unwrap();
+        assert_eq!(rec.cmd_num, IocCmd::Create.to_u32());
+
+        // Rebuild the ZfsCmd exactly as the kernel would see it.
+        let mut zc = ZfsCmd::new(&rec.name);
+        apply_scalars(&mut zc, &rec.scalars);
+
+        // Name round-trips, NUL-terminated.
+        assert_eq!(
+            c_array_to_string(&zc.zc_name),
+            "tank/data",
+            "zc_name must round-trip NUL-terminated"
+        );
+
+        // Every recorded scalar landed in the right struct field.
+        assert_eq!(zc.zc_cookie, 0x1122_3344_5566_7788);
+        assert_eq!(zc.zc_objset_type, 2);
+        assert_eq!(zc.zc_share.z_sharetype, 1);
+        assert_eq!(zc.zc_share.z_sharemax, 256);
+        assert_eq!(zc.zc_objset_stats.dds_num_clones, 3);
+        assert_eq!(zc.zc_objset_stats.dds_type, 1);
+        assert_eq!(zc.zc_begin_record.drr_magic, 0x3895_9F69_F99A_9895);
+        assert_eq!(zc.zc_begin_record.drr_toguid, 0xDEAD_BEEF);
+        assert_eq!(zc.zc_stat.zs_gen, 7);
+        assert_eq!(zc.zc_stat.zs_ctime[0], 1_700_000_000);
+
+        // Fields the record did not set stay at their zero-init values.
+        assert_eq!(zc.zc_nvlist_src, 0);
+        assert_eq!(zc.zc_guid, 0);
+        assert_eq!(zc.zc_objset_stats.dds_flags, 0);
+
+        // And the inverse: reading the same fields back reproduces the
+        // record's scalar list (record ⇄ struct are exact inverses).
+        assert_eq!(read_scalars(&zc), rec.scalars);
+    }
 }

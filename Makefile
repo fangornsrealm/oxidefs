@@ -1,4 +1,4 @@
-.PHONY: all build test analyze check-data golden verify gate-k1 parity-algs clean
+.PHONY: all build test analyze check-data golden verify gate-k1 parity-algs clean userspace-test userspace-replay
 
 all: build test
 
@@ -128,6 +128,27 @@ parity-interop:
 #   make parity-algs
 parity-algs:
 	bash tests/parity/alg_matrix.sh
+
+# Userspace-kernel unit tests (70_PLAN_userspace_kernel_unit_tests.md §7/§8):
+#   L0 (G1) — nvpair/core/ioctl/safe unit suites + ZfsCmd offset const-asserts
+#   L1 (G2) — the 44-row dispatch_control matrix (crates/oxidefs-fuse/tests/userspace.rs)
+#   G3    — record.sh: emit the fixtures/*.req/.resp goldens + manifest.tsv, no FAIL
+# All three are NO-ROOT: `cargo test` + record.sh only. Usage:
+#   make userspace-test
+userspace-test:
+	cargo test -p oxidefs-nvpair -p oxidefs-core -p oxidefs-ioctl -p oxidefs-safe
+	bash tests/userspace-kernel/record.sh
+	cargo test -p oxidefs-fuse --test userspace
+
+# L2 kernel-replay leg (70_PLAN §6/§8 G4) — strictly opt-in: root (re-execs under
+# sudo), timeout-bounded oracle probe, PASS/DIFF/SKIP → summary.tsv, asserts the
+# oxidefs module refcount is 0 at exit. In the MVP it degrades to a documented
+# SKIP (the K1 stub module returns ENOSYS for every handler; see the README).
+# Not part of the default `make test` path. Usage:
+#   make userspace-replay            # REPLAY_KERNEL=1 by definition
+#   make userspace-replay REPLAY_DEV=/dev/oxidefs IOCTL_TIMEOUT=30
+userspace-replay:
+	REPLAY_KERNEL=1 bash tests/userspace-kernel/replay.sh
 
 # Clean build artifacts
 clean:

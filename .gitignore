@@ -4,6 +4,7 @@ tests/parity/__pycache__
 _*
 *~
 tests/parity/results/
+tests/userspace-kernel/summary.tsv
 tools/parity/
 
 # cached patched kernel build tree (see kernel/Makefile 'prep')

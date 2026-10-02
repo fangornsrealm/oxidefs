@@ -58,6 +58,15 @@
    `CLONE` requires a snap) — proving no constant collides with the wrong handler.
    This is the runtime complement to check #1 (static).
 
+> **Wire-parity mechanism** (`70_PLAN_userspace_kernel_unit_tests.md` L2 / G4):
+> the ioctl-wire contract (checks 1/2/5) is *closed* by the opt-in kernel
+> replay leg `tests/userspace-kernel/replay.sh` (`make userspace-replay`) — the
+> **same** recorded `ZfsCmd` request is fed to the real module and the response
+> is masked-compared (`mask_compare.py`), so binary parity is proven against the
+> live C implementation **without** a pre-existing C pool. In the MVP it degrades
+> to a documented SKIP (the K1 stub module returns `ENOSYS` for every handler;
+> see `tests/userspace-kernel/README.md`).
+
 ---
 
 ## CI policy
@@ -78,3 +87,6 @@
   interop driver (`gate3.sh`, best-effort DISCOVERED bar as of 2026-09-18).
 - `PLAN_K6.md` — check 4 (stream equivalence).
 - `PLAN_K8.md` — CI wiring + fuzzing of the nvlist codec and `zfs_cmd_t` size invariance.
+- `70_PLAN_userspace_kernel_unit_tests.md` — L2 kernel-replay (`replay.sh`, G4) is the
+  mechanism that proves the ioctl-wire binary parity (complement to check 5) against
+  the live module, root-free for L0/L1 and opt-in (`REPLAY_KERNEL=1`) for L2.

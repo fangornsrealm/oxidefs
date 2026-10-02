@@ -3039,6 +3039,182 @@ mod ioctl_layout_tests {
         };
         assert_eq!(name, "slowpool");
     }
+
+    /// 70_PLAN §5.4: the size assert above would not catch a field
+    /// *re-order* that preserves the total, so every top-level field of
+    /// `zfs_cmd_t` is pinned to its C-header offset individually. These
+    /// offsets are derived from the field order in
+    /// `include/sys/zfs_ioctl.h` (MAXPATHLEN = 4096, MAXNAMELEN = 256) and
+    /// cross-checked against the C `_Static_assert` on the total size.
+    #[test]
+    fn zfs_cmd_all_field_offsets_match_c_header() {
+        use core::mem::offset_of;
+        let m = MAXPATHLEN; // 4096
+        assert_eq!(offset_of!(ZfsCmd, zc_name), 0);
+        assert_eq!(offset_of!(ZfsCmd, zc_nvlist_src), m);
+        assert_eq!(offset_of!(ZfsCmd, zc_nvlist_src_size), m + 8);
+        assert_eq!(offset_of!(ZfsCmd, zc_nvlist_dst), m + 16);
+        assert_eq!(offset_of!(ZfsCmd, zc_nvlist_dst_size), m + 24);
+        assert_eq!(offset_of!(ZfsCmd, zc_nvlist_dst_filled), m + 32);
+        assert_eq!(offset_of!(ZfsCmd, zc_pad2), m + 36);
+        assert_eq!(offset_of!(ZfsCmd, zc_history), m + 40);
+        assert_eq!(offset_of!(ZfsCmd, zc_value), m + 48);
+        assert_eq!(offset_of!(ZfsCmd, zc_string), m + 48 + MAXPATHLEN * 2);
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_guid),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_nvlist_conf),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 8
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_nvlist_conf_size),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 16
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_cookie),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 24
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_objset_type),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 32
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_perm_action),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 40
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_history_len),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 48
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_history_offset),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 56
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_obj),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 64
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_iflags),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 72
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_share),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_objset_stats),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 // + zfs_share_t
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_begin_record),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 // + dmu_objset_stats_t
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_inject_record),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 // + drr_begin_t
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_cleanup_fd),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 + 368 // + zinject_record_t
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_simple),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 + 368 + 4
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_pad),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 + 368 + 5
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_sendobj),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 + 368 + 8
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_fromobj),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 + 368 + 16
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_createtxg),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 + 368 + 24
+        );
+        assert_eq!(
+            offset_of!(ZfsCmd, zc_stat),
+            m + 48 + MAXPATHLEN * 2 + MAXNAMELEN + 80 + 32 + 288 + 304 + 368 + 32
+        );
+        // The last field must end exactly at the C-asserted total size.
+        assert_eq!(offset_of!(ZfsCmd, zc_zoneid), mem::size_of::<ZfsCmd>() - 8);
+    }
+
+    /// Offsets of the `ZfsCmd`-embedded nested structs (the fields
+    /// `cabi_fields::FieldId` addresses as scalar out/in-fields). C rule:
+    /// `char[]` is unaligned, so `dds_origin` starts at 31 — not 32.
+    #[test]
+    fn zfs_cmd_nested_struct_field_offsets() {
+        use core::mem::offset_of;
+
+        // zfs_share_t: 4×u64
+        assert_eq!(offset_of!(ZfsShare, z_exportdata), 0);
+        assert_eq!(offset_of!(ZfsShare, z_sharedata), 8);
+        assert_eq!(offset_of!(ZfsShare, z_sharetype), 16);
+        assert_eq!(offset_of!(ZfsShare, z_sharemax), 24);
+
+        // dmu_objset_stats_t: 3×u64 + u32 + 3×u8 + char[256] + u8
+        assert_eq!(offset_of!(DmuObjsetStats, dds_num_clones), 0);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_creation_txg), 8);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_guid), 16);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_type), 24);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_is_snapshot), 28);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_inconsistent), 29);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_redacted), 30);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_origin), 31);
+        assert_eq!(offset_of!(DmuObjsetStats, dds_flags), 31 + MAXNAMELEN);
+
+        // drr_begin_t: 3×u64 + 2×u32 + 2×u64 + char[256]
+        assert_eq!(offset_of!(DrrBegin, drr_magic), 0);
+        assert_eq!(offset_of!(DrrBegin, drr_versioninfo), 8);
+        assert_eq!(offset_of!(DrrBegin, drr_creation_time), 16);
+        assert_eq!(offset_of!(DrrBegin, drr_type), 24);
+        assert_eq!(offset_of!(DrrBegin, drr_flags), 28);
+        assert_eq!(offset_of!(DrrBegin, drr_toguid), 32);
+        assert_eq!(offset_of!(DrrBegin, drr_fromguid), 40);
+        assert_eq!(offset_of!(DrrBegin, drr_toname), 48);
+
+        // zinject_record_t
+        assert_eq!(offset_of!(ZinjectRecord, zi_objset), 0);
+        assert_eq!(offset_of!(ZinjectRecord, zi_object), 8);
+        assert_eq!(offset_of!(ZinjectRecord, zi_start), 16);
+        assert_eq!(offset_of!(ZinjectRecord, zi_end), 24);
+        assert_eq!(offset_of!(ZinjectRecord, zi_guid), 32);
+        assert_eq!(offset_of!(ZinjectRecord, zi_level), 40);
+        assert_eq!(offset_of!(ZinjectRecord, zi_error), 44);
+        assert_eq!(offset_of!(ZinjectRecord, zi_type), 48);
+        assert_eq!(offset_of!(ZinjectRecord, zi_freq), 56);
+        assert_eq!(offset_of!(ZinjectRecord, zi_failfast), 60);
+        assert_eq!(offset_of!(ZinjectRecord, zi_func), 64);
+        assert_eq!(offset_of!(ZinjectRecord, zi_iotype), 64 + MAXNAMELEN);
+        assert_eq!(offset_of!(ZinjectRecord, zi_duration), 64 + MAXNAMELEN + 4);
+        assert_eq!(offset_of!(ZinjectRecord, zi_timer), 64 + MAXNAMELEN + 8);
+        assert_eq!(offset_of!(ZinjectRecord, zi_nlanes), 64 + MAXNAMELEN + 16);
+        assert_eq!(offset_of!(ZinjectRecord, zi_cmd), 64 + MAXNAMELEN + 24);
+        assert_eq!(offset_of!(ZinjectRecord, zi_dvas), 64 + MAXNAMELEN + 28);
+        assert_eq!(
+            offset_of!(ZinjectRecord, zi_match_count),
+            64 + MAXNAMELEN + 32
+        );
+        assert_eq!(
+            offset_of!(ZinjectRecord, zi_inject_count),
+            64 + MAXNAMELEN + 40
+        );
+
+        // zfs_stat_t: 3×u64 + u64[2]
+        assert_eq!(offset_of!(ZfsStatC, zs_gen), 0);
+        assert_eq!(offset_of!(ZfsStatC, zs_mode), 8);
+        assert_eq!(offset_of!(ZfsStatC, zs_links), 16);
+        assert_eq!(offset_of!(ZfsStatC, zs_ctime), 24);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
