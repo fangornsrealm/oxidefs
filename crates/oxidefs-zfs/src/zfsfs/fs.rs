@@ -649,7 +649,10 @@ impl Zfs {
 
     /// Write `data` to the file `zoid` at `offset` (C `zfs_vop_write` →
     /// `TX_WRITE`), returning the new file size. Sparse beyond `data` reads
-    /// as zeros; the write is logged in ≤ 2 KiB in-band chunks.
+    /// as zeros; the write is logged in ≤ 2 KiB in-band chunks, and the log
+    /// is crash-cleaned after the commit (the data and the znode record are
+    /// already durable, so the pool is left ZIL-clean and the next open
+    /// never re-walks and re-replays the chain — an O(file size) cost).
     ///
     /// # Errors
     ///
@@ -689,8 +692,14 @@ impl Zfs {
         }
         c.zil
             .commit(&mut c.sb, c.shared.exec.as_ref(), txg.to_u64(), zoid, true)?;
-        c.header.zh = c.zil.header;
-        self.persist_header_and_sb(txg)?;
+        // Crash-clean the just-committed log (the C `zil_sync` + `zil_clean`
+        // txg-sync path): the data blocks and the znode record are already
+        // durable above, so the committed `TX_WRITE` records are pure
+        // recovery redundancy. Freeing the LWBs now leaves the pool
+        // ZIL-clean, so the next open (`Zfs::mount` → `zil.reset`) skips
+        // the replay walk entirely instead of re-reading and re-applying
+        // every record of this write on each open.
+        self.sync(txg)?;
         Ok(new_size)
     }
 
@@ -1949,10 +1958,13 @@ mod tests {
     #[test]
     fn sync_reclaims_lwb_then_remount_is_a_noop() {
         // P0.2 (the txg-sync hook, C `zil_sync` + `zil_clean` from the
-        // objset's sync path): after `sync` the synced log blocks are freed
-        // back to the pool and the header is persisted clean — so a crash +
-        // remount (the open path's `Zilog::reset`) replays nothing, and the
-        // data the synced records described is present.
+        // objset's sync path): `write` crash-cleans its own log (the data is
+        // already durable, so the pool is left ZIL-clean); the dirty log this
+        // test reclaims therefore comes from the `commit_op` path (`truncate`
+        // commits without cleaning). After `sync` the synced log blocks are
+        // freed back to the pool and the header is persisted clean — so a
+        // crash + remount (the open path's `Zilog::reset`) replays nothing,
+        // and the data the synced records described is present.
         let data: Vec<u8> = (0..512).map(|i| (i % 127) as u8).collect();
         let mem = fresh_mem();
         {
@@ -1962,14 +1974,24 @@ mod tests {
                 .unwrap();
             zfs.write(zoid, 0, &data, TXG, 100).unwrap();
             assert!(
-                !zfs.inner.zil.header.log().is_hole(),
-                "create + write committed a log block"
+                zfs.inner.zil.header.log().is_hole(),
+                "write leaves the pool ZIL-clean (crash-cleaned)"
             );
-            let free_after_write = zfs.inner.sb.free_space();
-            zfs.sync(TXG).unwrap();
+            // `truncate` (the `commit_op` path) commits without cleaning —
+            // the dirty log the `sync` below reclaims. (A fresh txg: after
+            // `write`'s `sync(TXG)` the txg-1 slot is already synced, and a
+            // synced txg's itx can't re-enter the commit list — the C txg
+            // lifecycle — so the truncate lands on txg 2.)
+            zfs.truncate(zoid, 1024, Txg::from_u64(2)).unwrap();
+            assert!(
+                !zfs.inner.zil.header.log().is_hole(),
+                "truncate committed a log block"
+            );
+            let free_after_truncate = zfs.inner.sb.free_space();
+            zfs.sync(Txg::from_u64(2)).unwrap();
             let free_after_sync = zfs.inner.sb.free_space();
             assert!(
-                free_after_sync > free_after_write,
+                free_after_sync > free_after_truncate,
                 "sync + clean frees the synced log blocks"
             );
             assert!(

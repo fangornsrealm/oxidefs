@@ -20,6 +20,9 @@
 //! - A corrupted or unreadable **block** (bad chain magic, out-of-bounds
 //!   `zc_nused`) is a hard error: the chain cannot be walked, and the open
 //!   aborts.
+//! - A **cyclic** chain (the walk revisits a block) is a hard `Corrupt`
+//!   error: the C walk follows `zc_next_blk` until a hole, so a cycle would
+//!   spin forever instead — we detect the repeat and fail the open.
 //! - `crash_clean` frees every replayed block and resets the header
 //!   (`zh_replay_seq = 0`, `zh_log` = hole, `ZIL_REPLAY_NEEDED` cleared).
 
@@ -241,7 +244,8 @@ impl Zilog {
     /// # Errors
     ///
     /// - [`Error::Corrupt`] — a block's chain is invalid (a corrupted chain
-    ///   head aborts the open);
+    ///   head, or a **cyclic** chain — the walk revisits a block — aborts
+    ///   the open; a cycle would otherwise walk forever);
     /// - the mapped ZIO error on a chain-block read failure.
     pub fn replay(&mut self, executor: &impl ZioExecutor) -> OxideResult<()> {
         if self.replay {
@@ -258,7 +262,17 @@ impl Zilog {
         // oldest → newest.
         let mut blocks: Vec<(BlkPtr, LogBlock)> = Vec::new();
         let mut cur = head;
+        // A valid chain is a strictly newest → oldest list of *distinct*
+        // log blocks (the C walk follows `zc_next_blk` until a hole). If a
+        // block's offset repeats, the chain is cyclic and never
+        // terminates: fail the open instead of walking forever (a finite
+        // pool means any non-terminating walk must eventually repeat a
+        // block, so this catches every cycle).
+        let mut seen: alloc::collections::BTreeSet<u64> = alloc::collections::BTreeSet::new();
         while !cur.is_hole() {
+            if !seen.insert(cur.blk_dva[0].offset) {
+                return Err(Error::Corrupt);
+            }
             let lb = read_log_block(executor, cur, block_size)?;
             let next = BlkPtr::from_raw(lb.chain.zc_next_blk);
             blocks.push((cur, lb));
