@@ -1250,6 +1250,55 @@ mod tests {
     }
 
     #[test]
+    fn bonus_rejects_a_corrupt_on_disk_bonuslen() {
+        // Audit Finding #14: a corrupt `dn_bonuslen` read back from disk that
+        // exceeds the bonus area must be rejected as `Error::Corrupt`, not
+        // OOB-sliced (`bonus()[..len]` with such a value panics — a kernel
+        // oops on a storage path). Corrupt the durable record directly, then
+        // re-open (the raw-record path — no checksum to mask the guard).
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.create_object(
+            300,
+            DBLKSZ,
+            ot::ZVOL,
+            ot::UINT64_OTHER,
+            &[0u8; 16],
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        let id = os.id();
+        let sb = os.close(); // the dnode record is durable at `objects[300]`
+        let offset = sb.objsets[&id].objects[&300];
+
+        // Corrupt the on-disk record: `dn_bonuslen` beyond the bonus area.
+        let mem = dev.0.memory();
+        {
+            let mut mem = mem.lock().expect("mem");
+            let rec = offset as usize..offset as usize + DNODE_MIN_SIZE;
+            let mut phys = DnodePhys::from_bytes(&mem[rec.clone()]);
+            assert!(
+                phys.dn_bonuslen as usize <= phys.bonus().len(),
+                "sanity: the bonus fits before the corruption"
+            );
+            phys.set_bonuslen(u16::MAX); // 65535 > the 320-byte bonus area
+            let bad = phys.to_bytes();
+            mem[rec].copy_from_slice(&bad);
+        }
+
+        // A fresh open (dnode reloaded from disk) + bonus read: the guard
+        // must reject the record as corrupt, not panic.
+        let a2 = arc();
+        let mut os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        assert_eq!(
+            os2.bonus(300, &a2, TXG, &dev),
+            Err(Error::Corrupt),
+            "a bonuslen beyond the bonus area is corrupt, not an OOB slice"
+        );
+    }
+
+    #[test]
     fn create_object_rejects_bad_attributes() {
         let dev = dev();
         let mut os = Objset::create(VDEV, DBLKSZ).expect("create");

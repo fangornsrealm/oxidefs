@@ -1907,6 +1907,30 @@ mod tests {
     }
 
     #[test]
+    fn set_bonus_caps_a_corrupt_bonuslen() {
+        // Audit Finding #14: a dnode whose on-disk `dn_bonuslen` is corrupt
+        // (beyond the bonus area) must not OOB-slice `bonus_mut()[..n]` /
+        // `data[..n]` on `set_bonus` (a kernel oops on a storage path) — the
+        // copy is capped by the bonus area itself.
+        let dn0 = Dnode::new(OS, OBJ, 4096);
+        dn0.allocate(TXG, ot::ZVOL, DBLKSZ, ot::UINT64_OTHER, 16)
+            .unwrap();
+        let mut phys = dn0.phys();
+        phys.set_bonuslen(u16::MAX); // the corrupt on-disk value (raw setter)
+        let dn = Dnode::from_phys(OS, OBJ, 4096, phys);
+        let area = dn.phys().bonus().len();
+        // `data` longer than the bonus area: pre-fix this sliced
+        // `bonus_mut()[..n]` past the buffer (a panic).
+        let data = vec![0xAB; area + 80];
+        dn.set_bonus(&data);
+        assert_eq!(
+            dn.phys().bonus()[..],
+            vec![0xAB; area],
+            "the copy is capped by the bonus area"
+        );
+    }
+
+    #[test]
     fn setdblksz_gated_on_no_blocks() {
         let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
