@@ -384,12 +384,11 @@ mod tests {
     fn src_nvlist_round_trip() {
         let bytes = pack(&[("capacity", 4096), ("txg", 2333)], &[("name", "tank")]);
 
-        // Publish the buffer at a stable kernel-side address and point the
-        // wire struct at it (the in-kernel path does this through the C shim).
-        let boxed = Box::new(bytes);
-        let boxed = Box::into_raw(boxed);
-        let ptr = boxed as *const u8 as u64;
-        let len = unsafe { &*boxed }.len() as u64;
+        // `bytes` stays alive for the test's lifetime; the wire struct points
+        // at the packed data itself (not the `Vec` header — the in-kernel path
+        // points at the shim's `ddi_copyin`'d buffer, which is the data).
+        let ptr = bytes.as_ptr() as u64;
+        let len = bytes.len() as u64;
 
         let mut cmd = ZfsCmdWire::new("tank");
         cmd.0.zc_nvlist_src = ptr;
@@ -399,10 +398,6 @@ mod tests {
         assert_eq!(nv.get_u64("capacity"), Some(4096));
         assert_eq!(nv.get_u64("txg"), Some(2333));
         assert_eq!(nv.get_string("name"), Some("tank"));
-
-        unsafe {
-            drop(Box::from_raw(boxed));
-        }
     }
 
     #[test]

@@ -353,6 +353,35 @@ const _POOL_IS_SEND_SYNC: () = _assert_send_sync::<PoolHandle>();
 mod tests {
     use super::*;
 
+    /// Build a real pool over a fresh temp vdev, mirroring
+    /// `oxidefs-fuse::engine::Pool::create`'s setup exactly (pre-size the vdev
+    /// file, wrap it in `FileBlockIo` → `BlockIoExecutor` → `DslExecutor`, then
+    /// `DslPool::create`). 128 MiB is plenty for the MOS + name ZAP + root
+    /// dataset.
+    ///
+    /// Returns the pool plus the `TempDir` that keeps the vdev file alive —
+    /// callers must keep the returned `TempDir` in scope for the pool's
+    /// lifetime.
+    fn make_pool(name: &str) -> (DslPool, tempfile::TempDir) {
+        use oxidefs_core::Txg;
+        use oxidefs_kernel::FileBlockIo;
+        use oxidefs_zfs::io::BlockIoExecutor;
+        use oxidefs_zfs::{ArcCache, DslExecutor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vdev = dir.path().join(format!("{name}.vdev"));
+        let vdev_size: u64 = 128 << 20;
+        std::fs::File::create(&vdev)
+            .expect("create vdev")
+            .set_len(vdev_size)
+            .expect("pre-size vdev");
+        let io = FileBlockIo::open(&vdev, 4096).expect("open blockio");
+        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
+        let pool = DslPool::create(name, vdev_size, ArcCache::new(1 << 20), exec, Txg::MINIMUM)
+            .expect("create pool");
+        (pool, dir)
+    }
+
     /// `OxidefsContext` is `Send + Sync` (required for a module-static behind
     /// the misc device). Compile-time assertion; this is the runtime-free proof
     /// the §2.6 hierarchy is shareable across threads.
@@ -365,42 +394,14 @@ mod tests {
 
     #[test]
     fn register_get_remove_round_trip() {
-        use oxidefs_core::Txg;
-        use oxidefs_kernel::FileBlockIo;
-        use oxidefs_zfs::io::BlockIoExecutor;
-        use oxidefs_zfs::{ArcCache, DslExecutor, DslPool};
-
-        // Build a real pool over a fresh temp vdev, mirroring
-        // `oxidefs-fuse::engine::Pool::create`'s setup exactly (pre-size the
-        // vdev file, wrap it in `FileBlockIo` → `BlockIoExecutor` →
-        // `DslExecutor`, then `DslPool::create`). 128 MiB is plenty for the
-        // MOS + name ZAP + root dataset.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_path_buf();
-        let make_pool = |name: &str| -> DslPool {
-            let vdev = root.join(format!("{name}.vdev"));
-            let vdev_size: u64 = 128 << 20;
-            std::fs::File::create(&vdev)
-                .expect("create vdev")
-                .set_len(vdev_size)
-                .expect("pre-size vdev");
-            let io = FileBlockIo::open(&vdev, 4096).expect("open blockio");
-            let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-            DslPool::create(name, vdev_size, ArcCache::new(1 << 20), exec, Txg::MINIMUM)
-                .expect("create pool")
-        };
-        // `dir` (the TempDir) keeps the vdev files alive for the test's
-        // lifetime; `root` is a `PathBuf` copy of `dir.path()` captured by
-        // the `make_pool` closure — both stay in scope until the test ends.
-
         let ctx = OxidefsContext::new();
         assert!(ctx.get_pool("tank").is_none());
         assert_eq!(ctx.pool_count(), 0);
 
-        // Register a real pool → present under its name.
-        let handle = ctx
-            .register_pool("tank", make_pool("tank"))
-            .expect("register pool");
+        // Register a real pool → present under its name. `_vdev` (the TempDir)
+        // keeps the vdev file alive for the test's lifetime.
+        let (pool, _vdev) = make_pool("tank");
+        let handle = ctx.register_pool("tank", pool).expect("register pool");
         assert!(ctx.get_pool("tank").is_some());
         assert_eq!(ctx.pool_names(), vec!["tank".to_string()]);
         assert_eq!(ctx.pool_count(), 1);
@@ -409,8 +410,9 @@ mod tests {
         // Duplicate registration is refused (C: "pool name already exists") —
         // the check fires before the (unused) second pool is ever touched, so
         // it is built over its own vdev to keep the assertion honest.
+        let (dup, _vdev2) = make_pool("tank2");
         assert!(matches!(
-            ctx.register_pool("tank", make_pool("tank2")),
+            ctx.register_pool("tank", dup),
             Err(Error::AlreadyExists)
         ));
 
@@ -438,16 +440,28 @@ mod tests {
     fn open_and_close_file_tracks_count() {
         let ctx = OxidefsContext::new();
         assert_eq!(ctx.open_file_count(), 0);
-        // A handle is needed; we build one without a real pool (the OpenFile
-        // fields are simple, so we verify the counter + lookup logic via the
-        // id allocator + advance_offset, which do not require a pool).
-        let fh = ctx.next_file_id();
-        let after = ctx.advance_offset(fh, 5);
+
+        // `open_file` stores an `Arc<PoolHandle>`; build one over a fresh temp
+        // vdev. `_vdev` keeps the vdev file alive for the test's lifetime.
+        let (pool, _vdev) = make_pool("tank");
+        let handle = Arc::new(PoolHandle::new("tank".to_string(), pool));
+
+        // Opening a file inserts it and bumps the count.
+        let fh = ctx.open_file(handle.clone(), 1, 0).expect("open_file");
+        assert_eq!(ctx.open_file_count(), 1);
+
+        // The offset starts at 0 and advances by the delta on a known handle.
+        assert_eq!(ctx.advance_offset(fh, 5), Some(5));
+        assert_eq!(ctx.advance_offset(fh, 3), Some(8));
+
         // `advance_offset` on an unknown handle returns None (no panic).
-        assert_eq!(after, None);
-        assert!(ctx.close_file(fh)); // removing a non-present handle is false
-                                     // `close_file` returns `true` only if it was present; we just inserted
-                                     // none, so this is the negative path.
+        assert_eq!(ctx.advance_offset(999_999, 5), None);
+
+        // Closing a present handle removes it and decrements the count.
+        assert!(ctx.close_file(fh));
+        assert_eq!(ctx.open_file_count(), 0);
+
+        // Closing an absent handle is a no-op (returns false).
         let absent = ctx.close_file(999_999);
         assert!(!absent);
     }

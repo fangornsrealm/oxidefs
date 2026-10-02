@@ -596,7 +596,7 @@ fn handle_pool_import(
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```ignore
 /// // Pseudocode (the real call is in `oxidefs_main.rs` after the K1 checks):
 /// let reply = oxidefs_kmod_adapter::dispatch::dispatch(
 ///     &ctx, &backend, cmd_code, &mut wire, txg,
