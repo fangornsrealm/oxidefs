@@ -52,7 +52,9 @@
 # Paths
 # ─────────────────────────────────────────────────────────────────────
 MAKEFILE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-MOD_DIR      := $(MAKEFILE_DIR)oxidefs-kmodule
+# NB: `abspath` strips the trailing slash, so the sub-path components below
+# must start with an explicit `/`.
+MOD_DIR      := $(MAKEFILE_DIR)/oxidefs-kmodule
 
 # 1. Auto-detect the running kernel + its build tree.
 RUN_REL  ?= $(shell uname -r)
@@ -157,9 +159,17 @@ check-tree:
 	    echo "         in-kernel Rust module cannot be built from it. Provide a full"; \
 	    echo "         kernel source tree (rust/ + scripts/generate_rust_target)."; \
 	    exit 1; fi; \
-	if ! test -d "$(REAL_TREE)/rust/libs"; then \
-	    echo "  ERROR: $(REAL_TREE)/rust/libs (kernel Rust stdlib sources) is missing."; \
+	if ! test -f "$(REAL_TREE)/rust/libkernel.rmeta"; then \
+	    echo "  ERROR: $(REAL_TREE)/rust/libkernel.rmeta (prebuilt kernel Rust crates)"; \
+	    echo "         is missing. The out-of-tree Rust build needs the tree's prebuilt"; \
+	    echo "         rust/ rmetas (libcore/libkernel/...). Note: the *stdlib sources*"; \
+	    echo "         (rust/libs) are NOT required — many dist trees strip them and"; \
+	    echo "         ship only the rmetas, which is all the module build needs."; \
 	    exit 1; fi; \
+	if ! test -f "$(REAL_TREE)/scripts/target.json"; then \
+	    echo "  (note) $(REAL_TREE)/scripts/target.json is absent; the build will"; \
+	    echo "          regenerate it via scripts/generate_rust_target)"; \
+	fi; \
 	echo "  [ok] tree readable + rust tooling present"
 
 check-rustc:
@@ -201,10 +211,10 @@ prep:
 build: prep
 	@echo "== build: $(MOD_DIR) against cache $(CACHE) =="
 	@{ \
-	log="$(MAKEFILE_DIR)build-$(RELEASE).log"; \
+	log="$(MAKEFILE_DIR)/build-$(RELEASE).log"; \
 	if $(MAKE) --no-print-directory -C "$(MOD_DIR)" KDIR="$(CACHE)" RUSTC="$(RUSTC)" \
-	    RUSTFLAGS="$(KMOD_RUSTFLAGS)" KBUILD_CFLAGS="$(KMOD_CFLAGS)" \
-	    modules >"$$log" 2>&1; then \
+	    RUSTFLAGS="$(KMOD_RUSTFLAGS)" OX_CFLAGS="$(KMOD_CFLAGS)" \
+	    all >"$$log" 2>&1; then \
 	    echo "    --> build OK (log: $$log)"; \
 	else \
 	    rc=$$?; \
@@ -267,5 +277,5 @@ clean:
 	fi
 
 clean-all: clean
-	@rm -rf "$(CACHE)" "$(MAKEFILE_DIR)build-$(RELEASE).log"
+	@rm -rf "$(CACHE)" "$(MAKEFILE_DIR)/build-$(RELEASE).log"
 	@echo "removed cache $(CACHE)"

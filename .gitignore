@@ -8,7 +8,7 @@ tests/userspace-kernel/summary.tsv
 tools/parity/
 
 # cached patched kernel build tree (see kernel/Makefile 'prep')
-kernel/build-6.18.50-1-lts/
+kernel/build*/
 # out-of-tree module build artifacts
 kernel/oxidefs-kmodule/*.o
 kernel/oxidefs-kmodule/*.ko
@@ -18,3 +18,7 @@ kernel/oxidefs-kmodule/*.mod.o
 kernel/oxidefs-kmodule/Module.symvers
 kernel/oxidefs-kmodule/modules.order
 kernel/oxidefs-kmodule/.*.cmd
+
+# build driver logs (see kernel/Makefile 'build' / 'matrix')
+kernel/build-*.log
+kernelbuild-*.log

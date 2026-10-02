@@ -54,7 +54,6 @@
 
 mod compat;
 
-use core::pin::Pin;
 use kernel::device::Device;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
@@ -186,11 +185,17 @@ unsafe fn ox_loglevel() -> u32 {
 /// WARNING, 6 = INFO, 7 = DEBUG. A message of severity `S` fires when
 /// `log_level >= S`. (The kernel's own console loglevel is separate; this
 /// param is the *user*-controllable gate.)
+///
+/// The kernel printk call itself is isolated in `compat::log` (Gate A §1.4): the
+/// `pr_*!` macros re-route a captured (non-literal) format token differently on
+/// the 7.x series than on 6.18, so the format string is built with `format_args!`
+/// here (where it is still a literal) and the level function in `compat::log`
+/// issues the single, uniform kernel printk call.
 macro_rules! oxlog {
-    (err,  $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 3 { kernel::pr_err!   ($fmt $(, $arg)*) } };
-    (warn, $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 4 { kernel::pr_warn!  ($fmt $(, $arg)*) } };
-    (info, $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 6 { kernel::pr_info!  ($fmt $(, $arg)*) } };
-    (dbg,  $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 7 { kernel::pr_debug! ($fmt $(, $arg)*) } };
+    (err,  $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 3 { compat::log::err  (format_args!($fmt $(, $arg)*)) } };
+    (warn, $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 4 { compat::log::warn (format_args!($fmt $(, $arg)*)) } };
+    (info, $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 6 { compat::log::info (format_args!($fmt $(, $arg)*)) } };
+    (dbg,  $fmt:literal $(, $arg:tt)*) => { if unsafe { ox_loglevel() } >= 7 { compat::log::debug(format_args!($fmt $(, $arg)*)) } };
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -199,10 +204,8 @@ macro_rules! oxlog {
 // Every user<->kernel copy goes through `compat::uaccess` and every errno
 // through `compat::err`, so this body is stable across 6.18 / 6.19 / 7.x.
 // ─────────────────────────────────────────────────────────────────────
-fn dispatch(me: Pin<&OxidefsOps>, file: &File, cmd: u32, arg: usize) -> Result<isize> {
-    let me = Pin::into_inner(me);
+fn dispatch(me: &OxidefsOps, cmd: u32, arg: usize) -> Result<isize> {
     let _dev = &me.dev; // (kept for `dev_info!`-style logging in later phases)
-    let _file = file;
 
     // 1. Range check.
     if cmd < ZFS_IOC_FIRST || cmd >= ZFS_IOC_LAST {
@@ -270,17 +273,10 @@ impl compat::misc::DeviceOps for OxidefsOps {
         Ok(OxidefsOps { dev })
     }
 
-    /// Per-command dispatch — the K1 `dispatch` body.
+    /// Per-command dispatch — the K1 `dispatch` body. The vtable hands us
+    /// `&self`; the `dispatch` body works directly off that stable view.
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<isize> {
-        // The vtable hands us `&self`; rebuild the stable `Pin<&OxidefsOps>`
-        // view `dispatch` expects (`OxidefsOps` is `Unpin`, so this is a
-        // no-op pointer re-wrap).
-        dispatch(
-            unsafe { Pin::new_unchecked(self) },
-            &File::dummy(),
-            cmd,
-            arg,
-        )
+        dispatch(self, cmd, arg)
     }
 }
 
@@ -326,7 +322,7 @@ impl kernel::InPlaceModule for OxidefsModule {
         // misc-device options / `register` call is isolated there).
         try_pin_init! {
             Self {
-                _miscdev <- compat::misc::register::<OxidefsOps>()?,
+                _miscdev <- compat::misc::register::<OxidefsOps>(),
                 _unload_log: UnloadLog,
             }
         }

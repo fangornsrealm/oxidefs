@@ -8,7 +8,7 @@
 #   (a) by the parent `kernel/Makefile`, which computes and passes (on the make
 #       command line) KDIR (the release-rewritten cache), RUSTC (the
 #       E0514-matched distro rustc), RUSTFLAGS (the `--cfg kmod_kver_*` Rust
-#       surface) and KBUILD_CFLAGS (the `-DKMOD_KVER_*` C surface). Command-line
+#       surface) and OX_CFLAGS (the `-DKMOD_KVER_*` C surface). Command-line
 #       values take precedence over the defaults below.
 #
 #   (b) standalone (`make -C kernel/oxidefs-kmodule`), where the defaults below
@@ -28,7 +28,10 @@
 #                            kernel appends it, so it cannot clobber internal
 #                            KBUILD_CFLAGS)
 # using the same *values* the parent computed (received as the transport vars
-# `RUSTFLAGS` / `KBUILD_CFLAGS`), keeping the parent the single source of truth.
+# `RUSTFLAGS` / `OX_CFLAGS`), keeping the parent the single source of truth.
+#
+# NOTE: `OX_CFLAGS` is deliberately a **non-reserved** name. See the comment on
+# the `OX_CFLAGS` default below for why it must not be `KBUILD_CFLAGS`.
 #
 # NOTE: the parent `kernel/Makefile` owns `prep` (copy the tree to a writable,
 # release-rewritten cache) and the E0514 preflight. Run `make` (or `make
@@ -36,7 +39,7 @@
 # KDIR" step.
 #
 # Targets:    all (build oxidefs.ko) | clean | insmod | rmmod
-# Overridables: KDIR=... RUSTC=... RUSTFLAGS=... KBUILD_CFLAGS=...
+# Overridables: KDIR=... RUSTC=... RUSTFLAGS=... OX_CFLAGS=...
 
 PWD         := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 
@@ -80,7 +83,15 @@ endif
 # `#[cfg(kmod_kver_major = "6")]`; gcc sees `-DKMOD_KVER_MAJOR=6` as a macro.
 # ─────────────────────────────────────────────────────────────────────
 RUSTFLAGS     ?= --cfg kmod_kver_major=$(KVER_MAJOR) --cfg kmod_kver_minor=$(KVER_MINOR)
-KBUILD_CFLAGS ?= -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
+# The `-DKMOD_KVER_*` C surface is transported under a **non-reserved** name
+# (`OX_CFLAGS`), NOT `KBUILD_CFLAGS`: make command-line variable overrides are
+# inherited by *every* sub-make (via `MAKEOVERRIDES`), so naming it `KBUILD_CFLAGS`
+# would override the kernel's own `KBUILD_CFLAGS += -std=gnu11` (command-line
+# beats `+=`) and gcc would fall back to C23 — which 6.18's per-cpu headers are
+# not compatible with. `OX_CFLAGS` propagates to the kernel make harmlessly (it
+# is never referenced there) and is re-emitted as `EXTRA_CFLAGS`, which the
+# kernel *appends* and which therefore cannot clobber internal `KBUILD_CFLAGS`.
+OX_CFLAGS ?= -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
 
 # ─────────────────────────────────────────────────────────────────────
 # Kernel out-of-tree build.
@@ -93,7 +104,7 @@ KBUILD_CFLAGS ?= -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
 
 all:
 	$(MAKE) -C "$(KDIR)" M="$(PWD)" RUSTC="$(RUSTC)" \
-	    RUSTFLAGS="$(RUSTFLAGS)" EXTRA_CFLAGS="$(KBUILD_CFLAGS)" \
+	    RUSTFLAGS="$(RUSTFLAGS)" EXTRA_CFLAGS="$(OX_CFLAGS)" \
 	    modules
 
 clean:
