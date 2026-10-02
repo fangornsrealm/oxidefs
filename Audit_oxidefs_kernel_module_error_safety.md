@@ -14,7 +14,7 @@ I audited the OxideFS codebase for error safety in the context of an in-kernel s
 
 Below are the specific findings, organized by severity. Findings marked **✅ Fixed** have been implemented and validated (workspace build + full test suite pass); open items are marked as such.
 
-> **Implementation status (2026-10-02):** Findings **#1, #2, #3, #4, #5, #7, #9, #10, #11** are **fixed**; #8 (false "# Panics" doc) is **partially fixed**; #6 (hygiene) is unchanged.
+> **Implementation status (2026-10-02):** Findings **#1, #2, #3, #4, #5, #6, #7, #9, #10, #11, #14** are **fixed**; #8 (false "# Panics" doc) is **partially fixed**.
 
 ---
 
@@ -149,17 +149,41 @@ This is in the receive-stream state machine. If a corrupted stream (byteswapped,
 
 ---
 
+### 14. Panics on Data-Derived Record/Bonus Lengths (ZIL replay, dnode bonus) — Kernel Oops Vector
+
+**Status: ✅ Fixed (Phase 5 sweep).** A follow-up sweep for the same class as #2–#5 — a panic fired from a **length derived from on-disk/stream data** — found several more sites where a corrupt field drives a slice index or a `from_bytes` parse past its bounds. Each is de-panicked to `Err`/skip, with a regression test where it is reachable.
+
+**1. ZIL replay of a short record (the primary case).** `ZfsReplay::apply` parsed every replayed record straight through `Lr*::from_bytes` (an `assert!(bytes.len() >= size_of::<T>())`) and sliced the trailing name(s) with `record_name`/`record_two_names` (`&lr[prefix..]`). The replay walk (`zil/replay.rs`) only guarantees the 32-byte common `Lr` header, so a corrupt `lrc_reclen` (torn log write, bit-flip) can make the record anywhere from 32 bytes up to its true per-type size — both the parse and the name-slice then **panic** (a kernel oops on a storage path). `apply` now computes a per-type minimum (`LrCreate::SIZE`=104, `LrRemove::SIZE`=40, `LrLink::SIZE`=48, `LrRename::SIZE`=48, `LrWrite::SIZE`=192, `LrTruncate::SIZE`=56, `LrSetattr::SIZE`=112) and returns `Err(Error::Io)` for a short record. That is exactly the walk's tolerated-EIO semantics (`replay_error` → `break 'blocks`, open continues — C `zil_replay_error`), so a corrupt record is reported, not fatal. Regression test: `corrupt_short_record_is_error_not_panic` (`zfsfs/fs.rs`) — verified to panic at `pod_from_bytes` with the guard disabled and to pass with it. `record_name`/`record_two_names` are thereby safe (their `[prefix..]` slice is within bounds for every type now). `Lr*::from_bytes` on a *walk* buffer elsewhere (`zil/claim.rs::free_log_record`) is guarded the same way (a too-short record is skipped — it only leaks the record's auxiliary block, never panics).
+
+**2. dnode bonus reads/writes.** `dn_bonuslen` is a `u16` read straight from disk; the write path (`set_bonuslen`/`validate_attributes`) bounds it to `DN_OLD_MAX_BONUSLEN` (320), but the **read** path used the on-disk value directly:
+
+- `Objset::bonus` (`dmu/objset.rs`) sliced `phys.bonus()[..dn_bonuslen]` — a corrupt `dn_bonuslen > 320` is an out-of-bounds read. Now returns `Err(Error::Corrupt)`.
+- `DslPool::seed_dir_bonus` (`dsl/pool.rs`) sliced `&dn.bonus()[..bonuslen]` and `bonus_mut()[..bonuslen].copy_from_slice(&dd.to_bytes())`; a corrupt `bonuslen` panics (OOB slice, or a `copy_from_slice` length mismatch, since the bonus must be exactly `DSL_DIR_PHYS_SIZE`=256). Now returns `Err(Error::Corrupt)`.
+- `Dnode::set_bonus` (`dmu/dnode.rs`) copied `min(data.len(), dn_bonuslen)` bytes into `bonus_mut()`; a corrupt `dn_bonuslen` (or over-long `data`) could push the copy past the buffer. Now capped at the bonus area size.
+
+**Triaged as safe (no change):** the ZIO DAG structural asserts (`zio.rs`), `Buf::prefix` (all production callers pre-check length), the `resume`/`spa` `expect`s (guarded by prior checks/invariants), and every other `from_bytes` call site — `ZfsHeader`/`ZnodeRecord` record reads and `ObjsetPhys` root reads all check `block.len() < SIZE → Err(Error::Corrupt)` first; `DslDatasetPhys`/`DslDirPhys` bonus reads use the full 320-byte bonus (exact match); `ZfsBookmarkPhys`/`SpaceMapPhys` `from_bytes` return `Result`; the ZAP core/micro `&block[..N]` header slices are structurally bounded by the ZAP block size (≥ 512 ≥ N), the same "safe-by-construction" invariant as the ZIO DAG asserts.
+
+**Location:** `crates/oxidefs-zfs/src/zfsfs/fs.rs:1445` (`ZfsReplay::apply`), `crates/oxidefs-zfs/src/dmu/objset.rs` (`bonus`), `crates/oxidefs-zfs/src/dsl/pool.rs` (`seed_dir_bonus`), `crates/oxidefs-zfs/src/dmu/dnode.rs` (`set_bonus`), `crates/oxidefs-zfs/src/zil/claim.rs` (`free_log_record`)
+
+**Why it's reachable:** every one of these reads a length from disk (or the receive stream) with no integrity check, then uses it as a slice bound or parse size. A failing disk, a torn write, or a bit-flip in the ARC can produce the short/long value. In kernel context each is an oops; in userspace each kills the FUSE daemon mid-mount.
+
+**Recommendation (applied):** convert the data-derived length to a `Result` guard (`Err(Error::Corrupt)`/`Err(Error::Io)` with a conclusive `log::error!`), never an `assert!`/OOB slice; add a regression test on the reachable path.
+
+---
+
 ## HIGH Findings
 
 ### 6. `expect("...poisoned")` Sites in the FUSE Daemon and Safe Layer (Corrected: These Are No-Ops, Not Panics)
 
-**Location:** `crates/oxidefs-fuse/src/context.rs`, `crates/oxidefs-safe/src/lib.rs` (and the one real case in `crates/oxidefs-kernel/src/blockio.rs`, see Finding #7)
+**Status: ✅ Fixed (hygiene sweep).** All 36 no-op `.expect("…poisoned")` calls are dropped — call sites now use bare `.lock()`, matching the codebase's existing convention (`zio.rs`, `fdio.rs`, `vdev/mod.rs`). The misleading "poisoned" text is gone, and the stale `oxidefs-fuse` design comment that cited these as the `unwrap()`-exception is corrected to a flat "No `unwrap()` in non-test code." The no-op `expect` method itself remains on `MutexGuard` as a valid std-compat API (covered by the `mutex_expect_is_noop` test). Line numbers below are the pre-fix locations.
 
-**Correction to the original audit:** `FuseContext` and the `oxidefs-safe` layer do **not** use `std::sync::Mutex`. Both import the infallible kernel spinlock (`use oxidefs_kernel::sync::{Arc, Mutex}` in `context.rs:12` and `lib.rs:58`). That `Mutex::lock()` never fails (no poisoning), and its `MutexGuard` carries a **no-op** `expect(_msg)` method provided purely for std-API compatibility (`sync.rs:653`). So these sites never panic:
-- `FuseContext::pools` / `FuseContext::open_files` — `lock().expect("... poisoned")`, 9 sites (lines 95, 104, 112, 119, 126, 135, 143, 151, 158 of `context.rs`)
-- `oxidefs-safe` — `lock().expect("... poisoned")`, 19 sites: `SharedCell` (lines 118, 152), `SafePool::inner`/`vdevs`/`datasets` (lines 229, 239, 248, 258, 271, 277, 286, 297, 309, 321), `SafeVdev::inner`/`children` (lines 415, 441, 453, 464, 478, 519), `SafeDataset::inner` (line 569)
+**Location:** `crates/oxidefs-fuse/src/context.rs`, `crates/oxidefs-safe/src/lib.rs`, and `crates/oxidefs-kernel/src/log.rs` (`CapturingLogger`, 5 sites — same no-op class); the one real case in `crates/oxidefs-kernel/src/blockio.rs` is Finding #7
 
-**Remaining (low-severity) issue:** The `"...poisoned"` messages are misleading — they describe a failure mode that cannot occur on this mutex. They are a readability/maintenance hazard (a future reader may believe these guards protect against poisoning), and if the std-ABI no-op `expect` is ever made to actually check something, these sites would start panicking on a plain lock. The cascade-failure scenario described in the original audit (poison → every subsequent lock call panics → daemon death) does **not** apply to these crates.
+**Correction to the original audit:** `FuseContext` and the `oxidefs-safe` layer do **not** use `std::sync::Mutex`. Both import the infallible kernel `Mutex` from `oxidefs_kernel::sync` (`context.rs:12`; `lib.rs:58`). That `Mutex::lock()` never fails (no poisoning), and its `MutexGuard` carries a **no-op** `expect(_msg)` method provided purely for std-API compatibility (`sync.rs:662`). So these sites never panic:
+- `FuseContext` (`context.rs`) — `lock().expect("... poisoned")`, 12 sites: `pools` (lines 106, 115, 123, 130, 137, 264), `open_files` (lines 146, 154, 162, 169), `fatal_reason` (lines 219, 245)
+- `oxidefs-safe` (`lib.rs`) — `lock().expect("... poisoned")`, 19 sites: `SharedCell::inner` (lines 118, 152), `SafePool::inner`/`vdevs`/`datasets` (lines 229, 239, 248, 258, 271, 277, 286, 297, 309, 321), `SafeVdev::inner`/`children` (lines 439, 465, 477, 488, 502, 543), `SafeDataset::inner` (line 593)
+
+**Remaining (low-severity) issue:** ~~The `"...poisoned"` messages are misleading~~ — **resolved by the fix above**: those messages no longer exist. The cascade-failure scenario described in the original audit (poison → every subsequent lock call panics → daemon death) does **not** apply to these crates.
 
 **The only real `std::sync::Mutex` + panic-on-poison site** in the data path is `FileBlockIo::file` — see Finding #7.
 
@@ -169,7 +193,7 @@ This is in the receive-stream state machine. If a corrupted stream (byteswapped,
 
 ### 7. `FileBlockIo` Uses `std::sync::Mutex` with `.unwrap()`
 
-**Status: ✅ Fixed.** All four sites (`size` / `read` / `write` / `flush`) now recover via `lock().unwrap_or_else(|e| e.into_inner())`, as recommended; the guarded `File` is still usable after poisoning.
+**Status: ✅ Fixed.** All four sites (`size` / `read` / `write` / `flush`) now recover via `lock().unwrap_or_else(|e| e.into_inner())`, as recommended; the guarded `File` is still usable after poisoning. Line numbers below are the pre-fix locations.
 
 **Location:** `crates/oxidefs-kernel/src/blockio.rs:226,236,242,250`
 
@@ -197,7 +221,7 @@ This is the **data path** for file-backed vdevs (the `file` vdev kind). If a thr
 
 **Status: ⚠️ Partially fixed (docs only).** The inaccurate `# Panics` section of the `lock()` docs (which claimed a non-reentrancy panic that never happens) has been replaced with an accurate `# Deadlock (re-entrancy)` section plus "This method never panics." The recommended re-entrancy detection itself (per-thread flag / hierarchical lock manager) is **not implemented** and remains open.
 
-**Location:** `crates/oxidefs-kernel/src/sync.rs:555`
+**Location:** `crates/oxidefs-kernel/src/sync.rs:564`
 
 The kernel `Mutex::lock` is a spin lock. The docs say it "panics if the current thread already holds the lock (non-reentrant)," but the implementation **does not detect re-entrancy** — it just spins in a `compare_exchange_weak` loop. If a thread tries to acquire a lock it already holds, it will **spin forever** (deadlock). In the kernel, this hangs the CPU.
 
@@ -290,10 +314,12 @@ These are in the import and status paths. The two "checked non-empty" sites (lin
 2. **Convert ARC panics to errors** (Finding #2) — highest-risk panic in the data path. **✅ DONE**
 3. **Convert crypto-path `unreachable!` to errors** (Finding #3) — data-integrity critical. **✅ DONE**
 4. **Convert ZAP leaf panics to errors** (Finding #4) — reachable via corrupt disk. **✅ DONE** (lookup + `ldv`/`stv` + read path: `Error::Corrupt` propagation, cycle detection against lockups/silent re-read, `OxideResult` APIs; and the write path on a corrupt leaf — allocator, array copy/free, entry update/remove, rehash/transfer/split all fallible with cycle-safe chain walks; four regression tests)
-5. **Fix `FileBlockIo` poison-lock panics** (Finding #7, userspace-only `std::sync::Mutex`) — cascade failure risk. **✅ DONE** Finding #6 is a hygiene issue: the daemon's other `expect("...poisoned")` sites are no-ops on the infallible kernel mutex and cannot panic. **⬜ OPEN (hygiene)**
-6. **Add re-entrancy detection to the kernel `Mutex`** (Finding #8) — deadlock risk. **⚠️ PARTIAL** (false "# Panics" doc corrected; detection itself open)
-7. **Add partial-failure rollback to `Spa::create`/`Spa::import`** (Finding #9) — data-loss risk. **✅ DONE** (create path: RAII label-rollback guard; the flagged `last_mos_root` panic site in the same window de-panicked)
-8. **Remove the panicking `Pool::new`** (Finding #10) — hygiene. **✅ DONE** (`#[doc(hidden)]`)
+5. **Fix `FileBlockIo` poison-lock panics** (Finding #7, userspace-only `std::sync::Mutex`) — cascade failure risk. **✅ DONE**
+6. **Drop the no-op `expect("...poisoned")` sites** (Finding #6, hygiene) — the daemon's other `expect("...poisoned")` sites were no-ops on the infallible kernel mutex and could not panic. **✅ DONE** (all 36 no-op calls dropped; call sites now bare `.lock()`, matching `zio.rs`/`fdio.rs`; the stale `oxidefs-fuse` design comment corrected)
+7. **Add re-entrancy detection to the kernel `Mutex`** (Finding #8) — deadlock risk. **⚠️ PARTIAL** (false "# Panics" doc corrected; detection itself open)
+8. **Add partial-failure rollback to `Spa::create`/`Spa::import`** (Finding #9) — data-loss risk. **✅ DONE** (create path: RAII label-rollback guard; the flagged `last_mos_root` panic site in the same window de-panicked)
+9. **Remove the panicking `Pool::new`** (Finding #10) — hygiene. **✅ DONE** (`#[doc(hidden)]`)
+10. **De-panic the remaining data-derived length sites** (Finding #14) — ZIL replay short-record parse/name-slice + dnode bonus read/write slices. **✅ DONE** (per-type length guard in `ZfsReplay::apply` → tolerated `Error::Io`; `Objset::bonus` / `seed_dir_bonus` → `Error::Corrupt`; `Dnode::set_bonus` capped; `free_log_record` match-guards; regression test `corrupt_short_record_is_error_not_panic`)
 
 The codebase is well-architected and the error model is sound. The gap is not in the error *handling* (which is good) but in the error *containment* (panics escape) and the error *recovery* (no freeze-and-stop). Closing those two gaps would bring the codebase in line with the stated safety requirements.
 

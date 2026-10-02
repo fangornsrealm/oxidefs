@@ -39,9 +39,7 @@
 //! 1. **Safe by default.** All shared state is `Arc<Mutex<…>>`; `unsafe`
 //!    is confined to the raw-pointer / byte-slice boundary in
 //!    [`protocol`], and is annotated with `// SAFETY:` comments.
-//! 2. **No `unwrap()` in non-test code** (the only exceptions are
-//!    `expect` messages on poisoned mutexes, which is a genuine
-//!    invariant violation).
+//! 2. **No `unwrap()` in non-test code.**
 //! 3. **Error paths are uniform.** Every fallible handler returns
 //!    `OxideResult<_>`; the reply encoder translates that into the
 //!    negative-errno FUSE wire format via [`fuse_errno`].

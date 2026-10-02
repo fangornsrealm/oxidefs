@@ -714,6 +714,14 @@ impl Objset {
         let dn = self.dnodes.get(&objid).expect("dnode present").clone();
         let phys = dn.phys();
         let len = phys.dn_bonuslen as usize;
+        // A corrupt `dn_bonuslen` (a bit-flip, a torn dnode write) can exceed
+        // the bonus area; slicing `phys.bonus()[..len]` with such a value is an
+        // out-of-bounds read — a kernel oops on a storage path. Reject the
+        // record as corrupt instead (the write path already bounds it, but the
+        // value read back from disk is untrusted).
+        if len > phys.bonus().len() {
+            return Err(Error::Corrupt);
+        }
         Ok(phys.bonus()[..len].to_vec())
     }
 

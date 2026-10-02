@@ -329,7 +329,6 @@ impl CapturingLogger {
     pub fn messages(&self) -> alloc::vec::Vec<CapturedMessage> {
         self.messages
             .lock()
-            .expect("capturing logger poisoned")
             .clone()
     }
 
@@ -338,7 +337,6 @@ impl CapturingLogger {
     pub fn len(&self) -> usize {
         self.messages
             .lock()
-            .expect("capturing logger poisoned")
             .len()
     }
 
@@ -347,7 +345,6 @@ impl CapturingLogger {
     pub fn is_empty(&self) -> bool {
         self.messages
             .lock()
-            .expect("capturing logger poisoned")
             .is_empty()
     }
 
@@ -355,7 +352,6 @@ impl CapturingLogger {
     pub fn clear(&self) {
         self.messages
             .lock()
-            .expect("capturing logger poisoned")
             .clear();
     }
 }
@@ -372,7 +368,6 @@ impl KernelLogger for CapturingLogger {
         let source = if source.is_empty() { "oxidefs" } else { source };
         self.messages
             .lock()
-            .expect("capturing logger poisoned")
             .push(CapturedMessage {
                 level,
                 source: source.to_string(),

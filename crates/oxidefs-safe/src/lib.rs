@@ -115,7 +115,7 @@ impl<T> SharedCell<T> {
 
     /// Lock and get a guard.
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        self.inner.lock().expect("oxidefs-safe: mutex poisoned")
+        self.inner.lock()
     }
 
     /// Try to lock (non-blocking).
@@ -139,18 +139,11 @@ impl<T> SharedCell<T> {
     /// It is the sound alternative to the removed `get_unchecked` which
     /// had no way to return a valid `&T` from a `Mutex<T>` without
     /// holding the guard.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the mutex is poisoned.
     pub fn get_ref(&self) -> T
     where
         T: Clone,
     {
-        self.inner
-            .lock()
-            .expect("oxidefs-safe: mutex poisoned")
-            .clone()
+        self.inner.lock().clone()
     }
 }
 
@@ -226,7 +219,7 @@ impl SafePool {
     /// Lock the pool for reading/writing.
     #[must_use]
     pub fn lock(&self) -> MutexGuard<'_, Pool> {
-        self.inner.lock().expect("SafePool: mutex poisoned")
+        self.inner.lock()
     }
 
     /// Try to lock (non-blocking).
@@ -236,16 +229,13 @@ impl SafePool {
 
     /// Add a child vdev.
     pub fn add_vdev(&mut self, vdev: SafeVdev) {
-        let mut vdevs = self.vdevs.lock().expect("SafePool: vdevs mutex poisoned");
+        let mut vdevs = self.vdevs.lock();
         vdevs.push(Arc::new(vdev));
     }
 
     /// Add a child dataset.
     pub fn add_dataset(&mut self, ds: SafeDataset) {
-        let mut datasets = self
-            .datasets
-            .lock()
-            .expect("SafePool: datasets mutex poisoned");
+        let mut datasets = self.datasets.lock();
         datasets.push(Arc::new(ds));
     }
 
@@ -255,7 +245,7 @@ impl SafePool {
     /// holding an `Arc<SafePool>` can still update the vdev topology
     /// (e.g. `zpool add` / `zpool remove` in the FUSE control plane).
     pub fn replace_vdevs(&self, vdevs: Vec<Arc<SafeVdev>>) {
-        let mut list = self.vdevs.lock().expect("SafePool: vdevs mutex poisoned");
+        let mut list = self.vdevs.lock();
         *list = vdevs;
     }
 
@@ -265,25 +255,19 @@ impl SafePool {
     /// holding an `Arc<SafePool>` can still add/remove datasets
     /// (e.g. `zfs create` / `zfs destroy` in the FUSE control plane).
     pub fn replace_datasets(&self, datasets: Vec<Arc<SafeDataset>>) {
-        let mut list = self
-            .datasets
-            .lock()
-            .expect("SafePool: datasets mutex poisoned");
+        let mut list = self.datasets.lock();
         *list = datasets;
     }
 
     /// Add a vdev to the vdevs list (interior mutability, `&self`).
     pub fn push_vdev(&self, vdev: Arc<SafeVdev>) {
-        let mut vdevs = self.vdevs.lock().expect("SafePool: vdevs mutex poisoned");
+        let mut vdevs = self.vdevs.lock();
         vdevs.push(vdev);
     }
 
     /// Add a dataset to the datasets list (interior mutability, `&self`).
     pub fn push_dataset(&self, ds: Arc<SafeDataset>) {
-        let mut datasets = self
-            .datasets
-            .lock()
-            .expect("SafePool: datasets mutex poisoned");
+        let mut datasets = self.datasets.lock();
         datasets.push(ds);
     }
 
@@ -291,10 +275,7 @@ impl SafePool {
     ///
     /// Returns the removed dataset, or `None` if not found.
     pub fn remove_dataset_by_name(&self, name: &str) -> Option<Arc<SafeDataset>> {
-        let mut datasets = self
-            .datasets
-            .lock()
-            .expect("SafePool: datasets mutex poisoned");
+        let mut datasets = self.datasets.lock();
         let idx = datasets.iter().position(|d| d.name() == name)?;
         Some(datasets.remove(idx))
     }
@@ -306,7 +287,7 @@ impl SafePool {
     /// `is_empty()` all work via `Deref`.
     #[must_use]
     pub fn vdevs(&self) -> MutexGuard<'_, Vec<Arc<SafeVdev>>> {
-        self.vdevs.lock().expect("SafePool: vdevs mutex poisoned")
+        self.vdevs.lock()
     }
 
     /// Get the datasets.
@@ -316,9 +297,7 @@ impl SafePool {
     /// `is_empty()` all work via `Deref`.
     #[must_use]
     pub fn datasets(&self) -> MutexGuard<'_, Vec<Arc<SafeDataset>>> {
-        self.datasets
-            .lock()
-            .expect("SafePool: datasets mutex poisoned")
+        self.datasets.lock()
     }
 
     /// The pool name.
@@ -436,7 +415,7 @@ impl SafeVdev {
     /// Lock the vdev.
     #[must_use]
     pub fn lock(&self) -> MutexGuard<'_, Vdev> {
-        self.inner.lock().expect("SafeVdev: mutex poisoned")
+        self.inner.lock()
     }
 
     /// The vdev path.
@@ -459,10 +438,7 @@ impl SafeVdev {
 
     /// Add a child vdev.
     pub fn add_child(&mut self, child: SafeVdev) {
-        let mut children = self
-            .children
-            .lock()
-            .expect("SafeVdev: children mutex poisoned");
+        let mut children = self.children.lock();
         children.push(Arc::new(child));
     }
 
@@ -471,10 +447,7 @@ impl SafeVdev {
     /// This allows code holding an `Arc<SafeVdev>` to grow the vdev's
     /// child list (e.g. `zpool attach` in the FUSE control plane).
     pub fn push_child(&self, child: Arc<SafeVdev>) {
-        let mut children = self
-            .children
-            .lock()
-            .expect("SafeVdev: children mutex poisoned");
+        let mut children = self.children.lock();
         children.push(child);
     }
 
@@ -482,10 +455,7 @@ impl SafeVdev {
     ///
     /// Returns the removed child, or `None` if no child has that path.
     pub fn remove_child_by_path(&self, path: &str) -> Option<Arc<SafeVdev>> {
-        let mut children = self
-            .children
-            .lock()
-            .expect("SafeVdev: children mutex poisoned");
+        let mut children = self.children.lock();
         let idx = children.iter().position(|c| c.path() == path)?;
         Some(children.remove(idx))
     }
@@ -497,9 +467,7 @@ impl SafeVdev {
     /// `is_empty()` all work via `Deref`.
     #[must_use]
     pub fn children(&self) -> MutexGuard<'_, Vec<Arc<SafeVdev>>> {
-        self.children
-            .lock()
-            .expect("SafeVdev: children mutex poisoned")
+        self.children.lock()
     }
 
     /// Attempt a state transition.
@@ -537,10 +505,7 @@ impl SafeVdev {
             zv_checksum_error_count: v.stats.checksum_error_count,
             zv_correctable_error_count: v.stats.correctable_error_count,
             zv_num_children: {
-                let children = self
-                    .children
-                    .lock()
-                    .expect("SafeVdev: children mutex poisoned");
+                let children = self.children.lock();
                 children.len() as u32
             },
             zv_pad2: 0,
@@ -590,7 +555,7 @@ impl SafeDataset {
     /// Lock the dataset.
     #[must_use]
     pub fn lock(&self) -> MutexGuard<'_, Dataset> {
-        self.inner.lock().expect("SafeDataset: mutex poisoned")
+        self.inner.lock()
     }
 
     /// The dataset name.

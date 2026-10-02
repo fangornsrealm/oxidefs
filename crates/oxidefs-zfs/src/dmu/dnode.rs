@@ -613,7 +613,14 @@ impl Dnode {
     /// copies the first `min(data.len(), dn_bonuslen)` bytes).
     pub fn set_bonus(&self, data: &[u8]) {
         let mut inner = self.inner.lock();
-        let n = data.len().min(inner.phys.dn_bonuslen as usize);
+        // Bound the copy by the bonus area itself: a corrupt `dn_bonuslen`
+        // (or a caller `data` longer than the bonus) must not push `n` past
+        // the buffer, which would OOB-slice `bonus_mut()` / `data` (a kernel
+        // oops on a storage path).
+        let n = data
+            .len()
+            .min(inner.phys.dn_bonuslen as usize)
+            .min(inner.phys.bonus_mut().len());
         inner.phys.bonus_mut()[..n].copy_from_slice(&data[..n]);
         inner.dirty = true;
     }

@@ -1443,6 +1443,32 @@ struct ZfsReplay {
 
 impl ZfsReplay {
     fn apply(shared: &Shared, txtype: u64, lr: &[u8], data: Option<&[u8]>) -> OxideResult<()> {
+        // A corrupt `lrc_reclen` (a torn log write, a bit-flip) can make `lr`
+        // shorter than this record type's on-disk size: the replay walk
+        // (`zil::replay`) only guarantees the 32-byte common `Lr` header, so a
+        // record's length can land anywhere from `Lr::SIZE` up to its true
+        // per-type size. Parsing a short record (each `Lr*::from_bytes` runs
+        // `pod_from_bytes`'s `assert!(len >= size_of::<T>())`) or name-slicing
+        // it (`record_name`'s `&lr[prefix..]`) would panic — a kernel oops on a
+        // storage path. Report it as a record error instead: the walk tolerates
+        // it (C `zil_replay_error`), records the EIO, and stops the replay.
+        let min_len = match txtype {
+            TX_CREATE | TX_MKDIR => LrCreate::SIZE,
+            TX_REMOVE | TX_RMDIR => LrRemove::SIZE,
+            TX_RENAME => LrRename::SIZE,
+            TX_LINK => LrLink::SIZE,
+            TX_WRITE => LrWrite::SIZE,
+            TX_TRUNCATE => LrTruncate::SIZE,
+            TX_SETATTR => LrSetattr::SIZE,
+            _ => return Err(Error::NotSupported),
+        };
+        if lr.len() < min_len {
+            log::error!(
+                "zfs: replay: txtype {txtype} record is {} bytes, shorter than the {min_len}-byte on-disk record (corrupt log)",
+                lr.len()
+            );
+            return Err(Error::Io);
+        }
         let txg = Txg::MINIMUM;
         let mut sb = read_superblock(shared.exec.as_ref(), txg)?;
         match txtype {
@@ -2251,6 +2277,40 @@ mod tests {
         let st = zfs.getattr(zoid, TXG).unwrap();
         assert_eq!(st.st_mode & !S_IFMT, 0o600);
         assert_eq!(st.st_size, 1234);
+    }
+
+    /// A record whose `lrc_reclen` is valid against the 32-byte common header
+    /// but below its type's on-disk size (a torn log write, a bit-flip) must
+    /// be reported as a replay error — not panic. Before the guard in
+    /// `ZfsReplay::apply`, each branch parsed the short record through
+    /// `pod_from_bytes` (an `assert!(len >= size_of::<T>())`) and sliced it
+    /// for the trailing name(s) (`&lr[prefix..]`); both panicked on a short
+    /// record — a kernel oops on a storage path. The guard now turns each into
+    /// the tolerated `Error::Io` (the C `zil_replay_error` path: the walk
+    /// records the EIO and stops the replay, the open succeeds).
+    #[test]
+    fn corrupt_short_record_is_error_not_panic() {
+        let mem = fresh_mem();
+        let zfs = make_fs(mem);
+        let shared = zfs.inner.shared.as_ref();
+        // `Lr::SIZE` (32) <= len < the per-type size: the replay walk admits
+        // such a record (it only bounds-checks against the common header), so
+        // it reaches `apply` — where the pre-fix parse/name-slice would panic.
+        let short = vec![0u8; Lr::SIZE + 4]; // 36 bytes: > header (32), < every record type
+        for (txtype, type_size) in [
+            (TX_CREATE, LrCreate::SIZE),
+            (TX_REMOVE, LrRemove::SIZE),
+            (TX_RENAME, LrRename::SIZE),
+            (TX_SETATTR, LrSetattr::SIZE),
+        ] {
+            assert!(
+                short.len() < type_size,
+                "test precondition: the short record must be below the type size"
+            );
+            // Must be a tolerated error, never a panic.
+            let res = ZfsReplay::apply(shared, txtype, &short, None);
+            assert!(matches!(res, Err(Error::Io)), "txtype {txtype}");
+        }
     }
 
     #[test]

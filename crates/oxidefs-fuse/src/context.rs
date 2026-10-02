@@ -103,7 +103,7 @@ impl FuseContext {
     /// by the newly provided pool, and the new `Arc` is returned.
     pub fn register_pool(&self, pool: SafePool) -> Arc<SafePool> {
         let name = pool.name();
-        let mut pools = self.pools.lock().expect("pools lock poisoned");
+        let mut pools = self.pools.lock();
         let arc = Arc::new(pool);
         pools.insert(name, arc.clone());
         arc
@@ -112,7 +112,7 @@ impl FuseContext {
     /// Look up a pool by name.
     #[must_use]
     pub fn get_pool(&self, name: &str) -> Option<Arc<SafePool>> {
-        let pools = self.pools.lock().expect("pools lock poisoned");
+        let pools = self.pools.lock();
         pools.get(name).cloned()
     }
 
@@ -120,21 +120,21 @@ impl FuseContext {
     ///
     /// Returns the removed pool, or `None` if not found.
     pub fn remove_pool(&self, name: &str) -> Option<Arc<SafePool>> {
-        let mut pools = self.pools.lock().expect("pools lock poisoned");
+        let mut pools = self.pools.lock();
         pools.remove(name)
     }
 
     /// List all registered pool names.
     #[must_use]
     pub fn pool_names(&self) -> Vec<String> {
-        let pools = self.pools.lock().expect("pools lock poisoned");
+        let pools = self.pools.lock();
         pools.keys().cloned().collect()
     }
 
     /// Number of registered pools.
     #[must_use]
     pub fn pool_count(&self) -> usize {
-        let pools = self.pools.lock().expect("pools lock poisoned");
+        let pools = self.pools.lock();
         pools.len()
     }
 
@@ -143,7 +143,7 @@ impl FuseContext {
     /// Allocate a new file handle and register it.
     pub fn open_file(&self, dataset: Arc<SafeDataset>) -> FileId {
         let id = self.next_file_id.fetch_add(1, Ordering::SeqCst);
-        let mut files = self.open_files.lock().expect("open_files lock poisoned");
+        let mut files = self.open_files.lock();
         files.insert(id, OpenFile::new(dataset));
         id
     }
@@ -151,7 +151,7 @@ impl FuseContext {
     /// Look up an open file by handle.
     #[must_use]
     pub fn get_open_file(&self, fh: FileId) -> Option<OpenFile> {
-        let files = self.open_files.lock().expect("open_files lock poisoned");
+        let files = self.open_files.lock();
         files.get(&fh).cloned()
     }
 
@@ -159,14 +159,14 @@ impl FuseContext {
     ///
     /// Returns `true` if the handle was found and removed.
     pub fn close_file(&self, fh: FileId) -> bool {
-        let mut files = self.open_files.lock().expect("open_files lock poisoned");
+        let mut files = self.open_files.lock();
         files.remove(&fh).is_some()
     }
 
     /// Number of currently open files.
     #[must_use]
     pub fn open_file_count(&self) -> usize {
-        let files = self.open_files.lock().expect("open_files lock poisoned");
+        let files = self.open_files.lock();
         files.len()
     }
 
@@ -215,8 +215,7 @@ impl FuseContext {
         {
             let mut fatal = self
                 .fatal_reason
-                .lock()
-                .expect("fatal_reason lock poisoned");
+                .lock();
             if fatal.is_none() {
                 *fatal = Some(reason.to_string());
             }
@@ -242,7 +241,6 @@ impl FuseContext {
     pub fn fatal_reason(&self) -> Option<String> {
         self.fatal_reason
             .lock()
-            .expect("fatal_reason lock poisoned")
             .clone()
     }
 
@@ -261,7 +259,6 @@ impl FuseContext {
         let pools = self
             .pools
             .lock()
-            .expect("pools lock poisoned")
             .values()
             .cloned()
             .collect::<Vec<_>>();

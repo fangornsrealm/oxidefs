@@ -1552,6 +1552,15 @@ impl DslPool {
         let record = self.read_dnode_record(offset, txg)?;
         let mut dn = DnodePhys::from_bytes(&record);
         let bonuslen = dn.dn_bonuslen as usize;
+        // The dir record's bonus must hold exactly one `DslDirPhys` (seeded
+        // with `dn_bonuslen == DSL_DIR_PHYS_SIZE`). A corrupt `dn_bonuslen`
+        // (a bit-flip, a torn dnode write) would otherwise make the
+        // `&dn.bonus()[..bonuslen]` slice or the `copy_from_slice` below panic
+        // (an out-of-bounds read or a length-mismatched write) — a kernel oops
+        // on a storage path. Reject the record as corrupt instead.
+        if bonuslen != DSL_DIR_PHYS_SIZE {
+            return Err(Error::Corrupt);
+        }
         let mut dd = DslDirPhys::from_bytes(&dn.bonus()[..bonuslen]);
         dd.dd_used_bytes = used;
         dd.dd_compressed_bytes = used;

@@ -114,11 +114,14 @@ impl Zilog {
     /// `TX_CLONE_RANGE`.
     pub fn free_log_record(&mut self, sb: &mut DmuSuperblock, txtype: u64, lr: &[u8]) {
         match txtype {
-            TX_WRITE => {
+            // A corrupt / short `lr` can't be parsed (`LrWrite::from_bytes`
+            // asserts the record length). Skipping it leaks only the record's
+            // auxiliary block (never a panic) — the record is unrecoverable.
+            TX_WRITE if lr.len() >= LrWrite::SIZE => {
                 let lrw = LrWrite::from_bytes(lr);
                 self.free_write(sb, &lrw);
             }
-            TX_CLONE_RANGE => {
+            TX_CLONE_RANGE if lr.len() >= LrCloneRange::SIZE => {
                 let lr = LrCloneRange::from_bytes(lr);
                 self.free_clone_range(&lr);
             }
