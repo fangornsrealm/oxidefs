@@ -38,6 +38,12 @@
 #     the K8/K9 ZPL binary-compat gate, a separate effort (cf. the I01/I02
 #     self-skip in run.sh). The Rust engine's transforms are byte-pinned
 #     by the C-oracle golden vectors (layer 2) and the pipeline tests.
+#   keyfile mode (encryption keyformat=keyfile) — **not yet supported** in
+#     the Rust engine. `derive_data_key` + `wrap_key`/`unwrap_key` are
+#     byte-pinned against the C oracle (`keywrap_matches_c_oracle`), but a
+#     live `keyformat=keyfile` pool row is intentionally NOT run here
+#     (90-register §3.7, "live row only after keyfile support"). Do not add
+#     a `algs-keyfile` row until that lands.
 #
 # zstd (T4b/T4c) is implemented: the live row above proves the C side
 # accepts a `compression=zstd` pool + I/O; the Rust-side byte parity is

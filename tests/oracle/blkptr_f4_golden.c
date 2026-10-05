@@ -22,15 +22,17 @@
  *
  *     cc -O2 tests/oracle/blkptr_f4_golden.c -o /tmp/blkptr_f4 && /tmp/blkptr_f4
  *
- * Status: **standalone — not wired into `make golden`** (no Rust test
- * consumes its output yet; the fletcher-4 unit vectors in
- * `crates/oxidefs-zfs/src/chksum/mod.rs` are hand-derived). It is the
- * *reference pattern* for new C oracles in this directory (see
+ * Status: **superseded — not wired into `make golden`.** The fletcher-4
+ * vectors are now emitted by the wired `fletcher4_golden.c` (consumed by
+ * `fletcher4_matches_c_oracle` in `crates/oxidefs-zfs/src/chksum/mod.rs`);
+ * this file is kept only as the **standalone-oracle pattern** reference for
+ * new C oracles in this directory (see
  * `43_PLAN_LAYER_01_missing_algorithms.md` §6 layer 2 and
  * `63_PLAN_vdev_types.md` for the raidz-math oracle planned on this
  * pattern): mirror the C type layout, self-check against a known vector,
  * emit hex via `printf`, and let a `make golden`-style target regenerate
- * the Rust golden module from stdout.
+ * the Rust golden module from stdout. Do not delete — `63_PLAN_vdev_types.md`
+ * links to it.
  *
  * (Promoted from the repo-root temporary `_golden_gen.c`, 2026-10 cleanup.)
  */

@@ -248,7 +248,7 @@ Inherited from `31_PLAN_LAYER_01_zio.md` §0 and binding here:
 > `cryptography 50.0.1`) before pinning — the widely-cited "`cea7403d…`"
 > all-zero value is the AES-**128** case, a known misread of the GCM
 > vector tables. (2) **C-oracle golden vector** — `tests/oracle/
-> aes192_gcm_golden.c` (OpenSSL EVP, the exact OpenZFS parameter set:
+> aes_gcm_golden.c` (OpenSSL EVP, the exact OpenZFS parameter set:
 > 24-byte key, 12-byte IV, 32-byte AAD, 512-byte payload, 16-byte postfix
 > MAC) self-checks against the NIST vector before emitting, and pinned its
 > output to `tests/oracle/golden/aes192_gcm_512.hex`, consumed byte-for-byte

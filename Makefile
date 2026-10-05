@@ -24,16 +24,23 @@ check-data:
 	git diff --exit-code data/
 
 # Regenerate the C-oracle golden artifacts (43-plan §6 layer 2, §9 green gate).
-# Compiles + runs the standalone C oracles in tests/oracle/ (fletcher-2,
-# aes-192-gcm, aes-{128,192,256}-ccm — zstd parity is pinned by the
-# `zstd_oracle` integration test instead, `cargo test -p oxidefs-zfs
-# --features zstd`) and rewrites:
-#   crates/oxidefs-zfs/src/chksum/golden_vectors.rs   (the FLETCHER2_VECTORS table)
-#   tests/oracle/golden/aes192_gcm_512.hex
-#   tests/oracle/golden/ccm{128,192,256}_512.hex       (written by the C oracle)
-#   tests/oracle/golden/ccm{128,192,256}_noadad_512.hex (captured from stdout)
-# then asserts (git diff --exit-code) that the committed artifacts are current —
-# the check-data-style freshness hook. Requires gcc/cc + OpenSSL headers (-lcrypto).
+# Compiles + runs the C oracles in tests/oracle/ and rewrites the golden
+# artifacts, then asserts (git diff --exit-code) that the committed artifacts
+# are current — the check-data-style freshness hook:
+#   fletcher2_golden.c    -> golden_vectors.rs   (FLETCHER2_VECTORS table)
+#   fletcher4_golden.c    -> golden_vectors.rs   (FLETCHER4_VECTORS table)
+#   aes_gcm_golden.c      -> golden/aes{128,192,256}_gcm_512.hex
+#   ccm_golden.c          -> golden/ccm{128,192,256}_512.hex   (AAD-bound, written by the oracle)
+#                            golden/ccm{128,192,256}_noadad_512.hex (captured from stdout)
+#   zle_golden.c          -> golden/zle.txt
+#   lzjb_golden.c         -> golden/lzjb.txt
+#   gzip_golden.c         -> golden/gzip.txt
+#   hkdf_keywrap_golden.c -> golden/hkdf_keywrap.txt
+#   eck_golden.c          -> golden/eck.txt
+# zstd is intentionally NOT regenerated here: it depends on the system
+# libzstd, and the no_std zstd codec (T4b/T4c) is deferred — the
+# `zstd_oracle` integration test pins it instead (`cargo test -p oxidefs-zfs
+# --features zstd`). Requires gcc/cc + OpenSSL headers (-lcrypto).
 golden:
 	python3 tests/oracle/generate_golden.py
 	git diff --exit-code \

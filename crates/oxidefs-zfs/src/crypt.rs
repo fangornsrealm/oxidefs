@@ -1149,7 +1149,7 @@ mod tests {
 
     #[test]
     fn aes192_gcm_matches_c_oracle() {
-        // Golden vector pinned from the C oracle `tests/oracle/aes192_gcm_golden.c`
+        // Golden vector pinned from the C oracle `tests/oracle/aes_gcm_golden.c`
         // (OpenSSL EVP `EVP_aes_192_gcm` with the exact OpenZFS parameter set:
         // 24-byte key, 12-byte IV, 32-byte AAD, 16-byte postfix MAC — the
         // standard `CKM_AES_GCM` mechanism `module/icp/io/aes.c` issues),
