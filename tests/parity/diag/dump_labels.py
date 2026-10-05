@@ -2,7 +2,7 @@
 """Scratch: dump the 4 labels (uberblocks + config + rootbp target) of a
 vdev file, to diagnose C-import failures on oxide-created pools.
 
-Usage:  _scratch_dump_labels.py IMAGE [IMAGE ...]
+Usage:  dump_labels.py IMAGE [IMAGE ...]
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import os
 import struct
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # tests/parity (label_compare, nvlist_xdr)
 import label_compare as lc  # noqa: E402
 import nvlist_xdr  # noqa: E402
 

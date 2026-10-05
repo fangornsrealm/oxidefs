@@ -97,7 +97,7 @@ Inherited from `31_PLAN_LAYER_01_zio.md` §0 and binding here:
 | compress resolution + dispatch | `io/zio.rs` `compress_transform` (L584-615); codecs in `compress.rs` |
 | encrypt dispatch | `io/zio.rs` `encrypt_transform` (L863); ciphers in `crypt.rs` (`aes_gcm_encrypt/decrypt`, `ZioCrypt`, `CryptoContext`) |
 | enum value pins | `chksum/mod.rs` (values 0..14 + `Functions`=15), `compress.rs` (0..16 + `Functions`=17), `crypt.rs` |
-| golden-vector pattern | `chksum/golden_vectors.rs` (salted-edonr/skein/blake3, `*_matches_c_oracle` tests) + `_golden_gen.c` (standalone C oracle at the repo root that mirrors the C type layouts and emits hex vectors) |
+| golden-vector pattern | `chksum/golden_vectors.rs` (salted-edonr/skein/blake3, `*_matches_c_oracle` tests) + `tests/oracle/blkptr_f4_golden.c` (standalone C oracle in `tests/oracle/` that mirrors the C type layouts and emits hex vectors) |
 | parity harness | `tests/parity/` (`run.sh`, `gate2.sh`, `gate3.sh`, `pool_lifecycle.sh`, `import_export.sh`, `k4_matrix.sh`, C diagnostics `_diag_f4.c`, `_diag_lz4.c`), Makefile targets `parity*`; `tests/abi/` (golden-offset probes) |
 
 ---
@@ -195,12 +195,12 @@ Inherited from `31_PLAN_LAYER_01_zio.md` §0 and binding here:
 
 ### 1.3 Tests (parity proofs)
 
-- **C-oracle golden vectors (byte-for-byte):** extend the `_golden_gen.c`
+- **C-oracle golden vectors (byte-for-byte):** extend the `tests/oracle/blkptr_f4_golden.c`
   pattern with a fletcher-2 oracle (native + byteswap, several sizes
   incl. the trailing-partial-word case) emitting hex digests; pin the output
   in a `#[cfg(test)]` golden module next to `chksum/golden_vectors.rs`; test
   named `fletcher2_matches_c_oracle`. The oracle mirrors the `zio_cksum_t`
-  layout directly (as `_golden_gen.c` does for `blkptr_t`) so it compiles
+  layout directly (as `tests/oracle/blkptr_f4_golden.c` does for `blkptr_t`) so it compiles
   standalone with `gcc` — no kernel headers.
 - **Cross-implementation invariant — DROPPED (T1):** the original plan here
   proposed testing that the fletcher2 digest equals the first two words of
@@ -318,7 +318,7 @@ plumbing already carries generically.
   output (ciphertext ‖ tag) must match exactly. These vectors also prove the
   16/24/32-key-length axis of the `aes` crate against NIST.
 - **C-oracle golden vectors:** extend the ICP crypto oracle (pattern:
-  `_golden_gen.c`) by compiling `module/icp/io/aes.c` + the ICP AES/CTR
+  `tests/oracle/blkptr_f4_golden.c`) by compiling `module/icp/io/aes.c` + the ICP AES/CTR
   primitives with a small driver that issues `CKM_AES_GCM` with an AES-192 key
   (12-byte IV, 32-byte AAD, 16-byte MAC) — i.e. the exact parameter set the
   kernel path `module/os/linux/zfs/zio_crypt.c` uses — emitting hex
@@ -539,7 +539,7 @@ now proceed on correct foundations.
 
 **T4a tests (parity proofs):**
 - **C-oracle round-trip (C → Rust):** a standalone C oracle (the
-  `_golden_gen.c` pattern) that reproduces `zfs_zstd_compress_buf` with the
+  `tests/oracle/blkptr_f4_golden.c` pattern) that reproduces `zfs_zstd_compress_buf` with the
   system `libzstd` (`ZSTD_compress` + `ZSTD_f_zstd1_magicless`,
   `checksumFlag=0`, `contentSizeFlag=0`, header write) emits the full block
   hex; the Rust decoder must (i) return the original bytes exactly
@@ -722,7 +722,7 @@ Five layers, in increasing strength and decreasing frequency:
 | # | Layer | What it proves | Tooling |
 |---|---|---|---|
 | 1 | **Spec vectors** (NIST/CAVS for CCM/GCM; ZSTD format spec for the frame) | the cipher/codec is the standard, independent of OpenZFS | pinned hex golden vectors in `#[cfg(test)]` modules (the `chksum/golden_vectors.rs` pattern) |
-| 2 | **C-oracle golden vectors** | byte-for-byte identity with the *exact* C code the kernel loads (`module/icp` for ciphers, `zfs_fletcher.c`/`zfs_zstd.c`-equivalent logic for the rest) | standalone C oracles in the `_golden_gen.c` style (mirror the C type layouts, emit hex via `printf`), compiled with `gcc`; extend into a `tests/oracle/` directory with a `make golden` target that **regenerates** the Rust golden modules; CI hook `git diff --exit-code` after regeneration (the existing `check-data` pattern) |
+| 2 | **C-oracle golden vectors** | byte-for-byte identity with the *exact* C code the kernel loads (`module/icp` for ciphers, `zfs_fletcher.c`/`zfs_zstd.c`-equivalent logic for the rest) | standalone C oracles in the `tests/oracle/blkptr_f4_golden.c` style (mirror the C type layouts, emit hex via `printf`), compiled with `gcc`; extend into a `tests/oracle/` directory with a `make golden` target that **regenerates** the Rust golden modules; CI hook `git diff --exit-code` after regeneration (the existing `check-data` pattern) |
 | 3 | **Cross-implementation invariants** | internal consistency that survives even without the oracle (e.g. fletcher2 `(a,b)` == fletcher4's first two words; CCM ≠ GCM for identical inputs; 192-GCM key length 24) | plain unit tests |
 | 4 | **Fuzz round-trips** | no input shape breaks encode→decode or corrupts tamper detection | `proptest` (already a dev-dependency) — random sizes/payloads, bit-flips, truncation |
 | 5 | **Live-C interop (opt-in)** | the end-to-end story: OpenZFS reads what we write and vice versa, through a real pool | extend `tests/parity/run.sh` (the `make parity*` harness) with an **algorithm matrix**: for each of {fletcher2, zilog, zilog2, noparity, aes-192-gcm, aes-*-ccm, zstd}, create an OpenZFS pool with that option, write known data, and (i) read it back through the Rust engine / compare the dumped block bytes, (ii) have the Rust engine write a block and have OpenZFS read it — mirroring the existing `_diag_f4.c`/`_diag_lz4.c` diagnostic style. Requires root + the C backend, so it stays opt-in like `make parity-io`. **✅ DONE (C-side matrix + zstd row):** `tests/parity/alg_matrix.sh` (`make parity-algs`) — for each user-selectable option (fletcher2, noparity=`checksum=off`, aes-192-gcm, aes-128/192/256-ccm, **zstd=`compression=zstd`**): live OpenZFS pool created with the option → engaged asserted (`zfs`/`zpool get`) → 4 MiB urandom write/read + `cmp` through a genuine ZFS mount (k4-style preflight) → "No known data errors" → teardown. Recorded SKIPs: **zilog/zilog2/label/gang_header** are internal ZIL/label/gang-header checksums — not user-selectable (this build's `zfs set` rejects them; allowed: on\|off\|fletcher2\|fletcher4\|sha256\|sha512\|skein\|edonr\|blake3) — parity is pinned by the C-oracle golden vectors (layer 2) instead; **A→B/B→A** block-level Rust↔C exchange = the K8/K9 ZPL binary-compat gate (separate effort, cf. I01/I02 in `run.sh`); zstd byte-parity is pinned by the C-oracle round-trip test (`zstd_oracle`) + the `no_std`+`zstd` round-trip tests (T4b/T4c done) — the live row proves the C side accepts a `compression=zstd` pool. |

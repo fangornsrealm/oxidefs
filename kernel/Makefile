@@ -106,7 +106,7 @@ EXPECTED_RUSTC_VER := $(shell [ -n "$(CONFIG_RUSTC_VER)" ] && n=$(CONFIG_RUSTC_V
 # so the sub-make / rustc see `--cfg kmod_kver_major=6` — a string "6".)
 # ─────────────────────────────────────────────────────────────────────
 KMOD_CFLAGS    := -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
-KMOD_RUSTFLAGS := --cfg kmod_kver_major=$(KVER_MAJOR) --cfg kmod_kver_minor=$(KVER_MINOR)
+KMOD_RUSTFLAGS := --cfg kmod_kver_major=\"$(KVER_MAJOR)\" --cfg kmod_kver_minor=\"$(KVER_MINOR)\"
 
 # ─────────────────────────────────────────────────────────────────────
 # Help / introspection
@@ -213,7 +213,7 @@ build: prep
 	@{ \
 	log="$(MAKEFILE_DIR)/build-$(RELEASE).log"; \
 	if $(MAKE) --no-print-directory -C "$(MOD_DIR)" KDIR="$(CACHE)" RUSTC="$(RUSTC)" \
-	    RUSTFLAGS="$(KMOD_RUSTFLAGS)" OX_CFLAGS="$(KMOD_CFLAGS)" \
+	    RUSTFLAGS='$(KMOD_RUSTFLAGS)' OX_CFLAGS='$(KMOD_CFLAGS)' \
 	    all >"$$log" 2>&1; then \
 	    echo "    --> build OK (log: $$log)"; \
 	else \

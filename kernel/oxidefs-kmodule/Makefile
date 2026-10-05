@@ -22,12 +22,15 @@
 # kernel's major/minor — that is Part A's §1.2 build-system generalization.
 #
 # The cfg surface is forwarded to the kernel's *user-override* build variables:
-#   - Rust  -> RUSTFLAGS     (the kernel's Rust rule folds `RUSTFLAGS` into the
-#                            rustc invocation)
-#   - C     -> EXTRA_CFLAGS  (the standard out-of-tree user C-flag variable; the
-#                            kernel appends it, so it cannot clobber internal
+#   - Rust  -> RUSTFLAGS_MODULE  (the kernel's module rust rule folds
+#                            `RUSTFLAGS_MODULE` into the rustc invocation;
+#                            NOTE: the `RUSTFLAGS` *environment* variable is a
+#                            cargo construct — rustc itself never reads it,
+#                            which is why it must not be used for this)
+#   - C     -> EXTRA_CFLAGS  (the standard out-of-tree user C-flag variable;
+#                            the kernel appends it, so it cannot clobber internal
 #                            KBUILD_CFLAGS)
-# using the same *values* the parent computed (received as the transport vars
+# using the same *values* the parent computed (received as the transport var
 # `RUSTFLAGS` / `OX_CFLAGS`), keeping the parent the single source of truth.
 #
 # NOTE: `OX_CFLAGS` is deliberately a **non-reserved** name. See the comment on
@@ -82,7 +85,7 @@ endif
 # line). rustc sees `--cfg kmod_kver_major=6` as the string "6", matching
 # `#[cfg(kmod_kver_major = "6")]`; gcc sees `-DKMOD_KVER_MAJOR=6` as a macro.
 # ─────────────────────────────────────────────────────────────────────
-RUSTFLAGS     ?= --cfg kmod_kver_major=$(KVER_MAJOR) --cfg kmod_kver_minor=$(KVER_MINOR)
+RUSTFLAGS     ?= --cfg kmod_kver_major=\"$(KVER_MAJOR)\" --cfg kmod_kver_minor=\"$(KVER_MINOR)\"
 # The `-DKMOD_KVER_*` C surface is transported under a **non-reserved** name
 # (`OX_CFLAGS`), NOT `KBUILD_CFLAGS`: make command-line variable overrides are
 # inherited by *every* sub-make (via `MAKEOVERRIDES`), so naming it `KBUILD_CFLAGS`
@@ -94,17 +97,46 @@ RUSTFLAGS     ?= --cfg kmod_kver_major=$(KVER_MAJOR) --cfg kmod_kver_minor=$(KVE
 OX_CFLAGS ?= -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
 
 # ─────────────────────────────────────────────────────────────────────
+# E0.1 engine closure (Part B §2.1): the OxideFS `no_std` engine crates
+# compiled against this tree's prebuilt `core` rmeta by `rust/build-libs.sh`
+# (std `alloc` from rust-src + vendored serde + the `libc` errno shim +
+# `oxidefs-core`). Output lives per-tree under `rust/oxlibs-<tree>` so a
+# matrix run builds each tree's closure once and reuses it afterwards
+# (the script is idempotent: existing outputs are skipped).
+#
+# The rlibs are injected into the module's rustc invocation by *appending*
+# to `RUSTFLAGS_MODULE` (the same channel the KVER cfg surface already uses):
+# `--extern` for the crates the module may name, and the `-L` search paths
+# so `oxidefs_core`'s metadata chain (serde -> serde_core -> serde_derive
+# proc-macro, alloc) resolves without E0463.
+# ─────────────────────────────────────────────────────────────────────
+OXLDIR     := $(abspath $(PWD)/rust/oxlibs-$(notdir $(abspath $(KDIR))))
+OX_ENGINE_RUSTFLAGS := \
+    --extern oxidefs_core=$(OXLDIR)/liboxidefs_core.rlib \
+    --extern alloc=$(OXLDIR)/liballoc.rlib \
+    --extern serde=$(OXLDIR)/libserde.rlib \
+    --extern libc=$(OXLDIR)/liblibc.rlib \
+    -L $(OXLDIR) -L $(OXLDIR)/host/target/release/deps
+
+# ─────────────────────────────────────────────────────────────────────
 # Kernel out-of-tree build.
 #
-# The cfg values carry spaces, so each is quoted as a single shell word for the
-# inner `make`; the kernel build then folds them into the module compile
-# (RUSTFLAGS -> rustc, EXTRA_CFLAGS -> gcc).
+# `RUSTFLAGS_MODULE` carries `--cfg kmod_kver_*` with *string* values: rustc
+# requires cfg values to be strings, and each shell layer between this recipe
+# and rustc consumes one quote level, so the value is stored with `\"` and
+# each recipe passes it in **single quotes** (preserving the backslashes for
+# the kernel's recipe shell to turn into the literal `"` rustc wants).
+# EXTRA_CFLAGS -> gcc.
 # ─────────────────────────────────────────────────────────────────────
-.PHONY: all clean insmod rmmod
+.PHONY: all oxlibs clean insmod rmmod
 
-all:
+oxlibs:
+	@echo "== engine closure: rust/build-libs.sh against $(KDIR) -> $(OXLDIR)"
+	sh "$(PWD)/rust/build-libs.sh" "$(KDIR)" "$(OXLDIR)"
+
+all: oxlibs
 	$(MAKE) -C "$(KDIR)" M="$(PWD)" RUSTC="$(RUSTC)" \
-	    RUSTFLAGS="$(RUSTFLAGS)" EXTRA_CFLAGS="$(OX_CFLAGS)" \
+	    RUSTFLAGS_MODULE='$(RUSTFLAGS) $(OX_ENGINE_RUSTFLAGS)' EXTRA_CFLAGS='$(OX_CFLAGS)' \
 	    modules
 
 clean:

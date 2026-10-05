@@ -447,6 +447,13 @@ documents it: `Misaligned`/`OutOfRange` are bugs, `ReadOnly` a constraint,
 | E0.2 | `oxidefs-kernel` kernel backends: `BlockIo` (blockdev + file), `sync` (spin), `time`, `log`, `mem`, `fdio` | each trait has a `no_std` impl; a host `no_std` test + a blockdev round-trip (write 4 KiB to a loop, read back, `md5` equal) |
 | E0.3 | `compat` layer from §1.4 in place; `oxidefs_main.rs` fully routed through it | Gate A still green on 6.18/6.19/7.x |
 
+> **Status (2026-10):** E0.1 partially done — the `oxidefs-core` closure
+> (`alloc` + `serde_core` + `serde` + `libc` shim + host `serde_derive`) builds
+> to kernel rlibs and links into `oxidefs.ko` on 6.18.50-1-lts **and**
+> 7.2.4-arch1-2 (`make all` green; E0.1 probe runs at module init). Remaining
+> E0.1 scope: the full `oxidefs-zfs` closure (`sha2`/`aes-gcm`/`lz4_flex`/…).
+> Full record + build-system findings: §5. E0.2/E0.3 pending.
+
 **E1 — control plane over the real engine.**
 | # | Job | Done when |
 |---|---|---|
@@ -563,4 +570,97 @@ directions, which is the project's standing success criterion.
 - Running kernel `6.18.43-gentoo-dist-bin`; build tree
   `/lib/modules/6.18.43-gentoo-dist-bin/build`; system rustc `1.95.0`
   (`/usr/bin/rustc`) vs rustup `1.96.1` — E0514 requires the **distro** rustc
+
+---
+
+## 5. Session record — E0.1 (engine linkage), 2026-10
+
+**Goal:** compile the real OxideFS `no_std` engine crate (`oxidefs-core` + its
+dependency closure) as kernel rlibs against two kernel trees (**6.18.50-1-lts**
+and **7.2.4-arch1-2**), wire `oxidefs_core` into the module, and link it at
+module-init time on both.
+
+**Outcome:** `make all` GREEN on both trees (`oxidefs.ko` built; the 6.18
+`.oxidefs_main.o.cmd` shows `--cfg kmod_kver_major="6"`,
+`--cfg kmod_kver_minor="18"`, `--extern oxidefs_core=…` on the actual rustc
+line). `oxidefs_main.rs` module init runs the E0.1 probe
+(`oxidefs_core::Error::NotFound.to_errno()` logged at load). Workspace: 32 test
+binaries, 0 failures.
+
+### 5.1 Kept sources (tracked) + build layout
+
+- `kernel/oxidefs-kmodule/rust/build-libs.sh` — idempotent orchestrator, per-tree
+  output into `rust/oxlibs-<tree>/` (git-ignored): host `serde_derive` (offline
+  cargo, `RUSTC` pinned) → `liballoc` (rust-src) → vendored patched
+  `serde_core` → `serde` wrapper (two `private.rs` variants) → `libc` shim →
+  `oxidefs-core` (`feature = "no_std"`) → smoke-test crate that loads the full
+  rlib chain (errno round-trip, `DatasetStats` Debug/Display, `zfs_nicenum`).
+- `kernel/oxidefs-kmodule/rust/shims/libc/lib.rs` — 32 `errno` constants.
+- `kernel/oxidefs-kmodule/rust/vendor/{serde,serde_core}/` — vendored, `serde_core`
+  patched (§5.3).
+- Module wiring: `kmodule/Makefile` `oxlibs` target + `all: oxlibs` passing
+  `RUSTFLAGS_MODULE='$(RUSTFLAGS) $(OX_ENGINE_RUSTFLAGS)'` (`--extern
+  oxidefs_core/alloc/serde/libc` + the two `-L` paths); `kernel/Makefile`
+  `KMOD_RUSTFLAGS` with string-valued cfgs (§5.4).
+- **Dropped in cleanup** (re-derive from the `build-libs.sh` pattern when needed):
+  the `kmalloc`/`kfree` `#[global_allocator]` probe (`_alloc_probe.rs`) — Part B
+  proper still needs a real allocator (§5.6).
+
+### 5.2 Engine-crate facts + source patches
+
+Kernel `core` is built with `no_fp_fmt_parse`: **no `f32`/`f64`
+`Display`/`Debug`** (integers fine; `f64::to_bits` **is** core-available). Consequences:
+
+| Patch | What | Why |
+|---|---|---|
+| `vendor/serde_core/src/ser/fmt.rs` | `serialize_f32`/`serialize_f64` in the `Display`-based serializer now return `Err(fmt::Error)` | the generic `Display::fmt` path is unavailable for floats; the same error the other un-renderable methods (bytes/none/some/unit) already report |
+| `vendor/serde_core/src/de/mod.rs` | `Display for WithDecimalPoint` (float error message) renders the IEEE-754 bits hex via `to_bits()` (`{:#018x}`) | `f64` `Display` absent; `u64` `Display` is available, so the offending value stays identifiable |
+| `crates/oxidefs-core/src/dataset.rs` | `DatasetStats`: `#[cfg_attr(not(feature = "no_std"), derive(Debug))]` + manual `no_std` `Debug` (`compression_ratio_bits`); both `Display` impls cfg-split (std: `{:.2}` ratio; no_std: `ratio_bits={:#x}`) | float `Debug`/`Display` absent in kernel `core` |
+| `crates/oxidefs-core/src/format.rs` | `nicenum()` cfg-split: std float block + `no_std` block; integer tail extracted into testable `nicenum_int_tail()` (round-half-even matching `core`'s float formatting; finite decimal expansion — power-of-two divisor — zero-padded fractions; precision selection `digits(int_part) + 1 + prec ≤ 4`); regression test `no_std_int_tail_matches_float_rendering` (ties `x.5`, carry 9.999K→10.0K, zero-padding 7.00M, sweep below 2^53) | `zfs_nicenum` renders f64 via `Display`; kernel `core` can't — the integer path is provably equivalent to the float path |
+
+Two real bugs found while pinning the integer path: **tie-break parity must
+check the kept digit (`base*scale + frac`), not `frac` alone** (case 1023.5K→1024K),
+and the **zero-pad flag** in the format spec (`{0:01$}`, not `{0:1$}`). (Later
+during the sweep: the sweep vector `base + base/2*s/10` both overflows `u64`
+in debug builds for large `e`,`s` — fixed with `u128` intermediates — and can
+land on an even multiple of the unit — those vectors are skipped, the case
+already being pinned by the `even_multiples` test.)
+
+### 5.3 `libc` shim decision
+
+`oxidefs-core::error::from_errno`/`to_errno` do `use libc::*;` **ungated by
+`no_std`** → 32 errno constants required. The real `libc` crate **cannot** build
+for this target: rustc 1.98 rejects manual `--cfg unix`/`target_os`/`target_env`/`target_family`,
+and a modified `target.json` breaks `core` linkage. Solution: a **shim crate
+compiled with `--crate-name libc`** (`rust/shims/libc/lib.rs`), 32 constants as
+plain `i32` (Linux values, must stay in sync with `<asm/errno.h>`).
+Initially-missing `EINVAL`/`EISDIR` were the real cause of the "mystery" E0425
+errors + spurious "unused variable" match arms.
+
+### 5.4 Build-system findings (do not re-derive)
+
+| Finding | Rule |
+|---|---|
+| The `RUSTFLAGS` env var is **cargo-only — rustc never reads it** | The kernel user-override for module Rust flags is **`RUSTFLAGS_MODULE`** (kernel: `modkern_rustflags = $(KBUILD_RUSTFLAGS_MODULE) $(RUSTFLAGS_MODULE)`). The earlier `RUSTFLAGS` env plumbing in the kmodule Makefile was a **no-op** (undiscovered because `compat.rs` never used those cfgs). |
+| rustc requires `--cfg name=value` values to be **strings** | bare `--cfg kmod_kver_major=6` → "argument value must be a string"; values must arrive as `--cfg kmod_kver_major="6"` (literal quotes inside one word). |
+| Each shell layer consumes one quote level | the make value stores `"$(KVER_MAJOR)"`; recipes pass it through in **single quotes** (preserving backslashes), so the *kernel's own recipe shell* converts `\"` → `"` → rustc sees `--cfg kmod_kver_major="6"` ✓. |
+| Cargo picks `rustc` from **PATH** unless `RUSTC` is pinned | PATH rustc 1.96.1 + distro 1.98.1 → E0514-incompatible proc-macro dylibs. Pin `RUSTC=/usr/bin/rustc` for every cargo invocation (done in `build-libs.sh`). The distro rustc is the one that built the tree's `rmeta` — E0514 compares the full version string. |
+| `RUSTFLAGS` (module cfgs) leaking into `build-libs.sh`'s env | breaks cargo's rustc probe; the script `unset`s `RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS` — keep that. |
+
+### 5.5 Pitfalls (do not retry)
+
+- Building `serde_derive` with PATH cargo/rustc → E0514 (pin `RUSTC=/usr/bin/rustc`).
+- Passing module Rust flags via the `RUSTFLAGS` env → ignored by rustc; use `RUSTFLAGS_MODULE`.
+- Bare-number `--cfg` values → rejected; escaped-quoted strings surviving to the kernel's recipe shell (`\"` in the make value + single quotes in each recipe).
+- Forgetting `--crate-name` (E0519), the serde-wrapper `serde_core_private` alias line (unresolved), or the `-L "$OUT"` / `-L .../host/target/release/deps` paths (E0463) — all handled in `build-libs.sh`; don't remove.
+- Assuming kernel `core` has float `Display`/`Debug` — it does not.
+
+### 5.6 Next (E0.1 remainder → Part B proper)
+
+1. `#[global_allocator]` backed by `kmalloc`/`kfree` (the probe was dropped in
+   cleanup; re-derive from the `build-libs.sh` smoke pattern).
+2. `oxidefs-zfs` + remaining engine crates through the same `build-libs.sh`
+   pattern; external deps `sha2`/`aes-gcm`/`lz4_flex`/… need the same
+   vendor/`no_std`/shim treatment.
+3. E0.2 (`oxidefs-kernel` backends) + E0.3 (`compat` routing) per §2.9.
   that matches the tree's `rmeta` (§1.3).

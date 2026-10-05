@@ -115,7 +115,7 @@
 | Control plane — `pool_scrub`/`vdev_add`/`vdev_attach` **fakes** (K7 retires) | fakes | `oxidefs/crates/oxidefs-fuse/src/control.rs` (L459/565/587) |
 | CLI `opool create` — flags `--mirror`, `--raidz --parity 1-3`, `--log`, `--cache`, `--force`, `--size` (main.rs:86-96); **engine path (L460-516) silently ignores `--raidz`/`--log`/`--cache`** (multi-path auto-mirrors); wire path validates `VdevCreateSpec`; **no** `replace`/`attach`/`add`/`remove`/`scrub -w` verbs (K7) | parity gaps | `oxidefs/commands/opool/src/main.rs` |
 | Harness P01–P09 defined; **P10+ free** | `03_PLAN_integration_test_harness.md` §2 (L49-57) | `oxidefs/tests/parity/` |
-| C-oracle precedent — standalone golden generator (blkptr layout + fletcher4) | present — the pattern to reuse for raidz vectors | `oxidefs/_golden_gen.c` |
+| C-oracle precedent — standalone golden generator (blkptr layout + fletcher4) | present — the pattern to reuse for raidz vectors | `tests/oracle/blkptr_f4_golden.c` |
 
 **Consequence:** the identity layer (labels, config, guid-sum, import
 skeleton), the I/O substrate (ZIO, gang object model, blkptr), and the
@@ -282,7 +282,7 @@ repo*, and the acceptance test that must exist when it's done.
   - `oxidefs/crates/oxidefs-user/src/pool.rs` — `status -v` renders
     `raidz-N-M` (C label convention: parity count + vdev id).
 - **Acceptance test:** (a) **golden vectors** — a C oracle (the
-  `_golden_gen.c` pattern) compiles `vdev_raidz_math_scalar.c` and emits
+  `tests/oracle/blkptr_f4_golden.c` pattern) compiles `vdev_raidz_math_scalar.c` and emits
   `xlate` + encode/decode vectors for a fixed (ashift, dcols, ncols,
   parity) case set into `tests/parity/fixtures/`; `raidz_math.rs` unit
   tests replay them byte-exact; (b) engine-level: create
@@ -316,7 +316,7 @@ repo*, and the acceptance test that must exist when it's done.
     `include/sys/vdev_draid.h` (map table entry, config struct, the
     generated `lookup_map` table + `generate_perms` output — emit the table
     once from the C header and unit-test it against the header's text, the
-    same layout-oracle pattern as `_golden_gen.c`).
+    same layout-oracle pattern as `tests/oracle/blkptr_f4_golden.c`).
   - `oxidefs/crates/oxidefs-zfs/src/vdev/draid.rs` (rewrite the stub) —
     `draid_open` (:1525, incl. `open_spares` :1505), `map_alloc` (:1109)
     over the RAID-Z row machinery from VDEV-2 (draid rows *are* raidz rows
@@ -557,7 +557,7 @@ Every work item traces to one of these gaps. "Where" is the file/module in
 |---|--------------------------------|-------------|--------------------|--------|
 | V-D1 | **Honest import dispatch** — C `vdev_alloc` EINVAL on unknown type (`vdev.c:822-841`) | `build_node` `_ => new_disk` fallback (`spa/mod.rs:1281`) — silent misparse | `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` + `src/vdev/mod.rs` (VDEV-1) | **everything** — the data-integrity line; gates honest P10–P13 |
 | V-D2 | **Error-errno parity** — EINVAL at import, ENOTSUP on missing/hole I/O (`vdev_missing.c:71`) | `NotSupported`→EOPNOTSUPP (`oxidefs-core/src/error.rs:218`); unknown→Corrupt (EIO) | `oxidefs-core/src/error.rs` + `oxidefs-zfs/src/io/error.rs` (VDEV-1) | VDEV-1 acceptance, P13 |
-| V-D3 | **RAID-Z parity math** — `vdev_raidz_math_scalar.c` (338 L) + `vdev_raidz_xlate` (`vdev_raidz.c:4041`) | absent | new `oxidefs-zfs/src/vdev/raidz_math.rs` (+ C-oracle vectors, `_golden_gen.c` pattern) (VDEV-2) | VDEV-2, VDEV-3 (draid rows reuse it) |
+| V-D3 | **RAID-Z parity math** — `vdev_raidz_math_scalar.c` (338 L) + `vdev_raidz_xlate` (`vdev_raidz.c:4041`) | absent | new `oxidefs-zfs/src/vdev/raidz_math.rs` (+ C-oracle vectors, `tests/oracle/blkptr_f4_golden.c` pattern) (VDEV-2) | VDEV-2, VDEV-3 (draid rows reuse it) |
 | V-D4 | **RAID-Z row/gang I/O on the Zio DAG** — `vdev_raidz_map_alloc` (`:612`), read_row/read_phys_cols (`:2509/:2592`), io_done reconstruct (`:3813`) | `io/gang.rs` object model exists; parity reconstruction explicitly deferred (its header comment) | `oxidefs-zfs/src/io/gang.rs` + `src/vdev/raidz.rs` (VDEV-2) | VDEV-2, VDEV-3 |
 | V-D5 | **DRAID types** — `include/sys/vdev_draid.h` (map table, perms, config) | absent | new `oxidefs-zfs/src/vdev/draid_types.rs` (VDEV-3) | VDEV-3 |
 | V-D6 | **Per-top-vdev metaslab groups + init** — C `vdev_raidz_metaslab_init`-adjacent sizing (`vdev_metaslab_set_size`, `vdev.c:2971+`), `vdev_draid_metaslab_init` (`:1648`) | single-pool group (`metaslab/mod.rs:137`, `add_metaslab` :405) | `oxidefs-zfs/src/metaslab/` + the vdev modules (VDEV-2/3) | VDEV-2/3 (allocation on new tops) |
@@ -635,7 +635,7 @@ Every work item traces to one of these gaps. "Where" is the file/module in
 
 | Risk | Mitigation |
 |------|------------|
-| **Parity-math bit-exactness (RAID-Z)** — a hand-ported xlate/encode that drifts by one bit produces a pool C *imports* but reads wrong (silent divergence, the worst failure class) | V-D3 is oracle-verified: a C generator (the `_golden_gen.c` precedent) compiles `vdev_raidz_math_scalar.c` and emits vectors for a fixed (ashift, dcols, ncols, parity) case set; `raidz_math.rs` replays them byte-exact in unit tests *before* any vdev wiring; P10's B→A leg is the second oracle |
+| **Parity-math bit-exactness (RAID-Z)** — a hand-ported xlate/encode that drifts by one bit produces a pool C *imports* but reads wrong (silent divergence, the worst failure class) | V-D3 is oracle-verified: a C generator (the `tests/oracle/blkptr_f4_golden.c` precedent) compiles `vdev_raidz_math_scalar.c` and emits vectors for a fixed (ashift, dcols, ncols, parity) case set; `raidz_math.rs` replays them byte-exact in unit tests *before* any vdev wiring; P10's B→A leg is the second oracle |
 | **`guid_sum` on topology change** — C checks `ub_guid_sum == root vdev guid_sum` at import (`spa.c:5140-5145`); a replace/spare-in that skips the walk-up `±=` (`vdev.c:605-611`) or the top-replace `orig_guid` preservation (`:1482-1490`) breaks C import of the mutated pool | V-D8: recompute-before-uberblock-write rule in `Spa::vdev_replace`/`attach_spare`; dedicated top-replace test (old guid preserved, sum stable); the P12 B→A import *is* the oracle — a drift shows up there, not in production |
 | **DTL under-recording** (V-D7, K7's risk) — a replace that misses DTL bytes leaves the new leg permanently missing data | inherit K7's mitigations (range-set unit tests vs C `dsl_scan_need_resilver`; fresh child = full range; the P12 mid-resilver write leg pins it); VDEV-4 does not ship until V-D7 is green |
 | **DRAID scope creep** — the fork's draid has a group-expansion path (`vdev_draid_missing`/`partial`/`find_spare` interplay, `vdev_draid.c:1205-1468`) that is far larger than the MVP | MVP = the static map table (`vdev_draid_lookup_map` :545) + default config + one spare; group expansion explicitly deferred (a future VDEV-3b); acceptance tests only exercise the default map set; the `VDEV_DRAID_MAX_MAPS` (254) bound is a natural scope fence |
@@ -776,7 +776,7 @@ In-tree (verified 2026-09-25):
 - `oxidefs/commands/opool/src/main.rs` — create flags L86-96, engine
   path L460-516 (flag-ignoring — the VDEV-6 gap), wire path L519-534
 - `oxidefs/03_PLAN_integration_test_harness.md` — P01–P09 §2 (L49-57),
-  P10+ free; `oxidefs/_golden_gen.c` — the C-oracle pattern for V-D3
+  P10+ free; `tests/oracle/blkptr_f4_golden.c` — the C-oracle pattern for V-D3
 - `oxidefs/62_PLAN_K7.md` — K7-1 DTL (V-D7), K7-2 scan (V-D11), K7-5
   attach (V-D10), K7-D5 states (V-D9), K7-D3 K9-G3 gate (V-D14)
 

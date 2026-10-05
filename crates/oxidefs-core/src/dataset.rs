@@ -308,7 +308,11 @@ impl fmt::Display for DatasetState {
 ///
 /// Mirrors the stat fields in `dsl_dataset_t` and the `zfs stats`
 /// output.  All byte values are in bytes; ratios are floating-point.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+// The derived `Debug` formats `compression_ratio` (`f64`) through the float
+// `Debug` impl, which the in-kernel `core` does not provide (the kernel
+// builds with `no_fp_fmt_parse`); see the manual `no_std` `Debug` impl below.
+#[cfg_attr(not(feature = "no_std"), derive(Debug))]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DatasetStats {
     /// Total bytes used by this dataset *and* its children (snapshots,
     /// clones, child filesystems).
@@ -357,12 +361,48 @@ impl DatasetStats {
     }
 }
 
+#[cfg(not(feature = "no_std"))]
 impl fmt::Display for DatasetStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "ds stats: used={} ref={} avail={} ratio={:.2} files={}",
             self.used, self.referenced, self.available, self.compression_ratio, self.file_count
+        )
+    }
+}
+
+// `no_std` (in-kernel) implementations: the kernel `core` has no float
+// `Debug`/`Display` (`no_fp_fmt_parse`), so `compression_ratio` is rendered
+// as its IEEE-754 bit pattern (`f64::to_bits` is `core`-available).
+#[cfg(feature = "no_std")]
+impl fmt::Debug for DatasetStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatasetStats")
+            .field("used", &self.used)
+            .field("referenced", &self.referenced)
+            .field("available", &self.available)
+            .field("filesystem_size", &self.filesystem_size)
+            .field("compression_ratio_bits", &self.compression_ratio.to_bits())
+            .field("file_count", &self.file_count)
+            .field("snapshot_count", &self.snapshot_count)
+            .field("clone_count", &self.clone_count)
+            .field("last_modified", &self.last_modified)
+            .finish()
+    }
+}
+
+#[cfg(feature = "no_std")]
+impl fmt::Display for DatasetStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ds stats: used={} ref={} avail={} ratio_bits={:#x} files={}",
+            self.used,
+            self.referenced,
+            self.available,
+            self.compression_ratio.to_bits(),
+            self.file_count
         )
     }
 }

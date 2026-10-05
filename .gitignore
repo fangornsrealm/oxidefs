@@ -1,6 +1,7 @@
 .oracle/*
 target/*
 tests/parity/__pycache__
+kernel/oxidefs-kmodule/rust/*
 _*
 *~
 tests/parity/results/
@@ -11,6 +12,9 @@ tools/parity/
 kernel/build*/
 # out-of-tree module build artifacts
 kernel/oxidefs-kmodule/*.o
+# per-tree engine-rlib build products (rust/build-libs.sh; sources in
+# rust/{build-libs.sh,vendor,shims} are tracked)
+kernel/oxidefs-kmodule/rust/oxlibs-*/
 kernel/oxidefs-kmodule/*.ko
 kernel/oxidefs-kmodule/*.mod
 kernel/oxidefs-kmodule/*.mod.c

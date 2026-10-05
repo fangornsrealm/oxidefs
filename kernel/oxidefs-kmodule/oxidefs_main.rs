@@ -316,7 +316,19 @@ impl kernel::InPlaceModule for OxidefsModule {
     fn init(_module: &'static ThisModule) -> impl PinInit<Self, Error> {
         // NB: the kernel already prefixes the module name ("oxidefs:"), so
         // don't repeat it in the message.
-        oxlog!(info, "K1 skeleton module loading\n");
+        //
+        // E0.1 (Part B §2.1): the OxideFS engine core (`oxidefs_core`, built
+        // against this tree's `core` rmeta by `rust/build-libs.sh`) is linked
+        // into this module; Part B dispatches the MVP commands through it
+        // instead of the `ENOSYS` stubs. Until then this probe pins the
+        // engine's errno mapping at the module boundary and proves the rlib
+        // chain (`oxidefs_core` -> `serde` -> `serde_core` -> host
+        // `serde_derive`, `alloc`, `libc` shim) links and runs.
+        let probe = oxidefs_core::Error::NotFound.to_errno();
+        oxlog!(
+            info,
+            "K1 skeleton module loading (engine errno probe = {probe})\n"
+        );
 
         // Register the device through `compat` (the version-sensitive
         // misc-device options / `register` call is isolated there).
