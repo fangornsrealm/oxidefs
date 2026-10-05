@@ -1843,4 +1843,68 @@ mod tests {
         ];
         assert_eq!(mac, expected);
     }
+
+    // ── property tests (std-only proptest) ─────────────────────────────
+
+    mod crypt_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        // SplitMix64 — cheap deterministic pseudo-random stream.
+        fn stream(seed: u64, len: usize) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            let mut state = seed | 1;
+            for b in out.iter_mut() {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                *b = z as u8;
+            }
+            out
+        }
+
+        proptest! {
+            /// Property gate (90-register §3.6/§3.9): every implemented data
+            /// cipher (AES-128/192/256 × GCM/CCM) must encrypt → decrypt a
+            /// 1..=64 KiB payload to the identical bytes, with the on-disk
+            /// `ciphertext || mac` layout (16-byte postfix tag). The MAC
+            /// verification itself (wrong key/IV/AAD and tampered ciphertext
+            /// all → `InvalidTag`) is pinned by the unit tests above; the
+            /// exact block bytes against OpenSSL by the C-oracle golden
+            /// vectors. Capped at 64 KiB so the default 256 proptest cases
+            /// stay fast.
+            #[test]
+            fn crypt_roundtrip_proptest(variant in 0usize..=5, len in 1usize..=64 * 1024, seed in any::<u64>()) {
+                let (crypt, klen) = match variant {
+                    0 => (ZioCrypt::Aes128Gcm, 16usize),
+                    1 => (ZioCrypt::Aes192Gcm, 24usize),
+                    2 => (ZioCrypt::Aes256Gcm, 32usize),
+                    3 => (ZioCrypt::Aes128Ccm, 16usize),
+                    4 => (ZioCrypt::Aes192Ccm, 24usize),
+                    _ => (ZioCrypt::Aes256Ccm, 32usize),
+                };
+                let key = stream(seed ^ 0xA1A1_A1A1_A1A1_A1A1, klen);
+                let iv = stream(seed ^ 0xB2B2_B2B2_B2B2_B2B2, ZIO_DATA_IV_LEN);
+                let aad = stream(seed ^ 0xC3C3_C3C3_C3C3_C3C3, 32);
+                let pt = stream(seed, len);
+
+                let cipher = if crypt.is_ccm() {
+                    aes_ccm_encrypt(crypt, &key, &iv, &aad, &pt).expect("encrypt")
+                } else {
+                    aes_gcm_encrypt(crypt, &key, &iv, &aad, &pt).expect("encrypt")
+                };
+                prop_assert_eq!(cipher.len(), pt.len() + ZIO_DATA_MAC_LEN);
+                prop_assert_ne!(&cipher[..pt.len()], &pt[..], "non-trivial encryption");
+
+                let plain = if crypt.is_ccm() {
+                    aes_ccm_decrypt(crypt, &key, &iv, &aad, &cipher).expect("decrypt")
+                } else {
+                    aes_gcm_decrypt(crypt, &key, &iv, &aad, &cipher).expect("decrypt")
+                };
+                prop_assert_eq!(plain, pt);
+            }
+        }
+    }
 }
