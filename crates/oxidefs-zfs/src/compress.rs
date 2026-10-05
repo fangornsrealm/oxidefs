@@ -2594,6 +2594,84 @@ mod tests {
     }
 
     #[test]
+    fn zle_matches_c_oracle() {
+        // Golden vectors pinned from `tests/oracle/zle_golden.c` (a 1:1 port
+        // of `zfs_zle_compress_buf` / `zfs_zle_decompress_buf`,
+        // `module/zfs/zle.c`, threshold `n = 64`), regenerated with
+        // `make golden`.
+        //
+        // Parity claim (90-register §3.3): **byte-for-byte**. ZLE is fully
+        // deterministic (no Lempel table, no level tuning), so the Rust
+        // `zle_compress` output must equal the C oracle's compressed bytes
+        // exactly, and each C block must decode back to the exact input.
+        //
+        // Canonical inputs (the oracle's `build_payload` formulas, mirrored
+        // here so the two stay in sync via the golden file):
+        //   zeros_abcd      = 100 zeroes + "abcd"
+        //   zero_boundary   = 63 zeroes, 0x01, 64 zeroes
+        //   fourk_zeroheavy = 4096 bytes, byte n = (n/4) % 251 if 4 | n
+        fn zle_input(name: &str) -> Option<Vec<u8>> {
+            match name {
+                "zeros_abcd" => {
+                    let mut v = vec![0u8; 100];
+                    v.extend_from_slice(b"abcd");
+                    Some(v)
+                }
+                "zero_boundary" => {
+                    let mut v = vec![0u8; 63];
+                    v.push(0x01);
+                    v.extend(std::iter::repeat(0u8).take(64));
+                    Some(v)
+                }
+                "fourk_zeroheavy" => Some(
+                    (0..4096u32)
+                        .map(|n| if n % 4 == 0 { ((n / 4) % 251) as u8 } else { 0 })
+                        .collect(),
+                ),
+                _ => None,
+            }
+        }
+
+        let text = core::str::from_utf8(include_bytes!("../../../tests/oracle/golden/zle.txt"))
+            .expect("zle golden is UTF-8");
+        let mut vectors = 0;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut name = "";
+            let mut slen = 0usize;
+            let mut compressed: Option<Vec<u8>> = None;
+            for tok in line.split_whitespace() {
+                let (k, v) = tok.split_once('=').expect("key=value token");
+                match k {
+                    "name" => name = v,
+                    "slen" => slen = v.parse().expect("numeric slen"),
+                    "compressed" => compressed = Some(hex(v)),
+                    "stored" => panic!("zle vector `{name}` is stored=1; it must compress"),
+                    _ => {}
+                }
+            }
+            let compressed = compressed.expect("zle vector has compressed bytes");
+            let input = zle_input(name).expect("canonical zle input");
+            assert_eq!(input.len(), slen, "zle {name}: slen");
+
+            let block = zle_compress(&input).expect("zle compresses the canonical input");
+            assert_eq!(
+                block, compressed,
+                "zle {name}: compressed bytes must match the C oracle byte-for-byte"
+            );
+            assert_eq!(
+                zle_decompress(&compressed, input.len()).expect("C block decodes"),
+                input,
+                "zle {name}: C block must decode to the exact input"
+            );
+            vectors += 1;
+        }
+        assert!(vectors >= 3, "zle golden has the three canonical vectors");
+    }
+
+    #[test]
     fn zle_rejects_corrupt_block() {
         // A zero run that would overflow the logical size.
         // b = 255 → 255 - 1 + 1 = 255 zero bytes; out_len of 10 is far too
@@ -2673,6 +2751,108 @@ mod tests {
         assert_eq!(decoded, [0u8]);
     }
 
+    #[test]
+    fn lzjb_matches_c_oracle() {
+        // Golden vectors pinned from `tests/oracle/lzjb_golden.c` (a 1:1
+        // port of `zfs_lzjb_compress_buf` / `zfs_lzjb_decompress_buf`,
+        // `module/zfs/lzjb.c`), regenerated with `make golden`.
+        //
+        // Parity claim (90-register §3.4): **format + decompressed-data
+        // identity**, NOT compressed-byte equality. The on-disk token
+        // stream (copy-map groups of eight tokens, 6-bit match lengths
+        // 3..=66, 10-bit offsets) is the interop contract — the C oracle's
+        // compressed bytes must decode with the pure-Rust `lzjb_decompress`
+        // to exactly the input (the direction that must interop).
+        // Lempel-table seeding / match extension can differ by one token
+        // between a faithful port and the kernel build without changing the
+        // decoded data, so the compressed bytes are deliberately not
+        // asserted equal (cf. the parity note at the top of this module).
+        //
+        // Canonical inputs (the oracle's `build_payload` formulas, mirrored
+        // here so the two stay in sync via the golden file):
+        //   repetitive_4k = "oxidefs compression block pattern " tiled to 4096
+        //   abcabc_2k     = "abcabc" tiled to 2048
+        fn lzjb_input(name: &str) -> Option<Vec<u8>> {
+            match name {
+                "repetitive_4k" => {
+                    let unit = b"oxidefs compression block pattern ";
+                    let mut v = Vec::with_capacity(4096);
+                    while v.len() < 4096 {
+                        v.extend_from_slice(unit);
+                    }
+                    v.truncate(4096);
+                    Some(v)
+                }
+                "abcabc_2k" => {
+                    let unit = b"abcabc";
+                    let mut v = Vec::with_capacity(2048);
+                    while v.len() < 2048 {
+                        v.extend_from_slice(unit);
+                    }
+                    v.truncate(2048);
+                    Some(v)
+                }
+                _ => None,
+            }
+        }
+
+        let text = core::str::from_utf8(include_bytes!("../../../tests/oracle/golden/lzjb.txt"))
+            .expect("lzjb golden is UTF-8");
+        let mut vectors = 0;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut name = "";
+            let mut slen = 0usize;
+            let mut clen = 0usize;
+            let mut compressed: Option<Vec<u8>> = None;
+            for tok in line.split_whitespace() {
+                let (k, v) = tok.split_once('=').expect("key=value token");
+                match k {
+                    "name" => name = v,
+                    "slen" => slen = v.parse().expect("numeric slen"),
+                    "clen" => clen = v.parse().expect("numeric clen"),
+                    "compressed" => compressed = Some(hex(v)),
+                    "stored" => panic!("lzjb vector `{name}` is stored=1; it must compress"),
+                    _ => {}
+                }
+            }
+            let compressed = compressed.expect("lzjb vector has compressed bytes");
+            let input = lzjb_input(name).expect("canonical lzjb input");
+            assert_eq!(input.len(), slen, "lzjb {name}: slen");
+            assert_eq!(compressed.len(), clen, "lzjb {name}: clen");
+            // The oracle only emits a vector when the block fit the
+            // `zio_get_compression_max_size` bound (12.5% saved).
+            assert!(
+                clen <= slen - (slen >> 3),
+                "lzjb {name}: clen within the 12.5% bound"
+            );
+
+            // Decode-identity (the interop contract): the C block decodes
+            // with the Rust decoder to exactly the input.
+            assert_eq!(
+                lzjb_decompress(&compressed, input.len()).expect("C block decodes"),
+                input,
+                "lzjb {name}: C block must decode to the exact input"
+            );
+            // And the Rust encoder's own block round-trips (the encoder
+            // side of the format contract).
+            let block = lzjb_compress(&input).expect("lzjb compresses the canonical input");
+            assert!(
+                block.len() <= slen - (slen >> 3),
+                "lzjb {name}: within the bound"
+            );
+            assert_eq!(
+                lzjb_decompress(&block, input.len()).expect("our block decodes"),
+                input,
+                "lzjb {name}: our block must decode to the exact input"
+            );
+            vectors += 1;
+        }
+        assert!(vectors >= 2, "lzjb golden has the two canonical vectors");
+    }
+
     // ── gzip (pure-Rust port of `module/zfs/gzip.c`; unconditional, no_std-safe,
     //    no `flate2`) ──
 
@@ -2684,18 +2864,18 @@ mod tests {
 
     // Reference vectors: outputs of C zlib (OpenZFS's `compress2`), decoded
     // here — pinning the DEFLATE decoder against a reference implementation.
-    #[test]
-    fn gzip_decodes_c_zlib_dynamic_vector() {
-        // `b"hello hello hello hello hello hello"` at C zlib level 6.
-        let data = b"hello hello hello hello hello hello";
-        let block = hex("789ccb48cdc9c957c8c0470200eb550d19");
-        let decoded = gzip_decompress(&block, data.len()).expect("C zlib stream decodes");
-        assert_eq!(decoded, data);
-    }
-
+    // The golden file `tests/oracle/golden/gzip.txt` (regenerated by
+    // `make golden` from `tests/oracle/gzip_golden.c`) carries the same
+    // `hello6` / `a10` / `fox765` vectors; `gzip_matches_c_oracle` below
+    // consumes it.
     #[test]
     fn gzip_decodes_c_zlib_stored_vector() {
-        // `b"aaaaaaaaaa"` — a stored (uncompressed) block.
+        // `b"aaaaaaaaaa"` — a stored (uncompressed) block, the historical
+        // vector from an older zlib whose encoder chose the stored block
+        // type. Decode-only axis: the block-type choice is *not* part of
+        // the format, so the Rust encoder is not required to reproduce it
+        // (the `a10` golden in the file is this zlib's own `compress2`
+        // output); the decoder must accept the stored form.
         let data = b"aaaaaaaaaa";
         let block = hex("7801010a00f5ff6161616161616161616114e103cb");
         let decoded = gzip_decompress(&block, data.len()).expect("stored block decodes");
@@ -2703,18 +2883,95 @@ mod tests {
     }
 
     #[test]
-    fn gzip_decodes_c_zlib_large_vector() {
-        // 765 bytes of repeatable text at C zlib level 6 (dynamic Huffman).
-        let data: Vec<u8> = (0..17)
-            .flat_map(|_| b"the quick brown fox jumps over the lazy dog. ")
-            .copied()
-            .collect();
-        assert_eq!(data.len(), 765);
-        let block = hex(
-            "789c2bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb8179a38a47150f17c500d50714c7",
-        );
-        let decoded = gzip_decompress(&block, data.len()).expect("C zlib stream decodes");
-        assert_eq!(decoded, data);
+    fn gzip_matches_c_oracle() {
+        // Golden vectors pinned from `tests/oracle/gzip_golden.c` (zlib
+        // `compress2` / `uncompress` at level 6 — OpenZFS's
+        // `zfs_gzip_compress_buf` / `zfs_gzip_decompress_buf`,
+        // `module/zfs/gzip.c`), regenerated with `make golden`.
+        //
+        // Parity claim (90-register §3.5): **format + decompressed-data
+        // identity**, NOT compressed-byte equality. The on-disk block is a
+        // **zlib-format (RFC-1950)** stream — 2-byte header, DEFLATE
+        // (RFC-1951), adler-32 trailer — and the C zlib's output must
+        // decode with the pure-Rust `gzip_decompress` to exactly the input
+        // (the interop direction). C zlib's dynamic Huffman and the Rust
+        // codec's fixed Huffman / stored fallback are different encoders
+        // of the same standard (e.g. the `a10` block-type choice is
+        // zlib-version dependent), so the compressed bytes are not asserted
+        // equal (cf. the parity note at the top of this module).
+        //
+        // Canonical inputs (the oracle's `build_payload` formulas, mirrored
+        // here so the two stay in sync via the golden file):
+        //   hello6 = "hello hello hello hello hello hello"
+        //   a10    = "aaaaaaaaaa"
+        //   fox765 = 17 x "the quick brown fox jumps over the lazy dog. "
+        fn gzip_input(name: &str) -> Option<Vec<u8>> {
+            match name {
+                "hello6" => Some(b"hello hello hello hello hello hello".to_vec()),
+                "a10" => Some(b"aaaaaaaaaa".to_vec()),
+                "fox765" => {
+                    let unit = b"the quick brown fox jumps over the lazy dog. ";
+                    let mut v = Vec::with_capacity(765);
+                    for _ in 0..17 {
+                        v.extend_from_slice(unit);
+                    }
+                    v.truncate(765);
+                    Some(v)
+                }
+                _ => None,
+            }
+        }
+
+        let text = core::str::from_utf8(include_bytes!("../../../tests/oracle/golden/gzip.txt"))
+            .expect("gzip golden is UTF-8");
+        let mut vectors = 0;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut name = "";
+            let mut level = 0u8;
+            let mut slen = 0usize;
+            let mut compressed: Option<Vec<u8>> = None;
+            for tok in line.split_whitespace() {
+                let (k, v) = tok.split_once('=').expect("key=value token");
+                match k {
+                    "name" => name = v,
+                    "level" => level = v.parse().expect("numeric level"),
+                    "slen" => slen = v.parse().expect("numeric slen"),
+                    "compressed" => compressed = Some(hex(v)),
+                    _ => {}
+                }
+            }
+            let compressed = compressed.expect("gzip vector has compressed bytes");
+            let input = gzip_input(name).expect("canonical gzip input");
+            assert_eq!(input.len(), slen, "gzip {name}: slen");
+            assert_eq!(
+                level, 6,
+                "gzip {name}: the oracle level is gzip-6 (ci_level)"
+            );
+            // RFC-1950: the 2-byte zlib header (CMF 0x78 for the default
+            // 32K window).
+            assert_eq!(compressed[0], 0x78, "gzip {name}: zlib header");
+
+            // Decode-identity (the interop contract): the C zlib stream
+            // decodes with the Rust decoder to exactly the input.
+            assert_eq!(
+                gzip_decompress(&compressed, input.len()).expect("C zlib stream decodes"),
+                input,
+                "gzip {name}: C stream must decode to the exact input"
+            );
+            // And the Rust encoder's own stream round-trips at the same
+            // level (the encoder side of the format contract).
+            let block = gzip_compress(&input, level).expect("gzip compresses the canonical input");
+            assert_eq!(
+                gzip_decompress(&block, input.len()).expect("our block decodes"),
+                input,
+                "gzip {name}: our block must decode to the exact input"
+            );
+            vectors += 1;
+        }
+        assert!(vectors >= 3, "gzip golden has the three canonical vectors");
     }
 
     #[test]

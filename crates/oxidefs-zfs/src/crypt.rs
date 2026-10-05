@@ -26,6 +26,12 @@
 //! - **Key derivation** (HKDF-SHA512, HMAC-SHA512) is provided via the
 //!   `hkdf` + `hmac` + `sha2` `no_std` crates, mirroring OpenZFS
 //!   `hkdf_sha512` / `SUN_CKM_SHA512_HMAC`.
+//! - **Key wrapping** ([`wrap_key`] / [`unwrap_key`]) ports OpenZFS
+//!   `zio_crypt_key_wrap` / `zio_crypt_key_unwrap` (`module/zfs/zio_crypt.c`):
+//!   the master + HMAC key data encrypted under the wrapping key with a
+//!   12-byte IV, a 16-byte postfix MAC, and the
+//!   `LE_64(guid) ‖ [LE_64(crypt) ‖] LE_64(version)` AAD. Pinned against
+//!   `tests/oracle/hkdf_keywrap_golden.c` (90-register §3.7).
 //!
 //! ## On-disk cipher layout (AES-GCM)
 //!
@@ -807,6 +813,98 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; SHA512_HMAC_KEYLEN] {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Key wrapping (master + HMAC key data under the wrapping key)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The key-wrapping AAD for the given key-format version, exactly as
+/// OpenZFS `zio_crypt_key_wrap` / `zio_crypt_key_unwrap` build it
+/// (`module/zfs/zio_crypt.c`):
+///
+/// * version 0 (legacy format):            `LE_64(guid)` (8 bytes);
+/// * version [`ZIO_CRYPT_KEY_CURRENT_VERSION`]: `LE_64(guid) ‖ LE_64(crypt) ‖ LE_64(version)`
+///   (24 bytes).
+#[must_use]
+pub fn key_wrap_aad(crypt: ZioCrypt, version: u64, guid: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(24);
+    aad.extend_from_slice(&guid.to_le_bytes());
+    if version != 0 {
+        aad.extend_from_slice(&(crypt.as_u8() as u64).to_le_bytes());
+        aad.extend_from_slice(&version.to_le_bytes());
+    }
+    aad
+}
+
+/// Wrap a dataset's master + HMAC key data under the wrapping key — the
+/// port of OpenZFS `zio_crypt_key_wrap` (`module/zfs/zio_crypt.c`):
+/// encrypts `master_keydata(ci_keylen) ‖ hmac_keydata(SHA512_HMAC_KEYLEN)`
+/// under the wrapping key with the *dataset's* cipher, the 12-byte
+/// `WRAPPING_IV_LEN` IV, the 16-byte postfix `WRAPPING_MAC_LEN` MAC, and
+/// the [`key_wrap_aad`] associated data.
+///
+/// `wrap_key` must be `crypt.key_len()` bytes (`WRAPPING_KEY_LEN` = 32 for
+/// the AES-256 axis pinned by the oracle); `iv` [`WRAPPING_IV_LEN`] bytes;
+/// `version` 0 (legacy AAD) or [`ZIO_CRYPT_KEY_CURRENT_VERSION`].
+///
+/// Returns the on-disk shape `ciphertext || mac`.
+pub fn wrap_key(
+    wrap_key: &[u8],
+    iv: &[u8],
+    crypt: ZioCrypt,
+    version: u64,
+    guid: u64,
+    master_key: &[u8],
+    hmac_key: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if version != 0 && version != ZIO_CRYPT_KEY_CURRENT_VERSION {
+        return Err(CryptoError::Crypto);
+    }
+    let mut pt = Vec::with_capacity(master_key.len() + hmac_key.len());
+    pt.extend_from_slice(master_key);
+    pt.extend_from_slice(hmac_key);
+    let aad = key_wrap_aad(crypt, version, guid);
+    match crypt.crypt_type() {
+        ZioCryptType::Gcm => aes_gcm_encrypt(crypt, wrap_key, iv, &aad, &pt),
+        ZioCryptType::Ccm => aes_ccm_encrypt(crypt, wrap_key, iv, &aad, &pt),
+        ZioCryptType::None => Err(CryptoError::UnsupportedCipher),
+    }
+}
+
+/// Unwrap key data produced by [`wrap_key`] — the port of OpenZFS
+/// `zio_crypt_key_unwrap`: verifies the authentication tag, then splits the
+/// plaintext back into `(master_keydata, hmac_keydata)`.
+///
+/// `wrapped` is the combined `ciphertext || mac` form; a mis-sized buffer
+/// (or a tag mismatch, → [`CryptoError::InvalidTag`]) is reported.
+///
+/// OpenZFS additionally derives a fresh current data key and reinitialises
+/// the salt here (`hkdf_sha512(master, NULL, salt, key_len)`) — that state
+/// lives in the keyring layer (not yet supported; keyfile mode is future
+/// work), so this returns only the two key buffers.
+pub fn unwrap_key(
+    wrap_key: &[u8],
+    iv: &[u8],
+    crypt: ZioCrypt,
+    version: u64,
+    guid: u64,
+    wrapped: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+    if version != 0 && version != ZIO_CRYPT_KEY_CURRENT_VERSION {
+        return Err(CryptoError::Crypto);
+    }
+    let klen = crypt.key_len();
+    if klen == 0 || wrapped.len() != klen + SHA512_HMAC_KEYLEN + WRAPPING_MAC_LEN {
+        return Err(CryptoError::Crypto);
+    }
+    let aad = key_wrap_aad(crypt, version, guid);
+    let pt = match crypt.crypt_type() {
+        ZioCryptType::Gcm => aes_gcm_decrypt(crypt, wrap_key, iv, &aad, wrapped)?,
+        ZioCryptType::Ccm => aes_ccm_decrypt(crypt, wrap_key, iv, &aad, wrapped)?,
+        ZioCryptType::None => return Err(CryptoError::UnsupportedCipher),
+    };
+    Ok((pt[..klen].to_vec(), pt[klen..].to_vec()))
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Per-ZIO crypto context (the key / IV / AAD attached to a transform)
 // ─────────────────────────────────────────────────────────────────────
 
@@ -1075,6 +1173,51 @@ mod tests {
 
         let plain =
             aes_gcm_decrypt(ZioCrypt::Aes192Gcm, &key, &iv, &aad, &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn aes128_gcm_matches_c_oracle() {
+        // Golden vector pinned from the C oracle `tests/oracle/aes_gcm_golden.c`
+        // (OpenSSL EVP `EVP_aes_128_gcm` with the exact OpenZFS parameter set:
+        // 16-byte key, 12-byte IV, 32-byte AAD, 16-byte postfix MAC — the
+        // standard `CKM_AES_GCM` mechanism `module/icp/io/aes.c` issues),
+        // regenerated by `make golden` (90-register §3.6).
+        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let iv = [1u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/aes128_gcm_512.hex");
+        // `expected` = hex-decoded `ciphertext || tag` (512 + 16 bytes).
+        let expected = hex_decode(expected).expect("oracle hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_gcm_encrypt(ZioCrypt::Aes128Gcm, &key, &iv, &aad, &pt).expect("gcm encrypt");
+        assert_eq!(cipher, expected, "AES-128-GCM must match the C oracle");
+
+        let plain =
+            aes_gcm_decrypt(ZioCrypt::Aes128Gcm, &key, &iv, &aad, &expected).expect("decrypt");
+        assert_eq!(plain, pt);
+    }
+
+    #[test]
+    fn aes256_gcm_matches_c_oracle() {
+        // The 32-byte-key axis (the pool default), same canonical input.
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let iv = [1u8; 12];
+        let aad = [0xA5u8; 32];
+        let pt: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
+        let expected = include_bytes!("../../../tests/oracle/golden/aes256_gcm_512.hex");
+        let expected = hex_decode(expected).expect("oracle hex is valid and 528 bytes");
+        assert_eq!(expected.len(), 528);
+
+        let cipher =
+            aes_gcm_encrypt(ZioCrypt::Aes256Gcm, &key, &iv, &aad, &pt).expect("gcm encrypt");
+        assert_eq!(cipher, expected, "AES-256-GCM must match the C oracle");
+
+        let plain =
+            aes_gcm_decrypt(ZioCrypt::Aes256Gcm, &key, &iv, &aad, &expected).expect("decrypt");
         assert_eq!(plain, pt);
     }
 
@@ -1575,6 +1718,112 @@ mod tests {
         assert_eq!(
             derive_data_key(&master, &[1u8, 2, 3], 32).unwrap_err(),
             CryptoError::BadSalt
+        );
+    }
+
+    #[test]
+    fn derive_data_key_matches_c_oracle() {
+        // Golden vector pinned from the C oracle
+        // `tests/oracle/hkdf_keywrap_golden.c` (OpenSSL 3.x EVP_KDF HKDF,
+        // the `derive=` line), regenerated by `make golden` (90-register
+        // §3.7). Canonical inputs (pinned in the oracle header):
+        //   master = 0xa5 x 32, salt = 01..08 (8 bytes), keylen = 32 —
+        // the exact `hkdf_sha512(master, NULL, salt, key_len)` call shape
+        // OpenZFS `zio_crypt_key_init` uses.
+        let master = [0xa5u8; 32];
+        let salt = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let derived = derive_data_key(&master, &salt, 32).expect("derive");
+
+        let text = core::str::from_utf8(include_bytes!(
+            "../../../tests/oracle/golden/hkdf_keywrap.txt"
+        ))
+        .expect("hkdf golden is UTF-8");
+        let derive_line = text
+            .lines()
+            .find(|l| l.starts_with("derive="))
+            .expect("derive= line present");
+        let hex = &derive_line["derive=".len()..];
+        assert_eq!(hex.len(), 64, "derive vector is 32 bytes");
+        assert_eq!(
+            derived,
+            hex_decode(hex.as_bytes()).expect("valid hex"),
+            "derive_data_key must match the C oracle"
+        );
+    }
+
+    #[test]
+    fn keywrap_matches_c_oracle() {
+        // Golden vector pinned from the C oracle
+        // `tests/oracle/hkdf_keywrap_golden.c` (OpenSSL EVP AES-256-GCM —
+        // the exact `zio_crypt_key_wrap` AAD / plaintext layout from
+        // `module/zfs/zio_crypt.c`), regenerated by `make golden`
+        // (90-register §3.7). Canonical inputs (pinned in the oracle
+        // header):
+        //   wrap_key = 0x5a x 32 (AES-256, WRAPPING_KEY_LEN)
+        //   iv       = 0x42 x 12 (WRAPPING_IV_LEN)
+        //   guid     = 0x0102030405060708   crypt = 8 (AES_256_GCM)
+        //   version  = 1                    master = 0xa5 x 32, hmac = 0xb7 x 64
+        let wkey = [0x5au8; 32];
+        let master = [0xa5u8; 32];
+        let hmac = [0xb7u8; 64];
+
+        let text = core::str::from_utf8(include_bytes!(
+            "../../../tests/oracle/golden/hkdf_keywrap.txt"
+        ))
+        .expect("keywrap golden is UTF-8");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("keywrap "))
+            .expect("keywrap line present");
+        // keywrap iv=<24hex> aad=<48hex> pt=<192hex> ct=<192hex> mac=<32hex>
+        let fields: Vec<&str> = line.split_whitespace().skip(1).collect();
+        assert_eq!(fields.len(), 5, "keywrap line has iv/aad/pt/ct/mac");
+        let get = |i: usize| {
+            let value = fields[i]
+                .split_once('=')
+                .expect("keywrap field is key=value")
+                .1;
+            hex_decode(value.as_bytes()).expect("valid hex")
+        };
+        let iv = get(0);
+        let aad = get(1);
+        let pt = get(2);
+        let ct = get(3);
+        let mac = get(4);
+        assert_eq!(iv.len(), 12);
+        assert_eq!(aad.len(), 24);
+        assert_eq!(pt.len(), 96);
+        assert_eq!(ct.len(), 96);
+        assert_eq!(mac.len(), 16);
+
+        // The AAD the oracle recorded is exactly `LE_64(guid) ‖ LE_64(crypt) ‖
+        // LE_64(version)` — and the plaintext is `master ‖ hmac`.
+        let guid = 0x0102_0304_0506_0708u64;
+        let crypt = ZioCrypt::Aes256Gcm;
+        let version = ZIO_CRYPT_KEY_CURRENT_VERSION;
+        assert_eq!(
+            aad,
+            key_wrap_aad(crypt, version, guid),
+            "AAD layout must be LE_64(guid) ‖ LE_64(crypt) ‖ LE_64(version)"
+        );
+        let expected_pt = [&master[..], &hmac[..]].concat();
+        assert_eq!(pt, expected_pt, "plaintext is master ‖ hmac");
+
+        // The Rust wrap must reproduce the oracle's ciphertext + tag, and
+        // the unwrap must recover both key buffers (tag verified).
+        let wrapped = wrap_key(&wkey, &iv, crypt, version, guid, &master, &hmac).expect("wrap");
+        assert_eq!(
+            wrapped,
+            ct.iter().chain(mac.iter()).copied().collect::<Vec<u8>>(),
+            "wrap_key must match the C oracle byte-for-byte"
+        );
+        let (m, h) = unwrap_key(&wkey, &iv, crypt, version, guid, &wrapped).expect("unwrap");
+        assert_eq!(m, master);
+        assert_eq!(h, hmac);
+        // A wrong AAD (different guid) must fail the tag check.
+        assert_eq!(
+            unwrap_key(&wkey, &iv, crypt, version, guid.wrapping_add(1), &wrapped).unwrap_err(),
+            CryptoError::InvalidTag
         );
     }
 

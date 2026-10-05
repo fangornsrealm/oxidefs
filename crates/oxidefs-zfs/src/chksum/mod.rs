@@ -1191,6 +1191,35 @@ mod tests {
         }
     }
 
+    /// Proves the Rust **fletcher4** port is byte-for-byte identical to the
+    /// OpenZFS C reference for the golden-vector inputs (prefixes of the
+    /// shared deterministic input, incl. the trailing-partial-word cases),
+    /// in both the native and the byteswap variant. Pinned from
+    /// `tests/oracle/fletcher4_golden.c` (a 1:1 port of
+    /// `fletcher_4_scalar_native` / `fletcher_4_scalar_byteswap`,
+    /// `module/zcommon/zfs_fletcher.c`); regenerate with `make golden`.
+    #[test]
+    fn fletcher4_matches_c_oracle() {
+        use super::golden_vectors as g;
+        let input: Vec<u8> = (0..g::FLETCHER2_INPUT_LEN as u32)
+            .map(g::fletcher2_input_byte)
+            .collect();
+        for v in g::FLETCHER4_VECTORS {
+            assert_eq!(
+                fletcher4_compute(&input[..v.len]).as_bytes(),
+                v.native,
+                "fletcher4 native mismatch at len={}",
+                v.len
+            );
+            assert_eq!(
+                fletcher4_compute_byteswap(&input[..v.len]).as_bytes(),
+                v.byteswap,
+                "fletcher4 byteswap mismatch at len={}",
+                v.len
+            );
+        }
+    }
+
     #[test]
     fn zio_cksum_layout_is_32_bytes() {
         assert_eq!(core::mem::size_of::<ZioCksum>(), 32);

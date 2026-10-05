@@ -5,9 +5,10 @@ Compiles and runs the standalone C oracles in ``tests/oracle/`` and rewrites
 the Rust golden tables + the vector files from their output:
 
   * ``fletcher2_golden.c``   ->  the ``FLETCHER2_VECTORS`` table in
-      ``crates/oxidefs-zfs/src/chksum/golden_vectors.rs`` (the section
-      between the ``FLETCHER2_VECTORS`` and ``FLETCHER4_VECTORS`` markers,
-      byte-for-byte).
+      ``crates/oxidefs-zfs/src/chksum/golden_vectors.rs`` (the table itself,
+      from its marker to its closing ``];``; the static boilerplate between
+      the two tables — the f4 comment block and ``Fletcher4Vector`` struct —
+      is preserved).
   * ``fletcher4_golden.c``   ->  the ``FLETCHER4_VECTORS`` table (from the
       ``FLETCHER4_VECTORS`` marker to EOF) over the *same* shared
       deterministic input (90-register §3.1).
@@ -70,9 +71,10 @@ GOLDEN_VECTORS_RS = (
 # The markers that start the auto-generated fletcher tables in
 # golden_vectors.rs. Everything before a marker (the comment block, the
 # `FLETCHER2_INPUT_LEN` const, `fletcher2_input_byte`, the structs) is static
-# and left untouched. The f2 regen is bounded to `[F2_MARKER, F4_MARKER)` and
-# the f4 regen to `[F4_MARKER, EOF)` — regenerating one table never disturbs
-# the other.
+# and left untouched. The f2 regen is bounded to `[F2_MARKER, the table-`
+# closing `];`]` and the f4 regen to `[F4_MARKER, EOF)` — regenerating one
+# table never disturbs the other, nor the static boilerplate (the f4 comment
+# block + `Fletcher4Vector` struct) that sits between the two tables.
 F2_MARKER = "pub const FLETCHER2_VECTORS: &[Fletcher2Vector] = &["
 F4_MARKER = "pub const FLETCHER4_VECTORS: &[Fletcher4Vector] = &["
 
@@ -171,10 +173,17 @@ def golden_vector_section() -> tuple[int, int]:
 
 def regen_fletcher2(stdout: str) -> int:
     vecs = parse_fletcher(stdout)
-    i2, i4 = golden_vector_section()
+    i2, _ = golden_vector_section()  # sanity: both markers present, f2 first
     content = GOLDEN_VECTORS_RS.read_text()
+    # Bound the rewrite to the f2 table itself: from the marker to its
+    # closing `];`]` line. The region between the f2 table and the F4 marker
+    # (the f4 comment block + `Fletcher4Vector` struct) is static boilerplate
+    # and must survive an f2 regen. (`"\n];\n"` is 4 chars, so the preserved
+    # tail starts at `end + 4` — one more and every run would eat the first
+    # character of the following line.)
+    end = content.index("\n];\n", i2)
     GOLDEN_VECTORS_RS.write_text(
-        content[:i2] + F2_MARKER + "\n" + table_body("Fletcher2Vector", vecs) + content[i4:]
+        content[:i2] + F2_MARKER + "\n" + table_body("Fletcher2Vector", vecs) + content[end + 4 :]
     )
     return len(vecs)
 

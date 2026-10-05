@@ -796,6 +796,33 @@ pub const FLETCHER2_VECTORS: &[Fletcher2Vector] = &[
         ],
     },
 ];
+
+// ─────────────────────────────────────────────────────────────────────
+// fletcher-4 golden vectors (T1) — AUTO-GENERATED from the standalone C
+// oracle tests/oracle/fletcher4_golden.c (a 1:1 port of
+// `fletcher_4_scalar_native` / `fletcher_4_scalar_byteswap`,
+// `module/zcommon/zfs_fletcher.c`) over prefixes of the *same* shared
+// fletcher-2 input ([`fletcher2_input_byte`] / [`FLETCHER2_INPUT_LEN`];
+// 90-register §3.1). Regenerate with:
+//
+//     gcc -std=c11 -Wall -Wextra -Werror tests/oracle/fletcher4_golden.c \
+//         -o /tmp/fletcher4_golden
+//     /tmp/fletcher4_golden
+//
+// The digests are the `zio_cksum_t` words { a, b, c, d } in their
+// on-disk (little-endian) byte order (32 bytes each).
+// ─────────────────────────────────────────────────────────────────────
+
+/// One fletcher-4 golden vector over the first `len` bytes of the input.
+pub struct Fletcher4Vector {
+    /// Input prefix length, in bytes.
+    pub len: usize,
+    /// Native (little-endian-word) digest, 32 on-disk bytes.
+    pub native: [u8; 32],
+    /// Byteswap (big-endian-word) digest, 32 on-disk bytes.
+    pub byteswap: [u8; 32],
+}
+
 pub const FLETCHER4_VECTORS: &[Fletcher4Vector] = &[
     Fletcher4Vector {
         len: 0,
