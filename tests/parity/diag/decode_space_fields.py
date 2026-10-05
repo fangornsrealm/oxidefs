@@ -19,7 +19,7 @@ ONES = 0xFFFFFFFFFFFFFFFF
 def q(buf: bytes, off: int) -> int | None:
     if off + 8 <= len(buf):
         return struct.unpack_from("<Q", buf, off)[0]
-    return None/home/alexander/zfs/oxidefs/90_MISSING_TESTS.md
+    return None
 
 
 def fmt(v: int | None) -> str:
