@@ -22,6 +22,8 @@ use super::buf::ZioBuf;
 use super::error::ZioError;
 use super::types::{ZioFlags, ZioPriority, ZioType};
 use super::zio::{TransformDir, Zio, ZioTransform};
+use crate::compress::zio_decompress_data;
+use crate::ddt::Ddt;
 
 /// Create a **root** ZIO — a `NULL` batch container you attach children to and
 /// await synchronously (a ZIO with no parent; see the plan §4.1 root rule).
@@ -84,20 +86,159 @@ pub fn zio_write_phys(txg: Txg, priority: ZioPriority, offset: u64, size: u64) -
     zio
 }
 
-/// Override the block pointer of an existing **write** ZIO with `bp`
-/// (OpenZFS `zio_write_override`, the `io_bp_override` assignment): the write
-/// goes to the given location rather than an allocated one. Panics unless
-/// `zio` is a `WRITE` (the C `ASSERT(zio->io_type == ZIO_TYPE_WRITE)`).
+/// Override the block pointer of an existing **write** ZIO with `bp`, and
+/// pin the per-ZIO property block (OpenZFS `zio_write_override`,
+/// `module/zfs/zio.c` L1399): the write goes to the given location rather
+/// than an allocated one (`zio->io_bp_override = bp`), and the `zio_prop_t`
+/// dedup aspects are reset to match the override.
 ///
-/// The `copies` / `gang_copies` / `nopwrite` / `brtwrite` aspects of the C
-/// entry point ride with the deferred DDT/gang surface (§2) and are not part
-/// of this reference port.
-pub fn zio_write_override(zio: &Zio, bp: &BlkPtr) {
+/// Panics unless `zio` is a `WRITE` (the C `ASSERT(zio->io_type ==
+/// ZIO_TYPE_WRITE)`) and `brtwrite` / `nopwrite` are not both set (the C
+/// `ASSERT(!brtwrite || !nopwrite)` — the two are mutually exclusive).
+///
+/// `nopwrite` clears the block's dedup aspect (`zp_dedup = nopwrite ?
+/// B_FALSE : zp_dedup` — "keeping in mind that nopwrite and dedup are
+/// mutually exclusive", the C comment); every other property is preserved,
+/// matching the C resets one-for-one.
+pub fn zio_write_override(
+    zio: &Zio,
+    bp: &BlkPtr,
+    copies: i32,
+    gang_copies: i32,
+    nopwrite: bool,
+    brtwrite: bool,
+) {
     assert!(
         zio.op() == ZioType::Write,
         "zio_write_override: zio must be a WRITE"
     );
+    assert!(
+        !brtwrite || !nopwrite,
+        "zio_write_override: brtwrite and nopwrite are mutually exclusive"
+    );
+    let mut prop = zio.prop();
+    prop.dedup = !nopwrite && prop.dedup;
+    prop.nopwrite = nopwrite;
+    prop.brtwrite = brtwrite;
+    prop.copies = copies;
+    prop.gang_copies = gang_copies;
+    zio.set_prop(prop);
     zio.set_bp(*bp);
+}
+
+/// The decompression stage entry point (OpenZFS `zio_decompress`,
+/// `module/zfs/zio.c` L555): decompress `zio`'s data buffer (a stored,
+/// compressed block) to its logical `size`, returning the decompressed data.
+///
+/// C semantics preserved:
+///
+/// - the stage is **inert** when the ZIO already carries a stage error
+///   (`if (zio->io_error == 0)`); the recorded error is returned as-is;
+/// - a non-decompressible algorithm (`off` / `inherit` / `on` / `empty` —
+///   the C table rows with a NULL decompressor, `EINVAL`) or a corrupt
+///   frame (`EIO`) both record **`EIO`** on the ZIO
+///   (`zio->io_error = SET_ERROR(EIO)`) — in this port [`ZioError::Io`],
+///   which [`Zio::error`] then reports.
+///
+/// Returns the decompressed data as a fresh [`ZioBuf`] (C hands the stage a
+/// caller-supplied destination buffer; the port returns it instead).
+pub fn zio_decompress(zio: &Zio, size: u64) -> Result<ZioBuf, ZioError> {
+    // C: `if (zio->io_error == 0)` — an already-failed stage is inert
+    // (the recorded error is preserved, not clobbered).
+    let existing = zio.error();
+    if !existing.is_ok() {
+        return Err(existing);
+    }
+    // NB: `bp()` and `data_slice()` each lock-then-release their own mutex
+    // (the kernel `Mutex` is a non-reentrant spinlock); the values are
+    // copied out before the codec runs.
+    let compress = match zio.bp().compress_typed() {
+        Some(c) => c,
+        // Unknown compression value — the C `c >= ZIO_COMPRESS_FUNCTIONS`
+        // check → `EINVAL` → `EIO`.
+        None => {
+            zio.set_error(ZioError::Io);
+            return Err(ZioError::Io);
+        }
+    };
+    let block = zio.data_slice();
+    match zio_decompress_data(compress, &block, size as usize) {
+        Ok(data) => Ok(ZioBuf::from_vec(data)),
+        // C: `if (ret != 0) zio->io_error = SET_ERROR(EIO);`
+        Err(e) => {
+            zio.set_error(ZioError::Io);
+            Err(e)
+        }
+    }
+}
+
+/// The outcome of the DDT write stage ([`zio_dedup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZioDedup {
+    /// The block is **not** deduplicated (a DDT miss, or dedup was not
+    /// enabled for it): the caller performs a normal (allocating) write.
+    Miss,
+    /// The block is **already stored** (a DDT hit): the ZIO's block pointer
+    /// now carries the stored entry's DVAs (`bp.dedup` stays set) and the
+    /// caller writes nothing — the data is already on disk.
+    Hit,
+}
+
+/// The DDT write stage (OpenZFS `zio_ddt_write`, `module/zfs/zio.c`):
+/// for a WRITE whose block pointer carries the dedup flag, look the block
+/// up in the dedup table —
+///
+/// - **miss**: dedup is disabled for the write (`zp->zp_dedup = B_FALSE`)
+///   and the block's dedup flag is cleared (`BP_SET_DEDUP(bp, B_FALSE)`);
+///   the caller proceeds as a normal write. The new block's entry is
+///   inserted when it is freed ([`Ddt::insert`]).
+/// - **hit**: the stored entry's DVAs are copied into the block pointer
+///   (the C `ddt_bp_fill` core) and the caller skips the write — the data
+///   is already on disk.
+///
+/// The read side is transparent: a deduplicated block reads from the DVAs
+/// in its block pointer like any other block ([`Ddt::lookup`] with
+/// `verify` cross-checks the entry's DVAs for a stale generation).
+///
+/// Panics unless `zio` is a `WRITE` (the C stage only runs in the write
+/// pipeline) and `bp.dedup` is set (the C `ASSERT(BP_GET_DEDUP(bp))`).
+pub fn zio_dedup(zio: &Zio, ddt: &Ddt) -> ZioDedup {
+    assert!(zio.op() == ZioType::Write, "zio_dedup: zio must be a WRITE");
+    // C `ASSERT(BP_GET_DEDUP(bp))` — the stage is only installed for dedup
+    // blocks (C `zio_write_bp_init` pushes it on `BP_GET_DEDUP(bp)`).
+    let bp = zio.bp();
+    assert!(bp.dedup, "zio_dedup: the block pointer has no dedup flag");
+    // C `zp->zp_dedup` — dedup not enabled for this block: no DDT
+    // involvement at all (the write goes out as a normal write).
+    if !zio.prop().dedup {
+        return ZioDedup::Miss;
+    }
+    // `ddt_lookup(ddt, bp, B_FALSE)` — no DVA verification on the write
+    // path (the DVAs here can only have come from an override).
+    match ddt.lookup(&bp, false) {
+        // C miss path: `zp->zp_dedup = B_FALSE; BP_SET_DEDUP(bp, B_FALSE);`
+        None => {
+            let mut prop = zio.prop();
+            prop.dedup = false;
+            zio.set_prop(prop);
+            let mut bp = zio.bp();
+            bp.dedup = false;
+            zio.set_bp(bp);
+            ZioDedup::Miss
+        }
+        // C hit path (`ddt_bp_fill` core): the entry's DVAs fill the block
+        // pointer and the write is skipped.
+        Some(entry) => {
+            let ndvas = entry.ndvas().min(3) as usize;
+            let mut bp = zio.bp();
+            for i in 0..ndvas {
+                bp.blk_dva[i] = entry.dvas[i];
+            }
+            bp.dedup = true;
+            zio.set_bp(bp);
+            ZioDedup::Hit
+        }
+    }
 }
 
 /// Create a **free** ZIO (release space) covering `size` bytes at `offset`.
@@ -188,6 +329,7 @@ mod tests {
     use super::*;
     use crate::chksum::ZioChecksum;
     use crate::io::blkptr::BlkPtr;
+    use crate::io::types::ZioProp;
     use crate::io::zio::BlockIoExecutor;
     use oxidefs_kernel::blockio::{BlockIo, BlockIoError};
 
@@ -400,7 +542,7 @@ mod tests {
         let w = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
         let mut bp = BlkPtr::ZERO;
         bp.checksum = crate::chksum::ZioChecksum::Fletcher4.as_u8();
-        zio_write_override(&w, &bp);
+        zio_write_override(&w, &bp, 1, 0, false, false);
         assert_eq!(w.bp(), bp);
     }
 
@@ -408,7 +550,245 @@ mod tests {
     #[should_panic(expected = "zio must be a WRITE")]
     fn write_override_requires_a_write_zio() {
         let r = zio_read(Txg::from_u64(1), ZioPriority::SyncRead, 0, 512);
-        zio_write_override(&r, &BlkPtr::ZERO);
+        zio_write_override(&r, &BlkPtr::ZERO, 1, 0, false, false);
+    }
+
+    fn override_bp() -> BlkPtr {
+        let mut bp = BlkPtr::ZERO;
+        bp.lsize = 512;
+        bp.psize = 512;
+        bp.checksum = crate::chksum::ZioChecksum::Fletcher4.as_u8();
+        bp
+    }
+
+    #[test]
+    fn write_override_pins_props_and_blkptr() {
+        let w = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        let mut prop = ZioProp::default();
+        prop.dedup = true;
+        prop.copies = 1;
+        w.set_prop(prop);
+        zio_write_override(&w, &override_bp(), 2, 1, false, true);
+        let p = w.prop();
+        assert!(p.dedup, "dedup is preserved unless nopwrite clears it");
+        assert!(!p.nopwrite);
+        assert!(p.brtwrite);
+        assert_eq!(p.copies, 2);
+        assert_eq!(p.gang_copies, 1);
+        assert_eq!(w.bp().lsize, 512);
+        assert_eq!(w.bp().psize, 512);
+    }
+
+    #[test]
+    fn write_override_nopwrite_clears_dedup() {
+        let w = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        let mut prop = ZioProp::default();
+        prop.dedup = true;
+        w.set_prop(prop);
+        zio_write_override(&w, &override_bp(), 1, 0, true, false);
+        let p = w.prop();
+        assert!(!p.dedup, "C: zp_dedup = B_FALSE when nopwrite");
+        assert!(p.nopwrite);
+        assert!(!p.brtwrite);
+    }
+
+    #[test]
+    #[should_panic(expected = "mutually exclusive")]
+    fn write_override_rejects_brtwrite_and_nopwrite() {
+        let w = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        zio_write_override(&w, &BlkPtr::ZERO, 1, 0, true, true);
+    }
+
+    // -- zio_decompress (the named stage entry point) --------------------
+
+    /// A payload that compresses well under **every** implemented algorithm
+    /// (runs of zeros — zle's home turf — alternating with a repeated 8-byte
+    /// pattern — the LZ family's home turf), each saving far more than the
+    /// 12.5% threshold, so the Apply path stores the compressed form.
+    fn compressible_block(len: usize) -> Vec<u8> {
+        let pat = b"OxidFS\x01";
+        let mut v = Vec::with_capacity(len);
+        while v.len() < len {
+            v.extend_from_slice(&[0u8; 256]);
+            v.extend_from_slice(&pat.repeat(16));
+        }
+        v.truncate(len);
+        v
+    }
+
+    /// Build a write ZIO with `data` as the logical payload and the
+    /// compress transform applied, so `bp.compress` / `bp.lsize` /
+    /// `bp.psize` and the compressed block are exactly as the read stage
+    /// sees them.
+    fn compressed_zio(data: &[u8], compress: crate::compress::ZioCompress) -> Arc<Zio> {
+        let z = zio_write(
+            Txg::from_u64(1),
+            ZioPriority::SyncWrite,
+            0,
+            data.len() as u64,
+        );
+        let mut bp = BlkPtr::ZERO;
+        bp.compress = compress.as_u8();
+        z.set_bp(bp);
+        z.set_data(data);
+        zio_push_transform(&z, ZioTransform::Compress);
+        assert_eq!(z.pop_transforms(TransformDir::Apply), ZioError::Ok);
+        assert_eq!(
+            z.bp().compress,
+            compress.as_u8(),
+            "the stored form is compressed"
+        );
+        z
+    }
+
+    #[test]
+    fn zio_decompress_roundtrips_each_algorithm() {
+        let data = compressible_block(8 * 1024);
+        for compress in [
+            crate::compress::ZioCompress::Lz4,
+            crate::compress::ZioCompress::Zle,
+            crate::compress::ZioCompress::Lzjb,
+            crate::compress::ZioCompress::Gzip6,
+        ] {
+            let z = compressed_zio(&data, compress);
+            let out = zio_decompress(&z, z.bp().lsize).expect("decompress");
+            assert_eq!(out.as_flat(), data, "algorithm {compress:?}");
+            assert_eq!(z.error(), ZioError::Ok, "no stage error on success");
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zio_decompress_roundtrips_zstd() {
+        let data = compressible_block(8 * 1024);
+        let z = compressed_zio(&data, crate::compress::ZioCompress::Zstd);
+        let out = zio_decompress(&z, z.bp().lsize).expect("decompress");
+        assert_eq!(out.as_flat(), data);
+    }
+
+    #[test]
+    fn zio_decompress_rejects_uncompressed_block_and_records_io() {
+        // C table: `uncompressed` (Off) carries a NULL decompressor →
+        // EINVAL → the stage records EIO (`ZioError::Io`).
+        let z = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        let mut bp = BlkPtr::ZERO;
+        bp.compress = crate::compress::ZioCompress::Off.as_u8();
+        z.set_bp(bp);
+        z.set_data(&[0u8; 512]);
+        let err = zio_decompress(&z, 512).expect_err("Off has no decompressor");
+        assert_eq!(err, ZioError::Io);
+        assert_eq!(z.error(), ZioError::Io, "C: zio->io_error = SET_ERROR(EIO)");
+    }
+
+    #[test]
+    fn zio_decompress_corrupt_block_is_io_and_recorded() {
+        let data = compressible_block(8 * 1024);
+        let z = compressed_zio(&data, crate::compress::ZioCompress::Lz4);
+        // Corrupt a byte inside the compressed frame.
+        let mut block = z.data_slice();
+        block[4] ^= 0xFF;
+        z.set_data(&block);
+        let err = zio_decompress(&z, z.bp().lsize).expect_err("corrupt frame");
+        assert_eq!(err, ZioError::Io);
+        assert_eq!(z.error(), ZioError::Io, "C: zio->io_error = SET_ERROR(EIO)");
+    }
+
+    #[test]
+    fn zio_decompress_is_inert_when_the_zio_already_failed() {
+        // C: `if (zio->io_error == 0)` — the recorded stage error is
+        // preserved, not clobbered.
+        let z = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        z.set_error(ZioError::BadChecksum);
+        let err = zio_decompress(&z, 512).expect_err("inert stage");
+        assert_eq!(err, ZioError::BadChecksum);
+        assert_eq!(z.error(), ZioError::BadChecksum);
+    }
+
+    // -- zio_dedup (the DDT write stage) ---------------------------------
+
+    fn dedup_key_bp(cksum: crate::chksum::ZioCksum) -> BlkPtr {
+        let mut bp = BlkPtr::ZERO;
+        bp.lsize = 512;
+        bp.psize = 512;
+        bp.checksum = crate::chksum::ZioChecksum::Fletcher4.as_u8();
+        bp.cksum = cksum;
+        bp.dedup = true;
+        bp
+    }
+
+    fn dedup_prop_enabled() -> ZioProp {
+        let mut p = ZioProp::default();
+        p.dedup = true;
+        p
+    }
+
+    #[test]
+    fn zio_dedup_miss_then_hit_flow() {
+        use crate::ddt::{Ddt, DdtInsert};
+        let mut ddt = Ddt::new();
+        let cksum = crate::chksum::ZioCksum::ZERO;
+
+        // 1. First writer: the table is empty → miss → normal write.
+        let w1 = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        w1.set_bp(dedup_key_bp(cksum));
+        w1.set_prop(dedup_prop_enabled());
+        assert_eq!(zio_dedup(&w1, &ddt), ZioDedup::Miss);
+        assert!(!w1.prop().dedup, "C: zp_dedup = B_FALSE on a miss");
+        assert!(!w1.bp().dedup, "C: BP_SET_DEDUP(bp, B_FALSE) on a miss");
+
+        // After the (normal) write lands, the entry is inserted at free.
+        let mut written = w1.bp();
+        written.blk_dva[0] = crate::io::blkptr::Dva {
+            asize: 512,
+            vdev: 1,
+            offset: 0x1000,
+            gang: false,
+        };
+        assert_eq!(ddt.insert(&written), DdtInsert::New);
+
+        // 2. Second writer of the same data: hit → the entry's DVAs are
+        // copied into the block pointer and the write is skipped.
+        let w2 = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        w2.set_bp(dedup_key_bp(cksum));
+        w2.set_prop(dedup_prop_enabled());
+        assert_eq!(zio_dedup(&w2, &ddt), ZioDedup::Hit);
+        assert!(w2.bp().dedup, "the hit keeps the dedup flag set");
+        assert_eq!(
+            w2.bp().blk_dva[0],
+            written.blk_dva[0],
+            "the entry's DVA fills the bp"
+        );
+    }
+
+    #[test]
+    fn zio_dedup_disabled_is_a_miss_without_ddt_touch() {
+        use crate::ddt::Ddt;
+        let ddt = Ddt::new();
+        let w = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        w.set_bp(dedup_key_bp(crate::chksum::ZioCksum::ZERO));
+        w.set_prop(ZioProp::default()); // zp_dedup == false
+        assert_eq!(zio_dedup(&w, &ddt), ZioDedup::Miss);
+        assert!(ddt.is_empty(), "no DDT involvement when dedup is disabled");
+        assert!(!w.prop().dedup);
+        assert!(w.bp().dedup, "the block pointer is left untouched");
+    }
+
+    #[test]
+    #[should_panic(expected = "zio_dedup: zio must be a WRITE")]
+    fn zio_dedup_requires_a_write_zio() {
+        let r = zio_read(Txg::from_u64(1), ZioPriority::SyncRead, 0, 512);
+        r.set_bp(dedup_key_bp(crate::chksum::ZioCksum::ZERO));
+        zio_dedup(&r, &crate::ddt::Ddt::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "dedup flag")]
+    fn zio_dedup_requires_a_dedup_block() {
+        let w = zio_write(Txg::from_u64(1), ZioPriority::SyncWrite, 0, 512);
+        let mut bp = dedup_key_bp(crate::chksum::ZioCksum::ZERO);
+        bp.dedup = false;
+        w.set_bp(bp);
+        zio_dedup(&w, &crate::ddt::Ddt::new());
     }
 
     #[test]

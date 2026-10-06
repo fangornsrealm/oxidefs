@@ -56,7 +56,7 @@ the **ABI-hardening table test** and the **later SPA interop gate**.
 | `zio_read/write/free/free_sync/claim/rewrite/root/null` | implement | implemented | ✅ |
 | `zio_subblock` | implement | implemented | ✅ |
 | `zio_push_transform` / `zio_pop_transforms` | implement | implemented | ✅ |
-| `zio_read_phys` / `zio_write_phys` / `zio_write_override` | in port list | implemented (write_override minimal: blkptr override only) | ✅ |
+| `zio_read_phys` / `zio_write_phys` / `zio_write_override` | in port list | implemented (full `write_override`: blkptr override + `ZioProp` copies/nopwrite/brtwrite pinning, R11) | ✅ |
 | `zio_add_child_first` / `zio_remove_child` / `zio_walk_*` / `zio_unique_parent` | in port list | implemented (bidirectional `zio_link_t` parent/child links) | ✅ |
 | `no_std` build | required | works (`--features no_std`), warning-clean (R10 done) | ✅ |
 | unit + doc tests | green gate | 160 + 2 (zfs), all pass; +3 kernel `Waiter` tests | ✅ |
@@ -207,14 +207,14 @@ The **status** column records what is shipped today.
 |---|---|---|---|
 | `zio_t` request object: state, flags, priority, error, callback, private | ✅ | Gang I/O (`zio_gang_*`) — multi-copy/raidz-style grouped writes | ✅ (R8) |
 | Parent/child DAG: `add_child`/`add_child_first`/`remove_child`, `walk_parents`/`walk_children`/`unique_parent`, `wait` (execute), `notify` (complete), `inherit_child_errors` | ✅ | `zio_gang_clone` / gang read-repair (raidz only) | ➖ |
-| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` / `zio_read_phys` / `zio_write_phys` / `zio_write_override` (minimal) | ✅ | full `zio_write_override` (copies/nopwrite/gang aspects) — DDT core now landed (R8); the override write path is next | ⏳ |
+| `zio_read` / `zio_write` / `zio_rewrite` / `zio_free` / `zio_free_sync` / `zio_claim` / `zio_read_phys` / `zio_write_phys` / `zio_write_override` (full) | ✅ | full `zio_write_override` (copies/nopwrite/gang aspects) — DDT core landed (R8); the override write path (`ZioProp` pinning) landed (R11) | ✅ (R11) |
 | Buffer: `zio_buf_alloc/free`, `ZioBuf` (contig + multi-segment), data copy-out | ✅ | `abd_t` multi-segment (contig + non-contig) — implemented (R8, `ZioBuf::connect`/`split`) | ✅ (R8) |
 | Checksum: **fletcher4 + sha256 + sha512 implemented**; full `ZIO_CHECKSUM_*` surface known | ✅ | skein / edonr / blake3 / fletcher4a — recognized, **rejected** (no byte-compatible `no_std` crate yet) | ⏳ |
 | Compress: **lz4 + zstd + zle + lzjb + gzip implemented** (zstd behind the std-only `zstd` feature; zle/lzjb/gzip pure-Rust, `no_std`-safe); full `zio_compress` surface known | ✅ | (none — all five algorithms accepted) | — |
 | Encrypt: **AES-128/192/256-GCM + AES-128/192/256-CCM primitives + HKDF/HMAC implemented** (AES-192 via the generic `AesGcm<aes::Aes192, U12>`, T2; CCM in-crate per NIST SP 800-38C / RFC 3610 over the `aes` crate, T3); full `zio_encrypt` surface known | ✅ | (none — all ciphers implemented) | — |
-| Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point (decompress is inside the lz4 transform today) | ⏳ |
+| Transform pipeline: `push_transform`/`pop_transforms`, onion Apply/Revert | ✅ | `zio_decompress` as a *named* entry point — landed: `io::api::zio_decompress` (EIO squash, inert-when-failed) + `compress::zio_decompress_data` dispatcher (R11) | ✅ (R11) |
 | `subblock` (per-block fan-out + per-block checksum) | ✅ | `zio_wait` on a *specific* child subset (raidz select) | ➖ |
-| Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table): core `ddt_*` landed (R8, in-memory); ZIO read/write integration | ✅ (R8) core / ⏳ integration |
+| Error classes (§4.4) so the vdev can retry/skip/repair | ✅ | DDT (dedup table): core `ddt_*` landed (R8, in-memory); ZIO read/write integration — `io::api::zio_dedup` (R11) | ✅ (R8 core) / ✅ (R11 integration) |
 | Root I/O (`zio_root`) + null I/O (`zio_null`) | ✅ | Byte-order (BE) conversion path (rule #9) | ✅ (R7) |
 
 **Feature posture (rules #6–#9):** the *full option surface* is known and
@@ -245,7 +245,7 @@ module/zfs/zio.c            → oxidefs-zfs::io
   zio_create / zio_destroy / zio_null / zio_root
                                → io::api::{zio_root, zio_null}     ✅
   zio_read / zio_write / zio_rewrite / zio_write_override
-                               → read/write/rewrite ✅ · write_override (minimal) ✅
+                               → read/write/rewrite ✅ · write_override (full: ZioProp pinning) ✅ (R11)
   zio_free / zio_free_sync / zio_claim
                                → io::api::{zio_free, zio_free_sync, zio_claim} ✅
   zio_read_phys / zio_write_phys
@@ -261,7 +261,7 @@ module/zfs/zio.c            → oxidefs-zfs::io
                                → io::api::{zio_buf_alloc, zio_buf_free} ✅
   zio_push_transform / zio_pop_transforms / zio_subblock / zio_decompress
                                → zio_push_transform/zio_pop_transforms/zio_subblock ✅
-                               → zio_decompress (inside lz4 transform) ⏳
+                               → zio_decompress (named entry: io::api::zio_decompress) ✅ (R11)
   zio_eck_t (embedded checksum) → io::ZioEck                      ✅
 
 module/zfs/zio_checksum.c   → oxidefs-zfs::chksum                 ✅
@@ -900,6 +900,45 @@ gate (⏳, gated on Layer 2).
 
 **R10 — Cleanup (✅ done).** Removed the `unused import: Digest` warning under the
 `no_std` build in `crypt.rs` — the `no_std` build is now warning-clean.
+
+**R11 — Missing ZIO surface: full `zio_write_override`, `zio_decompress` named
+entry, DDT ZIO read/write integration (✅ done).** The three deferred ZIO-layer
+features from §2/§3 landed on the existing seams without a rewrite:
+- **Full `zio_write_override`** (`io::api`): asserts the ZIO is a write and
+  `!brtwrite || !nopwrite` (the C `ASSERT`s, `zio.c` L1399), then pins the full
+  `ZioProp` (`io::types::ZioProp` — a `zp_*` subset of C `zio_prop_t`:
+  `dedup` / `dedup_verify` / `nopwrite` / `brtwrite` / `copies` /
+  `gang_copies`) plus the `bp` override. `dedup` is preserved unless `nopwrite`
+  clears it, matching `zp_dedup = nopwrite ? B_FALSE : zp_dedup`.
+- **`zio_decompress` named entry point** (`io::api` + `compress`): a new free
+  function `compress::zio_decompress_data(compress, block, lsize)` maps each
+  `ZioCompress` to its decompressor and squashes `Inherit`/`On`/`Off`/`Empty`/
+  `Functions` (the C NULL-decompressor rows) to `ZioError::Io`. The five
+  `Revert` transform arms (lz4/zstd/zle/lzjb/gzip) now route through it instead
+  of their per-algorithm decompress fns; `zstd` stays `#[cfg(feature = "zstd")]`.
+  `io::api::zio_decompress(zio, size)` is the named stage entry: inert if the ZIO
+  already errored (mirrors `if (zio->io_error == 0)`), on failure squashes to
+  `ZioError::Io` and records it via a new `Zio::set_error` (records a stage
+  error without completing — `complete()` remains the completion path), and
+  returns a fresh `ZioBuf`. (There is no EINVAL class in `ZioError`; the C
+  `EINVAL`/`EIO` rows both squash to `ZioError::Io`.)
+- **DDT ZIO read/write integration** (`io::api`): `ZioDedup::{Miss,Hit}` +
+  `zio_dedup(zio, ddt)` (the C `zio_ddt_write`, `zio.c` ~L3793): asserts WRITE
+  + `BP_GET_DEDUP(bp)`; a **miss** clears `prop.dedup` + `bp.dedup` and returns
+  `Miss` (normal write; the new-block insert happens at free via `Ddt::insert`),
+  a **hit** fills `bp.blk_dva` from the entry's DVAs (`ddt_bp_fill`) and returns
+  `Hit` (write skipped).
+- **Tests (all in `io::api::tests`, std, green):** prop-pinning,
+  nopwrite-clears-dedup, brtwrite+nopwrite `should_panic`, decompress
+  round-trip per algorithm (+ a `zstd`-gated one), Off/corrupt-block → EIO +
+  recorded, inert-when-already-failed, and dedup miss-then-hit /
+  disabled-miss + two `should_panic` asserts. The `compressible_block` helper
+  was fixed so **every** codec (incl. ZLE) saves >12.5% (ZLE stored the all-
+  literal `b"OxidFS\x00"` payload uncompressed — the payload now alternates 256
+  zero-bytes with a repeated pattern).
+- **Gate close-out:** `cargo test -p oxidefs-zfs` 1006 passed / 0 failed;
+  `--features zstd` 1027 passed / 0 failed; `--features no_std` warning-clean
+  for `oxidefs-zfs` (only the vendored `oxidefs-zstd` crate warns, out of scope).
 
 ---
 

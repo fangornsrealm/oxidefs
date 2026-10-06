@@ -297,6 +297,39 @@ impl ZioFlags {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// ZioProp — the per-ZIO write property block (subset of C `zio_prop_t`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The per-ZIO write / dedup property block — the subset of OpenZFS's
+/// `zio_prop_t` (`include/sys/zio.h` L363) that the ZIO write surface uses:
+/// the dedup aspects pinned by `zio_write_override` (`module/zfs/zio.c`
+/// L1399) and consulted by the DDT write stage (`zio_ddt_write`).
+///
+/// The C type is a packed bit-field struct carrying more (the checksum /
+/// compress option values, the crypt salt/IV/MAC, the type words); this port
+/// carries only the fields the Layer-1 write path sets or reads, as plain
+/// Rust fields (no on-disk encoding — this is in-memory ZIO state, not a
+/// storage format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ZioProp {
+    /// `zp_dedup` — the block is deduplicated (cleared by `zio_write_override`
+    /// when `nopwrite` is set: the two are mutually exclusive in C).
+    pub dedup: bool,
+    /// `zp_dedup_verify` — cross-check a dedup hit's DVAs against the block's
+    /// (the `ddt_lookup(ddt, bp, B_TRUE)` read-side verify).
+    pub dedup_verify: bool,
+    /// `zp_nopwrite` — the block's data is already on disk (a dedup hit / an
+    /// override write): no data write is issued.
+    pub nopwrite: bool,
+    /// `zp_brtwrite` — a "best-read-test" write (no DDT lookup).
+    pub brtwrite: bool,
+    /// `zp_copies` — the number of DVAs (replication copies) the block wants.
+    pub copies: i32,
+    /// `zp_gang_copies` — the number of gang copies for a multi-leg block.
+    pub gang_copies: i32,
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 

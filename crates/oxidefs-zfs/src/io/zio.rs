@@ -18,18 +18,18 @@ use super::blkptr::BlkPtr;
 use super::buf::ZioBuf;
 use super::eck::ZioEck;
 use super::error::{worst_error, ZioError};
-use super::types::{ZioFlags, ZioPriority, ZioType};
+use super::types::{ZioFlags, ZioPriority, ZioProp, ZioType};
 use crate::chksum::{
     fletcher2_compute, fletcher2_compute_byteswap, fletcher4_compute, fletcher4_compute_byteswap,
     sha256_compute, sha512_compute, sha512_compute_byteswap, ZioChecksum, ZioCksum,
     ZIO_CHECKSUM_ON_VALUE,
 };
 use crate::compress::{
-    gzip_compress, gzip_decompress, lz4_compress, lz4_decompress, lzjb_compress, lzjb_decompress,
-    zle_compress, zle_decompress, ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
+    gzip_compress, lz4_compress, lzjb_compress, zio_decompress_data, zle_compress, ZioCompress,
+    ZIO_COMPRESS_LZ4_ON_VALUE,
 };
 #[cfg(feature = "zstd")]
-use crate::compress::{zstd_compress, zstd_decompress, ZIO_ZSTD_LEVEL_DEFAULT};
+use crate::compress::{zstd_compress, ZIO_ZSTD_LEVEL_DEFAULT};
 use crate::crypt::{
     aes_ccm_decrypt, aes_ccm_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, CryptoContext, CryptoError,
     ZioCrypt, ZIO_CRYPT_ON_VALUE,
@@ -214,6 +214,10 @@ pub struct Zio {
     /// The per-ZIO crypto context (key / IV / AAD) for the encrypt transform,
     /// attached by the caller (None = not attached).
     crypto: Mutex<Option<CryptoContext>>,
+    /// The per-ZIO write / dedup property block (OpenZFS `zio_prop_t`; see
+    /// [`ZioProp`]): the dedup / nopwrite / brtwrite / copies aspects pinned
+    /// by `zio_write_override` and consulted by the DDT write stage.
+    prop: Mutex<ZioProp>,
     /// The embedded-checksum trailer (`zio_eck_t`) for an embedded block;
     /// the all-zero (invalid) form means "no trailer".
     eck: Mutex<ZioEck>,
@@ -272,6 +276,7 @@ impl Zio {
             private: AtomicPtr::new(core::ptr::null_mut()),
             transforms: Mutex::new(Vec::new()),
             crypto: Mutex::new(None),
+            prop: Mutex::new(ZioProp::default()),
             eck: Mutex::new(ZioEck::default()),
             children: Mutex::new(ChildLinks::default()),
             parents: Mutex::new(Vec::new()),
@@ -389,6 +394,16 @@ impl Zio {
     pub fn error(&self) -> ZioError {
         *self.error.lock()
     }
+    /// Record a stage error on this ZIO without completing it (OpenZFS
+    /// `zio->io_error = SET_ERROR(...)`, as in the `zio_decompress` stage,
+    /// `module/zfs/zio.c` L555).
+    ///
+    /// The caller checks [`Zio::error`] afterwards; completion (done
+    /// callback, parent propagation, waiter wake) stays the caller's job via
+    /// [`Zio::complete`].
+    pub fn set_error(&self, err: ZioError) {
+        *self.error.lock() = err;
+    }
 
     // -- done callback / private ---------------------------------------
     #[must_use]
@@ -430,6 +445,19 @@ impl Zio {
     }
     pub fn set_crypto(&self, ctx: CryptoContext) {
         *self.crypto.lock() = Some(ctx);
+    }
+
+    // -- write property block (C `zio_prop_t`) ---------------------------
+    /// The per-ZIO write / dedup property block (OpenZFS `zio_prop_t`; see
+    /// [`ZioProp`]): the dedup / nopwrite / brtwrite / copies aspects pinned
+    /// by [`crate::io::api::zio_write_override`] and consulted by the DDT
+    /// write stage ([`crate::io::api::zio_dedup`]).
+    #[must_use]
+    pub fn prop(&self) -> ZioProp {
+        *self.prop.lock()
+    }
+    pub fn set_prop(&self, p: ZioProp) {
+        *self.prop.lock() = p;
     }
 
     // -- embedded-checksum trailer (`zio_eck_t`) -------------------------
@@ -714,9 +742,9 @@ impl Zio {
             TransformDir::Revert => {
                 let lsize = self.bp().lsize as usize;
                 let block = self.data_slice();
-                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
-                // `BadChecksum` (mirrors `zfs_lz4_decompress_buf` → `EIO`).
-                let decoded = lz4_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`) — the C
+                // `zio_decompress_data` squashes `EINVAL` / `EIO` the same way.
+                let decoded = zio_decompress_data(ZioCompress::Lz4, &block, lsize)?;
                 self.set_data(&decoded);
                 Ok(())
             }
@@ -762,9 +790,9 @@ impl Zio {
             TransformDir::Revert => {
                 let lsize = self.bp().lsize as usize;
                 let block = self.data_slice();
-                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
-                // `BadChecksum` (mirrors `zfs_zstd_decompress_buf` → `EIO`).
-                let decoded = zstd_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`) — the C
+                // `zio_decompress_data` squashes `EINVAL` / `EIO` the same way.
+                let decoded = zio_decompress_data(ZioCompress::Zstd, &block, lsize)?;
                 self.set_data(&decoded);
                 Ok(())
             }
@@ -807,9 +835,9 @@ impl Zio {
             TransformDir::Revert => {
                 let lsize = self.bp().lsize as usize;
                 let block = self.data_slice();
-                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
-                // `BadChecksum` (mirrors `zfs_zle_decompress_buf` → `EIO`).
-                let decoded = zle_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`) — the C
+                // `zio_decompress_data` squashes `EINVAL` / `EIO` the same way.
+                let decoded = zio_decompress_data(ZioCompress::Zle, &block, lsize)?;
                 self.set_data(&decoded);
                 Ok(())
             }
@@ -853,9 +881,9 @@ impl Zio {
             TransformDir::Revert => {
                 let lsize = self.bp().lsize as usize;
                 let block = self.data_slice();
-                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
-                // `BadChecksum` (mirrors `zfs_lzjb_decompress` → `EIO`).
-                let decoded = lzjb_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`) — the C
+                // `zio_decompress_data` squashes `EINVAL` / `EIO` the same way.
+                let decoded = zio_decompress_data(ZioCompress::Lzjb, &block, lsize)?;
                 self.set_data(&decoded);
                 Ok(())
             }
@@ -913,9 +941,12 @@ impl Zio {
             TransformDir::Revert => {
                 let lsize = self.bp().lsize as usize;
                 let block = self.data_slice();
-                // A corrupt block maps to `EIO` (→ `ZioError::Io`), not
-                // `BadChecksum` (mirrors `zfs_gzip_decompress_buf` → `EIO`).
-                let decoded = gzip_decompress(&block, lsize).map_err(|_| ZioError::Io)?;
+                // A corrupt block maps to `EIO` (→ `ZioError::Io`) — the C
+                // `zio_decompress_data` squashes `EINVAL` / `EIO` the same way.
+                // Every `GzipN` variant decompresses identically (the zlib
+                // stream is self-describing); pass the block's own option.
+                let compress = self.bp().compress_typed().unwrap_or(ZioCompress::Gzip6);
+                let decoded = zio_decompress_data(compress, &block, lsize)?;
                 self.set_data(&decoded);
                 Ok(())
             }

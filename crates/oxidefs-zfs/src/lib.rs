@@ -68,8 +68,8 @@ pub use chksum::{
 };
 pub use compress::{
     gzip_compress, gzip_decompress, lz4_compress, lz4_decompress, lzjb_compress, lzjb_decompress,
-    zle_compress, zle_decompress, GzipError, Lz4Error, LzjbError, ZioCompress, ZleError,
-    ZIO_COMPRESS_LZ4_ON_VALUE,
+    zio_decompress_data, zle_compress, zle_decompress, GzipError, Lz4Error, LzjbError, ZioCompress,
+    ZleError, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
 // ZSTD codec (now the separate `oxidefs-zstd` crate): available in every
 // build, including the kernel module. Exposes the raw ZSTD decompression API
@@ -93,8 +93,9 @@ pub use dmu::spacemap::{MapType, SpaceMap, SpaceMapEntry, SpaceMapPhys, SPACE_MA
 pub use dmu::tx::Tx;
 pub use dsl::{Deadlist, DslDataset, DslExecutor, DslPool, DslPropValue, DslProps};
 pub use io::{
-    zio_claim, zio_free, zio_free_sync, zio_null, zio_read, zio_read_phys, zio_rewrite, zio_root,
-    zio_subblock, zio_write, zio_write_override, zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioEck,
+    zio_claim, zio_decompress, zio_dedup, zio_free, zio_free_sync, zio_null, zio_read,
+    zio_read_phys, zio_rewrite, zio_root, zio_subblock, zio_write, zio_write_override,
+    zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioDedup, ZioEck, ZioProp,
 };
 pub use spa::Spa;
 pub use zvol::{Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};

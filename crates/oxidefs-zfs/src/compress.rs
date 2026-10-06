@@ -116,6 +116,8 @@ use core::fmt;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::io::error::ZioError;
+
 /// The length of the on-disk lz4 size prefix, in bytes
 /// (`sizeof (uint32_t)` in `zfs_lz4_compress_buf`).
 pub const LZ4_PREFIX_LEN: usize = 4;
@@ -300,6 +302,59 @@ impl ZioCompress {
 impl fmt::Display for ZioCompress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// zio_decompress_data — the C-level decompression entry (zio_compress.c)
+// ─────────────────────────────────────────────────────────────────────
+
+/// `zio_decompress_data` — decompress the stored block under the algorithm
+/// `compress`, returning the decompressed (logical) data.
+///
+/// `block` is the on-disk form of `lsize` bytes of logical data. This is the
+/// Rust home of `module/zfs/zio_compress.c` `zio_decompress_data`, the C
+/// stage function the ZIO read pipeline (`zio_decompress`, `zio.c` L555) and
+/// the compress transform's `Revert` arm both dispatch through.
+///
+/// Error parity with the C table (`zio_compress_table`): the `inherit` /
+/// `on` / `uncompressed` / `empty` rows carry a NULL decompressor (C returns
+/// `EINVAL`) and a corrupt frame returns `EIO` — this port squashes both to
+/// [`ZioError::Io`] (this layer's error class has no `EINVAL`; the C stage
+/// records `SET_ERROR(EIO)` for both). `zstd` is decompressed only when the
+/// opt-in `zstd` feature is enabled (rule #10: recognized-and-rejected
+/// otherwise, never misread).
+#[must_use]
+pub fn zio_decompress_data(
+    compress: ZioCompress,
+    block: &[u8],
+    lsize: usize,
+) -> Result<Vec<u8>, ZioError> {
+    match compress {
+        // C table rows with a NULL decompressor → `EINVAL` → `EIO`.
+        ZioCompress::Inherit
+        | ZioCompress::On
+        | ZioCompress::Off
+        | ZioCompress::Empty
+        | ZioCompress::Functions => Err(ZioError::Io),
+        ZioCompress::Lz4 => lz4_decompress(block, lsize).map_err(|_| ZioError::Io),
+        ZioCompress::Zle => zle_decompress(block, lsize).map_err(|_| ZioError::Io),
+        ZioCompress::Lzjb => lzjb_decompress(block, lsize).map_err(|_| ZioError::Io),
+        ZioCompress::Gzip1
+        | ZioCompress::Gzip2
+        | ZioCompress::Gzip3
+        | ZioCompress::Gzip4
+        | ZioCompress::Gzip5
+        | ZioCompress::Gzip6
+        | ZioCompress::Gzip8
+        | ZioCompress::Gzip9
+        | ZioCompress::Gzip10 => gzip_decompress(block, lsize).map_err(|_| ZioError::Io),
+        // `zstd`: only with the feature on (the codec lives in the
+        // `oxidefs-zstd` crate behind the `zstd` feature).
+        #[cfg(feature = "zstd")]
+        ZioCompress::Zstd => zstd_decompress(block, lsize).map_err(|_| ZioError::Io),
+        #[cfg(not(feature = "zstd"))]
+        ZioCompress::Zstd => Err(ZioError::Io),
     }
 }
 
