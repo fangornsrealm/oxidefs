@@ -46,8 +46,42 @@
 >    `zfs.h:834`, `VDEV_ALLOC_L2CACHE` `spa.c:2626`). The type *strings*
 >    `log`/`l2cache` exist in `zfs.h:925-926` but **no ops exist for them
 >    anywhere in the fork** (grep-verified) — a config `vdev_tree` entry of
->    those types fails C import with `EINVAL` (`vdev.c:840-841`). Parity is
+>    of those types fails C import with `EINVAL` (`vdev.c:840-841`). Parity is
 >    "refuse with EINVAL", not "implement SLOG/L2ARC".
+>
+> **Status (2026-10-06) — VDEV-1 done:** dispatch parity, error codes, and
+> import hardening are implemented and verified — `oxidefs-zfs` lib 996/996
+> green (plus `opool`/`oxidefs-user`/`oxidefs-fuse`), `--features zstd` green
+> (1010), `--features no_std` warning-clean for `oxidefs-zfs` (the only
+> warnings are in vendored `oxidefs-zstd`). Concretely: `build_node` no longer
+> falls back to `new_disk` on an unrecognized composite — an unknown type string
+> or the Rust-only `top` now fails construction with `Error::InvalidArgument`
+> (EINVAL, C `vdev_alloc` parity) instead of `Error::Corrupt` (EIO); every
+> recognized kind gets its own constructor. `vdev_open`/`vdev_io_start`
+> route `missing`/`hole` to `missing_*` (open returns `Ok` + `Offline`,
+> I/O returns `ENOTSUP`) and the refused composites to `refused_*`; `refused_open`
+> now returns `EINVAL` with the `CantOpen`+`UnsupportedFeature` aux kept for
+> display. Acceptance tests (a)–(e) are in the `spa/mod.rs` tests module.
+> `raidz`/`draid`/`dspare` open with `EINVAL` as a placeholder until VDEV-2/3
+> rewrite them.
+>
+> **Status (2026-10-06) — VDEV-6 done:** parity refusals + CLI text parity.
+> `indirect` is now a *valid-C-type* refusal — **EOPNOTSUPP** (a documented
+> deviation; C imports it fine) — distinct from `log`/`l2cache`/`top` which
+> are **EINVAL** (C `vdev_alloc` has no ops / does not know the type). This
+> corrects the VDEV-1 coarse treatment that put `indirect` in the EINVAL
+> bucket: it is *known* to C, so "not supported" (EOPNOTSUPP) is the honest
+> class. `refused_open` now branches on kind (`vdev/refused.rs`). `opool
+> create --log`/`--cache` are **hard rejections** (nonzero rc, clear stderr —
+> the old accepted-and-ignored engine path is gone). Acceptance (a)–(e) all
+> covered: (a) `opool` rejects the flags (`create_rejects_log_flag` /
+> `create_rejects_cache_flag`); (b) a `log`/`l2cache`-typed `vdev_tree` entry
+> imports EINVAL (`import_refused_kinds…`); (c) a `log:`/`l2cache:` *section*
+> (disk-typed + `is_log`, C `vdev.c:875-880`) imports as an ordinary disk
+> (`import_disk_typed_with_is_log_is_just_a_disk`) — its `status -v`
+> rendering is VDEV-7; (d) `indirect` refuses EOPNOTSUPP
+> (`import_indirect_refuses_with_enotsup`); (e) `top` refuses EINVAL
+> (`import_top_is_invalid_argument`).
 
 **Phase goal / scope**
 - **Implement** (C has full ops in the fork): `raidz` (parity 1–3),

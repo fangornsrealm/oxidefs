@@ -2063,9 +2063,13 @@ fn build_node(
     devices: &mut Vec<Option<Arc<dyn BlockIo>>>,
     psizes: &mut Vec<u64>,
 ) -> OxideResult<NonZeroU64> {
+    // C `vdev_alloc` (vdev.c:822-841) fails with `EINVAL` on a missing or
+    // unknown type string. A garbage type must **not** become a working-looking
+    // disk vdev (the old `_ => new_disk` fallback) — that is the data-integrity
+    // line (VDEV-1, semantics §1.1).
     let kind = match node.get_string("type").and_then(VdevKind::from_name) {
         Some(k) => k,
-        None => return Err(Error::Corrupt),
+        None => return Err(Error::InvalidArgument),
     };
     let guid = node.get_u64("guid").ok_or(Error::Corrupt)?;
     let top_guid = node.get_u64("top_guid");
@@ -2076,12 +2080,25 @@ fn build_node(
         VdevKind::Disk | VdevKind::File | VdevKind::Missing | VdevKind::Hole
     );
 
+    // Explicit per-kind constructors (VDEV-1): no unrecognized composite is
+    // silently carried as a disk leaf. `top` is Rust-only (C has no `top` type,
+    // `vdev_alloc` fails EINVAL on it), so it is refused at construction.
     let mut vd = match kind {
         VdevKind::Root => Vdev::new_root()?,
         VdevKind::Mirror => Vdev::new_mirror()?,
+        VdevKind::Disk => Vdev::new_disk(path, guid)?,
         VdevKind::File => Vdev::new_file(path, guid)?,
-        // Other kinds (disk, hole, missing, …) are carried as path leaves.
-        _ => Vdev::new_disk(path, guid)?,
+        VdevKind::Missing => crate::vdev::missing::missing_new(guid)?,
+        VdevKind::Hole => crate::vdev::missing::hole_new(guid)?,
+        VdevKind::Raidz => crate::vdev::raidz::raidz_new(Some(path), guid)?,
+        VdevKind::Draid => crate::vdev::draid::draid_new(Some(path), guid)?,
+        VdevKind::Dspare => crate::vdev::draid::draid_spare_new(Some(path), guid)?,
+        VdevKind::Spare => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Log => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::L2cache => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Indirect => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Replacing => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Top => return Err(Error::InvalidArgument),
     };
     vd.guid = guid;
     vd.parent = parent_id;
@@ -3081,6 +3098,212 @@ mod tests {
             &FixedTime(T0),
         );
         assert!(matches!(result, Err(Error::NotSupported)));
+    }
+
+    // ── VDEV-1: dispatch parity, error codes, import hardening ─────────
+
+    /// Build a synthetic config node of the given type (the shape
+    /// [`build_node`] consumes from a label's `vdev_tree`).
+    fn config_node_of_type(type_str: &str, guid: u64) -> Nvlist {
+        let mut node = Nvlist::new();
+        node.set_string("type", type_str);
+        node.set_u64("guid", guid);
+        node.set_u64("top_guid", guid);
+        node
+    }
+
+    /// (a)+(b): every refused composite imports as its *own* kind and then
+    /// fails to open with `EINVAL` (C `vdev_alloc` parity, vdev.c:822-841) —
+    /// never silently carried as a disk leaf (the data-integrity line).
+    ///
+    /// `indirect` is *not* in this set: it is a valid C type we do not
+    /// implement, so it refuses with **EOPNOTSUPP** (VDEV-6, documented
+    /// deviation) — see `import_indirect_refuses_with_enotsup`.
+    #[test]
+    fn import_refused_kinds_construct_and_refuse_with_einvalid() {
+        for (kind, name) in [
+            (VdevKind::Raidz, "raidz"),
+            (VdevKind::Draid, "draid"),
+            (VdevKind::Dspare, "dspare"),
+            (VdevKind::Spare, "spare"),
+            (VdevKind::Replacing, "replacing"),
+            (VdevKind::Log, "log"),
+            (VdevKind::L2cache, "l2cache"),
+        ] {
+            let node = config_node_of_type(name, 0xA0_000_0000 | (name.len() as u64));
+            let mut vdevs = Vec::new();
+            let mut devices = Vec::new();
+            let mut psizes = Vec::new();
+            let leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::new();
+            let id = build_node(&node, None, &leaves, &mut vdevs, &mut devices, &mut psizes)
+                .unwrap_or_else(|e| panic!("{name}: build_node must succeed: {e:?}"));
+            let vd = &vdevs[id.get() as usize - 1];
+            assert_eq!(vd.kind, kind, "{name} must construct as its own kind");
+            let result = vdev_open(vd, 0);
+            assert!(
+                matches!(result, Err(Error::InvalidArgument)),
+                "{name}: open must be EINVAL (got {result:?})"
+            );
+            // EINVAL, not EOPNOTSUPP/EIO — the C `vdev_alloc` parity.
+            assert_eq!(Error::InvalidArgument.to_errno(), 22);
+        }
+    }
+
+    /// (d): an `indirect` vdev is a *valid* C type (the `zpool remove` /
+    /// indirect subsystem) that we do not implement — import refuses it with
+    /// **EOPNOTSUPP** (a documented deviation from C, which imports it fine),
+    /// never misparsing it into a working pool.
+    #[test]
+    fn import_indirect_refuses_with_enotsup() {
+        let node = config_node_of_type("indirect", 0xA1_000_0000);
+        let mut vdevs = Vec::new();
+        let mut devices = Vec::new();
+        let mut psizes = Vec::new();
+        let leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::new();
+        let id = build_node(&node, None, &leaves, &mut vdevs, &mut devices, &mut psizes)
+            .unwrap_or_else(|e| panic!("indirect: build_node must succeed: {e:?}"));
+        let vd = &vdevs[id.get() as usize - 1];
+        assert_eq!(
+            vd.kind,
+            VdevKind::Indirect,
+            "indirect must construct as its own kind"
+        );
+        let result = vdev_open(vd, 0);
+        assert!(
+            matches!(result, Err(Error::NotSupported)),
+            "indirect: open must be EOPNOTSUPP, not EINVAL (got {result:?})"
+        );
+        assert_eq!(Error::NotSupported.to_errno(), 95); // EOPNOTSUPP == ENOTSUP on Linux
+                                                        // A clear aux for `zpool status` display.
+        assert_eq!(vd.aux(), crate::vdev::VdevAux::UnsupportedFeature);
+    }
+
+    /// (b, continued): `top` is Rust-only (C has no `top` type, so C fails
+    /// EINVAL on it) — refused with `EINVAL` at construction, before anything
+    /// is opened.
+    #[test]
+    fn import_top_is_invalid_argument() {
+        let node = config_node_of_type("top", 1);
+        let mut vdevs = Vec::new();
+        let mut devices = Vec::new();
+        let mut psizes = Vec::new();
+        let leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::new();
+        let result = build_node(&node, None, &leaves, &mut vdevs, &mut devices, &mut psizes);
+        assert!(matches!(result, Err(Error::InvalidArgument)));
+        assert_eq!(Error::InvalidArgument.to_errno(), 22); // EINVAL
+    }
+
+    /// (c): a garbage type string is `EINVAL` (not EIO/Corrupt) — C
+    /// `vdev_alloc` fails EINVAL on a type it does not know, and the old
+    /// `Corrupt` (EIO) fallback is gone.
+    #[test]
+    fn import_unknown_type_string_is_invalid_argument_not_corrupt() {
+        let node = config_node_of_type("bogus_type_zzz", 1);
+        let mut vdevs = Vec::new();
+        let mut devices = Vec::new();
+        let mut psizes = Vec::new();
+        let leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::new();
+        let result = build_node(&node, None, &leaves, &mut vdevs, &mut devices, &mut psizes);
+        assert!(
+            matches!(result, Err(Error::InvalidArgument)),
+            "unknown type must be EINVAL, not {result:?}"
+        );
+        assert_ne!(
+            result.as_ref().err().map(|e| e.to_errno()),
+            Some(5),
+            "must not be EIO/Corrupt"
+        );
+    }
+
+    /// (d): a `missing` leg imports (open *pretends success*, stays `Offline`)
+    /// and I/O to it fails `ENOTSUP` — C `vdev_missing.c:47/:71-73`. A `hole`
+    /// behaves identically.
+    #[test]
+    fn import_missing_leg_opens_offline_and_io_is_not_supported() {
+        for new_vdev in [
+            crate::vdev::missing::missing_new,
+            crate::vdev::missing::hole_new,
+        ] {
+            let vdev = new_vdev(0x5EA5).unwrap();
+            // Open pretends success (C vdev_missing_open) — the leg does not
+            // sink the import of the rest of the tree.
+            assert!(vdev_open(&vdev, 0).is_ok());
+            assert_eq!(vdev.state(), crate::vdev::VdevState::Offline);
+            // I/O to the missing leg fails ENOTSUP (EOPNOTSUPP == ENOTSUP ==
+            // 95 on Linux — the C-parity errno).
+            let mut zio = crate::io::Zio::new(
+                crate::io::types::ZioType::Read,
+                oxidefs_core::Txg(0),
+                crate::io::types::ZioPriority::SyncRead,
+            );
+            let executor = crate::io::zio::MockExecutor::new(1024);
+            let result = crate::vdev::vdev_io_start(&vdev, &mut zio, &executor);
+            assert!(
+                matches!(result, Err(Error::NotSupported)),
+                "missing/hole I/O must be ENOTSUP (got {result:?})"
+            );
+            assert_eq!(Error::NotSupported.to_errno(), 95);
+        }
+    }
+
+    /// (e): a supported kind (`disk`) is behavior-unchanged — `build_node`
+    /// carries it as a disk leaf matched to the provided device.
+    #[test]
+    fn import_disk_kind_is_behavior_unchanged() {
+        // A C-created disk node carries its `path`; the import matches the
+        // supplied leaf against it (exact path first, then basename).
+        let mut node = Nvlist::new();
+        node.set_string("type", "disk");
+        node.set_u64("guid", 0xD15C);
+        node.set_u64("top_guid", 0xD15C);
+        node.set_string("path", "disk0");
+        let mut vdevs = Vec::new();
+        let mut devices = Vec::new();
+        let mut psizes = Vec::new();
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = vec![("disk0".to_string(), dev, PSIZE)];
+        let id = build_node(&node, None, &leaves, &mut vdevs, &mut devices, &mut psizes).unwrap();
+        let vd = &vdevs[id.get() as usize - 1];
+        assert_eq!(vd.kind, VdevKind::Disk);
+        assert!(
+            devices[id.get() as usize - 1].is_some(),
+            "leaf matched the device"
+        );
+        assert_eq!(psizes[id.get() as usize - 1], PSIZE);
+    }
+
+    /// (c): a `log:`/`l2cache:` *section* is a **disk-typed** vdev carrying
+    /// the `is_log` / `isl2cache` property (C `vdev.c:875-880`), *not* a
+    /// `log`-typed node. It imports as an ordinary disk (behavior-unchanged),
+    /// distinct from a `log`-typed `vdev_tree` entry (refused, EINVAL — test
+    /// (b) above). The `status -v` rendering of the section is VDEV-7.
+    #[test]
+    fn import_disk_typed_with_is_log_is_just_a_disk() {
+        let mut node = Nvlist::new();
+        node.set_string("type", "disk");
+        node.set_u64("guid", 0xC4C3);
+        node.set_u64("top_guid", 0xC4C3);
+        node.set_string("path", "slog0");
+        node.set_u64("is_log", 1); // C `is_log` property (a `log:` section)
+        let mut vdevs = Vec::new();
+        let mut devices = Vec::new();
+        let mut psizes = Vec::new();
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = vec![("slog0".to_string(), dev, PSIZE)];
+        let id = build_node(&node, None, &leaves, &mut vdevs, &mut devices, &mut psizes).unwrap();
+        let vd = &vdevs[id.get() as usize - 1];
+        // A disk-typed node with `is_log` imports as a plain disk — **not**
+        // the refused `Log` kind (that would be a `log`-typed entry, refused
+        // with EINVAL at open).
+        assert_eq!(
+            vd.kind,
+            VdevKind::Disk,
+            "a log: section is a disk, not a refused kind"
+        );
+        assert!(
+            devices[id.get() as usize - 1].is_some(),
+            "the log: disk matches its device"
+        );
     }
 
     #[test]

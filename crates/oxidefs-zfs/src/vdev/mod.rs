@@ -34,6 +34,7 @@ pub mod label;
 pub mod mirror;
 pub mod missing;
 pub mod raidz;
+pub mod raidz_math;
 pub mod refused;
 pub mod root;
 
@@ -613,20 +614,22 @@ pub fn vdev_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
             vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);
             Ok(())
         }
-        VdevKind::Missing
-        | VdevKind::Hole
-        | VdevKind::Raidz
-        | VdevKind::Draid
-        | VdevKind::Dspare
-        | VdevKind::Spare
+        // C `vdev_missing_open` (vdev_missing.c:47): open *pretends success*
+        // (psize=0) so a missing leg never sinks the import of the rest of
+        // the tree; the vdev stays Offline.
+        VdevKind::Missing | VdevKind::Hole => missing::missing_open(vdev),
+        // Refused composites: C `vdev_alloc` fails `EINVAL` on a type with no
+        // ops / unknown to C (vdev.c:822-841) — the import must fail, never
+        // misparse into a working-looking pool (VDEV-1, semantics §1.1).
+        VdevKind::Raidz => raidz::raidz_open(vdev),
+        VdevKind::Draid => draid::draid_open(vdev),
+        VdevKind::Dspare => draid::draid_spare_open(vdev),
+        VdevKind::Spare
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
         | VdevKind::Replacing
-        | VdevKind::Top => {
-            vdev_set_state(vdev, VdevState::Offline, VdevAux::None, 0);
-            Ok(())
-        }
+        | VdevKind::Top => refused::refused_open(vdev),
     }
 }
 
@@ -641,9 +644,11 @@ pub fn vdev_close(vdev: &Vdev) -> OxideResult<()> {
             vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
             Ok(())
         }
-        VdevKind::Missing
-        | VdevKind::Hole
-        | VdevKind::Raidz
+        VdevKind::Missing | VdevKind::Hole => {
+            vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
+            Ok(())
+        }
+        VdevKind::Raidz
         | VdevKind::Draid
         | VdevKind::Dspare
         | VdevKind::Spare
@@ -695,17 +700,19 @@ pub fn vdev_io_start(
             // mirror::mirror_io_start directly.
             OxideResult::Err(Error::NotSupported)
         }
-        VdevKind::Missing
-        | VdevKind::Hole
-        | VdevKind::Raidz
-        | VdevKind::Draid
-        | VdevKind::Dspare
+        VdevKind::Missing | VdevKind::Hole => {
+            // C `vdev_missing_io_start` (vdev_missing.c:71-73): ENOTSUP.
+            missing::missing_io_start(vdev, zio, executor)
+        }
+        VdevKind::Raidz => raidz::raidz_io_start(vdev, zio, executor),
+        VdevKind::Draid => draid::draid_io_start(vdev, zio, executor),
+        VdevKind::Dspare
         | VdevKind::Spare
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
         | VdevKind::Replacing
-        | VdevKind::Top => OxideResult::Err(Error::NotSupported),
+        | VdevKind::Top => refused::refused_io_start(vdev, zio, executor),
     }
 }
 

@@ -1,6 +1,18 @@
 //! Refused vdev types: spare, log, l2cache, indirect, replacing, top.
 //!
-//! These are recognized in config parsing but refused with ENOSYS for MVP.
+//! These are recognized in config parsing but **refused at open** with the
+//! C-parity (or documented-deviation) error:
+//! - `log` / `l2cache` / `top` — **EINVAL**: C `vdev_alloc` (vdev.c:822-841)
+//!   fails `EINVAL` for a type it has no ops for (log/l2cache) or does not
+//!   know at all (top — Rust-only). This is the *final, C-identical* behavior.
+//! - `indirect` — **EOPNOTSUPP**: a *valid* C type (the `zpool remove` /
+//!   indirect subsystem) that we do not implement. C imports it fine; our
+//!   clean refusal is a documented MVP deviation (VDEV-6).
+//! - `spare` / `replacing` — **EINVAL** placeholder until VDEV-4/5 implement
+//!   them.
+//!
+//! The `CantOpen` + `UnsupportedFeature` aux is kept for `zpool status`
+//! display in all cases.
 
 use super::{vdev_set_state, Vdev, VdevAux, VdevKind, VdevState};
 use crate::io::Zio;
@@ -24,10 +36,21 @@ pub fn refused_new(kind: VdevKind, guid: u64) -> OxideResult<Vdev> {
     })
 }
 
-/// Open any refused vdev type — always returns ENOSYS.
+/// Open a refused vdev type.
+///
+/// - `indirect` — **EOPNOTSUPP** (a valid C type we do not implement — a
+///   documented deviation; C imports it fine).
+/// - `log` / `l2cache` / `top` / `spare` / `replacing` — **EINVAL** (C
+///   `vdev_alloc` fails `EINVAL`; `spare`/`replacing` are VDEV-4/5
+///   placeholders).
+///
+/// The `CantOpen` + `UnsupportedFeature` aux is set for `zpool status` display.
 pub fn refused_open(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
-    OxideResult::Err(Error::NotSupported)
+    match vdev.kind {
+        VdevKind::Indirect => OxideResult::Err(Error::NotSupported),
+        _ => OxideResult::Err(Error::InvalidArgument),
+    }
 }
 
 /// Start I/O on any refused vdev type — always returns ENOSYS.
@@ -72,8 +95,35 @@ mod tests {
     }
 
     #[test]
-    fn indirect_refused() {
-        test_refused_kind(VdevKind::Indirect, "indirect");
+    fn indirect_refused_is_enotsup() {
+        // VDEV-6 (d): `indirect` is a valid C type we do not implement, so
+        // it refuses with EOPNOTSUPP (a documented deviation), not EINVAL.
+        assert_eq!(VdevKind::Indirect.name(), "indirect");
+        let vdev = refused_new(VdevKind::Indirect, 12345).unwrap();
+        let result = refused_open(&vdev);
+        assert!(
+            matches!(result, Err(Error::NotSupported)),
+            "indirect must refuse with EOPNOTSUPP (got {result:?})"
+        );
+        assert_eq!(vdev.state(), VdevState::CantOpen);
+        assert_eq!(vdev.aux(), VdevAux::UnsupportedFeature);
+    }
+
+    #[test]
+    fn log_l2cache_refused_is_einvalid() {
+        // VDEV-6 (b): `log`/`l2cache` are types with no C ops, so they refuse
+        // with EINVAL (C `vdev_alloc` parity), distinct from `indirect`.
+        for kind in [VdevKind::Log, VdevKind::L2cache] {
+            let vdev = refused_new(kind, 12345).unwrap();
+            let result = refused_open(&vdev);
+            assert!(
+                matches!(result, Err(Error::InvalidArgument)),
+                "{:?} must refuse with EINVAL (got {result:?})",
+                kind
+            );
+            assert_eq!(vdev.state(), VdevState::CantOpen);
+            assert_eq!(vdev.aux(), VdevAux::UnsupportedFeature);
+        }
     }
 
     #[test]

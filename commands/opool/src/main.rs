@@ -500,6 +500,15 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         bail!("--mirror and --raidz are mutually exclusive");
     }
 
+    // VDEV-6 (a): C `zpool create` has **no** `--log`/`--cache` options
+    // (optstring `:fndR:m:o:O:t:`, zpool_main.c:1989); SLOG/L2ARC are not
+    // implemented. Hard-reject them rather than accepting-and-ignoring — the
+    // old behavior silently dropped the flags on the engine path.
+    if log || cache {
+        let flag = if log { "--log" } else { "--cache" };
+        bail!("invalid option: {flag} is not supported (zpool create has no log/cache vdevs; SLOG/L2ARC are not implemented)");
+    }
+
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
 
@@ -2022,6 +2031,60 @@ mod tests {
             is_cache: false,
         };
         assert!(spec.validate().is_err());
+    }
+
+    // ── VDEV-6 (a): `--log`/`--cache` are hard rejections ──────────────
+
+    /// Build a single-disk `CreateArgs` with the given log/cache flags.
+    fn create_args<'a>(
+        path: &'a String,
+        props: &'a [String],
+        log: bool,
+        cache: bool,
+    ) -> CreateArgs<'a> {
+        CreateArgs {
+            name: "tank",
+            paths: std::slice::from_ref(path),
+            size: "10M",
+            mirror: false,
+            raidz: false,
+            parity: 0,
+            log,
+            cache,
+            force: false,
+            properties: props,
+            json: false,
+            mount: None,
+        }
+    }
+
+    fn one_path_props() -> (String, Vec<String>) {
+        (String::from("/dev/sda"), Vec::new())
+    }
+
+    #[test]
+    fn create_rejects_log_flag() {
+        let (path, props) = one_path_props();
+        let result = cmd_create(create_args(&path, &props, true, false));
+        assert!(result.is_err(), "create --log must be rejected");
+        let msg = format!("{:?}", result.unwrap_err());
+        assert!(msg.contains("--log"), "rejection must name --log: {msg}");
+        assert!(
+            msg.contains("not supported"),
+            "rejection must say it is not supported: {msg}"
+        );
+    }
+
+    #[test]
+    fn create_rejects_cache_flag() {
+        let (path, props) = one_path_props();
+        let result = cmd_create(create_args(&path, &props, false, true));
+        assert!(result.is_err(), "create --cache must be rejected");
+        let msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            msg.contains("--cache"),
+            "rejection must name --cache: {msg}"
+        );
     }
 
     #[test]

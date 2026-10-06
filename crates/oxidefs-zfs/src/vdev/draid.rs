@@ -34,10 +34,12 @@ pub fn draid_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
     })
 }
 
-/// Open a DRAID vdev — refused for MVP.
+/// Open a DRAID vdev — refused with C parity (`EINVAL`) until VDEV-3
+/// implements it. The `CantOpen` + `UnsupportedFeature` aux stays for
+/// `zpool status` display.
 pub fn draid_open(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
-    OxideResult::Err(Error::NotSupported)
+    OxideResult::Err(Error::InvalidArgument)
 }
 
 /// Start I/O on a DRAID vdev — refused for MVP.
@@ -68,10 +70,12 @@ pub fn draid_spare_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
     })
 }
 
-/// Open a DRAID spare vdev — refused for MVP.
+/// Open a DRAID spare vdev — refused with C parity (`EINVAL`) until VDEV-3
+/// implements it. The `CantOpen` + `UnsupportedFeature` aux stays for
+/// `zpool status` display.
 pub fn draid_spare_open(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
-    OxideResult::Err(Error::NotSupported)
+    OxideResult::Err(Error::InvalidArgument)
 }
 
 #[cfg(test)]

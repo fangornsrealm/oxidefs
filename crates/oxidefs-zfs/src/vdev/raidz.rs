@@ -34,10 +34,12 @@ pub fn raidz_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
     })
 }
 
-/// Open a RAIDZ vdev — refused for MVP.
+/// Open a RAIDZ vdev — refused with C parity (`EINVAL`) until VDEV-2
+/// implements it. The `CantOpen` + `UnsupportedFeature` aux stays for
+/// `zpool status` display.
 pub fn raidz_open(vdev: &Vdev) -> OxideResult<()> {
     vdev_set_state(vdev, VdevState::CantOpen, VdevAux::UnsupportedFeature, 0);
-    OxideResult::Err(Error::NotSupported)
+    OxideResult::Err(Error::InvalidArgument)
 }
 
 /// Start I/O on a RAIDZ vdev — refused for MVP.
