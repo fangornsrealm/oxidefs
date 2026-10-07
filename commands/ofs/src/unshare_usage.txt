@@ -1,0 +1,8 @@
+usage:
+	unshare <-a [nfs|smb] | filesystem|mountpoint>
+
+For the property list, run: zfs set|get
+
+For the delegated permission list, run: zfs allow|unallow
+
+For further help on a command or topic, run: zfs help [<topic>]

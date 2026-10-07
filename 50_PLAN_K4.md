@@ -356,6 +356,29 @@ Implementation notes:
     (C checks the mountpoint is not "legacy" before sharing).
 ```
 
+**Status (2026-10-07): ✅ GREEN (live-C-oracle parity, both backends).**
+Implemented as a hand-rolled CLI in `commands/ofs/src/share.rs`
+(intercepted before `Cli::parse`, the D08/D09 pattern) mirroring the live
+OpenZFS 2.4.4 `zfs_do_share` / `zfs_do_unshare` byte-for-byte
+(`cmd/zfs/zfs_main.c` `share_mount` + `unshare_unmount` + `share_mount_one`
++ `sa_protocol_decode`):
+- MVP invariant — `sharenfs` and `sharesmb` are both `off` on every dataset
+  (the properties the engine does not lower; they are absent from
+  `oxidefs-zfs::dsl::prop`), so every dataset is a C **legacy share** (the
+default ZFS state). The live oracle confirms: `zfs share <ds>` / `zfs
+unshare <ds>` → the op-specific two-line legacy error (rc 1, stderr), and
+`zfs share -a [nfs|smb]` / `zfs unshare -a` silently skip them all (C
+`share_mount_one` `explicit = B_FALSE`) → rc 0.
+- `-a [nfs|smb]` protocol validation is case-sensitive (C
+`sa_protocol_decode`); a bad protocol → `share type must be one of: nfs,
+smb` + usage (rc 2); the no-arg / too-many-args / invalid-option gates →
+usage on stderr, rc 2. Byte-pinned usage texts:
+`commands/ofs/src/{share,unshare}_usage.txt`.
+- Validated: `cargo test -p ofs --test share` (3 tests, byte-exact
+rc/stdout/stderr); parity harness `tests/parity/d11_share_unshare.sh`
+(registered as **D11** in `run.sh`, both backends) — **D11 PASS on zfs
+and oxide**; full `make parity` green both backends.
+
 **Userspace / groupspace / projectspace — quota queries (§5.21)**
 ```
 C path:
@@ -650,6 +673,11 @@ Implementation notes:
 - **CLI parity** for dataset `create, list, destroy, rename, mount, unmount,
   set, get, inherit, holds, allow, unallow, upgrade, share, unshare,
   userspace, groupspace, projectspace, project`.
+  **Status (2026-10-07):** every verb above is green except the D10 quota
+  verbs (`userspace` / `groupspace` / `projectspace` / `project`) — the
+documented INVAL (SA layer + quota ZAP unported). `share` / `unshare`
+(§5.20) landed as the last remaining verb — live-C-oracle byte parity, D11
+PASS on both backends (see the §1.3 share/unshare status note).
 - **On-disk parity** — datasets are readable/writable across backends.
 - **K5-gated operations** (rollback, bookmark, diff) are planned and
   specified; their implementation and tests land in K5.

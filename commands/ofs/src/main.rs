@@ -16,6 +16,8 @@
 //! - `ofs allow`     – delegated permissions: list / grant (engine mode)
 //! - `ofs unallow`   – delegated permissions: remove (engine mode)
 //! - `ofs upgrade`   – filesystem (ZPL) version upgrade (engine mode)
+//! - `ofs share`     – NFS / SMB export management (engine mode)
+//! - `ofs unshare`   – NFS / SMB export management (engine mode)
 //! - `ofs promote`   – promote a clone to the head (engine mode)
 //! - `ofs fs`        – ZPL file I/O: format / create / write / read / rm /
 //!                     rmdir / mv / ls / stat (engine mode)
@@ -43,6 +45,9 @@ use serde::{Deserialize, Serialize};
 /// `ofs allow` / `ofs unallow` (D08) — hand-rolled in `allow.rs` (the C
 /// rc-0 / usage-on-stdout and exact-wording quirks cannot ride on clap).
 mod allow;
+/// `ofs share` / `ofs unshare` (K4 §5.20 CLI parity) — hand-rolled in
+/// `share.rs` (the C rc + stream + exact-wording quirks cannot ride on clap).
+mod share;
 /// `ofs upgrade` (D09) — hand-rolled in `upgrade.rs` (the C rc + stream +
 /// exact-wording quirks cannot ride on clap).
 mod upgrade;
@@ -477,6 +482,8 @@ fn main() -> ExitCode {
             "allow" => std::process::exit(allow::handle(allow::Op::Allow, &argv[2..])),
             "unallow" => std::process::exit(allow::handle(allow::Op::Unallow, &argv[2..])),
             "upgrade" => std::process::exit(upgrade::handle(&argv[2..])),
+            "share" => std::process::exit(share::handle(share::Op::Share, &argv[2..])),
+            "unshare" => std::process::exit(share::handle(share::Op::Unshare, &argv[2..])),
             _ => {}
         }
     }

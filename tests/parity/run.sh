@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# D01–D10 parity driver — PLAN_integration_test_harness.md §3.
+# D01–D11 parity driver — PLAN_integration_test_harness.md §3.
 #
 #   make parity                  both backends (zfs, then oxide)
 #   make parity BACKEND=oxide    a single backend
@@ -142,6 +142,10 @@ run_zfs_backend() {
     # escape hatch: the SA layer (sa.c) + zfs_quota.c quota ZAP + projid are
     # unimplemented (d10_userquota.sh carries the documented rationale).
     run_x zfs D10 d10_userquota.sh
+    # D11 (share / unshare — K4 §5.20 CLI parity): every dataset is a legacy
+    # share in the MVP (both `sharenfs` / `sharesmb` off) → the explicit `<ds>`
+    # form is the C two-line legacy error and the `-a` pass is silent rc 0.
+    run_d zfs D11 d11_share_unshare.sh
     run_d zfs S01 s01_snapshot.sh
     run_d zfs S02 s02_clone.sh
     run_d zfs S03 s03_destroy_snap.sh
@@ -183,6 +187,10 @@ run_oxide_backend() {
     # escape hatch: the SA layer (sa.c) + zfs_quota.c quota ZAP + projid are
     # unimplemented (d10_userquota.sh carries the documented rationale).
     run_x oxide D10 d10_userquota.sh
+    # D11 (share / unshare — K4 §5.20 CLI parity): every dataset is a legacy
+    # share in the MVP (both `sharenfs` / `sharesmb` off) → the explicit `<ds>`
+    # form is the C two-line legacy error and the `-a` pass is silent rc 0.
+    run_d oxide D11 d11_share_unshare.sh
     run_d oxide S01 s01_snapshot.sh
     run_d oxide S02 s02_clone.sh
     run_d oxide S03 s03_destroy_snap.sh
@@ -266,4 +274,4 @@ fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01–D10 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented engine gaps — K6-13/K5, K8a, K4 D10 INVAL)\n'
+printf 'D01–D11 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented engine gaps — K6-13/K5, K8a, K4 D10 INVAL)\n'
