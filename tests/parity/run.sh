@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# D01–D09 parity driver — PLAN_integration_test_harness.md §3.
+# D01–D10 parity driver — PLAN_integration_test_harness.md §3.
 #
 #   make parity                  both backends (zfs, then oxide)
 #   make parity BACKEND=oxide    a single backend
@@ -137,6 +137,10 @@ run_zfs_backend() {
     run_d zfs D06 d06_properties.sh
     run_d zfs D08 d08_allow.sh
     run_d zfs D09 d09_upgrade.sh
+    # D10 (userspace/groupspace/projectspace) is INVAL — the K4 gate's own
+    # escape hatch: the SA layer (sa.c) + zfs_quota.c quota ZAP + projid are
+    # unimplemented (d10_userquota.sh carries the documented rationale).
+    run_x zfs D10 d10_userquota.sh
     run_d zfs S01 s01_snapshot.sh
     run_d zfs S02 s02_clone.sh
     run_d zfs S03 s03_destroy_snap.sh
@@ -173,6 +177,10 @@ run_oxide_backend() {
     run_d oxide D06 d06_properties.sh
     run_d oxide D08 d08_allow.sh
     run_d oxide D09 d09_upgrade.sh
+    # D10 (userspace/groupspace/projectspace) is INVAL — the K4 gate's own
+    # escape hatch: the SA layer (sa.c) + zfs_quota.c quota ZAP + projid are
+    # unimplemented (d10_userquota.sh carries the documented rationale).
+    run_x oxide D10 d10_userquota.sh
     run_d oxide S01 s01_snapshot.sh
     run_d oxide S02 s02_clone.sh
     run_d oxide S03 s03_destroy_snap.sh
@@ -256,4 +264,4 @@ fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01–D09 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'
+printf 'D01–D10 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented engine gaps — K6-13/K5, K8a, K4 D10 INVAL)\n'

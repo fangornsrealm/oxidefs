@@ -600,6 +600,18 @@ Implementation notes:
    - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
    - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.
    - **D10** userspace/groupspace/projectspace: create a file as uid 1000; `ofs userspace tank/data 1000` shows quota + used; `ofs groupspace tank/data 1000` shows group quota; `ofs project -s tank/data/file 42` sets projid; `ofs project -g tank/data/file` → 42. (Gated on K4 ZPL + SA layer; if SA is not yet complete, D10 is marked INVAL and documented.)
+     **Status (2026-10-07): INVAL (documented).** The gate's escape hatch
+     applies: the SA layer (`sa.c`, Layer 4 §4.6) is unported —
+     `oxidefs-zfs::dmu` has no `sa` module (dnode bonus carries no SA record),
+     there are no userquota/groupquota ZAP objects (C: `zfs_quota.c`
+     `zfs_userquota_prop_to_obj`), no per-inode uid/gid/projid quota counters,
+     and `ofs` exposes no userspace/groupspace/project verbs. The C oracle
+     implements the verbs (live OpenZFS `zfs userspace`, `zfs_main.c:3362`),
+     but parity is impossible until the SA layer + quota ZAP land. The parity
+     harness records D10 as a documented SKIP on both backends
+     (`tests/parity/d10_userquota.sh`, the exit-99 convention). Re-validate
+     when the SA layer + `zfs_quota.c`-equivalent quota ZAP + projid are
+     implemented.
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).
