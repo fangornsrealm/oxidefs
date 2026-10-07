@@ -54,12 +54,24 @@ pub fn dispatch_control(
         IocCmd::PoolStats => pool_stats(ctx, payload),
         IocCmd::PoolScrub => pool_scrub(ctx, payload),
         IocCmd::PoolConfigs => pool_configs(ctx, payload),
+        IocCmd::PoolCheckpoint => Err(Error::NotSupported),
+        IocCmd::PoolDiscardCheckpoint => Err(Error::NotSupported),
+        IocCmd::PoolInitialize => Err(Error::NotSupported),
+        IocCmd::PoolTrim => Err(Error::NotSupported),
+        IocCmd::PoolPrefetch => Err(Error::NotSupported),
+        IocCmd::PoolReguid => Err(Error::NotSupported),
+        IocCmd::PoolReopen => Err(Error::NotSupported),
+        IocCmd::PoolSync => Err(Error::NotSupported),
+        IocCmd::PoolWait => Err(Error::NotSupported),
+        IocCmd::PoolCondense => Err(Error::NotSupported),
+        IocCmd::PoolDdtPrune => Err(Error::NotSupported),
 
         // ── Vdev management ────────────────────────────────────────
         IocCmd::VdevAdd => vdev_add(ctx, payload),
         IocCmd::VdevAttach => vdev_attach(ctx, payload),
         IocCmd::VdevRemove => vdev_remove(ctx, payload),
         IocCmd::VdevSetState => vdev_set_state(ctx, payload),
+        IocCmd::VdevSplit => Err(Error::NotSupported),
 
         // ── Dataset management ─────────────────────────────────────
         IocCmd::Create => dataset_create(ctx, payload),
@@ -104,9 +116,11 @@ pub fn dispatch_control(
         IocCmd::VdevGetProp => vdev_get_prop(ctx, payload),
         IocCmd::VdevGetProps => vdev_get_props(ctx, payload),
 
-        // ── Misc ───────────────────────────────────────────────────
+        // ── Misc ─────────────────────────────────────────────────────
         IocCmd::TmpSnapshot => dataset_snapshot(ctx, payload),
         IocCmd::SpaceSnaps => Err(Error::NotSupported),
+        IocCmd::Clear => Err(Error::NotSupported),
+        IocCmd::ErrorLog => Err(Error::NotSupported),
 
         // ── Fallback (IocCmd is #[non_exhaustive]) ──────────────────
         _ => Err(Error::NotSupported),
@@ -1696,9 +1710,23 @@ mod tests {
             IocCmd::PoolFreeze,
             IocCmd::PoolUpgrade,
             IocCmd::PoolGetHistory,
+            IocCmd::PoolCheckpoint,
+            IocCmd::PoolDiscardCheckpoint,
+            IocCmd::PoolInitialize,
+            IocCmd::PoolTrim,
+            IocCmd::PoolPrefetch,
+            IocCmd::PoolReguid,
+            IocCmd::PoolReopen,
+            IocCmd::PoolSync,
+            IocCmd::PoolWait,
+            IocCmd::PoolCondense,
+            IocCmd::PoolDdtPrune,
             IocCmd::VdevDetach,
             IocCmd::VdevSetPath,
             IocCmd::VdevSetFru,
+            IocCmd::VdevSplit,
+            IocCmd::Clear,
+            IocCmd::ErrorLog,
         ] {
             let result = dispatch_control(&ctx, cmd, &payload);
             assert!(

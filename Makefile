@@ -138,7 +138,7 @@ parity-algs:
 
 # Userspace-kernel unit tests (70_PLAN_userspace_kernel_unit_tests.md §7/§8):
 #   L0 (G1) — nvpair/core/ioctl/safe unit suites + ZfsCmd offset const-asserts
-#   L1 (G2) — the 44-row dispatch_control matrix (crates/oxidefs-fuse/tests/userspace.rs)
+#   L1 (G2) — the 58-row dispatch_control matrix (crates/oxidefs-fuse/tests/userspace.rs)
 #   G3    — record.sh: emit the fixtures/*.req/.resp goldens + manifest.tsv, no FAIL
 # All three are NO-ROOT: `cargo test` + record.sh only. Usage:
 #   make userspace-test

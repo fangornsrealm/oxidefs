@@ -4,11 +4,11 @@
 //! This is the "no root, deterministic" leg. It drives the *real*
 //! [`oxidefs_fuse::control::dispatch_control`] — the user-space embodiment of
 //! the in-kernel dispatcher that `opool`/`ofs` call today — against a fresh
-//! [`FuseContext`] for **every** `IocCmd` in `IocCmd::ALL` (44 rows), and
+//! [`FuseContext`] for **every** `IocCmd` in `IocCmd::ALL` (58 rows), and
 //! asserts three things per row (70_PLAN §5.2):
 //!
 //!   1. **errno** — `0` on success, else the positive C-parity `errno`
-//!      (`Error::to_errno`). Registered handlers → `0`; the 12 unregistered
+//!      (`Error::to_errno`). Registered handlers → `0`; the 26 unregistered
 //!      arms → `EOPNOTSUPP` (`NotSupported`) at L1 (`ENOTTY` is the C-kernel
 //!      L2 bar — see §6 / `replay.sh`).
 //!   2. **typed response** (Strategy B) — the handler's JSON fields match the
@@ -134,8 +134,10 @@ fn in_record_mode() -> bool {
     std::env::var("USERSPACE_KERNEL_RECORD").is_ok_and(|v| v == "1")
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// The 44-row table (one per IocCmd::ALL variant, in declaration order)
+// ───────────────────────────────────────────────────────────────────
+// The 58-row table (one per IocCmd::ALL variant; rows 01–44 in declaration
+// order, rows 45–58 are the opool Phase A additions, appended after the
+// original 44 for fixture-name stability)
 // ─────────────────────────────────────────────────────────────────────
 
 /// A single L1 row: the command, its `zc_name`, the JSON payload, the setup
@@ -528,6 +530,21 @@ fn all_rows() -> Vec<Row> {
             0,
             vec![("target", json!("tank/recv")), ("received", json!(true))],
         ),
+        // ── opool Phase A additions (all unregistered → EOPNOTSUPP) ──
+        not_supported("45_pool_checkpoint", IocCmd::PoolCheckpoint),
+        not_supported("46_pool_discard_checkpoint", IocCmd::PoolDiscardCheckpoint),
+        not_supported("47_pool_initialize", IocCmd::PoolInitialize),
+        not_supported("48_pool_trim", IocCmd::PoolTrim),
+        not_supported("49_pool_prefetch", IocCmd::PoolPrefetch),
+        not_supported("50_pool_reguid", IocCmd::PoolReguid),
+        not_supported("51_pool_reopen", IocCmd::PoolReopen),
+        not_supported("52_pool_sync", IocCmd::PoolSync),
+        not_supported("53_pool_wait", IocCmd::PoolWait),
+        not_supported("54_pool_condense", IocCmd::PoolCondense),
+        not_supported("55_pool_ddt_prune", IocCmd::PoolDdtPrune),
+        not_supported("56_vdev_split", IocCmd::VdevSplit),
+        not_supported("57_clear", IocCmd::Clear),
+        not_supported("58_error_log", IocCmd::ErrorLog),
     ]
 }
 
@@ -589,11 +606,11 @@ fn write_fixtures(fixtures: &[(Row, i32, String)]) {
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
-/// G2: every one of the 44 `IocCmd::ALL` rows, through the real
+/// G2: every one of the 58 `IocCmd::ALL` rows, through the real
 /// `dispatch_control`, asserts the C-parity errno + the typed response fields,
 /// and (when a golden is present) the masked response bytes.
 #[test]
-fn l1_dispatch_matrix_all_44() {
+fn l1_dispatch_matrix_all_58() {
     let rows = all_rows();
     assert_eq!(
         rows.len(),

@@ -12,9 +12,9 @@ USK_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/userspace-kernel/lib.sh
 . "$USK_SRC_DIR/lib.sh"
 
-# One .req/.resp pair per IocCmd::ALL row: 44 rows (43 unique ioctl codes —
+# One .req/.resp pair per IocCmd::ALL row: 58 rows (57 unique ioctl codes —
 # VdevGetProp and VdevGetProps both register 0x5a55).
-EXPECTED_ROWS=44
+EXPECTED_ROWS=58
 
 cd "$USK_ROOT"
 

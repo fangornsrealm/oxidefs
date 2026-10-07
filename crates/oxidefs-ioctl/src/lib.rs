@@ -258,6 +258,17 @@ pub enum IocCmd {
     PoolScrub,
     PoolSetProps,
     PoolGetProps,
+    PoolCheckpoint,
+    PoolDiscardCheckpoint,
+    PoolInitialize,
+    PoolTrim,
+    PoolPrefetch,
+    PoolReguid,
+    PoolReopen,
+    PoolSync,
+    PoolWait,
+    PoolCondense,
+    PoolDdtPrune,
 
     // -- Vdev management ---------------------------------------------------
     VdevAdd,
@@ -269,6 +280,7 @@ pub enum IocCmd {
     VdevSetFru,
     VdevGetProp,
     VdevGetProps,
+    VdevSplit,
 
     // -- Dataset / object-set ----------------------------------------------
     Create,
@@ -294,15 +306,19 @@ pub enum IocCmd {
     SendProgress,
     SendSpace,
     Receive,
+
+    // -- Misc ----------------------------------------------------------------
+    Clear,
+    ErrorLog,
 }
 
 impl IocCmd {
-    /// All 44 MVP `IocCmd` variants, in declaration order.
+    /// All 58 `IocCmd` variants, in declaration order.
     ///
     /// Note: `VdevGetProp` and `VdevGetProps` both map to
-    /// `ZFS_IOC_VDEV_GET_PROPS` (`0x5a55`), so the 44 variants cover
-    /// **43 unique** ioctl codes.
-    pub const ALL: [IocCmd; 44] = [
+    /// `ZFS_IOC_VDEV_GET_PROPS` (`0x5a55`), so the 58 variants cover
+    /// **57 unique** ioctl codes.
+    pub const ALL: [IocCmd; 58] = [
         Self::PoolCreate,
         Self::PoolDestroy,
         Self::PoolImport,
@@ -317,6 +333,17 @@ impl IocCmd {
         Self::PoolScrub,
         Self::PoolSetProps,
         Self::PoolGetProps,
+        Self::PoolCheckpoint,
+        Self::PoolDiscardCheckpoint,
+        Self::PoolInitialize,
+        Self::PoolTrim,
+        Self::PoolPrefetch,
+        Self::PoolReguid,
+        Self::PoolReopen,
+        Self::PoolSync,
+        Self::PoolWait,
+        Self::PoolCondense,
+        Self::PoolDdtPrune,
         Self::VdevAdd,
         Self::VdevRemove,
         Self::VdevSetState,
@@ -326,6 +353,7 @@ impl IocCmd {
         Self::VdevSetFru,
         Self::VdevGetProp,
         Self::VdevGetProps,
+        Self::VdevSplit,
         Self::Create,
         Self::Destroy,
         Self::Rollback,
@@ -347,6 +375,8 @@ impl IocCmd {
         Self::SendProgress,
         Self::SendSpace,
         Self::Receive,
+        Self::Clear,
+        Self::ErrorLog,
     ];
 
     /// Convert from the raw `u32` ioctl command number.
@@ -369,6 +399,17 @@ impl IocCmd {
             ZFS_IOC_POOL_SCRUB => Self::PoolScrub,
             ZFS_IOC_POOL_SET_PROPS => Self::PoolSetProps,
             ZFS_IOC_POOL_GET_PROPS => Self::PoolGetProps,
+            ZFS_IOC_POOL_CHECKPOINT => Self::PoolCheckpoint,
+            ZFS_IOC_POOL_DISCARD_CHECKPOINT => Self::PoolDiscardCheckpoint,
+            ZFS_IOC_POOL_INITIALIZE => Self::PoolInitialize,
+            ZFS_IOC_POOL_TRIM => Self::PoolTrim,
+            ZFS_IOC_POOL_PREFETCH => Self::PoolPrefetch,
+            ZFS_IOC_POOL_REGUID => Self::PoolReguid,
+            ZFS_IOC_POOL_REOPEN => Self::PoolReopen,
+            ZFS_IOC_POOL_SYNC => Self::PoolSync,
+            ZFS_IOC_WAIT => Self::PoolWait,
+            ZFS_IOC_POOL_CONDENSE => Self::PoolCondense,
+            ZFS_IOC_DDT_PRUNE => Self::PoolDdtPrune,
             ZFS_IOC_VDEV_ADD => Self::VdevAdd,
             ZFS_IOC_VDEV_REMOVE => Self::VdevRemove,
             ZFS_IOC_VDEV_SET_STATE => Self::VdevSetState,
@@ -376,6 +417,7 @@ impl IocCmd {
             ZFS_IOC_VDEV_DETACH => Self::VdevDetach,
             ZFS_IOC_VDEV_SETPATH => Self::VdevSetPath,
             ZFS_IOC_VDEV_SETFRU => Self::VdevSetFru,
+            ZFS_IOC_VDEV_SPLIT => Self::VdevSplit,
 
             ZFS_IOC_VDEV_GET_PROPS => Self::VdevGetProps,
             ZFS_IOC_CREATE => Self::Create,
@@ -399,6 +441,8 @@ impl IocCmd {
             ZFS_IOC_SEND_PROGRESS => Self::SendProgress,
             ZFS_IOC_SEND_SPACE => Self::SendSpace,
             ZFS_IOC_RECEIVE => Self::Receive,
+            ZFS_IOC_CLEAR => Self::Clear,
+            ZFS_IOC_ERROR_LOG => Self::ErrorLog,
             _ => return None,
         })
     }
@@ -421,6 +465,17 @@ impl IocCmd {
             Self::PoolScrub => ZFS_IOC_POOL_SCRUB,
             Self::PoolSetProps => ZFS_IOC_POOL_SET_PROPS,
             Self::PoolGetProps => ZFS_IOC_POOL_GET_PROPS,
+            Self::PoolCheckpoint => ZFS_IOC_POOL_CHECKPOINT,
+            Self::PoolDiscardCheckpoint => ZFS_IOC_POOL_DISCARD_CHECKPOINT,
+            Self::PoolInitialize => ZFS_IOC_POOL_INITIALIZE,
+            Self::PoolTrim => ZFS_IOC_POOL_TRIM,
+            Self::PoolPrefetch => ZFS_IOC_POOL_PREFETCH,
+            Self::PoolReguid => ZFS_IOC_POOL_REGUID,
+            Self::PoolReopen => ZFS_IOC_POOL_REOPEN,
+            Self::PoolSync => ZFS_IOC_POOL_SYNC,
+            Self::PoolWait => ZFS_IOC_WAIT,
+            Self::PoolCondense => ZFS_IOC_POOL_CONDENSE,
+            Self::PoolDdtPrune => ZFS_IOC_DDT_PRUNE,
             Self::VdevAdd => ZFS_IOC_VDEV_ADD,
             Self::VdevRemove => ZFS_IOC_VDEV_REMOVE,
             Self::VdevSetState => ZFS_IOC_VDEV_SET_STATE,
@@ -430,6 +485,7 @@ impl IocCmd {
             Self::VdevSetFru => ZFS_IOC_VDEV_SETFRU,
             Self::VdevGetProp => ZFS_IOC_VDEV_GET_PROPS,
             Self::VdevGetProps => ZFS_IOC_VDEV_GET_PROPS,
+            Self::VdevSplit => ZFS_IOC_VDEV_SPLIT,
             Self::Create => ZFS_IOC_CREATE,
             Self::Destroy => ZFS_IOC_DESTROY,
             Self::Rollback => ZFS_IOC_ROLLBACK,
@@ -451,6 +507,8 @@ impl IocCmd {
             Self::SendProgress => ZFS_IOC_SEND_PROGRESS,
             Self::SendSpace => ZFS_IOC_SEND_SPACE,
             Self::Receive => ZFS_IOC_RECEIVE,
+            Self::Clear => ZFS_IOC_CLEAR,
+            Self::ErrorLog => ZFS_IOC_ERROR_LOG,
         }
     }
 
@@ -473,6 +531,17 @@ impl IocCmd {
                 | Self::PoolScrub
                 | Self::PoolSetProps
                 | Self::PoolGetProps
+                | Self::PoolCheckpoint
+                | Self::PoolDiscardCheckpoint
+                | Self::PoolInitialize
+                | Self::PoolTrim
+                | Self::PoolPrefetch
+                | Self::PoolReguid
+                | Self::PoolReopen
+                | Self::PoolSync
+                | Self::PoolWait
+                | Self::PoolCondense
+                | Self::PoolDdtPrune
                 | Self::VdevAdd
                 | Self::VdevRemove
                 | Self::VdevSetState
@@ -482,6 +551,7 @@ impl IocCmd {
                 | Self::VdevSetFru
                 | Self::VdevGetProp
                 | Self::VdevGetProps
+                | Self::Clear
         )
     }
 
@@ -662,6 +732,107 @@ mod tests {
     }
 
     #[test]
+    fn pool_checkpoint_roundtrip() {
+        let cmd = IocCmd::PoolCheckpoint;
+        assert_eq!(cmd.to_u32(), 0x5a4d);
+        assert_eq!(IocCmd::from_u32(0x5a4d), Some(IocCmd::PoolCheckpoint));
+    }
+
+    #[test]
+    fn pool_discard_checkpoint_roundtrip() {
+        let cmd = IocCmd::PoolDiscardCheckpoint;
+        assert_eq!(cmd.to_u32(), 0x5a4e);
+        assert_eq!(
+            IocCmd::from_u32(0x5a4e),
+            Some(IocCmd::PoolDiscardCheckpoint)
+        );
+    }
+
+    #[test]
+    fn pool_initialize_roundtrip() {
+        let cmd = IocCmd::PoolInitialize;
+        assert_eq!(cmd.to_u32(), 0x5a4f);
+        assert_eq!(IocCmd::from_u32(0x5a4f), Some(IocCmd::PoolInitialize));
+    }
+
+    #[test]
+    fn pool_trim_roundtrip() {
+        let cmd = IocCmd::PoolTrim;
+        assert_eq!(cmd.to_u32(), 0x5a50);
+        assert_eq!(IocCmd::from_u32(0x5a50), Some(IocCmd::PoolTrim));
+    }
+
+    #[test]
+    fn pool_prefetch_roundtrip() {
+        let cmd = IocCmd::PoolPrefetch;
+        assert_eq!(cmd.to_u32(), 0x5a58);
+        assert_eq!(IocCmd::from_u32(0x5a58), Some(IocCmd::PoolPrefetch));
+    }
+
+    #[test]
+    fn pool_reguid_roundtrip() {
+        let cmd = IocCmd::PoolReguid;
+        assert_eq!(cmd.to_u32(), 0x5a3c);
+        assert_eq!(IocCmd::from_u32(0x5a3c), Some(IocCmd::PoolReguid));
+    }
+
+    #[test]
+    fn pool_reopen_roundtrip() {
+        let cmd = IocCmd::PoolReopen;
+        assert_eq!(cmd.to_u32(), 0x5a3d);
+        assert_eq!(IocCmd::from_u32(0x5a3d), Some(IocCmd::PoolReopen));
+    }
+
+    #[test]
+    fn pool_sync_roundtrip() {
+        let cmd = IocCmd::PoolSync;
+        assert_eq!(cmd.to_u32(), 0x5a47);
+        assert_eq!(IocCmd::from_u32(0x5a47), Some(IocCmd::PoolSync));
+    }
+
+    #[test]
+    fn pool_wait_roundtrip() {
+        let cmd = IocCmd::PoolWait;
+        assert_eq!(cmd.to_u32(), 0x5a53);
+        assert_eq!(IocCmd::from_u32(0x5a53), Some(IocCmd::PoolWait));
+    }
+
+    #[test]
+    fn pool_condense_roundtrip() {
+        let cmd = IocCmd::PoolCondense;
+        assert_eq!(cmd.to_u32(), 0x5a5a);
+        assert_eq!(IocCmd::from_u32(0x5a5a), Some(IocCmd::PoolCondense));
+    }
+
+    #[test]
+    fn pool_ddt_prune_roundtrip() {
+        let cmd = IocCmd::PoolDdtPrune;
+        assert_eq!(cmd.to_u32(), 0x5a59);
+        assert_eq!(IocCmd::from_u32(0x5a59), Some(IocCmd::PoolDdtPrune));
+    }
+
+    #[test]
+    fn vdev_split_roundtrip() {
+        let cmd = IocCmd::VdevSplit;
+        assert_eq!(cmd.to_u32(), 0x5a34);
+        assert_eq!(IocCmd::from_u32(0x5a34), Some(IocCmd::VdevSplit));
+    }
+
+    #[test]
+    fn clear_roundtrip() {
+        let cmd = IocCmd::Clear;
+        assert_eq!(cmd.to_u32(), 0x5a21);
+        assert_eq!(IocCmd::from_u32(0x5a21), Some(IocCmd::Clear));
+    }
+
+    #[test]
+    fn error_log_roundtrip() {
+        let cmd = IocCmd::ErrorLog;
+        assert_eq!(cmd.to_u32(), 0x5a20);
+        assert_eq!(IocCmd::from_u32(0x5a20), Some(IocCmd::ErrorLog));
+    }
+
+    #[test]
     fn unknown_command_returns_none() {
         assert_eq!(IocCmd::from_u32(0x0000), None);
         assert_eq!(IocCmd::from_u32(0xFFFF), None);
@@ -679,6 +850,20 @@ mod tests {
         assert!(IocCmd::VdevAdd.is_pool_cmd());
         assert!(IocCmd::VdevAttach.is_pool_cmd());
         assert!(IocCmd::VdevDetach.is_pool_cmd());
+        assert!(IocCmd::PoolCheckpoint.is_pool_cmd());
+        assert!(IocCmd::PoolDiscardCheckpoint.is_pool_cmd());
+        assert!(IocCmd::PoolInitialize.is_pool_cmd());
+        assert!(IocCmd::PoolTrim.is_pool_cmd());
+        assert!(IocCmd::PoolPrefetch.is_pool_cmd());
+        assert!(IocCmd::PoolReguid.is_pool_cmd());
+        assert!(IocCmd::PoolReopen.is_pool_cmd());
+        assert!(IocCmd::PoolSync.is_pool_cmd());
+        assert!(IocCmd::PoolWait.is_pool_cmd());
+        assert!(IocCmd::PoolCondense.is_pool_cmd());
+        assert!(IocCmd::PoolDdtPrune.is_pool_cmd());
+        assert!(IocCmd::Clear.is_pool_cmd());
+        assert!(!IocCmd::VdevSplit.is_pool_cmd());
+        assert!(!IocCmd::ErrorLog.is_pool_cmd());
         assert!(!IocCmd::Create.is_pool_cmd());
         assert!(!IocCmd::Snapshot.is_pool_cmd());
     }
@@ -693,6 +878,8 @@ mod tests {
         assert!(IocCmd::ObjsetStats.is_dataset_cmd());
         assert!(!IocCmd::PoolCreate.is_dataset_cmd());
         assert!(!IocCmd::VdevAdd.is_dataset_cmd());
+        assert!(!IocCmd::Clear.is_dataset_cmd());
+        assert!(!IocCmd::ErrorLog.is_dataset_cmd());
     }
 
     #[test]
@@ -712,6 +899,17 @@ mod tests {
             IocCmd::PoolScrub,
             IocCmd::PoolSetProps,
             IocCmd::PoolGetProps,
+            IocCmd::PoolCheckpoint,
+            IocCmd::PoolDiscardCheckpoint,
+            IocCmd::PoolInitialize,
+            IocCmd::PoolTrim,
+            IocCmd::PoolPrefetch,
+            IocCmd::PoolReguid,
+            IocCmd::PoolReopen,
+            IocCmd::PoolSync,
+            IocCmd::PoolWait,
+            IocCmd::PoolCondense,
+            IocCmd::PoolDdtPrune,
             IocCmd::VdevAdd,
             IocCmd::VdevRemove,
             IocCmd::VdevSetState,
@@ -719,6 +917,7 @@ mod tests {
             IocCmd::VdevDetach,
             IocCmd::VdevSetPath,
             IocCmd::VdevSetFru,
+            IocCmd::VdevSplit,
             // VdevGetProp and VdevGetProps share the same ioctl code (0x5a55),
             // so only VdevGetProps survives the from_u32 roundtrip.
             IocCmd::VdevGetProps,
@@ -742,6 +941,8 @@ mod tests {
             IocCmd::SendNew,
             IocCmd::SendProgress,
             IocCmd::SendSpace,
+            IocCmd::Clear,
+            IocCmd::ErrorLog,
         ];
         for cmd in all {
             let u = cmd.to_u32();
@@ -750,12 +951,12 @@ mod tests {
         }
     }
 
-    /// K1: `IocCmd::ALL` covers all 44 MVP variants (43 unique ioctl codes —
+    /// K1: `IocCmd::ALL` covers all 58 variants (57 unique ioctl codes —
     /// `VdevGetProp` and `VdevGetProps` share `0x5a55`), every code in range.
     #[test]
-    fn all_variants_unique_and_43_unique_codes() {
-        assert_eq!(IocCmd::ALL.len(), 44);
-        // All 44 variants are distinct.
+    fn all_variants_unique_and_57_unique_codes() {
+        assert_eq!(IocCmd::ALL.len(), 58);
+        // All 58 variants are distinct.
         let mut seen: Vec<IocCmd> = Vec::new();
         for cmd in IocCmd::ALL {
             assert!(
@@ -764,14 +965,14 @@ mod tests {
             );
             seen.push(cmd);
         }
-        // 43 unique codes (VdevGetProp/VdevGetProps share 0x5a55).
+        // 57 unique codes (VdevGetProp/VdevGetProps share 0x5a55).
         let mut codes: Vec<u32> = IocCmd::ALL.iter().map(|c| c.to_u32()).collect();
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(
             codes.len(),
-            43,
-            "expected 43 unique ioctl codes, got {codes:?}"
+            57,
+            "expected 57 unique ioctl codes, got {codes:?}"
         );
         // Every code is within `[ZFS_IOC_FIRST, ZFS_IOC_LAST)`.
         for c in codes {
@@ -825,6 +1026,20 @@ mod tests {
         assert_eq!(ZFS_IOC_WAIT, 0x5a53);
         assert_eq!(ZFS_IOC_VDEV_GET_PROPS, 0x5a55);
         assert_eq!(ZFS_IOC_POOL_SCRUB, 0x5a57);
+        // The opool missing-commands set (PLAN §1.3).
+        assert_eq!(ZFS_IOC_ERROR_LOG, 0x5a20);
+        assert_eq!(ZFS_IOC_CLEAR, 0x5a21);
+        assert_eq!(ZFS_IOC_VDEV_SPLIT, 0x5a34);
+        assert_eq!(ZFS_IOC_POOL_REGUID, 0x5a3c);
+        assert_eq!(ZFS_IOC_POOL_REOPEN, 0x5a3d);
+        assert_eq!(ZFS_IOC_POOL_SYNC, 0x5a47);
+        assert_eq!(ZFS_IOC_POOL_CHECKPOINT, 0x5a4d);
+        assert_eq!(ZFS_IOC_POOL_DISCARD_CHECKPOINT, 0x5a4e);
+        assert_eq!(ZFS_IOC_POOL_INITIALIZE, 0x5a4f);
+        assert_eq!(ZFS_IOC_POOL_TRIM, 0x5a50);
+        assert_eq!(ZFS_IOC_POOL_PREFETCH, 0x5a58);
+        assert_eq!(ZFS_IOC_DDT_PRUNE, 0x5a59);
+        assert_eq!(ZFS_IOC_POOL_CONDENSE, 0x5a5a);
     }
 
     /// The C `zfs_cmd_t` carries a `_Static_assert` that pins its size to

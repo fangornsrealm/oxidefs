@@ -122,6 +122,18 @@ handlers in `oxidefs-fuse::control::dispatch_control`.
 - `cargo test -p oxidefs-fuse` all green (new arms present).
 - `IocCmd::ALL.len() == 58`.
 
+**Status (2026-10-07): ✅ GREEN.** All 14 variants landed
+(`PoolCheckpoint`/`PoolDiscardCheckpoint`/`PoolInitialize`/`PoolTrim`/
+`PoolPrefetch`/`PoolReguid`/`PoolReopen`/`PoolSync`/`PoolWait`/
+`PoolCondense`/`PoolDdtPrune` in the pool group, `VdevSplit` in the vdev
+group, `Clear`/`ErrorLog` in a new misc group); `IocCmd::ALL` is 58 (57
+unique codes); `is_pool_cmd` covers the 12 pool-level ones (11 `Pool*` +
+`Clear`); all 14 `dispatch_control` arms return `Err(Error::NotSupported)`
+(real implementations land in Phases B–E). Validated: 14 new ioctl
+roundtrip tests green, `l1_dispatch_matrix_all_58` + G3 record
+(58 `.req`/`.resp` pairs, `EXPECTED_ROWS=58`) green, `cargo build
+--workspace` 0 warnings, `cargo test --workspace` all suites green.
+
 ---
 
 ### Phase B — Simple CLI subcommands (no new ioctl needed)

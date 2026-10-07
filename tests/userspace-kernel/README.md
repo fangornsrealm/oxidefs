@@ -92,7 +92,7 @@ tests/userspace-kernel/
 ├── lib.sh               harness helpers (ok/fail/skip, summary.tsv, refcount guard)
 ├── summary.tsv          G4 per-row classification (written by replay.sh)
 └── fixtures/
-    ├── NN_<command>.req / .resp    one pair per IocCmd::ALL row (44 rows)
+    ├── NN_<command>.req / .resp    one pair per IocCmd::ALL row (58 rows)
     └── manifest.tsv                fixture  cmd  case  errno  cmd_num
 ```
 
