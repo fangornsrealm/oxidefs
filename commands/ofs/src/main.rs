@@ -15,6 +15,7 @@
 //! - `ofs release`   – release a held tag on a dataset (engine mode)
 //! - `ofs allow`     – delegated permissions: list / grant (engine mode)
 //! - `ofs unallow`   – delegated permissions: remove (engine mode)
+//! - `ofs upgrade`   – filesystem (ZPL) version upgrade (engine mode)
 //! - `ofs promote`   – promote a clone to the head (engine mode)
 //! - `ofs fs`        – ZPL file I/O: format / create / write / read / rm /
 //!                     rmdir / mv / ls / stat (engine mode)
@@ -42,6 +43,9 @@ use serde::{Deserialize, Serialize};
 /// `ofs allow` / `ofs unallow` (D08) — hand-rolled in `allow.rs` (the C
 /// rc-0 / usage-on-stdout and exact-wording quirks cannot ride on clap).
 mod allow;
+/// `ofs upgrade` (D09) — hand-rolled in `upgrade.rs` (the C rc + stream +
+/// exact-wording quirks cannot ride on clap).
+mod upgrade;
 
 // ─────────────────────────────────────────────────────────────────────
 // CLI definition
@@ -472,6 +476,7 @@ fn main() -> ExitCode {
         match argv[1].as_str() {
             "allow" => std::process::exit(allow::handle(allow::Op::Allow, &argv[2..])),
             "unallow" => std::process::exit(allow::handle(allow::Op::Unallow, &argv[2..])),
+            "upgrade" => std::process::exit(upgrade::handle(&argv[2..])),
             _ => {}
         }
     }
