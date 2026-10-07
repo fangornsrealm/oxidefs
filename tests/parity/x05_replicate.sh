@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
-# X03 — raw / replicate send → receive (harness §2 / K6-12): `--raw`
-# (data-only, no snapshot/property bookkeeping) and `--replicate` (compound:
-# the from-snapshot + received state) onto same-pool targets; assert the
-# received state (list + md5s), never stream-byte equality.
+# X05 — replicate send → receive (harness §2 / K6-13): `--replicate` (compound
+# stream: the from-snapshot + received state) onto a fresh same-pool target;
+# assert the *received state* (list + md5s), never stream-byte equality.
 #
 # `--replicate` must carry a `@snap` anchor (without one C refuses:
 # "Unsupported flag with filesystem or bookmark").  The oxide branch is a
-# documented SKIP: the engine has no raw/replicate send (K6-13/K5); the
-# CLI pins the refusals instead.
+# documented SKIP: the engine has no compound-stream (replicate) send (K6-13);
+# the CLI pins the refusal instead.  The raw half is a separate, passing row —
+# X03.
+#
+# Cross-backend (both directions) is a documented SKIP at the K8a gate —
+# see run.sh `run_cross`.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DS="$POOL/rdata"
-RAW="$POOL/rawdst"
+DS="$POOL/rcopy"
 REP="$POOL/repcopy"
 SNAP="$DS@s1"
+S="$WORK/x5-rep.stream"
 
 if [ "$BACKEND" = zfs ]; then
     SUDO=( $SUDO_CMD )
     MP="$ALTROOT/$DS"
-    printf 'X03 [zfs]\n'
+    printf 'X05 [zfs]\n'
 
     run_cmd "${SUDO[@]}" zfs create "$DS"
     assert_rc 0 "$RC" "create $DS"
@@ -31,29 +34,14 @@ if [ "$BACKEND" = zfs ]; then
     run_cmd "${SUDO[@]}" zfs unmount "$DS"
     assert_rc 0 "$RC" "unmount before send"
 
-    # --raw: data-only stream into a fresh same-pool target.
-    "${SUDO[@]}" zfs send --raw "$DS" > "$WORK/x3-raw.stream" 2> "$WORK/err.txt"
-    RC=$?; ERR="$(cat "$WORK/err.txt")"
-    assert_rc 0 "$RC" "send --raw $DS > raw stream"
-    [ -s "$WORK/x3-raw.stream" ] || fail "raw send produced an empty stream"
-
-    OUT=$("${SUDO[@]}" zfs receive "$RAW" < "$WORK/x3-raw.stream" 2> "$WORK/err.txt")
-    RC=$?; ERR="$(cat "$WORK/err.txt")"
-    assert_rc 0 "$RC" "receive the raw stream into a fresh $RAW"
-    MP_RAW="$ALTROOT/$RAW"
-    assert_eq "raw: a.bin parity" "$(md5of "$WORK/ref4k.bin")" "$(md5of "$MP_RAW/a.bin")"
-    assert_eq "raw: sparse.bin parity" "$(md5of "$WORK/sparse-ref-6k.bin")" "$(md5of "$MP_RAW/sparse.bin")"
-    run_cmd "${SUDO[@]}" zfs destroy -r "$RAW"
-    assert_rc 0 "$RC" "destroy -r $RAW (the @--head-- receive snapshot)"
-
     # --replicate: compound stream (from-snapshot anchored) into a fresh
     # same-pool target; the snapshot travels with the stream.
-    "${SUDO[@]}" zfs send --replicate "$SNAP" > "$WORK/x3-rep.stream" 2> "$WORK/err.txt"
+    "${SUDO[@]}" zfs send --replicate "$SNAP" > "$S" 2> "$WORK/err.txt"
     RC=$?; ERR="$(cat "$WORK/err.txt")"
     assert_rc 0 "$RC" "send --replicate $SNAP > replicate stream"
-    [ -s "$WORK/x3-rep.stream" ] || fail "replicate send produced an empty stream"
+    [ -s "$S" ] || fail "replicate send produced an empty stream"
 
-    OUT=$("${SUDO[@]}" zfs receive "$REP" < "$WORK/x3-rep.stream" 2> "$WORK/err.txt")
+    OUT=$("${SUDO[@]}" zfs receive "$REP" < "$S" 2> "$WORK/err.txt")
     RC=$?; ERR="$(cat "$WORK/err.txt")"
     assert_rc 0 "$RC" "receive the replicate stream into a fresh $REP"
     MP_REP="$ALTROOT/$REP"
@@ -70,9 +58,9 @@ if [ "$BACKEND" = zfs ]; then
     assert_rc 0 "$RC" "destroy -r $DS (with its $SNAP)"
 
 elif [ "$BACKEND" = oxide ]; then
-    printf 'X03 [oxide]\n'
-    skip 'engine raw/replicate send not implemented (K6-13/K5); the CLI pins the refusals (cannot send ... raw send is not supported yet / cannot send ... replicate send is not supported yet)'
+    printf 'X05 [oxide]\n'
+    skip 'engine replicate (compound-stream) send not implemented (K6-13); the CLI pins the refusal (cannot send ... replicate send is not supported yet)'
 
 else
-    fail "X03: unknown BACKEND $BACKEND"
+    fail "X05: unknown BACKEND $BACKEND"
 fi

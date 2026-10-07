@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# D01–D04 parity driver — PLAN_integration_test_harness.md §3.
+# D01–D06 parity driver — PLAN_integration_test_harness.md §3.
 #
 #   make parity                  both backends (zfs, then oxide)
 #   make parity BACKEND=oxide    a single backend
 #   make parity interop=1        also run the interop section (last; §3)
 #   make parity cross=1          also run the cross section (last; §3)
-#                                 — implies BACKEND=both; the X01–X04 cross
+#                                 — implies BACKEND=both; the X01–X05 cross
 #                                 rows are documented SKIPs (K8a / K6-13)
 #
 # BACKEND=zfs  → ZPOOL=zpool ZFS=zfs over a root-owned loop device
@@ -133,6 +133,7 @@ run_zfs_backend() {
     run_d zfs D02 d02_list.sh
     run_d zfs D03 d03_destroy.sh
     run_d zfs D04 d04_mount_io.sh
+    run_d zfs D06 d06_properties.sh
     run_d zfs S01 s01_snapshot.sh
     run_d zfs S02 s02_clone.sh
     run_d zfs S03 s03_destroy_snap.sh
@@ -143,8 +144,9 @@ run_zfs_backend() {
     run_d zfs S08 s08_tag_validation.sh
     run_x zfs X01 x01_send_recv.sh
     run_x zfs X02 x02_incremental.sh
-    run_x zfs X03 x03_raw_replicate.sh
+    run_x zfs X03 x03_raw.sh
     run_x zfs X04 x04_force_resume.sh
+    run_x zfs X05 x05_replicate.sh
     # K7-10 (P07–P09): the zfs gate is fully exercised here (no skips).
     run_d zfs P07 p07_scrub.sh
     run_d zfs P08 p08_add.sh
@@ -164,6 +166,7 @@ run_oxide_backend() {
     run_d oxide D02 d02_list.sh
     run_d oxide D03 d03_destroy.sh
     run_d oxide D04 d04_mount_io.sh
+    run_d oxide D06 d06_properties.sh
     run_d oxide S01 s01_snapshot.sh
     run_d oxide S02 s02_clone.sh
     run_d oxide S03 s03_destroy_snap.sh
@@ -174,8 +177,9 @@ run_oxide_backend() {
     run_d oxide S08 s08_tag_validation.sh
     run_x oxide X01 x01_send_recv.sh
     run_x oxide X02 x02_incremental.sh
-    run_x oxide X03 x03_raw_replicate.sh
+    run_x oxide X03 x03_raw.sh
     run_x oxide X04 x04_force_resume.sh
+    run_x oxide X05 x05_replicate.sh
     # K7-10 (P07–P09): P07 runs its clean scrub, then self-SKIPs the
     # corruption-repair leg (oxide scan has no DTL repair/resilver ranges —
     # K7-D4/K7-D5) → run_x records the row as SKIP. P08 (add → 2 top-level
@@ -220,12 +224,14 @@ run_cross() {
     #               "cannot receive '<t>': invalid argument".
     printf 'SKIP  X01 cross (oxide->zfs + zfs->oxide): cross-backend ZPL divergence (K8a) — see rationale above\n'
     printf 'SKIP  X02 cross: cross-backend ZPL divergence (K8a) — the same-backend send/receive halves are both implemented now (K6-13)\n'
-    printf 'SKIP  X03 cross: cross-backend ZPL divergence (K8a) + engine raw/replicate unimplemented (K6-13/K5)\n'
+    printf 'SKIP  X03 cross: cross-backend ZPL divergence (K8a) — the same-backend raw send/receive is implemented now (K6-12)\n'
     printf 'SKIP  X04 cross: cross-backend ZPL divergence (K8a) + engine resume unimplemented (K6-13/K5)\n'
+    printf 'SKIP  X05 cross: cross-backend ZPL divergence (K8a) + engine replicate (compound stream) unimplemented (K6-13/K5)\n'
     record cross X01 SKIP
     record cross X02 SKIP
     record cross X03 SKIP
     record cross X04 SKIP
+    record cross X05 SKIP
 }
 
 # ── go ───────────────────────────────────────────────────────────────────
@@ -244,4 +250,4 @@ fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01–D04 + S01–S08 + X01–X04 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'
+printf 'D01–D06 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'

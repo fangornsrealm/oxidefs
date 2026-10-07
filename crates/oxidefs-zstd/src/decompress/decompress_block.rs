@@ -2880,16 +2880,14 @@ unsafe fn ZSTD_D_decompressSequencesLong_body_impl<const BMI2: bool>(
                     unreachable!("BMI2 long decoder is x86_64-only")
                 }
             } else {
-                unsafe {
-                    ZSTD_decodeSequence(
-                        &mut seqState,
-                        isLongOffset,
-                        LLTable,
-                        OFTable,
-                        MLTable,
-                        seqNb + 1 == total,
-                    )
-                }
+                ZSTD_decodeSequence(
+                    &mut seqState,
+                    isLongOffset,
+                    LLTable,
+                    OFTable,
+                    MLTable,
+                    seqNb + 1 == total,
+                )
             };
             prefetchPos =
                 unsafe { ZSTD_prefetchMatch_rust(prefetchPos, sequence, dst, ext_history) };
@@ -2915,16 +2913,14 @@ unsafe fn ZSTD_D_decompressSequencesLong_body_impl<const BMI2: bool>(
                     unreachable!("BMI2 long decoder is x86_64-only")
                 }
             } else {
-                unsafe {
-                    ZSTD_decodeSequence(
-                        &mut seqState,
-                        isLongOffset,
-                        LLTable,
-                        OFTable,
-                        MLTable,
-                        seqNb + 1 == total,
-                    )
-                }
+                ZSTD_decodeSequence(
+                    &mut seqState,
+                    isLongOffset,
+                    LLTable,
+                    OFTable,
+                    MLTable,
+                    seqNb + 1 == total,
+                )
             };
             let execute_idx = (seqNb - STORED_SEQS) & STORED_SEQS_MASK;
             let oneSeqSize = unsafe {

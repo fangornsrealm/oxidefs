@@ -65,8 +65,8 @@ pub use feature::{
 };
 pub use pool::{DslExecutor, DslPool, MOS_OBJSET_ID};
 pub use prop::{
-    DslPropDefault, DslPropDesc, DslPropKind, DslPropRecord, DslPropSource, DslPropValue, DslProps,
-    KNOWN_PROPS,
+    prop_desc, prop_get, prop_get_all, prop_is_derived, prop_known, prop_set, DslPropDefault,
+    DslPropDesc, DslPropKind, DslPropRecord, DslPropSource, DslPropValue, DslProps, KNOWN_PROPS,
 };
 pub use scan::{
     DdtBookmark, DslScan, DslScanPhys, DslScanState, ZbookmarkPhys, DSF_SCRUB_PAUSED,

@@ -26,7 +26,7 @@
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use oxidefs_core::dataset::{CloneInfo, DatasetType, ReceiveParams, SendParams, SnapshotInfo};
 use oxidefs_core::format::{zfs_nicenum, zfs_nicenum_bytes};
 use oxidefs_core::pool::PoolConfig;
@@ -276,6 +276,34 @@ enum Command {
         /// The I/O operation.
         #[command(subcommand)]
         op: FsOp,
+    },
+
+    /// Set a dataset property (engine mode, `OFS_ROOT`).
+    Set {
+        /// The property to set, `KEY=VALUE` (e.g. `compression=lz4`).
+        #[arg(value_name = "KEY=VALUE")]
+        prop_value: String,
+
+        /// The dataset to set the property on (e.g. `tank/data`).
+        dataset: String,
+    },
+
+    /// Get dataset properties (engine mode, `OFS_ROOT`).
+    Get {
+        /// The property to get (or `all` for every property), repeatable.
+        #[arg(value_name = "PROPERTY", required = true)]
+        props: Vec<String>,
+
+        /// The dataset (e.g. `tank/data`).
+        dataset: String,
+
+        /// Elide the header row (C `zfs get -H`); shown by default.
+        #[arg(short = 'H', action = ArgAction::SetFalse)]
+        header: bool,
+
+        /// Comma-separated output columns (C `zfs get -o`); MVP: `value`.
+        #[arg(short = 'o', long = "output", value_name = "COLUMN")]
+        output: Option<String>,
     },
 }
 
@@ -546,6 +574,16 @@ fn run(cli: &Cli) -> Result<()> {
             parsable,
         } => cmd_holds(snap, *recursive, *scripted, *parsable),
         Command::Fs { op } => cmd_fs(op),
+        Command::Set {
+            prop_value,
+            dataset,
+        } => cmd_set(prop_value, dataset),
+        Command::Get {
+            props,
+            dataset,
+            header,
+            output,
+        } => cmd_get(props, dataset, *header, output.as_deref()),
     }
 }
 
@@ -1832,6 +1870,229 @@ fn fs_run(
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// Property set / get (C `zfs set` / `zfs get`; engine mode)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Parse an integer property value (C `zfs_nicestrtonum`): a plain number or
+/// a nicenum size (`8K`, `10G`, ...). `bail!` on garbage (C `EZFS_BADPROP`).
+fn parse_int_prop(prop: &str, raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let last = *trimmed
+        .as_bytes()
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("invalid value for '{prop}'"))?;
+    let (digits, mult) = match last {
+        c if c.is_ascii_digit() => (trimmed, 1u64),
+        b'b' | b'B' => (&trimmed[..trimmed.len() - 1], 1u64),
+        b'k' | b'K' => (&trimmed[..trimmed.len() - 1], 1u64 << 10),
+        b'm' | b'M' => (&trimmed[..trimmed.len() - 1], 1u64 << 20),
+        b'g' | b'G' => (&trimmed[..trimmed.len() - 1], 1u64 << 30),
+        b't' | b'T' => (&trimmed[..trimmed.len() - 1], 1u64 << 40),
+        b'p' | b'P' => (&trimmed[..trimmed.len() - 1], 1u64 << 50),
+        _ => bail!("invalid value for '{prop}'"),
+    };
+    let value = digits
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| anyhow::anyhow!("invalid value for '{prop}'"))?;
+    Ok(value * mult)
+}
+
+/// `zfs set <prop>=<value> <ds>` (engine mode). Silent on success; a missing
+/// dataset is `cannot open …` (exit 1), and read-only / unknown / bad-value
+/// rejections use the C `zfs set` wording (exit 255).
+fn cmd_set(prop_value: &str, dataset: &str) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: set is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    let (prop, raw) = prop_value
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("missing property=value argument (expected KEY=VALUE)"))?;
+    validate_dataset_name(dataset)?;
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    // Open the pool first (C `zfs set` resolves the dataset via `zfs_for_each`
+    // before `zfs_prop_set` runs the readonly / unknown / value gates) — a
+    // missing pool/dataset is a `cannot open` path (exit 1), so it precedes
+    // the value and property gates.
+    let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(pool) => pool,
+        Err(e) => {
+            let (code, msg) = set_error(dataset, prop, raw, &e);
+            eprintln!("{msg}");
+            std::process::exit(code);
+        }
+    };
+    // Build the typed value from the registry kind (C `zfs set` parses the
+    // value against the property's type before the DSL gate). A bad numeric
+    // value is the C `bad numeric value '<raw>'` wording (exit 255).
+    let value = match oxidefs_fuse::engine::prop_desc(prop) {
+        Some(desc) if desc.kind == oxidefs_fuse::engine::DslPropKind::Int => {
+            match parse_int_prop(prop, raw) {
+                Ok(v) => oxidefs_fuse::engine::DslPropValue::Int(v),
+                Err(_) => {
+                    let (code, msg) = set_error(dataset, prop, raw, &Error::InvalidArgument);
+                    eprintln!("{msg}");
+                    std::process::exit(code);
+                }
+            }
+        }
+        Some(desc) if desc.kind == oxidefs_fuse::engine::DslPropKind::Str => {
+            oxidefs_fuse::engine::DslPropValue::Str(raw.to_string())
+        }
+        // Derived and unknown carry a placeholder value; the DSL rejects them
+        // (read-only / `invalid property`) with the C wording below.
+        _ => oxidefs_fuse::engine::DslPropValue::Str(raw.to_string()),
+    };
+    if let Err(e) = pool.set_property(dataset, prop, value, Txg::MINIMUM) {
+        let (code, msg) = set_error(dataset, prop, raw, &e);
+        eprintln!("{msg}");
+        std::process::exit(code);
+    }
+    // C `zfs set`: silent on success.
+    Ok(())
+}
+
+/// C `zfs set` error (C `zfs_prop_set`'s `cannot set property for '<name>'`
+/// + the aux): read-only → `'<prop>' is readonly`, unknown →
+/// `invalid property '<prop>'`, a bad value → `bad numeric value '<raw>'`
+/// (all exit 255); a missing dataset is a separate `cannot open` path (exit 1).
+/// Returns the exit code and the message to print.
+fn set_error(dataset: &str, prop: &str, raw: &str, err: &Error) -> (i32, String) {
+    match err {
+        Error::DatasetNotFound => (
+            1,
+            format!("cannot open '{dataset}': dataset does not exist"),
+        ),
+        Error::NotFound => (
+            255,
+            format!("cannot set property for '{dataset}': invalid property '{prop}'"),
+        ),
+        Error::InvalidArgument if oxidefs_fuse::engine::prop_is_derived(prop) => (
+            255,
+            format!("cannot set property for '{dataset}': '{prop}' is readonly"),
+        ),
+        Error::InvalidArgument => (
+            255,
+            format!("cannot set property for '{dataset}': bad numeric value '{raw}'"),
+        ),
+        other => (
+            1,
+            oxidefs_fuse::engine::error_message("set property for", dataset, &other),
+        ),
+    }
+}
+
+/// `zfs get <prop>... <ds>` (engine mode). With `-o value`, print the
+/// value(s) (C `zfs get -o value`); otherwise a `NAME PROPERTY VALUE SOURCE`
+/// table (C `zfs get` default, header elided with `-H`). An unknown property
+/// is a `bad property list` (exit 2); a missing dataset is `cannot open`
+/// (exit 1).
+fn cmd_get(props: &[String], dataset: &str, header: bool, output: Option<&str>) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: get is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    validate_dataset_name(dataset)?;
+    // Validate the property list up-front (C `zfs get`'s `zprop_get_list`
+    // runs before the dataset is opened, so `get bogus <missing-ds>` is a
+    // `bad property list` — exit 2 — not a missing-dataset error). `all`
+    // expands to the registry and is accepted.
+    if let Some(bad) = props
+        .iter()
+        .find(|p| p.as_str() != "all" && !oxidefs_fuse::engine::prop_known(p.as_str()))
+    {
+        eprintln!("bad property list: invalid property '{bad}'");
+        std::process::exit(2);
+    }
+    let value_only = output.is_some_and(|o| o == "value");
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    let pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(pool) => pool,
+        Err(e) => {
+            let (code, msg) = get_error(dataset, &e);
+            eprintln!("{msg}");
+            std::process::exit(code);
+        }
+    };
+    let rows = match pool.get_properties(dataset, props) {
+        Ok(rows) => rows,
+        Err(e) => {
+            let (code, msg) = get_error(dataset, &e);
+            eprintln!("{msg}");
+            std::process::exit(code);
+        }
+    };
+    if value_only {
+        for row in &rows {
+            println!("{}", row.value);
+        }
+        return Ok(());
+    }
+    print!("{}", render_get_table(dataset, &rows, header));
+    Ok(())
+}
+
+/// C `zfs get` error wording: a missing dataset → `cannot open '<ds>':
+/// dataset does not exist` (exit 1). An unknown property is rejected up-front
+/// in `cmd_get` (C's `bad property list`, exit 2) before the dataset is
+/// opened, so it does not reach this path.
+fn get_error(dataset: &str, err: &Error) -> (i32, String) {
+    match err {
+        Error::DatasetNotFound => (
+            1,
+            format!("cannot open '{dataset}': dataset does not exist"),
+        ),
+        other => (
+            1,
+            oxidefs_fuse::engine::error_message("get", dataset, &other),
+        ),
+    }
+}
+
+/// Render the `zfs get` table (C default: `NAME PROPERTY VALUE SOURCE`,
+/// two-space separated, columns sized to the widest cell).
+fn render_get_table(
+    dataset: &str,
+    rows: &[oxidefs_fuse::engine::PropertyRow],
+    header: bool,
+) -> String {
+    let name_w = "NAME".len().max(dataset.len());
+    let prop_w = "PROPERTY"
+        .len()
+        .max(rows.iter().map(|r| r.prop.len()).max().unwrap_or(0));
+    let value_w = "VALUE"
+        .len()
+        .max(rows.iter().map(|r| r.value.len()).max().unwrap_or(0));
+    let source_w = "SOURCE"
+        .len()
+        .max(rows.iter().map(|r| r.source.len()).max().unwrap_or(0));
+    let line = |a: &str, b: &str, c: &str, d: &str| {
+        format!(
+            "{:<nw$}  {:<pw$}  {:<vw$}  {:<sw$}\n",
+            a,
+            b,
+            c,
+            d,
+            nw = name_w,
+            pw = prop_w,
+            vw = value_w,
+            sw = source_w
+        )
+    };
+    let mut out = String::new();
+    if header {
+        out.push_str(&line("NAME", "PROPERTY", "VALUE", "SOURCE"));
+    }
+    for row in rows {
+        out.push_str(&line(dataset, &row.prop, &row.value, &row.source));
+    }
+    out
+}
+
 /// The ZPL file-system I/O surface (the D04 data plane): one sub-command
 /// per VFS op, driven through the engine's ZPL dataset vdev.
 fn cmd_fs(op: &FsOp) -> Result<()> {
@@ -2370,14 +2631,10 @@ fn send_engine(
         }
     }
 
-    // The engine's raw and replicate sends are not implemented yet (K6-12/13)
-    // — refuse honestly rather than emit a stream that silently lacks them.
-    // (The incremental anchor (`--from`) is real: it drives a birth-gated
-    // delta, C `zfs send -i`; `Pool::send` validates it.)
-    if raw {
-        eprintln!("cannot send '{dataset}': raw send is not supported yet");
-        std::process::exit(1);
-    }
+    // The engine's replicate send is not implemented yet (K6-13, the C
+    // compound stream) — refuse honestly rather than emit a stream that
+    // silently lacks it.  (Raw (`--raw`) and the incremental anchor (`--from`)
+    // are real: `Pool::send` drives them.)
     if replicate {
         eprintln!("cannot send '{dataset}': replicate send is not supported yet");
         std::process::exit(1);
@@ -2410,11 +2667,20 @@ fn send_engine(
     };
     let fd = file.as_ref().map_or(1, |f| f.as_raw_fd() as u64);
 
-    // A full stream (C `zfs send <ds>`) or a birth-gated delta (`--from`,
-    // C `zfs send -i`), resumable when `--resumable` (`DMU_BACKUP_FEATURE_RESUMING`
+    // A full stream (C `zfs send <ds>`), a raw stream (C `zfs send --raw`,
+    // unencrypted — the raw feature set), or a birth-gated delta (`--from`,
+    // C `zfs send -i`); resumable when `--resumable` (`DMU_BACKUP_FEATURE_RESUMING`
     // — what a `receive -s` needs to track its resume state); `Pool::send`
     // mounts the dataset first (ZIL-clean — the send precondition).
-    match pool.send(dataset, from, Txg::MINIMUM, RawFdIo::new(), fd, resumable) {
+    match pool.send(
+        dataset,
+        from,
+        Txg::MINIMUM,
+        RawFdIo::new(),
+        fd,
+        raw,
+        resumable,
+    ) {
         Ok(_) => {
             // C `zfs send`: silent on success.
         }

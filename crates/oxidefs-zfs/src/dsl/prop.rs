@@ -44,7 +44,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use oxidefs_core::{Error, OxideResult};
+use oxidefs_core::{Error, OxideResult, Txg};
+
+use super::pool::DslPool;
 
 // ─────────────────────────────────────────────────────────────────────
 // Property value / source / record
@@ -617,6 +619,99 @@ fn value_matches_kind(value: &DslPropValue, kind: DslPropKind) -> bool {
         (DslPropValue::Str(_), DslPropKind::Str) => true,
         _ => false,
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Pool-level set / get (C `zfs set` / `zfs get` over `dsl_prop_set` /
+// `dsl_prop_get`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Validate a `set` (C `dsl_prop_set`'s gates, the `zfs set` write path): the
+/// property must be known (C `dsl_prop_get`'s registry lookup), non-derived
+/// (C `ZPROP_IS_RDONLY`), and carry a value of the registry's type.
+///
+/// # Errors
+///
+/// - [`Error::NotFound`] — `name` is not a known property;
+/// - [`Error::InvalidArgument`] — `name` is derived (read-only), or `value`
+///   is the wrong type for the property.
+fn validate_set(name: &str, value: &DslPropValue) -> OxideResult<()> {
+    let desc = prop_desc(name).ok_or(Error::NotFound)?;
+    if desc.kind == DslPropKind::Derived {
+        return Err(Error::InvalidArgument);
+    }
+    if !value_matches_kind(value, desc.kind) {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// `zfs set <prop>=<value> <ds>` — set a stored property locally on the
+/// dataset `dsobj` (C `dsl_prop_set`, dsl_prop.c — the `zfs set` write path).
+///
+/// Runs as a sync task (C `dsl_sync_task`): the check phase validates the
+/// property exists, is non-derived, and carries a value of the registry's
+/// type (the [`DslProps::set`] gates); the sync phase applies it and persists
+/// the dataset.
+///
+/// # Errors
+///
+/// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+/// - [`Error::NotFound`] — `name` is not a known property;
+/// - [`Error::InvalidArgument`] — `name` is derived (read-only), or `value`
+///   is the wrong type for the property.
+pub fn prop_set(
+    pool: &mut DslPool,
+    dsobj: u64,
+    name: &str,
+    value: DslPropValue,
+    txg: Txg,
+) -> OxideResult<()> {
+    pool.sync_task(
+        txg,
+        move |pool, (name, value): (String, DslPropValue)| {
+            // The dataset must exist (C `dsl_prop_set` runs on a resolved
+            // `dsl_dataset_t *`); then the registry / type gate.
+            pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+            validate_set(&name, &value)
+        },
+        move |pool, (name, value): (String, DslPropValue), txg| {
+            pool.dataset_mut(dsobj)
+                .expect("dataset exists (checked)")
+                .props
+                .set(&name, value)
+                .expect("validated in the check phase");
+            pool.write_dataset(dsobj, txg)
+        },
+        (name.to_string(), value),
+        true,
+    )
+}
+
+/// `zfs get <prop> <ds>` — read a stored (or received) property of `dsobj`
+/// (C `dsl_prop_get`, dsl_prop.c).
+///
+/// # Errors
+///
+/// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+/// - [`Error::NotFound`] — `name` is not a known property.
+pub fn prop_get(pool: &DslPool, dsobj: u64, name: &str) -> OxideResult<DslPropValue> {
+    let ds = pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+    ds.props.get(name)
+}
+
+/// `zfs get all <ds>` — every known property of `dsobj`, with its resolved
+/// value and source (C `dsl_prop_get_all`).
+///
+/// # Errors
+///
+/// [`Error::DatasetNotFound`] — no dataset with `dsobj`.
+pub fn prop_get_all(
+    pool: &DslPool,
+    dsobj: u64,
+) -> OxideResult<Vec<(String, DslPropValue, DslPropSource)>> {
+    let ds = pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+    Ok(ds.props.get_all())
 }
 
 /// A bounds-checked little-endian reader over a byte slice.

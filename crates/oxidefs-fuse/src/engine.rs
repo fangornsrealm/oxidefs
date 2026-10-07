@@ -28,7 +28,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oxidefs_core::cabi::{DMU_BACKUP_FEATURE_RESUMING, DMU_OST_ZFS};
+use oxidefs_core::cabi::{
+    DMU_BACKUP_FEATURE_COMPRESSED, DMU_BACKUP_FEATURE_EMBED_DATA, DMU_BACKUP_FEATURE_LARGE_BLOCKS,
+    DMU_BACKUP_FEATURE_LARGE_DNODE, DMU_BACKUP_FEATURE_LZ4, DMU_BACKUP_FEATURE_RESUMING,
+    DMU_BACKUP_FEATURE_SA_SPILL, DMU_BACKUP_FEATURE_ZSTD, DMU_OST_ZFS,
+};
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::fdio::FdIo;
 // Re-export the raw-fd stream backend so the CLIs can drive `send` /
@@ -38,8 +42,13 @@ pub use oxidefs_kernel::fdio::RawFdIo;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
-    busy_message, user_get_holds, user_hold, user_hold_many, user_release, user_release_many,
-    DslDataset, DslExecutor, DslPool, DslPropValue, DslUserHold,
+    busy_message, prop_set, user_get_holds, user_hold, user_hold_many, user_release,
+    user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
+};
+// Re-export the dataset-property surface so the CLIs can drive `set` / `get`
+// through the engine without a direct `oxidefs-zfs` dependency.
+pub use oxidefs_zfs::dsl::{
+    prop_desc, prop_is_derived, prop_known, DslPropKind, DslPropSource, DslPropValue, KNOWN_PROPS,
 };
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
@@ -400,6 +409,16 @@ impl Pool {
     /// sender-internal birth gate (`dsc_fromtxg`) come from the snapshot's
     /// `ds_guid` / `ds_creation_txg`.
     ///
+    /// With `raw` set (`--raw`), the stream advertises the feature set a
+    /// `zfs send --raw` would on an unencrypted dataset (C `setup_featureflags`:
+    /// `COMPRESSED` plus, on a fresh all-features pool/dataset, `SA_SPILL`,
+    /// `EMBED_DATA`, `LZ4`, `ZSTD`, `LARGE_BLOCKS`, `LARGE_DNODE`).  oxidefs has
+    /// no dataset encryption, so the encrypted-only `DMU_BACKUP_FEATURE_RAW`
+    /// bit (C `rawok && os->os_encrypted`) is never set; the receiver still
+    /// accepts the stream (every bit is within the supported mask) and the
+    /// emitter's `EMBED_DATA` / `LZ4` / `ZSTD` / `LARGE_BLOCKS` bits select the
+    /// raw record forms (`DRR_WRITE_EMBEDDED`, large-block `DRR_OBJECT` sizes).
+    ///
     /// The recovered `io` is returned so the caller (a test's [`MemFdIo`], or
     /// the CLI's real descriptor) can read the captured stream back.
     ///
@@ -419,6 +438,7 @@ impl Pool {
         txg: Txg,
         io: Io,
         fd: u64,
+        raw: bool,
         resumable: bool,
     ) -> OxideResult<Io> {
         let full = self.pool.resolve_name(name)?;
@@ -466,10 +486,27 @@ impl Pool {
         let zfs = zpl_mount(root, &full, txg)?;
         let begin = SendBegin {
             drr_type: DMU_OST_ZFS,
-            featureflags: if resumable {
-                DMU_BACKUP_FEATURE_RESUMING
-            } else {
-                0
+            featureflags: {
+                let mut flags = if resumable {
+                    DMU_BACKUP_FEATURE_RESUMING
+                } else {
+                    0
+                };
+                if raw {
+                    // C `setup_featureflags` for a `rawok` send on an unencrypted
+                    // dataset: `rawok` implies `compressok`, and a fresh
+                    // (all-features-enabled) pool/dataset carries the rest. The
+                    // encrypted-only `DMU_BACKUP_FEATURE_RAW` is omitted (oxidefs
+                    // has no encryption).
+                    flags |= DMU_BACKUP_FEATURE_COMPRESSED
+                        | DMU_BACKUP_FEATURE_SA_SPILL
+                        | DMU_BACKUP_FEATURE_EMBED_DATA
+                        | DMU_BACKUP_FEATURE_LZ4
+                        | DMU_BACKUP_FEATURE_ZSTD
+                        | DMU_BACKUP_FEATURE_LARGE_BLOCKS
+                        | DMU_BACKUP_FEATURE_LARGE_DNODE;
+                }
+                flags
             },
             toguid: ds.ds.ds_guid,
             fromguid,
@@ -778,6 +815,61 @@ impl Pool {
     pub fn holds(&self, name: &str) -> OxideResult<Vec<DslUserHold>> {
         let dsobj = self.dataset_dsobj(name)?;
         user_get_holds(&self.pool, dsobj)
+    }
+
+    // -- properties (C `zfs set` / `zfs get`) -----------------------------
+
+    /// `zfs set <prop>=<value> <name>` — set a stored property on the dataset
+    /// (C `zfs set` → `dsl_prop_set`; engine mode). Silent on success; derived
+    /// (read-only) and unknown properties are rejected by the DSL's
+    /// [`DslProps::set`] gates.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — `prop` is not a known property;
+    /// - [`Error::InvalidArgument`] — `prop` is derived (read-only) or `value`
+    ///   is the wrong type for the property.
+    pub fn set_property(
+        &mut self,
+        name: &str,
+        prop: &str,
+        value: DslPropValue,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        prop_set(&mut self.pool, dsobj, prop, value, txg)
+    }
+
+    /// `zfs get <prop>... <name>` — resolve one or more of a dataset's
+    /// properties (C `zfs get`; engine mode). `all` expands to every known
+    /// property (C `zfs get all`). Derived (computed) properties come from
+    /// the dataset's space accounting and identity (C `dsl_dataset_type` /
+    /// `dsl_prop_get`'s derived resolution); stored properties come from the
+    /// per-dataset property map.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — one of `props` is not a known property.
+    pub fn get_properties(&self, name: &str, props: &[String]) -> OxideResult<Vec<PropertyRow>> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let ds = self.pool.dataset(dsobj).expect("resolved above");
+        let names: Vec<String> = if props.iter().any(|p| p == "all") {
+            KNOWN_PROPS.iter().map(|d| d.name.to_string()).collect()
+        } else {
+            props.to_vec()
+        };
+        names
+            .iter()
+            .map(|prop| {
+                Ok(PropertyRow {
+                    prop: prop.clone(),
+                    value: render_prop(self, ds, prop)?,
+                    source: prop_source(ds, prop),
+                })
+            })
+            .collect()
     }
 
     /// K5 §8 D14 — `zfs holds [-r] <head>@<snap>`: the holds on the named
@@ -1096,6 +1188,77 @@ pub fn display_mountpoint(ds: &DslDataset, pool_name: &str) -> String {
             format!("/{pool_name}/{rel}")
         }
         other => other.to_string(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// `zfs get` — property resolution and rendering (engine mode)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A dataset property resolved for display (a `zfs get` row): the property
+/// name, its effective value, and its source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyRow {
+    /// The property name (C `ZPROP_NAME`).
+    pub prop: String,
+    /// The effective value, rendered (C `ZPROP_VALUE`; literal form for the
+    /// MVP — C `zfs get -p`).
+    pub value: String,
+    /// The value source (C `ZPROP_SOURCE`: `default` / `local` / `inherited`
+    /// / `received` / `temporary`).
+    pub source: String,
+}
+
+/// Resolve one of a dataset's properties to its effective value (C `zfs
+/// get`): derived properties from the dataset's accounting / identity, stored
+/// properties from the property map (C `dsl_prop_get`).
+fn render_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<String> {
+    match resolve_prop(pool, ds, prop)? {
+        DslPropValue::Int(v) => Ok(v.to_string()),
+        DslPropValue::Str(s) => Ok(s),
+    }
+}
+
+/// The source of a property's value (C `zfs get`'s SOURCE column): a stored
+/// record reports its [`DslPropSource`]; a derived or default-resolved value
+/// reports `default` (the MVP has no parent chain to inherit from).
+fn prop_source(ds: &DslDataset, prop: &str) -> String {
+    match ds.props.record(prop) {
+        Some(rec) => source_to_string(rec.source),
+        None => "default".to_string(),
+    }
+}
+
+/// A property's source as its C `zprop_source_t` name (C `zfs get`'s SOURCE
+/// column).
+fn source_to_string(src: DslPropSource) -> String {
+    match src {
+        DslPropSource::Default => "default".to_string(),
+        DslPropSource::Local => "local".to_string(),
+        DslPropSource::Inherited => "inherited".to_string(),
+        DslPropSource::Temp => "temporary".to_string(),
+        DslPropSource::Received => "received".to_string(),
+    }
+}
+
+/// Resolve a dataset property to its effective [`DslPropValue`] (C
+/// `dsl_prop_get`): derived properties are computed from the dataset, stored
+/// properties come from the property map.
+fn resolve_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<DslPropValue> {
+    match prop {
+        "type" => Ok(DslPropValue::Str(ds.prop_type().to_string())),
+        "creation" => Ok(DslPropValue::Int(ds.prop_creation())),
+        "origin" => Ok(DslPropValue::Str(ds.prop_origin().to_string())),
+        "used" => Ok(DslPropValue::Int(ds.prop_used())),
+        "refer" => Ok(DslPropValue::Int(ds.prop_refer())),
+        "usedsnap" => Ok(DslPropValue::Int(ds.prop_usedsnap())),
+        "usedrefreserv" => Ok(DslPropValue::Int(ds.prop_usedrefreserv())),
+        "usedchild" => Ok(DslPropValue::Int(ds.prop_usedchild())),
+        // `available` is the pool's allocatable space (C `zfs get available`).
+        "available" => Ok(DslPropValue::Int(pool.pool.space_available())),
+        // No resumable-receive token yet (C `get_receive_resume_token` → `-`).
+        "receive_resume_token" => Ok(DslPropValue::Str("-".to_string())),
+        other => ds.props.get(other),
     }
 }
 
@@ -2150,7 +2313,7 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", None, TXG, io, FD, false)
+                .send("tank/data", None, TXG, io, FD, false, false)
                 .expect("send");
             io.written(FD)
         };
@@ -2169,6 +2332,87 @@ mod tests {
         }
 
         // The received dataset mounts as a valid ZPL dataset with the payload.
+        let zfs = zpl_mount(root, "tank/copy", TXG).expect("mount copy");
+        let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("lookup");
+        assert_eq!(
+            zfs.read(f, 0, payload.len() as u64, TXG).expect("read"),
+            payload
+        );
+    }
+
+    /// K6-12: `Pool::send(.., raw=true, ..)` advertises the feature set a
+    /// `zfs send --raw` would on an unencrypted dataset (C `setup_featureflags`:
+    /// `COMPRESSED` plus the fresh-pool raw slice, the encrypted-only `RAW` bit
+    /// absent), and the stream still round-trips into a fresh dataset that
+    /// mounts and reads back (md5 parity).
+    #[test]
+    fn raw_send_receive_roundtrip_engine() {
+        use oxidefs_core::cabi::{
+            dmu_get_featureflags, dmu_get_stream_hdrtype, DMU_BACKUP_FEATURE_RAW, DMU_SUBSTREAM,
+        };
+        use oxidefs_kernel::fdio::MemFdIo;
+        const FD: u64 = 7;
+
+        let root = temp_root("eng_k6_raw_send_recv");
+        let root = root.path();
+        let payload = make_source_dataset(root);
+
+        // Raw send: capture the stream over an in-memory pipe.
+        let bytes = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool
+                .send("tank/data", None, TXG, io, FD, true, false)
+                .expect("raw send");
+            io.written(FD)
+        };
+        assert!(!bytes.is_empty());
+
+        // The BEGIN is a substream advertising the unencrypted raw feature set,
+        // and never the encrypted-only `RAW` bit.
+        {
+            let io = MemFdIo::new();
+            io.register(FD, bytes.clone());
+            let mut r = StreamReader::new(io, FD);
+            let rec = r.next_record().expect("raw BEGIN").expect("a record");
+            let b = rec.header.as_drr_begin();
+            assert_eq!(
+                dmu_get_stream_hdrtype(b.drr_versioninfo),
+                DMU_SUBSTREAM,
+                "a raw stream is a substream"
+            );
+            let flags = dmu_get_featureflags(b.drr_versioninfo);
+            let raw_slice = DMU_BACKUP_FEATURE_COMPRESSED
+                | DMU_BACKUP_FEATURE_SA_SPILL
+                | DMU_BACKUP_FEATURE_EMBED_DATA
+                | DMU_BACKUP_FEATURE_LZ4
+                | DMU_BACKUP_FEATURE_ZSTD
+                | DMU_BACKUP_FEATURE_LARGE_BLOCKS
+                | DMU_BACKUP_FEATURE_LARGE_DNODE;
+            assert_eq!(
+                flags, raw_slice,
+                "raw BEGIN carries exactly the unencrypted raw feature set"
+            );
+            assert_eq!(
+                flags & DMU_BACKUP_FEATURE_RAW,
+                0,
+                "RAW bit is encrypted-only"
+            );
+        }
+
+        // Receive: replay the raw stream into a fresh dataset.
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, bytes);
+            let state = pool
+                .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, false)
+                .expect("raw receive");
+            assert!(state.is_none());
+        }
+
+        // The received dataset mounts and reads back the payload.
         let zfs = zpl_mount(root, "tank/copy", TXG).expect("mount copy");
         let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("lookup");
         assert_eq!(
@@ -2197,7 +2441,7 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", None, TXG, io, FD, false)
+                .send("tank/data", None, TXG, io, FD, false, false)
                 .expect("send");
             io.written(FD)
         };
@@ -2250,7 +2494,7 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", None, TXG, io, FD, true)
+                .send("tank/data", None, TXG, io, FD, false, true)
                 .expect("send");
             let bytes = io.written(FD);
 
@@ -2306,7 +2550,7 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", None, TXG, io, FD, false)
+                .send("tank/data", None, TXG, io, FD, false, false)
                 .expect("full");
             io.written(FD)
         };
@@ -2317,7 +2561,15 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", Some("tank/data@base"), TXG, io, FD, false)
+                .send(
+                    "tank/data",
+                    Some("tank/data@base"),
+                    TXG,
+                    io,
+                    FD,
+                    false,
+                    false,
+                )
                 .expect("delta");
             io.written(FD)
         };
@@ -2350,7 +2602,15 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let err = pool
-                .send("tank/data", Some("tank/other@base"), TXG, io, FD, false)
+                .send(
+                    "tank/data",
+                    Some("tank/other@base"),
+                    TXG,
+                    io,
+                    FD,
+                    false,
+                    false,
+                )
                 .unwrap_err();
             assert_eq!(
                 err,
@@ -2403,7 +2663,15 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", Some("tank/data@base"), TXG, io, FD, false)
+                .send(
+                    "tank/data",
+                    Some("tank/data@base"),
+                    TXG,
+                    io,
+                    FD,
+                    false,
+                    false,
+                )
                 .expect("delta send");
             io.written(FD)
         };
@@ -2462,7 +2730,15 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", Some("tank/data@base"), TXG, io, FD, false)
+                .send(
+                    "tank/data",
+                    Some("tank/data@base"),
+                    TXG,
+                    io,
+                    FD,
+                    false,
+                    false,
+                )
                 .expect("delta send");
             io.written(FD)
         };
@@ -2522,5 +2798,96 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// K4 D06 — property set/get (C `zfs set` / `zfs get`): a stored property
+    /// set locally persists across a pool reopen, `get` resolves stored
+    /// (and derived) properties, and `set` refuses derived / unknown /
+    /// wrong-typed properties with the C gates.
+    #[test]
+    fn property_set_get_roundtrip() {
+        let root = temp_root("eng_k4_props");
+        let root = root.path();
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+            pool.create_dataset("data", TXG).expect("create data");
+
+            // Set two stored properties (C `zfs set`), one of each kind.
+            pool.set_property(
+                "tank/data",
+                "compression",
+                DslPropValue::Str("lz4".into()),
+                TXG,
+            )
+            .expect("set compression");
+            pool.set_property("tank/data", "recordsize", DslPropValue::Int(4096), TXG)
+                .expect("set recordsize");
+
+            // Derived (read-only) and unknown properties are refused (C
+            // `zfs set`), as is a wrong-typed value and a missing dataset.
+            assert_eq!(
+                pool.set_property("tank/data", "used", DslPropValue::Int(1), TXG)
+                    .unwrap_err(),
+                Error::InvalidArgument,
+            );
+            assert_eq!(
+                pool.set_property("tank/data", "bogus", DslPropValue::Str("x".into()), TXG)
+                    .unwrap_err(),
+                Error::NotFound,
+            );
+            assert_eq!(
+                pool.set_property("tank/data", "compression", DslPropValue::Int(1), TXG)
+                    .unwrap_err(),
+                Error::InvalidArgument,
+            );
+            assert_eq!(
+                pool.set_property(
+                    "tank/nodst",
+                    "compression",
+                    DslPropValue::Str("lz4".into()),
+                    TXG
+                )
+                .unwrap_err(),
+                Error::DatasetNotFound,
+            );
+        }
+        // Reopen: the stored properties survived, and derived properties
+        // resolve (C `zfs get`).
+        let pool = Pool::open(root, "tank", TXG).expect("reopen");
+        let rows = pool
+            .get_properties(
+                "tank/data",
+                &[
+                    "compression".to_string(),
+                    "recordsize".to_string(),
+                    "type".to_string(),
+                ],
+            )
+            .expect("get props");
+        let row = |name: &str| rows.iter().find(|r| r.prop == name).expect("row present");
+        assert_eq!(row("compression").value, "lz4");
+        assert_eq!(row("compression").source, "local");
+        assert_eq!(row("recordsize").value, "4096");
+        assert_eq!(row("type").value, "filesystem");
+        assert_eq!(row("type").source, "default");
+
+        // `all` expands to every known property (C `zfs get all`).
+        let all = pool
+            .get_properties("tank/data", &["all".to_string()])
+            .expect("get all");
+        assert!(all.len() >= KNOWN_PROPS.len());
+
+        // An unknown property in the list is refused, as is a missing
+        // dataset (C `zfs get`).
+        assert_eq!(
+            pool.get_properties("tank/data", &["bogus".to_string()])
+                .unwrap_err(),
+            Error::NotFound,
+        );
+        assert_eq!(
+            pool.get_properties("tank/nodst", &["compression".to_string()])
+                .unwrap_err(),
+            Error::DatasetNotFound,
+        );
     }
 }

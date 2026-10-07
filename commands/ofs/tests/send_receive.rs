@@ -228,6 +228,71 @@ fn send_stdout_receive_stdin_roundtrip() {
 }
 
 #[test]
+fn raw_send_stdout_receive_stdin_roundtrip() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    let payload = make_source(dir);
+
+    // `--raw` send: rc 0, the stream on stdout, silent stderr (C `zfs send`).
+    let send = ofs(dir, &["send", "tank/data", "--raw"]);
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr)
+    );
+    assert!(
+        send.stdout.len() > 1024,
+        "stream non-empty: {} bytes",
+        send.stdout.len()
+    );
+    assert!(
+        send.stderr.is_empty(),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr)
+    );
+
+    // Receive the raw stream from piped stdin into a fresh target: rc 0, silent.
+    let recv = ofs_stdin(dir, &["receive", "--target", "tank/copy"], &send.stdout);
+    assert_eq!(
+        recv.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr)
+    );
+    assert!(recv.stdout.is_empty());
+    assert!(
+        recv.stderr.is_empty(),
+        "no resume token expected; stderr: {:?}",
+        String::from_utf8_lossy(&recv.stderr)
+    );
+
+    // The target is listable and the payload survives the raw round-trip.
+    let list = ofs(dir, &["list", "tank/copy"]);
+    assert_eq!(
+        list.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains("tank/copy"),
+        "list stdout: {:?}",
+        String::from_utf8_lossy(&list.stdout),
+    );
+
+    let zfs = engine::zpl_mount(dir, "tank/copy", Txg::MINIMUM).expect("mount copy");
+    let f = zfs
+        .lookup(engine::ZFS_ROOT_OBJECT, b"f", Txg::MINIMUM)
+        .expect("lookup");
+    assert_eq!(
+        zfs.read(f, 0, payload.len() as u64, Txg::MINIMUM)
+            .expect("read"),
+        payload
+    );
+}
+
+#[test]
 fn send_o_file_receive_i_file_roundtrip() {
     let dir = tempfile::tempdir().expect("temp root");
     let dir = dir.path();
