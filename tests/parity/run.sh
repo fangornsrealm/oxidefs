@@ -135,6 +135,7 @@ run_zfs_backend() {
     run_d zfs D04 d04_mount_io.sh
     run_d zfs D05 d05_rename.sh
     run_d zfs D06 d06_properties.sh
+    run_d zfs D07 d07_holds.sh
     run_d zfs D08 d08_allow.sh
     run_d zfs D09 d09_upgrade.sh
     # D10 (userspace/groupspace/projectspace) is INVAL — the K4 gate's own
@@ -175,6 +176,7 @@ run_oxide_backend() {
     run_d oxide D04 d04_mount_io.sh
     run_d oxide D05 d05_rename.sh
     run_d oxide D06 d06_properties.sh
+    run_d oxide D07 d07_holds.sh
     run_d oxide D08 d08_allow.sh
     run_d oxide D09 d09_upgrade.sh
     # D10 (userspace/groupspace/projectspace) is INVAL — the K4 gate's own
