@@ -1233,6 +1233,13 @@ impl DslPool {
         self.root_dsobj
     }
 
+    /// Whether the pool carries the NEW C-importable dir-tree layout (crate-
+    /// internal: ops not yet ported to the child-map ZAP wiring — the
+    /// `dsl::rename` subtree op today — gate on this).
+    pub(crate) fn layout_is_new(&self) -> bool {
+        self.layout == DslLayout::New
+    }
+
     /// All datasets: `dsobj → dataset` (C `dp_map`).
     #[must_use]
     pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {
@@ -2207,12 +2214,12 @@ impl DslPool {
     }
 
     /// Register `name` → `dsobj` (C `zap_add` on `dp_names`).
-    fn name_add(&mut self, name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+    pub(crate) fn name_add(&mut self, name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
         self.with_name_zap(txg, |zap, io| zap.add(name.as_bytes(), dsobj, io))
     }
 
     /// Remove `name` from the map (C `zap_remove` on `dp_names`).
-    fn name_remove(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+    pub(crate) fn name_remove(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
         self.with_name_zap(txg, |zap, io| zap.remove(name.as_bytes(), io))
     }
 

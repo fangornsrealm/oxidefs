@@ -46,6 +46,7 @@ pub mod deadlist;
 pub mod feature;
 pub mod pool;
 pub mod prop;
+pub mod rename;
 pub mod scan;
 pub mod scrub;
 pub mod synctask;
@@ -68,6 +69,7 @@ pub use prop::{
     prop_desc, prop_get, prop_get_all, prop_is_derived, prop_known, prop_set, DslPropDefault,
     DslPropDesc, DslPropKind, DslPropRecord, DslPropSource, DslPropValue, DslProps, KNOWN_PROPS,
 };
+pub use rename::dsl_rename;
 pub use scan::{
     DdtBookmark, DslScan, DslScanPhys, DslScanState, ZbookmarkPhys, DSF_SCRUB_PAUSED,
     DSF_VISIT_DS_AGAIN, DSL_SCAN_FLAGS_MASK, POOL_SCAN_ERRORSCRUB, POOL_SCAN_FUNCS, POOL_SCAN_NONE,

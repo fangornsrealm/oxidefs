@@ -133,6 +133,7 @@ run_zfs_backend() {
     run_d zfs D02 d02_list.sh
     run_d zfs D03 d03_destroy.sh
     run_d zfs D04 d04_mount_io.sh
+    run_d zfs D05 d05_rename.sh
     run_d zfs D06 d06_properties.sh
     run_d zfs S01 s01_snapshot.sh
     run_d zfs S02 s02_clone.sh
@@ -166,6 +167,7 @@ run_oxide_backend() {
     run_d oxide D02 d02_list.sh
     run_d oxide D03 d03_destroy.sh
     run_d oxide D04 d04_mount_io.sh
+    run_d oxide D05 d05_rename.sh
     run_d oxide D06 d06_properties.sh
     run_d oxide S01 s01_snapshot.sh
     run_d oxide S02 s02_clone.sh

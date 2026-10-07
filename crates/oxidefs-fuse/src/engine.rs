@@ -42,7 +42,7 @@ pub use oxidefs_kernel::fdio::RawFdIo;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
-    busy_message, prop_set, user_get_holds, user_hold, user_hold_many, user_release,
+    busy_message, dsl_rename, prop_set, user_get_holds, user_hold, user_hold_many, user_release,
     user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
 };
 // Re-export the dataset-property surface so the CLIs can drive `set` / `get`
@@ -815,6 +815,34 @@ impl Pool {
     pub fn holds(&self, name: &str) -> OxideResult<Vec<DslUserHold>> {
         let dsobj = self.dataset_dsobj(name)?;
         user_get_holds(&self.pool, dsobj)
+    }
+
+    // -- rename (C `zfs rename`) -------------------------------------------
+
+    /// `zfs rename <source> <target>` — rename a head dataset (and its
+    /// snapshots + descendants) to a new name within the same pool (C
+    /// `zfs rename` → `dsl_dir_rename`; engine mode). Silent on success.
+    ///
+    /// A source equal to the target (after resolution) is a no-op (C
+    /// `zfs_rename`'s "if we have the same exact name, just return success").
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the source does not exist, or the
+    ///   target's parent does not;
+    /// - [`Error::AlreadyExists`] — the target (or a renamed descendant's new
+    ///   name) already exists;
+    /// - [`Error::InvalidArgument`] — a malformed name, a cross-pool target,
+    ///   or a descendant target;
+    /// - [`Error::NotSupported`] — a snapshot source (MVP: head only), or a
+    ///   NEW-layout pool (the child-map ZAP wiring is not yet ported).
+    pub fn rename(&mut self, source: &str, target: &str, txg: Txg) -> OxideResult<()> {
+        let old = self.pool.resolve_name(source)?;
+        let new = self.pool.resolve_name(target)?;
+        if old == new {
+            return Ok(());
+        }
+        dsl_rename(&mut self.pool, &old, &new, txg)
     }
 
     // -- properties (C `zfs set` / `zfs get`) -----------------------------
@@ -1954,6 +1982,90 @@ mod tests {
         assert!(pool.dataset("tank/data").is_none());
         assert!(pool.dataset("tank/cl1").is_none());
         assert!(pool.dataset("tank/cl1@s1").is_none());
+    }
+
+    /// K4 D05: rename the head (C `zfs rename` → `dsl_dir_rename`) — the
+    /// head's snapshots and descendants follow, siblings are untouched, the
+    /// no-op (identical names) succeeds, the gate set refuses (missing
+    /// source, snapshot source, descendant / snapshot / cross-pool target,
+    /// pool root, existing target) — and the rename set survives a reopen.
+    #[test]
+    fn rename_head_subtree_follows() {
+        let root = temp_root("eng_d05_rename");
+        let root = root.path();
+
+        // Tree: data, data/child, data@s1, and a sibling that must survive.
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+            pool.create_dataset("data", TXG).expect("data");
+            pool.create_dataset("data/child", TXG).expect("child");
+            pool.snapshot("data", "s1", TXG).expect("snapshot");
+            pool.create_dataset("other", TXG).expect("sibling");
+        }
+
+        // No-op (C `zfs_rename`'s strcmp gate).
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.rename("tank/data", "tank/data", TXG)
+            .expect("no-op rename");
+
+        // Rename: head + child + snapshot follow; the old names are gone.
+        pool.rename("tank/data", "tank/data2", TXG).expect("rename");
+        assert!(pool.dataset("tank/data").is_none(), "old head gone");
+        assert!(pool.dataset("tank/data/child").is_none(), "old child gone");
+        assert!(pool.dataset("tank/data@s1").is_none(), "old snapshot gone");
+        assert_eq!(
+            pool.dataset("tank/data2").expect("new head").prop_type(),
+            "filesystem"
+        );
+        assert!(pool.dataset("tank/data2/child").is_some(), "child followed");
+        assert!(pool.dataset("tank/data2@s1").is_some(), "snapshot followed");
+        assert!(pool.dataset("tank/other").is_some(), "sibling untouched");
+
+        // Durability: the rename set survives a reopen.
+        {
+            let pool = Pool::open(root, "tank", TXG).expect("reopen");
+            assert!(pool.dataset("tank/data2").is_some());
+            assert!(pool.dataset("tank/data2/child").is_some());
+            assert!(pool.dataset("tank/data2@s1").is_some());
+            assert!(pool.dataset("tank/data").is_none());
+        }
+
+        // The DSL op's gate set (self-contained — the CLI pre-gates map
+        // these onto the C wording).
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        assert_eq!(
+            pool.rename("tank/ghost", "tank/x", TXG).unwrap_err(),
+            Error::DatasetNotFound
+        );
+        assert_eq!(
+            pool.rename("tank/data2@s1", "tank/data2@s2", TXG)
+                .unwrap_err(),
+            Error::NotSupported
+        );
+        assert_eq!(
+            pool.rename("tank/data2", "tank/data2/child2", TXG)
+                .unwrap_err(),
+            Error::InvalidArgument
+        );
+        assert_eq!(
+            pool.rename("tank/data2", "tank/data2@s2", TXG).unwrap_err(),
+            Error::InvalidArgument
+        );
+        assert_eq!(
+            pool.rename("tank", "tank/renamed", TXG).unwrap_err(),
+            Error::InvalidArgument
+        );
+        // A cross-pool target's parent does not exist in this pool.
+        assert_eq!(
+            pool.rename("tank/data2", "otherpool/data2", TXG)
+                .unwrap_err(),
+            Error::DatasetNotFound
+        );
+        // The target already exists (C `dsl_dir_rename_check`'s EEXIST).
+        assert_eq!(
+            pool.rename("tank/data2", "tank/other", TXG).unwrap_err(),
+            Error::AlreadyExists
+        );
     }
 
     /// A hold on a snapshot persists across a reopen and blocks the
