@@ -103,7 +103,7 @@ use crate::vdev::{
     VDEV_LABEL_START_SIZE,
 };
 
-pub use executor::{LegExecutor, PoolExecutor};
+pub use executor::{LegExecutor, PoolExecutor, RaidzExecutor};
 
 /// Map a ZIO error class to the workspace-wide error.
 fn zio_err(e: ZioError) -> Error {
@@ -283,12 +283,38 @@ impl Drop for CreateRollback<'_> {
 }
 
 impl Spa {
+    /// Create a new RAID-Z pool over `leaves` with `nparity` parity columns
+    /// (C `zpool create raidz <parity>… <data>…`).
+    ///
+    /// `nparity` is `1..=3` (C `VDEV_RAIDZ_MAXPARITY`); the first `nparity`
+    /// legs are the parity columns and the rest are data. The pool needs at
+    /// least `nparity + 1` legs (one data column plus the parity) — C
+    /// `vdev_raidz_open`'s `EINVAL` on `vdev_children < nparity + 1`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] — a parity outside `1..=3`, or fewer than
+    /// `nparity + 1` legs (C "invalid vdev specification");
+    /// plus [`Self::create`]'s errors.
+    pub fn create_raidz(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        nparity: u8,
+        time: &dyn TimeSource,
+    ) -> OxideResult<Spa> {
+        let max = crate::vdev::raidz_math::VDEV_RAIDZ_MAXPARITY as u8;
+        if nparity < 1 || nparity > max || leaves.len() < nparity as usize + 1 {
+            return Err(Error::InvalidArgument);
+        }
+        Self::create_impl(name, leaves, nparity, time)
+    }
+
     /// Create a new pool over `leaves` (each `(path, kind, device, psize)`).
     ///
     /// Each leaf kind must be [`VdevKind::Disk`] or [`VdevKind::File`]; one
     /// leaf produces `root → leaf`; more than one produces `root → mirror →
-    /// leaves` (the MVP surface; raidz and friends are rejected by the fixed
-    /// vdev layer).
+    /// leaves` (the MVP surface). Use [`Self::create_raidz`] for a RAID-Z
+    /// pool (`root → raidz → leaves`).
     ///
     /// Mirrors the C create path: build the vdev table, open the vdevs, open
     /// txg 1, generate the config, then the duplicate-leg check and the
@@ -301,6 +327,17 @@ impl Spa {
     pub fn create(
         name: &str,
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        time: &dyn TimeSource,
+    ) -> OxideResult<Spa> {
+        Self::create_impl(name, leaves, 0, time)
+    }
+
+    /// The shared create body. `parity == 0` is the mirror/single surface;
+    /// `parity > 0` builds a RAID-Z pool (see [`Self::create_raidz`]).
+    fn create_impl(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        parity: u8,
         time: &dyn TimeSource,
     ) -> OxideResult<Spa> {
         if name.is_empty() || leaves.is_empty() {
@@ -336,7 +373,7 @@ impl Spa {
         devices.push(None);
         psizes.push(0);
 
-        if leaves.len() == 1 {
+        if parity == 0 && leaves.len() == 1 {
             let (path, kind, dev, psize) = &leaves[0];
             let mut leaf = new_leaf(*kind, path, guid_from_seed(path, vdevs.len() as u64))?;
             // Single-leaf pool: the leaf is its own vdev top.
@@ -345,6 +382,41 @@ impl Spa {
             vdevs.push(leaf);
             devices.push(Some(Arc::clone(dev)));
             psizes.push(*psize);
+        } else if parity > 0 {
+            // A RAID-Z top (C `zpool create raidz`): `root → raidz → legs`.
+            // The first `parity` legs are the parity columns, the rest data
+            // (the legs keep the user's config order; the executor maps window
+            // `0..parity` → parity, `parity..` → data).
+            let mut raidz = crate::vdev::raidz::raidz_new(None, guid_from_seed(name, 1))?;
+            raidz.nparity = parity;
+            raidz.top = Some(top_id); // the raidz is its own top
+            raidz.parent = Some(root_id);
+            vdevs.push(raidz);
+            devices.push(None);
+            psizes.push(0);
+
+            for (path, kind, dev, psize) in &leaves {
+                let mut leaf = new_leaf(*kind, path, guid_from_seed(path, vdevs.len() as u64))?;
+                leaf.top = Some(top_id);
+                leaf.parent = Some(top_id);
+                vdevs.push(leaf);
+                devices.push(Some(Arc::clone(dev)));
+                psizes.push(*psize);
+            }
+
+            let raidz_idx = top_id.get() as usize - 1;
+            // The vdev ids are 1-based positions; `i < vdevs.len() <=
+            // usize::MAX`, so `i + 1` is nonzero and cannot overflow. In the
+            // (impossible) case it could, return an error instead of
+            // panicking — a panic here would be a kernel oops.
+            let mut children = Vec::with_capacity(vdevs.len() - raidz_idx - 1);
+            for i in raidz_idx + 1..vdevs.len() {
+                let Some(id) = NonZeroU64::new(i.saturating_add(1) as u64) else {
+                    return Err(Error::InvalidArgument);
+                };
+                children.push(id);
+            }
+            vdevs[raidz_idx].children = children;
         } else {
             let mut mirror = Vdev::new_mirror()?;
             mirror.guid = guid_from_seed(name, 1);
@@ -446,10 +518,40 @@ impl Spa {
         // written to the data region *before* the pool's identity is
         // committed to the labels — the crash-consistent order: the data
         // first, the identity last (PLAN §7.4).
-        let data_region_size = data_region_size_of(&psizes).unwrap_or(0);
+        let top_idx = vdevs[0].children[0].get() as usize - 1;
+        let is_raidz = vdevs[top_idx].kind == VdevKind::Raidz;
+        let data_region_size = if is_raidz {
+            // A RAID-Z's pool address space is its **data capacity** (C
+            // `vdev_raidz_asize_to_psize` over the top's `asize`): the
+            // allocatable bytes, parity excluded — the DMU must not hand out
+            // more data than the data legs hold.
+            crate::vdev::raidz::raidz_asize_to_psize(&vdevs[top_idx], vdevs[top_idx].asize())
+        } else {
+            data_region_size_of(&psizes).unwrap_or(0)
+        };
         if data_region_size < DATA_START {
             return Err(Error::NoSpaceLeft); // the leaf is too small for the pool
         }
+        // The space-map / allocator offset space is the top's **full asize**
+        // (C `vdev_raidz_map_alloc` indexes legs by asize rows across all
+        // columns — parity included; the metaslab covers `vd->vdev_asize`),
+        // decoupled from the reported pool size (the data capacity above).
+        // `data_region_size` is passed through unchanged for non-RAID-Z tops
+        // (C `vdev_default_asize`: asize == psize).
+        let space_asize = if is_raidz {
+            vdevs[top_idx].asize()
+        } else {
+            data_region_size
+        };
+        // The per-block reservation scale (C `vdev_psize_to_asize` at the
+        // metaslab layer): a block reserves its data sectors plus its rows'
+        // parity sectors — what keeps two adjacent asize blocks from aliasing
+        // the same leg region. Non-RAID-Z tops reserve psize 1:1.
+        let raidz_scale = is_raidz.then(|| crate::vdev::raidz::RaidzScale {
+            ashift: vdevs[top_idx].ashift() as u64,
+            nparity: vdevs[top_idx].nparity as u64,
+            ncols: vdevs[top_idx].children.len() as u64,
+        });
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
         // The C-importable MOS object graph (K2a Step 2): the pool dir, the
@@ -489,10 +591,11 @@ impl Spa {
         let mut dsl = DslPool::create_with_config(
             name,
             &config_packed,
-            data_region_size,
+            space_asize,
             vdevs[0].ashift() as u64,
+            raidz_scale,
             ArcCache::new(arc_target),
-            DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
+            dsl_executor(top_idx, &vdevs, legs),
             Txg::from_u64(txg_number),
         )?;
 
@@ -515,11 +618,6 @@ impl Spa {
         let data_root_bp = dsl.assemble_data_objset_root(dsl_txg)?;
         dsl.wire_root_dataset_bp(dsl_txg, data_root_bp)?;
         dsl.assemble_mos_root(dsl_txg)?;
-        // K9 item 5 (B→A persistence at create): the C-model pool's space
-        // allocator exists only in the space-map objects — the first sync
-        // persists them (and creates the `metaslab_array` object) with the
-        // C-MOS blocks' allocations captured. Before the labels, so a crash
-        // after the labels never references maps that do not exist yet.
         dsl.sync(dsl_txg)?;
         // K9 item 5 (config stamp): the `metaslab_array` object created by
         // the sync above must be named in both configs the C reader sees —
@@ -906,17 +1004,43 @@ impl Spa {
         // map / dir tree on disk is rooted at it (a rename import changes
         // only the namespace name — C `spa_import`'s `newname`), and the
         // OLD layout's root match is by that name.
-        let mut data_region_size = data_region_size_of(&psizes).unwrap_or(0);
-        // The label's `asize` is the pool's own allocatable-space bound (C
-        // derives it from the vdev's bookkeeping); our `psize − labels` is an
-        // independent estimate. Cap to the smaller so the allocator never
-        // exceeds the pool's own accounting.
+        let top_idx = vdevs[0].children[0].get() as usize - 1;
+        let is_raidz = vdevs[top_idx].kind == VdevKind::Raidz;
+        let data_region_size = if is_raidz {
+            // A RAID-Z's pool address space is its **data capacity** (C
+            // `vdev_raidz_asize_to_psize` over the top's `asize`): the
+            // allocatable bytes, parity excluded — mirroring [`Self::create`]
+            // so an imported pool's allocator matches the one at create time.
+            crate::vdev::raidz::raidz_asize_to_psize(&vdevs[top_idx], vdevs[top_idx].asize())
+        } else {
+            data_region_size_of(&psizes).unwrap_or(0)
+        };
+        // The allocator's offset space is the top's **full asize** (C's
+        // space maps cover `vd->vdev_asize` — parity included for a RAID-Z
+        // top), capped by the label's `asize` (the pool's own accounting);
+        // the reported data capacity above stays decoupled from it. For a
+        // non-RAID-Z top the two are the same value (C
+        // `vdev_default_asize`: asize == psize).
+        let mut space_asize = if is_raidz {
+            vdevs[top_idx].asize()
+        } else {
+            data_region_size
+        };
         if let Some(a) = c_asize_hint {
-            data_region_size = a.min(data_region_size);
+            space_asize = a.min(space_asize);
         }
-        if data_region_size < DATA_START {
+        if space_asize < DATA_START {
             return Err(Error::PoolNotFound); // no allocatable data region on these leaves
         }
+        // The per-block reservation scale (C `vdev_psize_to_asize` at the
+        // metaslab layer), mirrored from create time so the imported
+        // allocator's free / alloc accounting matches the one that made the
+        // on-disk space maps. Non-RAID-Z tops reserve psize 1:1.
+        let raidz_scale = is_raidz.then(|| crate::vdev::raidz::RaidzScale {
+            ashift: vdevs[top_idx].ashift() as u64,
+            nparity: vdevs[top_idx].nparity as u64,
+            ncols: vdevs[top_idx].children.len() as u64,
+        });
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
         // The C MOS root (the label's `ub_rootbp`): both the A→B import
@@ -925,7 +1049,7 @@ impl Spa {
         let mut dsl = match DslPool::open(
             &label_name,
             ArcCache::new(arc_target),
-            DslExecutor::new(PoolExecutor::new(legs.clone(), VDEV_LABEL_START_SIZE)),
+            dsl_executor(top_idx, &vdevs, legs.clone()),
             Txg::from_u64(txg_number),
         ) {
             Ok(dsl) => dsl,
@@ -940,16 +1064,21 @@ impl Spa {
                 DslPool::open_from_c_root(
                     &label_name,
                     ArcCache::new(arc_target),
-                    DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE)),
+                    dsl_executor(top_idx, &vdevs, legs),
                     Txg::from_u64(txg_number),
                     c_root,
-                    data_region_size,
+                    space_asize,
                     c_ashift_hint,
                     c_ms_shift_hint,
                     c_ms_array,
                 )?
             }
         };
+        // The RAID-Z reservation scale must be installed before any DMU
+        // mutation (alloc *or* free) the import performs from here on — the
+        // space maps were made with it at create time, so every accounting
+        // entry point must use the same scale (C `vdev_psize_to_asize`).
+        dsl.set_raidz_scale(raidz_scale);
         // K4: recover the last-assembled C-visible MOS block offsets from
         // the label's `ub_rootbp` (C `spa_load`'s rootbp): without this the
         // first re-assembly at sync would allocate fresh blocks and orphan
@@ -2014,6 +2143,24 @@ fn default_arc_target(data_region_size: u64) -> u64 {
     data_region_size / 4
 }
 
+/// The pool's I/O executor for the DSL/DMU data layers: a RAID-Z executor
+/// (parity generation + reconstruction over the real legs) when the top vdev
+/// is a RAID-Z, otherwise the mirror/single-leg pool executor. `legs` is the
+/// leaf devices in config order; a RAID-Z's first `nparity` legs are its
+/// parity columns (the executor maps window `0..nparity` → parity).
+fn dsl_executor(top_idx: usize, vdevs: &[Vdev], legs: Vec<Arc<dyn BlockIo>>) -> DslExecutor {
+    if vdevs[top_idx].kind == VdevKind::Raidz {
+        DslExecutor::new(RaidzExecutor::new(
+            legs,
+            vdevs[top_idx].nparity as usize,
+            vdevs[top_idx].ashift() as u32,
+            VDEV_LABEL_START_SIZE,
+        ))
+    } else {
+        DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE))
+    }
+}
+
 /// Recursively rebuild one vdev (and its subtree) from a label config node.
 ///
 /// `parent_id` is the internal id of the caller's vdev (or `None` for the
@@ -2039,7 +2186,10 @@ fn propagate_ashift(vdevs: &[Vdev]) {
 }
 
 /// Set each non-leaf vdev's `asize` from its children (C `vdev_mirror_open`:
-/// the mirror's allocatable space is bounded by its smallest leg).
+/// the mirror's allocatable space is bounded by its smallest leg;
+/// C `vdev_raidz_open`: the RAID-Z's is the smallest leg's **× ncols**,
+/// parity included — the pool's addressable *data* region is then
+/// `raidz_asize_to_psize` of that).
 fn propagate_asize(vdevs: &[Vdev]) {
     for i in (0..vdevs.len()).rev() {
         if vdevs[i].children.is_empty() {
@@ -2051,7 +2201,13 @@ fn propagate_asize(vdevs: &[Vdev]) {
             .map(|c| vdevs[c.get() as usize - 1].asize())
             .min()
             .unwrap_or(0);
-        vdevs[i].set_asize(min_child);
+        match vdevs[i].kind {
+            VdevKind::Raidz => {
+                let ncols = vdevs[i].children.len() as u64;
+                vdevs[i].set_asize(min_child.saturating_mul(ncols));
+            }
+            _ => vdevs[i].set_asize(min_child),
+        }
     }
 }
 
@@ -2102,6 +2258,12 @@ fn build_node(
     };
     vd.guid = guid;
     vd.parent = parent_id;
+    if matches!(kind, VdevKind::Raidz | VdevKind::Draid) {
+        // C `vdev_raidz_init` (vdev_raidz.c:5318): the label's `nparity`
+        // (C's fallback when the key is absent is 1); an out-of-range value
+        // is rejected by the kind's `open` (`BadLabel`).
+        vd.nparity = node.get_u64("nparity").unwrap_or(1) as u8;
+    }
 
     let own_id = NonZeroU64::try_from(vdevs.len() as u64 + 1).map_err(|_| Error::Internal)?;
     // A node without `top_guid` is its own top (C `vd->vdev_top == vd`):
@@ -2648,6 +2810,181 @@ mod tests {
         let ub = imported.uberblock.unwrap();
         assert_eq!(ub.ub_txg, 1);
         assert_eq!(ub.ub_guid_sum, imported.vdevs[0].guid_sum);
+    }
+
+    // -- RAID-Z (VDEV-2) acceptance --------------------------------------
+
+    /// `n` fresh disk legs for a RAID-Z create (each a full [`PSIZE`]).
+    fn raidz_leaves(n: usize) -> Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)> {
+        (0..n)
+            .map(|i| {
+                (
+                    format!("rleg{i}"),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn create_raidz_pool_shape_and_config() {
+        // RAID-Z1 over 3 legs: root(0) → raidz(1, the top) → 3 disks.
+        let spa = Spa::create_raidz("rpool", raidz_leaves(3), 1, &FixedTime(T0)).unwrap();
+
+        assert_eq!(spa.state, SpaState::Open);
+        assert_eq!(spa.name, "rpool");
+        assert_ne!(spa.guid, 0);
+        assert_eq!(spa.vdevs.len(), 5);
+        assert!(matches!(spa.vdevs[0].kind, VdevKind::Root));
+        assert!(matches!(spa.vdevs[1].kind, VdevKind::Raidz));
+        assert!(matches!(spa.vdevs[2].kind, VdevKind::Disk));
+        assert!(matches!(spa.vdevs[3].kind, VdevKind::Disk));
+        assert!(matches!(spa.vdevs[4].kind, VdevKind::Disk));
+
+        // The raidz is its own top; the disks point at it.
+        let top = Some(NonZeroU64::try_from(2).unwrap());
+        assert_eq!(spa.vdevs[1].nparity, 1);
+        assert_eq!(spa.vdevs[1].top, top);
+        assert_eq!(spa.vdevs[1].parent, Some(NonZeroU64::try_from(1).unwrap()));
+        assert_eq!(
+            spa.vdevs[1].children,
+            vec![
+                NonZeroU64::try_from(3).unwrap(),
+                NonZeroU64::try_from(4).unwrap(),
+                NonZeroU64::try_from(5).unwrap()
+            ]
+        );
+        for i in 2..5 {
+            assert_eq!(spa.vdevs[i].top, top);
+            assert_eq!(spa.vdevs[i].parent, top);
+        }
+
+        // The pool's address space is the **data capacity** (parity
+        // excluded): for a 3-leg RAID-Z1 that is 2× one leg's data region
+        // (C `vdev_raidz_asize_to_psize` over the top's `asize`) — smaller
+        // than the top's full stripe space (`asize`).
+        let leg_data = PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE;
+        assert_eq!(
+            spa.vdevs[1].asize(),
+            leg_data * 3,
+            "top = min_child × ncols"
+        );
+        assert_eq!(
+            spa.data_region_size,
+            leg_data * 2,
+            "data capacity = min_child × (ncols − nparity)"
+        );
+        assert!(
+            spa.data_region_size < spa.vdevs[1].asize(),
+            "parity is excluded"
+        );
+        let status = spa.status();
+        assert_eq!(spa.data_region_size, status.get_u64("size").unwrap());
+
+        // The config (status) reports the raidz top with `nparity` and the
+        // 3 data/parity legs as children.
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(tree.get_string("type").unwrap(), "raidz");
+        assert_eq!(tree.get_u64("nparity").unwrap(), 1);
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(children.len(), 3);
+        assert!(children
+            .iter()
+            .all(|c| c.get_string("type") == Some("disk")));
+    }
+
+    #[test]
+    fn create_raidz_parity_2_and_parity_3() {
+        // RAID-Z2 over 4 legs (2 parity + 2 data): data capacity is 2× leg.
+        let z2 = Spa::create_raidz("rpool2", raidz_leaves(4), 2, &FixedTime(T0)).unwrap();
+        assert_eq!(z2.vdevs[1].nparity, 2);
+        assert_eq!(z2.vdevs.len(), 6); // root + raidz + 4 disks
+        let leg_data = PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE;
+        assert_eq!(z2.data_region_size, leg_data * 2);
+        let st2 = z2.status();
+        let t2 = st2.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(t2.get_u64("nparity").unwrap(), 2);
+        assert_eq!(t2.get_nvlist_array("children").unwrap().len(), 4);
+
+        // RAID-Z3 over 4 legs (3 parity + 1 data): data capacity is 1× leg.
+        let z3 = Spa::create_raidz("rpool3", raidz_leaves(4), 3, &FixedTime(T0)).unwrap();
+        assert_eq!(z3.vdevs[1].nparity, 3);
+        assert_eq!(z3.data_region_size, leg_data);
+        let st3 = z3.status();
+        let t3 = st3.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(t3.get_u64("nparity").unwrap(), 3);
+        assert_eq!(t3.get_nvlist_array("children").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn create_raidz_import_round_trip() {
+        let d0 = dev_arc(MemDevice::new(PSIZE));
+        let d1 = dev_arc(MemDevice::new(PSIZE));
+        let d2 = dev_arc(MemDevice::new(PSIZE));
+        let spa = Spa::create_raidz(
+            "rpool",
+            vec![
+                ("rleg0".to_string(), VdevKind::Disk, d0.clone(), PSIZE),
+                ("rleg1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
+                ("rleg2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
+            ],
+            1,
+            &FixedTime(T0),
+        )
+        .unwrap();
+        let (name, guid, data_region_size) = (spa.name.clone(), spa.guid, spa.data_region_size);
+        drop(spa);
+
+        // Import from the same devices: the parity must survive the label
+        // round trip (C `vdev_raidz_init` reads `nparity` back) and the
+        // allocator's data capacity must match the create-time value.
+        let imported = Spa::import(vec![
+            ("rleg0".to_string(), d0, PSIZE),
+            ("rleg1".to_string(), d1, PSIZE),
+            ("rleg2".to_string(), d2, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(imported.state, SpaState::Open);
+        assert_eq!(imported.name, name);
+        assert_eq!(imported.guid, guid);
+        assert_eq!(imported.vdevs.len(), 5);
+        assert!(matches!(imported.vdevs[1].kind, VdevKind::Raidz));
+        assert_eq!(imported.vdevs[1].nparity, 1, "nparity survives import");
+        assert_eq!(imported.data_region_size, data_region_size);
+        assert_eq!(
+            imported.uberblock.unwrap().ub_guid_sum,
+            imported.vdevs[0].guid_sum
+        );
+    }
+
+    #[test]
+    fn create_raidz_rejects_too_few_leaves() {
+        // Parity 2 needs ≥ 3 legs; 2 legs is an "invalid vdev specification".
+        assert!(matches!(
+            Spa::create_raidz("bad", raidz_leaves(2), 2, &FixedTime(T0)),
+            Err(Error::InvalidArgument)
+        ));
+        // Parity 1 needs ≥ 2 legs; a single leg is rejected.
+        assert!(matches!(
+            Spa::create_raidz("bad1", raidz_leaves(1), 1, &FixedTime(T0)),
+            Err(Error::InvalidArgument)
+        ));
+    }
+
+    #[test]
+    fn create_raidz_rejects_bad_parity() {
+        // Parity 4 exceeds `VDEV_RAIDZ_MAXPARITY` (3).
+        assert!(matches!(
+            Spa::create_raidz("bad", raidz_leaves(6), 4, &FixedTime(T0)),
+            Err(Error::InvalidArgument)
+        ));
+        // Parity 0 is not a RAID-Z (that is the mirror/single surface).
+        assert!(matches!(
+            Spa::create_raidz("bad0", raidz_leaves(3), 0, &FixedTime(T0)),
+            Err(Error::InvalidArgument)
+        ));
     }
 
     // -- K7-3: the scrub repair step (plan §2.3 / harness P07) -----------

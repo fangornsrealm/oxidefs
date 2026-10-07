@@ -490,6 +490,7 @@ impl DslPool {
         config: &[u8],
         vdev_size: u64,
         ashift: u64,
+        raidz: Option<crate::vdev::raidz::RaidzScale>,
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
@@ -498,6 +499,15 @@ impl DslPool {
             return Err(Error::InvalidArgument);
         }
         let mut mos = Objset::create(vdev_size, MOS_BLOCKSIZE)?;
+
+        // RAID-Z psize→asize reservation (C `vdev_psize_to_asize` at the
+        // metaslab layer): installed before any DMU allocation below (the MOS
+        // object graph) reserves space, so the space maps account for parity
+        // overhead from the first allocation. `None` = identity (the
+        // non-RAID-Z default).
+        if let Some(scale) = raidz {
+            mos.set_raidz_scale(Some(scale));
+        }
 
         // K9 Work Item E (B→A seeding): install the C-compatible space
         // allocator as the pool's source of truth for space. The geometry is
@@ -1001,6 +1011,15 @@ impl DslPool {
             metaslab_array_obj: None,
             space_map_state: alloc::vec![None; ms_count],
         })
+    }
+
+    /// Install the pool top's RAID-Z geometry for psize→asize reservation
+    /// (see [`crate::dmu::space::DmuSuperblock::set_raidz_scale`]): call on
+    /// an opened / imported pool **before** the first DMU allocation it makes
+    /// (C `vdev_psize_to_asize` — the metaslab reservation scale), so the
+    /// space maps account for parity overhead. `None` = identity.
+    pub fn set_raidz_scale(&mut self, scale: Option<crate::vdev::raidz::RaidzScale>) {
+        self.sb.set_raidz_scale(scale);
     }
 
     /// Open an existing pool (C `dsl_pool_open`): read the superblock, detect
@@ -4929,6 +4948,7 @@ mod tests {
             &[1, 2, 3, 4],
             VDEV,
             ASHIFT,
+            None,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -4963,6 +4983,7 @@ mod tests {
             &[1, 2, 3, 4],
             VDEV,
             ASHIFT,
+            None,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -5026,6 +5047,7 @@ mod tests {
             &[1, 2, 3, 4],
             VDEV,
             ASHIFT,
+            None,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -5068,6 +5090,7 @@ mod tests {
             &[1, 2, 3, 4],
             VDEV,
             ASHIFT,
+            None,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -5111,6 +5134,7 @@ mod tests {
             &[1, 2, 3, 4],
             VDEV,
             ASHIFT,
+            None,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -5254,6 +5278,7 @@ mod tests {
             &[1, 2, 3, 4],
             VDEV,
             ASHIFT,
+            None,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem.clone())),
             TXG,
@@ -5468,6 +5493,7 @@ mod tests {
             &[1, 2, 3, 4],
             VDEV,
             ASHIFT,
+            None,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,

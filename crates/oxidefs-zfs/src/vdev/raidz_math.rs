@@ -203,6 +203,14 @@ impl RaidzRow {
     fn parity(&self, code: usize) -> &[u8] {
         self.cols[code].as_ref().expect("parity column present")
     }
+
+    /// A data column's bytes, or `None` if the column is marked missing (C
+    /// `rr_col[col].rc_abd == NULL`). Present columns carry the full uniform
+    /// `colsize` (short device columns are zero-padded on [`set_data`]).
+    #[must_use]
+    pub fn data_column(&self, col: usize) -> Option<&[u8]> {
+        self.cols[col].as_ref().map(|v| v.as_slice())
+    }
 }
 
 /// Generate the P parity column (RAIDZ, 1 parity).

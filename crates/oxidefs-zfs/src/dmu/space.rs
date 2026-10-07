@@ -294,6 +294,13 @@ pub struct DmuSuperblock {
     /// blob, which is *not* persisted — C allocates from offset 0 up), so
     /// every allocator entry point routes to the group instead of `space`.
     pub c_space: Option<Arc<crate::metaslab::MetaslabGroup>>,
+    /// The pool top's RAID-Z geometry for psize→asize reservation
+    /// ([`Self::alloc_block`] / [`Self::free_block`] route the reservation
+    /// through it, C `vdev_psize_to_asize` at the metaslab layer). `None` =
+    /// psize is 1:1 with asize (C `vdev_default_asize` for a mirror / single
+    /// top). In-memory only — the durable state is the geometry's own home
+    /// (the label config's raidz node).
+    pub raidz: Option<crate::vdev::raidz::RaidzScale>,
 }
 
 /// The lowest object id at or above 1 not in `used` — a hole a freed object
@@ -336,6 +343,7 @@ impl DmuSuperblock {
             objsets: BTreeMap::new(),
             c_views: BTreeMap::new(),
             c_space: None,
+            raidz: None,
         }
     }
 
@@ -370,31 +378,53 @@ impl DmuSuperblock {
         self.space.free_space()
     }
 
-    /// Allocate `size` bytes from the pool (see [`DmuSpace::alloc`]).
+    /// Allocate `size` bytes (psize) from the pool (see [`DmuSpace::alloc`]).
+    ///
+    /// The reservation is the block's **asize** (C `vdev_psize_to_asize` at
+    /// the metaslab layer, `metaslab.c:5440`): a RAID-Z top's block reserves
+    /// its data sectors plus its rows' parity sectors (rounded to the row),
+    /// which is what keeps two adjacent blocks from aliasing the same leg
+    /// region; any other top reserves psize 1:1 (C `vdev_default_asize`).
     ///
     /// A C-model pool routes to its metaslab group (allocation policy and
     /// unit rounding are the C ones: the lowest contiguous free region of at
     /// least `size` bytes, rounded up to the vdev's `2^ashift` unit); a
     /// legacy pool uses the [`DmuSpace`] bump + first-fit allocator.
     pub fn alloc_block(&mut self, size: u64) -> OxideResult<u64> {
+        let asize = self.psize_to_asize(size);
         if let Some(group) = &self.c_space {
-            let off = group.alloc(size).ok_or(Error::NoSpaceLeft)?;
+            let off = group.alloc(asize).ok_or(Error::NoSpaceLeft)?;
             return Ok(off);
         }
-        self.space.alloc(size)
+        self.space.alloc(asize)
     }
 
     /// Free a block (see [`DmuSpace::free`]).
     ///
-    /// A C-model pool routes to its metaslab group (the owning metaslab's
+    /// The freed span is the block's **asize** reservation (C
+    /// `metaslab_free` takes the asize the allocation reserved — the same
+    /// deterministic [`Self::psize_to_asize`] the allocation used). A
+    /// C-model pool routes to its metaslab group (the owning metaslab's
     /// space map marks the region free, unit-rounded); a legacy pool uses the
     /// [`DmuSpace`] free list.
     pub fn free_block(&mut self, offset: u64, size: u64) {
+        let asize = self.psize_to_asize(size);
         if let Some(group) = &self.c_space {
-            group.free(offset, size);
+            group.free(offset, asize);
             return;
         }
-        self.space.free(offset, size);
+        self.space.free(offset, asize);
+    }
+
+    /// The asize (bytes) a psize (bytes) block reserves in the pool's space
+    /// (C `vdev_psize_to_asize`): the RAID-Z scale's reservation when set,
+    /// the identity otherwise (C `vdev_default_asize`).
+    #[must_use]
+    fn psize_to_asize(&self, psize: u64) -> u64 {
+        match self.raidz {
+            Some(scale) => scale.psize_to_asize(psize),
+            None => psize,
+        }
     }
 
     /// Install the C-compatible metaslab group as this pool's space allocator
@@ -405,6 +435,16 @@ impl DmuSuperblock {
     /// (and the superblock blob at [`SUPERBLOCK_OFFSET`]) are inert.
     pub fn set_c_space(&mut self, group: Arc<crate::metaslab::MetaslabGroup>) {
         self.c_space = Some(group);
+    }
+
+    /// Install the pool top's RAID-Z geometry for psize→asize reservation
+    /// (`None` = identity, the non-RAID-Z default):
+    /// [`Self::alloc_block`] / [`Self::free_block`] then reserve each block's
+    /// asize (its data sectors plus its rows' parity sectors) instead of its
+    /// raw psize. In-memory only, set at create / import before any DMU
+    /// allocation.
+    pub fn set_raidz_scale(&mut self, scale: Option<crate::vdev::raidz::RaidzScale>) {
+        self.raidz = scale;
     }
 
     /// Persist this superblock durably (the crash-consistent commit point the
@@ -553,6 +593,7 @@ impl DmuSuperblock {
             // In-memory only: never serialized (a C-model pool's space state
             // lives in its space-map objects, rebuilt at open — K9 Work Item C).
             c_space: None,
+            raidz: None,
         })
     }
 }

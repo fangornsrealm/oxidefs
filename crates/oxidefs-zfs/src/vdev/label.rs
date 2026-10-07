@@ -781,6 +781,13 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64, metaslab_array: Opti
         nv.set_u64("whole_disk", 0);
     }
 
+    if matches!(vd.kind, super::VdevKind::Raidz | super::VdevKind::Draid) {
+        // C `vdev_config` (vdev_raidz.c:5442 / vdev_draid.c:2214): the
+        // parity column count, emitted on the composite node (a C
+        // `zpool import` reads it back in `vdev_raidz_init`).
+        nv.set_u64("nparity", vd.nparity as u64);
+    }
+
     if let Some(top_id) = vd.top {
         // `top_guid` appears only on non-top vdevs (C: `vd->vdev_top != vd`),
         // pointing at the top vdev's guid.

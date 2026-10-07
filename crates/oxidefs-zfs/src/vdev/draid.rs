@@ -29,6 +29,7 @@ pub fn draid_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         top: None,
         parent: None,
         children: Vec::new(),
+        nparity: 0,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
@@ -65,6 +66,7 @@ pub fn draid_spare_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         top: None,
         parent: None,
         children: Vec::new(),
+        nparity: 0,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })

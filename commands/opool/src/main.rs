@@ -542,10 +542,29 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     if engine_mode() {
         let root = oxidefs_fuse::engine::default_root();
 
-        // K2 SPA engine: `zpool create <name> <vdev>…`.
+        // K2 SPA engine: `zpool create <name> <vdev>…` (or `raidz -n P`).
         if !paths.is_empty() {
             let devices: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            match oxidefs_fuse::spa_engine::SpaPool::create(&root, name, &devices) {
+            // C `zpool create raidz`: validate the parity level and leg
+            // count before opening any device file (C "invalid vdev
+            // specification") so a bad spec fails cleanly rather than
+            // leaving half-opened vdev files.
+            if raidz {
+                if !(1..=3).contains(&parity) {
+                    bail!("invalid vdev specification: raidz parity must be 1, 2, or 3");
+                }
+                if paths.len() < parity as usize + 1 {
+                    bail!("invalid vdev specification: raidz requires at least {} devices ({} parity + 1 data)",
+                        parity + 1,
+                        parity);
+                }
+            }
+            let pool = if raidz {
+                oxidefs_fuse::spa_engine::SpaPool::create_raidz(&root, name, &devices, parity)
+            } else {
+                oxidefs_fuse::spa_engine::SpaPool::create(&root, name, &devices)
+            };
+            match pool {
                 Ok(_pool) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -559,6 +578,9 @@ fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                         }
                         Error::NoSpaceLeft => {
                             format!("cannot create '{name}': device is too small")
+                        }
+                        Error::InvalidArgument if raidz => {
+                            format!("cannot create '{name}': invalid vdev specification")
                         }
                         other => format!("cannot create '{name}': {other}"),
                     };

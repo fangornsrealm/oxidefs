@@ -178,6 +178,15 @@ impl Objset {
         self.sb.set_c_space(group);
     }
 
+    /// Install the pool top's RAID-Z geometry for psize→asize reservation
+    /// (see [`crate::dmu::space::DmuSuperblock::set_raidz_scale`]): must be
+    /// set before the first DMU allocation in this objset (a B→A create
+    /// installs it right after object creation, before the MOS graph
+    /// allocations reserve space).
+    pub fn set_raidz_scale(&mut self, scale: Option<crate::vdev::raidz::RaidzScale>) {
+        self.sb.set_raidz_scale(scale);
+    }
+
     // -- object allocation (C `dmu_object_alloc`) -------------------------
 
     /// Create object `objid` with a **per-dnode** data block size and bonus

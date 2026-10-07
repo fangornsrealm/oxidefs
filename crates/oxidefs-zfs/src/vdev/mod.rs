@@ -236,6 +236,13 @@ pub struct Vdev {
     pub parent: Option<NonZeroU64>,
     pub children: Vec<NonZeroU64>,
 
+    /// Number of RAID-Z parity columns (C `vd->vdev_raidz->vdrz_nparity`):
+    /// `1..=3` for a RAID-Z vdev, `0` for every other kind. It is immutable
+    /// geometry (set from the label on import, from the parity arg on
+    /// create) and drives open validation, `asize` scaling, `min_asize`,
+    /// the asize↔psize translation, and the parity data path.
+    pub nparity: u8,
+
     // Stats (mirrored to oxidefs-core::vdev::VdevStats for status)
     pub stats: Mutex<VdevStats>,
 
@@ -535,6 +542,7 @@ impl Vdev {
             top: None,
             parent: None,
             children: Vec::new(),
+            nparity: 0,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -552,6 +560,7 @@ impl Vdev {
             top: None,
             parent: None,
             children: Vec::new(),
+            nparity: 0,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -569,6 +578,7 @@ impl Vdev {
             top: None,
             parent: None,
             children: Vec::new(),
+            nparity: 0,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -586,6 +596,7 @@ impl Vdev {
             top: None,
             parent: None,
             children: Vec::new(),
+            nparity: 0,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -798,6 +809,7 @@ pub fn vdev_asize_to_psize(vdev: &Vdev, offset: u64) -> u64 {
     match vdev.kind {
         VdevKind::Disk => disk::disk_asize_to_psize(vdev, offset),
         VdevKind::File => file::file_asize_to_psize(vdev, offset),
+        VdevKind::Raidz => raidz::raidz_asize_to_psize(vdev, offset),
         _ => offset,
     }
 }
@@ -807,6 +819,7 @@ pub fn vdev_psize_to_asize(vdev: &Vdev, offset: u64) -> u64 {
     match vdev.kind {
         VdevKind::Disk => disk::disk_psize_to_asize(vdev, offset),
         VdevKind::File => file::file_psize_to_asize(vdev, offset),
+        VdevKind::Raidz => raidz::raidz_psize_to_asize(vdev, offset),
         _ => offset,
     }
 }

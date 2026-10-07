@@ -277,7 +277,45 @@ impl SpaPool {
     ///   (C "pool or one of the devices is too small");
     /// - [`Error::Io`] — a device I/O failure.
     pub fn create(root: &Path, name: &str, devices: &[PathBuf]) -> OxideResult<Self> {
+        Self::create_impl(root, name, devices, 0)
+    }
+
+    /// Create a new RAID-Z pool over `devices` (C `zpool create raidz -n
+    /// <nparity> <name> <vdev>…`) and register it in `root`.
+    ///
+    /// `nparity` parity legs plus at least one data leg are required (`1..=3
+    ///` parity, `>= nparity + 1` devices) — otherwise the mirror/single
+    /// [`Self::create`] path is the only option. The first `nparity` devices
+    /// are the parity columns, the rest data (in the user's config order).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `nparity` out of range, too few
+    ///   devices, a bad pool name, or an unusable device path (C "invalid
+    ///   vdev specification" / "not a valid vdev");
+    /// - [`Error::AlreadyExists`] — the name is registered or a device is
+    ///   already part of a pool (C "pool name already exists" / EBUSY);
+    /// - [`Error::NoSpaceLeft`] — a device is too small for the pool
+    ///   (C "pool or one of the devices is too small");
+    /// - [`Error::Io`] — a device I/O failure.
+    pub fn create_raidz(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        nparity: u8,
+    ) -> OxideResult<Self> {
+        Self::create_impl(root, name, devices, nparity)
+    }
+
+    /// The shared create body. `parity == 0` is the mirror/single surface;
+    /// `parity > 0` builds a RAID-Z pool (see [`Self::create_raidz`]).
+    fn create_impl(root: &Path, name: &str, devices: &[PathBuf], parity: u8) -> OxideResult<Self> {
         if devices.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        if parity > 0 && (devices.len() < parity as usize + 1) {
+            // `Spa::create_raidz` rejects this too, but fail here for the
+            // engine-level error contract (no half-opened device files).
             return Err(Error::InvalidArgument);
         }
         if load_registry(root).pools.contains_key(name) {
@@ -293,7 +331,11 @@ impl SpaPool {
             leaves.push((path.display().to_string(), kind, dev, psize));
         }
 
-        let spa = Spa::create(name, leaves, &RealTime)?;
+        let spa = if parity > 0 {
+            Spa::create_raidz(name, leaves, parity, &RealTime)?
+        } else {
+            Spa::create(name, leaves, &RealTime)?
+        };
         let name = spa.name.clone();
 
         fs::create_dir_all(root).map_err(map_io)?;
