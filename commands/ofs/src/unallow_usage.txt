@@ -1,0 +1,130 @@
+Usage: 	unallow [-rldug] <"everyone"|user|group>[,...]
+	    [<perm|@setname>[,...]] <filesystem|volume>
+	unallow [-rld] -e [<perm|@setname>[,...]] <filesystem|volume>
+	unallow [-r] -c [<perm|@setname>[,...]] <filesystem|volume>
+	unallow [-r] -s @setname [<perm|@setname>[,...]] <filesystem|volume>
+
+Options:
+  -h          show this help message and exit
+  -l          set permission locally
+  -d          set permission for descents
+  -u          set permission for user
+  -g          set permission for group
+  -e          set permission for everyone
+  -c          set create time permission
+  -s          define permission set
+  -r          remove permissions recursively
+
+The following permissions are supported:
+
+NAME             TYPE          	NOTES
+allow            subcommand    	Must also have the permission that is being
+				allowed
+clone            subcommand    	Must also have the 'create' ability and 'mount'
+				ability in the origin file system
+create           subcommand    	Must also have the 'mount' ability
+destroy          subcommand    	Must also have the 'mount' ability
+diff             subcommand    	Allows lookup of paths within a dataset;
+				given an object number. Ordinary users need this
+				in order to use zfs diff
+hold             subcommand    	Allows adding a user hold to a snapshot
+mount            subcommand    	Allows mount/umount of ZFS datasets
+promote          subcommand    	Must also have the 'mount'
+				and 'promote' ability in the origin file system
+receive          subcommand    	Must also have the 'mount' and 'create' ability
+release          subcommand    	Allows releasing a user hold which
+				might destroy the snapshot
+rename           subcommand    	Must also have the 'mount' and 'create'
+				ability in the new parent
+rollback         subcommand    	
+send             subcommand    	Allow sending datasets
+send:raw         subcommand    	Allow sending datasets, but only in 'raw'
+				replication mode
+send:encrypted   subcommand    	Allow sending only encrypted datasets, and
+				only in 'raw' replication mode
+share            subcommand    	Allows sharing file systems over NFS or SMB
+				protocols
+snapshot         subcommand    	
+bookmark         subcommand    	
+load-key         subcommand    	Allows loading or unloading an encryption key
+change-key       subcommand    	Allows changing or adding an encryption key
+groupquota       other         	Allows accessing any groupquota@... property
+groupused        other         	Allows reading any groupused@... property
+userprop         other         	Allows changing any user property
+userquota        other         	Allows accessing any userquota@... property
+userused         other         	Allows reading any userused@... property
+userobjquota     other         	Allows accessing any userobjquota@... property
+userobjused      other         	Allows reading any userobjused@... property
+groupobjquota    other         	Allows accessing any 
+				groupobjquota@... property
+groupobjused     other         	Allows reading any groupobjused@... property
+projectused      other         	Allows reading any projectused@... property
+projectquota     other         	Allows accessing any projectquota@... property
+projectobjused   other         	Allows accessing any 
+				projectobjused@... property
+projectobjquota  other         	Allows accessing any 
+				projectobjquota@... property
+aclinherit       property      	
+aclmode          property      	
+acltype          property      	
+atime            property      	
+canmount         property      	
+casesensitivity  property      	
+checksum         property      	
+compression      property      	
+context          property      	
+copies           property      	
+dedup            property      	
+defaultgroupobjquota property      	
+defaultgroupquota property      	
+defaultprojectobjquota property      	
+defaultprojectquota property      	
+defaultuserobjquota property      	
+defaultuserquota property      	
+defcontext       property      	
+devices          property      	
+direct           property      	
+dnodesize        property      	
+encryption       property      	
+exec             property      	
+filesystem_limit property      	
+fscontext        property      	
+keyformat        property      	
+keylocation      property      	
+logbias          property      	
+longname         property      	
+mlslabel         property      	
+mountpoint       property      	
+nbmand           property      	
+normalization    property      	
+overlay          property      	
+pbkdf2iters      property      	
+prefetch         property      	
+primarycache     property      	
+quota            property      	
+readonly         property      	
+recordsize       property      	
+redundant_metadata property      	
+refquota         property      	
+refreservation   property      	
+relatime         property      	
+reservation      property      	
+rootcontext      property      	
+secondarycache   property      	
+setuid           property      	
+sharenfs         property      	
+sharesmb         property      	
+snapdev          property      	
+snapdir          property      	
+snapshot_limit   property      	
+special_small_blocks property      	
+sync             property      	
+utf8only         property      	
+version          property      	
+volblocksize     property      	
+volmode          property      	
+volsize          property      	
+volthreading     property      	
+vscan            property      	
+xattr            property      	
+zoned            property      	

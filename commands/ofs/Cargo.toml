@@ -21,6 +21,10 @@ oxidefs-user = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 anyhow = { workspace = true }
 
+# User / group name ↔ id resolution for `allow` / `unallow` (C `getpwnam` /
+# `getgrnam` parity in the who-resolution and listing nice-name paths)
+libc = { workspace = true }
+
 # Logging
 log = { workspace = true }
 env_logger = { workspace = true }

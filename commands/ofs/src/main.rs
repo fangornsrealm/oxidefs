@@ -12,7 +12,9 @@
 //! - `ofs receive`   – stream a `zfs receive` from stdin (engine mode), or
 //!                     build a receive-stream descriptor
 //! - `ofs hold`      – hold a snapshot tag on a dataset (engine mode)
-//! - `ofs release`   – release a held tag (engine mode)
+//! - `ofs release`   – release a held tag on a dataset (engine mode)
+//! - `ofs allow`     – delegated permissions: list / grant (engine mode)
+//! - `ofs unallow`   – delegated permissions: remove (engine mode)
 //! - `ofs promote`   – promote a clone to the head (engine mode)
 //! - `ofs fs`        – ZPL file I/O: format / create / write / read / rm /
 //!                     rmdir / mv / ls / stat (engine mode)
@@ -36,6 +38,10 @@ use oxidefs_ioctl::{
     ZFS_IOC_SNAPSHOT,
 };
 use serde::{Deserialize, Serialize};
+
+/// `ofs allow` / `ofs unallow` (D08) — hand-rolled in `allow.rs` (the C
+/// rc-0 / usage-on-stdout and exact-wording quirks cannot ride on clap).
+mod allow;
 
 // ─────────────────────────────────────────────────────────────────────
 // CLI definition
@@ -458,6 +464,17 @@ struct CommandDescriptor {
 // ─────────────────────────────────────────────────────────────────────
 
 fn main() -> ExitCode {
+    // D08: `allow` / `unallow` are intercepted **before** `Cli::parse` —
+    // the C `zfs` rc-0 / usage-on-stdout and exact-wording quirks are
+    // hand-rolled in the `allow` module.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() > 1 {
+        match argv[1].as_str() {
+            "allow" => std::process::exit(allow::handle(allow::Op::Allow, &argv[2..])),
+            "unallow" => std::process::exit(allow::handle(allow::Op::Unallow, &argv[2..])),
+            _ => {}
+        }
+    }
     let cli = Cli::parse();
     if cli.debug {
         env_logger::Builder::from_env(env_logger::Env::new().default_filter_or("info")).init();

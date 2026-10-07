@@ -30,7 +30,7 @@
 //!
 //! `no_std`-clean: `alloc` for the maps and the name, `core` otherwise.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -114,11 +114,19 @@ pub struct DslDataset {
     pub vol_obj: u64,
     /// The dataset's resumable-receive state (C `dsl_dataset_t`'s
     /// `DS_FIELD_RESUME_*` ZAP entries — the `object` / `offset` / `bytes`
+    /// the `object` / `offset` / `bytes`
     /// the last resumable `zfs receive` reached, the target identity, and the
     /// capability flags). `None` until a resumable receive writes an initial
     /// state (C `dmu_recv_begin_sync`). MVP: in-memory (like the other
     /// "header extras", not yet durable in block 0).
     pub resume_state: Option<ResumeToken>,
+    /// Delegated permissions (K4 D08; C `ds_allow` / the `dd_delegations`
+    /// ZAP of `dsl_deleg.c`): `whokey → perm names`. The whokey is C's
+    /// first-level ZAP key — `u{l|d}$<uid>` / `g{l|d}$<gid>` / `e{l|d}$`
+    /// / `c-$` (create-time) / `s-$@<name>` (a named set) — and each value
+    /// is the C *jump object*'s perm set. MVP: the header extras (C's two
+    /// ZAP levels are flattened into the one `whokey → perms` map).
+    pub delegs: BTreeMap<String, BTreeSet<String>>,
 
     // -- refcounts (C `ds_hold` / `ds_long_holds` / `ds_own`) ------------
     holds: usize,
@@ -160,6 +168,7 @@ impl DslDataset {
             origin_name: String::new(),
             vol_obj: 0,
             resume_state: None,
+            delegs: BTreeMap::new(),
             holds: 0,
             long_holds: 0,
             owner: false,
@@ -526,9 +535,10 @@ impl DslDataset {
 
     /// Serialize to the object's block 0 (C `dsl_dataset_hold_obj`'s dnode
     /// bonus, carried in the first block by the MVP): the 768-byte combined
+    /// the 768-byte combined
     /// header (phys + dir + ZIL) + the length-prefixed extras (props,
     /// userholds, snapnames, deadlist, the volume link, the active features,
-    /// the named bookmarks), zero-padded to
+    /// the named bookmarks, the delegated permissions), zero-padded to
     /// [`DSL_DATASET_BLOCKSIZE`].
     #[must_use]
     pub fn header_bytes(&self) -> Vec<u8> {
@@ -591,6 +601,19 @@ impl DslDataset {
             v.extend_from_slice(&record.to_bytes());
         }
 
+        // Delegated permissions (K4 D08): whokey → perm names. Last, so
+        // pre-D08 (zero-padded) block-0 images read as an empty set.
+        v.extend_from_slice(&(self.delegs.len() as u64).to_le_bytes());
+        for (whokey, perms) in &self.delegs {
+            v.extend_from_slice(&(whokey.len() as u32).to_le_bytes());
+            v.extend_from_slice(whokey.as_bytes());
+            v.extend_from_slice(&(perms.len() as u32).to_le_bytes());
+            for perm in perms {
+                v.extend_from_slice(&(perm.len() as u32).to_le_bytes());
+                v.extend_from_slice(perm.as_bytes());
+            }
+        }
+
         v.resize(DSL_DATASET_BLOCKSIZE as usize, 0);
         v
     }
@@ -622,6 +645,7 @@ impl DslDataset {
             origin_name: String::new(),
             vol_obj: 0,
             resume_state: None,
+            delegs: BTreeMap::new(),
             holds: 0,
             long_holds: 0,
             owner: false,
@@ -749,6 +773,17 @@ impl DslDataset {
             let name = r.string()?;
             let record = ZfsBookmarkPhys::from_bytes(r.take(ZFS_BOOKMARK_PHYS_SIZE)?);
             self.bookmarks.insert(name, record);
+        }
+
+        // Delegated permissions (K4 D08): a zero-padded pre-D08 image reads
+        // as an empty set.
+        for _ in 0..r.u64()? {
+            let whokey = r.string()?;
+            let mut perms = BTreeSet::new();
+            for _ in 0..r.u32()? {
+                perms.insert(r.string()?);
+            }
+            self.delegs.insert(whokey, perms);
         }
         Ok(())
     }
@@ -1027,6 +1062,39 @@ mod tests {
         let block = d.header_bytes();
         let d2 = DslDataset::from_block(7, "tank/data".to_string(), &block).unwrap();
         assert!(d2.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn delegs_roundtrip() {
+        let mut d = ds("tank/data");
+        d.delegs.insert(
+            "el$".to_string(),
+            alloc::collections::BTreeSet::from(["snapshot".to_string()]),
+        );
+        d.delegs.insert(
+            "ul$1000".to_string(),
+            alloc::collections::BTreeSet::from(["mount".to_string(), "snapshot".to_string()]),
+        );
+        let block = d.header_bytes();
+        let d2 = DslDataset::from_block(7, "tank/data".to_string(), &block).unwrap();
+        assert_eq!(d2.delegs, d.delegs);
+        // A pre-D08 image (zero-padded tail) reads as an empty set.
+        let mut old = vec![0u8; DSL_DATASET_BLOCKSIZE as usize];
+        let ds = ds("tank");
+        let props_len = 8 + ds.props.serialize().len();
+        let end = DSL_DATASET_HEADER_SIZE as usize
+            + props_len
+            + 8
+            + 8
+            + 8
+            + ds.deadlist.serialize().len()
+            + 8;
+        old[..end].copy_from_slice(&ds.header_bytes()[..end]);
+        let d3 = DslDataset::from_block(8, "tank".to_string(), &old).unwrap();
+        assert!(
+            d3.delegs.is_empty(),
+            "a pre-D08 image carries no delegations"
+        );
     }
 
     #[test]

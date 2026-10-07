@@ -547,6 +547,7 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "libc",
  "log",
  "oxidefs-core",
  "oxidefs-fuse",

@@ -42,13 +42,15 @@ pub use oxidefs_kernel::fdio::RawFdIo;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
-    busy_message, dsl_rename, prop_set, user_get_holds, user_hold, user_hold_many, user_release,
-    user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
+    busy_message, dsl_deleg_get, dsl_deleg_set, dsl_deleg_unset, dsl_rename, prop_set,
+    user_get_holds, user_hold, user_hold_many, user_release, user_release_many, DslDataset,
+    DslExecutor, DslPool, DslUserHold,
 };
 // Re-export the dataset-property surface so the CLIs can drive `set` / `get`
 // through the engine without a direct `oxidefs-zfs` dependency.
 pub use oxidefs_zfs::dsl::{
-    prop_desc, prop_is_derived, prop_known, DslPropKind, DslPropSource, DslPropValue, KNOWN_PROPS,
+    prop_desc, prop_is_derived, prop_known, valid_deleg_perm, whokey, DelegEntry, DslPropKind,
+    DslPropSource, DslPropValue, DELEG_PERMS, KNOWN_PROPS,
 };
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
@@ -843,6 +845,65 @@ impl Pool {
             return Ok(());
         }
         dsl_rename(&mut self.pool, &old, &new, txg)
+    }
+
+    // -- delegated permissions (C `zfs allow` / `zfs unallow`) ------------
+
+    /// `zfs allow <dataset>` — the dataset's delegation entries in whokey
+    /// order (C `zfs allow <ds>` → `zfs_get_fsacl`; engine mode).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DatasetNotFound`] — no such dataset.
+    pub fn delegs(&self, name: &str) -> OxideResult<Vec<DelegEntry>> {
+        let dsobj = self.dataset_dsobj(name)?;
+        dsl_deleg_get(&self.pool, dsobj)
+    }
+
+    /// `zfs allow <who> <perms> <dataset>` — grant the entries on the
+    /// dataset, **merged** with any existing entries (C `zfs_do_allow` →
+    /// `dsl_deleg_set`; engine mode). Silent on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::InvalidArgument`] — a perm failing `valid_deleg_perm` (C
+    ///   `zfs_deleg_verify_nvlist`'s EINVAL).
+    pub fn set_deleg(&mut self, name: &str, entries: &[DelegEntry], txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        dsl_deleg_set(&mut self.pool, dsobj, entries, txg)
+    }
+
+    /// `zfs unallow <who> [perms] <dataset>` — remove the entries from the
+    /// dataset (an empty perm set removes the whole who entry; removing what
+    /// is not there is a silent no-op — C `zfs_do_unallow` →
+    /// `dsl_deleg_unset`). With `recursive`, the same removal is applied to
+    /// the head and every descendant **head** (C `zfs unallow -r`'s
+    /// `zfs_iter_filesystems_v2` sweep — snapshots are not filesystems and
+    /// are skipped). Silent on success.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DatasetNotFound`] — no such dataset.
+    pub fn unset_deleg(
+        &mut self,
+        name: &str,
+        entries: &[DelegEntry],
+        recursive: bool,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        dsl_deleg_unset(&mut self.pool, dsobj, entries, txg)?;
+        if recursive {
+            let full = self.pool.resolve_name(name)?;
+            for child in self.pool.descendants_of(&full)? {
+                if let Some(child_dsobj) = self.pool.dataset_by_name(&child) {
+                    let child_dsobj = child_dsobj.dsobj;
+                    dsl_deleg_unset(&mut self.pool, child_dsobj, entries, txg)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     // -- properties (C `zfs set` / `zfs get`) -----------------------------

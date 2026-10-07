@@ -43,6 +43,7 @@
 pub mod abi;
 pub mod dataset;
 pub mod deadlist;
+pub mod deleg;
 pub mod feature;
 pub mod pool;
 pub mod prop;
@@ -59,6 +60,10 @@ pub use abi::{
 };
 pub use dataset::{DslDataset, DSL_DATASET_BLOCKSIZE, DSL_DATASET_SPACE};
 pub use deadlist::{Deadlist, DeadlistEntry};
+pub use deleg::{
+    dsl_deleg_get, dsl_deleg_set, dsl_deleg_unset, valid_deleg_perm, whokey, DelegEntry,
+    DELEG_PERMS,
+};
 pub use feature::{
     feature_desc, SpaFeature, SpaFeatureDesc, SpaFeatureType, SPA_FEATURE_BOOKMARKS,
     SPA_FEATURE_LARGE_BLOCKS, SPA_FEATURE_LARGE_DNODE, SPA_FEATURE_LARGE_MICROZAP,
