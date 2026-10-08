@@ -20,6 +20,7 @@
 //! - `opool scrub`      – start a scrub / resilver
 //! - `opool add`        – add vdev(s) to an existing pool
 //! - `opool attach`     – attach a new device to an existing vdev
+//! - `opool labelclear` – zero a leaf device's four ZFS labels (C `zpool labelclear`)
 //! - `opool list`       – list active pools (C `zpool list` parity)
 //! - `opool version` / `opool get` / `opool set` – pool properties
 //! - `opool online` / `opool offline` / `opool clear` – vdev state
@@ -35,18 +36,25 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod checkpoint;
 mod clear;
 mod common;
+mod condense;
 mod create;
+mod ddtprune;
 mod destroy;
 mod export;
 mod get;
 pub(crate) mod getprops;
+mod history;
 mod import;
+mod initialize;
+mod labelclear;
 mod labels;
 mod list;
 mod offline;
 mod online;
+mod prefetch;
 mod probe;
 mod reguid;
 mod reopen;
@@ -54,9 +62,12 @@ mod scrub;
 mod set;
 mod status;
 mod sync;
+mod trim;
 mod unregister;
+mod upgrade;
 mod vdev;
 mod version;
+mod wait;
 /// OxideFS pool management (create / destroy / import / export / status / scrub).
 #[derive(Parser, Debug)]
 #[command(name = "opool", version, about)]
@@ -129,6 +140,14 @@ enum Command {
         /// Pool property to set at creation (`KEY=VALUE`, repeatable).
         #[arg(long = "prop", value_name = "KEY=VALUE")]
         properties: Vec<String>,
+
+        /// Alternate root for mount points (C `-R` / `--altroot`).
+        #[arg(short = 'R', long = "altroot", value_name = "ALTROOT")]
+        altroot: Option<String>,
+
+        /// Mount options for the pool (C `-m` / `--mntopts`).
+        #[arg(short = 'm', long = "mntopts", value_name = "MNTOPTS")]
+        mntopts: Option<String>,
     },
 
     /// Destroy a pool (and all of its datasets).
@@ -172,6 +191,22 @@ enum Command {
         /// Hostid to stamp (default 0).
         #[arg(long, value_name = "HOSTID", default_value_t = 0)]
         hostid: u32,
+
+        /// Alternate root for mount points (C `-R` / `--altroot`).
+        #[arg(short = 'R', long = "altroot", value_name = "ALTROOT")]
+        altroot: Option<String>,
+
+        /// Exclude a pool from the import candidates (C `-x`, repeatable).
+        #[arg(short = 'x', long = "exclude", value_name = "POOL")]
+        exclude: Vec<String>,
+
+        /// Load encryption keys (C `-l`).
+        #[arg(short = 'l', long = "load-keys")]
+        load_keys: bool,
+
+        /// Pool property to set on import (`KEY=VALUE`, repeatable, C `-o`).
+        #[arg(short = 'o', long = "prop", value_name = "KEY=VALUE")]
+        props: Vec<String>,
     },
 
     /// Export a pool.
@@ -190,6 +225,18 @@ enum Command {
         /// Device directory to probe with `-a` (engine mode).
         #[arg(short = 'd', long)]
         dir: Option<String>,
+
+        /// Alternate root for mount points (C `-R` / `--altroot`).
+        #[arg(short = 'R', long = "altroot", value_name = "ALTROOT")]
+        altroot: Option<String>,
+
+        /// Exclude a pool (C `-x`, repeatable).
+        #[arg(short = 'x', long = "exclude", value_name = "POOL")]
+        exclude: Vec<String>,
+
+        /// Load encryption keys (C `-l`).
+        #[arg(short = 'l', long = "load-keys")]
+        load_keys: bool,
     },
 
     /// List importable pools without importing them (read-only probe, C
@@ -295,6 +342,15 @@ enum Command {
 
         /// The new device to attach.
         new_device: String,
+    },
+
+    /// Zero the four ZFS labels of a leaf device so it can host a fresh pool
+    /// (C `zpool labelclear`): the device is opened directly and its label
+    /// sectors are wiped — no pool is opened or modified.
+    #[command(name = "labelclear")]
+    LabelClear {
+        /// The device (file image or block device) whose labels to clear.
+        device: String,
     },
 
     /// List all active pools with their properties (mirrors `zpool list`).
@@ -434,6 +490,99 @@ enum Command {
         #[arg(short = 'f')]
         force: bool,
     },
+
+    // ── Phase F: checkpoint / upgrade / history ──────────────────────────
+    /// Create a checkpoint of the pool (C `zpool checkpoint`), or discard the
+    /// existing one (`-d`).
+    Checkpoint {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Discard the existing checkpoint instead of creating one (C `zpool
+        /// checkpoint -d`).
+        #[arg(short = 'd', long)]
+        discard: bool,
+
+        /// Wait for the operation to complete before returning (C `-w`).
+        #[arg(short = 'w', long)]
+        wait: bool,
+    },
+
+    /// Upgrade the pool to the latest supported version (C `zpool upgrade`).
+    Upgrade {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+    },
+
+    /// Display the pool command history (C `zpool history`).
+    History {
+        /// Pool name (default: all active pools).
+        #[arg(value_name = "POOL")]
+        pool: Option<String>,
+    },
+
+    // ── Phase D: trim / initialize / condense / prefetch / ddtprune ──────
+    /// Trim (discard) unused blocks in the pool (C `zpool trim`).
+    Trim {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+    },
+
+    /// Initialize the pool's vdev (C `zpool initialize`).
+    Initialize {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+    },
+
+    /// Condense (reclaim space) in the pool (C `zpool condense`).
+    Condense {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+    },
+
+    /// Prefetch pool data into the ARC (C `zpool prefetch`).
+    Prefetch {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+    },
+
+    /// Prune the pool's deduplication table (C `zpool ddtprune`).
+    Ddtprune {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+    },
+
+    // ── Phase E: wait ────────────────────────────────────────────────────
+    /// Wait for the pool's in-progress activity to complete (C `zpool wait`).
+    Wait {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Comma-separated activities to wait for (C `-t`): e.g.
+        /// `scrub,resilver,trim`.
+        #[arg(short = 't', long = "activities")]
+        activities: Option<String>,
+
+        /// Match the activity exactly (C `-p`).
+        #[arg(short = 'p', long = "exact")]
+        exact: bool,
+
+        /// Scripted (machine-readable) output (C `-H`).
+        #[arg(short = 'H', long = "scripted")]
+        scripted: bool,
+
+        /// Print headers once (C `-n`).
+        #[arg(short = 'n', long = "headers-once")]
+        headers_once: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -463,6 +612,8 @@ fn run(cli: &Cli) -> Result<()> {
             cache,
             force,
             properties,
+            altroot,
+            mntopts,
         } => create::cmd_create(create::CreateArgs {
             name,
             paths,
@@ -474,6 +625,8 @@ fn run(cli: &Cli) -> Result<()> {
             cache: *cache,
             force: *force,
             properties,
+            altroot: altroot.as_deref(),
+            mntopts: mntopts.as_deref(),
             json: cli.json,
             mount: cli.mount.as_deref(),
         }),
@@ -489,12 +642,20 @@ fn run(cli: &Cli) -> Result<()> {
             readonly,
             force,
             hostid,
+            altroot,
+            exclude,
+            load_keys,
+            props,
         } => import::cmd_import(
             name.as_deref(),
             dir.as_deref(),
             *readonly,
             *force,
             *hostid,
+            altroot.as_deref(),
+            exclude,
+            *load_keys,
+            props,
             cli.json,
             cli.mount.as_deref(),
         ),
@@ -503,11 +664,17 @@ fn run(cli: &Cli) -> Result<()> {
             list,
             force,
             dir,
+            altroot,
+            exclude,
+            load_keys,
         } => export::cmd_export(
             names,
             *list,
             *force,
             dir.as_deref(),
+            altroot.as_deref(),
+            exclude,
+            *load_keys,
             cli.json,
             cli.mount.as_deref(),
         ),
@@ -558,6 +725,7 @@ fn run(cli: &Cli) -> Result<()> {
             target,
             new_device,
         } => vdev::cmd_attach(name, target, new_device),
+        Command::LabelClear { device } => labelclear::cmd_labelclear(device),
         Command::List { names } => list::cmd_list(names, cli.json, cli.mount.as_deref()),
         // ── Phase B: nine thin `zpool` parity commands ──────────────────────
         Command::Version => version::cmd_version(cli.json, cli.mount.as_deref()),
@@ -629,5 +797,39 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Sync { pools, force } => {
             sync::cmd_sync(pools, *force, cli.json, cli.mount.as_deref())
         }
+        // ── Phase F: checkpoint / upgrade / history ──────────────────────────
+        Command::Checkpoint {
+            pool,
+            discard,
+            wait,
+        } => checkpoint::cmd_checkpoint(pool, *discard, *wait, cli.json, cli.mount.as_deref()),
+        Command::Upgrade { pool } => upgrade::cmd_upgrade(pool, cli.json, cli.mount.as_deref()),
+        Command::History { pool } => {
+            history::cmd_history(pool.as_deref(), cli.json, cli.mount.as_deref())
+        }
+        // ── Phase D: trim / initialize / condense / prefetch / ddtprune ──────
+        Command::Trim { pool } => trim::cmd_trim(pool, cli.json, cli.mount.as_deref()),
+        Command::Initialize { pool } => {
+            initialize::cmd_initialize(pool, cli.json, cli.mount.as_deref())
+        }
+        Command::Condense { pool } => condense::cmd_condense(pool, cli.json, cli.mount.as_deref()),
+        Command::Prefetch { pool } => prefetch::cmd_prefetch(pool, cli.json, cli.mount.as_deref()),
+        Command::Ddtprune { pool } => ddtprune::cmd_ddtprune(pool, cli.json, cli.mount.as_deref()),
+        // ── Phase E: wait ──────────────────────────────────────────────────
+        Command::Wait {
+            pool,
+            activities,
+            exact,
+            scripted,
+            headers_once,
+        } => wait::cmd_wait(
+            pool,
+            activities.as_deref(),
+            *exact,
+            *scripted,
+            *headers_once,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
     }
 }

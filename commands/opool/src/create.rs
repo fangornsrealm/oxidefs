@@ -22,6 +22,8 @@ pub(crate) struct CreateArgs<'a> {
     pub(crate) cache: bool,
     pub(crate) force: bool,
     pub(crate) properties: &'a [String],
+    pub(crate) altroot: Option<&'a str>,
+    pub(crate) mntopts: Option<&'a str>,
     pub(crate) json: bool,
     pub(crate) mount: Option<&'a str>,
 }
@@ -65,6 +67,8 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         cache,
         force,
         properties,
+        altroot,
+        mntopts,
         json,
         mount,
     } = args;
@@ -98,6 +102,8 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
             "cache": cache,
             "force": force,
             "properties": properties,
+            "altroot": altroot,
+            "mntopts": mntopts,
         }),
     };
 
@@ -329,6 +335,8 @@ mod tests {
             cache,
             force: false,
             properties: props,
+            altroot: None,
+            mntopts: None,
             json: false,
             mount: None,
         }

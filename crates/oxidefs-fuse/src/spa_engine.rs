@@ -931,6 +931,25 @@ pub fn spa_register_device(root: &Path, name: &str, path: &Path) -> OxideResult<
     save_registry(root, &reg)
 }
 
+/// Zero the four ZFS labels of a leaf device (C `zpool labelclear <device>`):
+/// open the device and clear the label sectors so a wiped device can host a
+/// fresh pool. The operation is entirely on the raw device — no pool is
+/// opened or modified, and no engine root is required — exactly like C, where
+/// `labelclear` writes `0` to the four label slots of the named vdev file.
+///
+/// # Errors
+///
+/// - [`Error::InvalidArgument`] — a bad device path (not a block device or a
+///   regular file);
+/// - [`Error::Io`] — a device I/O failure.
+pub fn spa_label_clear(path: &Path) -> OxideResult<()> {
+    vdev_kind_of(path)?;
+    let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+    let psize = device_size(path).map_err(map_io)?;
+    vdev_label_clear(&io, psize).map_err(zio_err)?;
+    Ok(())
+}
+
 /// Open a registered pool, export it, and unregister it (C
 /// `zpool export` end-to-end: the namespace entry is dropped last — a
 /// second export sees ENOENT, here [`Error::PoolNotFound`]).

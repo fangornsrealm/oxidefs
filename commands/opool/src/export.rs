@@ -14,6 +14,9 @@ pub(crate) fn cmd_export(
     list: bool,
     force: bool,
     dir: Option<&str>,
+    altroot: Option<&str>,
+    exclude: &[String],
+    load_keys: bool,
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
@@ -74,7 +77,13 @@ pub(crate) fn cmd_export(
     let desc = CommandDescriptor {
         command: IocCmd::PoolExport.to_string(),
         cmd_num: ZFS_IOC_POOL_EXPORT,
-        payload: serde_json::json!({ "names": names, "force": force }),
+        payload: serde_json::json!({
+            "names": names,
+            "force": force,
+            "altroot": altroot,
+            "exclude": exclude,
+            "load_keys": load_keys,
+        }),
     };
 
     if let Some(_mp) = mount {

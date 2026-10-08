@@ -16,6 +16,10 @@ pub(crate) fn cmd_import(
     readonly: bool,
     force: bool,
     hostid: u32,
+    altroot: Option<&str>,
+    exclude: &[String],
+    load_keys: bool,
+    props: &[String],
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
@@ -33,6 +37,10 @@ pub(crate) fn cmd_import(
             "readonly": readonly,
             "force": force,
             "hostid": hostid,
+            "altroot": altroot,
+            "exclude": exclude,
+            "load_keys": load_keys,
+            "props": props,
         }),
     };
 
