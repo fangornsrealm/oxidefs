@@ -3,15 +3,14 @@
 //! Holds the wire-command [`CommandDescriptor`] and its FUSE/JSON dispatch,
 //! engine-mode detection, the C-`zpool` parity error helpers (usage errors,
 //! the per-command "no such pool" stderr + exit-code contracts, and the
-//! shared `emit_cmd` body), and the `zpool list` / `zpool get` table
-//! renderers.
+//! shared `emit_cmd` body), and the `zpool list` table renderer.
 
 use anyhow::Result;
 use oxidefs_core::format::zfs_nicenum;
 use oxidefs_core::Error;
 use oxidefs_ioctl::IocCmd;
 use oxidefs_user::pool::vdev_state_to_name;
-use oxidefs_user::{pool_names, Nvlist};
+use oxidefs_user::pool_names;
 use serde::{Deserialize, Serialize};
 
 /// A serialisable command descriptor: the `IocCmd` number + a JSON payload.
@@ -272,112 +271,6 @@ fn fmt_health(v: u64) -> &'static str {
     vdev_state_to_name(v, 0)
 }
 
-/// Render the `zpool get` table (header + one row per requested property).
-pub(crate) fn render_get_table(
-    pool: &str,
-    props: &Nvlist,
-    properties: &str,
-    headerless: bool,
-) -> String {
-    let want_all = properties == "all";
-    let wanted: std::collections::HashSet<&str> = properties.split(',').map(str::trim).collect();
-
-    let mut out = String::new();
-    if !headerless {
-        out.push_str(
-            "NAME  PROPERTY                       VALUE                          SOURCE\n",
-        );
-    }
-    for (name, _val) in props.iter() {
-        if name == "name" {
-            continue; // the pool name is column 1, not a property row
-        }
-        if !want_all && !wanted.contains(name) {
-            continue;
-        }
-        let sub = props.get_nvlist(name);
-        out.push_str(&format!(
-            "{:<6}{:<31}{:<31}{}\n",
-            pool,
-            name,
-            fmt_get_value(name, sub),
-            fmt_get_source(sub)
-        ));
-    }
-    out
-}
-
-/// Format a `zpool get` VALUE cell from the wire property nvlist
-/// (`{ value, source }`): strings as-is, bools as on/off, and numerics per
-/// the property's display class (size → nicenum, percent → `{n}%`, ratio →
-/// `{x}x`, health → state name, otherwise raw decimal).
-fn fmt_get_value(name: &str, sub: Option<&Nvlist>) -> String {
-    let Some(sub) = sub else {
-        return "-".to_string();
-    };
-    let source = sub.get_u64("source").unwrap_or(0);
-    if let Some(s) = sub.get_string("value") {
-        return s.to_string();
-    }
-    if let Some(b) = sub.get_bool("value") {
-        return if b {
-            "on".to_string()
-        } else {
-            "off".to_string()
-        };
-    }
-    let Some(v) = sub.get_u64("value") else {
-        return "-".to_string();
-    };
-    match name {
-        // `version` is `-` while the pool is at the default version.
-        "version" if source == 2 => "-".to_string(),
-        // `checkpoint` / `expandsize` are `-` when 0 (C `zpool_get_prop`).
-        "checkpoint" | "expandsize" => {
-            if v == 0 {
-                "-".to_string()
-            } else {
-                zfs_nicenum(v)
-            }
-        }
-        "capacity" | "fragmentation" => format!("{v}%"),
-        "dedupratio" | "bcloneratio" => format!("{}.{:02}x", v / 100, v % 100),
-        "health" => vdev_state_to_name(v, 0).to_string(),
-        "readonly" => {
-            if v != 0 {
-                "on".to_string()
-            } else {
-                "off".to_string()
-            }
-        }
-        // Size-like bytes → nicenum.
-        "size" | "allocated" | "free" | "freeing" | "leaked" | "bcloneused" | "bclonesaved"
-        | "dedup_table_size" => zfs_nicenum(v),
-        // Raw decimal (guid, load_guid, version, last_scrubbed_txg, ...).
-        _ => v.to_string(),
-    }
-}
-
-/// Map the wire `source` code to the C `zpool get` SOURCE column.
-///
-/// The wire `ZFS_IOC_POOL_GET_PROPS` source is a **bit flag** (distinct from
-/// the userland `ZPOOL_SOURCE_*` 0-5 enum): 1=NONE (`-`), 2=DEFAULT,
-/// 4=TEMPORARY, 8=LOCAL, 0x10=INHERITED, 0x20=RECEIVED.
-fn fmt_get_source(sub: Option<&Nvlist>) -> String {
-    let Some(src) = sub.and_then(|n| n.get_u64("source")) else {
-        return "-".to_string();
-    };
-    match src {
-        1 => "-".to_string(),
-        2 => "default".to_string(),
-        4 => "temporary".to_string(),
-        8 => "local".to_string(),
-        0x10 => "inherited".to_string(),
-        0x20 => "received".to_string(),
-        _ => "unknown".to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,118 +296,6 @@ mod tests {
                 .unwrap_or_else(|| "?NOSRC".into());
             eprintln!("{name} | value={value} | source={source}");
         }
-    }
-
-    /// `fmt_get_source` maps the wire **bit-flag** source codes (distinct from
-    /// the userland `ZPOOL_SOURCE_*` 0-5 enum) to the C `zpool get` column.
-    #[test]
-    fn fmt_get_source_bitmask() {
-        let mut sub = Nvlist::new();
-        sub.set_u64("source", 1); // NONE
-        assert_eq!(fmt_get_source(Some(&sub)), "-");
-        sub.set_u64("source", 2); // DEFAULT
-        assert_eq!(fmt_get_source(Some(&sub)), "default");
-        sub.set_u64("source", 4); // TEMPORARY
-        assert_eq!(fmt_get_source(Some(&sub)), "temporary");
-        sub.set_u64("source", 8); // LOCAL
-        assert_eq!(fmt_get_source(Some(&sub)), "local");
-        sub.set_u64("source", 0x10); // INHERITED
-        assert_eq!(fmt_get_source(Some(&sub)), "inherited");
-        sub.set_u64("source", 0x20); // RECEIVED
-        assert_eq!(fmt_get_source(Some(&sub)), "received");
-        // No source at all → `-`.
-        let empty = Nvlist::new();
-        assert_eq!(fmt_get_source(Some(&empty)), "-");
-        assert_eq!(fmt_get_source(None), "-");
-    }
-
-    /// `fmt_get_value` formats numerics per the property's display class and
-    /// applies the C `zpool get` special cases (checkpoint/expandsize 0 → `-`,
-    /// version at default source → `-`).
-    #[test]
-    fn fmt_get_value_classes() {
-        let prop = |value: u64, source: u64| {
-            let mut n = Nvlist::new();
-            n.set_u64("value", value);
-            n.set_u64("source", source);
-            n
-        };
-        assert_eq!(fmt_get_value("size", Some(&prop(251658240, 1))), "240M");
-        assert_eq!(fmt_get_value("allocated", Some(&prop(178176, 1))), "174K");
-        assert_eq!(fmt_get_value("capacity", Some(&prop(0, 1))), "0%");
-        assert_eq!(fmt_get_value("fragmentation", Some(&prop(16, 1))), "16%");
-        assert_eq!(fmt_get_value("dedupratio", Some(&prop(100, 1))), "1.00x");
-        assert_eq!(fmt_get_value("bcloneratio", Some(&prop(100, 1))), "1.00x");
-        assert_eq!(fmt_get_value("health", Some(&prop(7, 1))), "ONLINE");
-        assert_eq!(fmt_get_value("readonly", Some(&prop(0, 1))), "off");
-        assert_eq!(fmt_get_value("readonly", Some(&prop(1, 1))), "on");
-        // `checkpoint` / `expandsize` are `-` when 0.
-        assert_eq!(fmt_get_value("checkpoint", Some(&prop(0, 1))), "-");
-        assert_eq!(fmt_get_value("expandsize", Some(&prop(0, 1))), "-");
-        assert_eq!(fmt_get_value("checkpoint", Some(&prop(1048576, 1))), "1M");
-        // `version` is `-` while at the default source, numeric when local.
-        assert_eq!(fmt_get_value("version", Some(&prop(5000, 2))), "-");
-        assert_eq!(fmt_get_value("version", Some(&prop(5000, 8))), "5000");
-        // Raw decimal (guid, load_guid, last_scrubbed_txg, ...).
-        assert_eq!(
-            fmt_get_value("guid", Some(&prop(11223344556677889900, 1))),
-            "11223344556677889900"
-        );
-        assert_eq!(fmt_get_value("last_scrubbed_txg", Some(&prop(0, 1))), "0");
-        // String values print as-is.
-        let mut comment = Nvlist::new();
-        comment.set_string("value", "world");
-        comment.set_u64("source", 8);
-        assert_eq!(fmt_get_value("comment", Some(&comment)), "world");
-        // Missing value / missing sub-nvlist → `-`.
-        let blank = Nvlist::new();
-        assert_eq!(fmt_get_value("size", Some(&blank)), "-");
-        assert_eq!(fmt_get_value("size", None), "-");
-    }
-
-    /// `render_get_table` aligns columns byte-exactly (`NAME<6 PROPERTY<31
-    /// VALUE<31 SOURCE`) and skips the `name` pseudo-property.
-    #[test]
-    fn render_get_table_layout() {
-        let mut props = Nvlist::new();
-        let mut name = Nvlist::new();
-        name.set_string("value", "pb");
-        name.set_u64("source", 1);
-        props.set_nvlist("name", name);
-        let mut size = Nvlist::new();
-        size.set_u64("value", 251658240);
-        size.set_u64("source", 1);
-        props.set_nvlist("size", size);
-        let mut comment = Nvlist::new();
-        comment.set_string("value", "world");
-        comment.set_u64("source", 8);
-        props.set_nvlist("comment", comment);
-
-        let table = render_get_table("pb", &props, "all", false);
-        let lines: Vec<&str> = table.lines().collect();
-        assert_eq!(lines.len(), 3, "header + size + comment: {table:?}");
-        assert!(lines[0].starts_with("NAME  PROPERTY  "), "{:?}", lines[0]);
-        assert!(lines[1].starts_with("pb    size"), "{:?}", lines[1]);
-        assert!(lines[1].contains("240M"), "{:?}", lines[1]);
-        assert!(
-            lines[1].ends_with("-"),
-            "size source is NONE: {:?}",
-            lines[1]
-        );
-        assert!(lines[2].starts_with("pb    comment"), "{:?}", lines[2]);
-        assert!(lines[2].ends_with("local"), "{:?}", lines[2]);
-
-        // `headerless` drops the header row.
-        let headerless = render_get_table("pb", &props, "all", true);
-        assert_eq!(headerless.lines().count(), 2, "{headerless:?}");
-
-        // A specific property list filters to just that row (plus the `name`
-        // pseudo-property is never emitted).
-        let size_only = render_get_table("pb", &props, "size", false);
-        let so: Vec<&str> = size_only.lines().collect();
-        assert_eq!(so.len(), 2, "header + size only: {size_only:?}");
-        assert!(so[1].contains("size"), "{:?}", so[1]);
-        assert!(!size_only.contains("comment"), "{size_only:?}");
     }
 
     #[test]

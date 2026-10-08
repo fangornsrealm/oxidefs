@@ -1,13 +1,24 @@
 //! `opool get` (C `zpool get`): show pool properties.
+//!
+//! Byte-parity operation order (C `zpool_do_get`):
+//!
+//! 1. `-o` column parsing — errors print the `get` usage and exit **2**,
+//!    *before* any pool work (C parses options first).
+//! 2. Pool existence — `Cannot get properties of <pool>: no such pool
+//!    available.`, exit **1**. C does **not** validate the pool-name format
+//!    here, so no name check is performed (the pool list decides).
+//! 3. Property list validation — `bad property list: invalid property
+//!    '<x>'` + usage, exit **2**.
+//! 4. Fetch (`ZFS_IOC_POOL_GET_PROPS` + `ZFS_IOC_POOL_STATS` for
+//!    `feature_stats`) and render per the C value/width contracts
+//!    ([`crate::getprops`]).
 
 use anyhow::Result;
-use oxidefs_core::pool::PoolConfig;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_GET_PROPS};
-use oxidefs_user::pool_get_props;
+use oxidefs_user::{pool_get_props, pool_stats};
 
-use crate::common::{
-    CommandDescriptor, dispatch_via_fuse, get_no_pool, pool_exists, render_get_table,
-};
+use crate::common::{dispatch_via_fuse, get_no_pool, pool_exists, CommandDescriptor};
+use crate::getprops;
 
 /// `opool get` (C `zpool get`): show pool properties.
 pub(crate) fn cmd_get(
@@ -15,11 +26,20 @@ pub(crate) fn cmd_get(
     pool: &str,
     output: Option<&str>,
     headerless: bool,
+    literal: bool,
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
-    PoolConfig::validate_name(pool)
-        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    // 1. `-o` parse (C: option errors precede the pool check; rc 2).
+    let cols = match output {
+        Some(spec) => match getprops::parse_columns(spec) {
+            Ok(cols) => cols,
+            Err(e) => getprops::usage_error(&e.message()),
+        },
+        None => getprops::default_columns(),
+    };
+
+    // opool extensions (not in C `zpool`): FUSE dispatch / JSON descriptor.
     let desc = CommandDescriptor {
         command: IocCmd::PoolGetProps.to_string(),
         cmd_num: ZFS_IOC_POOL_GET_PROPS,
@@ -28,23 +48,38 @@ pub(crate) fn cmd_get(
             "properties": properties,
             "output": output,
             "headerless": headerless,
+            "literal": literal,
         }),
     };
-    // Mount mode: the FUSE backend reads the real properties and enforces the
-    // pool check itself.
     if mount.is_some() {
         return dispatch_via_fuse(IocCmd::PoolGetProps, &desc, json);
     }
-    // The pool must exist (C `zpool get`).
+
+    // 2. The pool must exist (C `zpool get`; rc 1, before prop validation).
     if !pool_exists(pool) {
         get_no_pool(pool);
     }
+
+    // 3. Property list validation (C `zprop_get_list`; rc 2).
+    let specs = match getprops::prop_specs(properties) {
+        Ok(specs) => specs,
+        Err(line) => getprops::usage_error(&line),
+    };
+
     if json {
         println!("{}", serde_json::to_string_pretty(&desc)?);
         return Ok(());
     }
-    // Wire-parity default: render the NAME PROPERTY VALUE SOURCE table.
+
+    // 4. Wire fetch + C-parity render.
     let props = pool_get_props(pool)?;
-    print!("{}", render_get_table(pool, &props, properties, headerless));
+    let (config, _cookie) = pool_stats(pool)?;
+    let features = config.get_nvlist("feature_stats");
+    let rows = getprops::build_rows(pool, &props, features, specs, properties == "all", literal);
+    let widths = getprops::compute_widths(pool, &rows);
+    print!(
+        "{}",
+        getprops::render(pool, &cols, &rows, &widths, headerless)
+    );
     Ok(())
 }

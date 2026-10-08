@@ -3,8 +3,9 @@
 //! One module per command (`create`, `destroy`, `status`, `scrub`, `add` /
 //! `attach`, `list`, the nine thin Phase-B `zpool` parity commands, …); the
 //! shared plumbing — the [`CommandDescriptor`], FUSE dispatch, engine-mode
-//! detection, the C-`zpool` parity error helpers, and the `zpool list` /
-//! `zpool get` renderers — lives in [`common`].
+//! detection, the C-`zpool` parity error helpers, and the `zpool list`
+//! renderer — lives in [`common`] (the `zpool get` renderer lives in
+//! [`getprops`]).
 //!
 //! - `opool create`     – create a pool (single / mirror / raidz vdevs)
 //! - `opool destroy`    – destroy a pool
@@ -38,6 +39,7 @@ mod create;
 mod destroy;
 mod export;
 mod get;
+pub(crate) mod getprops;
 mod import;
 mod list;
 mod offline;
@@ -297,6 +299,10 @@ enum Command {
         /// Suppress the header row (C `get -H`).
         #[arg(short = 'H')]
         headerless: bool,
+
+        /// Display values in parsable (exact) format (C `get -p`).
+        #[arg(short = 'p')]
+        literal: bool,
     },
 
     /// Set a pool (or vdev) property (C `zpool set`).
@@ -528,11 +534,13 @@ fn run(cli: &Cli) -> Result<()> {
             pool,
             output,
             headerless,
+            literal,
         } => get::cmd_get(
             properties,
             pool,
             output.as_deref(),
             *headerless,
+            *literal,
             cli.json,
             cli.mount.as_deref(),
         ),
