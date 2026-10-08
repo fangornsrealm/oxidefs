@@ -25,8 +25,10 @@ use oxidefs_core::format::zfs_nicenum;
 use oxidefs_core::pool::{PoolConfig, PoolCreateParams, PoolStats, VdevCreateSpec, VdevKind};
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_ioctl::{
-    IocCmd, ZFS_IOC_POOL_CONFIGS, ZFS_IOC_POOL_CREATE, ZFS_IOC_POOL_DESTROY, ZFS_IOC_POOL_EXPORT,
-    ZFS_IOC_POOL_IMPORT, ZFS_IOC_POOL_SCRUB, ZFS_IOC_POOL_STATS,
+    IocCmd, ZFS_IOC_CLEAR, ZFS_IOC_POOL_CONFIGS, ZFS_IOC_POOL_CREATE, ZFS_IOC_POOL_DESTROY,
+    ZFS_IOC_POOL_EXPORT, ZFS_IOC_POOL_GET_PROPS, ZFS_IOC_POOL_IMPORT, ZFS_IOC_POOL_REGUID,
+    ZFS_IOC_POOL_REOPEN, ZFS_IOC_POOL_SCRUB, ZFS_IOC_POOL_SET_PROPS, ZFS_IOC_POOL_STATS,
+    ZFS_IOC_POOL_SYNC, ZFS_IOC_VDEV_SET_STATE,
 };
 use oxidefs_user::pool::{render_pool_status, vdev_state_to_name, VDEV_STATE_HEALTHY, VS_STATE};
 use oxidefs_user::{pool_get_props, pool_names, Nvlist, PoolStatus};
@@ -259,6 +261,134 @@ enum Command {
         /// Pool name(s) to list (default: all active pools).
         names: Vec<String>,
     },
+
+    // ── Phase B: the nine thin `zpool` parity commands ────────────────────
+    /// Print the userland + kernel ZFS versions (C `zpool version`).
+    Version,
+
+    /// Show pool properties (C `zpool get`).
+    Get {
+        /// Property to show: `all` or a comma-separated list.
+        #[arg(value_name = "PROPERTY")]
+        properties: String,
+
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Comma-separated column list (`name,property,value,source`).
+        #[arg(short = 'o', value_name = "COLUMNS")]
+        output: Option<String>,
+
+        /// Suppress the header row (C `get -H`).
+        #[arg(short = 'H')]
+        headerless: bool,
+    },
+
+    /// Set a pool (or vdev) property (C `zpool set`).
+    Set {
+        /// `property=value` to set.
+        #[arg(value_name = "PROPERTY=VALUE")]
+        prop_value: String,
+
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Optional vdev for a vdev property.
+        #[arg(value_name = "VDEV")]
+        vdev: Option<String>,
+    },
+
+    /// Bring off-line device(s) back online (C `zpool online`).
+    Online {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Device path(s) to online.
+        #[arg(value_name = "DEVICE")]
+        devices: Vec<String>,
+
+        /// Allow a faulted device to be onlined in the expanded state (C `-e`).
+        #[arg(short = 'e')]
+        expand: bool,
+    },
+
+    /// Take device(s) off-line (C `zpool offline`).
+    Offline {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Device path(s) to offline.
+        #[arg(value_name = "DEVICE")]
+        devices: Vec<String>,
+
+        /// Force the device into a faulted state (C `-f`).
+        #[arg(short = 'f')]
+        force: bool,
+
+        /// Take off-line temporarily (C `-t`).
+        #[arg(short = 't')]
+        temporary: bool,
+    },
+
+    /// Clear device error counts (C `zpool clear`).
+    Clear {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Optional single device to clear (default: whole pool).
+        #[arg(value_name = "DEVICE")]
+        device: Option<String>,
+
+        /// Force (C `-F`).
+        #[arg(short = 'F')]
+        force: bool,
+
+        /// Dry run (C `-n`).
+        #[arg(short = 'n')]
+        dryrun: bool,
+
+        /// Xtreme rewind (C `-X`).
+        #[arg(short = 'X')]
+        extreme: bool,
+    },
+
+    /// Reopen the pool so the kernel refreshes vdev sizes (C `zpool reopen`).
+    Reopen {
+        /// Pool name(s) (default: all pools).
+        #[arg(value_name = "POOL")]
+        pools: Vec<String>,
+
+        /// Do not restart an in-progress scrub (C `-n`).
+        #[arg(short = 'n')]
+        no_restart: bool,
+    },
+
+    /// Regenerate the pool GUID (C `zpool reguid`).
+    Reguid {
+        /// Pool name.
+        #[arg(value_name = "POOL")]
+        pool: String,
+
+        /// Explicit new GUID (C `-g`).
+        #[arg(short = 'g', value_name = "GUID")]
+        guid: Option<String>,
+    },
+
+    /// Sync the pool transaction-group (C `zpool sync`).
+    Sync {
+        /// Pool name(s) (default: all pools).
+        #[arg(value_name = "POOL")]
+        pools: Vec<String>,
+
+        /// Force (C `-f`).
+        #[arg(short = 'f')]
+        force: bool,
+    },
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -423,6 +553,72 @@ fn run(cli: &Cli) -> Result<()> {
             new_device,
         } => cmd_attach(name, target, new_device),
         Command::List { names } => cmd_list(names, cli.json, cli.mount.as_deref()),
+        // ── Phase B: nine thin `zpool` parity commands ──────────────────────
+        Command::Version => cmd_version(cli.json, cli.mount.as_deref()),
+        Command::Get {
+            properties,
+            pool,
+            output,
+            headerless,
+        } => cmd_get(
+            properties,
+            pool,
+            output.as_deref(),
+            *headerless,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
+        Command::Set {
+            prop_value,
+            pool,
+            vdev,
+        } => cmd_set(
+            prop_value,
+            pool,
+            vdev.as_deref(),
+            cli.json,
+            cli.mount.as_deref(),
+        ),
+        Command::Online {
+            pool,
+            devices,
+            expand,
+        } => cmd_online(pool, devices, *expand, cli.json, cli.mount.as_deref()),
+        Command::Offline {
+            pool,
+            devices,
+            force,
+            temporary,
+        } => cmd_offline(
+            pool,
+            devices,
+            *force,
+            *temporary,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
+        Command::Clear {
+            pool,
+            device,
+            force,
+            dryrun,
+            extreme,
+        } => cmd_clear(
+            pool,
+            device.as_deref(),
+            *force,
+            *dryrun,
+            *extreme,
+            cli.json,
+            cli.mount.as_deref(),
+        ),
+        Command::Reopen { pools, no_restart } => {
+            cmd_reopen(pools, *no_restart, cli.json, cli.mount.as_deref())
+        }
+        Command::Reguid { pool, guid } => {
+            cmd_reguid(pool, guid.as_deref(), cli.json, cli.mount.as_deref())
+        }
+        Command::Sync { pools, force } => cmd_sync(pools, *force, cli.json, cli.mount.as_deref()),
     }
 }
 
@@ -1630,7 +1826,197 @@ fn engine_err_text(name: &str, verb: &str, err: &Error) -> String {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────
+// Phase B: the nine thin `zpool` parity commands — DUMMY implementations.
+//
+// These make the binary build and the existing test suite run, but they are
+// intentionally inert: the wire-parity default backend only emits the
+// [`CommandDescriptor`] the backend would `ioctl`. The engine path and the
+// C-`zpool`-byte-parity output land in a later phase (see
+// `80_PLAN_opool_missing_commands.md`, Phase B).
+// ─────────────────────────────────────────────────────────────────
+
+/// Shared body for the thin Phase-B dummies: emit the [`CommandDescriptor`]
+/// through FUSE (when `--mount` is set) or as JSON / a short human line.
+fn emit_cmd(cmd: IocCmd, desc: CommandDescriptor, mount: Option<&str>, json: bool) -> Result<()> {
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(cmd, &desc, json);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&desc)?);
+    } else {
+        println!("  command:  {cmd} (0x{:06x})", desc.cmd_num);
+    }
+    Ok(())
+}
+
+/// `opool version` (C `zpool version`): CLI-only, no ioctl.
+fn cmd_version(json: bool, mount: Option<&str>) -> Result<()> {
+    let _ = mount; // no wire path (CLI-only)
+    let version = env!("CARGO_PKG_VERSION");
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "opool": version, "zfs_module": "2.4.4" })
+        );
+    } else {
+        println!("opool-{version} (OxideFS)");
+        println!("  zfs module: 2.4.4");
+    }
+    Ok(())
+}
+
+/// `opool get` (C `zpool get`): show pool properties.
+fn cmd_get(
+    properties: &str,
+    pool: &str,
+    output: Option<&str>,
+    headerless: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    PoolConfig::validate_name(pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolGetProps.to_string(),
+        cmd_num: ZFS_IOC_POOL_GET_PROPS,
+        payload: serde_json::json!({
+            "pool": pool,
+            "properties": properties,
+            "output": output,
+            "headerless": headerless,
+        }),
+    };
+    emit_cmd(IocCmd::PoolGetProps, desc, mount, json)
+}
+
+/// `opool set` (C `zpool set`): set a pool (or vdev) property.
+fn cmd_set(
+    prop_value: &str,
+    pool: &str,
+    vdev: Option<&str>,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    PoolConfig::validate_name(pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolSetProps.to_string(),
+        cmd_num: ZFS_IOC_POOL_SET_PROPS,
+        payload: serde_json::json!({ "pool": pool, "prop": prop_value, "vdev": vdev }),
+    };
+    emit_cmd(IocCmd::PoolSetProps, desc, mount, json)
+}
+
+/// `opool online` (C `zpool online`): bring device(s) back online.
+fn cmd_online(
+    pool: &str,
+    devices: &[String],
+    expand: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    PoolConfig::validate_name(pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    let desc = CommandDescriptor {
+        command: IocCmd::VdevSetState.to_string(),
+        cmd_num: ZFS_IOC_VDEV_SET_STATE,
+        payload: serde_json::json!({ "pool": pool, "devices": devices, "expand": expand }),
+    };
+    emit_cmd(IocCmd::VdevSetState, desc, mount, json)
+}
+
+/// `opool offline` (C `zpool offline`): take device(s) off-line.
+fn cmd_offline(
+    pool: &str,
+    devices: &[String],
+    force: bool,
+    temporary: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    PoolConfig::validate_name(pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    let desc = CommandDescriptor {
+        command: IocCmd::VdevSetState.to_string(),
+        cmd_num: ZFS_IOC_VDEV_SET_STATE,
+        payload: serde_json::json!({
+            "pool": pool,
+            "devices": devices,
+            "force": force,
+            "temporary": temporary,
+        }),
+    };
+    emit_cmd(IocCmd::VdevSetState, desc, mount, json)
+}
+
+/// `opool clear` (C `zpool clear`): clear device error counts.
+fn cmd_clear(
+    pool: &str,
+    device: Option<&str>,
+    force: bool,
+    dryrun: bool,
+    extreme: bool,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    PoolConfig::validate_name(pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    let desc = CommandDescriptor {
+        command: IocCmd::Clear.to_string(),
+        cmd_num: ZFS_IOC_CLEAR,
+        payload: serde_json::json!({
+            "pool": pool,
+            "device": device,
+            "force": force,
+            "dryrun": dryrun,
+            "extreme": extreme,
+        }),
+    };
+    emit_cmd(IocCmd::Clear, desc, mount, json)
+}
+
+/// `opool reopen` (C `zpool reopen`): reopen the pool(s) to refresh vdev sizes.
+fn cmd_reopen(pools: &[String], no_restart: bool, json: bool, mount: Option<&str>) -> Result<()> {
+    for pool in pools {
+        PoolConfig::validate_name(pool)
+            .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    }
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolReopen.to_string(),
+        cmd_num: ZFS_IOC_POOL_REOPEN,
+        payload: serde_json::json!({ "pools": pools, "no_restart": no_restart }),
+    };
+    emit_cmd(IocCmd::PoolReopen, desc, mount, json)
+}
+
+/// `opool reguid` (C `zpool reguid`): regenerate the pool GUID.
+fn cmd_reguid(pool: &str, guid: Option<&str>, json: bool, mount: Option<&str>) -> Result<()> {
+    PoolConfig::validate_name(pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolReguid.to_string(),
+        cmd_num: ZFS_IOC_POOL_REGUID,
+        payload: serde_json::json!({ "pool": pool, "guid": guid }),
+    };
+    emit_cmd(IocCmd::PoolReguid, desc, mount, json)
+}
+
+/// `opool sync` (C `zpool sync`): sync the pool transaction-group.
+fn cmd_sync(pools: &[String], force: bool, json: bool, mount: Option<&str>) -> Result<()> {
+    for pool in pools {
+        PoolConfig::validate_name(pool)
+            .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    }
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolSync.to_string(),
+        cmd_num: ZFS_IOC_POOL_SYNC,
+        payload: serde_json::json!({ "pools": pools, "force": force }),
+    };
+    emit_cmd(IocCmd::PoolSync, desc, mount, json)
+}
+
+// ─────────────────────────────────────────────────────────────────
 // `opool list` (C `zpool list`)
 // ─────────────────────────────────────────────────────────────────────
 
@@ -1994,6 +2380,24 @@ fn probe_dispatch(dev: &str, json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use oxidefs_core::pool::{VdevCreateSpec, VdevKind};
+
+    #[test]
+    fn zzz_probe_get_props() {
+        let props = oxidefs_user::pool_get_props("pb").unwrap();
+        for (name, _val) in props.iter() {
+            let sub = props.get_nvlist(name);
+            let value = sub
+                .and_then(|n| n.get_string("value").map(|s| s.to_string()))
+                .or_else(|| sub.and_then(|n| n.get_u64("value").map(|v| v.to_string())))
+                .or_else(|| sub.and_then(|n| n.get_bool("value").map(|b| (b).to_string())))
+                .unwrap_or_else(|| "?NOTYPE".into());
+            let source = sub
+                .and_then(|n| n.get_string("source").map(|s| s.to_string()))
+                .or_else(|| sub.and_then(|n| n.get_u64("source").map(|v| v.to_string())))
+                .unwrap_or_else(|| "?NOSRC".into());
+            eprintln!("{name} | value={value} | source={source}");
+        }
+    }
 
     #[test]
     fn vdev_single_valid() {

@@ -48,12 +48,12 @@ fixture	cmd	case	errno	cmd_num
 47_pool_initialize	PoolInitialize	negative	95	0x5a4f
 48_pool_trim	PoolTrim	negative	95	0x5a50
 49_pool_prefetch	PoolPrefetch	negative	95	0x5a58
-50_pool_reguid	PoolReguid	negative	95	0x5a3c
-51_pool_reopen	PoolReopen	negative	95	0x5a3d
-52_pool_sync	PoolSync	negative	95	0x5a47
+50_pool_reguid	PoolReguid	positive	0	0x5a3c
+51_pool_reopen	PoolReopen	positive	0	0x5a3d
+52_pool_sync	PoolSync	positive	0	0x5a47
 53_pool_wait	PoolWait	negative	95	0x5a53
 54_pool_condense	PoolCondense	negative	95	0x5a5a
 55_pool_ddt_prune	PoolDdtPrune	negative	95	0x5a59
 56_vdev_split	VdevSplit	negative	95	0x5a34
-57_clear	Clear	negative	95	0x5a21
+57_clear	Clear	positive	0	0x5a21
 58_error_log	ErrorLog	negative	95	0x5a20

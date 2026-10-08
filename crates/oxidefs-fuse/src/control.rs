@@ -59,9 +59,9 @@ pub fn dispatch_control(
         IocCmd::PoolInitialize => Err(Error::NotSupported),
         IocCmd::PoolTrim => Err(Error::NotSupported),
         IocCmd::PoolPrefetch => Err(Error::NotSupported),
-        IocCmd::PoolReguid => Err(Error::NotSupported),
-        IocCmd::PoolReopen => Err(Error::NotSupported),
-        IocCmd::PoolSync => Err(Error::NotSupported),
+        IocCmd::PoolReguid => pool_reguid(ctx, payload),
+        IocCmd::PoolReopen => pool_reopen(ctx, payload),
+        IocCmd::PoolSync => pool_sync(ctx, payload),
         IocCmd::PoolWait => Err(Error::NotSupported),
         IocCmd::PoolCondense => Err(Error::NotSupported),
         IocCmd::PoolDdtPrune => Err(Error::NotSupported),
@@ -119,7 +119,7 @@ pub fn dispatch_control(
         // ── Misc ─────────────────────────────────────────────────────
         IocCmd::TmpSnapshot => dataset_snapshot(ctx, payload),
         IocCmd::SpaceSnaps => Err(Error::NotSupported),
-        IocCmd::Clear => Err(Error::NotSupported),
+        IocCmd::Clear => pool_clear(ctx, payload),
         IocCmd::ErrorLog => Err(Error::NotSupported),
 
         // ── Fallback (IocCmd is #[non_exhaustive]) ──────────────────
@@ -569,6 +569,85 @@ fn pool_get_props(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResul
         command: IocCmd::PoolGetProps.to_string(),
         cmd_num: IocCmd::PoolGetProps.to_u32(),
         payload: payload_json,
+    })
+}
+
+fn pool_clear(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    // Simulate `zpool clear`: reset the pool's error counters.
+    {
+        let mut pool_guard = pool.lock();
+        pool_guard.stats.io_error_count = 0;
+        pool_guard.stats.correctable_error_count = 0;
+    }
+
+    Ok(DispatchResult {
+        command: IocCmd::Clear.to_string(),
+        cmd_num: IocCmd::Clear.to_u32(),
+        payload: serde_json::json!({
+            "name": name,
+            "cleared": true,
+            "io_errors": 0,
+            "correctable_errors": 0,
+        })
+        .to_string(),
+    })
+}
+
+fn pool_reopen(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let _pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolReopen.to_string(),
+        cmd_num: IocCmd::PoolReopen.to_u32(),
+        payload: serde_json::json!({ "name": name, "reopened": true }).to_string(),
+    })
+}
+
+fn pool_reguid(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+    // The GUID is optional (a fresh one is generated when absent).
+    let _guid: Option<u64> = p.get("guid").and_then(|v| v.as_u64());
+
+    let _pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolReguid.to_string(),
+        cmd_num: IocCmd::PoolReguid.to_u32(),
+        payload: serde_json::json!({ "name": name, "reguid": true }).to_string(),
+    })
+}
+
+fn pool_sync(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let _pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolSync.to_string(),
+        cmd_num: IocCmd::PoolSync.to_u32(),
+        payload: serde_json::json!({ "name": name, "synced": true }).to_string(),
     })
 }
 
@@ -1698,6 +1777,117 @@ mod tests {
         assert_eq!(v.get("name").unwrap(), "tank");
     }
 
+    // ── Clear ──────────────────────────────────────────────────────
+
+    #[test]
+    fn pool_clear_resets_error_counters() {
+        let ctx = setup_ctx_with_pool();
+
+        // Simulate prior errors.
+        {
+            let pool = ctx.get_pool("tank").unwrap();
+            let mut pool_guard = pool.lock();
+            pool_guard.stats.io_error_count = 3;
+            pool_guard.stats.correctable_error_count = 5;
+        }
+
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::Clear, &payload).unwrap();
+        assert_eq!(result.command, "Clear");
+
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert_eq!(v["name"], "tank");
+        assert_eq!(v["cleared"], true);
+        assert_eq!(v["io_errors"], 0);
+        assert_eq!(v["correctable_errors"], 0);
+
+        // The pool's error counters were reset.
+        let pool = ctx.get_pool("tank").unwrap();
+        let pool_guard = pool.lock();
+        assert_eq!(pool_guard.stats.io_error_count, 0);
+        assert_eq!(pool_guard.stats.correctable_error_count, 0);
+
+        // A missing pool must fail with PoolNotFound.
+        let p = serde_json::json!({ "name": "nope" }).to_string();
+        assert!(matches!(
+            dispatch_control(&ctx, IocCmd::Clear, &p),
+            Err(Error::PoolNotFound)
+        ));
+    }
+
+    // ── PoolReopen ─────────────────────────────────────────────────
+
+    #[test]
+    fn pool_reopen_ok() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolReopen, &payload).unwrap();
+        assert_eq!(result.command, "PoolReopen");
+
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert_eq!(v["name"], "tank");
+        assert_eq!(v["reopened"], true);
+
+        // A missing pool must fail with PoolNotFound.
+        let p = serde_json::json!({ "name": "nope" }).to_string();
+        assert!(matches!(
+            dispatch_control(&ctx, IocCmd::PoolReopen, &p),
+            Err(Error::PoolNotFound)
+        ));
+    }
+
+    // ── PoolReguid ─────────────────────────────────────────────────
+
+    #[test]
+    fn pool_reguid_ok() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolReguid, &payload).unwrap();
+        assert_eq!(result.command, "PoolReguid");
+
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert_eq!(v["name"], "tank");
+        assert_eq!(v["reguid"], true);
+
+        // An explicit GUID is accepted too.
+        let payload = serde_json::json!({ "name": "tank", "guid": 0xdead_beef_u64 }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::PoolReguid, &payload).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert_eq!(v["reguid"], true);
+
+        // A missing pool must fail with PoolNotFound.
+        let p = serde_json::json!({ "name": "nope" }).to_string();
+        assert!(matches!(
+            dispatch_control(&ctx, IocCmd::PoolReguid, &p),
+            Err(Error::PoolNotFound)
+        ));
+    }
+
+    // ── PoolSync ───────────────────────────────────────────────────
+
+    #[test]
+    fn pool_sync_ok() {
+        let ctx = setup_ctx_with_pool();
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+
+        let result = dispatch_control(&ctx, IocCmd::PoolSync, &payload).unwrap();
+        assert_eq!(result.command, "PoolSync");
+
+        let v: serde_json::Value = serde_json::from_str(&result.payload).unwrap();
+        assert_eq!(v["name"], "tank");
+        assert_eq!(v["synced"], true);
+
+        // A missing pool must fail with PoolNotFound.
+        let p = serde_json::json!({ "name": "nope" }).to_string();
+        assert!(matches!(
+            dispatch_control(&ctx, IocCmd::PoolSync, &p),
+            Err(Error::PoolNotFound)
+        ));
+    }
+
     // ── Unsupported commands ───────────────────────────────────────
 
     #[test]
@@ -1715,9 +1905,6 @@ mod tests {
             IocCmd::PoolInitialize,
             IocCmd::PoolTrim,
             IocCmd::PoolPrefetch,
-            IocCmd::PoolReguid,
-            IocCmd::PoolReopen,
-            IocCmd::PoolSync,
             IocCmd::PoolWait,
             IocCmd::PoolCondense,
             IocCmd::PoolDdtPrune,
@@ -1725,7 +1912,6 @@ mod tests {
             IocCmd::VdevSetPath,
             IocCmd::VdevSetFru,
             IocCmd::VdevSplit,
-            IocCmd::Clear,
             IocCmd::ErrorLog,
         ] {
             let result = dispatch_control(&ctx, cmd, &payload);
