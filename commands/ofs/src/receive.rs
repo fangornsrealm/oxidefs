@@ -1,0 +1,165 @@
+//! `ofs receive` — stream a `zfs receive` from stdin (engine mode), or build
+//! a receive-stream descriptor (wire-parity mode).
+//!
+//! Engine mode drives the real `zfs receive` (C `libzfs_sendrecv`'s receive
+//! path) over the engine's [`oxidefs_fuse::engine::Pool`].  The stream
+//! comes from stdin (fd 0) unless `-i FILE` names a file; the resume token
+//! (a resumable stream received with `-s`) goes to stderr so stdout stays
+//! stream-only.
+
+use anyhow::Result;
+use oxidefs_core::dataset::ReceiveParams;
+use oxidefs_core::{Error, Txg};
+use oxidefs_ioctl::{IocCmd, ZFS_IOC_RECEIVE};
+
+use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
+
+/// Engine mode: drive the real `zfs receive` (C `libzfs_sendrecv`'s
+/// receive path) over the engine's [`oxidefs_fuse::engine::Pool`].
+///
+/// rc 0 on success (with the resume token on stderr when the receive
+/// tracked one), rc 1 + C-parity text on failure.
+fn receive_engine(
+    target: Option<&str>,
+    force: bool,
+    overwrite: bool,
+    resumable: bool,
+    input: Option<&str>,
+) {
+    use std::os::fd::AsRawFd;
+
+    use oxidefs_fuse::engine::{Pool, RawFdIo};
+
+    // C `zfs receive` requires the target argument.
+    let target = match target {
+        Some(t) => t,
+        None => {
+            eprintln!("missing snapshot argument");
+            std::process::exit(1);
+        }
+    };
+
+    let root = oxidefs_fuse::engine::default_root();
+    let pool_name = target.split('/').next().unwrap_or(target);
+    let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("receive", target, &e)
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // The stream comes from stdin (fd 0) unless `-i FILE` names a file.
+    // Keep the file open for the whole receive.
+    let file = match input {
+        Some(path) => match std::fs::File::open(path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("cannot open '{path}': {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let fd = file.as_ref().map_or(0, |f| f.as_raw_fd() as u64);
+
+    // The target dataset's capacity is bounded by the pool (C `zfs
+    // receive`: the stream must fit the pool's free space).  In this
+    // engine each dataset gets its own vdev file, so the target is
+    // sized to the pool's vdev — the same convention as `ofs fs format
+    // --size <pool-size>`.
+    let size = pool.info().size;
+
+    match pool.receive(
+        target,
+        size,
+        Txg::MINIMUM,
+        RawFdIo::new(),
+        fd,
+        force || overwrite,
+        resumable,
+    ) {
+        Ok(state) => {
+            // The resume token (a resumable stream received with `-s`) goes
+            // to stderr — the harness captures it from there, and stdout
+            // stays stream-only.  C surfaces the same state as the
+            // `receive_resume_token` property.
+            if let Some(token) = state {
+                eprintln!("resume token: {}", token.encode());
+            }
+        }
+        Err(e) => {
+            // The engine's incremental gate returns the complete C-parity
+            // line as `Error::Other` (e.g. `cannot receive incremental
+            // stream: destination ... does not exist`) — print it verbatim
+            // rather than letting `error_message` wrap it.
+            if let Error::Other(msg) = &e {
+                eprintln!("{msg}");
+            } else {
+                eprintln!(
+                    "{}",
+                    oxidefs_fuse::engine::error_message("receive", target, &e)
+                );
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `ofs receive [--target <ds>] [-f] [--overwrite] [-s] [-i <file>]`.
+pub fn run(
+    target: Option<&str>,
+    force: bool,
+    overwrite: bool,
+    resumable: bool,
+    input: Option<&str>,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    if let Some(t) = target {
+        validate_dataset_name(t)?;
+    }
+
+    if engine_mode() {
+        receive_engine(target, force, overwrite, resumable, input);
+        return Ok(());
+    }
+
+    let params = ReceiveParams {
+        target_name: target.map(String::from),
+        force,
+        overwrite,
+        new_format: false,
+        replicate: false,
+    };
+
+    let payload = serde_json::to_value(&params)?;
+
+    let desc = CommandDescriptor {
+        command: IocCmd::Receive.to_string(),
+        cmd_num: ZFS_IOC_RECEIVE,
+        payload,
+    };
+
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::Receive, &desc, json);
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&desc)?);
+    } else {
+        let dest = target.unwrap_or_else(|| "<name from stream>");
+        println!("will receive stream into {dest}");
+        println!("  force:     {}", if force { "yes" } else { "no" });
+        println!("  overwrite: {}", if overwrite { "yes" } else { "no" });
+        println!(
+            "  command:   {} (0x{:06x})",
+            IocCmd::Receive,
+            ZFS_IOC_RECEIVE
+        );
+    }
+    Ok(())
+}

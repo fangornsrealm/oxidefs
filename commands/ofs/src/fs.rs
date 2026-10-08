@@ -1,0 +1,246 @@
+//! `ofs fs <op>` — the ZPL file-system I/O surface (the D04 data plane) over
+//! a ZPL dataset vdev under the engine root.  One sub-command per VFS op:
+//! `format` / `create` / `mkdir` / `write` / `read` / `rm` / `rmdir` /
+//! `mv` / `ls` / `stat` (engine mode only).
+
+use anyhow::{bail, Result};
+use oxidefs_core::{Error, OxideResult, Txg};
+
+use crate::common::{engine_mode, parse_volume_size, validate_dataset_name};
+use crate::FsOp;
+
+/// Split a dataset-root-relative `path` into (parent, leaf): the parent is
+/// root-relative (possibly empty, meaning the dataset root) and the leaf is
+/// the final component.
+pub fn split_path(path: &str) -> (&str, &str) {
+    let p = path.trim_start_matches('/').trim_end_matches('/');
+    match p.rsplit_once('/') {
+        Some((parent, leaf)) => (parent, leaf),
+        None => ("", p),
+    }
+}
+
+/// The POSIX-style error detail for a ZPL I/O failure (the wording the C
+/// tooling expects after `cannot <op> '<path>':`).
+pub fn fs_error_detail(e: &Error) -> String {
+    match e {
+        Error::NotFound | Error::DatasetNotFound => "no such file or directory".to_string(),
+        Error::AlreadyExists => "file exists".to_string(),
+        Error::NotEmpty => "directory not empty".to_string(),
+        Error::NotADirectory => "not a directory".to_string(),
+        Error::IsADirectory => "is a directory".to_string(),
+        Error::NotPermitted => "operation not permitted".to_string(),
+        Error::NotSupported => "operation not supported".to_string(),
+        Error::NoSpaceLeft => "no space left on device".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Open a ZPL dataset by name under the engine root (C `zfs_mount`),
+/// failing with the OpenZFS wording (rc 1) when it is missing.
+fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::Zfs {
+    let root = oxidefs_fuse::engine::default_root();
+    match oxidefs_fuse::engine::zpl_mount(&root, dataset, Txg::MINIMUM) {
+        Ok(zfs) => zfs,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("open", dataset, &e)
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Open the dataset and run `f` over it, mapping an engine error to the
+/// `cannot <op> '<path>': <detail>` line (rc 1) — silent on success.
+fn fs_run(
+    op: &str,
+    dataset: &str,
+    path: &str,
+    f: impl FnOnce(&mut oxidefs_fuse::engine::Zfs) -> OxideResult<()>,
+) {
+    let mut zfs = fs_mount(dataset);
+    if let Err(e) = f(&mut zfs) {
+        eprintln!("cannot {op} '{path}': {}", fs_error_detail(&e));
+        std::process::exit(1);
+    }
+}
+
+/// `ofs fs <op>` (engine mode).  The D04 data plane over a ZPL dataset vdev:
+/// one sub-command per VFS op.
+pub fn run(op: &FsOp) -> Result<()> {
+    if !engine_mode() {
+        eprintln!("ofs: fs I/O is available in engine mode (set OFS_ROOT to the engine root)");
+        std::process::exit(1);
+    }
+    let txg = Txg::MINIMUM;
+    let now = oxidefs_fuse::engine::FIXED_NOW;
+    match op {
+        FsOp::Format { dataset, size } => {
+            validate_dataset_name(dataset)?;
+            let size = parse_volume_size(size)?;
+            let root = oxidefs_fuse::engine::default_root();
+            if let Err(e) = oxidefs_fuse::engine::zpl_create(&root, dataset, size, txg) {
+                eprintln!(
+                    "{}",
+                    oxidefs_fuse::engine::error_message("create", dataset, &e)
+                );
+                std::process::exit(1);
+            }
+            // C `zfs create`: silent on success.
+            Ok(())
+        }
+        FsOp::Create { dataset, path } => {
+            fs_run("create", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.create(parent_zoid, leaf.as_bytes(), txg, now, 0, 0, 0o644)?;
+                Ok(())
+            });
+            Ok(())
+        }
+        FsOp::Mkdir { dataset, path } => {
+            fs_run("mkdir", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.mkdir(parent_zoid, leaf.as_bytes(), txg, now, 0, 0, 0o755)?;
+                Ok(())
+            });
+            Ok(())
+        }
+        FsOp::Write {
+            dataset,
+            path,
+            data,
+            file,
+            offset,
+        } => {
+            let payload: Vec<u8> = match (data, file) {
+                (Some(d), None) => d.as_bytes().to_vec(),
+                (None, Some(f)) => {
+                    std::fs::read(f).map_err(|e| anyhow::anyhow!("cannot read '{f}': {e}"))?
+                }
+                _ => bail!("write requires exactly one of --data or --file"),
+            };
+            fs_run("write", dataset, path, |zfs| {
+                let zoid = oxidefs_fuse::engine::resolve_path(zfs, path, txg)?;
+                zfs.write(zoid, *offset, &payload, txg, now)?;
+                Ok(())
+            });
+            Ok(())
+        }
+        FsOp::Read {
+            dataset,
+            path,
+            offset,
+            len,
+        } => {
+            let zfs = fs_mount(dataset);
+            let data = (|| -> OxideResult<Vec<u8>> {
+                let zoid = oxidefs_fuse::engine::resolve_path(&zfs, path, txg)?;
+                let size = zfs.getattr(zoid, txg)?.st_size;
+                let len = len.unwrap_or_else(|| size.saturating_sub(*offset));
+                zfs.read(zoid, *offset, len, txg)
+            })()
+            .unwrap_or_else(|e| {
+                eprintln!("cannot read '{path}': {}", fs_error_detail(&e));
+                std::process::exit(1);
+            });
+            use std::io::Write as _;
+            std::io::stdout()
+                .lock()
+                .write_all(&data)
+                .map_err(|e| anyhow::anyhow!("cannot write stdout: {e}"))?;
+            Ok(())
+        }
+        FsOp::Rm { dataset, path } => {
+            fs_run("remove", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.unlink(parent_zoid, leaf.as_bytes(), txg)
+            });
+            Ok(())
+        }
+        FsOp::Rmdir { dataset, path } => {
+            fs_run("rmdir", dataset, path, |zfs| {
+                let (parent, leaf) = split_path(path);
+                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                zfs.rmdir(parent_zoid, leaf.as_bytes(), txg)
+            });
+            Ok(())
+        }
+        FsOp::Mv { dataset, src, dst } => {
+            fs_run("rename", dataset, src, |zfs| {
+                let (sp, sl) = split_path(src);
+                let (dp, dl) = split_path(dst);
+                let src_zoid = oxidefs_fuse::engine::resolve_path(zfs, sp, txg)?;
+                let dst_zoid = oxidefs_fuse::engine::resolve_path(zfs, dp, txg)?;
+                zfs.rename(src_zoid, sl.as_bytes(), dst_zoid, dl.as_bytes(), txg)
+            });
+            Ok(())
+        }
+        FsOp::Ls { dataset, path } => {
+            let zfs = fs_mount(dataset);
+            let zoid = oxidefs_fuse::engine::resolve_path(&zfs, path, txg).unwrap_or_else(|e| {
+                eprintln!("cannot ls '{path}': {}", fs_error_detail(&e));
+                std::process::exit(1);
+            });
+            let mut entries = zfs.readdir(zoid, txg).unwrap_or_else(|e| {
+                eprintln!("cannot ls '{path}': {}", fs_error_detail(&e));
+                std::process::exit(1);
+            });
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, _) in entries {
+                println!("{name}");
+            }
+            Ok(())
+        }
+        FsOp::Stat { dataset, path } => {
+            let zfs = fs_mount(dataset);
+            let st = oxidefs_fuse::engine::resolve_path(&zfs, path, txg)
+                .and_then(|zoid| zfs.getattr(zoid, txg))
+                .unwrap_or_else(|e| {
+                    eprintln!("cannot stat '{path}': {}", fs_error_detail(&e));
+                    std::process::exit(1);
+                });
+            const S_IFMT: u64 = 0o170000;
+            const S_IFDIR: u64 = 0o040000;
+            const S_IFREG: u64 = 0o100000;
+            let kind = match st.st_mode & S_IFMT {
+                S_IFDIR => "directory",
+                S_IFREG => "regular file",
+                _ => "other",
+            };
+            println!("path: {path}");
+            println!("size: {}", st.st_size);
+            println!("mode: {:04o} ({kind})", st.st_mode & 0o7777);
+            println!("uid: {}", st.st_uid);
+            println!("gid: {}", st.st_gid);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_path_splits_parent_and_leaf() {
+        assert_eq!(split_path("/a/b/c"), ("a/b", "c"));
+        assert_eq!(split_path("top"), ("", "top"));
+        assert_eq!(split_path("/top"), ("", "top"));
+        assert_eq!(split_path("a/b/"), ("a", "b"));
+    }
+
+    #[test]
+    fn fs_error_detail_maps_to_posix_wording() {
+        assert_eq!(
+            fs_error_detail(&Error::NotFound),
+            "no such file or directory"
+        );
+        assert_eq!(fs_error_detail(&Error::NotEmpty), "directory not empty");
+        assert_eq!(fs_error_detail(&Error::AlreadyExists), "file exists");
+    }
+}
