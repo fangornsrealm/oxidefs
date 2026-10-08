@@ -78,6 +78,7 @@ use crate::log::KernelLogger;
 use crate::mem::MemAllocator;
 use crate::time::TimeSource;
 use core::fmt;
+use oxidefs_core::tunables::TunableProvider;
 
 /// Error type for service-level failures.
 ///
@@ -215,6 +216,26 @@ pub trait KernelServices: Send + Sync {
     ///
     /// Linux: `blkdev_issue_flush`.  FreeBSD: `bio_flush`.
     fn block_flush(&self, _dev: usize) -> Result<(), ServiceError> {
+        Err(ServiceError::NotSupported)
+    }
+
+    /// The tunables provider for this backend.
+    ///
+    /// Returns a [`TunableProvider`] that the engine uses to read and write
+    /// tunable values.  The default implementation returns
+    /// [`ServiceError::NotSupported`] so existing backends keep compiling
+    /// unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use oxidefs_kernel::KernelServices;
+    /// use oxidefs_core::tunables::{TunableId, TunableValue};
+    ///
+    /// let provider = svc.tunables().expect("tunables service");
+    /// let arc_max = provider.get(TunableId::ArcMax);
+    /// ```
+    fn tunables(&self) -> Result<&dyn TunableProvider, ServiceError> {
         Err(ServiceError::NotSupported)
     }
 

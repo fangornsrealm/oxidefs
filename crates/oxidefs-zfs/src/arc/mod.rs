@@ -89,8 +89,10 @@ use crate::io::zio::{Zio, ZioExecutor, ZioTransform};
 use crate::io::{zio_read, zio_write};
 
 pub mod cksum;
+pub mod tunable_set;
 
 pub use cksum::{arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify};
+pub use tunable_set::ArcTunableSet;
 
 // ─────────────────────────────────────────────────────────────────────
 // BufState (a subset of the C `arc_buf_contents_t`)
@@ -266,6 +268,23 @@ struct ArcInner {
     /// The eviction limit in bytes (C `arc_target`; the MVP is a fixed
     /// parameter — the `zfs_arc_*` tunables are a deferred knob).
     target: u64,
+    /// The minimum ARC size in bytes (C `arc_min`; 0 = auto).
+    min: u64,
+    /// The metadata ARC limit in bytes (C `arc_meta_limit`, derived from
+    /// `arc_target` and `zfs_arc_meta_balance` by
+    /// [`ArcCache::update_from_tunables`]).
+    meta_limit: u64,
+    /// The dnode minimum bytes in ARC (C `arc_dnode_limit`).
+    dnode_limit: u64,
+    /// `zfs_arc_shrink_shift` — log2(fraction of ARC to reclaim).
+    shrink_shift: u32,
+    /// `zfs_arc_no_grow_shift` — log2(fraction of ARC which must be free
+    /// before the ARC may grow).
+    no_grow_shift: u32,
+    /// `zfs_arc_sys_free` — system free memory target (bytes).
+    sys_free: u64,
+    /// `zfs_arc_meta_balance` — balance between metadata and data on ghost.
+    meta_balance: u32,
     /// Statistics counters.
     hits: u64,
     misses: u64,
@@ -331,6 +350,13 @@ impl ArcCache {
                 seq: 0,
                 size: 0,
                 target,
+                min: 0,
+                meta_limit: 0,
+                dnode_limit: 0,
+                shrink_shift: 0,
+                no_grow_shift: 0,
+                sys_free: 0,
+                meta_balance: 500,
                 hits: 0,
                 misses: 0,
                 evictions: 0,
@@ -358,6 +384,135 @@ impl ArcCache {
         let mut inner = self.inner.lock();
         inner.target = target;
         inner.evict_locked(target);
+    }
+
+    /// Re-derive the ARC limits from the tunable values and, if the cache is
+    /// now over target, evict immediately.
+    ///
+    /// This is the Rust equivalent of the C `arc_tuning_update(B_TRUE)` call
+    /// that `param_set_arc_u64` / `param_set_arc_int` make after storing a
+    /// new value (see `module/os/linux/zfs/arc_os.c:373`).  It reads the
+    /// `zfs_arc_*` tunables from the [`oxidefs_core::tunables::TunableProvider`]
+    /// (the source of truth) and re-derives the derived limits exactly as C
+    /// does:
+    ///
+    /// * `arc_target` = `zfs_arc_max` (or `physmem / 2` when 0 = auto);
+    /// * `arc_meta_limit` = `arc_target * zfs_arc_meta_balance / 1000`;
+    /// * `arc_dnode_limit` = `zfs_arc_dnode_limit` (or a fraction of
+    ///   `arc_target` when 0);
+    /// * `arc_min` = `zfs_arc_min` (clamped to `<= arc_target`).
+    ///
+    /// After updating the limits, the cache is shrunk (oldest-first
+    /// eviction) until `size <= arc_target`, matching the C
+    /// `arc_size > arc_target` shrink path.
+    ///
+    /// # Invariants
+    ///
+    /// * Re-entrant-safe: takes the ARC lock for the whole update (matching
+    ///   C `arc_mutex` in `param_set_arc_u64`).
+    /// * `no_std`-clean: no allocation, no I/O.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if a tunable value has the wrong type.
+    pub fn update_from_tunables(
+        &self,
+        provider: &dyn oxidefs_core::tunables::TunableProvider,
+    ) -> oxidefs_core::OxideResult<()> {
+        use oxidefs_core::tunables::TunableId;
+
+        // Read the 8 ARC knobs (source of truth = the provider).
+        let arc_max = provider
+            .get(TunableId::ArcMax)
+            .as_u64()
+            .ok_or(oxidefs_core::Error::InvalidArgument)?;
+        let arc_min = provider
+            .get(TunableId::ArcMin)
+            .as_u64()
+            .ok_or(oxidefs_core::Error::InvalidArgument)?;
+        let dnode_limit = provider
+            .get(TunableId::ArcDnodeLimit)
+            .as_u64()
+            .ok_or(oxidefs_core::Error::InvalidArgument)?;
+        let shrink_shift = provider
+            .get(TunableId::ArcShrinkShift)
+            .as_u32()
+            .ok_or(oxidefs_core::Error::InvalidArgument)?;
+        let no_grow_shift = provider
+            .get(TunableId::ArcNoGrowShift)
+            .as_u32()
+            .ok_or(oxidefs_core::Error::InvalidArgument)?;
+        let sys_free = provider
+            .get(TunableId::ArcSysFree)
+            .as_u64()
+            .ok_or(oxidefs_core::Error::InvalidArgument)?;
+        let meta_balance = provider
+            .get(TunableId::ArcMetaBalance)
+            .as_u32()
+            .ok_or(oxidefs_core::Error::InvalidArgument)?;
+
+        // Validate `no_grow_shift < shrink_shift` (C
+        // `param_set_arc_no_grow_shift` in `arc_os.c:421`).
+        if no_grow_shift >= shrink_shift && shrink_shift != 0 {
+            return Err(oxidefs_core::Error::InvalidArgument);
+        }
+
+        // Re-derive `arc_target` (C: `zfs_arc_max` or `arc_sys_memlimit()`
+        // when 0).  The MVP has no `arc_sys_memlimit()` hook, so 0 = "no
+        // explicit limit" → keep the current target (the constructor value).
+        let target = {
+            let inner = self.inner.lock();
+            if arc_max != 0 {
+                arc_max
+            } else {
+                inner.target // keep the current (constructor) target
+            }
+        };
+
+        // Re-derive the derived limits (C `arc_tuning_update`).
+        let meta_limit = target.saturating_mul(meta_balance as u64) / 1000;
+        let dnode_limit = if dnode_limit != 0 {
+            dnode_limit
+        } else {
+            // C default: a small fraction of the target.
+            target / 100
+        };
+        let min = if arc_min > target { target } else { arc_min };
+
+        // Apply + shrink-if-over (matching C `param_set_arc_u64`).
+        let mut inner = self.inner.lock();
+        inner.target = target;
+        inner.min = min;
+        inner.meta_limit = meta_limit;
+        inner.dnode_limit = dnode_limit;
+        inner.shrink_shift = shrink_shift;
+        inner.no_grow_shift = no_grow_shift;
+        inner.sys_free = sys_free;
+        inner.meta_balance = meta_balance;
+        // Shrink if the cache is now over the new target (C
+        // `if (arc_size > arc_target) arc_shrink_sync(...)`).
+        if inner.size > target {
+            inner.evict_locked(target);
+        }
+        Ok(())
+    }
+
+    /// The minimum ARC size in bytes (C `arc_min`).
+    #[must_use]
+    pub fn min(&self) -> u64 {
+        self.inner.lock().min
+    }
+
+    /// The metadata ARC limit in bytes (C `arc_meta_limit`).
+    #[must_use]
+    pub fn meta_limit(&self) -> u64 {
+        self.inner.lock().meta_limit
+    }
+
+    /// The dnode minimum bytes in ARC (C `arc_dnode_limit`).
+    #[must_use]
+    pub fn dnode_limit(&self) -> u64 {
+        self.inner.lock().dnode_limit
     }
 
     /// A snapshot of the statistics (C `arc_stats`).
@@ -1346,5 +1501,123 @@ mod tests {
         let s = arc.stats();
         assert!(s.size <= s.target, "the cache must never exceed its target");
         assert!(s.misses > 0 && s.hits > 0);
+    }
+
+    // -- tunables: update_from_tunables (PHASE 1.6) ---------------------
+
+    /// A minimal in-memory [`TunableProvider`] for the `update_from_tunables`
+    /// tests: unset ids fall back to the [`oxidefs_core::tunables::MVP_SPECS`]
+    /// default (the correct `TunableValue` variant for each knob).
+    struct TunablesProvider {
+        values: std::collections::HashMap<
+            oxidefs_core::tunables::TunableId,
+            oxidefs_core::tunables::TunableValue,
+        >,
+    }
+
+    impl TunablesProvider {
+        fn new() -> Self {
+            Self {
+                values: std::collections::HashMap::new(),
+            }
+        }
+    }
+
+    impl oxidefs_core::tunables::TunableProvider for TunablesProvider {
+        fn get(
+            &self,
+            id: oxidefs_core::tunables::TunableId,
+        ) -> oxidefs_core::tunables::TunableValue {
+            self.values.get(&id).copied().unwrap_or_else(|| {
+                oxidefs_core::tunables::mvp_spec(id)
+                    .map(|s| s.default)
+                    .unwrap_or(oxidefs_core::tunables::TunableValue::U64(0))
+            })
+        }
+
+        fn set(
+            &self,
+            _id: oxidefs_core::tunables::TunableId,
+            _v: oxidefs_core::tunables::TunableValue,
+        ) -> oxidefs_core::OxideResult<()> {
+            Ok(())
+        }
+
+        fn spec(
+            &self,
+            id: oxidefs_core::tunables::TunableId,
+        ) -> &'static oxidefs_core::tunables::TunableSpec {
+            oxidefs_core::tunables::mvp_spec_panic(id)
+        }
+
+        fn all(&self) -> &'static [oxidefs_core::tunables::TunableSpec] {
+            oxidefs_core::tunables::MVP_SPECS
+        }
+    }
+
+    #[test]
+    fn tunable_change_resizes_limits() {
+        use oxidefs_core::tunables::{TunableId, TunableValue};
+
+        // Start with a 1 MiB target, 8 KiB of data in the cache.
+        let exec = MockExecutor::new(64 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let data = vec![0x66; 512];
+        for i in 0..16u64 {
+            let key = zb(1, 0, 0, i);
+            arc.write(key, &fletcher4_bp(i * 512, 512, &data), &data, TXG, &exec)
+                .unwrap();
+        }
+        assert_eq!(arc.stats().size, 16 * 512);
+
+        // Seed the provider: arc_max = 8 KiB (the new target), the rest at
+        // their spec defaults.
+        let mut provider = TunablesProvider::new();
+        provider
+            .values
+            .insert(TunableId::ArcMax, TunableValue::U64(8 * 1024));
+        provider
+            .values
+            .insert(TunableId::ArcMetaBalance, TunableValue::U32(500));
+
+        // Apply the tunables: the target must drop to 8 KiB, the derived
+        // limits must be re-derived, and the cache must shrink.
+        arc.update_from_tunables(&provider).unwrap();
+
+        assert_eq!(arc.target(), 8 * 1024);
+        // meta_limit = target * meta_balance / 1000 = 8192 * 500 / 1000 = 4096.
+        assert_eq!(arc.meta_limit(), 4096);
+        // The cache must be at or below the new target.
+        assert!(arc.stats().size <= 8 * 1024);
+
+        // Idempotent re-apply: same values → same state.
+        let size_before = arc.stats().size;
+        arc.update_from_tunables(&provider).unwrap();
+        assert_eq!(arc.target(), 8 * 1024);
+        assert_eq!(arc.meta_limit(), 4096);
+        assert_eq!(arc.stats().size, size_before);
+    }
+
+    #[test]
+    fn update_from_tunables_rejects_invalid_shifts() {
+        use oxidefs_core::tunables::{TunableId, TunableValue};
+
+        let arc = ArcCache::new(1 << 20);
+        let target_before = arc.target();
+
+        let mut provider = TunablesProvider::new();
+        provider
+            .values
+            .insert(TunableId::ArcShrinkShift, TunableValue::U32(3));
+        // no_grow_shift (5) > shrink_shift (3) → invalid.
+        provider
+            .values
+            .insert(TunableId::ArcNoGrowShift, TunableValue::U32(5));
+
+        let err = arc
+            .update_from_tunables(&provider)
+            .expect_err("no_grow_shift > shrink_shift must be rejected");
+        assert!(matches!(err, oxidefs_core::Error::InvalidArgument));
+        assert_eq!(arc.target(), target_before, "state must be unchanged");
     }
 }

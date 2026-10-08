@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers for the D01–D08 parity harness
+# Shared helpers for the D01–D06 parity harness
 # (PLAN_integration_test_harness.md §1: assert (a) exit codes, (b) normalized
 # CLI output, (c) on-disk effects / md5).
 #

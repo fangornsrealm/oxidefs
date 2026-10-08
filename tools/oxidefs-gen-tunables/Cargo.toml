@@ -1,0 +1,24 @@
+[package]
+name = "oxidefs-gen-tunables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Code generation tool for OxideFS kernel module tunables: reads the module-params.json inventory and emits C parameter shims + Rust spec tables"
+
+[lib]
+name = "oxidefs_gen_tunables"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oxidefs-gen-tunables"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
+clap = { version = "4", features = ["derive"] }
+regex = "1"

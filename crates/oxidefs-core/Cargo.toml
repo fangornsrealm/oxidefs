@@ -33,6 +33,11 @@ log = { workspace = true }
 # target still provides std) but their use in this crate is gated behind
 # `#[cfg(not(feature = "no_std"))]`.
 no_std = []
+# The full 387-entry Linux tunable table (`tunables_generated.rs`), generated
+# by `oxidefs-gen-tunables` from `data/module-params.json`. Off by default so
+# the small hand-written MVP table in `tunables.rs` remains the default
+# surface; the in-kernel module and the userspace provider enable this.
+tunables_generated = []
 
 [dev-dependencies]
 env_logger = { workspace = true }

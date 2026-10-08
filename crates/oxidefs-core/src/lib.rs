@@ -78,6 +78,23 @@ pub mod dataset;
 pub mod error;
 pub mod format;
 pub mod pool;
+pub mod tunables;
+/// The full, generated table of the 387 Linux-relevant tunables
+/// (370 `zfs` + 17 `spl`), produced by `oxidefs-gen-tunables` from
+/// `data/module-params.json` into `src/tunables_generated.rs`.
+///
+/// Gated behind the `tunables_generated` feature (off by default): the
+/// generated module carries its **own** `TunableId` (one variant per JSON
+/// entry) and its own `TunableSpec`, which are intentionally distinct from
+/// the hand-written MVP set in the `tunables` module (the MVP `TunableId`
+/// also carries the OxideFS-specific `log_level` / `enforce_secpolicy` and
+/// the derived `ArcMetaLimit`, none of which appear in the C inventory).
+/// Enable the feature to compile and expose the table at
+/// `oxidefs_core::tunables_generated::{TunableId, SPECS, SETTERS}`; the
+/// crate-root re-exports keep the MVP `tunables::TunableId` identity
+/// unambiguous whether or not the feature is on.
+#[cfg(feature = "tunables_generated")]
+pub mod tunables_generated;
 pub mod types;
 pub mod vdev;
 pub mod zbookmark;
@@ -86,6 +103,9 @@ pub mod zbookmark;
 pub use dataset::DatasetState;
 pub use error::{Error, OxideResult};
 pub use pool::PoolState;
+pub use tunables::{
+    Perm, TunableId, TunableProvider, TunableSet, TunableSpec, TunableType, TunableValue,
+};
 pub use types::{DatasetId, ObjId, PoolId, Txg, VdevId};
 pub use vdev::VdevState;
 pub use zbookmark::Zbookmark;
