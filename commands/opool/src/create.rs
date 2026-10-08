@@ -1,0 +1,373 @@
+//! `opool create` (C `zpool create`): single / mirror / raidz vdevs.
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Result};
+use oxidefs_core::pool::{PoolConfig, PoolCreateParams, VdevCreateSpec, VdevKind};
+use oxidefs_core::{Error, Txg};
+use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_CREATE};
+
+use crate::common::{dispatch_via_fuse, engine_mode, CommandDescriptor};
+
+/// Arguments for the `opool create` command handler.
+#[derive(Debug)]
+pub(crate) struct CreateArgs<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) paths: &'a [String],
+    pub(crate) size: &'a str,
+    pub(crate) mirror: bool,
+    pub(crate) raidz: bool,
+    pub(crate) parity: u8,
+    pub(crate) log: bool,
+    pub(crate) cache: bool,
+    pub(crate) force: bool,
+    pub(crate) properties: &'a [String],
+    pub(crate) json: bool,
+    pub(crate) mount: Option<&'a str>,
+}
+
+/// Parse a pool size string (`512`, `10M`, `8G`) into bytes.
+fn parse_pool_size(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let last = *trimmed
+        .as_bytes()
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("empty size"))?;
+    let (digits, mult) = match last {
+        c if c.is_ascii_digit() => (trimmed, 1u64),
+        b'b' | b'B' => (&trimmed[..trimmed.len() - 1], 1u64),
+        b'k' | b'K' => (&trimmed[..trimmed.len() - 1], 1u64 << 10),
+        b'm' | b'M' => (&trimmed[..trimmed.len() - 1], 1u64 << 20),
+        b'g' | b'G' => (&trimmed[..trimmed.len() - 1], 1u64 << 30),
+        b't' | b'T' => (&trimmed[..trimmed.len() - 1], 1u64 << 40),
+        b'p' | b'P' => (&trimmed[..trimmed.len() - 1], 1u64 << 50),
+        _ => bail!("invalid size '{raw}': unknown suffix"),
+    };
+    let value: u64 = digits
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid size '{raw}'"))?;
+    if value == 0 {
+        bail!("size must be greater than zero");
+    }
+    Ok(value * mult)
+}
+
+pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
+    let CreateArgs {
+        name,
+        paths,
+        size,
+        mirror,
+        raidz,
+        parity,
+        log,
+        cache,
+        force,
+        properties,
+        json,
+        mount,
+    } = args;
+    if mirror && raidz {
+        bail!("--mirror and --raidz are mutually exclusive");
+    }
+
+    // VDEV-6 (a): C `zpool create` has **no** `--log`/`--cache` options
+    // (optstring `:fndR:m:o:O:t:`, zpool_main.c:1989); SLOG/L2ARC are not
+    // implemented. Hard-reject them rather than accepting-and-ignoring — the
+    // old behavior silently dropped the flags on the engine path.
+    if log || cache {
+        let flag = if log { "--log" } else { "--cache" };
+        bail!("invalid option: {flag} is not supported (zpool create has no log/cache vdevs; SLOG/L2ARC are not implemented)");
+    }
+
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolCreate.to_string(),
+        cmd_num: ZFS_IOC_POOL_CREATE,
+        payload: serde_json::json!({
+            "name": name,
+            "size": size,
+            "paths": paths,
+            "mirror": mirror,
+            "raidz": raidz,
+            "parity": parity,
+            "log": log,
+            "cache": cache,
+            "force": force,
+            "properties": properties,
+        }),
+    };
+
+    // `--mount` mode: wire the command through the FUSE backend (the
+    // Phase-2 descriptor exercise, kept for the K1/K4 wire tests).
+    if let Some(_mp) = mount {
+        return dispatch_via_fuse(IocCmd::PoolCreate, &desc, json);
+    }
+
+    // Engine path (Layers 8/9): active when `OFS_ROOT` names the engine
+    // root.  Device paths → the K2 SPA engine (real device / file vdevs, the
+    // parity target); `--size` only → the Phase-2 file-backed engine. Both
+    // mirror C `zpool create` — silent on success.
+    if engine_mode() {
+        let root = oxidefs_fuse::engine::default_root();
+
+        // K2 SPA engine: `zpool create <name> <vdev>…` (or `raidz -n P`).
+        if !paths.is_empty() {
+            let devices: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            // C `zpool create raidz`: validate the parity level and leg
+            // count before opening any device file (C "invalid vdev
+            // specification") so a bad spec fails cleanly rather than
+            // leaving half-opened vdev files.
+            if raidz {
+                if !(1..=3).contains(&parity) {
+                    bail!("invalid vdev specification: raidz parity must be 1, 2, or 3");
+                }
+                if paths.len() < parity as usize + 1 {
+                    bail!("invalid vdev specification: raidz requires at least {} devices ({} parity + 1 data)",
+                        parity + 1,
+                        parity);
+                }
+            }
+            let pool = if raidz {
+                oxidefs_fuse::spa_engine::SpaPool::create_raidz(&root, name, &devices, parity)
+            } else {
+                oxidefs_fuse::spa_engine::SpaPool::create(&root, name, &devices)
+            };
+            match pool {
+                Ok(_pool) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&desc)?);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let msg = match &e {
+                        Error::AlreadyExists => {
+                            format!("cannot create '{name}': pool name already exists")
+                        }
+                        Error::NoSpaceLeft => {
+                            format!("cannot create '{name}': device is too small")
+                        }
+                        Error::InvalidArgument if raidz => {
+                            format!("cannot create '{name}': invalid vdev specification")
+                        }
+                        other => format!("cannot create '{name}': {other}"),
+                    };
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // Phase-2 file-backed vdev (only `--size`).
+        let size_bytes = parse_pool_size(size)?;
+        match oxidefs_fuse::engine::Pool::create(&root, name, size_bytes, Txg::MINIMUM) {
+            Ok(_pool) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let msg = match &e {
+                    Error::AlreadyExists => {
+                        format!("cannot create '{name}': pool name already exists")
+                    }
+                    other => oxidefs_fuse::engine::error_message("create", name, other),
+                };
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Wire-parity / descriptor path (default): validate the vdev spec and
+    // emit the command descriptor (Phase-2 wire exercise).
+    if paths.is_empty() {
+        bail!("at least one device path is required");
+    }
+
+    let kind = if raidz {
+        VdevKind::Raidz
+    } else if mirror {
+        VdevKind::Mirror
+    } else {
+        VdevKind::Single
+    };
+    let spec = VdevCreateSpec {
+        kind,
+        paths: paths.to_vec(),
+        parity: if kind == VdevKind::Raidz { parity } else { 0 },
+        is_log: log,
+        is_cache: cache,
+    };
+    spec.validate()
+        .map_err(|e| anyhow::anyhow!("invalid vdev specification: {e}"))?;
+
+    let props: Vec<(String, String)> = properties
+        .iter()
+        .map(|kv| {
+            let (k, v) = kv
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("invalid --prop '{kv}' (expected KEY=VALUE)"))?;
+            Ok((k.to_string(), v.to_string()))
+        })
+        .collect::<Result<_>>()?;
+
+    let params = PoolCreateParams {
+        name: name.to_string(),
+        vdevs: vec![spec],
+        force,
+        properties: props,
+        alt_paths: Vec::new(),
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&desc)?);
+    } else {
+        println!("pool '{}' will be created (state: CREATING)", params.name);
+        for (i, v) in params.vdevs.iter().enumerate() {
+            println!("  vdev[{i}]:  {} {}", v.kind, v.paths.join(" "));
+        }
+        for (k, v) in &params.properties {
+            println!("  property: {k}={v}");
+        }
+        if params.force {
+            println!("  force:    yes");
+        }
+        println!(
+            "  command:  {} (0x{:06x})",
+            IocCmd::PoolCreate,
+            ZFS_IOC_POOL_CREATE
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vdev_single_valid() {
+        let spec = VdevCreateSpec {
+            kind: VdevKind::Single,
+            paths: vec!["/dev/sda".into()],
+            parity: 0,
+            is_log: false,
+            is_cache: false,
+        };
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn vdev_mirror_rejects_single_disk() {
+        let spec = VdevCreateSpec {
+            kind: VdevKind::Mirror,
+            paths: vec!["/dev/sda".into()],
+            parity: 0,
+            is_log: false,
+            is_cache: false,
+        };
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn vdev_raidz_requires_parity() {
+        let spec = VdevCreateSpec {
+            kind: VdevKind::Raidz,
+            paths: vec!["/dev/sda".into(), "/dev/sdb".into(), "/dev/sdc".into()],
+            parity: 0,
+            is_log: false,
+            is_cache: false,
+        };
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn vdev_raidz_with_parity_valid() {
+        let spec = VdevCreateSpec {
+            kind: VdevKind::Raidz,
+            paths: vec!["/dev/sda".into(), "/dev/sdb".into(), "/dev/sdc".into()],
+            parity: 1,
+            is_log: false,
+            is_cache: false,
+        };
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn vdev_log_rejected_for_mirror() {
+        let spec = VdevCreateSpec {
+            kind: VdevKind::Mirror,
+            paths: vec!["/dev/sda".into(), "/dev/sdb".into()],
+            parity: 0,
+            is_log: true,
+            is_cache: false,
+        };
+        assert!(spec.validate().is_err());
+    }
+
+    /// Build a single-disk `CreateArgs` with the given log/cache flags.
+    fn create_args<'a>(
+        path: &'a String,
+        props: &'a [String],
+        log: bool,
+        cache: bool,
+    ) -> CreateArgs<'a> {
+        CreateArgs {
+            name: "tank",
+            paths: std::slice::from_ref(path),
+            size: "10M",
+            mirror: false,
+            raidz: false,
+            parity: 0,
+            log,
+            cache,
+            force: false,
+            properties: props,
+            json: false,
+            mount: None,
+        }
+    }
+
+    fn one_path_props() -> (String, Vec<String>) {
+        (String::from("/dev/sda"), Vec::new())
+    }
+
+    #[test]
+    fn create_rejects_log_flag() {
+        let (path, props) = one_path_props();
+        let result = cmd_create(create_args(&path, &props, true, false));
+        assert!(result.is_err(), "create --log must be rejected");
+        let msg = format!("{:?}", result.unwrap_err());
+        assert!(msg.contains("--log"), "rejection must name --log: {msg}");
+        assert!(
+            msg.contains("not supported"),
+            "rejection must say it is not supported: {msg}"
+        );
+    }
+
+    #[test]
+    fn create_rejects_cache_flag() {
+        let (path, props) = one_path_props();
+        let result = cmd_create(create_args(&path, &props, false, true));
+        assert!(result.is_err(), "create --cache must be rejected");
+        let msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            msg.contains("--cache"),
+            "rejection must name --cache: {msg}"
+        );
+    }
+
+    #[test]
+    fn pool_name_rules() {
+        assert!(PoolConfig::validate_name("tank").is_ok());
+        assert!(PoolConfig::validate_name("-tank").is_err());
+        assert!(PoolConfig::validate_name("a/b").is_err());
+        assert!(PoolConfig::validate_name("").is_err());
+    }
+}

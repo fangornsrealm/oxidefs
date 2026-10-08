@@ -1,0 +1,119 @@
+//! `opool set` (C `zpool set`): set a pool (or vdev) property.
+
+use anyhow::Result;
+use oxidefs_core::pool::PoolConfig;
+use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_SET_PROPS};
+
+use crate::common::{
+    CommandDescriptor, dispatch_via_fuse, emit_cmd, pool_exists, set_no_pool, usage_error,
+};
+
+/// Usage body (C `zpool set` `usage(B_FALSE)`), byte-exact.
+const SET_USAGE_LINES: &[&str] = &[
+    "\tset <property=value> <pool>",
+    "\tset <vdev_property=value> <pool> <vdev>",
+    "",
+    "the following properties are supported:",
+    "",
+    "\tPROPERTY             EDIT   VALUES",
+    "",
+    "\tallocated              NO   <size>",
+    "\tbcloneratio            NO   <1.00x or higher if cloned>",
+    "\tbclonesaved            NO   <size>",
+    "\tbcloneused             NO   <size>",
+    "\tcapacity               NO   <percent>",
+    "\tcheckpoint             NO   <size>",
+    "\tdedup_table_size       NO   <size>",
+    "\tdedupratio             NO   <1.00x or higher if deduped>",
+    "\texpandsize             NO   <size>",
+    "\tfragmentation          NO   <percent>",
+    "\tfree                   NO   <size>",
+    "\tfreeing                NO   <size>",
+    "\tguid                   NO   <guid>",
+    "\thealth                 NO   <state>",
+    "\tlast_scrubbed_txg      NO   <txg>",
+    "\tleaked                 NO   <size>",
+    "\tload_guid              NO   <load_guid>",
+    "\tsize                   NO   <size>",
+    "\taltroot               YES   <path>",
+    "\tashift                YES   <ashift, 9-16, or 0=default>",
+    "\tautoexpand            YES   on | off",
+    "\tautoreplace           YES   on | off",
+    "\tautotrim              YES   on | off",
+    "\tbootfs                YES   <filesystem>",
+    "\tcachefile             YES   <file> | none",
+    "\tcomment               YES   <comment-string>",
+    "\tcompatibility         YES   <file[,file...]> | off | legacy",
+    "\tdedup_table_quota     YES   <size>",
+    "\tdelegation            YES   on | off",
+    "\tfailmode              YES   wait | continue | panic",
+    "\tlistsnapshots         YES   on | off",
+    "\tmultihost             YES   on | off",
+    "\treadonly              YES   on | off",
+    "\tversion               YES   <version>",
+    "\tfeature@...           YES   disabled | enabled | active",
+    "",
+    "The feature@ properties must be appended with a feature name.",
+    "See zpool-features(7).",
+];
+
+/// `opool set` (C `zpool set`): set a pool (or vdev) property.
+pub(crate) fn cmd_set(
+    prop_value: &str,
+    pool: &str,
+    vdev: Option<&str>,
+    json: bool,
+    mount: Option<&str>,
+) -> Result<()> {
+    // C `zpool set`: `property=value` is mandatory (the `=` is required).
+    if !prop_value.contains('=') {
+        usage_error("missing value in property=value argument", SET_USAGE_LINES);
+    }
+    PoolConfig::validate_name(pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    let desc = CommandDescriptor {
+        command: IocCmd::PoolSetProps.to_string(),
+        cmd_num: ZFS_IOC_POOL_SET_PROPS,
+        payload: serde_json::json!({ "pool": pool, "prop": prop_value, "vdev": vdev }),
+    };
+    // Mount mode: the FUSE backend applies the change and enforces the pool check.
+    if mount.is_some() {
+        return dispatch_via_fuse(IocCmd::PoolSetProps, &desc, json);
+    }
+    // The pool must exist (C `zpool set`: "is not a pool", rc 22).
+    if !pool_exists(pool) {
+        set_no_pool(pool);
+    }
+    emit_cmd(IocCmd::PoolSetProps, desc, mount, json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::offline::OFFLINE_USAGE_LINES;
+    use crate::online::ONLINE_USAGE_LINES;
+
+    /// The C-`zpool` usage bodies are non-empty; `online`/`offline` are a
+    /// single tab-prefixed line, and `set` carries the full property table
+    /// plus the `feature@` footer.
+    #[test]
+    fn usage_bodies_are_well_formed() {
+        assert!(!SET_USAGE_LINES.is_empty());
+        assert!(!ONLINE_USAGE_LINES.is_empty());
+        assert!(!OFFLINE_USAGE_LINES.is_empty());
+        // `online` / `offline` are a single-line usage.
+        assert_eq!(ONLINE_USAGE_LINES.len(), 1);
+        assert!(ONLINE_USAGE_LINES[0].starts_with("\tonline"));
+        assert_eq!(OFFLINE_USAGE_LINES.len(), 1);
+        assert!(OFFLINE_USAGE_LINES[0].starts_with("\toffline"));
+        // `set` lists the property table and the `feature@` footer.
+        assert!(SET_USAGE_LINES
+            .iter()
+            .any(|l| l.contains("PROPERTY             EDIT   VALUES")));
+        assert!(SET_USAGE_LINES.iter().any(|l| l.contains("feature@...")));
+        assert!(SET_USAGE_LINES
+            .iter()
+            .any(|l| l.contains("See zpool-features(7).")));
+    }
+
+}
