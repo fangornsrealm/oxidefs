@@ -41,7 +41,7 @@ pub mod root;
 // Re-exports for the crate root. Label geometry comes from `vdev::label` (the
 // on-disk identity layer); the allocation-start skip size lives in `disk`.
 pub use disk::VDEV_LABEL_START_SIZE;
-pub use label::{VDEV_LABELS, VDEV_LABEL_END_SIZE, VDEV_LABEL_SIZE};
+pub use label::{LabelInfo, VDEV_LABELS, VDEV_LABEL_END_SIZE, VDEV_LABEL_SIZE};
 
 /// Physical vdev kind (the closed set of in-scope types).
 ///

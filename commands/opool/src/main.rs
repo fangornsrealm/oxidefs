@@ -14,6 +14,8 @@
 //! - `opool import`     – import a pool
 //! - `opool export`     – export a pool (or list importable pools)
 //! - `opool tryimport`  – list importable pools without importing (read-only)
+//! - `opool findimport` – list importable pools (C `zpool findimport` alias)
+//! - `opool labels`     – dump a pool's vdev label contents (C `zpool labels`)
 //! - `opool status`     – show pool status (human or JSON)
 //! - `opool scrub`      – start a scrub / resilver
 //! - `opool add`        – add vdev(s) to an existing pool
@@ -41,6 +43,7 @@ mod export;
 mod get;
 pub(crate) mod getprops;
 mod import;
+mod labels;
 mod list;
 mod offline;
 mod online;
@@ -199,6 +202,28 @@ enum Command {
         /// Directory to search for pool labels (required in engine mode).
         #[arg(short = 'd', long)]
         dir: Option<String>,
+    },
+
+    /// List importable pools (C `zpool findimport`, a deprecated alias of
+    /// `zpool import` list mode — a read-only probe, nothing imported).
+    #[command(name = "findimport")]
+    FindImport {
+        /// Pool name to filter the candidates by (optional).
+        name: Option<String>,
+
+        /// Directory to search for pool labels (required in engine mode).
+        #[arg(short = 'd', long)]
+        dir: Option<String>,
+    },
+
+    /// Show the labels of a pool's device(s) (C `zpool labels`): each label's
+    /// config + the valid uberblocks in its ring, for debugging.
+    Labels {
+        /// Pool name (for the C `zpool labels pool device…` invocation).
+        name: String,
+
+        /// Device path(s) whose labels to dump (at least one).
+        devices: Vec<String>,
     },
 
     /// Show pool status.
@@ -492,6 +517,13 @@ fn run(cli: &Cli) -> Result<()> {
             cli.json,
             cli.mount.as_deref(),
         ),
+        Command::FindImport { name, dir } => import::cmd_tryimport(
+            name.as_deref(),
+            dir.as_deref(),
+            cli.json,
+            cli.mount.as_deref(),
+        ),
+        Command::Labels { name, devices } => labels::cmd_labels(name, devices, cli.json),
         Command::Status { name, verbose } => status::cmd_status(
             name.as_deref(),
             *verbose,

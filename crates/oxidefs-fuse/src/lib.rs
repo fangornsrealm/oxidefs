@@ -86,7 +86,7 @@ pub use oxidefs_core::{DatasetId, Error, ObjId, OxideResult, PoolId, Txg, VdevId
 // Re-export the nvpair type so engine callers (the `opool` CLI)
 // can name `SpaPool::tryimport`'s candidate lists without a second
 // `oxidefs_nvpair` import.
-pub use oxidefs_nvpair::Nvlist;
+pub use oxidefs_nvpair::{Nvlist, NvpairValue};
 
 // Re-export the control-plane command identifiers so that the dispatch
 // table in `control` can be written as a match over

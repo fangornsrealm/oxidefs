@@ -44,9 +44,15 @@ use oxidefs_zfs::dsl::POOL_SCAN_SCRUB;
 use oxidefs_zfs::io::ZioError;
 use oxidefs_zfs::spa::Spa;
 use oxidefs_zfs::vdev::label::{
-    vdev_label_clear, vdev_label_read_best_config, POOL_STATE_DESTROYED,
+    vdev_label_clear, vdev_label_read_best_config, vdev_read_all_labels, vdev_uberblock_load,
+    POOL_STATE_DESTROYED,
 };
-use oxidefs_zfs::vdev::VdevKind;
+use oxidefs_zfs::vdev::{ashift_candidates, VdevKind};
+
+/// The label-dump types surfaced to the `opool labels` command (C
+/// `zpool labels`): one parsed label (config nvlist + valid uberblocks) per
+/// device label, plus the raw [`Uberblock`] fields it contains.
+pub use oxidefs_zfs::vdev::label::{LabelInfo, Uberblock};
 
 use super::engine::{display_mountpoint, hidden_dataset_name, DatasetRow};
 
@@ -181,6 +187,60 @@ fn device_size(path: &Path) -> std::io::Result<u64> {
             format!("block device {path:?} size overflow"),
         )
     })
+}
+
+/// The top vdev's `ashift` hint from a label config nvlist (the Klaras
+/// top-node `ashift` stamp), if present.
+fn config_ashift_hint(config: &Nvlist) -> Option<u64> {
+    let tree = config.get_nvlist("vdev_tree")?;
+    let top = if tree.get_string("type") == Some("root") {
+        tree.get_nvlist_array("children")?.first()?
+    } else {
+        &tree
+    };
+    top.get_u64("ashift")
+}
+
+/// The pool's actual `ashift` for a device, resolved the same way the import
+/// path does: probe the [`ashift_candidates`] range (the label hint first) and
+/// keep the candidate whose uberblock ring yields a valid uberblock. A
+/// zeroed / fresh device (no valid uberblock) falls back to the hint, then
+/// to a default — the ring is empty either way, so the value is immaterial.
+fn resolve_device_ashift(io: &FileBlockIo, psize: u64, hint: Option<u64>) -> u32 {
+    for candidate in ashift_candidates(hint) {
+        if vdev_uberblock_load(io, psize, candidate as u32)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return candidate as u32;
+        }
+    }
+    hint.unwrap_or(9) as u32
+}
+
+/// Dump the four vdev labels of a single device (C `zpool labels`): each
+/// label's config nvlist plus its valid uberblock ring slots.
+///
+/// Read-only; no registry access. The pool's `ashift` (which sizes the
+/// uberblock ring slots) is resolved from the labels before the dump, so a
+/// pool written with a non-default `vdev_file_logical_ashift` is read with
+/// the correct slot geometry.
+///
+/// # Errors
+///
+/// - [`Error::InvalidArgument`] — the device path is missing;
+/// - [`Error::Io`] — the device cannot be opened or read.
+pub fn device_labels(path: &Path) -> OxideResult<Vec<LabelInfo>> {
+    let io = FileBlockIo::open_ro(path, BLOCK_SIZE).map_err(|_| Error::Io)?;
+    let psize = device_size(path).map_err(|_| Error::Io)?;
+    let hint = vdev_label_read_best_config(&io, psize)
+        .ok()
+        .flatten()
+        .as_ref()
+        .and_then(config_ashift_hint);
+    let ashift = resolve_device_ashift(&io, psize, hint);
+    Ok(vdev_read_all_labels(&io, psize, ashift))
 }
 
 /// Load the SPA pool registry (an empty one if it does not exist yet).

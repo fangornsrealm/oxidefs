@@ -607,6 +607,86 @@ pub fn vdev_uberblock_load(
     Ok(best)
 }
 
+/// The parsed contents of one vdev label (a diagnostic dump for
+/// `zpool labels`): the label's config nvlist (when present and its `vp_zbt`
+/// checksum verifies) and the set of valid uberblocks in its uberblock ring,
+/// in slot order.
+///
+/// A label whose region is zeroed, corrupt, or on a device too short to hold
+/// it reports `None` / an empty ring rather than an error — a partial or
+/// damaged device is a *diagnostic input* to `zpool labels`, not a fault.
+#[derive(Clone, Debug)]
+pub struct LabelInfo {
+    /// The label index (0–3).
+    pub index: u64,
+    /// The label's config nvlist (the `vdev_phys` `vp_nvlist`), if present.
+    pub config: Option<Nvlist>,
+    /// The valid uberblocks in the label's ring (in slot order).
+    pub uberblocks: Vec<Uberblock>,
+}
+
+/// Read all four labels of a device — each label's config nvlist and its
+/// valid uberblock ring slots — as a diagnostic dump (C `zpool labels`).
+///
+/// Unlike [`vdev_uberblock_load`] (only the best uberblock) and
+/// [`vdev_label_read_best_config`] (only the best config), this reports
+/// *every* label's state so a debugging tool can see per-label divergence.
+/// `ashift` sizes the uberblock ring slots (see [`vdev_uberblock_shift`]),
+/// so callers must pass the pool's actual ashift (resolved as the import
+/// path does, by probing [`crate::vdev::ashift_candidates`]).
+///
+/// Returns one [`LabelInfo`] per label (always [`VDEV_LABELS`] entries); a
+/// label that holds nothing has `config: None` and `uberblocks: []`.
+#[must_use]
+pub fn vdev_read_all_labels(block: &dyn BlockIo, psize: u64, ashift: u32) -> Vec<LabelInfo> {
+    let count = vdev_uberblock_count(ashift);
+    let slot_size = vdev_uberblock_size(ashift) as usize;
+    let mut out = Vec::with_capacity(VDEV_LABELS);
+    for l in 0..VDEV_LABELS {
+        // The config region tolerates a short device (`vdev_label_read_config`
+        // returns `None` rather than an error when the region can't be read).
+        let config = vdev_label_read_config(block, psize, l).ok().flatten();
+
+        // The uberblock ring: read the whole ring once per label, then walk
+        // the slots. A read failure (a device too short to hold the ring)
+        // leaves the label's ring empty rather than aborting the dump.
+        let ring_base = vdev_label_offset(psize, l) + VDEV_UBERBLOCK_OFFSET;
+        let mut uberblocks = Vec::new();
+        if let Ok(ring) = read_region(block, ring_base, VDEV_UBERBLOCK_RING) {
+            for n in 0..count {
+                let start = (n as usize) * slot_size;
+                if start + slot_size > ring.len() {
+                    break;
+                }
+                let ub_bytes = &ring[start..start + slot_size];
+                let mut ub = match Uberblock::from_bytes(ub_bytes) {
+                    Ok(ub) => ub,
+                    Err(_) => continue,
+                };
+                if ub.ub_magic == 0 {
+                    continue; // empty slot
+                }
+                if ub.verify().is_err() {
+                    continue; // bad magic → not a valid uberblock
+                }
+                let eck_off = slot_size - VDEV_ZBT_SIZE as usize;
+                let io_offset = ring_base + (n as u64) * (slot_size as u64);
+                if !label_eck_verify(&ub_bytes[..eck_off], &ub_bytes[eck_off..], io_offset) {
+                    continue; // bad slot eck → reject
+                }
+                uberblocks.push(ub);
+            }
+        }
+
+        out.push(LabelInfo {
+            index: l as u64,
+            config,
+            uberblocks,
+        });
+    }
+    out
+}
+
 /// Sync `ub` to its slot on all four labels (the C `vdev_uberblock_sync`).
 ///
 /// The uberblock is copied into a slot-sized, zero-padded buffer and written
@@ -1205,6 +1285,42 @@ mod tests {
         // Uberblock present and correct.
         let loaded = vdev_uberblock_load(&dev, size, 12).unwrap().unwrap();
         assert_eq!(loaded.ub_txg, 9);
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn read_all_labels_dumps_config_and_uberblocks() {
+        let size = 4 * 1024 * 1024 + 4 * 1024 * 1024;
+        let dev = MemDevice::new(size);
+        let config = Nvlist::new();
+        let mut c = config.clone();
+        c.set_string("name", "tank");
+        c.set_u64("txg", 11);
+        let mut ub = Uberblock::new();
+        ub.update(11, 777, 1_700_000_000, 0, false);
+        vdev_config_sync(&dev, size, 12, &c, &ub).unwrap();
+
+        // Every label carries the config and the one valid uberblock.
+        let labels = vdev_read_all_labels(&dev, size, 12);
+        assert_eq!(labels.len(), VDEV_LABELS);
+        for l in 0..VDEV_LABELS {
+            assert_eq!(labels[l].index, l as u64);
+            let cfg = labels[l].config.as_ref().expect("config on every label");
+            assert_eq!(cfg.get_string("name"), Some("tank"));
+            assert_eq!(cfg.get_u64("txg"), Some(11));
+            assert_eq!(labels[l].uberblocks.len(), 1);
+            assert_eq!(labels[l].uberblocks[0].ub_txg, 11);
+            assert_eq!(labels[l].uberblocks[0].ub_guid_sum, 777);
+        }
+
+        // A fresh (zeroed) device: no config, no uberblocks, no error.
+        let fresh = MemDevice::new(size);
+        let empty = vdev_read_all_labels(&fresh, size, 12);
+        assert_eq!(empty.len(), VDEV_LABELS);
+        for l in 0..VDEV_LABELS {
+            assert!(empty[l].config.is_none());
+            assert!(empty[l].uberblocks.is_empty());
+        }
     }
 
     #[cfg(not(feature = "no_std"))]
