@@ -67,7 +67,9 @@ pub fn run(source: &str, target: &str) -> Result<()> {
     let mut pool = match oxidefs_fuse::engine::Pool::open(&root, &src_pool, Txg::MINIMUM) {
         Ok(pool) => pool,
         Err(Error::PoolNotFound) => {
-            eprintln!("cannot open '{source}': no such pool");
+            // C `zfs_open` (ENOENT aux "dataset does not exist") reports a
+            // missing pool the same way as a missing dataset (probed).
+            eprintln!("cannot open '{source}': dataset does not exist");
             std::process::exit(1);
         }
         Err(e) => {

@@ -1528,7 +1528,27 @@ pub fn error_message(op: &str, name: &str, err: &Error) -> String {
         Error::DatasetNotFound | Error::NotFound => {
             format!("cannot {op} '{name}': dataset does not exist")
         }
-        Error::PoolNotFound => format!("cannot {op} '{name}': no such pool"),
+        // Verb-aware (C `zfs` CLI, probed from live OpenZFS 2.4.4): the
+        // pool-missing failure reads differently per verb.
+        Error::PoolNotFound => match op {
+            // C `zfs create`'s `check_parents`: `no such pool '<pool>'`
+            // (the pool is the name's first component).
+            "create" => {
+                let pool = name.split('/').next().unwrap_or(name);
+                format!("cannot create '{name}': no such pool '{pool}'")
+            }
+            // C `zfs_open`'s ENOENT aux ("dataset does not exist"): `zfs
+            // destroy`, `zfs get`, and `zfs set` report a missing pool the
+            // same way as a missing dataset.
+            "destroy" | "get" | "set property for" => {
+                format!("cannot open '{name}': dataset does not exist")
+            }
+            // Verbs with distinct OpenZFS rules (`snapshot` reports the
+            // head + usage at rc 2; `hold`/`holds` read `'<ds>' is not a
+            // snapshot`; `clone` reports the origin) special-case their
+            // wording before reaching this fallback — keep it generic.
+            _ => format!("cannot {op} '{name}': no such pool"),
+        },
         Error::NotPermitted => format!("cannot {op} '{name}': operation not permitted"),
         Error::NotEmpty => format!("cannot {op} '{name}': must force to destroy children"),
         Error::TemporarilyUnavailable => busy_message(op, name),
@@ -1909,6 +1929,35 @@ mod tests {
         assert_eq!(
             error_message("create", "tank/data", &Error::AlreadyExists),
             "cannot create 'tank/data': dataset already exists"
+        );
+    }
+
+    /// K8b: the pool-missing wording matches C `zfs` (probed from live
+    /// OpenZFS 2.4.4) — `create` names the missing pool (C `check_parents`);
+    /// the `zfs_open` family (`destroy` / `get` / `set`) reads a missing pool
+    /// the same way as a missing dataset (C ENOENT aux);
+    /// `hold` / `clone` / `allow` keep the generic fallback (distinct rules).
+    #[test]
+    fn pool_notfound_wording_matches_openzfs() {
+        assert_eq!(
+            error_message("create", "tank/data", &Error::PoolNotFound),
+            "cannot create 'tank/data': no such pool 'tank'"
+        );
+        assert_eq!(
+            error_message("destroy", "tank/data", &Error::PoolNotFound),
+            "cannot open 'tank/data': dataset does not exist"
+        );
+        assert_eq!(
+            error_message("get", "tank/data", &Error::PoolNotFound),
+            "cannot open 'tank/data': dataset does not exist"
+        );
+        assert_eq!(
+            error_message("set property for", "tank/data", &Error::PoolNotFound),
+            "cannot open 'tank/data': dataset does not exist"
+        );
+        assert_eq!(
+            error_message("hold", "tank/data", &Error::PoolNotFound),
+            "cannot hold 'tank/data': no such pool"
         );
     }
 
