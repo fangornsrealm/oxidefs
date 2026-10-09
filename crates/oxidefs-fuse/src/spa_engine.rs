@@ -796,6 +796,90 @@ impl SpaPool {
         self.spa.vdev_attach((path, kind, dev, psize), &RealTime)
     }
 
+    /// Replace an existing vdev with a new one (C `zpool replace` →
+    /// [`Spa::vdev_replace`]): a single-disk top is swapped (the new leg is
+    /// attached, resilvered, and the old disk freed); a mirror leg is
+    /// replaced (the new leg is added, resilvered from the old leg, and the
+    /// old leg freed). The new leg is a full replica before the old leg is
+    /// dropped, so the pool's data survives the swap.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::NotSupported`] — the top is not a disk/file leaf or a
+    ///   ≥ 2-leg mirror;
+    /// - [`Error::NoSpaceLeft`] — the new device is smaller than the old
+    ///   device (it could not hold the pool's data);
+    /// - [`Error::AlreadyExists`] — the new device is already in the pool or
+    ///   carries a pool label;
+    /// - [`Error::InvalidArgument`] — no vdev has the given `old` path
+    ///   (C's `zpool replace` target miss).
+    pub fn replace(&mut self, old_path: &Path, new_path: &Path) -> OxideResult<()> {
+        let kind = vdev_kind_of(new_path)?;
+        let io = FileBlockIo::open(new_path, BLOCK_SIZE).map_err(map_io)?;
+        let psize = device_size(new_path).map_err(map_io)?;
+        let dev = Arc::from_concrete(Arc::new(io));
+        let path = new_path.display().to_string();
+        self.spa.vdev_replace(
+            &old_path.display().to_string(),
+            (path, kind, dev, psize),
+            &RealTime,
+        )
+    }
+
+    /// Split the pool's two-leg mirror into two independent single-disk
+    /// pools (C `zpool split` → [`Spa::vdev_split`]): the pool keeps its
+    /// first leg and its identity (name, guid); the second leg is relabelled
+    /// as a fresh pool (`new_name`, its own guid) over the same data. Returns
+    /// the split leg's path (now belonging to the new pool — the caller does
+    /// the registry bookkeeping via [`spa_split_registry`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — `new_name` is empty or is the pool's
+    ///   own name;
+    /// - [`Error::NotSupported`] — the top is not a two-leg mirror;
+    /// - the mapped ZIO error on a label write.
+    pub fn split(&mut self, new_name: &str) -> OxideResult<String> {
+        self.spa.vdev_split(new_name, &RealTime)
+    }
+
+    /// Detach a leg from the pool's single mirror top (C `zpool detach` →
+    /// [`Spa::vdev_detach`]): a two-leg mirror collapses back to a
+    /// single-leaf top (the surviving leg keeps its identity); a wider
+    /// mirror simply loses the named leg. The detached leg's labels are
+    /// cleared (the device is freed).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotSupported`] — the top is not a ≥ 2-leg mirror (a
+    ///   single-leaf top has no detachable leg);
+    /// - [`Error::InvalidArgument`] — no leg under the top has the given
+    ///   path (C's `zpool detach` target miss);
+    /// - [`Error::Io`] — a device I/O failure on the label clear.
+    pub fn detach(&mut self, leg_path: &Path) -> OxideResult<()> {
+        self.spa
+            .vdev_detach(&leg_path.display().to_string(), &RealTime)
+    }
+
+    /// Remove a top-level vdev (and its legs) from the pool (C
+    /// `zpool remove` → [`Spa::vdev_remove`]): the freed leaves' labels
+    /// are cleared (the devices are freed). Returns the removed leaves'
+    /// paths (for the caller's registry bookkeeping).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotSupported`] — the pool has no removable top (the last
+    ///   top, or the pool's first / data-holding top);
+    /// - [`Error::InvalidArgument`] — no top has the given path (C's
+    ///   `zpool remove` target miss);
+    /// - [`Error::Io`] — a device I/O failure on the label clear.
+    pub fn remove(&mut self, top_path: &Path) -> OxideResult<Vec<String>> {
+        self.spa
+            .vdev_remove(&top_path.display().to_string(), &RealTime)
+    }
+
     /// Wait for the active scrub to complete (C `zpool scrub -w` → poll
     /// `scan_status()` across `sync()` until terminal).
     ///
@@ -928,6 +1012,71 @@ pub fn spa_register_device(root: &Path, name: &str, path: &Path) -> OxideResult<
     if !entry.vdevs.iter().any(|p| p == path) {
         entry.vdevs.push(path.to_path_buf());
     }
+    save_registry(root, &reg)
+}
+
+/// Drop a detached device path from the pool's registry device list, so a
+/// later [`SpaPool::open`] re-imports the pool without it — the
+/// cross-invocation persistence for C `zpool detach` (the inverse of
+/// [`spa_register_device`]). Without this the freed (label-cleared) leg
+/// stays in the leaf list the re-import opens, and — when it leads — the
+/// first-leaf config read misses the pool.
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — no such registered pool (C "cannot open
+///   '{name}': no such pool");
+/// - [`Error::Io`] — on the registry write.
+pub fn spa_unregister_device(root: &Path, name: &str, path: &Path) -> OxideResult<()> {
+    let mut reg = load_registry(root);
+    let Some(entry) = reg.pools.get_mut(name) else {
+        return Err(Error::PoolNotFound);
+    };
+    entry.vdevs.retain(|p| p != path);
+    save_registry(root, &reg)
+}
+
+/// Whether `name` is already registered under `root` (C `zpool split`'s
+/// EEXIST gate — the new pool name must be fresh).
+#[must_use]
+pub fn spa_pool_exists(root: &Path, name: &str) -> bool {
+    load_registry(root).pools.contains_key(name)
+}
+
+/// Move `leg` out of pool `old_name` into a fresh pool `new_name` in the
+/// registry (C `zpool split`'s bookkeeping): `old_name` keeps its surviving
+/// legs, `new_name` owns `leg` alone, so a *subsequent* `opool status` of
+/// either pool re-imports it over exactly its own device.
+///
+/// # Errors
+///
+/// - [`Error::AlreadyExists`] — `new_name` is already registered (C EEXIST);
+/// - [`Error::PoolNotFound`] — `old_name` is not registered or no longer
+///   lists `leg`;
+/// - [`Error::Io`] — on the registry write.
+pub fn spa_split_registry(
+    root: &Path,
+    old_name: &str,
+    new_name: &str,
+    leg: &Path,
+) -> OxideResult<()> {
+    let mut reg = load_registry(root);
+    if reg.pools.contains_key(new_name) {
+        return Err(Error::AlreadyExists);
+    }
+    let Some(entry) = reg.pools.get_mut(old_name) else {
+        return Err(Error::PoolNotFound);
+    };
+    if !entry.vdevs.iter().any(|p| p == leg) {
+        return Err(Error::PoolNotFound);
+    }
+    entry.vdevs.retain(|p| p != leg);
+    reg.pools.insert(
+        new_name.to_string(),
+        SpaPoolEntry {
+            vdevs: vec![leg.to_path_buf()],
+        },
+    );
     save_registry(root, &reg)
 }
 
@@ -1363,6 +1512,101 @@ mod tests {
         assert_eq!(mirror.get_string("type"), Some("mirror"));
         let legs = mirror.get_nvlist_array("children").unwrap();
         assert_eq!(legs.len(), 2, "mirror must have 2 legs");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn replace_swaps_the_single_disk() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // Replace the pool's single disk with a new one (attach + detach).
+        let dev_b = dev_file(&root, "b");
+        pool.replace(&dev_a, &dev_b).unwrap();
+
+        // The top is again a single leaf (not a mirror) and it is the new
+        // device, not the old one.
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(children.len(), 1, "one top-level vdev after replace");
+        let top = &children[0];
+        assert_ne!(
+            top.get_string("type"),
+            Some("mirror"),
+            "the top must not be a mirror after replace"
+        );
+        assert_eq!(
+            top.get_string("path"),
+            Some(dev_b.to_str().unwrap()),
+            "the surviving disk must be the new one"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn split_makes_two_pools() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // Attach a second leg: the pool is now a two-leg mirror. (The bridge
+        // `attach` is engine-only — the caller records the new leg in the
+        // registry, as `opool attach` does.)
+        let dev_b = dev_file(&root, "b");
+        pool.attach(&dev_a, &dev_b).unwrap();
+        spa_register_device(&root, "spapool", &dev_b).unwrap();
+
+        // Split the mirror: the pool keeps dev_a; dev_b becomes "spapool2".
+        let leg = pool.split("spapool2").unwrap();
+        assert_eq!(
+            leg,
+            dev_b.to_str().unwrap(),
+            "the second leg goes to the new pool"
+        );
+        // Record the split in the registry (the caller's bookkeeping).
+        spa_split_registry(&root, "spapool", "spapool2", &dev_b).unwrap();
+
+        // The live pool is a single disk again (dev_a, not dev_b).
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(children.len(), 1, "one top-level vdev after split");
+        let top = &children[0];
+        assert_ne!(
+            top.get_string("type"),
+            Some("mirror"),
+            "the top must not be a mirror after split"
+        );
+        assert_eq!(
+            top.get_string("path"),
+            Some(dev_a.to_str().unwrap()),
+            "the original pool keeps its first leg"
+        );
+
+        // Both pools import independently over their own device.
+        let original = SpaPool::open(&root, "spapool").unwrap();
+        let orig_status = original.status();
+        let orig_tree = orig_status.get_nvlist("vdev_tree").unwrap();
+        let orig_children = orig_tree.get_nvlist_array("children").unwrap();
+        assert_eq!(
+            orig_children[0].get_string("path"),
+            Some(dev_a.to_str().unwrap()),
+            "the original re-imports over dev_a"
+        );
+
+        let fresh = SpaPool::open(&root, "spapool2").unwrap();
+        let fresh_status = fresh.status();
+        let fresh_tree = fresh_status.get_nvlist("vdev_tree").unwrap();
+        let fresh_children = fresh_tree.get_nvlist_array("children").unwrap();
+        assert_eq!(
+            fresh_children[0].get_string("path"),
+            Some(dev_b.to_str().unwrap()),
+            "the new pool imports over dev_b"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

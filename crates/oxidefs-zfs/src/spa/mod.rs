@@ -87,7 +87,7 @@ use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
 use crate::dsl::{
-    resilver_blocks, scrub_blocks, DslScan, DslScanState, MOS_OBJSET_ID, POOL_SCAN_SCRUB,
+    resilver_full_region, scrub_blocks, DslScan, DslScanState, MOS_OBJSET_ID, POOL_SCAN_SCRUB,
 };
 use crate::dsl::{DslDataset, DslPool};
 use crate::io::blkptr::BlkPtr;
@@ -1441,6 +1441,157 @@ impl Spa {
         self.sync(time)
     }
 
+    /// Remove a top-level vdev and its entire subtree from the pool — the
+    /// inverse of [`Self::vdev_add`] (C `zpool remove` →
+    /// `vdev_remove` → `vdev_free`):
+    ///
+    /// - the target must be a **top** (a direct child of the root) — a leg
+    ///   of the pool's data-holding top has no removal surface here (C
+    ///   `zpool remove` also only takes top-level vdevs; a leg's inverse
+    ///   is [`Self::vdev_detach`]);
+    /// - the pool must keep **at least one** top (C's "pool must contain
+    ///   at least one vdev"), and the target must **not** be the pool's
+    ///   first top — the one the data region is rooted at (in this
+    ///   single-address-space model only tops added after it carry no
+    ///   data, K7-4);
+    /// - the removed top's leaves have their labels **cleared** (the
+    ///   devices are freed — C `vdev_free` unlabels them).
+    ///
+    /// In this single-address-space model an added top carries **no**
+    /// allocatable space of its own (K7-4), so the removal is a pure
+    /// config / identity change: the subtree leaves the vdev table, the
+    /// guid sums are recomputed, and the identity (the new config + the
+    /// uberblock with the new `ub_guid_sum`) is committed to the surviving
+    /// legs by the final sync — the existing data is untouched.
+    ///
+    /// Returns the removed leaves' paths (for the caller's registry
+    /// bookkeeping — the pool's own state is complete after this call).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::NotSupported`] — the pool has no removable top (removing
+    ///   the last top would leave the pool deviceless, or the target is the
+    ///   pool's first / data-holding top);
+    /// - [`Error::InvalidArgument`] — no top (or leg of a top) has the
+    ///   given path (C's `zpool remove` target miss);
+    /// - the mapped ZIO error on a label write.
+    pub fn vdev_remove(&mut self, path: &str, time: &dyn TimeSource) -> OxideResult<Vec<String>> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+
+        // The pool must keep at least one top (C: a pool without any vdev
+        // is a destroyed pool, not a removed one).
+        if self.vdevs[0].children.len() < 2 {
+            return Err(Error::NotSupported);
+        }
+
+        // The target is a top (a direct child of the root); a leg of a top
+        // resolves to its top (C's vdev lookup is by id — a leg's id
+        // removes the leg's top).
+        let top_idx = self.vdevs[0]
+            .children
+            .iter()
+            .map(|id| id.get() as usize - 1)
+            .find(|i| {
+                let span = self.subtree_span(*i);
+                (*i..*i + span).any(|j| self.vdevs[j].path.as_deref() == Some(path))
+            })
+            .ok_or(Error::InvalidArgument)?;
+        // The pool's first top roots the single global address space (the
+        // data region) — only tops added after it (no data of their own,
+        // K7-4) may be removed.
+        if top_idx == self.vdevs[0].children[0].get() as usize - 1 {
+            return Err(Error::NotSupported);
+        }
+        let top_id = NonZeroU64::try_from(top_idx as u64 + 1).expect("vdev id fits");
+        let span = self.subtree_span(top_idx);
+
+        // Free the removed top's devices first (C `vdev_free` unlabels
+        // every leaf of the freed subtree): the surviving legs' labels are
+        // re-synced at the end, so clearing now never shadows the pool's
+        // identity.
+        let mut removed_paths = Vec::new();
+        for j in top_idx..top_idx + span {
+            if let (Some(dev), Some(p)) = (&self.devices[j], &self.vdevs[j].path) {
+                removed_paths.push(p.clone());
+                vdev_label_clear(dev.as_ref(), self.psizes[j]).map_err(zio_err)?;
+            }
+        }
+
+        // Drop the whole subtree (pre-order: a contiguous block).
+        self.vdevs.drain(top_idx..top_idx + span);
+        self.devices.drain(top_idx..top_idx + span);
+        self.psizes.drain(top_idx..top_idx + span);
+
+        // The removed top itself is out of the root's child list — first,
+        // so the renumbering below cannot collide with its old id.
+        self.vdevs[0].children.retain(|c| *c != top_id);
+
+        // Renumber the surviving ids after the removed block (pre-order
+        // shift: every surviving vdev after it moves up exactly `span`
+        // slots, and its stored id references — `children`, and the
+        // `top` / `parent` of its own subtree — move with it. Survivors'
+        // ancestor references always point before the removed block (the
+        // root) or inside their own subtree (after it), so `>= after`
+        // picks exactly the shifted ids).
+        let removed = top_id.get();
+        let after = removed + span as u64;
+        for vd in &mut self.vdevs {
+            for c in vd.children.iter_mut() {
+                if c.get() >= after {
+                    *c = NonZeroU64::new(c.get() - span as u64).expect("ids are nonzero");
+                }
+            }
+            if let Some(t) = vd.top {
+                if t.get() >= after {
+                    vd.top = Some(NonZeroU64::new(t.get() - span as u64).expect("ids are nonzero"));
+                }
+            }
+            if let Some(p) = vd.parent {
+                if p.get() >= after {
+                    vd.parent =
+                        Some(NonZeroU64::new(p.get() - span as u64).expect("ids are nonzero"));
+                }
+            }
+        }
+
+        // ── guid sums, bottom-up (C `vdev->vdev_guid_sum`) ───────────
+        for i in (0..self.vdevs.len()).rev() {
+            let mut sum = self.vdevs[i].guid;
+            for &c in &self.vdevs[i].children {
+                sum = sum.wrapping_add(self.vdevs[c.get() as usize - 1].guid_sum);
+            }
+            self.vdevs[i].guid_sum = sum;
+        }
+
+        // Re-open the surviving vdevs — idempotent (C re-runs `vdev_open`
+        // on a topology change).
+        for i in (1..self.vdevs.len()).rev() {
+            vdev_open(&self.vdevs[i], self.psizes[i])?;
+        }
+        propagate_ashift(&self.vdevs);
+        propagate_asize(&self.vdevs);
+
+        // Commit the identity (the new config + the uberblock with the new
+        // guid sum) to every surviving leg (C `vdev_config_sync`).
+        self.sync(time)?;
+
+        Ok(removed_paths)
+    }
+
+    /// The number of vdev table slots a node occupies (itself + all
+    /// descendants): in the flat pre-order table a node's descendants form
+    /// a contiguous block right after it.
+    fn subtree_span(&self, idx: usize) -> usize {
+        let mut span = 1usize;
+        for &c in &self.vdevs[idx].children {
+            span += self.subtree_span(c.get() as usize - 1);
+        }
+        span
+    }
+
     /// Attach a new disk/file to a single-disk top, converting it into a
     /// two-leg mirror and resilvering the new leg from the source leg (C
     /// `spa_vdev_attach` → `vdev_create` on a `replacing` parent). In this
@@ -1618,46 +1769,525 @@ impl Spa {
         // step before the data is replicated.
         self.sync(time)?;
 
-        // ── Resilver the fresh leg from the source leg (K7-5) ────────────
-        // Walk the MOS (the C `dsl_scan_resilver` traversal target) to gather
-        // the `(bookmark, block pointer)` pairs, then copy each real block
-        // from the source leg (the good leg) to the fresh leg.
-        let txg = Txg::from_u64(self.txg.lock().current_txg());
-        let os = Objset::open(
-            self.dsl.sb().clone(),
-            self.dsl.arc(),
-            MOS_OBJSET_ID,
-            txg,
-            self.dsl.exec(),
-        )?;
-        let mut blocks: Vec<(Zbookmark, BlkPtr)> = Vec::new();
-        for objid in os.object_ids() {
-            let Some(dn) = os.dnode(objid) else {
-                continue;
-            };
-            let tree = dn.bptree();
-            for (level, blkid, bp) in tree.iter() {
-                blocks.push((dn.bookmark(level, blkid), *bp));
-            }
-        }
-        drop(os);
-
-        let mut dtl = self.vdevs[new_child_idx].dtl.lock();
-        let _ = resilver_blocks(
-            &source_dev,
-            &dev,
-            VDEV_LABEL_START_SIZE,
-            txg,
-            &blocks,
-            &mut dtl,
-        )
-        .map_err(zio_err)?;
+        // ── Resilver the fresh leg from the source leg (K7-5) ──────
+        // The fresh leg becomes a **complete** replica of the source leg's
+        // data region (C `zpool attach`'s rebuild): a full physical copy
+        // from the source (the good leg) to the fresh leg. This covers the
+        // whole data region — the MOS objects' data blocks **and** the C MOS
+        // root (`objset_phys_t`) + the meta-dnode's dnode-array blocks, which
+        // a MOS bptree walk would miss (a re-import that re-seats the fresh
+        // leg as the sole survivor reads its durable state from them).
+        let data_size = source_psize - VDEV_LABEL_START_SIZE;
+        resilver_full_region(&source_dev, &dev, VDEV_LABEL_START_SIZE, data_size)
+            .map_err(zio_err)?;
         // The resilver completed: the fresh leg is a full replica — empty its
         // DTL (nothing left to resilver; C the leg's DTL is empty once the
         // scan finishes).
-        dtl.full_range(0);
-        drop(dtl);
+        self.vdevs[new_child_idx].dtl.lock().full_range(0);
 
+        Ok(())
+    }
+
+    /// Detach a leg from the pool's single mirror top — the inverse of
+    /// [`Self::vdev_attach`] (C `zpool detach`):
+    ///
+    /// - a **two-leg** mirror collapses back to a single-leaf top (the
+    ///   surviving leg is re-parented under the root and keeps its
+    ///   identity — the same vdev, as C's `vdev_detach` re-parents the
+    ///   original leg);
+    /// - a **wider** mirror (≥ 3 legs, a `zpool create` mirror pool) simply
+    ///   loses the named leg and stays a mirror.
+    ///
+    /// The detached leg's labels are **cleared** (the device is freed — C
+    /// `zpool detach` unlabels the leg), and the identity (the new config
+    /// + the uberblock with the **recomputed** `ub_guid_sum`) is committed
+    /// to every surviving leg by the final sync, so a crash never leaves a
+    /// pool whose identity still references the freed leg.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::NotSupported`] — the pool has no single mirror top
+    ///   (a single-leaf top, a multi-top pool, or a non-mirror top has no
+    ///   detachable leg — C's ENOTSUP);
+    /// - [`Error::InvalidArgument`] — no leg under the top has the given
+    ///   path (C's `zpool detach` target miss);
+    /// - the mapped ZIO error on a label write.
+    pub fn vdev_detach(&mut self, path: &str, time: &dyn TimeSource) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+
+        // The detach target is a leg of the pool's single mirror top
+        // (C `zpool detach`: the target must be a vdev whose parent is a
+        // mirror with another leg to hold the data).
+        if self.vdevs[0].children.len() != 1 {
+            return Err(Error::NotSupported);
+        }
+        let top_idx = self.vdevs[0].children.first().expect("one top").get() as usize - 1;
+        if self.vdevs[top_idx].kind != VdevKind::Mirror {
+            return Err(Error::NotSupported);
+        }
+        let nlegs = self.vdevs[top_idx].children.len();
+        if nlegs < 2 {
+            return Err(Error::NotSupported);
+        }
+
+        // Find the leg to free by path (C `zpool detach`'s vdev lookup).
+        let leg_id = *self.vdevs[top_idx]
+            .children
+            .iter()
+            .find(|id| self.vdevs[id.get() as usize - 1].path.as_deref() == Some(path))
+            .ok_or(Error::InvalidArgument)?;
+        let mut leg_idx = leg_id.get() as usize - 1;
+
+        // Free the detached leg's device first (C `zpool detach` clears the
+        // leg's labels so it can host a fresh pool): the surviving legs'
+        // labels are re-synced at the end, so clearing now never shadows
+        // the pool's identity.
+        let leg_dev = self.devices[leg_idx].clone().expect("a leaf has a device");
+        let leg_psize = self.psizes[leg_idx];
+        vdev_label_clear(leg_dev.as_ref(), leg_psize).map_err(zio_err)?;
+
+        if nlegs == 2 {
+            // ── Two-leg mirror → single-leaf top ──────────────────────
+            // Current table: `[root(0), mirror(1), legA(2), legB(3)]`.
+            // New table: `[root(0), survivor(1)]` — the surviving leg is
+            // its own top again (the pre-attach shape, so the config / id
+            // re-imports as a single disk).
+            let survivor_id = *self.vdevs[top_idx]
+                .children
+                .iter()
+                .find(|id| **id != leg_id)
+                .expect("a two-leg mirror has the other leg");
+            let survivor_idx = survivor_id.get() as usize - 1;
+
+            let mut survivor = self.vdevs.remove(survivor_idx);
+            let survivor_dev = self
+                .devices
+                .remove(survivor_idx)
+                .expect("a leaf has a device");
+            let survivor_psize = self.psizes.remove(survivor_idx);
+
+            // The detached leg sits one slot off when it followed the
+            // survivor in pre-order — drop it from the table.
+            if survivor_idx < leg_idx {
+                leg_idx -= 1;
+            }
+            self.vdevs.remove(leg_idx);
+            self.devices.remove(leg_idx);
+            self.psizes.remove(leg_idx);
+
+            // The mirror node is gone — the table is `[root]` again.
+            self.vdevs.remove(top_idx);
+            self.devices.remove(top_idx);
+            self.psizes.remove(top_idx);
+
+            // The survivor re-parents under the root (C `vdev_detach`'s
+            // collapse): index 1, id 2, its own top.
+            survivor.top = Some(NonZeroU64::try_from(2).expect("constant fits"));
+            survivor.parent = Some(NonZeroU64::try_from(1).expect("constant fits"));
+            survivor.children.clear();
+            self.vdevs.push(survivor);
+            self.devices.push(Some(Arc::clone(&survivor_dev)));
+            self.psizes.push(survivor_psize);
+            self.vdevs[0].children = vec![NonZeroU64::try_from(2).expect("constant fits")];
+        } else {
+            // ── Wider mirror: remove the leg, the top stays a mirror ───
+            self.vdevs.remove(leg_idx);
+            self.devices.remove(leg_idx);
+            self.psizes.remove(leg_idx);
+            self.vdevs[top_idx].children.retain(|c| *c != leg_id);
+
+            // Pre-order renumber: every vdev after the removed leg moved up
+            // one slot (its id is its index + 1), so any child id above the
+            // removed leg's shifts down by one. Ancestors' ids are always
+            // below the leg's (pre-order), so `top` / `parent` never move.
+            let removed = leg_id.get();
+            for vd in &mut self.vdevs {
+                for c in vd.children.iter_mut() {
+                    let n = c.get();
+                    if n > removed {
+                        *c = NonZeroU64::new(n - 1).expect("ids are nonzero");
+                    }
+                }
+            }
+        }
+
+        // ── guid sums, bottom-up (C `vdev->vdev_guid_sum`) ───────────
+        for i in (0..self.vdevs.len()).rev() {
+            let mut sum = self.vdevs[i].guid;
+            for &c in &self.vdevs[i].children {
+                sum = sum.wrapping_add(self.vdevs[c.get() as usize - 1].guid_sum);
+            }
+            self.vdevs[i].guid_sum = sum;
+        }
+
+        // Re-open the (possibly re-parented) vdevs — idempotent for the
+        // untouched legs (C re-runs `vdev_open` on a topology change).
+        for i in (1..self.vdevs.len()).rev() {
+            vdev_open(&self.vdevs[i], self.psizes[i])?;
+        }
+        propagate_ashift(&self.vdevs);
+        propagate_asize(&self.vdevs);
+
+        // Commit the identity (the new config + the uberblock with the new
+        // guid sum) to every surviving leg (C `vdev_config_sync`).
+        self.sync(time)?;
+
+        Ok(())
+    }
+
+    /// Replace an existing vdev with a new one (C `zpool replace` →
+    /// `spa_vdev_replace`), composing the already-verified attach/detach
+    /// transforms:
+    ///
+    /// - a **single-disk** top (`old` is that disk): attach the new leg
+    ///   (single → mirror, resilvering it from the old leg) and then detach
+    ///   the old leg (mirror → single, freeing the old disk) — the pool's
+    ///   single disk is swapped for the new one, its data preserved;
+    /// - a **mirror** top (`old` is one of its legs): add the new leg to the
+    ///   mirror, resilver it from the old leg, free the old leg's labels, and
+    ///   drop the old leg — the mirror keeps the same leg count, and the new
+    ///   leg is a full replica.
+    ///
+    /// In both cases the new leg must hold the pool's data (be at least as
+    /// large as the old leg), must not already be in the pool, and must not
+    /// carry a pool label (C `vdev_add`'s EBUSY / in-use gates).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::NotSupported`] — the pool has no single top, the top is not
+    ///   a disk/file leaf or a ≥ 2-leg mirror, or the new device's kind is
+    ///   not disk/file;
+    /// - [`Error::NoSpaceLeft`] — the new leg is smaller than the old leg (it
+    ///   could not hold the pool's data);
+    /// - [`Error::AlreadyExists`] — the new device is already in the pool or
+    ///   carries a pool label;
+    /// - [`Error::InvalidArgument`] — no vdev (single top or mirror leg) has
+    ///   the given `old` path (C's `zpool replace` target miss);
+    /// - the mapped ZIO error on a label write, block read, or repair write.
+    pub fn vdev_replace(
+        &mut self,
+        old_path: &str,
+        (path, kind, dev, psize): (String, VdevKind, Arc<dyn BlockIo>, u64),
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        if !matches!(kind, VdevKind::Disk | VdevKind::File) {
+            return Err(Error::NotSupported);
+        }
+        // Exactly one top (C `spa_vdev_replace`'s single-vdev MVP scope).
+        if self.vdevs[0].children.len() != 1 {
+            return Err(Error::NotSupported);
+        }
+        let top_idx = self.vdevs[0].children.first().expect("one top").get() as usize - 1;
+
+        match self.vdevs[top_idx].kind {
+            VdevKind::Disk | VdevKind::File => {
+                // A single-disk top: `old` must be that disk. Replace is the
+                // verified `attach` (single → mirror, resilver) + `detach`
+                // (mirror → single, freeing the old disk) — C `zpool replace`
+                // on a single-disk pool, netting a single-disk swap.
+                if self.vdevs[top_idx].path.as_deref() != Some(old_path) {
+                    return Err(Error::InvalidArgument);
+                }
+                self.vdev_attach((path, kind, dev, psize), time)?;
+                self.vdev_detach(old_path, time)
+            }
+            VdevKind::Mirror => {
+                self.replace_mirror_leg(top_idx, old_path, (path, kind, dev, psize), time)
+            }
+            _ => Err(Error::NotSupported),
+        }
+    }
+
+    /// The mirror-leg form of [`Self::vdev_replace`]: add the new leg to the
+    /// mirror, resilver it from the old leg, free the old leg's labels, and
+    /// drop the old leg — the mirror keeps the same leg count.
+    fn replace_mirror_leg(
+        &mut self,
+        top_idx: usize,
+        old_path: &str,
+        (path, kind, dev, psize): (String, VdevKind, Arc<dyn BlockIo>, u64),
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        // A detachable mirror: ≥ 2 legs (C `zpool replace` on a mirror leg).
+        if self.vdevs[top_idx].children.len() < 2 {
+            return Err(Error::NotSupported);
+        }
+
+        // Find the old leg by path (C `zpool replace`'s vdev lookup).
+        let old_id = *self.vdevs[top_idx]
+            .children
+            .iter()
+            .find(|id| self.vdevs[id.get() as usize - 1].path.as_deref() == Some(old_path))
+            .ok_or(Error::InvalidArgument)?;
+        let old_idx = old_id.get() as usize - 1;
+
+        // The new leg must hold the pool's data (≥ the old leg it replaces).
+        if psize < self.psizes[old_idx] {
+            return Err(Error::NoSpaceLeft);
+        }
+        // The new device must not already be in the pool (C `vdev_add` EBUSY)
+        // or carry a pool label (C `vdev_inuse`).
+        for existing in self.devices.iter().flatten() {
+            if Arc::ptr_eq(&dev, existing) {
+                return Err(Error::AlreadyExists); // C: EBUSY
+            }
+        }
+        if vdev_label_read_best_config(dev.as_ref(), psize)
+            .map_err(zio_err)?
+            .is_some()
+        {
+            return Err(Error::AlreadyExists); // C: EBUSY
+        }
+
+        // Capture the old leg's device (the resilver source) before any
+        // mutation touches the table.
+        let old_dev = self.devices[old_idx].clone().expect("a leaf has a device");
+        let old_psize = self.psizes[old_idx];
+
+        // ── Add the new leg to the mirror (a new child, end of the table) ──
+        // The mirror is its own top (id = top_idx + 1); the new leg is a fresh
+        // leaf under it, initially "fully un-resilvered" (C a `replacing`
+        // child's initial DTL).
+        let mirror_id = NonZeroU64::try_from(top_idx as u64 + 1).expect("vdev id fits");
+        let new_idx = self.vdevs.len();
+        let new_id = NonZeroU64::try_from(new_idx as u64 + 1).expect("vdev id fits");
+        let mut new_leaf = new_leaf(kind, &path, guid_from_seed(&path, new_idx as u64))?;
+        new_leaf.top = Some(mirror_id);
+        new_leaf.parent = Some(mirror_id);
+        new_leaf.dtl.lock().full_range(self.data_region_size);
+        self.vdevs.push(new_leaf);
+        self.devices.push(Some(Arc::clone(&dev)));
+        self.psizes.push(psize);
+        self.vdevs[top_idx].children.push(new_id);
+
+        // guid sums, re-open, propagate geometry.
+        self.recompute_guids_and_reopen()?;
+
+        // The new leg's label (C `vdev_label_init`), then the identity
+        // (config + uberblock with the new guid sum) is committed to every
+        // leg by the sync (C `vdev_config_sync`) — before the data is
+        // replicated, so a crash never references a leg its labels omit.
+        let txg_number = self.txg.lock().ensure_open_txg();
+        let template = Uberblock::new();
+        let config = vdev_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            txg_number,
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+        );
+        vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
+        self.sync(time)?;
+
+        // ── Resilver the new leg from the old leg (K7-5) ──────────────────
+        // A full physical copy of the old leg's data region (C `zpool
+        // replace`'s rebuild): the MOS objects' data blocks **and** the C
+        // MOS root (`objset_phys_t`) + the meta-dnode's dnode-array blocks,
+        // which a MOS bptree walk would miss (a re-import that re-seats the
+        // new leg as a survivor reads its durable state from them).
+        let data_size = old_psize - VDEV_LABEL_START_SIZE;
+        resilver_full_region(&old_dev, &dev, VDEV_LABEL_START_SIZE, data_size).map_err(zio_err)?;
+        // The resilver completed: the new leg is a full replica — empty its
+        // DTL (nothing left to resilver).
+        self.vdevs[new_idx].dtl.lock().full_range(0);
+
+        // ── Free the old leg and drop it (C `vdev_free` unlabels the leg) ──
+        vdev_label_clear(old_dev.as_ref(), old_psize).map_err(zio_err)?;
+        self.vdevs.remove(old_idx);
+        self.devices.remove(old_idx);
+        self.psizes.remove(old_idx);
+        self.vdevs[top_idx].children.retain(|c| *c != old_id);
+
+        // Pre-order renumber: every vdev after the removed old leg moved up
+        // one slot (the new leg, added at the end, included) — its stored id
+        // references (`children`, and the `top` / `parent` of its subtree)
+        // with id > old_id shift down by one. The mirror's own id (the
+        // removed leg's ancestor) is always below old_id, so it never moves.
+        let removed = old_id.get();
+        for vd in &mut self.vdevs {
+            for c in vd.children.iter_mut() {
+                let n = c.get();
+                if n > removed {
+                    *c = NonZeroU64::new(n - 1).expect("ids are nonzero");
+                }
+            }
+            if let Some(t) = vd.top {
+                if t.get() > removed {
+                    vd.top = Some(NonZeroU64::new(t.get() - 1).expect("ids are nonzero"));
+                }
+            }
+            if let Some(p) = vd.parent {
+                if p.get() > removed {
+                    vd.parent = Some(NonZeroU64::new(p.get() - 1).expect("ids are nonzero"));
+                }
+            }
+        }
+
+        self.recompute_guids_and_reopen()?;
+
+        // Commit the identity (the new config + the uberblock with the new
+        // guid sum, minus the freed leg) to every surviving leg (C
+        // `vdev_config_sync`).
+        self.sync(time)
+    }
+
+    /// Split the pool's two-leg mirror into two independent single-disk
+    /// pools (C `zpool split` → `zpool_do_split`): the original pool keeps
+    /// its name, its guid, and the mirror's first leg; the new pool (a
+    /// fresh name + guid, the same `guid_from_seed(name, 0)` derivation as
+    /// [`Self::create`]) takes the mirror's second leg. The split leg's
+    /// labels are rewritten to the new pool's identity (a single-disk
+    /// config + an uberblock with the new tree's guid sum); its data region
+    /// is untouched (the mirror leg was a full replica, so the new pool's
+    /// data is byte-identical). Both pools then import independently.
+    ///
+    /// MVP scope (C `zpool_do_split`'s gate): exactly one top, a two-leg
+    /// mirror (no multi-top pools, no wider mirrors).
+    ///
+    /// Returns the split leg's path (for the caller's registry
+    /// bookkeeping — it now belongs to the new pool).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — `new_name` is empty or is the pool's
+    ///   own name;
+    /// - [`Error::NotSupported`] — the top is not a two-leg mirror;
+    /// - the mapped ZIO error on a label write.
+    pub fn vdev_split(&mut self, new_name: &str, time: &dyn TimeSource) -> OxideResult<String> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        if new_name.is_empty() || new_name == self.name {
+            return Err(Error::InvalidArgument);
+        }
+
+        // C `zpool_do_split`'s gate: a single mirror top with exactly two
+        // legs (each leg a full replica of the pool's data).
+        if self.vdevs[0].children.len() != 1 {
+            return Err(Error::NotSupported);
+        }
+        let top_idx = self.vdevs[0].children.first().expect("one top").get() as usize - 1;
+        if self.vdevs[top_idx].kind != VdevKind::Mirror || self.vdevs[top_idx].children.len() != 2 {
+            return Err(Error::NotSupported);
+        }
+
+        // The mirror's second leg (config order) goes to the new pool; the
+        // first leg stays with the original (C `zpool split` hands `pool2`
+        // the mirror's second device).
+        let leg_id = *self.vdevs[top_idx]
+            .children
+            .iter()
+            .nth(1)
+            .expect("two legs");
+        let leg_idx = leg_id.get() as usize - 1;
+        let leg_path = self.vdevs[leg_idx].path.clone().expect("a leaf has a path");
+
+        // The new pool's identity: its own guid (derived from its name, as
+        // `create` does) over the same data. The uberblock is captured
+        // **after** the detach (below): the detach's sync re-packs the MOS
+        // root at its stable offset (K4) and re-commits it on every leg the
+        // write path still reaches — including the split leg's snapshot — so
+        // only the post-detach `ub_rootbp` matches the block the split leg
+        // now holds. A pre-detach rootblkptr (a stale checksum) would fail
+        // the split leg's import.
+        let new_guid = guid_from_seed(new_name, 0);
+        let new_leaf_guid = self.vdevs[leg_idx].guid;
+
+        // Capture the leg's identity + geometry before the detach rewrites
+        // the table (the device handle survives the drop).
+        let leg_kind = self.vdevs[leg_idx].kind;
+        let leg_dev = self.devices[leg_idx].clone().expect("a leaf has a device");
+        let leg_psize = self.psizes[leg_idx];
+
+        // ── The original pool keeps its first leg (C `zpool detach`) ───
+        // The detach collapse: the mirror drops the split leg (its labels
+        // are freed), the first leg re-parents as a single-disk top, and
+        // the original pool's identity (name, guid, config, uberblock) is
+        // committed to the surviving leg.
+        self.vdev_detach(&leg_path, time)?;
+
+        // The new pool's uberblock: the post-detach one (its `ub_rootbp`
+        // names the re-committed MOS root the split leg's snapshot now holds,
+        // byte-for-byte), with the new tree's guid sum in place of the
+        // survivor's.
+        let mut new_ub = self.uberblock.clone().unwrap_or_else(Uberblock::new);
+        new_ub.ub_guid_sum = new_guid.wrapping_add(new_leaf_guid);
+
+        // ── The split leg becomes the new pool's sole disk ─────────────
+        // Rebuild the single-leaf table (the new pool's `vdevs`):
+        // `[root, leg]`, the leg its own top — the shape `import` re-derives
+        // from a single-disk label config (the leg keeps its stored guid,
+        // so the new tree's guid sum is `new_guid + leg_guid`).
+        let mut new_root = Vdev::new_root()?;
+        new_root.guid = new_guid;
+        let mut new_leaf = new_leaf(leg_kind, &leg_path, new_leaf_guid)?;
+        new_leaf.top = Some(NonZeroU64::try_from(2).expect("constant fits"));
+        new_leaf.parent = Some(NonZeroU64::try_from(1).expect("constant fits"));
+        new_root.children = vec![NonZeroU64::try_from(2).expect("constant fits")];
+        let new_vdevs = vec![new_root, new_leaf];
+        // The leaf's geometry surface (the config's `ashift` / `asize` /
+        // `metaslab_shift`), exactly as `create` establishes it.
+        vdev_open(&new_vdevs[1], leg_psize)?;
+        propagate_ashift(&new_vdevs);
+        propagate_asize(&new_vdevs);
+
+        // The new pool's label config (a single-disk tree under the new name
+        // + guid, the shared `create_txg` + metaslab array).
+        let config = vdev_config_generate(
+            &new_vdevs,
+            new_name,
+            new_guid,
+            new_ub.ub_txg,
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+        );
+
+        // The label writes — the C `vdev_label_init` + `vdev_config_sync`
+        // sequence (the same one `vdev_attach`'s fresh leg goes through):
+        // the init stamps the config + a txg-0 template uberblock on all
+        // four labels; the sync stamps the real uberblock (the new guid sum,
+        // the current `ub_rootbp`) in its txg slot.
+        vdev_label_init(leg_dev.as_ref(), leg_psize, &config, &Uberblock::new())
+            .map_err(zio_err)?;
+        vdev_config_sync(
+            leg_dev.as_ref(),
+            leg_psize,
+            new_vdevs[1].ashift(),
+            &config,
+            &new_ub,
+        )
+        .map_err(zio_err)?;
+
+        Ok(leg_path)
+    }
+
+    /// Recompute every vdev's `guid_sum` bottom-up (C `vdev->vdev_guid_sum`),
+    /// re-open the (possibly re-parented) vdevs, and propagate ashift/asize
+    /// (C re-runs `vdev_open` + `vdev_propagate` on a topology change).
+    fn recompute_guids_and_reopen(&mut self) -> OxideResult<()> {
+        for i in (0..self.vdevs.len()).rev() {
+            let mut sum = self.vdevs[i].guid;
+            for &c in &self.vdevs[i].children {
+                sum = sum.wrapping_add(self.vdevs[c.get() as usize - 1].guid_sum);
+            }
+            self.vdevs[i].guid_sum = sum;
+        }
+        for i in (1..self.vdevs.len()).rev() {
+            vdev_open(&self.vdevs[i], self.psizes[i])?;
+        }
+        propagate_ashift(&self.vdevs);
+        propagate_asize(&self.vdevs);
         Ok(())
     }
 
@@ -4383,6 +5013,861 @@ mod tests {
         assert!(
             imported.dsl().dataset_by_name("tank/data").is_some(),
             "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_detach_mirror_to_single() {
+        // A single-disk pool with data, then a second leg attached.
+        let mem0 = Arc::new(MemDevice::new(PSIZE));
+        let mem1 = Arc::new(MemDevice::new(PSIZE));
+        let dev0 = Arc::from_concrete(Arc::clone(&mem0));
+        let dev1 = Arc::from_concrete(Arc::clone(&mem1));
+
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+        spa.vdev_attach(
+            ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+            &FixedTime(T1),
+        )
+        .unwrap();
+
+        let used_before = spa.used_space();
+        let data_region_before = spa.data_region_size;
+        assert_eq!(spa.vdevs.len(), 4, "mirror pool before detach");
+
+        // ── Detach the fresh leg: mirror → single ────────────────────
+        spa.vdev_detach("attach1", &FixedTime(T1)).unwrap();
+
+        // The table is back to `[root, single-disk]` — the surviving leg
+        // re-parents under the root and keeps its identity (the same vdev,
+        // the pre-attach shape).
+        assert_eq!(spa.vdevs.len(), 2, "root + single leg after detach");
+        assert_eq!(spa.vdevs[0].children.len(), 1, "one top after detach");
+        assert!(
+            matches!(spa.vdevs[1].kind, VdevKind::Disk),
+            "the top is a disk again"
+        );
+        assert_eq!(
+            spa.vdevs[1].path.as_deref(),
+            Some("tank0"),
+            "the surviving leg is the original"
+        );
+        assert_eq!(
+            spa.vdevs[1].top,
+            Some(NonZeroU64::try_from(2).unwrap()),
+            "the survivor is its own top"
+        );
+        assert_eq!(
+            spa.vdevs[1].state(),
+            crate::vdev::VdevState::Healthy,
+            "survivor healthy"
+        );
+
+        // The detached leg's labels are cleared (the device is freed) —
+        // the surviving leg still carries the pool identity.
+        assert!(
+            vdev_label_read_best_config(dev1.as_ref(), PSIZE)
+                .unwrap()
+                .is_none(),
+            "the detached leg's labels are cleared"
+        );
+        assert!(
+            vdev_label_read_best_config(dev0.as_ref(), PSIZE)
+                .unwrap()
+                .is_some(),
+            "the surviving leg's labels are intact"
+        );
+
+        // The address space + data are unchanged.
+        assert_eq!(spa.used_space(), used_before, "used space unchanged");
+        assert_eq!(
+            spa.data_region_size, data_region_before,
+            "the address space is unchanged"
+        );
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Export → re-import: the identity carries the single leg ──
+        spa.export(false).unwrap();
+        drop(spa);
+        // The freed leg may still be passed (a registry that lagged):
+        // the config names only the survivor, so the import must ignore
+        // it (this exercises the guid-sum invariant on the new shape).
+        let imported = Spa::import(vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("attach1".to_string(), dev1, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(imported.vdevs.len(), 2, "single leg after re-import");
+        assert!(
+            matches!(imported.vdevs[1].kind, VdevKind::Disk),
+            "re-imports as a single disk"
+        );
+        assert_eq!(
+            imported.used_space(),
+            used_before,
+            "data intact after re-import"
+        );
+        assert!(
+            imported.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_detach_wider_mirror_keeps_the_top() {
+        // A three-leg mirror pool with data.
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let dev2 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![
+                ("leg0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE),
+                ("leg1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+                ("leg2".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        let used_before = spa.used_space();
+        assert_eq!(spa.vdevs.len(), 5, "root + mirror + three legs");
+
+        // ── Detach the middle leg: the top stays a mirror ─────────────
+        spa.vdev_detach("leg1", &FixedTime(T1)).unwrap();
+
+        assert_eq!(spa.vdevs.len(), 4, "root + mirror + two legs");
+        assert!(
+            matches!(spa.vdevs[1].kind, VdevKind::Mirror),
+            "still a mirror"
+        );
+        assert_eq!(
+            spa.vdevs[1].children,
+            vec![
+                NonZeroU64::try_from(3).unwrap(),
+                NonZeroU64::try_from(4).unwrap(),
+            ],
+            "the surviving legs, renumbered"
+        );
+        assert_eq!(
+            spa.vdevs[2].path.as_deref(),
+            Some("leg0"),
+            "first survivor keeps its slot"
+        );
+        assert_eq!(
+            spa.vdevs[3].path.as_deref(),
+            Some("leg2"),
+            "the last leg shifted up one slot"
+        );
+
+        // The detached leg's labels are cleared; data + space unchanged.
+        assert!(
+            vdev_label_read_best_config(dev1.as_ref(), PSIZE)
+                .unwrap()
+                .is_none(),
+            "the detached leg's labels are cleared"
+        );
+        assert_eq!(spa.used_space(), used_before, "used space unchanged");
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Export → re-import: the two-leg mirror survives ───────────
+        spa.export(false).unwrap();
+        drop(spa);
+        let imported = Spa::import(vec![
+            ("leg0".to_string(), dev0, PSIZE),
+            ("leg2".to_string(), dev2, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(imported.vdevs.len(), 4, "mirror + two legs after re-import");
+        assert!(
+            matches!(imported.vdevs[1].kind, VdevKind::Mirror),
+            "the mirror survives re-import"
+        );
+        assert_eq!(
+            imported.vdevs[1].children.len(),
+            2,
+            "two legs after re-import"
+        );
+        assert_eq!(
+            imported.used_space(),
+            used_before,
+            "data intact after re-import"
+        );
+        assert!(
+            imported.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_detach_refuses_a_non_mirror_top_and_unknown_legs() {
+        // A single-disk top: no leg to detach (C ENOTSUP) — regardless of
+        // the path given.
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.vdev_detach("tank0", &FixedTime(T1)),
+            Err(Error::NotSupported)
+        );
+        assert_eq!(
+            spa.vdev_detach("nope", &FixedTime(T1)),
+            Err(Error::NotSupported)
+        );
+
+        // A mirror top: an unknown leg path is a target miss (C EINVAL).
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        spa.vdev_attach(
+            ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+            &FixedTime(T1),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.vdev_detach("nope", &FixedTime(T1)),
+            Err(Error::InvalidArgument)
+        );
+
+        // Detaching either leg of a mirror is legal (a mirror replicates
+        // both): removing the original leg succeeds, collapsing to the
+        // fresh leg.
+        spa.vdev_detach("tank0", &FixedTime(T1)).unwrap();
+        assert_eq!(spa.vdevs.len(), 2, "collapsed to a single leg");
+        assert_eq!(
+            spa.vdevs[1].path.as_deref(),
+            Some("attach1"),
+            "the fresh leg survives"
+        );
+    }
+
+    #[test]
+    fn vdev_remove_drops_the_added_top() {
+        // A single-disk pool with data, then a new top added (K7-4).
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+        spa.vdev_add(
+            vec![("added0".to_string(), VdevKind::Disk, dev1.clone(), PSIZE)],
+            &FixedTime(T1),
+        )
+        .unwrap();
+
+        let used_before = spa.used_space();
+        assert_eq!(spa.vdevs[0].children.len(), 2, "two tops after add");
+
+        // ── Remove the added top: the pool is back to one top ─────────
+        let removed = spa.vdev_remove("added0", &FixedTime(T1)).unwrap();
+        assert_eq!(
+            removed,
+            vec!["added0".to_string()],
+            "the removed leaf is reported"
+        );
+
+        assert_eq!(spa.vdevs.len(), 2, "root + single top after remove");
+        assert_eq!(spa.vdevs[0].children.len(), 1, "one top after remove");
+        assert_eq!(
+            spa.vdevs[1].path.as_deref(),
+            Some("tank0"),
+            "the original top survives"
+        );
+
+        // The removed top's labels are cleared (the device is freed).
+        assert!(
+            vdev_label_read_best_config(dev1.as_ref(), PSIZE)
+                .unwrap()
+                .is_none(),
+            "the removed top's labels are cleared"
+        );
+
+        // Data + address space unchanged (the added top held no space).
+        assert_eq!(spa.used_space(), used_before, "used space unchanged");
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Export → re-import: one top, data intact (the guid-sum
+        //    invariant holds on the shrunken tree). ────────────────────
+        spa.export(false).unwrap();
+        drop(spa);
+        // The freed top may still be passed (a registry that lagged):
+        // the config names only the survivor, so the import must ignore
+        // it.
+        let imported = Spa::import(vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("added0".to_string(), dev1, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
+        assert_eq!(
+            imported.used_space(),
+            used_before,
+            "data intact after re-import"
+        );
+        assert!(
+            imported.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_remove_renumbers_the_later_tops() {
+        // A single-disk pool; add top A (single) then top B (a two-leg
+        // mirror).
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let deva = dev_arc(MemDevice::new(PSIZE));
+        let devb0 = dev_arc(MemDevice::new(PSIZE));
+        let devb1 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+        spa.vdev_add(
+            vec![("topa".to_string(), VdevKind::Disk, deva.clone(), PSIZE)],
+            &FixedTime(T1),
+        )
+        .unwrap();
+        spa.vdev_add(
+            vec![
+                ("topb0".to_string(), VdevKind::Disk, devb0.clone(), PSIZE),
+                ("topb1".to_string(), VdevKind::Disk, devb1.clone(), PSIZE),
+            ],
+            &FixedTime(T1),
+        )
+        .unwrap();
+
+        // Table: [root(0), tank0(1), topA(2), mirror(3), topb0(4), topb1(5)].
+        assert_eq!(spa.vdevs.len(), 6, "root + three tops (one a mirror)");
+        assert_eq!(spa.vdevs[0].children.len(), 3, "three tops");
+
+        // Remove the middle top (topA): top B's mirror + legs renumber.
+        let removed = spa.vdev_remove("topa", &FixedTime(T1)).unwrap();
+        assert_eq!(removed, vec!["topa".to_string()]);
+
+        // Table: [root(0), tank0(1), mirror(2), topb0(3), topb1(4)].
+        assert_eq!(spa.vdevs.len(), 5, "root + two tops + two legs");
+        assert_eq!(
+            spa.vdevs[0].children,
+            vec![
+                NonZeroU64::try_from(2).unwrap(),
+                NonZeroU64::try_from(3).unwrap(),
+            ],
+            "the root's tops renumbered"
+        );
+        assert!(matches!(spa.vdevs[2].kind, VdevKind::Mirror));
+        assert_eq!(
+            spa.vdevs[2].children,
+            vec![
+                NonZeroU64::try_from(4).unwrap(),
+                NonZeroU64::try_from(5).unwrap(),
+            ],
+            "the mirror's legs renumbered"
+        );
+        assert_eq!(
+            spa.vdevs[2].top,
+            Some(NonZeroU64::try_from(3).unwrap()),
+            "the mirror is its own top (renumbered)"
+        );
+        assert_eq!(
+            spa.vdevs[3].parent,
+            Some(NonZeroU64::try_from(3).unwrap()),
+            "the leg's parent renumbered"
+        );
+        assert_eq!(spa.vdevs[3].path.as_deref(), Some("topb0"));
+        assert_eq!(spa.vdevs[4].path.as_deref(), Some("topb1"));
+
+        // The removed top's labels are cleared; the data is untouched.
+        assert!(
+            vdev_label_read_best_config(deva.as_ref(), PSIZE)
+                .unwrap()
+                .is_none(),
+            "the removed top's labels are cleared"
+        );
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Export → re-import: two tops, the mirror intact ────────────
+        spa.export(false).unwrap();
+        drop(spa);
+        let imported = Spa::import(vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("topb0".to_string(), devb0, PSIZE),
+            ("topb1".to_string(), devb1, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(
+            imported.vdevs[0].children.len(),
+            2,
+            "two tops after re-import"
+        );
+        assert!(
+            imported.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_remove_refuses_the_data_top_and_unknown_paths() {
+        // A single-top pool: there is no removable top at all.
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.vdev_remove("tank0", &FixedTime(T1)),
+            Err(Error::NotSupported)
+        );
+        assert_eq!(
+            spa.vdev_remove("nope", &FixedTime(T1)),
+            Err(Error::NotSupported)
+        );
+
+        // Two tops: the first (data-holding) top is not removable either,
+        // and an unknown path is a target miss (C EINVAL).
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        spa.vdev_add(
+            vec![("added0".to_string(), VdevKind::Disk, dev1.clone(), PSIZE)],
+            &FixedTime(T1),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.vdev_remove("tank0", &FixedTime(T1)),
+            Err(Error::NotSupported)
+        );
+        assert_eq!(
+            spa.vdev_remove("nope", &FixedTime(T1)),
+            Err(Error::InvalidArgument)
+        );
+
+        // The added top itself is removable.
+        assert!(spa.vdev_remove("added0", &FixedTime(T1)).is_ok());
+        assert_eq!(spa.vdevs[0].children.len(), 1, "back to one top");
+    }
+
+    // -- K7-5: vdev replace (the verified attach + detach) ------------------
+
+    #[test]
+    fn vdev_replace_single_disk_swaps_the_top() {
+        // A single-disk pool with data.
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+        let used_before = spa.used_space();
+
+        // Replace the single disk with dev1: attach (single → mirror,
+        // resilver) + detach the old leg (mirror → single), netting a
+        // single-disk swap on the new device.
+        spa.vdev_replace(
+            "tank0",
+            ("replace0".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+            &FixedTime(T1),
+        )
+        .unwrap();
+
+        assert_eq!(spa.vdevs.len(), 2, "root + single top after replace");
+        assert_eq!(spa.vdevs[0].children.len(), 1, "one top after replace");
+        assert!(
+            matches!(spa.vdevs[1].kind, VdevKind::Disk),
+            "the top is a disk again"
+        );
+        assert_eq!(
+            spa.vdevs[1].path.as_deref(),
+            Some("replace0"),
+            "the new disk is the top"
+        );
+        assert_eq!(
+            spa.vdevs[1].top,
+            Some(NonZeroU64::try_from(2).unwrap()),
+            "the new disk is its own top"
+        );
+
+        // The old disk's labels are cleared (freed); the new disk carries the
+        // pool identity.
+        assert!(
+            vdev_label_read_best_config(dev0.as_ref(), PSIZE)
+                .unwrap()
+                .is_none(),
+            "the old disk's labels are cleared"
+        );
+        assert!(
+            vdev_label_read_best_config(dev1.as_ref(), PSIZE)
+                .unwrap()
+                .is_some(),
+            "the new disk carries the pool identity"
+        );
+
+        // Data + address space unchanged (the new leg was resilvered from
+        // the old one).
+        assert_eq!(spa.used_space(), used_before, "used space unchanged");
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Export → re-import: a single disk, the new one, data intact ──
+        spa.export(false).unwrap();
+        drop(spa);
+        // The freed old disk may still be passed (a lagging registry): the
+        // config names only the new disk, so the import must ignore it.
+        let imported = Spa::import(vec![
+            ("replace0".to_string(), dev1, PSIZE),
+            ("tank0".to_string(), dev0, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
+        assert_eq!(
+            imported.vdevs[1].path.as_deref(),
+            Some("replace0"),
+            "the new disk survives re-import"
+        );
+        assert_eq!(
+            imported.used_space(),
+            used_before,
+            "data intact after re-import"
+        );
+        assert!(
+            imported.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_replace_mirror_leg_keeps_the_top() {
+        // A two-leg mirror pool with data.
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let dev2 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![
+                ("leg0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE),
+                ("leg1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+        let used_before = spa.used_space();
+
+        assert_eq!(spa.vdevs.len(), 4, "root + mirror + two legs");
+        assert!(matches!(spa.vdevs[1].kind, VdevKind::Mirror));
+
+        // Replace leg0 with dev2: add dev2 to the mirror, resilver it from
+        // leg0, free leg0, drop it — the mirror keeps two legs.
+        spa.vdev_replace(
+            "leg0",
+            ("newleg".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
+            &FixedTime(T1),
+        )
+        .unwrap();
+
+        assert_eq!(spa.vdevs.len(), 4, "root + mirror + two legs after replace");
+        assert!(
+            matches!(spa.vdevs[1].kind, VdevKind::Mirror),
+            "still a mirror"
+        );
+        assert_eq!(spa.vdevs[1].children.len(), 2, "two legs after replace");
+
+        // The new leg is present, the old leg is gone, the other leg survives.
+        let paths: Vec<_> = spa.vdevs[1]
+            .children
+            .iter()
+            .map(|id| spa.vdevs[id.get() as usize - 1].path.clone().unwrap())
+            .collect();
+        assert!(
+            paths.iter().any(|p| p == "newleg"),
+            "the new leg is present: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == "leg0"),
+            "the old leg is gone: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "leg1"),
+            "the other leg survives: {paths:?}"
+        );
+
+        // The old leg's labels are cleared (freed); the new leg carries the
+        // pool identity; data + space unchanged.
+        assert!(
+            vdev_label_read_best_config(dev0.as_ref(), PSIZE)
+                .unwrap()
+                .is_none(),
+            "the old leg's labels are cleared"
+        );
+        assert!(
+            vdev_label_read_best_config(dev2.as_ref(), PSIZE)
+                .unwrap()
+                .is_some(),
+            "the new leg carries the pool identity"
+        );
+        assert_eq!(spa.used_space(), used_before, "used space unchanged");
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Export → re-import: a two-leg mirror, the new leg in place of
+        //    the old, data intact. ────────────────────────────────
+        spa.export(false).unwrap();
+        drop(spa);
+        let imported = Spa::import(vec![
+            ("leg1".to_string(), dev1, PSIZE),
+            ("newleg".to_string(), dev2, PSIZE),
+        ])
+        .unwrap();
+        assert_eq!(imported.vdevs.len(), 4, "mirror + two legs after re-import");
+        assert!(matches!(imported.vdevs[1].kind, VdevKind::Mirror));
+        assert_eq!(
+            imported.vdevs[1].children.len(),
+            2,
+            "two legs after re-import"
+        );
+        assert_eq!(
+            imported.used_space(),
+            used_before,
+            "data intact after re-import"
+        );
+        assert!(
+            imported.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_replace_refuses_unknown_and_in_use() {
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        // An unknown old path is a target miss (C EINVAL).
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        assert_eq!(
+            spa.vdev_replace(
+                "nope",
+                ("x".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+                &FixedTime(T1),
+            ),
+            Err(Error::InvalidArgument),
+            "an unknown old path is a target miss (C EINVAL)"
+        );
+
+        // Reusing the pool's own device as the "new" one is refused (C EBUSY
+        // duplicate).
+        assert_eq!(
+            spa.vdev_replace(
+                "tank0",
+                ("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE),
+                &FixedTime(T1),
+            ),
+            Err(Error::AlreadyExists),
+            "the new device is already in the pool (C EBUSY)"
+        );
+
+        // A new device that already carries a pool label is refused (C EBUSY
+        // in-use).
+        let dev2 = dev_arc(MemDevice::new(PSIZE));
+        Spa::create(
+            "other",
+            vec![("other0".to_string(), VdevKind::Disk, dev2.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.vdev_replace(
+                "tank0",
+                ("other0".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
+                &FixedTime(T1),
+            ),
+            Err(Error::AlreadyExists),
+            "the new device already carries a pool label (C EBUSY)"
+        );
+    }
+
+    #[test]
+    fn vdev_split_makes_two_independent_pools() {
+        // A two-leg mirror pool with data.
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![
+                ("leg0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE),
+                ("leg1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+        let used_before = spa.used_space();
+
+        // Split the mirror into two pools: "tank" keeps leg0; "tank2" gets
+        // leg1 (a fresh guid derived from its name, as `create` does).
+        let leg = spa.vdev_split("tank2", &FixedTime(T1)).unwrap();
+        assert_eq!(
+            leg.as_str(),
+            "leg1",
+            "the second leg (config order) goes to the new pool"
+        );
+
+        // The original pool is now a single disk (leg0), identity kept.
+        assert_eq!(spa.vdevs.len(), 2, "root + single top after split");
+        assert!(
+            matches!(spa.vdevs[1].kind, VdevKind::Disk),
+            "the top is a disk again"
+        );
+        assert_eq!(
+            spa.vdevs[1].path.as_deref(),
+            Some("leg0"),
+            "leg0 is the survivor"
+        );
+        assert_eq!(spa.name, "tank");
+        assert_eq!(
+            spa.guid,
+            guid_from_seed("tank", 0),
+            "the original guid is unchanged"
+        );
+
+        // The split leg's labels now carry the NEW pool's identity: the new
+        // name, the new guid, and a single-disk tree.
+        let new_config = vdev_label_read_best_config(dev1.as_ref(), PSIZE)
+            .unwrap()
+            .expect("leg1 carries a config");
+        assert_eq!(new_config.get_string("name"), Some("tank2"));
+        assert_eq!(
+            new_config.get_u64("pool_guid"),
+            Some(guid_from_seed("tank2", 0))
+        );
+
+        // The pool's data is unchanged (the leg was a full replica).
+        assert_eq!(spa.used_space(), used_before, "used space unchanged");
+        assert!(
+            spa.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives"
+        );
+
+        // ── Re-import: both pools independently, data intact ─────────
+        spa.export(false).unwrap();
+        let imported = Spa::import(vec![("leg0".to_string(), dev0, PSIZE)]).unwrap();
+        assert_eq!(imported.name, "tank");
+        assert_eq!(imported.guid, guid_from_seed("tank", 0));
+        assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
+        assert_eq!(
+            imported.vdevs[1].path.as_deref(),
+            Some("leg0"),
+            "leg0 survives"
+        );
+        assert_eq!(imported.used_space(), used_before, "data intact");
+        assert!(
+            imported.dsl().dataset_by_name("tank/data").is_some(),
+            "the dataset survives re-import"
+        );
+
+        let imported2 = Spa::import(vec![("leg1".to_string(), dev1, PSIZE)]).unwrap();
+        assert_eq!(imported2.name, "tank2");
+        assert_eq!(
+            imported2.guid,
+            guid_from_seed("tank2", 0),
+            "the new pool has its own guid"
+        );
+        assert_eq!(imported2.vdevs.len(), 2, "single top after re-import");
+        assert_eq!(
+            imported2.vdevs[1].path.as_deref(),
+            Some("leg1"),
+            "leg1 survives as the new pool's disk"
+        );
+        assert_eq!(imported2.used_space(), used_before, "data intact");
+        // The new pool addresses its datasets under its own name: the
+        // on-disk child map stores segments, and open rebuilds the full
+        // name as `{pool_name}/{segments}` (the original pool's "tank/data"
+        // re-surfaces here as "tank2/data").
+        assert!(
+            imported2.dsl().dataset_by_name("tank2/data").is_some(),
+            "the dataset survives re-import"
+        );
+    }
+
+    #[test]
+    fn vdev_split_refuses_non_two_leg() {
+        // A single-disk pool has no mirror to split (C ENOTSUP).
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(
+            spa.vdev_split("tank2", &FixedTime(T1)),
+            Err(Error::NotSupported),
+            "a single-disk top has no splitable mirror (C ENOTSUP)"
+        );
+
+        // Splitting into the pool's own name is refused (C EEXIST). Fresh
+        // devices: `dev0` still carries the first pool's labels, and
+        // `create` refuses in-use devices (C EBUSY).
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let dev2 = dev_arc(MemDevice::new(PSIZE));
+        let mut mirror = Spa::create(
+            "tank",
+            vec![
+                ("leg0".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+                ("leg1".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        assert_eq!(
+            mirror.vdev_split("tank", &FixedTime(T1)),
+            Err(Error::InvalidArgument),
+            "the new pool name must be a fresh name"
         );
     }
 

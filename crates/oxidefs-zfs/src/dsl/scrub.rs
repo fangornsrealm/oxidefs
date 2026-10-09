@@ -287,6 +287,44 @@ pub fn resilver_blocks(
     Ok(count)
 }
 
+/// Resilver the **entire** data region from a good (source) leg to a fresh
+/// (destination) leg (K7-5, the single→mirror attach): a raw physical copy
+/// of every byte in the data region (from `base` to `base + data_size`), in
+/// chunks. This is the full resilver (C `zpool attach`'s rebuild) — the new
+/// leg becomes a **complete** replica of the pool's data region, including
+/// the C MOS root (`objset_phys_t`) and the meta-dnode's dnode-array blocks
+/// (which the MOS bptree walk in [`resilver_blocks`] does not cover).
+///
+/// The copy is a raw physical byte stream (no re-compress, no checksum
+/// verification of the source — the source is a known-good leg), chunked so
+/// a large device never allocates its whole data region at once.
+///
+/// Returns the number of bytes copied.
+pub fn resilver_full_region(
+    source: &Arc<dyn BlockIo>,
+    dest: &Arc<dyn BlockIo>,
+    base: u64,
+    data_size: u64,
+) -> Result<u64, ZioError> {
+    const CHUNK: u64 = 256 * 1024; // 256 KiB bulk-I/O chunk
+    let mut copied = 0u64;
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; CHUNK as usize];
+    while offset < data_size {
+        let len = core::cmp::min(CHUNK, data_size - offset) as usize;
+        let abs_offset = base + offset;
+        source
+            .read(abs_offset, &mut buf[..len])
+            .map_err(ZioError::from_blockio_error)?;
+        dest.write(abs_offset, &buf[..len])
+            .map_err(ZioError::from_blockio_error)?;
+        offset += len as u64;
+        copied += len as u64;
+    }
+    dest.flush().map_err(ZioError::from_blockio_error)?;
+    Ok(copied)
+}
+
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {

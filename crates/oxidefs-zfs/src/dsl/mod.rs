@@ -80,7 +80,7 @@ pub use scan::{
     DSF_VISIT_DS_AGAIN, DSL_SCAN_FLAGS_MASK, POOL_SCAN_ERRORSCRUB, POOL_SCAN_FUNCS, POOL_SCAN_NONE,
     POOL_SCAN_RESILVER, POOL_SCAN_SCRUB, SCAN_PHYS_NUMINTS,
 };
-pub use scrub::{resilver_blocks, scrub_blocks, ScrubBlockOutcome};
+pub use scrub::{resilver_blocks, resilver_full_region, scrub_blocks, ScrubBlockOutcome};
 pub use synctask::null_checkfunc;
 pub use userhold::{
     busy_message, user_get_holds, user_hold, user_hold_check, user_hold_many,

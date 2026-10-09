@@ -20,6 +20,9 @@
 //! - `opool scrub`      – start a scrub / resilver
 //! - `opool add`        – add vdev(s) to an existing pool
 //! - `opool attach`     – attach a new device to an existing vdev
+//! - `opool detach`     – detach (unlabel) a leg from a mirror top (C `zpool detach`)
+//! - `opool split`      – split a mirror pool into two pools (C `zpool split`)
+//! - `opool remove`     – remove a top-level vdev and its legs (C `zpool remove`)
 //! - `opool labelclear` – zero a leaf device's four ZFS labels (C `zpool labelclear`)
 //! - `opool list`       – list active pools (C `zpool list` parity)
 //! - `opool version` / `opool get` / `opool set` – pool properties
@@ -342,6 +345,53 @@ enum Command {
 
         /// The new device to attach.
         new_device: String,
+    },
+
+    /// Replace an existing vdev with a new one (C `zpool replace`): the
+    /// pool's single disk is swapped, or a mirror leg is replaced — the new
+    /// leg is resilvered from the old one, which is then unlabelled and
+    /// freed (the pool's data survives the swap).
+    Replace {
+        /// Pool name.
+        name: String,
+
+        /// The existing vdev to replace (device path).
+        old_device: String,
+
+        /// The new device to replace it with.
+        new_device: String,
+    },
+
+    /// Split a pool's two-leg mirror into two independent single-disk pools
+    /// (C `zpool split`): the pool keeps its first leg and its identity;
+    /// the second leg becomes a fresh pool (`new_pool`) over the same data.
+    Split {
+        /// Pool name.
+        name: String,
+
+        /// The new pool's name (must be a fresh name).
+        new_pool: String,
+    },
+
+    /// Detach a leg from the pool's mirror top (C `zpool detach`): the leg
+    /// is unlabelled and freed, and a two-leg mirror collapses back to a
+    /// single disk.
+    Detach {
+        /// Pool name.
+        name: String,
+
+        /// The leg to detach (device path).
+        leg: String,
+    },
+
+    /// Remove a top-level vdev (and its legs) from the pool (C
+    /// `zpool remove`): the freed leaves are unlabelled and left.
+    Remove {
+        /// Pool name.
+        name: String,
+
+        /// The vdev to remove (device path; a leg resolves to its top).
+        vdev: String,
     },
 
     /// Zero the four ZFS labels of a leaf device so it can host a fresh pool
@@ -725,6 +775,14 @@ fn run(cli: &Cli) -> Result<()> {
             target,
             new_device,
         } => vdev::cmd_attach(name, target, new_device),
+        Command::Replace {
+            name,
+            old_device,
+            new_device,
+        } => vdev::cmd_replace(name, &old_device, &new_device),
+        Command::Split { name, new_pool } => vdev::cmd_split(name, &new_pool),
+        Command::Detach { name, leg } => vdev::cmd_detach(name, &leg),
+        Command::Remove { name, vdev } => vdev::cmd_remove(name, &vdev),
         Command::LabelClear { device } => labelclear::cmd_labelclear(device),
         Command::List { names } => list::cmd_list(names, cli.json, cli.mount.as_deref()),
         // ── Phase B: nine thin `zpool` parity commands ──────────────────────

@@ -244,7 +244,7 @@ The main MVP feature surface. Order follows the K4 → K5 → K6 → K7 gate cha
 |---|---------|------|--------|------------------------|---------------------|---------|
 | P2.22 | **Phase A — 14 missing `IocCmd` variants** (`PoolCheckpoint`, `PoolDiscardCheckpoint`, `PoolInitialize`, `PoolTrim`, `PoolPrefetch`, `PoolReguid`, `PoolReopen`, `PoolSync`, `PoolWait`, `PoolCondense`, `PoolDdtPrune`, `VdevSplit`, `Clear`, `ErrorLog`) | cli/ioctl | ✅ done | "Must come **before Phases B–G**" | **unblocks** B–G | 80 |
 | P2.23 | **Phase B — `version` / `get` / `set` / `online` / `offline` / `clear` / `reopen` / `reguid` / `sync`** | cli | ✅ done | Phase B | Phase A (for new IocCmds) | 80 |
-| P2.24 | **Phase C — `add` / `remove` / `attach` / `detach` / `replace` / `labelclear` / `split`** (mirror-only; `-R` import out of scope) | cli | partial — `add`/`attach`/`labelclear` ✅ (engine commands; `labelclear` zeroes the 4 label sectors, verified); `remove`/`detach`/`replace`/`split` still need engine `Spa` verbs | Phase C | Phase A; `remove`/`detach`/`replace`/`split` need engine | 80 |
+| P2.24 | **Phase C — `add` / `remove` / `attach` / `detach` / `replace` / `labelclear` / `split`** (mirror-only; `-R` import out of scope) | cli | ✅ done (all 7: `add`/`remove`/`attach`/`detach`/`replace`/`labelclear`/`split` — engine `Spa` verbs + CLI `cmd_*`; `detach` collapses a 2-leg mirror to one disk; `remove` drops an added top, renumbers later tops, frees the leaves' labels; `replace` swaps a mirror leg in place; `split` carves leg[1] of a 2-leg mirror into a new pool (fresh name/guid, `ub_rootbp` re-stamped from the post-detach MOS root) — all survive export→re-import; unit + bridge + CLI integration verified) | Phase C | Phase A | 80 |
 | P2.25 | **Phase D — scrub flags / `resilver` / `trim` / `initialize` / `condense` / `prefetch` / `ddtprune`** | cli | ✅ done (CLI verbs + wire descriptor; engine `PoolTrim`/`PoolInitialize`/`PoolCondense`/`PoolPrefetch`/`PoolDdtPrune` still `NotSupported`) | Phase D | Phase A | 80 |
 | P2.26 | **Phase E — `iostat` / `status` flags / `list` flags / `events` / `wait`** | cli | partial — `wait` ✅ (CLI verb + wire descriptor; engine `PoolWait` still `NotSupported`); `iostat` / `events` / `status`+`list` flags still missing | Phase E | Phase A; `events -f` blocked by absent kernel event-stream fd | 80 |
 | P2.27 | **Phase F — `checkpoint` (incl. `-d` discard / `-w` wait) / `upgrade` / `history`** | cli | ✅ done (CLI verbs + wire descriptor; engine `PoolCheckpoint`/`PoolDiscardCheckpoint`/`PoolUpgrade`/`PoolGetHistory` still `NotSupported`) | Phase F | Phase A | 80 |
@@ -433,7 +433,7 @@ feature** — they are the substrate the P0–P4 items build on:
 - **Post-2026-10-07 completions** (verified against code on 2026-10-08, now
   marked `✅ done` inline above): P0.1, P0.3–P0.6, P0.9–P0.11 · P1.1,
   P1.4–P1.6, P1.9, P1.16 · P1.21, P1.23, P1.25–P1.27 · P1.30–P1.33,
-  P1.37–P1.43, P1.49 · P2.8, P2.10, P2.18, P2.20 · P2.22–P2.23, P2.25,
+  P1.37–P1.43, P1.49 · P2.8, P2.10, P2.18, P2.20 · P2.22–P2.24, P2.25,
   P2.27–P2.28, P2.36–P2.37, P2.40, P2.43, P2.45 · P3.12, P3.14–P3.15, P3.23,
   P3.25.
 

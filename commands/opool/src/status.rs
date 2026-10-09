@@ -10,7 +10,7 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_STATS};
 use oxidefs_user::pool::{render_pool_status, VDEV_STATE_HEALTHY, VS_STATE};
 use oxidefs_user::{pool_names, Nvlist, PoolStatus};
 
-use crate::common::{CommandDescriptor, dispatch_via_fuse, engine_mode};
+use crate::common::{dispatch_via_fuse, engine_mode, CommandDescriptor};
 use crate::probe::probe_dispatch;
 
 /// `zpool status` parity handler: byte-identical output to `zpool status`
@@ -214,5 +214,4 @@ mod tests {
         let pct = stats.utilization_percent();
         assert_eq!(pct, 25);
     }
-
 }

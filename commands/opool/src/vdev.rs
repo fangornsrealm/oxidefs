@@ -1,4 +1,6 @@
-//! `opool add` / `opool attach` (C `zpool add` / `zpool attach`).
+//! `opool add` / `opool attach` / `opool replace` / `opool detach` /
+//! `opool split` / `opool remove` (C `zpool add` / `zpool attach` /
+//! `zpool replace` / `zpool detach` / `zpool split` / `zpool remove`).
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +53,110 @@ pub(crate) fn cmd_attach(name: &str, target: &str, new_device: &str) -> Result<(
     // re-opens it (cross-invocation persistence for C `zpool attach`).
     oxidefs_fuse::spa_engine::spa_register_device(&root, name, Path::new(new_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
+    Ok(())
+}
+
+/// `opool replace` (C `zpool replace`): replace `old_device` with
+/// `new_device` via `SpaPool::replace` in engine mode — the pool's single
+/// disk is swapped, or a mirror leg is replaced; the new leg is resilvered
+/// from the old one, which is then unlabelled and freed.
+pub(crate) fn cmd_replace(name: &str, old_device: &str, new_device: &str) -> Result<()> {
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    if !engine_mode() {
+        bail!("opool replace requires the engine mode (set OFS_ROOT)");
+    }
+    let root = oxidefs_fuse::engine::default_root();
+    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
+    pool.replace(Path::new(old_device), Path::new(new_device))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
+    // Record the new leg in the registry and drop the freed old leg, so a
+    // *subsequent* `opool status` re-imports the pool with exactly the
+    // surviving devices (cross-invocation persistence for C `zpool
+    // replace`).
+    oxidefs_fuse::spa_engine::spa_register_device(&root, name, Path::new(new_device))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
+    oxidefs_fuse::spa_engine::spa_unregister_device(&root, name, Path::new(old_device))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
+    Ok(())
+}
+
+/// `opool detach` (C `zpool detach`): detach `leg` from the pool's mirror
+/// top via `SpaPool::detach` in engine mode — a two-leg mirror collapses
+/// back to a single disk, and the freed leg's labels are cleared.
+pub(crate) fn cmd_detach(name: &str, leg: &str) -> Result<()> {
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    if !engine_mode() {
+        bail!("opool detach requires the engine mode (set OFS_ROOT)");
+    }
+    let root = oxidefs_fuse::engine::default_root();
+    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
+    pool.detach(Path::new(leg))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
+    // Drop the freed leg from the registry so a *subsequent* `opool status`
+    // re-imports the pool without it (cross-invocation persistence for C
+    // `zpool detach`).
+    oxidefs_fuse::spa_engine::spa_unregister_device(&root, name, Path::new(leg))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
+    Ok(())
+}
+
+/// `opool split` (C `zpool split`): split a pool's two-leg mirror into two
+/// independent single-disk pools — the pool keeps its first leg and its
+/// identity (name, guid); the second leg becomes a fresh pool `new_pool`
+/// over the same data.
+pub(crate) fn cmd_split(name: &str, new_pool: &str) -> Result<()> {
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    PoolConfig::validate_name(new_pool)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{new_pool}': {e}"))?;
+    if !engine_mode() {
+        bail!("opool split requires the engine mode (set OFS_ROOT)");
+    }
+    let root = oxidefs_fuse::engine::default_root();
+    // The new pool name must be fresh (C `zpool split` EEXIST) — checked
+    // before any engine mutation.
+    if oxidefs_fuse::spa_engine::spa_pool_exists(&root, new_pool) {
+        bail!("opool split: pool '{new_pool}' already exists");
+    }
+    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
+    let leg = pool
+        .split(new_pool)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
+    // Move the split leg from `name` to `new_pool` in the registry, so a
+    // *subsequent* `opool status` of either pool re-imports it over exactly
+    // its own device (cross-invocation persistence for C `zpool split`).
+    oxidefs_fuse::spa_engine::spa_split_registry(&root, name, new_pool, Path::new(&leg))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
+    Ok(())
+}
+
+/// `opool remove` (C `zpool remove`): remove a top-level vdev (and its
+/// legs) from the pool via `SpaPool::remove` in engine mode — the freed
+/// leaves' labels are cleared (the devices are freed).
+pub(crate) fn cmd_remove(name: &str, vdev: &str) -> Result<()> {
+    PoolConfig::validate_name(name)
+        .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    if !engine_mode() {
+        bail!("opool remove requires the engine mode (set OFS_ROOT)");
+    }
+    let root = oxidefs_fuse::engine::default_root();
+    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
+    let removed = pool
+        .remove(Path::new(vdev))
+        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
+    // Drop the freed leaves from the registry so a *subsequent* `opool
+    // status` re-imports the pool without them (cross-invocation persistence
+    // for C `zpool remove`).
+    for leaf in &removed {
+        oxidefs_fuse::spa_engine::spa_unregister_device(&root, name, Path::new(leaf))
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
+    }
     Ok(())
 }
 
@@ -129,5 +235,4 @@ mod tests {
         let got = parse_add_vdevs(&["mirror".to_string(), "mirror".to_string()]);
         assert_eq!(got, vec!["mirror".to_string()]);
     }
-
 }
