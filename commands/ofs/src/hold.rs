@@ -30,15 +30,25 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
         std::process::exit(2);
     }
     validate_dataset_name(dataset)?;
+    // C `zfs_do_hold_rele_impl`: `strchr(path, '@')` is checked BEFORE any
+    // pool/dataset open (probed, zfs 2.4.4: the rule fires even for a
+    // missing pool) — a non-snapshot name is `'<name>' is not a snapshot`
+    // (rc 1, no usage).
+    let head = dataset.split_once('@').map(|(h, _)| h).unwrap_or(dataset);
+    if !dataset.contains('@') {
+        eprintln!("'{dataset}' is not a snapshot");
+        std::process::exit(1);
+    }
     let root = oxidefs_fuse::engine::default_root();
-    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    // The pool is the HEAD's first component (C `zfs_open(parent)` — the
+    // `@tag` suffix is stripped before the open).
+    let pool_name = head.split('/').next().unwrap_or(head);
     let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(pool) => pool,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                oxidefs_fuse::engine::error_message("hold", dataset, &e)
-            );
+        Err(_) => {
+            // C `zfs_open(parent)` failure (probed, zfs 2.4.4): the head —
+            // not the snapshot — is named.
+            eprintln!("cannot open '{head}': dataset does not exist");
             std::process::exit(1);
         }
     };
@@ -55,13 +65,38 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
         } else if recursive {
             hold_recursive_error(&pool, dataset, tag, &e)
         } else {
-            oxidefs_fuse::engine::error_message("hold", dataset, &e)
+            hold_error(&pool, dataset, &e)
         };
         eprintln!("{msg}");
         std::process::exit(1);
     }
     // C `zfs hold`: silent on success.
     Ok(())
+}
+
+/// C `zfs hold` (non-recursive) error wording (C `zfs_hold` /
+/// `zfs_hold_nvl`): a tag already held reads `cannot hold snapshot
+/// '<name>': tag already exists on this dataset` (C `EZFS_REFTAG_HOLD`);
+/// a missing snapshot reads the head itself when it is gone (`cannot open
+/// '<head>': dataset does not exist` — the `@tag` suffix is *not* in the
+/// reported name), or `cannot hold snapshot '<name>': dataset does not
+/// exist` when the head exists but no `@<tag>` (C `zfs_hold`'s empty
+/// collection, ENOENT).
+fn hold_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> String {
+    match e {
+        Error::AlreadyExists => {
+            format!("cannot hold snapshot '{dataset}': tag already exists on this dataset")
+        }
+        Error::DatasetNotFound => {
+            let head = dataset.split_once('@').map(|(h, _)| h).unwrap_or(dataset);
+            if pool.dataset(head).is_none() {
+                format!("cannot open '{head}': dataset does not exist")
+            } else {
+                format!("cannot hold snapshot '{dataset}': dataset does not exist")
+            }
+        }
+        other => oxidefs_fuse::engine::error_message("hold", dataset, other),
+    }
 }
 
 /// K5 §8 D12 — the recursive-hold error text (C `zfs hold -r` /

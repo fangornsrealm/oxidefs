@@ -19,15 +19,23 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
         std::process::exit(1);
     }
     validate_dataset_name(dataset)?;
+    // C `zfs_do_hold_rele_impl`: the `strchr(path, '@')` check precedes any
+    // pool/dataset open (probed, zfs 2.4.4: fires even for a missing pool).
+    let head = dataset.split_once('@').map(|(h, _)| h).unwrap_or(dataset);
+    if !dataset.contains('@') {
+        eprintln!("'{dataset}' is not a snapshot");
+        std::process::exit(1);
+    }
     let root = oxidefs_fuse::engine::default_root();
-    let pool_name = dataset.split('/').next().unwrap_or(dataset);
+    // The pool is the HEAD's first component (C `zfs_open(parent)` — the
+    // `@tag` suffix is stripped before the open).
+    let pool_name = head.split('/').next().unwrap_or(head);
     let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(pool) => pool,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                oxidefs_fuse::engine::error_message("release", dataset, &e)
-            );
+        Err(_) => {
+            // C `zfs_open(parent)` failure (probed, zfs 2.4.4): the head —
+            // not the snapshot — is named.
+            eprintln!("cannot open '{head}': dataset does not exist");
             std::process::exit(1);
         }
     };
@@ -39,17 +47,38 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
     if let Err(e) = result {
         let msg = if recursive {
             release_recursive_error(&pool, dataset, &e)
-        } else if matches!(e, Error::NotFound) {
-            // The dataset exists but the tag is not held (C `zfs release`).
-            format!("cannot release '{dataset}@{tag}': hold does not exist")
         } else {
-            oxidefs_fuse::engine::error_message("release", dataset, &e)
+            release_error(&pool, dataset, &e)
         };
         eprintln!("{msg}");
         std::process::exit(1);
     }
     // C `zfs release`: silent on success.
     Ok(())
+}
+
+/// C `zfs release` (non-recursive) error wording (C `zfs_release`): a
+/// missing snapshot reads `cannot release hold from snapshot '<name>':
+/// dataset does not exist` (C ENOENT; the head itself is named when it is
+/// gone — `cannot open '<head>': dataset does not exist`), and a head that
+/// exists but does not carry the tag reads `cannot release hold from
+/// snapshot '<name>': no such tag on this dataset` (C ESRCH →
+/// `EZFS_REFTAG_RELE`).
+fn release_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> String {
+    match e {
+        Error::NotFound => {
+            format!("cannot release hold from snapshot '{dataset}': no such tag on this dataset")
+        }
+        Error::DatasetNotFound => {
+            let head = dataset.split_once('@').map(|(h, _)| h).unwrap_or(dataset);
+            if pool.dataset(head).is_none() {
+                format!("cannot open '{head}': dataset does not exist")
+            } else {
+                format!("cannot release hold from snapshot '{dataset}': dataset does not exist")
+            }
+        }
+        other => oxidefs_fuse::engine::error_message("release", dataset, other),
+    }
 }
 
 /// K5 §8 D13 — the recursive-release error text (C `zfs release -r`).
