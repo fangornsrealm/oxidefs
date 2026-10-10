@@ -106,7 +106,7 @@ blocker", and "PREREQUISITE, not the tail".
 | P0.5 | **On-disk metaslab space map** — `space_map_t` + `space_reftree`; was in-memory only (`Metaslab::sync` a no-op — the DMU layer now persists space maps on commit) | spa/metaslab | ✅ done | SPA §13.1 **#2**; "the **biggest single blocker** to writing data and reading it back across a restart" | needs DMU/ZAP (L4/L5); **unblocks** pool restart/import | 32 §13.1 #2, §13.3 |
 | P0.6 | **K8a — persist a ZFS-format MOS + set `ub_rootbp`** (Steps 1–5: MOS meta dnode obj 0, pool-state/config/metaslab ZAPs, MOS on every txg commit, import read path, close K2 gate-3 panic) | pool/on-disk | ✅ done | "a **PREREQUISITE, not the tail**"; "must be merged **BEFORE K3 cross-backend import & before I01/I02**"; builds on K0+K2 only | **Unblocks** I01/I02, P06 reverse import, all cross-backend send/recv (X), K6-12 | 41 §2; 02 item 6; 30 gate-3 |
 | P0.7 | **ZAP (L5)** — create/leaf/micro dictionary, fat-leaf overflow, cursors, name normalization — normalization completed 2026-10-10 (see P1.12) | zap | ✅ done | "Prerequisite for `sa` overflow and Layer 7 (dataset names, pool config)" | needs D1, D3; **unblocks** sa, DSL, pool config | 34 §8.3 E2; 39 step 5; 35 |
-| P0.8 | **`sa` (attribute engine)** — `sa_setup` / `sa_handle_get` / `sa_attr_op` / `sa_resize_spill` / `sa_byteswap`; **no `oxidefs-zfs::sa` module exists** | dmu/sa | missing | "Without `sa`, K4 D02/D03 (dataset get/set) and K4 D04 (znode metadata) **cannot work**" | needs ZAP (L5); **unblocks** K4 get/set/znode, ZPL ACL/xattr | 34 §8.3 E1 |
+| P0.8 | **`sa` (attribute engine)** — `sa_setup` / `sa_handle_get` / `sa_lookup` / `sa_update` / `sa_remove` / `sa_byteswap`; the `oxidefs-zfs::sa` module (`sa/abi.rs`, `sa/core.rs`, `sa/mod.rs`) now builds the per-region bonus+spill layouts, registers attrs, persists the master ZAP (registry + layouts), reads/writes attrs, and byteswaps — with a test suite (17 tests) covering the ZNODE legacy round-trip, the dedicated-SA bonus + byteswap, and the spill path | dmu/sa | ✅ done (2026-10-10) | "Without `sa`, K4 D02/D03 (dataset get/set) and K4 D04 (znode metadata) **cannot work**" | needs ZAP (L5); **unblocks** K4 get/set/znode, ZPL ACL/xattr | 34 §8.3 E1; `oxidefs/crates/oxidefs-zfs/src/sa/` |
 | P0.9 | **ZIL (L6)** — intent-log commit/replay, `Replay` vector table — "needed for `fsync`/`O_SYNC` correctness (K4)" — commit/replay + Replay vector table built, driven from dataset sync | zil | ✅ done | 39 build step 6; E3 | needs C2, D3; **unblocks** K4 D04 sync, ZPL durability | 34 §8.3 E3; 39 §1/§2 |
 | P0.10 | **DSL (L7)** — pool/dataset/dir/prop/sync/deadlist/bookmark/userhold — "K4 D01–D03, K5, K6 all dispatch through DSL" — pool/dataset/dir/prop/sync/deadlist/bookmark/userhold built | dsl | ✅ done | 39 build step 8; E4 | needs sa, ZAP, ZIL, D1, D3; **unblocks** K4/K5/K6 | 34 §8.3 E4; 39 §2 |
 | P0.11 | **ARC wiring** — write-back + `dmu_tx` dirty-buffer/commit-ordering; ARC as the read/write target of DMU `dbuf` (ARC is now the DMU dbuf read/write target) | arc/dmu | ✅ done | "blocked on Layers 4/5/7"; "critical path is Layer 4 → Layer 5 → Layer 7" | needs DMU, ZAP, DSL | 33 §0.3, §0.4 |
@@ -420,8 +420,9 @@ feature** — they are the substrate the P0–P4 items build on:
   target (P0.11 ✅), not merely standalone.
 - **DMU (L4)**: dbuf/dnode/bptree/tx/objset MVP (C1/C5 done, N-level B-tree)
   + real 4096 B `ObjsetPhys` header (P0.2 ✅ at the DSL/MOS level);
-  ZAP + ZIL + DSL now built (P0.7 partial, P0.9 ✅, P0.10 ✅); `sa` **not
-  started** (P0.8 — still the key gap).
+  ZAP + ZIL + DSL now built (P0.7 partial, P0.9 ✅, P0.10 ✅); `sa`
+  attribute engine now built (P0.8 ✅ — bonus+spill layouts, attr register,
+  read/write, byteswap; 17 tests).
 - **ZVOL (L9)**: core create/open/read/write — *no block-device I/O surface*.
 - **VDEV-1** (missing/hole tightening) ✅ and **VDEV-6** (log/cache/top/indirect
   type-string parity refusal) ✅.

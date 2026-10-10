@@ -47,6 +47,7 @@ pub mod dsl;
 pub mod io;
 pub mod metaslab;
 pub mod resume;
+pub mod sa;
 pub mod spa;
 pub mod txg;
 pub mod vdev;
@@ -97,5 +98,6 @@ pub use io::{
     zio_read_phys, zio_rewrite, zio_root, zio_subblock, zio_write, zio_write_override,
     zio_write_phys, BlkPtr, Dva, Zio, ZioBuf, ZioDedup, ZioEck, ZioProp,
 };
+pub use sa::{sa_hdrsize, SaAttrReg, SaBswapType, SaHandle, SaOs};
 pub use spa::Spa;
 pub use zvol::{Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};

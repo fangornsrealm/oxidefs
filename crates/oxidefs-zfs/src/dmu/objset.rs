@@ -221,8 +221,14 @@ impl Objset {
         if self.dnodes.contains_key(&objid) {
             return Err(Error::AlreadyExists);
         }
-        // The bonus / type pairing (a bonus exists iff a type names it).
-        let paired = bonus.is_empty() == (bonustype == ot::NONE);
+        // The bonus / type pairing (the C `dnode_allocate` ASSERT, mirrored in
+        // `Dnode::validate_attributes`): `NONE` and `SA` carry an **empty**
+        // bonus at allocation (a `DMU_OT_SA` object is created empty and the SA
+        // engine grows its bonus); every other bonus type carries a non-empty
+        // one.
+        let paired = (bonustype == ot::NONE && bonus.is_empty())
+            || (bonustype == ot::SA && bonus.is_empty())
+            || (bonustype != ot::NONE && bonustype != ot::SA && !bonus.is_empty());
         if !paired {
             return Err(Error::InvalidArgument);
         }
@@ -770,6 +776,42 @@ impl Objset {
         // Durable: the dnode record (bonus) is the commit point — the
         // crash-consistent order (the body blocks, if any, are written
         // before the caller invokes this).
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
+    }
+
+    /// Resize the bonus region (C `dmu_set_bonus` → `dnode_setbonuslen`): set
+    /// the used bonus length to `len` (a grow or shrink), zeroing the dropped
+    /// tail on a shrink. The SA engine calls this before [`Self::set_bonus`]
+    /// to size a dedicated `DMU_OT_SA` object's bonus (created empty, per the
+    /// C `dnode_allocate` pairing assertion) to fit its attributes.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - [`Error::InvalidArgument`] — `len` exceeds the bonus region
+    ///   ([`crate::dmu::phys::DN_OLD_MAX_BONUSLEN`]);
+    /// - the mapped ZIO error on a write failure.
+    pub fn set_bonuslen(
+        &mut self,
+        objid: u64,
+        len: u16,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self.dnodes.get(&objid).expect("dnode present").clone();
+        dn.set_bonuslen(len)?;
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
         self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
