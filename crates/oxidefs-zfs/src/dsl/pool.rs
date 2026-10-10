@@ -2641,7 +2641,10 @@ impl DslPool {
         if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
             return Err(Error::InvalidArgument);
         }
-        if name == self.name || name.starts_with(&format!("{}/", self.name)) {
+        if name == self.name
+            || name.starts_with(&format!("{}/", self.name))
+            || name.starts_with(&format!("{}@", self.name))
+        {
             return Ok(name.to_string());
         }
         Ok(format!("{}/{}", self.name, name))

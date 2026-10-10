@@ -619,6 +619,25 @@ Implementation notes:
    - **D04** mount/unmount + I/O: `mount`; write 4 KiB + sparse + rename + rm + mkdir; `umount`; md5 match.
    - **D05** dataset rename: `ofs rename tank/data tank/data2`; `ofs list` shows new name; old name → ENOENT; snapshot rename `ofs rename tank/data@snap1 tank/data@snap2` updates the tag; cross-dataset snap rename → EXDEV.
    - **D06** property set/get/inherit: `ofs set tank/data quota=1G`; `ofs get tank/data quota` → `1G local`; `ofs get tank/data recordsize` → `128K default`; `ofs inherit tank/data quota` → value falls to inherited/default; `ofs set tank/data com.sun.test=hello` (user prop); `ofs get -o name,property,value,source -r tank` normalized diff vs `zfs get`.
+     **Status (2026-10-10): ✅ DONE (the `get`/`set` surface —
+     `46_PLAN_ofs_get_set.md`).** The full C `zfs get` option set
+     (`-r -H -p -j --json-int -d -o -t -s`, multiple datasets, the
+     comma-list property surface) plus `zfs set`'s gate order and error
+     wordings are implemented in `commands/ofs/src/get_set/` and pinned
+     byte-for-byte against OpenZFS 2.4.4 by
+     `commands/ofs/tests/properties.rs` + `commands/ofs/tests/get_full.rs`
+     (14 end-to-end suites: C output, error wordings, rc, validation
+     order). The `props` surface is C's — `get <property[,...]>` is the
+     FIRST positional (the D06 prose's `get tank/data quota` is shorthand;
+     the authoritative order is `get_usage.txt`/C). Documented
+     deviations: `-o all` selects the four columns (`received` is C's
+     fifth, out of scope — K6 — and rejected like any unknown field);
+     `-s none` selects the source-`-` (derived) rows; integer values
+     render in the literal form (C's default is a nicenum, e.g. `128K`;
+     `-p` is accepted as a no-op); the JSON `inherited` source carries
+     `data: "-"`; `bookmark` is accepted but selects nothing. Still open
+     in the full D06 gate: `ofs inherit` and user properties
+     (`com.sun.*`) — outside the get/set surface.
    - **D07** holds list: `ofs hold tank/data@snap1`; `ofs holds tank/data` shows the tag; `ofs holds -r tank/data` shows all snapshot holds; `ofs release` clears it.
    - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
    - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.

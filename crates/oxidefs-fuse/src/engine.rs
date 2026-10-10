@@ -399,6 +399,19 @@ impl Pool {
             .and_then(|full| self.pool.dataset_by_name(&full))
     }
 
+    /// The dataset's creation txg (C `zfs get createtxg`; a dataset-level
+    /// field in C `zfs get -j`'s per-dataset object).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    pub fn create_txg(&self, name: &str) -> OxideResult<u64> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let ds = self.pool.dataset(dsobj).expect("resolved above");
+        Ok(ds.ds.ds_creation_txg)
+    }
+
     // -- send / receive (K6-10, C `zfs send` / `zfs receive`) -------------
 
     /// `zfs send` driver (C `libzfs_sendrecv`'s send path): mount the dataset
@@ -1293,8 +1306,8 @@ pub struct PropertyRow {
     /// The effective value, rendered (C `ZPROP_VALUE`; literal form for the
     /// MVP — C `zfs get -p`).
     pub value: String,
-    /// The value source (C `ZPROP_SOURCE`: `default` / `local` / `inherited`
-    /// / `received` / `temporary`).
+    /// The value source (C `ZPROP_SOURCE`: `-` / `default` / `local` /
+    /// `inherited` / `received` / `temporary`).
     pub source: String,
 }
 
@@ -1309,12 +1322,21 @@ fn render_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<String> 
 }
 
 /// The source of a property's value (C `zfs get`'s SOURCE column): a stored
-/// record reports its [`DslPropSource`]; a derived or default-resolved value
-/// reports `default` (the MVP has no parent chain to inherit from).
+/// record reports its [`DslPropSource`]; a derived property (no record
+/// possible) reports `-` (C `ZPROP_SRC_NONE` — probed: `zfs get type pb`
+/// shows `SOURCE = -`, and `-s none` selects exactly these rows); a stored
+/// property at its default reports `default` (the MVP has no parent chain to
+/// inherit from).
 fn prop_source(ds: &DslDataset, prop: &str) -> String {
     match ds.props.record(prop) {
         Some(rec) => source_to_string(rec.source),
-        None => "default".to_string(),
+        None => {
+            if prop_is_derived(prop) {
+                "-".to_string()
+            } else {
+                "default".to_string()
+            }
+        }
     }
 }
 
@@ -1337,6 +1359,9 @@ fn resolve_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<DslProp
     match prop {
         "type" => Ok(DslPropValue::Str(ds.prop_type().to_string())),
         "creation" => Ok(DslPropValue::Int(ds.prop_creation())),
+        // C `zfs get createtxg` — the creation txg (a ds-level field in C's
+        // JSON output too).
+        "createtxg" => Ok(DslPropValue::Int(ds.ds.ds_creation_txg)),
         "origin" => Ok(DslPropValue::Str(ds.prop_origin().to_string())),
         "used" => Ok(DslPropValue::Int(ds.prop_used())),
         "refer" => Ok(DslPropValue::Int(ds.prop_refer())),
@@ -3091,7 +3116,8 @@ mod tests {
         assert_eq!(row("compression").source, "local");
         assert_eq!(row("recordsize").value, "4096");
         assert_eq!(row("type").value, "filesystem");
-        assert_eq!(row("type").source, "default");
+        // A derived property's source is `-` (C `ZPROP_SRC_NONE`).
+        assert_eq!(row("type").source, "-");
 
         // `all` expands to every known property (C `zfs get all`).
         let all = pool

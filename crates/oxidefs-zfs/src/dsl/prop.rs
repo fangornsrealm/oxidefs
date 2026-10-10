@@ -152,6 +152,11 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         default: DslPropDefault::Int(0),
     },
     DslPropDesc {
+        name: "createtxg",
+        kind: DslPropKind::Derived,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
         name: "origin",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Str(""),

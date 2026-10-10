@@ -1,0 +1,816 @@
+//! K4 D06 full-surface end-to-end: `ofs get` with the complete C `zfs get`
+//! option set (`-r -H -p -j --json-int -d -o -t -s`, multiple datasets),
+//! byte-pinned against OpenZFS 2.4.4 (probed live, `01_PARITY.md`).
+//!
+//! The fixture (one per test, engine mode via `OFS_ROOT`):
+//!
+//! ```text
+//! tank                 (pool head, filesystem)
+//! tank/data            (compression=lz4 local; recordsize 128K default)
+//! tank/child           (all defaults)
+//! tank/disk            (volume)
+//! tank@snap1  tank/child@snap1  tank/data@snap1
+//! tank/data/deep
+//! ```
+//!
+//! `used` / `available` are the MVP engine's deterministic space accounting
+//! for this exact fixture (vdev 8 MiB); they are part of the pinned output.
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use oxidefs_core::Txg;
+use oxidefs_fuse::engine::{DslPropValue, Pool};
+
+const EXE: &str = env!("CARGO_BIN_EXE_ofs");
+const VDEV_SIZE: u64 = 8 << 20; // 8 MiB
+
+/// Run `ofs` in engine mode rooted at `dir` (stdin nulled).
+fn ofs(dir: &Path, args: &[&str]) -> Output {
+    Command::new(EXE)
+        .env("OFS_ROOT", dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap_or_else(|e| panic!("running `ofs {args:?}`: {e}"))
+}
+
+/// Build the full-surface fixture (order matters: it is the pinned
+/// accounting state).
+fn make_fixture(dir: &Path) {
+    let mut pool = Pool::create(dir, "tank", VDEV_SIZE, Txg::MINIMUM).expect("create pool");
+    pool.create_dataset("data", Txg::MINIMUM)
+        .expect("create tank/data");
+    pool.create_dataset("child", Txg::MINIMUM)
+        .expect("create tank/child");
+    pool.create_volume("disk", 1 << 20, 4096, Txg::MINIMUM)
+        .expect("create tank/disk");
+    pool.set_property(
+        "tank/data",
+        "compression",
+        DslPropValue::Str("lz4".into()),
+        Txg::MINIMUM,
+    )
+    .expect("set compression");
+    pool.snapshot("tank", "snap1", Txg::MINIMUM)
+        .expect("snapshot tank");
+    pool.snapshot("tank/child", "snap1", Txg::MINIMUM)
+        .expect("snapshot tank/child");
+    pool.snapshot("tank/data", "snap1", Txg::MINIMUM)
+        .expect("snapshot tank/data");
+    pool.create_dataset("data/deep", Txg::MINIMUM)
+        .expect("create tank/data/deep");
+}
+
+/// rc 0, empty stderr, stdout exactly `expected`.
+fn expect_ok(out: &Output, args: &[&str], expected: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected rc 0 for `ofs {args:?}`; stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "expected no stderr for `ofs {args:?}`: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "stdout for `ofs {args:?}`",
+    );
+}
+
+/// rc `code`, empty stdout, and the exact single-line C-parity stderr text.
+fn expect_fail(out: &Output, args: &[&str], code: i32, stderr_line: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "expected rc {code} for `ofs {args:?}`; stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected no stdout for `ofs {args:?}`: {:?}",
+        out.stdout
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{stderr_line}\n"),
+        "stderr for `ofs {args:?}`",
+    );
+}
+
+// ── Base table ────────────────────────────────────────────────────────────
+
+#[test]
+fn default_table() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // The C default table: `NAME PROPERTY VALUE SOURCE`, two-space
+    // separated, non-last columns left-justified to their width.
+    expect_ok(
+        &ofs(dir, &["get", "compression", "tank/data"]),
+        &["get", "compression", "tank/data"],
+        "NAME       PROPERTY     VALUE  SOURCE\n\
+         tank/data  compression  lz4    local\n",
+    );
+    // `-H` elides the header and renders rows tab-separated (C parsable
+    // mode).
+    expect_ok(
+        &ofs(dir, &["get", "-H", "compression", "tank/data"]),
+        &["get", "-H", "compression"],
+        "tank/data\tcompression\tlz4\tlocal\n",
+    );
+}
+
+#[test]
+fn property_list() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // The first positional is a comma list (C: `property[,...]`).
+    expect_ok(
+        &ofs(dir, &["get", "compression,recordsize", "tank/data"]),
+        &["get", "compression,recordsize"],
+        "NAME       PROPERTY     VALUE   SOURCE\n\
+         tank/data  compression  lz4     local\n\
+         tank/data  recordsize   131072  default\n",
+    );
+    // Duplicates collapse (C `strtok` + the zprop list).
+    expect_ok(
+        &ofs(dir, &["get", "compression,compression", "tank/data"]),
+        &["get", "compression,compression"],
+        "NAME       PROPERTY     VALUE  SOURCE\n\
+         tank/data  compression  lz4    local\n",
+    );
+}
+
+#[test]
+fn all_property_table() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // `all` = the registry in C order; derived properties carry source `-`.
+    expect_ok(
+        &ofs(dir, &["get", "all", "tank/data"]),
+        &["get", "all", "tank/data"],
+        "NAME       PROPERTY              VALUE       SOURCE\n\
+         tank/data  type                  filesystem  -\n\
+         tank/data  creation              0           -\n\
+         tank/data  createtxg             1           -\n\
+         tank/data  origin                            -\n\
+         tank/data  used                  4608        -\n\
+         tank/data  refer                 0           -\n\
+         tank/data  available             7298048     -\n\
+         tank/data  usedsnap              4608        -\n\
+         tank/data  usedrefreserv         0           -\n\
+         tank/data  usedchild             0           -\n\
+         tank/data  receive_resume_token  -           -\n\
+         tank/data  mountpoint            /data       local\n\
+         tank/data  recordsize            131072      default\n\
+         tank/data  compression           lz4         local\n\
+         tank/data  checksum              fletcher4   default\n\
+         tank/data  quota                 0           default\n\
+         tank/data  reserved              0           default\n\
+         tank/data  volsize               0           default\n\
+         tank/data  volblocksize          0           default\n",
+    );
+}
+
+// ── Columns (`-o`) and the parsable form (`-H`) ──────────────────────────
+
+#[test]
+fn column_selection() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    expect_ok(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "compression", "tank/data"],
+        ),
+        &["get", "-H", "-o", "value"],
+        "lz4\n",
+    );
+    expect_ok(
+        &ofs(
+            dir,
+            &["get", "-o", "value,source", "compression", "tank/data"],
+        ),
+        &["get", "-o", "value,source"],
+        "VALUE  SOURCE\nlz4    local\n",
+    );
+    expect_ok(
+        &ofs(
+            dir,
+            &["get", "-o", "property,source", "compression", "tank/data"],
+        ),
+        &["get", "-o", "property,source"],
+        "PROPERTY     SOURCE\ncompression  local\n",
+    );
+    // `-H` rows render tab-separated (C parsable mode), even multi-column.
+    expect_ok(
+        &ofs(
+            dir,
+            &[
+                "get",
+                "-H",
+                "-o",
+                "name,property",
+                "compression",
+                "tank/data",
+            ],
+        ),
+        &["get", "-H", "-o", "name,property"],
+        "tank/data\tcompression\n",
+    );
+    expect_ok(
+        &ofs(
+            dir,
+            &[
+                "get",
+                "-H",
+                "-o",
+                "value,source",
+                "compression",
+                "tank/data",
+            ],
+        ),
+        &["get", "-H", "-o", "value,source"],
+        "lz4\tlocal\n",
+    );
+    // `-o all` = the four default columns (documented deviation: C's fifth,
+    // `received`, is out of scope — `received` is rejected like any unknown
+    // field).
+    expect_ok(
+        &ofs(dir, &["get", "-o", "all", "compression", "tank/data"]),
+        &["get", "-o", "all"],
+        "NAME       PROPERTY     VALUE  SOURCE\n\
+         tank/data  compression  lz4    local\n",
+    );
+    // `name,value` over `all`: the header counts toward the widths.
+    expect_ok(
+        &ofs(dir, &["get", "-o", "name,value", "all", "tank/data"]),
+        &["get", "-o", "name,value", "all"],
+        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  4608\ntank/data  0\ntank/data  7298048\ntank/data  4608\ntank/data  0\ntank/data  0\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n",
+    );
+}
+
+// ── Multiple datasets ─────────────────────────────────────────────────────
+
+#[test]
+fn multi_dataset_order() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // C `zfs_compare` is a *global* order across all named datasets: the
+    // base name before `@`, non-snapshots first, then full name — the argv
+    // order is not preserved.
+    expect_ok(
+        &ofs(dir, &["get", "compression", "tank/data", "tank/child"]),
+        &["get", "compression", "tank/data", "tank/child"],
+        "NAME        PROPERTY     VALUE  SOURCE\n\
+         tank/child  compression  off    default\n\
+         tank/data   compression  lz4    local\n",
+    );
+    expect_ok(
+        &ofs(dir, &["get", "compression", "tank/data", "tank/data/deep"]),
+        &["get", "compression", "tank/data", "tank/data/deep"],
+        "NAME            PROPERTY     VALUE  SOURCE\n\
+         tank/data       compression  lz4    local\n\
+         tank/data/deep  compression  off    default\n",
+    );
+}
+
+#[test]
+fn multi_dataset_missing() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // C `zfs get`: the found rows go to stdout, the `cannot open` error to
+    // stderr, rc 1 (a single error line).
+    let out = ofs(dir, &["get", "compression", "tank/data", "tank/nope"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "NAME       PROPERTY     VALUE  SOURCE\n\
+         tank/data  compression  lz4    local\n",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "cannot open 'tank/nope': dataset does not exist\n",
+    );
+
+    // JSON mode prints no document at all when any dataset is missing.
+    let out = ofs(
+        dir,
+        &["get", "-j", "compression", "tank/child", "tank/nope"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "cannot open 'tank/nope': dataset does not exist\n",
+    );
+}
+
+// ── Recursion / depth (`-r`, `-d`) ────────────────────────────────────────
+
+#[test]
+fn recursive_pool_head() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // C order: node → its snapshots → children (deepest last, global
+    // `zfs_compare`).
+    expect_ok(
+        &ofs(dir, &["get", "-r", "compression", "tank"]),
+        &["get", "-r", "compression", "tank"],
+        "NAME              PROPERTY     VALUE  SOURCE\n\
+         tank              compression  off    default\n\
+         tank@snap1        compression  off    default\n\
+         tank/child        compression  off    default\n\
+         tank/child@snap1  compression  off    default\n\
+         tank/data         compression  lz4    local\n\
+         tank/data@snap1   compression  off    default\n\
+         tank/data/deep    compression  off    default\n\
+         tank/disk         compression  off    default\n",
+    );
+    // A mid-tree head: its snapshots, then its children.
+    expect_ok(
+        &ofs(dir, &["get", "-r", "compression", "tank/data"]),
+        &["get", "-r", "compression", "tank/data"],
+        "NAME             PROPERTY     VALUE  SOURCE\n\
+         tank/data        compression  lz4    local\n\
+         tank/data@snap1  compression  off    default\n\
+         tank/data/deep   compression  off    default\n",
+    );
+}
+
+#[test]
+fn depth_caps() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // `-d` implies `-r`; depth-0 head only.
+    expect_ok(
+        &ofs(dir, &["get", "-d", "0", "compression", "tank"]),
+        &["get", "-d", "0"],
+        "NAME  PROPERTY     VALUE  SOURCE\ntank  compression  off    default\n",
+    );
+    // Depth 1: the head + its snapshots + the children (the children's
+    // snapshots are depth 1 + snap and drop out).
+    expect_ok(
+        &ofs(dir, &["get", "-r", "-d", "1", "compression", "tank"]),
+        &["get", "-r", "-d", "1"],
+        "NAME        PROPERTY     VALUE  SOURCE\n\
+         tank        compression  off    default\n\
+         tank@snap1  compression  off    default\n\
+         tank/child  compression  off    default\n\
+         tank/data   compression  lz4    local\n\
+         tank/disk   compression  off    default\n",
+    );
+    // Depth 2: the whole fixture.
+    expect_ok(
+        &ofs(dir, &["get", "-d", "2", "compression", "tank"]),
+        &["get", "-d", "2"],
+        "NAME              PROPERTY     VALUE  SOURCE\n\
+         tank              compression  off    default\n\
+         tank@snap1        compression  off    default\n\
+         tank/child        compression  off    default\n\
+         tank/child@snap1  compression  off    default\n\
+         tank/data         compression  lz4    local\n\
+         tank/data@snap1   compression  off    default\n\
+         tank/data/deep    compression  off    default\n\
+         tank/disk         compression  off    default\n",
+    );
+}
+
+// ── Type filter (`-t`) ────────────────────────────────────────────────────
+
+#[test]
+fn type_filters() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // The head only (no `-r`): a type-matching head lists, a non-matching
+    // one prints nothing (rc 0).
+    expect_ok(
+        &ofs(dir, &["get", "-t", "fs", "compression", "tank"]),
+        &["get", "-t", "fs"],
+        "NAME  PROPERTY     VALUE  SOURCE\ntank  compression  off    default\n",
+    );
+    expect_ok(
+        &ofs(dir, &["get", "-t", "vol", "compression", "tank"]),
+        &["get", "-t", "vol"],
+        "",
+    );
+    expect_ok(
+        &ofs(dir, &["get", "-t", "vol", "compression", "tank/disk"]),
+        &["get", "-t", "vol", "compression", "tank/disk"],
+        "NAME       PROPERTY     VALUE  SOURCE\ntank/disk  compression  off    default\n",
+    );
+    expect_ok(
+        &ofs(dir, &["get", "-t", "fs", "compression", "tank/disk"]),
+        &["get", "-t", "fs", "compression", "tank/disk"],
+        "",
+    );
+    // The C special case: `-t snap` (exactly) without `-r` / `-d` forces a
+    // one-level recursion — the head's own snapshots only.
+    expect_ok(
+        &ofs(dir, &["get", "-t", "snap", "compression", "tank"]),
+        &["get", "-t", "snap"],
+        "NAME        PROPERTY     VALUE  SOURCE\n\
+         tank@snap1  compression  off    default\n",
+    );
+    // `-r` lists every snapshot in the subtree (C order).
+    expect_ok(
+        &ofs(dir, &["get", "-r", "-t", "snap", "compression", "tank"]),
+        &["get", "-r", "-t", "snap"],
+        "NAME              PROPERTY     VALUE  SOURCE\n\
+         tank@snap1        compression  off    default\n\
+         tank/child@snap1  compression  off    default\n\
+         tank/data@snap1   compression  off    default\n",
+    );
+    // An explicit `-d` wins over the special case (depth 1: the head's
+    // snapshots only).
+    expect_ok(
+        &ofs(
+            dir,
+            &["get", "-t", "snap", "-r", "-d", "1", "compression", "tank"],
+        ),
+        &["get", "-t", "snap", "-r", "-d", "1"],
+        "NAME        PROPERTY     VALUE  SOURCE\n\
+         tank@snap1  compression  off    default\n",
+    );
+    // `bookmark` is accepted (rc 0) but selects nothing (the engine has no
+    // bookmarks — documented deviation).
+    expect_ok(
+        &ofs(dir, &["get", "-t", "bookmark", "compression", "tank"]),
+        &["get", "-t", "bookmark"],
+        "",
+    );
+    // `all` matches every type.
+    expect_ok(
+        &ofs(dir, &["get", "-t", "all", "-r", "compression", "tank"]),
+        &["get", "-t", "all", "-r"],
+        "NAME              PROPERTY     VALUE  SOURCE\n\
+         tank              compression  off    default\n\
+         tank@snap1        compression  off    default\n\
+         tank/child        compression  off    default\n\
+         tank/child@snap1  compression  off    default\n\
+         tank/data         compression  lz4    local\n\
+         tank/data@snap1   compression  off    default\n\
+         tank/data/deep    compression  off    default\n\
+         tank/disk         compression  off    default\n",
+    );
+}
+
+// ── Source filter (`-s`) ──────────────────────────────────────────────────
+
+#[test]
+fn source_filters() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // `local`: the two locally-set properties (registry order).
+    expect_ok(
+        &ofs(dir, &["get", "-s", "local", "all", "tank/data"]),
+        &["get", "-s", "local"],
+        "NAME       PROPERTY     VALUE  SOURCE\ntank/data  mountpoint   /data  local\ntank/data  compression  lz4    local\n",
+    );
+    // `none` (source `-`): the derived properties.
+    expect_ok(
+        &ofs(dir, &["get", "-s", "none", "all", "tank/data"]),
+        &["get", "-s", "none"],
+        "NAME       PROPERTY              VALUE       SOURCE\n\
+         tank/data  type                  filesystem  -\n\
+         tank/data  creation              0           -\n\
+         tank/data  createtxg             1           -\n\
+         tank/data  origin                            -\n\
+         tank/data  used                  4608        -\n\
+         tank/data  refer                 0           -\n\
+         tank/data  available             7298048     -\n\
+         tank/data  usedsnap              4608        -\n\
+         tank/data  usedrefreserv         0           -\n\
+         tank/data  usedchild             0           -\n\
+         tank/data  receive_resume_token  -           -\n",
+    );
+    expect_ok(
+        &ofs(dir, &["get", "-s", "default", "all", "tank/data"]),
+        &["get", "-s", "default"],
+        "NAME       PROPERTY      VALUE      SOURCE\n\
+         tank/data  recordsize    131072     default\n\
+         tank/data  checksum      fletcher4  default\n\
+         tank/data  quota         0          default\n\
+         tank/data  reserved      0          default\n\
+         tank/data  volsize       0          default\n\
+         tank/data  volblocksize  0          default\n",
+    );
+    // A union selects every matching row (registry order; here only
+    // `mountpoint` and `compression` are local, `recordsize` is default).
+    expect_ok(
+        &ofs(dir, &["get", "-s", "local,none", "all", "tank/data"]),
+        &["get", "-s", "local,none"],
+        "NAME       PROPERTY              VALUE       SOURCE\n\
+         tank/data  type                  filesystem  -\n\
+         tank/data  creation              0           -\n\
+         tank/data  createtxg             1           -\n\
+         tank/data  origin                            -\n\
+         tank/data  used                  4608        -\n\
+         tank/data  refer                 0           -\n\
+         tank/data  available             7298048     -\n\
+         tank/data  usedsnap              4608        -\n\
+         tank/data  usedrefreserv         0           -\n\
+         tank/data  usedchild             0           -\n\
+         tank/data  receive_resume_token  -           -\n\
+         tank/data  mountpoint            /data       local\n\
+         tank/data  compression           lz4         local\n",
+    );
+    // A source filter that drops every row prints nothing (rc 0).
+    expect_ok(
+        &ofs(dir, &["get", "-s", "inherited", "all", "tank/data"]),
+        &["get", "-s", "inherited"],
+        "",
+    );
+}
+
+// ── JSON (`-j`, `--json-int`) ─────────────────────────────────────────────
+
+#[test]
+fn json_output() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    expect_ok(
+        &ofs(dir, &["get", "-j", "compression", "tank/data"]),
+        &["get", "-j", "compression"],
+        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank/data\":{\"name\":\"tank/data\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":\"1\",\"properties\":{\"compression\":{\"value\":\"lz4\",\"source\":{\"type\":\"LOCAL\",\"data\":\"-\"}}}}}}\n",
+    );
+    // `--json-int`: integer values (and `createtxg`) become JSON numbers.
+    expect_ok(
+        &ofs(dir, &["get", "-j", "--json-int", "compression,recordsize", "tank/data"]),
+        &["get", "-j", "--json-int"],
+        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank/data\":{\"name\":\"tank/data\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":1,\"properties\":{\"compression\":{\"value\":\"lz4\",\"source\":{\"type\":\"LOCAL\",\"data\":\"-\"}},\"recordsize\":{\"value\":131072,\"source\":{\"type\":\"DEFAULT\",\"data\":\"-\"}}}}}}\n",
+    );
+    // Multiple datasets: the `datasets` object in C order.
+    expect_ok(
+        &ofs(dir, &["get", "-j", "compression", "tank/child", "tank/data"]),
+        &["get", "-j", "compression", "tank/child", "tank/data"],
+        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank/child\":{\"name\":\"tank/child\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":\"1\",\"properties\":{\"compression\":{\"value\":\"off\",\"source\":{\"type\":\"DEFAULT\",\"data\":\"-\"}}}},\"tank/data\":{\"name\":\"tank/data\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":\"1\",\"properties\":{\"compression\":{\"value\":\"lz4\",\"source\":{\"type\":\"LOCAL\",\"data\":\"-\"}}}}}}\n",
+    );
+    // A snapshot: the `dataset` / `snapshot_name` keys appear after
+    // `createtxg`, the `type` is `SNAPSHOT`.
+    expect_ok(
+        &ofs(dir, &["get", "-j", "compression", "tank@snap1"]),
+        &["get", "-j", "compression", "tank@snap1"],
+        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank@snap1\":{\"name\":\"tank@snap1\",\"type\":\"SNAPSHOT\",\"pool\":\"tank\",\"createtxg\":\"1\",\"dataset\":\"tank\",\"snapshot_name\":\"snap1\",\"properties\":{\"compression\":{\"value\":\"off\",\"source\":{\"type\":\"DEFAULT\",\"data\":\"-\"}}}}}}\n",
+    );
+}
+
+// ── `-p` (literal) ────────────────────────────────────────────────────────
+
+#[test]
+fn literal_is_a_noop() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // The engine already renders the literal form (C `zfs get -p`), so `-p`
+    // is accepted without changing the output (documented deviation from C's
+    // nicenum default).
+    expect_ok(
+        &ofs(dir, &["get", "-p", "compression", "tank/data"]),
+        &["get", "-p", "compression"],
+        "NAME       PROPERTY     VALUE  SOURCE\n\
+         tank/data  compression  lz4    local\n",
+    );
+}
+
+// ── `set` nicenum values ──────────────────────────────────────────────────
+
+#[test]
+fn set_nicenum() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // `K` is a binary unit (C `zfs_nicestrtonum`: 1024).
+    let out = ofs(dir, &["set", "recordsize=4K", "tank/data"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty() && out.stderr.is_empty(),
+        "C `zfs set` is silent on success"
+    );
+    expect_ok(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "recordsize", "tank/data"],
+        ),
+        &["get", "recordsize"],
+        "4096\n",
+    );
+    let out = ofs(dir, &["set", "recordsize=128K", "tank/data"]);
+    assert_eq!(out.status.code(), Some(0));
+    expect_ok(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "recordsize", "tank/data"],
+        ),
+        &["get", "recordsize"],
+        "131072\n",
+    );
+    // A now-local value flips the source filter.
+    expect_ok(
+        &ofs(
+            dir,
+            &[
+                "get",
+                "-s",
+                "local",
+                "-H",
+                "-o",
+                "value",
+                "recordsize",
+                "tank/data",
+            ],
+        ),
+        &["get", "-s", "local", "recordsize"],
+        "131072\n",
+    );
+    // Garbage value → C `zfs set` wording, rc 255.
+    expect_fail(
+        &ofs(dir, &["set", "recordsize=abc", "tank/data"]),
+        &["set", "recordsize=abc"],
+        255,
+        "cannot set property for 'tank/data': bad numeric value 'abc'",
+    );
+}
+
+// ── Error matrix (C-pinned wordings + validation order) ──────────────────
+
+#[test]
+fn error_matrix() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_getf")
+        .tempdir()
+        .unwrap();
+    let dir = dir.path();
+    make_fixture(dir);
+
+    // All validation errors exit 2, before any dataset is opened.
+    expect_fail(
+        &ofs(dir, &["get", "-o", "bogus", "compression", "tank/data"]),
+        &["get", "-o", "bogus"],
+        2,
+        "invalid column name 'bogus'",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "-o", "received", "compression", "tank/data"]),
+        &["get", "-o", "received"],
+        2,
+        "invalid column name 'received'",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "-s", "bogus", "compression", "tank/data"]),
+        &["get", "-s", "bogus"],
+        2,
+        "invalid source 'bogus'",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "-s", "-", "compression", "tank/data"]),
+        &["get", "-s", "-"],
+        2,
+        "invalid source '-'",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "-t", "bogus", "compression", "tank/data"]),
+        &["get", "-t", "bogus"],
+        2,
+        "invalid type 'bogus'",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "--json-int", "compression", "tank/data"]),
+        &["get", "--json-int"],
+        2,
+        "'--json-int' only works with '-j' option",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "bogus", "tank/data"]),
+        &["get", "bogus"],
+        2,
+        "bad property list: invalid property 'bogus'",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "-H", "-o", "", "compression", "tank/data"]),
+        &["get", "-o", ""],
+        2,
+        "invalid column name ''",
+    );
+
+    // Missing pool → C `cannot open` (rc 1), no stdout.
+    expect_fail(
+        &ofs(dir, &["get", "compression", "nope/data"]),
+        &["get", "compression", "nope/data"],
+        1,
+        "cannot open 'nope/data': dataset does not exist",
+    );
+
+    // C validation order: `-o` → `-s` → `-t` → `--json-int` → property list.
+    expect_fail(
+        &ofs(
+            dir,
+            &[
+                "get",
+                "-o",
+                "bogus",
+                "-s",
+                "bogus",
+                "compression",
+                "tank/data",
+            ],
+        ),
+        &["get", "-o", "bogus", "-s", "bogus"],
+        2,
+        "invalid column name 'bogus'",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "--json-int", "bogus", "tank/data"]),
+        &["get", "--json-int", "bogus"],
+        2,
+        "'--json-int' only works with '-j' option",
+    );
+    expect_fail(
+        &ofs(dir, &["get", "-s", "-", "bogus", "tank/data"]),
+        &["get", "-s", "-", "bogus"],
+        2,
+        "invalid source '-'",
+    );
+    // …and the property gate precedes the dataset resolution.
+    expect_fail(
+        &ofs(dir, &["get", "bogus", "tank/nope"]),
+        &["get", "bogus", "tank/nope"],
+        2,
+        "bad property list: invalid property 'bogus'",
+    );
+}

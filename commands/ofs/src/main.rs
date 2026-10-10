@@ -37,7 +37,7 @@
 //!
 //! - one module per user-callable operation: [`create`], [`list`],
 //!   [`destroy`], [`snapshot`], [`clone`], [`promote`], [`send`],
-//!   [`receive`], [`hold`], [`release`], [`holds`], [`set`], [`get`],
+//!   [`receive`], [`hold`], [`release`], [`holds`], [`get_set`],
 //!   [`rename`], [`fs`], [`allow`], [`share`], [`upgrade`];
 //! - [`common`] — the code shared by more than one of them (the wire
 //!   descriptor, the `OFS_ROOT` probe, dataset-name validation, size parsing,
@@ -59,7 +59,10 @@ mod create;
 mod destroy;
 /// `ofs fs` — the ZPL file-system I/O surface (one sub-command per VFS op).
 mod fs;
-mod get;
+/// `ofs get` / `ofs set` — the `zfs` dataset-property surface (engine
+/// mode), shared vocabulary in `get_set/mod.rs`.
+mod get_set;
+use crate::get_set::{get, set, GetOptions, SetArgs};
 mod hold;
 mod holds;
 mod list;
@@ -68,7 +71,6 @@ mod receive;
 mod release;
 mod rename;
 mod send;
-mod set;
 /// `ofs share` / `ofs unshare` (K4 §5.20 CLI parity) — hand-rolled in
 /// `share.rs` (the C rc + stream + exact-wording quirks cannot ride on clap).
 mod share;
@@ -328,22 +330,53 @@ enum Command {
         dataset: String,
     },
 
-    /// Get dataset properties (engine mode, `OFS_ROOT`).
+    /// Get dataset properties (engine mode, `OFS_ROOT`), with the full C
+    /// `zfs get` option surface.
     Get {
-        /// The property to get (or `all` for every property), repeatable.
+        /// The property list (a comma list, or `all` for every property).
         #[arg(value_name = "PROPERTY", required = true)]
-        props: Vec<String>,
+        props: String,
 
-        /// The dataset (e.g. `tank/data`).
-        dataset: String,
+        /// The datasets (e.g. `tank/data`), one or more.
+        #[arg(value_name = "DATASET", required = true)]
+        datasets: Vec<String>,
 
-        /// Elide the header row (C `zfs get -H`); shown by default.
+        /// Include descendant datasets recursively (C `zfs get -r`).
+        #[arg(short = 'r', long = "recursive")]
+        recursive: bool,
+
+        /// Elide the header row (C `zfs get -H`; rows render tab-separated).
         #[arg(short = 'H', action = ArgAction::SetFalse)]
         header: bool,
 
-        /// Comma-separated output columns (C `zfs get -o`); MVP: `value`.
-        #[arg(short = 'o', long = "output", value_name = "COLUMN")]
+        /// Literal (parsable) values (C `zfs get -p`); a no-op in the MVP —
+        /// the engine already renders the literal form.
+        #[arg(short = 'p', long = "literal")]
+        literal: bool,
+
+        /// JSON numbers for integer values (C `zfs get --json-int`; requires
+        /// the global `-j`).
+        #[arg(long = "json-int")]
+        json_int: bool,
+
+        /// Maximum depth below each named dataset (C `zfs get -d`; implies `-r`).
+        #[arg(short = 'd', long, value_name = "MAX")]
+        depth: Option<u32>,
+
+        /// Comma-separated output columns (C `zfs get -o`):
+        /// `name,property,value,source,all`.
+        #[arg(short = 'o', long = "output", value_name = "FIELDS")]
         output: Option<String>,
+
+        /// Comma-separated dataset-type filter (C `zfs get -t`):
+        /// `filesystem,fs,volume,vol,snapshot,snap,bookmark,all`.
+        #[arg(short = 't', long = "type", value_name = "TYPES")]
+        types: Option<String>,
+
+        /// Comma-separated property-source filter (C `zfs get -s`):
+        /// `local,default,inherited,received,temporary,none`.
+        #[arg(short = 's', long = "source", value_name = "SOURCES")]
+        sources: Option<String>,
     },
 
     /// Rename a dataset (engine mode, `OFS_ROOT`).
@@ -624,13 +657,42 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Command::Set {
             prop_value,
             dataset,
-        } => set::run(prop_value, dataset),
+        } => {
+            let (prop, raw) = prop_value.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!("missing property=value argument (expected KEY=VALUE)")
+            })?;
+            set::run(&SetArgs {
+                prop: prop.to_string(),
+                raw: raw.to_string(),
+                dataset: dataset.clone(),
+            })
+        }
         Command::Get {
             props,
-            dataset,
+            datasets,
+            recursive,
             header,
+            literal,
+            json_int,
+            depth,
             output,
-        } => get::run(props, dataset, *header, output.as_deref()),
+            types,
+            sources,
+        } => get::run(
+            props,
+            datasets,
+            &GetOptions {
+                recursive: *recursive,
+                header: *header,
+                literal: *literal,
+                json: cli.json,
+                json_int: *json_int,
+                depth: *depth,
+                output: output.clone(),
+                types: types.clone(),
+                sources: sources.clone(),
+            },
+        ),
         Command::Rename { source, target } => rename::run(source, target),
     }
 }

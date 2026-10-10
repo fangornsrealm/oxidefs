@@ -1,0 +1,80 @@
+//! `ofs set` — set a dataset property (engine mode, C `zfs set`).
+//!
+//! Silent on success; a missing dataset is `cannot open …` (exit 1), and
+//! read-only / unknown / bad-value rejections use the C `zfs set` wording
+//! (exit 255).  The gates run in C's order: open the pool first, then parse
+//! the value against the property's type, then the DSL set.
+
+use anyhow::Result;
+use oxidefs_core::{Error, Txg};
+use oxidefs_fuse::engine::{prop_desc, prop_is_derived, DslPropKind, DslPropValue};
+
+use super::{cannot_open, open_pool, parse_size, require_engine_mode, SetArgs};
+use crate::common::validate_dataset_name;
+
+/// `ofs set <prop>=<value> <ds>` (engine mode).
+pub fn run(args: &SetArgs) -> Result<()> {
+    require_engine_mode("set");
+    validate_dataset_name(&args.dataset)?;
+    // Open the pool first (C `zfs set` resolves the dataset via `zfs_for_each`
+    // before `zfs_prop_set` runs the readonly / unknown / value gates) — a
+    // missing pool/dataset is a `cannot open` path (exit 1), so it precedes
+    // the value and property gates.
+    let mut pool = open_pool(&args.dataset, "set property for");
+    // Build the typed value from the registry kind (C `zfs set` parses the
+    // value against the property's type before the DSL gate). A bad numeric
+    // value is the C `bad numeric value '<raw>'` wording (exit 255).
+    let value = match prop_desc(&args.prop) {
+        Some(desc) if desc.kind == DslPropKind::Int => match parse_size(&args.prop, &args.raw) {
+            Ok(v) => DslPropValue::Int(v),
+            Err(_) => {
+                let (code, msg) = set_error(
+                    &args.dataset,
+                    &args.prop,
+                    &args.raw,
+                    &Error::InvalidArgument,
+                );
+                eprintln!("{msg}");
+                std::process::exit(code);
+            }
+        },
+        Some(desc) if desc.kind == DslPropKind::Str => DslPropValue::Str(args.raw.clone()),
+        // Derived and unknown carry a placeholder value; the DSL rejects
+        // them (read-only / `invalid property`) with the C wording below.
+        _ => DslPropValue::Str(args.raw.clone()),
+    };
+    if let Err(e) = pool.set_property(&args.dataset, &args.prop, value, Txg::MINIMUM) {
+        let (code, msg) = set_error(&args.dataset, &args.prop, &args.raw, &e);
+        eprintln!("{msg}");
+        std::process::exit(code);
+    }
+    // C `zfs set`: silent on success.
+    Ok(())
+}
+
+/// C `zfs set` error (C `zfs_prop_set`'s `cannot set property for '<name>'`
+/// + the aux): read-only → `'<prop>' is readonly`, unknown →
+/// `invalid property '<prop>'`, a bad value → `bad numeric value '<raw>'`
+/// (all exit 255); a missing dataset is a separate `cannot open` path (exit 1).
+/// Returns the exit code and the message to print.
+fn set_error(dataset: &str, prop: &str, raw: &str, err: &Error) -> (i32, String) {
+    match err {
+        Error::DatasetNotFound => cannot_open(dataset),
+        Error::NotFound => (
+            255,
+            format!("cannot set property for '{dataset}': invalid property '{prop}'"),
+        ),
+        Error::InvalidArgument if prop_is_derived(prop) => (
+            255,
+            format!("cannot set property for '{dataset}': '{prop}' is readonly"),
+        ),
+        Error::InvalidArgument => (
+            255,
+            format!("cannot set property for '{dataset}': bad numeric value '{raw}'"),
+        ),
+        other => (
+            1,
+            oxidefs_fuse::engine::error_message("set property for", dataset, &other),
+        ),
+    }
+}

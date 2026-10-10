@@ -106,7 +106,7 @@ fn set_get_roundtrip() {
     // The default table (`NAME PROPERTY VALUE SOURCE` with the header),
     // rows aligned under the columns (exact spacing is not pinned here — the
     // byte-parity surface is the `-o value` output and the error wordings).
-    let out = ofs(dir, &["get", "compression", "recordsize", "tank/data"]);
+    let out = ofs(dir, &["get", "compression,recordsize", "tank/data"]);
     let text = String::from_utf8_lossy(&out.stdout);
     let header = text.lines().next().unwrap_or("");
     assert!(header.starts_with("NAME"), "{text:?}");
