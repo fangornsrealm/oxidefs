@@ -209,11 +209,11 @@ impl ZnodePhys {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// ZnodeRecord — the full znode (120 bytes), object 1 block `zoid`
+// ZnodeRecord — the full znode (128 bytes), object 1 block `zoid`
 // ─────────────────────────────────────────────────────────────────────
 
-/// The znode record for one object (120 bytes): the [`ZnodePhys`] portion plus
-/// the size / mode / uid / gid / flags. Stored at object
+/// The znode record for one object (128 bytes): the [`ZnodePhys`] portion plus
+/// the size / mode / uid / gid / projid / flags. Stored at object
 /// [`ZFS_ZNODE_OBJECT`], block `zoid`, zero-padded to the block size on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -228,6 +228,11 @@ pub struct ZnodeRecord {
     pub zn_uid: u64,
     /// `zn_gid` — the owner gid.
     pub zn_gid: u64,
+    /// `zn_projid` — the project id (`0` = unset). The per-znode id C carries
+    /// in the dynamic `SA_ZPL_PROJID` SA attr (`security.zfs.projectid`,
+    /// `sa.c:sa_add_projid`); here it's a zfsfs-native record field, since
+    /// zfsfs znodes are table records (no dnode bonus / `z_is_sa` upgrade).
+    pub zn_projid: u64,
     /// `zn_flags` — znode flags; the low bits hold the hard-link count
     /// (`nlinks − 1`), so a fresh record reports exactly one link.
     pub zn_flags: u32,
@@ -236,8 +241,8 @@ pub struct ZnodeRecord {
 }
 
 impl ZnodeRecord {
-    /// `sizeof` in bytes (80 + 5·8 + 4 + 4).
-    pub const SIZE: usize = 120;
+    /// `sizeof` in bytes (80 + 6·8 + 4 + 4).
+    pub const SIZE: usize = 128;
 
     /// The `zn_flags` bits holding the hard-link count (`nlinks − 1`, so a
     /// fresh record with `zn_flags == 0` reports one link — C `dn_nlinks`).
@@ -252,6 +257,7 @@ impl ZnodeRecord {
             zn_mode: 0,
             zn_uid: 0,
             zn_gid: 0,
+            zn_projid: 0,
             zn_flags: 0,
             zn_pad: 0,
         }
@@ -267,6 +273,18 @@ impl ZnodeRecord {
     #[must_use]
     pub const fn ftype(&self) -> u64 {
         self.zn_mode & S_IFMT
+    }
+
+    /// The project id (`0` = unset; C `SA_ZPL_PROJID`).
+    #[must_use]
+    pub const fn projid(&self) -> u64 {
+        self.zn_projid
+    }
+
+    /// Whether a project id is set (C: non-zero, the `ZFS_PROJID` flag).
+    #[must_use]
+    pub const fn is_projid_set(&self) -> bool {
+        self.zn_projid != 0
     }
 
     #[must_use]
@@ -313,6 +331,7 @@ impl ZnodeRecord {
         self.zn_mode = self.zn_mode.swap_bytes();
         self.zn_uid = self.zn_uid.swap_bytes();
         self.zn_gid = self.zn_gid.swap_bytes();
+        self.zn_projid = self.zn_projid.swap_bytes();
         self.zn_flags = self.zn_flags.swap_bytes();
         self.zn_pad = self.zn_pad.swap_bytes();
     }
@@ -487,8 +506,8 @@ mod tests {
     }
 
     #[test]
-    fn znode_record_is_120_bytes() {
-        assert_eq!(core::mem::size_of::<ZnodeRecord>(), 120);
+    fn znode_record_is_128_bytes() {
+        assert_eq!(core::mem::size_of::<ZnodeRecord>(), 128);
     }
 
     #[test]
@@ -499,8 +518,9 @@ mod tests {
         assert_eq!(offset_of(&r, &r.zn_mode), 88);
         assert_eq!(offset_of(&r, &r.zn_uid), 96);
         assert_eq!(offset_of(&r, &r.zn_gid), 104);
-        assert_eq!(offset_of(&r, &r.zn_flags), 112);
-        assert_eq!(offset_of(&r, &r.zn_pad), 116);
+        assert_eq!(offset_of(&r, &r.zn_projid), 112);
+        assert_eq!(offset_of(&r, &r.zn_flags), 120);
+        assert_eq!(offset_of(&r, &r.zn_pad), 124);
     }
 
     #[test]
@@ -515,9 +535,10 @@ mod tests {
         r.zn_mode = S_IFREG | 0o644;
         r.zn_uid = 1000;
         r.zn_gid = 2000;
+        r.zn_projid = 7;
         r.zn_flags = 5;
         let bytes = r.to_bytes();
-        assert_eq!(bytes.len(), 120);
+        assert_eq!(bytes.len(), 128);
         assert_eq!(ZnodeRecord::from_bytes(&bytes), r);
         let mut g = r;
         g.byteswap();

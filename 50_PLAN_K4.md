@@ -458,7 +458,8 @@ Implementation notes:
     0, SA ⇒ layout > 1. `sa.c:800` gates `dmu_rm_spill` on `if (hdl->sa_spill)`
     + `!spilling`, so a spill is only dropped when one was previously present
     (a ZNODE bonus can never spill, C `sa.c:705`).
-  - **Status (2026-10-10): ✅ SA-layer half done.** `SA_ZPL_PROJID` is
+  - **Status (2026-10-10): ✅ SA-layer half done + ✅ slice 1 (zfsfs
+    set/get) done.** `SA_ZPL_PROJID` is
     registered as a dynamic SA attr (`sa/abi.rs`) and set/get on a
     `DMU_OT_SA` object is proven by
     `sa_object_carries_projid_alongside_legacy_zpl` (280 B bonus =
@@ -466,10 +467,22 @@ Implementation notes:
     attrs intact; projid round-trips). A C-parity `rm_spill` fix landed with
     it: gate on a prior spill, because the dnode spill slot overlaps the
     last 128 B of the bonus union — an unconditional clear clobbers a
-    >= 192 B bonus. **Remaining (K4 ZPL / mounted-dataset surface, P1.8):**
-    `zfsfs::znode::set_projid`/`get_projid`,
+    >= 192 B bonus. **Slice 1 (zfsfs surface, done):** zfsfs znodes are
+    table records (object 1, block `zoid`) with no dnode bonus — no
+    `set_bonustype` API and no `zoid→sa_objid` mapping to upgrade to
+    `z_is_sa` — so the per-znode id is a zfsfs-native `ZnodeRecord.zn_projid`
+    field (record 120 → 128 B, `zn_projid` at offset 112); `Zfs::set_projid`
+    / `Zfs::get_projid` set/get it (`0` = unset, C `ZFS_DEFAULT_PROJID`),
+    proven by `set_get_projid_roundtrip` / `set_projid_rejects_directory` /
+    `set_get_projid_missing_zoid` / `set_projid_survives_crash_reopen` (durability
+    via the record write + superblock, a zero-txtype itx — C has no
+    `TX_SETPRID`). Note: C's `sa_add_projid` (sa.c:1581) permits projid on a
+    directory (for inheritance); the MVP rejects dirs (`IsADirectory`, the
+    `truncate` idiom) — relax if full C parity is wanted. **Remaining (K4 ZPL
+    / mounted-dataset surface, P1.8):**
     `oxidefs-user::fs::set_project`/`get_project`, the `ofs project
-    -s/-g` CLI, and the `security.zfs.projectid` xattr routing.
+    -s/-g` CLI, and the `security.zfs.projectid` xattr routing (FUSE
+    `setxattr`/`getxattr`).
   - Error parity: EPERM (no write permission), ENOATTR (not set).
 ```
 
@@ -661,13 +674,18 @@ Implementation notes:
    - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
    - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.
    - **D10** userspace/groupspace/projectspace: create a file as uid 1000; `ofs userspace tank/data 1000` shows quota + used; `ofs groupspace tank/data 1000` shows group quota; `ofs project -s tank/data/file 42` sets projid; `ofs project -g tank/data/file` → 42. (Gated on K4 ZPL + SA layer; if SA is not yet complete, D10 is marked INVAL and documented.)
-     **Status (2026-10-10): PARTIAL — SA-layer projid half done;
-     userspace/groupspace INVAL (documented).** The SA prerequisite has landed:
+     **Status (2026-10-10): PARTIAL — SA-layer projid half done + zfsfs
+     `set_projid`/`get_projid` surface done (slice 1); userspace/groupspace
+     INVAL (documented).** The SA prerequisite has landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
      carries it on a dedicated `DMU_OT_SA` object (C `z_is_sa`/`zfs_sa_upgrade`
      model) — proven by
      `sa_object_carries_projid_alongside_legacy_zpl` (and a C-parity `rm_spill`
-     gate fix that came with it). What still keeps D10 INVAL: no userquota/
+     gate fix that came with it). The zfsfs znode surface has landed too:
+     `Zfs::set_projid`/`get_projid` read/write the zfsfs-native
+     `ZnodeRecord.zn_projid` field (record 120 → 128 B) — the foundation the
+     `ofs project -s/-g` CLI and the `security.zfs.projectid` xattr route onto.
+     What still keeps D10 INVAL: no userquota/
      groupquota ZAP objects (C: `zfs_quota.c`
      `zfs_userquota_prop_to_obj`), no per-uid/gid/projid space counters, and
      `ofs` exposes no userspace/groupspace/project verbs — those need the K4

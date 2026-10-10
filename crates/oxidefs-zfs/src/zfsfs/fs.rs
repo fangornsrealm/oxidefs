@@ -181,6 +181,11 @@ impl Znode {
     pub const fn is_file(&self) -> bool {
         self.rec.ftype() == S_IFREG
     }
+    /// The project id (`0` = unset; C `SA_ZPL_PROJID`).
+    #[must_use]
+    pub const fn projid(&self) -> u64 {
+        self.rec.zn_projid
+    }
     /// The `stat` projection of this znode.
     #[must_use]
     pub fn to_stat(&self) -> Zstat {
@@ -768,6 +773,40 @@ impl Zfs {
         Ok(())
     }
 
+    /// Set `zoid`'s project id (C `zfs project -s` / `security.zfs.projectid`
+    /// → the dynamic `SA_ZPL_PROJID` SA attr).
+    ///
+    /// The id is stored in the zfsfs znode record (`zn_projid`) — the
+    /// zfsfs-native home for the per-znode project id (zfsfs znodes are table
+    /// records, not the C `z_is_sa` bonus record). `0` clears it (C:
+    /// `ZFS_DEFAULT_PROJID` / "unset").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`], [`Error::IsADirectory`].
+    pub fn set_projid(&mut self, zoid: u64, projid: u64, txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        let mut rec = read_znode_record(c, zoid, txg)?;
+        if rec.ftype() == S_IFDIR {
+            return Err(Error::IsADirectory);
+        }
+        rec.zn_projid = projid;
+        write_znode_record(c, zoid, &rec, txg)?;
+        self.commit_op(txg, zoid, build_projid_itx(zoid))?;
+        Ok(())
+    }
+
+    /// Get `zoid`'s project id (C `zfs project -g` / `security.zfs.projectid`).
+    /// `0` = unset (callers map this to `ENOATTR`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`].
+    pub fn get_projid(&self, zoid: u64, txg: Txg) -> OxideResult<u64> {
+        let rec = read_znode_record(&self.inner, zoid, txg)?;
+        Ok(rec.zn_projid)
+    }
+
     /// Commit (durable) the dataset's pending intent-log records for `zoid`
     /// (C `zil_commit` / the `fsync`/`O_SYNC` path).
     ///
@@ -979,6 +1018,7 @@ fn file_record(zoid: u64, now: u64, uid: u64, gid: u64, mode: u64) -> ZnodeRecor
         zn_mode: S_IFREG | (mode & !S_IFMT),
         zn_uid: uid,
         zn_gid: gid,
+        zn_projid: 0,
         zn_flags: 0,
         zn_pad: 0,
     }
@@ -999,6 +1039,7 @@ fn dir_record(zoid: u64, now: u64, uid: u64, gid: u64, mode: u64) -> ZnodeRecord
         zn_mode: S_IFDIR | (mode & !S_IFMT),
         zn_uid: uid,
         zn_gid: gid,
+        zn_projid: 0,
         zn_flags: 0,
         zn_pad: 0,
     }
@@ -1398,6 +1439,18 @@ fn build_truncate_itx(foid: u64, newsize: u64) -> Itx {
     new_itx(lr_trunc.to_bytes(), foid)
 }
 
+/// A zero-txtype record for a scalar attribute update (`set_projid`).
+///
+/// `commit_op` skips `itx_assign` when `txtype() == 0`, so the projid's
+/// durability comes from the record write + the header/superblock persist,
+/// not a ZIL replay (C has no `TX_SETPRID`; a `TX_SETATTR`-shaped itx would
+/// need a new `Lr*` + replay handler — out of slice-1 scope).
+fn build_projid_itx(foid: u64) -> Itx {
+    let mut itx = Itx::new(0, 32);
+    itx.itx_oid = foid;
+    itx
+}
+
 /// A `TX_SETATTR` record.
 fn build_setattr_itx(
     foid: u64,
@@ -1753,6 +1806,7 @@ fn record_from_create(lr_create: &LrCreate) -> ZnodeRecord {
         zn_mode: lr_create.lr_mode,
         zn_uid: lr_create.lr_uid,
         zn_gid: lr_create.lr_gid,
+        zn_projid: 0,
         zn_flags: 0,
         zn_pad: 0,
     }
@@ -2277,6 +2331,74 @@ mod tests {
         let st = zfs.getattr(zoid, TXG).unwrap();
         assert_eq!(st.st_mode & !S_IFMT, 0o600);
         assert_eq!(st.st_size, 1234);
+    }
+
+    // -- P1.7 projid (D10 surface: `zfs project -s/-g` on a znode) ---------
+
+    #[test]
+    fn set_get_projid_roundtrip() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"p", TXG, 100, 1000, 2000, 0o644).unwrap();
+        // Unset by default (C `ZFS_DEFAULT_PROJID` == 0).
+        assert_eq!(zfs.get_projid(zoid, TXG).unwrap(), 0);
+        zfs.set_projid(zoid, 42, TXG).unwrap();
+        assert_eq!(zfs.get_projid(zoid, TXG).unwrap(), 42);
+        // The `znode` accessor surfaces it too, and the record round-trips
+        // with the new 128-byte field (uid/gid/mode all intact).
+        let zn = zfs.znode(zoid, TXG).unwrap();
+        assert_eq!(zn.projid(), 42);
+        assert_eq!(zn.rec.zn_uid, 1000);
+        assert_eq!(zn.rec.zn_gid, 2000);
+        assert_eq!(zn.rec.zn_mode & !S_IFMT, 0o644);
+        // Reset clears it back to the default.
+        zfs.set_projid(zoid, 0, TXG).unwrap();
+        assert_eq!(zfs.get_projid(zoid, TXG).unwrap(), 0);
+    }
+
+    #[test]
+    fn set_projid_rejects_directory() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let dir = zfs
+            .mkdir(ZFS_ROOT_OBJECT, b"d", TXG, 100, 0, 0, 0o755)
+            .unwrap();
+        assert!(matches!(
+            zfs.set_projid(dir, 42, TXG),
+            Err(Error::IsADirectory)
+        ));
+    }
+
+    #[test]
+    fn set_get_projid_missing_zoid() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let missing = ZFS_ROOT_OBJECT + 1000; // never allocated
+        assert!(matches!(
+            zfs.set_projid(missing, 42, TXG),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(zfs.get_projid(missing, TXG), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn set_projid_survives_crash_reopen() {
+        let mem = fresh_mem();
+        {
+            let mut zfs = make_fs(mem.clone());
+            let root = ZFS_ROOT_OBJECT;
+            let zoid = zfs.create(root, b"persist", TXG, 100, 0, 0, 0o644).unwrap();
+            zfs.write(zoid, 0, &vec![0x5Au8; 4096], TXG, 200).unwrap();
+            zfs.set_projid(zoid, 7, TXG).unwrap();
+            drop(zfs); // crash
+        }
+        // Remount: the projid is durable via the record write (not a ZIL
+        // replay), and the rest of the record (size) is intact.
+        let zfs = reopen(&mem);
+        let zoid = zfs.lookup(ZFS_ROOT_OBJECT, b"persist", TXG).unwrap();
+        assert_eq!(zfs.get_projid(zoid, TXG).unwrap(), 7);
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 4096);
     }
 
     /// A record whose `lrc_reclen` is valid against the 32-byte common header
