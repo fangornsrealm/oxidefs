@@ -46,6 +46,12 @@ diff <(./target/debug/ofs list)          <(zfs list)
 test -p <(./target/debug/opool status tank | cat -A) <(zpool status tank | cat -A)
 ```
 
+**Wire-shape probe** (deeper property-parity work — raw `OBJSET_STATS`
+`props` / `OBJSET_ZPLPROPS` nvlist shapes from a live pool, through this
+project's own `oxidefs-user` decode path): `crates/oxidefs-user/examples/wire_probe.rs`
+(`cargo run -p oxidefs-user --example wire_probe <dataset>`; see the example's
+header for when to use it).
+
 ## Intentional deviations
 
 The following are **deliberately not reproduced** for this parity scope. They
