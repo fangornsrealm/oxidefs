@@ -1381,6 +1381,23 @@ mod tests {
         saos.create(&[reg("SA_ATTR_A", 0)], &io)
             .expect("create variable-length attr 16");
 
+        // 350 B → past the 320-byte bonus (8 hdr + 352 = 360) so it spills; the
+        // spill buffer is under the 512-byte floor, so the block is sized up to
+        // SPA_MINBLOCKSIZE (C `sa_resize_spill`: `P2ROUNDUP(size, 512)`, the
+        // `size == 0 → SPA_MINBLOCKSIZE` branch is the same 512 floor).
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        saos.update(&hdl, 16, &[0xB0u8; 350], &io)
+            .expect("update 16 (350 B)");
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        assert_eq!(
+            hdl.spill.as_ref().map(Vec::len),
+            Some(512),
+            "a spill under the floor is sized up to SPA_MINBLOCKSIZE (512 B)"
+        );
+        let mut out = [0u8; 350];
+        saos.lookup(&hdl, 16, &mut out).expect("lookup 16");
+        assert_eq!(out, [0xB0u8; 350], "attr 16 value intact at 350 B");
+
         // 600 B → spill data 8 (hdr) + 600 = 608 → P2ROUNDUP(…, 512) = 1024.
         let hdl = saos.handle_get(100, &io).expect("handle_get");
         saos.update(&hdl, 16, &[0xC0u8; 600], &io)
