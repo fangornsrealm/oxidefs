@@ -54,7 +54,7 @@ use super::abi::{
     p2roundup, sa_bswap_data, sa_bswap_hdr, sa_hdr_magic, sa_hdr_size_bytes, sa_hdrsize_for_var,
     sa_layout_info_hash, sa_layout_num, sa_length, sa_lot_parse, sa_lot_serialize, sa_set_hdr,
     sa_set_length, SaAttrReg, SaBswapType, SA_HDR_FIXED_SIZE, SA_LEGACY_ATTRS,
-    SA_LEGACY_ZPL_LAYOUT, SA_MAGIC, SA_SPILL_SLOT,
+    SA_LEGACY_ZPL_LAYOUT, SA_MAGIC, SA_SPILL_MAX, SA_SPILL_MIN, SA_SPILL_SLOT,
 };
 
 /// The master ZAP's `SA_REGISTRY` key (C `SA_ATTR_REGISTRATION`).
@@ -874,6 +874,23 @@ impl SaOs {
             sa_set_hdr(&mut bonus_buf, bonus_lot as u16, bonus_hdr);
             sa_set_hdr(&mut spill_buf, spill_lot as u16, spill_hdr);
         }
+        // Size + validate the spill block (C `sa_resize_spill`) **before any
+        // write**, so a rejected oversized update leaves the object untouched
+        // (C `EFBIG` returns before `dbuf_spill_set_blksz`, and the dmu_tx
+        // rolls back): `P2ROUNDUP(size, SPA_MINBLOCKSIZE)` — a multiple of 512
+        // covering the laid-down data (512 when empty); C `EFBIG` beyond
+        // `SPA_OLD_MAXBLOCKSIZE` (mapped to `InvalidArgument` here).
+        let spill_size = if spilling {
+            if spill_buf.is_empty() {
+                SA_SPILL_MIN
+            } else if spill_buf.len() > SA_SPILL_MAX {
+                return Err(Error::InvalidArgument);
+            } else {
+                p2roundup(spill_buf.len(), SA_SPILL_MIN)
+            }
+        } else {
+            0
+        };
         // Write the bonus (+ the spill, if any).
         let sb = self.sb.take().ok_or(Error::Internal)?;
         let mut os = Objset::open(sb, io.arc, self.os_id, io.txg, io.executor)?;
@@ -897,12 +914,16 @@ impl SaOs {
         }
         os.set_bonus(hdl.objid, &bonus_buf, io.arc, io.txg, io.executor)?;
         if spilling {
-            // The spill block size (the object's data block size).
-            let dblksz = os.object_blocksize(hdl.objid).unwrap_or(os.blocksize());
-            // The spill must be a full block.
-            let mut spill_block = vec![0u8; dblksz as usize];
+            let mut spill_block = vec![0u8; spill_size];
             spill_block[..spill_buf.len()].copy_from_slice(&spill_buf);
-            os.write_spill(hdl.objid, dblksz, &spill_block, io.txg, io.arc, io.executor)?;
+            os.write_spill(
+                hdl.objid,
+                spill_size as u64,
+                &spill_block,
+                io.txg,
+                io.arc,
+                io.executor,
+            )?;
         } else {
             // A previous spill (if any) is stale — C `dmu_rm_spill` on the
             // non-spilling rebuild (a no-op if absent).
@@ -1339,6 +1360,74 @@ mod tests {
             saos.lookup(&hdl, 999, &mut [0u8; 8]),
             Err(Error::NotFound),
             "attr 999 absent"
+        );
+    }
+
+    #[test]
+    fn sa_spill_block_sized_to_content() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let os_id = os.id();
+        // A dedicated SA obj with one variable-length attr (attr 16). Values
+        // past the 320-byte bonus spill into a block sized to the content (C
+        // `sa_resize_spill`), not the object's data-block size.
+        os.create_object(100, DBLKSZ, ot::SA, ot::SA, &[], TXG, &dev)
+            .expect("create_object");
+        let sb = os.close();
+
+        let mut saos = SaOs::new(sb, os_id);
+        let io = ZapIo::new(TXG, &a, &dev);
+        saos.create(&[reg("SA_ATTR_A", 0)], &io)
+            .expect("create variable-length attr 16");
+
+        // 600 B → spill data 8 (hdr) + 600 = 608 → P2ROUNDUP(…, 512) = 1024.
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        saos.update(&hdl, 16, &[0xC0u8; 600], &io)
+            .expect("update 16 (600 B)");
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        assert_eq!(
+            hdl.spill.as_ref().map(Vec::len),
+            Some(1024),
+            "the spill block is sized to the content (1024 B)"
+        );
+        let mut out = [0u8; 600];
+        saos.lookup(&hdl, 16, &mut out).expect("lookup 16");
+        assert_eq!(out, [0xC0u8; 600], "attr 16 value intact at 600 B");
+
+        // 2000 B → 8 + 2000 = 2008 → 2048 (the block grows with the content).
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        saos.update(&hdl, 16, &[0xD0u8; 2000], &io)
+            .expect("update 16 (2000 B)");
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        assert_eq!(
+            hdl.spill.as_ref().map(Vec::len),
+            Some(2048),
+            "the spill block grows with the content (2048 B)"
+        );
+        let mut out = [0u8; 2000];
+        saos.lookup(&hdl, 16, &mut out).expect("lookup 16");
+        assert_eq!(out, [0xD0u8; 2000], "attr 16 value intact at 2000 B");
+
+        // 131073 B → 8 + 131080 = 131088 > SPA_OLD_MAXBLOCKSIZE (131072) → C
+        // `EFBIG` → `InvalidArgument`, rejected **before** any write so the
+        // object is left untouched.
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        let big = vec![0xE0u8; 131073];
+        assert_eq!(
+            saos.update(&hdl, 16, &big, &io),
+            Err(Error::InvalidArgument),
+            "a value beyond SPA_OLD_MAXBLOCKSIZE is rejected (C EFBIG)"
+        );
+
+        // The rejected update leaves the prior value intact.
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        let mut out = [0u8; 2000];
+        saos.lookup(&hdl, 16, &mut out)
+            .expect("lookup 16 (preserved)");
+        assert_eq!(
+            out, [0xD0u8; 2000],
+            "the oversized update is rejected without corrupting the prior value"
         );
     }
 }

@@ -49,6 +49,13 @@ pub const SA_SPILL_SLOT: usize = 128;
 /// `SA_ATTR_MAX_LEN` — the largest fixed attribute length (C `SA_ATTR_MAX_LEN`
 /// = `UINT16_MAX`; a `u16` length field).
 pub const SA_ATTR_MAX_LEN: u16 = u16::MAX;
+/// `SPA_MINBLOCKSIZE` (512) — the minimum SA spill block size (C
+/// `sa_resize_spill`; `SPA_MINBLOCKSIZE` = `1 << 9`, `sys/fs/zfs.h`).
+pub const SA_SPILL_MIN: usize = 512;
+/// `SPA_OLD_MAXBLOCKSIZE` (128 KiB) — the maximum SA spill block size (C
+/// `sa_resize_spill` returns `EFBIG` above it; `SPA_OLD_MAXBLOCKSIZE` =
+/// `1 << 17`, `sys/fs/zfs.h`).
+pub const SA_SPILL_MAX: usize = 131072;
 
 /// The `sa` byteswap types, in C enum order (C `sa_bswap_type_t`, `sa.h`;
 /// the `sa_bswap_table[]` dispatch order at `sa.c:146`).

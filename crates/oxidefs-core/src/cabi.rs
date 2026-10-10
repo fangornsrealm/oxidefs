@@ -38,8 +38,8 @@
 //! | `zpool_stat_t` | [`ZpoolStat`] | `opool status`, `ZFS_IOC_POOL_STATS` |
 //! | `zpool_vdev_t` | [`ZpoolVdev`] | `opool status -v`, nested in [`ZpoolStat`] |
 //! | `zfs_stat_t` | [`ZfsStat`] | `ofs list`, `ZFS_IOC_OBJSET_STATS` |
-//! | `zpool_sendmsg_t` | [`ZpoolSendmsg`] | `ofs send`, `ZFS_IOC_SEND` |
-//! | `zfs_sendmsg_t` | [`ZfsSendmsg`] | `ofs send`, per-entry in [`ZpoolSendmsg`] |
+//! | (OxideFS-internal, no C counterpart) | [`ZpoolSendmsg`] | `ofs send` v1 format |
+//! | (OxideFS-internal, no C counterpart) | [`ZfsSendmsg`] | `ofs send` v1 format, per-entry in [`ZpoolSendmsg`] |
 //! | `zpool_scrub_stat_t` | [`ZpoolScrubStat`] | `opool scrub`, `ZFS_IOC_POOL_SCAN` |
 //! | `zpool_prop_t` | [`ZpoolProp`] | `opool get/set` |
 //! | `zfs_prop_t` | [`ZfsProp`] | `ofs get/set` |
@@ -536,15 +536,16 @@ impl ZfsStat {
 // zpool_sendmsg_t / zfs_sendmsg_t  –  send/receive stream
 // ─────────────────────────────────────────────────────────────────────
 
-/// C-ABI send/receive stream header, mirroring the C
-/// `zpool_sendmsg_t` in `include/sys/fs/zfs.h`.
+/// OxideFS-internal v1 send/receive stream header.
 ///
-/// This is the top-level message in a `zfs send` stream. Each
-/// `send` stream is a sequence of these headers, each followed by
-/// zero or more [`ZfsSendmsg`] entries.
-///
-/// The magic number and version fields allow the receiver to
-/// detect incompatible stream formats.
+/// **Not an OpenZFS wire struct:** the OpenZFS 2.4.4 include tree
+/// (verified against `include/` on 2026-10-10) has no
+/// `zpool_sendmsg_t` — the send/receive wire format that must be
+/// byte-compatible with OpenZFS is the modern drr\* replay stream
+/// (see the drr mirrors below, oracle-gated by `tests/abi`). These
+/// two structs are an OxideFS-internal v1 format kept for the
+/// historical `ofs send` CLI path; they are not part of the K6
+/// parity gate (61_PLAN_K6.md §2.1, K6-1).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ZpoolSendmsg {
@@ -612,11 +613,11 @@ impl ZpoolSendmsg {
     }
 }
 
-/// C-ABI individual send/receive entry, mirroring the C
-/// `zfs_sendmsg_t` in `include/sys/fs/zfs.h`.
+/// OxideFS-internal v1 send/receive stream entry (see
+/// [`ZpoolSendmsg`] for the no-C-counterpart note).
 ///
-/// Each entry describes a single object (block) in the send stream.
-/// The `zfm_data` pointer points to the actual block data, which is
+/// Each entry describes a single object (block) in the v1 stream.
+/// The `zf_data` pointer points to the actual block data, which is
 /// allocated separately by the sender and freed by the receiver.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
