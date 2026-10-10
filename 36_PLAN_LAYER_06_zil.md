@@ -74,7 +74,7 @@ I/O-taking methods rather than owned.
 | `zil_get_commit_list` | `Zilog::get_commit_list` | ✓ |
 | `zil_sync` / `zil_clean` / `zil_crash_clean` / `zil_itxg_clean` | `Zilog::sync` / `clean` / `crash_clean` / `itxg_clean` | ✓ |
 | `zil_zilog_dirty` | `Zilog::dirty` | ✓ |
-| `zil_commit_writer` | caller thread (MVP) | ~ (sync-only) |
+| `zil_commit_writer` | caller thread (MVP) | ~ (P2 — perf / K7+; needs `std`-thread + `cv` + async-ZIO, out of the `no_std`/sync core — 36 §0.4 #7/#9) |
 | `zil_process_commit_list` / `prune_commit_list` | inlined; no separate prune | ~ |
 | `zil_lwb_predict` / `burst_done` / `lwb_cons`/`dest` | `cur_size`/`cur_left`/`cur_max` tracked, no burst logic | ~ |
 | `zil_lwb_flush_defer` / `flush_vdevs_done` / `flush_wait_all` | — | ✗ (SLOG-only) |
