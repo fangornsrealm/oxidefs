@@ -439,7 +439,7 @@ Rust targets:
   oxidefs-user::fs::set_project / get_project
 Dependencies:
   K4 ZPL (mounted dataset). The znode record must carry the projid
-  (C: `zp_projid` in the SA attribute `ZPL_PROJID`, zfs_sa.c:73).
+  (C: `zp_projid` in the SA attribute `ZPL_PROJID`, zfs_sa.c:70).
   The VFS xattr path (`zfs_setxattr` / `zfs_getxattr`) must route
   `security.zfs.projectid` to the znode's projid field.
 Implementation notes:
@@ -447,10 +447,29 @@ Implementation notes:
     C: `zfs_setxattr(zp, "security.zfs.projectid", "1234")` →
     `zfs_znode.c zfs_setattr` → `zp_projid = 1234` (SA update).
   - `zfs project -g tank/data/file`: get the projid. C: `zfs_getxattr`.
-  - The projid is stored in the znode's SA record (C: `ZPL_PROJID`
-    attribute, index 22 in the `zfs_attr_table`, zfs_sa.c:73). In the
-    MVP znode record, add a `projid: u64` field (or use the existing
-    SA mechanism if present).
+  - The projid is stored in the znode's SA record (C: `ZPL_PROJID`,
+    `zpl_attr_t` index **21** — `ZPL_END` is 22 — `include/sys/zfs_sa.h`;
+    `SA_ZPL_PROJID(z)` = `z->z_attr_table[ZPL_PROJID]`, `zfs_znode.h:114`).
+  - **`z_is_sa` model (C `zfs_sa_upgrade`, zfs_sa.c:306):** a znode that
+    carries a dynamic SA attr is upgraded from a legacy `DMU_OT_ZNODE`
+    bonus (locked to layout 0) to a **dedicated `DMU_OT_SA`** bonus —
+    `dmu_set_bonustype(db, DMU_OT_SA, tx)` + `zp->z_is_sa = B_TRUE`
+    (zfs_sa.c:430/436). `sa.c:780` enforces the invariant: ZNODE ⇒ layout
+    0, SA ⇒ layout > 1. `sa.c:800` gates `dmu_rm_spill` on `if (hdl->sa_spill)`
+    + `!spilling`, so a spill is only dropped when one was previously present
+    (a ZNODE bonus can never spill, C `sa.c:705`).
+  - **Status (2026-10-10): ✅ SA-layer half done.** `SA_ZPL_PROJID` is
+    registered as a dynamic SA attr (`sa/abi.rs`) and set/get on a
+    `DMU_OT_SA` object is proven by
+    `sa_object_carries_projid_alongside_legacy_zpl` (280 B bonus =
+    8 hdr + 264 legacy + 8 projid; no spill; layout > 1; all 16 legacy
+    attrs intact; projid round-trips). A C-parity `rm_spill` fix landed with
+    it: gate on a prior spill, because the dnode spill slot overlaps the
+    last 128 B of the bonus union — an unconditional clear clobbers a
+    >= 192 B bonus. **Remaining (K4 ZPL / mounted-dataset surface, P1.8):**
+    `zfsfs::znode::set_projid`/`get_projid`,
+    `oxidefs-user::fs::set_project`/`get_project`, the `ofs project
+    -s/-g` CLI, and the `security.zfs.projectid` xattr routing.
   - Error parity: EPERM (no write permission), ENOATTR (not set).
 ```
 
@@ -642,18 +661,23 @@ Implementation notes:
    - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
    - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.
    - **D10** userspace/groupspace/projectspace: create a file as uid 1000; `ofs userspace tank/data 1000` shows quota + used; `ofs groupspace tank/data 1000` shows group quota; `ofs project -s tank/data/file 42` sets projid; `ofs project -g tank/data/file` → 42. (Gated on K4 ZPL + SA layer; if SA is not yet complete, D10 is marked INVAL and documented.)
-     **Status (2026-10-07): INVAL (documented).** The gate's escape hatch
-     applies: the SA layer (`sa.c`, Layer 4 §4.6) is unported —
-     `oxidefs-zfs::dmu` has no `sa` module (dnode bonus carries no SA record),
-     there are no userquota/groupquota ZAP objects (C: `zfs_quota.c`
-     `zfs_userquota_prop_to_obj`), no per-inode uid/gid/projid quota counters,
-     and `ofs` exposes no userspace/groupspace/project verbs. The C oracle
-     implements the verbs (live OpenZFS `zfs userspace`, `zfs_main.c:3362`),
-     but parity is impossible until the SA layer + quota ZAP land. The parity
-     harness records D10 as a documented SKIP on both backends
+     **Status (2026-10-10): PARTIAL — SA-layer projid half done;
+     userspace/groupspace INVAL (documented).** The SA prerequisite has landed:
+     `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
+     carries it on a dedicated `DMU_OT_SA` object (C `z_is_sa`/`zfs_sa_upgrade`
+     model) — proven by
+     `sa_object_carries_projid_alongside_legacy_zpl` (and a C-parity `rm_spill`
+     gate fix that came with it). What still keeps D10 INVAL: no userquota/
+     groupquota ZAP objects (C: `zfs_quota.c`
+     `zfs_userquota_prop_to_obj`), no per-uid/gid/projid space counters, and
+     `ofs` exposes no userspace/groupspace/project verbs — those need the K4
+     ZPL mounted-dataset surface + P1.8 enforcement. The C oracle implements
+     the verbs (live OpenZFS `zfs userspace`, `zfs_main.c:3362`), but parity
+     is impossible until the quota ZAP + counters land. The parity harness
+     records D10 as a documented SKIP on both backends
      (`tests/parity/d10_userquota.sh`, the exit-99 convention). Re-validate
-     when the SA layer + `zfs_quota.c`-equivalent quota ZAP + projid are
-     implemented.
+     when the `zfs_quota.c`-equivalent quota ZAP + counters + the `ofs project`
+     surface are implemented (the SA-layer foundation is now in place).
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).
@@ -694,7 +718,8 @@ Implementation notes:
   userspace, groupspace, projectspace, project`.
   **Status (2026-10-07):** every verb above is green except the D10 quota
   verbs (`userspace` / `groupspace` / `projectspace` / `project`) — the
-documented INVAL (SA layer + quota ZAP unported). `share` / `unshare`
+documented INVAL (the SA-layer projid foundation landed 2026-10-10, but the
+quota ZAP + `ofs project` CLI remain). `share` / `unshare`
 (§5.20) landed as the last remaining verb — live-C-oracle byte parity, D11
 PASS on both backends (see the §1.3 share/unshare status note).
 - **On-disk parity** — datasets are readable/writable across backends.

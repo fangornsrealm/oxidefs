@@ -62,7 +62,7 @@ pub use abi::{
     sa_hdrsize_for_var, sa_layout_info, sa_layout_num, sa_length, sa_lot_parse, sa_lot_serialize,
     sa_num_lengths, sa_set_hdr, sa_set_length, SaAttrReg, SaBswapType, SA_ATTR_MAX_LEN,
     SA_HDR_FIXED_SIZE, SA_LEGACY_ATTRS, SA_LEGACY_ZPL_BONUSLEN, SA_LEGACY_ZPL_LAYOUT, SA_MAGIC,
-    SA_SPILL_SLOT,
+    SA_SPILL_SLOT, SA_ZPL_PROJID,
 };
 pub use core::{SaHandle, SaIdxTab, SaLot, SaOs};
 

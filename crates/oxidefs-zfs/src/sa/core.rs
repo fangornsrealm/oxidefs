@@ -924,9 +924,13 @@ impl SaOs {
                 io.arc,
                 io.executor,
             )?;
-        } else {
-            // A previous spill (if any) is stale — C `dmu_rm_spill` on the
-            // non-spilling rebuild (a no-op if absent).
+        } else if hdl.spill.is_some() {
+            // A spill was present in the prior handle but is no longer needed
+            // — drop it (C `dmu_rm_spill`, gated on `if (hdl->sa_spill)`). It
+            // must NOT run when no spill was ever present: `rm_spill` clears
+            // the dnode's spill slot, which is the last 128 bytes of the bonus
+            // union and therefore overlaps a >= 192-byte bonus — an
+            // unconditional clear would clobber bonus data sitting there.
             os.rm_spill(hdl.objid, io.arc, io.txg, io.executor)?;
         }
         let sb = os.close();
@@ -1098,7 +1102,7 @@ mod tests {
     use crate::arc::ArcCache;
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
-    use crate::sa::{sa_hdrsize, SA_LEGACY_ZPL_BONUSLEN};
+    use crate::sa::{sa_hdrsize, SA_LEGACY_ZPL_BONUSLEN, SA_ZPL_PROJID};
     use oxidefs_core::Txg;
 
     const TXG: Txg = Txg::from_u64(1);
@@ -1446,5 +1450,98 @@ mod tests {
             out, [0xD0u8; 2000],
             "the oversized update is rejected without corrupting the prior value"
         );
+    }
+
+    // -- projid (dynamic attr on a DMU_OT_SA object) -----------------------
+
+    #[test]
+    fn sa_object_carries_projid_alongside_legacy_zpl() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let os_id = os.id();
+        // A projid-bearing znode is a dedicated DMU_OT_SA object (C `z_is_sa`,
+        // the `zfs_sa_upgrade` model — `dmu_set_bonustype(db, DMU_OT_SA, tx)`
+        // + `sa_replace_all_by_template_locked`), created empty (bonuslen 0)
+        // and grown by the SA engine. A legacy DMU_OT_ZNODE bonus cannot carry
+        // a dynamic attr: it is locked to the 16-legacy layout 0 and never
+        // spills (C `sa.c:698`, `sa.c:780`).
+        os.create_object(100, DBLKSZ, ot::SA, ot::SA, &[], TXG, &dev)
+            .expect("create_object");
+        let sb = os.close();
+
+        let mut saos = SaOs::new(sb, os_id);
+        let io = ZapIo::new(TXG, &a, &dev);
+        saos.create(&[SA_ZPL_PROJID], &io)
+            .expect("create (register zpl_projid)");
+        assert_eq!(saos.user_table().len(), 17, "16 legacy + projid");
+        assert_eq!(saos.user_table()[16], 16, "zpl_projid registers at 16+");
+
+        // Set the dynamic projid (attr 16) = 42 first, then the full 16-legacy
+        // ZPL bonus (C `sa_add_projid`'s full bulk snapshot), each attr with a
+        // recognizable per-attr value. The C z_is_sa model (a znode whose SA
+        // record carries dynamic attrs) always pairs the legacy set with at
+        // least one dynamic attr, so the legacy set is never bare — and that
+        // is what keeps every intermediate layout a distinct lot > 1 (a bare
+        // 16-legacy set is exactly the seeded ZPL lot 0, which the SA-object
+        // read path treats as the dummy layout).
+        let legacy: [(u16, usize); 16] = [
+            (0, 16),
+            (1, 16),
+            (2, 16),
+            (3, 16),
+            (4, 8),
+            (5, 8),
+            (6, 8),
+            (7, 8),
+            (8, 8),
+            (9, 8),
+            (10, 8),
+            (11, 8),
+            (12, 8),
+            (13, 8),
+            (14, 32),
+            (15, 88),
+        ];
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        saos.update(&hdl, 16, &42u64.to_le_bytes(), &io)
+            .expect("update zpl_projid");
+        for (attr, len) in legacy {
+            let hdl = saos.handle_get(100, &io).expect("handle_get");
+            let val = vec![(attr + 1) as u8; len];
+            saos.update(&hdl, attr, &val, &io).expect("update legacy");
+        }
+
+        // Final state: the full legacy bonus + the projid all in the SA bonus
+        // (280 B = 8 hdr + 264 legacy + 8 projid, under the 320 B dnode bonus —
+        // no spill), the 8-byte SA header present, and a layout > 1 (not the
+        // ZNODE's fixed layout 0 — a DMU_OT_SA object carries dynamic attrs).
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        assert!(
+            hdl.spill.is_none(),
+            "280 B of attrs fit the 320 B SA bonus — no spill"
+        );
+        assert_eq!(
+            sa_hdrsize(&hdl.bonus),
+            8,
+            "a DMU_OT_SA bonus carries the 8-byte SA header (a ZNODE bonus has none)"
+        );
+        assert_eq!(hdl.bonus.len(), 280, "8 hdr + 264 legacy + 8 projid");
+        assert!(
+            hdl.bonus_tab.layout > 1,
+            "the legacy+dynamic layout is a new one (> 1), not the ZNODE layout 0"
+        );
+        // Every legacy ZPL attr round-trips intact alongside the projid.
+        for (attr, len) in legacy {
+            let mut out = vec![0u8; len];
+            saos.lookup(&hdl, attr, &mut out).expect("lookup legacy");
+            assert_eq!(
+                out,
+                vec![(attr + 1) as u8; len],
+                "legacy attr {attr} preserved"
+            );
+        }
+        // The dynamic projid (attr 16) round-trips too — the whole point.
+        assert_eq!(read_u64(&saos, &hdl, 16), 42, "zpl_projid = 42");
     }
 }

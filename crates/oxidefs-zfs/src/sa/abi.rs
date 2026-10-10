@@ -450,6 +450,25 @@ pub const SA_LEGACY_ZPL_LAYOUT: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1
 /// 16 attribute lengths).
 pub const SA_LEGACY_ZPL_BONUSLEN: usize = 264;
 
+/// The `zpl_projid` dynamic SA attr (C `ZPL_PROJID`, `zfs_sa.c:70`, index 21 of
+/// `zfs_attr_table`): the per-inode project id — 8 bytes, `SA_UINT64_ARRAY` —
+/// set on a znode when projectquota is enabled.
+///
+/// This is a **dynamic** (non-legacy) attr: it is *not* one of the fixed
+/// [`SA_LEGACY_ATTRS`] (those are the 264-byte `znode_phys_t` bonus). C carries
+/// it on a **dedicated `DMU_OT_SA` object** (`zp->z_is_sa`, the
+/// `zfs_sa_upgrade` model — `dmu_set_bonustype(db, DMU_OT_SA, tx)` +
+/// `sa_replace_all_by_template_locked`), because a legacy `DMU_OT_ZNODE` bonus
+/// is locked to the 16-legacy layout 0 and can never spill (C `sa.c:698`,
+/// `sa.c:780`). Registering it here (not in [`SA_LEGACY_ATTRS`]) keeps it out
+/// of the fixed legacy set so it is numbered at 16+ and carried by an
+/// `SA`-typed bonus alongside the legacy ZPL attrs.
+pub const SA_ZPL_PROJID: SaAttrReg = SaAttrReg {
+    name: "zpl_projid",
+    length: 8,
+    bswap: SaBswapType::SaUint64Array,
+};
+
 // ─────────────────────────────────────────────────────────────────────
 // The in-memory layout hash (C `sa_layout_info_hash`, sa.c:287-296)
 // ─────────────────────────────────────────────────────────────────────
