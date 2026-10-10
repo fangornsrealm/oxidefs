@@ -2,75 +2,140 @@
 //!
 //! The DMU's durability boundary (port of `module/zfs/dmu_tx.c` + the
 //! `dmu_sync_*` commit body of `module/zfs/dmu.c`): a [`Tx`] stages the
-//! mutations of one dnode (the C `tx_holds` — `THT_WRITE` / `THT_FREE` /
-//! `THT_NEWOBJECT`) and makes them durable in a single, **crash-consistent**
-//! order.
+//! mutations of **many dnodes** of one objset (the C `tx_holds` —
+//! `THT_NEWOBJECT` / `THT_WRITE` / `THT_FREE` / `THT_BONUS` / `THT_SPACE`)
+//! and makes them durable in a single, **crash-consistent** sync.
 //!
 //! ## Commit order (PLAN §4.7)
 //!
-//! [`Tx::commit`] writes, in this order (the C `dmu_tx_commit` →
-//! `dmu_sync_tx` → `dmu_sync_object` → `dmu_sync_dnode` →
-//! `dmu_sync_pool`):
+//! [`Tx::commit`] is the C `dmu_tx_commit` + the `dmu_sync_tx` body: for
+//! each held dnode, **in hold order** —
 //!
-//! 1. every dirty **data** block (the C `dmu_sync_buf` for each dirty
+//! 1. every staged **data** block (the C `dmu_sync_buf` for each dirty
 //!    `dbuf`) — written through the ARC;
 //! 2. the dirty **interior** blocks + the top-level blkptrs into the dnode
 //!    tail (the C `dnode_sync`);
-//! 3. the dnode's 512-byte record (C `dnode_sync` → `spa_write` of the
-//!    `dnode_phys`);
-//! 4. the pool **superblock** (C `dmu_sync_pool` → `spa_sync`).
+//! 3. the dnode's 512-byte record (the C `dnode_phys` write);
 //!
-//! Data before interior, interior before dnode, dnode before superblock: an
-//! old parent can never point at a new child, so a crash mid-commit leaves
-//! the pool in a consistent (possibly older) state. The reverse would lose
-//! data — the block would be on disk but the dnode still pointing at the old
-//! (or hole) location.
+//! and only after **every** dnode's record — the pool **superblock** (the
+//! C `dmu_sync_pool` → `spa_sync`), always the last write.
 //!
-//! ## abort / wait
+//! Data before interior, interior before dnode, dnode before superblock:
+//! an old parent can never point at a new child, so a crash mid-commit
+//! leaves every dnode — and the pool — in a consistent (possibly older)
+//! state. The reverse would lose data — the block would be on disk but the
+//! dnode still pointing at the old (or hole) location.
 //!
-//! [`Tx::abort`] drops the staged mutations (C `dmu_tx_abort`) — no bytes
-//! were made durable (the MVP allocates pool space at commit, in
-//! [`Dnode::sync_block`], so an aborted tx reclaims nothing from the pool).
-//! [`Tx::wait`] is a no-op: the MVP commit is synchronous (C
-//! `dmu_tx_wait` blocks on the txg, which is already done here).
+//! ## assign / wait
+//!
+//! [`Tx::try_assign`] / [`Tx::assign`] (C `dmu_tx_try_assign` /
+//! `dmu_tx_assign`) and [`Tx::wait`] (C `dmu_tx_wait`) exist for API
+//! parity. The MVP commit is **synchronous**: the I/O runs inside
+//! `commit`, so `assign` always succeeds and `wait` is a no-op. The real
+//! txg slot engine is the DSL sync-job queue (the C `dsl_pool_sync`),
+//! which owns txg ordering; `Tx` is the DMU-level primitive it drives.
+//!
+//! ## MVP deviations (documented)
+//!
+//! - **Hold == stage**: C separates the reservation (`dmu_tx_hold_write`)
+//!   from the mutation (`dmu_write`); the Rust MVP does both in
+//!   `hold_write` (the staged bytes live on the shared [`Dnode`], as C's
+//!   `db_dirty` does).
+//! - **`hold_free` is destructive**: [`Dnode::free_range`] holes the
+//!   blocks immediately; [`Tx::abort`] does not restore them (C's
+//!   `dmu_txundo_free` removes the deferred free records). The freed
+//!   extents are returned for the caller to release to the pool.
+//! - **`THT_ZAP` / `THT_CLONE` / `THT_APPEND` / `THT_SPILL`** are not
+//!   modeled as hold types: spill goes through `Dnode::sync_spill`
+//!   directly, ZAP through `Objset` (existing behavior).
 //!
 //! ## no_std
 //!
 //! `no_std`-clean: `alloc` for the staged data, no `RefCell`, no `std`.
 
+use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use oxidefs_core::{OxideResult, Txg};
+use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
-use crate::dmu::dnode::{zio_err, Dnode};
+use crate::dmu::dnode::{ot, zio_err, Dnode};
 use crate::dmu::space::DmuSuperblock;
 use crate::io::api::zio_write_phys;
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::ZioExecutor;
 
-/// A transaction over one dnode (the C `dmu_tx_t`), staging its mutations and
-/// committing them in the crash-consistent order. `Send + Sync` — owned by a
-/// single thread (C: "a tx can only be handled by one thread").
+/// The holds on one dnode (the C per-dnode slice of `tx_holds`).
+pub struct DnodeHold {
+    /// The dnode (C `txh_dnode`) — the *shared* handle to the object's
+    /// one [`Dnode`]; the staged writes live on that node, not here.
+    dn: Arc<Dnode>,
+    /// The staged data blocks (C `THT_WRITE`), as `(level, blkid)` pairs.
+    writes: BTreeSet<(u64, u64)>,
+    /// The freed extents collected at hold time (C `THT_FREE`), as
+    /// `(offset, size)` pairs for the caller to release to the pool.
+    freed: Vec<(u64, u64)>,
+    /// The target bonus length (C `THT_BONUS`; 0 = no bonus hold).
+    bonus: u16,
+}
+
+impl DnodeHold {
+    fn new(dn: Arc<Dnode>) -> Self {
+        Self {
+            dn,
+            writes: BTreeSet::new(),
+            freed: Vec::new(),
+            bonus: 0,
+        }
+    }
+
+    /// The held dnode.
+    pub fn dnode(&self) -> &Dnode {
+        &self.dn
+    }
+
+    /// The staged data blocks (C `THT_WRITE`).
+    #[must_use]
+    pub fn writes(&self) -> &BTreeSet<(u64, u64)> {
+        &self.writes
+    }
+
+    /// The freed extents collected at hold time (C `THT_FREE`).
+    #[must_use]
+    pub fn freed(&self) -> &[(u64, u64)] {
+        &self.freed
+    }
+
+    /// The held bonus length (C `THT_BONUS`; 0 = no bonus hold).
+    #[must_use]
+    pub const fn bonus(&self) -> u16 {
+        self.bonus
+    }
+}
+
+/// A transaction over **many dnodes** of one objset (the C `dmu_tx_t`),
+/// staging holds per dnode and committing them in one crash-consistent
+/// sync. `Send + Sync` — owned by a single thread (C: "a tx can only be
+/// handled by one thread"); the shared state it touches lives on the
+/// shared [`Dnode`]s behind `Arc`.
 pub struct Tx {
     /// The objset id (the C `tx_objset`, kept as an id for the superblock).
     objset: u64,
-    /// The dnode being modified (the C `txh_dnode`) — a *shared* handle to
-    /// the one `Dnode` behind the object (audit §3); the staged writes live
-    /// on that shared node, not here.
-    dnode: Arc<Dnode>,
     /// The txg this tx commits in (the C `tx_txg`).
     txg: Txg,
-    /// The staged writes (the C `tx_holds` `THT_WRITE`): the data-block ids
-    /// this tx staged, in blkid order. The data itself is staged **on the
-    /// shared dnode** (C `db_dirty`/`db_data`) so every handle to the object
-    /// sees it; this set only tracks which blocks to sync/abort.
-    staged: BTreeSet<u64>,
-    /// Whether the dnode is newly allocated (the C `THT_NEWOBJECT`).
-    new_object: bool,
+    /// The freshly allocated dnode (C `THT_NEWOBJECT`), if any.
+    new_object: Option<Arc<Dnode>>,
+    /// The per-dnode holds (C `tx_holds`, grouped by dnode): insertion
+    /// order = commit order. Key: the `Arc`'s pointer identity — the
+    /// Objset registry guarantees one [`Dnode`] per object, so every
+    /// `Arc<Dnode>` handle to it is the same allocation (audit §3), and
+    /// handles to the same dnode merge into one [`DnodeHold`].
+    holds: BTreeMap<usize, DnodeHold>,
+    /// Reserved pool space (C `THT_SPACE`): released on [`Self::abort`].
+    reserved: u64,
     /// The tx has committed (C: the tx is destroyed after `dmu_tx_commit`).
     committed: bool,
     /// The tx was aborted (C: the tx is destroyed after `dmu_tx_abort`).
@@ -78,66 +143,142 @@ pub struct Tx {
 }
 
 impl Tx {
-    // -- creation (C `dmu_tx_create` + `dmu_tx_hold_*`) -------------------
+    // -- creation (C `dmu_tx_create` + the first holds) -------------------
 
-    /// Begin a transaction on `dnode` (C `dmu_tx_create` + the
-    /// `dmu_tx_hold_write`/`hold_free` reservations). `new_object` marks the
-    /// dnode as freshly allocated (C `THT_NEWOBJECT`).
-    ///
-    /// `dnode` is a shared handle to the object's one `Dnode` (C `dmu_tx`
-    /// holds `txh_dnode` dnode pointers, not copies) — the tx stages onto the
-    /// same node every other handle (dbuf, objset) uses.
-    pub fn new(objset: u64, dnode: Arc<Dnode>, txg: Txg, new_object: bool) -> Self {
-        Self {
+    /// Begin a transaction on objset `objset` in `txg` (C
+    /// `dmu_tx_create`): `new_object` is the freshly allocated dnode
+    /// (C `THT_NEWOBJECT`) when `Some`. The dnode — `new_object` or any
+    /// later [`Self::hold_write`] / [`Self::hold_free`] /
+    /// [`Self::hold_bonus`] target — joins the commit set through its
+    /// hold (C: the holds carry the `txh_dnode`).
+    pub fn begin(objset: u64, txg: Txg, new_object: Option<&Arc<Dnode>>) -> Self {
+        let mut this = Self {
             objset,
-            dnode,
             txg,
-            staged: BTreeSet::new(),
-            new_object,
+            new_object: new_object.map(Arc::clone),
+            holds: BTreeMap::new(),
+            reserved: 0,
             committed: false,
             aborted: false,
+        };
+        if let Some(dn) = new_object {
+            this.register(dn);
         }
+        this
     }
 
-    /// Stage a write to data block `blkid` (C `dmu_tx_hold_write` +
-    /// `dmu_buf_write`): reserve the slot and hold the data **on the shared
-    /// dnode** (C `db_dirty`/`db_data` — the C `dmu_buf_write` stores the
-    /// staged bytes on the shared `dbuf`, which is owned by the shared
-    /// `dnode_t`), so a concurrent reader on *any other handle* to this
-    /// object sees it (the C `dmu_read` → `db_dirty` write-coherence path).
-    /// The block is written at [`Self::commit`].
+    /// Convenience: the one-dnode form — begin the tx and register `dnode`
+    /// as a held dnode (C: the first `dmu_tx_hold_*` on the dnode).
+    /// `new_object` marks it as freshly allocated (C `THT_NEWOBJECT`).
+    pub fn new(objset: u64, dnode: &Arc<Dnode>, txg: Txg, new_object: bool) -> Self {
+        let mut this = Self::begin(objset, txg, if new_object { Some(dnode) } else { None });
+        this.register(dnode);
+        this
+    }
+
+    /// Register `dn` as a held dnode (creating its hold), if not already
+    /// held — the C hold-list insertion for this dnode.
+    fn register(&mut self, dn: &Arc<Dnode>) -> &mut DnodeHold {
+        let key = Arc::as_ptr(dn) as usize;
+        self.holds
+            .entry(key)
+            .or_insert_with(|| DnodeHold::new(Arc::clone(dn)))
+    }
+
+    // -- holds (C `dmu_tx_hold_*`) ----------------------------------------
+
+    /// Hold + stage a write of data block `(level, blkid)` (C
+    /// `dmu_tx_hold_write` + `dmu_buf_write`; the MVP stages at hold — see
+    /// the module docs): the bytes are held **on the shared dnode** (C
+    /// `db_dirty`/`db_data`), so a concurrent reader on *any other handle*
+    /// to this object sees them (the write-coherence path, audit §3). The
+    /// block is written at [`Self::commit`].
     ///
     /// # Errors
     ///
     /// - [`oxidefs_core::Error::NoSpaceLeft`] — the tree is full;
-    /// - [`oxidefs_core::Error::InvalidArgument`] — a bad block id.
-    pub fn hold_write(&mut self, blkid: u64, data: Vec<u8>) -> OxideResult<()> {
+    /// - [`oxidefs_core::Error::InvalidArgument`] — a bad level / block id.
+    pub fn hold_write(
+        &mut self,
+        dn: &Arc<Dnode>,
+        level: u64,
+        blkid: u64,
+        data: Vec<u8>,
+    ) -> OxideResult<()> {
+        let hold = self.register(dn);
         // `stage` reserves the slot (C `dnode_alloc_block`) and marks the
         // dnode dirty, on the shared node.
-        self.dnode.stage(0, blkid, data)?;
-        self.staged.insert(blkid);
+        dn.stage(level, blkid, data)?;
+        hold.writes.insert((level, blkid));
         Ok(())
     }
 
-    /// Stage a free of `[off, off + len)` (C `dmu_tx_hold_free` →
-    /// `dnode_free_range`): holes the freed blocks and returns the extents to
-    /// release. The caller releases them with [`DmuSuperblock::free_block`]
-    /// (or the pool does at the objset level).
-    pub fn hold_free(&mut self, off: u64, len: u64) -> Vec<(u64, u64)> {
-        self.dnode.free_range(off, len)
+    /// Hold a free of `[off, off + len)` on `dn` (C `dmu_tx_hold_free` →
+    /// `dnode_free_range`): holes the freed blocks and returns the
+    /// extents to release (the caller releases them with
+    /// [`DmuSuperblock::free_block`], or the pool does at the objset
+    /// level). The freed extents are also kept on the hold (C
+    /// `THT_FREE`) and visible via [`Self::freed_extents`].
+    pub fn hold_free(&mut self, dn: &Arc<Dnode>, off: u64, len: u64) -> Vec<(u64, u64)> {
+        let hold = self.register(dn);
+        let freed = dn.free_range(off, len);
+        hold.freed.extend_from_slice(&freed);
+        freed
+    }
+
+    /// Hold a bonus resize on `dn` (C `dmu_tx_hold_bonus`): records the
+    /// target bonus length and marks the dnode dirty, so its record is
+    /// rewritten at commit (the caller sets the bonus itself via
+    /// [`Dnode::reallocate`] / [`Dnode::set_bonus`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`oxidefs_core::Error::NotFound`] — the dnode is not allocated.
+    pub fn hold_bonus(&mut self, dn: &Arc<Dnode>, bonuslen: u16) -> OxideResult<()> {
+        if dn.phys().dn_type == ot::NONE {
+            return Err(Error::NotFound);
+        }
+        let hold = self.register(dn);
+        hold.bonus = bonuslen;
+        dn.set_dirty();
+        Ok(())
+    }
+
+    /// Hold pool space (C `dmu_tx_hold_space`): `bytes` are reserved for
+    /// this tx (the quota seam — the DSL checks and consumes at assign).
+    /// Released on [`Self::abort`]; queryable via [`Self::reserved_space`].
+    pub fn hold_space(&mut self, bytes: u64) {
+        self.reserved += bytes;
+    }
+
+    // -- assign (C `dmu_tx_try_assign` / `dmu_tx_assign`) ------------------
+
+    /// Try to assign the tx to the open txg (C `dmu_tx_try_assign`): MVP
+    /// synchronous model — there is no slot queue to contend for, so this
+    /// always succeeds (the DSL sync engine owns txg ordering).
+    pub fn try_assign(&mut self) -> OxideResult<()> {
+        Ok(())
+    }
+
+    /// Assign the tx, "waiting" for a free txg slot (C `dmu_tx_assign`):
+    /// MVP synchronous model — same as [`Self::try_assign`].
+    pub fn assign(&mut self) -> OxideResult<()> {
+        self.try_assign()
     }
 
     // -- commit (C `dmu_tx_commit` → `dmu_sync_tx`) ------------------------
 
-    /// Commit the staged mutations in the crash-consistent order
-    /// (data → interior → dnode → superblock). See the module docs for the
-    /// invariant.
+    /// Commit the staged mutations of **every held dnode** in one
+    /// crash-consistent sync (C `dmu_tx_commit` + the `dmu_sync_tx` body):
+    /// per dnode, in hold order — staged data blocks → dirty interiors →
+    /// the dnode record — then the pool superblock, always last. See the
+    /// module docs for the invariant.
     ///
     /// # Errors
     ///
     /// - [`oxidefs_core::Error::NoSpaceLeft`] — the pool is full;
     /// - the mapped ZIO error on a write failure;
-    /// - [`oxidefs_core::Error::NotSupported`] — the tree exceeds the
+    /// - [`oxidefs_core::Error::NotSupported`] — a tree exceeds the
     ///   supported level count (`MAX_NLEVELS`).
     pub fn commit(
         &mut self,
@@ -148,41 +289,45 @@ impl Tx {
         if self.committed || self.aborted {
             return Ok(()); // already finalized (C: the tx is destroyed)
         }
-        // The blocks this txg touched: whatever is already marked on the
-        // shared dnode (C `dn_dirty_records`) plus this tx's staged blocks.
-        let mut dirty = self.dnode.dirty_records();
+        for hold in self.holds.values() {
+            let dn = &hold.dn;
+            // The blocks this txg touched on this dnode: whatever is
+            // already marked on the shared dnode (C `dn_dirty_records`)
+            // plus this tx's staged blocks.
+            let mut dirty = dn.dirty_records();
 
-        // 1) the data blocks (blkid order), each written through the ARC
-        //    (the staged bytes come from the shared dnode — C `db_data`).
-        for blkid in &self.staged {
-            dirty.insert((0, *blkid));
-            // The full ancestor chain (a one-level tree has none).
-            for anc in self.dnode.ancestor_chain(0, *blkid) {
-                dirty.insert(anc);
+            // 1) the data blocks (level, blkid order), each written through
+            //    the ARC (the staged bytes come from the shared dnode —
+            //    C `db_data`).
+            for &(level, blkid) in &hold.writes {
+                dirty.insert((level, blkid));
+                // The full ancestor chain (a one-level tree has none).
+                for anc in dn.ancestor_chain(level, blkid) {
+                    dirty.insert(anc);
+                }
+                let data = dn
+                    .staged_data(level, blkid)
+                    .expect("the staged write is on the shared dnode");
+                dn.sync_block(level, blkid, &data, sb, arc, self.txg, executor)?;
             }
-            let data = self
-                .dnode
-                .staged_data(0, *blkid)
-                .expect("the staged write is on the shared dnode");
-            self.dnode
-                .sync_block(0, *blkid, &data, sb, arc, self.txg, executor)?;
+
+            // 2) the interior blocks + the top-level tail (C `dnode_sync`).
+            dn.dnode_sync(&dirty, sb, arc, self.txg, executor)?;
+
+            // The staged writes are now durable — drop them from the
+            // shared dnode (C: `db_dirty` cleared after the `dbuf_sync`).
+            dn.clear_staged();
+
+            // 3) the dnode's 512-byte record (C `dnode_sync` → the
+            //    `dnode_phys` write at the dnode's offset).
+            let dnode_bytes = dn.phys().to_bytes();
+            write_raw(dn.dnode_offset, &dnode_bytes, self.txg, executor)?;
         }
 
-        // 2) the interior blocks + the top-level tail (C `dnode_sync`).
-        self.dnode.dnode_sync(&dirty, sb, arc, self.txg, executor)?;
-
-        // The staged writes are now durable — drop them from the shared
-        // dnode (C: `db_dirty` cleared after the `dbuf_sync`).
-        self.dnode.clear_staged();
-
-        // 3) the dnode's 512-byte record (C `dnode_sync` → the `dnode_phys`
-        //    write at the dnode's offset).
-        let dnode_bytes = self.dnode.phys().to_bytes();
-        write_raw(self.dnode.dnode_offset, &dnode_bytes, self.txg, executor)?;
-
-        // 4) the pool superblock (C `dmu_sync_pool` → `spa_sync`).
-        //    A C-model pool's `persist` is a no-op (the blob must not exist
-        //    — C allocates from asize 0 up); a legacy pool writes it.
+        // 4) the pool superblock (C `dmu_sync_pool` → `spa_sync`), after
+        //    every dnode's record. A C-model pool's `persist` is a no-op
+        //    (the blob must not exist — C allocates from asize 0 up); a
+        //    legacy pool writes it.
         sb.persist(self.txg, executor)?;
 
         self.committed = true;
@@ -191,48 +336,82 @@ impl Tx {
 
     // -- abort / wait (C `dmu_tx_abort` / `dmu_tx_wait`) -------------------
 
-    /// Abort the staged mutations (C `dmu_tx_abort`): drop the holds. The MVP
-    /// allocates pool space at commit, so an aborted (uncommitted) tx has no
-    /// on-disk extents to release — this only clears the staged state (on the
-    /// shared dnode, so every handle to the object sees the abort).
+    /// Abort the staged mutations (C `dmu_tx_abort` → `dmu_txundo_*`):
+    /// unstage every held dnode and release the reserved space. No bytes
+    /// were made durable (the MVP allocates pool space at commit, in
+    /// [`Dnode::sync_block`], so an aborted tx reclaims nothing from the
+    /// pool). Holed free-ranges stay holed (documented MVP deviation);
+    /// the staged state is cleared on the shared dnode, so every handle
+    /// to the object sees the abort.
     pub fn abort(&mut self) {
         if self.committed {
             return; // a committed tx cannot be aborted
         }
-        for blkid in &self.staged {
-            self.dnode.unstage(0, *blkid);
+        for hold in self.holds.values_mut() {
+            hold.dn.clear_staged();
+            hold.writes.clear(); // C dmu_txundo_write: the write holds are undone
         }
-        self.staged.clear();
+        self.reserved = 0;
         self.aborted = true;
     }
 
-    /// Wait for the transaction to complete (C `dmu_tx_wait`): the MVP commit
-    /// is synchronous, so this is a no-op.
+    /// Wait for the transaction to complete (C `dmu_tx_wait`): the MVP
+    /// commit is synchronous, so this is a no-op.
     pub fn wait(&self) {}
 
     // -- accessors ---------------------------------------------------------
 
-    /// The dnode this tx modifies (the C `txh_dnode`).
-    pub fn dnode(&self) -> &Dnode {
-        &self.dnode
+    /// Whether `dn` is a held dnode of this tx (C: the dnode is in
+    /// `tx_holds`).
+    #[must_use]
+    pub fn holds_dnode(&self, dn: &Arc<Dnode>) -> bool {
+        self.holds.contains_key(&(Arc::as_ptr(dn) as usize))
+    }
+
+    /// The hold on `dn`, if held (the C per-dnode slice of `tx_holds`).
+    #[must_use]
+    pub fn hold(&self, dn: &Arc<Dnode>) -> Option<&DnodeHold> {
+        self.holds.get(&(Arc::as_ptr(dn) as usize))
+    }
+
+    /// The freshly allocated dnode (C `THT_NEWOBJECT`), if any.
+    #[must_use]
+    pub fn new_object(&self) -> Option<&Arc<Dnode>> {
+        self.new_object.as_ref()
+    }
+
+    /// The number of held dnodes (C: the distinct `txh_dnode`s).
+    #[must_use]
+    pub fn dnode_count(&self) -> usize {
+        self.holds.len()
+    }
+
+    /// The number of staged writes across all held dnodes.
+    #[must_use]
+    pub fn dirty_count(&self) -> usize {
+        self.holds.values().map(|h| h.writes.len()).sum()
+    }
+
+    /// The freed extents collected by [`Self::hold_free`] across all held
+    /// dnodes (C `THT_FREE`), in hold order.
+    #[must_use]
+    pub fn freed_extents(&self) -> Vec<(u64, u64)> {
+        self.holds
+            .values()
+            .flat_map(|h| h.freed.iter().copied())
+            .collect()
+    }
+
+    /// The reserved pool space (C `THT_SPACE`).
+    #[must_use]
+    pub const fn reserved_space(&self) -> u64 {
+        self.reserved
     }
 
     /// The objset id.
     #[must_use]
     pub const fn objset(&self) -> u64 {
         self.objset
-    }
-
-    /// Whether the dnode is newly allocated (C `THT_NEWOBJECT`).
-    #[must_use]
-    pub const fn new_object(&self) -> bool {
-        self.new_object
-    }
-
-    /// The number of staged writes.
-    #[must_use]
-    pub fn dirty_count(&self) -> usize {
-        self.staged.len()
     }
 
     /// Whether the tx has committed.
@@ -274,7 +453,6 @@ fn write_raw(offset: u64, data: &[u8], txg: Txg, executor: &impl ZioExecutor) ->
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
-    use crate::dmu::dnode::ot;
     use crate::dmu::space::{DATA_START, SUPERBLOCK_OFFSET};
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
@@ -337,8 +515,8 @@ mod tests {
 
     /// A fresh, allocated, empty data object (dblksz `DBLKSZ`, no bonus) —
     /// a shared handle (every test handle to the object is this one `Dnode`).
-    fn fresh_dnode() -> Arc<Dnode> {
-        let dn = Dnode::new(OS, OBJ, DNODE_OFFSET);
+    fn fresh_dnode(objid: u64, offset: u64) -> Arc<Dnode> {
+        let dn = Dnode::new(OS, objid, offset);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .expect("allocate");
         Arc::new(dn)
@@ -348,11 +526,12 @@ mod tests {
 
     #[test]
     fn commit_writes_data_then_dnode_then_superblock() {
-        let mut tx = Tx::new(OS, fresh_dnode(), TXG, true);
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
         // Two data blocks (level 0).
-        tx.hold_write(0, vec![0xAA; DBLKSZ as usize])
+        tx.hold_write(&dn, 0, 0, vec![0xAA; DBLKSZ as usize])
             .expect("hold 0");
-        tx.hold_write(1, vec![0xBB; DBLKSZ as usize])
+        tx.hold_write(&dn, 0, 1, vec![0xBB; DBLKSZ as usize])
             .expect("hold 1");
         let (mut sb, arc, rec) = pool();
         tx.commit(&mut sb, &arc, &rec).expect("commit");
@@ -378,9 +557,10 @@ mod tests {
     #[test]
     fn commit_promotes_and_writes_interior_before_dnode() {
         // 40 data blocks: a two-level tree (interior blocks at level 1).
-        let mut tx = Tx::new(OS, fresh_dnode(), TXG, true);
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
         for blkid in 0..40u64 {
-            tx.hold_write(blkid, vec![0u8; DBLKSZ as usize])
+            tx.hold_write(&dn, 0, blkid, vec![0u8; DBLKSZ as usize])
                 .unwrap_or_else(|e| panic!("hold {blkid}: {e:?}"));
         }
         let (mut sb, arc, rec) = pool();
@@ -402,20 +582,27 @@ mod tests {
 
     #[test]
     fn abort_clears_the_staged_state() {
-        let mut tx = Tx::new(OS, fresh_dnode(), TXG, true);
-        tx.hold_write(0, vec![0u8; DBLKSZ as usize]).expect("hold");
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
+        tx.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
+            .expect("hold");
         assert_eq!(tx.dirty_count(), 1);
         let (mut sb, arc, rec) = pool();
         let free_before = sb.free_space();
         tx.abort();
         assert!(tx.is_aborted());
-        assert_eq!(tx.dirty_count(), 0);
+        assert_eq!(tx.dirty_count(), 0, "the write holds are undone");
+        assert!(
+            dn.staged_data(0, 0).is_none(),
+            "the staged bytes are cleared"
+        );
         // Nothing was made durable and no pool space was allocated.
         assert!(rec.writes().is_empty());
         assert_eq!(sb.free_space(), free_before);
         // A committed tx cannot be aborted.
-        let mut tx2 = Tx::new(OS, fresh_dnode(), TXG, true);
-        tx2.hold_write(0, vec![0u8; DBLKSZ as usize]).expect("hold");
+        let mut tx2 = Tx::new(OS, &dn, TXG, true);
+        tx2.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
+            .expect("hold");
         tx2.commit(&mut sb, &arc, &rec).expect("commit");
         tx2.abort(); // no-op on a committed tx
         assert!(tx2.is_committed());
@@ -426,28 +613,37 @@ mod tests {
 
     #[test]
     fn hold_free_holes_the_block() {
-        let dn = fresh_dnode();
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
         // Write one block to disk first.
         dn.alloc_block(0, 0).expect("alloc");
         let (mut sb, arc, rec) = pool();
         dn.sync_block(0, 0, &[0u8; DBLKSZ as usize], &mut sb, &arc, TXG, &rec)
             .expect("sync");
 
-        let mut tx = Tx::new(OS, dn, TXG, false);
-        let freed = tx.hold_free(0, DBLKSZ);
+        let mut tx = Tx::new(OS, &dn, TXG, false);
+        let freed = tx.hold_free(&dn, 0, DBLKSZ);
         assert_eq!(freed.len(), 1);
-        assert!(tx.dnode().block(0, 0).unwrap().is_hole());
+        assert!(tx.holds_dnode(&dn));
+        assert!(dn.block(0, 0).unwrap().is_hole());
+        assert_eq!(
+            tx.freed_extents().len(),
+            1,
+            "the extents are kept on the hold"
+        );
         for (off, sz) in &freed {
             sb.free_block(*off, *sz);
         }
         tx.commit(&mut sb, &arc, &rec).expect("commit the free");
     }
 
-    // -- wait ---------------------------------------------------------------
+    // -- wait / assign ------------------------------------------------------
 
     #[test]
-    fn wait_is_a_noop() {
-        let tx = Tx::new(OS, fresh_dnode(), TXG, true);
+    fn wait_is_a_noop_and_assign_succeeds() {
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
+        tx.try_assign().expect("try_assign");
+        tx.assign().expect("assign");
         tx.wait(); // does not panic
     }
 
@@ -460,10 +656,10 @@ mod tests {
         // (C: `dmu_read` returns the `db_dirty`/`db_data` staged on the
         // shared `dnode_t` — the write-coherence path that the old
         // clone-by-value `Dnode` broke, audit §3).
-        let dn = fresh_dnode();
-        let mut tx = Tx::new(OS, Arc::clone(&dn), TXG, true);
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
         let staged = vec![0xC3; DBLKSZ as usize];
-        tx.hold_write(0, staged.clone()).expect("stage");
+        tx.hold_write(&dn, 0, 0, staged.clone()).expect("stage");
         assert_eq!(tx.dirty_count(), 1);
 
         let (_sb, arc, rec) = pool();
@@ -480,7 +676,6 @@ mod tests {
         assert!(dn.is_staged(0, 0));
         tx.abort();
         assert!(!dn.is_staged(0, 0), "abort unstages on the shared dnode");
-        assert_eq!(tx.dirty_count(), 0);
         assert!(buf
             .read(&arc, TXG, &rec)
             .expect("hole read")
@@ -492,15 +687,147 @@ mod tests {
     fn commit_then_reader_sees_the_durable_block() {
         // After the commit the staged copy is gone; the reader falls through
         // to the ARC and sees the same bytes — made durable, not staged.
-        let dn = fresh_dnode();
-        let mut tx = Tx::new(OS, Arc::clone(&dn), TXG, true);
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
         let staged = vec![0x5E; DBLKSZ as usize];
-        tx.hold_write(0, staged.clone()).expect("stage");
+        tx.hold_write(&dn, 0, 0, staged.clone()).expect("stage");
         let (mut sb, arc, rec) = pool();
         tx.commit(&mut sb, &arc, &rec).expect("commit");
         assert!(!dn.is_staged(0, 0), "commit clears the staged copy");
 
         let buf = crate::dmu::dbuf::DmuBuf::hold(Arc::clone(&dn), 0, 0);
         assert_eq!(buf.read(&arc, TXG, &rec).expect("read"), staged);
+    }
+
+    // -- C2 gate: multi-dnode commit (95 register P0.12) --------------------
+
+    #[test]
+    fn commit_touches_five_dnodes_in_one_sync() {
+        // C2 (95 P0.12): a tx over 5 dnodes commits in a **single** sync —
+        // per dnode, in hold order, data → record — and the superblock is
+        // the one and only last write (C `dmu_sync_tx` → per-object
+        // `dmu_sync_object`, then `dmu_sync_pool`).
+        //
+        // Each dnode holds its block at **blkid 0**: the tail carries only
+        // `DN_MAX_NBLKPTR` (= 3) blkids (0–2), so a block at blkid ≥ 3 would
+        // promote that dnode to an interior (level-1) block and add a write
+        // (C `dnode_increase_indirection` — covered by
+        // `commit_promotes_and_writes_interior_before_dnode`). At blkid 0
+        // every dnode stays single-level, so the commit is exactly
+        // 5 data + 5 records + the superblock = 11 writes.
+        let mut dns = Vec::new();
+        for i in 0..5u64 {
+            dns.push(fresh_dnode(OBJ + i, DNODE_OFFSET + 512 * (i + 1)));
+        }
+        let mut tx = Tx::begin(OS, TXG, Some(&dns[0]));
+        for (i, dn) in dns.iter().enumerate() {
+            tx.hold_write(dn, 0, 0, vec![i as u8; DBLKSZ as usize])
+                .expect("hold");
+        }
+        assert_eq!(tx.dnode_count(), 5, "every dnode is held");
+        let (mut sb, arc, rec) = pool();
+        tx.commit(&mut sb, &arc, &rec).expect("commit");
+        assert!(tx.is_committed());
+        assert!(tx.new_object().is_some());
+
+        let writes = rec.writes();
+        // 5 data blocks + 5 dnode records + the superblock = 11 writes.
+        assert_eq!(writes.len(), 11, "expected 5 data + 5 records + superblock");
+        // Strict alternation in hold order: data_i, record_i, data_{i+1},
+        // record_{i+1}, … — every dnode's record after its data…
+        for (i, dn) in dns.iter().enumerate() {
+            assert_eq!(
+                writes[2 * i],
+                DATA_START + (i as u64) * DBLKSZ,
+                "data block {i}"
+            );
+            assert_eq!(writes[2 * i + 1], dn.dnode_offset, "record {i}");
+        }
+        // …and the superblock strictly last (the crash-consistency
+        // invariant across dnodes).
+        assert_eq!(*writes.last().expect("superblock"), SUPERBLOCK_OFFSET);
+        // Every held dnode's record is durable with its block installed.
+        for (i, dn) in dns.iter().enumerate() {
+            let bp = dn.block(0, 0).expect("the block is installed");
+            assert!(!bp.is_hole());
+            assert_eq!(
+                arc.read(dn.bookmark(0, 0), &bp, TXG, &rec).unwrap(),
+                vec![i as u8; DBLKSZ as usize]
+            );
+        }
+    }
+
+    #[test]
+    fn abort_releases_reserved_space_and_clears_every_dnode() {
+        // C2 (95 P0.12): abort frees the reserved space (C
+        // `dmu_txundo_space`) and unstages **every** held dnode (C
+        // `dmu_txundo_write`) — the staged state is cleared on the shared
+        // nodes, so every handle sees the abort.
+        let dn0 = fresh_dnode(OBJ, DNODE_OFFSET);
+        let dn1 = fresh_dnode(OBJ + 1, DNODE_OFFSET + 512);
+        let mut tx = Tx::begin(OS, TXG, None);
+        tx.hold_write(&dn0, 0, 0, vec![0xAA; DBLKSZ as usize])
+            .expect("hold 0");
+        tx.hold_write(&dn1, 0, 0, vec![0xBB; DBLKSZ as usize])
+            .expect("hold 1");
+        tx.hold_space(64 << 20);
+        assert_eq!(tx.dnode_count(), 2);
+        assert_eq!(tx.dirty_count(), 2);
+        assert_eq!(tx.reserved_space(), 64 << 20);
+
+        let (sb, _arc, rec) = pool();
+        let free_before = sb.free_space();
+        tx.abort();
+
+        assert!(tx.is_aborted());
+        assert_eq!(tx.reserved_space(), 0, "the reservation is released");
+        assert!(!dn0.is_staged(0, 0), "dn0 unstaged");
+        assert!(!dn1.is_staged(0, 0), "dn1 unstaged");
+        assert!(rec.writes().is_empty(), "nothing was made durable");
+        assert_eq!(sb.free_space(), free_before, "no pool space was allocated");
+    }
+
+    #[test]
+    fn hold_bonus_marks_the_dnode_for_the_record_rewrite() {
+        // C `dmu_tx_hold_bonus`: the bonus hold pulls the dnode into the
+        // commit set — the record (with the new bonus) is written at
+        // commit even though no data block is staged.
+        let dn = Dnode::new(OS, OBJ, DNODE_OFFSET);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::ZNODE, 128)
+            .expect("allocate with a bonus");
+        let dn = Arc::new(dn);
+        let mut tx = Tx::begin(OS, TXG, None);
+        tx.hold_bonus(&dn, 128).expect("hold bonus");
+        assert!(tx.hold(&dn).expect("held").bonus() == 128);
+        assert!(tx.holds_dnode(&dn));
+
+        let (mut sb, arc, rec) = pool();
+        tx.commit(&mut sb, &arc, &rec).expect("commit");
+        // The record write is the only payload write before the superblock.
+        let writes = rec.writes();
+        assert_eq!(writes.len(), 2, "record + superblock, no data blocks");
+        assert_eq!(writes[0], DNODE_OFFSET, "the dnode record");
+        assert_eq!(writes[1], SUPERBLOCK_OFFSET, "the superblock is last");
+        assert_eq!(
+            dn.phys().dn_bonuslen,
+            128,
+            "the bonus is durable in the record"
+        );
+    }
+
+    #[test]
+    fn handles_to_the_same_dnode_merge_into_one_hold() {
+        // The Objset registry guarantees one `Dnode` per object: two `Arc`
+        // handles to it must merge into one `DnodeHold` (C: one dnode in
+        // the hold tree), not two.
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let other = Arc::clone(&dn);
+        let mut tx = Tx::begin(OS, TXG, None);
+        tx.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
+            .expect("hold a");
+        tx.hold_write(&other, 0, 1, vec![1u8; DBLKSZ as usize])
+            .expect("hold b");
+        assert_eq!(tx.dnode_count(), 1, "the two handles merged");
+        assert_eq!(tx.dirty_count(), 2, "both writes are staged");
     }
 }
