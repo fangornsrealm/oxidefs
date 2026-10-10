@@ -79,7 +79,9 @@ use crate::compress::{lz4_compress, ZioCompress};
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
-use crate::dmu::space::{DmuSuperblock, IND_BLOCKPTRS, IND_BLOCKSIZE, MAX_NLEVELS, MIN_BLKSIZE};
+use crate::dmu::space::{
+    DmuSuperblock, DNODE_BYTES, IND_BLOCKPTRS, IND_BLOCKSIZE, MAX_NLEVELS, MIN_BLKSIZE,
+};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::zio::ZioExecutor;
@@ -1508,10 +1510,23 @@ impl Dnode {
 
     /// Serialize the block map into the on-disk dnode (C `dnode_sync`):
     ///
+    /// 0. **free gate** (C `dnode_sync`: `freeing_dnode = dn_free_txg > 0 &&
+    ///    dn_free_txg <= txg`): a dnode being freed in this (or an earlier)
+    ///    txg never (re)serializes its blocks — `dnode_sync_free` zeroes the
+    ///    record (`memset(dn_phys, 0)` → `dn_type = DMU_OT_NONE`) and drops
+    ///    `dn_used` to the dnode record. The unique blocks were already
+    ///    collected and released by the caller's free path; the shared ones
+    ///    (birth ≤ the snapshot's txg) are holed out of the record, **not**
+    ///    rewritten — the other holder still references them on disk;
     /// 1. re-write every **dirty** interior block (its 32 child blkptrs,
     ///    child level before parent — the data blocks were already written);
     /// 2. copy the top-level blkptrs into the dnode tail and refresh
     ///    `dn_nlevels` / `dn_nblkptr` / `dn_maxblkid` / `dn_used`;
+    ///
+    /// A freshly allocated dnode (`dn_allocated_txg == txg`, C `dnode_sync`
+    /// first-alloc path) needs no block (re)serialization: [`Self::allocate`]
+    /// already wrote the type / bonus / blkptr count to the record, and a
+    /// new dnode has no blocks to sync.
     ///
     /// The caller writes the dnode's 512-byte record (and the superblock)
     /// **after** this returns — never before.
@@ -1531,6 +1546,30 @@ impl Dnode {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
+        // Free gate first (C `dnode_sync` → `dnode_sync_free`): a dnode being
+        // freed in this (or an earlier) txg syncs to a fully zeroed record —
+        // no block may be (re)written, not even a shared one still sitting
+        // in the in-memory map (C `dnode_sync_free` memsets the phys, and
+        // `dsl_dataset_block_kill` keeps the shared block *on disk* but out
+        // of the record, and `dnode_diduse_space(-used)` drops it out of
+        // `dn_used`).
+        {
+            let mut inner = self.inner.lock();
+            if inner.free_txg != Txg::INITIAL && inner.free_txg <= txg {
+                inner.phys.set_bonuslen(0);
+                inner.phys.dn_type = ot::NONE;
+                inner.phys.dn_bonustype = ot::NONE;
+                inner.phys.dn_nlevels = 0;
+                inner.phys.clear_blocks();
+                inner.phys.dn_nblkptr = 0;
+                inner.phys.dn_maxblkid = 0;
+                inner.phys.dn_used = DNODE_BYTES;
+                inner.staged.clear();
+                inner.dirty_records.clear();
+                return Ok(());
+            }
+        }
+
         // Snapshot the block map (I/O runs with the dnode lock released —
         // snapshot → write → install, PLAN §4.7). The map is only ever
         // *appended to / upgraded* during this sync, so the slot set is
@@ -2381,6 +2420,88 @@ mod tests {
         assert!(!dn.phys().blkptr(0).is_hole());
         assert!(!dn.phys().blkptr(2).is_hole());
         sb.free_block(freed[0].0, freed[0].1);
+    }
+
+    #[test]
+    fn dnode_sync_freed_dnode_skips_blocks_and_zeroes_the_record() {
+        // C `dnode_sync`'s `freeing_dnode` gate (`dn_free_txg > 0 &&
+        // dn_free_txg <= txg` → `dnode_sync_free`): a dnode being freed in
+        // this txg never (re)serializes a block — not even the shared ones
+        // still sitting in the in-memory map — and syncs to a fully zeroed
+        // record (C `dnode_sync_free` memsets the phys; the shared blocks
+        // stay *on disk*, holed out of the record).
+        let origin = Dnode::new(OS, OBJ, 4096);
+        origin
+            .allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+        write_n_blocks(&origin, 3, &mut sb, &arc, &rec).unwrap();
+
+        // The clone shares all three blocks (birth TXG).
+        let clone = Dnode::new(OS, OBJ + 100, 4096);
+        clone.sync_clone(&origin).unwrap();
+        let writes_before = rec.writes().len();
+        let free_before = sb.free_space();
+
+        // Destroy the clone at TXG2, with the snapshot at TXG: every block
+        // is shared → none is released, but all stay mapped in memory.
+        let freed = clone.free_object(TXG2, TXG);
+        assert!(freed.is_empty(), "all blocks are shared with the origin");
+        assert!(clone.is_freeing());
+        assert_eq!(
+            clone.bptree().iter().count(),
+            3,
+            "shared blocks stay mapped"
+        );
+
+        // The sync (with a non-empty dirty set) must write nothing: the
+        // record zeroes, the shared blocks survive on disk.
+        let dirty = BTreeSet::from([(0, 0u64), (0, 1), (0, 2)]);
+        clone.dnode_sync(&dirty, &mut sb, &arc, TXG2, &rec).unwrap();
+
+        assert_eq!(
+            rec.writes().len(),
+            writes_before,
+            "a freed dnode (re)serializes no blocks"
+        );
+        assert_eq!(sb.free_space(), free_before, "no space churn");
+        assert_eq!(clone.phys().dn_type, ot::NONE, "the record zeroes");
+        assert_eq!(clone.phys().dn_nlevels, 0);
+        assert_eq!(clone.phys().dn_nblkptr, 0);
+        assert_eq!(clone.phys().dn_maxblkid, 0);
+        assert!(clone.phys().blkptr(0).is_hole());
+        // The origin still owns every block on disk.
+        for blkid in 0..3u64 {
+            assert!(!origin.block(0, blkid).unwrap().is_hole());
+        }
+    }
+
+    #[test]
+    fn dnode_sync_fresh_alloc_writes_the_record_only() {
+        // C `dnode_sync`'s first-alloc path (`dn_allocated_txg == txg`): a
+        // dnode newly allocated in this txg has no blocks to sync; the
+        // record carries the type / bonus (Rust `allocate` already wrote
+        // them to the phys) and, for a bonus-holding dnode, exactly one
+        // top-level blkptr slot (C `DN_BONUS` anchoring).
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::ZNODE, 256)
+            .unwrap();
+        assert!(dn.is_fresh_alloc(TXG));
+        let (mut sb, arc, rec) = pool();
+        let writes_before = rec.writes().len();
+        let dirty: BTreeSet<(u64, u64)> = BTreeSet::new();
+        dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
+        assert_eq!(rec.writes().len(), writes_before, "no block I/O");
+        assert_eq!(dn.phys().dn_type, ot::PLAIN_FILE_CONTENTS);
+        assert_eq!(dn.phys().dn_bonustype, ot::ZNODE);
+        assert_eq!(dn.phys().dn_bonuslen, 256);
+        assert_eq!(dn.phys().dn_nlevels, 0);
+        assert_eq!(
+            dn.phys().dn_nblkptr,
+            1,
+            "one blkptr slot for the bonus dnode"
+        );
+        assert!(dn.phys().blkptr(0).is_hole());
     }
 
     // -- queries -----------------------------------------------------------
