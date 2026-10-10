@@ -2681,6 +2681,40 @@ impl Spa {
         Ok(())
     }
 
+    /// Pause the active scrub (C `zpool scrub -p` → `spa_scrub_pause_resume`
+    /// → `dsl_scrub_set_pause_resume`, `POOL_SCRUB_PAUSE`). Raises
+    /// `DSF_SCRUB_PAUSED` on the scan (in-memory only — never persisted) and
+    /// stamps the pause time (C `spa->spa_scan_pass_scrub_pause`), which the
+    /// `zpool status` renderer surfaces via `pss_pass_scrub_pause != 0`.
+    ///
+    /// `unix_time` is the caller-supplied clock (the scan machine is
+    /// `no_std`-clean and clock-free).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no scrub is in progress (C `ENOENT`);
+    /// - [`Error::TemporarilyUnavailable`] — the scrub is already paused
+    ///   (C `EBUSY`).
+    pub fn scrub_pause(&mut self, unix_time: u64) -> OxideResult<()> {
+        let Some(active) = self.scan.as_mut() else {
+            return Err(Error::NotFound);
+        };
+        active.scan.pause(unix_time)
+    }
+
+    /// Resume a paused scrub (C `zpool scrub` → `POOL_SCRUB_NORMAL`). Clears
+    /// `DSF_SCRUB_PAUSED` and folds the paused interval into the spent time
+    /// (C `spa->spa_scan_pass_scrub_spent_paused`). A no-op when nothing is
+    /// paused or no scan is active (C's resume path is a silent no-op, not an
+    /// error).
+    ///
+    /// `unix_time` is the caller-supplied clock.
+    pub fn scrub_resume(&mut self, unix_time: u64) {
+        if let Some(active) = self.scan.as_mut() {
+            active.scan.resume(unix_time);
+        }
+    }
+
     // ── The pool's data layers (the C `spa->spa_dsl` surface) ─────────────
 
     /// The pool's dataset layer (C `spa->spa_dsl`).
@@ -6028,5 +6062,58 @@ mod tests {
         // The pool is still importable and the data is intact.
         assert!(!spa.datasets().is_empty());
         assert_eq!(spa.state, SpaState::Open);
+    }
+
+    #[test]
+    fn scrub_pause_resume_and_error_cases() {
+        // A single-disk pool with data.
+        let mem = Arc::new(MemDevice::new(PSIZE));
+        let dev = Arc::from_concrete(Arc::clone(&mem));
+        let mut spa = Spa::create(
+            "tank",
+            vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        let unix = T1 / NANOS_PER_SEC;
+
+        // Pause before any scrub is running is refused (C ENOENT → NotFound).
+        assert_eq!(spa.scrub_pause(unix), Err(Error::NotFound));
+
+        // Start a scrub, then pause it (C `zpool scrub -p`).
+        spa.start_scan(POOL_SCAN_SCRUB, unix).unwrap();
+        spa.scrub_pause(unix + 100).unwrap();
+        // The pause is surfaced via pss_pass_scrub_pause != 0 (C
+        // libzfs_pool.c) while the scan is still scanning (not terminal).
+        let stat = spa.scan_status().unwrap();
+        assert_eq!(stat.zs_state, 3, "scrub still in progress while paused");
+        assert_eq!(
+            spa.pool_scan_stat().unwrap()[11],
+            unix + 100,
+            "pause time set"
+        );
+
+        // Re-pausing is refused (C EBUSY → TemporarilyUnavailable).
+        assert_eq!(
+            spa.scrub_pause(unix + 200),
+            Err(Error::TemporarilyUnavailable)
+        );
+
+        // Resume (C `zpool scrub`): clears the pause time and folds the
+        // 300s pause into the spent time.
+        spa.scrub_resume(unix + 400);
+        assert_eq!(spa.pool_scan_stat().unwrap()[11], 0, "pause time cleared");
+        assert_eq!(
+            spa.pool_scan_stat().unwrap()[12],
+            300,
+            "300s folded into spent time"
+        );
+
+        // The pool is intact and open after pause/resume.
+        assert_eq!(spa.state, SpaState::Open);
+        assert!(!spa.datasets().is_empty());
     }
 }

@@ -746,6 +746,31 @@ impl SpaPool {
         self.spa.cancel_scan(unix_time)
     }
 
+    /// Pause the active scrub (C `zpool scrub -p` → [`Spa::scrub_pause`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no scrub is in progress (C `ENOENT`);
+    /// - [`Error::TemporarilyUnavailable`] — the scrub is already paused
+    ///   (C `EBUSY`).
+    pub fn pause_scrub(&mut self) -> OxideResult<()> {
+        let unix_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Io)?
+            .as_secs();
+        self.spa.scrub_pause(unix_time)
+    }
+
+    /// Resume a paused scrub (C `zpool scrub -r` → [`Spa::scrub_resume`]). A
+    /// no-op when nothing is paused.
+    pub fn resume_scrub(&mut self) {
+        let unix_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.spa.scrub_resume(unix_time);
+    }
+
     /// The current scrub status (C `zpool get scrub_state` →
     /// [`Spa::scan_status`]). `None` when no scan has been started.
     #[must_use]
@@ -1466,6 +1491,37 @@ mod tests {
         let stat = pool.wait_op().unwrap();
         assert_eq!(stat.zs_state, 0, "scan finished → zs_state == 0");
         assert_eq!(stat.zs_pct, 100, "all blocks visited → 100%");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scrub_pause_resume_c_parity() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+
+        // Pause before a scrub is running is refused (C ENOENT → NotFound).
+        assert!(matches!(pool.pause_scrub(), Err(Error::NotFound)));
+
+        // Start a scrub, then pause it (C `zpool scrub -p`).
+        pool.scrub().unwrap();
+        pool.pause_scrub().unwrap();
+        // Paused, but still scanning (pause is not a terminal state).
+        let stat = pool.scan_status().unwrap();
+        assert_eq!(stat.zs_state, 3, "still in progress while paused");
+
+        // Re-pausing is refused (C EBUSY → TemporarilyUnavailable).
+        assert!(matches!(
+            pool.pause_scrub(),
+            Err(Error::TemporarilyUnavailable)
+        ));
+
+        // Resume (C `zpool scrub -r`); resuming twice is a no-op (C).
+        pool.resume_scrub();
+        pool.resume_scrub();
+        let stat = pool.scan_status().unwrap();
+        assert_eq!(stat.zs_state, 3, "resumed scrub still in progress");
 
         fs::remove_dir_all(&root).ok();
     }

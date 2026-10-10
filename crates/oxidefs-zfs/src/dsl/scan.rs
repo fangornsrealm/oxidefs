@@ -35,7 +35,7 @@
 //!   carried through losslessly, untouched by the MVP paths).
 
 use oxidefs_core::cabi::ZpoolScrubStat;
-use oxidefs_core::Zbookmark;
+use oxidefs_core::{Error, OxideResult, Zbookmark};
 
 // ─────────────────────────────────────────────────────────────────────
 // pool_scan_func_t (C `include/sys/fs/zfs.h`)
@@ -295,6 +295,14 @@ pub struct DslScan {
     ddt_bookmark: DdtBookmark,
     /// The `dsl_scan_flags_t` (C `scn_flags`).
     flags: u64,
+    /// Pause time of the scrub pass, unix time (C
+    /// `spa->spa_scan_pass_scrub_pause`); `0` when not paused. In-memory only
+    /// — not a member of `scn_phys`; the CLI detects a pause via
+    /// `pss_pass_scrub_pause != 0` (C `libzfs_pool.c`).
+    pass_scrub_pause: u64,
+    /// Accumulated paused time of the scrub pass (C
+    /// `spa->spa_scan_pass_scrub_spent_paused`). In-memory only.
+    pass_scrub_spent_paused: u64,
 }
 
 impl DslScan {
@@ -328,6 +336,8 @@ impl DslScan {
             ddt_class_max: 0,
             ddt_bookmark: DdtBookmark::zeroed(),
             flags: 0,
+            pass_scrub_pause: 0,
+            pass_scrub_spent_paused: 0,
         }
     }
 
@@ -547,6 +557,75 @@ impl DslScan {
         self.flags & flag != 0
     }
 
+    // -- Scrub pause / resume (C `dsl_scrub_set_pause_resume`) ------------
+
+    /// Whether a normal scrub (not a resilver or error scrub) is actively
+    /// running — C `dsl_scan_scrubbing` (`scn_state == DSS_SCANNING &&
+    /// scn_func == POOL_SCAN_SCRUB`).
+    #[must_use]
+    pub fn scrubbing(&self) -> bool {
+        self.state == DslScanState::Scanning && self.func == POOL_SCAN_SCRUB
+    }
+
+    /// Whether the active scrub is paused — C `dsl_scan_is_paused_scrub`
+    /// (scrubbing && `DSF_SCRUB_PAUSED`). The flag is in-memory only: it is
+    /// never written to `scn_phys` (`DSL_SCAN_FLAGS_MASK` excludes it).
+    #[must_use]
+    pub fn is_paused_scrub(&self) -> bool {
+        self.scrubbing() && self.flag_is_set(DSF_SCRUB_PAUSED)
+    }
+
+    /// Pause the active scrub (C `dsl_scrub_pause_resume_check` + `_sync`,
+    /// `POOL_SCRUB_PAUSE`): raise `DSF_SCRUB_PAUSED` and stamp the pause time
+    /// (C `spa->spa_scan_pass_scrub_pause`). `unix_time` is the caller's
+    /// clock — the machine is clock-free (`no_std`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no scrub is in progress (C `ENOENT`);
+    /// - [`Error::TemporarilyUnavailable`] — the scrub is already paused
+    ///   (C `EBUSY`).
+    pub fn pause(&mut self, unix_time: u64) -> OxideResult<()> {
+        if !self.scrubbing() {
+            return Err(Error::NotFound);
+        }
+        if self.flag_is_set(DSF_SCRUB_PAUSED) {
+            return Err(Error::TemporarilyUnavailable);
+        }
+        self.set_flag(DSF_SCRUB_PAUSED);
+        self.pass_scrub_pause = unix_time;
+        Ok(())
+    }
+
+    /// Resume a paused scrub (C `dsl_scrub_pause_resume_sync`,
+    /// `POOL_SCRUB_NORMAL`): fold the paused interval into the spent time
+    /// (C `spa->spa_scan_pass_scrub_spent_paused`), clear the pause time and
+    /// `DSF_SCRUB_PAUSED`. A silent no-op when nothing is paused — C's resume
+    /// path never errors in that case. `unix_time` is the caller's clock.
+    pub fn resume(&mut self, unix_time: u64) {
+        if self.pass_scrub_pause != 0 {
+            self.pass_scrub_spent_paused = self
+                .pass_scrub_spent_paused
+                .saturating_add(unix_time.saturating_sub(self.pass_scrub_pause));
+            self.pass_scrub_pause = 0;
+        }
+        self.clear_flag(DSF_SCRUB_PAUSED);
+    }
+
+    /// The pause time of the scrub pass (C `pss_pass_scrub_pause`); `0` when
+    /// not paused.
+    #[must_use]
+    pub const fn pass_scrub_pause(&self) -> u64 {
+        self.pass_scrub_pause
+    }
+
+    /// The accumulated paused time of the scrub pass (C
+    /// `pss_pass_scrub_spent_paused`).
+    #[must_use]
+    pub const fn pass_scrub_spent_paused(&self) -> u64 {
+        self.pass_scrub_spent_paused
+    }
+
     // -- State transitions -------------------------------------------------
 
     /// Complete the scan: [`DslScanState::Scanning`] /
@@ -643,21 +722,21 @@ impl DslScan {
     #[must_use]
     pub fn pool_scan_stat(&self) -> [u64; 15] {
         [
-            self.func,           // pss_func
-            self.state.as_u64(), // pss_state
-            self.start_time,     // pss_start_time
-            self.end_time,       // pss_end_time
-            self.to_examine,     // pss_to_examine
-            self.examined,       // pss_examined
-            self.skipped,        // pss_skipped
-            self.processed,      // pss_processed
-            self.errors,         // pss_errors
-            self.examined,       // pss_pass_exam
-            self.start_time,     // pss_pass_start
-            0,                   // pss_pass_scrub_pause
-            0,                   // pss_pass_scrub_spent_paused
-            self.examined,       // pss_pass_issued
-            self.examined,       // pss_issued
+            self.func,                    // pss_func
+            self.state.as_u64(),          // pss_state
+            self.start_time,              // pss_start_time
+            self.end_time,                // pss_end_time
+            self.to_examine,              // pss_to_examine
+            self.examined,                // pss_examined
+            self.skipped,                 // pss_skipped
+            self.processed,               // pss_processed
+            self.errors,                  // pss_errors
+            self.examined,                // pss_pass_exam
+            self.start_time,              // pss_pass_start
+            self.pass_scrub_pause,        // pss_pass_scrub_pause
+            self.pass_scrub_spent_paused, // pss_pass_scrub_spent_paused
+            self.examined,                // pss_pass_issued
+            self.examined,                // pss_issued
         ]
     }
 
@@ -726,6 +805,11 @@ impl DslScan {
             ddt_class_max: phys.scn_ddt_class_max,
             ddt_bookmark: phys.scn_ddt_bookmark,
             flags: phys.scn_flags & DSL_SCAN_FLAGS_MASK,
+            // Pause / spent-paused are `spa`-level in C (not `scn_phys`); a
+            // rebuild from disk loses both, exactly as C loses the
+            // (unpersisted) `DSF_SCRUB_PAUSED` flag.
+            pass_scrub_pause: 0,
+            pass_scrub_spent_paused: 0,
         }
     }
 }
@@ -952,6 +1036,86 @@ mod tests {
         assert_eq!(phys.scn_flags, 0, "DSF_SCRUB_PAUSED must not be persisted");
         s.set_flag(DSF_VISIT_DS_AGAIN);
         assert_eq!(s.to_phys().scn_flags, DSF_VISIT_DS_AGAIN);
+    }
+
+    #[test]
+    fn scrub_pause_and_resume_c_parity() {
+        // C `dsl_scrub_set_pause_resume` on a running scrub: pause stamps the
+        // pause time, re-pause is refused (C EBUSY), resume folds the interval
+        // into the spent time — all without a new state (pause is not terminal).
+        let mut s = DslScan::new(POOL_SCAN_SCRUB, 1);
+        s.set_start_time(100);
+        s.set_to_examine(4096);
+        assert!(s.scrubbing());
+        assert!(!s.is_paused_scrub());
+
+        // Pause at t = 200.
+        s.pause(200).unwrap();
+        assert!(s.flag_is_set(DSF_SCRUB_PAUSED));
+        assert!(s.is_paused_scrub());
+        assert_eq!(s.pass_scrub_pause(), 200);
+        assert_eq!(s.pass_scrub_spent_paused(), 0);
+        // The `zpool status` / `zpool scrub` CLI detects the pause via
+        // pss_pass_scrub_pause != 0 (C libzfs_pool.c).
+        assert_eq!(s.pool_scan_stat()[11], 200);
+        // Pause is not a terminal state — the scrub is still scanning.
+        assert_eq!(s.state(), DslScanState::Scanning);
+        assert!(!s.is_done());
+
+        // Re-pausing is refused (C EBUSY → TemporarilyUnavailable).
+        assert_eq!(s.pause(300), Err(Error::TemporarilyUnavailable));
+
+        // Resume at t = 500: fold the 300s pause into the spent time.
+        s.resume(500);
+        assert!(!s.flag_is_set(DSF_SCRUB_PAUSED));
+        assert!(!s.is_paused_scrub());
+        assert_eq!(s.pass_scrub_pause(), 0);
+        assert_eq!(s.pass_scrub_spent_paused(), 300);
+        assert_eq!(s.pool_scan_stat()[11], 0);
+        assert_eq!(s.pool_scan_stat()[12], 300);
+
+        // Resuming an un-paused scrub is a silent no-op (C) — no double-count.
+        s.resume(600);
+        assert_eq!(s.pass_scrub_spent_paused(), 300, "no double-count");
+    }
+
+    #[test]
+    fn pause_refused_when_not_scrubbing() {
+        // C `dsl_scrub_pause_resume_check`: ENOENT when not scrubbing — a
+        // resilver is not a scrub, and a finished / canceled scrub is over.
+        let mut r = DslScan::new(POOL_SCAN_RESILVER, 1);
+        assert!(!r.scrubbing());
+        assert_eq!(r.pause(100), Err(Error::NotFound));
+
+        let mut s = DslScan::new(POOL_SCAN_SCRUB, 1);
+        s.finish();
+        assert!(!s.scrubbing());
+        assert_eq!(s.pause(100), Err(Error::NotFound));
+
+        let mut c = DslScan::new(POOL_SCAN_SCRUB, 1);
+        c.cancel();
+        assert_eq!(c.pause(100), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn pause_state_is_not_persisted() {
+        // C keeps DSF_SCRUB_PAUSED out of scn_phys (DSL_SCAN_FLAGS_MASK) and
+        // the pause/spent times are spa-level — a from_phys rebuild loses all
+        // three, while the persisted bit survives the round trip.
+        let mut s = DslScan::new(POOL_SCAN_SCRUB, 1);
+        s.set_flag(DSF_VISIT_DS_AGAIN);
+        s.pause(42).unwrap();
+
+        let phys = s.to_phys();
+        assert_eq!(phys.scn_flags & DSF_SCRUB_PAUSED, 0, "pause not persisted");
+        let rebuilt = DslScan::from_phys(&phys);
+        assert!(!rebuilt.flag_is_set(DSF_SCRUB_PAUSED));
+        assert_eq!(rebuilt.pass_scrub_pause(), 0);
+        assert_eq!(rebuilt.pass_scrub_spent_paused(), 0);
+        assert!(
+            rebuilt.flag_is_set(DSF_VISIT_DS_AGAIN),
+            "persisted bit survives"
+        );
     }
 
     #[test]

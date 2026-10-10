@@ -88,8 +88,12 @@ slice per `spa_sync`**, driven by two per-txg callbacks:
 `dsl_scan_setup_check` (:854, runs early, before data sync — C
 `dsl_pool_sync_task`'s check phase) and `dsl_scan_setup_sync` (:868, runs
 late — the sync phase). States: `INITIALIZE → STARTING → STARTED →
-RESTARTING → FINISHED` (+ `SUSPENDED` for pause — C `dsl_scan.h`; the
-`DSS_*` values are already mirrored in `oxidefs-user/src/pool.rs` L156-168).
+RESTARTING → FINISHED` (the `DSS_*` values are mirrored in
+`oxidefs-user/src/pool.rs` L156-168). **Pause/resume is *not* a scan state** —
+C 2.4.4 `dsl_scan.h` has no `DSS_SUSPENDED`; it is the in-memory-only
+`DSF_SCRUB_PAUSED` flag (`dsl_scan.h:78`), guarded by
+`dsl_scan_scrubbing()` / `dsl_scan_is_paused_scrub()` and surfaced through
+`pss_pass_scrub_pause` / `pss_pass_scrub_spent_paused`.
 A scrub started at txg *T* covers every block in every dataset whose birth
 txg ≥ `scn_txg_start`; iteration order is object → level (top-down) → blkid
 (C `dsl_scan_recurse` :2211 → `dsl_scan_visitdnode` :2335 →
@@ -670,8 +674,9 @@ lands in *this repo*, and the unit test that must exist when it's done.
   cancel, `-p` pause, `-r` resume (plus `-o` offline / `-T` resilver, accepted
   but MVP-routed to the plain scrub); `cmd_scrub` → `validate_scrub_flags()`
   → `scrub_engine()` in `engine_mode()`. `scrub_engine` maps: pause/resume →
-  bail "not supported by the engine" (the MVP tracks only the SCRUB scan verb);
-  status → `spa_pool_status` + `print!(render_scan_status(...))` (the C `scan:`
+  `SpaPool::{pause_scrub, resume_scrub}` (P1.45 done, 2026-10-10 — C
+  `DSF_SCRUB_PAUSED` in-memory flag parity, no `SUSPENDED` state); status →
+  `spa_pool_status` + `print!(render_scan_status(...))` (the C `scan:`
   block; nothing when idle); cancel → `SpaPool::cancel_scrub()`; wait →
   `scrub()` if none started + `wait_op()`; default → `scrub()`. **`add` /
   `attach`** — new `Command::Add {name, vdevs}` and `Command::Attach {name,
@@ -723,8 +728,9 @@ lands in *this repo*, and the unit test that must exist when it's done.
   `engine_mode()` (`OFS_ROOT` set) already decides engine vs stub routing.
 - **Where:** `oxidefs/commands/opool/src/main.rs` — extend
   `Command::Scrub` with `wait: bool, status: bool, cancel: bool,
-  pause: bool, resume: bool` (pause/resume can map to C's
-  `SUSPENDED` state — at minimum accept the flags with C parity text);
+  `pause: bool, resume: bool` (pause/resume map to C's
+  `DSF_SCRUB_PAUSED` in-memory flag — **done** via
+  `SpaPool::{pause_scrub, resume_scrub}`; at minimum accept the flags with C parity text);
   `cmd_scrub` routes in engine mode to `SpaPool::{scrub, scan_status,
   cancel_scrub, wait_op}` (in stub mode keep the print path for tests
   without `OFS_ROOT`). New `Command::Add {name, vdev_specs}` and

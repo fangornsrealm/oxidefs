@@ -1,10 +1,11 @@
-//! `opool scrub` (C `zpool scrub`): start / wait / cancel / status.
+//! `opool scrub` (C `zpool scrub`): start / wait / cancel / status / pause /
+//! resume.
 
 use anyhow::{bail, Result};
 use oxidefs_core::pool::PoolConfig;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_SCRUB};
 
-use crate::common::{CommandDescriptor, dispatch_via_fuse, engine_err_text, engine_mode};
+use crate::common::{dispatch_via_fuse, engine_err_text, engine_mode, CommandDescriptor};
 use crate::status::spa_pool_status;
 
 pub(crate) fn cmd_scrub(
@@ -85,9 +86,10 @@ pub(crate) fn cmd_scrub(
 }
 
 /// Engine-mode `opool scrub` (C `zpool scrub`): start / wait / cancel a real
-/// scan, or print the scan status, on the SPA pool. `-p` (pause) and `-r`
-/// (resume) are accepted for C-parity but the MVP engine implements only the
-/// SCRUB scan verb (K7-6 scope), so they report "not supported".
+/// scan, print the scan status, or pause / resume an active scrub, on the SPA
+/// pool. `-p` (pause) and `-r` (resume) drive the scan's `DSF_SCRUB_PAUSED`
+/// flag (C `dsl_scrub_set_pause_resume`); pause reports C's `ENOENT` /
+/// `EBUSY` errors, resume is a silent no-op when nothing is paused.
 fn scrub_engine(
     name: &str,
     wait: bool,
@@ -99,14 +101,6 @@ fn scrub_engine(
     let root = oxidefs_fuse::engine::default_root();
     if !oxidefs_fuse::spa_engine::spa_pool_registered(&root, name) {
         eprintln!("cannot open '{name}': no such pool");
-        std::process::exit(1);
-    }
-
-    // The MVP engine implements only the SCRUB scan verb; pause/resume map to
-    // a `SUSPENDED` state it does not track yet (K7-6 scope).
-    if pause || resume {
-        let flag = if pause { "-p (pause)" } else { "-r (resume)" };
-        eprintln!("cannot scrub '{name}': {flag} is not supported by the engine");
         std::process::exit(1);
     }
 
@@ -124,6 +118,17 @@ fn scrub_engine(
     if cancel {
         pool.cancel_scrub()
             .map_err(|e| anyhow::anyhow!(engine_err_text(name, "cancel scrub", &e)))?;
+        return Ok(());
+    }
+
+    if pause {
+        pool.pause_scrub()
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "pause scrub", &e)))?;
+        return Ok(());
+    }
+
+    if resume {
+        pool.resume_scrub();
         return Ok(());
     }
 
@@ -210,5 +215,4 @@ mod tests {
             .to_string()
             .contains("-w cannot be used with -s, -c, -p, or -r"));
     }
-
 }
