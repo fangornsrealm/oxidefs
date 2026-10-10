@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use oxidefs_core::tunables::{
-    Perm, TunableId, TunableProvider, TunableSet, TunableSpec, TunableType, TunableValue,
+    TunableId, TunableProvider, TunableSet, TunableSpec, TunableType, TunableValue,
 };
 use oxidefs_core::{Error, OxideResult};
 
@@ -342,6 +342,7 @@ impl TunableProvider for InMemoryTunableProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxidefs_core::tunables::Perm;
 
     struct RecordingSet {
         last_new: Mutex<Option<TunableValue>>,

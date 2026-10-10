@@ -1109,7 +1109,7 @@ fn micro_zap_block0(blocksize: u64) -> OxideResult<Vec<u8>> {
     let discard = MockExecutor::new(vdev_size as usize);
     let arc = ArcCache::new(4096);
     let io = ZapIo::new(Txg::MINIMUM, &arc, &discard);
-    let zap = Zap::create(vdev_size, blocksize, ZFS_ZAP_SALT, 0, &io)?;
+    let zap = Zap::create(vdev_size, blocksize, ZFS_ZAP_SALT, 0, 0, &io)?;
     let sb = zap.close();
     let mut os = Objset::open(sb, &arc, 1, Txg::MINIMUM, &discard)?;
     os.read(1, 0, Txg::MINIMUM, &arc, &discard)

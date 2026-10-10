@@ -65,6 +65,12 @@ required-features = ["zstd"]
 name = "enum_tables"
 path = "../../tests/abi/enum_tables_test.rs"
 
+# P1.12 u8_textprep (Unicode normalization) parity against the real
+# OpenZFS C engine; compiles the C reference on the fly (no features needed).
+[[test]]
+name = "u8_textprep_oracle"
+path = "../../tests/oracle/u8_textprep_oracle_test.rs"
+
 # K6-7 resume-token golden (pinned against the installed OpenZFS C libraries;
 # see tests/abi/resume_token_test.rs for the host requirements).
 [[test]]

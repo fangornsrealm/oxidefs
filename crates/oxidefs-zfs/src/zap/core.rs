@@ -35,9 +35,15 @@
 //!   hold u64 values only (a micro entry is one inline u64), so a
 //!   non-8-byte value forces the micro→fat upgrade. String keys store
 //!   `name + NUL` (intlen 1) and u64 keys store the 8 native key bytes
-//!   (intlen 8). Names compare byte-exact (Unicode NFC normalization is
-//!   recognized and rejected with [`oxidefs_core::Error::NotSupported`] —
-//!   `zap_normflags` is still stored).
+//!   (intlen 8).
+//! - Name normalization: a table created with `normflags != 0` stores the
+//!   **original** name, hashes the **normalized** name (C `zap_name_init_str`),
+//!   and matches by normalizing **both** the stored name and the query (C
+//!   `zap_match`'s `MT_NORMALIZE` path — a stored name that cannot be
+//!   normalized never matches; a query that cannot be normalized is rejected
+//!   with [`oxidefs_core::Error::NotSupported`]). Invalid byte sequences
+//!   pass through unmodified (`U8_TEXTPREP_IGNORE_INVALID`). A `normflags == 0`
+//!   table compares names byte-exact.
 //! - The micro→fat upgrade re-drives every entry through the split-capable fat
 //!   add path (C `mzap_upgrade` → `fzap_add_cd`), preserving insertion order
 //!   (hence collision discriminators).
@@ -62,6 +68,7 @@ use super::abi::*;
 use super::hash::{zap_hash_str, zap_hash_u64, zap_hashbits};
 use super::leaf::Leaf;
 use super::micro::{cstr_prefix, Micro};
+use super::norm::zap_normalize;
 
 // ─────────────────────────────────────────────────────────────────────
 // ZapIo — the shared I/O context for a ZAP operation
@@ -504,7 +511,8 @@ pub struct Zap {
     blocksize: u64,
     /// The hash salt (non-zero).
     salt: u64,
-    /// The name-normalization flags (0 in the MVP).
+    /// The name-normalization flags (0 for a byte-exact table; a Unicode form
+    /// such as [`super::norm::NFC`] for a normalizing one).
     normflags: u64,
     /// The `ZAP_FLAG_*` bits.
     flags: u64,
@@ -516,29 +524,41 @@ impl Zap {
     /// String-key tables (flags == 0) start as **micro**; u64-key tables
     /// (flags != 0, e.g. `ZAP_FLAG_UINT64_KEY`) start as **fat**.
     ///
+    /// `normflags` (C `zap_normflags`) is the Unicode normalization form
+    /// (`norm::NFC` / `NFD` / …; see [`super::norm`]): non-zero stores the
+    /// original name, hashes the normalized one, and matches by normalizing
+    /// both sides; zero is the byte-exact MVP default.
+    ///
     /// # Errors
     ///
-    /// - [`Error::InvalidArgument`] — `salt` is zero or `blocksize` is invalid;
+    /// - [`Error::InvalidArgument`] — `salt` is zero, `blocksize` is invalid,
+    ///   or `normflags` and `flags` are both non-zero (C
+    ///   `zap_name_alloc_uint64` asserts `zap_normflags == 0` for u64-key
+    ///   tables);
     /// - [`Error::NoSpaceLeft`] — the pool is full.
     pub fn create<E: ZioExecutor>(
         vdev_size: u64,
         blocksize: u64,
         salt: u64,
+        normflags: u64,
         flags: u64,
         io: &ZapIo<E>,
     ) -> OxideResult<Self> {
         if salt == 0 {
             return Err(Error::InvalidArgument);
         }
+        if normflags != 0 && flags != 0 {
+            return Err(Error::InvalidArgument);
+        }
         let mut os = Objset::create(vdev_size, blocksize)?;
         let obj = os.next_object();
-        Self::init_table(&mut os, obj, salt, flags, io)?;
+        Self::init_table(&mut os, obj, salt, normflags, flags, io)?;
         Ok(Self {
             os,
             obj,
             blocksize,
             salt,
-            normflags: 0,
+            normflags,
             flags,
         })
     }
@@ -560,10 +580,14 @@ impl Zap {
         os_id: u64,
         claimed_obj: u64,
         salt: u64,
+        normflags: u64,
         flags: u64,
         io: &ZapIo<E>,
     ) -> OxideResult<Self> {
         if salt == 0 || claimed_obj == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        if normflags != 0 && flags != 0 {
             return Err(Error::InvalidArgument);
         }
         let mut os = Objset::open(sb, io.arc, os_id, io.txg, io.executor)?;
@@ -571,13 +595,13 @@ impl Zap {
             return Err(Error::AlreadyExists);
         }
         let blocksize = os.blocksize();
-        Self::init_table(&mut os, claimed_obj, salt, flags, io)?;
+        Self::init_table(&mut os, claimed_obj, salt, normflags, flags, io)?;
         Ok(Self {
             os,
             obj: claimed_obj,
             blocksize,
             salt,
-            normflags: 0,
+            normflags,
             flags,
         })
     }
@@ -588,6 +612,7 @@ impl Zap {
         os: &mut Objset,
         obj: u64,
         salt: u64,
+        normflags: u64,
         flags: u64,
         io: &ZapIo<E>,
     ) -> OxideResult<()> {
@@ -595,7 +620,7 @@ impl Zap {
         let bs = blocksize.trailing_zeros() as u32;
         if flags != 0 {
             // Fat: header block + one empty leaf, embedded pointer table → 1.
-            let header = ZapHeader::fat((bs - 4) as u64, salt, 0, flags);
+            let header = ZapHeader::fat((bs - 4) as u64, salt, normflags, flags);
             let mut block0 = vec![0u8; blocksize as usize];
             block0[..104].copy_from_slice(&header.to_bytes());
             let base = 1u64 << (bs - 4);
@@ -607,7 +632,7 @@ impl Zap {
             io.write(os, obj, 1, Leaf::new(bs, false).to_block())?;
         } else {
             // Micro: header block, zero entries.
-            let header = MzapHeader::micro(salt, 0);
+            let header = MzapHeader::micro(salt, normflags);
             let mut block0 = vec![0u8; blocksize as usize];
             block0[..64].copy_from_slice(&header.to_bytes());
             io.write(os, obj, 0, block0)?;
@@ -631,7 +656,7 @@ impl Zap {
         salt: u64,
         io: &ZapIo<E>,
     ) -> OxideResult<Self> {
-        Self::create(vdev_size, blocksize, salt, ZAP_FLAG_TYPE_LINK, io)
+        Self::create(vdev_size, blocksize, salt, 0, ZAP_FLAG_TYPE_LINK, io)
     }
 
     /// Open an existing ZAP (C `zap_open`).
@@ -1007,7 +1032,7 @@ impl Zap {
                             value: e.mze_value,
                             value_bytes: e.mze_value.to_le_bytes().to_vec(),
                             cd: e.mze_cd,
-                            hash: zap_hash_str(name, self.salt, 0),
+                            hash: Micro::entry_hash(self.normflags, self.salt, name),
                         });
                     }
                 }
@@ -1134,16 +1159,48 @@ impl Zap {
 
     // -- internals ---------------------------------------------------------
 
-    /// `ENAMETOOLONG` if the name is too long (C `fzap_checkname`).
+    /// `ENAMETOOLONG` if the name is too long (C `fzap_checkname`). On a
+    /// normalizing table the name is additionally validated: one that cannot
+    /// be normalized is rejected (C `zap_name_init_str` → `ENOTSUP`).
     fn check_name(&self, name: &[u8]) -> OxideResult<()> {
         if name.len() as u64 > ZAP_MAXNAMELEN {
             return Err(Error::InvalidArgument);
         }
         if self.normflags != 0 {
-            // Unicode NFC normalization is recognized but not implemented.
-            return Err(Error::NotSupported);
+            let _ = self.normalize_name(name)?;
         }
         Ok(())
+    }
+
+    /// Normalize `name` the way this table does (C `zap_normalize`): the
+    /// identity map when the table does not normalize (the `normflags == 0`
+    /// path stays byte-identical), else the name's Unicode form with the
+    /// C `IGNORE_NULL` / `IGNORE_INVALID` semantics.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotSupported`] if the name cannot be normalized (C: the
+    /// error is propagated to the caller as `ENOTSUP`).
+    fn normalize_name(&self, name: &[u8]) -> OxideResult<Vec<u8>> {
+        if self.normflags == 0 {
+            return Ok(name.to_vec());
+        }
+        zap_normalize(self.normflags, name).map_err(|_| Error::NotSupported)
+    }
+
+    /// A stored-name comparison predicate for a fat leaf matching this
+    /// table's normalization (C `zap_match`'s `MT_NORMALIZE` path): the
+    /// stored name is normalized and compared (as C strings) to `norm`, the
+    /// query's normalized form; a stored name that cannot be normalized
+    /// never matches. `normflags == 0` callers use the exact `leaf.lookup`
+    /// instead.
+    fn norm_matcher(&self, norm: &[u8]) -> Box<dyn Fn(&[u8]) -> bool> {
+        let nf = self.normflags;
+        let norm = norm.to_vec();
+        Box::new(move |stored: &[u8]| match zap_normalize(nf, stored) {
+            Ok(n) => cstr_prefix(&n) == cstr_prefix(&norm),
+            Err(_) => false,
+        })
     }
 
     fn require_int_key(&self) -> OxideResult<()> {
@@ -1312,12 +1369,29 @@ impl Zap {
         // 2. Re-add every existing entry (insertion order ⇒ same cds),
         //    skipping the new name if it is being replaced. Keys compare as
         //    C strings (see `cstr_prefix`), so the filter and the re-driven
-        //    names must use the same C-string form.
+        //    names must use the same C-string form; on a normalizing table an
+        //    entry whose normalized form equals the new name's is replaced
+        //    (skipped), not co-resident.
         let new_name = cstr_prefix(new_name);
+        let norm_new = if self.normflags != 0 {
+            Some(zap_normalize(self.normflags, new_name).ok())
+        } else {
+            None
+        };
         let entries: Vec<(Vec<u8>, u64)> = micro
             .entries
             .iter()
-            .filter(|e| e.is_used() && e.name() != new_name)
+            .filter(|e| {
+                if !e.is_used() || e.name() == new_name {
+                    return false;
+                }
+                if let Some(nn) = &norm_new {
+                    if zap_normalize(self.normflags, e.name()).ok().as_deref() == nn.as_deref() {
+                        return false;
+                    }
+                }
+                true
+            })
             .map(|e| (e.name().to_vec(), e.mze_value))
             .collect();
         for (name, value) in entries {
@@ -1329,7 +1403,10 @@ impl Zap {
 
     // -- fat path (string keys) --------------------------------------------
 
-    /// Add or update a string key in a fat table.
+    /// Add or update a string key in a fat table (C `zap_addent` / the
+    /// `zap_update` funnels): the entry is hashed under the **normalized**
+    /// name (C `zap_name_init_str`) while the **original** name is stored,
+    /// and a pre-existing entry matches by normalized equality (Design A).
     fn fat_add_str<E: ZioExecutor>(
         &mut self,
         io: &ZapIo<E>,
@@ -1337,16 +1414,19 @@ impl Zap {
         value: u64,
         create: bool,
     ) -> OxideResult<()> {
-        let hash = zap_hash_str(name, self.salt, self.flags);
+        let norm = self.normalize_name(name)?;
+        let hash = zap_hash_str(&norm, self.salt, self.flags);
         let stored = {
             let mut v = name.to_vec();
             v.push(0);
             v
         };
+        let matcher = (self.normflags != 0).then(|| self.norm_matcher(&norm));
         self.fat_entry_op(
             io,
             hash,
             &stored,
+            matcher.as_deref(),
             1,
             name.len() as u64 + 1,
             &value.to_le_bytes(),
@@ -1365,16 +1445,19 @@ impl Zap {
         create: bool,
     ) -> OxideResult<()> {
         let (value_intlen, value_numints) = Self::value_shape(value)?;
-        let hash = zap_hash_str(name, self.salt, self.flags);
+        let norm = self.normalize_name(name)?;
+        let hash = zap_hash_str(&norm, self.salt, self.flags);
         let stored = {
             let mut v = name.to_vec();
             v.push(0);
             v
         };
+        let matcher = (self.normflags != 0).then(|| self.norm_matcher(&norm));
         self.fat_entry_op(
             io,
             hash,
             &stored,
+            matcher.as_deref(),
             1,
             name.len() as u64 + 1,
             value,
@@ -1390,37 +1473,47 @@ impl Zap {
         io: &ZapIo<E>,
         name: &[u8],
     ) -> OxideResult<Vec<u8>> {
-        let hash = zap_hash_str(name, self.salt, self.flags);
+        let norm = self.normalize_name(name)?;
+        let hash = zap_hash_str(&norm, self.salt, self.flags);
         let stored = {
             let mut v = name.to_vec();
             v.push(0);
             v
         };
+        let matcher = (self.normflags != 0).then(|| self.norm_matcher(&norm));
         let (_fat, _leaf_blk, leaf) = self.fat_load_leaf(io, hash)?;
-        match leaf.lookup(hash, &stored, 1) {
+        let loc = match matcher.as_deref() {
+            Some(m) => leaf.lookup_match(hash, 1, m),
+            None => leaf.lookup(hash, &stored, 1),
+        };
+        match loc {
             Some(loc) => Ok(leaf.entry_value_bytes(&loc)?),
             None => Err(Error::NotFound),
         }
     }
 
     fn fat_remove_str<E: ZioExecutor>(&mut self, io: &ZapIo<E>, name: &[u8]) -> OxideResult<()> {
-        let hash = zap_hash_str(name, self.salt, self.flags);
+        let norm = self.normalize_name(name)?;
+        let hash = zap_hash_str(&norm, self.salt, self.flags);
         let stored = {
             let mut v = name.to_vec();
             v.push(0);
             v
         };
-        self.fat_entry_remove(io, hash, &stored, 1)
+        let matcher = (self.normflags != 0).then(|| self.norm_matcher(&norm));
+        self.fat_entry_remove(io, hash, &stored, 1, matcher.as_deref())
     }
 
     fn fat_lookup_str<E: ZioExecutor>(&mut self, io: &ZapIo<E>, name: &[u8]) -> OxideResult<u64> {
-        let hash = zap_hash_str(name, self.salt, self.flags);
+        let norm = self.normalize_name(name)?;
+        let hash = zap_hash_str(&norm, self.salt, self.flags);
         let stored = {
             let mut v = name.to_vec();
             v.push(0);
             v
         };
-        self.fat_entry_lookup(io, hash, &stored, 1)
+        let matcher = (self.normflags != 0).then(|| self.norm_matcher(&norm));
+        self.fat_entry_lookup(io, hash, &stored, 1, matcher.as_deref())
     }
 
     // -- fat path (u64 keys) ------------------------------------------------
@@ -1437,6 +1530,7 @@ impl Zap {
             io,
             hash,
             &key.to_le_bytes(),
+            None,
             8,
             1,
             &value.to_le_bytes(),
@@ -1448,12 +1542,12 @@ impl Zap {
 
     fn fat_remove_u64<E: ZioExecutor>(&mut self, io: &ZapIo<E>, key: u64) -> OxideResult<()> {
         let hash = zap_hash_u64(key, self.salt, self.flags);
-        self.fat_entry_remove(io, hash, &key.to_le_bytes(), 8)
+        self.fat_entry_remove(io, hash, &key.to_le_bytes(), 8, None)
     }
 
     fn fat_lookup_u64<E: ZioExecutor>(&mut self, io: &ZapIo<E>, key: u64) -> OxideResult<u64> {
         let hash = zap_hash_u64(key, self.salt, self.flags);
-        self.fat_entry_lookup(io, hash, &key.to_le_bytes(), 8)
+        self.fat_entry_lookup(io, hash, &key.to_le_bytes(), 8, None)
     }
 
     // -- fat entry ops (shared by string / u64 keys) -----------------------
@@ -1473,12 +1567,15 @@ impl Zap {
 
     /// Add (`create == true`) or upsert (`create == false`) an entry in a fat
     /// table, splitting leaves (and growing the pointer table) as needed
-    /// (C `zap_addent`).
+    /// (C `zap_addent`). `matcher` is `None` for exact-name matching
+    /// (`normflags == 0` / u64 keys) or the table's normalized-equality
+    /// predicate (Design A).
     fn fat_entry_op<E: ZioExecutor>(
         &mut self,
         io: &ZapIo<E>,
         hash: u64,
         stored: &[u8],
+        matcher: Option<&dyn Fn(&[u8]) -> bool>,
         intlen: u8,
         name_numints: u64,
         value: &[u8],
@@ -1488,7 +1585,11 @@ impl Zap {
     ) -> OxideResult<()> {
         loop {
             let (mut fat, leaf_blk, leaf) = self.fat_load_leaf(io, hash)?;
-            if let Some(loc) = leaf.lookup(hash, stored, intlen) {
+            let loc = match matcher {
+                Some(m) => leaf.lookup_match(hash, intlen, m),
+                None => leaf.lookup(hash, stored, intlen),
+            };
+            if let Some(loc) = loc {
                 if create {
                     return Err(Error::AlreadyExists);
                 }
@@ -1529,9 +1630,14 @@ impl Zap {
         hash: u64,
         stored: &[u8],
         intlen: u8,
+        matcher: Option<&dyn Fn(&[u8]) -> bool>,
     ) -> OxideResult<u64> {
         let (_fat, _leaf_blk, leaf) = self.fat_load_leaf(io, hash)?;
-        match leaf.lookup(hash, stored, intlen) {
+        let loc = match matcher {
+            Some(m) => leaf.lookup_match(hash, intlen, m),
+            None => leaf.lookup(hash, stored, intlen),
+        };
+        match loc {
             Some(loc) => {
                 // A multi-integer value is read via `lookup_bytes` (C
                 // `zfs_zap_lookup` requires a u64-sized value).
@@ -1550,9 +1656,14 @@ impl Zap {
         hash: u64,
         stored: &[u8],
         intlen: u8,
+        matcher: Option<&dyn Fn(&[u8]) -> bool>,
     ) -> OxideResult<()> {
         let (mut fat, leaf_blk, leaf) = self.fat_load_leaf(io, hash)?;
-        match leaf.lookup(hash, stored, intlen) {
+        let loc = match matcher {
+            Some(m) => leaf.lookup_match(hash, intlen, m),
+            None => leaf.lookup(hash, stored, intlen),
+        };
+        match loc {
             Some(loc) => {
                 let mut leaf = leaf;
                 leaf.entry_remove(&loc)?;
@@ -1581,6 +1692,7 @@ mod tests {
     use crate::dmu::dnode::ot;
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
+    use crate::zap::norm::{CANON_COMP, NFC};
 
     const TXG: Txg = Txg::from_u64(1);
     const VDEV: u64 = 16 << 20;
@@ -1624,7 +1736,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         assert_eq!(z.add(b"alpha", 1, &i), Ok(()));
         assert_eq!(z.lookup(b"alpha", &i), Ok(1));
         assert_eq!(z.contains(b"alpha", &i), Ok(true));
@@ -1644,7 +1756,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         let long = vec![b'x'; ZAP_MAXNAMELEN as usize + 1];
         assert_eq!(z.add(&long, 1, &i), Err(Error::InvalidArgument));
         assert_eq!(z.update(&long, 1, &i), Err(Error::InvalidArgument));
@@ -1655,7 +1767,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        assert!(Zap::create(VDEV, 1024, 0, 0, &i).is_err());
+        assert!(Zap::create(VDEV, 1024, 0, 0, 0, &i).is_err());
     }
 
     #[test]
@@ -1697,7 +1809,7 @@ mod tests {
         let d = dev();
         let i = ctx(&a, &d);
         let sb = Objset::create(VDEV, 1024).unwrap().close();
-        let mut z = Zap::create_claim(sb, 1, 7, SALT, 0, &i).unwrap();
+        let mut z = Zap::create_claim(sb, 1, 7, SALT, 0, 0, &i).unwrap();
         assert_eq!(z.add(b"a", 1, &i), Ok(()));
         assert_eq!(z.lookup(b"a", &i), Ok(1));
         assert_eq!(z.count(&i), Ok(1));
@@ -1722,13 +1834,13 @@ mod tests {
         let d = dev();
         let i = ctx(&a, &d);
         let sb = Objset::create(VDEV, 1024).unwrap().close();
-        let z = Zap::create_claim(sb, 1, 7, SALT, 0, &i).unwrap();
+        let z = Zap::create_claim(sb, 1, 7, SALT, 0, 0, &i).unwrap();
         let sb = z.close();
         let a2 = arc();
         let i2 = ctx(&a2, &d);
         assert!(
             matches!(
-                Zap::create_claim(sb, 1, 7, SALT, 0, &i2),
+                Zap::create_claim(sb, 1, 7, SALT, 0, 0, &i2),
                 Err(Error::AlreadyExists)
             ),
             "the id is already taken in the pool"
@@ -1751,7 +1863,7 @@ mod tests {
         let i3 = ctx(&a3, &d);
         assert!(
             matches!(
-                Zap::create_claim(sb, 1, 5, SALT, 0, &i3),
+                Zap::create_claim(sb, 1, 5, SALT, 0, 0, &i3),
                 Err(Error::AlreadyExists)
             ),
             "a DMU-owned id is equally taken"
@@ -1766,7 +1878,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         for k in 0..40u64 {
             z.add(format!("k{k}").as_bytes(), k, &i).unwrap();
         }
@@ -1794,7 +1906,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         assert_eq!(z.length(&i), Ok(0), "empty table has no value length");
         z.add(b"a", 1, &i).unwrap();
         assert_eq!(z.length(&i), Ok(8), "u64 values are 8 bytes");
@@ -1809,7 +1921,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         assert_eq!(z.increment(b"counter", 5, &i), Ok(5));
         assert_eq!(z.increment(b"counter", 3, &i), Ok(8));
         assert_eq!(z.increment(b"counter", -2, &i), Ok(6));
@@ -1824,7 +1936,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, ZAP_FLAG_UINT64_KEY, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, ZAP_FLAG_UINT64_KEY, &i).unwrap();
         assert_eq!(z.add_int_key(100, 111, &i), Ok(()));
         assert_eq!(z.lookup_int_key(100, &i), Ok(111));
         assert_eq!(z.add_int_key(100, 222, &i), Err(Error::AlreadyExists));
@@ -1841,7 +1953,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         assert_eq!(z.add_int_key(1, 1, &i), Err(Error::InvalidArgument));
         assert_eq!(z.lookup_int_key(1, &i), Err(Error::InvalidArgument));
     }
@@ -1853,7 +1965,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         // A 1024 B micro holds 15 inline entries; 20 additions force the
         // upgrade to a fat table (and its first splits).
         let mut oracle: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
@@ -1887,7 +1999,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 512, SALT, ZAP_FLAG_UINT64_KEY, &i).unwrap();
+        let mut z = Zap::create(VDEV, 512, SALT, 0, ZAP_FLAG_UINT64_KEY, &i).unwrap();
         let n = 300u64;
         let mut oracle: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         for k in 0..n {
@@ -1945,7 +2057,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, ZAP_FLAG_UINT64_KEY, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, ZAP_FLAG_UINT64_KEY, &i).unwrap();
         assert_eq!(
             zap_hash_u64(COL_KEY_A, SALT, ZAP_FLAG_UINT64_KEY),
             zap_hash_u64(COL_KEY_B, SALT, ZAP_FLAG_UINT64_KEY),
@@ -2052,7 +2164,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         let keys = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
         for (idx, k) in keys.iter().enumerate() {
             z.add(k.as_bytes(), idx as u64 * 10, &i).unwrap();
@@ -2106,7 +2218,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         let v: Vec<u8> = (1..=12u8).collect();
         assert_eq!(z.add_bytes(b"multi", &v, &i), Ok(()));
         assert_eq!(z.lookup_bytes(b"multi", &i).unwrap(), v);
@@ -2125,7 +2237,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         z.add(b"plain", 0xDEAD_BEEF, &i).unwrap();
         let v: Vec<u8> = (0..12u8).collect();
         z.add_bytes(b"multi", &v, &i).unwrap();
@@ -2161,7 +2273,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         z.add_bytes(b"k", &0x1122_3344_5566_7788u64.to_le_bytes(), &i)
             .unwrap();
         assert_eq!(z.lookup(b"k", &i), Ok(0x1122_3344_5566_7788));
@@ -2184,7 +2296,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         z.add(b"one", 10, &i).unwrap();
         z.add(b"two", 20, &i).unwrap();
         z.add(b"three", 30, &i).unwrap();
@@ -2203,7 +2315,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, 0, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
         assert_eq!(z.add_bytes(b"k", &[], &i), Err(Error::InvalidArgument));
         assert_eq!(
             z.add_bytes(b"k", &[0u8; 3], &i),
@@ -2229,7 +2341,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let i = ctx(&a, &d);
-        let mut z = Zap::create(VDEV, 1024, SALT, ZAP_FLAG_UINT64_KEY, &i).unwrap();
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, ZAP_FLAG_UINT64_KEY, &i).unwrap();
         for k in 0..40u64 {
             z.add_int_key(k, k * 2, &i).unwrap();
         }
@@ -2248,5 +2360,145 @@ mod tests {
         for k in 0..40u64 {
             assert_eq!(z2.lookup_int_key(k, &i2).unwrap(), k * 2);
         }
+    }
+
+    // -- name normalization (Design A) --------------------------------------
+
+    /// A normalizing table stores the **original** name, hashes the
+    /// **normalized** one, and matches by normalizing both sides (C
+    /// `zap_name_init_str` + `zap_match` `MT_NORMALIZE`): the precomposed
+    /// and decomposed forms of a name are the same key.
+    #[test]
+    fn normalized_table_matches_both_forms() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, NFC as u64, 0, &i).unwrap();
+        let pre = "café".as_bytes(); // c3 a9, precomposed
+        let decomp = b"cafe\xcc\x81"; // e + combining acute
+        assert_eq!(z.add(pre, 1, &i), Ok(()));
+        assert_eq!(z.lookup(decomp, &i), Ok(1));
+        assert_eq!(z.lookup(pre, &i), Ok(1));
+        assert_eq!(z.count(&i), Ok(1));
+        // A name colliding after normalization is AlreadyExists (Design A —
+        // the C-only coexistence of distinct byte forms is out of scope).
+        assert_eq!(z.add(decomp, 2, &i), Err(Error::AlreadyExists));
+        // update / remove by either form hit the same entry.
+        assert_eq!(z.update(decomp, 7, &i), Ok(()));
+        assert_eq!(z.lookup(pre, &i), Ok(7));
+        assert_eq!(z.count(&i), Ok(1));
+        assert_eq!(z.remove(decomp, &i), Ok(()));
+        assert_eq!(z.lookup(pre, &i), Err(Error::NotFound));
+    }
+
+    /// The same semantics survive the micro → fat upgrade (the fat path
+    /// hashes and matches on the normalized name; the original is stored).
+    #[test]
+    fn normalized_table_survives_the_micro_fat_upgrade() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, NFC as u64, 0, &i).unwrap();
+        for k in 0..15u64 {
+            z.add(format!("key{k}").as_bytes(), k, &i).unwrap();
+        }
+        // The 16th entry overflows the 15 inline micro slots → fat.
+        let pre = "café".as_bytes();
+        z.add(pre, 100, &i).unwrap();
+        assert_eq!(z.count(&i), Ok(16));
+        assert_eq!(
+            z.lookup(b"cafe\xcc\x81", &i),
+            Ok(100),
+            "decomposed form hits in fat"
+        );
+        assert_eq!(z.lookup(pre, &i), Ok(100));
+        assert_eq!(
+            z.lookup(b"key3", &i),
+            Ok(3),
+            "the re-driven entries are intact"
+        );
+        assert_eq!(z.remove(b"cafe\xcc\x81", &i), Ok(()));
+        assert_eq!(z.lookup(pre, &i), Err(Error::NotFound));
+        assert_eq!(z.count(&i), Ok(15));
+    }
+
+    /// A byte-exact table (`normflags == 0`) distinguishes the two forms —
+    /// normalization is opt-in per table.
+    #[test]
+    fn byte_exact_table_distinguishes_normalized_forms() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, 0, 0, &i).unwrap();
+        z.add(b"cafe\xcc\x81", 1, &i).unwrap();
+        assert_eq!(
+            z.lookup("café".as_bytes(), &i),
+            Err(Error::NotFound),
+            "no normalization without normflags"
+        );
+        assert_eq!(z.count(&i), Ok(1));
+    }
+
+    /// A name that cannot be normalized under the table's flags is rejected
+    /// on every operation (C: `zap_name_init_str`'s error → `ENOTSUP`).
+    #[test]
+    fn bad_normflags_are_rejected_on_every_use() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        // CANON_COMP alone is not a valid textprep flag set (C: Ebadf).
+        let mut z = Zap::create(VDEV, 1024, SALT, CANON_COMP as u64, 0, &i).unwrap();
+        assert_eq!(z.add(b"ok", 1, &i), Err(Error::NotSupported));
+        assert_eq!(z.lookup(b"ok", &i), Err(Error::NotSupported));
+        // `contains` swallows lookup errors into `false` (C `zap_contains`
+        // returns a boolean; the error is not propagated).
+        assert_eq!(z.contains(b"ok", &i), Ok(false));
+    }
+
+    /// Invalid byte sequences pass through unmodified on a normalizing table
+    /// (`U8_TEXTPREP_IGNORE_INVALID`).
+    #[test]
+    fn normalizing_table_passes_invalid_bytes_through() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, 1024, SALT, NFC as u64, 0, &i).unwrap();
+        z.add(b"a\xc3", 1, &i).unwrap(); // truncated UTF-8
+        assert_eq!(z.lookup(b"a\xc3", &i), Ok(1));
+    }
+
+    /// `normflags` and non-zero `flags` are mutually exclusive (C
+    /// `zap_name_alloc_uint64` asserts `zap_normflags == 0`).
+    #[test]
+    fn create_rejects_normflags_with_nonzero_flags() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        assert!(Zap::create(VDEV, 1024, SALT, NFC as u64, ZAP_FLAG_UINT64_KEY, &i).is_err());
+        let sb = Objset::create(VDEV, 1024).unwrap().close();
+        assert!(Zap::create_claim(sb, 1, 1, SALT, NFC as u64, ZAP_FLAG_UINT64_KEY, &i).is_err());
+    }
+
+    /// `normflags` is durable and entries resolve under the alternate form
+    /// after close → open.
+    #[test]
+    fn normalized_table_persists_normflags_and_entries() {
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let nf = NFC as u64;
+        let mut z = Zap::create(VDEV, 1024, SALT, nf, 0, &i).unwrap();
+        z.add("café".as_bytes(), 1, &i).unwrap();
+        let sb = z.close();
+        let a2 = arc();
+        let i2 = ctx(&a2, &d);
+        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        assert_eq!(z2.normflags(), nf, "normflags survive reopen");
+        assert_eq!(
+            z2.lookup(b"cafe\xcc\x81", &i2),
+            Ok(1),
+            "the alternate form still resolves after reopen"
+        );
+        assert_eq!(z2.count(&i2), Ok(1));
     }
 }

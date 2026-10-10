@@ -1,0 +1,165 @@
+# u8_textprep Rust-vs-C parity corpus (tests/oracle/u8_textprep_oracle.c)
+#
+# One request line per case, matching the oracle protocol:
+#   T <namehex> <flagshex>         u8_textprep_str
+#   V <namehex> <flagshex>         u8_validate
+#   C <s1hex> <s2hex> <n> <flag> <expected-errnum>
+#                                  u8_strcmp (Rust returns the value only,
+#                                  so the expected C errnum is pinned here)
+#
+# '#' lines and blank lines are stripped by the harness before they reach
+# the oracle (the oracle would reject them). Hex is lowercase byte pairs.
+# The empty name is not expressible on the token protocol; it is covered
+# by the Rust unit tests.
+
+# ── T: normalization forms ────────────────────────────────────────────
+T 636166c3a9 50
+T 63616665cc81 50
+T 636166c3a9 10
+T 63616665cc81 10
+T 63616665cc81 20
+T 63616665cc81 60
+T 63616665cc81 0
+T 61cc81cc89 10
+T 61cc89cc81 50
+T 61cc81cc89 50
+T 61cc81cc89 60
+T 61cc81cc89 20
+T 61cc81cc89 40
+T 616263 41
+T 616263 70
+T 616263 30
+
+# ── T: case conversion ────────────────────────────────────────────────
+T 6162 0
+T 6162 2
+T 616263 2
+T 41 2
+T 415a42 2
+T c39f 2
+T c3a9 2
+T c5b1 2
+T cf80 2
+T 65cd85 2
+T 61cc81 2
+T 636166c3a9 52
+T 63616665cc81 52
+T 65cd85cc81 52
+
+# ── T: invalid / truncated bytes ──────────────────────────────────────
+T ff 0
+T ff 20000
+T c3 50
+T c3 20050
+T f4000000 0
+T eda080 0
+
+# ── T: NUL handling ───────────────────────────────────────────────────
+T 00 50
+T 610062 50
+T 610062 10050
+T 00 10050
+T 6100 2
+
+# ── T: compatibility (ligature) quirks of the C data ─────────────────
+T efbf81 10
+T efbf81 20
+T efbf81 30
+T e284ab 10
+T e284ab 50
+
+# ── T: Hangul Jamo ────────────────────────────────────────────────────
+T eab080 10
+T eab081 10
+T e18480e185a1 50
+T e18480e185a1e186a8 50
+T e18480e185a1e186a7 50
+T e18480e186a8 50
+T e18480e186a7 50
+T e18480e186a8 10
+T e18480e185a1 10
+
+# ── T: CGJ insertion boundaries (e + N combining acutes) ──────────────
+T 65cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81 10
+T 65cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81 50
+T 65cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81 10
+T 65cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81 10
+T 65cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81 10
+
+# ── T: 4-byte characters ──────────────────────────────────────────────
+T f09f9880 0
+T f09f9880 50
+T f09f9880 20
+
+# ── V: validation ─────────────────────────────────────────────────────
+V 636166c3a9 0
+V 636166c3a9 100000
+V 6162 100000
+V 61c3 100000
+V c3 0
+V c3 100000
+V c080 0
+V eda080 0
+V f09f9880 100000
+V f09f9880 500000
+V 80 0
+V ff 0
+V 00 0
+V 41 0
+V f4 0
+V f0 0
+V f09f 100000
+V c3a9 100000
+V 636166c3a9 400000
+V eda080 500000
+
+# ── C: comparison (value parity with Rust + pinned C errnum) ─────────
+C 636166c3a9 63616665cc81 0 50 0
+C 636166c3a9 636166c3a9 0 50 0
+C 636166c3a9 63616665cc81 0 10 0
+C 636166c3a9 63616665cc81 0 0 0
+C 616263 616264 0 0 0
+C 616263 6162 0 0 0
+C 6162 616263 0 0 0
+C 616263 6162 0 1 0
+C 6162 616263 0 1 0
+C 6363 6161 0 0 0
+C 6162 616263 1 0 0
+C 616263 6162 1 0 0
+C 6262 6162 1 0 0
+C 616263 616264 2 0 0
+C 6263 6164 1 0 0
+C 6162 6163 1 0 0
+C 616263 414243 0 2 0
+C 414243 616263 0 2 0
+C 61cc89cc81 61cc81cc89 0 10 0
+C 61cc89cc81 61cc81cc89 0 50 0
+C 4142 6162 1 2 0
+C 4142 6162 0 2 0
+C c3a9 c3a9 2 50 0
+C c3a9 c3a9 0 0 0
+C c3a9 c3a9 1 50 22
+C 4142 4241 0 2 0
+C eab080 e18480e185a1 0 50 0
+C eab080 e18480e185a1 0 10 0
+C eab080 eab081 0 50 0
+C c5b1 c5b0 0 2 0
+C 65cd85 45ce99 0 2 0
+C 65cd85 45 0 2 0
+C f09f9880 f09f9880 0 0 0
+C f09f9880 61 0 0 0
+C 616263 414243 0 52 0
+C 6162 6162 0 3 9
+C 6162 6162 0 70 9
+C 6162 6162 0 30 9
+C 6162 6162 0 40 9
+C 6162 6162 0 41 9
+C 6162 6162 0 10 0
+C 6162 6162 0 60 0
+C 6162 6162 0 20 0
+C 6162 6162 0 11 0
+C 61ff 6162 0 2 84
+C 61c3 61 1 2 0
+C 61c3 61 0 2 0
+C c3 63 0 0 0
+C 616263 616263 0 50 0

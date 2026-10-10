@@ -39,5 +39,7 @@ pub mod core;
 pub mod hash;
 pub mod leaf;
 pub mod micro;
+pub mod norm;
+pub mod norm_data;
 
 pub use core::{Zap, ZapAttribute, ZapCursor, ZapIo, ZapStats};

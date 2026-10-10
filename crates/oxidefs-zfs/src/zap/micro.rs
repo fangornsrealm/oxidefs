@@ -17,6 +17,7 @@ use oxidefs_core::{Error, OxideResult};
 
 use crate::zap::abi::*;
 use crate::zap::hash::zap_hash_str;
+use crate::zap::norm::zap_normalize;
 
 /// The C-string prefix of `name`: the bytes up to (not including) the first
 /// NUL, or the whole slice if it has none.
@@ -55,7 +56,7 @@ impl Micro {
             let off = 64 + i * 64;
             let e = MzapEntPhys::from_bytes(&block[off..off + 64]);
             let h = if e.is_used() {
-                zap_hash_str(e.name(), header.mz_salt, 0)
+                Self::entry_hash(header.mz_normflags, header.mz_salt, e.name())
             } else {
                 0
             };
@@ -66,6 +67,23 @@ impl Micro {
             header,
             entries,
             hashes,
+        }
+    }
+
+    /// The hash of a stored `name` under `normflags` (C `mzap_addent` /
+    /// `zap_name_init_str`): the **normalized** name's hash when the table
+    /// normalizes (names that normalize to the same form share a hash chain,
+    /// which is what makes normalization-insensitive lookups work), else the
+    /// name's own. A stored name that cannot be normalized hashes as 0 and
+    /// can never match (C: `zap_name_alloc_str` fails → no match).
+    #[must_use]
+    pub(crate) fn entry_hash(normflags: u64, salt: u64, name: &[u8]) -> u64 {
+        if normflags == 0 {
+            return zap_hash_str(name, salt, 0);
+        }
+        match zap_normalize(normflags, name) {
+            Ok(norm) => zap_hash_str(&norm, salt, 0),
+            Err(_) => 0,
         }
     }
 
@@ -93,8 +111,29 @@ impl Micro {
     /// definitive test is **C-string** equality (C compares with `strcmp`,
     /// i.e. up to the first NUL), so a caller key with embedded NULs like
     /// `b"1\0\0\0\0\0\0\0"` matches the stored `"1"`.
+    ///
+    /// On a normalizing table (`mz_normflags != 0`) the comparison is
+    /// made on the **normalized** forms (C `zap_match`'s `MT_NORMALIZE`
+    /// path): the stored name is normalized and compared to the query's
+    /// normalized form; a stored name that cannot be normalized never
+    /// matches.
     #[must_use]
     pub fn find(&self, name: &[u8]) -> Option<usize> {
+        let nf = self.header.mz_normflags;
+        if nf != 0 {
+            let Ok(norm_key) = zap_normalize(nf, name) else {
+                return None;
+            };
+            return self.entries.iter().position(|e| {
+                if !e.is_used() {
+                    return false;
+                }
+                match zap_normalize(nf, e.name()) {
+                    Ok(norm) => cstr_prefix(&norm) == cstr_prefix(&norm_key),
+                    Err(_) => false,
+                }
+            });
+        }
         let key = cstr_prefix(name);
         self.entries
             .iter()
@@ -143,12 +182,23 @@ impl Micro {
     /// Insert `name` → `value`, allocating a fresh collision differentiator
     /// (C `mzap_addent`). The name must already fit (`< MZAP_NAME_LEN`).
     ///
+    /// The original name is stored (C: `strlcpy(mze->mze_name,
+    /// zn->zn_key_orig, ...)`); on a normalizing table the entry's hash is
+    /// the normalized name's (C: `mze_insert(zap, i, zn->zn_hash)`), so
+    /// names that normalize to the same form land in the same chain.
+    ///
     /// # Errors
     ///
-    /// - [`Error::AlreadyExists`] — `name` is already present;
-    /// - [`Error::NoSpaceLeft`] — no free inline slot (the caller should have
-    ///   upgraded to fat first).
+    /// - [`Error::AlreadyExists`] — `name` is already present (on a
+    ///   normalizing table: an entry with the same normalized form);
+    /// - [`Error::NoSpaceLeft`] — no free inline slot (the caller should
+    ///   have upgraded to fat first);
+    /// - [`Error::NotSupported`] — a normalizing table's name cannot be
+    ///   normalized (C: `zap_name_alloc_str` → `ENOTSUP`).
     pub fn add(&mut self, name: &[u8], value: u64) -> OxideResult<()> {
+        if self.header.mz_normflags != 0 {
+            zap_normalize(self.header.mz_normflags, name).map_err(|_| Error::NotSupported)?;
+        }
         if self.find(name).is_some() {
             return Err(Error::AlreadyExists);
         }
@@ -157,7 +207,7 @@ impl Micro {
             .iter()
             .position(|e| !e.is_used())
             .ok_or(Error::NoSpaceLeft)?;
-        let hash = zap_hash_str(name, self.header.mz_salt, 0);
+        let hash = Self::entry_hash(self.header.mz_normflags, self.header.mz_salt, name);
         let cd = self.find_unused_cd(hash);
         let mut e = MzapEntPhys::empty();
         e.mze_value = value;
@@ -197,12 +247,20 @@ impl Micro {
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
+    use crate::zap::norm::NFC;
 
     const BS: u64 = 512;
     const SALT: u64 = 0x1234567890;
 
     fn new_micro() -> Micro {
         let header = MzapHeader::micro(SALT, 0);
+        let mut block = vec![0u8; BS as usize];
+        block[..64].copy_from_slice(&header.to_bytes());
+        Micro::parse(&block, BS)
+    }
+
+    fn new_norm_micro(nf: u64) -> Micro {
+        let header = MzapHeader::micro(SALT, nf);
         let mut block = vec![0u8; BS as usize];
         block[..64].copy_from_slice(&header.to_bytes());
         Micro::parse(&block, BS)
@@ -289,5 +347,51 @@ mod tests {
     fn canfit_is_true_for_few_collisions() {
         let m = new_micro();
         assert!(m.canfit_fat_leaf(0xdeadbeef));
+    }
+
+    /// A normalizing (NFC) micro table: the **original** name is stored, the
+    /// **normalized** name is hashed, and both the stored and the query side
+    /// are compared in normalized form (C `mzap_addent` + `zap_match`
+    /// `MT_NORMALIZE`).
+    #[test]
+    fn normalized_micro_hashes_and_matches_normalized_forms() {
+        let mut m = new_norm_micro(NFC as u64);
+        let pre = b"caf\xc3\xa9"; // café, NFC (precomposed)
+        let decomp = b"cafe\xcc\x81"; // e + combining acute (NFD)
+
+        m.add(pre, 1).unwrap();
+        assert_eq!(m.find(decomp), Some(0), "the decomposed form matches");
+        assert_eq!(m.find(pre), Some(0));
+        assert!(
+            m.find(b"cafe").is_none(),
+            "an unrelated name does not match"
+        );
+        assert_eq!(
+            m.add(decomp, 2),
+            Err(Error::AlreadyExists),
+            "a normalization collision is AlreadyExists (Design A)"
+        );
+
+        // Re-parse (a fresh read of the block): the derived hash is the
+        // normalized name's, free slots hash 0, and the original name is
+        // stored verbatim.
+        let mut m2 = Micro::parse(&m.serialize(BS), BS);
+        assert_eq!(m2.hashes[0], zap_hash_str(pre, SALT, 0));
+        assert_eq!(m2.hashes[1], 0, "free slots hash zero");
+        assert_eq!(m2.entries[0].name(), pre, "the original name is stored");
+
+        m2.remove(pre).unwrap();
+        assert_eq!(m2.remove(decomp), Err(Error::NotFound));
+    }
+
+    /// `normflags == 0` stays byte-exact: the decomposed and precomposed
+    /// forms are distinct keys.
+    #[test]
+    fn plain_micro_is_byte_exact() {
+        let mut m = new_micro();
+        m.add(b"cafe\xcc\x81", 1).unwrap();
+        assert!(m.find(b"caf\xc3\xa9").is_none());
+        assert_eq!(m.add(b"caf\xc3\xa9", 2), Ok(()), "both forms coexist");
+        assert_eq!(m.count(), 2);
     }
 }

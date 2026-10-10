@@ -516,6 +516,24 @@ impl Leaf {
 
     // ── entry ops (C `zap_leaf_lookup` / `zap_entry_*`) ───────────────
 
+    /// Find the entry for hash `h` whose stored name satisfies `matcher`
+    /// (C `zap_leaf_lookup` with a custom compare — the `zap_match`
+    /// `MT_NORMALIZE` path): `matcher` receives the entry's stored name
+    /// bytes (a NUL-terminated string for string keys, or the native u64 key
+    /// bytes) and answers whether it is the sought name (e.g. normalized
+    /// equality). Corrupt-leaf semantics are the [`Self::lookup`] ones:
+    /// out-of-bounds / cyclic / non-entry chains and unreadable name arrays
+    /// are logged and treated as a miss, never a panic or a lockup.
+    #[must_use]
+    pub fn lookup_match(
+        &self,
+        h: u64,
+        intlen: u8,
+        matcher: &dyn Fn(&[u8]) -> bool,
+    ) -> Option<EntryLoc> {
+        self.lookup_match_impl(h, intlen, matcher)
+    }
+
     /// Find the entry for hash `h` whose name matches `key` (C
     /// `zap_leaf_lookup`). `key` is the stored form (a NUL-terminated string,
     /// or the native u64 key bytes); `intlen` is the key's integer size.
@@ -527,6 +545,18 @@ impl Leaf {
     /// or an infinite loop (a lockup).
     #[must_use]
     pub fn lookup(&self, h: u64, key: &[u8], intlen: u8) -> Option<EntryLoc> {
+        self.lookup_match_impl(h, intlen, &|s| s == key)
+    }
+
+    /// The shared hash-chain walk of [`Self::lookup`] / [`Self::lookup_match`]:
+    /// the first entry in `h`'s chain whose stored name satisfies
+    /// `match_name` (a corrupt leaf is a logged miss).
+    fn lookup_match_impl<F: Fn(&[u8]) -> bool + ?Sized>(
+        &self,
+        h: u64,
+        intlen: u8,
+        match_name: &F,
+    ) -> Option<EntryLoc> {
         let bucket = self.leaf_hash(h);
         let mut c = self.hash[bucket];
         let mut prev = CHAIN_END;
@@ -553,19 +583,17 @@ impl Leaf {
                 // A corrupt name array (an invalid on-disk `intlen`, a broken
                 // chain) is reported to the log and treated as a miss —
                 // never a panic (in kernel context a panic is a kernel oops).
-                let matched = match self.array_match(
-                    key,
-                    intlen,
-                    e.le_name_chunk,
-                    e.le_name_numints as u64,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        log::error!("zap: leaf entry {c} name compare failed: {e} (corrupt leaf)");
-                        return None;
-                    }
-                };
-                if matched {
+                let stored =
+                    match self.array_read(e.le_name_chunk, intlen, e.le_name_numints as u64) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            log::error!(
+                                "zap: leaf entry {c} name compare failed: {err} (corrupt leaf)"
+                            );
+                            return None;
+                        }
+                    };
+                if match_name(&stored) {
                     return Some(EntryLoc {
                         hash: h,
                         cd: e.le_cd,
@@ -1299,6 +1327,41 @@ mod tests {
         let l2 = Leaf::from_block(&block, BS);
         let loc2 = l2.lookup(h, &nb, 1).expect("long name survives round-trip");
         assert_eq!(l2.entry_value(&loc2).unwrap(), 7);
+    }
+
+    /// `lookup_match` finds an entry by a non-exact predicate where the
+    /// exact `lookup` misses (the `zap_match` `MT_NORMALIZE` path): the
+    /// stored precomposed name is matched via its normalized equality with
+    /// the decomposed query.
+    #[test]
+    fn lookup_match_finds_where_exact_lookup_misses() {
+        use crate::zap::micro::cstr_prefix;
+        use crate::zap::norm::{zap_normalize, NFC};
+        let mut l = Leaf::new(BS, false);
+        let stored = with_nul(b"caf\xc3\xa9"); // "café" + NUL
+        let norm = zap_normalize(NFC as u64, b"cafe\xcc\x81").unwrap();
+        let h = crate::zap::hash::zap_hash_str(&norm, SALT, 0);
+        l.entry_create(
+            h,
+            &stored,
+            1,
+            stored.len() as u64,
+            &7u64.to_le_bytes(),
+            8,
+            1,
+            ZAP_NEED_CD,
+        )
+        .unwrap();
+        // The exact compare misses: the stored bytes are not the query bytes.
+        assert!(l.lookup(h, &with_nul(b"cafe\xcc\x81"), 1).is_none());
+        // The normalized predicate hits.
+        let matcher = |s: &[u8]| {
+            zap_normalize(NFC as u64, s)
+                .map(|n| cstr_prefix(&n) == cstr_prefix(&norm))
+                .unwrap_or(false)
+        };
+        let loc = l.lookup_match(h, 1, &matcher).expect("normalized match");
+        assert_eq!(l.entry_value(&loc).unwrap(), 7);
     }
 
     #[test]
