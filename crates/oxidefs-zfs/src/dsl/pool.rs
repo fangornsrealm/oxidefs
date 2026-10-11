@@ -2237,7 +2237,12 @@ impl DslPool {
     ///
     /// A bonus rewrite mutates the MOS dnode array, so the C-visible MOS must
     /// be re-packed at the next sync (K4, C `spa_sync`'s `ub_rootbp` refresh).
-    pub(crate) fn write_dataset(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - the mapped ZIO error on a write failure.
+    pub fn write_dataset(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
         if self.layout == DslLayout::New {
             let (ds_bytes, dd_bytes, dir_obj) = {
                 let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
@@ -2783,7 +2788,15 @@ impl DslPool {
         // `dataset_chain` is empty afterwards). The parent's dsobj falls
         // back to the name prefix for OLD-layout clones (which leave
         // `dd_parent_obj` 0).
-        let (origin_snap_dsobj, parent_dsobj, extra, refr_excess, rsrv_excess) = {
+        let (
+            origin_snap_dsobj,
+            origin_head_dsobj,
+            parent_dsobj,
+            extra,
+            referenced,
+            refr_excess,
+            rsrv_excess,
+        ) = {
             let d = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
             let origin_snap_dsobj = d.dd.dd_origin_obj;
             let parent_dsobj = self.parent_dataset_of(d).map(|p| p.dsobj).or_else(|| {
@@ -2832,10 +2845,15 @@ impl DslPool {
             // used space — both were rolled into the parent at set time.
             let refr_excess = (i128::from(refreservation) - i128::from(referenced)).max(0) as u64;
             let rsrv_excess = (i128::from(reservation) - i128::from(used)).max(0) as u64;
+            // The clone's origin head (K5 D3.3) — captured before the record
+            // goes, so the clone-space release below can charge it.
+            let origin_head_dsobj = self.origin_head_of(dsobj).unwrap_or(0);
             (
                 origin_snap_dsobj,
+                origin_head_dsobj,
                 parent_dsobj,
                 extra,
+                referenced,
                 refr_excess,
                 rsrv_excess,
             )
@@ -2872,6 +2890,15 @@ impl DslPool {
                 snap.dd.dd_clones = snap.dd.dd_clones.saturating_sub(1);
                 self.write_dataset(origin_snap_dsobj, txg)?;
             }
+        }
+        // A destroyed **clone** releases the space it used against its own
+        // dir (K5 D3.3 — the inverse of [`Self::diduse_block`]'s charge):
+        // its `referenced` (its unique space) already left its own
+        // `dd_used_bytes` at block-kill time, so only the pool's dirty
+        // space is released here. The origin itself is untouched (C model —
+        // a clone's writes never charged the head's `usedrefreserv`).
+        if origin_head_dsobj != 0 && referenced > 0 {
+            self.dirty_space = self.dirty_space.saturating_sub(referenced);
         }
         Ok(())
     }
@@ -3849,6 +3876,12 @@ impl DslPool {
         if tag.is_empty() {
             return Err(Error::DatasetNotFound);
         }
+        // (K5 D3.4, C model) The used-accounting is promotion-neutral: under
+        // C's model (`dsl_dataset_apply_deltas` / `dsl_dir_diduse_transfer_space`)
+        // each dir already holds its own space — the clone charged its own
+        // `DD_USED_HEAD`, the head is untouched — so promoting merely swaps
+        // roles and moves no space. The pre-refactor "flip" (clone's space
+        // ← the head's, and vice versa) is gone with the divergent model.
 
         // -- the swap (C `dsl_dataset_promote_sync`) ----------------------
         // (1) Swap the origin bookkeeping: the clone takes the origin head's
@@ -4698,12 +4731,109 @@ impl DslPool {
     }
 
     /// `dsl_dataset_diduse_space` — `delta` bytes are now used by `dsobj`
-    /// (dirty until the next [`Self::sync`]).
+    /// (dirty until the next [`Self::sync`]). Delegates to
+    /// [`Self::diduse_block`] (the volume path — `used == uncompressed`).
     pub fn diduse_space(&mut self, dsobj: u64, delta: u64) {
-        if let Some(ds) = self.datasets.get_mut(&dsobj) {
-            ds.block_born(delta);
+        self.diduse_block(dsobj, delta, delta);
+    }
+
+    /// The head containing `dsobj`'s origin snapshot, if `dsobj` is a
+    /// clone (K5 D3.3): `dd_origin_obj` names the snapshot, and the
+    /// snapshot's name `head@tag` names the head (the same resolution
+    /// [`Self::promote_dataset] uses).
+    #[must_use]
+    pub fn origin_head_of(&self, dsobj: u64) -> Option<u64> {
+        let snap_dsobj = self.datasets.get(&dsobj)?.dd.dd_origin_obj;
+        if snap_dsobj == 0 {
+            return None;
         }
-        self.dirty_space += delta;
+        let head_name = self
+            .dataset(snap_dsobj)?
+            .name
+            .rsplit_once('@')?
+            .0
+            .to_string();
+        self.datasets
+            .values()
+            .find(|d| d.name == head_name)
+            .map(|d| d.dsobj)
+    }
+
+    /// `dsl_dataset_diduse_space` over a born block (K5 D3.3): the
+    /// dataset's `block_born` counters (referenced / uncompressed /
+    /// `blocks_born`), its own dir's used under `DD_USED_HEAD` (C
+    /// `dsl_dataset_apply_deltas` → `dsl_dir_diduse_transfer_space`: a
+    /// born block's unique space grows the *writing* dataset's own dir —
+    /// the same for a clone as for a head; the head's `usedrefreserv` is
+    /// only ever charged by `set refreservation` / snapshot / clone-swap,
+    /// which the MVP does not model), and the pool's dirty space.
+    /// `dd_used_bytes` and the breakdown move together, so the
+    /// C `ZFS_DEBUG` sum invariant (`dd_used_bytes == Σ dd_used_breakdown`)
+    /// holds at every level.
+    pub fn diduse_block(&mut self, dsobj: u64, used: u64, uncompressed: u64) {
+        if let Some(ds) = self.datasets.get_mut(&dsobj) {
+            ds.block_born(used, uncompressed);
+            ds.dd.dd_used_bytes = ds.dd.dd_used_bytes.saturating_add(used);
+            ds.dd.dd_used_breakdown[DD_USED_HEAD] =
+                ds.dd.dd_used_breakdown[DD_USED_HEAD].saturating_add(used);
+        }
+        self.dirty_space = self.dirty_space.saturating_add(used);
+    }
+
+    /// `dsl_dataset_unduse_space` over a killed block (K5 D3.3) — the
+    /// inverse of [`Self::diduse_block`]. `shared` is `true` when a
+    /// snapshot still references the block: the accounting then moves
+    /// within the dataset's own dir from `DD_USED_HEAD` to
+    /// `DD_USED_SNAP` (`dd_used_bytes` unchanged — the space is still
+    /// referenced, now shared); otherwise it is released from the
+    /// dataset's own `DD_USED_HEAD` (the slot `diduse_block` charged —
+    /// a clone charges its own dir, as in C).
+    pub fn unduse_block(&mut self, dsobj: u64, used: u64, uncompressed: u64, shared: bool) {
+        if let Some(ds) = self.datasets.get_mut(&dsobj) {
+            ds.block_kill(used, uncompressed, shared);
+        }
+        if shared {
+            // The block is still referenced (a snapshot holds it): the dir's
+            // total used is unchanged, so the space merely moves
+            // `DD_USED_HEAD` → `DD_USED_SNAP` within the dataset's own dir
+            // and the pool's dirty space stays put — the block is not freed,
+            // so no pool space is released (the inverse `diduse_block`
+            // charged it once; the shared kill cancels nothing).
+            if let Some(d) = self.datasets.get_mut(&dsobj) {
+                d.dd.dd_used_breakdown[DD_USED_SNAP] =
+                    d.dd.dd_used_breakdown[DD_USED_SNAP].saturating_add(used);
+                d.dd.dd_used_breakdown[DD_USED_HEAD] =
+                    d.dd.dd_used_breakdown[DD_USED_HEAD].saturating_sub(used);
+            }
+        } else {
+            // Unique: the block is freed — released from the dataset's own
+            // `DD_USED_HEAD` (the slot `diduse_block` charged), and the
+            // pool's dirty space with it.
+            if let Some(d) = self.datasets.get_mut(&dsobj) {
+                d.dd.dd_used_bytes = d.dd.dd_used_bytes.saturating_sub(used);
+                d.dd.dd_used_breakdown[DD_USED_HEAD] =
+                    d.dd.dd_used_breakdown[DD_USED_HEAD].saturating_sub(used);
+            }
+            self.dirty_space = self.dirty_space.saturating_sub(used);
+        }
+    }
+
+    /// `dsl_dataset_block_remapped` over `dsobj`'s space (K5 D3.3): its
+    /// unique space has become shared (a snapshot was taken over it, or it
+    /// was cloned) — the dir's accounting moves `DD_USED_HEAD` →
+    /// `DD_USED_SNAP` (`dd_used_bytes` unchanged, so no pool dirty-space
+    /// delta) and the dataset's referenced / uncompressed counters drop.
+    /// The K6 send seam reads the born / remapped / killed counters.
+    pub fn remap_block(&mut self, dsobj: u64, used: u64, uncompressed: u64) {
+        if let Some(ds) = self.datasets.get_mut(&dsobj) {
+            ds.block_remapped(used, uncompressed);
+        }
+        if let Some(d) = self.datasets.get_mut(&dsobj) {
+            d.dd.dd_used_breakdown[DD_USED_SNAP] =
+                d.dd.dd_used_breakdown[DD_USED_SNAP].saturating_add(used);
+            d.dd.dd_used_breakdown[DD_USED_HEAD] =
+                d.dd.dd_used_breakdown[DD_USED_HEAD].saturating_sub(used);
+        }
     }
 
     /// `dsl_pool_undirty_space` — cancel a [`Self::diduse_space`] (the C
@@ -8280,6 +8410,266 @@ mod tests {
         ));
         // The pool is unchanged.
         assert_eq!(pool.datasets().len(), 4);
+    }
+
+    // -- K5 D3.3/D3.4: block-level used / refer accounting --------------
+
+    #[test]
+    fn diduse_block_head_charges_own_head_and_refer() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        let dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        // A fresh head has no used space (the dataset record charge lives in
+        // the pool's `used_space`, not the head's `dd_used_bytes`).
+        assert_eq!(pool.dataset(dsobj).expect("a").prop_used(), 0);
+
+        pool.diduse_block(dsobj, 4096, 8192);
+
+        let a = pool.dataset(dsobj).expect("a");
+        assert_eq!(a.prop_refer(), 4096, "referenced grew by the on-disk size");
+        assert_eq!(
+            a.ds.ds_uncompressed_bytes, 8192,
+            "uncompressed grew by the logical size"
+        );
+        assert_eq!(a.prop_used(), 4096, "the head's own used grew");
+        assert_eq!(
+            a.dd.dd_used_breakdown[DD_USED_HEAD], 4096,
+            "charged to the HEAD slot"
+        );
+        assert_eq!(a.blocks_born(), 4096, "the born counter moved");
+        assert_eq!(pool.dirty_space_used(), 4096, "the pool's dirty space grew");
+    }
+
+    #[test]
+    fn diduse_block_clone_charges_own_head() {
+        let (mut pool, head_dsobj, _snap, clone_dsobj) = clone_setup();
+        let head_used_before = pool.dataset(head_dsobj).expect("a").prop_used();
+        let head_refr_before = pool.dataset(head_dsobj).expect("a").prop_usedrefreserv();
+        let dirty_before = pool.dirty_space_used();
+        assert_eq!(pool.dataset(clone_dsobj).expect("clone").prop_refer(), 0);
+
+        pool.diduse_block(clone_dsobj, 4096, 8192);
+
+        // C model (`dsl_dataset_apply_deltas`): the clone's born block
+        // charges the *clone's own* dir; the origin head is untouched
+        // (its `usedrefreserv` is only ever charged by
+        // `set refreservation` / snapshot / clone-swap, which the MVP
+        // does not model).
+        let clone = pool.dataset(clone_dsobj).expect("clone");
+        assert_eq!(clone.prop_refer(), 4096, "the clone's referenced grew");
+        assert_eq!(
+            clone.ds.ds_uncompressed_bytes, 8192,
+            "the clone's uncompressed grew"
+        );
+        assert_eq!(clone.prop_used(), 4096, "the clone's own used grew");
+        assert_eq!(
+            clone.dd.dd_used_breakdown[DD_USED_HEAD], 4096,
+            "charged to the clone's HEAD slot"
+        );
+
+        let head = pool.dataset(head_dsobj).expect("a");
+        assert_eq!(
+            head.prop_used(),
+            head_used_before,
+            "the origin head's used is untouched"
+        );
+        assert_eq!(
+            head.prop_usedrefreserv(),
+            head_refr_before,
+            "the origin head's usedrefreserv is untouched"
+        );
+        assert_eq!(
+            pool.dirty_space_used(),
+            dirty_before + 4096,
+            "the pool's dirty space grew"
+        );
+    }
+
+    #[test]
+    fn unduse_block_unique_releases_the_charged_slot() {
+        // Head: the block's space leaves the own `DD_USED_HEAD` slot.
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        let dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        pool.diduse_block(dsobj, 4096, 4096);
+        assert_eq!(pool.dataset(dsobj).expect("a").prop_refer(), 4096);
+        assert_eq!(pool.dataset(dsobj).expect("a").prop_used(), 4096);
+        assert_eq!(pool.dirty_space_used(), 4096);
+
+        pool.unduse_block(dsobj, 4096, 4096, false);
+        assert_eq!(
+            pool.dataset(dsobj).expect("a").prop_refer(),
+            0,
+            "referenced back"
+        );
+        assert_eq!(
+            pool.dataset(dsobj).expect("a").prop_used(),
+            0,
+            "the head's used released"
+        );
+        assert_eq!(
+            pool.dataset(dsobj).expect("a").dd.dd_used_breakdown[DD_USED_HEAD],
+            0
+        );
+        assert_eq!(pool.dirty_space_used(), 0, "the pool's dirty space cleared");
+
+        // Clone: the block's space leaves the clone's own `DD_USED_HEAD`
+        // (C model — the origin head is never touched by a clone's block).
+        let (mut pool, head_dsobj, _snap, clone_dsobj) = clone_setup();
+        let head_used_before = pool.dataset(head_dsobj).expect("a").prop_used();
+        let head_refr_before = pool.dataset(head_dsobj).expect("a").prop_usedrefreserv();
+        pool.diduse_block(clone_dsobj, 4096, 4096);
+        assert_eq!(pool.dataset(clone_dsobj).expect("clone").prop_refer(), 4096);
+        assert_eq!(pool.dataset(clone_dsobj).expect("clone").prop_used(), 4096);
+
+        pool.unduse_block(clone_dsobj, 4096, 4096, false);
+        assert_eq!(
+            pool.dataset(clone_dsobj).expect("clone").prop_refer(),
+            0,
+            "the clone's referenced back"
+        );
+        assert_eq!(
+            pool.dataset(clone_dsobj).expect("clone").prop_used(),
+            0,
+            "the clone's own used released"
+        );
+        assert_eq!(
+            pool.dataset(clone_dsobj)
+                .expect("clone")
+                .dd
+                .dd_used_breakdown[DD_USED_HEAD],
+            0
+        );
+        assert_eq!(
+            pool.dataset(head_dsobj).expect("a").prop_used(),
+            head_used_before,
+            "the origin head's used untouched"
+        );
+        assert_eq!(
+            pool.dataset(head_dsobj).expect("a").prop_usedrefreserv(),
+            head_refr_before,
+            "the origin head's usedrefreserv untouched"
+        );
+    }
+
+    #[test]
+    fn remap_block_moves_used_head_to_snap_without_releasing_space() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        let dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        pool.diduse_block(dsobj, 4096, 4096);
+        assert_eq!(
+            pool.dataset(dsobj).expect("a").dd.dd_used_breakdown[DD_USED_HEAD],
+            4096
+        );
+        assert_eq!(
+            pool.dataset(dsobj).expect("a").dd.dd_used_breakdown[DD_USED_SNAP],
+            0
+        );
+        let dirty_before = pool.dirty_space_used();
+
+        // The block's space was unique to `a`; now a snapshot references it —
+        // the dir's accounting moves `DD_USED_HEAD` → `DD_USED_SNAP` and the
+        // dataset's referenced drops, but the pool's used space does not.
+        pool.remap_block(dsobj, 4096, 4096);
+
+        let a = pool.dataset(dsobj).expect("a");
+        assert_eq!(
+            a.dd.dd_used_breakdown[DD_USED_HEAD], 0,
+            "the HEAD slot released"
+        );
+        assert_eq!(
+            a.dd.dd_used_breakdown[DD_USED_SNAP], 4096,
+            "the SNAP slot gained"
+        );
+        assert_eq!(
+            a.prop_used(),
+            4096,
+            "dd_used_bytes unchanged (still referenced)"
+        );
+        assert_eq!(a.prop_refer(), 0, "referenced dropped (now shared)");
+        assert_eq!(a.blocks_remapped(), 4096, "the remapped counter moved");
+        assert_eq!(
+            pool.dirty_space_used(),
+            dirty_before,
+            "no dirty delta (the space is still used)"
+        );
+    }
+
+    #[test]
+    fn promote_is_neutral_on_used() {
+        let (mut pool, head_dsobj, _snap, clone_dsobj) = clone_setup();
+        // The clone owns some unique space, charged to its own dir (C model).
+        pool.diduse_block(clone_dsobj, 4096, 4096);
+        let clone_used_before = pool.dataset(clone_dsobj).expect("clone").prop_used();
+        let head_used_before = pool.dataset(head_dsobj).expect("a").prop_used();
+        let head_refr_before = pool.dataset(head_dsobj).expect("a").prop_usedrefreserv();
+        let dirty_before = pool.dirty_space_used();
+
+        pool.promote_dataset("a-clone", TXG).expect("promote");
+
+        let new_head = pool.dataset(clone_dsobj).expect("new head");
+        let old_head = pool.dataset(head_dsobj).expect("old head");
+
+        // C model: each dir already holds its own space, so promoting merely
+        // swaps roles and moves no accounting — each dir keeps exactly what
+        // it had, and the pool's dirty space is untouched (no block freed).
+        assert_eq!(
+            new_head.prop_used(),
+            clone_used_before,
+            "the promoted clone keeps its own used"
+        );
+        assert_eq!(
+            old_head.prop_used(),
+            head_used_before,
+            "the old head keeps its own used"
+        );
+        assert_eq!(
+            old_head.prop_usedrefreserv(),
+            head_refr_before,
+            "the old head's usedrefreserv untouched"
+        );
+        assert_eq!(
+            pool.dirty_space_used(),
+            dirty_before,
+            "no dirty delta on promote"
+        );
+    }
+
+    #[test]
+    fn destroy_clone_releases_its_dirty_space() {
+        let (mut pool, head_dsobj, snap_dsobj, clone_dsobj) = clone_setup();
+        // The clone owns unique space, charged to its own dir (C model).
+        pool.diduse_block(clone_dsobj, 4096, 4096);
+        let clone_refer = pool.dataset(clone_dsobj).expect("clone").prop_refer();
+        let head_used_before = pool.dataset(head_dsobj).expect("a").prop_used();
+        let head_refr_before = pool.dataset(head_dsobj).expect("a").prop_usedrefreserv();
+        let dirty_before = pool.dirty_space_used();
+
+        pool.destroy_dataset("a-clone", TXG, false, false)
+            .expect("destroy the clone");
+        assert!(pool.dataset(clone_dsobj).is_none(), "the clone is gone");
+
+        // C model: the clone's unique space lived in its *own* dir (gone
+        // with the record); only the pool's dirty space is released at
+        // destroy — the origin head is untouched.
+        assert_eq!(
+            pool.dataset(head_dsobj).expect("a").prop_used(),
+            head_used_before,
+            "the origin head's used untouched"
+        );
+        assert_eq!(
+            pool.dataset(head_dsobj).expect("a").prop_usedrefreserv(),
+            head_refr_before,
+            "the origin head's usedrefreserv untouched"
+        );
+        assert_eq!(
+            pool.dirty_space_used(),
+            dirty_before - clone_refer,
+            "the pool's dirty space released the clone's space"
+        );
+        // The snapshot's clone ref is released (the `dd_clones` gate).
+        assert_eq!(pool.dataset(snap_dsobj).expect("snap").dd.dd_clones, 0);
     }
 
     #[test]

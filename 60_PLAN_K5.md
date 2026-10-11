@@ -218,6 +218,32 @@ Work items:
    `referenced` / `unique` / `usedsnap` math above; K6 send will rely on the
    same seams — do not close them off.
 
+   **Status (done, D3.3/D3.4):** the `block_born` / `block_kill` /
+   `block_remapped` counters are wired through
+   `DslPool::diduse_block` / `unduse_block` / `remap_block` (pool-level dir
+   accounting — the dataset's own `DD_USED_HEAD` / `DD_USED_SNAP` slots, so
+   the C `ZFS_DEBUG` sum invariant holds — plus the pool's dirty space),
+   driven from the ZPL data plane by the `SpaceSink` trait
+   (`zfsfs/fs.rs`): `write_data` reports a new hole-slot as
+   `diduse_space(blocksize)` (in-place rewrites charge 0), `free_zoid`
+   reports the freed data bytes as `unduse_space`. `zpl_mount` wires the
+   sink for pool-backed datasets and persists the moved dataset record
+   (each CLI process is short-lived; the in-memory pool dies with it).
+
+   **C-conformance (decision, 2026-10-11):** clone writes are accounted in
+   C's model — `dsl_dataset_apply_deltas` →
+   `dsl_dir_diduse_transfer_space_impl` (`dsl_dataset.c` / `dsl_dir.c`):
+   a clone's born block grows the **clone's own** dir (`dd_used_bytes` +
+   `DD_USED_HEAD`); the origin head is untouched. `usedrefreserv` is in C
+   charged only by `set refreservation` / snapshot / clone-swap
+   (`dsl_dataset_set_refreservation_sync_impl` /
+   `dsl_dataset_snapshot_sync_impl` / `dsl_dataset_clone_swap_sync_impl`) and
+   consumed as a clone writes; the MVP does not model those, so it stays
+   `0`. Consequences: promote is accounting-neutral (the pre-refactor
+   "owner flip" is removed), and clone destroy releases only the pool's
+   dirty space (the clone's own dir goes with its record; the origin is
+   untouched).
+
 ### 2.5 Engine + control plane (gap D7) — `oxidefs/crates/oxidefs-fuse/src/`
 
 1. **`engine.rs`** — real `Pool` verbs mirroring the existing

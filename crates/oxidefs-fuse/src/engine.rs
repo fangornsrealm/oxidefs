@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidefs_core::cabi::{
@@ -39,6 +40,7 @@ use oxidefs_kernel::fdio::FdIo;
 // `receive` over a real descriptor without a direct `oxidefs-kernel`
 // dependency.
 pub use oxidefs_kernel::fdio::RawFdIo;
+use oxidefs_kernel::sync::Arc as KernelArc;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
@@ -56,7 +58,7 @@ use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
 // without a direct `oxidefs-zfs` dependency.
 pub use oxidefs_zfs::resume::ResumeToken;
-pub use oxidefs_zfs::zfsfs::{Zfs, ZFS_ROOT_OBJECT};
+pub use oxidefs_zfs::zfsfs::{space_sink_from_concrete, SpaceSink, Zfs, ZFS_ROOT_OBJECT};
 use oxidefs_zfs::{ArcCache, Objset, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
 
 use serde::{Deserialize, Serialize};
@@ -1471,6 +1473,14 @@ pub fn zpl_create(root: &Path, name: &str, size: u64, txg: Txg) -> OxideResult<Z
 /// `zfs_mount`): load the superblock + header, crash-replay the ZIL, and
 /// crash-clean the stale log space.
 ///
+/// K5 D3.3/D3.4: when the dataset is a record of a registered DSL pool
+/// (e.g. `tank/data` under pool `tank`), the dataset is wired to a
+/// [`SpaceSink`] so its writes (block births) and unlinks (block kills)
+/// keep the pool's `used` / `refer` accounting live — the dataset's own
+/// dir (a clone's unique space charges the clone's own dir, as in C's
+/// `dsl_dataset_apply_deltas`). A standalone dataset (no pool record)
+/// mounts sink-less, exactly as before.
+///
 /// # Errors
 ///
 /// - [`Error::NotFound`] — no such dataset vdev file;
@@ -1482,11 +1492,79 @@ pub fn zpl_mount(root: &Path, name: &str, txg: Txg) -> OxideResult<Zfs> {
         return Err(Error::NotFound);
     }
     let io = FileBlockIo::open(&path, BLOCK_SIZE).map_err(map_io)?;
-    Zfs::mount(
+    let mut zfs = Zfs::mount(
         ArcCache::new(ARC_TARGET),
         BlockIoExecutor::new(Box::new(io)),
         txg,
-    )
+    )?;
+    if let Some(sink) = zpl_space_sink(root, name, txg) {
+        zfs = zfs.with_space_sink(sink);
+    }
+    Ok(zfs)
+}
+
+/// The [`SpaceSink`] for the ZPL dataset `name` under `root` (K5
+/// D3.3/D3.4): its DSL pool (the dataset record's owner) + the dataset's
+/// dsobj. `None` when the dataset has no pool record (standalone datasets,
+/// or a pool that is not registered) — the ZPL data plane then accounts
+/// nothing beyond its own vdev.
+fn zpl_space_sink(root: &Path, name: &str, txg: Txg) -> Option<KernelArc<dyn SpaceSink>> {
+    // The pool name is the dataset name's parent segment (`tank/data` →
+    // `tank`); a slashless dataset name is its own (unregistered) pool.
+    let pool_name = name.rsplit_once('/').map(|(head, _)| head).unwrap_or(name);
+    let pool = Pool::open(root, pool_name, txg).ok()?;
+    let dsobj = pool.dataset_dsobj(name).ok()?;
+    // The kernel `Arc` has no stable `CoerceUnsized`, so the concrete sink
+    // is coerced to the `dyn SpaceSink` object via the layout-safe
+    // `space_sink_from_concrete` hand-off (see `oxidefs_kernel::blockio`'s
+    // `Arc<dyn BlockIo>::from_concrete` for the same pattern).
+    Some(space_sink_from_concrete(KernelArc::new(DslSpaceSink {
+        pool: Arc::new(Mutex::new(pool.pool)),
+        dsobj,
+        txg,
+    })))
+}
+
+/// The DSL-layer [`SpaceSink`] (K5 D3.3/D3.4): reports the ZPL dataset's
+/// block births / kills to its pool record — `diduse_block` / `unduse_block`
+/// under the dataset's dsobj (the dataset's own dir, as in C) — and
+/// persists the record the accounting moved, so the next `zfs get` /
+/// `zpool status` sees the live numbers (each CLI process is short-lived;
+/// the in-memory pool alone would die with it).
+struct DslSpaceSink {
+    /// The dataset's pool (locked per report; the front-end may drive it
+    /// concurrently, so one thread at a time).
+    pool: Arc<Mutex<DslPool>>,
+    /// The dataset's dsobj (the sink's accounting target).
+    dsobj: u64,
+    /// The txg the records are persisted with (the engine's fixed txg).
+    txg: Txg,
+}
+
+impl SpaceSink for DslSpaceSink {
+    fn diduse_space(&self, bytes: u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.diduse_block(self.dsobj, bytes, bytes);
+            self.persist_records(&mut pool);
+        }
+    }
+    fn unduse_space(&self, bytes: u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.unduse_block(self.dsobj, bytes, bytes, false);
+            self.persist_records(&mut pool);
+        }
+    }
+}
+
+impl DslSpaceSink {
+    /// Persist the record(s) the last accounting moved (best-effort — the
+    /// ZPL write is already durable; a failed pool-record write degrades to
+    /// a stale `used`/`refer` reading, which the next accounting corrects).
+    fn persist_records(&self, pool: &mut DslPool) {
+        if let Err(e) = pool.write_dataset(self.dsobj, self.txg) {
+            eprintln!("ofs: warning: space accounting record not persisted: {e:?}");
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -3220,6 +3298,123 @@ mod tests {
             pool.get_properties("tank/nodst", &["compression".to_string()])
                 .unwrap_err(),
             Error::DatasetNotFound,
+        );
+    }
+
+    /// K5 D3.3/D3.4 end-to-end: ZPL writes / unlinks keep the pool's
+    /// `used` / `refer` live (each CLI verb a separate process over the
+    /// vdev files), and a clone's born block charges the **clone's own**
+    /// dir with the origin head untouched (C `dsl_dataset_apply_deltas`
+    /// → `dsl_dir_diduse_transfer_space`; the MVP does not model the
+    /// `refreservation` charge/consume that C rides on `usedrefreserv`).
+    #[test]
+    fn zpl_writes_keep_pool_accounting_clone_charges_own_dir() {
+        let root = temp_root("eng_k5_space");
+        let root = root.path();
+
+        // CLI 1: pool + head dataset.
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+            pool.create_dataset("data", TXG).expect("create data");
+        }
+        // CLI 2: format the head's ZPL.
+        let _zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("zpl format");
+        drop(_zfs);
+
+        // CLI 3: mount + write (the mount wires the space sink).
+        {
+            let mut zfs = zpl_mount(root, "tank/data", TXG).expect("mount head");
+            let f = zfs
+                .create(ZFS_ROOT_OBJECT, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("create f");
+            zfs.write(f, 0, &[7u8; 4096], TXG, FIXED_NOW)
+                .expect("write f");
+        }
+
+        // CLI 4: reopen — the head's used / refer grew by the write
+        // (asserted as deltas: the setup dirties non-zero space).
+        let pool = Pool::open(root, "tank", TXG).expect("open after head write");
+        let head = pool.dataset("tank/data").expect("head");
+        assert_eq!(head.prop_refer(), 4096, "the head's referenced grew");
+        assert_eq!(head.prop_used(), 4096, "the head's used grew");
+        assert_eq!(
+            head.prop_usedrefreserv(),
+            0,
+            "no refreservation is modeled in the MVP"
+        );
+        drop(pool);
+
+        // CLI 5: snapshot + clone (C: no used charge at clone time).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open for snapshot");
+            pool.snapshot("data", "s1", TXG).expect("snapshot");
+            pool.clone("tank/data@s1", "cl1", TXG).expect("clone");
+        }
+        let pool = Pool::open(root, "tank", TXG).expect("open after clone");
+        let clone_refer_before = pool.dataset("tank/cl1").expect("clone").prop_refer();
+        let clone_used_before = pool.dataset("tank/cl1").expect("clone").prop_used();
+        let head_used_before = pool.dataset("tank/data").expect("head").prop_used();
+        let head_refr_before = pool
+            .dataset("tank/data")
+            .expect("head")
+            .prop_usedrefreserv();
+        assert_eq!(clone_refer_before, 0, "a fresh clone has no referenced");
+        drop(pool);
+
+        // CLI 6: mount the clone + write a NEW file (a new hole slot —
+        // the charge point; an in-place rewrite of an inherited block
+        // is not a new allocation). The C model charges the clone's own
+        // dir; the origin head must be untouched.
+        {
+            let mut zc = zpl_mount(root, "tank/cl1", TXG).expect("mount clone");
+            let g = zc
+                .create(ZFS_ROOT_OBJECT, b"g", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("create g");
+            zc.write(g, 0, &[9u8; 4096], TXG, FIXED_NOW)
+                .expect("write g");
+        }
+
+        let pool = Pool::open(root, "tank", TXG).expect("open after clone write");
+        let clone = pool.dataset("tank/cl1").expect("clone");
+        assert_eq!(clone.prop_refer(), 4096, "the clone's referenced grew");
+        assert_eq!(
+            clone.prop_used(),
+            clone_used_before + 4096,
+            "the clone's own used grew (C model)"
+        );
+        let head = pool.dataset("tank/data").expect("head");
+        assert_eq!(
+            head.prop_used(),
+            head_used_before,
+            "the origin head's used is untouched"
+        );
+        assert_eq!(
+            head.prop_usedrefreserv(),
+            head_refr_before,
+            "the origin head's usedrefreserv is untouched"
+        );
+        drop(pool);
+
+        // CLI 7: the release leg — unlinking the clone's file releases
+        // the clone's own used (the head stays untouched).
+        {
+            let mut zc = zpl_mount(root, "tank/cl1", TXG).expect("remount clone");
+            zc.unlink(ZFS_ROOT_OBJECT, b"g", TXG).expect("unlink g");
+        }
+
+        let pool = Pool::open(root, "tank", TXG).expect("open after clone unlink");
+        let clone = pool.dataset("tank/cl1").expect("clone");
+        assert_eq!(clone.prop_refer(), 0, "the clone's referenced released");
+        assert_eq!(
+            clone.prop_used(),
+            clone_used_before,
+            "the clone's own used released"
+        );
+        let head = pool.dataset("tank/data").expect("head");
+        assert_eq!(
+            head.prop_used(),
+            head_used_before,
+            "the head is still untouched"
         );
     }
 }

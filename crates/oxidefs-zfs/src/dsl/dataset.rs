@@ -10,8 +10,10 @@
 //! `deactivate_feature` / `get_uint64_array_feature` family the receive path
 //! calls), the refcount model
 //! (`dsl_dataset_hold`/`rele`/`own`/`disown`/`try_add_ref`/`long_hold`), and
-//! the shared-block hooks `dsl_dataset_block_born`/`kill`/`remapped` (no-ops
-//! beyond recording — the slots the K5 snapshot `try_claim` and K6 send hang
+//! the shared-block hooks `dsl_dataset_block_born`/`kill`/`remapped`
+//! (the dataset-level `referenced`/`uncompressed`/born-kill-remapped
+//! counters — the dir-level used moves are the pool's, which owns the
+//! clone/origin relationship; the slots K5 accounting and K6 send hang
 //! off).
 //!
 //! ## Durability
@@ -278,26 +280,43 @@ impl DslDataset {
     // MVP records the counters (and moves the used / referenced accounting),
     // the slots `try_claim` (K5) and send (K6) hang off.
 
-    /// `dsl_dataset_block_born` — a block of `size` bytes is born into this
-    /// dataset (referenced by it).
-    pub fn block_born(&mut self, size: u64) {
-        self.blocks_born += size;
-        self.dd.dd_used_bytes += size;
-        self.ds.ds_referenced_bytes += size;
-        self.ds.ds_uncompressed_bytes += size;
+    /// `dsl_dataset_block_born` — `used` (on-disk) / `uncompressed`
+    /// (logical) bytes of block space are born referenced by this
+    /// dataset (C `dsl_dataset.c:139`). The dataset-level counters
+    /// (`referenced` / `uncompressed` / `blocks_born`) move here; the
+    /// **dir-level** used accounting (the dataset's own `DD_USED_HEAD` —
+    /// a clone's born block charges the clone's own dir, as in C's
+    /// `dsl_dataset_apply_deltas`) is the pool's (`DslPool::diduse_block`).
+    pub fn block_born(&mut self, used: u64, uncompressed: u64) {
+        self.blocks_born = self.blocks_born.saturating_add(used);
+        self.ds.ds_referenced_bytes = self.ds.ds_referenced_bytes.saturating_add(used);
+        self.ds.ds_uncompressed_bytes = self.ds.ds_uncompressed_bytes.saturating_add(uncompressed);
     }
 
-    /// `dsl_dataset_block_kill` — a block of `size` bytes leaves.
-    pub fn block_kill(&mut self, size: u64) {
-        self.blocks_killed += size;
+    /// `dsl_dataset_block_kill` — `used` / `uncompressed` bytes of block
+    /// space referenced by this dataset leave (C `dsl_dataset.c:254`).
+    /// `shared` records whether a snapshot still references the block —
+    /// the pool's `unduse_block` uses it to pick the dir-level move
+    /// (unique release vs `DD_USED_HEAD` → `DD_USED_SNAP`).
+    pub fn block_kill(&mut self, used: u64, uncompressed: u64, _shared: bool) {
+        self.blocks_killed = self.blocks_killed.saturating_add(used);
+        self.ds.ds_referenced_bytes = self.ds.ds_referenced_bytes.saturating_sub(used);
+        self.ds.ds_uncompressed_bytes = self.ds.ds_uncompressed_bytes.saturating_sub(uncompressed);
     }
 
-    /// `dsl_dataset_block_remapped` — a block is remapped (cloned out).
-    pub fn block_remapped(&mut self, size: u64) {
-        self.blocks_remapped += size;
+    /// `dsl_dataset_block_remapped` — `used` / `uncompressed` bytes of
+    /// block space that were unique to this dataset are now shared (C
+    /// `dsl_dataset.c:220`): the referenced / uncompressed counters
+    /// drop, and the pool's `remap_block` moves the dir's accounting
+    /// `DD_USED_HEAD` → `DD_USED_SNAP` (`dd_used_bytes` unchanged).
+    pub fn block_remapped(&mut self, used: u64, uncompressed: u64) {
+        self.blocks_remapped = self.blocks_remapped.saturating_add(used);
+        self.ds.ds_referenced_bytes = self.ds.ds_referenced_bytes.saturating_sub(used);
+        self.ds.ds_uncompressed_bytes = self.ds.ds_uncompressed_bytes.saturating_sub(uncompressed);
     }
 
-    /// The blocks born (K5/K6 seam).
+    /// The blocks born (K5/K6 seam — the C `ds_blocks_born` counter the
+    /// send path and `prop_refer` bookkeeping hang off).
     #[must_use]
     pub const fn blocks_born(&self) -> u64 {
         self.blocks_born
@@ -489,8 +508,11 @@ impl DslDataset {
 
     /// `usedrefreserv` — the referenced space reserved for this head's
     /// clones (C `dd_used_breakdown[DD_USED_REFRSRV]`, the
-    /// `usedrefreserv` property): non-zero while a clone depends on the
-    /// origin.
+    /// `usedrefreserv` property). In C this is charged by
+    /// `set refreservation` / snapshot / clone-swap and consumed as a
+    /// clone writes; the MVP does not model those, so it stays `0` (a
+    /// clone's writes charge the clone's own dir, per C's
+    /// `dsl_dataset_apply_deltas`).
     #[must_use]
     pub const fn prop_usedrefreserv(&self) -> u64 {
         self.dd.dd_used_breakdown[DD_USED_REFRSRV]
@@ -954,15 +976,23 @@ mod tests {
     #[test]
     fn block_hooks_record_and_account() {
         let mut d = ds("tank");
-        d.block_born(4096);
-        d.block_born(128);
-        d.block_kill(4096);
-        d.block_remapped(128);
+        d.block_born(4096, 8192);
+        d.block_born(128, 256);
+        d.block_kill(4096, 8192, false);
+        d.block_remapped(128, 256);
         assert_eq!(d.blocks_born(), 4224);
         assert_eq!(d.blocks_killed(), 4096);
         assert_eq!(d.blocks_remapped(), 128);
-        assert_eq!(d.dd.dd_used_bytes, 4224);
-        assert_eq!(d.ds.ds_referenced_bytes, 4224);
+        // Dataset level only: the referenced / uncompressed counters move
+        // with birth (up) and kill / remapped (down); the dir's used and
+        // its breakdown are the pool's (clone relationships are invisible
+        // to the dataset record).
+        assert_eq!(d.ds.ds_referenced_bytes, 0);
+        assert_eq!(d.ds.ds_uncompressed_bytes, 0);
+        assert_eq!(d.dd.dd_used_bytes, 0);
+        // Saturating: a kill beyond the referenced never underflows.
+        d.block_kill(1 << 40, 1 << 40, true);
+        assert_eq!(d.ds.ds_referenced_bytes, 0);
     }
 
     #[test]
@@ -1163,7 +1193,10 @@ mod tests {
         d.userholds.insert("hold1".to_string(), 99);
         d.snapnames.insert("s1".to_string(), 21);
         d.deadlist.insert(0x1000, 4096);
-        d.block_born(4096);
+        // The used-space field the roundtrip must preserve (`block_born` no
+        // longer touches it — that is the pool's accounting, not the dataset
+        // hook's), so set it directly to exercise its serialization.
+        d.dd.dd_used_bytes = 4096;
         let block = d.header_bytes();
         assert_eq!(block.len(), DSL_DATASET_BLOCKSIZE as usize);
 

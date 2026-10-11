@@ -43,7 +43,7 @@ use crate::dmu::objset::Objset;
 use crate::dmu::sendrecv::{
     recv_into, send_full, RecvBegin, SendBegin, StreamReader, StreamWriter,
 };
-use crate::dmu::space::{DmuSuperblock, SUPERBLOCK_OFFSET};
+use crate::dmu::space::{DmuSuperblock, DNODE_BYTES, SUPERBLOCK_OFFSET};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::BlkPtrRaw;
 use crate::io::buf::ZioBuf;
@@ -64,6 +64,51 @@ use super::abi::{
     ZFS_SET_ATIME, ZFS_SET_GID, ZFS_SET_MODE, ZFS_SET_MTIME, ZFS_SET_SIZE, ZFS_SET_UID,
     ZFS_ZAP_SALT, ZFS_ZNODE_OBJECT,
 };
+
+// ─────────────────────────────────────────────────────────────────────
+// Space sink (K5 D3.3/D3.4) — the DSL accounting hook
+// ─────────────────────────────────────────────────────────────────────
+
+/// The pool-space sink a mounted dataset reports block births and kills
+/// to (K5 D3.3/D3.4): the DSL layer charges its dataset record's
+/// `used` / `refer` / `dd_used_breakdown` accounting (and the clone /
+/// origin relationships behind them) for the blocks the ZPL data plane
+/// allocates and frees. `Send + Sync` so a [`Zfs`] can be shared while
+/// the sink's pool is driven elsewhere (the front-end holds the
+/// `DslPool`).
+pub trait SpaceSink: Send + Sync {
+    /// `bytes` of block space are now used by the dataset (a born block;
+    /// the inverse of [`Self::unduse_space`]).
+    fn diduse_space(&self, bytes: u64);
+    /// `bytes` of block space the dataset used are now free (a killed
+    /// block; the inverse of [`Self::diduse_space`]).
+    fn unduse_space(&self, bytes: u64);
+}
+
+/// Coerce a concrete [`Arc<T>`] (`T: SpaceSink`) into the object
+/// [`Arc<dyn SpaceSink>`] a [`Zfs`]'s sink field holds.
+///
+/// The `oxidefs-kernel` [`Arc`] is `no_std` and has no stable
+/// `CoerceUnsized` (that would need nightly `coerce_unsized` + `unsize`),
+/// so — exactly as [`oxidefs_kernel::blockio`'s
+/// `Arc<dyn BlockIo>::from_concrete`] does for the block-I/O surface — the
+/// hand-off is a raw-pointer re-interpretation. `ArcInner` is `#[repr(C)]`
+/// with the fixed-size fields (`count`, `weak`, `layout`) ahead of the
+/// unsized `data`, so they sit at identical offsets in the concrete and
+/// trait-object instantiations; and `Arc::drop` deallocates with the stored
+/// `layout`, never a pointee-reconstructed one. The conversion is therefore
+/// sound for any pointee alignment.
+pub fn space_sink_from_concrete<T: SpaceSink + 'static>(t: Arc<T>) -> Arc<dyn SpaceSink> {
+    let raw = t.into_raw();
+    let coerced = raw as *const oxidefs_kernel::sync::ArcInner<dyn SpaceSink>;
+    // SAFETY: the fixed-size prefix fields (`count`, `weak`, `layout`) are at
+    // identical offsets in `ArcInner<T>` and `ArcInner<dyn SpaceSink>` (both
+    // `#[repr(C)]`, `layout` ahead of the unsized `data`), so `Arc::drop`
+    // — which only touches those prefix fields and deallocates with the
+    // stored `layout` — is well-formed for the trait-object type; `raw` is a
+    // valid, live, non-freed `ArcInner<T>` allocation.
+    unsafe { Arc::from_raw(coerced) }
+}
 
 // ─────────────────────────────────────────────────────────────────────
 // Shared I/O context (owned by the dataset, reachable by the ZIL callbacks)
@@ -149,6 +194,12 @@ struct Inner {
     shared: Arc<Shared>,
     /// The dataset's data block size (bytes).
     blocksize: u64,
+    /// The pool-space sink (K5 D3.3/D3.4): writes (block births) and
+    /// unlink / rmdir (block kills) are reported to it so the DSL layer's
+    /// `used` / `refer` accounting stays live. `None` for standalone
+    /// datasets (unit-test datasets, the CLI write path without a DSL
+    /// pool) — the ZPL data plane is unchanged either way.
+    space_sink: Option<Arc<dyn SpaceSink>>,
 }
 
 /// An in-memory znode: the zoid plus the cached object-1 record (C
@@ -265,6 +316,7 @@ impl Zfs {
                 zil,
                 shared,
                 blocksize,
+                space_sink: None,
             },
         })
     }
@@ -324,12 +376,24 @@ impl Zfs {
             zil,
             shared,
             blocksize,
+            space_sink: None,
         };
         let mut zfs = Zfs { inner };
         // Persist the (crash-cleaned) header + superblock so the durable
         // state reflects the replay.
         zfs.persist_header_and_sb(txg)?;
         Ok(zfs)
+    }
+
+    /// Wire the dataset's pool-space sink (K5 D3.3/D3.4): subsequent
+    /// writes (block births) and unlink / rmdir (block kills) are reported
+    /// to `sink` (the DSL layer's `used` / `refer` / breakdown
+    /// accounting). Non-breaking: a dataset created without a sink
+    /// behaves exactly as before.
+    #[must_use]
+    pub fn with_space_sink(mut self, sink: Arc<dyn SpaceSink>) -> Self {
+        self.inner.space_sink = Some(sink);
+        self
     }
 
     /// Close the dataset, handing back the pool superblock (every write is
@@ -1703,24 +1767,51 @@ fn write_data(c: &mut Inner, zoid: u64, offset: u64, data: &[u8], txg: Txg) -> O
     )?;
     let mut pos = 0usize;
     let mut in_block = (offset % blocksize) as usize;
+    let mut new_bytes: u64 = 0;
+    let mut object_new = true;
     for blk in start_blk..=end_blk {
         let slice_len = core::cmp::min(len - pos as u64, blocksize - in_block as u64) as usize;
         let mut block = match os.read(zoid, blk, txg, &c.shared.arc, c.shared.exec.as_ref()) {
-            Ok(b) => b,
+            Ok(b) => {
+                object_new = false;
+                b
+            }
             Err(Error::NotFound) => alloc::vec![0u8; blocksize as usize],
             Err(e) => return Err(e),
         };
+        // K5 D3.3: a slot that was a hole becomes a new pool allocation by
+        // this write (`dsl_dataset_block_born`, charge `blocksize`); an
+        // existing block is rewritten in place (C net-zero: no new space).
+        // A never-written object has every slot as a hole.
+        let was_hole = if object_new {
+            true
+        } else {
+            os.dnode(zoid)
+                .and_then(|dn| dn.block(0, blk))
+                .map_or(true, |bp| bp.is_hole())
+        };
+        if was_hole {
+            new_bytes = new_bytes.saturating_add(blocksize);
+        }
         block[in_block..in_block + slice_len].copy_from_slice(&data[pos..pos + slice_len]);
         os.write(zoid, blk, block, txg, &c.shared.arc, c.shared.exec.as_ref())?;
         pos += slice_len;
         in_block = 0;
     }
     c.sb = os.close();
+    if new_bytes > 0 {
+        if let Some(sink) = c.space_sink.as_ref() {
+            sink.diduse_space(new_bytes);
+        }
+    }
     Ok(())
 }
 
 /// Free the zoid's data object (object `zoid`) and zero its znode record
 /// (object 1, block `zoid`). The shared znode table (object 1) is not freed.
+/// The data blocks returned to the pool (K5 D3.3 — `dsl_dataset_block_kill`)
+/// are reported to the space sink, minus the dnode record itself (the write
+/// side never charged dnode-record growth — the MVP simplification).
 fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
     let mut os = Objset::open(
         c.sb.clone(),
@@ -1729,10 +1820,11 @@ fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
         txg,
         c.shared.exec.as_ref(),
     )?;
-    match os.free_object(zoid, txg, &c.shared.arc, c.shared.exec.as_ref()) {
-        Ok(_) | Err(Error::NotFound) => {}
+    let freed_data = match os.free_object(zoid, txg, &c.shared.arc, c.shared.exec.as_ref()) {
+        Ok(bytes) => bytes.saturating_sub(DNODE_BYTES),
+        Err(Error::NotFound) => 0,
         Err(e) => return Err(e),
-    }
+    };
     os.write(
         ZFS_ZNODE_OBJECT,
         zoid,
@@ -1742,6 +1834,11 @@ fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
         c.shared.exec.as_ref(),
     )?;
     c.sb = os.close();
+    if freed_data > 0 {
+        if let Some(sink) = c.space_sink.as_ref() {
+            sink.unduse_space(freed_data);
+        }
+    }
     Ok(())
 }
 
@@ -3695,5 +3792,71 @@ mod tests {
         let bytes = capture_send(&zfs, &begin);
         let (_recv, state) = receive_and_mount(&bytes, true);
         assert!(state.is_none());
+    }
+
+    // -- K5 D3.3: the ZPL data-plane's [`SpaceSink`] reports --------------
+
+    /// A test double: records every `diduse_space` / `unduse_space` report
+    /// so the ZPL write / unlink charge points can be asserted against.
+    #[derive(Clone)]
+    struct RecordingSink {
+        diduse: KArc<Mutex<Vec<u64>>>,
+        unduse: KArc<Mutex<Vec<u64>>>,
+    }
+
+    impl SpaceSink for RecordingSink {
+        fn diduse_space(&self, bytes: u64) {
+            self.diduse.lock().push(bytes);
+        }
+        fn unduse_space(&self, bytes: u64) {
+            self.unduse.lock().push(bytes);
+        }
+    }
+
+    #[test]
+    fn write_charges_the_space_sink_and_unlink_releases() {
+        let mem = fresh_mem();
+        let sink = RecordingSink {
+            diduse: KArc::new(Mutex::new(Vec::new())),
+            unduse: KArc::new(Mutex::new(Vec::new())),
+        };
+        let recording = sink.clone();
+        let mut zfs =
+            make_fs(mem.clone()).with_space_sink(space_sink_from_concrete(KArc::new(sink)));
+
+        // A plain `create` lays down a dnode but no data block — it charges
+        // nothing (only `write_data` / `free_zoid` report).
+        let zoid = zfs
+            .create(ZFS_ROOT_OBJECT, b"n", TXG, 100, 0, 0, 0o644)
+            .unwrap();
+        assert!(
+            recording.diduse.lock().is_empty(),
+            "create charges no data space"
+        );
+        assert!(recording.unduse.lock().is_empty());
+
+        // One 4 KiB write → one 4 KiB block slot born → one 4096 report.
+        let data = [7u8; 4096];
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        assert_eq!(recording.diduse.lock().as_slice(), [4096u64]);
+        assert!(recording.unduse.lock().is_empty());
+
+        // An in-place rewrite of the same slot is not a new hole — it
+        // charges nothing (the space is already accounted).
+        zfs.write(zoid, 0, &[8u8; 4096], TXG, 300).unwrap();
+        assert_eq!(
+            recording.diduse.lock().as_slice(),
+            [4096u64],
+            "a rewrite charges nothing"
+        );
+
+        // Unlink frees the data block (the dnode overhead is excluded) —
+        // one 4096 release.
+        zfs.unlink(ZFS_ROOT_OBJECT, b"n", TXG).unwrap();
+        assert_eq!(
+            recording.unduse.lock().as_slice(),
+            [4096u64],
+            "unlink releases the data block"
+        );
     }
 }
