@@ -1,0 +1,338 @@
+//! K4 D10 end-to-end: the quota property family — `userquota@` /
+//! `groupquota@` / `userobjquota@` / `groupobjquota@` (settable) and the
+//! `*used@` counters (read-only) — routed through `ofs set` / `ofs get` to
+//! the dataset's ZPL (C `zfs_valid_proplist` / `zfs_prop_get_userquota`
+//! semantics): the set → get round-trip, the C `zfs set` gate wordings
+//! (readonly / invalid owner / project ENOTSUP / bad value — all rc 255),
+//! and the C `zfs get` fetch-failure row (`-` / `-`).
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use oxidefs_core::Txg;
+use oxidefs_fuse::engine::{self, Pool};
+
+const EXE: &str = env!("CARGO_BIN_EXE_ofs");
+const VDEV_SIZE: u64 = 8 << 20; // 8 MiB
+
+/// Run `ofs` in engine mode rooted at `dir` (stdin nulled).
+fn ofs(dir: &Path, args: &[&str]) -> Output {
+    Command::new(EXE)
+        .env("OFS_ROOT", dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap_or_else(|e| panic!("running `ofs {args:?}`: {e}"))
+}
+
+/// A `tank/data` dataset with a formatted ZPL — the quota limits live on the
+/// dataset's ZPL, not the DSL (C `zfs set userquota@…`'s target).
+fn make_dataset(dir: &Path) {
+    let mut pool = Pool::create(dir, "tank", VDEV_SIZE, Txg::MINIMUM).expect("create pool");
+    pool.create_dataset("data", Txg::MINIMUM)
+        .expect("create dataset");
+    engine::zpl_create(dir, "tank/data", VDEV_SIZE, Txg::MINIMUM).expect("format zpl");
+}
+
+/// rc 0 and silent (C `zfs set`'s success path prints nothing).
+fn expect_success(out: &Output, args: &[&str]) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected rc 0 for `ofs {args:?}`; stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected no stdout for `ofs {args:?}`: {:?}",
+        out.stdout
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "expected no stderr for `ofs {args:?}`: {:?}",
+        out.stderr
+    );
+}
+
+/// rc `code`, empty stdout, and the exact single-line C-parity stderr text.
+fn expect_fail(out: &Output, args: &[&str], code: i32, stderr_line: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "expected rc {code} for `ofs {args:?}`; stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected no stdout for `ofs {args:?}`: {:?}",
+        out.stdout
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{stderr_line}\n"),
+    );
+}
+
+/// rc 0 and the exact stdout text (the `get -H -o <field>` value / source pin).
+fn expect_value(out: &Output, args: &[&str], stdout_text: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected rc 0 for `ofs {args:?}`; stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        stdout_text,
+        "for `ofs {args:?}`"
+    );
+}
+
+#[test]
+fn set_get_quota_roundtrip() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_quota")
+        .tempdir()
+        .expect("tempdir");
+    let dir = dir.path();
+    make_dataset(dir);
+
+    // Byte quota: `zfs set userquota@<uid>=<size>` (silent) → the nicenum
+    // value on `get`, source `local` (C always reports a local source for
+    // the quota family).
+    expect_success(
+        &ofs(dir, &["set", "userquota@1000=1G", "tank/data"]),
+        &["set", "userquota@1000=1G"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userquota@1000", "tank/data"],
+        ),
+        &["get", "userquota@1000"],
+        "1G\n",
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "source", "userquota@1000", "tank/data"],
+        ),
+        &["get", "userquota@1000"],
+        "local\n",
+    );
+
+    // The byte counter reads the (zero) usage — `0B`, never `none` (C
+    // `zfs_prop_get_userquota`'s byte-family render).
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userused@1000", "tank/data"],
+        ),
+        &["get", "userused@1000"],
+        "0B\n",
+    );
+
+    // The group family and the object family (object counts render through
+    // `zfs_nicenum` — `0` objects → `0`, a set count → the bare number).
+    expect_success(
+        &ofs(dir, &["set", "groupquota@1000=4M", "tank/data"]),
+        &["set", "groupquota@1000=4M"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "groupquota@1000", "tank/data"],
+        ),
+        &["get", "groupquota@1000"],
+        "4M\n",
+    );
+    expect_success(
+        &ofs(dir, &["set", "userobjquota@1000=100", "tank/data"]),
+        &["set", "userobjquota@1000=100"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userobjquota@1000", "tank/data"],
+        ),
+        &["get", "userobjquota@1000"],
+        "100\n",
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userobjused@1000", "tank/data"],
+        ),
+        &["get", "userobjused@1000"],
+        "0\n",
+    );
+
+    // `none` and `0` both clear the limit (the entry reads back `none`).
+    expect_success(
+        &ofs(dir, &["set", "userquota@1000=none", "tank/data"]),
+        &["set", "userquota@1000=none"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userquota@1000", "tank/data"],
+        ),
+        &["get", "userquota@1000"],
+        "none\n",
+    );
+    expect_success(
+        &ofs(dir, &["set", "userquota@1000=0", "tank/data"]),
+        &["set", "userquota@1000=0"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userquota@1000", "tank/data"],
+        ),
+        &["get", "userquota@1000"],
+        "none\n",
+    );
+}
+
+#[test]
+fn set_quota_gate_wording() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_quota_set_err")
+        .tempdir()
+        .expect("tempdir");
+    let dir = dir.path();
+    make_dataset(dir);
+
+    // Read-only counter → `'userused@1' is readonly` (C rc 255).
+    expect_fail(
+        &ofs(dir, &["set", "userused@1=1G", "tank/data"]),
+        &["set", "userused@1=1G"],
+        255,
+        "cannot set property for 'tank/data': 'userused@1' is readonly",
+    );
+
+    // Undecodable owner → C `'<prop>' has an invalid user/group name` (rc
+    // 255) — C `userquota_propname_decode`'s failure branch.
+    expect_fail(
+        &ofs(dir, &["set", "userquota@abc=1G", "tank/data"]),
+        &["set", "userquota@abc=1G"],
+        255,
+        "cannot set property for 'tank/data': 'userquota@abc' has an invalid user/group name",
+    );
+
+    // Project family (no engine support): the settable pair → the C ENOTSUP
+    // wording (rc 255); the counter is readonly first (C's gate order puts
+    // the readonly check ahead of the project-quota kernel call).
+    expect_fail(
+        &ofs(dir, &["set", "projectquota@0=1G", "tank/data"]),
+        &["set", "projectquota@0=1G"],
+        255,
+        "cannot set property for 'tank/data': operation not supported on this dataset",
+    );
+    expect_fail(
+        &ofs(dir, &["set", "projectused@0=1G", "tank/data"]),
+        &["set", "projectused@0=1G"],
+        255,
+        "cannot set property for 'tank/data': 'projectused@0' is readonly",
+    );
+
+    // Bad numeric value → `bad numeric value 'abc'` (C rc 255; C
+    // `zfs_nicestrtonum`'s wording).
+    expect_fail(
+        &ofs(dir, &["set", "userquota@1=abc", "tank/data"]),
+        &["set", "userquota@1=abc"],
+        255,
+        "cannot set property for 'tank/data': bad numeric value 'abc'",
+    );
+
+    // Missing dataset → the C `zfs_open` `cannot open` path (rc 1), ahead
+    // of the property gates (C `zfs set` opens the dataset first).
+    expect_fail(
+        &ofs(dir, &["set", "userquota@1000=1G", "tank/nodst"]),
+        &["set", "userquota@1000=1G", "tank/nodst"],
+        1,
+        "cannot open 'tank/nodst': dataset does not exist",
+    );
+}
+
+#[test]
+fn get_quota_wording() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_quota_get")
+        .tempdir()
+        .expect("tempdir");
+    let dir = dir.path();
+    make_dataset(dir);
+
+    // Undecodable owner → C's fetch-failure row (value `-`, source `-`,
+    // rc 0 — the property-list gate accepts the quota prefixes, the
+    // failure is at the fetch).
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userquota@abc", "tank/data"],
+        ),
+        &["get", "userquota@abc"],
+        "-\n",
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "source", "userquota@abc", "tank/data"],
+        ),
+        &["get", "userquota@abc"],
+        "-\n",
+    );
+
+    // Project family → C's disabled-pool row (the MVP has no project
+    // quotas — exactly what C prints on a pool without them).
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "projectquota@0", "tank/data"],
+        ),
+        &["get", "projectquota@0"],
+        "-\n",
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "projectused@0", "tank/data"],
+        ),
+        &["get", "projectused@0"],
+        "-\n",
+    );
+
+    // A non-quota unknown property → C `zfs get` `bad property list` (rc
+    // 2). C also dumps its usage/property table here; oxide does not (the
+    // MVP registry is a subset — a documented deviation), so assert the
+    // leading line only.
+    let out = ofs(dir, &["get", "-H", "-o", "value", "bogus", "tank/data"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .starts_with("bad property list: invalid property 'bogus'"),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Missing dataset → C `zfs get` `cannot open` (rc 1) — the pool opens
+    // (it exists), the dataset does not.
+    expect_fail(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "userquota@1000", "tank/nodst"],
+        ),
+        &["get", "userquota@1000", "tank/nodst"],
+        1,
+        "cannot open 'tank/nodst': dataset does not exist",
+    );
+}

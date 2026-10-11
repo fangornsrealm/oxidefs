@@ -426,7 +426,8 @@ Implementation notes:
   - Error parity: "invalid user" / "invalid group" for unknown ids;
     "feature not enabled" if the userused feature is not active.
   - **Status (2026-10-11): ✅ MVP introspection (slices 3+4) + enforcement
-    (P1.8) done — `ofs userspace`/`groupspace` set/get + used-per-owner +
+    (P1.8) + the `ofs set`/`ofs get` quota-property routing (slice 5)
+    done — `ofs userspace`/`groupspace` set/get + used-per-owner +
     `objused`/`objquota` object counters, with EDQUOT enforcement on the
     mutation path.** The per-owner limits live in a single shared quota
     table object whose id is a new `ZfsHeader.quota_obj` field (header
@@ -454,10 +455,13 @@ Implementation notes:
     `type name used quota objused objquota` (quota/objquota `0` → `none`,
     sizes and counts via `zfs_nicenum`, C `print_us_node`); `ofs userspace
     <ds> <uid> <size>` sets `userquota@<uid>` (silent on success, C `zfs set
-    userquota@<uid>=<size>`); `groupspace` is the gid twin; setting
-    `userobjquota@<uid>` is the zfsfs `set_user_objquota` API (C's
-    `zfs set userobjquota@N=count` property surface is not yet routed
-    through `ofs set`). Proven by the zfsfs tests `set_get_user_quota_roundtrip` /
+    userquota@<uid>=<size>`); `groupspace` is the gid twin.
+    **Slice 5 (quota-property routing, done):** the C `zfs set`/`zfs get`
+    quota surface now routes through `ofs set`/`ofs get` —
+    `userquota@N`/`groupquota@N`/`userobjquota@N`/`groupobjquota@N`
+    (settable) and the `*used@N` counters (read-only), served from the
+    dataset's ZPL (C `zfs_valid_proplist` / `zfs_prop_get_userquota`
+    semantics). Proven by the zfsfs tests `set_get_user_quota_roundtrip` /
     `set_get_group_quota_roundtrip` /
     `user_and_group_used_sum_owned_file_sizes` /
     `quota_survives_crash_reopen` (durability + no uid/gid collision at
@@ -484,12 +488,16 @@ Implementation notes:
     `truncate_growth_rejected_when_owner_over_quota` /
     `setattr_chown_rejected_when_new_owner_over_quota` /
     `setattr_chown_rejected_when_new_owner_over_objquota` /
-    `write_and_create_not_gated_by_objquota_c_parity`. What stays: the
-    dataset `quota=` ENOSPC (P1.8 metaslab budget, needs P0.3) is the other
-    half of P1.8, `ofs set userobjquota@N` property routing is the `zfs
-    set` surface (D06-adjacent), and C's `projectquota@`/
+    `write_and_create_not_gated_by_objquota_c_parity`. Proven at the
+    CLI level by the `ofs` integration tests `set_get_quota_roundtrip` /
+    `set_quota_gate_wording` / `get_quota_wording` (slice 5). What stays:
+    the dataset `quota=` ENOSPC (P1.8 metaslab budget, needs P0.3) is
+    the other half of P1.8, C's `projectquota@`/
     `projectobjquota@` (projectspace) has no MVP counterpart (projid
-    itself works).
+    itself works; the project family carries C's ENOTSUP/readonly
+    wordings on `set` and the `-`/`-` fetch-failure row on `get`), and
+    the stale `tests/parity/d10_userquota.sh` port (the exit-99
+    self-skip) is a separate harness task.
 ```
 
 **Project — per-inode xattr (§5.22)**
@@ -751,9 +759,13 @@ Implementation notes:
      **Status (2026-10-11): ✅ D10 acceptance passes end-to-end —
      projid (slices 1+2) + userspace/groupspace set/get + used-per-owner
      (slice 3) + quota enforcement (P1.8: EDQUOT on write / truncate
-     growth / chown) + `objused`/`objquota` object counters (slice 4).
-     Remaining: `ofs set userobjquota@N` property routing + the dataset
-     `quota=` ENOSPC (P1.8 metaslab, needs P0.3).** The SA prerequisite has
+     growth / chown) + `objused`/`objquota` object counters (slice 4) +
+     the `ofs set`/`ofs get` quota-property family (slice 5 — C
+     `zfs_valid_proplist` / `zfs_prop_get_userquota` semantics). Remaining:
+     the dataset `quota=` ENOSPC (P1.8 metaslab, needs P0.3); the
+     project family is out of scope (C's ENOTSUP/readonly wordings on
+     `set`, the `-`/`-` row on `get`); the stale `d10_userquota.sh`
+     harness port is separate.** The SA prerequisite has
      landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
      carries it on a dedicated `DMU_OT_SA` object (C `z_is_sa`/`zfs_sa_upgrade`
@@ -810,13 +822,25 @@ Implementation notes:
      `truncate_growth_rejected_when_owner_over_quota` /
      `setattr_chown_rejected_when_new_owner_over_quota` /
      `setattr_chown_rejected_when_new_owner_over_objquota` /
-     `write_and_create_not_gated_by_objquota_c_parity`. What keeps D10 from
-     fully matching the C oracle: `ofs set userobjquota@N` (the `zfs set`
-     property surface is not yet routed — setting an objquota is the zfsfs
-     `set_user_objquota` API) and the dataset `quota=` ENOSPC (P1.8
-     metaslab, needs P0.3). The parity harness records D10 as a documented
+     `write_and_create_not_gated_by_objquota_c_parity`. **Slice 5
+     (quota-property routing, done):** the C `zfs set`/`zfs get` quota
+     surface now routes through `ofs set`/`ofs get` — the 12
+     `userquota@`/`groupquota@`/`...objquota@`/`...used@` prefixes
+     classify in `get_set/quota.rs`, `set` runs C's gate order (open →
+     invalid owner → readonly → project ENOTSUP → bad value, all rc 255
+     via `cannot set property for '<ds>': <aux>`), `get` resolves the
+     rows from the ZPL with source `local` (C's fetch-failure row
+     `-`/`-` for an undecodable owner / the project family / a missing
+     ZPL), and `0` renders `none` on a settable family but `0B`/`0`
+     on the counters (C `zfs_prop_get_userquota`) — proven by the CLI
+     tests `set_get_quota_roundtrip` / `set_quota_gate_wording` /
+     `get_quota_wording`. What keeps D10 from fully matching the C
+     oracle: the dataset `quota=` ENOSPC (P1.8 metaslab, needs P0.3)
+     and the project-quota family (no MVP counterpart — C's
+     ENOTSUP/readonly wordings and the `-`/`-` row are the documented
+     MVP behavior). The parity harness records D10 as a documented
      SKIP on both backends (`tests/parity/d10_userquota.sh`, the exit-99
-     convention); its INVAL preamble is stale now that slices 1-4 have
+     convention); its INVAL preamble is stale now that slices 1-5 have
      landed — porting its assertions is a separate harness task.
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*

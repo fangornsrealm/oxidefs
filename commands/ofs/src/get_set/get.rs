@@ -17,6 +17,12 @@
 //! - multiple datasets: a missing one is `cannot open '…'` (stderr, rc 1)
 //!   *after* the found rows (JSON: errors only, no document).
 //!
+//! The quota family (`userquota@` / `groupquota@` / `...objquota@` /
+//! `...used@`) passes the property-list gate (C `zprop_get_list` accepts
+//! the quota prefixes as user properties) and resolves per-dataset from
+//! the ZPL (C `zfs_prop_get_userquota`, source `local`) instead of the
+//! DSL registry — see [`super::quota::quota_row`].
+//!
 //! Validation order is C's (all exit 2, before any dataset is opened):
 //! `-o` → `-s` → `-t` → the `--json-int` gate → the property list → the
 //! dataset resolution.
@@ -25,7 +31,7 @@ use anyhow::Result;
 use oxidefs_fuse::engine::{dataset_rows, prop_known, PropertyRow};
 
 use super::{
-    cannot_open, field_title, open_pool, parse_sources, parse_types, require_engine_mode,
+    cannot_open, field_title, open_pool, parse_sources, parse_types, quota, require_engine_mode,
     resolve_columns, type_allowed, types_snap_or_bookmark_only, GetCell, GetField, GetOptions,
 };
 use crate::common::validate_dataset_name;
@@ -142,14 +148,60 @@ pub fn run(prop_list: &str, datasets: &[String], opts: &GetOptions) -> Result<()
             if !seen.insert(name.clone()) {
                 continue; // dedupe across overlapping heads (C)
             }
-            let prop_rows = match pool.get_properties(&name, &props) {
-                Ok(rows) => rows,
-                Err(_) => {
-                    // The existence check above already ran; a failure here
-                    // is a resolution error — report it as C does (one
-                    // `cannot open` line) and keep the remaining rows.
-                    missing.push(name.clone());
-                    continue;
+            let prop_rows: Vec<PropertyRow> = {
+                // C `zfs get`: the properties render in list order.  The
+                // quota family resolves from the dataset's ZPL (C
+                // `zfs_prop_get_userquota`; source `local`, or C's `-`/`-`
+                // fetch-failure row); the rest resolve through the DSL.
+                if props.iter().any(|p| p == "all") {
+                    // `all` is the single-token form `parse_prop_list`
+                    // reduces the list to; the engine expands it to the
+                    // whole registry (one token, many rows — not one row
+                    // per token, so no interleave).  C's `all` set carries
+                    // no quota props, and the quota tokens that would
+                    // accompany it were dropped by the list gate.
+                    match pool.get_properties(&name, &props) {
+                        Ok(rows) => rows,
+                        Err(_) => {
+                            // The existence check above already ran; a
+                            // failure here is a resolution error — report
+                            // it as C does (one `cannot open` line) and
+                            // keep the remaining rows.
+                            missing.push(name.clone());
+                            continue;
+                        }
+                    }
+                } else {
+                    let known: Vec<String> = props
+                        .iter()
+                        .filter(|p| quota::classify_quota_prop(p).is_none())
+                        .cloned()
+                        .collect();
+                    let known_rows = if known.is_empty() {
+                        Vec::new()
+                    } else {
+                        match pool.get_properties(&name, &known) {
+                            Ok(rows) => rows,
+                            Err(_) => {
+                                // The existence check above already ran; a
+                                // failure here is a resolution error —
+                                // report it as C does (one `cannot open`
+                                // line) and keep the remaining rows.
+                                missing.push(name.clone());
+                                continue;
+                            }
+                        }
+                    };
+                    let mut rows: Vec<PropertyRow> = Vec::new();
+                    let mut known_it = known_rows.into_iter();
+                    for p in &props {
+                        if quota::classify_quota_prop(p).is_some() {
+                            rows.push(quota::quota_row(&name, p));
+                        } else if let Some(row) = known_it.next() {
+                            rows.push(row);
+                        }
+                    }
+                    rows
                 }
             };
             // The `-s` filter is a row filter (C: applied to the resolved
@@ -248,7 +300,8 @@ struct Entry {
 /// Split and validate the property list (C `zprop_get_list`, before the
 /// dataset resolution): `all` selects the whole registry (the engine
 /// expands it); an unknown property is the C `bad property list` error
-/// (exit 2).
+/// (exit 2).  C accepts the quota-family prefixes (`userquota@` & co.) as
+/// user properties here — the owner decodes (or fails to) at the fetch.
 fn parse_prop_list(prop_list: &str) -> Vec<String> {
     let mut props: Vec<String> = Vec::new();
     for tok in prop_list.split(',') {
@@ -260,7 +313,7 @@ fn parse_prop_list(prop_list: &str) -> Vec<String> {
             // `all` (mixed with others or alone) selects the registry.
             return vec!["all".to_string()];
         }
-        if !prop_known(t) {
+        if !prop_known(t) && quota::classify_quota_prop(t).is_none() {
             eprintln!("bad property list: invalid property '{t}'");
             std::process::exit(2);
         }

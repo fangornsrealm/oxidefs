@@ -12,10 +12,9 @@
 //!
 //! C prints these through `zfs_iter` with exactly that column set (C
 //! `print_us_node`), `none` for an unset quota/objquota and nicenum sizes /
-//! counts. **Introspection only** — the `userobjquota@N` *setting* is the
-//! zfsfs `set_user_objquota` API (C's `zfs set userobjquota@N=count`
-//! property surface is not yet routed through `ofs set`). Quota
-//! enforcement (EDQUOT) landed in the P1.8 slice.
+//! counts. Quota enforcement (EDQUOT) landed in the P1.8 slice, and the C
+//! `zfs set userquota@N` / `userobjquota@N` property surface is routed
+//! through `ofs set` / `ofs get` (the `get_set` quota family, slice 5).
 
 use anyhow::Result;
 use oxidefs_core::format::zfs_nicenum;
@@ -23,7 +22,7 @@ use oxidefs_core::{Error, Txg};
 
 use crate::common::engine_mode;
 use crate::fs::fs_error_detail;
-use crate::get_set::parse_size;
+use crate::get_set::{mount_dataset, parse_size};
 
 /// The fixed txg for ZPL I/O (matches the `ofs fs` / `ofs project` surface).
 const TXG: Txg = Txg::MINIMUM;
@@ -54,7 +53,7 @@ fn run_quota(dataset: &str, owner: u64, size: Option<String>, group: bool) -> Re
     } else {
         format!("userquota@{owner}")
     };
-    let mut zfs = mount(dataset);
+    let mut zfs = mount_dataset(dataset);
     match size {
         Some(raw) => {
             let limit = parse_size(&prop, &raw)?;
@@ -112,22 +111,6 @@ fn run_quota(dataset: &str, owner: u64, size: Option<String>, group: bool) -> Re
         }
     }
     Ok(())
-}
-
-/// Open a ZPL dataset by name under the engine root (C `zfs_mount`), failing
-/// with the OpenZFS wording (rc 1) when it is missing.
-fn mount(dataset: &str) -> oxidefs_fuse::engine::Zfs {
-    let root = oxidefs_fuse::engine::default_root();
-    match oxidefs_fuse::engine::zpl_mount(&root, dataset, TXG) {
-        Ok(zfs) => zfs,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                oxidefs_fuse::engine::error_message("open", dataset, &e)
-            );
-            std::process::exit(1);
-        }
-    }
 }
 
 /// Emit the `cannot {verb} '<dataset>': <detail>` line (rc 1).

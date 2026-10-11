@@ -10,10 +10,16 @@
 //!   -t -s`, multiple datasets);
 //! - [`set`] — the `zfs set` gates (open → parse the value against the
 //!   property's kind → DSL set);
+//! - [`quota`] — the `userquota@` / `groupquota@` / `...objquota@` /
+//!   `...used@` family (C `zfs_valid_proplist` / `zfs_prop_get_userquota`
+//!   semantics) — routed by both `get` and `set`, served from the
+//!   dataset's ZPL rather than the DSL registry;
 //! - [`GetOptions`] / [`GetField`] / [`GetCell`] — the option and column
 //!   models both the CLI and the unit tests react to;
 //! - [`parse_size`] — the nicenum size parser (`set`'s integer values);
-//! - [`open_pool`] / [`cannot_open`] — the `zfs_open` error path.
+//! - [`open_pool`] / [`mount_dataset`] / [`cannot_open`] — the `zfs_open`
+//!   error paths (the DSL pool, and the dataset's ZPL for the quota
+//!   family).
 //!
 //! Documented deviations from C (the MVP engine is a subset):
 //!
@@ -24,9 +30,12 @@
 //!   — C's `zfs get -p` form); C's default is a nicenum (`128K`), so `-p`
 //!   is accepted as a no-op;
 //! - JSON's `inherited` source carries `data: "-"` (the inherited-from
-//!   dataset is not tracked in the MVP).
+//!   dataset is not tracked in the MVP);
+//! - the quota-family specifics are documented in [`quota`]'s header
+//!   (the project family, the float nicenum values, snapshot rows).
 
 pub mod get;
+pub mod quota;
 pub mod set;
 
 use std::collections::HashSet;
@@ -319,6 +328,24 @@ pub fn cannot_open(dataset: &str) -> (i32, String) {
         1,
         format!("cannot open '{dataset}': dataset does not exist"),
     )
+}
+
+/// Open the dataset's ZPL under the engine root (C `zfs_open` for the
+/// ZPL-side commands — `userspace` / `groupspace` / the `get` / `set`
+/// quota family): a missing dataset is the C `cannot open '…': dataset
+/// does not exist` wording (exit 1).
+pub fn mount_dataset(dataset: &str) -> oxidefs_fuse::engine::Zfs {
+    let root = oxidefs_fuse::engine::default_root();
+    match oxidefs_fuse::engine::zpl_mount(&root, dataset, Txg::MINIMUM) {
+        Ok(zfs) => zfs,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                oxidefs_fuse::engine::error_message("open", dataset, &e)
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]
