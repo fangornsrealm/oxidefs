@@ -40,7 +40,7 @@ pub mod abi;
 pub mod fs;
 
 pub use abi::{
-    Fuid, ZfsHeader, ZnodePhys, ZnodeRecord, Zstat, ZstatFs, S_IFDIR, S_IFMT, S_IFREG,
+    Fuid, QuotaRecord, ZfsHeader, ZnodePhys, ZnodeRecord, Zstat, ZstatFs, S_IFDIR, S_IFMT, S_IFREG,
     ZFS_DATASET_BLOCKSIZE, ZFS_FIRST_ZOID, ZFS_FUID_OBJECT, ZFS_HEADER_MAGIC, ZFS_HEADER_OBJECT,
     ZFS_ROOT_OBJECT, ZFS_SET_ATIME, ZFS_SET_GID, ZFS_SET_MODE, ZFS_SET_MTIME, ZFS_SET_SIZE,
     ZFS_SET_UID, ZFS_ZAP_SALT, ZFS_ZNODE_OBJECT,

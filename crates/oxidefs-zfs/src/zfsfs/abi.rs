@@ -338,10 +338,10 @@ impl ZnodeRecord {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// ZfsHeader — the dataset header (240 bytes), object 3 block 0
+// ZfsHeader — the dataset header (248 bytes), object 3 block 0
 // ─────────────────────────────────────────────────────────────────────
 
-/// The dataset header (240 bytes): the [`ZilHeader`] (192 bytes, byte-for-byte
+/// The dataset header (248 bytes): the [`ZilHeader`] (192 bytes, byte-for-byte
 /// the C `zil_header_t`) followed by the dataset's scalar state. Stored at
 /// object [`ZFS_HEADER_OBJECT`], block 0, zero-padded to the block size.
 ///
@@ -365,11 +365,15 @@ pub struct ZfsHeader {
     pub next_zoid: u64,
     /// `flags` — dataset flags (0 in the MVP).
     pub flags: u64,
+    /// `quota_obj` — the per-owner quota table's object id (`0` = no table).
+    /// C stores user/group quotas in `userquota`/`groupquota` ZAP objects;
+    /// the MVP keeps them in a single per-owner table object (block `uid`/`gid`).
+    pub quota_obj: u64,
 }
 
 impl ZfsHeader {
-    /// `sizeof` in bytes (192 + 6·8).
-    pub const SIZE: usize = 240;
+    /// `sizeof` in bytes (192 + 7·8).
+    pub const SIZE: usize = 248;
 
     /// A fresh header (zeroed ZIL header, the fixed scalars).
     #[must_use]
@@ -382,6 +386,7 @@ impl ZfsHeader {
             root_zoid: ZFS_ROOT_OBJECT,
             next_zoid,
             flags: 0,
+            quota_obj: 0,
         }
     }
 
@@ -403,6 +408,66 @@ impl ZfsHeader {
         self.root_zoid = self.root_zoid.swap_bytes();
         self.next_zoid = self.next_zoid.swap_bytes();
         self.flags = self.flags.swap_bytes();
+        self.quota_obj = self.quota_obj.swap_bytes();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// QuotaRecord — one per-owner quota entry (a block of `quota_obj`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A per-id quota entry: the user quota for uid `N` and the group quota for
+/// gid `N`, both in bytes (`0` = no quota, C "none"), stored at block `N` of
+/// the dataset's [`ZfsHeader::quota_obj`] table object.
+///
+/// C keeps `userquota` and `groupquota` in *separate* ZAP objects; the MVP
+/// shares one table object and puts the two limits for a shared id `N` in one
+/// block — distinct fields, so `userquota@N` and `groupquota@N` never collide
+/// (they are different owners that happen to share a number).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct QuotaRecord {
+    /// `user_limit` — the `userquota@N` limit in bytes (`0` = "none").
+    pub user_limit: u64,
+    /// `group_limit` — the `groupquota@N` limit in bytes (`0` = "none").
+    pub group_limit: u64,
+}
+
+impl QuotaRecord {
+    /// `sizeof` in bytes (2·8).
+    pub const SIZE: usize = 16;
+
+    /// A record with the given user and group limits.
+    #[must_use]
+    pub const fn new(user_limit: u64, group_limit: u64) -> Self {
+        Self {
+            user_limit,
+            group_limit,
+        }
+    }
+
+    /// A zeroed record (a hole).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            user_limit: 0,
+            group_limit: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        pod_to_bytes(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        pod_from_bytes::<Self>(bytes)
+    }
+
+    /// Byte-swap the multi-byte fields (an involution).
+    pub fn byteswap(&mut self) {
+        self.user_limit = self.user_limit.swap_bytes();
+        self.group_limit = self.group_limit.swap_bytes();
     }
 }
 
@@ -571,8 +636,8 @@ mod tests {
     }
 
     #[test]
-    fn zfs_header_is_240_bytes() {
-        assert_eq!(core::mem::size_of::<ZfsHeader>(), 240);
+    fn zfs_header_is_248_bytes() {
+        assert_eq!(core::mem::size_of::<ZfsHeader>(), 248);
     }
 
     #[test]
@@ -585,24 +650,49 @@ mod tests {
         assert_eq!(offset_of(&h, &h.root_zoid), 216);
         assert_eq!(offset_of(&h, &h.next_zoid), 224);
         assert_eq!(offset_of(&h, &h.flags), 232);
+        assert_eq!(offset_of(&h, &h.quota_obj), 240);
     }
 
     #[test]
     fn zfs_header_roundtrip_and_byteswap_involution() {
         let mut h = ZfsHeader::new(0xdead_beef, 57);
         h.zh.zh_replay_seq = 99;
+        h.quota_obj = 7777;
         h.zh.set_log(crate::io::blkptr::BlkPtr::from_raw({
             let mut raw = crate::io::blkptr::BlkPtrRaw::ZERO;
             raw.blk_dva[0].word1 = 0x4000 >> crate::io::blkptr::SPA_MINBLOCKSHIFT;
             raw
         }));
         let bytes = h.to_bytes();
-        assert_eq!(bytes.len(), 240);
+        assert_eq!(bytes.len(), 248);
         assert_eq!(ZfsHeader::from_bytes(&bytes), h);
         let mut g = h;
         g.byteswap();
         g.byteswap();
         assert_eq!(g, h);
+    }
+
+    #[test]
+    fn quota_record_is_16_bytes() {
+        assert_eq!(core::mem::size_of::<QuotaRecord>(), 16);
+    }
+
+    #[test]
+    fn quota_record_field_offsets() {
+        let q = QuotaRecord::new(0, 0);
+        assert_eq!(offset_of(&q, &q.user_limit), 0);
+        assert_eq!(offset_of(&q, &q.group_limit), 8);
+    }
+
+    #[test]
+    fn quota_record_roundtrip_and_byteswap_involution() {
+        let mut q = QuotaRecord::new(4096, 8192);
+        let bytes = q.to_bytes();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(QuotaRecord::from_bytes(&bytes), q);
+        q.byteswap();
+        q.byteswap();
+        assert_eq!(q, QuotaRecord::new(4096, 8192));
     }
 
     #[test]

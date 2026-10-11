@@ -64,6 +64,9 @@ mod fs;
 mod get_set;
 /// `ofs project -s/-g` (D10) — set/get a file's project id (C `zfs project`).
 mod project;
+/// `ofs userspace` / `ofs groupspace` (D10) — per-uid/gid quota introspection
+/// (C `zfs userspace` / `groupspace`).
+mod userspace;
 use crate::get_set::{get, set, GetOptions, SetArgs};
 mod hold;
 mod holds;
@@ -339,6 +342,38 @@ enum Command {
         /// The project id to set (required with `-s`; `0` clears it).
         #[arg(value_name = "ID")]
         id: Option<u64>,
+    },
+
+    /// Per-uid quota introspection (D10, C `zfs userspace`): a `SIZE` present
+    /// sets `userquota@<UID>`, absent prints `<UID>  <quota>  <used>`.
+    Userspace {
+        /// The dataset (e.g. `tank/data`).
+        #[arg(value_name = "DATASET")]
+        dataset: String,
+
+        /// The user id.
+        #[arg(value_name = "UID")]
+        uid: u64,
+
+        /// The quota limit (e.g. `1G`; present → set, absent → get).
+        #[arg(value_name = "SIZE")]
+        size: Option<String>,
+    },
+
+    /// Per-gid quota introspection (D10, C `zfs groupspace`): a `SIZE` present
+    /// sets `groupquota@<GID>`, absent prints `<GID>  <quota>  <used>`.
+    Groupspace {
+        /// The dataset (e.g. `tank/data`).
+        #[arg(value_name = "DATASET")]
+        dataset: String,
+
+        /// The group id.
+        #[arg(value_name = "GID")]
+        gid: u64,
+
+        /// The quota limit (e.g. `1G`; present → set, absent → get).
+        #[arg(value_name = "SIZE")]
+        size: Option<String>,
     },
 
     /// Set a dataset property (engine mode, `OFS_ROOT`).
@@ -676,6 +711,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
         } => holds::run(snap, *recursive, *scripted, *parsable),
         Command::Fs { op } => fs::run(op),
         Command::Project { set, get, path, id } => project::run(*set, *get, path, *id),
+        Command::Userspace { dataset, uid, size } => {
+            userspace::run_user(dataset, *uid, size.clone())
+        }
+        Command::Groupspace { dataset, gid, size } => {
+            userspace::run_group(dataset, *gid, size.clone())
+        }
         Command::Set {
             prop_value,
             dataset,

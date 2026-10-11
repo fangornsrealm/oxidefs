@@ -59,7 +59,7 @@ use crate::zil::abi::{
 use crate::zil::zlog::{GetWriteData, Itx, Replay, Zilog};
 
 use super::abi::{
-    Fuid, ZfsHeader, ZnodePhys, ZnodeRecord, Zstat, ZstatFs, S_IFDIR, S_IFMT, S_IFREG,
+    Fuid, QuotaRecord, ZfsHeader, ZnodePhys, ZnodeRecord, Zstat, ZstatFs, S_IFDIR, S_IFMT, S_IFREG,
     ZFS_DATASET_BLOCKSIZE, ZFS_FIRST_ZOID, ZFS_HEADER_MAGIC, ZFS_HEADER_OBJECT, ZFS_ROOT_OBJECT,
     ZFS_SET_ATIME, ZFS_SET_GID, ZFS_SET_MODE, ZFS_SET_MTIME, ZFS_SET_SIZE, ZFS_SET_UID,
     ZFS_ZAP_SALT, ZFS_ZNODE_OBJECT,
@@ -446,12 +446,19 @@ impl Zfs {
         let c = &self.inner;
         let blocksize = c.blocksize;
         let free = c.sb.free_space();
+        // The zoid sequence hands out files/dirs and, on first quota use, the
+        // per-owner quota table object; subtract the table so `f_files` stays
+        // the count of real znodes (not the quota table).
+        let mut files = c.header.next_zoid.saturating_sub(ZFS_FIRST_ZOID);
+        if c.header.quota_obj != 0 {
+            files = files.saturating_sub(1);
+        }
         ZstatFs {
             f_bsize: blocksize,
             f_blocks: c.shared.vdev_size / blocksize,
             f_bfree: free / blocksize,
             f_bavail: free / blocksize,
-            f_files: c.header.next_zoid.saturating_sub(ZFS_FIRST_ZOID),
+            f_files: files,
             f_ffree: u64::MAX,
             f_namemax: 255,
         }
@@ -805,6 +812,204 @@ impl Zfs {
     pub fn get_projid(&self, zoid: u64, txg: Txg) -> OxideResult<u64> {
         let rec = read_znode_record(&self.inner, zoid, txg)?;
         Ok(rec.zn_projid)
+    }
+
+    // -- P1.7 quota introspection (D10: `zfs userspace` / `groupspace`) ----
+
+    /// Set the user (uid) quota `limit` in bytes (C `zfs set userquota@<uid>=<size>`
+    /// / `ofs userspace <ds> <uid> <size>`). `0` clears it (C "none").
+    ///
+    /// The limit is stored at block `uid` of the dataset's per-owner quota
+    /// table (object [`ZfsHeader::quota_obj`]); the table object is allocated
+    /// from the zoid sequence on first use (it is then never a zoid, so
+    /// `(object 1, block quota_obj)` stays a hole).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the pool is full, or a ZIO error.
+    pub fn set_user_quota(&mut self, uid: u64, limit: u64, txg: Txg) -> OxideResult<()> {
+        self.set_owner_limit(true, uid, limit, txg)
+    }
+
+    /// Set the group (gid) quota `limit` in bytes (C `zfs set groupquota@<gid>=<size>`
+    /// / `ofs groupspace <ds> <gid> <size>`). `0` clears it (C "none").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the pool is full, or a ZIO error.
+    pub fn set_group_quota(&mut self, gid: u64, limit: u64, txg: Txg) -> OxideResult<()> {
+        self.set_owner_limit(false, gid, limit, txg)
+    }
+
+    /// The user (uid) quota `limit` in bytes (C `zfs get userquota@<uid>`).
+    /// `0` = no quota ("none").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the table record is unreadable.
+    pub fn get_user_quota(&self, uid: u64, txg: Txg) -> OxideResult<u64> {
+        self.get_owner_limit(true, uid, txg)
+    }
+
+    /// The group (gid) quota `limit` in bytes (C `zfs get groupquota@<gid>`).
+    /// `0` = no quota ("none").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the table record is unreadable.
+    pub fn get_group_quota(&self, gid: u64, txg: Txg) -> OxideResult<u64> {
+        self.get_owner_limit(false, gid, txg)
+    }
+
+    /// The used space for a user (uid): the sum of the live znodes' logical
+    /// sizes owned by `uid` (C `zfs userspace`'s "used" column). The MVP sums
+    /// the logical [`ZnodeRecord::zn_size`] (the engine tracks logical size —
+    /// `truncate` is a logical resize) rather than the C exact allocated-block
+    /// count, so this is a coherent read-only projection of durable state.
+    pub fn user_used(&self, uid: u64, txg: Txg) -> OxideResult<u64> {
+        self.owner_used(uid, true, txg)
+    }
+
+    /// The used space for a group (gid) (C `zfs groupspace`'s "used").
+    pub fn group_used(&self, gid: u64, txg: Txg) -> OxideResult<u64> {
+        self.owner_used(gid, false, txg)
+    }
+
+    // -- quota internals ---------------------------------------------------
+
+    /// Set the user or group quota `limit` for `owner` (a uid or gid). The two
+    /// share one table object and block (`owner`), but distinct record fields
+    /// (`user_limit` / `group_limit`), so `userquota@N` and `groupquota@N`
+    /// never collide.
+    fn set_owner_limit(
+        &mut self,
+        is_user: bool,
+        owner: u64,
+        limit: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        // Read the existing record (immutable borrow) before mutating, so a
+        // user-limit set preserves the group limit for the same id and vice
+        // versa.
+        let existing = self.read_quota_record(owner, txg)?;
+        let c = &mut self.inner;
+        if c.header.quota_obj == 0 {
+            if c.sb.free_space() < c.blocksize {
+                return Err(Error::NoSpaceLeft);
+            }
+            c.header.quota_obj = c.header.next_zoid;
+            c.header.next_zoid = c.header.next_zoid.wrapping_add(1);
+        }
+        let quota_obj = c.header.quota_obj;
+        let rec = if is_user {
+            QuotaRecord::new(limit, existing.group_limit)
+        } else {
+            QuotaRecord::new(existing.user_limit, limit)
+        };
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        os.write(
+            quota_obj,
+            owner,
+            pad(rec.to_bytes(), c.blocksize as usize),
+            txg,
+            &c.shared.arc,
+            c.shared.exec.as_ref(),
+        )?;
+        c.sb = os.close();
+        self.persist_header_and_sb(txg)
+    }
+
+    /// Read the user or group quota `limit` for `owner` (`0` if the table is
+    /// absent or `owner` has no entry).
+    fn get_owner_limit(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<u64> {
+        let rec = self.read_quota_record(owner, txg)?;
+        Ok(if is_user {
+            rec.user_limit
+        } else {
+            rec.group_limit
+        })
+    }
+
+    /// Read the quota record at block `owner` of the quota table (`zeroed` if
+    /// the table is absent, the object is unreadable, or the block is a hole).
+    fn read_quota_record(&self, owner: u64, txg: Txg) -> OxideResult<QuotaRecord> {
+        let c = &self.inner;
+        if c.header.quota_obj == 0 {
+            return Ok(QuotaRecord::zeroed());
+        }
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        let block = match os.read(
+            c.header.quota_obj,
+            owner,
+            txg,
+            &c.shared.arc,
+            c.shared.exec.as_ref(),
+        ) {
+            Ok(block) => block,
+            Err(Error::NotFound) => return Ok(QuotaRecord::zeroed()),
+            Err(e) => return Err(e),
+        };
+        if block.len() < QuotaRecord::SIZE {
+            return Err(Error::Corrupt);
+        }
+        Ok(QuotaRecord::from_bytes(&block))
+    }
+
+    /// The used space for `owner` (by uid or gid): the saturating sum of the
+    /// live znodes' logical sizes owned by `owner`.
+    fn owner_used(&self, owner: u64, by_uid: bool, txg: Txg) -> OxideResult<u64> {
+        let c = &self.inner;
+        let first = ZFS_FIRST_ZOID;
+        let last = c.header.next_zoid;
+        let quota_obj = c.header.quota_obj;
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        let mut used: u64 = 0;
+        for zoid in first..last {
+            if zoid == quota_obj {
+                continue; // the quota table object is not a znode
+            }
+            let block = os.read(
+                ZFS_ZNODE_OBJECT,
+                zoid,
+                txg,
+                &c.shared.arc,
+                c.shared.exec.as_ref(),
+            )?;
+            if block.len() < ZnodeRecord::SIZE {
+                continue;
+            }
+            let rec = ZnodeRecord::from_bytes(&block);
+            if !rec.is_present() {
+                continue; // a hole (freed zoid, or not in the znode table)
+            }
+            let matches = if by_uid {
+                rec.zn_uid == owner
+            } else {
+                rec.zn_gid == owner
+            };
+            if matches {
+                used = used.saturating_add(rec.zn_size);
+            }
+        }
+        Ok(used)
     }
 
     /// Commit (durable) the dataset's pending intent-log records for `zoid`
@@ -2399,6 +2604,80 @@ mod tests {
         let zoid = zfs.lookup(ZFS_ROOT_OBJECT, b"persist", TXG).unwrap();
         assert_eq!(zfs.get_projid(zoid, TXG).unwrap(), 7);
         assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 4096);
+    }
+
+    // -- P1.7 quota introspection (D10: `zfs userspace` / `groupspace`) ----
+
+    #[test]
+    fn set_get_user_quota_roundtrip() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        // No quota table yet: get is 0 (C "none").
+        assert_eq!(zfs.get_user_quota(1000, TXG).unwrap(), 0);
+        zfs.set_user_quota(1000, 4096, TXG).unwrap();
+        assert_eq!(zfs.get_user_quota(1000, TXG).unwrap(), 4096);
+        // A different uid is unaffected.
+        assert_eq!(zfs.get_user_quota(1001, TXG).unwrap(), 0);
+        // Reset clears it back to "none".
+        zfs.set_user_quota(1000, 0, TXG).unwrap();
+        assert_eq!(zfs.get_user_quota(1000, TXG).unwrap(), 0);
+    }
+
+    #[test]
+    fn set_get_group_quota_roundtrip() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        assert_eq!(zfs.get_group_quota(2000, TXG).unwrap(), 0);
+        zfs.set_group_quota(2000, 8192, TXG).unwrap();
+        assert_eq!(zfs.get_group_quota(2000, TXG).unwrap(), 8192);
+        zfs.set_group_quota(2000, 0, TXG).unwrap();
+        assert_eq!(zfs.get_group_quota(2000, TXG).unwrap(), 0);
+    }
+
+    #[test]
+    fn user_and_group_used_sum_owned_file_sizes() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        // uid 1000 owns a (4096) + b (8192); uid 5000 owns c (16384).
+        // gid 2000 owns a + c; gid 3000 owns b.
+        let a = zfs.create(root, b"a", TXG, 100, 1000, 2000, 0o644).unwrap();
+        let b = zfs.create(root, b"b", TXG, 100, 1000, 3000, 0o644).unwrap();
+        let c = zfs.create(root, b"c", TXG, 100, 5000, 2000, 0o644).unwrap();
+        zfs.write(a, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        zfs.write(b, 0, &vec![0u8; 8192], TXG, 200).unwrap();
+        zfs.write(c, 0, &vec![0u8; 16384], TXG, 200).unwrap();
+        assert_eq!(zfs.user_used(1000, TXG).unwrap(), 4096 + 8192);
+        assert_eq!(zfs.user_used(5000, TXG).unwrap(), 16384);
+        // An owner with no files is 0.
+        assert_eq!(zfs.user_used(9999, TXG).unwrap(), 0);
+        assert_eq!(zfs.group_used(2000, TXG).unwrap(), 4096 + 16384);
+        assert_eq!(zfs.group_used(3000, TXG).unwrap(), 8192);
+        // Setting a quota does not change the used sum (they're independent),
+        // and the quota table object is not counted as a znode in `statfs`.
+        zfs.set_user_quota(1000, 65536, TXG).unwrap();
+        assert_eq!(zfs.user_used(1000, TXG).unwrap(), 4096 + 8192);
+        assert_eq!(zfs.statfs().f_files, 3);
+    }
+
+    #[test]
+    fn quota_survives_crash_reopen() {
+        let mem = fresh_mem();
+        {
+            let mut zfs = make_fs(mem.clone());
+            let root = ZFS_ROOT_OBJECT;
+            let zoid = zfs.create(root, b"persist", TXG, 100, 0, 0, 0o644).unwrap();
+            zfs.write(zoid, 0, &vec![0x5Au8; 4096], TXG, 200).unwrap();
+            zfs.set_user_quota(0, 16384, TXG).unwrap();
+            zfs.set_group_quota(0, 32768, TXG).unwrap();
+            drop(zfs); // crash
+        }
+        let zfs = reopen(&mem);
+        assert_eq!(zfs.get_user_quota(0, TXG).unwrap(), 16384);
+        assert_eq!(zfs.get_group_quota(0, TXG).unwrap(), 32768);
+        // The used sum is derivable from the durable records (uid 0 / gid 0).
+        assert_eq!(zfs.user_used(0, TXG).unwrap(), 4096);
+        assert_eq!(zfs.group_used(0, TXG).unwrap(), 4096);
     }
 
     /// A record whose `lrc_reclen` is valid against the 32-byte common header
