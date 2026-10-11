@@ -176,12 +176,12 @@ fn all_property_table() {
          tank/data  creation              0           -\n\
          tank/data  createtxg             1           -\n\
          tank/data  origin                            -\n\
-         tank/data  used                  4608        -\n\
+         tank/data  used                  9216        -\n\
          tank/data  refer                 0           -\n\
-         tank/data  available             7298048     -\n\
+         tank/data  available             2598400     -\n\
          tank/data  usedsnap              4608        -\n\
          tank/data  usedrefreserv         0           -\n\
-         tank/data  usedchild             0           -\n\
+         tank/data  usedchild             4608        -\n\
          tank/data  receive_resume_token  -           -\n\
          tank/data  mountpoint            /data       local\n\
          tank/data  recordsize            131072      default\n\
@@ -276,7 +276,7 @@ fn column_selection() {
     expect_ok(
         &ofs(dir, &["get", "-o", "name,value", "all", "tank/data"]),
         &["get", "-o", "name,value", "all"],
-        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  4608\ntank/data  0\ntank/data  7298048\ntank/data  4608\ntank/data  0\ntank/data  0\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  0\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  0\n",
+        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  9216\ntank/data  0\ntank/data  2598400\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  0\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  0\n",
     );
 }
 
@@ -536,12 +536,12 @@ fn source_filters() {
          tank/data  creation              0           -\n\
          tank/data  createtxg             1           -\n\
          tank/data  origin                            -\n\
-         tank/data  used                  4608        -\n\
+         tank/data  used                  9216        -\n\
          tank/data  refer                 0           -\n\
-         tank/data  available             7298048     -\n\
+         tank/data  available             2598400     -\n\
          tank/data  usedsnap              4608        -\n\
          tank/data  usedrefreserv         0           -\n\
-         tank/data  usedchild             0           -\n\
+         tank/data  usedchild             4608        -\n\
          tank/data  receive_resume_token  -           -\n",
     );
     expect_ok(
@@ -568,12 +568,12 @@ fn source_filters() {
          tank/data  creation              0           -\n\
          tank/data  createtxg             1           -\n\
          tank/data  origin                            -\n\
-         tank/data  used                  4608        -\n\
+         tank/data  used                  9216        -\n\
          tank/data  refer                 0           -\n\
-         tank/data  available             7298048     -\n\
+         tank/data  available             2598400     -\n\
          tank/data  usedsnap              4608        -\n\
          tank/data  usedrefreserv         0           -\n\
-         tank/data  usedchild             0           -\n\
+         tank/data  usedchild             4608        -\n\
          tank/data  receive_resume_token  -           -\n\
          tank/data  mountpoint            /data       local\n\
          tank/data  compression           lz4         local\n",

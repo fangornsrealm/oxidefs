@@ -85,8 +85,9 @@ use crate::zap::abi::MzapHeader;
 use crate::zap::core::{Zap, ZapIo};
 
 use super::abi::{
-    DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DD_USED_CHILD, DD_USED_HEAD, DD_USED_SNAP,
-    DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE, DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
+    DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DD_USED_CHILD, DD_USED_CHILD_RSRV,
+    DD_USED_HEAD, DD_USED_SNAP, DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE, DS_FLAG_INCONSISTENT,
+    DS_FLAG_UNIQUE_ACCURATE,
 };
 use super::dataset::{DslDataset, DSL_DATASET_SPACE};
 use super::prop::DslPropValue;
@@ -2324,6 +2325,11 @@ impl DslPool {
         }
         self.name_add(&ds.name, dsobj, txg)?;
         self.datasets.insert(dsobj, ds);
+        // C charges the dataset-creation overhead (the MOS-object footprint)
+        // to the pool root; the MVP lands it on the direct parent's
+        // `usedchild` (one `DSL_DATASET_SPACE`), so `available` reflects the
+        // creation and a destroy releases it exactly (D03).
+        self.charge_creation(parent_dsobj, 0, txg)?;
         Ok(())
     }
 
@@ -2342,13 +2348,17 @@ impl DslPool {
         let segment = segment.to_string();
         // The parent's dir + child map, captured before the `&mut self` I/O
         // below (NLL: don't hold the `datasets` borrow across the open→close).
-        let (parent_dir, parent_childmap) = {
+        let (parent_dsobj, parent_dir, parent_childmap) = {
             let parent = self
                 .datasets
                 .values()
                 .find(|d| d.name == parent_name)
                 .ok_or(Error::DatasetNotFound)?;
-            (parent.ds.ds_dir_obj, parent.dd.dd_child_dir_zapobj)
+            (
+                parent.dsobj,
+                parent.ds.ds_dir_obj,
+                parent.dd.dd_child_dir_zapobj,
+            )
         };
         if parent_dir == 0 || parent_childmap == 0 {
             return Err(Error::DatasetNotFound);
@@ -2516,6 +2526,9 @@ impl DslPool {
             ..DslDirPhys::zeroed()
         };
         self.datasets.insert(dsobj, ds);
+        // C charges the dataset-creation overhead to the pool root; the MVP
+        // lands it on the direct parent's `usedchild` (one `DSL_DATASET_SPACE`).
+        self.charge_creation(parent_dsobj, 0, txg)?;
         // The dataset graph changed: the C-visible MOS must be re-packed
         // (dnode array + the child's `ds_bp` wiring) at the next sync (K4).
         self.mos_dirty = true;
@@ -2631,6 +2644,10 @@ impl DslPool {
             self.undirty_space(volsize);
             return Err(e);
         }
+        // C counts the volume's whole `volsize` in the parent's `usedchild`
+        // (upstream reserves it up front); the MVP lands both the `volsize`
+        // and the creation overhead on the direct parent.
+        self.charge_creation(parent_dsobj, volsize, txg)?;
         Ok(dsobj)
     }
 
@@ -2761,13 +2778,68 @@ impl DslPool {
     /// `dd_clones` decrement), so a formerly-cloned snapshot becomes
     /// destroyable again (the [`Self::destroy_one_snap`] gate).
     fn free_dataset(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
-        // The destroyed dataset's origin snapshot (0 if it is not a clone),
-        // captured before the record goes (NLL).
-        let origin_snap_dsobj = self
-            .datasets
-            .get(&dsobj)
-            .map(|d| d.dd.dd_origin_obj)
-            .unwrap_or(0);
+        // The destroyed dataset's holds + parent, captured before the record
+        // goes (NLL: the free below removes it from `self.datasets`, and
+        // `dataset_chain` is empty afterwards). The parent's dsobj falls
+        // back to the name prefix for OLD-layout clones (which leave
+        // `dd_parent_obj` 0).
+        let (origin_snap_dsobj, parent_dsobj, extra, refr_excess, rsrv_excess) = {
+            let d = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            let origin_snap_dsobj = d.dd.dd_origin_obj;
+            let parent_dsobj = self.parent_dataset_of(d).map(|p| p.dsobj).or_else(|| {
+                d.name.rsplit_once('/').and_then(|(prefix, _)| {
+                    self.datasets
+                        .values()
+                        .find(|x| x.name == prefix)
+                        .map(|x| x.dsobj)
+                })
+            });
+            // The volume's `volsize` (charged to the parent at create), else 0.
+            let extra = if d.vol_obj != 0 {
+                d.props
+                    .get("volsize")
+                    .ok()
+                    .and_then(|v| match v {
+                        DslPropValue::Int(i) => Some(i),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let referenced = d.ds.ds_referenced_bytes;
+            let reservation = d
+                .props
+                .get("reservation")
+                .ok()
+                .and_then(|v| match v {
+                    DslPropValue::Int(i) => Some(i),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let refreservation = d
+                .props
+                .get("refreservation")
+                .ok()
+                .and_then(|v| match v {
+                    DslPropValue::Int(i) => Some(i),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let used = d.dd.dd_used_bytes;
+            // C destroy release: `refreservation` excess over the unique space
+            // (MVP proxy: `referenced`), and the `reservation` excess over the
+            // used space — both were rolled into the parent at set time.
+            let refr_excess = (i128::from(refreservation) - i128::from(referenced)).max(0) as u64;
+            let rsrv_excess = (i128::from(reservation) - i128::from(used)).max(0) as u64;
+            (
+                origin_snap_dsobj,
+                parent_dsobj,
+                extra,
+                refr_excess,
+                rsrv_excess,
+            )
+        };
         if self.layout == DslLayout::New {
             self.free_dataset_new(full_name, dsobj, txg)?;
         } else {
@@ -2780,6 +2852,15 @@ impl DslPool {
             mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
             self.datasets.remove(&dsobj);
+        }
+        // Release the destroyed dataset's holds to its parent (C
+        // `dsl_destroy.c`): the creation overhead + `volsize` + the
+        // `refreservation` excess under `DD_USED_CHILD`, the `reservation`
+        // excess under `DD_USED_CHILD_RSRV`. Charged to the parent directly
+        // (never routed through the child, whose own reservation floor would
+        // zero the release).
+        if let Some(parent) = parent_dsobj {
+            self.release_destruction(parent, extra, refr_excess, rsrv_excess, txg)?;
         }
         // The clone's origin snapshot loses a clone ref (C `remove_clones_key`
         // + the `dd_clones` decrement) — now destroyable if it has no holds.
@@ -3438,7 +3519,7 @@ impl DslPool {
         let segment = segment.to_string();
         // Capture the origin snapshot + the target's parent before any
         // `&mut self` I/O (NLL: don't hold the `datasets` borrow).
-        let (snap_dsobj, snap_name, parent_dir, parent_childmap) = {
+        let (snap_dsobj, snap_name, parent_dsobj, parent_dir, parent_childmap) = {
             let head = self
                 .datasets
                 .values()
@@ -3454,6 +3535,7 @@ impl DslPool {
             (
                 snap_dsobj,
                 snap_name,
+                parent.dsobj,
                 parent.ds.ds_dir_obj,
                 parent.dd.dd_child_dir_zapobj,
             )
@@ -3466,12 +3548,13 @@ impl DslPool {
                 &segment,
                 &snap_name,
                 snap_dsobj,
+                parent_dsobj,
                 parent_dir,
                 parent_childmap,
                 txg,
             )
         } else {
-            self.clone_dataset_old(&target_full, &snap_name, snap_dsobj, txg)
+            self.clone_dataset_old(&target_full, &snap_name, snap_dsobj, parent_dsobj, txg)
         }
     }
 
@@ -3486,6 +3569,7 @@ impl DslPool {
         segment: &str,
         snap_name: &str,
         snap_dsobj: u64,
+        parent_dsobj: u64,
         parent_dir: u64,
         parent_childmap: u64,
         txg: Txg,
@@ -3633,6 +3717,10 @@ impl DslPool {
         };
         clone.origin_name = snap_name.to_string();
         self.datasets.insert(dsobj, clone);
+        // C charges the clone's creation overhead to the pool root; the MVP
+        // lands it on the direct parent's `usedchild` (symmetric with the
+        // `free_dataset` release).
+        self.charge_creation(parent_dsobj, 0, txg)?;
 
         // The origin snapshot gains a clone (C `origin.ds_num_children++` —
         // the MVP's `dd_clones` count; the `destroy_one_snap` gate reads it,
@@ -3656,6 +3744,7 @@ impl DslPool {
         target_full: &str,
         snap_name: &str,
         snap_dsobj: u64,
+        parent_dsobj: u64,
         txg: Txg,
     ) -> OxideResult<()> {
         let dsobj = self.mos_next_object();
@@ -3676,6 +3765,10 @@ impl DslPool {
         }
         self.name_add(target_full, dsobj, txg)?;
         self.datasets.insert(dsobj, clone);
+        // C charges the clone's creation overhead to the pool root; the MVP
+        // lands it on the direct parent's `usedchild` (symmetric with the
+        // `free_dataset` release).
+        self.charge_creation(parent_dsobj, 0, txg)?;
         // The origin snapshot gains a clone (same gate as the NEW layout).
         if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
             snap.dd.dd_clones = snap.dd.dd_clones.saturating_add(1);
@@ -4311,7 +4404,11 @@ impl DslPool {
     /// datasets' `reservation` holds (C `dsl_dataset_set_reservation` — a
     /// reservation stays charged against the pool's available space until
     /// it is lowered, so `zfs set reservation=X` over the available space
-    /// is the C ENOSPC gate).
+    /// is the C ENOSPC gate). This is the **set/write gate** — distinct
+    /// from the `zfs list AVAIL` / `zfs get available` *reporting* surface
+    /// ([`Self::dataset_available`]), the way C keeps
+    /// `dsl_pool_space_available` (the gate) separate from
+    /// `dsl_get_available` (the display).
     #[must_use]
     pub fn space_available(&self) -> u64 {
         self.sb
@@ -4336,6 +4433,248 @@ impl DslPool {
             }
             sum
         })
+    }
+
+    // -- available-space reporting (C `dsl_get_available`) -----------------
+
+    /// The pool's total allocatable space (free + used) — the MVP's
+    /// `spa_get_dspace` (the allocator's whole capacity).
+    #[must_use]
+    pub fn pool_total_space(&self) -> u64 {
+        self.free_space().saturating_add(self.used_space())
+    }
+
+    /// The pool's slop space (C `spa_get_slop_space`, spa_misc.c:1968):
+    /// `MIN(total >> spa_slop_shift, spa_max_slop)`, floored at
+    /// `MIN(total / 2, spa_min_slop)` — on small pools the slop is *half
+    /// the pool*, which is why a freshly created C pool reports
+    /// `zfs list AVAIL` ≈ size/2 − used. C's embedded-log term has no MVP
+    /// counterpart (no slog), and the `ZFS_SPACE_CHECK_*` policy scaling of
+    /// `dsl_pool_adjustedsize` is a write-gate concern (not this display
+    /// surface, which is `ZFS_SPACE_CHECK_NORMAL`).
+    #[must_use]
+    pub fn slop_space(&self) -> u64 {
+        const SPA_SLOP_SHIFT: u32 = 5; // C `spa_slop_shift` default
+        const SPA_MIN_SLOP: u64 = 128 * 1024 * 1024;
+        const SPA_MAX_SLOP: u64 = 128 * 1024 * 1024 * 1024;
+        let space = self.pool_total_space();
+        if space == 0 {
+            return 0;
+        }
+        let slop = (space >> SPA_SLOP_SHIFT).min(SPA_MAX_SLOP);
+        // C: `slop = MAX(slop, MIN(space >> 1, spa_min_slop))`.
+        slop.max((space >> 1).min(SPA_MIN_SLOP))
+    }
+
+    /// C `dsl_pool_adjustedsize(dp, ZFS_SPACE_CHECK_NORMAL)` (dsl_pool.c:917):
+    /// the pool's total space minus the slop (the MVP has no checkpoint or
+    /// deferred-free space — the allocator has neither).
+    #[must_use]
+    pub fn pool_available_base(&self) -> u64 {
+        self.pool_total_space().saturating_sub(self.slop_space())
+    }
+
+    /// The dataset owning `dir_obj`'s `dsl_dir` (C `dsl_dir_hold_obj`): the
+    /// first dataset in dsobj order whose `ds_dir_obj` matches (for a shared
+    /// head/snapshot dir, that is the head — the snapshots are created later).
+    #[must_use]
+    pub fn dataset_by_dir(&self, dir_obj: u64) -> Option<&DslDataset> {
+        if dir_obj == 0 {
+            return None;
+        }
+        self.datasets.values().find(|d| d.ds.ds_dir_obj == dir_obj)
+    }
+
+    /// `ds`'s parent dataset, resolved against **both** `dd_parent_obj`
+    /// encodings: the legacy layout stores the parent's *dataset* object
+    /// (a key of `self.datasets`), the C-importable layout the parent's
+    /// *dir* object (object numbers are allocated contiguously and never
+    /// reused, so a dir object is never a datasets-map key — the two lookups
+    /// can't collide).
+    #[must_use]
+    pub fn parent_dataset_of(&self, ds: &DslDataset) -> Option<&DslDataset> {
+        let p = ds.dd.dd_parent_obj;
+        if p == 0 {
+            return None;
+        }
+        self.datasets.get(&p).or_else(|| self.dataset_by_dir(p))
+    }
+
+    /// `dsobj` and its ancestors, self first (each via
+    /// [`Self::parent_dataset_of`]).
+    #[must_use]
+    pub fn dataset_chain(&self, dsobj: u64) -> Vec<u64> {
+        let mut chain = Vec::new();
+        let mut cur = Some(dsobj);
+        while let Some(obj) = cur {
+            chain.push(obj);
+            cur = self
+                .datasets
+                .get(&obj)
+                .and_then(|d| self.parent_dataset_of(d).map(|p| p.dsobj));
+        }
+        chain
+    }
+
+    /// C `dsl_dir_space_available(dd, NULL, 0, TRUE)` (dsl_dir.c:1199) — the
+    /// ondiskonly display walk up the parent chain: each level's space is
+    /// `min(parentspace, quota - used)`; `quota` is the dataset's `quota`
+    /// (`dd_quota`), capped by the pool's adjusted size at the pool root,
+    /// and a `dd_reserved` hold above `used` adds its `dd_reserved - used`
+    /// headroom to the parent's space (skipped at the root, where
+    /// `parentspace` is unlimited — C-probed: a root reservation adds no
+    /// headroom of its own).
+    fn dir_available_of(&self, ds: &DslDataset) -> u64 {
+        let parent = self.parent_dataset_of(ds);
+        let mut quota = u64::MAX;
+        let mut parent_space = u64::MAX;
+        if let Some(parent_ds) = parent {
+            parent_space = self.dir_available_of(parent_ds);
+        }
+        if ds.dd.dd_quota != 0 {
+            quota = ds.dd.dd_quota;
+        }
+        let used = ds.dd.dd_used_bytes;
+        if parent.is_none() {
+            quota = quota.min(self.pool_available_base());
+        }
+        if ds.dd.dd_reserved > used && parent_space != u64::MAX {
+            parent_space = parent_space.saturating_add(ds.dd.dd_reserved - used);
+        }
+        if used > quota {
+            0
+        } else {
+            parent_space.min(quota - used)
+        }
+    }
+
+    /// C `dsl_get_available(ds)` (dsl_dataset.c:2656) — the `zfs list AVAIL`
+    /// / `zfs get available` value: the dir walk's space, plus the
+    /// `refreservation` headroom (the hold's excess over unique space — C
+    /// compares against `ds_unique_bytes`; the MVP has no shared blocks, so
+    /// `ds_referenced_bytes` is a faithful proxy for the unique count), and
+    /// capped by `refquota` when set (`min(avail, refquota - referenced)`,
+    /// or 0 once the quota is exhausted).
+    #[must_use]
+    pub fn dataset_available(&self, dsobj: u64) -> u64 {
+        let Some(ds) = self.datasets.get(&dsobj) else {
+            return 0;
+        };
+        let mut avail = self.dir_available_of(ds);
+        let refreservation = match ds.props.get("refreservation") {
+            Ok(DslPropValue::Int(v)) => v,
+            _ => 0,
+        };
+        let unique = ds.ds.ds_referenced_bytes; // MVP proxy for `ds_unique_bytes`
+        if refreservation > unique {
+            avail = avail.saturating_add(refreservation - unique);
+        }
+        let refquota = match ds.props.get("refquota") {
+            Ok(DslPropValue::Int(v)) => v,
+            _ => 0,
+        };
+        if refquota != 0 {
+            let refd = ds.ds.ds_referenced_bytes;
+            if refd < refquota {
+                avail = avail.min(refquota - refd);
+            } else {
+                avail = 0;
+            }
+        }
+        avail
+    }
+
+    /// C `dsl_dir_diduse_space_impl` (dsl_dir.c:1573) + the
+    /// `dsl_dir_diduse_transfer_space_impl` parent-propagation chain:
+    /// charge a signed `delta` (a reservation release is negative) to
+    /// `dsobj`'s dir under the `breakdown` class, then propagate the
+    /// reservation-floor-aware delta (C `parent_delta`, dsl_dir.c:1156:
+    /// `MAX(used + d, dd_reserved) - MAX(used, dd_reserved)`) up the parent
+    /// chain, each level under `DD_USED_CHILD`. `dd_used_bytes` and the
+    /// breakdown class move together, so the C `ZFS_DEBUG` sum invariant
+    /// (`dd_used_bytes == Σ dd_used_breakdown`) holds at every level.
+    pub fn dir_diduse_space(&mut self, dsobj: u64, breakdown: usize, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let chain = self.dataset_chain(dsobj);
+        let mut d = delta as i128;
+        for (i, &obj) in chain.iter().enumerate() {
+            let Some(ds) = self.datasets.get_mut(&obj) else {
+                continue;
+            };
+            // C `parent_delta` for the level above (the floor is *this*
+            // dir's `dd_reserved`, taken before the mutation).
+            if i + 1 < chain.len() {
+                let used = i128::from(ds.dd.dd_used_bytes);
+                let reserved = i128::from(ds.dd.dd_reserved);
+                d = (used + d).max(reserved) - used.max(reserved);
+                if d == 0 {
+                    break;
+                }
+            }
+            let class = if i == 0 { breakdown } else { DD_USED_CHILD };
+            let used = i128::from(ds.dd.dd_used_bytes) + d;
+            ds.dd.dd_used_bytes = used.clamp(0, i128::from(u64::MAX)) as u64;
+            let b = i128::from(ds.dd.dd_used_breakdown[class]) + d;
+            ds.dd.dd_used_breakdown[class] = b.clamp(0, i128::from(u64::MAX)) as u64;
+        }
+    }
+
+    /// Charge a dataset-creation overhead to `parent_dsobj` (the direct
+    /// parent) and roll it up the chain, then persist the affected dirs.
+    /// C lands the MOS-object creation overhead on the pool root (via the
+    /// `$MOS` placeholder dir); the MVP simplifies that to one
+    /// [`DSL_DATASET_SPACE`] on the direct parent's `usedchild` (plus
+    /// `extra` — a volume's `volsize`), so `available` reflects the creation
+    /// and [`Self::release_destruction`] releases it exactly (D03).
+    fn charge_creation(&mut self, parent_dsobj: u64, extra: u64, txg: Txg) -> OxideResult<()> {
+        let delta = (i128::from(DSL_DATASET_SPACE) + i128::from(extra))
+            .clamp(0, i128::from(i64::MAX)) as i64;
+        self.dir_diduse_space(parent_dsobj, DD_USED_CHILD, delta);
+        for obj in self.dataset_chain(parent_dsobj) {
+            self.write_dataset(obj, txg)?;
+        }
+        Ok(())
+    }
+
+    /// Release a destroyed dataset's holds to its parent (C `dsl_destroy.c`):
+    /// the creation overhead + `volsize` (`extra`) + the `refreservation`
+    /// excess under `DD_USED_CHILD`, and the `reservation` excess under
+    /// `DD_USED_CHILD_RSRV`, then persist the affected dirs. The inverse of
+    /// [`Self::charge_creation`] + the `prop_set_*reservation` rollups.
+    fn release_destruction(
+        &mut self,
+        parent_dsobj: u64,
+        extra: u64,
+        refr_excess: u64,
+        rsrv_excess: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let child_delta =
+            i128::from(DSL_DATASET_SPACE) + i128::from(extra) + i128::from(refr_excess);
+        let rsrv_delta = i128::from(rsrv_excess);
+        if child_delta == 0 && rsrv_delta == 0 {
+            return Ok(());
+        }
+        if child_delta > 0 {
+            self.dir_diduse_space(
+                parent_dsobj,
+                DD_USED_CHILD,
+                -(child_delta.clamp(0, i128::from(i64::MAX)) as i64),
+            );
+        }
+        if rsrv_delta > 0 {
+            self.dir_diduse_space(
+                parent_dsobj,
+                DD_USED_CHILD_RSRV,
+                -(rsrv_delta.clamp(0, i128::from(i64::MAX)) as i64),
+            );
+        }
+        for obj in self.dataset_chain(parent_dsobj) {
+            self.write_dataset(obj, txg)?;
+        }
+        Ok(())
     }
 
     /// `dsl_dataset_willuse_space` — would `delta` bytes fit for `dsobj`?
@@ -4962,6 +5301,7 @@ fn read_ds_bonus(
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
+    use crate::dsl::abi::{DD_USED_CHILD_RSRV, DD_USED_REFRSRV};
     use crate::dsl::dataset::DSL_DATASET_SPACE;
     use crate::dsl::userhold::{
         user_get_holds, user_hold, user_hold_many, user_release, user_release_many,
@@ -6959,9 +7299,13 @@ mod tests {
         let new_root = pool.last_mos_root().expect("a refreshed MOS root");
         assert!(!new_root.is_hole());
         // Untouched C-view records keep their array-slot identity (the pack
-        // re-read them through the ARC, so the array still holds them).
+        // re-read them through the ARC, so the array still holds them). The
+        // root is excluded: creating `data2` charges its `usedchild` (C
+        // `dsl_pool_mos_diduse_space`), so its record is legitimately
+        // rewritten to a raw home now.
+        let origin_dsobj = pool.dataset_by_name("$ORIGIN").expect("origin").dsobj;
         assert!(
-            pool.sb().c_views.contains_key(&pool.root_dsobj()),
+            pool.sb().c_views.contains_key(&origin_dsobj),
             "an untouched C-view record stays a C-view"
         );
 
@@ -8055,5 +8399,313 @@ mod tests {
         // is a durable dnode field, not a process-local hold).
         assert_eq!(pool2.reservations_used(), 1 << 20);
         assert_eq!(pool2.space_available(), avail_held);
+    }
+
+    // -- available-space reporting (C `dsl_get_available`) ------------------
+
+    #[test]
+    fn slop_floors_at_half_the_pool_on_small_pools() {
+        let pool = make_pool();
+        // The total space is the allocator's whole capacity (C
+        // `spa_get_dspace`): free + used (the legacy layout keeps a
+        // 1 MiB head, so this is the vdev size minus it).
+        let total = pool.pool_total_space();
+        assert!(total > 0);
+        // C `spa_get_slop_space`: on a pool this small the `space >> 5`
+        // term (256 KiB) loses to the floor `MIN(space / 2, 128 MiB)` —
+        // the slop is HALF THE POOL, which is why a fresh C pool reports
+        // `zfs list AVAIL` ≈ size/2.
+        assert_eq!(pool.slop_space(), total / 2);
+        // So the display base (C `dsl_pool_adjustedsize(NORMAL)`) is the
+        // other half.
+        assert_eq!(pool.pool_available_base(), total / 2);
+    }
+
+    #[test]
+    fn available_root_is_pool_base_minus_root_used() {
+        let mut pool = make_pool();
+        let root = pool.root_dsobj();
+        let root_used = pool.dataset(root).expect("root").dd.dd_used_bytes;
+        // C `dsl_dir_space_available` at the pool root: `quota` is capped
+        // by the pool's adjusted size, so `available = base - used`.
+        assert_eq!(
+            pool.dataset_available(root),
+            pool.pool_available_base() - root_used,
+            "the root's available is the pool base minus its used"
+        );
+        // A quota-less child reports the parent's walk (the
+        // `MIN(parentspace, quota - used)` with the unbounded quota —
+        // the parent's space is the binding side here).
+        pool.create_dataset("a", TXG).expect("a");
+        let a = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        assert_eq!(
+            pool.dataset_available(a),
+            pool.dataset_available(root),
+            "a quota-less child walks up to its parent's space"
+        );
+    }
+
+    #[test]
+    fn child_available_bounded_by_parent_walk() {
+        let mut pool = make_pool();
+        let root = pool.root_dsobj();
+        pool.create_dataset("a", TXG).expect("a");
+        pool.create_dataset("a/b", TXG).expect("a/b");
+        let a = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        let b = pool.dataset_by_name("tank/a/b").expect("a/b").dsobj;
+        let walk = pool
+            .pool_available_base()
+            .saturating_sub(pool.dataset(root).expect("root").dd.dd_used_bytes);
+        // No quota anywhere: the whole chain reports the pool-root walk.
+        assert_eq!(
+            pool.dataset_available(a),
+            walk,
+            "a walks up to the pool base"
+        );
+        assert_eq!(pool.dataset_available(b), walk, "b walks up through a");
+        // A quota on a bounds every level at and below it (C
+        // `dsl_dir_set_quota` → `dd_quota`): b's `parentspace` is a's
+        // bounded space.
+        let q: u64 = 1 << 20;
+        pool.dataset_mut(a).expect("a").dd.dd_quota = q;
+        let a_used = pool.dataset(a).expect("a").dd.dd_used_bytes;
+        assert_eq!(
+            pool.dataset_available(a),
+            q - a_used,
+            "a is capped at quota - used"
+        );
+        assert!(
+            pool.dataset_available(a) < walk,
+            "the quota binds below the pool walk"
+        );
+        assert_eq!(
+            pool.dataset_available(b),
+            pool.dataset_available(a),
+            "b inherits a's bounded space"
+        );
+    }
+
+    #[test]
+    fn reservation_rollup_raises_parent_used_and_caps_available() {
+        use crate::dsl::prop::prop_set_reservation;
+        let mut pool = make_pool();
+        let root = pool.root_dsobj();
+        pool.create_dataset("a", TXG).expect("a");
+        let a = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        let a_used = pool.dataset(a).expect("a").dd.dd_used_bytes;
+        let used0 = pool.dataset(root).expect("root").dd.dd_used_bytes;
+        let avail0 = pool.dataset_available(root);
+        let a_avail0 = pool.dataset_available(a);
+        const HOLD: u64 = 1 << 20;
+
+        prop_set_reservation(&mut pool, a, HOLD, TXG).expect("set 1 MiB");
+
+        // C `dsl_dir_set_reservation_sync_impl`'s delta: `MAX(used, new) -
+        // MAX(used, old)` — the hold covers the used space, so the parent
+        // takes `HOLD - a_used`.
+        let delta = HOLD - a_used;
+        let root_dd = &pool.dataset(root).expect("root").dd;
+        assert_eq!(
+            root_dd.dd_used_bytes,
+            used0 + delta,
+            "the rollup charges the parent's used"
+        );
+        assert_eq!(
+            root_dd.dd_used_breakdown[DD_USED_CHILD_RSRV], delta,
+            "the class is DD_USED_CHILD_RSRV"
+        );
+        // The C `ZFS_DEBUG` sum invariant: `dd_used_bytes == Σ breakdown`.
+        assert_eq!(
+            root_dd.dd_used_bytes,
+            root_dd.dd_used_breakdown.iter().sum::<u64>(),
+            "the breakdown sums to the used space"
+        );
+        assert_eq!(
+            pool.dataset_available(root),
+            avail0 - delta,
+            "the same hold out of the root's available"
+        );
+        // The child's own available is UNCHANGED: its hold's excess over
+        // the used space comes straight back as headroom (C
+        // `dsl_dir_space_available`'s `dd_reserved` branch), exactly
+        // offsetting the rollup.
+        assert_eq!(
+            pool.dataset_available(a),
+            a_avail0,
+            "the child's own hold is headroom, not a loss"
+        );
+        assert_eq!(pool.dataset(a).expect("a").dd.dd_reserved, HOLD);
+
+        // `none` (0) rolls the hold back (C: the negative delta).
+        prop_set_reservation(&mut pool, a, 0, TXG).expect("release");
+        assert_eq!(
+            pool.dataset(root).expect("root").dd.dd_used_bytes,
+            used0,
+            "the release restores the parent's used"
+        );
+        assert_eq!(
+            pool.dataset_available(root),
+            avail0,
+            "the release restores the root's available"
+        );
+        assert_eq!(pool.dataset(a).expect("a").dd.dd_reserved, 0);
+    }
+
+    #[test]
+    fn refreservation_rollup_and_headroom() {
+        use crate::dsl::prop::prop_set_refreservation;
+        let mut pool = make_pool();
+        let root = pool.root_dsobj();
+        pool.create_dataset("a", TXG).expect("a");
+        let a = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        let unique = pool.dataset(a).expect("a").ds.ds_referenced_bytes;
+        let a_used0 = pool.dataset(a).expect("a").dd.dd_used_bytes;
+        let root_used0 = pool.dataset(root).expect("root").dd.dd_used_bytes;
+        let a_avail0 = pool.dataset_available(a);
+        const HOLD: u64 = 1 << 20;
+
+        prop_set_refreservation(&mut pool, a, HOLD, TXG).expect("set 1 MiB");
+
+        // C `dsl_dataset_set_refreservation_sync_impl`'s delta: `MAX(0,
+        // new - unique) - MAX(0, old - unique)` — charged to the
+        // dataset's OWN dir (the `usedrefreserv` class) and rolled up.
+        let delta = (i128::from(HOLD) - i128::from(unique)).max(0) as u64;
+        let a_dd = &pool.dataset(a).expect("a").dd;
+        assert_eq!(
+            a_dd.dd_used_breakdown[DD_USED_REFRSRV], delta,
+            "the class is DD_USED_REFRSRV"
+        );
+        assert_eq!(
+            a_dd.dd_used_bytes,
+            a_used0 + delta,
+            "the hold is charged to the dataset's own used (C usedrefreserv)"
+        );
+        assert_eq!(
+            pool.dataset(root).expect("root").dd.dd_used_bytes,
+            root_used0 + delta,
+            "and rolled up into the parent"
+        );
+        // Net effect on the child's own available: unchanged — the rollup
+        // is exactly offset by the `dsl_get_available` headroom (the
+        // hold's excess over the unique space).
+        assert_eq!(
+            pool.dataset_available(a),
+            a_avail0,
+            "refreservation is headroom, not a loss"
+        );
+
+        // `none` (0) releases: the negative delta unwinds own + parent.
+        prop_set_refreservation(&mut pool, a, 0, TXG).expect("release");
+        assert_eq!(
+            pool.dataset(a).expect("a").dd.dd_used_bytes,
+            a_used0,
+            "the release restores the dataset's used"
+        );
+        assert_eq!(
+            pool.dataset(root).expect("root").dd.dd_used_bytes,
+            root_used0,
+            "and the parent's"
+        );
+    }
+
+    #[test]
+    fn refquota_caps_available() {
+        use crate::dsl::prop::prop_set;
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        let a = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        let walk = pool.dataset_available(a);
+        // C `dsl_get_available`: a non-zero `refquota` caps the available
+        // at `refquota - referenced` (0 once the referenced space reaches
+        // the cap).
+        const CAP: u64 = 1 << 20;
+        prop_set(&mut pool, a, "refquota", DslPropValue::Int(CAP), TXG).expect("set refquota");
+        assert_eq!(
+            pool.dataset_available(a),
+            CAP,
+            "referenced is 0 — the cap is the full refquota"
+        );
+        assert!(
+            pool.dataset_available(a) < walk,
+            "the cap binds below the walk"
+        );
+        // Exhaustion: referenced space past the cap → 0.
+        pool.dataset_mut(a).expect("a").ds.ds_referenced_bytes = CAP + 4096;
+        assert_eq!(
+            pool.dataset_available(a),
+            0,
+            "an exhausted refquota leaves no space"
+        );
+    }
+
+    #[test]
+    fn quota_caps_the_dir_walk() {
+        let mut pool = make_pool();
+        pool.create_dataset("a", TXG).expect("a");
+        let a = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        // Charge used space (C `dsl_dataset_diduse_space`) so the
+        // quota-exhaustion branch is reachable (a fresh dataset's dir is
+        // zero-used).
+        pool.diduse_space(a, 8192);
+        let a_used = pool.dataset(a).expect("a").dd.dd_used_bytes;
+        assert_eq!(a_used, 8192);
+        // C `dsl_dir_set_quota` → `dd_quota`: the dir walk caps the
+        // dataset at `quota - used`.
+        let q: u64 = 1 << 20;
+        pool.dataset_mut(a).expect("a").dd.dd_quota = q;
+        assert_eq!(
+            pool.dataset_available(a),
+            q - a_used,
+            "a quota caps the walk at quota - used"
+        );
+        // C `dsl_dir_space_available`: `used > quota → 0`.
+        pool.dataset_mut(a).expect("a").dd.dd_quota = 4096; // below a_used
+        assert_eq!(
+            pool.dataset_available(a),
+            0,
+            "past the quota, the walk is 0"
+        );
+    }
+
+    #[test]
+    fn reservation_rollup_survives_a_reopen() {
+        use crate::dsl::prop::prop_set_reservation;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        pool.create_dataset("a", TXG).expect("a");
+        let root = pool.root_dsobj();
+        let a = pool.dataset_by_name("tank/a").expect("a").dsobj;
+        prop_set_reservation(&mut pool, a, 1 << 20, TXG).expect("set 1 MiB");
+        let used_held = pool.dataset(root).expect("root").dd.dd_used_bytes;
+        let avail_held = pool.dataset_available(root);
+        let _sb = pool.close();
+        let pool2 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        // The rollup is a dir-record fact (`dd_used_bytes` + the
+        // `DD_USED_CHILD_RSRV` breakdown class), so it survives the
+        // reopen: the root's used and available still reflect the hold.
+        let dd = &pool2.dataset(root).expect("root").dd;
+        assert_eq!(dd.dd_used_bytes, used_held, "the rollup survives a reopen");
+        assert!(
+            dd.dd_used_breakdown[DD_USED_CHILD_RSRV] > 0,
+            "the DD_USED_CHILD_RSRV class carries the hold"
+        );
+        assert_eq!(
+            pool2.dataset_available(root),
+            avail_held,
+            "the available still reflects the hold"
+        );
     }
 }

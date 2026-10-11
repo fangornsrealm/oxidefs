@@ -46,6 +46,7 @@ use alloc::vec::Vec;
 
 use oxidefs_core::{Error, OxideResult, Txg};
 
+use super::abi::{DD_USED_CHILD_RSRV, DD_USED_REFRSRV};
 use super::pool::DslPool;
 
 // ─────────────────────────────────────────────────────────────────────
@@ -716,6 +717,13 @@ pub fn prop_set(
 /// otherwise the C ENOSPC (CLI wording `size is greater than available
 /// space`). `0` (the C `none`) releases the hold.
 ///
+/// The sync phase is C `dsl_dir_set_reservation_sync_impl` (dsl_dir.c:1853):
+/// the value is mirrored into the dir record (`dd_reserved`, which the
+/// `available` display's headroom walk reads), and the delta
+/// `MAX(used, new) - MAX(used, old)` is rolled up into the parent dir's
+/// used space (class `DD_USED_CHILD_RSRV`, propagating up the chain — a
+/// child reservation shows up in the parent's `zfs list USED`).
+///
 /// Runs as a sync task like [`prop_set`]; the value lands in the same
 /// persisted property map (source `local`).
 ///
@@ -744,12 +752,40 @@ pub fn prop_set_reservation(
             Ok(())
         },
         move |pool, value: u64, txg| {
+            // The old hold (for the C rollup delta below).
+            let old = pool
+                .dataset(dsobj)
+                .and_then(|d| d.props.get("reservation").ok())
+                .and_then(|v| match v {
+                    DslPropValue::Int(i) => Some(i),
+                    _ => None,
+                })
+                .unwrap_or(0);
             pool.dataset_mut(dsobj)
                 .expect("dataset exists (checked)")
                 .props
                 .set("reservation", DslPropValue::Int(value))
                 .expect("validated in the check phase");
-            pool.write_dataset(dsobj, txg)
+            // C `dsl_dir_set_reservation_sync_impl`: mirror the hold into
+            // `dd_reserved` and roll the delta up into the parent (C
+            // `dsl_dir_diduse_space_impl`, class `DD_USED_CHILD_RSRV`).
+            let parent_dsobj = pool
+                .dataset(dsobj)
+                .and_then(|d| pool.parent_dataset_of(d).map(|p| p.dsobj));
+            if let Some(ds) = pool.dataset_mut(dsobj) {
+                let used = i128::from(ds.dd.dd_used_bytes);
+                ds.dd.dd_reserved = value;
+                if let Some(parent) = parent_dsobj {
+                    let delta = used.max(i128::from(value)) - used.max(i128::from(old));
+                    pool.dir_diduse_space(parent, DD_USED_CHILD_RSRV, delta as i64);
+                }
+            }
+            // Persist the set record and the rolled-up ancestor dir(s).
+            pool.write_dataset(dsobj, txg)?;
+            for obj in pool.dataset_chain(dsobj).iter().skip(1) {
+                pool.write_dataset(*obj, txg)?;
+            }
+            Ok(())
         },
         value,
         true,
@@ -766,6 +802,15 @@ pub fn prop_set_reservation(
 /// space`). `0` (the C `none`) releases the hold; unlike `quota` / `refquota`,
 /// a literal `0` is accepted (C's value-decode `none`-only gate does not
 /// cover `refreservation`).
+///
+/// The sync phase is C `dsl_dataset_set_refreservation_sync_impl`
+/// (dsl_dataset.c:4598): the delta `MAX(0, new - unique) - MAX(0, old -
+/// unique)` is rolled into the dataset's *own* dir used space (class
+/// `DD_USED_REFRSRV`, propagating up the chain) — so the hold shows up in
+/// the dataset's `zfs list USED` (`usedrefreserv`) and the `available`
+/// display gives its excess over the used space back as headroom (C
+/// `dsl_get_available`), netting to an *unchanged* available when no
+/// `refquota` caps it.
 ///
 /// Runs as a sync task like [`prop_set`]; the value lands in the same
 /// persisted property map (source `local`).
@@ -795,12 +840,35 @@ pub fn prop_set_refreservation(
             Ok(())
         },
         move |pool, value: u64, txg| {
+            // The old hold (for the C rollup delta below).
+            let old = pool
+                .dataset(dsobj)
+                .and_then(|d| d.props.get("refreservation").ok())
+                .and_then(|v| match v {
+                    DslPropValue::Int(i) => Some(i),
+                    _ => None,
+                })
+                .unwrap_or(0);
             pool.dataset_mut(dsobj)
                 .expect("dataset exists (checked)")
                 .props
                 .set("refreservation", DslPropValue::Int(value))
                 .expect("validated in the check phase");
-            pool.write_dataset(dsobj, txg)
+            // C `dsl_dataset_set_refreservation_sync_impl`: roll the delta
+            // into the dataset's own dir used (`DD_USED_REFRSRV`),
+            // propagating up the chain (C `dsl_dir_diduse_space_impl`).
+            let unique = pool
+                .dataset(dsobj)
+                .map(|d| i128::from(d.ds.ds_referenced_bytes))
+                .unwrap_or(0); // MVP proxy for C `ds_unique_bytes`
+            let delta = (i128::from(value) - unique).max(0) - (i128::from(old) - unique).max(0);
+            pool.dir_diduse_space(dsobj, DD_USED_REFRSRV, delta as i64);
+            // Persist the set record and the rolled-up ancestor dir(s).
+            pool.write_dataset(dsobj, txg)?;
+            for obj in pool.dataset_chain(dsobj).iter().skip(1) {
+                pool.write_dataset(*obj, txg)?;
+            }
+            Ok(())
         },
         value,
         true,

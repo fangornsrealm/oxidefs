@@ -805,6 +805,32 @@ Implementation notes:
      `ds_quota` enforcement field has no MVP counterpart (the ZPL budget
      is the `quota` surface; documented divergence) — pinned in D06
      (both backends) + `quota_props.rs`.**
+     **P2.48 (2026-10-11): the `available=` reporting surface (C
+     `dsl_get_available` / `dsl_dir_space_available`) landed — `zfs
+     list AVAIL` / `zfs get available` now reflect the P2.46/P2.47
+     holds: the pool slop floor (`spa_get_slop_space` — HALF THE POOL on
+     small pools, the C-probed `AVAIL ≈ size/2`), the per-dataset dir
+     walk (the `quota`/`dd_quota` cap, pool-adjusted-size-capped at the
+     root, the `dd_reserved` headroom), the `refreservation` headroom
+     over the referenced space, and the `refquota` cap; a
+     `reservation`/`refreservation` set rolls up into the parent's
+     `used` (C `dsl_dir_diduse_space_impl` — `DD_USED_CHILD_RSRV` /
+     `DD_USED_REFRSRV`, the C `ZFS_DEBUG` breakdown-sum invariant kept)
+     while the child's own `available` is unchanged (the headroom
+     exactly offsets the rollup). The write gate `space_available()`
+     stays the **separate** untouched surface (C `reservations_used` vs
+     `dsl_get_available`), and `zfsfs::statfs` stays raw (no dataset
+     context at that layer — documented divergence); the parent lookup
+     is layout-agnostic (`Pool::parent_dataset_of` — the legacy
+     `dd_parent_obj` is the parent's *dataset* object, the C-importable
+     layout the parent's *dir* object). Pinned by the pool.rs unit
+     tests (`slop_floors_at_half_the_pool_on_small_pools`,
+     `reservation_rollup_raises_parent_used_and_caps_available`,
+     `refreservation_rollup_and_headroom`, `refquota_caps_available`,
+     `quota_caps_the_dir_walk`, `reservation_rollup_survives_a_reopen`,
+     …) + `quota_props.rs` `set_reservation_rolls_up_into_parent_used`
+     + the D06 shared `available` pins (relational raw values — the pool
+     geometry differs across backends) + the `get_full` table pins.**
      The SA prerequisite has
      landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and

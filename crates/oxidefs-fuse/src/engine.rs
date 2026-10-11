@@ -1233,8 +1233,9 @@ pub struct DatasetRow {
     pub r#type: String,
     /// Used space (bytes).
     pub used: u64,
-    /// Available pool space (bytes) — rendered `-` on a snapshot row
-    /// (C `zfs list` shows snapshots no availability).
+    /// The space available to this dataset (bytes; C `dsl_get_available`) —
+    /// rendered `-` on a snapshot row (C `zfs list` shows snapshots no
+    /// availability).
     pub available: u64,
     /// Referenced space (bytes).
     pub referenced: u64,
@@ -1260,12 +1261,13 @@ pub fn hidden_dataset_name(name: &str) -> bool {
 }
 
 /// The `zfs list` cells for every dataset in the pool (dsobj order),
-/// with the pool's `available` space in each row. Snapshot rows carry
-/// their own zeros for `usedsnap` / `usedrefreserv` (C renders them as
-/// `-`; the CLI decides the cell from the row's type).
+/// with the dataset's own `available` space per row (C `dsl_get_available`:
+/// the dir walk up the parent chain, the `refreservation` headroom, and the
+/// `refquota` cap — a reservation hold shows up as less available). Snapshot
+/// rows carry their own zeros for `usedsnap` / `usedrefreserv` (C renders
+/// them as `-`; the CLI decides the cell from the row's type).
 #[must_use]
 pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
-    let avail = pool.pool.space_available();
     let pool_name = pool.name.clone();
     pool.pool
         .datasets()
@@ -1276,7 +1278,7 @@ pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
                 name: ds.name.clone(),
                 r#type: ds.prop_type().to_string(),
                 used: ds.prop_used(),
-                available: avail,
+                available: pool.pool.dataset_available(ds.dsobj),
                 referenced: ds.prop_refer(),
                 usedsnap: if is_snap { 0 } else { ds.prop_usedsnap() },
                 usedrefreserv: if is_snap { 0 } else { ds.prop_usedrefreserv() },
@@ -1415,8 +1417,10 @@ fn resolve_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<DslProp
         "usedsnap" => Ok(DslPropValue::Int(ds.prop_usedsnap())),
         "usedrefreserv" => Ok(DslPropValue::Int(ds.prop_usedrefreserv())),
         "usedchild" => Ok(DslPropValue::Int(ds.prop_usedchild())),
-        // `available` is the pool's allocatable space (C `zfs get available`).
-        "available" => Ok(DslPropValue::Int(pool.pool.space_available())),
+        // `available` is the dataset's own C `dsl_get_available` (the dir
+        // walk + `refreservation` headroom − the `refquota` cap), not a
+        // pool-wide figure.
+        "available" => Ok(DslPropValue::Int(pool.pool.dataset_available(ds.dsobj))),
         // No resumable-receive token yet (C `get_receive_resume_token` → `-`).
         "receive_resume_token" => Ok(DslPropValue::Str("-".to_string())),
         other => ds.props.get(other),

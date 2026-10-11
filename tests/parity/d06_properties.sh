@@ -14,6 +14,12 @@
 # `dsl_dataset_set_refquota` / `dsl_dataset_set_refreservation`) join the
 # shared surface — the same nicenum render and C set-gate wordings, pinned
 # byte-identically on both backends.
+#
+# P2.48: the `available=` reporting surface (C `dsl_get_available` /
+# `dsl_dir_space_available`) — the pool geometry differs across backends
+# (C's 48M loop vs the oxide 64M file), so absolute AVAIL byte pins are
+# impossible: these are RELATIONAL raw-value pins (`-p` on the zfs branch
+# for C's literal render; the oxide engine always renders literals).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # The `reservation` pins (P2.46, both backends byte-identical): the set is
@@ -103,6 +109,145 @@ shared_refquota_pins() {
     assert_eq "refquota source (none roundtrip)" "local" "$OUT"
 }
 
+# Raw-value reads for the `available=` pins (C `-p` for the literal form;
+# the oxide engine always renders literals). Defined here, called after the
+# branch set `SUDO` / `OFS`. `run_cmd` stashes the output in `$OUT` (a global
+# the caller may clobber), so each helper prints it for command substitution.
+get_avail() {
+    if [ "$BACKEND" = zfs ]; then
+        run_cmd "${SUDO[@]}" zfs get -p -H -o value available "$1"
+    else
+        run_cmd "$OFS" get -H -o value available "$1"
+    fi
+    printf '%s\n' "$OUT"
+}
+
+get_used() {
+    if [ "$BACKEND" = zfs ]; then
+        run_cmd "${SUDO[@]}" zfs get -p -H -o value used "$1"
+    else
+        run_cmd "$OFS" get -H -o value used "$1"
+    fi
+    printf '%s\n' "$OUT"
+}
+
+# nrel <label> <a> <op> <b> — relational numeric comparison (lib.sh's
+# assert_* are exact-text; the P2.48 pins are relational by design).
+# The single-bracket `test` takes `A OP B` and knows only the named
+# integer operators, so dispatch explicitly (the `=` arm is string
+# equality — fine on both sides, which are always decimal here).
+nrel() {
+    local label="$1" a="$2" op="$3" b="$4" result=1
+    case "$op" in
+        =)  [ "$a" = "$b" ] && result=0 ;;
+        !=) [ "$a" != "$b" ] && result=0 ;;
+        "<")  [ "$a" -lt "$b" ] && result=0 ;;
+        "<=") [ "$a" -le "$b" ] && result=0 ;;
+        ">")  [ "$a" -gt "$b" ] && result=0 ;;
+        ">=") [ "$a" -ge "$b" ] && result=0 ;;
+        *)  fail "nrel: unknown operator '$op'" ;;
+    esac
+    if [ "$result" -eq 0 ]; then
+        ok "$label"
+    else
+        fail "$label: [$op] $a [$b] is false"
+    fi
+}
+
+# The `available=` reporting pins (P2.48, C `dsl_get_available` /
+# `dsl_dir_space_available`): a reservation rolls up into the parent's used
+# (the root's used rises and its available falls by the SAME delta, `none`
+# releases the hold); a refreservation is headroom (the child's available is
+# unchanged); a refquota caps the available below the walk. All holds are
+# released before the section ends (the pool is shared across D01–D11/S/X).
+#
+# The restore checks are BOUNDED, not byte-exact: C settles the dnode
+# overhead of a cleared property over the following txgs (live-probed
+# residual ≤ 3072 B — small multiples of the 512 B dnode, clearing after an
+# unpredictable number of roundtrips — `zfs_delayed_free` slack), while the
+# oxide engine restores exactly (the bound then holds trivially). The hold
+# itself (the MiB-scale delta) is always pinned exactly by the relational
+# checks.
+shared_available_pins() {
+    local used0 avail0 used1 avail1 delta child0 child1 walk q4 q1
+    local SLACK=65536 # C dnode-settlement slack (observed ≤ 3072 B)
+
+    # (1) The reservation rollup (C `dsl_dir_set_reservation_sync_impl`):
+    # `delta = MAX(used, new) - MAX(used, old)` charged to the root's used
+    # (`DD_USED_CHILD_RSRV`), the root's available down by the same delta.
+    used0="$(get_used "$POOL")"
+    avail0="$(get_avail "$POOL")"
+    run_cmd "$@" set reservation=4m "$POOL/data"
+    assert_rc 0 "$RC" "set reservation=4m (rollup)"
+    used1="$(get_used "$POOL")"
+    avail1="$(get_avail "$POOL")"
+    nrel "the rollup raises the root's used" "$used1" ">" "$used0"
+    nrel "the rollup lowers the root's available" "$avail1" "<" "$avail0"
+    delta=$((used1 - used0))
+    nrel "the used rise == the available fall (within dnode slack)" \
+        "$delta" "<=" "$((avail0 - avail1 + SLACK))"
+    nrel "the used rise == the available fall (within dnode slack)" \
+        "$delta" ">=" "$((avail0 - avail1 - SLACK))"
+    nrel "the rollup is at most the 4 MiB hold" "$delta" "<=" 4194304
+    nrel "the rollup is above 0" "$delta" ">" 0
+    run_cmd "$@" set reservation=none "$POOL/data"
+    assert_rc 0 "$RC" "set reservation=none (rollup release)"
+    used1="$(get_used "$POOL")"
+    avail1="$(get_avail "$POOL")"
+    nrel "the release restores the root's used (within dnode slack)" \
+        "$used1" "<=" "$((used0 + SLACK))"
+    nrel "the release does not shrink the root's used past baseline" \
+        "$used1" ">=" "$((used0 - SLACK))"
+    nrel "the release restores the root's available (within dnode slack)" \
+        "$avail1" ">=" "$((avail0 - SLACK))"
+    nrel "the release does not grow the root's available past baseline" \
+        "$avail1" "<=" "$((avail0 + SLACK))"
+
+    # (2) The refreservation is headroom (C
+    # `dsl_dataset_set_refreservation`): its rollup into the root's used is
+    # exactly offset by the `dsl_get_available` headroom, so the child's
+    # available is unchanged (within the dnode slack on C).
+    child0="$(get_avail "$POOL/data")"
+    run_cmd "$@" set refreservation=4m "$POOL/data"
+    assert_rc 0 "$RC" "set refreservation=4m (headroom)"
+    child1="$(get_avail "$POOL/data")"
+    nrel "the refreservation is headroom, not a loss (within dnode slack)" \
+        "$child1" ">=" "$((child0 - SLACK))"
+    nrel "the refreservation headroom covers the rollup (within dnode slack)" \
+        "$child1" "<=" "$((child0 + SLACK))"
+    run_cmd "$@" set refreservation=none "$POOL/data"
+    assert_rc 0 "$RC" "set refreservation=none (headroom release)"
+    child1="$(get_avail "$POOL/data")"
+    nrel "the release restores the child's available (within dnode slack)" \
+        "$child1" ">=" "$((child0 - SLACK))"
+    nrel "the release does not shrink the child's available" \
+        "$child1" "<=" "$((child0 + SLACK))"
+
+    # (3) The refquota caps the available (C `dsl_get_available`'s refquota
+    # branch: `min(walk, refquota - referenced)`); a tighter cap is
+    # strictly smaller; `none` restores the walk.
+    walk="$(get_avail "$POOL/data")"
+    run_cmd "$@" set refquota=4m "$POOL/data"
+    assert_rc 0 "$RC" "set refquota=4m (cap)"
+    q4="$(get_avail "$POOL/data")"
+    nrel "the cap binds below the walk" "$q4" "<" "$walk"
+    nrel "the cap is within the 4 MiB refquota" "$q4" "<=" 4194304
+    nrel "the cap is above 0" "$q4" ">" 0
+    run_cmd "$@" set refquota=1m "$POOL/data"
+    assert_rc 0 "$RC" "set refquota=1m (tighter cap)"
+    q1="$(get_avail "$POOL/data")"
+    nrel "the tighter cap is strictly smaller" "$q1" "<" "$q4"
+    nrel "the tighter cap is within the 1 MiB refquota" "$q1" "<=" 1048576
+    nrel "the tighter cap is above 0" "$q1" ">" 0
+    run_cmd "$@" set refquota=none "$POOL/data"
+    assert_rc 0 "$RC" "set refquota=none (cap release)"
+    q1="$(get_avail "$POOL/data")"
+    nrel "the release restores the child's available (within dnode slack)" \
+        "$q1" ">=" "$((walk - SLACK))"
+    nrel "the release does not shrink the child's available" \
+        "$q1" "<=" "$((walk + SLACK))"
+}
+
 if [ "$BACKEND" = zfs ]; then
     SUDO=( $SUDO_CMD )
     printf 'D06 [zfs]\n'
@@ -140,6 +285,7 @@ if [ "$BACKEND" = zfs ]; then
     shared_reservation_pins "${SUDO[@]}" zfs
     shared_refreservation_pins "${SUDO[@]}" zfs
     shared_refquota_pins "${SUDO[@]}" zfs
+    shared_available_pins "${SUDO[@]}" zfs
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
     printf 'D06 [oxide]\n'
@@ -171,6 +317,7 @@ elif [ "$BACKEND" = oxide ]; then
     shared_reservation_pins "$OFS"
     shared_refreservation_pins "$OFS"
     shared_refquota_pins "$OFS"
+    shared_available_pins "$OFS"
 else
     fail "D06: unknown BACKEND $BACKEND"
 fi

@@ -16,6 +16,11 @@
 //! `dsl_dataset_set_refreservation`): the same set-gate wordings and
 //! C-style `none`/nicenum render, stored in their own records (a `refquota`
 //! set leaves `quota` untouched, and vice versa).
+//!
+//! P2.48: the `available=` reporting surface — a child's `reservation`
+//! rolls up into the parent's `used` (C `dsl_dir_set_reservation_sync_impl`
+//! → `dsl_dir_diduse_space_impl`), so the root's `USED` rises and `AVAIL`
+//! falls by the same delta, and `none` restores both.
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -350,6 +355,86 @@ fn set_reservation_roundtrip() {
         &["set", "reservation=abc"],
         255,
         "cannot set property for 'tank/data': bad numeric value 'abc'",
+    );
+}
+
+#[test]
+fn set_reservation_rolls_up_into_parent_used() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_resrollup")
+        .tempdir()
+        .expect("tempdir");
+    let dir = dir.path();
+    make_dataset(dir);
+
+    // `get -H -o value <prop> <ds>` as a raw u64 (the MVP renders the
+    // literal form — the C `-p` is a no-op here).
+    let value = |prop: &str, ds: &str| -> u64 {
+        let args: Vec<&str> = ["get", "-H", "-o", "value", prop, ds].into_iter().collect();
+        let out = ofs(dir, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected rc 0 for `ofs {args:?}`; stderr: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("stdout of `ofs {args:?}` is not a number: {e}"))
+    };
+
+    // Baseline: the root's used + available (raw bytes).
+    let root_used0 = value("used", "tank");
+    let root_avail0 = value("available", "tank");
+
+    // A reservation on the child is a pool-space hold: C
+    // `dsl_dir_set_reservation_sync_impl` rolls the delta
+    // `MAX(used, new) - MAX(used, old)` into the parent's used (class
+    // `DD_USED_CHILD_RSRV`), so the root's `USED` rises and its `AVAIL`
+    // falls by the SAME delta (the hold covers the child's used space —
+    // the delta is at most the 1 MiB hold, above 0).
+    expect_success(
+        &ofs(dir, &["set", "reservation=1m", "tank/data"]),
+        &["set", "reservation=1m"],
+    );
+    let root_used1 = value("used", "tank");
+    let root_avail1 = value("available", "tank");
+    assert!(
+        root_used1 > root_used0,
+        "the child's hold charges the root's used: {root_used0} → {root_used1}"
+    );
+    assert!(
+        root_avail1 < root_avail0,
+        "the same hold leaves the root's available: {root_avail0} → {root_avail1}"
+    );
+    assert_eq!(
+        root_used1 - root_used0,
+        root_avail0 - root_avail1,
+        "the used rise and the available fall are the same delta"
+    );
+    // The hold covers the child's used space, so the delta is at most the
+    // full 1 MiB hold (and above 0).
+    let delta = root_used1 - root_used0;
+    assert!(
+        delta > 0 && delta <= (1 << 20),
+        "the delta is within (0, the 1 MiB hold]"
+    );
+
+    // `none` unwinds the rollup exactly (C: the negative delta).
+    expect_success(
+        &ofs(dir, &["set", "reservation=none", "tank/data"]),
+        &["set", "reservation=none"],
+    );
+    assert_eq!(
+        value("used", "tank"),
+        root_used0,
+        "the release restores the root's used"
+    );
+    assert_eq!(
+        value("available", "tank"),
+        root_avail0,
+        "the release restores the root's available"
     );
 }
 
