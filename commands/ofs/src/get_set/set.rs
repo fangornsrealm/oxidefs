@@ -33,28 +33,114 @@ pub fn run(args: &SetArgs) -> Result<()> {
     // missing pool/dataset is a `cannot open` path (exit 1), so it precedes
     // the value and property gates.
     let mut pool = open_pool(&args.dataset, "set property for");
+    // C `zfs set reservation=` (C `dsl_dataset_set_reservation`): the
+    // guaranteed minimum the pool keeps free for the dataset. `"none"`
+    // clears the hold (0); a value past the pool's available space is the C
+    // ENOSPC (`size is greater than available space`, exit 255).
+    if args.prop == "reservation" {
+        let value: u64 = if args.raw.trim() == "none" {
+            0
+        } else {
+            match parse_size("reservation", &args.raw) {
+                Ok(v) => v,
+                Err(_) => {
+                    let (code, msg) = set_error(
+                        &args.dataset,
+                        "reservation",
+                        &args.raw,
+                        &Error::InvalidArgument,
+                    );
+                    eprintln!("{msg}");
+                    std::process::exit(code);
+                }
+            }
+        };
+        if let Err(e) = pool.set_reservation(&args.dataset, value, Txg::MINIMUM) {
+            let (code, msg) = match &e {
+                Error::NoSpaceLeft => (
+                    255,
+                    format!(
+                        "cannot set property for '{}': size is greater than available space",
+                        args.dataset
+                    ),
+                ),
+                other => set_error(&args.dataset, "reservation", &args.raw, other),
+            };
+            eprintln!("{msg}");
+            std::process::exit(code);
+        }
+        // C `zfs set`: silent on success.
+        return Ok(());
+    }
     // Build the typed value from the registry kind (C `zfs set` parses the
     // value against the property's type before the DSL gate). A bad numeric
     // value is the C `bad numeric value '<raw>'` wording (exit 255).
     let value = match prop_desc(&args.prop) {
-        Some(desc) if desc.kind == DslPropKind::Int => match parse_size(&args.prop, &args.raw) {
-            Ok(v) => DslPropValue::Int(v),
-            Err(_) => {
-                let (code, msg) = set_error(
-                    &args.dataset,
-                    &args.prop,
-                    &args.raw,
-                    &Error::InvalidArgument,
-                );
-                eprintln!("{msg}");
-                std::process::exit(code);
+        Some(desc) if desc.kind == DslPropKind::Int => {
+            // C `zfs set quota=`: `"none"` clears the budget (0).
+            if args.prop == "quota" && args.raw.trim() == "none" {
+                DslPropValue::Int(0)
+            } else {
+                match parse_size(&args.prop, &args.raw) {
+                    Ok(v) => DslPropValue::Int(v),
+                    Err(_) => {
+                        let (code, msg) = set_error(
+                            &args.dataset,
+                            &args.prop,
+                            &args.raw,
+                            &Error::InvalidArgument,
+                        );
+                        eprintln!("{msg}");
+                        std::process::exit(code);
+                    }
+                }
             }
-        },
+        }
         Some(desc) if desc.kind == DslPropKind::Str => DslPropValue::Str(args.raw.clone()),
         // Derived and unknown carry a placeholder value; the DSL rejects
         // them (read-only / `invalid property`) with the C wording below.
         _ => DslPropValue::Str(args.raw.clone()),
     };
+    // C `zfs set quota=` (C `libzfs_util.c`'s property-value decode): a
+    // parsed value of 0 is rejected for `quota` — only the string `none`
+    // clears the budget (`use 'none' to disable quota/refquota`, exit 255;
+    // `reservation=0` is NOT in C's gate and is accepted).
+    if args.prop == "quota" {
+        if let DslPropValue::Int(0) = &value {
+            if args.raw.trim() != "none" {
+                eprintln!(
+                    "cannot set property for '{}': use 'none' to disable quota/refquota",
+                    args.dataset
+                );
+                std::process::exit(255);
+            }
+        }
+    }
+    // C `zfs set quota=` (C `dsl_dataset_set_refquota_check`): a non-zero
+    // quota below the dataset's used space is the C ENOSPC (`size is less
+    // than current used or reserved space`, exit 255) — `newval == 0`
+    // (clearing via `none`) bypasses the gate unconditionally. A dataset
+    // with no ZPL vdev (a raw volume) carries no used space, so the gate is
+    // a no-op (as the ZPL mirror below).
+    if args.prop == "quota" {
+        if let DslPropValue::Int(value) = &value {
+            if let Ok(zfs) = oxidefs_fuse::engine::zpl_mount(
+                &oxidefs_fuse::engine::default_root(),
+                &args.dataset,
+                Txg::MINIMUM,
+            ) {
+                if let Ok(used) = zfs.dataset_used(Txg::MINIMUM) {
+                    if *value != 0 && *value < used {
+                        eprintln!(
+                            "cannot set property for '{}': size is less than current used or reserved space",
+                            args.dataset
+                        );
+                        std::process::exit(255);
+                    }
+                }
+            }
+        }
+    }
     // For the plain `quota` property, remember the numeric budget now (before
     // the typed value is moved into the DSL set) so the ZPL mirror below can
     // use it — the DSL record is the property-of-record surface (C `zfs get

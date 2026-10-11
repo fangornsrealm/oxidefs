@@ -1235,8 +1235,10 @@ impl Zfs {
     /// the saturating sum of every live znode's logical size — the same
     /// coherent read-only projection [`Self::owner_usage`] makes per owner,
     /// minus the owner filter. The quota-table object is not a znode and is
-    /// excluded.
-    fn dataset_used(&self, txg: Txg) -> OxideResult<u64> {
+    /// excluded. The CLI's `zfs set quota=` gate uses it (C: a quota below
+    /// the used space is the `size is less than current used or reserved
+    /// space` ENOSPC).
+    pub fn dataset_used(&self, txg: Txg) -> OxideResult<u64> {
         let c = &self.inner;
         let first = ZFS_FIRST_ZOID;
         let last = c.header.next_zoid;

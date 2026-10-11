@@ -5,6 +5,11 @@
 //! semantics): the set → get round-trip, the C `zfs set` gate wordings
 //! (readonly / invalid owner / project ENOTSUP / bad value — all rc 255),
 //! and the C `zfs get` fetch-failure row (`-` / `-`).
+//!
+//! P2.46: the dataset `reservation=` (pool-space hold with the C ENOSPC
+//! set-gate, C-style `none`/nicenum render) and the plain-`quota` set gates
+//! (`quota=0` refused — only `none` clears; a non-zero quota below the
+//! used space refused) on the same C-wording surface.
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -226,15 +231,183 @@ fn set_get_dataset_quota_roundtrip() {
         "local\n",
     );
 
-    // `quota=0` clears it: the DSL record reverts to the default (0).
-    expect_success(
+    // A literal `0` is refused (C's value-decode gate: only the string
+    // `none` clears the budget — `use 'none' to disable quota/refquota`,
+    // rc 255).
+    expect_fail(
         &ofs(dir, &["set", "quota=0", "tank/data"]),
         &["set", "quota=0"],
+        255,
+        "cannot set property for 'tank/data': use 'none' to disable quota/refquota",
+    );
+
+    // `quota=none` clears it: the DSL record carries 0 (rendered raw, the
+    // get_full `quota  0  default` pin's non-zero sibling) and the source
+    // stays `local` (C-probed: the set-none writes a local 0 record).
+    expect_success(
+        &ofs(dir, &["set", "quota=none", "tank/data"]),
+        &["set", "quota=none"],
     );
     expect_value(
         &ofs(dir, &["get", "-H", "-o", "value", "quota", "tank/data"]),
         &["get", "quota"],
         "0\n",
+    );
+    expect_value(
+        &ofs(dir, &["get", "-H", "-o", "source", "quota", "tank/data"]),
+        &["get", "quota"],
+        "local\n",
+    );
+}
+
+#[test]
+fn set_reservation_roundtrip() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_reservation")
+        .tempdir()
+        .expect("tempdir");
+    let dir = dir.path();
+    make_dataset(dir);
+
+    // `reservation` is the pool-space hold (C `dsl_dataset_set_reservation`):
+    // set is silent, the value renders C-style nicenum (`1M`), source
+    // `local` (unlike the raw-rendered `quota` Int — a deliberate divergence).
+    expect_success(
+        &ofs(dir, &["set", "reservation=1m", "tank/data"]),
+        &["set", "reservation=1m"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "reservation", "tank/data"],
+        ),
+        &["get", "reservation"],
+        "1M\n",
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "source", "reservation", "tank/data"],
+        ),
+        &["get", "reservation"],
+        "local\n",
+    );
+
+    // A hold past the pool's available space is the C ENOSPC (rc 255) —
+    // the 8 MiB vdev leaves no room for 999 MiB.
+    expect_fail(
+        &ofs(dir, &["set", "reservation=999m", "tank/data"]),
+        &["set", "reservation=999m"],
+        255,
+        "cannot set property for 'tank/data': size is greater than available space",
+    );
+
+    // `none` releases the hold (value back to `none`, source stays `local`);
+    // a literal `0` is also accepted (C's quota-0 gate does not cover
+    // `reservation`) and renders `none`.
+    expect_success(
+        &ofs(dir, &["set", "reservation=none", "tank/data"]),
+        &["set", "reservation=none"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "reservation", "tank/data"],
+        ),
+        &["get", "reservation"],
+        "none\n",
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "source", "reservation", "tank/data"],
+        ),
+        &["get", "reservation"],
+        "local\n",
+    );
+    expect_success(
+        &ofs(dir, &["set", "reservation=0", "tank/data"]),
+        &["set", "reservation=0"],
+    );
+    expect_value(
+        &ofs(
+            dir,
+            &["get", "-H", "-o", "value", "reservation", "tank/data"],
+        ),
+        &["get", "reservation"],
+        "none\n",
+    );
+
+    // Bad numeric value → the C `zfs set` wording (rc 255).
+    expect_fail(
+        &ofs(dir, &["set", "reservation=abc", "tank/data"]),
+        &["set", "reservation=abc"],
+        255,
+        "cannot set property for 'tank/data': bad numeric value 'abc'",
+    );
+}
+
+#[test]
+fn set_quota_below_used_gate() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_quota_below_used")
+        .tempdir()
+        .expect("tempdir");
+    let dir = dir.path();
+    make_dataset(dir);
+
+    // A 1 MiB file (the ZPL's used space) so a 1 KiB budget is below used.
+    let payload = dir.join("payload-1m.bin");
+    std::fs::write(&payload, vec![0u8; 1 << 20]).expect("write payload");
+    expect_success(
+        &ofs(dir, &["fs", "create", "tank/data", "f1k"]),
+        &["fs", "create", "tank/data", "f1k"],
+    );
+    expect_success(
+        &ofs(
+            dir,
+            &[
+                "fs",
+                "write",
+                "tank/data",
+                "f1k",
+                "--file",
+                payload.to_str().unwrap(),
+            ],
+        ),
+        &["fs", "write", "tank/data", "f1k"],
+    );
+
+    // A non-zero quota below the used space is the C ENOSPC (rc 255, C
+    // `dsl_dataset_set_refquota_check`).
+    expect_fail(
+        &ofs(dir, &["set", "quota=1k", "tank/data"]),
+        &["set", "quota=1k"],
+        255,
+        "cannot set property for 'tank/data': size is less than current used or reserved space",
+    );
+
+    // `none` bypasses the gate (C: `newval == 0` returns 0 ahead of the
+    // check) and clears the budget.
+    expect_success(
+        &ofs(dir, &["set", "quota=none", "tank/data"]),
+        &["set", "quota=none"],
+    );
+
+    // A non-zero budget above the used space is accepted.
+    expect_success(
+        &ofs(dir, &["set", "quota=1G", "tank/data"]),
+        &["set", "quota=1G"],
+    );
+    expect_value(
+        &ofs(dir, &["get", "-H", "-o", "value", "quota", "tank/data"]),
+        &["get", "quota"],
+        "1073741824\n",
+    );
+    // Release (C's gate order: only `none` clears).
+    expect_success(
+        &ofs(dir, &["set", "quota=none", "tank/data"]),
+        &["set", "quota=none"],
     );
 }
 

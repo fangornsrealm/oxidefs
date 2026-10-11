@@ -4307,10 +4307,31 @@ impl DslPool {
     }
 
     /// Space a new write may still use (C `dsl_pool_space_available`): the
-    /// free space, minus the dirty (sync-pending) portion.
+    /// free space, minus the dirty (sync-pending) portion, and minus the
+    /// datasets' `reservation` holds (C `dsl_dataset_set_reservation` — a
+    /// reservation stays charged against the pool's available space until
+    /// it is lowered, so `zfs set reservation=X` over the available space
+    /// is the C ENOSPC gate).
     #[must_use]
     pub fn space_available(&self) -> u64 {
-        self.sb.free_space().saturating_sub(self.dirty_space)
+        self.sb
+            .free_space()
+            .saturating_sub(self.dirty_space)
+            .saturating_sub(self.reservations_used())
+    }
+
+    /// The sum of the datasets' `reservation` properties (C
+    /// `dsl_dataset_space_reservation` across the pool): the guaranteed
+    /// minimum the pool keeps free for those datasets.
+    #[must_use]
+    pub fn reservations_used(&self) -> u64 {
+        self.datasets
+            .values()
+            .filter_map(|ds| match ds.props.get("reservation") {
+                Ok(DslPropValue::Int(v)) => Some(v),
+                _ => None,
+            })
+            .sum()
     }
 
     /// `dsl_dataset_willuse_space` — would `delta` bytes fit for `dsobj`?
@@ -7952,5 +7973,83 @@ mod tests {
         assert_eq!(new_snap.dsobj, snap_dsobj);
         assert_eq!(new_snap.name, "tank/a-clone@s1");
         assert_eq!(new_snap.dd.dd_clones, 1);
+    }
+
+    // -- dataset `reservation` (C `dsl_dataset_set_reservation`) ---------
+
+    #[test]
+    fn dataset_reservation_holds_pool_space() {
+        use crate::dsl::prop::prop_set_reservation;
+        let mut pool = make_pool();
+        pool.create_dataset("data2", TXG).expect("create the child");
+        let dsobj = pool.dataset_by_name("tank/data2").expect("dataset").dsobj;
+        let avail0 = pool.space_available();
+        // C `dsl_dataset_set_reservation`: the reservation stays charged
+        // against the pool's available space.
+        prop_set_reservation(&mut pool, dsobj, 1 << 20, TXG).expect("set 1 MiB");
+        assert_eq!(pool.reservations_used(), 1 << 20);
+        assert_eq!(pool.space_available(), avail0 - (1 << 20));
+        // The C ENOSPC gate: a value past the available space is refused
+        // (the old hold is already charged, so a raise needs the delta).
+        let over = pool.space_available() + (1 << 20);
+        assert!(
+            matches!(
+                prop_set_reservation(&mut pool, dsobj, over, TXG),
+                Err(Error::NoSpaceLeft)
+            ),
+            "a reservation the pool cannot hold is refused"
+        );
+        // The record is stored locally (C `zfs get reservation` → `local`).
+        let ds = pool.dataset(dsobj).expect("dataset");
+        assert_eq!(
+            ds.props.get("reservation").expect("reservation"),
+            DslPropValue::Int(1 << 20)
+        );
+        assert!(matches!(
+            ds.props.record("reservation").expect("record").source,
+            crate::dsl::prop::DslPropSource::Local
+        ));
+        // The C `none` (0) releases the hold back to the pool.
+        prop_set_reservation(&mut pool, dsobj, 0, TXG).expect("release");
+        assert_eq!(pool.reservations_used(), 0);
+        assert_eq!(pool.space_available(), avail0);
+    }
+
+    #[test]
+    fn dataset_reservation_survives_a_reopen() {
+        use crate::dsl::prop::prop_set_reservation;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        pool.create_dataset("data2", TXG).expect("create the child");
+        let dsobj = pool.dataset_by_name("tank/data2").expect("dataset").dsobj;
+        prop_set_reservation(&mut pool, dsobj, 1 << 20, TXG).expect("set 1 MiB");
+        let avail_held = pool.space_available();
+        let _sb = pool.close();
+        let pool2 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        let ds2 = pool2
+            .dataset_by_name("tank/data2")
+            .expect("the dataset survives a reopen");
+        assert_eq!(ds2.dsobj, dsobj);
+        assert_eq!(
+            ds2.props.get("reservation").expect("reservation"),
+            DslPropValue::Int(1 << 20)
+        );
+        // The hold is charged on the reopened pool too (C: the reservation
+        // is a durable dnode field, not a process-local hold).
+        assert_eq!(pool2.reservations_used(), 1 << 20);
+        assert_eq!(pool2.space_available(), avail_held);
     }
 }

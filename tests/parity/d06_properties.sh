@@ -5,7 +5,40 @@
 # are the byte-parity surface; the engine renders integers literally, which is
 # C `zfs get` with `-p` (so the zfs branch pins `-p`, the oxide branch is
 # always-literal and needs no flag).
+#
+# P2.46: the `reservation=` pool-space hold is pinned on the shared surface
+# too — it renders C-style nicenum (`none`/`1M`) on BOTH backends (unlike
+# `recordsize`), so no `-p` flag is needed anywhere in that block.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+# The `reservation` pins (P2.46, both backends byte-identical): the set is
+# silent, the value renders nicenum (`1M`) with source `local`, a hold past
+# the pool's available space is the C ENOSPC wording (rc 255), and `none`
+# releases it back to `none` (source stays `local` — C-probed). The hold is
+# released before the section ends (the pool is shared across D01–D11/S/X).
+shared_reservation_pins() {
+    run_cmd "$@" set reservation=1m "$POOL/data"
+    assert_rc 0 "$RC" "set reservation=1m"
+    assert_eq "set is silent" "" "$OUT"
+    run_cmd "$@" get -H -o value reservation "$POOL/data"
+    assert_rc 0 "$RC" "get reservation"
+    assert_eq "reservation value (parity)" "1M" "$OUT"
+    run_cmd "$@" get -H -o source reservation "$POOL/data"
+    assert_eq "reservation source (parity)" "local" "$OUT"
+
+    run_cmd "$@" set reservation=999999m "$POOL/data"
+    assert_rc 255 "$RC" "set reservation over-available refused"
+    assert_eq "ENOSPC error text (parity)" \
+        "cannot set property for '$POOL/data': size is greater than available space" "$ERR"
+    assert_eq "error has empty stdout" "" "$OUT"
+
+    run_cmd "$@" set reservation=none "$POOL/data"
+    assert_rc 0 "$RC" "set reservation=none (release)"
+    run_cmd "$@" get -H -o value reservation "$POOL/data"
+    assert_eq "reservation value (none roundtrip)" "none" "$OUT"
+    run_cmd "$@" get -H -o source reservation "$POOL/data"
+    assert_eq "reservation source (none roundtrip)" "local" "$OUT"
+}
 
 if [ "$BACKEND" = zfs ]; then
     SUDO=( $SUDO_CMD )
@@ -40,6 +73,8 @@ if [ "$BACKEND" = zfs ]; then
     assert_rc 255 "$RC" "set used (readonly) refused"
     assert_eq "readonly error text (C parity)" \
         "cannot set property for '$POOL/data': 'used' is readonly" "$ERR"
+
+    shared_reservation_pins "${SUDO[@]}" zfs
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
     printf 'D06 [oxide]\n'
@@ -67,6 +102,8 @@ elif [ "$BACKEND" = oxide ]; then
     assert_rc 255 "$RC" "set used (readonly) refused"
     assert_eq "readonly error text (C parity)" \
         "cannot set property for '$POOL/data': 'used' is readonly" "$ERR"
+
+    shared_reservation_pins "$OFS"
 else
     fail "D06: unknown BACKEND $BACKEND"
 fi

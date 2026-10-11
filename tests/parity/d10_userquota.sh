@@ -40,7 +40,13 @@
 #                on this dataset" (the engine has no project-quota family),
 #                `get` renders '-'.
 #
-# Both backends run the SAME (a) pins byte-for-byte; (b)/(c) are pinned
+#   (d) THE QUOTA-SET GATES (P2.46, shared surface):
+#         set  quota=1k  (the 1 MiB file(s) above make used > 1k) → rc 255
+#                        "size is less than current used or reserved space"
+#              quota=none  → rc 0 (only `none` clears — C refuses a literal
+#                            `0` with "use 'none' to disable quota/refquota")
+#
+# Both backends run the SAME (a)/(d) pins byte-for-byte; (b)/(c) are pinned
 # per branch. uid/gid 1000 are the shared identifiers; on the zfs branch
 # the files are written as those credentials via `runuser` (the oracle's
 # quota used counter follows the writing credentials), and the NAME column
@@ -247,6 +253,20 @@ if [ "$BACKEND" = zfs ]; then
 
     shared_error_surface "${Z[@]}"
 
+    # P2.46 quota-set gate (shared surface): the two 1 MiB files above make
+    # the dataset's used space > 1k, so the budget is refused (C
+    # `dsl_dataset_set_refquota_check`'s ENOSPC). Only `none` clears it
+    # (C refuses a literal `0`) — released for the later space-sensitive
+    # sections.
+    run_cmd "${Z[@]}" set quota=1k "$POOL/data"
+    assert_rc 255 "$RC" "set quota below used refused"
+    assert_eq "below-used error text (parity)" \
+        "cannot set property for '$POOL/data': size is less than current used or reserved space" "$ERR"
+    assert_eq "error has empty stdout" "" "$OUT"
+    run_cmd "${Z[@]}" set quota=none "$POOL/data"
+    assert_rc 0 "$RC" "set quota=none (clear)"
+    assert_eq "set is silent" "" "$OUT"
+
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
 
@@ -322,6 +342,19 @@ elif [ "$BACKEND" = oxide ]; then
     assert_eq "projid value" "42" "$OUT"
 
     shared_error_surface "$OFS"
+
+    # P2.46 quota-set gate (shared surface): f1k's 1 MiB makes the used
+    # space > 1k (the oxide used counter is the znodes' logical size), so
+    # the budget is refused — the same C wording as the zfs branch. Only
+    # `none` clears it (C refuses a literal `0`).
+    run_cmd "$OFS" set quota=1k "$POOL/data"
+    assert_rc 255 "$RC" "set quota below used refused"
+    assert_eq "below-used error text (parity)" \
+        "cannot set property for '$POOL/data': size is less than current used or reserved space" "$ERR"
+    assert_eq "error has empty stdout" "" "$OUT"
+    run_cmd "$OFS" set quota=none "$POOL/data"
+    assert_rc 0 "$RC" "set quota=none (clear)"
+    assert_eq "set is silent" "" "$OUT"
 else
     fail "D10: unknown BACKEND $BACKEND"
 fi

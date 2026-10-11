@@ -776,7 +776,6 @@ Implementation notes:
      (slice 3) + quota enforcement (P1.8: EDQUOT on write / truncate
      growth / chown) + `objused`/`objquota` object counters (slice 4) +
      the `ofs set`/`ofs get` quota-property family (slice 5 — C
-     (slice 5 — C
      `zfs_valid_proplist` / `zfs_prop_get_userquota` semantics); the
      dataset `quota=` ENOSPC is **done (P1.8: `Zfs::set_dataset_quota` +
      `Zfs::write`/`truncate` gate on the dataset's used space → ENOSPC)**;
@@ -786,6 +785,13 @@ Implementation notes:
      both backends (shared byte-parity pins + per-branch verb pins),
      the D01–D11 series is restored in `tests/parity/run.sh`, and the
      stale oxide D03 hold model was fixed while the gate went green.**
+     **P2.46 (2026-10-11): the `reservation=` pool-space hold and the two
+     `quota` set-gates are done — `quota=0`/`0K` is refused (`use 'none'
+     to disable quota/refquota`), a non-zero quota below the used space is
+     refused (`size is less than current used or reserved space`),
+     `none` bypasses and clears, and an over-available reservation is the
+     C ENOSPC (`size is greater than available space`) — pinned on the
+     shared D06/D10 parity surface + `quota_props.rs`.**
      The SA prerequisite has
      landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
@@ -868,7 +874,12 @@ Implementation notes:
      commit `ad966d2` is restored in `tests/parity/run.sh`; the full
      gate is green, with the stale oxide D03 hold model (pre-K8b
      dataset-tag holds) fixed to the C/K8b snapshot-hold flow while the
-     gate was being made green.
+     gate was being made green. **P2.46 (2026-10-11) landed the
+     `reservation=` pool-space hold and the two `quota` set-gates on the
+     same shared surface (both backends; see the D10 acceptance status
+     above) — `tests/parity/d06_properties.sh` pins the reservation
+     roundtrip and its ENOSPC gate, and
+     `tests/parity/d10_userquota.sh` pins the quota-below-used gate.**
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).

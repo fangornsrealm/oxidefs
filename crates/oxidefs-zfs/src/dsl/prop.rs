@@ -139,7 +139,7 @@ pub struct DslPropDesc {
 /// `origin` / `used` / `refer` / `available` / `usedsnap` /
 /// `usedrefreserv` / `usedchild` / `receive_resume_token`) plus the stored
 /// `mountpoint` / `recordsize` / `compression` / `checksum` / `quota` /
-/// `reserved`.
+/// `reservation` / `reserved`.
 pub const KNOWN_PROPS: &[DslPropDesc] = &[
     DslPropDesc {
         name: "type",
@@ -218,6 +218,11 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
     },
     DslPropDesc {
         name: "quota",
+        kind: DslPropKind::Int,
+        default: DslPropDefault::Int(0),
+    },
+    DslPropDesc {
+        name: "reservation",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
     },
@@ -689,6 +694,54 @@ pub fn prop_set(
             pool.write_dataset(dsobj, txg)
         },
         (name.to_string(), value),
+        true,
+    )
+}
+
+/// `zfs set reservation=<size> <ds>` — set the dataset's `reservation`
+/// (C `dsl_dataset_set_reservation`, dsl_dataset.c): the guaranteed minimum
+/// the pool keeps free for the dataset. The check phase is C's gate — the
+/// new value must fit the pool's available space (the dataset's *old*
+/// reservation is already charged, so a raise only needs the delta),
+/// otherwise the C ENOSPC (CLI wording `size is greater than available
+/// space`). `0` (the C `none`) releases the hold.
+///
+/// Runs as a sync task like [`prop_set`]; the value lands in the same
+/// persisted property map (source `local`).
+///
+/// # Errors
+///
+/// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+/// - [`Error::NoSpaceLeft`] — `value` exceeds the pool's available space.
+pub fn prop_set_reservation(
+    pool: &mut DslPool,
+    dsobj: u64,
+    value: u64,
+    txg: Txg,
+) -> OxideResult<()> {
+    pool.sync_task(
+        txg,
+        move |pool, value: u64| {
+            pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+            // The registry / type gate (`reservation` is a stored Int).
+            validate_set("reservation", &DslPropValue::Int(value))?;
+            // C `dsl_dataset_set_reservation`: `value >
+            // dsl_pool_space_available(pool)` is ENOSPC (the old hold is
+            // already subtracted, so a raise only needs the delta).
+            if value > pool.space_available() {
+                return Err(Error::NoSpaceLeft);
+            }
+            Ok(())
+        },
+        move |pool, value: u64, txg| {
+            pool.dataset_mut(dsobj)
+                .expect("dataset exists (checked)")
+                .props
+                .set("reservation", DslPropValue::Int(value))
+                .expect("validated in the check phase");
+            pool.write_dataset(dsobj, txg)
+        },
+        value,
         true,
     )
 }
