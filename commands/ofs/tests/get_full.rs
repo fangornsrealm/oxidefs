@@ -189,6 +189,8 @@ fn all_property_table() {
          tank/data  checksum              fletcher4   default\n\
          tank/data  quota                 0           default\n\
          tank/data  reservation           none        default\n\
+         tank/data  refquota              none        default\n\
+         tank/data  refreservation        none        default\n\
          tank/data  reserved              0           default\n\
          tank/data  volsize               0           default\n\
          tank/data  volblocksize          0           default\n",
@@ -274,7 +276,7 @@ fn column_selection() {
     expect_ok(
         &ofs(dir, &["get", "-o", "name,value", "all", "tank/data"]),
         &["get", "-o", "name,value", "all"],
-        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  4608\ntank/data  0\ntank/data  7298048\ntank/data  4608\ntank/data  0\ntank/data  0\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  0\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  0\n",
+        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  4608\ntank/data  0\ntank/data  7298048\ntank/data  4608\ntank/data  0\ntank/data  0\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  0\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  0\n",
     );
 }
 
@@ -545,14 +547,16 @@ fn source_filters() {
     expect_ok(
         &ofs(dir, &["get", "-s", "default", "all", "tank/data"]),
         &["get", "-s", "default"],
-        "NAME       PROPERTY      VALUE      SOURCE\n\
-         tank/data  recordsize    131072     default\n\
-         tank/data  checksum      fletcher4  default\n\
-         tank/data  quota         0          default\n\
-         tank/data  reservation   none       default\n\
-         tank/data  reserved      0          default\n\
-         tank/data  volsize       0          default\n\
-         tank/data  volblocksize  0          default\n",
+        "NAME       PROPERTY        VALUE      SOURCE\n\
+         tank/data  recordsize      131072     default\n\
+         tank/data  checksum        fletcher4  default\n\
+         tank/data  quota           0          default\n\
+         tank/data  reservation     none       default\n\
+         tank/data  refquota        none       default\n\
+         tank/data  refreservation  none       default\n\
+         tank/data  reserved        0          default\n\
+         tank/data  volsize         0          default\n\
+         tank/data  volblocksize    0          default\n",
     );
     // A union selects every matching row (registry order; here only
     // `mountpoint` and `compression` are local, `recordsize` is default).

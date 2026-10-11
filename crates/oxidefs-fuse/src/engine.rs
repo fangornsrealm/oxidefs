@@ -43,8 +43,8 @@ use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
     busy_message, dsl_deleg_get, dsl_deleg_set, dsl_deleg_unset, dsl_rename, prop_set,
-    prop_set_reservation, user_get_holds, user_hold, user_hold_many, user_release,
-    user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
+    prop_set_refreservation, prop_set_reservation, user_get_holds, user_hold, user_hold_many,
+    user_release, user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
 };
 // Re-export the dataset-property surface so the CLIs can drive `set` / `get`
 // through the engine without a direct `oxidefs-zfs` dependency.
@@ -959,6 +959,23 @@ impl Pool {
         prop_set_reservation(&mut self.pool, dsobj, value, txg)
     }
 
+    /// `zfs set refreservation=<size> <name>` — set the dataset's
+    /// `refreservation` (C `zfs set` → `dsl_dataset_set_refreservation`;
+    /// engine mode). The guaranteed minimum the pool keeps free for the
+    /// dataset's own (referenced) space — the sibling of `reservation`. A
+    /// value past the pool's available space is the C ENOSPC, and `0` (the C
+    /// `none`) releases the hold.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NoSpaceLeft`] — the value exceeds the pool's available
+    ///   space (C `size is greater than available space`).
+    pub fn set_refreservation(&mut self, name: &str, value: u64, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        prop_set_refreservation(&mut self.pool, dsobj, value, txg)
+    }
+
     /// `zfs get <prop>... <name>` — resolve one or more of a dataset's
     /// properties (C `zfs get`; engine mode). `all` expands to every known
     /// property (C `zfs get all`). Derived (computed) properties come from
@@ -1329,13 +1346,14 @@ pub struct PropertyRow {
 
 /// Resolve one of a dataset's properties to its effective value (C `zfs
 /// get`): derived properties from the dataset's accounting / identity, stored
-/// properties from the property map (C `dsl_prop_get`). The `reservation`
-/// renders C-style (C `zfs get` non-`-p`): `0` (the C `none`) renders
-/// `none`, else the nicenum (`1M`), unlike the other stored Ints (raw
-/// literal, the MVP's `zfs get -p` form).
+/// properties from the property map (C `dsl_prop_get`). The `reservation` /
+/// `refquota` / `refreservation` family renders C-style (C `zfs get`
+/// non-`-p`): `0` (the C `none`) renders `none`, else the nicenum (`1M`),
+/// unlike the other stored Ints (raw literal, the MVP's `zfs get -p` form).
 fn render_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<String> {
-    // `reservation` is a stored Int (registry), so this always resolves.
-    if prop == "reservation" {
+    // `reservation` / `refquota` / `refreservation` are stored Ints (registry),
+    // so this always resolves.
+    if prop == "reservation" || prop == "refquota" || prop == "refreservation" {
         if let DslPropValue::Int(v) = resolve_prop(pool, ds, prop)? {
             return Ok(if v == 0 {
                 "none".to_string()

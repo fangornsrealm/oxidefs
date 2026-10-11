@@ -792,6 +792,19 @@ Implementation notes:
      `none` bypasses and clears, and an over-available reservation is the
      C ENOSPC (`size is greater than available space`) — pinned on the
      shared D06/D10 parity surface + `quota_props.rs`.**
+     **P2.47 (2026-10-11): the `refquota=` / `refreservation=` siblings
+     (C `dsl_dataset_set_refquota` / `dsl_dataset_set_refreservation`)
+     landed the same way — same set-gate wordings (`refquota=0`/`0K` →
+     `use 'none' to disable quota/refquota`; a non-zero `refquota` below
+     the used space → `size is less than current used or reserved space`;
+     an over-available `refreservation` → C ENOSPC `size is greater than
+     available space`, `0` accepted like `reservation`), C-style
+     `none`/nicenum render, and **own** records (a `refquota` set leaves
+     `quota` untouched and vice versa; both feed `reservations_used()` →
+     `space_available()`). `refquota` is record + set-gates only — C's
+     `ds_quota` enforcement field has no MVP counterpart (the ZPL budget
+     is the `quota` surface; documented divergence) — pinned in D06
+     (both backends) + `quota_props.rs`.**
      The SA prerequisite has
      landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
@@ -878,7 +891,10 @@ Implementation notes:
      `reservation=` pool-space hold and the two `quota` set-gates on the
      same shared surface (both backends; see the D10 acceptance status
      above) — `tests/parity/d06_properties.sh` pins the reservation
-     roundtrip and its ENOSPC gate, and
+     roundtrip and its ENOSPC gate plus the P2.47 `refreservation`
+     roundtrip + ENOSPC gate and the `refquota` roundtrip + `0`-refusal
+     gate (the `refquota` below-used wording stays in `quota_props.rs` —
+     a D06 data write would pollute the shared pool's used space), and
      `tests/parity/d10_userquota.sh` pins the quota-below-used gate.**
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*

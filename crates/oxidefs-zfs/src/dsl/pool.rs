@@ -4320,18 +4320,22 @@ impl DslPool {
             .saturating_sub(self.reservations_used())
     }
 
-    /// The sum of the datasets' `reservation` properties (C
-    /// `dsl_dataset_space_reservation` across the pool): the guaranteed
-    /// minimum the pool keeps free for those datasets.
+    /// The sum of the datasets' `reservation` and `refreservation` properties
+    /// (C `dsl_dataset_space_reservation` across the pool): the guaranteed
+    /// minimum the pool keeps free for those datasets. Both the directory
+    /// reservation (C `dsl_dir_set_reservation`) and the referenced
+    /// reservation (C `dsl_dataset_set_refreservation`) hold pool space, so
+    /// both feed this single `space_available()` gate.
     #[must_use]
     pub fn reservations_used(&self) -> u64 {
-        self.datasets
-            .values()
-            .filter_map(|ds| match ds.props.get("reservation") {
-                Ok(DslPropValue::Int(v)) => Some(v),
-                _ => None,
-            })
-            .sum()
+        self.datasets.values().fold(0, |mut sum, ds| {
+            for name in ["reservation", "refreservation"] {
+                if let Ok(DslPropValue::Int(v)) = ds.props.get(name) {
+                    sum = sum.saturating_add(v);
+                }
+            }
+            sum
+        })
     }
 
     /// `dsl_dataset_willuse_space` — would `delta` bytes fit for `dsobj`?

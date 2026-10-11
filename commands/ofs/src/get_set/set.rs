@@ -33,20 +33,23 @@ pub fn run(args: &SetArgs) -> Result<()> {
     // missing pool/dataset is a `cannot open` path (exit 1), so it precedes
     // the value and property gates.
     let mut pool = open_pool(&args.dataset, "set property for");
-    // C `zfs set reservation=` (C `dsl_dataset_set_reservation`): the
-    // guaranteed minimum the pool keeps free for the dataset. `"none"`
-    // clears the hold (0); a value past the pool's available space is the C
-    // ENOSPC (`size is greater than available space`, exit 255).
-    if args.prop == "reservation" {
+    // C `zfs set reservation=` / `zfs set refreservation=` (C
+    // `dsl_dir_set_reservation` / `dsl_dataset_set_refreservation`): the
+    // guaranteed minimum the pool keeps free for the dataset. `"none"` and
+    // a literal `0` both clear the hold; a value past the pool's available
+    // space is the C ENOSPC (`size is greater than available space`, exit
+    // 255). (Unlike `quota` / `refquota`, the `none`-only value gate does
+    // not apply here, so `0` is accepted.)
+    if args.prop == "reservation" || args.prop == "refreservation" {
         let value: u64 = if args.raw.trim() == "none" {
             0
         } else {
-            match parse_size("reservation", &args.raw) {
+            match parse_size(&args.prop, &args.raw) {
                 Ok(v) => v,
                 Err(_) => {
                     let (code, msg) = set_error(
                         &args.dataset,
-                        "reservation",
+                        &args.prop,
                         &args.raw,
                         &Error::InvalidArgument,
                     );
@@ -55,7 +58,12 @@ pub fn run(args: &SetArgs) -> Result<()> {
                 }
             }
         };
-        if let Err(e) = pool.set_reservation(&args.dataset, value, Txg::MINIMUM) {
+        let result = if args.prop == "reservation" {
+            pool.set_reservation(&args.dataset, value, Txg::MINIMUM)
+        } else {
+            pool.set_refreservation(&args.dataset, value, Txg::MINIMUM)
+        };
+        if let Err(e) = result {
             let (code, msg) = match &e {
                 Error::NoSpaceLeft => (
                     255,
@@ -64,7 +72,7 @@ pub fn run(args: &SetArgs) -> Result<()> {
                         args.dataset
                     ),
                 ),
-                other => set_error(&args.dataset, "reservation", &args.raw, other),
+                other => set_error(&args.dataset, &args.prop, &args.raw, other),
             };
             eprintln!("{msg}");
             std::process::exit(code);
@@ -77,8 +85,9 @@ pub fn run(args: &SetArgs) -> Result<()> {
     // value is the C `bad numeric value '<raw>'` wording (exit 255).
     let value = match prop_desc(&args.prop) {
         Some(desc) if desc.kind == DslPropKind::Int => {
-            // C `zfs set quota=`: `"none"` clears the budget (0).
-            if args.prop == "quota" && args.raw.trim() == "none" {
+            // C `zfs set quota=` / `zfs set refquota=`: `"none"` clears the
+            // budget (0).
+            if (args.prop == "quota" || args.prop == "refquota") && args.raw.trim() == "none" {
                 DslPropValue::Int(0)
             } else {
                 match parse_size(&args.prop, &args.raw) {
@@ -101,11 +110,12 @@ pub fn run(args: &SetArgs) -> Result<()> {
         // them (read-only / `invalid property`) with the C wording below.
         _ => DslPropValue::Str(args.raw.clone()),
     };
-    // C `zfs set quota=` (C `libzfs_util.c`'s property-value decode): a
-    // parsed value of 0 is rejected for `quota` — only the string `none`
-    // clears the budget (`use 'none' to disable quota/refquota`, exit 255;
-    // `reservation=0` is NOT in C's gate and is accepted).
-    if args.prop == "quota" {
+    // C `zfs set quota=` / `zfs set refquota=` (C `libzfs_util.c`'s
+    // property-value decode): a parsed value of 0 is rejected for the
+    // quota family — only the string `none` clears the budget (`use 'none'
+    // to disable quota/refquota`, exit 255; `reservation=0` / `refreservation=0`
+    // are NOT in C's gate and are accepted).
+    if args.prop == "quota" || args.prop == "refquota" {
         if let DslPropValue::Int(0) = &value {
             if args.raw.trim() != "none" {
                 eprintln!(
@@ -116,13 +126,13 @@ pub fn run(args: &SetArgs) -> Result<()> {
             }
         }
     }
-    // C `zfs set quota=` (C `dsl_dataset_set_refquota_check`): a non-zero
-    // quota below the dataset's used space is the C ENOSPC (`size is less
-    // than current used or reserved space`, exit 255) — `newval == 0`
-    // (clearing via `none`) bypasses the gate unconditionally. A dataset
-    // with no ZPL vdev (a raw volume) carries no used space, so the gate is
-    // a no-op (as the ZPL mirror below).
-    if args.prop == "quota" {
+    // C `zfs set quota=` / `zfs set refquota=` (C `dsl_dataset_set_refquota_check`):
+    // a non-zero quota below the dataset's used space is the C ENOSPC (`size
+    // is less than current used or reserved space`, exit 255) — `newval == 0`
+    // (clearing via `none`) bypasses the gate unconditionally. A dataset with
+    // no ZPL vdev (a raw volume) carries no used space, so the gate is a
+    // no-op.
+    if args.prop == "quota" || args.prop == "refquota" {
         if let DslPropValue::Int(value) = &value {
             if let Ok(zfs) = oxidefs_fuse::engine::zpl_mount(
                 &oxidefs_fuse::engine::default_root(),
@@ -145,7 +155,11 @@ pub fn run(args: &SetArgs) -> Result<()> {
     // the typed value is moved into the DSL set) so the ZPL mirror below can
     // use it — the DSL record is the property-of-record surface (C `zfs get
     // quota`), while the *enforcement* lives on the ZPL (the dataset's
-    // space quota, ENOSPC at write).
+    // space quota, ENOSPC at write). `refquota` is deliberately NOT mirrored
+    // here: C routes it to a distinct enforcement field (`ds_quota`, the
+    // dataset's referenced quota) that the MVP's single ZPL budget (its
+    // `quota` / `dd_quota` surface) has no counterpart for, so `refquota`
+    // carries the DSL record + the set-time gates only (documented divergence).
     let quota_limit = if args.prop == "quota" {
         match &value {
             DslPropValue::Int(v) => Some(*v),

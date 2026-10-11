@@ -9,6 +9,11 @@
 # P2.46: the `reservation=` pool-space hold is pinned on the shared surface
 # too — it renders C-style nicenum (`none`/`1M`) on BOTH backends (unlike
 # `recordsize`), so no `-p` flag is needed anywhere in that block.
+#
+# P2.47: the `refquota` / `refreservation` siblings (C
+# `dsl_dataset_set_refquota` / `dsl_dataset_set_refreservation`) join the
+# shared surface — the same nicenum render and C set-gate wordings, pinned
+# byte-identically on both backends.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # The `reservation` pins (P2.46, both backends byte-identical): the set is
@@ -38,6 +43,64 @@ shared_reservation_pins() {
     assert_eq "reservation value (none roundtrip)" "none" "$OUT"
     run_cmd "$@" get -H -o source reservation "$POOL/data"
     assert_eq "reservation source (none roundtrip)" "local" "$OUT"
+}
+
+# The `refreservation` pins (P2.47, both backends byte-identical): the
+# sibling of `reservation` (C `dsl_dataset_set_refreservation`) — the same
+# nicenum render, the same space-available ENOSPC set-gate, and `none`
+# releases the hold (C-probed on both the zfs oracle and the oxide engine).
+shared_refreservation_pins() {
+    run_cmd "$@" set refreservation=1m "$POOL/data"
+    assert_rc 0 "$RC" "set refreservation=1m"
+    assert_eq "set is silent" "" "$OUT"
+    run_cmd "$@" get -H -o value refreservation "$POOL/data"
+    assert_rc 0 "$RC" "get refreservation"
+    assert_eq "refreservation value (parity)" "1M" "$OUT"
+    run_cmd "$@" get -H -o source refreservation "$POOL/data"
+    assert_eq "refreservation source (parity)" "local" "$OUT"
+
+    run_cmd "$@" set refreservation=999999m "$POOL/data"
+    assert_rc 255 "$RC" "set refreservation over-available refused"
+    assert_eq "ENOSPC error text (parity)" \
+        "cannot set property for '$POOL/data': size is greater than available space" "$ERR"
+    assert_eq "error has empty stdout" "" "$OUT"
+
+    run_cmd "$@" set refreservation=none "$POOL/data"
+    assert_rc 0 "$RC" "set refreservation=none (release)"
+    run_cmd "$@" get -H -o value refreservation "$POOL/data"
+    assert_eq "refreservation value (none roundtrip)" "none" "$OUT"
+    run_cmd "$@" get -H -o source refreservation "$POOL/data"
+    assert_eq "refreservation source (none roundtrip)" "local" "$OUT"
+}
+
+# The `refquota` pins (P2.47, both backends byte-identical): the sibling of
+# `quota` (C `dsl_dataset_set_refquota`) — nicenum render, the `none`-only
+# value gate (`refquota=0` refused), and `none` clears it (C-probed). The
+# below-used ENOSPC wording shares C's `quota` set-gate and is byte-pinned by
+# the Rust unit test `set_refquota_below_used_gate` + the D10 `quota` pin
+# (writing used space here would pollute the shared $POOL/data across D01–D11).
+shared_refquota_pins() {
+    run_cmd "$@" set refquota=1G "$POOL/data"
+    assert_rc 0 "$RC" "set refquota=1G"
+    assert_eq "set is silent" "" "$OUT"
+    run_cmd "$@" get -H -o value refquota "$POOL/data"
+    assert_rc 0 "$RC" "get refquota"
+    assert_eq "refquota value (parity)" "1G" "$OUT"
+    run_cmd "$@" get -H -o source refquota "$POOL/data"
+    assert_eq "refquota source (parity)" "local" "$OUT"
+
+    run_cmd "$@" set refquota=0 "$POOL/data"
+    assert_rc 255 "$RC" "set refquota=0 (none-only gate) refused"
+    assert_eq "use-none error text (parity)" \
+        "cannot set property for '$POOL/data': use 'none' to disable quota/refquota" "$ERR"
+    assert_eq "error has empty stdout" "" "$OUT"
+
+    run_cmd "$@" set refquota=none "$POOL/data"
+    assert_rc 0 "$RC" "set refquota=none (clear)"
+    run_cmd "$@" get -H -o value refquota "$POOL/data"
+    assert_eq "refquota value (none roundtrip)" "none" "$OUT"
+    run_cmd "$@" get -H -o source refquota "$POOL/data"
+    assert_eq "refquota source (none roundtrip)" "local" "$OUT"
 }
 
 if [ "$BACKEND" = zfs ]; then
@@ -75,6 +138,8 @@ if [ "$BACKEND" = zfs ]; then
         "cannot set property for '$POOL/data': 'used' is readonly" "$ERR"
 
     shared_reservation_pins "${SUDO[@]}" zfs
+    shared_refreservation_pins "${SUDO[@]}" zfs
+    shared_refquota_pins "${SUDO[@]}" zfs
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
     printf 'D06 [oxide]\n'
@@ -104,6 +169,8 @@ elif [ "$BACKEND" = oxide ]; then
         "cannot set property for '$POOL/data': 'used' is readonly" "$ERR"
 
     shared_reservation_pins "$OFS"
+    shared_refreservation_pins "$OFS"
+    shared_refquota_pins "$OFS"
 else
     fail "D06: unknown BACKEND $BACKEND"
 fi
