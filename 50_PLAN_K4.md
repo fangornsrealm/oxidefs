@@ -478,11 +478,20 @@ Implementation notes:
     via the record write + superblock, a zero-txtype itx — C has no
     `TX_SETPRID`). Note: C's `sa_add_projid` (sa.c:1581) permits projid on a
     directory (for inheritance); the MVP rejects dirs (`IsADirectory`, the
-    `truncate` idiom) — relax if full C parity is wanted. **Remaining (K4 ZPL
-    / mounted-dataset surface, P1.8):**
-    `oxidefs-user::fs::set_project`/`get_project`, the `ofs project
-    -s/-g` CLI, and the `security.zfs.projectid` xattr routing (FUSE
-    `setxattr`/`getxattr`).
+    `truncate` idiom) — relax if full C parity is wanted. **Slice 2 (D10
+    `ofs project` CLI, done):** `ofs project -s <dataset>/<file> <id>` / `ofs
+    project -g <dataset>/<file>` routes the engine `Zfs` to
+    `Zfs::set_projid`/`get_projid` (silent on set, prints the bare value on
+    get; `0` = unset, C `ZFS_DEFAULT_PROJID`). The single `path` splits at
+    the LAST slash into dataset + file (`tank/data/file` = dataset
+    `tank/data`, file `file`). Proven by the `engine` facade test
+    `zpl_project_id_survives_remount` (set > get > remount > get) and the `ofs`
+    CLI test `split_dataset_file_splits_at_last_slash`. **Remaining (K4 ZPL /
+    mounted-dataset surface, P1.8):** `oxidefs-user::fs::set_project`/`get_project`
+    (userspace/groupspace quota counters) and the
+    `security.zfs.projectid` xattr routing (FUSE
+    `setxattr`/`getxattr`) — the Phase-3 `data.rs` stack, separate from the
+    zfsfs engine this slice builds on.
   - Error parity: EPERM (no write permission), ENOATTR (not set).
 ```
 
@@ -674,28 +683,35 @@ Implementation notes:
    - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
    - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.
    - **D10** userspace/groupspace/projectspace: create a file as uid 1000; `ofs userspace tank/data 1000` shows quota + used; `ofs groupspace tank/data 1000` shows group quota; `ofs project -s tank/data/file 42` sets projid; `ofs project -g tank/data/file` → 42. (Gated on K4 ZPL + SA layer; if SA is not yet complete, D10 is marked INVAL and documented.)
-     **Status (2026-10-10): PARTIAL — SA-layer projid half done + zfsfs
-     `set_projid`/`get_projid` surface done (slice 1); userspace/groupspace
-     INVAL (documented).** The SA prerequisite has landed:
+     **Status (2026-10-11): PARTIAL — projid half DONE (SA layer + zfsfs
+     set/get + the `ofs project -s/-g` CLI, slices 1+2); the D10
+     `ofs project` acceptance test passes end-to-end. userspace/groupspace
+     still INVAL (documented — no quota ZAP objects).** The SA prerequisite
+     has landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
      carries it on a dedicated `DMU_OT_SA` object (C `z_is_sa`/`zfs_sa_upgrade`
      model) — proven by
      `sa_object_carries_projid_alongside_legacy_zpl` (and a C-parity `rm_spill`
      gate fix that came with it). The zfsfs znode surface has landed too:
      `Zfs::set_projid`/`get_projid` read/write the zfsfs-native
-     `ZnodeRecord.zn_projid` field (record 120 → 128 B) — the foundation the
-     `ofs project -s/-g` CLI and the `security.zfs.projectid` xattr route onto.
-     What still keeps D10 INVAL: no userquota/
-     groupquota ZAP objects (C: `zfs_quota.c`
+     `ZnodeRecord.zn_projid` field (record 120 → 128 B), and **slice 2**
+     exposes it as the `ofs project -s/-g` CLI (routes the engine `Zfs` to
+     `Zfs::set_projid`/`get_projid`); the D10 `ofs project -s/-g` acceptance
+     test passes end-to-end — proven by the `engine` test
+     `zpl_project_id_survives_remount` and the CLI test
+     `split_dataset_file_splits_at_last_slash`. What still keeps D10 PARTIAL:
+     no userquota/groupquota ZAP objects (C: `zfs_quota.c`
      `zfs_userquota_prop_to_obj`), no per-uid/gid/projid space counters, and
-     `ofs` exposes no userspace/groupspace/project verbs — those need the K4
+     `ofs` exposes no userspace/groupspace verbs (the `project` verb landed in
+     slice 2) — those need the K4
      ZPL mounted-dataset surface + P1.8 enforcement. The C oracle implements
      the verbs (live OpenZFS `zfs userspace`, `zfs_main.c:3362`), but parity
      is impossible until the quota ZAP + counters land. The parity harness
      records D10 as a documented SKIP on both backends
      (`tests/parity/d10_userquota.sh`, the exit-99 convention). Re-validate
-     when the `zfs_quota.c`-equivalent quota ZAP + counters + the `ofs project`
-     surface are implemented (the SA-layer foundation is now in place).
+     when the `zfs_quota.c`-equivalent quota ZAP + counters + the
+     userspace/groupspace verbs are implemented (the SA-layer foundation and
+     the `ofs project` CLI are now in place).
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).

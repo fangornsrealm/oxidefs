@@ -62,6 +62,8 @@ mod fs;
 /// `ofs get` / `ofs set` — the `zfs` dataset-property surface (engine
 /// mode), shared vocabulary in `get_set/mod.rs`.
 mod get_set;
+/// `ofs project -s/-g` (D10) — set/get a file's project id (C `zfs project`).
+mod project;
 use crate::get_set::{get, set, GetOptions, SetArgs};
 mod hold;
 mod holds;
@@ -318,6 +320,25 @@ enum Command {
         /// The I/O operation.
         #[command(subcommand)]
         op: FsOp,
+    },
+
+    /// Set or get a file's project id (D10, C `zfs project`).
+    Project {
+        /// Set the project id (C `zfs project -s <path> <id>`).
+        #[arg(short, long)]
+        set: bool,
+
+        /// Get (print) the project id (C `zfs project -g <path>`).
+        #[arg(short = 'g', long)]
+        get: bool,
+
+        /// The `<dataset>/<file>` path (e.g. `tank/data/file`).
+        #[arg(value_name = "PATH")]
+        path: String,
+
+        /// The project id to set (required with `-s`; `0` clears it).
+        #[arg(value_name = "ID")]
+        id: Option<u64>,
     },
 
     /// Set a dataset property (engine mode, `OFS_ROOT`).
@@ -654,6 +675,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             parsable,
         } => holds::run(snap, *recursive, *scripted, *parsable),
         Command::Fs { op } => fs::run(op),
+        Command::Project { set, get, path, id } => project::run(*set, *get, path, *id),
         Command::Set {
             prop_value,
             dataset,

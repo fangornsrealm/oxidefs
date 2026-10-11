@@ -1902,6 +1902,39 @@ mod tests {
         assert_eq!(back, data);
     }
 
+    /// D10 project-id round-trip through the engine facade: set > get >
+    /// remount > get, mirroring the `ofs project -s/-g` CLI (which routes to
+    /// the same `Zfs::set_projid`/`get_projid`).
+    #[test]
+    fn zpl_project_id_survives_remount() {
+        let root = temp_root("eng_zpl_projid");
+        let root = root.path();
+
+        {
+            let mut zfs = zpl_create(root, "proj", VDEV_SIZE, TXG).expect("zpl create");
+            let file = zfs
+                .create(ZFS_ROOT_OBJECT, b"file", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("create");
+            assert_eq!(zfs.get_projid(file, TXG).expect("get unset"), 0);
+            zfs.set_projid(file, 42, TXG).expect("set projid");
+            assert_eq!(zfs.get_projid(file, TXG).expect("get set"), 42);
+        }
+
+        let zfs = zpl_mount(root, "proj", TXG).expect("zpl remount");
+        let file = zfs
+            .lookup(ZFS_ROOT_OBJECT, b"file", TXG)
+            .expect("file holds");
+        assert_eq!(zfs.get_projid(file, TXG).expect("get after remount"), 42);
+
+        // `0` clears it (C `ZFS_DEFAULT_PROJID` / unset).
+        let mut zfs = zpl_mount(root, "proj", TXG).expect("zpl remount 2");
+        let file = zfs
+            .lookup(ZFS_ROOT_OBJECT, b"file", TXG)
+            .expect("file holds 2");
+        zfs.set_projid(file, 0, TXG).expect("clear projid");
+        assert_eq!(zfs.get_projid(file, TXG).expect("get cleared"), 0);
+    }
+
     /// `resolve_path` walks from the root and refuses parent traversal.
     #[test]
     fn resolve_path_walks_from_root() {
