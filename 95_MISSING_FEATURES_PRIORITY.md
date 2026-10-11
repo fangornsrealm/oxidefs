@@ -145,8 +145,8 @@ The main MVP feature surface. Order follows the K4 → K5 → K6 → K7 gate cha
 
 | # | Feature | Area | Status | Stated priority / gate | Blockers / unblocks | Source |
 |---|---------|------|--------|------------------------|---------------------|---------|
-| P1.18 | **Birth-gated block free** (`dnode_block_kill`, shared-aware `dnode_free_object`) — "free_all/free_range free unconditionally" | dmu/dnode | partial (primitive built + tested; DSL destroy not yet on the shared-aware path) | K5 D1; sequencing step 1 | **unblocks** snapshot-destroy reclaim + clone-destroy | 60 §3 D1 |
-| P1.19 | **Clone mechanics** (`dnode_sync_clone` / `block_remapped` / `block_claim` + `DNODE_CLONE*` + COW) — "none of these exist in `dmu/dnode.rs`" | dmu/dnode | partial (DMU COW primitives exist; DSL clone not yet driven by COW) | K5 D2; "D (DMU) before E (DSL), E before F (engine/CLI)" | **unblocks** clone/promote/COW | 60 §3 D2 |
+| P1.18 | **Birth-gated block free** (`dnode_block_kill`, shared-aware `dnode_free_object`) — "free_all/free_range free unconditionally" | dmu/dnode | partial (DMU `Dnode::block_kill` birth-gated + `free_object` shared-aware built + tested (`block_kill_is_birth_gated` / `free_object_keeps_shared_blocks_and_reclaims_unique`); DSL destroy still on the MVP copy model — the shared-aware wiring is a documented deviation, tracked to K8a) | K5 D1; sequencing step 1 | **unblocks** snapshot-destroy reclaim + clone-destroy | 60 §3 D1 |
+| P1.19 | **Clone mechanics** (`dnode_sync_clone` / `block_remapped` / `block_claim` + `DNODE_CLONE*` + COW) — "none of these exist in `dmu/dnode.rs`" | dmu/dnode | partial (DMU COW primitives built + tested (`Dnode::block_remapped` regular + embedded-LZ4, `block_claim`; `block_remapped_cows_*` / `block_claim_transfers_ownership`); DSL clone still on the MVP copy model — the COW wiring is a documented deviation, tracked to K8a) | K5 D2; "D (DMU) before E (DSL), E before F (engine/CLI)" | **unblocks** clone/promote/COW | 60 §3 D2 |
 | P1.20 | **Shared-block space accounting** (`block_born/kill/remapped`) + `usedsnap`/`usedrefreserv`/`usedchild` props | dsl/prop | ✅ done (D3.3/D3.4: `DslPool::diduse_block`/`unduse_block`/`remap_block` + the ZPL `SpaceSink` charge points; clone writes charge the clone's own dir per C `dsl_dataset_apply_deltas` / `dsl_dir_diduse_transfer_space_impl`; `usedrefreserv` stays `0` — the MVP does not model the C refreservation charge/consume (`dsl_dataset_snapshot_sync_impl` etc.)) | K5 D3 | **unblocks** S02 `list -o` parity + correct ENOSPC for clones | 60 §3 D3; 60 §2.4 status (done) |
 | P1.21 | **Snapshot/clone/promote DSL ops** (`dsl_dataset_snapshot/_clone/_promote`, `destroy_snaps`, `snap_lookup/remove`) | dsl | ✅ done | K5 D4 | needs D6 + D1/D2; **unblocks** all of S01–S03 | 60 §3 D4 |
 | P1.22 | **Clone destroy path** + `dsl_deadlist_clone` (`remove_clones_key`, `clone_destroy_assert`, `async_clone_destroy`) | dsl/destroy | partial (clone destroy + ref-release done; no async_clone_destroy) | K5 D5 | **unblocks** clone/origin destroy interplay | 60 §3 D5 |
@@ -155,7 +155,7 @@ The main MVP feature surface. Order follows the K4 → K5 → K6 → K7 gate cha
 | P1.25 | **`ofs promote`** + destroy `@tag`/`@*` + multi-snapshot failure reporting (was: "`promote` missing; destroy dataset-only") | cli | ✅ done | K5 D8; gate S02/S03 | needs D7 | 60 §3 D8 |
 | P1.26 | **ZPL clone root** (clone must be mountable; `Zilog::zero_zil`) | zpl | ✅ done | K5 D11 | needs D4; **unblocks** S02 "modify clone; origin unchanged" | 60 §3 D11 |
 | P1.27 | **Recursive snapshot (`zfs snapshot -r`)** | snapshot | ✅ done | K5 D15; gate S06 | needs D12 `descendants_of` helper | 60 §8 |
-| P1.28 | **Defer destroy (`zfs destroy -d`)** | snapshot/destroy | partial | K5 D16; gate S07; "true deferred reclamation out of MVP" | flag-accept OK; true parity gated on D5 | 60 §8 |
+| P1.28 | **Defer destroy (`zfs destroy -d`)** | snapshot/destroy | partial (flag-accept + route done, S07 PASS both backends 2026-10-11; true deferred reclamation out of MVP, gated on D5) | K5 D16; gate S07; "true deferred reclamation out of MVP" | flag-accept OK; true parity gated on D5 | 60 §8 |
 
 ### K6 — Send / receive
 
@@ -429,6 +429,7 @@ feature** — they are the substrate the P0–P4 items build on:
 - **VDEV-1** (missing/hole tightening) ✅ and **VDEV-6** (log/cache/top/indirect
   type-string parity refusal) ✅.
 - **K5 D17** (tag validation) ✅, **K5 D18** (hold-already EEXIST) ✅.
+- **K5 gate** (S01–S08) ✅ green both backends (2026-10-11, `tests/parity/run.sh`: zfs D01–D11/S01–S08/X01–X05/P07–P09 all PASS; oxide the same minus the documented K8a SKIPs X05/P07); the D1/D2/D5/D16 partials are documented MVP deviations (copy model), tracked to K8a.
 - **K6-12** same-backend harness rows ✅; **K6-13** send + incremental-receive
   halves ✅ (X02 live on both backends).
 - **K7-1** (DTL range set) ✅, **K7-3** (MOS-scoped repair) ✅.

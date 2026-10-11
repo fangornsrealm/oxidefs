@@ -316,8 +316,8 @@ Every K5 work item traces to one of these gaps. "Where" is the file/module in
 
 | # | Unmet dependency (C reference) | State today | Where to implement | Blocks |
 |---|--------------------------------|-------------|--------------------|--------|
-| D1 | Birth-gated block free — `dnode_block_kill` / shared-aware `dnode_free_object` (`dnode_sync.c`) | `Dnode::free_all` / `free_range` free unconditionally; blkptrs already store birth (`dmu/dnode.rs` `sync_block`) | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` | snapshot destroy reclaims the right space; clone destroy doesn't free shared blocks |
-| D2 | Clone mechanics — `dnode_sync_clone` / `dnode_block_remapped` / `dnode_block_claim` + `DNODE_CLONE*` flags (`dnode.c`, `dnode_sync.c`, `dnode.h`) | absent | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` | everything in §2.3 (clone, promote); COW write isolation |
+| D1 | Birth-gated block free — `dnode_block_kill` / shared-aware `dnode_free_object` (`dnode_sync.c`) | ✅ DMU primitives built + tested (`Dnode::block_kill` birth-gated, `free_object` shared-aware; `block_kill_is_birth_gated` / `free_object_keeps_shared_blocks_and_reclaims_unique`); DSL destroy still on the MVP copy model (no physical sharing) — the shared-aware wiring is a documented deviation, tracked to K8a | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` | snapshot destroy reclaims the right space; clone destroy doesn't free shared blocks |
+| D2 | Clone mechanics — `dnode_sync_clone` / `dnode_block_remapped` / `dnode_block_claim` + `DNODE_CLONE*` flags (`dnode.c`, `dnode_sync.c`, `dnode.h`) | ✅ DMU COW primitives built + tested (`Dnode::block_remapped` regular + embedded-LZ4, `block_claim`; `block_remapped_cows_a_regular_block` / `..._embedded_lz4_block` / `block_claim_transfers_ownership`); DSL clone still on the MVP copy model — the COW wiring is a documented deviation, tracked to K8a | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` | everything in §2.3 (clone, promote); COW write isolation |
 | D3 | Shared-block space accounting — `dsl_dataset_block_born` (`dsl_dataset.c:139`) / `_kill` (`:254`) / `_remapped` (`:220`) + derived props `usedsnap`/`usedrefreserv`/`usedchild` (C `dsl_dir.c:1042`, `dsl_prop.c`) | counter stubs in `dsl/dataset.rs`; props absent from `KNOWN_PROPS` | `oxidefs/crates/oxidefs-zfs/src/dsl/{dataset,prop,pool}.rs` | `list`/`get` numeric parity (S02 acceptance detail); correct ENOSPC for clones |
 | D4 | Snapshot/clone/promote DSL ops — `dsl_dataset_snapshot` / `dsl_dataset_clone` / `dsl_dataset_promote` (`dsl_dataset.c`), `dsl_destroy_snapshot(_check/_sync/_nvl)` (`dsl_destroy.c:636/91/570/602`), `dsl_dataset_get_snapname/snap_lookup/snap_remove` (`dsl_dataset.c:506/538/556`) | absent | `oxidefs/crates/oxidefs-zfs/src/dsl/dataset.rs` (+ new `dsl/snapshot.rs` if preferred; re-export from `dsl/mod.rs`) | all of S01–S03 |
 | D5 | Clone destroy path + deadlist clone — `remove_clones_key` (`dsl_destroy.c:250`), `clone_destroy_assert` (`:821`), `async_clone_destroy` (`:846`), `dsl_deadlist_clone` (`dsl_deadlist.c:711`) | deferred to K5 in `PLAN_LAYER_07_dsl.md` §3; not started | `oxidefs/crates/oxidefs-zfs/src/dsl/{pool.rs (split out destroy), deadlist.rs}` | clone/origin destroy interplay; space attribution on origin destroy |
@@ -335,6 +335,14 @@ Every K5 work item traces to one of these gaps. "Where" is the file/module in
 ---
 
 ## 4. Checking (green gate)
+
+**Status (gate green, 2026-10-11):** the full `tests/parity/run.sh` (both
+backends, live OpenZFS 2.4.4 + oxide) is green — D01–D11, S01–S08, X01–X04
+PASS on both; X05 (the OpenZFS-reads-OxideFS half) and the P07 interop row
+are the documented K8a SKIPs. The remaining §3 partials (D1/D2 DSL wiring,
+D5 `async_clone_destroy`, D16 true defer) are documented MVP deviations (the
+copy model), not gate blockers — they activate when K8a forces the real MOS
+layout.
 
 **Gate — K5 is done when ALL of the following hold:**
 1. **S01–S03** (test IDs in `PLAN_integration_test_harness.md`) green **both backends
