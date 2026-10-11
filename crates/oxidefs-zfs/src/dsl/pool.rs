@@ -52,7 +52,7 @@
 //! `no_std`-clean: `alloc` for the maps and the names, `core` otherwise.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -72,7 +72,7 @@ use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, ObjsetPhys, DNODE_MIN_SIZE,
     DN_MAX_NBLKPTR, OBJSET_PHYS_SIZE_V3,
 };
-use crate::dmu::space::{DmuSuperblock, DATA_START, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
+use crate::dmu::space::{DmuSuperblock, DATA_START, MAX_NLEVELS, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
 use crate::dmu::spacemap::{decode_entries, DecodedEntry, MapType, SpaceMapPhys};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
@@ -106,6 +106,15 @@ const NAME_ZAP_OBJ: u64 = 1;
 const NAME_ZAP_SALT: u64 = 0x603d95c6a909b2e5;
 /// The MOS block size (C `SPA_OLD_MAXBLOCKSIZE`).
 const MOS_BLOCKSIZE: u64 = 4096;
+/// The data-objset root's bookmark **level** (K9 G3.1): the `objset_phys_t`
+/// sits above the meta-dnode's block tree, so it must key **above** the
+/// dnode-tree levels (0..=[`MAX_NLEVELS`]-1) — the MOS root's same
+/// distinct-level convention (the MOS root keys at level 2, above its level-1
+/// interior and level-0 array blocks). Keying the data root at level 0 would
+/// alias dnode-array block 0 (`(dsobj, 0, 0, 0)`) under one ARC key: the ARC
+/// serves hits by key alone, so a read of array block 0 would return the
+/// cached 4096-byte root instead of the 16 KiB dnode array.
+const DATA_ROOT_LV: u64 = MAX_NLEVELS as u64;
 /// The volume data object's bonus length (C "ZVOL" SA layout: `volsize` +
 /// `volblocksize`, 8 bytes each — the MVP's raw bonus, FINDINGS D2).
 const ZVOL_BONUS_LEN: usize = 16;
@@ -379,6 +388,16 @@ pub struct DslPool {
     /// point comparison (C `space_map_sync` re-syncs the txg until no new
     /// space is allocated — an unchanged map is never re-written).
     space_map_state: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+    /// K9 G3.1 (A→B write path): the per-dataset data-objset block offsets
+    /// recorded at [`Self::open_dataset_objset`] (from the C root), so
+    /// [`Self::assemble_data_root`] re-writes them **in place** where C
+    /// reserved full blocks — the same K4 in-place intent as `mos_*_off*`
+    /// (a re-pack at sync keeps the `ds_bp` C's label carries valid).
+    data_offs: BTreeMap<u64, DataObjsetOffs>,
+    /// K9 G3.1: the datasets whose data-objset records / bodies changed
+    /// since the last pack ([`Self::close_dataset_objset`] marks them) —
+    /// [`Self::assemble_data_root`] re-packs them at [`Self::sync`].
+    data_dirty: BTreeSet<u64>,
 }
 
 impl DslPool {
@@ -451,6 +470,8 @@ impl DslPool {
             space_map_objs: Vec::new(),
             metaslab_array_obj: None,
             space_map_state: Vec::new(),
+            data_offs: BTreeMap::new(),
+            data_dirty: BTreeSet::new(),
         })
     }
 
@@ -1011,6 +1032,8 @@ impl DslPool {
             space_map_objs: alloc::vec![None; ms_count],
             metaslab_array_obj: None,
             space_map_state: alloc::vec![None; ms_count],
+            data_offs: BTreeMap::new(),
+            data_dirty: BTreeSet::new(),
         })
     }
 
@@ -1193,6 +1216,8 @@ impl DslPool {
             space_map_objs,
             metaslab_array_obj,
             space_map_state: alloc::vec![None; space_map_len],
+            data_offs: BTreeMap::new(),
+            data_dirty: BTreeSet::new(),
         };
         // K4: recover the recorded data-objset root offsets from the on-disk
         // `ds_bp`s (the in-memory `data_root_offs` was reset above) so a
@@ -1411,7 +1436,8 @@ impl DslPool {
             for (objid, offset) in &objects {
                 let slot = *objid as usize;
                 if (slot / slots_per_block as usize) as u64 == i {
-                    let rec = self.read_record_for_pack(*objid, *offset, i as u64, txg)?;
+                    let rec =
+                        self.read_record_for_pack(MOS_OBJSET_ID, *objid, *offset, i as u64, txg)?;
                     let within = (slot % slots_per_block as usize) * DNODE_MIN_SIZE;
                     block[within..within + DNODE_MIN_SIZE].copy_from_slice(&rec);
                 }
@@ -1706,7 +1732,7 @@ impl DslPool {
         // re-assembly): re-point the meta-dnode's slot 0 at L5.
         let mut root = z::ROOT.to_vec();
         zpl_patch_bp(&mut root, z::ROOT_META_SLOT0, &bl5);
-        let zb = Zbookmark::from_parts(dsobj, 0, 0, 0);
+        let zb = Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0);
         let mut bp = self.write_mos_block(
             OBJSET_PHYS_SIZE_V3 as u64,
             offset,
@@ -1790,9 +1816,19 @@ impl DslPool {
     /// one. Call **before** [`Self::assemble_mos_root`] so the patched
     /// record is the one packed into the MOS dnode array C reads.
     ///
+    /// A **C-view** record (an A→B imported pool — the record is a slot in
+    /// the packed, possibly LZ4-compressed MOS dnode array) is read through
+    /// the ARC and rewritten to a **fresh raw offset** with the registry
+    /// moved to it (the [`crate::dmu::Objset::sync_dnode_record`] move) — a
+    /// raw in-place write there would land inside C's array block and
+    /// corrupt it. The array slot is re-packed from the fresh home at the
+    /// next [`Self::assemble_mos_root`], hence `mos_dirty`.
+    ///
     /// # Errors
     ///
     /// - [`Error::Corrupt`] — the dataset's dnode record is missing;
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the fresh
+    ///   record home (a C-view rewrite);
     /// - the mapped ZIO error on a read / write failure.
     pub fn wire_dataset_bp(&mut self, dsobj: u64, txg: Txg, bp: BlkPtr) -> OxideResult<()> {
         let ds_offset = self
@@ -1803,12 +1839,35 @@ impl DslPool {
             .get(&dsobj)
             .copied()
             .ok_or(Error::Corrupt)?;
-        let record = self.read_dnode_record(ds_offset, txg)?;
+        // The record's array-block index (32 dnodes per 16 KiB block) for
+        // the C-view ARC keying (`(MOS, 0, 0, block-index)`).
+        const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64;
+        let record = self.read_record_for_pack(
+            MOS_OBJSET_ID,
+            dsobj,
+            ds_offset,
+            dsobj / SLOTS_PER_BLOCK,
+            txg,
+        )?;
         let mut dn = DnodePhys::from_bytes(&record);
         let mut ds = DslDatasetPhys::from_bytes(dn.bonus());
         ds.ds_bp = bp.to_raw();
         dn.bonus_mut().copy_from_slice(&ds.to_bytes());
-        self.write_dnode_record(ds_offset, &dn.to_bytes(), txg)?;
+        if self.sb.c_views.contains_key(&(MOS_OBJSET_ID, dsobj)) {
+            let fresh = self.sb.alloc_block(DNODE_MIN_SIZE as u64)?;
+            self.write_dnode_record(fresh, &dn.to_bytes(), txg)?;
+            self.sb
+                .objset_mut(MOS_OBJSET_ID)
+                .expect("MOS objset present")
+                .objects
+                .insert(dsobj, fresh);
+            self.sb.c_views.remove(&(MOS_OBJSET_ID, dsobj));
+        } else {
+            self.write_dnode_record(ds_offset, &dn.to_bytes(), txg)?;
+        }
+        // The packed C-MOS is stale (the record changed after the last
+        // pack) — it must be re-packed before it is referenced.
+        self.mos_dirty = true;
         // Keep the in-memory mirror coherent (C `dp_map`).
         if let Some(ds_rec) = self.datasets.get_mut(&dsobj) {
             ds_rec.ds.ds_bp = bp.to_raw();
@@ -2008,7 +2067,284 @@ impl DslPool {
         Ok(())
     }
 
-    /// Read one dnode record for the [`Self::assemble_mos_root`] pack. A
+    /// Open `dsobj`'s **data objset** (C `dmu_objset_open` over the pool's
+    /// `dp_map` entry, K9 G3.1): a B→A pool already has the record (created
+    /// with the pool), so the open is direct; an A→B imported pool does not
+    /// — the dataset's data objset lives only in the C root (`ds.ds_bp`), so
+    /// its registry is built on demand ([`c_data_objset`]), the C-view slots
+    /// are registered (per-dataset keying, [`DmuSuperblock::c_views`]), and
+    /// the reusable offsets recorded before the open.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - [`Error::Corrupt`] — a hole `ds_bp`, or a bad data-objset root;
+    /// - [`Error::NotSupported`] — a non-ZFS objset, or a meta-dnode shape
+    ///   the walk does not cover;
+    /// - the mapped ZIO / load error on a read failure.
+    pub fn open_dataset_objset(&mut self, dsobj: u64, txg: Txg) -> OxideResult<Objset> {
+        if self.sb.objsets.get(&dsobj).is_none() {
+            let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            let bp = BlkPtr::from_raw(ds.ds.ds_bp);
+            if bp.is_hole() {
+                return Err(Error::Corrupt);
+            }
+            let (rec, c_views, offs) = c_data_objset(&self.arc, &self.exec, txg, dsobj, bp)?;
+            self.sb.objsets.insert(dsobj, rec);
+            self.sb.c_views.extend(c_views);
+            self.data_offs.insert(dsobj, offs);
+        }
+        Objset::open(self.sb.clone(), &self.arc, dsobj, txg, &self.exec)
+    }
+
+    /// Close `dsobj`'s data objset and adopt its superblock (C
+    /// `dmu_objset_close`'s hand-off, the [`Self::rewrite_mos_config`]
+    /// pattern), marking the dataset's data objset dirty so the next
+    /// [`Self::sync`] re-packs it into the C-visible dnode array
+    /// ([`Self::assemble_data_root`]) — a dirty dataset is never durable
+    /// until the pack has run (the records may sit in fresh raw homes a
+    /// packed array does not yet reference).
+    pub fn close_dataset_objset(&mut self, dsobj: u64, os: Objset) {
+        self.sb = os.close();
+        self.data_dirty.insert(dsobj);
+    }
+
+    /// Re-pack `dsobj`'s data objset into the C-visible dnode array (the
+    /// per-dataset mirror of [`Self::assemble_mos_root`], K9 G3.1): the
+    /// level-0 array blocks are re-packed (C-view records read through the
+    /// ARC, rewritten records from their raw homes — [`Self::read_record_
+    /// for_pack`]), the interior chain is re-pointed **bottom-up** (level 1
+    /// first, then each level carrying its single child's fresh blkptr — a
+    /// rewrite below invalidates the parent's old one), and the
+    /// `objset_phys_t` is rewritten with the refreshed meta-dnode (its other
+    /// fields — `os_type`, `os_flags`, the ZIL header — preserved from C).
+    ///
+    /// Offsets recorded at [`Self::open_dataset_objset`] are reused in place
+    /// where C reserved full blocks (the g9 guard); a smaller (compressed)
+    /// reservation is allocated fresh, and every level above a fresh block
+    /// is rewritten to carry the new blkptrs. A fresh **root** also re-wires
+    /// the MOS record's `ds_bp` ([`Self::wire_dataset_bp`]) and marks the
+    /// MOS dirty (the packed MOS array must carry the new `ds_bp`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — the dataset's objset record / recorded
+    ///   offsets / current root are missing or unreadable;
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for a fresh block;
+    /// - [`Error::NotSupported`] — the array outgrew the single-chain
+    ///   interior's capacity;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn assemble_data_root(&mut self, dsobj: u64, txg: Txg) -> OxideResult<BlkPtr> {
+        let used = self
+            .sb
+            .objset(dsobj)
+            .expect("the dataset's objset record")
+            .used;
+        let objects: Vec<(u64, u64)> = {
+            let rec = self.sb.objset(dsobj).expect("the dataset's objset record");
+            rec.objects.iter().map(|(k, v)| (*k, *v)).collect()
+        };
+        let max_objid = objects.iter().map(|(k, _)| *k).max().unwrap_or(0);
+
+        // The dnode-array data-block size (the C meta-dnode's
+        // `dn_datablkszsec == 32` → 16 KiB; 32 dnode slots per block).
+        const DNODE_ARRAY_BLK: u64 = 1 << 14; // 16 KiB
+        let slots_per_block = DNODE_ARRAY_BLK / DNODE_MIN_SIZE as u64; // 32
+                                                                       // Object 0 is in the `objset_phys_t`; the array still reserves its
+                                                                       // slot, so objects 0..=max_objid need `ceil((max_objid+1)/32)`
+                                                                       // blocks.
+        let n_blocks = (max_objid + 1).div_ceil(slots_per_block).max(1);
+
+        let mut offs = self.data_offs.get(&dsobj).ok_or(Error::Corrupt)?.clone();
+        let ind_size = 1u64 << offs.indblkshift;
+        if offs.nlevels == 1 {
+            if n_blocks as usize > DN_MAX_NBLKPTR {
+                return Err(Error::NotSupported);
+            }
+        } else if (n_blocks as u64) * mem::size_of::<BlkPtrRaw>() as u64 > ind_size {
+            return Err(Error::NotSupported);
+        }
+
+        // 1) The level-0 dnode-array block(s), child-before-parent. Each
+        //    block packs the dnode records whose object id falls in its
+        //    slot range; offsets are reused in place where recorded (K4).
+        let mut level0: Vec<BlkPtr> = Vec::with_capacity(n_blocks as usize);
+        for i in 0..n_blocks {
+            let off = match offs.level0.get(i as usize).copied().flatten() {
+                Some(o) => o,
+                None => self.sb.alloc_block(DNODE_ARRAY_BLK)?,
+            };
+            if (i as usize) < offs.level0.len() {
+                offs.level0[i as usize] = Some(off);
+            } else {
+                offs.level0.push(Some(off));
+            }
+            let mut block = vec![0u8; DNODE_ARRAY_BLK as usize];
+            for (objid, offset) in &objects {
+                let slot = *objid as usize;
+                if (slot / slots_per_block as usize) as u64 == i {
+                    let rec = self.read_record_for_pack(dsobj, *objid, *offset, i as u64, txg)?;
+                    let within = (slot % slots_per_block as usize) * DNODE_MIN_SIZE;
+                    block[within..within + DNODE_MIN_SIZE].copy_from_slice(&rec);
+                }
+            }
+            level0.push(self.write_mos_block(
+                DNODE_ARRAY_BLK,
+                off,
+                ot::DNODE,
+                0,
+                Zbookmark::from_parts(dsobj, 0, 0, i),
+                &block,
+                txg,
+            )?);
+        }
+        // The array shrank (objects destroyed past the old `dn_maxblkid`):
+        // give the surplus blocks back to the allocator.
+        let excess = offs.level0.len().saturating_sub(n_blocks as usize);
+        if excess > 0 {
+            for off in offs.level0.split_off(n_blocks as usize) {
+                if let Some(o) = off {
+                    self.sb.free_block(o, DNODE_ARRAY_BLK);
+                }
+            }
+        }
+
+        // 2) The meta-dnode chain, bottom-up: level 1 re-points at the
+        //    (new) level-0 blkptrs; each level above carries the single
+        //    child blkptr (the chain shape). Each rewrite reuses the
+        //    recorded offset in place, else allocates fresh. A
+        //    `dn_nlevels == 1` dnode has no interior — its tail carries the
+        //    level-0 blkptrs directly (handled in step 3).
+        let top_bp = if offs.nlevels > 1 {
+            let mut top = level0.clone();
+            let mut top_bp = self.write_data_interior(dsobj, &mut offs, 1, &top, ind_size, txg)?;
+            for lvl in 2..offs.nlevels {
+                top = alloc::vec![top_bp];
+                top_bp =
+                    self.write_data_interior(dsobj, &mut offs, lvl as u64, &top, ind_size, txg)?;
+            }
+            top_bp
+        } else {
+            BlkPtr::ZERO
+        };
+
+        // 3) The `objset_phys_t` (the root): re-read C's current one
+        //    (preserving its non-meta-dnode fields), refresh the
+        //    meta-dnode's bps / accounting, and rewrite it at the recorded
+        //    offset (fresh if C's reservation was too small — the g9 guard).
+        let (root_off, root_fresh) = match offs.root {
+            Some(o) => (o, false),
+            None => (self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?, true),
+        };
+        let mut read_bp = BlkPtr::ZERO;
+        read_bp.blk_dva[0] = Dva {
+            asize: OBJSET_PHYS_SIZE_V3 as u64,
+            vdev: 0,
+            offset: root_off,
+            gang: false,
+        };
+        read_bp.lsize = OBJSET_PHYS_SIZE_V3 as u64;
+        read_bp.psize = OBJSET_PHYS_SIZE_V3 as u64;
+        let root_bytes = self
+            .arc
+            .read(
+                Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
+                &read_bp,
+                txg,
+                &self.exec,
+            )
+            .map_err(zio_err)?;
+        if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
+            return Err(Error::Corrupt);
+        }
+        let mut os_phys = ObjsetPhys::from_bytes(&root_bytes);
+        let mut meta = os_phys.os_meta_dnode;
+        meta.dn_maxblkid = n_blocks - 1;
+        meta.dn_used = used;
+        if offs.nlevels == 1 {
+            meta.dn_nblkptr = n_blocks as u8;
+            for (i, bp) in level0.iter().enumerate() {
+                meta.set_blkptr(i, *bp);
+            }
+        } else {
+            meta.set_blkptr(0, top_bp);
+        }
+        os_phys.os_meta_dnode = meta;
+        let root_bp = self.write_mos_block(
+            OBJSET_PHYS_SIZE_V3 as u64,
+            root_off,
+            ot::OBJSET,
+            0,
+            Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
+            &os_phys.to_bytes(),
+            txg,
+        )?;
+
+        // 4) The recorded state (the in-place intent). The root was
+        //    **re-written** (in place or fresh) with a fresh checksum, so the
+        //    MOS record's `ds_bp` must carry the new blkptr — the packed C
+        //    array still carries the old one, which would fail the re-import's
+        //    checksum verify (the A→B→A→B roundtrip's checksum gate).
+        //    A fresh root additionally records its new offset.
+        offs.root = Some(root_off);
+        self.data_offs.insert(dsobj, offs);
+        self.wire_dataset_bp(dsobj, txg, root_bp)?;
+        self.mos_dirty = true;
+        if root_fresh {
+            self.data_root_offs.insert(dsobj, root_off);
+        }
+        self.data_dirty.remove(&dsobj);
+        Ok(root_bp)
+    }
+
+    /// Re-write one interior (level `lvl` ≥ 1) block of `dsobj`'s
+    /// data-objset chain — `child_bps` at the head, the rest holes — at the
+    /// recorded offset (in place) or a fresh allocation: the
+    /// child-before-parent step of [`Self::assemble_data_root`]. The
+    /// bookmark keying `(dsobj, 0, lvl, 0)` matches [`c_data_objset`]'s
+    /// reader.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — a level past the recorded chain;
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small;
+    /// - the mapped ZIO error on a write failure.
+    fn write_data_interior(
+        &mut self,
+        dsobj: u64,
+        offs: &mut DataObjsetOffs,
+        lvl: u64,
+        child_bps: &[BlkPtr],
+        ind_size: u64,
+        txg: Txg,
+    ) -> OxideResult<BlkPtr> {
+        if (lvl as usize) > offs.interior.len() {
+            return Err(Error::Corrupt);
+        }
+        let off = match offs.interior[(lvl as usize) - 1] {
+            Some(o) => o,
+            None => self.sb.alloc_block(ind_size)?,
+        };
+        offs.interior[(lvl as usize) - 1] = Some(off);
+        let mut block = vec![0u8; ind_size as usize];
+        let bp_raw_len = mem::size_of::<BlkPtrRaw>();
+        for (i, bp) in child_bps.iter().enumerate() {
+            let raw = blkptr_raw_to_bytes(&bp.to_raw());
+            let off8 = i * bp_raw_len;
+            block[off8..off8 + bp_raw_len].copy_from_slice(&raw);
+        }
+        self.write_mos_block(
+            ind_size,
+            off,
+            ot::DNODE,
+            lvl as u8,
+            Zbookmark::from_parts(dsobj, 0, lvl, 0),
+            &block,
+            txg,
+        )
+    }
+
+    /// Read one dnode record for the MOS / per-dataset array pack. A
     /// **C-view** record (an A→B imported C pool — the record is a slot in a
     /// packed, possibly LZ4-compressed dnode-array block, named by
     /// [`DmuSuperblock::c_views`]) must be read through the ARC (decompress +
@@ -2017,7 +2353,7 @@ impl DslPool {
     /// record (B→A / legacy — a standalone 512-byte allocation, or a C-view
     /// record just rewritten to one by [`crate::dmu::Objset::write`]) is
     /// read verbatim. The bookmark matches the reader/writer keying
-    /// (`(MOS, 0, 0, block-index)`).
+    /// (`(os_id, 0, 0, block-index)`, with `os_id` = MOS or the dataset).
     ///
     /// # Errors
     ///
@@ -2025,16 +2361,17 @@ impl DslPool {
     /// - the mapped ZIO error on a read failure.
     fn read_record_for_pack(
         &self,
+        os_id: u64,
         objid: u64,
         offset: u64,
         block_index: u64,
         txg: Txg,
     ) -> OxideResult<[u8; DNODE_MIN_SIZE]> {
-        if let Some((bp, slot)) = self.sb.c_views.get(&objid) {
+        if let Some((bp, slot)) = self.sb.c_views.get(&(os_id, objid)) {
             let block = self
                 .arc
                 .read(
-                    Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, block_index),
+                    Zbookmark::from_parts(os_id, 0, 0, block_index),
                     bp,
                     txg,
                     &self.exec,
@@ -4347,8 +4684,19 @@ impl DslPool {
             let mut guard = 0;
             loop {
                 guard += 1;
+                // G3.1: the dirty datasets' data-objsets are re-packed
+                // **before** the space-map pass — their fresh allocations (a
+                // C block too small to rewrite in place) must land in this
+                // pass's maps, and a re-wired `ds_bp` (mos_dirty) must be
+                // packed into the MOS array in the same pass. A failed pack
+                // leaves the flag for the next sync (the loop aborts on the
+                // error).
+                let data_dirty: Vec<u64> = self.data_dirty.iter().copied().collect();
+                for dsobj in &data_dirty {
+                    self.assemble_data_root(*dsobj, txg)?;
+                }
                 let (added, wrote) = self.sync_space_maps(txg)?;
-                if self.mos_dirty || added || wrote {
+                if self.mos_dirty || added || wrote || !data_dirty.is_empty() {
                     self.assemble_mos_root(txg)?;
                 } else {
                     break;
@@ -4897,6 +5245,244 @@ fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
     DmuSuperblock::deserialize(&zio.data_slice())
 }
 
+/// The C-visible block offsets of one dataset's **data objset**, recorded at
+/// import ([`c_data_objset`]) so [`DslPool::assemble_data_root`] re-writes
+/// them **in place** where C reserved full blocks (the K4 in-place intent):
+/// a re-pack at sync keeps the `ds_bp` the MOS record (and any stale C
+/// label) carries valid, and the allocator cursor does not advance.
+#[derive(Debug, Clone)]
+struct DataObjsetOffs {
+    /// The meta-dnode's `dn_nlevels` (1 = the dnode tail carries the level-0
+    /// blkptrs; ≥ 2 = a single interior chain — C's `dn_nblkptr == 1`
+    /// datasets).
+    nlevels: u8,
+    /// The meta-dnode's `dn_indblkshift` (interior size = `1 << shift`).
+    indblkshift: u64,
+    /// The `objset_phys_t` root offset (reusable — the `ds_bp` C wired).
+    root: Option<u64>,
+    /// The level-0 dnode-array block offsets, in blkid order (a `None` slot
+    /// is a C block whose reservation is smaller than oxide re-writes —
+    /// e.g. LZ4-compressed — and must be allocated fresh; C's block is left
+    /// orphaned but accounted, the g9 guard from `restore_mos_offsets`).
+    level0: Vec<Option<u64>>,
+    /// The interior block offsets: `interior[i]` = level `i + 1` (C's
+    /// interior levels run 1..=`dn_nlevels - 1`; empty for `dn_nlevels ==
+    /// 1`). Same `None` guard as [`Self::level0`].
+    interior: Vec<Option<u64>>,
+}
+
+/// Open a C-origin dataset's **data objset** (the A→B half of
+/// `dmu_objset_open`, K9 G3.1): read the `objset_phys_t` (`os_type == 2`),
+/// walk the meta-dnode's dnode-array chain (C's `dn_nblkptr == 1` datasets —
+/// the 6-level tree a fresh C ZPL dataset carries), and reconstruct the
+/// object registry as a **view** over the C dnode array — the per-dataset
+/// mirror of [`c_root_superblock`] for the MOS.
+///
+/// The views are keyed `(dsobj, objid)` — object 1 in a dataset and object 1
+/// in the MOS are different records, so the shared view map must be
+/// per-objset. The returned [`DataObjsetOffs`] records which C blocks
+/// [`DslPool::assemble_data_root`] may rewrite in place (the full-size
+/// reservations); a smaller (compressed) reservation is `None` (allocate
+/// fresh, leave C's block orphaned-but-accounted — the g9 guard).
+///
+/// # Errors
+///
+/// - [`Error::Corrupt`] — a hole root, a truncated `objset_phys_t`, a hole
+///   where the chain must point, or an empty object set;
+/// - [`Error::NotSupported`] — a non-ZFS objset type, or a meta-dnode shape
+///   the walk does not cover (`dn_nblkptr > 1` multi-chain arrays);
+/// - the mapped ZIO error on a read / verify failure.
+fn c_data_objset(
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    dsobj: u64,
+    root: BlkPtr,
+) -> OxideResult<(
+    crate::dmu::space::ObjsetRecord,
+    BTreeMap<(u64, u64), (BlkPtr, u64)>,
+    DataObjsetOffs,
+)> {
+    if root.is_hole() {
+        return Err(Error::Corrupt);
+    }
+    // 1) The `objset_phys_t` (the ARC decompresses LZ4 + verifies
+    //    Fletcher4), keyed at [`DATA_ROOT_LV`] — one level above the
+    //    dnode-tree levels — so it never aliases a dnode-array block (block 0
+    //    is `(dsobj, 0, 0, 0)`) under one ARC key.
+    let root_bytes = arc
+        .read(
+            Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
+            &root,
+            txg,
+            exec,
+        )
+        .map_err(zio_err)?;
+    if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
+        return Err(Error::Corrupt);
+    }
+    let os = ObjsetPhys::from_bytes(&root_bytes);
+    // C `dmu_objset_open_impl` accepts a ZFS dataset objset here (the MOS,
+    // type 1, is the pool's meta objset — not a dataset; zvols, type 3,
+    // arrive with the data-plane work).
+    if os.os_type != 2 {
+        return Err(Error::NotSupported);
+    }
+    let meta = os.os_meta_dnode;
+    if meta.dn_nlevels == 0 || meta.dn_nblkptr == 0 {
+        return Err(Error::Corrupt);
+    }
+
+    const LEAF_BLK: u64 = 1 << 14; // 16 KiB (C `dn_datablkszsec == 32`)
+    const SLOTS_PER_BLOCK: u64 = LEAF_BLK / DNODE_MIN_SIZE as u64; // 32
+    let ind_size = 1u64 << meta.dn_indblkshift;
+    let mut level0: Vec<BlkPtr> = Vec::new();
+    let mut offs = DataObjsetOffs {
+        nlevels: meta.dn_nlevels,
+        indblkshift: meta.dn_indblkshift as u64,
+        root: if root.blk_dva[0].asize >= OBJSET_PHYS_SIZE_V3 as u64 {
+            Some(root.blk_dva[0].offset)
+        } else {
+            None
+        },
+        level0: Vec::new(),
+        interior: if meta.dn_nlevels == 1 {
+            Vec::new()
+        } else {
+            alloc::vec![None; (meta.dn_nlevels - 1) as usize]
+        },
+    };
+
+    // 2) The dnode-array level-0 blocks. C's fresh datasets carry the
+    //    single-chain shape (meta-dnode → L(N-1) → … → L1 → [leaves], slot 0
+    //    live at each level); a `dn_nlevels == 1` dnode carries the leaves in
+    //    its tail (≤ `DN_MAX_NBLKPTR`). C's `dn_nblkptr` is the **slot** count,
+    //    not the live count (a fresh ZPL dataset carries `dn_nblkptr == 3`
+    //    with only slot 0 live), so the single-chain guard is the number of
+    //    live (non-hole) top-level pointers. The bookmark keying `(dsobj, 0,
+    //    lvl, 0)` / `(dsobj, 0, 0, i)` is the meta-chain's key space —
+    //    disjoint from the dnode-block keys (objid ≥ 1) and the B→A fixture
+    //    writer's `(dsobj, 1..11, 0, 0)` slot keying.
+    let n_top = (0..meta.dn_nblkptr as usize)
+        .filter(|&i| !meta.blkptr(i).is_hole())
+        .count();
+    match (meta.dn_nlevels, n_top) {
+        (1, _) => {
+            for i in 0..meta.dn_nblkptr as usize {
+                let bp = meta.blkptr(i);
+                if !bp.is_hole() {
+                    level0.push(bp);
+                }
+            }
+        }
+        (_, 1) => {
+            let bp_raw_len = mem::size_of::<BlkPtrRaw>();
+            let mut lvl = meta.dn_nlevels - 1;
+            let mut bp = meta.blkptr(0);
+            if bp.is_hole() {
+                return Err(Error::Corrupt);
+            }
+            loop {
+                // Record the reusable offset (the full-size-reservation
+                // guard above), then descend: slot 0 of a chain interior is
+                // its single child.
+                if bp.blk_dva[0].asize >= ind_size {
+                    offs.interior[(lvl - 1) as usize] = Some(bp.blk_dva[0].offset);
+                }
+                let bytes = arc
+                    .read(
+                        Zbookmark::from_parts(dsobj, 0, lvl as u64, 0),
+                        &bp,
+                        txg,
+                        exec,
+                    )
+                    .map_err(zio_err)?;
+                if lvl == 1 {
+                    // The level-1 block: its blkptrs are the level-0 array
+                    // blocks (holes are skipped — C frees a leaf without
+                    // shifting the rest).
+                    for chunk in bytes.chunks_exact(bp_raw_len) {
+                        let b = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
+                        if !b.is_hole() {
+                            level0.push(b);
+                        }
+                    }
+                    break;
+                }
+                bp = BlkPtr::from_raw(blkptr_raw_from_bytes(&bytes[..bp_raw_len]));
+                if bp.is_hole() {
+                    return Err(Error::Corrupt);
+                }
+                lvl -= 1;
+            }
+        }
+        _ => return Err(Error::NotSupported),
+    }
+    if level0.is_empty() {
+        return Err(Error::Corrupt);
+    }
+
+    // 3) The object registry (a view over the C dnode array) + the C views
+    //    (keyed `(dsobj, objid)` — object 1 here is a different record from
+    //    the MOS's object 1).
+    let mut objects = BTreeMap::new();
+    let mut c_views = BTreeMap::new();
+    for (bi, bp) in level0.iter().enumerate() {
+        if bp.is_hole() {
+            offs.level0.push(None);
+            continue;
+        }
+        if (bi as u64) > meta.dn_maxblkid {
+            // `dn_maxblkid` is the meta dnode's highest allocated level-0
+            // block id — past it, no array block is live.
+            break;
+        }
+        let block = arc
+            .read(Zbookmark::from_parts(dsobj, 0, 0, bi as u64), bp, txg, exec)
+            .map_err(zio_err)?;
+        // Reuse only if C reserved the full 16 KiB oxide re-writes (a
+        // compressed, smaller-`asize` block must not be — the g9 guard).
+        if bp.blk_dva[0].asize >= LEAF_BLK {
+            offs.level0.push(Some(bp.blk_dva[0].offset));
+        } else {
+            offs.level0.push(None);
+        }
+        let base = bp.blk_dva[0].offset;
+        let n_slots = core::cmp::min(
+            SLOTS_PER_BLOCK,
+            (block.len() as u64) / DNODE_MIN_SIZE as u64,
+        );
+        // A live dnode with `dn_extra_slots == e` occupies `e + 1` slots
+        // (C `dn_num_slots = dn_extra_slots + 1`) — skip its interior slots,
+        // they are bonus bytes, not dnodes.
+        let mut s = 0u64;
+        while s < n_slots {
+            let off = (s as usize) * DNODE_MIN_SIZE;
+            let rec = &block[off..off + DNODE_MIN_SIZE];
+            let phys = DnodePhys::from_bytes(rec);
+            if phys.dn_type == 0 {
+                s += 1; // a free slot (no record)
+                continue;
+            }
+            let objid = (bi as u64) * SLOTS_PER_BLOCK + s;
+            objects.insert(objid, base + s * DNODE_MIN_SIZE as u64);
+            c_views.insert((dsobj, objid), (*bp, s));
+            s += 1 + phys.dn_extra_slots as u64;
+        }
+    }
+    if objects.is_empty() {
+        return Err(Error::Corrupt);
+    }
+
+    // The record (C's default dataset block size is 4 KiB): `used` seeds
+    // from the meta-dnode's `dn_used` (C `dmu_objset_open_impl` reads
+    // `os_used` from there).
+    let mut rec = crate::dmu::space::ObjsetRecord::new(MOS_BLOCKSIZE);
+    rec.used = meta.dn_used;
+    rec.objects = objects;
+    Ok((rec, c_views, offs))
+}
+
 /// Rebuild a [`DmuSuperblock`] from a C-created pool's MOS root (the A→B
 /// import fallback, K9 Work Item C): read the `objset_phys_t` (the `ub_rootbp`
 /// block, decompressed + checksum-verified by the ARC), confirm it is a meta
@@ -5046,7 +5632,7 @@ fn c_root_superblock(
             }
             let objid = (bi as u64) * SLOTS_PER_BLOCK + s;
             objects.insert(objid, base + s * DNODE_MIN_SIZE as u64);
-            c_views.insert(objid, (*bp, s));
+            c_views.insert((MOS_OBJSET_ID, objid), (*bp, s));
             s += 1 + phys.dn_extra_slots as u64;
         }
     }
@@ -7201,7 +7787,10 @@ mod tests {
         // The C view addresses every record inside its dnode-array block
         // (slot < 32, a non-hole block pointer).
         for objid in want.iter() {
-            let (bp, slot) = *sb.c_views.get(objid).expect("a c view per object");
+            let (bp, slot) = *sb
+                .c_views
+                .get(&(MOS_OBJSET_ID, *objid))
+                .expect("a c view per object");
             assert!(!bp.is_hole(), "obj {objid}: a live array block");
             assert!(slot < 32, "obj {objid}: slot within the 16 KiB block");
         }
@@ -7392,7 +7981,9 @@ mod tests {
             .dd
             .dd_child_dir_zapobj;
         assert!(
-            pool.sb().c_views.contains_key(&root_childmap),
+            pool.sb()
+                .c_views
+                .contains_key(&(MOS_OBJSET_ID, root_childmap)),
             "the root child map is a C-view record"
         );
 
@@ -7413,11 +8004,17 @@ mod tests {
         // The parent child map's record moved off the array slot (a raw home
         // now), and the new objects have raw homes too.
         assert!(
-            !pool.sb().c_views.contains_key(&root_childmap),
+            !pool
+                .sb()
+                .c_views
+                .contains_key(&(MOS_OBJSET_ID, root_childmap)),
             "the rewritten record left the array slot"
         );
         assert!(
-            !pool.sb().c_views.contains_key(&data2_dsobj),
+            !pool
+                .sb()
+                .c_views
+                .contains_key(&(MOS_OBJSET_ID, data2_dsobj)),
             "the new dataset's record is a raw allocation"
         );
 
@@ -7435,7 +8032,9 @@ mod tests {
         // rewritten to a raw home now.
         let origin_dsobj = pool.dataset_by_name("$ORIGIN").expect("origin").dsobj;
         assert!(
-            pool.sb().c_views.contains_key(&origin_dsobj),
+            pool.sb()
+                .c_views
+                .contains_key(&(MOS_OBJSET_ID, origin_dsobj)),
             "an untouched C-view record stays a C-view"
         );
 
@@ -7473,6 +8072,195 @@ mod tests {
             let bp = BlkPtr::from_raw(pool2.dataset_by_name(name).expect("the dataset").ds.ds_bp);
             assert!(!bp.is_hole(), "{name}: the ds_bp is wired");
         }
+    }
+
+    // -- G3.1: the A→B data-objset open + dnode-array write-back -----------
+
+    #[test]
+    fn a_to_b_import_opens_a_dataset_objset_readonly() {
+        use crate::dsl::zpl_fixture as z;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        // A C pool always carries its space maps (C's first sync
+        // materializes them); the A→B import seeds the space allocator from
+        // them.
+        pool1
+            .sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+        // The G3.1 dataset: a C-visible child whose data objset is the
+        // golden ZPL fixture (obj 1 master node, obj 35 SA registry, obj 36
+        // SA layouts) — the sync wires its `ds_bp` (the K4 hole-fill) by
+        // writing the fixture tree into the child's fresh data-objset root.
+        pool1
+            .create_dataset("data", TXG)
+            .expect("create the dataset");
+        let data_dsobj = pool1
+            .dataset_by_name("tank/data")
+            .expect("the dataset")
+            .dsobj;
+        pool1
+            .sync(TXG)
+            .expect("sync (wire the dataset's data objset)");
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the refreshed MOS root");
+
+        // The A→B import (K9 item 3): the child's data objset lives only in
+        // the C root (`ds.ds_bp`), so its registry is built on demand — the
+        // per-objset `c_views` (keyed `(dsobj, objid)`), not the MOS's.
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+
+        // The G3.1 open: the data objset's registry is a view over the C
+        // dnode array (per-objset keying), and the golden fixture objects
+        // read back byte-exact through the objset data path.
+        let mut os = pool
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("open the dataset's data objset");
+        assert!(
+            pool.sb().objsets.contains_key(&data_dsobj),
+            "the data objset is registered in the pool"
+        );
+        assert!(
+            pool.sb().c_views.contains_key(&(data_dsobj, 1)),
+            "object 1 is a per-dataset C-view (not the MOS's object 1)"
+        );
+        let arc = arc();
+        assert_eq!(
+            os.read(1, 0, TXG, &arc, &pool.exec).expect("obj 1"),
+            z::OBJ1.to_vec()
+        );
+        assert_eq!(
+            os.read(35, 0, TXG, &arc, &pool.exec).expect("obj 35"),
+            z::OBJ35.to_vec()
+        );
+        assert_eq!(
+            os.read(36, 0, TXG, &arc, &pool.exec).expect("obj 36 blk 0"),
+            z::OBJ36_0.to_vec()
+        );
+        assert_eq!(
+            os.read(36, 1, TXG, &arc, &pool.exec).expect("obj 36 blk 1"),
+            z::OBJ36_1.to_vec()
+        );
+        pool.close_dataset_objset(data_dsobj, os);
+    }
+
+    #[test]
+    fn a_to_b_write_path_writes_a_data_block_to_a_dataset() {
+        use crate::dsl::zpl_fixture as z;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        pool1
+            .sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+        pool1
+            .create_dataset("data", TXG)
+            .expect("create the dataset");
+        let data_dsobj = pool1
+            .dataset_by_name("tank/data")
+            .expect("the dataset")
+            .dsobj;
+        pool1
+            .sync(TXG)
+            .expect("sync (wire the dataset's data objset)");
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the refreshed MOS root");
+
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+
+        // The G3.1 write path: overwrite one body block (obj 36 blk 0)
+        // through the objset data path. The written record leaves the C
+        // array slot (a fresh raw home — `sync_dnode_record`'s C-view move);
+        // the close adopts the superblock and marks the data objset dirty so
+        // the next sync re-packs it into the C-visible dnode array.
+        let mut os = pool
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("open the dataset's data objset");
+        let new_bytes = vec![0xABu8; z::OBJ36_0.len()];
+        os.write(36, 0, new_bytes.clone(), TXG, &arc(), &pool.exec)
+            .expect("write obj 36 blk 0");
+        pool.close_dataset_objset(data_dsobj, os);
+
+        // The sync re-packs the data objset (the written record from its raw
+        // home, the untouched records through the ARC) and refreshes the MOS.
+        pool.sync(TXG).expect("sync (re-pack the data objset)");
+        let new_root = pool.last_mos_root().expect("a refreshed MOS root");
+        assert!(!new_root.is_hole());
+
+        // The re-import (the C `zfs list` + `zfs mount` half): the write is
+        // C-visible, and the untouched C records are not clobbered (objs
+        // 1/35/36-blk1 still read back byte-exact).
+        let exec2 = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool2 = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec2,
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("re-import after the A→B sync");
+        pool2
+            .restore_mos_offsets(new_root, TXG)
+            .expect("restore the mos offsets");
+        let mut os2 = pool2
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("reopen the data objset");
+        let arc = arc();
+        assert_eq!(
+            os2.read(36, 0, TXG, &arc, &pool2.exec)
+                .expect("obj 36 blk 0 (written)"),
+            new_bytes
+        );
+        assert_eq!(
+            os2.read(1, 0, TXG, &arc, &pool2.exec)
+                .expect("obj 1 (untouched)"),
+            z::OBJ1.to_vec()
+        );
+        assert_eq!(
+            os2.read(35, 0, TXG, &arc, &pool2.exec)
+                .expect("obj 35 (untouched)"),
+            z::OBJ35.to_vec()
+        );
+        assert_eq!(
+            os2.read(36, 1, TXG, &arc, &pool2.exec)
+                .expect("obj 36 blk 1 (untouched)"),
+            z::OBJ36_1.to_vec()
+        );
+        pool2.close_dataset_objset(data_dsobj, os2);
     }
 
     #[test]

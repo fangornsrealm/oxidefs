@@ -1016,13 +1016,13 @@ impl Objset {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        if self.sb.c_views.contains_key(&objid) {
+        if self.sb.c_views.contains_key(&(self.id, objid)) {
             // C-view: rewrite to a fresh raw offset (see above) and drop the
             // array-slot view so a later `load_dnode` reads the raw record.
             let fresh = self.sb.alloc_block(DNODE_BYTES)?;
             write_raw(fresh, dnode_bytes, txg, executor)?;
             self.record_mut().objects.insert(objid, fresh);
-            self.sb.c_views.remove(&objid);
+            self.sb.c_views.remove(&(self.id, objid));
         } else {
             // RAW: the registry is the authoritative record location. A prior
             // C-view rewrite (an earlier `sync_dnode_record` on this object)
@@ -1055,7 +1055,7 @@ impl Objset {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        let bytes = match self.sb.c_views.get(&objid) {
+        let bytes = match self.sb.c_views.get(&(self.id, objid)) {
             Some((bp, slot)) => {
                 // The ARC key names the **array block** (index `objid /`
                 // DNODES_PER_ARRAY_BLOCK`), not the slot: `c_root_superblock`

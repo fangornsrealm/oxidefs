@@ -274,15 +274,18 @@ pub struct DmuSuperblock {
     pub next_objset_id: u64,
     /// The objset registry: `objset_id → record`.
     pub objsets: BTreeMap<u64, ObjsetRecord>,
-    /// The A→B C-dnode-array view (K9 Work Item C): for an imported C pool,
-    /// `objid → (the dnode-array block's blkptr, the slot within it)` — the
-    /// object's 512-byte record lives *inside* the (possibly LZ4-compressed)
-    /// 16 KiB C dnode-array block at that slot, and
+    /// The A→B C-dnode-array view (K9 Work Item C, G3.1): for an imported C
+    /// pool, `(objset_id, objid) → (the dnode-array block's blkptr, the slot
+    /// within it)` — the object's 512-byte record lives *inside* the
+    /// (possibly LZ4-compressed) 16 KiB C dnode-array block at that slot, and
     /// [`crate::dmu::objset::Objset`] reads it through the ARC (decompress +
-    /// verify) instead of a raw device offset. Empty for a B→A pool (whose
-    /// records are raw 512-byte regions addressed by
+    /// verify) instead of a raw device offset. The key is per-objset: the MOS
+    /// and every imported dataset's data objset each carry their own object
+    /// ids (object 1 in the MOS and object 1 in a dataset are distinct
+    /// records, so a bare objid key would collide them). Empty for a B→A pool
+    /// (whose records are raw 512-byte regions addressed by
     /// [`ObjsetRecord::objects`]).
-    pub c_views: BTreeMap<u64, (BlkPtr, u64)>,
+    pub c_views: BTreeMap<(u64, u64), (BlkPtr, u64)>,
     /// The C-compatible space allocator (K9 Work Items D/E/F): the
     /// per-metaslab space-map group whose `alloc` / `free` are routed through
     /// [`Self::alloc_block`] / [`Self::free_block`] / [`Self::free_space`].
@@ -534,7 +537,8 @@ impl DmuSuperblock {
         // v1 blob without it deserializes with an empty view — backward-
         // compatible). Zero for a B→A pool, so its on-disk form is unchanged.
         v.extend_from_slice(&(self.c_views.len() as u32).to_le_bytes());
-        for (&objid, (bp, slot)) in &self.c_views {
+        for (&(os_id, objid), (bp, slot)) in &self.c_views {
+            v.extend_from_slice(&os_id.to_le_bytes());
             v.extend_from_slice(&objid.to_le_bytes());
             v.extend_from_slice(&slot.to_le_bytes());
             v.extend_from_slice(&blkptr_raw_to_bytes(&bp.to_raw()));
@@ -602,10 +606,11 @@ impl DmuSuperblock {
         let mut c_views = BTreeMap::new();
         if r.pos < r.buf.len() {
             for _ in 0..r.u32()? {
+                let os_id = r.u64()?;
                 let objid = r.u64()?;
                 let slot = r.u64()?;
                 let raw = blkptr_raw_from_bytes(r.take(mem::size_of::<BlkPtrRaw>())?);
-                c_views.insert(objid, (BlkPtr::from_raw(raw), slot));
+                c_views.insert((os_id, objid), (BlkPtr::from_raw(raw), slot));
             }
         }
 
@@ -859,7 +864,7 @@ mod tests {
         };
         bp.lsize = 1 << 14;
         bp.psize = 1 << 14;
-        sb.c_views.insert(3, (bp, 5));
+        sb.c_views.insert((1, 3), (bp, 5));
 
         let bytes = sb.serialize();
         let back = DmuSuperblock::deserialize(&bytes).unwrap();
@@ -867,7 +872,7 @@ mod tests {
 
         // A v1 blob without the trailing section (the old format — truncated
         // at the `objsets` section) still deserializes: empty view.
-        let legacy = &bytes[..bytes.len() - 148]; // cut the whole `c_views` section (4 + 144)
+        let legacy = &bytes[..bytes.len() - 156]; // cut the whole `c_views` section (4 + 152)
         let back = DmuSuperblock::deserialize(legacy).unwrap();
         assert!(back.c_views.is_empty());
     }
