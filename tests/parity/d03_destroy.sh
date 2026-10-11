@@ -120,16 +120,21 @@ elif [ "$BACKEND" = oxide ]; then
     AVAIL_EMPTY="$(printf '%s\n' "$OUT" | grep -o '"available": [0-9]*' | head -1 | awk '{print $2}')"
     [ -n "$AVAIL_EMPTY" ] || fail "no available cell in baseline list"
 
-    # EBUSY on hold (the engine model: the tag holds the dataset itself)
+    # EBUSY on hold (C model — the K8b hold/release parity slice: the hold
+    # attaches to a SNAPSHOT; destroying the held snapshot is refused).
     run_cmd "$OFS" create "$POOL/data"
     assert_rc 0 "$RC" "recreate $POOL/data"
-    run_cmd "$OFS" hold t "$POOL/data"
+    run_cmd "$OFS" snapshot "$POOL/data@snap"
+    assert_rc 0 "$RC" "snapshot"
+    run_cmd "$OFS" hold t "$POOL/data@snap"
     assert_rc 0 "$RC" "hold tag t"
-    run_cmd "$OFS" destroy "$POOL/data"
-    assert_rc 1 "$RC" "held dataset destroy refused"
-    assert_eq "held refusal wording" "cannot destroy '$POOL/data': dataset is busy" "$ERR"
-    run_cmd "$OFS" release t "$POOL/data"
+    run_cmd "$OFS" destroy "$POOL/data@snap"
+    assert_rc 1 "$RC" "held snapshot destroy refused"
+    assert_contains "held refusal wording" "being held" "$ERR"
+    run_cmd "$OFS" release t "$POOL/data@snap"
     assert_rc 0 "$RC" "release tag t"
+    run_cmd "$OFS" destroy "$POOL/data@snap"
+    assert_rc 0 "$RC" "held snapshot destroy after release"
     run_cmd "$OFS" destroy "$POOL/data"
     assert_rc 0 "$RC" "destroy after release"
 

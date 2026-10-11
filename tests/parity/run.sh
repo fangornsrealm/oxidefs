@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# D01–D06 parity driver — PLAN_integration_test_harness.md §3.
+# D01–D11 parity driver — PLAN_integration_test_harness.md §3.
 #
 #   make parity                  both backends (zfs, then oxide)
 #   make parity BACKEND=oxide    a single backend
@@ -133,7 +133,22 @@ run_zfs_backend() {
     run_d zfs D02 d02_list.sh
     run_d zfs D03 d03_destroy.sh
     run_d zfs D04 d04_mount_io.sh
+    run_d zfs D05 d05_rename.sh
     run_d zfs D06 d06_properties.sh
+    run_d zfs D07 d07_holds.sh
+    run_d zfs D08 d08_allow.sh
+    run_d zfs D09 d09_upgrade.sh
+    # D10 (userspace/groupspace/projectspace + projid + the quota-property
+    # family — P1.7 D10 slices 1–5): the shared set/get pins are
+    # byte-identical across backends; the verb/projid/project-quota rows are
+    # pinned per branch (d10_userquota.sh carries the documented
+    # divergences — the C oracle ships the `project` feature, the engine
+    # has no project-quota family).
+    run_d zfs D10 d10_userquota.sh
+    # D11 (share / unshare — K4 §5.20 CLI parity): every dataset is a legacy
+    # share in the MVP (both `sharenfs` / `sharesmb` off) → the explicit `<ds>`
+    # form is the C two-line legacy error and the `-a` pass is silent rc 0.
+    run_d zfs D11 d11_share_unshare.sh
     run_d zfs S01 s01_snapshot.sh
     run_d zfs S02 s02_clone.sh
     run_d zfs S03 s03_destroy_snap.sh
@@ -166,7 +181,16 @@ run_oxide_backend() {
     run_d oxide D02 d02_list.sh
     run_d oxide D03 d03_destroy.sh
     run_d oxide D04 d04_mount_io.sh
+    run_d oxide D05 d05_rename.sh
     run_d oxide D06 d06_properties.sh
+    run_d oxide D07 d07_holds.sh
+    run_d oxide D08 d08_allow.sh
+    run_d oxide D09 d09_upgrade.sh
+    # D10 — see the zfs-branch note (d10_userquota.sh pins the per-branch
+    # verb/projid/project-quota divergences).
+    run_d oxide D10 d10_userquota.sh
+    # D11 (share / unshare — K4 §5.20 CLI parity) — see the zfs-branch note.
+    run_d oxide D11 d11_share_unshare.sh
     run_d oxide S01 s01_snapshot.sh
     run_d oxide S02 s02_clone.sh
     run_d oxide S03 s03_destroy_snap.sh
@@ -250,4 +274,4 @@ fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01–D06 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'
+printf 'D01–D11 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'

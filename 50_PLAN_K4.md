@@ -761,11 +761,16 @@ Implementation notes:
      (slice 3) + quota enforcement (P1.8: EDQUOT on write / truncate
      growth / chown) + `objused`/`objquota` object counters (slice 4) +
      the `ofs set`/`ofs get` quota-property family (slice 5 — C
+     (slice 5 — C
      `zfs_valid_proplist` / `zfs_prop_get_userquota` semantics). Remaining:
      the dataset `quota=` ENOSPC (P1.8 metaslab, needs P0.3); the
      project family is out of scope (C's ENOTSUP/readonly wordings on
-     `set`, the `-`/`-` row on `get`); the stale `d10_userquota.sh`
-     harness port is separate.** The SA prerequisite has
+     `set`, the `-`/`-` row on `get`). The stale `d10_userquota.sh`
+     parity-harness port is **done (2026-10-11)**: D10 is a real PASS on
+     both backends (shared byte-parity pins + per-branch verb pins),
+     the D01–D11 series is restored in `tests/parity/run.sh`, and the
+     stale oxide D03 hold model was fixed while the gate went green.**
+     The SA prerequisite has
      landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
      carries it on a dedicated `DMU_OT_SA` object (C `z_is_sa`/`zfs_sa_upgrade`
@@ -838,10 +843,15 @@ Implementation notes:
      oracle: the dataset `quota=` ENOSPC (P1.8 metaslab, needs P0.3)
      and the project-quota family (no MVP counterpart — C's
      ENOTSUP/readonly wordings and the `-`/`-` row are the documented
-     MVP behavior). The parity harness records D10 as a documented
-     SKIP on both backends (`tests/parity/d10_userquota.sh`, the exit-99
-     convention); its INVAL preamble is stale now that slices 1-5 have
-     landed — porting its assertions is a separate harness task.
+     MVP behavior). The parity-harness port is **done (2026-10-11)**:
+     `tests/parity/d10_userquota.sh` is now a real assertion harness
+     (shared byte-parity pins run identically on both backends +
+     per-branch verb pins; the exit-99 self-skip is gone), D10 PASSES
+     on both backends, and the D01–D11 series stripped by in-progress
+     commit `ad966d2` is restored in `tests/parity/run.sh`; the full
+     gate is green, with the stale oxide D03 hold model (pre-K8b
+     dataset-tag holds) fixed to the C/K8b snapshot-hold flow while the
+     gate was being made green.
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).
