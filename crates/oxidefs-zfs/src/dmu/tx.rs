@@ -29,11 +29,24 @@
 //! ## assign / wait
 //!
 //! [`Tx::try_assign`] / [`Tx::assign`] (C `dmu_tx_try_assign` /
-//! `dmu_tx_assign`) and [`Tx::wait`] (C `dmu_tx_wait`) exist for API
-//! parity. The MVP commit is **synchronous**: the I/O runs inside
-//! `commit`, so `assign` always succeeds and `wait` is a no-op. The real
-//! txg slot engine is the DSL sync-job queue (the C `dsl_pool_sync`),
-//! which owns txg ordering; `Tx` is the DMU-level primitive it drives.
+//! `dmu_tx_assign`) check the tx's worst-case space (the holds'
+//! [`DnodeHold::space_towrite`] sum — C's Σ `txh_space_towrite`, the
+//! `dmu_tx_count_write` / `dmu_tx_count_dnode` / `dmu_tx_count_free`
+//! accounting) against the pool budget and reserve it (C
+//! `dsl_dir_tempreserve_space`, the pool-root branch): [`Error::NoSpaceLeft`]
+//! when the free space left after the other in-flight reservations (C
+//! `est_inflight`) cannot cover it. **The ENOSPC fires at assign time —
+//! before commit**, when the space would otherwise be allocated inside
+//! [`Dnode::sync_block`]. The reservation stays in flight (C
+//! `dd_tempreserved`, on the [`DmuSuperblock`]) until the tx is finalized:
+//! [`Tx::commit`] releases it (the space is now the real charge — C
+//! dmu_tx.c:1454) and [`Tx::abort`] releases it too (C dmu_tx.c:1473).
+//!
+//! [`Tx::wait`] (C `dmu_tx_wait`) exists for API parity. The MVP commit is
+//! **synchronous**: the I/O runs inside `commit`, so `assign` never blocks
+//! and `wait` is a no-op. The real txg slot engine is the DSL sync-job queue
+//! (the C `dsl_pool_sync`), which owns txg ordering; `Tx` is the DMU-level
+//! primitive it drives.
 //!
 //! ## MVP deviations (documented)
 //!
@@ -48,6 +61,16 @@
 //! - **`THT_ZAP` / `THT_CLONE` / `THT_APPEND` / `THT_SPILL`** are not
 //!   modeled as hold types: spill goes through `Dnode::sync_spill`
 //!   directly, ZAP through `Objset` (existing behavior).
+//! - **No ERESTART retry**: C's `dmu_tx_assign` loops on ERESTART (the
+//!   in-flight throttle: wait for the open txg to close, re-check). The
+//!   MVP has no txg slot queue, so an over-budget tx is refused outright
+//!   (`ENOSPC`) — the caller retries once in-flight space drains.
+//! - **The budget check is the pool root only**: C's
+//!   `dsl_dir_tempreserve_space` also walks the dataset's dir chain (the
+//!   per-dataset quota → EDQUOT, the `ZFS_SPACE_CHECK_RESERVED` netfree
+//!   branch). The MVP checks the pool budget against
+//!   [`DmuSuperblock::free_space`] only; the dataset-quota surface lives at
+//!   the ZPL layer (the P1.8 gates).
 //!
 //! ## no_std
 //!
@@ -62,7 +85,7 @@ use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
 use crate::dmu::dnode::{ot, zio_err, Dnode};
-use crate::dmu::space::DmuSuperblock;
+use crate::dmu::space::{DmuSuperblock, DNODE_BYTES};
 use crate::io::api::zio_write_phys;
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
@@ -80,6 +103,10 @@ pub struct DnodeHold {
     freed: Vec<(u64, u64)>,
     /// The target bonus length (C `THT_BONUS`; 0 = no bonus hold).
     bonus: u16,
+    /// The net space this hold writes to the pool (C `txh_space_towrite`):
+    /// the staged writes + the dnode record(s) − the freed extents. May be
+    /// net-negative (a free-dominated hold, C `dmu_tx_count_free`).
+    space_towrite: i64,
 }
 
 impl DnodeHold {
@@ -89,6 +116,7 @@ impl DnodeHold {
             writes: BTreeSet::new(),
             freed: Vec::new(),
             bonus: 0,
+            space_towrite: 0,
         }
     }
 
@@ -114,6 +142,12 @@ impl DnodeHold {
     pub const fn bonus(&self) -> u16 {
         self.bonus
     }
+
+    /// The net space this hold writes (C `txh_space_towrite`).
+    #[must_use]
+    pub const fn space_towrite(&self) -> i64 {
+        self.space_towrite
+    }
 }
 
 /// A transaction over **many dnodes** of one objset (the C `dmu_tx_t`),
@@ -136,6 +170,13 @@ pub struct Tx {
     holds: BTreeMap<usize, DnodeHold>,
     /// Reserved pool space (C `THT_SPACE`): released on [`Self::abort`].
     reserved: u64,
+    /// The tx is assigned to the open txg (C `tx_txg != 0`): the budget
+    /// check passed and the pool reservation is in flight.
+    assigned: bool,
+    /// The bytes this tx reserved in the pool at assign time (C
+    /// `tx_tempreserve_cookie`'s `asize`): released on commit or abort
+    /// (C `dsl_dir_tempreserve_clear`).
+    pool_reserved: u64,
     /// The tx has committed (C: the tx is destroyed after `dmu_tx_commit`).
     committed: bool,
     /// The tx was aborted (C: the tx is destroyed after `dmu_tx_abort`).
@@ -158,11 +199,16 @@ impl Tx {
             new_object: new_object.map(Arc::clone),
             holds: BTreeMap::new(),
             reserved: 0,
+            assigned: false,
+            pool_reserved: 0,
             committed: false,
             aborted: false,
         };
         if let Some(dn) = new_object {
-            this.register(dn);
+            let hold = this.register(dn);
+            // C `dmu_tx_hold_object` (THT_NEWOBJECT) → `dmu_tx_count_dnode`:
+            // the fresh dnode's record is counted (DNODE_MIN_SIZE).
+            hold.space_towrite = hold.space_towrite.saturating_add(DNODE_BYTES as i64);
         }
         this
     }
@@ -206,6 +252,10 @@ impl Tx {
         data: Vec<u8>,
     ) -> OxideResult<()> {
         let hold = self.register(dn);
+        // C `dmu_tx_count_write`: the written bytes are counted against the
+        // pool budget (the worst-case on-disk size — no compression at this
+        // layer, so the staged length is the estimate).
+        hold.space_towrite = hold.space_towrite.saturating_add(data.len() as i64);
         // `stage` reserves the slot (C `dnode_alloc_block`) and marks the
         // dnode dirty, on the shared node.
         dn.stage(level, blkid, data)?;
@@ -222,6 +272,10 @@ impl Tx {
     pub fn hold_free(&mut self, dn: &Arc<Dnode>, off: u64, len: u64) -> Vec<(u64, u64)> {
         let hold = self.register(dn);
         let freed = dn.free_range(off, len);
+        // C `dmu_tx_count_free`: the freed bytes are net-negative space
+        // (a free-dominated hold may drive the tx's total below zero).
+        let freed_bytes: i64 = freed.iter().map(|&(_, sz)| sz as i64).sum();
+        hold.space_towrite = hold.space_towrite.saturating_sub(freed_bytes);
         hold.freed.extend_from_slice(&freed);
         freed
     }
@@ -239,6 +293,9 @@ impl Tx {
             return Err(Error::NotFound);
         }
         let hold = self.register(dn);
+        // C `dmu_tx_hold_bonus` → `dmu_tx_count_dnode`: the record rewrite
+        // is counted (DNODE_MIN_SIZE).
+        hold.space_towrite = hold.space_towrite.saturating_add(DNODE_BYTES as i64);
         hold.bonus = bonuslen;
         dn.set_dirty();
         Ok(())
@@ -253,17 +310,52 @@ impl Tx {
 
     // -- assign (C `dmu_tx_try_assign` / `dmu_tx_assign`) ------------------
 
-    /// Try to assign the tx to the open txg (C `dmu_tx_try_assign`): MVP
-    /// synchronous model — there is no slot queue to contend for, so this
-    /// always succeeds (the DSL sync engine owns txg ordering).
-    pub fn try_assign(&mut self) -> OxideResult<()> {
+    /// Try to assign the tx to the open txg (C `dmu_tx_try_assign`): check
+    /// the tx's worst-case space against the pool budget and reserve it.
+    ///
+    /// The check is C's pool-root branch (`dsl_dir_tempreserve_space` at
+    /// the pool, where the dataset dir has no parent): the free space left
+    /// after the other in-flight reservations (C `est_inflight`, the pool's
+    /// [`DmuSuperblock::tempreserved`]) must cover the tx's
+    /// [`Self::space_towrite`] — otherwise [`Error::NoSpaceLeft`]. **The
+    /// ENOSPC fires at assign time, not at the [`Dnode::sync_block`]`
+    /// allocation at commit** (the C3 invariant, 34 §4.4). On success the
+    /// reservation stays in flight until the tx is finalized by
+    /// [`Self::commit`] or [`Self::abort`].
+    ///
+    /// Idempotent: an already-assigned tx is returned as-is (C: a tx is
+    /// assigned to one open txg), so the reservation is never doubled.
+    ///
+    /// # Errors
+    ///
+    /// [`oxidefs_core::Error::NoSpaceLeft`] — the pool budget (minus the
+    /// other in-flight reservations) cannot cover the tx.
+    pub fn try_assign(&mut self, sb: &mut DmuSuperblock) -> OxideResult<()> {
+        if self.assigned {
+            return Ok(());
+        }
+        // C `dmu_tx_try_assign`: `asize = spa_get_worst_case_asize(spa,
+        // towrite)`; the reservation happens only for a positive estimate
+        // (a free-dominated tx reserves nothing).
+        let towrite = self.space_towrite();
+        if towrite > 0 {
+            let bytes = towrite as u64;
+            let avail = sb.free_space().saturating_sub(sb.tempreserved());
+            if avail < bytes {
+                return Err(Error::NoSpaceLeft);
+            }
+            sb.tempreserve(bytes);
+            self.pool_reserved = bytes;
+        }
+        self.assigned = true;
         Ok(())
     }
 
-    /// Assign the tx, "waiting" for a free txg slot (C `dmu_tx_assign`):
-    /// MVP synchronous model — same as [`Self::try_assign`].
-    pub fn assign(&mut self) -> OxideResult<()> {
-        self.try_assign()
+    /// Assign the tx (C `dmu_tx_assign`): one [`Self::try_assign`] attempt
+    /// in the MVP synchronous model — no ERESTART retry loop (there is no
+    /// txg slot queue to wait on; see the module docs).
+    pub fn assign(&mut self, sb: &mut DmuSuperblock) -> OxideResult<()> {
+        self.try_assign(sb)
     }
 
     // -- commit (C `dmu_tx_commit` → `dmu_sync_tx`) ------------------------
@@ -289,6 +381,28 @@ impl Tx {
         if self.committed || self.aborted {
             return Ok(()); // already finalized (C: the tx is destroyed)
         }
+        let result = self
+            .commit_holds(sb, arc, executor)
+            .and_then(|()| sb.persist(self.txg, executor));
+        // C `dmu_tx_commit` (dmu_tx.c:1454): the temporary reservation is
+        // released once the tx is finalized — on success the space is the
+        // real charge (allocated during the sync above); on failure the tx
+        // is dead and must not leak its reservation.
+        self.release_reservation(sb);
+        result?;
+        self.committed = true;
+        Ok(())
+    }
+
+    /// The per-dnode commit walk (the C `dmu_sync_tx` body) — the
+    /// [`Self::commit`] body, split out so the reservation release runs on
+    /// both the success and the failure paths.
+    fn commit_holds(
+        &self,
+        sb: &mut DmuSuperblock,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
         for hold in self.holds.values() {
             let dn = &hold.dn;
             // The blocks this txg touched on this dnode: whatever is
@@ -324,26 +438,20 @@ impl Tx {
             write_raw(dn.dnode_offset, &dnode_bytes, self.txg, executor)?;
         }
 
-        // 4) the pool superblock (C `dmu_sync_pool` → `spa_sync`), after
-        //    every dnode's record. A C-model pool's `persist` is a no-op
-        //    (the blob must not exist — C allocates from asize 0 up); a
-        //    legacy pool writes it.
-        sb.persist(self.txg, executor)?;
-
-        self.committed = true;
         Ok(())
     }
 
     // -- abort / wait (C `dmu_tx_abort` / `dmu_tx_wait`) -------------------
 
     /// Abort the staged mutations (C `dmu_tx_abort` → `dmu_txundo_*`):
-    /// unstage every held dnode and release the reserved space. No bytes
-    /// were made durable (the MVP allocates pool space at commit, in
-    /// [`Dnode::sync_block`], so an aborted tx reclaims nothing from the
-    /// pool). Holed free-ranges stay holed (documented MVP deviation);
-    /// the staged state is cleared on the shared dnode, so every handle
-    /// to the object sees the abort.
-    pub fn abort(&mut self) {
+    /// unstage every held dnode, release the reserved pool space, and
+    /// discard the in-flight reservation (C `dsl_dir_tempreserve_clear`,
+    /// dmu_tx.c:1473). No bytes were made durable (the MVP allocates pool
+    /// space at commit, in [`Dnode::sync_block`], so an aborted tx
+    /// reclaims nothing from the pool). Holed free-ranges stay holed
+    /// (documented MVP deviation); the staged state is cleared on the
+    /// shared dnode, so every handle to the object sees the abort.
+    pub fn abort(&mut self, sb: &mut DmuSuperblock) {
         if self.committed {
             return; // a committed tx cannot be aborted
         }
@@ -352,7 +460,17 @@ impl Tx {
             hold.writes.clear(); // C dmu_txundo_write: the write holds are undone
         }
         self.reserved = 0;
+        self.release_reservation(sb);
         self.aborted = true;
+    }
+
+    /// Release this tx's pool reservation (C `dsl_dir_tempreserve_clear`):
+    /// on commit (the charge is real) or on abort (nothing was charged).
+    fn release_reservation(&mut self, sb: &mut DmuSuperblock) {
+        if self.pool_reserved != 0 {
+            sb.unreserve(self.pool_reserved);
+            self.pool_reserved = 0;
+        }
     }
 
     /// Wait for the transaction to complete (C `dmu_tx_wait`): the MVP
@@ -406,6 +524,27 @@ impl Tx {
     #[must_use]
     pub const fn reserved_space(&self) -> u64 {
         self.reserved
+    }
+
+    /// The net space the tx writes to the pool (C: the Σ `txh_space_towrite`
+    /// summed in `dmu_tx_try_assign`): the per-hold writes + dnode records
+    /// − frees, plus the THT_SPACE holds (C `dmu_tx_hold_space` counts into
+    /// the same refcount). May be negative for a free-dominated tx — such a
+    /// tx reserves nothing at assign time (C's `asize != 0` guard).
+    #[must_use]
+    pub fn space_towrite(&self) -> i64 {
+        self.holds
+            .values()
+            .map(|h| h.space_towrite)
+            .sum::<i64>()
+            .saturating_add(self.reserved as i64)
+    }
+
+    /// Whether the tx is assigned to the open txg (C `tx_txg != 0`): the
+    /// budget check passed and the pool reservation is in flight.
+    #[must_use]
+    pub const fn assigned(&self) -> bool {
+        self.assigned
     }
 
     /// The objset id.
@@ -589,7 +728,7 @@ mod tests {
         assert_eq!(tx.dirty_count(), 1);
         let (mut sb, arc, rec) = pool();
         let free_before = sb.free_space();
-        tx.abort();
+        tx.abort(&mut sb);
         assert!(tx.is_aborted());
         assert_eq!(tx.dirty_count(), 0, "the write holds are undone");
         assert!(
@@ -604,7 +743,7 @@ mod tests {
         tx2.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
             .expect("hold");
         tx2.commit(&mut sb, &arc, &rec).expect("commit");
-        tx2.abort(); // no-op on a committed tx
+        tx2.abort(&mut sb); // no-op on a committed tx
         assert!(tx2.is_committed());
         assert!(!tx2.is_aborted());
     }
@@ -642,9 +781,24 @@ mod tests {
     fn wait_is_a_noop_and_assign_succeeds() {
         let dn = fresh_dnode(OBJ, DNODE_OFFSET);
         let mut tx = Tx::new(OS, &dn, TXG, true);
-        tx.try_assign().expect("try_assign");
-        tx.assign().expect("assign");
+        let (mut sb, _arc, _rec) = pool();
+        tx.try_assign(&mut sb).expect("try_assign");
+        tx.assign(&mut sb).expect("assign (idempotent)");
+        assert!(tx.assigned(), "the budget check passed and reserved");
+        assert_eq!(
+            sb.tempreserved(),
+            DNODE_BYTES,
+            "only the new dnode record is counted"
+        );
+        assert_eq!(
+            sb.tempreserved(),
+            DNODE_BYTES,
+            "the second assign reserved nothing more"
+        );
         tx.wait(); // does not panic
+                   // The reservation is in flight until the tx is finalized.
+        tx.abort(&mut sb);
+        assert_eq!(sb.tempreserved(), 0, "the abort releases it");
     }
 
     // -- write-coherence (C `dmu_read` → `db_dirty`, audit §3) --------------
@@ -662,7 +816,7 @@ mod tests {
         tx.hold_write(&dn, 0, 0, staged.clone()).expect("stage");
         assert_eq!(tx.dirty_count(), 1);
 
-        let (_sb, arc, rec) = pool();
+        let (mut sb, arc, rec) = pool();
         let buf = crate::dmu::dbuf::DmuBuf::hold(Arc::clone(&dn), 0, 0);
         assert!(buf.is_dirty(), "the reader's handle sees the staged write");
         assert_eq!(buf.read(&arc, TXG, &rec).expect("read"), staged);
@@ -674,7 +828,7 @@ mod tests {
         // The shared node says the block is staged — and an abort clears it
         // for every handle, not just the tx's.
         assert!(dn.is_staged(0, 0));
-        tx.abort();
+        tx.abort(&mut sb);
         assert!(!dn.is_staged(0, 0), "abort unstages on the shared dnode");
         assert!(buf
             .read(&arc, TXG, &rec)
@@ -775,9 +929,9 @@ mod tests {
         assert_eq!(tx.dirty_count(), 2);
         assert_eq!(tx.reserved_space(), 64 << 20);
 
-        let (sb, _arc, rec) = pool();
+        let (mut sb, _arc, rec) = pool();
         let free_before = sb.free_space();
-        tx.abort();
+        tx.abort(&mut sb);
 
         assert!(tx.is_aborted());
         assert_eq!(tx.reserved_space(), 0, "the reservation is released");
@@ -829,5 +983,201 @@ mod tests {
             .expect("hold b");
         assert_eq!(tx.dnode_count(), 1, "the two handles merged");
         assert_eq!(tx.dirty_count(), 2, "both writes are staged");
+    }
+
+    // -- C3: space reservation at hold time (34 §8.1; 95 P1.8) ------------
+
+    #[test]
+    fn space_towrite_counts_writes_dnodes_and_frees() {
+        // C `dmu_tx_count_write` / `dmu_tx_count_dnode` / `dmu_tx_count_free`
+        // (dmu_tx.c:234/351/441): the tx's worst-case space is the staged
+        // writes + the dnode record(s) − the freed extents, and the
+        // THT_SPACE holds count into the same estimate (dmu_tx.c:702).
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::begin(OS, TXG, Some(&dn));
+        assert_eq!(
+            tx.space_towrite(),
+            DNODE_BYTES as i64,
+            "the fresh dnode's record is counted (THT_NEWOBJECT)"
+        );
+
+        tx.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
+            .expect("hold");
+        assert_eq!(tx.space_towrite(), (DNODE_BYTES + DBLKSZ) as i64);
+
+        tx.hold_space(DNODE_BYTES);
+        assert_eq!(
+            tx.space_towrite(),
+            (DNODE_BYTES * 2 + DBLKSZ) as i64,
+            "the THT_SPACE hold counts"
+        );
+    }
+
+    #[test]
+    fn assign_enforces_the_pool_budget_before_commit() {
+        // C3 (34 §8.1): **ENOSPC fires at assign time, not commit time** —
+        // a tx whose worst-case space exceeds the pool budget is refused
+        // before any byte is made durable (C `dsl_dir_tempreserve_space`
+        // pool-root branch → ENOSPC), and it reserves nothing.
+        let mut sb = DmuSuperblock::new(VDEV); // the 8 MiB test pool
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::begin(OS, TXG, None);
+        tx.hold_space(16 << 20); // over the 8 MiB pool
+        assert!(tx.space_towrite() > sb.free_space() as i64);
+
+        let err = tx.try_assign(&mut sb).expect_err("over budget → ENOSPC");
+        assert!(matches!(err, Error::NoSpaceLeft));
+        assert!(!tx.assigned(), "a refused tx is not assigned");
+        assert_eq!(sb.tempreserved(), 0, "a refused tx reserves nothing");
+    }
+
+    #[test]
+    fn in_flight_reservations_block_a_second_tx() {
+        // C `dsl_dir_tempreserve_space`'s `est_inflight` (the Σ
+        // `dd_tempreserved` of the in-flight txs): an assigned tx's
+        // reservation keeps its space out of a second tx's budget until it
+        // is released by the first tx's commit or abort.
+        let mut sb = DmuSuperblock::new(32 << 20);
+        let half = 16 << 20; // the pool (32 MiB − 1 MiB headroom) holds one, not both
+        let mut txa = Tx::begin(OS, TXG, None);
+        txa.hold_space(half);
+        let mut txb = Tx::begin(OS, TXG, None);
+        txb.hold_space(half);
+
+        txa.try_assign(&mut sb).expect("txa fits alone");
+        assert_eq!(sb.tempreserved(), half);
+
+        assert!(
+            matches!(txb.try_assign(&mut sb), Err(Error::NoSpaceLeft)),
+            "txb's budget is eaten by txa's in-flight reservation"
+        );
+        assert_eq!(sb.tempreserved(), half, "a refused tx reserves nothing");
+
+        // A aborts: the reservation is released and B can be assigned.
+        txa.abort(&mut sb);
+        assert_eq!(sb.tempreserved(), 0, "the abort releases the reservation");
+        txb.try_assign(&mut sb).expect("txb fits after the abort");
+    }
+
+    #[test]
+    fn abort_releases_the_pool_reservation() {
+        // The C3 invariant (34 §4.4): **an aborting tx frees the reserved
+        // space** (C `dsl_dir_tempreserve_clear`, dmu_tx.c:1473) — the pool's
+        // in-flight counter returns to its pre-assign value and the free
+        // space is untouched (nothing was allocated at hold time).
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
+        tx.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
+            .expect("hold");
+
+        let (mut sb, _arc, rec) = pool();
+        let free_before = sb.free_space();
+        tx.try_assign(&mut sb).expect("assign");
+        assert_eq!(sb.tempreserved(), tx.space_towrite() as u64);
+
+        tx.abort(&mut sb);
+
+        assert_eq!(sb.tempreserved(), 0, "the reservation is released");
+        assert_eq!(sb.free_space(), free_before, "nothing was allocated");
+        assert!(rec.writes().is_empty(), "nothing was made durable");
+    }
+
+    #[test]
+    fn commit_releases_the_reservation_and_charges_the_pool() {
+        // C `dmu_tx_commit` (dmu_tx.c:1454): at commit the temporary
+        // reservation is released — the space has become the real charge
+        // (the data block allocated during the sync, the dnode record is at
+        // its pre-allocated offset, so the charge is exactly the data block).
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
+        tx.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
+            .expect("hold");
+
+        let (mut sb, arc, rec) = pool();
+        let free_before = sb.free_space();
+        tx.try_assign(&mut sb).expect("assign");
+        assert_eq!(sb.tempreserved(), DNODE_BYTES + DBLKSZ);
+        tx.commit(&mut sb, &arc, &rec).expect("commit");
+
+        assert_eq!(sb.tempreserved(), 0, "the reservation is released");
+        assert_eq!(
+            sb.free_space(),
+            free_before - DBLKSZ,
+            "the charge is the data block"
+        );
+        assert_eq!(rec.writes().len(), 3, "data + record + superblock");
+    }
+
+    #[test]
+    fn a_net_free_tx_needs_no_reservation() {
+        // C `dmu_tx_try_assign` reserves only when the estimate is positive
+        // (`asize != 0`): a free-dominated tx (net-negative `space_towrite`)
+        // reserves nothing and is never budget-checked.
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        dn.alloc_block(0, 0).expect("alloc");
+        let (mut sb, arc, rec) = pool();
+        dn.sync_block(0, 0, &[0u8; DBLKSZ as usize], &mut sb, &arc, TXG, &rec)
+            .expect("sync");
+
+        let mut tx = Tx::new(OS, &dn, TXG, false);
+        let freed = tx.hold_free(&dn, 0, DBLKSZ);
+        assert!(
+            tx.space_towrite() == -(freed.iter().map(|&(_, sz)| sz as i64).sum::<i64>()),
+            "the free dominates (net-negative)"
+        );
+
+        tx.try_assign(&mut sb)
+            .expect("a net-free tx is not budget-checked");
+        assert_eq!(sb.tempreserved(), 0, "a net-free tx reserves nothing");
+        assert!(tx.assigned());
+
+        // The freed extents are released by the caller, as always — and the
+        // commit of a free-only tx makes no new allocation.
+        for (off, sz) in freed {
+            sb.free_block(off, sz);
+        }
+        tx.commit(&mut sb, &arc, &rec).expect("commit");
+        assert_eq!(sb.tempreserved(), 0);
+    }
+
+    #[test]
+    fn a_commit_failure_releases_the_reservation() {
+        // C dmu_tx.c:1454's release runs on the finalize path: a tx that
+        // dies mid-commit (a failed write) must not leak its reservation.
+        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let mut tx = Tx::new(OS, &dn, TXG, true);
+        tx.hold_write(&dn, 0, 0, vec![0u8; DBLKSZ as usize])
+            .expect("hold");
+
+        let (mut sb, _arc, rec) = pool();
+        tx.try_assign(&mut sb).expect("assign");
+        let reserved = sb.tempreserved();
+        assert!(reserved > 0);
+
+        // A device that fails every write: the commit dies in the data
+        // block sync, before anything is durable.
+        struct Fail;
+        impl ZioExecutor for Fail {
+            fn read(&self, _z: &Zio) -> Result<(), ZioError> {
+                Err(ZioError::Io)
+            }
+            fn write(&self, _z: &Zio) -> Result<(), ZioError> {
+                Err(ZioError::Io)
+            }
+            fn flush(&self) -> Result<(), ZioError> {
+                Err(ZioError::Io)
+            }
+        }
+        let err = tx
+            .commit(&mut sb, &_arc_dummy(), &Fail)
+            .expect_err("a failed write");
+        assert!(!tx.is_committed(), "the tx did not commit");
+        assert_eq!(sb.tempreserved(), 0, "the reservation is not leaked");
+        let _ = (err, rec);
+    }
+
+    /// A throwaway ARC (the commit under test dies before any I/O lands).
+    fn _arc_dummy() -> ArcCache {
+        ArcCache::new(1 << 20)
     }
 }

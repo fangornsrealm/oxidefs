@@ -298,9 +298,15 @@ pub struct DmuSuperblock {
     /// ([`Self::alloc_block`] / [`Self::free_block`] route the reservation
     /// through it, C `vdev_psize_to_asize` at the metaslab layer). `None` =
     /// psize is 1:1 with asize (C `vdev_default_asize` for a mirror / single
-    /// top). In-memory only — the durable state is the geometry's own home
+    /// In-memory only — the durable state is the geometry's own home
     /// (the label config's raidz node).
     pub raidz: Option<crate::vdev::raidz::RaidzScale>,
+    /// The in-flight temporary reservations (C `Σ dd_tempreserved`): the
+    /// space reserved by assigned-but-uncommitted txs (C
+    /// `dsl_dir_tempreserve_space`), not yet charged to the pool. In-memory
+    /// only (like `c_space` / `raidz`) — never serialized: a pool opened
+    /// after a crash has no in-flight txs.
+    pub tempreserved: u64,
 }
 
 /// The lowest object id at or above 1 not in `used` — a hole a freed object
@@ -344,6 +350,7 @@ impl DmuSuperblock {
             c_views: BTreeMap::new(),
             c_space: None,
             raidz: None,
+            tempreserved: 0,
         }
     }
 
@@ -445,6 +452,31 @@ impl DmuSuperblock {
     /// allocation.
     pub fn set_raidz_scale(&mut self, scale: Option<crate::vdev::raidz::RaidzScale>) {
         self.raidz = scale;
+    }
+
+    // -- in-flight reservations (C `dd_tempreserved`) ---------------------
+
+    /// Reserve `bytes` of the pool's budget for an assigned-but-uncommitted
+    /// tx (C `dsl_dir_tempreserve_space`, called from
+    /// `dmu_tx_try_assign`): the space stays out of reach of the other txs'
+    /// budget checks (C `est_inflight`) until it is released — the reservation
+    /// is what makes the pool's budget visible at hold/assign time, not only
+    /// when [`Self::alloc_block`] runs at commit.
+    pub fn tempreserve(&mut self, bytes: u64) {
+        self.tempreserved = self.tempreserved.saturating_add(bytes);
+    }
+
+    /// Release a temporary reservation (C `dsl_dir_tempreserve_clear`): on
+    /// commit (the space has become the real charge via
+    /// [`Self::alloc_block`]) or on abort.
+    pub fn unreserve(&mut self, bytes: u64) {
+        self.tempreserved = self.tempreserved.saturating_sub(bytes);
+    }
+
+    /// The in-flight reserved bytes (C `Σ dd_tempreserved`).
+    #[must_use]
+    pub const fn tempreserved(&self) -> u64 {
+        self.tempreserved
     }
 
     /// Persist this superblock durably (the crash-consistent commit point the
@@ -594,6 +626,9 @@ impl DmuSuperblock {
             // lives in its space-map objects, rebuilt at open — K9 Work Item C).
             c_space: None,
             raidz: None,
+            // In-flight reservations never survive a crash (the in-flight txs
+            // are gone) — always re-open at zero.
+            tempreserved: 0,
         })
     }
 }
