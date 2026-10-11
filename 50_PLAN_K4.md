@@ -425,36 +425,46 @@ Implementation notes:
     record, and the space counters to be maintained on every I/O.
   - Error parity: "invalid user" / "invalid group" for unknown ids;
     "feature not enabled" if the userused feature is not active.
-  - **Status (2026-10-11): ✅ MVP introspection (slice 3) + enforcement
-    (P1.8) done — `ofs userspace`/`groupspace` set/get + used-per-owner,
-    with EDQUOT enforcement on the mutation path.** The per-owner limits live in a single
-    shared quota table object whose id is a new `ZfsHeader.quota_obj`
-    field (header 240 → 248 B, `quota_obj` at offset 240, `0` = no table)
-    and whose blocks are 16-byte `QuotaRecord`s (abi.rs: `user_limit` +
-    `group_limit`, so `userquota@N` and `groupquota@N` coexist at the same
-    owner id without clobbering — the collision C avoids by using two
-    separate `userquota`/`groupquota` ZAP objects 101/102). `Zfs::
-    set_user_quota`/`set_group_quota` (fs.rs) auto-allocate the table on
-    first set (object id = `next_zoid`, durably via the superblock) and
+  - **Status (2026-10-11): ✅ MVP introspection (slices 3+4) + enforcement
+    (P1.8) done — `ofs userspace`/`groupspace` set/get + used-per-owner +
+    `objused`/`objquota` object counters, with EDQUOT enforcement on the
+    mutation path.** The per-owner limits live in a single shared quota
+    table object whose id is a new `ZfsHeader.quota_obj` field (header
+    240 → 248 B, `quota_obj` at offset 240, `0` = no table) and whose blocks
+    are 32-byte `QuotaRecord`s (abi.rs: `user_limit` + `group_limit` +
+    `user_objquota` + `group_objquota`, so `userquota@N`/`groupquota@N` and
+    `userobjquota@N`/`groupobjquota@N` all coexist at the same owner id
+    without clobbering — the collision C avoids by using four separate
+    `userquota`/`groupquota`/`userobjquota`/`groupobjquota` ZAP objects).
+    `Zfs::set_user_quota`/`set_group_quota` and `Zfs::set_user_objquota`/
+    `set_group_objquota` (fs.rs) auto-allocate the table on first set
+    (object id = `next_zoid`, durably via the superblock) and
     read-modify-write the owner's `QuotaRecord`, preserving the other
-    limit; `Zfs::get_user_quota`/`get_group_quota` read `0` (C "none")
-    when the table/owner is absent. `Zfs::user_used`/`group_used` walk
-    `[ZFS_FIRST_ZOID, next_zoid)`, skip `quota_obj`, and sum `zn_size`
-    over the znodes matching the owner's `zn_uid`/`zn_gid` (the engine
-    tracks logical size only, so this is a logical-bytes sum, not C's
-    `dsl_dir_diduse` space-delta counters). `statfs` subtracts the live
-    quota table object from `f_files`. The `ofs` CLI (slice 3) routes the
-    engine `Zfs` to these: `ofs userspace <ds> <uid>` prints
-    `<uid>  <quota>  <used>` (quota `0` → `none`, sizes via
-    `zfs_nicenum`, C `print_us_node`); `ofs userspace <ds> <uid> <size>`
-    sets `userquota@<uid>` (silent on success, C `zfs set
-    userquota@<uid>=<size>`); `groupspace` is the gid twin. Proven by the
-    zfsfs tests `set_get_user_quota_roundtrip` /
+    fields; `Zfs::get_user_quota`/`get_group_quota`/
+    `get_user_objquota`/`get_group_objquota` read `0` (C "none") when the
+    table/owner is absent. `Zfs::user_used`/`group_used` and (slice 4)
+    `Zfs::user_objused`/`group_objused` share one walk of
+    `[ZFS_FIRST_ZOID, next_zoid)` that skips `quota_obj` and returns
+    `(logical bytes, live-znode count)` over the znodes matching the owner's
+    `zn_uid`/`zn_gid` — holes (freed zoids) never count, and the engine
+    tracks logical size only, so the bytes sum is not C's `dsl_dir_diduse`
+    space-delta counters. `statfs` subtracts the live quota table object
+    from `f_files`. The `ofs` CLI (slices 3+4) routes the engine `Zfs` to
+    these: `ofs userspace <ds> <uid>` prints C's default column set
+    `type name used quota objused objquota` (quota/objquota `0` → `none`,
+    sizes and counts via `zfs_nicenum`, C `print_us_node`); `ofs userspace
+    <ds> <uid> <size>` sets `userquota@<uid>` (silent on success, C `zfs set
+    userquota@<uid>=<size>`); `groupspace` is the gid twin; setting
+    `userobjquota@<uid>` is the zfsfs `set_user_objquota` API (C's
+    `zfs set userobjquota@N=count` property surface is not yet routed
+    through `ofs set`). Proven by the zfsfs tests `set_get_user_quota_roundtrip` /
     `set_get_group_quota_roundtrip` /
     `user_and_group_used_sum_owned_file_sizes` /
     `quota_survives_crash_reopen` (durability + no uid/gid collision at
-    owner 0) and the `ofs` CLI tests `size_arg_round_trips_through_parse_size`
-    / `quota_column_is_none_when_unset`. **Enforcement (P1.8, done):**
+    owner 0), `objquota_set_get_roundtrip_preserves_sibling_fields` /
+    `user_and_group_objused_count_live_znodes` (slice 4), and the `ofs` CLI
+    tests `size_arg_round_trips_through_parse_size` /
+    `quota_column_is_none_when_unset`. **Enforcement (P1.8, done):**
     C's model (zfs_quota.c `zfs_id_overblockquota`, checked before each
     write chunk in `zfs_vnops.c`) is a `used >= quota` test on the owner's
     id, returning EDQUOT; the crossing write is allowed, the next is
@@ -463,18 +473,23 @@ Implementation notes:
     *growth* (C skips this — its used counters track allocated blocks and a
     truncate growth allocates none — but the MVP sums logical `zn_size`, so
     an un-gated `ftruncate` would bypass the quota), and `Zfs::setattr` on a
-    uid/gid change to an already-over-quota owner (C `zfs_setattr`).
-    `create`/`mkdir` are not gated (C enforces the *object* quota there,
-    which the MVP does not track). Proven by
+    uid/gid change to an already-over-quota owner (C `zfs_setattr` →
+    `zfs_id_overquota` = byte **or** object quota). `create`/`mkdir` are not
+    gated and the write loop checks byte quotas only — both matching C,
+    whose objquota bites only on ownership/ACL changes (slice 4 added the
+    object-quota half of the chown check). Proven by
     `write_rejected_once_user_quota_reached` /
     `write_rejected_once_group_quota_reached` /
     `write_allowed_when_quota_absent_or_cleared` /
     `truncate_growth_rejected_when_owner_over_quota` /
-    `setattr_chown_rejected_when_new_owner_over_quota`. What stays: C's
-    `userused`/`groupused` (the `objused`/`objquota` columns) are the
-    object-space half of the same verb (out of scope), and the dataset
-    `quota=` ENOSPC (P1.8 metaslab budget, needs P0.3) is the other half of
-    P1.8.
+    `setattr_chown_rejected_when_new_owner_over_quota` /
+    `setattr_chown_rejected_when_new_owner_over_objquota` /
+    `write_and_create_not_gated_by_objquota_c_parity`. What stays: the
+    dataset `quota=` ENOSPC (P1.8 metaslab budget, needs P0.3) is the other
+    half of P1.8, `ofs set userobjquota@N` property routing is the `zfs
+    set` surface (D06-adjacent), and C's `projectquota@`/
+    `projectobjquota@` (projectspace) has no MVP counterpart (projid
+    itself works).
 ```
 
 **Project — per-inode xattr (§5.22)**
@@ -736,8 +751,10 @@ Implementation notes:
      **Status (2026-10-11): ✅ D10 acceptance passes end-to-end —
      projid (slices 1+2) + userspace/groupspace set/get + used-per-owner
      (slice 3) + quota enforcement (P1.8: EDQUOT on write / truncate
-     growth / chown). Remaining: C's `objused`/`objquota` object
-     counters.** The SA prerequisite has landed:
+     growth / chown) + `objused`/`objquota` object counters (slice 4).
+     Remaining: `ofs set userobjquota@N` property routing + the dataset
+     `quota=` ENOSPC (P1.8 metaslab, needs P0.3).** The SA prerequisite has
+     landed:
      `oxidefs-zfs::sa` registers `SA_ZPL_PROJID` as a dynamic SA attr and
      carries it on a dedicated `DMU_OT_SA` object (C `z_is_sa`/`zfs_sa_upgrade`
      model) — proven by
@@ -752,38 +769,55 @@ Implementation notes:
      `split_dataset_file_splits_at_last_slash`. **Slice 3 (userspace/
      groupspace, done):** `ofs` now exposes the `userspace`/`groupspace`
      verbs (C `zfs userspace`/`groupspace`, `zfs_main.c:3362`) — `ofs
-     userspace <ds> <uid>` prints `<uid>  <quota>  <used>` (quota `0` →
-     `none`, sizes via `zfs_nicenum`, C `print_us_node`); `ofs userspace
+     userspace <ds> <uid>` prints C's default column set `type name used
+     quota objused objquota` (quota/objquota `0` → `none`, sizes and
+     counts via `zfs_nicenum`, C `print_us_node`); `ofs userspace
      <ds> <uid> <size>` sets the limit (silent on success, C `zfs set
-     userquota@<uid>=<size>`); `groupspace` is the gid twin. The per-owner
+     userquota@<uid>=<size>`); `groupspace` is the gid twin. **Slice 4
+     (object counters, done):** the same verbs print the `objused`/
+     `objquota` columns from `Zfs::user_objused`/`group_objused` /
+     `get_user_objquota`/`get_group_objquota` (see below). The per-owner
+     limits live in ...
+     `groupspace` is the gid twin. The per-owner
      limits live in a single shared quota table object (a new
-     `ZfsHeader.quota_obj` field, header 240 → 248 B) of 16-byte
-     `QuotaRecord`s (`user_limit` + `group_limit` — `userquota@N`/
-     `groupquota@N` coexist per owner without clobbering, the collision C
-     avoids by using two separate ZAP objects 101/102); `Zfs::user_used`/
+     `ZfsHeader.quota_obj` field, header 240 → 248 B) of 32-byte
+     `QuotaRecord`s (`user_limit` + `group_limit` + `user_objquota` +
+     `group_objquota` — `userquota@N`/`groupquota@N`/`userobjquota@N`/
+     `groupobjquota@N` coexist per owner without clobbering, the collision
+     C avoids by using four separate ZAP objects); `Zfs::user_used`/
      `group_used` sum `zn_size` over the owner's znodes (logical bytes —
-     the engine tracks no `dsl_dir_diduse` space-delta counters). Proven by
+     the engine tracks no `dsl_dir_diduse` space-delta counters) and
+     (slice 4) `Zfs::user_objused`/`group_objused` count the owner's live
+     znodes in the same walk, with
+     `set_user_objquota`/`set_group_objquota` (0 = clear) +
+     `get_user_objquota`/`get_group_objquota` persisting the object quotas
+     in the same record. Proven by
      `set_get_user_quota_roundtrip` / `set_get_group_quota_roundtrip` /
      `user_and_group_used_sum_owned_file_sizes` /
-     `quota_survives_crash_reopen` and the `ofs` tests
-     `size_arg_round_trips_through_parse_size` /
+     `quota_survives_crash_reopen`, `objquota_set_get_roundtrip_preserves_sibling_fields` /
+     `user_and_group_objused_count_live_znodes` (slice 4), and the `ofs`
+     tests `size_arg_round_trips_through_parse_size` /
      `quota_column_is_none_when_unset`. **Enforcement (P1.8, done):**
      `Zfs::write` / `Zfs::truncate` (size growth) / `Zfs::setattr` (a
      uid/gid change to an over-quota owner) reject with
      `Error::QuotaExceeded` (EDQUOT — C `zfs_id_overblockquota`
      semantics: `used >= quota` fires on the mutation *after* the quota is
-     reached, so the crossing write is allowed). Proven by
+     reached, so the crossing write is allowed; the chown check covers byte
+     **or** object quota per C `zfs_id_overquota`, slice 4). Proven by
      `write_rejected_once_user_quota_reached` /
      `write_rejected_once_group_quota_reached` /
      `write_allowed_when_quota_absent_or_cleared` /
      `truncate_growth_rejected_when_owner_over_quota` /
-     `setattr_chown_rejected_when_new_owner_over_quota`. What keeps D10
-     from fully matching the C oracle: C's `userused`/`groupused` object
-     counters (the `objused`/`objquota` columns) — the object-space half
-     of the same verb (out of scope). The parity harness records D10 as a
-     documented SKIP on both backends (`tests/parity/d10_userquota.sh`,
-     the exit-99 convention) until the object-counter columns are
-     matched — re-validate on that slice.
+     `setattr_chown_rejected_when_new_owner_over_quota` /
+     `setattr_chown_rejected_when_new_owner_over_objquota` /
+     `write_and_create_not_gated_by_objquota_c_parity`. What keeps D10 from
+     fully matching the C oracle: `ofs set userobjquota@N` (the `zfs set`
+     property surface is not yet routed — setting an objquota is the zfsfs
+     `set_user_objquota` API) and the dataset `quota=` ENOSPC (P1.8
+     metaslab, needs P0.3). The parity harness records D10 as a documented
+     SKIP on both backends (`tests/parity/d10_userquota.sh`, the exit-99
+     convention); its INVAL preamble is stale now that slices 1-4 have
+     landed — porting its assertions is a separate harness task.
 2. **Interop (cross-backend mount)** — *split by direction (K8a gates the
    OpenZFS-reads-OxideFS half):*
    - `ofs mount` + file I/O on an **OpenZFS** pool works (OxideFS reads it — K3/K4).

@@ -417,13 +417,16 @@ impl ZfsHeader {
 // ─────────────────────────────────────────────────────────────────────
 
 /// A per-id quota entry: the user quota for uid `N` and the group quota for
-/// gid `N`, both in bytes (`0` = no quota, C "none"), stored at block `N` of
-/// the dataset's [`ZfsHeader::quota_obj`] table object.
+/// gid `N` (byte limits, `0` = no quota, C "none"), and the object quotas
+/// (`userobjquota@N` / `groupobjquota@N`, live-znode counts, `0` = "none"),
+/// all stored at block `N` of the dataset's [`ZfsHeader::quota_obj`] table
+/// object.
 ///
-/// C keeps `userquota` and `groupquota` in *separate* ZAP objects; the MVP
-/// shares one table object and puts the two limits for a shared id `N` in one
-/// block — distinct fields, so `userquota@N` and `groupquota@N` never collide
-/// (they are different owners that happen to share a number).
+/// C keeps `userquota`, `groupquota`, `userobjquota` and `groupobjquota` in
+/// *separate* ZAP objects; the MVP shares one table object and puts all four
+/// limits for a shared id `N` in one block — distinct fields, so e.g.
+/// `userquota@N` and `groupquota@N` never collide (they are different owners
+/// that happen to share a number).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct QuotaRecord {
@@ -431,18 +434,31 @@ pub struct QuotaRecord {
     pub user_limit: u64,
     /// `group_limit` — the `groupquota@N` limit in bytes (`0` = "none").
     pub group_limit: u64,
+    /// `user_objquota` — the `userobjquota@N` limit in live-znode count
+    /// (`0` = "none").
+    pub user_objquota: u64,
+    /// `group_objquota` — the `groupobjquota@N` limit in live-znode count
+    /// (`0` = "none").
+    pub group_objquota: u64,
 }
 
 impl QuotaRecord {
-    /// `sizeof` in bytes (2·8).
-    pub const SIZE: usize = 16;
+    /// `sizeof` in bytes (4·8).
+    pub const SIZE: usize = 32;
 
-    /// A record with the given user and group limits.
+    /// A record with the given user/group byte and object limits.
     #[must_use]
-    pub const fn new(user_limit: u64, group_limit: u64) -> Self {
+    pub const fn new(
+        user_limit: u64,
+        group_limit: u64,
+        user_objquota: u64,
+        group_objquota: u64,
+    ) -> Self {
         Self {
             user_limit,
             group_limit,
+            user_objquota,
+            group_objquota,
         }
     }
 
@@ -452,6 +468,8 @@ impl QuotaRecord {
         Self {
             user_limit: 0,
             group_limit: 0,
+            user_objquota: 0,
+            group_objquota: 0,
         }
     }
 
@@ -468,6 +486,8 @@ impl QuotaRecord {
     pub fn byteswap(&mut self) {
         self.user_limit = self.user_limit.swap_bytes();
         self.group_limit = self.group_limit.swap_bytes();
+        self.user_objquota = self.user_objquota.swap_bytes();
+        self.group_objquota = self.group_objquota.swap_bytes();
     }
 }
 
@@ -673,26 +693,28 @@ mod tests {
     }
 
     #[test]
-    fn quota_record_is_16_bytes() {
-        assert_eq!(core::mem::size_of::<QuotaRecord>(), 16);
+    fn quota_record_is_32_bytes() {
+        assert_eq!(core::mem::size_of::<QuotaRecord>(), 32);
     }
 
     #[test]
     fn quota_record_field_offsets() {
-        let q = QuotaRecord::new(0, 0);
+        let q = QuotaRecord::new(0, 0, 0, 0);
         assert_eq!(offset_of(&q, &q.user_limit), 0);
         assert_eq!(offset_of(&q, &q.group_limit), 8);
+        assert_eq!(offset_of(&q, &q.user_objquota), 16);
+        assert_eq!(offset_of(&q, &q.group_objquota), 24);
     }
 
     #[test]
     fn quota_record_roundtrip_and_byteswap_involution() {
-        let mut q = QuotaRecord::new(4096, 8192);
+        let mut q = QuotaRecord::new(4096, 8192, 3, 7);
         let bytes = q.to_bytes();
-        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes.len(), 32);
         assert_eq!(QuotaRecord::from_bytes(&bytes), q);
         q.byteswap();
         q.byteswap();
-        assert_eq!(q, QuotaRecord::new(4096, 8192));
+        assert_eq!(q, QuotaRecord::new(4096, 8192, 3, 7));
     }
 
     #[test]

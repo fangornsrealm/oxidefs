@@ -778,11 +778,17 @@ impl Zfs {
         };
         // C `zfs_vnops.c` `zfs_setattr`: an ownership change to an
         // already-over-quota owner is rejected before any attribute is
-        // applied (C `zfs_id_overquota` → EDQUOT).
-        if mask & ZFS_SET_UID != 0 && uid != rec.zn_uid && self.owner_over_quota(true, uid, txg)? {
+        // applied (C `zfs_id_overquota` = byte quota || object quota → EDQUOT).
+        if mask & ZFS_SET_UID != 0
+            && uid != rec.zn_uid
+            && self.owner_over_any_quota(true, uid, txg)?
+        {
             return Err(Error::QuotaExceeded);
         }
-        if mask & ZFS_SET_GID != 0 && gid != rec.zn_gid && self.owner_over_quota(false, gid, txg)? {
+        if mask & ZFS_SET_GID != 0
+            && gid != rec.zn_gid
+            && self.owner_over_any_quota(false, gid, txg)?
+        {
             return Err(Error::QuotaExceeded);
         }
         let c = &mut self.inner;
@@ -898,20 +904,74 @@ impl Zfs {
     /// `truncate` is a logical resize) rather than the C exact allocated-block
     /// count, so this is a coherent read-only projection of durable state.
     pub fn user_used(&self, uid: u64, txg: Txg) -> OxideResult<u64> {
-        self.owner_used(uid, true, txg)
+        Ok(self.owner_usage(uid, true, txg)?.0)
     }
 
     /// The used space for a group (gid) (C `zfs groupspace`'s "used").
     pub fn group_used(&self, gid: u64, txg: Txg) -> OxideResult<u64> {
-        self.owner_used(gid, false, txg)
+        Ok(self.owner_usage(gid, false, txg)?.0)
+    }
+
+    /// The number of live znodes owned by a user (uid) (C `zfs userspace`
+    /// "objused" column). A hole (freed) zoid is not counted.
+    pub fn user_objused(&self, uid: u64, txg: Txg) -> OxideResult<u64> {
+        Ok(self.owner_usage(uid, true, txg)?.1)
+    }
+
+    /// The number of live znodes owned by a group (gid) (C `zfs groupspace`
+    /// "objused" column).
+    pub fn group_objused(&self, gid: u64, txg: Txg) -> OxideResult<u64> {
+        Ok(self.owner_usage(gid, false, txg)?.1)
+    }
+
+    /// Set the user (uid) object quota `objquota` — the maximum number of
+    /// live znodes uid `N` may own (C `zfs set userobjquota@<uid>=<count>`).
+    /// `0` clears it (C "none").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the pool is full, or a ZIO error.
+    pub fn set_user_objquota(&mut self, uid: u64, objquota: u64, txg: Txg) -> OxideResult<()> {
+        self.set_owner_objquota(true, uid, objquota, txg)
+    }
+
+    /// Set the group (gid) object quota `objquota` (C `zfs set groupobjquota@<gid>=<count>`).
+    /// `0` clears it (C "none").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the pool is full, or a ZIO error.
+    pub fn set_group_objquota(&mut self, gid: u64, objquota: u64, txg: Txg) -> OxideResult<()> {
+        self.set_owner_objquota(false, gid, objquota, txg)
+    }
+
+    /// The user (uid) object quota `objquota` (C `zfs get userobjquota@<uid>`).
+    /// `0` = no quota ("none").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the table record is unreadable.
+    pub fn get_user_objquota(&self, uid: u64, txg: Txg) -> OxideResult<u64> {
+        self.get_owner_objquota(true, uid, txg)
+    }
+
+    /// The group (gid) object quota `objquota` (C `zfs get groupobjquota@<gid>`).
+    /// `0` = no quota ("none").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the table record is unreadable.
+    pub fn get_group_objquota(&self, gid: u64, txg: Txg) -> OxideResult<u64> {
+        self.get_owner_objquota(false, gid, txg)
     }
 
     // -- quota internals ---------------------------------------------------
 
-    /// Set the user or group quota `limit` for `owner` (a uid or gid). The two
-    /// share one table object and block (`owner`), but distinct record fields
-    /// (`user_limit` / `group_limit`), so `userquota@N` and `groupquota@N`
-    /// never collide.
+    /// Set the user or group quota `limit` for `owner` (a uid or gid). The
+    /// user and group limits share one table object and block (`owner`) but
+    /// distinct record fields (`user_limit` / `group_limit`), so `userquota@N`
+    /// and `groupquota@N` never collide; the other fields of the record (the
+    /// sibling limit and both object quotas) are preserved.
     fn set_owner_limit(
         &mut self,
         is_user: bool,
@@ -920,9 +980,38 @@ impl Zfs {
         txg: Txg,
     ) -> OxideResult<()> {
         // Read the existing record (immutable borrow) before mutating, so a
-        // user-limit set preserves the group limit for the same id and vice
-        // versa.
-        let existing = self.read_quota_record(owner, txg)?;
+        // limit set preserves the other fields of the same record.
+        let mut rec = self.read_quota_record(owner, txg)?;
+        if is_user {
+            rec.user_limit = limit;
+        } else {
+            rec.group_limit = limit;
+        }
+        self.write_quota_record(owner, &rec, txg)
+    }
+
+    /// Set the user or group object quota `objquota` for `owner` (a uid or
+    /// gid), preserving the other three fields of the record.
+    fn set_owner_objquota(
+        &mut self,
+        is_user: bool,
+        owner: u64,
+        objquota: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let mut rec = self.read_quota_record(owner, txg)?;
+        if is_user {
+            rec.user_objquota = objquota;
+        } else {
+            rec.group_objquota = objquota;
+        }
+        self.write_quota_record(owner, &rec, txg)
+    }
+
+    /// Write `rec` to block `owner` of the quota table (allocating the table
+    /// object from the zoid sequence on first use), then persist the header
+    /// and superblock.
+    fn write_quota_record(&mut self, owner: u64, rec: &QuotaRecord, txg: Txg) -> OxideResult<()> {
         let c = &mut self.inner;
         if c.header.quota_obj == 0 {
             if c.sb.free_space() < c.blocksize {
@@ -932,11 +1021,6 @@ impl Zfs {
             c.header.next_zoid = c.header.next_zoid.wrapping_add(1);
         }
         let quota_obj = c.header.quota_obj;
-        let rec = if is_user {
-            QuotaRecord::new(limit, existing.group_limit)
-        } else {
-            QuotaRecord::new(existing.user_limit, limit)
-        };
         let mut os = Objset::open(
             c.sb.clone(),
             &c.shared.arc,
@@ -967,6 +1051,17 @@ impl Zfs {
         })
     }
 
+    /// Read the user or group object quota `objquota` for `owner` (`0` if the
+    /// table is absent or `owner` has no entry).
+    fn get_owner_objquota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<u64> {
+        let rec = self.read_quota_record(owner, txg)?;
+        Ok(if is_user {
+            rec.user_objquota
+        } else {
+            rec.group_objquota
+        })
+    }
+
     /// C `zfs_id_overblockquota` (zfs_quota.c): has `owner`'s used space
     /// already reached the quota? C checks `used >= quota` before each write
     /// chunk — the mutation that *crosses* the quota is allowed, the next
@@ -976,7 +1071,26 @@ impl Zfs {
         if limit == 0 {
             return Ok(false);
         }
-        Ok(self.owner_used(owner, is_user, txg)? >= limit)
+        Ok(self.owner_usage(owner, is_user, txg)?.0 >= limit)
+    }
+
+    /// C `zfs_id_overobjquota` (zfs_quota.c): has `owner`'s live-znode count
+    /// already reached the object quota? `objquota == 0` (no quota) is never
+    /// over.
+    fn owner_over_objquota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<bool> {
+        let objquota = self.get_owner_objquota(is_user, owner, txg)?;
+        if objquota == 0 {
+            return Ok(false);
+        }
+        Ok(self.owner_usage(owner, is_user, txg)?.1 >= objquota)
+    }
+
+    /// C `zfs_id_overquota` (zfs_quota.c): is `owner` over *either* its byte
+    /// quota or its object quota? (Used on the ownership-change path, where
+    /// C checks both.)
+    fn owner_over_any_quota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<bool> {
+        Ok(self.owner_over_quota(is_user, owner, txg)?
+            || self.owner_over_objquota(is_user, owner, txg)?)
     }
 
     /// C `zfs_vnops.c` write-loop check: reject a size-growing mutation when
@@ -1021,9 +1135,11 @@ impl Zfs {
         Ok(QuotaRecord::from_bytes(&block))
     }
 
-    /// The used space for `owner` (by uid or gid): the saturating sum of the
-    /// live znodes' logical sizes owned by `owner`.
-    fn owner_used(&self, owner: u64, by_uid: bool, txg: Txg) -> OxideResult<u64> {
+    /// The usage for `owner` (by uid or gid): `(used bytes, object count)` —
+    /// the saturating sum of the live znodes' logical sizes owned by `owner`
+    /// (C `zfs userspace`'s "used" column) and the count of those live znodes
+    /// (C `zfs userspace`'s "objused" column).
+    fn owner_usage(&self, owner: u64, by_uid: bool, txg: Txg) -> OxideResult<(u64, u64)> {
         let c = &self.inner;
         let first = ZFS_FIRST_ZOID;
         let last = c.header.next_zoid;
@@ -1036,6 +1152,7 @@ impl Zfs {
             c.shared.exec.as_ref(),
         )?;
         let mut used: u64 = 0;
+        let mut objects: u64 = 0;
         for zoid in first..last {
             if zoid == quota_obj {
                 continue; // the quota table object is not a znode
@@ -1061,9 +1178,10 @@ impl Zfs {
             };
             if matches {
                 used = used.saturating_add(rec.zn_size);
+                objects = objects.saturating_add(1);
             }
         }
-        Ok(used)
+        Ok((used, objects))
     }
 
     /// Commit (durable) the dataset's pending intent-log records for `zoid`
@@ -2831,6 +2949,108 @@ mod tests {
         zfs.setattr(victim, ZFS_SET_UID, 0, 100, 3000, 0, 0, 0, TXG, 200)
             .unwrap();
         assert_eq!(zfs.getattr(victim, TXG).unwrap().st_uid, 100);
+    }
+
+    // -- P1.7 D10 slice 4: object counters (`objused` / `objquota`) ---------
+
+    #[test]
+    fn objquota_set_get_roundtrip_preserves_sibling_fields() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        // Byte limits first, so an objquota set must preserve them...
+        zfs.set_user_quota(1000, 4096, TXG).unwrap();
+        zfs.set_group_quota(1000, 8192, TXG).unwrap();
+        zfs.set_user_objquota(1000, 3, TXG).unwrap();
+        assert_eq!(zfs.get_user_quota(1000, TXG).unwrap(), 4096);
+        assert_eq!(zfs.get_group_quota(1000, TXG).unwrap(), 8192);
+        assert_eq!(zfs.get_user_objquota(1000, TXG).unwrap(), 3);
+        // ...and a group objquota for the same id coexists (no collision).
+        zfs.set_group_objquota(1000, 7, TXG).unwrap();
+        assert_eq!(zfs.get_group_objquota(1000, TXG).unwrap(), 7);
+        assert_eq!(zfs.get_user_objquota(1000, TXG).unwrap(), 3);
+        assert_eq!(zfs.get_user_quota(1000, TXG).unwrap(), 4096);
+        assert_eq!(zfs.get_group_quota(1000, TXG).unwrap(), 8192);
+        // Clearing (0) re-reads as "none", leaving the siblings intact.
+        zfs.set_user_objquota(1000, 0, TXG).unwrap();
+        assert_eq!(zfs.get_user_objquota(1000, TXG).unwrap(), 0);
+        assert_eq!(zfs.get_group_objquota(1000, TXG).unwrap(), 7);
+        // All of it survives a crash/reopen (durable in the shared table).
+        drop(zfs);
+        let zfs = reopen(&mem);
+        assert_eq!(zfs.get_user_quota(1000, TXG).unwrap(), 4096);
+        assert_eq!(zfs.get_group_quota(1000, TXG).unwrap(), 8192);
+        assert_eq!(zfs.get_user_objquota(1000, TXG).unwrap(), 0);
+        assert_eq!(zfs.get_group_objquota(1000, TXG).unwrap(), 7);
+    }
+
+    #[test]
+    fn user_and_group_objused_count_live_znodes() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        // uid 777 owns two files; gid 888 owns one of them plus a directory.
+        zfs.create(root, b"a", TXG, 100, 777, 888, 0o644).unwrap();
+        let b = zfs.create(root, b"b", TXG, 100, 777, 999, 0o644).unwrap();
+        zfs.mkdir(root, b"d", TXG, 100, 999, 888, 0o755).unwrap();
+        assert_eq!(zfs.user_objused(777, TXG).unwrap(), 2);
+        assert_eq!(zfs.group_objused(888, TXG).unwrap(), 2); // a + d
+        assert_eq!(zfs.user_objused(4321, TXG).unwrap(), 0);
+        // A freed zoid becomes a hole and drops out of the count (C counts
+        // live objects only).
+        zfs.unlink(root, b"a", TXG).unwrap();
+        assert_eq!(zfs.user_objused(777, TXG).unwrap(), 1);
+        assert_eq!(zfs.group_objused(888, TXG).unwrap(), 1);
+        // The quota table object is not a znode (never counted, uid 0 / gid 0).
+        zfs.set_user_quota(777, 4096, TXG).unwrap();
+        zfs.set_user_objquota(777, 5, TXG).unwrap();
+        assert_eq!(zfs.user_objused(777, TXG).unwrap(), 1);
+        // The bytes sum and the object count come from the same walk.
+        zfs.write(b, 0, &vec![0u8; 8192], TXG, 200).unwrap();
+        assert_eq!(zfs.user_used(777, TXG).unwrap(), 8192);
+    }
+
+    #[test]
+    fn setattr_chown_rejected_when_new_owner_over_objquota() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        // uid 5000 owns two live znodes — at its object quota of 2.
+        zfs.create(root, b"f1", TXG, 100, 5000, 3000, 0o644)
+            .unwrap();
+        zfs.create(root, b"f2", TXG, 100, 5000, 3000, 0o644)
+            .unwrap();
+        zfs.set_user_objquota(5000, 2, TXG).unwrap();
+        // A file of an under-object-quota owner (uid 1000, no objquota)...
+        let victim = zfs
+            .create(root, b"victim", TXG, 100, 1000, 3000, 0o644)
+            .unwrap();
+        // ...chowned to the over-objquota uid is rejected (C `zfs_setattr`
+        // → `zfs_id_overquota` (byte || obj) → EDQUOT).
+        let err = zfs.setattr(victim, ZFS_SET_UID, 0, 5000, 3000, 0, 0, 0, TXG, 200);
+        assert_eq!(err.unwrap_err(), Error::QuotaExceeded);
+        assert_eq!(zfs.getattr(victim, TXG).unwrap().st_uid, 1000);
+        // Chown to an under-object-quota owner is fine.
+        zfs.setattr(victim, ZFS_SET_UID, 0, 100, 3000, 0, 0, 0, TXG, 200)
+            .unwrap();
+        assert_eq!(zfs.getattr(victim, TXG).unwrap().st_uid, 100);
+    }
+
+    #[test]
+    fn write_and_create_not_gated_by_objquota_c_parity() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        // uid 1000 already owns one live znode (f) — at its object quota of 1.
+        let zoid = zfs.create(root, b"f", TXG, 100, 1000, 2000, 0o644).unwrap();
+        zfs.set_user_objquota(1000, 1, TXG).unwrap();
+        // C checks only byte quotas in the write loop (`zfs_id_overblockquota`)
+        // and no quota kind at all in `zfs_create` / `zfs_mkdir`: writes and
+        // further creates stay allowed past the object quota (documented MVP
+        // parity with C, whose objquota bites only on ownership/ACL changes).
+        zfs.write(zoid, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        let g = zfs.create(root, b"g", TXG, 100, 1000, 2000, 0o644).unwrap();
+        zfs.write(g, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        assert_eq!(zfs.user_objused(1000, TXG).unwrap(), 2); // over, and fine
     }
 
     /// A record whose `lrc_reclen` is valid against the 32-byte common header

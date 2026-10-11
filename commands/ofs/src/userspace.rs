@@ -1,19 +1,21 @@
 //! `ofs userspace` / `ofs groupspace` (D10) — per-uid/gid quota introspection
-//! (C `zfs userspace` / `groupspace`, i.e. `zfs get userquota@<uid>` + the
-//! `userused@<uid>` counter) over a ZPL dataset vdev under the engine root.
-//! Routes the engine `Zfs` to the zfsfs `set_user_quota` / `get_user_quota` /
-//! `user_used` (P1.7 quota slice 3).
+//! (C `zfs userspace` / `groupspace`) over a ZPL dataset vdev under the
+//! engine root. Routes the engine `Zfs` to the zfsfs quota surface:
+//! `set_user_quota` / `get_user_quota` / `user_used` / `user_objused` /
+//! `get_user_objquota` (P1.7 quota slices 3+4).
 //!
 //! The presence of the optional `SIZE` argument decides set vs. get (cleaner
 //! than a `-s`/`-g` flag pair):
-//! - `ofs userspace <dataset> <uid>`        → get: print `<uid>  <quota>  <used>`
+//! - `ofs userspace <dataset> <uid>`        → get: print C's default column
+//!   set `type name used quota objused objquota`
 //! - `ofs userspace <dataset> <uid> <size>` → set: `userquota@<uid> = <size>`
 //!
-//! C prints these through `zfs_iter` (a `type,name,used,quota,objused,objquota`
-//! column set); the MVP prints the `name,quota,used` triplet the D10 acceptance
-//! test names, with `none` for an unset quota (C `print_us_node`) and a
-//! nicenum size (C `zfs_nicebytes`). **Introspection only** — rejecting writes
-//! over the quota (ENOSPC) is the P1.8 half.
+//! C prints these through `zfs_iter` with exactly that column set (C
+//! `print_us_node`), `none` for an unset quota/objquota and nicenum sizes /
+//! counts. **Introspection only** — the `userobjquota@N` *setting* is the
+//! zfsfs `set_user_objquota` API (C's `zfs set userobjquota@N=count`
+//! property surface is not yet routed through `ofs set`). Quota
+//! enforcement (EDQUOT) landed in the P1.8 slice.
 
 use anyhow::Result;
 use oxidefs_core::format::zfs_nicenum;
@@ -38,9 +40,9 @@ pub fn run_group(dataset: &str, owner: u64, size: Option<String>) -> Result<()> 
     run_quota(dataset, owner, size, true)
 }
 
-/// The shared user/group quota surface: with a `size`, set the limit (silent on
-/// success, C `zfs set userquota@<uid>=<size>`); without, print the
-/// `<owner>  <quota>  <used>` row.
+/// The shared user/group quota surface: with a `size`, set the byte limit
+/// (silent on success, C `zfs set userquota@<uid>=<size>`); without, print
+/// the C default column set `type name used quota objused objquota`.
 fn run_quota(dataset: &str, owner: u64, size: Option<String>, group: bool) -> Result<()> {
     let verb = if group { "groupspace" } else { "userspace" };
     if !engine_mode() {
@@ -66,11 +68,15 @@ fn run_quota(dataset: &str, owner: u64, size: Option<String>, group: bool) -> Re
             // C `zfs set userquota@<uid>=<size>`: silent on success.
         }
         None => {
-            let (quota, used) = if group {
+            let (quota, used, objquota, objused) = if group {
                 (
                     zfs.get_group_quota(owner, TXG)
                         .unwrap_or_else(|e| die(dataset, &e)),
                     zfs.group_used(owner, TXG)
+                        .unwrap_or_else(|e| die(dataset, &e)),
+                    zfs.get_group_objquota(owner, TXG)
+                        .unwrap_or_else(|e| die(dataset, &e)),
+                    zfs.group_objused(owner, TXG)
                         .unwrap_or_else(|e| die(dataset, &e)),
                 )
             } else {
@@ -79,15 +85,30 @@ fn run_quota(dataset: &str, owner: u64, size: Option<String>, group: bool) -> Re
                         .unwrap_or_else(|e| die(dataset, &e)),
                     zfs.user_used(owner, TXG)
                         .unwrap_or_else(|e| die(dataset, &e)),
+                    zfs.get_user_objquota(owner, TXG)
+                        .unwrap_or_else(|e| die(dataset, &e)),
+                    zfs.user_objused(owner, TXG)
+                        .unwrap_or_else(|e| die(dataset, &e)),
                 )
             };
-            // C `print_us_node`: an unset quota reads as "none", sizes as nicenum.
+            // C `print_us_node`: unset quota/objquota read as "none"; sizes
+            // and object counts render through `zfs_nicenum`.
+            let type_str = if group { "group" } else { "user" };
             let quota = if quota == 0 {
                 "none".to_string()
             } else {
                 zfs_nicenum(quota)
             };
-            println!("{owner}  {quota}  {}", zfs_nicenum(used));
+            let objquota = if objquota == 0 {
+                "none".to_string()
+            } else {
+                zfs_nicenum(objquota)
+            };
+            println!(
+                "{type_str}  {owner}  {}  {quota}  {}  {objquota}",
+                zfs_nicenum(used),
+                zfs_nicenum(objused)
+            );
         }
     }
     Ok(())

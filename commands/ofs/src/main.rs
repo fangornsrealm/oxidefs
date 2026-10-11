@@ -345,7 +345,7 @@ enum Command {
     },
 
     /// Per-uid quota introspection (D10, C `zfs userspace`): a `SIZE` present
-    /// sets `userquota@<UID>`, absent prints `<UID>  <quota>  <used>`.
+    /// sets `userquota@<UID>`, absent prints `type name used quota objused objquota`.
     Userspace {
         /// The dataset (e.g. `tank/data`).
         #[arg(value_name = "DATASET")]
@@ -361,7 +361,7 @@ enum Command {
     },
 
     /// Per-gid quota introspection (D10, C `zfs groupspace`): a `SIZE` present
-    /// sets `groupquota@<GID>`, absent prints `<GID>  <quota>  <used>`.
+    /// sets `groupquota@<GID>`, absent prints `type name used quota objused objquota`.
     Groupspace {
         /// The dataset (e.g. `tank/data`).
         #[arg(value_name = "DATASET")]
