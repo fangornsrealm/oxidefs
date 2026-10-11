@@ -668,7 +668,8 @@ impl Zfs {
     ///
     /// # Errors
     ///
-    /// [`Error::IsADirectory`], [`Error::NoSpaceLeft`], [`Error::NotFound`].
+    /// [`Error::IsADirectory`], [`Error::QuotaExceeded`],
+    /// [`Error::NoSpaceLeft`], [`Error::NotFound`].
     pub fn write(
         &mut self,
         zoid: u64,
@@ -677,11 +678,18 @@ impl Zfs {
         txg: Txg,
         now: u64,
     ) -> OxideResult<u64> {
-        let c = &mut self.inner;
-        let mut rec = read_znode_record(c, zoid, txg)?;
+        let mut rec = {
+            let c = &self.inner;
+            read_znode_record(c, zoid, txg)?
+        };
         if rec.ftype() == S_IFDIR {
             return Err(Error::IsADirectory);
         }
+        // C `zfs_vnops.c` write loop: reject the write when the owner's used
+        // space has already reached the quota (C `zfs_id_overblockquota` →
+        // EDQUOT; the write that crosses the quota was the one allowed).
+        self.check_owner_quota(&rec, txg)?;
+        let c = &mut self.inner;
         let len = data.len() as u64;
         let new_size = rec.zn_size.max(offset.saturating_add(len));
         if len > c.sb.free_space() {
@@ -720,13 +728,23 @@ impl Zfs {
     ///
     /// # Errors
     ///
-    /// [`Error::IsADirectory`], [`Error::NotFound`].
+    /// [`Error::IsADirectory`], [`Error::QuotaExceeded`], [`Error::NotFound`].
     pub fn truncate(&mut self, zoid: u64, newsize: u64, txg: Txg) -> OxideResult<()> {
-        let c = &mut self.inner;
-        let mut rec = read_znode_record(c, zoid, txg)?;
+        let mut rec = {
+            let c = &self.inner;
+            read_znode_record(c, zoid, txg)?
+        };
         if rec.ftype() == S_IFDIR {
             return Err(Error::IsADirectory);
         }
+        // A size *growth* grows the owner's used space, so gate it the same
+        // way (C does not check truncate — its used counters track allocated
+        // blocks and a truncate growth allocates none; the MVP sums logical
+        // `zn_size`, so an un-gated `ftruncate` would bypass the quota).
+        if newsize > rec.zn_size {
+            self.check_owner_quota(&rec, txg)?;
+        }
+        let c = &mut self.inner;
         rec.zn_size = newsize;
         write_znode_record(c, zoid, &rec, txg)?;
         let itx = build_truncate_itx(zoid, newsize);
@@ -739,7 +757,8 @@ impl Zfs {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`].
+    /// [`Error::NotFound`], [`Error::QuotaExceeded`] (an ownership change to
+    /// an over-quota owner).
     pub fn setattr(
         &mut self,
         zoid: u64,
@@ -753,8 +772,20 @@ impl Zfs {
         txg: Txg,
         now: u64,
     ) -> OxideResult<()> {
+        let mut rec = {
+            let c = &self.inner;
+            read_znode_record(c, zoid, txg)?
+        };
+        // C `zfs_vnops.c` `zfs_setattr`: an ownership change to an
+        // already-over-quota owner is rejected before any attribute is
+        // applied (C `zfs_id_overquota` → EDQUOT).
+        if mask & ZFS_SET_UID != 0 && uid != rec.zn_uid && self.owner_over_quota(true, uid, txg)? {
+            return Err(Error::QuotaExceeded);
+        }
+        if mask & ZFS_SET_GID != 0 && gid != rec.zn_gid && self.owner_over_quota(false, gid, txg)? {
+            return Err(Error::QuotaExceeded);
+        }
         let c = &mut self.inner;
-        let mut rec = read_znode_record(c, zoid, txg)?;
         if mask & ZFS_SET_MODE != 0 {
             rec.zn_mode = (rec.zn_mode & S_IFMT) | mode;
         }
@@ -934,6 +965,29 @@ impl Zfs {
         } else {
             rec.group_limit
         })
+    }
+
+    /// C `zfs_id_overblockquota` (zfs_quota.c): has `owner`'s used space
+    /// already reached the quota? C checks `used >= quota` before each write
+    /// chunk — the mutation that *crosses* the quota is allowed, the next
+    /// one is rejected. `limit == 0` (no quota) is never over.
+    fn owner_over_quota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<bool> {
+        let limit = self.get_owner_limit(is_user, owner, txg)?;
+        if limit == 0 {
+            return Ok(false);
+        }
+        Ok(self.owner_used(owner, is_user, txg)? >= limit)
+    }
+
+    /// C `zfs_vnops.c` write-loop check: reject a size-growing mutation when
+    /// the znode's uid or gid is over quota (C returns EDQUOT).
+    fn check_owner_quota(&self, rec: &ZnodeRecord, txg: Txg) -> OxideResult<()> {
+        if self.owner_over_quota(true, rec.zn_uid, txg)?
+            || self.owner_over_quota(false, rec.zn_gid, txg)?
+        {
+            return Err(Error::QuotaExceeded);
+        }
+        Ok(())
     }
 
     /// Read the quota record at block `owner` of the quota table (`zeroed` if
@@ -2678,6 +2732,105 @@ mod tests {
         // The used sum is derivable from the durable records (uid 0 / gid 0).
         assert_eq!(zfs.user_used(0, TXG).unwrap(), 4096);
         assert_eq!(zfs.group_used(0, TXG).unwrap(), 4096);
+    }
+
+    // -- P1.8 quota enforcement (C `zfs_id_overblockquota` → EDQUOT) -------
+
+    #[test]
+    fn write_rejected_once_user_quota_reached() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 1000, 2000, 0o644).unwrap();
+        zfs.set_user_quota(1000, 4096, TXG).unwrap();
+        // used (0) < quota: the write that reaches the quota is allowed (C
+        // checks `used >= quota` before each chunk; the crossing chunk passes).
+        zfs.write(zoid, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        // used (4096) >= quota (4096): the next write is rejected (EDQUOT).
+        assert_eq!(
+            zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap_err(),
+            Error::QuotaExceeded
+        );
+        // The rejected write changed nothing.
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 4096);
+        // A different owner (uid 5000, no quota) can still write.
+        let g = zfs.create(root, b"g", TXG, 100, 5000, 2000, 0o644).unwrap();
+        zfs.write(g, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+    }
+
+    #[test]
+    fn write_rejected_once_group_quota_reached() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 1000, 2000, 0o644).unwrap();
+        zfs.set_group_quota(2000, 4096, TXG).unwrap();
+        zfs.write(zoid, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        assert_eq!(
+            zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap_err(),
+            Error::QuotaExceeded
+        );
+    }
+
+    #[test]
+    fn write_allowed_when_quota_absent_or_cleared() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 1000, 2000, 0o644).unwrap();
+        // No quota at all: writes of any size are allowed.
+        zfs.write(zoid, 0, &vec![0u8; 8192], TXG, 200).unwrap();
+        // A quota set *above* the used sum is not hit.
+        zfs.set_user_quota(1000, 16384, TXG).unwrap();
+        zfs.write(zoid, 8192, &vec![0u8; 4096], TXG, 200).unwrap(); // used 12288 < 16384
+                                                                    // Clearing the quota (0) re-admits writes past the old limit.
+        zfs.set_user_quota(1000, 0, TXG).unwrap();
+        zfs.write(zoid, 12288, &vec![0u8; 1024], TXG, 200).unwrap();
+    }
+
+    #[test]
+    fn truncate_growth_rejected_when_owner_over_quota() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 1000, 2000, 0o644).unwrap();
+        zfs.set_user_quota(1000, 4096, TXG).unwrap();
+        zfs.write(zoid, 0, &vec![0u8; 4096], TXG, 200).unwrap(); // used at quota
+                                                                 // Growth would push used past the quota: rejected (EDQUOT).
+        assert_eq!(
+            zfs.truncate(zoid, 8192, TXG).unwrap_err(),
+            Error::QuotaExceeded
+        );
+        // The size is unchanged, and shrinking is always allowed.
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 4096);
+        zfs.truncate(zoid, 2048, TXG).unwrap();
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 2048);
+    }
+
+    #[test]
+    fn setattr_chown_rejected_when_new_owner_over_quota() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        // uid 5000 is at its quota (used 4096 >= limit 4096).
+        let owned = zfs
+            .create(root, b"owned", TXG, 100, 5000, 3000, 0o644)
+            .unwrap();
+        zfs.write(owned, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        zfs.set_user_quota(5000, 4096, TXG).unwrap();
+        // A file of an under-quota owner (uid 1000, no quota)...
+        let victim = zfs
+            .create(root, b"victim", TXG, 100, 1000, 3000, 0o644)
+            .unwrap();
+        // ...chowned to the over-quota uid is rejected (C `zfs_setattr` → EDQUOT).
+        let err = zfs.setattr(victim, ZFS_SET_UID, 0, 5000, 3000, 0, 0, 0, TXG, 200);
+        assert_eq!(err.unwrap_err(), Error::QuotaExceeded);
+        // The owner is unchanged.
+        assert_eq!(zfs.getattr(victim, TXG).unwrap().st_uid, 1000);
+        // Chown to an under-quota owner is fine.
+        zfs.setattr(victim, ZFS_SET_UID, 0, 100, 3000, 0, 0, 0, TXG, 200)
+            .unwrap();
+        assert_eq!(zfs.getattr(victim, TXG).unwrap().st_uid, 100);
     }
 
     /// A record whose `lrc_reclen` is valid against the 32-byte common header

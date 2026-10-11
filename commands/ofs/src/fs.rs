@@ -32,6 +32,7 @@ pub fn fs_error_detail(e: &Error) -> String {
         Error::NotPermitted => "operation not permitted".to_string(),
         Error::NotSupported => "operation not supported".to_string(),
         Error::NoSpaceLeft => "no space left on device".to_string(),
+        Error::QuotaExceeded => "disk quota exceeded".to_string(),
         other => other.to_string(),
     }
 }
