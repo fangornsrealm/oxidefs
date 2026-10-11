@@ -131,6 +131,11 @@ history-log *display* (store history minimally for `zpool status` consistency;
    — the earlier "list mode is a safe userland scan" assumption was
    **disproved**.  Closing the gap (persist a ZFS-format MOS) is the open
    **K8-scope** item, tracked in `PLAN_K8.md`.
+
+   > **Resolved (K8a, 2026-10):** the gap above is closed — K8a (P0.6) persists
+   > a ZFS-format MOS (NON-HOLE `ub_rootbp`), so C `zpool import` of an
+   > OxideFS pool reaches ONLINE (B→A interop green). The A→B half (OxideFS
+   > writes a C-origin pool) is the separate **K9 G3** (`42_PLAN_K9.md` §3.7).
 4. **Acceptance detail (from the operation plans):**
    - create: `opool create tank /dev/loopX` succeeds; dataset `tank` (ZPL) present.
    - status: normalized `status -v` diff (uuid/path/serial masked) is empty between

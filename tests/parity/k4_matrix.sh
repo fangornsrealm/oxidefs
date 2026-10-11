@@ -357,10 +357,13 @@ else
     inval "C mount $A2B/data + cmp probe.txt after oxide import (ZFS mount unavailable)"
 fi
 
-# A→B cleanup.  OxideFS can read a C-origin MOS but not write it (the MOS
-# write path assumes OxideFS's raw dnode layout, not C's packed dnode
-# arrays), so `opool destroy -f` cannot reclaim C's datasets — C destroys,
-# oxide unregisters (registry-only).  rc is captured from the command
+# A→B cleanup.  The MOS *create* half of the A→B write path is green (oxide
+# can import a C pool and `create_dataset`, C re-import sees it —
+# `a_to_b_write_path_creates_and_syncs_a_dataset`), but the *free/destroy*
+# half (object free + dataset destroy in C form: dnode-slot free-list +
+# meta-dnode `dn_maxblkid`) is still the MVP copy model (K9 G3, 42 §3.7), so
+# `opool destroy -f` cannot reclaim C's datasets — C destroys, oxide
+# unregisters (registry-only).  rc is captured from the command
 # itself, never from a `| sed` pipeline (sed's rc is always 0).
 step "A→B teardown: C destroys, oxide unregisters"
 run_bounded 15 zfs unmount "$A2B/data" || true

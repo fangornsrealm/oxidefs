@@ -15,6 +15,13 @@
 > opt-in, reboot-expected K8 probe (`G3_IMPORT=1`). I01/I02 remain K8-blocked
 > (C-ZFS on-disk binary compat + kernel-module swap) and self-skip under
 > `--interop`.
+>
+> **Note (K8a, 2026-10):** the `ub_rootbp`/MOS gap above is now closed — K8a
+> (P0.6) persists a ZFS-format MOS (NON-HOLE `ub_rootbp`), so C `zpool import`
+> of an OxideFS pool reaches ONLINE (the B→A interop half is green). The A→B
+> half (OxideFS writes a C-origin pool) is the separate **K9 G3**
+> (`42_PLAN_K9.md` §3.7): the *create* (MOS) half works; the *data* half is
+> open.
 
 ---
 

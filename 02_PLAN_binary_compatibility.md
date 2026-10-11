@@ -47,6 +47,14 @@
    userland-only scan was **disproved**.  It is therefore not run by the gate
    by default; the gap is tracked as item 6 in `PLAN_K8.md`.
 
+   > **Resolved (K8a, 2026-10).** The `ub_rootbp`/MOS gap above is closed:
+   > K8a (P0.6) now persists a ZFS-format MOS (NON-HOLE `ub_rootbp`, real
+   > `blkptr_t` + MOS meta objset obj 0), so C `zpool import` of an OxideFS
+   > pool reaches ONLINE — the B→A (OpenZFS-reads-OxideFS) half is green. The
+   > A→B half (OxideFS writes a C-origin pool) is the separate **K9 G3**
+   > (`42_PLAN_K9.md` §3.7): the *create* (MOS) half works; the *data* half
+   > (data-write / free / destroy) is the open gap.
+
 4. **Stream equivalence** — for the same snapshot set, `zfs send | zfs recv` and
    cross-backend recv must converge to identical `zfs get -o value` property sets
    and identical file md5s. (Stream *bytes* may legitimately differ in resume-txg

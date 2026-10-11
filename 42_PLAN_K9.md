@@ -237,6 +237,92 @@ Fix (C-faithful, `module/zfs/blkptr.c:49` `encode_embedded_bp_compressed` mirror
   blkptr (proof of byte-faithful re-encode). `a2b` is currently ONLINE with only
   `data1` (the failing state this fixes).
 
+**Status (2026-10-11): the *create* (MOS) half works; the *data* half is the
+open gap.** Verified against the tree (not assumed):
+- **MOS write (A→B) WORKS** — `a_to_b_write_path_creates_and_syncs_a_dataset`
+  (`dsl/pool.rs`) proves import → `create_dataset("data2")` → `sync` → a C
+  re-import sees `tank/data2` with a wired `ds_bp`. Mechanism: `Objset::
+  sync_dnode_record` rewrites a *modified MOS* dnode to a fresh raw offset;
+  `DslPool::assemble_mos_root` repacks **all** MOS dnodes (C-view read through
+  the ARC + raw read directly) into the C dnode array; `restore_mos_offsets`
+  reuses C's offsets; the space allocator is seeded from C's `metaslab_array`.
+  So `ofs create a2b/data2` lands C-visible (the milestone's live recipe).
+- **Data-plane write (A→B) is the gap.** The ZPL data plane (`ofs fs write` →
+  `oxidefs_fuse::engine::zpl_mount`) operates on a **standalone ZPL vdev**
+  (`<root>/fs/<name>.vdev`, `zpl_vdev_path`), *not* on a dataset within the
+  pool vdev. On an imported C pool there is no standalone ZPL vdev — the
+  dataset's data lives in the **C pool vdev** (C's packed dnode arrays). There
+  is no code path that mounts a dataset's ZPL over the pool vdev, and no
+  repack of a *user dataset's* dnode array (only the MOS is repacked, by
+  `assemble_mos_root`). A file oxide writes to `a2b/data2` today is invisible
+  to C (it goes to a standalone vdev C never reads, or not at all).
+- **Object free / dataset destroy (A→B) is the gap.** `DslPool::
+  free_dataset*` use the MVP copy model (unconditional `mos.free_object`);
+  C-form needs a dnode-slot free-list (zero the slot, keep the array block,
+  `dn_maxblkid` shrink) in C's array.
+
+**Implementation plan (2026-10-11, ordered; each increment is independently
+verifiable and lands green).**
+
+1. **G3.1 — dnode-array write-back for a *user* dataset (work item 1, the core
+gap).** Today only the MOS dnode array is repacked (`assemble_mos_root`). Add
+   the per-dataset analogue so a data block + dnode written to a dataset on an
+   imported C pool is repacked into C's dnode array and survives a C
+   re-import:
+   - `DslPool::assemble_data_root(dsobj, txg) -> OxideResult<BlkPtr>` — mirror
+     `assemble_mos_root` for the dataset's data objset: read the dataset's
+     dnode array block(s) (ARC, C's existing dnodes e.g. ZPL obj 1/35/36), pack
+     them + the newly written dnode (raw), bump the meta-dnode `dn_maxblkid`,
+     and return the refreshed `os_meta_dnode` root blkptr (refresh `ds.ds_bp`).
+     Track the dataset's array offsets in a `data_array_offs: BTreeMap<u64,
+     Vec<Option<u64>>>` (per-dsobj, like `mos_array_offs`) so a re-pack is
+     in-place (a stale `ds_bp` stays valid across a crash).
+   - Wire it into `DslPool::sync`: when a dataset's dnode changed since the
+     last pack (a new `dataset_dirty` flag set by `Objset::write`/`create_object`
+     on a C-view dataset), re-pack that dataset's array (alongside the MOS
+     re-pack), reconciling the space maps in the same map→pack→… loop.
+   - **Verify (unit, `MockExecutor`, std build):** `a_to_b_write_path_writes_a_
+     data_block_to_a_dataset` — import a C pool → `create_dataset` → open the
+     dataset's data objset and `Objset::write(obj, 0, data)` → `sync` → C
+     re-import → assert the file's dnode + data block are C-visible (decompress
+     + checksum verify) and C's pre-existing dnodes (obj 1/35/36) survive
+     byte-exact.
+   - **Guard:** the C-existing dnodes must survive the repack byte-exact (read
+     through the ARC, checksum verify); the `Dva`/`BlkPtr`/`sync_block`/
+     embedded-branch tests stay green.
+2. **G3.2 — object free + dataset destroy in C form (work items 2/3).**
+   - `Objset::free_object` / `free_range` on a C-view dataset: zero the slot in
+     the dataset's dnode array (not a raw offset free), keep the array block,
+     shrink the meta-dnode `dn_maxblkid` when the high slot empties; reconcile
+     the space maps (free the dnode's data blocks).
+   - `DslPool::free_dataset*` on an imported pool: free the seven objects by
+     slot (C form) instead of the copy-model unconditional free, and re-pack the
+     parent's child map + the affected dataset array at sync.
+   - **Verify:** `a_to_b_write_path_frees_and_destroys_a_dataset` — import →
+     create → write → `free_object`/`destroy` → `sync` → C re-import: the object
+     is gone (slot zero), `dn_maxblkid` correct, space maps reconciled (no
+     double-free / no leak), the other datasets intact.
+3. **G3.3 — data-plane wiring (the CLI-level gate).** Mount a dataset's ZPL
+   over the **pool vdev** (C's layout) instead of a standalone vdev, for an
+   imported pool: `zpl_mount_in_pool(root, dataset)` that opens the dataset's
+   data objset on the pool vdev (G3.1's `assemble_data_root` read side) and
+   drives `Zfs` over it. Then `ofs fs write/read a2b/data2 …` writes C-visible
+   data. This is what the gate's "write" step needs.
+4. **Gate (the "Verify" recipe).** Extend `tests/parity/k4_matrix.sh` A→B: after
+   `opool import`, `ofs create a2b/data2` + `ofs fs write a2b/data2 <path> -d
+   <data>` + `opool sync` → C `zpool import` ONLINE → `zfs list` shows
+   `a2b/data2` → `dd`/`cmp` both directions (C reads oxide's file; oxide reads
+   C's) → no clobber on a third oxide re-import. All C commands `timeout`-
+   bounded, throwaway `k4a2b` pool, bounded teardown; never touch host pools.
+
+**Sequencing + guardrails.** Land G3.1 (green) → G3.2 (green) → G3.3 (green)
+→ gate (green). Do not regress the C-pinned surface: `space_available()` /
+`zpool list` FREE/ALLOC; quota/reservation (P2.46/47/48); `dsl` used/refer/
+usedsnap; byte-exact blkptr/`dva_reserved` roundtrips. Live-C probes are
+reboot-expected on a wedge (D-state zpool ignores SIGKILL) — always bound them.
+K8a (B→A: OpenZFS reads an OxideFS pool) is **done** (P0.6) and independent of
+G3 — do not re-scope it.
+
 ### 3.8 G1 (P0, bug) — B→A destroy-after-C-destroy — ✅ DONE (2026-09-23)
 **Repro (verified 2026-09-23, `/tmp/diag_d2`):** oxide `create` → C `import` →
 C `zpool destroy -f` → oxide `opool destroy` ⇒

@@ -212,7 +212,7 @@ The main MVP feature surface. Order follows the K4 → K5 → K6 → K7 gate cha
 
 | # | Feature | Area | Status | Stated priority / gate | Blockers / unblocks | Source |
 |---|---------|------|--------|------------------------|---------------------|---------|
-| P2.7 | **A→B write path** (dnode array-block write-back + dnode-slot free-list + meta-dnode `dn_maxblkid`) — embedded-block branch done | import/write | partial | K9 G3 (P1 feature); "extend with G3's write gate before calling it done" | **unblocks** K7 A→B interop | 42 §3.7 G3 |
+| P2.7 | **A→B write path** — *create* (MOS) half works (import → `create_dataset` → `sync` → C re-import sees the dataset; `a_to_b_write_path_creates_and_syncs_a_dataset`); the **data** half is the gap: dnode array-block write-back for a *user* dataset, dnode-slot free-list + meta-dnode `dn_maxblkid`, and the data-plane wiring (ZPL over the pool vdev, not a standalone vdev). Ordered implementation plan (G3.1→G3.2→G3.3→gate) added 2026-10-11 | import/write | partial (create green; data-write/free/destroy open) | K9 G3 (P1 feature); "extend with G3's write gate before calling it done" | **unblocks** K7 A→B interop (P1.47) | 42 §3.7 G3 (plan 2026-10-11) |
 | P2.8 | **id-allocation hole reuse** (`dmu_object_alloc`; import used to seed `max_objid + 1`) | import/id | ✅ done | K9 G4; "NOT MET (G4)" = gate 4 | — | 42 §3.10 G4 |
 | P2.9 | **Log space-map state + weighted metaslab allocation** | space-map | deferred | K9 G5 (P2, "add a conformance note + a decode-acceptance test, do not implement") | — | 42 §3.11 G5 |
 | P2.10 | **Dataset bonus `ds_referenced_bytes`/`ds_compressed_bytes`/`ds_uncompressed_bytes`** (was 0 by design) | dataset bonus | ✅ done | §3.9 "Known open" | — | 42 §3.9 |
