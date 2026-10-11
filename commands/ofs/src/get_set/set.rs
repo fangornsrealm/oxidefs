@@ -55,10 +55,35 @@ pub fn run(args: &SetArgs) -> Result<()> {
         // them (read-only / `invalid property`) with the C wording below.
         _ => DslPropValue::Str(args.raw.clone()),
     };
+    // For the plain `quota` property, remember the numeric budget now (before
+    // the typed value is moved into the DSL set) so the ZPL mirror below can
+    // use it — the DSL record is the property-of-record surface (C `zfs get
+    // quota`), while the *enforcement* lives on the ZPL (the dataset's
+    // space quota, ENOSPC at write).
+    let quota_limit = if args.prop == "quota" {
+        match &value {
+            DslPropValue::Int(v) => Some(*v),
+            _ => None,
+        }
+    } else {
+        None
+    };
     if let Err(e) = pool.set_property(&args.dataset, &args.prop, value, Txg::MINIMUM) {
         let (code, msg) = set_error(&args.dataset, &args.prop, &args.raw, &e);
         eprintln!("{msg}");
         std::process::exit(code);
+    }
+    // Mirror the plain `quota` budget onto the dataset's ZPL (C `zfs set
+    // quota=`): a dataset with no ZPL vdev (a raw volume) carries the DSL
+    // record only, exactly as C, so a failed mount is a no-op, not an error.
+    if let Some(limit) = quota_limit {
+        if let Ok(mut zfs) = oxidefs_fuse::engine::zpl_mount(
+            &oxidefs_fuse::engine::default_root(),
+            &args.dataset,
+            Txg::MINIMUM,
+        ) {
+            let _ = zfs.set_dataset_quota(limit, Txg::MINIMUM);
+        }
     }
     // C `zfs set`: silent on success.
     Ok(())

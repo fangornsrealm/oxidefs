@@ -490,14 +490,29 @@ Implementation notes:
     `setattr_chown_rejected_when_new_owner_over_objquota` /
     `write_and_create_not_gated_by_objquota_c_parity`. Proven at the
     CLI level by the `ofs` integration tests `set_get_quota_roundtrip` /
-    `set_quota_gate_wording` / `get_quota_wording` (slice 5). What stays:
-    the dataset `quota=` ENOSPC (P1.8 metaslab budget, needs P0.3) is
-    the other half of P1.8, C's `projectquota@`/
-    `projectobjquota@` (projectspace) has no MVP counterpart (projid
-    itself works; the project family carries C's ENOTSUP/readonly
-    wordings on `set` and the `-`/`-` fetch-failure row on `get`), and
-    the stale `tests/parity/d10_userquota.sh` port (the exit-99
-    self-skip) is a separate harness task.
+    `set_quota_gate_wording` / `get_quota_wording` (slice 5). **Dataset
+    `quota=` ENOSPC (P1.8, done):** the plain `quota` property is the
+    dataset's space budget — `ofs set quota=<size>` writes it to the DSL
+    record (the property-of-record surface, `ofs get quota`) *and* mirrors
+    it onto the ZPL's objset record (`Zfs::set_dataset_quota` →
+    `ObjsetRecord.quota`); `Zfs::write` / `Zfs::truncate` (growth) gate a
+    size-growing write on the dataset's used space (the sum of live znodes'
+    logical sizes, `Zfs::dataset_used`) — a write that would overshoot the
+    budget is refused `Error::NoSpaceLeft` (ENOSPC), distinct from the
+    per-owner EDQUOT path above. Proven by
+    `set_get_dataset_quota_roundtrip` /
+    `dataset_quota_survives_crash_reopen` /
+    `write_rejected_when_dataset_quota_would_be_overshot` /
+    `write_refused_when_dataset_quota_spans_files` /
+    `dataset_quota_clear_readmits_writes` /
+    `truncate_growth_refused_when_dataset_quota_would_be_overshot` + the
+    `ofs` CLI `set_get_dataset_quota_roundtrip`. What stays: C's
+    `projectquota@`/`projectobjquota@` (projectspace) has no MVP counterpart
+    (projid itself works; the project family carries C's ENOTSUP/readonly
+    wordings on `set` and the `-`/`-` fetch-failure row on `get`). The
+    `tests/parity/d10_userquota.sh` port (the exit-99 self-skip) is
+    **done (2026-10-11)**: D10 is a real assertion harness, PASS on both
+    backends (D01–D11 restored in `tests/parity/run.sh`).
 ```
 
 **Project — per-inode xattr (§5.22)**
@@ -762,10 +777,11 @@ Implementation notes:
      growth / chown) + `objused`/`objquota` object counters (slice 4) +
      the `ofs set`/`ofs get` quota-property family (slice 5 — C
      (slice 5 — C
-     `zfs_valid_proplist` / `zfs_prop_get_userquota` semantics). Remaining:
-     the dataset `quota=` ENOSPC (P1.8 metaslab, needs P0.3); the
-     project family is out of scope (C's ENOTSUP/readonly wordings on
-     `set`, the `-`/`-` row on `get`). The stale `d10_userquota.sh`
+     `zfs_valid_proplist` / `zfs_prop_get_userquota` semantics); the
+     dataset `quota=` ENOSPC is **done (P1.8: `Zfs::set_dataset_quota` +
+     `Zfs::write`/`truncate` gate on the dataset's used space → ENOSPC)**;
+     the project family is out of scope (C's ENOTSUP/readonly wordings on
+     `set`, the `-`/`-` row on `get`). The `d10_userquota.sh`
      parity-harness port is **done (2026-10-11)**: D10 is a real PASS on
      both backends (shared byte-parity pins + per-branch verb pins),
      the D01–D11 series is restored in `tests/parity/run.sh`, and the
@@ -839,9 +855,10 @@ Implementation notes:
      ZPL), and `0` renders `none` on a settable family but `0B`/`0`
      on the counters (C `zfs_prop_get_userquota`) — proven by the CLI
      tests `set_get_quota_roundtrip` / `set_quota_gate_wording` /
-     `get_quota_wording`. What keeps D10 from fully matching the C
-     oracle: the dataset `quota=` ENOSPC (P1.8 metaslab, needs P0.3)
-     and the project-quota family (no MVP counterpart — C's
+     `get_quota_wording`; the dataset `quota=` ENOSPC is **done (P1.8:
+     `Zfs::set_dataset_quota` + `Zfs::write`/`truncate` gate on the
+     dataset's used space → ENOSPC)**. What keeps D10 from fully matching
+     the C oracle: the project-quota family (no MVP counterpart — C's
      ENOTSUP/readonly wordings and the `-`/`-` row are the documented
      MVP behavior). The parity-harness port is **done (2026-10-11)**:
      `tests/parity/d10_userquota.sh` is now a real assertion harness

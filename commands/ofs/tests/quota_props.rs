@@ -197,6 +197,48 @@ fn set_get_quota_roundtrip() {
 }
 
 #[test]
+fn set_get_dataset_quota_roundtrip() {
+    let dir = tempfile::Builder::new()
+        .prefix("ofs_dataset_quota")
+        .tempdir()
+        .expect("tempdir");
+    let dir = dir.path();
+    make_dataset(dir);
+
+    // The plain `quota` property is the dataset's space budget (C `zfs set
+    // quota=`): set is silent, the budget lands on both the DSL record (the
+    // property-of-record surface) and the ZPL (the ENOSPC enforcement half).
+    expect_success(
+        &ofs(dir, &["set", "quota=1G", "tank/data"]),
+        &["set", "quota=1G"],
+    );
+    // `get quota` reads the DSL record (an Int prop renders its raw number,
+    // C's `recordsize`-style projection — the get_full `quota  0  default`
+    // pin's non-zero sibling), source `local`.
+    expect_value(
+        &ofs(dir, &["get", "-H", "-o", "value", "quota", "tank/data"]),
+        &["get", "quota"],
+        "1073741824\n",
+    );
+    expect_value(
+        &ofs(dir, &["get", "-H", "-o", "source", "quota", "tank/data"]),
+        &["get", "quota"],
+        "local\n",
+    );
+
+    // `quota=0` clears it: the DSL record reverts to the default (0).
+    expect_success(
+        &ofs(dir, &["set", "quota=0", "tank/data"]),
+        &["set", "quota=0"],
+    );
+    expect_value(
+        &ofs(dir, &["get", "-H", "-o", "value", "quota", "tank/data"]),
+        &["get", "quota"],
+        "0\n",
+    );
+}
+
+#[test]
 fn set_quota_gate_wording() {
     let dir = tempfile::Builder::new()
         .prefix("ofs_quota_set_err")

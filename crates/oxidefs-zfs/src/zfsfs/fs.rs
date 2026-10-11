@@ -689,9 +689,17 @@ impl Zfs {
         // space has already reached the quota (C `zfs_id_overblockquota` →
         // EDQUOT; the write that crosses the quota was the one allowed).
         self.check_owner_quota(&rec, txg)?;
-        let c = &mut self.inner;
         let len = data.len() as u64;
         let new_size = rec.zn_size.max(offset.saturating_add(len));
+        // C dataset quota (`zfs set quota=`): a space reservation — the write
+        // that would push the dataset's used space past its quota is refused
+        // (ENOSPC / [`Error::NoSpaceLeft`]); the per-owner EDQUOT path above
+        // is the user/group-quota half. The increment is the file's size
+        // growth (what the logical-size sum the quota tracks actually grows
+        // by), not the byte count — a past-EOF / sparse write grows more than
+        // it writes.
+        self.check_dataset_quota(new_size.saturating_sub(rec.zn_size), txg)?;
+        let c = &mut self.inner;
         if len > c.sb.free_space() {
             return Err(Error::NoSpaceLeft);
         }
@@ -743,6 +751,9 @@ impl Zfs {
         // `zn_size`, so an un-gated `ftruncate` would bypass the quota).
         if newsize > rec.zn_size {
             self.check_owner_quota(&rec, txg)?;
+            // A size growth grows the dataset's used space too — gate it the
+            // same way as the owner-quota half (C dataset quota → ENOSPC).
+            self.check_dataset_quota(newsize - rec.zn_size, txg)?;
         }
         let c = &mut self.inner;
         rec.zn_size = newsize;
@@ -965,6 +976,42 @@ impl Zfs {
         self.get_owner_objquota(false, gid, txg)
     }
 
+    // -- P1.8 dataset quota (C `zfs set quota=` → ENOSPC) -----------------
+
+    /// Set the dataset's space quota `limit` in bytes (C `zfs set quota=<size>`
+    /// / `ofs set quota=<size> <ds>`). `0` clears it (C `none` → unbounded).
+    ///
+    /// The limit is stored on the dataset's DMU objset record
+    /// ([`crate::dmu::space::ObjsetRecord::quota`]) and enforced in
+    /// [`Self::write`] / [`Self::truncate`] as [`Error::NoSpaceLeft`] — C's
+    /// dataset quota is a space *reservation* at write time (ENOSPC),
+    /// distinct from the per-owner EDQUOT path above.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the objset is missing, or a ZIO error on
+    /// persist.
+    pub fn set_dataset_quota(&mut self, limit: u64, txg: Txg) -> OxideResult<()> {
+        let c = &mut self.inner;
+        c.sb.objset_mut(c.os_id).ok_or(Error::NotFound)?.quota = limit;
+        self.persist_header_and_sb(txg)
+    }
+
+    /// The dataset's space quota `limit` in bytes (C `zfs get quota`).
+    /// `0` = no quota (C `none` → unbounded).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the objset is missing.
+    pub fn get_dataset_quota(&self, _txg: Txg) -> OxideResult<u64> {
+        Ok(self
+            .inner
+            .sb
+            .objset(self.inner.os_id)
+            .ok_or(Error::NotFound)?
+            .quota)
+    }
+
     // -- quota internals ---------------------------------------------------
 
     /// Set the user or group quota `limit` for `owner` (a uid or gid). The
@@ -1182,6 +1229,69 @@ impl Zfs {
             }
         }
         Ok((used, objects))
+    }
+
+    /// The dataset's used space (the C `zfs get used` proxy for the MVP):
+    /// the saturating sum of every live znode's logical size — the same
+    /// coherent read-only projection [`Self::owner_usage`] makes per owner,
+    /// minus the owner filter. The quota-table object is not a znode and is
+    /// excluded.
+    fn dataset_used(&self, txg: Txg) -> OxideResult<u64> {
+        let c = &self.inner;
+        let first = ZFS_FIRST_ZOID;
+        let last = c.header.next_zoid;
+        let quota_obj = c.header.quota_obj;
+        let mut os = Objset::open(
+            c.sb.clone(),
+            &c.shared.arc,
+            c.os_id,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+        let mut used: u64 = 0;
+        for zoid in first..last {
+            if zoid == quota_obj {
+                continue; // the quota table object is not a znode
+            }
+            let block = os.read(
+                ZFS_ZNODE_OBJECT,
+                zoid,
+                txg,
+                &c.shared.arc,
+                c.shared.exec.as_ref(),
+            )?;
+            if block.len() < ZnodeRecord::SIZE {
+                continue;
+            }
+            let rec = ZnodeRecord::from_bytes(&block);
+            if !rec.is_present() {
+                continue; // a hole (freed zoid, or not in the znode table)
+            }
+            used = used.saturating_add(rec.zn_size);
+        }
+        Ok(used)
+    }
+
+    /// C dataset-quota enforcement (a space reservation, not the per-owner
+    /// EDQUOT path): reject a size-growing mutation when it would push the
+    /// dataset's used space past its quota — the *overshooting* write is
+    /// refused (ENOSPC); it never reaches the quota and overshoots.
+    /// `quota == 0` (none) is unbounded.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the mutation would exceed the quota, or
+    /// [`Error::NotFound`] if the objset is missing.
+    fn check_dataset_quota(&self, len: u64, txg: Txg) -> OxideResult<()> {
+        let c = &self.inner;
+        let quota = c.sb.objset(c.os_id).ok_or(Error::NotFound)?.quota;
+        if quota == 0 {
+            return Ok(());
+        }
+        if self.dataset_used(txg)?.saturating_add(len) > quota {
+            return Err(Error::NoSpaceLeft);
+        }
+        Ok(())
     }
 
     /// Commit (durable) the dataset's pending intent-log records for `zoid`
@@ -2888,6 +2998,124 @@ mod tests {
             zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap_err(),
             Error::QuotaExceeded
         );
+    }
+
+    // -- P1.8 dataset quota (C `zfs set quota=` → ENOSPC) -----------------
+
+    #[test]
+    fn set_get_dataset_quota_roundtrip() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        // No quota at all: 0 (C "none").
+        assert_eq!(zfs.get_dataset_quota(TXG).unwrap(), 0);
+        zfs.set_dataset_quota(65536, TXG).unwrap();
+        assert_eq!(zfs.get_dataset_quota(TXG).unwrap(), 65536);
+        // Clearing reverts it to "none".
+        zfs.set_dataset_quota(0, TXG).unwrap();
+        assert_eq!(zfs.get_dataset_quota(TXG).unwrap(), 0);
+    }
+
+    #[test]
+    fn dataset_quota_survives_crash_reopen() {
+        let mem = fresh_mem();
+        {
+            let mut zfs = make_fs(mem.clone());
+            zfs.set_dataset_quota(32768, TXG).unwrap();
+            drop(zfs); // crash
+        }
+        let zfs = reopen(&mem);
+        assert_eq!(zfs.get_dataset_quota(TXG).unwrap(), 32768);
+    }
+
+    #[test]
+    fn write_rejected_when_dataset_quota_would_be_overshot() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.set_dataset_quota(4096, TXG).unwrap();
+        // used (0) + 4096 <= 4096: the write that reaches the quota is allowed.
+        zfs.write(zoid, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        // used (4096) + 1 > 4096: the overshooting write is refused (ENOSPC).
+        assert_eq!(
+            zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap_err(),
+            Error::NoSpaceLeft
+        );
+        // The refused write changed nothing.
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 4096);
+    }
+
+    #[test]
+    fn past_eof_write_grows_by_size_not_byte_count() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.set_dataset_quota(4096, TXG).unwrap();
+        // One byte written at offset 4096 grows the file to 4097 — past the
+        // budget — so it is refused even though only 1 byte is written (the
+        // increment is the size growth, not the byte count).
+        assert_eq!(
+            zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap_err(),
+            Error::NoSpaceLeft
+        );
+        // The same write within a larger budget is allowed.
+        zfs.set_dataset_quota(8192, TXG).unwrap();
+        zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap();
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 4097);
+    }
+
+    #[test]
+    fn write_refused_when_dataset_quota_spans_files() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        // Two files together exceed the 8192 budget — a *dataset* (not
+        // owner) limit, so it catches b's write even though b has no owner quota.
+        let a = zfs.create(root, b"a", TXG, 100, 0, 0, 0o644).unwrap();
+        let b = zfs.create(root, b"b", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.set_dataset_quota(8192, TXG).unwrap();
+        zfs.write(a, 0, &vec![0u8; 8192], TXG, 200).unwrap(); // used at quota
+        assert_eq!(
+            zfs.write(b, 0, &[0u8], TXG, 200).unwrap_err(),
+            Error::NoSpaceLeft
+        );
+    }
+
+    #[test]
+    fn dataset_quota_clear_readmits_writes() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.set_dataset_quota(4096, TXG).unwrap();
+        zfs.write(zoid, 0, &vec![0u8; 4096], TXG, 200).unwrap();
+        assert_eq!(
+            zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap_err(),
+            Error::NoSpaceLeft
+        );
+        // Clearing the dataset quota re-admits the write.
+        zfs.set_dataset_quota(0, TXG).unwrap();
+        zfs.write(zoid, 4096, &[0u8], TXG, 200).unwrap();
+    }
+
+    #[test]
+    fn truncate_growth_refused_when_dataset_quota_would_be_overshot() {
+        let mem = fresh_mem();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"f", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.set_dataset_quota(4096, TXG).unwrap();
+        zfs.write(zoid, 0, &vec![0u8; 4096], TXG, 200).unwrap(); // used at quota
+                                                                 // A growth would overshoot the dataset budget: refused (ENOSPC).
+        assert_eq!(
+            zfs.truncate(zoid, 8192, TXG).unwrap_err(),
+            Error::NoSpaceLeft
+        );
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 4096);
+        // A shrink is always allowed.
+        zfs.truncate(zoid, 2048, TXG).unwrap();
+        assert_eq!(zfs.getattr(zoid, TXG).unwrap().st_size, 2048);
     }
 
     #[test]
