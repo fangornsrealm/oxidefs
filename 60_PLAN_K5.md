@@ -264,6 +264,25 @@ Work items:
 3. Error mapping: engine `OxideResult` errnos → the CLI stderr text parity
    (S01/S03 gate diffs stderr + rc).
 
+   **Status (done, D7.2, 2026-10-11):** the control plane's K5 verbs now
+   drive the engine instead of pushing a fake `SafeDataset` row. `FuseContext`
+   gained an injected engine root (`with_engine_root(root)` / `engine_root()`,
+   `context.rs` — `None` by default, so the MVP wire-parity data-model path is
+   unchanged and its tests stay green). When the root is set, `control.rs`'s
+   `dataset_snapshot` / `dataset_clone` / `dataset_snapshot_list` open the real
+   `engine::Pool` (`Pool::open` + the 2.5.1 verbs `pool.snapshot` / `pool.clone`
+   / `ds.snapnames`) and return the same `DispatchResult` shape; the fake
+   `pool.push_dataset` path is the fallback only when no engine root is set.
+   The 2.5.1 engine verbs already existed (driven by the CLI engine path and
+   pinned by S01–S03); this is what lets a `FuseContext`-bound control plane —
+   e.g. an in-daemon or test harness — reach the engine without a second, fake
+   registry. Three new `control.rs` tests
+   (`control_plane_{snapshot,clone,snapshot_list}_drives_the_engine`) prove the
+   verb lands in the engine (reopened) and that the data-model registry is
+   untouched. The CLI itself already called these same verbs directly in
+   engine mode (`commands/ofs/src/{snapshot,clone}.rs`), so this closes the
+   *control-plane* half of D7 without touching the gate-relevant CLI path.
+
 ### 2.6 CLI (gap D8) — `oxidefs/commands/ofs/src/main.rs`
 
 1. **Add `ofs promote <CLONE>`** (C `zfs_do_promote`; the verb does not
@@ -303,7 +322,7 @@ Every K5 work item traces to one of these gaps. "Where" is the file/module in
 | D4 | Snapshot/clone/promote DSL ops — `dsl_dataset_snapshot` / `dsl_dataset_clone` / `dsl_dataset_promote` (`dsl_dataset.c`), `dsl_destroy_snapshot(_check/_sync/_nvl)` (`dsl_destroy.c:636/91/570/602`), `dsl_dataset_get_snapname/snap_lookup/snap_remove` (`dsl_dataset.c:506/538/556`) | absent | `oxidefs/crates/oxidefs-zfs/src/dsl/dataset.rs` (+ new `dsl/snapshot.rs` if preferred; re-export from `dsl/mod.rs`) | all of S01–S03 |
 | D5 | Clone destroy path + deadlist clone — `remove_clones_key` (`dsl_destroy.c:250`), `clone_destroy_assert` (`:821`), `async_clone_destroy` (`:846`), `dsl_deadlist_clone` (`dsl_deadlist.c:711`) | deferred to K5 in `PLAN_LAYER_07_dsl.md` §3; not started | `oxidefs/crates/oxidefs-zfs/src/dsl/{pool.rs (split out destroy), deadlist.rs}` | clone/origin destroy interplay; space attribution on origin destroy |
 | D6 | Snapshot name resolution (`@tag`) in the pool | `DslPool::dataset_by_name` is datasets-only (`dsl/pool.rs`) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool.rs` | hold/release/clone/destroy by snapshot name (S01/S02) |
-| D7 | Engine + control-plane routing of snapshot/clone/promote | control-plane stubs push fake `SafeDataset`s (`oxidefs-fuse/src/control.rs:789/832/1097`); no `Pool` verbs | `oxidefs/crates/oxidefs-fuse/src/{engine.rs, control.rs}` | CLI verbs reach the engine at all |
+| D7 | Engine + control-plane routing of snapshot/clone/promote | ✅ done (D7.2): `Pool::snapshot/clone/promote` verbs existed (2.5.1); control-plane `dataset_snapshot`/`dataset_clone`/`dataset_snapshot_list` now drive `engine::Pool` via injected `FuseContext::with_engine_root`, data-model fallback kept | `oxidefs/crates/oxidefs-fuse/src/{engine.rs, control.rs}` | CLI verbs reach the engine at all |
 | D8 | `ofs promote` CLI verb + `@tag`/`@*` destroy names | `promote` missing; destroy dataset-only (`commands/ofs/src/main.rs`) | `oxidefs/commands/ofs/src/main.rs` (+ control routing, D7) | S02 gate (`promote`), S03 gate (wildcard) |
 | D9 | **K8a — MOS persistence** (`PLAN_K8.md` §2): OpenZFS reads an OxideFS pool | open; `ub_rootbp` = HOLE today | `PLAN_K8.md` §2 (SPA/MOS layer) — **external to K5**, K5 does not implement it | the **OpenZFS-reads-OxideFS half** of S01–S03 interop (`gate3.sh G3_IMPORT=1`) |
 | D10 | Bookmarks — `dsl_bookmark.c` | deferred to **K6** (`PLAN_LAYER_07_dsl.md` §3); the `ds_phys` fields + callback slots already exist in `dsl/abi.rs` / `dsl/dataset.rs` as no-op seams | n/a for K5 — `dsl/dataset.rs` (only if a K6 pull-forward is ever requested) | nothing for K5; K6 send/recv anchors. Keep the seams open (see §2.4.3) |

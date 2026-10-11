@@ -12,7 +12,7 @@ use oxidefs_core::pool::{
     Pool, PoolCreateParams, PoolImportParams, PoolState, VdevChildConfig, VdevConfig,
 };
 use oxidefs_core::vdev::{Vdev, VdevRole};
-use oxidefs_core::{Error, OxideResult, PoolId, VdevId};
+use oxidefs_core::{Error, OxideResult, PoolId, Txg, VdevId};
 use oxidefs_ioctl::IocCmd;
 use oxidefs_safe::{SafeDataset, SafePool, SafeVdev};
 
@@ -898,6 +898,28 @@ fn dataset_snapshot(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchRes
         .unwrap_or("snap")
         .to_string();
 
+    // K5 D7.2: when this context bridges to the engine, drive the real
+    // `Pool::snapshot` (C `zfs snapshot` — COW records, snapshot-chain
+    // wiring, the head's space charge) instead of pushing a fake data-model
+    // row. The pool resolves from the first head's pool segment.
+    if let Some(root) = ctx.engine_root() {
+        if names.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let pool_name = names[0].split('/').next().unwrap_or(&names[0]);
+        let mut pool = crate::engine::Pool::open(root, pool_name, Txg::MINIMUM)?;
+        let mut created = Vec::new();
+        for name in &names {
+            pool.snapshot(name, &tag, Txg::MINIMUM)?;
+            created.push(format!("{name}@{tag}"));
+        }
+        return Ok(DispatchResult {
+            command: IocCmd::Snapshot.to_string(),
+            cmd_num: IocCmd::Snapshot.to_u32(),
+            payload: serde_json::json!({ "created": created }).to_string(),
+        });
+    }
+
     let mut created = Vec::new();
     for name in &names {
         let pool_name = name.split('/').next().unwrap_or(name);
@@ -932,6 +954,25 @@ fn dataset_clone(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult
         .get("clone")
         .and_then(|v| v.as_str())
         .ok_or(Error::InvalidArgument)?;
+
+    // K5 D7.2: route to the engine (C `zfs clone`) when this context bridges
+    // to it, instead of pushing a fake data-model clone row.
+    if let Some(root) = ctx.engine_root() {
+        let snap_ds_name = snapshot.split('@').next().unwrap_or(snapshot);
+        let pool_name = snap_ds_name.split('/').next().unwrap_or(snap_ds_name);
+        let mut pool = crate::engine::Pool::open(root, pool_name, Txg::MINIMUM)?;
+        pool.clone(snapshot, clone_name, Txg::MINIMUM)?;
+        return Ok(DispatchResult {
+            command: IocCmd::Clone.to_string(),
+            cmd_num: IocCmd::Clone.to_u32(),
+            payload: serde_json::json!({
+                "snapshot": snapshot,
+                "clone": clone_name,
+                "created": true,
+            })
+            .to_string(),
+        });
+    }
 
     // Extract the pool name from the snapshot.
     let snap_ds_name = snapshot.split('@').next().unwrap_or(snapshot);
@@ -1193,6 +1234,25 @@ fn dataset_snapshot_list(ctx: &FuseContext, payload: &str) -> OxideResult<Dispat
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or(Error::InvalidArgument)?;
+
+    // K5 D7.2: enumerate the engine's snapshots (C `zfs list -t snapshot` /
+    // the `snapshots` property) when this context bridges to it, instead of
+    // the fake data-model `SafeDataset.snapshots()` set.
+    if let Some(root) = ctx.engine_root() {
+        let pool_name = name.split('/').next().unwrap_or(name);
+        let pool = crate::engine::Pool::open(root, pool_name, Txg::MINIMUM)?;
+        let ds = pool.dataset(name).ok_or(Error::DatasetNotFound)?;
+        let snaps: Vec<serde_json::Value> = ds
+            .snapnames
+            .keys()
+            .map(|tag| serde_json::json!({ "name": format!("{name}@{tag}") }))
+            .collect();
+        return Ok(DispatchResult {
+            command: IocCmd::SnapshotListNext.to_string(),
+            cmd_num: IocCmd::SnapshotListNext.to_u32(),
+            payload: serde_json::json!({ "snapshots": snaps }).to_string(),
+        });
+    }
 
     let pool_name = name.split('/').next().unwrap_or(name);
     let pool = ctx.get_pool(pool_name).ok_or(Error::PoolNotFound)?;
@@ -2153,5 +2213,91 @@ mod tests {
         let pool = ctx.get_pool("tank").unwrap();
         // tank/data + tank/received = 2 datasets.
         assert_eq!(pool.datasets().len(), 2);
+    }
+
+    // ── K5 D7.2 — control plane drives the engine ─────────────────
+
+    /// A real engine pool (`tank`) + head dataset (`tank/data`) in a temp
+    /// root. The `TempDir` must outlive the assertions, so the caller
+    /// binds it (`_dir`).
+    fn engine_pool_with_head(label: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix(label)
+            .tempdir()
+            .expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let mut pool = crate::engine::Pool::create(&root, "tank", 8u64 << 20, Txg::MINIMUM)
+            .expect("create pool");
+        pool.create_dataset("data", Txg::MINIMUM)
+            .expect("create head dataset");
+        (dir, root)
+    }
+
+    #[test]
+    fn control_plane_snapshot_drives_the_engine() {
+        let (_dir, root) = engine_pool_with_head("ctl_d7_snap");
+        let ctx = FuseContext::with_engine_root(root.clone());
+        let payload = serde_json::json!({ "names": ["tank/data"], "name": "s1" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::Snapshot, &payload).expect("snapshot");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).expect("json");
+        assert_eq!(v["created"], serde_json::json!(["tank/data@s1"]));
+
+        // The snapshot landed in the ENGINE (reopened) — not the data-model registry.
+        let pool = crate::engine::Pool::open(&root, "tank", Txg::MINIMUM).expect("reopen");
+        assert!(
+            pool.dataset("tank/data@s1").is_some(),
+            "the snapshot is in the engine"
+        );
+        assert!(
+            ctx.get_pool("tank").is_none(),
+            "the fake data-model path was not taken"
+        );
+    }
+
+    #[test]
+    fn control_plane_clone_drives_the_engine() {
+        let (_dir, root) = engine_pool_with_head("ctl_d7_clone");
+        crate::engine::Pool::open(&root, "tank", Txg::MINIMUM)
+            .expect("open")
+            .snapshot("tank/data", "s1", Txg::MINIMUM)
+            .expect("snapshot");
+        let ctx = FuseContext::with_engine_root(root.clone());
+        let payload = serde_json::json!({ "snapshot": "tank/data@s1", "clone": "tank/data-clone" })
+            .to_string();
+        let result = dispatch_control(&ctx, IocCmd::Clone, &payload).expect("clone");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).expect("json");
+        assert_eq!(v["created"], true);
+
+        // The clone landed in the engine (reopened), with the origin intact.
+        let pool = crate::engine::Pool::open(&root, "tank", Txg::MINIMUM).expect("reopen");
+        let clone = pool
+            .dataset("tank/data-clone")
+            .expect("the clone is in the engine");
+        assert_eq!(clone.prop_origin(), "tank/data@s1");
+        assert!(
+            ctx.get_pool("tank").is_none(),
+            "the fake data-model path was not taken"
+        );
+    }
+
+    #[test]
+    fn control_plane_snapshot_list_drives_the_engine() {
+        let (_dir, root) = engine_pool_with_head("ctl_d7_snaps");
+        let mut pool = crate::engine::Pool::open(&root, "tank", Txg::MINIMUM).expect("open");
+        pool.snapshot("tank/data", "s1", Txg::MINIMUM).expect("s1");
+        pool.snapshot("tank/data", "s2", Txg::MINIMUM).expect("s2");
+        drop(pool);
+
+        let ctx = FuseContext::with_engine_root(root.clone());
+        let payload = serde_json::json!({ "name": "tank/data" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::SnapshotListNext, &payload).expect("list");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).expect("json");
+        let snaps: Vec<String> = v["snapshots"]
+            .as_array()
+            .expect("snapshots array")
+            .iter()
+            .map(|s| s["name"].as_str().expect("name").to_string())
+            .collect();
+        assert_eq!(snaps, vec!["tank/data@s1", "tank/data@s2"]);
     }
 }

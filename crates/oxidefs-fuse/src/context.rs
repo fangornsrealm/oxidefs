@@ -11,6 +11,7 @@
 
 use oxidefs_kernel::sync::{Arc, Mutex};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oxidefs_safe::{SafeDataset, SafePool};
@@ -78,6 +79,15 @@ pub struct FuseContext {
     /// The reason recorded by the first [`Self::abort`] call
     /// (`None` until an abort happens), for diagnostics.
     fatal_reason: Mutex<Option<String>>,
+
+    /// The engine root (`OFS_ROOT`) this context's control plane drives
+    /// against (K5 D7.2). When set, the dataset-control verbs that have a
+    /// real engine counterpart — snapshot / clone / snapshot-list — open the
+    /// pool from this root and call the engine verb (`crate::engine::Pool`)
+    /// instead of pushing a fake `SafeDataset` row into the data-model
+    /// registry. `None` (the [`Self::new`] default) keeps the MVP
+    /// wire-parity data-model path.
+    engine_root: Option<PathBuf>,
 }
 
 impl FuseContext {
@@ -92,7 +102,26 @@ impl FuseContext {
             total_errors: AtomicU64::new(0),
             aborted: AtomicBool::new(false),
             fatal_reason: Mutex::new(None),
+            engine_root: None,
         }
+    }
+
+    /// Create a context whose control plane drives the engine at `root`
+    /// (K5 D7.2): the snapshot / clone / snapshot-list verbs open the pool
+    /// from `root` and call the real engine verbs instead of the
+    /// data-model registry. See [`Self::engine_root`].
+    #[must_use]
+    pub fn with_engine_root(root: PathBuf) -> Self {
+        let mut ctx = Self::new();
+        ctx.engine_root = Some(root);
+        ctx
+    }
+
+    /// The engine root this context's control plane drives against (K5
+    /// D7.2), if any. `None` selects the MVP wire-parity data-model path.
+    #[must_use]
+    pub fn engine_root(&self) -> Option<&Path> {
+        self.engine_root.as_deref()
     }
 
     // ── Pool registry ──────────────────────────────────────────────
@@ -213,9 +242,7 @@ impl FuseContext {
     /// The flag is sticky: once aborted, the context stays aborted.
     pub fn abort(&self, reason: &str) {
         {
-            let mut fatal = self
-                .fatal_reason
-                .lock();
+            let mut fatal = self.fatal_reason.lock();
             if fatal.is_none() {
                 *fatal = Some(reason.to_string());
             }
@@ -239,9 +266,7 @@ impl FuseContext {
     /// The reason recorded by the first [`Self::abort`] call, if any.
     #[must_use]
     pub fn fatal_reason(&self) -> Option<String> {
-        self.fatal_reason
-            .lock()
-            .clone()
+        self.fatal_reason.lock().clone()
     }
 
     /// Full freeze-and-stop sequence for this context:
@@ -256,12 +281,7 @@ impl FuseContext {
     ///    online) is logged; the abort itself has already taken effect.
     pub fn abort_all_pools(&self, reason: &str) {
         self.abort(reason);
-        let pools = self
-            .pools
-            .lock()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let pools = self.pools.lock().values().cloned().collect::<Vec<_>>();
         for pool in &pools {
             if let Err(e) = pool.freeze() {
                 log::error!(
