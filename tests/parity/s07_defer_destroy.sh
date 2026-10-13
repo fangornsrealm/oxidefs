@@ -21,6 +21,18 @@
 # in `zfs list` with `defer_destroy: on` until a later pool txg reclaims it
 # (C `dd_deferred`); the MVP has no background reclamation and frees it
 # inline. Both backends agree on every rc/stdout/stderr asserted below.
+#
+# ZFS-branch busy race (observed once in the full-harness context; C-vs-C,
+# the zfs branch runs zero Rust): `zfs destroy <auto-mounted fs>` unmounts
+# the dataset first, and the kernel refuses the unmount with EBUSY —
+# "cannot unmount '<mp>': pool or dataset is busy" — when the pool is
+# mid-txg, e.g. reaping one of the `destroy -d` deferred snapshots THIS very
+# test schedules (D5 nuance above: the reclaim lands in a LATER pool txg).
+# The clone-destroy (step 2) runs a few ms after its deferred snapshot is
+# marked, i.e. inside exactly that window. Fix: quiesce before each
+# expected-successful destroy (flush + blocking `zpool sync`, which waits
+# for the in-flight txg to complete) and retry up to 3 times on the pinned
+# "busy" wording only — any other non-zero rc is a real error.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 DS="$POOL/dt7"
@@ -35,10 +47,45 @@ NOMATCH_ERR="could not find any snapshots to destroy; check snapshot names."
 if [ "$BACKEND" = zfs ]; then
     SUDO=( $SUDO_CMD )
     zfs() { run_cmd "${SUDO[@]}" zfs "$@"; }
+
+    # ── busy-race-safe destroy (see the header note) ────────────────────────
+    # Quiesce (flush + blocking `zpool sync`) before each attempt so the
+    # deferred-snapshot reclaim txg has completed, then destroy. Retry up to
+    # 3 times on the pinned "busy" wording only; any other non-zero rc is a
+    # real error and fails immediately. On success OUT/ERR are the destroy's
+    # own (the silence asserts below rely on that).
+    zfs_destroy_retry() { # desc destroy-args...
+        local desc="$1"; shift
+        local attempt
+        for attempt in 1 2 3; do
+            sync
+            run_cmd "${SUDO[@]}" zpool sync "$POOL"
+            zfs destroy "$@"
+            if [ "$RC" -eq 0 ]; then
+                assert_rc 0 "$RC" "$desc"
+                return 0
+            fi
+            case "$ERR" in
+                *"is busy"*) ;;
+                *) fail "$desc: expected rc=0, got rc=$RC (stderr: $ERR)";;
+            esac
+            printf '  destroy refused (busy, attempt %d/3): %s\n' "$attempt" "$ERR"
+            sleep 1
+        done
+        fail "$desc: 3 attempts all refused (busy); last stderr: $ERR"
+    }
     printf 'S07 [zfs]\n'
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
     zfs() { run_cmd "$OFS" "$@"; }
+    # Same signature as the zfs-branch variant, minus the busy-retry: the
+    # oxide engine has no VFS unmount, so the "pool or dataset is busy" race
+    # (header note) cannot occur here.
+    zfs_destroy_retry() { # desc destroy-args...
+        local desc="$1"; shift
+        zfs destroy "$@"
+        assert_rc 0 "$RC" "$desc"
+    }
     printf 'S07 [oxide]\n'
 else
     fail "S07: unknown BACKEND $BACKEND"
@@ -82,13 +129,11 @@ assert_rc 0 "$RC" "clone survives the deferred destroy"
 assert_contains "clone still listed" "$CLONE" "$OUT"
 zfs list -o name "$DS"
 assert_rc 0 "$RC" "head survives the deferred destroy"
-zfs destroy "$CLONE"
-assert_rc 0 "$RC" "clone is still destroyable"
+zfs_destroy_retry "clone is still destroyable" "$CLONE"
 assert_eq "clone destroy is silent" "" "$OUT"
 
 # Phase A teardown (C may still list the deferred snapshot — `-r` reaps it).
-zfs destroy -r "$DS"
-assert_rc 0 "$RC" "teardown destroy -r $DS"
+zfs_destroy_retry "teardown destroy -r $DS" -r "$DS"
 
 # 3. held snapshot: plain destroy is refused (the pinned S03 wording);
 #    `-d` bypasses the hold gate silently (the C discriminator — the kernel
@@ -112,8 +157,7 @@ if [ "$BACKEND" = zfs ]; then
     zfs release t "$DS@h"
     assert_rc 0 "$RC" "release tag t (deferred snapshot still holds it)"
 fi
-zfs destroy -r "$DS"
-assert_rc 0 "$RC" "teardown destroy -r $DS (held/deferred)"
+zfs_destroy_retry "teardown destroy -r $DS (held/deferred)" -r "$DS"
 
 # 4. name-level refusals (before any open, probed on C).
 zfs create "$DS"
@@ -133,6 +177,5 @@ assert_eq "missing-head wording (C parity)" \
     "cannot open '$POOL/ghost7': dataset does not exist" "$ERR"
 
 # teardown
-zfs destroy -r "$DS"
-assert_rc 0 "$RC" "teardown destroy -r $DS"
+zfs_destroy_retry "teardown destroy -r $DS" -r "$DS"
 assert_eq "teardown is silent" "" "$OUT"
