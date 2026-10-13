@@ -92,6 +92,57 @@ flowchart TD
 
 ---
 
+## Blockers first — the recruit map
+
+> **Read this to decide what to recruit for.** Two lists: the **sequential
+> spine** (the critical path — one owner, in order) and the **recruitable tail**
+> (independent — a recruit can start any of them today, without waiting on the
+> spine). Derived 2026-10-13 from the register below + the K-series commit
+> status (K9 G3.1 `f4ce061` / G3.2 `74d2343` already landed).
+>
+> **Bottom line: recruiting would help.** Not every job is behind a blocker —
+> the critical path is a *short* sequential spine, and most of the long tail is
+> independent. Keep the spine on the main line; recruit the tail. (If the tail
+> were fully gated, recruiting would not help — it is not.)
+
+### The sequential spine (blockers — one owner, in this order)
+
+| Rank | Item (register #) | What it is | Gates (unblocks) | Why it's a blocker |
+|---|---|---|---|---|
+| 1 | **A→B data-plane** (P2.7 → K9 G3.3) | Mount/drive the dataset's ZPL **over the pool vdev** (C layout), not a standalone vdev. **G3.1** (dnode-array write-back) + **G3.2** (free/destroy in C form) are ✅ done; **G3.3** (data-plane wiring) + the k4 A→B write gate remain | P1.47 (K7 A→B interop), the k4 A→B write gate, the A→B half of P2.1 (I01/I02) | an OxideFS-imported C pool is **read-only** for file data until this lands — the ZPL engine today runs on a per-dataset standalone vdev an imported pool never has (it's a 3.8 kloc `Zfs` engine over a `ZioExecutor`/own superblock, not the ARC/`Objset`) |
+| 2 | **K5 shared-block / COW** (P1.18 / P1.19 / P1.22) | birth-gated free + clone COW + clone destroy, wired through the DSL (the DMU primitives are built + tested; the DSL is still on the MVP copy model) | P2.1 (I01/I02 full interop), the X05 cross-backend row (a documented SKIP), correct snapshot/clone space | the copy model diverges from C's reference-counted blocks; cross-backend snapshot/clone parity needs the COW model |
+| 3 | **K8a-class ZPL layout** | ZPL dnode/bonus layout (C: `MASTER_NODE` SA dnode; oxide: plain) | P2.1 (I01/I02), X05 | a cross-backend mount of one backend's dataset by the other fails on the znode layout |
+| 4 | **KMOD engine E0–E5** (P2.11–P2.16) | the Phase-4 kernel-module engine over real `Spa` | E1 needs E0, E2 needs E1, … (strictly sequential) | the kmod is the production surface; each half depends on the previous |
+| 5 | **Salted checksums on the data path** (P1.15) | wire the pool's 32-byte salt (MOS pool-dir ZAP `DMU_POOL_CHECKSUM_SALT`) into the ZIO so `skein`/`edonr`/`blake3` compute + verify (the pure-Rust primitives are done; the salt is not plumbed into `zio.rs`) | salted-checksum dataset parity, dedup (P3.6), cross-backend `checksum=`/`dedup` interop | with no salt on the data path the salted digests are wrong, so C datasets with those checksums do not verify |
+
+### The recruitable tail (parallelizable — NOT behind the spine)
+
+Independent items a recruit can start **today** without waiting on the spine:
+
+| Item (register #) | Scope | Notes |
+|---|---|---|
+| **P2.4** — README quickstart | build / load / run MVP ops on both backends | pure docs, zero coupling |
+| **P2.5** — CI for the parity harness | `make parity [BACKEND=…]` + a CI workflow | infra, zero coupling |
+| **P2.6** — Fuzzing | nvlist codec + `zfs_cmd_t` size invariance | test infra, zero coupling |
+| **P2.3** — `zpool status` error states | OFFLINE/FAULTED/degraded field-for-field | CLI rendering, independent |
+| **P1.35** — `zbookmark_serialize/deserialize` + resume-token checksum | unblocks X04 resume (cross-backend) | send/recv, independent |
+| **P2.29** — DRAID + `dspare` | static map + 1 spare; VDEV-2 is ✅ done | vdev type, independent |
+| **P2.34 / P2.35** — ZPL ACL / xattr | `zfs_acl` / xattr ZAP; `sa` is ✅ done | ZPL surface, independent |
+| **P3.1–P3.5** — SLOG / L2ARC / special vdevs / checkpoint / errlog-history | the in-plan deferred long tail | each independent |
+| **Encryption** (🆕) | `zfs key` command + `encryption`/`keyformat`/`keylocation` wiring (AES/HKDF primitives done) | CLI/property surface is independent; the per-block apply/verify needs spine #5's salt |
+
+> **Ordering caveat:** the tail is *not* blocked by the spine, but two items are
+> *behind spine #5* (the salt): **dedup (P3.6)** and the **encrypted-replication**
+> half of encryption. Everything else in the tail is fully independent.
+>
+> **How to recruit:** assign each recruit one tail row (they're disjoint in
+> write-scope: docs / CI / fuzzing / CLI / ZAP / vdev / ZPL / the P3 tail), and
+> keep the main line on spine #1 (A→B data-plane) → #2 (K5 COW) → #3 (ZPL layout)
+> → #4 (KMOD) → #5 (salt). A new hand unblocking any of the spine rows does not
+> help, because each is gated on the one before it.
+
+---
+
 ## P0 — Blocking foundations
 
 The root of the DAG. The plans themselves name these as "first", "biggest single
@@ -213,7 +264,7 @@ The main MVP feature surface. Order follows the K4 → K5 → K6 → K7 gate cha
 
 | # | Feature | Area | Status | Stated priority / gate | Blockers / unblocks | Source |
 |---|---------|------|--------|------------------------|---------------------|---------|
-| P2.7 | **A→B write path** — *create* (MOS) half works (import → `create_dataset` → `sync` → C re-import sees the dataset; `a_to_b_write_path_creates_and_syncs_a_dataset`); the **data** half is the gap: dnode array-block write-back for a *user* dataset, dnode-slot free-list + meta-dnode `dn_maxblkid`, and the data-plane wiring (ZPL over the pool vdev, not a standalone vdev). Ordered implementation plan (G3.1→G3.2→G3.3→gate) added 2026-10-11 | import/write | partial (create green; data-write/free/destroy open) | K9 G3 (P1 feature); "extend with G3's write gate before calling it done" | **unblocks** K7 A→B interop (P1.47) | 42 §3.7 G3 (plan 2026-10-11) |
+| P2.7 | **A→B write path** — the **create** (MOS) half, the **data-write** half, and the **free/destroy** half are all ✅ done: create (`a_to_b_write_path_creates_and_syncs_a_dataset`), G3.1 dnode-array write-back (`f4ce061`; `a_to_b_write_path_writes_a_data_block_to_a_dataset`), G3.2 object-free + dataset-destroy in C form (`74d2343`; `a_to_b_write_path_frees_and_destroys_a_dataset`). The remaining gap is the **data-plane wiring (G3.3)** — mounting/driving the dataset's ZPL **over the pool vdev** (C layout) instead of a standalone vdev — plus the k4 A→B write gate (`tests/parity/k4_matrix.sh`). G3.3 is the spine-#1 item in the recruit map above | import/write | partial (create + data-write + free/destroy green; **G3.3 data-plane wiring + k4 A→B write gate open**) | K9 G3 (P1 feature); "extend with G3's write gate before calling it done" | **unblocks** K7 A→B interop (P1.47) + the A→B half of P2.1 | 42 §3.7 G3 (plan 2026-10-11); `f4ce061`/`74d2343` |
 | P2.8 | **id-allocation hole reuse** (`dmu_object_alloc`; import used to seed `max_objid + 1`) | import/id | ✅ done | K9 G4; "NOT MET (G4)" = gate 4 | — | 42 §3.10 G4 |
 | P2.9 | **Log space-map state + weighted metaslab allocation** | space-map | deferred | K9 G5 (P2, "add a conformance note + a decode-acceptance test, do not implement") | — | 42 §3.11 G5 |
 | P2.10 | **Dataset bonus `ds_referenced_bytes`/`ds_compressed_bytes`/`ds_uncompressed_bytes`** (was 0 by design) | dataset bonus | ✅ done | §3.9 "Known open" | — | 42 §3.9 |
