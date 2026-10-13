@@ -141,6 +141,36 @@ Implementation notes:
     must be in the same filesystem").
 ```
 
+**Status (2026-10-13): ✅ DONE — both C `zfs rename` forms (the head
+rename and the snapshot tag rename, incl. the abbreviated target forms and
+the recursive `-r`), pinned against live OpenZFS 2.4.4.**
+- DSL: `oxidefs-zfs::dsl::rename::{dsl_rename, dsl_rename_snapshot}` — the
+  snapshot branch removes `head@old` from the name ZAP, rewrites the
+  snapshot record's `.name`, swaps the head's `snapnames` entry, adds
+  `head@new`, and persists both records; `-r` covers the head + every
+  descendant carrying the old tag (C `dsl_dataset_rename_snapshot_check_impl`
+  gates: old missing → skip, new exists → EEXIST, `namelen+1+taglen ≥ 256`
+  → ENAMETOOLONG). 8 unit tests in `dsl/rename.rs`; engine surface
+  `oxidefs-fuse::engine::Pool::rename_snapshot`.
+- CLI: `commands/ofs/src/rename.rs` — C's gate order (`-r`-on-a-head →
+  message + usage rc 2 before the open; `zfs_open(source)`; no-op `strcmp`;
+  snapshot branch: abbreviated reconstruction + same-head check, then
+  `zfs_validate_name` on the reconstructed name reported with the *original*
+  target; the verb) with the byte-pinned wordings, incl. the recursive
+  EEXIST wording `a child dataset already has a snapshot with the new name`
+  (C `flags.recursive && errno == EEXIST`, head or child collision) and the
+  `entity_namecheck` component order. 5 e2e tests (`cargo test -p ofs
+  --test rename`).
+- Parity: `tests/parity/d05_rename.sh` — D05 **PASS on both backends**
+  (zfs vs. live 2.4.4 + oxide): every head-gate pin retained, plus the
+  snapshot section (no-op, missing snapshot source, cross-head, `#`,
+  empty tag (both forms), multi-`@`, non-recursive EEXIST, the full /
+  bare-tag / `@`-leading roundtrip, the recursive re-tag of head + child,
+  recursive EEXIST (child and head collision), and the recursive skip of a
+  descendant lacking the old tag).
+- Documented remaining gap: the C `-p` (create the parent chain) and `-u`
+  (unshare) flags are not exposed.
+
 **Property set (§5.14)**
 ```
 C path:

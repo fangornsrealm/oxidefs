@@ -75,7 +75,7 @@ pub use prop::{
     prop_set_refreservation, prop_set_reservation, DslPropDefault, DslPropDesc, DslPropKind,
     DslPropRecord, DslPropSource, DslPropValue, DslProps, KNOWN_PROPS,
 };
-pub use rename::dsl_rename;
+pub use rename::{dsl_rename, dsl_rename_snapshot, ZFS_MAX_DATASET_NAME_LEN};
 pub use scan::{
     DdtBookmark, DslScan, DslScanPhys, DslScanState, ZbookmarkPhys, DSF_SCRUB_PAUSED,
     DSF_VISIT_DS_AGAIN, DSL_SCAN_FLAGS_MASK, POOL_SCAN_ERRORSCRUB, POOL_SCAN_FUNCS, POOL_SCAN_NONE,

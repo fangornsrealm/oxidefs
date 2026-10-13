@@ -124,7 +124,7 @@ The main MVP feature surface. Order follows the K4 → K5 → K6 → K7 gate cha
 | # | Feature | Area | Status | Stated priority / gate | Blockers / unblocks | Source |
 |---|---------|------|--------|------------------------|---------------------|---------|
 | P1.1 | **Dataset create/destroy/list + mount/unmount + I/O** (D01–D04) | dataset | ✅ done | K4 D01–D04; "K4 base" | needs P0 (DSL/ZAP/sa); **unblocks** K5, K6 | 50 §2; 39 |
-| P1.2 | **Dataset rename** (incl. snapshot tag, `-r`, cross-dataset → EXDEV) | dataset | partial (base rename done; snapshot-tag source + `-r` remain) | K4 D05 | K4 base | 50 §5.13 |
+| P1.2 | **Dataset rename** (incl. snapshot tag, `-r`, cross-dataset → EXDEV) | dataset | ✅ done (2026-10-13: head + snapshot tag (incl. the abbreviated target forms) + recursive `-r`; the C `-p`/`-u` flags remain unexposed) | K4 D05 | K4 base | 50 §5.13; evidence: `dsl/rename.rs` (`dsl_rename_snapshot` + 8 tests), `commands/ofs/src/rename.rs` (C gate order + byte-parity wordings, 5 e2e tests), `tests/parity/d05_rename.sh` (D05 PASS both backends vs. live 2.4.4) |
 | P1.3 | **Property set/get/inherit** (`zfs_check_settable` port; inheritance ds→parent→pool→default; `-r`; `-S` set-to-received) | dataset | partial (set/get/inherit/received done; parent/pool chain + `-S` remain) | K4 D06; `-S` **K6-gated** | K4 base; `-S` needs K6 received-props | 50 §5.14–5.16 |
 | P1.4 | **Hold / release / `zfs holds` listing** (incl. recursive `-r`) | snapshot | ✅ done | K4 D07 / K5 D12–D14 (gate S04/S05) | needs K5 D6 (`@tag`) | 50 §5.17; 60 §8 |
 | P1.5 | **Allow / unallow** (delegation records, `dsl/deleg.rs`; runtime ACL enforcement is *not* in MVP) | dataset | ✅ done | K4 D08 | K4 base | 50 §5.18 |

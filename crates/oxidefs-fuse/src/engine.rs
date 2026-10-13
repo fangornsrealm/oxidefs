@@ -44,9 +44,9 @@ use oxidefs_kernel::sync::Arc as KernelArc;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
-    busy_message, dsl_deleg_get, dsl_deleg_set, dsl_deleg_unset, dsl_rename, prop_set,
-    prop_set_refreservation, prop_set_reservation, user_get_holds, user_hold, user_hold_many,
-    user_release, user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
+    busy_message, dsl_deleg_get, dsl_deleg_set, dsl_deleg_unset, dsl_rename, dsl_rename_snapshot,
+    prop_set, prop_set_refreservation, prop_set_reservation, user_get_holds, user_hold,
+    user_hold_many, user_release, user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
 };
 // Re-export the dataset-property surface so the CLIs can drive `set` / `get`
 // through the engine without a direct `oxidefs-zfs` dependency.
@@ -843,6 +843,9 @@ impl Pool {
     /// A source equal to the target (after resolution) is a no-op (C
     /// `zfs_rename`'s "if we have the same exact name, just return success").
     ///
+    /// Snapshot sources are not handled here (the CLI routes them through
+    /// [`Self::rename_snapshot`]).
+    ///
     /// # Errors
     ///
     /// - [`Error::DatasetNotFound`] — the source does not exist, or the
@@ -851,8 +854,8 @@ impl Pool {
     ///   name) already exists;
     /// - [`Error::InvalidArgument`] — a malformed name, a cross-pool target,
     ///   or a descendant target;
-    /// - [`Error::NotSupported`] — a snapshot source (MVP: head only), or a
-    ///   NEW-layout pool (the child-map ZAP wiring is not yet ported).
+    /// - [`Error::NotSupported`] — a NEW-layout pool (the child-map ZAP wiring
+    ///   is not yet ported).
     pub fn rename(&mut self, source: &str, target: &str, txg: Txg) -> OxideResult<()> {
         let old = self.pool.resolve_name(source)?;
         let new = self.pool.resolve_name(target)?;
@@ -860,6 +863,39 @@ impl Pool {
             return Ok(());
         }
         dsl_rename(&mut self.pool, &old, &new, txg)
+    }
+
+    /// `zfs rename head@old head@new` (and the `-r` recursive form) — rename
+    /// the tag of one snapshot, or of every snapshot in the head's tree that
+    /// carries the old tag (C `zfs rename` → `dsl_dataset_rename_snapshot`;
+    /// engine mode). Silent on success.
+    ///
+    /// `head` is the pool-qualified head name (e.g. `tank/data`); `old` and
+    /// `new` are the snapshot tags. The CLI has already opened the source
+    /// snapshot and validated the target's same-head + name form, so the
+    /// gates here are the kernel's (the rename set's `new`-tag EEXIST and the
+    /// `ZFS_MAX_DATASET_NAME_LEN` bound).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the head (or, non-recursive, the
+    ///   snapshot) does not exist;
+    /// - [`Error::AlreadyExists`] — a dataset in the rename set already
+    ///   carries `new` (C `EEXIST`; the CLI renders the recursive vs.
+    ///   non-recursive wording);
+    /// - [`Error::InvalidArgument`] — the new name does not fit
+    ///   `ZFS_MAX_DATASET_NAME_LEN` (C `ENAMETOOLONG`);
+    /// - [`Error::NotSupported`] — a NEW-layout pool (the child-map ZAP wiring
+    ///   is not yet ported).
+    pub fn rename_snapshot(
+        &mut self,
+        head: &str,
+        old: &str,
+        new: &str,
+        recursive: bool,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        dsl_rename_snapshot(&mut self.pool, head, old, new, recursive, txg)
     }
 
     // -- delegated permissions (C `zfs allow` / `zfs unallow`) ------------

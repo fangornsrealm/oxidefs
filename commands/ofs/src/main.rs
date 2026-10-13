@@ -437,11 +437,18 @@ enum Command {
 
     /// Rename a dataset (engine mode, `OFS_ROOT`).
     Rename {
-        /// The dataset to rename (e.g. `tank/data`).
+        /// The dataset to rename (e.g. `tank/data`) or snapshot tag source
+        /// (e.g. `tank/data@s1`).
         source: String,
 
-        /// The new name within the same pool (e.g. `tank/data2`).
+        /// The new name within the same pool (e.g. `tank/data2`) or the new
+        /// snapshot tag (e.g. `tank/data@s2`, `s2`, or `@s2`).
         target: String,
+
+        /// Recursive: rename the tag on the source head and every descendant
+        /// carrying it (C `zfs rename -r`; the source must be a snapshot).
+        #[arg(short = 'r', long = "recursive")]
+        recursive: bool,
     },
 }
 
@@ -756,7 +763,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 sources: sources.clone(),
             },
         ),
-        Command::Rename { source, target } => rename::run(source, target),
+        Command::Rename {
+            source,
+            target,
+            recursive,
+        } => rename::run(source, target, *recursive),
     }
 }
 
