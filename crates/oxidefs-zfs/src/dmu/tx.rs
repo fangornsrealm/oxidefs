@@ -168,6 +168,14 @@ pub struct Tx {
     /// `Arc<Dnode>` handle to it is the same allocation (audit §3), and
     /// handles to the same dnode merge into one [`DnodeHold`].
     holds: BTreeMap<usize, DnodeHold>,
+    /// The dnode holds in **insertion** order (C `tx_holds` is a linked
+    /// list, commit order = hold order). The `BTreeMap` is keyed by pointer
+    /// identity for O(1) lookup / merge, but its iteration order is
+    /// address-ordered (heap-layout dependent) — the commit walk and abort
+    /// must follow the hold order the caller observed, so the keys are
+    /// recorded in registration order and walked here instead of in map
+    /// order.
+    hold_order: Vec<usize>,
     /// Reserved pool space (C `THT_SPACE`): released on [`Self::abort`].
     reserved: u64,
     /// The tx is assigned to the open txg (C `tx_txg != 0`): the budget
@@ -198,6 +206,7 @@ impl Tx {
             txg,
             new_object: new_object.map(Arc::clone),
             holds: BTreeMap::new(),
+            hold_order: Vec::new(),
             reserved: 0,
             assigned: false,
             pool_reserved: 0,
@@ -226,9 +235,17 @@ impl Tx {
     /// held — the C hold-list insertion for this dnode.
     fn register(&mut self, dn: &Arc<Dnode>) -> &mut DnodeHold {
         let key = Arc::as_ptr(dn) as usize;
-        self.holds
+        let inserted = self
+            .holds
             .entry(key)
-            .or_insert_with(|| DnodeHold::new(Arc::clone(dn)))
+            .or_insert_with(|| DnodeHold::new(Arc::clone(dn)));
+        // Record the hold in insertion order (commit order); a dnode re-held
+        // in the same tx is a single hold (the `entry` merge), so its key is
+        // already ordered.
+        if !self.hold_order.contains(&key) {
+            self.hold_order.push(key);
+        }
+        inserted
     }
 
     // -- holds (C `dmu_tx_hold_*`) ----------------------------------------
@@ -403,7 +420,8 @@ impl Tx {
         arc: &ArcCache,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        for hold in self.holds.values() {
+        for &key in &self.hold_order {
+            let hold = &self.holds[&key];
             let dn = &hold.dn;
             // The blocks this txg touched on this dnode: whatever is
             // already marked on the shared dnode (C `dn_dirty_records`)
@@ -455,7 +473,8 @@ impl Tx {
         if self.committed {
             return; // a committed tx cannot be aborted
         }
-        for hold in self.holds.values_mut() {
+        for key in self.hold_order.clone() {
+            let hold = self.holds.get_mut(&key).expect("hold in order");
             hold.dn.clear_staged();
             hold.writes.clear(); // C dmu_txundo_write: the write holds are undone
         }

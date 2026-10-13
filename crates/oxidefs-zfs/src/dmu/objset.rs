@@ -47,7 +47,7 @@ use crate::arc::ArcCache;
 use crate::compress::{lz4_decompress, ZioCompress};
 use crate::dmu::dnode::{ot, zio_err, Dnode, SPA_MAXBLOCKSIZE};
 use crate::dmu::phys::{DnodePhys, DNODES_PER_ARRAY_BLOCK, DNODE_MIN_SIZE};
-use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DNODE_BYTES, MIN_BLKSIZE};
+use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DMU_MOS_OBJSET_ID, DNODE_BYTES, MIN_BLKSIZE};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
@@ -240,7 +240,7 @@ impl Objset {
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
         self.refresh_used();
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, None, txg, executor)?;
         Ok(())
     }
 
@@ -298,7 +298,7 @@ impl Objset {
         self.refresh_used();
 
         // The dnode record, then the superblock (crash-consistent order).
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)?;
         Ok(())
     }
 
@@ -396,10 +396,13 @@ impl Objset {
 
     /// Free object `objid` entirely (the C `dmu_free` / `dnode_free_long`
     /// path the DSL destroy rides on): the dnode's data + interior blocks are
-    /// returned to the pool allocator, the 512-byte dnode record is freed, and
-    /// the object is unregistered. The pool superblock is re-synced so the
-    /// state is durable (the freed blocks themselves need no write — the
-    /// allocator record is the source of truth).
+    /// returned to the pool allocator, the 512-byte dnode record is freed
+    /// (unless the record is a **C-view** — a slot in a shared dnode-array
+    /// block, whose lifecycle the re-pack owns: it zeroes the slot and frees
+    /// the surplus on shrink, so only the data blocks go here), and the
+    /// object is unregistered. The pool superblock is re-synced so the state
+    /// is durable (the freed blocks themselves need no write — the allocator
+    /// record is the source of truth).
     ///
     /// Returns the number of bytes returned to the pool.
     ///
@@ -432,13 +435,34 @@ impl Objset {
             .clone();
         let freed = dn.free_all(txg);
         let dnode_offset = dn.dnode_offset;
-
-        let mut freed_bytes = DNODE_BYTES; // the dnode record itself
+        // A C-view record (an A→B imported pool) is a slot inside a shared
+        // dnode-array block (32 records per 16 KiB, possibly LZ4-compressed)
+        // — not a standalone allocation: freeing "512 bytes" at the slot
+        // would punch a hole inside C's still-allocated array block (a
+        // double-free the moment the array block itself goes, or an alias if
+        // the allocator re-hands-out the bytes). The array block's lifecycle
+        // belongs to the re-pack (it zeroes the slot and frees the surplus
+        // on shrink), so only the object's data blocks are returned (C
+        // `dnode_sync_free`'s slot zeroing + the `metaslab_free` of the data
+        // blocks — never the array block).
+        let is_c_view = self.sb.c_views.contains_key(&(self.id, objid));
+        let mut freed_bytes = 0u64;
         for (offset, size) in freed {
             self.sb.free_block(offset, size);
             freed_bytes += size;
         }
-        self.sb.free_block(dnode_offset, DNODE_BYTES);
+        if is_c_view {
+            // The slot zeroes at the next re-pack; the view is stale now.
+            self.sb.c_views.remove(&(self.id, objid));
+        } else {
+            self.sb.free_block(dnode_offset, DNODE_BYTES);
+            freed_bytes += DNODE_BYTES;
+            // A COW'd working copy (the data-objset C-view branch of
+            // `sync_dnode_record`): its fresh raw home is returned here, on
+            // object free — the re-pack's converge+free keeps it by design
+            // (`cow_homes` guard), so drop the claim now.
+            self.sb.cow_homes.remove(&(self.id, objid));
+        }
 
         self.record_mut().objects.remove(&objid);
         self.dnodes.remove(&objid);
@@ -491,7 +515,7 @@ impl Objset {
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)?;
         Ok(())
     }
 
@@ -519,7 +543,7 @@ impl Objset {
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)?;
         Ok(())
     }
 
@@ -575,7 +599,7 @@ impl Objset {
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
     }
 
     /// Remove object `objid`'s spill block (C `dmu_object_rm_spill`) and make
@@ -610,7 +634,7 @@ impl Objset {
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
     }
 
     /// Write an embedded block for object `objid` at `offset` (C
@@ -647,7 +671,7 @@ impl Objset {
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset_rec = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset_rec, txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset_rec, None, txg, executor)?;
         Ok(())
     }
 
@@ -778,7 +802,7 @@ impl Objset {
         // before the caller invokes this).
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
     }
 
     /// Resize the bonus region (C `dmu_set_bonus` → `dnode_setbonuslen`): set
@@ -814,7 +838,7 @@ impl Objset {
         dn.set_bonuslen(len)?;
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset, txg, executor)
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
     }
 
     // -- statistics (C `dmu_objset_stats`) -------------------------------
@@ -989,12 +1013,23 @@ impl Objset {
     /// packed, possibly LZ4-compressed dnode-array block, `sb.c_views` names
     /// it) must **not** be written as a raw 512-byte slot slice: the on-disk
     /// bytes at that offset are the block's *compressed payload*, so a raw
-    /// write corrupts the whole block (and its checksum). Instead the record
-    /// is rewritten to a **fresh raw offset** and the registry updated; the
-    /// pool's `DslPool::assemble_mos_root` repacks it into the C array (in
-    /// place) at sync — the same raw-record + array-copy model the B→A path
-    /// uses, so both directions converge to one on-disk form. The fresh 512
-    /// byte and the array block are distinct offsets, so no double-allocation.
+    /// write corrupts the whole block (and its checksum). Instead:
+    ///
+    /// - **MOS** (objset [`DMU_MOS_OBJSET_ID`]) — the slot is rewritten
+    ///   **in place** through the ARC (`arc` must be `Some`): the array
+    ///   block is read (decompress + verify), the 512-byte slot is patched,
+    ///   and the whole block is written back under the same blkptr. No
+    ///   allocation happens, so a sync pass cannot oscillate (a COW-to-fresh
+    ///   would allocate after the space-map pass, changing the map's
+    ///   encoding every pass — the G3.2 oscillation). The registry's
+    ///   `objects` entry stays the array-slot offset (already slot-based),
+    ///   and `c_views` keeps the same slot with the **final** blkptr (fresh
+    ///   checksum) so a later cache-miss read verifies.
+    /// - **data objsets** (or the MOS without an `arc`) — the record is
+    ///   rewritten to a **fresh raw offset** and the registry moved to it,
+    ///   recorded in `sb.cow_homes`: the re-pack's converge+free must keep
+    ///   it (the record is now the registry's authoritative location and
+    ///   [`Self::free_object`] returns it on object free).
     ///
     /// A **raw** dnode (B→A / legacy — the record already lives at a
     /// standalone 512-byte offset, `offset`) is written in place. "In
@@ -1013,29 +1048,96 @@ impl Objset {
         objid: u64,
         dnode_bytes: &[u8],
         offset: u64,
+        arc: Option<&ArcCache>,
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
         if self.sb.c_views.contains_key(&(self.id, objid)) {
-            // C-view: rewrite to a fresh raw offset (see above) and drop the
-            // array-slot view so a later `load_dnode` reads the raw record.
-            let fresh = self.sb.alloc_block(DNODE_BYTES)?;
-            write_raw(fresh, dnode_bytes, txg, executor)?;
-            self.record_mut().objects.insert(objid, fresh);
-            self.sb.c_views.remove(&(self.id, objid));
+            if self.id == DMU_MOS_OBJSET_ID {
+                match arc {
+                    Some(arc) => {
+                        self.sync_c_view_in_place(objid, dnode_bytes, arc, txg, executor)?
+                    }
+                    None => self.cow_c_view(objid, dnode_bytes, txg, executor)?,
+                }
+            } else {
+                self.cow_c_view(objid, dnode_bytes, txg, executor)?;
+            }
         } else {
             // RAW: the registry is the authoritative record location. A prior
-            // C-view rewrite (an earlier `sync_dnode_record` on this object)
-            // moved the record to a fresh offset and updated the registry,
-            // while the caller's `dn.dnode_offset` still names the original
-            // array slot. Writing there would leave the fresh record stale —
-            // and clobber the original packed array block, whose in-place
-            // repack then discards those bytes, desyncing the packed record's
-            // checksum from the re-written body (corrupt on re-import).
+            // C-view rewrite (an earlier `sync_dnode_record` on this object,
+            // the data-objset COW path) moved the record to a fresh offset
+            // and updated the registry, while the caller's `dn.dnode_offset`
+            // still names the original array slot. Writing there would leave
+            // the fresh record stale — and clobber the original packed array
+            // block, whose in-place repack then discards those bytes,
+            // desyncing the packed record's checksum from the re-written
+            // body (corrupt on re-import).
             let offset = self.record().objects.get(&objid).copied().unwrap_or(offset);
             write_raw(offset, dnode_bytes, txg, executor)?;
         }
         self.sb.persist(txg, executor)
+    }
+
+    /// Rewrite a **MOS C-view** record into its array block's slot in place
+    /// through the ARC: read the (possibly compressed) array block, patch
+    /// the 512-byte slot, write the whole block back under the same blkptr,
+    /// and refresh `c_views` with the final blkptr (fresh checksum — a
+    /// later cache-miss read verifies against it).
+    ///
+    /// # Errors
+    ///
+    /// The mapped ZIO error on a read / write failure.
+    fn sync_c_view_in_place(
+        &mut self,
+        objid: u64,
+        dnode_bytes: &[u8],
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let (bp, slot) = self
+            .sb
+            .c_views
+            .get(&(self.id, objid))
+            .copied()
+            .expect("C-view present");
+        // The ARC key names the **array block** (index `objid /` DNODES_PER_ARRAY_BLOCK
+        // `) — the same key `load_dnode` reads at.
+        let zb = Zbookmark::from_parts(self.id, 0, 0, objid / DNODES_PER_ARRAY_BLOCK);
+        let mut block = arc.read(zb, &bp, txg, executor).map_err(zio_err)?;
+        let off = (slot as usize) * DNODE_MIN_SIZE;
+        block.splice(off..off + DNODE_BYTES as usize, dnode_bytes.iter().copied());
+        let final_bp = arc.write(zb, &bp, &block, txg, executor).map_err(zio_err)?;
+        // The block was rewritten in place: refresh every sibling slot in it
+        // to the fresh checksum (not just this object), or a later cache-miss
+        // read of a sibling verifies against the stale pre-rewrite checksum.
+        self.sb
+            .refresh_c_view_block(self.id, objid / DNODES_PER_ARRAY_BLOCK, final_bp);
+        Ok(())
+    }
+
+    /// Rewrite a C-view record to a **fresh raw offset** (COW) and move the
+    /// registry to it, recording the fresh home in `sb.cow_homes` so the
+    /// re-pack's converge+free keeps it.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the pool is full for the record;
+    /// - the mapped ZIO error on a write failure.
+    fn cow_c_view(
+        &mut self,
+        objid: u64,
+        dnode_bytes: &[u8],
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let fresh = self.sb.alloc_block(DNODE_BYTES)?;
+        write_raw(fresh, dnode_bytes, txg, executor)?;
+        self.record_mut().objects.insert(objid, fresh);
+        self.sb.c_views.remove(&(self.id, objid));
+        self.sb.cow_homes.insert((self.id, objid));
+        Ok(())
     }
 
     /// Load one dnode from disk (record + block map) into the map (C

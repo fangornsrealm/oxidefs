@@ -217,6 +217,25 @@ impl Metaslab {
         }
     }
 
+    /// The bytes this metaslab's space map reserves for (or returns on
+    /// freeing) an `asize`-byte operation: `asize` rounded up to whole
+    /// `2^shift` units.
+    ///
+    /// C charges the **unit-rounded** size: `metaslab_block_alloc`
+    /// verifies `P2PHASE(size, 1 << vdev_ashift)` after the allocation and
+    /// the rounded size is what enters the range trees and the class's
+    /// `mc_alloc` / `mc_space` counters. The map can only reserve in
+    /// `2^ashift` units, so the group counters must be kept in these same
+    /// rounded bytes — a 512-byte dnode record on a `2^12` vdev reserves one
+    /// full 4 KiB unit and its free returns that same unit (counting the
+    /// raw 512 would drift the counters from the map they track, and a
+    /// re-import's decoded counters — which are map-derived — would no
+    /// longer match them).
+    pub fn charged_bytes(&self, asize: u64) -> u64 {
+        let unit = 1u64 << self.shift;
+        (asize + unit - 1) / unit * unit
+    }
+
     /// The unit offset of a vdev byte offset within this metaslab (phase
     /// offsets are zero by construction, as in C's `P2PHASE(asize, 1 << ashift)`
     /// invariant).
@@ -573,9 +592,11 @@ impl MetaslabGroup {
             if let Some(offset) = ms.alloc(asize) {
                 // C parity: keep the group counters current on every
                 // allocation (`metaslab_group_alloc` updates `mg_free` /
-                // `mg_alloc`).
-                g.free_space = g.free_space.saturating_sub(asize);
-                g.alloc_space += asize;
+                // `mg_alloc`), in the unit-rounded bytes the map actually
+                // reserved (see [`Metaslab::charged_bytes`]).
+                let charged = ms.charged_bytes(asize);
+                g.free_space = g.free_space.saturating_sub(charged);
+                g.alloc_space += charged;
                 return Some(offset);
             }
         }
@@ -587,11 +608,14 @@ impl MetaslabGroup {
         let mut g = self.inner.lock();
         for ms in g.metaslabs.iter() {
             if ms.start <= offset && offset < ms.start + ms.size {
+                let charged = ms.charged_bytes(size);
                 ms.free(offset, size);
                 // C parity: keep the group counters current on every free
-                // (`metaslab_group_free` updates `mg_free` / `mg_alloc`).
-                g.free_space += size;
-                g.alloc_space = g.alloc_space.saturating_sub(size);
+                // (`metaslab_group_free` updates `mg_free` / `mg_alloc`), in
+                // the unit-rounded bytes the map returns (the allocation
+                // reserved whole units — see [`Metaslab::charged_bytes`]).
+                g.free_space += charged;
+                g.alloc_space = g.alloc_space.saturating_sub(charged);
                 break;
             }
         }

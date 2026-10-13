@@ -36,7 +36,7 @@ use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::Arc;
 
 use crate::dmu::objset::write_raw;
-use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
+use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes, DNODES_PER_ARRAY_BLOCK};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw};
 use crate::io::zio::ZioExecutor;
 
@@ -50,6 +50,12 @@ pub const DMU_SUPERBLOCK_MAGIC: u64 = 0x323134554D44584F;
 pub const DMU_SUPERBLOCK_VERSION: u64 = 1;
 /// The minimum block size (bytes) — allocation granularity (`SPA_MINBLOCKSIZE`).
 pub const MIN_BLKSIZE: u64 = 512;
+/// The pool's meta objset id (C `dp_mos` — the MOS, always object-set 1:
+/// `dsl_pool_create` opens it first). The DMU layer's single definition —
+/// the DSL layer aliases it — so the dnode-record rewrite policy (the
+/// MOS's records live in the dnode array and are rewritten in place,
+/// C `dnode_sync`) can key off the objset id without a DSL import.
+pub const DMU_MOS_OBJSET_ID: u64 = 1;
 /// A dnode's on-disk size in bytes (`DNODE_MIN_SIZE`).
 pub const DNODE_BYTES: u64 = 512;
 /// The number of blkptrs an interior block holds (`4096 / 128`).
@@ -310,6 +316,17 @@ pub struct DmuSuperblock {
     /// only (like `c_space` / `raidz`) — never serialized: a pool opened
     /// after a crash has no in-flight txs.
     pub tempreserved: u64,
+    /// RAW dnode homes that are **COW'd working copies** (a C-view record
+    /// rewritten to a fresh raw home by [`crate::dmu::objset::Objset`]'s
+    /// record sync, keyed `(objset_id, objid)`) — the re-pack's converge+
+    /// free must **keep** them (their record is the registry's authoritative
+    /// location and [`crate::dmu::objset::Objset::free_object`] returns them
+    /// to the allocator on object free; converging them would move the
+    /// registry onto the shared array slot, whose bytes the array block owns
+    /// — the free would then miss its 512-byte charge or double-free the
+    /// slot). In-memory only (like `c_space` / `raidz`) — never
+    /// serialized: the set is rebuilt by the record-sync path that COWs.
+    pub cow_homes: BTreeSet<(u64, u64)>,
 }
 
 /// The lowest object id at or above 1 not in `used` — a hole a freed object
@@ -354,6 +371,7 @@ impl DmuSuperblock {
             c_space: None,
             raidz: None,
             tempreserved: 0,
+            cow_homes: BTreeSet::new(),
         }
     }
 
@@ -406,7 +424,8 @@ impl DmuSuperblock {
             let off = group.alloc(asize).ok_or(Error::NoSpaceLeft)?;
             return Ok(off);
         }
-        self.space.alloc(asize)
+        let off = self.space.alloc(asize)?;
+        Ok(off)
     }
 
     /// Free a block (see [`DmuSpace::free`]).
@@ -421,9 +440,9 @@ impl DmuSuperblock {
         let asize = self.psize_to_asize(size);
         if let Some(group) = &self.c_space {
             group.free(offset, asize);
-            return;
+        } else {
+            self.space.free(offset, asize);
         }
-        self.space.free(offset, asize);
     }
 
     /// The asize (bytes) a psize (bytes) block reserves in the pool's space
@@ -500,6 +519,35 @@ impl DmuSuperblock {
             return Ok(()); // C-model: the blob must not exist (see above)
         }
         write_raw(SUPERBLOCK_OFFSET, &self.serialize(), txg, executor)
+    }
+
+    /// Refresh the stored blkptr for **every** C-view slot in array block
+    /// `block_idx` of objset `os_id` to `bp` (keeping each slot's own index).
+    ///
+    /// The [`DNODES_PER_ARRAY_BLOCK`] slots of a 16 KiB dnode-array block
+    /// share one on-disk block and therefore one checksum. Rewriting the
+    /// block in place (patching a single slot, then writing the whole block
+    /// back through the ARC) moves that checksum; every sibling slot's stored
+    /// blkptr must be refreshed to the fresh one, or a later **cache-miss**
+    /// read of a sibling verifies the device bytes against the stale
+    /// pre-rewrite checksum and fails as corrupt (a cache *hit* masks this,
+    /// because the ARC returns the cached bytes without re-verifying).
+    pub fn refresh_c_view_block(&mut self, os_id: u64, block_idx: u64, bp: BlkPtr) {
+        let lo = block_idx.saturating_mul(DNODES_PER_ARRAY_BLOCK);
+        let hi = lo.saturating_add(DNODES_PER_ARRAY_BLOCK);
+        // Collect the sibling keys first (the `Vec` avoids mutating `c_views`
+        // while iterating it).
+        let siblings: alloc::vec::Vec<u64> = self
+            .c_views
+            .keys()
+            .filter(|&&(os, obj)| os == os_id && (lo..hi).contains(&obj))
+            .map(|&(_, obj)| obj)
+            .collect();
+        for obj in siblings {
+            if let Some((_, slot)) = self.c_views.get(&(os_id, obj)) {
+                self.c_views.insert((os_id, obj), (bp, *slot));
+            }
+        }
     }
 
     // -- serialization ----------------------------------------------------
@@ -634,6 +682,9 @@ impl DmuSuperblock {
             // In-flight reservations never survive a crash (the in-flight txs
             // are gone) — always re-open at zero.
             tempreserved: 0,
+            // COW working-copy homes are rebuilt by the record-sync path that
+            // creates them — an opened pool starts with none.
+            cow_homes: BTreeSet::new(),
         })
     }
 }

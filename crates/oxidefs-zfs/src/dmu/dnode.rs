@@ -1665,8 +1665,17 @@ impl Dnode {
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
         let phys = self.phys();
-        if phys.dn_nlevels == 0 || phys.dn_nblkptr == 0 {
-            return Ok(()); // an empty object
+        if phys.dn_nlevels == 0 || phys.dn_nblkptr == 0 || phys.dn_used == 0 {
+            // An empty object (no blocks), or a C **embedded** dnode whose
+            // tail holds inline payload/bonus bytes (SA master, unlinked set,
+            // root znode) rather than block pointers. Both carry
+            // `dn_nlevels == 1` and `dn_nblkptr > 0`, so the level/pointer
+            // checks alone don't distinguish them — but neither has any
+            // allocated data block, which `dn_used == 0` captures (C
+            // `dnode_diduse_space` keeps `dn_used` at 0 until a real block
+            // lands). Reading such a tail as blkptrs would decode the inline
+            // bytes into bogus sizes and over-free on the `free_all` path.
+            return Ok(());
         }
         if phys.dn_nlevels > MAX_NLEVELS {
             return Err(Error::NotSupported);

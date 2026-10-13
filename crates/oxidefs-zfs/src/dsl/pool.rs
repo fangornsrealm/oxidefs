@@ -72,7 +72,9 @@ use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, ObjsetPhys, DNODE_MIN_SIZE,
     DN_MAX_NBLKPTR, OBJSET_PHYS_SIZE_V3,
 };
-use crate::dmu::space::{DmuSuperblock, DATA_START, MAX_NLEVELS, MIN_BLKSIZE, SUPERBLOCK_OFFSET};
+use crate::dmu::space::{
+    DmuSuperblock, DATA_START, DNODE_BYTES, MAX_NLEVELS, MIN_BLKSIZE, SUPERBLOCK_OFFSET,
+};
 use crate::dmu::spacemap::{decode_entries, DecodedEntry, MapType, SpaceMapPhys};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
@@ -98,8 +100,10 @@ use super::userhold::{busy_message, user_hold_check};
 // Layout constants
 // ─────────────────────────────────────────────────────────────────────
 
-/// The MOS objset id (C `dp_mos` — the pool's metadata objset, id 1).
-pub const MOS_OBJSET_ID: u64 = 1;
+/// The MOS objset id (C `dp_mos` — the pool's metadata objset, id 1);
+/// the canonical definition lives in the DMU layer (the objset's record
+/// sync needs it without a DSL import).
+pub const MOS_OBJSET_ID: u64 = crate::dmu::space::DMU_MOS_OBJSET_ID;
 /// The name ZAP's object in MOS (C `dp_names`).
 const NAME_ZAP_OBJ: u64 = 1;
 /// The name ZAP's hash salt (non-zero; fixed so pools interoperate).
@@ -388,6 +392,17 @@ pub struct DslPool {
     /// point comparison (C `space_map_sync` re-syncs the txg until no new
     /// space is allocated — an unchanged map is never re-written).
     space_map_state: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+    /// K9 G3.2: the last-written `metaslab_array` body bytes (the padded
+    /// entry words). A stable `sync_space_maps` pass re-writes this body
+    /// through `write_full_blocks` → `sync_dnode_record` → `sync_c_view_in_
+    /// place`, which rewrites the packed MOS dnode-array block **in place**
+    /// and changes its checksum; if that is the pass where the loop converges
+    /// (`added`/`wrote` both false) the root's blkptr still carries the pre-
+    /// rewrite checksum and the import fails `BadChecksum`. Skipping the write
+    /// when the body is unchanged (C `space_map_sync`'s "an unchanged map is
+    /// never re-written" contract) keeps the last `assemble_mos_root`'s parent
+    /// checksum authoritative.
+    metaslab_array_body: Option<Vec<u8>>,
     /// K9 G3.1 (A→B write path): the per-dataset data-objset block offsets
     /// recorded at [`Self::open_dataset_objset`] (from the C root), so
     /// [`Self::assemble_data_root`] re-writes them **in place** where C
@@ -470,6 +485,7 @@ impl DslPool {
             space_map_objs: Vec::new(),
             metaslab_array_obj: None,
             space_map_state: Vec::new(),
+            metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
         })
@@ -1032,6 +1048,7 @@ impl DslPool {
             space_map_objs: alloc::vec![None; ms_count],
             metaslab_array_obj: None,
             space_map_state: alloc::vec![None; ms_count],
+            metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
         })
@@ -1216,6 +1233,7 @@ impl DslPool {
             space_map_objs,
             metaslab_array_obj,
             space_map_state: alloc::vec![None; space_map_len],
+            metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
         };
@@ -1407,6 +1425,19 @@ impl DslPool {
         };
         let max_objid = objects.iter().map(|(k, _)| *k).max().unwrap_or(0);
 
+        // The RAW records (standalone staging / COW fresh-homes) packed this
+        // pass, so we can free their working-copy allocations and converge the
+        // registry to the array slots. In C the MOS dnode *lives* in the
+        // array (no standalone staging), so a working copy is redundant once
+        // packed: `dnode_sync_free` zeroes the in-array slot and the array is
+        // the durable truth. Freeing the working copy here (not at
+        // `free_object`) is what makes a create→write→free→destroy cycle
+        // return the allocator to its pre-create baseline (K9 G3.2) — a
+        // COW fresh-home (A→B) or a standalone (B→A) left in the registry
+        // after its record is packed would otherwise leak one unit each.
+        let mut raw_free: alloc::collections::BTreeSet<u64> = alloc::collections::BTreeSet::new();
+        let mut raw_converge: Vec<(u64, usize, u64)> = Vec::new(); // (objid, block_idx, slot)
+
         // The dnode-array data-block size (the C meta-dnode's `dn_datablkszsec`
         // == 32 → 16 KiB; 32 dnode slots per block).
         const DNODE_ARRAY_BLK: u64 = 1 << 14; // 16 KiB
@@ -1440,6 +1471,28 @@ impl DslPool {
                         self.read_record_for_pack(MOS_OBJSET_ID, *objid, *offset, i as u64, txg)?;
                     let within = (slot % slots_per_block as usize) * DNODE_MIN_SIZE;
                     block[within..within + DNODE_MIN_SIZE].copy_from_slice(&rec);
+                    // A RAW record (not yet a C-view) was just copied into the
+                    // array: the array slot now owns the bytes, so remember the
+                    // working copy for freeing + the slot for convergence below.
+                    // C-view records (already in an array) are re-packed in
+                    // place and must not be freed (the array block is their
+                    // owner). COW'd working copies (`cow_homes` — the
+                    // data-objset record-sync branch) are kept too: their
+                    // fresh raw home is the registry's authoritative location
+                    // and [`Objset::free_object`] returns it on object free —
+                    // converging them would move the registry onto the shared
+                    // array slot (a free would then miss its 512-byte charge
+                    // or double-free the slot).
+                    if !self.sb.c_views.contains_key(&(MOS_OBJSET_ID, *objid))
+                        && !self.sb.cow_homes.contains(&(MOS_OBJSET_ID, *objid))
+                    {
+                        raw_free.insert(*offset);
+                        raw_converge.push((
+                            *objid,
+                            i as usize,
+                            (slot % slots_per_block as usize) as u64,
+                        ));
+                    }
                 }
             }
             level0.push(self.write_mos_block(
@@ -1459,6 +1512,26 @@ impl DslPool {
             for off in self.mos_array_offs.split_off(n_blocks as usize) {
                 self.sb.free_block(off, DNODE_ARRAY_BLK);
             }
+        }
+
+        // Converge the RAW records to the array slots (the registry now names
+        // the durable slot, and `c_views` names it for the ARC), then free the
+        // working copies. Convergence first: a later write to the record takes
+        // the COW branch (fresh home) instead of a raw write into a freed
+        // offset. Freeing after convergence cannot double-free — the array
+        // block (the slot's owner) is a distinct allocation.
+        for (objid, block_idx, slot) in raw_converge {
+            let bp = level0[block_idx];
+            let base = bp.blk_dva[0].offset;
+            self.sb
+                .objset_mut(MOS_OBJSET_ID)
+                .expect("MOS objset present")
+                .objects
+                .insert(objid, base + slot * DNODE_MIN_SIZE as u64);
+            self.sb.c_views.insert((MOS_OBJSET_ID, objid), (bp, slot));
+        }
+        for off in raw_free {
+            self.sb.free_block(off, crate::dmu::space::DNODE_BYTES);
         }
 
         // 2) The meta-dnode (object 0): type 10, interior shift 17, 16 KiB data.
@@ -1583,12 +1656,15 @@ impl DslPool {
     /// `breakdown_idx` class carrying the whole `used` so the breakdown sums
     /// to `dd_used_bytes`), preserving the record's other fields (the head /
     /// parent / child-map / props wiring from [`Self::create_with_config`]).
-    /// The dnode record is rewritten in place (a B→A pool's records are raw
-    /// 512-byte regions, so no new space is allocated and the value is not
-    /// invalidated), and the next [`Self::assemble_mos_root`] pack carries it
-    /// into the C-visible dnode array.
+    /// The dnode record is rewritten in place (no new space is allocated and
+    /// the value is not invalidated), and the next [`Self::assemble_mos_root`]
+    /// pack carries it into the C-visible dnode array. A **C-view** record
+    /// (a slot in the packed array block) is rewritten through the ARC (the
+    /// [`Self::wire_dataset_bp`] pattern): a raw write there would bypass the
+    /// ARC cache, and the pack's `read_record_for_pack` would then re-pack
+    /// the stale cached block, clobbering the seeded bonus.
     fn seed_dir_bonus(
-        &self,
+        &mut self,
         dir_obj: u64,
         breakdown_idx: usize,
         used: u64,
@@ -1602,7 +1678,16 @@ impl DslPool {
             .get(&dir_obj)
             .copied()
             .ok_or(Error::Corrupt)?;
-        let record = self.read_dnode_record(offset, txg)?;
+        // The record's array-block index (32 dnodes per 16 KiB block) for
+        // the C-view ARC keying (`(MOS, 0, 0, block-index)`).
+        const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64;
+        let record = self.read_record_for_pack(
+            MOS_OBJSET_ID,
+            dir_obj,
+            offset,
+            dir_obj / SLOTS_PER_BLOCK,
+            txg,
+        )?;
         let mut dn = DnodePhys::from_bytes(&record);
         let bonuslen = dn.dn_bonuslen as usize;
         // The dir record's bonus must hold exactly one `DslDirPhys` (seeded
@@ -1621,7 +1706,27 @@ impl DslPool {
         dd.dd_flags |= DD_FLAG_USED_BREAKDOWN;
         dd.dd_used_breakdown[breakdown_idx] = used;
         dn.bonus_mut()[..bonuslen].copy_from_slice(&dd.to_bytes());
-        self.write_dnode_record(offset, &dn.to_bytes(), txg)
+        if let Some((bp_arr, slot)) = self.sb.c_views.get(&(MOS_OBJSET_ID, dir_obj)).copied() {
+            // In-place slot rewrite through the ARC (see above): the cache
+            // entry is refreshed in place, and `c_views` keeps the final
+            // blkptr (fresh checksum), so the pack reads the seeded record.
+            let zb = Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, dir_obj / SLOTS_PER_BLOCK);
+            let mut block = self
+                .arc
+                .read(zb, &bp_arr, txg, &self.exec)
+                .map_err(zio_err)?;
+            let off = (slot as usize) * DNODE_MIN_SIZE;
+            block.splice(off..off + DNODE_MIN_SIZE, dn.to_bytes().iter().copied());
+            let final_bp = self
+                .arc
+                .write(zb, &bp_arr, &block, txg, &self.exec)
+                .map_err(zio_err)?;
+            self.sb
+                .refresh_c_view_block(MOS_OBJSET_ID, dir_obj / SLOTS_PER_BLOCK, final_bp);
+        } else {
+            self.write_dnode_record(offset, &dn.to_bytes(), txg)?;
+        }
+        Ok(())
     }
 
     /// Allocate + write the root dataset's data objset — the **golden ZPL
@@ -1817,18 +1922,21 @@ impl DslPool {
     /// record is the one packed into the MOS dnode array C reads.
     ///
     /// A **C-view** record (an A→B imported pool — the record is a slot in
-    /// the packed, possibly LZ4-compressed MOS dnode array) is read through
-    /// the ARC and rewritten to a **fresh raw offset** with the registry
-    /// moved to it (the [`crate::dmu::Objset::sync_dnode_record`] move) — a
-    /// raw in-place write there would land inside C's array block and
-    /// corrupt it. The array slot is re-packed from the fresh home at the
-    /// next [`Self::assemble_mos_root`], hence `mos_dirty`.
+    /// the packed, possibly LZ4-compressed MOS dnode array) is rewritten
+    /// **in place** through the ARC (G3.2): the array block is read
+    /// (decompress + verify), the 512-byte slot is patched, and the whole
+    /// block is written back under the same blkptr. No allocation happens,
+    /// so a sync pass cannot oscillate — a COW-to-fresh would allocate
+    /// after the space-map pass, changing the map's encoding every pass —
+    /// and the slot is already where the next [`Self::assemble_mos_root`]
+    /// packs from. `c_views` keeps the same slot with the **final**
+    /// blkptr (fresh checksum), so a later cache-miss read verifies. A raw
+    /// record is written in place at its registry offset. Either way the
+    /// pool superblock state changed, hence `mos_dirty`.
     ///
     /// # Errors
     ///
     /// - [`Error::Corrupt`] — the dataset's dnode record is missing;
-    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the fresh
-    ///   record home (a C-view rewrite);
     /// - the mapped ZIO error on a read / write failure.
     pub fn wire_dataset_bp(&mut self, dsobj: u64, txg: Txg, bp: BlkPtr) -> OxideResult<()> {
         let ds_offset = self
@@ -1853,15 +1961,25 @@ impl DslPool {
         let mut ds = DslDatasetPhys::from_bytes(dn.bonus());
         ds.ds_bp = bp.to_raw();
         dn.bonus_mut().copy_from_slice(&ds.to_bytes());
-        if self.sb.c_views.contains_key(&(MOS_OBJSET_ID, dsobj)) {
-            let fresh = self.sb.alloc_block(DNODE_MIN_SIZE as u64)?;
-            self.write_dnode_record(fresh, &dn.to_bytes(), txg)?;
+        if let Some((bp_arr, slot)) = self.sb.c_views.get(&(MOS_OBJSET_ID, dsobj)).copied() {
+            // In-place slot rewrite through the ARC (see above): read the
+            // array block, patch the 512-byte slot, write the whole block
+            // back under the same blkptr — the cache entry is refreshed in
+            // place, so the rewrite stays coherent with `c_views` (the
+            // final blkptr carries the fresh checksum).
+            let zb = Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, dsobj / SLOTS_PER_BLOCK);
+            let mut block = self
+                .arc
+                .read(zb, &bp_arr, txg, &self.exec)
+                .map_err(zio_err)?;
+            let off = (slot as usize) * DNODE_MIN_SIZE;
+            block.splice(off..off + DNODE_MIN_SIZE, dn.to_bytes().iter().copied());
+            let final_bp = self
+                .arc
+                .write(zb, &bp_arr, &block, txg, &self.exec)
+                .map_err(zio_err)?;
             self.sb
-                .objset_mut(MOS_OBJSET_ID)
-                .expect("MOS objset present")
-                .objects
-                .insert(dsobj, fresh);
-            self.sb.c_views.remove(&(MOS_OBJSET_ID, dsobj));
+                .refresh_c_view_block(MOS_OBJSET_ID, dsobj / SLOTS_PER_BLOCK, final_bp);
         } else {
             self.write_dnode_record(ds_offset, &dn.to_bytes(), txg)?;
         }
@@ -2165,6 +2283,19 @@ impl DslPool {
             return Err(Error::NotSupported);
         }
 
+        // The RAW records (standalone staging / COW fresh-homes) packed this
+        // pass, so we can free their working-copy allocations and converge
+        // the registry to the array slots — the data-objset mirror of
+        // [`Self::assemble_mos_root`]'s converge+free (K9 G3.2). COW'd
+        // working copies (`cow_homes`) are **kept**: their fresh raw home is
+        // the registry's authoritative location and
+        // [`Objset::free_object`] returns it on object free — converging
+        // them would move the registry onto the shared array slot, whose
+        // bytes the array block owns (a free would then miss its 512-byte
+        // charge or double-free the slot).
+        let mut raw_free: alloc::collections::BTreeSet<u64> = alloc::collections::BTreeSet::new();
+        let mut raw_converge: Vec<(u64, usize, u64)> = Vec::new(); // (objid, block_idx, slot)
+
         // 1) The level-0 dnode-array block(s), child-before-parent. Each
         //    block packs the dnode records whose object id falls in its
         //    slot range; offsets are reused in place where recorded (K4).
@@ -2186,6 +2317,23 @@ impl DslPool {
                     let rec = self.read_record_for_pack(dsobj, *objid, *offset, i as u64, txg)?;
                     let within = (slot % slots_per_block as usize) * DNODE_MIN_SIZE;
                     block[within..within + DNODE_MIN_SIZE].copy_from_slice(&rec);
+                    // A RAW record (not yet a C-view) was just copied into
+                    // the array: the array slot now owns the bytes, so
+                    // remember the working copy for freeing + the slot for
+                    // convergence below. C-view records (already in an
+                    // array) are re-packed in place and must not be freed
+                    // (the array block is their owner); COW'd working
+                    // copies are kept (see above).
+                    if !self.sb.c_views.contains_key(&(dsobj, *objid))
+                        && !self.sb.cow_homes.contains(&(dsobj, *objid))
+                    {
+                        raw_free.insert(*offset);
+                        raw_converge.push((
+                            *objid,
+                            i as usize,
+                            (slot % slots_per_block as usize) as u64,
+                        ));
+                    }
                 }
             }
             level0.push(self.write_mos_block(
@@ -2207,6 +2355,27 @@ impl DslPool {
                     self.sb.free_block(o, DNODE_ARRAY_BLK);
                 }
             }
+        }
+
+        // Converge the RAW records to the array slots (the registry now
+        // names the durable slot, and `c_views` names it for the ARC),
+        // then free the working copies. Convergence first: a later write
+        // to the record takes the in-place / COW branch instead of a raw
+        // write into a freed offset. Freeing after convergence cannot
+        // double-free — the array block (the slot's owner) is a distinct
+        // allocation.
+        for (objid, block_idx, slot) in raw_converge {
+            let bp = level0[block_idx];
+            let base = bp.blk_dva[0].offset;
+            self.sb
+                .objset_mut(dsobj)
+                .expect("the dataset's objset record")
+                .objects
+                .insert(objid, base + slot * DNODE_MIN_SIZE as u64);
+            self.sb.c_views.insert((dsobj, objid), (bp, slot));
+        }
+        for off in raw_free {
+            self.sb.free_block(off, DNODE_BYTES);
         }
 
         // 2) The meta-dnode chain, bottom-up: level 1 re-points at the
@@ -3258,6 +3427,83 @@ impl DslPool {
         .unwrap_or(0)
     }
 
+    /// Return `dsobj`'s entire data-objset to the pool's allocator (C
+    /// `dsl_dataset_destroy_sync`'s data half — C frees **all** of the
+    /// dataset's space on destroy, so the re-import's space maps must show
+    /// every byte free — the "no leak" half of G3.2): each object's data
+    /// blocks (the dnode's full bptree — `load_dnode`'s `load_blocks` walks
+    /// the interior levels, so `free_all` returns them too; the C-view
+    /// branch of [`Objset::free_object`] leaves the shared-array record to
+    /// the array block's own free below), the dnode-array level-0 blocks,
+    /// the interior chain, and the `objset_phys_t` root.
+    ///
+    /// A hole `ds_bp` (a created-but-never-synced dataset) allocates no
+    /// data blocks — the free is a no-op (C: the root was never written).
+    ///
+    /// Must run **before** the dataset record and the objset's registry go
+    /// ([`Self::free_dataset_new`]'s `datasets.remove` / the object frees)
+    /// and before the next [`Self::sync`] (a destroyed dataset left in
+    /// `data_dirty` would re-pack — and re-wire a `ds_bp` for — a dataset
+    /// whose MOS record is gone).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj` and no
+    ///   registered objset either;
+    /// - [`Error::Corrupt`] — a hole `ds_bp` on a registered objset, or a
+    ///   bad data-objset root / dnode array;
+    /// - the mapped ZIO error on a read / free failure.
+    fn free_data_objset_blocks(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        let root_bp = match self.datasets.get(&dsobj) {
+            Some(ds) => BlkPtr::from_raw(ds.ds.ds_bp),
+            None => return Ok(()),
+        };
+        if root_bp.is_hole() {
+            return Ok(());
+        }
+        // 1) Each object's data blocks (the full bptree, child-before-parent
+        //    order is irrelevant — the frees are allocator bookkeeping only,
+        //    the durable step is the space-map pass at the next sync).
+        let mut os = self.open_dataset_objset(dsobj, txg)?;
+        let objects: Vec<u64> = self
+            .sb
+            .objset(dsobj)
+            .expect("the objset just registered")
+            .objects
+            .keys()
+            .copied()
+            .collect();
+        for objid in objects {
+            os.free_object(objid, txg, &self.arc, &self.exec)?;
+        }
+        self.sb = os.close();
+        // 2) The structural blocks: the level-0 dnode-array blocks, the
+        //    interior chain, and the objset root (deduped by offset — a
+        //    valid C tree references each exactly once, but the guard is
+        //    cheap insurance against a corrupted double reference).
+        const DNODE_ARRAY_BLK: u64 = 1 << 14; // 16 KiB (C `dn_datablkszsec == 32`)
+        if let Some(offs) = self.data_offs.get(&dsobj) {
+            let ind_size = 1u64 << offs.indblkshift;
+            let mut freed = BTreeSet::new();
+            for off in offs.level0.iter().flatten() {
+                if freed.insert(*off) {
+                    self.sb.free_block(*off, DNODE_ARRAY_BLK);
+                }
+            }
+            for off in offs.interior.iter().flatten() {
+                if freed.insert(*off) {
+                    self.sb.free_block(*off, ind_size);
+                }
+            }
+            if let Some(off) = offs.root {
+                if freed.insert(off) {
+                    self.sb.free_block(off, OBJSET_PHYS_SIZE_V3 as u64);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Reclaim one dataset on the NEW C-importable layout: unwire the segment
     /// from the parent dir's child map (the commit point), then free the seven
     /// objects (child before parent), then drop the in-memory entry.
@@ -3293,6 +3539,15 @@ impl DslPool {
             }
         }
 
+        // Free the dataset's data-objset blocks (C frees **all** of the
+        // dataset's space — the objects' data blocks, the dnode-array and
+        // interior blocks, and the root — so the re-import's space maps show
+        // every byte free). The MOS records below are freed **by slot** (the
+        // C-view branch of `Objset::free_object` skips the record free — the
+        // shared array block is re-packed, not freed, by the `assemble_`
+        // `mos_root` at the next sync).
+        self.free_data_objset_blocks(dsobj, txg)?;
+
         // Free the seven objects (child before parent, C order).
         let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
         for obj in [childmap, props, snapmap, dl_bpobj, deadlist, dir, dsobj] {
@@ -3306,6 +3561,15 @@ impl DslPool {
         // (the re-packed dnode array drops its slots) and the dataset
         // graph changed: refresh the C-visible MOS at the next sync (K4).
         self.data_root_offs.remove(&dsobj);
+        // The destroyed dataset's per-dataset state must not outlive it:
+        // a lingering `data_dirty` entry would re-pack (and re-wire a
+        // `ds_bp` for — `assemble_data_root` → `wire_dataset_bp` →
+        // `Corrupt`) a dataset whose MOS record is gone, and a lingering
+        // registry / view would answer `open_dataset_objset` for a dead id.
+        self.data_offs.remove(&dsobj);
+        self.data_dirty.remove(&dsobj);
+        self.sb.objsets.remove(&dsobj);
+        self.sb.c_views.retain(|(os_id, _), _| *os_id != dsobj);
         self.mos_dirty = true;
         Ok(())
     }
@@ -4512,15 +4776,29 @@ impl DslPool {
                     0,
                 );
             }
-            write_full_blocks(
-                &mut mos,
-                &self.arc,
-                &self.exec,
-                array_obj,
-                &array_body,
-                array_blksz,
-                txg,
-            )?;
+            // Skip the array body write when the bytes are unchanged since
+            // the last write (C `space_map_sync`'s "an unchanged map is never
+            // re-written" contract). The write rewrites the `metaslab_array`
+            // dnode record in place (`sync_dnode_record` →
+            // `sync_c_view_in_place`), which rewrites the packed MOS dnode-
+            // array block and changes its checksum; a stable pass is where the
+            // sync loop converges (`added`/`wrote` both false), so a re-write
+            // here would desync the root's level-0 blkptr (still carrying the
+            // last `assemble_mos_root`'s checksum) and the import would fail
+            // `BadChecksum`. Writing only on change keeps the last pack's
+            // parent checksum authoritative.
+            if self.metaslab_array_body.as_deref() != Some(array_body.as_slice()) {
+                write_full_blocks(
+                    &mut mos,
+                    &self.arc,
+                    &self.exec,
+                    array_obj,
+                    &array_body,
+                    array_blksz,
+                    txg,
+                )?;
+                self.metaslab_array_body = Some(array_body);
+            }
 
             // The space-map objects (body blocks first, then the header as
             // the commit point).
@@ -7989,9 +8267,11 @@ mod tests {
 
         // The A→B write path (G3): create a dataset on the imported pool.
         // The six new objects are raw records at fresh offsets; the parent
-        // child map's C-view record must be rewritten to a fresh offset (not
-        // a raw slot write into the LZ4-compressed array block) —
-        // `sync_dnode_record` — by the ZAP update commit through
+        // child map's C-view record is rewritten **in place** through the
+        // ARC (the array block is read, the 512-byte slot patched, and the
+        // whole block written back under the same blkptr — a raw slot write
+        // into the possibly-compressed block would corrupt it) — the
+        // `sync_dnode_record` MOS branch — by the ZAP update commit through
         // `Objset::write` (a C `zap_update` dirties the zap object, not the
         // parent dir).
         pool.create_dataset("data2", TXG)
@@ -8001,14 +8281,15 @@ mod tests {
             .expect("the new dataset")
             .dsobj;
 
-        // The parent child map's record moved off the array slot (a raw home
-        // now), and the new objects have raw homes too.
+        // The parent child map's record was rewritten **in place** (G3.2 —
+        // the slot still holds it, so the sync cannot oscillate: no fresh
+        // allocation after the space-map pass), and the new objects have
+        // raw homes.
         assert!(
-            !pool
-                .sb()
+            pool.sb()
                 .c_views
                 .contains_key(&(MOS_OBJSET_ID, root_childmap)),
-            "the rewritten record left the array slot"
+            "the rewritten record stays in the array slot (in-place ARC rewrite)"
         );
         assert!(
             !pool
@@ -8019,17 +8300,19 @@ mod tests {
         );
 
         // The txg sync: the space maps are reconciled with the new
-        // allocations, the dnode array re-packs the mix of C-view (ARC read,
-        // the G3 pack fix) and raw records in place, and the MOS root is
-        // refreshed (`last_mos_root` — the `ub_rootbp` refresh).
+        // allocations, the dnode array re-packs the mix of C-view (ARC
+        // read, the G3 pack fix) and raw records in place, and the MOS
+        // root is refreshed (`last_mos_root` — the `ub_rootbp` refresh).
         pool.sync(TXG).expect("sync the pool");
         let new_root = pool.last_mos_root().expect("a refreshed MOS root");
         assert!(!new_root.is_hole());
-        // Untouched C-view records keep their array-slot identity (the pack
-        // re-read them through the ARC, so the array still holds them). The
-        // root is excluded: creating `data2` charges its `usedchild` (C
-        // `dsl_pool_mos_diduse_space`), so its record is legitimately
-        // rewritten to a raw home now.
+        // C-view records keep their array-slot identity across the pack
+        // (untouched ones re-read through the ARC; the root child map's
+        // in-place rewrite already landed in the array, and the raw
+        // records converge into it at the pack). Creating `data2` charges
+        // its `usedchild` (C `dsl_pool_mos_diduse_space`), so the root's
+        // record is legitimately rewritten — in place (G3.2), not to a
+        // raw home.
         let origin_dsobj = pool.dataset_by_name("$ORIGIN").expect("origin").dsobj;
         assert!(
             pool.sb()
@@ -8261,6 +8544,261 @@ mod tests {
             z::OBJ36_1.to_vec()
         );
         pool2.close_dataset_objset(data_dsobj, os2);
+    }
+
+    // -- G3.2: object free + dataset destroy in C form --------------------
+
+    #[test]
+    fn a_to_b_write_path_frees_and_destroys_a_dataset() {
+        use crate::dsl::zpl_fixture as z;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        pool1
+            .sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+        // Two fixture child datasets: `data` is the untouched control
+        // (the destroy must not clobber it), `data2` is the free/destroy
+        // target. The pre-target baseline (`f0`) is captured **before**
+        // `data2` exists: C frees **all** of a dataset's used space on
+        // destroy (`dsl_async_dataset_destroy` moves the whole `DD_USED_HEAD`
+        // to the free dir), so the create→write→free→destroy cycle must
+        // return the allocator to exactly this level — no leak, no
+        // double-free.
+        pool1
+            .create_dataset("data", TXG)
+            .expect("create the control dataset");
+        pool1
+            .sync(TXG)
+            .expect("sync (wire the control's data objset)");
+        let f0 = pool1.free_space();
+        pool1
+            .create_dataset("data2", TXG)
+            .expect("create the target dataset");
+        pool1
+            .sync(TXG)
+            .expect("sync (wire the target's data objset)");
+        let data_dsobj = pool1
+            .dataset_by_name("tank/data")
+            .expect("the control dataset")
+            .dsobj;
+        let data2_dsobj = pool1
+            .dataset_by_name("tank/data2")
+            .expect("the target dataset")
+            .dsobj;
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the refreshed MOS root");
+
+        // The A→B import (K9 item 3): every record is a view over the C
+        // dnode arrays (per-objset `c_views`).
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+        assert_eq!(
+            pool.free_space(),
+            pool1.free_space(),
+            "the re-import sees the same allocator state as the in-memory pool: the space maps round-trip (a decoded group counter is map-derived — any drift is a sync/decode bug, not an import allocation)"
+        );
+
+        // Baseline write (the G3.1 path): overwrite obj 36 blk 0 in place —
+        // every C-view→fresh-home record move it triggers happens **before**
+        // this sync, and the re-pack puts the records back into the arrays,
+        // so after it all rewrites are in-place: the exact free-space
+        // invariants below are measurable (leak → lower, double-free → higher).
+        let mut os = pool
+            .open_dataset_objset(data2_dsobj, TXG)
+            .expect("open the target's data objset");
+        os.write(
+            36,
+            0,
+            vec![0xCDu8; z::OBJ36_0.len()],
+            TXG,
+            &arc(),
+            &pool.exec,
+        )
+        .expect("write obj 36 blk 0");
+        pool.close_dataset_objset(data2_dsobj, os);
+        pool.sync(TXG).expect("sync (re-pack the data objset)");
+        let f_setup = pool.free_space();
+
+        // Part 1 (the C-form object free): `free_object` returns the freed
+        // object's data blocks (obj 36's two 16 KiB bodies) **plus** its
+        // 512-byte dnode record — the baseline write moved the record off the
+        // shared dnode-array slot into a standalone allocation (a still-C-view
+        // slot would *not* free its bytes: freeing it raw would double-free
+        // the array block, so a C-view slot zeroes at the re-pack instead).
+        let mut os = pool
+            .open_dataset_objset(data2_dsobj, TXG)
+            .expect("reopen the target's data objset");
+        let freed = os
+            .free_object(36, TXG, &arc(), &pool.exec)
+            .expect("free obj 36");
+        assert_eq!(
+            freed,
+            (z::OBJ36_0.len() + z::OBJ36_1.len()) as u64 + crate::dmu::space::DNODE_BYTES,
+            "the freed bytes are obj 36's two body blocks + its dnode record — the baseline write moved the record off the array slot (a standalone allocation now, not the shared array's, so it frees; a still-C-view record would not)"
+        );
+        pool.close_dataset_objset(data2_dsobj, os);
+        pool.sync(TXG).expect("sync (re-pack with the slot zeroed)");
+        assert_eq!(
+            pool.free_space(),
+            f_setup + (z::OBJ36_0.len() + z::OBJ36_1.len()) as u64 + (1u64 << ASHIFT),
+            "no double-free, no leak: the two 16 KiB bodies are unit-aligned, and the 512-byte dnode record reserves one full 4 KiB unit — C charges the unit-rounded size (metaslab_block_alloc verifies P2PHASE(size, 1 << vdev_ashift)), so the free returns that unit, not the raw 512"
+        );
+
+        // Re-import (the C `zfs list` + `zfs mount` half): the freed object
+        // is gone (slot zeroed — `Error::NotFound`, not a zero read), the
+        // remaining fixture objects are intact, and the registry holds the
+        // live slots only (obj 35 is readable ⇒ array block 1 is live ⇒
+        // `dn_maxblkid == 1`, so the walk stops exactly there).
+        let new_root = pool.last_mos_root().expect("a refreshed MOS root");
+        let exec2 = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool2 = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec2,
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("re-import after the free");
+        pool2
+            .restore_mos_offsets(new_root, TXG)
+            .expect("restore the mos offsets");
+        let mut os2 = pool2
+            .open_dataset_objset(data2_dsobj, TXG)
+            .expect("reopen the data objset");
+        let arc2 = arc();
+        assert_eq!(
+            os2.read(36, 0, TXG, &arc2, &pool2.exec),
+            Err(Error::NotFound),
+            "obj 36 is gone (slot zeroed, not a zero read)"
+        );
+        assert_eq!(
+            os2.read(1, 0, TXG, &arc2, &pool2.exec)
+                .expect("obj 1 (untouched)"),
+            z::OBJ1.to_vec()
+        );
+        assert_eq!(
+            os2.read(35, 0, TXG, &arc2, &pool2.exec)
+                .expect("obj 35 (untouched)"),
+            z::OBJ35.to_vec()
+        );
+        let got: alloc::collections::BTreeSet<u64> = pool2
+            .sb()
+            .objset(data2_dsobj)
+            .expect("the data objset registry")
+            .objects
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            got,
+            alloc::collections::BTreeSet::from([1u64, 32, 33, 34, 35]),
+            "the live slots only (the zeroed obj 36 is not a registry hole)"
+        );
+        pool2.close_dataset_objset(data2_dsobj, os2);
+
+        // Part 2 (the C-form dataset destroy): `free_dataset` returns
+        // **all** of data2's space — the remaining objects' data blocks,
+        // the dnode-array blocks, the objset root, and the MOS records (the
+        // C-view branch skips their 512-byte slots — the re-pack owns those
+        // array blocks) — and touches nothing else: the free space is
+        // exactly back to the pre-target baseline (`f0`, captured before
+        // `data2` existed) — C frees all of a dataset's used space on
+        // destroy, so the create→write→free→destroy cycle is a no-op on
+        // the allocator (leak → lower, double-free → higher).
+        pool.destroy_dataset("data2", TXG, false, false)
+            .expect("destroy the dataset");
+        pool.sync(TXG)
+            .expect("sync (re-pack the MOS + the space maps)");
+        assert_eq!(
+            pool.free_space(),
+            f0,
+            "C frees all of the dataset's space: the cycle returns the allocator to its pre-target level — no leak, no double-free"
+        );
+
+        // Re-import (the `zfs list` half): data2 is gone, the control
+        // dataset is intact (the `ds_bp` wired, the fixture objects
+        // byte-exact), and the persisted space maps match the in-memory
+        // baseline (the disk-truth half).
+        let root3 = pool.last_mos_root().expect("a refreshed MOS root");
+        let exec3 = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool3 = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec3,
+            TXG,
+            root3,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("re-import after the destroy");
+        pool3
+            .restore_mos_offsets(root3, TXG)
+            .expect("restore the mos offsets");
+        let names3: alloc::collections::BTreeSet<_> =
+            pool3.datasets().values().map(|d| d.name.clone()).collect();
+        assert_eq!(
+            names3,
+            alloc::collections::BTreeSet::from([
+                "tank".to_string(),
+                "tank/data".to_string(),
+                "$ORIGIN".to_string(),
+                "$ORIGIN@$ORIGIN".to_string(),
+            ])
+        );
+        for name in ["tank/data", "tank"] {
+            let bp = BlkPtr::from_raw(pool3.dataset_by_name(name).expect("the dataset").ds.ds_bp);
+            assert!(!bp.is_hole(), "{name}: the ds_bp is wired");
+        }
+        let mut os3 = pool3
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("reopen the control's data objset");
+        assert_eq!(
+            os3.read(1, 0, TXG, &arc2, &pool3.exec)
+                .expect("obj 1 (control)"),
+            z::OBJ1.to_vec()
+        );
+        assert_eq!(
+            os3.read(35, 0, TXG, &arc2, &pool3.exec)
+                .expect("obj 35 (control)"),
+            z::OBJ35.to_vec()
+        );
+        assert_eq!(
+            os3.read(36, 0, TXG, &arc2, &pool3.exec)
+                .expect("obj 36 blk 0 (control)"),
+            z::OBJ36_0.to_vec()
+        );
+        assert_eq!(
+            os3.read(36, 1, TXG, &arc2, &pool3.exec)
+                .expect("obj 36 blk 1 (control)"),
+            z::OBJ36_1.to_vec()
+        );
+        pool3.close_dataset_objset(data_dsobj, os3);
+        assert_eq!(
+            pool3.free_space(),
+            f0,
+            "the persisted space maps reflect the frees (disk truth)"
+        );
     }
 
     #[test]
