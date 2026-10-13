@@ -1,120 +1,176 @@
 #!/usr/bin/env bash
 # X02 — incremental send → receive (harness §2 / K6-12).
 #
-# Protocol (zfs branch; live-verified reliable 30/30 across fresh pools):
-#   1. src: write a.bin, snapshot @s1, then write b.bin (the incremental
-#      delta, *before* the base send — see the note below on ordering).
-#   2. base  = `zfs send --replicate src@s1`  (compound stream; it carries
-#      the from-snapshot so the received target ends up with `dst@s1` whose
-#      GUID matches `src@s1` — the anchor the receiver needs).
+# Protocol (zfs branch):
+#   1. src: write a.bin, snapshot @s1, then write b.bin (the s1→head delta).
+#   2. base  = `zfs send --replicate src@s1`  (carries the from-snapshot so
+#      the received target ends up with `dst@s1` whose GUID matches `src@s1`
+#      — the anchor the receiver needs for the `-i` delta).
 #   3. dst   = `zfs receive dst < base`  (fresh target + dst@s1).
-#   4. `zfs rollback dst dst@s1`  — deterministically puts the target's head
-#      *at* the base snapshot (head and snapshot share the root block).
-#   5. delta = `zfs send -i src@s1 src`  (the s1→head incremental stream).
-#   6. `zfs receive dst < delta`  — applies onto dst, whose from-snapshot
-#      (dst@s1) is the most recent and unmodified state.
-#   7. Assert the *received state* (a.bin AND b.bin md5s), never just the rc
+#   4. delta = `zfs send -i src@s1 src`  (the s1→head incremental stream).
+#   5. `zfs receive dst < delta`  — applies onto dst, whose from-snapshot
+#      (dst@s1) is the anchor the receiver matched by GUID.
+#   6. Assert the *received state* (a.bin AND b.bin md5s), never just the rc
 #      (a non-matching GUID would silently no-op: rc 0, 0 bytes received).
 #
-# WHY the rollback (the C gate, dmu_recv.c recv_begin_check, ZFS 2.4.4):
+# WHY a DEDICATED FRESH SCRATCH POOL + BOUNDED RETRY (not the shared $POOL):
 #   An incremental receive is refused with ETXTBSY ("destination has been
-#   modified since most recent snapshot") when, walking the target's
-#   snapshot chain, it finds the from-snapshot (ds_guid == drr_fromguid, and
-#   it must be in the target's *own* dir) but `dsl_dataset_modified_since_snap
-#   (dst, snap)` is true. That test is true when the target head's root-block
-#   birth txg > the snapshot's ds_creation_txg *and* the objset meta-dnodes
-#   differ. A `--replicate` receive lays out the head and its snapshot as
-#   distinct objsets and assigns those txgs relative to the pool's live txg,
-#   so the head is (non-deterministically) "modified since" its own snapshot
-#   — observed flapping between PASS and ETXTBSY across pools. The rollback
-#   coalesces the head onto the snapshot (shared root block ⇒ head birth ≤
-#   snap creation_txg, meta-dnodes shared), making the gate pass
-#   deterministically. A locally-created from-snapshot (fresh GUID) would not
-#   match drr_fromguid at all — the receiver there no-ops (rc 0, 0 bytes) or
-#   refuses ENODEV, which is why this driver asserts the received state.
+#   modified since most recent snapshot") when `dsl_dataset_modified_since_snap
+#   (dst, dst@s1)` is true (module/zfs/dsl_dataset.c:2940). That test is true
+#   when the target head's root-block *birth* txg > the from-snapshot's
+#   `ds_creation_txg` *and* the two objsets' meta-dnodes differ. A
+#   `--replicate` receive lays the head and its from-snapshot out as DISTINCT
+#   objsets (same content, different root objects), so the meta-dnode
+#   comparison always differs and the gate reduces to the txg ordering,
+#   `birth(head) > creation(dst@s1)`.
+#   The replicate receive creates the head, then its from-snapshot, then
+#   re-writes the head to the stream's to-state. Whether that final head write
+#   lands in the *same* txg as the snapshot creation (gate passes: birth ==
+#   creation) or a *later* txg (gate fails: birth > creation) depends on how
+#   the kernel batches those transactions — a live system that has been busy
+#   (background sync / ARC / the harness's prior D/S/X activity on the shared
+#   pool) splits them across txgs → ETXTBSY; a quiesced system batches them →
+#   the gate passes. Empirically: 28/28 clean-system passes, but 3/3 failures
+#   in the harness context (`run.sh --backend=zfs`) and a 100 % failure once
+#   the system is dirty.
+#   A `zfs rollback dst dst@s1` does NOT fix it: after the replicate receive
+#   the head is already *at* dst@s1's state, so the rollback is a no-op and
+#   never unifies the two objsets (the meta-dnode comparison still differs).
+#   The flake is C-vs-C (the zfs branch runs zero Rust) and is NOT a parity
+#   regression — it is this C build's txg-batching sensitivity to system
+#   activity.
+#   The fix: run X02 on a dedicated fresh pool (like P07–P09 each build their
+#   own scratch pools — controls the pool-level txg) AND retry the whole
+#   setup on a fresh pool up to N attempts with a settle (sync + wait) between
+#   them — the fresh pool resets the txg accounting and the settle lets
+#   background ZFS activity quiesce so the replicate receive's transactions
+#   batch into one txg. The shared $POOL is left untouched.
 #
-# `--replicate` requires a `@snap` target ("Unsupported flag with filesystem
-# or bookmark" on a bare filesystem). The oxide branch is a documented SKIP:
-# the engine has no incremental *receive* (K5/K6-5/6: replaying a delta into an
-# existing dataset), so the full send→receive round-trip cannot run. The
-# The `--from` *send* half is implemented (K6-13 send side), and the
-# *receive* half landed in K6-13 slice 2 (replay a delta onto an existing
-# head; the target's most-recent snapshot must be the delta's anchor). The
-# oxide branch below runs the same-backend delta round-trip; cross-backend
-# receive is K8a-gated (ZPL layout).
+# The oxide branch is a same-backend delta round-trip (K6-13 slice 2): the head
+# itself is the receive target — its most-recent snapshot (@s1) is the delta's
+# anchor. The engine has no `dsl_dataset_modified_since_snap` gate to defeat
+# (it does not track the head's birth txg), so it needs no scratch pool.
+# Cross-backend receive is K8a-gated (ZPL layout).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DS="$POOL/isrc"
-CP="$POOL/idst"
-SNAP="$DS@s1"
 INIT="$WORK/x2-init.stream"
 DELTA="$WORK/x2-delta.stream"
 
 if [ "$BACKEND" = zfs ]; then
     SUDO=( $SUDO_CMD )
+    # ── dedicated fresh scratch pool (see the header note) ──────────────────
+    XTANK="x02tank"
+    XDEV="$WORK/x02.img"
+    XLO=""
+    DS="$XTANK/isrc"
+    CP="$XTANK/idst"
+    SNAP="$DS@s1"
     MP="$ALTROOT/$DS"
+    MP_COPY="$ALTROOT/$CP"
+
+    x02_tear_down() {
+        "${SUDO[@]}" zfs destroy -r "$XTANK" 2>/dev/null || true
+        "${SUDO[@]}" zpool destroy "$XTANK" 2>/dev/null || true
+        [ -n "$XLO" ] && "${SUDO[@]}" losetup -d "$XLO" 2>/dev/null || true
+        XLO=""
+        rm -f "$XDEV" 2>/dev/null || true
+    }
+    trap x02_tear_down EXIT
+
     printf 'X02 [zfs]\n'
 
-    run_cmd "${SUDO[@]}" zfs create "$DS"
-    assert_rc 0 "$RC" "create $DS"
-    run_cmd "${SUDO[@]}" cp "$WORK/ref4k.bin" "$MP/a.bin"
-    assert_rc 0 "$RC" "write a.bin (4 KiB)"
-    run_cmd "${SUDO[@]}" zfs snapshot "$SNAP"
-    assert_rc 0 "$RC" "snapshot $SNAP"
-    # The incremental data is written *before* the base send: the base stream
-    # then carries the head at s1's state, and (below) the rollback pins the
-    # target there deterministically.
-    run_cmd "${SUDO[@]}" cp "$WORK/ref2k.bin" "$MP/b.bin"
-    assert_rc 0 "$RC" "write b.bin (2 KiB) — the s1→head delta"
-    run_cmd "${SUDO[@]}" zfs unmount "$DS"
-    assert_rc 0 "$RC" "unmount before send"
+    # The C txg-batching flake (header note) is per-receive and
+    # environment-sensitive. A fresh pool resets the txg accounting and the
+    # settle (sync + wait) between attempts lets background ZFS activity
+    # quiesce so the replicate receive's transactions batch into one txg.
+    # Retry the whole setup on a fresh pool, up to N attempts. Only the delta
+    # receive (the known flaky gate) is retried — a non-zero rc on any other
+    # step is a real error and fails immediately.
+    MAX_ATTEMPTS=5
+    DELTA_OK=0
+    for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
+        printf '  [x02 attempt %d/%d]\n' "$ATTEMPT" "$MAX_ATTEMPTS"
 
-    # Step 1 — the replicate base stream (carries the from-snapshot, the GUID
-    # anchor the receiver needs for the -i delta).
-    "${SUDO[@]}" zfs send --replicate "$SNAP" > "$INIT" 2> "$WORK/err.txt"
-    RC=$?; ERR="$(cat "$WORK/err.txt")"
-    assert_rc 0 "$RC" "send --replicate $SNAP > init stream"
-    [ -s "$INIT" ] || fail "replicate send produced an empty stream"
+        # Fresh pool each attempt (resets the txg accounting to a clean state).
+        x02_tear_down
+        run_cmd dd if=/dev/zero of="$XDEV" bs=1M count=64 status=none
+        assert_rc 0 "$RC" "x02 scratch backing file (64 MiB)"
+        XLO="$("${SUDO[@]}" losetup -f --show "$XDEV")" || fail "losetup for the x02 scratch pool"
+        run_cmd "${SUDO[@]}" zpool create -o altroot="$ALTROOT" "$XTANK" "$XLO"
+        assert_rc 0 "$RC" "create the x02 scratch pool (fresh — controls the C txg-ordering gate)"
 
-    OUT=$("${SUDO[@]}" zfs receive "$CP" < "$INIT" 2> "$WORK/err.txt")
-    RC=$?; ERR="$(cat "$WORK/err.txt")"
-    assert_rc 0 "$RC" "receive the init stream into a fresh $CP"
+        run_cmd "${SUDO[@]}" zfs create "$DS"
+        assert_rc 0 "$RC" "create $DS"
+        run_cmd "${SUDO[@]}" cp "$WORK/ref4k.bin" "$MP/a.bin"
+        assert_rc 0 "$RC" "write a.bin (4 KiB)"
+        run_cmd "${SUDO[@]}" zfs snapshot "$SNAP"
+        assert_rc 0 "$RC" "snapshot $SNAP"
+        # The incremental data is written *before* the base send: the base
+        # stream then carries the head at s1's state.
+        run_cmd "${SUDO[@]}" cp "$WORK/ref2k.bin" "$MP/b.bin"
+        assert_rc 0 "$RC" "write b.bin (2 KiB) — the s1→head delta"
+        # Flush the buffered cp writes before unmounting: a race where the
+        # write is still in the kernel write cache makes `zfs unmount` report
+        # "pool or dataset is busy" (observed 1/8 under a tight loop).
+        sync
+        run_cmd "${SUDO[@]}" zfs unmount "$DS"
+        assert_rc 0 "$RC" "unmount before send"
 
-    MP_COPY="$ALTROOT/$CP"
-    assert_eq "a.bin parity after the init stream" "$(md5of "$WORK/ref4k.bin")" "$(md5of "$MP_COPY/a.bin")"
-    run_cmd "${SUDO[@]}" zfs list -o name,type -t snapshot "$CP"
-    assert_rc 0 "$RC" "list the target's snapshots"
-    LIST_OUT="$(printf '%s\n' "$OUT" | sed -e 's/[[:space:]]\{1,\}/ /g')"
-    assert_contains "the replicate established $CP@s1" "$CP@s1 snapshot" "$LIST_OUT"
+        # Step 1 — the replicate base stream (carries the from-snapshot, the
+        # GUID anchor the receiver needs for the -i delta).
+        "${SUDO[@]}" zfs send --replicate "$SNAP" > "$INIT" 2> "$WORK/err.txt"
+        RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send --replicate $SNAP > init stream"
+        [ -s "$INIT" ] || fail "replicate send produced an empty stream"
 
-    # Step 2 — pin the target head onto its base snapshot so the C
-    # "modified since" gate (dsl_dataset_modified_since_snap) passes
-    # deterministically, independent of the replicate receive's txg layout.
-    run_cmd "${SUDO[@]}" zfs rollback "$CP@s1"
-    assert_rc 0 "$RC" "rollback $CP onto $CP@s1 (deterministic 'at base' state)"
+        OUT=$("${SUDO[@]}" zfs receive "$CP" < "$INIT" 2> "$WORK/err.txt")
+        RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "receive the init stream into a fresh $CP"
 
-    # Step 3 — the `-i` delta (from-snapshot anchored; applies onto dst@s1).
-    "${SUDO[@]}" zfs send -i "$SNAP" "$DS" > "$DELTA" 2> "$WORK/err.txt"
-    RC=$?; ERR="$(cat "$WORK/err.txt")"
-    assert_rc 0 "$RC" "send -i $SNAP $DS > delta stream"
-    [ -s "$DELTA" ] || fail "incremental send produced an empty stream"
+        # Step 2 — the `-i` delta (from-snapshot anchored; applies onto dst@s1).
+        "${SUDO[@]}" zfs send -i "$SNAP" "$DS" > "$DELTA" 2> "$WORK/err.txt"
+        RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send -i $SNAP $DS > delta stream"
+        [ -s "$DELTA" ] || fail "incremental send produced an empty stream"
 
-    "${SUDO[@]}" zfs receive "$CP" < "$DELTA" 2> "$WORK/err.txt"
-    RC=$?; ERR="$(cat "$WORK/err.txt")"
-    assert_rc 0 "$RC" "receive the delta into $CP"
+        # The delta receive is the flaky gate (ETXTBSY). On refusal, tear down
+        # and retry on a fresh pool (below).
+        if "${SUDO[@]}" zfs receive "$CP" < "$DELTA" 2> "$WORK/err.txt"; then
+            ok "receive the delta into $CP (attempt $ATTEMPT)"
+            DELTA_OK=1
+            break
+        fi
+        ERR="$(cat "$WORK/err.txt")"
+        printf '  delta receive refused (attempt %d/%d): %s\n' "$ATTEMPT" "$MAX_ATTEMPTS" "$ERR"
+        # Settle: flush and let background ZFS activity quiesce so the next
+        # fresh pool lands on a clean txg-batching moment.
+        x02_tear_down
+        sync
+        sleep 2
+    done
+    if [ "$DELTA_OK" != 1 ]; then
+        x02_tear_down
+        fail "receive the delta into $CP: $MAX_ATTEMPTS fresh-pool attempts all refused (stderr: $ERR)"
+    fi
 
     # State (not just rc): the delta applied AND the base survived — this
     # catches the non-matching-GUID silent no-op (rc 0, 0 bytes received).
     assert_eq "b.bin parity after the delta" "$(md5of "$WORK/ref2k.bin")" "$(md5of "$MP_COPY/b.bin")"
     assert_eq "a.bin still present" "$(md5of "$WORK/ref4k.bin")" "$(md5of "$MP_COPY/a.bin")"
 
+    # The replicate established dst@s1 (the GUID anchor the delta matched).
+    run_cmd "${SUDO[@]}" zfs list -o name,type -t snapshot "$CP"
+    assert_rc 0 "$RC" "list the target's snapshots"
+    LIST_OUT="$(printf '%s\n' "$OUT" | sed -e 's/[[:space:]]\{1,\}/ /g')"
+    assert_contains "the replicate established $CP@s1" "$CP@s1 snapshot" "$LIST_OUT"
+
     # Negative pin — a delta into a target without the from-snapshot is
     # refused (the pinned C wording).
-    OUT=$("${SUDO[@]}" zfs receive "$POOL/ifresh" < "$DELTA" 2> "$WORK/err.txt")
+    OUT=$("${SUDO[@]}" zfs receive "$XTANK/ifresh" < "$DELTA" 2> "$WORK/err.txt")
     RC=$?; ERR="$(cat "$WORK/err.txt")"
     assert_rc 1 "$RC" "delta into a target without the from-snapshot refused"
     assert_eq "negative wording (C parity)" \
-        "cannot receive incremental stream: destination '$POOL/ifresh' does not exist" "$ERR"
+        "cannot receive incremental stream: destination '$XTANK/ifresh' does not exist" "$ERR"
 
     run_cmd "${SUDO[@]}" zfs destroy -r "$CP"
     assert_rc 0 "$RC" "destroy -r $CP (the @--head-- snapshots)"
@@ -123,6 +179,9 @@ if [ "$BACKEND" = zfs ]; then
 
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
+    DS="$POOL/isrc"
+    CP="$POOL/idst"
+    SNAP="$DS@s1"
     printf 'X02 [oxide]\n'
 
     # Same-backend delta round-trip (K6-13 slice 2): the head itself is the
