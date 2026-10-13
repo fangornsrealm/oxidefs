@@ -45,14 +45,16 @@ use oxidefs_kernel::FileBlockIo;
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
     busy_message, dsl_deleg_get, dsl_deleg_set, dsl_deleg_unset, dsl_rename, dsl_rename_snapshot,
-    prop_set, prop_set_refreservation, prop_set_reservation, user_get_holds, user_hold,
-    user_hold_many, user_release, user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
+    prop_inherit, prop_inherit_received, prop_resolve_chain, prop_set, prop_set_refreservation,
+    prop_set_reservation, user_get_holds, user_hold, user_hold_many, user_release,
+    user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
 };
 // Re-export the dataset-property surface so the CLIs can drive `set` / `get`
 // through the engine without a direct `oxidefs-zfs` dependency.
 pub use oxidefs_zfs::dsl::{
-    prop_desc, prop_is_derived, prop_known, valid_deleg_perm, whokey, DelegEntry, DslPropKind,
-    DslPropSource, DslPropValue, DELEG_PERMS, KNOWN_PROPS,
+    prop_desc, prop_is_derived, prop_known, prop_valid_for_type, valid_deleg_perm, whokey,
+    DelegEntry, DslPropKind, DslPropSource, DslPropValue, DELEG_PERMS, KNOWN_PROPS, PROP_TYPE_FS,
+    PROP_TYPE_SNAP, PROP_TYPE_VOL,
 };
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
@@ -1014,6 +1016,32 @@ impl Pool {
         prop_set_refreservation(&mut self.pool, dsobj, value, txg)
     }
 
+    /// `zfs inherit [-S] <prop> <name>` — clear the local value so `prop`
+    /// resolves to the inherited (parent / default) value; with `received`
+    /// (C `-S`) it instead reverts to the received value (C `zfs inherit` →
+    /// `dsl_prop_set`'s `ZPROP_SRC_INHERITED` / `ZPROP_SRC_NONE` modes).
+    /// Engine mode.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — `prop` is not a known property;
+    /// - [`Error::InvalidArgument`] — `prop` is derived (read-only).
+    pub fn inherit_property(
+        &mut self,
+        name: &str,
+        prop: &str,
+        received: bool,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        if received {
+            prop_inherit_received(&mut self.pool, dsobj, prop, txg)
+        } else {
+            prop_inherit(&mut self.pool, dsobj, prop, txg)
+        }
+    }
+
     /// `zfs get <prop>... <name>` — resolve one or more of a dataset's
     /// properties (C `zfs get`; engine mode). `all` expands to every known
     /// property (C `zfs get all`). Derived (computed) properties come from
@@ -1036,10 +1064,12 @@ impl Pool {
         names
             .iter()
             .map(|prop| {
+                let (value, source, origin) = prop_chain(self, ds, prop)?;
                 Ok(PropertyRow {
                     prop: prop.clone(),
-                    value: render_prop(self, ds, prop)?,
-                    source: prop_source(ds, prop),
+                    value: render_value(prop, &value),
+                    source,
+                    origin,
                 })
             })
             .collect()
@@ -1371,7 +1401,8 @@ pub fn display_mountpoint(ds: &DslDataset, pool_name: &str) -> String {
 // ─────────────────────────────────────────────────────────────────────
 
 /// A dataset property resolved for display (a `zfs get` row): the property
-/// name, its effective value, and its source.
+/// name, its effective value, its source, and — for an inherited value — the
+/// origin dataset (the ancestor it came from).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertyRow {
     /// The property name (C `ZPROP_NAME`).
@@ -1380,50 +1411,75 @@ pub struct PropertyRow {
     /// MVP — C `zfs get -p`).
     pub value: String,
     /// The value source (C `ZPROP_SOURCE`: `-` / `default` / `local` /
-    /// `inherited` / `received` / `temporary`).
+    /// `inherited` / `received` / `temporary`). The `inherited` source
+    /// renders `inherited from <origin>` in the table's SOURCE column (C
+    /// `libzfs_util.c:1571`).
     pub source: String,
+    /// The origin dataset for an [`DslPropSource::Inherited`] value (the
+    /// ancestor name, C `zprop_add_property`'s `source`), else `None`.
+    pub origin: Option<String>,
 }
 
-/// Resolve one of a dataset's properties to its effective value (C `zfs
-/// get`): derived properties from the dataset's accounting / identity, stored
-/// properties from the property map (C `dsl_prop_get`). The `reservation` /
-/// `refquota` / `refreservation` family renders C-style (C `zfs get`
-/// non-`-p`): `0` (the C `none`) renders `none`, else the nicenum (`1M`),
-/// unlike the other stored Ints (raw literal, the MVP's `zfs get -p` form).
-fn render_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<String> {
-    // `reservation` / `refquota` / `refreservation` are stored Ints (registry),
-    // so this always resolves.
+/// Resolve one of a dataset's properties for `zfs get` (C `zfs get`): derived
+/// properties from the dataset's accounting / identity (source `-`, no origin,
+/// C `ZPROP_SRC_NONE`), stored properties through the inheritance chain
+/// ([`prop_resolve_chain`]). Returns the effective [`DslPropValue`], the
+/// source token, and the origin dataset (for an inherited value).
+fn prop_chain(
+    pool: &Pool,
+    ds: &DslDataset,
+    prop: &str,
+) -> OxideResult<(DslPropValue, String, Option<String>)> {
+    if prop_is_derived(prop) {
+        return Ok((resolve_derived(pool, ds, prop), "-".to_string(), None));
+    }
+    let (value, source, origin) = prop_resolve_chain(&pool.pool, ds.dsobj, prop)?;
+    Ok((value, source_to_string(source), origin))
+}
+
+/// A derived property's effective value (C `dsl_dataset_type` / `dsl_prop_get`
+///'s derived resolution).
+fn resolve_derived(pool: &Pool, ds: &DslDataset, prop: &str) -> DslPropValue {
+    match prop {
+        "type" => DslPropValue::Str(ds.prop_type().to_string()),
+        "creation" => DslPropValue::Int(ds.prop_creation()),
+        // C `zfs get createtxg` — the creation txg (a ds-level field in C's
+        // JSON output too).
+        "createtxg" => DslPropValue::Int(ds.ds.ds_creation_txg),
+        "origin" => DslPropValue::Str(ds.prop_origin().to_string()),
+        "used" => DslPropValue::Int(ds.prop_used()),
+        "refer" => DslPropValue::Int(ds.prop_refer()),
+        "usedsnap" => DslPropValue::Int(ds.prop_usedsnap()),
+        "usedrefreserv" => DslPropValue::Int(ds.prop_usedrefreserv()),
+        "usedchild" => DslPropValue::Int(ds.prop_usedchild()),
+        // `available` is the dataset's own C `dsl_get_available` (the dir
+        // walk + `refreservation` headroom − the `refquota` cap), not a
+        // pool-wide figure.
+        "available" => DslPropValue::Int(pool.pool.dataset_available(ds.dsobj)),
+        // No resumable-receive token yet (C `get_receive_resume_token` → `-`).
+        "receive_resume_token" => DslPropValue::Str("-".to_string()),
+        _ => DslPropValue::Str("-".to_string()),
+    }
+}
+
+/// The display value for a resolved property (C `zfs get`): the
+/// `reservation` / `refquota` / `refreservation` family renders C-style (C
+/// `zfs get` non-`-p`): `0` (the C `none`) renders `none`, else the nicenum
+/// (`1M`), unlike the other stored Ints (raw literal, the MVP's `zfs get -p`
+/// form).
+fn render_value(prop: &str, value: &DslPropValue) -> String {
     if prop == "reservation" || prop == "refquota" || prop == "refreservation" {
-        if let DslPropValue::Int(v) = resolve_prop(pool, ds, prop)? {
-            return Ok(if v == 0 {
+        if let DslPropValue::Int(v) = value {
+            return if *v == 0 {
                 "none".to_string()
             } else {
-                oxidefs_core::format::zfs_nicenum(v)
-            });
+                oxidefs_core::format::zfs_nicenum(*v)
+            };
         }
     }
-    match resolve_prop(pool, ds, prop)? {
-        DslPropValue::Int(v) => Ok(v.to_string()),
-        DslPropValue::Str(s) => Ok(s),
-    }
-}
-
-/// The source of a property's value (C `zfs get`'s SOURCE column): a stored
-/// record reports its [`DslPropSource`]; a derived property (no record
-/// possible) reports `-` (C `ZPROP_SRC_NONE` — probed: `zfs get type pb`
-/// shows `SOURCE = -`, and `-s none` selects exactly these rows); a stored
-/// property at its default reports `default` (the MVP has no parent chain to
-/// inherit from).
-fn prop_source(ds: &DslDataset, prop: &str) -> String {
-    match ds.props.record(prop) {
-        Some(rec) => source_to_string(rec.source),
-        None => {
-            if prop_is_derived(prop) {
-                "-".to_string()
-            } else {
-                "default".to_string()
-            }
-        }
+    match value {
+        DslPropValue::Int(v) => v.to_string(),
+        DslPropValue::Str(s) => s.clone(),
     }
 }
 
@@ -1436,32 +1492,6 @@ fn source_to_string(src: DslPropSource) -> String {
         DslPropSource::Inherited => "inherited".to_string(),
         DslPropSource::Temp => "temporary".to_string(),
         DslPropSource::Received => "received".to_string(),
-    }
-}
-
-/// Resolve a dataset property to its effective [`DslPropValue`] (C
-/// `dsl_prop_get`): derived properties are computed from the dataset, stored
-/// properties come from the property map.
-fn resolve_prop(pool: &Pool, ds: &DslDataset, prop: &str) -> OxideResult<DslPropValue> {
-    match prop {
-        "type" => Ok(DslPropValue::Str(ds.prop_type().to_string())),
-        "creation" => Ok(DslPropValue::Int(ds.prop_creation())),
-        // C `zfs get createtxg` — the creation txg (a ds-level field in C's
-        // JSON output too).
-        "createtxg" => Ok(DslPropValue::Int(ds.ds.ds_creation_txg)),
-        "origin" => Ok(DslPropValue::Str(ds.prop_origin().to_string())),
-        "used" => Ok(DslPropValue::Int(ds.prop_used())),
-        "refer" => Ok(DslPropValue::Int(ds.prop_refer())),
-        "usedsnap" => Ok(DslPropValue::Int(ds.prop_usedsnap())),
-        "usedrefreserv" => Ok(DslPropValue::Int(ds.prop_usedrefreserv())),
-        "usedchild" => Ok(DslPropValue::Int(ds.prop_usedchild())),
-        // `available` is the dataset's own C `dsl_get_available` (the dir
-        // walk + `refreservation` headroom − the `refquota` cap), not a
-        // pool-wide figure.
-        "available" => Ok(DslPropValue::Int(pool.pool.dataset_available(ds.dsobj))),
-        // No resumable-receive token yet (C `get_receive_resume_token` → `-`).
-        "receive_resume_token" => Ok(DslPropValue::Str("-".to_string())),
-        other => ds.props.get(other),
     }
 }
 
@@ -3335,6 +3365,68 @@ mod tests {
                 .unwrap_err(),
             Error::DatasetNotFound,
         );
+    }
+
+    /// P1.3 — the parent/pool inheritance chain (C `zfs get` on a child of a
+    /// local-set parent → `inherited from <ancestor>` / inherited value):
+    /// a child with no local record resolves the parent's local value with
+    /// source `inherited` and the parent's name as origin; a further child
+    /// whose parent itself only inherited still walks to the *first* local-set
+    /// ancestor (the true origin); `inherit` clears the local value so the
+    /// child reverts to the inherited one.
+    #[test]
+    fn property_inheritance_chain_resolves_origin() {
+        let root = temp_root("eng_p13_chain");
+        let root = root.path();
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create data");
+        pool.create_dataset("data/deep", TXG)
+            .expect("create data/deep");
+        pool.set_property(
+            "tank/data",
+            "compression",
+            DslPropValue::Str("lz4".into()),
+            TXG,
+        )
+        .expect("set compression on parent");
+
+        // The parent: local (C source `local`, no origin).
+        let parent = pool
+            .get_properties("tank/data", &["compression".to_string()])
+            .expect("get parent");
+        assert_eq!(parent[0].value, "lz4");
+        assert_eq!(parent[0].source, "local");
+        assert_eq!(parent[0].origin, None);
+
+        // The child: no local record → resolves the parent's local value with
+        // source `inherited` and origin `tank/data` (C `INHERITED` →
+        // `inherited from tank/data`).
+        let child = pool
+            .get_properties("tank/data/deep", &["compression".to_string()])
+            .expect("get child");
+        assert_eq!(child[0].value, "lz4");
+        assert_eq!(child[0].source, "inherited");
+        assert_eq!(child[0].origin.as_deref(), Some("tank/data"));
+
+        // `inherit` on the child: it had no local record (already inherited),
+        // so it is a no-op and still resolves `inherited`.
+        pool.inherit_property("tank/data/deep", "compression", false, TXG)
+            .expect("inherit (no-op)");
+        let still = pool
+            .get_properties("tank/data/deep", &["compression".to_string()])
+            .expect("get child after inherit");
+        assert_eq!(still[0].source, "inherited");
+
+        // A non-inheritable property (e.g. `quota`) never walks past self:
+        // a child with no local record resolves `default`, never the
+        // parent's (C `!inheritable` breaks the chain at the target level).
+        pool.set_property("tank/data", "quota", DslPropValue::Int(1 << 20), TXG)
+            .expect("set quota on parent");
+        let qchild = pool
+            .get_properties("tank/data/deep", &["quota".to_string()])
+            .expect("get child quota");
+        assert_eq!(qchild[0].source, "default");
+        assert_eq!(qchild[0].origin, None);
     }
 
     /// K5 D3.3/D3.4 end-to-end: ZPL writes / unlinks keep the pool's

@@ -306,7 +306,7 @@ fn multi_dataset_order() {
         &["get", "compression", "tank/data", "tank/data/deep"],
         "NAME            PROPERTY     VALUE  SOURCE\n\
          tank/data       compression  lz4    local\n\
-         tank/data/deep  compression  off    default\n",
+         tank/data/deep  compression  lz4    inherited from tank/data\n",
     );
 }
 
@@ -369,7 +369,7 @@ fn recursive_pool_head() {
          tank/child@snap1  compression  off    default\n\
          tank/data         compression  lz4    local\n\
          tank/data@snap1   compression  off    default\n\
-         tank/data/deep    compression  off    default\n\
+         tank/data/deep    compression  lz4    inherited from tank/data\n\
          tank/disk         compression  off    default\n",
     );
     // A mid-tree head: its snapshots, then its children.
@@ -379,7 +379,7 @@ fn recursive_pool_head() {
         "NAME             PROPERTY     VALUE  SOURCE\n\
          tank/data        compression  lz4    local\n\
          tank/data@snap1  compression  off    default\n\
-         tank/data/deep   compression  off    default\n",
+         tank/data/deep   compression  lz4    inherited from tank/data\n",
     );
 }
 
@@ -421,7 +421,7 @@ fn depth_caps() {
          tank/child@snap1  compression  off    default\n\
          tank/data         compression  lz4    local\n\
          tank/data@snap1   compression  off    default\n\
-         tank/data/deep    compression  off    default\n\
+         tank/data/deep    compression  lz4    inherited from tank/data\n\
          tank/disk         compression  off    default\n",
     );
 }
@@ -505,7 +505,7 @@ fn type_filters() {
          tank/child@snap1  compression  off    default\n\
          tank/data         compression  lz4    local\n\
          tank/data@snap1   compression  off    default\n\
-         tank/data/deep    compression  off    default\n\
+         tank/data/deep    compression  lz4    inherited from tank/data\n\
          tank/disk         compression  off    default\n",
     );
 }

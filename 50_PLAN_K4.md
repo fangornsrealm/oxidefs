@@ -777,6 +777,18 @@ Implementation notes:
    - **D03** dataset destroy: destroy; recursive `-R`; EBUSY on hold; space reclaimed.
    - **D04** mount/unmount + I/O: `mount`; write 4 KiB + sparse + rename + rm + mkdir; `umount`; md5 match.
    - **D05** dataset rename: `ofs rename tank/data tank/data2`; `ofs list` shows new name; old name → ENOENT; snapshot rename `ofs rename tank/data@snap1 tank/data@snap2` updates the tag; cross-dataset snap rename → EXDEV.
+     **Status (2026-10-13): ✅ DONE — both C `zfs rename` forms** (the
+     head rename and the snapshot tag rename, incl. the abbreviated
+     target forms and recursive `-r`), pinned against live OpenZFS 2.4.4:
+     `tests/parity/d05_rename.sh` **D05 PASS on both backends** (zfs +
+     oxide), the snapshot-source section (no-op, missing source, cross-head,
+     `#`/empty-tag/multi-`@` validation wordings, non-recursive + recursive
+     EEXIST incl. the `a child dataset already has a snapshot with the new
+     name` wording, the recursive skip of a descendant lacking the old tag)
+     byte-pinned; the C rc-2 `-r`-on-a-head gate asserts the first line
+     (usage block follows). DSL `dsl/rename.rs` (`dsl_rename_snapshot` +
+     8 unit tests); CLI `commands/ofs/src/rename.rs` (5 e2e tests). The C
+     `-p`/`-u` flags remain unexposed (documented gap).
    - **D06** property set/get/inherit: `ofs set tank/data quota=1G`; `ofs get tank/data quota` → `1G local`; `ofs get tank/data recordsize` → `128K default`; `ofs inherit tank/data quota` → value falls to inherited/default; `ofs set tank/data com.sun.test=hello` (user prop); `ofs get -o name,property,value,source -r tank` normalized diff vs `zfs get`.
      **Status (2026-10-10): ✅ DONE (the `get`/`set` surface —
      `46_PLAN_ofs_get_set.md`).** The full C `zfs get` option set
@@ -794,9 +806,23 @@ Implementation notes:
      `-s none` selects the source-`-` (derived) rows; integer values
      render in the literal form (C's default is a nicenum, e.g. `128K`;
      `-p` is accepted as a no-op); the JSON `inherited` source carries
-     `data: "-"`; `bookmark` is accepted but selects nothing. Still open
-     in the full D06 gate: `ofs inherit` and user properties
-     (`com.sun.*`) — outside the get/set surface.
+     `data: "-"`; `bookmark` is accepted but selects nothing.
+     **P1.3 (2026-10-13): ✅ `ofs inherit` + the parent/pool inheritance
+     chain for `ofs get` DONE** — the C `zfs_do_inherit` gate order
+     (readonly → non-inheritable / no-received → received `volsize`/`version`
+     → invalid property), the non-recursive type-invalid error (rc1) vs.
+     the recursive silent-skip (rc0), the snapshot-head skip, and the `-S`
+     set-to-received gate wordings are byte-pinned against live OpenZFS
+     2.4.4: `commands/ofs/src/inherit.rs` (CLI, `-r`/`-S`),
+     `commands/ofs/tests/inherit.rs` (9 integration tests),
+     `get_set/get.rs` (the ds→parent→pool→default chain via `prop_chain` +
+     `PropertyRow.origin`, the `inherited from <origin>` render), the
+     `tank/data/deep` origin pins in `get_full.rs`, and the shared
+     byte-parity inherit pins in `tests/parity/d06_properties.sh` (+
+     `assert_first_line` in `tests/parity/lib.sh`). The `-S` received-*value*
+     resolution itself is the K6 surface (P1.37, ✅ done). Still open in the
+     full D06 gate: user properties (`com.sun.*`) — outside the get/set
+     surface.
    - **D07** holds list: `ofs hold tank/data@snap1`; `ofs holds tank/data` shows the tag; `ofs holds -r tank/data` shows all snapshot holds; `ofs release` clears it.
    - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
    - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.

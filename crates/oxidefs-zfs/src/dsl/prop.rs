@@ -31,9 +31,22 @@
 //! follows C `dsl_prop_get_ds_impl`: local → (no inherit marker) received →
 //! default.
 //!
-//! MVP deviations: the C `$iuv` (informational) entries and the parent-dir
-//! inheritance chain have no MVP equivalent — the dataset's own records and
-//! the registry default are the whole resolution chain.
+//! ## Effective-value chain (P1.3)
+//!
+//! Resolution is C `dsl_prop_get_dd` (dsl_prop.c:87) plus `dsl_prop_get_ds`
+//! (dsl_prop.c:192): the target's own records first (a local record, else —
+//! when not blocked by the explicit-inherit marker `<name>$inherit` — the
+//! received record `<name>$recvd`), then, **only for an inheritable
+//! property on a non-snapshot target**, the parent chain: each ancestor's
+//! local or received record resolves it as [`DslPropSource::Inherited`]
+//! with the ancestor's name as the source (C `ZPROP_SRC_INHERITED`). A
+//! non-inheritable property never walks past the target, and the whole chain
+//! falls back to the registry default. [`prop_resolve_chain`] implements this.
+//!
+//! MVP deviations: the C `$iuv` (informational / temporary) entries have no
+//! MVP equivalent, and snapshots resolve self-only (C type-gates the property
+//! for snapshots and reports `-`/`-` there — the MVP keeps the target's own
+//! records and the default).
 //!
 //! ## no_std
 //!
@@ -123,6 +136,16 @@ impl DslPropDefault {
     }
 }
 
+/// C `ZFS_TYPE_FILESYSTEM` (1) — the bit in a property's type mask for a
+/// filesystem dataset (C `zprop_desc_t.pd_types`).
+pub const PROP_TYPE_FS: u8 = 1;
+/// C `ZFS_TYPE_SNAPSHOT` (2).
+pub const PROP_TYPE_SNAP: u8 = 2;
+/// C `ZFS_TYPE_VOLUME` (4).
+pub const PROP_TYPE_VOL: u8 = 4;
+/// C `ZFS_TYPE_DATASET` — all three types.
+pub const PROP_TYPE_DATASET: u8 = PROP_TYPE_FS | PROP_TYPE_SNAP | PROP_TYPE_VOL;
+
 /// A known property descriptor (the C `dsl_prop_t` registry entry, MVP subset).
 #[derive(Debug, Clone, Copy)]
 pub struct DslPropDesc {
@@ -132,6 +155,26 @@ pub struct DslPropDesc {
     pub kind: DslPropKind,
     /// The default value (C `dp_default`).
     pub default: DslPropDefault,
+    /// Read-only (C `zfs_prop_readonly`: `PROP_READONLY` / `PROP_ONETIME` /
+    /// `PROP_ONETIME_DEFAULT`).
+    pub readonly: bool,
+    /// Inheritable (C `zfs_prop_inheritable`: `PROP_INHERIT` / `PROP_ONETIME`).
+    pub inheritable: bool,
+    /// The dataset types this applies to (C `pd_types` bitset: FS/SNAP/VOL).
+    pub types: u8,
+}
+
+/// Whether `name`'s type mask admits the dataset `type_bit` (C
+/// `zprop_valid_for_type(prop, type, B_FALSE)`; `type_bit` is one of
+/// [`PROP_TYPE_FS`] / [`PROP_TYPE_SNAP`] / [`PROP_TYPE_VOL`]).
+#[must_use]
+pub fn prop_valid_for_type(name: &str, type_bit: u8) -> bool {
+    match prop_desc(name) {
+        Some(d) => (d.types & type_bit) != 0,
+        // `version` is C-known (FS|SNAP) but absent from the MVP registry.
+        None if name == "version" => (PROP_TYPE_FS | PROP_TYPE_SNAP) & type_bit != 0,
+        None => false,
+    }
 }
 
 /// The registry of known properties (C `dsl_prop_init` + the `props[]` table).
@@ -146,111 +189,180 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         name: "type",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Str("filesystem"),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_DATASET,
     },
     DslPropDesc {
         name: "creation",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_DATASET,
     },
     DslPropDesc {
         name: "createtxg",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_DATASET,
     },
     DslPropDesc {
         name: "origin",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Str(""),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "used",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_DATASET,
     },
     DslPropDesc {
         name: "refer",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_DATASET,
     },
     DslPropDesc {
         name: "available",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "usedsnap",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "usedrefreserv",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "usedchild",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "receive_resume_token",
         kind: DslPropKind::Derived,
         default: DslPropDefault::Str("-"),
+        readonly: true,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "mountpoint",
         kind: DslPropKind::Str,
         default: DslPropDefault::Str("legacy"),
+        readonly: false,
+        inheritable: true,
+        types: PROP_TYPE_FS,
     },
     DslPropDesc {
         name: "recordsize",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(128 * 1024),
+        readonly: false,
+        inheritable: true,
+        types: PROP_TYPE_FS,
     },
     DslPropDesc {
         name: "compression",
         kind: DslPropKind::Str,
         default: DslPropDefault::Str("off"),
+        readonly: false,
+        inheritable: true,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "checksum",
         kind: DslPropKind::Str,
         default: DslPropDefault::Str("fletcher4"),
+        readonly: false,
+        inheritable: true,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "quota",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
+        readonly: false,
+        inheritable: false,
+        types: PROP_TYPE_FS,
     },
     DslPropDesc {
         name: "reservation",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
+        readonly: false,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "refquota",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
+        readonly: false,
+        inheritable: false,
+        types: PROP_TYPE_FS,
     },
     DslPropDesc {
         name: "refreservation",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
+        readonly: false,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
+    // MVP-only property (absent from the C registry): the CLI's `inherit`
+    // gate reports it `invalid property` (C has no such property); the
+    // `readonly` / `inheritable` flags therefore never fire for it.
     DslPropDesc {
         name: "reserved",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
+        readonly: false,
+        inheritable: false,
+        types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "volsize",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
+        readonly: false,
+        inheritable: false,
+        types: PROP_TYPE_SNAP | PROP_TYPE_VOL,
     },
     DslPropDesc {
         name: "volblocksize",
         kind: DslPropKind::Int,
         default: DslPropDefault::Int(0),
+        readonly: true,
+        inheritable: true,
+        types: PROP_TYPE_VOL,
     },
 ];
 
@@ -415,6 +527,24 @@ impl DslProps {
         } else {
             self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
         }
+        Ok(())
+    }
+
+    /// `zfs inherit -S` — C `dsl_prop_set_impl` `ZPROP_SRC_NONE`
+    /// (dsl_prop.c): drop the local value AND the explicit-inherit marker so
+    /// `name` resolves to the **received** value (kept — that is the point
+    /// of the revert), or to the default when nothing was received.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if `name` is not a known (stored) property.
+    pub fn inherit_received(&mut self, name: &str) -> OxideResult<()> {
+        let desc = prop_desc(name).ok_or(Error::NotFound)?;
+        if desc.kind == DslPropKind::Derived {
+            return Err(Error::InvalidArgument);
+        }
+        self.map.remove(name);
+        self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
         Ok(())
     }
 
@@ -667,6 +797,22 @@ fn validate_set(name: &str, value: &DslPropValue) -> OxideResult<()> {
     Ok(())
 }
 
+/// Validate an `inherit` (C `zfs inherit`'s gate, the `dsl_prop_set`
+/// write path): the property must be known (C `dsl_prop_get`'s registry
+/// lookup) and non-derived (C `ZPROP_IS_RDONLY`) — no value is involved.
+///
+/// # Errors
+///
+/// - [`Error::NotFound`] — `name` is not a known property;
+/// - [`Error::InvalidArgument`] — `name` is derived (read-only).
+fn validate_inherit(name: &str) -> OxideResult<()> {
+    let desc = prop_desc(name).ok_or(Error::NotFound)?;
+    if desc.kind == DslPropKind::Derived {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
 /// `zfs set <prop>=<value> <ds>` — set a stored property locally on the
 /// dataset `dsobj` (C `dsl_prop_set`, dsl_prop.c — the `zfs set` write path).
 ///
@@ -705,6 +851,83 @@ pub fn prop_set(
             pool.write_dataset(dsobj, txg)
         },
         (name.to_string(), value),
+        true,
+    )
+}
+
+/// `zfs inherit <prop> <ds>` — clear the local value so `name` resolves to
+/// the inherited (parent / default) value (C `dsl_prop_set_impl`
+/// `ZPROP_SRC_INHERITED`, dsl_prop.c:721): drop the `<name>` record; when the
+/// dataset has received properties, install the explicit-inherit marker
+/// (`<name>$inherit`) that blocks the received fallback (C sets the marker
+/// only when `hasrecvd`).
+///
+/// Runs as a sync task like [`prop_set`]: the check phase validates the
+/// dataset exists and the property is a known non-derived one; the sync phase
+/// applies the [`DslProps::inherit`] effect and persists the dataset.
+///
+/// # Errors
+///
+/// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+/// - [`Error::NotFound`] — `name` is not a known property;
+/// - [`Error::InvalidArgument`] — `name` is derived (read-only).
+pub fn prop_inherit(pool: &mut DslPool, dsobj: u64, name: &str, txg: Txg) -> OxideResult<()> {
+    let name = name.to_string();
+    pool.sync_task(
+        txg,
+        move |pool, name: String| {
+            pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+            validate_inherit(&name)
+        },
+        move |pool, name: String, txg| {
+            pool.dataset_mut(dsobj)
+                .expect("dataset exists (checked)")
+                .props
+                .inherit(&name)
+                .expect("validated in the check phase");
+            pool.write_dataset(dsobj, txg)
+        },
+        name,
+        true,
+    )
+}
+
+/// `zfs inherit -S <prop> <ds>` — C `dsl_prop_set_impl` `ZPROP_SRC_NONE`
+/// (dsl_prop.c:721): drop the local value **and** the explicit-inherit marker
+/// so `name` reverts to the **received** value (kept — that is the point of
+/// the revert), or to the default when nothing was received.
+///
+/// Runs as a sync task like [`prop_set`]: the check phase validates the
+/// dataset exists and the property is a known non-derived one; the sync phase
+/// applies the [`DslProps::inherit_received`] effect and persists the dataset.
+///
+/// # Errors
+///
+/// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+/// - [`Error::NotFound`] — `name` is not a known property;
+/// - [`Error::InvalidArgument`] — `name` is derived (read-only).
+pub fn prop_inherit_received(
+    pool: &mut DslPool,
+    dsobj: u64,
+    name: &str,
+    txg: Txg,
+) -> OxideResult<()> {
+    let name = name.to_string();
+    pool.sync_task(
+        txg,
+        move |pool, name: String| {
+            pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+            validate_inherit(&name)
+        },
+        move |pool, name: String, txg| {
+            pool.dataset_mut(dsobj)
+                .expect("dataset exists (checked)")
+                .props
+                .inherit_received(&name)
+                .expect("validated in the check phase");
+            pool.write_dataset(dsobj, txg)
+        },
+        name,
         true,
     )
 }
@@ -899,6 +1122,86 @@ pub fn prop_get_all(
 ) -> OxideResult<Vec<(String, DslPropValue, DslPropSource)>> {
     let ds = pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
     Ok(ds.props.get_all())
+}
+
+/// Resolve `name` at a single level of the chain (C `dsl_prop_get_dd`'s body
+/// for one `dd`): a local record wins; else — when not blocked by the
+/// explicit-inherit marker `<name>$inherit` — the received record
+/// `<name>$recvd`; else `None` (C `dodefault` / the next ancestor).
+#[must_use]
+fn level_value(props: &DslProps, name: &str) -> Option<DslPropValue> {
+    if let Some(rec) = props.record(name) {
+        return Some(rec.value.clone());
+    }
+    if props.record(&format!("{name}{INHERIT_SUFFIX}")).is_none() {
+        if let Some(rec) = props.record(&format!("{name}{RECVD_SUFFIX}")) {
+            return Some(rec.value.clone());
+        }
+    }
+    None
+}
+
+/// Resolve `name` for `dsobj` through the inheritance chain (C
+/// `dsl_prop_get_ds` + `dsl_prop_get_dd`, dsl_prop.c):
+///
+/// - the **target**'s own records — a local record is [`DslPropSource::Local`],
+///   else (no `<name>$inherit` marker) the received record is
+///   [`DslPropSource::Received`];
+/// - an **ancestor**'s local or received record — [`DslPropSource::Inherited`]
+///   with the ancestor's name as the origin (C `ZPROP_SRC_INHERITED`);
+/// - otherwise the registry default ([`DslPropSource::Default`]).
+///
+/// The parent chain is walked only for an **inheritable** property (C
+/// `zfs_prop_inheritable`) on a **non-snapshot** target — a non-inheritable
+/// property breaks at the first non-target level (C's `ENOENT` → default), and
+/// a snapshot resolves self-only (C type-gates the property there and reports
+/// `-`/`-`; the MVP keeps the target's own records and the default).
+///
+/// # Errors
+///
+/// - [`Error::NotFound`] — `name` is not a known property;
+/// - [`Error::InvalidArgument`] — `name` is derived (C resolves derived
+///   properties from the dataset, not the chain);
+/// - [`Error::DatasetNotFound`] — no dataset with `dsobj`.
+pub fn prop_resolve_chain(
+    pool: &DslPool,
+    dsobj: u64,
+    name: &str,
+) -> OxideResult<(DslPropValue, DslPropSource, Option<String>)> {
+    let desc = prop_desc(name).ok_or(Error::NotFound)?;
+    if desc.kind == DslPropKind::Derived {
+        return Err(Error::InvalidArgument);
+    }
+    let target = pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+    let default = desc.default.to_value();
+
+    // The target level (C `dsl_prop_get_ds` / the first `dsl_prop_get_dd`
+    // iteration): local → (no inherit marker) received.
+    if let Some(value) = level_value(&target.props, name) {
+        let source = if target.props.record(name).is_some() {
+            DslPropSource::Local
+        } else {
+            DslPropSource::Received
+        };
+        return Ok((value, source, None));
+    }
+
+    // Beyond the target: inheritable + non-snapshot only (see above).
+    if !desc.inheritable || target.name.contains('@') {
+        return Ok((default, DslPropSource::Default, None));
+    }
+    for obj in pool.dataset_chain(dsobj) {
+        if obj == dsobj {
+            continue; // the target was already resolved above
+        }
+        let Some(ancestor) = pool.dataset(obj) else {
+            continue;
+        };
+        if let Some(value) = level_value(&ancestor.props, name) {
+            return Ok((value, DslPropSource::Inherited, Some(ancestor.name.clone())));
+        }
+    }
+    Ok((default, DslPropSource::Default, None))
 }
 
 /// A bounds-checked little-endian reader over a byte slice.
@@ -1222,6 +1525,72 @@ mod tests {
         assert_eq!(
             back.record("compression$recvd").unwrap().source,
             DslPropSource::Received
+        );
+    }
+
+    // -- P1.3: the inherit / received chain ---------------------------------
+
+    #[test]
+    fn inherit_received_reverts_to_recvd() {
+        let mut p = DslProps::new();
+        p.set_hasrecvd();
+        p.set_received("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        // A local setting wins over the received value.
+        p.set("compression", DslPropValue::Str("off".into()))
+            .unwrap();
+        assert_eq!(
+            p.get("compression").unwrap(),
+            DslPropValue::Str("off".into())
+        );
+        // `zfs inherit` clears the local setting **and** blocks the received
+        // fallback (the explicit-inherit marker is installed, `hasrecvd`).
+        p.inherit("compression").unwrap();
+        assert_eq!(
+            p.get("compression").unwrap(),
+            DslPropValue::Str("off".into()),
+            "plain inherit blocks the received value (marker present)"
+        );
+        // `zfs inherit -S` clears the local value and the marker, so the
+        // received value reverts to effective.
+        p.inherit_received("compression").unwrap();
+        assert_eq!(
+            p.get("compression").unwrap(),
+            DslPropValue::Str("lz4".into()),
+            "-S reverts to the received value"
+        );
+    }
+
+    #[test]
+    fn level_value_resolves_local_then_recvd() {
+        let mut p = DslProps::new();
+        // No records → nothing (C falls through to default / ancestors).
+        assert!(level_value(&p, "compression").is_none());
+        // A local record wins.
+        p.set("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        assert_eq!(
+            level_value(&p, "compression"),
+            Some(DslPropValue::Str("lz4".into()))
+        );
+        // With no local record, the received value is the level's value.
+        let mut q = DslProps::new();
+        q.set_received("checksum", DslPropValue::Str("sha256".into()))
+            .unwrap();
+        assert_eq!(
+            level_value(&q, "checksum"),
+            Some(DslPropValue::Str("sha256".into()))
+        );
+        // The explicit-inherit marker blocks the received fallback at the
+        // level (C `zap_contains(inheritstr)` before the recvd lookup).
+        let mut r = DslProps::new();
+        r.set_received("checksum", DslPropValue::Str("sha256".into()))
+            .unwrap();
+        r.set_hasrecvd();
+        r.inherit("checksum").unwrap(); // installs the marker
+        assert!(
+            level_value(&r, "checksum").is_none(),
+            "the inherit marker blocks the received value at the level"
         );
     }
 }

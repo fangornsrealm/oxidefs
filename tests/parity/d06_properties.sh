@@ -109,6 +109,66 @@ shared_refquota_pins() {
     assert_eq "refquota source (none roundtrip)" "local" "$OUT"
 }
 
+# The `inherit` pins (P1.3, both backends byte-identical): the C `zfs inherit`
+# global gates (readonly / non-inheritable + the quota hint / the `-S` revert
+# gate / the `invalid property` usage) fire before any dataset open, and the
+# per-dataset revert clears a local value. The multi-line error surfaces (the
+# quota hint; the rc-2 usage lead) are pinned by first line (`assert_first_line`)
+# — the C `inherit` usage text is 6.8 KB. The D06 surface value is restored
+# before the section ends (the pool is shared across D01–D11/S/X).
+shared_inherit_pins() {
+    # readonly (C `type` PROP_READONLY): a single line, rc 1 (before any open).
+    run_cmd "$@" inherit type "$POOL/data"
+    assert_rc 1 "$RC" "inherit type (readonly) refused"
+    assert_eq "readonly error text (parity)" "type property is read-only" "$ERR"
+    assert_eq "readonly has empty stdout" "" "$OUT"
+
+    # non-inheritable, quota family (C adds the two-line hint): pin the first
+    # line (the full 3-line hint is byte-pinned by the Rust integration test).
+    run_cmd "$@" inherit quota "$POOL/data"
+    assert_rc 1 "$RC" "inherit quota (non-inheritable) refused"
+    assert_first_line "quota hint first line (parity)" "'quota' property cannot be inherited" "$ERR"
+    assert_eq "non-inheritable has empty stdout" "" "$OUT"
+
+    # the `-S` revert gate (C `volsize`): a single line, rc 1.
+    run_cmd "$@" inherit -S volsize "$POOL/data"
+    assert_rc 1 "$RC" "inherit -S volsize (revert) refused"
+    assert_eq "revert error text (parity)" \
+        "'volsize' property cannot be reverted to a received value" "$ERR"
+
+    # C `invalid property` (rc 2): the MVP-only `reserved` and an unknown name
+    # both print the lead + the C usage — pin the first line.
+    run_cmd "$@" inherit reserved "$POOL/data"
+    assert_rc 2 "$RC" "inherit reserved (invalid) refused"
+    assert_first_line "invalid property lead (parity)" "invalid property 'reserved'" "$ERR"
+    assert_eq "invalid has empty stdout" "" "$OUT"
+
+    run_cmd "$@" inherit notaprop "$POOL/data"
+    assert_rc 2 "$RC" "inherit notaprop (invalid) refused"
+    assert_first_line "invalid property lead (parity)" "invalid property 'notaprop'" "$ERR"
+
+    # the per-dataset revert: a local value is cleared → the default resolves.
+    run_cmd "$@" set compression=lz4 "$POOL/data"
+    assert_rc 0 "$RC" "set compression=lz4 (inherit fixture)"
+    run_cmd "$@" inherit compression "$POOL/data"
+    assert_rc 0 "$RC" "inherit compression (revert local)"
+    assert_eq "inherit is silent" "" "$OUT"
+    assert_eq "inherit has empty stderr" "" "$ERR"
+    run_cmd "$@" get -H -o value compression "$POOL/data"
+    assert_eq "compression reverted to default" "off" "$OUT"
+    run_cmd "$@" get -H -o source compression "$POOL/data"
+    assert_eq "compression source is default" "default" "$OUT"
+    run_cmd "$@" set compression=lz4 "$POOL/data"
+    assert_rc 0 "$RC" "set compression=lz4 (restore)"
+
+    # a missing dataset → C `cannot open` (rc 1).
+    run_cmd "$@" inherit compression "$POOL/nosuch"
+    assert_rc 1 "$RC" "inherit on a missing dataset refused"
+    assert_eq "cannot open error text (parity)" \
+        "cannot open '$POOL/nosuch': dataset does not exist" "$ERR"
+    assert_eq "missing has empty stdout" "" "$OUT"
+}
+
 # Raw-value reads for the `available=` pins (C `-p` for the literal form;
 # the oxide engine always renders literals). Defined here, called after the
 # branch set `SUDO` / `OFS`. `run_cmd` stashes the output in `$OUT` (a global
@@ -286,6 +346,7 @@ if [ "$BACKEND" = zfs ]; then
     shared_refreservation_pins "${SUDO[@]}" zfs
     shared_refquota_pins "${SUDO[@]}" zfs
     shared_available_pins "${SUDO[@]}" zfs
+    shared_inherit_pins "${SUDO[@]}" zfs
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
     printf 'D06 [oxide]\n'
@@ -318,6 +379,7 @@ elif [ "$BACKEND" = oxide ]; then
     shared_refreservation_pins "$OFS"
     shared_refquota_pins "$OFS"
     shared_available_pins "$OFS"
+    shared_inherit_pins "$OFS"
 else
     fail "D06: unknown BACKEND $BACKEND"
 fi

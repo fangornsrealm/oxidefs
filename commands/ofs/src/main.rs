@@ -70,6 +70,7 @@ mod userspace;
 use crate::get_set::{get, set, GetOptions, SetArgs};
 mod hold;
 mod holds;
+mod inherit;
 mod list;
 mod promote;
 mod receive;
@@ -588,6 +589,7 @@ fn main() -> ExitCode {
             "upgrade" => std::process::exit(upgrade::handle(&argv[2..])),
             "share" => std::process::exit(share::handle(share::Op::Share, &argv[2..])),
             "unshare" => std::process::exit(share::handle(share::Op::Unshare, &argv[2..])),
+            "inherit" => std::process::exit(inherit::handle(&argv[2..])),
             _ => {}
         }
     }

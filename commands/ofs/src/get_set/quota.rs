@@ -244,6 +244,7 @@ pub fn quota_row(name: &str, prop: &str) -> PropertyRow {
         prop: prop.to_string(),
         value: "-".to_string(),
         source: "-".to_string(),
+        origin: None,
     };
     let Some(owner) = q.owner else {
         return failed();
@@ -276,6 +277,7 @@ pub fn quota_row(name: &str, prop: &str) -> PropertyRow {
             prop: prop.to_string(),
             value: render_value(q.kind, v),
             source: "local".to_string(),
+            origin: None,
         },
         Err(_) => failed(),
     }

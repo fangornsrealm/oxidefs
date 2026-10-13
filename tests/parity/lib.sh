@@ -51,6 +51,12 @@ assert_contains() { # desc needle haystack
     esac
 }
 
+assert_first_line() { # desc expected haystack
+    local first
+    first="$(printf '%s\n' "$3" | sed -n '1p')"
+    if [ "$first" = "$2" ]; then ok "$1"; else fail "$1: first line expected [$2], got [$first]"; fi
+}
+
 md5of() { md5sum "$1" | cut -d' ' -f1; }
 
 # skip() — a test (or subpath) inapplicable to this backend: an engine gap

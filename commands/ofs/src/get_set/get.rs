@@ -338,10 +338,23 @@ fn entry_cells(entries: &[Entry]) -> Vec<GetCell> {
                 name: e.name.clone(),
                 property: r.prop.clone(),
                 value: r.value.clone(),
-                source: r.source.clone(),
+                source: source_display(r),
             })
         })
         .collect()
+}
+
+/// C's SOURCE column for a property row: the plain source token, except an
+/// inherited value renders `inherited from <origin>` (C
+/// `libzfs_util.c:1571`). The `-s` filter still matches the plain token on
+/// [`PropertyRow::source`] (see the filter in [`run`]), not this display form.
+fn source_display(r: &PropertyRow) -> String {
+    if r.source == "inherited" {
+        if let Some(origin) = &r.origin {
+            return format!("inherited from {origin}");
+        }
+    }
+    r.source.clone()
 }
 
 /// Render the `zfs get` table (C): the selected columns in order, each
@@ -460,7 +473,7 @@ fn dataset_json(e: &Entry, json_int: bool) -> String {
         s.push_str(":{\"value\":");
         s.push_str(&json_prop_value(&r.value, json_int));
         s.push_str(",\"source\":");
-        s.push_str(source_json(&r.source));
+        s.push_str(&source_json(&r.source, &r.origin, &r.value));
         s.push('}');
     }
     s.push_str("}}");
@@ -478,17 +491,20 @@ fn json_prop_value(value: &str, json_int: bool) -> String {
 }
 
 /// C's `zprop_source_t` → the JSON source object (the type name + the
-/// source data — `-` throughout in the MVP: the `inherited` origin dataset
-/// is not tracked, a documented deviation).
-fn source_json(source: &str) -> &'static str {
+/// source data): `INHERITED` carries the origin dataset, `RECEIVED` carries
+/// the received value string, and the rest carry `-` (C
+/// `zprop_nvlist_one_property`, `libzfs_util.c` L1425).
+fn source_json(source: &str, origin: &Option<String>, value: &str) -> String {
     match source {
-        "-" => "{\"type\":\"NONE\",\"data\":\"-\"}",
-        "default" => "{\"type\":\"DEFAULT\",\"data\":\"-\"}",
-        "local" => "{\"type\":\"LOCAL\",\"data\":\"-\"}",
-        "inherited" => "{\"type\":\"INHERITED\",\"data\":\"-\"}",
-        "temporary" => "{\"type\":\"TEMPORARY\",\"data\":\"-\"}",
-        "received" => "{\"type\":\"RECEIVED\",\"data\":\"-\"}",
-        _ => "{\"type\":\"NONE\",\"data\":\"-\"}",
+        "inherited" => format!(
+            "{{\"type\":\"INHERITED\",\"data\":{}}}",
+            json_str(origin.as_deref().unwrap_or("-"))
+        ),
+        "received" => format!("{{\"type\":\"RECEIVED\",\"data\":{}}}", json_str(value)),
+        "default" => "{\"type\":\"DEFAULT\",\"data\":\"-\"}".to_string(),
+        "local" => "{\"type\":\"LOCAL\",\"data\":\"-\"}".to_string(),
+        "temporary" => "{\"type\":\"TEMPORARY\",\"data\":\"-\"}".to_string(),
+        _ => "{\"type\":\"NONE\",\"data\":\"-\"}".to_string(),
     }
 }
 

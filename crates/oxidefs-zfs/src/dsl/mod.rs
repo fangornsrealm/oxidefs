@@ -71,9 +71,10 @@ pub use feature::{
 };
 pub use pool::{DslExecutor, DslPool, MOS_OBJSET_ID};
 pub use prop::{
-    prop_desc, prop_get, prop_get_all, prop_is_derived, prop_known, prop_set,
-    prop_set_refreservation, prop_set_reservation, DslPropDefault, DslPropDesc, DslPropKind,
-    DslPropRecord, DslPropSource, DslPropValue, DslProps, KNOWN_PROPS,
+    prop_desc, prop_get, prop_get_all, prop_inherit, prop_inherit_received, prop_is_derived,
+    prop_known, prop_resolve_chain, prop_set, prop_set_refreservation, prop_set_reservation,
+    prop_valid_for_type, DslPropDefault, DslPropDesc, DslPropKind, DslPropRecord, DslPropSource,
+    DslPropValue, DslProps, KNOWN_PROPS, PROP_TYPE_FS, PROP_TYPE_SNAP, PROP_TYPE_VOL,
 };
 pub use rename::{dsl_rename, dsl_rename_snapshot, ZFS_MAX_DATASET_NAME_LEN};
 pub use scan::{
