@@ -39,12 +39,24 @@
 #   The flake is C-vs-C (the zfs branch runs zero Rust) and is NOT a parity
 #   regression — it is this C build's txg-batching sensitivity to system
 #   activity.
-#   The fix: run X02 on a dedicated fresh pool (like P07–P09 each build their
-#   own scratch pools — controls the pool-level txg) AND retry the whole
-#   setup on a fresh pool up to N attempts with a settle (sync + wait) between
-#   them — the fresh pool resets the txg accounting and the settle lets
-#   background ZFS activity quiesce so the replicate receive's transactions
-#   batch into one txg. The shared $POOL is left untouched.
+#   The fix (three layers, strongest first):
+#   (1) PIN THE SYNC-THREAD CADENCE — raise the zfs_txg_timeout module
+#       parameter (global, root-writable) to 60s for the duration of this
+#       test and restore the original value on exit. The pool sync thread
+#       fires on that cadence (module/zfs/txg.c:533: `timeout =
+#       zfs_txg_timeout * hz`) and is the agent that splits the replicate
+#       receive's sub-transactions across txgs. With a 60s window — far
+#       longer than this test runs — the receive's transactions
+#       deterministically batch into one txg (birth(head) == creation of
+#       dst@s1, the gate passes) instead of depending on how busy the
+#       system is. This converts the flake from "depends on system
+#       activity" to "cannot fire in-window".
+#   (2) DEDICATED FRESH POOL (like P07–P09) — resets the pool's txg
+#       accounting and isolates X02 from the harness $POOL's activity.
+#   (3) BOUNDED RETRY of the whole setup on a fresh pool (≤N attempts,
+#       sync + settle between) — the safety net for *forced* syncs the
+#       tunable does not cover (a global sync(2) from another process,
+#       memory-pressure syncs). The shared $POOL is left untouched.
 #
 # The oxide branch is a same-backend delta round-trip (K6-13 slice 2): the head
 # itself is the receive target — its most-recent snapshot (@s1) is the delta's
@@ -68,6 +80,33 @@ if [ "$BACKEND" = zfs ]; then
     MP="$ALTROOT/$DS"
     MP_COPY="$ALTROOT/$CP"
 
+    # ── pin the sync-thread cadence (the C txg-batching flake, header note) ─
+    # The pool sync thread fires every zfs_txg_timeout seconds (txg.c:533);
+    # a firing between the replicate receive's sub-transactions is what
+    # splits them across txgs and arms the ETXTBSY gate. Raise the (global,
+    # root-only) module parameter for the duration of this test so the
+    # periodic sync cannot fire inside the critical window, restore the
+    # original value on exit. The bounded retry (below) remains the safety
+    # net for *forced* syncs this tunable does not cover (global sync(2),
+    # memory pressure). Degrades gracefully (retry-only) when the parameter
+    # is absent or not writable.
+    X02_TXG_FILE="/sys/module/zfs/parameters/zfs_txg_timeout"
+    X02_TXG_ORIG=""
+    x02_restore_txg_timeout() {
+        if [ -n "$X02_TXG_ORIG" ]; then
+            "${SUDO[@]}" sh -c "echo $X02_TXG_ORIG > $X02_TXG_FILE" 2>/dev/null || true
+        fi
+        X02_TXG_ORIG=""
+    }
+    X02_TXG_WAS="$(cat "$X02_TXG_FILE" 2>/dev/null)"
+    case "$X02_TXG_WAS" in ''|*[!0-9]*) X02_TXG_WAS="" ;; esac
+    if [ -n "$X02_TXG_WAS" ] &&
+        "${SUDO[@]}" sh -c "echo 60 > $X02_TXG_FILE" 2>/dev/null &&
+        [ "$(cat "$X02_TXG_FILE" 2>/dev/null)" = 60 ]; then
+        X02_TXG_ORIG="$X02_TXG_WAS"
+        printf '  [x02 zfs_txg_timeout pinned to 60s (was %ss) for this test; restored on exit]\n' "$X02_TXG_WAS"
+    fi
+
     x02_tear_down() {
         "${SUDO[@]}" zfs destroy -r "$XTANK" 2>/dev/null || true
         "${SUDO[@]}" zpool destroy "$XTANK" 2>/dev/null || true
@@ -75,15 +114,20 @@ if [ "$BACKEND" = zfs ]; then
         XLO=""
         rm -f "$XDEV" 2>/dev/null || true
     }
-    trap x02_tear_down EXIT
+    x02_on_exit() {
+        x02_restore_txg_timeout
+        x02_tear_down
+    }
+    trap x02_on_exit EXIT
 
     printf 'X02 [zfs]\n'
 
     # The C txg-batching flake (header note) is per-receive and
-    # environment-sensitive. A fresh pool resets the txg accounting and the
+    # environment-sensitive. The sync-thread cadence is pinned above (the
+    # deterministic control) and a fresh pool resets the txg accounting; the
     # settle (sync + wait) between attempts lets background ZFS activity
-    # quiesce so the replicate receive's transactions batch into one txg.
-    # Retry the whole setup on a fresh pool, up to N attempts. Only the delta
+    # quiesce. Retry the whole setup on a fresh pool, up to N attempts —
+    # the safety net for forced syncs outside our control. Only the delta
     # receive (the known flaky gate) is retried — a non-zero rc on any other
     # step is a real error and fails immediately.
     MAX_ATTEMPTS=5

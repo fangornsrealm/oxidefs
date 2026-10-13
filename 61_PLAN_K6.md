@@ -445,11 +445,18 @@ Work items:
      replicate receive the head is already at dst@s1's state, so the rollback
      is a no-op that never unifies the two objsets — and a fresh pool alone
      is insufficient (3/3 failures in the harness context).  The gate is
-     defeated by a dedicated fresh scratch pool (resets the pool's txg
-     accounting, the P07–P09 pattern) **plus a bounded retry** of the whole
-     setup on a fresh pool (≤5 attempts, `sync` + settle between) so it lands
-     on a clean txg-batching moment; a `sync` before `zfs unmount`
-     separately fixes the write-cache "pool or dataset is busy" race.
+     defeated by (1) **pinning the sync-thread cadence** — raising the
+     global `zfs_txg_timeout` module parameter to 60s for the duration of
+     the test and restoring the original value on exit, so the pool sync
+     thread (`txg.c:533`, fires on that cadence) cannot fire inside the
+     receive window and the replicate receive's sub-transactions batch into
+     one txg deterministically — (2) a dedicated fresh scratch pool (resets
+     the pool's txg accounting, the P07–P09 pattern), and (3) a **bounded
+     retry** of the whole setup on a fresh pool (≤5 attempts, `sync` +
+     settle between) as the safety net for *forced* syncs the tunable does
+     not cover (global `sync(2)`, memory pressure); a `sync` before
+     `zfs unmount` separately fixes the write-cache "pool or dataset is
+     busy" race.
    * **X04**: the resume-send form in ZFS 2.4.4 is `zfs send -t <token>` —
      **no dataset argument** (the token identifies the source; `<token> <ds>`
      is "too many arguments").  The token comes from
