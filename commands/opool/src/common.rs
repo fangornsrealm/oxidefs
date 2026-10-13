@@ -282,7 +282,13 @@ mod tests {
 
     #[test]
     fn zzz_probe_get_props() {
-        let props = oxidefs_user::pool_get_props("pb").unwrap();
+        let props = match oxidefs_user::pool_get_props("pb") {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("SKIP: no live 'pb' pool (probe needs it)");
+                return;
+            }
+        };
         for (name, _val) in props.iter() {
             let sub = props.get_nvlist(name);
             let value = sub
