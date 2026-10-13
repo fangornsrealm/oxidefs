@@ -8180,6 +8180,165 @@ mod tests {
     }
 
     #[test]
+    fn c_import_accepts_a_log_spacemap_unflushed_object() {
+        // G5 (C `log_spacemap` feature — the deferred `ms_unflushed_phys`
+        // surface). When a C pool has the `log_spacemap` feature active it
+        // carries extra MOS state OxideFS does not write or consume:
+        //   (a) a log-space-map ZAP in the MOS (C `DMU_POOL_LOG_SPACEMAP_ZAP`,
+        //       keyed `<txg, log-space-map object>`);
+        //   (b) a per-vdev `ms_unflushed_phys` **object** — a
+        //       `DMU_OTN_UINT64_METADATA` array holding each metaslab's
+        //       `msp_unflushed_txg` — addressed from the vdev top ZAP (C
+        //       `VDEV_TOP_ZAP_MS_UNFLUSHED_PHYS_TXGS`, `metaslab.c:
+        //       metaslab_update_ondisk_flush_data`).
+        // C flushes these into the main space maps on sync and **destroys**
+        // them on export (`spa_unload_log_sm_flush_all`, `spa.c`), so the main
+        // space maps remain the durable truth.
+        //
+        // OxideFS's A→B import reads the MOS dnode array to build the object
+        // registry but **never decodes** the unflushed object's body (the
+        // per-metaslab txg array) — it accepts the object by id alone. This
+        // test pins that: a C MOS carrying the unflushed object (with a live
+        // body block) imports cleanly, the object lands in the registry, and
+        // the next-id seed is still the lowest-free hole (G4) — i.e. the
+        // accepted-but-unread object does not perturb the allocator state.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+
+        const L0: u64 = 1 << 14; // 16 KiB dnode-array block
+
+        // The unflushed object's body — the per-metaslab `msp_unflushed_txg`
+        // array (C: 8 bytes per metaslab, one LE u64 each). Two metaslabs,
+        // last flushed at txg 5 and 7 respectively. OxideFS never reads this;
+        // it is present to prove import accepts the object without decoding
+        // its content (the `DMU_OTN_UINT64_METADATA` object's data block).
+        const UNFLUSHED_BODY: u64 = MIN_BLKSIZE; // 512 (C `SPA_OLD_MAXBLOCKSIZE`)
+        let body_off = pool
+            .sb
+            .alloc_block(UNFLUSHED_BODY)
+            .expect("alloc the unflushed body block");
+        let mut body = vec![0u8; UNFLUSHED_BODY as usize];
+        body[0..8].copy_from_slice(&5u64.to_le_bytes()); // metaslab 0: txg 5
+        body[8..16].copy_from_slice(&7u64.to_le_bytes()); // metaslab 1: txg 7
+        let unflushed_body_bp = pool
+            .write_mos_block(
+                UNFLUSHED_BODY,
+                body_off,
+                ot::OBJECT_ARRAY, // stands in for C `DMU_OTN_UINT64_METADATA`
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 4, 0, 0),
+                &body,
+                TXG,
+            )
+            .expect("write the unflushed body");
+
+        // One level-0 dnode-array block (flat id 0):
+        //   slot 1 — an ordinary MOS object (a live dnode record);
+        //   slot 4 — the `ms_unflushed_phys` object (a live dnode record whose
+        //            body block holds the per-metaslab txg array).
+        // Slots 2 and 3 are free — the holes the next-id seed must see.
+        let off = pool
+            .sb
+            .alloc_block(L0)
+            .expect("alloc the dnode-array block");
+        let mut block = vec![0u8; L0 as usize];
+
+        // Slot 1: an ordinary object (the registry walk reads only the record,
+        // not the body, so no data block is needed here).
+        {
+            let mut dn = DnodePhys::zeroed();
+            dn.dn_type = ot::OBJECT_ARRAY; // a live record (non-zero type)
+            let rec = dn.to_bytes();
+            let o = (1usize) * DNODE_MIN_SIZE;
+            block[o..o + DNODE_MIN_SIZE].copy_from_slice(&rec);
+        }
+
+        // Slot 4: the `ms_unflushed_phys` object — a valid dnode (body block
+        // + blkptr) whose content OxideFS accepts but never decodes.
+        {
+            let mut dn = DnodePhys::zeroed();
+            dn.dn_type = ot::OBJECT_ARRAY; // live record (C DMU_OTN_UINT64_METADATA)
+            dn.set_dblksz(UNFLUSHED_BODY);
+            dn.dn_nlevels = 1;
+            dn.dn_nblkptr = 1;
+            dn.dn_maxblkid = 0;
+            dn.set_blkptr(0, unflushed_body_bp);
+            let rec = dn.to_bytes();
+            let o = (4usize) * DNODE_MIN_SIZE;
+            block[o..o + DNODE_MIN_SIZE].copy_from_slice(&rec);
+        }
+
+        let l0_bp = pool
+            .write_mos_block(
+                L0,
+                off,
+                ot::DNODE,
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
+                &block,
+                TXG,
+            )
+            .expect("write the dnode-array block");
+
+        // Meta dnode: a single level-0 block (flat id 0), highest live block 0.
+        let mut meta = DnodePhys::zeroed();
+        meta.dn_type = ot::DNODE;
+        meta.set_dblksz(L0);
+        meta.dn_nlevels = 1;
+        meta.dn_nblkptr = 1;
+        meta.dn_maxblkid = 0;
+        meta.set_blkptr(0, l0_bp);
+        let mut os_phys = ObjsetPhys::zeroed();
+        os_phys.os_meta_dnode = meta;
+        os_phys.os_type = 1; // DMU_OST_META
+        let root_off = pool
+            .sb
+            .alloc_block(OBJSET_PHYS_SIZE_V3 as u64)
+            .expect("alloc the root");
+        let root_bp = pool
+            .write_mos_block(
+                OBJSET_PHYS_SIZE_V3 as u64,
+                root_off,
+                ot::OBJSET,
+                0,
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+                &os_phys.to_bytes(),
+                TXG,
+            )
+            .expect("write the root");
+
+        // The A→B import: accepts the unflushed object without decoding it.
+        let (sb, _smos, _msa) =
+            c_root_superblock(&arc(), &exec, TXG, root_bp, VDEV, Some(ASHIFT), None, None)
+                .expect("import accepts the unflushed object");
+        let got: alloc::collections::BTreeSet<u64> = sb
+            .objset(MOS_OBJSET_ID)
+            .expect("the MOS")
+            .objects
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            got,
+            alloc::collections::BTreeSet::from([1u64, 4]),
+            "the ordinary object (1) and the accepted unflushed object (4)"
+        );
+        // G4: the next id is the **lowest-free** hole (2), unaffected by the
+        // accepted-but-unread unflushed object at 4 — the deferred state does
+        // not perturb the allocator seed.
+        assert_eq!(
+            sb.next_objset_id, 2,
+            "lowest-free, unchanged by the accepted unflushed object"
+        );
+        assert_eq!(
+            sb.next_objset_id,
+            crate::dmu::space::next_free_id(&got),
+            "lowest-free, matching C dmu_object_alloc"
+        );
+    }
+
+    #[test]
     fn open_from_c_root_roundtrips_the_datasets() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (_pool, root) = new_layout_pool(mem.clone());

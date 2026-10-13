@@ -542,10 +542,24 @@ imported pool with a hole at 2 re-seeds to 2, not `max + 1` (4). Proven by
 objects` (both green in the workspace suite).
 
 ### 3.11 G5 (P2, optional/deferred)
-- **Deferred / log space-map state:** C's pools carry `ms_unflushed_phys` + log
-  space maps (seen in `zdb_ctest.txt`); OxideFS neither writes nor consumes them.
-  Low risk (C flushes on export) — add a conformance note + a decode-acceptance
-  test, do not implement.
+- **Deferred / log space-map state:** ✅ **Conformance note + decode-acceptance
+  test done (do not implement).** C's pools carry `ms_unflushed_phys` + log
+  space maps (seen in `zdb_ctest.txt`); OxideFS neither writes nor consumes
+  them. **Conformance note (why ignoring is safe):** C persists these **only**
+  when `SPA_FEATURE_LOG_SPACEMAP` is active — (a) a log-space-map ZAP in the
+  MOS (`DMU_POOL_LOG_SPACEMAP_ZAP`, `<txg, log-space-map object>`), and (b) a
+  per-vdev `ms_unflushed_phys` **object** (a `DMU_OTN_UINT64_METADATA` array of
+  `msp_unflushed_txg`), addressed from the vdev top ZAP
+  (`VDEV_TOP_ZAP_MS_UNFLUSHED_PHYS_TXGS`; `metaslab.c:
+  metaslab_update_ondisk_flush_data`). C flushes these into the main space maps
+  on sync and **destroys** them on export (`spa_unload_log_sm_flush_all`,
+  `spa.c`), so the **main space maps are the durable truth**. OxideFS's A→B
+  import reads only the MOS dnode array (object registry) + the main space maps
+  + the pool dir `root_dataset`; it accepts the unflushed object by id but
+  **never decodes its body**. **Pinned** by
+  `c_import_accepts_a_log_spacemap_unflushed_object` (`dsl/pool.rs`): a C MOS
+  carrying the unflushed object (live body) imports cleanly, lands in the
+  registry, and the next-id seed stays lowest-free (G4).
 - **Weighted metaslab allocation:** keep MVP lowest-with-space; the allocation
   *offset* may differ from C's choice — allowed by the hard requirement (no
   double-allocation), document it.
