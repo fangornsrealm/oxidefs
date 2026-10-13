@@ -12,7 +12,9 @@
 
 use anyhow::Result;
 use oxidefs_core::{Error, Txg};
-use oxidefs_fuse::engine::{prop_desc, prop_is_derived, DslPropKind, DslPropValue};
+use oxidefs_fuse::engine::{
+    prop_desc, prop_is_derived, user_prop_too_long, user_prop_valid, DslPropKind, DslPropValue,
+};
 
 use super::{cannot_open, open_pool, parse_size, quota, require_engine_mode, SetArgs};
 use crate::common::validate_dataset_name;
@@ -33,6 +35,33 @@ pub fn run(args: &SetArgs) -> Result<()> {
     // missing pool/dataset is a `cannot open` path (exit 1), so it precedes
     // the value and property gates.
     let mut pool = open_pool(&args.dataset, "set property for");
+    // C `zfs set <userprop>=<val>` (C `zfs_valid_proplist`'s user-property
+    // branch, libzfs_dataset.c:1057): a valid colon-delimited name is stored
+    // as a string with no type gate — silent on success. A name ≥
+    // `ZAP_MAXNAMELEN` is C's `property name '<prop>' is too long` (exit 255);
+    // a no-colon / bad-char name falls through to the registry gate below
+    // (`invalid property`).
+    if user_prop_valid(&args.prop) {
+        if user_prop_too_long(&args.prop) {
+            eprintln!(
+                "cannot set property for '{}': property name '{}' is too long",
+                args.dataset, args.prop
+            );
+            std::process::exit(255);
+        }
+        if let Err(e) = pool.set_property(
+            &args.dataset,
+            &args.prop,
+            DslPropValue::Str(args.raw.clone()),
+            Txg::MINIMUM,
+        ) {
+            let (code, msg) = set_error(&args.dataset, &args.prop, &args.raw, &e);
+            eprintln!("{msg}");
+            std::process::exit(code);
+        }
+        // C `zfs set`: silent on success.
+        return Ok(());
+    }
     // C `zfs set reservation=` / `zfs set refreservation=` (C
     // `dsl_dir_set_reservation` / `dsl_dataset_set_refreservation`): the
     // guaranteed minimum the pool keeps free for the dataset. `"none"` and

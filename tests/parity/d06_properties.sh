@@ -20,6 +20,15 @@
 # (C's 48M loop vs the oxide 64M file), so absolute AVAIL byte pins are
 # impossible: these are RELATIONAL raw-value pins (`-p` on the zfs branch
 # for C's literal render; the oxide engine always renders literals).
+#
+# P1.50: the user-property surface (C `ZPROP_USERPROP` — `zfs_prop_user`:
+# every char is `zprop_valid_char` = `a-z0-9-_.:` **and** at least one `:`)
+# joins the shared surface — the set/get round-trip (source `local`), the
+# unset `-`/`-` row, the pool-root inheritance (`inherited from <pool>`,
+# C walks the `spa` level), the per-dataset `inherit` clear (not
+# type-gated), the per-command invalid-name wordings, the `ZAP_MAXNAMELEN`
+# (256) too-long gate, and the `get all` inclusion — all byte-identical on
+# both backends.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # The `reservation` pins (P2.46, both backends byte-identical): the set is
@@ -147,15 +156,22 @@ shared_inherit_pins() {
     assert_rc 2 "$RC" "inherit notaprop (invalid) refused"
     assert_first_line "invalid property lead (parity)" "invalid property 'notaprop'" "$ERR"
 
-    # the per-dataset revert: a local value is cleared → the default resolves.
+    # the per-dataset revert: a local value is cleared → the default
+    # resolves. Pin the fall-through against the POOL's default (read
+    # dynamically — the C oracle build may carry non-upstream defaults,
+    # e.g. this sandbox's compression=on vs. upstream off) + the `default`
+    # source; the D06 surface value is restored before the section ends.
     run_cmd "$@" set compression=lz4 "$POOL/data"
     assert_rc 0 "$RC" "set compression=lz4 (inherit fixture)"
     run_cmd "$@" inherit compression "$POOL/data"
     assert_rc 0 "$RC" "inherit compression (revert local)"
     assert_eq "inherit is silent" "" "$OUT"
     assert_eq "inherit has empty stderr" "" "$ERR"
+    run_cmd "$@" get -H -o value compression "$POOL"
+    local pool_default="$OUT"
     run_cmd "$@" get -H -o value compression "$POOL/data"
-    assert_eq "compression reverted to default" "off" "$OUT"
+    assert_eq "inherit cleared the local value (falls to the pool default)" \
+        "$pool_default" "$OUT"
     run_cmd "$@" get -H -o source compression "$POOL/data"
     assert_eq "compression source is default" "default" "$OUT"
     run_cmd "$@" set compression=lz4 "$POOL/data"
@@ -167,6 +183,102 @@ shared_inherit_pins() {
     assert_eq "cannot open error text (parity)" \
         "cannot open '$POOL/nosuch': dataset does not exist" "$ERR"
     assert_eq "missing has empty stdout" "" "$OUT"
+}
+
+# The user-property pins (P1.50, both backends byte-identical): a valid user
+# property (C `zfs_prop_user`: every char is `zprop_valid_char` = `a-z0-9-_.:`
+# **and** at least one `:`) round-trips with source `local`, an unset one
+# renders the `-`/`-` row, one set on the pool root reads `inherited from
+# <pool>` for a child (C walks the `spa` level), `inherit` clears it per
+# dataset (not type-gated), `get all` **includes** the chain-visible user
+# props after the registry rows (C-probed), a no-colon name is refused per
+# command (`set` rc 255 / `get` rc 2 / `inherit` rc 2 first line), and a name
+# at `ZAP_MAXNAMELEN` (256) that is otherwise valid is `too long` (rc 255).
+# The user properties left on $POOL and $POOL/data are cleared before the
+# section ends (the pool is shared across D01–D11/S/X).
+shared_userprop_pins() {
+    # A valid user property — silent set, value + source `local`.
+    run_cmd "$@" set com.sun:test=hello "$POOL/data"
+    assert_rc 0 "$RC" "set com.sun:test"
+    assert_eq "set is silent" "" "$OUT"
+    run_cmd "$@" get -H -o value com.sun:test "$POOL/data"
+    assert_rc 0 "$RC" "get com.sun:test"
+    assert_eq "user property value (parity)" "hello" "$OUT"
+    run_cmd "$@" get -H -o source com.sun:test "$POOL/data"
+    assert_rc 0 "$RC" "get com.sun:test source"
+    assert_eq "user property source (parity)" "local" "$OUT"
+
+    # An unset user property renders C's `-`/`-` row.
+    run_cmd "$@" get -H -o value com.sun:unset "$POOL/data"
+    assert_rc 0 "$RC" "get com.sun:unset"
+    assert_eq "unset user property value (parity)" "-" "$OUT"
+    run_cmd "$@" get -H -o source com.sun:unset "$POOL/data"
+    assert_rc 0 "$RC" "get com.sun:unset source"
+    assert_eq "unset user property source (parity)" "-" "$OUT"
+
+    # `inherit` on a user property: a per-dataset clear (rc 0, silent), not
+    # type-gated (the volume leg is pinned by the Rust e2e `inherit_user_prop`).
+    run_cmd "$@" inherit com.sun:test "$POOL/data"
+    assert_rc 0 "$RC" "inherit com.sun:test (user prop)"
+    assert_eq "inherit is silent" "" "$OUT"
+    assert_eq "inherit has empty stderr" "" "$ERR"
+    run_cmd "$@" get -H -o value com.sun:test "$POOL/data"
+    assert_eq "inherit cleared the user property" "-" "$OUT"
+
+    # A user property set on the pool root reads `inherited from <pool>` for
+    # a child (C walks the `spa` level — C-probed); `inherit` on the root
+    # clears it and the child reverts to the `-`/`-` row.
+    run_cmd "$@" set com.sun:chain=42 "$POOL"
+    assert_rc 0 "$RC" "set com.sun:chain on the pool root"
+    run_cmd "$@" get -H -o value com.sun:chain "$POOL/data"
+    assert_rc 0 "$RC" "get com.sun:chain (inherited)"
+    assert_eq "inherited user property value (parity)" "42" "$OUT"
+    run_cmd "$@" get -H -o source com.sun:chain "$POOL/data"
+    assert_rc 0 "$RC" "get com.sun:chain source (inherited)"
+    assert_eq "inherited user property source (parity)" "inherited from $POOL" "$OUT"
+    run_cmd "$@" inherit com.sun:chain "$POOL"
+    assert_rc 0 "$RC" "inherit com.sun:chain on the pool root"
+    run_cmd "$@" get -H -o value com.sun:chain "$POOL/data"
+    assert_eq "pool-root inherit cleared the user property" "-" "$OUT"
+
+    # `get all` **includes** the chain-visible user properties (C-probed),
+    # appended after the registry rows.
+    run_cmd "$@" set com.sun:test=hello "$POOL/data"
+    assert_rc 0 "$RC" "set com.sun:test (get all fixture)"
+    run_cmd "$@" get all "$POOL/data"
+    assert_rc 0 "$RC" "get all"
+    assert_eq "get all lists the user property (parity)" \
+        "$POOL/data com.sun:test hello local" \
+        "$(printf '%s\n' "$OUT" | grep -F 'com.sun:test' | tr -s ' ' || true)"
+    run_cmd "$@" inherit com.sun:test "$POOL/data"
+    assert_rc 0 "$RC" "inherit com.sun:test (release fixture)"
+
+    # A no-colon name (the D06 prose `com.sun.test`) — the per-command C
+    # wordings: `set` is a single line; `get` / `inherit` carry the usage
+    # dump (pin the first line).
+    run_cmd "$@" set com.sun.test=x "$POOL/data"
+    assert_rc 255 "$RC" "set com.sun.test (no colon) refused"
+    assert_eq "invalid set error text (parity)" \
+        "cannot set property for '$POOL/data': invalid property 'com.sun.test'" "$ERR"
+    assert_eq "invalid set has empty stdout" "" "$OUT"
+
+    run_cmd "$@" get com.sun.test "$POOL/data"
+    assert_rc 2 "$RC" "get com.sun.test (no colon) refused"
+    assert_first_line "bad property list lead (parity)" \
+        "bad property list: invalid property 'com.sun.test'" "$ERR"
+
+    run_cmd "$@" inherit com.sun.test "$POOL/data"
+    assert_rc 2 "$RC" "inherit com.sun.test (no colon) refused"
+    assert_first_line "invalid inherit lead (parity)" \
+        "invalid property 'com.sun.test'" "$ERR"
+
+    # A name at ZAP_MAXNAMELEN (256) — otherwise valid — is `too long`.
+    local name
+    name="a$(printf 'b%.0s' $(seq 253)):x"
+    run_cmd "$@" set "${name}=hello" "$POOL/data"
+    assert_rc 255 "$RC" "set 256-char name (too long) refused"
+    assert_eq "too long error text (parity)" \
+        "cannot set property for '$POOL/data': property name '${name}' is too long" "$ERR"
 }
 
 # Raw-value reads for the `available=` pins (C `-p` for the literal form;
@@ -347,6 +459,7 @@ if [ "$BACKEND" = zfs ]; then
     shared_refquota_pins "${SUDO[@]}" zfs
     shared_available_pins "${SUDO[@]}" zfs
     shared_inherit_pins "${SUDO[@]}" zfs
+    shared_userprop_pins "${SUDO[@]}" zfs
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
     printf 'D06 [oxide]\n'
@@ -380,6 +493,7 @@ elif [ "$BACKEND" = oxide ]; then
     shared_refquota_pins "$OFS"
     shared_available_pins "$OFS"
     shared_inherit_pins "$OFS"
+    shared_userprop_pins "$OFS"
 else
     fail "D06: unknown BACKEND $BACKEND"
 fi

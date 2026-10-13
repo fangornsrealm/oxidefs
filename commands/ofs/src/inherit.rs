@@ -42,8 +42,8 @@
 
 use oxidefs_core::Txg;
 use oxidefs_fuse::engine::{
-    dataset_rows, default_root, prop_desc, prop_valid_for_type, Pool, PROP_TYPE_FS, PROP_TYPE_SNAP,
-    PROP_TYPE_VOL,
+    dataset_rows, default_root, prop_desc, prop_valid_for_type, user_prop_valid, Pool,
+    PROP_TYPE_FS, PROP_TYPE_SNAP, PROP_TYPE_VOL,
 };
 
 /// The usage text (C `usage(B_FALSE)` for `inherit` — byte-pinned from the
@@ -145,9 +145,9 @@ fn process_cluster(a: &str, i: usize, recursive: &mut bool, received: &mut bool)
 /// gates); an unknown non-colon name (and the MVP-only `reserved`) is the C
 /// `invalid property` usage error (rc 2). Exits with the C rc/wording.
 fn global_gate(propname: &str, received: bool) {
-    // A colon → a user-defined property (C `zfs_prop_user`): it passes every
-    // gate and is a per-dataset no-op.
-    if propname.contains(':') {
+    // A valid user property (C `zfs_prop_user`: valid chars + a `:`) passes
+    // every gate and is a per-dataset clear (a no-op when unset).
+    if user_prop_valid(propname) {
         return;
     }
 
@@ -229,7 +229,11 @@ fn inherit_one(propname: &str, received: bool, ds: &str) -> i32 {
         eprintln!("cannot open '{ds}': dataset does not exist");
         return 1;
     };
-    if !prop_valid_for_type(propname, type_bit(&pool, ds)) {
+    // C `inherit_cb` → `zfs_prop_inherit`: a valid user property bypasses the
+    // type gate (its branch runs before the type check) and clears the local
+    // value (a no-op when unset) — C `zfs inherit com.sun:test` → rc 0, on a
+    // filesystem *or* a volume (user props are not type-gated).
+    if !user_prop_valid(propname) && !prop_valid_for_type(propname, type_bit(&pool, ds)) {
         eprintln!(
             "cannot inherit {propname} for '{ds}': property doesn't apply to datasets of this type"
         );
@@ -280,8 +284,12 @@ fn do_recursive(propname: &str, received: bool, heads: &[String]) -> i32 {
         // inheritable property is valid for them, so they are always skipped).
         let nodes = pool.pool.descendants_of(head).expect("head opened above");
         for node in &nodes {
-            if !prop_valid_for_type(propname, type_bit(&pool, node)) {
-                continue; // C `inherit_recurse_cb`: silently skip
+            // C `inherit_recurse_cb`: the type gate is skipped when the prop
+            // is a user property (`prop == ZPROP_INVAL`), so it applies to
+            // every node (a no-op when unset); a type-invalid node is
+            // otherwise silently skipped.
+            if !user_prop_valid(propname) && !prop_valid_for_type(propname, type_bit(&pool, node)) {
+                continue;
             }
             if pool
                 .inherit_property(node, propname, received, Txg::MINIMUM)

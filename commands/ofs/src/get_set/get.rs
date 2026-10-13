@@ -28,7 +28,7 @@
 //! dataset resolution.
 
 use anyhow::Result;
-use oxidefs_fuse::engine::{dataset_rows, prop_known, PropertyRow};
+use oxidefs_fuse::engine::{dataset_rows, prop_known, user_prop_valid, PropertyRow};
 
 use super::{
     cannot_open, field_title, open_pool, parse_sources, parse_types, quota, require_engine_mode,
@@ -313,7 +313,7 @@ fn parse_prop_list(prop_list: &str) -> Vec<String> {
             // `all` (mixed with others or alone) selects the registry.
             return vec!["all".to_string()];
         }
-        if !prop_known(t) && quota::classify_quota_prop(t).is_none() {
+        if !prop_known(t) && !user_prop_valid(t) && quota::classify_quota_prop(t).is_none() {
             eprintln!("bad property list: invalid property '{t}'");
             std::process::exit(2);
         }

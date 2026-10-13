@@ -46,15 +46,15 @@ use oxidefs_zfs::dmu::sendrecv::{recv_begin, recv_into, SendBegin, StreamReader,
 use oxidefs_zfs::dsl::{
     busy_message, dsl_deleg_get, dsl_deleg_set, dsl_deleg_unset, dsl_rename, dsl_rename_snapshot,
     prop_inherit, prop_inherit_received, prop_resolve_chain, prop_set, prop_set_refreservation,
-    prop_set_reservation, user_get_holds, user_hold, user_hold_many, user_release,
-    user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
+    prop_set_reservation, user_get_holds, user_hold, user_hold_many, user_prop_resolve,
+    user_release, user_release_many, DslDataset, DslExecutor, DslPool, DslUserHold,
 };
 // Re-export the dataset-property surface so the CLIs can drive `set` / `get`
 // through the engine without a direct `oxidefs-zfs` dependency.
 pub use oxidefs_zfs::dsl::{
-    prop_desc, prop_is_derived, prop_known, prop_valid_for_type, valid_deleg_perm, whokey,
-    DelegEntry, DslPropKind, DslPropSource, DslPropValue, DELEG_PERMS, KNOWN_PROPS, PROP_TYPE_FS,
-    PROP_TYPE_SNAP, PROP_TYPE_VOL,
+    prop_desc, prop_is_derived, prop_known, prop_valid_for_type, user_prop_too_long,
+    user_prop_valid, valid_deleg_perm, whokey, DelegEntry, DslPropKind, DslPropSource,
+    DslPropValue, DELEG_PERMS, KNOWN_PROPS, PROP_TYPE_FS, PROP_TYPE_SNAP, PROP_TYPE_VOL,
 };
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
@@ -1044,10 +1044,12 @@ impl Pool {
 
     /// `zfs get <prop>... <name>` — resolve one or more of a dataset's
     /// properties (C `zfs get`; engine mode). `all` expands to every known
-    /// property (C `zfs get all`). Derived (computed) properties come from
-    /// the dataset's space accounting and identity (C `dsl_dataset_type` /
-    /// `dsl_prop_get`'s derived resolution); stored properties come from the
-    /// per-dataset property map.
+    /// property (C `zfs get all`), plus — C-probed — the user properties
+    /// visible in the chain (target first, then ancestors to the pool root,
+    /// first occurrence wins), appended after the registry rows. Derived
+    /// (computed) properties come from the dataset's space accounting and
+    /// identity (C `dsl_dataset_type` / `dsl_prop_get`'s derived resolution);
+    /// stored properties come from the per-dataset property map.
     ///
     /// # Errors
     ///
@@ -1057,7 +1059,23 @@ impl Pool {
         let dsobj = self.dataset_dsobj(name)?;
         let ds = self.pool.dataset(dsobj).expect("resolved above");
         let names: Vec<String> = if props.iter().any(|p| p == "all") {
-            KNOWN_PROPS.iter().map(|d| d.name.to_string()).collect()
+            let mut names: Vec<String> = KNOWN_PROPS.iter().map(|d| d.name.to_string()).collect();
+            // C `zfs get all` appends the chain-visible user properties —
+            // target first, then ancestors to the pool root, first
+            // occurrence wins (C-probed). C lists them in per-level ZAP
+            // insertion order; the engine lists by name (a multiple-user-prop
+            // ordering divergence).
+            for obj in self.pool.dataset_chain(dsobj) {
+                let Some(level) = self.pool.dataset(obj) else {
+                    continue;
+                };
+                for n in level.props.user_prop_names() {
+                    if !names.iter().any(|x| x == n) {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+            names
         } else {
             props.to_vec()
         };
@@ -1432,6 +1450,17 @@ fn prop_chain(
 ) -> OxideResult<(DslPropValue, String, Option<String>)> {
     if prop_is_derived(prop) {
         return Ok((resolve_derived(pool, ds, prop), "-".to_string(), None));
+    }
+    // C `zfs get <userprop>` (`zfs_prop_user`): a user property resolves
+    // through the chain — the target's own record is `local`, an ancestor's
+    // (walking to the pool root; a snapshot walks its head) is `inherited`
+    // with the origin, and one absent from the whole chain has no default:
+    // C's `-`/`-` row.
+    if user_prop_valid(prop) {
+        return match user_prop_resolve(&pool.pool, ds.dsobj, prop)? {
+            Some((value, source, origin)) => Ok((value, source_to_string(source), origin)),
+            None => Ok((DslPropValue::Str("-".to_string()), "-".to_string(), None)),
+        };
     }
     let (value, source, origin) = prop_resolve_chain(&pool.pool, ds.dsobj, prop)?;
     Ok((value, source_to_string(source), origin))
@@ -3427,6 +3456,157 @@ mod tests {
             .expect("get child quota");
         assert_eq!(qchild[0].source, "default");
         assert_eq!(qchild[0].origin, None);
+    }
+
+    /// User properties (C `zfs set` / `zfs get` on a `com.x:y` colon name):
+    /// a valid user property is stored `local` and resolves through `get`;
+    /// an unset one is C's `-`/`-` row; one set on the pool root reads
+    /// `inherited from <pool>` for a child (C walks the `spa` level); it
+    /// persists across a reopen; `inherit` drops the local value; and
+    /// `zfs get all` includes the chain-visible user props after the
+    /// registry rows (C-probed).
+    #[test]
+    fn user_prop_set_get_inherit() {
+        let root = temp_root("eng_userprops");
+        let root = root.path();
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create data");
+
+        // Set a valid user property (C `zfs set com.sun:test=hello`).
+        pool.set_property(
+            "tank/data",
+            "com.sun:test",
+            DslPropValue::Str("hello".into()),
+            TXG,
+        )
+        .expect("set user prop");
+        // A wrong-typed value is refused for a user property (C `must be a
+        // string`).
+        assert_eq!(
+            pool.set_property("tank/data", "com.sun:x", DslPropValue::Int(1), TXG)
+                .unwrap_err(),
+            Error::InvalidArgument,
+        );
+        // A no-colon / bad-char name is `invalid property` (C `zfs set`).
+        assert_eq!(
+            pool.set_property(
+                "tank/data",
+                "com.sun.test",
+                DslPropValue::Str("x".into()),
+                TXG
+            )
+            .unwrap_err(),
+            Error::NotFound,
+        );
+
+        let got = pool
+            .get_properties("tank/data", &["com.sun:test".to_string()])
+            .expect("get user prop");
+        assert_eq!(got[0].value, "hello");
+        assert_eq!(got[0].source, "local");
+        assert_eq!(got[0].origin, None);
+
+        // An unset user property is C's `-`/`-` row.
+        let unset = pool
+            .get_properties("tank/data", &["com.sun:unset".to_string()])
+            .expect("get unset user prop");
+        assert_eq!(unset[0].value, "-");
+        assert_eq!(unset[0].source, "-");
+
+        // A user property set on the pool root resolves `inherited from
+        // <pool>` for the child (C walks the `spa` level — C-probed);
+        // `inherit` on the root clears it and the child reverts to `-`/`-`.
+        pool.set_property("tank", "com.sun:chain", DslPropValue::Str("42".into()), TXG)
+            .expect("set user prop on the pool root");
+        let inherited = pool
+            .get_properties("tank/data", &["com.sun:chain".to_string()])
+            .expect("get inherited user prop");
+        assert_eq!(inherited[0].value, "42");
+        assert_eq!(inherited[0].source, "inherited");
+        assert_eq!(inherited[0].origin.as_deref(), Some("tank"));
+        pool.inherit_property("tank", "com.sun:chain", false, TXG)
+            .expect("inherit clears the pool-root user prop");
+        let unchained = pool
+            .get_properties("tank/data", &["com.sun:chain".to_string()])
+            .expect("get user prop after pool-root inherit");
+        assert_eq!(unchained[0].value, "-");
+        assert_eq!(unchained[0].source, "-");
+
+        // `zfs get all` includes the chain-visible user properties (C-probed)
+        // — appended after the registry rows.
+        let all = pool
+            .get_properties("tank/data", &["all".to_string()])
+            .expect("get all");
+        let row = all
+            .iter()
+            .find(|r| r.prop == "com.sun:test")
+            .expect("get all lists the user prop");
+        assert_eq!(row.value, "hello");
+        assert_eq!(row.source, "local");
+        assert_eq!(row.origin, None);
+        assert_eq!(all.last().expect("rows").prop, "com.sun:test");
+
+        // `inherit` drops the local user-property value (C `zfs inherit
+        // com.sun:test`); the row reverts to `-`/`-`.
+        pool.inherit_property("tank/data", "com.sun:test", false, TXG)
+            .expect("inherit user prop (no-op rc 0)");
+        let cleared = pool
+            .get_properties("tank/data", &["com.sun:test".to_string()])
+            .expect("get after inherit");
+        assert_eq!(cleared[0].value, "-");
+        assert_eq!(cleared[0].source, "-");
+
+        // Reopen: a re-set user property persists (no serialization change).
+        pool.set_property(
+            "tank/data",
+            "com.sun:test",
+            DslPropValue::Str("again".into()),
+            TXG,
+        )
+        .expect("re-set user prop");
+        drop(pool);
+        let pool = Pool::open(root, "tank", TXG).expect("reopen");
+        let kept = pool
+            .get_properties("tank/data", &["com.sun:test".to_string()])
+            .expect("get persisted user prop");
+        assert_eq!(kept[0].value, "again");
+        assert_eq!(kept[0].source, "local");
+    }
+
+    /// A head's snapshot reads the head's user property `inherited from
+    /// <head>` (C-probed) — the OLD-layout snapshot chains to its head via
+    /// `dd_parent_obj` (C `dd_parent_obj` = the head's dnode).
+    #[test]
+    fn snapshot_reads_head_user_prop_inherited() {
+        let root = temp_root("eng_snapprops");
+        let root = root.path();
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create data");
+        pool.set_property(
+            "tank/data",
+            "com.sun:test",
+            DslPropValue::Str("hello".into()),
+            TXG,
+        )
+        .expect("set user prop");
+        pool.snapshot("tank/data", "mysnap", TXG).expect("snapshot");
+        let row = pool
+            .get_properties("tank/data@mysnap", &["com.sun:test".to_string()])
+            .expect("get via snap");
+        assert_eq!(row[0].value, "hello");
+        assert_eq!(row[0].source, "inherited");
+        assert_eq!(row[0].origin.as_deref(), Some("tank/data"));
+        // And `zfs get all` on the snapshot lists it, after the registry rows.
+        let all = pool
+            .get_properties("tank/data@mysnap", &["all".to_string()])
+            .expect("get all via snap");
+        let user = all
+            .iter()
+            .find(|r| r.prop == "com.sun:test")
+            .expect("get all via snap lists the user prop");
+        assert_eq!(user.value, "hello");
+        assert_eq!(user.source, "inherited");
+        assert_eq!(all.last().expect("rows").prop, "com.sun:test");
     }
 
     /// K5 D3.3/D3.4 end-to-end: ZPL writes / unlinks keep the pool's

@@ -820,9 +820,34 @@ Implementation notes:
      `tank/data/deep` origin pins in `get_full.rs`, and the shared
      byte-parity inherit pins in `tests/parity/d06_properties.sh` (+
      `assert_first_line` in `tests/parity/lib.sh`). The `-S` received-*value*
-     resolution itself is the K6 surface (P1.37, ✅ done). Still open in the
-     full D06 gate: user properties (`com.sun.*`) — outside the get/set
-     surface.
+     resolution itself is the K6 surface (P1.37, ✅ done).
+     **P1.50 (2026-10-13): ✅ user properties DONE — the last open item of
+     the full D06 gate**: C `ZPROP_USERPROP` names (`zfs_prop_user`: every
+     char is `zprop_valid_char` = `a-z0-9-_.:` and at least one `:`) across
+     `ofs set` / `ofs get` / `ofs inherit`, byte-pinned against live OpenZFS
+     2.4.4 — a valid user prop round-trips (silent set, source `local`; unset
+     is the `-`/`-` row), one set on the pool root reads `inherited from
+     <pool>` for a child (C walks the `spa` level) — on a filesystem, a
+     volume, and a head's snapshot (the OLD-layout snapshot now chains to its
+     head via `dd_parent_obj`), `inherit` clears it per-dataset (not
+     type-gated — fs and vol), the `set` gates (`len >= 256` → `property name
+     '<prop>' is too long`; no-colon / invalid char → `invalid property
+     '<prop>'`, both rc 255), `get` invalid name → rc 2 `bad property list`,
+     `inherit` invalid name → rc 2 `invalid property` + usage, and `get all`
+     **includes** the chain-visible user props after the registry rows
+     (C-probed). One documented divergence: C lists multiple user props in
+     per-level ZAP insertion order, the engine in name order. Evidence:
+     `dsl/prop.rs` (`user_prop_valid` / `user_prop_too_long` /
+     `USERPROP_MAXLEN` = C `ZAP_MAXNAMELEN` 256; `user_prop_resolve` the
+     chain walk; `DslProps::user_prop_names`), `dsl/pool.rs` (`snapshot_old`
+     sets `dd_parent_obj` = the head's dsobj), `get_set/set.rs` (the
+     user-prop branch + too-long gate), `get_set/get.rs` (`parse_prop_list`
+     accepts user props), `commands/ofs/src/inherit.rs` (type-gate bypass for
+     valid user props), `engine.rs` (`prop_chain` user-prop chain resolution
+     + `get_properties` `all` expansion), `commands/ofs/tests/user_props.rs`
+     (10 e2e tests), `tests/parity/d06_properties.sh` (`shared_userprop_pins`).
+     The `set` command takes a single dataset (C also takes several) — a
+     documented `set`-wide divergence, pinned in the e2e suite.
    - **D07** holds list: `ofs hold tank/data@snap1`; `ofs holds tank/data` shows the tag; `ofs holds -r tank/data` shows all snapshot holds; `ofs release` clears it.
    - **D08** allow/unallow: `ofs allow tank/data local=rx`; `ofs get tank/data` shows the delegation entry; `ofs unallow tank/data local=rx` removes it; `zfs allow` / `zfs unallow` on the same pool produce identical entries.
    - **D09** upgrade: `ofs upgrade tank` succeeds; `ofs upgrade -v tank` lists features; `zfs upgrade tank` on the same pool reports the same state.

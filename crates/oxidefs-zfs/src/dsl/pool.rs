@@ -3663,7 +3663,14 @@ impl DslPool {
                 txg,
             )?
         } else {
-            self.snapshot_old(&snap_name, prev_snap_obj, prev_snap_txg, next_snap_obj, txg)?
+            self.snapshot_old(
+                &snap_name,
+                head_dsobj,
+                prev_snap_obj,
+                prev_snap_txg,
+                next_snap_obj,
+                txg,
+            )?
         };
 
         // The head: the snap-name entry + the chain advance + the charge,
@@ -3685,10 +3692,13 @@ impl DslPool {
 
     /// The OLD name-ZAP layout's snapshot record (C `dsl_dataset_create_sync`
     /// over `dp_names`): one MOS object, block 0 = the combined header, then
-    /// the name-map entry (C durability order: record before name).
+    /// the name-map entry (C durability order: record before name). The
+    /// parent link is the head's dsobj (C `dd_parent_obj` = the head's
+    /// dnode), so the snapshot chains to its head ([`Self::dataset_chain`]).
     fn snapshot_old(
         &mut self,
         snap_name: &str,
+        head_dsobj: u64,
         prev_snap_obj: u64,
         prev_snap_txg: u64,
         next_snap_obj: u64,
@@ -3697,6 +3707,7 @@ impl DslPool {
         let dsobj = self.mos_next_object();
         let guid = self.next_guid();
         let mut snap = DslDataset::new(dsobj, snap_name.to_string(), 0, txg, guid);
+        snap.dd.dd_parent_obj = head_dsobj;
         snap.ds.ds_prev_snap_obj = prev_snap_obj;
         snap.ds.ds_prev_snap_txg = prev_snap_txg;
         snap.ds.ds_next_snap_obj = next_snap_obj;

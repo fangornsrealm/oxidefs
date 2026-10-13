@@ -385,6 +385,44 @@ pub fn prop_is_derived(name: &str) -> bool {
     matches!(prop_desc(name), Some(d) if d.kind == DslPropKind::Derived)
 }
 
+/// The maximum user-property name length (C `ZAP_MAXNAMELEN`,
+/// `include/sys/fs/zfs.h:84`).
+pub const USERPROP_MAXLEN: usize = 256;
+
+/// C `zprop_valid_char` (zprop_common.c:420): a user-property name character
+/// — lowercase alphanumerics plus `-`, `_`, `.`, `:`.
+fn zprop_valid_char(c: u8) -> bool {
+    (b'a'..=b'z').contains(&c)
+        || (b'0'..=b'9').contains(&c)
+        || matches!(c, b'-' | b'_' | b'.' | b':')
+}
+
+/// C `zfs_prop_user` (zfs_prop.c:833): a valid user-defined property name —
+/// every character is [`zprop_valid_char`] **and** at least one `:` is
+/// present (an empty name is invalid).  This is the discriminator C's
+/// `zfs_valid_proplist` / `zfs_prop_inherit` use to route a name down the
+/// user-property branch instead of the registry gate.
+#[must_use]
+pub fn user_prop_valid(name: &str) -> bool {
+    let mut found_sep = false;
+    for c in name.bytes() {
+        if !zprop_valid_char(c) {
+            return false;
+        }
+        if c == b':' {
+            found_sep = true;
+        }
+    }
+    found_sep
+}
+
+/// Whether `name` exceeds the user-property name limit (C
+/// `zfs_valid_proplist`'s `strlen(name) >= ZAP_MAXNAMELEN`).
+#[must_use]
+pub fn user_prop_too_long(name: &str) -> bool {
+    name.len() >= USERPROP_MAXLEN
+}
+
 /// C `ZPROP_RECVD_SUFFIX` — the suffix of a received-value record
 /// (`<name>$recvd`).
 pub const RECVD_SUFFIX: &str = "$recvd";
@@ -430,6 +468,17 @@ impl DslProps {
     #[must_use]
     pub fn record(&self, name: &str) -> Option<&DslPropRecord> {
         self.map.get(name)
+    }
+
+    /// The user property names stored on this dataset (the `zfs_prop_user`
+    /// entries of the map), in name order — the sentinel records
+    /// (`$inherit` / `$recvd` / `$hasrecvd`) are excluded.
+    #[must_use]
+    pub fn user_prop_names(&self) -> impl Iterator<Item = &str> {
+        self.map
+            .keys()
+            .filter(|n| user_prop_valid(n))
+            .map(String::as_str)
     }
 
     /// `dsl_prop_get` — resolve `name` to its value: the stored record, else
@@ -479,12 +528,24 @@ impl DslProps {
     /// - [`Error::InvalidArgument`] — derived property, or a value of the
     ///   wrong type for the property.
     pub fn set(&mut self, name: &str, value: DslPropValue) -> OxideResult<()> {
-        let desc = prop_desc(name).ok_or(Error::NotFound)?;
-        if desc.kind == DslPropKind::Derived {
-            return Err(Error::InvalidArgument);
-        }
-        if !value_matches_kind(&value, desc.kind) {
-            return Err(Error::InvalidArgument);
+        match prop_desc(name) {
+            Some(desc) => {
+                if desc.kind == DslPropKind::Derived {
+                    return Err(Error::InvalidArgument);
+                }
+                if !value_matches_kind(&value, desc.kind) {
+                    return Err(Error::InvalidArgument);
+                }
+            }
+            None if user_prop_valid(name) => {
+                // C `zfs_valid_proplist`'s user-property branch: a string
+                // value, stored `local` (the name-length gate lives in the
+                // CLI layer, C's `strlen >= ZAP_MAXNAMELEN` check).
+                if !matches!(value, DslPropValue::Str(_)) {
+                    return Err(Error::InvalidArgument);
+                }
+            }
+            None => return Err(Error::NotFound),
         }
         self.map.insert(
             name.to_string(),
@@ -506,26 +567,37 @@ impl DslProps {
     ///
     /// [`Error::NotFound`] if `name` is not a known (stored) property.
     pub fn inherit(&mut self, name: &str) -> OxideResult<()> {
-        let desc = prop_desc(name).ok_or(Error::NotFound)?;
-        if desc.kind == DslPropKind::Derived {
-            return Err(Error::InvalidArgument);
-        }
-        // Drop the local record; the value now resolves to the default (the
-        // MVP has no parent to inherit from at the DSL layer).
-        self.map.remove(name);
-        // C `dsl_prop_set_impl` `ZPROP_SRC_INHERITED`: once the dataset has
-        // received properties, the explicit-inherit marker (`<name>$inherit`)
-        // blocks the received-value fallback.
-        if self.hasrecvd() {
-            self.map.insert(
-                format!("{name}{INHERIT_SUFFIX}"),
-                DslPropRecord {
-                    value: DslPropValue::Int(0),
-                    source: DslPropSource::Inherited,
-                },
-            );
-        } else {
-            self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
+        match prop_desc(name) {
+            None if user_prop_valid(name) => {
+                // C `zfs inherit <userprop>` → `zfs_prop_inherit`'s user-prop
+                // branch → `ZFS_IOC_INHERIT_PROP`: drop the local user-property
+                // value (no `$inherit` marker; user props have no received
+                // value in the MVP).
+                self.map.remove(name);
+            }
+            Some(desc) => {
+                if desc.kind == DslPropKind::Derived {
+                    return Err(Error::InvalidArgument);
+                }
+                // Drop the local record; the value now resolves to the default
+                // (the MVP has no parent to inherit from at the DSL layer).
+                self.map.remove(name);
+                // C `dsl_prop_set_impl` `ZPROP_SRC_INHERITED`: once the dataset
+                // has received properties, the explicit-inherit marker
+                // (`<name>$inherit`) blocks the received-value fallback.
+                if self.hasrecvd() {
+                    self.map.insert(
+                        format!("{name}{INHERIT_SUFFIX}"),
+                        DslPropRecord {
+                            value: DslPropValue::Int(0),
+                            source: DslPropSource::Inherited,
+                        },
+                    );
+                } else {
+                    self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
+                }
+            }
+            None => return Err(Error::NotFound),
         }
         Ok(())
     }
@@ -539,12 +611,21 @@ impl DslProps {
     ///
     /// [`Error::NotFound`] if `name` is not a known (stored) property.
     pub fn inherit_received(&mut self, name: &str) -> OxideResult<()> {
-        let desc = prop_desc(name).ok_or(Error::NotFound)?;
-        if desc.kind == DslPropKind::Derived {
-            return Err(Error::InvalidArgument);
+        match prop_desc(name) {
+            None if user_prop_valid(name) => {
+                // C `zfs inherit -S <userprop>`: drop the local user-property
+                // value (no `$inherit` marker, no received value in the MVP).
+                self.map.remove(name);
+            }
+            Some(desc) => {
+                if desc.kind == DslPropKind::Derived {
+                    return Err(Error::InvalidArgument);
+                }
+                self.map.remove(name);
+                self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
+            }
+            None => return Err(Error::NotFound),
         }
-        self.map.remove(name);
-        self.map.remove(&format!("{name}{INHERIT_SUFFIX}"));
         Ok(())
     }
 
@@ -787,12 +868,22 @@ fn value_matches_kind(value: &DslPropValue, kind: DslPropKind) -> bool {
 /// - [`Error::InvalidArgument`] — `name` is derived (read-only), or `value`
 ///   is the wrong type for the property.
 fn validate_set(name: &str, value: &DslPropValue) -> OxideResult<()> {
-    let desc = prop_desc(name).ok_or(Error::NotFound)?;
-    if desc.kind == DslPropKind::Derived {
-        return Err(Error::InvalidArgument);
-    }
-    if !value_matches_kind(value, desc.kind) {
-        return Err(Error::InvalidArgument);
+    match prop_desc(name) {
+        Some(desc) => {
+            if desc.kind == DslPropKind::Derived {
+                return Err(Error::InvalidArgument);
+            }
+            if !value_matches_kind(value, desc.kind) {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        None if user_prop_valid(name) => {
+            // C `zfs_valid_proplist`'s user-property branch: a string value.
+            if !matches!(value, DslPropValue::Str(_)) {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        None => return Err(Error::NotFound),
     }
     Ok(())
 }
@@ -806,9 +897,17 @@ fn validate_set(name: &str, value: &DslPropValue) -> OxideResult<()> {
 /// - [`Error::NotFound`] — `name` is not a known property;
 /// - [`Error::InvalidArgument`] — `name` is derived (read-only).
 fn validate_inherit(name: &str) -> OxideResult<()> {
-    let desc = prop_desc(name).ok_or(Error::NotFound)?;
-    if desc.kind == DslPropKind::Derived {
-        return Err(Error::InvalidArgument);
+    match prop_desc(name) {
+        Some(desc) => {
+            if desc.kind == DslPropKind::Derived {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        // C `zfs inherit <userprop>` (`zfs_prop_inherit`'s user-prop branch):
+        // no value is involved and there is no type gate, so a valid
+        // user-property name passes (a local record, if any, is dropped).
+        None if user_prop_valid(name) => {}
+        None => return Err(Error::NotFound),
     }
     Ok(())
 }
@@ -1204,6 +1303,56 @@ pub fn prop_resolve_chain(
     Ok((default, DslPropSource::Default, None))
 }
 
+/// Resolve `name` for `dsobj` through the **user-property** chain (C
+/// `dsl_prop_get` for a `zfs_prop_user` name): the target's own record is
+/// [`DslPropSource::Local`], an ancestor's record — walking up **to the
+/// pool root** (C walks the `spa` level too: a pool-set user property reads
+/// `inherited from <pool>`) — is [`DslPropSource::Inherited`] with the
+/// ancestor's name as the origin, and a name absent from the whole chain is
+/// `None` (a user property has **no** default; C renders the `-`/`-` row).
+/// Snapshots join the walk through their head (C-probed: `child@snap` shows
+/// the head's value `inherited from <head>`).
+///
+/// # Errors
+///
+/// - [`Error::NotFound`] — `name` is not a valid user property;
+/// - [`Error::DatasetNotFound`] — no dataset with `dsobj`.
+#[must_use]
+pub fn user_prop_resolve(
+    pool: &DslPool,
+    dsobj: u64,
+    name: &str,
+) -> OxideResult<Option<(DslPropValue, DslPropSource, Option<String>)>> {
+    if !user_prop_valid(name) {
+        return Err(Error::NotFound);
+    }
+    let target = pool.dataset(dsobj).ok_or(Error::DatasetNotFound)?;
+    if let Some(value) = level_value(&target.props, name) {
+        let source = if target.props.record(name).is_some() {
+            DslPropSource::Local
+        } else {
+            DslPropSource::Received
+        };
+        return Ok(Some((value, source, None)));
+    }
+    for obj in pool.dataset_chain(dsobj) {
+        if obj == dsobj {
+            continue; // the target was already resolved above
+        }
+        let Some(ancestor) = pool.dataset(obj) else {
+            continue;
+        };
+        if let Some(value) = level_value(&ancestor.props, name) {
+            return Ok(Some((
+                value,
+                DslPropSource::Inherited,
+                Some(ancestor.name.clone()),
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// A bounds-checked little-endian reader over a byte slice.
 struct Reader<'a> {
     buf: &'a [u8],
@@ -1344,6 +1493,82 @@ mod tests {
         assert_eq!(
             p.get("compression").unwrap(),
             DslPropValue::Str("off".into())
+        );
+    }
+
+    #[test]
+    fn user_prop_name_validation() {
+        // C `zfs_prop_user`: every char `zprop_valid_char` AND a `:` present.
+        assert!(user_prop_valid("com.sun:test"));
+        assert!(user_prop_valid("a:b:c"));
+        assert!(user_prop_valid("x-_.:y"));
+        // No colon → not a user property (C: `invalid property`).
+        assert!(!user_prop_valid("com.sun.test"));
+        assert!(!user_prop_valid(""));
+        // Uppercase / out-of-set chars (C `zprop_valid_char`) → invalid even
+        // with a colon.
+        assert!(!user_prop_valid("com.sun:Test"));
+        assert!(!user_prop_valid("com/sun:test"));
+        // Length gate (C `ZAP_MAXNAMELEN`): 255 ok, 256 too long.
+        let name_255 = format!("a{}:x", "b".repeat(252));
+        let name_256 = format!("a{}:x", "b".repeat(253));
+        assert_eq!(name_255.len(), 255);
+        assert_eq!(name_256.len(), 256);
+        assert!(user_prop_valid(&name_255));
+        assert!(!user_prop_too_long(&name_255));
+        assert!(user_prop_valid(&name_256));
+        assert!(user_prop_too_long(&name_256));
+    }
+
+    #[test]
+    fn set_get_and_inherit_user_prop() {
+        let mut p = DslProps::new();
+        // A valid user property is stored `local` (C `zfs set com.sun:test=`).
+        p.set("com.sun:test", DslPropValue::Str("hello".into()))
+            .unwrap();
+        assert_eq!(
+            p.get("com.sun:test").unwrap(),
+            DslPropValue::Str("hello".into())
+        );
+        assert_eq!(
+            p.record("com.sun:test").expect("stored").source,
+            DslPropSource::Local
+        );
+        // C `zfs set` requires a string value for a user property.
+        assert_eq!(
+            p.set("com.sun:other", DslPropValue::Int(1)),
+            Err(Error::InvalidArgument)
+        );
+        // An unset user property has no record (the CLI/engine render `-`).
+        assert!(p.record("com.sun:unset").is_none());
+        // C `zfs inherit <userprop>`: drop the local value (no record after).
+        p.inherit("com.sun:test").unwrap();
+        assert!(p.record("com.sun:test").is_none());
+        // `inherit -S` likewise drops a user property's local value.
+        p.set("com.sun:test", DslPropValue::Str("again".into()))
+            .unwrap();
+        p.inherit_received("com.sun:test").unwrap();
+        assert!(p.record("com.sun:test").is_none());
+        // A no-colon / bad-char name is still `invalid property`.
+        assert_eq!(
+            p.set("com.sun.test", DslPropValue::Str("x".into())),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn user_prop_persists_through_serialization() {
+        let mut p = DslProps::new();
+        p.set("com.sun:test", DslPropValue::Str("hello".into()))
+            .unwrap();
+        let bytes = p.serialize();
+        let back = DslProps::deserialize(&bytes).unwrap();
+        assert_eq!(back.map, p.map);
+        assert_eq!(
+            back.record("com.sun:test")
+                .expect("user prop persisted")
+                .value,
+            DslPropValue::Str("hello".into())
         );
     }
 
@@ -1591,6 +1816,24 @@ mod tests {
         assert!(
             level_value(&r, "checksum").is_none(),
             "the inherit marker blocks the received value at the level"
+        );
+    }
+
+    #[test]
+    fn user_prop_names_lists_only_user_props() {
+        let mut p = DslProps::new();
+        p.set("compression", DslPropValue::Str("lz4".into()))
+            .unwrap();
+        p.set("com.sun:z", DslPropValue::Str("1".into())).unwrap();
+        p.set("com.aaa:x", DslPropValue::Str("2".into())).unwrap();
+        p.set_received("checksum", DslPropValue::Str("sha256".into()))
+            .unwrap();
+        p.set_hasrecvd();
+        let names: Vec<_> = p.user_prop_names().collect();
+        assert_eq!(
+            names,
+            vec!["com.aaa:x", "com.sun:z"],
+            "registry props and the $sentinel records are excluded"
         );
     }
 }
