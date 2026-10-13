@@ -16,9 +16,13 @@
 > gates pass. G1 (B→A destroy-after-C-destroy) is ✅ DONE (§3.8); G2 (mount/I/O
 > evidence) is harness-fixed, in-session re-validation pending (§3.9); G3 (A→B
 > write) has its **embedded-block branch implemented** (§3.7 — the live
-> `ofs create a2b/data2` `I/O error` root cause, 711 green), the full dnode
-> array-block write-back + id-hole-reuse parity (G4) remain.** `cargo test
-> -p oxidefs-zfs --lib` green (711). k4 matrix: 56 pass / 9 fail — see §4.
+> `ofs create a2b/data2` `I/O error` root cause, 711 green), with the full dnode
+> array-block write-back (G3.1) and object-free/destroy in C form (G3.2)
+> committed; **G4 (id-hole-reuse parity) is done** (§3.10 — the `next_free_id`
+> lowest-free scan seeds the import + the runtime allocator, proven by
+> `import_seeds_next_id_from_holes`). Only G2's in-session re-validation and
+> the deferred G5 notes remain.** `cargo test -p oxidefs-zfs --lib` green.
+> k4 matrix: see §4.
 
 **Phase goal / scope**
 - Make OxideFS's **space accounting and id allocation** a genuine C-compatible
@@ -526,6 +530,16 @@ ids from the pool-dir ZAP.
 **Verify:** C pool with holes (create 3 objects, destroy 1 middle one, export) →
 oxide `open_from_c_root` → next object id == the hole; cross-check with C's
 `zdb`-derived id map; unit test `import_seeds_next_id_from_holes`.
+**Status (2026-10-13): ✅ DONE (code + unit tests; the live-C `zdb` cross-check
+is folded into G2's in-session I/O re-validation).** The lowest-free scan
+`dmu_object_alloc` semantics are the shared primitive `dmu/space.rs::next_free_id`
+(5 tests: empty / contiguous-extend / lowest-hole / gap-below-first / lowest-of-
+several). `c_root_superblock` seeds `next_objset_id = next_free_id(&used_ids)`
+over the dnode-array `objects` registry (`dsl/pool.rs:5936`), and the runtime
+`Objset::next_object` reuses holes the same way (`dmu/objset.rs:706`) — so an
+imported pool with a hole at 2 re-seeds to 2, not `max + 1` (4). Proven by
+`import_seeds_next_id_from_holes` + `next_object_reuses_holes_left_by_freed_
+objects` (both green in the workspace suite).
 
 ### 3.11 G5 (P2, optional/deferred)
 - **Deferred / log space-map state:** C's pools carry `ms_unflushed_phys` + log
