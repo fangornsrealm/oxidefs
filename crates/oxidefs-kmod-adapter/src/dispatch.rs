@@ -950,7 +950,7 @@ mod tests {
         let (ctx, backend, _dir) = setup();
         create_test_pool(&ctx, &backend, "tank");
 
-        let (mut wire, mut buf) = make_wire("tank", 4096);
+        let (mut wire, buf) = make_wire("tank", 4096);
         dispatch(&ctx, &backend, ZFS_IOC_POOL_STATS, &mut wire, Txg::MINIMUM)
             .expect("stats should succeed");
 

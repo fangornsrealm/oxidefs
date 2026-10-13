@@ -329,7 +329,7 @@ mod tests {
         let vdev = make_raidz(1, 3);
         let mut children = Vec::new();
         for _ in 0..3 {
-            let mut c = crate::vdev::Vdev::new_disk("/dev/loop0", 1).unwrap();
+            let c = crate::vdev::Vdev::new_disk("/dev/loop0", 1).unwrap();
             c.set_state(VdevState::Healthy, VdevAux::None, 0);
             children.push(c);
         }
@@ -341,7 +341,7 @@ mod tests {
         let vdev = make_raidz(1, 3);
         let mut children = Vec::new();
         for i in 0..3 {
-            let mut c = crate::vdev::Vdev::new_disk("/dev/loop0", i as u64 + 1).unwrap();
+            let c = crate::vdev::Vdev::new_disk("/dev/loop0", i as u64 + 1).unwrap();
             c.set_state(
                 if i == 0 {
                     VdevState::Degraded
@@ -363,7 +363,7 @@ mod tests {
         let vdev = make_raidz(1, 3);
         let mut children = Vec::new();
         for i in 0..3 {
-            let mut c = crate::vdev::Vdev::new_disk("/dev/loop0", i as u64 + 1).unwrap();
+            let c = crate::vdev::Vdev::new_disk("/dev/loop0", i as u64 + 1).unwrap();
             c.set_state(
                 if i == 0 {
                     VdevState::Faulted
@@ -384,7 +384,7 @@ mod tests {
         let vdev = make_raidz(1, 3);
         let mut children = Vec::new();
         for i in 0..3 {
-            let mut c = crate::vdev::Vdev::new_disk("/dev/loop0", i as u64 + 1).unwrap();
+            let c = crate::vdev::Vdev::new_disk("/dev/loop0", i as u64 + 1).unwrap();
             c.set_state(
                 if i < 2 {
                     VdevState::Faulted
@@ -443,15 +443,15 @@ mod tests {
     fn min_asize_is_one_over_ncols() {
         // C formula: ceil(vdev_min_asize / ncols) in bytes.
         // 12 sectors over 3 cols -> 4 sectors.
-        let mut v = sized_raidz(1, 3, 9);
+        let v = sized_raidz(1, 3, 9);
         v.set_min_asize(12u64 << 9);
         assert_eq!(raidz_min_asize(&v), 4 << 9);
         // 15 sectors over 5 cols -> 3 sectors.
-        let mut v2 = sized_raidz(2, 5, 9);
+        let v2 = sized_raidz(2, 5, 9);
         v2.set_min_asize(15 << 9);
         assert_eq!(raidz_min_asize(&v2), 3 << 9);
         // Ceiling: 13 bytes over 3 cols -> ceil(13/3) == 5 bytes.
-        let mut v3 = sized_raidz(1, 3, 0);
+        let v3 = sized_raidz(1, 3, 0);
         v3.set_min_asize(13);
         assert_eq!(raidz_min_asize(&v3), 5);
     }

@@ -1039,7 +1039,7 @@ mod tests {
         // before any byte is made durable (C `dsl_dir_tempreserve_space`
         // pool-root branch → ENOSPC), and it reserves nothing.
         let mut sb = DmuSuperblock::new(VDEV); // the 8 MiB test pool
-        let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        let _dn = fresh_dnode(OBJ, DNODE_OFFSET);
         let mut tx = Tx::begin(OS, TXG, None);
         tx.hold_space(16 << 20); // over the 8 MiB pool
         assert!(tx.space_towrite() > sb.free_space() as i64);

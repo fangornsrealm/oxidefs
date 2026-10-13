@@ -5699,16 +5699,14 @@ mod tests {
         }];
         let ml_table = [ZSTD_seqSymbol::default()];
 
-        let seq = unsafe {
-            ZSTD_decodeSequence(
-                &mut seq_state,
-                ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
-                &ll_table,
-                &of_table,
-                &ml_table,
-                true,
-            )
-        };
+        let seq = ZSTD_decodeSequence(
+            &mut seq_state,
+            ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
+            &ll_table,
+            &of_table,
+            &ml_table,
+            true,
+        );
 
         assert_eq!(seq.offset, usize::MAX);
         assert_eq!(seq_state.prevOffset[0], usize::MAX);

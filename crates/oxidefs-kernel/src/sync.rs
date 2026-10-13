@@ -1037,7 +1037,7 @@ mod tests {
     fn mutex_recursive_lock_panics_instead_of_hanging() {
         let m = Mutex::new(0u8);
         let _guard = m.lock();
-        m.lock(); // panics: this thread already holds the lock
+        let _ = m.lock(); // panics: this thread already holds the lock
     }
 
     #[test]
