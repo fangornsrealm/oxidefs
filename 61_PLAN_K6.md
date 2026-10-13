@@ -431,14 +431,25 @@ Work items:
    argument`).  Unblocked when the ZPL on-disk layout converges (K8a
    class).
    Verified C-protocol pins (gate green, 2026-09-30):
-   * **X02**: a replicate-received head is *non-deterministically* "modified
-     since" its own snapshot (`dsl_dataset_modified_since_snap`,
-     `dsl_dataset.c:2940` — txg-dependent on the replicate receive), so a
-     delta onto it flaps `ETXTBSY`.  The deterministic protocol: write the
-     incremental data **before** the base send, then **`zfs rollback dst
-     dst@s1`** after the base receive (head coalesces onto the snapshot ⇒
-     the gate passes).  Clone-of-received-snap is a dead end (`ENODEV` — the
-     snapshot is not in the clone's own dir).
+   * **X02**: a `--replicate` receive lays the head and its from-snapshot
+     out as DISTINCT objsets (same content, different root objects), so
+     `dsl_dataset_modified_since_snap(dst, dst@s1)` (`dsl_dataset.c:2940`) —
+     whose meta-dnodes always differ — reduces to the txg ordering
+     `birth(head root block) > ds_creation_txg(dst@s1)`.  The replicate
+     receive writes the head, creates the snapshot, then re-writes the head;
+     whether that final write batches into the snapshot's txg (gate passes)
+     or a later one (gate fails `ETXTBSY`) depends on kernel txg batching,
+     sensitive to system I/O state (quiesced → PASS, busy → `ETXTBSY`). This
+     is a C-vs-C behavior (the zfs branch runs zero Rust), NOT a parity
+     divergence.  `zfs rollback dst dst@s1` does NOT fix it — after the
+     replicate receive the head is already at dst@s1's state, so the rollback
+     is a no-op that never unifies the two objsets — and a fresh pool alone
+     is insufficient (3/3 failures in the harness context).  The gate is
+     defeated by a dedicated fresh scratch pool (resets the pool's txg
+     accounting, the P07–P09 pattern) **plus a bounded retry** of the whole
+     setup on a fresh pool (≤5 attempts, `sync` + settle between) so it lands
+     on a clean txg-batching moment; a `sync` before `zfs unmount`
+     separately fixes the write-cache "pool or dataset is busy" race.
    * **X04**: the resume-send form in ZFS 2.4.4 is `zfs send -t <token>` —
      **no dataset argument** (the token identifies the source; `<token> <ds>`
      is "too many arguments").  The token comes from
