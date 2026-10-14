@@ -52,6 +52,16 @@
 #       failure, a "pool or dataset is busy" race). The shared $POOL is left
 #       untouched.
 #
+# ZFS-branch teardown busy race (the same class as S07's header note): the
+# two final `zfs destroy -r` steps unmount the dataset before freeing it, and
+# the kernel refuses that unmount with EBUSY — "cannot unmount '<mp>': pool or
+# dataset is busy" — when the pool is mid-txg (finalizing a receive, reaping a
+# deferred snapshot). That window is real here: the destroys run immediately
+# after the delta receive, inside the txg the receive just scheduled. The two
+# teardown destroys therefore use `x02_destroy_retry` (flush + blocking
+# `zpool sync` to quiesce, then retry up to 3 times on the pinned "is busy"
+# wording only — any other non-zero rc is a real error and fails immediately).
+#
 # The oxide branch is a same-backend delta round-trip (K6-13 slice 2): the head
 # itself is the receive target — its most-recent snapshot (@s1) is the delta's
 # anchor. The engine has no `dsl_dataset_modified_since_snap` gate to defeat
@@ -97,6 +107,34 @@ if [ "$BACKEND" = zfs ]; then
         fi
         XLO=""
         rm -f "$XDEV" 2>/dev/null || true
+    }
+    # ── busy-race-safe teardown destroy (see the header note) ──────────────
+    # `zfs destroy -r <fs>` unmounts the dataset before freeing it; the kernel
+    # refuses that unmount with EBUSY ("pool or dataset is busy") when the pool
+    # is mid-txg — finalizing a receive, reaping a deferred snapshot. Quiesce
+    # (flush + blocking `zpool sync`, which waits for the in-flight txg to
+    # complete) before each attempt, then destroy. Retry up to 3 times on the
+    # pinned "is busy" wording only; any other non-zero rc is a real error and
+    # fails immediately. (Same shape as S07's zfs_destroy_retry.)
+    x02_destroy_retry() { # desc destroy-args...
+        local desc="$1"; shift
+        local attempt
+        for attempt in 1 2 3; do
+            sync
+            run_cmd "${SUDO[@]}" zpool sync "$XTANK"
+            run_cmd "${SUDO[@]}" zfs destroy "$@"
+            if [ "$RC" -eq 0 ]; then
+                assert_rc 0 "$RC" "$desc"
+                return 0
+            fi
+            case "$ERR" in
+                *"is busy"*) ;;
+                *) fail "$desc: expected rc=0, got rc=$RC (stderr: $ERR)";;
+            esac
+            printf '  destroy refused (busy, attempt %d/3): %s\n' "$attempt" "$ERR"
+            sleep 1
+        done
+        fail "$desc: 3 attempts all refused (busy); last stderr: $ERR"
     }
     x02_on_exit() {
         x02_tear_down
@@ -212,10 +250,8 @@ if [ "$BACKEND" = zfs ]; then
     assert_eq "negative wording (C parity)" \
         "cannot receive incremental stream: destination '$XTANK/ifresh' does not exist" "$ERR"
 
-    run_cmd "${SUDO[@]}" zfs destroy -r "$CP"
-    assert_rc 0 "$RC" "destroy -r $CP (the @--head-- snapshots)"
-    run_cmd "${SUDO[@]}" zfs destroy -r "$DS"
-    assert_rc 0 "$RC" "destroy -r $DS (with its $SNAP)"
+    x02_destroy_retry "destroy -r $CP (the @--head-- snapshots)" -r "$CP"
+    x02_destroy_retry "destroy -r $DS (with its $SNAP)" -r "$DS"
 
 elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
