@@ -109,11 +109,12 @@ if [ "$BACKEND" = zfs ]; then
     # environment-sensitive C gate. `zfs receive -F` (below) removes the
     # ETXTBSY-gate dependence outright; a fresh pool resets the txg accounting
     # and isolates X02 from the harness $POOL; the settle (sync + wait)
-    # between attempts lets background ZFS activity quiesce. Retry the whole
-    # setup on a fresh pool, up to N attempts, as the safety net for
-    # environment failures the receive itself cannot avoid. Only the delta
-    # receive (the historical flaky step) is retried — a non-zero rc on any
-    # other step is a real error and fails immediately.
+    # between attempts lets background ZFS activity quiesce. This is the
+    # safety net for the environment-induced failures the receive itself
+    # cannot avoid: the whole setup (unmount → base receive → delta receive)
+    # is retried on a fresh pool, up to N attempts. A non-zero rc on a step
+    # that is NOT one of those (the `zfs send` steps, the state asserts
+    # below) is a real error and fails immediately.
     MAX_ATTEMPTS=5
     DELTA_OK=0
     for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
@@ -142,7 +143,11 @@ if [ "$BACKEND" = zfs ]; then
         # "pool or dataset is busy" (observed 1/8 under a tight loop).
         sync
         run_cmd "${SUDO[@]}" zfs unmount "$DS"
-        assert_rc 0 "$RC" "unmount before send"
+        if [ "$RC" -ne 0 ]; then
+            printf '  unmount busy (attempt %d/%d): %s\n' "$ATTEMPT" "$MAX_ATTEMPTS" "${ERR:-}"
+            x02_tear_down; sync; sleep 2; continue
+        fi
+        ok "unmount before send (rc=0)"
 
         # Step 1 — the replicate base stream (carries the from-snapshot, the
         # GUID anchor the receiver needs for the -i delta).
@@ -153,7 +158,11 @@ if [ "$BACKEND" = zfs ]; then
 
         OUT=$("${SUDO[@]}" zfs receive "$CP" < "$INIT" 2> "$WORK/err.txt")
         RC=$?; ERR="$(cat "$WORK/err.txt")"
-        assert_rc 0 "$RC" "receive the init stream into a fresh $CP"
+        if [ "$RC" -ne 0 ]; then
+            printf '  base receive refused (attempt %d/%d): %s\n' "$ATTEMPT" "$MAX_ATTEMPTS" "$ERR"
+            x02_tear_down; sync; sleep 2; continue
+        fi
+        ok "receive the init stream into a fresh $CP (rc=0)"
 
         # Step 2 — the `-i` delta (from-snapshot anchored; applies onto dst@s1).
         "${SUDO[@]}" zfs send -i "$SNAP" "$DS" > "$DELTA" 2> "$WORK/err.txt"
@@ -181,7 +190,7 @@ if [ "$BACKEND" = zfs ]; then
     done
     if [ "$DELTA_OK" != 1 ]; then
         x02_tear_down
-        fail "receive the delta into $CP: $MAX_ATTEMPTS fresh-pool attempts all refused (stderr: $ERR)"
+        fail "x02 setup/receive: $MAX_ATTEMPTS fresh-pool attempts all failed (last error: ${ERR:-unknown})"
     fi
 
     # State (not just rc): the delta applied AND the base survived — this
