@@ -14,49 +14,43 @@
 #      (a non-matching GUID would silently no-op: rc 0, 0 bytes received).
 #
 # WHY a DEDICATED FRESH SCRATCH POOL + BOUNDED RETRY (not the shared $POOL):
-#   An incremental receive is refused with ETXTBSY ("destination has been
-#   modified since most recent snapshot") when `dsl_dataset_modified_since_snap
-#   (dst, dst@s1)` is true (module/zfs/dsl_dataset.c:2940). That test is true
-#   when the target head's root-block *birth* txg > the from-snapshot's
-#   `ds_creation_txg` *and* the two objsets' meta-dnodes differ. A
-#   `--replicate` receive lays the head and its from-snapshot out as DISTINCT
-#   objsets (same content, different root objects), so the meta-dnode
-#   comparison always differs and the gate reduces to the txg ordering,
-#   `birth(head) > creation(dst@s1)`.
-#   The replicate receive creates the head, then its from-snapshot, then
-#   re-writes the head to the stream's to-state. Whether that final head write
-#   lands in the *same* txg as the snapshot creation (gate passes: birth ==
-#   creation) or a *later* txg (gate fails: birth > creation) depends on how
-#   the kernel batches those transactions — a live system that has been busy
-#   (background sync / ARC / the harness's prior D/S/X activity on the shared
-#   pool) splits them across txgs → ETXTBSY; a quiesced system batches them →
-#   the gate passes. Empirically: 28/28 clean-system passes, but 3/3 failures
-#   in the harness context (`run.sh --backend=zfs`) and a 100 % failure once
-#   the system is dirty.
-#   A `zfs rollback dst dst@s1` does NOT fix it: after the replicate receive
-#   the head is already *at* dst@s1's state, so the rollback is a no-op and
-#   never unifies the two objsets (the meta-dnode comparison still differs).
-#   The flake is C-vs-C (the zfs branch runs zero Rust) and is NOT a parity
-#   regression — it is this C build's txg-batching sensitivity to system
-#   activity.
-#   The fix (three layers, strongest first):
-#   (1) PIN THE SYNC-THREAD CADENCE — raise the zfs_txg_timeout module
-#       parameter (global, root-writable) to 60s for the duration of this
-#       test and restore the original value on exit. The pool sync thread
-#       fires on that cadence (module/zfs/txg.c:533: `timeout =
-#       zfs_txg_timeout * hz`) and is the agent that splits the replicate
-#       receive's sub-transactions across txgs. With a 60s window — far
-#       longer than this test runs — the receive's transactions
-#       deterministically batch into one txg (birth(head) == creation of
-#       dst@s1, the gate passes) instead of depending on how busy the
-#       system is. This converts the flake from "depends on system
-#       activity" to "cannot fire in-window".
+#   The flaky step is the incremental (delta) receive into the existing
+#   target. C's incremental receive checks
+#   `dsl_dataset_modified_since_snap(dst, dst@s1)`
+#   (module/zfs/dsl_dataset.c:2940) and refuses with ETXTBSY ("destination
+#   has been modified since most recent snapshot") when it is true. That gate
+#   is true when the target head's root-block *birth* txg is greater than the
+#   from-snapshot's `ds_creation_txg` AND the two objsets' meta-dnodes
+#   (object 0) differ — or either objset fails to open. It is C-vs-C (the zfs
+#   branch runs zero Rust) and NOT a parity regression: this C build's
+#   incremental-receive is sensitive to system activity, so a quiesced system
+#   passes while a busy/dirty one (the harness context) has historically
+#   flaked (the exact refusal wording was never captured — see the note in
+#   61_PLAN_K6.md §2.9).
+#   Note: an earlier diagnosis held that the replicate receive lays the head
+#   and its from-snapshot out as DISTINCT objsets so the meta-dnode compare
+#   always differs. That is contradicted by live inspection: the received
+#   target and its anchor share one objset (identical root block / object 0),
+#   so the meta-dnode compare is a no-op here and the gate reduces to the
+#   birth ordering plus a transient open failure under load.
+#   The fix (in order of strength):
+#   (1) `zfs receive -F` on the delta receive — the C `drc_force` path
+#       (module/zfs/dmu_recv.c) skips the `dsl_dataset_modified_since_snap`
+#       gate entirely, so the receive is no longer subject to the ETXTBSY
+#       refusal. Deterministic and local (no global state). It is a no-op in
+#       the passing case (the delta still applies onto the anchor), and it is
+#       safe here because the target is never modified after the anchor
+#       snapshot — the state asserts below (md5) would catch any
+#       mis-application. This supersedes the previous global
+#       zfs_txg_timeout sysctl pin, which was invasive and targeted a
+#       mechanism now bypassed outright.
 #   (2) DEDICATED FRESH POOL (like P07–P09) — resets the pool's txg
 #       accounting and isolates X02 from the harness $POOL's activity.
 #   (3) BOUNDED RETRY of the whole setup on a fresh pool (≤N attempts,
-#       sync + settle between) — the safety net for *forced* syncs the
-#       tunable does not cover (a global sync(2) from another process,
-#       memory-pressure syncs). The shared $POOL is left untouched.
+#       sync + settle between) — the safety net for environment-induced
+#       failures the receive itself cannot avoid (a memory-pressure open
+#       failure, a "pool or dataset is busy" race). The shared $POOL is left
+#       untouched.
 #
 # The oxide branch is a same-backend delta round-trip (K6-13 slice 2): the head
 # itself is the receive target — its most-recent snapshot (@s1) is the delta's
@@ -80,33 +74,6 @@ if [ "$BACKEND" = zfs ]; then
     MP="$ALTROOT/$DS"
     MP_COPY="$ALTROOT/$CP"
 
-    # ── pin the sync-thread cadence (the C txg-batching flake, header note) ─
-    # The pool sync thread fires every zfs_txg_timeout seconds (txg.c:533);
-    # a firing between the replicate receive's sub-transactions is what
-    # splits them across txgs and arms the ETXTBSY gate. Raise the (global,
-    # root-only) module parameter for the duration of this test so the
-    # periodic sync cannot fire inside the critical window, restore the
-    # original value on exit. The bounded retry (below) remains the safety
-    # net for *forced* syncs this tunable does not cover (global sync(2),
-    # memory pressure). Degrades gracefully (retry-only) when the parameter
-    # is absent or not writable.
-    X02_TXG_FILE="/sys/module/zfs/parameters/zfs_txg_timeout"
-    X02_TXG_ORIG=""
-    x02_restore_txg_timeout() {
-        if [ -n "$X02_TXG_ORIG" ]; then
-            "${SUDO[@]}" sh -c "echo $X02_TXG_ORIG > $X02_TXG_FILE" 2>/dev/null || true
-        fi
-        X02_TXG_ORIG=""
-    }
-    X02_TXG_WAS="$(cat "$X02_TXG_FILE" 2>/dev/null)"
-    case "$X02_TXG_WAS" in ''|*[!0-9]*) X02_TXG_WAS="" ;; esac
-    if [ -n "$X02_TXG_WAS" ] &&
-        "${SUDO[@]}" sh -c "echo 60 > $X02_TXG_FILE" 2>/dev/null &&
-        [ "$(cat "$X02_TXG_FILE" 2>/dev/null)" = 60 ]; then
-        X02_TXG_ORIG="$X02_TXG_WAS"
-        printf '  [x02 zfs_txg_timeout pinned to 60s (was %ss) for this test; restored on exit]\n' "$X02_TXG_WAS"
-    fi
-
     x02_tear_down() {
         "${SUDO[@]}" zfs destroy -r "$XTANK" 2>/dev/null || true
         "${SUDO[@]}" zpool destroy "$XTANK" 2>/dev/null || true
@@ -115,21 +82,21 @@ if [ "$BACKEND" = zfs ]; then
         rm -f "$XDEV" 2>/dev/null || true
     }
     x02_on_exit() {
-        x02_restore_txg_timeout
         x02_tear_down
     }
     trap x02_on_exit EXIT
 
     printf 'X02 [zfs]\n'
 
-    # The C txg-batching flake (header note) is per-receive and
-    # environment-sensitive. The sync-thread cadence is pinned above (the
-    # deterministic control) and a fresh pool resets the txg accounting; the
-    # settle (sync + wait) between attempts lets background ZFS activity
-    # quiesce. Retry the whole setup on a fresh pool, up to N attempts —
-    # the safety net for forced syncs outside our control. Only the delta
-    # receive (the known flaky gate) is retried — a non-zero rc on any other
-    # step is a real error and fails immediately.
+    # The delta receive (header note) is the historical flaky step: an
+    # environment-sensitive C gate. `zfs receive -F` (below) removes the
+    # ETXTBSY-gate dependence outright; a fresh pool resets the txg accounting
+    # and isolates X02 from the harness $POOL; the settle (sync + wait)
+    # between attempts lets background ZFS activity quiesce. Retry the whole
+    # setup on a fresh pool, up to N attempts, as the safety net for
+    # environment failures the receive itself cannot avoid. Only the delta
+    # receive (the historical flaky step) is retried — a non-zero rc on any
+    # other step is a real error and fails immediately.
     MAX_ATTEMPTS=5
     DELTA_OK=0
     for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
@@ -177,9 +144,12 @@ if [ "$BACKEND" = zfs ]; then
         assert_rc 0 "$RC" "send -i $SNAP $DS > delta stream"
         [ -s "$DELTA" ] || fail "incremental send produced an empty stream"
 
-        # The delta receive is the flaky gate (ETXTBSY). On refusal, tear down
-        # and retry on a fresh pool (below).
-        if "${SUDO[@]}" zfs receive "$CP" < "$DELTA" 2> "$WORK/err.txt"; then
+        # The delta receive is the historical flaky step. `-F` (drc_force)
+        # deterministically skips C's `dsl_dataset_modified_since_snap`
+        # ETXTBSY gate (module/zfs/dmu_recv.c); it is a no-op in the passing
+        # case and the state asserts below would catch any mis-application.
+        # On any other refusal, tear down and retry on a fresh pool (below).
+        if "${SUDO[@]}" zfs receive -F "$CP" < "$DELTA" 2> "$WORK/err.txt"; then
             ok "receive the delta into $CP (attempt $ATTEMPT)"
             DELTA_OK=1
             break

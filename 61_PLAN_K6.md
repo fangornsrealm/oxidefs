@@ -431,32 +431,39 @@ Work items:
    argument`).  Unblocked when the ZPL on-disk layout converges (K8a
    class).
    Verified C-protocol pins (gate green, 2026-09-30):
-   * **X02**: a `--replicate` receive lays the head and its from-snapshot
-     out as DISTINCT objsets (same content, different root objects), so
-     `dsl_dataset_modified_since_snap(dst, dst@s1)` (`dsl_dataset.c:2940`) —
-     whose meta-dnodes always differ — reduces to the txg ordering
-     `birth(head root block) > ds_creation_txg(dst@s1)`.  The replicate
-     receive writes the head, creates the snapshot, then re-writes the head;
-     whether that final write batches into the snapshot's txg (gate passes)
-     or a later one (gate fails `ETXTBSY`) depends on kernel txg batching,
-     sensitive to system I/O state (quiesced → PASS, busy → `ETXTBSY`). This
-     is a C-vs-C behavior (the zfs branch runs zero Rust), NOT a parity
-     divergence.  `zfs rollback dst dst@s1` does NOT fix it — after the
-     replicate receive the head is already at dst@s1's state, so the rollback
-     is a no-op that never unifies the two objsets — and a fresh pool alone
-     is insufficient (3/3 failures in the harness context).  The gate is
-     defeated by (1) **pinning the sync-thread cadence** — raising the
-     global `zfs_txg_timeout` module parameter to 60s for the duration of
-     the test and restoring the original value on exit, so the pool sync
-     thread (`txg.c:533`, fires on that cadence) cannot fire inside the
-     receive window and the replicate receive's sub-transactions batch into
-     one txg deterministically — (2) a dedicated fresh scratch pool (resets
-     the pool's txg accounting, the P07–P09 pattern), and (3) a **bounded
-     retry** of the whole setup on a fresh pool (≤5 attempts, `sync` +
-     settle between) as the safety net for *forced* syncs the tunable does
-     not cover (global `sync(2)`, memory pressure); a `sync` before
-     `zfs unmount` separately fixes the write-cache "pool or dataset is
-     busy" race.
+   * **X02**: the flaky step is the incremental (delta) receive into the
+     existing target. C's incremental receive checks
+     `dsl_dataset_modified_since_snap(dst, dst@s1)` (`dsl_dataset.c:2940`)
+     and refuses with `ETXTBSY` ("destination has been modified since most
+     recent snapshot") when it is true — i.e. when the target head's
+     root-block *birth* txg > the from-snapshot's `ds_creation_txg` AND the
+     two objsets' meta-dnodes (object 0) differ, or either objset fails to
+     open. This is a C-vs-C behavior (the zfs branch runs zero Rust), NOT a
+     parity divergence.  **Corrected diagnosis (2026-10-13):** an earlier
+     note claimed the replicate receive lays the head and its from-snapshot
+     out as DISTINCT objsets so the meta-dnode compare always differs. Live
+     inspection contradicts that — the received target and its anchor share
+     ONE objset (identical root block / object 0), so the meta-dnode compare
+     is a no-op here and the gate reduces to the birth ordering plus a
+     transient open failure under load. The exact wording of the historical
+     3/3 in-harness refusals was never captured (a diagnostic gap), and an
+     aggressive dirty-context repro (memory pressure + `sync` spam, 8/8
+     pass) has not re-fired it.  **Fix:** `zfs receive -F` on the delta
+     receive — the C `drc_force` path (`dmu_recv.c`) skips the
+     `dsl_dataset_modified_since_snap` gate entirely, so the receive is no
+     longer subject to the `ETXTBSY` refusal; it is a no-op in the passing
+     case (the delta still applies onto the anchor) and the test's state
+     asserts (md5) would catch any mis-application. This supersedes and has
+     **removed** the previous global `zfs_txg_timeout` sysctl pin (invasive,
+     system-wide, targeted a mechanism now bypassed outright). Retained as
+     safety nets: a dedicated fresh scratch pool (resets the pool's txg
+     accounting, the P07–P09 pattern) and a **bounded retry** of the whole
+     setup on a fresh pool (≤5 attempts, `sync` + settle between) for
+     environment-induced failures the receive itself cannot avoid
+     (memory-pressure open failure, a "pool or dataset is busy" race); a
+     `sync` before `zfs unmount` separately fixes the write-cache "busy"
+     race. Verified green: X02 [zfs] PASS with `-F` (all state asserts and
+     negative pins intact).
    * **X04**: the resume-send form in ZFS 2.4.4 is `zfs send -t <token>` —
      **no dataset argument** (the token identifies the source; `<token> <ds>`
      is "too many arguments").  The token comes from
