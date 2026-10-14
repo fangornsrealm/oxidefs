@@ -51,6 +51,7 @@ use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{MockExecutor, Zio, ZioExecutor};
 use crate::resume::ResumeToken;
+use crate::sa::{SaHandle, SaOs};
 use crate::zap::{Zap, ZapIo};
 use crate::zil::abi::{
     Lr, LrCreate, LrLink, LrRemove, LrRename, LrSetattr, LrTruncate, LrWrite, WrState, TX_CREATE,
@@ -200,6 +201,39 @@ struct Inner {
     /// datasets (unit-test datasets, the CLI write path without a DSL
     /// pool) — the ZPL data plane is unchanged either way.
     space_sink: Option<Arc<dyn SpaceSink>>,
+    /// The znode storage layout (K9 G3.3 I2): which on-disk form the
+    /// engine's reads translate from (and, today, whether mutations are
+    /// allowed at all — see [`Self::require_zfsfs_layout`]).
+    layout: Layout,
+}
+
+/// The znode storage layout of a mounted dataset (K9 G3.3 I2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// The zfsfs-native layout: the znode table in object 1 (block `zoid` =
+    /// one [`ZnodeRecord`]), a directory's child ZAP at object `zoid`, the
+    /// `ZfsHeader` in object 3, and the ZIL.
+    Zfsfs,
+    /// The C ZPL layout: each znode is a **dnode** (its `zoid`'s bonus is
+    /// the 264-byte legacy ZPL SA bonus, the C `znode_phys_t`-equivalent), a
+    /// directory's child ZAP is a **separate object** (the dnode's data-0
+    /// blkptr names it, C `dmu_set_object`), file data is the dnode's own
+    /// block map — and there is **no** zfsfs header object or ZIL.
+    C,
+}
+
+impl Layout {
+    /// Mutation gate (K9 G3.3 I2): a `C`-layout mount is **read-only** until
+    /// I3 lands the C znode write translation — mutating through the native
+    /// path would allocate object 1 / object 3 (both **reserved** in a C ZPL
+    /// objset) and write zfsfs-native records a C reader can't decode, so
+    /// refuse explicitly instead of corrupting.
+    fn require_zfsfs_layout(self) -> OxideResult<()> {
+        if self == Layout::C {
+            return Err(Error::NotSupported);
+        }
+        Ok(())
+    }
 }
 
 /// An in-memory znode: the zoid plus the cached object-1 record (C
@@ -317,6 +351,7 @@ impl Zfs {
                 shared,
                 blocksize,
                 space_sink: None,
+                layout: Layout::Zfsfs,
             },
         })
     }
@@ -325,6 +360,11 @@ impl Zfs {
     /// the superblock + header, restore the ZIL from the header, and
     /// **crash-replay** any un-replayed intent-log records (idempotently)
     /// before crash-cleaning the stale log space.
+    ///
+    /// This is the **standalone-vdev** special case: the superblock is read
+    /// from the device and the dataset is the pool's first objset (`os_id =
+    /// 1`). Mounting over an *already-loaded* pool superblock and an
+    /// arbitrary dataset objset id is [`Zfs::mount_objset`].
     ///
     /// # Errors
     ///
@@ -337,9 +377,107 @@ impl Zfs {
         exec: impl ZioExecutor + Send + Sync + 'static,
         txg: Txg,
     ) -> OxideResult<Zfs> {
-        let os_id: u64 = 1;
+        let sb = read_superblock(&exec, txg)?;
+        Self::mount_core(arc, exec, sb, 1, txg)
+    }
+
+    /// Open (mount) a dataset over an **already-loaded** pool superblock `sb`
+    /// and an **arbitrary** objset id `os_id` (C `dmu_objset_open`): the
+    /// **in-pool** path, where the pool's superblock is provided and the
+    /// dataset is one of many objsets (its `dsobj`) rather than the
+    /// standalone-vdev special case (`Zfs::mount`, objset 1 over a freshly-
+    /// read superblock).
+    ///
+    /// The superblock is not re-read from the device: it is taken by value
+    /// from the caller (the DSL layer's already-loaded pool superblock).
+    ///
+    /// # Errors
+    ///
+    /// As [`Zfs::mount`], plus:
+    ///
+    /// - [`Error::NotFound`] — no objset with `os_id` in `sb`.
+    pub fn mount_objset(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        sb: DmuSuperblock,
+        os_id: u64,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        Self::mount_core(arc, exec, sb, os_id, txg)
+    }
+
+    /// Open (mount) a **C-layout ZPL** dataset over an **already-loaded** pool
+    /// superblock `sb` and objset id `os_id` (K9 G3.3 I2): the A→B in-pool
+    /// read path, where the dataset's znodes are C dnodes (bonus = the 264-
+    /// byte legacy ZPL SA bonus, dir child ZAPs at separate objects named by
+    /// the dnode's data-0 blkptr) rather than the zfsfs-native object map.
+    ///
+    /// A C dataset has **no** zfsfs header object (object 3) and **no** ZIL —
+    /// so unlike [`Self::mount_core`] this performs no header / ZIL I/O and
+    /// no replay: the `ZfsHeader` / `Zilog` fields are dummies, unused by the
+    /// C read path (`getattr` / `znode` / `readdir` / `lookup` / `read`).
+    /// The mount is **read-only**: the mutation entry points refuse with
+    /// [`Error::NotSupported`] until I3 lands the C znode write translation.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no objset with `os_id` in `sb`.
+    pub fn mount_c(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        sb: DmuSuperblock,
+        os_id: u64,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        // Verify the objset exists (the open also loads the dnode registry);
+        // no header / ZIL I/O (a C dataset carries neither).
+        let sb = {
+            let mut os = Objset::open(sb, &arc, os_id, txg, &exec)?;
+            os.close()
+        };
         let blocksize = ZFS_DATASET_BLOCKSIZE;
-        let mut sb = read_superblock(&exec, txg)?;
+        let shared = Arc::new(Shared {
+            arc,
+            exec: Arc::new(ErasedExecutor::new(exec)),
+            os_id,
+            blocksize,
+            vdev_size: sb.vdev_size,
+        });
+        Ok(Zfs {
+            inner: Inner {
+                sb,
+                os_id,
+                // Dummies: a C dataset has no header object / ZIL; the C
+                // read path never touches these (the mutation gate refuses
+                // before any ZIL / header write could happen).
+                header: ZfsHeader::new(1, ZFS_FIRST_ZOID),
+                zil: Zilog::new(os_id, blocksize),
+                shared,
+                blocksize,
+                space_sink: None,
+                layout: Layout::C,
+            },
+        })
+    }
+
+    /// The shared open path for both [`Zfs::mount`] and [`Zfs::mount_objset`]:
+    /// load the header + ZIL from an already-loaded superblock `sb` for objset
+    /// `os_id`, crash-replay any un-replayed intent-log records (idempotently)
+    /// before crash-cleaning the stale log space, and persist the
+    /// (crash-cleaned) header + superblock so the durable state reflects the
+    /// replay.
+    ///
+    /// `exec` is borrowed for the header read, then moved into the (erased) I/O
+    /// context; all borrows complete before the move.
+    fn mount_core(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        sb: DmuSuperblock,
+        os_id: u64,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        let blocksize = ZFS_DATASET_BLOCKSIZE;
+        let mut sb = sb;
 
         // The header (object 3, block 0).
         let mut os = Objset::open(sb.clone(), &arc, os_id, txg, &exec)?;
@@ -377,6 +515,7 @@ impl Zfs {
             shared,
             blocksize,
             space_sink: None,
+            layout: Layout::Zfsfs,
         };
         let mut zfs = Zfs { inner };
         // Persist the (crash-cleaned) header + superblock so the durable
@@ -2567,6 +2706,37 @@ mod tests {
         let zfs2 = reopen(&mem);
         let st2 = zfs2.getattr(ZFS_ROOT_OBJECT, TXG).unwrap();
         assert_eq!(st2.st_mode & S_IFMT, S_IFDIR);
+    }
+
+    #[test]
+    fn init_then_mount_objset_over_provided_sb_roundtrip() {
+        // I1 (K9 G3.3): the "mount over a provided `(sb, os_id)`" mechanism the
+        // in-pool path depends on. `Zfs::init` creates the dataset and `close()`
+        // hands back the pool superblock; `Zfs::mount_objset` re-opens the
+        // dataset over that *provided* superblock + objset id (here objset 1,
+        // the standalone-vdev case) on a *second* executor over the same
+        // shared device, without re-reading the superblock from the vdev.
+        let mem = fresh_mem();
+        let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+        let mut zfs = make_fs(mem.clone());
+        let root = ZFS_ROOT_OBJECT;
+        let zoid = zfs.create(root, b"objset", TXG, 100, 0, 0, 0o644).unwrap();
+        zfs.write(zoid, 0, &data, TXG, 200).unwrap();
+        // Hand-off: close gives back the pool superblock (the provided `sb`).
+        let sb = zfs.close();
+
+        // Re-open over the *provided* superblock + objset id (objset 1), a
+        // second executor over the same shared device.
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+        let zfs2 = Zfs::mount_objset(arc, exec, sb, 1, TXG).unwrap();
+        let zoid2 = zfs2.lookup(root, b"objset", TXG).unwrap();
+        assert_eq!(zoid2, zoid);
+        let got = zfs2.read(zoid2, 0, 4096, TXG).unwrap();
+        assert_eq!(got, data);
+        let st = zfs2.getattr(zoid2, TXG).unwrap();
+        assert_eq!(st.st_size, 4096);
+        assert_eq!(st.st_mode & S_IFMT, S_IFREG);
     }
 
     #[test]

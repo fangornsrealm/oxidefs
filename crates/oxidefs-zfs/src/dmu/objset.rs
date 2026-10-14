@@ -841,6 +841,43 @@ impl Objset {
         self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
     }
 
+    /// Sync a loaded dnode's in-memory block map into its 512-byte record
+    /// and persist it (C `dnode_sync` + the record commit):
+    /// serialize the block map (the top-level blkptrs into the dnode tail;
+    /// the `dirty` interior blocks re-written first) and then write the
+    /// record + superblock in the crash-consistent order.
+    ///
+    /// The seam for mutations that touch the block map **directly** —
+    /// [`crate::dmu::dnode::Dnode::set_block`] with an object-pointer blkptr
+    /// (the C `dmu_set_object` form: a dnode's data-0 slot naming another
+    /// object, as a C ZPL dir znode names its child ZAP) — rather than
+    /// through [`Self::write`] (which syncs the dnode on its own).
+    /// The named blocks / objects must already be durable (an object pointer
+    /// names an existing object; a data block was written first).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the dnode is not loaded in this objset;
+    /// - [`Error::NotSupported`] — the block tree exceeds the level limit;
+    /// - [`Error::NoSpaceLeft`] — the pool is full for a record / interior
+    ///   block;
+    /// - the mapped ZIO error on a write failure.
+    pub fn sync_dnode(
+        &mut self,
+        objid: u64,
+        dirty: &BTreeSet<(u64, u64)>,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let dn = self.dnodes.get(&objid).cloned().ok_or(Error::NotFound)?;
+        dn.dnode_sync(dirty, &mut self.sb, arc, txg, executor)?;
+        self.refresh_used();
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
+    }
+
     // -- statistics (C `dmu_objset_stats`) -------------------------------
 
     /// The objset's statistics (C `dmu_objset_stats`), mostly defaults for the
