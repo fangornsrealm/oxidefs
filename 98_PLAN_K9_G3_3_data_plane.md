@@ -17,7 +17,8 @@ opool import a2b → ofs create a2b/data2 → ofs fs write a2b/data2 <path> -d <
 Today the data plane drives the `Zfs` engine over a **standalone vdev**
 (`<root>/fs/<name>.vdev`) with the **zfsfs-native object map** — invisible to C on an imported
 pool. **G3.1** (dnode-array write-back) + **G3.2** (free/destroy in C form) are ✅ landed;
-**G3.3 (data-plane wiring) + the k4 A→B write gate remain.**
+**G3.3's engine side (I1–I3: mount-over-objset + C read/write translation) is ✅ landed** — what
+remains is the oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing + the k4 A→B live gate (I4).
 
 ## 1. Verified current architecture (read, not assumed)
 
@@ -50,9 +51,9 @@ pool. **G3.1** (dnode-array write-back) + **G3.2** (free/destroy in C form) are 
 
 ## 2. The gap (precisely, two parts)
 
-> Status 2026-10-14: **part 1 is closed** (I1 — `mount_core` / `mount_objset` landed green, see §3)
-> and **I2 (C znode read translation) is closed** (see §3). What remains is I3 (write
-> translation) + I4 (the live A→B gate).
+> Status 2026-10-14: **I1, I2, and I3 are closed** (I1 — `mount_core` / `mount_objset`; I2 — C znode
+> read translation; I3 — C znode write translation; see §3). What remains is I4 (the live A→B gate)
+> + the oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing to drive it from the front-end.
 
 1. **Mount-over-objset (bounded, self-contained).** `Zfs` can only be constructed over a standalone
    vdev (its `mount` reads a fresh superblock; its `init` creates a fresh objset). It cannot be
@@ -125,8 +126,8 @@ integration is the follow-up — see §8.
   `set_projid` / `set_*_quota` / `set_*_objquota` / `set_dataset_quota` / `fsync` / `sync` /
   `recv`) returns `Error::NotSupported` on `Layout::C` (helper `require_zfsfs_layout`, called at
   the entry of each). Prevents silently writing native-layout records into a C dataset (object 1
-  / object 3 are reserved in C ZPL — a mutation would allocate and corrupt them). I3 lands the
-  write translation and removes the guard.
+  / object 3 are reserved in C ZPL — a mutation would allocate and corrupt them). I3 has landed the write translation and lifted the guard off the 9 core
+  mutations (kept only on `set_projid`, the five `set_*` quota/objquota setters, and `recv`).
 - **Fixture + test** (`zfsfs` test module, `MockExecutor`) — **landed as
   `c_layout_read_translation_and_mutation_gate`**: build a C-layout dataset via the DMU API —
   obj 2 = dir znode (`create_object(2, DBLKSZ, ot::ZNODE, ot::ZNODE, <264-B legacy bonus>, …)`
@@ -139,7 +140,7 @@ integration is the follow-up — see §8.
 - **Verify:** `cargo test -p oxidefs-zfs --lib` 1192 pass (new test + full suite);
   `cargo test -p oxidefs-fuse` green (223 lib + 8 + 1 doc); `cargo check` zero warnings.
 
-**I3 — C znode write translation.** *(large — the K8a-class core)*
+**I3 — C znode write translation.** ✅ **DONE** (2026-10-14, green: `cargo test -p oxidefs-zfs --lib` 1193 pass, `cargo test -p oxidefs-fuse` green, zero warnings). The 9 core mutations (`create` / `mkdir` / `unlink` / `rmdir` / `rename` / `link` / `write` / `truncate` / `setattr`) translate to C dnode + 264-B legacy ZPL SA bonus + ZAP child-map writes through the DMU `Objset`; the `require_zfsfs_layout` guard is lifted off them (kept only on `set_projid`, the five `set_*` quota/objquota setters, and `recv`); zoid alloc is `Objset::next_object()`; record writes go through `write_c_znode_record` (`set_bonus` if the object exists, else `create_object` with a 264-B bonus); `commit_op` / `fsync` / `sync` are no-ops on `Layout::C` (every `Objset` mutation already persists the superblock — C is write-through, no ZIL). The oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing is the follow-up — see §8.
 - Translate zfsfs mutations (`create` / `mkdir` / `write` / `truncate` / `setattr` / `rename` /
   `remove`) into C dnode + SA bonus + ZAP child-map writes through the DMU `Objset`; let
   `assemble_data_root` (G3.1) pack them into the C dnode array at `sync`.

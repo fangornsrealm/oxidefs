@@ -39,6 +39,7 @@ use oxidefs_kernel::fdio::FdIo;
 use oxidefs_kernel::sync::{Arc, Weak};
 
 use crate::arc::ArcCache;
+use crate::dmu::dnode::ot;
 use crate::dmu::objset::Objset;
 use crate::dmu::sendrecv::{
     recv_into, send_full, RecvBegin, SendBegin, StreamReader, StreamWriter,
@@ -51,7 +52,7 @@ use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{MockExecutor, Zio, ZioExecutor};
 use crate::resume::ResumeToken;
-use crate::sa::{SaHandle, SaOs};
+use crate::sa::{SaHandle, SaOs, SA_LEGACY_ZPL_BONUSLEN};
 use crate::zap::{Zap, ZapIo};
 use crate::zil::abi::{
     Lr, LrCreate, LrLink, LrRemove, LrRename, LrSetattr, LrTruncate, LrWrite, WrState, TX_CREATE,
@@ -201,9 +202,13 @@ struct Inner {
     /// datasets (unit-test datasets, the CLI write path without a DSL
     /// pool) — the ZPL data plane is unchanged either way.
     space_sink: Option<Arc<dyn SpaceSink>>,
-    /// The znode storage layout (K9 G3.3 I2): which on-disk form the
-    /// engine's reads translate from (and, today, whether mutations are
-    /// allowed at all — see [`Self::require_zfsfs_layout`]).
+    /// The znode storage layout (K9 G3.3): which on-disk form the engine
+    /// translates reads from *and* writes to — the zfsfs object-1 table +
+    /// ZIL, or a C dnode's 264-byte legacy ZPL bonus. The core create /
+    /// mkdir / unlink / rmdir / rename / link / write / truncate / setattr
+    /// mutations are layout-aware (I3) and run on both; the quota / projid /
+    /// receive operations (which read the zfsfs object-1 table) stay
+    /// zfsfs-only — see [`Self::require_zfsfs_layout`].
     layout: Layout,
 }
 
@@ -225,11 +230,12 @@ enum Layout {
 }
 
 impl Layout {
-    /// Mutation gate (K9 G3.3 I2): a `C`-layout mount is **read-only** until
-    /// I3 lands the C znode write translation — mutating through the native
-    /// path would allocate object 1 / object 3 (both **reserved** in a C ZPL
-    /// objset) and write zfsfs-native records a C reader can't decode, so
-    /// refuse explicitly instead of corrupting.
+    /// Mutation gate (K9 G3.3): the zfsfs-table-backed operations — the
+    /// quota / projid setters and `recv` — read the object-1 znode table,
+    /// which a C ZPL objset does not have (objects 1 / 3 are reserved there),
+    /// so refuse them on a C mount explicitly instead of corrupting. The
+    /// core create / mkdir / unlink / rmdir / rename / link / write / truncate
+    /// / setattr mutations are layout-aware (I3) and run on both.
     fn require_zfsfs_layout(self) -> OxideResult<()> {
         if self == Layout::C {
             return Err(Error::NotSupported);
@@ -417,9 +423,12 @@ impl Zfs {
     /// A C dataset has **no** zfsfs header object (object 3) and **no** ZIL —
     /// so unlike [`Self::mount_core`] this performs no header / ZIL I/O and
     /// no replay: the `ZfsHeader` / `Zilog` fields are dummies, unused by the
-    /// C read path (`getattr` / `znode` / `readdir` / `lookup` / `read`).
-    /// The mount is **read-only**: the mutation entry points refuse with
-    /// [`Error::NotSupported`] until I3 lands the C znode write translation.
+    /// C read path (`getattr` / `znode` / `readdir` / `lookup` / `read`) or
+    /// the C write path (I3: `create` / `mkdir` / `unlink` / `rmdir` /
+    /// `rename` / `link` / `write` / `truncate` / `setattr` — the DMU ops are
+    /// write-through, so there is no ZIL to log to or header to write back).
+    /// The zfsfs-table-backed operations (quota / projid setters, `recv`)
+    /// still refuse with [`Error::NotSupported`].
     ///
     /// # Errors
     ///
@@ -651,13 +660,21 @@ impl Zfs {
         let c = &self.inner;
         let blocksize = c.blocksize;
         let free = c.sb.free_space();
-        // The zoid sequence hands out files/dirs and, on first quota use, the
-        // per-owner quota table object; subtract the table so `f_files` stays
-        // the count of real znodes (not the quota table).
-        let mut files = c.header.next_zoid.saturating_sub(ZFS_FIRST_ZOID);
-        if c.header.quota_obj != 0 {
-            files = files.saturating_sub(1);
-        }
+        let files = if c.layout == Layout::C {
+            // A C dataset's znodes are its dnodes — count the objects directly
+            // (there is no zfsfs `next_zoid` cursor to project from).
+            c.sb.objset(c.os_id)
+                .map_or(0, |rec| rec.objects.len() as u64)
+        } else {
+            // The zoid sequence hands out files/dirs and, on first quota use,
+            // the per-owner quota table object; subtract the table so
+            // `f_files` stays the count of real znodes (not the quota table).
+            let mut files = c.header.next_zoid.saturating_sub(ZFS_FIRST_ZOID);
+            if c.header.quota_obj != 0 {
+                files = files.saturating_sub(1);
+            }
+            files
+        };
         ZstatFs {
             f_bsize: blocksize,
             f_blocks: c.shared.vdev_size / blocksize,
@@ -688,7 +705,6 @@ impl Zfs {
         gid: u64,
         mode: u64,
     ) -> OxideResult<u64> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
         check_dir(c, parent, txg)?;
         if dir_contains(c, parent, name, txg)? {
@@ -697,8 +713,7 @@ impl Zfs {
         if c.sb.free_space() < c.blocksize {
             return Err(Error::NoSpaceLeft);
         }
-        let zoid = c.header.next_zoid;
-        c.header.next_zoid = zoid.wrapping_add(1);
+        let zoid = alloc_zoid(c, txg)?;
         let rec = file_record(zoid, now, uid, gid, mode);
         write_znode_record(c, zoid, &rec, txg)?;
         dir_add(c, parent, name, zoid, txg)?;
@@ -724,7 +739,6 @@ impl Zfs {
         gid: u64,
         mode: u64,
     ) -> OxideResult<u64> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
         check_dir(c, parent, txg)?;
         if dir_contains(c, parent, name, txg)? {
@@ -733,8 +747,7 @@ impl Zfs {
         if c.sb.free_space() < 2 * c.blocksize {
             return Err(Error::NoSpaceLeft);
         }
-        let zoid = c.header.next_zoid;
-        c.header.next_zoid = zoid.wrapping_add(1);
+        let zoid = alloc_zoid(c, txg)?;
         let rec = dir_record(zoid, now, uid, gid, mode);
         write_znode_record(c, zoid, &rec, txg)?;
         init_dir_zap(c, zoid, txg)?;
@@ -752,7 +765,6 @@ impl Zfs {
     /// [`Error::NotFound`], [`Error::NotADirectory`],
     /// [`Error::NotPermitted`] (a directory).
     pub fn unlink(&mut self, parent: u64, name: &[u8], txg: Txg) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
         check_dir(c, parent, txg)?;
         let zoid = dir_lookup(c, parent, name, txg)?;
@@ -783,7 +795,6 @@ impl Zfs {
     ///
     /// [`Error::NotFound`], [`Error::NotADirectory`], [`Error::NotEmpty`].
     pub fn rmdir(&mut self, parent: u64, name: &[u8], txg: Txg) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
         check_dir(c, parent, txg)?;
         let zoid = dir_lookup(c, parent, name, txg)?;
@@ -815,7 +826,6 @@ impl Zfs {
         tname: &[u8],
         txg: Txg,
     ) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
         check_dir(c, sdir, txg)?;
         check_dir(c, tdir, txg)?;
@@ -850,7 +860,6 @@ impl Zfs {
         tname: &[u8],
         txg: Txg,
     ) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
         check_dir(c, sdir, txg)?;
         check_dir(c, tdir, txg)?;
@@ -889,7 +898,6 @@ impl Zfs {
         txg: Txg,
         now: u64,
     ) -> OxideResult<u64> {
-        self.inner.layout.require_zfsfs_layout()?;
         let mut rec = {
             let c = &self.inner;
             read_znode_record(c, zoid, txg)?
@@ -897,20 +905,27 @@ impl Zfs {
         if rec.ftype() == S_IFDIR {
             return Err(Error::IsADirectory);
         }
-        // C `zfs_vnops.c` write loop: reject the write when the owner's used
-        // space has already reached the quota (C `zfs_id_overblockquota` →
-        // EDQUOT; the write that crosses the quota was the one allowed).
-        self.check_owner_quota(&rec, txg)?;
         let len = data.len() as u64;
         let new_size = rec.zn_size.max(offset.saturating_add(len));
-        // C dataset quota (`zfs set quota=`): a space reservation — the write
-        // that would push the dataset's used space past its quota is refused
-        // (ENOSPC / [`Error::NoSpaceLeft`]); the per-owner EDQUOT path above
-        // is the user/group-quota half. The increment is the file's size
-        // growth (what the logical-size sum the quota tracks actually grows
-        // by), not the byte count — a past-EOF / sparse write grows more than
-        // it writes.
-        self.check_dataset_quota(new_size.saturating_sub(rec.zn_size), txg)?;
+        // Quota enforcement is a zfsfs-layout concern (the object-1 table's
+        // used counters, `owner_usage` / `dataset_used`); a C dataset's quota
+        // lives in its DSL dataset record, so a C mount skips it — those walks
+        // read object 1, which a C ZPL objset has no znode table in.
+        if self.inner.layout == Layout::Zfsfs {
+            // C `zfs_vnops.c` write loop: reject the write when the owner's
+            // used space has already reached the quota (C
+            // `zfs_id_overblockquota` → EDQUOT; the write that crosses the
+            // quota was the one allowed).
+            self.check_owner_quota(&rec, txg)?;
+            // C dataset quota (`zfs set quota=`): a space reservation — the
+            // write that would push the dataset's used space past its quota
+            // is refused (ENOSPC / [`Error::NoSpaceLeft`]); the per-owner
+            // EDQUOT path above is the user/group-quota half. The increment
+            // is the file's size growth (what the logical-size sum the quota
+            // tracks actually grows by), not the byte count — a past-EOF /
+            // sparse write grows more than it writes.
+            self.check_dataset_quota(new_size.saturating_sub(rec.zn_size), txg)?;
+        }
         let c = &mut self.inner;
         if len > c.sb.free_space() {
             return Err(Error::NoSpaceLeft);
@@ -920,26 +935,32 @@ impl Zfs {
         rec.phys.zn_mtime = now;
         rec.phys.zn_atime = now;
         write_znode_record(c, zoid, &rec, txg)?;
-        // One `TX_WRITE` per ≤ 2 KiB chunk (in-band `WR_COPIED`), all
-        // committed together below.
-        const CHUNK: u64 = 2048;
-        let mut pos = 0usize;
-        while (pos as u64) < len {
-            let n = core::cmp::min(CHUNK, len - pos as u64) as usize;
-            let itx = build_write_itx(zoid, offset + pos as u64, &data[pos..pos + n]);
-            c.zil.itx_assign(itx, txg.to_u64());
-            pos += n;
+        // The ZIL (the zfsfs layout's crash-consistency log) — a C dataset
+        // carries no ZIL: its data blocks and znode record are already
+        // durable above (write-through), so there is nothing to log or to
+        // crash-clean.
+        if c.layout == Layout::Zfsfs {
+            // One `TX_WRITE` per ≤ 2 KiB chunk (in-band `WR_COPIED`), all
+            // committed together below.
+            const CHUNK: u64 = 2048;
+            let mut pos = 0usize;
+            while (pos as u64) < len {
+                let n = core::cmp::min(CHUNK, len - pos as u64) as usize;
+                let itx = build_write_itx(zoid, offset + pos as u64, &data[pos..pos + n]);
+                c.zil.itx_assign(itx, txg.to_u64());
+                pos += n;
+            }
+            c.zil
+                .commit(&mut c.sb, c.shared.exec.as_ref(), txg.to_u64(), zoid, true)?;
+            // Crash-clean the just-committed log (the C `zil_sync` +
+            // `zil_clean` txg-sync path): the data blocks and the znode record
+            // are already durable above, so the committed `TX_WRITE` records
+            // are pure recovery redundancy. Freeing the LWBs now leaves the
+            // pool ZIL-clean, so the next open (`Zfs::mount` → `zil.reset`)
+            // skips the replay walk entirely instead of re-reading and
+            // re-applying every record of this write on each open.
+            self.sync(txg)?;
         }
-        c.zil
-            .commit(&mut c.sb, c.shared.exec.as_ref(), txg.to_u64(), zoid, true)?;
-        // Crash-clean the just-committed log (the C `zil_sync` + `zil_clean`
-        // txg-sync path): the data blocks and the znode record are already
-        // durable above, so the committed `TX_WRITE` records are pure
-        // recovery redundancy. Freeing the LWBs now leaves the pool
-        // ZIL-clean, so the next open (`Zfs::mount` → `zil.reset`) skips
-        // the replay walk entirely instead of re-reading and re-applying
-        // every record of this write on each open.
-        self.sync(txg)?;
         Ok(new_size)
     }
 
@@ -950,7 +971,6 @@ impl Zfs {
     ///
     /// [`Error::IsADirectory`], [`Error::QuotaExceeded`], [`Error::NotFound`].
     pub fn truncate(&mut self, zoid: u64, newsize: u64, txg: Txg) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let mut rec = {
             let c = &self.inner;
             read_znode_record(c, zoid, txg)?
@@ -961,8 +981,10 @@ impl Zfs {
         // A size *growth* grows the owner's used space, so gate it the same
         // way (C does not check truncate — its used counters track allocated
         // blocks and a truncate growth allocates none; the MVP sums logical
-        // `zn_size`, so an un-gated `ftruncate` would bypass the quota).
-        if newsize > rec.zn_size {
+        // `zn_size`, so an un-gated `ftruncate` would bypass the quota). A C
+        // dataset's quota lives in its DSL dataset record, so the gate is a
+        // zfsfs-layout concern only.
+        if newsize > rec.zn_size && self.inner.layout == Layout::Zfsfs {
             self.check_owner_quota(&rec, txg)?;
             // A size growth grows the dataset's used space too — gate it the
             // same way as the owner-quota half (C dataset quota → ENOSPC).
@@ -996,7 +1018,6 @@ impl Zfs {
         txg: Txg,
         now: u64,
     ) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let mut rec = {
             let c = &self.inner;
             read_znode_record(c, zoid, txg)?
@@ -1004,17 +1025,21 @@ impl Zfs {
         // C `zfs_vnops.c` `zfs_setattr`: an ownership change to an
         // already-over-quota owner is rejected before any attribute is
         // applied (C `zfs_id_overquota` = byte quota || object quota → EDQUOT).
-        if mask & ZFS_SET_UID != 0
-            && uid != rec.zn_uid
-            && self.owner_over_any_quota(true, uid, txg)?
-        {
-            return Err(Error::QuotaExceeded);
-        }
-        if mask & ZFS_SET_GID != 0
-            && gid != rec.zn_gid
-            && self.owner_over_any_quota(false, gid, txg)?
-        {
-            return Err(Error::QuotaExceeded);
+        // A C dataset's quota lives in its DSL dataset record, so the gate is
+        // a zfsfs-layout concern only.
+        if self.inner.layout == Layout::Zfsfs {
+            if mask & ZFS_SET_UID != 0
+                && uid != rec.zn_uid
+                && self.owner_over_any_quota(true, uid, txg)?
+            {
+                return Err(Error::QuotaExceeded);
+            }
+            if mask & ZFS_SET_GID != 0
+                && gid != rec.zn_gid
+                && self.owner_over_any_quota(false, gid, txg)?
+            {
+                return Err(Error::QuotaExceeded);
+            }
         }
         let c = &mut self.inner;
         if mask & ZFS_SET_MODE != 0 {
@@ -1524,8 +1549,12 @@ impl Zfs {
     /// [`Error::NoSpaceLeft`] if a record exceeds the per-block budget, or
     /// the pool is full.
     pub fn fsync(&mut self, zoid: u64, txg: Txg) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
+        // A C dataset has no ZIL to commit: its data + record are already
+        // durable (write-through), so the fsync is a no-op.
+        if c.layout == Layout::C {
+            return Ok(());
+        }
         c.zil
             .commit(&mut c.sb, c.shared.exec.as_ref(), txg.to_u64(), zoid, true)?;
         c.header.zh = c.zil.header;
@@ -1543,8 +1572,12 @@ impl Zfs {
     ///
     /// The mapped ZIO error on a write failure.
     pub fn sync(&mut self, txg: Txg) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
+        // A C dataset has no ZIL to sync / clean: the data + record are
+        // already durable, so this is a no-op.
+        if c.layout == Layout::C {
+            return Ok(());
+        }
         c.zil.sync(txg.to_u64());
         c.zil.clean(&mut c.sb, txg.to_u64());
         c.header.zh = c.zil.header;
@@ -1666,8 +1699,14 @@ impl Zfs {
     // -- internals ---------------------------------------------------------
 
     /// Log `itx` and commit it durably, then persist the header + superblock.
+    /// A C dataset has no ZIL / header object: its mutations are applied
+    /// durably by the DMU ops above (record + superblock), so the commit is a
+    /// no-op (there is no object-3 header to log to or write back).
     fn commit_op(&mut self, txg: Txg, foid: u64, itx: Itx) -> OxideResult<()> {
         let c = &mut self.inner;
+        if c.layout == Layout::C {
+            return Ok(());
+        }
         if itx.txtype() != 0 {
             c.zil.itx_assign(itx, txg.to_u64());
         }
@@ -1873,8 +1912,14 @@ fn sa_u64(sa: &SaOs, hdl: &SaHandle, attr: u16) -> OxideResult<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
-/// Write a znode record at (object 1, block `zoid`).
+/// Write the znode record for `zoid`: the object-1 table (block `zoid` =
+/// one [`ZnodeRecord`]) on a [`Layout::Zfsfs`] mount, the dnode's own
+/// 264-byte legacy ZPL bonus on a [`Layout::C`] mount (see
+/// [`write_c_znode_record`]).
 fn write_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> OxideResult<()> {
+    if c.layout == Layout::C {
+        return write_c_znode_record(c, zoid, rec, txg);
+    }
     let mut os = Objset::open(
         c.sb.clone(),
         &c.shared.arc,
@@ -1892,6 +1937,86 @@ fn write_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> 
     )?;
     c.sb = os.close();
     Ok(())
+}
+
+/// Write the znode record of a [`Layout::C`] dataset at `zoid` (K9 G3.3 I3):
+/// a C znode's record is its dnode's bonus — the 264-byte legacy ZPL SA bonus
+/// (the C `znode_phys_t`). Create the dnode on the first write (a
+/// `DMU_OT_ZNODE` carrying the 264-byte bonus, the C legacy non-SA form the I2
+/// read path decodes), rewrite its bonus thereafter (the dnode's `dn_bonuslen`
+/// already spans it). The `sync_dnode_record` at the end of each op persists
+/// the record + superblock (write-through; no separate header write).
+fn write_c_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> OxideResult<()> {
+    let bonus = c_znode_bonus(rec);
+    let mut os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        txg,
+        c.shared.exec.as_ref(),
+    )?;
+    if os.contains_object(zoid) {
+        os.set_bonus(zoid, &bonus, &c.shared.arc, txg, c.shared.exec.as_ref())?;
+    } else {
+        os.create_object(
+            zoid,
+            c.blocksize,
+            ot::ZNODE,
+            ot::ZNODE,
+            &bonus,
+            txg,
+            c.shared.exec.as_ref(),
+        )?;
+    }
+    c.sb = os.close();
+    Ok(())
+}
+
+/// Build the 264-byte legacy ZPL SA bonus (the C `znode_phys_t`,
+/// `sa_legacy_zpl_layout`) from a znode record — the inverse of
+/// [`read_c_znode_record`]: the four 16-byte timestamps (seconds in the first
+/// half, nsec zero), then `gen` (0), `mode`, `size`, `parent` (0), `links`
+/// (the record's link count), `xattr` / `rdev` / `flags` (0), `uid`, `gid`,
+/// the 32-byte pad (0), and the 88-byte ACL (0).
+fn c_znode_bonus(rec: &ZnodeRecord) -> Vec<u8> {
+    let mut b = vec![0u8; SA_LEGACY_ZPL_BONUSLEN];
+    b[0..8].copy_from_slice(&rec.phys.zn_atime.to_le_bytes());
+    b[16..24].copy_from_slice(&rec.phys.zn_mtime.to_le_bytes());
+    b[32..40].copy_from_slice(&rec.phys.zn_ctime.to_le_bytes());
+    b[48..56].copy_from_slice(&rec.phys.zn_crtime.to_le_bytes());
+    b[72..80].copy_from_slice(&rec.zn_mode.to_le_bytes());
+    b[80..88].copy_from_slice(&rec.zn_size.to_le_bytes());
+    b[96..104].copy_from_slice(&(rec.link_count() as u64).to_le_bytes());
+    b[128..136].copy_from_slice(&rec.zn_uid.to_le_bytes());
+    b[136..144].copy_from_slice(&rec.zn_gid.to_le_bytes());
+    b
+}
+
+/// Allocate the next zoid for a new znode (K9 G3.3 I3): the zfsfs layout
+/// advances the header's `next_zoid` cursor (≥ [`ZFS_FIRST_ZOID`]); a C
+/// dataset allocates from the DMU object space (C `dmu_object_alloc` →
+/// `dmu_objset_next_object`, the lowest-free id). The C claim is
+/// per-`Objset`-instance (dropped on close); the id is materialized +
+/// persisted by the `create_object` in [`write_c_znode_record`], so the
+/// claim's lifetime is moot.
+fn alloc_zoid(c: &mut Inner, txg: Txg) -> OxideResult<u64> {
+    match c.layout {
+        Layout::Zfsfs => {
+            let zoid = c.header.next_zoid;
+            c.header.next_zoid = zoid.wrapping_add(1);
+            Ok(zoid)
+        }
+        Layout::C => {
+            let mut os = Objset::open(
+                c.sb.clone(),
+                &c.shared.arc,
+                c.os_id,
+                txg,
+                c.shared.exec.as_ref(),
+            )?;
+            Ok(os.next_object())
+        }
+    }
 }
 
 /// Initialize a directory's ZAP (object `zoid`, block 0 = a micro header).
@@ -2042,14 +2167,19 @@ fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
         Err(Error::NotFound) => 0,
         Err(e) => return Err(e),
     };
-    os.write(
-        ZFS_ZNODE_OBJECT,
-        zoid,
-        alloc::vec![0u8; c.blocksize as usize],
-        txg,
-        &c.shared.arc,
-        c.shared.exec.as_ref(),
-    )?;
+    // A C dataset has no object-1 znode table: the dnode (its bonus *is*
+    // the record) and its data blocks are freed by `free_object` above.
+    // The zfsfs layout additionally zeroes its object-1 table slot.
+    if c.layout == Layout::Zfsfs {
+        os.write(
+            ZFS_ZNODE_OBJECT,
+            zoid,
+            alloc::vec![0u8; c.blocksize as usize],
+            txg,
+            &c.shared.arc,
+            c.shared.exec.as_ref(),
+        )?;
+    }
     c.sb = os.close();
     if freed_data > 0 {
         if let Some(sink) = c.space_sink.as_ref() {
@@ -2851,14 +2981,15 @@ mod tests {
     }
 
     #[test]
-    fn c_layout_read_translation_and_mutation_gate() {
+    fn c_layout_read_translation() {
         // I2 (K9 G3.3): a C-layout dataset — each znode is a dnode whose
         // bonus is the 264-byte legacy ZPL SA bonus, a directory's child ZAP
         // lives in the dir znode's own object (its block map), the file's
         // data in the file znode's own block map, and there is no zfsfs
         // header object or ZIL (the live OpenZFS 2.4.4 layout). The read
         // path (`getattr` / `lookup` / `readdir` / `read`) must translate it
-        // to zfsfs records, and every mutation must refuse.
+        // to zfsfs records. (The write path landed in I3 — see
+        // `c_layout_write_translation`.)
         let mem = fresh_mem();
         let exec = MockExecutor::with_memory(mem.clone());
         let arc = ArcCache::new(64 << 20);
@@ -2960,12 +3091,140 @@ mod tests {
         assert_eq!(zfs.read(2, 0, 4, TXG), Err(Error::IsADirectory));
         assert_eq!(zfs.getattr(9, TXG), Err(Error::NotFound));
 
-        // The mutation gate: a C mount is read-only (I3 lands the write
-        // translation).
+        // I3 landed the write translation: a C mount is no longer read-only —
+        // the write applies durably (the file's data + the dnode's bonus),
+        // replacing the read-only stub the mutation gate enforced before I3.
+        let newsize = zfs
+            .write(4, 0, &[0u8; 8], TXG, 4000)
+            .expect("write now allowed");
+        assert_eq!(newsize, 4096, "the size is max(old, offset + len)");
+    }
+
+    #[test]
+    fn c_layout_write_translation() {
+        // I3 (K9 G3.3): a C-layout dataset is now **writable**. Each mutation
+        // translates to C dnode + 264-byte legacy ZPL bonus + ZAP child-map
+        // writes via the DMU `Objset` (no zfsfs object-1 table, no ZIL, no
+        // header object), and the I2 read path decodes the result byte-exactly.
+        let mem = fresh_mem();
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+
+        // Object 1 = the master node (reserved — so `next_object()` hands out
+        // 3, the first real zoid), object 2 = the root dir (its bonus is the
+        // record; block 0 is its child ZAP). The live OpenZFS ZPL layout.
+        let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+        os.create_object(
+            1,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::NONE,
+            ot::NONE,
+            &[],
+            TXG,
+            &exec,
+        )
+        .expect("master node");
+        let root_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 0, 2, 0, 0);
+        os.create_object(
+            2,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::ZNODE,
+            ot::ZNODE,
+            &root_bonus,
+            TXG,
+            &exec,
+        )
+        .expect("root znode");
+        os.write(
+            2,
+            0,
+            micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("micro header"),
+            TXG,
+            &arc,
+            &exec,
+        )
+        .expect("root ZAP block 0");
+        let sb = os.close();
+        let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+
+        // `create` in the root: allocates zoid 3 (the lowest-free object id),
+        // writes its record as the dnode's 264-byte bonus, adds `file → 3`
+        // to the root's ZAP (in the root znode's own object); the commit is a
+        // no-op (no ZIL / header object to log to or write back).
+        let zoid = zfs
+            .create(2, b"file", TXG, 100, 1000, 1001, 0o644)
+            .expect("create");
+        assert_eq!(zoid, 3, "the first zoid on a C dataset");
+
+        // `write` is durable write-through (data + record), with no ZIL to log
+        // or to crash-clean.
+        let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+        let newsize = zfs.write(zoid, 0, &data, TXG, 200).expect("write");
+        assert_eq!(newsize, 4096);
+
+        // The I2 read path decodes the written record + data byte-exactly.
+        let st = zfs.getattr(zoid, TXG).expect("getattr");
+        assert_eq!(st.st_mode, S_IFREG | 0o644, "mode from the bonus");
+        assert_eq!(st.st_size, 4096, "size from the bonus");
+        assert_eq!(st.st_uid, 1000, "uid from the bonus");
+        assert_eq!(st.st_gid, 1001, "gid from the bonus");
+        assert_eq!(st.st_nlink, 1, "a single link");
         assert_eq!(
-            zfs.write(4, 0, &[0u8; 8], TXG, 4000),
-            Err(Error::NotSupported),
-            "a mutation is refused on a C mount"
+            zfs.read(zoid, 0, 4096, TXG).expect("read"),
+            data,
+            "data byte-exact"
+        );
+        assert_eq!(
+            zfs.lookup(2, b"file", TXG).expect("lookup"),
+            3,
+            "root ZAP entry"
+        );
+        assert_eq!(
+            zfs.readdir(2, TXG).expect("readdir"),
+            vec![(String::from("file"), 3)]
+        );
+
+        // `mkdir` in the root → zoid 4 (its record *and* child ZAP both live in
+        // its own dnode).
+        let dir = zfs
+            .mkdir(2, b"sub", TXG, 100, 1000, 1001, 0o755)
+            .expect("mkdir");
+        assert_eq!(dir, 4, "the second zoid");
+        let st_dir = zfs.getattr(dir, TXG).expect("getattr dir");
+        assert_eq!(st_dir.st_mode, S_IFDIR | 0o755, "dir mode from the bonus");
+        assert_eq!(st_dir.st_nlink, 2, "a directory keeps its conventional 2");
+        assert_eq!(zfs.lookup(2, b"sub", TXG).expect("lookup sub"), 4);
+
+        // A `create` inside the subdir → zoid 5, its data byte-exact.
+        let inner = zfs
+            .create(dir, b"inner", TXG, 100, 1000, 1001, 0o644)
+            .expect("create inner");
+        assert_eq!(inner, 5, "the third zoid");
+        let data2: Vec<u8> = (0..2048u16).map(|i| (i % 97) as u8).collect();
+        zfs.write(inner, 0, &data2, TXG, 300).expect("write inner");
+        assert_eq!(
+            zfs.read(inner, 0, 2048, TXG).expect("read inner"),
+            data2,
+            "inner data byte-exact"
+        );
+        assert_eq!(zfs.lookup(dir, b"inner", TXG).expect("lookup inner"), 5);
+
+        // `unlink` frees the file's dnode (its record *and* data blocks) — a
+        // C hole is the absence of the dnode, so `getattr` / `lookup` are now
+        // `NotFound`.
+        zfs.unlink(dir, b"inner", TXG).expect("unlink");
+        assert_eq!(zfs.getattr(inner, TXG), Err(Error::NotFound));
+        assert_eq!(zfs.lookup(dir, b"inner", TXG), Err(Error::NotFound));
+
+        // `rmdir` frees the (now-empty) subdir's dnode.
+        zfs.rmdir(2, b"sub", TXG).expect("rmdir");
+        assert_eq!(zfs.getattr(dir, TXG), Err(Error::NotFound));
+        assert_eq!(zfs.lookup(2, b"sub", TXG), Err(Error::NotFound));
+
+        // The root still holds its single surviving entry.
+        assert_eq!(
+            zfs.readdir(2, TXG).expect("readdir final"),
+            vec![(String::from("file"), 3)]
         );
     }
 
