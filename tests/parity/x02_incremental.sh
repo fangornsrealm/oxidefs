@@ -77,7 +77,24 @@ if [ "$BACKEND" = zfs ]; then
     x02_tear_down() {
         "${SUDO[@]}" zfs destroy -r "$XTANK" 2>/dev/null || true
         "${SUDO[@]}" zpool destroy "$XTANK" 2>/dev/null || true
-        [ -n "$XLO" ] && "${SUDO[@]}" losetup -d "$XLO" 2>/dev/null || true
+        # zpool destroy can return before the last txg has quiesced, so the
+        # detach can hit EBUSY (bounded retry below); and a detach that finds
+        # the kernel already auto-cleared the loop (AUTOCLEAR, once the last
+        # zfs fd closed) reports ENOTTY — success, not failure. $XLO is the
+        # device path — the reliable detach form (by-file is not).
+        if [ -n "$XLO" ]; then
+            local i out
+            for i in $(seq 1 30); do
+                if out=$("${SUDO[@]}" losetup -d "$XLO" 2>&1); then
+                    break
+                fi
+                case "$out" in
+                    *"Inappropriate ioctl"*) break ;; # kernel already auto-cleared
+                esac
+                sync
+                sleep 1
+            done
+        fi
         XLO=""
         rm -f "$XDEV" 2>/dev/null || true
     }
