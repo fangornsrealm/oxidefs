@@ -17,8 +17,9 @@ opool import a2b → ofs create a2b/data2 → ofs fs write a2b/data2 <path> -d <
 Today the data plane drives the `Zfs` engine over a **standalone vdev**
 (`<root>/fs/<name>.vdev`) with the **zfsfs-native object map** — invisible to C on an imported
 pool. **G3.1** (dnode-array write-back) + **G3.2** (free/destroy in C form) are ✅ landed;
-**G3.3's engine side (I1–I3: mount-over-objset + C read/write translation) is ✅ landed** — what
-remains is the oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing + the k4 A→B live gate (I4).
+**G3.3's engine side (I1–I3: mount-over-objset + C read/write translation) is ✅ landed**, and the
+oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` front-end routing is ✅ landed too (Test B: oxide
+writes are C-visible after reimport). What remains is the k4 A→B **live** gate (I4, hazardous).
 
 ## 1. Verified current architecture (read, not assumed)
 
@@ -52,8 +53,9 @@ remains is the oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing + the k4 A→
 ## 2. The gap (precisely, two parts)
 
 > Status 2026-10-14: **I1, I2, and I3 are closed** (I1 — `mount_core` / `mount_objset`; I2 — C znode
-> read translation; I3 — C znode write translation; see §3). What remains is I4 (the live A→B gate)
-> + the oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing to drive it from the front-end.
+> read translation; I3 — C znode write translation; see §3), and the oxidefs-fuse `zpl_mount_in_pool`
+> / `ofs fs` front-end routing is closed too (Test B: oxide writes are C-visible after reimport).
+> What remains is I4 (the live A→B gate, hazardous).
 
 1. **Mount-over-objset (bounded, self-contained).** `Zfs` can only be constructed over a standalone
    vdev (its `mount` reads a fresh superblock; its `init` creates a fresh objset). It cannot be
@@ -147,6 +149,27 @@ integration is the follow-up — see §8.
 - **Verify:** `zpl_mount_in_pool` → `create` / `write` a file → `sync` (→ `assemble_data_root`) →
   C-layout re-read (via the I2 read path) returns the bytes byte-exact.
 
+**Front-end routing + reimport-visibility (Test B).** ✅ **DONE** (2026-10-14, green:
+`cargo test -p oxidefs-zfs --lib` 1195 pass, `cargo test -p oxidefs-fuse` green, zero warnings).
+The `zpl_mount_in_pool` front-end mounts a C dataset **in an imported pool** and drives the I1–I3
+read/write path over it; `ofs fs` routes the in-pool case to it. Proven by
+`zpl_mount_in_pool_writes_are_c_visible_after_reimport` (engine.rs): a B→A pool
+(`SpaPool::create` + `create_dataset`) is mounted, a file created + written + read, committed,
+re-imported, and re-read byte-exact (lookup / getattr / read / sorted-readdir), with **obj 2 absent**
+(a C dataset has no zfsfs object 1/2) — the I1–I3 write path is C-visible end-to-end. Two engine
+fixes it exposed:
+- **SA bonus layout decode** (`sa/abi.rs` `sa_lot_parse`): the C `SA_LAYOUTS` ZAP value is a **bare
+  little-endian u16 array** (`count = len/2`), not the engine's `[u32 count][u16 attrs…]` framing.
+  `sa_lot_parse` now tries the engine framing first (engine-written pools keep working) then falls
+  back to the C bare form — without it, layout 2 failed to load and every C bonus attr decoded from
+  the wrong offset (mode → garbage).
+- **C zoid allocation** (`dmu/objset.rs` `Objset::next_zoid` + `zfsfs/fs.rs` `alloc_zoid`): C zoids
+  extend **past the reserved skeleton** (master node + SA objects + root), so the first new zoid is
+  `max(in-use) + 1`, not `next_object`'s lowest-free. On the golden skeleton `{1,32,33,34,35,36}` the
+  old `next_object()` handed out the colliding **2**; `next_zoid` hands out **37**. `next_object` is
+  left lowest-free for MOS / hole-reuse. Pinned by
+  `dmu::objset::tests::next_zoid_extends_past_the_highest_skeleton_object`.
+
 **I4 — the k4 A→B live gate.** *(hazardous — run only with supervision)*
 - Extend `tests/parity/k4_matrix.sh` A→B with the recipe in §0. All C commands `timeout`-bounded;
   throwaway `k4a2b` pool; never touch host pools.
@@ -192,8 +215,7 @@ K8a (B→A: OpenZFS reads an OxideFS pool) is **done** (P0.6) — do **not** re-
 
 ## 8. This turn
 
-**I1 + I2 landed** (green; `c_layout_read_translation_and_mutation_gate` verifies the read path
-+ the mutation gate). **Next:** I3 (C znode **write** translation — the K8a-class core, §3 I3)
-is the proposal; the oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing integration follows the
-write half (reads work today via `mount_c` over the in-pool objset). Do not regress the C-pinned
-surface; I3/I4 are not started without the go-ahead.
+**I1 + I2 + I3 + the front-end routing are landed** (green: Test B proves oxide writes are
+C-visible after reimport). **Next:** I4 — the k4 A→B **live** gate (§3 I4), hazardous
+(reboot-expected on a wedge; run only with supervision, `timeout`-bounded, throwaway pool, never
+host pools). Do not regress the C-pinned surface; I4 is not started without the go-ahead.

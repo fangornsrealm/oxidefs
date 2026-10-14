@@ -306,20 +306,49 @@ pub fn sa_lot_serialize(attrs: &[u16]) -> Vec<u8> {
     out
 }
 
-/// Parse a layout ZAP value (the inverse of [`sa_lot_serialize`]); `None` if
-/// the value is malformed (a short count or a truncated attr array).
+/// Parse a layout ZAP value into the attr array. Two shapes occur on disk:
+/// the **C form** (a C-created pool's layout ZAP, the K9 G3.3 gate) is a
+/// bare little-endian u16 array whose count is `len / 2` (C
+/// `sa_add_layout_entry` writes it with `zap_update(…, 2, attr_count,
+/// attrs, …)` and reads it with `za_num_integers`); the engine's own write
+/// path ([`sa_lot_serialize`]) frames the array with a `u32` count prefix
+/// padded to a 4-byte boundary.
+///
+/// The engine framing is tried first (its count is unambiguous when valid —
+/// `4 + 2*count` bytes of array plus at most 3 pad bytes); a value whose
+/// first u32 is not a consistent count is then read as the C bare array.
+/// `None` if neither shape is well-formed (odd length).
 #[must_use]
 pub fn sa_lot_parse(value: &[u8]) -> Option<Vec<u16>> {
-    let count = u32::from_le_bytes(value.get(..4)?.try_into().ok()?) as usize;
-    let end = 4 + count * 2;
-    let attrs = value.get(4..end)?;
-    let mut out = Vec::with_capacity(count);
-    let mut i = 0;
-    while i + 2 <= attrs.len() {
-        out.push(u16::from_le_bytes([attrs[i], attrs[i + 1]]));
-        i += 2;
+    let bare = |value: &[u8], off: usize, count: usize| -> Option<Vec<u16>> {
+        if off + count * 2 > value.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut i = 0;
+        while i < count {
+            out.push(u16::from_le_bytes([
+                value[off + 2 * i],
+                value[off + 2 * i + 1],
+            ]));
+            i += 1;
+        }
+        Some(out)
+    };
+    // Engine framing: [u32 count][count × u16][≤ 3 pad bytes]. The count is
+    // checked in u64 so a corrupt count cannot overflow usize arithmetic.
+    if value.len() >= 4 {
+        let count = u32::from_le_bytes(value.get(..4)?.try_into().ok()?) as u64;
+        let len = value.len() as u64;
+        if count <= (len - 4) / 2 && len <= 4 + count * 2 + 3 {
+            return bare(value, 4, count as usize);
+        }
     }
-    (out.len() == count).then_some(out)
+    // C framing: a bare little-endian u16 array (count = len / 2).
+    if value.len() % 2 == 0 {
+        return bare(value, 0, value.len() / 2);
+    }
+    None
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -687,7 +716,7 @@ mod tests {
 
     #[test]
     fn lot_serialize_parse_roundtrip() {
-        // A 16-attr layout (32 bytes + the 4-byte count = 36 → pads to 40).
+        // A 16-attr layout (32 bytes + the 4-byte count = 36).
         let attrs: Vec<u16> = (0..16).collect();
         let value = sa_lot_serialize(&attrs);
         assert!(
@@ -706,11 +735,21 @@ mod tests {
         let value = sa_lot_serialize(&two);
         assert_eq!(value.len(), 8);
         assert_eq!(sa_lot_parse(&value), Some(two));
-        // Malformed values are reported, not panicked on.
-        assert_eq!(sa_lot_parse(&[]), None);
-        assert_eq!(sa_lot_parse(&[0xFF, 0xFF]), None);
-        let mut bad = sa_lot_serialize(&[1u16, 2]);
-        bad.truncate(4); // a count of 2 but no attr bytes
-        assert_eq!(sa_lot_parse(&bad), None);
+        // The C bare-array form (a C-created pool's layout ZAP — K9 G3.3):
+        // no count prefix, count = len / 2. The golden root-znode layout 2
+        // (14 attrs, 28 bytes).
+        let c_attrs = [5u16, 6, 4, 12, 13, 7, 11, 0, 1, 2, 3, 8, 16, 19];
+        let mut c_value = Vec::new();
+        for &a in &c_attrs {
+            c_value.extend_from_slice(&a.to_le_bytes());
+        }
+        assert_eq!(c_value.len(), 28);
+        assert_eq!(sa_lot_parse(&c_value), Some(c_attrs.to_vec()));
+        // C's dummy layout: the empty array (0 attrs) parses as empty.
+        assert_eq!(sa_lot_parse(&[]), Some(Vec::new()));
+        // A bare u16 pair is a well-formed 1-attr C layout (not malformed).
+        assert_eq!(sa_lot_parse(&[0xFF, 0xFF]), Some(vec![0xFFFF]));
+        // Odd-length values are malformed (no framing admits half a u16).
+        assert_eq!(sa_lot_parse(&[0x05, 0x00, 0x06]), None);
     }
 }

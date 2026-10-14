@@ -188,6 +188,12 @@ struct Inner {
     sb: DmuSuperblock,
     /// The dataset's DMU objset id.
     os_id: u64,
+    /// The dataset's root-directory zoid (K9 G3.3 follow-up):
+    /// [`ZFS_ROOT_OBJECT`] (2) in the zfsfs layout; the master node's
+    /// micro-ZAP `ROOT` entry in a C layout (a live C dataset's root is 34
+    /// in the golden layout, **not** the zfsfs convention). The front-end's
+    /// path resolution and root-relative ops key off this.
+    root: u64,
     /// The dataset header (persisted to object 3, block 0).
     header: ZfsHeader,
     /// The dataset's ZIL (restored from / written back to `header.zh`).
@@ -286,6 +292,26 @@ impl Znode {
     }
 }
 
+/// The C ZPL root zoid (K9 G3.3 follow-up): the master node's (object
+/// [`ZFS_ZNODE_OBJECT`]) micro-ZAP `ROOT` entry — a live C dataset's root is
+/// **not** the zfsfs-conventional [`ZFS_ROOT_OBJECT`] (2) (OpenZFS allocates
+/// it after the reserved 1–36; 34 in the golden layout). Any error (a
+/// simplified fixture's master node without a ZAP, or a master node without
+/// the entry) falls back to the zfsfs convention, keeping both layouts' read
+/// paths working.
+fn c_root_zoid<E: ZioExecutor + Send + Sync>(
+    arc: &ArcCache,
+    exec: &E,
+    sb: &DmuSuperblock,
+    os_id: u64,
+    txg: Txg,
+) -> u64 {
+    let io = ZapIo::new(txg, arc, exec);
+    Zap::open(sb.clone(), os_id, ZFS_ZNODE_OBJECT, &io)
+        .and_then(|mut zap| zap.lookup(b"ROOT", &io))
+        .unwrap_or(ZFS_ROOT_OBJECT)
+}
+
 impl Zfs {
     // -- lifecycle (C `zfs_dataset_create` / `zfs_znode`) -----------------
 
@@ -354,6 +380,7 @@ impl Zfs {
             inner: Inner {
                 sb,
                 os_id,
+                root: ZFS_ROOT_OBJECT,
                 header,
                 zil,
                 shared,
@@ -446,6 +473,13 @@ impl Zfs {
             let os = Objset::open(sb, &arc, os_id, txg, &exec)?;
             os.close()
         };
+        // The C root zoid (the master node's micro-ZAP `ROOT` entry) — a
+        // live C dataset's root is **not** the zfsfs-conventional object 2
+        // (OpenZFS allocates it after the reserved 1–36; 34 in the golden
+        // layout). Any error (a simplified fixture's master node without a
+        // ZAP, or a master node without the entry) falls back to the zfsfs
+        // convention, keeping both layouts' read paths working.
+        let root = c_root_zoid(&arc, &exec, &sb, os_id, txg);
         let blocksize = ZFS_DATASET_BLOCKSIZE;
         let shared = Arc::new(Shared {
             arc,
@@ -458,6 +492,7 @@ impl Zfs {
             inner: Inner {
                 sb,
                 os_id,
+                root,
                 // Dummies: a C dataset has no header object / ZIL; the C
                 // read path never touches these (the mutation gate refuses
                 // before any ZIL / header write could happen).
@@ -521,6 +556,7 @@ impl Zfs {
         let inner = Inner {
             sb,
             os_id,
+            root: ZFS_ROOT_OBJECT,
             header,
             zil,
             shared,
@@ -550,6 +586,16 @@ impl Zfs {
     /// already durable, so this is a hand-off, not a flush).
     pub fn close(self) -> DmuSuperblock {
         self.inner.sb
+    }
+
+    /// The dataset's root-directory zoid (K9 G3.3 follow-up):
+    /// [`ZFS_ROOT_OBJECT`] (2) in the zfsfs layout; the master node's
+    /// micro-ZAP `ROOT` entry in a C layout (a live C dataset's root is 34
+    /// in the golden layout, **not** the zfsfs convention). The front-end's
+    /// path resolution and root-relative ops key off this.
+    #[must_use]
+    pub fn root(&self) -> u64 {
+        self.inner.root
     }
 
     // -- read path (C `zfs_znode` / `zfs_vop_*`) --------------------------
@@ -597,7 +643,13 @@ impl Zfs {
         let c = &self.inner;
         check_dir(c, zoid, txg)?;
         let io = zap_io(c, txg);
-        let mut zap = Zap::open(c.sb.clone(), c.os_id, zoid, &io)?;
+        // A directory with no ZAP block yet (a fresh C dataset's root — C
+        // creates the child ZAP lazily on the first insert) is empty.
+        let mut zap = match Zap::open(c.sb.clone(), c.os_id, zoid, &io) {
+            Ok(zap) => zap,
+            Err(Error::NotFound) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
         let mut cursor = zap.cursor_init(&io)?;
         let mut out = Vec::new();
         while let Some(attr) = cursor.next() {
@@ -1860,11 +1912,68 @@ fn read_znode_record(c: &Inner, zoid: u64, txg: Txg) -> OxideResult<ZnodeRecord>
     Ok(rec)
 }
 
+/// The C ZPL dynamic SA attrs 16–21 (C `zfs_attr_table`, `zfs_sa.c`): the six
+/// non-legacy attrs a `zfs_sa_upgrade` znode carries. Registered at indices
+/// 16–21 in C order so the names match the C registry ZAP (obj 35) for
+/// `SaOs::setup`'s `load_registry` name-matching; the lengths/bswaps are the
+/// C values (the registry read is authoritative, but these seed the table
+/// before it runs). The legacy 0–15 are fixed by [`SaOs::new`].
+const C_ZPL_DYNAMIC_ATTRS: [crate::sa::SaAttrReg; 6] = [
+    crate::sa::SaAttrReg {
+        name: "ZPL_DACL_COUNT",
+        length: 8,
+        bswap: crate::sa::SaBswapType::SaUint64Array,
+    },
+    crate::sa::SaAttrReg {
+        name: "ZPL_SYMLINK",
+        length: 0,
+        bswap: crate::sa::SaBswapType::SaUint8Array,
+    },
+    crate::sa::SaAttrReg {
+        name: "ZPL_SCANSTAMP",
+        length: 32,
+        bswap: crate::sa::SaBswapType::SaUint8Array,
+    },
+    crate::sa::SaAttrReg {
+        name: "ZPL_DACL_ACES",
+        length: 0,
+        bswap: crate::sa::SaBswapType::SaAcl,
+    },
+    crate::sa::SaAttrReg {
+        name: "ZPL_DXATTR",
+        length: 0,
+        bswap: crate::sa::SaBswapType::SaUint8Array,
+    },
+    crate::sa::SaAttrReg {
+        name: "ZPL_PROJID",
+        length: 8,
+        bswap: crate::sa::SaBswapType::SaUint64Array,
+    },
+];
+
+/// The SA master object id for a [`Layout::C`] dataset (the master node's
+/// (object [`ZFS_ZNODE_OBJECT`]) `SA_ATTRS` entry — C `ZFS_SA_ATTRS` →
+/// `zfs_sa_setup`'s `sa_setup` reads the registry + layouts from it). A
+/// dataset without the entry (a simplified fixture) returns `0`; the caller
+/// then falls back to the legacy layout 0 alone.
+fn c_sa_master_obj(c: &Inner, txg: Txg) -> u64 {
+    let io = zap_io(c, txg);
+    Zap::open(c.sb.clone(), c.os_id, ZFS_ZNODE_OBJECT, &io)
+        .and_then(|mut zap| zap.lookup(b"SA_ATTRS", &io))
+        .unwrap_or(0)
+}
+
 /// Read the znode record of a [`Layout::C`] dataset at `zoid` (K9 G3.3 I2):
 /// a C znode is not an object-1 table entry — its record is the dnode's
-/// own bonus, the 264-byte legacy ZPL SA bonus (the C `znode_phys_t`,
-/// `sa_legacy_zpl_layout`), read through the single-attr SA surface (C
-/// `zfs_znode.c` reads the same attrs through `sa_lookup`).
+/// own bonus. A C-created root znode carries a `DMU_OT_SA` bonus (the
+/// `zfs_sa_upgrade` shape — an SA header naming a dynamic layout, e.g. the
+/// 168-byte layout 2); the engine's own writes carry the 264-byte legacy ZPL
+/// bonus (a `DMU_OT_ZNODE` bonus decoded by layout 0). Both are read through
+/// the SA surface (C `zfs_znode.c` reads the same attrs through `sa_lookup`).
+///
+/// The SA context is attached via [`SaOs::setup`] (C `sa_setup`) so the
+/// dynamic layouts named by the SA header are known; a dataset without the
+/// `SA_ATTRS` entry falls back to the legacy layout 0 alone.
 ///
 /// # Errors
 ///
@@ -1874,6 +1983,13 @@ fn read_znode_record(c: &Inner, zoid: u64, txg: Txg) -> OxideResult<ZnodeRecord>
 fn read_c_znode_record(c: &Inner, zoid: u64, txg: Txg) -> OxideResult<ZnodeRecord> {
     let io = zap_io(c, txg);
     let mut sa = SaOs::new(c.sb.clone(), c.os_id);
+    // Attach the SA context (C `sa_setup`) so the dynamic layouts named by
+    // a `DMU_OT_SA` bonus's header are known. A dataset without the `SA_ATTRS`
+    // entry (a simplified fixture) keeps the legacy layout 0 alone.
+    let sa_master = c_sa_master_obj(c, txg);
+    if sa_master != 0 {
+        sa.setup(sa_master, &C_ZPL_DYNAMIC_ATTRS, &io)?;
+    }
     let hdl = sa.handle_get(zoid, &io)?;
     let mut rec = ZnodeRecord::zeroed();
     rec.phys.zn_fuid = Fuid::from_foid(zoid);
@@ -1994,11 +2110,13 @@ fn c_znode_bonus(rec: &ZnodeRecord) -> Vec<u8> {
 
 /// Allocate the next zoid for a new znode (K9 G3.3 I3): the zfsfs layout
 /// advances the header's `next_zoid` cursor (≥ [`ZFS_FIRST_ZOID`]); a C
-/// dataset allocates from the DMU object space (C `dmu_object_alloc` →
-/// `dmu_objset_next_object`, the lowest-free id). The C claim is
-/// per-`Objset`-instance (dropped on close); the id is materialized +
-/// persisted by the `create_object` in [`write_c_znode_record`], so the
-/// claim's lifetime is moot.
+/// dataset allocates from the DMU object space one above the highest
+/// in-use object ([`Objset::next_zoid`] — C zoids extend past the reserved
+/// skeleton, the master node + SA objects + root, so a golden layout hands
+/// out 37, never the zfsfs-conventional 2). The C claim is per-`Objset`
+/// -instance (dropped on close); the id is materialized + persisted by the
+/// `create_object` in [`write_c_znode_record`], so the claim's lifetime is
+/// moot.
 fn alloc_zoid(c: &mut Inner, txg: Txg) -> OxideResult<u64> {
     match c.layout {
         Layout::Zfsfs => {
@@ -2014,7 +2132,7 @@ fn alloc_zoid(c: &mut Inner, txg: Txg) -> OxideResult<u64> {
                 txg,
                 c.shared.exec.as_ref(),
             )?;
-            Ok(os.next_object())
+            Ok(os.next_zoid())
         }
     }
 }
@@ -2051,8 +2169,25 @@ fn micro_zap_block0(blocksize: u64) -> OxideResult<Vec<u8>> {
     os.read(1, 0, Txg::MINIMUM, &arc, &discard)
 }
 
-/// Add `name → zoid` to directory `doid`'s ZAP.
+/// Add `name → zoid` to directory `doid`'s ZAP. A directory with no ZAP
+/// block yet — a fresh C dataset's root (C creates the child ZAP lazily on
+/// the first insert; `mkdir`'s [`init_dir_zap`] is the same path for a new
+/// directory) — is initialized with a micro-ZAP header first.
 fn dir_add(c: &mut Inner, doid: u64, name: &[u8], zoid: u64, txg: Txg) -> OxideResult<()> {
+    // A directory with no ZAP block yet (a fresh C dataset's root) is
+    // initialized first — `init_dir_zap` needs `&mut c`, so before any `io`
+    // borrow.
+    let needs_init = {
+        let io = zap_io(c, txg);
+        match Zap::open(c.sb.clone(), c.os_id, doid, &io) {
+            Ok(_) => false,
+            Err(Error::NotFound) => true,
+            Err(e) => return Err(e),
+        }
+    };
+    if needs_init {
+        init_dir_zap(c, doid, txg)?;
+    }
     let io = zap_io(c, txg);
     let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
     zap.add(name, zoid, &io)?;
@@ -2060,34 +2195,52 @@ fn dir_add(c: &mut Inner, doid: u64, name: &[u8], zoid: u64, txg: Txg) -> OxideR
     Ok(())
 }
 
-/// Whether `name` is present in directory `doid`'s ZAP.
+/// Whether `name` is present in directory `doid`'s ZAP (a directory with no
+/// ZAP block yet is empty).
 fn dir_contains(c: &Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<bool> {
     let io = zap_io(c, txg);
-    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
-    Ok(zap.contains(name, &io)?)
+    match Zap::open(c.sb.clone(), c.os_id, doid, &io) {
+        Ok(mut zap) => Ok(zap.contains(name, &io)?),
+        Err(Error::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-/// Look up `name` in directory `doid`'s ZAP.
+/// Look up `name` in directory `doid`'s ZAP (a directory with no ZAP block
+/// yet is empty, so the name is absent).
 fn dir_lookup(c: &Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<u64> {
     let io = zap_io(c, txg);
-    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
-    Ok(zap.lookup(name, &io)?)
+    match Zap::open(c.sb.clone(), c.os_id, doid, &io) {
+        Ok(mut zap) => Ok(zap.lookup(name, &io)?),
+        Err(Error::NotFound) => Err(Error::NotFound),
+        Err(e) => Err(e),
+    }
 }
 
-/// Remove `name` from directory `doid`'s ZAP.
+/// Remove `name` from directory `doid`'s ZAP (a directory with no ZAP block
+/// yet is empty, so the name is absent).
 fn dir_remove(c: &mut Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<()> {
     let io = zap_io(c, txg);
-    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
-    zap.remove(name, &io)?;
-    c.sb = zap.close();
-    Ok(())
+    match Zap::open(c.sb.clone(), c.os_id, doid, &io) {
+        Ok(mut zap) => {
+            zap.remove(name, &io)?;
+            c.sb = zap.close();
+            Ok(())
+        }
+        Err(Error::NotFound) => Err(Error::NotFound),
+        Err(e) => Err(e),
+    }
 }
 
-/// The entry count of directory `doid`'s ZAP.
+/// The entry count of directory `doid`'s ZAP (a directory with no ZAP block
+/// yet is empty).
 fn dir_count(c: &Inner, doid: u64, txg: Txg) -> OxideResult<u64> {
     let io = zap_io(c, txg);
-    let mut zap = Zap::open(c.sb.clone(), c.os_id, doid, &io)?;
-    Ok(zap.count(&io)?)
+    match Zap::open(c.sb.clone(), c.os_id, doid, &io) {
+        Ok(mut zap) => Ok(zap.count(&io)?),
+        Err(Error::NotFound) => Ok(0),
+        Err(e) => Err(e),
+    }
 }
 
 /// Write `data` to file `zoid` at `offset` (whole blocks; a partial first /
@@ -3110,7 +3263,7 @@ mod tests {
         let exec = MockExecutor::with_memory(mem.clone());
         let arc = ArcCache::new(64 << 20);
 
-        // Object 1 = the master node (reserved — so `next_object()` hands out
+        // Object 1 = the master node (reserved — so `next_zoid()` hands out
         // 3, the first real zoid), object 2 = the root dir (its bonus is the
         // record; block 0 is its child ZAP). The live OpenZFS ZPL layout.
         let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
@@ -3147,9 +3300,10 @@ mod tests {
         let sb = os.close();
         let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
 
-        // `create` in the root: allocates zoid 3 (the lowest-free object id),
-        // writes its record as the dnode's 264-byte bonus, adds `file → 3`
-        // to the root's ZAP (in the root znode's own object); the commit is a
+        // `create` in the root: allocates zoid 3 (one above the highest
+        // in-use object — the reserved master node + root), writes its
+        // record as the dnode's 264-byte bonus, adds `file → 3` to the
+        // root's ZAP (in the root znode's own object); the commit is a
         // no-op (no ZIL / header object to log to or write back).
         let zoid = zfs
             .create(2, b"file", TXG, 100, 1000, 1001, 0o644)
@@ -3225,6 +3379,137 @@ mod tests {
         assert_eq!(
             zfs.readdir(2, TXG).expect("readdir final"),
             vec![(String::from("file"), 3)]
+        );
+    }
+
+    #[test]
+    fn mount_c_discovers_root_from_master_node() {
+        // K9 G3.3 follow-up: a **live** C dataset's root is *not* the zfsfs
+        // conventional object 2 — OpenZFS allocates it after the reserved
+        // objects (34 in the golden layout), and the master node's (object 1)
+        // micro-ZAP pins it via the `ROOT` entry. `mount_c` must discover the
+        // root from that entry (falling back to the zfsfs convention when the
+        // master node has no ZAP, as in `c_layout_write_translation`).
+        let mem = fresh_mem();
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+
+        // Object 1 = the master node (block 0 = its micro-ZAP, `ROOT → 34`);
+        // object 34 = the root dir (bonus + child ZAP); object 35 = a file.
+        const ROOT: u64 = 34;
+        const FILE: u64 = 35;
+        let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+        os.create_object(
+            1,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::NONE,
+            ot::NONE,
+            &[],
+            TXG,
+            &exec,
+        )
+        .expect("master node");
+        os.write(
+            1,
+            0,
+            micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("master node micro header"),
+            TXG,
+            &arc,
+            &exec,
+        )
+        .expect("master node ZAP block 0");
+        let root_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 0, 2, 0, 0);
+        os.create_object(
+            ROOT,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::ZNODE,
+            ot::ZNODE,
+            &root_bonus,
+            TXG,
+            &exec,
+        )
+        .expect("root znode (obj 34)");
+        os.write(
+            ROOT,
+            0,
+            micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("root micro header"),
+            TXG,
+            &arc,
+            &exec,
+        )
+        .expect("root ZAP block 0");
+        let file_bonus = legacy_zpl_bonus(
+            1000,
+            2000,
+            3000,
+            500,
+            S_IFREG | 0o644,
+            4096,
+            ROOT,
+            1,
+            1000,
+            1001,
+        );
+        os.create_object(
+            FILE,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::ZNODE,
+            ot::ZNODE,
+            &file_bonus,
+            TXG,
+            &exec,
+        )
+        .expect("file znode (obj 35)");
+        let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+        os.write(FILE, 0, data.clone(), TXG, &arc, &exec)
+            .expect("file data");
+        let sb = os.close();
+
+        // The root's ZAP: `file → 35`; the master node's micro-ZAP: `ROOT → 34`.
+        let io = ZapIo::new(TXG, &arc, &exec);
+        let mut zap = Zap::open(sb.clone(), 1, ROOT, &io).expect("root ZAP");
+        zap.add(b"file", FILE, &io).expect("add file entry");
+        let sb = zap.close();
+        let mut zap = Zap::open(sb.clone(), 1, 1, &io).expect("master node ZAP");
+        zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
+        let sb = zap.close();
+
+        let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+
+        // The root is discovered from the master node, *not* the zfsfs
+        // convention (object 2 does not even exist in this dataset).
+        assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
+
+        // The read path resolves through the discovered root: `getattr` on the
+        // root, `lookup` / `readdir` through its ZAP, `read` byte-exact.
+        let st = zfs.getattr(ROOT, TXG).expect("getattr root");
+        assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "the root is a directory");
+        assert_eq!(zfs.lookup(ROOT, b"file", TXG).expect("lookup"), FILE);
+        assert_eq!(
+            zfs.readdir(ROOT, TXG).expect("readdir"),
+            vec![(String::from("file"), FILE)]
+        );
+        assert_eq!(zfs.read(FILE, 0, 4096, TXG).expect("read"), data);
+        assert_eq!(
+            zfs.getattr(2, TXG),
+            Err(Error::NotFound),
+            "object 2 is not the root"
+        );
+
+        // And the write path keys off the same discovered root: a `create` in
+        // the root allocates the next zoid and lands in the root's ZAP.
+        let new_zoid = zfs
+            .create(ROOT, b"new", TXG, 100, 1000, 1001, 0o644)
+            .expect("create in the discovered root");
+        assert_eq!(zfs.lookup(ROOT, b"new", TXG).expect("lookup new"), new_zoid);
+        let mut entries = zfs.readdir(ROOT, TXG).expect("readdir after create");
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            entries,
+            vec![
+                (String::from("file"), FILE),
+                (String::from("new"), new_zoid)
+            ]
         );
     }
 

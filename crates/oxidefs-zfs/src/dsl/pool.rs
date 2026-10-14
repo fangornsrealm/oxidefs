@@ -85,6 +85,7 @@ use crate::metaslab::{array_from_bytes, array_to_bytes, MetaslabGroup};
 use crate::vdev::{metaslab_shift_for, ASHIFT_MAX, ASHIFT_MIN};
 use crate::zap::abi::MzapHeader;
 use crate::zap::core::{Zap, ZapIo};
+use crate::zfsfs::Zfs;
 
 use super::abi::{
     DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DD_USED_CHILD, DD_USED_CHILD_RSRV,
@@ -285,22 +286,42 @@ const SUPERBLOCK_READ_SIZE: u64 = 256 * 1024;
 /// pattern): wraps any executor so the pool's public surface and the queued
 /// sync-task closures are non-generic.
 pub struct DslExecutor {
-    inner: Box<dyn ZioExecutor + Send + Sync>,
+    inner: Arc<dyn ZioExecutor + Send + Sync>,
 }
 
 impl core::fmt::Debug for DslExecutor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // `Box<dyn ZioExecutor>` is not `Debug`; describe the wrapper by name.
+        // `Arc<dyn ZioExecutor>` is not `Debug`; describe the wrapper by name.
         f.debug_struct("DslExecutor").finish_non_exhaustive()
+    }
+}
+
+impl Clone for DslExecutor {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
 impl DslExecutor {
     /// Wrap any executor.
+    ///
+    /// The kernel [`Arc`] has no `CoerceUnsized` (that would need nightly
+    /// `coerce_unsized` + `unsize`), so the concrete executor is coerced to
+    /// the `dyn ZioExecutor` object via the layout-safe raw-pointer hand-off
+    /// — the same pattern as `space_sink_from_concrete` and
+    /// `blockio::Arc<dyn BlockIo>::from_concrete`. The fixed-size prefix
+    /// fields (`count`, `weak`, `layout`) sit at identical offsets in
+    /// `ArcInner<T>` and `ArcInner<dyn ZioExecutor + Send + Sync>`, so
+    /// `Arc::drop` — which only touches those prefix fields and deallocates
+    /// with the stored `layout` — is well-formed for the trait-object type.
     #[must_use]
     pub fn new(executor: impl ZioExecutor + Send + Sync + 'static) -> Self {
+        let raw = Arc::new(executor).into_raw();
+        let coerced = raw as *const oxidefs_kernel::sync::ArcInner<dyn ZioExecutor + Send + Sync>;
         Self {
-            inner: Box::new(executor),
+            inner: unsafe { Arc::from_raw(coerced) },
         }
     }
 }
@@ -2224,6 +2245,43 @@ impl DslPool {
     /// packed array does not yet reference).
     pub fn close_dataset_objset(&mut self, dsobj: u64, os: Objset) {
         self.sb = os.close();
+        self.data_dirty.insert(dsobj);
+    }
+
+    /// Mount a C-layout ZPL dataset for the VFS data plane (K9 G3.3
+    /// follow-up): register the data-objset's `c_views` in the pool
+    /// superblock (an A→B import does not carry them), then hand a
+    /// [`Zfs`] engine over the pool's sb + executor, so the front-end's
+    /// C read/write translation (I2/I3) drives this in-pool dataset. The
+    /// returned [`Zfs`] opens its own `Objset` over the same sb (the
+    /// executor is shared, so its I/O reaches the pool's devices); when the
+    /// front-end is done, [`Self::adopt_dataset_objset_sb`] the sb
+    /// [`Zfs::close`] hands back and [`Self::sync`] (via the `Spa` sync) to
+    /// re-pack the writes into the C-visible dnode array.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_dataset_objset`].
+    pub fn zpl_mount_c(&mut self, dsobj: u64, txg: Txg) -> OxideResult<Zfs> {
+        // Register the data-objset's `c_views` in `self.sb` (the returned
+        // `Objset` is discarded — `Zfs::mount_c` opens its own over the
+        // same sb, and the registry is what the write path keys off).
+        self.open_dataset_objset(dsobj, txg)?;
+        Zfs::mount_c(
+            self.arc.clone(),
+            self.exec.clone(),
+            self.sb.clone(),
+            dsobj,
+            txg,
+        )
+    }
+
+    /// Adopt the superblock a [`Zfs`] engine closed over this dataset's data
+    /// objset (the [`Self::close_dataset_objset`] hand-off for an already-
+    /// closed sb), marking the dataset dirty so the next [`Self::sync`] re-
+    /// packs its records into the C-visible dnode array.
+    pub fn adopt_dataset_objset_sb(&mut self, dsobj: u64, sb: DmuSuperblock) {
+        self.sb = sb;
         self.data_dirty.insert(dsobj);
     }
 

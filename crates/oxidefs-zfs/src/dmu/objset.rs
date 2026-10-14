@@ -342,6 +342,16 @@ impl Objset {
             // following the (nonsense) device address (C `decode_embedded_bp`).
             return Self::decode_embedded(&dn.phys(), blkid);
         }
+        if bp.is_hole() && Self::tail_embedded_at(&dn.phys(), blkid) {
+            // A C **embedded** dnode carries its (single) data block inline in
+            // the dnode's own tail blkptr. Such a dnode has `dn_used == 0` (no
+            // *allocated* data block), so `load_blocks` skips seeding the block
+            // map and `dn.block` reports a hole — yet the embedded slot is only
+            // visible in the raw tail. Detect it there and decode directly (C
+            // `dmu_read` → `decode_embedded_bp` reads the dnode's inline data)
+            // instead of misclassifying the object as all-zeros.
+            return Self::decode_embedded(&dn.phys(), blkid);
+        }
         if bp.is_hole() {
             return Ok(vec![0u8; dn.dblksz() as usize]);
         }
@@ -364,6 +374,21 @@ impl Objset {
         Self::decode_embedded_blkptr(phys.blkptr_raw(blkid as usize))
     }
 
+    /// Whether the dnode's raw tail carries an **embedded** top-level blkptr
+    /// at `blkid` (C `SPA_FEATURE_EMBEDDED_DATA`, inline data in the dnode).
+    ///
+    /// `load_blocks` leaves the block map unseeded for such a dnode (its
+    /// `dn_used == 0` — no *allocated* data block — so the top-level slots are
+    /// never copied from the tail into the block map), which makes
+    /// `Dnode::block` report a hole. This checks the raw tail directly (the
+    /// same guard [`Self::decode_embedded`] applies) so the reader can recover
+    /// the inline slot the map hides.
+    fn tail_embedded_at(phys: &DnodePhys, blkid: u64) -> bool {
+        phys.dn_nlevels == 1
+            && blkid < phys.dn_nblkptr as u64
+            && BlkPtr::from_raw(phys.blkptr_raw(blkid as usize)).is_embedded()
+    }
+
     /// Decode one embedded block pointer (C `decode_embedded_bp`): extract the
     /// 14 payload words (112 bytes), take the first `PSIZE` stored bytes, and
     /// expand them to the `LSIZE` logical bytes — a plain copy when
@@ -371,11 +396,12 @@ impl Objset {
     pub(crate) fn decode_embedded_blkptr(raw: BlkPtrRaw) -> OxideResult<Vec<u8>> {
         let lsize = raw.bpe_lsize() as usize;
         let psize = raw.bpe_psize() as usize;
+        let comp = raw.bpe_compress();
         if lsize == 0 || psize > BPE_PAYLOAD_SIZE {
             return Err(Error::Corrupt);
         }
         let payload = raw.bpe_payload();
-        match ZioCompress::from_u8(raw.bpe_compress()) {
+        match ZioCompress::from_u8(comp) {
             Some(ZioCompress::Off) => {
                 // Uncompressed: the logical data is the first `lsize` stored
                 // bytes (C asserts `lsize == psize`).
@@ -386,11 +412,14 @@ impl Objset {
             }
             Some(ZioCompress::Lz4) => {
                 // The `psize` stored bytes are `[4-byte BE length][LZ4 block]`.
-                lz4_decompress(&payload[..psize], lsize).map_err(|_| Error::Corrupt)
+                lz4_decompress(&payload[..psize], lsize).map_err(|_e| Error::Corrupt)
             }
             // `None` (unknown) or a recognized-but-unimplemented algorithm
             // (zle / lzjb / gzip / zstd) on an embedded block.
-            _ => Err(Error::NotSupported),
+            other => {
+                let _ = other;
+                Err(Error::NotSupported)
+            }
         }
     }
 
@@ -713,6 +742,31 @@ impl Objset {
         used.extend(self.dnodes.keys().copied());
         used.extend(self.claimed.iter().copied());
         let id = crate::dmu::space::next_free_id(&used);
+        self.claimed.insert(id);
+        id
+    }
+
+    /// The next ZPL zoid to allocate on a C-layout dataset (K9 G3.3): one
+    /// above the highest in-use object id. C zoids extend past the reserved
+    /// skeleton (the master node, the SA objects, and the root znode) rather
+    /// than reusing a low hole — a golden C layout (skeleton objs 1, 32–36)
+    /// hands out 37, never the zfsfs-conventional 2, and a layout whose root
+    /// is obj 2 hands out 3. The id is claimed (like [`Self::next_object`])
+    /// so a batch of claims on one instance is never re-handed before its
+    /// owner materializes it.
+    #[must_use]
+    pub fn next_zoid(&mut self) -> u64 {
+        let mut max_obj = 1u64; // object 1 is reserved (the master node)
+        for &obj in self.record().objects.keys() {
+            max_obj = max_obj.max(obj);
+        }
+        for &obj in self.dnodes.keys() {
+            max_obj = max_obj.max(obj);
+        }
+        for &obj in self.claimed.iter() {
+            max_obj = max_obj.max(obj);
+        }
+        let id = max_obj.wrapping_add(1);
         self.claimed.insert(id);
         id
     }
@@ -1638,6 +1692,39 @@ mod tests {
         // The next hand-out is the hole, not one past `o3` (the old
         // monotonic `max + 1` behavior skipped it).
         assert_eq!(os.next_object(), o2, "G4: the freed id is reused");
+    }
+
+    #[test]
+    fn next_zoid_extends_past_the_highest_skeleton_object() {
+        // K9 G3.3: a C dataset's zoids extend past the reserved skeleton
+        // (the master node + SA objects + root znode) rather than reusing a
+        // low hole — so the first new zoid is `max(in-use) + 1`, never the
+        // zfsfs-conventional 2. Contrast `next_object`'s lowest-free rule
+        // (G4), which would hand out the colliding 2 on a golden layout.
+        let a = arc();
+        let dev = dev();
+
+        // A fresh objset: nothing above the reserved object 1 -> hands out 2.
+        let mut empty = Objset::create(VDEV, DBLKSZ).expect("create");
+        assert_eq!(empty.next_zoid(), 2, "empty objset -> 2");
+
+        // The I3 shape (root is obj 2): `{1, 2}` -> 3.
+        let mut i3 = Objset::create(VDEV, DBLKSZ).expect("create");
+        for obj in [1u64, 2] {
+            i3.write(obj, 0, vec![0u8; DBLKSZ as usize], TXG, &a, &dev)
+                .expect("seed skeleton object");
+        }
+        assert_eq!(i3.next_zoid(), 3, "root is obj 2 -> 3");
+
+        // The golden C skeleton (master node + SA objects + root znode):
+        // `{1, 32, 33, 34, 35, 36}` -> 37, never the colliding 2.
+        let mut golden = Objset::create(VDEV, DBLKSZ).expect("create");
+        for obj in [1u64, 32, 33, 34, 35, 36] {
+            golden
+                .write(obj, 0, vec![0u8; DBLKSZ as usize], TXG, &a, &dev)
+                .expect("seed skeleton object");
+        }
+        assert_eq!(golden.next_zoid(), 37, "golden skeleton -> 37");
     }
 
     #[test]

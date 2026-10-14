@@ -76,7 +76,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use oxidefs_core::{Txg, Zbookmark};
-use oxidefs_kernel::sync::Mutex;
+use oxidefs_kernel::sync::{Arc, Mutex};
 
 use crate::arc::cksum::arc_cksum_needed;
 use crate::chksum::{ZioChecksum, ZioCksum};
@@ -250,8 +250,23 @@ pub struct ArcStats {
 /// The ARC buffer cache (the C `arc_t`): the `zbookmark → BufHdr` hash, the
 /// LRU order, the size accounting against a target, and the read / write /
 /// eviction paths (see the module docs).
+///
+/// The cache state is behind a shared kernel [`Arc`] so an [`ArcCache`] can
+/// be cloned to a **shared** handle (the C `arc_t` is a single process-wide
+/// object shared by every pool / dataset): a pool and a [`Zfs`](
+/// crate::zfsfs::Zfs) mounted over one of its datasets drive the same ARC
+/// through cloned handles, so a write through one is visible (and never
+/// stale) to a read through the other.
 pub struct ArcCache {
-    inner: Mutex<ArcInner>,
+    inner: Arc<Mutex<ArcInner>>,
+}
+
+impl Clone for ArcCache {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 /// The lock-guarded cache state.
@@ -344,7 +359,7 @@ impl ArcCache {
     #[must_use]
     pub fn new(target: u64) -> Self {
         Self {
-            inner: Mutex::new(ArcInner {
+            inner: Arc::new(Mutex::new(ArcInner {
                 hash: BTreeMap::new(),
                 lru: BTreeMap::new(),
                 seq: 0,
@@ -360,7 +375,7 @@ impl ArcCache {
                 hits: 0,
                 misses: 0,
                 evictions: 0,
-            }),
+            })),
         }
     }
 

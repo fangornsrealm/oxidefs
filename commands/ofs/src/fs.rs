@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Result};
 use oxidefs_core::{Error, OxideResult, Txg};
+use std::ops::DerefMut;
 
 use crate::common::{engine_mode, parse_volume_size, validate_dataset_name};
 use crate::FsOp;
@@ -39,11 +40,28 @@ pub fn fs_error_detail(e: &Error) -> String {
 
 /// Open a ZPL dataset by name under the engine root (C `zfs_mount`),
 /// failing with the OpenZFS wording (rc 1) when it is missing.
-fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::Zfs {
+///
+/// K9 G3.3 follow-up: a `<pool>/<ds>` name tries the **in-pool** (C layout,
+/// A→B) surface first, then falls back to the **standalone** vdev surface
+/// (the B→A `zfsfs` layout, `<root>/fs/<name>.vdev`). A slashless name goes
+/// straight to the standalone surface.
+fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::ZplMount {
     let root = oxidefs_fuse::engine::default_root();
-    match oxidefs_fuse::engine::zpl_mount(&root, dataset, Txg::MINIMUM) {
-        Ok(zfs) => zfs,
-        Err(e) => {
+    let txg = Txg::MINIMUM;
+    let mount = if dataset.contains('/') {
+        oxidefs_fuse::engine::zpl_mount_in_pool(&root, dataset, txg).or_else(|e_inpool| {
+            oxidefs_fuse::engine::zpl_mount(&root, dataset, txg)
+                .map(oxidefs_fuse::engine::ZplMount::Standalone)
+                .map_err(|e| (e_inpool, e))
+        })
+    } else {
+        oxidefs_fuse::engine::zpl_mount(&root, dataset, txg)
+            .map(oxidefs_fuse::engine::ZplMount::Standalone)
+            .map_err(|e| (e.clone(), e))
+    };
+    match mount {
+        Ok(m) => m,
+        Err((_, e)) => {
             eprintln!(
                 "{}",
                 oxidefs_fuse::engine::error_message("open", dataset, &e)
@@ -54,17 +72,28 @@ fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::Zfs {
 }
 
 /// Open the dataset and run `f` over it, mapping an engine error to the
-/// `cannot <op> '<path>': <detail>` line (rc 1) — silent on success.
+/// `cannot <op> '<path>': <detail>` line (rc 1) — silent on success. The
+/// mount is committed after the op so an in-pool (C) mount's writes are
+/// C-visible (adopt + sync); a standalone mount is a no-op drop.
 fn fs_run(
     op: &str,
     dataset: &str,
     path: &str,
     f: impl FnOnce(&mut oxidefs_fuse::engine::Zfs) -> OxideResult<()>,
 ) {
-    let mut zfs = fs_mount(dataset);
-    if let Err(e) = f(&mut zfs) {
-        eprintln!("cannot {op} '{path}': {}", fs_error_detail(&e));
-        std::process::exit(1);
+    let mut mount = fs_mount(dataset);
+    let res = f(mount.deref_mut());
+    match res {
+        Ok(()) => {
+            if let Err(e) = mount.commit() {
+                eprintln!("cannot {op} '{path}': {}", fs_error_detail(&e));
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("cannot {op} '{path}': {}", fs_error_detail(&e));
+            std::process::exit(1);
+        }
     }
 }
 

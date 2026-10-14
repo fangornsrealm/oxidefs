@@ -25,9 +25,12 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::spa_engine::SpaPool;
 
 use oxidefs_core::cabi::{
     DMU_BACKUP_FEATURE_COMPRESSED, DMU_BACKUP_FEATURE_EMBED_DATA, DMU_BACKUP_FEATURE_LARGE_BLOCKS,
@@ -1598,6 +1601,106 @@ pub fn zpl_mount(root: &Path, name: &str, txg: Txg) -> OxideResult<Zfs> {
     Ok(zfs)
 }
 
+/// A mounted ZPL dataset (K9 G3.3 follow-up), in one of two places:
+/// standalone (its own vdev file) or in-pool (a C-layout dataset inside an
+/// imported SPA pool). Both expose the same [`Zfs`] data plane (via
+/// [`Deref`] / [`DerefMut`]); [`Self::commit`] is what makes an in-pool
+/// mount's writes C-visible (a standalone mount is already durable).
+pub enum ZplMount {
+    /// A standalone dataset vdev under `<root>/fs/` (the existing surface).
+    Standalone(Zfs),
+    /// A C-layout dataset inside an imported SPA pool (`<pool>/<ds>`): the
+    /// pool (kept open so it can be synced), the dataset's dsobj, and the
+    /// [`Zfs`] engine over the dataset's data objset.
+    InPool {
+        /// The [`Zfs`] engine (the data plane).
+        zfs: Zfs,
+        /// The imported SPA pool (the C data-objset's home).
+        pool: SpaPool,
+        /// The dataset's dsobj (the C data-objset id).
+        dsobj: u64,
+    },
+}
+
+impl Deref for ZplMount {
+    type Target = Zfs;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Standalone(zfs) => zfs,
+            Self::InPool { zfs, .. } => zfs,
+        }
+    }
+}
+
+impl DerefMut for ZplMount {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Standalone(zfs) => zfs,
+            Self::InPool { zfs, .. } => zfs,
+        }
+    }
+}
+
+impl ZplMount {
+    /// Commit the mount's mutations back to their backing store (K9 G3.3
+    /// follow-up): an in-pool mount adopts the closed superblock into the
+    /// pool (marking the dataset dirty) and syncs the SPA (re-packing the
+    /// dataset into the C-visible dnode array and refreshing the uberblock,
+    /// so the writes are C-visible and re-importable). A standalone mount is
+    /// already durable (its vdev is write-through), so this is a drop.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpaPool::sync`] (the label / uberblock write).
+    pub fn commit(self) -> OxideResult<()> {
+        match self {
+            Self::Standalone(zfs) => {
+                let _sb = zfs.close();
+                Ok(())
+            }
+            Self::InPool {
+                zfs,
+                mut pool,
+                dsobj,
+            } => {
+                let sb = zfs.close();
+                pool.spa.dsl_mut().adopt_dataset_objset_sb(dsobj, sb);
+                pool.sync()
+            }
+        }
+    }
+}
+
+/// Mount a C-layout ZPL dataset **inside an imported SPA pool** (K9 G3.3
+/// follow-up, the A→B in-pool data plane): `name` is the dataset's full
+/// name (`<pool>/<ds>`); the pool is opened from its registered leaf
+/// devices (the A→B import builds the dataset registry), the dataset's data
+/// objset is opened, and a [`Zfs`] engine is handed out over it — the
+/// front-end's C read / write translation (I2 / I3) then drives it. The
+/// returned [`ZplMount`] must be [`ZplMount::commit`]ed (or dropped, for a
+/// read-only op) so the writes are C-visible.
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — the pool is not registered / importable;
+/// - [`Error::DatasetNotFound`] — no such dataset in the pool;
+/// - [`Error::Corrupt`] / the mapped ZIO error — a bad data-objset root or
+///   a read failure.
+pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMount> {
+    // The pool name is the dataset name's first segment (`tank/data` →
+    // `tank`); a slashless name is treated as its own (registered) pool.
+    let pool_name = name.rsplit_once('/').map(|(head, _)| head).unwrap_or(name);
+    let mut pool = SpaPool::open(root, pool_name)?;
+    let dsobj = pool
+        .spa
+        .dsl()
+        .dataset_by_name(name)
+        .map(|d| d.dsobj)
+        .ok_or(Error::DatasetNotFound)?;
+    let zfs = pool.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
+    Ok(ZplMount::InPool { zfs, pool, dsobj })
+}
+
 /// The [`SpaceSink`] for the ZPL dataset `name` under `root` (K5
 /// D3.3/D3.4): its DSL pool (the dataset record's owner) + the dataset's
 /// dsobj. `None` when the dataset has no pool record (standalone datasets,
@@ -1750,7 +1853,10 @@ fn hold_timestamp(epoch: u64) -> String {
 ///   directory;
 /// - [`Error::NotFound`] — a component does not exist.
 pub fn resolve_path(zfs: &Zfs, path: &str, txg: Txg) -> OxideResult<u64> {
-    let mut zoid = ZFS_ROOT_OBJECT;
+    // The dataset's own root zoid (K9 G3.3 follow-up): the zfsfs convention
+    // (object 2) on a zfsfs mount, the master node's micro-ZAP `ROOT` entry
+    // (object 34 in the golden layout) on a C mount.
+    let mut zoid = zfs.root();
     for component in path.split('/') {
         if component.is_empty() || component == "." {
             continue;
@@ -3723,6 +3829,105 @@ mod tests {
             head.prop_used(),
             head_used_before,
             "the head is still untouched"
+        );
+    }
+
+    /// K9 G3.3 follow-up — the A→B front-end data plane end to end over a
+    /// **live C pool**: `SpaPool::create` + `zfs create tank/data` lay down
+    /// the C layout (the golden ZPL dataset shape — the master node's
+    /// micro-ZAP `ROOT → 34`, a fresh root dir with **no child ZAP**),
+    /// then `zpl_mount_in_pool` + `create` + `write` + `commit` (adopt +
+    /// sync), and a re-import reads the file back byte-exact. The C
+    /// translation (I2/I3) drives the in-pool dataset: the root is
+    /// discovered from the master node (not the zfsfs convention 2), the
+    /// first create lazily seeds the empty root's child ZAP, and the write
+    /// is C-visible after the commit (re-importable).
+    #[test]
+    fn zpl_mount_in_pool_writes_are_c_visible_after_reimport() {
+        let root = temp_root("eng_zpl_inpool");
+        let root = root.path();
+        // The C pool: one file-backed vdev (64 MiB, the parity baseline).
+        let dev = root.join("tank.vdev");
+        {
+            let f = fs::File::create(&dev).expect("create the vdev file");
+            f.set_len(64 << 20).expect("size the vdev");
+        }
+        // `zpool create tank <dev>` (the C layout — `Spa::create` →
+        // `DslPool::create_with_config`) + `zfs create tank/data` + the
+        // commit sync (the child's data objset is wired — the golden ZPL
+        // shape: root zoid 34, no child ZAP on the fresh root dir).
+        SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+        {
+            let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+            pool.spa.create_dataset("data").expect("create the dataset");
+            pool.sync()
+                .expect("commit the dataset (wire the data objset)");
+        }
+
+        // `ofs fs create tank/data file` + `ofs fs write tank/data file -d
+        // <data>` over the in-pool surface: the root is the C convention
+        // (34, via the master node), and the first create must seed the
+        // root's child ZAP (a fresh C root has none).
+        let data = b"hello C pool";
+        {
+            let mut mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount in pool");
+            assert_eq!(
+                mount.root(),
+                34,
+                "the C root is the master node's ROOT entry (not 2)"
+            );
+            let st = mount.getattr(mount.root(), TXG).expect("stat the root");
+            assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
+            assert!(
+                mount
+                    .readdir(mount.root(), TXG)
+                    .expect("readdir the empty root")
+                    .is_empty(),
+                "a fresh C dataset's root is empty (no child ZAP yet)"
+            );
+            let root = mount.root();
+            let zoid = mount
+                .create(root, b"file", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("create the file in the empty root");
+            mount
+                .write(zoid, 0, data, TXG, FIXED_NOW)
+                .expect("write the data");
+            assert_eq!(
+                mount
+                    .read(zoid, 0, data.len() as u64, TXG)
+                    .expect("read it back"),
+                data.to_vec()
+            );
+            mount.commit().expect("commit (adopt the sb + sync)");
+        }
+
+        // The re-import (a fresh pool open + dataset mount): the write is
+        // C-visible and reads back byte-exact.
+        let mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("re-import the pool");
+        assert_eq!(
+            mount.root(),
+            34,
+            "the root is still the master node's ROOT entry"
+        );
+        let zoid = mount
+            .lookup(mount.root(), b"file", TXG)
+            .expect("lookup the file");
+        let st = mount.getattr(zoid, TXG).expect("stat the file");
+        assert_eq!(st.st_mode & 0o170000, 0o100000, "a regular file");
+        assert_eq!(st.st_size, data.len() as u64);
+        assert_eq!(
+            mount.read(zoid, 0, st.st_size, TXG).expect("read the file"),
+            data.to_vec()
+        );
+        let mut entries = mount.readdir(mount.root(), TXG).expect("readdir the root");
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(entries, vec![("file".to_string(), zoid)]);
+        // Object 2 is **not** a znode on a C dataset (the zfsfs root
+        // convention does not apply).
+        assert_eq!(
+            mount.getattr(2, TXG).unwrap_err(),
+            Error::NotFound,
+            "obj 2 is absent on a C dataset"
         );
     }
 }
