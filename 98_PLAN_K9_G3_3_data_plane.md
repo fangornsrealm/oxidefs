@@ -50,8 +50,9 @@ pool. **G3.1** (dnode-array write-back) + **G3.2** (free/destroy in C form) are 
 
 ## 2. The gap (precisely, two parts)
 
-> Status 2026-10-13: **part 1 is closed** (I1 — `mount_core` / `mount_objset` landed green, see §3).
-> What remains is part 2 (I2 read translation, then I3 write).
+> Status 2026-10-14: **part 1 is closed** (I1 — `mount_core` / `mount_objset` landed green, see §3)
+> and **I2 (C znode read translation) is closed** (see §3). What remains is I3 (write
+> translation) + I4 (the live A→B gate).
 
 1. **Mount-over-objset (bounded, self-contained).** `Zfs` can only be constructed over a standalone
    vdev (its `mount` reads a fresh superblock; its `init` creates a fresh objset). It cannot be
@@ -71,60 +72,72 @@ pool. **G3.1** (dnode-array write-back) + **G3.2** (free/destroy in C form) are 
   the provided `sb` on a second executor → read back byte-exact); `cargo test -p oxidefs-zfs --lib`
   1191 pass; diagnostics 0/0.
 
-**I2 — C znode read translation.** *(oxidefs-zfs core this turn; the oxidefs-fuse `zpl_mount_in_pool`
-integration is the next step after the core is green — see §8)*
+**I2 — C znode read translation.** ✅ **DONE** (2026-10-14, green: `cargo test -p oxidefs-zfs --lib` 1192 pass,
+`cargo test -p oxidefs-fuse` green, zero warnings). The oxidefs-fuse `zpl_mount_in_pool`
+integration is the follow-up — see §8.
 
-**Design (verified against the tree 2026-10-13):**
+**Design (verified against the tree 2026-10-13, corrected against live C 2026-10-14):**
+
+> **Correction (2026-10-14):** the original I2 design placed a directory's child ZAP at a
+> **separate object** named by the dir znode's data-0 blkptr (the C `dmu_set_object` story,
+> `objid = Dva.offset >> 18`). **Live OpenZFS 2.4.4 refutes this**: `zdb -dddd` on a throwaway
+> pool (`x02zp/d1`, 101 entries) shows the dir's ZAP in the dir znode's **own dnode** —
+> `dnode maxblkid: 0`, "microzap: 6656 bytes, 101 entries" (a micro-ZAP block in the dnode's
+> own block map; a 1-entry dir is the 512-byte inline micro-ZAP), and the dataset has exactly
+> 7 objects (0, 2, 32, 33, 34, 35, 36 — no separate ZAP object). The C fork has no
+> `dmu_set_object` / `z_zap` / `znode.c` at all. **Consequence: no `c_zap_object` translation
+> exists — the dir ZAP is opened at `doid` directly, exactly as the zfsfs-native path already
+> does** (`Zap::open(sb, os_id, doid, io)`), and the Rust DMU substrate reads it (embedded-
+> blkptr decode for the inline case, the dnode block map otherwise). The only C-specific read
+> is the **znode record** (from the dnode's bonus, not the object-1 table).
 
 - **`Layout` discriminant on `Inner`** (`zfsfs/fs.rs`): `enum Layout { Zfsfs, C }` + a
   `layout: Layout` field on `Inner`. `init` / `mount_core` set `Zfsfs`; the new `mount_c` sets `C`.
-  The two layouts share the **file-data** path (`Objset::read(zoid, blk)`) and diverge on exactly
-  two reads:
+  The two layouts share the **file-data** path (`Objset::read(zoid, blk)`), the **dir ZAP**
+  path (the ZAP lives at `zoid` in both — verified against live C), and diverge on exactly one
+  read:
   | op | `Zfsfs` | `C` |
   |---|---|---|
   | znode record | object 1, block `zoid` = one 128-B `ZnodeRecord` | dnode `zoid`'s bonus (SA, 264-B legacy ZPL) |
-  | dir child ZAP | ZAP at object `zoid` | ZAP at the **object** in dnode `zoid`'s data-0 blkptr (C `dmu_set_object`) |
+  | dir child ZAP | ZAP at object `zoid` | ZAP at object `zoid` (the dir znode's own object) |
 - **`Zfs::mount_c(arc, exec, sb, os_id, txg)`** — the C-dataset mount: verify the objset exists
   (open/close), build `Shared`, and use a **dummy** `ZfsHeader::new(1, ZFS_FIRST_ZOID)` +
   `Zilog::new` (a C dataset has **no** zfsfs header object or ZIL — `mount_core` would fail on the
   header read, so `mount_c` is separate and does no header/ZIL I/O and no `persist_header_and_sb`).
 - **Read path branches** (`zfsfs/fs.rs`):
   - `read_znode_record` → `Layout::C` takes `read_c_znode_record`: `SaOs::new(sb, os_id)` (already
-    carries the 16-legacy ZPL layout 0) → `handle_get(zoid)` (reads bonus, byteswaps, index tab) →
+    carries the 16-legacy ZPL layout 0) → `handle_get(zoid)` (reads bonus, index tab) →
     `lookup` of attrs 0–3 (16-B timestamps → the 8-byte seconds half; the MVP drops the nsec), 5
     (mode), 6 (size), 8 (links → `zn_flags` low bits, `nlinks − 1`), 12 (uid), 13 (gid); build
     `ZnodeRecord::zeroed()` + `zn_fuid = Fuid::from_foid(zoid)`; `zn_projid` stays 0 (the
     `zpl_projid` dynamic attr is registered at 16+ and not in the legacy set — an I3 concern).
-  - `dir_lookup` / `readdir` → for `C`, resolve the ZAP object first via `c_zap_object` and open the
-    ZAP at **that** object (the ZAP encoding itself is the shared substrate — `Zap::open` is
-    layout-agnostic).
-- **`c_zap_object(c, doid, txg)`** — the C `DVA_GET_OBJECT` seam, **encoding verified in the Rust
-  DMU**: `Dva.offset` (bytes) = on-disk `dva_offset` (dnode units) `<< 9`; C's
-  `dmu_set_object` stores `dva_offset = objid << DNODE_SHIFT (9)`; so
-  `objid = Dva.offset >> 18` (and the fixture encodes `Dva.offset = zap_obj << 18`, `asize = 0` —
-  C leaves `asize` untouched; `is_hole` distinguishes by `offset == 0`). `dnode(doid)` must be
-  loaded first (`os.bonus(doid, …)` guarantees it).
+  - `dir_lookup` / `readdir` — **no change**: they already open the ZAP at `doid`, which is the
+    C-correct object (the dir znode's own) — the shared-substrate property verified above.
 - **`Objset::sync_dnode(objid, dirty, arc, txg, executor)`** (new pub, `dmu/objset.rs`) — the
-  missing seam: `Dnode::set_block(0, 0, bp)` (the C `dmu_set_object` form) updates only the
-  in-memory bptree; the record must be re-serialized + persisted. `sync_dnode` =
-  `dn.dnode_sync(dirty, …)` (copies the top-level blkptrs into the dnode tail) +
+  dnode commit seam (the C `dmu_set_object`-class form): `Dnode::set_block(0, 0, bp)` (or any
+  block edit) updates only the in-memory bptree; the record must be re-serialized + persisted.
+  `sync_dnode` = `dn.dnode_sync(dirty, …)` (copies the top-level blkptrs into the dnode tail) +
   `refresh_used` + `sync_dnode_record` — the same commit order as `set_bonus` /
-  `set_bonuslen` / `free_range`. Needed by the fixture; I3's write path will use it too.
+  `set_bonuslen` / `free_range`. I2's read path does not need it (the ZAP is read through the
+  shared substrate); **I3's write path will use it** for bonus/dnode commits.
 - **Mutation guard** — a C-layout mount is **read-only** in I2: every `&mut self` entry point
   (`create` / `mkdir` / `unlink` / `rmdir` / `rename` / `link` / `write` / `truncate` / `setattr` /
-  `set_projid` / `set_*_quota` / `set_*_objquota` / `set_dataset_quota` / `fsync` / `sync`) returns
-  `Error::NotSupported` on `Layout::C` (helper `require_zfsfs_layout`). Prevents silently writing
-  native-layout records into a C dataset (object 1 / object 3 are reserved in C ZPL — a mutation
-  would allocate and corrupt them). I3 lands the write translation and removes the guard.
-- **Fixture + test** (`zfsfs` test module, `MockExecutor`): build a C-layout dataset via the DMU
-  API — obj 2 = dir znode (`create_object(2, DBLKSZ, ot::ZNODE, ot::ZNODE, <264-B legacy bonus>, …)`
-  + `Zap::create_claim(sb, 1, 3, ZFS_ZAP_SALT, 0, 0, io)` + `dn.set_block(0, 0, <zap pointer>)` +
-  `os.sync_dnode(2, …)` + `zap.add(b"file", 4)`), obj 4 = file znode (bonus + `os.write(4, 0, data)`)
-  → `os.close()` → `Zfs::mount_c(…, sb, 1, TXG)` → assert `getattr(2)` is a dir, `readdir(2)` lists
-  `file → 4`, `lookup(2, "file") == 4`, `getattr(4)` size / mode correct, `read(4, 0, len)`
-  byte-exact, and a mutation (`write`) is refused with `NotSupported`.
-- **Verify:** `cargo test -p oxidefs-zfs --lib` (new test + full suite) + `cargo test -p oxidefs-fuse`
-  green; diagnostics 0/0.
+  `set_projid` / `set_*_quota` / `set_*_objquota` / `set_dataset_quota` / `fsync` / `sync` /
+  `recv`) returns `Error::NotSupported` on `Layout::C` (helper `require_zfsfs_layout`, called at
+  the entry of each). Prevents silently writing native-layout records into a C dataset (object 1
+  / object 3 are reserved in C ZPL — a mutation would allocate and corrupt them). I3 lands the
+  write translation and removes the guard.
+- **Fixture + test** (`zfsfs` test module, `MockExecutor`) — **landed as
+  `c_layout_read_translation_and_mutation_gate`**: build a C-layout dataset via the DMU API —
+  obj 2 = dir znode (`create_object(2, DBLKSZ, ot::ZNODE, ot::ZNODE, <264-B legacy bonus>, …)`
+  + `os.write(2, 0, <micro ZAP block 0>)`, i.e. the ZAP in the dir znode's own object, +
+  `Zap::open(sb, 1, 2, io)` + `zap.add(b"file", 4)`), obj 4 = file znode (bonus +
+  `os.write(4, 0, data)`) → `Zfs::mount_c(…, sb, 1, TXG)` → assert `getattr(2)` is a dir with the
+  bonus's mode / times / uid / gid, `readdir(2)` lists `file → 4`, `lookup(2, "file") == 4`,
+  `getattr(4)` size / mode correct, `read(4, 0, len)` byte-exact, `read` on the dir is
+  `IsADirectory`, a hole is `NotFound`, and a mutation (`write`) is refused with `NotSupported`.
+- **Verify:** `cargo test -p oxidefs-zfs --lib` 1192 pass (new test + full suite);
+  `cargo test -p oxidefs-fuse` green (223 lib + 8 + 1 doc); `cargo check` zero warnings.
 
 **I3 — C znode write translation.** *(large — the K8a-class core)*
 - Translate zfsfs mutations (`create` / `mkdir` / `write` / `truncate` / `setattr` / `rename` /
@@ -178,7 +191,8 @@ K8a (B→A: OpenZFS reads an OxideFS pool) is **done** (P0.6) — do **not** re-
 
 ## 8. This turn
 
-**I1 landed** (green, uncommitted per the "start implementing" scope). **Now: I2 core** — the
-C znode read translation in `oxidefs-zfs` (§3 I2 design) + the fixture + its test — and land it
-green. Then report state; the `zpl_mount_in_pool` / `ofs fs` routing integration and I3 (write)
-are the follow-ups, not started without the go-ahead. Do not regress the C-pinned surface.
+**I1 + I2 landed** (green; `c_layout_read_translation_and_mutation_gate` verifies the read path
++ the mutation gate). **Next:** I3 (C znode **write** translation — the K8a-class core, §3 I3)
+is the proposal; the oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing integration follows the
+write half (reads work today via `mount_c` over the in-pool objset). Do not regress the C-pinned
+surface; I3/I4 are not started without the go-ahead.
