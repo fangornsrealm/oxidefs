@@ -7949,7 +7949,7 @@ mod tests {
         pool.write_dataset(dsobj, TXG).expect("persist");
         let _sb = pool.close();
 
-        let mut pool2 = DslPool::open(
+        let pool2 = DslPool::open(
             "tank",
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
