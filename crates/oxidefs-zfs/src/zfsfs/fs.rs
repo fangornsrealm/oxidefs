@@ -2071,13 +2071,28 @@ fn write_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> 
 
 /// Write the znode record of a [`Layout::C`] dataset at `zoid` (K9 G3.3 I3):
 /// a C znode's record is its dnode's bonus — the 264-byte legacy ZPL SA bonus
-/// (the C `znode_phys_t`). Create the dnode on the first write (a
-/// `DMU_OT_ZNODE` carrying the 264-byte bonus, the C legacy non-SA form the I2
-/// read path decodes), rewrite its bonus thereafter (the dnode's `dn_bonuslen`
-/// already spans it). The `sync_dnode_record` at the end of each op persists
-/// the record + superblock (write-through; no separate header write).
+/// (the C `znode_phys_t`). Create the dnode on the first write, rewrite its
+/// bonus thereafter (the dnode's `dn_bonuslen` already spans it). The
+/// `sync_dnode_record` at the end of each op persists the record + superblock
+/// (write-through; no separate header write).
+///
+/// The dnode's `dn_type` is the C data type for the znode's file type — a
+/// regular file is `DMU_OT_PLAIN_FILE_CONTENTS`, a directory `DMU_OT_ZAP` —
+/// while the *bonus* type stays `DMU_OT_ZNODE` (the legacy non-SA form the I2
+/// read path decodes). The bonus's `zn_gen` must be non-zero: C
+/// `zfs_znode_alloc` rejects a legacy ZPL bonus with `zn_gen == 0`
+/// (`tmp_gen == 0` → NULL → `zfs_zget` returns ENOENT), so it carries the
+/// write's txg (C's "generation — txg of creation").
 fn write_c_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> OxideResult<()> {
-    let bonus = c_znode_bonus(rec);
+    let bonus = c_znode_bonus(rec, txg.to_u64());
+    // C regular files are `DMU_OT_PLAIN_FILE_CONTENTS`; directories are
+    // `DMU_OT_ZAP` (their child map). `DMU_OT_ZNODE` is the *bonus* type,
+    // not a valid data type — C reads the file through `dn_type`.
+    let dn_type = if rec.ftype() == S_IFDIR {
+        ot::OBJECT_DIRECTORY
+    } else {
+        ot::PLAIN_FILE_CONTENTS
+    };
     let mut os = Objset::open(
         c.sb.clone(),
         &c.shared.arc,
@@ -2091,7 +2106,7 @@ fn write_c_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -
         os.create_object(
             zoid,
             c.blocksize,
-            ot::ZNODE,
+            dn_type,
             ot::ZNODE,
             &bonus,
             txg,
@@ -2105,15 +2120,17 @@ fn write_c_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -
 /// Build the 264-byte legacy ZPL SA bonus (the C `znode_phys_t`,
 /// `sa_legacy_zpl_layout`) from a znode record — the inverse of
 /// [`read_c_znode_record`]: the four 16-byte timestamps (seconds in the first
-/// half, nsec zero), then `gen` (0), `mode`, `size`, `parent` (0), `links`
-/// (the record's link count), `xattr` / `rdev` / `flags` (0), `uid`, `gid`,
-/// the 32-byte pad (0), and the 88-byte ACL (0).
-fn c_znode_bonus(rec: &ZnodeRecord) -> Vec<u8> {
+/// half, nsec zero), then `gen` (the znode's generation — C
+/// `zfs_znode_alloc` requires it non-zero), `mode`, `size`, `parent` (0),
+/// `links` (the record's link count), `xattr` / `rdev` / `flags` (0), `uid`,
+/// `gid`, the 32-byte pad (0), and the 88-byte ACL (0).
+fn c_znode_bonus(rec: &ZnodeRecord, gen: u64) -> Vec<u8> {
     let mut b = vec![0u8; SA_LEGACY_ZPL_BONUSLEN];
     b[0..8].copy_from_slice(&rec.phys.zn_atime.to_le_bytes());
     b[16..24].copy_from_slice(&rec.phys.zn_mtime.to_le_bytes());
     b[32..40].copy_from_slice(&rec.phys.zn_ctime.to_le_bytes());
     b[48..56].copy_from_slice(&rec.phys.zn_crtime.to_le_bytes());
+    b[64..72].copy_from_slice(&gen.to_le_bytes());
     b[72..80].copy_from_slice(&rec.zn_mode.to_le_bytes());
     b[80..88].copy_from_slice(&rec.zn_size.to_le_bytes());
     b[96..104].copy_from_slice(&(rec.link_count() as u64).to_le_bytes());
@@ -3499,6 +3516,97 @@ mod tests {
             zfs.readdir(2, TXG).expect("readdir final"),
             vec![(String::from("file"), 3)]
         );
+    }
+
+    #[test]
+    fn c_layout_znode_dnode_type_and_gen() {
+        // B→A interop (the C VFS gap): C `zfs_znode_alloc` (zfs_znode_os.c)
+        // returns NULL when the legacy ZPL bonus's `zn_gen` is 0 (`tmp_gen
+        // == 0` → `zfs_zget` ENOENT — `stat`/`ls` fail on every oxide-created
+        // znode), and C reads a znode's data through its dnode's `dn_type`
+        // (a file is `DMU_OT_PLAIN_FILE_CONTENTS`, a dir `DMU_OT_ZAP`) — its
+        // bonus type is only `DMU_OT_ZNODE` (the legacy layout marker). Both
+        // invariants must hold for every znode a [`Layout::C`] mount creates.
+        let mem = fresh_mem();
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+
+        // Same C skeleton as `c_layout_write_translation`: obj 1 = the
+        // reserved master node, obj 2 = the root dir (bonus + child ZAP).
+        let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+        os.create_object(
+            1,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::NONE,
+            ot::NONE,
+            &[],
+            TXG,
+            &exec,
+        )
+        .expect("master node");
+        let root_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 0, 2, 0, 0);
+        os.create_object(
+            2,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::ZNODE,
+            ot::ZNODE,
+            &root_bonus,
+            TXG,
+            &exec,
+        )
+        .expect("root znode");
+        os.write(
+            2,
+            0,
+            micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("micro header"),
+            TXG,
+            &arc,
+            &exec,
+        )
+        .expect("root ZAP block 0");
+        let sb = os.close();
+        let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+
+        // One file, one dir — both records written by
+        // `write_c_znode_record`.
+        let file = zfs
+            .create(2, b"f", TXG, 100, 1000, 1001, 0o644)
+            .expect("create");
+        let dir = zfs
+            .mkdir(2, b"sub", TXG, 100, 1000, 1001, 0o755)
+            .expect("mkdir");
+
+        // Read the dnodes back (the post-write superblock carries the record
+        // table): the C `dn_type` contract. The mount owns `arc`/`exec`, so
+        // the read-back takes fresh handles over the same shared vdev memory.
+        let arc2 = ArcCache::new(64 << 20);
+        let exec2 = MockExecutor::with_memory(mem.clone());
+        let sb = zfs.close();
+        let mut os = Objset::open(sb, &arc2, 1, TXG, &exec2).expect("reopen");
+        assert_eq!(
+            os.object_type(file),
+            Some(ot::PLAIN_FILE_CONTENTS),
+            "the file dnode is PLAIN_FILE_CONTENTS"
+        );
+        assert_eq!(
+            os.object_type(dir),
+            Some(ot::OBJECT_DIRECTORY),
+            "the dir dnode is a ZAP"
+        );
+
+        // And the bonus's `zn_gen` (offset 64) is non-zero on both — the
+        // value C `zfs_znode_alloc` requires, zero meaning NULL znode →
+        // ENOENT.
+        for zoid in [file, dir] {
+            let bonus = os.bonus(zoid, &arc2, TXG, &exec2).expect("bonus");
+            assert_eq!(
+                bonus.len(),
+                SA_LEGACY_ZPL_BONUSLEN,
+                "a 264-byte legacy ZPL bonus"
+            );
+            let gen = u64::from_le_bytes(bonus[64..72].try_into().expect("8 bytes"));
+            assert!(gen != 0, "zn_gen is non-zero (C requires it)");
+        }
     }
 
     #[test]

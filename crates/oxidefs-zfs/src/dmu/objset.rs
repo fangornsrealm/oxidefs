@@ -1005,6 +1005,16 @@ impl Objset {
             .filter(|&b| b != 0)
     }
 
+    /// The object's data type (C `dmu_object_info`'s `doi_type`, i.e. the
+    /// dnode's `dn_type` — a `DMU_OT_*` constant): the type the object's
+    /// data blocks carry (a ZAP for a directory, `PLAIN_FILE_CONTENTS` for
+    /// a file, ...), distinct from its bonus type. `None` if the object is
+    /// not loaded.
+    #[must_use]
+    pub fn object_type(&self, objid: u64) -> Option<u8> {
+        self.dnodes.get(&objid).map(|dn| dn.phys().dn_type)
+    }
+
     /// The number of in-memory objects (the C `os_dnodes` count, MVP).
     #[must_use]
     pub fn object_count(&self) -> usize {
