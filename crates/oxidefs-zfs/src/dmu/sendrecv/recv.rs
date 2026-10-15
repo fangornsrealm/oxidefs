@@ -190,6 +190,12 @@ struct RecvCookie<'a, E: ZioExecutor> {
     /// `drc_fromguid`). A non-zero value gates the re-claim of an object that
     /// already exists on the target (the incremental-receive reconcile).
     fromguid: u64,
+    /// The stream is a resume send (`DMU_BACKUP_FEATURE_RESUMING`; C
+    /// `resuming`). Relaxes the full-stream `AlreadyExists` gate in
+    /// [`Self::recv_object`]: a resume stream re-declares `resume_object`
+    /// (already on the target), and C `receive_object` reconciles it rather
+    /// than rejecting it.
+    resuming: bool,
     /// The most recent `DRR_OBJECT_RANGE` bounds (C `rwa->or_firstobj` /
     /// `rwa->or_numslots`); zero until the first range record.
     or_firstobj: u64,
@@ -294,14 +300,16 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
         }
 
         if self.os.contains_object(o.drr_object) {
-            if self.fromguid == 0 {
+            if self.fromguid == 0 && !self.resuming {
                 // A full stream must not re-declare an object that already
                 // exists on the target (C: a full receive's target dataset
-                // is expected to be empty).
+                // is expected to be empty). A resume stream (C `resuming`)
+                // is exempt: it re-declares `resume_object`, which C
+                // `receive_object` reconciles (below) rather than rejects.
                 return Err(Error::AlreadyExists);
             }
-            // Incremental (C `receive_object`'s re-claim branch): the object
-            // survives from the ancestor snapshot; reconcile its attributes.
+            // Incremental (C `receive_object`'s re-claim branch) or a resume
+            // re-declaration: the object survives; reconcile its attributes.
             self.reconcile_object(o, bonus, dblksz)?;
         } else {
             // A fresh object: allocate it with the received attributes
@@ -631,13 +639,35 @@ pub struct RecvBegin {
     /// that already exists on the target (the incremental-receive
     /// reconcile).
     pub fromguid: u64,
-    /// The resumable-receive state seeded by the BEGIN record (C
-    /// `dmu_recv_begin_sync`'s initial state), `None` when the stream is
-    /// not resumable — advanced by `save_resume_state` as records are
-    /// applied in [`recv_into`].
+    /// `DRR_BEGIN.drr_toguid` — the stream's target (source-dataset) GUID. A
+    /// resume receive verifies the saved state's `to_guid` against this (C
+    /// `dmu_recv_resume_begin_check`: `DS_FIELD_RESUME_TOGUID == drr_toguid`).
+    pub toguid: u64,
+    /// The stream is a resume send (`DMU_BACKUP_FEATURE_RESUMING`; C
+    /// `dmu_recv_begin`'s `resuming` classification). C sets this flag on a
+    /// send iff `resumeobj != 0 || resumeoff != 0` (`zfs send -t`); a fresh
+    /// / incremental send does **not** carry it. When set, the receive uses
+    /// the dataset's **saved** resume state (C `dmu_recv_resume_begin_sync`) —
+    /// it is not re-seeded here.
+    pub resuming: bool,
+    /// The resume object the stream resumes from (`BEGIN` nvlist
+    /// `resume_object`; C `BEGINNV_RESUME_OBJECT`), `None` when the stream
+    /// is not a resume or the field is absent. Verified against the saved
+    /// state by [`ResumeToken::resume_check`] before the body is replayed.
+    pub resume_object: Option<u64>,
+    /// The resume offset within `resume_object` (`BEGIN` nvlist
+    /// `resume_offset`; C `BEGINNV_RESUME_OFFSET`), `None` when the stream
+    /// is not a resume or the field is absent.
+    pub resume_offset: Option<u64>,
+    /// The resumable-receive state being tracked: the **seed** initial state
+    /// (a fresh resumable receive — C `dmu_recv_begin_sync`) or the dataset's
+    /// **saved** state (a resume receive, supplied by the engine). `None` when
+    /// the stream is not resumable — advanced by `save_resume_state` as
+    /// records are applied in [`recv_into`].
     pub resume_state: Option<ResumeToken>,
     /// Cumulative stream payload bytes read (the BEGIN record's payload;
-    /// C `drc_bytes_read`).
+    /// C `drc_bytes_read`). For a resume receive the engine seeds this with
+    /// the saved state's `bytes` (C `drc_bytes_read += saved bytes`).
     pub bytes_read: u64,
 }
 
@@ -692,14 +722,37 @@ pub fn recv_begin<Io: FdIo>(
         return Err(Error::NotSupported);
     }
 
-    // A resumable stream (C `DMU_BACKUP_FEATURE_RESUMING`) received with the
-    // resumable intent (`zfs receive -s`) seeds the resume state here (C
-    // `dmu_recv_begin_sync` writes the initial state; `save_resume_state`
-    // advances it as records are applied in [`recv_into`]). C gates the
-    // initial write on the stream flag and the per-record advance on
-    // `drc_resumable`; we require both.
-    let resuming = resumable && featureflags & DMU_BACKUP_FEATURE_RESUMING != 0;
+    // A resume stream (C `DMU_BACKUP_FEATURE_RESUMING`) carries the
+    // `resume_object` / `resume_offset` pair in its BEGIN nvlist payload (C
+    // `setup_resume_points` + `dmu_recv_begin`'s `nvlist_unpack`); a fresh /
+    // incremental send has an empty payload. C dispatches on the flag alone:
+    //   * RESUMING set   → `dmu_recv_resume_begin_sync` — uses the dataset's
+    //     **saved** state (the engine supplies it; not re-seeded here).
+    //   * RESUMING unset → `dmu_recv_begin_sync` — seeds the state gated on
+    //     `drc_resumable` (the `-s` flag) **alone**.
+    // The old oxide gate (`resumable && RESUMING`) was wrong in both
+    // directions: it failed to seed a fresh `-s` receive and re-seeded a
+    // resume receive (clobbering the saved state).
+    let resuming = featureflags & DMU_BACKUP_FEATURE_RESUMING != 0;
+    let (resume_object, resume_offset) = if resuming {
+        // The nvlist is hard-required by C `resume_check`: a missing key is
+        // EINVAL. An absent / empty payload therefore leaves both `None` and
+        // the engine's `resume_check` rejects the stream.
+        if first.payload.is_empty() {
+            (None, None)
+        } else {
+            let nvl = oxidefs_nvpair::Nvlist::unpack(&first.payload)
+                .map_err(|_| Error::InvalidArgument)?;
+            (nvl.get_u64("resume_object"), nvl.get_u64("resume_offset"))
+        }
+    } else {
+        (None, None)
+    };
     let resume_state = if resuming {
+        // The engine fills this from the dataset's saved state (C
+        // `dmu_recv_resume_begin_sync` reads `DS_FIELD_RESUME_*`).
+        None
+    } else if resumable {
         Some(ResumeToken::receive_begin_state(
             featureflags,
             begin.drr_toguid,
@@ -714,6 +767,10 @@ pub fn recv_begin<Io: FdIo>(
         raw,
         spill: (begin.drr_flags & 0x08) != 0, // DRR_FLAG_SPILL_BLOCK (1 << 3)
         fromguid: begin.drr_fromguid,
+        toguid: begin.drr_toguid,
+        resuming,
+        resume_object,
+        resume_offset,
         resume_state,
         bytes_read: first.payload.len() as u64,
     })
@@ -740,9 +797,15 @@ pub fn recv_begin<Io: FdIo>(
 ///
 /// # Returns
 ///
-/// The resumable-receive state the receive reached (C `dmu_recv_begin_sync`
-/// initial state advanced by `save_resume_state`), for the caller (the
-/// dataset) to store — `None` when the stream is not resumable.
+/// A `(result, resume_state)` pair. `result` is `Ok(())` when the body
+/// replayed to a clean `DRR_END`, or the mapped error (a truncated /
+/// checksum-mismatched stream, a rejected record, …). `resume_state` is the
+/// resumable-receive state the receive reached — the C `dmu_recv_begin_sync`
+/// initial state (or the engine-supplied saved state) advanced by
+/// `save_resume_state` — and is returned **even when `result` is an error**
+/// (a truncated resumable receive keeps its partial state for `zfs send -t`;
+/// C persists it to the dataset on truncation). `None` when the stream is
+/// not resumable.
 ///
 /// # Errors
 ///
@@ -758,7 +821,7 @@ pub fn recv_into<Io: FdIo, E: ZioExecutor>(
     executor: &E,
     stream: &mut StreamReader<Io>,
     begin: RecvBegin,
-) -> OxideResult<Option<ResumeToken>> {
+) -> (OxideResult<()>, Option<ResumeToken>) {
     let mut cookie = RecvCookie {
         os,
         arc,
@@ -767,14 +830,15 @@ pub fn recv_into<Io: FdIo, E: ZioExecutor>(
         spill: begin.spill,
         raw: begin.raw,
         fromguid: begin.fromguid,
+        resuming: begin.resuming,
         or_firstobj: 0,
         or_numslots: 0,
         max_object: 0,
         resume_state: begin.resume_state,
         bytes_read: begin.bytes_read,
     };
-    recv_body(&mut cookie, stream)?;
-    Ok(cookie.resume_state)
+    let result = recv_body(&mut cookie, stream);
+    (result, cookie.resume_state)
 }
 
 /// The body loop: dispatch each record until the clean EOF after `DRR_END`
@@ -825,7 +889,8 @@ pub fn recv_full<Io: FdIo, E: ZioExecutor>(
     resumable: bool,
 ) -> OxideResult<Option<ResumeToken>> {
     let begin = recv_begin(stream, resumable)?;
-    recv_into(os, arc, txg, executor, stream, begin)
+    let (result, state) = recv_into(os, arc, txg, executor, stream, begin);
+    result.map(|_| state)
 }
 
 /// Dispatch one body record (C `receive_process_record`'s `switch`).
@@ -986,13 +1051,13 @@ mod tests {
         );
     }
 
-    /// A resumable stream (the `DMU_BACKUP_FEATURE_RESUMING` bit) received
-    /// with the resumable intent yields the final resume state (C
-    /// `dmu_recv_begin_sync` initial state, advanced by `save_resume_state`)
-    /// — the dataset's saved position a later `zfs send -t` would resume from.
+    /// A fresh (non-resume) send received with the resumable intent (`zfs
+    /// receive -s`) seeds and advances the resume state (C
+    /// `dmu_recv_begin_sync` — gated on `drc_resumable` **alone**, the stream
+    /// carries **no** `DMU_BACKUP_FEATURE_RESUMING`). The final state is the
+    /// dataset's saved position a later `zfs send -t` would resume from.
     #[test]
     fn resumable_receive_tracks_state() {
-        use oxidefs_core::cabi::DMU_BACKUP_FEATURE_RESUMING;
         let a = arc();
         let d = dev();
         // Source: one file object, three written blocks.
@@ -1004,9 +1069,10 @@ mod tests {
         src.write(10, 2, vec![0xC0u8; DBLKSZ as usize], TXG, &a, &d)
             .expect("w2");
 
-        // A resumable send: the RESUMING bit + the target identity.
+        // A **fresh** send: no `DMU_BACKUP_FEATURE_RESUMING` (C sets it only
+        // for a `zfs send -t` resume). Trackability comes from the `receive -s`
+        // intent (`resumable=true`), not the stream.
         let begin = SendBegin {
-            featureflags: DMU_BACKUP_FEATURE_RESUMING,
             toguid: 87654321,
             toname: "tank/dst".to_string(),
             is_snapshot: true,
@@ -1035,11 +1101,11 @@ mod tests {
         assert!(!state.largeblock_ok && !state.embed_ok && !state.compress_ok && !state.raw_ok);
     }
 
-    /// A non-resumable stream yields no resume state, even when received with
-    /// the resumable intent (C gates the initial write on the stream's
-    /// `DMU_BACKUP_FEATURE_RESUMING`).
+    /// A fresh send received **without** the resumable intent (`zfs receive`
+    /// without `-s`) yields no resume state — C `dmu_recv_begin_sync` seeds
+    /// only when `drc_resumable` is set.
     #[test]
-    fn non_resumable_stream_yields_no_state() {
+    fn non_resumable_receive_yields_no_state() {
         let a = arc();
         let d = dev();
         let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
@@ -1050,8 +1116,56 @@ mod tests {
         let io = MemFdIo::new();
         io.register(FD, bytes);
         let mut r = StreamReader::new(io, FD);
-        let state = recv_full(&mut os, &a, TXG, &d, &mut r, true).expect("receive");
-        assert!(state.is_none(), "no DMU_BACKUP_FEATURE_RESUMING → no state");
+        let state = recv_full(&mut os, &a, TXG, &d, &mut r, false).expect("receive");
+        assert!(state.is_none(), "no resumable intent (no `-s`) → no state");
+    }
+
+    /// A resume send (the `DMU_BACKUP_FEATURE_RESUMING` bit + the BEGIN nvlist
+    /// `resume_object` / `resume_offset`) is classified `resuming` by
+    /// [`recv_begin`], decodes the nvlist, and does **not** seed a state — C
+    /// `dmu_recv_resume_begin_sync` uses the dataset's *saved* state (which
+    /// the engine supplies), so the driver-level [`recv_full`] yields `None`.
+    #[test]
+    fn resume_stream_is_resuming_and_does_not_seed() {
+        use oxidefs_core::cabi::DMU_BACKUP_FEATURE_RESUMING;
+        let a = arc();
+        let d = dev();
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.write(10, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w0");
+        src.write(10, 1, vec![0xB0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("w1");
+
+        // A `zfs send -t` resume: RESUMING bit + the resume position.
+        let begin = SendBegin {
+            featureflags: DMU_BACKUP_FEATURE_RESUMING,
+            toguid: 87654321,
+            toname: "tank/dst".to_string(),
+            is_snapshot: true,
+            resume_object: 10,
+            resume_offset: DBLKSZ,
+            ..SendBegin::default()
+        };
+        let bytes = capture_send(src, &a, &d, &begin);
+
+        let io = MemFdIo::new();
+        io.register(FD, bytes);
+        let mut r = StreamReader::new(io, FD);
+        let b = recv_begin(&mut r, false).expect("recv_begin");
+        assert!(b.resuming, "RESUMING bit → classified resuming");
+        assert_eq!(b.resume_object, Some(10), "nvlist resume_object");
+        assert_eq!(b.resume_offset, Some(DBLKSZ), "nvlist resume_offset");
+        assert!(
+            b.resume_state.is_none(),
+            "a resume stream is not re-seeded (the engine supplies the saved state)"
+        );
+
+        // A fresh target has no saved state, so the body still applies (the
+        // gate is relaxed for `resuming`) and yields no state.
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let (res, state) = recv_into(&mut os, &a, TXG, &d, &mut r, b);
+        res.expect("the resume body applies onto a fresh target");
+        assert!(state.is_none(), "no saved state supplied → no state out");
     }
 
     #[test]
@@ -1245,7 +1359,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let mut w = stream_writer();
-        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_begin(&raw_begin(), &[]).expect("BEGIN");
         w.write_end(&drr_end()).expect("END");
         let io = w.into_inner();
         let bytes = io.written(FD);
@@ -1355,7 +1469,8 @@ mod tests {
     /// driver's error (panicking if the stream is accepted).
     fn range_stream_err(featureflags: u64, r: &DrrObjectRange, a: &ArcCache, d: &Plain) -> Error {
         let mut w = stream_writer();
-        w.write_begin(&raw_begin_with(featureflags)).expect("BEGIN");
+        w.write_begin(&raw_begin_with(featureflags), &[])
+            .expect("BEGIN");
         w.write_object_range(r).expect("OBJECT_RANGE");
         w.write_end(&drr_end()).expect("END");
         let io = w.into_inner();
@@ -1384,7 +1499,7 @@ mod tests {
         // WRITE(1, 0), a past-EOF FREE, END.
         let dnp = src.dnode(1).expect("dnode").phys();
         let mut w = stream_writer();
-        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_begin(&raw_begin(), &[]).expect("BEGIN");
         w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
             .expect("OBJECT_RANGE");
         w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
@@ -1426,7 +1541,7 @@ mod tests {
         let a = arc();
         let d = dev();
         let mut w = stream_writer();
-        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_begin(&raw_begin(), &[]).expect("BEGIN");
         w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
             .expect("OBJECT_RANGE");
         // Object 33 is outside the declared [0, 32) range (C → EINVAL).
@@ -1492,7 +1607,7 @@ mod tests {
         // [4096, 8192) — C `receive_redact` processes these as frees.
         let dnp = src.dnode(1).expect("dnode").phys();
         let mut w = stream_writer();
-        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_begin(&raw_begin(), &[]).expect("BEGIN");
         w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
             .expect("OBJECT_RANGE");
         w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
@@ -1546,7 +1661,7 @@ mod tests {
             .expect("w0");
         let dnp = src.dnode(1).expect("dnode").phys();
         let mut w = stream_writer();
-        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_begin(&raw_begin(), &[]).expect("BEGIN");
         w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
             .expect("OBJECT_RANGE");
         w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
@@ -1577,7 +1692,7 @@ mod tests {
             .expect("create_object");
         let dnp = src.dnode(1).expect("dnode").phys();
         let mut w = stream_writer();
-        w.write_begin(&raw_begin()).expect("BEGIN");
+        w.write_begin(&raw_begin(), &[]).expect("BEGIN");
         w.write_object_range(&object_range(0, DNODES_PER_BLOCK))
             .expect("OBJECT_RANGE");
         w.write_object(&raw_object(1, dnp.dn_checksum, dnp.dn_compress), &[])
@@ -1691,7 +1806,7 @@ mod tests {
         // The delta: BEGIN(fromguid), OBJECT(10, same props),
         // WRITE(10, block 3), END.
         let mut w = stream_writer();
-        w.write_begin(&inc_begin(42)).expect("BEGIN");
+        w.write_begin(&inc_begin(42), &[]).expect("BEGIN");
         w.write_object(
             &plain_object(10, ot::PLAIN_FILE_CONTENTS, DBLKSZ, 0, 0),
             &[],
@@ -1739,7 +1854,7 @@ mod tests {
 
         // The delta re-declares object 10 at 8 KiB (props differ).
         let mut w = stream_writer();
-        w.write_begin(&inc_begin(42)).expect("BEGIN");
+        w.write_begin(&inc_begin(42), &[]).expect("BEGIN");
         w.write_object(
             &plain_object(10, ot::PLAIN_FILE_CONTENTS, 2 * DBLKSZ, 0, 0),
             &[],
@@ -1786,7 +1901,7 @@ mod tests {
 
         // The delta: the same object re-declared **without** the spill flag.
         let mut w = stream_writer();
-        w.write_begin(&inc_begin(42)).expect("BEGIN");
+        w.write_begin(&inc_begin(42), &[]).expect("BEGIN");
         w.write_object(&plain_object(1, ot::SA, DBLKSZ, 0, 0), &[])
             .expect("OBJECT");
         w.write_end(&drr_end()).expect("END");
@@ -1817,7 +1932,7 @@ mod tests {
 
         // A full stream (fromguid 0) re-declaring object 10.
         let mut w = stream_writer();
-        w.write_begin(&SendBegin::default().to_drr_begin())
+        w.write_begin(&SendBegin::default().to_drr_begin(), &[])
             .expect("BEGIN");
         w.write_object(
             &plain_object(10, ot::PLAIN_FILE_CONTENTS, DBLKSZ, 0, 0),

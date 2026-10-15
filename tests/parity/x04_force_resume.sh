@@ -10,10 +10,11 @@
 # with the pinned two-line text; `-F` succeeds silently and leaves the
 # target unmounted (mount before reading).
 #
-# oxide branch: the `-f` subpath is real (the refusal is the single-line
+# oxide branch: the resume subpath is real (the truncated `-s` receive keeps
+# the partial + yields the token; `ofs send -t <token>` resumes the source
+# (no dataset arg); a plain `receive` completes the target; md5 parity; the
+# token clears). The `-f` subpath is real (the refusal is the single-line
 # `dataset already exists` C-parity text; `-f` force-receives; md5 parity).
-# The resume subpath is a printed SKIP: `ofs send -t` is pinned
-# not-supported (engine resume lands in K6-13/K5).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 DS="$POOL/fdata"
@@ -122,7 +123,7 @@ elif [ "$BACKEND" = oxide ]; then
     OFS="$BIN/ofs"
     printf 'X04 [oxide]\n'
 
-    # ── -f subpath (the C -F surface) ────────────────────────────────────
+    # The source dataset (shared by both subpaths): formatted, 8 MiB payload.
     run_cmd "$OFS" create "$DS"
     assert_rc 0 "$RC" "create $DS"
     run_cmd "$OFS" fs format "$DS" --size 64M
@@ -132,6 +133,60 @@ elif [ "$BACKEND" = oxide ]; then
     run_cmd "$OFS" fs write "$DS" f.bin --file "$WORK/x4-8m.bin"
     assert_rc 0 "$RC" "write f.bin (8 MiB)"
 
+    # A full stream of the source (shared by both subpaths).
+    run_cmd "$OFS" send "$DS" -o "$FULL"
+    assert_rc 0 "$RC" "send $DS -o stream"
+    [ -s "$FULL" ] || fail "send produced an empty stream"
+
+    # ── resume subpath ─────────────────────────────────────────────
+    N=$(( $(wc -c < "$FULL") / 2 ))
+    head -c "$N" "$FULL" > "$PART"
+
+    # A truncated `-s` receive is refused (rc 1) but keeps the partial target
+    # and yields the resume token (the 4-line C-parity hint on stderr).
+    run_cmd "$OFS" receive --target "$CP" -s -i "$PART"
+    assert_rc 1 "$RC" "partial receive (-s) refused (rc 1)"
+    assert_contains "partial: the incomplete-stream text" \
+        "cannot receive new filesystem stream: checksum mismatch or incomplete stream" "$ERR"
+    assert_contains "partial: the saved-snapshot text" \
+        "Partially received snapshot is saved" "$ERR"
+    assert_contains "partial: the resume-hint text" \
+        "A resuming stream can be generated on the sending system by running" "$ERR"
+    assert_contains "partial: the resume-command text" \
+        "zfs send -t 1-" "$ERR"
+
+    # The token: read the `receive_resume_token` property (a bare `1-<hex>`
+    # string, not the `-` cleared marker).
+    run_cmd "$OFS" get -H -o value receive_resume_token "$CP"
+    assert_rc 0 "$RC" "read the receive_resume_token property"
+    TOKEN="$OUT"
+    [ -n "$TOKEN" ] && [ "$TOKEN" != "-" ] || fail "no resume token saved (got: '$TOKEN')"
+
+    # Resume-send form (C parity): `ofs send -t <token>` — no dataset
+    # argument; the token identifies the source.
+    run_cmd "$OFS" send -t "$TOKEN" -o "$RESUME"
+    assert_rc 0 "$RC" "resume send -t <token> > resume stream"
+    [ -s "$RESUME" ] || fail "resume send produced an empty stream"
+
+    # The resume receive (plain, no -f) completes the partial target.
+    run_cmd "$OFS" receive --target "$CP" -i "$RESUME"
+    assert_rc 0 "$RC" "receive the resume stream (plain, no -f)"
+    assert_eq "resume receive is silent (stdout)" "" "$OUT"
+    assert_eq "resume receive is silent (stderr)" "" "$ERR"
+
+    "$OFS" fs read "$CP" f.bin > "$WORK/x4-oxide-resume.bin" 2> "$WORK/err.txt"
+    RC=$?; ERR="$(cat "$WORK/err.txt")"
+    assert_rc 0 "$RC" "fs read $CP/f.bin"
+    assert_eq "f.bin content parity after resume" "$(md5of "$WORK/x4-8m.bin")" "$(md5of "$WORK/x4-oxide-resume.bin")"
+
+    run_cmd "$OFS" get -H -o value receive_resume_token "$CP"
+    assert_rc 0 "$RC" "re-read the receive_resume_token property"
+    assert_eq "the token clears after a successful resume" "-" "$OUT"
+
+    run_cmd "$OFS" destroy "$CP"
+    assert_rc 0 "$RC" "destroy $CP"
+
+    # ── -f subpath (the C -F surface) ────────────────────────────────
     # The diverged target (different content) — the refusal surface.
     run_cmd "$OFS" create "$FORCE"
     assert_rc 0 "$RC" "create $FORCE (the diverged target)"
@@ -141,10 +196,6 @@ elif [ "$BACKEND" = oxide ]; then
     assert_rc 0 "$RC" "create g.bin"
     run_cmd "$OFS" fs write "$FORCE" g.bin --file "$WORK/ref2k.bin"
     assert_rc 0 "$RC" "write g.bin (diverged content)"
-
-    run_cmd "$OFS" send "$DS" -o "$FULL"
-    assert_rc 0 "$RC" "send $DS -o stream"
-    [ -s "$FULL" ] || fail "send produced an empty stream"
 
     run_cmd "$OFS" receive --target "$FORCE" -i "$FULL"
     assert_rc 1 "$RC" "receive onto the existing target refused"
@@ -165,11 +216,6 @@ elif [ "$BACKEND" = oxide ]; then
     assert_rc 0 "$RC" "destroy $FORCE"
     run_cmd "$OFS" destroy "$DS"
     assert_rc 0 "$RC" "destroy $DS"
-
-    # The resume subpath is not implementable on oxide: `ofs send -t` is
-    # pinned not-supported (the engine resume lands in K6-13/K5).
-    printf '  SKIP  resume subpath (oxide): `ofs send -t` not implemented\n'
-    printf '        ("cannot resume send: resuming from a token is not supported yet")\n'
 
 else
     fail "X04: unknown BACKEND $BACKEND"

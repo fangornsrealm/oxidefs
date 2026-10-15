@@ -560,8 +560,8 @@ impl DslDataset {
     /// the 768-byte combined
     /// header (phys + dir + ZIL) + the length-prefixed extras (props,
     /// userholds, snapnames, deadlist, the volume link, the active features,
-    /// the named bookmarks, the delegated permissions), zero-padded to
-    /// [`DSL_DATASET_BLOCKSIZE`].
+    /// the named bookmarks, the delegated permissions, and the resumable
+    /// receive state), zero-padded to [`DSL_DATASET_BLOCKSIZE`].
     #[must_use]
     pub fn header_bytes(&self) -> Vec<u8> {
         let header = DslDatasetHeader {
@@ -633,6 +633,25 @@ impl DslDataset {
             for perm in perms {
                 v.extend_from_slice(&(perm.len() as u32).to_le_bytes());
                 v.extend_from_slice(perm.as_bytes());
+            }
+        }
+
+        // Resumable-receive state (K6-7/K6-8): the `receive_resume_token`
+        // the resumable receive left behind (C `DS_FIELD_RESUME_*` on
+        // `ds->ds`). A presence flag (`0` / `1`) followed, when present, by
+        // the length-prefixed encoded token string — C stores the state as
+        // ZAP entries and reads it back into `get_receive_resume_token`;
+        // here the token is the exact `fnvlist`-packed form C would carry.
+        // Last, so pre-resume (zero-padded) block-0 images read as `None`.
+        match &self.resume_state {
+            Some(token) => {
+                v.extend_from_slice(&1u64.to_le_bytes());
+                let encoded = token.encode();
+                v.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                v.extend_from_slice(encoded.as_bytes());
+            }
+            None => {
+                v.extend_from_slice(&0u64.to_le_bytes());
             }
         }
 
@@ -807,6 +826,20 @@ impl DslDataset {
             }
             self.delegs.insert(whokey, perms);
         }
+
+        // Resumable-receive state (K6-7/K6-8): a zero-padded pre-resume image
+        // reads as `None` (the presence flag is the trailing 0 in the block).
+        // A present (non-zero) flag that is not exactly `1` is corrupt — this
+        // trailer has only the two well-formed encodings.
+        match r.u64()? {
+            0 => self.resume_state = None,
+            1 => {
+                let encoded = r.string()?;
+                let state = ResumeToken::decode(&encoded).map_err(|_| Error::Corrupt)?;
+                self.resume_state = Some(state);
+            }
+            _ => return Err(Error::Corrupt),
+        }
         Ok(())
     }
 
@@ -919,6 +952,74 @@ mod tests {
         let encoded = d.get_receive_resume_token().expect("a token");
         // The stored state encodes to a token that decodes back to it (K6-7a codec).
         assert_eq!(ResumeToken::decode(&encoded).expect("decode"), tok);
+    }
+
+    #[test]
+    fn resume_state_persists_through_block0() {
+        use crate::resume::ResumeToken;
+        // A stored resume state survives the `header_bytes` / `from_block`
+        // roundtrip — the durable record the resumable-receive flow depends on
+        // across separate `ofs` invocations (C `DS_FIELD_RESUME_*`).
+        let mut d = ds("tank/dst");
+        let tok = ResumeToken {
+            object: Some(1234),
+            offset: Some(2048),
+            bytes: Some(65536),
+            to_guid: Some(987654),
+            to_name: Some("tank/dst".to_string()),
+            largeblock_ok: true,
+            embed_ok: true,
+            ..ResumeToken::default()
+        };
+        d.set_resume_state(tok.clone());
+
+        let block = d.header_bytes();
+        assert_eq!(block.len() as u64, DSL_DATASET_BLOCKSIZE);
+        let back = DslDataset::from_block(7, "tank/dst".to_string(), &block).expect("from_block");
+        assert!(back.has_resume_receive_state());
+        assert_eq!(back.resume_state().cloned().expect("a state"), tok);
+        // The accessor surfaces the same encoded token.
+        assert_eq!(
+            back.get_receive_resume_token().expect("a token"),
+            d.get_receive_resume_token().expect("a token")
+        );
+    }
+
+    #[test]
+    fn no_resume_state_persists_as_none() {
+        // A dataset with no resume state roundtrips to `None` — the presence
+        // flag is `0` (the zero-padded trailer), not a corrupt image.
+        let d = ds("tank/data");
+        let block = d.header_bytes();
+        let back = DslDataset::from_block(7, "tank/data".to_string(), &block).expect("from_block");
+        assert!(!back.has_resume_receive_state());
+        assert!(back.resume_state().is_none());
+    }
+
+    #[test]
+    fn pre_resume_block0_reads_as_none_resume_state() {
+        // A pre-resume (trailer-less) block-0 image has everything up to the
+        // delegated-permissions count, then zero-padding — the resume-trailer
+        // region is part of the zero padding, so the presence flag reads as
+        // `0` and `from_block` yields `resume_state = None` (not `Corrupt`).
+        let bare = ds("tank");
+        let content_end = DSL_DATASET_HEADER_SIZE as usize
+            + 8 // props length
+            + bare.props.serialize().len()
+            + 8 // userholds count
+            + 8 // snapnames count
+            + 8 // deadlist length
+            + bare.deadlist.serialize().len()
+            + 8 // vol_obj
+            + 8 // features count
+            + 8 // bookmarks count
+            + 8; // delegs count
+        let mut block = vec![0u8; DSL_DATASET_BLOCKSIZE as usize];
+        block[..content_end].copy_from_slice(&bare.header_bytes()[..content_end]);
+
+        let back = DslDataset::from_block(7, "tank".to_string(), &block).expect("from_block");
+        assert!(!back.has_resume_receive_state());
+        assert!(back.resume_state().is_none());
     }
 
     #[test]

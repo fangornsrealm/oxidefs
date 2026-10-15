@@ -4661,11 +4661,21 @@ impl DslPool {
     /// a crashed create / destroy leaves `DS_FLAG_INCONSISTENT` datasets
     /// behind; reclaim them. The pool root is never swept (it cannot be
     /// inconsistent in the MVP; a root failure is a pool failure).
+    ///
+    /// A `DS_FLAG_INCONSISTENT` dataset that carries a resumable-receive
+    /// state is **kept**, not reclaimed (C `dsl_destroy_inconsistent`:
+    /// `if (dsl_dataset_has_resume_receive_state(ds)) need_destroy = B_FALSE;`)
+    /// — it is a resumable receive paused mid-stream (K6-7), not a crashed
+    /// create / destroy, and `zfs send -t` + `zfs receive` resume it.
     pub fn destroy_inconsistent(&mut self, txg: Txg) -> OxideResult<()> {
         let doomed: Vec<(u64, String)> = self
             .datasets
             .values()
-            .filter(|d| d.ds.ds_flags & DS_FLAG_INCONSISTENT != 0 && d.dsobj != self.root_dsobj)
+            .filter(|d| {
+                d.ds.ds_flags & DS_FLAG_INCONSISTENT != 0
+                    && d.dsobj != self.root_dsobj
+                    && !d.has_resume_receive_state()
+            })
             .map(|d| (d.dsobj, d.name.clone()))
             .collect();
         // C: `(void) dsl_destroy_head_sync(dp, ds, NULL, txg)` — the sweep
@@ -7898,6 +7908,52 @@ mod tests {
             pool2.name_lookup("tank/broken", TXG).expect("name map"),
             None
         );
+    }
+
+    #[test]
+    fn inconsistent_dataset_with_resume_state_is_kept_on_open() {
+        // C `dsl_destroy_inconsistent`: a `DS_IS_INCONSISTENT` dataset that
+        // carries a resumable-receive state is a resumable receive paused
+        // mid-stream — it is kept (not reclaimed) so `zfs send -t` +
+        // `zfs receive` can resume it. The sweep must not destroy it.
+        use crate::resume::ResumeToken;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let mut pool = DslPool::create(
+            "tank",
+            VDEV,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+        )
+        .expect("create");
+        pool.create_dataset("partial", TXG).expect("partial");
+        let dsobj = pool.dataset_by_name("tank/partial").expect("partial").dsobj;
+        let ds = pool.dataset_mut(dsobj).expect("partial");
+        ds.ds.set_inconsistent(true);
+        ds.set_resume_state(ResumeToken {
+            object: Some(777),
+            offset: Some(512),
+            bytes: Some(4096),
+            to_guid: Some(1234),
+            to_name: Some("tank/partial".to_string()),
+            ..ResumeToken::default()
+        });
+        pool.write_dataset(dsobj, TXG).expect("persist");
+        let _sb = pool.close();
+
+        let mut pool2 = DslPool::open(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("open");
+        // The dataset survives the sweep, still inconsistent, still carrying
+        // its resume state (the resumable-receive continuation point).
+        let kept = pool2.dataset_by_name("tank/partial").expect("kept");
+        assert!(kept.ds.is_inconsistent());
+        assert!(kept.has_resume_receive_state());
+        assert_eq!(kept.resume_state().map(|t| t.object), Some(Some(777)));
     }
 
     // -- ZIL wiring (Layer 6, the P0.2 gate) ------------------------------

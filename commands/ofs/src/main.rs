@@ -216,8 +216,10 @@ enum Command {
 
     /// Build a `zfs send` stream descriptor.
     Send {
-        /// The dataset to send.
-        dataset: String,
+        /// The dataset to send (omitted for `-t`, which resumes the
+        /// token's source — C `zfs send -t <token>` takes no positional).
+        #[arg(value_name = "DATASET")]
+        dataset: Option<String>,
 
         /// Send an incremental stream since this snapshot.
         #[arg(long)]
@@ -677,7 +679,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             resumable,
             output,
         } => send::run(
-            dataset,
+            dataset.as_deref(),
             from.as_deref(),
             *raw,
             *replicate,
@@ -782,11 +784,11 @@ mod tests {
     use clap::Parser;
 
     use oxidefs_core::dataset::{SendParams, SnapshotInfo};
-    use oxidefs_server::engine::ResumeToken;
     use oxidefs_ioctl::{
         ZFS_IOC_CLONE, ZFS_IOC_CREATE, ZFS_IOC_DESTROY, ZFS_IOC_RECEIVE, ZFS_IOC_SEND,
         ZFS_IOC_SNAPSHOT,
     };
+    use oxidefs_server::engine::ResumeToken;
 
     use super::*;
 

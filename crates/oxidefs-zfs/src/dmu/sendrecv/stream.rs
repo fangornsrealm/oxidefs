@@ -222,16 +222,26 @@ impl<Io: FdIo> StreamWriter<Io> {
         Ok(())
     }
 
-    /// `DRR_BEGIN` — first record of a raw send stream (zero payload; C
-    /// `dump_begin`).
+    /// `DRR_BEGIN` — first record of a raw send stream (C `dump_begin`).
+    ///
+    /// `payload` is the optional `nvlist` record payload (C `drr_payloadlen`;
+    /// a `zfs send -t` resume stream carries the `resume_object` /
+    /// `resume_offset` nvlist here — C `setup_resume_points` + the packed
+    /// `drr->drr_payloadlen = payload_len` in `dump_record`). An empty slice
+    /// leaves the record payload-less (the fresh / incremental send case, and
+    /// the codec's BEGIN checksum-tail zero invariant still holds).
     ///
     /// # Errors
     ///
     /// [`StreamError::Io`] on a backend failure.
-    pub fn write_begin(&mut self, b: &DrrBegin) -> Result<(), StreamError> {
+    pub fn write_begin(&mut self, b: &DrrBegin, payload: &[u8]) -> Result<(), StreamError> {
         let mut rec = zero_record();
         rec.set_drr_begin(b);
-        self.write_record(&mut rec, &[])
+        // The reader derives the BEGIN's payload from `drr_payloadlen` (C
+        // `drr->drr_payloadlen = payload_len` in `dump_record`); an empty
+        // payload leaves it zero (the fresh / incremental send case).
+        rec.drr_payloadlen = payload.len() as u32;
+        self.write_record(&mut rec, payload)
     }
 
     /// `DRR_END` — final record of a raw send stream (zero payload).
@@ -677,7 +687,7 @@ mod tests {
         let io = MemFdIo::new();
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
-        w.write_begin(&test_begin()).expect("BEGIN");
+        w.write_begin(&test_begin(), &[]).expect("BEGIN");
         w.write_object(&test_object(), &[0xABu8; 16])
             .expect("OBJECT");
         w.write_write(&test_write(), &[1, 2, 3, 4, 5, 6, 7, 8])
@@ -919,8 +929,8 @@ mod tests {
         let io = MemFdIo::new();
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
-        w.write_begin(&test_begin()).expect("first BEGIN");
-        w.write_begin(&test_begin()).expect("codec allows it");
+        w.write_begin(&test_begin(), &[]).expect("first BEGIN");
+        w.write_begin(&test_begin(), &[]).expect("codec allows it");
         let rio = MemFdIo::new();
         rio.register(FD, w.into_inner().written(FD));
         let mut r = StreamReader::new(rio, FD);
@@ -933,7 +943,7 @@ mod tests {
         let io = MemFdIo::new();
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
-        w.write_begin(&test_begin()).expect("BEGIN");
+        w.write_begin(&test_begin(), &[]).expect("BEGIN");
         w.write_end(&test_end()).expect("END");
         w.write_freeobjects(&test_freeobjects())
             .expect("codec allows it");
@@ -976,7 +986,7 @@ mod tests {
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let mut w = StreamWriter::new(io, FD);
-            w.write_begin(&test_begin()).expect("BEGIN");
+            w.write_begin(&test_begin(), &[]).expect("BEGIN");
             let mut wire = w.into_inner().written(FD);
             let mut rec = [0u8; DmuReplayRecord::SIZE];
             rec[..4].copy_from_slice(&99u32.to_le_bytes());

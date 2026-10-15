@@ -167,6 +167,18 @@ pub struct SendBegin {
     /// Base `DRR_BEGIN.drr_flags` (e.g. `DRR_FLAG_CLONE` / `DRR_FLAG_CI_DATA`);
     /// `DRR_FLAG_FREERECORDS` and `DRR_FLAG_SPILL_BLOCK` are always ORed in.
     pub flags: u32,
+    /// `zfs send -t` resume object (C `dsc->dsc_resume.zb_object`): the object
+    /// the walk resumes from. `0` means a fresh (non-resume) send — the walk
+    /// starts at object 1. Objects below this id emit no records (C
+    /// `traverse_dnode`'s `zb->zb_object >= resume.zb_object` ASSERT).
+    pub resume_object: u64,
+    /// `zfs send -t` resume offset within `resume_object` (C
+    /// `dsc->dsc_resume.zb_offset`): only level-0 blocks of `resume_object` at
+    /// `offset >= resume_offset` are emitted (C `do_dump`'s DATA-case ASSERT,
+    /// `start_blkid == DMU_SPILL_BLKID || offset >= resume_offset`). The
+    /// `resume_object`'s spill block is always emitted. `0` (with a non-zero
+    /// `resume_object`) resumes at the object boundary.
+    pub resume_offset: u64,
 }
 
 impl Default for SendBegin {
@@ -181,11 +193,30 @@ impl Default for SendBegin {
             toname: String::new(),
             is_snapshot: false,
             flags: 0,
+            resume_object: 0,
+            resume_offset: 0,
         }
     }
 }
 
 impl SendBegin {
+    /// The `DRR_BEGIN` record's `nvlist` payload (C `setup_resume_points` +
+    /// the packed `drr_payloadlen` in `dump_record`): the `resume_object` /
+    /// `resume_offset` `uint64` pair, present **only** for a resume send
+    /// (`zfs send -t`, a non-zero resume position). A fresh / incremental send
+    /// yields an empty payload (C `nvlist_empty(nvl)` → no payload). The packed
+    /// form is the native (non-XDR) `fnvlist_pack` the C `resume_check` reads
+    /// back via `nvlist_unpack`.
+    #[must_use]
+    pub fn begin_payload(&self) -> alloc::vec::Vec<u8> {
+        if self.resume_object == 0 && self.resume_offset == 0 {
+            return alloc::vec::Vec::new();
+        }
+        let mut nvl = oxidefs_nvpair::Nvlist::new();
+        nvl.set_u64("resume_object", self.resume_object);
+        nvl.set_u64("resume_offset", self.resume_offset);
+        nvl.pack()
+    }
     /// Build the `DRR_BEGIN` record (C `create_begin_record`).
     ///
     /// `drr_versioninfo` is `DMU_SUBSTREAM` with the feature flags in the
@@ -661,7 +692,12 @@ pub fn send_full<Io: FdIo>(
     out: &mut StreamWriter<Io>,
     begin: &SendBegin,
 ) -> OxideResult<()> {
-    out.write_begin(&begin.to_drr_begin())
+    // The `DRR_BEGIN` `nvlist` payload (C `setup_resume_points`): the
+    // `resume_object` / `resume_offset` pair for a `zfs send -t` resume
+    // stream, empty for a fresh / incremental send. C writes it as the
+    // record's `drr_payloadlen` payload in `dump_record`.
+    let payload = begin.begin_payload();
+    out.write_begin(&begin.to_drr_begin(), &payload)
         .map_err(stream_err_to_error)?;
 
     // The dnode space: the highest allocated id rounded up to a whole
@@ -689,7 +725,18 @@ pub fn send_full<Io: FdIo>(
     // `from_txg == 0` and emits everything (the walk below, unchanged).
     let incremental = begin.from_txg > 0;
 
-    for object_id in 1..maxobj {
+    // `zfs send -t` resume: the walk starts at `resume_object` (C
+    // `setup_resume_points`' `SET_BOOKMARK(…, resumeobj, 0, blkid)`); objects
+    // below it emit **no** records (C `send_cb`'s `zb->zb_object >= resume.zb_
+    // object` ASSERT, `dump_dnode`'s `object < resumeobj` early return).
+    // A fresh / incremental send walks from object 1.
+    let walk_start = if begin.resume_object != 0 {
+        begin.resume_object
+    } else {
+        1
+    };
+
+    for object_id in walk_start..maxobj {
         if !allocated.contains(&object_id) {
             cookie.dump_freeobjects(object_id, 1)?;
             continue;
@@ -738,6 +785,15 @@ pub fn send_full<Io: FdIo>(
 
         // The object's level-0 blocks, ascending (C `traverse_dnode`).
         for blkid in 0..=dnp.dn_maxblkid {
+            // `zfs send -t` resume: `resume_object`'s level-0 blocks below
+            // the resume offset are not re-sent (C `do_dump`'s DATA-case
+            // ASSERT `start_blkid == DMU_SPILL_BLKID || offset >=
+            // resume_offset`); only the spill block (handled above) and the
+            // blocks at `offset >= resume_offset` emit.
+            if object_id == begin.resume_object && blkid.wrapping_mul(dblksz) < begin.resume_offset
+            {
+                continue;
+            }
             match dn.block(0, blkid) {
                 // Unallocated (never-written) slot: C does not visit it — no
                 // record.
@@ -1277,6 +1333,227 @@ mod tests {
         assert_eq!(fo.drr_numobjs, 30);
     }
 
+    // ── `zfs send -t` resume stream shape (C `setup_resume_points`) ──
+
+    #[test]
+    fn begin_payload_fresh_is_empty() {
+        // A fresh / incremental send has no resume position (C
+        // `dsc_resuming == 0` → `nvlist_empty` → no `drr_payloadlen`).
+        let begin = SendBegin::default();
+        assert!(begin.begin_payload().is_empty());
+        let begin = SendBegin {
+            from_txg: 7,
+            ..SendBegin::default()
+        };
+        assert!(begin.begin_payload().is_empty());
+    }
+
+    #[test]
+    fn resume_begin_payload_carries_position() {
+        // The BEGIN nvlist payload is the packed `resume_object` /
+        // `resume_offset` pair the C `resume_check` reads back via
+        // `nvlist_unpack`.
+        let begin = SendBegin {
+            resume_object: 10,
+            resume_offset: 2 * DBLKSZ,
+            ..SendBegin::default()
+        };
+        let payload = begin.begin_payload();
+        let nvl = oxidefs_nvpair::Nvlist::unpack(&payload).expect("unpack");
+        assert_eq!(nvl.get_u64("resume_object"), Some(10));
+        assert_eq!(nvl.get_u64("resume_offset"), Some(2 * DBLKSZ));
+    }
+
+    #[test]
+    fn resume_send_skips_objects_below_resumeobj() {
+        // Objects 5 (2 blocks) and 10 (3 blocks) exist; the resume starts at
+        // object 10 — object 5 emits **no** records (C `send_cb`'s
+        // `zb->zb_object >= resume.zb_object` ASSERT, `dump_dnode`'s
+        // `object < resumeobj` early return): no OBJECT, no past-EOF FREE,
+        // no FREEOBJECTS for the 1..4 / 5..9 gap.
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let a = arc();
+        let dev = dev();
+        os.write(5, 0, vec![0x11u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w5");
+        os.write(10, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w10");
+        os.write(10, 1, vec![0xB0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w10");
+        os.write(10, 2, vec![0xC0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w10");
+
+        let begin = SendBegin {
+            resume_object: 10,
+            resume_offset: 0,
+            ..SendBegin::default()
+        };
+        let (io, _) = send_and_capture(os, &a, &dev, &begin);
+        let recs = read_stream(io);
+
+        // BEGIN, OBJECT(10), FREE(past-EOF), WRITE×3, FREEOBJECTS(11,21),
+        // END — nothing below object 10.
+        let t = types(&recs);
+        assert_eq!(
+            t,
+            vec![
+                DRR_BEGIN,
+                DRR_OBJECT,
+                DRR_FREE,
+                DRR_WRITE,
+                DRR_WRITE,
+                DRR_WRITE,
+                DRR_FREEOBJECTS,
+                DRR_END
+            ]
+        );
+        // The BEGIN carries the resume position nvlist.
+        let nvl = oxidefs_nvpair::Nvlist::unpack(&recs[0].payload).expect("BEGIN payload");
+        assert_eq!(nvl.get_u64("resume_object"), Some(10));
+        assert_eq!(nvl.get_u64("resume_offset"), Some(0));
+
+        let obj = recs[1].header.as_drr_object();
+        assert_eq!(obj.drr_object, 10);
+        // Object 10's spill slot is unset (no DRR_SPILL).
+        assert_eq!(recs.iter().filter(|r| r.drr_type == DRR_SPILL).count(), 0);
+
+        // Object 5 is absent: no record names it.
+        for r in &recs {
+            match r.drr_type {
+                DRR_OBJECT => assert_ne!(r.header.as_drr_object().drr_object, 5),
+                DRR_FREE => assert_ne!(r.header.as_drr_free().drr_object, 5),
+                DRR_WRITE => assert_ne!(r.header.as_drr_write().drr_object, 5),
+                DRR_SPILL => assert_ne!(r.header.as_drr_spill().drr_object, 5),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn resume_send_skips_blocks_below_resume_offset() {
+        // `resume_object`'s level-0 blocks below `resume_offset` are not
+        // re-sent (C `do_dump`'s DATA-case ASSERT `start_blkid ==
+        // DMU_SPILL_BLKID || offset >= resume_offset`): only the spill and
+        // the blocks at `offset >= resume_offset` emit.
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let a = arc();
+        let dev = dev();
+        os.write(10, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w0");
+        os.write(10, 1, vec![0xB0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w1");
+        os.write(10, 2, vec![0xC0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w2");
+
+        // Resume at object 10, after its first block.
+        let begin = SendBegin {
+            resume_object: 10,
+            resume_offset: DBLKSZ,
+            ..SendBegin::default()
+        };
+        let (io, _) = send_and_capture(os, &a, &dev, &begin);
+        let recs = read_stream(io);
+
+        // BEGIN, OBJECT(10), FREE(past-EOF), WRITE(10, block 1),
+        // WRITE(10, block 2), FREEOBJECTS(11,21), END.
+        let t = types(&recs);
+        assert_eq!(
+            t,
+            vec![
+                DRR_BEGIN,
+                DRR_OBJECT,
+                DRR_FREE,
+                DRR_WRITE,
+                DRR_WRITE,
+                DRR_FREEOBJECTS,
+                DRR_END
+            ]
+        );
+
+        let nvl = oxidefs_nvpair::Nvlist::unpack(&recs[0].payload).expect("BEGIN payload");
+        assert_eq!(nvl.get_u64("resume_object"), Some(10));
+        assert_eq!(nvl.get_u64("resume_offset"), Some(DBLKSZ));
+
+        // The first WRITE is object 10's block 1 — block 0 (below the
+        // resume offset) is absent.
+        let w0 = recs[3].header.as_drr_write();
+        assert_eq!(w0.drr_object, 10);
+        assert_eq!(w0.drr_offset, DBLKSZ);
+        let w1 = recs[4].header.as_drr_write();
+        assert_eq!(w1.drr_object, 10);
+        assert_eq!(w1.drr_offset, 2 * DBLKSZ);
+
+        // The past-EOF FREE is untouched (the resume does not truncate the
+        // object's declared extent).
+        let free = recs[2].header.as_drr_free();
+        assert_eq!(free.drr_object, 10);
+        assert_eq!(free.drr_offset, 3 * DBLKSZ);
+        assert_eq!(free.drr_length, DMU_OBJECT_END);
+    }
+
+    #[test]
+    fn resume_send_spill_always_emitted() {
+        // Even when the resume offset skips *all* of `resume_object`'s data
+        // blocks, its spill block is still re-sent (C `do_dump`'s
+        // `start_blkid == DMU_SPILL_BLKID || …` disjunct).
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let a = arc();
+        let dev = dev();
+        os.write(10, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w0");
+        os.write(10, 1, vec![0xB0u8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("w1");
+        let dn = os.dnode(10).expect("dnode");
+
+        // Seed a spill block on object 10 (same pattern as
+        // `sa_object_emits_spill`).
+        let spill_data = vec![0x5Au8; DBLKSZ as usize];
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: DBLKSZ,
+            vdev: 0,
+            offset: 1 << 20,
+            gang: false,
+        };
+        bp.lsize = DBLKSZ;
+        bp.psize = DBLKSZ;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.compress = ZioCompress::Off.as_u8();
+        bp.birth_word = [0, TXG.0.max(1)];
+        let final_bp = a
+            .write(dn.bookmark(0, DMU_SPILL_BLKID), &bp, &spill_data, TXG, &dev)
+            .expect("arc.write spill");
+        dn.set_spill(final_bp);
+
+        // Resume after both data blocks.
+        let begin = SendBegin {
+            resume_object: 10,
+            resume_offset: 2 * DBLKSZ,
+            ..SendBegin::default()
+        };
+        let (io, _) = send_and_capture(os, &a, &dev, &begin);
+        let recs = read_stream(io);
+
+        // BEGIN, OBJECT(10), FREE(past-EOF), SPILL, FREEOBJECTS(11,21), END
+        // — the spill is the only re-sent content of object 10.
+        let t = types(&recs);
+        assert_eq!(
+            t,
+            vec![
+                DRR_BEGIN,
+                DRR_OBJECT,
+                DRR_FREE,
+                DRR_SPILL,
+                DRR_FREEOBJECTS,
+                DRR_END
+            ]
+        );
+        let sp = recs[3].header.as_drr_spill();
+        assert_eq!(sp.drr_object, 10);
+        assert_eq!(sp.drr_length, DBLKSZ);
+        assert_eq!(recs[3].payload, spill_data);
+    }
+
     // ── DRR_WRITE checksum + DDK (dedup-capable sha256) ──
 
     #[test]
@@ -1301,7 +1578,7 @@ mod tests {
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
         let begin = SendBegin::default();
-        w.write_begin(&begin.to_drr_begin()).expect("BEGIN");
+        w.write_begin(&begin.to_drr_begin(), &[]).expect("BEGIN");
 
         let cookie = Cookie {
             out: &mut w,
@@ -1370,7 +1647,7 @@ mod tests {
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
         let begin = SendBegin::default();
-        w.write_begin(&begin.to_drr_begin()).expect("BEGIN");
+        w.write_begin(&begin.to_drr_begin(), &[]).expect("BEGIN");
         let mut cookie = Cookie {
             out: &mut w,
             toguid: 0,
@@ -1439,7 +1716,7 @@ mod tests {
             featureflags: DMU_BACKUP_FEATURE_EMBED_DATA | DMU_BACKUP_FEATURE_LZ4,
             ..SendBegin::default()
         };
-        w.write_begin(&begin.to_drr_begin()).expect("BEGIN");
+        w.write_begin(&begin.to_drr_begin(), &[]).expect("BEGIN");
         let mut cookie = Cookie {
             out: &mut w,
             toguid: 0,
@@ -1516,7 +1793,7 @@ mod tests {
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
         let begin = SendBegin::default();
-        w.write_begin(&begin.to_drr_begin()).expect("BEGIN");
+        w.write_begin(&begin.to_drr_begin(), &[]).expect("BEGIN");
         let mut cookie = Cookie {
             out: &mut w,
             toguid: 0,
@@ -1569,7 +1846,7 @@ mod tests {
         io.register(FD, Vec::new());
         let mut w = StreamWriter::new(io, FD);
         let begin = SendBegin::default();
-        w.write_begin(&begin.to_drr_begin()).expect("BEGIN");
+        w.write_begin(&begin.to_drr_begin(), &[]).expect("BEGIN");
         let mut cookie = Cookie {
             out: &mut w,
             toguid: 0,

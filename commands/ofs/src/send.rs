@@ -2,9 +2,12 @@
 //! a send-stream descriptor (wire-parity mode).
 //!
 //! Engine mode drives the real `zfs send` (C `libzfs_sendrecv`'s full path)
-//! over the engine's [`oxidefs_server::engine::Pool`].  The stream bytes go to
+//! over the engine's [`oxidefs_server::engine::Pool`], and `zfs send -t
+//! <token>` (C `zfs_send_resume`) — the token identifies the **source**
+//! dataset, so the pool is derived from the token and no positional is
+//! taken. The stream bytes go to
 //! stdout (fd 1) / from stdin (fd 0) — or to / from the files named with
-//! `-o` / `-i`.  stdout carries **only** stream bytes (the harness pipes it
+//! `-o` / `-i`. stdout carries **only** stream bytes (the harness pipes it
 //! straight into `receive`); every diagnostic, including the resume token,
 //! goes to stderr.
 
@@ -16,12 +19,13 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_SEND};
 use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
 
 /// Engine mode: drive the real `zfs send` (C `libzfs_sendrecv`'s full
-/// path) over the engine's [`oxidefs_server::engine::Pool`].
+/// path) over the engine's [`oxidefs_server::engine::Pool`], or a resume
+/// send (C `zfs_send_resume`) when `-t <token>` names one.
 ///
 /// rc 0 on success (C `zfs send` is silent), rc 1 + C-parity text on
 /// failure.
 fn send_engine(
-    dataset: &str,
+    dataset: Option<&str>,
     from: Option<&str>,
     raw: bool,
     replicate: bool,
@@ -29,28 +33,59 @@ fn send_engine(
     resumable: bool,
     output: Option<&str>,
 ) {
-    use std::os::fd::AsRawFd;
-
+    use oxidefs_core::Error;
     use oxidefs_server::engine::{Pool, RawFdIo, ResumeToken};
 
-    // C `zfs send -t`: the token is decoded and validated first — a corrupt
-    // token is the C `zfs_error_aux` failure class (golden-pinned in
-    // `oxidefs_zfs::resume`).
+    // ── C `zfs send -t <token>`: resume the token's source ─────────────────
+    // The token identifies the **source** dataset (its `toname` / `toguid`;
+    // the engine strips the `@--head--` head-send tag), so the pool is
+    // derived from the token — the argument grammar has already forbidden
+    // the positional (C `too many arguments`).
     if let Some(t) = token {
-        match ResumeToken::decode(t) {
+        let token = match ResumeToken::decode(t) {
             Err(e) => {
+                // C `zfs_send_resume_token_to_nvlist`'s `zfs_error_aux`
+                // failure class (golden-pinned in `oxidefs_zfs::resume`).
                 eprintln!("cannot resume send: {}", e.to_c_aux());
                 std::process::exit(1);
             }
+            Ok(token) => token,
+        };
+        let root = oxidefs_server::engine::default_root();
+        let to_name = token.to_name.clone().unwrap_or_default();
+        let source = to_name.trim_end_matches("@--head--").to_string();
+        let pool_name = source.split('/').next().unwrap_or(&source);
+        let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
+            Ok(p) => p,
+            Err(_) => {
+                // C `guid_to_name` failure (the aux names the token's raw
+                // `toname`).
+                eprintln!(
+                    "cannot resume send: '{to_name}' used in the initial send no longer exists"
+                );
+                std::process::exit(1);
+            }
+        };
+        let (_file, fd) = open_output(output);
+        match pool.send_resume(&token, Txg::MINIMUM, RawFdIo::new(), fd, raw) {
             Ok(_) => {
-                // A valid token resumes from its object/offset — the engine
-                // resume-from-position path lands in K6-12; today only the
-                // full stream is driven.
-                eprintln!("cannot resume send: resuming from a token is not supported yet");
+                // C `zfs send -t`: silent on success.
+            }
+            Err(e) => {
+                if let Error::Other(msg) = &e {
+                    // The engine carries the C `zfs_error_aux` text verbatim
+                    // (a missing source, a guid mismatch, …).
+                    eprintln!("cannot resume send: {msg}");
+                } else {
+                    eprintln!("cannot resume send: {e}");
+                }
                 std::process::exit(1);
             }
         }
+        return;
     }
+
+    let dataset = dataset.expect("the argument grammar checked it");
 
     // The engine's replicate send is not implemented yet (K6-13, the C
     // compound stream) — refuse honestly rather than emit a stream that
@@ -74,24 +109,12 @@ fn send_engine(
         }
     };
 
-    // The stream goes to stdout (fd 1) unless `-o FILE` names a file.  Keep
-    // the file open for the whole send (the descriptor is passed per call).
-    let file = match output {
-        Some(path) => match std::fs::File::create(path) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                eprintln!("cannot create '{path}': {e}");
-                std::process::exit(1);
-            }
-        },
-        None => None,
-    };
-    let fd = file.as_ref().map_or(1, |f| f.as_raw_fd() as u64);
+    let (_file, fd) = open_output(output);
 
     // A full stream (C `zfs send <ds>`), a raw stream (C `zfs send --raw`,
     // unencrypted — the raw feature set), or a birth-gated delta (`--from`,
-    // C `zfs send -i`); resumable when `--resumable` (`DMU_BACKUP_FEATURE_RESUMING`
-    // — what a `receive -s` needs to track its resume state); `Pool::send`
+    // C `zfs send -i`); resumable when `--resumable` (the receive-side
+    // state tracker — what a `receive -s` needs); `Pool::send`
     // mounts the dataset first (ZIL-clean — the send precondition).
     match pool.send(
         dataset,
@@ -115,10 +138,32 @@ fn send_engine(
     }
 }
 
-/// `ofs send <dataset> [--from <snap>] [--raw] [--replicate] [-t <token>]
-/// [--resumable] [-o <file>]`.
+/// The stream's destination: `-o FILE` (created) or stdout (fd 1).
+///
+/// The file handle is returned so the caller keeps it open for the whole
+/// send (the descriptor is passed per call).
+fn open_output(output: Option<&str>) -> (Option<std::fs::File>, u64) {
+    use std::os::fd::AsRawFd;
+
+    match output {
+        Some(path) => match std::fs::File::create(path) {
+            Ok(f) => {
+                let fd = f.as_raw_fd() as u64;
+                (Some(f), fd)
+            }
+            Err(e) => {
+                eprintln!("cannot create '{path}': {e}");
+                std::process::exit(1);
+            }
+        },
+        None => (None, 1),
+    }
+}
+
+/// `ofs send [<dataset>] [--from <snap>] [--raw] [--replicate] [-t <token>]
+/// [--resumable] [-o <file>]` (the positional is omitted for `-t`).
 pub fn run(
-    dataset: &str,
+    dataset: Option<&str>,
     from: Option<&str>,
     raw: bool,
     replicate: bool,
@@ -128,12 +173,39 @@ pub fn run(
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
-    validate_dataset_name(dataset)?;
+    // C `cmd_send`'s argument grammar: with `-t` the stream resumes the
+    // token's source — no positional, and no send-shaping flags (C
+    // `invalid flags combined with -t`); without it the source is the
+    // required positional (C `missing snapshot argument`).
+    if token.is_some() {
+        if from.is_some() || replicate {
+            eprintln!("invalid flags combined with -t");
+            std::process::exit(1);
+        }
+        if dataset.is_some() {
+            eprintln!("too many arguments");
+            std::process::exit(1);
+        }
+    } else {
+        if dataset.is_none() {
+            eprintln!("missing snapshot argument");
+            std::process::exit(1);
+        }
+        validate_dataset_name(dataset.expect("checked above"))?;
+    }
 
     if engine_mode() {
         send_engine(dataset, from, raw, replicate, token, resumable, output);
         return Ok(());
     }
+
+    // Wire-parity (descriptor) mode: a resume send is a live stream over the
+    // source's pool with a resume position — the descriptor has no surface
+    // for it, so `-t` is engine-mode only.
+    if token.is_some() {
+        bail!("resume send (-t) is engine-mode only");
+    }
+    let dataset = dataset.expect("checked by the argument grammar");
 
     let params = if let Some(from) = from {
         if !from.contains('@') {

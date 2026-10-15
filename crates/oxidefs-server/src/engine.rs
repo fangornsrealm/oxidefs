@@ -63,7 +63,9 @@ use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
 // without a direct `oxidefs-zfs` dependency.
 pub use oxidefs_zfs::resume::ResumeToken;
-pub use oxidefs_zfs::zfsfs::{space_sink_from_concrete, SpaceSink, Zfs, ZFS_ROOT_OBJECT};
+pub use oxidefs_zfs::zfsfs::{
+    read_superblock, space_sink_from_concrete, SpaceSink, Zfs, ZFS_ROOT_OBJECT,
+};
 use oxidefs_zfs::{ArcCache, Objset, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
 
 use serde::{Deserialize, Serialize};
@@ -222,6 +224,25 @@ pub enum RecursiveSnapshot {
     /// created**; the names are in tree order (head first, then
     /// descendants), as C reports them.
     AlreadyExists(Vec<String>),
+}
+
+/// The outcome of a `zfs receive` (C `dmu_recv_end_sync` / `dmu_recv_cleanup_ds`):
+/// a completed receive, or a resumable receive that truncated (the partial
+/// dataset is kept `INCONSISTENT` with its advanced resume state — C
+/// `dmu_recv_cleanup_ds`'s `drc_resumable && drc_should_save` keep branch). The
+/// CLI renders `Completed` as silent rc 0 and `Truncated` as the pinned
+/// "partially received snapshot is saved" text with the resume token.
+#[derive(Debug, Clone)]
+pub enum ReceiveOutcome {
+    /// The stream replayed to a clean `DRR_END`; the target is consistent and
+    /// any resume state is cleared (C `dmu_recv_end_sync`), so the
+    /// `receive_resume_token` property reads `-`.
+    Completed,
+    /// A resumable receive truncated mid-stream (C `dmu_recv_cleanup_ds`'s
+    /// keep branch, `drc_resumable && drc_should_save && !BP_IS_HOLE`): the
+    /// partial dataset is kept `INCONSISTENT` with `token` as its advanced
+    /// resume state (persisted). `zfs send -t <token>` resumes it.
+    Truncated { token: ResumeToken },
 }
 
 impl Pool {
@@ -441,6 +462,13 @@ impl Pool {
     /// emitter's `EMBED_DATA` / `LZ4` / `ZSTD` / `LARGE_BLOCKS` bits select the
     /// raw record forms (`DRR_WRITE_EMBEDDED`, large-block `DRR_OBJECT` sizes).
     ///
+    /// A **resume** send (`zfs send -t <token>`) is driven by
+    /// [`Self::send_resume`] — a fresh / incremental send **never** carries
+    /// `DMU_BACKUP_FEATURE_RESUMING` (C `zfs_send` sets it only for `zfs send -t`,
+    /// `dmu_send.c`: the flag is set iff `resumeobj != 0 || resumeoff != 0`).
+    /// The `resumable` parameter is therefore a documented no-op here (kept so
+    /// the CLI / test call sites are unchanged); it no longer sets RESUMING.
+    ///
     /// The recovered `io` is returned so the caller (a test's [`MemFdIo`], or
     /// the CLI's real descriptor) can read the captured stream back.
     ///
@@ -461,7 +489,7 @@ impl Pool {
         io: Io,
         fd: u64,
         raw: bool,
-        resumable: bool,
+        _resumable: bool,
     ) -> OxideResult<Io> {
         let full = self.pool.resolve_name(name)?;
         let ds = self
@@ -509,11 +537,7 @@ impl Pool {
         let begin = SendBegin {
             drr_type: DMU_OST_ZFS,
             featureflags: {
-                let mut flags = if resumable {
-                    DMU_BACKUP_FEATURE_RESUMING
-                } else {
-                    0
-                };
+                let mut flags = 0;
                 if raw {
                     // C `setup_featureflags` for a `rawok` send on an unencrypted
                     // dataset: `rawok` implies `compressok`, and a fresh
@@ -537,6 +561,127 @@ impl Pool {
             toname: full,
             is_snapshot: false,
             flags: 0,
+            // A fresh / incremental send resumes from the start (C: the
+            // RESUMING flag is set only by `zfs send -t`, driven by
+            // [`Self::send_resume`]).
+            resume_object: 0,
+            resume_offset: 0,
+        };
+        let mut w = StreamWriter::new(io, fd);
+        let res = zfs.send(txg, &mut w, &begin);
+        let io = w.into_inner();
+        res.map(|_| io)
+    }
+
+    /// `zfs send -t <token>` driver (C `zfs_send_resume_impl_cb_impl` +
+    /// `zfs_send_resume`): resume a send from the resume state in `token`.
+    ///
+    /// The token identifies the **source** dataset (the dataset being sent —
+    /// its identity is what a `receive -s` recorded on the target): the source
+    /// is resolved from the token's `toname` (with the `@--head--` C appends
+    /// to a head send stripped) and verified against the token's `toguid` (C
+    /// `guid_to_name(toname, toguid)` + `zfs_open`). The send then resumes
+    /// from the token's `object` / `offset` (C `dsc_resume`) — the stream
+    /// carries `DMU_BACKUP_FEATURE_RESUMING` and the `BEGIN` nvlist's
+    /// `resume_object` / `resume_offset`, so a `receive` into the partial
+    /// target re-declares (rather than rejects) the resume object.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Other`] — the token lacks `object` / `offset` / `bytes` /
+    ///   `toguid` / `toname` (C `resume token is corrupt`), the source no
+    ///   longer exists (C `'<name>' used in the initial send no longer
+    ///   exists`), or its guid no longer matches (C `'<name>' is no longer
+    ///   the same snapshot used in the initial send`);
+    /// - [`Error::NotSupported`] — not a filesystem, or unformatted (no data
+    ///   plane to send);
+    /// - the mapped send error (a backend failure, an unreadable object).
+    pub fn send_resume<Io: FdIo>(
+        &mut self,
+        token: &ResumeToken,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        raw: bool,
+    ) -> OxideResult<Io> {
+        // C `zfs_send_resume_impl_cb_impl`: the provided token must carry
+        // `toname` / `object` / `offset` / `bytes` / `toguid`.
+        let resume_object = token
+            .object
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let resume_offset = token
+            .offset
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let _bytes = token
+            .bytes
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let to_guid = token
+            .to_guid
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let to_name = token
+            .to_name
+            .clone()
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+
+        // The source is the token's `toname` (a head send carries
+        // `<head>@--head--`; strip it) — C `guid_to_name(toname, toguid)`.
+        let source = to_name.trim_end_matches("@--head--").to_string();
+        let full = match self.pool.resolve_name(&source) {
+            Ok(f) => f,
+            Err(_) => {
+                return Err(Error::Other(format!(
+                    "'{source}' used in the initial send no longer exists"
+                )));
+            }
+        };
+        let Some(ds) = self.pool.dataset_by_name(&full) else {
+            return Err(Error::Other(format!(
+                "'{source}' used in the initial send no longer exists"
+            )));
+        };
+        if ds.ds.ds_guid != to_guid {
+            return Err(Error::Other(format!(
+                "'{source}' is no longer the same snapshot used in the initial send"
+            )));
+        }
+        if ds.prop_type() != "filesystem" {
+            return Err(Error::NotSupported);
+        }
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        if !zpl_vdev_path(root, &full).is_file() {
+            // A create-only (unformatted) dataset has no data plane to send.
+            return Err(Error::NotSupported);
+        }
+
+        // C `zfs_send_resume`: mount (ZIL-clean) + drive the resume send.
+        let zfs = zpl_mount(root, &full, txg)?;
+        let begin = SendBegin {
+            drr_type: DMU_OST_ZFS,
+            featureflags: {
+                let mut flags = DMU_BACKUP_FEATURE_RESUMING;
+                if raw {
+                    // C `setup_featureflags` for a `rawok` send on an
+                    // unencrypted dataset (the encrypted-only `RAW` bit is
+                    // never set — oxidefs has no encryption).
+                    flags |= DMU_BACKUP_FEATURE_COMPRESSED
+                        | DMU_BACKUP_FEATURE_SA_SPILL
+                        | DMU_BACKUP_FEATURE_EMBED_DATA
+                        | DMU_BACKUP_FEATURE_LZ4
+                        | DMU_BACKUP_FEATURE_ZSTD
+                        | DMU_BACKUP_FEATURE_LARGE_BLOCKS
+                        | DMU_BACKUP_FEATURE_LARGE_DNODE;
+                }
+                flags
+            },
+            toguid: ds.ds.ds_guid,
+            fromguid: 0,
+            from_txg: 0,
+            creation_time: ds.ds.ds_creation_time,
+            toname: full,
+            is_snapshot: false,
+            flags: 0,
+            resume_object,
+            resume_offset,
         };
         let mut w = StreamWriter::new(io, fd);
         let res = zfs.send(txg, &mut w, &begin);
@@ -565,11 +710,37 @@ impl Pool {
     /// dropped spills are re-dropped — and the target is never created or
     /// destroyed.
     ///
+    /// A **resume** stream (`DMU_BACKUP_FEATURE_RESUMING`, a `zfs send -t`
+    /// stream) is replayed onto the **existing** partial target (C
+    /// `dmu_recv_resume_begin_sync`): the target must exist, be `INCONSISTENT`
+    /// (a partial `receive -s`), and carry a saved resume state whose `to_guid`
+    /// matches the stream's `drr_toguid` (C `dmu_recv_resume_begin_check`); the
+    /// BEGIN's `resume_object` / `resume_offset` must match the saved state
+    /// (`resume_check`). The body is replayed onto the head's own objset (the
+    /// `recv_object` gate is relaxed for a resume stream, so re-declaring the
+    /// resume object reconciles rather than rejects); on success the target is
+    /// made consistent and its resume state cleared (C `dmu_recv_end_sync`).
+    ///
+    /// # Returns
+    ///
+    /// [`ReceiveOutcome::Completed`] when the stream replayed to a clean
+    /// `DRR_END` (a completed receive **clears** the resume state — C
+    /// `dmu_recv_end_sync`; the `receive_resume_token` property reads `-`), or
+    /// [`ReceiveOutcome::Truncated { token }`] when a resumable receive
+    /// truncated mid-stream (C `dmu_recv_cleanup_ds`'s
+    /// `drc_resumable && drc_should_save` keep branch — the partial dataset is
+    /// kept `INCONSISTENT` with `token` as its advanced resume state, and
+    /// `zfs send -t <token>` resumes it). A non-resumable truncated receive
+    /// destroys the partial and returns the mapped error.
+    ///
     /// # Errors
     ///
     /// - [`Error::AlreadyExists`] — a full stream's target exists and `force`
     ///   is false;
     /// - [`Error::DatasetNotFound`] — the target's parent does not;
+    /// - [`Error::InvalidArgument`] — a resume stream's target is not a
+    ///   partial (`INCONSISTENT`) dataset with a matching saved state (C
+    ///   `dmu_recv_resume_begin_check` / `resume_check`'s `EINVAL`);
     /// - [`Error::Other`] — an incremental target is absent (C `cannot receive
     ///   incremental stream: destination ... does not exist`) or its
     ///   most-recent snapshot does not match the delta's anchor (C `... does
@@ -585,7 +756,7 @@ impl Pool {
         fd: u64,
         force: bool,
         resumable: bool,
-    ) -> OxideResult<Option<ResumeToken>> {
+    ) -> OxideResult<ReceiveOutcome> {
         let full = self.pool.resolve_name(name)?;
         let rel = full
             .strip_prefix(&format!("{}/", self.name))
@@ -593,14 +764,117 @@ impl Pool {
             .to_string();
 
         // Consume the BEGIN before anything else: the stream is read-once
-        // (it can't be peeked and un-read), and `drr_fromguid` is what selects
-        // the path (0 → a full stream into a fresh objset; non-zero → a delta
-        // onto an existing head). C reads the BEGIN first too — the target's
-        // pre-state is only checked once the stream type is known.
+        // (it can't be peeked and un-read), and its type selects the path —
+        // RESUMING → replay onto the partial target; `drr_fromguid == 0` → a
+        // full stream into a fresh objset; non-zero → a delta onto an existing
+        // head. C reads the BEGIN first too (the target's pre-state is only
+        // checked once the stream type is known).
         let mut r = StreamReader::new(io, fd);
-        let begin = recv_begin(&mut r, resumable)?;
+        let mut begin = recv_begin(&mut r, resumable)?;
 
-        let state = if begin.fromguid == 0 {
+        // An owned root (a `Path` borrowed from `self.vdev` would outlive the
+        // mutable pool borrows below, so copy it out).
+        let root: PathBuf = self
+            .vdev
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        if begin.resuming {
+            // ── RESUMING: a `zfs send -t` stream onto the partial target ──
+            // C `dmu_recv_resume_begin_check`: the target must exist, be
+            // `INCONSISTENT` (a partial `receive -s`), and carry a saved state
+            // whose `to_guid` matches the stream's `drr_toguid`; the BEGIN's
+            // `resume_object` / `resume_offset` must match the saved state
+            // (`resume_check`).
+            let dsobj = self
+                .pool
+                .dataset_by_name(&full)
+                .map(|d| d.dsobj)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "cannot receive new filesystem stream: destination '{full}' does not exist"
+                    ))
+                })?;
+            let saved = {
+                let ds = self.pool.dataset(dsobj).expect("resolved above");
+                if !ds.ds.is_inconsistent() {
+                    return Err(Error::InvalidArgument);
+                }
+                let saved = ds.resume_state.clone().ok_or(Error::InvalidArgument)?;
+                if saved.to_guid != Some(begin.toguid) {
+                    return Err(Error::InvalidArgument);
+                }
+                saved
+            };
+            saved.resume_check(begin.resume_object, begin.resume_offset)?;
+
+            // C `dmu_recv_resume_begin_sync` + `dmu_recv_stream`: seed the
+            // saved state (not re-built from the BEGIN) and count the bytes
+            // already received — **only when the receive is resumable (`-s`)**.
+            // C `save_resume_state` is a no-op for a plain resume receive
+            // (`if (!rwa->resumable) return;`): the resume stream re-declares
+            // `resume_object` first (its `DRR_OBJECT` record records the resume
+            // point at offset 0), which would otherwise clobber the saved
+            // non-zero offset (violating the monotonicity invariant when the
+            // truncation cut mid-object). A plain resume receive replays the
+            // delta without re-tracking state; a `-s` one keeps tracking it.
+            if resumable {
+                begin.resume_state = Some(saved.clone());
+                begin.bytes_read += saved.bytes.unwrap_or(0);
+            }
+
+            // Replay the delta onto the head's own objset — directly at the
+            // DMU level, as C does (C `dmu_recv_resume_begin_sync` +
+            // `dmu_recv_stream` never mount the ZPL layer): a partial target's
+            // ZIL header object (3) has only been *created* so far (its
+            // `DRR_WRITE` arrives later in the stream), so a `Zfs::mount`
+            // header check would reject the very target we are resuming.
+            let path = zpl_vdev_path(&root, &full);
+            if !path.is_file() {
+                return Err(Error::NotFound);
+            }
+            let bio = FileBlockIo::open(&path, BLOCK_SIZE).map_err(map_io)?;
+            let exec = BlockIoExecutor::new(Box::new(bio));
+            let arc = ArcCache::new(ARC_TARGET);
+            let sb = read_superblock(&exec, txg)?;
+            // The standalone vdev's single objset (id 1 — the first
+            // allocated; the engine never shares a dataset vdev with a pool).
+            let mut os = Objset::open(sb, &arc, 1, txg, &exec)?;
+            let (res, advanced) = recv_into(&mut os, &arc, txg, &exec, &mut r, begin);
+            let _sb = os.close();
+            match res {
+                Ok(()) => {
+                    // C `dmu_recv_end_sync`: make the target consistent and
+                    // clear its resume state (a completed receive has no token
+                    // — `receive_resume_token` reads `-`).
+                    if let Some(ds) = self.pool.dataset_mut(dsobj) {
+                        ds.ds.set_inconsistent(false);
+                        ds.resume_state = None;
+                    }
+                    self.pool.write_dataset(dsobj, txg)?;
+                    Ok(ReceiveOutcome::Completed)
+                }
+                Err(e) => {
+                    // C `dmu_recv_cleanup_ds`: keep the partial iff
+                    // `drc_resumable && drc_should_save` (a resume receive
+                    // always has `should_save`); otherwise destroy it.
+                    if resumable {
+                        if let Some(advanced) = advanced {
+                            if let Some(ds) = self.pool.dataset_mut(dsobj) {
+                                ds.ds.set_inconsistent(true);
+                                ds.set_resume_state(advanced.clone());
+                            }
+                            self.pool.write_dataset(dsobj, txg)?;
+                            return Ok(ReceiveOutcome::Truncated { token: advanced });
+                        }
+                    }
+                    let _ = self.destroy_dataset(&full, txg, true, false);
+                    let _ = fs::remove_file(&zpl_vdev_path(&root, &full));
+                    Err(e)
+                }
+            }
+        } else if begin.fromguid == 0 {
             // ── full stream: fresh dataset + fresh vdev + fresh objset ──
 
             // The target's pre-state (C `zfs_receive`'s target check): exists +
@@ -616,12 +890,21 @@ impl Pool {
             // then replays the stream into its objset). This enforces "the
             // parent must exist" (a missing parent is a `DatasetNotFound`).
             self.pool.create_dataset(&rel, txg)?;
+            let dsobj = self
+                .pool
+                .dataset_by_name(&full)
+                .map(|d| d.dsobj)
+                .expect("created above");
+            // C `dmu_recv_begin_sync`: a fresh receive's target is set
+            // `INCONSISTENT` (cleared on `dmu_recv_end_sync`).
+            if let Some(ds) = self.pool.dataset_mut(dsobj) {
+                ds.ds.set_inconsistent(true);
+            }
 
             // The data plane: a fresh vdev file + objset, replayed from the
             // stream (durable — the Objset write path commits data → dnode →
             // superblock on every record).
-            let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
-            let vpath = zpl_vdev_path(root, &full);
+            let vpath = zpl_vdev_path(&root, &full);
             if let Some(parent) = vpath.parent() {
                 fs::create_dir_all(parent).map_err(map_io)?;
             }
@@ -633,18 +916,41 @@ impl Pool {
             let exec = BlockIoExecutor::new(Box::new(bio));
             let arc = ArcCache::new(ARC_TARGET);
             let mut os = Objset::create(size, BLOCK_SIZE as u64)?;
-            let state = match recv_into(&mut os, &arc, txg, &exec, &mut r, begin) {
-                Ok(st) => st,
+            let (res, advanced) = recv_into(&mut os, &arc, txg, &exec, &mut r, begin);
+            let _sb = os.close();
+            match res {
+                Ok(()) => {
+                    // C `dmu_recv_end_sync`: make the target consistent and
+                    // clear any resume state (a completed receive has no token
+                    // — `receive_resume_token` reads `-`).
+                    if let Some(ds) = self.pool.dataset_mut(dsobj) {
+                        ds.ds.set_inconsistent(false);
+                        ds.resume_state = None;
+                    }
+                    self.pool.write_dataset(dsobj, txg)?;
+                    Ok(ReceiveOutcome::Completed)
+                }
                 Err(e) => {
-                    // Roll back: the registry record + the vdev file, so a
-                    // failed receive leaves no half-created dataset behind.
+                    // C `dmu_recv_cleanup_ds`: keep the partial iff
+                    // `drc_resumable && drc_should_save` (a `-s` receive has
+                    // `should_save` once a record is read); otherwise roll back
+                    // (the registry record + the vdev file), so a failed
+                    // non-resumable receive leaves no half-created dataset.
+                    if resumable {
+                        if let Some(advanced) = advanced {
+                            if let Some(ds) = self.pool.dataset_mut(dsobj) {
+                                ds.ds.set_inconsistent(true);
+                                ds.set_resume_state(advanced.clone());
+                            }
+                            self.pool.write_dataset(dsobj, txg)?;
+                            return Ok(ReceiveOutcome::Truncated { token: advanced });
+                        }
+                    }
                     let _ = self.destroy_dataset(&full, txg, true, false);
                     let _ = fs::remove_file(&vpath);
-                    return Err(e);
+                    Err(e)
                 }
-            };
-            let _sb = os.close();
-            state
+            }
         } else {
             // ── incremental stream: a delta onto an existing head ──
 
@@ -672,21 +978,10 @@ impl Pool {
 
             // Apply the delta onto the head (its own vdev + objset — nothing is
             // created or destroyed, so there is nothing to roll back).
-            let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
-            let mut zfs = zpl_mount(root, &full, txg)?;
-            zfs.recv(txg, &mut r, begin)?
-        };
-
-        // Store the resume state (C `receive_resume_state`) if the receive
-        // tracked one.
-        if let Some(token) = &state {
-            if let Some(dsobj) = self.pool.dataset_by_name(&full).map(|d| d.dsobj) {
-                if let Some(ds) = self.pool.dataset_mut(dsobj) {
-                    ds.set_resume_state(token.clone());
-                }
-            }
+            let mut zfs = zpl_mount(&root, &full, txg)?;
+            let (res, _advanced) = zfs.recv(txg, &mut r, begin);
+            res.map(|_| ReceiveOutcome::Completed)
         }
-        Ok(state)
     }
 
     // -- snapshots / clones / promote (C `zfs snapshot|clone|promote`) ----
@@ -1488,8 +1783,11 @@ fn resolve_derived(pool: &Pool, ds: &DslDataset, prop: &str) -> DslPropValue {
         // walk + `refreservation` headroom − the `refquota` cap), not a
         // pool-wide figure.
         "available" => DslPropValue::Int(pool.pool.dataset_available(ds.dsobj)),
-        // No resumable-receive token yet (C `get_receive_resume_token` → `-`).
-        "receive_resume_token" => DslPropValue::Str("-".to_string()),
+        // The resumable-receive token (C `get_receive_resume_token`): the
+        // encoded `receive_resume_token` a partial `receive -s` left behind, or
+        // `-` when none is stored (a completed receive clears it, C
+        // `dmu_recv_end_sync`).
+        "receive_resume_token" => DslPropValue::Str(ds.prop_receive_resume_token()),
         _ => DslPropValue::Str("-".to_string()),
     }
 }
@@ -2938,7 +3236,7 @@ mod tests {
             let state = pool
                 .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, false)
                 .expect("receive");
-            assert!(state.is_none());
+            assert!(matches!(state, ReceiveOutcome::Completed));
         }
 
         // The received dataset mounts as a valid ZPL dataset with the payload.
@@ -3019,7 +3317,7 @@ mod tests {
             let state = pool
                 .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, false)
                 .expect("raw receive");
-            assert!(state.is_none());
+            assert!(matches!(state, ReceiveOutcome::Completed));
         }
 
         // The received dataset mounts and reads back the payload.
@@ -3086,39 +3384,161 @@ mod tests {
         );
     }
 
-    /// K6-10: a resumable send (`DMU_BACKUP_FEATURE_RESUMING`) received with
-    /// the resumable intent yields a stored resume state.
+    /// K6-7/K6-8 (X04): the resumable send/receive flow (C `zfs receive -s`
+    /// + `zfs send -t`). A **complete** `-s` receive clears the resume state
+    /// (C `dmu_recv_end_sync` — `receive_resume_token` reads `-`) and lands
+    /// the payload; a **truncated** `-s` receive keeps the partial target
+    /// `INCONSISTENT` with its advanced resume state and yields the token (C
+    /// `dmu_recv_cleanup_ds`'s keep branch, `drc_resumable &&
+    /// drc_should_save`); a truncated receive **without** `-s` rolls the
+    /// partial back (the destroy branch); and `send -t <token>` resumes the
+    /// **source** from the token (a `DMU_BACKUP_FEATURE_RESUMING` stream
+    /// carrying the resume position) so the resume receive completes the
+    /// target — payload parity, state cleared.
     #[test]
-    fn send_receive_resumable_yields_state() {
+    fn send_receive_resumable_flow() {
+        use oxidefs_core::cabi::{
+            dmu_get_featureflags, dmu_get_stream_hdrtype, DMU_BACKUP_FEATURE_RESUMING,
+            DMU_SUBSTREAM,
+        };
         use oxidefs_kernel::fdio::MemFdIo;
         const FD: u64 = 7;
 
         let root = temp_root("eng_k6_recv_resume");
         let root = root.path();
-        make_source_dataset(root);
+        let payload = make_source_dataset(root);
 
-        // Resumable send → resumable receive → a resume state, stored on the
-        // dataset (C `receive_resume_state`).
-        {
+        // A full stream of the source.
+        let bytes = {
             let mut pool = Pool::open(root, "tank", TXG).expect("open");
             let io = MemFdIo::new();
             io.register(FD, Vec::new());
             let io = pool
-                .send("tank/data", None, TXG, io, FD, false, true)
+                .send("tank/data", None, TXG, io, FD, false, false)
                 .expect("send");
-            let bytes = io.written(FD);
+            io.written(FD)
+        };
+        assert!(!bytes.is_empty());
 
+        // 1) A complete `-s` receive: `Completed` with the resume state
+        // cleared (C `dmu_recv_end_sync` — `receive_resume_token` reads `-`).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
             let io = MemFdIo::new();
-            io.register(FD, bytes);
+            io.register(FD, bytes.clone());
             let state = pool
-                .receive("tank/copy", VDEV_SIZE, TXG, io, FD, false, true)
-                .expect("receive");
-            assert!(state.is_some());
-            // The resume state is persisted on the received dataset.
+                .receive("tank/copy1", VDEV_SIZE, TXG, io, FD, false, true)
+                .expect("complete -s receive");
+            assert!(matches!(state, ReceiveOutcome::Completed));
+            let ds = pool.dataset("tank/copy1").expect("ds");
+            assert!(!ds.has_resume_receive_state());
+            assert!(!ds.ds.is_inconsistent());
+            let zfs = zpl_mount(root, "tank/copy1", TXG).expect("mount");
+            let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("lookup");
+            assert_eq!(
+                zfs.read(f, 0, payload.len() as u64, TXG).expect("read"),
+                payload
+            );
+        }
+
+        // 2) A truncated `-s` receive (the stream cut mid-body): `Truncated
+        // { token }` — the partial target is kept `INCONSISTENT` with its
+        // advanced resume state (C `dmu_recv_cleanup_ds`'s keep branch), and
+        // the token names the **source** (C `drr_toname`, `@--head--`
+        // included — stored verbatim, as C `dsl_dataset_set_resume_*` does).
+        let cut = bytes[..bytes.len() / 2].to_vec();
+        let token = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, cut.clone());
+            let state = pool
+                .receive("tank/copy2", VDEV_SIZE, TXG, io, FD, false, true)
+                .expect("a truncated -s receive keeps the partial");
+            let ReceiveOutcome::Truncated { token } = state else {
+                panic!("a truncated -s receive yields the resume token");
+            };
+            let ds = pool.dataset("tank/copy2").expect("ds");
+            assert!(ds.ds.is_inconsistent(), "the partial is INCONSISTENT");
+            assert!(ds.has_resume_receive_state());
+            assert_eq!(token.to_name.as_deref(), Some("tank/data@--head--"));
+            assert_eq!(
+                token.to_guid,
+                Some(pool.dataset("tank/data").expect("src").ds.ds_guid)
+            );
+            assert!(token.object.unwrap_or(0) >= 1);
+            assert!(token.offset.is_some());
+            assert!(token.bytes.is_some());
+            token
+        };
+
+        // 2b) A truncated receive *without* `-s` rolls the partial back (C
+        // `dmu_recv_cleanup_ds`'s destroy branch — no dataset, no state).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, cut);
             assert!(pool
-                .dataset("tank/copy")
-                .expect("ds")
-                .has_resume_receive_state());
+                .receive("tank/copy3", VDEV_SIZE, TXG, io, FD, false, false)
+                .is_err());
+            assert!(pool.dataset("tank/copy3").is_none());
+        }
+
+        // 3) `send -t <token>` resumes the source from the token (C
+        // `zfs_send_resume`): a `DMU_BACKUP_FEATURE_RESUMING` stream whose
+        // BEGIN carries the resume position (both keys, even a zero offset —
+        // C `setup_resume_points` adds both when resuming; the receiver's
+        // `resume_check` requires both).
+        let resume_bytes = {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, Vec::new());
+            let io = pool
+                .send_resume(&token, TXG, io, FD, false)
+                .expect("send -t");
+            io.written(FD)
+        };
+        assert!(!resume_bytes.is_empty(), "the resume stream is non-empty");
+        {
+            let io = MemFdIo::new();
+            io.register(FD, resume_bytes.clone());
+            let mut r = StreamReader::new(io, FD);
+            let rec = r.next_record().expect("resume BEGIN").expect("a record");
+            let b = rec.header.as_drr_begin();
+            assert_eq!(
+                dmu_get_stream_hdrtype(b.drr_versioninfo),
+                DMU_SUBSTREAM,
+                "a resume stream is a substream"
+            );
+            assert_ne!(
+                dmu_get_featureflags(b.drr_versioninfo) & DMU_BACKUP_FEATURE_RESUMING,
+                0,
+                "a `send -t` stream carries RESUMING"
+            );
+            let nvl = oxidefs_nvpair::Nvlist::unpack(&rec.payload).expect("nvlist");
+            assert_eq!(nvl.get_u64("resume_object"), token.object);
+            assert_eq!(nvl.get_u64("resume_offset"), token.offset);
+        }
+
+        // 4) The resume receive completes the partial target: `Completed`,
+        // payload parity, and the resume state cleared (C
+        // `dmu_recv_end_sync` — `receive_resume_token` reads `-` again).
+        {
+            let mut pool = Pool::open(root, "tank", TXG).expect("open");
+            let io = MemFdIo::new();
+            io.register(FD, resume_bytes);
+            let state = pool
+                .receive("tank/copy2", VDEV_SIZE, TXG, io, FD, false, true)
+                .expect("resume receive");
+            assert!(matches!(state, ReceiveOutcome::Completed));
+            let ds = pool.dataset("tank/copy2").expect("ds");
+            assert!(!ds.has_resume_receive_state());
+            assert!(!ds.ds.is_inconsistent());
+            let zfs = zpl_mount(root, "tank/copy2", TXG).expect("mount");
+            let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("lookup");
+            assert_eq!(
+                zfs.read(f, 0, payload.len() as u64, TXG).expect("read"),
+                payload
+            );
         }
     }
 
@@ -3296,7 +3716,7 @@ mod tests {
             let state = pool
                 .receive("tank/data", VDEV_SIZE, TXG, io, FD, false, false)
                 .expect("incremental receive");
-            assert!(state.is_none());
+            assert!(matches!(state, ReceiveOutcome::Completed));
         }
 
         // The head carries both the base and the delta (the base state

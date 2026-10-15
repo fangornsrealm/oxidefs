@@ -45,4 +45,4 @@ pub use abi::{
     ZFS_ROOT_OBJECT, ZFS_SET_ATIME, ZFS_SET_GID, ZFS_SET_MODE, ZFS_SET_MTIME, ZFS_SET_SIZE,
     ZFS_SET_UID, ZFS_ZAP_SALT, ZFS_ZNODE_OBJECT,
 };
-pub use fs::{space_sink_from_concrete, SpaceSink, Zfs, Znode};
+pub use fs::{read_superblock, space_sink_from_concrete, SpaceSink, Zfs, Znode};

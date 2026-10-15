@@ -1710,8 +1710,14 @@ impl Zfs {
     ///
     /// # Returns
     ///
-    /// The resumable-receive state the receive reached, for the caller (the
-    /// dataset) to store — `None` when the stream is not resumable.
+    /// A `(result, resume_state)` pair (the same shape as [`recv_into`]).
+    /// `result` is `Ok(())` when the body replayed to a clean `DRR_END`, else
+    /// the mapped error. `resume_state` is the resumable-receive state the
+    /// receive reached — advanced by `save_resume_state` as records are
+    /// applied — and is returned **even when `result` is an error** (a
+    /// truncated resumable receive keeps its partial state for `zfs send -t`;
+    /// C persists it to the dataset on truncation). `None` when the stream is
+    /// not resumable.
     ///
     /// # Errors
     ///
@@ -1726,17 +1732,25 @@ impl Zfs {
         txg: Txg,
         stream: &mut StreamReader<Io>,
         begin: RecvBegin,
-    ) -> OxideResult<Option<ResumeToken>> {
-        self.inner.layout.require_zfsfs_layout()?;
+    ) -> (OxideResult<()>, Option<ResumeToken>) {
+        // The tuple return forecloses the `?` operator: a pre-receive failure
+        // (the layout gate, the objset open) is folded into the `result` half
+        // (with `state` `None` — nothing was received, so no state was built).
+        if let Err(e) = self.inner.layout.require_zfsfs_layout() {
+            return (Err(e), None);
+        }
         let c = &mut self.inner;
-        let mut os = Objset::open(
+        let mut os = match Objset::open(
             c.sb.clone(),
             &c.shared.arc,
             c.os_id,
             txg,
             c.shared.exec.as_ref(),
-        )?;
-        let res = recv_into(
+        ) {
+            Ok(os) => os,
+            Err(e) => return (Err(e), None),
+        };
+        let (res, state) = recv_into(
             &mut os,
             &c.shared.arc,
             txg,
@@ -1745,7 +1759,7 @@ impl Zfs {
             begin,
         );
         c.sb = os.close();
-        res
+        (res, state)
     }
 
     // -- internals ---------------------------------------------------------
@@ -2359,7 +2373,13 @@ fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
 const SB_READ_SIZE: u64 = 64 * 1024;
 
 /// Read + deserialize the pool superblock at [`SUPERBLOCK_OFFSET`].
-fn read_superblock(executor: &impl ZioExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
+///
+/// Public because a receive onto an **existing** dataset must open its
+/// objset at the DMU level without mounting the ZPL layer (a partial
+/// resumable target's header object may not be populated yet): the engine's
+/// resume-receive path reads the superblock this way and drives
+/// [`crate::Objset::open`] + [`crate::dmu::sendrecv::recv_into`] directly.
+pub fn read_superblock(executor: &impl ZioExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
     let z = zio_read_phys(txg, ZioPriority::SyncRead, SUPERBLOCK_OFFSET, SB_READ_SIZE);
     z.set_data_buf(ZioBuf::with_len(SB_READ_SIZE as usize));
     let err = z.execute(executor);
@@ -4809,32 +4829,43 @@ mod tests {
     fn send_resumable_stream_yields_a_resume_state() {
         let mem = fresh_mem();
         let zfs = make_fs(mem.clone());
+        // A **fresh** send: no `DMU_BACKUP_FEATURE_RESUMING` (C sets that only
+        // on a `zfs send -t` resume). Trackability comes from the `receive -s`
+        // intent, not the stream (C `dmu_recv_begin_sync`, gated on
+        // `drc_resumable` alone).
         let begin = SendBegin {
             drr_type: DMU_OST_ZFS,
-            featureflags: DMU_BACKUP_FEATURE_RESUMING,
             toname: "tank/data".to_string(),
             ..Default::default()
         };
         let bytes = capture_send(&zfs, &begin);
-        // The resumable intent on a resumable stream builds the state.
+        // The resumable intent on a fresh stream seeds the state.
         let (_recv, state) = receive_and_mount(&bytes, true);
         assert!(state.is_some());
-        // …but the same stream without the intent yields none.
+        // …but the same fresh stream without the intent yields none.
         let (_recv, state) = receive_and_mount(&bytes, false);
         assert!(state.is_none());
     }
 
     #[test]
-    fn send_nonresumable_stream_yields_no_state() {
+    fn send_resuming_stream_is_not_reseeded() {
         let mem = fresh_mem();
         let zfs = make_fs(mem.clone());
+        // A `zfs send -t` resume: the RESUMING bit + the resume position.
+        // C `dmu_recv_resume_begin_sync` uses the dataset's *saved* state — it
+        // does **not** re-seed — so the driver yields `None` here (a fresh
+        // target has no saved state).
         let begin = SendBegin {
             drr_type: DMU_OST_ZFS,
+            featureflags: DMU_BACKUP_FEATURE_RESUMING,
+            resume_object: ZFS_ROOT_OBJECT,
+            resume_offset: 0,
+            toname: "tank/data".to_string(),
             ..Default::default()
         };
         let bytes = capture_send(&zfs, &begin);
         let (_recv, state) = receive_and_mount(&bytes, true);
-        assert!(state.is_none());
+        assert!(state.is_none(), "a resume stream is not re-seeded");
     }
 
     // -- K5 D3.3: the ZPL data-plane's [`SpaceSink`] reports --------------

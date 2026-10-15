@@ -129,36 +129,54 @@ fn expect_fail(out: &Output, stderr_line: &str) {
     );
 }
 
-/// A resumable send/receive roundtrip into `tank/copy`; returns the resume
-/// token printed on the receive's stderr.
+/// A truncated `-s` receive into `tank/copy`; returns the resume token
+/// printed on the receive's stderr (C `recv_ecksum_set_aux`'s 4-line hint —
+/// the token is on the last line after `zfs send -t `).
 fn obtain_token(dir: &Path) -> String {
     let stream = dir.join("token-stream.bin");
     let stream_s = stream.to_string_lossy().into_owned();
-    let send = ofs(dir, &["send", "tank/data", "--resumable", "-o", &stream_s]);
+    let send = ofs(dir, &["send", "tank/data", "-o", &stream_s]);
     assert_eq!(
         send.status.code(),
         Some(0),
         "stderr: {:?}",
         String::from_utf8_lossy(&send.stderr),
     );
+    // Cut the stream mid-body so the receive truncates (the partial is kept
+    // because of `-s`, and the token is yielded on stderr).
+    let bytes = std::fs::read(&stream).expect("read the stream");
+    std::fs::write(&stream, &bytes[..bytes.len() / 2]).expect("truncate the stream");
+
     let recv = ofs(
         dir,
         &["receive", "--target", "tank/copy", "-s", "-i", &stream_s],
     );
     assert_eq!(
         recv.status.code(),
-        Some(0),
-        "stderr: {:?}",
+        Some(1),
+        "a truncated -s receive keeps the partial (rc 1); stderr: {:?}",
         String::from_utf8_lossy(&recv.stderr),
     );
-    let line = String::from_utf8_lossy(&recv.stderr)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    line.strip_prefix("resume token: ")
-        .expect("the receive's stderr line carries the token")
-        .to_string()
+    assert!(recv.stdout.is_empty(), "stdout stays stream-only");
+    let err = String::from_utf8_lossy(&recv.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 4, "exactly 4 stderr lines, got {err:?}");
+    assert_eq!(
+        lines[0],
+        "cannot receive new filesystem stream: checksum mismatch or incomplete stream."
+    );
+    assert_eq!(lines[1], "Partially received snapshot is saved.");
+    assert_eq!(
+        lines[2],
+        "A resuming stream can be generated on the sending system by running:"
+    );
+    let token = lines[3]
+        .strip_prefix("    zfs send -t ")
+        .expect("the last line is `    zfs send -t <token>`");
+    // The token is well-formed and names the **source** (C `drr_toname`).
+    let rt = ResumeToken::decode(token).expect("the CLI's token decodes");
+    assert_eq!(rt.to_name.as_deref(), Some("tank/data@--head--"));
+    token.to_string()
 }
 
 #[test]
@@ -461,24 +479,26 @@ fn receive_stream_larger_than_eight_mib_roundtrips() {
 }
 
 #[test]
-fn resumable_send_receive_s_token_on_stderr() {
+fn resumable_send_receive_s_complete_clears_token() {
     let dir = tempfile::tempdir().expect("temp root");
     let dir = dir.path();
-    make_source(dir);
+    let payload = make_source(dir);
 
     let stream = dir.join("stream.bin");
     let stream_s = stream.to_string_lossy().into_owned();
 
-    let send = ofs(dir, &["send", "tank/data", "--resumable", "-o", &stream_s]);
+    let send = ofs(dir, &["send", "tank/data", "-o", &stream_s]);
     assert_eq!(
         send.status.code(),
         Some(0),
         "stderr: {:?}",
         String::from_utf8_lossy(&send.stderr),
     );
+    assert!(send.stderr.is_empty(), "send silent");
 
-    // A resumable receive (`-s`) prints exactly one line on stderr: the
-    // resume token.
+    // A **complete** `-s` receive is `Completed`: rc 0, silent (no token on
+    // stderr — the resume state is cleared by C `dmu_recv_end_sync`), and the
+    // payload lands.
     let recv = ofs(
         dir,
         &["receive", "--target", "tank/copy", "-s", "-i", &stream_s],
@@ -486,31 +506,50 @@ fn resumable_send_receive_s_token_on_stderr() {
     assert_eq!(
         recv.status.code(),
         Some(0),
-        "stderr: {:?}",
+        "a complete -s receive completes (rc 0); stderr: {:?}",
         String::from_utf8_lossy(&recv.stderr),
     );
     assert!(recv.stdout.is_empty(), "stdout stays stream-only");
-    let err = String::from_utf8_lossy(&recv.stderr);
-    let line = err.lines().next().expect("a token line on stderr");
-    let token = line
-        .strip_prefix("resume token: ")
-        .expect("the line is `resume token: <token>`");
     assert!(
-        err.lines().count() == 1,
-        "exactly one stderr line, got: {err:?}"
+        recv.stderr.is_empty(),
+        "a complete receive is silent (no token)"
     );
 
-    // The token is a well-formed resume token pointing at the send origin:
-    // `toname` is the stream's name (the *source*), with the begin-state
-    // object / bytes set.  A head send origin is normalized to
-    // `<name>@--head--` (C `zfs_send`'s `drr_toname` convention).
-    let rt = ResumeToken::decode(token).expect("the CLI's token decodes");
-    assert!(token.starts_with("1-"), "token version frame: {token}");
-    assert_eq!(rt.to_name.as_deref(), Some("tank/data@--head--"));
-    assert!(rt.object.is_some(), "begin state carries the resume object");
-    assert!(
-        rt.bytes.is_some(),
-        "begin state carries the received-bytes count"
+    // The payload landed.
+    {
+        let zfs = engine::zpl_mount(dir, "tank/copy", Txg::MINIMUM).expect("mount");
+        let f = zfs
+            .lookup(engine::ZFS_ROOT_OBJECT, b"f", Txg::MINIMUM)
+            .expect("lookup");
+        assert_eq!(
+            zfs.read(f, 0, payload.len() as u64, Txg::MINIMUM)
+                .expect("read"),
+            payload
+        );
+    }
+
+    // The resume state cleared: `receive_resume_token` reads `-`.
+    let get = ofs(
+        dir,
+        &[
+            "get",
+            "-H",
+            "-o",
+            "value",
+            "receive_resume_token",
+            "tank/copy",
+        ],
+    );
+    assert_eq!(
+        get.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&get.stderr),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout),
+        "-\n",
+        "receive_resume_token reads `-` after a complete receive"
     );
 }
 
@@ -526,17 +565,43 @@ fn send_error_texts() {
         "cannot send 'ghost/data': no such pool",
     );
 
-    // A corrupt token is the C `zfs_error_aux` class, pinned exactly.
+    // A corrupt token (no positional — with `-t` the source comes from the
+    // token, so there is no dataset argument) is the C `zfs_error_aux` class,
+    // pinned exactly.
     expect_fail(
-        &ofs(dir, &["send", "tank/data", "-t", "1-2-x"]),
+        &ofs(dir, &["send", "-t", "1-2-x"]),
         "cannot resume send: resume token is corrupt (invalid format)",
     );
 
-    // A valid token: honest not-supported-yet (engine resume lands in K6-12).
+    // The token path is now real (engine resume landed in K6-7/K6-8).  A
+    // valid token resumes the **source** (C `zfs_send_resume`): rc 0, a
+    // non-empty stream, silent.
     let token = obtain_token(dir);
+    let resume = dir.join("resume.bin");
+    let resume_s = resume.to_string_lossy().into_owned();
+    let resume_send = ofs(dir, &["send", "-t", &token, "-o", &resume_s]);
+    assert_eq!(
+        resume_send.status.code(),
+        Some(0),
+        "a `send -t` resumes the token's source (rc 0); stderr: {:?}",
+        String::from_utf8_lossy(&resume_send.stderr),
+    );
+    assert!(resume_send.stderr.is_empty(), "a `send -t` is silent");
+    assert!(!std::fs::read(&resume)
+        .expect("resume stream file")
+        .is_empty());
+
+    // With `-t` the positional is forbidden (C `too many arguments`).
     expect_fail(
         &ofs(dir, &["send", "tank/data", "-t", &token]),
-        "cannot resume send: resuming from a token is not supported yet",
+        "too many arguments",
+    );
+
+    // With `-t` the send-shaping flags are forbidden (C `invalid flags
+    // combined with -t`).
+    expect_fail(
+        &ofs(dir, &["send", "--from", "tank/data@base", "-t", &token]),
+        "invalid flags combined with -t",
     );
 
     // A missing from-snapshot is the C `zfs_open` failure class (existence
@@ -557,6 +622,145 @@ fn send_error_texts() {
     expect_fail(
         &ofs(dir, &["send", "tank/plain"]),
         "cannot send 'tank/plain': operation not supported",
+    );
+}
+
+#[test]
+fn resumable_send_receive_resume_flow() {
+    // The full X04 resume flow (C `zfs receive -s` + `zfs send -t` + a resume
+    // receive): a truncated `-s` receive keeps the partial target and yields a
+    // token; `send -t <token>` resumes the source (no positional); the resume
+    // receive completes the partial target — payload parity, token cleared.
+    let dir = tempfile::tempdir().expect("temp root");
+    let dir = dir.path();
+    let payload = make_source(dir);
+
+    // A full stream, cut mid-body.
+    let stream = dir.join("stream.bin");
+    let stream_s = stream.to_string_lossy().into_owned();
+    let send = ofs(dir, &["send", "tank/data", "-o", &stream_s]);
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&send.stderr),
+    );
+    let bytes = std::fs::read(&stream).expect("read the stream");
+    std::fs::write(&stream, &bytes[..bytes.len() / 2]).expect("truncate the stream");
+
+    // A truncated `-s` receive: the partial is kept (rc 1) and the token is
+    // yielded on stderr (the 4-line C hint).
+    let token = {
+        let recv = ofs(
+            dir,
+            &["receive", "--target", "tank/copy", "-s", "-i", &stream_s],
+        );
+        assert_eq!(
+            recv.status.code(),
+            Some(1),
+            "a truncated -s receive keeps the partial (rc 1); stderr: {:?}",
+            String::from_utf8_lossy(&recv.stderr),
+        );
+        let err = String::from_utf8_lossy(&recv.stderr);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 4, "the 4-line C hint, got {err:?}");
+        lines[3]
+            .strip_prefix("    zfs send -t ")
+            .expect("the token line")
+            .to_string()
+    };
+
+    // While the target is partial, `receive_resume_token` carries the token.
+    {
+        let get = ofs(
+            dir,
+            &[
+                "get",
+                "-H",
+                "-o",
+                "value",
+                "receive_resume_token",
+                "tank/copy",
+            ],
+        );
+        assert_eq!(
+            get.status.code(),
+            Some(0),
+            "stderr: {:?}",
+            String::from_utf8_lossy(&get.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&get.stdout),
+            format!("{token}\n"),
+            "receive_resume_token carries the token on the partial target"
+        );
+    }
+
+    // `send -t <token>`: resume the source (no positional — C `zfs send -t`).
+    let resume = dir.join("resume.bin");
+    let resume_s = resume.to_string_lossy().into_owned();
+    let resume_send = ofs(dir, &["send", "-t", &token, "-o", &resume_s]);
+    assert_eq!(
+        resume_send.status.code(),
+        Some(0),
+        "a `send -t` resumes the source (rc 0); stderr: {:?}",
+        String::from_utf8_lossy(&resume_send.stderr),
+    );
+    assert!(
+        !std::fs::read(&resume).expect("resume stream").is_empty(),
+        "the resume stream is non-empty"
+    );
+
+    // The resume receive (plain — no `-s`, no `-f`) completes the partial
+    // target: rc 0, silent.
+    let resume_recv = ofs(dir, &["receive", "--target", "tank/copy", "-i", &resume_s]);
+    assert_eq!(
+        resume_recv.status.code(),
+        Some(0),
+        "the resume receive completes the target (rc 0); stderr: {:?}",
+        String::from_utf8_lossy(&resume_recv.stderr),
+    );
+    assert!(resume_recv.stdout.is_empty(), "stdout stays stream-only");
+    assert!(
+        resume_recv.stderr.is_empty(),
+        "a completed receive is silent (no token)"
+    );
+
+    // Payload parity (C `zfs receive`'s success: the dataset is complete).
+    {
+        let zfs = engine::zpl_mount(dir, "tank/copy", Txg::MINIMUM).expect("mount");
+        let f = zfs
+            .lookup(engine::ZFS_ROOT_OBJECT, b"f", Txg::MINIMUM)
+            .expect("lookup");
+        assert_eq!(
+            zfs.read(f, 0, payload.len() as u64, Txg::MINIMUM)
+                .expect("read"),
+            payload
+        );
+    }
+
+    // The token is cleared (C `dmu_recv_end_sync` — reads `-`).
+    let get = ofs(
+        dir,
+        &[
+            "get",
+            "-H",
+            "-o",
+            "value",
+            "receive_resume_token",
+            "tank/copy",
+        ],
+    );
+    assert_eq!(
+        get.status.code(),
+        Some(0),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&get.stderr),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout),
+        "-\n",
+        "receive_resume_token reads `-` after the resume receive"
     );
 }
 

@@ -249,7 +249,7 @@ run_cross() {
     printf 'SKIP  X01 cross (oxide->zfs + zfs->oxide): cross-backend ZPL divergence (K8a) — see rationale above\n'
     printf 'SKIP  X02 cross: cross-backend ZPL divergence (K8a) — the same-backend send/receive halves are both implemented now (K6-13)\n'
     printf 'SKIP  X03 cross: cross-backend ZPL divergence (K8a) — the same-backend raw send/receive is implemented now (K6-12)\n'
-    printf 'SKIP  X04 cross: cross-backend ZPL divergence (K8a) + engine resume unimplemented (K6-13/K5)\n'
+    printf 'SKIP  X04 cross: cross-backend ZPL divergence (K8a) — the same-backend resume (send -t + receive -s) is implemented now (K6-7/K6-8)\n'
     printf 'SKIP  X05 cross: cross-backend ZPL divergence (K8a) + engine replicate (compound stream) unimplemented (K6-13/K5)\n'
     record cross X01 SKIP
     record cross X02 SKIP

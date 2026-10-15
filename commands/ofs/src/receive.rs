@@ -28,7 +28,7 @@ fn receive_engine(
 ) {
     use std::os::fd::AsRawFd;
 
-    use oxidefs_server::engine::{Pool, RawFdIo};
+    use oxidefs_server::engine::{Pool, RawFdIo, ReceiveOutcome};
 
     // C `zfs receive` requires the target argument.
     let target = match target {
@@ -82,14 +82,21 @@ fn receive_engine(
         force || overwrite,
         resumable,
     ) {
-        Ok(state) => {
-            // The resume token (a resumable stream received with `-s`) goes
-            // to stderr — the harness captures it from there, and stdout
-            // stays stream-only.  C surfaces the same state as the
-            // `receive_resume_token` property.
-            if let Some(token) = state {
-                eprintln!("resume token: {}", token.encode());
-            }
+        Ok(ReceiveOutcome::Completed) => {
+            // C `zfs receive`: silent on success. The resume state is
+            // cleared (C `dmu_recv_end_sync`), so `receive_resume_token`
+            // reads `-`.
+        }
+        Ok(ReceiveOutcome::Truncated { token }) => {
+            // C `recv_ecksum_set_aux` (resumable + token-saved): the partial
+            // snapshot is saved; a resuming stream can be generated with
+            // `zfs send -t <token>` (the 4-space indent before `zfs send` is
+            // C's literal).
+            eprintln!(
+                "cannot receive new filesystem stream: checksum mismatch or incomplete stream.\nPartially received snapshot is saved.\nA resuming stream can be generated on the sending system by running:\n    zfs send -t {}",
+                token.encode()
+            );
+            std::process::exit(1);
         }
         Err(e) => {
             // The engine's incremental gate returns the complete C-parity

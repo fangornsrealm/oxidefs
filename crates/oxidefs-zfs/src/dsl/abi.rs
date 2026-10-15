@@ -152,6 +152,19 @@ impl DslDatasetPhys {
         self.ds_flags & DS_FLAG_INCONSISTENT != 0
     }
 
+    /// `DS_IS_INCONSISTENT` setter (C `DS_IS_INCONSISTENT(ds) = …`): set or
+    /// clear the `DS_FLAG_INCONSISTENT` bit, preserving the other `ds_flags`
+    /// (e.g. `DS_FLAG_UNIQUE_ACCURATE`). A resumable receive leaving a
+    /// partial dataset (C `dmu_recv_cleanup_ds` keeping a `-s` target) sets
+    /// it; a completed resume receive (C `dmu_recv_end_sync`) clears it.
+    pub fn set_inconsistent(&mut self, inconsistent: bool) {
+        if inconsistent {
+            self.ds_flags |= DS_FLAG_INCONSISTENT;
+        } else {
+            self.ds_flags &= !DS_FLAG_INCONSISTENT;
+        }
+    }
+
     /// Serialize to the on-disk 320-byte record (POD copy).
     #[must_use]
     pub fn to_bytes(&self) -> [u8; DSL_DATASET_PHYS_SIZE] {

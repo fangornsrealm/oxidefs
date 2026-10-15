@@ -125,7 +125,7 @@ Independent items a recruit can start **today** without waiting on the spine:
 | **P2.5** — CI for the parity harness | `make parity [BACKEND=…]` + a CI workflow | infra, zero coupling |
 | **P2.6** — Fuzzing | nvlist codec + `zfs_cmd_t` size invariance | test infra, zero coupling |
 | **P2.3** — `zpool status` error states | OFFLINE/FAULTED/degraded field-for-field | CLI rendering, independent |
-| **P1.35** — `zbookmark_serialize/deserialize` + resume-token checksum | unblocks X04 resume (cross-backend) | send/recv, independent |
+| **P1.35** — `zbookmark_serialize/deserialize` + resume-token checksum | ✅ done — X04 resume cross-backend green 2026-10-15 (`ofs send -t` + `receive -s` + resume receive) | send/recv, independent |
 | **P2.29** — DRAID + `dspare` | static map + 1 spare; VDEV-2 is ✅ done | vdev type, independent |
 | **P2.34 / P2.35** — ZPL ACL / xattr | `zfs_acl` / xattr ZAP; `sa` is ✅ done | ZPL surface, independent |
 | **P3.1–P3.5** — SLOG / L2ARC / special vdevs / checkpoint / errlog-history | the in-plan deferred long tail | each independent |
@@ -219,7 +219,7 @@ The main MVP feature surface. Order follows the K4 → K5 → K6 → K7 gate cha
 | P1.32 | **DMU read-only traversal** (level/blkid iteration, embedded/LZ4 extraction, bonus/spill read) | dmu/dnode | ✅ done | K6-4; "no read-only traversal API" | **unblocks** K6-3 | 61 §3 K6-4 |
 | P1.33 | **`dmu_recv.c` port** (parse/begin/progress/end/rollback + record dispatch) | dmu/recv | ✅ done | K6-5; "absent" | needs K6-1/2 + K6-6 + K5; **unblocks** all receive | 61 §3 K6-5 |
 | P1.34 | **Receive write path** (`dmu_write` w/ txg, `dmu_write_byref`, freeobjects, spill + embedded) | dmu | partial | K6-6; "`dmu_write_byref` absent" | **unblocks** X03 raw receive | 61 §3 K6-6 |
-| P1.35 | **`zbookmark_serialize/deserialize`** + resume-token checksum | core/zbookmark | partial | K6-7; "no serialize/deserialize, no token checksum" | **unblocks** X04 resume (cross-backend) | 61 §3 K6-7 |
+| P1.35 | **`zbookmark_serialize/deserialize`** + resume-token checksum | core/zbookmark | ✅ done | K6-7; resume token encode/decode + `receive_resume_token` property + `send -t` / `receive -s` engine+CLI; X04 resume cross-backend green (2026-10-15) | **unblocks** X04 resume (cross-backend) | 61 §3 K6-7; `oxidefs_zfs::resume`, `x04_force_resume.sh` |
 | P1.36 | **Bookmarks (`dsl_bookmark.c`)** — "no-op callback slots" | dsl | deferred | K6-8; "scope-verified against C resume path first" | **unblocks** X04 (only the resume-path pieces) | 61 §3 K6-8 |
 | P1.37 | **Received-property family** (`dsl_prop_get_received` / `dsl_prop_hasrecvd`) + `deactivate_feature` | dsl/prop | ✅ done | K6-9 | **unblocks** X03 replicate | 61 §3 K6-9 |
 | P1.38 | **Engine verbs** (`Pool::send`/`receive`) + real `IocCmd::SendNew` path — "print-only stubs"; `SendProgress`/`SendSpace → NotSupported` | engine/control | ✅ done | K6-10 | needs K6-2…K6-5 | 61 §3 K6-10 |
