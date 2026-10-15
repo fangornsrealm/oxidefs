@@ -654,7 +654,7 @@ impl Zfs {
         let mut out = Vec::new();
         while let Some(attr) = cursor.next() {
             let name = core::str::from_utf8(&attr.name).map_err(|_| Error::Corrupt)?;
-            out.push((name.to_string(), attr.value));
+            out.push((name.to_string(), zfs_dirent_obj(attr.value)));
         }
         Ok(out)
     }
@@ -2206,12 +2206,21 @@ fn dir_contains(c: &Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<bool
     }
 }
 
+/// Extract the child object id from a ZPL dirent value (C `ZFS_DIRENT_OBJ`):
+/// the C fork stores `(type << 60) | obj` in the ZAP value — the top 4 bits
+/// carry the entry type, the low 48 bits the object id (C `zfs_znode.h`
+/// `ZFS_DIRENT_OBJ`). Masking is a no-op for plain zoid values written by
+/// oxidefs (`dir_add`), so both read directions stay consistent.
+const fn zfs_dirent_obj(de: u64) -> u64 {
+    de & 0x0000_FFFF_FFFF_FFFF
+}
+
 /// Look up `name` in directory `doid`'s ZAP (a directory with no ZAP block
 /// yet is empty, so the name is absent).
 fn dir_lookup(c: &Inner, doid: u64, name: &[u8], txg: Txg) -> OxideResult<u64> {
     let io = zap_io(c, txg);
     match Zap::open(c.sb.clone(), c.os_id, doid, &io) {
-        Ok(mut zap) => Ok(zap.lookup(name, &io)?),
+        Ok(mut zap) => Ok(zfs_dirent_obj(zap.lookup(name, &io)?)),
         Err(Error::NotFound) => Err(Error::NotFound),
         Err(e) => Err(e),
     }
@@ -3251,6 +3260,96 @@ mod tests {
             .write(4, 0, &[0u8; 8], TXG, 4000)
             .expect("write now allowed");
         assert_eq!(newsize, 4096, "the size is max(old, offset + len)");
+    }
+
+    #[test]
+    fn c_dirent_type_bits_are_stripped_on_lookup() {
+        // A→B (K9 G3.3): the C fork stores a ZPL dirent's ZAP value as
+        // `(type << 60) | obj` — the top 4 bits carry the entry type, the low
+        // 48 bits the child object id (C `zfs_znode.h` `ZFS_DIRENT_OBJ`).
+        // `lookup` / `readdir` must return the low 48 bits (the object id),
+        // not the raw encoded value — otherwise the read path chases a
+        // non-existent object (`no such file or directory`) while `readdir`
+        // (names only) still lists the entry.
+        let mem = fresh_mem();
+        let exec = MockExecutor::with_memory(mem.clone());
+        let arc = ArcCache::new(64 << 20);
+
+        // obj 2 = the dir znode (block 0 = its child ZAP), obj 4 = the file
+        // znode (the real child object id the dirent points at).
+        let dir_bonus =
+            legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 2, 2, 1000, 1001);
+        let file_bonus = legacy_zpl_bonus(
+            1000,
+            2000,
+            3000,
+            500,
+            S_IFREG | 0o644,
+            4096,
+            2,
+            1,
+            1000,
+            1001,
+        );
+        let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+        os.create_object(
+            2,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::ZNODE,
+            ot::ZNODE,
+            &dir_bonus,
+            TXG,
+            &exec,
+        )
+        .expect("dir znode");
+        os.create_object(
+            4,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::ZNODE,
+            ot::ZNODE,
+            &file_bonus,
+            TXG,
+            &exec,
+        )
+        .expect("file znode");
+        os.write(
+            2,
+            0,
+            micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("micro header"),
+            TXG,
+            &arc,
+            &exec,
+        )
+        .expect("dir ZAP block 0");
+        let sb = os.close();
+
+        // The C dirent value: type `0x8` in the top 4 bits, object id `4` in
+        // the low 48 bits — `0x8000000000000004` (the live `probe.txt` value
+        // was `0x8000000000000002`: type `0x8` | object `2`).
+        const C_DIRENT: u64 = 0x8000_0000_0000_0004;
+        let io = ZapIo::new(TXG, &arc, &exec);
+        let mut zap = Zap::open(sb.clone(), 1, 2, &io).expect("dir ZAP");
+        zap.add(b"file", C_DIRENT, &io).expect("add C-style entry");
+        let sb = zap.close();
+
+        let zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+
+        // Both the lookup and the readdir projection strip the type bits,
+        // returning the child's object id (4), so the read path resolves the
+        // file instead of a non-existent `0x8000...` object.
+        assert_eq!(
+            zfs.lookup(2, b"file", TXG).expect("lookup"),
+            4,
+            "lookup strips the dirent type bits"
+        );
+        assert_eq!(
+            zfs.readdir(2, TXG).expect("readdir"),
+            vec![(String::from("file"), 4)],
+            "readdir strips the dirent type bits"
+        );
+        // And the stripped zoid is the real file.
+        let st = zfs.getattr(4, TXG).expect("getattr file");
+        assert_eq!(st.st_mode, S_IFREG | 0o644, "the stripped zoid is the file");
     }
 
     #[test]

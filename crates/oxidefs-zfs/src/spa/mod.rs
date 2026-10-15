@@ -1061,7 +1061,7 @@ impl Spa {
                 if c_root.is_hole() {
                     return Err(Error::PoolNotFound);
                 }
-                DslPool::open_from_c_root(
+                match DslPool::open_from_c_root(
                     &label_name,
                     ArcCache::new(arc_target),
                     dsl_executor(top_idx, &vdevs, legs),
@@ -1071,7 +1071,10 @@ impl Spa {
                     c_ashift_hint,
                     c_ms_shift_hint,
                     c_ms_array,
-                )?
+                ) {
+                    Ok(d) => d,
+                    Err(e) => return Err(e),
+                }
             }
         };
         // The RAID-Z reservation scale must be installed before any DMU

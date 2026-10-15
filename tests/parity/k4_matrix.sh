@@ -297,12 +297,17 @@ run_case() {
 }
 
 # ══════════════════ the matrix ══════════════════
-step "k4root: root-only pool"
-run_case k4root
-step "k4child: pool + two children (two CLI invocations)"
-run_case k4child data b
-step "k4nest: pool + child + grandchild"
-run_case k4nest data data/nested
+# K4_A2B_ONLY=1 runs just the A→B gate (I4) and skips the B→A matrix — for a
+# focused supervised run of the A→B write leg (each B→A case is its own
+# hazardous C import/destroy cycle, not needed to prove I4).
+if [ -z "${K4_A2B_ONLY:-}" ]; then
+    step "k4root: root-only pool"
+    run_case k4root
+    step "k4child: pool + two children (two CLI invocations)"
+    run_case k4child data b
+    step "k4nest: pool + child + grandchild"
+    run_case k4nest data data/nested
+fi
 
 # ══════════════════ A→B (gate; K9 Work Item C) ══════════════════
 step "A→B: C creates → oxide imports (K9 Work Item C gate)"
@@ -344,6 +349,24 @@ case "$out" in
     *) bad "oxide list missing $A2B/data" ;;
 esac
 
+step "A→B: oxide writes into the C dataset (G3.3 data plane)"
+# G3.3 landed: the in-pool data plane (zpl_mount_in_pool + ofs fs routing)
+# writes a znode + file into the C-created dataset k4a2b/data. `ofs fs` commits
+# the mount after each op (adopt the superblock into the pool + spa sync, so
+# the write is C-visible and re-importable — ZplMount::commit), so no separate
+# `opool sync` is needed here.
+OXB="$WORK/$A2B.oxide.exp"
+echo oxide-from-b-0123456789-oxide-from-b-0123456789 > "$OXB"
+out="$(timeout 30 "$BIN/ofs" fs create "$A2B/data" oxide-probe 2>&1)"; rc=$?
+[ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
+check "ofs fs create $A2B/data/oxide-probe" 0 "$rc"
+# --file (byte-exact std::fs::read), not --data "$(cat ...)" — command
+# substitution strips the trailing newline and the cmp below would then
+# mismatch by 1 byte.
+out="$(timeout 30 "$BIN/ofs" fs write "$A2B/data" oxide-probe --file "$OXB" 2>&1)"; rc=$?
+[ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/    /'
+check "ofs fs write $A2B/data/oxide-probe" 0 "$rc"
+
 step "A→B: no clobber — C re-imports the pool oxide just opened"
 c zpool import -d "$WORK" -o "altroot=$ALT" "$A2B"; check "C re-import $A2B" 0 "$?"
 if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
@@ -353,16 +376,39 @@ if [ "$ZFS_MOUNT_OK" -eq 1 ]; then
     c zfs mount "$A2B/data"; check "C mount $A2B/data" 0 "$?"
     c sh -c "cmp -s $WORK/$A2B.probe.exp $ALT/$A2B/data/probe.txt"
     check "C cmp probe.txt after oxide import" 0 "$?"
+    # A→B write leg (G3.3): C reads the file oxide just wrote into this
+    # dataset — the core I4 assertion (oxide's A→B data write is C-visible).
+    c sh -c "cmp -s $OXB $ALT/$A2B/data/oxide-probe"
+    check "C cmp oxide-probe (oxide → C)" 0 "$?"
+    # Both directions: oxide reads the file C originally wrote (A→B read),
+    # proving the in-pool mount reads C's data through the C bonus layout.
+    # Capture to a file (run_case's readback pattern) — `$(...)` strips the
+    # trailing newline and the byte-exact cmp would then mismatch by 1 byte.
+    OXR="$WORK/$A2B.probe.actual"
+    timeout 30 "$BIN/ofs" fs read "$A2B/data" probe.txt >"$OXR" 2>"$WORK/$A2B.read.log"; rc=$?
+    [ -s "$WORK/$A2B.read.log" ] && printf '%s\n' "$(cat "$WORK/$A2B.read.log")" | sed 's/^/    /'
+    if [ "$rc" -eq 0 ] && cmp -s "$OXR" "$WORK/$A2B.probe.exp"; then
+        ok "oxide reads C's probe.txt (C → oxide) (rc=0)"
+    else
+        bad "oxide reads C's probe.txt (C → oxide): rc=$rc, content mismatch"
+    fi
 else
     inval "C mount $A2B/data + cmp probe.txt after oxide import (ZFS mount unavailable)"
+    inval "C cmp oxide-probe (oxide → C) (ZFS mount unavailable)"
+    OXR="$WORK/$A2B.probe.actual"
+    timeout 30 "$BIN/ofs" fs read "$A2B/data" probe.txt >"$OXR" 2>"$WORK/$A2B.read.log"; rc=$?
+    [ -s "$WORK/$A2B.read.log" ] && printf '%s\n' "$(cat "$WORK/$A2B.read.log")" | sed 's/^/    /'
+    if [ "$rc" -eq 0 ] && cmp -s "$OXR" "$WORK/$A2B.probe.exp"; then
+        ok "oxide reads C's probe.txt (C → oxide) (rc=0)"
+    else
+        bad "oxide reads C's probe.txt (C → oxide): rc=$rc, content mismatch"
+    fi
 fi
 
-# A→B cleanup.  The A→B write path's **create** + **data-write** (G3.1) and
-# **free/destroy-in-C-form** (G3.2) halves are green at the DSL level (`dsl/
-# pool.rs`: `a_to_b_write_path_*` — `f4ce061`/`74d2343`); the only remaining
-# gap is **G3.3, the data-plane wiring** (mount/drive the dataset's ZPL over
-# the pool vdev, C layout — 42 §3.7), so this gate stays read-only (C writes,
-# oxide imports + list, C re-imports clean). Teardown is therefore C-destroy
+# A→B cleanup.  The full A→B write path is now green end-to-end: **create**
+# (G3.1) + **data-write** (G3.3) + **free/destroy-in-C-form** (G3.2) — the
+# data-write is exercised live above (oxide writes k4a2b/data/oxide-probe, C
+# reads it back, oxide reads C's probe.txt — 42 §3.7). Teardown is C-destroy
 # + oxide `unregister` (registry-only) — the CLI A→B destroy path is not the
 # thing under test.  rc is captured from the command
 # itself, never from a `| sed` pipeline (sed's rc is always 0).

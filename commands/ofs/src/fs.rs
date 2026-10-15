@@ -48,11 +48,12 @@ pub fn fs_error_detail(e: &Error) -> String {
 fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::ZplMount {
     let root = oxidefs_fuse::engine::default_root();
     let txg = Txg::MINIMUM;
-    let mount = if dataset.contains('/') {
+    let in_pool = dataset.contains('/');
+    let mount = if in_pool {
         oxidefs_fuse::engine::zpl_mount_in_pool(&root, dataset, txg).or_else(|e_inpool| {
             oxidefs_fuse::engine::zpl_mount(&root, dataset, txg)
                 .map(oxidefs_fuse::engine::ZplMount::Standalone)
-                .map_err(|e| (e_inpool, e))
+                .map_err(|e_standalone| (e_inpool, e_standalone))
         })
     } else {
         oxidefs_fuse::engine::zpl_mount(&root, dataset, txg)
@@ -61,10 +62,15 @@ fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::ZplMount {
     };
     match mount {
         Ok(m) => m,
-        Err((_, e)) => {
+        // A `<pool>/<ds>` name is an in-pool (A→B) surface first: the real
+        // error is the in-pool attempt's (e.g. `Error::Corrupt`), not the
+        // standalone fallback's `NotFound` ("dataset does not exist") —
+        // which would mask it. Surface the in-pool error when both fail.
+        Err((e_inpool, e_standalone)) => {
+            let e = if in_pool { &e_inpool } else { &e_standalone };
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("open", dataset, &e)
+                oxidefs_fuse::engine::error_message("open", dataset, e)
             );
             std::process::exit(1);
         }

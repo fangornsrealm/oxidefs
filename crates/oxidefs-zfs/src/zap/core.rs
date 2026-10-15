@@ -812,7 +812,8 @@ impl Zap {
     pub fn lookup<E: ZioExecutor>(&mut self, name: &[u8], io: &ZapIo<E>) -> OxideResult<u64> {
         self.check_name(name)?;
         let block0 = io.read(&mut self.os, self.obj, 0)?;
-        match Self::shape_of(&block0)? {
+        let shape = Self::shape_of(&block0)?;
+        match shape {
             Shape::Micro => self.micro_lookup(&block0, name),
             Shape::Fat => self.fat_lookup_str(io, name),
         }
