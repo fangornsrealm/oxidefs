@@ -2394,7 +2394,16 @@ impl DslPool {
                     }
                 }
             }
-            level0.push(self.write_mos_block(
+            // The leaf's `fill` is the number of live dnodes packed into it
+            // (C `dmu_objset_write_ready` sums the leaf fills into the root
+            // `fill`, and `zdb` asserts that root fill equals the walked
+            // object count). Object 0 is never packed — it lives in the
+            // `objset_phys_t` — so the packed count is the live count.
+            let leaf_fill = objects
+                .iter()
+                .filter(|(objid, _)| (*objid as usize) / slots_per_block as usize == i as usize)
+                .count() as u64;
+            let mut lbp = self.write_mos_block(
                 DNODE_ARRAY_BLK,
                 off,
                 ot::DNODE,
@@ -2402,7 +2411,9 @@ impl DslPool {
                 Zbookmark::from_parts(dsobj, 0, 0, i),
                 &block,
                 txg,
-            )?);
+            )?;
+            lbp.fill = leaf_fill;
+            level0.push(lbp);
         }
         // The array shrank (objects destroyed past the old `dn_maxblkid`):
         // give the surplus blocks back to the allocator.
@@ -2444,11 +2455,29 @@ impl DslPool {
         //    level-0 blkptrs directly (handled in step 3).
         let top_bp = if offs.nlevels > 1 {
             let mut top = level0.clone();
-            let mut top_bp = self.write_data_interior(dsobj, &mut offs, 1, &top, ind_size, txg)?;
+            // Each interior block's `fill` is the sum of its children's fills
+            // (C `dmu_objset_write_ready`); the single chain carries the
+            // level-0 live-dnode total up to the top block.
+            let mut top_bp = self.write_data_interior(
+                dsobj,
+                &mut offs,
+                1,
+                &top,
+                top.iter().map(|b| b.fill).sum::<u64>(),
+                ind_size,
+                txg,
+            )?;
             for lvl in 2..offs.nlevels {
                 top = alloc::vec![top_bp];
-                top_bp =
-                    self.write_data_interior(dsobj, &mut offs, lvl as u64, &top, ind_size, txg)?;
+                top_bp = self.write_data_interior(
+                    dsobj,
+                    &mut offs,
+                    lvl as u64,
+                    &top,
+                    top_bp.fill,
+                    ind_size,
+                    txg,
+                )?;
             }
             top_bp
         } else {
@@ -2505,7 +2534,18 @@ impl DslPool {
             meta.set_blkptr(0, top_bp);
         }
         os_phys.os_meta_dnode = meta;
-        let root_bp = self.write_mos_block(
+        // The root's `fill` is the sum of its immediate children's fills (C
+        // `dmu_objset_write_ready`): the level-0 leaf-fill total for a
+        // level-1 meta dnode, or the (equal) top interior block's total
+        // above — i.e. the dataset's live object count. `zdb` asserts this
+        // equals the walked object count, and `dsl_dataset_space` reads it
+        // back as the "used objects" count.
+        let root_fill: u64 = if offs.nlevels == 1 {
+            level0.iter().map(|b| b.fill).sum()
+        } else {
+            top_bp.fill
+        };
+        let mut root_bp = self.write_mos_block(
             OBJSET_PHYS_SIZE_V3 as u64,
             root_off,
             ot::OBJSET,
@@ -2514,6 +2554,7 @@ impl DslPool {
             &os_phys.to_bytes(),
             txg,
         )?;
+        root_bp.fill = root_fill;
 
         // 4) The recorded state (the in-place intent). The root was
         //    **re-written** (in place or fresh) with a fresh checksum, so the
@@ -2550,6 +2591,7 @@ impl DslPool {
         offs: &mut DataObjsetOffs,
         lvl: u64,
         child_bps: &[BlkPtr],
+        fill: u64,
         ind_size: u64,
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
@@ -2568,7 +2610,7 @@ impl DslPool {
             let off8 = i * bp_raw_len;
             block[off8..off8 + bp_raw_len].copy_from_slice(&raw);
         }
-        self.write_mos_block(
+        let mut bp = self.write_mos_block(
             ind_size,
             off,
             ot::DNODE,
@@ -2576,7 +2618,9 @@ impl DslPool {
             Zbookmark::from_parts(dsobj, 0, lvl, 0),
             &block,
             txg,
-        )
+        )?;
+        bp.fill = fill;
+        Ok(bp)
     }
 
     /// Read one dnode record for the MOS / per-dataset array pack. A
@@ -8962,6 +9006,159 @@ mod tests {
             z::OBJ1.to_vec()
         );
         pool2.close_dataset_objset(data_dsobj, os2);
+    }
+
+    #[test]
+    fn a_to_b_write_path_repacts_the_data_root_fill_to_the_live_dnode_count() {
+        // Regression: the B→A interop `fill` defect. C's `zdb`/`zfs mount`
+        // contract is `object_count == BP_GET_FILL(os->os_rootbp)`
+        // (zdb.c:4460), and `dsl_dataset_space` reads the root `fill` back as
+        // the "used objects" count — so a repacked data-objset root's `fill`
+        // MUST equal the dataset's live dnode count, with the leaf/interior
+        // `fill`s summing to it (C `dmu_objset_write_ready`). `assemble_data_
+        // root` previously left every `fill` at 0 (`write_mos_block`'s
+        // default), so a dataset with live dnodes tripped C's `7 == 0` assert
+        // and aborted `zdb`. Object 0 lives in the `objset_phys_t` (never a
+        // dnode), so the live count is the registry's size — exactly C `zdb`
+        // `object_count`. This pins the invariant, not a specific N.
+        use crate::dsl::zpl_fixture as z;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        pool1
+            .sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+        pool1
+            .create_dataset("data", TXG)
+            .expect("create the dataset");
+        let data_dsobj = pool1
+            .dataset_by_name("tank/data")
+            .expect("the dataset")
+            .dsobj;
+        pool1
+            .sync(TXG)
+            .expect("sync (wire the dataset's data objset)");
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the refreshed MOS root");
+
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+
+        // The exact repro path: a body write (obj 36 blk 0) through the
+        // objset data path; the close marks the data objset dirty so the next
+        // sync re-packs it into the C-visible dnode array (`assemble_data_root`).
+        let mut os = pool
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("open the dataset's data objset");
+        let new_bytes = vec![0xABu8; z::OBJ36_0.len()];
+        os.write(36, 0, new_bytes.clone(), TXG, &arc(), &pool.exec)
+            .expect("write obj 36 blk 0");
+        pool.close_dataset_objset(data_dsobj, os);
+
+        // The sync re-packs the data objset — the path that must set `fill`.
+        pool.sync(TXG).expect("sync (re-pack the data objset)");
+
+        // The live-dnode count (C `zdb`'s `object_count`): object 0 is the
+        // objset (in the `objset_phys_t`), so it is excluded — the registry's
+        // size is exactly C's walked count.
+        let live = pool
+            .sb
+            .objset(data_dsobj)
+            .expect("the dataset objset record")
+            .objects
+            .len() as u64;
+        assert!(live > 0, "the dataset has live dnodes");
+
+        // The durable data-objset root (C's `ds_bp`) — the `os_rootbp` C's
+        // `zdb`/`dsl_dataset_space` assert `== object_count` against. Before
+        // the fix this `fill` was 0; now it equals the live-dnode count.
+        let ds = pool.dataset(data_dsobj).expect("the dataset");
+        let ds_bp = BlkPtr::from_raw(ds.ds.ds_bp);
+        assert!(!ds_bp.is_hole(), "the dataset's ds_bp must be non-HOLE");
+        assert_eq!(
+            ds_bp.fill, live,
+            "root fill == the live dnode count (C zdb / dsl_dataset_space)"
+        );
+
+        // The leaf/interior `fill`s sum to the root (C `dmu_objset_write_ready`
+        // sums a block's children into it): walk the meta-dnode's dnode array
+        // to its level-0 blocks and check their `fill`s.
+        let bp_raw_len = mem::size_of::<BlkPtrRaw>();
+        let root_bytes = read_block(&mem, ds_bp.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+        let os_phys = ObjsetPhys::from_bytes(&root_bytes);
+        let mdn = os_phys.os_meta_dnode;
+        assert_eq!(mdn.dn_type, ot::DNODE, "meta-dnode type == DMU_OT_DNODE");
+
+        let ind_size = 1u64 << mdn.dn_indblkshift;
+        let mut leaves: Vec<BlkPtr> = Vec::new();
+        if mdn.dn_nlevels == 1 {
+            for i in 0..mdn.dn_nblkptr as usize {
+                let bp = mdn.blkptr(i);
+                if !bp.is_hole() {
+                    leaves.push(bp);
+                }
+            }
+        } else {
+            // Descend slot-0 (each interior carries the total — C sums its
+            // single child's `fill`) down to the level-1 block, whose
+            // non-hole children are the level-0 array blocks (C's fresh ZPL
+            // dataset spreads the live dnodes across several — e.g. object 1
+            // in one, objects 32–36 in another — so a single chain is not the
+            // shape; collect every live leaf).
+            let mut bp = mdn.blkptr(0);
+            let mut lvl = mdn.dn_nlevels as u64 - 1;
+            while lvl > 1 {
+                let b = read_block(&mem, bp.blk_dva[0].offset, ind_size as usize);
+                bp = BlkPtr::from_raw(blkptr_raw_from_bytes(&b[..bp_raw_len]));
+                lvl -= 1;
+            }
+            let l1 = read_block(&mem, bp.blk_dva[0].offset, ind_size as usize);
+            for chunk in l1.chunks_exact(bp_raw_len) {
+                let b = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
+                if !b.is_hole() {
+                    leaves.push(b);
+                }
+            }
+        }
+        assert!(
+            !leaves.is_empty(),
+            "the data objset has at least one level-0 block"
+        );
+
+        let mut leaf_sum = 0u64;
+        for leaf in &leaves {
+            assert_eq!(leaf.level, 0, "leaf is a level-0 array block");
+            assert_eq!(leaf.type_, ot::DNODE, "leaf block type == DMU_OT_DNODE");
+            leaf_sum += leaf.fill;
+        }
+        assert_eq!(leaf_sum, ds_bp.fill, "leaf fills sum to the root fill");
+        assert_eq!(leaf_sum, live, "leaf fills sum to the live dnode count");
+
+        // The write itself still reads back byte-exact (the fix changed only
+        // the `fill` fields; the data path is untouched).
+        let mut os2 = pool
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("reopen the data objset");
+        assert_eq!(
+            os2.read(36, 0, TXG, &arc(), &pool.exec)
+                .expect("obj 36 blk 0 (written)"),
+            new_bytes
+        );
+        pool.close_dataset_objset(data_dsobj, os2);
     }
 
     // -- G3.2: object free + dataset destroy in C form --------------------
