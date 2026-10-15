@@ -145,8 +145,8 @@
 | Label/config — `vdev_config_generate` (label.rs:889), `vdev_config_sync` (:724), `vdev_mos_config_generate`, `vdev_label_init/clear`, `Uberblock.ub_guid_sum` (label.rs:146), `config_head` (:860-874 — **no** pool-level guid_sum property: correct for this fork) | present (K2/K8a) | `oxidefs/crates/oxidefs-zfs/src/vdev/label.rs` |
 | Error mapping — `InvalidArgument`→**EINVAL** (L216), `NotSupported`→**EOPNOTSUPP** (L218) | present — VDEV-1 uses `InvalidArgument` for C-EINVAL parity | `oxidefs/crates/oxidefs-core/src/error.rs` |
 | `VdevCreateSpec` (kind Single/Mirror/Raidz, `parity` 1–3, `is_log`, `is_cache`) + `validate()` | present (wire/descriptor path only) | `oxidefs/crates/oxidefs-core/src/pool.rs` (L400-427, L417+) |
-| Engine verbs — `SpaPool::{create,open,tryimport,import,status,list_size,sync,export,destroy}` | present; **no** `replace` / `attach` / `spare` verbs | `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` (L262-593) |
-| Control plane — `pool_scrub`/`vdev_add`/`vdev_attach` **fakes** (K7 retires) | fakes | `oxidefs/crates/oxidefs-fuse/src/control.rs` (L459/565/587) |
+| Engine verbs — `SpaPool::{create,open,tryimport,import,status,list_size,sync,export,destroy}` | present; **no** `replace` / `attach` / `spare` verbs | `oxidefs/crates/oxidefs-server/src/spa_engine.rs` (L262-593) |
+| Control plane — `pool_scrub`/`vdev_add`/`vdev_attach` **fakes** (K7 retires) | fakes | `oxidefs/crates/oxidefs-server/src/control.rs` (L459/565/587) |
 | CLI `opool create` — flags `--mirror`, `--raidz --parity 1-3`, `--log`, `--cache`, `--force`, `--size` (main.rs:86-96); **engine path (L460-516) silently ignores `--raidz`/`--log`/`--cache`** (multi-path auto-mirrors); wire path validates `VdevCreateSpec`; **no** `replace`/`attach`/`add`/`remove`/`scrub -w` verbs (K7) | parity gaps | `oxidefs/commands/opool/src/main.rs` |
 | Harness P01–P09 defined; **P10+ free** | `03_PLAN_integration_test_harness.md` §2 (L49-57) | `oxidefs/tests/parity/` |
 | C-oracle precedent — standalone golden generator (blkptr layout + fletcher4) | present — the pattern to reuse for raidz vectors | `tests/oracle/blkptr_f4_golden.c` |
@@ -414,7 +414,7 @@ repo*, and the acceptance test that must exist when it's done.
   `Spa::vdev_replace(pool, old_leaf, new_device, txg)` implementing the
   `spa_vdev_attach(replacing=B_TRUE)` rule set + DTL seed + guid-sum
   recompute (V-D8) + top-replace `orig_guid` preservation + config dirty;
-  `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` — `SpaPool::replace`
+  `oxidefs/crates/oxidefs-server/src/spa_engine.rs` — `SpaPool::replace`
   verb; `oxidefs/commands/opool/src/main.rs` — `opool replace <pool>
   <old> <new>` with C's flag set `fo:sw` (`-w` wait via K7's
   `ZFS_IOC_WAIT` plumbing, K7-D8; `-s` maps to the Klaras rebuild path if
@@ -459,7 +459,7 @@ repo*, and the acceptance test that must exist when it's done.
   `ZPOOL_CONFIG_SPARES` array, C `spa.c:6634-6690`);
   `oxidefs/crates/oxidefs-user/src/pool.rs` — `status -v` **`spares:`
   section** (C `zpool status` layout: path, size, state, id);
-  `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` — `SpaPool::attach`
+  `oxidefs/crates/oxidefs-server/src/spa_engine.rs` — `SpaPool::attach`
   verb (spare-guid form); `oxidefs/commands/opool/src/main.rs` —
   `opool attach <pool> <spare_guid>`.
 - **Acceptance test:** (a) `zpool add -L`-equivalent: register a spare
@@ -598,7 +598,7 @@ Every work item traces to one of these gaps. "Where" is the file/module in
 | V-D7 | **DTL range set** — C `vdev_rebuild_phys_t` + `dsl_scan_need_resilver` (K7-D4; `vdev_rebuild.h`) | counter stub (`vdev/mod.rs:393-409`) | `oxidefs-zfs/src/vdev/mod.rs` (K7-1) | **VDEV-4** (DTL seed `spa.c:8476`), VDEV-7 (unreplicated display) |
 | V-D8 | **guid_sum recompute on topology change** — C walk-up `±=` (`vdev.c:605-611/:654-656`) + top-replace `orig_guid` (`:1482-1490`) | create/import only (`spa/mod.rs:273-282/:674-683`); `orig_guid` field unused | `oxidefs-zfs/src/spa/mod.rs` (VDEV-4/5) | VDEV-4/5 B→A import oracle |
 | V-D9 | **vdev state machine** RESILVERING/REPLACING/REPAIRING + transition table (K7-D5; `vdev_mirror.c:939`) | 8 states (`vdev/mod.rs:150-172`; names `oxidefs-user/src/pool.rs:273-283`) | `oxidefs-zfs/src/vdev/{mod,mirror,replacing}.rs` + `oxidefs-user/src/pool.rs` (K7-1, shared) | VDEV-4/5 status text, P12 |
-| V-D10 | **Attach/replace engine surface** — C `spa_vdev_attach` rule set (`spa.c:8195+`) | absent (no `Spa::vdev_attach`, no `SpaPool::replace`/`attach` verb) | `oxidefs-zfs/src/spa/mod.rs` + `oxidefs-fuse/src/spa_engine.rs` (K7-5 shared base + VDEV-4/5) | VDEV-4, VDEV-5, P12 |
+| V-D10 | **Attach/replace engine surface** — C `spa_vdev_attach` rule set (`spa.c:8195+`) | absent (no `Spa::vdev_attach`, no `SpaPool::replace`/`attach` verb) | `oxidefs-zfs/src/spa/mod.rs` + `oxidefs-server/src/spa_engine.rs` (K7-5 shared base + VDEV-4/5) | VDEV-4, VDEV-5, P12 |
 | V-D11 | **Scan engine** (K7-D2; `dsl_scan.c`, `dsl_scan_restart_resilver` `spa.c:8522`) | absent (`62_PLAN_K7.md` K7-2) | `oxidefs-zfs/src/dsl/scan.rs` (K7-2) | VDEV-4 completion, P10 repair leg, P12 |
 | V-D12 | **CLI verbs + text parity** — `zpool_main.c:7554` (`fo:sw`), create flag set `:1989` | `opool create` accepts-but-ignores `--log`/`--cache` (main.rs:460-516); no replace/attach | `oxidefs/commands/opool/src/main.rs` (VDEV-4/5/6) | P12/P13 |
 | V-D13 | **K5/K6 green** (gate context — dataset lifecycle + send/recv; K7-D1/D2) | per `60_PLAN_K5.md`/`61_PLAN_K6.md` | their plans | the P10–P12 *data legs* assume working datasets; engine work itself does not block on it |
@@ -802,7 +802,7 @@ In-tree (verified 2026-09-25):
   L216, `NotSupported`→EOPNOTSUPP L218
 - `oxidefs/crates/oxidefs-core/src/pool.rs` — `VdevCreateSpec` L400-427 +
   `validate()` L417+
-- `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` — `SpaPool` verbs
+- `oxidefs/crates/oxidefs-server/src/spa_engine.rs` — `SpaPool` verbs
   L262-593 (no replace/attach); `control.rs` fakes L459/565/587 (K7)
 - `oxidefs/crates/oxidefs-user/src/pool.rs` — `vdev_state_to_name`
   L273-283 (8 states), `vdev_aux_text` L309-319, `render_pool_status`

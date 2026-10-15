@@ -18,8 +18,13 @@ Today the data plane drives the `Zfs` engine over a **standalone vdev**
 (`<root>/fs/<name>.vdev`) with the **zfsfs-native object map** — invisible to C on an imported
 pool. **G3.1** (dnode-array write-back) + **G3.2** (free/destroy in C form) are ✅ landed;
 **G3.3's engine side (I1–I3: mount-over-objset + C read/write translation) is ✅ landed**, and the
-oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` front-end routing is ✅ landed too (Test B: oxide
-writes are C-visible after reimport). What remains is the k4 A→B **live** gate (I4, hazardous).
+oxidefs-server `zpl_mount_in_pool` / `ofs fs` front-end routing is ✅ landed too (Test B: oxide
+writes are C-visible after reimport). The C-layout write path is now proven **C-visible
+end-to-end** on a live B→A (oxide-origin) pool — `zpool import` → `ls`/`stat`/`open`/`md5sum`
+byte-exact, `zdb -vv` clean — after the `zn_gen`/`dn_type` + `assemble_data_root` fill +
+large-write 'Corrupt' fixes (`52a34b3`/`c1ad163`/`260fe5f`). What remains is the k4 A→B **live**
+gate (I4, hazardous — the recipe is implemented in `k4_matrix.sh`; the supervised live run is the
+open item).
 
 ## 1. Verified current architecture (read, not assumed)
 
@@ -52,10 +57,13 @@ writes are C-visible after reimport). What remains is the k4 A→B **live** gate
 
 ## 2. The gap (precisely, two parts)
 
-> Status 2026-10-14: **I1, I2, and I3 are closed** (I1 — `mount_core` / `mount_objset`; I2 — C znode
-> read translation; I3 — C znode write translation; see §3), and the oxidefs-fuse `zpl_mount_in_pool`
-> / `ofs fs` front-end routing is closed too (Test B: oxide writes are C-visible after reimport).
-> What remains is I4 (the live A→B gate, hazardous).
+> Status 2026-10-15: **I1, I2, and I3 are closed** (I1 — `mount_core` / `mount_objset`; I2 — C znode
+> read translation; I3 — C znode write translation; see §3), and the oxidefs-server `zpl_mount_in_pool`
+> / `ofs fs` front-end routing is closed too (Test B: oxide writes are C-visible after reimport). The
+> C-layout write path is now proven **C-visible end-to-end** on a live B→A (oxide-origin) pool —
+> `zpool import` → `ls`/`stat`/`open`/`md5sum` byte-exact, `zdb -vv` clean (`52a34b3`/`c1ad163`/
+> `260fe5f`). What remains is I4 (the live A→B gate, hazardous — recipe implemented in
+> `k4_matrix.sh`; the supervised live run is the open item).
 
 1. **Mount-over-objset (bounded, self-contained).** `Zfs` can only be constructed over a standalone
    vdev (its `mount` reads a fresh superblock; its `init` creates a fresh objset). It cannot be
@@ -76,7 +84,7 @@ writes are C-visible after reimport). What remains is the k4 A→B **live** gate
   1191 pass; diagnostics 0/0.
 
 **I2 — C znode read translation.** ✅ **DONE** (2026-10-14, green: `cargo test -p oxidefs-zfs --lib` 1192 pass,
-`cargo test -p oxidefs-fuse` green, zero warnings). The oxidefs-fuse `zpl_mount_in_pool`
+`cargo test -p oxidefs-server` green, zero warnings). The oxidefs-server `zpl_mount_in_pool`
 integration is the follow-up — see §8.
 
 **Design (verified against the tree 2026-10-13, corrected against live C 2026-10-14):**
@@ -142,7 +150,7 @@ integration is the follow-up — see §8.
 - **Verify:** `cargo test -p oxidefs-zfs --lib` 1192 pass (new test + full suite);
   `cargo test -p oxidefs-fuse` green (223 lib + 8 + 1 doc); `cargo check` zero warnings.
 
-**I3 — C znode write translation.** ✅ **DONE** (2026-10-14, green: `cargo test -p oxidefs-zfs --lib` 1193 pass, `cargo test -p oxidefs-fuse` green, zero warnings). The 9 core mutations (`create` / `mkdir` / `unlink` / `rmdir` / `rename` / `link` / `write` / `truncate` / `setattr`) translate to C dnode + 264-B legacy ZPL SA bonus + ZAP child-map writes through the DMU `Objset`; the `require_zfsfs_layout` guard is lifted off them (kept only on `set_projid`, the five `set_*` quota/objquota setters, and `recv`); zoid alloc is `Objset::next_object()`; record writes go through `write_c_znode_record` (`set_bonus` if the object exists, else `create_object` with a 264-B bonus); `commit_op` / `fsync` / `sync` are no-ops on `Layout::C` (every `Objset` mutation already persists the superblock — C is write-through, no ZIL). The oxidefs-fuse `zpl_mount_in_pool` / `ofs fs` routing is the follow-up — see §8.
+**I3 — C znode write translation.** ✅ **DONE** (2026-10-14, green: `cargo test -p oxidefs-zfs --lib` 1193 pass, `cargo test -p oxidefs-server` green, zero warnings). The 9 core mutations (`create` / `mkdir` / `unlink` / `rmdir` / `rename` / `link` / `write` / `truncate` / `setattr`) translate to C dnode + 264-B legacy ZPL SA bonus + ZAP child-map writes through the DMU `Objset`; the `require_zfsfs_layout` guard is lifted off them (kept only on `set_projid`, the five `set_*` quota/objquota setters, and `recv`); zoid alloc is `Objset::next_object()`; record writes go through `write_c_znode_record` (`set_bonus` if the object exists, else `create_object` with a 264-B bonus); `commit_op` / `fsync` / `sync` are no-ops on `Layout::C` (every `Objset` mutation already persists the superblock — C is write-through, no ZIL). The oxidefs-server `zpl_mount_in_pool` / `ofs fs` routing is the follow-up — see §8.
 - Translate zfsfs mutations (`create` / `mkdir` / `write` / `truncate` / `setattr` / `rename` /
   `remove`) into C dnode + SA bonus + ZAP child-map writes through the DMU `Objset`; let
   `assemble_data_root` (G3.1) pack them into the C dnode array at `sync`.
@@ -150,7 +158,7 @@ integration is the follow-up — see §8.
   C-layout re-read (via the I2 read path) returns the bytes byte-exact.
 
 **Front-end routing + reimport-visibility (Test B).** ✅ **DONE** (2026-10-14, green:
-`cargo test -p oxidefs-zfs --lib` 1195 pass, `cargo test -p oxidefs-fuse` green, zero warnings).
+`cargo test -p oxidefs-zfs --lib` 1195 pass, `cargo test -p oxidefs-server` green, zero warnings).
 The `zpl_mount_in_pool` front-end mounts a C dataset **in an imported pool** and drives the I1–I3
 read/write path over it; `ofs fs` routes the in-pool case to it. Proven by
 `zpl_mount_in_pool_writes_are_c_visible_after_reimport` (engine.rs): a B→A pool
@@ -203,8 +211,9 @@ fixes it exposed:
 - `oxidefs-zfs/src/zfsfs/abi.rs` — `ZnodeRecord` (the native record; the I2/I3 translation target).
 - `oxidefs-zfs/src/dsl/pool.rs` — `open_dataset_objset` / `close_dataset_objset` /
   `assemble_data_root` / `sync` (G3.1/G3.2, already green).
-- `oxidefs-fuse/src/engine.rs` — `zpl_mount` / `zpl_create` / `zpl_vdev_path` / `zpl_space_sink`
-  (I2: add `zpl_mount_in_pool`).
+- `oxidefs-server/src/engine.rs` — `zpl_mount` / `zpl_create` / `zpl_vdev_path` / `zpl_space_sink`
+  / `zpl_mount_in_pool` (I2/I3: the in-pool mount + Test B live in this crate after the `714edf6`
+  fuse→server split).
 - `commands/ofs/src/fs.rs` — `fs_mount` (I2/I3: route the in-pool case to `zpl_mount_in_pool`).
 - `tests/parity/k4_matrix.sh` — the A→B live gate (I4).
 
@@ -216,6 +225,10 @@ K8a (B→A: OpenZFS reads an OxideFS pool) is **done** (P0.6) — do **not** re-
 ## 8. This turn
 
 **I1 + I2 + I3 + the front-end routing are landed** (green: Test B proves oxide writes are
-C-visible after reimport). **Next:** I4 — the k4 A→B **live** gate (§3 I4), hazardous
-(reboot-expected on a wedge; run only with supervision, `timeout`-bounded, throwaway pool, never
-host pools). Do not regress the C-pinned surface; I4 is not started without the go-ahead.
+C-visible after reimport), and the C-layout write path is now proven **C-visible end-to-end on a
+live B→A (oxide-origin) pool** — `zpool import` → `ls`/`stat`/`open`/`md5sum` byte-exact, `zdb -vv`
+clean (`52a34b3`/`c1ad163`/`260fe5f`). **Next:** I4 — the k4 A→B **live** gate (§3 I4): the recipe
+is implemented in `tests/parity/k4_matrix.sh` (A→B data-write + no-clobber + both-direction cmp
+legs), but the **supervised live run** is the open item (hazardous — reboot-expected on a wedge;
+run only with supervision, `timeout`-bounded, throwaway pool, never host pools). Do not regress the
+C-pinned surface.

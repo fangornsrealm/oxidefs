@@ -47,7 +47,7 @@ subsystem consumes the value**.
 | Two live tunables on the kmodule | `oxidefs/kernel/oxidefs-kmodule/params.c` | `module_param_named(log_level, oxidefs_log_level, uint, 0644)` and `module_param_named(enforce_secpolicy, oxidefs_enforce_secpolicy, bool, 0644)`; C variables have **external linkage** so the Rust module binds them via `extern "C" { static oxidefs_log_level: u32; … }` (see `oxidefs_main.rs` §"C-shim externs") |
 | Kbuild | `oxidefs/kernel/oxidefs-kmodule/Kbuild` | `obj-m += oxidefs.o` + `oxidefs-y := oxidefs_main.o params.o` — already supports multiple C objects; adding `tunables.o` / `params_*.o` is a one-line change |
 | Rust engine | `oxidefs/crates/oxidefs-zfs/` | `no_std`-clean, `Send + Sync`; already has a tunables-shaped struct: `ArcTunables { meta_limit, meta_limit_percent, dnode_limit_percent, shrink_shift }` with `DEFAULT` + derived-limit helpers (`meta_limit_for`, `dnode_limit_for`, `shrink_batch`) and `ArcCache::set_target()` (see `src/arc/mod.rs` L220–330). **There is no generic tunables type or provider trait yet.** |
-| FUSE front-end | `oxidefs/crates/oxidefs-fuse/src/engine.rs` | Hard-coded `ARC_TARGET`, `BLOCK_SIZE` constants; no notion of a tunable — Phase 2/3 will thread `TunableProvider` through |
+| FUSE front-end | `oxidefs/crates/oxidefs-server/src/engine.rs` | Hard-coded `ARC_TARGET`, `BLOCK_SIZE` constants; no notion of a tunable — Phase 2/3 will thread `TunableProvider` through |
 | OS abstraction | `oxidefs/crates/oxidefs-kernel/src/backend.rs` | `KernelServices` facade (allocator, time, logger, features, block I/O) — the natural home for a `tunables()` service |
 | C tunable inventory | `oxidefs/data/module-params.json` | 392 entries with `name`, `param_type`, `is_call`, `var`, `default`, `setfunc`/`getfunc`, `perm`, `description`. 36 are `is_call=true` (custom setter/getter). 31 distinct `scope` prefixes (Linux: `scope` is cosmetic — the sysfs name is `name_prefix ## name`) |
 | C macro reference | `include/os/linux/kernel/linux/mod_compat.h` | `ZFS_MODULE_PARAM` → `module_param_cb(name, &spl_param_ops_##type, &var, perm)`; `ZFS_MODULE_PARAM_CALL` → `module_param_call(name, set, get, &var, perm)`; `ZFS_MODULE_VIRTUAL_PARAM_CALL` → same with `NULL` variable. Type map: `U64 → param_ops_ullong`, `UINT → param_ops_uint`, `INT → param_ops_int`, `ULONG → param_ops_ulong`, `STRING → param_ops_charp` |
@@ -189,7 +189,7 @@ by the engine for the four ARC knobs it already models.
 | 1.3 | `TunableProvider` on `KernelServices` | `oxidefs-kernel/src/backend.rs` gains `fn tunables()` defaulting to `NotSupported` | Existing `std` test backends still compile without changes |
 | 1.4 | `ArcTunableSet` impl | New `oxidefs-zfs/src/arc/tunable_set.rs`: `impl TunableSet for ArcTunableSet` that, on any of the 4 ARC knobs being written, re-derives `meta_limit_for(target)` / `dnode_limit_for(target)` / `shrink_batch(target)` and calls `ArcCache::update_from_tunables` (add this method in 1.5) | Unit tests: writing each knob independently produces the correct derived limits; writing an invalid value (e.g. `meta_limit_percent > 100`) returns `Err` and leaves state unchanged |
 | 1.5 | `ArcCache::update_from_tunables` | Add the method promised by `ArcTunables` docs (`src/arc/mod.rs` L254) | Existing `arc` tests still green; new test `tunable_change_resizes_limits` |
-| 1.6 | FUSE `std` `TunableProvider` (test-only) | `oxidefs-fuse/src/tunables.rs`: in-memory provider seeded from `ArcTunables::DEFAULT`, `set()` runs the registered `TunableSet` | `cargo test -p oxidefs-fuse` green |
+| 1.6 | FUSE `std` `TunableProvider` (test-only) | `oxidefs-server/src/tunables.rs`: in-memory provider seeded from `ArcTunables::DEFAULT`, `set()` runs the registered `TunableSet` | `cargo test -p oxidefs-server` green |
 
 **Depends on:** nothing. Pure Rust. **Blocks:** 2, 3.
 
@@ -327,7 +327,7 @@ Pattern per parameter (C reference: `ZFS_MODULE_PARAM_CALL` in
 | `oxidefs/crates/oxidefs-kernel/src/backend.rs` | modify — `fn tunables()` on `KernelServices` | 1 |
 | `oxidefs/crates/oxidefs-zfs/src/arc/mod.rs` | modify — `ArcCache::update_from_tunables`, take `&dyn TunableProvider` in ctor | 1, 2 |
 | `oxidefs/crates/oxidefs-zfs/src/arc/tunable_set.rs` | **new** — `impl TunableSet for ArcTunableSet` | 1 |
-| `oxidefs/crates/oxidefs-fuse/src/tunables.rs` | **new** — `std` in-memory provider | 1 |
+| `oxidefs/crates/oxidefs-server/src/tunables.rs` | **new** — `std` in-memory provider | 1 |
 | `oxidefs/tools/oxidefs-gen-tunables/` | **new** — codegen tool (reads `data/module-params.json`) | 3a |
 | `oxidefs/kernel/oxidefs-kmodule/params_arc.c` | **new** (7 knobs) | 2 |
 | `oxidefs/kernel/oxidefs-kmodule/params_zfs.c` | **new** (codegen, ~334 knobs) | 3a |
@@ -375,7 +375,7 @@ using the `std` provider (Phase 1 item 1.6) throughout, so the
 | Unit | `TunableSpec` table matches `module-params.json` (name, type, default, perm, desc) — generated test in `oxidefs-core` | `cargo test -p oxidefs-core` |
 | Unit | Each `TunableSet::set` impl: valid transition, invalid transition (Err, state unchanged), idempotent re-set | `cargo test -p oxidefs-zfs` |
 | Unit | Codegen determinism: two runs produce byte-identical output | `cargo test -p oxidefs-gen-tunables` |
-| Integration (userspace) | `std` provider: `set()` on each of the 7 Phase-1 knobs → derived limits update correctly | `cargo test -p oxidefs-fuse` |
+| Integration (userspace) | `std` provider: `set()` on each of the 7 Phase-1 knobs → derived limits update correctly | `cargo test -p oxidefs-server` |
 | Integration (kernel) | `gate_tunables.sh`: insmod / cat / echo / modprobe-arg / rmmod roundtrip on the 7 knobs | `make gate-tunables` (root) |
 | Integration (kernel, full) | `gate_tunables_full.sh`: all 334 scalar knobs exist with right perm + default | `make gate-tunables-full` (root) |
 | Parity | `tunable_side_effects.json`: 5 high-traffic custom setters produce the C-predicted derived-state transition | `make parity-tunables` (root) |
@@ -427,7 +427,7 @@ using the `std` provider (Phase 1 item 1.6) throughout, so the
       every RW param.
 - [ ] The 5 high-traffic custom setters produce C-predicted
       derived-state transitions (golden-file parity).
-- [ ] The `oxidefs-fuse` engine observes tunable changes through
+- [ ] The `oxidefs-server` engine observes tunable changes through
       `TunableProvider` without any sysfs dependency.
 - [ ] `gate_tunables.sh`, `gate_tunables_full.sh`, and
       `parity-tunables` are part of `make test` / CI.

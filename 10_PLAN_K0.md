@@ -46,7 +46,7 @@ Other gaps K0 closes:
 - No nvlist binary codec (OpenZFS packs nvlists into `zc_nvlist_*`; format in
   `module/nvpair/{nvlist,nvpair}.c` and `lib/libzfs_core/libzfs_core.c`
   `lzc_nvlist_pack/unpack`).
-- Nothing in the tree issues `ioctl(2)`; `oxidefs-fuse::control` is an in-memory mock
+- Nothing in the tree issues `ioctl(2)`; `oxidefs-server::control` is an in-memory mock
   (fine as a test double, not a backend).
 
 ---

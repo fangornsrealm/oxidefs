@@ -36,7 +36,7 @@
 > **Both are wrong for this tree:** this Klaras tree's `dsl_scan.c` uses
 > `dsl_scan_init` / `dsl_scan_setup_check` / `dsl_scan_setup_sync` (verified
 > below), and no `oxidefs-kmodule` crate exists — the real crates are
-> `oxidefs-ioctl` (constants), `oxidefs-fuse` (control plane / engine), and
+> `oxidefs-ioctl` (constants), `oxidefs-server` (control plane / engine), and
 > `oxidefs-zfs` (the engine). All anchors in this revision were re-verified
 > against the tree on the stated date.
 
@@ -61,8 +61,8 @@
 | DSL pool ops — `create_dataset`/`destroy_dataset`, `rewrite_mos_config`, `metaslab_array_obj()`, space accounting | present (K4/K9) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool.rs` |
 | Metaslab — `MetaslabGroup::{new, add_metaslab, alloc, free, claim, sync, encode_maps, from_geometry}`, `Metaslab::{alloc, claim, unclaim}` + spacemap codec | present (K9) — the growth path `vdev add` needs (`add_metaslab`) exists; the `rewrite_mos_config`-wired array growth must be verified (K7-D11) | `oxidefs/crates/oxidefs-zfs/src/metaslab/` |
 | `Spa` — `create`/`import_opts`/`export`/`destroy`/`status`; **`Spa::sync` (L854+) is the scan hook point**: `run_sync_callbacks` (L871) → `vdev_config_sync` (L906-915) — data first, identity last (C `spa_sync` order) | present (K2); **no scan state, no scrub/add/attach verbs** | `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` |
-| Engine verbs — `SpaPool::{create,open,tryimport,import,status,sync,export,destroy}` | present; **no** `scrub` / `cancel` / `add` / `attach` / `wait` verbs | `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` |
-| Control plane — `pool_scrub` (fakes "scrub started", bumps `scrub_count`, sets `last_scrub=0`); `vdev_add` (pushes a fake vdev row); `vdev_attach` (pushes a fake child row) | **fakes** over the old `oxidefs_core::Pool`, not the K2 SPA engine — must be re-routed to real verbs | `oxidefs/crates/oxidefs-fuse/src/control.rs` (L459, L565, L587) |
+| Engine verbs — `SpaPool::{create,open,tryimport,import,status,sync,export,destroy}` | present; **no** `scrub` / `cancel` / `add` / `attach` / `wait` verbs | `oxidefs/crates/oxidefs-server/src/spa_engine.rs` |
+| Control plane — `pool_scrub` (fakes "scrub started", bumps `scrub_count`, sets `last_scrub=0`); `vdev_add` (pushes a fake vdev row); `vdev_attach` (pushes a fake child row) | **fakes** over the old `oxidefs_core::Pool`, not the K2 SPA engine — must be re-routed to real verbs | `oxidefs/crates/oxidefs-server/src/control.rs` (L459, L565, L587) |
 | CLI — `opool scrub` subcommand: `Command::Scrub {name, offline, resilver}` dispatch (L351), `cmd_scrub` (L1287) **print-only** ("would start scrub…"); has `-o`/`-T`; **no `-w`/`-s`/`-c`** (C has wait/status/cancel/pause/resume); **no `add` / `attach` subcommands at all** | print-only stubs; `engine_mode()` = `OFS_ROOT` set; status rendered via `render_pool_status` (no scrub line) | `oxidefs/commands/opool/src/main.rs` |
 | Harness P07/P08/P09 | **defined** (`03_PLAN_integration_test_harness.md` §2), **not implemented** (only D01–D04, gate2/gate3, k4_matrix + `lib.sh`/`run.sh` exist) | `oxidefs/tests/parity/` |
 
@@ -584,12 +584,12 @@ lands in *this repo*, and the unit test that must exist when it's done.
   `pool_scrub`/`vdev_add`/`vdev_attach` (`control.rs` L459/565/587) are
   **fakes** over the old `oxidefs_core::Pool` (bump `scrub_count`, push fake
   vdev rows) and are what the CLI's `opool scrub` print-path hits today.
-- **Where:** `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` —
+- **Where:** `oxidefs/crates/oxidefs-server/src/spa_engine.rs` —
   `SpaPool::{scrub(flags), cancel_scrub(), scan_status() -> ZpoolScrubStat,
   add(specs), attach(target, path), wait_op()}` wrapping the K7-2…K7-5
   `Spa` verbs (flags = C's `zc_flags`: offline / resilver; `wait_op` =
   poll `scan_status()` across `sync()` until terminal — C
-  `zfs_ioc_wait` semantics). `oxidefs/crates/oxidefs-fuse/src/control.rs` —
+  `zfs_ioc_wait` semantics). `oxidefs/crates/oxidefs-server/src/control.rs` —
   re-route `IocCmd::PoolScrub` / `VdevAdd` / `VdevAttach` to the `SpaPool`
   verbs when the pool is a SPA-engine pool; the fake path is removed (or
   gated off behind the non-engine mode — decide at port time; prefer
@@ -656,7 +656,7 @@ lands in *this repo*, and the unit test that must exist when it's done.
   `Operation: Scrub` / `Elapsed: …` / `Scan: …` / `Progress: xx%` /
   `Total: …` / `Errors: x`) when the status nvlist carries the `scan`
   fields — **byte parity with C `zpool status`** (the harness diffs the
-  block); `vdev_state_to_name` per K7-1. `oxidefs-fuse/src/spa_engine.rs` —
+  block); `vdev_state_to_name` per K7-1. `oxidefs-server/src/spa_engine.rs` —
   `scan_status()` → engine → `ZpoolScrubStat` → status nvlist (the
   `psc_*`/`zs_*` surface); the `ZFS_IOC_WAIT` dispatch maps to
   `SpaPool::wait_op`.
@@ -805,15 +805,15 @@ lands in *this repo*, and the unit test that must exist when it's done.
     concurrent reader landing in the truncate→write window saw an empty
     `pools.json` → `Pool::open` → `Error::PoolNotFound` → "no such pool"
     (`PoolNotFound` is only ever produced by the registry read in
-    `crates/oxidefs-fuse/src/engine.rs`; the DSL never returns it). The
+    `crates/oxidefs-server/src/engine.rs`; the DSL never returns it). The
     vector is real: the harness `OFS_ROOT` is a **fixed shared path**
     (`tests/parity/results/work/ofs-root`), so concurrent `run.sh`
     invocations (or a stray agent process) share the same `pools.json`.
     **Fix:** make the registry replace **atomic** — write a sibling temp
     file, then `fs::rename` over it (atomic on POSIX: a reader sees either
     the old or the new complete file, never a truncated one) — in both
-    `crates/oxidefs-fuse/src/engine.rs` (`pools.json`) and
-    `crates/oxidefs-fuse/src/spa_engine.rs` (`spa_pools.json`).
+    `crates/oxidefs-server/src/engine.rs` (`pools.json`) and
+    `crates/oxidefs-server/src/spa_engine.rs` (`spa_pools.json`).
     **Live evidence (concurrency stress:** one stable pool `p1` always in a
     correct registry, a background writer hammering `p2` create/destroy
     (each a `pools.json` write), a foreground reader repeatedly opening
@@ -928,19 +928,19 @@ from).
 |---|--------------------------------|-------------|--------------------|--------|
 | K7-D1 | **K5 green** — snapshots/clones/promote (`60_PLAN_K5.md` D1–D11) | **not implemented** | per `60_PLAN_K5.md` sequencing | the gate (P07–P09 assume a working dataset lifecycle); scan/add/attach engine work itself does **not** block on it |
 | K7-D2 | **K6 green** — send/recv (`61_PLAN_K6.md`, all stubs per its §0) | **not implemented** | per `61_PLAN_K6.md` sequencing | the gate (K6 is K7's stated prerequisite); engine work does not block on it |
-| K7-D3 | **K9 G3 — full A→B write path** (dnode array-block write-back + dnode-slot free-list + meta-dnode `dn_maxblkid`, `42_PLAN_K9.md` §3.7) | **partial** — *create* (MOS) half works (import → `create_dataset` → `sync` → C re-import sees it); the **data** half is open (data-write to a *user* dataset, object free / dataset destroy in C form, data-plane wiring over the pool vdev). Ordered plan G3.1→G3.2→G3.3→gate added 2026-10-11 | `oxidefs/crates/oxidefs-zfs/src/{dsl/pool.rs, dmu/objset.rs, dmu/dnode.rs}` per `42_PLAN_K9.md` §3.7 | the **A→B interop half** of P07–P09: OxideFS scrub repair-writes / `add` / `attach` on a C-origin pool |
+| K7-D3 | **K9 G3 — full A→B write path** (dnode array-block write-back + dnode-slot free-list + meta-dnode `dn_maxblkid`, `42_PLAN_K9.md` §3.7) | **✅ done** — *create* (MOS) half + the *data* half (G3.1 data-write to a *user* dataset, G3.2 object free / dataset destroy in C form, G3.3 data-plane wiring over the pool vdev) are all landed (G3.1 `f4ce061`, G3.2 `74d2343`, G3.3 I1–I3 + `zpl_mount_in_pool`); **B→A C-read interop is green** (`52a34b3`/`c1ad163`/`260fe5f`). Only the **supervised live run of the k4 A→B gate** (`k4_matrix.sh`) remains | `oxidefs/crates/oxidefs-zfs/src/{dsl/pool.rs, dmu/objset.rs, dmu/dnode.rs}` per `42_PLAN_K9.md` §3.7 | the **A→B interop half** of P07–P09: OxideFS scrub repair-writes / `add` / `attach` on a C-origin pool |
 | K7-D4 | **DTL range set** — C `vdev_rebuild_phys_t` + `dsl_scan_need_resilver` (dsl_scan.c:3769) | counter stub (`oxidefs-zfs/src/vdev/mod.rs` L393-408) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (K7-1) | K7-2/3/5 (resilver range selection, "which bytes to copy") |
 | K7-D5 | **vdev state machine** — `RESILVERING`/`REPLACING`/`REPAIRING` + transition table (C `vdev.h`, `vdev_mirror.c:939`) | 8 states; names missing in the renderer | `oxidefs-zfs/src/vdev/{mod,mirror}.rs` + `oxidefs-user/src/pool.rs` `vdev_state_to_name` (K7-1) | status parity (P08/P09 `status -v`), repair visibility |
 | K7-D6 | **Scan-state persistence in MOS** (C `dsl_scan` ZAP object + per-vdev rebuild ZAP; `include/sys/dsl_scan.h` `dsl_scan_phys_t` on disk) | absent | `oxidefs-zfs/src/dsl/scan.rs` + `dsl/pool.rs` — **K8b refinement, out of MVP scope** | crash-restart of an in-flight scan (MVP: in-memory state, reopen resets; documented deviation — not in the gate) |
-| K7-D7 | **`ZpoolScrubStat` population** (C `zfs_ioc_pool_stats` scan fields → `psc_*`/`zs_*`) | struct + `zeroed()` exist (`oxidefs-core/src/cabi.rs` L687), nothing fills it | `oxidefs-zfs/src/spa/mod.rs` → `oxidefs-fuse/src/spa_engine.rs` (K7-8) | P07 status/`-w`, the status scrub block |
-| K7-D8 | **`ZFS_IOC_WAIT` plumbing** (C `zfs_ioctl.c:4691 zfs_ioc_wait`) | constant present (`oxidefs-ioctl` L214), no handler | `oxidefs-fuse/src/{control.rs,spa_engine.rs}` (K7-7/K7-8) | `opool scrub -w` |
+| K7-D7 | **`ZpoolScrubStat` population** (C `zfs_ioc_pool_stats` scan fields → `psc_*`/`zs_*`) | struct + `zeroed()` exist (`oxidefs-core/src/cabi.rs` L687), nothing fills it | `oxidefs-zfs/src/spa/mod.rs` → `oxidefs-server/src/spa_engine.rs` (K7-8) | P07 status/`-w`, the status scrub block |
+| K7-D8 | **`ZFS_IOC_WAIT` plumbing** (C `zfs_ioctl.c:4691 zfs_ioc_wait`) | constant present (`oxidefs-ioctl` L214), no handler | `oxidefs-server/src/{control.rs,spa_engine.rs}` (K7-7/K7-8) | `opool scrub -w` |
 | K7-D9 | **Status-render scrub line** (C `zpool status` scan block, `zpool_main.c:8526`) | `render_pool_status` has none (`oxidefs-user/src/pool.rs` L465) | `oxidefs/crates/oxidefs-user/src/pool.rs` (K7-8) | P07 status assertion, CLI parity |
 | K7-D10 | **CLI `add`/`attach` verbs** + `scrub -w/-s/-c` (C `zpool_vdev.c`, `zpool_do_scrub`) | `opool scrub` print-only (`commands/opool/src/main.rs` L1287); no add/attach | `oxidefs/commands/opool/src/main.rs` (K7-9) | P08, P09 |
 | K7-D11 | **Metaslab array growth on add** (C `spa_vdev_add` metaslab grow, spa.c:7941) | `MetaslabGroup::new`/`add_metaslab` exist (K9); the `rewrite_mos_config`-wired array extension for a *new* vdev is **unverified** | `oxidefs-zfs/src/metaslab/` + `dsl/pool.rs` (K7-4, verify-first) | K7-4 (`vdev add`) |
 
 > Note 1: the old draft's `oxidefs-kmodule::ioc::{pool_scrub, wait}` targets
 > a crate that **does not exist** in this tree. The real split:
-> `oxidefs-ioctl` (constants — all present), `oxidefs-fuse` (control plane
+> `oxidefs-ioctl` (constants — all present), `oxidefs-server` (control plane
 > + `SpaPool` engine verbs — where the new verbs land), `oxidefs-zfs`
 > (the engine — where scan/repair/add/attach land).
 >
@@ -1093,8 +1093,8 @@ In-tree (verified 2026-09-25):
   iteration target; `dsl/synctask.rs` — the per-txg hook;
   `dsl/pool.rs` — `rewrite_mos_config`; `metaslab/` —
   `MetaslabGroup::add_metaslab` (K9)
-- `oxidefs/crates/oxidefs-fuse/src/spa_engine.rs` — `SpaPool` verbs (the
-  home of the new verbs); `oxidefs/crates/oxidefs-fuse/src/control.rs` —
+- `oxidefs/crates/oxidefs-server/src/spa_engine.rs` — `SpaPool` verbs (the
+  home of the new verbs); `oxidefs/crates/oxidefs-server/src/control.rs` —
   the `pool_scrub`/`vdev_add`/`vdev_attach` fakes (L459/565/587) to retire
 - `oxidefs/crates/oxidefs-user/src/pool.rs` — `POOL_SCAN_*`/`DSS_*`/`PSS_*`
   (L146-258); `vdev_state_to_name` (L273); `render_pool_status` (L465)

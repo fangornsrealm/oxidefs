@@ -151,7 +151,7 @@ the recursive `-r`), pinned against live OpenZFS 2.4.4.**
   descendant carrying the old tag (C `dsl_dataset_rename_snapshot_check_impl`
   gates: old missing → skip, new exists → EEXIST, `namelen+1+taglen ≥ 256`
   → ENAMETOOLONG). 8 unit tests in `dsl/rename.rs`; engine surface
-  `oxidefs-fuse::engine::Pool::rename_snapshot`.
+  `oxidefs-server::engine::Pool::rename_snapshot`.
 - CLI: `commands/ofs/src/rename.rs` — C's gate order (`-r`-on-a-head →
   message + usage rc 2 before the open; `zfs_open(source)`; no-op `strcmp`;
   snapshot branch: abbreviated reconstruction + same-head check, then

@@ -107,7 +107,7 @@ byte vector into the safe Rust data structures
 (`oxidefs-safe::SafePool` / `SafeDataset` / `Nvlist`) — i.e. exercise
 `Nvlist::unpack()` + `SafePool::from_capi()` / `SafeDataset::from_capi()`
 — and assert on the *values* (pool name, vdev topology, property keys,
-`errno`). This is what `oxidefs-fuse/src/control.rs` already does when it
+`errno`). This is what `oxidefs-server/src/control.rs` already does when it
 consumes a `DispatchResult` payload, and what `oxidefs-user/src/ioctl.rs`
 does via `Nvlist::unpack`.
 
@@ -258,7 +258,7 @@ a mock:
 
 - **Request path:** deserialize the record (§4.1) → rebuild the exact
   `ZfsCmd` fields (via the stable `field_id` table) → `Nvlist::unpack(src)`
-  → dispatch through the **existing** `oxidefs-fuse::control::dispatch_control`
+  → dispatch through the **existing** `oxidefs-server::control::dispatch_control`
   (the same function `opool`/`ofs` call today) against a fresh
   `FuseContext`. This re-uses the real `SafePool` / `SafeDataset` / `Nvlist`
   code paths.
@@ -270,7 +270,7 @@ a mock:
 
 > Why route through `dispatch_control` and not hand-write the fake? Because
 > `dispatch_control` *is* the user-space embodiment of the in-kernel
-> dispatcher (see `oxidefs-fuse/src/control.rs` L43). Testing the real
+> dispatcher (see `oxidefs-server/src/control.rs` L43). Testing the real
 > dispatcher against recorded bytes is what makes these **unit tests of the
 > in-kernel functionality**, not of a reimplementation.
 
@@ -315,7 +315,7 @@ parity-harness notions of "equal" agree.
   const assertions against a C `static_assert` (the `zfs_cmd_t_size_…`
   test already exists in `oxidefs-ioctl`; extend to *offsets* so a field
   re-order is caught, not just a size change).
-- **`oxidefs-fuse/src/control.rs`** — the L1 table-driven suite (driven by
+- **`oxidefs-server/src/control.rs`** — the L1 table-driven suite (driven by
   the fixture manifest), each case a `#[test]`.
 - **`oxidefs-user/src/ioctl.rs`** — keep the existing pure-Rust tests; add
   a `ZfsCmd` reconstruction-from-record test (Strategy B on the request side).
@@ -375,7 +375,7 @@ clean `EXIT` teardown, **never run while the other backend owns the pool**):
 3. **`tests/userspace-kernel/record.sh` + `fixtures/*`** — record the
    D/S/P/P core cases from the `tests/parity/` matrix into `.req`/`.resp`
    goldens (Strategy A) via the L1 oracle (Strategy B assertions).
-4. **`oxidefs-fuse/src/control.rs` L1 table-driven suite** — one `#[test]`
+4. **`oxidefs-server/src/control.rs` L1 table-driven suite** — one `#[test]`
    per manifest row; asserts errno + typed response + masked byte
    response (§5.2, §5.3).
 5. **`tests/userspace-kernel/decode_resp.py` + `mask_compare.py`** — the
@@ -412,7 +412,7 @@ clean `EXIT` teardown, **never run while the other backend owns the pool**):
 
 | Symptom | Suspect (this plan pins it to) |
 |---|---|
-| L1 errno wrong, bytes right | `dispatch_control` handler logic (`oxidefs-fuse/src/control.rs`) |
+| L1 errno wrong, bytes right | `dispatch_control` handler logic (`oxidefs-server/src/control.rs`) |
 | L1 typed-assert wrong, errno right | `Nvlist::unpack` / `from_capi` mapping (`oxidefs-nvpair`, `oxidefs-safe`) |
 | L1 byte-diff at an nvpair | `Nvlist::pack` layout / `pack_xdr` (`oxidefs-nvpair`) |
 | L1 byte-diff at a scalar out-field | `ZfsCmd` field id/order (`oxidefs-core/cabi.rs` + `cabi_fields.rs`) |

@@ -50,10 +50,19 @@
    > **Resolved (K8a, 2026-10).** The `ub_rootbp`/MOS gap above is closed:
    > K8a (P0.6) now persists a ZFS-format MOS (NON-HOLE `ub_rootbp`, real
    > `blkptr_t` + MOS meta objset obj 0), so C `zpool import` of an OxideFS
-   > pool reaches ONLINE — the B→A (OpenZFS-reads-OxideFS) half is green. The
-   > A→B half (OxideFS writes a C-origin pool) is the separate **K9 G3**
-   > (`42_PLAN_K9.md` §3.7): the *create* (MOS) half works; the *data* half
-   > (data-write / free / destroy) is the open gap.
+   > pool reaches ONLINE — the B→A (OpenZFS-reads-OxideFS) half is green.
+   >
+   > **Resolved (2026-10-15): the A→B half (OxideFS writes a C-origin pool) is
+   > now ✅ DONE** — **K9 G3** (`42_PLAN_K9.md` §3.7) is complete: the *create*
+   > (MOS) half, the *data* half (G3.1 data-write / G3.2 free / destroy in C
+   > form), and **G3.3 data-plane wiring** (I1–I3 C znode read/write
+   > translation + `oxidefs_server::engine::zpl_mount_in_pool` / `ofs fs`
+   > routing — `98_PLAN_K9_G3_3_data_plane.md`) are all landed. **B→A C-read
+   > interop is green** end-to-end on a live oxide-origin pool (`zpool import`
+   > → `ls`/`stat`/`open`/`md5sum` byte-exact, `zdb -vv` clean;
+   > `52a34b3`/`c1ad163`/`260fe5f`). The only open item is the **supervised
+   > live run of the k4 A→B gate** (`k4_matrix.sh`, recipe implemented;
+   > hazardous — reboot-expected on a wedge).
 
 4. **Stream equivalence** — for the same snapshot set, `zfs send | zfs recv` and
    cross-backend recv must converge to identical `zfs get -o value` property sets

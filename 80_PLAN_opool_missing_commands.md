@@ -89,15 +89,15 @@ All `ZFS_IOC_*` constants already exist. These 14 enum variants are missing:
 
 **Goal:** Add the 14 missing `IocCmd` variants, wire them into
 `from_u32` / `to_u32` / `ALL` / `is_pool_cmd`, and add stub dispatch
-handlers in `oxidefs-fuse::control::dispatch_control`.
+handlers in `oxidefs-server::control::dispatch_control`.
 
 **Files to modify:**
 - `crates/oxidefs-ioctl/src/lib.rs` — add 14 variants, update `ALL`
   (44→58), `from_u32`, `to_u32`, `is_pool_cmd`, tests.
-- `crates/oxidefs-fuse/src/control.rs` — add 14 match arms (initially
+- `crates/oxidefs-server/src/control.rs` — add 14 match arms (initially
   `Err(Error::NotSupported)`), plus real implementations for the simple
   passthrough ones.
-- `crates/oxidefs-fuse/src/control.rs` tests — extend
+- `crates/oxidefs-server/src/control.rs` tests — extend
   `unsupported_commands` test.
 
 **Steps:**
@@ -115,11 +115,11 @@ handlers in `oxidefs-fuse::control::dispatch_control`.
    (some share codes, e.g. `VdevGetProp`/`VdevGetProps`).
 8. In `dispatch_control`, add 14 new match arms returning
    `Err(Error::NotSupported)` initially.
-9. Build + test: `cargo build --workspace && cargo test -p oxidefs-ioctl -p oxidefs-fuse`.
+9. Build + test: `cargo build --workspace && cargo test -p oxidefs-ioctl -p oxidefs-server`.
 
 **Completion criteria:**
 - `cargo test -p oxidefs-ioctl` all green (roundtrip for each new variant).
-- `cargo test -p oxidefs-fuse` all green (new arms present).
+- `cargo test -p oxidefs-server` all green (new arms present).
 - `IocCmd::ALL.len() == 58`.
 
 **Status (2026-10-07): ✅ GREEN.** All 14 variants landed
@@ -184,7 +184,7 @@ parse args → build `CommandDescriptor` → dispatch → render.
 **Files to modify:**
 - `commands/opool/src/main.rs` — 9 new `Command` variants, 9 new
   `cmd_*` functions, `run()` match arms.
-- `crates/oxidefs-fuse/src/control.rs` — real implementations for
+- `crates/oxidefs-server/src/control.rs` — real implementations for
   `Clear`, `PoolReopen`, `PoolReguid`, `PoolSync` (replace
   `NotSupported`).
 - `commands/opool/tests/parity_*.rs` — new parity test files.
@@ -596,7 +596,7 @@ that are flag-incomplete.
 | Crate | Test additions |
 |-------|---------------|
 | `oxidefs-ioctl` | Roundtrip for 14 new `IocCmd` variants; `ALL.len() == 58`; `is_pool_cmd` for new variants |
-| `oxidefs-fuse` | Dispatch handler for each new subcommand (success + error paths); payload normalization |
+| `oxidefs-server` | Dispatch handler for each new subcommand (success + error paths); payload normalization |
 | `oxidefs-user` | Render helpers for `get`, `iostat`, `status`-extended, `list`-extended, `events`, `wait`, `history` |
 | `opool` | Arg validation for each new subcommand; flag mutual-exclusion (scrub, trim, initialize); `--json` output |
 
@@ -637,6 +637,7 @@ cargo test --workspace
 # Per-crate
 cargo test -p oxidefs-ioctl
 cargo test -p oxidefs-fuse
+cargo test -p oxidefs-server
 cargo test -p oxidefs-user
 cargo test -p opool
 
@@ -662,7 +663,7 @@ oxidefs/
 ├── crates/
 │   ├── oxidefs-ioctl/src/
 │   │   └── lib.rs              # 58 IocCmd variants, 86+ ZFS_IOC_* constants
-│   ├── oxidefs-fuse/src/
+│   ├── oxidefs-server/src/
 │   │   └── control.rs          # dispatch_control: 58 arms (all real or NotSupported)
 │   └── oxidefs-user/src/
 │       └── pool.rs             # render_pool_status, render_iostat, render_get,

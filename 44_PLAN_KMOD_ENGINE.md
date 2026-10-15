@@ -10,7 +10,7 @@
 > - **Part A** — make `oxidefs-kmodule` *compile and load* on Linux **6.18,
 >   6.19, and the 7.x series** (not just the single 6.18.50-1-lts tree it
 >   targets today), without forking the module per version.
-> - **Part B** — port the **engine that is working in `oxidefs-fuse`** into
+> - **Part B** — port the **engine that is working in `oxidefs-server`** into
 >   `oxidefs-kmodule`, so the `/dev/oxidefs` control plane and data plane
 >   drive the *real* ZFS engine (`oxidefs-zfs`) instead of returning `ENOSYS`.
 >
@@ -30,11 +30,11 @@ Verified against the tree.
 | Kbuild / Makefiles | `oxidefs/kernel/oxidefs-kmodule/{Kbuild,Makefile}`, `oxidefs/kernel/Makefile` | `obj-m += oxidefs.o` + `oxidefs-y := oxidefs_main.o params.o`; `prep` patches a *cached* `-2-lts` tree to `6.18.50-1-lts`; `RUSTC=/usr/bin/rustc` (distro, for E0514) |
 | OS abstraction (no_std) | `oxidefs/crates/oxidefs-kernel/src/{blockio,cdev,fdio,sync,mem,log,time,features,backend}.rs` | Traits defined + `std` test backends; **no kernel backends yet** |
 | Real ZFS engine (no_std, Send+Sync) | `oxidefs/crates/oxidefs-zfs/src/{io,spa,vdev,metaslab,dmu,zap,sa,arc,txg,dsl,zil,zfsfs,zvol}.rs` | Layers 1–9 complete + `no_std` feature + unit tests |
-| FUSE front-end (the "working engine" surface) | `oxidefs/crates/oxidefs-fuse/src/{context,control,data,engine,spa_engine}.rs` | Control plane (`dispatch_control`), data plane (`DataReply`), pool/registry bridge (`engine.rs`/`spa_engine.rs`) — all **`std`** (JSON wire, `std::fs` registries, `std::sync`) |
+| FUSE front-end (the "working engine" surface) | `oxidefs/crates/oxidefs-server/src/{context,control,engine,spa_engine}.rs` + `oxidefs/crates/oxidefs-fuse/src/data.rs` | Control plane (`dispatch_control`), data plane (`DataReply`), pool/registry bridge (`engine.rs`/`spa_engine.rs`) — all **`std`** (JSON wire, `std::fs` registries, `std::sync`) |
 | Data model (control-plane shadow) | `oxidefs/crates/oxidefs-core`, `oxidefs/crates/oxidefs-safe` | `Pool`/`Vdev`/`Dataset` + `SafePool`/`SafeVdev`/`SafeDataset`; `serde_json` payloads |
 | Wire / nvlist codec (K0) | `oxidefs/crates/oxidefs-ioctl`, `oxidefs/crates/oxidefs-nvpair` | `IocCmd`, `ZFS_IOC_*`, `zfs_cmd_t` (13744 B), nvlist encode/decode — **already `no_std`-able** |
 
-**Key observation that shapes the whole plan.** `oxidefs-fuse` has *two*
+**Key observation that shapes the whole plan.** The userspace front-end has *two*
 distinct layers:
 
 1. **The real engine** = `oxidefs-zfs` (`Spa` / `DslPool` / `Zfs` / `Volume`
@@ -42,7 +42,8 @@ distinct layers:
    and talks to the OS only through the `oxidefs-kernel` traits
    (`BlockIo`, `sync::{Arc, Mutex}`, `time::TimeSource`, `log`, `mem`).
    → **Reuse, do not rewrite.**
-2. **The front-end glue** = `oxidefs-fuse::{context,control,data,engine,spa_engine}`.
+2. **The front-end glue** = `oxidefs-server::{context,control,engine,spa_engine}`
+   (plus the `oxidefs-fuse` `data` shim).
    It maps ioctls / FUSE ops onto the engine (and onto the `oxidefs-safe`
    shadow model) but does so with `std` (`std::fs` registry JSON files,
    `serde_json`, `std::sync::Mutex`, `std::collections::HashMap`, `std::env`).
@@ -241,9 +242,9 @@ definition of "compiles at least for 6.18, 6.19, and 7.x."
 
 | Layer | Crate / files | Action | Why |
 |---|---|---|---|
-| Real ZFS engine (L1–9) | `oxidefs-zfs` (`io`, `spa`, `vdev`, `metaslab`, `dmu`, `zap`, `sa`, `arc`, `txg`, `dsl`, `zil`, `zfsfs`, `zvol`) | **Reuse as-is** (link under `no_std`) | Already `no_std`-clean, `Send + Sync`, OS-abstracted behind `oxidefs-kernel`. This *is* the engine that "works in oxidefs-fuse" for real device I/O (`engine.rs`/`spa_engine.rs` drive it) |
+| Real ZFS engine (L1–9) | `oxidefs-zfs` (`io`, `spa`, `vdev`, `metaslab`, `dmu`, `zap`, `sa`, `arc`, `txg`, `dsl`, `zil`, `zfsfs`, `zvol`) | **Reuse as-is** (link under `no_std`) | Already `no_std`-clean, `Send + Sync`, OS-abstracted behind `oxidefs-kernel`. This *is* the engine that "works in oxidefs-server" for real device I/O (`engine.rs`/`spa_engine.rs` drive it) |
 | Wire + nvlist | `oxidefs-ioctl` (`IocCmd`, `ZFS_IOC_*`), `oxidefs-nvpair` (nvlist codec) | **Reuse as-is** (link under `no_std`) | K0 already produced the `zfs_cmd_t` (13744 B) + nvlist encode/decode; the kmod needs exactly this for in/out |
-| Front-end adapter | `oxidefs-fuse::{context,control,data,engine,spa_engine}` | **Re-implement in in-kernel Rust** | This is the ioctl/FUSE→engine mapping; it is `std`-bound and must be rebuilt against kernel primitives |
+| Front-end adapter | `oxidefs-server::{context,control,engine,spa_engine}` (+ `oxidefs-fuse::data`) | **Re-implement in in-kernel Rust** | This is the ioctl/FUSE→engine mapping; it is `std`-bound and must be rebuilt against kernel primitives |
 | Control-plane shadow model | `oxidefs-core` (types), `oxidefs-safe` (`SafePool`/`SafeVdev`/`SafeDataset`) | **Do not port** | A lossy in-memory shadow of engine state; the engine's persisted state is authoritative. Porting it would fork the truth. Where FUSE `control.rs` mutates a `SafePool`, the kmod calls the equivalent **engine** op |
 | POSIX VFS (zpl_inode / zfs_vnops / zpl_file / …) | C: `module/os/linux/zfs/{zpl_*,zfs_vnops*,zfs_dir}.c` | **Out of scope (MVP)** | A full in-kernel VFS is a separate, far larger effort; the kmod MVP serves the data path over the char device (byte-offset `read`/`write`) via `oxidefs-zfs::zfsfs::Zfs`, not a mounted superblock |
 
@@ -335,7 +336,7 @@ probe) still passes and the new handlers light up behind it.
 
 ### 2.4 Control plane (port `control.rs::dispatch_control` → in-kernel handlers)
 
-`oxidefs-fuse/src/control.rs` is the map of `IocCmd` → action. The kmod
+`oxidefs-server/src/control.rs` is the map of `IocCmd` → action. The kmod
 re-implements **the same set** (the 43 registered MVP codes in the K1
 `IOC_TABLE`) as in-kernel Rust functions `ioc_pool_create`, `ioc_pool_destroy`,
 …, each:
@@ -397,7 +398,7 @@ source of truth.)
 
 ### 2.6 Concurrency & locking model
 
-`oxidefs-fuse/src/context.rs` documents the lock hierarchy: `pools` →
+`oxidefs-server/src/context.rs` documents the lock hierarchy: `pools` →
 `open_files`. The in-kernel `OxidefsContext` mirrors it, but with the
 **engine's own locking** as the inner authority:
 
@@ -421,7 +422,7 @@ source of truth.)
 ### 2.7 Txg / time determinism
 
 The engine takes `txg: Txg` and `now: u64` as parameters (see
-`oxidefs-fuse/src/engine.rs` `FIXED_NOW`, `Txg::MINIMUM`). In-kernel:
+`oxidefs-server/src/engine.rs` `FIXED_NOW`, `Txg::MINIMUM`). In-kernel:
 - real ops → `txg` = the pool's committed-txg sequence (increment per commit),
   `now` = `TimeSource` kernel clock (§2.2);
 - tests → `FIXED_NOW` + `Txg::MINIMUM` for reproducibility (identical to the
@@ -544,7 +545,7 @@ directions, which is the project's standing success criterion.
 
 **Engine + front-end (Part B targets):**
 - `oxidefs/crates/oxidefs-zfs/src/{io,spa,vdev,metaslab,dmu,zap,sa,arc,txg,dsl,zil,zfsfs,zvol}` — real engine (reused)
-- `oxidefs/crates/oxidefs-fuse/src/{context,control,data,engine,spa_engine,lib}.rs` — front-end to port
+- `oxidefs/crates/oxidefs-server/src/{context,control,engine,spa_engine,lib}.rs` (+ `oxidefs/crates/oxidefs-fuse/src/{data,protocol,lib}.rs`) — front-end to port
 - `oxidefs/crates/oxidefs-ioctl`, `oxidefs/crates/oxidefs-nvpair` — wire + nvlist (reused)
 - `oxidefs/crates/oxidefs-core`, `oxidefs/crates/oxidefs-safe` — data model (control-plane shadow; not ported)
 

@@ -36,7 +36,7 @@ renders a fixed `NAME PROPERTY VALUE SOURCE` table.
 | `--json-int` | keep ints as ints (needs `-j`) | ❌ | ✅ |
 | `-p` | pool-name column | ❌ | ✅ (see §6 for exact C semantics) |
 
-Engine-side facts already available (verified in `crates/oxidefs-fuse/src/engine.rs`
+Engine-side facts already available (verified in `crates/oxidefs-server/src/engine.rs`
 and `crates/oxidefs-zfs/src/dsl/`):
 
 - `Pool::open(root, name, txg) -> OxideResult<Pool>`
@@ -455,10 +455,10 @@ pub fn require_engine_mode() {
 /// Parse a nicenum size / integer (`8K`, `10G`, `512`); `bail!` on garbage.
 pub fn parse_size(prop: &str, raw: &str) -> Result<u64> { /* unified from set.rs + common.rs */ }
 
-pub fn open_pool(dataset: &str) -> Result<oxidefs_fuse::engine::Pool> {
-    let root = oxidefs_fuse::engine::default_root();
+pub fn open_pool(dataset: &str) -> Result<oxidefs_server::engine::Pool> {
+    let root = oxidefs_server::engine::default_root();
     let pool_name = dataset.split('/').next().unwrap_or(dataset);
-    oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM)
+    oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM)
         .map_err(|e| {
             if matches!(e, Error::DatasetNotFound) {
                 anyhow::anyhow!() // caller maps to `cannot open`

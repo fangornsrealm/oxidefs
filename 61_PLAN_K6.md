@@ -49,8 +49,8 @@
 | ZAP micro/fat + cursor (init/next over a snapshot Vec) | present; **no** cursor serialize (`zap_cursor_serialize`, `35_PLAN_LAYER_05_zap.md` U3 — claimed to gate K6 X01; verify, §2.6.3) | `oxidefs/crates/oxidefs-zfs/src/zap/core.rs` |
 | DSL pool/dataset/prop/synctask/userhold/deadlist; K5 seams (`block_born/kill/remapped` counter stubs, `ds_phys` bookmark fields + callback slots as no-ops) | present; **K5 ops (snapshot/clone/promote) not yet implemented** (60_PLAN_K5.md D1–D11) | `oxidefs/crates/oxidefs-zfs/src/dsl/*` |
 | nvlist XDR codec | present (send to_nvlist for replicate) | `oxidefs/crates/oxidefs-nvpair/`, `tests/parity/nvlist_xdr.py` |
-| Engine `Pool` verbs (`create_dataset`/`destroy_dataset`/`hold`/`release`/`dataset_rows`) | present (K4) | `oxidefs/crates/oxidefs-fuse/src/engine.rs:250` |
-| Control plane: `dataset_send` / `dataset_receive` | **stubs**: `dataset_send` (control.rs:873) returns fake `"sent": true`; `dataset_receive` (control.rs:897) pushes a fake `Dataset` row; `IocCmd::SendNew` → same stub; `SendProgress`/`SendSpace` → `NotSupported` | `oxidefs/crates/oxidefs-fuse/src/control.rs` |
+| Engine `Pool` verbs (`create_dataset`/`destroy_dataset`/`hold`/`release`/`dataset_rows`) | present (K4) | `oxidefs/crates/oxidefs-server/src/engine.rs:250` |
+| Control plane: `dataset_send` / `dataset_receive` | **stubs**: `dataset_send` (control.rs:873) returns fake `"sent": true`; `dataset_receive` (control.rs:897) pushes a fake `Dataset` row; `IocCmd::SendNew` → same stub; `SendProgress`/`SendSpace` → `NotSupported` | `oxidefs/crates/oxidefs-server/src/control.rs` |
 | CLI: `ofs send` / `ofs receive` | **print-only stubs** ("will send a full stream of …", main.rs:1566/1618); no fd streaming; **bug**: `cmd_receive` sets `cmd_num: ZFS_IOC_SEND` (main.rs:1644) — must be `ZFS_IOC_RECEIVE` (0x5a1b, not even imported) | `oxidefs/commands/ofs/src/main.rs` |
 | Harness X01–X04 | **defined** (harness §2), **not implemented** (only D01–D04 + K2 gates exist in `tests/parity/`) | `oxidefs/tests/parity/` |
 
@@ -349,6 +349,18 @@ Work items:
    no-op seams (`dsl/dataset.rs` callback slots, `dsl/abi.rs` `ds_phys`
    fields) are the home.
 
+**Status (2026-10-15): K6-7/K6-8 (resumable send/receive, X04 resume) is
+✅ DONE (`b2ad915`).** The complete protocol landed — the `Zbookmark` token
+(`Zbookmark::serialize`/`deserialize`, byte-compatible with C
+`zbookmark_serialize`/`deserialize`), `ofs send -t <token>` resume-from-zbookmark
+(the token identifies the source — no positional arg; rejects `--from` /
+`--replicate`), `ofs receive -s` (a truncated `-s` receive keeps the partial
+dataset + its resume state and surfaces the token — the Truncated arm prints
+the 4 pinned C-parity stderr lines at rc 1, the Completed arm is silent rc 0),
+the `receive_resume_token` dataset property end to end, and the engine
+RESUMING-branch fix (`save_resume_state` gated to `-s`; `recv_into` returns
+the partial resume state).
+
 ### 2.6 Raw + replicate receive (K6-5/K6-9; DSL deferred-to-K6 items)
 
 1. **Raw**: `DRR_WRITE_BYREF` → `dmu_write_byref` (blkptr adoption — a new
@@ -371,7 +383,7 @@ Work items:
    (`ZapCursor::serialize`/`from_serialized`, `zap/core.rs`) **before** 2.6.2;
    if not, record why U3's K6 claim doesn't hold and leave it for K8 parity.
 
-### 2.7 Engine + control plane (K6-10) — `oxidefs/crates/oxidefs-fuse/src/`
+### 2.7 Engine + control plane (K6-10) — `oxidefs/crates/oxidefs-server/src/`
 
 1. **`engine.rs`** — real `Pool` verbs mirroring the existing
    `Pool::hold/release` pattern:
@@ -420,8 +432,9 @@ Work items:
    discipline; root-only, run last, `timeout`-bounded C commands).
    **K6-12 status (2026-09-30): implemented, full gate green** — the
    same-backend rows are live on both backends (X01/X02/X03/X04 zfs;
-   X01/X02/X04-force oxide; oxide self-SKIPs: X03 on raw/replicate,
-   X04-resume on resume).  The cross rows are
+   X01/X02/X04-force oxide; oxide self-SKIPs: X03 on raw/replicate —
+   **the former X04-resume self-SKIP is now closed**, the resume protocol
+   landed 2026-10-15 (`b2ad915`)).  The cross rows are
    recorded SKIPs: live probing
    showed **both** directions fail at the ZPL layer (the DMU stream is
    wire-compatible in both directions, but the dnode/bonus layout diverges —
@@ -512,10 +525,10 @@ Every K6 work item traces to one of these gaps. "Where" is the file/module in
 | K6-7 | zbookmark serialize/deserialize + resume token (C `zbookmark_serialize`/`zbookmark_deserialize`, `module/zfs/dnode.c`; `dmu_send_resume`, `dmu_send.c`) | `Zbookmark` present (`oxidefs-core/src/zbookmark.rs:30`); no serialize/deserialize/token checksum | `oxidefs/crates/oxidefs-core/src/zbookmark.rs` + `dmu/sendrecv/send.rs` | X04 (resume token, cross-backend) |
 | K6-8 | Bookmarks — `module/zfs/dsl_bookmark.c` (entire file) | deferred to K6 (`37_PLAN_LAYER_07_dsl.md` §2/§3); no-op callback slots + `ds_phys` fields in `dsl/dataset.rs` | `oxidefs/crates/oxidefs-zfs/src/dsl/bookmark.rs` (new) + `dsl/pool.rs` — scope verified against the C resume path (§2.5.3) | X04 (only the pieces the C resume path calls) |
 | K6-9 | Received-property family — `dsl_prop_get_received` / `dsl_prop_hasrecvd` + `dsl_dataset_deactivate_feature` | deferred to K6 (`37_PLAN_LAYER_07_dsl.md` §2) | `oxidefs/crates/oxidefs-zfs/src/dsl/{prop,dataset}.rs` | X03 (replicate: received props + snapshot bookkeeping) |
-| K6-10 | Engine verbs + control-plane routing (`Pool::send`/`Pool::receive`; replace the fake `dataset_send`/`dataset_receive` stubs) | stubs return `"sent": true` / a fake `Dataset` row (`oxidefs-fuse/src/control.rs:873/897`); `SendProgress`/`SendSpace` → `NotSupported` | `oxidefs/crates/oxidefs-fuse/src/{engine.rs,control.rs}` | CLI → engine at all |
+| K6-10 | Engine verbs + control-plane routing (`Pool::send`/`Pool::receive`; replace the fake `dataset_send`/`dataset_receive` stubs) | stubs return `"sent": true` / a fake `Dataset` row (`oxidefs-server/src/control.rs:873/897`); `SendProgress`/`SendSpace` → `NotSupported` | `oxidefs/crates/oxidefs-server/src/{engine.rs,control.rs}` | CLI → engine at all |
 | K6-11 | CLI streaming — `ofs send` → stdout, `ofs receive` ← stdin; `-t` token; **fix `cmd_receive` cmd_num bug** (sets `ZFS_IOC_SEND`, main.rs:1644) | print-only stubs (`commands/ofs/src/main.rs:1566/1618`); `ZFS_IOC_RECEIVE` not imported | `oxidefs/commands/ofs/src/main.rs` (+ K6-10 routing) | all of X01–X04 |
 | K6-12 | Harness X01–X04 drivers | **implemented (2026-09-30)**: x01–x04 drivers + `skip()`/`run_x` + `--cross`; same-backend rows live on both backends (X03 oxide + X04-resume oxide self-SKIP on the raw/replicate + resume gaps; X02 oxide is live since K6-13 slice 2); cross rows recorded SKIPs pending K8a (ZPL layout divergence — oxide→zfs receives rc0 but mount fails "unable to fetch ZFS version"; zfs→oxide receive refuses "invalid argument") | `oxidefs/tests/parity/x0[1-4]_*.sh` + `lib.sh` helpers + Makefile targets | the green gate |
-| K6-13 | **K5 green** — snapshots/clones/promote, birth-gated free, `block_born/kill/remapped` accounting, `@tag` resolution | **send + incremental-receive halves done (2026-09-30)**: the `--from` from-snapshot anchor + the birth-gated `-i` walk (K6-13 send side — `SendBegin::from_txg`, `object_is_touched`, `Pool::send(Some(from))`), then the incremental *receive* side (slice 2 — the `recv_full` → `recv_begin`/`recv_into` split, the `Objset::reclaim_object`/`rm_spill` reconcile, `Zfs::recv`, the engine target/anchor gate with the C-parity `Error::Other` wording + CLI verbatim render, the X02 oxide row); the rest (birth-gated free, `block_born/kill` accounting, clones/promote) **not implemented** (60_PLAN_K5.md D1–D11) | send: `oxidefs/crates/oxidefs-zfs/src/dmu/sendrecv/send.rs`; receive: `dmu/sendrecv/recv.rs` + `dmu/objset.rs` + `zfsfs/fs.rs` + `oxidefs-fuse/src/engine.rs` + `commands/ofs/src/main.rs`; rest: `dmu/dnode.rs, dsl/*` per `60_PLAN_K5.md` | replicate clone receive, `-F` rollback (snapshot destroy), X03/X04 |
+| K6-13 | **K5 green** — snapshots/clones/promote, birth-gated free, `block_born/kill/remapped` accounting, `@tag` resolution | **send + incremental-receive halves done (2026-09-30)**: the `--from` from-snapshot anchor + the birth-gated `-i` walk (K6-13 send side — `SendBegin::from_txg`, `object_is_touched`, `Pool::send(Some(from))`), then the incremental *receive* side (slice 2 — the `recv_full` → `recv_begin`/`recv_into` split, the `Objset::reclaim_object`/`rm_spill` reconcile, `Zfs::recv`, the engine target/anchor gate with the C-parity `Error::Other` wording + CLI verbatim render, the X02 oxide row); the rest (birth-gated free, `block_born/kill` accounting, clones/promote) **not implemented** (60_PLAN_K5.md D1–D11) | send: `oxidefs/crates/oxidefs-zfs/src/dmu/sendrecv/send.rs`; receive: `dmu/sendrecv/recv.rs` + `dmu/objset.rs` + `zfsfs/fs.rs` + `oxidefs-server/src/engine.rs` + `commands/ofs/src/main.rs`; rest: `dmu/dnode.rs, dsl/*` per `60_PLAN_K5.md` | replicate clone receive, `-F` rollback (snapshot destroy), X03/X04 |
 | K6-14 | ZAP cursor serialize — `zap_cursor_serialize` (`module/zfs/zap.c`) | absent (`35_PLAN_LAYER_05_zap.md` U3 claims it blocks K6 X01) | `oxidefs/crates/oxidefs-zfs/src/zap/core.rs` — **verify first** (§2.6.3); likely K8 parity | possibly X03 (replicate snapnames walk) |
 | K6-15 | **K8a — MOS persistence** (`41_PLAN_K8.md` §2): OpenZFS reads an OxideFS pool | open; `ub_rootbp` = HOLE today | `41_PLAN_K8.md` §2 (SPA/MOS layer) — **external to K6**, K6 does not implement it | the **OpenZFS-reads-OxideFS half** of X01–X04 (incl. all cross-backend raw/replicate receiving) |
 
@@ -631,7 +644,7 @@ In-tree (verified 2026-09-25):
 - `oxidefs/crates/oxidefs-core/src/zbookmark.rs:30` — `Zbookmark` (no serialize/deserialize)
 - `oxidefs/crates/oxidefs-kernel/src/fdio.rs:75` — `FdIo` trait + `FdIoError`
 - `oxidefs/crates/oxidefs-ioctl/src/lib.rs` — K0-correct `ZFS_IOC_SEND*`/`ZFS_IOC_RECV*` constants
-- `oxidefs/crates/oxidefs-fuse/src/control.rs:873/897` — the `dataset_send`/`dataset_receive` stubs; `:74-78` the `SendNew`/`SendProgress`/`SendSpace` dispatch
+- `oxidefs/crates/oxidefs-server/src/control.rs:873/897` — the `dataset_send`/`dataset_receive` stubs; `:74-78` the `SendNew`/`SendProgress`/`SendSpace` dispatch
 - `oxidefs/commands/ofs/src/main.rs:1566/1618` — the `ofs send`/`ofs receive` print-only stubs; `:1644` — the `cmd_receive` `cmd_num: ZFS_IOC_SEND` bug
 - `oxidefs/60_PLAN_K5.md` — the K5 prerequisite (seams K6 consumes: §2.4.3)
 

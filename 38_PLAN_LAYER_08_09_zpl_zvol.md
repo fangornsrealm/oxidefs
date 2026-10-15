@@ -48,7 +48,7 @@
 | DMU substrate (`DmuSuperblock`, `Objset`, `Dnode`, `Tx`) | **Done (MVP, self-contained)** | `crates/oxidefs-zfs/src/dmu/`, `bptree/` | `Objset::create/open/close/write/read/free_object/next_object/space`; `Dnode` capped at **two levels** (`MAX_NLEVELS = 2`, ≤ 96 data blocks); **not yet** ZFS-compatible on-disk (custom `DmuSuperblock`, not `dmu_objset_phys_t`); no `sa` module. |
 | ZAP (name tables) | **Done** | `crates/oxidefs-zfs/src/zap/` | `Zap::create/open/close`, `add/update/remove/lookup/contains/increment`, `cursor_init`, `get_stats`; micro + fat. |
 | DSL (the dataset layer) | **Done (MVP)** | `crates/oxidefs-zfs/src/dsl/` | `DslPool::create/open/close/create_dataset/destroy_dataset/sync_task/space_available/willuse_space/next_guid`; `DslDataset` (hold/rele refcounts, block-born/kill/remapped hooks, snapname seams); `DslProps`; `Deadlist`; `userhold`. |
-| FUSE / CLI front-end | **Done (rewired)** | `crates/oxidefs-fuse/src/engine.rs`; `commands/ofs/src/main.rs` | The data plane re-exports `oxidefs_zfs::zfsfs::{Zfs, ZFS_ROOT_OBJECT}` and drives D04 I/O through the engine via `zpl_create`/`zpl_mount` (no longer the in-memory `oxidefs-safe` registry). |
+| FUSE / CLI front-end | **Done (rewired)** | `crates/oxidefs-server/src/engine.rs`; `commands/ofs/src/main.rs` | The data plane re-exports `oxidefs_zfs::zfsfs::{Zfs, ZFS_ROOT_OBJECT}` and drives D04 I/O through the engine via `zpl_create`/`zpl_mount` (no longer the in-memory `oxidefs-safe` registry). |
 | ZVOL (Layer 9) | **Done (beyond the original MVP)** | `crates/oxidefs-zfs/src/zvol/mod.rs` | `Volume::create/open/read/write` over a MOS `vol_obj` (`volsize`/`volblocksize` props as the authoritative size source); pure-DMU data path (no ZIL itx). |
 | D01–D04 parity harness (live OpenZFS + engine) | **Done** | `tests/parity/` (`run.sh`, `d01_create.sh`, `d02_list.sh`, `d03_destroy.sh`, `d04_mount_io.sh`, `lib.sh`) | `make parity` drives the same scripts on both backends (2026-09-17): D01–D04 PASS on live OpenZFS and on the engine; I01/I02 self-skip (K8 prerequisites — §6 item 4). |
 
@@ -167,7 +167,7 @@ module/zfs/zfs_znode.c   → oxidefs-zfs::zvol    (the volume dnode: dn_datablks
 **Front-end (consumer, K4 — not the engine):**
 
 ```/dev/null/fe_ports.txt#L1-9
-oxidefs-fuse::{data,control} → rewire the FUSE data plane from the in-memory
+oxidefs-fuse::data + oxidefs-server::control → rewire the FUSE data plane from the in-memory
                                oxidefs-safe registry to oxidefs-zfs::zfsfs (D04 mount)
 commands/ofs (main.rs)       → create/list/destroy/mount CLI over zfsfs;
                                create --volume --size → ENOSUP parity (ZVOL deferred)
@@ -493,7 +493,7 @@ phase in the right column) before it can be enabled.
 | Risk | Impact | Mitigation |
 |---|---|---|
 | `zfsfs` is staged but **not wired into `lib.rs`** and `fs.rs` is missing | The whole layer is dead code; D04 cannot be met | Wire `pub mod zfsfs;` into `src/lib.rs` **after** `fs.rs` exists (not before — `mod.rs` references `fs`, so wiring it first breaks the build). Gate: `cargo check -p oxidefs-zfs` green with the module in the graph. |
-| The FUSE/CLI data plane is a **stub** over the in-memory registry | D04's `mount`/I/O would not drive the engine | Rewire `oxidefs-fuse::{data,control}` to `oxidefs-zfs::zfsfs` as a **separate, explicit K4 step** (§6.6); keep the engine std-testable independent of the front-end (the engine's own unit tests are the D04 oracle before the FUSE wiring lands). |
+| The FUSE/CLI data plane is a **stub** over the in-memory registry | D04's `mount`/I/O would not drive the engine | Rewire `oxidefs-fuse::data` + `oxidefs-server::control` to `oxidefs-zfs::zfsfs` as a **separate, explicit K4 step** (§6.6); keep the engine std-testable independent of the front-end (the engine's own unit tests are the D04 oracle before the FUSE wiring lands). |
 | **ZIL crash-replay not exercised by ZPL** (vectors not registered) | Crash-consistency gap (K4 §2 risk) | Register the `Replay` vector table for the D04 mutating ops and the `GetWriteData` for `TX_WRITE`; add a per-op "op → force-crash → reopen → effect holds" unit test. The ZIL is already built; the obligation is registration + coverage, not a new ZIL. |
 | **Custom ZPL layout ≠ C ZFS** (the documented deviation) | A C-created ZPL dataset is not byte-readable by the engine (and vice versa) | Scope the parity obligation to "the `zfsfs/abi.rs` golden tests stay green + the dataset survives close→reopen," **not** byte-equality with C ZFS. If cross-backend mount of a *C-created* ZPL dataset is required, that is the `sa`/bonus + `dmu_objset_phys_t` work tracked under the DMU/DSL "not yet ZFS-compatible on-disk" status (§0), not a ZPL-only change. |
 | **ZVOL enabled too early** (before its dependencies) | A half-working volume that is not C-parity (the north-star violation) | Hard `ENOSUP` at the ioctl boundary for `-V` until **all** of §7.2's ZVOL rows are green; the K8 parity sweep enforces the identical errno + text in the meantime. |

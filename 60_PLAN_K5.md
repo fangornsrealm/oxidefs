@@ -22,12 +22,12 @@ K5 is built on these K2–K4 pieces that are already in the tree:
 | Piece | State | Where |
 |-------|-------|-------|
 | DSL pool / dataset registry, dataset create/destroy, sync-task engine, space accounting | present (MVP model: dataset record = block-0 "header + extras" of one MOS object, not dnode bonus + ZAPs — a documented deviation) | `oxidefs/crates/oxidefs-zfs/src/dsl/{pool,dataset,prop,synctask,abi}.rs` |
-| Named user holds (`hold`/`release`/`get_holds`/destroy-side `EBUSY` check + `busy_message`) | present, persists across reopen | `oxidefs/crates/oxidefs-zfs/src/dsl/userhold.rs`; `Pool::hold/release/holds` in `oxidefs/crates/oxidefs-fuse/src/engine.rs` |
+| Named user holds (`hold`/`release`/`get_holds`/destroy-side `EBUSY` check + `busy_message`) | present, persists across reopen | `oxidefs/crates/oxidefs-zfs/src/dsl/userhold.rs`; `Pool::hold/release/holds` in `oxidefs/crates/oxidefs-server/src/engine.rs` |
 | Deadlist (insert / space / merge / regenerate / `process_sub_livelist`) | present | `oxidefs/crates/oxidefs-zfs/src/dsl/deadlist.rs` |
 | DMU dnode: allocate / `sync_block` (blkptrs carry **logical birth = txg**) / `free_all` / `free_range` / `try_claim` | present — but frees are **unconditional** (no birth check, no sharing), and there is **no clone machinery** | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` |
 | ZPL dataset create + mount/I-O (K4 D04) | present | `oxidefs/crates/oxidefs-zfs/src/zfsfs/*` |
 | CLI verbs | `ofs snapshot / clone / hold / release / list --snaps / destroy` exist; **`ofs promote` is missing** | `oxidefs/commands/ofs/src/main.rs` |
-| Control plane | `IocCmd::Snapshot` / `IocCmd::Clone` dispatch to **stubs** that push a fake in-memory `SafeDataset` (`dataset_snapshot` / `dataset_clone`, `oxidefs/crates/oxidefs-fuse/src/control.rs:789/832`); `IocCmd::SnapshotListNext` likewise lists the fake set | `oxidefs/crates/oxidefs-fuse/src/control.rs` |
+| Control plane | `IocCmd::Snapshot` / `IocCmd::Clone` dispatch to **stubs** that push a fake in-memory `SafeDataset` (`dataset_snapshot` / `dataset_clone`, `oxidefs/crates/oxidefs-server/src/control.rs:789/832`); `IocCmd::SnapshotListNext` likewise lists the fake set | `oxidefs/crates/oxidefs-server/src/control.rs` |
 | Dataset ABI records (`dsl_dataset_phys_t` 320 B with `ds_prev_snap_obj/txg`, `ds_next_snap_obj`, `ds_snapnames_zapobj`, `ds_num_children`, `ds_next_clones_obj`; `dsl_dir_phys_t` 256 B with `dd_origin_obj`, `dd_used_breakdown[]`, `dd_clones`) | present, byte-exact with golden-offset oracles | `oxidefs/crates/oxidefs-zfs/src/dsl/abi.rs` |
 
 **Consequence:** the CLI verbs exist but have no engine behind them, and the
@@ -244,7 +244,7 @@ Work items:
    dirty space (the clone's own dir goes with its record; the origin is
    untouched).
 
-### 2.5 Engine + control plane (gap D7) — `oxidefs/crates/oxidefs-fuse/src/`
+### 2.5 Engine + control plane (gap D7) — `oxidefs/crates/oxidefs-server/src/`
 
 1. **`engine.rs`** — real `Pool` verbs mirroring the existing
    `Pool::hold/release/holds` (which already drive `dsl/userhold`):
@@ -322,7 +322,7 @@ Every K5 work item traces to one of these gaps. "Where" is the file/module in
 | D4 | Snapshot/clone/promote DSL ops — `dsl_dataset_snapshot` / `dsl_dataset_clone` / `dsl_dataset_promote` (`dsl_dataset.c`), `dsl_destroy_snapshot(_check/_sync/_nvl)` (`dsl_destroy.c:636/91/570/602`), `dsl_dataset_get_snapname/snap_lookup/snap_remove` (`dsl_dataset.c:506/538/556`) | absent | `oxidefs/crates/oxidefs-zfs/src/dsl/dataset.rs` (+ new `dsl/snapshot.rs` if preferred; re-export from `dsl/mod.rs`) | all of S01–S03 |
 | D5 | Clone destroy path + deadlist clone — `remove_clones_key` (`dsl_destroy.c:250`), `clone_destroy_assert` (`:821`), `async_clone_destroy` (`:846`), `dsl_deadlist_clone` (`dsl_deadlist.c:711`) | deferred to K5 in `PLAN_LAYER_07_dsl.md` §3; not started | `oxidefs/crates/oxidefs-zfs/src/dsl/{pool.rs (split out destroy), deadlist.rs}` | clone/origin destroy interplay; space attribution on origin destroy |
 | D6 | Snapshot name resolution (`@tag`) in the pool | `DslPool::dataset_by_name` is datasets-only (`dsl/pool.rs`) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool.rs` | hold/release/clone/destroy by snapshot name (S01/S02) |
-| D7 | Engine + control-plane routing of snapshot/clone/promote | ✅ done (D7.2): `Pool::snapshot/clone/promote` verbs existed (2.5.1); control-plane `dataset_snapshot`/`dataset_clone`/`dataset_snapshot_list` now drive `engine::Pool` via injected `FuseContext::with_engine_root`, data-model fallback kept | `oxidefs/crates/oxidefs-fuse/src/{engine.rs, control.rs}` | CLI verbs reach the engine at all |
+| D7 | Engine + control-plane routing of snapshot/clone/promote | ✅ done (D7.2): `Pool::snapshot/clone/promote` verbs existed (2.5.1); control-plane `dataset_snapshot`/`dataset_clone`/`dataset_snapshot_list` now drive `engine::Pool` via injected `FuseContext::with_engine_root`, data-model fallback kept | `oxidefs/crates/oxidefs-server/src/{engine.rs, control.rs}` | CLI verbs reach the engine at all |
 | D8 | `ofs promote` CLI verb + `@tag`/`@*` destroy names | `promote` missing; destroy dataset-only (`commands/ofs/src/main.rs`) | `oxidefs/commands/ofs/src/main.rs` (+ control routing, D7) | S02 gate (`promote`), S03 gate (wildcard) |
 | D9 | **K8a — MOS persistence** (`PLAN_K8.md` §2): OpenZFS reads an OxideFS pool | ✅ done (K8a: ZFS-format MOS + `ub_rootbp` **NON-HOLE** — `mos_dump.py` shows the obj-0 meta dnode, `label_compare.py --compare-rootbp` clean, `gate3.sh` DISCOVERED bar PASS) | `PLAN_K8.md` §2 (SPA/MOS layer) — **external to K5**, K5 does not implement it | the **OpenZFS-reads-OxideFS half** of S01–S03 interop (`gate3.sh G3_IMPORT=1`) |
 | D10 | Bookmarks — `dsl_bookmark.c` | deferred to **K6** (`PLAN_LAYER_07_dsl.md` §3); the `ds_phys` fields + callback slots already exist in `dsl/abi.rs` / `dsl/dataset.rs` as no-op seams | n/a for K5 — `dsl/dataset.rs` (only if a K6 pull-forward is ever requested) | nothing for K5; K6 send/recv anchors. Keep the seams open (see §2.4.3) |
@@ -343,6 +343,17 @@ are the documented K8a SKIPs. The remaining §3 partials (D1/D2 DSL wiring,
 D5 `async_clone_destroy`, D16 true defer) are documented MVP deviations (the
 copy model), not gate blockers — they activate when K8a forces the real MOS
 layout.
+
+**Fix (2026-10-15, `260fe5f`): the large-write 'Corrupt' regression.**
+`assemble_data_root`'s objset-root re-read used a **zero blkptr** (checksum
+`Inherit`), so it verified the computed digest against the zero digest and
+failed `BadChecksum` on **every ARC miss** — the commit only worked while the
+same-process `open_dataset_objset` cache entry survived, and a large write
+enough to evict the 4 KiB root buffer turned the commit into a spurious
+`Error::Corrupt`. Now the root is re-read under the dataset's **current
+`ds_bp`** (the checksum the block was last written with; `Corrupt` on a hole
+`ds_bp`). Pinned by `a_to_b_write_path_re_reads_the_root_on_arc_miss` (forces
+the ARC miss on the root re-read; fails `Corrupt` on the zero-blkptr code).
 
 **Gate — K5 is done when ALL of the following hold:**
 1. **S01–S03** (test IDs in `PLAN_integration_test_harness.md`) green **both backends

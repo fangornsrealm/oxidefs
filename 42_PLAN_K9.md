@@ -23,6 +23,16 @@
 > `import_seeds_next_id_from_holes`). Only G2's in-session re-validation and
 > the deferred G5 notes remain.** `cargo test -p oxidefs-zfs --lib` green.
 > k4 matrix: see §4.
+>
+> **Status (2026-10-15): G3 (A→B write) is now ✅ DONE end-to-end** — the
+> embedded-block branch, G3.1 dnode-array write-back, G3.2 free/destroy in C
+> form, and **G3.3 data-plane wiring** (I1–I3 C znode read/write translation +
+> `oxidefs_server::engine::zpl_mount_in_pool` / `ofs fs` routing —
+> `98_PLAN_K9_G3_3_data_plane.md`) are all landed, and **B→A C-read interop is
+> green** on a live oxide-origin pool (`zpool import` → `ls`/`stat`/`open` /
+> `md5sum` byte-exact, `zdb -vv` clean; `52a34b3`/`c1ad163`/`260fe5f`). Only
+> the **supervised live run of the k4 A→B gate** (`k4_matrix.sh`, recipe
+> implemented; hazardous) and the deferred G5 notes remain.**
 
 **Phase goal / scope**
 - Make OxideFS's **space accounting and id allocation** a genuine C-compatible
@@ -252,7 +262,7 @@ open gap.** Verified against the tree (not assumed):
   reuses C's offsets; the space allocator is seeded from C's `metaslab_array`.
   So `ofs create a2b/data2` lands C-visible (the milestone's live recipe).
 - **Data-plane write (A→B) is the gap.** The ZPL data plane (`ofs fs write` →
-  `oxidefs_fuse::engine::zpl_mount`) operates on a **standalone ZPL vdev**
+  `oxidefs_server::engine::zpl_mount`) operates on a **standalone ZPL vdev**
   (`<root>/fs/<name>.vdev`, `zpl_vdev_path`), *not* on a dataset within the
   pool vdev. On an imported C pool there is no standalone ZPL vdev — the
   dataset's data lives in the **C pool vdev** (C's packed dnode arrays). There
@@ -327,6 +337,20 @@ reboot-expected on a wedge (D-state zpool ignores SIGKILL) — always bound them
 K8a (B→A: OpenZFS reads an OxideFS pool) is **done** (P0.6) and independent of
 G3 — do not re-scope it.
 
+**Status (2026-10-15): G3.1 + G3.2 + G3.3 are all landed; the A→B *data* half
+is closed and B→A C-read interop is green.** The ordered plan above is complete:
+**G3.1** dnode-array write-back (`assemble_data_root`, `f4ce061`); **G3.2**
+object-free + dataset-destroy in C form (`74d2343`); **G3.3** data-plane wiring —
+the C-layout znode read/write translation (I1–I3, `98_PLAN_K9_G3_3_data_plane.md`)
++ the `oxidefs_server::engine::zpl_mount_in_pool` / `ofs fs` front-end routing
+(Test B: oxide writes are C-visible after reimport, `419666c`). The C-layout
+write path is now proven **C-visible end-to-end** on a live B→A (oxide-origin)
+pool — `zpool import` → `ls`/`stat`/`open`/`md5sum` byte-exact, `zdb -vv` clean
+— after the `zn_gen`/`dn_type` (`52a34b3`), `assemble_data_root` fill
+(`c1ad163`), and large-write 'Corrupt' (`260fe5f`) fixes. What remains is the
+**supervised live run of the k4 A→B gate** (`tests/parity/k4_matrix.sh`, recipe
+implemented; hazardous — reboot-expected on a wedge).
+
 ### 3.8 G1 (P0, bug) — B→A destroy-after-C-destroy — ✅ DONE (2026-09-23)
 **Repro (verified 2026-09-23, `/tmp/diag_d2`):** oxide `create` → C `import` →
 C `zpool destroy -f` → oxide `opool destroy` ⇒
@@ -359,7 +383,7 @@ misleading "not found". This was 3 of the 9 matrix FAILs (one per B→A case).
    "cannot import 'x': no such pool available").
 **Tests added:** `spa::tests::destroyed_labels_are_never_importable` (import
 refused with/without force; scan empty) and
-`oxidefs_fuse::spa_engine::tests::destroy_after_c_destroy_is_idempotent`
+`oxidefs_server::spa_engine::tests::destroy_after_c_destroy_is_idempotent`
 (open refused, scan empty, destroy idempotent, labels wiped, re-create works).
 **Verified live (2026-09-23, `/tmp/g1repro`):** oxide `create g1` → C
 `zpool import -d … g1` (ONLINE) → C `zpool destroy -f g1` → **oxide `opool

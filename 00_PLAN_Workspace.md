@@ -114,7 +114,7 @@ python3 -c "import json; [json.load(open(f'data/{f}')) for f in ['struct-childre
 | 1C.3 | `SafeVdev` — wraps `Vdev`, children as `Vec<Arc<SafeVdev>>` | ✅ | leaf vs. mirror children |
 | 1C.4 | `SafeDataset` — wraps `Dataset` | ✅ | 19 tests pass |
 
-### 1D. `oxidefs-fuse` (FUSE bridge — stub)
+### 1D. `oxidefs-fuse` (FUSE bridge)
 
 | # | Job | Status | Completion criteria |
 |---|-----|--------|---------------------|
@@ -195,7 +195,7 @@ cargo test --workspace   # all green, new struct tests present
 
 ## Phase 3 — FUSE userspace bridge  ✅ DONE
 
-> Goal: implement `oxidefs-fuse::run()` and `dispatch_control()` so that
+> Goal: implement `oxidefs-fuse::run()` and `oxidefs-server::control::dispatch_control()` so that
 > `opool` and `ofs` commands are actually executed (not just emitted as
 > `CommandDescriptor` JSON) through a FUSE-mounted filesystem.
 
@@ -233,11 +233,11 @@ cargo test --workspace   # all green, new struct tests present
 
 > **Status:** The `--mount` routing is implemented in both CLIs: each command
 > builds its `CommandDescriptor`, normalises the payload via
-> `oxidefs_fuse::control::normalize_payload`, and dispatches through
-> `oxidefs_fuse::control::dispatch_control` against a `FuseContext`.
+> `oxidefs_server::control::normalize_payload`, and dispatches through
+> `oxidefs_server::control::dispatch_control` against a `FuseContext`.
 > The full kernel-mount e2e (`fusermount` + a real mountpoint) requires a
 > compatible FUSE-2.0 kernel environment; the dispatch code path it exercises
-> is covered by the `oxidefs-fuse` unit/integration tests (147 passing).
+> is covered by the `oxidefs-fuse` + `oxidefs-server` unit/integration tests (147 passing).
 | 3.13 | Without `--mount`, CLIs still emit `CommandDescriptor` JSON (backward-compatible, scriptable) | Existing 10+8 CLI tests still pass unchanged |
 
 **Phase 3 exit gate:**
