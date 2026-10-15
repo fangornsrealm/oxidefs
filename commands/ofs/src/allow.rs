@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 
 use oxidefs_core::{Error, Txg};
-use oxidefs_fuse::engine::{default_root, error_message, whokey, DelegEntry, Pool};
+use oxidefs_server::engine::{default_root, error_message, whokey, DelegEntry, Pool};
 
 /// The two verbs (C `zfs_do_allow` / `zfs_do_unallow`).
 #[derive(Clone, Copy, PartialEq, Eq)]

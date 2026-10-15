@@ -24,13 +24,14 @@
 //! negative-errno result code plus an optional encoded reply payload
 //! (`Stat` / `Statfs` / `OpenReply` / raw data bytes).
 
+use oxidefs_kernel::errno;
 use oxidefs_kernel::sync::Arc;
 
 use oxidefs_core::dataset::{Dataset, DatasetType};
 use oxidefs_core::{DatasetId, Error, OxideResult};
 use oxidefs_safe::SafeDataset;
+use oxidefs_server::context::{FileId, FuseContext};
 
-use crate::context::{FileId, FuseContext};
 use crate::protocol::{self, InMessage, Message};
 
 /// Inode number assigned to the pool root directory.
@@ -339,13 +340,13 @@ pub fn dispatch(ctx: &FuseContext, msg: &InMessage) -> DataReply {
     // caller of `FuseContext::abort`).
     if ctx.is_aborted() {
         ctx.record_error();
-        return DataReply::err(libc::EIO);
+        return DataReply::err(errno::EIO);
     }
 
     match &msg.payload {
         Some(Message::Init(init)) => {
             if init.major < protocol::FUSE_KERNEL_VERSION {
-                return DataReply::err(libc::EPROTONOSUPPORT);
+                return DataReply::err(errno::EPROTONOSUPPORT);
             }
             let reply = protocol::InitReply {
                 major: protocol::FUSE_KERNEL_VERSION,
@@ -428,7 +429,7 @@ pub fn dispatch(ctx: &FuseContext, msg: &InMessage) -> DataReply {
         Some(Message::Mkdir(_)) => {
             let name = match msg.name.as_deref() {
                 Some(n) => n,
-                None => return DataReply::err(libc::EINVAL),
+                None => return DataReply::err(errno::EINVAL),
             };
             match mkdir(ctx, name, 0o040_755) {
                 Ok(()) => DataReply::ok(),
@@ -439,7 +440,7 @@ pub fn dispatch(ctx: &FuseContext, msg: &InMessage) -> DataReply {
         Some(Message::Unlink) => {
             let name = match msg.name.as_deref() {
                 Some(n) => n,
-                None => return DataReply::err(libc::EINVAL),
+                None => return DataReply::err(errno::EINVAL),
             };
             match unlink(ctx, name) {
                 Ok(()) => DataReply::ok(),
@@ -450,7 +451,7 @@ pub fn dispatch(ctx: &FuseContext, msg: &InMessage) -> DataReply {
         Some(Message::Rmdir) => {
             let name = match msg.name.as_deref() {
                 Some(n) => n,
-                None => return DataReply::err(libc::EINVAL),
+                None => return DataReply::err(errno::EINVAL),
             };
             match rmdir(ctx, name) {
                 Ok(()) => DataReply::ok(),
@@ -461,7 +462,7 @@ pub fn dispatch(ctx: &FuseContext, msg: &InMessage) -> DataReply {
         Some(Message::Rename) => {
             let old = match msg.name.as_deref() {
                 Some(n) => n,
-                None => return DataReply::err(libc::EINVAL),
+                None => return DataReply::err(errno::EINVAL),
             };
             // The MVP parser only retains the old name; use it as both
             // for the no-op validation path.
@@ -478,11 +479,11 @@ pub fn dispatch(ctx: &FuseContext, msg: &InMessage) -> DataReply {
         Some(Message::Mknod)
         | Some(Message::Getxattr(_))
         | Some(Message::Setxattr(_))
-        | Some(Message::Ioctl(_)) => DataReply::err(libc::ENOSYS),
+        | Some(Message::Ioctl(_)) => DataReply::err(errno::ENOSYS),
 
-        Some(Message::Unknown { .. }) => DataReply::err(libc::ENOSYS),
+        Some(Message::Unknown { .. }) => DataReply::err(errno::ENOSYS),
 
-        None => DataReply::err(libc::EINVAL),
+        None => DataReply::err(errno::EINVAL),
     }
 }
 
@@ -555,8 +556,8 @@ mod tests {
 
     #[test]
     fn data_reply_err_is_negative() {
-        let r = DataReply::err(libc::ENOENT);
-        assert_eq!(r.err, -libc::ENOENT);
+        let r = DataReply::err(errno::ENOENT);
+        assert_eq!(r.err, -errno::ENOENT);
         assert!(r.payload.is_empty());
     }
 
@@ -970,7 +971,11 @@ mod tests {
             raw_payload: Vec::new(),
         };
         let r = dispatch(&ctx, &msg);
-        assert_eq!(r.err, -(libc::EIO as i32), "aborted daemon must answer EIO");
+        assert_eq!(
+            r.err,
+            -(errno::EIO as i32),
+            "aborted daemon must answer EIO"
+        );
         assert!(r.payload.is_empty());
     }
 
@@ -1015,7 +1020,7 @@ mod tests {
         };
         let r = dispatch(&ctx, &msg);
         assert!(r.err < 0, "root setattr(size) must fail");
-        assert_eq!(r.err, -libc::EROFS);
+        assert_eq!(r.err, -errno::EROFS);
     }
 
     #[test]
@@ -1036,7 +1041,7 @@ mod tests {
         };
         let r = dispatch(&ctx, &msg);
         assert!(r.err < 0);
-        assert_eq!(r.err, -libc::ENOSYS);
+        assert_eq!(r.err, -errno::ENOSYS);
     }
 
     #[test]
@@ -1246,13 +1251,13 @@ mod tests {
     #[test]
     fn encode_reply_error_code() {
         let mut out = vec![0u8; protocol::OUT_HEADER_SIZE];
-        let result = protocol::encode_reply(&mut out, 7, -libc::ENOENT, &[]);
+        let result = protocol::encode_reply(&mut out, 7, -errno::ENOENT, &[]);
         match result {
             protocol::OxideResultEncoded::Ok(len) => {
                 assert_eq!(len, protocol::OUT_HEADER_SIZE);
                 // Read back the error field.
                 let err = i32::from_ne_bytes(out[4..8].try_into().unwrap());
-                assert_eq!(err, -libc::ENOENT);
+                assert_eq!(err, -errno::ENOENT);
                 let unique = u64::from_ne_bytes(out[8..16].try_into().unwrap());
                 assert_eq!(unique, 7);
             }

@@ -28,7 +28,7 @@
 
 use oxidefs_core::format::{zfs_nicenum, zfs_nicenum_bytes};
 use oxidefs_core::Txg;
-use oxidefs_fuse::engine::{PropertyRow, Zfs};
+use oxidefs_server::engine::{PropertyRow, Zfs};
 
 use super::{mount_dataset, parse_size};
 
@@ -217,7 +217,7 @@ pub fn run_set(dataset: &str, prop: &str, raw: &str) -> anyhow::Result<()> {
         Err(e) => {
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("set property for", dataset, &e)
+                oxidefs_server::engine::error_message("set property for", dataset, &e)
             );
             std::process::exit(1);
         }
@@ -286,8 +286,8 @@ pub fn quota_row(name: &str, prop: &str) -> PropertyRow {
 /// The `zfs get` open — must not exit the process: a failure is C's
 /// `-`/`-` render, not an error line.
 fn try_mount(dataset: &str) -> Option<Zfs> {
-    let root = oxidefs_fuse::engine::default_root();
-    oxidefs_fuse::engine::zpl_mount(&root, dataset, TXG).ok()
+    let root = oxidefs_server::engine::default_root();
+    oxidefs_server::engine::zpl_mount(&root, dataset, TXG).ok()
 }
 
 #[cfg(test)]

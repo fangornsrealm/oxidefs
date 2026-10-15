@@ -14,7 +14,7 @@ path = "src/main.rs"
 # Internal crates
 oxidefs-core.workspace = true
 oxidefs-ioctl.workspace = true
-oxidefs-fuse.workspace = true
+oxidefs-server.workspace = true
 oxidefs-user.workspace = true
 
 # External dependencies

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use oxidefs_core::Txg;
-use oxidefs_fuse::engine::{self, Pool, ResumeToken};
+use oxidefs_server::engine::{self, Pool, ResumeToken};
 
 const EXE: &str = env!("CARGO_BIN_EXE_ofs");
 const VDEV_SIZE: u64 = 8 << 20;

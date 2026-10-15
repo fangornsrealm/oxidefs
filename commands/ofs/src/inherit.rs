@@ -41,7 +41,7 @@
 //! clap.
 
 use oxidefs_core::Txg;
-use oxidefs_fuse::engine::{
+use oxidefs_server::engine::{
     dataset_rows, default_root, prop_desc, prop_valid_for_type, user_prop_valid, Pool,
     PROP_TYPE_FS, PROP_TYPE_SNAP, PROP_TYPE_VOL,
 };

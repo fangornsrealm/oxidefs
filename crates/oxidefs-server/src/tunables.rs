@@ -1,4 +1,4 @@
-//! # oxidefs-fuse tunables — std in-memory `TunableProvider`
+//! # oxidefs-server tunables — std in-memory `TunableProvider`
 //!
 //! PHASE 1.4 / PHASE 6 deliverable (50_PLAN_KMOD_TUNABLES.md): a
 //! `std`-backed, in-memory [`TunableProvider`] for the FUSE daemon and the

@@ -46,7 +46,7 @@ pub fn run(
     // and (without `-R`) a non-empty dataset are all refused with the
     // OpenZFS wording (EPEM / EBUSY).
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
         let pool_name = name.split('/').next().unwrap_or(name);
         // D16 (C `destroy -d` sets `type = ZFS_TYPE_SNAPSHOT`): a name
         // without `@` is refused BEFORE any pool open (probed: the message
@@ -57,9 +57,9 @@ pub fn run(
         }
         // C-compatible SPA pools (spa_pools.json) route through the
         // Spa/DslPool path, matching `ofs create`.
-        if oxidefs_fuse::spa_engine::spa_pool_registered(&root, pool_name) {
+        if oxidefs_server::spa_engine::spa_pool_registered(&root, pool_name) {
             let res =
-                oxidefs_fuse::spa_engine::SpaPool::open(&root, pool_name).and_then(|mut pool| {
+                oxidefs_server::spa_engine::SpaPool::open(&root, pool_name).and_then(|mut pool| {
                     pool.spa
                         .destroy_dataset(name, recursive || force, defer)
                         .and_then(|_| {
@@ -73,7 +73,7 @@ pub fn run(
             if let Err(e) = res {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("destroy", name, &e)
+                    oxidefs_server::engine::error_message("destroy", name, &e)
                 );
                 std::process::exit(1);
             }
@@ -89,7 +89,7 @@ pub fn run(
         // wildcard).  The clone gate wins over the hold gate (probed).
         if name.contains('@') {
             let (head, spec) = name.rsplit_once('@').expect("checked above");
-            let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
                 Ok(p) => p,
                 Err(_) => {
                     eprintln!("cannot open '{head}': dataset does not exist");
@@ -131,7 +131,7 @@ pub fn run(
                             if let Err(e) = pool.destroy_dataset(c, Txg::MINIMUM, true, false) {
                                 eprintln!(
                                     "{}",
-                                    oxidefs_fuse::engine::error_message("destroy", c, &e)
+                                    oxidefs_server::engine::error_message("destroy", c, &e)
                                 );
                                 std::process::exit(1);
                             }
@@ -165,7 +165,7 @@ pub fn run(
                 if let Err(e) = pool.destroy_dataset(&snap, Txg::MINIMUM, false, defer) {
                     eprintln!(
                         "{}",
-                        oxidefs_fuse::engine::error_message("destroy", &snap, &e)
+                        oxidefs_server::engine::error_message("destroy", &snap, &e)
                     );
                     std::process::exit(1);
                 }
@@ -176,12 +176,12 @@ pub fn run(
             return Ok(());
         }
 
-        let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
             Ok(pool) => pool,
             Err(e) => {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("destroy", name, &e)
+                    oxidefs_server::engine::error_message("destroy", name, &e)
                 );
                 std::process::exit(1);
             }
@@ -230,7 +230,7 @@ pub fn run(
                      use '-r' to destroy the following datasets:\n{list}"
                 )
             } else {
-                oxidefs_fuse::engine::error_message("destroy", name, &e)
+                oxidefs_server::engine::error_message("destroy", name, &e)
             };
             eprintln!("{msg}");
             std::process::exit(1);

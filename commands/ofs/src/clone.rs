@@ -27,8 +27,8 @@ pub fn run(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Resu
             std::process::exit(1);
         }
         let origin_pool = origin.split('/').next().unwrap_or(origin);
-        let root = oxidefs_fuse::engine::default_root();
-        let mut pool = match oxidefs_fuse::engine::Pool::open(&root, origin_pool, Txg::MINIMUM) {
+        let root = oxidefs_server::engine::default_root();
+        let mut pool = match oxidefs_server::engine::Pool::open(&root, origin_pool, Txg::MINIMUM) {
             Ok(p) => p,
             Err(_) => {
                 eprintln!("cannot open '{origin}': dataset does not exist");
@@ -62,7 +62,7 @@ pub fn run(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Resu
                 Error::DatasetNotFound | Error::NotFound => {
                     format!("cannot create '{clone}': parent does not exist")
                 }
-                _ => oxidefs_fuse::engine::error_message("clone", clone, &e),
+                _ => oxidefs_server::engine::error_message("clone", clone, &e),
             };
             eprintln!("{msg}");
             std::process::exit(1);

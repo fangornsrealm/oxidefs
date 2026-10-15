@@ -12,7 +12,7 @@
 
 use anyhow::Result;
 use oxidefs_core::{Error, Txg};
-use oxidefs_fuse::engine::{
+use oxidefs_server::engine::{
     prop_desc, prop_is_derived, user_prop_too_long, user_prop_valid, DslPropKind, DslPropValue,
 };
 
@@ -163,8 +163,8 @@ pub fn run(args: &SetArgs) -> Result<()> {
     // no-op.
     if args.prop == "quota" || args.prop == "refquota" {
         if let DslPropValue::Int(value) = &value {
-            if let Ok(zfs) = oxidefs_fuse::engine::zpl_mount(
-                &oxidefs_fuse::engine::default_root(),
+            if let Ok(zfs) = oxidefs_server::engine::zpl_mount(
+                &oxidefs_server::engine::default_root(),
                 &args.dataset,
                 Txg::MINIMUM,
             ) {
@@ -206,8 +206,8 @@ pub fn run(args: &SetArgs) -> Result<()> {
     // quota=`): a dataset with no ZPL vdev (a raw volume) carries the DSL
     // record only, exactly as C, so a failed mount is a no-op, not an error.
     if let Some(limit) = quota_limit {
-        if let Ok(mut zfs) = oxidefs_fuse::engine::zpl_mount(
-            &oxidefs_fuse::engine::default_root(),
+        if let Ok(mut zfs) = oxidefs_server::engine::zpl_mount(
+            &oxidefs_server::engine::default_root(),
             &args.dataset,
             Txg::MINIMUM,
         ) {
@@ -240,7 +240,7 @@ fn set_error(dataset: &str, prop: &str, raw: &str, err: &Error) -> (i32, String)
         ),
         other => (
             1,
-            oxidefs_fuse::engine::error_message("set property for", dataset, &other),
+            oxidefs_server::engine::error_message("set property for", dataset, &other),
         ),
     }
 }

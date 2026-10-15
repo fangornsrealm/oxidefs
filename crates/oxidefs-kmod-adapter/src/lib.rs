@@ -20,7 +20,7 @@
 //!   `no_std`-clean, `Send + Sync`, and OS-abstracted behind [`oxidefs_kernel`].
 //!   This crate *drives* it — it does not reimplement it (see §2.0 "Reuse vs.
 //!   port").
-//! - **Is not** the `std` FUSE front-end. [`oxidefs_fuse`]'s `control.rs` /
+//! - **Is not** the `std` server core. [`oxidefs_server`]'s `control.rs` /
 //!   `engine.rs` are the `std` (JSON-registry, `serde_json`) reference that this
 //!   adapter mirrors against the *engine's* persisted state rather than the
 //!   `oxidefs-safe` shadow model (§2.0: do not port the shadow).

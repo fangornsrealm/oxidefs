@@ -42,7 +42,7 @@ use std::collections::HashSet;
 
 use anyhow::{bail, Result};
 use oxidefs_core::Txg;
-use oxidefs_fuse::engine::Pool;
+use oxidefs_server::engine::Pool;
 
 use crate::common::engine_mode;
 
@@ -301,7 +301,7 @@ pub fn require_engine_mode(cmd: &str) {
 /// does not exist` wording (exit 1, `verb` = `get` / `set property for`);
 /// other open failures get the engine's verb-aware wording.
 pub fn open_pool(dataset: &str, verb: &str) -> Pool {
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     // A pool-root snapshot (`pool@tag`) has no `/`, so the `@`-tag is
     // stripped too (the pool is the snapshot's head).
     let pool_name = dataset
@@ -311,10 +311,10 @@ pub fn open_pool(dataset: &str, verb: &str) -> Pool {
         .split('@')
         .next()
         .unwrap_or(dataset);
-    match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(pool) => pool,
         Err(e) => {
-            eprintln!("{}", oxidefs_fuse::engine::error_message(verb, dataset, &e));
+            eprintln!("{}", oxidefs_server::engine::error_message(verb, dataset, &e));
             std::process::exit(1);
         }
     }
@@ -334,14 +334,14 @@ pub fn cannot_open(dataset: &str) -> (i32, String) {
 /// ZPL-side commands — `userspace` / `groupspace` / the `get` / `set`
 /// quota family): a missing dataset is the C `cannot open '…': dataset
 /// does not exist` wording (exit 1).
-pub fn mount_dataset(dataset: &str) -> oxidefs_fuse::engine::Zfs {
-    let root = oxidefs_fuse::engine::default_root();
-    match oxidefs_fuse::engine::zpl_mount(&root, dataset, Txg::MINIMUM) {
+pub fn mount_dataset(dataset: &str) -> oxidefs_server::engine::Zfs {
+    let root = oxidefs_server::engine::default_root();
+    match oxidefs_server::engine::zpl_mount(&root, dataset, Txg::MINIMUM) {
         Ok(zfs) => zfs,
         Err(e) => {
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("open", dataset, &e)
+                oxidefs_server::engine::error_message("open", dataset, &e)
             );
             std::process::exit(1);
         }

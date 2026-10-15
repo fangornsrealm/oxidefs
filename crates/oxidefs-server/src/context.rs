@@ -235,8 +235,8 @@ impl FuseContext {
     ///
     /// - records `reason` (first call wins),
     /// - emits a conclusive `log::error!` with the reason, and
-    /// - flips the `aborted` flag; from that moment on, [`dispatch`](
-    ///   crate::data::dispatch) rejects **every** request with `EIO` —
+    /// - flips the `aborted` flag; from that moment on, the front-end's
+    ///   `dispatch` rejects **every** request with `EIO` —
     ///   no further mutation of any pool is possible through this context.
     ///
     /// The flag is sticky: once aborted, the context stays aborted.
@@ -252,7 +252,7 @@ impl FuseContext {
         self.aborted.store(true, Ordering::SeqCst);
         let reason = self.fatal_reason().unwrap_or_default();
         log::error!(
-            "oxidefs_fuse: FATAL — aborting daemon: {reason}; \
+            "oxidefs: FATAL — aborting daemon: {reason}; \
              all subsequent I/O will be rejected with EIO"
         );
     }
@@ -285,7 +285,7 @@ impl FuseContext {
         for pool in &pools {
             if let Err(e) = pool.freeze() {
                 log::error!(
-                    "oxidefs_fuse: FATAL — could not freeze pool '{}': {e} (daemon is still aborted)",
+                    "oxidefs: FATAL — could not freeze pool '{}': {e} (daemon is still aborted)",
                     pool.name()
                 );
             }

@@ -45,19 +45,19 @@ pub fn fs_error_detail(e: &Error) -> String {
 /// A→B) surface first, then falls back to the **standalone** vdev surface
 /// (the B→A `zfsfs` layout, `<root>/fs/<name>.vdev`). A slashless name goes
 /// straight to the standalone surface.
-fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::ZplMount {
-    let root = oxidefs_fuse::engine::default_root();
+fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
+    let root = oxidefs_server::engine::default_root();
     let txg = Txg::MINIMUM;
     let in_pool = dataset.contains('/');
     let mount = if in_pool {
-        oxidefs_fuse::engine::zpl_mount_in_pool(&root, dataset, txg).or_else(|e_inpool| {
-            oxidefs_fuse::engine::zpl_mount(&root, dataset, txg)
-                .map(oxidefs_fuse::engine::ZplMount::Standalone)
+        oxidefs_server::engine::zpl_mount_in_pool(&root, dataset, txg).or_else(|e_inpool| {
+            oxidefs_server::engine::zpl_mount(&root, dataset, txg)
+                .map(oxidefs_server::engine::ZplMount::Standalone)
                 .map_err(|e_standalone| (e_inpool, e_standalone))
         })
     } else {
-        oxidefs_fuse::engine::zpl_mount(&root, dataset, txg)
-            .map(oxidefs_fuse::engine::ZplMount::Standalone)
+        oxidefs_server::engine::zpl_mount(&root, dataset, txg)
+            .map(oxidefs_server::engine::ZplMount::Standalone)
             .map_err(|e| (e.clone(), e))
     };
     match mount {
@@ -70,7 +70,7 @@ fn fs_mount(dataset: &str) -> oxidefs_fuse::engine::ZplMount {
             let e = if in_pool { &e_inpool } else { &e_standalone };
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("open", dataset, e)
+                oxidefs_server::engine::error_message("open", dataset, e)
             );
             std::process::exit(1);
         }
@@ -85,7 +85,7 @@ fn fs_run(
     op: &str,
     dataset: &str,
     path: &str,
-    f: impl FnOnce(&mut oxidefs_fuse::engine::Zfs) -> OxideResult<()>,
+    f: impl FnOnce(&mut oxidefs_server::engine::Zfs) -> OxideResult<()>,
 ) {
     let mut mount = fs_mount(dataset);
     let res = f(mount.deref_mut());
@@ -111,16 +111,16 @@ pub fn run(op: &FsOp) -> Result<()> {
         std::process::exit(1);
     }
     let txg = Txg::MINIMUM;
-    let now = oxidefs_fuse::engine::FIXED_NOW;
+    let now = oxidefs_server::engine::FIXED_NOW;
     match op {
         FsOp::Format { dataset, size } => {
             validate_dataset_name(dataset)?;
             let size = parse_volume_size(size)?;
-            let root = oxidefs_fuse::engine::default_root();
-            if let Err(e) = oxidefs_fuse::engine::zpl_create(&root, dataset, size, txg) {
+            let root = oxidefs_server::engine::default_root();
+            if let Err(e) = oxidefs_server::engine::zpl_create(&root, dataset, size, txg) {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("create", dataset, &e)
+                    oxidefs_server::engine::error_message("create", dataset, &e)
                 );
                 std::process::exit(1);
             }
@@ -130,7 +130,7 @@ pub fn run(op: &FsOp) -> Result<()> {
         FsOp::Create { dataset, path } => {
             fs_run("create", dataset, path, |zfs| {
                 let (parent, leaf) = split_path(path);
-                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                let parent_zoid = oxidefs_server::engine::resolve_path(zfs, parent, txg)?;
                 zfs.create(parent_zoid, leaf.as_bytes(), txg, now, 0, 0, 0o644)?;
                 Ok(())
             });
@@ -139,7 +139,7 @@ pub fn run(op: &FsOp) -> Result<()> {
         FsOp::Mkdir { dataset, path } => {
             fs_run("mkdir", dataset, path, |zfs| {
                 let (parent, leaf) = split_path(path);
-                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                let parent_zoid = oxidefs_server::engine::resolve_path(zfs, parent, txg)?;
                 zfs.mkdir(parent_zoid, leaf.as_bytes(), txg, now, 0, 0, 0o755)?;
                 Ok(())
             });
@@ -160,7 +160,7 @@ pub fn run(op: &FsOp) -> Result<()> {
                 _ => bail!("write requires exactly one of --data or --file"),
             };
             fs_run("write", dataset, path, |zfs| {
-                let zoid = oxidefs_fuse::engine::resolve_path(zfs, path, txg)?;
+                let zoid = oxidefs_server::engine::resolve_path(zfs, path, txg)?;
                 zfs.write(zoid, *offset, &payload, txg, now)?;
                 Ok(())
             });
@@ -174,7 +174,7 @@ pub fn run(op: &FsOp) -> Result<()> {
         } => {
             let zfs = fs_mount(dataset);
             let data = (|| -> OxideResult<Vec<u8>> {
-                let zoid = oxidefs_fuse::engine::resolve_path(&zfs, path, txg)?;
+                let zoid = oxidefs_server::engine::resolve_path(&zfs, path, txg)?;
                 let size = zfs.getattr(zoid, txg)?.st_size;
                 let len = len.unwrap_or_else(|| size.saturating_sub(*offset));
                 zfs.read(zoid, *offset, len, txg)
@@ -193,7 +193,7 @@ pub fn run(op: &FsOp) -> Result<()> {
         FsOp::Rm { dataset, path } => {
             fs_run("remove", dataset, path, |zfs| {
                 let (parent, leaf) = split_path(path);
-                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                let parent_zoid = oxidefs_server::engine::resolve_path(zfs, parent, txg)?;
                 zfs.unlink(parent_zoid, leaf.as_bytes(), txg)
             });
             Ok(())
@@ -201,7 +201,7 @@ pub fn run(op: &FsOp) -> Result<()> {
         FsOp::Rmdir { dataset, path } => {
             fs_run("rmdir", dataset, path, |zfs| {
                 let (parent, leaf) = split_path(path);
-                let parent_zoid = oxidefs_fuse::engine::resolve_path(zfs, parent, txg)?;
+                let parent_zoid = oxidefs_server::engine::resolve_path(zfs, parent, txg)?;
                 zfs.rmdir(parent_zoid, leaf.as_bytes(), txg)
             });
             Ok(())
@@ -210,15 +210,15 @@ pub fn run(op: &FsOp) -> Result<()> {
             fs_run("rename", dataset, src, |zfs| {
                 let (sp, sl) = split_path(src);
                 let (dp, dl) = split_path(dst);
-                let src_zoid = oxidefs_fuse::engine::resolve_path(zfs, sp, txg)?;
-                let dst_zoid = oxidefs_fuse::engine::resolve_path(zfs, dp, txg)?;
+                let src_zoid = oxidefs_server::engine::resolve_path(zfs, sp, txg)?;
+                let dst_zoid = oxidefs_server::engine::resolve_path(zfs, dp, txg)?;
                 zfs.rename(src_zoid, sl.as_bytes(), dst_zoid, dl.as_bytes(), txg)
             });
             Ok(())
         }
         FsOp::Ls { dataset, path } => {
             let zfs = fs_mount(dataset);
-            let zoid = oxidefs_fuse::engine::resolve_path(&zfs, path, txg).unwrap_or_else(|e| {
+            let zoid = oxidefs_server::engine::resolve_path(&zfs, path, txg).unwrap_or_else(|e| {
                 eprintln!("cannot ls '{path}': {}", fs_error_detail(&e));
                 std::process::exit(1);
             });
@@ -234,7 +234,7 @@ pub fn run(op: &FsOp) -> Result<()> {
         }
         FsOp::Stat { dataset, path } => {
             let zfs = fs_mount(dataset);
-            let st = oxidefs_fuse::engine::resolve_path(&zfs, path, txg)
+            let st = oxidefs_server::engine::resolve_path(&zfs, path, txg)
                 .and_then(|zoid| zfs.getattr(zoid, txg))
                 .unwrap_or_else(|e| {
                     eprintln!("cannot stat '{path}': {}", fs_error_detail(&e));

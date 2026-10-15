@@ -11,6 +11,7 @@ members = [
     "crates/oxidefs-zstd",
     "crates/oxidefs-safe",
     "crates/oxidefs-fuse",
+    "crates/oxidefs-server",
     "crates/oxidefs-user",
     "commands/opool",
     "commands/ofs",
@@ -33,6 +34,7 @@ oxidefs-zfs = { path = "crates/oxidefs-zfs" }
 oxidefs-zstd = { path = "crates/oxidefs-zstd" }
 oxidefs-safe = { path = "crates/oxidefs-safe" }
 oxidefs-fuse = { path = "crates/oxidefs-fuse" }
+oxidefs-server = { path = "crates/oxidefs-server" }
 oxidefs-user = { path = "crates/oxidefs-user" }
 
 # External dependencies

@@ -2,7 +2,7 @@
 //! a receive-stream descriptor (wire-parity mode).
 //!
 //! Engine mode drives the real `zfs receive` (C `libzfs_sendrecv`'s receive
-//! path) over the engine's [`oxidefs_fuse::engine::Pool`].  The stream
+//! path) over the engine's [`oxidefs_server::engine::Pool`].  The stream
 //! comes from stdin (fd 0) unless `-i FILE` names a file; the resume token
 //! (a resumable stream received with `-s`) goes to stderr so stdout stays
 //! stream-only.
@@ -15,7 +15,7 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_RECEIVE};
 use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
 
 /// Engine mode: drive the real `zfs receive` (C `libzfs_sendrecv`'s
-/// receive path) over the engine's [`oxidefs_fuse::engine::Pool`].
+/// receive path) over the engine's [`oxidefs_server::engine::Pool`].
 ///
 /// rc 0 on success (with the resume token on stderr when the receive
 /// tracked one), rc 1 + C-parity text on failure.
@@ -28,7 +28,7 @@ fn receive_engine(
 ) {
     use std::os::fd::AsRawFd;
 
-    use oxidefs_fuse::engine::{Pool, RawFdIo};
+    use oxidefs_server::engine::{Pool, RawFdIo};
 
     // C `zfs receive` requires the target argument.
     let target = match target {
@@ -39,14 +39,14 @@ fn receive_engine(
         }
     };
 
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     let pool_name = target.split('/').next().unwrap_or(target);
     let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(p) => p,
         Err(e) => {
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("receive", target, &e)
+                oxidefs_server::engine::error_message("receive", target, &e)
             );
             std::process::exit(1);
         }
@@ -101,7 +101,7 @@ fn receive_engine(
             } else {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("receive", target, &e)
+                    oxidefs_server::engine::error_message("receive", target, &e)
                 );
             }
             std::process::exit(1);

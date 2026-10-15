@@ -62,7 +62,7 @@ pub(crate) fn cmd_status(
     // engine root.  Render every registered pool (the named one, or all of
     // them) exactly like `zpool status`.
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
         // The union of the K2 SPA registry and the Phase-2 file registry.
         let pools: Vec<String> = match name {
             Some(n) => {
@@ -71,8 +71,8 @@ pub(crate) fn cmd_status(
                 vec![n.to_string()]
             }
             None => {
-                let mut all: Vec<String> = oxidefs_fuse::spa_engine::spa_registered_pools(&root);
-                for p in oxidefs_fuse::engine::registered_pools(&root) {
+                let mut all: Vec<String> = oxidefs_server::spa_engine::spa_registered_pools(&root);
+                for p in oxidefs_server::engine::registered_pools(&root) {
                     if !all.contains(&p) {
                         all.push(p);
                     }
@@ -145,7 +145,7 @@ pub(crate) fn cmd_status(
 /// single `file` vdev (the backing vdev file) in the `ONLINE` state, no data
 /// errors — the shape `render_pool_status` (and C `zpool status`) expect.
 fn engine_pool_status(root: &Path, name: &str) -> OxideResult<PoolStatus> {
-    let pool = oxidefs_fuse::engine::Pool::open(root, name, Txg::MINIMUM)?;
+    let pool = oxidefs_server::engine::Pool::open(root, name, Txg::MINIMUM)?;
     let info = pool.info();
 
     let vdev_stats = {
@@ -182,7 +182,7 @@ fn engine_pool_status(root: &Path, name: &str) -> OxideResult<PoolStatus> {
 /// the K2 SPA engine and falling back to the Phase-2 file engine (the K4
 /// path).
 fn engine_status_for(root: &Path, name: &str) -> OxideResult<PoolStatus> {
-    if oxidefs_fuse::spa_engine::spa_pool_registered(root, name) {
+    if oxidefs_server::spa_engine::spa_pool_registered(root, name) {
         return spa_pool_status(root, name);
     }
     engine_pool_status(root, name)
@@ -191,7 +191,7 @@ fn engine_status_for(root: &Path, name: &str) -> OxideResult<PoolStatus> {
 /// Synthesise the `zpool status` nvlist for a K2 SPA-registered pool: the
 /// label config with the runtime surface layered on ([`SpaPool::status`]).
 pub(crate) fn spa_pool_status(root: &Path, name: &str) -> OxideResult<PoolStatus> {
-    let pool = oxidefs_fuse::spa_engine::SpaPool::open(root, name)?;
+    let pool = oxidefs_server::spa_engine::SpaPool::open(root, name)?;
     let config = pool.status();
     Ok(PoolStatus {
         name: name.to_string(),

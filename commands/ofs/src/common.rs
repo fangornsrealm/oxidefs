@@ -87,16 +87,16 @@ pub fn parse_volume_size(raw: &str) -> Result<u64> {
 
 /// Dispatch a command through the FUSE backend when `--mount` is active.
 ///
-/// Creates a fresh [`oxidefs_fuse::context::FuseContext`], normalises the CLI
-/// payload via [`oxidefs_fuse::control::normalize_payload`], dispatches the
-/// command through [`oxidefs_fuse::control::dispatch_control`], and prints
+/// Creates a fresh [`oxidefs_server::context::FuseContext`], normalises the CLI
+/// payload via [`oxidefs_server::control::normalize_payload`], dispatches the
+/// command through [`oxidefs_server::control::dispatch_control`], and prints
 /// the result (JSON or human-readable).
 pub fn dispatch_via_fuse(cmd: IocCmd, desc: &CommandDescriptor, json: bool) -> Result<()> {
-    let ctx = oxidefs_fuse::context::FuseContext::new();
+    let ctx = oxidefs_server::context::FuseContext::new();
     let payload_str = desc.payload.to_string();
     let normalized =
-        oxidefs_fuse::control::normalize_payload(cmd, &payload_str).unwrap_or(payload_str);
-    let result = oxidefs_fuse::control::dispatch_control(&ctx, cmd, &normalized)
+        oxidefs_server::control::normalize_payload(cmd, &payload_str).unwrap_or(payload_str);
+    let result = oxidefs_server::control::dispatch_control(&ctx, cmd, &normalized)
         .map_err(|e| anyhow::anyhow!("FUSE dispatch failed: {e}"))?;
     if json {
         let payload_val: serde_json::Value = serde_json::from_str(&result.payload)

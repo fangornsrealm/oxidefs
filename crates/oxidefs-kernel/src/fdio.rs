@@ -51,6 +51,9 @@ pub enum FdIoError {
     /// The operation was canceled by the user (e.g. `SIGINT` on send;
     /// kernel `io_cancel`).
     Canceled,
+    /// The connection was aborted by the peer or the OS (`ECONNABORTED`);
+    /// for streaming this is a clean disconnect.
+    ConnectionAborted,
     /// An I/O error with no backend-specific detail.
     Io,
     /// A fatal, non-retryable error with a backend message.
@@ -65,6 +68,7 @@ impl fmt::Display for FdIoError {
             Self::WouldBlock => write!(f, "operation would block"),
             Self::Interrupted => write!(f, "operation interrupted by signal"),
             Self::Canceled => write!(f, "operation canceled"),
+            Self::ConnectionAborted => write!(f, "connection aborted"),
             Self::Io => write!(f, "I/O error"),
             Self::Fatal(msg) => write!(f, "fatal I/O error: {msg}"),
         }
@@ -256,6 +260,9 @@ fn map_io_error(e: std::io::Error) -> FdIoError {
         // The peer went away mid-stream: "Broken pipe" → abort the
         // transfer (C parity: `zfs send` dies on `EPIPE`).
         ErrorKind::BrokenPipe => FdIoError::Canceled,
+        // `ECONNABORTED`: the peer aborted the connection — a clean
+        // disconnect for stream consumers (FUSE client gone).
+        ErrorKind::ConnectionAborted => FdIoError::ConnectionAborted,
         ErrorKind::Interrupted => FdIoError::Interrupted,
         ErrorKind::UnexpectedEof => FdIoError::Eof,
         _ => FdIoError::Io,

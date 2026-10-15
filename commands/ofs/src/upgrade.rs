@@ -24,7 +24,7 @@
 //! quirks are hand-rolled because they cannot ride on clap.
 
 use oxidefs_core::{Error, Txg};
-use oxidefs_fuse::engine::{default_root, hidden_dataset_name, registered_pools, Pool};
+use oxidefs_server::engine::{default_root, hidden_dataset_name, registered_pools, Pool};
 
 /// The current ZPL version (C `ZPL_VERSION` = `ZPL_VERSION_5`). Every
 /// OxideFS dataset is at this version (see the module note), so it is the

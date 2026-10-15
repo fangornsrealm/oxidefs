@@ -93,20 +93,20 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
     // `OFS_ROOT` names the engine root.  The dataset is created inside the
     // named pool (C `zfs create tank/data` / `zfs create -V -s <size>`).
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
         let pool_name = name.split('/').next().unwrap_or(name);
         // C-compatible SPA pools (spa_pools.json) route through the
         // Spa/DslPool path (the K8a importable layout) rather than the
         // separate-vdev engine — `opool create <name> <vdev>` registers
         // here, so `ofs create <pool>/<name>` must see it.
-        if oxidefs_fuse::spa_engine::spa_pool_registered(&root, pool_name) {
+        if oxidefs_server::spa_engine::spa_pool_registered(&root, pool_name) {
             let rel = name.strip_prefix(&format!("{pool_name}/")).unwrap_or(name);
-            let mut pool = match oxidefs_fuse::spa_engine::SpaPool::open(&root, pool_name) {
+            let mut pool = match oxidefs_server::spa_engine::SpaPool::open(&root, pool_name) {
                 Ok(pool) => pool,
                 Err(e) => {
                     eprintln!(
                         "{}",
-                        oxidefs_fuse::engine::error_message("create", name, &e)
+                        oxidefs_server::engine::error_message("create", name, &e)
                     );
                     std::process::exit(1);
                 }
@@ -114,7 +114,7 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
             if let Err(e) = pool.spa.create_dataset(rel) {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("create", name, &e)
+                    oxidefs_server::engine::error_message("create", name, &e)
                 );
                 std::process::exit(1);
             }
@@ -125,7 +125,7 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
             if let Err(e) = pool.sync() {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("create", name, &e)
+                    oxidefs_server::engine::error_message("create", name, &e)
                 );
                 std::process::exit(1);
             }
@@ -134,12 +134,12 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
             }
             return Ok(());
         }
-        let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+        let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
             Ok(pool) => pool,
             Err(e) => {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("create", name, &e)
+                    oxidefs_server::engine::error_message("create", name, &e)
                 );
                 std::process::exit(1);
             }
@@ -151,7 +151,7 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
         let res = if volume {
             let size = size_bytes.expect("--volume requires --size (validated above)");
             // C ZFS: `volblocksize` is a power of two ≤ `volsize` (default 4 KiB).
-            let mut volblocksize = oxidefs_fuse::engine::Pool::default_volblocksize();
+            let mut volblocksize = oxidefs_server::engine::Pool::default_volblocksize();
             while volblocksize > size {
                 volblocksize >>= 1;
             }
@@ -171,7 +171,7 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
             Err(e) => {
                 eprintln!(
                     "{}",
-                    oxidefs_fuse::engine::error_message("create", name, &e)
+                    oxidefs_server::engine::error_message("create", name, &e)
                 );
                 std::process::exit(1);
             }

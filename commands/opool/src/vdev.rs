@@ -21,16 +21,16 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
     if devices.is_empty() {
         bail!("missing vdev specification");
     }
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     let paths: Vec<PathBuf> = devices.iter().map(PathBuf::from).collect();
-    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
     pool.add(&paths)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
     // Record the new device(s) in the registry so a *subsequent* `opool status`
     // re-opens them (cross-invocation persistence for C `zpool add`).
     for p in &paths {
-        oxidefs_fuse::spa_engine::spa_register_device(&root, name, p)
+        oxidefs_server::spa_engine::spa_register_device(&root, name, p)
             .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
     }
     Ok(())
@@ -44,14 +44,14 @@ pub(crate) fn cmd_attach(name: &str, target: &str, new_device: &str) -> Result<(
     if !engine_mode() {
         bail!("opool attach requires the engine mode (set OFS_ROOT)");
     }
-    let root = oxidefs_fuse::engine::default_root();
-    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+    let root = oxidefs_server::engine::default_root();
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
     pool.attach(Path::new(target), Path::new(new_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
     // Record the new leg in the registry so a *subsequent* `opool status`
     // re-opens it (cross-invocation persistence for C `zpool attach`).
-    oxidefs_fuse::spa_engine::spa_register_device(&root, name, Path::new(new_device))
+    oxidefs_server::spa_engine::spa_register_device(&root, name, Path::new(new_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
     Ok(())
 }
@@ -66,8 +66,8 @@ pub(crate) fn cmd_replace(name: &str, old_device: &str, new_device: &str) -> Res
     if !engine_mode() {
         bail!("opool replace requires the engine mode (set OFS_ROOT)");
     }
-    let root = oxidefs_fuse::engine::default_root();
-    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+    let root = oxidefs_server::engine::default_root();
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
     pool.replace(Path::new(old_device), Path::new(new_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
@@ -75,9 +75,9 @@ pub(crate) fn cmd_replace(name: &str, old_device: &str, new_device: &str) -> Res
     // *subsequent* `opool status` re-imports the pool with exactly the
     // surviving devices (cross-invocation persistence for C `zpool
     // replace`).
-    oxidefs_fuse::spa_engine::spa_register_device(&root, name, Path::new(new_device))
+    oxidefs_server::spa_engine::spa_register_device(&root, name, Path::new(new_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
-    oxidefs_fuse::spa_engine::spa_unregister_device(&root, name, Path::new(old_device))
+    oxidefs_server::spa_engine::spa_unregister_device(&root, name, Path::new(old_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
     Ok(())
 }
@@ -91,15 +91,15 @@ pub(crate) fn cmd_detach(name: &str, leg: &str) -> Result<()> {
     if !engine_mode() {
         bail!("opool detach requires the engine mode (set OFS_ROOT)");
     }
-    let root = oxidefs_fuse::engine::default_root();
-    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+    let root = oxidefs_server::engine::default_root();
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
     pool.detach(Path::new(leg))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
     // Drop the freed leg from the registry so a *subsequent* `opool status`
     // re-imports the pool without it (cross-invocation persistence for C
     // `zpool detach`).
-    oxidefs_fuse::spa_engine::spa_unregister_device(&root, name, Path::new(leg))
+    oxidefs_server::spa_engine::spa_unregister_device(&root, name, Path::new(leg))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
     Ok(())
 }
@@ -116,13 +116,13 @@ pub(crate) fn cmd_split(name: &str, new_pool: &str) -> Result<()> {
     if !engine_mode() {
         bail!("opool split requires the engine mode (set OFS_ROOT)");
     }
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     // The new pool name must be fresh (C `zpool split` EEXIST) — checked
     // before any engine mutation.
-    if oxidefs_fuse::spa_engine::spa_pool_exists(&root, new_pool) {
+    if oxidefs_server::spa_engine::spa_pool_exists(&root, new_pool) {
         bail!("opool split: pool '{new_pool}' already exists");
     }
-    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
     let leg = pool
         .split(new_pool)
@@ -130,7 +130,7 @@ pub(crate) fn cmd_split(name: &str, new_pool: &str) -> Result<()> {
     // Move the split leg from `name` to `new_pool` in the registry, so a
     // *subsequent* `opool status` of either pool re-imports it over exactly
     // its own device (cross-invocation persistence for C `zpool split`).
-    oxidefs_fuse::spa_engine::spa_split_registry(&root, name, new_pool, Path::new(&leg))
+    oxidefs_server::spa_engine::spa_split_registry(&root, name, new_pool, Path::new(&leg))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
     Ok(())
 }
@@ -144,8 +144,8 @@ pub(crate) fn cmd_remove(name: &str, vdev: &str) -> Result<()> {
     if !engine_mode() {
         bail!("opool remove requires the engine mode (set OFS_ROOT)");
     }
-    let root = oxidefs_fuse::engine::default_root();
-    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+    let root = oxidefs_server::engine::default_root();
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
     let removed = pool
         .remove(Path::new(vdev))
@@ -154,7 +154,7 @@ pub(crate) fn cmd_remove(name: &str, vdev: &str) -> Result<()> {
     // status` re-imports the pool without them (cross-invocation persistence
     // for C `zpool remove`).
     for leaf in &removed {
-        oxidefs_fuse::spa_engine::spa_unregister_device(&root, name, Path::new(leaf))
+        oxidefs_server::spa_engine::spa_unregister_device(&root, name, Path::new(leaf))
             .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
     }
     Ok(())

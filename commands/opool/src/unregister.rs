@@ -19,8 +19,8 @@ pub(crate) fn cmd_unregister(name: &str, json: bool, mount: Option<&str>) -> Res
         bail!("unregister requires the engine mode (set OFS_ROOT)");
     }
 
-    let root = oxidefs_fuse::engine::default_root();
-    match oxidefs_fuse::spa_engine::spa_unregister_pool(&root, name) {
+    let root = oxidefs_server::engine::default_root();
+    match oxidefs_server::spa_engine::spa_unregister_pool(&root, name) {
         Ok(()) => {
             if json {
                 println!("{{\"command\": \"PoolUnregister\", \"name\": \"{name}\"}}");

@@ -58,7 +58,7 @@ pub fn run(
     // `OFS_ROOT` names the engine root.  The tag comes from the `head@tag`
     // name (C syntax); `--name` is the CLI fallback.
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
         if recursive {
             // C `zfs snapshot -r <head>@<tag>`: the head and every
             // descendant filesystem gets `@<tag>` (C `zfs_snapshot_cb` +
@@ -81,7 +81,7 @@ pub fn run(
                 },
             };
             let pool_name = head.split('/').next().unwrap_or(head);
-            let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
                 Ok(p) => p,
                 Err(_) => {
                     // C: the head (or its pool) is missing →
@@ -111,13 +111,13 @@ pub fn run(
                 std::process::exit(1);
             }
             match pool.snapshot_recursive(head, tag_part, Txg::MINIMUM) {
-                Ok(oxidefs_fuse::engine::RecursiveSnapshot::Created) => {
+                Ok(oxidefs_server::engine::RecursiveSnapshot::Created) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&desc)?);
                     }
                     return Ok(());
                 }
-                Ok(oxidefs_fuse::engine::RecursiveSnapshot::AlreadyExists(snapshots)) => {
+                Ok(oxidefs_server::engine::RecursiveSnapshot::AlreadyExists(snapshots)) => {
                     for s in &snapshots {
                         eprintln!("cannot create snapshot '{s}': dataset already exists");
                     }
@@ -129,7 +129,7 @@ pub fn run(
                         Error::DatasetNotFound | Error::NotFound => {
                             (format!("cannot open '{head}': dataset does not exist"), 2)
                         }
-                        _ => (oxidefs_fuse::engine::error_message("snapshot", n, &e), 1),
+                        _ => (oxidefs_server::engine::error_message("snapshot", n, &e), 1),
                     };
                     eprintln!("{msg}");
                     if rc == 2 {
@@ -159,7 +159,7 @@ pub fn run(
                 },
             };
             let pool_name = head.split('/').next().unwrap_or(head);
-            let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
                 Ok(p) => p,
                 Err(_) => {
                     // C: the head (or its pool) is missing —
@@ -178,7 +178,7 @@ pub fn run(
                     Error::DatasetNotFound | Error::NotFound => {
                         (format!("cannot open '{head}': dataset does not exist"), 2)
                     }
-                    _ => (oxidefs_fuse::engine::error_message("snapshot", n, &e), 1),
+                    _ => (oxidefs_server::engine::error_message("snapshot", n, &e), 1),
                 };
                 eprintln!("{msg}");
                 if rc == 2 {

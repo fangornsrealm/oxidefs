@@ -28,15 +28,15 @@ pub(crate) struct CommandDescriptor {
 /// Dispatch a command through the FUSE backend when `--mount` is active.
 ///
 /// Creates a fresh [`FuseContext`], normalises the CLI payload via
-/// [`oxidefs_fuse::control::normalize_payload`], dispatches the command
-/// through [`oxidefs_fuse::control::dispatch_control`], and prints the
+/// [`oxidefs_server::control::normalize_payload`], dispatches the command
+/// through [`oxidefs_server::control::dispatch_control`], and prints the
 /// result (JSON or human-readable).
 pub(crate) fn dispatch_via_fuse(cmd: IocCmd, desc: &CommandDescriptor, json: bool) -> Result<()> {
-    let ctx = oxidefs_fuse::context::FuseContext::new();
+    let ctx = oxidefs_server::context::FuseContext::new();
     let payload_str = desc.payload.to_string();
     let normalized =
-        oxidefs_fuse::control::normalize_payload(cmd, &payload_str).unwrap_or(payload_str);
-    let result = oxidefs_fuse::control::dispatch_control(&ctx, cmd, &normalized)
+        oxidefs_server::control::normalize_payload(cmd, &payload_str).unwrap_or(payload_str);
+    let result = oxidefs_server::control::dispatch_control(&ctx, cmd, &normalized)
         .map_err(|e| anyhow::anyhow!("FUSE dispatch failed: {e}"))?;
     if json {
         let payload_val: serde_json::Value = serde_json::from_str(&result.payload)
@@ -94,8 +94,8 @@ pub(crate) fn usage_error(line: &str, usage_lines: &[&str]) -> ! {
 /// performs its own check, so callers should not call this.
 pub(crate) fn pool_exists(pool: &str) -> bool {
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
-        return oxidefs_fuse::spa_engine::spa_pool_registered(&root, pool);
+        let root = oxidefs_server::engine::default_root();
+        return oxidefs_server::spa_engine::spa_pool_registered(&root, pool);
     }
     pool_names()
         .map(|names| names.iter().any(|n| n == pool))

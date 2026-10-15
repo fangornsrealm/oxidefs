@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use anyhow::Result;
-use oxidefs_fuse::spa_engine::{device_labels, LabelInfo, Uberblock};
-use oxidefs_fuse::{Nvlist, NvpairValue};
+use oxidefs_server::spa_engine::{device_labels, LabelInfo, Uberblock};
+use oxidefs_server::{Nvlist, NvpairValue};
 
 use crate::common::usage_error;
 

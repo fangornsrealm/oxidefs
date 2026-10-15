@@ -23,6 +23,7 @@
 //! | Per-OS kernel feature probes | [`features::KernelFeatures`] |
 //! | File-descriptor I/O (send/receive streaming) | [`fdio::FdIo`] |
 //! | Block I/O (vdev reads/writes) | [`blockio::BlockIo`] |
+//! | Errno numbers (the OS ABI table) | [`errno`] |
 //! | Char-device ioctl dispatch | [`cdev::IocDispatchTable`] |
 //!
 //! ## Backend selection
@@ -75,6 +76,7 @@ extern crate alloc;
 pub mod backend;
 pub mod blockio;
 pub mod cdev;
+pub mod errno;
 pub mod fdio;
 pub mod features;
 pub mod log;
@@ -99,6 +101,11 @@ pub use backend::KernelServices;
 pub use blockio::FileBlockIo;
 pub use blockio::{BlockIo, BlockIoError};
 pub use cdev::{ioc_vecnum, name_check, IocDispatchTable, IocLookupError, IocNameError};
+pub use errno::{
+    EACCES, EBUSY, ECONNABORTED, EDQUOT, EEXIST, EINTR, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT,
+    ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSUP, ENOTTY, ENXIO, EPERM, EPIPE, EPROTONOSUPPORT,
+    EROFS, ESTALE, ETIMEDOUT,
+};
 pub use fdio::{FdIo, FdIoError};
 pub use features::KernelFeatures;
 pub use log::KernelLogger;

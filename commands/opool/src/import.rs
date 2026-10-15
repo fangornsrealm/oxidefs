@@ -58,8 +58,8 @@ pub(crate) fn cmd_import(
         if devices.is_empty() {
             bail!("opool import: no devices found in '{dir}'");
         }
-        let root = oxidefs_fuse::engine::default_root();
-        match oxidefs_fuse::spa_engine::SpaPool::import(&root, name, &devices, force) {
+        let root = oxidefs_server::engine::default_root();
+        match oxidefs_server::spa_engine::SpaPool::import(&root, name, &devices, force) {
             Ok(_pool) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -139,7 +139,7 @@ pub(crate) fn cmd_tryimport(
     let candidates = if devices.is_empty() {
         Vec::new()
     } else {
-        oxidefs_fuse::spa_engine::SpaPool::tryimport(&devices)
+        oxidefs_server::spa_engine::SpaPool::tryimport(&devices)
             .map_err(|e| anyhow::anyhow!("cannot probe '{dir}': {e}"))?
     };
     let filtered: Vec<_> = match name {

@@ -1,0 +1,36 @@
+[package]
+name = "oxidefs-server"
+description = "OxideFS server core — the FUSE-agnostic dispatch/context/engine/tunables layer shared by every front-end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors = ["OxideFS Developers"]
+keywords = ["filesystem", "zfs", "storage"]
+categories = ["filesystem", "os"]
+
+[lib]
+name = "oxidefs_server"
+crate-type = ["rlib"]
+
+[dependencies]
+oxidefs-core = { workspace = true }
+oxidefs-ioctl = { workspace = true }
+oxidefs-kernel = { workspace = true }
+oxidefs-nvpair = { workspace = true }
+oxidefs-safe = { workspace = true }
+
+# The ZFS engine (Layer 8/9: ZPL + ZVOL) that the file-backed `engine` module
+# bridges to.
+oxidefs-zfs = { workspace = true }
+
+# `hold_timestamp` formats locale-aware strings (libc `setlocale` /
+# `localtime_r` / `strftime`) for byte-for-byte C parity.
+libc = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }
+tempfile = { workspace = true }

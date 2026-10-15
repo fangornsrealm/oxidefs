@@ -118,7 +118,7 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     // parity target); `--size` only → the Phase-2 file-backed engine. Both
     // mirror C `zpool create` — silent on success.
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
 
         // K2 SPA engine: `zpool create <name> <vdev>…` (or `raidz -n P`).
         if !paths.is_empty() {
@@ -138,9 +138,9 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                 }
             }
             let pool = if raidz {
-                oxidefs_fuse::spa_engine::SpaPool::create_raidz(&root, name, &devices, parity)
+                oxidefs_server::spa_engine::SpaPool::create_raidz(&root, name, &devices, parity)
             } else {
-                oxidefs_fuse::spa_engine::SpaPool::create(&root, name, &devices)
+                oxidefs_server::spa_engine::SpaPool::create(&root, name, &devices)
             };
             match pool {
                 Ok(_pool) => {
@@ -170,7 +170,7 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
 
         // Phase-2 file-backed vdev (only `--size`).
         let size_bytes = parse_pool_size(size)?;
-        match oxidefs_fuse::engine::Pool::create(&root, name, size_bytes, Txg::MINIMUM) {
+        match oxidefs_server::engine::Pool::create(&root, name, size_bytes, Txg::MINIMUM) {
             Ok(_pool) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -182,7 +182,7 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                     Error::AlreadyExists => {
                         format!("cannot create '{name}': pool name already exists")
                     }
-                    other => oxidefs_fuse::engine::error_message("create", name, other),
+                    other => oxidefs_server::engine::error_message("create", name, other),
                 };
                 eprintln!("{msg}");
                 std::process::exit(1);

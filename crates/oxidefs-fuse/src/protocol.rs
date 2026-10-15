@@ -1251,10 +1251,10 @@ mod tests {
     #[test]
     fn encode_reply_error() {
         let mut buf = vec![0u8; OUT_HEADER_SIZE];
-        let result = encode_reply(&mut buf, 1, -libc::ENOENT, &[]);
+        let result = encode_reply(&mut buf, 1, -oxidefs_kernel::errno::ENOENT, &[]);
         assert_eq!(result, OxideResultEncoded::Ok(OUT_HEADER_SIZE));
         let err = i32::from_ne_bytes(buf[4..8].try_into().unwrap());
-        assert_eq!(err, -libc::ENOENT);
+        assert_eq!(err, -oxidefs_kernel::errno::ENOENT);
     }
 
     #[test]

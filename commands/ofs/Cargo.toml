@@ -14,7 +14,7 @@ path = "src/main.rs"
 # Internal OxideFS crates
 oxidefs-core = { workspace = true }
 oxidefs-ioctl = { workspace = true }
-oxidefs-fuse = { workspace = true }
+oxidefs-server = { workspace = true }
 oxidefs-user = { workspace = true }
 
 # CLI and error handling

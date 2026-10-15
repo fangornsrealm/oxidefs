@@ -20,9 +20,9 @@ pub fn run(clone: &str) -> Result<()> {
         eprintln!("cannot open '{clone}': snapshot delimiter '@' is not expected here");
         std::process::exit(1);
     }
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     let pool_name = clone.split('/').next().unwrap_or(clone);
-    let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(p) => p,
         Err(_) => {
             eprintln!("cannot open '{clone}': dataset does not exist");
@@ -35,7 +35,7 @@ pub fn run(clone: &str) -> Result<()> {
             Error::DatasetNotFound | Error::NotFound => {
                 format!("cannot open '{clone}': dataset does not exist")
             }
-            _ => oxidefs_fuse::engine::error_message("promote", clone, &e),
+            _ => oxidefs_server::engine::error_message("promote", clone, &e),
         };
         eprintln!("{msg}");
         std::process::exit(1);

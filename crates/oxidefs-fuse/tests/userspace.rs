@@ -2,7 +2,7 @@
 //! (70_PLAN_userspace_kernel_unit_tests.md §5 / G2).
 //!
 //! This is the "no root, deterministic" leg. It drives the *real*
-//! [`oxidefs_fuse::control::dispatch_control`] — the user-space embodiment of
+//! [`oxidefs_server::control::dispatch_control`] — the user-space embodiment of
 //! the in-kernel dispatcher that `opool`/`ofs` call today — against a fresh
 //! [`FuseContext`] for **every** `IocCmd` in `IocCmd::ALL` (58 rows), and
 //! asserts three things per row (70_PLAN §5.2):
@@ -37,9 +37,9 @@ use std::path::PathBuf;
 
 use oxidefs_core::cabi_fields::{RequestRecord, ResponseRecord};
 use oxidefs_core::Error;
-use oxidefs_fuse::context::FuseContext;
-use oxidefs_fuse::control::dispatch_control;
 use oxidefs_ioctl::IocCmd;
+use oxidefs_server::context::FuseContext;
+use oxidefs_server::control::dispatch_control;
 use serde_json::{json, Value};
 
 // ─────────────────────────────────────────────────────────────────────

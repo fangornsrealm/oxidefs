@@ -26,11 +26,11 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
         eprintln!("'{dataset}' is not a snapshot");
         std::process::exit(1);
     }
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     // The pool is the HEAD's first component (C `zfs_open(parent)` — the
     // `@tag` suffix is stripped before the open).
     let pool_name = head.split('/').next().unwrap_or(head);
-    let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(pool) => pool,
         Err(_) => {
             // C `zfs_open(parent)` failure (probed, zfs 2.4.4): the head —
@@ -64,7 +64,7 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
 /// exists but does not carry the tag reads `cannot release hold from
 /// snapshot '<name>': no such tag on this dataset` (C ESRCH →
 /// `EZFS_REFTAG_RELE`).
-fn release_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> String {
+fn release_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) -> String {
     match e {
         Error::NotFound => {
             format!("cannot release hold from snapshot '{dataset}': no such tag on this dataset")
@@ -77,7 +77,7 @@ fn release_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) ->
                 format!("cannot release hold from snapshot '{dataset}': dataset does not exist")
             }
         }
-        other => oxidefs_fuse::engine::error_message("release", dataset, other),
+        other => oxidefs_server::engine::error_message("release", dataset, other),
     }
 }
 
@@ -90,7 +90,7 @@ fn release_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) ->
 /// missing (C ENOENT) → `dataset does not exist`; a missing head reads
 /// `cannot open '<head>': dataset does not exist` (the `@snap` suffix is not
 /// in the reported name).
-fn release_recursive_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> String {
+fn release_recursive_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) -> String {
     match e {
         Error::NotFound => {
             format!("cannot release hold from snapshot '{dataset}': no such tag on this dataset")
@@ -106,6 +106,6 @@ fn release_recursive_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: 
         Error::InvalidArgument if !dataset.contains('@') => {
             format!("'{dataset}' is not a snapshot")
         }
-        other => oxidefs_fuse::engine::error_message("release", dataset, other),
+        other => oxidefs_server::engine::error_message("release", dataset, other),
     }
 }

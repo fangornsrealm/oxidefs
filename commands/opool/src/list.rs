@@ -111,9 +111,9 @@ fn wire_row(name: &str) -> Result<ListRow> {
 /// the Phase-2 file registry, with the same name-filter / rc semantics as the
 /// wire path.
 fn engine_list(names: &[String]) -> Result<()> {
-    let root = oxidefs_fuse::engine::default_root();
-    let mut all: Vec<String> = oxidefs_fuse::spa_engine::spa_registered_pools(&root);
-    for p in oxidefs_fuse::engine::registered_pools(&root) {
+    let root = oxidefs_server::engine::default_root();
+    let mut all: Vec<String> = oxidefs_server::spa_engine::spa_registered_pools(&root);
+    for p in oxidefs_server::engine::registered_pools(&root) {
         if !all.contains(&p) {
             all.push(p);
         }
@@ -158,15 +158,15 @@ fn engine_list(names: &[String]) -> Result<()> {
 /// `alloc * 100 / size`; dedup is the default `1.00x`; the pool is `ONLINE`
 /// with no `altroot`.
 fn engine_row(root: &Path, name: &str) -> Result<ListRow> {
-    let (size, allocated, free) = if oxidefs_fuse::spa_engine::spa_pool_registered(root, name) {
-        let pool = oxidefs_fuse::spa_engine::SpaPool::open(root, name)?;
+    let (size, allocated, free) = if oxidefs_server::spa_engine::spa_pool_registered(root, name) {
+        let pool = oxidefs_server::spa_engine::SpaPool::open(root, name)?;
         let status = pool.status();
         let size = pool.list_size();
         let allocated = status.get_u64("allocated").unwrap_or(0);
         let free = status.get_u64("free").unwrap_or(0);
         (size, allocated, free)
     } else {
-        let info = oxidefs_fuse::engine::Pool::open(root, name, Txg::MINIMUM)?.info();
+        let info = oxidefs_server::engine::Pool::open(root, name, Txg::MINIMUM)?.info();
         (info.size, info.used, info.free)
     };
     let capacity = if size == 0 { 0 } else { allocated * 100 / size };

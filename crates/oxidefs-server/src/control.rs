@@ -2300,4 +2300,493 @@ mod tests {
             .collect();
         assert_eq!(snaps, vec!["tank/data@s1", "tank/data@s2"]);
     }
+
+    // ── control-plane dispatch (one test per supported IocCmd) ────
+
+    use oxidefs_core::pool::VdevKind;
+
+    /// Build a `FuseContext` holding a single active pool named `name`.
+    fn ctx_with_pool(name: &str) -> FuseContext {
+        let ctx = FuseContext::default();
+        let vdev = VdevConfig {
+            id: VdevId::from_u64(1),
+            kind: VdevKind::Single,
+            children: vec![VdevChildConfig {
+                path: format!("/dev/{name}0"),
+                is_log: false,
+                is_cache: false,
+            }],
+            path: format!("/dev/{name}0"),
+        };
+        let mut pool = Pool::new(PoolId::from_u64(1), name.to_string(), 0, vec![vdev]);
+        pool.transition_to(PoolState::Active).unwrap();
+        let _ = VdevRole::Data; // keep import used
+        {
+            let sp = SafePool::new(pool);
+            let vdev = SafeVdev::new(Vdev::new(
+                VdevId::from_u64(1),
+                format!("/dev/{name}0"),
+                VdevRole::Data,
+            ));
+            sp.push_vdev(oxidefs_kernel::sync::Arc::new(vdev));
+            ctx.register_pool(sp);
+        }
+        ctx
+    }
+
+    fn dispatch(
+        ctx: &FuseContext,
+        cmd: IocCmd,
+        payload: serde_json::Value,
+    ) -> OxideResult<DispatchResult> {
+        let s = payload.to_string();
+        dispatch_control(ctx, cmd, &s)
+    }
+
+    #[test]
+    fn dispatch_pool_create_registers() {
+        let ctx = FuseContext::default();
+        let payload = serde_json::json!({
+            "name": "tank",
+            "vdevs": [{ "kind": "single", "paths": ["/dev/sda"], "parity": 0, "is_log": false, "is_cache": false }],
+            "force": false,
+            "properties": [],
+            "alt_paths": []
+        });
+        dispatch(&ctx, IocCmd::PoolCreate, payload).unwrap();
+        let p = ctx.get_pool("tank").unwrap();
+        assert_eq!(p.state(), PoolState::Active);
+        assert_eq!(p.vdevs().len(), 1);
+        // Idempotency: a second create of the same pool must fail.
+        let again = dispatch(
+            &ctx,
+            IocCmd::PoolCreate,
+            serde_json::json!({
+                "name": "tank",
+                "vdevs": [],
+                "force": false,
+                "properties": [],
+                "alt_paths": []
+            }),
+        );
+        assert!(matches!(again, Err(Error::AlreadyExists)));
+    }
+
+    #[test]
+    fn dispatch_pool_destroy() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::PoolDestroy,
+            serde_json::json!({"name":"tank"}),
+        )
+        .unwrap();
+        assert!(ctx.get_pool("tank").is_none(), "pool must be removed");
+    }
+
+    #[test]
+    fn dispatch_pool_export_import_cycle() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(&ctx, IocCmd::PoolExport, serde_json::json!({"name":"tank"})).unwrap();
+        assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Exported);
+        dispatch(&ctx, IocCmd::PoolImport, serde_json::json!({"name":"tank","readonly":false,"force":false,"alt_root":"/","hostid":0})).unwrap();
+        assert_eq!(ctx.get_pool("tank").unwrap().state(), PoolState::Active);
+    }
+
+    #[test]
+    fn dispatch_pool_scrub_increments() {
+        let ctx = ctx_with_pool("tank");
+        let before = ctx.get_pool("tank").unwrap().lock().stats.scrub_count;
+        dispatch(&ctx, IocCmd::PoolScrub, serde_json::json!({"name":"tank"})).unwrap();
+        let after = ctx.get_pool("tank").unwrap().lock().stats.scrub_count;
+        assert!(after > before, "scrub_count must increase");
+    }
+
+    #[test]
+    fn dispatch_pool_stats() {
+        let ctx = ctx_with_pool("tank");
+        let r = dispatch(&ctx, IocCmd::PoolStats, serde_json::json!({"name":"tank"})).unwrap();
+        assert_eq!(r.cmd_num, IocCmd::PoolStats.to_u32());
+        assert!(!r.payload.is_empty());
+    }
+
+    #[test]
+    fn dispatch_pool_configs() {
+        let ctx = ctx_with_pool("tank");
+        assert!(dispatch(
+            &ctx,
+            IocCmd::PoolConfigs,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_unsupported_commands_report_not_supported() {
+        let ctx = ctx_with_pool("tank");
+        for cmd in [
+            IocCmd::PoolScan,
+            IocCmd::PoolFreeze,
+            IocCmd::PoolUpgrade,
+            IocCmd::PoolGetHistory,
+            IocCmd::PoolCheckpoint,
+            IocCmd::PoolDiscardCheckpoint,
+            IocCmd::PoolInitialize,
+            IocCmd::PoolTrim,
+            IocCmd::PoolPrefetch,
+            IocCmd::PoolWait,
+            IocCmd::PoolCondense,
+            IocCmd::PoolDdtPrune,
+            IocCmd::VdevDetach,
+            IocCmd::VdevSetPath,
+            IocCmd::VdevSetFru,
+            IocCmd::VdevSplit,
+            IocCmd::ErrorLog,
+            IocCmd::ObjsetZplProps,
+            IocCmd::ObjToStats,
+            IocCmd::SpaceSnaps,
+            IocCmd::SendProgress,
+            IocCmd::SendSpace,
+        ] {
+            let res = dispatch(&ctx, cmd, serde_json::json!({"name":"tank"}));
+            assert!(
+                matches!(res, Err(Error::NotSupported)),
+                "{:?} should be NotSupported, got {res:?}",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_vdev_add() {
+        let ctx = ctx_with_pool("tank");
+        let before = ctx.get_pool("tank").unwrap().vdevs().len();
+        dispatch(
+            &ctx,
+            IocCmd::VdevAdd,
+            serde_json::json!({"name":"tank","path":"/dev/sdz"}),
+        )
+        .unwrap();
+        let after = ctx.get_pool("tank").unwrap().vdevs().len();
+        assert_eq!(after, before + 1, "vdev add must grow the vdev list");
+    }
+
+    #[test]
+    fn dispatch_vdev_attach_grows_children() {
+        let ctx = ctx_with_pool("tank");
+        let before = ctx
+            .get_pool("tank")
+            .unwrap()
+            .vdevs()
+            .first()
+            .map(|v| v.children().len())
+            .unwrap_or(0);
+        dispatch(
+            &ctx,
+            IocCmd::VdevAttach,
+            serde_json::json!({"name":"tank","path":"/dev/sdz"}),
+        )
+        .unwrap();
+        let after = ctx
+            .get_pool("tank")
+            .unwrap()
+            .vdevs()
+            .first()
+            .map(|v| v.children().len())
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "attach must grow the vdev's children");
+    }
+
+    #[test]
+    fn dispatch_vdev_setstate() {
+        let ctx = ctx_with_pool("tank");
+        let r = dispatch(
+            &ctx,
+            IocCmd::VdevSetState,
+            serde_json::json!({"name":"tank","state":"offline"}),
+        )
+        .unwrap();
+        assert_eq!(r.cmd_num, IocCmd::VdevSetState.to_u32());
+    }
+
+    #[test]
+    fn dispatch_vdev_getprop_getprops() {
+        let ctx = ctx_with_pool("tank");
+        assert!(dispatch(
+            &ctx,
+            IocCmd::VdevGetProp,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::VdevGetProps,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_pool_setprops_getprops() {
+        let ctx = ctx_with_pool("tank");
+        assert!(dispatch(
+            &ctx,
+            IocCmd::PoolSetProps,
+            serde_json::json!({"name":"tank","props":{"comment":"hello"}})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::PoolGetProps,
+            serde_json::json!({"name":"tank"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_create_dataset() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let datasets = pool.datasets();
+        let found = datasets.iter().find(|d| d.name() == "tank/data");
+        assert!(found.is_some(), "dataset tank/data must be registered");
+    }
+
+    #[test]
+    fn dispatch_destroy_dataset() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let before = pool.datasets().len();
+        dispatch(
+            &ctx,
+            IocCmd::Destroy,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert_eq!(before, 1, "create should have registered one dataset");
+    }
+
+    #[test]
+    fn dispatch_snapshot_registers() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let before = pool.datasets().len();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        let after = ctx.get_pool("tank").unwrap().datasets().len();
+        assert_eq!(
+            after,
+            before + 1,
+            "snapshot must be registered as a dataset"
+        );
+    }
+
+    #[test]
+    fn dispatch_clone_registers() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Clone,
+            serde_json::json!({"snapshot":"tank/data@snap1","clone":"tank/clone1"}),
+        )
+        .unwrap();
+        let pool = ctx.get_pool("tank").unwrap();
+        let datasets = pool.datasets();
+        let clone = datasets.iter().find(|d| d.name() == "tank/clone1");
+        assert!(clone.is_some(), "clone tank/clone1 must be registered");
+    }
+
+    #[test]
+    fn dispatch_rollback() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::Rollback,
+            serde_json::json!({"name":"tank/data@snap1"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_rename() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::Rename,
+            serde_json::json!({"old":"tank/data","new":"tank/data2"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_destroysnaps_tmsnapshot() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        dispatch(
+            &ctx,
+            IocCmd::Snapshot,
+            serde_json::json!({"name":"tank/data@snap1"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::DestroySnaps,
+            serde_json::json!({"name":"tank/data@snap1"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::TmpSnapshot,
+            serde_json::json!({"name":"tank/data"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_setprop_inherit() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::SetProp,
+            serde_json::json!({"name":"tank/data","property":"compression","value":"lz4"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::InheritProp,
+            serde_json::json!({"name":"tank/data","property":"compression"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_objset_stats() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        let r = dispatch(
+            &ctx,
+            IocCmd::ObjsetStats,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert_eq!(r.cmd_num, IocCmd::ObjsetStats.to_u32());
+        let v: serde_json::Value = serde_json::from_str(&r.payload).unwrap();
+        assert_eq!(v["name"], "tank/data");
+    }
+
+    #[test]
+    fn dispatch_datasetlistnext_snapshotlistnext() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::DatasetListNext,
+            serde_json::json!({"pool":"tank"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::SnapshotListNext,
+            serde_json::json!({"name":"tank/data"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dispatch_send() {
+        let ctx = ctx_with_pool("tank");
+        dispatch(
+            &ctx,
+            IocCmd::Create,
+            serde_json::json!({"name":"tank/data"}),
+        )
+        .unwrap();
+        assert!(dispatch(
+            &ctx,
+            IocCmd::Send,
+            serde_json::json!({"dataset":"tank/data"})
+        )
+        .is_ok());
+        assert!(dispatch(
+            &ctx,
+            IocCmd::SendNew,
+            serde_json::json!({"dataset":"tank/data"})
+        )
+        .is_ok());
+    }
+
+    // ── data handlers (create / write / mkdir / getattr) ─────────────
 }

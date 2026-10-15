@@ -782,7 +782,7 @@ mod tests {
     use clap::Parser;
 
     use oxidefs_core::dataset::{SendParams, SnapshotInfo};
-    use oxidefs_fuse::engine::ResumeToken;
+    use oxidefs_server::engine::ResumeToken;
     use oxidefs_ioctl::{
         ZFS_IOC_CLONE, ZFS_IOC_CREATE, ZFS_IOC_DESTROY, ZFS_IOC_RECEIVE, ZFS_IOC_SEND,
         ZFS_IOC_SNAPSHOT,

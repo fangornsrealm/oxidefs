@@ -37,55 +37,22 @@
 
 use oxidefs_core::Error;
 
-// ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 // errno numbers (Linux / POSIX values)
 //
-// Defined here (not pulled from `libc`) so the `no_std` adapter — and the
-// kernel module, which reuses these same numeric values — does not need a
-// `libc` dependency for the table. The numbers are stable across every target
+// The canonical table is `oxidefs_kernel::errno` — the single OS-specific
+// errno table for the workspace (the FUSE daemon, this in-kernel adapter, and
+// the CLIs' golden gates all read from it). Re-exported here so the adapter's
+// public surface (`oxidefs_kmod_adapter::errno::ENOENT`, …) is unchanged and
+// the kernel module keeps the same numeric values. The table is `core`-only
+// (no `libc` / `std` symbols), and the numbers are stable across every target
 // series (6.18 / 6.19 / 7.x), matching the kernel's own `error::code` set.
-// ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 
-/// `EPERM` (1) — operation not permitted (the secpolicy / `CAP_SYS_ADMIN` gate).
-pub const EPERM: i32 = 1;
-/// `ENOENT` (2) — no such file or directory (no such pool / dataset / object).
-pub const ENOENT: i32 = 2;
-/// `EIO` (5) — I/O error (a vdev I/O failure, or corrupt on-disk state).
-pub const EIO: i32 = 5;
-/// `ENOTTY` (25) — not a tty / not a type (an unregistered ioctl slot).
-pub const ENOTTY: i32 = 25;
-/// `EBUSY` (16) — device or resource busy (pool state / dataset is busy).
-pub const EBUSY: i32 = 16;
-/// `EEXIST` (17) — file exists (pool / dataset already exists).
-pub const EEXIST: i32 = 17;
-/// `ENOTDIR` (20) — not a directory.
-pub const ENOTDIR: i32 = 20;
-/// `EISDIR` (21) — is a directory.
-pub const EISDIR: i32 = 21;
-/// `EINVAL` (22) — invalid argument (a bad name / bad `zfs_cmd_t` / unmapped error).
-pub const EINVAL: i32 = 22;
-/// `ENOSPC` (28) — no space left on device.
-pub const ENOSPC: i32 = 28;
-/// `EACCES` (13) — permission denied (file-access level).
-pub const EACCES: i32 = 13;
-/// `ENOTEMPTY` (39) — directory not empty.
-pub const ENOTEMPTY: i32 = 39;
-/// `ENOSYS` (38) — function not implemented (the K1 stub errno).
-pub const ENOSYS: i32 = 38;
-/// `EDQUOT` (122) — disk quota exceeded.
-pub const EDQUOT: i32 = 122;
-/// `ENOTSUP` (95) — operation not supported (the §2.4 "not yet supported" set).
-pub const ENOTSUP: i32 = 95;
-/// `ESTALE` (116) — stale file handle.
-pub const ESTALE: i32 = 116;
-/// `EROFS` (30) — read-only file system.
-pub const EROFS: i32 = 30;
-/// `ENXIO` (6) — no such device or address (a device / stream not found).
-pub const ENXIO: i32 = 6;
-/// `EINTR` (4) — interrupted.
-pub const EINTR: i32 = 4;
-/// `ETIMEDOUT` (110) — operation timed out.
-pub const ETIMEDOUT: i32 = 110;
+pub use oxidefs_kernel::errno::{
+    EACCES, EBUSY, EDQUOT, EEXIST, EINTR, EIO, EISDIR, EINVAL, ENOENT, ENOSPC, ENOSYS, ENOTDIR,
+    ENOTEMPTY, ENOTTY, ENOTSUP, ENXIO, EPERM, EROFS, ESTALE, ETIMEDOUT,
+};
 
 // ─────────────────────────────────────────────────────────────────────
 // Helpers

@@ -44,7 +44,7 @@ pub fn run(set: bool, get: bool, path: &str, id: Option<u64>) -> Result<()> {
     }
     let (dataset, file) = split_dataset_file(path)?;
     let mut zfs = project_mount(dataset);
-    let zoid = oxidefs_fuse::engine::resolve_path(&zfs, file, TXG)
+    let zoid = oxidefs_server::engine::resolve_path(&zfs, file, TXG)
         .unwrap_or_else(|e| project_die(path, &e));
     if get {
         let value = zfs
@@ -62,14 +62,14 @@ pub fn run(set: bool, get: bool, path: &str, id: Option<u64>) -> Result<()> {
 
 /// Open a ZPL dataset by name under the engine root (C `zfs_mount`), failing
 /// with the OpenZFS wording (rc 1) when it is missing.
-fn project_mount(dataset: &str) -> oxidefs_fuse::engine::Zfs {
-    let root = oxidefs_fuse::engine::default_root();
-    match oxidefs_fuse::engine::zpl_mount(&root, dataset, TXG) {
+fn project_mount(dataset: &str) -> oxidefs_server::engine::Zfs {
+    let root = oxidefs_server::engine::default_root();
+    match oxidefs_server::engine::zpl_mount(&root, dataset, TXG) {
         Ok(zfs) => zfs,
         Err(e) => {
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("open", dataset, &e)
+                oxidefs_server::engine::error_message("open", dataset, &e)
             );
             std::process::exit(1);
         }

@@ -92,9 +92,9 @@ pub fn run(source: &str, target: &str, recursive: bool) -> Result<()> {
     // C `zfs_do_rename`: `zfs_open(source)` (the pool, then the dataset or
     // snapshot). Fires before the no-op check — a missing source with an
     // identical name is a `cannot open`, not a silent rc 0.
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     let src_pool = source.split('/').next().unwrap_or(source).to_string();
-    let pool = match oxidefs_fuse::engine::Pool::open(&root, &src_pool, Txg::MINIMUM) {
+    let pool = match oxidefs_server::engine::Pool::open(&root, &src_pool, Txg::MINIMUM) {
         Ok(pool) => pool,
         Err(Error::PoolNotFound) => {
             // C `zfs_open` (ENOENT aux "dataset does not exist") reports a
@@ -105,7 +105,7 @@ pub fn run(source: &str, target: &str, recursive: bool) -> Result<()> {
         Err(e) => {
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("rename", source, &e)
+                oxidefs_server::engine::error_message("rename", source, &e)
             );
             std::process::exit(1);
         }
@@ -133,7 +133,7 @@ pub fn run(source: &str, target: &str, recursive: bool) -> Result<()> {
 /// The head-rename path (C `zfs_rename`'s non-snapshot branch, after the
 /// common gates). `pool` is the source pool, already opened and holding the
 /// source dataset.
-fn rename_head(source: &str, target: &str, mut pool: oxidefs_fuse::engine::Pool) -> Result<()> {
+fn rename_head(source: &str, target: &str, mut pool: oxidefs_server::engine::Pool) -> Result<()> {
     // C `zfs_validate_name` on a non-snapshot target: an `@` is rejected
     // before `check_parents` (C `snapshot delimiter '@' is not expected here`).
     if target.contains('@') {
@@ -159,16 +159,16 @@ fn rename_head(source: &str, target: &str, mut pool: oxidefs_fuse::engine::Pool)
     let parent_exists = if dst_pool == src_pool {
         parent == dst_pool || pool.dataset_dsobj(&parent).is_ok()
     } else {
-        let root = oxidefs_fuse::engine::default_root();
-        match oxidefs_fuse::engine::Pool::open(&root, &dst_pool, Txg::MINIMUM) {
+        let root = oxidefs_server::engine::default_root();
+        match oxidefs_server::engine::Pool::open(&root, &dst_pool, Txg::MINIMUM) {
             Ok(dst) => parent == dst_pool || dst.dataset_dsobj(&parent).is_ok(),
             Err(_) => false,
         }
     };
     if !parent_exists {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
         if dst_pool != src_pool
-            && oxidefs_fuse::engine::Pool::open(&root, &dst_pool, Txg::MINIMUM).is_err()
+            && oxidefs_server::engine::Pool::open(&root, &dst_pool, Txg::MINIMUM).is_err()
         {
             eprintln!("cannot create '{target}': no such pool '{dst_pool}'");
         } else {
@@ -211,7 +211,7 @@ fn rename_snapshot(
     source: &str,
     target: &str,
     recursive: bool,
-    mut pool: oxidefs_fuse::engine::Pool,
+    mut pool: oxidefs_server::engine::Pool,
 ) -> Result<()> {
     // The source is `head@oldtag`; the head is everything before the `@`.
     let at = source.find('@').expect("source contains '@'");
@@ -361,7 +361,7 @@ fn rename_error(source: &str, target: &str, recursive: bool, err: &Error) -> (i3
         Error::InvalidArgument => (1, format!("cannot rename to '{target}': name is too long")),
         other => (
             1,
-            oxidefs_fuse::engine::error_message("rename", source, &other),
+            oxidefs_server::engine::error_message("rename", source, &other),
         ),
     }
 }

@@ -2,7 +2,7 @@
 //! a send-stream descriptor (wire-parity mode).
 //!
 //! Engine mode drives the real `zfs send` (C `libzfs_sendrecv`'s full path)
-//! over the engine's [`oxidefs_fuse::engine::Pool`].  The stream bytes go to
+//! over the engine's [`oxidefs_server::engine::Pool`].  The stream bytes go to
 //! stdout (fd 1) / from stdin (fd 0) — or to / from the files named with
 //! `-o` / `-i`.  stdout carries **only** stream bytes (the harness pipes it
 //! straight into `receive`); every diagnostic, including the resume token,
@@ -16,7 +16,7 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_SEND};
 use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
 
 /// Engine mode: drive the real `zfs send` (C `libzfs_sendrecv`'s full
-/// path) over the engine's [`oxidefs_fuse::engine::Pool`].
+/// path) over the engine's [`oxidefs_server::engine::Pool`].
 ///
 /// rc 0 on success (C `zfs send` is silent), rc 1 + C-parity text on
 /// failure.
@@ -31,7 +31,7 @@ fn send_engine(
 ) {
     use std::os::fd::AsRawFd;
 
-    use oxidefs_fuse::engine::{Pool, RawFdIo, ResumeToken};
+    use oxidefs_server::engine::{Pool, RawFdIo, ResumeToken};
 
     // C `zfs send -t`: the token is decoded and validated first — a corrupt
     // token is the C `zfs_error_aux` failure class (golden-pinned in
@@ -61,14 +61,14 @@ fn send_engine(
         std::process::exit(1);
     }
 
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     let pool_name = dataset.split('/').next().unwrap_or(dataset);
     let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(p) => p,
         Err(e) => {
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("send", dataset, &e)
+                oxidefs_server::engine::error_message("send", dataset, &e)
             );
             std::process::exit(1);
         }
@@ -108,7 +108,7 @@ fn send_engine(
         Err(e) => {
             eprintln!(
                 "{}",
-                oxidefs_fuse::engine::error_message("send", dataset, &e)
+                oxidefs_server::engine::error_message("send", dataset, &e)
             );
             std::process::exit(1);
         }

@@ -39,11 +39,11 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
         eprintln!("'{dataset}' is not a snapshot");
         std::process::exit(1);
     }
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     // The pool is the HEAD's first component (C `zfs_open(parent)` — the
     // `@tag` suffix is stripped before the open).
     let pool_name = head.split('/').next().unwrap_or(head);
-    let mut pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(pool) => pool,
         Err(_) => {
             // C `zfs_open(parent)` failure (probed, zfs 2.4.4): the head —
@@ -82,7 +82,7 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
 /// reported name), or `cannot hold snapshot '<name>': dataset does not
 /// exist` when the head exists but no `@<tag>` (C `zfs_hold`'s empty
 /// collection, ENOENT).
-fn hold_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> String {
+fn hold_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) -> String {
     match e {
         Error::AlreadyExists => {
             format!("cannot hold snapshot '{dataset}': tag already exists on this dataset")
@@ -95,7 +95,7 @@ fn hold_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> St
                 format!("cannot hold snapshot '{dataset}': dataset does not exist")
             }
         }
-        other => oxidefs_fuse::engine::error_message("hold", dataset, other),
+        other => oxidefs_server::engine::error_message("hold", dataset, other),
     }
 }
 
@@ -113,7 +113,7 @@ fn hold_error(pool: &oxidefs_fuse::engine::Pool, dataset: &str, e: &Error) -> St
 /// but no node carries the snapshot → `cannot hold snapshot '<head>@<snap>':
 /// dataset does not exist` (C `zfs_hold`'s empty collection, ENOENT).
 fn hold_recursive_error(
-    pool: &oxidefs_fuse::engine::Pool,
+    pool: &oxidefs_server::engine::Pool,
     dataset: &str,
     tag: &str,
     e: &Error,
@@ -141,6 +141,6 @@ fn hold_recursive_error(
         Error::InvalidArgument if !dataset.contains('@') => {
             format!("'{dataset}' is not a snapshot")
         }
-        other => oxidefs_fuse::engine::error_message("hold", dataset, other),
+        other => oxidefs_server::engine::error_message("hold", dataset, other),
     }
 }

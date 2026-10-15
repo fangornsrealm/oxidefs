@@ -25,11 +25,11 @@ pub(crate) fn cmd_destroy(name: &str, force: bool, json: bool, mount: Option<&st
     // `OFS_ROOT` names the engine root.  K2 SPA pools first, then the
     // Phase-2 file-backed engine.
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
 
         // K2 SPA pool.
-        if oxidefs_fuse::spa_engine::spa_pool_registered(&root, name) {
-            match oxidefs_fuse::spa_engine::spa_destroy_pool(&root, name, force) {
+        if oxidefs_server::spa_engine::spa_pool_registered(&root, name) {
+            match oxidefs_server::spa_engine::spa_destroy_pool(&root, name, force) {
                 Ok(()) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -51,7 +51,7 @@ pub(crate) fn cmd_destroy(name: &str, force: bool, json: bool, mount: Option<&st
         }
 
         // Phase-2 file-backed engine pool.
-        match oxidefs_fuse::engine::Pool::destroy(&root, name) {
+        match oxidefs_server::engine::Pool::destroy(&root, name) {
             Ok(()) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&desc)?);

@@ -24,15 +24,15 @@ pub fn run(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Resul
         eprintln!("'{snap}' is not a snapshot");
         print!(
             "{}",
-            oxidefs_fuse::engine::holds_stdout(&[], scripted, parsable)
+            oxidefs_server::engine::holds_stdout(&[], scripted, parsable)
         );
         eprintln!("no datasets available");
         std::process::exit(1);
     }
     let head = snap.split_once('@').map(|(h, _)| h).unwrap();
-    let root = oxidefs_fuse::engine::default_root();
+    let root = oxidefs_server::engine::default_root();
     let pool_name = head.split('/').next().unwrap_or(head);
-    let pool = match oxidefs_fuse::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
         Ok(p) => p,
         Err(_) => {
             // The pool (hence the head) is missing — C `zfs_for_each` →
@@ -41,7 +41,7 @@ pub fn run(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Resul
             eprintln!("cannot open '{name}': dataset does not exist");
             print!(
                 "{}",
-                oxidefs_fuse::engine::holds_stdout(&[], scripted, parsable)
+                oxidefs_server::engine::holds_stdout(&[], scripted, parsable)
             );
             eprintln!("no datasets available");
             std::process::exit(1);
@@ -51,7 +51,7 @@ pub fn run(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Resul
         Ok(rows) => {
             print!(
                 "{}",
-                oxidefs_fuse::engine::holds_stdout(&rows, scripted, parsable)
+                oxidefs_server::engine::holds_stdout(&rows, scripted, parsable)
             );
             if rows.is_empty() {
                 // Recursive: the head exists but no node has `@snap` — C
@@ -70,11 +70,11 @@ pub fn run(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Resul
                 let name = if recursive { head } else { snap };
                 eprintln!("cannot open '{name}': dataset does not exist");
             } else {
-                eprintln!("{}", oxidefs_fuse::engine::error_message("holds", snap, &e));
+                eprintln!("{}", oxidefs_server::engine::error_message("holds", snap, &e));
             }
             print!(
                 "{}",
-                oxidefs_fuse::engine::holds_stdout(&[], scripted, parsable)
+                oxidefs_server::engine::holds_stdout(&[], scripted, parsable)
             );
             eprintln!("no datasets available");
             std::process::exit(1);

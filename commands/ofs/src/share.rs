@@ -32,7 +32,7 @@
 //! + exact-wording quirks are hand-rolled because they cannot ride on clap.
 
 use oxidefs_core::Txg;
-use oxidefs_fuse::engine::{default_root, Pool};
+use oxidefs_server::engine::{default_root, Pool};
 
 /// The two verbs (C `zfs_do_share` / `zfs_do_unshare`).
 #[derive(Clone, Copy, PartialEq, Eq)]

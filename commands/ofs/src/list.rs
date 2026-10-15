@@ -27,7 +27,7 @@ pub fn run(
         // the FUSE backend.  We dispatch `DatasetListNext` for each pool
         // we can find; if no pools are registered yet (fresh context) the
         // list is empty.
-        let ctx = oxidefs_fuse::context::FuseContext::new();
+        let ctx = oxidefs_server::context::FuseContext::new();
         // In a real daemon the pools would persist across invocations.
         // Here we surface whatever the backend knows (typically nothing
         // on a fresh `--mount` invocation without a prior create).
@@ -36,7 +36,7 @@ pub fn run(
         for p in &pools {
             let payload = serde_json::json!({ "name": p }).to_string();
             if let Ok(result) =
-                oxidefs_fuse::control::dispatch_control(&ctx, IocCmd::DatasetListNext, &payload)
+                oxidefs_server::control::dispatch_control(&ctx, IocCmd::DatasetListNext, &payload)
             {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&result.payload) {
                     if let Some(arr) = v.get("datasets").and_then(|d| d.as_array()) {
@@ -124,10 +124,10 @@ pub fn run(
     // root.  Every registered pool's datasets (or the named ones) render
     // through the same `zfs list` table renderer as the wire-parity path.
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
         let pools: Vec<String> = if names.is_empty() {
-            let mut pools = oxidefs_fuse::engine::registered_pools(&root);
-            pools.extend(oxidefs_fuse::spa_engine::spa_registered_pools(&root));
+            let mut pools = oxidefs_server::engine::registered_pools(&root);
+            pools.extend(oxidefs_server::spa_engine::spa_registered_pools(&root));
             pools.sort();
             pools.dedup();
             pools
@@ -152,12 +152,12 @@ pub fn run(
         let by_name = !names.is_empty() && !dataset.is_empty();
         let by_pool = !names.is_empty() && dataset.is_empty() && pool.is_some();
 
-        let mut rows: Vec<oxidefs_fuse::engine::DatasetRow> = Vec::new();
+        let mut rows: Vec<oxidefs_server::engine::DatasetRow> = Vec::new();
         for p in &pools {
-            let pool_rows = if oxidefs_fuse::spa_engine::spa_pool_registered(&root, p) {
+            let pool_rows = if oxidefs_server::spa_engine::spa_pool_registered(&root, p) {
                 // C-compatible SPA pool (spa_pools.json).
-                match oxidefs_fuse::spa_engine::SpaPool::open(&root, p) {
-                    Ok(pool) => oxidefs_fuse::spa_engine::dataset_rows(&pool, snaps),
+                match oxidefs_server::spa_engine::SpaPool::open(&root, p) {
+                    Ok(pool) => oxidefs_server::spa_engine::dataset_rows(&pool, snaps),
                     Err(_) => {
                         if by_pool {
                             eprintln!("cannot open '{p}': dataset does not exist");
@@ -168,8 +168,8 @@ pub fn run(
                 }
             } else {
                 // Separate-vdev engine pool (pools.json).
-                match oxidefs_fuse::engine::Pool::open(&root, p, Txg::MINIMUM) {
-                    Ok(pool) => oxidefs_fuse::engine::dataset_rows(&pool),
+                match oxidefs_server::engine::Pool::open(&root, p, Txg::MINIMUM) {
+                    Ok(pool) => oxidefs_server::engine::dataset_rows(&pool),
                     Err(_) => {
                         if by_pool {
                             eprintln!("cannot open '{p}': dataset does not exist");
@@ -357,12 +357,12 @@ fn altroot_of(
     value
 }
 
-/// Map one engine [`oxidefs_fuse::engine::DatasetRow`] to the requested
+/// Map one engine [`oxidefs_server::engine::DatasetRow`] to the requested
 /// `zfs list` cells (in column order).  Size cells use the `ZFS_NICENUM_BYTES`
 /// variant (e.g. `0` → `"0B"`), matching `zfs list`.  A snapshot row renders
 /// `AVAIL` / `USEDSNAP` / `USEDREFRESERV` as `-` (C `zfs list`).
 fn engine_row_cells(
-    row: &oxidefs_fuse::engine::DatasetRow,
+    row: &oxidefs_server::engine::DatasetRow,
     columns: &[oxidefs_user::dataset::ListColumn],
 ) -> Vec<String> {
     let is_snap = row.r#type == "snapshot";

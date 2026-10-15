@@ -36,12 +36,16 @@ the MVP surface in idiomatic Rust with strict TDD.
 ┌─────────────────────────────────────────────────────────────────┐
 │  commands/opool   commands/ofs   (CLI front-ends)              │
 ├─────────────────────────────────────────────────────────────────┤
-│  crates/oxidefs-fuse   (FUSE bridge, Phase 3)                  │
+│  crates/oxidefs-fuse     (FUSE front-end: /dev/fuse loop +     │
+│                          FUSE wire format / opcode shim)       │
+│  crates/oxidefs-server   (FUSE-agnostic core: context,         │
+│                          control dispatch, engine, tunables)   │
 ├─────────────────────────────────────────────────────────────────┤
 │  crates/oxidefs-safe   (Arc<Mutex<T>> wrappers)                │
 │  crates/oxidefs-ioctl  (IocCmd enum + ZFS_IOC_* constants)     │
 ├─────────────────────────────────────────────────────────────────┤
 │  crates/oxidefs-core   (data model, types, error, cabi)        │
+│  crates/oxidefs-kernel (OS abstraction: FdIo, errno, sync)     │
 ├─────────────────────────────────────────────────────────────────┤
 │  kernel/               (Linux kernel module, Phase 4)          │
 └─────────────────────────────────────────────────────────────────┘

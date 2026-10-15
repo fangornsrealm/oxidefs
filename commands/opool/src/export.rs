@@ -25,19 +25,19 @@ pub(crate) fn cmd_export(
         // device directory (`spa_tryimport` probe); without it, list the
         // registered (exportable) pools.
         if engine_mode() {
-            let root = oxidefs_fuse::engine::default_root();
+            let root = oxidefs_server::engine::default_root();
             match dir {
                 Some(d) => {
                     let devices = list_pool_devices(d)?;
                     if devices.is_empty() {
                         bail!("opool export: no devices found in '{d}'");
                     }
-                    let candidates = oxidefs_fuse::spa_engine::SpaPool::tryimport(&devices)
+                    let candidates = oxidefs_server::spa_engine::SpaPool::tryimport(&devices)
                         .map_err(|e| anyhow::anyhow!("cannot probe '{d}': {e}"))?;
                     return render_importable(&candidates, json);
                 }
                 None => {
-                    let pools = oxidefs_fuse::spa_engine::spa_registered_pools(&root);
+                    let pools = oxidefs_server::spa_engine::spa_registered_pools(&root);
                     if json {
                         println!("{}", serde_json::json!({ "pools": pools }));
                     } else if pools.is_empty() {
@@ -93,9 +93,9 @@ pub(crate) fn cmd_export(
     // Engine path (C `zpool export name…` — silent on success): flush the
     // pool, mark its labels `POOL_STATE_EXPORTED`, and unregister it.
     if engine_mode() {
-        let root = oxidefs_fuse::engine::default_root();
+        let root = oxidefs_server::engine::default_root();
         for n in names {
-            match oxidefs_fuse::spa_engine::spa_export_pool(&root, n, force) {
+            match oxidefs_server::spa_engine::spa_export_pool(&root, n, force) {
                 Ok(()) => {}
                 Err(e) => {
                     let msg = match &e {
@@ -148,7 +148,7 @@ pub(crate) fn cmd_export(
 /// `ONLINE` (C `zpool_state_to_name` on a tryimport probe). Zero
 /// candidates is C parity: `no pools available to import` on stderr with
 /// rc=0 (a nameless list is not an error in C).
-pub(crate) fn render_importable(candidates: &[oxidefs_fuse::Nvlist], json: bool) -> Result<()> {
+pub(crate) fn render_importable(candidates: &[oxidefs_server::Nvlist], json: bool) -> Result<()> {
     if json {
         let arr: Vec<serde_json::Value> = candidates
             .iter()
@@ -181,7 +181,7 @@ pub(crate) fn render_importable(candidates: &[oxidefs_fuse::Nvlist], json: bool)
 
 /// One C `show_import` detail block (the engine MVP shape: a healthy pool,
 /// no comment/status lines).
-fn render_import_block(candidate: &oxidefs_fuse::Nvlist) {
+fn render_import_block(candidate: &oxidefs_server::Nvlist) {
     let name = candidate.get_string("name").unwrap_or("");
     let guid = candidate.get_u64("pool_guid").unwrap_or(0);
 
@@ -192,7 +192,7 @@ fn render_import_block(candidate: &oxidefs_fuse::Nvlist) {
     // walked from depth 2.
     let mut rows: Vec<(usize, String)> = vec![(0, name.to_string())];
     if let Some(tree) = candidate.get_nvlist("vdev_tree") {
-        let tops: Vec<&oxidefs_fuse::Nvlist> = if tree.get_string("type") == Some("root") {
+        let tops: Vec<&oxidefs_server::Nvlist> = if tree.get_string("type") == Some("root") {
             tree.get_nvlist_array("children")
                 .map(|a| a.iter().collect())
                 .unwrap_or_default()
@@ -236,7 +236,7 @@ fn render_import_block(candidate: &oxidefs_fuse::Nvlist) {
 /// `zpool_vdev_name` with `VDEV_NAME_TYPE_ID`, where the id is the pool
 /// table's id, i.e. the label id + 1 since the label table omits the
 /// root vdev).
-fn walk_import_rows(node: &oxidefs_fuse::Nvlist, depth: usize, rows: &mut Vec<(usize, String)>) {
+fn walk_import_rows(node: &oxidefs_server::Nvlist, depth: usize, rows: &mut Vec<(usize, String)>) {
     let display = match node.get_string("path") {
         Some(p) => p.to_string(),
         None => {
@@ -263,8 +263,8 @@ fn pool_state_name(state: u64) -> &'static str {
 
 /// The first leaf's `path` in the candidate's `vdev_tree` (the C list-mode
 /// LOCATION column), or `None` when the config carries no leaf paths.
-fn first_leaf_path(candidate: &oxidefs_fuse::Nvlist) -> Option<String> {
-    fn walk(nv: &oxidefs_fuse::Nvlist) -> Option<String> {
+fn first_leaf_path(candidate: &oxidefs_server::Nvlist) -> Option<String> {
+    fn walk(nv: &oxidefs_server::Nvlist) -> Option<String> {
         if let Some(p) = nv.get_string("path") {
             return Some(p.to_string());
         }

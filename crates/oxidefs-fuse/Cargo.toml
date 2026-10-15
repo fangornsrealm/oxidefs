@@ -1,6 +1,6 @@
 [package]
 name = "oxidefs-fuse"
-description = "OxideFS FUSE interface — bridges FUSE/IOC commands to the safe Rust core"
+description = "OxideFS FUSE front-end — the /dev/fuse run loop and FUSE wire-format shim over the shared oxidefs-server core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,20 +17,14 @@ crate-type = ["rlib"]
 oxidefs-core = { workspace = true }
 oxidefs-ioctl = { workspace = true }
 oxidefs-kernel = { workspace = true }
-oxidefs-nvpair = { workspace = true }
 oxidefs-safe = { workspace = true }
 
-# The ZFS engine (Layer 8/9: ZPL + ZVOL) that the file-backed `engine` module
-# bridges to. Only used from the `#[cfg(not(feature = "no_std"))]` engine path.
-oxidefs-zfs = { workspace = true }
+# The FUSE-agnostic server core: context, control dispatch, engine,
+# tunables (shared with every other front-end).
+oxidefs-server = { workspace = true }
 
-libc = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
 log = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }
-tempfile = { workspace = true }
+serde_json = { workspace = true }

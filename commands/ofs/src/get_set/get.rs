@@ -28,7 +28,7 @@
 //! dataset resolution.
 
 use anyhow::Result;
-use oxidefs_fuse::engine::{dataset_rows, prop_known, user_prop_valid, PropertyRow};
+use oxidefs_server::engine::{dataset_rows, prop_known, user_prop_valid, PropertyRow};
 
 use super::{
     cannot_open, field_title, open_pool, parse_sources, parse_types, quota, require_engine_mode,

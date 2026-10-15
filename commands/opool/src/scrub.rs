@@ -98,8 +98,8 @@ fn scrub_engine(
     pause: bool,
     resume: bool,
 ) -> Result<()> {
-    let root = oxidefs_fuse::engine::default_root();
-    if !oxidefs_fuse::spa_engine::spa_pool_registered(&root, name) {
+    let root = oxidefs_server::engine::default_root();
+    if !oxidefs_server::spa_engine::spa_pool_registered(&root, name) {
         eprintln!("cannot open '{name}': no such pool");
         std::process::exit(1);
     }
@@ -112,7 +112,7 @@ fn scrub_engine(
         return Ok(());
     }
 
-    let mut pool = oxidefs_fuse::spa_engine::SpaPool::open(&root, name)
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "scrub", &e)))?;
 
     if cancel {
