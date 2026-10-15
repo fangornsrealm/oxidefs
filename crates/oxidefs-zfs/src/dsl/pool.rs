@@ -2455,28 +2455,36 @@ impl DslPool {
             BlkPtr::ZERO
         };
 
-        // 3) The `objset_phys_t` (the root): re-read C's current one
+        // 3) The `objset_phys_t` (the root): re-read the current one
         //    (preserving its non-meta-dnode fields), refresh the
         //    meta-dnode's bps / accounting, and rewrite it at the recorded
         //    offset (fresh if C's reservation was too small — the g9 guard).
+        //
+        // The re-read must verify under the checksum the block was last
+        // written with — the one the dataset's current `ds_bp` carries
+        // (C `arc_read` verifies the block pointer's digest). A zero blkptr
+        // verifies the computed digest against the zero digest and fails
+        // `BadChecksum` on **every** ARC miss: the root was then only
+        // "readable" while the same-process `open_dataset_objset` cache
+        // entry survived, and a large write (enough ARC pressure to evict
+        // the 4 KiB root buffer) turned the commit into a spurious
+        // `Corrupt`. Reading under `ds_bp` also serves the fresh-offset
+        // case (C's reservation too small to rewrite in place): the old —
+        // possibly LZ4-compressed — block still holds the non-meta fields
+        // to preserve, while a fresh allocation holds unallocated space.
         let (root_off, root_fresh) = match offs.root {
             Some(o) => (o, false),
             None => (self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?, true),
         };
-        let mut read_bp = BlkPtr::ZERO;
-        read_bp.blk_dva[0] = Dva {
-            asize: OBJSET_PHYS_SIZE_V3 as u64,
-            vdev: 0,
-            offset: root_off,
-            gang: false,
-        };
-        read_bp.lsize = OBJSET_PHYS_SIZE_V3 as u64;
-        read_bp.psize = OBJSET_PHYS_SIZE_V3 as u64;
+        let cur_bp = BlkPtr::from_raw(self.datasets.get(&dsobj).ok_or(Error::Corrupt)?.ds.ds_bp);
+        if cur_bp.is_hole() {
+            return Err(Error::Corrupt);
+        }
         let root_bytes = self
             .arc
             .read(
                 Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
-                &read_bp,
+                &cur_bp,
                 txg,
                 &self.exec,
             )
@@ -8826,6 +8834,132 @@ mod tests {
             os2.read(36, 1, TXG, &arc, &pool2.exec)
                 .expect("obj 36 blk 1 (untouched)"),
             z::OBJ36_1.to_vec()
+        );
+        pool2.close_dataset_objset(data_dsobj, os2);
+    }
+
+    #[test]
+    fn a_to_b_write_path_re_reads_the_root_on_arc_miss() {
+        // Regression: the "large write → cannot write … data corrupt or
+        // checksum mismatch" bug. `assemble_data_root` re-reads the dataset's
+        // `objset_phys_t` root through the ARC to refresh the meta-dnode
+        // before the rewrite. That re-read must verify under the checksum the
+        // block was last written with — the dataset's current `ds_bp` — not a
+        // zero blkptr: a zero checksum decodes to `ZioChecksum::Inherit`
+        // (still a valid request), so on an ARC **miss** the zio pipeline
+        // verifies the computed digest against the zero digest and fails
+        // `BadChecksum`. The read then "worked" only while the same-process
+        // `open_dataset_objset` cache entry survived; a large write (enough
+        // ARC pressure to evict the 4 KiB root buffer) turned the commit into
+        // a spurious `Error::Corrupt`.
+        //
+        // This test forces that miss deterministically — evict the root
+        // buffer right before the sync that re-packs — so it pins the fixed
+        // path independent of ARC sizing (a plain large write is timing-
+        // dependent on the eviction landing between the write and the sync).
+        use crate::dsl::zpl_fixture as z;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        pool1
+            .sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+        pool1
+            .create_dataset("data", TXG)
+            .expect("create the dataset");
+        let data_dsobj = pool1
+            .dataset_by_name("tank/data")
+            .expect("the dataset")
+            .dsobj;
+        pool1
+            .sync(TXG)
+            .expect("sync (wire the dataset's data objset)");
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the refreshed MOS root");
+
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+
+        // Write one body block (obj 36 blk 0) through the objset data path;
+        // the close adopts the superblock and marks the data objset dirty so
+        // the next sync re-packs it into the C-visible dnode array (and
+        // re-reads its root).
+        let mut os = pool
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("open the dataset's data objset");
+        let new_bytes = vec![0xABu8; z::OBJ36_0.len()];
+        os.write(36, 0, new_bytes.clone(), TXG, &arc(), &pool.exec)
+            .expect("write obj 36 blk 0");
+        pool.close_dataset_objset(data_dsobj, os);
+
+        // Force the ARC miss on the root re-read: drop the root buffer — the
+        // dataset's `objset_phys_t`, zbookmark `(dsobj, 0, DATA_ROOT_LV, 0)`
+        // — so the sync's `assemble_data_root` re-read is a guaranteed miss,
+        // the exact path the large-write bug hit when ARC pressure evicted
+        // the buffer between the write and the sync.
+        let root_zb = Zbookmark::from_parts(data_dsobj, 0, DATA_ROOT_LV, 0);
+        pool.arc
+            .buf_free(root_zb)
+            .expect("evict the root buffer (force a miss)");
+        assert!(
+            !pool.arc.has_data(root_zb),
+            "the root buffer is evicted, so the re-read is a miss"
+        );
+
+        // The sync re-packs the data objset and re-reads the root — on the
+        // (now forced) miss. Before the fix this was `Error::Corrupt`
+        // (BadChecksum under the zero blkptr); reading under `ds_bp` it
+        // verifies and succeeds.
+        pool.sync(TXG)
+            .expect("sync (root re-read on an ARC miss must not be Corrupt)");
+        let new_root = pool.last_mos_root().expect("a refreshed MOS root");
+        assert!(!new_root.is_hole());
+
+        // The re-import: the write is C-visible and reads back byte-exact,
+        // and the untouched C records are not clobbered.
+        let exec2 = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool2 = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec2,
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+        )
+        .expect("re-import after the A→B sync");
+        pool2
+            .restore_mos_offsets(new_root, TXG)
+            .expect("restore the mos offsets");
+        let mut os2 = pool2
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("reopen the data objset");
+        let arc = arc();
+        assert_eq!(
+            os2.read(36, 0, TXG, &arc, &pool2.exec)
+                .expect("obj 36 blk 0 (written)"),
+            new_bytes
+        );
+        assert_eq!(
+            os2.read(1, 0, TXG, &arc, &pool2.exec)
+                .expect("obj 1 (untouched)"),
+            z::OBJ1.to_vec()
         );
         pool2.close_dataset_objset(data_dsobj, os2);
     }
