@@ -1,6 +1,8 @@
 .oracle/*
 target/*
 tests/parity/__pycache__
+tests/parity/forensics/__pycache__/
+tests/parity/forensics/*.img
 kernel/oxidefs-kmodule/rust/*
 _*
 *~
