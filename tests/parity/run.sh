@@ -204,12 +204,12 @@ run_oxide_backend() {
     run_x oxide X03 x03_raw.sh
     run_x oxide X04 x04_force_resume.sh
     run_x oxide X05 x05_replicate.sh
-    # K7-10 (P07–P09): P07 runs its clean scrub, then self-SKIPs the
-    # corruption-repair leg (oxide scan has no DTL repair/resilver ranges —
-    # K7-D4/K7-D5) → run_x records the row as SKIP. P08 (add → 2 top-level
-    # mirrors) and P09 (attach → mirror + md5 intact) fully pass on oxide →
-    # run_d (stop on first red).
-    run_x oxide P07 p07_scrub.sh
+    # K7-10 (P07–P09): P07 now runs the full corruption→repair gate on oxide
+    # (the scrub traversal covers MOS + dataset data objsets; the repair is
+    # verified from the durable backing file — the `scan:` block is in-memory,
+    # K7-D6) → run_d (stop on first red). P08 (add → 2 top-level mirrors) and
+    # P09 (attach → mirror + md5 intact) fully pass on oxide → run_d.
+    run_d oxide P07 p07_scrub.sh
     run_d oxide P08 p08_add.sh
     run_d oxide P09 p09_attach.sh
     printf '== backend: oxide complete ==\n'

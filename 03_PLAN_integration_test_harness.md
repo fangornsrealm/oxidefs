@@ -192,6 +192,19 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   PASS/DIFF/SKIP → `summary.tsv`, module refcount 0 at exit). The mask set above
   is shared verbatim with `mask_compare.py` / `userspace.rs::mask`, so L1/L2 and
   this harness agree on "equal".
+- **P07 scrub (K7-10; the oxide corruption→repair leg closed 2026-10-16):**
+  `p07_scrub.sh` is green on **both** backends. The zfs leg uses the
+  persisted `scan:` block + the corrupt leg's CKSUM counter; the oxide leg
+  corrupts ONE confirmed file-data block on leg A, `opool scrub -w` (rc 0)
+  repairs it, and the gate verifies that block is byte-identical to leg B's
+  good copy in the **durable backing file** (the scan state is in-memory,
+  K7-D6 — a separate `opool status` never shows the `scan:` block). The oxide
+  leg locates the block by its bytes (the first 4 KiB of the random ref,
+  hex-encoded, one O(n) `grep -boF` pass over the [6,10] MiB window) — the
+  engine places 4 KiB blocks at **512B-aligned (not 4K-aligned)** offsets
+  interleaved with free space, so a 4K-grid scan or a region byte-compare
+  cannot pin it down (a corrupted unallocated byte is not scrubbed). `run.sh`:
+  `run_d oxide P07` (was `run_x` + self-SKIP as the "documented engine gap").
 
 **Referenced by:** `PLAN_K0.md` (P03/D02), `PLAN_K2.md` (P01/P03/P04),
 `PLAN_K3.md` (P05/P06), `PLAN_K4.md` (D01–D04), `PLAN_K5.md` (S01–S03),

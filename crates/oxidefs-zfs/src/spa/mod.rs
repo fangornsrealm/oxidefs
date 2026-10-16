@@ -82,7 +82,6 @@ use oxidefs_kernel::time::TimeSource;
 use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;
-use crate::dmu::objset::Objset;
 use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
@@ -2492,23 +2491,49 @@ impl Spa {
         nv
     }
 
-    /// Scrub the pool's MOS (K7-3, C `dsl_scan_scrub_cb` +
-    /// `vdev_mirror_io_start`): read + checksum-verify every block on every
-    /// mirror leg, repair the bad legs from a good one's **physical** bytes,
-    /// and return the finished scan's C-ABI statistics (C
-    /// `zpool_scrub_stat_t`).
+    /// The pool's full scrub traversal target (C `dsl_scan` over every
+    /// objset of the pool): the MOS (objset 1) **plus every dataset's data
+    /// objset** — the dataset blocks are the file data the P07
+    /// corruption-repair gate exercises.
     ///
-    /// The MVP scope is the MOS (objset 1); the dataset data objsets are
-    /// added with the engine verbs (K7-7/K7-8). `unix_time` is the
-    /// caller-supplied clock (the scan machine is `no_std`-clean and
-    /// clock-free; C `scn_start_time` / `scn_end_time`).
+    /// A dataset whose data-objset record is not yet in the pool superblock
+    /// (a B→A dataset — the record is built lazily by
+    /// [`DslPool::open_dataset_objset`]) is opened read-only via
+    /// [`DslPool::open_objset_for_scan`]; a dataset with no data-objset root
+    /// at all (a hole `ds_bp`) contributes no blocks.
+    fn gather_scan_blocks(&self, txg: Txg) -> Vec<(Zbookmark, BlkPtr)> {
+        let mut blocks = Vec::new();
+        let objsets = core::iter::once(MOS_OBJSET_ID).chain(self.dsl.datasets().keys().copied());
+        for id in objsets {
+            let Ok(os) = self.dsl.open_objset_for_scan(id, txg) else {
+                continue;
+            };
+            for objid in os.object_ids() {
+                let Some(dn) = os.dnode(objid) else {
+                    continue;
+                };
+                for (level, blkid, bp) in dn.bptree().iter() {
+                    blocks.push((dn.bookmark(level, blkid), *bp));
+                }
+            }
+        }
+        blocks
+    }
+
+    /// Scrub the pool (K7-3, C `dsl_scan_scrub_cb` +
+    /// `vdev_mirror_io_start`): read + checksum-verify every block of every
+    /// objset (the MOS + each dataset's data objset) on every mirror leg,
+    /// repair the bad legs from a good one's **physical** bytes, and return
+    /// the finished scan's C-ABI statistics (C `zpool_scrub_stat_t`).
+    ///
+    /// `unix_time` is the caller-supplied clock (the scan machine is
+    /// `no_std`-clean and clock-free; C `scn_start_time` / `scn_end_time`).
     ///
     /// # Errors
     ///
     /// - [`Error::NotPermitted`] — the pool is not open;
     /// - [`Error::InvalidArgument`] — no leaf devices (nothing to scrub);
-    /// - [`Error::NotFound`] — the MOS is missing from the pool;
-    /// - the mapped ZIO / load error on a failed MOS open / block read.
+    /// - the mapped ZIO / load error on a failed objset open / block read.
     pub fn scrub(&self, unix_time: u64) -> OxideResult<ZpoolScrubStat> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
@@ -2527,28 +2552,9 @@ impl Spa {
         let mut scan = DslScan::new(POOL_SCAN_SCRUB, txg.to_u64());
         scan.set_start_time(unix_time);
 
-        // Open the MOS read-only (the C `dsl_scan` traversal target; the
-        // pool's I/O backend fans out the reads to the legs).
-        let os = Objset::open(
-            self.dsl.sb().clone(),
-            self.dsl.arc(),
-            MOS_OBJSET_ID,
-            txg,
-            self.dsl.exec(),
-        )?;
-
-        // Gather the (bookmark, block pointer) pairs — the C
-        // `dsl_scan_recurse` traversal (object → dnode → block tree).
-        let mut blocks: Vec<(Zbookmark, BlkPtr)> = Vec::new();
-        for objid in os.object_ids() {
-            let Some(dn) = os.dnode(objid) else {
-                continue;
-            };
-            let tree = dn.bptree();
-            for (level, blkid, bp) in tree.iter() {
-                blocks.push((dn.bookmark(level, blkid), *bp));
-            }
-        }
+        // The (bookmark, block pointer) pairs — the C `dsl_scan_recurse`
+        // traversal (object → dnode → block tree) over every objset.
+        let blocks = self.gather_scan_blocks(txg);
 
         // The per-block read/verify/repair step (K7-3) + the K7-2 folds.
         // (The per-block outcomes are the acceptance surface; the stats are
@@ -2563,10 +2569,11 @@ impl Spa {
     }
 
     /// Start a scan (C `zpool scrub` → `dsl_scan_setup`): enumerate the
-    /// MOS blocks, create the [`DslScan`] state machine, and store it on
-    /// [`Self::scan`]. The scan is driven by subsequent [`Self::sync`]
-    /// calls (C `spa_sync` order: scan check → data sync → scan sync →
-    /// config sync).
+    /// pool's blocks (the MOS + every dataset's data objset — the C
+    /// `dsl_scan` traversal target), create the [`DslScan`] state machine,
+    /// and store it on [`Self::scan`]. The scan is driven by subsequent
+    /// [`Self::sync`] calls (C `spa_sync` order: scan check → data sync →
+    /// scan sync → config sync).
     ///
     /// `func` is the `pool_scan_func_t` (`POOL_SCAN_SCRUB` /
     /// `POOL_SCAN_RESILVER` / `POOL_SCAN_ERRORSCRUB`). `unix_time` is the
@@ -2578,8 +2585,7 @@ impl Spa {
     /// - [`Error::NotPermitted`] — the pool is not open;
     /// - [`Error::InvalidArgument`] — no leaf devices;
     /// - [`Error::PoolStateError`] — a scan is already in progress
-    ///   (C `EBUSY`);
-    /// - [`Error::NotFound`] — the MOS is missing from the pool.
+    ///   (C `EBUSY`).
     pub fn start_scan(&mut self, func: u64, unix_time: u64) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
@@ -2597,33 +2603,24 @@ impl Spa {
         let base = VDEV_LABEL_START_SIZE;
         let txg = Txg::from_u64(self.txg.lock().current_txg());
 
-        // Open the MOS read-only (C `dsl_scan` traversal target).
-        let os = Objset::open(
-            self.dsl.sb().clone(),
-            self.dsl.arc(),
-            MOS_OBJSET_ID,
-            txg,
-            self.dsl.exec(),
-        )?;
-
-        // Gather the (bookmark, block pointer) pairs — the C
-        // `dsl_scan_recurse` traversal (object → dnode → block tree).
-        let mut blocks: Vec<(Zbookmark, BlkPtr)> = Vec::new();
-        let mut to_examine: u64 = 0;
-        for objid in os.object_ids() {
-            let Some(dn) = os.dnode(objid) else {
-                continue;
-            };
-            let tree = dn.bptree();
-            for (level, blkid, bp) in tree.iter() {
-                let bm = dn.bookmark(level, blkid);
+        // The (bookmark, block pointer) pairs — the C `dsl_scan_recurse`
+        // traversal (object → dnode → block tree) over every objset (the MOS
+        // + each dataset's data objset).
+        let blocks = self.gather_scan_blocks(txg);
+        let to_examine: u64 = blocks
+            .iter()
+            .map(|(_, bp)| {
                 if !bp.is_hole() && !bp.is_embedded() {
-                    let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
-                    to_examine = to_examine.saturating_add(psize);
+                    if bp.psize != 0 {
+                        bp.psize
+                    } else {
+                        bp.lsize
+                    }
+                } else {
+                    0
                 }
-                blocks.push((bm, *bp));
-            }
-        }
+            })
+            .sum();
 
         let mut scan = DslScan::new(func, txg.to_u64());
         scan.set_start_time(unix_time);
@@ -2998,6 +2995,7 @@ fn build_node(
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
+    use crate::dmu::objset::Objset;
     use oxidefs_kernel::blockio::{BlockIo, BlockIoError, FileBlockIo};
     use oxidefs_kernel::sync::Arc;
 
@@ -3757,6 +3755,76 @@ mod tests {
         .unwrap();
         let data = os
             .read(objid, blkid, txg, spa.dsl.arc(), spa.dsl.exec())
+            .unwrap();
+        assert_eq!(data.len(), bp.lsize as usize);
+
+        // The second scrub: zero errors, zero repair I/O.
+        let stat2 = spa.scrub(T1).unwrap();
+        assert_eq!(stat2.zs_state, 0);
+        assert_eq!(stat2.zs_errors, 0);
+        assert_eq!(stat2.zs_bytes_processed, 0);
+        assert!(stat2.zs_bytes_examined >= psize);
+    }
+
+    /// The first real (non-hole, non-embedded, level-0) block of `dsobj`'s
+    /// **data objset** as an `(objid, blkid, blkptr)` triple — a created ZPL
+    /// dataset's data objset carries a 6-level meta-dnode tree whose level-0
+    /// dnode-array blocks are real fletcher4 device blocks (the file data the
+    /// P07 corruption-repair gate exercises).
+    fn first_real_dataset_block(spa: &Spa, dsobj: u64) -> (u64, u64, BlkPtr) {
+        let txg = Txg::from_u64(spa.txg.lock().current_txg());
+        let os = spa.dsl().open_objset_for_scan(dsobj, txg).unwrap();
+        for objid in os.object_ids() {
+            if let Some(dn) = os.dnode(objid) {
+                for (level, blkid, bp) in dn.bptree().iter() {
+                    if level == 0 && !bp.is_hole() && !bp.is_embedded() {
+                        return (objid, blkid, *bp);
+                    }
+                }
+            }
+        }
+        panic!("a created dataset's data objset has real blocks");
+    }
+
+    #[test]
+    fn scrub_repairs_a_corrupted_dataset_block_and_is_clean_on_rescan() {
+        let (mut spa, l0, l1) = fresh_mirror();
+        // A real ZPL dataset: its data objset (objset id = the dsobj) holds
+        // the file data the P07 corruption-repair gate targets — the old
+        // MOS-only scrub never visited it.
+        spa.create_dataset("data").unwrap();
+        spa.sync(&FixedTime(T1)).unwrap();
+
+        // The dataset's dsobj (the data-objset id); the name is the full
+        // path the pool joins under its own name ("mirror/data").
+        let dsobj = spa.dsl().dataset_by_name("mirror/data").unwrap().dsobj;
+        let (objid, blkid, bp) = first_real_dataset_block(&spa, dsobj);
+        let dev_off = bp.blk_dva[0].offset + VDEV_LABEL_START_SIZE;
+        let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+
+        // Corrupt leg 1 with a known pattern (the first 8 bytes).
+        let good = l0.bytes(dev_off, psize as usize);
+        let mut bad = good.clone();
+        for b in bad.iter_mut().take(8) {
+            *b ^= 0xFF;
+        }
+        l1.put(dev_off, &bad);
+
+        // The first scrub repairs the bad dataset block from leg 0.
+        let stat = spa.scrub(T1).unwrap();
+        assert_eq!(stat.zs_state, 0); // Finished -> idle (0)
+        assert_eq!(stat.zs_errors, 1); // the one bad block (the K7 fold)
+        assert_eq!(stat.zs_bytes_processed, psize); // repair counted
+        assert!(stat.zs_bytes_examined >= psize);
+
+        // The bad leg is byte-identical to the good leg again.
+        assert_eq!(l1.bytes(dev_off, psize as usize), good);
+
+        // The data reads back through the ARC, checksum verified.
+        let txg = Txg::from_u64(spa.txg.lock().current_txg());
+        let mut os = spa.dsl().open_objset_for_scan(dsobj, txg).unwrap();
+        let data = os
+            .read(objid, blkid, txg, spa.dsl().arc(), spa.dsl().exec())
             .unwrap();
         assert_eq!(data.len(), bp.lsize as usize);
 

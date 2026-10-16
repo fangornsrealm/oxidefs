@@ -321,17 +321,34 @@ lands in *this repo*, and the unit test that must exist when it's done.
   §2.3): clean -> examined; repaired -> examined + error +
   `processed += psize` (once per block, not per leg); unrecoverable (no good
   leg, or the repair write fails) -> examined + error only; hole/embedded ->
-  skipped, no I/O. Two P07 acceptance tests in `spa/mod.rs` (plan §2.3
-  "Acceptance test", MOS-scoped until the K7-7/K7-8 engine verbs add the
-  dataset data objsets): `scrub_of_clean_mirror_issues_no_repair_io`
+  skipped, no I/O. Three P07 acceptance tests in `spa/mod.rs` (plan §2.3
+  "Acceptance test"): `scrub_of_clean_mirror_issues_no_repair_io`
   (fresh mirror: `zs_errors == 0`, `zs_bytes_processed == 0`,
-  `zs_bytes_examined > 0`) and
+  `zs_bytes_examined > 0`),
   `scrub_repairs_a_corrupted_mirror_leg_and_is_clean_on_rescan` (corrupt leg
-  1's bytes at the block's device offset -> `zs_errors == 1`,
+  1's bytes at a MOS block's device offset -> `zs_errors == 1`,
   `zs_bytes_processed == psize`, the bad leg byte-identical to the good leg,
   the block reads back through the ARC with checksum verified, second scrub
-  `zs_errors == 0` / `zs_bytes_processed == 0`). `cargo test --workspace`
-  green (oxidefs-zfs 946/946), `no_std` check clean.
+  `zs_errors == 0` / `zs_bytes_processed == 0`), and
+  `scrub_repairs_a_corrupted_dataset_block_and_is_clean_on_rescan` (corrupt
+  leg 1's bytes at a real level-0 DATASET block's device offset -> same
+  asserts) — added 2026-10-16 with the traversal fix below, the scrub's
+  block enumeration now covering MOS **and** the dataset data objsets.
+  `cargo test --workspace` green (oxidefs-zfs 1209/1209 lib), `no_std`
+  check clean.
+- **Status (2026-10-16):** traversal fix — `Spa::gather_scan_blocks` now
+  iterates `once(MOS_OBJSET_ID).chain(datasets().keys())`, opening each
+  objset via the new read-only `DslPool::open_objset_for_scan(&self, id,
+  txg)` (`dsl/pool.rs`): it builds a record on a CLONED superblock from the
+  dataset's `ds_bp` when one is absent (B→A lazy records are never inserted
+  into `sb.objsets` — `DslPool::open_dataset_objset` does that lazily), so
+  the pool state is untouched and the open is `&self`/scrub-safe (a scrub
+  must not mark datasets dirty). Previously only the MOS objset was
+  enumerated, so a corrupted file-data block was never visited — the
+  corruption→repair leg of the P07 oxide gate was self-SKIP'd as a
+  "documented engine gap" (K7-D4/K7-D5, §2.10) when in fact the repair
+  machinery worked; only the traversal scope was missing. With this, the
+  P07 gate is green on **both** backends (see §2.10, 2026-10-16 entry).
 
 - **C reference:** `dsl_scan.c:4833 dsl_scan_scrub_cb`, `:4895
   dsl_scan_scrub_done`, `:3222-3542 scan_io_queue_read/_write`; the mirror
@@ -848,11 +865,50 @@ lands in *this repo*, and the unit test that must exist when it's done.
     CKSUM counter rises from 0 to >0, the file md5 is intact — a mirror with one
     good leg repairs the bad leg and reports **0 unrecoverable errors**, so
     the signal is the nonzero `repaired <size>`, not "N errors"; a second
-    scrub is `repaired 0B`). oxide: clean `opool scrub -w` (rc 0) + mirror
-    topology + md5 intact; the corruption-repair leg self-`skip()`s (K7-D4/
-    K7-D5 — the oxide scan *detects* the mismatch but fails with "data
-    corrupt or checksum mismatch" instead of repairing; never corrupt an
-    oxide leg — a failed scrub can leave the pool unopenable).
+    scrub is `repaired 0B`). oxide: the full corruption→repair gate too
+    (since 2026-10-16 — see the entry below): corrupt ONE confirmed
+    file-data block on leg A, `opool scrub -w` (rc 0) repairs it from leg B,
+    the block is byte-identical to leg B's good copy in the durable backing
+    file, pool online with both legs, file md5 intact, second scrub clean.
+    The oxide gate verifies the repair from the **backing file**, not from
+    `opool status`: the scan state is in-memory (K7-D6 — `scn_queue_obj`
+    stays 0, `DslScanPhys` is defined but never persisted), so a separate
+    `opool status`/`scrub -s` process never sees the `scan:` block.
+  - **P07 oxide corruption→repair gate closed (2026-10-16).** The
+    self-`skip()` above was the wrong diagnosis: the repair machinery
+    (per-leg read + verify + rewrite, `dsl/scrub.rs`) worked — the gap was
+    **traversal scope**. `Spa::gather_scan_blocks` enumerated only the MOS
+    objset (objset 1); the dataset data objsets where file data lives were
+    never visited, so a corrupted file-data block could never be repaired
+    (and corrupting a *metadata* block made the scrub fail with `Error::Corrupt`
+    — the "oxide scan fails with 'data corrupt'" the old skip cited — because
+    the corrupted block was never in the scan's block set to begin with).
+    Fix: `DslPool::open_objset_for_scan` (read-only open on a cloned sb;
+    builds a B→A lazy record from `ds_bp` when absent) + `gather_scan_blocks`
+    iterating MOS + every dataset (see §2.3, 2026-10-16). Acceptance test
+    `scrub_repairs_a_corrupted_dataset_block_and_is_clean_on_rescan` green.
+    (The old skip's "fails with 'data corrupt'" symptom had two causes:
+    corrupting a block the traversal itself must read — an objset root /
+    dnode block — fails the enumeration with `Error::Corrupt`; corrupting
+    a file-data block left it silently unrepaired, because the old
+    MOS-only traversal never visited it.)
+    Harness rework (the old driver corrupted a 2 MiB region and byte-compared
+    the whole region — that failed for two layout reasons now known):
+    (a) the data region is **interleaved with free space** — scrub only
+    rewrites allocated blocks, so unallocated bytes in the region stay
+    corrupted and the legs still differ; (b) the engine places 4 KiB blocks
+    at **512B-aligned (not 4K-aligned)** offsets (all 1024 blocks of the
+    4 MiB file sit at `≡ 0xA00 mod 0x1000`, packed contiguously past the
+    4 MiB label + ~3 MiB of MOS/ZPL metadata), so a 4K-grid scan finds no
+    block. The gate now locates ONE file-data block by its bytes — the
+    first 4 KiB of the random ref file, hex-encoded and `grep -boF`'d over
+    the [6,10] MiB window in one O(n) pass (a metadata block can never
+    match random ref data) — corrupts that exact block, and asserts the
+    block is byte-identical to leg B's good copy after `opool scrub -w`
+    (durable in the backing file; `pool_file_md5` intact; second `scrub -w`
+    rc 0). `run.sh`: `run_x oxide P07` → `run_d oxide P07` (no longer a
+    self-SKIP row); the K7-D4/K7-D5 "no DTL repair" citation is retired for
+    the P07 path — the repair was never the missing piece.
   - **P08** — zfs: `zpool add <pool> mirror <lo> <lo>` (C enforces a
     matching top-level replication level — a bare single on a mirror pool
     is refused "mismatched replication level" unless forced, which the

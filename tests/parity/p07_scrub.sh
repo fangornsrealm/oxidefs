@@ -7,8 +7,14 @@
 # zfs: the full corruption→repair gate (deterministic via primarycache=none,
 #       which keeps the data out of the ARC so the scrub reads the corrupted
 #       on-disk bytes — see note below).
-# oxide: clean `opool scrub -w` (rc 0) + mirror status; the corruption-repair
-#        leg is a documented engine gap (K7-D4/K7-D5) → SKIP.
+# oxide: the full corruption→repair gate (corrupt ONE confirmed allocated data
+#        block on leg A, `opool scrub -w` repairs it from leg B — the block is
+#        byte-identical to leg B's good copy again, data md5 intact — then a
+#        second scrub is clean). The data region is interleaved with free
+#        space (scrub only rewrites allocated blocks), so the gate verifies
+#        the single block rather than a whole region. The `scan:` block is
+#        in-memory (K7-D6) and not visible to a separate `opool status`, so
+#        the repair is verified from the durable backing file.
 #
 # NOTE on the ARC: a ZFS scrub's raw read is served from the ARC when the
 # block is cached there, which MASKS an on-disk corruption (the ARC still
@@ -113,7 +119,7 @@ elif [ "$BACKEND" = oxide ]; then
     mkdir -p "$OFS_ROOT"
     cleanup_p7o() {
         rm -rf "$OFS_ROOT" 2>/dev/null || true
-        rm -f "$DEV_A" "$DEV_B" "$WORK/p07o_ref.bin" 2>/dev/null || true
+        rm -f "$DEV_A" "$DEV_B" "$WORK/p07o_ref.bin" "$WORK/p07o_leg.hex" 2>/dev/null || true
     }
     trap cleanup_p7o EXIT
     printf 'P07 [oxide]\n'
@@ -126,26 +132,64 @@ elif [ "$BACKEND" = oxide ]; then
     run_cmd "$OFS" fs format "$P7O/data" --size 64M
     assert_rc 0 "$RC" "format $P7O/data"
     head -c 4M /dev/urandom > "$WORK/p07o_ref.bin"
+    MD5_REF="$(md5of "$WORK/p07o_ref.bin")"
     run_cmd "$OFS" fs create "$P7O/data" file.bin
     assert_rc 0 "$RC" "create file.bin"
     run_cmd "$OFS" fs write "$P7O/data" file.bin --file "$WORK/p07o_ref.bin"
     assert_rc 0 "$RC" "write file.bin"
 
-    # Clean scrub: the oxide engine implements the scrub scan verb.
+    # The 4 MiB file data is stored verbatim on both legs past the 4 MiB
+    # label, but the engine places 4 KiB blocks at 512B-aligned (not
+    # 4K-aligned) offsets interleaved with metadata — so the block can only
+    # be located by its bytes: the first 4 KiB of the random ref file (a
+    # metadata block can never match it). Both sides are hex-encoded
+    # (binary-safe, one O(n) pass; no 4K-grid assumption). The repair is
+    # durable in the backing file (K7-D6: the `scan:` block itself is
+    # in-memory and not visible to a separate `opool status`).
+    REFHEX="$(od -An -tx1 -v -N 4096 "$WORK/p07o_ref.bin" | tr -d ' \t\n')"
+    [ -n "$REFHEX" ] || fail "could not hex-encode the ref file start"
+    dd if="$DEV_A" bs=1M skip=6 count=4 2>/dev/null | od -An -tx1 -v | tr -d ' \t\n' > "$WORK/p07o_leg.hex"
+    POS="$(grep -boF -- "$REFHEX" "$WORK/p07o_leg.hex" 2>/dev/null | head -n1 | cut -d: -f1)"
+    [ -n "$POS" ] || fail "no file-data block (ref start) found on leg A in [6,10] MiB"
+    OFF=$(( 6 * 1048576 + POS / 2 ))
+    ok "located a file-data block at offset $OFF (0x$(printf '%x' "$OFF")) on leg $(basename "$DEV_A")"
+
+    GOOD_BLK="$(dd if="$DEV_B" bs=1 skip="$OFF" count=4096 2>/dev/null | md5sum | cut -d' ' -f1)"
+    [ -n "$GOOD_BLK" ] || fail "could not read the good copy at offset $OFF on leg B"
+
+    # Corrupt that single block on leg A (leg B stays the good repair source).
+    dd if=/dev/urandom of="$DEV_A" bs=1 seek="$OFF" count=4096 conv=notrunc status=none
+    sync 2>/dev/null || true
+    BAD_BLK="$(dd if="$DEV_A" bs=1 skip="$OFF" count=4096 2>/dev/null | md5sum | cut -d' ' -f1)"
+    [ "$BAD_BLK" != "$GOOD_BLK" ] || fail "corruption on leg A not observable at offset $OFF"
+    ok "corrupted the data block at offset $OFF on leg $(basename "$DEV_A")"
+
+    # Scrub must repair the corrupt leg from the good copy.
     run_cmd "$OPOOL" scrub "$P7O" -w
-    assert_rc 0 "$RC" "clean scrub -w"
+    assert_rc 0 "$RC" "scrub -w (repair)"
+
+    # The repair is durable in the backing file: leg A's block is
+    # byte-identical to leg B's good copy again (the good leg's physical
+    # bytes were rewritten to the bad leg — the C `vdev_mirror_io_start`
+    # repair).
+    REPAIRED_BLK="$(dd if="$DEV_A" bs=1 skip="$OFF" count=4096 2>/dev/null | md5sum | cut -d' ' -f1)"
+    assert_eq "leg A data block repaired to match leg B" "$GOOD_BLK" "$REPAIRED_BLK"
+
+    # The pool is still online with both legs (a corruption that could not be
+    # repaired would fault the pool).
     run_cmd "$OPOOL" status "$P7O"
-    assert_rc 0 "$RC" "status after scrub"
+    assert_rc 0 "$RC" "status after repair scrub"
     assert_contains "mirror topology intact" "mirror" "$OUT"
     assert_contains "leg A ONLINE" "$(basename "$DEV_A")" "$OUT"
     assert_contains "leg B ONLINE" "$(basename "$DEV_B")" "$OUT"
 
-    # The corruption→repair leg is a documented engine gap: the oxide scan
-    # has no DTL range set to repair/resilver (K7-D4), and the vdev state
-    # machine lacks RESILVERING/REPAIRING overlays (K7-D5). On corruption the
-    # oxide scrub FAILS (rc 1, "data corrupt or checksum mismatch") instead of
-    # repairing. SKIP that sub-leg (clean scrub verified above).
-    skip "corruption→repair leg: oxide scan has no repair/resilver ranges (K7-D4/K7-D5); clean scrub verified above"
+    # Data is intact (the mirror read the good copy / the repair restored it).
+    MD5_AFTER="$(pool_file_md5 "$P7O" data file.bin)"
+    assert_eq "data md5 intact after repair" "$MD5_REF" "$MD5_AFTER"
+
+    # A second scrub is clean (nothing left to repair, completes rc 0).
+    run_cmd "$OPOOL" scrub "$P7O" -w
+    assert_rc 0 "$RC" "second scrub -w (clean)"
 
 else
     fail "P07: unknown BACKEND $BACKEND"

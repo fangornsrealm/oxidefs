@@ -2236,6 +2236,31 @@ impl DslPool {
         Objset::open(self.sb.clone(), &self.arc, dsobj, txg, &self.exec)
     }
 
+    /// The read-only twin of [`Self::open_dataset_objset`] for a `&self`
+    /// caller (K7 scrub traversal): the same record construction (a B→A
+    /// dataset's data-objset record is built lazily — the pool superblock
+    /// never carries it), but the record is installed on a **cloned**
+    /// superblock, so the pool state is untouched (a scrub must not mark
+    /// datasets dirty or re-pack).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_dataset_objset`].
+    pub(crate) fn open_objset_for_scan(&self, id: u64, txg: Txg) -> OxideResult<Objset> {
+        let mut sb = self.sb.clone();
+        if sb.objsets.get(&id).is_none() {
+            let ds = self.datasets.get(&id).ok_or(Error::DatasetNotFound)?;
+            let bp = BlkPtr::from_raw(ds.ds.ds_bp);
+            if bp.is_hole() {
+                return Err(Error::Corrupt);
+            }
+            let (rec, c_views, _offs) = c_data_objset(&self.arc, &self.exec, txg, id, bp)?;
+            sb.objsets.insert(id, rec);
+            sb.c_views.extend(c_views);
+        }
+        Objset::open(sb, &self.arc, id, txg, &self.exec)
+    }
+
     /// Close `dsobj`'s data objset and adopt its superblock (C
     /// `dmu_objset_close`'s hand-off, the [`Self::rewrite_mos_config`]
     /// pattern), marking the dataset's data objset dirty so the next
