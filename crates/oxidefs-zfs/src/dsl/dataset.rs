@@ -39,6 +39,8 @@ use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::Mutex;
 
+use crate::dmu::geometry::{dnode_size_for_dnodesize, dnodesize_name};
+use crate::dmu::phys::DNODE_MIN_SIZE;
 use crate::dmu::space::DmuSuperblock;
 use crate::io::zio::ZioExecutor;
 use crate::resume::ResumeToken;
@@ -49,8 +51,8 @@ use super::abi::{
     DD_USED_SNAP, DSL_DATASET_HEADER_SIZE, ZFS_BOOKMARK_PHYS_SIZE,
 };
 use super::deadlist::Deadlist;
-use super::feature::{feature_desc, SpaFeature, SpaFeatureType};
-use super::prop::{DslProps, KNOWN_PROPS};
+use super::feature::{feature_desc, SpaFeature, SpaFeatureType, SPA_FEATURE_LARGE_DNODE};
+use super::prop::{DslPropValue, DslProps, KNOWN_PROPS};
 
 /// The MOS block size the dataset object's block 0 is written with (C
 /// `SPA_OLD_MAXBLOCKSIZE` for pool metadata objects).
@@ -438,6 +440,30 @@ impl DslDataset {
             return Err(Error::InvalidArgument);
         }
         self.features.remove(&feature);
+        Ok(())
+    }
+
+    /// Set the dataset's `dnodesize` and, with it, the `large_dnode` feature —
+    /// the **signal that tells the reader which dnode geometry to expect**
+    /// (C: the `dnodesize` dataset property + the `org.zfsonlinux:large_dnode`
+    /// feature bit, C `dsl_dataset_create_sync_dd` activating the feature
+    /// from `dnodesize != legacy`). `legacy` is the 512-byte dnode and leaves
+    /// the feature off; any larger size (`auto` / `1k` … `16k`) turns it on.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `value` is not a valid `dnodesize`
+    ///   (C `zprop_check_dnodesize`).
+    pub fn apply_dnodesize(&mut self, value: u64) -> OxideResult<()> {
+        let size = dnode_size_for_dnodesize(value).ok_or(Error::InvalidArgument)?;
+        let name = dnodesize_name(value).ok_or(Error::InvalidArgument)?;
+        self.props
+            .set("dnodesize", DslPropValue::Str(String::from(name)))?;
+        if size > DNODE_MIN_SIZE {
+            self.activate_feature(SPA_FEATURE_LARGE_DNODE, alloc::vec![1])?;
+        } else {
+            self.deactivate_feature(SPA_FEATURE_LARGE_DNODE)?;
+        }
         Ok(())
     }
 
@@ -1490,6 +1516,50 @@ mod tests {
             d2.header_bytes(),
             block,
             "the round-trip must be byte-identical"
+        );
+    }
+
+    #[test]
+    fn apply_dnodesize_toggles_large_dnode_feature() {
+        use crate::dmu::geometry::{DNSIZE_4K, DNSIZE_LEGACY};
+        use crate::dsl::prop::DslPropValue;
+        let mut d = ds("tank/data");
+        // Fresh datasets are legacy 512-byte dnodes, feature off.
+        assert!(!d.feature_is_active(SPA_FEATURE_LARGE_DNODE));
+        assert_eq!(
+            d.props.get("dnodesize").unwrap(),
+            DslPropValue::Str("legacy".into())
+        );
+
+        // `4k`: prop set, `large_dnode` feature on.
+        d.apply_dnodesize(DNSIZE_4K).unwrap();
+        assert!(d.feature_is_active(SPA_FEATURE_LARGE_DNODE));
+        assert_eq!(
+            d.props.get("dnodesize").unwrap(),
+            DslPropValue::Str("4k".into())
+        );
+
+        // Back to `legacy`: prop reset, feature off again.
+        d.apply_dnodesize(DNSIZE_LEGACY).unwrap();
+        assert!(!d.feature_is_active(SPA_FEATURE_LARGE_DNODE));
+        assert_eq!(
+            d.props.get("dnodesize").unwrap(),
+            DslPropValue::Str("legacy".into())
+        );
+    }
+
+    #[test]
+    fn apply_dnodesize_rejects_invalid_values() {
+        let mut d = ds("tank/data");
+        assert!(matches!(
+            d.apply_dnodesize(123),
+            Err(Error::InvalidArgument)
+        ));
+        // Nothing was applied.
+        assert!(!d.feature_is_active(SPA_FEATURE_LARGE_DNODE));
+        assert_eq!(
+            d.props.get("dnodesize").unwrap(),
+            DslPropValue::Str("legacy".into())
         );
     }
 }

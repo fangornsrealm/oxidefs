@@ -22,9 +22,11 @@
 //!
 //! ## no_std
 //!
-//! `no_std`-clean: pure integer math, no I/O.
+//! `no_std`-clean: pure integer math and byte-slice parsing, no I/O.
 
-use super::phys::DNODE_MIN_SIZE;
+use alloc::vec::Vec;
+
+use super::phys::{DnodePhys, DNODE_MIN_SIZE};
 
 /// `DNODE_BLOCK_SHIFT` — the dnode-array (slot) block is 16 KiB (C `14`).
 pub const DNODE_BLOCK_SHIFT: usize = 14;
@@ -138,6 +140,51 @@ pub fn dnodesize_for_size(size: usize) -> Option<u64> {
     })
 }
 
+/// A live dnode found by the slot walk of a dnode-array block
+/// ([`iter_dnode_array`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayDnode {
+    /// The object id: `firstobj + slot`. C `dnode_next_offset_level` walks
+    /// by *slot* and the object id at slot `i` is `block_base + i` — a large
+    /// dnode's interior slots are consumed object ids, not dnodes.
+    pub objid: u64,
+    /// The 0-based slot (512-byte unit) of the dnode's first slot in the
+    /// block.
+    pub slot: u64,
+    /// `dn_extra_slots` — the dnode occupies `extra_slots + 1` slots.
+    pub extra_slots: u8,
+}
+
+/// Walk a dnode-array block the way C `dnode_next_offset_level` does
+/// (`dnode.c:2611`): a live dnode with `dn_extra_slots == e` occupies
+/// `e + 1` 512-byte slots, so the next dnode starts `e + 1` slots later
+/// (`i += dnp[i].dn_extra_slots + 1`); free slots (`dn_type == 0`) are
+/// skipped.
+///
+/// `firstobj` is the object id of slot 0 of the block (C `block_base`,
+/// normally `block_id * 32`). Returns the live dnodes in slot order.
+#[must_use]
+pub fn iter_dnode_array(block: &[u8], firstobj: u64) -> Vec<ArrayDnode> {
+    let mut out = Vec::new();
+    let mut slot = 0u64;
+    loop {
+        let off = (slot as usize) * DNODE_MIN_SIZE;
+        if off + DNODE_MIN_SIZE > block.len() {
+            break; // past the last full 512-byte slot
+        }
+        let phys = DnodePhys::from_bytes(&block[off..off + DNODE_MIN_SIZE]);
+        if phys.dn_type != 0 {
+            out.push(ArrayDnode {
+                objid: firstobj + slot,
+                slot,
+                extra_slots: phys.dn_extra_slots,
+            });
+        }
+        slot += 1 + phys.dn_extra_slots as u64;
+    }
+    out
+}
+
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {
@@ -205,5 +252,107 @@ mod tests {
         assert_eq!(dnodesize_for_size(1024), Some(DNSIZE_1K));
         assert_eq!(dnodesize_for_size(16384), Some(DNSIZE_16K));
         assert_eq!(dnodesize_for_size(999), None);
+    }
+
+    fn rec(dn_type: u8, extra_slots: u8) -> [u8; DNODE_MIN_SIZE] {
+        let mut p = DnodePhys::zeroed();
+        p.dn_type = dn_type;
+        p.dn_extra_slots = extra_slots;
+        p.to_bytes()
+    }
+
+    #[test]
+    fn iter_walks_mixed_stride_like_c() {
+        // A 16 KiB array block: slot 0 legacy (type 1), slot 1 free, slot 2 a
+        // 1 KiB dnode (type 2, extra 1, consumes slots 2–3), slot 4 legacy
+        // (type 3), rest free.
+        let mut block = [0u8; DNODE_MAX_SIZE];
+        block[..DNODE_MIN_SIZE].copy_from_slice(&rec(1, 0));
+        block[1024..1024 + DNODE_MIN_SIZE].copy_from_slice(&rec(2, 1));
+        block[2048..2048 + DNODE_MIN_SIZE].copy_from_slice(&rec(3, 0));
+        let dnodes = iter_dnode_array(&block, 1024);
+        assert_eq!(
+            dnodes,
+            vec![
+                ArrayDnode {
+                    objid: 1024,
+                    slot: 0,
+                    extra_slots: 0
+                },
+                ArrayDnode {
+                    objid: 1026,
+                    slot: 2,
+                    extra_slots: 1
+                },
+                ArrayDnode {
+                    objid: 1028,
+                    slot: 4,
+                    extra_slots: 0
+                },
+            ]
+        );
+        // The 1 KiB dnode consumed slot 3 — no dnode at objid 1027.
+        assert!(dnodes.iter().all(|d| d.objid != 1027));
+    }
+
+    #[test]
+    fn iter_walks_all_legacy_like_plain32() {
+        // All-legacy block: the walk degenerates to the plain 512-byte stride.
+        let mut block = [0u8; DNODE_MAX_SIZE];
+        for s in [0usize, 1, 31] {
+            block[s * DNODE_MIN_SIZE..s * DNODE_MIN_SIZE + DNODE_MIN_SIZE]
+                .copy_from_slice(&rec(5, 0));
+        }
+        let dnodes = iter_dnode_array(&block, 992); // 31*32
+        assert_eq!(dnodes.len(), 3);
+        assert_eq!(
+            dnodes[0],
+            ArrayDnode {
+                objid: 992,
+                slot: 0,
+                extra_slots: 0
+            }
+        );
+        assert_eq!(
+            dnodes[2],
+            ArrayDnode {
+                objid: 1023,
+                slot: 31,
+                extra_slots: 0
+            }
+        );
+    }
+
+    #[test]
+    fn iter_stops_at_block_end_for_wide_dnode() {
+        // A 16 KiB dnode (32 slots) at slot 0 fills the whole block.
+        let mut block = [0u8; DNODE_MAX_SIZE];
+        block[..DNODE_MIN_SIZE].copy_from_slice(&rec(9, DNODE_MAX_SLOTS as u8 - 1)); // extra 31
+        let dnodes = iter_dnode_array(&block, 0);
+        assert_eq!(
+            dnodes,
+            vec![ArrayDnode {
+                objid: 0,
+                slot: 0,
+                extra_slots: 31
+            }]
+        );
+    }
+
+    #[test]
+    fn iter_is_safe_on_truncated_block() {
+        // A partial block (one 1 KiB dnode, no room for a full second slot
+        // after it) must stop at the end rather than read past it.
+        let mut block = [0u8; DNODE_MIN_SIZE * 2];
+        block[..DNODE_MIN_SIZE].copy_from_slice(&rec(2, 1));
+        let dnodes = iter_dnode_array(&block, 0);
+        assert_eq!(
+            dnodes,
+            vec![ArrayDnode {
+                objid: 0,
+                slot: 0,
+                extra_slots: 1
+            }]
+        );
     }
 }
