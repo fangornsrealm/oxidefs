@@ -1287,6 +1287,16 @@ impl Objset {
             None => read_raw(offset, DNODE_MIN_SIZE, txg, executor)?,
         };
         let phys = DnodePhys::from_bytes(&bytes);
+        if !phys.is_legacy() {
+            // A dnode larger than the legacy 512-byte record
+            // (`dn_extra_slots != 0`, the `large_dnode` / `dnodesize` feature)
+            // is not yet supported on the OxideFS read path: the array-block
+            // slot math and record slicing above assume one 512-byte slot per
+            // dnode. Detect it and fail loudly instead of silently misreading
+            // the first half of a larger dnode (C oracle: `dn_num_slots =
+            // dn_extra_slots + 1`, `dmu::geometry`).
+            return Err(Error::NotSupported);
+        }
         let dn = Dnode::from_phys(self.id, objid, offset, phys);
         if let Err(e) = dn.load_blocks(arc, txg, executor) {
             return Err(e);

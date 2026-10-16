@@ -309,6 +309,30 @@ impl DnodePhys {
         // `Copy` + POD, so the unaligned read is well-defined.
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DnodePhys) }
     }
+
+    // -- dnode geometry (C `dn_extra_slots` / `dn_num_slots`) -------------
+
+    /// The number of 512-byte slots this dnode spans (`dn_extra_slots + 1`,
+    /// C `dn_num_slots = dn_extra_slots + 1`).
+    #[must_use]
+    pub const fn num_slots(&self) -> usize {
+        self.dn_extra_slots as usize + 1
+    }
+
+    /// The on-disk size in bytes of this dnode (C
+    /// `(dnp->dn_extra_slots + 1) << DNODE_SHIFT`, i.e. `num_slots * 512`).
+    #[must_use]
+    pub const fn dnode_size(&self) -> usize {
+        self.num_slots() * DNODE_MIN_SIZE
+    }
+
+    /// Whether this is a legacy 512-byte dnode (`dn_extra_slots == 0`) — the
+    /// only size the OxideFS read path currently honors. A larger dnode is
+    /// the `large_dnode` / `dnodesize` feature (see [`crate::dmu::geometry`]).
+    #[must_use]
+    pub const fn is_legacy(&self) -> bool {
+        self.dn_extra_slots == 0
+    }
 }
 
 /// Byte-swap the words of a `#[repr(C)]` block pointer (its digest bytes are
@@ -532,6 +556,23 @@ mod tests {
     fn dnode_phys_is_512_bytes() {
         assert_eq!(mem::size_of::<DnodePhys>(), DNODE_MIN_SIZE);
         assert_eq!(mem::size_of::<DnodePhys>(), 512);
+    }
+
+    #[test]
+    fn dnode_phys_geometry_methods() {
+        // A legacy dnode (dn_extra_slots == 0) is one 512-byte slot.
+        let legacy = DnodePhys::zeroed();
+        assert_eq!(legacy.dn_extra_slots, 0);
+        assert_eq!(legacy.num_slots(), 1);
+        assert_eq!(legacy.dnode_size(), 512);
+        assert!(legacy.is_legacy());
+
+        // A 4 KiB dnode spans 8 slots (7 extra) and is not legacy.
+        let mut big = DnodePhys::zeroed();
+        big.dn_extra_slots = 7;
+        assert_eq!(big.num_slots(), 8);
+        assert_eq!(big.dnode_size(), 4096);
+        assert!(!big.is_legacy());
     }
 
     #[test]

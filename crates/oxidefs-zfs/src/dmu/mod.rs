@@ -45,6 +45,7 @@
 
 pub mod dbuf;
 pub mod dnode;
+pub mod geometry;
 pub mod objset;
 pub mod phys;
 pub mod sendrecv;

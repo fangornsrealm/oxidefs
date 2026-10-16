@@ -305,6 +305,19 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         inheritable: true,
         types: PROP_TYPE_FS | PROP_TYPE_VOL,
     },
+    // The dnode-size property (C `zfs_prop.c` `ZFS_PROP_DNODESIZE`): a
+    // write-time string (`legacy` / `auto` / `1k` … `16k`, default `legacy`),
+    // inheritable, filesystem-only. The on-disk effect is `dn_extra_slots`
+    // (`dmu::geometry`); `legacy` is the 512-byte record and byte-identical to
+    // the pre-large-dnode format.
+    DslPropDesc {
+        name: "dnodesize",
+        kind: DslPropKind::Str,
+        default: DslPropDefault::Str("legacy"),
+        readonly: false,
+        inheritable: true,
+        types: PROP_TYPE_FS,
+    },
     DslPropDesc {
         name: "quota",
         kind: DslPropKind::Int,
@@ -1590,6 +1603,44 @@ mod tests {
         let names: Vec<&str> = all.iter().map(|(n, _, _)| n.as_str()).collect();
         assert!(names.contains(&"mountpoint"));
         assert!(names.contains(&"type"));
+    }
+
+    #[test]
+    fn dnodesize_prop_registry() {
+        let d = prop_desc("dnodesize").expect("dnodesize is a known prop");
+        assert_eq!(d.kind, DslPropKind::Str);
+        assert_eq!(d.default, DslPropDefault::Str("legacy"));
+        assert!(!d.readonly, "dnodesize is settable");
+        assert!(d.inheritable, "dnodesize is inheritable");
+        // Filesystem-only (C `ZFS_PROP_DNODESIZE` `ZFS_TYPE_FILESYSTEM`).
+        assert!(prop_valid_for_type("dnodesize", PROP_TYPE_FS));
+        assert!(!prop_valid_for_type("dnodesize", PROP_TYPE_VOL));
+        assert!(!prop_is_derived("dnodesize"));
+    }
+
+    #[test]
+    fn dnodesize_set_get_and_inherit() {
+        let mut p = DslProps::new();
+        // Default is `legacy` (the 512-byte dnode); no stored record yet.
+        assert_eq!(
+            p.get("dnodesize").unwrap(),
+            DslPropValue::Str("legacy".into())
+        );
+        assert!(p.record("dnodesize").is_none());
+        // A local set overrides the default.
+        p.set("dnodesize", DslPropValue::Str("4k".into())).unwrap();
+        assert_eq!(p.get("dnodesize").unwrap(), DslPropValue::Str("4k".into()));
+        assert_eq!(
+            p.record("dnodesize").map(|r| r.source),
+            Some(DslPropSource::Local)
+        );
+        // Inheriting clears the local value back to the default.
+        p.inherit("dnodesize").unwrap();
+        assert_eq!(
+            p.get("dnodesize").unwrap(),
+            DslPropValue::Str("legacy".into())
+        );
+        assert!(p.record("dnodesize").is_none());
     }
 
     #[test]
