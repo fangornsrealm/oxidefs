@@ -152,6 +152,11 @@ impl Objset {
         let objects = os.record().objects.clone();
         for (objid, offset) in objects {
             if let Err(e) = os.load_dnode(objid, offset, arc, txg, executor) {
+                #[cfg(not(feature = "no_std"))]
+                eprintln!(
+                    "P07AB_OS Objset::open id={} load_dnode objid={} offset={} failed: {e:?}",
+                    id, objid, offset
+                );
                 return Err(e);
             }
         }
@@ -481,9 +486,39 @@ impl Objset {
             freed_bytes += size;
         }
         if is_c_view {
-            // The slot zeroes at the next re-pack; the view is stale now.
+            // Zero the array slot BEFORE dropping the C-view (C
+            // `dnode_sync_free`'s `memset(dn_phys, 0)`): the re-pack does NOT
+            // re-pack a freed record (it is gone from the registry's `objects`
+            // map), so a stale `dn_type`/`dn_nlevels` left in the slot would
+            // survive into a re-hand-out slot and skip C's `dnode_sync`
+            // first-alloc reset (`dn_type == DMU_OT_NONE`), tripping the
+            // equal-level `dnode_increase_indirection` oops (NOTES §8.4).
+            // `sync_c_view_in_place` rewrites the (possibly compressed) array
+            // block's slot with clean zeros under the same blkptr and refreshes
+            // the sibling slots' checksums, then the view is dropped.
+            self.sync_c_view_in_place(objid, &[0u8; DNODE_BYTES as usize], arc, txg, executor)?;
             self.sb.c_views.remove(&(self.id, objid));
         } else {
+            // C `dnode_sync_free`: a freed raw record leaves clean bytes —
+            // zero + persist it BEFORE returning the home to the space
+            // allocator, or a re-hand-out block still carries the old
+            // `dn_type`/`dn_nlevels` and C's `dnode_sync` first-alloc reset
+            // (`dn_type == DMU_OT_NONE`) is skipped, tripping the equal-level
+            // `dnode_increase_indirection` oops (NOTES_oxidefs_p07x.md §7).
+            // `zero_phys_for_free` zeroes the record on the object-free path
+            // (not `free_all`, which the reclaim / send-recv path re-allocates
+            // straight after); `sync_dnode_record` writes it at the record's
+            // authoritative home (the registry's offset) before the space-map
+            // free below.
+            dn.zero_phys_for_free();
+            self.sync_dnode_record(
+                objid,
+                &dn.phys().to_bytes(),
+                dnode_offset,
+                Some(arc),
+                txg,
+                executor,
+            )?;
             self.sb.free_block(dnode_offset, DNODE_BYTES);
             freed_bytes += DNODE_BYTES;
             // A COW'd working copy (the data-objset C-view branch of
@@ -1779,6 +1814,86 @@ mod tests {
             matches!(Objset::open(sb, &a, 99, TXG, &dev), Err(Error::NotFound)),
             "opening an unregistered objset must fail"
         );
+    }
+
+    #[test]
+    fn free_object_c_view_zeroes_the_array_slot() {
+        // C `dnode_sync_free` zeroes a freed record's slot in the dnode-array
+        // block (the `memset(dn_phys, 0)`). A stale `dn_type` left in a
+        // re-hand-out slot skips C's `dnode_sync` first-alloc reset
+        // (`dn_type == DMU_OT_NONE`) and trips the equal-level
+        // `dnode_increase_indirection` oops (NOTES §8.4). This test verifies
+        // the C-view free path zeroes the slot in place before dropping the
+        // view — the re-pack does NOT re-pack a freed record (it is gone from
+        // the registry), so the zero must happen at free time.
+        use crate::chksum::ZioChecksum;
+        use crate::dmu::phys::DNODE_ARRAY_BLOCK;
+        use crate::io::blkptr::Dva;
+
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let objid: u64 = 100;
+        let slot = (objid % DNODES_PER_ARRAY_BLOCK) as usize;
+
+        // A live dnode with data (so `free_all` has blocks to return).
+        os.write(objid, 0, vec![0xAB; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write");
+
+        // The dnode-array block (16 KiB) at a known device offset, with the
+        // object's record (type=DMU_OT_DNODE, nlevels=6 — the stale shape)
+        // placed at its slot. Written **through the ARC** with the pool-default
+        // Fletcher4 checksum (the production shape of a C-view array block,
+        // `write_mos_block`): `sync_c_view_in_place`'s ARC read installs the
+        // checksum transform (a C-view block's `checksum` byte is never `Off`),
+        // so a bare `write_raw` (no valid digest) would verify as `Corrupt`.
+        let array_off = 4u64 << 20;
+        let mut block = vec![0u8; DNODE_ARRAY_BLOCK as usize];
+        let mut rec = vec![0u8; DNODE_BYTES as usize];
+        rec[0] = ot::DNODE; // dn_type = 10
+        rec[2] = 6; // dn_nlevels = 6
+        block[slot * DNODE_BYTES as usize..(slot + 1) * DNODE_BYTES as usize].copy_from_slice(&rec);
+
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: DNODE_ARRAY_BLOCK,
+            vdev: 0,
+            offset: array_off,
+            gang: false,
+        };
+        bp.lsize = DNODE_ARRAY_BLOCK;
+        bp.psize = DNODE_ARRAY_BLOCK;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.compress = ZioCompress::Off.as_u8();
+        bp.birth_word = [0, 1]; // non-zero birth (C `buf_hash_insert` asserts it)
+                                // The ARC key names the **array block** (index `objid /` DNODES_PER_ARRAY_BLOCK
+                                // `) — the same key `sync_c_view_in_place` / `load_dnode` read at.
+        let zb = Zbookmark::from_parts(os.id(), 0, 0, objid / DNODES_PER_ARRAY_BLOCK);
+        let final_bp = a
+            .write(zb, &bp, &block, TXG, &dev)
+            .map_err(zio_err)
+            .expect("arc write");
+
+        // Register the C-view (the record now lives in the array slot).
+        os.sb
+            .c_views
+            .insert((os.id(), objid), (final_bp, slot as u64));
+
+        // Free the object — the C-view branch must zero the slot in place.
+        os.free_object(objid, TXG, &a, &dev)
+            .expect("free_object (C-view)");
+
+        // The slot in the on-disk array block is now clean zeros (the stale
+        // dn_type/dn_nlevels are gone), while the block's other slots are
+        // untouched.
+        let block = read_raw(array_off, DNODE_ARRAY_BLOCK as usize, TXG, &dev).expect("read");
+        let slot_bytes = &block[slot * DNODE_BYTES as usize..(slot + 1) * DNODE_BYTES as usize];
+        assert!(
+            slot_bytes.iter().all(|&b| b == 0),
+            "freed C-view slot must be zeroed (stale dn_type would skip C's first-alloc reset)"
+        );
+        // The object is gone from the registry and the C-view is dropped.
+        assert!(!os.sb.c_views.contains_key(&(os.id(), objid)));
     }
 
     // -- performance (write → read throughput on the shared-handle path) ----

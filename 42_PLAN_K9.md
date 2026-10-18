@@ -4,8 +4,16 @@
 > **Prerequisite: K8a green** (`PLAN_K8.md` §2 — the on-disk MOS: `objset_phys_t` +
 > ZAPs + `ub_rootbp`). K9 re-lays the **space model** on top of that C-shaped MOS and
 > makes the **import** path read C's real pool state.
-> **Target reference:** the C ZFS on this host is the **Klaras fork** at
-> `/ssd/src/rust/zfs/` (sibling — read via `terminal`, not `read_file`/`grep`).
+> **Target reference:** the C ZFS on this host is **OpenZFS 2.4.4** (working
+> name "Klaras") at `/ssd/src/rust/zfs/` (sibling — read via `terminal`, not
+> `read_file`/`grep`). Verified 2026-10-17: the tree is byte-identical to
+> official 2.4.4 **except** three diagnostic-only patches — `vdev.c`
+> (`zfs_dbgmsg` on `vdev_alloc` failures), `metaslab.c` (loud load
+> reconciliation), `range_tree.c` (helpers) — **none on the DMU/dnode/dbuf
+> path**. "Klaras" is a distribution name, **not** a modified-fork bug source;
+> do not attribute DMU/dnode/dbuf behaviour to a fork. The "Klaras-specific"
+> items below (shift-24 floor, non-zero birth) are **empirical observations** to
+> re-verify against stock 2.4.4 — the `vdev.c` diff adds no shift floor.
 > **Directions:** **A→B** = C creates → OxideFS imports/uses; **B→A** = OxideFS
 > creates → C imports/uses.
 > **Hard requirement (user, 2026-09-20):** *"We cannot allow a disparity of the

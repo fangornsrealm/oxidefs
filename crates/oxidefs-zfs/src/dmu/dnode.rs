@@ -79,9 +79,7 @@ use crate::compress::{lz4_compress, ZioCompress};
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
-use crate::dmu::space::{
-    DmuSuperblock, DNODE_BYTES, IND_BLOCKPTRS, IND_BLOCKSIZE, MAX_NLEVELS, MIN_BLKSIZE,
-};
+use crate::dmu::space::{DmuSuperblock, DNODE_BYTES, IND_BLOCKPTRS, MAX_NLEVELS, MIN_BLKSIZE};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::zio::ZioExecutor;
@@ -203,6 +201,24 @@ pub mod ot {
     pub const BPOBJ_SUBOBJ: u8 = 53;
     /// `DMU_OT_NUMTYPES` — the count (not a valid type).
     pub const NUMTYPES: u8 = 54;
+    /// `DMU_OT_NEWTYPE` — the high bit marking a `DMU_OTN_*` newtype encoding.
+    pub const NEWTYPE: u8 = 0x80;
+    /// `DMU_OT_BYTESWAP_MASK` — the byteswap-function field of a newtype.
+    pub const BYTESWAP_MASK: u8 = 0x1f;
+    /// `DMU_BSWAP_NUMFUNCS` — the byteswap count (C `dmu.h`: UINT8, UINT16,
+    /// UINT32, UINT64, ZAP, DNODE, OBJSET, ZNODE, OLDACL, ACL) — the
+    /// newtype byteswap field's bound.
+    pub const BSWAP_NUMFUNCS: u8 = 10;
+    // The `DMU_OTN_*` newtype encodings (C `dmu.h` `DMU_OT(byteswap,`
+    // metadata, encrypted)` = `0x80 | (metadata ? 0x40 : 0) | (encrypted ?
+    // 0x20 : 0) | byteswap`; `DMU_BSWAP_UINT64 = 3`, `DMU_BSWAP_ZAP = 4`).
+    // The C create path allocates the MOS feature ZAPs with `DMU_OTN_ZAP_METADATA`
+    // and the log-spacemap `ms_unflushed_phys_txgs` array with
+    // `DMU_OTN_UINT64_METADATA` (the capture decodes them as types 196 / 195).
+    /// `DMU_OTN_UINT64_METADATA` — a UINT64 metadata object (C type 195).
+    pub const UINT64_METADATA: u8 = 195;
+    /// `DMU_OTN_ZAP_METADATA` — a ZAP metadata object (C type 196).
+    pub const ZAP_METADATA: u8 = 196;
 }
 
 /// `SPA_MAXBLOCKSIZE` — the largest data block (1 MiB, `include/sys/spa.h`).
@@ -521,7 +537,18 @@ impl Dnode {
     }
 
     fn validate_attributes(ot: u8, dblksz: u64, bonustype: u8, bonuslen: u16) -> OxideResult<()> {
-        if ot >= ot::NUMTYPES {
+        // The C `DMU_OT_IS_VALID` (dmu.h): a `DMU_OTN_*` newtype (the
+        // `DMU_OT_NEWTYPE` high bit) is valid when its byteswap field is a
+        // known byteswap function; an ordinary type must be under
+        // `DMU_OT_NUMTYPES`. The newtypes have no `dmu_ot` table entries —
+        // they are the C way to allocate an object whose type is not in the
+        // table (the MOS feature ZAPs are `DMU_OTN_ZAP_METADATA`, 196).
+        let valid = if ot & ot::NEWTYPE != 0 {
+            ot & ot::BYTESWAP_MASK < ot::BSWAP_NUMFUNCS
+        } else {
+            ot < ot::NUMTYPES
+        };
+        if !valid {
             return Err(Error::InvalidArgument);
         }
         if dblksz < MIN_BLKSIZE || dblksz > SPA_MAXBLOCKSIZE || dblksz % MIN_BLKSIZE != 0 {
@@ -578,6 +605,27 @@ impl Dnode {
         } else {
             DN_MAX_NBLKPTR as u64
         }
+    }
+
+    /// The interior (indirect) block size in bytes for a dnode, derived from
+    /// its own `dn_indblkshift` (C `1 << dn_indblkshift`).
+    ///
+    /// Oxide objects are always [`IND_BLOCKSIZE`] (shift 12), but a
+    /// C-origin object may carry a **larger** shift (e.g. 17 → 128 KiB), so
+    /// the read/write paths must honor the dnode's declared geometry rather
+    /// than hardcode the oxide default.
+    #[must_use]
+    pub const fn indblksize(phys: &DnodePhys) -> u64 {
+        1u64 << phys.dn_indblkshift
+    }
+
+    /// The number of block pointers one interior block of a dnode holds (C
+    /// `(1 << dn_indblkshift) / sizeof(blkptr_t)`, where `sizeof(blkptr_t)`
+    /// is 128): `dn_indblkshift` 12 → 32, 17 → 1024. The inverse of
+    /// [`Self::indblksize`].
+    #[must_use]
+    pub const fn indblkptrs(phys: &DnodePhys) -> u64 {
+        Self::indblksize(phys) / mem::size_of::<BlkPtrRaw>() as u64
     }
 
     // -- attribute setters (C `dnode_setbonuslen` / `_setbonus_type` /
@@ -899,6 +947,21 @@ impl Dnode {
         inner.free_txg = txg;
         inner.dirty = true;
         freed
+    }
+
+    /// Zero the dnode's on-disk record (C `dnode_sync_free`'s
+    /// `memset(dn_phys, 0)` → `dn_type = DMU_OT_NONE`). Call this on the
+    /// object-free path — not in [`Self::free_all`], which the reclaim / send-
+    /// recv path re-allocates straight after — so a raw/B→A free that returns
+    /// the record's home to the space allocator leaves clean bytes: a stale
+    /// non-zero `dn_type` / `dn_nlevels` in re-hand-out space skips C's
+    /// `dnode_sync` first-alloc reset (`dn_type == DMU_OT_NONE`) and trips the
+    /// equal-level `dnode_increase_indirection` oops (NOTES_oxidefs_p07x.md §7).
+    pub fn zero_phys_for_free(&self) {
+        let mut inner = self.inner.lock();
+        inner.phys = DnodePhys::zeroed();
+        inner.staged.clear();
+        inner.dirty_records.clear();
     }
 
     /// Free the data blocks that fall in `[off, off + len)` (C
@@ -1315,6 +1378,16 @@ impl Dnode {
     /// bptree. The caller passes the block's full bytes (a data block's
     /// `dblksz`, or an interior block's `IND_BLOCKSIZE`).
     ///
+    /// A non-hole, non-embedded slot is re-written **in place** (C's DVA
+    /// reused) only when the new block's physical size fits the old one
+    /// (`lsize <= prev.psize`). This path always writes uncompressed
+    /// (`compress=Off`, so `psize == lsize`); when C stored the slot
+    /// compressed, its on-disk allocation is smaller than `lsize`, and an
+    /// in-place write would overflow it into the next allocation and clobber
+    /// a neighbor. In that case the block is re-allocated at a fresh offset
+    /// and C's old allocation is released — mirroring C `dbuf_write` /
+    /// `dnode_alloc_block` re-allocating on growth.
+    ///
     /// The returned blkptr is the one to trust (resolved `psize` /
     /// checksum).
     ///
@@ -1380,6 +1453,19 @@ impl Dnode {
 
         let offset = if prev.is_hole() {
             sb.alloc_block(lsize)?
+        } else if lsize > prev.psize {
+            // C stored this slot compressed, so its on-disk allocation is
+            // `prev.psize < lsize` bytes. Re-writing it uncompressed
+            // (`compress=Off`, `psize == lsize`) at C's offset would overflow
+            // C's smaller allocation into the next allocation and clobber it
+            // (surfacing as the neighbor's `BadChecksum` on the next read).
+            // Re-allocate at a fresh offset (C `dbuf_write` / `dnode_alloc_block`
+            // re-allocate on growth), then release C's now-orphaned allocation.
+            // Allocate **before** freeing so a `NoSpaceLeft` leaves the pool
+            // (and the still-referenced old block) untouched.
+            let offset = sb.alloc_block(lsize)?;
+            sb.free_block(prev.blk_dva[0].offset, prev.psize);
+            offset
         } else {
             prev.blk_dva[0].offset
         };
@@ -1594,6 +1680,15 @@ impl Dnode {
         if top + 1 > MAX_NLEVELS as u64 {
             return Err(Error::NotSupported);
         }
+        // Honor the dnode's own interior-block geometry (C `dn_indblkshift`):
+        // each interior block it (re)serializes carries `indblkptrs` child
+        // blkptrs (oxide's 4 KiB default, shift 12 → 32; a C-origin object
+        // may be larger, e.g. 17 → 1024).
+        let indblkptrs = Self::indblkptrs(&self.phys()) as usize;
+        if indblkptrs == 0 {
+            return Err(Error::Corrupt);
+        }
+        let indblkptrs64 = indblkptrs as u64;
 
         // 1) the interior blocks, child level before parent. Each block's
         //    children are read from a *fresh* snapshot: a child level written
@@ -1606,15 +1701,15 @@ impl Dnode {
                     continue; // an untouched interior block stays on disk
                 }
                 let children = self.bptree();
-                let mut buf = [0u8; IND_BLOCKSIZE as usize];
-                for j in 0..IND_BLOCKPTRS {
-                    let cbid = i * IND_BLOCKPTRS + j;
+                let mut buf = vec![0u8; indblkptrs * mem::size_of::<BlkPtrRaw>()];
+                for j in 0..indblkptrs {
+                    let cbid = i * indblkptrs64 + j as u64;
                     let cbp = children
                         .get(level - 1, cbid)
                         .copied()
                         .unwrap_or(BlkPtr::ZERO);
                     let raw = blkptr_raw_to_bytes(&cbp.to_raw());
-                    let off = (j as usize) * mem::size_of::<BlkPtrRaw>();
+                    let off = j * mem::size_of::<BlkPtrRaw>();
                     buf[off..off + mem::size_of::<BlkPtrRaw>()].copy_from_slice(&raw);
                 }
                 self.sync_block(level, i, &buf, sb, arc, txg, executor)?;
@@ -1680,6 +1775,17 @@ impl Dnode {
         if phys.dn_nlevels > MAX_NLEVELS {
             return Err(Error::NotSupported);
         }
+        // Honor the dnode's own interior-block geometry (C `dn_indblkshift`):
+        // oxide objects are 4 KiB (shift 12, 32 blkptrs/block), but a C-origin
+        // object may carry a larger shift (e.g. 17 → 128 KiB = 1024 blkptrs),
+        // so both the block size and the children-per-block are derived from
+        // the dnode, not the [`IND_BLOCKSIZE`] / [`IND_BLOCKPTRS`] defaults.
+        let indblkptrs = Self::indblkptrs(&phys) as usize;
+        if indblkptrs == 0 {
+            // `dn_indblkshift < 7` would hold < 1 blkptr — malformed.
+            return Err(Error::Corrupt);
+        }
+        let indblksize = indblkptrs * mem::size_of::<BlkPtrRaw>();
         let top = phys.dn_nlevels as u64 - 1;
         // A bonus-holding dnode exposes only `blkptr[0]` in the tail (the
         // interior-block pointer) — the bonus occupies the rest of the tail,
@@ -1705,16 +1811,17 @@ impl Dnode {
             }
             let zb = self.bookmark(lvl, id);
             let data = arc.read(zb, &bp, txg, executor).map_err(zio_err)?;
-            if data.len() != IND_BLOCKSIZE as usize {
+            if data.len() != indblksize {
                 return Err(Error::Corrupt);
             }
+            let indblkptrs64 = indblkptrs as u64;
             let child_max = if lvl - 1 == 0 {
                 maxblkid
             } else {
-                id * IND_BLOCKPTRS + (IND_BLOCKPTRS - 1)
+                id * indblkptrs64 + (indblkptrs64 - 1)
             };
-            for j in 0..IND_BLOCKPTRS as usize {
-                let cbid = id * IND_BLOCKPTRS + j as u64;
+            for j in 0..indblkptrs {
+                let cbid = id * indblkptrs64 + j as u64;
                 if cbid > child_max {
                     continue; // beyond the on-disk extent: unallocated
                 }
@@ -1759,7 +1866,7 @@ impl Dnode {
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
-    use crate::dmu::space::MAX_DATA_BLOCKS;
+    use crate::dmu::space::{IND_BLOCKSIZE, MAX_DATA_BLOCKS};
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
     use oxidefs_core::Txg;
@@ -2259,6 +2366,96 @@ mod tests {
     }
 
     #[test]
+    fn load_blocks_honors_a_c_origin_interior_block_geometry() {
+        // P07A: a C-origin file znode with `dn_indblkshift = 17` (128 KiB
+        // interior blocks, 1024 blkptrs/block) must load. Pre-fix, the
+        // hardcoded 4 KiB / 32-blkptr expectation in `load_blocks` rejected
+        // the 131072-byte level-1 block as `Corrupt`, so the dataset's file
+        // blocks never entered the scrub block set (the A→B scrub-repair gate
+        // failed with nothing to repair — `opool scrub -w` rc=0, leg unrepaired).
+        let shift: u8 = 17;
+        let indblksize: u64 = 1 << shift; // 131072
+        let indblkptrs: usize = (indblksize / mem::size_of::<BlkPtrRaw>() as u64) as usize;
+        assert_eq!(indblkptrs, 1024, "128 KiB holds 1024 blkptrs");
+        let nblocks = 6u64; // the object's dn_maxblkid is 5
+
+        let (mut sb, arc, rec) = pool();
+
+        // The level-1 interior block: 1024 blkptr slots, 6 valid (blkid 0..6)
+        // each a 4 KiB data block, the rest holes.
+        let mut buf = vec![0u8; indblksize as usize];
+        for blkid in 0..nblocks {
+            let mut cbp = BlkPtr::ZERO;
+            cbp.blk_dva[0] = Dva {
+                asize: DBLKSZ,
+                vdev: 0,
+                offset: 0x4000_0000 + blkid * DBLKSZ,
+                gang: false,
+            };
+            cbp.lsize = DBLKSZ;
+            cbp.psize = DBLKSZ;
+            cbp.checksum = ZioChecksum::Fletcher4.as_u8();
+            cbp.compress = ZioCompress::Off.as_u8();
+            cbp.level = 0;
+            let raw = blkptr_raw_to_bytes(&cbp.to_raw());
+            let off = (blkid as usize) * mem::size_of::<BlkPtrRaw>();
+            buf[off..off + mem::size_of::<BlkPtrRaw>()].copy_from_slice(&raw);
+        }
+
+        // Write the interior block to the pool (a level-1 block, blkid 0),
+        // the way the oxide write path's `write_regular` does.
+        let offset = sb.alloc_block(indblksize).unwrap();
+        let mut ibp = BlkPtr::ZERO;
+        ibp.blk_dva[0] = Dva {
+            asize: indblksize,
+            vdev: 0,
+            offset,
+            gang: false,
+        };
+        ibp.lsize = indblksize;
+        ibp.psize = indblksize;
+        ibp.checksum = ZioChecksum::Fletcher4.as_u8();
+        ibp.compress = ZioCompress::Off.as_u8();
+        ibp.level = 1;
+        ibp.birth_word = [0, TXG.0.max(1)];
+        let final_ibp = arc
+            .write(Zbookmark::from_parts(OS, OBJ, 1, 0), &ibp, &buf, TXG, &rec)
+            .unwrap();
+
+        // The dnode record: a 2-level tree, one top slot → the interior block,
+        // 6 level-0 blocks (`dn_maxblkid` 5), and the C-origin 128 KiB shift.
+        let mut phys = DnodePhys::zeroed();
+        phys.dn_type = ot::PLAIN_FILE_CONTENTS;
+        phys.dn_indblkshift = shift;
+        phys.dn_nlevels = 2;
+        phys.dn_nblkptr = 1;
+        phys.dn_maxblkid = nblocks - 1;
+        phys.dn_used = indblksize + nblocks * DBLKSZ;
+        phys.set_blkptr(0, final_ibp);
+
+        let dn = Dnode::from_phys(OS, OBJ, 4096, phys);
+        assert!(dn.bptree().is_empty());
+        dn.load_blocks(&arc, TXG, &rec).unwrap(); // pre-fix: Err(Error::Corrupt)
+
+        assert_eq!(dn.top_level(), 1);
+        for blkid in 0..nblocks {
+            let bp = dn.block(0, blkid).unwrap_or(BlkPtr::ZERO);
+            assert!(!bp.is_hole(), "level-0 block {blkid} should be present");
+            assert_eq!(
+                bp.blk_dva[0].offset,
+                0x4000_0000 + blkid * DBLKSZ,
+                "level-0 block {blkid} offset"
+            );
+        }
+        // Beyond the on-disk extent (`dn_maxblkid`): not decoded (the parent's
+        // 1024-slot window is bounded by the dnode extent, not materialized).
+        assert!(
+            dn.block(0, nblocks).map_or(true, |bp| bp.is_hole()),
+            "blkid past dn_maxblkid must not be materialized"
+        );
+    }
+
+    #[test]
     fn hole_block_reads_as_zeros() {
         let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
@@ -2380,6 +2577,111 @@ mod tests {
     }
 
     #[test]
+    fn sync_block_reallocates_a_grown_rewrite_instead_of_clobbering_the_neighbor() {
+        // Klaras A→B: C stores a block **compressed** (on-disk `psize <
+        // lsize`), immediately followed on the device by a regular block.
+        // Re-writing the compressed block *uncompressed* (this path always
+        // writes `compress=Off`, `psize == lsize`) at C's offset would
+        // overflow C's smaller allocation into the neighbor and clobber it
+        // (the neighbor's `BadChecksum` on the next read). The rewrite must
+        // therefore re-allocate at a fresh offset and release C's old block.
+        const COMPRESSED: u64 = 512; // C's on-disk size for the 4 KiB block
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        let (mut sb, arc, rec) = pool();
+
+        // C's layout: block 0 = compressed (512 B on disk) at DATA_START;
+        // block 1 = a 4 KiB regular block right after it.
+        let x0 = sb.alloc_block(COMPRESSED).unwrap(); // block 0's alloc
+        let x1 = sb.alloc_block(DBLKSZ).unwrap(); // block 1's alloc
+        assert_eq!(x1, x0 + COMPRESSED, "block 1 sits directly after block 0");
+        let free_before = sb.free_space();
+        dn.alloc_block(0, 0).unwrap();
+        dn.alloc_block(0, 1).unwrap();
+
+        // Block 1's on-disk bytes (C wrote them at x1).
+        let data1: Vec<u8> = (0..DBLKSZ as u32).map(|b| (b & 0xFF) as u8).collect();
+        let mut bp1 = BlkPtr::ZERO;
+        bp1.blk_dva[0] = Dva {
+            asize: DBLKSZ,
+            vdev: 0,
+            offset: x1,
+            gang: false,
+        };
+        bp1.lsize = DBLKSZ;
+        bp1.psize = DBLKSZ;
+        bp1.compress = ZioCompress::Off.as_u8();
+        bp1.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp1.birth_word = [0, 1];
+        let bp1 = arc
+            .write(dn.bookmark(0, 1), &bp1, &data1, TXG, &rec)
+            .unwrap();
+        dn.set_block(0, 1, bp1);
+
+        // Block 0's on-disk bp: C's compressed form (`psize 512 < lsize 4096`).
+        let mut prev0 = BlkPtr::ZERO;
+        prev0.blk_dva[0] = Dva {
+            asize: COMPRESSED,
+            vdev: 0,
+            offset: x0,
+            gang: false,
+        };
+        prev0.lsize = DBLKSZ;
+        prev0.psize = COMPRESSED;
+        prev0.compress = ZioCompress::Lz4.as_u8();
+        prev0.checksum = ZioChecksum::Fletcher4.as_u8();
+        prev0.birth_word = [0, 1];
+        dn.set_block(0, 0, prev0);
+
+        // Oxide re-rewrites block 0 with 4 KiB of uncompressed data.
+        let data0: Vec<u8> = vec![0x5A; DBLKSZ as usize];
+        let new0 = dn
+            .sync_block(0, 0, &data0, &mut sb, &arc, TXG, &rec)
+            .unwrap();
+
+        // The grown rewrite goes to a **fresh** offset — never C's smaller
+        // one — and lands after block 1 (the next free region).
+        assert_ne!(
+            new0.blk_dva[0].offset, x0,
+            "a grown rewrite must not reuse C's compressed offset"
+        );
+        assert_eq!(new0.psize, DBLKSZ, "the re-written block is uncompressed");
+        assert_eq!(
+            new0.blk_dva[0].offset,
+            x1 + DBLKSZ,
+            "the fresh allocation follows block 1 (first-fit)"
+        );
+
+        // The neighbor's **on-disk** bytes survive the rewrite (the clobber
+        // the old in-place write would have caused).
+        let mem = rec.mem();
+        let neighbor = &mem[x1 as usize..(x1 + DBLKSZ) as usize];
+        assert_eq!(
+            neighbor, data1,
+            "the neighbor's on-disk bytes are not clobbered by block 0's rewrite"
+        );
+
+        // Block 0's new bytes are durable at the fresh offset and read back.
+        let mem = rec.mem();
+        let new0_dev =
+            &mem[new0.blk_dva[0].offset as usize..(new0.blk_dva[0].offset + DBLKSZ) as usize];
+        assert_eq!(new0_dev, data0, "block 0's new bytes are on the device");
+        assert_eq!(
+            arc.read(dn.bookmark(0, 0), &new0, TXG, &rec).unwrap(),
+            data0
+        );
+
+        // Space accounting: allocated `DBLKSZ` fresh, freed the old
+        // compressed allocation (net growth = DBLKSZ − COMPRESSED).
+        assert_eq!(
+            sb.free_space(),
+            free_before - (DBLKSZ - COMPRESSED),
+            "the grown block reallocated, releasing C's old allocation"
+        );
+    }
+
+    #[test]
     fn free_all_collects_and_empties() {
         let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
@@ -2404,6 +2706,34 @@ mod tests {
         assert_eq!(dn.phys().dn_nblkptr, 0);
         assert_eq!(dn.phys().dn_maxblkid, 0);
         assert!(dn.phys().blkptr(0).is_hole());
+    }
+
+    #[test]
+    fn zero_phys_for_free_zeroes_the_record() {
+        // C `dnode_sync_free` zeroes the whole record on free (`memset`
+        // `dn_phys, 0` → `dn_type = DMU_OT_NONE`). A stale non-zero `dn_type`
+        // left in a re-hand-out dnode slot skips C's `dnode_sync` first-alloc
+        // reset (`dn_type == DMU_OT_NONE`) and trips the equal-level
+        // `dnode_increase_indirection` oops (NOTES_oxidefs_p07x.md §7). The
+        // object-free path (`Objset::free_object`) must zero the record via
+        // `zero_phys_for_free` — not `free_all`, which the reclaim / send-recv
+        // path re-allocates straight after — so a raw/B→A free that returns
+        // the record's home to the space allocator leaves clean bytes for C to
+        // re-use.
+        let dn = Dnode::new(OS, OBJ, 4096);
+        dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+            .unwrap();
+        assert_eq!(dn.phys().dn_type, ot::PLAIN_FILE_CONTENTS);
+
+        let _freed = dn.free_all(TXG);
+        // `free_all` frees the blocks but keeps the record allocated (the
+        // reclaim path re-allocates straight after) — `dn_type` survives.
+        assert_eq!(dn.phys().dn_type, ot::PLAIN_FILE_CONTENTS);
+
+        dn.zero_phys_for_free();
+        assert_eq!(dn.phys().dn_type, ot::NONE, "the freed record is zeroed");
+        assert_eq!(dn.phys().dn_nlevels, 0);
+        assert_eq!(dn.phys().dn_nblkptr, 0);
     }
 
     #[test]

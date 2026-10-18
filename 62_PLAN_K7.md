@@ -33,7 +33,8 @@
 
 > **Status note (2026-09-25):** the previous draft of this plan referenced
 > `dsl_scan_start` / `dsl_scrub_setup` and the `oxidefs-kmodule::ioc` crate.
-> **Both are wrong for this tree:** this Klaras tree's `dsl_scan.c` uses
+> **Both are wrong for this tree:** this OpenZFS 2.4.4 tree (working name
+> "Klaras")'s `dsl_scan.c` uses
 > `dsl_scan_init` / `dsl_scan_setup_check` / `dsl_scan_setup_sync` (verified
 > below), and no `oxidefs-kmodule` crate exists — the real crates are
 > `oxidefs-ioctl` (constants), `oxidefs-server` (control plane / engine), and

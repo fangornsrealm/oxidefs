@@ -93,6 +93,7 @@ use super::abi::{
     DS_FLAG_UNIQUE_ACCURATE,
 };
 use super::dataset::{DslDataset, DSL_DATASET_SPACE};
+use super::feature::{POOL_FEATURES, POOL_FEATURE_ENABLED_TXG};
 use super::prop::DslPropValue;
 use super::synctask::SyncJob;
 use super::userhold::{busy_message, user_hold_check};
@@ -636,6 +637,12 @@ impl DslPool {
                                             // snap's deadlist — it stays an empty ZAP.
         let root_dl_bpobj = mos.next_object(); // 28
         let head_dl_bpobj = mos.next_object(); // 29
+                                               // The `feature_enabled_txg` ZAP (C `feature_enable_sync`: allocated via
+                                               // `zap_create_link` when the `enabled_txg` feature is enabled at pool
+                                               // create — it is, so a fresh pool always carries it). Object 30: the
+                                               // id is allocation-class (C's own lands wherever its allocator puts
+                                               // it), only the contents and the pool-dir wiring matter for parity.
+        let feat_enabled_txg = mos.next_object(); // 30
 
         // The pool directory (C `dsl_pool_create`: `zap_create_claim(
         // DMU_POOL_DIRECTORY_OBJECT = 1, DMU_OT_OBJECT_DIRECTORY,
@@ -924,14 +931,24 @@ impl DslPool {
         config_block[..config.len()].copy_from_slice(config);
         mos.write(config_obj, 0, config_block, txg, &arc, &exec)?;
 
-        // The feature ZAPs (C `DMU_POOL_*_FEATURES`): type 1, empty (an empty
-        // feature table is valid — `spa_features_check` then imposes no
-        // requirements and the pool opens read-write).
-        for fobj in [feat_read, feat_write, feat_desc] {
+        // The feature ZAPs (C `spa_feature_create_zap_objects`:
+        // `zap_create_link(..., DMU_OTN_ZAP_METADATA, ...)` — dnode type
+        // **196**, not the generic object directory): `features_for_read`,
+        // `features_for_write`, `feature_descriptions`, and
+        // `feature_enabled_txg`. C stamps every module-supported feature
+        // into them at pool create (`feature_enable_sync` / `feature_sync`);
+        // an empty table makes C's import flag the pool with
+        // `ZPOOL_STATUS_FEAT_DISABLED` ("Some supported and requested
+        // features are not enabled on the pool"), and C's `spa_ld_check_
+        // features` requires the `features_for_read` / `_write` /
+        // `feature_descriptions` entries on import — so all three are
+        // non-optional, and `feature_enabled_txg` becomes non-optional too
+        // the moment the `enabled_txg` refcount is non-zero (spa.c).
+        for fobj in [feat_read, feat_write, feat_desc, feat_enabled_txg] {
             mos.create_object(
                 fobj,
                 MOS_BLOCKSIZE,
-                ot::OBJECT_DIRECTORY,
+                ot::ZAP_METADATA,
                 ot::NONE,
                 &[],
                 txg,
@@ -961,10 +978,49 @@ impl DslPool {
         zap.update(b"features_for_read", feat_read, &io)?;
         zap.update(b"features_for_write", feat_write, &io)?;
         zap.update(b"feature_descriptions", feat_desc, &io)?;
+        zap.update(b"feature_enabled_txg", feat_enabled_txg, &io)?;
+        // The pool's creation version and compression method (C `zpool
+        // create` writes both into the pool dir — `spa.c` L7281–7297: `5000`
+        // = `SPA_VERSION_FEATURES`, `1` = `ZFS_NO_COMPRESS`).
+        zap.update(b"creation_version", 5000, &io)?;
+        zap.update(b"deflate", 1, &io)?;
         zap.update(b"free_bpobj", free_bpobj, &io)?;
         // The `sync_bplist` entry (C `spa_ld_get_props` reads it as the pool's
         // deferred-frees bpobj — required on import, spa.c:5342).
         zap.update(b"sync_bplist", sync_bpobj, &io)?;
+        sb = zap.close();
+
+        // The feature ZAP contents (C `feature_enable_sync` + `feature_sync`):
+        // every module-supported feature appears in its `for_read` /
+        // `for_write` ZAP with the fresh-pool refcount — a u64, C
+        // `zap_update(zh, fi_guid, sizeof (uint64_t), 1, &refcount)` — in
+        // `feature_descriptions` with its C NUL-terminated description (a
+        // byte string, `zap_update(zh, fi_guid, 1, strlen(desc) + 1, desc)`
+        // — `intlen = 1`, which `update_bytes` cannot express and
+        // `update_raw` stores exactly), and in `feature_enabled_txg` with
+        // the enabling txg for every feature enabled *after* `enabled_txg`
+        // itself was (the five registered before it do not).
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_read, &io)?;
+        for f in POOL_FEATURES.iter().filter(|f| !f.for_write) {
+            zap.update(f.guid.as_bytes(), f.refcount, &io)?;
+        }
+        sb = zap.close();
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_write, &io)?;
+        for f in POOL_FEATURES.iter().filter(|f| f.for_write) {
+            zap.update(f.guid.as_bytes(), f.refcount, &io)?;
+        }
+        sb = zap.close();
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_enabled_txg, &io)?;
+        for f in POOL_FEATURES.iter().filter(|f| f.enabled_txg) {
+            zap.update(f.guid.as_bytes(), POOL_FEATURE_ENABLED_TXG, &io)?;
+        }
+        sb = zap.close();
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_desc, &io)?;
+        for f in POOL_FEATURES {
+            let mut value = f.desc.as_bytes().to_vec();
+            value.push(0); // C stores the NUL (numints = strlen + 1)
+            zap.update_raw(f.guid.as_bytes(), &value, 1, value.len() as u64, &io)?;
+        }
         sb = zap.close();
         // Seed the root's and the `$ORIGIN` head's deadlist ZAPs with C's
         // `dsl_deadlist_add_key` entry — `mintxg 0 -> empty bpobj` (C
@@ -1195,16 +1251,25 @@ impl DslPool {
         // name-map reconstruction.
         let is_new = {
             let io = ZapIo::new(txg, &arc, &exec);
-            let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+            let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
+                eprintln!("P07AB_OI Zap::open failed: {e:?}");
+                e
+            })?;
             let present = matches!(zap.lookup(b"root_dataset", &io), Ok(_));
             sb = zap.close();
             present
         };
 
         let (mut datasets, root_dsobj) = if is_new {
-            open_new_layout(sb.clone(), &arc, &exec, txg, name)?
+            open_new_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
+                eprintln!("P07AB_OI open_new_layout failed: {e:?}");
+                e
+            })?
         } else {
-            open_old_layout(sb.clone(), &arc, &exec, txg, name)?
+            open_old_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
+                eprintln!("P07AB_OI open_old_layout failed: {e:?}");
+                e
+            })?
         };
         let layout = if is_new {
             DslLayout::New
@@ -1516,7 +1581,17 @@ impl DslPool {
                     }
                 }
             }
-            level0.push(self.write_mos_block(
+            // The leaf's `fill` is the number of live dnodes packed into it
+            // (C `dbuf_write_ready` counts each `dn_type != OT_NONE` slot).
+            // Object 0 (the meta-dnode) is never packed — it lives in the
+            // `objset_phys_t` — and is not in the registry's `objects` map, so
+            // the packed count is the live MOS-object count. `zdb` asserts the
+            // root `fill` equals the walked object count (see below).
+            let leaf_fill = objects
+                .iter()
+                .filter(|(objid, _)| (*objid as usize) / slots_per_block as usize == i as usize)
+                .count() as u64;
+            let mut lbp = self.write_mos_block(
                 DNODE_ARRAY_BLK,
                 off,
                 ot::DNODE,
@@ -1524,7 +1599,9 @@ impl DslPool {
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, i),
                 &block,
                 txg,
-            )?);
+            )?;
+            lbp.fill = leaf_fill;
+            level0.push(lbp);
         }
         // The array shrank (a dataset's max id was destroyed): give the
         // surplus blocks back to the allocator.
@@ -1551,7 +1628,24 @@ impl DslPool {
                 .insert(objid, base + slot * DNODE_MIN_SIZE as u64);
             self.sb.c_views.insert((MOS_OBJSET_ID, objid), (bp, slot));
         }
+        // Zero each raw working copy BEFORE returning it to the allocator
+        // (C `dnode_sync_free`'s `memset(dn_phys, 0)`): a stale non-zero
+        // `dn_type` left in a re-hand-out slot skips C's `dnode_sync`
+        // first-alloc reset (`dn_type == DMU_OT_NONE`) and trips the
+        // equal-level `dnode_increase_indirection` oops (NOTES §8.4).
+        // A never-live Zbookmark keeps the zero-write out of any real
+        // object's ARC buffer.
+        let zero_zb = Zbookmark::from_parts(MOS_OBJSET_ID, u64::MAX, 0, 0);
         for off in raw_free {
+            self.write_mos_block(
+                DNODE_BYTES,
+                off,
+                ot::DNODE,
+                0,
+                zero_zb,
+                &[0u8; DNODE_BYTES as usize],
+                txg,
+            )?;
             self.sb.free_block(off, crate::dmu::space::DNODE_BYTES);
         }
 
@@ -1593,7 +1687,7 @@ impl DslPool {
                 let off = i * mem::size_of::<BlkPtrRaw>();
                 ind[off..off + mem::size_of::<BlkPtrRaw>()].copy_from_slice(&raw);
             }
-            let ind_bp = self.write_mos_block(
+            let mut ind_bp = self.write_mos_block(
                 IND_BLK,
                 ind_off,
                 ot::DNODE,
@@ -1602,6 +1696,9 @@ impl DslPool {
                 &ind,
                 txg,
             )?;
+            // The interior's `fill` is the sum of its children's fills (C
+            // `dbuf_write_ready`): the level-0 live-dnode total it points at.
+            ind_bp.fill = level0.iter().map(|b| b.fill).sum::<u64>();
             meta.dn_nlevels = 2;
             meta.dn_nblkptr = 1;
             meta.set_blkptr(0, ind_bp);
@@ -1624,7 +1721,13 @@ impl DslPool {
                 o
             }
         };
-        let root_bp = self.write_mos_block(
+        // The root's `fill` is the sum of the meta-dnode's immediate
+        // children's fills (C `dmu_objset_write_ready`): the level-0
+        // leaf-fill total for a level-1 meta dnode, or the (equal) interior
+        // total above for a level-2 one — i.e. the pool's live MOS object
+        // count. `zdb` asserts this equals the walked object count.
+        let root_fill: u64 = level0.iter().map(|b| b.fill).sum();
+        let mut root_bp = self.write_mos_block(
             OBJSET_PHYS_SIZE_V3 as u64,
             os_off,
             ot::OBJSET,
@@ -1633,6 +1736,7 @@ impl DslPool {
             &os_bytes,
             txg,
         )?;
+        root_bp.fill = root_fill;
 
         // The sync path's `ub_rootbp` refresh reads this (K4).
         self.last_mos_root = Some(root_bp);
@@ -2468,7 +2572,22 @@ impl DslPool {
                 .insert(objid, base + slot * DNODE_MIN_SIZE as u64);
             self.sb.c_views.insert((dsobj, objid), (bp, slot));
         }
+        // Zero each raw working copy BEFORE returning it to the allocator
+        // (C `dnode_sync_free`'s `memset(dn_phys, 0)`): a stale non-zero
+        // `dn_type` left in a re-hand-out slot skips C's `dnode_sync`
+        // first-alloc reset (`dn_type == DMU_OT_NONE`) and trips the
+        // equal-level `dnode_increase_indirection` oops (NOTES §8.4).
+        let zero_zb = Zbookmark::from_parts(dsobj, u64::MAX, 0, 0);
         for off in raw_free {
+            self.write_mos_block(
+                DNODE_BYTES,
+                off,
+                ot::DNODE,
+                0,
+                zero_zb,
+                &[0u8; DNODE_BYTES as usize],
+                txg,
+            )?;
             self.sb.free_block(off, DNODE_BYTES);
         }
 
@@ -4758,11 +4877,15 @@ impl DslPool {
         // C: `(void) dsl_destroy_head_sync(dp, ds, NULL, txg)` — the sweep
         // stops at (and reports) the first hard failure.
         let mut first_err: Option<Error> = None;
+        if !doomed.is_empty() {
+            eprintln!("P07AB_DI doomed datasets: {doomed:?}");
+        }
         for (dsobj, name) in doomed {
             if first_err.is_some() {
                 continue;
             }
             if let Err(e) = self.free_dataset(&name, dsobj, txg) {
+                eprintln!("P07AB_DI free_dataset({dsobj}, {name:?}) failed: {e:?}");
                 first_err = Some(e);
             }
         }
@@ -4960,7 +5083,7 @@ impl DslPool {
             // the commit point).
             let mut changed = false;
             for (m, slot) in self.space_map_objs.iter_mut().enumerate() {
-                let Some((phys, body)) = group
+                let Some((mut phys, body)) = group
                     .encode_maps(SPACE_MAP_BLOCKSIZE)
                     .get(m)
                     .cloned()
@@ -4968,33 +5091,45 @@ impl DslPool {
                 else {
                     continue; // still all-free — no object (C lazy-open)
                 };
-                let header = phys.to_bytes().to_vec();
-                if self.space_map_state[m].as_ref() == Some(&(header.clone(), body.clone())) {
+                // C `space_map_write` maintains `smp_object == the SM's
+                // object id` ("for backwards compatibility"), so a
+                // byte-compatible header names the object — stamp it
+                // before serializing (the id is known or freshly handed
+                // out; a fresh object is created below carrying the
+                // stamped header).
+                let fresh = slot.is_none();
+                let objid = if fresh {
+                    mos.next_object()
+                } else {
+                    slot.expect("an existing space-map object id")
+                };
+                phys.smp_object = objid;
+                let header = phys.to_bytes_v0().to_vec();
+                if !fresh
+                    && self.space_map_state[m].as_ref() == Some(&(header.clone(), body.clone()))
+                {
                     continue; // unchanged since the last write
                 }
                 changed = true;
                 wrote = true;
-                let objid = match *slot {
-                    Some(objid) => objid,
-                    None => {
-                        let objid = mos.next_object();
-                        // The header is fully precomputable, so create the
-                        // object carrying it; the loop corrects it later if
-                        // the body grows.
-                        mos.create_object(
-                            objid,
-                            SPACE_MAP_BLOCKSIZE,
-                            ot::SPACE_MAP,
-                            ot::SPACE_MAP_HEADER,
-                            &header,
-                            txg,
-                            &self.exec,
-                        )?;
-                        *slot = Some(objid);
-                        added = true;
-                        objid
-                    }
-                };
+                if fresh {
+                    // The header is fully precomputable, so create the
+                    // object carrying it; the loop corrects it later if
+                    // the body grows. Registered after a successful
+                    // create (a failed create must not leave a dangling
+                    // slot).
+                    mos.create_object(
+                        objid,
+                        SPACE_MAP_BLOCKSIZE,
+                        ot::SPACE_MAP,
+                        ot::SPACE_MAP_HEADER,
+                        &header,
+                        txg,
+                        &self.exec,
+                    )?;
+                    *slot = Some(objid);
+                    added = true;
+                }
                 // The body's entry words are zero-padded to full 128 KiB
                 // blocks — `sync_block` allocates `data.len()` bytes, so an
                 // unpadded (e.g. 16-byte) body would hand out a sub-512-byte
@@ -5972,15 +6107,22 @@ fn c_root_superblock(
         Err(e) => return Err(zio_err(e)),
     };
     if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
+        eprintln!(
+            "P07AB_CRS root len={} != OBJSET_PHYS_SIZE_V3={}",
+            root_bytes.len(),
+            OBJSET_PHYS_SIZE_V3
+        );
         return Err(Error::Corrupt);
     }
     let os_phys = ObjsetPhys::from_bytes(&root_bytes);
     // C `dmu_objset_open_impl` requires the MOS to be a meta objset.
     if os_phys.os_type != 1 {
+        eprintln!("P07AB_CRS os_type={}", os_phys.os_type);
         return Err(Error::Corrupt);
     }
     let meta = os_phys.os_meta_dnode;
     if meta.dn_nblkptr == 0 {
+        eprintln!("P07AB_CRS meta dn_nblkptr=0 nlevels={}", meta.dn_nlevels);
         return Err(Error::Corrupt);
     }
     // 2) The dnode-array level-0 blocks (the meta-dnode's `dn_nlevels`).
@@ -6016,9 +6158,16 @@ fn c_root_superblock(
                 }
             }
         }
-        _ => return Err(Error::Corrupt),
+        _ => {
+            eprintln!(
+                "P07AB_CRS meta nlevels={} nblkptr={} NOT IN {{1,2}}",
+                meta.dn_nlevels, meta.dn_nblkptr
+            );
+            return Err(Error::Corrupt);
+        }
     }
     if level0.iter().all(|bp| bp.is_hole()) {
+        eprintln!("P07AB_CRS level0 all holes");
         return Err(Error::Corrupt);
     }
 
@@ -6071,6 +6220,11 @@ fn c_root_superblock(
         }
     }
     if objects.is_empty() {
+        eprintln!(
+            "P07AB_CRS objects empty (level0 n={} maxblkid={})",
+            level0.len(),
+            meta.dn_maxblkid
+        );
         return Err(Error::Corrupt);
     }
     // The next free id (C `dmu_object_alloc`'s lowest-free scan): the lowest
@@ -6105,11 +6259,28 @@ fn c_root_superblock(
     let ms_shift = ms_shift_hint
         .unwrap_or_else(|| metaslab_shift_for(vdev_size))
         .clamp(MS_SHIFT_MIN, MS_SHIFT_MAX);
+    #[cfg(not(feature = "no_std"))]
+    eprintln!(
+        "P07AB_CRS space-map section: metaslab_array={metaslab_array:?} vdev_size={vdev_size} ms_shift={ms_shift} ashift_hint={ashift_hint:?} objects={}",
+        sb.objsets.len()
+    );
     let (group, space_map_objs) = match metaslab_array {
         Some(array_obj) => {
-            let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
-            let body = mos.read(array_obj, 0, txg, arc, exec)?;
-            let mut entries = array_from_bytes(&body)?;
+            let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec).map_err(|e| {
+                eprintln!("P07AB_CRS Objset::open failed: {e:?}");
+                e
+            })?;
+            let body = mos.read(array_obj, 0, txg, arc, exec).map_err(|e| {
+                eprintln!("P07AB_CRS array body read obj={array_obj} failed: {e:?}");
+                e
+            })?;
+            let mut entries = array_from_bytes(&body).map_err(|e| {
+                eprintln!(
+                    "P07AB_CRS array_from_bytes body_len={} failed: {e:?}",
+                    body.len()
+                );
+                e
+            })?;
             // The real metaslab count (C `vdev_mscount = vdev_asize >>
             // vdev_ms_shift`); the block-padded body carries extra zero
             // entries beyond it, so keep exactly `count` (pad if the body was
@@ -6127,13 +6298,29 @@ fn c_root_superblock(
                 if object == 0 {
                     continue;
                 }
-                let bonus = mos.bonus(object, arc, txg, exec)?;
-                let phys = SpaceMapPhys::from_bytes(&bonus)?;
-                let body = mos.read(object, 0, txg, arc, exec)?;
+                let bonus = mos.bonus(object, arc, txg, exec).map_err(|e| {
+                    eprintln!("P07AB_CRS bonus read obj={object} failed: {e:?}");
+                    e
+                })?;
+                let phys = SpaceMapPhys::from_bytes(&bonus).map_err(|e| {
+                    eprintln!("P07AB_CRS SpaceMapPhys::from_bytes obj={object} bonus_len={} failed: {e:?}", bonus.len());
+                    e
+                })?;
+                let body = mos.read(object, 0, txg, arc, exec).map_err(|e| {
+                    eprintln!("P07AB_CRS map body read obj={object} failed: {e:?}");
+                    e
+                })?;
                 fetched.insert(object, (phys, body));
             }
             let present: Vec<&(SpaceMapPhys, Vec<u8>)> = fetched.values().collect();
             let ashift = resolve_ashift(ashift_hint, &present);
+            #[cfg(not(feature = "no_std"))]
+            eprintln!(
+                "P07AB_CRS decode: count={} entries_len={} fetched={} ashift={ashift} ms_shift={ms_shift} vdev_size={vdev_size}",
+                count, entries.len(), fetched.len()
+            );
+            #[cfg(not(feature = "no_std"))]
+            dbg_dump_c_replay(&entries, &fetched, ashift, ms_shift);
             let group = MetaslabGroup::decode_from_array(
                 None,
                 ashift,
@@ -6142,7 +6329,11 @@ fn c_root_superblock(
                 vdev_size,
                 &entries,
                 |map_obj| fetched.get(&map_obj).cloned().ok_or(Error::Corrupt),
-            )?;
+            )
+            .map_err(|e| {
+                eprintln!("P07AB_CRS decode_from_array failed: {e:?}");
+                e
+            })?;
             let space_map_objs: Vec<Option<u64>> =
                 entries.iter().map(|&e| (e != 0).then_some(e)).collect();
             (group, space_map_objs)
@@ -6158,6 +6349,132 @@ fn c_root_superblock(
     };
     sb.set_c_space(Arc::new(group));
     Ok((sb, space_map_objs, metaslab_array))
+}
+
+/// P07AB debug: dump each space map's raw entry words (the exact delta log C
+/// replays) and simulate C's `space_map_load_length(SM_FREE)` — start all-free,
+/// ALLOC → remove (panic if not fully inside one free segment), FREE → add —
+/// to find the overlapping ALLOC that wedges the kernel.
+#[cfg(not(feature = "no_std"))]
+fn dbg_dump_c_replay(
+    entries: &[u64],
+    fetched: &std::collections::BTreeMap<u64, (SpaceMapPhys, Vec<u8>)>,
+    ashift: u64,
+    ms_shift: u64,
+) {
+    let map_units: u64 = 1u64 << (ms_shift.saturating_sub(ashift));
+    for (m, &obj) in entries.iter().enumerate() {
+        if obj == 0 {
+            continue;
+        }
+        let Some((phys, body)) = fetched.get(&obj) else {
+            continue;
+        };
+        eprintln!(
+            "P07AB_RP ms={m} obj={obj} smp_length={} smp_alloc={} body_len={} map_units={map_units} (shift={ashift})",
+            phys.smp_length, phys.smp_alloc, body.len()
+        );
+        let len = phys.smp_length as usize;
+        let words: &[u8] = if body.len() >= len {
+            &body[..len]
+        } else {
+            body.as_slice()
+        };
+        let mut hex = String::new();
+        let mut wi = 0usize;
+        while wi + 8 <= words.len() {
+            let w = u64::from_le_bytes(words[wi..wi + 8].try_into().unwrap());
+            hex.push_str(&format!("{w:#018x} "));
+            wi += 8;
+        }
+        eprintln!("P07AB_RP   raw words (ms={m}): {hex}");
+        let dec = decode_entries(words);
+        // Simulate C's replay over [0, map_units) in units.
+        let mut free: Vec<(u64, u64)> = vec![(0, map_units)];
+        let mut idx = 0usize;
+        for (i, de) in dec.iter().enumerate() {
+            let DecodedEntry::Data(e) = de else {
+                continue;
+            };
+            if e.run == 0 {
+                continue;
+            }
+            let s = e.offset;
+            let en = e.offset.saturating_add(e.run);
+            let typ = if e.typ == MapType::Alloc {
+                "ALLOC"
+            } else {
+                "FREE"
+            };
+            eprintln!(
+                "P07AB_RP   [{i}] {typ} unit=[{s},{en}) bytes=[0x{:x},0x{:x}) vdev={}",
+                s << ashift,
+                en << ashift,
+                e.vdev
+            );
+            if e.typ == MapType::Alloc {
+                // Must be fully inside one free segment.
+                let mut hit = false;
+                for (fi, &(fs, fe)) in free.iter().enumerate() {
+                    if fs <= s && en <= fe {
+                        hit = true;
+                        // split
+                        let mut nf = Vec::with_capacity(free.len());
+                        for (j, &(seg_s, seg_e)) in free.iter().enumerate() {
+                            if j == fi {
+                                if seg_s < s {
+                                    nf.push((seg_s, s));
+                                }
+                                if en < seg_e {
+                                    nf.push((en, seg_e));
+                                }
+                            } else {
+                                nf.push((seg_s, seg_e));
+                            }
+                        }
+                        free = nf;
+                        idx = fi;
+                        break;
+                    }
+                }
+                if !hit {
+                    eprintln!(
+                        "P07AB_RP   *** C PANIC at entry [{i}] ALLOC unit=[{s},{en}) bytes=[0x{:x},0x{:x}) — not fully inside any free segment (would be 'removing nonexistent segment')***",
+                        s << ashift, en << ashift
+                    );
+                    eprintln!("P07AB_RP   free segments now: {:?}", free);
+                    break;
+                }
+                let _ = idx;
+            } else {
+                // FREE: add/merge [s,en)
+                let mut nf: Vec<(u64, u64)> = Vec::new();
+                let mut ns = s;
+                let mut ne = en;
+                for (fs, fe) in free.iter().copied() {
+                    if fe <= ns || fs >= ne {
+                        nf.push((fs, fe));
+                        continue;
+                    }
+                    ns = ns.min(fs);
+                    ne = ne.max(fe);
+                }
+                nf.push((ns, ne));
+                nf.sort();
+                let mut co: Vec<(u64, u64)> = Vec::new();
+                for (a, b) in nf {
+                    if let Some(last) = co.last_mut() {
+                        if last.1 >= a {
+                            last.1 = last.1.max(b);
+                            continue;
+                        }
+                    }
+                    co.push((a, b));
+                }
+                free = co;
+            }
+        }
+    }
 }
 
 /// The valid C `metaslab_shift` range: `zfs_vdev_min_ms_shift` ..
@@ -9184,6 +9501,164 @@ mod tests {
             new_bytes
         );
         pool.close_dataset_objset(data_dsobj, os2);
+    }
+
+    // -- MOS-path `fill` regression (C `zdb` / meta-dnode interop) --------
+
+    #[test]
+    fn sync_repacks_the_mos_root_fill_to_the_live_mos_object_count() {
+        // Regression: the MOS-path `fill` defect — the dataset-side twin is
+        // pinned by the data-objset test above. C's `zdb` walks the MOS
+        // meta-dnode's dnode array and compares the count against
+        // `BP_GET_FILL(os->os_rootbp)`: C `dmu_objset_write_ready` sums the
+        // meta-dnode's children's fills into the root, and C
+        // `dbuf_write_ready` sets each level-0 block's `fill` to its
+        // live-dnode count. `assemble_mos_root` previously left every
+        // `fill` at 0 (`write_mos_block`'s default), so the MOS root
+        // carried `fill = 0` with ~31 live objects. Object 0 lives in the
+        // `objset_phys_t` (never a dnode, never in the registry's `objects`
+        // map), so the live count is the registry's size — exactly C's
+        // walked count. This pins the invariant, not a specific N.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        // The sync materializes the space maps (new MOS objects) and
+        // re-assembles the root — the path that must set `fill` on the
+        // leaf, interior, and root blkptrs.
+        pool.sync(TXG).expect("sync (materialize the space maps)");
+        let live = pool
+            .sb
+            .objset(MOS_OBJSET_ID)
+            .expect("MOS objset present")
+            .objects
+            .len() as u64;
+        assert!(live > 0, "the pool has live MOS objects");
+        let root = pool.last_mos_root().expect("the refreshed MOS root");
+        assert!(!root.is_hole(), "the MOS root must be non-HOLE");
+        assert_eq!(
+            root.fill, live,
+            "root fill == the live MOS object count (C zdb)"
+        );
+
+        // Walk the meta-dnode's dnode array to its level-0 blocks (the
+        // shape C's `dnode_sync` descends) and check the `fill` chain.
+        let bp_raw_len = mem::size_of::<BlkPtrRaw>();
+        let root_bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+        let os_phys = ObjsetPhys::from_bytes(&root_bytes);
+        let mdn = os_phys.os_meta_dnode;
+        assert_eq!(mdn.dn_type, ot::DNODE, "meta-dnode type == DMU_OT_DNODE");
+
+        let ind_size = 1u64 << mdn.dn_indblkshift;
+        let mut leaves: Vec<BlkPtr> = Vec::new();
+        if mdn.dn_nlevels == 1 {
+            for i in 0..mdn.dn_nblkptr as usize {
+                let bp = mdn.blkptr(i);
+                if !bp.is_hole() {
+                    leaves.push(bp);
+                }
+            }
+        } else {
+            // Descend slot-0 (each interior carries the total — C sums
+            // its single child's `fill`) down to the level-1 block,
+            // whose non-hole children are the level-0 array blocks.
+            let mut bp = mdn.blkptr(0);
+            let mut lvl = mdn.dn_nlevels as u64 - 1;
+            while lvl > 1 {
+                let b = read_block(&mem, bp.blk_dva[0].offset, ind_size as usize);
+                bp = BlkPtr::from_raw(blkptr_raw_from_bytes(&b[..bp_raw_len]));
+                lvl -= 1;
+            }
+            let l1 = read_block(&mem, bp.blk_dva[0].offset, ind_size as usize);
+            for chunk in l1.chunks_exact(bp_raw_len) {
+                let b = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
+                if !b.is_hole() {
+                    leaves.push(b);
+                }
+            }
+        }
+        assert!(!leaves.is_empty(), "the MOS has at least one level-0 block");
+
+        // C's leaf rule (`dbuf_write_ready`): a dnode block's `fill`
+        // counts its `dn_type != DMU_OT_NONE` slots — the live dnodes
+        // packed into it.
+        const SLOTS_PER_BLOCK: usize = 16384 / DNODE_MIN_SIZE; // 32
+        let mut leaf_sum = 0u64;
+        for leaf in &leaves {
+            assert_eq!(leaf.level, 0, "leaf is a level-0 array block");
+            assert_eq!(leaf.type_, ot::DNODE, "leaf block type == DMU_OT_DNODE");
+            let bytes = read_block(
+                &mem,
+                leaf.blk_dva[0].offset,
+                SLOTS_PER_BLOCK * DNODE_MIN_SIZE,
+            );
+            let live_in_leaf = (0..SLOTS_PER_BLOCK)
+                .filter(|&slot| {
+                    let rec = &bytes[slot * DNODE_MIN_SIZE..(slot + 1) * DNODE_MIN_SIZE];
+                    DnodePhys::from_bytes(rec).dn_type != ot::NONE
+                })
+                .count() as u64;
+            assert_eq!(
+                leaf.fill, live_in_leaf,
+                "leaf fill == the live dnode slots (C dbuf_write_ready)"
+            );
+            leaf_sum += leaf.fill;
+        }
+        assert_eq!(leaf_sum, root.fill, "leaf fills sum to the root fill");
+        assert_eq!(
+            leaf_sum, live,
+            "leaf fills sum to the live MOS object count"
+        );
+    }
+
+    // -- space-map bonus regression (the histogram / refcount mismatch) ---
+
+    #[test]
+    fn space_map_dnodes_carry_the_v0_header_not_the_histogram() {
+        // Regression: the space-map / feature-refcount mismatch (zdb's
+        // `expected 0 != actual 1, metaslab: 1`). C `space_map_alloc`
+        // writes the full 320-byte `space_map_phys_t` bonus — and
+        // `spa_feature_incr(SPA_FEATURE_SPACEMAP_HISTOGRAM)` — only when
+        // the feature is enabled; otherwise the 24-byte
+        // `SPACE_MAP_SIZE_V0` bonus. `sync_space_maps` previously wrote
+        // the 320-byte form, so the SM dnodes carried a histogram the
+        // pool's feature ZAPs never referenced. Each SM dnode's bonus
+        // must be the 24-byte V0 form so the on-disk state is
+        // self-consistent (no histogram ⇔ no feature refcount).
+        use crate::dmu::spacemap::SPACE_MAP_SIZE_V0;
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        pool.sync(TXG).expect("sync (materialize the space maps)");
+
+        let sm_objs: Vec<u64> = pool.space_map_objs.iter().filter_map(|o| *o).collect();
+        assert!(!sm_objs.is_empty(), "the sync materialized a space map");
+
+        // Each SM dnode record (packed into the MOS dnode array — the
+        // registry names the slot) carries the V0 bonus: 24 bytes, not
+        // the 320-byte histogram form.
+        let objects = pool
+            .sb
+            .objset(MOS_OBJSET_ID)
+            .expect("MOS objset present")
+            .objects
+            .clone();
+        for sm_obj in sm_objs {
+            let rec_off = *objects.get(&sm_obj).expect("the SM object in the registry");
+            let rec = read_block(&mem, rec_off, DNODE_MIN_SIZE);
+            let dn = DnodePhys::from_bytes(&rec);
+            assert_eq!(dn.dn_type, ot::SPACE_MAP, "obj {sm_obj} is a space map");
+            assert_eq!(
+                dn.dn_bonuslen as usize, SPACE_MAP_SIZE_V0,
+                "obj {sm_obj}: the bonus is the 24-byte V0 header (no histogram)"
+            );
+            // The bonus decodes as a V0 `space_map_phys_t` naming the
+            // object (its first word). The record's bonus starts after
+            // the core (64) + one blkptr (128) = 192.
+            let bonus = &rec[192..192 + SPACE_MAP_SIZE_V0];
+            let smp = SpaceMapPhys::from_bytes(bonus).expect("the V0 header");
+            assert_eq!(
+                smp.smp_object, sm_obj,
+                "obj {sm_obj}: smp_object names the SM"
+            );
+        }
     }
 
     // -- G3.2: object free + dataset destroy in C form --------------------

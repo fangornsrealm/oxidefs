@@ -4,8 +4,8 @@
 //! Modeled on the file-backed [`crate::engine`] bridge (same `$OFS_ROOT`
 //! registry discipline), but the vdevs are **real devices** (block devices
 //! or file images) and the pool's on-disk identity is the OpenZFS-compatible
-//! label set — the K2 parity target against live OpenZFS (the Klaras fork
-//! label shape, `PLAN_K2`).
+//! label set — the K2 parity target against live OpenZFS (OpenZFS 2.4.4,
+//! working name "Klaras"; `PLAN_K2`).
 //!
 //! ## Storage model
 //!

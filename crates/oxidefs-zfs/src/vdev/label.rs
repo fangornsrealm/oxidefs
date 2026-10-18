@@ -840,15 +840,23 @@ fn is_top(vdevs: &[Vdev], idx: usize) -> bool {
 /// Recursively build the per-vdev config nvlist (OpenZFS
 /// `vdev_config_generate`), over the flat pre-order vdev table.
 ///
-/// The emitted `id` is the C `vdev_id` in the *pool's* table, which for the
-/// shapes we create excludes the implicit root: the top vdev is `id 0`, its
-/// descendants follow in pre-order (the Rust table carries the root at index
-/// 0, so emitted id = index − 1).
-fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64, metaslab_array: Option<u64>) -> Nvlist {
+/// The emitted `id` is the node's **sibling position** in its parent's
+/// `children` array: a C `zpool import` recurses the label's tree with the
+/// array position (`spa_config_parse`, `id = c`) and `vdev_alloc`'s
+/// `VDEV_ALLOC_LOAD` fails `EINVAL` when a node's `id` differs from it, so
+/// a global pre-order id (what a hand-rolled table might carry) must not
+/// be emitted.
+fn node_config(
+    vdevs: &[Vdev],
+    idx: usize,
+    id: u64,
+    create_txg: u64,
+    metaslab_array: Option<u64>,
+) -> Nvlist {
     let vd = &vdevs[idx];
     let mut nv = Nvlist::new();
     nv.set_string("type", vd.kind.name());
-    nv.set_u64("id", idx.saturating_sub(1) as u64);
+    nv.set_u64("id", id);
     nv.set_u64("guid", vd.guid);
 
     if let Some(path) = &vd.path {
@@ -897,18 +905,29 @@ fn node_config(vdevs: &[Vdev], idx: usize, create_txg: u64, metaslab_array: Opti
         nv.set_u64("asize", vd.asize());
         nv.set_u64("min_alloc", min_alloc(vd));
         nv.set_u64("is_log", 0);
-        // `create_txg` is stamped on the top vdev only (C
-        // `vd->vdev_top == vd && vd->vdev_create_txg != 0`).
-        if create_txg != 0 {
-            nv.set_u64("create_txg", create_txg);
-        }
+    }
+
+    // `create_txg` is stamped on **every** node (C `vdev_config_generate`,
+    // vdev_label.c: `if (vd->vdev_crtxg)` sits outside the
+    // `vd == vd->vdev_top` block), after the top-only surface.
+    if create_txg != 0 {
+        nv.set_u64("create_txg", create_txg);
     }
 
     if !is_leaf(vd) {
         let children: Vec<Nvlist> = vd
             .children
             .iter()
-            .map(|c| node_config(vdevs, c.get() as usize - 1, create_txg, metaslab_array))
+            .enumerate()
+            .map(|(c, cid)| {
+                node_config(
+                    vdevs,
+                    cid.get() as usize - 1,
+                    c as u64,
+                    create_txg,
+                    metaslab_array,
+                )
+            })
             .collect();
         nv.set_nvlist_array("children", children);
     }
@@ -967,8 +986,12 @@ fn config_head(name: &str, pool_guid: u64, txg: u64, state: u64, vdevs: &[Vdev])
 /// `vdev_tree` starts at the pool's *top* vdev — a single top vdev is
 /// emitted directly (C `vdev_tree_config` drops the root wrapper for a
 /// single-disk pool), multiple tops are emitted under a `root` node.
-/// `guid`/`top_guid` are the top vdev's guid (oracle: equal to the leaf
-/// guid and distinct from `pool_guid`).
+/// `top_guid` is the top vdev's guid; `guid` is the guid of the **leaf
+/// whose label this config is written to** (`leg_guid`) — C
+/// `spa_config_generate` stamps the head `guid` from the vdev being
+/// labelled (`vd->vdev_guid`), so in a mirror pool the two legs carry
+/// different head `guid`s (equal for a single-disk pool, where leaf ==
+/// top).
 ///
 /// `metaslab_array` (the top vdev's `metaslab_array` entry) is the
 /// `metaslab_array` object id (C `vd->vdev_ms_array`); `None` stamps `0`
@@ -981,19 +1004,20 @@ pub fn vdev_config_generate(
     state: u64,
     create_txg: u64,
     metaslab_array: Option<u64>,
+    leg_guid: u64,
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
     let root = &vdevs[0];
     let (top_idx, tree) = if root.children.len() == 1 {
         let top = root.children[0].get() as usize - 1;
-        (top, node_config(vdevs, top, create_txg, metaslab_array))
+        (top, node_config(vdevs, top, 0, create_txg, metaslab_array))
     } else {
-        (0, node_config(vdevs, 0, create_txg, metaslab_array))
+        (0, node_config(vdevs, 0, 0, create_txg, metaslab_array))
     };
 
     let mut config = config_head(name, pool_guid, txg, state, vdevs);
     config.set_u64("top_guid", vdevs[top_idx].guid);
-    config.set_u64("guid", vdevs[top_idx].guid);
+    config.set_u64("guid", leg_guid);
     config.set_u64("vdev_children", root.children.len() as u64);
     config.set_nvlist("vdev_tree", tree);
     config.set_nvlist("features_for_read", label_features());
@@ -1032,7 +1056,7 @@ pub fn vdev_mos_config_generate(
     config.set_u64("vdev_children", root.children.len() as u64);
     config.set_nvlist(
         "vdev_tree",
-        node_config(vdevs, 0, create_txg, metaslab_array),
+        node_config(vdevs, 0, 0, create_txg, metaslab_array),
     );
     config.set_nvlist("features_for_read", label_features());
 
@@ -1354,16 +1378,18 @@ mod tests {
         disk1.set_ashift(12);
 
         let vdevs = vec![root, mirror, disk0, disk1];
-        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None);
+        // The label is leg `disk0`'s: the head `guid` is the leg's own guid.
+        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, 3000);
         assert_eq!(config.get_u64("version"), Some(SPA_VERSION));
         assert_eq!(config.get_string("name"), Some("mp"));
         assert_eq!(config.get_u64("pool_guid"), Some(1000));
         assert_eq!(config.get_u64("min_alloc"), Some(1 << 12)); // leaf min_asize (ashift 12)
         assert_eq!(config.get_u64("max_alloc"), Some(1 << 12)); // == min_alloc (fork oracle)
         assert_eq!(config.get_u64("vdev_children"), Some(1));
-        // guid / top_guid are the top vdev's guid (oracle: == leaf guid).
+        // `top_guid` is the top vdev's guid; `guid` is the leg's own guid
+        // (C `spa_config_generate`: head guid = the vdev being labelled).
         assert_eq!(config.get_u64("top_guid"), Some(2000));
-        assert_eq!(config.get_u64("guid"), Some(2000));
+        assert_eq!(config.get_u64("guid"), Some(3000));
 
         // Single top vdev: `vdev_tree` is the mirror itself (no root node).
         let tree = config.get_nvlist("vdev_tree").unwrap();
@@ -1375,16 +1401,16 @@ mod tests {
         let disks = tree.get_nvlist_array("children").unwrap();
         assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].get_string("path"), Some("/dev/d0"));
-        assert_eq!(disks[0].get_u64("id"), Some(1));
+        assert_eq!(disks[0].get_u64("id"), Some(0)); // sibling position 0
         assert_eq!(disks[0].get_u64("top_guid"), Some(2000)); // the mirror's guid
         assert_eq!(disks[1].get_string("path"), Some("/dev/d1"));
-        assert_eq!(disks[1].get_u64("id"), Some(2));
-        // Disk leaves: `whole_disk: 0`, no metaslab surface, no rotational
-        // (the fork's oracle label carries none of the three).
+        assert_eq!(disks[1].get_u64("id"), Some(1)); // sibling position 1
+                                                     // Disk leaves: `whole_disk: 0`, no metaslab surface, no rotational
+                                                     // (the fork's oracle label carries none of the three).
         assert_eq!(disks[0].get_u64("whole_disk"), Some(0));
         assert!(disks[0].get_u64("metaslab_shift").is_none());
         assert!(disks[0].get_u64("rotational").is_none());
-        assert!(disks[0].get_u64("create_txg").is_none()); // top vdev only
+        assert_eq!(disks[0].get_u64("create_txg"), Some(1)); // C stamps create_txg on every node
     }
 
     #[cfg(not(feature = "no_std"))]
@@ -1456,6 +1482,9 @@ mod tests {
         let disks = top[0].get_nvlist_array("children").unwrap();
         assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].get_string("path"), Some("/dev/d0"));
+        assert_eq!(disks[0].get_u64("id"), Some(0)); // sibling position 0
         assert_eq!(disks[1].get_string("path"), Some("/dev/d1"));
+        assert_eq!(disks[1].get_u64("id"), Some(1)); // sibling position 1
+        assert_eq!(disks[0].get_u64("create_txg"), Some(1)); // every node
     }
 }

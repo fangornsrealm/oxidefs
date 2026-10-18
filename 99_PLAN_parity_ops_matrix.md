@@ -1,0 +1,405 @@
+# 99 — Operation-Level Parity: Verify Every OxideFS Operation Along the C Code Path
+
+> Strategy change, 2026-10-18. After four separate defects were each
+> discovered one C-side oops/hang at a time (freed-dnode zeroing, MOS `fill`,
+> space-map V0 header, `smp_object`) — each failure costing a hang + VM
+> reboot — we stop using stock C as an **exploration** tool. From now on the
+> OpenZFS 2.4.4 source is the **executable spec**: for every operation we
+> extract C's exact decisions along its code path, make the Rust code do
+> exactly the same, verify on-disk byte parity against a golden C pool, and
+> only then let C touch an OxideFS pool — as a crash-safe acceptance gate.
+
+## STATUS (updated 2026-10-18)
+
+- **Phase 0 (harness): ✅ DONE.** `parity_capture.py`, `diff_pool.py`,
+  `matrix.sh` + crash-safe protocol, `hangmap.md`, 5 captures under `caps/`,
+  diff tooling classifying DELTA/VOLATILE/ALLOCATION/MATCH. Verified decoder
+  (`tests/parity/forensics/decode_mos.py`) matches this 2.4.4 build's on-disk
+  format (128B 3-DVA blkptr, Klaras compress enum, vendor features).
+- **Phase 1 (oracle extraction): in progress.** **O1 decision table ✅**
+  (`scratch/parity/ops/o1_zpool_create.md`) — C's O1 object-creation sequence
+  pinned with `file:line`, and the 22 L1 DELTAs clustered D1–D8 with status.
+  **O2–O12 tables: ❌ not started.** Feature + tunable inventories (§5/§6):
+  standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
+  `com.klarasystems:*`) inventory is ❌ not started.
+- **Phase 2 (per-op green bars):** **O1 = 0/8 clusters closed.** Real gaps
+  open: D1 pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata, D4 3-DVA
+  blkptr, D5 origin+snapshot+clones. D6 (dnode level) + D7 (SM count) are
+  consequential/partial (re-diff after D1/D5). D8 (pool name) is a harness fix.
+  **O2–O12: not started.**
+- **L2 gate (C imports OX): ❌ not run** on a post-fix pool. Environment is
+  rebooted + clean (no pools, no D-state zombies). Run **only** after O1
+  D1–D5 are closed and their L4 pins are green.
+
+## 1. Oracle (self-contained, in-repo)
+
+`zfs-2.4.4/` — full OpenZFS 2.4.4 source (git-ignored), verified complete:
+
+| Part | Path | Use |
+|---|---|---|
+| Kernel modules (137 `.c`) | `zfs-2.4.4/module/zfs/` | The authoritative code path for every op: `dsl_pool.c`, `dsl_dataset.c`, `dsl_destroy.c`, `dsl_dir.c`, `dsl_prop.c`, `dmu_objset.c`, `dmu.c`, `dnode.c`, `dnode_sync.c`, `dbuf.c`, `space_map.c`, `metaslab.c`, `vdev.c`, `vdev_file.c`, `vdev_label.c`, `spa.c`, `zfeature.c`, `zap_*.c`, `zil.c`, `zfs_log.c`, `zfs_sa.c`, `zfs_vnops.c`, `zfs_znode.c`, `arc.c` |
+| Master on-disk header | `zfs-2.4.4/include/sys/fs/zfs.h` | Every struct/constant layout + `SPACE_MAP_SIZE_V0`, `DN_*`, blkptr fields |
+| Kernel headers | `zfs-2.4.4/include/sys/` | `dsl_prop.h`, `sa.h`, `zap.h`, `space_map.h`, `vdev.h`, `dmu_objset.h` … |
+| CLI-side logic | `zfs-2.4.4/lib/libzfs/`, `lib/libzpool/`, `lib/libzutil/` | `zpool create` option handling, import, mount, property defaults, feature defaults |
+| CLIs | `zfs-2.4.4/cmd/zpool/`, `cmd/zfs/`, `cmd/zdb/` | Exact user-facing behavior (wire parity, P5) |
+| Feature table | `zfs-2.4.4/lib/libzfs/zfeature_common.c` + `module/zfs/zfeature.c` | GUIDs, flags, default-enabled set |
+
+Every decision pinned below must cite one of these as `file:line`. No
+decision is "known" from memory — the line ref is the contract.
+
+## 2. Parity contract — what "exactly the same" means
+
+- **P1 — On-disk byte parity.** For an identical op sequence (same pool name,
+  vdev config, sizes, ashift, props, features), the OX-written pool state is
+  identical to the C-written state modulo a fixed volatile mask: pool/top/
+  vdev GUIDs, `spa_boottime`, `hostid`, txg numbers and timestamps, block
+  checksums, label sequence numbers. Everything else — object registry and
+  **object ids in order**, dnode fields (incl. `dn_used`, `dn_bonuslen`,
+  `dn_nlevels`, `dn_indblkshift`), blkptr fields (level/type/fill/lsize/
+  psize/compression/DVA), space-map headers+entries, feature refcount ZAPs,
+  bonuses, labels, superblocks — must match.
+- **P2 — C can use OX state.** import, `zpool status/get`, `zfs list`,
+  `zfs create/destroy`, mount, read, write, `zpool upgrade`, feature queries
+  — all on OX pools, zero kernel anomalies (no oops/BUG/panic, no hang,
+  clean dmesg).
+- **P3 — OX can use C state.** OX opens C pools and reads/writes/destroys
+  correctly: lz4/zstd-compressed blocks, embedded blocks, non-default
+  `dnodesize`, every property, every feature state C can produce.
+- **P4 — Decision parity.** Every C conditional branch (feature, pool size,
+  tunable) has a Rust counterpart plus a unit test named after the decision
+  (`parity_<op>_<decision>`); the decision table lives in-repo (below).
+- **P5 — CLI wire parity.** `opool`/`ofs` output byte-parity vs `zpool`/
+  `zfs` (extends `01_PARITY.md` from `status`/`list` to the full surface of
+  ops we implement).
+
+## 3. Verification layers (the harness)
+
+Built once under `scratch/parity/`, used by every op:
+
+- **L0 — Decision table** (`scratch/parity/ops/<op>.md`): per op,
+  C entry → code-path chain → every branch (condition, C's choice,
+  `file:line`) → Rust site → status (✅ pinned / ❌ open / n-a). The table
+  is the unit of work for all other layers; a row may only flip to ✅ when
+  an L4 test pins it.
+- **L1 — Golden byte diff.**
+  - `parity_capture.py <pool|image> <tag>`: quiesced-pool snapshot — 4
+    labels (raw + parsed), superblock fields, MOS graph (objset_phys,
+    meta-dnode, every dnode record incl. bonus, object ids in order),
+    space-map objects (header form + body entries + histogram),
+    `metaslab_array`, feature read/write/desc ZAPs, dataset records
+    (bonuses + props), ZIL header+blocks, plus C-side views (`zpool get -p
+    all`, `zfs get -p all`). Consolidates the existing scratch decoders
+    (`dump_mos_raw.py`, `decode_sm.py`, `scan_cpool.py`, `dump_roots.py`).
+  - `diff_pool.py <capA> <capB> --mask <rules>`: normalized structural diff,
+    exit 0/1, report to `scratch/parity/diffs/<op>.diff`.
+- **L2 — C-uses-OX acceptance gate** (`matrix.sh`): `timeout 30 sudo
+  zfs/zpool <op>` on an OX pool + rc + dmesg scan. **Crash-safe protocol
+  (mandatory):** fresh disposable image per cell; a pool that hung is
+  *poisoned* — never re-imported, new image for the retry; after every cell
+  grep dmesg `oops|BUG|NULL pointer|panic|dbuf_write|dnode_sync`; a hang
+  (rc=124) or crash ⇒ reboot, record in `scratch/parity/hangmap.md`, then
+  bisect **Rust-side only** (L0–L1 vs golden C pools) until the op's
+  decision table is fully ✅, and only then re-run the C gate.
+- **L3 — OX-uses-C interop:** OX opens a C pool (control: `ctest2`,
+  **never** the `ctest` pool); `opool status` / `ofs list` byte parity
+  (P5); reads/writes verified against C's own on-disk state (P1 in reverse).
+- **L4 — Unit pins (CI, no C, no reboot):** one Rust test per C decision,
+  named `parity_<op>_<decision>`, asserting C's exact value/formula. This is
+  the cheap fast loop; L2 is the expensive confirmation.
+
+**Determinism rules** (so L1 diffs are meaningful): same pool name, vdev
+file sizes, ashift, props, feature set on both sides; fresh `OFS_ROOT` for
+every OX create; capture only at a quiesced state (post-sync, pre-export);
+C and OX pools created with the same option strings.
+
+## 4. Operation matrix
+
+Priority tiers: **Core** (must be green before anything else is declared
+done) and **Deferred** (after the core green bar).
+
+### O1 `zpool create` — Core, first
+
+- **C path:** `cmd/zpool` → `libzfs` (`zpool_create` in
+  `lib/libzfs/libzfs_pool.c`) → `dsl_pool_create` (`module/zfs/dsl_pool.c`)
+  + `spa_create` (`module/zfs/spa.c`) + `vdev_create`/`vdev_file_*`
+  (`vdev_file.c`) + `vdev_metaslab_init` (`vdev.c`) + `space_map_alloc`
+  (`space_map.c`) + `spa_label_write` (`vdev_label.c`) +
+  `spa_feature_table_write` (`spa.c` / `zfeature.c`).
+- **On-disk state defined:** labels ×4, superblock, `dp_*`/`ub_*`/`vp_*`
+  fields, MOS object map (C's exact allocation order — OX currently claims
+  `pool_dir=1 … root_ds=15 … sync_bpobj=27, root_dl_bpobj=28,
+  head_dl_bpobj=29`; **verify against `dsl_pool_create` + `zdb -dddd` on a
+  C pool**, not from memory), root + `$MOS` dataset records, feature
+  read/write/desc ZAPs with **refcounts for the default-enabled set**,
+  space-map objects, metaslab_array.
+- **Size-dependent (pin each):** metaslab count/shift
+  (`vdev_metaslab_init`: `newc = asize >> ms_shift; if (newc == 0) newc = 1`;
+  `dp_ms_shift` default and cap rules); dnode-array block size and
+  meta-dnode level growth (`dnode_sync.c`); file-vdev ashift default
+  (`vdev_file.c`); label count/offsets per vdev class (`vdev_label.c`).
+- **Features/tunables:** 2.4.4 default-enabled feature set (pin from
+  `zfeature.c` + `libzfs_pool.c`); `zpool create -o` surface
+  (version, `feature@*`, `metaslab_shift`, `ashift`, `logbias`); dataset
+  property defaults (`dsl_prop.c`).
+- **Rust:** `dsl/pool.rs` (`create_with_config`, `sync_space_maps`,
+  `assemble_mos_root`), `spa/`, `feature.rs`, labels.
+- **Layers:** L0 → L4 → L1 (64M/1G/4G geometries) → L2 (import + status) →
+  L5 (`opool create` option handling).
+- **Known deltas:** **Closed** — freed-dnode zeroing, MOS `fill` (root/leaf/
+  interior), SM V0 header, `smp_object`, feature refcount ZAPs (for_read 25 /
+  for_write 22 / descriptions 47 / enabled_txg 42 — all byte-match C).
+  **Open (see `scratch/parity/ops/o1_zpool_create.md`, clusters D1–D8):**
+  D1 vendor pool-dir extras (`history`/`checksum_salt`/`txg_log_time:*`/
+  `vdev_zap_map`/`log_spacemap_zap`), D2 per-vdev zaps in `config_nvlist`,
+  D3 LZ4-compressed metadata blocks (`comp=15`, `asize<lsize`), D4 3-DVA
+  blkptr (`SPA_DVAS_PER_BP=3`), D5 `$ORIGIN` + snapshot + `DSL_CLONES`/
+  `NEXT_CLONES`; D6 meta-dnode level + object count (consequential), D7
+  metaslab/SM count (partial), D8 pool-name (harness).
+
+### O2 `zpool import` — Core
+
+- **C path:** `spa_load_common` (`spa.c`) → label scan (`vdev_label.c`) →
+  `spa_feature_table_read` → `vdev_metaslab_init` from labels →
+  `space_map_open` (`space_map.c`) → MOS open via `dmu_objset_open`
+  (`dmu_objset.c`) — **the exact path that oopsed**
+  (`dnode_increase_indirection`).
+- **Rust:** `open_impl`, `c_root_superblock`, `open_from_c_root`,
+  `restore_mos_offsets`.
+- **Layers:** L2 (C imports OX pools — the gate we keep failing), L3 (OX
+  imports `ctest2` and uses it), L4 (txg selection, feature-support checks,
+  version gating).
+
+### O3 `zpool status` / `get` / `zfs list` — Core
+
+- **C path:** `dsl_pool_space` (`dsl_pool.c`: used = MOS + datasets,
+  available = size − used − reserved, `dsl_dir` breakdowns),
+  `dsl_dataset_space`.
+- **Rust:** `opool status`, `ofs list`, dir used-space seeding (already
+  pinned in tests).
+- **Layers:** L5 byte-exact output parity (extend `01_PARITY.md` to
+  `status <ox-pool>`, `get -p all` both CLIs), L1 (bonus used-space fields —
+  already partially pinned).
+
+### O4 `zfs create` (dataset) — Core, **the oops gate**
+
+- **C path:** `zfs_create` → `dsl_dataset_create` (`dsl_dataset.c`:
+  dir/ds/zap/zobj allocation order, `dsl_dataset_phys_t` +
+  `dsl_dir_phys_t` bonus with used-breakdown, prop init, deadlist object if
+  `zpool_checkpoint`) + data objset `dmu_objset_create`
+  (`dmu_objset.c`: obj 0, meta-dnode, zobj) + MOS record sync + ZIL
+  allocation.
+- **Size-dependent:** data-objset meta-dnode sizing (same dnode rules as
+  O1); objset root level.
+- **Rust:** `create_dataset`, `assemble_data_root`, dataset record sync.
+- **Layers:** L0 (dataset bonus = the full **property default table** — the
+  single largest pin surface: atime, normalization, recordsize, dnodesize,
+  compression, checksum, caches, logbias, xattr, casesensitivity, …), L4,
+  L1, L2 (this is the op that oopsed/hung — run last, crash-safe), L3.
+
+### O5 open / mount — Core
+
+- **C path:** `zfs_mount` → `dsl_dataset_open` (`dsl_dataset.c`) →
+  `dmu_objset_open` (`dmu_objset.c`: objset_phys, meta-dnode, ZIL) →
+  `zfs_znode` init (`zfs_znode.c`: znode ZAP + sa attrs) → `zfs_vnops.c`
+  open → `zfs_log`/`zil.c` replay for a dirty log.
+- **Rust:** `open_dataset_objset`, `zpl_mount_in_pool` (G3.3), zfsfs/znode,
+  `reset_zils`.
+- **Layers:** L3 (mount + read a C pool via `ofs fs`), L4 (znode load, sa
+  attr decode, ZIL replay semantics), L1 (ZIL block layout when OX writes).
+
+### O6 read (data + metadata) — Core
+
+- **C path:** `zfs_read`/`zfs_getattr` → `zfs_znode.c` → `dmu_read`
+  (`dmu.c`) → ARC (`arc.c`) → `dbuf_read` (`dbuf.c`) → block load
+  (`dnode.c` `dnode_load` + checksum verify + **`zio_decompress` lz4/zstd**)
+  → `zfs_sa.c`.
+- **Rust:** `os.read`, dbuf/dnode, ARC, `compress.rs`, `sa/`.
+- **Layers:** L3 (read a C pool whose data blocks are **lz4-compressed** —
+  OX's reader must decode lz4/zstd byte-identical; this is a known open
+  gap), L4 (checksum verify, lsize/psize, embedded blocks, DEDUP-off path).
+
+### O7 write (data + metadata) — Core
+
+- **C path:** `zfs_write` → `dmu_write` → `dbuf_write` (`dbuf.c`) → ZIL
+  (`zfs_log.c`) → `dmu_tx_commit` → `dnode_sync`/`dbuf_sync`
+  (`dnode_sync.c`, `dbuf.c`: blkptr construction — checksum, **compression
+  per dataset prop**, lsize/psize) → `dmu_objset_write_ready` (fill rule —
+  already pinned for roots) → `spa_sync` (labels).
+- **Rust:** `os.write`, `sync_block`, `assemble_data_root`, ZIL write,
+  `sync_space_maps`.
+- **Layers:** L4 (block layout incl. `zfs set compression=lz4` on a C pool
+  ⇒ OX must write lz4-compressed blocks for C to read — **P3 requirement**),
+  L1 (OX write, C reads), L2 (C write on OX pool).
+
+### O8 sync (txg engine) — Core
+
+- **C path:** `dsl_pool_sync` (`dsl_pool.c`: task queue, `dsl_pool_sync_done`
+  → `dmu_objset_sync` per dirty objset → `dnode_sync` → `dbuf_sync` →
+  `zap_sync` → `zil_sync` → `dsl_dir_sync` used-deltas → feature_sync
+  (`zfeature.c`)) → `spa_sync` (`spa.c`: `space_map_sync` per metaslab until
+  stable, `spa_label_write`, `ub_txg`/`ub_rootbp`).
+- **Rust:** `DslPool::sync` (early/regular queues, hole wiring, map→pack
+  convergence loop, `persist_superblock`).
+- **Layers:** L4 (task ordering, dirty tracking, convergence), L1
+  (post-sync state == C post-sync state), L2 (any C op is a C-side sync —
+  the gate).
+
+### O9 `zfs get` / `set` (properties) — Core
+
+- **C path:** `zfs_get`/`zfs_set` → `dsl_dataset_set_prop` (`dsl_prop.c`:
+  prop table — default, immutable, inherit, delta semantics per prop) →
+  bonus rewrite + dir used deltas + MOS record.
+- **Rust:** `dsl/prop.rs`, `dsl/abi.rs`, dataset bonus.
+- **Layers:** L0 (enumerate the **entire `dsl_prop_t` table** with
+  defaults), L4 (per-prop pins), L1 (bonus bytes), L5 (`zfs get -p all`
+  byte parity), L2 (set on OX pool; get on C pool).
+
+### O10 `zfs destroy` — Core
+
+- **C path:** `dsl_dataset_destroy` (`dsl_destroy.c`: deadlist
+  (`dsl_deadlist.c` bplist), object frees, dir space reclaim, MOS record
+  free, checkpoint interaction).
+- **Rust:** `destroy_dataset` (G3.2 free path — zeroing already landed),
+  `dsl/deadlist.rs`.
+- **Layers:** L4 (free ordering + **space reclamation byte-parity**:
+  post-destroy space maps == C's post-destroy space maps), L1, L2 (C
+  destroys an OX dataset), L3 (OX destroys a C dataset).
+
+### O11 `zpool destroy` — Core
+
+- **C path:** `dsl_pool_destroy` (`dsl_pool.c`): datasets destroyed, MOS
+  freed, labels/vdev state.
+- **Layers:** L2 (C tears down an OX pool — full teardown path), L3.
+
+### O12 `zpool upgrade` / feature toggle — Core
+
+- **C path:** `zpool_upgrade` → `spa_feature_upgrade` (`spa.c`:
+  `spa_feature_table_write` per feature, refcount inc via `feature_sync`
+  (`zfeature.c`)) + `zpool set feature@x=enabled`.
+- **Rust:** `dsl/feature.rs` (currently three empty ZAPs — must write
+  refcounts for enabled features and read every C-enabled state).
+- **Layers:** L0 (feature table: all 2.4.4 features, GUIDs, flags,
+  default-enabled), L4, L1 (refcount ZAP contents byte-parity — the earlier
+  zdb `expected 0 != actual 1` line is this gate), L2 (C upgrade on OX
+  pool), L3 (OX import of a C pool with each feature toggled).
+
+### Deferred (after the core green bar)
+
+- **O13 snapshots/clones** — `dsl_dataset_create_snapshot`/`_clone`
+  (checkpoint/indirect-vdev surface: `dmu_send.c`, `vdev_indirect.c`).
+  L0 → L4 → L1 → L2/L3.
+- **O14 `zfs send`/`receive`** — `dmu_send.c`/`dmu_recv.c`; Rust already has
+  `dmu/sendrecv` + `resume.rs` decode. L0 → L4 → L3 (receive onto OX pool,
+  C reads back) → L2.
+- **O15 scrub/scan** — `dsl_scan.c`; Rust `scan.rs`/`scrub.rs`. L0 → L4 →
+  L2 (C scrub on OX pool is a deep reader exercise).
+- **O16 zvol** — `zvol.c`/`zvol_vnops.c`; Rust `zvol.rs`. L0 → L4 → L2/L3.
+
+## 5. Feature inventory (2.4.4) — complete in Phase 1
+
+Columns: GUID (`zfeature.c` + `zfeature_common.c`) | default-enabled at
+create? | OX **read** (import a C pool with it) | OX **write** (create an OX
+pool with it + refcount) | C behavior OX must not break (refcount,
+space-map histogram, zstd/edonr codecs, draid layout, encryption, block
+cloning, spacemap_v2, embedded blocks).
+
+Rows to pin: `lz4_compress`, `encryption`, `embedded_data_block`,
+`extensible_dataset`, `spacemap_v2`, `zpool_checkpoint`, `device_rebuild`,
+`spacemap_histogram`, `block_cloning`, `zstd_compress`, `edonr_checksum`,
+`draid`.
+
+## 6. Tunables inventory — complete in Phase 1
+
+Columns: C default (`dsl_prop.c` / `vdev.c` / `libzutil`) | where it lands
+on disk (label / `dp_*` / prop / bonus / blkptr) | OX read requirement |
+OX write requirement | pin test.
+
+Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
+(default + `dp_ms_shift` + size caps), `dnodesize` (default + 512…16K range
+— **OX's fixed 512-slot/bonus-offset assumption breaks for C pools with
+`dnodesize` > 512**; pin from `dnode.c`), `recordsize`, `compression`
+(off/lz4/zstd+level), `checksum` (sha256/sha512/edonr/blake3),
+`normalization`, `atime`, `xattr`, `casesensitivity`, `logbias`,
+`primarycache`/`secondarycache`, `quota`/`reservation`/`oversub`,
+`version` (28/29), `sync`, `mmp` (off), `dedup` (off).
+
+## 7. Geometry / size matrix (L1 geometries)
+
+| Geometry | Exercises |
+|---|---|
+| 64M mirror (2×32M) | 1 metaslab, 1 dnode-array block, meta-dnode `nlevels` 1 — the repro case |
+| 1G single file | multi-metaslab, `dp_ms_shift` behavior |
+| 4G mirror | space-map body growth >1 block, metaslab count |
+| 16G + 40+ datasets | meta-dnode 2-level promotion (interior blkptrs), dnode-array shrink/grow across create/destroy |
+| ashift 12 vs 16 pools | block-size arithmetic, DVA encoding |
+| C pool with `dnodesize` 1024/2048 | non-512 slot layout, bonus offset (L3 read) |
+| Feature matrix | one C pool per feature toggled → OX import+status+read; OX pool → C `zpool get feature@*` + `zpool upgrade` |
+
+## 8. Phases & exit criteria
+
+- **Phase 0 — harness.** `parity_capture.py`, `diff_pool.py` (mask rules
+  documented), `matrix.sh` + crash-safe protocol + `hangmap.md`.
+  *Exit:* tool self-test — capture two C pools in the same state (fresh
+  create, re-open) → zero diff; OX-pool capture runs clean.
+- **Phase 1 — oracle extraction.** Decision tables for O1–O12; feature +
+  tunable inventories complete with `file:line`; MOS object map pinned.
+  *Exit:* every decision row ✅-pinned or ❌-tracked; zero "?" rows for
+  O1–O4.
+- **Phase 2 — per-op green bars**, in dependency order:
+  O1 create → O2 import → O3 status → O4 dataset → O5 mount → O6 read →
+  O7 write → O8 sync → O9 props → O10 destroy → O11 pool-destroy →
+  O12 features. *Per-op exit:* L4 pins green in CI; L1 zero diff at
+  64M/1G/4G; L2 cell green (fresh image, dmesg clean); L3 cell green.
+- **Phase 3 — full matrix.** Every op × geometry × direction green.
+  Acceptance suite on a fresh OX pool: `zpool status`, `zfs list`,
+  `zfs get -p all`, `zpool get -p all`, C `zdb` with no invariant/mismatch
+  lines, `zfs create`/`destroy` ×3, `zpool upgrade` + per-feature, dmesg
+  clean, hangmap empty (or every entry explained).
+- **Phase 4 — deferred:** O13–O16.
+
+## 9. First actions
+
+1. ✅ Oracle tree complete in-repo (kernel + headers + libzfs/libzpool/
+   libzutil + cmd; git-ignored). *(the production 2.4.4 build incl. vendor
+   extensions — confirmed as the correct oracle)*
+2. ✅ Phase 0: consolidated decoders into `scratch/parity/parity_capture.py`;
+   `diff_pool.py` with the mask rules; self-tested on C pools (5 captures,
+   DELTA/VOLATILE/ALLOCATION/MATCH classification working).
+3. ✅ O1 decision table (`scratch/parity/ops/o1_zpool_create.md`) — C's object
+   map + `ub_*`/`vp_*`/`dp_*` + vendor pool-dir entries + the 22 L1 DELTAs
+   clustered D1–D8 with `file:line` and status. **O2–O12 tables: ❌ open.**
+4. ❌ Close O1's open deltas in Rust with L4 pins — **0/8 clusters done**.
+   Open real gaps: D1 (pool-dir extras: `history`/`checksum_salt`/
+   `txg_log_time:*`/`vdev_zap_map`/`log_spacemap_zap`), D2 (per-vdev zaps),
+   D3 (LZ4 metadata), D4 (3-DVA blkptr), D5 (origin+snapshot+clones). Done so
+   far: feature ZAP refcounts (for_read 25/for_write 22/desc 47/enabled 42
+   all match), freed-dnode zeroing, MOS `fill`, SM V0 header, `smp_object`.
+5. ❌ First full L2 run — crash-safe, fresh image — blocked until O1 D1–D5 are
+   closed and their L4 pins are green. (Environment rebooted + clean as of
+   2026-10-18; the earlier `dbuf_write`/`txg_sync` crash on the pre-fix pool
+   is resolved by the reboot, post-fix verdict still outstanding.)
+
+## 10. Risks
+
+- **C probes remain the most expensive/dangerous step** ⇒ strictly last in
+  every op's loop; all earlier work is C-free.
+- **lz4/zstd decode parity** gates every A→B read (O6) — schedule early in
+  Phase 2.
+- **`dnodesize` > 512 C pools** break OX's fixed 512-slot/bonus-offset
+  assumption (O1/O5 decisions) — pin before L3 on such pools.
+- **Property/feature tables are large** — parallelize L0 extraction; keep
+  the tables in-repo so they are reviewed, not remembered.
+- **Wedge discipline:** never debug a hung C op in place; collect evidence, reboot, then
+  Rust-side bisect; record every hang in `hangmap.md` (it is the roadmap
+  for the remaining unknowns).
+
+## 11. Artifacts
+
+| Artifact | Location |
+|---|---|
+| This plan | `99_PLAN_parity_ops_matrix.md` |
+| Oracle | `zfs-2.4.4/` (git-ignored) |
+| Harness + decision tables + hangmap + diffs | `scratch/parity/` |
+| Per-op green bars (append) | `scratch/oxdbg_results.md` |
+| Authoritative notes (status) | `scratch/NOTES_oxidefs_p07x.md` §8.5 |
+| Rust pins | `parity_*` tests in the owning modules |

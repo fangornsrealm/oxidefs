@@ -29,9 +29,12 @@
 //! ## MVP simplifications
 //!
 //! - Values are one `u64` (`add` / `update` / `lookup` / the int-key API),
-//!   or a multi-integer value of 4..=`ZAP_MAXVALUELEN` bytes via
+//!   a multi-integer value of 4..=`ZAP_MAXVALUELEN` bytes via
 //!   `add_bytes` / `update_bytes` / `lookup_bytes` (U10; stored on disk as
-//!   4- or 8-byte integers — a 12-byte value is three u32s). Micro tables
+//!   4- or 8-byte integers — a 12-byte value is three u32s), or an
+//!   exact-shape value via `update_raw` (the caller's `intlen` /
+//!   `num_integers` pair, `intlen` 1/2/4/8 — the C `feature_descriptions`
+//!   byte-string shape, for instance). Micro tables
 //!   hold u64 values only (a micro entry is one inline u64), so a
 //!   non-8-byte value forces the micro→fat upgrade. String keys store
 //!   `name + NUL` (intlen 1) and u64 keys store the 8 native key bytes
@@ -862,7 +865,7 @@ impl Zap {
         io: &ZapIo<E>,
     ) -> OxideResult<()> {
         self.check_name(name)?;
-        Self::value_shape(value)?; // the on-disk shape is derived from the length
+        let (intlen, numints) = Self::value_shape(value)?; // the on-disk shape is derived from the length
         let block0 = io.read(&mut self.os, self.obj, 0)?;
         match Self::shape_of(&block0)? {
             Shape::Micro => {
@@ -874,9 +877,9 @@ impl Zap {
                 if micro.find(name).is_some() {
                     return Err(Error::AlreadyExists);
                 }
-                self.micro_upgrade(io, micro, name, value)
+                self.micro_upgrade(io, micro, name, value, intlen, numints)
             }
-            Shape::Fat => self.fat_add_bytes(io, name, value, true),
+            Shape::Fat => self.fat_add_value(io, name, value, intlen, numints, true),
         }
     }
 
@@ -894,7 +897,7 @@ impl Zap {
         io: &ZapIo<E>,
     ) -> OxideResult<()> {
         self.check_name(name)?;
-        Self::value_shape(value)?; // the on-disk shape is derived from the length
+        let (intlen, numints) = Self::value_shape(value)?; // the on-disk shape is derived from the length
         let block0 = io.read(&mut self.os, self.obj, 0)?;
         match Self::shape_of(&block0)? {
             Shape::Micro => {
@@ -906,9 +909,64 @@ impl Zap {
                 // other entries (the one at `name`, if any, is dropped in
                 // favour of the new value).
                 let micro = Micro::parse(&block0, self.blocksize);
-                self.micro_upgrade(io, micro, name, value)
+                self.micro_upgrade(io, micro, name, value, intlen, numints)
             }
-            Shape::Fat => self.fat_add_bytes(io, name, value, false),
+            Shape::Fat => self.fat_add_value(io, name, value, intlen, numints, false),
+        }
+    }
+
+    /// Add or overwrite `name` with `value` stored under an explicit on-disk
+    /// integer shape (C `zap_update` with an explicit `intlen` /
+    /// `num_integers` pair): `intlen` must be 1, 2, 4, or 8; `num_integers`
+    /// must be non-zero; and `value` must be exactly `intlen *
+    /// num_integers` bytes (at most [`ZAP_MAXVALUELEN`]).
+    ///
+    /// Unlike [`Self::update_bytes`] (which derives the shape from the value
+    /// length and admits 4- and 8-byte integers only), this stores values in
+    /// their exact C shape — e.g. a NUL-terminated byte string as `intlen = 1`
+    /// integers, the shape C's `feature_descriptions` ZAP uses (`zap_update
+    /// (zh, fi_guid, 1, strlen(desc) + 1, desc)`).
+    ///
+    /// An 8-byte single-integer value behaves exactly like `update` (a micro
+    /// table stays micro); any other shape upgrades a micro table to fat (a
+    /// micro entry holds a single u64).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a bad name, an `intlen` other than
+    ///   1/2/4/8, or a `value` length that is not `intlen * num_integers`
+    ///   (or exceeds [`ZAP_MAXVALUELEN`]);
+    /// - [`Error::NoSpaceLeft`] — the pool is full.
+    pub fn update_raw<E: ZioExecutor>(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        intlen: u8,
+        numints: u64,
+        io: &ZapIo<E>,
+    ) -> OxideResult<()> {
+        self.check_name(name)?;
+        if !matches!(intlen, 1 | 2 | 4 | 8) || numints == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let len = (intlen as u64) * numints;
+        if value.len() as u64 != len || len > ZAP_MAXVALUELEN {
+            return Err(Error::InvalidArgument);
+        }
+        let block0 = io.read(&mut self.os, self.obj, 0)?;
+        match Self::shape_of(&block0)? {
+            Shape::Micro => {
+                if intlen == 8 && numints == 1 {
+                    let v = u64::from_le_bytes(value.try_into().expect("8 bytes"));
+                    return self.update(name, v, io);
+                }
+                // A micro table holds u64 values only: upgrade, re-driving the
+                // other entries (the one at `name`, if any, is dropped in
+                // favour of the new value).
+                let micro = Micro::parse(&block0, self.blocksize);
+                self.micro_upgrade(io, micro, name, value, intlen, numints)
+            }
+            Shape::Fat => self.fat_add_value(io, name, value, intlen, numints, false),
         }
     }
 
@@ -1337,22 +1395,26 @@ impl Zap {
             micro.add(name, value)?;
             return io.write(&mut self.os, self.obj, 0, micro.serialize(self.blocksize));
         }
-        self.micro_upgrade(io, micro, name, &value.to_le_bytes())
+        self.micro_upgrade(io, micro, name, &value.to_le_bytes(), 8, 1)
     }
 
     /// Upgrade a micro table to a fat one, re-driving every existing entry
     /// (plus the new one) through the split-capable fat add path so the
     /// entries are distributed across leaves (C `mzap_upgrade`).
     ///
-    /// `new_value` is the new entry's value bytes (its on-disk integer shape
-    /// is derived from the length). The entry at `new_name`, if already
-    /// micro-resident, is not re-driven — the new value replaces it.
+    /// `new_value` is the new entry's value bytes, stored under the explicit
+    /// on-disk shape `(value_intlen, value_numints)` (a derived shape for
+    /// `add_bytes` / `update_bytes`, an explicit one for `update_raw`). The
+    /// entry at `new_name`, if already micro-resident, is not re-driven — the
+    /// new value replaces it.
     fn micro_upgrade<E: ZioExecutor>(
         &mut self,
         io: &ZapIo<E>,
         micro: Micro,
         new_name: &[u8],
         new_value: &[u8],
+        value_intlen: u8,
+        value_numints: u64,
     ) -> OxideResult<()> {
         let bs = self.blocksize.trailing_zeros() as u32;
         // 1. Establish the fat table: a header block + one empty leaf.
@@ -1399,7 +1461,7 @@ impl Zap {
             self.fat_add_str(io, &name, value, true)?;
         }
         // 3. Add the overflowing entry.
-        self.fat_add_bytes(io, new_name, new_value, true)
+        self.fat_add_value(io, new_name, new_value, value_intlen, value_numints, true)
     }
 
     // -- fat path (string keys) --------------------------------------------
@@ -1437,15 +1499,18 @@ impl Zap {
         )
     }
 
-    /// Add or update a string key to a multi-integer value in a fat table (U10).
-    fn fat_add_bytes<E: ZioExecutor>(
+    /// Add (`create == true`) or upsert (`create == false`) a string key to
+    /// an explicit-shape value in a fat table (C `fzap_add_cd` / `fzap_update`
+    /// with the caller's `intlen` / `num_integers` pair).
+    fn fat_add_value<E: ZioExecutor>(
         &mut self,
         io: &ZapIo<E>,
         name: &[u8],
         value: &[u8],
+        value_intlen: u8,
+        value_numints: u64,
         create: bool,
     ) -> OxideResult<()> {
-        let (value_intlen, value_numints) = Self::value_shape(value)?;
         let norm = self.normalize_name(name)?;
         let hash = zap_hash_str(&norm, self.salt, self.flags);
         let stored = {

@@ -667,27 +667,41 @@ impl Spa {
         dsl.persist_superblock(dsl_txg)?;
         ub.ub_rootbp
             .copy_from_slice(&blkptr_raw_to_bytes(&mos_root.to_raw()));
-        let config = vdev_config_generate(
-            &vdevs,
-            name,
-            pool_guid,
-            txg_number,
-            POOL_STATE_ACTIVE,
-            txg_number,
-            ms_array,
-        );
 
         // ── Per leaf: label init, then the config sync protocol ────────
         // `vdev_label_init` writes the spa uberblock template with its
         // txg forced to 0; a fresh pool has a zeroed uberblock.
+        // The head `guid` of each leg's label is **that leg's own guid**
+        // (C `spa_config_generate`: `guid = vd->vdev_guid` for the vdev
+        // being labelled), so the config is generated per leaf.
         let template = Uberblock::new();
         for i in 0..vdevs.len() {
             if let Some(dev) = &devices[i] {
+                let config = vdev_config_generate(
+                    &vdevs,
+                    name,
+                    pool_guid,
+                    txg_number,
+                    POOL_STATE_ACTIVE,
+                    txg_number,
+                    ms_array,
+                    vdevs[i].guid,
+                );
                 vdev_label_init(dev.as_ref(), psizes[i], &config, &template).map_err(zio_err)?;
             }
         }
         for i in 0..vdevs.len() {
             if let Some(dev) = &devices[i] {
+                let config = vdev_config_generate(
+                    &vdevs,
+                    name,
+                    pool_guid,
+                    txg_number,
+                    POOL_STATE_ACTIVE,
+                    txg_number,
+                    ms_array,
+                    vdevs[i].guid,
+                );
                 vdev_config_sync(dev.as_ref(), psizes[i], vdevs[i].ashift(), &config, &ub)
                     .map_err(zio_err)?;
             }
@@ -826,10 +840,25 @@ impl Spa {
             .map_err(zio_err)?
             .ok_or(Error::PoolNotFound)?;
 
-        let label_name = config.get_string("name").ok_or(Error::Corrupt)?.to_string();
-        let pool_guid = config.get_u64("pool_guid").ok_or(Error::Corrupt)?;
-        let cfg_txg = config.get_u64("txg").ok_or(Error::Corrupt)?;
-        let tree = config.get_nvlist("vdev_tree").ok_or(Error::Corrupt)?;
+        let label_name = config
+            .get_string("name")
+            .ok_or_else(|| {
+                eprintln!("P07AB_IMP no name");
+                Error::Corrupt
+            })?
+            .to_string();
+        let pool_guid = config.get_u64("pool_guid").ok_or_else(|| {
+            eprintln!("P07AB_IMP no pool_guid");
+            Error::Corrupt
+        })?;
+        let cfg_txg = config.get_u64("txg").ok_or_else(|| {
+            eprintln!("P07AB_IMP no txg");
+            Error::Corrupt
+        })?;
+        let tree = config.get_nvlist("vdev_tree").ok_or_else(|| {
+            eprintln!("P07AB_IMP no vdev_tree");
+            Error::Corrupt
+        })?;
 
         // C `zfs_ioc_pool_import`: the userland-passed guid (from the
         // tryimport result) must match the label's pool guid.
@@ -876,7 +905,12 @@ impl Spa {
 
         if tree.get_string("type") == Some("root") {
             // `spa_sync` form: the tree starts at the root vdev.
-            build_node(tree, None, &leaves, &mut vdevs, &mut devices, &mut psizes)?;
+            build_node(tree, None, &leaves, &mut vdevs, &mut devices, &mut psizes).map_err(
+                |e| {
+                    eprintln!("P07AB_IMP build_node(root) {e:?}");
+                    e
+                },
+            )?;
         } else {
             // `vdev_label_init` form: the tree starts at the top vdev;
             // synthesize the root.
@@ -893,7 +927,14 @@ impl Spa {
                 &mut vdevs,
                 &mut devices,
                 &mut psizes,
-            )?;
+            )
+            .map_err(|e| {
+                eprintln!(
+                    "P07AB_IMP build_node(top type={:?}) {e:?}",
+                    tree.get_string("type")
+                );
+                e
+            })?;
             vdevs[0].children = vec![top];
         }
 
@@ -908,7 +949,10 @@ impl Spa {
 
         // ── Open the vdevs (children before parents) ─────
         for i in (0..vdevs.len()).rev() {
-            vdev_open(&vdevs[i], psizes[i])?;
+            vdev_open(&vdevs[i], psizes[i]).map_err(|e| {
+                eprintln!("P07AB_IMP vdev_open[{i}] kind={:?} {e:?}", vdevs[i].kind);
+                e
+            })?;
         }
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
@@ -923,9 +967,15 @@ impl Spa {
         // are on-disk evidence that confirms or overrides them.
         let top_node = if tree.get_string("type") == Some("root") {
             tree.get_nvlist_array("children")
-                .ok_or(Error::Corrupt)?
+                .ok_or_else(|| {
+                    eprintln!("P07AB_IMP root tree has no children array");
+                    Error::Corrupt
+                })?
                 .first()
-                .ok_or(Error::Corrupt)?
+                .ok_or_else(|| {
+                    eprintln!("P07AB_IMP root tree children empty");
+                    Error::Corrupt
+                })?
         } else {
             &tree
         };
@@ -949,13 +999,21 @@ impl Spa {
         for i in 0..vdevs.len() {
             if let Some(dev) = &devices[i] {
                 for candidate in ashift_candidates(c_ashift_hint) {
-                    let loaded =
-                        match vdev_uberblock_load(dev.as_ref(), psizes[i], candidate as u32) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                return Err(zio_err(e));
-                            }
-                        };
+                    let loaded = match vdev_uberblock_load(
+                        dev.as_ref(),
+                        psizes[i],
+                        candidate as u32,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!(
+                                    "P07AB_IMP vdev_uberblock_load leaf[{i}] psize={:#x} ashift={candidate} ERR {e:?} -> {:?}",
+                                    psizes[i],
+                                    zio_err(e)
+                                );
+                            return Err(zio_err(e));
+                        }
+                    };
                     if let Some(loaded) = loaded {
                         let better = ub
                             .as_ref()
@@ -985,6 +1043,19 @@ impl Spa {
 
         // C `BAD_GUID_SUM`: the on-disk guid sum must match the rebuilt tree.
         if ub.ub_guid_sum != vdevs[0].guid_sum {
+            #[cfg(not(feature = "no_std"))]
+            {
+                eprintln!(
+                    "P07AB_GS ub.guid_sum={:#x} tree.guid_sum={:#x}",
+                    ub.ub_guid_sum, vdevs[0].guid_sum
+                );
+                for (i, v) in vdevs.iter().enumerate() {
+                    eprintln!(
+                        "P07AB_GS vdev[{i}] guid={:#x} sum={:#x} children={:?}",
+                        v.guid, v.guid_sum, v.children
+                    );
+                }
+            }
             return Err(Error::Corrupt);
         }
 
@@ -1052,11 +1123,12 @@ impl Spa {
             Txg::from_u64(txg_number),
         ) {
             Ok(dsl) => dsl,
-            Err(_) => {
+            Err(e) => {
                 // A→B import (K9 Work Item C): there is no OxideFS superblock
                 // at `SUPERBLOCK_OFFSET`, so the durable state is the C MOS —
                 // rebuild the pool from the label's `ub_rootbp`. A hole rootbp
                 // means there is no C-MOS either (nothing to import).
+                eprintln!("P07AB_IMP DslPool::open failed: {e:?}");
                 if c_root.is_hole() {
                     return Err(Error::PoolNotFound);
                 }
@@ -1072,7 +1144,10 @@ impl Spa {
                     c_ms_array,
                 ) {
                     Ok(d) => d,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        eprintln!("P07AB_IMP open_from_c_root failed: {e:?}");
+                        return Err(e);
+                    }
                 }
             }
         };
@@ -1087,7 +1162,11 @@ impl Spa {
         // the previous ones (the in-place rewrite intent — a stale label's
         // rootbp stays valid across a crash, and the cursor does not
         // advance). A HOLE rootbp (a pool without a C-MOS) is a no-op.
-        dsl.restore_mos_offsets(c_root, Txg::from_u64(txg_number))?;
+        dsl.restore_mos_offsets(c_root, Txg::from_u64(txg_number))
+            .map_err(|e| {
+                eprintln!("P07AB_IMP restore_mos_offsets failed: {e:?}");
+                e
+            })?;
 
         Ok(Spa {
             name,
@@ -1152,7 +1231,10 @@ impl Spa {
             }
         }
 
-        // 2. The label config sync (C `vdev_config_sync`).
+        // 2. The label config sync (C `vdev_config_sync`). The head
+        // `guid` of each leg's label is **that leg's own guid** (C
+        // `spa_config_generate`: `guid = vd->vdev_guid` for the vdev being
+        // labelled), so the config is generated per leaf.
         let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
         ub.update(
             txg_number,
@@ -1173,19 +1255,19 @@ impl Spa {
             }
         }
 
-        let config = vdev_config_generate(
-            &self.vdevs,
-            &self.name,
-            self.guid,
-            txg_number,
-            POOL_STATE_ACTIVE,
-            self.create_txg,
-            self.dsl.metaslab_array_obj(),
-        );
-
         let labels_result = (|| -> OxideResult<()> {
             for i in 0..self.vdevs.len() {
                 if let Some(dev) = &self.devices[i] {
+                    let config = vdev_config_generate(
+                        &self.vdevs,
+                        &self.name,
+                        self.guid,
+                        txg_number,
+                        POOL_STATE_ACTIVE,
+                        self.create_txg,
+                        self.dsl.metaslab_array_obj(),
+                        self.vdevs[i].guid,
+                    );
                     vdev_config_sync(
                         dev.as_ref(),
                         self.psizes[i],
@@ -1423,17 +1505,20 @@ impl Spa {
         //    leaf by the following sync (C `vdev_config_sync`).
         let txg_number = self.txg.lock().ensure_open_txg();
         let template = Uberblock::new();
-        let config = vdev_config_generate(
-            &self.vdevs,
-            &self.name,
-            self.guid,
-            txg_number,
-            POOL_STATE_ACTIVE,
-            self.create_txg,
-            self.dsl.metaslab_array_obj(),
-        );
+        // The head `guid` of each new leg's label is the leg's own guid
+        // (C `spa_config_generate`), so generate per leaf.
         for i in top_index..self.vdevs.len() {
             if let Some(dev) = &self.devices[i] {
+                let config = vdev_config_generate(
+                    &self.vdevs,
+                    &self.name,
+                    self.guid,
+                    txg_number,
+                    POOL_STATE_ACTIVE,
+                    self.create_txg,
+                    self.dsl.metaslab_array_obj(),
+                    self.vdevs[i].guid,
+                );
                 vdev_label_init(dev.as_ref(), self.psizes[i], &config, &template)
                     .map_err(zio_err)?;
             }
@@ -1753,6 +1838,7 @@ impl Spa {
         propagate_asize(&self.vdevs);
 
         // ── The fresh leg's label (C `vdev_label_init`) ───────────────────
+        // Head `guid` = the fresh leg's own guid (C `spa_config_generate`).
         let txg_number = self.txg.lock().ensure_open_txg();
         let template = Uberblock::new();
         let config = vdev_config_generate(
@@ -1763,6 +1849,7 @@ impl Spa {
             POOL_STATE_ACTIVE,
             self.create_txg,
             self.dsl.metaslab_array_obj(),
+            self.vdevs[new_child_idx].guid,
         );
         vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
 
@@ -2078,6 +2165,7 @@ impl Spa {
         // replicated, so a crash never references a leg its labels omit.
         let txg_number = self.txg.lock().ensure_open_txg();
         let template = Uberblock::new();
+        // Head `guid` = the new leg's own guid (C `spa_config_generate`).
         let config = vdev_config_generate(
             &self.vdevs,
             &self.name,
@@ -2086,6 +2174,7 @@ impl Spa {
             POOL_STATE_ACTIVE,
             self.create_txg,
             self.dsl.metaslab_array_obj(),
+            self.vdevs[new_idx].guid,
         );
         vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
         self.sync(time)?;
@@ -2244,7 +2333,8 @@ impl Spa {
         propagate_asize(&new_vdevs);
 
         // The new pool's label config (a single-disk tree under the new name
-        // + guid, the shared `create_txg` + metaslab array).
+        // + guid, the shared `create_txg` + metaslab array). Single-disk
+        // pool: the leg is its own top, so leg guid == top guid.
         let config = vdev_config_generate(
             &new_vdevs,
             new_name,
@@ -2253,6 +2343,7 @@ impl Spa {
             POOL_STATE_ACTIVE,
             self.create_txg,
             self.dsl.metaslab_array_obj(),
+            new_leaf_guid,
         );
 
         // The label writes — the C `vdev_label_init` + `vdev_config_sync`
@@ -2336,18 +2427,20 @@ impl Spa {
                     .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
             }
         }
-        let config = vdev_config_generate(
-            &self.vdevs,
-            &self.name,
-            self.guid,
-            txg_number,
-            POOL_STATE_EXPORTED,
-            self.create_txg,
-            self.dsl.metaslab_array_obj(),
-        );
+        // Head `guid` = the leg's own guid per label (C `spa_config_generate`).
         let labels_result = (|| -> OxideResult<()> {
             for i in 0..self.vdevs.len() {
                 if let Some(dev) = &self.devices[i] {
+                    let config = vdev_config_generate(
+                        &self.vdevs,
+                        &self.name,
+                        self.guid,
+                        txg_number,
+                        POOL_STATE_EXPORTED,
+                        self.create_txg,
+                        self.dsl.metaslab_array_obj(),
+                        self.vdevs[i].guid,
+                    );
                     vdev_config_sync(
                         dev.as_ref(),
                         self.psizes[i],
@@ -2476,6 +2569,13 @@ impl Spa {
     ///   `dsl_pool_space_used` / `dsl_pool_free_space`).
     #[must_use]
     pub fn status(&self) -> Nvlist {
+        // Display only (no leg owns this config): the head `guid` is the
+        // top vdev's guid (leaf == top for the single-disk pools here).
+        let top_idx = if self.vdevs[0].children.len() == 1 {
+            self.vdevs[0].children[0].get() as usize - 1
+        } else {
+            0
+        };
         let mut nv = vdev_config_generate(
             &self.vdevs,
             &self.name,
@@ -2484,6 +2584,7 @@ impl Spa {
             POOL_STATE_ACTIVE,
             self.create_txg,
             self.dsl.metaslab_array_obj(),
+            self.vdevs[top_idx].guid,
         );
         nv.set_u64("size", self.data_region_size);
         nv.set_u64("allocated", self.dsl.used_space());
@@ -2889,9 +2990,23 @@ fn build_node(
     // line (VDEV-1, semantics §1.1).
     let kind = match node.get_string("type").and_then(VdevKind::from_name) {
         Some(k) => k,
-        None => return Err(Error::InvalidArgument),
+        None => {
+            #[cfg(not(feature = "no_std"))]
+            eprintln!(
+                "P07AB_BN type={:?} missing/unknown",
+                node.get_string("type")
+            );
+            return Err(Error::InvalidArgument);
+        }
     };
-    let guid = node.get_u64("guid").ok_or(Error::Corrupt)?;
+    let guid = node.get_u64("guid").ok_or_else(|| {
+        #[cfg(not(feature = "no_std"))]
+        eprintln!(
+            "P07AB_BN type={kind:?} path={:?} NO GUID",
+            node.get_string("path")
+        );
+        Error::Corrupt
+    })?;
     let top_guid = node.get_u64("top_guid");
     let path = node.get_string("path").unwrap_or("");
 
@@ -2930,15 +3045,28 @@ fn build_node(
     }
 
     let own_id = NonZeroU64::try_from(vdevs.len() as u64 + 1).map_err(|_| Error::Internal)?;
-    // A node without `top_guid` is its own top (C `vd->vdev_top == vd`):
-    // the fork's oracle label carries no `top_guid` on the top node.
+    // `top` semantics (C `vdev_top_update`): the root has no top, the
+    // root's children are their own tops, and deeper nodes inherit their
+    // parent's top. The C labels carry **no** node `top_guid` (it appears
+    // only in C's load paths), so the structural rule is the C path; a
+    // `top_guid` key, when present, still resolves as before.
     vd.top = match top_guid {
         Some(tg) if tg == guid => Some(own_id),
         Some(tg) => vdevs
             .iter()
             .position(|v| v.guid == tg)
             .map(|i| NonZeroU64::try_from(i as u64 + 1).expect("vdev id fits")),
-        None => Some(own_id),
+        None => match parent_id {
+            None => None,
+            Some(p) => {
+                // The parent precedes this node in the pre-order build, so
+                // its (already-set) `top` is available: the root's own
+                // `top` is `None`, which re-derives to "own id" for the
+                // root's children (the true tops).
+                let pidx = p.get() as usize - 1;
+                vdevs.get(pidx).and_then(|v| v.top).or(Some(own_id))
+            }
+        },
     };
 
     vdevs.push(vd);

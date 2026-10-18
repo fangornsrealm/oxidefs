@@ -1,8 +1,8 @@
 # VDEV — Missing vdev types (raidz / draid / replacing / spare / parity refusals)
 
 > One part of the split MVP-parity plan. Covers the vdev types the engine
-> today **does not implement**, against this Klaras fork's 14-type set
-> (`include/sys/fs/zfs.h:914-927`).
+> today **does not implement**, against this OpenZFS 2.4.4 tree's (working name
+> "Klaras") 14-type set (`include/sys/fs/zfs.h:914-927`).
 >
 > **Prerequisites (verified 2026-09-25):**
 > - **K2 green** — pool lifecycle (create/import/status/destroy) — **done**
