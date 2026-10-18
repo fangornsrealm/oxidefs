@@ -192,6 +192,16 @@ impl Objset {
         self.sb.set_raidz_scale(scale);
     }
 
+    /// Set the number of ditto replicas a MOS metadata block in this pool is
+    /// written with (see [`crate::dmu::space::DmuSuperblock::set_mos_copies`]):
+    /// a C-model pool installs 3 (C `os_copies = spa_max_replication`, the
+    /// fork's ditto-blocks shape) right after object creation, before the MOS
+    /// graph allocations reserve space, so every non-embedded block the DMU
+    /// writes carries three DVAs.
+    pub fn set_mos_copies(&mut self, n: u8) {
+        self.sb.set_mos_copies(n);
+    }
+
     // -- object allocation (C `dmu_object_alloc`) -------------------------
 
     /// Create object `objid` with a **per-dnode** data block size and bonus

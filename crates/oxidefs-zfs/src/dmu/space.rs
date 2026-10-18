@@ -310,6 +310,19 @@ pub struct DmuSuperblock {
     /// In-memory only — the durable state is the geometry's own home
     /// (the label config's raidz node).
     pub raidz: Option<crate::vdev::raidz::RaidzScale>,
+    /// The number of **ditto replicas** a MOS metadata block is written with
+    /// (C `os_copies` = `spa_max_replication(spa)` = `SPA_DVAS_PER_BP` = 3 when
+    /// the fork's ditto-blocks feature is enabled; 1 otherwise). Every non-
+    /// embedded MOS block (the object graph, the dnode-array / interior /
+    /// root layers, the spill block) reserves `mos_copies` distinct allocations
+    /// and carries that many DVAs in its blkptr — the C `zp_copies = 3` shape
+    /// the O1 L1 diff requires (`selection.rootbp.nv_dva == 3`). Dataset-data
+    /// blocks stay single-copy (C `os_copies = 1` for a dataset objset) and do
+    /// not use this field. In-memory only (like `c_space` / `raidz`) — never
+    /// serialized: it is set at create from the pool's max replication, and a
+    /// re-opened pool's replicas are the DVAs its durable blkptrs already
+    /// carry. Default 1 (a legacy / OLD-layout pool does not triplicate).
+    pub mos_copies: u8,
     /// The in-flight temporary reservations (C `Σ dd_tempreserved`): the
     /// space reserved by assigned-but-uncommitted txs (C
     /// `dsl_dir_tempreserve_space`), not yet charged to the pool. In-memory
@@ -370,6 +383,7 @@ impl DmuSuperblock {
             c_views: BTreeMap::new(),
             c_space: None,
             raidz: None,
+            mos_copies: 1,
             tempreserved: 0,
             cow_homes: BTreeSet::new(),
         }
@@ -474,6 +488,58 @@ impl DmuSuperblock {
     /// allocation.
     pub fn set_raidz_scale(&mut self, scale: Option<crate::vdev::raidz::RaidzScale>) {
         self.raidz = scale;
+    }
+
+    // -- ditto replicas (C `os_copies` / `spa_max_replication`) ----------
+
+    /// The number of ditto replicas a MOS metadata block is written with
+    /// (C `os_copies`; see the [`Self::mos_copies`] field).
+    #[must_use]
+    pub const fn mos_copies(&self) -> u8 {
+        self.mos_copies
+    }
+
+    /// Set the number of ditto replicas a MOS metadata block is written with
+    /// (C `os_copies = spa_max_replication(spa)`, clamped to `1..=3` — the C
+    /// `SPA_DVAS_PER_BP` ceiling). Set at create (a C-model pool installs 3,
+    /// the fork's ditto-blocks shape) before the first DMU allocation so the
+    /// object graph reserves the replicas from the start.
+    pub fn set_mos_copies(&mut self, n: u8) {
+        self.mos_copies = n.clamp(1, 3);
+    }
+
+    /// Allocate `copies` distinct blocks of `size` bytes (psize) and return
+    /// their offsets as a `[u64; 3]` (unused slots are zero). The caller writes
+    /// identical bytes to every non-zero offset, keeps the offsets for an in-
+    /// place re-write, and releases every replica on free. This is the C
+    /// `zio_dva_allocate` / `metaslab_alloc(…, ndvas = zp_copies, …)` step: a
+    /// triplicated MOS block occupies three separate allocations (each reserving
+    /// its own asize), not one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] when any of the `copies` allocations cannot be
+    /// satisfied (the earlier ones in the loop stay allocated — the caller
+    /// releases them on the error path).
+    pub fn alloc_block_replicas(&mut self, size: u64, copies: u8) -> OxideResult<[u64; 3]> {
+        let mut offs = [0u64; 3];
+        for i in 0..copies.min(3) as usize {
+            offs[i] = self.alloc_block(size)?;
+        }
+        Ok(offs)
+    }
+
+    /// Release every non-zero replica in `offs` (each reserving `size` bytes of
+    /// psize), so a block with `N` replicas returns all `N` allocations to the
+    /// allocator — the inverse of [`Self::alloc_block_replicas`]. A zero slot is
+    /// skipped (the block had fewer than three replicas, e.g. a legacy pool or
+    /// a dataset-data block).
+    pub fn free_block_replicas(&mut self, offs: &[u64; 3], size: u64) {
+        for &off in offs.iter() {
+            if off != 0 {
+                self.free_block(off, size);
+            }
+        }
     }
 
     // -- in-flight reservations (C `dd_tempreserved`) ---------------------
@@ -679,6 +745,10 @@ impl DmuSuperblock {
             // lives in its space-map objects, rebuilt at open — K9 Work Item C).
             c_space: None,
             raidz: None,
+            // In-memory only, like `c_space` above — a deserialized pool
+            // re-opens single-copy; a caller wanting the fork's triplicated
+            // MOS installs it via `set_mos_copies`.
+            mos_copies: 1,
             // In-flight reservations never survive a crash (the in-flight txs
             // are gone) — always re-open at zero.
             tempreserved: 0,

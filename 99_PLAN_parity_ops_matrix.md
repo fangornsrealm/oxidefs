@@ -22,14 +22,24 @@
   **O2–O12 tables: ❌ not started.** Feature + tunable inventories (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
-- **Phase 2 (per-op green bars):** **O1 = 0/8 clusters closed.** Real gaps
-  open: D1 pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata, D4 3-DVA
-  blkptr, D5 origin+snapshot+clones. D6 (dnode level) + D7 (SM count) are
-  consequential/partial (re-diff after D1/D5). D8 (pool name) is a harness fix.
-  **O2–O12: not started.**
-- **L2 gate (C imports OX): ❌ not run** on a post-fix pool. Environment is
-  rebooted + clean (no pools, no D-state zombies). Run **only** after O1
-  D1–D5 are closed and their L4 pins are green.
+- **Phase 2 (per-op green bars):** **O1 = 3/8 clusters closed.** Closed: D1
+  pool-dir extras, D2 per-vdev zaps, D4 3-DVA blkptr (all with L4 pins
+  `parity_o1_d1_*`/`parity_o1_d2_*`/`parity_o1_d4_*` in `dsl/pool.rs`; L1
+  re-diff 20 → 12 DELTAs). Real gaps open: D3 LZ4 metadata (`rootbp.comp`),
+  D5 origin+snapshot+clones (`meta_dnode.*`, DSL_CLONES/NEXT_CLONES,
+  SPACE_MAP, metaslab_array). D6 (dnode level) + D7 (SM count) are
+  consequential/partial (re-diff after D5). D8 (pool name) is a harness fix —
+  and the **import syntax** is `-d <dir>` in this fork (not a positional
+  image path; `matrix.sh` fixed). **O2–O12: not started.**
+  - **L2 gate (C imports OX): ⚠️ PARTIAL.** `zpool import -f -d <cell>
+    ctest2` on the 3-DVA OX pool **PASSES** (ONLINE, both mirror legs
+    ONLINE, `zfs list` clean) on the pre-C-crash environment. The
+    follow-on `zfs create` (cell `o1_ds`) oopses the C kernel in the fork's
+    ditto-block remap path (`dbuf_write` → `dbuf_remap` →
+    `spa_remap_blkptr`, NULL deref —
+    `scratch/parity/INCIDENT_c_txg_sync_crash.md`): a **C-side defect**
+    surfaced by the now-correct ditto shape; the C module wedges until
+    reboot. Re-run `o1_imp`/`o1_ds` after the environment recovers.
 
 ## 1. Oracle (self-contained, in-repo)
 

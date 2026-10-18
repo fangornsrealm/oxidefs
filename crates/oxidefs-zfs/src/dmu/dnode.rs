@@ -84,6 +84,69 @@ use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::zio::ZioExecutor;
 
+/// Write `data` through the ARC to **every** non-zero replica offset in
+/// `offs`, returning a single merged blkptr that carries all the replicas
+/// (`blk_dva[0..N]`) plus the resolved checksum / psize.
+///
+/// The ARC writes `bp.blk_dva[0].offset` per call (write-through, the bytes
+/// are durable before it returns) and caches the bytes under `zb` — the cache
+/// is byte-only (no DVA), so the last commit is authoritative and a later read
+/// (hit or miss) serves the same bytes from any replica (the read path already
+/// fails over across `blk_dva`). Each replica therefore gets its own
+/// `arc.write` with the target offset in `blk_dva[0]`, and the merged ptr is
+/// the first write's final blkptr (checksum / psize — identical across
+/// replicas, since the bytes are identical) plus the later replicas' DVAs.
+///
+/// `type_` / `level` are set on every replica's blkptr (C `BP_SET_TYPE` /
+/// `BP_SET_LEVEL`). `offs` must carry at least one non-zero offset.
+pub(crate) fn arc_write_replicas(
+    zb: Zbookmark,
+    lsize: u64,
+    offs: &[u64; 3],
+    type_: u8,
+    level: u8,
+    data: &[u8],
+    txg: Txg,
+    arc: &ArcCache,
+    executor: &impl ZioExecutor,
+) -> OxideResult<BlkPtr> {
+    let replicas: Vec<u64> = offs.iter().copied().filter(|&o| o != 0).collect();
+    core::debug_assert!(
+        !replicas.is_empty(),
+        "at least one replica offset is required"
+    );
+    let mut merged = BlkPtr::ZERO;
+    for (i, &off) in replicas.iter().enumerate() {
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: lsize,
+            vdev: 0,
+            offset: off,
+            gang: false,
+        };
+        bp.lsize = lsize;
+        bp.psize = lsize;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.compress = ZioCompress::Off.as_u8();
+        bp.type_ = type_;
+        bp.level = level;
+        // Klaras requires a non-zero birth on every non-embedded blkptr it
+        // reads (`BP_GET_PHYSICAL_BIRTH` asserted `!= 0` in arc.c); a fresh
+        // write carries the logical birth (txg) in `blk_birth_word[1]`.
+        bp.birth_word = [0, txg.0.max(1)];
+        let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
+        if i == 0 {
+            merged = final_bp;
+        } else {
+            // The write's final bp carries this replica at `blk_dva[0]`; the
+            // checksum / psize are identical across replicas (same bytes), so
+            // only the DVA is merged in.
+            merged.blk_dva[i] = final_bp.blk_dva[0];
+        }
+    }
+    Ok(merged)
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Object types (include/sys/dmu.h `dmu_object_type_t`)
 // ─────────────────────────────────────────────────────────────────────
@@ -944,7 +1007,11 @@ impl Dnode {
         let mut freed = Vec::new();
         for (_, _, bp) in inner.bptree.iter() {
             if !bp.is_hole() {
-                freed.push((bp.blk_dva[0].offset, Self::block_size(bp)));
+                // Return every replica (a ditto block reserves one
+                // allocation per DVA, C `metaslab_free` per copy).
+                for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
+                    freed.push((dva.offset, Self::block_size(bp)));
+                }
             }
         }
         inner.bptree.clear();
@@ -985,7 +1052,10 @@ impl Dnode {
         for blkid in first..=last.min(inner.bptree.level_maxblkid(0)) {
             if let Some(bp) = inner.bptree.get(0, blkid) {
                 if !bp.is_hole() {
-                    freed.push((bp.blk_dva[0].offset, Self::block_size(bp)));
+                    // Return every replica (see `free_all`).
+                    for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
+                        freed.push((dva.offset, Self::block_size(bp)));
+                    }
                     inner.bptree.set(0, blkid, BlkPtr::ZERO);
                     // The freed slot sits under its ancestor interior slots:
                     // mark each for (re)serialization so `dnode_sync` re-writes
@@ -1175,7 +1245,11 @@ impl Dnode {
             return freed; // shared with a snapshot at/after this txg
         }
         if !bp.is_embedded() {
-            freed.push((bp.blk_dva[0].offset, Self::block_size(&bp)));
+            // Return every replica (a ditto block reserves one allocation
+            // per DVA, C `metaslab_free` per copy).
+            for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
+                freed.push((dva.offset, Self::block_size(&bp)));
+            }
         }
         inner.bptree.set(level, blkid, BlkPtr::ZERO);
         Self::mark_ancestors_locked(&mut inner, level, blkid);
@@ -1205,7 +1279,11 @@ impl Dnode {
                 continue; // unallocated, or shared — the other holder keeps it
             }
             if !bp.is_embedded() {
-                freed.push((bp.blk_dva[0].offset, Self::block_size(&bp)));
+                // Return every replica (a ditto block reserves one
+                // allocation per DVA, C `metaslab_free` per copy).
+                for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
+                    freed.push((dva.offset, Self::block_size(&bp)));
+                }
             }
             inner.bptree.set(level, blkid, BlkPtr::ZERO);
         }
@@ -1450,66 +1528,72 @@ impl Dnode {
                 return Ok(new_bp);
             }
             // Fallback: the slot is not a hole — but its DVA words are
-            // payload, so a regular block must be freshly allocated.
-            let offset = sb.alloc_block(lsize)?;
-            return self.write_regular(zb, lsize, offset, level, data, txg, arc, executor);
+            // payload, so a regular block must be freshly allocated (with the
+            // pool's ditto replica count).
+            let offs = sb.alloc_block_replicas(lsize, sb.mos_copies())?;
+            return self.write_regular(zb, lsize, offs, level, data, txg, arc, executor);
         }
 
-        let offset = if prev.is_hole() {
-            sb.alloc_block(lsize)?
+        let offs = if prev.is_hole() {
+            sb.alloc_block_replicas(lsize, sb.mos_copies())?
         } else if lsize > prev.psize {
             // C stored this slot compressed, so its on-disk allocation is
             // `prev.psize < lsize` bytes. Re-writing it uncompressed
             // (`compress=Off`, `psize == lsize`) at C's offset would overflow
             // C's smaller allocation into the next allocation and clobber it
             // (surfacing as the neighbor's `BadChecksum` on the next read).
-            // Re-allocate at a fresh offset (C `dbuf_write` / `dnode_alloc_block`
-            // re-allocate on growth), then release C's now-orphaned allocation.
+            // Re-allocate fresh replicas (C `dbuf_write` / `dnode_alloc_block`
+            // re-allocate on growth), then release C's now-orphaned
+            // allocation(s).
             // Allocate **before** freeing so a `NoSpaceLeft` leaves the pool
             // (and the still-referenced old block) untouched.
-            let offset = sb.alloc_block(lsize)?;
-            sb.free_block(prev.blk_dva[0].offset, prev.psize);
-            offset
+            let offs = sb.alloc_block_replicas(lsize, sb.mos_copies())?;
+            // Release the old block's **every** replica (each reserved space,
+            // C `metaslab_free` per copy) so a triplicated slot does not leak
+            // two of its three allocations.
+            let prev_offs = [
+                prev.blk_dva[0].offset,
+                prev.blk_dva[1].offset,
+                prev.blk_dva[2].offset,
+            ];
+            sb.free_block_replicas(&prev_offs, prev.psize);
+            offs
         } else {
-            prev.blk_dva[0].offset
+            // In place: reuse the old block's existing replicas (however many
+            // — 1 for a legacy pool, up to 3 for a ditto pool). C re-writes a
+            // block in place over its current DVAs; it does not grow a
+            // single-copy block into a triplicated one.
+            [
+                prev.blk_dva[0].offset,
+                prev.blk_dva[1].offset,
+                prev.blk_dva[2].offset,
+            ]
         };
-        self.write_regular(zb, lsize, offset, level, data, txg, arc, executor)
+        self.write_regular(zb, lsize, offs, level, data, txg, arc, executor)
     }
 
-    /// The regular (non-embedded) block write: build the MVP blkptr and drive
-    /// the write-through ARC write (C `dbuf_write`), installing the final
-    /// blkptr in the bptree. Split out so the embedded branch (above) can
-    /// share it.
+    /// The regular (non-embedded) block write: drive the write-through ARC
+    /// write for every replica (C `dbuf_write`), installing the merged final
+    /// blkptr (all replicas) in the bptree. Split out so the embedded branch
+    /// (above) can share it.
     fn write_regular(
         &self,
         zb: Zbookmark,
         lsize: u64,
-        offset: u64,
+        offs: [u64; 3],
         level: u64,
         data: &[u8],
         txg: Txg,
         arc: &ArcCache,
         executor: &impl ZioExecutor,
     ) -> OxideResult<BlkPtr> {
-        // The MVP write blkptr: an uncompressible, Fletcher4-verified block
-        // (the ARC's `install_transforms` must resolve both).
-        let mut bp = BlkPtr::ZERO;
-        bp.blk_dva[0] = Dva {
-            asize: lsize,
-            vdev: 0,
-            offset,
-            gang: false,
-        };
-        bp.lsize = lsize;
-        bp.psize = lsize;
-        bp.checksum = ZioChecksum::Fletcher4.as_u8();
-        bp.compress = ZioCompress::Off.as_u8();
-        bp.level = level as u8;
-        // Klaras requires a non-zero birth on every non-embedded blkptr it
-        // reads (`BP_GET_PHYSICAL_BIRTH` asserted `!= 0` in arc.c); a fresh
-        // write carries the logical birth (txg) in `blk_birth_word[1]`.
-        bp.birth_word = [0, txg.0.max(1)];
-        let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
+        // Every non-zero replica gets an independent ARC write and the merged
+        // blkptr carries them all (C `zp_copies` replicas, see
+        // [`arc_write_replicas`]). The block type stays the blkptr default
+        // (0) — this path carries the object type in the dnode's `dn_type`,
+        // not the block's `bp_type`.
+        let final_bp =
+            arc_write_replicas(zb, lsize, &offs, 0, level as u8, data, txg, arc, executor)?;
         self.set_block(level, zb.blkid, final_bp);
         Ok(final_bp)
     }
@@ -1537,22 +1621,11 @@ impl Dnode {
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
         let zb = self.bookmark(0, SPILL_BLKID);
-        let offset = sb.alloc_block(blksz)?;
-        // The MVP spill blkptr: an uncompressible, Fletcher4-verified block.
-        let mut bp = BlkPtr::ZERO;
-        bp.blk_dva[0] = Dva {
-            asize: blksz,
-            vdev: 0,
-            offset,
-            gang: false,
-        };
-        bp.lsize = blksz;
-        bp.psize = blksz;
-        bp.checksum = ZioChecksum::Fletcher4.as_u8();
-        bp.compress = ZioCompress::Off.as_u8();
-        bp.level = 0;
-        bp.birth_word = [0, txg.0.max(1)];
-        let final_bp = arc.write(zb, &bp, data, txg, executor).map_err(zio_err)?;
+        // The spill block is MOS metadata — it is written with the pool's
+        // ditto replica count (C `os_copies`), like every other non-embedded
+        // MOS block.
+        let offs = sb.alloc_block_replicas(blksz, sb.mos_copies())?;
+        let final_bp = arc_write_replicas(zb, blksz, &offs, 0, 0, data, txg, arc, executor)?;
         self.set_spill(final_bp);
         Ok(())
     }

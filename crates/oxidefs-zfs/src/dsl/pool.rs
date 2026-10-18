@@ -65,9 +65,7 @@ use oxidefs_kernel::sync::Arc;
 use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;
-use crate::chksum::ZioChecksum;
-use crate::compress::ZioCompress;
-use crate::dmu::dnode::{ot, zio_err, SPA_MAXBLOCKSIZE};
+use crate::dmu::dnode::{arc_write_replicas, ot, zio_err, SPA_MAXBLOCKSIZE};
 use crate::dmu::objset::Objset;
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, ObjsetPhys, DNODE_MIN_SIZE,
@@ -78,7 +76,7 @@ use crate::dmu::space::{
 };
 use crate::dmu::spacemap::{decode_entries, DecodedEntry, MapType, SpaceMapPhys};
 use crate::io::api::{zio_read_phys, zio_write_phys};
-use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva};
+use crate::io::blkptr::{BlkPtr, BlkPtrRaw};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{Zio, ZioExecutor};
@@ -444,12 +442,15 @@ pub struct DslPool {
     /// rewrites them **in place** — a stale label's `ub_rootbp` stays valid
     /// across a crash, and the allocator cursor does not advance.
     data_root_offs: BTreeMap<u64, u64>,
-    /// The last-assembled MOS dnode-array block offsets (level 0).
-    mos_array_offs: Vec<u64>,
-    /// The last-assembled MOS interior block (the `nlevels == 2` case).
-    mos_ind_off: Option<u64>,
-    /// The last-assembled `objset_phys_t` offset (the MOS root).
-    mos_root_off: Option<u64>,
+    /// The last-assembled MOS dnode-array block offsets (level 0), per ditto
+    /// replica (C `zp_copies` copies; unused replicas are 0).
+    mos_array_offs: Vec<[u64; 3]>,
+    /// The last-assembled MOS interior block offsets (the `nlevels == 2`
+    /// case), per ditto replica (unused replicas are 0).
+    mos_ind_off: Option<[u64; 3]>,
+    /// The last-assembled `objset_phys_t` offsets (the MOS root), per ditto
+    /// replica (unused replicas are 0).
+    mos_root_off: Option<[u64; 3]>,
     /// The C-visible MOS is stale (the dataset graph changed, or a record /
     /// body was rewritten in place since the last assembly) — repack it at
     /// the next [`Self::sync`].
@@ -498,6 +499,23 @@ pub struct DslPool {
     /// since the last pack ([`Self::close_dataset_objset`] marks them) —
     /// [`Self::assemble_data_root`] re-packs them at [`Self::sync`].
     data_dirty: BTreeSet<u64>,
+}
+
+/// The ditto replicas of a blkptr in DVA order (C `BP_GET_NDVAS` — the
+/// non-empty `blk_dva` slots), each as a plain offset; unused replicas are
+/// 0. A C MOS block carries the block at three distinct offsets (C
+/// `spa_max_replication` triplication on the mirror); a single-copy block
+/// (dataset data, C `os_copies == 1`) carries one.
+fn replica_offsets(bp: &BlkPtr) -> [u64; 3] {
+    let mut offs = [0u64; 3];
+    let mut i = 0;
+    for dva in bp.blk_dva.iter() {
+        if !dva.is_empty() {
+            offs[i] = dva.offset;
+            i += 1;
+        }
+    }
+    offs
 }
 
 impl DslPool {
@@ -652,11 +670,31 @@ impl DslPool {
             0,         // data_start: the C asize space (C allocates from 0 up)
             vdev_size, // asize
         )?;
+        // Reserve the pool's **front unit** (asize 0) permanently: OX's
+        // replica arrays (`[u64; 3]`, `mos_root_off`, `mos_array_offs`) use
+        // offset 0 as the "no replica" sentinel, so the allocator must never
+        // hand asize 0 back out as a live ditto slot — a replica at offset 0
+        // is silently dropped by `arc_write_replicas` (a 2-DVA blkptr where
+        // C's reads `nv_dva == 3`) and its reservation leaks. A C pool's front
+        // unit is allocated (C allocates from asize 0 up), so the front hole
+        // is C-shaped, not a divergence.
+        let front = group.alloc(1 << ashift).ok_or(Error::NoSpaceLeft)?;
+        debug_assert_eq!(front, 0, "the front unit is the first allocation");
         // The per-metaslab bookkeeping arrays (K9 item 4) are sized to the
         // group's metaslab count — the `metaslab_array` entry count C
         // checks on import.
         let ms_count = group.metaslab_count() as usize;
         mos.set_c_space(Arc::new(group));
+
+        // MOS metadata blocks are triplicated (C `os_copies =
+        // spa_max_replication(spa)` = 3 for this fork's enabled ditto-blocks
+        // feature): every non-embedded block the DMU writes now reserves three
+        // distinct allocations and carries three DVAs — the O1 L1
+        // `selection.rootbp.nv_dva == 3` shape. Installed before the object
+        // ids below are handed out so the first DMU allocation already reserves
+        // the replicas. Dataset-data blocks (a separate objset's
+        // `os_copies == 1`) are not triplicated and never read this field.
+        mos.set_mos_copies(3);
 
         // Allocate the MOS object ids in order (C `dmu_objset_next_object`).
         let pool_dir = mos.next_object(); // 1
@@ -1781,14 +1819,16 @@ impl DslPool {
         //    advance.
         let mut level0: Vec<BlkPtr> = Vec::with_capacity(n_blocks as usize);
         for i in 0..n_blocks {
-            let off = match self.mos_array_offs.get(i as usize).copied() {
+            let offs = match self.mos_array_offs.get(i as usize).copied() {
                 Some(o) => o,
-                None => self.sb.alloc_block(DNODE_ARRAY_BLK)?,
+                None => self
+                    .sb
+                    .alloc_block_replicas(DNODE_ARRAY_BLK, self.sb.mos_copies())?,
             };
             if (i as usize) < self.mos_array_offs.len() {
-                self.mos_array_offs[i as usize] = off;
+                self.mos_array_offs[i as usize] = offs;
             } else {
-                self.mos_array_offs.push(off);
+                self.mos_array_offs.push(offs);
             }
             let mut block = vec![0u8; DNODE_ARRAY_BLK as usize];
             for (objid, offset) in &objects {
@@ -1834,7 +1874,7 @@ impl DslPool {
                 .count() as u64;
             let mut lbp = self.write_mos_block(
                 DNODE_ARRAY_BLK,
-                off,
+                offs,
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, i),
@@ -1848,8 +1888,8 @@ impl DslPool {
         // surplus blocks back to the allocator.
         let excess = self.mos_array_offs.len().saturating_sub(n_blocks as usize);
         if excess > 0 {
-            for off in self.mos_array_offs.split_off(n_blocks as usize) {
-                self.sb.free_block(off, DNODE_ARRAY_BLK);
+            for offs in self.mos_array_offs.split_off(n_blocks as usize) {
+                self.sb.free_block_replicas(&offs, DNODE_ARRAY_BLK);
             }
         }
 
@@ -1878,16 +1918,26 @@ impl DslPool {
         // object's ARC buffer.
         let zero_zb = Zbookmark::from_parts(MOS_OBJSET_ID, u64::MAX, 0, 0);
         for off in raw_free {
-            self.write_mos_block(
-                DNODE_BYTES,
-                off,
-                ot::DNODE,
-                0,
-                zero_zb,
-                &[0u8; DNODE_BYTES as usize],
-                txg,
-            )?;
-            self.sb.free_block(off, crate::dmu::space::DNODE_BYTES);
+            // A working copy at offset 0 is object 1's pre-convergence raw
+            // record (the C-space group allocates from asize 0 up, so the
+            // first dnode record lands there). It is a real allocation that
+            // must be returned to the allocator, but the zero write is
+            // skipped: a C-model pool must not write C-managed front space,
+            // and the stale record bytes are inert (the registry converged
+            // to the array slot, and any re-hand-out of the unit is written
+            // before use).
+            if off != 0 {
+                self.write_mos_block(
+                    DNODE_BYTES,
+                    [off, 0, 0],
+                    ot::DNODE,
+                    0,
+                    zero_zb,
+                    &[0u8; DNODE_BYTES as usize],
+                    txg,
+                )?;
+            }
+            self.sb.free_block(off, DNODE_BYTES);
         }
 
         // 2) The meta-dnode (object 0): type 10, interior shift 17, 16 KiB data.
@@ -1907,17 +1957,19 @@ impl DslPool {
                 meta.set_blkptr(i, *bp);
             }
             // Demoted past two levels: the interior block is surplus.
-            if let Some(o) = self.mos_ind_off.take() {
-                self.sb.free_block(o, 1 << 17);
+            if let Some(offs) = self.mos_ind_off.take() {
+                self.sb.free_block_replicas(&offs, 1 << 17);
             }
         } else {
             // Two levels: one 128 KiB interior block holds the level-0 blkptrs
             // (the C `dn_nlevels == 2` case once the array outgrows the tail).
             const IND_BLK: u64 = 1 << 17; // 128 KiB
-            let ind_off = match self.mos_ind_off {
+            let ind_offs = match self.mos_ind_off {
                 Some(o) => o,
                 None => {
-                    let o = self.sb.alloc_block(IND_BLK)?;
+                    let o = self
+                        .sb
+                        .alloc_block_replicas(IND_BLK, self.sb.mos_copies())?;
                     self.mos_ind_off = Some(o);
                     o
                 }
@@ -1930,7 +1982,7 @@ impl DslPool {
             }
             let mut ind_bp = self.write_mos_block(
                 IND_BLK,
-                ind_off,
+                ind_offs,
                 ot::DNODE,
                 1,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, 0),
@@ -1954,10 +2006,12 @@ impl DslPool {
         os_phys.os_type = 1; // DMU_OST_META — the MOS is a meta objset (not a dataset)
         let os_bytes = os_phys.to_bytes();
 
-        let os_off = match self.mos_root_off {
+        let os_offs = match self.mos_root_off {
             Some(o) => o,
             None => {
-                let o = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
+                let o = self
+                    .sb
+                    .alloc_block_replicas(OBJSET_PHYS_SIZE_V3 as u64, self.sb.mos_copies())?;
                 self.mos_root_off = Some(o);
                 o
             }
@@ -1970,7 +2024,7 @@ impl DslPool {
         let root_fill: u64 = level0.iter().map(|b| b.fill).sum();
         let mut root_bp = self.write_mos_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            os_off,
+            os_offs,
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -2206,7 +2260,7 @@ impl DslPool {
         let zb = Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0);
         let mut bp = self.write_mos_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            offset,
+            [offset, 0, 0],
             ot::OBJSET,
             0,
             zb,
@@ -2235,7 +2289,8 @@ impl DslPool {
         // `dp_map` key) — the ARC key space of its blocks (unique per
         // (dataset, slot)).
         let zb = Zbookmark::from_parts(dsobj, slot, 0, 0);
-        let mut bp = self.write_mos_block(data.len() as u64, off, type_, level, zb, data, txg)?;
+        let mut bp =
+            self.write_mos_block(data.len() as u64, [off, 0, 0], type_, level, zb, data, txg)?;
         bp.fill = fill;
         Ok(bp)
     }
@@ -2460,7 +2515,7 @@ impl DslPool {
         // sized fresh block instead.
         const ROOT_BLK: u64 = OBJSET_PHYS_SIZE_V3 as u64;
         if root.blk_dva[0].asize >= ROOT_BLK {
-            self.mos_root_off = Some(root.blk_dva[0].offset);
+            self.mos_root_off = Some(replica_offsets(&root));
         }
         // The `objset_phys_t` and the interior block go through the ARC
         // (decompress + checksum-verify — the A→B C pools carry LZ4-compressed
@@ -2492,7 +2547,7 @@ impl DslPool {
                     continue;
                 }
                 if bp.blk_dva[0].asize >= LEAF_BLK {
-                    self.mos_array_offs.push(bp.blk_dva[0].offset);
+                    self.mos_array_offs.push(replica_offsets(&bp));
                 }
             }
         } else {
@@ -2518,7 +2573,7 @@ impl DslPool {
                     continue;
                 }
                 if self.mos_ind_off.is_none() && ind.blk_dva[0].asize >= IND_BLK {
-                    self.mos_ind_off = Some(ind.blk_dva[0].offset);
+                    self.mos_ind_off = Some(replica_offsets(&ind));
                 }
                 let bytes = self
                     .arc
@@ -2543,7 +2598,7 @@ impl DslPool {
                     // (it would be written past its reservation and clobber the
                     // neighbours — the g9 leaf-over-leaf overlap).
                     if bp.blk_dva[0].asize >= LEAF_BLK {
-                        self.mos_array_offs.push(bp.blk_dva[0].offset);
+                        self.mos_array_offs.push(replica_offsets(&bp));
                     }
                 }
             }
@@ -2775,7 +2830,7 @@ impl DslPool {
                 .count() as u64;
             let mut lbp = self.write_mos_block(
                 DNODE_ARRAY_BLK,
-                off,
+                [off, 0, 0],
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(dsobj, 0, 0, i),
@@ -2820,15 +2875,22 @@ impl DslPool {
         // equal-level `dnode_increase_indirection` oops (NOTES §8.4).
         let zero_zb = Zbookmark::from_parts(dsobj, u64::MAX, 0, 0);
         for off in raw_free {
-            self.write_mos_block(
-                DNODE_BYTES,
-                off,
-                ot::DNODE,
-                0,
-                zero_zb,
-                &[0u8; DNODE_BYTES as usize],
-                txg,
-            )?;
+            // A working copy at offset 0 is the objset's first dnode record
+            // (the C-space group allocates from asize 0 up). Return it to
+            // the allocator, but skip the zero write (C-managed front space;
+            // the stale bytes are inert — see the MOS `assemble_mos_root`
+            // twin).
+            if off != 0 {
+                self.write_mos_block(
+                    DNODE_BYTES,
+                    [off, 0, 0],
+                    ot::DNODE,
+                    0,
+                    zero_zb,
+                    &[0u8; DNODE_BYTES as usize],
+                    txg,
+                )?;
+            }
             self.sb.free_block(off, DNODE_BYTES);
         }
 
@@ -2932,7 +2994,7 @@ impl DslPool {
         };
         let mut root_bp = self.write_mos_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            root_off,
+            [root_off, 0, 0],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
@@ -2997,7 +3059,7 @@ impl DslPool {
         }
         let mut bp = self.write_mos_block(
             ind_size,
-            off,
+            [off, 0, 0],
             ot::DNODE,
             lvl as u8,
             Zbookmark::from_parts(dsobj, 0, lvl, 0),
@@ -3096,43 +3158,24 @@ impl DslPool {
     }
 
     /// Allocate-free write of a MOS root-layer block through the ARC (a
-    /// Fletcher4-verified, uncompressed block of `size` bytes at `offset`,
-    /// block `type_` and `level`), returning the final [`BlkPtr`].
+    /// Fletcher4-verified, uncompressed block of `size` bytes at each ditto
+    /// replica, block `type_` and `level`), returning the final [`BlkPtr`]
+    /// (DVAs in replica order; C `nv_dva` = the non-zero replica count).
+    /// `offs` must carry at least one non-zero offset — a single-copy block
+    /// (dataset data, C `os_copies == 1`) is `[off, 0, 0]`.
     fn write_mos_block(
         &mut self,
         size: u64,
-        offset: u64,
+        offs: [u64; 3],
         type_: u8,
         level: u8,
         zb: Zbookmark,
         data: &[u8],
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
-        let mut bp = BlkPtr::ZERO;
-        bp.blk_dva[0] = Dva {
-            asize: size,
-            vdev: 0,
-            offset,
-            gang: false,
-        };
-        bp.lsize = size;
-        bp.psize = size;
-        bp.checksum = ZioChecksum::Fletcher4.as_u8();
-        bp.compress = ZioCompress::Off.as_u8();
-        bp.type_ = type_;
-        bp.level = level;
-        // Klaras requires every non-embedded blkptr to carry a non-zero birth
-        // (`BP_GET_PHYSICAL_BIRTH` = `blk_birth_word[0] ? [0] : [1]` is asserted
-        // non-zero in `arc.c:1097 buf_hash_insert` when a block is read). For a
-        // fresh (non-dedup, non-rewrite) write the physical birth is 0 and the
-        // logical birth is the allocating txg — set `blk_birth_word[1]` = txg
-        // (guarding a degenerate txg 0 to a valid 1).
-        bp.birth_word = [0, txg.0.max(1)];
-        let final_bp = self
-            .arc
-            .write(zb, &bp, data, txg, &self.exec)
-            .map_err(zio_err)?;
-        Ok(final_bp)
+        arc_write_replicas(
+            zb, size, &offs, type_, level, data, txg, &self.arc, &self.exec,
+        )
     }
 
     /// Adopt the superblock a caller advanced over this pool's MOS (C
@@ -7009,12 +7052,15 @@ fn read_ds_bonus(
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
+    use crate::chksum::ZioChecksum;
+    use crate::compress::ZioCompress;
     use crate::dsl::abi::{DD_USED_CHILD_RSRV, DD_USED_REFRSRV};
     use crate::dsl::dataset::DSL_DATASET_SPACE;
     use crate::dsl::userhold::{
         user_get_holds, user_hold, user_hold_many, user_release, user_release_many,
         validate_hold_tag,
     };
+    use crate::io::blkptr::Dva;
     use crate::io::zio::MockExecutor;
     use crate::zil::{Itx, Replay};
     use oxidefs_kernel::sync::{Arc, Mutex};
@@ -7518,6 +7564,112 @@ mod tests {
         }
     }
 
+    // -- L4 parity pins: the D4 (3-DVA ditto blocks) on-disk shape ---------
+    // (99.05; the L1 DELTA `selection.rootbp.nv_dva: A=1 B=3` this closes).
+
+    /// The D4 ditto shape a non-embedded MOS blkptr must carry: exactly
+    /// three populated DVAs (C `nv_dva == 3`), each on vdev 0 (OX replicates
+    /// within the pool's first vdev — C's ditto slots come from one
+    /// metaslab), un-ganged, and the three `(offset, asize)` spans distinct
+    /// and non-overlapping (three separate allocations, C
+    /// `metaslab_alloc(…, ndvas = zp_copies)`).
+    fn assert_ditto_shape(bp: BlkPtr, ctx: &str) {
+        assert_eq!(bp.n_dvas(), 3, "{ctx}: nv_dva == 3");
+        let spans: Vec<(u64, u64)> = (0..3)
+            .map(|i| {
+                let dva = bp.blk_dva[i];
+                assert_eq!(dva.vdev, 0, "{ctx}: DVA {i} on vdev 0");
+                assert!(!dva.gang, "{ctx}: DVA {i} is not gang");
+                (dva.offset, dva.asize)
+            })
+            .collect();
+        let mut sorted = spans.clone();
+        sorted.sort();
+        for w in sorted.windows(2) {
+            assert!(
+                w[1].0 >= w[0].0 + w[0].1,
+                "{ctx}: replica spans {spans:?} overlap"
+            );
+        }
+    }
+
+    /// D4: the MOS root block pointer (`ub_rootbp`) carries three DVAs, the
+    /// three replicas are byte-identical (C's ditto invariant: one payload,
+    /// three home slots), and the shape is exactly the ditto triple
+    /// (C `os_copies = spa_max_replication = 3`, `dmu_objset.c:651`).
+    #[test]
+    fn parity_o1_d4_rootbp_nv_dva() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let (pool, root) = new_layout_pool(mem.clone());
+        assert_eq!(
+            pool.last_mos_root().expect("the final root"),
+            root,
+            "last_mos_root names the committed root"
+        );
+
+        assert!(!root.is_hole(), "the root is non-HOLE");
+        assert_ditto_shape(root, "rootbp");
+
+        // All three replicas hold the same 4096-byte payload.
+        let b0 = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+        for i in 1..3 {
+            let b = read_block(&mem, root.blk_dva[i].offset, OBJSET_PHYS_SIZE_V3);
+            assert_eq!(b, b0, "root replica {i} is byte-identical");
+        }
+    }
+
+    /// D4: the meta-dnode's dnode-array blkptr — and every non-HOLE data
+    /// blkptr of the objects packed in the array — carries the same ditto
+    /// triple (the L1 `mos.meta_dnode` / `mos.objects[*].blkptrs[*]` rows),
+    /// with byte-identical replicas.
+    #[test]
+    fn parity_o1_d4_mos_blkptrs_nv_dva() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let (_pool, root) = new_layout_pool(mem.clone());
+
+        let os = ObjsetPhys::from_bytes(&read_block(
+            &mem,
+            root.blk_dva[0].offset,
+            OBJSET_PHYS_SIZE_V3,
+        ));
+        let mdn = os.os_meta_dnode;
+
+        // The dnode-array blkptr (meta-dnode slot 0) carries the triple, and
+        // its replicas are byte-identical.
+        let arr = mdn.blkptr(0);
+        assert!(!arr.is_hole(), "the dnode-array blkptr is non-HOLE");
+        assert_ditto_shape(arr, "meta_dnode array blkptr");
+        let a0 = read_block(&mem, arr.blk_dva[0].offset, (1 << 14) as usize);
+        for i in 1..3 {
+            let a = read_block(&mem, arr.blk_dva[i].offset, (1 << 14) as usize);
+            assert_eq!(a, a0, "array replica {i} is byte-identical");
+        }
+
+        // Every non-HOLE top-level blkptr of every live object packed in the
+        // array carries the same triple (object 0 lives in the `objset_phys_t`
+        // and is not packed; its slot reads zeroed).
+        let mut data_bps = 0;
+        for objid in 0..32 {
+            let slot = objid * DNODE_MIN_SIZE;
+            let rec = DnodePhys::from_bytes(&a0[slot as usize..(slot + DNODE_MIN_SIZE) as usize]);
+            if rec.dn_type == 0 {
+                continue; // free slot (or object 0's reserved slot)
+            }
+            for i in 0..(rec.dn_nblkptr.min(DN_MAX_NBLKPTR as u8) as usize) {
+                let bp = rec.blkptr(i);
+                if bp.is_hole() {
+                    continue;
+                }
+                assert_ditto_shape(bp, &alloc::format!("obj {objid} blkptr {i}"));
+                data_bps += 1;
+            }
+        }
+        assert!(
+            data_bps >= 1,
+            "at least one packed object carries a data blkptr"
+        );
+    }
+
     #[test]
     fn create_with_config_seeds_the_deadlists() {
         let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
@@ -7618,6 +7770,13 @@ mod tests {
         assert!(
             group.alloc_space() > 0,
             "the MOS object graph consumed space"
+        );
+        // The front unit (asize 0) is the pool's permanent sentinel
+        // reservation — the allocator must never hand offset 0 back out (it
+        // is the "no replica" sentinel in every `[u64; 3]` replica array).
+        assert!(
+            group.is_allocated(0),
+            "asize 0 is reserved (the 0-replica sentinel)"
         );
 
         // The space accounting is self-consistent: free + alloc == the pool's
@@ -9337,7 +9496,7 @@ mod tests {
         let l0_bp = pool
             .write_mos_block(
                 L0,
-                off,
+                [off, 0, 0],
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
@@ -9364,7 +9523,7 @@ mod tests {
         let root_bp = pool
             .write_mos_block(
                 OBJSET_PHYS_SIZE_V3 as u64,
-                root_off,
+                [root_off, 0, 0],
                 ot::OBJSET,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -9445,7 +9604,7 @@ mod tests {
         let unflushed_body_bp = pool
             .write_mos_block(
                 UNFLUSHED_BODY,
-                body_off,
+                [body_off, 0, 0],
                 ot::OBJECT_ARRAY, // stands in for C `DMU_OTN_UINT64_METADATA`
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 4, 0, 0),
@@ -9493,7 +9652,7 @@ mod tests {
         let l0_bp = pool
             .write_mos_block(
                 L0,
-                off,
+                [off, 0, 0],
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
@@ -9520,7 +9679,7 @@ mod tests {
         let root_bp = pool
             .write_mos_block(
                 OBJSET_PHYS_SIZE_V3 as u64,
-                root_off,
+                [root_off, 0, 0],
                 ot::OBJSET,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -10660,7 +10819,7 @@ mod tests {
         let bad_bp = pool
             .write_mos_block(
                 OBJSET_PHYS_SIZE_V3 as u64,
-                off,
+                [off, 0, 0],
                 ot::OBJSET,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -10760,7 +10919,7 @@ mod tests {
             l0_bps[i] = pool
                 .write_mos_block(
                     L0,
-                    off,
+                    [off, 0, 0],
                     ot::DNODE,
                     0,
                     Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, flat),
@@ -10784,7 +10943,7 @@ mod tests {
             ind_bps[i] = pool
                 .write_mos_block(
                     IND,
-                    off,
+                    [off, 0, 0],
                     ot::DNODE,
                     1,
                     Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, i as u64),
@@ -10816,7 +10975,7 @@ mod tests {
         let root_bp = pool
             .write_mos_block(
                 OBJSET_PHYS_SIZE_V3 as u64,
-                root_off,
+                [root_off, 0, 0],
                 ot::OBJSET,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
