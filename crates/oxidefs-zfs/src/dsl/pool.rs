@@ -62,6 +62,7 @@ use core::mem;
 
 use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
 use oxidefs_kernel::sync::Arc;
+use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;
 use crate::chksum::ZioChecksum;
@@ -82,6 +83,7 @@ use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{Zio, ZioExecutor};
 use crate::metaslab::{array_from_bytes, array_to_bytes, MetaslabGroup};
+use crate::vdev::label::{system_hostname, VdevZapLayout};
 use crate::vdev::{metaslab_shift_for, ASHIFT_MAX, ASHIFT_MIN};
 use crate::zap::abi::MzapHeader;
 use crate::zap::core::{Zap, ZapIo};
@@ -112,6 +114,11 @@ const NAME_ZAP_OBJ: u64 = 1;
 const NAME_ZAP_SALT: u64 = 0x603d95c6a909b2e5;
 /// The MOS block size (C `SPA_OLD_MAXBLOCKSIZE`).
 const MOS_BLOCKSIZE: u64 = 4096;
+/// The history / `ms_unflushed` block size (C `SPA_OLD_MAXBLOCKSIZE` = 128 KiB).
+/// Distinct from the 1 MiB `SPA_MAXBLOCKSIZE` the data path uses — the D1/D2
+/// objects (the `history` log and the `ms_unflushed` array) are `128 << 10`,
+/// **not** `SPA_MAXBLOCKSIZE`.
+const OLD_MAXBLOCKSIZE: u64 = 128 << 10;
 /// The data-objset root's bookmark **level** (K9 G3.1): the `objset_phys_t`
 /// sits above the meta-dnode's block tree, so it must key **above** the
 /// dnode-tree levels (0..=[`MAX_NLEVELS`]-1) — the MOS root's same
@@ -260,6 +267,62 @@ fn deadlist_key(txg: u64) -> [u8; 8] {
         key[slot] = byte;
     }
     key
+}
+
+/// A deadlist-style ZAP key (C `zap_add_int`): the object id as ASCII hex,
+/// NUL-padded to 8 bytes — the exact form C's `snprintf(name, "%llx", zapobj)`
+/// + `zap_add(..., name, 8, 1, ...)` produces. Reuses [`deadlist_key`] (the
+/// same `"%llx"` encoding) so the `vdev_zap_map` `{zapobj: zapobj}` entries a
+/// C `zpool import` walks back match byte-for-byte.
+#[must_use]
+fn zap_map_key(zapobj: u64) -> [u8; 8] {
+    deadlist_key(zapobj)
+}
+
+/// The pool's checksum salt (C `spa_ld_get_props` / the `zap_add` at
+/// spa.c:10593 — 32 random bytes, `intlen = 1` / `numints = 32`). C's value
+/// is random (`random_get_pseudo_bytes`), so its bytes are volatile; a
+/// deterministic FNV-1a over the pool name (seeded, expanded to 32 bytes) keeps
+/// ours stable across re-creates while matching the required shape.
+#[must_use]
+fn checksum_salt(name: &str) -> [u8; 32] {
+    const FNV_PRIME: u64 = 0x1_000_0000_01b3;
+    const FNV_OFFSET: u64 = 0xcbf_29ce4_8422_2325;
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut h = FNV_OFFSET ^ ((i / 8) as u64);
+        h = h.wrapping_mul(FNV_PRIME);
+        for b in name.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        *slot = (h >> (8 * (i % 8))) as u8;
+    }
+    out
+}
+
+/// A crrd `rrd_t` table (C `zfs_crrd.h`): 515 little-endian u64 —
+/// `head, tail, length` + 256 × `{rrdd_time, rrdd_txg}`.
+///
+/// `fresh` (a pool created this txg): the single entry lands in the **months**
+/// table only (C `dbrrd_add` — `curtime` since epoch exceeds the 30-day
+/// threshold), as `{rrdd_time = now, rrdd_txg = txg}` at entry 0 with
+/// `head = 0`, `tail = 1`, `length = 1`; minutes and days stay all-zero.
+#[must_use]
+fn txg_log_time_table(now: u64, txg: u64, months: bool) -> Vec<u8> {
+    let mut words = [0u64; 515];
+    if months {
+        words[0] = 0; // head
+        words[1] = 1; // tail
+        words[2] = 1; // length
+        words[3] = now; // entries[0].rrdd_time
+        words[4] = txg; // entries[0].rrdd_txg
+    }
+    let mut buf = Vec::with_capacity(515 * 8);
+    for w in words {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    buf
 }
 
 /// The child-map key a snapshot is wired under (K5 D4): the head's last
@@ -551,6 +614,8 @@ impl DslPool {
         vdev_size: u64,
         ashift: u64,
         raidz: Option<crate::vdev::raidz::RaidzScale>,
+        vdev_zaps: &VdevZapLayout,
+        now: u64,
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
@@ -643,6 +708,31 @@ impl DslPool {
                                                // id is allocation-class (C's own lands wherever its allocator puts
                                                // it), only the contents and the pool-dir wiring matter for parity.
         let feat_enabled_txg = mos.next_object(); // 30
+
+        // The D1/D2 objects (C `spa_history_create_obj` / `vdev_construct_zaps`
+        // / `metaslab_update_ondisk_flush_data`): the `history` object (type
+        // 29), the per-vdev ZAPs (type 196) — `vdev_zap_map`, `log_spacemap_`
+        // `zap`, and the root/top/leaf ZAPs — and the `ms_unflushed` object
+        // (type 195). Allocated in the [`VdevZapLayout`] order; a C `zpool
+        // import` looks each up by name / entry, never by number, so the ids
+        // themselves are allocation-class (the layout just fixes *our* order so
+        // the config keys and the pool-dir entries reference the same objects).
+        let history = mos.next_object();
+        let vdev_zap_map = mos.next_object();
+        let log_spacemap_zap = mos.next_object();
+        let root_zap = mos.next_object();
+        let top_zap = mos.next_object();
+        let leaf_zaps: Vec<u64> = (0..vdev_zaps.leaf_zaps.len())
+            .map(|_| mos.next_object())
+            .collect();
+        let ms_unflushed = mos.next_object();
+        debug_assert_eq!(history, vdev_zaps.history);
+        debug_assert_eq!(vdev_zap_map, vdev_zaps.vdev_zap_map);
+        debug_assert_eq!(log_spacemap_zap, vdev_zaps.log_spacemap_zap);
+        debug_assert_eq!(root_zap, vdev_zaps.root_zap);
+        debug_assert_eq!(top_zap, vdev_zaps.top_zap);
+        debug_assert_eq!(leaf_zaps, vdev_zaps.leaf_zaps);
+        debug_assert_eq!(ms_unflushed, vdev_zaps.ms_unflushed);
 
         // The pool directory (C `dsl_pool_create`: `zap_create_claim(
         // DMU_POOL_DIRECTORY_OBJECT = 1, DMU_OT_OBJECT_DIRECTORY,
@@ -957,6 +1047,94 @@ impl DslPool {
             mos.write(fobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
         }
 
+        // The D1/D2 objects (C `spa_history_create_obj` / `vdev_create_link_`
+        // `zap` / `metaslab_update_ondisk_flush_data`). Their dnodes — the type
+        // histogram — are what the L1 parity diff pins; the pool-dir and ZAP
+        // wiring below gives a C `zpool import` the entries it reads back.
+        // The six vdev ZAPs (type 196, empty micro): the `vdev_zap_map`, the
+        // `log_spacemap_zap`, and the root / top / one-per-leaf ZAPs (C
+        // `vdev_construct_zaps`: `zap_create(..., DMU_OTN_ZAP_METADATA, ...)`).
+        for fobj in [vdev_zap_map, log_spacemap_zap, root_zap, top_zap]
+            .into_iter()
+            .chain(leaf_zaps.iter().copied())
+        {
+            mos.create_object(
+                fobj,
+                MOS_BLOCKSIZE,
+                ot::ZAP_METADATA,
+                ot::NONE,
+                &[],
+                txg,
+                &exec,
+            )?;
+            mos.write(fobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        }
+        // The `ms_unflushed` object (C `metaslab_update_ondisk_flush_data`:
+        // type 195, `SPA_OLD_MAXBLOCKSIZE` block, `DMU_OT_NONE` bonus). A fresh
+        // pool has no unflushed txgs, so block 0 is all-zero (C writes the
+        // `ms_id * 8` entry — here id 0 — as a zero u64).
+        mos.create_object(
+            ms_unflushed,
+            OLD_MAXBLOCKSIZE,
+            ot::UINT64_METADATA,
+            ot::NONE,
+            &[],
+            txg,
+            &exec,
+        )?;
+        mos.write(
+            ms_unflushed,
+            0,
+            vec![0u8; OLD_MAXBLOCKSIZE as usize],
+            txg,
+            &arc,
+            &exec,
+        )?;
+        // The `history` object (C `spa_history_create_obj`: type 29,
+        // `SPA_OLD_MAXBLOCKSIZE` block, `DMU_OT_SPA_HISTORY_OFFSETS` bonus =
+        // the 40-byte `spa_history_phys_t`). The single create record sits at
+        // block 0 (`LE64(reclen)` + the native-packed nvlist, C
+        // `spa_history_log_sync`); the bonus names the record's span
+        // (`sh_pool_create_len = sh_bof = sh_eof = 8 + reclen`,
+        // `sh_phys_max_off` = the 128 KiB floor, `sh_records_lost = 0`).
+        {
+            let hostname = system_hostname();
+            let mut hist = Nvlist::new();
+            hist.set_string(
+                "history internal str",
+                &format!(
+                    "pool version 5000; software version zfs-2.4.4; uts {}",
+                    hostname
+                ),
+            );
+            hist.set_string("internal_name", "create");
+            hist.set_u64("history txg", txg.to_u64());
+            hist.set_u64("history time", now);
+            hist.set_string("history hostname", &hostname);
+            let record = hist.pack();
+            let reclen = record.len() as u64;
+            let create_len = 8 + reclen;
+            let mut bonus = Vec::with_capacity(40);
+            bonus.extend_from_slice(&create_len.to_le_bytes()); // sh_pool_create_len
+            bonus.extend_from_slice(&OLD_MAXBLOCKSIZE.to_le_bytes()); // sh_phys_max_off
+            bonus.extend_from_slice(&create_len.to_le_bytes()); // sh_bof
+            bonus.extend_from_slice(&create_len.to_le_bytes()); // sh_eof
+            bonus.extend_from_slice(&0u64.to_le_bytes()); // sh_records_lost
+            mos.create_object(
+                history,
+                OLD_MAXBLOCKSIZE,
+                ot::SPA_HISTORY,
+                ot::SPA_HISTORY_OFFSETS,
+                &bonus,
+                txg,
+                &exec,
+            )?;
+            let mut block0 = vec![0u8; OLD_MAXBLOCKSIZE as usize];
+            block0[..8].copy_from_slice(&reclen.to_le_bytes());
+            block0[8..8 + record.len()].copy_from_slice(&record);
+            mos.write(history, 0, block0, txg, &arc, &exec)?;
+        }
+
         let mut sb = mos.close();
 
         // Wire the three non-empty ZAPs (C `zap_update`).
@@ -988,6 +1166,69 @@ impl DslPool {
         // The `sync_bplist` entry (C `spa_ld_get_props` reads it as the pool's
         // deferred-frees bpobj — required on import, spa.c:5342).
         zap.update(b"sync_bplist", sync_bpobj, &io)?;
+        // The D1 pool-dir object pointers (C `spa_history_create_obj` / the
+        // log-spacemap wiring: `zap_add` u64 entries). The `vdev_zap_map` entry
+        // is the import gate the `has_per_vdev_zaps` config sentinel couples to
+        // (sentinel + missing map = C `VERIFY` panic), so it must land here the
+        // same create that stamps the sentinel in the MOS config.
+        zap.update(b"history", history, &io)?;
+        zap.update(b"com.delphix:vdev_zap_map", vdev_zap_map, &io)?;
+        zap.update(b"com.delphix:log_spacemap_zap", log_spacemap_zap, &io)?;
+        sb = zap.close();
+
+        // The D1 multi-byte pool-dir entries. A micro ZAP holds u64 values
+        // only, so the first of these upgrades the table to fat, re-driving the
+        // u64 entries above (C `mzap_upgrade`); the rest then land in the fat
+        // table. The checksum salt (C `zap_add(..., DMU_POOL_CHECKSUM_SALT, 1,
+        // 32, ...)` — 32 bytes) and the three crrd `txg_log_time` tables (each
+        // an `rrd_t` = 515 u64, C `spa_sync_time_logger`).
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, pool_dir, &io)?;
+        zap.update_raw(
+            b"org.illumos:checksum_salt",
+            &checksum_salt(name),
+            1,
+            32,
+            &io,
+        )?;
+        zap.update_raw(
+            b"com.klarasystems:txg_log_time:minutes",
+            &txg_log_time_table(now, txg.to_u64(), false),
+            8,
+            515,
+            &io,
+        )?;
+        zap.update_raw(
+            b"com.klarasystems:txg_log_time:days",
+            &txg_log_time_table(now, txg.to_u64(), false),
+            8,
+            515,
+            &io,
+        )?;
+        zap.update_raw(
+            b"com.klarasystems:txg_log_time:months",
+            &txg_log_time_table(now, txg.to_u64(), true),
+            8,
+            515,
+            &io,
+        )?;
+        sb = zap.close();
+
+        // The `vdev_zap_map` contents (C `vdev_create_link_zap` → `zap_add_`
+        // `int`: `{zapobj: zapobj}` for the root / top / one-per-leaf ZAPs) —
+        // the set a C `zpool import` walks to reopen the per-vdev ZAPs.
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, vdev_zap_map, &io)?;
+        for z in [root_zap, top_zap]
+            .into_iter()
+            .chain(leaf_zaps.iter().copied())
+        {
+            zap.update(&zap_map_key(z), z, &io)?;
+        }
+        sb = zap.close();
+        // The top vdev's ZAP carries the `ms_unflushed` object pointer (C
+        // `metaslab_update_ondisk_flush_data`: `zap_add(vd->vdev_top_zap,
+        // VDEV_TOP_ZAP_MS_UNFLUSHED_PHYS_TXGS, ..., &object)`).
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, top_zap, &io)?;
+        zap.update(b"com.delphix:ms_unflushed_phys_txgs", ms_unflushed, &io)?;
         sb = zap.close();
 
         // The feature ZAP contents (C `feature_enable_sync` + `feature_sync`):
@@ -6781,6 +7022,12 @@ mod tests {
     const VDEV: u64 = 8 << 20; // 8 MiB
     const ASHIFT: u64 = 12; // 4 KiB sectors (the mock device's ashift)
     const TXG: Txg = Txg::from_u64(1);
+    const NOW: u64 = 1_700_000_000; // fixed epoch seconds (deterministic test input)
+    /// The D1/D2 layout for the 2-leaf test pool (a single-disk `Disk`/`File`
+    /// pair under one top), matching the leaf count `create_with_config` gets.
+    fn test_zaps() -> VdevZapLayout {
+        VdevZapLayout::new(2)
+    }
 
     #[test]
     fn create_with_config_lays_down_the_c_object_graph() {
@@ -6791,6 +7038,8 @@ mod tests {
             VDEV,
             ASHIFT,
             None,
+            &test_zaps(),
+            NOW,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -6817,6 +7066,458 @@ mod tests {
         assert_eq!(pool.datasets[&19].ds.ds_next_snap_obj, 18);
     }
 
+    // -- L4 parity pins: the D1 (pool-dir extras) / D2 (per-vdev ZAPs) --
+    // on-disk shape, asserted object-by-object from a fresh create (99.01 /
+    // 99.02; the L1 diff's DELTAs these close).
+
+    /// A fresh 2-leaf test pool (the D1/D2 layout under [`test_zaps`]) — the
+    /// shared fixture for the D1/D2 L4 pins below.
+    fn create_tank() -> DslPool {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            ASHIFT,
+            None,
+            &test_zaps(),
+            NOW,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config")
+    }
+
+    /// The D1 `history` object (C `spa_history_create_obj`,
+    /// `spa_history.c`): type 29 data / type 30 bonus / the 128 KiB
+    /// `SPA_OLD_MAXBLOCKSIZE` block, the 40-byte `spa_history_phys_t`
+    /// bonus, and the single create record at block 0 (`LE64(reclen)` +
+    /// the native-packed nvlist — C `spa_history_log_sync`).
+    #[test]
+    fn parity_o1_d1_history_object_shape_and_record() {
+        let pool = create_tank();
+        let zaps = test_zaps();
+        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+            .expect("the MOS");
+
+        // The dnode shape (the L1 type histogram pins this): data type 29
+        // (`DMU_OT_SPA_HISTORY`), bonus type 30 (`DMU_OT_SPA_HISTORY_`
+        // `OFFSETS`), the 128 KiB block floor.
+        assert_eq!(
+            mos.object_type(zaps.history),
+            Some(ot::SPA_HISTORY),
+            "the history object's data type"
+        );
+        assert_eq!(
+            mos.object_bonus_type(zaps.history),
+            Some(ot::SPA_HISTORY_OFFSETS),
+            "the history object's bonus type"
+        );
+        assert_eq!(
+            mos.object_blocksize(zaps.history),
+            Some(OLD_MAXBLOCKSIZE),
+            "the history object's block size (SPA_OLD_MAXBLOCKSIZE)"
+        );
+
+        // The bonus (C `spa_history_phys_t`, `spa_impl.h:77` — the field
+        // order): `sh_pool_create_len = sh_bof = sh_eof = 8 + reclen` (the
+        // create record's span, C `spa_history_log_sync` sets all three
+        // equal on the first write), `sh_phys_max_off` at the 128 KiB
+        // floor, `sh_records_lost = 0`.
+        let bonus = mos
+            .bonus(zaps.history, &pool.arc, TXG, &pool.exec)
+            .expect("the bonus");
+        assert_eq!(bonus.len(), 40, "the 40-byte spa_history_phys_t bonus");
+        let le = |i: usize| u64::from_le_bytes(bonus[i..i + 8].try_into().expect("8 bytes"));
+        let (create_len, max_off, bof, eof, lost) = (le(0), le(8), le(16), le(24), le(32));
+        assert_eq!(max_off, OLD_MAXBLOCKSIZE, "sh_phys_max_off");
+        assert_eq!(lost, 0, "sh_records_lost");
+
+        // Block 0: the single create record — the `LE64(reclen)` prefix,
+        // then the record — within the span the bonus names.
+        let block0 = mos
+            .read(zaps.history, 0, TXG, &pool.arc, &pool.exec)
+            .expect("block 0");
+        assert_eq!(
+            block0.len(),
+            OLD_MAXBLOCKSIZE as usize,
+            "a full 128 KiB block"
+        );
+        let reclen = u64::from_le_bytes(block0[..8].try_into().expect("8 bytes")) as usize;
+        assert_eq!(
+            create_len,
+            8 + reclen as u64,
+            "sh_pool_create_len = 8 + reclen"
+        );
+        assert_eq!(bof, create_len, "sh_bof = the create span");
+        assert_eq!(eof, create_len, "sh_eof = the create span");
+
+        // The record unpacks to **exactly** the five create keys (C
+        // `ZPOOL_HIST_*`, `zfs.h:1744`): `internal_name = "create"`, the
+        // `history internal str`, and the txg / time / hostname triple.
+        let hist = Nvlist::unpack(&block0[8..8 + reclen]).expect("the record unpacks");
+        assert_eq!(hist.len(), 5, "exactly the five create-record keys");
+        assert_eq!(hist.get_string("internal_name"), Some("create"));
+        let expected = format!(
+            "pool version 5000; software version zfs-2.4.4; uts {}",
+            system_hostname()
+        );
+        assert_eq!(
+            hist.get_string("history internal str"),
+            Some(expected.as_str())
+        );
+        assert_eq!(hist.get_u64("history txg"), Some(TXG.to_u64()));
+        assert_eq!(hist.get_u64("history time"), Some(NOW));
+        assert_eq!(
+            hist.get_string("history hostname"),
+            Some(system_hostname().as_str())
+        );
+    }
+
+    /// The D1 pool-dir (obj 1) multi-byte entries — the `history` /
+    /// `vdev_zap_map` / `log_spacemap_zap` pointers, the 32-byte
+    /// `org.illumos:checksum_salt`, and the three crrd `txg_log_time`
+    /// tables — plus the map / log-spacemap dnode shape (type 196).
+    #[test]
+    fn parity_o1_d1_pool_dir_salt_and_crrd() {
+        let pool = create_tank();
+        let zaps = test_zaps();
+
+        // The pool-dir object pointers (C `zap_add` u64 entries) — the
+        // `vdev_zap_map` is the import gate the config's
+        // `has_per_vdev_zaps` sentinel couples to.
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        let mut zap =
+            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+        assert_eq!(
+            zap.lookup(b"history", &io).expect("the history entry"),
+            zaps.history,
+            "the pool dir's `history` entry"
+        );
+        assert_eq!(
+            zap.lookup(b"com.delphix:vdev_zap_map", &io)
+                .expect("the map entry"),
+            zaps.vdev_zap_map,
+            "the pool dir's `com.delphix:vdev_zap_map` entry"
+        );
+        assert_eq!(
+            zap.lookup(b"com.delphix:log_spacemap_zap", &io)
+                .expect("the log_sm entry"),
+            zaps.log_spacemap_zap,
+            "the pool dir's `com.delphix:log_spacemap_zap` entry"
+        );
+
+        // The multi-byte entries (the ones that drive the micro→fat
+        // upgrade): read back through the cursor's full `value_bytes`.
+        let mut cursor = zap.cursor_init(&io).expect("the cursor");
+        let mut entries = alloc::collections::BTreeMap::new();
+        while let Some(attr) = cursor.next() {
+            entries.insert(attr.name.clone(), attr.value_bytes.clone());
+        }
+        let want_salt = checksum_salt("tank").to_vec();
+        let want_flat = txg_log_time_table(NOW, TXG.to_u64(), false);
+        let want_months = txg_log_time_table(NOW, TXG.to_u64(), true);
+        assert_eq!(
+            entries.get(b"org.illumos:checksum_salt" as &[u8]),
+            Some(&want_salt),
+            "the 32-byte org.illumos:checksum_salt"
+        );
+        assert_eq!(
+            entries.get(b"com.klarasystems:txg_log_time:minutes" as &[u8]),
+            Some(&want_flat),
+            "the crrd minutes table (all-zero for a fresh pool)"
+        );
+        assert_eq!(
+            entries.get(b"com.klarasystems:txg_log_time:days" as &[u8]),
+            Some(&want_flat),
+            "the crrd days table (all-zero for a fresh pool)"
+        );
+        assert_eq!(
+            entries.get(b"com.klarasystems:txg_log_time:months" as &[u8]),
+            Some(&want_months),
+            "the crrd months table (the single create entry)"
+        );
+        drop(zap);
+
+        // The map and the log-spacemap ZAP's dnode shape (C
+        // `vdev_create_link_zap`: `DMU_OTN_ZAP_METADATA`, the objset's 4 KiB
+        // default block).
+        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+            .expect("the MOS");
+        for obj in [zaps.vdev_zap_map, zaps.log_spacemap_zap] {
+            assert_eq!(
+                mos.object_type(obj),
+                Some(ot::ZAP_METADATA),
+                "ZAP {obj}: type 196"
+            );
+            assert_eq!(
+                mos.object_blocksize(obj),
+                Some(MOS_BLOCKSIZE),
+                "ZAP {obj}: 4 KiB blocks"
+            );
+        }
+    }
+
+    /// The D2 per-vdev ZAPs: the six type-196 ZAPs + the type-195
+    /// `ms_unflushed` object (their dnode shapes), the top ZAP's single
+    /// `ms_unflushed` pointer, the root / leaf ZAPs' emptiness, and the
+    /// `vdev_zap_map`'s `{hex(z): z}` contents (count = 2 + nleaf).
+    #[test]
+    fn parity_o1_d2_per_vdev_zaps() {
+        let pool = create_tank();
+        let zaps = test_zaps();
+
+        // The dnode shapes (the L1 type histogram pins these): the six vdev
+        // ZAPs (C `vdev_construct_zaps` / `vdev_create_link_zap`:
+        // `DMU_OTN_ZAP_METADATA`, the objset's 4 KiB default block) and the
+        // `ms_unflushed` object (C `metaslab_update_ondisk_flush_data`:
+        // `DMU_OTN_UINT64_METADATA`, the 128 KiB `SPA_OLD_MAXBLOCKSIZE`
+        // block).
+        let mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+            .expect("the MOS");
+        for obj in [zaps.root_zap, zaps.top_zap]
+            .into_iter()
+            .chain(zaps.leaf_zaps.iter().copied())
+        {
+            assert_eq!(
+                mos.object_type(obj),
+                Some(ot::ZAP_METADATA),
+                "ZAP {obj}: type 196"
+            );
+            assert_eq!(
+                mos.object_blocksize(obj),
+                Some(MOS_BLOCKSIZE),
+                "ZAP {obj}: 4 KiB blocks"
+            );
+        }
+        assert_eq!(
+            mos.object_type(zaps.ms_unflushed),
+            Some(ot::UINT64_METADATA),
+            "ms_unflushed: type 195"
+        );
+        assert_eq!(
+            mos.object_blocksize(zaps.ms_unflushed),
+            Some(OLD_MAXBLOCKSIZE),
+            "ms_unflushed: the 128 KiB block"
+        );
+
+        // The top ZAP carries exactly the `ms_unflushed` object pointer (C
+        // `zap_add(vd->vdev_top_zap, VDEV_TOP_ZAP_MS_UNFLUSHED_PHYS_TXGS,`
+        // `sizeof (uint64_t), 1, &object)`); the root and leaf ZAPs stay
+        // empty (C `vdev_create_link_zap` creates them bare — no bias, no
+        // other entries on a fresh pool).
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        let mut zap =
+            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, zaps.top_zap, &io).expect("the top ZAP");
+        let mut cursor = zap.cursor_init(&io).expect("the cursor");
+        let mut top_entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        while let Some(attr) = cursor.next() {
+            top_entries.push((attr.name, attr.value));
+        }
+        assert_eq!(
+            top_entries.len(),
+            1,
+            "the top ZAP carries exactly the ms_unflushed pointer"
+        );
+        assert_eq!(
+            top_entries[0].0,
+            b"com.delphix:ms_unflushed_phys_txgs".to_vec(),
+            "the top ZAP's key"
+        );
+        assert_eq!(
+            top_entries[0].1, zaps.ms_unflushed,
+            "the top ZAP's ms_unflushed entry"
+        );
+        drop(zap);
+        for obj in core::iter::once(zaps.root_zap).chain(zaps.leaf_zaps.iter().copied()) {
+            let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, obj, &io).expect("the ZAP");
+            let mut cursor = zap.cursor_init(&io).expect("the cursor");
+            assert!(
+                cursor.next().is_none(),
+                "ZAP {obj} is empty (C vdev_create_link_zap creates it bare)"
+            );
+        }
+
+        // The `vdev_zap_map` contents (C `vdev_create_link_zap` →
+        // `zap_add_int`: `{zapobj: zapobj}`, the key as the 8-byte hex
+        // string C's `snprintf(name, "%llx", zapobj)` + `zap_add(..., 8,`
+        // `...)` produces) — exactly the root + top + one-per-leaf set (count
+        // = 2 + nleaf).
+        let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, zaps.vdev_zap_map, &io)
+            .expect("the vdev_zap_map");
+        let mut cursor = zap.cursor_init(&io).expect("the cursor");
+        let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        while let Some(attr) = cursor.next() {
+            entries.push((attr.name, attr.value));
+        }
+        let mut want: Vec<(Vec<u8>, u64)> = [zaps.root_zap, zaps.top_zap]
+            .into_iter()
+            .chain(zaps.leaf_zaps.iter().copied())
+            .map(|z| (alloc::format!("{:x}", z).into_bytes(), z))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            entries, want,
+            "the vdev_zap_map is {{hex(z): z}} for the root/top/leaf ZAPs (count = 2 + nleaf)"
+        );
+    }
+
+    /// The D2 config sentinel: the MOS config object (obj 23) carries the
+    /// `com.delphix:has_per_vdev_zaps` sentinel and the per-vdev `vdev_zap_*`
+    /// keys naming the [`VdevZapLayout`] objects — the import gate a C
+    /// `zpool import` reads (the sentinel without the `vdev_zap_map` object
+    /// is a C `VERIFY` panic, the map without the sentinel destroys the
+    /// pool — so both land in this one create).
+    #[test]
+    fn parity_o1_d2_config_sentinel_and_per_vdev_keys() {
+        use crate::vdev::label::{vdev_mos_config_generate, POOL_STATE_ACTIVE};
+        use crate::vdev::Vdev;
+        use core::num::NonZeroU64;
+
+        // The vdev table the pin pool models (root → top → 2 leaves — the
+        // shape [`test_zaps`] = `VdevZapLayout::new(2)` assumes), and the
+        // MOS config generated from it exactly as `Spa::create_impl` does:
+        // the `vd == rvd` flavor, the sentinel stamped from the same
+        // layout.
+        let mut root = Vdev::new_root().expect("root");
+        root.guid = 1000;
+        root.children = alloc::vec![NonZeroU64::new(2).expect("id 2")];
+        let mut mirror = Vdev::new_mirror().expect("mirror");
+        mirror.guid = 2000;
+        mirror.top = Some(NonZeroU64::new(2).expect("id 2"));
+        mirror.parent = Some(NonZeroU64::new(1).expect("id 1"));
+        mirror.set_ashift(12);
+        mirror.children = alloc::vec![
+            NonZeroU64::new(3).expect("id 3"),
+            NonZeroU64::new(4).expect("id 4"),
+        ];
+        let mut disk0 = Vdev::new_disk("/dev/d0", 3000).expect("disk 0");
+        disk0.top = Some(NonZeroU64::new(2).expect("id 2"));
+        disk0.parent = Some(NonZeroU64::new(2).expect("id 2"));
+        disk0.set_ashift(12);
+        let mut disk1 = Vdev::new_disk("/dev/d1", 4000).expect("disk 1");
+        disk1.top = Some(NonZeroU64::new(2).expect("id 2"));
+        disk1.parent = Some(NonZeroU64::new(2).expect("id 2"));
+        disk1.set_ashift(12);
+        let vdevs = alloc::vec![root, mirror, disk0, disk1];
+        let zaps = test_zaps();
+        let config = vdev_mos_config_generate(
+            &vdevs,
+            "tank",
+            1000,
+            TXG.to_u64(),
+            POOL_STATE_ACTIVE,
+            TXG.to_u64(),
+            None,
+            &zaps,
+        );
+        let config_bytes = config.pack_xdr();
+
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let pool = DslPool::create_with_config(
+            "tank",
+            &config_bytes,
+            VDEV,
+            ASHIFT,
+            None,
+            &zaps,
+            NOW,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config");
+
+        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+            .expect("the MOS");
+
+        // The config object's dnode shape (C `spa_sync_nvlist`: type 3
+        // `DMU_OT_PACKED_NVLIST`, the 8-byte `DMU_OT_PACKED_NVLIST_SIZE`
+        // bonus = the packed size, 16 KiB `SPA_CONFIG_BLOCKSIZE` blocks).
+        assert_eq!(
+            mos.object_type(MOS_CONFIG_OBJ),
+            Some(ot::PACKED_NVLIST),
+            "the config object's data type"
+        );
+        assert_eq!(
+            mos.object_blocksize(MOS_CONFIG_OBJ),
+            Some(SPA_CONFIG_BLOCKSIZE),
+            "the config object's block size"
+        );
+        let bonus = mos
+            .bonus(MOS_CONFIG_OBJ, &pool.arc, TXG, &pool.exec)
+            .expect("the bonus");
+        assert_eq!(bonus.len(), 8, "the 8-byte packed-size bonus");
+        let nvsize = u64::from_le_bytes(bonus.try_into().expect("8 bytes")) as usize;
+        assert_eq!(
+            nvsize,
+            config_bytes.len(),
+            "the bonus names the packed size"
+        );
+
+        // Block 0 is the XDR-packed nvlist (C `nvlist_pack(...,`
+        // `NV_ENCODE_XDR)`), zero-padded to the 16 KiB block; it carries the
+        // `has_per_vdev_zaps` sentinel and the `vdev_tree` that names the
+        // layout's ZAPs.
+        let block0 = mos
+            .read(MOS_CONFIG_OBJ, 0, TXG, &pool.arc, &pool.exec)
+            .expect("block 0");
+        assert_eq!(
+            block0.len(),
+            SPA_CONFIG_BLOCKSIZE as usize,
+            "a full 16 KiB block"
+        );
+        let cfg = Nvlist::unpack_xdr(&block0[..nvsize]).expect("the XDR config unpacks");
+        assert_eq!(
+            cfg.get_bool("com.delphix:has_per_vdev_zaps"),
+            Some(true),
+            "the per-vdev-zaps sentinel"
+        );
+        let tree = cfg.get_nvlist("vdev_tree").expect("the vdev_tree");
+        let mut leaf = 0;
+        let mut saw = [false, false]; // [root seen, top seen]
+        pin_vdev_tree(tree, &zaps, &mut leaf, &mut saw);
+        assert!(
+            saw[0],
+            "the root vdev carries com.klarasystems:vdev_zap_root"
+        );
+        assert!(saw[1], "the top vdev carries com.delphix:vdev_zap_top");
+        assert_eq!(
+            leaf,
+            zaps.leaf_zaps.len(),
+            "one com.delphix:vdev_zap_leaf per leaf, in pre-order"
+        );
+    }
+
+    /// Recursively pin the config `vdev_tree`'s per-vdev ZAP keys to the
+    /// [`VdevZapLayout`] ids (the `children` nvlist arrays are the tree's
+    /// edges; the keys are stamped in `node_config`'s three independent
+    /// `if`s — root, top, leaf).
+    fn pin_vdev_tree(node: &Nvlist, zaps: &VdevZapLayout, leaf: &mut usize, saw: &mut [bool; 2]) {
+        if let Some(root_zap) = node.get_u64("com.klarasystems:vdev_zap_root") {
+            assert_eq!(root_zap, zaps.root_zap, "the root vdev names its root ZAP");
+            saw[0] = true;
+        }
+        if let Some(top_zap) = node.get_u64("com.delphix:vdev_zap_top") {
+            assert_eq!(top_zap, zaps.top_zap, "the top vdev names its top ZAP");
+            saw[1] = true;
+        }
+        if let Some(leaf_zap) = node.get_u64("com.delphix:vdev_zap_leaf") {
+            assert_eq!(
+                leaf_zap, zaps.leaf_zaps[*leaf],
+                "leaf {leaf} names its leaf ZAP"
+            );
+            *leaf += 1;
+        }
+        if let Some(children) = node.get_nvlist_array("children") {
+            for child in children {
+                pin_vdev_tree(child, zaps, leaf, saw);
+            }
+        }
+    }
+
     #[test]
     fn create_with_config_seeds_the_deadlists() {
         let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
@@ -6826,6 +7527,8 @@ mod tests {
             VDEV,
             ASHIFT,
             None,
+            &test_zaps(),
+            NOW,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -6890,6 +7593,8 @@ mod tests {
             VDEV,
             ASHIFT,
             None,
+            &test_zaps(),
+            NOW,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -6933,6 +7638,8 @@ mod tests {
             VDEV,
             ASHIFT,
             None,
+            &test_zaps(),
+            NOW,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -6977,6 +7684,8 @@ mod tests {
             VDEV,
             ASHIFT,
             None,
+            &test_zaps(),
+            NOW,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,
@@ -7121,6 +7830,8 @@ mod tests {
             VDEV,
             ASHIFT,
             None,
+            &test_zaps(),
+            NOW,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem.clone())),
             TXG,
@@ -7336,6 +8047,8 @@ mod tests {
             VDEV,
             ASHIFT,
             None,
+            &test_zaps(),
+            NOW,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
             TXG,

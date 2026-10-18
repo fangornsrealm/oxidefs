@@ -1040,6 +1040,23 @@ impl Objset {
             .filter(|&b| b != 0)
     }
 
+    /// Set the object's data block size (C `dmu_object_set_blocksize` →
+    /// `dnode_set_blksz`): the dnode's per-object block size is updated in the
+    /// dnode record (the next dnode-record write makes it durable). A block 0
+    /// already allocated — the ZAP micro→fat case — is re-sized to the new
+    /// size when it is next written (C `dbuf_new_size`); blocks past it must
+    /// not exist.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object is not loaded;
+    /// - [`Error::InvalidArgument`] — a bad size;
+    /// - [`Error::NotSupported`] — a block past block 0 is already allocated.
+    pub fn set_object_blocksize(&mut self, objid: u64, size: u64) -> OxideResult<()> {
+        let dn = self.dnodes.get(&objid).cloned().ok_or(Error::NotFound)?;
+        dn.set_dblksz(size)
+    }
+
     /// The object's data type (C `dmu_object_info`'s `doi_type`, i.e. the
     /// dnode's `dn_type` — a `DMU_OT_*` constant): the type the object's
     /// data blocks carry (a ZAP for a directory, `PLAIN_FILE_CONTENTS` for
@@ -1048,6 +1065,20 @@ impl Objset {
     #[must_use]
     pub fn object_type(&self, objid: u64) -> Option<u8> {
         self.dnodes.get(&objid).map(|dn| dn.phys().dn_type)
+    }
+
+    /// The object's bonus type (C `dmu_object_info`'s `doi_bonustype`, i.e.
+    /// the dnode's `dn_bonustype` — a `DMU_OT_*` constant): the type the
+    /// object's bonus carries, distinct from the data type. `None` if the
+    /// object is not loaded.
+    ///
+    /// Unlike [`Self::object_type`] (the data type), this is the bonus's own
+    /// `DMU_OT_*` — e.g. the `history` object's data type is
+    /// `DMU_OT_SPA_HISTORY` (29) while its bonus type is
+    /// `DMU_OT_SPA_HISTORY_OFFSETS` (30).
+    #[must_use]
+    pub fn object_bonus_type(&self, objid: u64) -> Option<u8> {
+        self.dnodes.get(&objid).map(|dn| dn.phys().dn_bonustype)
     }
 
     /// The number of in-memory objects (the C `os_dnodes` count, MVP).

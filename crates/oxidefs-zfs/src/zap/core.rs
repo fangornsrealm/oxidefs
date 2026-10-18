@@ -1402,6 +1402,14 @@ impl Zap {
     /// (plus the new one) through the split-capable fat add path so the
     /// entries are distributed across leaves (C `mzap_upgrade`).
     ///
+    /// C `mzap_upgrade` first calls `dmu_object_set_blocksize(os, obj,
+    /// 1 << fzap_default_block_shift)` (16 KiB) and *then* `fzap_upgrade`; the
+    /// fat header and leaves are 16 KiB blocks and the dnode's block size
+    /// records it, so a C import sizes its leaves from `dn_datablksz`
+    /// (`fzap_block_shift = highbit64(db_size) - 1 = 14`). A 4 KiB leaf can
+    /// hold only 158 chunks — too few for a value over ~3 KiB (e.g. the 4120
+    /// -byte `txg_log_time` crrd table) — so the table must grow to 16 KiB.
+    ///
     /// `new_value` is the new entry's value bytes, stored under the explicit
     /// on-disk shape `(value_intlen, value_numints)` (a derived shape for
     /// `add_bytes` / `update_bytes`, an explicit one for `update_raw`). The
@@ -1416,10 +1424,17 @@ impl Zap {
         value_intlen: u8,
         value_numints: u64,
     ) -> OxideResult<()> {
-        let bs = self.blocksize.trailing_zeros() as u32;
+        // Grow the object's block size to the C fat default (16 KiB) *before*
+        // writing the fat table — C `mzap_upgrade` → `dmu_object_set_blocksize`
+        // — and track it for the rest of this session (a fresh `open` reads it
+        // back from the dnode's `dn_datablksz`).
+        let bs = FZAP_DEFAULT_BLOCK_SHIFT;
+        let new_blocksize = 1u64 << bs;
+        self.os.set_object_blocksize(self.obj, new_blocksize)?;
+        self.blocksize = new_blocksize;
         // 1. Establish the fat table: a header block + one empty leaf.
         let header = ZapHeader::fat((bs - 4) as u64, self.salt, self.normflags, 0);
-        let mut block0 = vec![0u8; self.blocksize as usize];
+        let mut block0 = vec![0u8; new_blocksize as usize];
         block0[..104].copy_from_slice(&header.to_bytes());
         let base = 1u64 << (bs - 4);
         for i in 0..(1u64 << (bs - 4)) {

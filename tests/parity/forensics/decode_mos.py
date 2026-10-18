@@ -113,8 +113,8 @@ def ot_name(t):
 def is_zap_type(t):
     if t & 0x80:
         return (t & 0x1f) == 4          # new-type ZAP (e.g. 196, 228)
-    return t in (1, 13, 14, 15, 21, 22, 24, 27, 28, 31, 32, 38, 39, 40,
-                 41, 42, 43, 48, 50, 52)
+    return t in (1, 13, 14, 15, 20, 21, 22, 24, 27, 28, 31, 32, 37, 38, 39, 40,
+                 41, 42, 43, 45, 46, 47, 48, 50, 52)
 
 
 def u16(b, o=0): return struct.unpack_from('<H', b, o)[0]

@@ -675,19 +675,23 @@ impl Dnode {
         inner.dirty = true;
     }
 
-    /// Set the data block size (C `dnode_setdblksz`, gated like C
-    /// `dnode_set_blksz`: no blocks allocated yet).
+    /// Set the data block size (C `dnode_setdblksz` / `dnode_set_blksz`):
+    /// gated like C on `dn_maxblkid == 0` — block 0 may already be allocated
+    /// (the ZAP micro→fat upgrade re-sizes it in place on its next write, C
+    /// `dnode_set_blksz` → `dbuf_new_size`), but no block past it and no
+    /// interior level may exist.
     ///
     /// # Errors
     ///
     /// - [`Error::InvalidArgument`] — a bad size;
-    /// - [`Error::NotSupported`] — blocks are already allocated.
+    /// - [`Error::NotSupported`] — a block past block 0, or an interior
+    ///   level, is already allocated.
     pub fn set_dblksz(&self, bytes: u64) -> OxideResult<()> {
         if bytes < MIN_BLKSIZE || bytes > SPA_MAXBLOCKSIZE || bytes % MIN_BLKSIZE != 0 {
             return Err(Error::InvalidArgument);
         }
         let mut inner = self.inner.lock();
-        if !inner.bptree.is_empty() {
+        if inner.bptree.top_level() != 0 || inner.bptree.level_maxblkid(0) > 0 {
             return Err(Error::NotSupported);
         }
         inner.phys.set_dblksz(bytes);
@@ -2086,13 +2090,19 @@ mod tests {
     }
 
     #[test]
-    fn setdblksz_gated_on_no_blocks() {
+    fn setdblksz_gated_on_maxblkid_zero() {
+        // C `dnode_set_blksz` gates on `dn_maxblkid == 0`: block 0 may be
+        // allocated (the ZAP micro→fat case re-sizes it in place), but a block
+        // past it, or an interior level, must not be.
         let dn = Dnode::new(OS, OBJ, 4096);
         dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
             .unwrap();
-        dn.set_dblksz(8192).unwrap();
+        dn.set_dblksz(8192).unwrap(); // no blocks: allowed
         assert_eq!(dn.phys().dblksz(), 8192);
-        dn.alloc_block(0, 0).unwrap();
+        dn.alloc_block(0, 0).unwrap(); // only block 0: still allowed (C)
+        dn.set_dblksz(4096).unwrap();
+        assert_eq!(dn.phys().dblksz(), 4096);
+        dn.alloc_block(0, 1).unwrap(); // a block past 0: rejected (C)
         assert_eq!(dn.set_dblksz(512), Err(Error::NotSupported));
         assert_eq!(dn.set_dblksz(12345), Err(Error::InvalidArgument));
     }

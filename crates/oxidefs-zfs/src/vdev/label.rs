@@ -837,6 +837,73 @@ fn is_top(vdevs: &[Vdev], idx: usize) -> bool {
     vdevs[idx].top == own_id
 }
 
+/// The fixed object-id layout of the D1/D2 objects (`99.01` / `99.02`) that
+/// [`crate::dsl::DslPool::create_with_config`] allocates **after** the
+/// object-30 graph: the `history` object, the `vdev_zap_map` and
+/// `log_spacemap_zap` ZAPs, the per-vdev ZAPs (root / top / each leaf), and
+/// the `ms_unflushed` UINT64 object.
+///
+/// Single source of truth: the MOS-config keys this struct stamps and the
+/// dnodes `create_with_config` allocates must reference the **same** ids, so
+/// both derive from this layout (the ids themselves are allocation-class —
+/// a C `zpool import` looks every object up by name / by entry, never by
+/// number).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VdevZapLayout {
+    /// The `history` object (type 29, bonus type 30, 128K block, 40B bonus).
+    pub history: u64,
+    /// The `com.delphix:vdev_zap_map` ZAP (type 196) — the set of vdev ZAPs.
+    pub vdev_zap_map: u64,
+    /// The `com.delphix:log_spacemap_zap` ZAP (type 196).
+    pub log_spacemap_zap: u64,
+    /// The root vdev's ZAP (type 196) — present because
+    /// `com.klarasystems:vdev_zaps_v2` is active on this pool.
+    pub root_zap: u64,
+    /// The top vdev's ZAP (type 196) — carries the `ms_unflushed` pointer.
+    pub top_zap: u64,
+    /// One ZAP (type 196) per leaf vdev, in pre-order leaf index.
+    pub leaf_zaps: alloc::vec::Vec<u64>,
+    /// The `ms_unflushed` object (type 195, 128K block, one zero u64).
+    pub ms_unflushed: u64,
+}
+
+impl VdevZapLayout {
+    /// The layout for `nleaf` leaf vdevs, in the fixed allocation order
+    /// starting at id 31 (object 30 is the `feature_enabled_txg` ZAP — the
+    /// last of the existing graph).
+    pub fn new(nleaf: usize) -> Self {
+        let history = 31;
+        let vdev_zap_map = 32;
+        let log_spacemap_zap = 33;
+        let root_zap = 34;
+        let top_zap = 35;
+        let leaf_base = 36u64;
+        let leaf_zaps = (0..nleaf).map(|i| leaf_base + i as u64).collect();
+        let ms_unflushed = leaf_base + nleaf as u64;
+        Self {
+            history,
+            vdev_zap_map,
+            log_spacemap_zap,
+            root_zap,
+            top_zap,
+            leaf_zaps,
+            ms_unflushed,
+        }
+    }
+
+    /// The layout for a flat pre-order vdev table (leaf = a `Disk` / `File`
+    /// node, the C `vdev_op_leaf` set this pool creates).
+    pub fn for_vdevs(vdevs: &[Vdev]) -> Self {
+        Self::new(vdevs.iter().filter(|v| is_leaf(v)).count())
+    }
+}
+
+/// `idx`'s position among the table's leaves (only meaningful when
+/// [`is_leaf`] holds): the count of leaves strictly before `idx` in pre-order.
+fn leaf_index(vdevs: &[Vdev], idx: usize) -> usize {
+    vdevs[..=idx].iter().filter(|v| is_leaf(v)).count() - 1
+}
+
 /// Recursively build the per-vdev config nvlist (OpenZFS
 /// `vdev_config_generate`), over the flat pre-order vdev table.
 ///
@@ -852,6 +919,7 @@ fn node_config(
     id: u64,
     create_txg: u64,
     metaslab_array: Option<u64>,
+    vdev_zaps: Option<&VdevZapLayout>,
 ) -> Nvlist {
     let vd = &vdevs[idx];
     let mut nv = Nvlist::new();
@@ -914,6 +982,29 @@ fn node_config(
         nv.set_u64("create_txg", create_txg);
     }
 
+    if let Some(zaps) = vdev_zaps {
+        // The per-vdev ZAP ids (C `vdev_config_generate`, vdev_label.c:589-612,
+        // the `VDEV_CONFIG_MOS` branch only — the vdev-label config omits
+        // them): three **independent** `if`s, so a leaf that is also its own
+        // top (a single-disk pool) carries both `vdev_zap_leaf` and
+        // `vdev_zap_top`, each naming a distinct object. The root key is
+        // gated on `vdev_root_ops` + `SPA_FEATURE_AVZ_V2` active — both hold
+        // for this pool (`label_features` enables the feature), so it is
+        // always stamped here.
+        if is_leaf(vd) {
+            nv.set_u64(
+                "com.delphix:vdev_zap_leaf",
+                zaps.leaf_zaps[leaf_index(vdevs, idx)],
+            );
+        }
+        if is_top(vdevs, idx) {
+            nv.set_u64("com.delphix:vdev_zap_top", zaps.top_zap);
+        }
+        if matches!(vd.kind, super::VdevKind::Root) {
+            nv.set_u64("com.klarasystems:vdev_zap_root", zaps.root_zap);
+        }
+    }
+
     if !is_leaf(vd) {
         let children: Vec<Nvlist> = vd
             .children
@@ -926,6 +1017,7 @@ fn node_config(
                     c as u64,
                     create_txg,
                     metaslab_array,
+                    vdev_zaps,
                 )
             })
             .collect();
@@ -1008,11 +1100,19 @@ pub fn vdev_config_generate(
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
     let root = &vdevs[0];
+    // The vdev-label config (`vd != rvd`) omits the `VDEV_CONFIG_MOS`-only
+    // keys — no `vdev_zaps` layout.
     let (top_idx, tree) = if root.children.len() == 1 {
         let top = root.children[0].get() as usize - 1;
-        (top, node_config(vdevs, top, 0, create_txg, metaslab_array))
+        (
+            top,
+            node_config(vdevs, top, 0, create_txg, metaslab_array, None),
+        )
     } else {
-        (0, node_config(vdevs, 0, 0, create_txg, metaslab_array))
+        (
+            0,
+            node_config(vdevs, 0, 0, create_txg, metaslab_array, None),
+        )
     };
 
     let mut config = config_head(name, pool_guid, txg, state, vdevs);
@@ -1034,12 +1134,19 @@ pub fn vdev_config_generate(
 /// `pool_guid`) and there is **no** pool-level `guid`/`top_guid` (C adds those
 /// only in the `vd != rvd` label branch).
 ///
-/// The `has_per_vdev_zaps` sentinel is **deliberately omitted**: this pool does
-/// not create the `DMU_POOL_VDEV_ZAP_MAP` object, and on import the ENOENT
-/// zap-map path (`spa_ld_trusted_config`) runs
-/// `VERIFY(!nvlist_exists(mos_config, ZPOOL_CONFIG_HAS_PER_VDEV_ZAPS))` — so the
-/// sentinel must be absent here (C only stamps it together with the zap objects
-/// it creates on the writeable path).
+/// `vdev_zaps` names the per-vdev ZAP objects this pool creates in the MOS
+/// (see [`VdevZapLayout`]); the keys it stamps land in this config **only**
+/// (C gates them on `flags & VDEV_CONFIG_MOS`), and a C `zpool import` reads
+/// them back from this trusted config.
+///
+/// The `com.delphix:has_per_vdev_zaps` sentinel is stamped **unconditionally**
+/// (C `spa_config_generate`, spa_config.c:411 — `fnvlist_add_boolean`, in the
+/// `vd == rvd` MOS branch, before `vdev_children`) and must be present: the
+/// import gate couples the two sides — sentinel present without the
+/// `DMU_POOL_VDEV_ZAP_MAP` object is a `VERIFY` panic, the map present
+/// without the sentinel is `AVZ_ACTION_DESTROY` (C destroys the pool on
+/// import) — so the sentinel and the zap objects always land together (they
+/// do: this pool creates them at every create).
 pub fn vdev_mos_config_generate(
     vdevs: &[Vdev],
     name: &str,
@@ -1048,15 +1155,19 @@ pub fn vdev_mos_config_generate(
     state: u64,
     create_txg: u64,
     metaslab_array: Option<u64>,
+    vdev_zaps: &VdevZapLayout,
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
     let root = &vdevs[0];
 
     let mut config = config_head(name, pool_guid, txg, state, vdevs);
+    // C order (spa_config.c:409-413): the sentinel is added in the MOS
+    // branch, before `vdev_top_config_generate` contributes `vdev_children`.
+    config.set_bool("com.delphix:has_per_vdev_zaps", true);
     config.set_u64("vdev_children", root.children.len() as u64);
     config.set_nvlist(
         "vdev_tree",
-        node_config(vdevs, 0, 0, create_txg, metaslab_array),
+        node_config(vdevs, 0, 0, create_txg, metaslab_array, Some(vdev_zaps)),
     );
     config.set_nvlist("features_for_read", label_features());
 
@@ -1070,7 +1181,7 @@ pub fn vdev_mos_config_generate(
 /// (`/proc/sys/kernel/hostname`, identical to `uname -n`); the `no_std`
 /// build has no utsname access from this crate and keeps a fixed
 /// placeholder.
-fn system_hostname() -> alloc::string::String {
+pub(crate) fn system_hostname() -> alloc::string::String {
     #[cfg(not(feature = "no_std"))]
     if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
         let t = alloc::string::String::from(s.trim());
@@ -1449,7 +1560,9 @@ mod tests {
         disk1.set_ashift(12);
 
         let vdevs = vec![root, mirror, disk0, disk1];
-        let config = vdev_mos_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None);
+        let zaps = VdevZapLayout::for_vdevs(&vdevs); // 2 leaves
+        let config =
+            vdev_mos_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, &zaps);
 
         // Shared pool head.
         assert_eq!(config.get_u64("version"), Some(SPA_VERSION));
@@ -1460,17 +1573,31 @@ mod tests {
         assert_eq!(config.get_u64("vdev_children"), Some(1));
 
         // MOS config: NO pool-level guid / top_guid (C `vd == rvd` branch),
-        // and NO `has_per_vdev_zaps` sentinel (no DMU_POOL_VDEV_ZAP_MAP made).
+        // but the `has_per_vdev_zaps` sentinel is stamped **unconditionally**
+        // in the MOS branch (C `spa_config_generate`, spa_config.c:411) — this
+        // pool creates the `DMU_POOL_VDEV_ZAP_MAP` it names, and the import
+        // gate couples the sentinel with the map object (see the
+        // `vdev_mos_config_generate` doc).
         assert!(config.get_u64("guid").is_none());
         assert!(config.get_u64("top_guid").is_none());
-        assert!(config.get("has_per_vdev_zaps").is_none());
+        assert_eq!(
+            config.get_bool("com.delphix:has_per_vdev_zaps"),
+            Some(true),
+            "the MOS config carries the unconditional per-vdev-zaps sentinel"
+        );
 
         // The tree starts at the root vdev (guid == pool_guid), unlike the label.
         let tree = config.get_nvlist("vdev_tree").unwrap();
         assert_eq!(tree.get_string("type"), Some("root"));
         assert_eq!(tree.get_u64("guid"), Some(1000));
         assert_eq!(tree.get_u64("id"), Some(0));
-        // features_for_read is present (same as the label config).
+        // The root node names its own ZAP (AVZ_V2 active — the pool enables it).
+        assert_eq!(
+            tree.get_u64("com.klarasystems:vdev_zap_root"),
+            Some(zaps.root_zap)
+        );
+        assert!(tree.get_u64("com.delphix:vdev_zap_top").is_none()); // not the top
+                                                                     // features_for_read is present (same as the label config).
         assert!(config.get_nvlist("features_for_read").is_some());
 
         // The top vdev (mirror) is the root's single child, with the disks below.
@@ -1479,6 +1606,11 @@ mod tests {
         assert_eq!(top[0].get_string("type"), Some("mirror"));
         assert_eq!(top[0].get_u64("guid"), Some(2000));
         assert!(top[0].get_u64("create_txg").is_some()); // stamped on the top
+        assert_eq!(
+            top[0].get_u64("com.delphix:vdev_zap_top"),
+            Some(zaps.top_zap),
+            "the top vdev names its top ZAP"
+        );
         let disks = top[0].get_nvlist_array("children").unwrap();
         assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].get_string("path"), Some("/dev/d0"));
@@ -1486,5 +1618,40 @@ mod tests {
         assert_eq!(disks[1].get_string("path"), Some("/dev/d1"));
         assert_eq!(disks[1].get_u64("id"), Some(1)); // sibling position 1
         assert_eq!(disks[0].get_u64("create_txg"), Some(1)); // every node
+        assert_eq!(
+            disks[0].get_u64("com.delphix:vdev_zap_leaf"),
+            Some(zaps.leaf_zaps[0]),
+            "leaf 0 names its leaf ZAP"
+        );
+        assert_eq!(
+            disks[1].get_u64("com.delphix:vdev_zap_leaf"),
+            Some(zaps.leaf_zaps[1]),
+            "leaf 1 names its leaf ZAP"
+        );
+        assert!(disks[0].get_u64("com.delphix:vdev_zap_top").is_none());
+        assert!(disks[0].get_u64("com.klarasystems:vdev_zap_root").is_none());
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn vdev_zap_layout_is_the_fixed_allocation_order() {
+        let zaps = VdevZapLayout::new(2);
+        assert_eq!(zaps.history, 31);
+        assert_eq!(zaps.vdev_zap_map, 32);
+        assert_eq!(zaps.log_spacemap_zap, 33);
+        assert_eq!(zaps.root_zap, 34);
+        assert_eq!(zaps.top_zap, 35);
+        assert_eq!(zaps.leaf_zaps, vec![36, 37]);
+        assert_eq!(zaps.ms_unflushed, 38);
+        // A single-disk pool: one leaf, the ids still contiguous from 31.
+        let one = VdevZapLayout::new(1);
+        assert_eq!(one.leaf_zaps, vec![36]);
+        assert_eq!(one.ms_unflushed, 37);
+        // `for_vdevs` counts the `Disk`/`File` nodes only.
+        use crate::vdev::Vdev;
+        let root = Vdev::new_root().unwrap();
+        let leaf = Vdev::new_disk("/dev/d0", 1).unwrap();
+        let vdevs = vec![root, leaf];
+        assert_eq!(VdevZapLayout::for_vdevs(&vdevs), VdevZapLayout::new(1));
     }
 }

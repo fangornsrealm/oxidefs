@@ -95,7 +95,7 @@ use crate::txg::TxgManager;
 use crate::vdev::label::{
     vdev_config_generate, vdev_config_sync, vdev_label_clear, vdev_label_init,
     vdev_label_read_best_config, vdev_mos_config_generate, vdev_uberblock_load, Uberblock,
-    POOL_STATE_ACTIVE, POOL_STATE_DESTROYED, POOL_STATE_EXPORTED,
+    VdevZapLayout, POOL_STATE_ACTIVE, POOL_STATE_DESTROYED, POOL_STATE_EXPORTED,
 };
 use crate::vdev::{
     ashift_candidates, vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE,
@@ -553,19 +553,33 @@ impl Spa {
         });
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
+        // The per-vdev ZAP layout: a single source of truth for the D1/D2
+        // objects this create allocates (the `history` object, the
+        // `vdev_zap_map` / `log_spacemap_zap` / root / top / one-per-leaf ZAPs,
+        // and the `ms_unflushed` object). The MOS config keys it stamps and the
+        // dnodes `create_with_config` allocates must reference the **same** ids,
+        // so both derive from this layout (computed once here, threaded into the
+        // two `vdev_mos_config_generate` calls and the `create_with_config` below
+        // — the `has_per_vdev_zaps` sentinel and the `vdev_zap_map` object land
+        // together, as the C import gate requires). `now` is the wall-clock
+        // seconds used for the history record and the crrd `txg_log_time` tables
+        // (C `gethrestime_sec()`).
+        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs);
+        let now = time.wallclock_ns() / NANOS_PER_SEC;
         // The C-importable MOS object graph (K2a Step 2): the pool dir, the
         // special dirs ($MOS/$ORIGIN/$FREE), the root + $ORIGIN datasets, the
-        // free bpobj, and the packed config nvlist — the full layout a C
-        // `zpool import` reads.
+        // free bpobj, the D1/D2 objects, and the packed config nvlist — the full
+        // layout a C `zpool import` reads.
         //
         // The MOS config object (`DMU_POOL_CONFIG`) carries the **MOS** flavor
         // (`vd == rvd`): the `vdev_tree` starts at the *root* vdev, there is no
-        // pool-level `guid`/`top_guid`, and no `has_per_vdev_zaps` sentinel (we
-        // create no `DMU_POOL_VDEV_ZAP_MAP`). A C `zpool import` reads this as
-        // its trusted config and sets `spa_root_vdev` to the tree's top node,
-        // so that node's guid (the root's, == `pool_guid`) must equal the
-        // label's `pool_guid`. The vdev-label config (`config`, the `vd != rvd`
-        // flavor) is written to the labels below and stays separate.
+        // pool-level `guid`/`top_guid`, and it stamps the `has_per_vdev_zaps`
+        // sentinel plus the per-vdev `vdev_zap_*` keys (the `[`VdevZapLayout`]`
+        // objects above). A C `zpool import` reads this as its trusted config
+        // and sets `spa_root_vdev` to the tree's top node, so that node's guid
+        // (the root's, == `pool_guid`) must equal the label's `pool_guid`. The
+        // vdev-label config (`config`, the `vd != rvd` flavor) is written to the
+        // labels below and stays separate.
         let mos_config = vdev_mos_config_generate(
             &vdevs,
             name,
@@ -574,6 +588,7 @@ impl Spa {
             POOL_STATE_ACTIVE,
             txg_number,
             None, // the metaslab_array object does not exist until the first sync
+            &vdev_zaps,
         );
         let config_packed = mos_config.pack_xdr();
         // The `DslPool::create_with_config` below is the first write to the
@@ -593,6 +608,8 @@ impl Spa {
             space_asize,
             vdevs[0].ashift() as u64,
             raidz_scale,
+            &vdev_zaps,
+            now,
             ArcCache::new(arc_target),
             dsl_executor(top_idx, &vdevs, legs),
             Txg::from_u64(txg_number),
@@ -634,6 +651,7 @@ impl Spa {
                 POOL_STATE_ACTIVE,
                 txg_number,
                 Some(ms_array),
+                &vdev_zaps,
             );
             dsl.rewrite_mos_config(&updated_mos_config.pack_xdr(), dsl_txg)?;
             // The rewrite changed packed bytes (the config record + body
