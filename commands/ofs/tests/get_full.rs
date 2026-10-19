@@ -187,6 +187,7 @@ fn all_property_table() {
          tank/data  recordsize            131072      default\n\
          tank/data  compression           lz4         local\n\
          tank/data  checksum              fletcher4   default\n\
+         tank/data  dnodesize             legacy      default\n\
          tank/data  quota                 0           default\n\
          tank/data  reservation           none        default\n\
          tank/data  refquota              none        default\n\
@@ -276,7 +277,7 @@ fn column_selection() {
     expect_ok(
         &ofs(dir, &["get", "-o", "name,value", "all", "tank/data"]),
         &["get", "-o", "name,value", "all"],
-        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  9216\ntank/data  0\ntank/data  2598400\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  0\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  0\n",
+        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  9216\ntank/data  0\ntank/data  2598400\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  legacy\ntank/data  0\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  0\n",
     );
 }
 
@@ -550,6 +551,7 @@ fn source_filters() {
         "NAME       PROPERTY        VALUE      SOURCE\n\
          tank/data  recordsize      131072     default\n\
          tank/data  checksum        fletcher4  default\n\
+         tank/data  dnodesize       legacy     default\n\
          tank/data  quota           0          default\n\
          tank/data  reservation     none       default\n\
          tank/data  refquota        none       default\n\
