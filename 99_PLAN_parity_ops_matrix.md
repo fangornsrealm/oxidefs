@@ -22,11 +22,12 @@
   **O2–O12 tables: ❌ not started.** Feature + tunable inventories (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
-- **Phase 2 (per-op green bars):** **O1 = 3/8 clusters closed.** Closed: D1
-  pool-dir extras, D2 per-vdev zaps, D4 3-DVA blkptr (all with L4 pins
-  `parity_o1_d1_*`/`parity_o1_d2_*`/`parity_o1_d4_*` in `dsl/pool.rs`; L1
-  re-diff 20 → 12 DELTAs). Real gaps open: D3 LZ4 metadata (`rootbp.comp`),
-  D5 origin+snapshot+clones (`meta_dnode.*`, DSL_CLONES/NEXT_CLONES,
+- **Phase 2 (per-op green bars):** **O1 = 4/8 clusters closed.** Closed: D1
+  pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata, D4 3-DVA blkptr (all
+  with L4 pins `parity_o1_d1_*`/`parity_o1_d2_*`/`parity_o1_d3_*`/
+  `parity_o1_d4_*` in `dsl/pool.rs`; L1 re-diff 20 → 12 → **11 DELTAs**,
+  `selection.rootbp.comp` now MATCH at 15). Real gaps open: D5
+  origin+snapshot+clones (`meta_dnode.*`, DSL_CLONES/NEXT_CLONES,
   SPACE_MAP, metaslab_array). D6 (dnode level) + D7 (SM count) are
   consequential/partial (re-diff after D5). D8 (pool name) is a harness fix —
   and the **import syntax** is `-d <dir>` in this fork (not a positional
@@ -378,11 +379,13 @@ Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
 3. ✅ O1 decision table (`scratch/parity/ops/o1_zpool_create.md`) — C's object
    map + `ub_*`/`vp_*`/`dp_*` + vendor pool-dir entries + the 22 L1 DELTAs
    clustered D1–D8 with `file:line` and status. **O2–O12 tables: ❌ open.**
-4. ❌ Close O1's open deltas in Rust with L4 pins — **0/8 clusters done**.
-   Open real gaps: D1 (pool-dir extras: `history`/`checksum_salt`/
+4. 🟳 Close O1's open deltas in Rust with L4 pins — **4/8 clusters done**.
+   Closed: D1 (pool-dir extras: `history`/`checksum_salt`/
    `txg_log_time:*`/`vdev_zap_map`/`log_spacemap_zap`), D2 (per-vdev zaps),
-   D3 (LZ4 metadata), D4 (3-DVA blkptr), D5 (origin+snapshot+clones). Done so
-   far: feature ZAP refcounts (for_read 25/for_write 22/desc 47/enabled 42
+   D3 (LZ4 metadata — `rootbp.comp` 2→15, psize/asize 0x200 match C), D4
+   (3-DVA blkptr). Still open: D5 (origin+snapshot+clones) + D6/D7
+   (consequential object-graph shape) + D8 (harness). Done so far also:
+   feature ZAP refcounts (for_read 25/for_write 22/desc 47/enabled 42
    all match), freed-dnode zeroing, MOS `fill`, SM V0 header, `smp_object`.
 5. ❌ First full L2 run — crash-safe, fresh image — blocked until O1 D1–D5 are
    closed and their L4 pins are green. (Environment rebooted + clean as of

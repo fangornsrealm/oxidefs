@@ -25,8 +25,8 @@ use crate::chksum::{
     ZIO_CHECKSUM_ON_VALUE,
 };
 use crate::compress::{
-    gzip_compress, lz4_compress, lzjb_compress, zio_decompress_data, zle_compress, ZioCompress,
-    ZIO_COMPRESS_LZ4_ON_VALUE,
+    gzip_compress, lz4_compress, lz4_stored_size, lzjb_compress, zio_decompress_data, zle_compress,
+    ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
 #[cfg(feature = "zstd")]
 use crate::compress::{zstd_compress, ZIO_ZSTD_LEVEL_DEFAULT};
@@ -715,22 +715,29 @@ impl Zio {
             TransformDir::Apply => {
                 let data = self.data_slice();
                 let lsize = data.len();
-                // OpenZFS stores the compressed block only when it actually
-                // saves space, and `zio_get_compression_max_size` requires at
-                // least 12.5% to be saved (`c_len <= lsize - (lsize >> 3)`);
-                // otherwise the block is stored uncompressed and the blkptr
-                // compress flag is cleared to `OFF` (`zio_write_compress`).
-                let max_compressed = lsize - (lsize >> 3);
-                match lz4_compress(&data) {
-                    Some(block) if block.len() <= max_compressed => {
+                // The C decision (`zio_write_compress`, `module/zfs/zio.c:1983`):
+                // compress before allocation, store only when it actually saves
+                // 12.5%+, round the stored size up to the vdev alloc unit and
+                // zero the tail, and fall back to `OFF` when the stored size
+                // would not beat the logical size (`lz4_stored_size`).
+                match lz4_stored_size(&data) {
+                    Some(psize) => {
+                        // `lz4_stored_size` implies `lz4_compress` succeeds, and
+                        // deterministic `lz4_flex` makes the recompression
+                        // byte-identical to the one it ran.
+                        let mut block =
+                            lz4_compress(&data).expect("lz4_stored_size implies compressible");
+                        // Zero the tail out to the alloc-unit-rounded stored
+                        // size (C `abd_zero_off(cabd, psize, rounded - psize)`).
+                        block.resize(psize, 0);
                         let mut bp = self.bp.lock();
                         bp.compress = ZioCompress::Lz4.as_u8();
                         bp.lsize = lsize as u64;
-                        bp.psize = block.len() as u64;
+                        bp.psize = psize as u64;
                         drop(bp);
                         self.set_data(&block);
                     }
-                    _ => {
+                    None => {
                         let mut bp = self.bp.lock();
                         bp.compress = ZioCompress::Off.as_u8();
                         bp.lsize = lsize as u64;

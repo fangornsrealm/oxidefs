@@ -75,7 +75,7 @@ use oxidefs_kernel::sync::Mutex;
 use crate::arc::ArcCache;
 use crate::bptree::Bptree;
 use crate::chksum::ZioChecksum;
-use crate::compress::{lz4_compress, ZioCompress};
+use crate::compress::{lz4_compress, lz4_stored_size, ZioCompress};
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
@@ -99,12 +99,22 @@ use crate::io::zio::ZioExecutor;
 ///
 /// `type_` / `level` are set on every replica's blkptr (C `BP_SET_TYPE` /
 /// `BP_SET_LEVEL`). `offs` must carry at least one non-zero offset.
+///
+/// `compress` is the requested compression (C `os_compress`): a MOS block is
+/// `ZIO_COMPRESS_LZ4` (C `dmu_objset.c:648`, the MOS-branch-only assignment),
+/// dataset data is `ZIO_COMPRESS_OFF` (C leaves a dataset at the pool default,
+/// which is `off`). When it is `Lz4`, the stored size is the C-exact
+/// `lz4_stored_size` (round the compressed size up to the vdev alloc unit) —
+/// the DVA `asize` and `psize` carry that stored size (C compresses *before*
+/// allocating, `zio_write_compress`), and the block is written LZ4; when the
+/// block cannot reach the 12.5% savings it is stored uncompressed (`OFF`).
 pub(crate) fn arc_write_replicas(
     zb: Zbookmark,
     lsize: u64,
     offs: &[u64; 3],
     type_: u8,
     level: u8,
+    compress: ZioCompress,
     data: &[u8],
     txg: Txg,
     arc: &ArcCache,
@@ -116,18 +126,30 @@ pub(crate) fn arc_write_replicas(
         "at least one replica offset is required"
     );
     let mut merged = BlkPtr::ZERO;
+    // Resolve the stored size (and the effective on-disk compression) up front,
+    // so the DVA `asize` matches the bytes the write transform will actually
+    // store. `ZioCompress::Lz4` compresses (C `os_compress = ON` → LZ4); any
+    // other value (dataset data: `Off`) is stored as-is at `lsize`.
+    let (stored, effective) = match compress {
+        ZioCompress::Lz4 => match lz4_stored_size(data) {
+            Some(s) => (s, ZioCompress::Lz4),
+            None => (lsize as usize, ZioCompress::Off),
+        },
+        _ => (lsize as usize, ZioCompress::Off),
+    };
+    let psize = stored as u64;
     for (i, &off) in replicas.iter().enumerate() {
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = Dva {
-            asize: lsize,
+            asize: psize,
             vdev: 0,
             offset: off,
             gang: false,
         };
         bp.lsize = lsize;
-        bp.psize = lsize;
+        bp.psize = psize;
         bp.checksum = ZioChecksum::Fletcher4.as_u8();
-        bp.compress = ZioCompress::Off.as_u8();
+        bp.compress = effective.as_u8();
         bp.type_ = type_;
         bp.level = level;
         // Klaras requires a non-zero birth on every non-embedded blkptr it
@@ -1592,8 +1614,18 @@ impl Dnode {
         // [`arc_write_replicas`]). The block type stays the blkptr default
         // (0) — this path carries the object type in the dnode's `dn_type`,
         // not the block's `bp_type`.
-        let final_bp =
-            arc_write_replicas(zb, lsize, &offs, 0, level as u8, data, txg, arc, executor)?;
+        let final_bp = arc_write_replicas(
+            zb,
+            lsize,
+            &offs,
+            0,
+            level as u8,
+            ZioCompress::Off,
+            data,
+            txg,
+            arc,
+            executor,
+        )?;
         self.set_block(level, zb.blkid, final_bp);
         Ok(final_bp)
     }
@@ -1625,7 +1657,18 @@ impl Dnode {
         // ditto replica count (C `os_copies`), like every other non-embedded
         // MOS block.
         let offs = sb.alloc_block_replicas(blksz, sb.mos_copies())?;
-        let final_bp = arc_write_replicas(zb, blksz, &offs, 0, 0, data, txg, arc, executor)?;
+        let final_bp = arc_write_replicas(
+            zb,
+            blksz,
+            &offs,
+            0,
+            0,
+            ZioCompress::Off,
+            data,
+            txg,
+            arc,
+            executor,
+        )?;
         self.set_spill(final_bp);
         Ok(())
     }

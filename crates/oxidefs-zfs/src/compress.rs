@@ -408,6 +408,66 @@ pub fn lz4_compress(data: &[u8]) -> Option<Vec<u8>> {
     Some(block)
 }
 
+/// `spa_min_alloc` / `spa_gcd_alloc` for a single file vdev with
+/// `ashift == 9` (512-byte sector) — the allocation unit C rounds a stored
+/// compressed block up to (`zio_roundup_alloc_size`, C
+/// `module/zfs/zio.c:1784`). For a single file vdev the min and gcd alloc
+/// units are both the vdev ashift size, so both are 512.
+pub const LZ4_MIN_ALLOC: usize = 512;
+
+/// Compute the on-disk stored size for an LZ4 block (and whether to compress
+/// at all), exactly mirroring the C `zio_write_compress` decision
+/// (`module/zfs/zio.c:1983-2039`) and `zio_get_compression_max_size`
+/// (`zio.c:1792`):
+///
+/// 1. `d_len` = `s_len - (s_len >> 3)` (at least 12.5% saved), floored to a
+///    multiple of the alloc unit, or [`BPE_PAYLOAD_SIZE`] when below the min
+///    alloc (C `zio.c:1798-1807`).
+/// 2. `c_len` = [`lz4_compress`]'s output length
+///    (`[BE32 payload_len][payload]`, C `zfs_lz4_compress_buf`). If
+///    `c_len > d_len`, C stores uncompressed (`zio_compress_data` → `s_len`
+///    → `psize >= lsize` → `OFF`).
+/// 3. Otherwise the stored size is `zio_roundup_alloc_size(c_len)`
+///    (`zio.c:1784`): `roundup(c_len, alloc)` above the min alloc, else the
+///    min alloc; its tail is zeroed (C `abd_zero_off`). If `rounded >= lsize`,
+///    C stores uncompressed (`OFF`).
+///
+/// Returns `Some(stored_size)` when the block is stored LZ4 (the caller writes
+/// the [`lz4_compress`] output padded with zeros to `stored_size`), or `None`
+/// when it must be stored uncompressed (`ZIO_COMPRESS_OFF`).
+#[must_use]
+pub fn lz4_stored_size(data: &[u8]) -> Option<usize> {
+    let lsize = data.len();
+    if lsize == 0 {
+        return None;
+    }
+    let min_alloc = LZ4_MIN_ALLOC;
+    // zio_get_compression_max_size (zio.c:1792).
+    let mut d_len = lsize - (lsize >> 3);
+    d_len -= d_len % min_alloc;
+    if d_len < min_alloc {
+        d_len = crate::io::blkptr::BPE_PAYLOAD_SIZE;
+    }
+    // zio_compress_data (zio.c:1991): compressor refused → store uncompressed.
+    let block = lz4_compress(data)?;
+    if block.len() > d_len {
+        // c_len > d_len → zio_compress_data returns s_len (>= lsize → OFF).
+        return None;
+    }
+    // zio_roundup_alloc_size (zio.c:1784): round up to the alloc unit, or the
+    // min alloc when below it; zero the tail (C `abd_zero_off`).
+    let c_len = block.len();
+    let rounded = if c_len > min_alloc {
+        (c_len + min_alloc - 1) / min_alloc * min_alloc
+    } else {
+        min_alloc
+    };
+    if rounded >= lsize {
+        return None;
+    }
+    Some(rounded)
+}
+
 /// Decompress an on-disk lz4 block (a [`LZ4_PREFIX_LEN`]-byte big-endian
 /// payload-length prefix + LZ4 v1 block payload) into exactly `out_len`
 /// bytes (the logical block size).
@@ -2165,6 +2225,61 @@ mod tests {
         // exactly `out_len`.
         let good = lz4_compress(data).expect("compressible");
         assert!(lz4_decompress(&good, data.len() + 1).is_err());
+    }
+
+    #[test]
+    fn lz4_stored_size_compressed_block_rounds_up() {
+        // A highly compressible 4 KiB block: the stored size is a multiple of
+        // the 512 alloc unit, below the logical size, and the padded block
+        // decodes back to the original logical bytes (the C round-trip).
+        let mut data = vec![0u8; 4096];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 7) as u8;
+        }
+        let stored = lz4_stored_size(&data).expect("4 KiB compressible block stores LZ4");
+        assert!(
+            stored < data.len(),
+            "the stored size must be below the logical size"
+        );
+        assert!(stored >= 512, "the stored size is at least the min alloc");
+        assert_eq!(
+            stored % 512,
+            0,
+            "the stored size is a whole number of alloc units"
+        );
+        // The caller writes the `lz4_compress` output padded to `stored`; that
+        // padded block decodes to the original logical bytes.
+        let mut block = lz4_compress(&data).expect("compressible");
+        block.resize(stored, 0);
+        let decoded = lz4_decompress(&block, data.len()).expect("padded block decodes");
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn lz4_stored_size_incompressible_is_none() {
+        // Incompressible data cannot reach the 12.5% savings, so the block is
+        // stored uncompressed (C `psize >= lsize` → `OFF`). A splitmix64
+        // stream is high-entropy enough that LZ4 cannot reach the threshold.
+        let data: Vec<u8> = (0..4096u64)
+            .map(|i| {
+                let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                (z ^ (z >> 31)) as u8
+            })
+            .collect();
+        assert!(
+            lz4_stored_size(&data).is_none(),
+            "incompressible data stores OFF"
+        );
+    }
+
+    #[test]
+    fn lz4_stored_size_min_alloc_block_is_none() {
+        // A 512-byte block that does compress still rounds up to the min
+        // alloc (512) == the logical size, so C stores it uncompressed (OFF).
+        assert!(lz4_stored_size(&[0u8; 512]).is_none());
+        assert!(lz4_stored_size(&[1u8; 512]).is_none());
     }
 
     // ── zstd (opt-in, std-only `zstd` feature) ─────────────────────
