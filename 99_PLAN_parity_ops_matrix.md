@@ -22,25 +22,30 @@
   **O2–O12 tables: ❌ not started.** Feature + tunable inventories (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
-- **Phase 2 (per-op green bars):** **O1 = 4/8 clusters closed.** Closed: D1
-  pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata, D4 3-DVA blkptr (all
-  with L4 pins `parity_o1_d1_*`/`parity_o1_d2_*`/`parity_o1_d3_*`/
-  `parity_o1_d4_*` in `dsl/pool.rs`; L1 re-diff 20 → 12 → **11 DELTAs**,
-  `selection.rootbp.comp` now MATCH at 15). Real gaps open: D5
-  origin+snapshot+clones (`meta_dnode.*`, DSL_CLONES/NEXT_CLONES,
-  SPACE_MAP, metaslab_array). D6 (dnode level) + D7 (SM count) are
-  consequential/partial (re-diff after D5). D8 (pool name) is a harness fix —
-  and the **import syntax** is `-d <dir>` in this fork (not a positional
-  image path; `matrix.sh` fixed). **O2–O12: not started.**
-  - **L2 gate (C imports OX): ⚠️ PARTIAL.** `zpool import -f -d <cell>
-    ctest2` on the 3-DVA OX pool **PASSES** (ONLINE, both mirror legs
-    ONLINE, `zfs list` clean) on the pre-C-crash environment. The
-    follow-on `zfs create` (cell `o1_ds`) oopses the C kernel in the fork's
-    ditto-block remap path (`dbuf_write` → `dbuf_remap` →
-    `spa_remap_blkptr`, NULL deref —
-    `scratch/parity/INCIDENT_c_txg_sync_crash.md`): a **C-side defect**
-    surfaced by the now-correct ditto shape; the C module wedges until
-    reboot. Re-run `o1_imp`/`o1_ds` after the environment recovers.
+- **Phase 2 (per-op green bars):** **O1 = 5/8 clusters closed.** Closed: D1
+  pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata, D4 3-DVA blkptr, D5
+  `$ORIGIN` snapshot + clone bookkeeping (zapified root ds type 196 +
+  `NEXT_CLONES`/`DSL_CLONES` ZAPs + `dd_origin_obj`; all with L4 pins
+  `parity_o1_d1_*`…`parity_o1_d5_*` in `dsl/pool.rs`; L1 re-diff 20 → 12 → 11
+  → **7 DELTAs**, `selection.rootbp.comp` MATCH at 15, all four D5
+  type-count rows now MATCH). Real gaps open: D6 (meta-dnode level growth /
+  object count) + D7 (SPACE_MAP count / metaslab_array) — the 7 residual
+  DELTAs, consequential to D5 (re-diff after, not chased). D8 (pool name) is
+  a harness fix — and the **import syntax** is `-d <dir>` in this fork (not a
+  positional image path; `matrix.sh` fixed). **O2–O12: not started.**
+  - **L2 gate (C imports OX): ⚠️ PARTIAL (import verified, create blocked).**
+    `zpool import -f -d <cell> ctest2` + `zpool status` on the **D5** OX
+    pool **PASSES** (cell `o1_imp`, first passing import in the matrix:
+    ONLINE, `errors: No known data errors`, dmesg clean; the type-196 root
+    ds with the two `PER_DATASET` seed entries loads cleanly in C). The
+    follow-on `zfs create` (cell `o1_ds`) **oopses the C kernel again** —
+    `txg_sync` NULL deref in `dbuf_write` (CR2=0x18, `dbuf_sync_indirect`
+    → `dnode_sync` → `dmu_objset_sync`), **identical signature to the
+    2026-10-18 incident** (which crashed the pre-D5 pool the same way):
+    a **C-side / sync-path crash class** (`scratch/parity/INCIDENT_
+    c_txg_sync_crash_2.md`), not a D5 regression — the crash path is the MOS
+    rewrite of exactly the remaining D6/D7 structures. The C module wedges
+    until reboot; do not re-run sync-taking C ops on the wedged module.
 
 ## 1. Oracle (self-contained, in-repo)
 
@@ -379,18 +384,22 @@ Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
 3. ✅ O1 decision table (`scratch/parity/ops/o1_zpool_create.md`) — C's object
    map + `ub_*`/`vp_*`/`dp_*` + vendor pool-dir entries + the 22 L1 DELTAs
    clustered D1–D8 with `file:line` and status. **O2–O12 tables: ❌ open.**
-4. 🟳 Close O1's open deltas in Rust with L4 pins — **4/8 clusters done**.
+4. 🟳 Close O1's open deltas in Rust with L4 pins — **5/8 clusters done**.
    Closed: D1 (pool-dir extras: `history`/`checksum_salt`/
    `txg_log_time:*`/`vdev_zap_map`/`log_spacemap_zap`), D2 (per-vdev zaps),
    D3 (LZ4 metadata — `rootbp.comp` 2→15, psize/asize 0x200 match C), D4
-   (3-DVA blkptr). Still open: D5 (origin+snapshot+clones) + D6/D7
-   (consequential object-graph shape) + D8 (harness). Done so far also:
+   (3-DVA blkptr), D5 ($ORIGIN snapshot + clone bookkeeping: zapified root
+   ds type 196 + `NEXT_CLONES`/`DSL_CLONES` ZAPs; L1 type rows MATCH).
+   Still open: D6/D7 (consequential object-graph shape: `meta_dnode.*`
+   levels, SPACE_MAP 1/6, metaslab_array) + D8 (harness). Done so far also:
    feature ZAP refcounts (for_read 25/for_write 22/desc 47/enabled 42
    all match), freed-dnode zeroing, MOS `fill`, SM V0 header, `smp_object`.
-5. ❌ First full L2 run — crash-safe, fresh image — blocked until O1 D1–D5 are
-   closed and their L4 pins are green. (Environment rebooted + clean as of
-   2026-10-18; the earlier `dbuf_write`/`txg_sync` crash on the pre-fix pool
-   is resolved by the reboot, post-fix verdict still outstanding.)
+5. ❌ First full L2 run — crash-safe, fresh image — **import gate PASS on
+   the D5 pool** (`o1_imp`, first passing import: ONLINE, clean status,
+   dmesg clean); **`zfs create` gate blocked** — the `txg_sync`/`dbuf_write`
+   crash class recurred on the D5 pool (INCIDENT 2, identical signature to
+   the 2026-10-18 pre-D5 crash; C module wedged again, reboot required).
+   Not a D5 regression; likely the remaining D6/D7 sync-path state.
 
 ## 10. Risks
 

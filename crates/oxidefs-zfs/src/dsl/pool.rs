@@ -187,6 +187,12 @@ fn zvol_bonus(volsize: u64, volblocksize: u64) -> [u8; ZVOL_BONUS_LEN] {
 /// dir flags. `dd_head_dataset_obj` is 0 for the `$MOS` / `$FREE` dirs (no
 /// head dataset — C treats a type-12 dir with `head == 0` as an ordinary
 /// non-zapified dir, so the head is simply not held on import).
+///
+/// `origin` / `clones` are the D5 clone bookkeeping (C `dsl_dataset_
+/// create_sync_dd`, dsl_dataset.c:1271-1285): `dd_origin_obj` names the
+/// clone's origin dataset (the root dir: the `$ORIGIN` origin snap), and
+/// `dd_clones` names the origin dir's `DSL_CLONES` ZAP (type 52, seeded with
+/// each clone's dsobj — C `zap_add_int`).
 #[must_use]
 fn dsl_dir_bonus(
     head: u64,
@@ -195,6 +201,7 @@ fn dsl_dir_bonus(
     props: u64,
     flags: u64,
     origin: u64,
+    clones: u64,
 ) -> [u8; DSL_DIR_PHYS_SIZE] {
     DslDirPhys {
         dd_head_dataset_obj: head,
@@ -203,6 +210,7 @@ fn dsl_dir_bonus(
         dd_props_zapobj: props,
         dd_flags: flags,
         dd_origin_obj: origin,
+        dd_clones: clones,
         ..DslDirPhys::zeroed()
     }
     .to_bytes()
@@ -213,12 +221,18 @@ fn dsl_dir_bonus(
 /// creation txg, the deadlist object, the (non-zero) fsid + dataset guids, and
 /// the `DS_FLAG_*` bits. Everything else is zeroed (`ds_bp` / `ds_props_obj` /
 /// `ds_userrefs_obj` = 0 — no data objset or props ZAP is needed for import).
+///
+/// `next_clones` is the D5 clone bookkeeping (C `dsl_dataset_create_sync_dd`,
+/// dsl_dataset.c:1256-1266): the origin snapshot's `next_clones` ZAP
+/// (`DMU_OT_NEXT_CLONES`, type 37, seeded with each clone's dsobj — C
+/// `zap_add_int`).
 #[must_use]
 fn dsl_dataset_bonus(
     dir: u64,
     prev: u64,
     prev_txg: u64,
     next: u64,
+    next_clones: u64,
     snapmap: u64,
     num_children: u64,
     creation_txg: u64,
@@ -232,6 +246,7 @@ fn dsl_dataset_bonus(
         ds_prev_snap_obj: prev,
         ds_prev_snap_txg: prev_txg,
         ds_next_snap_obj: next,
+        ds_next_clones_obj: next_clones,
         ds_snapnames_zapobj: snapmap,
         ds_num_children: num_children,
         ds_creation_txg: creation_txg,
@@ -628,7 +643,9 @@ impl DslPool {
     /// and bonus the real 2.4.4 oracle (`zdb -dddd`) has — the K2 FUSE `create`
     /// above uses the default (type 19) dnodes, which a C import rejects.
     ///
-    /// The object graph (object ids are allocated in order, 1..=29):
+    /// The object graph (object ids are allocated in order — the base graph
+    /// is 1..=29, then the per-vdev ZAPs (D1/D2), the `ms_unflushed` object,
+    /// and the two D5 clone-bookkeeping ZAPs):
     /// the **pool dir** (obj 1) holds `root_dataset` → the root *dir*,
     /// `config`, `features_for_read` / `_write` / `_descriptions`,
     /// `free_bpobj`, and the deferred-free `sync_bplist` bpobj (obj 27,
@@ -638,7 +655,17 @@ impl DslPool {
     /// `$ORIGIN` head (obj 18) and, through it, the `$ORIGIN` origin snap
     /// (obj 19). The three datasets (root obj 15, head obj 18, snap obj 19)
     /// are all clones of the origin snap (`prev_snap = obj 19`), so the C
-    /// `dsl_dataset.c:774` invariant holds for all of them. Each dataset's
+    /// `dsl_dataset.c:774` invariant holds for all of them. The root ds is
+    /// additionally **zapified** (D5): dnode type `DMU_OTN_ZAP_METADATA`
+    /// (196) with a per-dataset feature micro-ZAP seeded with the two
+    /// `PER_DATASET` features (`userobj_accounting` / `project_quota`, value
+    /// `0` — C `dsl_dataset_activate_feature`, dsl_dataset.c:1124-1152), and
+    /// the clone bookkeeping the C oracle carries (C
+    /// `dsl_dataset_create_sync_dd`, dsl_dataset.c:1253-1280): the origin
+    /// snap's `NEXT_CLONES` ZAP (type 37) and the origin dir's `DSL_CLONES`
+    /// ZAP (type 52), each seeded with exactly the root dsobj
+    /// (`zap_add_int`), plus `dd_origin_obj` on the root dir. Each
+    /// dataset's
     /// deadlist ZAP (obj 17 / 21 / 22); the root's and `$ORIGIN` head's
     /// carry the C `dsl_deadlist_add_key` seed entry (`mintxg 0 -> empty
     /// bpobj`, obj 28 / 29 — strictly below any blkptr birth, the entry
@@ -791,6 +818,15 @@ impl DslPool {
             .map(|_| mos.next_object())
             .collect();
         let ms_unflushed = mos.next_object();
+        // The D5 clone-bookkeeping ZAPs (C `dsl_dataset_create_sync_dd`,
+        // dsl_dataset.c:1253-1280): the origin snap's `ds_next_clones_obj`
+        // (`DMU_OT_NEXT_CLONES`, type 37) and the origin dir's `dd_clones`
+        // (`DMU_OT_DSL_CLONES`, type 52) — both seeded with the clone's dsobj
+        // (the root ds) via `zap_add_int`. Allocated after `ms_unflushed` so
+        // the D1/D2 vdev / feature ids above are unchanged; a C import looks
+        // these up through the dataset / dir bonus, never by id.
+        let next_clones = mos.next_object();
+        let clones = mos.next_object();
         debug_assert_eq!(history, vdev_zaps.history);
         debug_assert_eq!(vdev_zap_map, vdev_zaps.vdev_zap_map);
         debug_assert_eq!(log_spacemap_zap, vdev_zaps.log_spacemap_zap);
@@ -828,6 +864,7 @@ impl DslPool {
                 root_childmap,
                 root_props,
                 DD_FLAG_USED_BREAKDOWN,
+                origin_snap, // `dd_origin_obj` — the root ds is a clone of the origin snap (D5)
                 0,
             ),
             txg,
@@ -845,6 +882,7 @@ impl DslPool {
                 mos_props,
                 DD_FLAG_USED_BREAKDOWN,
                 0,
+                0,
             ),
             txg,
             &exec,
@@ -860,6 +898,7 @@ impl DslPool {
                 free_childmap,
                 free_props,
                 DD_FLAG_USED_BREAKDOWN,
+                0,
                 0,
             ),
             txg,
@@ -877,6 +916,7 @@ impl DslPool {
                 origin_props,
                 DD_FLAG_USED_BREAKDOWN,
                 0,
+                clones, // `dd_clones` — the origin's DSL_CLONES ZAP (D5)
             ),
             txg,
             &exec,
@@ -997,6 +1037,33 @@ impl DslPool {
         )?;
         mos.write(head_snapmap, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
 
+        // The D5 clone-bookkeeping ZAPs (C `dsl_dataset_create_sync_dd`,
+        // dsl_dataset.c:1253-1280): the origin snap's `ds_next_clones_obj`
+        // (`DMU_OT_NEXT_CLONES`, type 37) and the origin dir's `dd_clones`
+        // (`DMU_OT_DSL_CLONES`, type 52). Each is a micro-ZAP seeded with
+        // exactly the clone's dsobj (the root ds) — C `zap_add_int(dsobj)` =
+        // `{"<hex dsobj>" -> dsobj}` — wired below once the objects exist.
+        mos.create_object(
+            next_clones,
+            MOS_BLOCKSIZE,
+            ot::NEXT_CLONES,
+            ot::NONE,
+            &[],
+            txg,
+            &exec,
+        )?;
+        mos.write(next_clones, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.create_object(
+            clones,
+            MOS_BLOCKSIZE,
+            ot::DSL_CLONES,
+            ot::NONE,
+            &[],
+            txg,
+            &exec,
+        )?;
+        mos.write(clones, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+
         // The three datasets (C `dsl_dataset_create_sync_dd`: type 16, 320-byte
         // bonus). Both heads (the root ds and the `$ORIGIN` head) are `HEAD`s
         // with `prev_snap = origin_snap` and `num_children = 0` — in this fork a
@@ -1005,16 +1072,27 @@ impl DslPool {
         // (the two datasets cloned from it). `ds_flags` is `DS_FLAG_UNIQUE_ACCURATE`
         // (bit 2) — NOT `DS_FLAG_INCONSISTENT` (bit 0) (which would be swept on
         // import).
+        //
+        // The root ds is **zapified** (D5): its dnode type is
+        // `DMU_OTN_ZAP_METADATA` (196, C `dsl_dataset_activate_feature` →
+        // `dmu_object_zapify`, dmu_object.c:459) — NOT the plain `DSL_DATASET`
+        // (16) its two `$ORIGIN` siblings carry — and it carries a per-dataset
+        // feature micro-ZAP block 0 (the `userobj_accounting` / `project_quota`
+        // seed entries, wired below). A type-196 dnode with no block 0 reads
+        // EIO in C, so the empty micro header must be written exactly like
+        // every other ZAP here. The bonus type stays `DSL_DATASET` (16) — C
+        // reads the `dsl_dataset_phys_t` out of the bonus in either case.
         mos.create_object(
             root_ds,
             MOS_BLOCKSIZE,
-            ot::DSL_DATASET,
+            ot::ZAP_METADATA,
             ot::DSL_DATASET,
             &dsl_dataset_bonus(
                 root_dir,
                 origin_snap,
                 txg.to_u64(),
                 0,
+                0, // ds_next_clones_obj — the root ds has no clones (D5)
                 root_snapmap,
                 0,
                 txg.to_u64(),
@@ -1026,6 +1104,7 @@ impl DslPool {
             txg,
             &exec,
         )?;
+        mos.write(root_ds, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
         mos.create_object(
             origin_head,
             MOS_BLOCKSIZE,
@@ -1036,6 +1115,7 @@ impl DslPool {
                 origin_snap,
                 txg.to_u64(),
                 0,
+                0, // ds_next_clones_obj — the $ORIGIN head has no clones (D5)
                 head_snapmap,
                 0,
                 txg.to_u64(),
@@ -1057,6 +1137,7 @@ impl DslPool {
                 0,
                 0,
                 origin_head,
+                next_clones, // ds_next_clones_obj — the origin snap's NEXT_CLONES ZAP (D5)
                 0,
                 2,
                 txg.to_u64(),
@@ -1296,6 +1377,28 @@ impl DslPool {
         zap.update(b"com.delphix:ms_unflushed_phys_txgs", ms_unflushed, &io)?;
         sb = zap.close();
 
+        // The D5 clone-bookkeeping ZAPs' contents (C `dsl_dataset_create_
+        // sync_dd` → `zap_add_int(dsobj)`, dsl_dataset.c:1256-1285 —
+        // `{"<hex dsobj>" -> dsobj}`): each holds exactly the clone's dsobj
+        // (the root ds). A C `zpool import` walks the origin snap's
+        // `ds_next_clones_obj` (type 37) and the origin dir's `dd_clones`
+        // (type 52) to find the clone, so both must name it.
+        for zobj in [next_clones, clones] {
+            let mut zap = Zap::open(sb, MOS_OBJSET_ID, zobj, &io)?;
+            zap.update(&zap_map_key(root_ds), root_ds, &io)?;
+            sb = zap.close();
+        }
+        // The root ds's per-dataset feature ZAP (C `dsl_dataset_activate_
+        // feature` → `zap_add(mos, dsobj, fi_guid, 8, 1, &zero)`,
+        // dsl_dataset.c:1124-1152): the two per-dataset features active on a
+        // fresh unencrypted pool — `userobj_accounting` and `project_quota`
+        // (`zfeature_common.c:617-662`, `ZFEATURE_FLAG_PER_DATASET`) — seeded
+        // with value `0` (the oracle image's root-ds ZAP entries).
+        let mut zap = Zap::open(sb, MOS_OBJSET_ID, root_ds, &io)?;
+        zap.update(b"org.zfsonlinux:userobj_accounting", 0, &io)?;
+        zap.update(b"org.zfsonlinux:project_quota", 0, &io)?;
+        sb = zap.close();
+
         // The feature ZAP contents (C `feature_enable_sync` + `feature_sync`):
         // every module-supported feature appears in its `for_read` /
         // `for_write` ZAP with the fresh-pool refcount — a u64, C
@@ -1377,6 +1480,7 @@ impl DslPool {
             dd_child_dir_zapobj: root_childmap,
             dd_props_zapobj: root_props,
             dd_flags: DD_FLAG_USED_BREAKDOWN,
+            dd_origin_obj: origin_snap, // the root ds is a clone of the origin snap (D5)
             ..DslDirPhys::zeroed()
         };
         datasets.insert(root_ds, root);
@@ -1398,6 +1502,7 @@ impl DslPool {
         snap.ds = DslDatasetPhys {
             ds_dir_obj: origin_dir,
             ds_next_snap_obj: origin_head,
+            ds_next_clones_obj: next_clones, // the origin snap's NEXT_CLONES ZAP (D5)
             ds_num_children: 2,
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: snap_deadlist,
@@ -3614,6 +3719,7 @@ impl DslPool {
                     props,
                     DD_FLAG_USED_BREAKDOWN,
                     0,
+                    0,
                 ),
                 txg,
                 &self.exec,
@@ -3678,6 +3784,7 @@ impl DslPool {
                     dir,
                     origin_snap,
                     origin_creation_txg,
+                    0,
                     0,
                     snapmap,
                     0,
@@ -4468,7 +4575,15 @@ impl DslPool {
                 MOS_BLOCKSIZE,
                 ot::DSL_DIR,
                 ot::DSL_DIR,
-                &dsl_dir_bonus(dsobj, head_dir, childmap, props, DD_FLAG_USED_BREAKDOWN, 0),
+                &dsl_dir_bonus(
+                    dsobj,
+                    head_dir,
+                    childmap,
+                    props,
+                    DD_FLAG_USED_BREAKDOWN,
+                    0,
+                    0,
+                ),
                 txg,
                 &self.exec,
             )?;
@@ -4533,6 +4648,7 @@ impl DslPool {
                     prev_snap_obj,
                     prev_snap_txg,
                     next_snap_obj,
+                    0,
                     snapmap,
                     0,
                     txg.to_u64(),
@@ -4943,6 +5059,7 @@ impl DslPool {
                     props,
                     DD_FLAG_USED_BREAKDOWN,
                     snap_dsobj, // `dd_origin_obj` — the clone's origin
+                    0,
                 ),
                 txg,
                 &self.exec,
@@ -4999,6 +5116,7 @@ impl DslPool {
                     dir,
                     snap_dsobj,
                     origin_creation_txg,
+                    0,
                     0,
                     snapmap,
                     0,
@@ -7930,6 +8048,235 @@ mod tests {
             assert_eq!(live, bp.fill, "dnode-array {i}: live slots == fill");
             assert!(live >= 1, "dnode-array {i} holds at least one live dnode");
         }
+    }
+
+    /// Walk the MOS meta-dnode's dnode array (level 1 or 2) into the raw
+    /// on-disk type histogram — every live dnode as `(objid, dn_type,
+    /// dn_bonustype)`. The array blocks are LZ4 (D3), so each is decompressed
+    /// to its 16 KiB logical size before the 512-byte slots are read. This is
+    /// exactly the set a C `zpool import` reads back for the type histogram.
+    fn mos_dnodes(mem: &Arc<Mutex<Vec<u8>>>, root: &BlkPtr) -> Vec<(u64, u8, u8)> {
+        const SLOTS: u64 = (1 << 14) / DNODE_MIN_SIZE as u64; // 32
+        let raw_root = read_block(mem, root.blk_dva[0].offset, root.psize as usize);
+        let os = ObjsetPhys::from_bytes(
+            &lz4_decompress(&raw_root, OBJSET_PHYS_SIZE_V3).expect("root decompresses"),
+        );
+        let mdn = os.os_meta_dnode;
+        let mut arrays: Vec<BlkPtr> = Vec::new();
+        if (mdn.dn_nlevels as usize) <= 1 {
+            for i in 0..mdn.dn_nblkptr as usize {
+                let bp = mdn.blkptr(i);
+                if !bp.is_hole() {
+                    arrays.push(bp);
+                }
+            }
+        } else {
+            let ind = mdn.blkptr(0);
+            let raw_ind = read_block(mem, ind.blk_dva[0].offset, ind.psize as usize);
+            let bytes =
+                lz4_decompress(&raw_ind, ind.lsize as usize).expect("interior decompresses");
+            for chunk in bytes.chunks_exact(core::mem::size_of::<BlkPtrRaw>()) {
+                let bp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(chunk));
+                if bp.is_hole() {
+                    break;
+                }
+                arrays.push(bp);
+            }
+        }
+        let mut out = Vec::new();
+        for (bi, a) in arrays.iter().enumerate() {
+            let raw = read_block(mem, a.blk_dva[0].offset, a.psize as usize);
+            let block = lz4_decompress(&raw, a.lsize as usize).expect("array decompresses");
+            let slots = a.lsize as u64 / DNODE_MIN_SIZE as u64;
+            for slot in 0..slots {
+                let within = (slot as usize) * DNODE_MIN_SIZE;
+                let dn = DnodePhys::from_bytes(&block[within..within + DNODE_MIN_SIZE]);
+                if dn.dn_type != ot::NONE {
+                    out.push(((bi as u64) * SLOTS + slot, dn.dn_type, dn.dn_bonustype));
+                }
+            }
+        }
+        out
+    }
+
+    /// D5: the root dataset is **zapified** — its dnode type is
+    /// `DMU_OTN_ZAP_METADATA` (196, C `dsl_dataset_activate_feature` →
+    /// `dmu_object_zapify`, dmu_object.c:459) with the `dsl_dataset_phys_t`
+    /// bonus type (16) intact (the oracle image's obj 54) — and its
+    /// per-dataset feature ZAP carries the two `PER_DATASET` seed entries
+    /// (`userobj_accounting` / `project_quota`, C `zfeature_common.c:617-662`),
+    /// both value `0`.
+    #[test]
+    fn parity_o1_d5_root_ds_zapified() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let (pool, root) = new_layout_pool(mem.clone());
+        let root_ds = pool.root_dsobj();
+
+        let dn = mos_dnodes(&mem, &root)
+            .into_iter()
+            .find(|(id, _, _)| *id == root_ds)
+            .expect("the root ds dnode is in the array");
+        assert_eq!(
+            dn.1,
+            ot::ZAP_METADATA,
+            "the root ds dnode type == 196 (zapified)"
+        );
+        assert_eq!(
+            dn.2,
+            ot::DSL_DATASET,
+            "the root ds bonus type == 16 (dsl_dataset_phys)"
+        );
+
+        // Its per-dataset feature ZAP (the oracle's root-ds block 0) holds the
+        // two `PER_DATASET` seed entries, both value `0` (C `zap_add(..., 8,
+        // 1, &zero)`). The other per-dataset feature (`encryption`) is
+        // inactive on a fresh unencrypted pool, so it is absent.
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        let mut zap =
+            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, root_ds, &io).expect("the root ds ZAP opens");
+        assert_eq!(
+            zap.lookup(b"org.zfsonlinux:userobj_accounting", &io)
+                .expect("userobj_accounting"),
+            0,
+            "userobj_accounting seed == 0"
+        );
+        assert_eq!(
+            zap.lookup(b"org.zfsonlinux:project_quota", &io)
+                .expect("project_quota"),
+            0,
+            "project_quota seed == 0"
+        );
+    }
+
+    /// D5: the origin snapshot's clone bookkeeping — its
+    /// `ds_next_clones_obj` (a `DMU_OT_NEXT_CLONES` ZAP, type 37) and the
+    /// origin dir's `dd_clones` (a `DMU_OT_DSL_CLONES` ZAP, type 52) — each
+    /// seeded with exactly the clone's dsobj (the root ds, C
+    /// `zap_add_int(dsobj)`, dsl_dataset.c:1256-1285), and the root dir's
+    /// `dd_origin_obj` naming the origin snap (the oracle image's obj 54/58/59
+    /// wiring).
+    #[test]
+    fn parity_o1_d5_clone_zaps_seeded() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let (pool, root) = new_layout_pool(mem.clone());
+        let root_ds = pool.root_dsobj();
+
+        let datasets = pool.datasets();
+        let origin_head = datasets
+            .iter()
+            .find(|(_, d)| d.name == "$ORIGIN")
+            .map(|(k, _)| *k)
+            .expect("the $ORIGIN head dataset");
+        let origin_snap = datasets
+            .iter()
+            .find(|(_, d)| d.name == "$ORIGIN@$ORIGIN")
+            .map(|(k, _)| *k)
+            .expect("the $ORIGIN origin snap");
+        let origin_dir = datasets.get(&origin_head).expect("the head").ds.ds_dir_obj;
+        let root_dir = datasets.get(&root_ds).expect("the root").ds.ds_dir_obj;
+
+        // The on-disk wiring (read back through the MOS, not the in-memory
+        // map): the origin snap's bonus names the NEXT_CLONES ZAP, the origin
+        // dir's bonus names the DSL_CLONES ZAP, and the root dir's bonus names
+        // the origin snap as its origin.
+        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+            .expect("the MOS");
+        let snap_phys = DslDatasetPhys::from_bytes(
+            &mos.bonus(origin_snap, &pool.arc, TXG, &pool.exec)
+                .expect("origin snap bonus"),
+        );
+        let next_clones = snap_phys.ds_next_clones_obj;
+        assert_ne!(next_clones, 0, "the origin snap names its NEXT_CLONES ZAP");
+        let odir_phys = DslDirPhys::from_bytes(
+            &mos.bonus(origin_dir, &pool.arc, TXG, &pool.exec)
+                .expect("origin dir bonus"),
+        );
+        let clones = odir_phys.dd_clones;
+        assert_ne!(clones, 0, "the origin dir names its DSL_CLONES ZAP");
+        let rdir_phys = DslDirPhys::from_bytes(
+            &mos.bonus(root_dir, &pool.arc, TXG, &pool.exec)
+                .expect("root dir bonus"),
+        );
+        assert_eq!(
+            rdir_phys.dd_origin_obj, origin_snap,
+            "the root dir's origin is the origin snap"
+        );
+
+        // The two ZAPs' dnodes carry the exact C types (37 / 52)...
+        let dnodes = mos_dnodes(&mem, &root);
+        let nc_type = dnodes
+            .iter()
+            .find(|(id, _, _)| *id == next_clones)
+            .map(|(_, t, _)| *t)
+            .expect("the NEXT_CLONES ZAP is a dnode");
+        assert_eq!(
+            nc_type,
+            ot::NEXT_CLONES,
+            "the origin snap's next_clones is a type-37 ZAP"
+        );
+        let cl_type = dnodes
+            .iter()
+            .find(|(id, _, _)| *id == clones)
+            .map(|(_, t, _)| *t)
+            .expect("the DSL_CLONES ZAP is a dnode");
+        assert_eq!(
+            cl_type,
+            ot::DSL_CLONES,
+            "the origin dir's dd_clones is a type-52 ZAP"
+        );
+
+        // ...and each holds exactly one entry: `{hex(root_ds) -> root_ds}`
+        // (C `zap_add_int(dsobj)` — `snprintf("%llx", dsobj)` + `zap_add(...,
+        // name, 8, 1, &value)`).
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        for zobj in [next_clones, clones] {
+            let mut zap =
+                Zap::open(pool.sb.clone(), MOS_OBJSET_ID, zobj, &io).expect("the clone ZAP opens");
+            assert_eq!(
+                zap.count(&io).expect("count"),
+                1,
+                "clone ZAP {zobj} holds exactly one entry"
+            );
+            let key = zap_map_key(root_ds);
+            assert_eq!(
+                zap.lookup(&key, &io).expect("the seed entry"),
+                root_ds,
+                "clone ZAP {zobj} names the clone (the root ds)"
+            );
+        }
+    }
+
+    /// D5: the raw on-disk type histogram closes the four L1 DELTAs against
+    /// the C oracle — the root ds moves off `DSL_DATASET` (16) onto
+    /// `ZAP_METADATA` (196), and the two clone ZAPs add `NEXT_CLONES` (37)
+    /// and `DSL_CLONES` (52): 16×2, 37×1, 52×1, 196×11 (the zapified root ds
+    /// + the four feature ZAPs + the four vdev ZAPs + the two leaf ZAPs).
+    #[test]
+    fn parity_o1_d5_type_histogram() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let (_pool, root) = new_layout_pool(mem.clone());
+        let dnodes = mos_dnodes(&mem, &root);
+        let count = |t: u8| dnodes.iter().filter(|(_, ty, _)| *ty == t).count();
+        assert_eq!(
+            count(ot::DSL_DATASET),
+            2,
+            "exactly 2 plain DSL_DATASET dnodes (the $ORIGIN head + snap)"
+        );
+        assert_eq!(
+            count(ot::NEXT_CLONES),
+            1,
+            "exactly 1 NEXT_CLONES (type 37) ZAP"
+        );
+        assert_eq!(
+            count(ot::DSL_CLONES),
+            1,
+            "exactly 1 DSL_CLONES (type 52) ZAP"
+        );
+        assert_eq!(
+            count(ot::ZAP_METADATA),
+            11,
+            "11 ZAP-META (type 196) dnodes (the zapified root ds + the 10 ZAPs)"
+        );
     }
 
     #[test]
