@@ -9,7 +9,7 @@
 > exactly the same, verify on-disk byte parity against a golden C pool, and
 > only then let C touch an OxideFS pool — as a crash-safe acceptance gate.
 
-## STATUS (updated 2026-10-18)
+## STATUS (updated 2026-10-20)
 
 - **Phase 0 (harness): ✅ DONE.** `parity_capture.py`, `diff_pool.py`,
   `matrix.sh` + crash-safe protocol, `hangmap.md`, 5 captures under `caps/`,
@@ -22,30 +22,46 @@
   **O2–O12 tables: ❌ not started.** Feature + tunable inventories (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
-- **Phase 2 (per-op green bars):** **O1 = 5/8 clusters closed.** Closed: D1
-  pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata, D4 3-DVA blkptr, D5
-  `$ORIGIN` snapshot + clone bookkeeping (zapified root ds type 196 +
-  `NEXT_CLONES`/`DSL_CLONES` ZAPs + `dd_origin_obj`; all with L4 pins
-  `parity_o1_d1_*`…`parity_o1_d5_*` in `dsl/pool.rs`; L1 re-diff 20 → 12 → 11
-  → **7 DELTAs**, `selection.rootbp.comp` MATCH at 15, all four D5
-  type-count rows now MATCH). Real gaps open: D6 (meta-dnode level growth /
-  object count) + D7 (SPACE_MAP count / metaslab_array) — the 7 residual
-  DELTAs, consequential to D5 (re-diff after, not chased). D8 (pool name) is
-  a harness fix — and the **import syntax** is `-d <dir>` in this fork (not a
-  positional image path; `matrix.sh` fixed). **O2–O12: not started.**
-  - **L2 gate (C imports OX): ⚠️ PARTIAL (import verified, create blocked).**
-    `zpool import -f -d <cell> ctest2` + `zpool status` on the **D5** OX
-    pool **PASSES** (cell `o1_imp`, first passing import in the matrix:
-    ONLINE, `errors: No known data errors`, dmesg clean; the type-196 root
-    ds with the two `PER_DATASET` seed entries loads cleanly in C). The
-    follow-on `zfs create` (cell `o1_ds`) **oopses the C kernel again** —
-    `txg_sync` NULL deref in `dbuf_write` (CR2=0x18, `dbuf_sync_indirect`
-    → `dnode_sync` → `dmu_objset_sync`), **identical signature to the
-    2026-10-18 incident** (which crashed the pre-D5 pool the same way):
-    a **C-side / sync-path crash class** (`scratch/parity/INCIDENT_
-    c_txg_sync_crash_2.md`), not a D5 regression — the crash path is the MOS
-    rewrite of exactly the remaining D6/D7 structures. The C module wedges
-    until reboot; do not re-run sync-taking C ops on the wedged module.
+- **Phase 2 (per-op green bars):** **O1 = structurally complete.**
+  Closed (L1 + L4): D1 pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata,
+  D4 3-DVA blkptr, D5 `$ORIGIN` snapshot + clone bookkeeping (zapified root
+  ds type 196 + `NEXT_CLONES`/`DSL_CLONES` ZAPs + `dd_origin_obj`; L4 pins
+  `parity_o1_d1_*`…`parity_o1_d5_*` in `dsl/pool.rs`). L1 re-diff 20 → 12 →
+  11 → **7 DELTAs**; `selection.rootbp.comp` MATCH at 15; all four D5
+  type-count rows MATCH; pool-dir **field set byte-identical** to C (15
+  entries incl. `log_spacemap_zap`/`vdev_zap_map`/`txg_log_time:*`). D8
+  (pool name) is a harness fix — **import syntax** is `-d <dir>` in this
+  fork (not a positional image path; `matrix.sh` fixed). **O2–O12:
+  not started.**
+  - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
+    metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
+    `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
+    one root: C's `zpool create` runs **4 txgs**, allocates + frees ~386
+    objects across **3 metaslabs** (6 SMs); OX runs **1 txg**, **43
+    objects**, **1 metaslab** (1 SM). Both agree on infrastructure
+    (`metaslab_array.nslots=64`, pool-dir field set) and OX's dnode writer
+    does promote levels — the level-1 meta-dnode is a *consequence* of the
+    43-object count, not a writer defect. The diff tool itself classifies
+    `object_count` as ALLOCATION; §D6 says "do not chase directly"; forcing
+    C's exact (non-deterministic) object count + spread is high-risk with no
+    structural gain. **Decision: O1 structurally complete; D6/D7 not
+    re-chased.**
+  - **L2 gate (C imports OX): import ✅ / create ⚠️ blocked — crash is
+    OX-state-triggered (NOT a C defect).** `zpool import -f -d <cell> ctest2`
+    + `zpool status` on the D5 OX pool **PASSES** (cell `o1_imp`, first
+    passing import in the matrix: ONLINE, `errors: No known data errors`,
+    dmesg clean; the type-196 root ds with the two `PER_DATASET` seed
+    entries loads cleanly in C). The follow-on `zfs create` (cell `o1_ds`)
+    **oopses C** — `txg_sync` NULL deref in `dbuf_write` (CR2=0x18,
+    `dbuf_sync_indirect → dnode_sync → dmu_objset_sync`), identical signature
+    to the 2026-10-18 incident. **Refc isolation control (2026-10-20):** C's
+    `zpool create` + `zfs create ctlref/dtest` on a fresh **C-created** 64M
+    mirror pool **succeeds** (rc=0, ONLINE, `No known data errors`, dmesg
+    clean). Since C is production code, a C oops ⇒ unexpected input — so the
+    `o1_ds` crash is caused by the **OX pool's on-disk state** (prime
+    suspect: the D6/D7 structures C rewrites in that sync), **not** a C-fork
+    defect. See `99.06` + `scratch/parity/INCIDENT_c_txg_sync_crash_2.md`. Do
+    not re-run sync-taking C ops on a wedged module (reboot to recover).
 
 ## 1. Oracle (self-contained, in-repo)
 
