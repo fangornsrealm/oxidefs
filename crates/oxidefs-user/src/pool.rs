@@ -349,12 +349,24 @@ pub fn vdev_name(pool_name: &str, nv: &Nvlist) -> String {
         }
         return path.to_string();
     }
-    if type_ == "raidz" {
+    let base = if type_ == "raidz" {
         if let Some(nparity) = nv.get_u64("nparity") {
-            return format!("raidz{nparity}");
+            format!("raidz{nparity}")
+        } else {
+            type_.clone()
         }
+    } else {
+        type_.clone()
+    };
+    // Each top-level vdev is identified by a `<type>-<id>` convention (C
+    // `zpool_vdev_name` with `VDEV_NAME_TYPE_ID`, `libzfs_pool.c:4531`),
+    // appending the vdev's own `id` — its sibling position in the parent's
+    // children array. A vdev carrying no `id` key (e.g. a synthetic in-test
+    // config) shows the bare type.
+    if let Some(id) = nv.get_u64("id") {
+        return format!("{base}-{id}");
     }
-    type_
+    base
 }
 
 /// Maximum `strlen(vdev_name) + depth` over the vdev tree, mirroring C
@@ -835,6 +847,104 @@ mod tests {
         disk.set_string("type", "disk");
         disk.set_string("path", "/dev/disk/by-id/scsi-0X");
         assert_eq!(vdev_name("tank", &disk), "scsi-0X");
+    }
+
+    #[test]
+    fn vdev_name_type_id_suffix() {
+        use oxidefs_nvpair::Nvlist;
+        // A path-less internal vdev with an `id` key -> `<type>-<id>`
+        // (C `zpool_vdev_name` `VDEV_NAME_TYPE_ID`, `libzfs_pool.c:4531`).
+        let mut mirror = Nvlist::new();
+        mirror.set_string("type", "mirror");
+        mirror.set_u64("id", 0);
+        assert_eq!(vdev_name("tank", &mirror), "mirror-0");
+
+        let mut mirror1 = Nvlist::new();
+        mirror1.set_string("type", "mirror");
+        mirror1.set_u64("id", 1);
+        assert_eq!(vdev_name("tank", &mirror1), "mirror-1");
+
+        // raidz carries the parity level **then** the id.
+        let mut raidz = Nvlist::new();
+        raidz.set_string("type", "raidz");
+        raidz.set_u64("nparity", 2);
+        raidz.set_u64("id", 0);
+        assert_eq!(vdev_name("tank", &raidz), "raidz2-0");
+
+        // A vdev with no `id` key keeps the bare type (back-compat with the
+        // synthetic in-test configs above).
+        let mut bare = Nvlist::new();
+        bare.set_string("type", "mirror");
+        assert_eq!(vdev_name("tank", &bare), "mirror");
+    }
+
+    // ── O2: `zpool status` `FEAT_DISABLED` gate ─────────────────────────
+
+    /// A feature-capable (`version == 5000`) `tank` pool with a given
+    /// `feature_stats` (or none) — the C `ZPOOL_CONFIG_FEATURE_STATS` surface
+    /// consumed by `has_disabled_feature`.
+    fn features_pool(feature_stats: Option<Nvlist>) -> PoolStatus {
+        let mut leaf = Nvlist::new();
+        leaf.set_string("type", "disk");
+        leaf.set_string("path", "/dev/da0");
+        let mut top = Nvlist::new();
+        top.set_string("type", "mirror");
+        top.set_u64("id", 0);
+        top.set_nvlist_array("children", vec![leaf]);
+        let mut root = Nvlist::new();
+        root.set_string("type", "root");
+        root.set_nvlist_array("children", vec![top]);
+        let mut config = Nvlist::new();
+        config.set_string("name", "tank");
+        config.set_u64("version", 5000);
+        config.set_nvlist("vdev_tree", root);
+        if let Some(fs) = feature_stats {
+            config.set_nvlist("feature_stats", fs);
+        }
+        PoolStatus {
+            name: "tank".to_string(),
+            config,
+            props: Nvlist::new(),
+            cookie: 0,
+        }
+    }
+
+    /// A 47-entry `feature_stats` (a healthy, fully-enabled pool).
+    fn full_feature_stats() -> Nvlist {
+        let mut fs = Nvlist::new();
+        for i in 0..47 {
+            fs.set_u64(&format!("org.zfsonlinux:feature-{i}"), 0);
+        }
+        fs
+    }
+
+    #[test]
+    fn o2_full_feature_stats_hides_feat_disabled_block() {
+        let out = render_pool_status(&features_pool(Some(full_feature_stats())));
+        assert!(
+            !out.contains("status: Some supported and requested features"),
+            "a healthy 47-feature pool must not print the FEAT_DISABLED block;\ngot:\n{out}"
+        );
+    }
+
+    #[test]
+    fn o2_absent_feature_stats_shows_feat_disabled_block() {
+        let out = render_pool_status(&features_pool(None));
+        assert!(
+            out.contains("status: Some supported and requested features"),
+            "a feature-capable pool with no `feature_stats` must print the block;\ngot:\n{out}"
+        );
+    }
+
+    #[test]
+    fn o2_partial_feature_stats_shows_feat_disabled_block() {
+        let mut fs = Nvlist::new();
+        fs.set_u64("org.zfsonlinux:one", 0);
+        let out = render_pool_status(&features_pool(Some(fs)));
+        assert!(
+            out.contains("status: Some supported and requested features"),
+            "a feature-capable pool with <47 features must print the block;\ngot:\n{out}"
+        );
     }
 
     #[test]

@@ -1687,7 +1687,7 @@ impl DslPool {
         let is_new = {
             let io = ZapIo::new(txg, &arc, &exec);
             let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
-                eprintln!("P07AB_OI Zap::open failed: {e:?}");
+                crate::p07ab!("P07AB_OI Zap::open failed: {e:?}");
                 e
             })?;
             let present = matches!(zap.lookup(b"root_dataset", &io), Ok(_));
@@ -1697,12 +1697,12 @@ impl DslPool {
 
         let (mut datasets, root_dsobj) = if is_new {
             open_new_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
-                eprintln!("P07AB_OI open_new_layout failed: {e:?}");
+                crate::p07ab!("P07AB_OI open_new_layout failed: {e:?}");
                 e
             })?
         } else {
             open_old_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
-                eprintln!("P07AB_OI open_old_layout failed: {e:?}");
+                crate::p07ab!("P07AB_OI open_old_layout failed: {e:?}");
                 e
             })?
         };
@@ -1919,6 +1919,45 @@ impl DslPool {
     #[must_use]
     pub(crate) const fn exec(&self) -> &DslExecutor {
         &self.exec
+    }
+
+    // -- the pool's feature statistics (C `spa_feature_stats_from_disk`) ---
+
+    /// The pool's `feature_stats` (C `spa_feature_stats_from_disk`, `spa.c`):
+    /// the **union** of the MOS pool dir's `features_for_read` and
+    /// `features_for_write` ZAPs — `feature GUID -> refcount (u64)`.
+    ///
+    /// The `zpool status` `FEAT_DISABLED` gate (libzfs `zpool_status_reason`)
+    /// consumes this key; a healthy pool carries all module-supported
+    /// features, so the block is suppressed. C's own invariant (`zfeature.c`)
+    /// — every enabled feature appears in exactly one of the two ZAPs — means
+    /// the union has no key collisions.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the pool dir or a feature ZAP is missing;
+    /// - [`Error::Corrupt`] — a feature ZAP is not a valid table.
+    pub fn feature_stats(&self, txg: Txg) -> OxideResult<Nvlist> {
+        let io = ZapIo::new(txg, self.arc(), self.exec());
+        // The pool dir (MOS object 1; C `DMU_POOL_DIRECTORY_OBJECT`) holds
+        // the two feature ZAP's object ids (C `spa_feat_for_read_obj` /
+        // `_write_obj`).
+        let mut dir = Zap::open(self.sb().clone(), MOS_OBJSET_ID, 1, &io)?;
+        let for_read = dir.lookup(b"features_for_read", &io)?;
+        let for_write = dir.lookup(b"features_for_write", &io)?;
+        dir.close();
+
+        let mut features = Nvlist::new();
+        for zap_obj in [for_read, for_write] {
+            let mut zap = Zap::open(self.sb().clone(), MOS_OBJSET_ID, zap_obj, &io)?;
+            let mut cursor = zap.cursor_init(&io)?;
+            while let Some(attr) = cursor.next() {
+                let guid = String::from_utf8_lossy(&attr.name).into_owned();
+                features.set_u64(&guid, attr.value);
+            }
+            zap.close();
+        }
+        Ok(features)
     }
 
     // -- the C-compatible MOS root (K8a, PLAN_K8 §2 Step 1) ---------------
@@ -5494,14 +5533,14 @@ impl DslPool {
         // stops at (and reports) the first hard failure.
         let mut first_err: Option<Error> = None;
         if !doomed.is_empty() {
-            eprintln!("P07AB_DI doomed datasets: {doomed:?}");
+            crate::p07ab!("P07AB_DI doomed datasets: {doomed:?}");
         }
         for (dsobj, name) in doomed {
             if first_err.is_some() {
                 continue;
             }
             if let Err(e) = self.free_dataset(&name, dsobj, txg) {
-                eprintln!("P07AB_DI free_dataset({dsobj}, {name:?}) failed: {e:?}");
+                crate::p07ab!("P07AB_DI free_dataset({dsobj}, {name:?}) failed: {e:?}");
                 first_err = Some(e);
             }
         }
@@ -6733,7 +6772,7 @@ fn c_root_superblock(
         Err(e) => return Err(zio_err(e)),
     };
     if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
-        eprintln!(
+        crate::p07ab!(
             "P07AB_CRS root len={} != OBJSET_PHYS_SIZE_V3={}",
             root_bytes.len(),
             OBJSET_PHYS_SIZE_V3
@@ -6743,12 +6782,12 @@ fn c_root_superblock(
     let os_phys = ObjsetPhys::from_bytes(&root_bytes);
     // C `dmu_objset_open_impl` requires the MOS to be a meta objset.
     if os_phys.os_type != 1 {
-        eprintln!("P07AB_CRS os_type={}", os_phys.os_type);
+        crate::p07ab!("P07AB_CRS os_type={}", os_phys.os_type);
         return Err(Error::Corrupt);
     }
     let meta = os_phys.os_meta_dnode;
     if meta.dn_nblkptr == 0 {
-        eprintln!("P07AB_CRS meta dn_nblkptr=0 nlevels={}", meta.dn_nlevels);
+        crate::p07ab!("P07AB_CRS meta dn_nblkptr=0 nlevels={}", meta.dn_nlevels);
         return Err(Error::Corrupt);
     }
     // 2) The dnode-array level-0 blocks (the meta-dnode's `dn_nlevels`).
@@ -6785,15 +6824,16 @@ fn c_root_superblock(
             }
         }
         _ => {
-            eprintln!(
+            crate::p07ab!(
                 "P07AB_CRS meta nlevels={} nblkptr={} NOT IN {{1,2}}",
-                meta.dn_nlevels, meta.dn_nblkptr
+                meta.dn_nlevels,
+                meta.dn_nblkptr
             );
             return Err(Error::Corrupt);
         }
     }
     if level0.iter().all(|bp| bp.is_hole()) {
-        eprintln!("P07AB_CRS level0 all holes");
+        crate::p07ab!("P07AB_CRS level0 all holes");
         return Err(Error::Corrupt);
     }
 
@@ -6846,7 +6886,7 @@ fn c_root_superblock(
         }
     }
     if objects.is_empty() {
-        eprintln!(
+        crate::p07ab!(
             "P07AB_CRS objects empty (level0 n={} maxblkid={})",
             level0.len(),
             meta.dn_maxblkid
@@ -6886,22 +6926,22 @@ fn c_root_superblock(
         .unwrap_or_else(|| metaslab_shift_for(vdev_size))
         .clamp(MS_SHIFT_MIN, MS_SHIFT_MAX);
     #[cfg(not(feature = "no_std"))]
-    eprintln!(
+    crate::p07ab!(
         "P07AB_CRS space-map section: metaslab_array={metaslab_array:?} vdev_size={vdev_size} ms_shift={ms_shift} ashift_hint={ashift_hint:?} objects={}",
         sb.objsets.len()
     );
     let (group, space_map_objs) = match metaslab_array {
         Some(array_obj) => {
             let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec).map_err(|e| {
-                eprintln!("P07AB_CRS Objset::open failed: {e:?}");
+                crate::p07ab!("P07AB_CRS Objset::open failed: {e:?}");
                 e
             })?;
             let body = mos.read(array_obj, 0, txg, arc, exec).map_err(|e| {
-                eprintln!("P07AB_CRS array body read obj={array_obj} failed: {e:?}");
+                crate::p07ab!("P07AB_CRS array body read obj={array_obj} failed: {e:?}");
                 e
             })?;
             let mut entries = array_from_bytes(&body).map_err(|e| {
-                eprintln!(
+                crate::p07ab!(
                     "P07AB_CRS array_from_bytes body_len={} failed: {e:?}",
                     body.len()
                 );
@@ -6925,15 +6965,15 @@ fn c_root_superblock(
                     continue;
                 }
                 let bonus = mos.bonus(object, arc, txg, exec).map_err(|e| {
-                    eprintln!("P07AB_CRS bonus read obj={object} failed: {e:?}");
+                    crate::p07ab!("P07AB_CRS bonus read obj={object} failed: {e:?}");
                     e
                 })?;
                 let phys = SpaceMapPhys::from_bytes(&bonus).map_err(|e| {
-                    eprintln!("P07AB_CRS SpaceMapPhys::from_bytes obj={object} bonus_len={} failed: {e:?}", bonus.len());
+                    crate::p07ab!("P07AB_CRS SpaceMapPhys::from_bytes obj={object} bonus_len={} failed: {e:?}", bonus.len());
                     e
                 })?;
                 let body = mos.read(object, 0, txg, arc, exec).map_err(|e| {
-                    eprintln!("P07AB_CRS map body read obj={object} failed: {e:?}");
+                    crate::p07ab!("P07AB_CRS map body read obj={object} failed: {e:?}");
                     e
                 })?;
                 fetched.insert(object, (phys, body));
@@ -6941,7 +6981,7 @@ fn c_root_superblock(
             let present: Vec<&(SpaceMapPhys, Vec<u8>)> = fetched.values().collect();
             let ashift = resolve_ashift(ashift_hint, &present);
             #[cfg(not(feature = "no_std"))]
-            eprintln!(
+            crate::p07ab!(
                 "P07AB_CRS decode: count={} entries_len={} fetched={} ashift={ashift} ms_shift={ms_shift} vdev_size={vdev_size}",
                 count, entries.len(), fetched.len()
             );
@@ -6957,7 +6997,7 @@ fn c_root_superblock(
                 |map_obj| fetched.get(&map_obj).cloned().ok_or(Error::Corrupt),
             )
             .map_err(|e| {
-                eprintln!("P07AB_CRS decode_from_array failed: {e:?}");
+                crate::p07ab!("P07AB_CRS decode_from_array failed: {e:?}");
                 e
             })?;
             let space_map_objs: Vec<Option<u64>> =
@@ -6996,7 +7036,7 @@ fn dbg_dump_c_replay(
         let Some((phys, body)) = fetched.get(&obj) else {
             continue;
         };
-        eprintln!(
+        crate::p07ab!(
             "P07AB_RP ms={m} obj={obj} smp_length={} smp_alloc={} body_len={} map_units={map_units} (shift={ashift})",
             phys.smp_length, phys.smp_alloc, body.len()
         );
@@ -7013,7 +7053,7 @@ fn dbg_dump_c_replay(
             hex.push_str(&format!("{w:#018x} "));
             wi += 8;
         }
-        eprintln!("P07AB_RP   raw words (ms={m}): {hex}");
+        crate::p07ab!("P07AB_RP   raw words (ms={m}): {hex}");
         let dec = decode_entries(words);
         // Simulate C's replay over [0, map_units) in units.
         let mut free: Vec<(u64, u64)> = vec![(0, map_units)];
@@ -7032,7 +7072,7 @@ fn dbg_dump_c_replay(
             } else {
                 "FREE"
             };
-            eprintln!(
+            crate::p07ab!(
                 "P07AB_RP   [{i}] {typ} unit=[{s},{en}) bytes=[0x{:x},0x{:x}) vdev={}",
                 s << ashift,
                 en << ashift,
@@ -7064,11 +7104,11 @@ fn dbg_dump_c_replay(
                     }
                 }
                 if !hit {
-                    eprintln!(
+                    crate::p07ab!(
                         "P07AB_RP   *** C PANIC at entry [{i}] ALLOC unit=[{s},{en}) bytes=[0x{:x},0x{:x}) — not fully inside any free segment (would be 'removing nonexistent segment')***",
                         s << ashift, en << ashift
                     );
-                    eprintln!("P07AB_RP   free segments now: {:?}", free);
+                    crate::p07ab!("P07AB_RP   free segments now: {:?}", free);
                     break;
                 }
                 let _ = idx;
@@ -8580,6 +8620,43 @@ mod tests {
         );
         assert_eq!(pool.name_lookup("tank", TXG).expect("name map"), Some(root));
         assert_eq!(pool.name_lookup("nope", TXG).expect("name map"), None);
+    }
+
+    #[test]
+    fn feature_stats_is_the_union_of_both_feature_zaps() {
+        let mem = Arc::new(Mutex::new(alloc::vec![0u8; VDEV as usize]));
+        let pool = DslPool::create_with_config(
+            "tank",
+            &[1, 2, 3, 4],
+            VDEV,
+            ASHIFT,
+            None,
+            &test_zaps(),
+            NOW,
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem)),
+            TXG,
+        )
+        .expect("create_with_config");
+
+        let stats = pool.feature_stats(TXG).expect("feature_stats");
+        // A fresh OX pool enables all 47 module features (25 for_read + 22
+        // for_write), so the union has exactly 47 GUID entries — the count
+        // `zpool status`'s `FEAT_DISABLED` gate (libzfs `ZPOOL_FEATURE_STATS_
+        // REQUIRED`) requires to suppress the block.
+        assert_eq!(stats.len(), 47, "fresh pool carries all 47 module features");
+        // Spot-check the union spans both ZAPs with their on-disk refcounts
+        // (C `feature_sync`: `zap_update(zh, fi_guid, 8, 1, \u0026refcount)`).
+        assert_eq!(
+            stats.get_u64("org.illumos:lz4_compress"),
+            Some(1),
+            "a for_read feature is in the union with its refcount"
+        );
+        assert_eq!(
+            stats.get_u64("com.delphix:spacemap_histogram"),
+            Some(6),
+            "a for_write feature is in the union with its refcount"
+        );
     }
 
     // -- K8a: the C-compatible MOS root (PLAN_K8 §2 Step 1) --------------

@@ -19,7 +19,9 @@
 - **Phase 1 (oracle extraction): in progress.** **O1 decision table ✅**
   (`scratch/parity/ops/o1_zpool_create.md`) — C's O1 object-creation sequence
   pinned with `file:line`, and the 22 L1 DELTAs clustered D1–D8 with status.
-  **O2–O12 tables: ❌ not started.** Feature + tunable inventories (§5/§6):
+  **O2 table ✅** (`scratch/parity/ops/o2_zpool_import.md`, D1–D10, L3
+  15/15); **O3–O12 tables: ❌ not started.** Feature + tunable inventories
+  (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
 - **Phase 2 (per-op green bars):** **O1 = structurally complete.**
@@ -31,8 +33,9 @@
   type-count rows MATCH; pool-dir **field set byte-identical** to C (15
   entries incl. `log_spacemap_zap`/`vdev_zap_map`/`txg_log_time:*`). D8
   (pool name) is a harness fix — **import syntax** is `-d <dir>` in this
-  fork (not a positional image path; `matrix.sh` fixed). **O2–O12:
-  not started.**
+  fork (not a positional image path; `matrix.sh` fixed). **O2 ✅ complete**
+  (L3 15/15; D9 FEAT_DISABLED + D10 `mirror-<id>` rendering deltas closed;
+  D4/D5 accepted leniencies pinned). **O3–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -210,6 +213,18 @@ done) and **Deferred** (after the core green bar).
 - **Layers:** L2 (C imports OX pools — the gate we keep failing), L3 (OX
   imports `ctest2` and uses it), L4 (txg selection, feature-support checks,
   version gating).
+- **Status (2026-10-21):** decision table `scratch/parity/ops/o2_zpool_import.md`
+  (D1–D10). **L3 cell ✅ green** — `scratch/parity/o2_cross_import.sh` 15/15
+  (tryimport → refuse "pool is active, use -F" → `import -F` → `status`/`get`
+  parity, byte-identical to `zpool status ctest2`). Two rendering deltas
+  **closed**: **D9** FEAT_DISABLED block (engine now emits `feature_stats` —
+  `DslPool::feature_stats` + `Spa::status`; C `spa_feature_stats_from_disk`
+  `spa.c:6719`) and **D10** vdev naming `mirror-<id>` (`vdev_name` +
+  `walk_import_rows`; C `zpool_vdev_name` `VDEV_NAME_TYPE_ID`
+  `libzfs_pool.c:4531`). Residuals: **D4/D5** accepted leniencies (import
+  feature/version gate — C `spa.c:4837`/`:4895`/`:5254` rejects; OX is
+  lenient; inert for the 2.4.4 control, pinned). Tests: `oxidefs-zfs --lib`
+  1252, `oxidefs-user` 35, `opool --bin opool` 36.
 
 ### O3 `zpool status` / `get` / `zfs list` — Core
 
@@ -409,7 +424,9 @@ Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
    DELTA/VOLATILE/ALLOCATION/MATCH classification working).
 3. ✅ O1 decision table (`scratch/parity/ops/o1_zpool_create.md`) — C's object
    map + `ub_*`/`vp_*`/`dp_*` + vendor pool-dir entries + the 22 L1 DELTAs
-   clustered D1–D8 with `file:line` and status. **O2–O12 tables: ❌ open.**
+   clustered D1–D8 with `file:line` and status. **O2 table: ✅**
+   (`scratch/parity/ops/o2_zpool_import.md`, D1–D10; L3 15/15). **O3–O12
+   tables: ❌ open.**
 4. 🟳 Close O1's open deltas in Rust with L4 pins — **5/8 clusters done**.
    Closed: D1 (pool-dir extras: `history`/`checksum_salt`/
    `txg_log_time:*`/`vdev_zap_map`/`log_spacemap_zap`), D2 (per-vdev zaps),

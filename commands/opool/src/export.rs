@@ -233,15 +233,16 @@ fn render_import_block(candidate: &oxidefs_server::Nvlist) {
 /// Append the `(depth, display name)` rows for `node` and its children
 /// (C `print_import_config` recurses at `depth + 2`; the display name is
 /// the leaf `path`, or `<type>-<id>` for an internal vdev — C
-/// `zpool_vdev_name` with `VDEV_NAME_TYPE_ID`, where the id is the pool
-/// table's id, i.e. the label id + 1 since the label table omits the
-/// root vdev).
+/// `zpool_vdev_name` with `VDEV_NAME_TYPE_ID`, where the id is the vdev's
+/// own `id` — its sibling position in the parent's children array. C
+/// `vdev_alloc`'s load path (`vdev.c:822`) `VERIFY`s `label_id == id`, the
+/// parse-loop index, so the label id **is** the display id — no offset).
 fn walk_import_rows(node: &oxidefs_server::Nvlist, depth: usize, rows: &mut Vec<(usize, String)>) {
     let display = match node.get_string("path") {
         Some(p) => p.to_string(),
         None => {
             let ty = node.get_string("type").unwrap_or("vdev");
-            let id = node.get_u64("id").unwrap_or(0) + 1;
+            let id = node.get_u64("id").unwrap_or(0);
             format!("{ty}-{id}")
         }
     };
@@ -276,4 +277,90 @@ fn first_leaf_path(candidate: &oxidefs_server::Nvlist) -> Option<String> {
         None
     }
     candidate.get_nvlist("vdev_tree").and_then(walk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidefs_server::Nvlist;
+
+    /// A C-shaped tryimport candidate (root → mirror(id 0) → two file leaves).
+    fn c_candidate() -> Nvlist {
+        let mut leaf0 = Nvlist::new();
+        leaf0.set_string("type", "file");
+        leaf0.set_string("path", "/scratch/o2_cpool/c0.img");
+        let mut leaf1 = Nvlist::new();
+        leaf1.set_string("type", "file");
+        leaf1.set_string("path", "/scratch/o2_cpool/c1.img");
+        let mut mirror = Nvlist::new();
+        mirror.set_string("type", "mirror");
+        mirror.set_u64("id", 0);
+        mirror.set_nvlist_array("children", vec![leaf0, leaf1]);
+        let mut root = Nvlist::new();
+        root.set_string("type", "root");
+        root.set_nvlist_array("children", vec![mirror]);
+        let mut candidate = Nvlist::new();
+        candidate.set_string("name", "ctest2");
+        candidate.set_u64("pool_guid", 12345);
+        candidate.set_nvlist("vdev_tree", root);
+        candidate
+    }
+
+    /// The `walk_import_rows` rows for a candidate's top vdev(s), mirroring
+    /// `render_import_block`'s root-unwrap.
+    fn top_rows(candidate: &Nvlist) -> Vec<(usize, String)> {
+        let mut rows = Vec::new();
+        let tree = candidate.get_nvlist("vdev_tree").unwrap();
+        let tops: Vec<&Nvlist> = if tree.get_string("type") == Some("root") {
+            tree.get_nvlist_array("children")
+                .map(|a| a.iter().collect())
+                .unwrap_or_default()
+        } else {
+            vec![tree]
+        };
+        for top in tops {
+            walk_import_rows(top, 2, &mut rows);
+        }
+        rows
+    }
+
+    #[test]
+    fn walk_import_rows_uses_the_label_id_verbatim() {
+        let rows = top_rows(&c_candidate());
+        // The mirror is the label's own id (0) — **not** `id + 1` (the old bug,
+        // refuted by C `vdev_alloc` `VDEV_ALLOC_LOAD`, `vdev.c:822`).
+        assert_eq!(rows[0], (2, "mirror-0".to_string()));
+        // The leaves carry their full paths.
+        assert_eq!(rows[1], (4, "/scratch/o2_cpool/c0.img".to_string()));
+        assert_eq!(rows[2], (4, "/scratch/o2_cpool/c1.img".to_string()));
+    }
+
+    #[test]
+    fn walk_import_rows_two_tops_are_id_0_and_1() {
+        let mut leaf0 = Nvlist::new();
+        leaf0.set_string("type", "file");
+        leaf0.set_string("path", "/scratch/o2_cpool/c0.img");
+        let mut mirror0 = Nvlist::new();
+        mirror0.set_string("type", "mirror");
+        mirror0.set_u64("id", 0);
+        mirror0.set_nvlist_array("children", vec![leaf0]);
+        let mut leaf1 = Nvlist::new();
+        leaf1.set_string("type", "file");
+        leaf1.set_string("path", "/scratch/o2_cpool/c1.img");
+        let mut mirror1 = Nvlist::new();
+        mirror1.set_string("type", "mirror");
+        mirror1.set_u64("id", 1);
+        mirror1.set_nvlist_array("children", vec![leaf1]);
+        let mut root = Nvlist::new();
+        root.set_string("type", "root");
+        root.set_nvlist_array("children", vec![mirror0, mirror1]);
+        let mut candidate = Nvlist::new();
+        candidate.set_nvlist("vdev_tree", root);
+
+        let rows = top_rows(&candidate);
+        assert_eq!(rows[0], (2, "mirror-0".to_string()));
+        assert_eq!(rows[1], (4, "/scratch/o2_cpool/c0.img".to_string()));
+        assert_eq!(rows[2], (2, "mirror-1".to_string()));
+        assert_eq!(rows[3], (4, "/scratch/o2_cpool/c1.img".to_string()));
+    }
 }

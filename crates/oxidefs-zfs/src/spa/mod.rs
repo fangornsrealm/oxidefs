@@ -861,20 +861,20 @@ impl Spa {
         let label_name = config
             .get_string("name")
             .ok_or_else(|| {
-                eprintln!("P07AB_IMP no name");
+                crate::p07ab!("P07AB_IMP no name");
                 Error::Corrupt
             })?
             .to_string();
         let pool_guid = config.get_u64("pool_guid").ok_or_else(|| {
-            eprintln!("P07AB_IMP no pool_guid");
+            crate::p07ab!("P07AB_IMP no pool_guid");
             Error::Corrupt
         })?;
         let cfg_txg = config.get_u64("txg").ok_or_else(|| {
-            eprintln!("P07AB_IMP no txg");
+            crate::p07ab!("P07AB_IMP no txg");
             Error::Corrupt
         })?;
         let tree = config.get_nvlist("vdev_tree").ok_or_else(|| {
-            eprintln!("P07AB_IMP no vdev_tree");
+            crate::p07ab!("P07AB_IMP no vdev_tree");
             Error::Corrupt
         })?;
 
@@ -925,7 +925,7 @@ impl Spa {
             // `spa_sync` form: the tree starts at the root vdev.
             build_node(tree, None, &leaves, &mut vdevs, &mut devices, &mut psizes).map_err(
                 |e| {
-                    eprintln!("P07AB_IMP build_node(root) {e:?}");
+                    crate::p07ab!("P07AB_IMP build_node(root) {e:?}");
                     e
                 },
             )?;
@@ -947,7 +947,7 @@ impl Spa {
                 &mut psizes,
             )
             .map_err(|e| {
-                eprintln!(
+                crate::p07ab!(
                     "P07AB_IMP build_node(top type={:?}) {e:?}",
                     tree.get_string("type")
                 );
@@ -968,7 +968,7 @@ impl Spa {
         // ── Open the vdevs (children before parents) ─────
         for i in (0..vdevs.len()).rev() {
             vdev_open(&vdevs[i], psizes[i]).map_err(|e| {
-                eprintln!("P07AB_IMP vdev_open[{i}] kind={:?} {e:?}", vdevs[i].kind);
+                crate::p07ab!("P07AB_IMP vdev_open[{i}] kind={:?} {e:?}", vdevs[i].kind);
                 e
             })?;
         }
@@ -986,12 +986,12 @@ impl Spa {
         let top_node = if tree.get_string("type") == Some("root") {
             tree.get_nvlist_array("children")
                 .ok_or_else(|| {
-                    eprintln!("P07AB_IMP root tree has no children array");
+                    crate::p07ab!("P07AB_IMP root tree has no children array");
                     Error::Corrupt
                 })?
                 .first()
                 .ok_or_else(|| {
-                    eprintln!("P07AB_IMP root tree children empty");
+                    crate::p07ab!("P07AB_IMP root tree children empty");
                     Error::Corrupt
                 })?
         } else {
@@ -1024,7 +1024,7 @@ impl Spa {
                     ) {
                         Ok(c) => c,
                         Err(e) => {
-                            eprintln!(
+                            crate::p07ab!(
                                     "P07AB_IMP vdev_uberblock_load leaf[{i}] psize={:#x} ashift={candidate} ERR {e:?} -> {:?}",
                                     psizes[i],
                                     zio_err(e)
@@ -1063,14 +1063,17 @@ impl Spa {
         if ub.ub_guid_sum != vdevs[0].guid_sum {
             #[cfg(not(feature = "no_std"))]
             {
-                eprintln!(
+                crate::p07ab!(
                     "P07AB_GS ub.guid_sum={:#x} tree.guid_sum={:#x}",
-                    ub.ub_guid_sum, vdevs[0].guid_sum
+                    ub.ub_guid_sum,
+                    vdevs[0].guid_sum
                 );
                 for (i, v) in vdevs.iter().enumerate() {
-                    eprintln!(
+                    crate::p07ab!(
                         "P07AB_GS vdev[{i}] guid={:#x} sum={:#x} children={:?}",
-                        v.guid, v.guid_sum, v.children
+                        v.guid,
+                        v.guid_sum,
+                        v.children
                     );
                 }
             }
@@ -1146,7 +1149,7 @@ impl Spa {
                 // at `SUPERBLOCK_OFFSET`, so the durable state is the C MOS —
                 // rebuild the pool from the label's `ub_rootbp`. A hole rootbp
                 // means there is no C-MOS either (nothing to import).
-                eprintln!("P07AB_IMP DslPool::open failed: {e:?}");
+                crate::p07ab!("P07AB_IMP DslPool::open failed: {e:?}");
                 if c_root.is_hole() {
                     return Err(Error::PoolNotFound);
                 }
@@ -1163,7 +1166,7 @@ impl Spa {
                 ) {
                     Ok(d) => d,
                     Err(e) => {
-                        eprintln!("P07AB_IMP open_from_c_root failed: {e:?}");
+                        crate::p07ab!("P07AB_IMP open_from_c_root failed: {e:?}");
                         return Err(e);
                     }
                 }
@@ -1182,7 +1185,7 @@ impl Spa {
         // advance). A HOLE rootbp (a pool without a C-MOS) is a no-op.
         dsl.restore_mos_offsets(c_root, Txg::from_u64(txg_number))
             .map_err(|e| {
-                eprintln!("P07AB_IMP restore_mos_offsets failed: {e:?}");
+                crate::p07ab!("P07AB_IMP restore_mos_offsets failed: {e:?}");
                 e
             })?;
 
@@ -2607,6 +2610,16 @@ impl Spa {
         nv.set_u64("size", self.data_region_size);
         nv.set_u64("allocated", self.dsl.used_space());
         nv.set_u64("free", self.dsl.free_space());
+        // The pool's `feature_stats` (C `spa_get_stats` unconditionally calls
+        // `spa_add_feature_stats`): the `zpool status` `FEAT_DISABLED` gate
+        // (libzfs `zpool_status_reason`) reads this key — a healthy pool
+        // carries all module features, so the block is suppressed. A read
+        // failure omits the key, which is C-equivalent (a pre-features /
+        // broken pool shows the block) and keeps `status()` infallible.
+        let txg = self.txg.lock().current_txg();
+        if let Ok(features) = self.dsl.feature_stats(Txg::from_u64(txg)) {
+            nv.set_nvlist("feature_stats", features);
+        }
         nv
     }
 
@@ -3010,7 +3023,7 @@ fn build_node(
         Some(k) => k,
         None => {
             #[cfg(not(feature = "no_std"))]
-            eprintln!(
+            crate::p07ab!(
                 "P07AB_BN type={:?} missing/unknown",
                 node.get_string("type")
             );
@@ -3019,7 +3032,7 @@ fn build_node(
     };
     let guid = node.get_u64("guid").ok_or_else(|| {
         #[cfg(not(feature = "no_std"))]
-        eprintln!(
+        crate::p07ab!(
             "P07AB_BN type={kind:?} path={:?} NO GUID",
             node.get_string("path")
         );
@@ -3152,24 +3165,36 @@ mod tests {
     }
 
     /// An in-memory [`BlockIo`] backed by a byte vector (a full device).
+    ///
+    /// The buffer is shared-ownership so a `crate::io::zio::MockExecutor`
+    /// can be built over the **same** memory (the close→reopen and the
+    /// A→B import tests need one device visible through both surfaces).
     struct MemDevice {
-        buf: std::sync::Mutex<Vec<u8>>,
+        buf: Arc<Mutex<Vec<u8>>>,
         block: usize,
     }
 
     impl MemDevice {
         fn new(size: u64) -> Self {
             Self {
-                buf: std::sync::Mutex::new(vec![0u8; size as usize]),
+                buf: Arc::new(Mutex::new(vec![0u8; size as usize])),
+                block: 4096,
+            }
+        }
+        /// Over an existing shared buffer (`MockExecutor::with_memory`
+        /// parity — several executors / devices see one device).
+        fn with_memory(mem: Arc<Mutex<Vec<u8>>>) -> Self {
+            Self {
+                buf: mem,
                 block: 4096,
             }
         }
         fn bytes(&self, offset: u64, len: usize) -> Vec<u8> {
-            let data = self.buf.lock().unwrap();
+            let data = self.buf.lock();
             data[offset as usize..offset as usize + len].to_vec()
         }
         fn put(&self, offset: u64, bytes: &[u8]) {
-            let mut data = self.buf.lock().unwrap();
+            let mut data = self.buf.lock();
             data[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
         }
     }
@@ -3179,7 +3204,7 @@ mod tests {
             self.block
         }
         fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), BlockIoError> {
-            let data = self.buf.lock().unwrap();
+            let data = self.buf.lock();
             let end = offset as usize + buf.len();
             if end > data.len() {
                 return Err(BlockIoError::OutOfRange);
@@ -3188,12 +3213,12 @@ mod tests {
             Ok(())
         }
         fn write(&self, offset: u64, buf: &[u8]) -> Result<(), BlockIoError> {
-            let mut data = self.buf.lock().unwrap();
+            let mut data = self.buf.lock();
             let end = offset as usize + buf.len();
             if end > data.len() {
                 return Err(BlockIoError::OutOfRange);
             }
-            data[offset as usize..end].copy_from_slice(buf);
+            data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
             Ok(())
         }
         fn flush(&self) -> Result<(), BlockIoError> {
@@ -6332,5 +6357,168 @@ mod tests {
         // The pool is intact and open after pause/resume.
         assert_eq!(spa.state, SpaState::Open);
         assert!(!spa.datasets().is_empty());
+    }
+
+    // -- O2 L4 pins: the import decision surface -----------------------
+
+    /// C `vdev_uberblock_load` (vdev_label.c:1597) compares every valid
+    /// uberblock across all labels **and all legs** (max txg wins, C
+    /// `vdev_uberblock_compare`) and the import opens the winner's state.
+    /// Pins the cross-leg selection: a mirror's legs diverged (leg1 stale
+    /// at txg 1, leg0 current at txg 2) — the import must land on the
+    /// current leg's uberblock, not the stale one, even when the stale
+    /// leg's device leads the import.
+    #[test]
+    fn import_selects_the_best_uberblock_across_leaves() {
+        let dev0 = dev_arc(MemDevice::new(PSIZE));
+        let dev1 = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "dualedge",
+            vec![
+                ("dualedge0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE),
+                ("dualedge1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+            ],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.txg.lock().open();
+        spa.sync(&FixedTime(T1)).unwrap();
+        let cur = spa.uberblock.clone().unwrap();
+        assert_eq!(cur.ub_txg, 2, "create @ txg 1 + one more sync @ txg 2");
+        drop(spa);
+
+        // Diverge leg1: wipe its uberblock ring, then stamp a single stale
+        // uberblock (txg 1; the same guid sum and root block pointer, so
+        // the only difference is the selection-relevant txg).
+        let zeros = vec![0u8; crate::vdev::label::VDEV_UBERBLOCK_RING as usize];
+        for l in 0..crate::vdev::VDEV_LABELS {
+            let off = crate::vdev::label::vdev_label_offset(PSIZE, l)
+                + crate::vdev::label::VDEV_UBERBLOCK_OFFSET;
+            dev1.write(off, &zeros).unwrap();
+        }
+        let mut stale = cur.clone();
+        stale.ub_txg = 1;
+        crate::vdev::label::vdev_uberblock_sync(dev1.as_ref(), PSIZE, 9, &stale).unwrap();
+
+        // The stale leg leads the import; the best uberblock across the
+        // legs (leg0's txg 2) must still win.
+        let leaves = vec![
+            ("dualedge1".to_string(), dev1, PSIZE),
+            ("dualedge0".to_string(), dev0, PSIZE),
+        ];
+        let imported = Spa::import_opts(leaves, None, None, true).unwrap();
+        assert_eq!(
+            imported.uberblock.as_ref().unwrap().ub_txg,
+            2,
+            "the best uberblock across the legs must win"
+        );
+    }
+
+    /// C `spa_ld_check_features` (spa.c:5179): a feature present in the
+    /// pool's `features_for_read` ZAP but unknown to the importing
+    /// software fails the import (ENOTSUP, "pool uses unsupported
+    /// features", spa.c:5253-5258); a missing *write* feature degrades it
+    /// to a read-only import (spa.c:5212-5217, `ZPOOL_CONFIG_CAN_RDONLY`
+    /// at spa.c:5229). OX pins the **lenient deviation**: the import path
+    /// never gates on the feature tables (OX's create stamps C's exact
+    /// 47-feature set — `POOL_FEATURES`, and OX never writes a feature it
+    /// does not understand), so a pool carrying an unknown feature name
+    /// still imports and is usable RW.
+    #[test]
+    fn import_ignores_unknown_feature_tables() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "featgate",
+            vec![("featgate0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+
+        // Patch the `features_for_read` ZAP (MOS object 24 in the new
+        // layout — `create_with_config`: `feat_read = mos.next_object();
+        // // 24`) with an unknown feature at a non-zero refcount — the
+        // shape C's `spa_features_check` walks (zfeature.c:175).
+        //
+        // The executor must carry the pool's label-region skip (`Spa::create`
+        // writes through a `PoolExecutor` that translates pool offset `o` →
+        // device offset `o + VDEV_LABEL_START_SIZE`): a raw `MockExecutor`
+        // would address the label bytes as pool data.
+        {
+            let arc = crate::ArcCache::new(1 << 20);
+            let exec = crate::dsl::pool::DslExecutor::new(PoolExecutor::new(
+                vec![dev.clone()],
+                VDEV_LABEL_START_SIZE,
+            ));
+            let io = crate::zap::core::ZapIo::new(Txg::from_u64(1), &arc, &exec);
+            let mut zap = crate::zap::core::Zap::open(
+                spa.dsl().sb().clone(),
+                crate::dsl::pool::MOS_OBJSET_ID,
+                24,
+                &io,
+            )
+            .unwrap();
+            zap.update(b"com.parity:unknown_probe", 1, &io).unwrap();
+            spa.dsl_mut().adopt_superblock(zap.close());
+        }
+
+        spa.txg.lock().open();
+        spa.sync(&FixedTime(T1)).unwrap();
+        spa.export(false).unwrap();
+        drop(spa);
+
+        // C would refuse this pool (ENOTSUP) or import it read-only; OX
+        // imports it RW — the pinned lenient deviation.
+        let mut imported = Spa::import_opts(
+            vec![("featgate0".to_string(), dev.clone(), PSIZE)],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported.name, "featgate");
+        imported.create_dataset("data").unwrap();
+        imported.sync(&FixedTime(T1)).unwrap();
+    }
+
+    /// C `vdev_validate` (vdev.c:4120-4123): a label config whose
+    /// `version` is unsupported (`!SPA_VERSION_IS_SUPPORTED`) CANT_OPENs
+    /// the vdev (`VDEV_AUX_CORRUPT_DATA`); an absent `version` defaults to
+    /// `SPA_VERSION_INITIAL` (spa.c:4551-4556). OX pins the **lenient
+    /// deviation**: the import path never consults the label's `version`
+    /// (it only writes `SPA_VERSION` = 5000, `vdev/label.rs:110`), so a
+    /// pool stamped with a higher version still imports and is usable.
+    #[test]
+    fn import_ignores_a_higher_label_version() {
+        let dev = dev_arc(MemDevice::new(PSIZE));
+        let mut spa = Spa::create(
+            "vergate",
+            vec![("vergate0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
+            &FixedTime(T0),
+        )
+        .unwrap();
+        spa.export(false).unwrap();
+        drop(spa);
+
+        // Raise every label's config `version` above OX's `SPA_VERSION`.
+        let mut config = vdev_label_read_best_config(dev.as_ref(), PSIZE)
+            .unwrap()
+            .unwrap();
+        config.set_u64("version", 5001);
+        for l in 0..crate::vdev::VDEV_LABELS {
+            crate::vdev::label::vdev_label_write_config(dev.as_ref(), PSIZE, l, &config).unwrap();
+        }
+
+        // OX imports the higher-version pool anyway (lenient deviation),
+        // and it is usable RW.
+        let mut imported = Spa::import_opts(
+            vec![("vergate0".to_string(), dev.clone(), PSIZE)],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported.name, "vergate");
+        imported.create_dataset("data").unwrap();
+        imported.sync(&FixedTime(T1)).unwrap();
     }
 }

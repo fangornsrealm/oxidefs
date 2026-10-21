@@ -57,6 +57,19 @@ pub mod zil;
 pub use oxidefs_zstd as zstd;
 pub mod zvol;
 
+/// K4/P07AB-era debug trace. Silent by default (C's `zpool` CLI is silent on
+/// success); set `OFS_DEBUG_P07AB` in the environment to re-enable the
+/// space-map / guid-sum / import-fallback traces.
+#[macro_export]
+macro_rules! p07ab {
+    ($($arg:tt)*) => {{
+        #[cfg(not(feature = "no_std"))]
+        if std::env::var_os("OFS_DEBUG_P07AB").is_some() {
+            eprintln!($($arg)*);
+        }
+    }};
+}
+
 // Convenience re-exports.
 pub use arc::{
     arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify, ArcCache, ArcError, ArcStats, Buf,

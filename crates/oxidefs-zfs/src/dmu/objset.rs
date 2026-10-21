@@ -153,7 +153,7 @@ impl Objset {
         for (objid, offset) in objects {
             if let Err(e) = os.load_dnode(objid, offset, arc, txg, executor) {
                 #[cfg(not(feature = "no_std"))]
-                eprintln!(
+                crate::p07ab!(
                     "P07AB_OS Objset::open id={} load_dnode objid={} offset={} failed: {e:?}",
                     id, objid, offset
                 );
