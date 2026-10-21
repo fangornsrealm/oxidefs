@@ -492,15 +492,30 @@ impl DslDataset {
 
     // -- derived property values (C `dsl_prop_get` derived resolvers) ------
 
+    /// Whether this dataset is a **volume**.
+    ///
+    /// C-faithful for OX-created volumes (a non-zero [`Self::vol_obj`], the
+    /// volume data object). For a C-imported volume the authoritative type is
+    /// the data objset's `os_type` field (`DMU_OST_ZVOL`) — C `get_objset_type`
+    /// (`zcp_get.c:56`) — but the import path does not parse the imported data
+    /// objset's block 0. The faithful on-disk proxy is the `refreservation`
+    /// charge (`dd_used_breakdown[DD_USED_REFRSRV] != 0`): C reserves the whole
+    /// volume (`refreservation = volsize`) at `zfs create -V`, so the
+    /// `usedbyrefreservation` class is non-zero for any real volume.
+    #[must_use]
+    pub fn is_volume(&self) -> bool {
+        self.vol_obj != 0 || self.dd.dd_used_breakdown[DD_USED_REFRSRV] != 0
+    }
+
     /// `type` — the dataset type (C `dsl_dataset_type`): a snapshot (a name
-    /// carrying the `@tag`) reports `"snapshot"`, a volume (a non-zero
-    /// [`Self::vol_obj`]) reports `"volume"`, everything else
+    /// carrying the `@tag`) reports `"snapshot"`, a volume (C `get_objset_type`
+    /// — the data objset's `os_type`) reports `"volume"`, everything else
     /// `"filesystem"`.
     #[must_use]
     pub fn prop_type(&self) -> &'static str {
         if self.name.contains('@') {
             "snapshot"
-        } else if self.vol_obj != 0 {
+        } else if self.is_volume() {
             "volume"
         } else {
             "filesystem"

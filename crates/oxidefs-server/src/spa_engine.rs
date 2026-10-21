@@ -1175,7 +1175,9 @@ pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
                 referenced: ds.prop_refer(),
                 usedsnap: if is_snap { 0 } else { ds.prop_usedsnap() },
                 usedrefreserv: if is_snap { 0 } else { ds.prop_usedrefreserv() },
-                mountpoint: if is_snap {
+                mountpoint: if is_snap || ds.is_volume() {
+                    // C `zfs list`: a snapshot's mountpoint is `-`; a volume
+                    // never mounts, so its mountpoint is `-` too.
                     "-".to_string()
                 } else {
                     display_mountpoint(ds, &pool_name)

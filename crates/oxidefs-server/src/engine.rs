@@ -1354,41 +1354,7 @@ impl Pool {
     /// - [`Error::DatasetNotFound`] — no such dataset;
     /// - [`Error::NotFound`] — one of `props` is not a known property.
     pub fn get_properties(&self, name: &str, props: &[String]) -> OxideResult<Vec<PropertyRow>> {
-        let dsobj = self.dataset_dsobj(name)?;
-        let ds = self.pool.dataset(dsobj).expect("resolved above");
-        let names: Vec<String> = if props.iter().any(|p| p == "all") {
-            let mut names: Vec<String> = KNOWN_PROPS.iter().map(|d| d.name.to_string()).collect();
-            // C `zfs get all` appends the chain-visible user properties —
-            // target first, then ancestors to the pool root, first
-            // occurrence wins (C-probed). C lists them in per-level ZAP
-            // insertion order; the engine lists by name (a multiple-user-prop
-            // ordering divergence).
-            for obj in self.pool.dataset_chain(dsobj) {
-                let Some(level) = self.pool.dataset(obj) else {
-                    continue;
-                };
-                for n in level.props.user_prop_names() {
-                    if !names.iter().any(|x| x == n) {
-                        names.push(n.to_string());
-                    }
-                }
-            }
-            names
-        } else {
-            props.to_vec()
-        };
-        names
-            .iter()
-            .map(|prop| {
-                let (value, source, origin) = prop_chain(self, ds, prop)?;
-                Ok(PropertyRow {
-                    prop: prop.clone(),
-                    value: render_value(prop, &value),
-                    source,
-                    origin,
-                })
-            })
-            .collect()
+        get_properties_impl(&self.pool, name, props)
     }
 
     /// K5 §8 D14 — `zfs holds [-r] <head>@<snap>`: the holds on the named
@@ -1602,6 +1568,236 @@ impl Pool {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// `AnyPool` — the unified pool handle for the dataset verbs
+// ─────────────────────────────────────────────────────────────────────
+
+/// The unified pool handle for the dataset verbs (`zfs get` / `zfs set` /
+/// `zfs inherit`): either a separate-vdev engine pool ([`Pool`]) or a
+/// C-compatible SPA pool ([`SpaPool`]) — both backends expose the same
+/// dataset layer ([`DslPool`]), so the property surface is identical
+/// (C `zfs_open` opens whichever registered pool owns the dataset; the
+/// CLI cannot tell the two apart).
+pub enum AnyPool {
+    /// A separate-vdev engine pool (`pools.json`).
+    Engine(Pool),
+    /// A C-compatible SPA pool (`spa_pools.json`).
+    Spa(SpaPool),
+}
+
+impl AnyPool {
+    /// Open the registered pool `name` (C `zfs_open`'s pool lookup): the
+    /// SPA registry is consulted first (a name registered in both stays on
+    /// the C-compatible path — C's import wins the name space), else the
+    /// engine pool.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — the name is in neither registry (the
+    ///   CLI's `cannot open '<ds>': dataset does not exist`);
+    /// - as in [`Pool::open`] / [`SpaPool::open`].
+    pub fn open(root: &Path, name: &str) -> OxideResult<AnyPool> {
+        if crate::spa_engine::spa_pool_registered(root, name) {
+            return SpaPool::open(root, name).map(AnyPool::Spa);
+        }
+        Pool::open(root, name, Txg::MINIMUM).map(AnyPool::Engine)
+    }
+
+    /// The pool name (C `zfs_get_pool`).
+    #[must_use]
+    pub fn name(&self) -> String {
+        match self {
+            Self::Engine(pool) => pool.name.clone(),
+            Self::Spa(pool) => pool.name.clone(),
+        }
+    }
+
+    /// The shared dataset layer (both backends expose the same [`DslPool`]).
+    #[must_use]
+    pub fn dsl(&self) -> &DslPool {
+        match self {
+            Self::Engine(pool) => &pool.pool,
+            Self::Spa(pool) => &pool.spa.dsl,
+        }
+    }
+
+    /// The shared dataset layer, mutable.
+    #[must_use]
+    pub fn dsl_mut(&mut self) -> &mut DslPool {
+        match self {
+            Self::Engine(pool) => &mut pool.pool,
+            Self::Spa(pool) => &mut pool.spa.dsl,
+        }
+    }
+
+    /// The dataset by caller name (full or relative), if present (C
+    /// `zfs_open`'s dataset lookup).
+    #[must_use]
+    pub fn dataset(&self, name: &str) -> Option<&DslDataset> {
+        let dsl = self.dsl();
+        let full = dsl.resolve_name(name).ok()?;
+        dsl.dataset_by_name(&full)
+    }
+
+    /// The dataset's object id (C `zfs_open` → `zfs_get_dsobj`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    pub fn dataset_dsobj(&self, name: &str) -> OxideResult<u64> {
+        let dsl = self.dsl();
+        let full = dsl.resolve_name(name)?;
+        dsl.dataset_by_name(&full)
+            .map(|ds| ds.dsobj)
+            .ok_or(Error::DatasetNotFound)
+    }
+
+    /// The dataset's creation txg (C `zfs get createtxg`; a dataset-level
+    /// field in C `zfs get -j`'s per-dataset object).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    pub fn create_txg(&self, name: &str) -> OxideResult<u64> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let ds = self.dsl().dataset(dsobj).expect("resolved above");
+        Ok(ds.ds.ds_creation_txg)
+    }
+
+    /// The head's fs/vol descendants (C `zfs_iter_filesystems_v2`; the
+    /// head itself first, snapshots never listed).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the head does not exist.
+    pub fn descendants_of(&self, name: &str) -> OxideResult<Vec<String>> {
+        self.dsl().descendants_of(name)
+    }
+
+    /// The `zfs list` rows for the pool (snapshots included when
+    /// `include_snaps` — C `zfs list --snaps`).
+    #[must_use]
+    pub fn dataset_rows(&self, include_snaps: bool) -> Vec<DatasetRow> {
+        match self {
+            Self::Engine(pool) => dataset_rows(pool)
+                .into_iter()
+                .filter(|r| include_snaps || !r.name.contains('@'))
+                .collect(),
+            Self::Spa(pool) => crate::spa_engine::dataset_rows(pool, include_snaps),
+        }
+    }
+
+    /// `zfs get <prop>... <name>` — resolve one or more of a dataset's
+    /// properties (the shared [`get_properties_impl`]; `all`, the
+    /// chain-visible user properties, the derived rows, and the C
+    /// `mountpoint` display all resolve identically on both backends).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — one of `props` is not a known property.
+    pub fn get_properties(&self, name: &str, props: &[String]) -> OxideResult<Vec<PropertyRow>> {
+        get_properties_impl(self.dsl(), name, props)
+    }
+
+    /// `zfs set <prop>=<value> <name>` — set a stored property on the
+    /// dataset (C `zfs set` → `dsl_prop_set`), then commit (see
+    /// [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — `prop` is not a known property;
+    /// - [`Error::InvalidArgument`] — `prop` is derived (read-only) or
+    ///   `value` is the wrong type for the property.
+    pub fn set_property(
+        &mut self,
+        name: &str,
+        prop: &str,
+        value: DslPropValue,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = prop_set(self.dsl_mut(), dsobj, prop, value, txg);
+        res.and_then(|_| self.commit())
+    }
+
+    /// `zfs set reservation=<size> <name>` — set the dataset's
+    /// `reservation` (C `zfs set` → `dsl_dataset_set_reservation`), then
+    /// commit (see [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NoSpaceLeft`] — the value exceeds the pool's available
+    ///   space (C `size is greater than available space`).
+    pub fn set_reservation(&mut self, name: &str, value: u64, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = prop_set_reservation(self.dsl_mut(), dsobj, value, txg);
+        res.and_then(|_| self.commit())
+    }
+
+    /// `zfs set refreservation=<size> <name>` — set the dataset's
+    /// `refreservation` (C `zfs set` → `dsl_dataset_set_refreservation`),
+    /// then commit (see [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NoSpaceLeft`] — the value exceeds the pool's available
+    ///   space (C `size is greater than available space`).
+    pub fn set_refreservation(&mut self, name: &str, value: u64, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = prop_set_refreservation(self.dsl_mut(), dsobj, value, txg);
+        res.and_then(|_| self.commit())
+    }
+
+    /// `zfs inherit [-S] <prop> <name>` — clear the local value so `prop`
+    /// resolves to the inherited (parent / default) value; with `received`
+    /// (C `-S`) it instead reverts to the received value (C `zfs inherit`
+    /// → `dsl_prop_set`'s `ZPROP_SRC_INHERITED` / `ZPROP_SRC_NONE` modes),
+    /// then commit (see [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — `prop` is not a known property;
+    /// - [`Error::InvalidArgument`] — `prop` is derived (read-only).
+    pub fn inherit_property(
+        &mut self,
+        name: &str,
+        prop: &str,
+        received: bool,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = if received {
+            prop_inherit_received(self.dsl_mut(), dsobj, prop, txg)
+        } else {
+            prop_inherit(self.dsl_mut(), dsobj, prop, txg)
+        };
+        res.and_then(|_| self.commit())
+    }
+
+    /// Commit a mutation on the SPA backend (K4): the txg sync re-packs the
+    /// C-visible MOS and rewrites the labels — the same commit `ofs create`
+    /// / `ofs destroy` run after a SPA mutation (without it a C import reads
+    /// stale MOS state). A no-op on the engine backend (its writes are
+    /// durable inline).
+    ///
+    /// # Errors
+    ///
+    /// As in [`SpaPool::sync`].
+    fn commit(&mut self) -> OxideResult<()> {
+        match self {
+            Self::Engine(_) => Ok(()),
+            Self::Spa(pool) => pool.sync(),
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // `zfs list` rows
 // ─────────────────────────────────────────────────────────────────────
 
@@ -1666,8 +1862,9 @@ pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
                 referenced: ds.prop_refer(),
                 usedsnap: if is_snap { 0 } else { ds.prop_usedsnap() },
                 usedrefreserv: if is_snap { 0 } else { ds.prop_usedrefreserv() },
-                mountpoint: if is_snap {
-                    // C `zfs list`: a snapshot's mountpoint is `-`.
+                mountpoint: if is_snap || ds.is_volume() {
+                    // C `zfs list`: a snapshot's mountpoint is `-`; a volume
+                    // never mounts, so its mountpoint is `-` too.
                     "-".to_string()
                 } else {
                     display_mountpoint(ds, &pool_name)
@@ -1736,18 +1933,151 @@ pub struct PropertyRow {
     pub origin: Option<String>,
 }
 
+/// `zfs get <prop>... <name>` — resolve the property rows on a shared
+/// [`DslPool`] (the body both [`Pool::get_properties`] and
+/// [`AnyPool::get_properties`] delegate to): `all` expands to every known
+/// property (C `zfs get all`), plus — C-probed — the user properties visible
+/// in the chain (target first, then ancestors to the pool root, first
+/// occurrence wins), appended after the registry rows. Derived (computed)
+/// properties come from the dataset's space accounting and identity (C
+/// `dsl_dataset_type` / `dsl_prop_get`'s derived resolution); stored
+/// properties come from the per-dataset property map.
+///
+/// The `mountpoint` row is rendered by C `dsl_get_mountpoint`'s display
+/// rules ([`mountpoint_cell`]), not the raw stored value.
+///
+/// # Errors
+///
+/// - [`Error::DatasetNotFound`] — no such dataset;
+/// - [`Error::NotFound`] — one of `props` is not a known property.
+fn get_properties_impl(
+    dsl: &DslPool,
+    name: &str,
+    props: &[String],
+) -> OxideResult<Vec<PropertyRow>> {
+    let full = dsl.resolve_name(name)?;
+    let dsobj = dsl
+        .dataset_by_name(&full)
+        .ok_or(Error::DatasetNotFound)?
+        .dsobj;
+    let ds = dsl.dataset(dsobj).expect("resolved above");
+    let names: Vec<String> = if props.iter().any(|p| p == "all") {
+        let mut names: Vec<String> = KNOWN_PROPS.iter().map(|d| d.name.to_string()).collect();
+        // C `zfs get all` appends the chain-visible user properties —
+        // target first, then ancestors to the pool root, first
+        // occurrence wins (C-probed). C lists them in per-level ZAP
+        // insertion order; the engine lists by name (a multiple-user-prop
+        // ordering divergence).
+        for obj in dsl.dataset_chain(dsobj) {
+            let Some(level) = dsl.dataset(obj) else {
+                continue;
+            };
+            for n in level.props.user_prop_names() {
+                if !names.iter().any(|x| x == n) {
+                    names.push(n.to_string());
+                }
+            }
+        }
+        names
+    } else {
+        props.to_vec()
+    };
+    names
+        .iter()
+        .map(|prop| {
+            let (value, source, origin) = prop_chain(dsl, ds, prop)?;
+            let (value, source, origin) = if prop == "mountpoint" {
+                mountpoint_cell(ds, value, source, origin)
+            } else {
+                (value, source, origin)
+            };
+            Ok(PropertyRow {
+                prop: prop.clone(),
+                value: render_value(prop, &value),
+                source,
+                origin,
+            })
+        })
+        .collect()
+}
+
+/// The `zfs get mountpoint` cell (C `dsl_get_mountpoint`'s display,
+/// probed on the 2.4.4 build): a snapshot's row is `-` / `-` (C `zfs get
+/// mountpoint <h>@<s>`); `none` / `legacy` and a local / received /
+/// temporary value render verbatim (C `zfs set mountpoint=/foo` shows
+/// `/foo`); a `default` value expands against the dataset's full name and
+/// an `inherited` value against the name after its origin — a `"/"` value
+/// collapsing to the relpath alone (`/` on `spapool` → `/spapool`; `/` on
+/// `spapool/data` → `/spapool/data`; a `/bar` on the origin `spapool` →
+/// `/bar/data`).
+fn mountpoint_cell(
+    ds: &DslDataset,
+    value: DslPropValue,
+    source: String,
+    origin: Option<String>,
+) -> (DslPropValue, String, Option<String>) {
+    if ds.name.contains('@') {
+        // C `zfs get`: a snapshot's mountpoint is the `-` / `-` row.
+        return (DslPropValue::Str("-".to_string()), "-".to_string(), None);
+    }
+    let DslPropValue::Str(value) = value else {
+        return (value, source, origin); // malformed; keep as-is
+    };
+    (
+        DslPropValue::Str(get_mountpoint(&ds.name, &value, &source, origin.as_deref())),
+        source,
+        origin,
+    )
+}
+
+/// The `zfs get mountpoint` display value (C `dsl_get_mountpoint`'s
+/// `rendered = value + "/" + relpath`, the `"/"` value collapsing):
+/// `default` carries the dataset's full name as the relpath, `inherited`
+/// carries the name after the origin, and `local` / `received` /
+/// `temporary` carry none (the value verbatim). `none` / `legacy` are
+/// already excluded by the caller's verbatim pass (they survive this one
+/// unchanged).
+fn get_mountpoint(ds_name: &str, value: &str, source: &str, origin: Option<&str>) -> String {
+    let rel = match source {
+        "default" => ds_name.to_string(),
+        "inherited" => match origin {
+            Some(o) if !o.is_empty() => {
+                if ds_name == o {
+                    String::new()
+                } else {
+                    ds_name
+                        .strip_prefix(o)
+                        .map(|rest| rest.trim_start_matches('/').to_string())
+                        .unwrap_or_else(|| ds_name.to_string())
+                }
+            }
+            _ => ds_name.to_string(),
+        },
+        // `local` / `received` / `temporary`: the stored value verbatim.
+        _ => String::new(),
+    };
+    if rel.is_empty() {
+        return value.to_string();
+    }
+    if value == "/" {
+        format!("/{rel}")
+    } else {
+        format!("{value}/{rel}")
+    }
+}
+
 /// Resolve one of a dataset's properties for `zfs get` (C `zfs get`): derived
 /// properties from the dataset's accounting / identity (source `-`, no origin,
 /// C `ZPROP_SRC_NONE`), stored properties through the inheritance chain
 /// ([`prop_resolve_chain`]). Returns the effective [`DslPropValue`], the
 /// source token, and the origin dataset (for an inherited value).
 fn prop_chain(
-    pool: &Pool,
+    dsl: &DslPool,
     ds: &DslDataset,
     prop: &str,
 ) -> OxideResult<(DslPropValue, String, Option<String>)> {
     if prop_is_derived(prop) {
-        return Ok((resolve_derived(pool, ds, prop), "-".to_string(), None));
+        return Ok((resolve_derived(dsl, ds, prop), "-".to_string(), None));
     }
     // C `zfs get <userprop>` (`zfs_prop_user`): a user property resolves
     // through the chain — the target's own record is `local`, an ancestor's
@@ -1755,18 +2085,18 @@ fn prop_chain(
     // with the origin, and one absent from the whole chain has no default:
     // C's `-`/`-` row.
     if user_prop_valid(prop) {
-        return match user_prop_resolve(&pool.pool, ds.dsobj, prop)? {
+        return match user_prop_resolve(dsl, ds.dsobj, prop)? {
             Some((value, source, origin)) => Ok((value, source_to_string(source), origin)),
             None => Ok((DslPropValue::Str("-".to_string()), "-".to_string(), None)),
         };
     }
-    let (value, source, origin) = prop_resolve_chain(&pool.pool, ds.dsobj, prop)?;
+    let (value, source, origin) = prop_resolve_chain(dsl, ds.dsobj, prop)?;
     Ok((value, source_to_string(source), origin))
 }
 
 /// A derived property's effective value (C `dsl_dataset_type` / `dsl_prop_get`
 ///'s derived resolution).
-fn resolve_derived(pool: &Pool, ds: &DslDataset, prop: &str) -> DslPropValue {
+fn resolve_derived(dsl: &DslPool, ds: &DslDataset, prop: &str) -> DslPropValue {
     match prop {
         "type" => DslPropValue::Str(ds.prop_type().to_string()),
         "creation" => DslPropValue::Int(ds.prop_creation()),
@@ -1782,7 +2112,7 @@ fn resolve_derived(pool: &Pool, ds: &DslDataset, prop: &str) -> DslPropValue {
         // `available` is the dataset's own C `dsl_get_available` (the dir
         // walk + `refreservation` headroom − the `refquota` cap), not a
         // pool-wide figure.
-        "available" => DslPropValue::Int(pool.pool.dataset_available(ds.dsobj)),
+        "available" => DslPropValue::Int(dsl.dataset_available(ds.dsobj)),
         // The resumable-receive token (C `get_receive_resume_token`): the
         // encoded `receive_resume_token` a partial `receive -s` left behind, or
         // `-` when none is stored (a completed receive clears it, C
@@ -2363,7 +2693,7 @@ mod tests {
     }
 
     /// `zfs list` rows: pool + dataset + volume, with the OpenZFS-style
-    /// mountpoints (`/tank`, `/tank/data`, `none`).
+    /// mountpoints (`/tank`, `/tank/data`, and `-` for the volume).
     #[test]
     fn list_rows_match_zfs_layout() {
         let root = temp_root("eng_pool_list");
@@ -2397,7 +2727,9 @@ mod tests {
             .find(|r| r.name == "tank/disk")
             .expect("disk row");
         assert_eq!(disk.r#type, "volume");
-        assert_eq!(disk.mountpoint, "none");
+        // C `zfs list` renders a volume's mountpoint as `-` (volumes never
+        // mount), even though the `mountpoint` property is set to `none`.
+        assert_eq!(disk.mountpoint, "-");
         assert_eq!(disk.origin, "-");
         // The volume reserved its full size up front (referenced == size).
         assert!(disk.referenced >= (1 << 20));
@@ -4348,6 +4680,106 @@ mod tests {
             mount.getattr(2, TXG).unwrap_err(),
             Error::NotFound,
             "obj 2 is absent on a C dataset"
+        );
+    }
+
+    /// D5 — `AnyPool::open` dispatch: an engine pool + SPA pools in one root.
+    /// A name present in **both** registries stays on the SPA path (C's
+    /// `zfs_open` consults the import first, so the import wins the name
+    /// space); an engine-only / SPA-only name dispatches to its own backend;
+    /// a name in neither registry is the `cannot open … dataset does not
+    /// exist` failure.
+    #[test]
+    fn any_pool_open_dispatches_spa_first() {
+        let root = temp_root("eng_anypool");
+        let root = root.path();
+
+        // The name in BOTH registries: the engine pool (`pools.json`) and
+        // the C-compatible SPA pool (`spa_pools.json`). Distinct vdev files
+        // (the engine pool owns `<root>/<name>.vdev`; the SPA pool takes an
+        // explicit path).
+        Pool::create(root, "shared", VDEV_SIZE, TXG).expect("engine pool 'shared'");
+        let dev = root.join("shared.spa.vdev");
+        fs::File::create(&dev)
+            .expect("create the spa vdev file")
+            .set_len(VDEV_SIZE)
+            .expect("size the spa vdev file");
+        SpaPool::create(root, "shared", &[dev.clone()]).expect("spa pool 'shared'");
+
+        // An engine-only name and an SPA-only name dispatch to their backend.
+        Pool::create(root, "engineonly", VDEV_SIZE, TXG).expect("engine pool 'engineonly'");
+        let dev2 = root.join("spaonly.vdev");
+        fs::File::create(&dev2)
+            .expect("create the spa vdev file 2")
+            .set_len(VDEV_SIZE)
+            .expect("size the spa vdev file 2");
+        SpaPool::create(root, "spaonly", &[dev2.clone()]).expect("spa pool 'spaonly'");
+
+        let shared = AnyPool::open(root, "shared").expect("open 'shared'");
+        assert!(
+            matches!(shared, AnyPool::Spa(_)),
+            "a name in both registries stays on the SPA path"
+        );
+
+        let eng = AnyPool::open(root, "engineonly").expect("open 'engineonly'");
+        assert!(
+            matches!(eng, AnyPool::Engine(_)),
+            "an engine-only name resolves to the engine pool"
+        );
+
+        let spa = AnyPool::open(root, "spaonly").expect("open 'spaonly'");
+        assert!(
+            matches!(spa, AnyPool::Spa(_)),
+            "an SPA-only name resolves to the SPA pool"
+        );
+
+        // A name in neither registry is `cannot open … dataset does not exist`.
+        assert!(
+            matches!(AnyPool::open(root, "missing"), Err(Error::PoolNotFound)),
+            "expected PoolNotFound for a name in neither registry"
+        );
+    }
+
+    /// D5 — the C `zfs get mountpoint` display formula
+    /// ([`get_mountpoint`], C `dsl_get_mountpoint`): `default` expands the
+    /// value against the dataset's full name, `inherited` against the name
+    /// after its origin, and `local` / `none` / `legacy` render verbatim — a
+    /// `"/"` value collapsing to the relpath alone.
+    #[test]
+    fn get_mountpoint_formula() {
+        // `default`: `value + "/" + full_name` (the `"/"` collapsing).
+        assert_eq!(get_mountpoint("spapool", "/", "default", None), "/spapool");
+        assert_eq!(
+            get_mountpoint("spapool/data", "/", "default", None),
+            "/spapool/data"
+        );
+
+        // `local`: the stored value verbatim (C `zfs set mountpoint=/foo`).
+        assert_eq!(
+            get_mountpoint("spapool/data", "/foo", "local", None),
+            "/foo"
+        );
+        // `none` / `legacy` verbatim (C `zfs set mountpoint=none` / `=legacy`).
+        assert_eq!(
+            get_mountpoint("spapool/data", "none", "local", None),
+            "none"
+        );
+        assert_eq!(
+            get_mountpoint("spapool/data", "legacy", "local", None),
+            "legacy"
+        );
+
+        // `inherited`: `value + "/" + (name after origin)` — C `zfs get`
+        // shows `/bar/data` for a `/bar` set on the pool root and inherited
+        // by `spapool/data`.
+        assert_eq!(
+            get_mountpoint("spapool/data", "/bar", "inherited", Some("spapool")),
+            "/bar/data"
+        );
+        // Origin == the dataset's own name: the relpath is empty (verbatim).
+        assert_eq!(
+            get_mountpoint("spapool", "/baz", "inherited", Some("spapool")),
+            "/baz"
         );
     }
 }

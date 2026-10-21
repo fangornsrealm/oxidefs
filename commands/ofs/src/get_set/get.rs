@@ -28,7 +28,7 @@
 //! dataset resolution.
 
 use anyhow::Result;
-use oxidefs_server::engine::{dataset_rows, prop_known, user_prop_valid, PropertyRow};
+use oxidefs_server::engine::{prop_known, user_prop_valid, PropertyRow};
 
 use super::{
     cannot_open, field_title, open_pool, parse_sources, parse_types, quota, require_engine_mode,
@@ -97,7 +97,7 @@ pub fn run(prop_list: &str, datasets: &[String], opts: &GetOptions) -> Result<()
             missing.push(ds.clone());
             continue;
         }
-        let rows = dataset_rows(&pool);
+        let rows = pool.dataset_rows(true);
         let head_type = rows
             .iter()
             .find(|r| r.name == *ds)
@@ -228,7 +228,7 @@ pub fn run(prop_list: &str, datasets: &[String], opts: &GetOptions) -> Result<()
             entries.push(Entry {
                 name,
                 r#type,
-                pool: pool.name.clone(),
+                pool: pool.name(),
                 txg,
                 snap,
                 rows: prop_rows,

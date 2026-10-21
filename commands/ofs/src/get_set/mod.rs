@@ -42,7 +42,7 @@ use std::collections::HashSet;
 
 use anyhow::{bail, Result};
 use oxidefs_core::Txg;
-use oxidefs_server::engine::Pool;
+use oxidefs_server::engine::AnyPool;
 
 use crate::common::engine_mode;
 
@@ -299,8 +299,11 @@ pub fn require_engine_mode(cmd: &str) {
 /// Open the pool that owns `dataset` (C `zfs get` / `zfs set`'s
 /// `zfs_open` path): a missing pool is the C `cannot open '<ds>': dataset
 /// does not exist` wording (exit 1, `verb` = `get` / `set property for`);
-/// other open failures get the engine's verb-aware wording.
-pub fn open_pool(dataset: &str, verb: &str) -> Pool {
+/// other open failures get the engine's verb-aware wording. The pool may be
+/// a separate-vdev engine pool or a C-compatible SPA pool (C opens
+/// whichever registered pool owns the dataset — the CLI cannot tell them
+/// apart).
+pub fn open_pool(dataset: &str, verb: &str) -> AnyPool {
     let root = oxidefs_server::engine::default_root();
     // A pool-root snapshot (`pool@tag`) has no `/`, so the `@`-tag is
     // stripped too (the pool is the snapshot's head).
@@ -311,10 +314,13 @@ pub fn open_pool(dataset: &str, verb: &str) -> Pool {
         .split('@')
         .next()
         .unwrap_or(dataset);
-    match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    match oxidefs_server::engine::AnyPool::open(&root, pool_name) {
         Ok(pool) => pool,
         Err(e) => {
-            eprintln!("{}", oxidefs_server::engine::error_message(verb, dataset, &e));
+            eprintln!(
+                "{}",
+                oxidefs_server::engine::error_message(verb, dataset, &e)
+            );
             std::process::exit(1);
         }
     }

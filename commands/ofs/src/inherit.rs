@@ -42,8 +42,8 @@
 
 use oxidefs_core::Txg;
 use oxidefs_server::engine::{
-    dataset_rows, default_root, prop_desc, prop_valid_for_type, user_prop_valid, Pool,
-    PROP_TYPE_FS, PROP_TYPE_SNAP, PROP_TYPE_VOL,
+    default_root, prop_desc, prop_valid_for_type, user_prop_valid, AnyPool, PROP_TYPE_FS,
+    PROP_TYPE_SNAP, PROP_TYPE_VOL,
 };
 
 /// The usage text (C `usage(B_FALSE)` for `inherit` — byte-pinned from the
@@ -192,8 +192,8 @@ fn global_gate(propname: &str, received: bool) {
 
 /// The dataset's type bit (C `zfs_get_type`): one of
 /// [`PROP_TYPE_FS`] / [`PROP_TYPE_SNAP`] / [`PROP_TYPE_VOL`].
-fn type_bit(pool: &Pool, ds: &str) -> u8 {
-    let rows = dataset_rows(pool);
+fn type_bit(pool: &AnyPool, ds: &str) -> u8 {
+    let rows = pool.dataset_rows(true);
     let t = rows
         .iter()
         .find(|r| r.name == ds)
@@ -208,13 +208,15 @@ fn type_bit(pool: &Pool, ds: &str) -> u8 {
 
 /// Open the pool owning `ds` and verify the dataset exists. A missing pool
 /// **or** dataset is the C `zfs_open` failure (both report `dataset does
-/// not exist`). Returns the process rc for the caller to OR-accumulate.
-fn open_dataset(ds: &str) -> Option<Pool> {
+/// not exist`). The pool may be a separate-vdev engine pool or a
+/// C-compatible SPA pool (C opens whichever registered pool owns the
+/// dataset). Returns the process rc for the caller to OR-accumulate.
+fn open_dataset(ds: &str) -> Option<AnyPool> {
     let pool_name = ds.split('/').next().unwrap_or(ds);
     if pool_name.is_empty() {
         return None;
     }
-    match Pool::open(&default_root(), pool_name, Txg::MINIMUM) {
+    match AnyPool::open(&default_root(), pool_name) {
         Ok(pool) if pool.dataset_dsobj(ds).is_ok() => Some(pool),
         _ => None,
     }
@@ -282,7 +284,7 @@ fn do_recursive(propname: &str, received: bool, heads: &[String]) -> i32 {
         };
         // The head + every fs/vol descendant (snapshots excluded — no
         // inheritable property is valid for them, so they are always skipped).
-        let nodes = pool.pool.descendants_of(head).expect("head opened above");
+        let nodes = pool.descendants_of(head).expect("head opened above");
         for node in &nodes {
             // C `inherit_recurse_cb`: the type gate is skipped when the prop
             // is a user property (`prop == ZPROP_INVAL`), so it applies to

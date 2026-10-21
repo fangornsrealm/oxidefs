@@ -90,8 +90,8 @@ use crate::zfsfs::Zfs;
 
 use super::abi::{
     DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DD_USED_CHILD, DD_USED_CHILD_RSRV,
-    DD_USED_HEAD, DD_USED_SNAP, DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE, DS_FLAG_INCONSISTENT,
-    DS_FLAG_UNIQUE_ACCURATE,
+    DD_USED_HEAD, DD_USED_REFRSRV, DD_USED_SNAP, DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE,
+    DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
 };
 use super::dataset::{DslDataset, DSL_DATASET_SPACE};
 use super::feature::{POOL_FEATURES, POOL_FEATURE_ENABLED_TXG};
@@ -1721,8 +1721,18 @@ impl DslPool {
             .iter()
             .map(|(obj, d)| (*obj, d.name.clone()))
             .collect();
+        // The pool's `$ORIGIN` origin snap (C `dp_origin_snap`): a dataset whose
+        // `dd_origin_obj` is this snap is NOT a clone (C `dsl_dir_is_clone`,
+        // dsl_dir.c:994), so its `origin` property is empty (`-` in the
+        // display). C sets `dd_origin_obj = dp->dp_origin_snap` on every
+        // created dataset, so this must be suppressed or every row shows the
+        // `$ORIGIN` snap. The root dir's `dd_origin_obj` names it.
+        let origin_snap_obj = datasets
+            .get(&root_dsobj)
+            .map(|d| d.dd.dd_origin_obj)
+            .unwrap_or(0);
         for ds in datasets.values_mut() {
-            if ds.dd.dd_origin_obj != 0 {
+            if ds.dd.dd_origin_obj != 0 && ds.dd.dd_origin_obj != origin_snap_obj {
                 if let Some(name) = obj_to_name.get(&ds.dd.dd_origin_obj) {
                     ds.origin_name = name.clone();
                 }
@@ -6165,11 +6175,19 @@ impl DslPool {
 
     /// C `dsl_get_available(ds)` (dsl_dataset.c:2656) — the `zfs list AVAIL`
     /// / `zfs get available` value: the dir walk's space, plus the
-    /// `refreservation` headroom (the hold's excess over unique space — C
-    /// compares against `ds_unique_bytes`; the MVP has no shared blocks, so
-    /// `ds_referenced_bytes` is a faithful proxy for the unique count), and
-    /// capped by `refquota` when set (`min(avail, refquota - referenced)`,
-    /// or 0 once the quota is exhausted).
+    /// `refreservation` headroom (C `ds->ds_reserved - ds_unique_bytes`, applied
+    /// when `refreservation > unique`; `ds->ds_reserved` is the `refreservation`
+    /// property), and capped by `refquota` when set (`min(avail, refquota -
+    /// referenced)`, or 0 once the quota is exhausted).
+    ///
+    /// The `refreservation` property is C's canonical headroom source, but the
+    /// import path does not load the dir props ZAP into [`DslDataset::props`],
+    /// so a C-imported volume (where C reserves `refreservation = volsize` at
+    /// `zfs create -V`) carries the headroom only in the on-disk
+    /// `dd_used_breakdown[DD_USED_REFRSRV]` charge. C keeps
+    /// `usedbyrefreservation == refreservation - unique`, so that charge is the
+    /// faithful headroom source for imported datasets; the larger of the two is
+    /// the boost (covers both C-imported and OX-created volumes).
     #[must_use]
     pub fn dataset_available(&self, dsobj: u64) -> u64 {
         let Some(ds) = self.datasets.get(&dsobj) else {
@@ -6181,8 +6199,15 @@ impl DslPool {
             _ => 0,
         };
         let unique = ds.ds.ds_referenced_bytes; // MVP proxy for `ds_unique_bytes`
-        if refreservation > unique {
-            avail = avail.saturating_add(refreservation - unique);
+        let boost_from_prop = if refreservation > unique {
+            refreservation - unique
+        } else {
+            0
+        };
+        let boost_from_disk = ds.dd.dd_used_breakdown[DD_USED_REFRSRV];
+        let boost = boost_from_prop.max(boost_from_disk);
+        if boost != 0 {
+            avail = avail.saturating_add(boost);
         }
         let refquota = match ds.props.get("refquota") {
             Ok(DslPropValue::Int(v)) => v,
