@@ -9,7 +9,7 @@
 > exactly the same, verify on-disk byte parity against a golden C pool, and
 > only then let C touch an OxideFS pool — as a crash-safe acceptance gate.
 
-## STATUS (updated 2026-10-20)
+## STATUS (updated 2026-10-21)
 
 - **Phase 0 (harness): ✅ DONE.** `parity_capture.py`, `diff_pool.py`,
   `matrix.sh` + crash-safe protocol, `hangmap.md`, 5 captures under `caps/`,
@@ -20,7 +20,8 @@
   (`scratch/parity/ops/o1_zpool_create.md`) — C's O1 object-creation sequence
   pinned with `file:line`, and the 22 L1 DELTAs clustered D1–D8 with status.
   **O2 table ✅** (`scratch/parity/ops/o2_zpool_import.md`, D1–D10, L3
-  15/15); **O3–O12 tables: ❌ not started.** Feature + tunable inventories
+  15/15); **O3 table ✅** (`scratch/parity/ops/o3_status_get.md`, D1–D5, all
+  three read cells byte-identical); **O4–O12 tables: ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
@@ -35,7 +36,11 @@
   (pool name) is a harness fix — **import syntax** is `-d <dir>` in this
   fork (not a positional image path; `matrix.sh` fixed). **O2 ✅ complete**
   (L3 15/15; D9 FEAT_DISABLED + D10 `mirror-<id>` rendering deltas closed;
-  D4/D5 accepted leniencies pinned). **O3–O12: not started.**
+  D4/D5 accepted leniencies pinned). **O3 ✅ complete** (all three read cells
+  byte-identical on `ctest2`; D3 `zfs list AVAIL` closed to the slop-adjusted
+  `dsl_get_available`, D4 `zfs list MOUNTPOINT` closed to the `"/"` default →
+  `dsl_get_mountpoint`; D5 `zfs get` dataset open-gap tracked as a follow-up
+  op). **O4–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -236,6 +241,24 @@ done) and **Deferred** (after the core green bar).
 - **Layers:** L5 byte-exact output parity (extend `01_PARITY.md` to
   `status <ox-pool>`, `get -p all` both CLIs), L1 (bonus used-space fields —
   already partially pinned).
+- **Status (2026-10-21):** decision table
+  `scratch/parity/ops/o3_status_get.md` (D1–D5). **All three read cells ✅
+  green** on the C-imported pool `ctest2`, each byte-identical to C
+  (`opool status`, `opool get -p all`, and — new — `ofs list ctest2`
+  = `ctest2 123K 23.9M 24K /ctest2`, 0-byte diff). D1 `zpool status` +
+  D2 `zpool get -p all` inherited from O2 (D9/D10 closed there). Two real
+  `zfs list` deltas **closed**: **D3 AVAIL** (was raw free / the write-gate
+  `space_available()`; now the slop-adjusted `dsl_get_available` =
+  `free − slop`, C `dsl_dataset.c:2656`/`dsl_pool.c:917`/`spa_misc.c:1968`;
+  OX `DslPool::dataset_available` `dsl/pool.rs:6174` → `Spa::dataset_available`
+  `spa/mod.rs:2888` → `dataset_rows` `spa_engine.rs:~1171`) and **D4
+  MOUNTPOINT** (prop default `legacy` → `"/"`, C `zfs_prop.c:583` +
+  `dsl_get_mountpoint` `dsl_dataset.c:2729` → `/<pool>`; `dsl/prop.rs:277`).
+  L4 pin `list_rows_avail_is_slop_adjusted_and_root_mountpoint_is_pool_path`
+  (`spa_engine.rs:1679`). Residual: **D5** `zfs get` dataset open-gap on the
+  SPA pool — a follow-up op, *not* an O3 `zfs list` delta. Tests:
+  `oxidefs-zfs --lib` 1252, `oxidefs-server` 137, `oxidefs-user` 35,
+  `opool --bins` 36.
 
 ### O4 `zfs create` (dataset) — Core, **the oops gate**
 

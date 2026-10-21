@@ -1155,7 +1155,6 @@ pub fn spa_export_pool(root: &Path, name: &str, force: bool) -> OxideResult<()> 
 /// `include_snaps` mirrors the `--snaps` flag.
 #[must_use]
 pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
-    let avail = pool.spa.space_available();
     let pool_name = pool.name.clone();
     pool.spa
         .datasets()
@@ -1167,7 +1166,12 @@ pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
                 name: ds.name.clone(),
                 r#type: ds.prop_type().to_string(),
                 used: ds.prop_used(),
-                available: avail,
+                // C `zfs list AVAIL` is the dataset's own `dsl_get_available`
+                // (the `free − slop` display, capped by `refquota` / boosted by
+                // `refreservation`) — the write-gate `space_available()` is the
+                // `zfs set` ENOSPC surface, a different figure (the separate-
+                // vdev [`super::engine::dataset_rows`] row uses the same).
+                available: pool.spa.dataset_available(ds.dsobj),
                 referenced: ds.prop_refer(),
                 usedsnap: if is_snap { 0 } else { ds.prop_usedsnap() },
                 usedrefreserv: if is_snap { 0 } else { ds.prop_usedrefreserv() },
@@ -1663,6 +1667,47 @@ mod tests {
             Some(dev_b.to_str().unwrap()),
             "the new pool imports over dev_b"
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// O3 `zfs list` parity: the SPA row's `AVAIL` is the dataset's own
+    /// `dsl_get_available` display (`free − slop`, C-probed: a fresh small
+    /// pool reports ≈ size/2 − used, not the raw free / the write-gate), and
+    /// the pool-root `MOUNTPOINT` renders `/<pool>` (the C `"/"` default
+    /// expanded by `dsl_get_mountpoint`) rather than the old `legacy` default.
+    #[test]
+    fn list_rows_avail_is_slop_adjusted_and_root_mountpoint_is_pool_path() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        let pool = SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+
+        let rows = dataset_rows(&pool, false);
+        let row = rows
+            .iter()
+            .find(|r| r.name == "spapool")
+            .expect("the pool-root row");
+
+        // MOUNTPOINT: C `zfs list` shows `/<pool>` for the root (the `"/"
+        // default expanded to the altroot), not `legacy`.
+        assert_eq!(row.mountpoint, "/spapool");
+
+        // AVAIL: the `dsl_get_available` display subtracts the slop, so on a
+        // fresh pool it is strictly below the raw free space — the write-gate
+        // `space_available()` (== free here) is a different figure.
+        assert!(
+            row.available < pool.spa.free_space(),
+            "avail must be slop-adjusted below free"
+        );
+        let root_dsobj = pool
+            .spa
+            .datasets()
+            .iter()
+            .find(|(_, d)| d.name == "spapool")
+            .map(|(o, _)| *o)
+            .expect("the root dataset");
+        assert_eq!(row.available, pool.spa.dataset_available(root_dsobj));
 
         fs::remove_dir_all(&root).ok();
     }

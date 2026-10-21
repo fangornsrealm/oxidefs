@@ -276,7 +276,13 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
     DslPropDesc {
         name: "mountpoint",
         kind: DslPropKind::Str,
-        default: DslPropDefault::Str("legacy"),
+        // C `zfs_prop.c:583` registers the mountpoint default as `"/"` (the
+        // altroot-relative root that `dsl_get_mountpoint` expands to
+        // `<altroot>/<pool>…`); an explicit `legacy` / `none` is a stored
+        // record, not the default. Rendering a `"/"` default as `legacy`
+        // (the old value) made `zfs list` print `legacy` for a freshly
+        // created / imported pool root where C prints `/<pool>`.
+        default: DslPropDefault::Str("/"),
         readonly: false,
         inheritable: true,
         types: PROP_TYPE_FS,
@@ -1460,11 +1466,10 @@ mod tests {
     #[test]
     fn get_returns_stored_then_default() {
         let mut p = DslProps::new();
-        // Default.
-        assert_eq!(
-            p.get("mountpoint").unwrap(),
-            DslPropValue::Str("legacy".into())
-        );
+        // Default: C `zfs_prop.c:583` registers the mountpoint default as
+        // `"/"` (the altroot-relative root `dsl_get_mountpoint` expands to
+        // `<altroot>/<pool>…`), distinct from an explicit `legacy` / `none`.
+        assert_eq!(p.get("mountpoint").unwrap(), DslPropValue::Str("/".into()));
         assert_eq!(p.get_integer("recordsize").unwrap(), 128 * 1024);
         // Set.
         p.set("mountpoint", DslPropValue::Str("/data".into()))

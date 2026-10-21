@@ -2880,6 +2880,15 @@ impl Spa {
         self.dsl.space_available()
     }
 
+    /// `dsobj`'s own available space (C `dsl_get_available`) — the
+    /// `zfs list AVAIL` / `zfs get available` display value (the dir walk +
+    /// the `refreservation` headroom − the `refquota` cap), distinct from the
+    /// write-gate [`Self::space_available`].
+    #[must_use]
+    pub fn dataset_available(&self, dsobj: u64) -> u64 {
+        self.dsl.dataset_available(dsobj)
+    }
+
     /// The pool's datasets: `dsobj → dataset` (C `dp_map`).
     #[must_use]
     pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {
