@@ -146,7 +146,7 @@ pub const PROP_TYPE_VOL: u8 = 4;
 /// C `ZFS_TYPE_DATASET` — all three types.
 pub const PROP_TYPE_DATASET: u8 = PROP_TYPE_FS | PROP_TYPE_SNAP | PROP_TYPE_VOL;
 
-/// A known property descriptor (the C `dsl_prop_t` registry entry, MVP subset).
+/// A known property descriptor (the C `dsl_prop_t` registry entry).
 #[derive(Debug, Clone, Copy)]
 pub struct DslPropDesc {
     /// The property name (C `dp_name`).
@@ -162,6 +162,36 @@ pub struct DslPropDesc {
     pub inheritable: bool,
     /// The dataset types this applies to (C `pd_types` bitset: FS/SNAP/VOL).
     pub types: u8,
+    /// Hidden (C `pd_hidden`, the `zprop_register_hidden` family): a valid
+    /// property for a single `zfs get <name>`, but excluded from the
+    /// `zfs get all` listing (C-probed on the 2.4.4 build: `origin`,
+    /// `name`, `numclones`, `useraccounting`, `unique`, `inconsistent`,
+    /// `ivsetguid`, `prevsnap`, `pbkdf2salt`, `keyguid`, `redacted` and —
+    /// this build's additions over upstream — `receive_resume_token`,
+    /// `encryptionroot`, `keystatus`, `redact_snaps`, `snapshots_changed`
+    /// are all queryable individually yet absent from `zfs get all`).
+    pub hidden: bool,
+}
+
+/// Build a registry entry (the `KNOWN_PROPS` table is const data).
+const fn prop(
+    name: &'static str,
+    kind: DslPropKind,
+    default: DslPropDefault,
+    readonly: bool,
+    inheritable: bool,
+    types: u8,
+    hidden: bool,
+) -> DslPropDesc {
+    DslPropDesc {
+        name,
+        kind,
+        default,
+        readonly,
+        inheritable,
+        types,
+        hidden,
+    }
 }
 
 /// Whether `name`'s type mask admits the dataset `type_bit` (C
@@ -185,204 +215,230 @@ pub fn prop_valid_for_type(name: &str, type_bit: u8) -> bool {
 /// `mountpoint` / `recordsize` / `compression` / `checksum` / `quota` /
 /// `reservation` / `refquota` / `refreservation` / `reserved`.
 pub const KNOWN_PROPS: &[DslPropDesc] = &[
-    DslPropDesc {
-        name: "type",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Str("filesystem"),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_DATASET,
-    },
-    DslPropDesc {
-        name: "creation",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_DATASET,
-    },
-    DslPropDesc {
-        name: "createtxg",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_DATASET,
-    },
-    DslPropDesc {
-        name: "origin",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Str(""),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "used",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_DATASET,
-    },
-    DslPropDesc {
-        name: "refer",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_DATASET,
-    },
-    DslPropDesc {
-        name: "available",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "usedsnap",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "usedrefreserv",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "usedchild",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "receive_resume_token",
-        kind: DslPropKind::Derived,
-        default: DslPropDefault::Str("-"),
-        readonly: true,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "mountpoint",
-        kind: DslPropKind::Str,
-        // C `zfs_prop.c:583` registers the mountpoint default as `"/"` (the
-        // altroot-relative root that `dsl_get_mountpoint` expands to
-        // `<altroot>/<pool>…`); an explicit `legacy` / `none` is a stored
-        // record, not the default. Rendering a `"/"` default as `legacy`
-        // (the old value) made `zfs list` print `legacy` for a freshly
-        // created / imported pool root where C prints `/<pool>`.
-        default: DslPropDefault::Str("/"),
-        readonly: false,
-        inheritable: true,
-        types: PROP_TYPE_FS,
-    },
-    DslPropDesc {
-        name: "recordsize",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(128 * 1024),
-        readonly: false,
-        inheritable: true,
-        types: PROP_TYPE_FS,
-    },
-    DslPropDesc {
-        name: "compression",
-        kind: DslPropKind::Str,
-        default: DslPropDefault::Str("off"),
-        readonly: false,
-        inheritable: true,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "checksum",
-        kind: DslPropKind::Str,
-        default: DslPropDefault::Str("fletcher4"),
-        readonly: false,
-        inheritable: true,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
+    prop(
+        "type",
+        DslPropKind::Derived,
+        DslPropDefault::Str("filesystem"),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "creation",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "createtxg",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    // C-probed hidden: queryable via a single `zfs get origin`, absent from
+    // `zfs get all`.
+    prop(
+        "origin",
+        DslPropKind::Derived,
+        DslPropDefault::Str(""),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        true,
+    ),
+    prop(
+        "used",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "refer",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "available",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "usedsnap",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "usedrefreserv",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "usedchild",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    // C-probed hidden: queryable individually, absent from `zfs get all`.
+    prop(
+        "receive_resume_token",
+        DslPropKind::Derived,
+        DslPropDefault::Str("-"),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        true,
+    ),
+    // C `zfs_prop.c:583` registers the mountpoint default as `"/"` (the
+    // altroot-relative root that `dsl_get_mountpoint` expands to
+    // `<altroot>/<pool>…`); an explicit `legacy` / `none` is a stored
+    // record, not the default. Rendering a `"/"` default as `legacy`
+    // (the old value) made `zfs list` print `legacy` for a freshly
+    // created / imported pool root where C prints `/<pool>`.
+    prop(
+        "mountpoint",
+        DslPropKind::Str,
+        DslPropDefault::Str("/"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "recordsize",
+        DslPropKind::Int,
+        DslPropDefault::Int(128 * 1024),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "compression",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "checksum",
+        DslPropKind::Str,
+        DslPropDefault::Str("fletcher4"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
     // The dnode-size property (C `zfs_prop.c` `ZFS_PROP_DNODESIZE`): a
     // write-time string (`legacy` / `auto` / `1k` … `16k`, default `legacy`),
     // inheritable, filesystem-only. The on-disk effect is `dn_extra_slots`
     // (`dmu::geometry`); `legacy` is the 512-byte record and byte-identical to
     // the pre-large-dnode format.
-    DslPropDesc {
-        name: "dnodesize",
-        kind: DslPropKind::Str,
-        default: DslPropDefault::Str("legacy"),
-        readonly: false,
-        inheritable: true,
-        types: PROP_TYPE_FS,
-    },
-    DslPropDesc {
-        name: "quota",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(0),
-        readonly: false,
-        inheritable: false,
-        types: PROP_TYPE_FS,
-    },
-    DslPropDesc {
-        name: "reservation",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(0),
-        readonly: false,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "refquota",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(0),
-        readonly: false,
-        inheritable: false,
-        types: PROP_TYPE_FS,
-    },
-    DslPropDesc {
-        name: "refreservation",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(0),
-        readonly: false,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
+    prop(
+        "dnodesize",
+        DslPropKind::Str,
+        DslPropDefault::Str("legacy"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "quota",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "reservation",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "refquota",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "refreservation",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
     // MVP-only property (absent from the C registry): the CLI's `inherit`
     // gate reports it `invalid property` (C has no such property); the
     // `readonly` / `inheritable` flags therefore never fire for it.
-    DslPropDesc {
-        name: "reserved",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(0),
-        readonly: false,
-        inheritable: false,
-        types: PROP_TYPE_FS | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "volsize",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(0),
-        readonly: false,
-        inheritable: false,
-        types: PROP_TYPE_SNAP | PROP_TYPE_VOL,
-    },
-    DslPropDesc {
-        name: "volblocksize",
-        kind: DslPropKind::Int,
-        default: DslPropDefault::Int(0),
-        readonly: true,
-        inheritable: true,
-        types: PROP_TYPE_VOL,
-    },
+    prop(
+        "reserved",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "volsize",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_SNAP | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "volblocksize",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        true,
+        true,
+        PROP_TYPE_VOL,
+        false,
+    ),
 ];
 
 /// Look up a known property descriptor (C `dsl_prop_get`'s registry lookup),
