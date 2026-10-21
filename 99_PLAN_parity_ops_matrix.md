@@ -46,22 +46,32 @@
     C's exact (non-deterministic) object count + spread is high-risk with no
     structural gain. **Decision: O1 structurally complete; D6/D7 not
     re-chased.**
-  - **L2 gate (C imports OX): import ✅ / create ⚠️ blocked — crash is
-    OX-state-triggered (NOT a C defect).** `zpool import -f -d <cell> ctest2`
-    + `zpool status` on the D5 OX pool **PASSES** (cell `o1_imp`, first
-    passing import in the matrix: ONLINE, `errors: No known data errors`,
-    dmesg clean; the type-196 root ds with the two `PER_DATASET` seed
-    entries loads cleanly in C). The follow-on `zfs create` (cell `o1_ds`)
-    **oopses C** — `txg_sync` NULL deref in `dbuf_write` (CR2=0x18,
-    `dbuf_sync_indirect → dnode_sync → dmu_objset_sync`), identical signature
-    to the 2026-10-18 incident. **Refc isolation control (2026-10-20):** C's
-    `zpool create` + `zfs create ctlref/dtest` on a fresh **C-created** 64M
-    mirror pool **succeeds** (rc=0, ONLINE, `No known data errors`, dmesg
-    clean). Since C is production code, a C oops ⇒ unexpected input — so the
-    `o1_ds` crash is caused by the **OX pool's on-disk state** (prime
-    suspect: the D6/D7 structures C rewrites in that sync), **not** a C-fork
-    defect. See `99.06` + `scratch/parity/INCIDENT_c_txg_sync_crash_2.md`. Do
-    not re-run sync-taking C ops on a wedged module (reboot to recover).
+  - **L2 gate (C imports OX): import ✅ / create ✅ — `o1_ds` CLOSED
+    (2026-10-21), O1 COMPLETE.** `zpool import -f -d <cell> ctest2`
+    + `zpool status` **PASSES** (cell `o1_imp`, ONLINE, `errors: No known
+    data errors`, dmesg clean; the type-196 root ds with the two
+    `PER_DATASET` seed entries loads cleanly in C). The follow-on
+    `zfs create ctest2/dtest` (cell `o1_ds`) **PASSES** (rc=0, `zfs list`
+    shows `ctest2/dtest 24K`, dmesg clean; `results.tsv` 08:49:41Z). It had
+    previously oopsed C (`txg_sync` NULL deref in `dbuf_write`, CR2=0x18,
+    `dbuf.c:5411`) — root cause was an **OX on-disk defect, NOT a C-fork
+    bug** (refc control proved `zfs create` works on a C-created pool):
+    OX's sync-time "K4 hole-filling sweep" gave the pool's `$ORIGIN` head +
+    origin-snap datasets a valid `ds_bp`, while C's own pools leave them
+    **HOLE** (C obj 45/48 vs OX obj 18/19, `ds_bp_all.py`). C's `zfs create`
+    copies the origin's `ds_bp` verbatim (`dsl_dataset.c:1226`); the valid
+    bp made C open OX's data-objset MDN and hit the `dbuf_write` invariant
+    (`parent->db_data_pending == NULL`), while a HOLE bp makes C allocate a
+    fresh MDN (`dmu_objset.c:1074` reads only on `!BP_IS_HOLE`) — the
+    working path. **Fix (OX only):** `pool.rs` `origin_datasets` (head +
+    snap, rebuilt from durable records on open) exempts the two `$ORIGIN`
+    datasets from the sweep; `wire_dataset_data_root` self-guards. L4:
+    1248 green (+2 pins). Verified: fresh-pool decode ($ORIGIN HOLE, root ds
+    `ds_bp` valid → `nl=6 np=3` C-valid core), L1 pre-C diff identical to
+    the D5 baseline (7 known D6/D7 DELTAs, no regression). See `99.06` +
+    `scratch/parity/INCIDENT_c_txg_sync_crash_2.md` +
+    **`99.07_O1_ds_crash_handoff.md`** (full root-cause record +
+    resolution).
 
 ## 1. Oracle (self-contained, in-repo)
 

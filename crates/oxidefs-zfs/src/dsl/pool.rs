@@ -433,6 +433,14 @@ pub struct DslPool {
     name: String,
     /// The root dataset's dsobj (C: the pool's root `dsl_dataset_t`).
     root_dsobj: u64,
+    /// The pool's `$ORIGIN` origin datasets (the head + the origin snap) —
+    /// C's own pools carry their `ds_bp` **HOLE** (empty datasets: a C
+    /// `zfs create` copies the HOLE into the new dataset and allocates a
+    /// fresh data objset of its own, C `dmu_objset.c:1074`), so the sync's
+    /// hole-filling sweep must never wire them (O1: wiring them made a C
+    /// `zfs create` COW the origin's OX-written chain and oops in
+    /// `dbuf_write`, `module/zfs/dbuf.c:5411`).
+    origin_datasets: BTreeSet<u64>,
     /// The datasets: `dsobj → dataset` (C `dp_map`).
     datasets: BTreeMap<u64, DslDataset>,
     /// The on-disk layout (OLD name-ZAP vs NEW C-importable dir-tree);
@@ -611,6 +619,7 @@ impl DslPool {
             sb,
             name: name.to_string(),
             root_dsobj,
+            origin_datasets: BTreeSet::new(),
             datasets: BTreeMap::from([(root_dsobj, root)]),
             layout: DslLayout::Old,
             arc,
@@ -1073,6 +1082,13 @@ impl DslPool {
         // (bit 2) — NOT `DS_FLAG_INCONSISTENT` (bit 0) (which would be swept on
         // import).
         //
+        // The `$ORIGIN` head + snap carry a **HOLE `ds_bp`** (empty datasets —
+        // C's own pools carry them zero too: a C `zfs create` copies the HOLE
+        // into the new dataset and allocates a fresh data objset of its own,
+        // C `dmu_objset.c:1074`). The sync's K4 hole-filling sweep exempts
+        // them (`origin_datasets`, O1) — wiring them made a C `zfs create`
+        // COW the origin's chain and oops in `dbuf_write`.
+        //
         // The root ds is **zapified** (D5): its dnode type is
         // `DMU_OTN_ZAP_METADATA` (196, C `dsl_dataset_activate_feature` →
         // `dmu_object_zapify`, dmu_object.c:459) — NOT the plain `DSL_DATASET`
@@ -1513,10 +1529,18 @@ impl DslPool {
         };
         datasets.insert(origin_snap, snap);
 
+        // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
+        // — the sync's hole-filling sweep exempts them (see the field's
+        // doc; O1).
+        let mut origin_datasets = BTreeSet::new();
+        origin_datasets.insert(origin_head);
+        origin_datasets.insert(origin_snap);
+
         Ok(Self {
             sb,
             name: name.to_string(),
             root_dsobj: root_ds,
+            origin_datasets,
             datasets,
             layout: DslLayout::New,
             arc,
@@ -1707,10 +1731,34 @@ impl DslPool {
 
         let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
         let space_map_len = space_map_objs.len();
+        // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
+        // — recovered from the durable records so the sync's hole-filling
+        // sweep exempts them across a reopen too (O1): the root dir's
+        // `dd_origin_obj` names the origin snap (C `dsl_dir_phys_t`), and
+        // the head is the other dataset of the snap's `$ORIGIN` dir.
+        let mut origin_datasets = BTreeSet::new();
+        if layout == DslLayout::New {
+            if let Some(root_ds) = datasets.get(&root_dsobj) {
+                let snap_obj = root_ds.dd.dd_origin_obj;
+                if snap_obj != 0 {
+                    if let Some(snap_ds) = datasets.get(&snap_obj) {
+                        origin_datasets.insert(snap_obj);
+                        let origin_dir = snap_ds.ds.ds_dir_obj;
+                        for (obj, ds) in &datasets {
+                            if *obj != snap_obj && ds.ds.ds_dir_obj == origin_dir {
+                                origin_datasets.insert(*obj);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut pool = Self {
             sb,
             name: name.to_string(),
             root_dsobj,
+            origin_datasets,
             datasets,
             layout,
             arc,
@@ -2510,11 +2558,21 @@ impl DslPool {
     /// then the dataset dnode record referencing it, then (at sync) the MOS
     /// dnode array that packs that record.
     ///
+    /// The pool's `$ORIGIN` origin datasets are **refused** (O1): C's own
+    /// pools carry them with a HOLE `ds_bp` (empty datasets), and wiring
+    /// them makes a C `zfs create` COW the origin's chain and oops in
+    /// `dbuf_write` (`module/zfs/dbuf.c:5411`).
+    ///
     /// # Errors
     ///
+    /// - [`Error::InvalidArgument`] — `dsobj` is one of the pool's `$ORIGIN`
+    ///   origin datasets (its `ds_bp` must stay a HOLE);
     /// - [`Error::NoSpaceLeft`] — the vdev is too small for the root;
     /// - the mapped ZIO error on a read / write failure.
     pub fn wire_dataset_data_root(&mut self, dsobj: u64, txg: Txg) -> OxideResult<BlkPtr> {
+        if self.origin_datasets.contains(&dsobj) {
+            return Err(Error::InvalidArgument);
+        }
         let off = match self.data_root_offs.get(&dsobj).copied() {
             Some(o) => o,
             None => {
@@ -5780,11 +5838,21 @@ impl DslPool {
         // and `objset_phys_t`. The rewrite is **in place** (the recorded
         // offsets), so a stale label's `ub_rootbp` stays valid across a
         // crash.
+        //
+        // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
+        // are **exempt** (O1): C's own pools carry them with a HOLE
+        // `ds_bp` (empty datasets — a C `zfs create` copies the HOLE into
+        // the new dataset and allocates a fresh data objset of its own,
+        // C `dmu_objset.c:1074`); wiring them instead makes C COW the
+        // origin's OX-written chain on `zfs create` and oops in
+        // `dbuf_write` (`module/zfs/dbuf.c:5411`).
         if self.layout == DslLayout::New {
             let holes: Vec<u64> = self
                 .datasets
                 .iter()
-                .filter(|(_, ds)| ds.ds.ds_bp == BlkPtrRaw::ZERO)
+                .filter(|(dsobj, ds)| {
+                    ds.ds.ds_bp == BlkPtrRaw::ZERO && !self.origin_datasets.contains(dsobj)
+                })
                 .map(|(dsobj, _)| *dsobj)
                 .collect();
             for dsobj in holes {
@@ -9020,6 +9088,131 @@ mod tests {
             "the sync re-writes the C-MOS in place (a stale label's rootbp stays valid)"
         );
         assert_cmos_consistent(&mem, &pool, &new_root, &[child_dsobj]);
+    }
+
+    /// O1 root cause: the pool's `$ORIGIN` origin datasets (the head + the
+    /// origin snap) keep a HOLE `ds_bp` after the sync's K4 sweep — C's own
+    /// pools carry them zero (a C `zfs create` copies the HOLE into the new
+    /// dataset and allocates a fresh data objset of its own, C
+    /// `dmu_objset.c:1074`), while the root and user datasets take a real
+    /// `ds_bp` (the K4 `zfs list` contract). Wiring the origin datasets (the
+    /// pre-fix sweep) made a C `zfs create` COW the origin's chain and oops
+    /// in `dbuf_write` (`module/zfs/dbuf.c:5411`). Pinned in memory **and**
+    /// in the records C reads on import.
+    #[test]
+    fn sync_sweep_exempts_origin_datasets() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+
+        // A user dataset takes the sweep's real root (the K4 contract).
+        pool.create_dataset("data", TXG).expect("create the child");
+        let child_dsobj = pool.dataset_by_name("tank/data").expect("the child").dsobj;
+
+        pool.sync(TXG).expect("sync");
+
+        let root_rec = pool.dataset(pool.root_dsobj()).expect("the root dataset");
+        let snap_obj = root_rec.ds.ds_prev_snap_obj;
+        let snap_rec = pool.dataset(snap_obj).expect("the origin snap");
+        let head_obj = snap_rec.ds.ds_next_snap_obj;
+        let head_rec = pool.dataset(head_obj).expect("the origin head");
+
+        // In memory: the root + the user child carry a real `ds_bp`; the
+        // `$ORIGIN` head + snap stay HOLE (C's own pools carry them zero).
+        assert!(
+            !BlkPtr::from_raw(root_rec.ds.ds_bp).is_hole(),
+            "root ds_bp wired"
+        );
+        assert_ne!(
+            pool.dataset(child_dsobj).expect("the child").ds.ds_bp,
+            BlkPtrRaw::ZERO,
+            "the user child's ds_bp is wired at sync (K4)"
+        );
+        assert_eq!(
+            head_rec.ds.ds_bp,
+            BlkPtrRaw::ZERO,
+            "the $ORIGIN head's ds_bp stays a HOLE (C's own pools carry it zero)"
+        );
+        assert_eq!(
+            snap_rec.ds.ds_bp,
+            BlkPtrRaw::ZERO,
+            "the origin snap's ds_bp stays a HOLE (C's own pools carry it zero)"
+        );
+
+        // On disk: the durable records C's import reads carry a zero
+        // `ds_bp` in the `$ORIGIN` head/snap bonus.
+        const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64;
+        for dsobj in [head_obj, snap_obj] {
+            let off = pool
+                .sb()
+                .objset(MOS_OBJSET_ID)
+                .expect("the MOS objset")
+                .objects
+                .get(&dsobj)
+                .copied()
+                .expect("the origin record's offset");
+            let rec = pool
+                .read_record_for_pack(MOS_OBJSET_ID, dsobj, off, dsobj / SLOTS_PER_BLOCK, TXG)
+                .expect("read the origin record");
+            let ds = DslDatasetPhys::from_bytes(DnodePhys::from_bytes(&rec).bonus());
+            assert_eq!(
+                ds.ds_bp,
+                BlkPtrRaw::ZERO,
+                "the durable record {dsobj}'s ds_bp is a HOLE (C's own pools carry it zero)"
+            );
+        }
+    }
+
+    /// O1 (reopen): the `$ORIGIN` exemption survives a reopen — a second
+    /// sync must not fill the origin head/snap `ds_bp`s either (the pre-fix
+    /// sweep re-wired them on every sync, the second one after a reopen).
+    #[test]
+    fn reopen_then_sync_still_exempts_origin_datasets() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, root) = new_layout_pool(mem.clone());
+        pool.sync(TXG).expect("the first sync");
+
+        // Reopen from the label's committed root (the `Spa` import path),
+        // as `reopen_then_create_twice_does_not_clobber_cmos` does.
+        let ms_array = pool.metaslab_array_obj();
+        let root = pool
+            .last_mos_root()
+            .expect("the MOS root after the first sync");
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+        )
+        .expect("reopen the pool");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the C-MOS offsets");
+        pool.sync(TXG).expect("the second sync");
+
+        let root_rec = pool.dataset(pool.root_dsobj()).expect("the root dataset");
+        let snap_obj = root_rec.ds.ds_prev_snap_obj;
+        let snap_rec = pool.dataset(snap_obj).expect("the origin snap");
+        let head_obj = snap_rec.ds.ds_next_snap_obj;
+        let head_rec = pool.dataset(head_obj).expect("the origin head");
+
+        assert!(
+            !BlkPtr::from_raw(root_rec.ds.ds_bp).is_hole(),
+            "root ds_bp wired"
+        );
+        assert_eq!(
+            head_rec.ds.ds_bp,
+            BlkPtrRaw::ZERO,
+            "after a reopen + sync, the $ORIGIN head's ds_bp stays a HOLE"
+        );
+        assert_eq!(
+            snap_rec.ds.ds_bp,
+            BlkPtrRaw::ZERO,
+            "after a reopen + sync, the origin snap's ds_bp stays a HOLE"
+        );
     }
 
     #[test]
