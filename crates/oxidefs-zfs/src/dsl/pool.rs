@@ -7276,31 +7276,49 @@ fn open_new_layout(
         rd
     };
 
-    // The root dataset, the `$ORIGIN` head, and the origin snap (one
-    // open→read→close pass over the MOS — the C `dsl_dataset_hold_obj`
-    // restore, here over the dnode bonuses).
+    // The root dataset (one open→read→close pass over the MOS — the C
+    // `dsl_dataset_hold_obj` restore, here over the dnode bonuses).
     let mut datasets = BTreeMap::new();
-    let root_ds;
-    let root_childmap;
-    {
+    let (root_ds, root_dir_phys, root_ds_phys, root_childmap) = {
         let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
         let root_dir_phys = read_dir_bonus(&mut mos, root_dir, arc, txg, exec)?;
-        root_ds = root_dir_phys.dd_head_dataset_obj;
-        root_childmap = root_dir_phys.dd_child_dir_zapobj;
+        let root_ds = root_dir_phys.dd_head_dataset_obj;
+        let root_childmap = root_dir_phys.dd_child_dir_zapobj;
         let root_ds_phys = read_ds_bonus(&mut mos, root_ds, arc, txg, exec)?;
-        let origin_snap = root_ds_phys.ds_prev_snap_obj;
-        let origin_snap_phys = read_ds_bonus(&mut mos, origin_snap, arc, txg, exec)?;
-        let origin_head = origin_snap_phys.ds_next_snap_obj;
-        let origin_head_phys = read_ds_bonus(&mut mos, origin_head, arc, txg, exec)?;
-        let origin_dir_phys =
-            read_dir_bonus(&mut mos, origin_snap_phys.ds_dir_obj, arc, txg, exec)?;
         sb = mos.close();
-
+        (root_ds, root_dir_phys, root_ds_phys, root_childmap)
+    };
+    {
         // The root dataset (name = the pool name).
         let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, root_ds_phys.ds_guid);
         root.ds = root_ds_phys;
         root.dd = root_dir_phys;
         datasets.insert(root_ds, root);
+    }
+
+    // The `$ORIGIN` head + origin snap. C (dsl_pool.c:288): the pool's
+    // `$ORIGIN` dir is a child of the pool dir (keyed `$ORIGIN` in the
+    // root's `dd_child_dir_zapobj`); the `$ORIGIN` head is that dir's
+    // `dd_head_dataset_obj`, and the head's `ds_prev_snap_obj` is the origin
+    // snap (C `dp_origin_snap`). Deriving these from the root's *own*
+    // snapshot chain (the old way) is wrong: the root's first snapshot is a
+    // real user snapshot, and where a pool's origin dsobj equals its root's
+    // the lookup collides (the `$ORIGIN` head insert overwrites the root,
+    // dropping it from the map). Reading the `$ORIGIN` dir is C-faithful.
+    let origin_dir = {
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, root_childmap, &io)?;
+        let d = zap.lookup(b"$ORIGIN", &io)?;
+        sb = zap.close();
+        d
+    };
+    {
+        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+        let origin_dir_phys = read_dir_bonus(&mut mos, origin_dir, arc, txg, exec)?;
+        let origin_head = origin_dir_phys.dd_head_dataset_obj;
+        let origin_head_phys = read_ds_bonus(&mut mos, origin_head, arc, txg, exec)?;
+        let origin_snap = origin_head_phys.ds_prev_snap_obj;
+        let origin_snap_phys = read_ds_bonus(&mut mos, origin_snap, arc, txg, exec)?;
+        sb = mos.close();
         // The `$ORIGIN` head + origin snap (the two specials sharing the
         // `$ORIGIN` dir; pool-prefix-free names, C `dp_map` convention).
         let mut head = DslDataset::new(
