@@ -7325,6 +7325,11 @@ fn open_new_layout(
         datasets.insert(origin_snap, snap);
     }
 
+    // The root head's user snapshots (C `zfs list -t all` lists them right
+    // after the head): a snapshot has no dir-tree entry (it is not in
+    // `dd_child_dir_zapobj`), only the head's `ds_snapnames_zapobj` names it.
+    sb = materialize_snaps(sb, root_ds, &name, &mut datasets, arc, exec, txg)?;
+
     // Walk the root dir's child map for the user datasets (the `$MOS` /
     // `$ORIGIN` / `$FREE` specials are skipped — the head/snap are above).
     let children = {
@@ -7385,6 +7390,11 @@ fn walk_new_dir(
     ds.dd = dir_phys;
     datasets.insert(head, ds);
 
+    // The head's snapshots (C `dsl_dataset_snapmap`): named in the head's
+    // `ds_snapnames_zapobj`, listed by C `zfs list -t all` right after the
+    // head (a snapshot has no dir-tree entry of its own).
+    sb = materialize_snaps(sb, head, full_name, datasets, arc, exec, txg)?;
+
     // Recurse into the child map (every child is a user dataset here).
     let children = {
         let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, childmap, &io)?;
@@ -7407,6 +7417,72 @@ fn walk_new_dir(
             exec,
             txg,
         )?;
+    }
+    Ok(sb)
+}
+
+/// Materialize one head's snapshots (C `dsl_dataset_snapmap`): read the
+/// head's `ds_snapnames_zapobj` ZAP (`tag → snapshot dsobj`), read each
+/// snapshot's ds + dir bonus records, and insert the map entry as
+/// `{head_name}@{tag}` (the `DslPool::snapshot` convention). The head's
+/// `snapnames` (`dsl_dataset_snap_lookup`) is filled from the same ZAP.
+fn materialize_snaps(
+    mut sb: DmuSuperblock,
+    head_dsobj: u64,
+    head_name: &str,
+    datasets: &mut BTreeMap<u64, DslDataset>,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+) -> OxideResult<DmuSuperblock> {
+    let snapmap_obj = datasets
+        .get(&head_dsobj)
+        .map(|d| d.ds.ds_snapnames_zapobj)
+        .unwrap_or(0);
+    if snapmap_obj == 0 {
+        return Ok(sb);
+    }
+    let io = ZapIo::new(txg, arc, exec);
+    let snaps = {
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, snapmap_obj, &io)?;
+        let mut cursor = zap.cursor_init(&io)?;
+        let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        while let Some(attr) = cursor.next() {
+            entries.push((attr.name, attr.value));
+        }
+        sb = zap.close();
+        entries
+    };
+    if snaps.is_empty() {
+        return Ok(sb);
+    }
+    let mut new_snaps: Vec<(String, u64, DslDataset)> = Vec::new();
+    {
+        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+        for (tag, snap_obj) in snaps {
+            let tag = core::str::from_utf8(&tag).map_err(|_| Error::Corrupt)?;
+            let snap_phys = read_ds_bonus(&mut mos, snap_obj, arc, txg, exec)?;
+            let snap_dir = read_dir_bonus(&mut mos, snap_phys.ds_dir_obj, arc, txg, exec)?;
+            let mut snap = DslDataset::new(
+                snap_obj,
+                format!("{head_name}@{tag}"),
+                0,
+                txg,
+                snap_phys.ds_guid,
+            );
+            snap.ds = snap_phys;
+            snap.dd = snap_dir;
+            new_snaps.push((tag.to_string(), snap_obj, snap));
+        }
+        sb = mos.close();
+    }
+    if let Some(head) = datasets.get_mut(&head_dsobj) {
+        for (tag, snap_obj, _) in &new_snaps {
+            head.snapnames.insert(tag.clone(), *snap_obj);
+        }
+    }
+    for (_tag, snap_obj, snap) in new_snaps {
+        datasets.insert(snap_obj, snap);
     }
     Ok(sb)
 }
@@ -12045,12 +12121,13 @@ mod tests {
 
         // The snapshot: its own record's charge under `DD_USED_HEAD`, zero
         // referenced (all shared with the head), the chain link at the
-        // head's (empty) position.
+        // head's (empty) position. (`prop_used()` on a snapshot follows C
+        // `dsl_get_used` — `ds_unique_bytes`, which is 0 here — so the
+        // accounting is asserted on the dir record directly.)
         let snap = pool.dataset(s1).expect("the snapshot");
         assert_eq!(snap.name, "tank/a@s1");
         assert_eq!(
-            snap.prop_used(),
-            DSL_DATASET_SPACE,
+            snap.dd.dd_used_bytes, DSL_DATASET_SPACE,
             "the snapshot's own record"
         );
         assert_eq!(

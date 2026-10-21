@@ -566,10 +566,16 @@ impl DslDataset {
         self.dd.dd_used_breakdown[DD_USED_CHILD]
     }
 
-    /// `used` — the head dir's used space (C `dd_used_bytes`).
+    /// `used` — C `dsl_get_used` (dsl_dataset.c:2561): a snapshot reports
+    /// `ds_unique_bytes` (NOT `dd_used`), everything else the head dir's
+    /// used space (`dd_used_bytes`).
     #[must_use]
-    pub const fn prop_used(&self) -> u64 {
-        self.dd.dd_used_bytes
+    pub fn prop_used(&self) -> u64 {
+        if self.name.contains('@') {
+            self.ds.ds_unique_bytes
+        } else {
+            self.dd.dd_used_bytes
+        }
     }
 
     /// `refer` — the dataset's referenced bytes (C `ds_referenced_bytes`).
