@@ -209,9 +209,13 @@ pub fn run(
             return Ok(());
         }
         if !rows.is_empty() {
-            // C `zfs list` lists in name order.
-            let mut rows = rows;
-            rows.sort_by(|a, b| a.name.cmp(&b.name));
+            // C `zfs list` lists in `zfs_iter_children_v2` order (the engine's
+            // `c_list_order`): each head, then its snapshots, then its children
+            // (recursed) — **not** name order. A plain name sort puts a head's
+            // children before its snapshots (`'/'` 0x2F < `'@'` 0x40), so a pool
+            // root's snapshot (`d5probe@snap`) would render after `d5probe/data`
+            // — the opposite of C. The engine already emits C order, so it is
+            // rendered as-is (pools are still processed in name order).
             if json {
                 let list: Vec<serde_json::Value> = rows
                     .iter()

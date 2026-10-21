@@ -40,7 +40,7 @@ use oxidefs_kernel::sync::Arc;
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_nvpair::Nvlist;
-use oxidefs_zfs::dsl::POOL_SCAN_SCRUB;
+use oxidefs_zfs::dsl::{DslDataset, POOL_SCAN_SCRUB};
 use oxidefs_zfs::io::ZioError;
 use oxidefs_zfs::spa::Spa;
 use oxidefs_zfs::vdev::label::{
@@ -54,7 +54,7 @@ use oxidefs_zfs::vdev::{ashift_candidates, VdevKind};
 /// device label, plus the raw [`Uberblock`] fields it contains.
 pub use oxidefs_zfs::vdev::label::{LabelInfo, Uberblock};
 
-use super::engine::{display_mountpoint, hidden_dataset_name, DatasetRow};
+use super::engine::{c_list_order, display_mountpoint, hidden_dataset_name, DatasetRow};
 
 use serde::{Deserialize, Serialize};
 
@@ -1156,11 +1156,24 @@ pub fn spa_export_pool(root: &Path, name: &str, force: bool) -> OxideResult<()> 
 #[must_use]
 pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
     let pool_name = pool.name.clone();
-    pool.spa
+    let by_name: BTreeMap<&str, &DslDataset> = pool
+        .spa
         .datasets()
         .values()
         .filter(|ds| !hidden_dataset_name(&ds.name) && (include_snaps || !ds.name.contains('@')))
+        .map(|ds| (ds.name.as_str(), ds))
+        .collect();
+    let root = by_name
+        .keys()
+        .find(|n| !n.contains('/'))
+        .copied()
+        .unwrap_or(pool_name.as_str());
+    let mut ordered = Vec::new();
+    c_list_order(&by_name, root, &mut ordered);
+    ordered
+        .iter()
         .map(|ds| {
+            let ds = *ds;
             let is_snap = ds.name.contains('@');
             DatasetRow {
                 name: ds.name.clone(),
@@ -1710,6 +1723,35 @@ mod tests {
             .map(|(o, _)| *o)
             .expect("the root dataset");
         assert_eq!(row.available, pool.spa.dataset_available(root_dsobj));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// C `zfs list` order (`zfs_iter_children_v2`, C `zfs-2.4.4`): each
+    /// head, then its snapshots (snapname order), then its children (name
+    /// order, recursed) — **not** name order (a name sort puts a head's
+    /// children before its snapshots: `'/'` 0x2F < `'@'` 0x40, so a pool
+    /// root's snapshot would render after its first child — the opposite of
+    /// C, as d5probe exposed).
+    #[test]
+    fn list_rows_follow_c_order_head_snaps_children() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        let mut pool = SpaPool::create(&root, "spapool", &[dev]).unwrap();
+        pool.spa.create_dataset("data").unwrap();
+        let txg = oxidefs_core::Txg::from_u64(pool.spa.txg.lock().ensure_open_txg());
+        pool.spa.dsl_mut().snapshot("spapool", "s1", txg).unwrap();
+        pool.spa
+            .dsl_mut()
+            .snapshot("spapool/data", "s2", txg)
+            .unwrap();
+
+        let rows = dataset_rows(&pool, true);
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["spapool", "spapool@s1", "spapool/data", "spapool/data@s2"]
+        );
 
         fs::remove_dir_all(&root).ok();
     }

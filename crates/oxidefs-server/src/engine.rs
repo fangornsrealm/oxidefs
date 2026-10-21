@@ -1840,19 +1840,76 @@ pub fn hidden_dataset_name(name: &str) -> bool {
     name.contains('$') || name.contains('%')
 }
 
-/// The `zfs list` cells for every dataset in the pool (dsobj order),
-/// with the dataset's own `available` space per row (C `dsl_get_available`:
-/// the dir walk up the parent chain, the `refreservation` headroom, and the
-/// `refquota` cap — a reservation hold shows up as less available). Snapshot
-/// rows carry their own zeros for `usedsnap` / `usedrefreserv` (C renders
-/// them as `-`; the CLI decides the cell from the row's type).
+/// The C `zfs list` row order (libzfs_iter.c:502 `zfs_iter_children_v2`):
+/// each head, then its snapshots (by snapname), then its children (by name,
+/// recursed into each). A head's snapshots are named `head@tag` and its
+/// children `head/seg`. Neither the `dp_map` (dsobj) order nor a plain
+/// name-sorted list reproduces it: C emits a head's snapshots *before* its
+/// children, and `'@'` (0x40) sorts after `'/'` (0x2F), so a name-sorted
+/// list puts children first (wrong). The walk is therefore derived from the
+/// dataset names.
+///
+/// `by_name` is the caller's visible set (hidden datasets already excluded);
+/// `root` is the pool-root name the walk starts from (C `zfs list` walks
+/// from the named dataset, the pool root for `zfs list -r -t all <pool>`).
+pub fn c_list_order<'a>(
+    by_name: &BTreeMap<&'a str, &'a DslDataset>,
+    root: &str,
+    out: &mut Vec<&'a DslDataset>,
+) {
+    if let Some(ds) = by_name.get(root) {
+        out.push(ds);
+    }
+    // The head's snapshots (the `head@`-prefixed names are already in snapname
+    // order in the name-keyed map).
+    let top = '\u{10FFFF}';
+    let (snap_lo, snap_hi) = (format!("{root}@"), format!("{root}@{top}"));
+    for (_, ds) in by_name.range(snap_lo.as_str()..=snap_hi.as_str()) {
+        out.push(ds);
+    }
+    // The head's children (exactly one extra path segment, by name), each
+    // recursed. A grandchild (`head/a/b`) belongs to its own head (`head/a`)
+    // and is skipped here, and so is a child's *snapshot* (`head/a@tag`) —
+    // it is emitted by `head/a`'s own recursion (without the `'@'` skip the
+    // parent would emit it twice).
+    let (child_lo, child_hi) = (format!("{root}/"), format!("{root}/{top}"));
+    for (n, _) in by_name.range(child_lo.as_str()..=child_hi.as_str()) {
+        let seg = &n[root.len() + 1..];
+        if seg.contains('/') || seg.contains('@') {
+            continue;
+        }
+        c_list_order(by_name, n, out);
+    }
+}
+
+/// The `zfs list` cells for every dataset in the pool (C order, see
+/// [`c_list_order`]), with the dataset's own `available` space per row (C
+/// `dsl_get_available`: the dir walk up the parent chain, the `refreservation`
+/// headroom, and the `refquota` cap — a reservation hold shows up as less
+/// available). Snapshot rows carry their own zeros for `usedsnap` /
+/// `usedrefreserv` (C renders them as `-`; the CLI decides the cell from the
+/// row's type).
 #[must_use]
 pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
     let pool_name = pool.name.clone();
-    pool.pool
+    let by_name: BTreeMap<&str, &DslDataset> = pool
+        .pool
         .datasets()
         .values()
+        .filter(|ds| !hidden_dataset_name(&ds.name))
+        .map(|ds| (ds.name.as_str(), ds))
+        .collect();
+    let root = by_name
+        .keys()
+        .find(|n| !n.contains('/'))
+        .copied()
+        .unwrap_or(pool_name.as_str());
+    let mut ordered = Vec::new();
+    c_list_order(&by_name, root, &mut ordered);
+    ordered
+        .iter()
         .map(|ds| {
+            let ds = *ds;
             let is_snap = ds.name.contains('@');
             DatasetRow {
                 name: ds.name.clone(),
@@ -2733,6 +2790,35 @@ mod tests {
         assert_eq!(disk.origin, "-");
         // The volume reserved its full size up front (referenced == size).
         assert!(disk.referenced >= (1 << 20));
+    }
+
+    /// C `zfs list` order (`zfs_iter_children_v2`, C `zfs-2.4.4`): each
+    /// head, then its snapshots (snapname order), then its children (name
+    /// order, recursed) — **not** name order (a name sort puts a head's
+    /// children before its snapshots: `'/'` 0x2F < `'@'` 0x40, so a pool
+    /// root's snapshot would render after its first child — the opposite of
+    /// C, as d5probe exposed).
+    #[test]
+    fn list_rows_follow_c_order_head_snaps_children() {
+        let root = temp_root("eng_pool_list_order");
+        let root = root.path();
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        pool.create_dataset("data", TXG).expect("create data");
+        pool.create_dataset("data/deep", TXG).expect("create deep");
+        pool.snapshot("tank", "s1", TXG).expect("snap root");
+        pool.snapshot("tank/data", "s2", TXG).expect("snap data");
+
+        let rows = dataset_rows(&pool);
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            [
+                "tank",
+                "tank@s1",
+                "tank/data",
+                "tank/data@s2",
+                "tank/data/deep"
+            ]
+        );
     }
 
     /// A volume write is durable across a pool reopen: 4 KiB at offset 0,

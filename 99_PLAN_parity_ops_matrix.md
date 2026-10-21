@@ -20,7 +20,7 @@
   (`scratch/parity/ops/o1_zpool_create.md`) — C's O1 object-creation sequence
   pinned with `file:line`, and the 22 L1 DELTAs clustered D1–D8 with status.
   **O2 table ✅** (`scratch/parity/ops/o2_zpool_import.md`, D1–D10, L3
-  15/15); **O3 table ✅** (`scratch/parity/ops/o3_status_get.md`, D1–D5, all
+  15/15); **O3 table ✅** (`scratch/parity/ops/o3_status_get.md`, D1–D6, all
   three read cells byte-identical); **O4 table ✅ Phase 1**
   (`scratch/parity/ops/o4_zfs_create.md`, D1–D8, oracle + deltas pinned;
   Phase 2 code work pending); **O5–O12 tables: ❌ not started.** Feature + tunable inventories
@@ -38,11 +38,15 @@
   (pool name) is a harness fix — **import syntax** is `-d <dir>` in this
   fork (not a positional image path; `matrix.sh` fixed). **O2 ✅ complete**
   (L3 15/15; D9 FEAT_DISABLED + D10 `mirror-<id>` rendering deltas closed;
-  D4/D5 accepted leniencies pinned). **O3 ✅ complete** (all three read cells
+  - **D4/D5 accepted leniencies pinned). **O3 ✅ complete** (all three read cells
   byte-identical on `ctest2`; D3 `zfs list AVAIL` closed to the slop-adjusted
   `dsl_get_available`, D4 `zfs list MOUNTPOINT` closed to the `"/"` default →
-  `dsl_get_mountpoint`; D5 `zfs get` dataset open-gap tracked as a follow-up
-  op). **O4 Phase 1 ✅** (oracle + D1–D8 delta surface pinned: D1/D5/D8/D4
+  `dsl_get_mountpoint`, D6 `zfs list` row order closed to
+  `zfs_iter_children_v2` (head → snapshots → children, recursed) + the
+  `$ORIGIN` import bug closed (derived from the `$ORIGIN` dir per
+  `dsl_pool.c:288`, not the root's snapshot chain — the root row was being
+  overwritten where origin dsobj == root dsobj); D5 `zfs get` dataset
+  open-gap tracked as a follow-up op). **O4 Phase 1 ✅** (oracle + D1–D8 delta surface pinned: D1/D5/D8/D4
   already ✅; open = D2 `ds_creation_time`, D3 fsid/guid, D6 fs/ss-count +
   delegation, D7 L0 prop-default table [largest]; L2 gate already PASSES).
   **O5–O12: not started.**
@@ -247,23 +251,39 @@ done) and **Deferred** (after the core green bar).
   `status <ox-pool>`, `get -p all` both CLIs), L1 (bonus used-space fields —
   already partially pinned).
 - **Status (2026-10-21):** decision table
-  `scratch/parity/ops/o3_status_get.md` (D1–D5). **All three read cells ✅
-  green** on the C-imported pool `ctest2`, each byte-identical to C
-  (`opool status`, `opool get -p all`, and — new — `ofs list ctest2`
-  = `ctest2 123K 23.9M 24K /ctest2`, 0-byte diff). D1 `zpool status` +
-  D2 `zpool get -p all` inherited from O2 (D9/D10 closed there). Two real
+  `scratch/parity/ops/o3_status_get.md` (D1–D6). **All read cells ✅ green**
+  on the C-imported pools `ctest2` + `d5probe`, each byte-identical to C
+  (`opool status`, `opool get -p all`, and — new — `ofs list` on both pools,
+  0-byte diff vs live `zfs list -r -t all`). D1 `zpool status` +
+  D2 `zpool get -p all` inherited from O2 (D9/D10 closed there). Three real
   `zfs list` deltas **closed**: **D3 AVAIL** (was raw free / the write-gate
   `space_available()`; now the slop-adjusted `dsl_get_available` =
   `free − slop`, C `dsl_dataset.c:2656`/`dsl_pool.c:917`/`spa_misc.c:1968`;
   OX `DslPool::dataset_available` `dsl/pool.rs:6174` → `Spa::dataset_available`
-  `spa/mod.rs:2888` → `dataset_rows` `spa_engine.rs:~1171`) and **D4
-  MOUNTPOINT** (prop default `legacy` → `"/"`, C `zfs_prop.c:583` +
-  `dsl_get_mountpoint` `dsl_dataset.c:2729` → `/<pool>`; `dsl/prop.rs:277`).
-  L4 pin `list_rows_avail_is_slop_adjusted_and_root_mountpoint_is_pool_path`
-  (`spa_engine.rs:1679`). Residual: **D5** `zfs get` dataset open-gap on the
+  `spa/mod.rs:2888` → `dataset_rows` `spa_engine.rs:~1171`), **D4 MOUNTPOINT**
+  (prop default `legacy` → `"/"`, C `zfs_prop.c:583` +
+  `dsl_get_mountpoint` `dsl_dataset.c:2729` → `/<pool>`; `dsl/prop.rs:277`),
+  and **D6 row order** (was dsobj / name order; now `zfs_iter_children_v2`
+  `libzfs_iter.c:502` — head → its snapshots (snapname) → its children
+  (name, recursed); C's `zfs list` is *not* name-sorted: `'/'` 0x2F < `'@'`
+  0x40, so a name sort puts a head's children before its snapshots — wrong
+  for a pool-root snapshot, as `d5probe@snap` exposed). OX: shared
+  `c_list_order` `engine.rs:~1843` (used by **both** `dataset_rows` paths,
+  `engine.rs` + `spa_engine.rs:~1157`); CLI name re-sort removed
+  (`commands/ofs/src/list.rs`). **Plus the `$ORIGIN` import bug** (root row
+  dropped where origin dsobj == root dsobj — the `$ORIGIN` head insert
+  overwrote the root): now derived from the `$ORIGIN` dir in the root's
+  `dd_child_dir_zapobj`, C `dsl_pool.c:288` (`open_new_layout`
+  `dsl/pool.rs:~7295`). L4 pins
+  `list_rows_avail_is_slop_adjusted_and_root_mountpoint_is_pool_path`
+  (`spa_engine.rs`) + `list_rows_follow_c_order_head_snaps_children`
+  (both `engine.rs` and `spa_engine.rs`). Deferred O3: `list -s` sort,
+  `get all` user-prop order, volume TYPE hardening (C keys off the data
+  objset `os_type == DMU_OST_ZVOL`, `zcp_get.c:56`; OX uses the
+  refreservation proxy). Residual: **D5** `zfs get` dataset open-gap on the
   SPA pool — a follow-up op, *not* an O3 `zfs list` delta. Tests:
-  `oxidefs-zfs --lib` 1252, `oxidefs-server` 137, `oxidefs-user` 35,
-  `opool --bins` 36.
+  `oxidefs-zfs --lib` 1252, `oxidefs-server` 139 (+2 order pins),
+  `oxidefs-user` 35, `opool --bins` 36.
 
 ### O4 `zfs create` (dataset) — Core, **the oops gate**
 
