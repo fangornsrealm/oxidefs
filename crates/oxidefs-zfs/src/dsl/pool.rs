@@ -95,7 +95,10 @@ use super::abi::{
 };
 use super::dataset::{DslDataset, DSL_DATASET_SPACE};
 use super::feature::{POOL_FEATURES, POOL_FEATURE_ENABLED_TXG};
-use super::prop::DslPropValue;
+use super::prop::{
+    prop_desc, DslPropKind, DslPropSource, DslPropValue, DslProps, HAS_RECVD, INHERIT_SUFFIX,
+    RECVD_SUFFIX,
+};
 use super::synctask::SyncJob;
 use super::userhold::{busy_message, user_hold_check};
 
@@ -7271,6 +7274,77 @@ fn open_old_layout(
     Ok((datasets, root_dsobj))
 }
 
+/// Fold one C props-ZAP entry into [`DslProps`] (the C
+/// `dsl_prop_get_ds_impl` ZAP layout): the local `<name>` record, the
+/// received `<name>$recvd` record, the explicit-inherit marker
+/// `<name>$inherit` (C stores a throwaway 0 value — `zap_update(…, 8, 1,
+/// &dummy)`), the `$hasrecvd` sentinel, and the user properties (a C pool
+/// may carry entries for properties the MVP registry does not know — C
+/// gates on its own 81-property table, not this one).
+fn c_props_zap_entry(props: &mut DslProps, name: &str, value: &[u8]) -> OxideResult<()> {
+    if name == HAS_RECVD {
+        props.set_hasrecvd();
+        return Ok(());
+    }
+    if name.strip_suffix(INHERIT_SUFFIX).is_some() {
+        props.insert_record(name, DslPropValue::Int(0), DslPropSource::Inherited);
+        return Ok(());
+    }
+    let (base, source) = match name.strip_suffix(RECVD_SUFFIX) {
+        Some(base) => (base, DslPropSource::Received),
+        None => (name, DslPropSource::Local),
+    };
+    let value = c_props_zap_value(base, value)?;
+    props.insert_record(name, value, source);
+    Ok(())
+}
+
+/// A C props-ZAP value for property `base`: a registry integer property
+/// keeps its 8-byte little-endian value, and so does an unknown 8-byte
+/// value (C's integer properties outside the MVP registry — `canmount`,
+/// `atime`, … — are stored as 8-byte integers); everything else is the raw
+/// byte string.
+fn c_props_zap_value(base: &str, value: &[u8]) -> OxideResult<DslPropValue> {
+    let is_int = match prop_desc(base) {
+        Some(d) if d.kind == DslPropKind::Int => true,
+        None => value.len() == 8,
+        _ => false,
+    };
+    if is_int {
+        let b: [u8; 8] = value.try_into().map_err(|_| Error::Corrupt)?;
+        return Ok(DslPropValue::Int(u64::from_le_bytes(b)));
+    }
+    String::from_utf8(value.to_vec())
+        .map(DslPropValue::Str)
+        .map_err(|_| Error::Corrupt)
+}
+
+/// Load a dataset's C props ZAP into [`DslProps`] (the C
+/// `dsl_dataset_hold_obj` property restore: the head's
+/// `dd->dd_props_zapobj`, a snapshot's `ds->ds_props_obj`). A `0` object
+/// id is an empty map (C: no props ZAP → every property at its default).
+fn load_dataset_props_zap(
+    sb: DmuSuperblock,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    zapobj: u64,
+) -> OxideResult<(DmuSuperblock, DslProps)> {
+    let mut props = DslProps::new();
+    if zapobj == 0 {
+        return Ok((sb, props));
+    }
+    let io = ZapIo::new(txg, arc, exec);
+    let mut zap = Zap::open(sb, MOS_OBJSET_ID, zapobj, &io)?;
+    let mut cursor = zap.cursor_init(&io)?;
+    while let Some(attr) = cursor.next() {
+        let name = core::str::from_utf8(&attr.name).map_err(|_| Error::Corrupt)?;
+        c_props_zap_entry(&mut props, name, &attr.value_bytes)?;
+    }
+    let sb = zap.close();
+    Ok((sb, props))
+}
+
 /// Reconstruct a pool from the NEW C-importable dir-tree layout (K2a Step 2):
 /// the root dataset (from the root dir's head), the `$ORIGIN` head + origin
 /// snap (from the root's `prev_snap` chain), and every user dataset (walked
@@ -7314,11 +7388,22 @@ fn open_new_layout(
         (root_ds, root_dir_phys, root_ds_phys, root_childmap)
     };
     {
-        // The root dataset (name = the pool name).
+        // The root dataset (name = the pool name). Its props come from the
+        // dir's props ZAP (C `dsl_prop_get_ds` for a head dataset — the
+        // pool's zpool properties live in the same ZAP, C
+        // `dsl_pool_get_prop` → `dp_root_dir`'s props).
+        let props_zapobj = root_dir_phys.dd_props_zapobj;
         let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, root_ds_phys.ds_guid);
         root.ds = root_ds_phys;
         root.dd = root_dir_phys;
+        let (loaded_sb, props) =
+            load_dataset_props_zap(sb, arc, exec, txg, props_zapobj).map_err(|e| {
+                crate::p07ab!("P07AB_OINL load props (root) failed: {e:?}");
+                e
+            })?;
+        root.props = props;
         datasets.insert(root_ds, root);
+        sb = loaded_sb;
     }
 
     // The `$ORIGIN` head + origin snap. C (dsl_pool.c:288): the pool's
@@ -7352,6 +7437,14 @@ fn open_new_layout(
         sb = mos.close();
         // The `$ORIGIN` head + origin snap (the two specials sharing the
         // `$ORIGIN` dir; pool-prefix-free names, C `dp_map` convention).
+        // Their props: the head's from the `$ORIGIN` dir's props ZAP, the
+        // snap's from its `ds_props_obj` (C: snapshot props live in the
+        // dataset record, not the dir's).
+        let (loaded_sb, head_props) =
+            load_dataset_props_zap(sb, arc, exec, txg, origin_dir_phys.dd_props_zapobj)?;
+        let (loaded_sb, snap_props) =
+            load_dataset_props_zap(loaded_sb, arc, exec, txg, origin_snap_phys.ds_props_obj)?;
+        sb = loaded_sb;
         let mut head = DslDataset::new(
             origin_head,
             "$ORIGIN".to_string(),
@@ -7361,6 +7454,7 @@ fn open_new_layout(
         );
         head.ds = origin_head_phys;
         head.dd = origin_dir_phys;
+        head.props = head_props;
         datasets.insert(origin_head, head);
         let mut snap = DslDataset::new(
             origin_snap,
@@ -7371,6 +7465,7 @@ fn open_new_layout(
         );
         snap.ds = origin_snap_phys;
         snap.dd = origin_dir_phys;
+        snap.props = snap_props;
         datasets.insert(origin_snap, snap);
     }
 
@@ -7444,9 +7539,20 @@ fn walk_new_dir(
         sb = mos.close();
         (head, ds_phys, dir_phys, childmap)
     };
+    let props_zapobj = dir_phys.dd_props_zapobj;
     let mut ds = DslDataset::new(head, full_name.to_string(), 0, txg, ds_phys.ds_guid);
     ds.ds = ds_phys;
     ds.dd = dir_phys;
+    // The head's props (C `dsl_dataset_hold_obj` loading the props ZAP —
+    // the `mountpoint` / `refquota` / `refreservation` records a C pool
+    // carries; the empty-ZAP case stays at every default).
+    let (loaded_sb, props) =
+        load_dataset_props_zap(sb, arc, exec, txg, props_zapobj).map_err(|e| {
+            crate::p07ab!("P07AB_WND load props ({full_name}) failed: {e:?}");
+            e
+        })?;
+    sb = loaded_sb;
+    ds.props = props;
     datasets.insert(head, ds);
 
     // The head's snapshots (C `dsl_dataset_snapmap`): named in the head's
@@ -7552,7 +7658,16 @@ fn materialize_snaps(
             head.snapnames.insert(tag.clone(), *snap_obj);
         }
     }
-    for (_tag, snap_obj, snap) in new_snaps {
+    for (_tag, snap_obj, mut snap) in new_snaps {
+        // The snap's own props (C: snapshots carry theirs in `ds_props_obj`,
+        // not the head's dir props ZAP).
+        let (loaded_sb, props) = load_dataset_props_zap(sb, arc, exec, txg, snap.ds.ds_props_obj)
+            .map_err(|e| {
+            crate::p07ab!("P07AB_MATSNAPS load props ({head_name}) failed: {e:?}");
+            e
+        })?;
+        sb = loaded_sb;
+        snap.props = props;
         datasets.insert(snap_obj, snap);
     }
     Ok(sb)
@@ -9159,10 +9274,17 @@ mod tests {
     /// durable superblock, the crash-consistent order), returning the pool
     /// and the last-assembled MOS root.
     fn new_layout_pool(mem: Arc<Mutex<Vec<u8>>>) -> (DslPool, BlkPtr) {
+        new_layout_pool_of(mem, VDEV)
+    }
+
+    /// `new_layout_pool` with an explicit device size (the `8 MiB` `VDEV`
+    /// is too small to leave free AVAIL after the pool's own metadata, so
+    /// the `refquota`-cap test uses a larger pool where the cap is binding).
+    fn new_layout_pool_of(mem: Arc<Mutex<Vec<u8>>>, size: u64) -> (DslPool, BlkPtr) {
         let mut pool = DslPool::create_with_config(
             "tank",
             &[1, 2, 3, 4],
-            VDEV,
+            size,
             ASHIFT,
             None,
             &test_zaps(),
@@ -10859,6 +10981,153 @@ mod tests {
             ])
         );
         assert!(pool.root_dsobj > 0, "the root dataset is found");
+    }
+
+    // -- C props-ZAP load (C `dsl_dataset_hold_obj` property restore) ------
+    //
+    // C keeps `mountpoint` / `refquota` / `refreservation` / `quota` / … in the
+    // dataset's props ZAP (`dsl_dataset.c:688` → `dsl_prop_get_ds`), not in the
+    // ds/dd bonuses. The import must load that ZAP into `DslDataset::props` —
+    // this pins the `mountpoint` value, the `refquota` AVAIL cap, the
+    // `$hasrecvd` sentinel, and the `Local` / `Received` / `Inherited` source
+    // resolution that a C `zfs get` / `zfs list` reads.
+
+    #[test]
+    fn c_props_zap_loads_mountpoint_refquota_and_sources() {
+        // The `8 MiB` `VDEV` leaves no free AVAIL after the pool's own
+        // metadata (base ≈ size/2 < accounted used), so the `refquota` cap
+        // would be trivially satisfied. A `64 MiB` pool leaves plenty of
+        // headroom, making the cap genuinely binding.
+        const BIG_VDEV: u64 = 64 << 20;
+        let mem = Arc::new(Mutex::new(vec![0u8; BIG_VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool_of(mem.clone(), BIG_VDEV);
+        pool.sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+
+        // `data` carries the props; `data/child` only inherits; `norefcap` is
+        // the AVAIL baseline (no `refquota`).
+        pool.create_dataset("data", TXG)
+            .expect("create the dataset");
+        pool.create_dataset("data/child", TXG)
+            .expect("create the child");
+        pool.create_dataset("norefcap", TXG)
+            .expect("create the baseline");
+        let data_dsobj = pool
+            .dataset_by_name("tank/data")
+            .expect("the dataset")
+            .dsobj;
+
+        // A NEW-layout dataset allocates an (empty) props ZAP; write C-style
+        // entries into it through the pool's ARC / executor (so the sync
+        // below flushes them durably) — the shape C's `dsl_dataset_hold_obj`
+        // restores on a `zpool import`.
+        let props_zapobj = pool
+            .dataset(data_dsobj)
+            .expect("the dataset")
+            .dd
+            .dd_props_zapobj;
+        assert_ne!(
+            props_zapobj, 0,
+            "a NEW-layout dataset allocates a props ZAP"
+        );
+        let refquota: u64 = 1u64 << 20; // 1 MiB — comfortably below the pool's free space
+        pool.sb = {
+            let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+            let mut zap =
+                Zap::open(pool.sb.clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open");
+            // A local `mountpoint` (byte string, C's string-prop shape).
+            zap.update_raw(b"mountpoint", b"/mnt/data", 1, 9, &io)
+                .expect("local mountpoint");
+            // `refquota` (8-byte LE int, C's integer-prop shape).
+            zap.update_raw(b"refquota", &refquota.to_le_bytes(), 8, 1, &io)
+                .expect("refquota");
+            // A received `quota` (no local quota → the received value is effective).
+            zap.update_raw(b"quota$recvd", &(8u64 << 20).to_le_bytes(), 8, 1, &io)
+                .expect("received quota");
+            // The `$hasrecvd` sentinel (a throwaway 8-byte 0, C `zfs receive`).
+            zap.update_raw(b"$hasrecvd", &[0u8; 8], 8, 1, &io)
+                .expect("$hasrecvd");
+            zap.close()
+        };
+        pool.sync(TXG).expect("sync (persist the props ZAP)");
+        let new_root = pool.last_mos_root().expect("a refreshed MOS root");
+
+        // The re-import (C `zpool import` + `zfs list`): the props ZAP is
+        // loaded into the datasets' `DslProps` (C `dsl_dataset_hold_obj`).
+        let exec2 = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let pool2 = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec2,
+            TXG,
+            new_root,
+            BIG_VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+        )
+        .expect("open_from_c_root");
+
+        let data_dsobj = pool2
+            .dataset_by_name("tank/data")
+            .expect("the dataset")
+            .dsobj;
+        let child_dsobj = pool2
+            .dataset_by_name("tank/data/child")
+            .expect("the child")
+            .dsobj;
+        let base_dsobj = pool2
+            .dataset_by_name("tank/norefcap")
+            .expect("the baseline")
+            .dsobj;
+        let data = pool2.dataset(data_dsobj).expect("the dataset");
+
+        // (1) The local `mountpoint` (byte string) loaded from the ZAP.
+        assert_eq!(
+            data.props.get("mountpoint"),
+            Ok(DslPropValue::Str("/mnt/data".to_string()))
+        );
+        // (2) `refquota` loaded as an integer.
+        assert_eq!(data.props.get_integer("refquota"), Ok(refquota));
+        // (3) The `$hasrecvd` sentinel is recognized (the dataset "has received").
+        assert!(data.props.hasrecvd(), "the $hasrecvd sentinel is set");
+
+        // (4) `refquota` caps the AVAIL (C `dsl_get_available`: `min(dir,
+        // refquota - referenced)`); the baseline (no `refquota`) is strictly
+        // higher, so the cap is binding.
+        let capped = pool2.dataset_available(data_dsobj);
+        let baseline = pool2.dataset_available(base_dsobj);
+        assert!(
+            capped <= refquota,
+            "refquota caps the AVAIL (capped {capped} <= refquota {refquota})"
+        );
+        assert!(
+            capped < baseline,
+            "the refquota cap is binding (capped {capped} < baseline {baseline})"
+        );
+
+        // (5) Source resolution (C `dsl_prop_get_ds` / `dsl_prop_get_dd`):
+        //     - `Local`: the target's own `mountpoint` record.
+        let (value, source, origin) =
+            crate::dsl::prop::prop_resolve_chain(&pool2, data_dsobj, "mountpoint")
+                .expect("mountpoint");
+        assert_eq!(value, DslPropValue::Str("/mnt/data".to_string()));
+        assert_eq!(source, DslPropSource::Local);
+        assert_eq!(origin, None);
+        //     - `Received`: no local `quota`, a `quota$recvd` record.
+        let (value, source, origin) =
+            crate::dsl::prop::prop_resolve_chain(&pool2, data_dsobj, "quota").expect("quota");
+        assert_eq!(value, DslPropValue::Int(8u64 << 20));
+        assert_eq!(source, DslPropSource::Received);
+        assert_eq!(origin, None);
+        //     - `Inherited`: the child carries no `mountpoint` record, so it
+        //       resolves to the parent's local `mountpoint`.
+        let (value, source, origin) =
+            crate::dsl::prop::prop_resolve_chain(&pool2, child_dsobj, "mountpoint")
+                .expect("child mountpoint");
+        assert_eq!(value, DslPropValue::Str("/mnt/data".to_string()));
+        assert_eq!(source, DslPropSource::Inherited);
+        assert_eq!(origin, Some("tank/data".to_string()));
     }
 
     // -- G3: the A→B write path (import → create → sync → C re-import) ----

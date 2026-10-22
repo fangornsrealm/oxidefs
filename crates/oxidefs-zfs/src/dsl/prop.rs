@@ -704,6 +704,16 @@ impl DslProps {
         Ok(())
     }
 
+    /// Insert one raw record with an explicit source (the C-import seam:
+    /// loading a C props-ZAP entry — a local `<name>` record, a received
+    /// `<name>$recvd` record, the explicit-inherit marker `<name>$inherit`,
+    /// the `$hasrecvd` sentinel, or a user property — into the map as-is;
+    /// no registry gate, no marker clearing).
+    pub fn insert_record(&mut self, name: &str, value: DslPropValue, source: DslPropSource) {
+        self.map
+            .insert(name.to_string(), DslPropRecord { value, source });
+    }
+
     /// `dsl_prop_predict` — the value a child dataset would see for `name`
     /// (the current value, marked `inherited`).
     ///
