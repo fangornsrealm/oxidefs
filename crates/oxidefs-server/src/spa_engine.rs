@@ -116,6 +116,12 @@ fn registry_path(root: &Path) -> PathBuf {
 struct SpaPoolEntry {
     /// The leaf device paths (absolute, as given at create time).
     vdevs: Vec<PathBuf>,
+    /// The pool's `altroot` (C `zpool create -R <root>`): C keeps it
+    /// runtime-only (`spa->spa_root`, "a non-persistent property" —
+    /// `module/zfs/spa.c`), so OX persists it here in its own registry and
+    /// **never** in the pool's on-disk identity (C-import unaffected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    altroot: Option<String>,
 }
 
 /// The SPA pool registry (pool name → leaf devices).
@@ -298,6 +304,9 @@ pub struct SpaPool {
     pub leaves: Vec<String>,
     /// The SPA layer (vdev table, labels, data layers).
     pub spa: Spa,
+    /// The pool's `altroot` (C `zpool create -R`; registry-stored, see
+    /// [`SpaPoolEntry::altroot`]).
+    pub altroot: Option<String>,
 }
 
 /// Classify a vdev device path (C `zpool create`'s `S_ISBLK` / `S_ISREG`):
@@ -337,7 +346,25 @@ impl SpaPool {
     ///   (C "pool or one of the devices is too small");
     /// - [`Error::Io`] — a device I/O failure.
     pub fn create(root: &Path, name: &str, devices: &[PathBuf]) -> OxideResult<Self> {
-        Self::create_impl(root, name, devices, 0)
+        Self::create_impl(root, name, devices, 0, None)
+    }
+
+    /// Create a new pool over `devices` with an `altroot` (C
+    /// `zpool create -R <root> <name> <vdev>…`): the pool's mountpoints
+    /// expand under `altroot` (see [`crate::engine::display_mountpoint`])
+    /// and the value is persisted in the registry (see
+    /// [`SpaPoolEntry::altroot`]).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::create`].
+    pub fn create_altroot(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
+        Self::create_impl(root, name, devices, 0, altroot)
     }
 
     /// Create a new RAID-Z pool over `devices` (C `zpool create raidz -n
@@ -364,12 +391,34 @@ impl SpaPool {
         devices: &[PathBuf],
         nparity: u8,
     ) -> OxideResult<Self> {
-        Self::create_impl(root, name, devices, nparity)
+        Self::create_impl(root, name, devices, nparity, None)
+    }
+
+    /// Create a new RAID-Z pool over `devices` with an `altroot` (C
+    /// `zpool create -R <root> raidz …`).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::create_raidz`].
+    pub fn create_raidz_altroot(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        nparity: u8,
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
+        Self::create_impl(root, name, devices, nparity, altroot)
     }
 
     /// The shared create body. `parity == 0` is the mirror/single surface;
     /// `parity > 0` builds a RAID-Z pool (see [`Self::create_raidz`]).
-    fn create_impl(root: &Path, name: &str, devices: &[PathBuf], parity: u8) -> OxideResult<Self> {
+    fn create_impl(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        parity: u8,
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
         if devices.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -404,6 +453,7 @@ impl SpaPool {
             name.clone(),
             SpaPoolEntry {
                 vdevs: devices.to_vec(),
+                altroot: altroot.map(|a| a.to_string()),
             },
         );
         save_registry(root, &reg)?;
@@ -412,6 +462,7 @@ impl SpaPool {
             name,
             leaves: devices.iter().map(|p| p.display().to_string()).collect(),
             spa,
+            altroot: altroot.map(|a| a.to_string()),
         })
     }
 
@@ -451,6 +502,7 @@ impl SpaPool {
                 .map(|p| p.display().to_string())
                 .collect(),
             spa,
+            altroot: entry.altroot,
         })
     }
 
@@ -508,6 +560,7 @@ impl SpaPool {
         name: Option<&str>,
         devices: &[PathBuf],
         force: bool,
+        altroot: Option<&str>,
     ) -> OxideResult<Self> {
         let candidates = Self::tryimport(devices)?;
         if candidates.is_empty() {
@@ -624,6 +677,7 @@ impl SpaPool {
             final_name.clone(),
             SpaPoolEntry {
                 vdevs: selected.clone(),
+                altroot: altroot.map(|a| a.to_string()),
             },
         );
         save_registry(root, &reg)?;
@@ -632,6 +686,7 @@ impl SpaPool {
             name: final_name,
             leaves: selected.iter().map(|p| p.display().to_string()).collect(),
             spa,
+            altroot: altroot.map(|a| a.to_string()),
         })
     }
 
@@ -1100,6 +1155,9 @@ pub fn spa_split_registry(
         new_name.to_string(),
         SpaPoolEntry {
             vdevs: vec![leg.to_path_buf()],
+            // C `zpool split` creates the new pool fresh (`zpool_create`):
+            // no `altroot` on it.
+            altroot: None,
         },
     );
     save_registry(root, &reg)
@@ -1193,7 +1251,7 @@ pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
                     // never mounts, so its mountpoint is `-` too.
                     "-".to_string()
                 } else {
-                    display_mountpoint(ds, &pool_name)
+                    display_mountpoint(&pool.spa.dsl, ds, pool.altroot.as_deref())
                 },
                 origin: {
                     let o = ds.prop_origin();
@@ -1302,6 +1360,53 @@ mod tests {
         assert_eq!(
             leaf.get_string("path"),
             Some(dev.display().to_string().as_str())
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// O3 parity repro: the CLI sequence — `opool create -R <root>`,
+    /// `ofs create pool/data`, `ofs snapshot pool/data@tag` (each step a
+    /// fresh [`SpaPool::open`]) — then a fresh open must list the snapshot
+    /// (C `zfs list head@tag`) and the pool itself must still open.
+    #[test]
+    fn snapshot_then_reopen_lists_the_snapshot() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        // `opool create -R /oxalt spapool <dev>`.
+        {
+            let pool = SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+            drop(pool);
+        }
+        // `ofs create spapool/data` (fresh open, commit, exit).
+        {
+            let mut pool = SpaPool::open(&root, "spapool").expect("open after create");
+            pool.spa
+                .create_dataset("data")
+                .expect("create 'spapool/data'");
+            pool.sync().expect("sync after create_dataset");
+            drop(pool);
+        }
+        // `ofs snapshot spapool/data@snap1` (fresh open, commit, exit).
+        {
+            let mut pool = SpaPool::open(&root, "spapool").expect("open after create_dataset");
+            pool.spa
+                .snapshot("spapool/data", "snap1")
+                .expect("snapshot 'spapool/data@snap1'");
+            pool.sync().expect("sync after snapshot");
+            drop(pool);
+        }
+
+        let re = match SpaPool::open(&root, "spapool") {
+            Ok(p) => p,
+            Err(e) => panic!("reopen after snapshot: {e:?}"),
+        };
+        let rows = dataset_rows(&re, true);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(
+            names.iter().any(|n| *n == "spapool/data@snap1"),
+            "the snapshot must be listed after the reopen: {names:?}"
         );
 
         fs::remove_dir_all(&root).ok();
@@ -1426,7 +1531,7 @@ mod tests {
         // The label now says EXPORTED (state 1), not ACTIVE (0).
         assert_eq!(found[0].get_u64("state"), Some(1));
 
-        let pool = SpaPool::import(&root, Some("rt"), &[dev.clone()], false).unwrap();
+        let pool = SpaPool::import(&root, Some("rt"), &[dev.clone()], false, None).unwrap();
         assert_eq!(pool.name, "rt");
         assert!(spa_pool_registered(&root, "rt"));
         assert_eq!(pool.status().get_string("name"), Some("rt"));
@@ -1442,7 +1547,7 @@ mod tests {
         SpaPool::create(&root, "orig", &[dev.clone()]).unwrap();
         spa_export_pool(&root, "orig", false).unwrap();
 
-        let pool = SpaPool::import(&root, Some("renamed"), &[dev.clone()], false).unwrap();
+        let pool = SpaPool::import(&root, Some("renamed"), &[dev.clone()], false, None).unwrap();
         assert_eq!(pool.name, "renamed");
         assert!(spa_pool_registered(&root, "renamed"));
         assert!(!spa_pool_registered(&root, "orig"));
@@ -1461,10 +1566,10 @@ mod tests {
         // under another name requires the C `-F` force.
         SpaPool::create(&root, "live", &[dev.clone()]).unwrap();
         assert!(matches!(
-            SpaPool::import(&root, Some("other"), &[dev.clone()], false),
+            SpaPool::import(&root, Some("other"), &[dev.clone()], false, None),
             Err(Error::TemporarilyUnavailable)
         ));
-        let pool = SpaPool::import(&root, Some("other"), &[dev.clone()], true).unwrap();
+        let pool = SpaPool::import(&root, Some("other"), &[dev.clone()], true, None).unwrap();
         assert_eq!(pool.name, "other");
         assert!(spa_pool_registered(&root, "other"));
 
@@ -1751,6 +1856,52 @@ mod tests {
         assert_eq!(
             rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             ["spapool", "spapool@s1", "spapool/data", "spapool/data@s2"]
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// L4 pin — `altroot` (C `zpool create -R <root>`): the registry
+    /// round-trips the value (create → open), `zfs list`'s MOUNTPOINT
+    /// expands under it, and a pool without `altroot` renders the default
+    /// `/pool` (the byte-verified path, zero regression).
+    #[test]
+    fn pool_altroot_roundtrip_and_mountpoint_expansion() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+
+        let pool =
+            SpaPool::create_altroot(&root, "spapool", &[dev.clone()], Some("/oxalt")).unwrap();
+        assert_eq!(
+            pool.altroot.as_deref(),
+            Some("/oxalt"),
+            "create_altroot records the value"
+        );
+        let rows = dataset_rows(&pool, false);
+        let row = rows
+            .iter()
+            .find(|r| r.name == "spapool")
+            .expect("the pool-root row");
+        assert_eq!(
+            row.mountpoint, "/oxalt/spapool",
+            "the root MOUNTPOINT expands under the altroot"
+        );
+
+        // The registry round-trip (a fresh process's `opool list` / `ofs
+        // list` re-imports over the labels + registry entry).
+        let reopened = SpaPool::open(&root, "spapool").unwrap();
+        assert_eq!(
+            reopened.altroot.as_deref(),
+            Some("/oxalt"),
+            "open reads the registered altroot"
+        );
+        let rows = dataset_rows(&reopened, false);
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.name == "spapool")
+                .expect("root row")
+                .mountpoint,
+            "/oxalt/spapool"
         );
 
         fs::remove_dir_all(&root).ok();

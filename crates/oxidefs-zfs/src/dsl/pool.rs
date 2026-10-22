@@ -1819,10 +1819,11 @@ impl DslPool {
         self.root_dsobj
     }
 
-    /// Whether the pool carries the NEW C-importable dir-tree layout (crate-
-    /// internal: ops not yet ported to the child-map ZAP wiring — the
-    /// `dsl::rename` subtree op today — gate on this).
-    pub(crate) fn layout_is_new(&self) -> bool {
+    /// Whether the pool carries the NEW C-importable dir-tree layout (the
+    /// OLD layout's mountpoint storage is OX-internal — `zfs list`'s
+    /// mountpoint cell renders it with the legacy name-based rules — and it
+    /// is not readable by C).
+    pub fn layout_is_new(&self) -> bool {
         self.layout == DslLayout::New
     }
 
@@ -2421,6 +2422,13 @@ impl DslPool {
             // In-place slot rewrite through the ARC (see above): the cache
             // entry is refreshed in place, and `c_views` keeps the final
             // blkptr (fresh checksum), so the pack reads the seeded record.
+            // The in-place write is legal while the block's stored (LZ4) size
+            // fits the reservation's charged units (C compresses before
+            // allocating — a grown write within the reserved units is what C
+            // re-writes in place); only a write past the units itself would
+            // spill into adjacent live space, and then the record COWs to a
+            // fresh raw home (the pack carries it with its size-safe
+            // reserve/reuse).
             let zb = Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, dir_obj / SLOTS_PER_BLOCK);
             let mut block = self
                 .arc
@@ -2428,12 +2436,18 @@ impl DslPool {
                 .map_err(zio_err)?;
             let off = (slot as usize) * DNODE_MIN_SIZE;
             block.splice(off..off + DNODE_MIN_SIZE, dn.to_bytes().iter().copied());
-            let final_bp = self
-                .arc
-                .write(zb, &bp_arr, &block, txg, &self.exec)
-                .map_err(zio_err)?;
-            self.sb
-                .refresh_c_view_block(MOS_OBJSET_ID, dir_obj / SLOTS_PER_BLOCK, final_bp);
+            let stored = lz4_stored_size(&block).unwrap_or(block.len()) as u64;
+            if stored > self.sb.reserved_bytes(bp_arr.blk_dva[0].asize) {
+                self.sb
+                    .cow_c_view(MOS_OBJSET_ID, dir_obj, &dn.to_bytes(), txg, &self.exec)?;
+            } else {
+                let final_bp = self
+                    .arc
+                    .write(zb, &bp_arr, &block, txg, &self.exec)
+                    .map_err(zio_err)?;
+                self.sb
+                    .refresh_c_view_block(MOS_OBJSET_ID, dir_obj / SLOTS_PER_BLOCK, final_bp);
+            }
         } else {
             self.write_dnode_record(offset, &dn.to_bytes(), txg)?;
         }
@@ -2647,14 +2661,26 @@ impl DslPool {
     /// the packed, possibly LZ4-compressed MOS dnode array) is rewritten
     /// **in place** through the ARC (G3.2): the array block is read
     /// (decompress + verify), the 512-byte slot is patched, and the whole
-    /// block is written back under the same blkptr. No allocation happens,
-    /// so a sync pass cannot oscillate — a COW-to-fresh would allocate
-    /// after the space-map pass, changing the map's encoding every pass —
-    /// and the slot is already where the next [`Self::assemble_mos_root`]
-    /// packs from. `c_views` keeps the same slot with the **final**
-    /// blkptr (fresh checksum), so a later cache-miss read verifies. A raw
-    /// record is written in place at its registry offset. Either way the
-    /// pool superblock state changed, hence `mos_dirty`.
+    /// block is written back under the same blkptr — while the block's
+    /// stored (LZ4) size still fits the reservation's charged units (C
+    /// compresses before allocating, so a C-owned reservation is sized for
+    /// the then-stored size; the reservation occupies whole allocation
+    /// units, so a grown write within those units is legal — C re-writes in
+    /// place exactly there). No allocation happens in that common case, so a
+    /// sync pass cannot oscillate (a COW-to-fresh would allocate after the
+    /// space-map pass, changing the map's encoding every pass), and the slot
+    /// is already where the next [`Self::assemble_mos_root`] packs from.
+    /// `c_views` keeps the same slot with the **final** blkptr (fresh
+    /// checksum), so a later cache-miss read verifies. A raw record is
+    /// written in place at its registry offset. Either way the pool
+    /// superblock state changed, hence `mos_dirty`.
+    ///
+    /// Only when the stored size outgrows **the reserved units themselves**
+    /// would the write spill into adjacent live space (clobbering a
+    /// separately allocated record); in that case the rewrite COWs the
+    /// record to a fresh raw home (one allocation, kept by the re-pack's
+    /// converge+free — `cow_homes`), and the re-pack carries it into the
+    /// array with its size-safe reserve/reuse growth path.
     ///
     /// # Errors
     ///
@@ -2688,7 +2714,13 @@ impl DslPool {
             // array block, patch the 512-byte slot, write the whole block
             // back under the same blkptr — the cache entry is refreshed in
             // place, so the rewrite stays coherent with `c_views` (the
-            // final blkptr carries the fresh checksum).
+            // final blkptr carries the fresh checksum). The in-place write
+            // is legal while the block's stored (LZ4) size fits the
+            // reservation's charged units (C compresses before allocating —
+            // a grown write within the reserved units is what C re-writes in
+            // place); only a write past the units itself would spill into
+            // adjacent live space, and then the record COWs to a fresh raw
+            // home (the pack carries it with its size-safe reserve/reuse).
             let zb = Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, dsobj / SLOTS_PER_BLOCK);
             let mut block = self
                 .arc
@@ -2696,12 +2728,18 @@ impl DslPool {
                 .map_err(zio_err)?;
             let off = (slot as usize) * DNODE_MIN_SIZE;
             block.splice(off..off + DNODE_MIN_SIZE, dn.to_bytes().iter().copied());
-            let final_bp = self
-                .arc
-                .write(zb, &bp_arr, &block, txg, &self.exec)
-                .map_err(zio_err)?;
-            self.sb
-                .refresh_c_view_block(MOS_OBJSET_ID, dsobj / SLOTS_PER_BLOCK, final_bp);
+            let stored = lz4_stored_size(&block).unwrap_or(block.len()) as u64;
+            if stored > self.sb.reserved_bytes(bp_arr.blk_dva[0].asize) {
+                self.sb
+                    .cow_c_view(MOS_OBJSET_ID, dsobj, &dn.to_bytes(), txg, &self.exec)?;
+            } else {
+                let final_bp = self
+                    .arc
+                    .write(zb, &bp_arr, &block, txg, &self.exec)
+                    .map_err(zio_err)?;
+                self.sb
+                    .refresh_c_view_block(MOS_OBJSET_ID, dsobj / SLOTS_PER_BLOCK, final_bp);
+            }
         } else {
             self.write_dnode_record(ds_offset, &dn.to_bytes(), txg)?;
         }
@@ -7249,7 +7287,10 @@ fn open_new_layout(
     // The pool dir (MOS object 1): `root_dataset` → the root dir.
     let root_dir = {
         let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
-        let rd = zap.lookup(b"root_dataset", &io)?;
+        let rd = zap.lookup(b"root_dataset", &io).map_err(|e| {
+            crate::p07ab!("P07AB_OINL root_dataset lookup failed: {e:?}");
+            e
+        })?;
         sb = zap.close();
         rd
     };
@@ -7259,10 +7300,16 @@ fn open_new_layout(
     let mut datasets = BTreeMap::new();
     let (root_ds, root_dir_phys, root_ds_phys, root_childmap) = {
         let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
-        let root_dir_phys = read_dir_bonus(&mut mos, root_dir, arc, txg, exec)?;
+        let root_dir_phys = read_dir_bonus(&mut mos, root_dir, arc, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_OINL read_dir_bonus(root_dir={root_dir}) failed: {e:?}");
+            e
+        })?;
         let root_ds = root_dir_phys.dd_head_dataset_obj;
         let root_childmap = root_dir_phys.dd_child_dir_zapobj;
-        let root_ds_phys = read_ds_bonus(&mut mos, root_ds, arc, txg, exec)?;
+        let root_ds_phys = read_ds_bonus(&mut mos, root_ds, arc, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_OINL read_ds_bonus(root_ds={root_ds}) failed: {e:?}");
+            e
+        })?;
         sb = mos.close();
         (root_ds, root_dir_phys, root_ds_phys, root_childmap)
     };
@@ -7284,8 +7331,14 @@ fn open_new_layout(
     // the lookup collides (the `$ORIGIN` head insert overwrites the root,
     // dropping it from the map). Reading the `$ORIGIN` dir is C-faithful.
     let origin_dir = {
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, root_childmap, &io)?;
-        let d = zap.lookup(b"$ORIGIN", &io)?;
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, root_childmap, &io).map_err(|e| {
+            crate::p07ab!("P07AB_OINL root_childmap open failed: {e:?}");
+            e
+        })?;
+        let d = zap.lookup(b"$ORIGIN", &io).map_err(|e| {
+            crate::p07ab!("P07AB_OINL $ORIGIN lookup failed: {e:?}");
+            e
+        })?;
         sb = zap.close();
         d
     };
@@ -7351,7 +7404,11 @@ fn open_new_layout(
             arc,
             exec,
             txg,
-        )?;
+        )
+        .map_err(|e| {
+            crate::p07ab!("P07AB_OINL walk_new_dir({seg:?}, dir={child_dir}) failed: {e:?}");
+            e
+        })?;
     }
 
     Ok((datasets, root_ds))
@@ -7374,10 +7431,16 @@ fn walk_new_dir(
     // open→read→close pass over the MOS).
     let (head, ds_phys, dir_phys, childmap) = {
         let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
-        let dir_phys = read_dir_bonus(&mut mos, dir_obj, arc, txg, exec)?;
+        let dir_phys = read_dir_bonus(&mut mos, dir_obj, arc, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_WND read_dir_bonus(dir={dir_obj}, {full_name}) failed: {e:?}");
+            e
+        })?;
         let head = dir_phys.dd_head_dataset_obj;
         let childmap = dir_phys.dd_child_dir_zapobj;
-        let ds_phys = read_ds_bonus(&mut mos, head, arc, txg, exec)?;
+        let ds_phys = read_ds_bonus(&mut mos, head, arc, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_WND read_ds_bonus(head={head}, {full_name}) failed: {e:?}");
+            e
+        })?;
         sb = mos.close();
         (head, ds_phys, dir_phys, childmap)
     };
@@ -7457,8 +7520,20 @@ fn materialize_snaps(
         let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
         for (tag, snap_obj) in snaps {
             let tag = core::str::from_utf8(&tag).map_err(|_| Error::Corrupt)?;
-            let snap_phys = read_ds_bonus(&mut mos, snap_obj, arc, txg, exec)?;
-            let snap_dir = read_dir_bonus(&mut mos, snap_phys.ds_dir_obj, arc, txg, exec)?;
+            let snap_phys = read_ds_bonus(&mut mos, snap_obj, arc, txg, exec).map_err(|e| {
+                crate::p07ab!(
+                    "P07AB_MATSNAPS read_ds_bonus(snap={snap_obj}, {head_name}@{tag}) failed: {e:?}"
+                );
+                e
+            })?;
+            let snap_dir =
+                read_dir_bonus(&mut mos, snap_phys.ds_dir_obj, arc, txg, exec).map_err(|e| {
+                    crate::p07ab!(
+                        "P07AB_MATSNAPS read_dir_bonus(dir={:?}, {head_name}@{tag}) failed: {e:?}",
+                        snap_phys.ds_dir_obj
+                    );
+                    e
+                })?;
             let mut snap = DslDataset::new(
                 snap_obj,
                 format!("{head_name}@{tag}"),

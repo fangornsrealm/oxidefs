@@ -5,7 +5,7 @@ use oxidefs_core::pool::PoolConfig;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_SET_PROPS};
 
 use crate::common::{
-    CommandDescriptor, dispatch_via_fuse, emit_cmd, pool_exists, set_no_pool, usage_error,
+    dispatch_via_fuse, emit_cmd, pool_exists, set_no_pool, usage_error, CommandDescriptor,
 };
 
 /// Usage body (C `zpool set` `usage(B_FALSE)`), byte-exact.
@@ -84,6 +84,17 @@ pub(crate) fn cmd_set(
     if !pool_exists(pool) {
         set_no_pool(pool);
     }
+    // C `zpool set altroot=…` (`libzfs_pool.c` `zpool_set`): `altroot`
+    // can only be set during pool creation or import — rejected with the
+    // live-C message (rc 1), after the pool-existence check.
+    if let Some((prop, _)) = prop_value.split_once('=') {
+        if prop == "altroot" {
+            eprintln!(
+                "cannot set property for '{pool}': property 'altroot' can only be set during pool creation or import"
+            );
+            std::process::exit(1);
+        }
+    }
     emit_cmd(IocCmd::PoolSetProps, desc, mount, json)
 }
 
@@ -115,5 +126,4 @@ mod tests {
             .iter()
             .any(|l| l.contains("See zpool-features(7).")));
     }
-
 }

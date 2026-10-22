@@ -14,10 +14,12 @@
 //!    ([`crate::getprops`]).
 
 use anyhow::Result;
+use oxidefs_core::Txg;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_GET_PROPS};
-use oxidefs_user::{pool_get_props, pool_stats};
+use oxidefs_user::pool::VDEV_STATE_HEALTHY;
+use oxidefs_user::{Nvlist, pool_get_props, pool_stats};
 
-use crate::common::{dispatch_via_fuse, get_no_pool, pool_exists, CommandDescriptor};
+use crate::common::{dispatch_via_fuse, engine_mode, get_no_pool, pool_exists, CommandDescriptor};
 use crate::getprops;
 
 /// `opool get` (C `zpool get`): show pool properties.
@@ -71,6 +73,44 @@ pub(crate) fn cmd_get(
         return Ok(());
     }
 
+    // 4. Engine fetch (active when `OFS_ROOT` names the engine root):
+    // the pool state is synthesized into the same `{value, source}` shape
+    // the wire nvlist carries, and rendered through the shared C-parity
+    // rows — the wire `pool_get_props` / `pool_stats` calls are skipped
+    // (no live `zpool` on the wire path in engine mode).
+    if engine_mode() {
+        let root = oxidefs_server::engine::default_root();
+        let (props, features) =
+            if oxidefs_server::spa_engine::spa_pool_registered(&root, pool) {
+                let p = oxidefs_server::spa_engine::SpaPool::open(&root, pool)?;
+                let status = p.status();
+                let features = status.get_nvlist("feature_stats").cloned();
+                let props = engine_props(
+                    p.list_size(),
+                    status.get_u64("allocated").unwrap_or(0),
+                    status.get_u64("free").unwrap_or(0),
+                    p.altroot.as_deref(),
+                    Some(p.spa.guid),
+                );
+                (props, features)
+            } else {
+                let p = oxidefs_server::engine::Pool::open(&root, pool, Txg::MINIMUM)?;
+                let info = p.info();
+                (engine_props(info.size, info.used, info.free, p.altroot.as_deref(), None), None)
+            };
+        let rows = getprops::build_rows(
+            pool,
+            &props,
+            features.as_ref(),
+            specs,
+            properties == "all",
+            literal,
+        );
+        let widths = getprops::compute_widths(pool, &rows);
+        print!("{}", getprops::render(pool, &cols, &rows, &widths, headerless));
+        return Ok(());
+    }
+
     // 4. Wire fetch + C-parity render.
     let props = pool_get_props(pool)?;
     let (config, _cookie) = pool_stats(pool)?;
@@ -82,4 +122,56 @@ pub(crate) fn cmd_get(
         getprops::render(pool, &cols, &rows, &widths, headerless)
     );
     Ok(())
+}
+
+/// Synthesize the wire `ZFS_IOC_POOL_GET_PROPS` nvlist for an engine pool
+/// (the C `zpool get` surface over engine state): the derived properties
+/// (C `ZPROP_SRC_NONE`, source `-`) carry the pool's accounting, and a set
+/// `altroot` is the sole `local` entry (C `zpool create -R` / `zpool
+/// import -R`). The editable-unset properties stay absent and render their
+/// table defaults with source `default` (the shared renderer's contract).
+fn engine_props(
+    size: u64,
+    allocated: u64,
+    free: u64,
+    altroot: Option<&str>,
+    guid: Option<u64>,
+) -> Nvlist {
+    let mut props = Nvlist::new();
+    // Derived (source 1 = NONE): the pool's accounting.
+    let set = |props: &mut Nvlist, name: &str, value: u64| {
+        let mut n = Nvlist::new();
+        n.set_u64("value", value);
+        n.set_u64("source", 1);
+        props.set_nvlist(name, n);
+    };
+    set(&mut props, "size", size);
+    set(
+        &mut props,
+        "capacity",
+        if size == 0 {
+            0
+        } else {
+            allocated * 100 / size
+        },
+    );
+    set(&mut props, "health", VDEV_STATE_HEALTHY);
+    set(&mut props, "dedupratio", 100);
+    set(&mut props, "free", free);
+    set(&mut props, "allocated", allocated);
+    set(&mut props, "readonly", 0);
+    // The engine does not track fragmentation (C `ZFS_FRAG_INVALID` —
+    // renders `-`, matching `opool list`).
+    set(&mut props, "fragmentation", u64::MAX);
+    if let Some(g) = guid {
+        set(&mut props, "guid", g);
+    }
+    // `altroot` (source 8 = LOCAL): the value set at create / import.
+    if let Some(a) = altroot {
+        let mut n = Nvlist::new();
+        n.set_string("value", a);
+        n.set_u64("source", 8);
+        props.set_nvlist("altroot", n);
+    }
+    props
 }

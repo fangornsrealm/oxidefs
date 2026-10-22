@@ -137,10 +137,21 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                         parity);
                 }
             }
+            // C `zpool create -R <rel>` (zpool_main.c `zpool_create`): the
+            // altroot must be an absolute path — checked after the vdev-spec
+            // validation and before pool creation (live-C message, rc 1).
+            if let Some(a) = altroot {
+                if !a.starts_with('/') {
+                    eprintln!("invalid alternate root '{a}': must be an absolute path");
+                    std::process::exit(1);
+                }
+            }
             let pool = if raidz {
-                oxidefs_server::spa_engine::SpaPool::create_raidz(&root, name, &devices, parity)
+                oxidefs_server::spa_engine::SpaPool::create_raidz_altroot(
+                    &root, name, &devices, parity, altroot,
+                )
             } else {
-                oxidefs_server::spa_engine::SpaPool::create(&root, name, &devices)
+                oxidefs_server::spa_engine::SpaPool::create_altroot(&root, name, &devices, altroot)
             };
             match pool {
                 Ok(_pool) => {
@@ -170,7 +181,21 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
 
         // Phase-2 file-backed vdev (only `--size`).
         let size_bytes = parse_pool_size(size)?;
-        match oxidefs_server::engine::Pool::create(&root, name, size_bytes, Txg::MINIMUM) {
+        // C `zpool create -R <rel>`: the altroot must be an absolute path
+        // (after the size parse, before pool creation; live-C message, rc 1).
+        if let Some(a) = altroot {
+            if !a.starts_with('/') {
+                eprintln!("invalid alternate root '{a}': must be an absolute path");
+                std::process::exit(1);
+            }
+        }
+        match oxidefs_server::engine::Pool::create_altroot(
+            &root,
+            name,
+            size_bytes,
+            Txg::MINIMUM,
+            altroot,
+        ) {
             Ok(_pool) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -212,6 +237,16 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     };
     spec.validate()
         .map_err(|e| anyhow::anyhow!("invalid vdev specification: {e}"))?;
+
+    // C `zpool create -R <rel>`: the altroot must be an absolute path
+    // (after the vdev-spec validation, before pool creation; live-C
+    // message, rc 1).
+    if let Some(a) = altroot {
+        if !a.starts_with('/') {
+            eprintln!("invalid alternate root '{a}': must be an absolute path");
+            std::process::exit(1);
+        }
+    }
 
     let props: Vec<(String, String)> = properties
         .iter()

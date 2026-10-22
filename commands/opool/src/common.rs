@@ -95,7 +95,8 @@ pub(crate) fn usage_error(line: &str, usage_lines: &[&str]) -> ! {
 pub(crate) fn pool_exists(pool: &str) -> bool {
     if engine_mode() {
         let root = oxidefs_server::engine::default_root();
-        return oxidefs_server::spa_engine::spa_pool_registered(&root, pool);
+        return oxidefs_server::spa_engine::spa_pool_registered(&root, pool)
+            || oxidefs_server::engine::pool_registered(&root, pool);
     }
     pool_names()
         .map(|names| names.iter().any(|n| n == pool))

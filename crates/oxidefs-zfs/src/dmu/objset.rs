@@ -1264,9 +1264,26 @@ impl Objset {
     /// and refresh `c_views` with the final blkptr (fresh checksum — a
     /// later cache-miss read verifies against it).
     ///
+    /// **Size-safe within the reserved units**: the in-place write is legal
+    /// while the block's *stored* (LZ4) size fits the block's reservation as
+    /// the space map charges it — `asize` rounded up to whole allocation
+    /// units ([`Self::sb`]'s [`crate::dmu::space::DmuSuperblock::reserved_bytes`])
+    /// — because the reservation occupies those whole units and the allocator
+    /// never hands any of them out. C compresses before allocating, so a
+    /// C-owned reservation is sized for the block's *then*-stored size, which
+    /// grows as more of the block's dnode slots become live; a grown write
+    /// that still fits the reserved units is exactly what C re-writes in
+    /// place (same DVA, nothing re-charged). Only when the stored size
+    /// outgrows **the units themselves** would the write spill into adjacent
+    /// live space (clobbering a separately allocated record), and then the
+    /// rewrite falls back to the COW path ([`Self::cow_c_view`]): a fresh raw
+    /// 512-byte home the re-pack (`DslPool::assemble_mos_root`) carries into
+    /// the array with its size-safe reserve/reuse growth.
+    ///
     /// # Errors
     ///
-    /// The mapped ZIO error on a read / write failure.
+    /// - [`Error::NoSpaceLeft`] — the pool is full for the record (COW path);
+    /// - the mapped ZIO error on a read / write failure.
     fn sync_c_view_in_place(
         &mut self,
         objid: u64,
@@ -1287,6 +1304,16 @@ impl Objset {
         let mut block = arc.read(zb, &bp, txg, executor).map_err(zio_err)?;
         let off = (slot as usize) * DNODE_MIN_SIZE;
         block.splice(off..off + DNODE_BYTES as usize, dnode_bytes.iter().copied());
+        // In-place is legal while the stored block fits the reservation's
+        // charged units (see the method docs): only a write past the units
+        // itself would spill into adjacent live space, so COW to a fresh raw
+        // home in that case.
+        let stored = crate::compress::lz4_stored_size(&block).unwrap_or(block.len()) as u64;
+        if stored > self.sb.reserved_bytes(bp.blk_dva[0].asize) {
+            return self
+                .sb
+                .cow_c_view(self.id, objid, dnode_bytes, txg, executor);
+        }
         let final_bp = arc.write(zb, &bp, &block, txg, executor).map_err(zio_err)?;
         // The block was rewritten in place: refresh every sibling slot in it
         // to the fresh checksum (not just this object), or a later cache-miss
@@ -1311,12 +1338,8 @@ impl Objset {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        let fresh = self.sb.alloc_block(DNODE_BYTES)?;
-        write_raw(fresh, dnode_bytes, txg, executor)?;
-        self.record_mut().objects.insert(objid, fresh);
-        self.sb.c_views.remove(&(self.id, objid));
-        self.sb.cow_homes.insert((self.id, objid));
-        Ok(())
+        self.sb
+            .cow_c_view(self.id, objid, dnode_bytes, txg, executor)
     }
 
     /// Load one dnode from disk (record + block map) into the map (C

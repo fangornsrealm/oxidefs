@@ -621,6 +621,29 @@ impl MetaslabGroup {
         }
     }
 
+    /// The bytes this group's space maps reserve (or return) for an
+    /// `asize`-byte operation: `asize` rounded up to whole `2^ashift` units
+    /// ([`Metaslab::charged_bytes`] of the containing metaslab — the group's
+    /// metaslabs all share the group's unit, so any one answers; an empty
+    /// group reserves nothing beyond the raw `asize`).
+    ///
+    /// This is the size an in-place rewrite of a reserved block may write:
+    /// the reservation occupies whole units starting at the (unit-aligned)
+    /// block offset, so the write is legal up to the unit-rounded size even
+    /// when the block's `asize` field is smaller (a `1024`-byte reservation
+    /// on a `2^12` vdev occupies one full 4 KiB unit — the allocator never
+    /// hands out any of those remaining bytes, so writing up to the unit's
+    /// full size stays inside reserved space and charges nothing new).
+    #[must_use]
+    pub fn charged_bytes(&self, asize: u64) -> u64 {
+        let g = self.inner.lock();
+        g.metaslabs
+            .iter()
+            .map(|ms| ms.charged_bytes(asize))
+            .max()
+            .unwrap_or(asize)
+    }
+
     /// Get total free space in the group.
     pub fn free_space(&self) -> u64 {
         self.inner.lock().free_space

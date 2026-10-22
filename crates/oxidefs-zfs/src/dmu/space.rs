@@ -435,11 +435,9 @@ impl DmuSuperblock {
     pub fn alloc_block(&mut self, size: u64) -> OxideResult<u64> {
         let asize = self.psize_to_asize(size);
         if let Some(group) = &self.c_space {
-            let off = group.alloc(asize).ok_or(Error::NoSpaceLeft)?;
-            return Ok(off);
+            return Ok(group.alloc(asize).ok_or(Error::NoSpaceLeft)?);
         }
-        let off = self.space.alloc(asize)?;
-        Ok(off)
+        Ok(self.space.alloc(asize)?)
     }
 
     /// Free a block (see [`DmuSpace::free`]).
@@ -467,6 +465,29 @@ impl DmuSuperblock {
         match self.raidz {
             Some(scale) => scale.psize_to_asize(psize),
             None => psize,
+        }
+    }
+
+    /// The bytes the pool's space map actually reserves for an `asize`-byte
+    /// reservation: the C-model pool's unit-rounded charge
+    /// ([`MetaslabGroup::charged_bytes`]) or, for a legacy pool, the
+    /// `asize` rounded up to the [`MIN_BLKSIZE`] granularity its [`DmuSpace`]
+    /// allocator charges.
+    ///
+    /// This is the write budget of an in-place rewrite of a reserved block:
+    /// the reservation occupies whole units starting at the (unit-aligned)
+    /// block offset, and the allocator never hands any of those bytes out
+    /// again, so the rewrite is size-safe up to this budget even when the
+    /// block's `asize` field is smaller (C compresses before allocating, so
+    /// a C-owned reservation is sized for the block's *then*-stored size,
+    /// which grows as the block's contents change — as long as the grown
+    /// write still fits the reserved units, rewriting in place is what C
+    /// does and charges nothing new).
+    #[must_use]
+    pub fn reserved_bytes(&self, asize: u64) -> u64 {
+        match &self.c_space {
+            Some(group) => group.charged_bytes(asize),
+            None => (asize + MIN_BLKSIZE - 1) / MIN_BLKSIZE * MIN_BLKSIZE,
         }
     }
 
@@ -614,6 +635,48 @@ impl DmuSuperblock {
                 self.c_views.insert((os_id, obj), (bp, *slot));
             }
         }
+    }
+
+    /// COW a C-view record to a **fresh raw home** (a fresh 512-byte
+    /// allocation): write `record` there, move the objset's registry entry to
+    /// it, drop the `c_views` slot, and claim the home in
+    /// [`Self::cow_homes`] (the re-pack's converge+free keeps it, and
+    /// [`crate::dmu::objset::Objset::free_object`] returns it to the
+    /// allocator on object free).
+    ///
+    /// The escape hatch for the in-place C-view rewrite (a record slot
+    /// re-patched through its ARC dnode-array block) when the block's
+    /// *stored* size has outgrown the units the block's reservation charges
+    /// ([`Self::reserved_bytes`]): C compresses before allocating, so a
+    /// C-owned reservation is sized for the block's *then*-stored size, which
+    /// grows as the block's contents change (worse LZ4) — a write past the
+    /// reserved units would spill into adjacent live space (clobbering a
+    /// separately allocated record). A standalone 512-byte home always fits
+    /// its own reservation, and the re-pack
+    /// ([`crate::dsl::DslPool::assemble_mos_root`]) carries the record into
+    /// the array with its size-safe reserve/reuse growth path.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the pool is full for the record;
+    /// - the mapped ZIO error on a write failure.
+    pub fn cow_c_view(
+        &mut self,
+        os_id: u64,
+        objid: u64,
+        record: &[u8],
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let fresh = self.alloc_block(DNODE_BYTES)?;
+        write_raw(fresh, record, txg, executor)?;
+        self.objset_mut(os_id)
+            .expect("objset record present")
+            .objects
+            .insert(objid, fresh);
+        self.c_views.remove(&(os_id, objid));
+        self.cow_homes.insert((os_id, objid));
+        Ok(())
     }
 
     // -- serialization ----------------------------------------------------

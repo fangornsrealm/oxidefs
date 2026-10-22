@@ -155,9 +155,12 @@ pub fn run(
         let mut rows: Vec<oxidefs_server::engine::DatasetRow> = Vec::new();
         for p in &pools {
             let pool_rows = if oxidefs_server::spa_engine::spa_pool_registered(&root, p) {
-                // C-compatible SPA pool (spa_pools.json).
+                // C-compatible SPA pool (spa_pools.json). `snaps || by_name`
+                // because explicit names (C `zfs list head@tag`) must list
+                // snapshots even without `--snaps` — the engine branch's
+                // `dataset_rows` carries them and the filter below selects.
                 match oxidefs_server::spa_engine::SpaPool::open(&root, p) {
-                    Ok(pool) => oxidefs_server::spa_engine::dataset_rows(&pool, snaps),
+                    Ok(pool) => oxidefs_server::spa_engine::dataset_rows(&pool, snaps || by_name),
                     Err(_) => {
                         if by_pool {
                             eprintln!("cannot open '{p}': dataset does not exist");

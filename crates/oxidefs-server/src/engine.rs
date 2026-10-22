@@ -112,6 +112,12 @@ fn registry_path(root: &Path) -> PathBuf {
 struct PoolEntry {
     /// Path to the vdev file (absolute, as created).
     vdev: PathBuf,
+    /// The pool's `altroot` (C `zpool create -R <root>`): C keeps it
+    /// runtime-only (`spa->spa_root`, "a non-persistent property" —
+    /// `module/zfs/spa.c`), so OX persists it here in its own registry and
+    /// **never** in the pool's on-disk identity (C-import unaffected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    altroot: Option<String>,
 }
 
 /// The pool registry (pool name → vdev file).
@@ -194,6 +200,9 @@ pub struct Pool {
     pub vdev: PathBuf,
     /// The dataset layer (datasets, space accounting, sync engine).
     pub pool: DslPool,
+    /// The pool's `altroot` (C `zpool create -R`; registry-stored, see
+    /// [`PoolEntry::altroot`]).
+    pub altroot: Option<String>,
 }
 
 /// Pool status snapshot (for `opool status`).
@@ -259,6 +268,35 @@ impl Pool {
     /// - [`Error::Io`] — a file-system error creating / pre-sizing the
     ///   vdev file.
     pub fn create(root: &Path, name: &str, size: u64, txg: Txg) -> OxideResult<Self> {
+        Self::create_impl(root, name, size, txg, None)
+    }
+
+    /// Create with an `altroot` (C `zpool create -R <root>`): the pool's
+    /// mountpoints expand under `altroot` (see [`display_mountpoint`]) and
+    /// the value is persisted in the registry (see [`PoolEntry::altroot`]).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::create`].
+    pub fn create_altroot(
+        root: &Path,
+        name: &str,
+        size: u64,
+        txg: Txg,
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
+        Self::create_impl(root, name, size, txg, altroot)
+    }
+
+    /// The shared create body (C `zpool create`): pre-size the vdev file,
+    /// create the MOS + root dataset, and register the pool.
+    fn create_impl(
+        root: &Path,
+        name: &str,
+        size: u64,
+        txg: Txg,
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
         let vdev = root.join(format!("{name}.vdev"));
         let mut reg = load_registry(root);
         if reg.pools.contains_key(name) {
@@ -273,10 +311,20 @@ impl Pool {
         let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
         let pool = DslPool::create(name, size, ArcCache::new(ARC_TARGET), exec, txg)?;
         let name = pool.name().to_string();
-        reg.pools
-            .insert(name.clone(), PoolEntry { vdev: vdev.clone() });
+        reg.pools.insert(
+            name.clone(),
+            PoolEntry {
+                vdev: vdev.clone(),
+                altroot: altroot.map(|a| a.to_string()),
+            },
+        );
         save_registry(root, &reg)?;
-        Ok(Self { name, vdev, pool })
+        Ok(Self {
+            name,
+            vdev,
+            pool,
+            altroot: altroot.map(|a| a.to_string()),
+        })
     }
 
     /// Open an existing registered pool (C `zpool import`'s fast path):
@@ -291,11 +339,9 @@ impl Pool {
     /// - [`Error::Io`] — a read failure on the vdev.
     pub fn open(root: &Path, name: &str, txg: Txg) -> OxideResult<Self> {
         let reg = load_registry(root);
-        let vdev = reg
-            .pools
-            .get(name)
-            .map(|e| e.vdev.clone())
-            .ok_or(Error::PoolNotFound)?;
+        let entry = reg.pools.get(name).ok_or(Error::PoolNotFound)?;
+        let vdev = entry.vdev.clone();
+        let altroot = entry.altroot.clone();
         if !vdev.is_file() {
             return Err(Error::PoolNotFound);
         }
@@ -306,6 +352,7 @@ impl Pool {
             name: pool.name().to_string(),
             vdev,
             pool,
+            altroot,
         })
     }
 
@@ -1354,7 +1401,7 @@ impl Pool {
     /// - [`Error::DatasetNotFound`] — no such dataset;
     /// - [`Error::NotFound`] — one of `props` is not a known property.
     pub fn get_properties(&self, name: &str, props: &[String]) -> OxideResult<Vec<PropertyRow>> {
-        get_properties_impl(&self.pool, name, props)
+        get_properties_impl(&self.pool, name, props, self.altroot.as_deref())
     }
 
     /// K5 §8 D14 — `zfs holds [-r] <head>@<snap>`: the holds on the named
@@ -1620,6 +1667,17 @@ impl AnyPool {
         }
     }
 
+    /// The pool's `altroot` (C `zpool create -R`; `None` when unset) — both
+    /// backends persist it in their registry (see [`Pool::altroot`] /
+    /// [`SpaPool::altroot`]).
+    #[must_use]
+    pub fn altroot(&self) -> Option<&str> {
+        match self {
+            Self::Engine(pool) => pool.altroot.as_deref(),
+            Self::Spa(pool) => pool.altroot.as_deref(),
+        }
+    }
+
     /// The shared dataset layer, mutable.
     #[must_use]
     pub fn dsl_mut(&mut self) -> &mut DslPool {
@@ -1759,7 +1817,7 @@ impl AnyPool {
     /// - [`Error::DatasetNotFound`] — no such dataset;
     /// - [`Error::NotFound`] — one of `props` is not a known property.
     pub fn get_properties(&self, name: &str, props: &[String]) -> OxideResult<Vec<PropertyRow>> {
-        get_properties_impl(self.dsl(), name, props)
+        get_properties_impl(self.dsl(), name, props, self.altroot())
     }
 
     /// `zfs set <prop>=<value> <name>` — set a stored property on the
@@ -1985,7 +2043,7 @@ pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
                     // never mounts, so its mountpoint is `-` too.
                     "-".to_string()
                 } else {
-                    display_mountpoint(ds, &pool_name)
+                    display_mountpoint(&pool.pool, ds, pool.altroot.as_deref())
                 },
                 origin: {
                     let o = ds.prop_origin();
@@ -2000,31 +2058,49 @@ pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
         .collect()
 }
 
-/// The `zfs list` mountpoint cell: explicit `none` / `legacy` props pass
-/// through; everything else is rendered as `/<pool>` (the pool itself) or
-/// `/<pool>/<relative>` (a child) — the OpenZFS layout for the default
-/// `altroot`.
-pub fn display_mountpoint(ds: &DslDataset, pool_name: &str) -> String {
-    let mp = ds
-        .props
-        .get("mountpoint")
-        .ok()
-        .map(|v| match v {
-            DslPropValue::Str(s) => s,
-            DslPropValue::Int(_) => String::new(),
-        })
-        .unwrap_or_default();
-    match mp.as_str() {
-        "none" | "legacy" => mp,
-        _ if ds.name == pool_name => format!("/{pool_name}"),
-        _ if ds.name.starts_with(pool_name)
-            && ds.name.as_bytes().get(pool_name.len()) == Some(&b'/') =>
-        {
-            let rel = &ds.name[pool_name.len() + 1..];
-            format!("/{pool_name}/{rel}")
-        }
-        other => other.to_string(),
+/// The `zfs list` mountpoint cell (C `dsl_get_mountpoint`,
+/// `module/zfs/dsl_dataset.c:2729`): a value not starting with `/`
+/// (`none` / `legacy`) passes through; everything else expands to
+/// `altroot + value (+ "/" + relpath)`, where the `relpath` comes from the
+/// value's source (C `dsl_prop_get_ds`'s setpoint — see
+/// [`mountpoint_relpath`]) and a `"/"` value collapses to the `altroot`
+/// / relpath alone. An unset `altroot` reduces to the default OpenZFS
+/// layout (`/pool[/rel]`).
+///
+/// The OLD (name-ZAP) layout stores its mountpoints OX-internally — a local
+/// `"/"` on the pool root (C `spa_root_create` stores **no** record there)
+/// and the root-relative remainder on children (`"/data"`, not
+/// `"/pool/data"`) — so that layout renders the legacy name-based layout
+/// instead (the pre-`altroot` behavior, byte-verified against live C),
+/// prefixed by the `altroot`.
+pub fn display_mountpoint(dsl: &DslPool, ds: &DslDataset, altroot: Option<&str>) -> String {
+    let (value, source, origin) = match prop_resolve_chain(dsl, ds.dsobj, "mountpoint") {
+        Ok(t) => t,
+        Err(_) => return String::new(),
+    };
+    let DslPropValue::Str(value) = value else {
+        return String::new();
+    };
+    // C `dsl_get_mountpoint`: a non-`/` value (`none` / `legacy`) skips the
+    // expansion entirely.
+    if !value.starts_with('/') {
+        return value;
     }
+    let root = altroot_root(altroot);
+    if !dsl.layout_is_new() {
+        // OLD layout: the name-based layout (the legacy storage is not
+        // C-readable, so C's setpoint formula does not apply).
+        let legacy = if ds.name == dsl.name() {
+            format!("/{0}", dsl.name())
+        } else if let Some(rel) = ds.name.strip_prefix(dsl.name()) {
+            format!("/{0}/{1}", dsl.name(), rel.trim_start_matches('/'))
+        } else {
+            value
+        };
+        return format!("{root}{legacy}");
+    }
+    let rel = mountpoint_relpath(&ds.name, &source_to_string(source), origin.as_deref());
+    mountpoint_expand(&value, &rel, &root)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2064,6 +2140,8 @@ pub struct PropertyRow {
 /// The `mountpoint` row is rendered by C `dsl_get_mountpoint`'s display
 /// rules ([`mountpoint_cell`]), not the raw stored value.
 ///
+/// `altroot` is the pool's `altroot` (C `spa_altroot`; `None` when unset).
+///
 /// # Errors
 ///
 /// - [`Error::DatasetNotFound`] — no such dataset;
@@ -2072,6 +2150,7 @@ fn get_properties_impl(
     dsl: &DslPool,
     name: &str,
     props: &[String],
+    altroot: Option<&str>,
 ) -> OxideResult<Vec<PropertyRow>> {
     let full = dsl.resolve_name(name)?;
     let dsobj = dsl
@@ -2105,7 +2184,7 @@ fn get_properties_impl(
         .map(|prop| {
             let (value, source, origin) = prop_chain(dsl, ds, prop)?;
             let (value, source, origin) = if prop == "mountpoint" {
-                mountpoint_cell(ds, value, source, origin)
+                mountpoint_cell(ds, value, source, origin, altroot)
             } else {
                 (value, source, origin)
             };
@@ -2127,12 +2206,14 @@ fn get_properties_impl(
 /// an `inherited` value against the name after its origin — a `"/"` value
 /// collapsing to the relpath alone (`/` on `spapool` → `/spapool`; `/` on
 /// `spapool/data` → `/spapool/data`; a `/bar` on the origin `spapool` →
-/// `/bar/data`).
+/// `/bar/data`); every expansion prefixed by the pool's `altroot`
+/// (`/` on `spapool` with `altroot /oxalt` → `/oxalt/spapool`).
 fn mountpoint_cell(
     ds: &DslDataset,
     value: DslPropValue,
     source: String,
     origin: Option<String>,
+    altroot: Option<&str>,
 ) -> (DslPropValue, String, Option<String>) {
     if ds.name.contains('@') {
         // C `zfs get`: a snapshot's mountpoint is the `-` / `-` row.
@@ -2142,21 +2223,48 @@ fn mountpoint_cell(
         return (value, source, origin); // malformed; keep as-is
     };
     (
-        DslPropValue::Str(get_mountpoint(&ds.name, &value, &source, origin.as_deref())),
+        DslPropValue::Str(get_mountpoint(
+            &ds.name,
+            &value,
+            &source,
+            origin.as_deref(),
+            altroot,
+        )),
         source,
         origin,
     )
 }
 
 /// The `zfs get mountpoint` display value (C `dsl_get_mountpoint`'s
-/// `rendered = value + "/" + relpath`, the `"/"` value collapsing):
-/// `default` carries the dataset's full name as the relpath, `inherited`
-/// carries the name after the origin, and `local` / `received` /
-/// `temporary` carry none (the value verbatim). `none` / `legacy` are
-/// already excluded by the caller's verbatim pass (they survive this one
-/// unchanged).
-fn get_mountpoint(ds_name: &str, value: &str, source: &str, origin: Option<&str>) -> String {
-    let rel = match source {
+/// `rendered = value + "/" + relpath`, the `"/"` value collapsing, every
+/// expansion under the `altroot`): `default` carries the dataset's full
+/// name as the relpath, `inherited` carries the name after the origin, and
+/// `local` / `received` / `temporary` carry none (the value verbatim).
+/// `none` / `legacy` are excluded by the caller's verbatim pass (they
+/// survive this one unchanged).
+fn get_mountpoint(
+    ds_name: &str,
+    value: &str,
+    source: &str,
+    origin: Option<&str>,
+    altroot: Option<&str>,
+) -> String {
+    // C `dsl_get_mountpoint`: a non-`/` value (`none` / `legacy`) skips the
+    // expansion entirely.
+    if !value.starts_with('/') {
+        return value.to_string();
+    }
+    let rel = mountpoint_relpath(ds_name, source, origin);
+    mountpoint_expand(value, &rel, &altroot_root(altroot))
+}
+
+/// The `relpath` of C `dsl_get_mountpoint` (the `dsl_prop_get_ds` setpoint
+/// model — C asserts the setpoint is a name-prefix of the dataset): a
+/// `default` value carries the dataset's full name, an `inherited` value
+/// the name after its origin (the origin == self case is empty), and a
+/// `local` / `received` / `temporary` value none.
+fn mountpoint_relpath(ds_name: &str, source: &str, origin: Option<&str>) -> String {
+    match source {
         "default" => ds_name.to_string(),
         "inherited" => match origin {
             Some(o) if !o.is_empty() => {
@@ -2173,14 +2281,34 @@ fn get_mountpoint(ds_name: &str, value: &str, source: &str, origin: Option<&str>
         },
         // `local` / `received` / `temporary`: the stored value verbatim.
         _ => String::new(),
+    }
+}
+
+/// C `spa_altroot` (C `module/zfs/spa_misc.c`): `""` when the pool has no
+/// `altroot`, the special value `"/"` collapsing to `""` (no double slash).
+fn altroot_root(altroot: Option<&str>) -> String {
+    match altroot {
+        Some("/") => String::new(),
+        Some(a) => a.to_string(),
+        None => String::new(),
+    }
+}
+
+/// C `dsl_get_mountpoint`'s expansion: `root + mnt (+ "/" + relpath)`,
+/// with a `"/"` value collapsing to the `altroot` / relpath alone (C
+/// `mnt = value + 1` when the root or relpath is non-empty).
+fn mountpoint_expand(value: &str, rel: &str, root: &str) -> String {
+    let mnt = if value == "/" && (!root.is_empty() || !rel.is_empty()) {
+        ""
+    } else {
+        value
     };
     if rel.is_empty() {
-        return value.to_string();
-    }
-    if value == "/" {
-        format!("/{rel}")
+        format!("{root}{mnt}")
+    } else if rel.starts_with('@') {
+        format!("{root}{mnt}{rel}")
     } else {
-        format!("{value}/{rel}")
+        format!("{root}{mnt}/{rel}")
     }
 }
 
@@ -2776,6 +2904,7 @@ mod tests {
                 "tank".to_string(),
                 PoolEntry {
                     vdev: root.join("tank.vdev"),
+                    altroot: None,
                 },
             );
             r
@@ -4999,32 +5128,80 @@ mod tests {
         );
     }
 
+    /// L4 pin — `altroot` (C `zpool create -R <root>`): the engine pool
+    /// registry round-trips the value (create → open → [`AnyPool::altroot`]),
+    /// `zfs list`'s MOUNTPOINT expands under it, and a pool without `altroot`
+    /// renders the default `/pool/…` (the byte-verified path, zero regression).
+    #[test]
+    fn pool_altroot_roundtrip_and_mountpoint_expansion() {
+        let root = temp_root("eng_altroot");
+        let root = root.path();
+
+        Pool::create_altroot(root, "tank", VDEV_SIZE, TXG, Some("/oxalt"))
+            .expect("engine pool 'tank' with altroot");
+        {
+            let pool = Pool::open(root, "tank", TXG).expect("open 'tank'");
+            assert_eq!(
+                pool.altroot.as_deref(),
+                Some("/oxalt"),
+                "the registry round-trips altroot"
+            );
+            let rows = dataset_rows(&pool);
+            let root_row = rows.iter().find(|r| r.name == "tank").expect("root row");
+            assert_eq!(
+                root_row.mountpoint, "/oxalt/tank",
+                "the root MOUNTPOINT expands under the altroot"
+            );
+            let any = AnyPool::Engine(pool);
+            assert_eq!(
+                any.altroot(),
+                Some("/oxalt"),
+                "AnyPool::altroot sees the registry value"
+            );
+        }
+
+        // No altroot: the default layout (the byte-verified path).
+        Pool::create(root, "plain", VDEV_SIZE, TXG).expect("engine pool 'plain'");
+        let any = AnyPool::open(root, "plain").expect("AnyPool 'plain'");
+        assert_eq!(any.altroot(), None, "unset altroot is None");
+        let rows = any.dataset_rows(false);
+        let root_row = rows.iter().find(|r| r.name == "plain").expect("root row");
+        assert_eq!(
+            root_row.mountpoint, "/plain",
+            "unset altroot keeps the default /pool layout"
+        );
+    }
+
     /// D5 — the C `zfs get mountpoint` display formula
     /// ([`get_mountpoint`], C `dsl_get_mountpoint`): `default` expands the
     /// value against the dataset's full name, `inherited` against the name
     /// after its origin, and `local` / `none` / `legacy` render verbatim — a
-    /// `"/"` value collapsing to the relpath alone.
+    /// `"/"` value collapsing to the relpath alone, every expansion under
+    /// the pool's `altroot` (C `spa_altroot`).
     #[test]
     fn get_mountpoint_formula() {
         // `default`: `value + "/" + full_name` (the `"/"` collapsing).
-        assert_eq!(get_mountpoint("spapool", "/", "default", None), "/spapool");
         assert_eq!(
-            get_mountpoint("spapool/data", "/", "default", None),
+            get_mountpoint("spapool", "/", "default", None, None),
+            "/spapool"
+        );
+        assert_eq!(
+            get_mountpoint("spapool/data", "/", "default", None, None),
             "/spapool/data"
         );
 
         // `local`: the stored value verbatim (C `zfs set mountpoint=/foo`).
         assert_eq!(
-            get_mountpoint("spapool/data", "/foo", "local", None),
+            get_mountpoint("spapool/data", "/foo", "local", None, None),
             "/foo"
         );
         // `none` / `legacy` verbatim (C `zfs set mountpoint=none` / `=legacy`).
         assert_eq!(
-            get_mountpoint("spapool/data", "none", "local", None),
+            get_mountpoint("spapool/data", "none", "local", None, None),
             "none"
         );
         assert_eq!(
-            get_mountpoint("spapool/data", "legacy", "local", None),
+            get_mountpoint("spapool/data", "legacy", "local", None, None),
             "legacy"
         );
 
@@ -5032,13 +5209,48 @@ mod tests {
         // shows `/bar/data` for a `/bar` set on the pool root and inherited
         // by `spapool/data`.
         assert_eq!(
-            get_mountpoint("spapool/data", "/bar", "inherited", Some("spapool")),
+            get_mountpoint("spapool/data", "/bar", "inherited", Some("spapool"), None),
             "/bar/data"
         );
         // Origin == the dataset's own name: the relpath is empty (verbatim).
         assert_eq!(
-            get_mountpoint("spapool", "/baz", "inherited", Some("spapool")),
+            get_mountpoint("spapool", "/baz", "inherited", Some("spapool"), None),
             "/baz"
+        );
+
+        // `altroot`: every expansion is prefixed by the altroot (C
+        // `zpool create -R /oxalt` → `/oxalt/spapool`, `/oxalt/foo`).
+        assert_eq!(
+            get_mountpoint("spapool", "/", "default", None, Some("/oxalt")),
+            "/oxalt/spapool"
+        );
+        assert_eq!(
+            get_mountpoint("spapool/data", "/", "default", None, Some("/oxalt")),
+            "/oxalt/spapool/data"
+        );
+        assert_eq!(
+            get_mountpoint("spapool/data", "/foo", "local", None, Some("/oxalt")),
+            "/oxalt/foo"
+        );
+        assert_eq!(
+            get_mountpoint(
+                "spapool/data",
+                "/bar",
+                "inherited",
+                Some("spapool"),
+                Some("/oxalt")
+            ),
+            "/oxalt/bar/data"
+        );
+        // `altroot "/"` collapses to `""` (no double slash).
+        assert_eq!(
+            get_mountpoint("spapool", "/", "default", None, Some("/")),
+            "/spapool"
+        );
+        // `none` / `legacy` never expand, altroot or not.
+        assert_eq!(
+            get_mountpoint("spapool/data", "none", "local", None, Some("/oxalt")),
+            "none"
         );
     }
 }

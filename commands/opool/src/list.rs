@@ -9,9 +9,7 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_CONFIGS};
 use oxidefs_user::pool::VDEV_STATE_HEALTHY;
 use oxidefs_user::{pool_get_props, pool_names};
 
-use crate::common::{
-    CommandDescriptor, ListRow, dispatch_via_fuse, engine_mode, render_list,
-};
+use crate::common::{dispatch_via_fuse, engine_mode, render_list, CommandDescriptor, ListRow};
 
 /// `opool list` — render the active pools exactly like C `zpool list`.
 ///
@@ -156,19 +154,22 @@ fn engine_list(names: &[String]) -> Result<()> {
 /// The engine does not track checkpoint / expandsize / fragmentation, so those
 /// render as `-` (C's invalid representation); capacity is derived as
 /// `alloc * 100 / size`; dedup is the default `1.00x`; the pool is `ONLINE`
-/// with no `altroot`.
+/// with its registry `altroot` (C `zpool create -R` / `zpool import -R`,
+/// `-` when unset).
 fn engine_row(root: &Path, name: &str) -> Result<ListRow> {
-    let (size, allocated, free) = if oxidefs_server::spa_engine::spa_pool_registered(root, name) {
-        let pool = oxidefs_server::spa_engine::SpaPool::open(root, name)?;
-        let status = pool.status();
-        let size = pool.list_size();
-        let allocated = status.get_u64("allocated").unwrap_or(0);
-        let free = status.get_u64("free").unwrap_or(0);
-        (size, allocated, free)
-    } else {
-        let info = oxidefs_server::engine::Pool::open(root, name, Txg::MINIMUM)?.info();
-        (info.size, info.used, info.free)
-    };
+    let (size, allocated, free, altroot) =
+        if oxidefs_server::spa_engine::spa_pool_registered(root, name) {
+            let pool = oxidefs_server::spa_engine::SpaPool::open(root, name)?;
+            let status = pool.status();
+            let size = pool.list_size();
+            let allocated = status.get_u64("allocated").unwrap_or(0);
+            let free = status.get_u64("free").unwrap_or(0);
+            (size, allocated, free, pool.altroot)
+        } else {
+            let pool = oxidefs_server::engine::Pool::open(root, name, Txg::MINIMUM)?;
+            let info = pool.info();
+            (info.size, info.used, info.free, pool.altroot)
+        };
     let capacity = if size == 0 { 0 } else { allocated * 100 / size };
     Ok(ListRow {
         name: name.to_string(),
@@ -181,6 +182,6 @@ fn engine_row(root: &Path, name: &str) -> Result<ListRow> {
         capacity,
         dedupratio: 100,
         health: VDEV_STATE_HEALTHY,
-        altroot: None,
+        altroot,
     })
 }

@@ -59,7 +59,10 @@ pub(crate) fn cmd_import(
             bail!("opool import: no devices found in '{dir}'");
         }
         let root = oxidefs_server::engine::default_root();
-        match oxidefs_server::spa_engine::SpaPool::import(&root, name, &devices, force) {
+        // C `zpool import -R <root>`: the altroot (if given) is recorded
+        // with the imported pool (mountpoints expand under it; see
+        // `SpaPool::import`).
+        match oxidefs_server::spa_engine::SpaPool::import(&root, name, &devices, force, altroot) {
             Ok(_pool) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&desc)?);
