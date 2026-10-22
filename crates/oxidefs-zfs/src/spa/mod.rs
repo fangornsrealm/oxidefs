@@ -2905,6 +2905,19 @@ impl Spa {
             .create_dataset(name, Txg::from_u64(self.txg.lock().ensure_open_txg()))
     }
 
+    /// Create a snapshot at the current txg (C `zfs snapshot` →
+    /// `dsl_dataset_create_snapshot` → `dsl_dataset_snapshot_sync`): the
+    /// pool's open txg stamps the record, never a caller-supplied one (a
+    /// stale txg would misorder the head's snapshot chain against the
+    /// pool's last sync).
+    pub fn snapshot(&mut self, name: &str, tag: &str) -> OxideResult<u64> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl
+            .snapshot(name, tag, Txg::from_u64(self.txg.lock().ensure_open_txg()))
+    }
+
     /// Destroy a dataset of the pool at the current txg (C
     /// `zfs destroy` → `dsl_dataset_destroy`).
     pub fn destroy_dataset(&mut self, name: &str, recursive: bool, defer: bool) -> OxideResult<()> {

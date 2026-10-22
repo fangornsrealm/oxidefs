@@ -339,19 +339,6 @@ fn txg_log_time_table(now: u64, txg: u64, months: bool) -> Vec<u8> {
     buf
 }
 
-/// The child-map key a snapshot is wired under (K5 D4): the head's last
-/// path segment + `@tag` (C `zap_update` on the head dir's
-/// `dd_child_dir_zapobj` — the `zfs list -r` / `zpool import` child walk
-/// finds the snapshot there). The pool-root snapshot (`tank@s1`) keeps its
-/// full name as the key (no slash).
-#[must_use]
-fn snap_childmap_key(snap_name: &str) -> &str {
-    snap_name
-        .rsplit_once('/')
-        .map(|(_, seg)| seg)
-        .unwrap_or(snap_name)
-}
-
 /// The superblock read window (the serialized body is self-terminating; the
 /// tail is ignored on deserialize).
 const SUPERBLOCK_READ_SIZE: u64 = 256 * 1024;
@@ -4490,9 +4477,9 @@ impl DslPool {
     /// passes the space gate. The snapshot is a **record**, not data: the
     /// MVP persists the snapshot's own record object(s) (OLD layout: one
     /// MOS object + the name-ZAP entry `pool/head@tag`; NEW layout: the
-    /// full dir + dataset + ZAPs object set, wired into the head dir's
-    /// child map under `segment@tag`) — all data blocks stay in the head's
-    /// dnode (the COW'd-out blocks are the K6 deadlist/bpobj territory).
+    /// full dir + dataset + ZAPs object set, named in the head's
+    /// `ds_snapnames_zapobj` under the `tag`) — all data blocks stay in the
+    /// head's dnode (the COW'd-out blocks are the K6 deadlist/bpobj territory).
     ///
     /// Space: the record's [`DSL_DATASET_SPACE`] is charged to the **head's**
     /// dir (`dd_used_bytes` + `dd_used_breakdown[DD_USED_SNAP]` + the pool's
@@ -4543,14 +4530,16 @@ impl DslPool {
         }
         self.willuse_space(head_dsobj, DSL_DATASET_SPACE)?;
 
-        // The head's chain + dir, captured before the `&mut self` I/O (NLL).
-        let (head_dir, prev_snap_obj, prev_snap_txg, next_snap_obj) = {
+        // The head's chain + dir + snapname map, captured before the
+        // `&mut self` I/O (NLL).
+        let (head_dir, head_snapmap, prev_snap_obj, prev_snap_txg, next_snap_obj) = {
             let head = self
                 .datasets
                 .get(&head_dsobj)
                 .expect("the head is in the map");
             (
                 head.ds.ds_dir_obj,
+                head.ds.ds_snapnames_zapobj,
                 head.ds.ds_prev_snap_obj,
                 head.ds.ds_prev_snap_txg,
                 head.ds.ds_next_snap_obj,
@@ -4563,8 +4552,8 @@ impl DslPool {
         let snap_dsobj = if self.layout == DslLayout::New {
             self.snapshot_new(
                 &snap_name,
-                head_dsobj,
                 head_dir,
+                head_snapmap,
                 prev_snap_obj,
                 prev_snap_txg,
                 next_snap_obj,
@@ -4638,27 +4627,27 @@ impl DslPool {
     /// The NEW C-importable layout's snapshot record (C
     /// `dsl_dataset_create_sync_dd` + `dsl_dataset_snapshot_sync`): the full
     /// dir + dataset + ZAPs object set, the dir's head = the snapshot's own
-    /// dsobj (parent = the head's dir), and the `segment@tag` key wired
-    /// into the head dir's child map (the commit point).
+    /// dsobj (parent = the head's dir), and the `tag → dsobj` entry wired
+    /// into the head's `ds_snapnames_zapobj` (the commit point — the name
+    /// map the import walk and C `zfs list` read; the head dir's child map
+    /// holds child *datasets* only, never snapshots).
     fn snapshot_new(
         &mut self,
         snap_name: &str,
-        head_dsobj: u64,
         head_dir: u64,
+        head_snapmap: u64,
         prev_snap_obj: u64,
         prev_snap_txg: u64,
         next_snap_obj: u64,
         txg: Txg,
     ) -> OxideResult<u64> {
-        let head_childmap = self
-            .datasets
-            .get(&head_dsobj)
-            .map(|h| h.dd.dd_child_dir_zapobj)
-            .unwrap_or(0);
-        if head_childmap == 0 || head_dir == 0 {
+        if head_snapmap == 0 || head_dir == 0 {
             return Err(Error::DatasetNotFound);
         }
-        let key = snap_childmap_key(snap_name);
+        let tag = snap_name
+            .rsplit_once('@')
+            .map(|(_, t)| t)
+            .unwrap_or(snap_name);
         let guid = self.next_guid();
 
         // Claim seven object ids and lay down the seven objects (child before
@@ -4771,10 +4760,12 @@ impl DslPool {
             (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj)
         };
 
-        // Wire `segment@tag` into the head dir's child map (the commit
-        // point; C `zap_update` on the head's `dd_child_dir_zapobj`).
-        self.with_zap(txg, head_childmap, |zap, io| {
-            zap.update(key.as_bytes(), dir, io)
+        // Wire `tag → snapshot dsobj` into the head's
+        // `ds_snapnames_zapobj` (the commit point; C `zap_add` on the
+        // head's `ds_snapnames_zapobj` in `dsl_dataset_snapshot_sync` —
+        // the entry `materialize_snaps` reads on re-import).
+        self.with_zap(txg, head_snapmap, |zap, io| {
+            zap.update(tag.as_bytes(), dsobj, io)
         })?;
         // Seed the deadlist ZAP with the C `dsl_deadlist_add_key` entry
         // (`mintxg 0 -> empty bpobj`), as `create_dataset_new` does.
@@ -4959,36 +4950,39 @@ impl DslPool {
         Ok(())
     }
 
-    /// Reclaim one NEW-layout snapshot record: unwire `segment@tag` from the
-    /// head dir's child map (the commit point), free the seven objects (child
-    /// before parent), drop the in-memory entry.
+    /// Reclaim one NEW-layout snapshot record: unwire the `tag` entry from
+    /// the head's `ds_snapnames_zapobj` (the commit point), free the seven
+    /// objects (child before parent), drop the in-memory entry.
     fn free_snapshot_new(&mut self, snap_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
-        // Capture the snapshot's seven objects + the head's child map before
-        // any `mut self` I/O (NLL: don't hold the `datasets` borrow).
-        let (dir, childmap, props, snapmap, deadlist, head_childmap) = {
+        // Capture the snapshot's seven objects + the head's snapname map
+        // before any `mut self` I/O (NLL: don't hold the `datasets` borrow).
+        let (dir, childmap, props, snapmap, deadlist, head_snapmap) = {
             let d = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
             let dir = d.ds.ds_dir_obj;
             let childmap = d.dd.dd_child_dir_zapobj;
             let props = d.dd.dd_props_zapobj;
             let snapmap = d.ds.ds_snapnames_zapobj;
             let deadlist = d.ds.ds_deadlist_obj;
-            let head_childmap = snap_name
+            let head_snapmap = snap_name
                 .rsplit_once('@')
                 .and_then(|(head, _)| self.datasets.values().find(|p| p.name == head))
-                .map(|p| p.dd.dd_child_dir_zapobj)
+                .map(|p| p.ds.ds_snapnames_zapobj)
                 .unwrap_or(0);
-            (dir, childmap, props, snapmap, deadlist, head_childmap)
+            (dir, childmap, props, snapmap, deadlist, head_snapmap)
         };
 
         // The deadlist's seed bpobj (C `dsl_deadlist_free`) — read it from
         // the deadlist ZAP before the object goes.
         let dl_bpobj = self.deadlist_seed_bpobj(deadlist, txg);
 
-        // Unwire `segment@tag` from the head's child map (C `zap_remove` on
-        // the head's `dd_child_dir_zapobj`).
-        if head_childmap != 0 {
-            let key = snap_childmap_key(snap_name);
-            self.with_zap(txg, head_childmap, |zap, io| zap.remove(key.as_bytes(), io))?;
+        // Unwire the `tag` entry from the head's `ds_snapnames_zapobj` (C
+        // `zap_remove` on the head's `ds_snapnames_zapobj`).
+        if head_snapmap != 0 {
+            let tag = snap_name
+                .rsplit_once('@')
+                .map(|(_, t)| t)
+                .unwrap_or(snap_name);
+            self.with_zap(txg, head_snapmap, |zap, io| zap.remove(tag.as_bytes(), io))?;
         }
 
         // Free the seven objects (child before parent, C order).
@@ -5340,7 +5334,7 @@ impl DslPool {
     /// "cannot promote 'NAME': not a cloned filesystem"), a **swap** of roles
     /// — the clone becomes the head, the origin head becomes a clone of the
     /// (renamed) snapshot, and the snapshot moves from the origin head's
-    /// `snapnames`/child map to the clone's (so `prop_type` /
+    /// `snapnames`/`ds_snapnames_zapobj` to the clone's (so `prop_type` /
     /// `dataset_by_name` / `--snaps` listing follow it). The snapshot's name
     /// changes from `origin_head@tag` to `clone@tag` (C: the snap name is
     /// derived from the containing dir — the promoted clone is now the
@@ -5462,35 +5456,30 @@ impl DslPool {
             }
         }
 
-        // (4) Move the child-map / name-map entry (layout-dispatched).
+        // (4) Move the snap-name entry (C `dsl_dataset_promote_sync`:
+        //     `dsl_dataset_snap_remove` from the origin head's
+        //     `ds_snapnames_zapobj` + `zap_add` into the clone's — both
+        //     created empty at dataset creation; layout-dispatched).
         if self.layout == DslLayout::New {
-            let (head_childmap, clone_childmap, old_key, new_key, snap_dir) = {
+            let (head_snapmap, clone_snapmap) = {
                 let head = self.datasets.get(&origin_head_dsobj).expect("the head");
                 let clone = self.datasets.get(&clone_dsobj).expect("the clone");
-                let head_seg = self.snap_segment(&origin_head_name);
-                let clone_seg = self.snap_segment(&clone_full);
-                let snap_dir = self
-                    .datasets
-                    .get(&origin_snap_dsobj)
-                    .expect("the snap")
-                    .ds
-                    .ds_dir_obj;
-                (
-                    head.dd.dd_child_dir_zapobj,
-                    clone.dd.dd_child_dir_zapobj,
-                    format!("{}@{}", head_seg, tag),
-                    format!("{}@{}", clone_seg, tag),
-                    snap_dir,
-                )
+                (head.ds.ds_snapnames_zapobj, clone.ds.ds_snapnames_zapobj)
             };
-            if head_childmap != 0 {
-                self.with_zap(txg, head_childmap, |zap, io| {
-                    zap.remove(old_key.as_bytes(), io)
+            if head_snapmap != 0 {
+                self.with_zap(txg, head_snapmap, |zap, io| {
+                    match zap.remove(tag.as_bytes(), io) {
+                        Ok(()) => Ok(()),
+                        // C: a missing entry is tolerated (the count adjust is
+                        // the observable half of `dsl_dataset_snap_remove`).
+                        Err(Error::NotFound) => Ok(()),
+                        Err(e) => Err(e),
+                    }
                 })?;
             }
-            if clone_childmap != 0 {
-                self.with_zap(txg, clone_childmap, |zap, io| {
-                    zap.update(new_key.as_bytes(), snap_dir, io)
+            if clone_snapmap != 0 {
+                self.with_zap(txg, clone_snapmap, |zap, io| {
+                    zap.update(tag.as_bytes(), origin_snap_dsobj, io)
                 })?;
             }
         } else {
@@ -5505,17 +5494,6 @@ impl DslPool {
         self.write_dataset(origin_snap_dsobj, txg)?;
         self.mos_dirty = true;
         Ok(())
-    }
-
-    /// A head name's last path segment (`tank/data` → `data`; the pool root's
-    /// segment is the pool name) — the child-map key prefix a snapshot is
-    /// wired under (C `dsl_dataset_get_snapname`'s `{head}@tag` form).
-    fn snap_segment(&self, head_name: &str) -> String {
-        head_name
-            .rsplit_once('/')
-            .map(|(_, seg)| seg)
-            .unwrap_or(head_name)
-            .to_string()
     }
 
     /// The pool-open sweep (C `dsl_destroy_inconsistent`, dsl_pool.c:930):
@@ -13083,6 +13061,64 @@ mod tests {
         assert_eq!(new_snap.dsobj, snap_dsobj);
         assert_eq!(new_snap.name, "tank/a-clone@s1");
         assert_eq!(new_snap.dd.dd_clones, 1);
+    }
+
+    #[test]
+    fn new_layout_snapshot_survives_reopen() {
+        // C `dsl_dataset_snapshot_sync` names the snapshot in the head's
+        // `ds_snapnames_zapobj` (`tag → dsobj`); the re-import walk
+        // (`materialize_snaps`) reads exactly that ZAP — so a snapshot must
+        // be visible after a sync + reopen (root and child heads alike).
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        pool.create_dataset("a", TXG).expect("a");
+        let root_snap = pool.snapshot("tank", "s1", TXG).expect("tank@s1");
+        let child_snap = pool.snapshot("a", "b", TXG).expect("a@b");
+        pool.sync(TXG).expect("the commit");
+
+        // Reopen from the label's committed root (the `Spa` import path),
+        // as `reopen_then_create_twice_does_not_clobber_cmos` does.
+        let root = pool.last_mos_root().expect("the MOS root after the sync");
+        let ms_array = pool.metaslab_array_obj();
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+        )
+        .expect("reopen the pool");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the C-MOS offsets");
+
+        assert_eq!(
+            pool.dataset_by_name("tank")
+                .expect("the root head")
+                .snap_lookup("s1"),
+            Some(root_snap),
+            "the root's snap-name entry survives the reopen"
+        );
+        assert_eq!(
+            pool.dataset_by_name("tank@s1").map(|d| d.dsobj),
+            Some(root_snap),
+            "the root snapshot is named after the reopen"
+        );
+        assert_eq!(
+            pool.dataset_by_name("tank/a")
+                .expect("the child head")
+                .snap_lookup("b"),
+            Some(child_snap),
+            "the child's snap-name entry survives the reopen"
+        );
+        assert_eq!(
+            pool.dataset_by_name("tank/a@b").map(|d| d.dsobj),
+            Some(child_snap),
+            "the child snapshot is named after the reopen"
+        );
     }
 
     // -- dataset `reservation` (C `dsl_dataset_set_reservation`) ---------

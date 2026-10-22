@@ -155,7 +155,9 @@ impl Objset {
                 #[cfg(not(feature = "no_std"))]
                 crate::p07ab!(
                     "P07AB_OS Objset::open id={} load_dnode objid={} offset={} failed: {e:?}",
-                    id, objid, offset
+                    id,
+                    objid,
+                    offset
                 );
                 return Err(e);
             }

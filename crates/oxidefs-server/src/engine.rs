@@ -1675,6 +1675,67 @@ impl AnyPool {
         self.dsl().descendants_of(name)
     }
 
+    /// Create a snapshot (C `zfs snapshot <head>@<tag>`): the record
+    /// is created, then the pool is committed (the SPA backend commits
+    /// explicitly — C `spa_sync`'s `dsl_pool_sync` + label rewrite, the same
+    /// step `ofs create` takes; without it the mutation only exists in the
+    /// open pool's MOS and the next import reads stale state).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name or tag;
+    /// - [`Error::DatasetNotFound`] — the head does not exist;
+    /// - [`Error::NotSupported`] — the head is itself a snapshot;
+    /// - [`Error::AlreadyExists`] — the snapshot already exists;
+    /// - the mapped ZIO error on the commit failure.
+    pub fn snapshot(&mut self, head: &str, tag: &str) -> OxideResult<()> {
+        self.snapshot_create(head, tag)?;
+        self.commit()
+    }
+
+    /// C `zfs snapshot -r <head>@<tag>`: create `head@tag` and `child@tag`
+    /// for every descendant filesystem (C `zfs_snapshot` recursive: the head
+    /// plus `zfs_iter_filesystems_v2` descendants → one `zfs_snapshot_nvl`
+    /// batch), on whichever backend owns the pool.
+    ///
+    /// **All-or-nothing, all errors reported**: the check phase collects
+    /// every node that already carries the snapshot; if any exist, C prints
+    /// `cannot create snapshot '<name>': dataset already exists` for **each**
+    /// of them (tree order) and creates **nothing** — surfaced here as
+    /// [`RecursiveSnapshot::AlreadyExists`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the head is missing (C: `cannot open
+    ///   '<head>': dataset does not exist`, before any creation);
+    /// - as in [`Self::snapshot`].
+    pub fn snapshot_recursive(&mut self, head: &str, tag: &str) -> OxideResult<RecursiveSnapshot> {
+        let nodes = self.descendants_of(head)?;
+        let existing: Vec<String> = nodes
+            .iter()
+            .filter(|n| self.dsl().dataset_by_name(&format!("{n}@{tag}")).is_some())
+            .map(|n| format!("{n}@{tag}"))
+            .collect();
+        if !existing.is_empty() {
+            return Ok(RecursiveSnapshot::AlreadyExists(existing));
+        }
+        for n in &nodes {
+            self.snapshot_create(n, tag)?;
+        }
+        self.commit()?;
+        Ok(RecursiveSnapshot::Created)
+    }
+
+    /// Create one snapshot record (the per-node phase of [`Self::snapshot`]
+    /// and [`Self::snapshot_recursive`] — the commit rides on
+    /// [`Self::commit`] once per mutation, not per node).
+    fn snapshot_create(&mut self, head: &str, tag: &str) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.snapshot(head, tag, Txg::MINIMUM),
+            Self::Spa(pool) => pool.spa.snapshot(head, tag).map(|_| ()),
+        }
+    }
+
     /// The `zfs list` rows for the pool (snapshots included when
     /// `include_snaps` — C `zfs list --snaps`).
     #[must_use]
@@ -4823,6 +4884,118 @@ mod tests {
         assert!(
             matches!(AnyPool::open(root, "missing"), Err(Error::PoolNotFound)),
             "expected PoolNotFound for a name in neither registry"
+        );
+    }
+
+    /// L4 pin — `ofs snapshot` on an SPA pool (AnyPool dispatch + K4
+    /// commit): a snapshot on the SPA backend must (1) be created and
+    /// committed, (2) appear in the `zfs list --snaps` rows, (3) **survive
+    /// a re-import** — C `dsl_dataset_snapshot_sync` names the snapshot in
+    /// the head's `ds_snapnames_zapobj` (the name map the import walk reads);
+    /// wiring it into the head dir's child map instead made it invisible on
+    /// re-import — and (4) report `AlreadyExists` on a repeat; the engine
+    /// backend keeps its own dispatch and the same persistence contract.
+    #[test]
+    fn any_pool_snapshot_dispatches_and_persists() {
+        let root = temp_root("eng_anypool_snap");
+        let root = root.path();
+
+        // -- the SPA arm -----------------------------------------------------
+        let dev = root.join("snapspa.vdev");
+        fs::File::create(&dev)
+            .expect("create the spa vdev")
+            .set_len(64 << 20)
+            .expect("size the spa vdev");
+        SpaPool::create(root, "snapspa", &[dev.clone()]).expect("spa pool 'snapspa'");
+        {
+            let mut pool = SpaPool::open(root, "snapspa").expect("open 'snapspa'");
+            pool.spa.create_dataset("data").expect("snapspa/data");
+            pool.spa
+                .create_dataset("data/sub")
+                .expect("snapspa/data/sub");
+            pool.sync().expect("commit the children");
+        }
+        let mut pool = AnyPool::open(root, "snapspa").expect("open via AnyPool");
+        assert!(
+            matches!(pool, AnyPool::Spa(_)),
+            "'snapspa' is the SPA backend"
+        );
+        pool.snapshot("snapspa", "s0").expect("snap the root head");
+        pool.snapshot("snapspa/data", "s1")
+            .expect("snap the child head");
+        match pool.snapshot_recursive("snapspa/data", "r") {
+            Ok(RecursiveSnapshot::Created) => {}
+            other => panic!("expected Created from snapshot_recursive, got {other:?}"),
+        }
+        assert!(
+            pool.dataset_rows(true)
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .contains(&"snapspa/data@r"),
+            "the recursive snapshot is listed"
+        );
+        // A repeat is `AlreadyExists` (single and recursive, all-or-nothing
+        // reporting the existing nodes).
+        assert!(
+            matches!(
+                pool.snapshot("snapspa/data", "s1"),
+                Err(Error::AlreadyExists)
+            ),
+            "a repeat single snapshot is AlreadyExists"
+        );
+        match pool.snapshot_recursive("snapspa/data", "r") {
+            Ok(RecursiveSnapshot::AlreadyExists(snapshots)) => {
+                assert!(snapshots.contains(&"snapspa/data@r".to_string()));
+                assert!(snapshots.contains(&"snapspa/data/sub@r".to_string()));
+            }
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        drop(pool);
+        // The persistence contract: a fresh import (a new process's `ofs
+        // list`/`snapshot`) must still see every snapshot.
+        let reopened = AnyPool::open(root, "snapspa").expect("re-import 'snapspa'");
+        let rows = reopened.dataset_rows(true);
+        for snap in [
+            "snapspa@s0",
+            "snapspa/data@s1",
+            "snapspa/data@r",
+            "snapspa/data/sub@r",
+        ] {
+            assert!(
+                rows.iter().any(|r| r.name == snap),
+                "'{snap}' survives the re-import"
+            );
+        }
+
+        // -- the engine arm --------------------------------------------------
+        Pool::create(root, "snapeng", VDEV_SIZE, TXG).expect("engine pool 'snapeng'");
+        {
+            let mut pool = Pool::open(root, "snapeng", TXG).expect("open 'snapeng'");
+            pool.create_dataset("data", TXG).expect("snapeng/data");
+        }
+        let mut pool = AnyPool::open(root, "snapeng").expect("open via AnyPool");
+        assert!(
+            matches!(pool, AnyPool::Engine(_)),
+            "'snapeng' is the engine backend"
+        );
+        pool.snapshot("snapeng/data", "s1")
+            .expect("snap the engine child head");
+        assert!(
+            matches!(
+                pool.snapshot("snapeng/data", "s1"),
+                Err(Error::AlreadyExists)
+            ),
+            "a repeat single snapshot is AlreadyExists (engine)"
+        );
+        drop(pool);
+        let reopened = AnyPool::open(root, "snapeng").expect("re-open 'snapeng'");
+        assert!(
+            reopened
+                .dataset_rows(true)
+                .iter()
+                .any(|r| r.name == "snapeng/data@s1"),
+            "the engine snapshot survives the reopen"
         );
     }
 

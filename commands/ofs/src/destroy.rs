@@ -47,7 +47,12 @@ pub fn run(
     // OpenZFS wording (EPEM / EBUSY).
     if engine_mode() {
         let root = oxidefs_server::engine::default_root();
-        let pool_name = name.split('/').next().unwrap_or(name);
+        // The pool name is the first path segment of the HEAD (`tank@local`
+        // is a pool-root snapshot name, not a pool name — C `zfs_open`
+        // strips the `@tag` before the pool lookup; the same convention as
+        // `ofs hold` / `ofs holds`).
+        let head = name.split_once('@').map(|(h, _)| h).unwrap_or(name);
+        let pool_name = head.split('/').next().unwrap_or(head);
         // D16 (C `destroy -d` sets `type = ZFS_TYPE_SNAPSHOT`): a name
         // without `@` is refused BEFORE any pool open (probed: the message
         // fires even for an existing filesystem).
@@ -89,7 +94,8 @@ pub fn run(
         // wildcard).  The clone gate wins over the hold gate (probed).
         if name.contains('@') {
             let (head, spec) = name.rsplit_once('@').expect("checked above");
-            let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM)
+            {
                 Ok(p) => p,
                 Err(_) => {
                     eprintln!("cannot open '{head}': dataset does not exist");

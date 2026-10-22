@@ -6,7 +6,7 @@
 //! [`CommandDescriptor`].  C `zfs snapshot` is silent on success.
 
 use anyhow::{bail, Result};
-use oxidefs_core::{Error, Txg};
+use oxidefs_core::Error;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_SNAPSHOT};
 
 use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
@@ -81,7 +81,7 @@ pub fn run(
                 },
             };
             let pool_name = head.split('/').next().unwrap_or(head);
-            let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            let mut pool = match oxidefs_server::engine::AnyPool::open(&root, pool_name) {
                 Ok(p) => p,
                 Err(_) => {
                     // C: the head (or its pool) is missing →
@@ -110,7 +110,7 @@ pub fn run(
                 eprintln!("no snapshots were created");
                 std::process::exit(1);
             }
-            match pool.snapshot_recursive(head, tag_part, Txg::MINIMUM) {
+            match pool.snapshot_recursive(head, tag_part) {
                 Ok(oxidefs_server::engine::RecursiveSnapshot::Created) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&desc)?);
@@ -159,7 +159,7 @@ pub fn run(
                 },
             };
             let pool_name = head.split('/').next().unwrap_or(head);
-            let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+            let mut pool = match oxidefs_server::engine::AnyPool::open(&root, pool_name) {
                 Ok(p) => p,
                 Err(_) => {
                     // C: the head (or its pool) is missing —
@@ -169,7 +169,7 @@ pub fn run(
                     std::process::exit(2);
                 }
             };
-            if let Err(e) = pool.snapshot(head, &tag_part, Txg::MINIMUM) {
+            if let Err(e) = pool.snapshot(head, &tag_part) {
                 let (msg, rc) = match e {
                     Error::AlreadyExists => (
                         format!("cannot create snapshot '{n}': dataset already exists"),
