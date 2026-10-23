@@ -29,8 +29,14 @@
   PASS, 2026-10-23)**
   (`scratch/parity/ops/o5_open_mount.md`, D1–D8; C open/data-objset path
   pinned, three prior mis-framings corrected, L5 green bar PASS,
-  D6 CLOSED in `ea0d5c7c`, D7/D8 accepted-class — see O5 §status);
-  **O6–O12 tables: ❌ not started.** Feature + tunable inventories
+  D6 CLOSED in `ea0d5c7c`, D7/D8 accepted-class, D3 refined to
+  per-block/per-path (MOS LZ4 on both; data-objset C LZ4 / OX plain) —
+  see O5 §status); **O6 table ✅ (Phase 1 oracle extraction,
+  2026-10-23)**
+  (`scratch/parity/ops/o6_read.md`, D1–D9: C read path pinned
+  `file:line`, OX surface code-verified, D1/D3/D4/D5/D6/D8 parity,
+  D2 salted-checksum open gap accepted, D7/D8 🔍 Phase 2, D9 out of
+  scope); **O7–O12 tables: ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
@@ -78,7 +84,18 @@
   the two encodings; `decode_mos.py` now recognizes both) and D8 (root
   `ds_referenced_bytes ≈ 2^64`, size accounting — C renders `referenced
   16.0E`, reads/mounts fine). C control pool restored ONLINE.
-  **O6–O12: not started — next op O6 (read).**
+  **O6 Phase 1 ✅ (oracle extraction, 2026-10-23)** — C read path pinned
+  (`zfs_vnops.c:329` → `dmu.c:1201/1268` → `zio.c:1818` → `arc.c:1466/
+  1625` → `zap.c:490/879` → `sa.c:1486/1505`), OX surface mapped
+  (`zfsfs/fs.rs:669`, `dmu/objset.rs:333`, `arc/mod.rs:740/1052`,
+  `compress.rs:328`, `zap/`, `sa/core.rs:455`); D1–D9 clustered (D1
+  pipeline order / D3 compression / D4 embedded / D5 mirror failover /
+  D6 ZAP / D8 tail-rule = PARITY, D2 salted-checksum = accepted open
+  gap, D7 SA + D8 EOF-read = Phase 2, D9 ZIL = O7/O8); the prior "OX
+  cannot read C lz4" gap **narrowed** (proven on the fully-LZ4 C golden
+  for all metadata in O2 L3) to user-data znode blocks + SA znode attrs.
+  **Next: O6 Phase 2 green bar (L3 on a C pool with LZ4 user data).**
+  **O7–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -385,7 +402,9 @@ done) and **Deferred** (after the core green bar).
   presence ✅ parity (Phase 2 re-verified on fresh cells); D2 child-fs
   data-objset shape ✅ parity (Phase 2 byte-diffed: `objset_phys`,
   meta-dnode geometry, object set, MASTER_NODE ZAP all match); D3
-  objset-root compression ⚠️ ALLOCATION (C LZ4 / OX plain, 99.06); D4 ZIL
+  data-objset block compression ⚠️ ALLOCATION (**refined 2026-10-23**:
+  MOS LZ4 on **both**; data-objset C LZ4 / OX plain, 99.06; O5 D3/D1
+  notes corrected); D4 ZIL
   header at open ✅ parity (HOLE, lazy); D5 mount-time master-node read
   ⚠️ OUT OF OX SCOPE (Phase 2 empirically confirmed C reads/mounts the OX
   master node); D6 O3 D5 dataset-get open-gap ✅ **CLOSED in `ea0d5c7c`**
@@ -424,14 +443,31 @@ done) and **Deferred** (after the core green bar).
 
 ### O6 read (data + metadata) — Core
 
-- **C path:** `zfs_read`/`zfs_getattr` → `zfs_znode.c` → `dmu_read`
-  (`dmu.c`) → ARC (`arc.c`) → `dbuf_read` (`dbuf.c`) → block load
-  (`dnode.c` `dnode_load` + checksum verify + **`zio_decompress` lz4/zstd**)
-  → `zfs_sa.c`.
-- **Rust:** `os.read`, dbuf/dnode, ARC, `compress.rs`, `sa/`.
-- **Layers:** L3 (read a C pool whose data blocks are **lz4-compressed** —
-  OX's reader must decode lz4/zstd byte-identical; this is a known open
-  gap), L4 (checksum verify, lsize/psize, embedded blocks, DEDUP-off path).
+- **C path:** `zfs_read` (`zfs_vnops.c:329`) → `dmu_read`/`dmu_read_impl`
+  (`dmu.c:1268/1201`: the `dn_maxblkid==0` tail rule, `DMU_DIRECTIO`,
+  chunked `dmu_buf_hold_array_by_dnode`) → `dbuf_read_impl` (`dbuf.c:1591`)
+  → ARC → `zio_read_bp_init` (`zio.c:1818`: decompress pushed first ⇒
+  completes last — **checksum verified over the compressed bytes first**,
+  `arc.c:1625→1466`) → `zio_decompress_data` (`zio_compress.c:155`) →
+  ZAP (`zap.c:490/879`) / SA (`sa.c:1486/1505`).
+- **Rust:** `zfsfs/fs.rs:669`, `dmu/objset.rs:333` (embedded + hole),
+  `dmu/dbuf.rs:147`, `arc/mod.rs:740` (mirror failover) / `:1052`
+  (transform order), `io/zio.rs:490`, `compress.rs:328`, `zap/`,
+  `sa/core.rs:455`, `commands/ofs` (`fs read`/`fs stat`).
+- **Layers:** L3 (read a C pool with **lz4-compressed user data** — OX
+  must decode lz4 byte-identical; **narrowed 2026-10-23**: proven on the
+  fully-LZ4 C golden for all metadata in O2 L3 15/15; the open surface
+  is znode content blocks + SA znode attrs), L4 (checksum verify over
+  compressed bytes, lsize/psize, embedded blocks, DEDUP-off path,
+  mirror failover — L4 pins exist).
+- **Phase 1 ✅ (2026-10-23)** — `scratch/parity/ops/o6_read.md`: D1
+  pipeline order / D3 compression / D4 embedded / D5 failover / D6 ZAP /
+  D8 tail-rule = PARITY; D2 (salted/label/gang/zilog checksums unwired in
+  OX; f2/f4/sha256/sha512/zilog2/noparity + the salted trio implemented)
+  = accepted MVP open gap; D7 (SA znode attrs) + D8 (EOF read) = Phase 2
+  green bar; D9 (ZIL) = O7/O8 scope. **Next: Phase 2 — L3 on a fresh C
+  pool with C-written LZ4 user data (`ofs fs read` byte-identical +
+  `ofs fs stat` match).**
 
 ### O7 write (data + metadata) — Core
 
