@@ -6797,11 +6797,13 @@ fn c_data_objset(
         .count();
     match (meta.dn_nlevels, n_top) {
         (1, _) => {
+            // Keep the **dense** leaf indexing: object id = leaf-index * 32 +
+            // slot, and a freed leaf is a hole at its original index (C frees
+            // a leaf without shifting the rest). Dropping holes here would
+            // collapse later leaves onto earlier indices (the O6 128→64 / 256→96
+            // misregistration).
             for i in 0..meta.dn_nblkptr as usize {
-                let bp = meta.blkptr(i);
-                if !bp.is_hole() {
-                    level0.push(bp);
-                }
+                level0.push(meta.blkptr(i));
             }
         }
         (_, 1) => {
@@ -6828,13 +6830,13 @@ fn c_data_objset(
                     .map_err(zio_err)?;
                 if lvl == 1 {
                     // The level-1 block: its blkptrs are the level-0 array
-                    // blocks (holes are skipped — C frees a leaf without
-                    // shifting the rest).
+                    // blocks. Keep them **dense** (a freed leaf is a hole at its
+                    // original index, C frees a leaf without shifting the rest), so
+                    // the registry's `objid = leaf-index * 32 + slot` stays aligned —
+                    // dropping holes here would collapse later leaves onto earlier
+                    // indices (the O6 128→64 / 256→96 misregistration).
                     for chunk in bytes.chunks_exact(bp_raw_len) {
-                        let b = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
-                        if !b.is_hole() {
-                            level0.push(b);
-                        }
+                        level0.push(BlkPtr::from_raw(blkptr_raw_from_bytes(chunk)));
                     }
                     break;
                 }
@@ -11230,6 +11232,127 @@ mod tests {
             sb.next_objset_id,
             crate::dmu::space::next_free_id(&got),
             "lowest-free, matching C dmu_object_alloc"
+        );
+    }
+
+    #[test]
+    fn c_data_objset_registry_is_dense_over_sparse_leaves() {
+        // O6 regression: a C dataset's dnode array is **sparse** — C frees a
+        // level-0 leaf without shifting the rest, leaving holes between live
+        // leaves. The registry must map `objid = leaf-index * 32 + slot` using
+        // the leaf's *original* index, not its position in a hole-filtered
+        // list. The O6 bar hit exactly this: leaves at indices 0/1/4/8 with
+        // holes at 2/3/5/6/7 misregistered object 128 (block 4) as 64 and
+        // object 256 (block 8) as 96, so `os.dnode(128)` / `os.dnode(256)`
+        // returned `NotFound` ("no such file or directory") while the objects
+        // in the first two contiguous blocks (2, 34) read fine.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+        pool.sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+
+        const DSOBJ: u64 = 100; // a synthetic data-objset id (distinct from the MOS)
+        const LEAF: u64 = 1 << 14; // 16 KiB dnode-array block (32 slots)
+        const L1: u64 = 1 << 14; // 16 KiB level-1 block (128 leaf slots)
+
+        // Leaf block **index 0**: one live record at slot 1 (objid 0*32+1 = 1).
+        let off0 = pool.sb.alloc_block(LEAF).expect("alloc leaf 0");
+        let mut blk0 = vec![0u8; LEAF as usize];
+        let mut d0 = DnodePhys::zeroed();
+        d0.dn_type = ot::ZNODE; // a live record (non-zero type)
+        blk0[DNODE_MIN_SIZE..2 * DNODE_MIN_SIZE].copy_from_slice(&d0.to_bytes());
+        let bp0 = pool
+            .write_plain_block(
+                LEAF,
+                [off0, 0, 0],
+                ot::DNODE,
+                0,
+                Zbookmark::from_parts(DSOBJ, 0, 0, 0),
+                &blk0,
+                TXG,
+            )
+            .expect("write leaf 0");
+
+        // Leaf block **index 4**: one live record at slot 0 (objid 4*32+0 = 128).
+        let off4 = pool.sb.alloc_block(LEAF).expect("alloc leaf 4");
+        let mut blk4 = vec![0u8; LEAF as usize];
+        let mut d4 = DnodePhys::zeroed();
+        d4.dn_type = ot::ZNODE;
+        blk4[0..DNODE_MIN_SIZE].copy_from_slice(&d4.to_bytes());
+        let bp4 = pool
+            .write_plain_block(
+                LEAF,
+                [off4, 0, 0],
+                ot::DNODE,
+                0,
+                Zbookmark::from_parts(DSOBJ, 0, 0, 4),
+                &blk4,
+                TXG,
+            )
+            .expect("write leaf 4");
+
+        // Level-1 block: leaf blkptrs at indices 0 and 4 live, **holes at 1,2,3**
+        // (and 5..127) — the sparse shape. A hole-filtered walk would collapse
+        // leaf 4 onto index 1 and misregister its object as 32, not 128.
+        let off1 = pool.sb.alloc_block(L1).expect("alloc level-1");
+        let mut l1 = vec![0u8; L1 as usize];
+        let bs = mem::size_of::<BlkPtrRaw>();
+        l1[0..bs].copy_from_slice(&blkptr_raw_to_bytes(&bp0.to_raw()));
+        l1[4 * bs..5 * bs].copy_from_slice(&blkptr_raw_to_bytes(&bp4.to_raw()));
+        let l1_bp = pool
+            .write_plain_block(
+                L1,
+                [off1, 0, 0],
+                ot::DNODE,
+                1,
+                Zbookmark::from_parts(DSOBJ, 0, 1, 0),
+                &l1,
+                TXG,
+            )
+            .expect("write level-1");
+
+        // Meta dnode: `dn_nlevels == 2` single chain (slot 0 → the level-1
+        // block), `dn_maxblkid == 4` (leaf 4 is the highest live leaf).
+        let mut meta = DnodePhys::zeroed();
+        meta.dn_type = ot::DNODE;
+        meta.dn_nlevels = 2;
+        meta.dn_nblkptr = 1;
+        meta.dn_maxblkid = 4;
+        meta.dn_indblkshift = (L1.trailing_zeros()) as u8; // log2(16 KiB) = 14
+        meta.set_blkptr(0, l1_bp);
+        let mut os_phys = ObjsetPhys::zeroed();
+        os_phys.os_meta_dnode = meta;
+        os_phys.os_type = 2; // DMU_OST_ZFS
+        let root_off = pool
+            .sb
+            .alloc_block(OBJSET_PHYS_SIZE_V3 as u64)
+            .expect("alloc the data root");
+        let root_bp = pool
+            .write_plain_block(
+                OBJSET_PHYS_SIZE_V3 as u64,
+                [root_off, 0, 0],
+                ot::OBJSET,
+                0,
+                Zbookmark::from_parts(DSOBJ, 0, DATA_ROOT_LV, 0),
+                &os_phys.to_bytes(),
+                TXG,
+            )
+            .expect("write the data root");
+
+        // The registry is a view over the C dnode array: object ids at their
+        // *true* leaf indices (dense), never the hole-filtered enumeration.
+        let (rec, c_views, _offs) =
+            c_data_objset(&arc(), &exec, TXG, DSOBJ, root_bp).expect("c_data_objset");
+        let got: alloc::collections::BTreeSet<u64> = rec.objects.keys().copied().collect();
+        assert_eq!(
+            got,
+            alloc::collections::BTreeSet::from([1u64, 128]),
+            "leaf 4's object is 128 (4*32+0), not the collapsed 32 (1*32+0)"
+        );
+        assert!(
+            c_views.contains_key(&(DSOBJ, 1)) && c_views.contains_key(&(DSOBJ, 128)),
+            "a per-dataset C-view names each record's true array slot"
         );
     }
 

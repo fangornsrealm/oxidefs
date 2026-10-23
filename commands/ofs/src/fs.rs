@@ -43,8 +43,11 @@ pub fn fs_error_detail(e: &Error) -> String {
 ///
 /// K9 G3.3 follow-up: a `<pool>/<ds>` name tries the **in-pool** (C layout,
 /// A→B) surface first, then falls back to the **standalone** vdev surface
-/// (the B→A `zfsfs` layout, `<root>/fs/<name>.vdev`). A slashless name goes
-/// straight to the standalone surface.
+/// (the B→A `zfsfs` layout, `<root>/fs/<name>.vdev`). A slashless name
+/// tries the standalone surface first, then the in-pool surface — under C
+/// naming a registered pool's **root** dataset is named exactly after the
+/// pool (pool `ctest2`'s root fs is `ctest2`), so a slashless name is also
+/// the pool-root address (the O6 bar reads the C golden's root fs this way).
 fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
     let root = oxidefs_server::engine::default_root();
     let txg = Txg::MINIMUM;
@@ -58,7 +61,10 @@ fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
     } else {
         oxidefs_server::engine::zpl_mount(&root, dataset, txg)
             .map(oxidefs_server::engine::ZplMount::Standalone)
-            .map_err(|e| (e.clone(), e))
+            .or_else(|e_standalone| {
+                oxidefs_server::engine::zpl_mount_in_pool(&root, dataset, txg)
+                    .map_err(|e_inpool| (e_inpool, e_standalone))
+            })
     };
     match mount {
         Ok(m) => m,
@@ -66,6 +72,9 @@ fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
         // error is the in-pool attempt's (e.g. `Error::Corrupt`), not the
         // standalone fallback's `NotFound` ("dataset does not exist") —
         // which would mask it. Surface the in-pool error when both fail.
+        // A slashless name tried standalone first: surface the standalone
+        // error (the C "dataset does not exist" wording for a name that is
+        // neither a vdev nor a pool root).
         Err((e_inpool, e_standalone)) => {
             let e = if in_pool { &e_inpool } else { &e_standalone };
             eprintln!(

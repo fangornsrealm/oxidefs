@@ -31,12 +31,17 @@
   pinned, three prior mis-framings corrected, L5 green bar PASS,
   D6 CLOSED in `ea0d5c7c`, D7/D8 accepted-class, D3 refined to
   per-block/per-path (MOS LZ4 on both; data-objset C LZ4 / OX plain) —
-  see O5 §status); **O6 table ✅ (Phase 1 oracle extraction,
-  2026-10-23)**
+  see O5 §status); **O6 table ✅ (Phase 1 oracle + Phase 2 green bar
+  PASS, 2026-10-23)**
   (`scratch/parity/ops/o6_read.md`, D1–D9: C read path pinned
   `file:line`, OX surface code-verified, D1/D3/D4/D5/D6/D8 parity,
-  D2 salted-checksum open gap accepted, D7/D8 🔍 Phase 2, D9 out of
-  scope); **O7–O12 tables: ❌ not started.** Feature + tunable inventories
+  D2 salted-checksum open gap accepted, D7/D8 ✅ Phase 2 green bar PASS,
+  D9 out of scope; **Phase 2 root cause fixed**: A→B data-objset import
+  collapsed a *sparse* C dnode array — sparse leaves misregistered objects
+  at the hole-filtered enumeration index (128→64, 256→96) instead of the
+  true leaf index; `c_data_objset` now keeps the level-0 list dense,
+  matching `c_root_superblock`; regression test added); **O7–O12 tables:
+  ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
@@ -94,7 +99,18 @@
   gap, D7 SA + D8 EOF-read = Phase 2, D9 ZIL = O7/O8); the prior "OX
   cannot read C lz4" gap **narrowed** (proven on the fully-LZ4 C golden
   for all metadata in O2 L3) to user-data znode blocks + SA znode attrs.
-  **Next: O6 Phase 2 green bar (L3 on a C pool with LZ4 user data).**
+  **O6 Phase 2 ✅ (green bar PASS, 2026-10-23)** — the narrow gap is now
+  closed: all three znodes (lz4file / holefile / mixedfile) read
+  byte-identical + D7/D8 surface matches the C golden. **Root cause:** the
+  A→B data-objset import (`c_data_objset`) collapsed a *sparse* C dnode
+  array — C frees a level-0 leaf without shifting the rest, but the import
+  filtered out hole leaves and then registered objects at the
+  hole-filtered *enumeration* index (`leaf 4 → 64`, `leaf 8 → 96`), so
+  objects **128** and **256** were missing ("no such file or directory")
+  while objects in the first two *contiguous* leaves (2, 34) read fine.
+  Fix: keep the level-0 list **dense** (holes at their original index),
+  matching the already-correct `c_root_superblock` MOS path; regression
+  test `c_data_objset_registry_is_dense_over_sparse_leaves` pins it.
   **O7–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
@@ -465,9 +481,41 @@ done) and **Deferred** (after the core green bar).
   D8 tail-rule = PARITY; D2 (salted/label/gang/zilog checksums unwired in
   OX; f2/f4/sha256/sha512/zilog2/noparity + the salted trio implemented)
   = accepted MVP open gap; D7 (SA znode attrs) + D8 (EOF read) = Phase 2
-  green bar; D9 (ZIL) = O7/O8 scope. **Next: Phase 2 — L3 on a fresh C
-  pool with C-written LZ4 user data (`ofs fs read` byte-identical +
-  `ofs fs stat` match).**
+  green bar; D9 (ZIL) = O7/O8 scope.
+- **Phase 2 ✅ (2026-10-23) — GREEN BAR PASS.** L3 on the C golden
+  (`scratch/parity/o6/c/c0.img`, pool `ctest2`, ds 54 root fs): all three
+  znodes read **byte-identical** to C's `cat` + D7/D8 surface matches
+  `golden/stat_c.txt`:
+  | cell | result |
+  |------|--------|
+  | `fs read ctest2 holefile` (bonus-only hole dnode, 1 MiB) | ✅ byte-identical (1048576 zeros) |
+  | `fs read ctest2 lz4file` (non-embedded LZ4, 16 K) | ✅ byte-identical |
+  | `fs read ctest2 mixedfile` (embedded LZ4, 8 K) | ✅ byte-identical |
+  | `fs read mixedfile --offset 0 --len 512` | ✅ `cmp` vs `head -c 512` golden |
+  | `fs read mixedfile --offset 512 --len 1000` (D8 past-data) | ✅ 1000 zero bytes |
+  | `fs stat` ×3 | ✅ sizes 16384 / 1048576 / 8192, mode 0644, uid/gid 0 |
+  **Root cause (fixed):** the A→B data-objset import (`dsl/pool.rs`
+  `c_data_objset`) collapsed the **sparse** C dnode array. C frees a level-0
+  leaf without shifting the rest, so the leaf index is the *position in the
+  level-1 blkptr array*, but the import filtered out hole leaves and then
+  registered objects as `enumeration-index * 32 + slot` — so a leaf at array
+  index 4 became base 64 and index 8 became base 96. The O6 golden's data
+  objset has live leaves at **[0, 1, 4, 8]** (holes at 2/3/5/6/7), so object
+  **128** (holefile, leaf 4) was misregistered as 64 and object **256**
+  (mixedfile, leaf 8) as 96 → `os.dnode(128)`/`os.dnode(256)` returned
+  `NotFound` ("no such file or directory") while objects in the first two
+  *contiguous* leaves (2 = lz4file, 34 = root dir) read fine. Fix: keep the
+  level-0 list **dense** (holes retained at their original index in both the
+  `dn_nlevels == 1` and the single-chain arms), matching the already-correct
+  MOS path (`c_root_superblock`) — the registry loop already skipped holes and
+  bounded the walk by `dn_maxblkid`. Regression test
+  `c_data_objset_registry_is_dense_over_sparse_leaves` pins a sparse array
+  (leaves at indices 0 & 4) and asserts the true object ids `{1, 128}` (the
+  buggy code yields `{1, 32}`); verified to FAIL on the old code and PASS on
+  the fix. `git status`: the fix + test in `crates/oxidefs-zfs/src/dsl/pool.rs`
+  (+ the prior-session `commands/ofs/src/fs.rs` slashless-dataset `fs_mount`
+  fix, which the O6 bar depends on).
+- **Next:** O7 write (symmetric direction — OX writes, C reads).
 
 ### O7 write (data + metadata) — Core
 
