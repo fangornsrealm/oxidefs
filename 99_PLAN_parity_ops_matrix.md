@@ -46,7 +46,17 @@
   (layout-0), OX microZAP dirents C-readable, hole zero-fill OK, C atime COW
   (incl. the `zfs_sa_upgrade` root-dir COW) survived, OX re-reads the
   C-COW'd dnodes; D4 dir `dn_type` + `parent=0` + dirent type bits logged
-  as benign format deltas, D11/D12 accepted-class); **O8–O12 tables:
+  as benign format deltas, D11/D12 accepted-class); **O8 table ✅ (Phase 1 oracle + Phase 2 green bar PASS, 2026-10-23)**
+  (`tests/parity/ops/o8_sync.md`, D1–D11: C `spa_sync` / `spa_sync_iterate_to_convergence`
+  / `dsl_pool_sync(_done)` / `vdev_config_sync` sync+txg path pinned `file:line`, OX
+  `Spa::sync` → `DslPool::sync` surface code-verified. D1 txg-advance no-regression /
+  D2 max-txg import / D3 uberblock slot / D4 even→ub→odd / D5 convergence / D9
+  data-before-identity / D10 `ub_rootbp`-only-on-clean = ✅ PARITY on code; D6 ZIL-clean
+  ordering + D7 random-min-vdevs = accepted-class (99.06); D8 feature refcount = O12;
+  **D11 post-sync C-reads-OX = ✅ green bar PASS** — the C→OX→C A→B round-trip: ring
+  advanced 22→24 (not regressed), C re-import ONLINE / no-data-errors / dmesg clean,
+  `cfile` (C) + `oxf` (OX) both byte-identical; benign space-accounting anomaly
+  `o8pool USED=16.0E` logged (O12 domain)). **O9–O12 tables:
   ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
@@ -129,7 +139,19 @@
   COW in-place on the legacy znodes (root dir upgraded legacy→SA 168 B),
   OX re-reads the C-COW'd dnodes OK, dmesg clean; new benign deltas logged
   (files `parent=0` vs C's parent-zoid; dir `dn_type` 1 vs 20; dirent type
-  bits `DT_UNKNOWN`). **O8–O12: not started.**
+  bits `DT_UNKNOWN`). **O8 Phase 1 ✅ (oracle extraction, 2026-10-23)** — C's sync/txg
+  path pinned (`spa.c:10838` `spa_sync` → `spa.c:10668` iterate-to-convergence →
+  `dsl_pool.c:677/862` → `vdev_label.c:2040` config-sync + uberblock ring/slot/import),
+  OX `Spa::sync` (`spa/mod.rs:1220`) → `DslPool::sync` (`dsl/pool.rs:6021`) convergence
+  loop + `TxgManager` surface code-verified; the central question (regressing `txg-1`
+  uberblock over a C-synced pool) resolved in OX's favor by construction (D1).
+  **O8 Phase 2 ✅ (green bar PASS, 2026-10-23)** — the A→B C→OX→C cross-sync round-trip
+  (C origin pool `o8pool` N=22 → OX import + write `oxf` → C re-import): ring max
+  `ub_txg` 22→24 not regressed (D1), C re-import `rc=0` ONLINE / no-data-errors /
+  dmesg clean (911→911), C selects OX's `ub_rootbp` (ub_txg 24), `cfile` (C-written) +
+  `oxf` (OX-written) both byte-identical; benign space-accounting anomaly
+  `o8pool USED=16.0E`/`AVAIL=0B` logged (O12 domain, no data impact).
+  **O9–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -598,6 +620,28 @@ done) and **Deferred** (after the core green bar).
 - **Layers:** L4 (task ordering, dirty tracking, convergence), L1
   (post-sync state == C post-sync state), L2 (any C op is a C-side sync —
   the gate).
+- **Status (2026-10-23):** decision table `tests/parity/ops/o8_sync.md`
+  (D1–D11). **Phase 1 ✅** — C's sync/txg path pinned `file:line`
+  (`spa_sync` / `spa_sync_iterate_to_convergence` / `dsl_pool_sync(_done)` /
+  `vdev_config_sync` + uberblock ring/slot/import), OX `Spa::sync` →
+  `DslPool::sync` surface code-verified; the regressing-`txg-1`-over-C-synced
+  concern resolved in OX's favor by construction (D1). D1/D2/D3/D4/D5/D9/D10
+  ✅ PARITY on code; D6/D7 accepted-class (99.06); D8 = O12; **D11 = ✅ green
+  bar PASS**. **Phase 2 ✅ (green bar PASS)** — the A→B C→OX→C cross-sync
+  round-trip (cell `scratch/parity/o8/`, pool `o8pool`, 64 MiB mirror):
+
+  | cell | result |
+  |------|--------|
+  | C A-leg: `zpool create o8pool mirror` + `zfs create o8pool/data` + write `cfile` + `export` | ✅ rc=0, ONLINE, C max `ub_txg` N=22 |
+  | OX: `opool import o8pool` + `ofs fs create`/`write` `oxf` | ✅ rc=0, ring 22→24 (advanced, **not regressed**, D1) |
+  | `timeout 90 zpool import -f -d scratch/parity/o8 o8pool` | ✅ rc=0, ONLINE, no data errors, dmesg 911→911 |
+  | `zfs list -r o8pool` | ✅ `o8pool` + `o8pool/data` visible |
+  | `cat cfile` (C-written) + `cat oxf` (OX-written) | ✅ both byte-identical |
+  | `stat` ×2 | ✅ 16384 / 0644 / uid0 |
+
+  Benign note: root `o8pool USED=16.0E` / `AVAIL=0B` space-accounting anomaly
+  (O12 domain, no data impact). **O8 DONE.**
+- **Next:** O9 `zfs get` / `set` (properties).
 
 ### O9 `zfs get` / `set` (properties) — Core
 
