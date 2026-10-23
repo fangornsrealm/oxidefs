@@ -91,6 +91,14 @@ OT = {0: 'NONE', 1: 'OBJ_DIR', 2: 'OBJ_ARRAY', 3: 'PACKED_NVL',
       50: 'DEADLIST', 51: 'DEADLIST_HDR', 52: 'DSL_CLONES',
       53: 'BPOBJ_SUBOBJ'}
 DMU_OT_NUMTYPES = 54
+# objset_phys.os_type is a dmu_objset_type_t (include/sys/fs/zfs.h:67-76),
+# NOT a dmu_object_type_t -- so os_type labels must use this table (MOS=1,
+# fs=2, zvol=3), not ot_name().
+DMU_OST = {0: 'NONE', 1: 'META', 2: 'ZFS', 3: 'ZVOL'}
+
+
+def ost_name(t):
+    return DMU_OST.get(t, f'OST({t})')
 # Fork new-type encoding (include/sys/dmu.h; Klaras-custom bswap order):
 # t & 0x80 -> bswap = t&0x1f, metadata = t&0x40, encrypted = t&0x20.
 BSWAP = {0: 'UINT8', 1: 'UINT16', 2: 'UINT32', 3: 'UINT64', 4: 'ZAP',
@@ -115,6 +123,22 @@ def is_zap_type(t):
         return (t & 0x1f) == 4          # new-type ZAP (e.g. 196, 228)
     return t in (1, 13, 14, 15, 20, 21, 22, 24, 27, 28, 31, 32, 37, 38, 39, 40,
                  41, 42, 43, 45, 46, 47, 48, 50, 52)
+
+
+def is_dataset_record(core):
+    """True if a dnode core is a dsl_dataset record.
+
+    The Klaras fork *zapifies* a dataset record when any per-dataset
+    zfeature is activated by a write (dsl_dataset.c:1124-1146 ->
+    dmu_object.c:459 dmu_object_zapify): dn_type is rewritten from
+    DMU_OT_DSL_DATASET (16, legacy UINT64) to DMU_OTN_ZAP_METADATA (196),
+    bumping SPA_FEATURE_EXTENSIBLE_DATASET.  So a dataset record's dn_type
+    is EITHER 16 (never zapified, e.g. $ORIGIN / zvol) OR 196 (zapified,
+    e.g. a compressed fs after a write).  The discriminator that both share
+    -- and that no other 320B-bonus object (DEADLIST type 50, SPACE_MAP
+    type 8) does -- is the 320B dsl_dataset_phys bonus.
+    """
+    return core['type'] in (16, 196) and core['bonuslen'] == 320
 
 
 def u16(b, o=0): return struct.unpack_from('<H', b, o)[0]
@@ -406,6 +430,191 @@ def zap_decode(dnode_raw, bps, spa):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Data-objset walk (O5 open/mount): decode a dataset's data objset from its
+# ds_bp.  A fresh data objset's meta-dnode has dn_nlevels == 6 (dmu_objset.c
+# :1090-1120, DN_MAX_OBJECT = 2^48, dnode.h:100), so the walker is generic:
+# it follows each blkptr's `lvl` field down to the level-0 dnode-array leaf
+# blocks.  Leaf index I holds dnodes [I*32, (I+1)*32) (DNODE_SHIFT = 5, 16K
+# leaf / 512B dnode); expanding a node at index idx yields children at
+# idx*32 + slot.
+# ---------------------------------------------------------------------------
+
+def ds_bonus(raw):
+    c = dnode_core(raw)
+    off = 64 + c['nblkptr'] * BLKPTR_SIZE
+    return raw[off:off + c['bonuslen']]
+
+
+def dataset_tables(dnodes, spa):
+    """Build (names: dsobj -> 'pool/child/...', dss: dsobj -> ds_bp-or-None)
+    from the MOS dnode list.  Names: a dsl_dir (type 12) belongs to the
+    dataset of bonus dd_... ; its child-map ZAP (dd_child_zapobj, bonus
+    offset 32) maps child name -> child dsobj.  The dataset's dsl_dir is
+    found via the dataset bonus ds_dir_obj (offset 0), so a dir is linked
+    to its parent dataset before its children are named.
+    Returns (names, dss, dsdir: dsobj -> dir_obj)."""
+    raw_by_obj = {oid: raw for oid, li, slot, raw in dnodes}
+    core_by_obj = {oid: dnode_core(raw) for oid, raw in raw_by_obj.items()}
+    dir_of_ds = {}
+    for oid, c in core_by_obj.items():
+        if is_dataset_record(c):
+            bonus = ds_bonus(raw_by_obj[oid])
+            if len(bonus) >= 8:
+                dir_of_ds[oid] = u64(bonus, 0)   # ds_dir_obj
+    ds_of_dir = {d: ds for ds, d in dir_of_ds.items() if d}
+    child_of = {}                       # (parent_dsobj, child_dsobj) -> name
+    for oid, c in core_by_obj.items():
+        if c['type'] != 12 or c['bonuslen'] < 48:
+            continue
+        parent_ds = ds_of_dir.get(oid)
+        childzap = u64(ds_bonus(raw_by_obj[oid]), 32)
+        if parent_ds is None or not childzap:
+            continue
+        ents = zap_decode(raw_by_obj[oid], dnode_bps(raw_by_obj[oid], c['nblkptr']), spa)
+        if ents:
+            for n, v, cd, h in ents:
+                if v:
+                    child_of[(parent_ds, v[0])] = n
+    names = {}
+    for (parent, child), n in child_of.items():
+        if parent not in names:
+            names[parent] = ''
+        names[child] = f'{names[parent]}/{n}' if names[parent] else n
+    dss = {}
+    for oid, c in core_by_obj.items():
+        if not is_dataset_record(c):
+            continue
+        bonus = ds_bonus(raw_by_obj[oid])
+        bp = None
+        if len(bonus) >= 128 + BLKPTR_SIZE:
+            bp = bp_decode(bonus[128:128 + BLKPTR_SIZE])
+        dss[oid] = bp
+    return names, dss, dir_of_ds
+
+
+def walk_dnode_tree(spa, meta_bps):
+    """Follow the meta-dnode blkptr chain down to the level-0 dnode-array
+    leaf blocks.  Returns [(leaf_index, bp), ...] sorted by leaf index."""
+    cur = [(i, bp) for i, bp in enumerate(meta_bps) if bp is not None]
+    leaves = []
+    while cur:
+        nxt = []
+        for idx, bp in cur:
+            if bp['emb']:
+                continue
+            if bp['lvl'] == 0:
+                leaves.append((idx, bp))
+                continue
+            arr = spa.read_block(bp)
+            if arr is None:
+                continue
+            n = len(arr) // BLKPTR_SIZE
+            for i in range(n):
+                p = bp_decode(arr[i * BLKPTR_SIZE:(i + 1) * BLKPTR_SIZE])
+                if p is None:
+                    continue            # freed subtree; keep walking the rest
+                nxt.append((idx * 32 + i, p))
+        cur = nxt
+    leaves.sort()
+    return leaves
+
+
+def collect_leaf_dnodes(spa, leaves):
+    """Scan each leaf block's 512B dnode slots; returns [(objid, raw), ...]."""
+    dnodes = []
+    for li, p in leaves:
+        blk = spa.read_block(p)
+        if blk is None:
+            continue
+        epb = len(blk) // 512
+        slot = 0
+        while slot < epb:
+            core = blk[slot * 512:slot * 512 + 64]
+            if not any(core):
+                slot += 1
+                continue
+            extra = core[12]
+            end = min((slot + 1 + extra) * 512, len(blk))
+            dnodes.append((li * epb + slot, blk[slot * 512:end]))
+            slot += 1 + extra
+    dnodes.sort()
+    return dnodes
+
+
+def decode_data_objset(spa, ds_bp, label):
+    """Decode one dataset's data objset (objset_phys root + meta-dnode
+    chain + dnode records + the SA/master-node ZAPs).  Prints the shape:
+    os_type/os_flags, zh_log (HOLE at fresh create, zil.c:4397/984),
+    meta-dnode core, per-object (id, type, dnode core) and every ZAP's
+    entries (the master node pins ROOT/SA_ATTRS/DELETE_QUEUE relative
+    object ids, zfs_znode_os.c:1827)."""
+    print(f'== data objset: {label} ==')
+    root = spa.read_block(ds_bp)
+    if root is None or len(root) < 720:
+        print('  ROOT READ FAILED (hole/stale DVA)')
+        return None
+    os_type = u64(root, 704)
+    os_flags = u64(root, 712)
+    zh_log = bp_decode(root[512:512 + BLKPTR_SIZE])
+    print(f'  root: lsize={ds_bp["lsize"]:#x} comp={ds_bp["compname"]} ' +
+          f'lvl={ds_bp["lvl"]}')
+    print(f'  os_type={os_type} ({ost_name(os_type)}) os_flags={os_flags:#x}')
+    print(f'  zh_log: {"HOLE (fresh-create form)" if zh_log is None
+          else "NON-HOLE (unexpected for a fresh fs)"}')
+    c = dnode_core(root[0:64])
+    print(f'  os_meta_dnode: type={c["type"]} nlevels={c["nlevels"]} '
+          f'nblkptr={c["nblkptr"]} iblkshift={c["indblkshift"]} '
+          f'datablkszsec={c["datablkszsec"]} bonuslen={c["bonuslen"]} '
+          f'used={c["used"]:#x}')
+    for i, m in enumerate(dnode_bps(root, c['nblkptr'])):
+        if m is None:
+            print(f'    meta bp[{i}]: HOLE')
+        else:
+            print(f'    meta bp[{i}]: lvl={m["lvl"]} lsize={m["lsize"]:#x} '
+                  f'comp={m["compname"]}')
+    leaves = walk_dnode_tree(spa, dnode_bps(root, c['nblkptr']))
+    print(f'  dnode array leaf blocks: {len(leaves)} '
+          f'(indices {[li for li, _ in leaves]})')
+    dnodes = collect_leaf_dnodes(spa, leaves)
+    byobj = {}
+    for objid, raw in dnodes:
+        cc = dnode_core(raw)
+        bps = dnode_bps(raw, cc['nblkptr'])
+        bp0 = bps[0] if bps else None
+        byobj[objid] = cc['type']
+        if bp0 is not None:
+            bps0 = (f'bp0: lvl={bp0["lvl"]} ls={bp0["lsize"]:#x} '
+                    f'ps={bp0["psize"]:#x} c={bp0["compname"]} emb={bp0["emb"]}')
+        elif cc['bonuslen']:
+            bps0 = 'bonus-only (no data block)'
+        else:
+            bps0 = 'no data block (hole)'
+        print(f'    obj {objid:3d}: type={cc["type"]:3d} ({ot_name(cc["type"])}) '
+              f'nl={cc["nlevels"]} np={cc["nblkptr"]} bonus={cc["bonuslen"]:3d} '
+              f'iblk={cc["indblkshift"]} dbs={cc["datablkszsec"]} '
+              f'maxblk={cc["maxblkid"]:3d} used={cc["used"]:6d} {bps0}')
+    for objid in sorted(byobj):
+        cc_type = byobj[objid]
+        if not is_zap_type(cc_type):
+            continue
+        raw = None
+        for oid, raw_ in dnodes:
+            if oid == objid:
+                raw = raw_
+                break
+        bps = dnode_bps(raw, dnode_core(raw)['nblkptr'])
+        ents = zap_decode(raw, bps, spa)
+        if ents is None:
+            print(f'    ZAP obj {objid} ({ot_name(cc_type)}): decode failed')
+            continue
+        items = []
+        for n, v, cd, h in ents:
+            items.append(f'{n}={v[0]}' if v else n)
+        print(f'    ZAP obj {objid} ({ot_name(cc_type)}): ' + ', '.join(items))
+    return dict(root=root, meta=c, objmap=byobj)
+
+
 def decode(img, path='?'):
     spa = Spa(img)
     best, perlabel = spa.scan_ub()
@@ -443,7 +652,7 @@ def decode(img, path='?'):
         return None
     os_type = u64(out, 704)
     os_flags = u64(out, 712)
-    print(f'  os_type={os_type:#x} os_flags={os_flags:#x} '
+    print(f'  os_type={os_type} ({ost_name(os_type)}) os_flags={os_flags:#x} ' +
           f'zclaim_txg={u64(out, 512):#x} zreplay={u64(out, 520):#x}')
     # meta dnode
     c = dnode_core(out[0:64])
@@ -512,7 +721,7 @@ def decode(img, path='?'):
                     64 + c['nblkptr'] * BLKPTR_SIZE + c['bonuslen']]
         bp0 = bps[0] if bps else None
         extra = ''
-        if c['type'] == 16 and len(bonus) >= 112:
+        if is_dataset_record(c) and len(bonus) >= 112:
             extra = (f' dir={u64(bonus,0)} prevsnap={u64(bonus,8):#x}'
                      f' childzap={u64(bonus,32)} numchild={u64(bonus,40)}'
                      f' ctime={u64(bonus,48)} ctxg={u64(bonus,56):#x}'
@@ -554,10 +763,25 @@ def decode(img, path='?'):
               f'nl={c["nlevels"]} np={c["nblkptr"]} '
               f'bonus={c["bonuslen"]:3d} maxblk={c["maxblkid"]:3d} '
               f'used={c["used"]:6d} bp0: {bp0s}{extra}')
-    return dict(ub=best, dnodes=dnodes, root=out)
+    return dict(ub=best, dnodes=dnodes, root=out, spa=spa)
 
 
 if __name__ == '__main__':
     for p in sys.argv[1:]:
         img = open(p, 'rb').read()
-        decode(img, p)
+        mos = decode(img, p)
+        if mos is None:
+            continue
+        names, dss, _dir = dataset_tables(mos['dnodes'], mos['spa'])
+        print('== datasets (MOS type-16 records) ==')
+        for dsobj in sorted(dss):
+            bp = dss[dsobj]
+            nm = names.get(dsobj) or '(pool root)'
+            if bp is None:
+                print(f'  ds {dsobj:3d} {nm}: ds_bp = HOLE')
+            else:
+                v, a, o = bp['dvas'][0]
+                print(f'  ds {dsobj:3d} {nm}: ds_bp lsize={bp["lsize"]:#x} '
+                      f'comp={bp["compname"]} lvl={bp["lvl"]} '
+                      f'-> file {o + DATA_START:#x}')
+                decode_data_objset(mos['spa'], bp, f'ds {dsobj} {nm}')

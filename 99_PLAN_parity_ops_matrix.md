@@ -9,7 +9,7 @@
 > exactly the same, verify on-disk byte parity against a golden C pool, and
 > only then let C touch an OxideFS pool — as a crash-safe acceptance gate.
 
-## STATUS (updated 2026-10-21)
+## STATUS (updated 2026-10-23)
 
 - **Phase 0 (harness): ✅ DONE.** `parity_capture.py`, `diff_pool.py`,
   `matrix.sh` + crash-safe protocol, `hangmap.md`, 5 captures under `caps/`,
@@ -24,8 +24,13 @@
   three read cells byte-identical); **O4 table ✅ (Phase 1 + Phase 2 closure,
   2026-10-23)**
   (`scratch/parity/ops/o4_zfs_create.md`, D1–D8, oracle + deltas pinned,
-  D2/D3/D7 closed in `ea0d5c7c`, D6 accepted-MVP, D4 ALLOCATION class);
-  **O5–O12 tables: ❌ not started (O5 extraction starting).** Feature + tunable inventories
+  D2/D3/D7 closed in `ea0d5c7c`, D6 accepted-MVP, D4 ALLOCATION class, **D5
+  corrected to eager**); **O5 table ✅ (Phase 1 oracle + Phase 2 green bar
+  PASS, 2026-10-23)**
+  (`scratch/parity/ops/o5_open_mount.md`, D1–D8; C open/data-objset path
+  pinned, three prior mis-framings corrected, L5 green bar PASS,
+  D6 CLOSED in `ea0d5c7c`, D7/D8 accepted-class — see O5 §status);
+  **O6–O12 tables: ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
@@ -48,7 +53,8 @@
   `$ORIGIN` import bug closed (derived from the `$ORIGIN` dir per
   `dsl_pool.c:288`, not the root's snapshot chain — the root row was being
   overwritten where origin dsobj == root dsobj); D5 `zfs get` dataset
-  open-gap tracked as a follow-up op). **O4 ✅ COMPLETE (Phase 2,
+  open-gap tracked as a follow-up op (**CLOSED in `ea0d5c7c`**, O4 Phase
+  2). **O4 ✅ COMPLETE (Phase 2,
   2026-10-23)** (D2 `ds_creation_time` wall-clock, D3 fsid/guid
   independence, D7 L0 prop-default table [85-entry C-enum-order registry,
   Klara `on`/`on` defaults] closed in `ea0d5c7c`; D6 accepted for the MVP;
@@ -58,7 +64,21 @@
   byte-identical** to the C golden (11 ALLOCATION/VOLATILE, 99.06);
   `matrix.sh` restore fixed to the fork's `zpool import -d <scan-dir>`
   syntax, control pool re-imported ONLINE).
-  **O5 (open/mount): Phase 1 extraction starting; O6–O12: not started.**
+  **O5 ✅ COMPLETE (Phase 2 green bar PASS, 2026-10-23)**: L5 — C
+  `zpool import` the OX pool (rc=0, 115ms, no dmesg), `zfs list -r -t all`
+  (root + dtest), `zfs get all` both (82/81 lines, matching the C golden),
+  `zfs mount` both auto-mounted (master-node read OK); property set
+  identical to the C golden outside the 99.06 ALLOCATION/VOLATILE classes
+  (`creation`, `guid`, `objsetid`/`createtxg`, size counters). D1/D2
+  PARITY byte-diffed on fresh cells (data-objset `objset_phys` + meta-
+  dnode + object set + MASTER_NODE ZAP all match); D6 (O3 D5 dataset-get
+  open-gap) CLOSED in `ea0d5c7c` (O4 Phase 2) — `ofs get all` works on
+  root + child; new accepted-class residuals D7 (dataset-record
+  `dn_type` 196-vs-16, fork zapify/`extensible_dataset` — both pools MIX
+  the two encodings; `decode_mos.py` now recognizes both) and D8 (root
+  `ds_referenced_bytes ≈ 2^64`, size accounting — C renders `referenced
+  16.0E`, reads/mounts fine). C control pool restored ONLINE.
+  **O6–O12: not started — next op O6 (read).**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -290,7 +310,8 @@ done) and **Deferred** (after the core green bar).
   `get all` user-prop order, volume TYPE hardening (C keys off the data
   objset `os_type == DMU_OST_ZVOL`, `zcp_get.c:56`; OX uses the
   refreservation proxy). Residual: **D5** `zfs get` dataset open-gap on the
-  SPA pool — a follow-up op, *not* an O3 `zfs list` delta. Tests:
+  SPA pool — **CLOSED in `ea0d5c7c`** (O4 Phase 2; `ofs get all` works on
+  root + child; tracked as O5 D6), *not* an O3 `zfs list` delta. Tests:
   `oxidefs-zfs --lib` 1252, `oxidefs-server` 139 (+2 order pins),
   `oxidefs-user` 35, `opool --bins` 36.
 
@@ -314,8 +335,11 @@ done) and **Deferred** (after the core green bar).
   `zfs create` sequence pinned (`dsl_dataset_create_sync` `dsl_dataset.c:1315`,
   `dsl_dataset_create_sync_dd` `:1177`, `dsl_dir_create_sync`
   `dsl_dir.c:952`), including the Klaras **$ORIGIN clone model** (a fresh fs
-  is a clone of the pool origin snap) and the **lazy data-objset** (created on
-  first open, `dmu_objset.c:706`/`:1096`, NOT at `zfs create`).
+  is a clone of the pool origin snap) and the **eager data-objset**
+  (**corrected O5 Phase 1**: created **at** `zfs create` in sync context,
+  `dmu_objset_create_sync` `dmu_objset.c:1252` → `dmu_objset_create_impl`
+  `:1273`→`:1074` + `zfs_create_fs` `zfs_znode_os.c:1827` — **not** lazy on
+  first open as the original pin said).
   **Closed (Phase 2, `ea0d5c7c`, 2026-10-23):** D2 `ds_creation_time`
   (pool `TimeSource` wall-clock seconds: `set_now` → `creation_clock`, C
   `dsl_dataset.c:1208`; pins `parity_o4_d2_*` at bonus offset 48); D3
@@ -330,7 +354,8 @@ done) and **Deferred** (after the core green bar).
   `compression on` / `checksum on` defaults (not upstream `off`/
   `fletcher4`). **Accepted (pinned):** D6 fs/ss-count + delegation (MVP;
   deferred to O9/O12), D4 deadlist seed-BPOBJ (ALLOCATION class, 99.06).
-  **Already ✅:** D1 dir object set, D5 data-objset lazy timing, D8
+  **Already ✅:** D1 dir object set, D5 data-objset **eager** timing
+  (**corrected** O5 Phase 1 — parity on presence; shape → O5 D2), D8
   mountpoint default + empty props.
   **Green bar (2026-10-23, live C):** L2 `o1_ox` + `o1_ds` PASS (C imports
   the OX pool, `zfs create ctest2/dtest` rc=0, `ctest2/dtest 24K 22.9M 24K`,
@@ -346,14 +371,56 @@ done) and **Deferred** (after the core green bar).
 
 ### O5 open / mount — Core
 
-- **C path:** `zfs_mount` → `dsl_dataset_open` (`dsl_dataset.c`) →
-  `dmu_objset_open` (`dmu_objset.c`: objset_phys, meta-dnode, ZIL) →
-  `zfs_znode` init (`zfs_znode.c`: znode ZAP + sa attrs) → `zfs_vnops.c`
-  open → `zfs_log`/`zil.c` replay for a dirty log.
-- **Rust:** `open_dataset_objset`, `zpl_mount_in_pool` (G3.3), zfsfs/znode,
-  `reset_zils`.
-- **Layers:** L3 (mount + read a C pool via `ofs fs`), L4 (znode load, sa
-  attr decode, ZIL replay semantics), L1 (ZIL block layout when OX writes).
+- **Status (2026-10-23): ✅ COMPLETE (Phase 1 oracle + Phase 2 green bar
+  PASS).** decision table `scratch/parity/ops/o5_open_mount.md` (D1–D8).
+  C's open/data-objset path pinned with `file:line`: **eager** create
+  (`dmu_objset.c:1252`/`:1074`, `dn_nlevels=6` per `DN_MAX_OBJECT`
+  `dnode.h:100`), master node (`zfs_znode_os.c:1827`), ZIL lazy
+  (`zil.c:984/3146/4794`, `ZIL_MIN_BLKSZ=4096`), open/replay
+  (`zfs_vfsops.c:447/725/1347`). **Three prior-session mis-framings
+  corrected** (o5 §3): O4 D5 "lazy" → **eager**; "`mdn nlevels=6`
+  anomaly" → **C's own value** (`zpl_fixture.rs:10` = byte-exact C
+  capture); "OX root-fs `ds_bp`=HOLE" → **wired** (`spa/mod.rs:634-635`
+  + K4 `dsl/pool.rs:6070-6083`). **D clusters:** D1 root-fs data-objset
+  presence ✅ parity (Phase 2 re-verified on fresh cells); D2 child-fs
+  data-objset shape ✅ parity (Phase 2 byte-diffed: `objset_phys`,
+  meta-dnode geometry, object set, MASTER_NODE ZAP all match); D3
+  objset-root compression ⚠️ ALLOCATION (C LZ4 / OX plain, 99.06); D4 ZIL
+  header at open ✅ parity (HOLE, lazy); D5 mount-time master-node read
+  ⚠️ OUT OF OX SCOPE (Phase 2 empirically confirmed C reads/mounts the OX
+  master node); D6 O3 D5 dataset-get open-gap ✅ **CLOSED in `ea0d5c7c`**
+  (`ofs get all` works on root + child); D7 dataset-record `dn_type` 196
+  vs 16 ⚠️ VOLATILE/feature-state (fork zapify/`extensible_dataset` —
+  both pools MIX the two encodings; 99.06); D8 root `ds_referenced_bytes
+  ≈ 2^64` ⚠️ ALLOCATION (size accounting; C renders `referenced 16.0E`,
+  reads/mounts fine; 99.06). **Phase 2 green bar (2026-10-23): ✅ PASS**
+  — fresh C + OX cells; data-objset `objset_phys` + master-node ZAP
+  byte-diffed via the extended `decode_mos.py` (new `is_dataset_record()`
+  recognizes both 16/196 dataset-record encodings + `DMU_OST` table fix);
+  L5: C `zpool import` the OX pool (rc=0, 115ms, no dmesg) → `zfs list
+  -r -t all` (root + dtest) → `zfs get all` both (82/81 lines, matching
+  the C golden) → `zfs mount` both auto-mounted (master node read
+  successfully, no oops); property diff vs the C golden is entirely
+  99.06 ALLOCATION/VOLATILE (`creation`, `guid`, `objsetid`/
+  `createtxg`, size counters); C control pool restored ONLINE; L5 run
+  logged in `hangmap.md`. **Do NOT chase D3/D5/D7/D8** (99.06
+  accepted/out-of-scope; re-open deliberately later). **O5 COMPLETE —
+  next op: O6 (read).**
+
+- **C path:** `zfs_domount` (`zfs_vfsops.c:1347`) → `zfsvfs_create` (`:651`,
+  `dmu_objset_own(…, DMU_OST_ZFS, …)`) → `zfsvfs_setup` (`:725`, `z_log =
+  zil_open(…)` + `zil_replay(…)` + `zfs_unlinked_drain`) → `zfs_root`
+  (`:1056`) → `zfsctl_create` (`.zfs`) → `zfsvfs_init` (`:447`, reads the
+  **master node** obj 1: `ROOT`/`DELETE_QUEUE`/`SA_ATTRS`). The dataset is
+  *created* (data objset + master node) earlier, at `zfs create`
+  (`dmu_objset.c:1252` + `zfs_znode_os.c:1827`).
+- **Rust:** data-objset root wiring (`spa/mod.rs:634-635` root-fs,
+  `dsl/pool.rs:6070-6083` K4 child-fs, `:2569` writer, `zpl_fixture.rs`),
+  `open_dataset_objset`/`c_data_objset` (`dsl/pool.rs:3054,6724`) read path;
+  OX does **not** mount (no zfsvfs) — the mount surface is C's.
+- **Layers:** L3 (C `import` + `zfs list`/`get`/`mount` the OX pool), L4
+  (master-node decode, data-objset `objset_phys`/meta-dnode shape), L1
+  (data-objset root block layout; ZIL block layout when OX writes — O7/O8).
 
 ### O6 read (data + metadata) — Core
 
