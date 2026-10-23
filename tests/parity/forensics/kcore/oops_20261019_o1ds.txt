@@ -1,0 +1,40 @@
+[48922.236686] PGD 0 P4D 0 
+[48922.236692] Oops: Oops: 0000 [#1] SMP NOPTI
+[48922.236701] CPU: 4 UID: 0 PID: 48982 Comm: txg_sync Tainted: P           OE       6.18.50-1-lts #1 PREEMPT(voluntary)  2b61f5b1d50197c3b0b19418362bc15555e56972
+[48922.236709] Tainted: [P]=PROPRIETARY_MODULE, [O]=OOT_MODULE, [E]=UNSIGNED_MODULE
+[48922.236710] Hardware name: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.3-20240910_120124-localhost 04/01/2014
+[48922.236715] RIP: 0010:dbuf_write+0xe5/0x6a0 [zfs]
+[48922.236832] Code: 8b 63 40 84 d2 0f 85 a6 01 00 00 83 7b 68 0a 0f 84 9c 01 00 00 48 8b 04 24 48 39 43 50 0f 84 ba 02 00 00 48 8b 80 30 01 00 00 <4c> 8b 78 18 49 8b 0c 24 31 c0 48 85 c9 74 07 48 8b 81 48 01 00 00
+[48922.236834] RSP: 0018:ffffd2a225327a58 EFLAGS: 00010203
+[48922.236837] RAX: 0000000000000000 RBX: ffff88c0190d8ea0 RCX: ffffffffc063ff48
+[48922.236841] RDX: 0000000000000005 RSI: 0000000000000013 RDI: ffff88be1efa0000
+[48922.236843] RBP: ffff88be51effac0 R08: ffffffffffffffce R09: 000000003fffffff
+[48922.236844] R10: 0000000000000001 R11: ffffffffffffffcf R12: ffff88ba6a1b9800
+[48922.236846] R13: ffff88be2ef2c5e0 R14: ffff88bd6a2882e0 R15: ffff88bd6a2882e0
+[48922.236850] FS:  0000000000000000(0000) GS:ffff88c1c6ab7000(0000) knlGS:0000000000000000
+[48922.236852] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[48922.236853] CR2: 0000000000000018 CR3: 000000010c56e000 CR4: 0000000000750ef0
+[48922.236857] PKRU: 55555554
+[48922.236859] Call Trace:
+[48922.236862]  <TASK>
+[48922.236868]  dbuf_sync_indirect+0xa6/0x160 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.236949]  dbuf_sync_list+0x5d/0x140 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237020]  dnode_sync+0x76b/0xe80 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237111]  dmu_objset_sync+0x241/0x570 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237192]  dsl_pool_sync+0xce/0x530 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237281]  spa_sync+0x42c/0xd80 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237374]  ? srso_alias_return_thunk+0x5/0xfbef5
+[48922.237403]  ? spa_txg_history_init_io+0x129/0x150 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237498]  txg_sync_thread+0x214/0x3c0 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237590]  ? __pfx_txg_sync_thread+0x10/0x10 [zfs f2e160dfcf23ed90bcb99112d45b309d92f8ff08]
+[48922.237684]  ? __pfx_thread_generic_wrapper+0x10/0x10 [spl 9bf5389652298438553d682de9e33ad53c335134]
+[48922.237695]  thread_generic_wrapper+0x5e/0x80 [spl 9bf5389652298438553d682de9e33ad53c335134]
+[48922.237703]  kthread+0xfd/0x240
+[48922.237717]  ? __pfx_kthread+0x10/0x10
+[48922.237720]  ret_from_fork+0x22a/0x260
+[48922.237732]  ? __pfx_kthread+0x10/0x10
+[48922.237735]  ret_from_fork_asm+0x1a/0x30
+[48922.237747]  </TASK>
+[48922.237748] Modules linked in: snd_seq_dummy snd_hrtimer snd_seq snd_seq_device vfat fat intel_rapl_msr intel_rapl_common snd_hda_codec_generic kvm_amd snd_hda_intel ccp snd_hda_codec snd_hda_core kvm snd_intel_dspcfg snd_intel_sdw_acpi snd_hwdep irqbypass joydev iTCO_wdt snd_pcm mousedev intel_pmc_bxt i2c_i801 polyval_clmulni nfnetlink snd_timer ghash_clmulni_intel i2c_smbus iTCO_vendor_support snd psmouse aesni_intel pcspkr i2c_mux soundcore mac_hid cfg80211 rfkill zfs(POE) spl(OE) crypto_user i2c_dev zram 842_decompress 842_compress lz4hc_compress lz4_compress bpf_preload qemu_fw_cfg vsock_loopback vmw_vsock_virtio_transport vmw_vsock_virtio_transport_common vsock sr_mod virtio_net cdrom serio_raw intel_agp net_failover virtio_gpu virtio_balloon virtio_rng failover virtio_dma_buf intel_gtt lpc_ich
+[48922.237814] CR2: 0000000000000018
+[48922.237817] ---[ end trace 0000000000000000 ]---

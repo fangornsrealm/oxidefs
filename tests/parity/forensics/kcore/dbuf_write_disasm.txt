@@ -1,0 +1,376 @@
+
+zfs.ko:     file format elf64-x86-64
+
+
+Disassembly of section .text:
+
+00000000000f7120 <dbuf_write>:
+   f7120:	call   f7125 <dbuf_write+0x5>
+   f7125:	push   %r15
+   f7127:	push   %r14
+   f7129:	push   %r13
+   f712b:	mov    %rdi,%r13
+   f712e:	push   %r12
+   f7130:	push   %rbp
+   f7131:	mov    %rsi,%rbp
+   f7134:	push   %rbx
+   f7135:	sub    $0xa0,%rsp
+   f713c:	mov    0x38(%rdi),%rbx
+   f7140:	mov    %rdx,0x10(%rsp)
+   f7145:	mov    %gs:0x0(%rip),%r14        # f714d <dbuf_write+0x2d>
+   f714d:	mov    %r14,0x98(%rsp)
+   f7155:	mov    0x20(%rdi),%r14
+   f7159:	movq   $0x0,0x40(%rsp)
+   f7162:	movq   $0x0,0x48(%rsp)
+   f716b:	movq   $0x0,0x50(%rsp)
+   f7174:	mov    0x30(%r14),%rax
+   f7178:	movq   $0x0,0x58(%rsp)
+   f7181:	movq   $0x0,0x64(%rsp)
+   f718a:	mov    %rax,(%rsp)
+   f718e:	mov    0x30(%rdx),%rax
+   f7192:	movq   $0x0,0x6c(%rsp)
+   f719b:	mov    %rax,0x8(%rsp)
+   f71a0:	movq   $0x0,0x74(%rsp)
+   f71a9:	movq   $0x0,0x7c(%rsp)
+   f71b2:	movq   $0x0,0x84(%rsp)
+   f71be:	movq   $0x0,0x8c(%rsp)
+   f71ca:	movzbl 0x68(%r14),%edx
+   f71cf:	movl   $0x0,0x94(%rsp)
+   f71da:	mov    0x40(%rbx),%r12
+   f71de:	test   %dl,%dl
+   f71e0:	jne    f738c <dbuf_write+0x26c>
+   f71e6:	cmpl   $0xa,0x68(%rbx)
+   f71ea:	je     f738c <dbuf_write+0x26c>
+   f71f0:	mov    (%rsp),%rax
+   f71f4:	cmp    %rax,0x50(%rbx)
+   f71f8:	je     f74b8 <dbuf_write+0x398>
+   f71fe:	mov    0x130(%rax),%rax
+   f7205:	mov    0x18(%rax),%r15
+   f7209:	mov    (%r12),%rcx
+   f720d:	xor    %eax,%eax
+   f720f:	test   %rcx,%rcx
+   f7212:	je     f721b <dbuf_write+0xfb>
+   f7214:	mov    0x148(%rcx),%rax
+   f721b:	mov    %rax,0x40(%rsp)
+   f7220:	mov    (%r14),%rax
+   f7223:	xor    %ecx,%ecx
+   f7225:	lea    0x64(%rsp),%r8
+   f722a:	mov    %rbx,%rsi
+   f722d:	mov    %r12,%rdi
+   f7230:	mov    %rax,0x48(%rsp)
+   f7235:	movzbl %dl,%eax
+   f7238:	mov    %rax,0x50(%rsp)
+   f723d:	mov    0x58(%r14),%rax
+   f7241:	cmp    $0xfffffffffffffffe,%rax
+   f7245:	mov    %rax,0x58(%rsp)
+   f724a:	sete   %cl
+   f724d:	xor    %eax,%eax
+   f724f:	shl    $0x2,%ecx
+   f7252:	test   %rbp,%rbp
+   f7255:	sete   %al
+   f7258:	or     %eax,%ecx
+   f725a:	call   f725f <dbuf_write+0x13f>
+   f725f:	cmpb   $0x0,0x68(%r14)
+   f7264:	jne    f7275 <dbuf_write+0x155>
+   f7266:	mov    0xec(%r13),%esi
+   f726d:	test   %esi,%esi
+   f726f:	jne    f7756 <dbuf_write+0x636>
+   f7275:	mov    0x60(%r14),%rax
+   f7279:	mov    (%rax),%rdx
+   f727c:	mov    %rdx,0x50(%r13)
+   f7280:	mov    0x8(%rax),%rdx
+   f7284:	mov    %rdx,0x58(%r13)
+   f7288:	mov    0x10(%rax),%rdx
+   f728c:	mov    %rdx,0x60(%r13)
+   f7290:	mov    0x18(%rax),%rdx
+   f7294:	mov    %rdx,0x68(%r13)
+   f7298:	mov    0x20(%rax),%rdx
+   f729c:	mov    %rdx,0x70(%r13)
+   f72a0:	mov    0x28(%rax),%rdx
+   f72a4:	mov    %rdx,0x78(%r13)
+   f72a8:	mov    0x30(%rax),%rdx
+   f72ac:	mov    %rdx,0x80(%r13)
+   f72b3:	mov    0x38(%rax),%rdx
+   f72b7:	mov    %rdx,0x88(%r13)
+   f72be:	mov    0x40(%rax),%rdx
+   f72c2:	mov    %rdx,0x90(%r13)
+   f72c9:	mov    0x48(%rax),%rdx
+   f72cd:	mov    %rdx,0x98(%r13)
+   f72d4:	mov    0x50(%rax),%rdx
+   f72d8:	mov    %rdx,0xa0(%r13)
+   f72df:	mov    0x58(%rax),%rdx
+   f72e3:	mov    %rdx,0xa8(%r13)
+   f72ea:	mov    0x60(%rax),%rdx
+   f72ee:	mov    %rdx,0xb0(%r13)
+   f72f5:	mov    0x68(%rax),%rdx
+   f72f9:	mov    %rdx,0xb8(%r13)
+   f7300:	mov    0x70(%rax),%rdx
+   f7304:	mov    %rdx,0xc0(%r13)
+   f730b:	mov    0x78(%rax),%rax
+   f730f:	mov    %rax,0xc8(%r13)
+   f7316:	movzbl 0x68(%r14),%ecx
+   f731b:	test   %cl,%cl
+   f731d:	jne    f74c4 <dbuf_write+0x3a4>
+   f7323:	cmpl   $0x2,0xd8(%r13)
+   f732b:	je     f766b <dbuf_write+0x54b>
+   f7331:	xor    %ebx,%ebx
+   f7333:	test   %rbp,%rbp
+   f7336:	jne    f74d4 <dbuf_write+0x3b4>
+   f733c:	lea    0x40(%rsp),%rax
+   f7341:	mov    0x10(%r14),%r9
+   f7345:	lea    0x50(%r13),%rcx
+   f7349:	xor    %r8d,%r8d
+   f734c:	mov    0x8(%r12),%rsi
+   f7351:	push   %rax
+   f7352:	mov    %r15,%rdi
+   f7355:	push   $0x1000
+   f735a:	push   $0x3
+   f735c:	push   %r14
+   f735e:	push   $0x0
+   f7363:	push   $0x0
+   f7365:	push   $0x0
+   f736a:	lea    0x9c(%rsp),%rax
+   f7372:	push   %rax
+   f7373:	push   %r9
+   f7375:	mov    0x50(%rsp),%rdx
+   f737a:	call   f737f <dbuf_write+0x25f>
+   f737f:	mov    %rax,0x18(%r13)
+   f7383:	add    $0x48,%rsp
+   f7387:	jmp    f7570 <dbuf_write+0x450>
+   f738c:	mov    0x60(%r14),%rax
+   f7390:	testb  $0x80,0x34(%rax)
+   f7394:	jne    f73a7 <dbuf_write+0x287>
+   f7396:	cmpq   $0x0,(%rax)
+   f739a:	jne    f73a7 <dbuf_write+0x287>
+   f739c:	cmpq   $0x0,0x8(%rax)
+   f73a1:	je     f77a6 <dbuf_write+0x686>
+   f73a7:	lea    0xa8(%r14),%rdi
+   f73ae:	call   f73b3 <dbuf_write+0x293>
+   f73b3:	mov    %gs:0x0(%rip),%rax        # f73bb <dbuf_write+0x29b>
+   f73bb:	mov    0xa0(%r14),%rdi
+   f73c2:	mov    %r14,%rsi
+   f73c5:	mov    %rax,0xd0(%r14)
+   f73cc:	call   f73d1 <dbuf_write+0x2b1>
+   f73d1:	lea    0xc8(%r14),%rax
+   f73d8:	movq   $0x0,0xd0(%r14)
+   f73e3:	mov    %rax,%rdi
+   f73e6:	mov    %rax,0x18(%rsp)
+   f73eb:	call   f73f0 <dbuf_write+0x2d0>
+   f73f0:	lea    0xa8(%r14),%rdi
+   f73f7:	call   f73fc <dbuf_write+0x2dc>
+   f73fc:	mov    0x18(%rsp),%rdi
+   f7401:	call   f7406 <dbuf_write+0x2e6>
+   f7406:	mov    0x20(%r14),%rdi
+   f740a:	call   f740f <dbuf_write+0x2ef>
+   f740f:	mov    $0x13,%esi
+   f7414:	mov    %rax,%rdi
+   f7417:	call   f741c <dbuf_write+0x2fc>
+   f741c:	movzbl 0x68(%r14),%edx
+   f7421:	test   %eax,%eax
+   f7423:	je     f71f0 <dbuf_write+0xd0>
+   f7429:	test   %dl,%dl
+   f742b:	je     f759c <dbuf_write+0x47c>
+   f7431:	mov    0x10(%r14),%rax
+   f7435:	shr    $0x7,%rax
+   f7439:	je     f71f0 <dbuf_write+0xd0>
+   f743f:	mov    0x18(%r14),%rdi
+   f7443:	lea    0x70(%r14),%rsi
+   f7447:	mov    %rbp,0x28(%rsp)
+   f744c:	xor    %eax,%eax
+   f744e:	mov    0x10(%rsp),%rbp
+   f7453:	mov    %r12,0x18(%rsp)
+   f7458:	mov    %rsi,%r15
+   f745b:	mov    %r13,0x20(%rsp)
+   f7460:	mov    %rdi,%r12
+   f7463:	mov    %r14,%r13
+   f7466:	xor    %r14d,%r14d
+   f7469:	shl    $0x7,%rax
+   f746d:	mov    %r15,%rdx
+   f7470:	mov    %rbp,%rcx
+   f7473:	mov    %rbx,%rdi
+   f7476:	lea    (%r12,%rax,1),%rsi
+   f747a:	add    $0x1,%r14d
+   f747e:	call   f3f70 <dbuf_remap_impl>
+   f7483:	mov    0x10(%r13),%rdx
+   f7487:	movslq %r14d,%rax
+   f748a:	shr    $0x7,%rdx
+   f748e:	cmp    %rdx,%rax
+   f7491:	jb     f7469 <dbuf_write+0x349>
+   f7493:	mov    %r13,%r14
+   f7496:	mov    0x18(%rsp),%r12
+   f749b:	mov    0x20(%rsp),%r13
+   f74a0:	mov    0x28(%rsp),%rbp
+   f74a5:	movzbl 0x68(%r14),%edx
+   f74aa:	mov    (%rsp),%rax
+   f74ae:	cmp    %rax,0x50(%rbx)
+   f74b2:	jne    f71fe <dbuf_write+0xde>
+   f74b8:	mov    0x2f8(%rbx),%r15
+   f74bf:	jmp    f7209 <dbuf_write+0xe9>
+   f74c4:	test   %rbp,%rbp
+   f74c7:	je     f733c <dbuf_write+0x21c>
+   f74cd:	mov    $0x0,%rbx
+   f74d4:	xor    %esi,%esi
+   f74d6:	mov    %r14,%rdi
+   f74d9:	mov    %cl,(%rsp)
+   f74dc:	call   f74e1 <dbuf_write+0x3c1>
+   f74e1:	cmpb   $0x0,0x6b(%r14)
+   f74e6:	jne    f7528 <dbuf_write+0x408>
+   f74e8:	mov    0x20(%r14),%rdx
+   f74ec:	xor    %r9d,%r9d
+   f74ef:	mov    0x280(%rdx),%edx
+   f74f5:	cmp    $0x2,%edx
+   f74f8:	je     f752e <dbuf_write+0x40e>
+   f74fa:	cmpb   $0x0,(%rsp)
+   f74fe:	jne    f7797 <dbuf_write+0x677>
+   f7504:	cmpq   $0xfffffffffffffffe,0x58(%r14)
+   f7509:	je     f7797 <dbuf_write+0x677>
+   f750f:	mov    0x28(%r14),%rcx
+   f7513:	mov    0x68(%rcx),%ecx
+   f7516:	test   $0x80,%cl
+   f7519:	je     f7784 <dbuf_write+0x664>
+   f751f:	and    $0x40,%ecx
+   f7522:	jne    f7797 <dbuf_write+0x677>
+   f7528:	mov    $0x1,%r9d
+   f752e:	lea    0x40(%rsp),%rdx
+   f7533:	mov    0x8(%r12),%rsi
+   f7538:	lea    0x50(%r13),%rcx
+   f753c:	mov    %rbp,%r8
+   f753f:	push   %rdx
+   f7540:	push   $0x0
+   f7542:	push   $0x3
+   f7544:	push   %r14
+   f7546:	push   $0x0
+   f754b:	push   %rbx
+   f754c:	push   $0x0
+   f7551:	lea    0x9c(%rsp),%rdi
+   f7559:	push   %rdi
+   f755a:	mov    %r15,%rdi
+   f755d:	push   %rax
+   f755e:	mov    0x50(%rsp),%rdx
+   f7563:	call   f7568 <dbuf_write+0x448>
+   f7568:	mov    %rax,0x18(%r13)
+   f756c:	add    $0x48,%rsp
+   f7570:	mov    0x98(%rsp),%rax
+   f7578:	sub    %gs:0x0(%rip),%rax        # f7580 <dbuf_write+0x460>
+   f7580:	jne    f77b3 <dbuf_write+0x693>
+   f7586:	add    $0xa0,%rsp
+   f758d:	pop    %rbx
+   f758e:	pop    %rbp
+   f758f:	pop    %r12
+   f7591:	pop    %r13
+   f7593:	pop    %r14
+   f7595:	pop    %r15
+   f7597:	jmp    f759c <dbuf_write+0x47c>
+   f759c:	mov    (%r14),%rcx
+   f759f:	test   %rcx,%rcx
+   f75a2:	jne    f71f0 <dbuf_write+0xd0>
+   f75a8:	mov    0x10(%r14),%rax
+   f75ac:	mov    %rax,%rdi
+   f75af:	shr    $0x9,%rdi
+   f75b3:	je     f71f0 <dbuf_write+0xd0>
+   f75b9:	mov    0x18(%r14),%rdi
+   f75bd:	mov    0x10(%rsp),%r15
+   f75c2:	mov    %r14,0x20(%rsp)
+   f75c7:	mov    %r13,0x30(%rsp)
+   f75cc:	mov    %rdi,0x18(%rsp)
+   f75d1:	mov    %r12,0x28(%rsp)
+   f75d6:	xor    %r12d,%r12d
+   f75d9:	mov    %rbp,0x38(%rsp)
+   f75de:	mov    %rbx,%rbp
+   f75e1:	mov    0x18(%rsp),%rdi
+   f75e6:	shl    $0x9,%rcx
+   f75ea:	xor    %ebx,%ebx
+   f75ec:	lea    (%rdi,%rcx,1),%r13
+   f75f0:	lea    0x40(%r13),%r14
+   f75f4:	cmpb   $0x0,0x3(%r13)
+   f75f9:	je     f7631 <dbuf_write+0x511>
+   f75fb:	mov    0x50(%rbp),%rdx
+   f75ff:	mov    %r14,%rsi
+   f7602:	mov    %r15,%rcx
+   f7605:	mov    %rbp,%rdi
+   f7608:	test   %rdx,%rdx
+   f760b:	lea    0x70(%rdx),%rax
+   f760f:	cmovne %rax,%rdx
+   f7613:	add    $0x1,%ebx
+   f7616:	sub    $0xffffffffffffff80,%r14
+   f761a:	call   f3f70 <dbuf_remap_impl>
+   f761f:	movzbl 0x3(%r13),%eax
+   f7624:	cmp    %eax,%ebx
+   f7626:	jl     f75fb <dbuf_write+0x4db>
+   f7628:	mov    0x20(%rsp),%rax
+   f762d:	mov    0x10(%rax),%rax
+   f7631:	movzbl 0xc(%r13),%ecx
+   f7636:	mov    %rax,%rsi
+   f7639:	shr    $0x9,%rsi
+   f763d:	lea    0x1(%r12,%rcx,1),%r12d
+   f7642:	movslq %r12d,%rcx
+   f7645:	cmp    %rsi,%rcx
+   f7648:	jb     f75e1 <dbuf_write+0x4c1>
+   f764a:	mov    0x20(%rsp),%r14
+   f764f:	mov    %rbp,%rbx
+   f7652:	mov    0x28(%rsp),%r12
+   f7657:	mov    0x30(%rsp),%r13
+   f765c:	mov    0x38(%rsp),%rbp
+   f7661:	movzbl 0x68(%r14),%edx
+   f7666:	jmp    f71f0 <dbuf_write+0xd0>
+   f766b:	test   %rbp,%rbp
+   f766e:	je     f7687 <dbuf_write+0x567>
+   f7670:	mov    %rbp,%rdi
+   f7673:	call   f7678 <dbuf_write+0x558>
+   f7678:	mov    0x10(%rbp),%rdi
+   f767c:	mov    %rax,%rsi
+   f767f:	call   f7684 <dbuf_write+0x564>
+   f7684:	mov    %rax,%rbp
+   f7687:	lea    0x40(%rsp),%rax
+   f768c:	mov    0x10(%r14),%r9
+   f7690:	lea    0x50(%r13),%rcx
+   f7694:	mov    %rbp,%r8
+   f7697:	mov    0x8(%r12),%rsi
+   f769c:	push   %rax
+   f769d:	mov    %r15,%rdi
+   f76a0:	lea    0xa8(%r14),%rbp
+   f76a7:	push   $0x0
+   f76a9:	push   $0x3
+   f76ab:	push   %r13
+   f76ad:	push   $0x0
+   f76b2:	push   $0x0
+   f76b4:	push   $0x0
+   f76b9:	lea    0x9c(%rsp),%rax
+   f76c1:	push   %rax
+   f76c2:	push   %r9
+   f76c4:	mov    0x50(%rsp),%rdx
+   f76c9:	call   f76ce <dbuf_write+0x5ae>
+   f76ce:	mov    %rbp,%rdi
+   f76d1:	mov    %rax,0x18(%r13)
+   f76d5:	add    $0x48,%rsp
+   f76d9:	call   f76de <dbuf_write+0x5be>
+   f76de:	mov    %gs:0x0(%rip),%rax        # f76e6 <dbuf_write+0x5c6>
+   f76e6:	lea    0xf8(%r13),%rsi
+   f76ed:	mov    %rax,0xd0(%r14)
+   f76f4:	movzbl 0xdd(%r13),%ecx
+   f76fc:	movl   $0x0,0xd8(%r13)
+   f7707:	movzbl 0xdc(%r13),%edx
+   f770f:	mov    0xe4(%r13),%r9d
+   f7716:	mov    0xe0(%r13),%r8d
+   f771d:	mov    0x18(%r13),%rdi
+   f7721:	call   f7726 <dbuf_write+0x606>
+   f7726:	lea    0xc8(%r14),%rdi
+   f772d:	movq   $0x0,0xd0(%r14)
+   f7738:	call   f773d <dbuf_write+0x61d>
+   f773d:	mov    %rbp,%rdi
+   f7740:	call   f7745 <dbuf_write+0x625>
+   f7745:	lea    0xc8(%r14),%rdi
+   f774c:	call   f7751 <dbuf_write+0x631>
+   f7751:	jmp    f7570 <dbuf_write+0x450>
+   f7756:	orb    $0x80,0x6c(%rsp)
+   f775b:	mov    (%r12),%rbx
+   f775f:	mov    $0x2e,%esi
+   f7764:	mov    %rbx,%rdi
+   f7767:	call   f776c <dbuf_write+0x64c>
+   f776c:	test   %eax,%eax
+   f776e:	jne    f7275 <dbuf_write+0x155>
+   f7774:	movq   $0x1,0x888(%rbx)
+   f777f:	jmp    f7275 <dbuf_write+0x155>
+   f7784:	lea    (%rcx,%rcx,2),%rcx
+   f7788:	mov    0x0(,%rcx,8),%ecx
+   f778f:	.byte 0x85

@@ -83,13 +83,37 @@ $ sudo zpool export tank
 # now: python3 decode_mos.py /abs/path/pool.img
 ```
 
+## Kernel-crash (oops) forensics — `kcore/`
+
+When the C side **oopses** (a P07x incident wedged the kernel in
+`dbuf_write` during `zfs create` on an imported OX pool), pool-image
+decoders cannot help — the evidence is in kernel memory, and
+`/proc/kcore` only holds it until the mandatory reboot. The `kcore/` kit
+is the crash-side workhorse for exactly that window, and it doubles as
+the durable record of the P07x diagnosis:
+
+| Tool | Usage | What it does |
+| --- | --- | --- |
+| `kcore/decode_oops_live.py` | `sudo python3 decode_oops_live.py --dmesg /path/oops.txt` (or `--dr 0x.. --db 0x.. --dn 0x..`) | Auto-parses the last oops from a saved dmesg (or takes explicit registers), reads the live `dmu_buf_impl` / `dnode` / dirty-record hierarchy out of `/proc/kcore` via `kcore_lib.py`, and — critically — **dumps the structs to `crash_*.bin`** before the reboot destroys them. Offsets are pahole-derived against the Klaras fork's `zfs.ko`, cross-checked with the `dbuf_write` disassembly. |
+| `kcore/decode_offline.py` | `python3 decode_offline.py [dir]` | Decodes the `crash_*.bin` dumps **without** a kernel or root — the durable P07x diagnosis (parent dbuf never dirtied this txg ⇒ `db_data_pending == NULL` ⇒ the NULL deref). Re-runnable any time. |
+| `kcore/kcore_lib.py` | library | Sparse `/proc/kcore` reader (ELF PT_LOAD vaddr→file-offset map, never reads the whole file). Root-only. |
+
+Incident artifacts kept with the kit: `oops_20261019_o1ds.txt` (the oops),
+`dmesg_crash_20261020.txt`, `dbuf_write_disasm.txt` (objdump of the crash
+frame), `image_hashes_20261019_pre_reboot.txt`, and the five `crash_*.bin`
+dumps. The narrative lives in `../ops/INCIDENT_c_txg_sync_crash*.md`.
+
 ## What is *not* here
 
 - **No `.img` files are committed.** Pool images are large (64 MiB) and are
   ephemeral captures; they are git-ignored. Regenerate one as above or pull it
   from the parity harness's work dir.
 - One-off, single-hypothesis probes (space-map checksum hunts, dnode mis-read
-  pokes, gang-block / ZAP-fail / LZ4-trace scratch) were removed: they chased
-  hypotheses the K9 G3.3 investigation ruled out, and their general-purpose
-  capabilities (dnode cores, dsl bonuses, ZAP entries, meta-dnode chains,
-  leaf structure) are all subsumed by `decode_mos.py`.
+  pokes, gang-block / ZAP-fail / LZ4-trace scratch, and the O6-era data-objset
+  znode/ZAP/ZIL-log probes) were removed: they chased hypotheses the
+  investigation ruled out, and their general-purpose capabilities (dnode
+  cores, dsl bonuses, ZAP entries, meta-dnode chains, leaf structure, the
+  data-objset walk, `zh_log`) are all subsumed by `decode_mos.py`.
+- O6-era scratch forensics that *did* survive (the crash kit) now live in
+  `kcore/`; the op decision tables moved to `../ops/` and the hangmap / cell
+  drivers to `../*.md|sh` — see `../README.md` for the layout.

@@ -17,23 +17,23 @@
   (`tests/parity/forensics/decode_mos.py`) matches this 2.4.4 build's on-disk
   format (128B 3-DVA blkptr, Klaras compress enum, vendor features).
 - **Phase 1 (oracle extraction): in progress.** **O1 decision table ✅**
-  (`scratch/parity/ops/o1_zpool_create.md`) — C's O1 object-creation sequence
+  (`tests/parity/ops/o1_zpool_create.md`) — C's O1 object-creation sequence
   pinned with `file:line`, and the 22 L1 DELTAs clustered D1–D8 with status.
-  **O2 table ✅** (`scratch/parity/ops/o2_zpool_import.md`, D1–D10, L3
-  15/15); **O3 table ✅** (`scratch/parity/ops/o3_status_get.md`, D1–D6, all
+  **O2 table ✅** (`tests/parity/ops/o2_zpool_import.md`, D1–D10, L3
+  15/15); **O3 table ✅** (`tests/parity/ops/o3_status_get.md`, D1–D6, all
   three read cells byte-identical); **O4 table ✅ (Phase 1 + Phase 2 closure,
   2026-10-23)**
-  (`scratch/parity/ops/o4_zfs_create.md`, D1–D8, oracle + deltas pinned,
+  (`tests/parity/ops/o4_zfs_create.md`, D1–D8, oracle + deltas pinned,
   D2/D3/D7 closed in `ea0d5c7c`, D6 accepted-MVP, D4 ALLOCATION class, **D5
   corrected to eager**); **O5 table ✅ (Phase 1 oracle + Phase 2 green bar
   PASS, 2026-10-23)**
-  (`scratch/parity/ops/o5_open_mount.md`, D1–D8; C open/data-objset path
+  (`tests/parity/ops/o5_open_mount.md`, D1–D8; C open/data-objset path
   pinned, three prior mis-framings corrected, L5 green bar PASS,
   D6 CLOSED in `ea0d5c7c`, D7/D8 accepted-class, D3 refined to
   per-block/per-path (MOS LZ4 on both; data-objset C LZ4 / OX plain) —
   see O5 §status); **O6 table ✅ (Phase 1 oracle + Phase 2 green bar
   PASS, 2026-10-23)**
-  (`scratch/parity/ops/o6_read.md`, D1–D9: C read path pinned
+  (`tests/parity/ops/o6_read.md`, D1–D9: C read path pinned
   `file:line`, OX surface code-verified, D1/D3/D4/D5/D6/D8 parity,
   D2 salted-checksum open gap accepted, D7/D8 ✅ Phase 2 green bar PASS,
   D9 out of scope; **Phase 2 root cause fixed**: A→B data-objset import
@@ -148,7 +148,7 @@
     1248 green (+2 pins). Verified: fresh-pool decode ($ORIGIN HOLE, root ds
     `ds_bp` valid → `nl=6 np=3` C-valid core), L1 pre-C diff identical to
     the D5 baseline (7 known D6/D7 DELTAs, no regression). See `99.06` +
-    `scratch/parity/INCIDENT_c_txg_sync_crash_2.md` +
+    `tests/parity/ops/INCIDENT_c_txg_sync_crash_2.md` +
     **`99.07_O1_ds_crash_handoff.md`** (full root-cause record +
     resolution).
 
@@ -195,9 +195,10 @@ decision is "known" from memory — the line ref is the contract.
 
 ## 3. Verification layers (the harness)
 
-Built once under `scratch/parity/`, used by every op:
+Built once, used by every op — tools in `tests/parity/` (see
+`tests/parity/README.md`), working data under `scratch/parity/`:
 
-- **L0 — Decision table** (`scratch/parity/ops/<op>.md`): per op,
+- **L0 — Decision table** (`tests/parity/ops/<op>.md`): per op,
   C entry → code-path chain → every branch (condition, C's choice,
   `file:line`) → Rust site → status (✅ pinned / ❌ open / n-a). The table
   is the unit of work for all other layers; a row may only flip to ✅ when
@@ -218,7 +219,7 @@ Built once under `scratch/parity/`, used by every op:
   (mandatory):** fresh disposable image per cell; a pool that hung is
   *poisoned* — never re-imported, new image for the retry; after every cell
   grep dmesg `oops|BUG|NULL pointer|panic|dbuf_write|dnode_sync`; a hang
-  (rc=124) or crash ⇒ reboot, record in `scratch/parity/hangmap.md`, then
+  (rc=124) or crash ⇒ reboot, record in `tests/parity/hangmap.md`, then
   bisect **Rust-side only** (L0–L1 vs golden C pools) until the op's
   decision table is fully ✅, and only then re-run the C gate.
 - **L3 — OX-uses-C interop:** OX opens a C pool (control: `ctest2`,
@@ -269,7 +270,7 @@ done) and **Deferred** (after the core green bar).
 - **Known deltas:** **Closed** — freed-dnode zeroing, MOS `fill` (root/leaf/
   interior), SM V0 header, `smp_object`, feature refcount ZAPs (for_read 25 /
   for_write 22 / descriptions 47 / enabled_txg 42 — all byte-match C).
-  **Open (see `scratch/parity/ops/o1_zpool_create.md`, clusters D1–D8):**
+  **Open (see `tests/parity/ops/o1_zpool_create.md`, clusters D1–D8):**
   D1 vendor pool-dir extras (`history`/`checksum_salt`/`txg_log_time:*`/
   `vdev_zap_map`/`log_spacemap_zap`), D2 per-vdev zaps in `config_nvlist`,
   D3 LZ4-compressed metadata blocks (`comp=15`, `asize<lsize`), D4 3-DVA
@@ -289,8 +290,8 @@ done) and **Deferred** (after the core green bar).
 - **Layers:** L2 (C imports OX pools — the gate we keep failing), L3 (OX
   imports `ctest2` and uses it), L4 (txg selection, feature-support checks,
   version gating).
-- **Status (2026-10-21):** decision table `scratch/parity/ops/o2_zpool_import.md`
-  (D1–D10). **L3 cell ✅ green** — `scratch/parity/o2_cross_import.sh` 15/15
+- **Status (2026-10-21):** decision table `tests/parity/ops/o2_zpool_import.md`
+  (D1–D10). **L3 cell ✅ green** — `tests/parity/o2_cross_import.sh` 15/15
   (tryimport → refuse "pool is active, use -F" → `import -F` → `status`/`get`
   parity, byte-identical to `zpool status ctest2`). Two rendering deltas
   **closed**: **D9** FEAT_DISABLED block (engine now emits `feature_stats` —
@@ -313,7 +314,7 @@ done) and **Deferred** (after the core green bar).
   `status <ox-pool>`, `get -p all` both CLIs), L1 (bonus used-space fields —
   already partially pinned).
 - **Status (2026-10-21):** decision table
-  `scratch/parity/ops/o3_status_get.md` (D1–D6). **All read cells ✅ green**
+  `tests/parity/ops/o3_status_get.md` (D1–D6). **All read cells ✅ green**
   on the C-imported pools `ctest2` + `d5probe`, each byte-identical to C
   (`opool status`, `opool get -p all`, and — new — `ofs list` on both pools,
   0-byte diff vs live `zfs list -r -t all`). D1 `zpool status` +
@@ -364,7 +365,7 @@ done) and **Deferred** (after the core green bar).
   compression, checksum, caches, logbias, xattr, casesensitivity, …), L4,
   L1, L2 (this is the op that oopsed/hung — run last, crash-safe), L3.
 - **Status (2026-10-23): ✅ COMPLETE (Phase 1 oracle + Phase 2 closure).**
-  decision table `scratch/parity/ops/o4_zfs_create.md` (D1–D8). C's
+  decision table `tests/parity/ops/o4_zfs_create.md` (D1–D8). C's
   `zfs create` sequence pinned (`dsl_dataset_create_sync` `dsl_dataset.c:1315`,
   `dsl_dataset_create_sync_dd` `:1177`, `dsl_dir_create_sync`
   `dsl_dir.c:952`), including the Klaras **$ORIGIN clone model** (a fresh fs
@@ -405,7 +406,7 @@ done) and **Deferred** (after the core green bar).
 ### O5 open / mount — Core
 
 - **Status (2026-10-23): ✅ COMPLETE (Phase 1 oracle + Phase 2 green bar
-  PASS).** decision table `scratch/parity/ops/o5_open_mount.md` (D1–D8).
+  PASS).** decision table `tests/parity/ops/o5_open_mount.md` (D1–D8).
   C's open/data-objset path pinned with `file:line`: **eager** create
   (`dmu_objset.c:1252`/`:1074`, `dn_nlevels=6` per `DN_MAX_OBJECT`
   `dnode.h:100`), master node (`zfs_znode_os.c:1827`), ZIL lazy
@@ -476,7 +477,7 @@ done) and **Deferred** (after the core green bar).
   is znode content blocks + SA znode attrs), L4 (checksum verify over
   compressed bytes, lsize/psize, embedded blocks, DEDUP-off path,
   mirror failover — L4 pins exist).
-- **Phase 1 ✅ (2026-10-23)** — `scratch/parity/ops/o6_read.md`: D1
+- **Phase 1 ✅ (2026-10-23)** — `tests/parity/ops/o6_read.md`: D1
   pipeline order / D3 compression / D4 embedded / D5 failover / D6 ZAP /
   D8 tail-rule = PARITY; D2 (salted/label/gang/zilog checksums unwired in
   OX; f2/f4/sha256/sha512/zilog2/noparity + the salted trio implemented)
@@ -661,13 +662,13 @@ Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
 1. ✅ Oracle tree complete in-repo (kernel + headers + libzfs/libzpool/
    libzutil + cmd; git-ignored). *(the production 2.4.4 build incl. vendor
    extensions — confirmed as the correct oracle)*
-2. ✅ Phase 0: consolidated decoders into `scratch/parity/parity_capture.py`;
+2. ✅ Phase 0: consolidated decoders into `tests/parity/parity_capture.py`;
    `diff_pool.py` with the mask rules; self-tested on C pools (5 captures,
    DELTA/VOLATILE/ALLOCATION/MATCH classification working).
-3. ✅ O1 decision table (`scratch/parity/ops/o1_zpool_create.md`) — C's object
+3. ✅ O1 decision table (`tests/parity/ops/o1_zpool_create.md`) — C's object
    map + `ub_*`/`vp_*`/`dp_*` + vendor pool-dir entries + the 22 L1 DELTAs
    clustered D1–D8 with `file:line` and status. **O2 table: ✅**
-   (`scratch/parity/ops/o2_zpool_import.md`, D1–D10; L3 15/15). **O3–O12
+   (`tests/parity/ops/o2_zpool_import.md`, D1–D10; L3 15/15). **O3–O12
    tables: ❌ open.**
 4. 🟳 Close O1's open deltas in Rust with L4 pins — **5/8 clusters done**.
    Closed: D1 (pool-dir extras: `history`/`checksum_salt`/
@@ -706,7 +707,7 @@ Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
 |---|---|
 | This plan | `99_PLAN_parity_ops_matrix.md` |
 | Oracle | `zfs-2.4.4/` (git-ignored) |
-| Harness + decision tables + hangmap + diffs | `scratch/parity/` |
-| Per-op green bars (append) | `scratch/oxdbg_results.md` |
-| Authoritative notes (status) | `scratch/NOTES_oxidefs_p07x.md` §8.5 |
+| Harness + decision tables + hangmap | `tests/parity/` (working data: `scratch/parity/`) |
+| Per-op green bars (append) | `tests/parity/ops/oxdbg_results.md` |
+| Authoritative notes (status) | `tests/parity/ops/NOTES_oxidefs_p07x.md` §8.5 |
 | Rust pins | `parity_*` tests in the owning modules |
