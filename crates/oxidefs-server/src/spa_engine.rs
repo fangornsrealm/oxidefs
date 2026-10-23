@@ -1383,7 +1383,7 @@ mod tests {
         {
             let mut pool = SpaPool::open(&root, "spapool").expect("open after create");
             pool.spa
-                .create_dataset("data")
+                .create_dataset("data", &RealTime)
                 .expect("create 'spapool/data'");
             pool.sync().expect("sync after create_dataset");
             drop(pool);
@@ -1392,7 +1392,7 @@ mod tests {
         {
             let mut pool = SpaPool::open(&root, "spapool").expect("open after create_dataset");
             pool.spa
-                .snapshot("spapool/data", "snap1")
+                .snapshot("spapool/data", "snap1", &RealTime)
                 .expect("snapshot 'spapool/data@snap1'");
             pool.sync().expect("sync after snapshot");
             drop(pool);
@@ -1844,7 +1844,7 @@ mod tests {
         let dev = dev_file(&root, "a");
 
         let mut pool = SpaPool::create(&root, "spapool", &[dev]).unwrap();
-        pool.spa.create_dataset("data").unwrap();
+        pool.spa.create_dataset("data", &RealTime).unwrap();
         let txg = oxidefs_core::Txg::from_u64(pool.spa.txg.lock().ensure_open_txg());
         pool.spa.dsl_mut().snapshot("spapool", "s1", txg).unwrap();
         pool.spa

@@ -151,20 +151,14 @@ fn global_gate(propname: &str, received: bool) {
         return;
     }
 
-    // Resolve the property's readonly / inheritable bits. `reserved` is
-    // MVP-only (absent from C) → C's `invalid property`. `version` is
-    // C-known (non-inheritable, non-readonly) but absent from the MVP
-    // registry → gate it as such. Any other unknown name is the C
-    // `invalid property` usage error.
-    let (readonly, inheritable) = if propname == "reserved" {
-        die_usage(Some(&format!("invalid property '{propname}'")));
-    } else if propname == "version" {
-        (false, false)
-    } else {
-        match prop_desc(propname) {
-            Some(d) => (d.readonly, d.inheritable),
-            None => die_usage(Some(&format!("invalid property '{propname}'"))),
-        }
+    // Resolve the property's readonly / inheritable bits from the registry
+    // (the D7 registry carries every C property, including the
+    // non-inheritable `version`); any other unknown name (including the
+    // MVP-only `reserved`, absent from C) is the C `invalid property`
+    // usage error.
+    let (readonly, inheritable) = match prop_desc(propname) {
+        Some(d) => (d.readonly, d.inheritable),
+        None => die_usage(Some(&format!("invalid property '{propname}'"))),
     };
 
     if readonly {

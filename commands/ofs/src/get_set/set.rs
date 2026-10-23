@@ -219,10 +219,11 @@ pub fn run(args: &SetArgs) -> Result<()> {
 }
 
 /// C `zfs set` error (C `zfs_prop_set`'s `cannot set property for '<name>'`
-/// + the aux): read-only → `'<prop>' is readonly`, unknown →
-/// `invalid property '<prop>'`, a bad value → `bad numeric value '<raw>'`
-/// (all exit 255); a missing dataset is a separate `cannot open` path (exit 1).
-/// Returns the exit code and the message to print.
+/// + the aux): readonly (C `zfs_prop_readonly` — derived, or an `ONETIME` /
+/// `ONETIME_DEFAULT` / `READONLY` registration) → `'<prop>' is readonly`,
+/// unknown → `invalid property '<prop>'`, a bad value → `bad numeric value
+/// '<raw>'` (all exit 255); a missing dataset is a separate `cannot open`
+/// path (exit 1). Returns the exit code and the message to print.
 fn set_error(dataset: &str, prop: &str, raw: &str, err: &Error) -> (i32, String) {
     match err {
         Error::DatasetNotFound => cannot_open(dataset),
@@ -230,10 +231,14 @@ fn set_error(dataset: &str, prop: &str, raw: &str, err: &Error) -> (i32, String)
             255,
             format!("cannot set property for '{dataset}': invalid property '{prop}'"),
         ),
-        Error::InvalidArgument if prop_is_derived(prop) => (
-            255,
-            format!("cannot set property for '{dataset}': '{prop}' is readonly"),
-        ),
+        Error::InvalidArgument
+            if prop_is_derived(prop) || prop_desc(prop).is_some_and(|d| d.readonly) =>
+        {
+            (
+                255,
+                format!("cannot set property for '{dataset}': '{prop}' is readonly"),
+            )
+        }
         Error::InvalidArgument => (
             255,
             format!("cannot set property for '{dataset}': bad numeric value '{raw}'"),

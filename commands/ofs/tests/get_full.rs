@@ -167,34 +167,94 @@ fn all_property_table() {
     let dir = dir.path();
     make_fixture(dir);
 
-    // `all` = the registry in C order; derived properties carry source `-`.
+    // `all` = the registry in C order (the D7 81-row oracle golden); derived
+    // properties carry source `-`; the quota family renders literal `0` (the
+    // OX `zfs get` = C `-p` surface); the limit / count family `none`.
     expect_ok(
         &ofs(dir, &["get", "all", "tank/data"]),
         &["get", "all", "tank/data"],
-        "NAME       PROPERTY              VALUE       SOURCE\n\
-         tank/data  type                  filesystem  -\n\
-         tank/data  creation              0           -\n\
-         tank/data  createtxg             1           -\n\
-         tank/data  origin                            -\n\
-         tank/data  used                  9216        -\n\
-         tank/data  refer                 0           -\n\
-         tank/data  available             2598400     -\n\
-         tank/data  usedsnap              4608        -\n\
-         tank/data  usedrefreserv         0           -\n\
-         tank/data  usedchild             4608        -\n\
-         tank/data  receive_resume_token  -           -\n\
-         tank/data  mountpoint            /data       local\n\
-         tank/data  recordsize            131072      default\n\
-         tank/data  compression           lz4         local\n\
-         tank/data  checksum              fletcher4   default\n\
-         tank/data  dnodesize             legacy      default\n\
-         tank/data  quota                 0           default\n\
-         tank/data  reservation           none        default\n\
-         tank/data  refquota              none        default\n\
-         tank/data  refreservation        none        default\n\
-         tank/data  reserved              0           default\n\
-         tank/data  volsize               0           default\n\
-         tank/data  volblocksize          0           default\n",
+        "NAME       PROPERTY                VALUE       SOURCE\n\
+         tank/data  type                    filesystem  -\n\
+         tank/data  creation                0           -\n\
+         tank/data  used                    9216        -\n\
+         tank/data  available               2598400     -\n\
+         tank/data  referenced              0           -\n\
+         tank/data  compressratio           1.00        -\n\
+         tank/data  mounted                 yes         -\n\
+         tank/data  quota                   0           default\n\
+         tank/data  reservation             0           default\n\
+         tank/data  recordsize              131072      default\n\
+         tank/data  mountpoint              /data       local\n\
+         tank/data  sharenfs                off         default\n\
+         tank/data  checksum                on          default\n\
+         tank/data  compression             lz4         local\n\
+         tank/data  atime                   on          default\n\
+         tank/data  devices                 on          default\n\
+         tank/data  exec                    on          default\n\
+         tank/data  setuid                  on          default\n\
+         tank/data  readonly                off         default\n\
+         tank/data  zoned                   off         default\n\
+         tank/data  snapdir                 hidden      default\n\
+         tank/data  aclmode                 discard     default\n\
+         tank/data  aclinherit              restricted  default\n\
+         tank/data  createtxg               1           -\n\
+         tank/data  canmount                on          default\n\
+         tank/data  xattr                   sa          default\n\
+         tank/data  copies                  1           default\n\
+         tank/data  version                 5           -\n\
+         tank/data  utf8only                off         -\n\
+         tank/data  normalization           none        -\n\
+         tank/data  casesensitivity         sensitive   -\n\
+         tank/data  vscan                   off         default\n\
+         tank/data  nbmand                  off         default\n\
+         tank/data  sharesmb                off         default\n\
+         tank/data  refquota                0           default\n\
+         tank/data  refreservation          0           default\n\
+         tank/data  guid                    2           -\n\
+         tank/data  primarycache            all         default\n\
+         tank/data  secondarycache          all         default\n\
+         tank/data  usedbysnapshots         4608        -\n\
+         tank/data  usedbydataset           0           -\n\
+         tank/data  usedbychildren          4608        -\n\
+         tank/data  usedbyrefreservation    0           -\n\
+         tank/data  logbias                 latency     default\n\
+         tank/data  objsetid                3           -\n\
+         tank/data  dedup                   off         default\n\
+         tank/data  mlslabel                none        default\n\
+         tank/data  sync                    standard    default\n\
+         tank/data  dnodesize               legacy      default\n\
+         tank/data  refcompressratio        1.00        -\n\
+         tank/data  written                 0           -\n\
+         tank/data  logicalused             0           -\n\
+         tank/data  logicalreferenced       0           -\n\
+         tank/data  volmode                 default     default\n\
+         tank/data  filesystem_limit        none        default\n\
+         tank/data  snapshot_limit          none        default\n\
+         tank/data  filesystem_count        none        default\n\
+         tank/data  snapshot_count          none        default\n\
+         tank/data  snapdev                 hidden      default\n\
+         tank/data  acltype                 off         default\n\
+         tank/data  context                 none        default\n\
+         tank/data  fscontext               none        default\n\
+         tank/data  defcontext              none        default\n\
+         tank/data  rootcontext             none        default\n\
+         tank/data  relatime                on          default\n\
+         tank/data  redundant_metadata      all         default\n\
+         tank/data  overlay                 on          default\n\
+         tank/data  encryption              off         default\n\
+         tank/data  keylocation             none        default\n\
+         tank/data  keyformat               none        default\n\
+         tank/data  pbkdf2iters             0           default\n\
+         tank/data  special_small_blocks    0           default\n\
+         tank/data  prefetch                all         default\n\
+         tank/data  direct                  standard    default\n\
+         tank/data  longname                off         default\n\
+         tank/data  defaultuserquota        0           -\n\
+         tank/data  defaultgroupquota       0           -\n\
+         tank/data  defaultprojectquota     0           -\n\
+         tank/data  defaultuserobjquota     0           -\n\
+         tank/data  defaultgroupobjquota    0           -\n\
+         tank/data  defaultprojectobjquota  0           -\n",
     );
 }
 
@@ -277,7 +337,7 @@ fn column_selection() {
     expect_ok(
         &ofs(dir, &["get", "-o", "name,value", "all", "tank/data"]),
         &["get", "-o", "name,value", "all"],
-        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  1\ntank/data  \ntank/data  9216\ntank/data  0\ntank/data  2598400\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  -\ntank/data  /data\ntank/data  131072\ntank/data  lz4\ntank/data  fletcher4\ntank/data  legacy\ntank/data  0\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  0\n",
+        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  9216\ntank/data  2598400\ntank/data  0\ntank/data  1.00\ntank/data  yes\ntank/data  0\ntank/data  0\ntank/data  131072\ntank/data  /data\ntank/data  off\ntank/data  on\ntank/data  lz4\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  off\ntank/data  off\ntank/data  hidden\ntank/data  discard\ntank/data  restricted\ntank/data  1\ntank/data  on\ntank/data  sa\ntank/data  1\ntank/data  5\ntank/data  off\ntank/data  none\ntank/data  sensitive\ntank/data  off\ntank/data  off\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  2\ntank/data  all\ntank/data  all\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  0\ntank/data  latency\ntank/data  3\ntank/data  off\ntank/data  none\ntank/data  standard\ntank/data  legacy\ntank/data  1.00\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  default\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  hidden\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  on\ntank/data  all\ntank/data  on\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  all\ntank/data  standard\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n",
     );
 }
 
@@ -299,7 +359,7 @@ fn multi_dataset_order() {
         &ofs(dir, &["get", "compression", "tank/data", "tank/child"]),
         &["get", "compression", "tank/data", "tank/child"],
         "NAME        PROPERTY     VALUE  SOURCE\n\
-         tank/child  compression  off    default\n\
+         tank/child  compression  on     default\n\
          tank/data   compression  lz4    local\n",
     );
     expect_ok(
@@ -364,14 +424,14 @@ fn recursive_pool_head() {
         &ofs(dir, &["get", "-r", "compression", "tank"]),
         &["get", "-r", "compression", "tank"],
         "NAME              PROPERTY     VALUE  SOURCE\n\
-         tank              compression  off    default\n\
-         tank@snap1        compression  off    default\n\
-         tank/child        compression  off    default\n\
-         tank/child@snap1  compression  off    default\n\
+         tank              compression  on     default\n\
+         tank@snap1        compression  on     default\n\
+         tank/child        compression  on     default\n\
+         tank/child@snap1  compression  on     default\n\
          tank/data         compression  lz4    local\n\
-         tank/data@snap1   compression  off    default\n\
+         tank/data@snap1   compression  on     default\n\
          tank/data/deep    compression  lz4    inherited from tank/data\n\
-         tank/disk         compression  off    default\n",
+         tank/disk         compression  on     default\n",
     );
     // A mid-tree head: its snapshots, then its children.
     expect_ok(
@@ -379,7 +439,7 @@ fn recursive_pool_head() {
         &["get", "-r", "compression", "tank/data"],
         "NAME             PROPERTY     VALUE  SOURCE\n\
          tank/data        compression  lz4    local\n\
-         tank/data@snap1  compression  off    default\n\
+         tank/data@snap1  compression  on     default\n\
          tank/data/deep   compression  lz4    inherited from tank/data\n",
     );
 }
@@ -397,7 +457,7 @@ fn depth_caps() {
     expect_ok(
         &ofs(dir, &["get", "-d", "0", "compression", "tank"]),
         &["get", "-d", "0"],
-        "NAME  PROPERTY     VALUE  SOURCE\ntank  compression  off    default\n",
+        "NAME  PROPERTY     VALUE  SOURCE\ntank  compression  on     default\n",
     );
     // Depth 1: the head + its snapshots + the children (the children's
     // snapshots are depth 1 + snap and drop out).
@@ -405,25 +465,25 @@ fn depth_caps() {
         &ofs(dir, &["get", "-r", "-d", "1", "compression", "tank"]),
         &["get", "-r", "-d", "1"],
         "NAME        PROPERTY     VALUE  SOURCE\n\
-         tank        compression  off    default\n\
-         tank@snap1  compression  off    default\n\
-         tank/child  compression  off    default\n\
+         tank        compression  on     default\n\
+         tank@snap1  compression  on     default\n\
+         tank/child  compression  on     default\n\
          tank/data   compression  lz4    local\n\
-         tank/disk   compression  off    default\n",
+         tank/disk   compression  on     default\n",
     );
     // Depth 2: the whole fixture.
     expect_ok(
         &ofs(dir, &["get", "-d", "2", "compression", "tank"]),
         &["get", "-d", "2"],
         "NAME              PROPERTY     VALUE  SOURCE\n\
-         tank              compression  off    default\n\
-         tank@snap1        compression  off    default\n\
-         tank/child        compression  off    default\n\
-         tank/child@snap1  compression  off    default\n\
+         tank              compression  on     default\n\
+         tank@snap1        compression  on     default\n\
+         tank/child        compression  on     default\n\
+         tank/child@snap1  compression  on     default\n\
          tank/data         compression  lz4    local\n\
-         tank/data@snap1   compression  off    default\n\
+         tank/data@snap1   compression  on     default\n\
          tank/data/deep    compression  lz4    inherited from tank/data\n\
-         tank/disk         compression  off    default\n",
+         tank/disk         compression  on     default\n",
     );
 }
 
@@ -443,7 +503,7 @@ fn type_filters() {
     expect_ok(
         &ofs(dir, &["get", "-t", "fs", "compression", "tank"]),
         &["get", "-t", "fs"],
-        "NAME  PROPERTY     VALUE  SOURCE\ntank  compression  off    default\n",
+        "NAME  PROPERTY     VALUE  SOURCE\ntank  compression  on     default\n",
     );
     expect_ok(
         &ofs(dir, &["get", "-t", "vol", "compression", "tank"]),
@@ -453,7 +513,7 @@ fn type_filters() {
     expect_ok(
         &ofs(dir, &["get", "-t", "vol", "compression", "tank/disk"]),
         &["get", "-t", "vol", "compression", "tank/disk"],
-        "NAME       PROPERTY     VALUE  SOURCE\ntank/disk  compression  off    default\n",
+        "NAME       PROPERTY     VALUE  SOURCE\ntank/disk  compression  on     default\n",
     );
     expect_ok(
         &ofs(dir, &["get", "-t", "fs", "compression", "tank/disk"]),
@@ -466,16 +526,16 @@ fn type_filters() {
         &ofs(dir, &["get", "-t", "snap", "compression", "tank"]),
         &["get", "-t", "snap"],
         "NAME        PROPERTY     VALUE  SOURCE\n\
-         tank@snap1  compression  off    default\n",
+         tank@snap1  compression  on     default\n",
     );
     // `-r` lists every snapshot in the subtree (C order).
     expect_ok(
         &ofs(dir, &["get", "-r", "-t", "snap", "compression", "tank"]),
         &["get", "-r", "-t", "snap"],
         "NAME              PROPERTY     VALUE  SOURCE\n\
-         tank@snap1        compression  off    default\n\
-         tank/child@snap1  compression  off    default\n\
-         tank/data@snap1   compression  off    default\n",
+         tank@snap1        compression  on     default\n\
+         tank/child@snap1  compression  on     default\n\
+         tank/data@snap1   compression  on     default\n",
     );
     // An explicit `-d` wins over the special case (depth 1: the head's
     // snapshots only).
@@ -486,7 +546,7 @@ fn type_filters() {
         ),
         &["get", "-t", "snap", "-r", "-d", "1"],
         "NAME        PROPERTY     VALUE  SOURCE\n\
-         tank@snap1  compression  off    default\n",
+         tank@snap1  compression  on     default\n",
     );
     // `bookmark` is accepted (rc 0) but selects nothing (the engine has no
     // bookmarks — documented deviation).
@@ -500,14 +560,14 @@ fn type_filters() {
         &ofs(dir, &["get", "-t", "all", "-r", "compression", "tank"]),
         &["get", "-t", "all", "-r"],
         "NAME              PROPERTY     VALUE  SOURCE\n\
-         tank              compression  off    default\n\
-         tank@snap1        compression  off    default\n\
-         tank/child        compression  off    default\n\
-         tank/child@snap1  compression  off    default\n\
+         tank              compression  on     default\n\
+         tank@snap1        compression  on     default\n\
+         tank/child        compression  on     default\n\
+         tank/child@snap1  compression  on     default\n\
          tank/data         compression  lz4    local\n\
-         tank/data@snap1   compression  off    default\n\
+         tank/data@snap1   compression  on     default\n\
          tank/data/deep    compression  lz4    inherited from tank/data\n\
-         tank/disk         compression  off    default\n",
+         tank/disk         compression  on     default\n",
     );
 }
 
@@ -532,53 +592,128 @@ fn source_filters() {
     expect_ok(
         &ofs(dir, &["get", "-s", "none", "all", "tank/data"]),
         &["get", "-s", "none"],
-        "NAME       PROPERTY              VALUE       SOURCE\n\
-         tank/data  type                  filesystem  -\n\
-         tank/data  creation              0           -\n\
-         tank/data  createtxg             1           -\n\
-         tank/data  origin                            -\n\
-         tank/data  used                  9216        -\n\
-         tank/data  refer                 0           -\n\
-         tank/data  available             2598400     -\n\
-         tank/data  usedsnap              4608        -\n\
-         tank/data  usedrefreserv         0           -\n\
-         tank/data  usedchild             4608        -\n\
-         tank/data  receive_resume_token  -           -\n",
+        "NAME       PROPERTY                VALUE       SOURCE\n\
+         tank/data  type                    filesystem  -\n\
+         tank/data  creation                0           -\n\
+         tank/data  used                    9216        -\n\
+         tank/data  available               2598400     -\n\
+         tank/data  referenced              0           -\n\
+         tank/data  compressratio           1.00        -\n\
+         tank/data  mounted                 yes         -\n\
+         tank/data  createtxg               1           -\n\
+         tank/data  version                 5           -\n\
+         tank/data  utf8only                off         -\n\
+         tank/data  normalization           none        -\n\
+         tank/data  casesensitivity         sensitive   -\n\
+         tank/data  guid                    2           -\n\
+         tank/data  usedbysnapshots         4608        -\n\
+         tank/data  usedbydataset           0           -\n\
+         tank/data  usedbychildren          4608        -\n\
+         tank/data  usedbyrefreservation    0           -\n\
+         tank/data  objsetid                3           -\n\
+         tank/data  refcompressratio        1.00        -\n\
+         tank/data  written                 0           -\n\
+         tank/data  logicalused             0           -\n\
+         tank/data  logicalreferenced       0           -\n\
+         tank/data  defaultuserquota        0           -\n\
+         tank/data  defaultgroupquota       0           -\n\
+         tank/data  defaultprojectquota     0           -\n\
+         tank/data  defaultuserobjquota     0           -\n\
+         tank/data  defaultgroupobjquota    0           -\n\
+         tank/data  defaultprojectobjquota  0           -\n",
     );
     expect_ok(
         &ofs(dir, &["get", "-s", "default", "all", "tank/data"]),
         &["get", "-s", "default"],
-        "NAME       PROPERTY        VALUE      SOURCE\n\
-         tank/data  recordsize      131072     default\n\
-         tank/data  checksum        fletcher4  default\n\
-         tank/data  dnodesize       legacy     default\n\
-         tank/data  quota           0          default\n\
-         tank/data  reservation     none       default\n\
-         tank/data  refquota        none       default\n\
-         tank/data  refreservation  none       default\n\
-         tank/data  reserved        0          default\n\
-         tank/data  volsize         0          default\n\
-         tank/data  volblocksize    0          default\n",
+        "NAME       PROPERTY              VALUE       SOURCE\n\
+         tank/data  quota                 0           default\n\
+         tank/data  reservation           0           default\n\
+         tank/data  recordsize            131072      default\n\
+         tank/data  sharenfs              off         default\n\
+         tank/data  checksum              on          default\n\
+         tank/data  atime                 on          default\n\
+         tank/data  devices               on          default\n\
+         tank/data  exec                  on          default\n\
+         tank/data  setuid                on          default\n\
+         tank/data  readonly              off         default\n\
+         tank/data  zoned                 off         default\n\
+         tank/data  snapdir               hidden      default\n\
+         tank/data  aclmode               discard     default\n\
+         tank/data  aclinherit            restricted  default\n\
+         tank/data  canmount              on          default\n\
+         tank/data  xattr                 sa          default\n\
+         tank/data  copies                1           default\n\
+         tank/data  vscan                 off         default\n\
+         tank/data  nbmand                off         default\n\
+         tank/data  sharesmb              off         default\n\
+         tank/data  refquota              0           default\n\
+         tank/data  refreservation        0           default\n\
+         tank/data  primarycache          all         default\n\
+         tank/data  secondarycache        all         default\n\
+         tank/data  logbias               latency     default\n\
+         tank/data  dedup                 off         default\n\
+         tank/data  mlslabel              none        default\n\
+         tank/data  sync                  standard    default\n\
+         tank/data  dnodesize             legacy      default\n\
+         tank/data  volmode               default     default\n\
+         tank/data  filesystem_limit      none        default\n\
+         tank/data  snapshot_limit        none        default\n\
+         tank/data  filesystem_count      none        default\n\
+         tank/data  snapshot_count        none        default\n\
+         tank/data  snapdev               hidden      default\n\
+         tank/data  acltype               off         default\n\
+         tank/data  context               none        default\n\
+         tank/data  fscontext             none        default\n\
+         tank/data  defcontext            none        default\n\
+         tank/data  rootcontext           none        default\n\
+         tank/data  relatime              on          default\n\
+         tank/data  redundant_metadata    all         default\n\
+         tank/data  overlay               on          default\n\
+         tank/data  encryption            off         default\n\
+         tank/data  keylocation           none        default\n\
+         tank/data  keyformat             none        default\n\
+         tank/data  pbkdf2iters           0           default\n\
+         tank/data  special_small_blocks  0           default\n\
+         tank/data  prefetch              all         default\n\
+         tank/data  direct                standard    default\n\
+         tank/data  longname              off         default\n",
     );
     // A union selects every matching row (registry order; here only
     // `mountpoint` and `compression` are local, `recordsize` is default).
     expect_ok(
         &ofs(dir, &["get", "-s", "local,none", "all", "tank/data"]),
         &["get", "-s", "local,none"],
-        "NAME       PROPERTY              VALUE       SOURCE\n\
-         tank/data  type                  filesystem  -\n\
-         tank/data  creation              0           -\n\
-         tank/data  createtxg             1           -\n\
-         tank/data  origin                            -\n\
-         tank/data  used                  9216        -\n\
-         tank/data  refer                 0           -\n\
-         tank/data  available             2598400     -\n\
-         tank/data  usedsnap              4608        -\n\
-         tank/data  usedrefreserv         0           -\n\
-         tank/data  usedchild             4608        -\n\
-         tank/data  receive_resume_token  -           -\n\
-         tank/data  mountpoint            /data       local\n\
-         tank/data  compression           lz4         local\n",
+        "NAME       PROPERTY                VALUE       SOURCE\n\
+         tank/data  type                    filesystem  -\n\
+         tank/data  creation                0           -\n\
+         tank/data  used                    9216        -\n\
+         tank/data  available               2598400     -\n\
+         tank/data  referenced              0           -\n\
+         tank/data  compressratio           1.00        -\n\
+         tank/data  mounted                 yes         -\n\
+         tank/data  mountpoint              /data       local\n\
+         tank/data  compression             lz4         local\n\
+         tank/data  createtxg               1           -\n\
+         tank/data  version                 5           -\n\
+         tank/data  utf8only                off         -\n\
+         tank/data  normalization           none        -\n\
+         tank/data  casesensitivity         sensitive   -\n\
+         tank/data  guid                    2           -\n\
+         tank/data  usedbysnapshots         4608        -\n\
+         tank/data  usedbydataset           0           -\n\
+         tank/data  usedbychildren          4608        -\n\
+         tank/data  usedbyrefreservation    0           -\n\
+         tank/data  objsetid                3           -\n\
+         tank/data  refcompressratio        1.00        -\n\
+         tank/data  written                 0           -\n\
+         tank/data  logicalused             0           -\n\
+         tank/data  logicalreferenced       0           -\n\
+         tank/data  defaultuserquota        0           -\n\
+         tank/data  defaultgroupquota       0           -\n\
+         tank/data  defaultprojectquota     0           -\n\
+         tank/data  defaultuserobjquota     0           -\n\
+         tank/data  defaultgroupobjquota    0           -\n\
+         tank/data  defaultprojectobjquota  0           -\n",
     );
     // A source filter that drops every row prints nothing (rc 0).
     expect_ok(
@@ -614,14 +749,14 @@ fn json_output() {
     expect_ok(
         &ofs(dir, &["get", "-j", "compression", "tank/child", "tank/data"]),
         &["get", "-j", "compression", "tank/child", "tank/data"],
-        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank/child\":{\"name\":\"tank/child\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":\"1\",\"properties\":{\"compression\":{\"value\":\"off\",\"source\":{\"type\":\"DEFAULT\",\"data\":\"-\"}}}},\"tank/data\":{\"name\":\"tank/data\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":\"1\",\"properties\":{\"compression\":{\"value\":\"lz4\",\"source\":{\"type\":\"LOCAL\",\"data\":\"-\"}}}}}}\n",
+        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank/child\":{\"name\":\"tank/child\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":\"1\",\"properties\":{\"compression\":{\"value\":\"on\",\"source\":{\"type\":\"DEFAULT\",\"data\":\"-\"}}}},\"tank/data\":{\"name\":\"tank/data\",\"type\":\"FILESYSTEM\",\"pool\":\"tank\",\"createtxg\":\"1\",\"properties\":{\"compression\":{\"value\":\"lz4\",\"source\":{\"type\":\"LOCAL\",\"data\":\"-\"}}}}}}\n",
     );
     // A snapshot: the `dataset` / `snapshot_name` keys appear after
     // `createtxg`, the `type` is `SNAPSHOT`.
     expect_ok(
         &ofs(dir, &["get", "-j", "compression", "tank@snap1"]),
         &["get", "-j", "compression", "tank@snap1"],
-        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank@snap1\":{\"name\":\"tank@snap1\",\"type\":\"SNAPSHOT\",\"pool\":\"tank\",\"createtxg\":\"1\",\"dataset\":\"tank\",\"snapshot_name\":\"snap1\",\"properties\":{\"compression\":{\"value\":\"off\",\"source\":{\"type\":\"DEFAULT\",\"data\":\"-\"}}}}}}\n",
+        "{\"output_version\":{\"command\":\"zfs get\",\"vers_major\":0,\"vers_minor\":1},\"datasets\":{\"tank@snap1\":{\"name\":\"tank@snap1\",\"type\":\"SNAPSHOT\",\"pool\":\"tank\",\"createtxg\":\"1\",\"dataset\":\"tank\",\"snapshot_name\":\"snap1\",\"properties\":{\"compression\":{\"value\":\"on\",\"source\":{\"type\":\"DEFAULT\",\"data\":\"-\"}}}}}}\n",
     );
 }
 

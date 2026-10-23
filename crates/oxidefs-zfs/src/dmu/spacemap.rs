@@ -695,6 +695,32 @@ impl SpaceMap {
         Ok(start)
     }
 
+    /// Unconditionally mark `[offset, offset + units)` (units) as `typ`,
+    /// whatever the region's current state is.
+    ///
+    /// This is the **replay primitive**: it has none of [`Self::alloc`],
+    /// [`Self::free`], or [`Self::alloc_region`]'s pre-condition checks, so
+    /// importing C log space maps (a delta over whatever state the base map
+    /// held) cannot hit the "region must be (un)allocated" preconditions.
+    /// Order-sensitive: applying the same region twice, in order, leaves the
+    /// final state — last write wins, exactly as in C's `space_map_load`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `units` is zero; [`Error::Corrupt`] if
+    /// the region extends past the map's end.
+    pub fn apply(&mut self, offset: u64, units: u64, typ: MapType) -> OxideResult<()> {
+        if units == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let end = offset.checked_add(units).ok_or(Error::Corrupt)?;
+        if end > self.size {
+            return Err(Error::Corrupt);
+        }
+        self.entries = convert_range(&self.entries, offset, end, typ);
+        Ok(())
+    }
+
     /// Free `[offset, offset + units)` (units), which must currently be ALLOC.
     ///
     /// # Errors
@@ -1549,5 +1575,61 @@ mod tests {
         // Round-trips through decode (the debug pad is skipped).
         let rt = SpaceMap::decode_phys(&phys, &padded, 0, 1u64 << 16, ASHIFT).unwrap();
         assert_eq!(rt.alloc_space(), 1 + (1 << 15));
+    }
+
+    // ── apply (the log-replay primitive) ───────────────────────────────
+
+    #[test]
+    fn apply_is_order_sensitive_last_write_wins() {
+        let mut sm = SpaceMap::new(0, 64, ASHIFT).unwrap(); // all FREE
+        sm.apply(0, 16, MapType::Alloc).unwrap();
+        assert!(sm.is_allocated(8));
+        assert_eq!(sm.alloc_space(), 16);
+        assert_eq!(sm.free_space(), 48);
+        sm.apply(4, 8, MapType::Free).unwrap(); // carve a hole back
+        assert!(!sm.is_allocated(8));
+        assert!(sm.is_allocated(0));
+        assert_eq!(sm.alloc_space(), 8);
+        sm.apply(0, 16, MapType::Alloc).unwrap(); // re-allocate over both
+        assert!(sm.is_allocated(8));
+        assert!(sm.is_allocated(0));
+        assert_eq!(sm.alloc_space(), 16);
+        assert_eq!(sm.free_space(), 48);
+    }
+
+    #[test]
+    fn apply_matches_alloc_free_semantics() {
+        // Same final states as the pre-condition-checked paths.
+        let mut a = SpaceMap::new(0, 64, ASHIFT).unwrap();
+        let mut b = SpaceMap::new(0, 64, ASHIFT).unwrap();
+        a.alloc(16).unwrap();
+        b.apply(0, 16, MapType::Alloc).unwrap();
+        assert_eq!(a.entries(), b.entries());
+        a.free(0, 8).unwrap();
+        b.apply(0, 8, MapType::Free).unwrap();
+        assert_eq!(a.entries(), b.entries());
+    }
+
+    #[test]
+    fn apply_rejects_zero_units() {
+        let mut sm = SpaceMap::new(0, 64, ASHIFT).unwrap();
+        assert!(matches!(
+            sm.apply(0, 0, MapType::Alloc),
+            Err(Error::InvalidArgument)
+        ));
+    }
+
+    #[test]
+    fn apply_rejects_out_of_bounds() {
+        let mut sm = SpaceMap::new(0, 64, ASHIFT).unwrap();
+        assert!(matches!(
+            sm.apply(60, 8, MapType::Alloc),
+            Err(Error::Corrupt)
+        ));
+        // Overflow of the end computation is corrupt, not a panic.
+        assert!(matches!(
+            sm.apply(u64::MAX - 2, 4, MapType::Alloc),
+            Err(Error::Corrupt)
+        ));
     }
 }

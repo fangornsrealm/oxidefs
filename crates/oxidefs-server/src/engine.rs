@@ -1790,7 +1790,10 @@ impl AnyPool {
     fn snapshot_create(&mut self, head: &str, tag: &str) -> OxideResult<()> {
         match self {
             Self::Engine(pool) => pool.snapshot(head, tag, Txg::MINIMUM),
-            Self::Spa(pool) => pool.spa.snapshot(head, tag).map(|_| ()),
+            Self::Spa(pool) => pool
+                .spa
+                .snapshot(head, tag, &crate::spa_engine::RealTime)
+                .map(|_| ()),
         }
     }
 
@@ -2159,7 +2162,19 @@ fn get_properties_impl(
         .dsobj;
     let ds = dsl.dataset(dsobj).expect("resolved above");
     let names: Vec<String> = if props.iter().any(|p| p == "all") {
-        let mut names: Vec<String> = KNOWN_PROPS.iter().map(|d| d.name.to_string()).collect();
+        // C `zfs get all`: the registry entries that are neither hidden nor
+        // type-invalid for this dataset, in the registry (C `ZFS_PROP_*`
+        // enum) order.
+        let type_bit = match ds.prop_type() {
+            "filesystem" => PROP_TYPE_FS,
+            "snapshot" => PROP_TYPE_SNAP,
+            _ => PROP_TYPE_VOL,
+        };
+        let mut names: Vec<String> = KNOWN_PROPS
+            .iter()
+            .filter(|d| !d.hidden && (d.types & type_bit) != 0)
+            .map(|d| d.name.to_string())
+            .collect();
         // C `zfs get all` appends the chain-visible user properties —
         // target first, then ancestors to the pool root, first
         // occurrence wins (C-probed). C lists them in per-level ZAP
@@ -2349,16 +2364,79 @@ fn resolve_derived(dsl: &DslPool, ds: &DslDataset, prop: &str) -> DslPropValue {
         // C `zfs get createtxg` — the creation txg (a ds-level field in C's
         // JSON output too).
         "createtxg" => DslPropValue::Int(ds.ds.ds_creation_txg),
-        "origin" => DslPropValue::Str(ds.prop_origin().to_string()),
+        // C `dsl_dir_get_origin`: the clone's origin snapshot name, or `-`
+        // for a non-clone (C renders an absent origin as `-`).
+        "origin" => {
+            let o = ds.prop_origin();
+            DslPropValue::Str(if o.is_empty() {
+                "-".to_string()
+            } else {
+                o.to_string()
+            })
+        }
         "used" => DslPropValue::Int(ds.prop_used()),
-        "refer" => DslPropValue::Int(ds.prop_refer()),
-        "usedsnap" => DslPropValue::Int(ds.prop_usedsnap()),
-        "usedrefreserv" => DslPropValue::Int(ds.prop_usedrefreserv()),
-        "usedchild" => DslPropValue::Int(ds.prop_usedchild()),
+        "referenced" => DslPropValue::Int(ds.prop_refer()),
+        // C `dsl_dir_get_usedsnap` (the `DD_USED_SNAP` class).
+        "usedbysnapshots" => DslPropValue::Int(ds.prop_usedsnap()),
+        // C `dsl_dir_get_usedds` (the `DD_USED_DS` class) — the head's own
+        // referenced space in the MVP (no refreservation charge modeled).
+        "usedbydataset" => DslPropValue::Int(ds.prop_refer()),
+        // C `dsl_dir_get_usedrefreserv` (the `DD_USED_REFRSRV` class).
+        "usedbyrefreservation" => DslPropValue::Int(ds.prop_usedrefreserv()),
+        // C `dsl_dir_get_usedchild` (the `DD_USED_CHILD` class).
+        "usedbychildren" => DslPropValue::Int(ds.prop_usedchild()),
         // `available` is the dataset's own C `dsl_get_available` (the dir
         // walk + `refreservation` headroom − the `refquota` cap), not a
         // pool-wide figure.
         "available" => DslPropValue::Int(dsl.dataset_available(ds.dsobj)),
+        // C `dsl_get_compressratio` (the dir, head) / `dsl_get_refratio`
+        // (the dataset, both): `compressed == 0 → 100`, else
+        // `uncompressed * 100 / compressed` — stored ×100, rendered `N.NN`.
+        "compressratio" => DslPropValue::Int(compress_ratio(
+            ds.dd.dd_compressed_bytes,
+            ds.dd.dd_uncompressed_bytes,
+        )),
+        "refcompressratio" => DslPropValue::Int(compress_ratio(
+            ds.ds.ds_compressed_bytes,
+            ds.ds.ds_uncompressed_bytes,
+        )),
+        // C `zfs get mounted` (a libzfs pseudo-property): `yes` for a
+        // mountable filesystem, `-` for a snapshot (C's row there is `-`).
+        "mounted" => {
+            if ds.name.contains('@') {
+                DslPropValue::Str("-".to_string())
+            } else {
+                DslPropValue::Str("yes".to_string())
+            }
+        }
+        // C `zfs get guid` — the dataset's `ds_guid` (D2/D3: set at create).
+        "guid" => DslPropValue::Int(ds.ds.ds_guid),
+        // C `zfs get objsetid` — the object set id (C `ds_object`).
+        "objsetid" => DslPropValue::Int(ds.dsobj),
+        // C `zfs get version` — the ZPL master node's version (the MVP's
+        // `ZPL_MASTER_VERSION`, 5).
+        "version" => DslPropValue::Int(5),
+        // C `dsl_get_written` — the unique bytes since the previous snap;
+        // with no snapshots the written space is the whole referenced
+        // (oracle golden: `written == referenced` on a fresh fs).
+        "written" => DslPropValue::Int(ds.prop_refer()),
+        // C `dsl_dir_get_logicalused` (the dir's `dd_uncompressed_bytes`) /
+        // `dsl_get_logicalreferenced` (the dataset's `ds_uncompressed_bytes`).
+        "logicalused" => DslPropValue::Int(ds.dd.dd_uncompressed_bytes),
+        "logicalreferenced" => DslPropValue::Int(ds.ds.ds_uncompressed_bytes),
+        // The ZPL master-node properties (C resolves them from the ZPL
+        // master dnode; the MVP reports the fixed defaults, source `-`).
+        "utf8only" => DslPropValue::Str("off".to_string()),
+        "normalization" => DslPropValue::Str("none".to_string()),
+        "casesensitivity" => DslPropValue::Str("sensitive".to_string()),
+        // The default-quota family (C `ZPL` master node): all zero in the
+        // MVP, source `-`.
+        "defaultuserquota"
+        | "defaultgroupquota"
+        | "defaultprojectquota"
+        | "defaultuserobjquota"
+        | "defaultgroupobjquota"
+        | "defaultprojectobjquota" => DslPropValue::Int(0),
         // The resumable-receive token (C `get_receive_resume_token`): the
         // encoded `receive_resume_token` a partial `receive -s` left behind, or
         // `-` when none is stored (a completed receive clears it, C
@@ -2368,19 +2446,38 @@ fn resolve_derived(dsl: &DslPool, ds: &DslDataset, prop: &str) -> DslPropValue {
     }
 }
 
-/// The display value for a resolved property (C `zfs get`): the
-/// `reservation` / `refquota` / `refreservation` family renders C-style (C
-/// `zfs get` non-`-p`): `0` (the C `none`) renders `none`, else the nicenum
-/// (`1M`), unlike the other stored Ints (raw literal, the MVP's `zfs get -p`
-/// form).
+/// C `dsl_get_compressratio` / `dsl_get_refratio`'s ratio, ×100: the
+/// compressed size is 0 → 100 (the `1.00` baseline), else
+/// `uncompressed * 100 / compressed`.
+fn compress_ratio(compressed: u64, uncompressed: u64) -> u64 {
+    if compressed == 0 {
+        100
+    } else {
+        uncompressed * 100 / compressed
+    }
+}
+
+/// The display value for a resolved property (C `zfs get` — the OX surface
+/// is C's literal `-p` form, the oracle golden): Ints render raw, except
+/// the `filesystem_limit` / `snapshot_limit` / `filesystem_count` /
+/// `snapshot_count` family where C still renders `UINT64_MAX` as `none`
+/// (even with `-p`), and the ratio family where C renders the ×100 value as
+/// `N.NN` (`%llu.%02llu`) — no nicenum, no `x` suffix.
 fn render_value(prop: &str, value: &DslPropValue) -> String {
-    if prop == "reservation" || prop == "refquota" || prop == "refreservation" {
+    if matches!(
+        prop,
+        "filesystem_limit" | "snapshot_limit" | "filesystem_count" | "snapshot_count"
+    ) {
         if let DslPropValue::Int(v) = value {
-            return if *v == 0 {
-                "none".to_string()
-            } else {
-                oxidefs_core::format::zfs_nicenum(*v)
-            };
+            if *v == u64::MAX {
+                return "none".to_string();
+            }
+        }
+    }
+    if matches!(prop, "compressratio" | "refcompressratio") {
+        if let DslPropValue::Int(v) = value {
+            // C's `%llu.%02llu` (val/100, val%100).
+            return format!("{}.{:02}", v / 100, v % 100);
         }
     }
     match value {
@@ -4510,11 +4607,31 @@ mod tests {
         // A derived property's source is `-` (C `ZPROP_SRC_NONE`).
         assert_eq!(row("type").source, "-");
 
-        // `all` expands to every known property (C `zfs get all`).
+        // `all` expands to every non-hidden, FS-valid known property in the
+        // registry (C-enum) order (C `zfs get all`; the D7 oracle golden
+        // is exactly 81 rows on a filesystem — the hidden `origin` /
+        // `receive_resume_token` and the VOL/SNAP `volsize` /
+        // `volblocksize` are excluded).
         let all = pool
             .get_properties("tank/data", &["all".to_string()])
             .expect("get all");
-        assert!(all.len() >= KNOWN_PROPS.len());
+        let fs_valid = KNOWN_PROPS
+            .iter()
+            .filter(|d| !d.hidden && (d.types & PROP_TYPE_FS) != 0)
+            .count();
+        assert_eq!(all.len(), fs_valid);
+        assert_eq!(fs_valid, 81, "the D7 golden: 81 rows on a filesystem");
+        // The registry order (C `ZFS_PROP_*` enum) is the row order.
+        let names: Vec<&str> = all.iter().map(|r| r.prop.as_str()).collect();
+        assert_eq!(names[0], "type");
+        assert_eq!(names[1], "creation");
+        assert!(names.contains(&"referenced"));
+        assert!(names.contains(&"usedbysnapshots"));
+        assert!(!names.contains(&"origin"), "hidden props are excluded");
+        assert!(
+            !names.contains(&"volsize"),
+            "type-invalid props are excluded"
+        );
 
         // An unknown property in the list is refused, as is a missing
         // dataset (C `zfs get`).
@@ -4887,7 +5004,9 @@ mod tests {
         SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
         {
             let mut pool = SpaPool::open(root, "tank").expect("open the pool");
-            pool.spa.create_dataset("data").expect("create the dataset");
+            pool.spa
+                .create_dataset("data", &crate::spa_engine::RealTime)
+                .expect("create the dataset");
             pool.sync()
                 .expect("commit the dataset (wire the data objset)");
         }
@@ -5038,9 +5157,11 @@ mod tests {
         SpaPool::create(root, "snapspa", &[dev.clone()]).expect("spa pool 'snapspa'");
         {
             let mut pool = SpaPool::open(root, "snapspa").expect("open 'snapspa'");
-            pool.spa.create_dataset("data").expect("snapspa/data");
             pool.spa
-                .create_dataset("data/sub")
+                .create_dataset("data", &crate::spa_engine::RealTime)
+                .expect("snapspa/data");
+            pool.spa
+                .create_dataset("data/sub", &crate::spa_engine::RealTime)
                 .expect("snapspa/data/sub");
             pool.sync().expect("commit the children");
         }

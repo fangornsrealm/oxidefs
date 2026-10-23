@@ -1001,6 +1001,12 @@ impl Spa {
         let c_ms_shift_hint = top_node.get_u64("metaslab_shift");
         let c_ms_array = top_node.get_u64("metaslab_array").filter(|&a| a != 0);
         let c_asize_hint = top_node.get_u64("asize").filter(|&a| a > 0);
+        // The label top-node's `com.delphix:vdev_zap_top` (the vdev ZAP map's
+        // parent — the ZAP holding `ms_unflushed_phys_txgs` / the log ZAP
+        // pointer): addresses the C log-spacemap import state (K9 G3.3).
+        let c_top_zap = top_node
+            .get_u64("com.delphix:vdev_zap_top")
+            .filter(|&z| z != 0);
 
         // ── Best uberblock across all leaves (`vdev_uberblock_load`) ─
         // The uberblock ring's slot size is `1 << (ashift + 1)` — a function
@@ -1163,6 +1169,7 @@ impl Spa {
                     c_ashift_hint,
                     c_ms_shift_hint,
                     c_ms_array,
+                    c_top_zap,
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -2896,11 +2903,14 @@ impl Spa {
     }
 
     /// Create a dataset under the pool root at the current txg (C
-    /// `zfs create` → `dsl_dataset_create`).
-    pub fn create_dataset(&mut self, name: &str) -> OxideResult<()> {
+    /// `zfs create` → `dsl_dataset_create`). The composition root's time
+    /// source seeds the record's `ds_creation_time` (C's
+    /// `gethrestime_sec()` at create, dsl_dataset.c:1208 — O4 D2).
+    pub fn create_dataset(&mut self, name: &str, time: &dyn TimeSource) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
         self.dsl
             .create_dataset(name, Txg::from_u64(self.txg.lock().ensure_open_txg()))
     }
@@ -2909,11 +2919,13 @@ impl Spa {
     /// `dsl_dataset_create_snapshot` → `dsl_dataset_snapshot_sync`): the
     /// pool's open txg stamps the record, never a caller-supplied one (a
     /// stale txg would misorder the head's snapshot chain against the
-    /// pool's last sync).
-    pub fn snapshot(&mut self, name: &str, tag: &str) -> OxideResult<u64> {
+    /// pool's last sync). The time source seeds the snapshot's
+    /// `ds_creation_time` (C's `gethrestime_sec()`, dsl_dataset.c:1774).
+    pub fn snapshot(&mut self, name: &str, tag: &str, time: &dyn TimeSource) -> OxideResult<u64> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
         self.dsl
             .snapshot(name, tag, Txg::from_u64(self.txg.lock().ensure_open_txg()))
     }
@@ -3205,6 +3217,7 @@ mod tests {
         }
         /// Over an existing shared buffer (`MockExecutor::with_memory`
         /// parity — several executors / devices see one device).
+        #[allow(dead_code)] // kept for the shared-buffer import tests; no caller yet
         fn with_memory(mem: Arc<Mutex<Vec<u8>>>) -> Self {
             Self {
                 buf: mem,
@@ -3404,7 +3417,7 @@ mod tests {
         // re-assembly rewrites the same blocks in place instead of
         // allocating fresh ones (orphaning the previous C-MOS).
         let mut spa = Spa::import(vec![("k40".to_string(), dev.clone(), PSIZE)]).unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         // The label's rootbp *offset* is unchanged across the reopen + sync —
@@ -3449,7 +3462,7 @@ mod tests {
 
         // Reopen + create + sync (the CLI `ofs create pool/data` path).
         let mut imported = Spa::import(vec![("txgseed0".to_string(), dev.clone(), PSIZE)]).unwrap();
-        imported.create_dataset("data").unwrap();
+        imported.create_dataset("data", &FixedTime(T1)).unwrap();
         imported.sync(&FixedTime(T1)).unwrap();
 
         // The post-create sync must be stamped at a HIGHER txg than the
@@ -3593,11 +3606,11 @@ mod tests {
         // One import, two create + sync rounds (no re-import between them).
         let mut imported =
             Spa::import(vec![("dualsync0".to_string(), dev.clone(), PSIZE)]).unwrap();
-        imported.create_dataset("a").unwrap();
+        imported.create_dataset("a", &FixedTime(T1)).unwrap();
         imported.sync(&FixedTime(T1)).unwrap();
         let first_txg = imported.uberblock.as_ref().unwrap().ub_txg;
 
-        imported.create_dataset("b").unwrap();
+        imported.create_dataset("b", &FixedTime(T1)).unwrap();
         imported.sync(&FixedTime(T1)).unwrap();
         let second_txg = imported.uberblock.as_ref().unwrap().ub_txg;
 
@@ -3985,7 +3998,7 @@ mod tests {
         // A real ZPL dataset: its data objset (objset id = the dsobj) holds
         // the file data the P07 corruption-repair gate targets — the old
         // MOS-only scrub never visited it.
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         // The dataset's dsobj (the data-objset id); the name is the full
@@ -4640,8 +4653,8 @@ mod tests {
         )
         .unwrap();
 
-        spa.create_dataset("data").unwrap();
-        spa.create_dataset("data/nested").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
+        spa.create_dataset("data/nested", &FixedTime(T1)).unwrap();
         // The C-importable layout (K2a Step 2) carries the three `$ORIGIN`
         // specials + the root alongside the two user datasets.
         assert_eq!(spa.datasets().len(), 5); // root + 3 specials + data + data/nested
@@ -4676,7 +4689,7 @@ mod tests {
         )
         .unwrap();
 
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
 
         // C `zpool destroy` (no -f): EBUSY — the dataset must go first.
         assert!(matches!(
@@ -4834,7 +4847,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
         spa.export(false).unwrap();
         drop(spa);
@@ -4979,7 +4992,7 @@ mod tests {
 
         // Create a dataset without an explicit `sync` (C `zpool export`
         // runs `txg_wait_synced` itself).
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.export(false).unwrap();
         drop(spa);
 
@@ -5003,7 +5016,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         let used_before = spa.used_space();
@@ -5177,7 +5190,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         let used_before = spa.used_space();
@@ -5328,7 +5341,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
         spa.vdev_attach(
             ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
@@ -5437,7 +5450,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         let used_before = spa.used_space();
@@ -5567,7 +5580,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
         spa.vdev_add(
             vec![("added0".to_string(), VdevKind::Disk, dev1.clone(), PSIZE)],
@@ -5647,7 +5660,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
         spa.vdev_add(
             vec![("topa".to_string(), VdevKind::Disk, deva.clone(), PSIZE)],
@@ -5789,7 +5802,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
         let used_before = spa.used_space();
 
@@ -5885,7 +5898,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
         let used_before = spa.used_space();
 
@@ -6042,7 +6055,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
         let used_before = spa.used_space();
 
@@ -6250,7 +6263,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         // Start a scrub (K7-6: the scan lives on Spa, driven by sync()).
@@ -6288,7 +6301,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
 
         // No scan started: sync() must behave exactly as before.
         spa.sync(&FixedTime(T1)).unwrap();
@@ -6311,7 +6324,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         // Start a scrub, then cancel it before any sync() drives it.
@@ -6339,7 +6352,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.create_dataset("data").unwrap();
+        spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
 
         let unix = T1 / NANOS_PER_SEC;
@@ -6498,7 +6511,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(imported.name, "featgate");
-        imported.create_dataset("data").unwrap();
+        imported.create_dataset("data", &FixedTime(T1)).unwrap();
         imported.sync(&FixedTime(T1)).unwrap();
     }
 
@@ -6540,7 +6553,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(imported.name, "vergate");
-        imported.create_dataset("data").unwrap();
+        imported.create_dataset("data", &FixedTime(T1)).unwrap();
         imported.sync(&FixedTime(T1)).unwrap();
     }
 }

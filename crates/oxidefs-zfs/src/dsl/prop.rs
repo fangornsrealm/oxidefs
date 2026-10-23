@@ -7,9 +7,9 @@
 //! ## Property kinds
 //!
 //! - **derived** — computed from the dataset, never stored (`type`,
-//!   `creation`, `origin`, `used`, `refer`, `available`); resolved by the
-//!   dataset ([`crate::dsl::dataset`]), not here;
-//! - **stored integer** (`recordsize`, `quota`, `reserved`);
+//!   `creation`, `origin`, `used`, `referenced`, `available`); resolved by
+//!   the dataset ([`crate::dsl::dataset`]), not here;
+//! - **stored integer** (`recordsize`, `quota`, `copies`);
 //! - **stored string** (`mountpoint`, `compression`, `checksum`).
 //!
 //! The per-dataset map holds only the properties that deviate from the
@@ -199,21 +199,22 @@ const fn prop(
 /// [`PROP_TYPE_FS`] / [`PROP_TYPE_SNAP`] / [`PROP_TYPE_VOL`]).
 #[must_use]
 pub fn prop_valid_for_type(name: &str, type_bit: u8) -> bool {
-    match prop_desc(name) {
-        Some(d) => (d.types & type_bit) != 0,
-        // `version` is C-known (FS|SNAP) but absent from the MVP registry.
-        None if name == "version" => (PROP_TYPE_FS | PROP_TYPE_SNAP) & type_bit != 0,
-        None => false,
-    }
+    matches!(prop_desc(name), Some(d) if (d.types & type_bit) != 0)
 }
 
-/// The registry of known properties (C `dsl_prop_init` + the `props[]` table).
+/// The registry of known properties (C `dsl_prop_init` + the `props[]` table
+/// in `module/zfs/dsl_prop.c` / `module/zcommon/zfs_prop.c`).
 ///
-/// The MVP standard set: the derived properties (`type` / `creation` /
-/// `origin` / `used` / `refer` / `available` / `usedsnap` /
-/// `usedrefreserv` / `usedchild` / `receive_resume_token`) plus the stored
-/// `mountpoint` / `recordsize` / `compression` / `checksum` / `quota` /
-/// `reservation` / `refquota` / `refreservation` / `reserved`.
+/// **Order is the C `ZFS_PROP_*` enum order** (`include/sys/fs/zfs.h`) —
+/// C's `zfs get all` lists the registry in exactly that order (verified
+/// against the 2.4.4 oracle), so the `zfs get all` row order follows the
+/// table's position. The `readonly` / `inheritable` flags are C
+/// `zfs_prop_readonly` / `zfs_prop_inheritable` (from the registration
+/// attribute: `INHERIT`→(F,T), `DEFAULT`→(F,F), `READONLY`→(T,F),
+/// `ONETIME`→(T,T), `ONETIME_DEFAULT`→(T,F)). Defaults are the Klara
+/// build's (`checksum` / `compression` default `on`);
+/// `filesystem_limit` / `snapshot_limit` / `filesystem_count` /
+/// `snapshot_count` default `UINT64_MAX` (C renders that as `none`).
 pub const KNOWN_PROPS: &[DslPropDesc] = &[
     prop(
         "type",
@@ -234,36 +235,7 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         false,
     ),
     prop(
-        "createtxg",
-        DslPropKind::Derived,
-        DslPropDefault::Int(0),
-        true,
-        false,
-        PROP_TYPE_DATASET,
-        false,
-    ),
-    // C-probed hidden: queryable via a single `zfs get origin`, absent from
-    // `zfs get all`.
-    prop(
-        "origin",
-        DslPropKind::Derived,
-        DslPropDefault::Str(""),
-        true,
-        false,
-        PROP_TYPE_FS | PROP_TYPE_VOL,
-        true,
-    ),
-    prop(
         "used",
-        DslPropKind::Derived,
-        DslPropDefault::Int(0),
-        true,
-        false,
-        PROP_TYPE_DATASET,
-        false,
-    ),
-    prop(
-        "refer",
         DslPropKind::Derived,
         DslPropDefault::Int(0),
         true,
@@ -281,97 +253,42 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         false,
     ),
     prop(
-        "usedsnap",
+        "referenced",
         DslPropKind::Derived,
         DslPropDefault::Int(0),
         true,
         false,
-        PROP_TYPE_FS | PROP_TYPE_VOL,
+        PROP_TYPE_DATASET,
         false,
     ),
     prop(
-        "usedrefreserv",
+        "compressratio",
         DslPropKind::Derived,
-        DslPropDefault::Int(0),
+        DslPropDefault::Int(100),
         true,
         false,
-        PROP_TYPE_FS | PROP_TYPE_VOL,
+        PROP_TYPE_DATASET,
         false,
     ),
     prop(
-        "usedchild",
+        "mounted",
         DslPropKind::Derived,
-        DslPropDefault::Int(0),
+        DslPropDefault::Str("no"),
         true,
         false,
-        PROP_TYPE_FS | PROP_TYPE_VOL,
-        false,
-    ),
-    // C-probed hidden: queryable individually, absent from `zfs get all`.
-    prop(
-        "receive_resume_token",
-        DslPropKind::Derived,
-        DslPropDefault::Str("-"),
-        true,
-        false,
-        PROP_TYPE_FS | PROP_TYPE_VOL,
-        true,
-    ),
-    // C `zfs_prop.c:583` registers the mountpoint default as `"/"` (the
-    // altroot-relative root that `dsl_get_mountpoint` expands to
-    // `<altroot>/<pool>…`); an explicit `legacy` / `none` is a stored
-    // record, not the default. Rendering a `"/"` default as `legacy`
-    // (the old value) made `zfs list` print `legacy` for a freshly
-    // created / imported pool root where C prints `/<pool>`.
-    prop(
-        "mountpoint",
-        DslPropKind::Str,
-        DslPropDefault::Str("/"),
-        false,
-        true,
         PROP_TYPE_FS,
         false,
     ),
+    // C-probed hidden: queryable via a single `zfs get origin`, absent from
+    // `zfs get all`.
     prop(
-        "recordsize",
-        DslPropKind::Int,
-        DslPropDefault::Int(128 * 1024),
-        false,
+        "origin",
+        DslPropKind::Derived,
+        DslPropDefault::Str(""),
         true,
-        PROP_TYPE_FS,
         false,
-    ),
-    prop(
-        "compression",
-        DslPropKind::Str,
-        DslPropDefault::Str("off"),
-        false,
-        true,
         PROP_TYPE_FS | PROP_TYPE_VOL,
-        false,
-    ),
-    prop(
-        "checksum",
-        DslPropKind::Str,
-        DslPropDefault::Str("fletcher4"),
-        false,
         true,
-        PROP_TYPE_FS | PROP_TYPE_VOL,
-        false,
-    ),
-    // The dnode-size property (C `zfs_prop.c` `ZFS_PROP_DNODESIZE`): a
-    // write-time string (`legacy` / `auto` / `1k` … `16k`, default `legacy`),
-    // inheritable, filesystem-only. The on-disk effect is `dn_extra_slots`
-    // (`dmu::geometry`); `legacy` is the 512-byte record and byte-identical to
-    // the pre-large-dnode format.
-    prop(
-        "dnodesize",
-        DslPropKind::Str,
-        DslPropDefault::Str("legacy"),
-        false,
-        true,
-        PROP_TYPE_FS,
-        false,
     ),
     prop(
         "quota",
@@ -392,6 +309,266 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         false,
     ),
     prop(
+        "volsize",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_SNAP | PROP_TYPE_VOL,
+        false,
+    ),
+    // C `ONETIME VOL` (readonly + inheritable): settable at volume create,
+    // inherited to children, not settable afterwards.
+    prop(
+        "volblocksize",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        true,
+        true,
+        PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "recordsize",
+        DslPropKind::Int,
+        DslPropDefault::Int(128 * 1024),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    // C `zfs_prop.c:583` registers the mountpoint default as `"/"` (the
+    // altroot-relative root that `dsl_get_mountpoint` expands to
+    // `<altroot>/<pool>…`); an explicit `legacy` / `none` is a stored
+    // record, not the default. Rendering a `"/"` default as `legacy`
+    // (the old value) made `zfs list` print `legacy` for a freshly
+    // created / imported pool root where C prints `/<pool>`.
+    prop(
+        "mountpoint",
+        DslPropKind::Str,
+        DslPropDefault::Str("/"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "sharenfs",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    // The Klara 2.4.4 build ships `ZIO_CHECKSUM_DEFAULT` / `ZIO_COMPRESS_
+    // DEFAULT` as `on` (verified against the oracle golden), not the
+    // upstream `fletcher4` / `off`.
+    prop(
+        "checksum",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "compression",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "atime",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "devices",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "exec",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "setuid",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "readonly",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "zoned",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "snapdir",
+        DslPropKind::Str,
+        DslPropDefault::Str("hidden"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "aclmode",
+        DslPropKind::Str,
+        DslPropDefault::Str("discard"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "aclinherit",
+        DslPropKind::Str,
+        DslPropDefault::Str("restricted"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "createtxg",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "canmount",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        false,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "xattr",
+        DslPropKind::Str,
+        DslPropDefault::Str("sa"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "copies",
+        DslPropKind::Int,
+        DslPropDefault::Int(1),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    // C reads `version` from the ZPL master node (a ZPL property): resolved
+    // as the dataset's version, source `-`.
+    prop(
+        "version",
+        DslPropKind::Derived,
+        DslPropDefault::Int(5),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    // The remaining ZPL properties (`utf8only` / `normalization` /
+    // `casesensitivity`) live on the ZPL master node in C — all ONETIME
+    // (readonly + inheritable) — and resolve from the ZPL master node with
+    // source `-`.
+    prop(
+        "utf8only",
+        DslPropKind::Derived,
+        DslPropDefault::Str("off"),
+        true,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "normalization",
+        DslPropKind::Derived,
+        DslPropDefault::Str("none"),
+        true,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "casesensitivity",
+        DslPropKind::Derived,
+        DslPropDefault::Str("sensitive"),
+        true,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "vscan",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "nbmand",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "sharesmb",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
         "refquota",
         DslPropKind::Int,
         DslPropDefault::Int(0),
@@ -409,34 +586,434 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         PROP_TYPE_FS | PROP_TYPE_VOL,
         false,
     ),
-    // MVP-only property (absent from the C registry): the CLI's `inherit`
-    // gate reports it `invalid property` (C has no such property); the
-    // `readonly` / `inheritable` flags therefore never fire for it.
     prop(
-        "reserved",
-        DslPropKind::Int,
+        "guid",
+        DslPropKind::Derived,
         DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "primarycache",
+        DslPropKind::Str,
+        DslPropDefault::Str("all"),
+        false,
+        true,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "secondarycache",
+        DslPropKind::Str,
+        DslPropDefault::Str("all"),
+        false,
+        true,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "usedbysnapshots",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "usedbydataset",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "usedbychildren",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "usedbyrefreservation",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "logbias",
+        DslPropKind::Str,
+        DslPropDefault::Str("latency"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "objsetid",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "dedup",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "mlslabel",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        false,
+        true,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "sync",
+        DslPropKind::Str,
+        DslPropDefault::Str("standard"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    // The dnode-size property (C `zfs_prop.c` `ZFS_PROP_DNODESIZE`): a
+    // write-time string (`legacy` / `auto` / `1k` … `16k`, default `legacy`),
+    // inheritable, filesystem-only. The on-disk effect is `dn_extra_slots`
+    // (`dmu::geometry`); `legacy` is the 512-byte record and byte-identical to
+    // the pre-large-dnode format.
+    prop(
+        "dnodesize",
+        DslPropKind::Str,
+        DslPropDefault::Str("legacy"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "refcompressratio",
+        DslPropKind::Derived,
+        DslPropDefault::Int(100),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "written",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "logicalused",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "logicalreferenced",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        true,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "volmode",
+        DslPropKind::Str,
+        DslPropDefault::Str("default"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    // The limit / count properties default to `UINT64_MAX` (C renders it as
+    // `none`); `filesystem_count` / `snapshot_count` are C `READONLY`
+    // stored numerics (source `default`), not derived.
+    prop(
+        "filesystem_limit",
+        DslPropKind::Int,
+        DslPropDefault::Int(u64::MAX),
+        false,
+        false,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "snapshot_limit",
+        DslPropKind::Int,
+        DslPropDefault::Int(u64::MAX),
         false,
         false,
         PROP_TYPE_FS | PROP_TYPE_VOL,
         false,
     ),
     prop(
-        "volsize",
+        "filesystem_count",
         DslPropKind::Int,
-        DslPropDefault::Int(0),
+        DslPropDefault::Int(u64::MAX),
+        true,
         false,
-        false,
-        PROP_TYPE_SNAP | PROP_TYPE_VOL,
+        PROP_TYPE_FS,
         false,
     ),
     prop(
-        "volblocksize",
+        "snapshot_count",
+        DslPropKind::Int,
+        DslPropDefault::Int(u64::MAX),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "snapdev",
+        DslPropKind::Str,
+        DslPropDefault::Str("hidden"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "acltype",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    // The SELinux context properties (C `DEFAULT` DATASET): all four
+    // default `none`.
+    prop(
+        "context",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        false,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "fscontext",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        false,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "defcontext",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        false,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "rootcontext",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        false,
+        false,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "relatime",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "redundant_metadata",
+        DslPropKind::Str,
+        DslPropDefault::Str("all"),
+        false,
+        true,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "overlay",
+        DslPropKind::Str,
+        DslPropDefault::Str("on"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    // C-probed hidden: queryable individually, absent from `zfs get all`.
+    prop(
+        "receive_resume_token",
+        DslPropKind::Derived,
+        DslPropDefault::Str("-"),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        true,
+    ),
+    // C `ONETIME DATASET`: readonly + inheritable, resolved against the
+    // encryption root (the MVP reports the default `off`, source `default`).
+    prop(
+        "encryption",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        true,
+        true,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "keylocation",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    // C `ONETIME_DEFAULT`: readonly, not inheritable.
+    prop(
+        "keyformat",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "pbkdf2iters",
         DslPropKind::Int,
         DslPropDefault::Int(0),
         true,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "special_small_blocks",
+        DslPropKind::Int,
+        DslPropDefault::Int(0),
+        false,
         true,
-        PROP_TYPE_VOL,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        false,
+    ),
+    prop(
+        "prefetch",
+        DslPropKind::Str,
+        DslPropDefault::Str("all"),
+        false,
+        true,
+        PROP_TYPE_DATASET,
+        false,
+    ),
+    prop(
+        "direct",
+        DslPropKind::Str,
+        DslPropDefault::Str("standard"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    prop(
+        "longname",
+        DslPropKind::Str,
+        DslPropDefault::Str("off"),
+        false,
+        true,
+        PROP_TYPE_FS,
+        false,
+    ),
+    // The default-quota family (C `DEFAULT` FS|SNAP): read from the ZPL
+    // master node in C — resolved as the dataset's defaults, source `-`.
+    prop(
+        "defaultuserquota",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "defaultgroupquota",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "defaultprojectquota",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "defaultuserobjquota",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "defaultgroupobjquota",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
+        false,
+    ),
+    prop(
+        "defaultprojectobjquota",
+        DslPropKind::Derived,
+        DslPropDefault::Int(0),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_SNAP,
         false,
     ),
 ];
@@ -945,17 +1522,19 @@ fn value_matches_kind(value: &DslPropValue, kind: DslPropKind) -> bool {
 
 /// Validate a `set` (C `dsl_prop_set`'s gates, the `zfs set` write path): the
 /// property must be known (C `dsl_prop_get`'s registry lookup), non-derived
-/// (C `ZPROP_IS_RDONLY`), and carry a value of the registry's type.
+/// (C `ZPROP_IS_RDONLY`), non-readonly (C `zfs_prop_readonly` — `ONETIME`
+/// / `ONETIME_DEFAULT` / `READONLY` registrations reject a `zfs set`), and
+/// carry a value of the registry's type.
 ///
 /// # Errors
 ///
 /// - [`Error::NotFound`] — `name` is not a known property;
-/// - [`Error::InvalidArgument`] — `name` is derived (read-only), or `value`
+/// - [`Error::InvalidArgument`] — `name` is derived or readonly, or `value`
 ///   is the wrong type for the property.
 fn validate_set(name: &str, value: &DslPropValue) -> OxideResult<()> {
     match prop_desc(name) {
         Some(desc) => {
-            if desc.kind == DslPropKind::Derived {
+            if desc.kind == DslPropKind::Derived || desc.readonly {
                 return Err(Error::InvalidArgument);
             }
             if !value_matches_kind(value, desc.kind) {
@@ -1505,13 +2084,86 @@ mod tests {
         assert!(!prop_known("no_such_prop"));
         // The K5 clone / snapshot breakdown props (D3): all derived, all
         // zero-default (they resolve from `dd_used_breakdown`, not storage).
-        for name in ["usedsnap", "usedrefreserv", "usedchild"] {
+        for name in ["usedbysnapshots", "usedbyrefreservation", "usedbychildren"] {
             assert!(prop_known(name), "{name} is a known prop");
             assert!(prop_is_derived(name), "{name} is derived");
             assert_eq!(
                 prop_desc(name).expect(name).default.to_value(),
                 DslPropValue::Int(0),
                 "{name} defaults to 0"
+            );
+        }
+        // The D7 registry (C 2.4.4 Klara): the full 85-entry set in C
+        // `ZFS_PROP_*` enum order, with the C flag semantics and the Klara
+        // defaults.
+        assert_eq!(KNOWN_PROPS.len(), 85, "the D7 registry is the full C set");
+        assert_eq!(KNOWN_PROPS[0].name, "type");
+        assert_eq!(
+            KNOWN_PROPS.last().expect("registry is non-empty").name,
+            "defaultprojectobjquota"
+        );
+        assert!(prop_known("referenced"), "the C name `referenced`");
+        assert!(!prop_known("reserved"), "the MVP-only `reserved` is gone");
+        // Klara defaults (oracle golden): `on` / `on`.
+        assert_eq!(
+            prop_desc("checksum").expect("checksum").default,
+            DslPropDefault::Str("on")
+        );
+        assert_eq!(
+            prop_desc("compression").expect("compression").default,
+            DslPropDefault::Str("on")
+        );
+        // C flag semantics (verified against the 2.4.4 registration):
+        // INHERIT→(ro F, inh T), ONETIME→(T, T), ONETIME_DEFAULT→(T, F),
+        // READONLY→(T, F), DEFAULT→(F, F).
+        let d = |n: &str| prop_desc(n).expect(n);
+        assert!(!d("checksum").readonly, "checksum is settable");
+        assert!(d("checksum").inheritable, "checksum is inheritable");
+        assert!(d("normalization").readonly, "normalization is readonly");
+        assert!(
+            d("normalization").inheritable,
+            "normalization is inheritable"
+        );
+        assert!(d("pbkdf2iters").readonly, "pbkdf2iters is readonly");
+        assert!(
+            !d("pbkdf2iters").inheritable,
+            "pbkdf2iters is not inheritable"
+        );
+        assert!(
+            d("filesystem_count").readonly,
+            "filesystem_count is readonly"
+        );
+        assert!(
+            !d("filesystem_count").inheritable,
+            "filesystem_count is not inheritable"
+        );
+        assert!(
+            !d("filesystem_limit").readonly,
+            "filesystem_limit is settable"
+        );
+        assert!(
+            !d("filesystem_limit").inheritable,
+            "filesystem_limit is not inheritable"
+        );
+        // C `zfs get all` on a filesystem excludes hidden and type-invalid
+        // entries (`origin`, `receive_resume_token`, `volsize`, ...).
+        assert!(d("origin").hidden);
+        assert!(d("receive_resume_token").hidden);
+        assert!(
+            (d("volsize").types & PROP_TYPE_FS) == 0,
+            "volsize is not an FS prop"
+        );
+        // The limit / count family defaults to `UINT64_MAX` (C `none`).
+        for name in [
+            "filesystem_limit",
+            "snapshot_limit",
+            "filesystem_count",
+            "snapshot_count",
+        ] {
+            assert_eq!(
+                d(name).default.to_value(),
+                DslPropValue::Int(u64::MAX),
+                "{name} defaults to UINT64_MAX"
             );
         }
         // The resumable-receive token (K6-7b): a derived string property,
@@ -1574,9 +2226,10 @@ mod tests {
             DslPropValue::Str("lz4".into())
         );
         p.inherit("compression").unwrap();
+        // The Klara default is `on` (not the upstream `off`).
         assert_eq!(
             p.get("compression").unwrap(),
-            DslPropValue::Str("off".into())
+            DslPropValue::Str("on".into())
         );
     }
 
@@ -1781,11 +2434,8 @@ mod tests {
             .unwrap();
         p.inherit("checksum").unwrap();
         // The explicit-inherit marker blocks the received fallback: the
-        // value resolves to the default.
-        assert_eq!(
-            p.get("checksum").unwrap(),
-            DslPropValue::Str("fletcher4".into())
-        );
+        // value resolves to the default (the Klara `on`).
+        assert_eq!(p.get("checksum").unwrap(), DslPropValue::Str("on".into()));
     }
 
     #[test]
@@ -1848,10 +2498,11 @@ mod tests {
         assert_eq!(names, vec!["checksum".to_string()]);
 
         // Local mode (sentinel unset): the stored local entries (C
-        // `DSL_PROP_GET_LOCAL`), in the registry order.
+        // `DSL_PROP_GET_LOCAL`), in the registry order (the D7 C-enum order
+        // puts `quota` ahead of `recordsize`).
         p.unset_hasrecvd();
         let names: Vec<String> = p.get_received().into_iter().map(|(n, _, _)| n).collect();
-        assert_eq!(names, vec!["recordsize".to_string(), "quota".to_string()]);
+        assert_eq!(names, vec!["quota".to_string(), "recordsize".to_string()]);
     }
 
     #[test]
@@ -1891,11 +2542,12 @@ mod tests {
             DslPropValue::Str("off".into())
         );
         // `zfs inherit` clears the local setting **and** blocks the received
-        // fallback (the explicit-inherit marker is installed, `hasrecvd`).
+        // fallback (the explicit-inherit marker is installed, `hasrecvd`):
+        // the value resolves to the default (the Klara `on`).
         p.inherit("compression").unwrap();
         assert_eq!(
             p.get("compression").unwrap(),
-            DslPropValue::Str("off".into()),
+            DslPropValue::Str("on".into()),
             "plain inherit blocks the received value (marker present)"
         );
         // `zfs inherit -S` clears the local value and the marker, so the

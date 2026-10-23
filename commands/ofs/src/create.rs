@@ -111,7 +111,10 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = pool.spa.create_dataset(rel) {
+            if let Err(e) = pool
+                .spa
+                .create_dataset(rel, &oxidefs_server::spa_engine::RealTime)
+            {
                 eprintln!(
                     "{}",
                     oxidefs_server::engine::error_message("create", name, &e)

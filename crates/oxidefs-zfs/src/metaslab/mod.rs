@@ -38,7 +38,7 @@
 
 pub mod range_tree;
 
-use crate::dmu::spacemap::{SpaceMap, SpaceMapPhys};
+use crate::dmu::spacemap::{SpaceMap, SpaceMapEntry, SpaceMapPhys};
 use crate::txg::TxgNumber;
 use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult};
@@ -582,6 +582,84 @@ impl MetaslabGroup {
         Ok(g)
     }
 
+    /// Replay C log space maps (`com.delphix:log_spacemap`) onto this group's
+    /// metaslabs — C's import path (`spa_ld_log_sm_cb`): for each log object
+    /// (ascending txg) and each entry (on-disk order), convert the entry's
+    /// ALLOC/FREE run in the containing metaslab, last write wins. A log is
+    /// skipped for a metaslab whose `metaslab_unflushed_txg` is **strictly
+    /// greater** than the log's txg (those deltas were already folded into
+    /// that metaslab's space map by a previous import/sync).
+    ///
+    /// Log entries are in 512-byte (`2^9`) units with **absolute vdev byte
+    /// offsets** (C opens the log maps at `sm_shift = SPA_MINBLOCKSHIFT`);
+    /// this converts them to each metaslab's `2^ms.shift` units, and the
+    /// conversion is **exact**: C's log deltas are whole `2^ashift` blocks
+    /// (they come from metaslab allocations), so an entry whose byte range is
+    /// not aligned to the containing metaslab's unit is corrupt — it cannot
+    /// be represented in that metaslab's space map and is rejected rather
+    /// than truncated lossily. Application is unconditional (the
+    /// [`SpaceMap::apply`] replay primitive) — the
+    /// pre-condition-checked `alloc`/`free` paths would reject a delta applied
+    /// over an arbitrary base state, which is exactly the A→B import bug this
+    /// fixes.
+    ///
+    /// After all logs are applied, the group's `free_space` / `alloc_space`
+    /// counters are re-derived from the metaslabs.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if an entry's 512-byte range falls outside every
+    /// metaslab (or overflows), is not aligned to the containing metaslab's
+    /// `2^ms.shift` unit, or a [`SpaceMap::apply`] bounds error.
+    pub fn replay_log_spacemaps(
+        &self,
+        unflushed: &[u64],
+        logs: &[(u64, Vec<SpaceMapEntry>)],
+    ) -> OxideResult<()> {
+        let mut g = self.inner.lock();
+        for (log_txg, entries) in logs {
+            for e in entries {
+                if e.run == 0 {
+                    continue;
+                }
+                let end = e.offset.checked_add(e.run).ok_or(Error::Corrupt)?;
+                let b0 = e.offset.checked_mul(1 << 9).ok_or(Error::Corrupt)?;
+                let b1 = end.checked_mul(1 << 9).ok_or(Error::Corrupt)?;
+                // The containing metaslab; C never emits a log entry crossing
+                // a metaslab boundary, so a straddling entry is corruption.
+                let ms = g
+                    .metaslabs
+                    .iter()
+                    .find(|ms| ms.start <= b0 && b1 <= ms.start + ms.size)
+                    .ok_or(Error::Corrupt)?;
+                // C's skip rule: apply only logs at or after the metaslab's
+                // unflushed txg (strict `<` is the only skip).
+                let unflushed_txg = unflushed.get(ms.region as usize).copied().unwrap_or(0);
+                if *log_txg < unflushed_txg {
+                    continue;
+                }
+                // Bytes → the containing metaslab's `2^ms.shift` units, exact.
+                // C's log deltas are whole blocks (they come from metaslab
+                // allocations), so a 512-byte entry misaligned to the
+                // metaslab's unit cannot be represented in its space map —
+                // reject it as corrupt rather than truncate it lossily.
+                let unit = 1u64 << ms.shift;
+                if b0 % unit != 0 || (b1 - b0) % unit != 0 {
+                    return Err(Error::Corrupt);
+                }
+                let lo = (b0 - ms.start) / unit;
+                let hi = (b1 - ms.start) / unit;
+                let mut st = ms.inner.lock();
+                st.map.apply(lo, hi - lo, e.typ)?;
+            }
+        }
+        // Re-derive the group counters from the settled metaslabs (the
+        // replayed deltas change each map's alloc/free split).
+        g.free_space = g.metaslabs.iter().map(Metaslab::free_space).sum();
+        g.alloc_space = g.metaslabs.iter().map(Metaslab::alloc_space).sum();
+        Ok(())
+    }
+
     /// Allocate space from the group.
     /// Uses the OpenZFS-compatible policy: prefer the metaslab with the most
     /// free space and lowest allocation in the current txg.
@@ -787,6 +865,7 @@ pub fn array_from_bytes(bytes: &[u8]) -> OxideResult<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dmu::spacemap::MapType;
 
     #[test]
     fn metaslab_alloc_free() {
@@ -1126,6 +1205,163 @@ mod tests {
                 SpaceMapPhys::zeroed(),
                 Vec::new()
             ))),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    // ── Log space-map replay (the A→B import path) ────────────────────────
+
+    // Two 16 MiB metaslabs (ms_shift 24), a 32 MiB data span starting at 0:
+    // metaslab 0 = [0 .. 16 MiB), metaslab 1 = [16 MiB .. 32 MiB). All
+    // sizes below are derived from the named shifts — nothing is a literal.
+    const R_ASHIFT: u64 = 12;
+    const R_MSSHIFT: u64 = 24;
+    /// One allocation unit: a `2^R_ASHIFT` block.
+    const R_UNIT: u64 = 1 << R_ASHIFT;
+    /// C's log-space-map unit: `2^SPA_MINBLOCKSHIFT` (512 B), fixed by the
+    /// on-disk entry encoding, independent of the metaslab's ashift.
+    const R_MINBLK: u64 = 1 << 9;
+    const R_MSSIZE: u64 = 1 << R_MSSHIFT;
+    const R_ASIZE: u64 = 2 << R_MSSHIFT;
+
+    /// A log entry in 512-byte units (`offset`/`run` in `2^R_MINBLK` units).
+    fn log_entry(typ: MapType, byte_offset: u64, bytes: u64) -> SpaceMapEntry {
+        SpaceMapEntry {
+            typ,
+            vdev: 0,
+            offset: byte_offset / R_MINBLK,
+            run: bytes / R_MINBLK,
+        }
+    }
+
+    #[test]
+    fn replay_applies_alloc_and_free_deltas() {
+        let mg = MetaslabGroup::from_geometry(None, R_ASHIFT, R_MSSHIFT, 0, R_ASIZE).unwrap();
+        // Base state: one unit allocated in metaslab 0 (unit 0).
+        mg.alloc(R_UNIT).unwrap();
+        let base_alloc = mg.alloc_space();
+        assert_eq!(base_alloc, R_UNIT);
+
+        // Log @ txg 5: allocate 2 units in metaslab 1 (offset 10 units) and
+        // free one unit in metaslab 0 (unit 50 — still free in the base,
+        // proving a FREE delta over an arbitrary base state is legal).
+        let logs = vec![(
+            5u64,
+            vec![
+                log_entry(MapType::Alloc, R_MSSIZE + 10 * R_UNIT, 2 * R_UNIT),
+                log_entry(MapType::Free, 50 * R_UNIT, R_UNIT),
+            ],
+        )];
+        mg.replay_log_spacemaps(&[0, 0], &logs).unwrap();
+
+        // Metaslab 1 gained exactly the 2 units; metaslab 0 unchanged.
+        assert_eq!(mg.alloc_space(), base_alloc + 2 * R_UNIT);
+        assert_eq!(mg.free_space(), R_ASIZE - mg.alloc_space());
+        assert!(mg.is_allocated(R_MSSIZE + 10 * R_UNIT));
+        assert!(mg.is_allocated(R_MSSIZE + 11 * R_UNIT));
+        assert!(!mg.is_allocated(R_MSSIZE + 12 * R_UNIT));
+        assert!(mg.is_allocated(0)); // base allocation survived the replay
+    }
+
+    #[test]
+    fn replay_skips_logs_before_the_metaslabs_unflushed_txg() {
+        let mg = MetaslabGroup::from_geometry(None, R_ASHIFT, R_MSSHIFT, 0, R_ASIZE).unwrap();
+        mg.alloc(R_UNIT).unwrap(); // unit 0 of metaslab 0
+        let base_alloc = mg.alloc_space();
+
+        // Metaslab 0 already has the txg-5 deltas folded in (unflushed txg 7);
+        // the txg-5 log must not be applied a second time.
+        let logs = vec![(
+            5u64,
+            vec![log_entry(MapType::Alloc, 10 * R_UNIT, 2 * R_UNIT)],
+        )];
+        mg.replay_log_spacemaps(&[7, 0], &logs).unwrap();
+        assert_eq!(mg.alloc_space(), base_alloc);
+        assert!(!mg.is_allocated(10 * R_UNIT));
+
+        // The same log at or after the unflushed txg applies.
+        let logs = vec![(
+            7u64,
+            vec![log_entry(MapType::Alloc, 10 * R_UNIT, 2 * R_UNIT)],
+        )];
+        mg.replay_log_spacemaps(&[7, 0], &logs).unwrap();
+        assert_eq!(mg.alloc_space(), base_alloc + 2 * R_UNIT);
+        assert!(mg.is_allocated(10 * R_UNIT));
+    }
+
+    #[test]
+    fn replay_is_last_write_wins_in_txg_order() {
+        // ALLOC then FREE (ascending txg) → back to all-free.
+        let mg = MetaslabGroup::from_geometry(None, R_ASHIFT, R_MSSHIFT, 0, R_ASIZE).unwrap();
+        let logs = vec![
+            (5u64, vec![log_entry(MapType::Alloc, 0, R_UNIT)]),
+            (6u64, vec![log_entry(MapType::Free, 0, R_UNIT)]),
+        ];
+        mg.replay_log_spacemaps(&[0, 0], &logs).unwrap();
+        assert_eq!(mg.alloc_space(), 0);
+        assert!(!mg.is_allocated(0));
+
+        // FREE then ALLOC → allocated.
+        let mg = MetaslabGroup::from_geometry(None, R_ASHIFT, R_MSSHIFT, 0, R_ASIZE).unwrap();
+        let logs = vec![
+            (5u64, vec![log_entry(MapType::Free, 0, R_UNIT)]),
+            (6u64, vec![log_entry(MapType::Alloc, 0, R_UNIT)]),
+        ];
+        mg.replay_log_spacemaps(&[0, 0], &logs).unwrap();
+        assert_eq!(mg.alloc_space(), R_UNIT);
+        assert!(mg.is_allocated(0));
+    }
+
+    #[test]
+    fn replay_rejects_entries_outside_all_metaslabs() {
+        // A tail (one 512-byte log unit) past the last metaslab — C would
+        // read the entry as outside every metaslab (out of bounds).
+        let mg = MetaslabGroup::from_geometry(None, R_ASHIFT, R_MSSHIFT, 0, R_MSSIZE + R_MINBLK)
+            .unwrap();
+        let logs = vec![(5u64, vec![log_entry(MapType::Alloc, R_MSSIZE, R_MINBLK)])];
+        assert!(matches!(
+            mg.replay_log_spacemaps(&[0], &logs),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn replay_rejects_entries_misaligned_to_the_metaslab_unit() {
+        // C's log deltas are whole `2^ashift` blocks; a 512-byte entry
+        // misaligned to the metaslab's unit cannot be represented in its
+        // space map — corrupt, not lossily truncated.
+        let mg = MetaslabGroup::from_geometry(None, R_ASHIFT, R_MSSHIFT, 0, R_ASIZE).unwrap();
+        // A 1.5-block run (512-byte aligned, not `2^ashift` aligned).
+        let logs = vec![(5u64, vec![log_entry(MapType::Alloc, 0, R_UNIT + R_MINBLK)])];
+        assert!(matches!(
+            mg.replay_log_spacemaps(&[0, 0], &logs),
+            Err(Error::Corrupt)
+        ));
+        // A whole-block run at a sub-block offset.
+        let logs = vec![(5u64, vec![log_entry(MapType::Alloc, R_MINBLK, R_UNIT)])];
+        assert!(matches!(
+            mg.replay_log_spacemaps(&[0, 0], &logs),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn replay_honors_a_wider_ashift() {
+        // Same byte geometry, ashift 16: the 512-byte → unit conversion must
+        // follow the metaslab's `2^ashift`, not a fixed 12.
+        const W_ASHIFT: u64 = 16;
+        let mg = MetaslabGroup::from_geometry(None, W_ASHIFT, R_MSSHIFT, 0, R_ASIZE).unwrap();
+        let block = 1u64 << W_ASHIFT;
+        let logs = vec![(5u64, vec![log_entry(MapType::Alloc, 2 * block, block)])];
+        mg.replay_log_spacemaps(&[0, 0], &logs).unwrap();
+        assert_eq!(mg.alloc_space(), block);
+        assert_eq!(mg.free_space(), R_ASIZE - block);
+        assert!(mg.is_allocated(2 * block));
+        assert!(!mg.is_allocated(3 * block));
+        // A run smaller than one `2^W_ASHIFT` block is misaligned → corrupt.
+        let logs = vec![(5u64, vec![log_entry(MapType::Alloc, 0, block / 2)])];
+        assert!(matches!(
+            mg.replay_log_spacemaps(&[0, 0], &logs),
             Err(Error::Corrupt)
         ));
     }

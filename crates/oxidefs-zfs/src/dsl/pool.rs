@@ -75,7 +75,7 @@ use crate::dmu::phys::{
 use crate::dmu::space::{
     DmuSuperblock, DATA_START, DNODE_BYTES, MAX_NLEVELS, MIN_BLKSIZE, SUPERBLOCK_OFFSET,
 };
-use crate::dmu::spacemap::{decode_entries, DecodedEntry, MapType, SpaceMapPhys};
+use crate::dmu::spacemap::{decode_entries, DecodedEntry, MapType, SpaceMapEntry, SpaceMapPhys};
 use crate::io::api::{zio_read_phys, zio_write_phys};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw};
 use crate::io::error::ZioError;
@@ -219,10 +219,43 @@ fn dsl_dir_bonus(
     .to_bytes()
 }
 
+/// C `UNIQUE_MASK` (include/sys/unique.h, `UNIQUE_BITS 56`): the
+/// `unique_create()` space a `ds_fsid_guid` is drawn from — a **mutable**
+/// 56-bit id, versus the immutable 64-bit `ds_guid` (C
+/// `dsl_dataset.c:1202-1204` assigns the two independently).
+const UNIQUE_MASK: u64 = (1u64 << 56) - 1;
+
+/// The dataset's `ds_fsid_guid` (C `unique_create()` at create, dsl_dataset.c:1202):
+/// a 56-bit value distinct from the immutable `ds_guid`. C draws the two from
+/// independent random sources; OX derives the fsid deterministically (a
+/// splitmix64 mix of the guid masked to 56 bits — a bijection per input, so the
+/// pair is stable across re-creates) and re-seeds until it differs from the
+/// guid (guaranteeing the `ds_fsid_guid != ds_guid` shape C produces).
+#[must_use]
+fn fsid_from_guid(guid: u64) -> u64 {
+    const RESEED: u64 = 0x9e37_79b9_7f4a_7c15; // the splitmix64 golden increment
+    let mut seed = guid;
+    loop {
+        let mut v = seed;
+        v ^= v >> 30;
+        v = v.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        v ^= v >> 27;
+        v = v.wrapping_mul(0x94d0_49bb_1331_11eb);
+        v ^= v >> 31;
+        let fsid = v & UNIQUE_MASK;
+        if fsid != guid {
+            return fsid;
+        }
+        seed = seed.wrapping_add(RESEED);
+    }
+}
+
 /// The C `dsl_dataset_phys_t` bonus bytes (K2a Step 2): the owning dir, the
 /// prev / next snapshot chain, the snap-name map, the child count, the
-/// creation txg, the deadlist object, the (non-zero) fsid + dataset guids, and
-/// the `DS_FLAG_*` bits. Everything else is zeroed (`ds_bp` / `ds_props_obj` /
+/// creation **time** (wall-clock seconds, C `gethrestime_sec()`) and txg, the
+/// deadlist object, the (non-zero) fsid + dataset guids (the *independent*
+/// `ds_fsid_guid` / `ds_guid` pair, C dsl_dataset.c:1202-1204), and the
+/// `DS_FLAG_*` bits. Everything else is zeroed (`ds_bp` / `ds_props_obj` /
 /// `ds_userrefs_obj` = 0 — no data objset or props ZAP is needed for import).
 ///
 /// `next_clones` is the D5 clone bookkeeping (C `dsl_dataset_create_sync_dd`,
@@ -239,6 +272,7 @@ fn dsl_dataset_bonus(
     snapmap: u64,
     num_children: u64,
     creation_txg: u64,
+    creation_time: u64,
     deadlist: u64,
     fsid: u64,
     guid: u64,
@@ -252,6 +286,7 @@ fn dsl_dataset_bonus(
         ds_next_clones_obj: next_clones,
         ds_snapnames_zapobj: snapmap,
         ds_num_children: num_children,
+        ds_creation_time: creation_time,
         ds_creation_txg: creation_txg,
         ds_deadlist_obj: deadlist,
         ds_fsid_guid: fsid,
@@ -451,6 +486,13 @@ pub struct DslPool {
     last_sync_txg: Txg,
     /// The highest GUID handed out (C `dp_guid`; the root took 1).
     guid_counter: u64,
+    /// The wall-clock seconds a dataset created on this pool stamps as its
+    /// `ds_creation_time` (C `dsl_dataset_create`'s `gethrestime_sec()`,
+    /// dsl_dataset.c:1208). The kernel-free no_std rule: the pool never
+    /// touches a clock itself — the composition root seeds it via
+    /// [`Self::set_now`] (or the pool's own `now` at create); `0` until
+    /// first set (the `DslPool::create` / `open_impl` paths).
+    creation_clock: u64,
     /// C-MOS refresh state (K4, C `spa_sync`'s rootbp update): the offsets
     /// of the last-assembled C-visible blocks, so a re-assembly at sync
     /// rewrites them **in place** — a stale label's `ub_rootbp` stays valid
@@ -486,6 +528,14 @@ pub struct DslPool {
     /// the `metaslab_array` object itself (C `vd->vdev_ms_array` — the
     /// `DMU_OT_OBJECT_ARRAY` whose body is the entries).
     space_map_objs: Vec<Option<u64>>,
+    /// K9 G3.3 (A→B import): the C **log** space-map objects (the
+    /// `com.delphix:log_spacemap` ZAP's non-empty entries) that were replayed
+    /// onto this pool's metaslabs at import — pending **neutralization** at
+    /// the first [`Self::sync`]: their bodies are emptied (`smp_length → 0`)
+    /// so a later C import replays nothing, while the ZAP entries and the
+    /// `ms_unflushed` array are left in place (C's import invariant demands
+    /// both).
+    log_sm_objs: Vec<u64>,
     metaslab_array_obj: Option<u64>,
     /// K9 item 4: the last-written space-map state per metaslab
     /// (`(header bytes, entry body)`), the `sync_space_maps` skip / fixed-
@@ -619,6 +669,7 @@ impl DslPool {
             dirty_space: 0,
             last_sync_txg: Txg::INITIAL,
             guid_counter: 1,
+            creation_clock: 0,
             data_root_offs: BTreeMap::new(),
             mos_array_offs: Vec::new(),
             mos_ind_off: None,
@@ -627,6 +678,7 @@ impl DslPool {
             last_mos_root: None,
             dir_used_seed: None,
             space_map_objs: Vec::new(),
+            log_sm_objs: Vec::new(),
             metaslab_array_obj: None,
             space_map_state: Vec::new(),
             metaslab_array_body: None,
@@ -1102,6 +1154,7 @@ impl DslPool {
                 root_snapmap,
                 0,
                 txg.to_u64(),
+                0, // ds_creation_time — the O1 pool-create path stamps none
                 root_deadlist,
                 1,
                 1,
@@ -1125,6 +1178,7 @@ impl DslPool {
                 head_snapmap,
                 0,
                 txg.to_u64(),
+                0, // ds_creation_time — the O1 pool-create path stamps none
                 head_deadlist,
                 0,
                 2,
@@ -1147,6 +1201,7 @@ impl DslPool {
                 0,
                 2,
                 txg.to_u64(),
+                0, // ds_creation_time — the O1 pool-create path stamps none
                 snap_deadlist,
                 3,
                 3,
@@ -1540,6 +1595,7 @@ impl DslPool {
             dirty_space: 0,
             last_sync_txg: Txg::INITIAL,
             guid_counter: 3,
+            creation_clock: now,
             data_root_offs: BTreeMap::new(),
             mos_array_offs: Vec::new(),
             mos_ind_off: None,
@@ -1548,6 +1604,7 @@ impl DslPool {
             last_mos_root: None,
             dir_used_seed: Some((root_dir, mos_dir)),
             space_map_objs: alloc::vec![None; ms_count],
+            log_sm_objs: Vec::new(),
             metaslab_array_obj: None,
             space_map_state: alloc::vec![None; ms_count],
             metaslab_array_body: None,
@@ -1598,12 +1655,19 @@ impl DslPool {
     /// `metaslab_array = None` (or `0`) means a fresh pool — the group is
     /// all-free and lazy (C `vdev_metaslab_create`), otherwise its
     /// `metaslab_array` object's entries name each metaslab's space-map
-    /// object.
+    /// object. `top_zap = None` (or `0`) means no C log-spacemap state is
+    /// addressable — the pool's unflushed txg array and log ZAP are skipped
+    /// (all-free deltas, the B→A / no-crash state); otherwise the label's
+    /// top-node `com.delphix:vdev_zap_top` object is opened for the
+    /// `ms_unflushed_phys_txgs` array and the C log space maps (the
+    /// `com.delphix:log_spacemap` ZAP, named by the pool dir) are replayed
+    /// onto the group (C `spa_ld_log_sm_cb`).
     ///
     /// # Errors
     ///
     /// - [`Error::PoolNotFound`] — the root is a hole (no C MOS on disk);
-    /// - [`Error::Corrupt`] — a bad `objset_phys_t` / dnode array;
+    /// - [`Error::Corrupt`] — a bad `objset_phys_t` / dnode array, or a C
+    ///   log-spacemap invariant violation (an unflushed txg with no log);
     /// - the mapped ZIO error on a read / verify failure.
     pub fn open_from_c_root(
         name: &str,
@@ -1615,6 +1679,7 @@ impl DslPool {
         ashift_hint: Option<u64>,
         ms_shift_hint: Option<u64>,
         metaslab_array: Option<u64>,
+        top_zap: Option<u64>,
     ) -> OxideResult<Self> {
         Self::open_impl(
             name,
@@ -1627,20 +1692,28 @@ impl DslPool {
                 ashift_hint,
                 ms_shift_hint,
                 metaslab_array.filter(|&a| a != 0),
+                top_zap.filter(|&t| t != 0),
             )),
         )
     }
 
     /// [`Self::open`] with an optional A→B C-state fallback (`c_state` = the
     /// label's `ub_rootbp` + `vdev_size` + `ashift` hint + `metaslab_shift`
-    /// hint + `metaslab_array`): when the OxideFS superblock is absent /
-    /// corrupt, the durable state is rebuilt from the C MOS root.
+    /// hint + `metaslab_array` + `top_zap`): when the OxideFS superblock is
+    /// absent / corrupt, the durable state is rebuilt from the C MOS root.
     fn open_impl(
         name: &str,
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
-        c_state: Option<(BlkPtr, u64, Option<u64>, Option<u64>, Option<u64>)>,
+        c_state: Option<(
+            BlkPtr,
+            u64,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+        )>,
     ) -> OxideResult<Self> {
         if name.is_empty() {
             return Err(Error::InvalidArgument);
@@ -1648,27 +1721,29 @@ impl DslPool {
         // The durable state: the OxideFS superblock, or (A→B) the C MOS root.
         // A C pool has no OxideFS superblock at `SUPERBLOCK_OFFSET` (its magic
         // check fails), so the legacy read falls through to the C path.
-        let (mut sb, space_map_objs, metaslab_array_obj) = match read_superblock(&exec, txg) {
-            Ok(sb) => (sb, Vec::new(), None),
-            Err(_) => {
-                let (root, vdev_size, ashift_hint, ms_shift_hint, metaslab_array) =
-                    c_state.ok_or(Error::PoolNotFound)?;
-                let r = c_root_superblock(
-                    &arc,
-                    &exec,
-                    txg,
-                    root,
-                    vdev_size,
-                    ashift_hint,
-                    ms_shift_hint,
-                    metaslab_array,
-                );
-                match r {
-                    Ok(v) => v,
-                    Err(e) => return Err(e),
+        let (mut sb, space_map_objs, metaslab_array_obj, log_sm_objs) =
+            match read_superblock(&exec, txg) {
+                Ok(sb) => (sb, Vec::new(), None, Vec::new()),
+                Err(_) => {
+                    let (root, vdev_size, ashift_hint, ms_shift_hint, metaslab_array, top_zap) =
+                        c_state.ok_or(Error::PoolNotFound)?;
+                    let r = c_root_superblock(
+                        &arc,
+                        &exec,
+                        txg,
+                        root,
+                        vdev_size,
+                        ashift_hint,
+                        ms_shift_hint,
+                        metaslab_array,
+                        top_zap,
+                    );
+                    match r {
+                        Ok(v) => v,
+                        Err(e) => return Err(e),
+                    }
                 }
-            }
-        };
+            };
 
         // Layout detection (K2a Step 2): the NEW C-importable layout names
         // `root_dataset` in the pool dir (MOS object 1); the OLD name-ZAP
@@ -1768,6 +1843,7 @@ impl DslPool {
             dirty_space: 0,
             last_sync_txg: Txg::INITIAL,
             guid_counter,
+            creation_clock: 0,
             data_root_offs: BTreeMap::new(),
             mos_array_offs: Vec::new(),
             mos_ind_off: None,
@@ -1776,6 +1852,7 @@ impl DslPool {
             last_mos_root: None,
             dir_used_seed: None,
             space_map_objs,
+            log_sm_objs,
             metaslab_array_obj,
             space_map_state: alloc::vec![None; space_map_len],
             metaslab_array_body: None,
@@ -3598,6 +3675,16 @@ impl DslPool {
         self.guid_counter
     }
 
+    /// Seed the wall-clock seconds the next dataset created on this pool
+    /// stamps as its `ds_creation_time` (C `dsl_dataset_create`'s
+    /// `gethrestime_sec()`, dsl_dataset.c:1208). The composition root calls
+    /// this with `time.wallclock_ns() / 1_000_000_000` (the kernel-free
+    /// no_std rule — the pool never touches `std::time` itself); see the
+    /// [`Self::creation_clock`] field.
+    pub fn set_now(&mut self, now: u64) {
+        self.creation_clock = now;
+    }
+
     // -- MOS helpers (the open→use→close dance) ----------------------------
 
     /// The next free MOS object id (C `dmu_objset_next_object(dp_mos)`, over
@@ -3822,6 +3909,11 @@ impl DslPool {
             .map(|d| d.ds.ds_creation_txg)
             .unwrap_or(0);
         let guid = self.next_guid();
+        // C `dsl_dataset.c:1202-1204`: `ds_fsid_guid = unique_create()` (a
+        // 56-bit id) and `ds_guid = random_get_pseudo_bytes(...)` are two
+        // **independent** values (O4 D3) — ours derive the fsid from the
+        // guid, 56 bits, never equal to it.
+        let fsid = fsid_from_guid(guid);
 
         // Claim seven object ids and lay down the seven objects (child before
         // parent, crash-consistent: the ZAPs + deadlist + seed bpobj +
@@ -3924,8 +4016,9 @@ impl DslPool {
                     snapmap,
                     0,
                     txg.to_u64(),
+                    self.creation_clock, // ds_creation_time (O4 D2)
                     deadlist,
-                    guid,
+                    fsid,
                     guid,
                     DS_FLAG_UNIQUE_ACCURATE,
                 ),
@@ -3951,15 +4044,16 @@ impl DslPool {
         })?;
 
         // The in-memory map (C `dp_map`), mirroring the on-disk records.
-        let mut ds = DslDataset::new(dsobj, full_name.to_string(), 0, txg, guid);
+        let mut ds = DslDataset::new(dsobj, full_name.to_string(), self.creation_clock, txg, guid);
         ds.ds = DslDatasetPhys {
             ds_dir_obj: dir,
             ds_prev_snap_obj: origin_snap,
             ds_prev_snap_txg: origin_creation_txg,
             ds_snapnames_zapobj: snapmap,
+            ds_creation_time: self.creation_clock, // O4 D2
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: deadlist,
-            ds_fsid_guid: guid,
+            ds_fsid_guid: fsid, // O4 D3
             ds_guid: guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
@@ -4690,6 +4784,9 @@ impl DslPool {
             .map(|(_, t)| t)
             .unwrap_or(snap_name);
         let guid = self.next_guid();
+        // C `dsl_dataset.c:1202-1204`: the snapshot's `ds_fsid_guid` /
+        // `ds_guid` are independent (O4 D3) — same derivation as a head's.
+        let fsid = fsid_from_guid(guid);
 
         // Claim seven object ids and lay down the seven objects (child before
         // parent, crash-consistent: the ZAPs + deadlist + seed bpobj +
@@ -4789,8 +4886,9 @@ impl DslPool {
                     snapmap,
                     0,
                     txg.to_u64(),
+                    self.creation_clock, // ds_creation_time (O4 D2)
                     deadlist,
-                    guid,
+                    fsid,
                     guid,
                     DS_FLAG_UNIQUE_ACCURATE,
                 ),
@@ -4815,16 +4913,18 @@ impl DslPool {
         })?;
 
         // The in-memory record (C `dp_map`), mirroring the on-disk records.
-        let mut snap = DslDataset::new(dsobj, snap_name.to_string(), 0, txg, guid);
+        let mut snap =
+            DslDataset::new(dsobj, snap_name.to_string(), self.creation_clock, txg, guid);
         snap.ds = DslDatasetPhys {
             ds_dir_obj: dir,
             ds_prev_snap_obj: prev_snap_obj,
             ds_prev_snap_txg: prev_snap_txg,
             ds_next_snap_obj: next_snap_obj,
             ds_snapnames_zapobj: snapmap,
+            ds_creation_time: self.creation_clock, // O4 D2
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: deadlist,
-            ds_fsid_guid: guid,
+            ds_fsid_guid: fsid, // O4 D3
             ds_guid: guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
@@ -5175,6 +5275,9 @@ impl DslPool {
             .map(|s| s.ds.ds_creation_txg)
             .unwrap_or(0);
         let guid = self.next_guid();
+        // C `dsl_dataset.c:1202-1204`: the clone's `ds_fsid_guid` / `ds_guid`
+        // are independent (O4 D3) — same derivation as a head's.
+        let fsid = fsid_from_guid(guid);
 
         // Claim seven object ids and lay down the seven objects (child before
         // parent, crash-consistent), exactly as `create_dataset_new` does —
@@ -5263,8 +5366,9 @@ impl DslPool {
                     snapmap,
                     0,
                     txg.to_u64(),
+                    self.creation_clock, // ds_creation_time (O4 D2)
                     deadlist,
-                    guid,
+                    fsid,
                     guid,
                     DS_FLAG_UNIQUE_ACCURATE,
                 ),
@@ -5286,15 +5390,22 @@ impl DslPool {
         })?;
 
         // The in-memory record (C `dp_map`), mirroring the on-disk records.
-        let mut clone = DslDataset::new(dsobj, target_full.to_string(), 0, txg, guid);
+        let mut clone = DslDataset::new(
+            dsobj,
+            target_full.to_string(),
+            self.creation_clock,
+            txg,
+            guid,
+        );
         clone.ds = DslDatasetPhys {
             ds_dir_obj: dir,
             ds_prev_snap_obj: snap_dsobj,
             ds_prev_snap_txg: origin_creation_txg,
             ds_snapnames_zapobj: snapmap,
+            ds_creation_time: self.creation_clock, // O4 D2
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: deadlist,
-            ds_fsid_guid: guid,
+            ds_fsid_guid: fsid, // O4 D3
             ds_guid: guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
@@ -5848,6 +5959,46 @@ impl DslPool {
                 self.sb = mos.close();
                 return Err(Error::Internal);
             }
+        }
+
+        // A→B log-spacemap neutralization (one-shot, K9 G3.3): empty the
+        // bodies of the C log space maps replayed at import so a later C
+        // import has nothing to replay (its `spa_ld_log_sm_cb` applies only
+        // `smp_length` bytes — zeroed out) while C's import *invariants*
+        // still hold: the `log_spacemap_zap` ZAP entries and the
+        // `ms_unflushed` array are left untouched (C fails the import —
+        // ENOENT — if an unflushed txg has no log at it). C bumps its
+        // unflushed txg at its next sync, so the old empty logs are then
+        // skipped forever (`log_txg < unflushed_txg`). Body first, bonus as
+        // the commit point (the same crash order as the map writes above);
+        // the writes dirty the dnode records, so `wrote` forces the
+        // `assemble_mos_root` re-pack that makes the root checksums cover
+        // them (the G3.2 class of bug).
+        if !self.log_sm_objs.is_empty() {
+            for &log_obj in &self.log_sm_objs {
+                // Zero the whole body (the original `smp_length` may span
+                // several `dblksz` blocks; at least the first one).
+                let bonus = mos.bonus(log_obj, &self.arc, txg, &self.exec)?;
+                let orig_len = SpaceMapPhys::from_bytes(&bonus)
+                    .map(|p| p.smp_length)
+                    .unwrap_or(0) as usize;
+                let body_blksz = SPACE_MAP_BLOCKSIZE as usize;
+                let blocks = ((orig_len + body_blksz - 1) / body_blksz).max(1);
+                let zeros = vec![0u8; blocks * body_blksz];
+                write_full_blocks(
+                    &mut mos, &self.arc, &self.exec, log_obj, &zeros, body_blksz, txg,
+                )?;
+                // Commit: the bonus (the dnode record) last, sized to the
+                // dnode's actual bonuslen (`set_bonus` rejects longer),
+                // with `smp_object = the id` and `smp_length = 0`.
+                let mut header = vec![0u8; bonus.len()];
+                if header.len() >= 8 {
+                    header[0..8].copy_from_slice(&log_obj.to_le_bytes());
+                }
+                mos.set_bonus(log_obj, &header, &self.arc, txg, &self.exec)?;
+            }
+            wrote = true;
+            self.log_sm_objs.clear();
         }
 
         self.sb = mos.close();
@@ -6782,11 +6933,22 @@ fn c_data_objset(
 /// on-disk maps (so a re-import never re-hands-out already-allocated bytes —
 /// the B→A clobber regression), and without it the group is all-free and lazy.
 ///
+/// If `top_zap` is present (the label's `com.delphix:vdev_zap_top` object),
+/// the C pool's **log spacemaps** are imported too (C `spa_ld_log_sm_*`):
+/// the top ZAP's `ms_unflushed_phys_txgs` array gives each metaslab's
+/// unflushed txg, the pool dir's `com.delphix:log_spacemap_zap` ZAP names the
+/// per-txg log objects (keys are `zap_add_int_key`'s `%llx` hex strings),
+/// and the non-empty logs are replayed onto the group (C `spa_ld_log_sm_cb`
+/// skip rule + last-write-wins). The non-empty log object ids are returned so
+/// the first [`DslPool::sync`] neutralizes them (bodies emptied; the ZAP
+/// entries and the unflushed array stay — C's import invariants).
+///
 /// # Errors
 ///
 /// - [`Error::PoolNotFound`] — the root is a hole (no C MOS on disk);
 /// - [`Error::Corrupt`] — a truncated / wrong-type `objset_phys_t`, a bad
-///   dnode array, an empty object set, or a space map that does not decode;
+///   dnode array, an empty object set, a space map that does not decode, or a
+///   log-spacemap invariant violation (an unflushed txg with no log at it);
 /// - the mapped ZIO error on a read / verify failure.
 fn c_root_superblock(
     arc: &ArcCache,
@@ -6797,7 +6959,8 @@ fn c_root_superblock(
     ashift_hint: Option<u64>,
     ms_shift_hint: Option<u64>,
     metaslab_array: Option<u64>,
-) -> OxideResult<(DmuSuperblock, Vec<Option<u64>>, Option<u64>)> {
+    top_zap: Option<u64>,
+) -> OxideResult<(DmuSuperblock, Vec<Option<u64>>, Option<u64>, Vec<u64>)> {
     if root.is_hole() {
         return Err(Error::PoolNotFound);
     }
@@ -7057,8 +7220,181 @@ fn c_root_superblock(
             (group, vec![None; count])
         }
     };
+
+    // ── A→B log-spacemap import (C `spa_ld_log_sm_metadata` + `spa_ld_log_sm_
+    // cb`) ── C's unflushed metaslab deltas live on disk in two places:
+    // the top ZAP's `ms_unflushed_phys_txgs` array (per-metaslab txg) and the
+    // pool dir's `com.delphix:log_spacemap_zap` ZAP (per-txg log space-map
+    // objects). Replay the non-empty logs onto the base maps (ascending txg,
+    // last write wins, skipping a log for a metaslab whose unflushed txg is
+    // strictly greater — C's rule), and hand back the non-empty log object
+    // ids so the first `DslPool::sync` empties their bodies (neutralization;
+    // the ZAP entries and the unflushed array must stay for C's invariants).
+    // A pool C has not crashed into (B→A pools, a clean C export) has an
+    // empty log ZAP and an all-zero unflushed array: every step below is a
+    // no-op for them.
+    let io = ZapIo::new(txg, arc, exec);
+    // 1) The per-metaslab unflushed txg array: the top ZAP's
+    //    `ms_unflushed_phys_txgs` entry names a plain object (8 LE bytes per
+    //    metaslab; a missing entry = all-zero, the C no-crash state).
+    let unflushed_obj = match top_zap {
+        Some(top_zap_obj) => {
+            let mut top_zap =
+                Zap::open(sb.clone(), MOS_OBJSET_ID, top_zap_obj, &io).map_err(|e| {
+                    crate::p07ab!("P07AB_CRS top ZAP open obj={top_zap_obj} failed: {e:?}");
+                    e
+                })?;
+            match top_zap.lookup(b"com.delphix:ms_unflushed_phys_txgs", &io) {
+                Ok(objid) if objid != 0 => Some(objid),
+                Ok(_) => None,
+                Err(e) if matches!(e, Error::NotFound) => None,
+                Err(e) => return Err(e),
+            }
+        }
+        None => None,
+    };
+    // 2) The log ZAP (pool dir = MOS object 1 → `log_spacemap_zap`):
+    //    `(txg, log object)` pairs, ascending txg. C's `zap_add_int_key`
+    //    stores the txg as a `%llx` (lowercase hex) ASCII string key.
+    //
+    //    A pool dir that does not open as a ZAP (the synthetic minimal-MOS
+    //    import fixtures; a real C pool's dir is validated by the dir-tree
+    //    open long before this) means no log state to import — C only
+    //    consults the key behind the `LOG_SPACEMAP` feature, and its
+    //    `spa_ld_log_sm_metadata` treats a *missing key* (ENOENT) as
+    //    "no logs".
+    let log_zap_obj = match Zap::open(sb.clone(), MOS_OBJSET_ID, 1, &io) {
+        Ok(mut dir) => match dir.lookup(b"com.delphix:log_spacemap_zap", &io) {
+            Ok(objid) if objid != 0 => Some(objid),
+            Ok(_) => None,
+            Err(e) if matches!(e, Error::NotFound) => None,
+            Err(e) => return Err(e),
+        },
+        Err(e) => {
+            crate::p07ab!("P07AB_CRS pool dir not a ZAP ({e:?}) — no log ZAP");
+            None
+        }
+    };
+    let mut logs: Vec<(u64, u64)> = Vec::new();
+    if let Some(zap_obj) = log_zap_obj {
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, zap_obj, &io).map_err(|e| {
+            crate::p07ab!("P07AB_CRS log ZAP open obj={zap_obj} failed: {e:?}");
+            e
+        })?;
+        let mut cursor = zap.cursor_init(&io)?;
+        while let Some(attr) = cursor.next() {
+            let key: Vec<u8> = attr.name.iter().take_while(|&&b| b != 0).copied().collect();
+            let key = core::str::from_utf8(&key).map_err(|_| Error::Corrupt)?;
+            let log_txg = u64::from_str_radix(key, 16).map_err(|_| {
+                crate::p07ab!("P07AB_CRS log ZAP key `{key}` is not a hex txg");
+                Error::Corrupt
+            })?;
+            logs.push((log_txg, attr.value));
+        }
+    }
+    logs.sort_unstable_by_key(|(t, _)| *t);
+    // 3) The bodies: the unflushed array (8 LE bytes per metaslab, short /
+    //    missing = zero) and each log's entry words (`smp_length` bytes,
+    //    multi-block bodies read one block at a time). Hole blocks read as
+    //    zeros, so a short array / body zero-fills (C `dmu_read` contract).
+    let count = group.metaslab_count() as usize;
+    let mut unflushed = vec![0u64; count];
+    let mut log_entries: Vec<(u64, Vec<SpaceMapEntry>)> = Vec::new();
+    let mut log_sm_objs = Vec::new();
+    if unflushed_obj.is_some() || !logs.is_empty() {
+        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_CRS Objset::open (log import) failed: {e:?}");
+            e
+        })?;
+        if let Some(unflushed_obj) = unflushed_obj {
+            let needed = count * 8;
+            let mut body = Vec::new();
+            let mut blkid = 0u64;
+            while body.len() < needed {
+                let chunk = mos
+                    .read(unflushed_obj, blkid, txg, arc, exec)
+                    .map_err(|e| {
+                        crate::p07ab!(
+                            "P07AB_CRS unflushed body read obj={unflushed_obj} blk={blkid} failed: {e:?}"
+                        );
+                        e
+                    })?;
+                body.extend_from_slice(&chunk);
+                blkid += 1;
+            }
+            for (m, word) in unflushed.iter_mut().enumerate() {
+                *word = u64::from_le_bytes(
+                    body[m * 8..m * 8 + 8]
+                        .try_into()
+                        .expect("8-byte slice from a len-checked body"),
+                );
+            }
+        }
+        // The C import invariant (`spa_ld_log_sm_metadata`): every metaslab
+        // whose unflushed txg is non-zero must have a log at exactly that
+        // txg — C fails the import (ENOENT) without it.
+        for m in 0..count {
+            let t = unflushed[m];
+            if t != 0 && !logs.iter().any(|(lt, _)| *lt == t) {
+                crate::p07ab!(
+                    "P07AB_CRS invariant: metaslab {m} unflushed_txg={t} but no log at txg {t}"
+                );
+                return Err(Error::Corrupt);
+            }
+        }
+        for (log_txg, log_obj) in &logs {
+            let bonus = mos.bonus(*log_obj, arc, txg, exec).map_err(|e| {
+                crate::p07ab!("P07AB_CRS log bonus read obj={log_obj} failed: {e:?}");
+                e
+            })?;
+            let phys = SpaceMapPhys::from_bytes(&bonus).map_err(|e| {
+                crate::p07ab!(
+                    "P07AB_CRS log SpaceMapPhys obj={log_obj} bonus_len={} failed: {e:?}",
+                    bonus.len()
+                );
+                e
+            })?;
+            let len = phys.smp_length as usize;
+            if len == 0 {
+                continue; // an empty log — C's no-op replay
+            }
+            let mut body = Vec::with_capacity(len);
+            let mut blkid = 0u64;
+            while body.len() < len {
+                let chunk = mos.read(*log_obj, blkid, txg, arc, exec).map_err(|e| {
+                    crate::p07ab!(
+                        "P07AB_CRS log body read obj={log_obj} blk={blkid} failed: {e:?}"
+                    );
+                    e
+                })?;
+                body.extend_from_slice(&chunk);
+                blkid += 1;
+            }
+            body.truncate(len);
+            let entries: Vec<SpaceMapEntry> = decode_entries(&body)
+                .into_iter()
+                .filter_map(|de| match de {
+                    DecodedEntry::Data(e) if e.run != 0 => Some(e),
+                    _ => None, // debug pad words, zero runs
+                })
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            log_entries.push((*log_txg, entries));
+            log_sm_objs.push(*log_obj);
+        }
+    }
+    // 4) Replay onto the base maps (ascending txg, last write wins) and
+    //    re-derive the group counters.
+    group
+        .replay_log_spacemaps(&unflushed, &log_entries)
+        .map_err(|e| {
+            crate::p07ab!("P07AB_CRS replay_log_spacemaps failed: {e:?}");
+            e
+        })?;
     sb.set_c_space(Arc::new(group));
-    Ok((sb, space_map_objs, metaslab_array))
+    Ok((sb, space_map_objs, metaslab_array, log_sm_objs))
 }
 
 /// P07AB debug: dump each space map's raw entry words (the exact delta log C
@@ -7804,6 +8140,100 @@ mod tests {
         .expect("create_with_config")
     }
 
+    // -- L4 parity pins: the O4 D2 (ds_creation_time) / D3 (fsid ≠ guid) --
+
+    /// The O4 D2 pin (C `dsl_dataset.c:1208`): a child's `ds_creation_time`
+    /// is the pool's wall clock at create (C `gethrestime_sec()`, epoch
+    /// seconds — seeded here by `create_with_config`'s `now`) and is **not**
+    /// 0. Pinned byte-for-byte at the C offset (the 7th field, offset 48)
+    /// as well as through the decoded record, in both the on-disk 320-byte
+    /// `dsl_dataset_phys_t` bonus and the in-memory `dp_map` record.
+    #[test]
+    fn parity_o4_d2_child_creation_time_is_the_pool_clock() {
+        let mut pool = create_tank();
+        pool.create_dataset("data", TXG).expect("create the child");
+        let child = pool.dataset_by_name("tank/data").expect("tank/data");
+
+        // The in-memory record (C `dp_map`).
+        assert_eq!(
+            child.ds.ds_creation_time, NOW,
+            "the in-memory ds_creation_time"
+        );
+
+        // The on-disk bonus, byte-for-byte at the C offsets (the 320-byte
+        // shape is pinned by the L1 layout diff; `ds_creation_txg` at 56).
+        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+            .expect("the MOS");
+        let bonus = mos
+            .bonus(child.dsobj, &pool.arc, TXG, &pool.exec)
+            .expect("the bonus");
+        assert_eq!(bonus.len(), DSL_DATASET_PHYS_SIZE, "the 320-byte record");
+        let le = |i: usize| u64::from_le_bytes(bonus[i..i + 8].try_into().expect("8 bytes"));
+        assert_eq!(le(48), NOW, "ds_creation_time at offset 48");
+        assert_eq!(le(56), TXG.to_u64(), "ds_creation_txg at offset 56");
+
+        // And through the decoded record (the same layout, named fields).
+        let phys = DslDatasetPhys::from_bytes(&bonus);
+        assert_eq!(phys.ds_creation_time, NOW, "the decoded ds_creation_time");
+    }
+
+    /// The O4 D3 pin (C `dsl_dataset.c:1202-1204`): `ds_fsid_guid` (the
+    /// mutable 56-bit `unique_create()` id) and `ds_guid` (the immutable
+    /// 64-bit guid) are **independent** — the fsid never equals the guid and
+    /// always fits the `UNIQUE_MASK` 56-bit space — pinned at the C offsets
+    /// (104 / 112) in both the bonus and the in-memory record.
+    #[test]
+    fn parity_o4_d3_fsid_guid_independent_from_guid() {
+        let mut pool = create_tank();
+        pool.create_dataset("data", TXG).expect("create the child");
+        let child = pool.dataset_by_name("tank/data").expect("tank/data");
+
+        // The in-memory record: distinct, 56-bit, guid set.
+        assert_ne!(child.ds.ds_fsid_guid, child.ds.ds_guid, "fsid != guid");
+        assert!(
+            child.ds.ds_fsid_guid <= UNIQUE_MASK,
+            "fsid fits the 56-bit unique space"
+        );
+        assert_ne!(child.ds.ds_guid, 0, "the guid is set");
+
+        // The on-disk bonus, byte-for-byte at the C offsets (fsid 104 / guid
+        // 112) — the two values are distinct on disk, not just in memory.
+        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+            .expect("the MOS");
+        let bonus = mos
+            .bonus(child.dsobj, &pool.arc, TXG, &pool.exec)
+            .expect("the bonus");
+        let le = |i: usize| u64::from_le_bytes(bonus[i..i + 8].try_into().expect("8 bytes"));
+        assert_ne!(le(104), le(112), "the bonus fsid (104) != guid (112)");
+        assert!(le(104) <= UNIQUE_MASK, "the bonus fsid fits 56 bits");
+        let phys = DslDatasetPhys::from_bytes(&bonus);
+        assert_ne!(phys.ds_fsid_guid, phys.ds_guid, "the decoded fsid != guid");
+    }
+
+    /// The O4 D2/D3 pins for the `snapshot_new` path (C dsl_dataset.c:1767/
+    /// 1774): a snapshot's `ds_creation_time` and independent
+    /// `ds_fsid_guid` / `ds_guid` carry the same shape as a head's.
+    #[test]
+    fn parity_o4_d2_d3_snapshot_carries_the_same_shape() {
+        let mut pool = create_tank();
+        pool.create_dataset("data", TXG).expect("create the child");
+        pool.snapshot("data", "snap", TXG)
+            .expect("snapshot the head");
+        let snap = pool
+            .dataset_by_name("tank/data@snap")
+            .expect("tank/data@snap");
+
+        assert_eq!(
+            snap.ds.ds_creation_time, NOW,
+            "the snapshot's ds_creation_time"
+        );
+        assert_ne!(snap.ds.ds_fsid_guid, snap.ds.ds_guid, "fsid != guid");
+        assert!(
+            snap.ds.ds_fsid_guid <= UNIQUE_MASK,
+            "fsid fits the 56-bit unique space"
+        );
+    }
+
     /// The D1 `history` object (C `spa_history_create_obj`,
     /// `spa_history.c`): type 29 data / type 30 bonus / the 128 KiB
     /// `SPA_OLD_MAXBLOCKSIZE` block, the 40-byte `spa_history_phys_t`
@@ -7958,7 +8388,7 @@ mod tests {
         // The map and the log-spacemap ZAP's dnode shape (C
         // `vdev_create_link_zap`: `DMU_OTN_ZAP_METADATA`, the objset's 4 KiB
         // default block).
-        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+        let mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
             .expect("the MOS");
         for obj in [zaps.vdev_zap_map, zaps.log_spacemap_zap] {
             assert_eq!(
@@ -9539,7 +9969,7 @@ mod tests {
     #[test]
     fn reopen_then_sync_still_exempts_origin_datasets() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
-        let (mut pool, root) = new_layout_pool(mem.clone());
+        let (mut pool, _root) = new_layout_pool(mem.clone());
         pool.sync(TXG).expect("the first sync");
 
         // Reopen from the label's committed root (the `Spa` import path),
@@ -9558,6 +9988,7 @@ mod tests {
             Some(ASHIFT),
             None,
             ms_array,
+            None,
         )
         .expect("reopen the pool");
         pool.restore_mos_offsets(root, TXG)
@@ -9632,6 +10063,7 @@ mod tests {
             Some(ASHIFT),
             None,
             ms_array,
+            None,
         )
         .expect("reopen the pool");
         assert_eq!(
@@ -10653,9 +11085,18 @@ mod tests {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
         let (pool, root) = new_layout_pool(mem.clone());
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let (sb, _space_map_objs, _ms_array) =
-            c_root_superblock(&arc(), &exec, TXG, root, VDEV, Some(ASHIFT), None, None)
-                .expect("c root sb");
+        let (sb, _space_map_objs, _ms_array, _log_sm_objs) = c_root_superblock(
+            &arc(),
+            &exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+            None,
+        )
+        .expect("c root sb");
 
         // The reconstructed object set is exactly the MOS registry the pool
         // wrote (the dnode array packs one slot per allocated object).
@@ -10756,9 +11197,18 @@ mod tests {
             )
             .expect("write the root");
 
-        let (sb, _smos, _msa) =
-            c_root_superblock(&arc(), &exec, TXG, root_bp, VDEV, Some(ASHIFT), None, None)
-                .expect("the c root");
+        let (sb, _smos, _msa, _log_sm) = c_root_superblock(
+            &arc(),
+            &exec,
+            TXG,
+            root_bp,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+            None,
+        )
+        .expect("the c root");
         let got: alloc::collections::BTreeSet<u64> = sb
             .objset(MOS_OBJSET_ID)
             .expect("the MOS")
@@ -10913,9 +11363,18 @@ mod tests {
             .expect("write the root");
 
         // The A→B import: accepts the unflushed object without decoding it.
-        let (sb, _smos, _msa) =
-            c_root_superblock(&arc(), &exec, TXG, root_bp, VDEV, Some(ASHIFT), None, None)
-                .expect("import accepts the unflushed object");
+        let (sb, _smos, _msa, _log_sm) = c_root_superblock(
+            &arc(),
+            &exec,
+            TXG,
+            root_bp,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+            None,
+        )
+        .expect("import accepts the unflushed object");
         let got: alloc::collections::BTreeSet<u64> = sb
             .objset(MOS_OBJSET_ID)
             .expect("the MOS")
@@ -10963,6 +11422,7 @@ mod tests {
             Some(ASHIFT),
             None,
             None,
+            None,
         )
         .expect("open_from_c_root");
         let names = pool
@@ -10981,6 +11441,433 @@ mod tests {
             ])
         );
         assert!(pool.root_dsobj > 0, "the root dataset is found");
+    }
+
+    // -- A→B log-spacemap import (C `com.delphix:log_spacemap` replay) ------
+    //
+    // The A→B write-leg fix: a C-created pool carries per-txg log space maps
+    // (the pool dir's `com.delphix:log_spacemap_zap` ZAP + the top ZAP's
+    // `ms_unflushed` array) recording the deltas C had not yet folded into the
+    // metaslab space maps. Importing such a pool must replay those logs (C
+    // `spa_ld_log_sm_cb`); the old import ignored them and the first write
+    // panicked `metaslab free: region must be allocated: NoSpaceLeft`.
+    //
+    // The B→A pool already names all three anchors (wired at create, K9 steps
+    // 1–3): `log_spacemap_zap` (33), the top ZAP (35) and its `ms_unflushed`
+    // object (38). These tests add log state to a real pool and exercise the
+    // import plumbing end to end.
+
+    /// Log run geometry in **bytes** (the unit-independent truth), derived
+    /// from the pool's named parameters: one `2^ASHIFT` block at 4 MiB (the
+    /// skip-rule test adds a second one at 6 MiB). The positions are
+    /// 4 MiB multiples, so they stay valid for any ashift.
+    const LOG_RUN: u64 = 1 << ASHIFT;
+    const LOG_POS_A: u64 = 4 << 20;
+    const LOG_POS_B: u64 = 6 << 20;
+    /// C's log-space-map unit in bytes (`SPA_MINBLOCKSHIFT`, fixed by the
+    /// on-disk entry encoding, independent of the metaslab's ashift).
+    const LOG_UNIT: u64 = 1 << 9;
+
+    /// Add C log-spacemap state to a B→A pool's durable MOS: one log space-map
+    /// object per `logs` entry (the body is the packed one-word entries, the
+    /// bonus is the `SpaceMapPhys` header), a `com.delphix:log_spacemap_zap`
+    /// ZAP entry `{hex txg -> object}`, and the top ZAP's `ms_unflushed` array
+    /// (metaslab 0's txg = `unflushed_txg`). Returns the log object ids.
+    ///
+    /// `logs` is `[(txg, [(offset_bytes, run_bytes, typ)])]` — the entry
+    /// fields in bytes with absolute vdev offsets (the test-side truth),
+    /// converted to 512-byte units (C's log-map `sm_shift = SPA_MINBLOCKSHIFT`)
+    /// and packed into the one-word form
+    /// `|0| offset(47)@16 | type(1)@15 | run-1(15)@0`.
+    fn add_log_state(
+        pool: &mut DslPool,
+        unflushed_txg: u64,
+        logs: &[(u64, Vec<(u64, u64, MapType)>)],
+    ) -> Vec<u64> {
+        // The log space-map objects (body + `SpaceMapPhys` bonus).
+        let log_objs: Vec<u64> = {
+            let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+                .expect("open the MOS (log objects)");
+            let mut objs = Vec::new();
+            for &(_txg, ref entries) in logs {
+                let mut body = Vec::new();
+                for &(offset, run, typ) in entries {
+                    let off_units = offset / LOG_UNIT;
+                    let run_units = run / LOG_UNIT;
+                    let w = (off_units << 16) | (typ.bits() << 15) | (run_units - 1);
+                    body.extend_from_slice(&w.to_le_bytes());
+                }
+                let id = mos.next_object();
+                let phys = SpaceMapPhys {
+                    smp_object: id,
+                    smp_length: body.len() as u64,
+                    ..SpaceMapPhys::zeroed()
+                };
+                let header = phys.to_bytes_v0();
+                mos.create_object(
+                    id,
+                    SPACE_MAP_BLOCKSIZE,
+                    ot::SPACE_MAP,
+                    ot::SPACE_MAP_HEADER,
+                    &header,
+                    TXG,
+                    &pool.exec,
+                )
+                .expect("create the log object");
+                // The entry words, padded to the object's 128 KiB data block.
+                let mut padded = vec![0u8; SPACE_MAP_BLOCKSIZE as usize];
+                padded[..body.len()].copy_from_slice(&body);
+                write_full_blocks(
+                    &mut mos,
+                    &pool.arc,
+                    &pool.exec,
+                    id,
+                    &padded,
+                    SPACE_MAP_BLOCKSIZE as usize,
+                    TXG,
+                )
+                .expect("write the log body");
+                objs.push(id);
+            }
+            pool.sb = mos.close();
+            objs
+        };
+        // The log ZAP: `{hex txg -> log object}` (C `zap_add_int_key`).
+        {
+            let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+            let mut zap = Zap::open(
+                pool.sb.clone(),
+                MOS_OBJSET_ID,
+                test_zaps().log_spacemap_zap,
+                &io,
+            )
+            .expect("open the log ZAP");
+            for (i, (log_txg, _)) in logs.iter().enumerate() {
+                zap.update(format!("{:x}", log_txg).as_bytes(), log_objs[i], &io)
+                    .expect("add the log ZAP entry");
+            }
+            pool.sb = zap.close();
+        }
+        // The `ms_unflushed` array: metaslab 0's txg = `unflushed_txg` (C
+        // `metaslab_update_ondisk_flush_data` — one LE u64 per metaslab).
+        {
+            let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+                .expect("open the MOS (unflushed array)");
+            let mut body = vec![0u8; OLD_MAXBLOCKSIZE as usize];
+            body[0..8].copy_from_slice(&unflushed_txg.to_le_bytes());
+            mos.write(
+                test_zaps().ms_unflushed,
+                0,
+                body,
+                TXG,
+                &pool.arc,
+                &pool.exec,
+            )
+            .expect("write the unflushed array");
+            pool.sb = mos.close();
+        }
+        log_objs
+    }
+
+    /// A→B import of a C pool that carries log-spacemap state: importing the
+    /// log pool (the top ZAP addressable) must replay the non-empty log onto
+    /// the base maps (the A→B write-leg fix), whereas an identical pool C has
+    /// not crashed into (no log state) imports with the same run free.
+    #[test]
+    fn import_replays_c_log_spacemaps() {
+        // The baseline: an identical C pool with no log state (a clean C
+        // export — an empty `log_spacemap_zap` and an all-zero `ms_unflushed`
+        // array). Its 4 MiB run is free, so the contrast isolates the replay.
+        let base_mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (base_pool, base_root) = new_layout_pool(base_mem.clone());
+        let base_ms_array = base_pool.metaslab_array_obj();
+        // The log pool: one `2^ashift` block ALLOC at 4 MiB, unflushed at
+        // txg 2 (a log at txg 2 — applied by C's skip rule; `log_txg <
+        // unflushed_txg` is the only skip, and 2 < 2 is false).
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _) = new_layout_pool(mem.clone());
+        add_log_state(
+            &mut pool,
+            2,
+            &[(2, vec![(LOG_POS_A, LOG_RUN, MapType::Alloc)])],
+        );
+        pool.mos_dirty = true;
+        pool.sync(TXG).expect("sync (re-pack the C-visible MOS)");
+        let new_root = pool.last_mos_root().expect("the re-packed root");
+        let ms_array = pool.metaslab_array_obj();
+
+        // Baseline import: the top ZAP is addressable, but the log ZAP is
+        // empty and the unflushed array all-zero → no log to replay → the
+        // 4 MiB run stays free.
+        let base = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(base_mem.clone())),
+            TXG,
+            base_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            base_ms_array,
+            Some(test_zaps().top_zap),
+        )
+        .expect("baseline import (no log state)");
+        let base_g = base
+            .sb()
+            .c_space
+            .as_ref()
+            .expect("a C-model pool installs a space allocator");
+        assert!(
+            !base_g.is_allocated(LOG_POS_A),
+            "the no-log baseline's run stays free"
+        );
+
+        // Replayed import: the top ZAP names the log state → the 4 MiB ALLOC
+        // is applied (the A→B import fix).
+        let replay = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+            Some(test_zaps().top_zap),
+        )
+        .expect("import (log replayed)");
+        let g = replay
+            .sb()
+            .c_space
+            .as_ref()
+            .expect("a C-model pool installs a space allocator");
+        assert!(
+            g.is_allocated(LOG_POS_A),
+            "the replayed run is now allocated (the A→B import fix)"
+        );
+    }
+
+    /// The replay's skip rule (C `spa_ld_log_sm_cb`): a log strictly before a
+    /// metaslab's unflushed txg is not re-applied (it is already folded into
+    /// that metaslab's space map), but a log at the unflushed txg is. Without
+    /// the unflushed array (top ZAP absent) there is nothing to skip, so every
+    /// log is applied.
+    #[test]
+    fn import_skips_logs_before_unflushed_txg() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _) = new_layout_pool(mem.clone());
+        // Unflushed txg 5: a log at txg 2 (4 MiB, before → skipped once the
+        // unflushed array is read) and a log at txg 5 (6 MiB, at the unflushed
+        // txg → applied either way).
+        add_log_state(
+            &mut pool,
+            5,
+            &[
+                (2, vec![(LOG_POS_A, LOG_RUN, MapType::Alloc)]),
+                (5, vec![(LOG_POS_B, LOG_RUN, MapType::Alloc)]),
+            ],
+        );
+        pool.mos_dirty = true;
+        pool.sync(TXG).expect("sync (re-pack the C-visible MOS)");
+        let new_root = pool.last_mos_root().expect("the re-packed root");
+        let ms_array = pool.metaslab_array_obj();
+
+        // No unflushed array (top ZAP absent): every log is applied, so both
+        // the txg-2 (4 MiB) and txg-5 (6 MiB) runs are allocated.
+        let base = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+            None,
+        )
+        .expect("import (no unflushed array — all logs applied)");
+        let base_g = base.sb().c_space.as_ref().expect("a space allocator");
+        let base_alloc = base_g.alloc_space();
+        assert!(
+            base_g.is_allocated(LOG_POS_A),
+            "the txg-2 run is applied (no unflushed array to skip it)"
+        );
+        assert!(base_g.is_allocated(LOG_POS_B), "the txg-5 run is applied");
+
+        // Unflushed array present (top ZAP): the txg-2 log (before the
+        // unflushed txg 5) is skipped, but the txg-5 log (at the unflushed
+        // txg) is applied.
+        let replay = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+            Some(test_zaps().top_zap),
+        )
+        .expect("import (unflushed array read)");
+        let g = replay.sb().c_space.as_ref().expect("a space allocator");
+        assert!(
+            !g.is_allocated(LOG_POS_A),
+            "the txg-2 run (before the unflushed txg) stays free — C's skip rule"
+        );
+        assert!(
+            g.is_allocated(LOG_POS_B),
+            "the txg-5 run (at the unflushed txg) is applied"
+        );
+        assert_eq!(
+            base_alloc - g.alloc_space(),
+            LOG_RUN,
+            "skipping the txg-2 run leaves exactly one 2^ashift block less allocated"
+        );
+    }
+
+    /// The C import invariant (`spa_ld_log_sm_metadata`): a metaslab whose
+    /// unflushed txg is non-zero but has no log at that txg fails the import.
+    #[test]
+    fn import_fails_when_unflushed_txg_has_no_log() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _) = new_layout_pool(mem.clone());
+        // Unflushed txg 5, but the only log is at txg 2 → invariant violated.
+        add_log_state(
+            &mut pool,
+            5,
+            &[(2, vec![(LOG_POS_A, LOG_RUN, MapType::Alloc)])],
+        );
+        pool.mos_dirty = true;
+        pool.sync(TXG).expect("sync (re-pack the C-visible MOS)");
+        let new_root = pool.last_mos_root().expect("the re-packed root");
+        let ms_array = pool.metaslab_array_obj();
+
+        let res = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+            Some(test_zaps().top_zap),
+        );
+        assert!(
+            matches!(res, Err(Error::Corrupt)),
+            "an unflushed txg with no matching log fails the import (C ENOENT)"
+        );
+    }
+
+    /// After a replayed import, `sync` neutralizes the log (empties the body,
+    /// zeros `smp_length`) and folds the replayed run into the base space maps
+    /// exactly once — a re-import then reads the folded state and finds the
+    /// (now empty) log to be a no-op: no double-apply of the run, and no
+    /// re-handing-out of the bytes it occupies.
+    #[test]
+    fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _) = new_layout_pool(mem.clone());
+        let log_obj = add_log_state(
+            &mut pool,
+            2,
+            &[(2, vec![(LOG_POS_A, LOG_RUN, MapType::Alloc)])],
+        )
+        .into_iter()
+        .next()
+        .expect("one log object");
+        pool.mos_dirty = true;
+        pool.sync(TXG).expect("sync (re-pack the C-visible MOS)");
+        let new_root = pool.last_mos_root().expect("the re-packed root");
+        let ms_array = pool.metaslab_array_obj();
+
+        // Replayed: the 4 MiB run is allocated.
+        let mut replay = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            new_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+            Some(test_zaps().top_zap),
+        )
+        .expect("replayed import");
+        let replay_alloc = replay
+            .sb()
+            .c_space
+            .as_ref()
+            .expect("a space allocator")
+            .alloc_space();
+        assert!(
+            replay
+                .sb()
+                .c_space
+                .as_ref()
+                .expect("a space allocator")
+                .is_allocated(LOG_POS_A),
+            "the replayed run is allocated"
+        );
+
+        // `sync` neutralizes the log (empty body, `smp_length == 0`) and folds
+        // the run into the base space maps.
+        replay
+            .sync(TXG)
+            .expect("sync (neutralize the replayed log)");
+
+        // The log object's bonus now carries `smp_length == 0`.
+        let bonus = {
+            let mut mos = Objset::open(
+                replay.sb.clone(),
+                &replay.arc,
+                MOS_OBJSET_ID,
+                TXG,
+                &replay.exec,
+            )
+            .expect("open the MOS (bonus check)");
+            let b = mos
+                .bonus(log_obj, &replay.arc, TXG, &replay.exec)
+                .expect("read the log bonus");
+            replay.sb = mos.close();
+            b
+        };
+        let phys = SpaceMapPhys::from_bytes(&bonus).expect("parse the log bonus");
+        assert_eq!(
+            phys.smp_length, 0,
+            "the neutralized log's body is emptied (smp_length == 0)"
+        );
+
+        // Re-import from the post-sync root: the (now empty) log is a no-op
+        // and the run (folded into the base maps at sync) stays allocated —
+        // applied exactly once, neither double-applied nor freed.
+        let reimport = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            replay.last_mos_root().expect("the post-sync root"),
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+            Some(test_zaps().top_zap),
+        )
+        .expect("re-import (post-sync)");
+        let rg = reimport.sb().c_space.as_ref().expect("a space allocator");
+        assert!(
+            rg.is_allocated(LOG_POS_A),
+            "the folded run stays allocated (applied exactly once, not freed)"
+        );
+        assert!(
+            rg.alloc_space() >= replay_alloc,
+            "the re-import is stable — no loss of the folded run"
+        );
     }
 
     // -- C props-ZAP load (C `dsl_dataset_hold_obj` property restore) ------
@@ -11063,6 +11950,7 @@ mod tests {
             new_root,
             BIG_VDEV,
             Some(ASHIFT),
+            None,
             None,
             None,
         )
@@ -11166,6 +12054,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("open_from_c_root");
         pool.restore_mos_offsets(root, TXG)
@@ -11257,6 +12146,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("re-import after the A→B sync");
         let names2: alloc::collections::BTreeSet<_> =
@@ -11324,6 +12214,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("open_from_c_root");
         pool.restore_mos_offsets(root, TXG)
@@ -11397,6 +12288,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("open_from_c_root");
         pool.restore_mos_offsets(root, TXG)
@@ -11435,6 +12327,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("re-import after the A→B sync");
         pool2
@@ -11518,6 +12411,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("open_from_c_root");
         pool.restore_mos_offsets(root, TXG)
@@ -11571,6 +12465,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("re-import after the A→B sync");
         pool2
@@ -11638,6 +12533,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("open_from_c_root");
         pool.restore_mos_offsets(root, TXG)
@@ -11970,6 +12866,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("open_from_c_root");
         pool.restore_mos_offsets(root, TXG)
@@ -12043,6 +12940,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("re-import after the free");
         pool2
@@ -12117,6 +13015,7 @@ mod tests {
             Some(ASHIFT),
             None,
             Some(ms_array),
+            None,
         )
         .expect("re-import after the destroy");
         pool3
@@ -12182,6 +13081,7 @@ mod tests {
             Some(ASHIFT),
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(err, Error::PoolNotFound);
@@ -12208,8 +13108,18 @@ mod tests {
             )
             .expect("rewrite the root");
         let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-        let err = c_root_superblock(&arc(), &exec, TXG, bad_bp, VDEV, Some(ASHIFT), None, None)
-            .unwrap_err();
+        let err = c_root_superblock(
+            &arc(),
+            &exec,
+            TXG,
+            bad_bp,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err, Error::Corrupt);
     }
 
@@ -12366,9 +13276,18 @@ mod tests {
 
         // 4) The A→B import: the registry is keyed by the **flat** block id, so
         //    every interior's records land at their flat-addressed objids.
-        let (sb, _smos, _msa) =
-            c_root_superblock(&arc(), &exec, TXG, root_bp, VDEV, Some(ASHIFT), None, None)
-                .expect("the c root");
+        let (sb, _smos, _msa, _log_sm) = c_root_superblock(
+            &arc(),
+            &exec,
+            TXG,
+            root_bp,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            None,
+            None,
+        )
+        .expect("the c root");
         let got: alloc::collections::BTreeSet<u64> = sb
             .objset(MOS_OBJSET_ID)
             .expect("the MOS")
@@ -12410,6 +13329,7 @@ mod tests {
             BlkPtr::ZERO,
             VDEV,
             Some(ASHIFT),
+            None,
             None,
             None,
         )
@@ -12868,6 +13788,7 @@ mod tests {
             Some(ASHIFT),
             None,
             ms_array,
+            None,
         )
         .expect("reopen");
 
@@ -13434,6 +14355,7 @@ mod tests {
             Some(ASHIFT),
             None,
             ms_array,
+            None,
         )
         .expect("reopen the pool");
         pool.restore_mos_offsets(root, TXG)

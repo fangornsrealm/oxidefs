@@ -281,8 +281,9 @@ fn set_reservation_roundtrip() {
     make_dataset(dir);
 
     // `reservation` is the pool-space hold (C `dsl_dataset_set_reservation`):
-    // set is silent, the value renders C-style nicenum (`1M`), source
-    // `local` (unlike the raw-rendered `quota` Int — a deliberate divergence).
+    // set is silent, the value renders the literal (C `zfs get -p`) form —
+    // the same raw Int render as `quota` (all four are the C `ZPROP_IN64`
+    // family), source `local`.
     expect_success(
         &ofs(dir, &["set", "reservation=1m", "tank/data"]),
         &["set", "reservation=1m"],
@@ -293,7 +294,7 @@ fn set_reservation_roundtrip() {
             &["get", "-H", "-o", "value", "reservation", "tank/data"],
         ),
         &["get", "reservation"],
-        "1M\n",
+        "1048576\n",
     );
     expect_value(
         &ofs(
@@ -313,9 +314,10 @@ fn set_reservation_roundtrip() {
         "cannot set property for 'tank/data': size is greater than available space",
     );
 
-    // `none` releases the hold (value back to `none`, source stays `local`);
-    // a literal `0` is also accepted (C's quota-0 gate does not cover
-    // `reservation`) and renders `none`.
+    // `none` releases the hold (value back to raw `0`, source stays `local`
+    // — C's set-none writes a local 0 record); a literal `0` is also
+    // accepted (C's quota-0 gate does not cover `reservation`) and renders
+    // the same raw `0`.
     expect_success(
         &ofs(dir, &["set", "reservation=none", "tank/data"]),
         &["set", "reservation=none"],
@@ -326,7 +328,7 @@ fn set_reservation_roundtrip() {
             &["get", "-H", "-o", "value", "reservation", "tank/data"],
         ),
         &["get", "reservation"],
-        "none\n",
+        "0\n",
     );
     expect_value(
         &ofs(
@@ -346,7 +348,7 @@ fn set_reservation_roundtrip() {
             &["get", "-H", "-o", "value", "reservation", "tank/data"],
         ),
         &["get", "reservation"],
-        "none\n",
+        "0\n",
     );
 
     // Bad numeric value → the C `zfs set` wording (rc 255).
@@ -449,9 +451,8 @@ fn set_refquota_roundtrip() {
 
     // `refquota` is the dataset's referenced-space budget (C `zfs set
     // refquota=` → `dsl_dataset_set_refquota`): a *separate store* from
-    // `quota` (C `dsl_dir_set_quota`), C-style `none`/nicenum render (like
-    // `reservation`, unlike the raw-rendered `quota` — the deliberate
-    // divergence the `quota` record already carries).
+    // `quota` (C `dsl_dir_set_quota`), but the same literal (C `zfs get -p`)
+    // Int render as `quota` (all four are the C `ZPROP_IN64` family).
     expect_success(
         &ofs(dir, &["set", "refquota=1G", "tank/data"]),
         &["set", "refquota=1G"],
@@ -459,7 +460,7 @@ fn set_refquota_roundtrip() {
     expect_value(
         &ofs(dir, &["get", "-H", "-o", "value", "refquota", "tank/data"]),
         &["get", "refquota"],
-        "1G\n",
+        "1073741824\n",
     );
     expect_value(
         &ofs(dir, &["get", "-H", "-o", "source", "refquota", "tank/data"]),
@@ -492,8 +493,9 @@ fn set_refquota_roundtrip() {
         "cannot set property for 'tank/data': bad numeric value 'abc'",
     );
 
-    // `none` clears it: the record carries 0 (rendered `none`) and the
-    // source stays `local` (C-probed: the set-none writes a local 0 record).
+    // `none` clears it: the record carries 0 (rendered raw `0`, the
+    // `quota=none` sibling's pin) and the source stays `local` (C-probed:
+    // the set-none writes a local 0 record).
     expect_success(
         &ofs(dir, &["set", "refquota=none", "tank/data"]),
         &["set", "refquota=none"],
@@ -501,7 +503,7 @@ fn set_refquota_roundtrip() {
     expect_value(
         &ofs(dir, &["get", "-H", "-o", "value", "refquota", "tank/data"]),
         &["get", "refquota"],
-        "none\n",
+        "0\n",
     );
     expect_value(
         &ofs(dir, &["get", "-H", "-o", "source", "refquota", "tank/data"]),
@@ -569,8 +571,8 @@ fn set_refreservation_roundtrip() {
 
     // `refreservation` is the dataset's referenced-space pool hold (C `zfs
     // set refreservation=` → `dsl_dataset_set_refreservation`): the sibling
-    // of `reservation` (the directory reservation), C-style `none`/nicenum
-    // render, and the same space-available ENOSPC set-gate.
+    // of `reservation` (the directory reservation), the same literal (C
+    // `zfs get -p`) Int render, and the same space-available ENOSPC set-gate.
     expect_success(
         &ofs(dir, &["set", "refreservation=1m", "tank/data"]),
         &["set", "refreservation=1m"],
@@ -581,7 +583,7 @@ fn set_refreservation_roundtrip() {
             &["get", "-H", "-o", "value", "refreservation", "tank/data"],
         ),
         &["get", "refreservation"],
-        "1M\n",
+        "1048576\n",
     );
     expect_value(
         &ofs(
@@ -601,7 +603,7 @@ fn set_refreservation_roundtrip() {
         "cannot set property for 'tank/data': size is greater than available space",
     );
 
-    // `none` releases the hold (value back to `none`, source stays `local`).
+    // `none` releases the hold (value back to raw `0`, source stays `local`).
     expect_success(
         &ofs(dir, &["set", "refreservation=none", "tank/data"]),
         &["set", "refreservation=none"],
@@ -612,7 +614,7 @@ fn set_refreservation_roundtrip() {
             &["get", "-H", "-o", "value", "refreservation", "tank/data"],
         ),
         &["get", "refreservation"],
-        "none\n",
+        "0\n",
     );
     expect_value(
         &ofs(
@@ -624,7 +626,7 @@ fn set_refreservation_roundtrip() {
     );
 
     // A literal `0` is accepted (C's quota-0 gate does not cover
-    // `refreservation`) and renders `none`.
+    // `refreservation`) and renders the same raw `0`.
     expect_success(
         &ofs(dir, &["set", "refreservation=0", "tank/data"]),
         &["set", "refreservation=0"],
@@ -635,7 +637,7 @@ fn set_refreservation_roundtrip() {
             &["get", "-H", "-o", "value", "refreservation", "tank/data"],
         ),
         &["get", "refreservation"],
-        "none\n",
+        "0\n",
     );
 
     // Bad numeric value → the C `zfs set` wording (rc 255).

@@ -274,10 +274,10 @@ fn revert_local_value() {
 
     // `inherit compression` clears the local value → it reverts to the default.
     expect_ok(dir, &["inherit", "compression", "tank/data"]);
-    assert_eq!(get_value(dir, "compression", "tank/data"), "off");
+    assert_eq!(get_value(dir, "compression", "tank/data"), "on");
     assert_eq!(get_source(dir, "compression", "tank/data"), "default");
     // The child (which had inherited lz4) now resolves to the default too.
-    assert_eq!(get_value(dir, "compression", "tank/data/deep"), "off");
+    assert_eq!(get_value(dir, "compression", "tank/data/deep"), "on");
     assert_eq!(get_source(dir, "compression", "tank/data/deep"), "default");
 }
 
@@ -333,7 +333,7 @@ fn missing_dataset_still_runs_others() {
         String::from_utf8_lossy(&out.stderr),
         "cannot open 'tank/nope': dataset does not exist\n"
     );
-    assert_eq!(get_value(dir, "compression", "tank/data"), "off");
+    assert_eq!(get_value(dir, "compression", "tank/data"), "on");
     assert_eq!(get_source(dir, "compression", "tank/data"), "default");
 }
 
@@ -352,9 +352,9 @@ fn recursive_reverts_subtree() {
 
     // Recursively clear `compression` across tank/data + tank/data/deep.
     expect_ok(dir, &["inherit", "-r", "compression", "tank/data"]);
-    assert_eq!(get_value(dir, "compression", "tank/data"), "off");
+    assert_eq!(get_value(dir, "compression", "tank/data"), "on");
     assert_eq!(get_source(dir, "compression", "tank/data"), "default");
-    assert_eq!(get_value(dir, "compression", "tank/data/deep"), "off");
+    assert_eq!(get_value(dir, "compression", "tank/data/deep"), "on");
     assert_eq!(get_source(dir, "compression", "tank/data/deep"), "default");
 }
 
