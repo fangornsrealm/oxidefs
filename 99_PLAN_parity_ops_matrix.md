@@ -40,7 +40,13 @@
   collapsed a *sparse* C dnode array — sparse leaves misregistered objects
   at the hole-filtered enumeration index (128→64, 256→96) instead of the
   true leaf index; `c_data_objset` now keeps the level-0 list dense,
-  matching `c_root_superblock`; regression test added); **O7–O12 tables:
+  matching `c_root_superblock`; regression test added); **O7 table ✅ (Phase 1 oracle + Phase 2 green bar PASS, 2026-10-23)**
+  (`tests/parity/ops/o7_write.md`, D1–D12: OX writes 3 file shapes → C
+  import/stat/ls/cat all byte-identical, legacy 264 B znode bonus C-readable
+  (layout-0), OX microZAP dirents C-readable, hole zero-fill OK, C atime COW
+  (incl. the `zfs_sa_upgrade` root-dir COW) survived, OX re-reads the
+  C-COW'd dnodes; D4 dir `dn_type` + `parent=0` + dirent type bits logged
+  as benign format deltas, D11/D12 accepted-class); **O8–O12 tables:
   ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
@@ -111,7 +117,19 @@
   Fix: keep the level-0 list **dense** (holes at their original index),
   matching the already-correct `c_root_superblock` MOS path; regression
   test `c_data_objset_registry_is_dense_over_sparse_leaves` pins it.
-  **O7–O12: not started.**
+  **O7 Phase 1 ✅ (oracle extraction, 2026-10-23)** — C's znode read path
+  for a legacy `DMU_OT_ZNODE` bonus pinned (`zfs_znode.c:59` → `sa.c:577/
+  780/205` → `zfs_znode_os.c:1056/514` → `zfs_sa.c:306/48`), fork
+  `znode_phys_t` offsets match OX `c_znode_bonus` exactly, `zn_gen ≠ 0`
+  hard requirement satisfied (`Txg::MINIMUM = 1`), highest-risk new cells
+  identified (dirent ZAP `fzap_lookup`, atime→`zfs_sa_upgrade` COW).
+  **O7 Phase 2 ✅ (green bar PASS, 2026-10-23)** — OX pool + 3 files (lz4
+  16 K plain / hole 128 K + 4 K tail / small 512 B regular-4K) → C import
+  rc=0 ONLINE, `ls`/`stat`/`cat` all green, reads byte-identical, C atime
+  COW in-place on the legacy znodes (root dir upgraded legacy→SA 168 B),
+  OX re-reads the C-COW'd dnodes OK, dmesg clean; new benign deltas logged
+  (files `parent=0` vs C's parent-zoid; dir `dn_type` 1 vs 20; dirent type
+  bits `DT_UNKNOWN`). **O8–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -530,6 +548,43 @@ done) and **Deferred** (after the core green bar).
 - **Layers:** L4 (block layout incl. `zfs set compression=lz4` on a C pool
   ⇒ OX must write lz4-compressed blocks for C to read — **P3 requirement**),
   L1 (OX write, C reads), L2 (C write on OX pool).
+- **Phase 1 ✅ (2026-10-23)** — `tests/parity/ops/o7_write.md`: D1–D12
+  clustered. C's znode read path for a legacy `DMU_OT_ZNODE` bonus pinned
+  (`zfs_znode.c:59-91` → `sa.c:577-578/780/205-207` → `zfs_znode_os.c:1056/
+  514` → `zfs_sa.c:306/48-71`); fork `znode_phys_t` (264 B) offsets match
+  OX `c_znode_bonus` exactly; `zn_gen ≠ 0` hard requirement satisfied
+  (`Txg::MINIMUM = 1`); highest-risk new cells identified (OX microZAP
+  dirent lookup via C `fzap_lookup`; C atime write → `zfs_sa_upgrade`
+  legacy→SA COW). D4 dir `dn_type` (OX 1 vs C 20) + D9 dirent type bits +
+  new D4b `parent=0` = benign format deltas; D11 space accounting + D12 ZIL
+  = accepted-class / out of bar scope.
+- **Phase 2 ✅ (2026-10-23) — GREEN BAR PASS.** OX pool `ctest2`
+  (`scratch/parity/o7/{a,b}.img`, `OFS_ROOT=scratch/parity/o7/oxroot`) +
+  3 files mirroring the O6 shapes: `lz4file` (16 K, 4 plain 4 K blocks),
+  `holefile` (135168: 128 K head hole + 4 K tail at blk 32), `smallfile`
+  (512 B, a regular 4 K block where C's own write would BPE). C side
+  (dmesg clean, 2 = baseline DRM false positives):
+  | cell | result |
+  |------|--------|
+  | `zpool import -f -d scratch/parity/o7 ctest2` | ✅ rc=0, ONLINE, no data errors |
+  | `zfs list` + mount | ✅ REFER 0B, auto-mounted at /ctest2 |
+  | `ls` (D5: first C read of an OX dirent microZAP) | ✅ 3 entries, zoids 37/38/39 |
+  | `stat` ×3 (D1/D3/D10) | ✅ sizes 16384/135168/512, mode 0644, uid/gid 0, links 1 |
+  | `cat lz4file` (D7: C reads OX plain 4 K blocks) | ✅ byte-identical |
+  | `cat holefile` (D8: hole zero-fill + tail) | ✅ byte-identical (128 K zeros + 4 K tail) |
+  | `cat smallfile` (D6: regular block, no BPE) | ✅ byte-identical |
+  | `dd` past-EOF on `holefile` (D8) | ✅ clean EOF at exactly 135168, no over-read |
+  | re-read ×3 after the C atime COW | ✅ byte-identical (COW'd dnodes still valid) |
+  Forensics (`zdb -dddd`): all 3 file znodes still **264 B legacy**
+  (`ZFS znode`) with C's atime written **in place** (files kept legacy);
+  the **root-dir znode was upgraded legacy→SA (168 B)** by C — the
+  `zfs_sa_upgrade` COW path fired and produced a structurally valid dnode
+  (zdb parses, C re-reads, OX re-reads). SA attr registration (22 attrs)
+  = the fork `zfs_attr_table` exactly. **No OX-side fixes needed.** Logged
+  benign deltas: files `parent=0` (C writes the parent zoid), dir `dn_type`
+  1 vs 20, dirent type bits `DT_UNKNOWN`; `zdb` space-map refcount note
+  (accounting class, D11).
+- **Next:** O8 sync (txg engine).
 
 ### O8 sync (txg engine) — Core
 
