@@ -21,9 +21,11 @@
   pinned with `file:line`, and the 22 L1 DELTAs clustered D1–D8 with status.
   **O2 table ✅** (`scratch/parity/ops/o2_zpool_import.md`, D1–D10, L3
   15/15); **O3 table ✅** (`scratch/parity/ops/o3_status_get.md`, D1–D6, all
-  three read cells byte-identical); **O4 table ✅ Phase 1**
-  (`scratch/parity/ops/o4_zfs_create.md`, D1–D8, oracle + deltas pinned;
-  Phase 2 code work pending); **O5–O12 tables: ❌ not started.** Feature + tunable inventories
+  three read cells byte-identical); **O4 table ✅ (Phase 1 + Phase 2 closure,
+  2026-10-23)**
+  (`scratch/parity/ops/o4_zfs_create.md`, D1–D8, oracle + deltas pinned,
+  D2/D3/D7 closed in `ea0d5c7c`, D6 accepted-MVP, D4 ALLOCATION class);
+  **O5–O12 tables: ❌ not started (O5 extraction starting).** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
   `com.klarasystems:*`) inventory is ❌ not started.
@@ -46,10 +48,17 @@
   `$ORIGIN` import bug closed (derived from the `$ORIGIN` dir per
   `dsl_pool.c:288`, not the root's snapshot chain — the root row was being
   overwritten where origin dsobj == root dsobj); D5 `zfs get` dataset
-  open-gap tracked as a follow-up op). **O4 Phase 1 ✅** (oracle + D1–D8 delta surface pinned: D1/D5/D8/D4
-  already ✅; open = D2 `ds_creation_time`, D3 fsid/guid, D6 fs/ss-count +
-  delegation, D7 L0 prop-default table [largest]; L2 gate already PASSES).
-  **O5–O12: not started.**
+  open-gap tracked as a follow-up op). **O4 ✅ COMPLETE (Phase 2,
+  2026-10-23)** (D2 `ds_creation_time` wall-clock, D3 fsid/guid
+  independence, D7 L0 prop-default table [85-entry C-enum-order registry,
+  Klara `on`/`on` defaults] closed in `ea0d5c7c`; D6 accepted for the MVP;
+  D4 ALLOCATION class (99.06). Green bar 2026-10-23: L2 `o1_ox` + `o1_ds`
+  PASS (C imports the OX pool, `zfs create ctest2/dtest` rc=0, dmesg
+  clean), L4 workspace green, L5 `zfs get all` 81 rows / **70
+  byte-identical** to the C golden (11 ALLOCATION/VOLATILE, 99.06);
+  `matrix.sh` restore fixed to the fork's `zpool import -d <scan-dir>`
+  syntax, control pool re-imported ONLINE).
+  **O5 (open/mount): Phase 1 extraction starting; O6–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -300,22 +309,40 @@ done) and **Deferred** (after the core green bar).
   single largest pin surface: atime, normalization, recordsize, dnodesize,
   compression, checksum, caches, logbias, xattr, casesensitivity, …), L4,
   L1, L2 (this is the op that oopsed/hung — run last, crash-safe), L3.
-- **Status (2026-10-21): Phase 1 (oracle extraction) ✅.** decision table
-  `scratch/parity/ops/o4_zfs_create.md` (D1–D8). C's `zfs create` sequence
-  pinned (`dsl_dataset_create_sync` `dsl_dataset.c:1315`,
+- **Status (2026-10-23): ✅ COMPLETE (Phase 1 oracle + Phase 2 closure).**
+  decision table `scratch/parity/ops/o4_zfs_create.md` (D1–D8). C's
+  `zfs create` sequence pinned (`dsl_dataset_create_sync` `dsl_dataset.c:1315`,
   `dsl_dataset_create_sync_dd` `:1177`, `dsl_dir_create_sync`
   `dsl_dir.c:952`), including the Klaras **$ORIGIN clone model** (a fresh fs
   is a clone of the pool origin snap) and the **lazy data-objset** (created on
-  first open, `dmu_objset.c:706`/`:1096`, NOT at `zfs create`). Already
-  ✅: D1 dir object set, D5 data-objset lazy timing, D8 mountpoint default +
-  empty props, D4 deadlist seed-BPOBJ (accepted — C tolerates it). **Open for
-  Phase 2:** D2 `ds_creation_time` (OX 0 vs C wall-clock), D3
-  `ds_fsid_guid`/`ds_guid` (OX equal vs C independent), D6 fs/ss-count +
-  delegation perms (scope), D7 **L0 prop-default table** (~33 C settable
-  props absent from OX `KNOWN_PROPS` — the largest surface). L2 gate
-  (`zfs create ctest2/dtest`) already PASSES in C (the `o1_ds` `dbuf_write`
-  fix holds). Phase 2 = code fixes + L2/L3/L4 green bar (the dedicated oops
-  session).
+  first open, `dmu_objset.c:706`/`:1096`, NOT at `zfs create`).
+  **Closed (Phase 2, `ea0d5c7c`, 2026-10-23):** D2 `ds_creation_time`
+  (pool `TimeSource` wall-clock seconds: `set_now` → `creation_clock`, C
+  `dsl_dataset.c:1208`; pins `parity_o4_d2_*` at bonus offset 48); D3
+  `ds_fsid_guid`/`ds_guid` independent (56-bit `UNIQUE_MASK` splitmix64
+  `fsid_from_guid` + independent guid, C `dsl_dataset.c:1202-1204`; pin
+  `parity_o4_d3_*` at offsets 104/112); D7 **L0 prop-default table** —
+  `KNOWN_PROPS` rewritten to the 85-entry C `ZPROP_*`-enum-order registry
+  (verified flags/defaults/types against the live oracle), `all` expansion
+  hidden + type-mask filtered (filesystem dataset = 81 rows), `readonly`
+  gate in `validate_set`, derived renames (`referenced` /
+  `usedbysnapshots` / `usedbyrefreservation` / `usedbychildren`), Klara
+  `compression on` / `checksum on` defaults (not upstream `off`/
+  `fletcher4`). **Accepted (pinned):** D6 fs/ss-count + delegation (MVP;
+  deferred to O9/O12), D4 deadlist seed-BPOBJ (ALLOCATION class, 99.06).
+  **Already ✅:** D1 dir object set, D5 data-objset lazy timing, D8
+  mountpoint default + empty props.
+  **Green bar (2026-10-23, live C):** L2 `o1_ox` + `o1_ds` PASS (C imports
+  the OX pool, `zfs create ctest2/dtest` rc=0, `ctest2/dtest 24K 22.9M 24K`,
+  dmesg clean — the `o1_ds` `dbuf_write` fix holds post-D7); L4 workspace
+  suite green (all `test result: ok`, 0 failed); L5 `zfs get all` on a
+  fresh OX `dtest` = 81 rows, **70/81 byte-identical** to the C golden
+  (11 ALLOCATION/VOLATILE only: `creation`, `used`, `available`,
+  `referenced`, `createtxg`, `guid`, `usedbydataset`, `objsetid`,
+  `written`, `logicalused`, `logicalreferenced` — the 99.06 do-not-chase
+  class). `matrix.sh` `restore_ctl_pool` fixed to the fork's `zpool import
+  -f -d <scan-dir> <name>` syntax (control pool re-imported ONLINE).
+  **O4 COMPLETE — next op: O5 (open/mount) Phase 1 oracle extraction.**
 
 ### O5 open / mount — Core
 
