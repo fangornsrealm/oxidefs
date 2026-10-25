@@ -56,7 +56,11 @@
   **D11 post-sync C-reads-OX = ✅ green bar PASS** — the C→OX→C A→B round-trip: ring
   advanced 22→24 (not regressed), C re-import ONLINE / no-data-errors / dmesg clean,
   `cfile` (C) + `oxf` (OX) both byte-identical; benign space-accounting anomaly
-  `o8pool USED=16.0E` logged (O12 domain)). **O9–O12 tables:
+  `o8pool USED=16.0E` logged (O12 domain)). **O9 table ✅** (`tests/parity/ops/o9_properties.md`,
+  D1–D5: L5 get-parity ✅ green bar PASS — 81/81 rows byte-identical, single delta the
+  VALUE-column width (D1 RENDERING, 99.06); L2 set-on-OX 🔴 CRASH A→B — `ofs set` on a
+  C-imported pool panics in the `metaslab_array` body write (D2, do-not-blind-fix);
+  D3 hidden/type-visible ✅ / D5 JSON ✅). **O10–O12 tables:
   ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
@@ -151,7 +155,17 @@
   dmesg clean (911→911), C selects OX's `ub_rootbp` (ub_txg 24), `cfile` (C-written) +
   `oxf` (OX-written) both byte-identical; benign space-accounting anomaly
   `o8pool USED=16.0E`/`AVAIL=0B` logged (O12 domain, no data impact).
-  **O9–O12: not started.**
+  **O9 ✅ (decision table + green bar, 2026-10-25)** — L5 get-parity surface ✅ green
+  bar PASS (81/81 property rows byte-identical between C `zfs get all` and OX
+  `ofs get all`; single delta the VALUE-column width, D1 RENDERING do-not-chase
+  99.06); L2 set-on-OX 🔴 **CRASH A→B** (`ofs set` on a C-imported pool panics at
+  `dmu/dnode.rs:124` in the `metaslab_array` body write during the full pool sync —
+  the in-place `sync_block` branch copies an all-zero-offset C-view slot → empty
+  replica list; B→A works; D2, **do-not-blind-fix**, deep C-view/import root cause
+  = separate debugging task). D3 hidden/type-visible ✅ (81 = 85 − 2 hidden − 2
+  no-`FS`); D5 JSON ✅; D4 set/inherit 🔍 blocked by D2. Prior
+  `mos_copies()==0` / "bonus-write-path" hypotheses **disproved** (see
+  `tests/parity/ops/o9_properties.md` §3). **O10–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -652,6 +666,26 @@ done) and **Deferred** (after the core green bar).
 - **Layers:** L0 (enumerate the **entire `dsl_prop_t` table** with
   defaults), L4 (per-prop pins), L1 (bonus bytes), L5 (`zfs get -p all`
   byte parity), L2 (set on OX pool; get on C pool).
+- **Status (2026-10-25):** decision table `tests/parity/ops/o9_properties.md`
+  (D1–D5). **Phase 1 ✅** — C's property get/set path pinned `file:line`
+  (`zfs_do_get`/`get_callback` fetch-fail-skip / `zfs_expand_proplist` +
+  `zprop_width` width rule / `zfs_do_set`→`zfs_prop_set`→`zcp_set`→
+  `dsl_prop_set_sync_impl`), OX `KNOWN_PROPS` (85) + `get_properties_impl` +
+  `prop_set`/`prop_inherit` surface code-verified. D3 hidden/type-visible ✅
+  PARITY (C 81 rows = OX 85 − 2 `hidden` − 2 no-`FS`); D5 JSON ✅ PARITY;
+  D1 VALUE-column width ⚠️ RENDERING do-not-chase (99.06) — C inflates the
+  VALUE column by the longest property **name** (`zprop_width`) vs OX's
+  value-driven width, 0/81 rows differ semantically. **Phase 2 (green bar):
+  L5 get-parity ✅ PASS (81/81 byte-identical); L2 set-on-OX 🔴 CRASH A→B** —
+  `ofs set atime=off` on a C-imported pool panics at `dmu/dnode.rs:124`
+  (`arc_write_replicas`, "at least one replica offset is required") in the
+  `metaslab_array`/space-map body write during the full pool sync (the in-place
+  `sync_block` branch reuses an all-zero-offset C-view slot); B→A works
+  (rc=0, `atime=off`, `local`). D2 is a genuine **un-deferred** correctness
+  gap and a C-view-specific defect — **reported, root-caused, NOT blindly
+  fixed** (deep cause = the C-view import of the `metaslab_array` dnode, a
+  separate debugging task). Prior `mos_copies()==0` / bonus-write-path
+  hypotheses disproved (§3). **O9 PARTIALLY GREEN (L5 ✅ / L2 🔴).**
 
 ### O10 `zfs destroy` — Core
 
