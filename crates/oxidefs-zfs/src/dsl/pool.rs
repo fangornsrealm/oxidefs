@@ -96,11 +96,22 @@ use super::abi::{
 use super::dataset::{DslDataset, DSL_DATASET_SPACE};
 use super::feature::{POOL_FEATURES, POOL_FEATURE_ENABLED_TXG};
 use super::prop::{
-    prop_desc, DslPropKind, DslPropSource, DslPropValue, DslProps, HAS_RECVD, INHERIT_SUFFIX,
-    RECVD_SUFFIX,
+    prop_desc, DslPropKind, DslPropSource, DslPropValue, DslProps, PropZapSource, HAS_RECVD,
+    INHERIT_SUFFIX, IUV_SUFFIX, RECVD_SUFFIX,
 };
 use super::synctask::SyncJob;
 use super::userhold::{busy_message, user_hold_check};
+
+/// C `zap_remove` with the ENOENT tolerance of
+/// `dsl_prop_set_sync_impl` (C's `ASSERT(err == 0 || err == ENOENT)`
+/// on every removal in the switch).
+fn zap_remove_tolerant(zap: &mut Zap, io: &ZapIo<DslExecutor>, name: &[u8]) -> OxideResult<()> {
+    match zap.remove(name, io) {
+        Ok(()) => Ok(()),
+        Err(Error::NotFound) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────────
 // Layout constants
@@ -780,9 +791,11 @@ impl DslPool {
         // offset 0 as the "no replica" sentinel, so the allocator must never
         // hand asize 0 back out as a live ditto slot — a replica at offset 0
         // is silently dropped by `arc_write_replicas` (a 2-DVA blkptr where
-        // C's reads `nv_dva == 3`) and its reservation leaks. A C pool's front
-        // unit is allocated (C allocates from asize 0 up), so the front hole
-        // is C-shaped, not a divergence.
+        // C's reads `nv_dva == 3`) and its reservation leaks. On this B→A path
+        // the group is freshly all-free, so the first allocation is exactly
+        // the front unit. (A C pool imported on the A→B path may instead leave
+        // unit 0 *free* — the O9 D2 pool did — so `c_root_superblock` performs
+        // the same reservation there once the decoded space map is installed.)
         let front = group.alloc(1 << ashift).ok_or(Error::NoSpaceLeft)?;
         debug_assert_eq!(front, 0, "the front unit is the first allocation");
         // The per-metaslab bookkeeping arrays (K9 item 4) are sized to the
@@ -3726,6 +3739,124 @@ impl DslPool {
         let r = f(&mut zap, &io)?;
         self.sb = zap.close();
         Ok(r)
+    }
+
+    /// C `dsl_prop_set_sync_impl` (dsl_prop.c:726) — the props-ZAP half of a
+    /// property write: apply `source` to the dataset's props ZAP. C keeps
+    /// the property values **only** in this ZAP (the dataset dnode bonus
+    /// carries only the ZAP id — `dd_props_zapobj` for a head,
+    /// `ds_props_obj` for a snapshot), so without this write a fresh open
+    /// re-reads every property at its default (the O9 D2 persistence gap).
+    ///
+    /// The ZAP object is the head's `dd_props_zapobj` (C
+    /// `dsl_dir_phys(dd)->dd_props_zapobj`), a snapshot's `ds_props_obj`
+    /// (C `dsl_dataset_phys(ds)->ds_props_obj`; the MVP detects a snapshot
+    /// by name — C's `ds_is_snapshot`). C's `zapobj == 0` early return: no
+    /// props ZAP → nothing to write (C would `zap_create` one for a
+    /// snapshot — the MVP skips the create; C's
+    /// `zfs_valid_proplist` gates non-user props off snapshots anyway).
+    ///
+    /// Per-source effects (C `dsl_prop_set_sync_impl`'s switch, the
+    /// non-`$iuv` branches — C's two `$iuv` specials,
+    /// `snapdir=disabled` and `redundant_metadata=some|none`, ride the
+    /// generic branch in the MVP, whose `Str` value model has no index
+    /// table, a documented divergence):
+    ///
+    /// - **LOCAL** — `zap_remove(<name>$inherit)` (C tolerates ENOENT),
+    ///   `zap_update(<name>, value)` (a registry integer as the 8-byte
+    ///   little-endian value; a string value as C's NUL-terminated
+    ///   `intsz=1` sequence, `dsl_props_set_sync_impl`'s
+    ///   `intsz=1, numints=strlen+1`), then C `dsl_prop_set_iuv`'s generic
+    ///   branch (`zap_remove(<name>$iuv)`, ENOENT tolerated);
+    /// - **INHERITED** — `zap_remove(<name>)` + `zap_remove(<name>$iuv)`
+    ///   (ENOENT tolerated), and — once the dataset has received properties
+    ///   (C `dsl_prop_get_int_ds(ds, ZPROP_HAS_RECVD)`) — the
+    ///   explicit-inherit marker `<name>$inherit` (C writes a throwaway 0);
+    /// - **NONE** — `zap_remove(<name>)` + `zap_remove(<name>$inherit)`
+    ///   (ENOENT tolerated).
+    ///
+    /// The write dirties the MOS (ZAP blocks / dnode array) — the
+    /// C-visible MOS is re-packed at the next sync (K4, `mos_dirty`).
+    ///
+    /// An OLD-layout pool is a no-op (its properties live inline in the
+    /// dataset's block 0, which the caller's [`Self::write_dataset`]
+    /// persists).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - [`Error::Internal`] — `Local` without a value;
+    /// - the mapped ZAP error.
+    pub fn write_prop_zap(
+        &mut self,
+        dsobj: u64,
+        name: &str,
+        source: PropZapSource,
+        value: Option<DslPropValue>,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        if self.layout != DslLayout::New {
+            return Ok(());
+        }
+        let (zapobj, hasrecvd) = {
+            let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            let zapobj = if ds.name.contains('@') {
+                // A snapshot (the C `ds_is_snapshot` proxy; C stores its
+                // props in `ds_props_obj`, not the dir's ZAP).
+                ds.ds.ds_props_obj
+            } else {
+                ds.dd.dd_props_zapobj
+            };
+            (zapobj, ds.props.hasrecvd())
+        };
+        // C: "If we are removing objects from a non-existent ZAP just
+        // return" (the snapshot `zap_create` is the MVP gap above).
+        if zapobj == 0 {
+            return Ok(());
+        }
+        match source {
+            PropZapSource::Local => {
+                let value = value.ok_or(Error::Internal)?;
+                self.with_zap(txg, zapobj, |zap, io| {
+                    let inherit = format!("{name}{INHERIT_SUFFIX}");
+                    zap_remove_tolerant(zap, io, inherit.as_bytes())?;
+                    match value {
+                        DslPropValue::Int(v) => zap.update(name.as_bytes(), v, io),
+                        DslPropValue::Str(s) => {
+                            // C `dsl_props_set_sync_impl`'s string branch:
+                            // `intsz=1, numints=strlen+1` (NUL-terminated).
+                            let mut bytes = s.into_bytes();
+                            bytes.push(0);
+                            zap.update_raw(name.as_bytes(), &bytes, 1, bytes.len() as u64, io)
+                        }
+                    }?;
+                    let iuv = format!("{name}{IUV_SUFFIX}");
+                    zap_remove_tolerant(zap, io, iuv.as_bytes())
+                })?
+            }
+            PropZapSource::Inherited => {
+                self.with_zap(txg, zapobj, |zap, io| {
+                    zap_remove_tolerant(zap, io, name.as_bytes())?;
+                    let iuv = format!("{name}{IUV_SUFFIX}");
+                    zap_remove_tolerant(zap, io, iuv.as_bytes())?;
+                    if hasrecvd {
+                        // C: the explicit-inherit marker (a throwaway 0).
+                        let inherit = format!("{name}{INHERIT_SUFFIX}");
+                        return zap.update(inherit.as_bytes(), 0, io);
+                    }
+                    Ok(())
+                })?
+            }
+            PropZapSource::None => self.with_zap(txg, zapobj, |zap, io| {
+                zap_remove_tolerant(zap, io, name.as_bytes())?;
+                let inherit = format!("{name}{INHERIT_SUFFIX}");
+                zap_remove_tolerant(zap, io, inherit.as_bytes())
+            })?,
+        };
+        // The ZAP write dirtied the MOS (dnode array / blocks): refresh the
+        // C-visible MOS at the next sync (K4).
+        self.mos_dirty = true;
+        Ok(())
     }
 
     /// The dsobj for `name`, if registered (C `dsl_dataset_name_search`
@@ -7139,7 +7270,7 @@ fn c_root_superblock(
         "P07AB_CRS space-map section: metaslab_array={metaslab_array:?} vdev_size={vdev_size} ms_shift={ms_shift} ashift_hint={ashift_hint:?} objects={}",
         sb.objsets.len()
     );
-    let (group, space_map_objs) = match metaslab_array {
+    let (group, space_map_objs, ashift) = match metaslab_array {
         Some(array_obj) => {
             let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec).map_err(|e| {
                 crate::p07ab!("P07AB_CRS Objset::open failed: {e:?}");
@@ -7211,7 +7342,7 @@ fn c_root_superblock(
             })?;
             let space_map_objs: Vec<Option<u64>> =
                 entries.iter().map(|&e| (e != 0).then_some(e)).collect();
-            (group, space_map_objs)
+            (group, space_map_objs, ashift)
         }
         None => {
             let ashift = ashift_hint
@@ -7219,7 +7350,7 @@ fn c_root_superblock(
                 .unwrap_or(ASHIFT_MIN);
             let group = MetaslabGroup::from_geometry(None, ashift, ms_shift, 0, vdev_size)?;
             let count = group.metaslab_count() as usize;
-            (group, vec![None; count])
+            (group, vec![None; count], ashift)
         }
     };
 
@@ -7395,6 +7526,24 @@ fn c_root_superblock(
             crate::p07ab!("P07AB_CRS replay_log_spacemaps failed: {e:?}");
             e
         })?;
+    // Reserve the pool's front unit (asize 0) permanently — the A→B import
+    // half of the invariant `create_with_config` establishes on the B→A path:
+    // OX's replica arrays (`[u64; 3]`, `mos_root_off`, `mos_array_offs`) use
+    // offset 0 as the "no replica" sentinel, so the allocator must never hand
+    // asize 0 back out as a live ditto slot (a replica at offset 0 is silently
+    // dropped by `arc_write_replicas`). C's decoded space map may leave unit 0
+    // free (a C-allocated-then-freed front unit — the O9 D2 pool) or already
+    // allocated; reserving it here guarantees offset 0 stays allocated either
+    // way. But only when it is **not** already allocated: `Metaslab::alloc`
+    // hands out the lowest free unit, so when unit 0 is already claimed (the
+    // B\u2192A-synced case \u2014 the pool's own space map has it) an unconditional
+    // alloc would grab the *next* unit and double-charge one, drifting the
+    // group counters against a re-import. When unit 0 is free it returns
+    // exactly offset 0. Placed after the log-spacemap replay so it is the last
+    // word on unit 0.
+    if !group.is_allocated(0) {
+        group.alloc(1 << ashift).ok_or(Error::NoSpaceLeft)?;
+    }
     sb.set_c_space(Arc::new(group));
     Ok((sb, space_map_objs, metaslab_array, log_sm_objs))
 }
@@ -7628,6 +7777,14 @@ fn c_props_zap_entry(props: &mut DslProps, name: &str, value: &[u8]) -> OxideRes
         props.insert_record(name, DslPropValue::Int(0), DslPropSource::Inherited);
         return Ok(());
     }
+    if name.strip_suffix(IUV_SUFFIX).is_some() {
+        // C `dsl_prop_set_iuv`'s fallback slot (old-ZFS compatibility): the
+        // base entry carries the readable value (for C's two specials,
+        // the default — the MVP's `Str` model has no index table to decode
+        // the parked value, a documented divergence). Skip the phantom
+        // record so it does not pollute the map.
+        return Ok(());
+    }
     let (base, source) = match name.strip_suffix(RECVD_SUFFIX) {
         Some(base) => (base, DslPropSource::Received),
         None => (name, DslPropSource::Local),
@@ -7639,9 +7796,10 @@ fn c_props_zap_entry(props: &mut DslProps, name: &str, value: &[u8]) -> OxideRes
 
 /// A C props-ZAP value for property `base`: a registry integer property
 /// keeps its 8-byte little-endian value, and so does an unknown 8-byte
-/// value (C's integer properties outside the MVP registry — `canmount`,
-/// `atime`, … — are stored as 8-byte integers); everything else is the raw
-/// byte string.
+/// value (C's index-type properties outside the MVP registry are stored as
+/// 8-byte integers); everything else is the raw byte string, with C's
+/// NUL terminator (C's string `zap_update` is `intsz=1, numints=strlen+1`)\
+/// stripped — it is not part of the value (C reads it as a C string).
 fn c_props_zap_value(base: &str, value: &[u8]) -> OxideResult<DslPropValue> {
     let is_int = match prop_desc(base) {
         Some(d) if d.kind == DslPropKind::Int => true,
@@ -7652,9 +7810,11 @@ fn c_props_zap_value(base: &str, value: &[u8]) -> OxideResult<DslPropValue> {
         let b: [u8; 8] = value.try_into().map_err(|_| Error::Corrupt)?;
         return Ok(DslPropValue::Int(u64::from_le_bytes(b)));
     }
-    String::from_utf8(value.to_vec())
-        .map(DslPropValue::Str)
-        .map_err(|_| Error::Corrupt)
+    let s = String::from_utf8(value.to_vec()).map_err(|_| Error::Corrupt)?;
+    // C's NUL terminator is not part of the value (C reads it as a C string);
+    // our own writes carry it too (the same `intsz=1, numints=strlen+1` shape).
+    let trimmed = s.strip_suffix('\0').unwrap_or(s.as_str());
+    Ok(DslPropValue::Str(trimmed.to_string()))
 }
 
 /// Load a dataset's C props ZAP into [`DslProps`] (the C

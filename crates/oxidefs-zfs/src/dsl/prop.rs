@@ -1081,6 +1081,11 @@ pub const RECVD_SUFFIX: &str = "$recvd";
 /// C `ZPROP_INHERIT_SUFFIX` — the suffix of the explicit-inherit marker
 /// record (`<name>$inherit`); its presence blocks the received fallback.
 pub const INHERIT_SUFFIX: &str = "$inherit";
+/// C `ZPROP_IUV_SUFFIX` — the suffix of the "Ignore Unknown Values"
+/// fallback record (`<name>$iuv`): C's `dsl_prop_set_iuv` parks a newer
+/// value there (writing the property's *default* under the base name) so
+/// older ZFS versions fall back to the default they understand.
+pub const IUV_SUFFIX: &str = "$iuv";
 /// C `ZPROP_HAS_RECVD` — the sentinel record marking that the dataset has
 /// received properties (C `SPA_VERSION_RECVD_PROPS` and later).
 pub const HAS_RECVD: &str = "$hasrecvd";
@@ -1576,13 +1581,35 @@ fn validate_inherit(name: &str) -> OxideResult<()> {
     Ok(())
 }
 
+/// The props-ZAP write source (C `dsl_prop_set_sync_impl`'s
+/// `zprop_source_t` argument, dsl_prop.c:726, in the three forms that reach
+/// the ZAP): `zfs set` (C `ZPROP_SRC_LOCAL`), `zfs inherit`
+/// (C `ZPROP_SRC_INHERITED`), and `zfs inherit -S` (C `ZPROP_SRC_NONE`,
+/// the revert-to-received form).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropZapSource {
+    /// C `ZPROP_SRC_LOCAL` — `zfs set <prop>=<value>` (the value is the
+    /// record written under `<prop>`).
+    Local,
+    /// C `ZPROP_SRC_INHERITED` — `zfs inherit <prop>` (no value; the local
+    /// record is dropped, the explicit-inherit marker installed when the
+    /// dataset has received properties).
+    Inherited,
+    /// C `ZPROP_SRC_NONE` — `zfs inherit -S <prop>` (no value; the local
+    /// record and the explicit-inherit marker are both dropped, so the
+    /// received value, if any, is effective again).
+    None,
+}
+
 /// `zfs set <prop>=<value> <ds>` — set a stored property locally on the
 /// dataset `dsobj` (C `dsl_prop_set`, dsl_prop.c — the `zfs set` write path).
 ///
 /// Runs as a sync task (C `dsl_sync_task`): the check phase validates the
 /// property exists, is non-derived, and carries a value of the registry's
-/// type (the [`DslProps::set`] gates); the sync phase applies it and persists
-/// the dataset.
+/// type (the [`DslProps::set`] gates); the sync phase applies it, writes the
+/// record to the props ZAP (C `dsl_prop_set_sync_impl`'s `ZPROP_SRC_LOCAL`
+/// half — the ZAP is the persistence seam; the dnode bonus carries only the
+/// ZAP id), and persists the dataset record.
 ///
 /// # Errors
 ///
@@ -1609,8 +1636,11 @@ pub fn prop_set(
             pool.dataset_mut(dsobj)
                 .expect("dataset exists (checked)")
                 .props
-                .set(&name, value)
+                .set(&name, value.clone())
                 .expect("validated in the check phase");
+            // C `dsl_prop_set_sync_impl`'s ZAP half — without it the in-memory
+            // change is lost on reopen (the O9 D2 persistence gap).
+            pool.write_prop_zap(dsobj, &name, PropZapSource::Local, Some(value), txg)?;
             pool.write_dataset(dsobj, txg)
         },
         (name.to_string(), value),
@@ -1627,7 +1657,9 @@ pub fn prop_set(
 ///
 /// Runs as a sync task like [`prop_set`]: the check phase validates the
 /// dataset exists and the property is a known non-derived one; the sync phase
-/// applies the [`DslProps::inherit`] effect and persists the dataset.
+/// applies the [`DslProps::inherit`] effect, writes C
+/// `dsl_prop_set_sync_impl`'s `ZPROP_SRC_INHERITED` ZAP half, and persists
+/// the dataset record.
 ///
 /// # Errors
 ///
@@ -1648,6 +1680,8 @@ pub fn prop_inherit(pool: &mut DslPool, dsobj: u64, name: &str, txg: Txg) -> Oxi
                 .props
                 .inherit(&name)
                 .expect("validated in the check phase");
+            // C `dsl_prop_set_sync_impl`'s `ZPROP_SRC_INHERITED` ZAP half.
+            pool.write_prop_zap(dsobj, &name, PropZapSource::Inherited, None, txg)?;
             pool.write_dataset(dsobj, txg)
         },
         name,
@@ -1662,7 +1696,9 @@ pub fn prop_inherit(pool: &mut DslPool, dsobj: u64, name: &str, txg: Txg) -> Oxi
 ///
 /// Runs as a sync task like [`prop_set`]: the check phase validates the
 /// dataset exists and the property is a known non-derived one; the sync phase
-/// applies the [`DslProps::inherit_received`] effect and persists the dataset.
+/// applies the [`DslProps::inherit_received`] effect, writes C
+/// `dsl_prop_set_sync_impl`'s `ZPROP_SRC_NONE` ZAP half, and persists the
+/// dataset record.
 ///
 /// # Errors
 ///
@@ -1688,6 +1724,8 @@ pub fn prop_inherit_received(
                 .props
                 .inherit_received(&name)
                 .expect("validated in the check phase");
+            // C `dsl_prop_set_sync_impl`'s `ZPROP_SRC_NONE` ZAP half.
+            pool.write_prop_zap(dsobj, &name, PropZapSource::None, None, txg)?;
             pool.write_dataset(dsobj, txg)
         },
         name,
@@ -1752,6 +1790,14 @@ pub fn prop_set_reservation(
                 .props
                 .set("reservation", DslPropValue::Int(value))
                 .expect("validated in the check phase");
+            // C `dsl_prop_set_sync_impl`'s ZAP half (the value record).
+            pool.write_prop_zap(
+                dsobj,
+                "reservation",
+                PropZapSource::Local,
+                Some(DslPropValue::Int(value)),
+                txg,
+            )?;
             // C `dsl_dir_set_reservation_sync_impl`: mirror the hold into
             // `dd_reserved` and roll the delta up into the parent (C
             // `dsl_dir_diduse_space_impl`, class `DD_USED_CHILD_RSRV`).
@@ -1840,6 +1886,14 @@ pub fn prop_set_refreservation(
                 .props
                 .set("refreservation", DslPropValue::Int(value))
                 .expect("validated in the check phase");
+            // C `dsl_prop_set_sync_impl`'s ZAP half (the value record).
+            pool.write_prop_zap(
+                dsobj,
+                "refreservation",
+                PropZapSource::Local,
+                Some(DslPropValue::Int(value)),
+                txg,
+            )?;
             // C `dsl_dataset_set_refreservation_sync_impl`: roll the delta
             // into the dataset's own dir used (`DD_USED_REFRSRV`),
             // propagating up the chain (C `dsl_dir_diduse_space_impl`).
