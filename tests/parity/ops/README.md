@@ -7,10 +7,15 @@ working document.
 
 ## Anatomy of a table (`oN_*.md`)
 
-1. **§0 — C's authoritative path.** The C (Klaras fork) code chain for the
-   op, pinned `file:line` against the C sources in `/home/alexander/zfs`
-   (the fork's `include/sys/*.h` are authoritative — its enum values and
-   ZAP shapes differ from upstream OpenZFS).
+1. **§0 — C's authoritative path.** The C code chain for the op, pinned
+   `file:line` against the **official OpenZFS 2.4.4 tree in the project
+   directory (`zfs-2.4.4/`)** — the oracle for all parity ops (corrected
+   2026-10-26). The git-HEAD Klaras/Delphix fork at `/home/alexander/zfs`
+   is **historic reference only** (some Rust code was written against it);
+   for the destroy path (O10) it was verified byte-identical to 2.4.4 on
+   every relevant file (`diff` = 0 lines), so fork-era pins remain valid.
+   Do not assume fork headers differ from 2.4.4 — verify with `diff`
+   before citing a divergence.
 2. **§1 — OX's current state.** The Rust sites that implement the same
    surface, code-verified, with `file:line`.
 3. **§2 — DELTA clusters (D1–Dn).** Every difference between C and OX,
@@ -37,11 +42,15 @@ working document.
 - When a bar passes, §4 is rewritten as **DONE** with the results table,
   any root cause + fix + regression test found during the bar, and §5's
   roll-up moves to the Phase 2 state. (See `o6_read.md` for the pattern.)
-- Prioritize the fork's headers over upstream OpenZFS memory. Notable
-  divergences used across the tables: `compression 15 = LZ4`, checksum
-  `7 = FLETCHER4` (re-numbered `zio_checksum_t`), microZAP `ZBT_* =
-  (1<<63)|n`, the 35-bit `ZAP_MAGIC`, embedded-blkptr LSIZE in 25 bits
-  (bytes, +1 bias).
+- Prioritize the **official 2.4.4 headers** (`zfs-2.4.4/include/`,
+  `zfs-2.4.4/module/`) over upstream OpenZFS memory; the fork
+  (`/home/alexander/zfs`) is historic reference only, and its
+  `include/sys/*.h` matched 2.4.4 on every file compared so far — verify
+  any claimed fork divergence with `diff` before citing it. Notable
+  2.4.4-specific encodings used across the tables: `compression 15 = LZ4`,
+  checksum `7 = FLETCHER4` (re-numbered `zio_checksum_t`), microZAP
+  `ZBT_* = (1<<63)|n`, the 35-bit `ZAP_MAGIC`, embedded-blkptr LSIZE in
+  25 bits (bytes, +1 bias).
 
 ## Incident records
 

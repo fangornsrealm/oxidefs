@@ -2658,9 +2658,10 @@ impl ZplMount {
 /// - [`Error::Corrupt`] / the mapped ZIO error — a bad data-objset root or
 ///   a read failure.
 pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMount> {
-    // The pool name is the dataset name's first segment (`tank/data` →
-    // `tank`); a slashless name is treated as its own (registered) pool.
-    let pool_name = name.rsplit_once('/').map(|(head, _)| head).unwrap_or(name);
+    // The pool name is the dataset name's first segment (`tank/data/child`
+    // → `tank`) — `split_once` on the FIRST slash; a slashless name is
+    // treated as its own (registered) pool.
+    let pool_name = name.split_once('/').map(|(head, _)| head).unwrap_or(name);
     let mut pool = SpaPool::open(root, pool_name)?;
     let dsobj = pool
         .spa
@@ -2678,9 +2679,10 @@ pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMo
 /// or a pool that is not registered) — the ZPL data plane then accounts
 /// nothing beyond its own vdev.
 fn zpl_space_sink(root: &Path, name: &str, txg: Txg) -> Option<KernelArc<dyn SpaceSink>> {
-    // The pool name is the dataset name's parent segment (`tank/data` →
-    // `tank`); a slashless dataset name is its own (unregistered) pool.
-    let pool_name = name.rsplit_once('/').map(|(head, _)| head).unwrap_or(name);
+    // The pool name is the dataset name's first segment (`tank/data/child`
+    // → `tank`) — `split_once` on the FIRST slash; a slashless dataset
+    // name is its own (unregistered) pool.
+    let pool_name = name.split_once('/').map(|(head, _)| head).unwrap_or(name);
     let pool = Pool::open(root, pool_name, txg).ok()?;
     let dsobj = pool.dataset_dsobj(name).ok()?;
     // The kernel `Arc` has no stable `CoerceUnsized`, so the concrete sink
@@ -5076,6 +5078,44 @@ mod tests {
             Error::NotFound,
             "obj 2 is absent on a C dataset"
         );
+    }
+
+    /// O10 L4 regression: a depth-3 dataset (`tank/data/child`) must
+    /// resolve its pool name from the **first** segment (`tank`). The
+    /// prior `rsplit_once` read the last-segment split (`tank/data`) as
+    /// the pool and surfaced a spurious `PoolNotFound` (CLI: `cannot open
+    /// 'tank/data/child': no such pool`) — and `zpl_space_sink` silently
+    /// dropped the space accounting for such datasets.
+    #[test]
+    fn zpl_mount_in_pool_resolves_the_first_segment_for_depth_three() {
+        let root = temp_root("eng_zpl_depth3");
+        let root = root.path();
+        let dev = root.join("tank.vdev");
+        {
+            let f = fs::File::create(&dev).expect("create the vdev file");
+            f.set_len(64 << 20).expect("size the vdev");
+        }
+        SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+        {
+            let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+            pool.spa
+                .create_dataset("data", &crate::spa_engine::RealTime)
+                .expect("create data");
+            pool.spa
+                .create_dataset("data/child", &crate::spa_engine::RealTime)
+                .expect("create data/child");
+            pool.sync().expect("commit the datasets");
+        }
+        // The depth-3 name opens against pool `tank` (not `tank/data`).
+        let mount = zpl_mount_in_pool(root, "tank/data/child", TXG)
+            .expect("mount the depth-3 dataset in pool");
+        let st = mount.getattr(mount.root(), TXG).expect("stat the root");
+        assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
+        // And the depth-2 name still resolves `tank` (unchanged behavior).
+        let mount =
+            zpl_mount_in_pool(root, "tank/data", TXG).expect("mount the depth-2 dataset in pool");
+        let st = mount.getattr(mount.root(), TXG).expect("stat the root");
+        assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
     }
 
     /// D5 — `AnyPool::open` dispatch: an engine pool + SPA pools in one root.

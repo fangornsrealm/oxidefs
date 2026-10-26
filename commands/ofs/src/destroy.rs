@@ -25,7 +25,11 @@ pub fn run(
     let payload = serde_json::json!({
         "name": name,
         "recursive": recursive,
-        "force": force || recursive,
+        // D1 (O10): C's `-f` is a client-side force-unmount only — the
+        // kernel call is `lzc_destroy(name)` (libzfs_dataset.c:3880) and
+        // `zfs_destroy(zhp, defer)` never receives force
+        // (zfs_main.c:1519-1520). It does NOT imply recursive.
+        "force": force,
         // D16: the fuse/dispatch path keeps its pre-`-d` behavior; the flag
         // is recorded for the payload consumer.
         "defer": defer,
@@ -66,7 +70,7 @@ pub fn run(
             let res =
                 oxidefs_server::spa_engine::SpaPool::open(&root, pool_name).and_then(|mut pool| {
                     pool.spa
-                        .destroy_dataset(name, recursive || force, defer)
+                        .destroy_dataset(name, recursive, defer)
                         .and_then(|_| {
                             // Commit the reclamation (K4): the txg sync
                             // re-packs the C-visible MOS (dropping the
@@ -131,7 +135,12 @@ pub fn run(
                     if clones.is_empty() {
                         continue;
                     }
-                    if recursive || force {
+                    if recursive {
+                        // D1 (O10): C's `-f` does not bypass the
+                        // dependent-clone gate (`zfs destroy head@snap -f`
+                        // still refuses — the gate is in
+                        // `zfs_check_snap_cb`'s collection, client-side,
+                        // keyed on `-r` alone).
                         clones.sort();
                         for c in &clones {
                             if let Err(e) = pool.destroy_dataset(c, Txg::MINIMUM, true, false) {
@@ -192,7 +201,10 @@ pub fn run(
                 std::process::exit(1);
             }
         };
-        if let Err(e) = pool.destroy_dataset(name, Txg::MINIMUM, recursive || force, false) {
+        // D1 (O10): `-f` is a no-op at the engine (C's force-unmount is
+        // client-side; the children gate is unconditional in
+        // `dsl_destroy_head_check_impl`, expected_holds = 0).
+        if let Err(e) = pool.destroy_dataset(name, Txg::MINIMUM, recursive, false) {
             // Distinguish the refusal causes with the OpenZFS wording (C
             // `zfs destroy`): the pool root reads "operation does not apply
             // to pools" (EPERM); a live hold reads "dataset is busy" (EBUSY);
@@ -251,10 +263,7 @@ pub fn run(
         println!("{}", serde_json::to_string_pretty(&desc)?);
     } else {
         println!("{name} will be destroyed");
-        println!(
-            "  recursive: {}",
-            if recursive || force { "yes" } else { "no" }
-        );
+        println!("  recursive: {}", if recursive { "yes" } else { "no" });
         println!("  force:     {}", if force { "yes" } else { "no" });
         println!(
             "  command:   {} (0x{:06x})",

@@ -60,7 +60,12 @@
   D1–D5: L5 get-parity ✅ green bar PASS — 81/81 rows byte-identical, single delta the
   VALUE-column width (D1 RENDERING, 99.06); L2 set-on-OX 🔴 CRASH A→B — `ofs set` on a
   C-imported pool panics in the `metaslab_array` body write (D2, do-not-blind-fix);
-  D3 hidden/type-visible ✅ / D5 JSON ✅). **O10–O12 tables:
+  D3 hidden/type-visible ✅ / D5 JSON ✅). **O10 table ✅ (Phase 1 +
+  Phase 2, 2026-10-26)** (`tests/parity/ops/o10_destroy.md` — L4 bar ✅
+  99.06-classified residuals; L2 ❌ CRITICAL pre-fix kernel PANIC + L3 ❌
+  CRITICAL pre-fix on-disk corruption captured; D1 `-f` + D9 clone
+  bookkeeping FIXED with regression tests; depth-3 `rsplit_once`→`split_once`
+  fixed; L2/L3 re-verify post-reboot). **O11–O12 tables:
   ❌ not started.** Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
@@ -165,7 +170,12 @@
   = separate debugging task). D3 hidden/type-visible ✅ (81 = 85 − 2 hidden − 2
   no-`FS`); D5 JSON ✅; D4 set/inherit 🔍 blocked by D2. Prior
   `mos_copies()==0` / "bonus-write-path" hypotheses **disproved** (see
-  `tests/parity/ops/o9_properties.md` §3). **O10–O12: not started.**
+  `tests/parity/ops/o9_properties.md` §3). **O10 ✅ (Phase 2,
+  2026-10-26):** L4 space-reclamation bar PASS; L2 pre-fix kernel PANIC
+  (the D9 root cause — pool-origin clone bookkeeping, now fixed +
+  regression-tested), L3 pre-fix on-disk corruption (evidence kept);
+  D1 `-f` fixed; depth-3 pool-name resolution fixed; 1273/1273 + 146/146
+  + 123/123 suites green. **O11–O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -688,6 +698,20 @@ done) and **Deferred** (after the core green bar).
   hypotheses disproved (§3). **O9 PARTIALLY GREEN (L5 ✅ / L2 🔴).**
 
 ### O10 `zfs destroy` — Core
+
+**STATUS (2026-10-26): ✅ table complete (Phase 1 + Phase 2)** —
+`tests/parity/ops/o10_destroy.md`. L4 (space-reclamation byte-parity)
+✅ PASS (99.06-classified residuals). L2 (C destroys OX) ❌ CRITICAL
+pre-fix kernel PANIC in C's `zap_remove_int(dd_clones)` VERIFY0 (the D9
+root cause — OX omitted pool-origin clone bookkeeping; **fixed**:
+create/destroy now keep the origin snap's `ds_num_children` + both
+clone ZAPs, C `dsl_dataset.c:1256-1285` / `dsl_destroy.c:1050-1101`,
+regression-tested; re-verify post-reboot). L3 (OX destroys C) ❌
+CRITICAL pre-fix: inconsistent OX name-lookup + on-disk MOS corruption
+(`l3c` left as evidence). D1 `-f` (client-side force-unmount only) FIXED.
+Collateral: depth-3 pool-name `rsplit_once`→`split_once` fix + test.
+Suites: `oxidefs-zfs` 1273/1273, `oxidefs-server` 146/146, `ofs`
+123/123; release CLI rebuilt.
 
 - **C path:** `dsl_dataset_destroy` (`dsl_destroy.c`: deadlist
   (`dsl_deadlist.c` bplist), object frees, dir space reclaim, MOS record
