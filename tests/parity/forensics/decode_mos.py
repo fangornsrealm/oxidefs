@@ -615,7 +615,12 @@ def decode_data_objset(spa, ds_bp, label):
     return dict(root=root, meta=c, objmap=byobj)
 
 
-def decode(img, path='?'):
+def decode(img, path='?', txg=None, label=None):
+    """Decode the MOS at the best ub, or at a specific ub slot.
+
+    txg:    select only slots with this txg (highest wins if several)
+    label:  select only slots on the label at this offset (0, 0x3c0000, ...)
+    """
     spa = Spa(img)
     best, perlabel = spa.scan_ub()
     print(f'== {path} ({len(img)} bytes) ==')
@@ -625,6 +630,18 @@ def decode(img, path='?'):
     if best is None:
         print('  NO VALID UBERBLOCK')
         return None
+    if txg is not None or label is not None:
+        cands = []
+        for b, slots in perlabel:
+            if label is not None and b != label:
+                continue
+            for t, k, off, ub in slots:
+                if txg is None or t == txg:
+                    cands.append((t, k, off, ub, b))
+        if not cands:
+            print(f'  no ub slot matches txg={txg} label={label}')
+            return None
+        best = max(cands)
     txg, k, off, ub, lb = best
     print(f'  best ub: txg={txg} label@{lb:#x} slot {k} (off {off:#x})')
     bp = bp_decode(ub[40:40 + 128])

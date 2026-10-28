@@ -475,13 +475,32 @@ pub struct DslPool {
     name: String,
     /// The root dataset's dsobj (C: the pool's root `dsl_dataset_t`).
     root_dsobj: u64,
-    /// The pool's `$ORIGIN` origin datasets (the head + the origin snap) —
-    /// C's own pools carry their `ds_bp` **HOLE** (empty datasets: a C
-    /// `zfs create` copies the HOLE into the new dataset and allocates a
-    /// fresh data objset of its own, C `dmu_objset.c:1074`), so the sync's
-    /// hole-filling sweep must never wire them (O1: wiring them made a C
-    /// `zfs create` COW the origin's OX-written chain and oops in
-    /// `dbuf_write`, `module/zfs/dbuf.c:5411`).
+    /// The pool's D5-protocol datasets: the `$ORIGIN` origin pair (the head +
+    /// the origin snap) plus — at import — every record carrying a live
+    /// `ds_next_clones_obj` ZAP (a C-parity clone origin, `open_impl`). Two
+    /// consumers:
+    ///
+    /// - **the O1 hole-filling exemption**: C's own pools carry the `$ORIGIN`
+    ///   pair's `ds_bp` **HOLE** (empty datasets: a C `zfs create` copies the
+    ///   HOLE into the new dataset and allocates a fresh data objset of its
+    ///   own, C `dmu_objset.c:1074`), so the sync's hole-filling sweep must
+    ///   never wire them (O1: wiring them made a C `zfs create` COW the
+    ///   origin's OX-written chain and oops in `dbuf_write`,
+    ///   `module/zfs/dbuf.c:5411`);
+    /// - **the D5/O13 clone-bookkeeping dispatch** (via
+    ///   [`Self::clone_bookkeeping_is_d5`] — this set **plus** any C
+    ///   snapshot, one with `ds_num_children != 0`): a D5 origin's clone
+    ///   set is its `ds_num_children` counter + `ds_next_clones_obj` /
+    ///   `dd_clones` ZAPs (the C protocol), not the O13 `dd_clones` count —
+    ///   see [`Self::destroy_clone_bookkeeping`] / [`Self::snap_clone_count`].
+    ///
+    /// The G6 `dd_clones` free in [`Self::free_dataset_new`] stays
+    /// set-gated (not the dispatch predicate): its candidate is the
+    /// destroyed dataset's own dir, whose `dd_clones` is a ZAP id only for a
+    /// D5 origin — an OX head's `dd_clones` is the O13 count and its
+    /// `ds_num_children` is the snapshot count, so the record-based half of
+    /// the predicate must not reach it (freeing a count as an object id is
+    /// a corruption).
     origin_datasets: BTreeSet<u64>,
     /// The datasets: `dsobj → dataset` (C `dp_map`).
     datasets: BTreeMap<u64, DslDataset>,
@@ -1891,6 +1910,34 @@ impl DslPool {
                             }
                         }
                     }
+                }
+            }
+            // C-parity clone origins beyond the `$ORIGIN` pair: every record
+            // carrying a live `ds_next_clones_obj` ZAP (C
+            // `dsl_dataset_create_sync_dd` allocates it on the first clone,
+            // dsl_dataset.c:1257-1264, and never frees it while the snapshot
+            // lives — the `l3x` pool's `data@o` record, `next_clones = 395`,
+            // among them). Such an origin uses the D5 protocol — the
+            // `ds_num_children` counter plus the `ds_next_clones_obj` /
+            // `dd_clones` ZAPs — not the O13 `dd_clones` count, so it must be
+            // registered: the clone destroy (`destroy_clone_bookkeeping`),
+            // the `snap_clone_count` gate, and the G6 `dd_clones` free all
+            // dispatch on [`Self::clone_bookkeeping_is_d5`] (this set **or**
+            // a `ds_num_children != 0` record — the latter half covers a C
+            // snapshot that has never carried a clone, both ZAP ids still 0)
+            // (C `dsl_destroy_head_sync_impl`, dsl_destroy.c:1049-1099 — a
+            // clone whose origin took the O13 path instead left the origin's
+            // count and both ZAP entries dangling, the
+            // `l3x_clone_destroy.sh` failure signature).
+            // The predicate here is the ZAP, not `ds_num_children`: an OX
+            // head counts its snapshots in `ds_num_children` (see
+            // [`Self::snapshot`]), which a count-based filter would
+            // mis-register in this set (the set also feeds the O1
+            // hole-filling exemption and the G6 free, where a head member is
+            // significant).
+            for (obj, d) in &datasets {
+                if d.ds.ds_next_clones_obj != 0 {
+                    origin_datasets.insert(*obj);
                 }
             }
         }
@@ -4127,18 +4174,6 @@ impl DslPool {
             .dataset(origin_snap)
             .map(|d| d.ds.ds_creation_txg)
             .unwrap_or(0);
-        // D5 (O10): the origin snap's clone-bookkeeping ZAPs — the
-        // `ds_next_clones_obj` (type 37) and the origin dir's `dd_clones`
-        // (type 52), both seeded by pool create and carried by C pool
-        // import from the durable records. C adds every clone's dsobj to
-        // BOTH (C `dsl_dataset_create_sync_dd`, dsl_dataset.c:1256-1285)
-        // and a C `zfs destroy` `zap_remove_int`s both (dsl_destroy.c:
-        // 1054-1100) — the dir-clones removal is VERIFY0'd, so a missing
-        // entry is a kernel PANIC (the O10 L2 `l2o` panic).
-        let (next_clones_zap, clones_zap) = self
-            .dataset(origin_snap)
-            .map(|o| (o.ds.ds_next_clones_obj, o.dd.dd_clones))
-            .unwrap_or((0, 0));
         let guid = self.next_guid();
         // C `dsl_dataset.c:1202-1204`: `ds_fsid_guid = unique_create()` (a
         // 56-bit id) and `ds_guid = random_get_pseudo_bytes(...)` are two
@@ -4280,18 +4315,23 @@ impl DslPool {
         // `dd_clones` ZAP (`zap_add_int` — hex key, dsobj value), plus the
         // origin snap's `ds_num_children++` (C `dsl_dataset.c:1266`). A C
         // `zfs destroy` of this dataset removes both entries and
-        // decrements the count (dsl_destroy.c:1050-1101).
-        if next_clones_zap != 0 {
+        // decrements the count (dsl_destroy.c:1050-1101). C lazily
+        // `zap_create`s each absent ZAP (an origin with zero clones has
+        // both ids 0) — the `dd_clones` removal on the C side is
+        // `VERIFY0`'d, so a missing ZAP is a kernel PANIC (the O10 L2
+        // `l2o` panic class).
+        if origin_snap != 0
+            && self.datasets.contains_key(&origin_snap)
+            && self.clone_bookkeeping_is_d5(origin_snap)
+        {
+            let (next_clones_zap, clones_zap) =
+                self.ensure_clone_bookkeeping_zaps(origin_snap, txg)?;
             self.with_zap(txg, next_clones_zap, |zap, io| {
                 zap.update(&zap_map_key(dsobj), dsobj, io)
             })?;
-        }
-        if clones_zap != 0 {
             self.with_zap(txg, clones_zap, |zap, io| {
                 zap.update(&zap_map_key(dsobj), dsobj, io)
             })?;
-        }
-        if origin_snap != 0 && self.datasets.contains_key(&origin_snap) {
             self.datasets
                 .get_mut(&origin_snap)
                 .expect("checked above")
@@ -4566,14 +4606,124 @@ impl DslPool {
         self.free_dataset(full_name, dsobj, txg)
     }
 
+    // -- D5/O13 clone-bookkeeping protocol dispatch -------------------------
+
+    /// Whether `origin_dsobj`'s clone bookkeeping uses the **D5**
+    /// (C-parity) protocol — the `ds_num_children` counter plus the
+    /// `ds_next_clones_obj` / `dd_clones` ZAPs — instead of the **O13**
+    /// `dd_clones` count (the sites: [`Self::snap_clone_count`],
+    /// [`Self::destroy_clone_bookkeeping`], the create-side half of
+    /// [`Self::clone_dataset_new`] / [`Self::create_dataset_new`]).
+    ///
+    /// A member of [`Self::origin_datasets`] (the `$ORIGIN` pair and the
+    /// imported snapshots carrying a `ds_next_clones_obj` ZAP) always does.
+    /// So does any record with `ds_num_children != 0`: the fork stamps
+    /// `ds_num_children = 1` on every snapshot it creates (the head counts
+    /// as its first child, C `dsl_dataset.c:1773`) and a fork snapshot's
+    /// `dd_clones` field is a `DSL_CLONES` ZAP id (type 52), never a count —
+    /// so a non-zero `ds_num_children` unambiguously marks the C protocol,
+    /// including an imported C snapshot that has never carried a clone
+    /// (both ZAP ids still 0 — its D5 bookkeeping must lazily create them,
+    /// C `dsl_dataset_create_sync_dd`). OX-native snapshots keep
+    /// `ds_num_children == 0` (their O13 clone count lives in `dd_clones`).
+    ///
+    /// **Callers must pass a snapshot dsobj** (a clone origin — the sites
+    /// above all do): an OX *head* counts its snapshots in
+    /// `ds_num_children` too, but a head is never a clone origin, so it
+    /// never reaches this predicate.
+    fn clone_bookkeeping_is_d5(&self, origin_dsobj: u64) -> bool {
+        self.origin_datasets.contains(&origin_dsobj)
+            || self
+                .datasets
+                .get(&origin_dsobj)
+                .is_some_and(|d| d.ds.ds_num_children != 0)
+    }
+
+    /// Ensure the origin snapshot's two clone-bookkeeping ZAPs exist, lazily
+    /// creating each absent one (C `dsl_dataset_create_sync_dd`,
+    /// dsl_dataset.c:1257-1274, `zap_create`s each on the first clone), and
+    /// return the two ids. The record's `ds_next_clones_obj` / `dd_clones`
+    /// fields are updated in memory; the caller persists them with
+    /// [`Self::write_dataset`] **after** seeding the entries — the record
+    /// referencing the ZAPs is the final write, so a crash before it leaves
+    /// C's pre-state (plus at most leaked ZAPs), never a record pointing at
+    /// a ZAP C cannot find.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `origin_dsobj`;
+    /// - the mapped ZIO error on a create/write failure.
+    fn ensure_clone_bookkeeping_zaps(
+        &mut self,
+        origin_dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<(u64, u64)> {
+        let mut next_clones_zap = self
+            .datasets
+            .get(&origin_dsobj)
+            .ok_or(Error::DatasetNotFound)?
+            .ds
+            .ds_next_clones_obj;
+        let mut clones_zap = self
+            .datasets
+            .get(&origin_dsobj)
+            .ok_or(Error::DatasetNotFound)?
+            .dd
+            .dd_clones;
+        if next_clones_zap != 0 && clones_zap != 0 {
+            return Ok((next_clones_zap, clones_zap));
+        }
+        {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            if next_clones_zap == 0 {
+                let z = mos.next_object();
+                mos.create_object(
+                    z,
+                    MOS_BLOCKSIZE,
+                    ot::NEXT_CLONES,
+                    ot::NONE,
+                    &[],
+                    txg,
+                    &self.exec,
+                )?;
+                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE), txg, &self.arc, &self.exec)?;
+                next_clones_zap = z;
+            }
+            if clones_zap == 0 {
+                let z = mos.next_object();
+                mos.create_object(
+                    z,
+                    MOS_BLOCKSIZE,
+                    ot::DSL_CLONES,
+                    ot::NONE,
+                    &[],
+                    txg,
+                    &self.exec,
+                )?;
+                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE), txg, &self.arc, &self.exec)?;
+                clones_zap = z;
+            }
+            self.sb = mos.close();
+        }
+        if let Some(snap) = self.datasets.get_mut(&origin_dsobj) {
+            snap.ds.ds_next_clones_obj = next_clones_zap;
+            snap.dd.dd_clones = clones_zap;
+        }
+        Ok((next_clones_zap, clones_zap))
+    }
+
     /// Count the live clones of an origin snapshot (protocol-dispatched —
     /// the OX read-side of C `dsl_dataset_phys(ds)->ds_num_children > 1`,
     /// the "has clones" test):
     ///
-    /// - **D5** (the pool's C-parity origin, `origin_datasets`): the
+    /// - **D5** (a C-parity origin — [`Self::clone_bookkeeping_is_d5`]: the
+    ///   `$ORIGIN` pair, any imported snapshot carrying a
+    ///   `ds_next_clones_obj` ZAP, or any C snapshot with
+    ///   `ds_num_children != 0`): the
     ///   `ds_next_clones_obj` ZAP's entry count (C `zap_count`; the ZAP is
     ///   lazily allocated, so a non-zero id with count 0 means the last
-    ///   clone's entry was already removed);
+    ///   clone's entry was already removed — and a zero id, a C snapshot
+    ///   with no clones, reads 0);
     /// - **O13** (an OX snapshot's clone counter): the `dd_clones` count
     ///   field.
     ///
@@ -4586,7 +4736,7 @@ impl DslPool {
                 .get(&snap_dsobj)
                 .ok_or(Error::DatasetNotFound)?;
             (
-                self.origin_datasets.contains(&snap_dsobj),
+                self.clone_bookkeeping_is_d5(snap_dsobj),
                 d.ds.ds_next_clones_obj,
                 d.dd.dd_clones,
             )
@@ -4606,7 +4756,8 @@ impl DslPool {
     /// `dsl_destroy_head_sync_impl`'s clone bookkeeping, dsl_destroy.c:1050-1101).
     /// Two protocols share this spot (the [`Self::origin_datasets`] dispatch):
     ///
-    /// - **D5** (the pool's C-parity origin): the origin snap's
+    /// - **D5** (a C-parity origin, [`Self::clone_bookkeeping_is_d5`]):
+    ///   the origin snap's
     ///   `ds_num_children--` plus a `zap_remove` from BOTH the origin snap's
     ///   `ds_next_clones_obj` ZAP and the origin dir's `dd_clones` ZAP (C
     ///   tolerates `ENOENT` on the removal — the upgrade path).
@@ -4625,7 +4776,7 @@ impl DslPool {
         if origin_snap_dsobj == 0 || !self.datasets.contains_key(&origin_snap_dsobj) {
             return Ok(());
         }
-        if self.origin_datasets.contains(&origin_snap_dsobj) {
+        if self.clone_bookkeeping_is_d5(origin_snap_dsobj) {
             let (next_clones_zap, clones_zap) = self
                 .datasets
                 .get(&origin_snap_dsobj)
@@ -5983,10 +6134,13 @@ impl DslPool {
     /// `EEXIST`: "already exists"), and the target's parent must exist (C
     /// `ENOENT`). The clone is a **record**, not data: the MVP lays down the
     /// clone's own object set (NEW layout) or block-0 record (OLD layout),
-    /// stamps `dd_origin_obj` = the snapshot's dsobj (the `origin` property),
-    /// links `ds_prev_snap_obj/txg` to the snapshot, and increments the
-    /// snapshot's `dd_clones` count (the [`Self::destroy_one_snap`] gate reads
-    /// it, so a cloned snapshot is `EBUSY`). C does **not** charge the head
+    /// stamp `dd_origin_obj` = the snapshot's dsobj (the `origin` property),
+    /// links `ds_prev_snap_obj/txg` to the snapshot, and books the clone on
+    /// the origin — protocol-dispatched ([`Self::origin_datasets`]): a
+    /// C-parity origin gets the D5 `ds_num_children++` + both clone
+    /// bookkeeping ZAP entries, an OX snapshot the `dd_clones` count (the
+    /// [`Self::destroy_one_snap`] gate reads it, so a cloned snapshot is
+    /// `EBUSY`). C does **not** charge the head
     /// on clone create (the live probe pinned `usedrefreserv == 0` — that
     /// breakdown slot is the `refreservation` property, not clone space).
     ///
@@ -6233,10 +6387,44 @@ impl DslPool {
         // `free_dataset` release).
         self.charge_creation(parent_dsobj, 0, txg)?;
 
-        // The origin snapshot gains a clone (C `origin.ds_num_children++` —
-        // the MVP's `dd_clones` count; the `destroy_one_snap` gate reads it,
-        // so a cloned snapshot is `EBUSY`).
-        if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
+        // The origin snapshot gains a clone. Protocol-dispatched on
+        // [`Self::clone_bookkeeping_is_d5`] (symmetric with
+        // [`Self::destroy_clone_bookkeeping`] and the D5 half of
+        // [`Self::create_dataset_new`], which this mirrors):
+        //
+        // - **D5** (a C-parity origin): the `ds_num_children++` plus the
+        //   clone's dsobj into BOTH the origin snap's `ds_next_clones_obj`
+        //   ZAP and the origin dir's `dd_clones` ZAP (C
+        //   `dsl_dataset_create_sync_dd`, dsl_dataset.c:1244-1285 — the
+        //   O13 count would land in the `dd_clones` ZAP-id field and
+        //   corrupt it, and a C `zfs destroy` of the clone would then trip
+        //   the `ASSERT(ds_num_children >= 2)` / `zap_count` invariants in
+        //   `dsl_dataset_remove_from_next_clones` and the unguarded
+        //   `VERIFY0(zap_remove_int(dd_clones))`, dsl_destroy.c:1096-1098);
+        // - **O13** (an OX snapshot): the `dd_clones` count (the
+        //   `destroy_one_snap` gate reads it, so a cloned snapshot is
+        //   `EBUSY`).
+        if self.clone_bookkeeping_is_d5(snap_dsobj) {
+            // C lazily `zap_create`s each absent bookkeeping ZAP before
+            // seeding (dsl_dataset.c:1257-1274) — an origin with zero
+            // clones has both ids 0, and a C `zfs destroy` of this clone
+            // would then trip the unguarded
+            // `VERIFY0(zap_remove_int(dd_clones))` (dsl_destroy.c:
+            // 1096-1098): a kernel PANIC. The record's new ZAP ids go
+            // durable in the `write_dataset` below (after the seeding),
+            // the final write.
+            let (next_clones_zap, clones_zap) =
+                self.ensure_clone_bookkeeping_zaps(snap_dsobj, txg)?;
+            self.with_zap(txg, next_clones_zap, |zap, io| {
+                zap.update(&zap_map_key(dsobj), dsobj, io)
+            })?;
+            self.with_zap(txg, clones_zap, |zap, io| {
+                zap.update(&zap_map_key(dsobj), dsobj, io)
+            })?;
+            if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
+                snap.ds.ds_num_children = snap.ds.ds_num_children.saturating_add(1);
+            }
+        } else if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
             snap.dd.dd_clones = snap.dd.dd_clones.saturating_add(1);
         }
         self.write_dataset(snap_dsobj, txg)?;
@@ -10816,7 +11004,15 @@ mod tests {
     /// `ds_num_children`; the destroy removes both entries and restores the
     /// count (C `dsl_destroy_head_sync_impl`, dsl_destroy.c:1050-1101 — the
     /// `dd_clones` removal is VERIFY0'd there, so a missing entry is the
-    /// kernel PANIC O10 L2 hit on `l2o`).
+    /// kernel PANIC O10 L2 hit on `l2o`). The second half pins the
+    /// `l3x_clone_destroy.sh` shape — the **standard snapshot-record model**
+    /// (the clone's origin is a regular C snapshot, `data@o`, not the
+    /// `$ORIGIN` snap): the import (reopen) must register every record
+    /// carrying a live `ds_next_clones_obj` ZAP as a D5 origin, so both the
+    /// destroy and the create bookkeeping take the D5 path there (the
+    /// pre-fix import registered only the `$ORIGIN` pair, and the destroy
+    /// took the O13 count-only path — leaving the origin's `ds_num_children`
+    /// and both ZAP entries dangling, exactly the `l3x` failure).
     #[test]
     fn clone_destroy_updates_origin_clone_bookkeeping_c_parity() {
         let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
@@ -10897,6 +11093,325 @@ mod tests {
                 "the clone entry is removed from the ZAP {zobj}"
             );
         }
+
+        // -- L3x: the standard snapshot-record model (clone → `data@o`) ----
+        //
+        // The C on-disk shape of the clone's origin (`data@o`) is simulated
+        // on the OX-built snapshot record: a C pool's `data@o` carries
+        // `ds_num_children = 1 (the head) + 1 (the clone)` and the two
+        // clone-bookkeeping ZAPs (type 37/52) naming the clone, where the
+        // OX O13 count (the `dd_clones` = 1 the clone create wrote above)
+        // does not live.
+        pool.create_dataset("data", TXG)
+            .expect("create the head data");
+        let head_dsobj = pool
+            .dataset_by_name("tank/data")
+            .expect("the head data")
+            .dsobj;
+        let snap_dsobj = pool
+            .snapshot("tank/data", "o", TXG)
+            .expect("the snapshot data@o");
+        pool.clone_dataset("tank/data@o", "tank/data/c", TXG)
+            .expect("the clone data/c");
+        let clone_dsobj = pool
+            .dataset_by_name("tank/data/c")
+            .expect("the clone data/c")
+            .dsobj;
+
+        // The two C clone-bookkeeping ZAPs (`DMU_OT_NEXT_CLONES` type 37,
+        // `DMU_OT_DSL_CLONES` type 52), each seeded with the clone's dsobj
+        // (C `zap_add_int`), + the record's D5 fields.
+        let (l3x_next, l3x_clones) = {
+            let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+                .expect("the MOS objset");
+            let l3x_next = mos.next_object();
+            let l3x_clones = mos.next_object();
+            mos.create_object(
+                l3x_next,
+                MOS_BLOCKSIZE,
+                ot::NEXT_CLONES,
+                ot::NONE,
+                &[],
+                TXG,
+                &pool.exec,
+            )
+            .expect("the next-clones ZAP");
+            mos.write(
+                l3x_next,
+                0,
+                zap_block0(MOS_BLOCKSIZE),
+                TXG,
+                &pool.arc,
+                &pool.exec,
+            )
+            .expect("the next-clones micro header");
+            mos.create_object(
+                l3x_clones,
+                MOS_BLOCKSIZE,
+                ot::DSL_CLONES,
+                ot::NONE,
+                &[],
+                TXG,
+                &pool.exec,
+            )
+            .expect("the dir-clones ZAP");
+            mos.write(
+                l3x_clones,
+                0,
+                zap_block0(MOS_BLOCKSIZE),
+                TXG,
+                &pool.arc,
+                &pool.exec,
+            )
+            .expect("the dir-clones micro header");
+            pool.sb = mos.close();
+            (l3x_next, l3x_clones)
+        };
+        for zobj in [l3x_next, l3x_clones] {
+            pool.with_zap(TXG, zobj, |zap, io| {
+                zap.update(&zap_map_key(clone_dsobj), clone_dsobj, io)
+            })
+            .expect("seed the clone entry");
+        }
+        {
+            let snap = pool.dataset_mut(snap_dsobj).expect("data@o");
+            snap.ds.ds_next_clones_obj = l3x_next;
+            snap.ds.ds_num_children = 2; // C: 1 (the head) + 1 (the clone)
+            snap.dd.dd_clones = l3x_clones;
+        }
+        pool.write_dataset(snap_dsobj, TXG)
+            .expect("persist the C shape of data@o");
+
+        // The import (`opool import` → the OX open): the reopen must
+        // register `data@o` as a D5 origin (its `ds_next_clones_obj` ZAP is
+        // live). The pre-fix open registered only the `$ORIGIN` pair, so
+        // the destroy below would have taken the O13 path and left all
+        // three dangling.
+        pool.sync(TXG).expect("sync before the import");
+        let ms_array = pool.metaslab_array_obj();
+        let l3x_root = pool
+            .last_mos_root()
+            .expect("the MOS root before the import");
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            TXG,
+            l3x_root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            ms_array,
+            None,
+        )
+        .expect("the import (the reopen)");
+        pool.restore_mos_offsets(l3x_root, TXG)
+            .expect("restore the C-MOS offsets");
+
+        // The `snap_clone_count` gate: a live clone → `EBUSY` (the D5
+        // ZAP-count read, not the O13 `dd_clones` count — which would have
+        // read the ZAP id as a count).
+        assert!(
+            matches!(
+                pool.destroy_one_snap(head_dsobj, "o", TXG, false),
+                Err(Error::TemporarilyUnavailable)
+            ),
+            "a cloned snapshot is EBUSY (the D5 clone count, not the O13)"
+        );
+
+        // THE L3 OP (`ofs destroy l3x/data/c`): the D5 bookkeeping on the
+        // `data@o` record — `ds_num_children--` plus both ZAP entries
+        // removed; the O13 path would have left all three (the
+        // `l3x_clone_destroy.sh` failure signature).
+        pool.destroy_dataset("tank/data/c", TXG, false, false)
+            .expect("destroy data/c");
+        {
+            let snap = pool.dataset(snap_dsobj).expect("data@o");
+            assert_eq!(
+                snap.ds.ds_num_children, 1,
+                "ds_num_children 1 (the head) + 0 clones — the D5 decrement"
+            );
+            assert_eq!(
+                snap.ds.ds_next_clones_obj, l3x_next,
+                "the next-clones ZAP id is untouched (not the O13 count)"
+            );
+            assert_eq!(
+                snap.dd.dd_clones, l3x_clones,
+                "the dir-clones ZAP id is untouched (not decremented as a count)"
+            );
+        }
+        for zobj in [l3x_next, l3x_clones] {
+            assert!(
+                matches!(
+                    pool.with_zap(TXG, zobj, |zap, io| zap
+                        .lookup(&zap_map_key(clone_dsobj), io)),
+                    Err(Error::NotFound)
+                ),
+                "the clone entry is removed from the ZAP {zobj}"
+            );
+        }
+
+        // The create-side dispatch: a clone from the now-registered
+        // C-parity origin takes the D5 bookkeeping (`ds_num_children++`
+        // + both ZAP entries), not the O13 count — which would have
+        // landed in the `dd_clones` ZAP-id field and corrupted it.
+        pool.clone_dataset("tank/data@o", "tank/data/c2", TXG)
+            .expect("clone data/c2");
+        let clone2_dsobj = pool.dataset_by_name("tank/data/c2").expect("data/c2").dsobj;
+        {
+            let snap = pool.dataset(snap_dsobj).expect("data@o");
+            assert_eq!(
+                snap.ds.ds_num_children, 2,
+                "the D5 create increments ds_num_children (not the dd_clones count)"
+            );
+            assert_eq!(
+                snap.dd.dd_clones, l3x_clones,
+                "the dir-clones ZAP id is intact (the O13 would have made it + 1)"
+            );
+        }
+        for zobj in [l3x_next, l3x_clones] {
+            assert_eq!(
+                pool.with_zap(TXG, zobj, |zap, io| zap
+                    .lookup(&zap_map_key(clone2_dsobj), io))
+                    .expect("the clone2 entry"),
+                clone2_dsobj,
+                "the clone2 dsobj is in the ZAP {zobj}"
+            );
+        }
+        // ...and the destroy restores it.
+        pool.destroy_dataset("tank/data/c2", TXG, false, false)
+            .expect("destroy data/c2");
+        assert_eq!(
+            pool.dataset(snap_dsobj).expect("data@o").ds.ds_num_children,
+            1,
+            "the D5 destroy restores ds_num_children"
+        );
+    }
+
+    /// D5 lazy ZAP creation (C `dsl_dataset_create_sync_dd`,
+    /// dsl_dataset.c:1257-1274): a C snapshot that has **never** carried a
+    /// clone — `ds_num_children = 1` (the head, C's first child), both
+    /// bookkeeping ZAP ids 0 — is a D5 origin by the record's protocol
+    /// ([`Self::clone_bookkeeping_is_d5`]: the fork's `dd_clones` field is
+    /// a ZAP id, never the O13 count — and it is not in
+    /// `origin_datasets`, which registers on the ZAP id). OX's clone
+    /// create must lazily `zap_create` BOTH ZAPs, seed the clone's dsobj
+    /// in each, and `ds_num_children++`; the clone's destroy then removes
+    /// both entries, restores the count, and leaves the (now empty) ZAP ids
+    /// intact for C to free at the snap's own destroy (dsl_destroy.c:
+    /// 555-560 next-clones, 870-871 dir-clones). Pre-fix, the clone create
+    /// took the O13 path (the snapshot was not registered), writing the
+    /// clone count into the origin's `dd_clones` ZAP-id field — a C
+    /// `zfs destroy` of that clone would then trip the unguarded
+    /// `VERIFY0(zap_remove_int(dd_clones))` (dsl_destroy.c:1096-1098): a
+    /// kernel PANIC (the O10 L2 `l2o` panic class).
+    #[test]
+    fn clone_bookkeeping_lazily_creates_the_origin_zaps_c_parity() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+
+        // The head + the fresh snapshot (the C `data` / `data@o` of
+        // `l3x_clone_destroy.sh`, before any clone exists).
+        pool.create_dataset("data", TXG)
+            .expect("create the head data");
+        let snap_dsobj = pool
+            .snapshot("tank/data", "o", TXG)
+            .expect("the snapshot data@o");
+
+        // The C shape of a never-cloned C snapshot: `ds_num_children = 1`
+        // (C counts the head as the snap's first child, dsl_dataset.c:1773),
+        // both ZAP ids still 0 (C lazily allocates them at the first clone).
+        {
+            let snap = pool.dataset_mut(snap_dsobj).expect("data@o");
+            snap.ds.ds_num_children = 1;
+        }
+        pool.write_dataset(snap_dsobj, TXG)
+            .expect("persist the C shape");
+
+        // THE L1 OP (OX clones from the C snapshot): the D5 path must
+        // lazily create both ZAPs (distinct ids), seed the clone's dsobj
+        // in each, and `ds_num_children++` — not the O13 `dd_clones` count
+        // (which would corrupt the ZAP-id field).
+        pool.clone_dataset("tank/data@o", "tank/data/c", TXG)
+            .expect("clone data/c");
+        let clone_dsobj = pool
+            .dataset_by_name("tank/data/c")
+            .expect("the clone data/c")
+            .dsobj;
+        let (next_clones, clones) = {
+            let snap = pool.dataset(snap_dsobj).expect("data@o");
+            (snap.ds.ds_next_clones_obj, snap.dd.dd_clones)
+        };
+        assert_ne!(
+            next_clones, 0,
+            "the next-clones ZAP (type 37) is lazily created (C dsl_dataset.c:1257-1264)"
+        );
+        assert_ne!(
+            clones, 0,
+            "the dir-clones ZAP (type 52) is lazily created (C dsl_dataset.c:1265-1274)"
+        );
+        assert_ne!(
+            next_clones, clones,
+            "the two bookkeeping ZAPs are distinct objects"
+        );
+        assert_eq!(
+            pool.dataset(snap_dsobj).expect("data@o").ds.ds_num_children,
+            2,
+            "ds_num_children = 1 (the head) + 1 (the clone)"
+        );
+        for zobj in [next_clones, clones] {
+            assert_eq!(
+                pool.with_zap(TXG, zobj, |zap, io| zap
+                    .lookup(&zap_map_key(clone_dsobj), io))
+                    .expect("the clone entry"),
+                clone_dsobj,
+                "the clone's dsobj is seeded in the ZAP {zobj}"
+            );
+        }
+
+        // The gate reads the D5 ZAP count (not the O13 — which would have
+        // read the ZAP id as a count): one live clone.
+        assert_eq!(
+            pool.snap_clone_count(snap_dsobj, TXG)
+                .expect("the clone count"),
+            1,
+            "one live clone (the D5 ZAP count)"
+        );
+
+        // THE L3 OP (the clone's destroy): both entries removed, the count
+        // restored, the ZAP ids intact (C frees them at the snap's own
+        // destroy — dsl_destroy.c:555-560, 870-871).
+        pool.destroy_dataset("tank/data/c", TXG, false, false)
+            .expect("destroy data/c");
+        {
+            let snap = pool.dataset(snap_dsobj).expect("data@o");
+            assert_eq!(
+                snap.ds.ds_num_children, 1,
+                "ds_num_children restored (the D5 decrement, not the O13 count)"
+            );
+            assert_eq!(
+                snap.ds.ds_next_clones_obj, next_clones,
+                "the next-clones ZAP id survives the clone destroy"
+            );
+            assert_eq!(
+                snap.dd.dd_clones, clones,
+                "the dir-clones ZAP id survives the clone destroy"
+            );
+        }
+        for zobj in [next_clones, clones] {
+            assert_eq!(
+                pool.with_zap(TXG, zobj, |zap, io| zap.count(io))
+                    .expect("the count"),
+                0,
+                "the ZAP {zobj} is empty after the clone destroy"
+            );
+        }
+        assert_eq!(
+            pool.snap_clone_count(snap_dsobj, TXG)
+                .expect("the clone count"),
+            0,
+            "no live clones (the snapshot is destroyable again)"
+        );
     }
 
     // -- P2.1 (O11) destroy-path C-parity: the G1–G7 deltas ---------------

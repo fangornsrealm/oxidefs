@@ -115,7 +115,10 @@ pub struct DslDatasetPhys {
     pub ds_flags: u64,
     /// `ds_bp` — the dataset's objset root block pointer (C `blkptr_t`, 128 B).
     pub ds_bp: BlkPtrRaw,
-    /// `ds_next_clones_obj` — the next-clones ZAP (`DMU_OT_DSL_CLONES`).
+    /// `ds_next_clones_obj` — the next-clones ZAP (`DMU_OT_NEXT_CLONES`,
+    /// type 37 — the C header annotates it `DMU_OT_DSL_CLONES`, but C's
+    /// `dsl_dataset_create_sync_dd` creates it with `DMU_OT_NEXT_CLONES`,
+    /// dsl_dataset.c:1257-1259).
     pub ds_next_clones_obj: u64,
     /// `ds_props_obj` — the snapshot props ZAP (`DMU_OT_DSL_PROPS`).
     pub ds_props_obj: u64,

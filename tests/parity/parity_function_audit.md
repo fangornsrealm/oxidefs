@@ -132,16 +132,22 @@ C:   zpool import -d <dir> rb  -> rc=0  (pool intact, rb/data gone, no errors)
 cleanly. (Residual cosmetic: C `zfs list` shows `USED 16.0E` — the known O12
 space-accounting class, do-not-chase; data + structure intact.)
 
-**Still-open class (from O10 L3, `tests/parity/ops/o10_destroy.md:527-543`):**
-the **clone/origin-structure** B→A case — OX destroy of a C dataset that is a
+**Still-open class (from O10 L3, `tests/parity/ops/o10_destroy.md:527-543`) — ROOT CAUSE CONFIRMED + FIXED (this session, see §5).**
+The **clone/origin-structure** B→A case — OX destroy of a C dataset that is a
 clone (`origin_snap` / `dd_clones` ZAPs) + sync → C `cannot import … insufficient
 replicas` (`EZFS_CKSUM`), *genuine on-disk MOS checksum corruption* with both
-labels still parsing. Root cause was the pool-origin clone bookkeeping (O10 **D9**,
-`dsl/pool.rs` `create_dataset_new`/`free_dataset`; C ref `dsl_dataset.c:1256-1285`,
-`dsl_destroy.c:1050-1101`). The O10 commit fixed D1 + D9 and added the regression
-test `clone_destroy_updates_origin_clone_bookkeeping_c_parity`, but the **L3
-re-verification is marked "optional / pending"** — i.e. **not yet re-proven green
-on the current binary**. This is the highest-value next reproduction.
+labels still parsing. The O10 **D9** work fixed the `$ORIGIN`-attachment model
+(`l3c`); the `l3x` failure was the *other* C model (the standard snapshot-record
+model, clone → `data@o`): the D5/O13 clone-bookkeeping dispatch is keyed on
+`origin_datasets`, which the import path populated with **only** the `$ORIGIN`
+pair — so a clone whose origin is a regular C snapshot took the O13 count-only
+path and skipped the C-mandatory `ds_num_children--` + both `zap_remove`s
+(§5, full record with file:line on both sides). The fix (import-time
+registration of every record carrying a live `ds_next_clones_obj` ZAP + the
+create-side D5/O13 dispatch in `clone_dataset_new`) is in, the regression test
+`clone_destroy_updates_origin_clone_bookkeeping_c_parity` covers **both** models,
+and the full `oxidefs-zfs` suite (1281 tests) is green. The **L3 acceptance
+re-run (`l3x_clone_destroy.sh`) is pending a VM reboot** (C module dead).
 
 **Write-path functions to audit (highest suspicion for 🔴):**
 - `dsl/pool.rs:3629 write_mos_block` — how OX re-assembles the C-visible MOS
@@ -163,12 +169,16 @@ on the current binary**. This is the highest-value next reproduction.
   O2 test assert the inverted semantics).
 
 **Ordered next (by expected value):**
-1. 🔴 **Re-run the O10 L3 clone B→A repro** on the current binary to confirm
-   whether D9 fully closed the "pool destroyed" corruption (clone pool →
-   OX destroy of the clone + sync → C re-import + `zdb -dddd`).
+1. ✅ **L3x acceptance — PASS (2026-10-28, 22 ok / 0 fail)** — both waves
+   of the D5/O13 fix (§5) live-verified: OX clone destroy accepted by the
+   C re-import, origin data md5 clean, C destroys the origin, `zpool
+   destroy`, dmesg clean. (The last block was the script's own
+   `zfs list -Hno` — this fork's `zfs list` has no `-n`; see §5 harness
+   findings.)
 2. 🔴 **Audit the MOS write path** (§3 list) line-for-line vs C
    `dsl_pool_sync`/`dmu_tx`/`metaslab_group_sync` — the prime suspect for any
-   residual B→A corruption.
+   residual B→A corruption (incl. the open l3x 515/dir-512
+   golden-vs-post-OX decode discrepancy, §5 "Remaining").
 3. ⚠️ **Fix V1** (force semantics) after pinning the exact C gate behavior
    (`vdev.c:2648-2654`, `zpool_main.c:1753`, `zpool_main.c:4309`) and aligning
    `o2_cross_import.sh` step 2 with C (the test currently asserts the inverted
@@ -183,3 +193,228 @@ on the current binary**. This is the highest-value next reproduction.
 **Ledger update cadence:** every time a function pair is line-compared, add a
 row to §2 (or the matching operation section) with a `✅/⚠️/❓/🔴` verdict and
 file:line on both sides. Keep the "Verified ✅ parity points" list append-only.
+
+---
+
+## 5. L3x clone-destroy — root cause confirmed, fixed, **live-PASS**
+
+**Acceptance.** `tests/parity/l3x_clone_destroy.sh`: C creates the pool `l3x`
+with `data` + `data@o` snapshot + `data/c` clone (the C golden), exports; OX
+imports, **destroys the clone** (the L3 op), exports; C re-imports, lists
+(origin head + snap present, clone gone), reads the origin data (md5), destroys
+`data@o` + `data`, `zpool destroy`; dmesg clean.
+
+**Failure signature (pre-fix, golden decode `scratch/parity/golden/l3x_txg{21,53}_*`).**
+The OX clone destroy freed the clone + its dir correctly, but left on the
+origin record: `ds_num_children` still 2 (should be 1), the `ds_next_clones_obj`
+ZAP (obj 395) still holding the clone entry, and the origin dir's `dd_clones`
+ZAP (same obj 395) still holding it. C re-import then trips
+`dsl_dataset_remove_from_next_clones`'s `ASSERT(ds_num_children >= 2)` /
+zap-count invariants and the kernel panics.
+
+**Corrected l3x dataset map** (the pre-fix handoff had 45/48 as `data`
+head/snap — wrong; 45/48 are `$ORIGIN`):
+
+| dsobj | dir | dataset | role |
+|-------|-----|---------|------|
+| 45 / 48 | 42 | `$ORIGIN` snap / head | pool origin (both `ds_bp` HOLE) |
+| 54 | 32 | pool root | `prev_snap = 48` |
+| 386 | 512 | `data@o` | **clone origin**; `num_children = 2` (1 head + 1 clone), `next_clones = 395`, `prev_snap = 48` |
+| 392 | 389 | `data/c` | **the clone**; `prev_snap = 386`, same `ds_bp` as 386 |
+| 515 | 512 | `data` head | dir 512's head (post-OX decode shape) |
+
+Note l3x uses the **standard snapshot-record model** (clone → a regular C
+snapshot); the `l3c` control pool uses the **`$ORIGIN`-attachment model**
+(clone → `$ORIGIN` snap, `prev_snap = 48`). Both are valid C shapes and OX
+must preserve whichever the imported pool uses — do **not** normalize l3x into
+l3c's shape.
+
+**Root cause.** OX runs two clone-bookkeeping protocols behind one dispatch on
+`DslPool::origin_datasets`:
+- **D5** (C parity): `ds_num_children--` + `zap_remove` the clone from BOTH
+  the origin snap's `ds_next_clones_obj` ZAP **and** the origin dir's
+  `dd_clones` ZAP — C's unconditional clone-destroy bookkeeping
+  (`dsl_destroy_head_sync_impl`, `dsl_destroy.c:1049-1099`; the dir removal is
+  `VERIFY0`'d — a missing entry is a kernel PANIC).
+- **O13** (OX-native): the `dd_clones` **count** only (OX snapshot records
+  carry `ds_num_children == 0`, no clones ZAPs).
+
+The dispatch (`destroy_clone_bookkeeping` `dsl/pool.rs:4652`,
+`snap_clone_count` `dsl/pool.rs:4615`, the G6 `dd_clones` free in
+`free_dataset_new` `dsl/pool.rs:5201`) is keyed on
+`origin_datasets.contains(&origin)`. At import, `open_impl`
+(`dsl/pool.rs:1778`) registered **only** the `$ORIGIN` pair {45, 48} — so
+`data@o` (386) was unregistered, the L3 op took the O13 branch, and all three
+C bookkeeping fields were left dangling. There is **no** count-only path in C
+for a snapshot that carries a `ds_next_clones_obj` ZAP.
+
+**Fix (applied, `crates/oxidefs-zfs/src/dsl/pool.rs`):**
+1. `open_impl` (~L1902): after the `$ORIGIN` pair, register **every record
+   carrying a live `ds_next_clones_obj`** as a D5 origin. The predicate is the
+   ZAP id, not `ds_num_children > 1`: an OX *head* counts its snapshots in
+   `ds_num_children` (`snapshot`, L5422), which a count-based filter would
+   mis-register as a D5 origin (breaking `wire_dataset_data_root`, which
+   errors on registered dsobjs); OX *snapshot* records do keep
+   `ds_num_children == 0`. C allocates the `ds_next_clones_obj` ZAP on the
+   first clone (`dsl_dataset_create_sync_dd`, `dsl_dataset.c:1257-1264`) and
+   never frees it while the snapshot lives, so `!= 0` picks exactly the D5
+   records.
+2. `clone_dataset_new` (L6100, dispatch at L6288): the O13-only tail
+   (`dd_clones += 1`) replaced with the same D5/O13 dispatch — D5 =
+   `ds_num_children++` + the clone's dsobj into **both** clones ZAPs
+   (mirrors `create_dataset_new` L4127's D5 half, which was already
+   unconditional-D5). This closes a live corruption: the O13 branch on a C
+   origin would increment the `dd_clones` **ZAP id** (395 → 396), and a C
+   `zfs destroy` of that clone would trip the C `ASSERT(ds_num_children >= 2)`
+   / `zap_count` invariants in
+   `dsl_dataset_remove_from_next_clones` (`dsl_dataset.c:1421-1449`). C
+   clone-create reference: `dsl_dataset.c:1244-1285`; snapshot-create
+   reference: `dsl_dataset.c:1760-1815` (`ds_num_children = 1 + clones`,
+   snapshot detection is `ds_num_children != 0`, `dsl_dataset.c:628`).
+3. Regression test `clone_destroy_updates_origin_clone_bookkeeping_c_parity`
+   extended with the l3x half (standard snapshot-record model: `data`/
+   `data@o`/`data/c`, the origin record reshaped into C shape — D5 fields +
+   two seeded clones ZAPs — then the **import/reopen** must register it as a
+   D5 origin): pre-destroy `EBUSY` via the D5 ZAP count, post-destroy
+   `num_children == 1` with both ZAP ids untouched and the clone entry gone,
+   then a clone **create** from the registered origin takes the D5 path
+   (`num_children == 2`, ZAP ids intact, entries seeded) and its destroy
+   restores the state.
+4. **Second wave — the never-cloned C snapshot (the lazy-ZAP gap).**
+   Wave 1's dispatch registered only snapshots that *already carried a
+   `ds_next_clones_obj` ZAP*. A C snapshot that has **never** been cloned
+   (both bookkeeping ZAP ids still 0, `ds_num_children = 1`) was invisible
+   to it: OX's clone **create** on it took the O13 branch and wrote the
+   clone *count* into `dd_clones` — a **ZAP-id field** in C — leaving the
+   two PANICs below one C call away. C's own create is lazy —
+   `dsl_dataset_create_sync_dd` (`dsl_dataset.c:1250-1281`) `zap_create`s
+   each absent ZAP on the first clone — so OX now is too:
+   - **`clone_bookkeeping_is_d5`** (`dsl/pool.rs:4634`) —
+     `origin_datasets.contains(x) || datasets[x].ds_num_children != 0`.
+     Safe because at the three dispatch sites the candidate is **always a
+     snapshot** (a clone origin): the fork stamps `ds_num_children = 1` on
+     every snapshot at creation (`dsl_dataset.c:1773`) and OX-native O13
+     snapshots keep `ds_num_children == 0`, so a non-zero value
+     unambiguously marks the C protocol — including a never-cloned C
+     snapshot. (An OX *head* also counts its snapshots in
+     `ds_num_children`, but a head is never a clone origin, so it never
+     reaches the predicate — the constraint is doc'd on the fn.)
+   - **`ensure_clone_bookkeeping_zaps`** (`dsl/pool.rs:4656`) — lazily
+     `create_object` + `zap_block0` any absent ZAP (type 37 /
+     `DMU_OT_NEXT_CLONES` and type 52 / `DMU_OT_DSL_CLONES`), returns the
+     two ids; the record's updated ids are persisted by the caller's
+     `write_dataset` **after** seeding the clone entries (final write:
+     a crash before it leaves C's pre-state + at most leaked ZAPs, never
+     a record pointing at a ZAP C cannot find).
+   - Wired into all four dispatch sites: `snap_clone_count`
+     (`dsl/pool.rs:4739`), `destroy_clone_bookkeeping`
+     (`dsl/pool.rs:4779`), and the create-side D5 blocks of
+     `create_dataset_new` (`dsl/pool.rs:4323-4341`) and
+     `clone_dataset_new` (`dsl/pool.rs:6407-6417`).
+   - **The G6 `dd_clones` free stays set-gated** (`free_dataset_new`,
+     `dsl/pool.rs:5423`): its candidate is the destroyed dataset's **own
+     dir**, whose `dd_clones` is a ZAP id only for a D5 origin — an OX
+     *head*'s `dd_clones` is the O13 *count* and its `ds_num_children` is
+     the snapshot count, so the record-based half of the predicate must
+     not reach it (freeing a count as an object id is a corruption). The
+     `origin_datasets` field doc carries this rationale.
+   - New test `clone_bookkeeping_lazily_creates_the_origin_zaps_c_parity`
+     (`dsl/pool.rs:11309`): head + fresh never-cloned C snap (nch=1, both
+     ZAP ids 0) → OX clone create lazily creates **both** ZAPs (non-zero,
+     distinct), seeds the clone in each, `nch==2`, `snap_clone_count==1`;
+     OX clone destroy → `nch==1`, both ZAP ids intact, both ZAPs empty,
+     `snap_clone_count==0`.
+
+**The two unguarded C panics the bookkeeping must keep out of reach**
+(both wedge the C module D-state until a reboot — do **not** loop C calls
+after one):
+- **PANIC-A (read path)**: `get_clones_stat_impl`'s
+  `VERIFY0(zap_count(...))` (`dsl_dataset.c:2341`) — a non-zero
+  `ds_next_clones_obj` pointing at a missing/corrupt ZAP (hit by
+  `zfs list` / `zfs get clones`).
+- **PANIC-B (destroy path)**: the unguarded
+  `VERIFY0(zap_remove_int(mos, dd_clones, ds_object))` in
+  `dsl_destroy_head_sync_impl` (`dsl_destroy.c:1096-1098`, gated on
+  `SPA_VERSION_DIR_CLONES`) — `dd_clones == 0` (e.g. an O13 count written
+  into the ZAP-id field) or the clone entry missing → kernel PANIC
+  (contrast: `dsl_dataset_remove_from_next_clones`, `dsl_dataset.c:1421-
+  1450`, *tolerates* `ENOENT` — the upgrade path).
+- The ZAPs themselves are freed only at the origin's own destroy:
+  `dsl_destroy.c:555-560` (snap destroy: `ASSERT0(count == 0)` + free
+  `ds_next_clones_obj`) and `dsl_destroy.c:870-871` (dir destroy:
+  `zap_destroy(dd_clones)`) — so OX must leave the (now empty) ZAP ids
+  intact after a clone destroy.
+
+**Fork ABI facts** (verified against `include/sys/dsl_dataset.h` /
+`include/sys/dsl_dir.h`; OX mirrors them in
+`crates/oxidefs-zfs/src/dsl/abi.rs`):
+- `blkptr_t` = **128 bytes** (upstream: 24) — the single biggest
+  record-layout trap.
+- `dsl_dataset_phys` = 320 B: 16 u64, then `ds_bp` @128 (128 B), then
+  **`ds_next_clones_obj` @256** (a `DMU_OT_NEXT_CLONES` ZAP, type 37 —
+  the C header's `DMU_OT_DSL_CLONES` annotation on this field is wrong;
+  C's code creates it with `DMU_OT_NEXT_CLONES`, `dsl_dataset.c:1257-
+  1259` — the same sloppy annotation had crept into OX's `abi.rs` doc
+  comment, now corrected), `ds_props_obj` @264, `ds_userrefs_obj` @272,
+  `ds_pad[5]` → 320.
+- `dsl_dir_phys` = 256 B: 13 u64, `dd_used_breakdown[5]` @104,
+  **`dd_clones` @144** (a `DMU_OT_DSL_CLONES` **ZAP object id**, type 52
+  — **not a clone count**), `dd_pad[13]` → 256.
+
+**Verification.**
+- Unit: `cargo test -p oxidefs-zfs`: **1282 passed, 0 failed** (was 1281
+  — the new lazy-ZAP test above; incl.
+  `clone_destroy_updates_origin_clone_bookkeeping_c_parity`,
+  `reopen_then_sync_still_exempts_origin_datasets`,
+  `sync_sweep_exempts_origin_datasets`, `new_layout_clone_and_promote_roundtrip`,
+  `ox_shape_*` clone-destroy tests, `snapshot_destroy_is_busy_for_holds_and_clones`).
+- **Live acceptance: PASS** — `bash tests/parity/l3x_clone_destroy.sh`
+  (2026-10-28, ZFS alive): **22 ok, 0 failed**. C creates the golden
+  (pool + `data` + `data@o` + `data/c`) → OX import / list / **clone
+  destroy** (the L3 op) / export → C re-import (**the bar** — pre-fix
+  "insufficient replicas") → `zfs list -t all` (origin head + snap
+  present, clone gone) → **origin data md5 clean** (the shared blocks
+  survived the OX clone destroy) → C destroys `data@o` + `data` →
+  `zpool destroy` → dmesg clean in both phases.
+
+**Harness / script-side findings (this acceptance's traps, all fixed in
+the script):**
+- **The fork's `zfs list` has NO `-n` flag** (`cmd/zfs/zfs_main.c:322`
+  usage `list [-Hp] [-j] [-r|-d max] [-o ...]`, getopt `"jHS:d:o:prs:t:"`)
+  — `zfs list -Hno mountpoint` → `invalid option 'n'` → empty `MP` → the
+  spurious empty-md5 signature. Use `zfs list -H -o <prop>` (`-H`
+  suppresses the header and prints fields raw; string props like
+  `mountpoint` / `mounted` are unaffected by the non-literal humanization
+  that `-p` would control).
+- **`altroot` is non-persistent in the fork** (`module/zfs/spa.c:10370-
+  10375`, "set temporarily at creation or import time"): after a
+  re-import *without* altroot the `$ALTROOT` tree does not exist — the
+  original "altroot md5" failure was a **test bug**, not an OX bug (a C→C
+  control pool reproduced it, exonerating OX). The script now reads the
+  dataset's actual mountpoint (`zfs list -H -o mountpoint`) with a
+  `mounted` check + `zfs mount` fallback. Do **not** make OX persist
+  altroot.
+- **Stale-release-binary trap**: the script runs
+  `target/release/{opool,ofs}` — after ANY `pool.rs` change, run
+  `cargo build --release -p opool -p ofs` before re-running (a green
+  debug `cargo test` does not cover it).
+- **C module wedges permanently** after a PANIC-A/B (see above) —
+  D-state, unkillable until reboot; after a panic, no further C calls
+  (the L3x pre-fix runs needed a VM reboot between attempts).
+
+**Remaining.**
+- ✅ L3x acceptance — **PASS 2026-10-28** (see Verification). (The
+  script's dmesg guard also matches the fork's `PANIC at …` banner — the
+  plain `kernel panic` pattern missed it.)
+- Open (deferred): the 515/dir-512 golden-vs-post-OX decode discrepancy
+  (bare ZAP at txg=21 vs proper dataset/dir records at txg=53 — decode
+  artifact vs OX repack rewrite, "phantom dnodes" hypothesis) and the l3c
+  anomaly (clone 259 destroy apparently didn't take the D5 path despite 48
+  being registered — old-layout pool or `dd_origin` mismatch; investigate if
+  time permits).
+- Forensic evidence kept for post-fix regression comparison:
+  `scratch/parity/golden/l3x_txg{21,53}_*.txt`, `l3c_txg{40,56}_*.txt`,
+  `tests/parity/forensics/oneoff_golden_probe.py` outputs. (Forensics
+  limitation: ZAP *data-block* decodes systematically fail on these images —
+  "no readable data block"; the raw dnode **bonus** dumps are the reliable
+  ground truth.)
