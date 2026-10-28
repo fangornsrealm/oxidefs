@@ -91,7 +91,7 @@ use crate::zfsfs::Zfs;
 use super::abi::{
     DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DD_USED_CHILD, DD_USED_CHILD_RSRV,
     DD_USED_HEAD, DD_USED_REFRSRV, DD_USED_SNAP, DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE,
-    DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
+    DS_FLAG_DEFER_DESTROY, DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
 };
 use super::dataset::{DslDataset, DSL_DATASET_SPACE};
 use super::feature::{POOL_FEATURES, POOL_FEATURE_ENABLED_TXG};
@@ -342,6 +342,12 @@ fn zap_map_key(zapobj: u64) -> [u8; 8] {
     deadlist_key(zapobj)
 }
 
+/// The `EMPTY_BPOBJ` feature's on-disk GUID (C `SPA_FEATURE_EMPTY_BPOBJ`'s
+/// `fi_guid`, `zfeature_common.c`) — the `features_for_write` ZAP key that
+/// carries its refcount (B1, 99.08; C `spa_feature_decr` →
+/// `feature_do_action` reads / writes exactly this key).
+const EMPTY_BPOBJ_GUID: &[u8] = b"com.delphix:empty_bpobj";
+
 /// The pool's checksum salt (C `spa_ld_get_props` / the `zap_add` at
 /// spa.c:10593 — 32 random bytes, `intlen = 1` / `numints = 32`). C's value
 /// is random (`random_get_pseudo_bytes`), so its bytes are volatile; a
@@ -574,6 +580,28 @@ pub struct DslPool {
     /// since the last pack ([`Self::close_dataset_objset`] marks them) —
     /// [`Self::assemble_data_root`] re-packs them at [`Self::sync`].
     data_dirty: BTreeSet<u64>,
+    /// B1 (99.08 P1.1): the pool's shared `empty_bpobj` (C `dp_empty_bpobj`) —
+    /// the object id of the one pool-shared bpobj every deadlist seed names
+    /// (C `bpobj_alloc_empty`), loaded from the pool dir (MOS obj 1) key
+    /// `empty_bpobj` at open. `None` for a B→A pool that created private
+    /// per-dataset seeds (no key) or once the last user drops it — the
+    /// no-decrement path (the deadlist seed is then freed like any bpobj).
+    empty_bpobj: Option<u64>,
+    /// B1 (99.08 P1.1): the `features_for_write` ZAP's object id (C
+    /// `spa_feat_for_write_obj`, pool dir key `features_for_write`) — it holds
+    /// the `EMPTY_BPOBJ` feature refcount (keyed by the `com.delphix:empty_bpobj`
+    /// GUID) that [`Self::bpobj_decr_empty`] decrements. `None` if absent.
+    features_write_obj: Option<u64>,
+    /// B5 (99.08 P1.5): the pool's `head_errlog` top ZAPs (C
+    /// `spa_errlog_scrub` / `spa_errlog_last`, pool dir keys
+    /// `errlog_scrub` / `errlog_last`) — each maps a head dsobj (the C
+    /// `zap_update_int_key` hex form) to that head's per-dataset errlog ZAP.
+    /// [`Self::delete_dataset_errlog`] removes the destroyed head's entry +
+    /// frees its per-ds ZAP (C `spa_delete_dataset_errlog`, spa_errlog.c
+    /// 1367-1371, the LAST object of C's destroy). `None` on a B→A pool (OX
+    /// create lays down no errlogs) — C creates its own lazily on import.
+    errlog_scrub: Option<u64>,
+    errlog_last: Option<u64>,
 }
 
 /// The ditto replicas of a blkptr in DVA order (C `BP_GET_NDVAS` — the
@@ -695,6 +723,10 @@ impl DslPool {
             metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
+            empty_bpobj: None,
+            features_write_obj: None,
+            errlog_scrub: None,
+            errlog_last: None,
         })
     }
 
@@ -1639,6 +1671,10 @@ impl DslPool {
             metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
+            empty_bpobj: None,
+            features_write_obj: None,
+            errlog_scrub: None,
+            errlog_last: None,
         })
     }
 
@@ -1887,6 +1923,10 @@ impl DslPool {
             metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
+            empty_bpobj: None,
+            features_write_obj: None,
+            errlog_scrub: None,
+            errlog_last: None,
         };
         // K4: recover the recorded data-objset root offsets from the on-disk
         // `ds_bp`s (the in-memory `data_root_offs` was reset above) so a
@@ -1899,6 +1939,38 @@ impl DslPool {
                 let bp = BlkPtr::from_raw(ds.ds.ds_bp);
                 if !bp.is_hole() {
                     pool.data_root_offs.insert(*dsobj, bp.blk_dva[0].offset);
+                }
+            }
+        }
+        // B1 (99.08 P1.1): the pool's shared `empty_bpobj` + the
+        // `features_for_write` ZAP (the `EMPTY_BPOBJ` refcount). C's
+        // `dsl_pool_open` loads `dp_empty_bpobj` from the pool dir (MOS obj 1)
+        // key `empty_bpobj` (bpobj.c, dmu.h:408); the refcount lives in the
+        // `features_for_write` ZAP keyed by the `com.delphix:empty_bpobj` GUID
+        // (zfeature.c). A B→A pool that created private per-dataset seeds has
+        // no `empty_bpobj` key → `None` (the no-decrement path).
+        // B5 (99.08 P1.5): the `head_errlog` top ZAPs (C `spa_errlog_init`'s
+        // pool dir keys `errlog_scrub` / `errlog_last`) — absent on a B→A
+        // pool (OX create writes no errlogs; C creates its own lazily).
+        if layout == DslLayout::New {
+            if let Ok((empty, fw, scrub, last)) = pool.with_zap(txg, NAME_ZAP_OBJ, |zap, io| {
+                let empty = zap.lookup(b"empty_bpobj", io).unwrap_or(0);
+                let fw = zap.lookup(b"features_for_write", io).unwrap_or(0);
+                let scrub = zap.lookup(b"errlog_scrub", io).unwrap_or(0);
+                let last = zap.lookup(b"errlog_last", io).unwrap_or(0);
+                Ok((empty, fw, scrub, last))
+            }) {
+                if empty != 0 {
+                    pool.empty_bpobj = Some(empty);
+                }
+                if fw != 0 {
+                    pool.features_write_obj = Some(fw);
+                }
+                if scrub != 0 {
+                    pool.errlog_scrub = Some(scrub);
+                }
+                if last != 0 {
+                    pool.errlog_last = Some(last);
                 }
             }
         }
@@ -4494,20 +4566,196 @@ impl DslPool {
         self.free_dataset(full_name, dsobj, txg)
     }
 
-    /// Reclaim one dataset (C `dsl_destroy_sync`'s durable order). On the NEW
-    /// C-importable layout, the six objects (childmap / props / snapmap /
-    /// deadlist / dir / dataset — child before parent) are freed and the
-    /// segment is unwired from the parent's child map; on the OLD name-ZAP
-    /// layout, the name-map entry + the volume / dataset objects are freed.
+    /// Count the live clones of an origin snapshot (protocol-dispatched —
+    /// the OX read-side of C `dsl_dataset_phys(ds)->ds_num_children > 1`,
+    /// the "has clones" test):
     ///
-    /// A destroyed **clone** of the pool's origin snap releases one clone
-    /// ref with the C-parity bookkeeping (D5, O10): the origin snap's
-    /// `ds_num_children--` and the `zap_remove` from its
-    /// `ds_next_clones_obj` ZAP and the origin dir's `dd_clones` ZAP (C
-    /// `dsl_destroy_head_sync_impl`). A destroyed clone of a **snapshot**
-    /// (the O13 protocol) keeps the `dd_clones` counter decrement, so a
-    /// formerly-cloned snapshot becomes destroyable again (the
-    /// [`Self::destroy_one_snap`] gate).
+    /// - **D5** (the pool's C-parity origin, `origin_datasets`): the
+    ///   `ds_next_clones_obj` ZAP's entry count (C `zap_count`; the ZAP is
+    ///   lazily allocated, so a non-zero id with count 0 means the last
+    ///   clone's entry was already removed);
+    /// - **O13** (an OX snapshot's clone counter): the `dd_clones` count
+    ///   field.
+    ///
+    /// Feeds the [`Self::destroy_one_snap`] gate and the
+    /// [`Self::free_dataset_new`] rmorigin "last clone" predicate.
+    fn snap_clone_count(&mut self, snap_dsobj: u64, txg: Txg) -> OxideResult<u64> {
+        let (is_d5, next_clones, dd_clones) = {
+            let d = self
+                .datasets
+                .get(&snap_dsobj)
+                .ok_or(Error::DatasetNotFound)?;
+            (
+                self.origin_datasets.contains(&snap_dsobj),
+                d.ds.ds_next_clones_obj,
+                d.dd.dd_clones,
+            )
+        };
+        if is_d5 {
+            if next_clones == 0 {
+                Ok(0)
+            } else {
+                self.with_zap(txg, next_clones, |zap, io| zap.count(io))
+            }
+        } else {
+            Ok(dd_clones)
+        }
+    }
+
+    /// Release one clone ref from the origin snapshot (C
+    /// `dsl_destroy_head_sync_impl`'s clone bookkeeping, dsl_destroy.c:1050-1101).
+    /// Two protocols share this spot (the [`Self::origin_datasets`] dispatch):
+    ///
+    /// - **D5** (the pool's C-parity origin): the origin snap's
+    ///   `ds_num_children--` plus a `zap_remove` from BOTH the origin snap's
+    ///   `ds_next_clones_obj` ZAP and the origin dir's `dd_clones` ZAP (C
+    ///   tolerates `ENOENT` on the removal — the upgrade path).
+    /// - **O13** (an OX snapshot's clone counter): the `dd_clones` count
+    ///   decrement.
+    ///
+    /// The origin may already be gone (a deferred destroy freed it first);
+    /// the write is guarded by the same lookup (`write_dataset` would
+    /// otherwise error `DatasetNotFound` on the freed dsobj).
+    fn destroy_clone_bookkeeping(
+        &mut self,
+        origin_snap_dsobj: u64,
+        clone_dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        if origin_snap_dsobj == 0 || !self.datasets.contains_key(&origin_snap_dsobj) {
+            return Ok(());
+        }
+        if self.origin_datasets.contains(&origin_snap_dsobj) {
+            let (next_clones_zap, clones_zap) = self
+                .datasets
+                .get(&origin_snap_dsobj)
+                .map(|o| (o.ds.ds_next_clones_obj, o.dd.dd_clones))
+                .unwrap_or((0, 0));
+            if let Some(snap) = self.datasets.get_mut(&origin_snap_dsobj) {
+                snap.ds.ds_num_children = snap.ds.ds_num_children.saturating_sub(1);
+            }
+            self.write_dataset(origin_snap_dsobj, txg)?;
+            for zobj in [next_clones_zap, clones_zap] {
+                if zobj == 0 {
+                    continue;
+                }
+                match self.with_zap(txg, zobj, |zap, io| {
+                    zap.remove(&zap_map_key(clone_dsobj), io)
+                }) {
+                    Ok(()) | Err(Error::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if let Some(snap) = self.datasets.get_mut(&origin_snap_dsobj) {
+            snap.dd.dd_clones = snap.dd.dd_clones.saturating_sub(1);
+            self.write_dataset(origin_snap_dsobj, txg)?;
+        }
+        Ok(())
+    }
+
+    /// Reclaim a snapshot record + unchain it from its head (the free +
+    /// unchain half of [`Self::destroy_one_snap`]; the gates — the defer-park
+    /// and the EBUSY clone/hold checks — stay in `destroy_one_snap`). Also
+    /// called by the [`Self::free_dataset_new`] rmorigin (C
+    /// `dsl_destroy_head_sync_impl`'s `dsl_destroy_snapshot_sync_impl(prev,
+    /// B_FALSE, tx)` after the dir destroy, dsl_destroy.c:1169-1175).
+    fn free_snap_and_unchain(&mut self, head_dsobj: u64, tag: &str, txg: Txg) -> OxideResult<()> {
+        // Capture the snap's identity + the chain links before any `mut self`
+        // I/O (NLL: don't hold the `datasets` borrow).
+        let (snap_name, snap_dsobj, next_snap_obj, prev_snap_obj, prev_snap_txg) = {
+            let head = self
+                .datasets
+                .get(&head_dsobj)
+                .ok_or(Error::DatasetNotFound)?;
+            let snap_dsobj = head.snap_lookup(tag).ok_or(Error::DatasetNotFound)?;
+            let snap_name = format!("{}@{}", head.name, tag);
+            let (next_snap_obj, prev_snap_obj, prev_snap_txg) = self
+                .datasets
+                .get(&snap_dsobj)
+                .map(|s| {
+                    (
+                        s.ds.ds_next_snap_obj,
+                        s.ds.ds_prev_snap_obj,
+                        s.ds.ds_prev_snap_txg,
+                    )
+                })
+                .unwrap_or((0, 0, 0));
+            (
+                snap_name,
+                snap_dsobj,
+                next_snap_obj,
+                prev_snap_obj,
+                prev_snap_txg,
+            )
+        };
+        // The record reclaim (layout-dispatched, child before parent).
+        if self.layout == DslLayout::New {
+            self.free_snapshot_new(&snap_name, snap_dsobj, txg)?;
+        } else {
+            self.name_remove(&snap_name, txg)?;
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.free_object(snap_dsobj, txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
+            self.datasets.remove(&snap_dsobj);
+        }
+        // The head: unchain + the charge-back (C `dsl_dataset_destroy_snap_sync`
+        // prev/next rewiring + dir-undirty). The OX chain is newest-first via
+        // `ds_next_snap_obj`, so the head's `ds_next_snap_obj` (when it
+        // pointed at the freed record) and every surviving link into it skip
+        // to the record's successor.
+        {
+            let head = self
+                .datasets
+                .get_mut(&head_dsobj)
+                .ok_or(Error::DatasetNotFound)?;
+            head.ds.ds_num_children = head.ds.ds_num_children.saturating_sub(1);
+            if head.ds.ds_next_snap_obj == snap_dsobj {
+                head.ds.ds_next_snap_obj = next_snap_obj;
+            }
+            // G5 (C `dsl_destroy.c:465-467`): the C-convention two-way chain
+            // also rewires the head's `ds_prev_snap_obj` (its newest-snap
+            // link) — for a head's only snap this clears it to the snap's own
+            // (older) link (0). Mutually exclusive with the OX
+            // `ds_next_snap_obj` guard above (the C-shape head's
+            // `ds_next_snap_obj` is 0).
+            if head.ds.ds_prev_snap_obj == snap_dsobj {
+                head.ds.ds_prev_snap_obj = prev_snap_obj;
+                head.ds.ds_prev_snap_txg = prev_snap_txg;
+            }
+            let _ = head.snapnames.remove(tag);
+        }
+        let survivors: Vec<u64> = self
+            .dataset(head_dsobj)
+            .map(|h| h.snapnames.values().copied().collect())
+            .unwrap_or_default();
+        for survivor in survivors {
+            if let Some(snap) = self.datasets.get_mut(&survivor) {
+                if snap.ds.ds_next_snap_obj == snap_dsobj {
+                    snap.ds.ds_next_snap_obj = next_snap_obj;
+                    self.write_dataset(survivor, txg)?;
+                }
+            }
+        }
+        self.snapshot_unduse_space(head_dsobj, DSL_DATASET_SPACE);
+        self.write_dataset(head_dsobj, txg)?;
+        Ok(())
+    }
+
+    /// Reclaim one dataset (C `dsl_destroy_sync`'s durable order). The
+    /// destroyed dataset's holds are released to its parent **first** (C
+    /// reserves early — `dsl_destroy.c:1037`), then the record is reclaimed
+    /// (layout-dispatched, child before parent): on the NEW C-importable
+    /// layout via [`Self::free_dataset_new`] (which carries the clone
+    /// bookkeeping + rmorigin), on the OLD name-ZAP layout the name-map
+    /// entry + the volume / dataset objects are freed, then the clone
+    /// bookkeeping.
+    ///
+    /// A destroyed **clone** releases one clone ref from its origin
+    /// snapshot ([`Self::destroy_clone_bookkeeping`], protocol-dispatched):
+    /// the pool's origin snap (D5, O10) gets the C-parity `ds_num_children--`
+    /// and `zap_remove` bookkeeping; a non-origin snap (O13) gets the
+    /// `dd_clones` counter decrement. Either way a formerly-cloned snapshot
+    /// becomes destroyable again (the [`Self::destroy_one_snap`] gate).
     fn free_dataset(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
         // The destroyed dataset's holds + parent, captured before the record
         // goes (NLL: the free below removes it from `self.datasets`, and
@@ -4584,7 +4832,22 @@ impl DslPool {
                 rsrv_excess,
             )
         };
+        // Release the destroyed dataset's holds to its parent (C
+        // `dsl_destroy.c`'s reservation release — C does this EARLY, before
+        // the data/deadlist frees, dsl_destroy.c:1037): the creation overhead
+        // + `volsize` + the `refreservation` excess under `DD_USED_CHILD`, the
+        // `reservation` excess under `DD_USED_CHILD_RSRV`. Charged to the
+        // parent directly (never routed through the child, whose own
+        // reservation floor would zero the release).
+        if let Some(parent) = parent_dsobj {
+            self.release_destruction(parent, extra, refr_excess, rsrv_excess, txg)?;
+        }
+        // The record reclaim (layout-dispatched, child before parent).
         if self.layout == DslLayout::New {
+            // The NEW layout's clone bookkeeping (G3) + rmorigin (G2) live
+            // inside `free_dataset_new` (C interleaves the bookkeeping
+            // between the data free and the snapnames free —
+            // dsl_destroy.c:1087-1099).
             self.free_dataset_new(full_name, dsobj, txg)?;
         } else {
             let vol_obj = self.datasets.get(&dsobj).map(|d| d.vol_obj).unwrap_or(0);
@@ -4596,58 +4859,10 @@ impl DslPool {
             mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
             self.datasets.remove(&dsobj);
-        }
-        // Release the destroyed dataset's holds to its parent (C
-        // `dsl_destroy.c`): the creation overhead + `volsize` + the
-        // `refreservation` excess under `DD_USED_CHILD`, the `reservation`
-        // excess under `DD_USED_CHILD_RSRV`. Charged to the parent directly
-        // (never routed through the child, whose own reservation floor would
-        // zero the release).
-        if let Some(parent) = parent_dsobj {
-            self.release_destruction(parent, extra, refr_excess, rsrv_excess, txg)?;
-        }
-        // The clone's origin snapshot loses a clone ref (C `remove_clones_key`
-        // + the `dd_clones` decrement) — now destroyable if it has no holds.
-        // The origin may already be gone (a deferred destroy freed it first);
-        // the write is guarded by the same lookup (`write_dataset` would
-        // otherwise error `DatasetNotFound` on the freed dsobj).
-        // The clone's origin snapshot loses a clone ref. Two distinct
-        // protocols share this spot:
-        //
-        // - The pool's **origin** snap (D5, O10): C-parity bookkeeping (C
-        //   `dsl_destroy_head_sync_impl`, dsl_destroy.c:1050-1101) — the
-        //   origin snap's `ds_num_children--` plus a `zap_remove` from
-        //   BOTH the origin snap's `ds_next_clones_obj` ZAP (C tolerates
-        //   ENOENT there — upgrade path) and the origin dir's `dd_clones`
-        //   ZAP (C VERIFY0s the removal — a missing entry is the kernel
-        //   PANIC O10 L2 hit on `l2o`). `dd_clones` is a ZAP object id in
-        //   C, **not** a counter.
-        // - A non-origin snap (O13 surface): OX's snapshot-clone counter
-        //   protocol (`dd_clones` as a count) — untouched.
-        if origin_snap_dsobj != 0 && self.datasets.contains_key(&origin_snap_dsobj) {
-            if self.origin_datasets.contains(&origin_snap_dsobj) {
-                let (next_clones_zap, clones_zap) = self
-                    .datasets
-                    .get(&origin_snap_dsobj)
-                    .map(|o| (o.ds.ds_next_clones_obj, o.dd.dd_clones))
-                    .unwrap_or((0, 0));
-                if let Some(snap) = self.datasets.get_mut(&origin_snap_dsobj) {
-                    snap.ds.ds_num_children = snap.ds.ds_num_children.saturating_sub(1);
-                }
-                self.write_dataset(origin_snap_dsobj, txg)?;
-                for zobj in [next_clones_zap, clones_zap] {
-                    if zobj == 0 {
-                        continue;
-                    }
-                    match self.with_zap(txg, zobj, |zap, io| zap.remove(&zap_map_key(dsobj), io)) {
-                        Ok(()) | Err(Error::NotFound) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            } else if let Some(snap) = self.datasets.get_mut(&origin_snap_dsobj) {
-                snap.dd.dd_clones = snap.dd.dd_clones.saturating_sub(1);
-                self.write_dataset(origin_snap_dsobj, txg)?;
-            }
+            // The OLD layout's clone bookkeeping (G3): release this clone's
+            // ref from the origin snap (protocol-dispatched — the O13
+            // `dd_clones` decrement, since the OLD layout has no D5 origin).
+            self.destroy_clone_bookkeeping(origin_snap_dsobj, dsobj, txg)?;
         }
         // A destroyed **clone** releases the space it used against its own
         // dir (K5 D3.3 — the inverse of [`Self::diduse_block`]'s charge):
@@ -4661,33 +4876,198 @@ impl DslPool {
         Ok(())
     }
 
-    /// The deadlist's seed bpobj (C `dsl_deadlist_free`): the deadlist ZAP's
-    /// `mintxg 0 → bpobj` entry (the `dsl_deadlist_add_key` seed laid down by
-    /// the create paths) names it. `0` if the entry is missing (a crashed
-    /// create) or `deadlist` is not an object.
-    fn deadlist_seed_bpobj(&mut self, deadlist: u64, txg: Txg) -> u64 {
-        if deadlist == 0 {
-            return 0;
-        }
-        self.with_zap(txg, deadlist, |zap, io| {
-            match zap.lookup(&deadlist_key(0), io) {
-                Ok(obj) => Ok(obj),
-                Err(Error::NotFound) => Ok(0),
-                Err(e) => Err(e),
+    /// C `bpobj_decr_empty` (bpobj.c:60-75): decrement the `EMPTY_BPOBJ`
+    /// feature refcount in the `features_for_write` ZAP (keyed by the
+    /// `com.delphix:empty_bpobj` GUID), then — on reaching 0 — `zap_remove`
+    /// the pool dir's `empty_bpobj` key **and** free the shared bpobj object
+    /// (C order: the key first, then the object), dropping the pool's cached
+    /// id (`dp_empty_bpobj = 0`).
+    ///
+    /// This is the B1 (99.08) fix: the M1 corruption was the unconditional
+    /// `free_object` of a pool-**shared** bpobj on the first dataset's
+    /// destroy — the second destroy then freed an already-freed object
+    /// (`Objset::free_object` → `NotFound` → "dataset does not exist"). C
+    /// never frees the shared object until the last refcount drops; a
+    /// double-free of it is even a C panic (`bpobj_free`'s
+    /// `ASSERT(obj != dp_empty_bpobj)`).
+    ///
+    /// The refcount semantics are C `feature_do_action` / `feature_sync`
+    /// (zfeature.c): `VERIFY refcount != 0`, decrement, and `zap_update` the
+    /// **new** count — the entry **stays** in the ZAP (even at 0; the next
+    /// `bpobj_alloc_empty` re-activates the feature on a fresh object).
+    ///
+    /// A B→A pool that created private per-dataset seeds has `empty_bpobj =
+    /// None` (no pool dir key): nothing to decrement — the caller only
+    /// reaches this when a deadlist entry names the cached shared id, so the
+    /// `None` guard is belt-and-braces.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — the `EMPTY_BPOBJ` refcount entry is missing or
+    ///   already 0 (C's `VERIFY3U(refcount, !=, 0)` panic, mapped);
+    /// - the mapped ZIO error on a ZAP / object-free failure.
+    fn bpobj_decr_empty(&mut self, txg: Txg) -> OxideResult<()> {
+        let empty = match self.empty_bpobj {
+            Some(e) => e,
+            None => return Ok(()),
+        };
+        let fw = match self.features_write_obj {
+            Some(f) => f,
+            // A live `empty_bpobj` key implies a C-origin pool, which always
+            // carries the `features_for_write` ZAP (C pool create stamps every
+            // feature into it); the guard covers the unmodeled shape only.
+            None => return Ok(()),
+        };
+        let new_count = self.with_zap(txg, fw, |zap, io| {
+            let cur = zap
+                .lookup(EMPTY_BPOBJ_GUID, io)
+                .map_err(|_| Error::Corrupt)?; // C VERIFY: the entry exists
+            if cur == 0 {
+                return Err(Error::Corrupt); // C `VERIFY3U(refcount, !=, 0)`
             }
-        })
-        .unwrap_or(0)
+            let next = cur - 1;
+            zap.update(EMPTY_BPOBJ_GUID, next, io)?; // C `feature_sync`
+            Ok(next)
+        })?;
+        if new_count == 0 {
+            // C `bpobj_decr_empty`'s inactive branch: the pool dir key goes
+            // first, then the object (`dp->dp_empty_bpobj = 0`).
+            self.with_zap(txg, NAME_ZAP_OBJ, |zap, io| zap.remove(b"empty_bpobj", io))?;
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.free_object(empty, txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
+            self.empty_bpobj = None;
+        }
+        Ok(())
+    }
+
+    /// C `dsl_deadlist_free` (dsl_deadlist.c:388-415): iterate **all** of the
+    /// deadlist ZAP's entries; each value names a bpobj — the pool's shared
+    /// `empty_bpobj` (the `com.delphix:empty_bpobj` feature) is
+    /// refcount-decremented ([`Self::bpobj_decr_empty`], B1 99.08), every
+    /// other bpobj is freed; finally the deadlist ZAP object itself is freed
+    /// (C line 414).
+    ///
+    /// The OLD `deadlist_seed_bpobj` path read only the `mintxg 0` seed entry
+    /// and freed it unconditionally — the M1 bug on a C-origin pool's shared
+    /// bpobj. This iterates the whole table (C `zap_cursor_retrieve` loop),
+    /// which is also the shape for deadlists that accumulated entries before
+    /// the destroy.
+    ///
+    /// NEW-layout deadlists are always a ZAP (C `dsl_deadlist_alloc` is
+    /// `zap_create`; C's `doi_type == DMU_OT_BPOBJ` early return covers legacy
+    /// pools OX never writes).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — a refcount violation in the shared-bpobj case
+    ///   (see [`Self::bpobj_decr_empty`]);
+    /// - [`Error::NotFound`] — a deadlist entry names an object that is not
+    ///   in the MOS registry (a crashed create); the C cursor loop would
+    ///   `VERIFY0(bpobj_open)`-panic on it;
+    /// - the mapped ZIO error on a ZAP / object-free failure.
+    fn destroy_deadlist(&mut self, deadlist: u64, txg: Txg) -> OxideResult<()> {
+        if deadlist == 0 {
+            return Ok(());
+        }
+        let objs: Vec<u64> = self.with_zap(txg, deadlist, |zap, io| {
+            let mut cursor = zap.cursor_init(io)?;
+            let mut objs = Vec::new();
+            while let Some(attr) = cursor.next() {
+                objs.push(attr.value);
+            }
+            Ok(objs)
+        })?;
+        for obj in objs {
+            if self.empty_bpobj == Some(obj) {
+                self.bpobj_decr_empty(txg)?;
+            } else if obj != 0 {
+                let mut mos =
+                    Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+                mos.free_object(obj, txg, &self.arc, &self.exec)?;
+                self.sb = mos.close();
+            }
+        }
+        // The deadlist ZAP itself (C `dmu_object_free(os, dlobj)`, line 414).
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        mos.free_object(deadlist, txg, &self.arc, &self.exec)?;
+        self.sb = mos.close();
+        Ok(())
+    }
+
+    /// C `delete_dataset_errlog` (spa_errlog.c:1342-1365) over one top ZAP:
+    /// find the entry whose key decodes to `dsobj` (C `zap_update_int_key` —
+    /// the same `"%llx"` hex form as [`zap_map_key`], decoded by C
+    /// `name_to_object`'s base-16 `zfs_strtonum`), `zap_remove` it, and free
+    /// the per-dataset errlog ZAP it names.
+    ///
+    /// B5 (99.08): the `head_errlog` leak — C frees the destroyed head's
+    /// per-ds errlog ZAP as the **last** object of the destroy (`spa_delete_
+    /// dataset_errlog`, dsl_destroy.c:1177, after the dir record). Without
+    /// this, a C-origin pool accumulates an unbounded per-destroy leak (the
+    /// top ZAP's entry outlives every destroy of its head).
+    ///
+    /// A top ZAP with no matching entry is a no-op (C `break`s on the match;
+    /// a fresh C pool's top ZAPs are empty). `top_obj == 0` / absent key is a
+    /// B→A pool (no errlogs on disk) — the C `spa_err_obj == 0` early return.
+    ///
+    /// # Errors
+    ///
+    /// - the mapped ZIO error on a ZAP / object-free failure.
+    fn delete_dataset_errlog(&mut self, top_obj: u64, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        if top_obj == 0 {
+            return Ok(());
+        }
+        let (name, per_ds): (Vec<u8>, u64) = self.with_zap(txg, top_obj, |zap, io| {
+            let mut cursor = zap.cursor_init(io)?;
+            while let Some(attr) = cursor.next() {
+                // The key is C `zap_add_int_key`'s hex ASCII (NUL-padded to
+                // 8); decode base-16 (C `name_to_object` → `zfs_strtonum`).
+                let end = attr
+                    .name
+                    .iter()
+                    .position(|b| *b == 0)
+                    .unwrap_or(attr.name.len());
+                let head_ds = match core::str::from_utf8(&attr.name[..end]) {
+                    Ok(s) => match u64::from_str_radix(s, 16) {
+                        Ok(v) => v,
+                        Err(_) => continue, // not an int key (pre-HEAD_ERRLOG name)
+                    },
+                    Err(_) => continue,
+                };
+                if head_ds == dsobj {
+                    return Ok((attr.name, attr.value));
+                }
+            }
+            Ok((Vec::new(), 0))
+        })?;
+        if name.is_empty() {
+            return Ok(());
+        }
+        // C order: the entry goes first, then the per-ds ZAP object.
+        self.with_zap(txg, top_obj, |zap, io| zap.remove(&name, io))?;
+        if per_ds != 0 {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.free_object(per_ds, txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
+        }
+        Ok(())
     }
 
     /// Return `dsobj`'s entire data-objset to the pool's allocator (C
-    /// `dsl_dataset_destroy_sync`'s data half — C frees **all** of the
-    /// dataset's space on destroy, so the re-import's space maps must show
-    /// every byte free — the "no leak" half of G3.2): each object's data
-    /// blocks (the dnode's full bptree — `load_dnode`'s `load_blocks` walks
-    /// the interior levels, so `free_all` returns them too; the C-view
-    /// branch of [`Objset::free_object`] leaves the shared-array record to
-    /// the array block's own free below), the dnode-array level-0 blocks,
-    /// the interior chain, and the `objset_phys_t` root.
+    /// `dsl_dataset_destroy_sync`'s data half). Blocks are freed **with the
+    /// C birth gate** (`free_object_gated`): only blocks born strictly after
+    /// `snap_txg` (the dataset's `ds_prev_snap_txg`) are released — the shared
+    /// blocks (born `<= snap_txg`) that a snapshot / origin still references
+    /// survive (B2, 99.08; C `traverse_dataset(ds, ds_prev_snap_txg, …)`).
+    /// For a dataset whose data is all unique (born after its origin — the
+    /// normal C case), this is the full free the "no leak" invariants expect.
+    ///
+    /// Each object's data blocks (the dnode's full bptree — `load_dnode`'s
+    /// `load_blocks` walks the interior levels, so `free_object` returns them
+    /// too; the C-view branch of [`Objset::free_object_gated`] leaves the
+    /// shared-array record to the array block's own free below), the dnode-
+    /// array level-0 blocks, the interior chain, and the `objset_phys_t` root.
     ///
     /// A hole `ds_bp` (a created-but-never-synced dataset) allocates no
     /// data blocks — the free is a no-op (C: the root was never written).
@@ -4705,7 +5085,7 @@ impl DslPool {
     /// - [`Error::Corrupt`] — a hole `ds_bp` on a registered objset, or a
     ///   bad data-objset root / dnode array;
     /// - the mapped ZIO error on a read / free failure.
-    fn free_data_objset_blocks(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
+    fn free_data_objset_blocks(&mut self, dsobj: u64, txg: Txg, snap_txg: Txg) -> OxideResult<()> {
         let root_bp = match self.datasets.get(&dsobj) {
             Some(ds) => BlkPtr::from_raw(ds.ds.ds_bp),
             None => return Ok(()),
@@ -4715,7 +5095,9 @@ impl DslPool {
         }
         // 1) Each object's data blocks (the full bptree, child-before-parent
         //    order is irrelevant — the frees are allocator bookkeeping only,
-        //    the durable step is the space-map pass at the next sync).
+        //    the durable step is the space-map pass at the next sync). The
+        //    birth gate (`free_object_gated`) keeps the shared blocks that a
+        //    snapshot / origin still references (B2).
         let mut os = self.open_dataset_objset(dsobj, txg)?;
         let objects: Vec<u64> = self
             .sb
@@ -4726,7 +5108,7 @@ impl DslPool {
             .copied()
             .collect();
         for objid in objects {
-            os.free_object(objid, txg, &self.arc, &self.exec)?;
+            os.free_object_gated(objid, txg, snap_txg, &self.arc, &self.exec)?;
         }
         self.sb = os.close();
         // 2) The structural blocks: the level-0 dnode-array blocks, the
@@ -4756,33 +5138,148 @@ impl DslPool {
         Ok(())
     }
 
-    /// Reclaim one dataset on the NEW C-importable layout: unwire the segment
-    /// from the parent dir's child map (the commit point), then free the seven
-    /// objects (child before parent), then drop the in-memory entry.
+    /// Reclaim one dataset on the NEW C-importable layout, in C's commit
+    /// order (B4, 99.08): birth-gated data free (B2) → deadlist (B1) →
+    /// clone bookkeeping (G3) → snapnames ZAP → ds record → childmap ZAP →
+    /// props ZAP → the head's own `dd_clones` ZAP (G6) → **name `zap_remove`
+    /// from the parent childmap (the LAST durable write — the commit
+    /// point)** → dir record → rmorigin (G2) → the head errlog (B5, the
+    /// LAST object of C's destroy, dsl_destroy.c:1177).
+    ///
+    /// C's order (dsl_destroy.c:1074 data/deadlist → 1087-1099 clone
+    /// bookkeeping → 1157 snapnames → 1165 ds record → `dsl_dir_destroy_sync`
+    /// 868 childmap → 869 props → 870-871 `dd_clones` → 874 name → 879 dir →
+    /// 1169-1175 rmorigin → 1177 errlog) is the **only** order whose
+    /// mid-sequence failure is retryable: the name (the destroy's identity
+    /// in C's `dsl_dataset_hold_name` / `dp_map`) survives until the commit
+    /// point, so a crashed destroy is re-openable and a fresh destroy
+    /// completes it (C `dsl_destroy_inconsistent` sweeps the remainder). OX
+    /// is write-through (no atomic tx), so the ordering — not a transaction —
+    /// is the retry guarantee.
+    ///
+    /// The clone bookkeeping (G3) moves here from the outer
+    /// [`Self::free_dataset`] (C interleaves it between the data free and
+    /// the snapnames free — dsl_destroy.c:1087-1099). The **rmorigin** (G2)
+    /// fires when this destroy is the LAST clone of a parked (deferred)
+    /// origin snap: the snap is reclaimed after the dir record (C
+    /// `dsl_destroy_head_sync_impl`'s `dsl_destroy_snapshot_sync_impl(prev,
+    /// B_FALSE, tx)`, dsl_destroy.c:1169-1175) — reachable only for OX-shape
+    /// origin snaps (the C-shape pool root is a NotPermitted remaining clone).
     fn free_dataset_new(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
-        // Capture the dataset's seven objects + the parent's child map before
-        // any `mut self` I/O (NLL: don't hold the `datasets` borrow).
-        let (dir, childmap, props, snapmap, deadlist, parent_childmap) = {
+        // Capture the dataset's seven objects + the parent's child map + the
+        // birth-gate threshold (`ds_prev_snap_txg`) + the clone/origin
+        // bookkeeping before any `mut self` I/O (NLL: don't hold the
+        // `datasets` borrow).
+        let (
+            dir,
+            childmap,
+            props,
+            snapmap,
+            deadlist,
+            parent_childmap,
+            snap_txg,
+            origin_dd_clones,
+            origin_snap_dsobj,
+            origin_snap_name,
+        ) = {
             let d = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
             let dir = d.ds.ds_dir_obj;
             let childmap = d.dd.dd_child_dir_zapobj;
             let props = d.dd.dd_props_zapobj;
             let snapmap = d.ds.ds_snapnames_zapobj;
             let deadlist = d.ds.ds_deadlist_obj;
+            // The C birth-gate threshold (B2, 99.08): blocks born <= this are
+            // shared with the dataset's origin / previous snapshot and survive
+            // the destroy (C `traverse_dataset(ds, ds_prev_snap_txg, …)`).
+            let snap_txg = Txg::from_u64(d.ds.ds_prev_snap_txg);
             let parent_childmap = full_name
                 .rsplit_once('/')
                 .and_then(|(prefix, _)| self.datasets.values().find(|p| p.name == prefix))
                 .map(|p| p.dd.dd_child_dir_zapobj)
                 .unwrap_or(0);
-            (dir, childmap, props, snapmap, deadlist, parent_childmap)
+            // G6: the destroyed dataset's own `dd_clones` (a ZAP id in the D5
+            // C-parity origin; the O13 clone count otherwise).
+            let origin_dd_clones = d.dd.dd_clones;
+            // G2: this dataset's origin snapshot (if it is a clone) + its
+            // name (for the rmorigin's head/tag resolution).
+            let origin_snap_dsobj = d.dd.dd_origin_obj;
+            let origin_snap_name = (origin_snap_dsobj != 0)
+                .then(|| {
+                    self.datasets
+                        .get(&origin_snap_dsobj)
+                        .map(|s| s.name.clone())
+                })
+                .flatten();
+            (
+                dir,
+                childmap,
+                props,
+                snapmap,
+                deadlist,
+                parent_childmap,
+                snap_txg,
+                origin_dd_clones,
+                origin_snap_dsobj,
+                origin_snap_name,
+            )
         };
 
-        // The deadlist's seed bpobj (C `dsl_deadlist_free`) — read it from
-        // the deadlist ZAP before the object goes.
-        let dl_bpobj = self.deadlist_seed_bpobj(deadlist, txg);
+        // G2 (C `dsl_destroy.c:1029-1033`): rmorigin = this destroy is the
+        // LAST clone of a parked (deferred) origin snap. Computed BEFORE the
+        // clone bookkeeping below (which decrements the clone count) — the
+        // "last clone" predicate reads the pre-decrement count.
+        let rmorigin = origin_snap_dsobj != 0
+            && self.datasets.get(&origin_snap_dsobj).is_some_and(|s| {
+                s.ds.ds_flags & DS_FLAG_DEFER_DESTROY != 0 && s.userholds.is_empty()
+            })
+            && matches!(self.snap_clone_count(origin_snap_dsobj, txg), Ok(1));
 
-        // Unwire the segment from the parent's child map (C `zap_remove` on
-        // the parent's `dd_child_dir_zapobj`).
+        // 1) The dataset's data-objset blocks, birth-gated (B2): the unique
+        //    blocks (born after `snap_txg`) go back to the allocator, the
+        //    shared blocks a snapshot / origin still references survive
+        //    (C `dsl_destroy_head_sync_impl`'s data half — C frees the
+        //    deadlist a hair earlier; the two are independent frees, and the
+        //    name removal below is the only order a retry depends on).
+        self.free_data_objset_blocks(dsobj, txg, snap_txg)?;
+
+        // 2) The deadlist (B1: the pool-shared `empty_bpobj` is
+        //    refcount-decremented — never double-freed — the rest freed;
+        //    the deadlist ZAP freed last, C dsl_deadlist.c:414).
+        self.destroy_deadlist(deadlist, txg)?;
+
+        // 2.5) G3 (C dsl_destroy.c:1087-1099): release this clone's ref from
+        //      the origin snap (the `ds_num_children--` / `dd_clones--` +
+        //      the `zap_remove` bookkeeping, protocol-dispatched).
+        self.destroy_clone_bookkeeping(origin_snap_dsobj, dsobj, txg)?;
+
+        // 3) The snapnames ZAP (C dsl_destroy.c:1157) + the ds record
+        //    (C 1165) + the childmap ZAP (C 868) + the props ZAP (C 869) +
+        //    the head's own `dd_clones` ZAP (G6, C 870-871) — freed **by
+        //    slot** (the C-view branch of `Objset::free_object` skips the
+        //    record free — the shared array block is re-packed, not freed,
+        //    by the `assemble_mos_root` at the next sync).
+        {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            for obj in [snapmap, dsobj, childmap, props] {
+                if obj != 0 {
+                    mos.free_object(obj, txg, &self.arc, &self.exec)?;
+                }
+            }
+            // G6 (C `dsl_dir_destroy_sync`, dsl_destroy.c:870-871): the
+            // head's own `dd_clones` ZAP. Only for a D5 C-parity origin
+            // (where `dd_clones` is a ZAP id, not the O13 clone count —
+            // freeing a count would be a corruption).
+            if self.origin_datasets.contains(&dsobj) && origin_dd_clones != 0 {
+                mos.free_object(origin_dd_clones, txg, &self.arc, &self.exec)?;
+            }
+            self.sb = mos.close();
+        }
+
+        // 4) **The commit point (the LAST durable write, B4)**: unwire the
+        //    segment from the parent's child map (C `zap_remove` on the
+        //    parent's `dd_child_dir_zapobj`, dsl_destroy.c:874). A failure
+        //    before this leaves the name present — the dataset is still
+        //    visible, still named, and a fresh destroy completes it.
         if parent_childmap != 0 {
             if let Some((_, segment)) = full_name.rsplit_once('/') {
                 self.with_zap(txg, parent_childmap, |zap, io| {
@@ -4791,23 +5288,50 @@ impl DslPool {
             }
         }
 
-        // Free the dataset's data-objset blocks (C frees **all** of the
-        // dataset's space — the objects' data blocks, the dnode-array and
-        // interior blocks, and the root — so the re-import's space maps show
-        // every byte free). The MOS records below are freed **by slot** (the
-        // C-view branch of `Objset::free_object` skips the record free — the
-        // shared array block is re-packed, not freed, by the `assemble_`
-        // `mos_root` at the next sync).
-        self.free_data_objset_blocks(dsobj, txg)?;
-
-        // Free the seven objects (child before parent, C order).
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
-        for obj in [childmap, props, snapmap, dl_bpobj, deadlist, dir, dsobj] {
-            if obj != 0 {
-                mos.free_object(obj, txg, &self.arc, &self.exec)?;
-            }
+        // 5) The dir record (C dsl_destroy.c:879 — after the name removal).
+        if dir != 0 {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.free_object(dir, txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
         }
-        self.sb = mos.close();
+
+        // 5.5) G2 (C dsl_destroy.c:1169-1175): rmorigin — the last clone of
+        //      a parked origin snap triggers the snap's destroy (after the
+        //      dir record, before the errlog). Resolve the head + tag from
+        //      the origin snap's name (`head@tag`).
+        if rmorigin {
+            if let Some((head_name, tag)) =
+                origin_snap_name.as_deref().and_then(|n| n.rsplit_once('@'))
+            {
+                let head_name = head_name.to_string();
+                let tag = tag.to_string();
+                if let Some(head_dsobj) = self
+                    .datasets
+                    .values()
+                    .find(|d| d.name == head_name)
+                    .map(|d| d.dsobj)
+                {
+                    self.free_snap_and_unchain(head_dsobj, &tag, txg)?;
+                }
+            }
+            // The origin snap is gone (freed above); drop it from the O1
+            // hole-filling exemption set. The origin HEAD stays (it still
+            // needs the exemption).
+            self.origin_datasets.remove(&origin_snap_dsobj);
+        }
+
+        // 6) The head errlog — the LAST object of C's destroy (B5,
+        //    dsl_destroy.c:1177): the head's entry in each `head_errlog`
+        //    top ZAP + its per-ds errlog ZAP (a no-op on a B→A pool — OX
+        //    create writes no errlogs).
+        if let Some(scrub) = self.errlog_scrub {
+            self.delete_dataset_errlog(scrub, dsobj, txg)?;
+        }
+        if let Some(last) = self.errlog_last {
+            self.delete_dataset_errlog(last, dsobj, txg)?;
+        }
+
+        // 7) In-memory cleanup.
         self.datasets.remove(&dsobj);
         // The freed dataset's data-objset root is no longer referenced
         // (the re-packed dnode array drops its slots) and the dataset
@@ -5227,17 +5751,20 @@ impl DslPool {
     }
 
     /// Destroy one snapshot of the head (C `zfs destroy head@tag` →
-    /// `dsl_dataset_destroy`'s snapshot path): the gates (a hold or a clone
-    /// is EBUSY), the layout-dispatched record reclaim, and the head's
-    /// unchain + charge-back (C `dsl_dataset_destroy_snap_sync`).
+    /// `dsl_dataset_destroy`'s snapshot path): the gates, the
+    /// layout-dispatched record reclaim, and the head's unchain + charge-back
+    /// (C `dsl_dataset_destroy_snap_sync`).
     ///
-    /// `defer` (C `zfs destroy -d` → `lzc_destroy_snaps(nv, defer, &err)`)
-    /// skips both gates: the kernel parks the snapshot on the pool's
-    /// deferred-destroy list (C `dd_deferred`) and reclaims its blocks at a
-    /// later txg. The MVP has no background reclamation, so the snapshot is
-    /// freed inline — the observable difference (it lingering in `zfs list`
-    /// with `defer_destroy: on`) is the documented D5 nuance, not a gate
-    /// mismatch.
+    /// `defer` (C `zfs destroy -d` → `lzc_destroy_snaps(nv, defer, &err)`,
+    /// the park branch at `dsl_destroy.c:323-333`): a deferred destroy of a
+    /// snapshot that has a hold or a live clone **parks** it — the
+    /// `DS_FLAG_DEFER_DESTROY` flag is set and the record **survives**
+    /// (nothing is freed; the last clone's later destroy reclaims it via the
+    /// [`Self::free_dataset_new`] rmorigin). A deferred destroy of a snap
+    /// with **no** holds and **no** clones is freed inline (C frees it at
+    /// once). The non-defer path refuses a held or cloned snap with EBUSY
+    /// (C reports the clone case as `EEXIST`; OX reports both as EBUSY +
+    /// [`busy_message`] — the documented O11 divergence).
     fn destroy_one_snap(
         &mut self,
         head_dsobj: u64,
@@ -5245,101 +5772,119 @@ impl DslPool {
         txg: Txg,
         defer: bool,
     ) -> OxideResult<()> {
-        let (snap_name, snap_dsobj, next_snap_obj) = {
+        // Capture the snap's identity + its hold state before any `mut self`
+        // I/O (NLL: don't hold the `datasets` borrow).
+        let (snap_name, snap_dsobj, has_holds) = {
             let head = self
                 .datasets
                 .get(&head_dsobj)
                 .ok_or(Error::DatasetNotFound)?;
             let snap_dsobj = head.snap_lookup(tag).ok_or(Error::DatasetNotFound)?;
             let snap_name = format!("{}@{}", head.name, tag);
-            let next_snap_obj = self
+            let has_holds = self
                 .datasets
                 .get(&snap_dsobj)
-                .map(|s| s.ds.ds_next_snap_obj)
-                .unwrap_or(0);
-            (snap_name, snap_dsobj, next_snap_obj)
+                .is_some_and(|s| !s.userholds.is_empty());
+            (snap_name, snap_dsobj, has_holds)
         };
-        // The gates (C `EBUSY` for both, [`busy_message`]'s wording) —
-        // skipped by a deferred destroy (see above).
-        if !defer {
-            user_hold_check(self, snap_dsobj)?;
-            if self
-                .dataset(snap_dsobj)
-                .is_some_and(|s| s.dd.dd_clones != 0)
-            {
-                let _ = busy_message("destroy", &snap_name); // the OpenZFS EBUSY wording
-                return Err(Error::TemporarilyUnavailable);
+        // The "has clones" gate (C `dsl_destroy.c:86-90`'s
+        // `ds_num_children > 1`), protocol-dispatched ([`Self::snap_clone_count`]).
+        let has_clones = self.snap_clone_count(snap_dsobj, txg)? > 0;
+        if defer {
+            // G1 (C `dsl_destroy.c:323-333`): a deferred destroy of a held or
+            // cloned snap parks it — set `DS_FLAG_DEFER_DESTROY`, persist, and
+            // leave the record in place (the clone's destroy later reclaims it).
+            if has_holds || has_clones {
+                let snap = self
+                    .datasets
+                    .get_mut(&snap_dsobj)
+                    .ok_or(Error::DatasetNotFound)?;
+                snap.ds.ds_flags |= DS_FLAG_DEFER_DESTROY;
+                self.write_dataset(snap_dsobj, txg)?;
+                return Ok(());
             }
+            // defer + no holds + no clones: C frees it now — fall through to
+            // the inline reclaim.
+        } else if has_holds || has_clones {
+            // The gates (C `EBUSY` for a hold; the clone case is `EEXIST` in
+            // C, `EBUSY` in OX — the documented O11 divergence).
+            let _ = busy_message("destroy", &snap_name); // the OpenZFS EBUSY wording
+            return Err(Error::TemporarilyUnavailable);
         }
-        // The record reclaim (layout-dispatched, child before parent).
-        if self.layout == DslLayout::New {
-            self.free_snapshot_new(&snap_name, snap_dsobj, txg)?;
-        } else {
-            self.name_remove(&snap_name, txg)?;
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
-            mos.free_object(snap_dsobj, txg, &self.arc, &self.exec)?;
-            self.sb = mos.close();
-            self.datasets.remove(&snap_dsobj);
-        }
-        // The head: unchain + the charge-back (C `dsl_dataset_destroy_snap_sync`
-        // prev/next rewiring + dir-undirty). The chain is newest-first, so
-        // the head's `ds_next_snap_obj` (when it pointed at the freed record)
-        // and every surviving link into it skip to the record's successor.
-        {
-            let head = self
-                .datasets
-                .get_mut(&head_dsobj)
-                .ok_or(Error::DatasetNotFound)?;
-            head.ds.ds_num_children = head.ds.ds_num_children.saturating_sub(1);
-            if head.ds.ds_next_snap_obj == snap_dsobj {
-                head.ds.ds_next_snap_obj = next_snap_obj;
-            }
-            let _ = head.snapnames.remove(tag);
-        }
-        let survivors: Vec<u64> = self
-            .dataset(head_dsobj)
-            .map(|h| h.snapnames.values().copied().collect())
-            .unwrap_or_default();
-        for survivor in survivors {
-            if let Some(snap) = self.datasets.get_mut(&survivor) {
-                if snap.ds.ds_next_snap_obj == snap_dsobj {
-                    snap.ds.ds_next_snap_obj = next_snap_obj;
-                    self.write_dataset(survivor, txg)?;
-                }
-            }
-        }
-        self.snapshot_unduse_space(head_dsobj, DSL_DATASET_SPACE);
-        self.write_dataset(head_dsobj, txg)?;
-        Ok(())
+        // The record reclaim + unchain (the shared helper).
+        self.free_snap_and_unchain(head_dsobj, tag, txg)
     }
 
-    /// Reclaim one NEW-layout snapshot record: unwire the `tag` entry from
-    /// the head's `ds_snapnames_zapobj` (the commit point), free the seven
-    /// objects (child before parent), drop the in-memory entry.
+    /// Reclaim one NEW-layout snapshot record (C `dsl_dataset_destroy_snap_
+    /// sync`, dsl_destroy.c:390-567): free the deadlist (B1: the pool-shared
+    /// `empty_bpobj` is refcount-decremented, never double-freed), unwire the
+    /// `tag` entry from the head's `ds_snapnames_zapobj` (the commit point),
+    /// free the snapshot's own `ds_next_clones_obj` (C's G7 `ASSERT0(
+    /// zap_count == 0)` guard), the `ds_props_obj` / `ds_userrefs_obj`, and
+    /// the dataset record.
+    ///
+    /// **G4** — the dir, child map, dir-props, and `ds_snapnames_zapobj`
+    /// belong to the **dir**, not the snapshot: an OX-created snapshot
+    /// ([`Self::snapshot_new`]) owns its dir, so those go too; a C-shape
+    /// origin snapshot **shares** the head's dir and C `dsl_dir_rele`s it
+    /// (dsl_destroy.c:565) — it is never freed. Freeing the shared dir's
+    /// objects here would free the head's live child map / props.
     fn free_snapshot_new(&mut self, snap_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
-        // Capture the snapshot's seven objects + the head's snapname map
-        // before any `mut self` I/O (NLL: don't hold the `datasets` borrow).
-        let (dir, childmap, props, snapmap, deadlist, head_snapmap) = {
+        // Capture the snapshot's objects + the head's snapname map + the
+        // shared-dir discriminator before any `mut self` I/O (NLL: don't
+        // hold the `datasets` borrow).
+        let (
+            dir,
+            childmap,
+            dir_props,
+            snapmap,
+            deadlist,
+            head_snapmap,
+            next_clones,
+            ds_props,
+            ds_userrefs,
+            shared_dir,
+        ) = {
             let d = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
             let dir = d.ds.ds_dir_obj;
             let childmap = d.dd.dd_child_dir_zapobj;
-            let props = d.dd.dd_props_zapobj;
+            let dir_props = d.dd.dd_props_zapobj;
             let snapmap = d.ds.ds_snapnames_zapobj;
             let deadlist = d.ds.ds_deadlist_obj;
-            let head_snapmap = snap_name
+            let next_clones = d.ds.ds_next_clones_obj;
+            let ds_props = d.ds.ds_props_obj;
+            let ds_userrefs = d.ds.ds_userrefs_obj;
+            // The head (`snap_name` is `head@tag`) — its dir (G4) + snapname
+            // map (the commit-point unwire).
+            let (head_dir, head_snapmap) = snap_name
                 .rsplit_once('@')
-                .and_then(|(head, _)| self.datasets.values().find(|p| p.name == head))
-                .map(|p| p.ds.ds_snapnames_zapobj)
-                .unwrap_or(0);
-            (dir, childmap, props, snapmap, deadlist, head_snapmap)
+                .and_then(|(head, _)| {
+                    self.datasets
+                        .values()
+                        .find(|p| p.name == head)
+                        .map(|p| (p.ds.ds_dir_obj, p.ds.ds_snapnames_zapobj))
+                })
+                .unwrap_or((0, 0));
+            // G4: the snapshot **shares** the head's dir (a C-shape origin
+            // snapshot) iff both `ds_dir_obj` agree and are non-zero — an
+            // OX-created snapshot owns a distinct dir.
+            let shared_dir = dir != 0 && dir == head_dir;
+            (
+                dir,
+                childmap,
+                dir_props,
+                snapmap,
+                deadlist,
+                head_snapmap,
+                next_clones,
+                ds_props,
+                ds_userrefs,
+                shared_dir,
+            )
         };
 
-        // The deadlist's seed bpobj (C `dsl_deadlist_free`) — read it from
-        // the deadlist ZAP before the object goes.
-        let dl_bpobj = self.deadlist_seed_bpobj(deadlist, txg);
-
         // Unwire the `tag` entry from the head's `ds_snapnames_zapobj` (C
-        // `zap_remove` on the head's `ds_snapnames_zapobj`).
+        // `dsl_dataset_snap_remove`, dsl_destroy.c:530-535).
         if head_snapmap != 0 {
             let tag = snap_name
                 .rsplit_once('@')
@@ -5348,14 +5893,54 @@ impl DslPool {
             self.with_zap(txg, head_snapmap, |zap, io| zap.remove(tag.as_bytes(), io))?;
         }
 
-        // Free the seven objects (child before parent, C order).
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
-        for obj in [childmap, props, snapmap, dl_bpobj, deadlist, dir, dsobj] {
-            if obj != 0 {
-                mos.free_object(obj, txg, &self.arc, &self.exec)?;
+        // The deadlist (C `dsl_deadlist_free`, dsl_destroy.c:437; B1: the
+        // pool-shared `empty_bpobj` is refcount-decremented, never
+        // double-freed).
+        self.destroy_deadlist(deadlist, txg)?;
+
+        // G7 (C `dsl_destroy.c:550-558`): the snapshot's `ds_next_clones_obj`
+        // ZAP must be **empty** before it is freed — C
+        // `ASSERT0(zap_count(..., dsl_dataset_phys(ds)->ds_next_clones_obj,
+        // &count) && count == 0)` (a live clone would be a C panic). A
+        // non-empty ZAP is the mapped `Corrupt`. Checked before the `mos`
+        // session below (a `with_zap` reassigns `self.sb`; don't straddle it
+        // with an open `mos`).
+        let free_next_clones = if next_clones != 0 {
+            let count = self.with_zap(txg, next_clones, |zap, io| zap.count(io))?;
+            if count != 0 {
+                return Err(Error::Corrupt);
             }
+            true
+        } else {
+            false
+        };
+
+        // Free the remaining objects (child before parent, C order). G4:
+        // the dir / child map / dir-props / `ds_snapnames_zapobj` go **only
+        // when the snapshot owns its dir** (OX-shape); a C-shape snapshot's
+        // dir is the head's and must survive.
+        {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            if !shared_dir {
+                for obj in [childmap, dir_props, snapmap, dir] {
+                    if obj != 0 {
+                        mos.free_object(obj, txg, &self.arc, &self.exec)?;
+                    }
+                }
+            }
+            if free_next_clones {
+                mos.free_object(next_clones, txg, &self.arc, &self.exec)?;
+            }
+            if ds_props != 0 {
+                mos.free_object(ds_props, txg, &self.arc, &self.exec)?;
+            }
+            if ds_userrefs != 0 {
+                mos.free_object(ds_userrefs, txg, &self.arc, &self.exec)?;
+            }
+            // The dataset record (C `dmu_object_free_zapified`, dsl_destroy.c:567).
+            mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
+            self.sb = mos.close();
         }
-        self.sb = mos.close();
         self.datasets.remove(&dsobj);
         // The dataset graph changed: refresh the C-visible MOS at the next
         // sync (K4).
@@ -8326,6 +8911,14 @@ mod tests {
     const VDEV: u64 = 8 << 20; // 8 MiB
     const ASHIFT: u64 = 12; // 4 KiB sectors (the mock device's ashift)
     const TXG: Txg = Txg::from_u64(1);
+    /// The txg a dataset created **after** the pool (the origin) is stamped:
+    /// C always creates a pool's datasets at a txg strictly after its
+    /// `$ORIGIN` (pool create is txg 1; the first `zfs create` is a later
+    /// txg), so the dataset's own data is born **after** its
+    /// `ds_prev_snap_txg` and the destroy birth-gate (B2, 99.08 P1.2) frees it
+    /// rather than keeping it as "shared". Tests that create + destroy a
+    /// dataset must straddle this boundary (data at `TXG2`, origin at `TXG`).
+    const TXG2: Txg = Txg::from_u64(2);
     const NOW: u64 = 1_700_000_000; // fixed epoch seconds (deterministic test input)
     /// The D1/D2 layout for the 2-leaf test pool (a single-disk `Disk`/`File`
     /// pair under one top), matching the leaf count `create_with_config` gets.
@@ -10304,6 +10897,445 @@ mod tests {
                 "the clone entry is removed from the ZAP {zobj}"
             );
         }
+    }
+
+    // -- P2.1 (O11) destroy-path C-parity: the G1–G7 deltas ---------------
+    //
+    // These close the clone/origin destroy-path deltas against the C oracle
+    // (`zfs-2.4.4/module/zfs/dsl_destroy.c`). The C-shape cases run against
+    // the `$ORIGIN` pool origin (head + snap share a dir; the pool root is the
+    // origin snap's one clone); the OX-shape cases build a fresh head/snap/
+    // clone on the NEW layout and drive the rmorigin.
+
+    /// P2.1 (a) — C-shape defer-park (G1, C `dsl_destroy.c:323-333`): a
+    /// deferred destroy of the `$ORIGIN` origin snap (which has a live clone,
+    /// the pool root) **parks** it — the `DS_FLAG_DEFER_DESTROY` flag is set
+    /// and **persisted**, the record survives (in-mem + on-disk), the head is
+    /// untouched, and both clone-bookkeeping ZAPs are unmodified (nothing is
+    /// freed; the last clone's later destroy reclaims the snap).
+    #[test]
+    fn c_shape_defer_parks_the_origin_snap() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+
+        let root_dsobj = pool.root_dsobj();
+        let snap_obj = pool
+            .dataset(root_dsobj)
+            .expect("the root")
+            .ds
+            .ds_prev_snap_obj;
+        let head_obj = pool
+            .dataset(snap_obj)
+            .expect("the snap")
+            .ds
+            .ds_next_snap_obj;
+        // The C-shape fixture leaves the head's in-memory `snapnames` empty
+        // (the on-disk map names the snap); populate the mirror before the
+        // destroy (the import walk C's `dsl_dataset_get_snapname` does).
+        pool.dataset_mut(head_obj)
+            .expect("the head")
+            .snapnames
+            .insert("$ORIGIN".to_string(), snap_obj);
+
+        // Both clone-bookkeeping ZAPs name the pool root (the origin snap's
+        // one clone) before the destroy.
+        let (next_clones, clones) = {
+            let snap = pool.dataset(snap_obj).expect("the snap");
+            (snap.ds.ds_next_clones_obj, snap.dd.dd_clones)
+        };
+        for zobj in [next_clones, clones] {
+            assert_eq!(
+                pool.with_zap(TXG, zobj, |zap, io| zap
+                    .lookup(&zap_map_key(root_dsobj), io))
+                    .expect("the root's clone entry"),
+                root_dsobj,
+                "the clone {zobj} ZAP names the root"
+            );
+        }
+
+        // defer + a live clone → park (G1). `destroy_one_snap` (the shared
+        // gate) is driven directly: the C-shape head is named `$ORIGIN`
+        // (no `tank/` prefix), which `resolve_name` cannot reproduce.
+        pool.destroy_one_snap(head_obj, "$ORIGIN", TXG, true)
+            .expect("the deferred destroy parks the snap");
+
+        // The record survives (in-mem + on-disk) with the DEFER flag.
+        assert!(
+            pool.dataset(snap_obj).is_some(),
+            "the parked snap is still in the map"
+        );
+        let snap = pool.dataset(snap_obj).expect("the parked snap");
+        assert_eq!(
+            snap.ds.ds_flags & DS_FLAG_DEFER_DESTROY,
+            DS_FLAG_DEFER_DESTROY,
+            "in-mem DS_FLAG_DEFER_DESTROY is set"
+        );
+
+        // On disk: read the durable bonus back (C `zfs list -t snapshot` / the
+        // import walk reads it — a park that is not durable is a crash bug).
+        const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64;
+        let off = pool
+            .sb()
+            .objset(MOS_OBJSET_ID)
+            .expect("the MOS objset")
+            .objects
+            .get(&snap_obj)
+            .copied()
+            .expect("the snap record's offset");
+        let rec = pool
+            .read_record_for_pack(
+                MOS_OBJSET_ID,
+                snap_obj,
+                off,
+                snap_obj / SLOTS_PER_BLOCK,
+                TXG,
+            )
+            .expect("read the snap record");
+        let ds = DslDatasetPhys::from_bytes(DnodePhys::from_bytes(&rec).bonus());
+        assert_eq!(
+            ds.ds_flags & DS_FLAG_DEFER_DESTROY,
+            DS_FLAG_DEFER_DESTROY,
+            "the durable bonus carries DS_FLAG_DEFER_DESTROY"
+        );
+
+        // The head survives and both clone ZAPs are unmodified (no free ran).
+        assert!(
+            pool.dataset(head_obj).is_some(),
+            "the head survives the park"
+        );
+        for zobj in [next_clones, clones] {
+            assert_eq!(
+                pool.with_zap(TXG, zobj, |zap, io| zap
+                    .lookup(&zap_map_key(root_dsobj), io))
+                    .expect("the root's clone entry"),
+                root_dsobj,
+                "the clone {zobj} ZAP is untouched by the park"
+            );
+        }
+    }
+
+    /// P2.1 (e) — C-shape EBUSY (the O11 divergence): a non-deferred destroy
+    /// of the `$ORIGIN` origin snap (which has a live clone) is refused with
+    /// `TemporarilyUnavailable` (C reports the clone case as `EEXIST`; OX
+    /// reports both hold and clone as EBUSY), and the snap is untouched — no
+    /// park, no free.
+    #[test]
+    fn c_shape_non_defer_refuses_a_cloned_origin_snap() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+
+        let root_dsobj = pool.root_dsobj();
+        let snap_obj = pool
+            .dataset(root_dsobj)
+            .expect("the root")
+            .ds
+            .ds_prev_snap_obj;
+        let head_obj = pool
+            .dataset(snap_obj)
+            .expect("the snap")
+            .ds
+            .ds_next_snap_obj;
+        pool.dataset_mut(head_obj)
+            .expect("the head")
+            .snapnames
+            .insert("$ORIGIN".to_string(), snap_obj);
+
+        // non-defer + a live clone → EBUSY (the documented O11 divergence).
+        assert!(
+            matches!(
+                pool.destroy_one_snap(head_obj, "$ORIGIN", TXG, false),
+                Err(Error::TemporarilyUnavailable)
+            ),
+            "a cloned origin snap is EBUSY on a non-deferred destroy"
+        );
+
+        // The snap is untouched (still present, no DEFER flag was set).
+        let snap = pool.dataset(snap_obj).expect("the snap is untouched");
+        assert_eq!(
+            snap.ds.ds_flags & DS_FLAG_DEFER_DESTROY,
+            0,
+            "no DS_FLAG_DEFER_DESTROY was set on the refused destroy"
+        );
+        // Both clone ZAPs still name the root (nothing was freed).
+        let next_clones = snap.ds.ds_next_clones_obj;
+        assert_eq!(
+            pool.with_zap(TXG, next_clones, |zap, io| zap
+                .lookup(&zap_map_key(root_dsobj), io))
+                .expect("the root's clone entry"),
+            root_dsobj,
+            "the next_clones ZAP is untouched by the refused destroy"
+        );
+    }
+
+    /// P2.1 (b) — C-shape shared-dir free set (G4) + the G5 unchain: the
+    /// `$ORIGIN` origin snap **shares** the head's dir, so a direct
+    /// `free_snap_and_unchain` must free only the snap's own objects (its ds
+    /// record + deadlist + the now-empty `ds_next_clones_obj` ZAP, guarded by
+    /// the G7 `count == 0` check) and **keep** the shared dir / child map /
+    /// props; the head's `ds_prev_snap_obj` unwires to the snap's (older)
+    /// link (G5, C `dsl_destroy.c:465-467`) — for the head's only snap, 0.
+    #[test]
+    fn c_shape_free_keeps_the_shared_dir_and_unchains_the_head() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+
+        let root_dsobj = pool.root_dsobj();
+        let snap_obj = pool
+            .dataset(root_dsobj)
+            .expect("the root")
+            .ds
+            .ds_prev_snap_obj;
+        let head_obj = pool
+            .dataset(snap_obj)
+            .expect("the snap")
+            .ds
+            .ds_next_snap_obj;
+
+        // The snap shares the head's dir (G4's discriminator) and the head's
+        // `ds_prev_snap_obj` points at the snap (the G5 link to rewire).
+        let (shared_dir, head_childmap, head_props, next_clones, snap_deadlist) = {
+            let head = pool.dataset(head_obj).expect("the head");
+            let snap = pool.dataset(snap_obj).expect("the snap");
+            assert_eq!(
+                snap.ds.ds_dir_obj, head.ds.ds_dir_obj,
+                "the origin snap shares the head's dir (G4)"
+            );
+            assert_eq!(
+                head.ds.ds_prev_snap_obj, snap_obj,
+                "the head's G5 link points at the snap"
+            );
+            (
+                head.ds.ds_dir_obj,
+                head.dd.dd_child_dir_zapobj,
+                head.dd.dd_props_zapobj,
+                snap.ds.ds_next_clones_obj,
+                snap.ds.ds_deadlist_obj,
+            )
+        };
+
+        // The root is the snap's only clone; remove it from the
+        // `next_clones` ZAP so the G7 `count == 0` guard passes (a live clone
+        // would be a C `ASSERT0` panic, mapped to `Corrupt`).
+        pool.with_zap(TXG, next_clones, |zap, io| {
+            zap.remove(&zap_map_key(root_dsobj), io)
+        })
+        .expect("remove the root's clone entry");
+
+        // The head's in-memory snap map (the C-shape fixture leaves it empty).
+        pool.dataset_mut(head_obj)
+            .expect("the head")
+            .snapnames
+            .insert("$ORIGIN".to_string(), snap_obj);
+
+        // The direct free + unchain (the rmorigin's reclaim path).
+        pool.free_snap_and_unchain(head_obj, "$ORIGIN", TXG)
+            .expect("free the origin snap");
+
+        let mos = pool.sb().objset(MOS_OBJSET_ID).expect("the MOS objset");
+        // The shared dir + the head's child map / props survive (G4: a C-shape
+        // snapshot's dir is the head's, never freed).
+        assert!(
+            mos.objects.contains_key(&shared_dir),
+            "the shared $ORIGIN dir survives"
+        );
+        assert!(
+            mos.objects.contains_key(&head_childmap),
+            "the head's child map survives"
+        );
+        assert!(
+            mos.objects.contains_key(&head_props),
+            "the head's props ZAP survives"
+        );
+        // The snap's own objects are freed.
+        assert!(
+            !mos.objects.contains_key(&snap_obj),
+            "the snap's ds record is freed"
+        );
+        assert!(
+            !mos.objects.contains_key(&snap_deadlist),
+            "the snap's deadlist is freed"
+        );
+        assert!(
+            !mos.objects.contains_key(&next_clones),
+            "the emptied next_clones ZAP is freed (G7)"
+        );
+
+        // The head is unwired (G5: `ds_prev_snap_obj` → the snap's older link,
+        // 0 for the head's only snap) and loses the snapname.
+        let head = pool.dataset(head_obj).expect("the head survives");
+        assert_eq!(
+            head.ds.ds_prev_snap_obj, 0,
+            "the head's ds_prev_snap_obj unwires (G5)"
+        );
+        assert!(
+            head.snap_lookup("$ORIGIN").is_none(),
+            "the head lost the snapname"
+        );
+        // The snap is gone (in-mem).
+        assert!(
+            pool.dataset(snap_obj).is_none(),
+            "the snap is gone (in-mem)"
+        );
+    }
+
+    /// P2.1 (d) — OX-shape full rmorigin (G2, C `dsl_destroy.c:1169-1175`):
+    /// the last clone's destroy of a parked (deferred) origin snapshot
+    /// reclaims the snapshot — the snap record + its own objects are freed
+    /// (in-mem + MOS), the head unwires + loses the snapname, while the head's
+    /// own dir / child map / props survive.
+    #[test]
+    fn ox_shape_last_clone_destroy_reclaims_parked_snapshot() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+
+        pool.create_dataset("data", TXG).expect("create the head");
+        let head_dsobj = pool.dataset_by_name("tank/data").expect("the head").dsobj;
+        let snap_dsobj = pool.snapshot("tank/data", "s1", TXG).expect("the snapshot");
+        pool.clone_dataset("tank/data@s1", "tank/dataclone", TXG)
+            .expect("the clone");
+        let clone_dsobj = pool
+            .dataset_by_name("tank/dataclone")
+            .expect("the clone")
+            .dsobj;
+
+        // The OX-shape snapshot owns its dir (G4: `shared_dir` is false, so
+        // the full free set applies). Capture its objects + the head's.
+        let snap_objs = {
+            let snap = pool.dataset(snap_dsobj).expect("the snap");
+            (
+                snap.ds.ds_dir_obj,
+                snap.dd.dd_child_dir_zapobj,
+                snap.dd.dd_props_zapobj,
+                snap.ds.ds_snapnames_zapobj,
+                snap.ds.ds_deadlist_obj,
+            )
+        };
+        let head_objs = {
+            let head = pool.dataset(head_dsobj).expect("the head");
+            (
+                head.ds.ds_dir_obj,
+                head.dd.dd_child_dir_zapobj,
+                head.dd.dd_props_zapobj,
+            )
+        };
+
+        // Park the cloned snapshot (G1: defer + a live clone).
+        pool.destroy_snaps("tank/data", vec!["s1".to_string()], TXG, true)
+            .expect("the deferred destroy parks the snap");
+        assert_eq!(
+            pool.dataset(snap_dsobj).expect("the snap").ds.ds_flags & DS_FLAG_DEFER_DESTROY,
+            DS_FLAG_DEFER_DESTROY,
+            "the snap is parked"
+        );
+
+        // The last clone's destroy triggers the rmorigin.
+        pool.destroy_dataset("tank/dataclone", TXG, false, false)
+            .expect("destroy the last clone");
+
+        let mos = pool.sb().objset(MOS_OBJSET_ID).expect("the MOS objset");
+        assert!(pool.dataset(clone_dsobj).is_none(), "the clone is gone");
+        assert!(
+            pool.dataset(snap_dsobj).is_none(),
+            "the snap is gone (in-mem)"
+        );
+        assert!(
+            !mos.objects.contains_key(&snap_dsobj),
+            "the snap's ds record is freed"
+        );
+        // The snap's own objects are freed (OX-shape owns its dir).
+        for obj in [
+            snap_objs.0,
+            snap_objs.1,
+            snap_objs.2,
+            snap_objs.3,
+            snap_objs.4,
+        ] {
+            if obj != 0 {
+                assert!(
+                    !mos.objects.contains_key(&obj),
+                    "the snap object {obj} is freed"
+                );
+            }
+        }
+        // The head's dir / child map / props survive.
+        for obj in [head_objs.0, head_objs.1, head_objs.2] {
+            assert!(
+                mos.objects.contains_key(&obj),
+                "the head object {obj} survives"
+            );
+        }
+        // The head unwires + loses the snapname.
+        let head = pool.dataset(head_dsobj).expect("the head survives");
+        assert!(
+            head.snap_lookup("s1").is_none(),
+            "the head lost the snapname"
+        );
+        assert_ne!(head.ds.ds_next_snap_obj, snap_dsobj, "the head is unwired");
+    }
+
+    /// P2.1 (c) — two-clone O13 origin: with two clones of a parked snapshot,
+    /// the **first** clone's destroy keeps the snap parked (a second clone
+    /// still holds a ref — the rmorigin's `count == 1` predicate is false),
+    /// and the **second** (last) clone's destroy triggers the rmorigin that
+    /// reclaims the parked snap.
+    #[test]
+    fn ox_shape_two_clones_first_keeps_parked_second_reclaims() {
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool, _root) = new_layout_pool(mem.clone());
+
+        pool.create_dataset("data", TXG).expect("create the head");
+        let head_dsobj = pool.dataset_by_name("tank/data").expect("the head").dsobj;
+        let snap_dsobj = pool.snapshot("tank/data", "s1", TXG).expect("the snapshot");
+        pool.clone_dataset("tank/data@s1", "tank/c1", TXG)
+            .expect("clone c1");
+        pool.clone_dataset("tank/data@s1", "tank/c2", TXG)
+            .expect("clone c2");
+        let c1 = pool.dataset_by_name("tank/c1").expect("c1").dsobj;
+        let c2 = pool.dataset_by_name("tank/c2").expect("c2").dsobj;
+        assert_eq!(
+            pool.dataset(snap_dsobj).expect("the snap").dd.dd_clones,
+            2,
+            "two clone refs"
+        );
+
+        // Park the cloned snapshot (G1).
+        pool.destroy_snaps("tank/data", vec!["s1".to_string()], TXG, true)
+            .expect("the deferred destroy parks the snap");
+        assert_eq!(
+            pool.dataset(snap_dsobj).expect("the snap").ds.ds_flags & DS_FLAG_DEFER_DESTROY,
+            DS_FLAG_DEFER_DESTROY,
+            "the snap is parked"
+        );
+
+        // First clone's destroy: the second clone still holds a ref, so the
+        // rmorigin is deferred (the `count == 1` predicate is false) and the
+        // snap stays parked.
+        pool.destroy_dataset("tank/c1", TXG, false, false)
+            .expect("destroy c1");
+        assert!(pool.dataset(c1).is_none(), "c1 is gone");
+        assert!(
+            pool.dataset(snap_dsobj).is_some(),
+            "the snap survives the first clone's destroy"
+        );
+        assert_eq!(
+            pool.dataset(snap_dsobj).expect("the snap").dd.dd_clones,
+            1,
+            "one clone ref remains"
+        );
+
+        // Second (last) clone's destroy: the rmorigin reclaims the parked snap.
+        pool.destroy_dataset("tank/c2", TXG, false, false)
+            .expect("destroy c2");
+        assert!(pool.dataset(c2).is_none(), "c2 is gone");
+        assert!(
+            pool.dataset(snap_dsobj).is_none(),
+            "the rmorigin reclaims the parked snap"
+        );
+        let head = pool.dataset(head_dsobj).expect("the head survives");
+        assert!(
+            head.snap_lookup("s1").is_none(),
+            "the head lost the snapname"
+        );
     }
 
     /// O1 (reopen): the `$ORIGIN` exemption survives a reopen — a second
@@ -13284,24 +14316,28 @@ mod tests {
             .expect("sync the B→A pool (materialize the space maps)");
         // Two fixture child datasets: `data` is the untouched control
         // (the destroy must not clobber it), `data2` is the free/destroy
-        // target. The pre-target baseline (`f0`) is captured **before**
-        // `data2` exists: C frees **all** of a dataset's used space on
-        // destroy (`dsl_async_dataset_destroy` moves the whole `DD_USED_HEAD`
-        // to the free dir), so the create→write→free→destroy cycle must
-        // return the allocator to exactly this level — no leak, no
-        // double-free.
+        // target. Both are created at `TXG2` — strictly **after** the pool's
+        // `$ORIGIN` (txg `TXG`) — so each's data is born after its
+        // `ds_prev_snap_txg` and the destroy birth-gate (B2) releases it as
+        // unique rather than keeping it as shared (C creates a pool's datasets
+        // at a later txg than the origin). The pre-target baseline (`f0`)
+        // is captured **before** `data2` exists: C frees **all** of a
+        // dataset's used space on destroy (`dsl_async_dataset_destroy` moves
+        // the whole `DD_USED_HEAD` to the free dir), so the create→write→
+        // free→destroy cycle must return the allocator to exactly this
+        // level — no leak, no double-free.
         pool1
-            .create_dataset("data", TXG)
+            .create_dataset("data", TXG2)
             .expect("create the control dataset");
         pool1
-            .sync(TXG)
+            .sync(TXG2)
             .expect("sync (wire the control's data objset)");
         let f0 = pool1.free_space();
         pool1
-            .create_dataset("data2", TXG)
+            .create_dataset("data2", TXG2)
             .expect("create the target dataset");
         pool1
-            .sync(TXG)
+            .sync(TXG2)
             .expect("sync (wire the target's data objset)");
         let data_dsobj = pool1
             .dataset_by_name("tank/data")
@@ -13528,6 +14564,488 @@ mod tests {
             f0,
             "the persisted space maps reflect the frees (disk truth)"
         );
+    }
+
+    // -- O11 Phase 1 (99.08): destroy-path C-parity -------------------------
+    // The handoff's pending unit tests: B1 (the shared `empty_bpobj`
+    // refcount protocol), B4 (the name-removal commit order), and B5 (the
+    // head-errlog free). Each wires the C-origin shape a C-created pool
+    // carries, imports it (A→B), and asserts the destroy's C-parity.
+
+    #[test]
+    fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
+        // (1) A B→A pool + two datasets. C would claim the `empty_bpobj`
+        //     feature as these are created (refcount 0→1→2), so their
+        //     deadlist seeds all name the **one** shared object.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        pool1
+            .sync(TXG)
+            .expect("sync the B→A pool (materialize the space maps)");
+        pool1
+            .create_dataset("data", TXG2)
+            .expect("create the first dataset");
+        pool1.sync(TXG2).expect("sync");
+        pool1
+            .create_dataset("data2", TXG2)
+            .expect("create the second dataset");
+        pool1.sync(TXG2).expect("sync");
+
+        // (2) Wire the C-origin **shared** `empty_bpobj`: a pool-shared bpobj
+        //     object `N` (C `bpobj_alloc_empty`), the pool dir's
+        //     `empty_bpobj -> N` key, the `features_for_write` refcount
+        //     `com.delphix:empty_bpobj -> 2` (one per seeded deadlist), and
+        //     both datasets' deadlist seeds pointing at `N` (C
+        //     `dsl_deadlist_add_key` names the shared object once the feature
+        //     is active). The per-dataset private seeds it replaces are
+        //     orphaned by the fixture and never freed — the test does not
+        //     assert free space (B2's birth-gate test owns that invariant).
+        let n = {
+            let mut mos = Objset::open(
+                pool1.sb.clone(),
+                &pool1.arc,
+                MOS_OBJSET_ID,
+                TXG,
+                &pool1.exec,
+            )
+            .expect("the MOS");
+            let n = mos.next_object();
+            mos.create_object(
+                n,
+                MOS_BLOCKSIZE,
+                ot::BPOBJ,
+                ot::BPOBJ_HDR,
+                &[0u8; FREE_BPOBJ_BONUS_LEN],
+                TXG,
+                &pool1.exec,
+            )
+            .expect("the shared empty_bpobj");
+            pool1.sb = mos.close();
+            n
+        };
+        let feat_write = {
+            let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
+            let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)
+                .expect("the pool dir");
+            let fw = zap
+                .lookup(b"features_for_write", &io)
+                .expect("the `features_for_write` key");
+            let _ = zap.close();
+            fw
+        };
+        {
+            let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
+            let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)
+                .expect("the pool dir");
+            zap.update(b"empty_bpobj", n, &io)
+                .expect("wire `empty_bpobj -> N`");
+            pool1.sb = zap.close();
+        }
+        {
+            let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
+            let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, feat_write, &io)
+                .expect("features_for_write");
+            zap.update(EMPTY_BPOBJ_GUID, 2, &io)
+                .expect("seed the refcount at 2");
+            pool1.sb = zap.close();
+        }
+        for name in ["data", "data2"] {
+            let dlist = pool1
+                .dataset_by_name(&format!("tank/{name}"))
+                .expect("the dataset")
+                .ds
+                .ds_deadlist_obj;
+            let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
+            let mut zap =
+                Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
+            zap.update(&deadlist_key(0), n, &io)
+                .expect("seed the deadlist at the shared bpobj");
+            pool1.sb = zap.close();
+        }
+        pool1.sync(TXG).expect("sync (wire the shared bpobj)");
+
+        // (3) A→B import: loads `empty_bpobj = N` + `features_write_obj`.
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the MOS root");
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+            None,
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+        assert_eq!(
+            pool.empty_bpobj,
+            Some(n),
+            "the import loads the pool's shared `empty_bpobj`"
+        );
+
+        // (4) Destroy #1: `N`'s refcount 2→1 — `N` **survives** (not freed),
+        //     the pool dir key + the refcount entry stay. (The M1 bug was the
+        //     unconditional free of `N` here, which made destroy #2
+        //     `NotFound`.)
+        pool.destroy_dataset("data", TXG2, false, false)
+            .expect("destroy #1 (refcount 2→1; the M1 bug would free N here)");
+        pool.sync(TXG2).expect("sync");
+        assert!(
+            pool.sb()
+                .objset(MOS_OBJSET_ID)
+                .expect("the MOS")
+                .objects
+                .contains_key(&n),
+            "the shared bpobj survives the first destroy (refcount 1, not 0)"
+        );
+        {
+            let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+            let mut dir =
+                Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            assert_eq!(
+                dir.lookup(b"empty_bpobj", &io)
+                    .expect("the `empty_bpobj` key stays (refcount > 0)"),
+                n
+            );
+            let fw = dir
+                .lookup(b"features_for_write", &io)
+                .expect("features_for_write");
+            let _ = dir.close();
+            let mut fzap =
+                Zap::open(pool.sb.clone(), MOS_OBJSET_ID, fw, &io).expect("features_for_write");
+            assert_eq!(
+                fzap.lookup(EMPTY_BPOBJ_GUID, &io),
+                Ok(1),
+                "the refcount is 1 after the first destroy (C `feature_sync` keeps the entry)"
+            );
+            let _ = fzap.close();
+        }
+
+        // (5) Destroy #2: the refcount 1→0 — `N` is freed **exactly once**,
+        //     the pool dir key is removed, and the refcount entry is kept at
+        //     0 (C `feature_sync` writes the new count; it never deletes the
+        //     entry).
+        pool.destroy_dataset("data2", TXG2, false, false)
+            .expect("destroy #2 (refcount 1→0; N freed exactly once)");
+        pool.sync(TXG2).expect("sync");
+        assert!(
+            !pool
+                .sb()
+                .objset(MOS_OBJSET_ID)
+                .expect("the MOS")
+                .objects
+                .contains_key(&n),
+            "the shared bpobj is freed on the last refcount drop (0)"
+        );
+        {
+            let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+            let mut dir =
+                Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            assert!(
+                dir.lookup(b"empty_bpobj", &io).is_err(),
+                "the `empty_bpobj` key is removed on refcount 0"
+            );
+            let fw = dir
+                .lookup(b"features_for_write", &io)
+                .expect("features_for_write");
+            let _ = dir.close();
+            let mut fzap =
+                Zap::open(pool.sb.clone(), MOS_OBJSET_ID, fw, &io).expect("features_for_write");
+            assert_eq!(
+                fzap.lookup(EMPTY_BPOBJ_GUID, &io),
+                Ok(0),
+                "the refcount entry is kept at 0 (C `feature_sync` writes, never deletes, the count)"
+            );
+            let _ = fzap.close();
+        }
+    }
+
+    #[test]
+    fn c_origin_destroy_frees_the_deadlist_bpobj() {
+        // The deadlist free (step 2 of [`Self::free_dataset_new`], C
+        // `dsl_deadlist_free`) has two paths: a pool-shared `empty_bpobj`
+        // (refcount-decremented — the M1/B1 invariant, covered by
+        // [`c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero`])
+        // and every **other** deadlist entry (freed outright via
+        // `Objset::free_object`). This test wires a C-origin deadlist whose
+        // single entry is a **plain** bpobj (not the pool's `empty_bpobj`) and
+        // verifies the destroy frees it exactly once, frees the deadlist ZAP
+        // itself last (C `dsl_deadlist.c:414`), and reaches the commit point
+        // (the name `zap_remove`, step 4) — i.e. the whole destroy completes.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        pool1.sync(TXG).expect("sync the B→A pool");
+        pool1
+            .create_dataset("data4", TXG2)
+            .expect("create the target dataset");
+        pool1.sync(TXG2).expect("sync");
+        let dlist = pool1
+            .dataset_by_name("tank/data4")
+            .expect("the dataset")
+            .ds
+            .ds_deadlist_obj;
+        // A plain bpobj (not the pool's `empty_bpobj`), so the destroy's deadlist
+        // free takes the `free_object` path, not the refcount-decrement path.
+        let n = {
+            let mut mos = Objset::open(
+                pool1.sb.clone(),
+                &pool1.arc,
+                MOS_OBJSET_ID,
+                TXG,
+                &pool1.exec,
+            )
+            .expect("the MOS");
+            let n = mos.next_object();
+            mos.create_object(
+                n,
+                MOS_BLOCKSIZE,
+                ot::BPOBJ,
+                ot::BPOBJ_HDR,
+                &[0u8; FREE_BPOBJ_BONUS_LEN],
+                TXG,
+                &pool1.exec,
+            )
+            .expect("the plain deadlist bpobj");
+            pool1.sb = mos.close();
+            n
+        };
+        {
+            let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
+            let mut zap =
+                Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
+            zap.update(&deadlist_key(0), n, &io)
+                .expect("seed the deadlist at the plain bpobj");
+            pool1.sb = zap.close();
+        }
+        pool1
+            .sync(TXG)
+            .expect("sync (wire the plain bpobj deadlist)");
+
+        // A→B import: the deadlist carries a valid bpobj, so the import's
+        // deadlist read succeeds (a non-bpobj entry would trip it — an
+        // artificial corruption C never produces).
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the MOS root");
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+            None,
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+
+        // The destroy completes: the plain bpobj is freed (the `free_object`
+        // path), the deadlist ZAP is freed, and the commit point (the name
+        // removal) is reached.
+        pool.destroy_dataset("data4", TXG2, false, false)
+            .expect("the destroy completes (frees the plain deadlist bpobj)");
+        pool.sync(TXG2).expect("sync");
+
+        // The plain bpobj is freed (gone from the MOS registry) — the
+        // `free_object` path, not the refcount path (it is not the pool's
+        // `empty_bpobj`, so `bpobj_decr_empty` is never taken).
+        assert!(
+            !pool
+                .sb()
+                .objset(MOS_OBJSET_ID)
+                .expect("the MOS")
+                .objects
+                .contains_key(&n),
+            "the plain deadlist bpobj is freed by the destroy's deadlist free"
+        );
+        // The deadlist ZAP itself is freed (C `dsl_deadlist.c:414`).
+        assert!(
+            !pool
+                .sb()
+                .objset(MOS_OBJSET_ID)
+                .expect("the MOS")
+                .objects
+                .contains_key(&dlist),
+            "the deadlist ZAP is freed (C `dsl_deadlist.c:414` — the last object)"
+        );
+        // The commit point was reached: the name is gone and the dataset is
+        // no longer visible.
+        assert!(
+            pool.dataset_by_name("tank/data4").is_none(),
+            "the commit point was reached (the name is removed, the dataset is gone)"
+        );
+        let names: alloc::collections::BTreeSet<_> =
+            pool.datasets().values().map(|d| d.name.clone()).collect();
+        assert!(
+            !names.contains("tank/data4"),
+            "the dataset is no longer named (the destroy completed)"
+        );
+    }
+
+    #[test]
+    fn c_origin_destroy_frees_the_head_errlog() {
+        // The B5 invariant (99.08): the destroy's **last** object is the
+        // head's errlog — its entry in each `head_errlog` top ZAP
+        // (`errlog_scrub` / `errlog_last`) and the per-ds errlog ZAP that
+        // entry names. C `spa_delete_dataset_errlog` frees the per-ds ZAP
+        // named by **each** top ZAP (spa_errlog.c:1367-1371) — the scrub and
+        // last per-ds ZAPs are **distinct** objects (a shared one would hit
+        // C's `VERIFY0(dmu_object_free)` panic) — so the fixture carries the
+        // two distinct per-ds ZAPs.
+        let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+        let (mut pool1, _root) = new_layout_pool(mem.clone());
+        pool1.sync(TXG).expect("sync the B→A pool");
+        pool1
+            .create_dataset("data5", TXG2)
+            .expect("create the target dataset");
+        pool1.sync(TXG2).expect("sync");
+        let dsobj = pool1
+            .dataset_by_name("tank/data5")
+            .expect("the dataset")
+            .dsobj;
+
+        // Wire the C `head_errlog` top ZAPs: two top ZAPs (`errlog_scrub` /
+        // `errlog_last`), each with an entry `zap_map_key(dsobj) -> per-ds`
+        // (C `zap_update_int_key`), and the pool dir's `errlog_scrub` /
+        // `errlog_last` keys. The two per-ds ZAPs are distinct (the C model
+        // above).
+        let (scrub, last, per_ds_scrub, per_ds_last) = {
+            let mut mos = Objset::open(
+                pool1.sb.clone(),
+                &pool1.arc,
+                MOS_OBJSET_ID,
+                TXG,
+                &pool1.exec,
+            )
+            .expect("the MOS");
+            let scrub = mos.next_object();
+            let last = mos.next_object();
+            let per_ds_scrub = mos.next_object();
+            let per_ds_last = mos.next_object();
+            for z in [scrub, last, per_ds_scrub, per_ds_last] {
+                mos.create_object(
+                    z,
+                    MOS_BLOCKSIZE,
+                    ot::ZAP_METADATA,
+                    ot::NONE,
+                    &[],
+                    TXG,
+                    &pool1.exec,
+                )
+                .expect("the errlog ZAP");
+                mos.write(
+                    z,
+                    0,
+                    zap_block0(MOS_BLOCKSIZE),
+                    TXG,
+                    &pool1.arc,
+                    &pool1.exec,
+                )
+                .expect("the ZAP header");
+            }
+            pool1.sb = mos.close();
+            (scrub, last, per_ds_scrub, per_ds_last)
+        };
+        let key = zap_map_key(dsobj); // C `zap_add_int_key`'s hex form
+        {
+            let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
+            let mut zap =
+                Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, scrub, &io).expect("the scrub top ZAP");
+            zap.update(&key, per_ds_scrub, &io)
+                .expect("wire the scrub per-ds errlog");
+            pool1.sb = zap.close();
+            let mut zap =
+                Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, last, &io).expect("the last top ZAP");
+            zap.update(&key, per_ds_last, &io)
+                .expect("wire the last per-ds errlog");
+            pool1.sb = zap.close();
+            let mut dir = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)
+                .expect("the pool dir");
+            dir.update(b"errlog_scrub", scrub, &io)
+                .expect("wire `errlog_scrub`");
+            dir.update(b"errlog_last", last, &io)
+                .expect("wire `errlog_last`");
+            pool1.sb = dir.close();
+        }
+        pool1.sync(TXG).expect("sync (wire the head errlog)");
+
+        // Import: loads `errlog_scrub` + `errlog_last` (B5 P1.5).
+        let ms_array = pool1
+            .metaslab_array_obj()
+            .expect("the metaslab_array object");
+        let root = pool1.last_mos_root().expect("the MOS root");
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut pool = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+            None,
+        )
+        .expect("open_from_c_root");
+        pool.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+        assert_eq!(
+            pool.errlog_scrub,
+            Some(scrub),
+            "the import loads `errlog_scrub`"
+        );
+        assert_eq!(
+            pool.errlog_last,
+            Some(last),
+            "the import loads `errlog_last`"
+        );
+
+        // Destroy: frees the head's errlog (the entry + the per-ds ZAP, in
+        // both top ZAPs).
+        pool.destroy_dataset("data5", TXG2, false, false)
+            .expect("destroy the dataset (frees the head errlog)");
+        pool.sync(TXG2).expect("sync");
+
+        // Both per-ds ZAPs are freed (gone from the MOS registry), and the
+        // entries are removed from BOTH top ZAPs.
+        for per_ds in [per_ds_scrub, per_ds_last] {
+            assert!(
+                !pool
+                    .sb()
+                    .objset(MOS_OBJSET_ID)
+                    .expect("the MOS")
+                    .objects
+                    .contains_key(&per_ds),
+                "the per-ds errlog ZAP {per_ds} is freed"
+            );
+        }
+        {
+            let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+            for top in [scrub, last] {
+                let mut zap =
+                    Zap::open(pool.sb.clone(), MOS_OBJSET_ID, top, &io).expect("the top ZAP");
+                assert!(
+                    zap.lookup(&key, &io).is_err(),
+                    "the `{top}` top ZAP's entry is removed"
+                );
+                let _ = zap.close();
+            }
+        }
     }
 
     #[test]

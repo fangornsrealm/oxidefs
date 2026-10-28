@@ -33,7 +33,7 @@
 
 set -u
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)   # repo root (tests/parity/..)
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"   # repo root (tests/parity/../..)
 PAR=$ROOT/scratch/parity
 OFSROOT=$PAR/o2_ofsroot          # throwaway OX OFS_ROOT for this run
 CP=$PAR/o2_cpool                 # fresh copies of the C control's labels

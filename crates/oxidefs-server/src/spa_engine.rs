@@ -750,14 +750,16 @@ impl SpaPool {
     }
 
     /// Export the pool (C `zpool export`): commit the data layers, write
-    /// the `POOL_STATE_EXPORTED` labels, and close the vdevs.
+    /// the `POOL_STATE_EXPORTED` labels (config + uberblock as a pair at the
+    /// committed txg — the invariant C's import enforces), and close the
+    /// vdevs.
     ///
     /// # Errors
     ///
     /// - [`Error::NotPermitted`] — the pool is not open (re-export);
     /// - the mapped ZIO error on a label write.
     pub fn export(&mut self, force: bool) -> OxideResult<()> {
-        self.spa.export(force)
+        self.spa.export(force, &RealTime)
     }
 
     /// Destroy the pool (C `zpool destroy`, `-f` when `force`): refuse

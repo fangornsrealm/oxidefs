@@ -418,8 +418,10 @@ impl Pool {
     ///   busy`);
     /// - [`Error::DatasetNotFound`] — no such dataset.
     ///
-    /// `defer` (C `zfs destroy -d`, snapshot-only) skips the hold / clone
-    /// gates — see [`DslPool::destroy_one_snap`]'s deferred path.
+    /// `defer` (C `zfs destroy -d`, snapshot-only) is not refused by the
+    /// hold / clone gates: C `dsl_destroy.c:323-333` *parks* a held or
+    /// cloned snapshot (record survives, `DS_FLAG_DEFER_DESTROY`) — see
+    /// [`DslPool::destroy_one_snap`]'s deferred path.
     pub fn destroy_dataset(
         &mut self,
         name: &str,
@@ -3608,20 +3610,22 @@ mod tests {
     }
 
     /// K5 §8 D16 — deferred destroy (C `zfs destroy -d` →
-    /// `lzc_destroy_snaps(nv, defer, &err)`): the hold and dependent-clone
-    /// gates are bypassed (probed on OpenZFS: both a held and a cloned
-    /// snapshot defer silently); the hold is dropped with the record, the
-    /// clone survives — and destroying that clone afterwards still works
-    /// (its `dd_origin_obj` now dangles; the clone-ref write in
-    /// `free_dataset` must tolerate the freed origin).
+    /// `lzc_destroy_snaps(nv, defer, &err)`; C `dsl_destroy.c:323-333`):
+    /// a held or cloned snapshot defers **silently** (probed on OpenZFS —
+    /// both a held and a cloned snapshot defer), but C *parks* it: the
+    /// record survives with `DS_FLAG_DEFER_DESTROY`, the hold stays
+    /// visible, the clone survives — and the snapshot is destroyable
+    /// again once the hold is released / the last clone is gone.
+    /// Without `-d` both gates refuse (EBUSY).
     #[test]
-    fn deferred_destroy_bypasses_hold_and_clone_gates() {
+    fn deferred_destroy_parks_held_and_cloned_snaps() {
         let root = temp_root("eng_k5_defer");
         let root = root.path();
         let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
         pool.create_dataset("data", TXG).expect("data");
 
-        // The hold gate: refused without `-d`, bypassed with it.
+        // The hold gate: refused without `-d`; with it, the snap is
+        // PARKED — record + hold survive (C dsl_destroy.c:323-333).
         pool.snapshot("data", "s1", TXG).expect("snap");
         pool.hold("tank/data@s1", "keep", TXG).expect("hold snap");
         assert_eq!(
@@ -3630,14 +3634,18 @@ mod tests {
             Error::TemporarilyUnavailable
         );
         pool.destroy_dataset("tank/data@s1", TXG, false, true)
-            .expect("deferred destroy bypasses the hold gate");
+            .expect("deferred destroy does not refuse a held snap");
+        assert!(pool.dataset("tank/data@s1").is_some());
+        assert!(!pool.holds("tank/data@s1").expect("holds").is_empty());
+        // Release the hold; the snapshot is destroyable again.
+        pool.release("tank/data@s1", "keep", TXG).expect("release");
+        pool.destroy_dataset("tank/data@s1", TXG, false, false)
+            .expect("destroy the snap once the hold is gone");
         assert!(pool.dataset("tank/data@s1").is_none());
-        assert!(pool.holds("tank/data@s1").is_err());
 
-        // The clone gate: refused without `-d`, bypassed with it; the
-        // clone survives and is still destroyable (its origin dsobj is
-        // already freed — the `free_dataset` clone-ref write must not
-        // error on it).
+        // The clone gate: refused without `-d`; with it, the snap is
+        // PARKED and the clone survives; destroying the last clone
+        // unblocks the origin snapshot.
         pool.snapshot("data", "s2", TXG).expect("snap");
         pool.clone("tank/data@s2", "cl1", TXG).expect("clone");
         assert_eq!(
@@ -3646,14 +3654,17 @@ mod tests {
             Error::TemporarilyUnavailable
         );
         pool.destroy_dataset("tank/data@s2", TXG, false, true)
-            .expect("deferred destroy bypasses the clone gate");
-        assert!(pool.dataset("tank/data@s2").is_none());
+            .expect("deferred destroy does not refuse a cloned snap");
+        assert!(pool.dataset("tank/data@s2").is_some());
         assert!(pool.dataset("tank/cl1").is_some());
         pool.destroy_dataset("tank/cl1", TXG, false, false)
-            .expect("clone destroy after the origin was deferred away");
+            .expect("clone destroy after the origin was parked");
         assert!(pool.dataset("tank/cl1").is_none());
+        pool.destroy_dataset("tank/data@s2", TXG, false, false)
+            .expect("the origin snap is destroyable once its last clone is gone");
+        assert!(pool.dataset("tank/data@s2").is_none());
 
-        // The head (and its surviving snapshot) are untouched.
+        // The head is untouched.
         assert!(pool.dataset("tank/data").is_some());
         pool.destroy_dataset("tank/data", TXG, true, false)
             .expect("destroy head");

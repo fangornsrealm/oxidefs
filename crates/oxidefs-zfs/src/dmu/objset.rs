@@ -552,6 +552,96 @@ impl Objset {
         Ok(freed_bytes)
     }
 
+    /// Free object `objid` **with sharing awareness** (C `dmu_free` over the
+    /// `dnode_free_object` / `dnode_block_kill` gate, dsl_destroy.c:724-760):
+    /// the dnode's data blocks are returned to the pool allocator **only if
+    /// their birth txg is strictly after `snap_txg`** (the last snapshot /
+    /// origin before the destroyed one). Blocks born `<= snap_txg` are shared
+    /// with that snapshot / origin (which still references them) and survive —
+    /// their slots are left in the block map. The dnode record free and the
+    /// C-view handling are identical to [`Self::free_object`]: a C-view
+    /// (shared-array) slot is zeroed in place, a raw record is zeroed + freed.
+    ///
+    /// This is the B2 (99.08) destroy-path gate: a C clone's data objset
+    /// carries the origin's shared blocks (low birth) alongside its own unique
+    /// blocks (high birth); only the latter may be freed, or the origin's
+    /// referenced blocks are marked FREE and C's re-import checksums them
+    /// away (the L3 "insufficient replicas" failure).
+    ///
+    /// Returns the number of bytes returned to the pool (shared blocks
+    /// contribute nothing).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn free_object_gated(
+        &mut self,
+        objid: u64,
+        txg: Txg,
+        snap_txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<u64> {
+        // Ensure the dnode is in memory (load it if the object is durable but
+        // not yet held).
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        // The birth gate (C `dnode_free_object`): free only the blocks born
+        // after `snap_txg`; the shared (born `<= snap_txg`) ones survive.
+        let freed = dn.free_object(txg, snap_txg);
+        let dnode_offset = dn.dnode_offset;
+        let is_c_view = self.sb.c_views.contains_key(&(self.id, objid));
+        let mut freed_bytes = 0u64;
+        for (offset, size) in freed {
+            self.sb.free_block(offset, size);
+            freed_bytes += size;
+        }
+        // A C-view record is a slot in a shared dnode-array block (the
+        // re-pack owns its lifecycle); zero the slot in place so a re-hand-out
+        // slot carries no stale `dn_type` / `dn_nlevels` (C `dnode_sync_free`
+        // `memset`), then drop the claim. A raw record is zeroed + its home
+        // returned to the space allocator.
+        if is_c_view {
+            self.sync_c_view_in_place(objid, &[0u8; DNODE_BYTES as usize], arc, txg, executor)?;
+            self.sb.c_views.remove(&(self.id, objid));
+        } else {
+            dn.zero_phys_for_free();
+            self.sync_dnode_record(
+                objid,
+                &dn.phys().to_bytes(),
+                dnode_offset,
+                Some(arc),
+                txg,
+                executor,
+            )?;
+            self.sb.free_block(dnode_offset, DNODE_BYTES);
+            freed_bytes += DNODE_BYTES;
+            self.sb.cow_homes.remove(&(self.id, objid));
+        }
+
+        self.record_mut().objects.remove(&objid);
+        self.dnodes.remove(&objid);
+        self.claimed.remove(&objid);
+        self.refresh_used();
+
+        // Durable: the superblock reflects the freed space.
+        self.sb.persist(txg, executor)?;
+        Ok(freed_bytes)
+    }
+
     /// Free the range `[off, off + len)` of object `objid` (C `dmu_free_long_range`),
     /// durable: the freed blocks are released to the pool and the dnode record +
     /// superblock re-written in the crash-consistent order. A range that covers

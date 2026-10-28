@@ -38,6 +38,14 @@ pub const DS_FLAG_INCONSISTENT: u64 = 1 << 0;
 /// `dsl_dataset.h`; set on every dataset created at pool version ≥ 9, which
 /// includes a v5000 pool — a C-importable dataset carries it).
 pub const DS_FLAG_UNIQUE_ACCURATE: u64 = 1 << 2;
+/// `DS_FLAG_DEFER_DESTROY` — the snapshot is parked for a deferred destroy
+/// (C `dsl_dataset.h:76`, the `DS_IS_DEFER_DESTROY(ds)` macro at :78): a
+/// `zfs destroy -d` of a snapshot that still has holds or clones sets this
+/// bit on the snapshot record and leaves it in place (C
+/// `dsl_destroy_snapshot_sync_impl`, dsl_destroy.c:323-333); the last
+/// clone's destroy then reclaims it in the same tx (C `rmorigin`,
+/// dsl_destroy.c:1029-1033 + 1169-1175).
+pub const DS_FLAG_DEFER_DESTROY: u64 = 1 << 3;
 /// `DS_CREATE_FLAG_NODIRTY` — create without dirtying space accounting.
 pub const DS_CREATE_FLAG_NODIRTY: u64 = 1 << 24;
 

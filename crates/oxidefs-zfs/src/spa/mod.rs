@@ -2416,8 +2416,19 @@ impl Spa {
     /// `spa_unload` label sync): commit the data layers for the current
     /// txg (C `txg_wait_synced`), write the config labels with
     /// `state = POOL_STATE_EXPORTED` (C `spa_unload` → `vdev_config_sync`),
-    /// and close every vdev (C `spa_close`). The txg is **not** advanced
-    /// (C export writes the current txg's identity).
+    /// and close every vdev (C `spa_close`).
+    ///
+    /// **C invariant (export/label pair consistency).** C writes the config
+    /// and the uberblock as a pair at the *same* txg (`vdev_config_sync`:
+    /// `spa_config_generate(spa, vd, txg)` + `uberblock_update(ub, rvd,
+    /// txg)`). C's import (`vdev_validate` → `vdev_label_read_config(vd,
+    /// ub_txg)`) discards every label whose `txg` exceeds the selected
+    /// uberblock's `ub_txg` — "label discarded as txg is too large" →
+    /// `VDEV_STATE_CANT_OPEN` → `ENXIO` ("one or more devices is currently
+    /// unavailable"). So the committed txg is stamped on the uberblock
+    /// here, exactly as [`Self::sync`] does — leaving `ub_txg` at the
+    /// imported value while the config carries `current_txg` is what made
+    /// C unable to import an OX-exported pool.
     ///
     /// `force` mirrors C's `zc_cookie`: in the reference it only overrides
     /// the active-shared-spare refusal — spares are outside the MVP surface,
@@ -2430,7 +2441,7 @@ impl Spa {
     ///
     /// - [`Error::NotPermitted`] — the pool is not open (re-export);
     /// - the mapped ZIO error on a label write.
-    pub fn export(&mut self, force: bool) -> OxideResult<()> {
+    pub fn export(&mut self, force: bool, time: &dyn TimeSource) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
@@ -2444,9 +2455,17 @@ impl Spa {
         self.txg.lock().run_sync_callbacks();
 
         // 2. The label sync with the EXPORTED state (C `spa_unload` →
-        //    `vdev_config_sync`): the existing uberblock is re-written as
-        //    is (the txg is not advanced).
+        //    `vdev_config_sync`): the config and the uberblock go out as a
+        //    pair at the committed txg (see the C-invariant note above),
+        //    mirroring [`Self::sync`]'s `ub.update`.
         let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
+        ub.update(
+            txg_number,
+            self.vdevs[0].guid_sum,
+            time.wallclock_ns() / NANOS_PER_SEC,
+            0,
+            false,
+        );
         // K4: same `ub_rootbp` refresh as the sync path — a dataset created
         // since the last label write must be C-visible at export.
         if dsl_result.is_ok() {
@@ -3511,7 +3530,7 @@ mod tests {
                 &FixedTime(T1),
             )
             .is_err());
-        assert!(spa.export(false).is_err());
+        assert!(spa.export(false, &FixedTime(T0)).is_err());
         assert!(spa.destroy(false).is_err());
 
         // Idempotent: a second freeze is a logged no-op, not an error.
@@ -4104,7 +4123,7 @@ mod tests {
         )
         .unwrap();
 
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         assert_eq!(spa.state, SpaState::Closed);
         assert_eq!(spa.vdevs[1].state(), crate::vdev::VdevState::Closed);
         assert!(matches!(spa.sync(&FixedTime(T1)), Err(Error::NotPermitted)));
@@ -4317,7 +4336,7 @@ mod tests {
             .unwrap();
             spa.txg.lock().open(); // rotate to txg 2
             spa.sync(&FixedTime(T1)).unwrap();
-            spa.export(false).unwrap();
+            spa.export(false, &FixedTime(T0)).unwrap();
             drop(spa);
             drop(dev);
         }
@@ -4659,7 +4678,7 @@ mod tests {
         // specials + the root alongside the two user datasets.
         assert_eq!(spa.datasets().len(), 5); // root + 3 specials + data + data/nested
         spa.sync(&FixedTime(T1)).unwrap();
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
 
         let imported = Spa::import(vec![("rt".to_string(), dev, PSIZE)]).unwrap();
@@ -4849,7 +4868,7 @@ mod tests {
         .unwrap();
         spa.create_dataset("data", &FixedTime(T1)).unwrap();
         spa.sync(&FixedTime(T1)).unwrap();
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
 
         // The label now says EXPORTED → no force needed.
@@ -4887,10 +4906,10 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.get_u64("state"), Some(POOL_STATE_ACTIVE));
 
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         assert_eq!(spa.state, SpaState::Closed);
         // C `spa_lookup`: the namespace entry is gone → ENOENT surface.
-        assert!(matches!(spa.export(false), Err(Error::NotPermitted)));
+        assert!(matches!(spa.export(false, &FixedTime(T0)), Err(Error::NotPermitted)));
 
         // The label now says EXPORTED; the txg was not advanced.
         let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
@@ -4965,7 +4984,7 @@ mod tests {
         .unwrap();
         // `spa_export_pool` re-opens the pool before exporting it.
         let mut spa2 = Spa::import(vec![("rt".to_string(), dev.clone(), PSIZE)]).unwrap();
-        spa2.export(false).unwrap();
+        spa2.export(false, &FixedTime(T0)).unwrap();
         drop(spa2);
         let imported = Spa::import_opts(
             vec![("rt".to_string(), dev, PSIZE)],
@@ -4993,7 +5012,7 @@ mod tests {
         // Create a dataset without an explicit `sync` (C `zpool export`
         // runs `txg_wait_synced` itself).
         spa.create_dataset("data", &FixedTime(T1)).unwrap();
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
 
         let imported = Spa::import(vec![("flush".to_string(), dev, PSIZE)]).unwrap();
@@ -5119,7 +5138,7 @@ mod tests {
         );
 
         // ── Export → re-import: the identity carries the new tops ──────
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         let imported = Spa::import(vec![
             ("tank0".to_string(), dev0, PSIZE),
@@ -5295,7 +5314,7 @@ mod tests {
         );
 
         // ── Export → re-import: the identity carries the mirror ──────────
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         let imported = Spa::import(vec![
             ("tank0".to_string(), dev0, PSIZE),
@@ -5408,7 +5427,7 @@ mod tests {
         );
 
         // ── Export → re-import: the identity carries the single leg ──
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         // The freed leg may still be passed (a registry that lagged):
         // the config names only the survivor, so the import must ignore
@@ -5497,7 +5516,7 @@ mod tests {
         );
 
         // ── Export → re-import: the two-leg mirror survives ───────────
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         let imported = Spa::import(vec![
             ("leg0".to_string(), dev0, PSIZE),
@@ -5624,7 +5643,7 @@ mod tests {
 
         // ── Export → re-import: one top, data intact (the guid-sum
         //    invariant holds on the shrunken tree). ────────────────────
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         // The freed top may still be passed (a registry that lagged):
         // the config names only the survivor, so the import must ignore
@@ -5729,7 +5748,7 @@ mod tests {
         );
 
         // ── Export → re-import: two tops, the mirror intact ────────────
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         let imported = Spa::import(vec![
             ("tank0".to_string(), dev0, PSIZE),
@@ -5857,7 +5876,7 @@ mod tests {
         );
 
         // ── Export → re-import: a single disk, the new one, data intact ──
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         // The freed old disk may still be passed (a lagging registry): the
         // config names only the new disk, so the import must ignore it.
@@ -5962,7 +5981,7 @@ mod tests {
 
         // ── Export → re-import: a two-leg mirror, the new leg in place of
         //    the old, data intact. ────────────────────────────────
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
         let imported = Spa::import(vec![
             ("leg1".to_string(), dev1, PSIZE),
@@ -6105,7 +6124,7 @@ mod tests {
         );
 
         // ── Re-import: both pools independently, data intact ─────────
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         let imported = Spa::import(vec![("leg0".to_string(), dev0, PSIZE)]).unwrap();
         assert_eq!(imported.name, "tank");
         assert_eq!(imported.guid, guid_from_seed("tank", 0));
@@ -6498,7 +6517,7 @@ mod tests {
 
         spa.txg.lock().open();
         spa.sync(&FixedTime(T1)).unwrap();
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
 
         // C would refuse this pool (ENOTSUP) or import it read-only; OX
@@ -6531,7 +6550,7 @@ mod tests {
             &FixedTime(T0),
         )
         .unwrap();
-        spa.export(false).unwrap();
+        spa.export(false, &FixedTime(T0)).unwrap();
         drop(spa);
 
         // Raise every label's config `version` above OX's `SPA_VERSION`.

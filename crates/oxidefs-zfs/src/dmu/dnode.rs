@@ -1029,10 +1029,17 @@ impl Dnode {
         let mut freed = Vec::new();
         for (_, _, bp) in inner.bptree.iter() {
             if !bp.is_hole() {
-                // Return every replica (a ditto block reserves one
-                // allocation per DVA, C `metaslab_free` per copy).
-                for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                    freed.push((dva.offset, Self::block_size(bp)));
+                // Embedded blocks (C `BP_IS_EMBEDDED`) carry their payload in
+                // the blkptr itself — the DVA words are payload, not
+                // addresses, so freeing them as offsets corrupts the space map
+                // (C `kill_blkptr` skips them; the `block_kill` / `free_object`
+                // gated paths already carry this guard — B3, 99.08 P1.3).
+                if !bp.is_embedded() {
+                    // Return every replica (a ditto block reserves one
+                    // allocation per DVA, C `metaslab_free` per copy).
+                    for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
+                        freed.push((dva.offset, Self::block_size(bp)));
+                    }
                 }
             }
         }
@@ -1074,9 +1081,15 @@ impl Dnode {
         for blkid in first..=last.min(inner.bptree.level_maxblkid(0)) {
             if let Some(bp) = inner.bptree.get(0, blkid) {
                 if !bp.is_hole() {
-                    // Return every replica (see `free_all`).
-                    for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                        freed.push((dva.offset, Self::block_size(bp)));
+                    // Embedded blocks carry their payload in the blkptr — the
+                    // DVA words are payload, not addresses (B3, 99.08 P1.3);
+                    // the slot still becomes a hole, only the space free is
+                    // skipped.
+                    if !bp.is_embedded() {
+                        // Return every replica (see `free_all`).
+                        for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
+                            freed.push((dva.offset, Self::block_size(bp)));
+                        }
                     }
                     inner.bptree.set(0, blkid, BlkPtr::ZERO);
                     // The freed slot sits under its ancestor interior slots:
