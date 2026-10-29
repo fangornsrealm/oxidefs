@@ -206,7 +206,12 @@ impl DslPool {
     /// called by the [`Self::free_dataset_new`] rmorigin (C
     /// `dsl_destroy_head_sync_impl`'s `dsl_destroy_snapshot_sync_impl(prev,
     /// B_FALSE, tx)` after the dir destroy, dsl_destroy.c:1169-1175).
-    pub(super) fn free_snap_and_unchain(&mut self, head_dsobj: u64, tag: &str, txg: Txg) -> OxideResult<()> {
+    pub(super) fn free_snap_and_unchain(
+        &mut self,
+        head_dsobj: u64,
+        tag: &str,
+        txg: Txg,
+    ) -> OxideResult<()> {
         // Capture the snap's identity + the chain links before any `mut self`
         // I/O (NLL: don't hold the `datasets` borrow).
         let (snap_name, snap_dsobj, next_snap_obj, prev_snap_obj, prev_snap_txg) = {
@@ -319,6 +324,7 @@ impl DslPool {
         target_name: &str,
         txg: Txg,
     ) -> OxideResult<()> {
+        self.check_mutate_gate()?;
         // -- check phase (C `zfs_do_clone`'s checks) ----------------------
         let origin_full = self.resolve_name(origin_snap_name)?;
         let (origin_head, tag) = origin_full.rsplit_once('@').ok_or(Error::NotSupported)?;
@@ -657,6 +663,7 @@ impl DslPool {
     /// - [`Error::DatasetNotFound`] — the clone's origin snapshot is gone;
     /// - the mapped ZIO error on a write failure.
     pub fn promote_dataset(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        self.check_mutate_gate()?;
         let clone_full = self.resolve_name(name)?;
         if clone_full.contains('@') {
             // A snapshot can not be promoted (C

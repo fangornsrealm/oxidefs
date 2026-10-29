@@ -39,6 +39,7 @@ impl DslPool {
     /// - [`Error::QuotaExceeded`] / [`Error::NoSpaceLeft`] — the space gate;
     /// - the mapped ZIO error on a write failure.
     pub fn snapshot(&mut self, head_name: &str, tag: &str, txg: Txg) -> OxideResult<u64> {
+        self.check_mutate_gate()?;
         // -- check phase (C `dsl_dataset_create_snapshot`'s checks) --------
         if tag.is_empty() || tag.contains('/') || tag.contains('@') || tag.contains('*') {
             return Err(Error::InvalidArgument);
@@ -367,6 +368,7 @@ impl DslPool {
         txg: Txg,
         defer: bool,
     ) -> OxideResult<()> {
+        self.check_mutate_gate()?;
         let head_full = self.resolve_name(head_name)?;
         if head_full.contains('@') {
             return Err(Error::NotSupported);
@@ -481,7 +483,12 @@ impl DslPool {
     /// origin snapshot **shares** the head's dir and C `dsl_dir_rele`s it
     /// (dsl_destroy.c:565) — it is never freed. Freeing the shared dir's
     /// objects here would free the head's live child map / props.
-    pub(super) fn free_snapshot_new(&mut self, snap_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+    pub(super) fn free_snapshot_new(
+        &mut self,
+        snap_name: &str,
+        dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
         // Capture the snapshot's objects + the head's snapname map + the
         // shared-dir discriminator before any `mut self` I/O (NLL: don't
         // hold the `datasets` borrow).

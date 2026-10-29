@@ -81,6 +81,7 @@ impl DslPool {
             features_write_obj: None,
             errlog_scrub: None,
             errlog_last: None,
+            mutate_gate: MutateGate::default(),
         })
     }
 
@@ -1029,6 +1030,7 @@ impl DslPool {
             features_write_obj: None,
             errlog_scrub: None,
             errlog_last: None,
+            mutate_gate: MutateGate::default(),
         })
     }
 

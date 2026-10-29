@@ -35,6 +35,7 @@ impl DslPool {
         recursive: bool,
         defer: bool,
     ) -> OxideResult<()> {
+        self.check_mutate_gate()?;
         let full_name = self.resolve_name(name)?;
         // `zfs destroy head@tag` — the snapshot path (C routes `@`-names to
         // the snapshot destroy; the head's chain + charge-back ride on it).
@@ -121,7 +122,12 @@ impl DslPool {
     /// and `zap_remove` bookkeeping; a non-origin snap (O13) gets the
     /// `dd_clones` counter decrement. Either way a formerly-cloned snapshot
     /// becomes destroyable again (the [`Self::destroy_one_snap`] gate).
-    pub(super) fn free_dataset(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+    pub(super) fn free_dataset(
+        &mut self,
+        full_name: &str,
+        dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
         // The destroyed dataset's holds + parent, captured before the record
         // goes (NLL: the free below removes it from `self.datasets`, and
         // `dataset_chain` is empty afterwards). The parent's dsobj falls
@@ -379,7 +385,12 @@ impl DslPool {
     /// # Errors
     ///
     /// - the mapped ZIO error on a ZAP / object-free failure.
-    pub(super) fn delete_dataset_errlog(&mut self, top_obj: u64, dsobj: u64, txg: Txg) -> OxideResult<()> {
+    pub(super) fn delete_dataset_errlog(
+        &mut self,
+        top_obj: u64,
+        dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
         if top_obj == 0 {
             return Ok(());
         }
@@ -450,7 +461,12 @@ impl DslPool {
     /// - [`Error::Corrupt`] — a hole `ds_bp` on a registered objset, or a
     ///   bad data-objset root / dnode array;
     /// - the mapped ZIO error on a read / free failure.
-    pub(super) fn free_data_objset_blocks(&mut self, dsobj: u64, txg: Txg, snap_txg: Txg) -> OxideResult<()> {
+    pub(super) fn free_data_objset_blocks(
+        &mut self,
+        dsobj: u64,
+        txg: Txg,
+        snap_txg: Txg,
+    ) -> OxideResult<()> {
         let root_bp = match self.datasets.get(&dsobj) {
             Some(ds) => BlkPtr::from_raw(ds.ds.ds_bp),
             None => return Ok(()),
@@ -530,7 +546,12 @@ impl DslPool {
     /// `dsl_destroy_head_sync_impl`'s `dsl_destroy_snapshot_sync_impl(prev,
     /// B_FALSE, tx)`, dsl_destroy.c:1169-1175) — reachable only for OX-shape
     /// origin snaps (the C-shape pool root is a NotPermitted remaining clone).
-    pub(super) fn free_dataset_new(&mut self, full_name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+    pub(super) fn free_dataset_new(
+        &mut self,
+        full_name: &str,
+        dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
         // Capture the dataset's seven objects + the parent's child map + the
         // birth-gate threshold (`ds_prev_snap_txg`) + the clone/origin
         // bookkeeping before any `mut self` I/O (NLL: don't hold the

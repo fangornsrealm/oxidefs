@@ -167,6 +167,35 @@ impl ZioExecutor for DslExecutor {
 // DslPool
 // ─────────────────────────────────────────────────────────────────────
 
+/// P3.1 (99.08): the **refuse-never-corrupt gate** (the meta-rule's
+/// "never corrupt" invariant, evaluated once at open — `evaluate_mutate_
+/// gate`, [`Self::check_mutate_gate`]):
+///
+/// - [`Self::Modeled`] — the pool's active feature set and every dataset's
+///   `dedup` / `encryption` / `compression` are inside OX's modeled set (the
+///   fresh-pool active twelve + the `empty_bpobj` protocol + the
+///   `embedded_data` guards; `dedup` / `encryption` off; `compression`
+///   `off` / `lz4`) — the mutating verbs may proceed;
+/// - [`Self::Refused`] — the pool carries state OX's free path cannot model
+///   (an unmodeled feature active, `dedup` / `encryption` on, another
+///   compression algorithm): the mutating verbs must refuse with
+///   [`Error::NotSupported`] (C's "not supported" class) rather than risk a
+///   silent corruption (99.08 §0, meta-rule 3). The `reason` names the
+///   first violation — the diagnostic the `ofs` / `opool` surface reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutateGate {
+    /// Inside the modeled set — mutating verbs proceed.
+    Modeled,
+    /// Outside the modeled set — mutating verbs refuse; the first violation.
+    Refused(String),
+}
+
+impl Default for MutateGate {
+    fn default() -> Self {
+        Self::Modeled
+    }
+}
+
 /// One pool's dataset layer (C `dsl_pool_t`).
 ///
 /// The superblock is the single source of durable truth; the `datasets` map
@@ -326,6 +355,12 @@ pub struct DslPool {
     /// create lays down no errlogs) — C creates its own lazily on import.
     errlog_scrub: Option<u64>,
     errlog_last: Option<u64>,
+    /// P3.1 (99.08): the refuse-never-corrupt gate (evaluated at open —
+    /// `evaluate_mutate_gate`; the mutating verbs' entry check is
+    /// [`Self::check_mutate_gate`]). `Modeled` for a pool whose active
+    /// features and dataset properties are inside OX's modeled set; `Refused`
+    /// (with the first violation named) otherwise.
+    mutate_gate: MutateGate,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

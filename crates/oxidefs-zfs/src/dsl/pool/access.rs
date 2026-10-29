@@ -24,6 +24,26 @@ impl DslPool {
         self.layout == DslLayout::New
     }
 
+    /// P3.1 (99.08): the refuse-never-corrupt gate's entry check — the first
+    /// statement of every mutating verb (`create_dataset`, `create_volume`,
+    /// `destroy_dataset`, `destroy_snaps`, `snapshot`, `clone_dataset`,
+    /// `promote_dataset`). A pool opened outside OX's modeled set (an
+    /// unmodeled feature active, `dedup` / `encryption` on, another
+    /// `compression`) refuses with [`Error::NotSupported`] (C's "not
+    /// supported" class) rather than risk a silent corruption (99.08 §0,
+    /// meta-rule 3) — the `reason` is the diagnostic the CLI surface maps
+    /// to its `EOPNOTSUPP` message.
+    pub(crate) fn check_mutate_gate(&self) -> OxideResult<()> {
+        if let MutateGate::Refused(reason) = &self.mutate_gate {
+            crate::p07ab!("P07AB_GATE mutating verb refused: {reason}");
+            // no_std: `p07ab!` expands to a no-op and drops its arguments —
+            // keep the binding counted as used in that configuration.
+            let _ = reason;
+            return Err(Error::NotSupported);
+        }
+        Ok(())
+    }
+
     /// All datasets: `dsobj → dataset` (C `dp_map`).
     #[must_use]
     pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {

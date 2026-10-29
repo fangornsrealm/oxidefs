@@ -17,6 +17,7 @@ impl DslPool {
     /// - [`Error::DatasetNotFound`] — the parent does not;
     /// - the mapped ZIO / space error on a write failure.
     pub fn create_dataset(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        self.check_mutate_gate()?;
         if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
             return Err(Error::InvalidArgument);
         }
@@ -342,6 +343,7 @@ impl DslPool {
         volblocksize: u64,
         txg: Txg,
     ) -> OxideResult<u64> {
+        self.check_mutate_gate()?;
         if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
             return Err(Error::InvalidArgument);
         }
@@ -455,7 +457,12 @@ impl DslPool {
     /// [`DSL_DATASET_SPACE`] on the direct parent's `usedchild` (plus
     /// `extra` — a volume's `volsize`), so `available` reflects the creation
     /// and [`Self::release_destruction`] releases it exactly (D03).
-    pub(super) fn charge_creation(&mut self, parent_dsobj: u64, extra: u64, txg: Txg) -> OxideResult<()> {
+    pub(super) fn charge_creation(
+        &mut self,
+        parent_dsobj: u64,
+        extra: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
         let delta = (i128::from(DSL_DATASET_SPACE) + i128::from(extra))
             .clamp(0, i128::from(i64::MAX)) as i64;
         self.dir_diduse_space(parent_dsobj, DD_USED_CHILD, delta);

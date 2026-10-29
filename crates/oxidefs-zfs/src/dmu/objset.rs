@@ -1370,6 +1370,17 @@ impl Objset {
     /// 512-byte home the re-pack (`DslPool::assemble_mos_root`) carries into
     /// the array with its size-safe reserve/reuse growth.
     ///
+    /// **Durable-root contract**: this rewrite refreshes the array block's
+    /// bytes (the primary replica) and the sibling `c_views` checksums, but it
+    /// does **not** refresh the durable root's meta-dnode blkptr, whose
+    /// checksum still names the pre-rewrite generation. The caller must mark
+    /// the MOS dirty (`DslPool.mos_dirty`) so the next `DslPool::sync` re-runs
+    /// `assemble_mos_root` and repoints the durable root at the fresh
+    /// checksum; otherwise a re-import's ARC mirror-failover verifies the
+    /// stale checksum against the untouched secondary replica and serves the
+    /// stale record (the P3.1 gate refusal bug). This is why every
+    /// `DslPool` method that rewrites a MOS C-view sets `mos_dirty = true`.
+    ///
     /// # Errors
     ///
     /// - [`Error::NoSpaceLeft`] — the pool is full for the record (COW path);

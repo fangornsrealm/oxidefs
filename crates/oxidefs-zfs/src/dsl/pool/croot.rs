@@ -305,6 +305,52 @@ pub(super) fn c_data_objset(
 ///   dnode array, an empty object set, a space map that does not decode, or a
 ///   log-spacemap invariant violation (an unflushed txg with no log at it);
 /// - the mapped ZIO error on a read / verify failure.
+/// Fetch each non-zero metaslab's space-map object from the MOS (C's
+/// `space_map_open` loads — the `SpaceMapPhys` bonus header + the entry
+/// body): `map object → (SpaceMapPhys, body)`. Zero entries are skipped
+/// (C's lazy all-free metaslabs carry no object); a zero-length body is
+/// the all-free map (C `space_map_load`'s no-entries state).
+///
+/// The P3.2 (99.08) invariant test's decode seam: the same fetch C's
+/// `space_map_open` performs, so [`verify_c_replay`] verifies exactly what
+/// a `zpool import` would replay.
+pub(super) fn fetch_space_maps(
+    sb: DmuSuperblock,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    objs: &[u64],
+) -> OxideResult<BTreeMap<u64, (SpaceMapPhys, Vec<u8>)>> {
+    let mut mos = Objset::open(sb, arc, MOS_OBJSET_ID, txg, exec).map_err(|e| {
+        crate::p07ab!("P07AB_CRS fetch_space_maps Objset::open failed: {e:?}");
+        e
+    })?;
+    let mut fetched = BTreeMap::new();
+    for &object in objs {
+        if object == 0 {
+            continue;
+        }
+        let bonus = mos.bonus(object, arc, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_CRS bonus read obj={object} failed: {e:?}");
+            e
+        })?;
+        let phys = SpaceMapPhys::from_bytes(&bonus).map_err(|e| {
+            crate::p07ab!(
+                "P07AB_CRS SpaceMapPhys::from_bytes obj={object} bonus_len={} failed: {e:?}",
+                bonus.len()
+            );
+            e
+        })?;
+        let body = mos.read(object, 0, txg, arc, exec).map_err(|e| {
+            crate::p07ab!("P07AB_CRS map body read obj={object} failed: {e:?}");
+            e
+        })?;
+        fetched.insert(object, (phys, body));
+    }
+    let _ = mos.close();
+    Ok(fetched)
+}
+
 pub(super) fn c_root_superblock(
     arc: &ArcCache,
     exec: &DslExecutor,
@@ -521,25 +567,10 @@ pub(super) fn c_root_superblock(
             }
             // Fetch each non-zero map once; the ashift probe and the decode
             // both consume it.
-            let mut fetched: BTreeMap<u64, (SpaceMapPhys, Vec<u8>)> = BTreeMap::new();
-            for &object in &entries {
-                if object == 0 {
-                    continue;
-                }
-                let bonus = mos.bonus(object, arc, txg, exec).map_err(|e| {
-                    crate::p07ab!("P07AB_CRS bonus read obj={object} failed: {e:?}");
-                    e
-                })?;
-                let phys = SpaceMapPhys::from_bytes(&bonus).map_err(|e| {
-                    crate::p07ab!("P07AB_CRS SpaceMapPhys::from_bytes obj={object} bonus_len={} failed: {e:?}", bonus.len());
-                    e
-                })?;
-                let body = mos.read(object, 0, txg, arc, exec).map_err(|e| {
-                    crate::p07ab!("P07AB_CRS map body read obj={object} failed: {e:?}");
-                    e
-                })?;
-                fetched.insert(object, (phys, body));
-            }
+            let fetched = fetch_space_maps(sb.clone(), arc, exec, txg, &entries).map_err(|e| {
+                crate::p07ab!("P07AB_CRS fetch_space_maps failed: {e:?}");
+                e
+            })?;
             let present: Vec<&(SpaceMapPhys, Vec<u8>)> = fetched.values().collect();
             let ashift = resolve_ashift(ashift_hint, &present);
             #[cfg(not(feature = "no_std"))]
@@ -773,54 +804,205 @@ pub(super) fn c_root_superblock(
     Ok((sb, space_map_objs, metaslab_array, log_sm_objs))
 }
 
+/// P3.2 (99.08): one decoded space map's C-replay verification (the
+/// promoted `dbg_dump_c_replay` core — the P3.2 space-map invariant check):
+/// the `SpaceMapPhys` header counters against the decoded body, and C's
+/// `space_map_load_length(SM_FREE)` replay over `[0, map_units)` (start
+/// all-free, ALLOC → remove from the free segments, FREE → add/merge — an
+/// ALLOC outside the free segments is C's `"removing nonexistent segment"`
+/// panic, `space_map.c`).
+///
+/// The P3.2 invariants a C `zpool import` must see after any OX free+sync
+/// on an A→B pool (99.08 §2 P3.2):
+///
+/// - `replay_ok` — the `SM_FREE` replay passes (every ALLOC entry is fully
+///   inside the free space when applied — a violation is the kernel-wedge
+///   class this plan hunts);
+/// - `smp_alloc_consistent` — `smp_alloc == sum(alloc runs) << ashift`
+///   (C's `SM_ALLOC` length counter agrees with the body);
+/// - `full_coverage` — the ALLOC runs and the merged FREE runs cover
+///   exactly `[0, map_units)` with no gap and no double coverage (the
+///   "new FREE entries sorted + non-overlapping" invariant: the merged
+///   `free_runs` are sorted + non-overlapping by construction, and their
+///   union with `alloc_runs` is the whole map).
+#[derive(Debug)]
+#[cfg(not(feature = "no_std"))]
+pub(super) struct VerifiedMap {
+    /// The map's width in units (`1 << (ms_shift - ashift)`).
+    pub map_units: u64,
+    /// The decoded data entries (C's `space_map_load`'s entry list).
+    pub entries: Vec<SpaceMapEntry>,
+    /// The decoded ALLOC runs (`(offset, run)`, units) — the set C's
+    /// `SM_ALLOC` length counts.
+    pub alloc_runs: Vec<(u64, u64)>,
+    /// The decoded FREE runs **merged** (sorted + non-overlapping), units.
+    pub free_runs: Vec<(u64, u64)>,
+    /// C's `space_map_load_length(SM_FREE)` replay never hit a missing
+    /// segment (every ALLOC was fully inside the free space when applied).
+    pub replay_ok: bool,
+    /// `smp_alloc == sum(alloc_runs.run) << ashift` (C's `SM_ALLOC`
+    /// length counter consistent with the body).
+    pub smp_alloc_consistent: bool,
+    /// The ALLOC ∪ merged-FREE runs cover exactly `[0, map_units)`
+    /// (no gap, no double coverage).
+    pub full_coverage: bool,
+}
+
+/// P3.2 (99.08): verify one decoded space map (bonus header + entry body)
+/// against C's `space_map_load` / `space_map_load_length` invariants —
+/// see [`VerifiedMap`].
+#[cfg(not(feature = "no_std"))]
+pub(super) fn verify_c_replay_map(
+    phys: &SpaceMapPhys,
+    body: &[u8],
+    ashift: u64,
+    ms_shift: u64,
+) -> VerifiedMap {
+    let map_units: u64 = 1u64 << (ms_shift.saturating_sub(ashift));
+    let len = core::cmp::min(phys.smp_length as usize, body.len());
+    let dec = decode_entries(&body[..len]);
+    let mut entries = Vec::new();
+    let mut alloc_runs = Vec::new();
+    let mut free_runs = Vec::new();
+    // C's `space_map_load_length(SM_FREE)` replay: start all-free, apply
+    // the entries in on-disk order (ALLOC removes, FREE adds/merges).
+    let mut free: Vec<(u64, u64)> = vec![(0, map_units)];
+    let mut replay_ok = true;
+    for de in dec.iter() {
+        let DecodedEntry::Data(e) = de else {
+            continue;
+        };
+        if e.run == 0 {
+            continue;
+        }
+        let s = e.offset;
+        let en = e.offset.saturating_add(e.run);
+        entries.push(*e);
+        if e.typ == MapType::Alloc {
+            alloc_runs.push((s, e.run));
+            if !replay_ok {
+                continue;
+            }
+            let mut hit = false;
+            for (fi, &(fs, fe)) in free.iter().enumerate() {
+                if fs <= s && en <= fe {
+                    hit = true;
+                    let mut nf = Vec::with_capacity(free.len());
+                    for (j, &(seg_s, seg_e)) in free.iter().enumerate() {
+                        if j == fi {
+                            if seg_s < s {
+                                nf.push((seg_s, s));
+                            }
+                            if en < seg_e {
+                                nf.push((en, seg_e));
+                            }
+                        } else {
+                            nf.push((seg_s, seg_e));
+                        }
+                    }
+                    free = nf;
+                    break;
+                }
+            }
+            if !hit {
+                replay_ok = false;
+            }
+        } else {
+            free_runs.push((s, e.run));
+        }
+    }
+    // The merged free set (C's add/merge) — sorted + non-overlapping by
+    // construction (the P3.2 "new FREE entries sorted + non-overlapping"
+    // invariant's canonical form).
+    let mut merged = free_runs;
+    merged.sort();
+    let mut co: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in merged {
+        if let Some(last) = co.last_mut() {
+            if last.1 >= a {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        co.push((a, b));
+    }
+    // C's `SM_ALLOC` length: `smp_alloc` (bytes) vs. the ALLOC run sum.
+    let alloc_units: u64 = alloc_runs.iter().map(|&(_, r)| r).sum();
+    let smp_alloc_consistent = phys.smp_alloc
+        == alloc_units
+            .checked_shl(ashift.min(63) as u32)
+            .unwrap_or(u64::MAX);
+    // Full coverage: ALLOC ∪ merged FREE == `[0, map_units)`, no overlap.
+    let mut union: Vec<(u64, u64)> = alloc_runs
+        .iter()
+        .map(|&(s, r)| (s, s.saturating_add(r)))
+        .chain(co.iter().copied())
+        .collect();
+    union.sort();
+    let mut cov: Vec<(u64, u64)> = Vec::new();
+    let mut overlap = false;
+    for (a, b) in union {
+        if b <= a {
+            overlap = true;
+            continue;
+        }
+        if let Some(last) = cov.last_mut() {
+            if a < last.1 {
+                overlap = true;
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        cov.push((a, b));
+    }
+    let full_coverage = !overlap && cov == vec![(0, map_units)];
+    VerifiedMap {
+        map_units,
+        entries,
+        alloc_runs,
+        free_runs: co,
+        replay_ok,
+        smp_alloc_consistent,
+        full_coverage,
+    }
+}
+
+/// P3.2 (99.08): verify every non-zero space map in `entries` (the
+/// `metaslab_array` body) against `fetched` (`map object → (phys, body)`,
+/// C's `space_map_open` loads) — the P3.2 invariant set per metaslab.
+#[cfg(not(feature = "no_std"))]
+pub(super) fn verify_c_replay(
+    entries: &[u64],
+    fetched: &BTreeMap<u64, (SpaceMapPhys, Vec<u8>)>,
+    ashift: u64,
+    ms_shift: u64,
+) -> Vec<VerifiedMap> {
+    entries
+        .iter()
+        .filter(|&&o| o != 0)
+        .filter_map(|&o| {
+            fetched
+                .get(&o)
+                .map(|(phys, body)| verify_c_replay_map(phys, body, ashift, ms_shift))
+        })
+        .collect()
+}
+
 /// P07AB debug: dump each space map's raw entry words (the exact delta log C
-/// replays) and simulate C's `space_map_load_length(SM_FREE)` — start all-free,
-/// ALLOC → remove (panic if not fully inside one free segment), FREE → add —
-/// to find the overlapping ALLOC that wedges the kernel.
+/// replays) and C's `space_map_load_length(SM_FREE)` replay verdict (the
+/// P3.2 [`verify_c_replay_map`] core, printed — the "overlapping ALLOC that
+/// wedges the kernel" finder).
 #[cfg(not(feature = "no_std"))]
 pub(super) fn dbg_dump_c_replay(
     entries: &[u64],
-    fetched: &std::collections::BTreeMap<u64, (SpaceMapPhys, Vec<u8>)>,
+    fetched: &BTreeMap<u64, (SpaceMapPhys, Vec<u8>)>,
     ashift: u64,
     ms_shift: u64,
 ) {
-    let map_units: u64 = 1u64 << (ms_shift.saturating_sub(ashift));
-    for (m, &obj) in entries.iter().enumerate() {
-        if obj == 0 {
-            continue;
-        }
-        let Some((phys, body)) = fetched.get(&obj) else {
-            continue;
-        };
-        crate::p07ab!(
-            "P07AB_RP ms={m} obj={obj} smp_length={} smp_alloc={} body_len={} map_units={map_units} (shift={ashift})",
-            phys.smp_length, phys.smp_alloc, body.len()
-        );
-        let len = phys.smp_length as usize;
-        let words: &[u8] = if body.len() >= len {
-            &body[..len]
-        } else {
-            body.as_slice()
-        };
-        let mut hex = String::new();
-        let mut wi = 0usize;
-        while wi + 8 <= words.len() {
-            let w = u64::from_le_bytes(words[wi..wi + 8].try_into().unwrap());
-            hex.push_str(&format!("{w:#018x} "));
-            wi += 8;
-        }
-        crate::p07ab!("P07AB_RP   raw words (ms={m}): {hex}");
-        let dec = decode_entries(words);
-        // Simulate C's replay over [0, map_units) in units.
-        let mut free: Vec<(u64, u64)> = vec![(0, map_units)];
-        let mut idx = 0usize;
-        for (i, de) in dec.iter().enumerate() {
-            let DecodedEntry::Data(e) = de else {
-                continue;
-            };
-            if e.run == 0 {
-                continue;
-            }
+    let maps = verify_c_replay(entries, fetched, ashift, ms_shift);
+    for (m, map) in maps.iter().enumerate() {
+        crate::p07ab!("P07AB_RP ms={m} map_units={}", map.map_units);
+        for (i, e) in map.entries.iter().enumerate() {
             let s = e.offset;
             let en = e.offset.saturating_add(e.run);
             let typ = if e.typ == MapType::Alloc {
@@ -834,67 +1016,34 @@ pub(super) fn dbg_dump_c_replay(
                 en << ashift,
                 e.vdev
             );
-            if e.typ == MapType::Alloc {
-                // Must be fully inside one free segment.
-                let mut hit = false;
-                for (fi, &(fs, fe)) in free.iter().enumerate() {
-                    if fs <= s && en <= fe {
-                        hit = true;
-                        // split
-                        let mut nf = Vec::with_capacity(free.len());
-                        for (j, &(seg_s, seg_e)) in free.iter().enumerate() {
-                            if j == fi {
-                                if seg_s < s {
-                                    nf.push((seg_s, s));
-                                }
-                                if en < seg_e {
-                                    nf.push((en, seg_e));
-                                }
-                            } else {
-                                nf.push((seg_s, seg_e));
-                            }
-                        }
-                        free = nf;
-                        idx = fi;
-                        break;
-                    }
-                }
-                if !hit {
-                    crate::p07ab!(
-                        "P07AB_RP   *** C PANIC at entry [{i}] ALLOC unit=[{s},{en}) bytes=[0x{:x},0x{:x}) — not fully inside any free segment (would be 'removing nonexistent segment')***",
-                        s << ashift, en << ashift
-                    );
-                    crate::p07ab!("P07AB_RP   free segments now: {:?}", free);
-                    break;
-                }
-                let _ = idx;
-            } else {
-                // FREE: add/merge [s,en)
-                let mut nf: Vec<(u64, u64)> = Vec::new();
-                let mut ns = s;
-                let mut ne = en;
-                for (fs, fe) in free.iter().copied() {
-                    if fe <= ns || fs >= ne {
-                        nf.push((fs, fe));
-                        continue;
-                    }
-                    ns = ns.min(fs);
-                    ne = ne.max(fe);
-                }
-                nf.push((ns, ne));
-                nf.sort();
-                let mut co: Vec<(u64, u64)> = Vec::new();
-                for (a, b) in nf {
-                    if let Some(last) = co.last_mut() {
-                        if last.1 >= a {
-                            last.1 = last.1.max(b);
-                            continue;
-                        }
-                    }
-                    co.push((a, b));
-                }
-                free = co;
-            }
         }
+        if !map.replay_ok {
+            crate::p07ab!(
+                "P07AB_RP   *** C PANIC: SM_FREE replay hit an ALLOC outside the free segments (would be 'removing nonexistent segment')***"
+            );
+        }
+        let alloc: Vec<String> = map
+            .alloc_runs
+            .iter()
+            .map(|&(s, r)| format!("[{s},{})", s.saturating_add(r)))
+            .collect();
+        let free: Vec<String> = map
+            .free_runs
+            .iter()
+            .map(|&(s, r)| format!("[{s},{})", s.saturating_add(r)))
+            .collect();
+        crate::p07ab!(
+            "P07AB_RP   alloc_runs({})={} free_runs(merged, {})={}",
+            map.alloc_runs.len(),
+            alloc.join(","),
+            map.free_runs.len(),
+            free.join(",")
+        );
+        crate::p07ab!(
+            "P07AB_RP   verdict: replay_ok={} smp_alloc_consistent={} full_coverage={}",
+            map.replay_ok,
+            map.smp_alloc_consistent,
+            map.full_coverage
+        );
     }
 }

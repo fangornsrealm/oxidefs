@@ -272,6 +272,7 @@ impl DslPool {
             features_write_obj: None,
             errlog_scrub: None,
             errlog_last: None,
+            mutate_gate: MutateGate::default(),
         };
         // K4: recover the recorded data-objset root offsets from the on-disk
         // `ds_bp`s (the in-memory `data_root_offs` was reset above) so a
@@ -319,6 +320,14 @@ impl DslPool {
                 }
             }
         }
+        // P3.1 (99.08): the refuse-never-corrupt gate — evaluate the pool's
+        // active feature set (the pool dir's `features_for_read` /
+        // `features_for_write` ZAPs) and every dataset's `dedup` /
+        // `encryption` / `compression` against OX's modeled set (the meta-
+        // rule's "never corrupt" invariant, 99.08 §0): a pool outside it
+        // refuses every mutating verb ([`Self::check_mutate_gate`]) rather
+        // than risk a silent corruption — no silent writes.
+        pool.mutate_gate = evaluate_mutate_gate(&pool, txg);
         pool.destroy_inconsistent(txg)?;
         Ok(pool)
     }
@@ -546,4 +555,138 @@ impl DslPool {
     pub(crate) fn adopt_superblock(&mut self, sb: DmuSuperblock) {
         self.sb = sb;
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// P3.1 (99.08) — the refuse-never-corrupt gate
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// P3.1 (99.08): evaluate the refuse-never-corrupt gate over a freshly-opened
+/// pool's durable state (99.08 §2 P3.1; the meta-rule's "never corrupt"
+/// invariant, §0):
+///
+/// - **features** (NEW layout only — the OLD MVP layout has no feature ZAPs
+///   and is OX's own create shape): every entry of the pool dir's
+///   `features_for_read` / `features_for_write` ZAPs must be a feature of
+///   the 47-feature table ([`POOL_FEATURES`]), and a known feature may be
+///   **active** (refcount > 0) only while it is in OX's modeled set — the
+///   fresh-pool active refcounts (the twelve) plus the `empty_bpobj`
+///   protocol (C `bpobj_alloc_empty`'s refcount increments, 0 at create);
+/// - **dataset props** (every layout): `dedup` / `encryption` at their
+///   modeled `off` value and `compression` at `off` / `lz4` (the D3 lz4
+///   metadata is modeled, 99.04; the other algorithms are not). C stores
+///   these only in the dataset's props ZAP (the dnode bonus carries the ZAP
+///   id — `dd_props_zapobj` / `ds_props_obj`), so the loaded `DslProps`
+///   records are the authoritative state.
+///
+/// A violation is not corrupting *open* — the gate only blocks the mutating
+/// verbs ([`DslPool::check_mutate_gate`]) — but any of them would rewrite
+/// the pool's free path over state OX cannot model, so the refusal is the
+/// only safe answer (meta-rule 3: refuse, never corrupt).
+pub(super) fn evaluate_mutate_gate(pool: &DslPool, txg: Txg) -> MutateGate {
+    if let Some(reason) = feature_gate_reason(pool, txg) {
+        return MutateGate::Refused(reason);
+    }
+    if let Some(reason) = props_gate_reason(&pool.datasets) {
+        return MutateGate::Refused(reason);
+    }
+    MutateGate::Modeled
+}
+
+/// The gate's feature half: the first feature ZAP violation, or `None`.
+/// `None` for an OLD-layout pool (no feature ZAPs) and for a pool dir that
+/// does not carry the feature keys (a synthetic minimal MOS — C would flag
+/// such a pool `ZPOOL_STATUS_FEAT_DISABLED` on import, so refusing to
+/// mutate it is strictly safer).
+fn feature_gate_reason(pool: &DslPool, txg: Txg) -> Option<String> {
+    if !pool.layout_is_new() {
+        return None;
+    }
+    let io = ZapIo::new(txg, pool.arc(), pool.exec());
+    let mut dir = match Zap::open(pool.sb().clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io) {
+        Ok(dir) => dir,
+        Err(_) => return None,
+    };
+    let for_read = match dir.lookup(b"features_for_read", &io) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let for_write = match dir.lookup(b"features_for_write", &io) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    dir.close();
+    for zap_obj in [for_read, for_write] {
+        if zap_obj == 0 {
+            continue;
+        }
+        let mut zap = match Zap::open(pool.sb().clone(), MOS_OBJSET_ID, zap_obj, &io) {
+            Ok(zap) => zap,
+            Err(_) => return None,
+        };
+        let Some(mut cursor) = zap.cursor_init(&io).ok() else {
+            return None;
+        };
+        while let Some(attr) = cursor.next() {
+            let guid = String::from_utf8_lossy(&attr.name).into_owned();
+            let refcount = attr.value;
+            let Some(f) = POOL_FEATURES.iter().find(|f| f.guid == guid) else {
+                return Some(format!(
+                    "feature {guid} is outside OX's 47-feature table (refcount {refcount})"
+                ));
+            };
+            if refcount > 0 && f.refcount == 0 && guid != "com.delphix:empty_bpobj" {
+                return Some(format!(
+                    "feature {guid} is active (refcount {refcount}) outside OX's modeled set"
+                ));
+            }
+        }
+        zap.close();
+    }
+    None
+}
+
+/// The gate's dataset-props half: the first `dedup` / `encryption` /
+/// `compression` violation, or `None`. The values are the stored records as
+/// loaded by `c_props_zap_entry` (C's props-ZAP shapes: a string property
+/// its NUL-stripped C string, an integer property its u64).
+fn props_gate_reason(datasets: &BTreeMap<u64, DslDataset>) -> Option<String> {
+    for (dsobj, ds) in datasets {
+        if let Some(rec) = ds.props.record("dedup") {
+            if !gate_is_off(&rec.value) {
+                return Some(format!(
+                    "dataset {dsobj} ({}) has dedup={:?} (not off) — OX's free path cannot model it",
+                    ds.name, rec.value
+                ));
+            }
+        }
+        if let Some(rec) = ds.props.record("encryption") {
+            if !gate_is_off(&rec.value) {
+                return Some(format!(
+                    "dataset {dsobj} ({}) has encryption={:?} (not off) — OX's free path cannot model it",
+                    ds.name, rec.value
+                ));
+            }
+        }
+        if let Some(rec) = ds.props.record("compression") {
+            let modeled = matches!(
+                &rec.value,
+                DslPropValue::Str(s) if s == "off" || s == "lz4"
+            ) || rec.value == DslPropValue::Int(0);
+            if !modeled {
+                return Some(format!(
+                    "dataset {dsobj} ({}) has compression={:?} — only off/lz4 is modeled",
+                    ds.name, rec.value
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// A gate property value at its modeled `off` (C's default: the string
+/// `off`, or the integer `0` — `zfs set dedup=off`'s `ZPROP_STR_VAL("off")`
+/// vs. an index-type encoding).
+fn gate_is_off(value: &DslPropValue) -> bool {
+    matches!(value, DslPropValue::Str(s) if s == "off") || *value == DslPropValue::Int(0)
 }

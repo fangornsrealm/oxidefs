@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: opening C-created pools (import) + C-replay.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn reopen_then_create_twice_does_not_clobber_cmos() {
@@ -969,8 +969,7 @@ pub(super) fn c_props_zap_loads_mountpoint_refquota_and_sources() {
     let refquota: u64 = 1u64 << 20; // 1 MiB — comfortably below the pool's free space
     pool.sb = {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
-        let mut zap =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open");
+        let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open");
         // A local `mountpoint` (byte string, C's string-prop shape).
         zap.update_raw(b"mountpoint", b"/mnt/data", 1, 9, &io)
             .expect("local mountpoint");
@@ -1046,8 +1045,7 @@ pub(super) fn c_props_zap_loads_mountpoint_refquota_and_sources() {
     // (5) Source resolution (C `dsl_prop_get_ds` / `dsl_prop_get_dd`):
     //     - `Local`: the target's own `mountpoint` record.
     let (value, source, origin) =
-        crate::dsl::prop::prop_resolve_chain(&pool2, data_dsobj, "mountpoint")
-            .expect("mountpoint");
+        crate::dsl::prop::prop_resolve_chain(&pool2, data_dsobj, "mountpoint").expect("mountpoint");
     assert_eq!(value, DslPropValue::Str("/mnt/data".to_string()));
     assert_eq!(source, DslPropSource::Local);
     assert_eq!(origin, None);
@@ -1065,6 +1063,196 @@ pub(super) fn c_props_zap_loads_mountpoint_refquota_and_sources() {
     assert_eq!(value, DslPropValue::Str("/mnt/data".to_string()));
     assert_eq!(source, DslPropSource::Inherited);
     assert_eq!(origin, Some("tank/data".to_string()));
+}
+
+// -- P3.1 (99.08): the refuse-never-corrupt gate (A→B open) -------------
+//
+// The gate is evaluated at [`DslPool::open_from_c_root`] over the pool's
+// durable state (the feature ZAPs + the datasets' props records) and every
+// mutating verb refuses with [`Error::NotSupported`] (C's "not supported"
+// class) while the pool stays readable — meta-rule 3 (99.08 §0): refuse,
+// never corrupt.
+
+#[test]
+pub(super) fn gate_refuses_an_unmodeled_active_feature() {
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    let (mut pool, _root) = new_layout_pool(mem.clone());
+    pool.sync(TXG).expect("sync the B→A pool");
+
+    // Activate a feature of the 47-feature table that is not in OX's
+    // modeled active set (`com.delphix:bookmarks`: modeled-table, refcount
+    // 0 at create) — the P3.1 feature-half violation (99.08 §2 P3.1):
+    // a known GUID active (refcount > 0) outside the modeled set.
+    pool.sb = {
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        let mut dir =
+            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+        let for_write = dir
+            .lookup(b"features_for_write", &io)
+            .expect("features_for_write");
+        dir.close();
+        let mut zap =
+            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, for_write, &io).expect("the feature ZAP");
+        zap.update(b"com.delphix:bookmarks", 1, &io)
+            .expect("activate bookmarks (refcount 1)");
+        zap.close()
+    };
+    // The ZAP update rewrote the MOS dnode array in place (`sync_c_view_in_place`):
+    // the durable root's meta-dnode blkptr is stale relative to the fresh
+    // primary replica. Mark the MOS dirty so the sync re-runs
+    // `assemble_mos_root` and refreshes the durable root (fixing the mirror
+    // failover that would otherwise serve the stale secondary replica).
+    pool.mos_dirty = true;
+    pool.sync(TXG)
+        .expect("sync (persist the feature activation)");
+    let new_root = pool.last_mos_root().expect("a refreshed MOS root");
+
+    // The A→B import: the gate evaluates the durable state and refuses.
+    let mut pool2 = DslPool::open_from_c_root(
+        "tank",
+        arc(),
+        DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        TXG,
+        new_root,
+        VDEV,
+        Some(ASHIFT),
+        None,
+        None,
+        None,
+    )
+    .expect("open_from_c_root (the import itself is fine)");
+
+    // Every mutating verb refuses with the C "not supported" class ...
+    assert_eq!(
+        pool2.create_dataset("x", TXG),
+        Err(Error::NotSupported),
+        "create refuses an unmodeled active feature"
+    );
+    assert_eq!(
+        pool2.destroy_dataset("tank", TXG, false, false),
+        Err(Error::NotSupported),
+        "destroy refuses an unmodeled active feature"
+    );
+    assert_eq!(
+        pool2.snapshot("tank", "s", TXG),
+        Err(Error::NotSupported),
+        "snapshot refuses an unmodeled active feature"
+    );
+    // ... while the read-only surface stays open (C imports and lists such
+    // a pool without issue — only the mutating verbs are refused).
+    let stats = pool2
+        .feature_stats(TXG)
+        .expect("feature_stats is read-only");
+    assert_eq!(
+        stats.get_u64("com.delphix:bookmarks"),
+        Some(1),
+        "the activation is visible to the read-only stats"
+    );
+}
+
+#[test]
+pub(super) fn gate_refuses_a_deduped_dataset() {
+    // The `8 MiB` `VDEV` leaves no free AVAIL after the pool's own
+    // metadata (see `c_props_zap_loads_mountpoint_refquota_and_sources`),
+    // so the dataset create below needs the larger pool.
+    const BIG_VDEV: u64 = 64 << 20;
+    let mem = Arc::new(Mutex::new(vec![0u8; BIG_VDEV as usize]));
+    let (mut pool, _root) = new_layout_pool_of(mem.clone(), BIG_VDEV);
+    pool.create_dataset("data", TXG)
+        .expect("create the dataset");
+
+    // C's `zfs set dedup=on tank/data`: a props-ZAP record (C stores the
+    // property only in the dataset's props ZAP — the dnode bonus carries
+    // the ZAP id) — the P3.1 props-half violation: `dedup` off its modeled
+    // `off` value.
+    let props_zapobj = pool
+        .dataset_by_name("tank/data")
+        .expect("the dataset")
+        .dd
+        .dd_props_zapobj;
+    assert_ne!(
+        props_zapobj, 0,
+        "a NEW-layout dataset allocates a props ZAP"
+    );
+    pool.sb = {
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        let mut zap =
+            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open the ZAP");
+        // `dedup` is a string property (intsz=1, NUL-terminated C string).
+        zap.update_raw(b"dedup", b"on\0", 1, 3, &io)
+            .expect("dedup=on");
+        zap.close()
+    };
+    pool.sync(TXG).expect("sync (persist the props ZAP)");
+    let new_root = pool.last_mos_root().expect("a refreshed MOS root");
+
+    let mut pool2 = DslPool::open_from_c_root(
+        "tank",
+        arc(),
+        DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        TXG,
+        new_root,
+        BIG_VDEV,
+        Some(ASHIFT),
+        None,
+        None,
+        None,
+    )
+    .expect("open_from_c_root (the import itself is fine)");
+
+    // OX's free path cannot model dedup blocks — every mutating verb
+    // refuses rather than risk a corruption (meta-rule 3).
+    assert_eq!(
+        pool2.create_dataset("x", TXG),
+        Err(Error::NotSupported),
+        "create refuses a deduped dataset"
+    );
+    assert_eq!(
+        pool2.destroy_dataset("data", TXG, false, false),
+        Err(Error::NotSupported),
+        "destroy refuses a deduped dataset"
+    );
+    assert_eq!(
+        pool2.snapshot("data", "s", TXG),
+        Err(Error::NotSupported),
+        "snapshot refuses a deduped dataset"
+    );
+}
+
+#[test]
+pub(super) fn gate_allows_the_modeled_fresh_pool() {
+    // The fresh pool's active feature set (the twelve) + the clean dataset
+    // props are inside OX's modeled set — the gate must stay open (the
+    // 12 refcounts must not trip it) and the A→B write path works.
+    const BIG_VDEV: u64 = 64 << 20;
+    let mem = Arc::new(Mutex::new(vec![0u8; BIG_VDEV as usize]));
+    let (mut pool, _root) = new_layout_pool_of(mem.clone(), BIG_VDEV);
+    pool.sync(TXG).expect("sync (materialize the space maps)");
+    let root = pool.last_mos_root().expect("the MOS root");
+    let ms_array = pool.metaslab_array_obj();
+
+    let mut pool2 = DslPool::open_from_c_root(
+        "tank",
+        arc(),
+        DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        TXG,
+        root,
+        BIG_VDEV,
+        Some(ASHIFT),
+        None,
+        ms_array,
+        None,
+    )
+    .expect("open_from_c_root");
+    pool2
+        .restore_mos_offsets(root, TXG)
+        .expect("restore the C-MOS offsets");
+
+    // The modeled pool accepts the mutating verbs (no refusal).
+    pool2
+        .create_dataset("data", TXG)
+        .expect("the modeled pool accepts a create");
+    pool2.sync(TXG).expect("sync the created dataset");
 }
 
 // -- G3: the A→B write path (import → create → sync → C re-import) ----
