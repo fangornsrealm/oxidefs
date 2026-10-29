@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Pool accessors + dataset operations.
+
+use super::*;
+
+impl Spa {
+    /// Pool status: the current pool config (C `spa_get_stats` /
+    /// `spa_config_generate`), plus the capacity surface (C
+    /// `spa_pool_size` / `spa_free` / `spa_space_update`):
+    ///
+    /// - `size` — the pool's address space (one leg's data region; a
+    ///   mirror's is bounded by its smallest leg);
+    /// - `allocated` / `free` — from the pool's data layers (C
+    ///   `dsl_pool_space_used` / `dsl_pool_free_space`).
+    #[must_use]
+    pub fn status(&self) -> Nvlist {
+        // Display only (no leg owns this config): the head `guid` is the
+        // top vdev's guid (leaf == top for the single-disk pools here).
+        let top_idx = if self.vdevs[0].children.len() == 1 {
+            self.vdevs[0].children[0].get() as usize - 1
+        } else {
+            0
+        };
+        let mut nv = vdev_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            self.txg.lock().current_txg(),
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+            self.vdevs[top_idx].guid,
+        );
+        nv.set_u64("size", self.data_region_size);
+        nv.set_u64("allocated", self.dsl.used_space());
+        nv.set_u64("free", self.dsl.free_space());
+        // The pool's `feature_stats` (C `spa_get_stats` unconditionally calls
+        // `spa_add_feature_stats`): the `zpool status` `FEAT_DISABLED` gate
+        // (libzfs `zpool_status_reason`) reads this key — a healthy pool
+        // carries all module features, so the block is suppressed. A read
+        // failure omits the key, which is C-equivalent (a pre-features /
+        // broken pool shows the block) and keeps `status()` infallible.
+        let txg = self.txg.lock().current_txg();
+        if let Ok(features) = self.dsl.feature_stats(Txg::from_u64(txg)) {
+            nv.set_nvlist("feature_stats", features);
+        }
+        nv
+    }
+
+    /// The pool's dataset layer (C `spa->spa_dsl`).
+    #[must_use]
+    pub const fn dsl(&self) -> &DslPool {
+        &self.dsl
+    }
+
+    /// Mutable access to the pool's dataset layer. Pair with
+    /// [`Self::sync`] to commit any queued sync tasks.
+    #[must_use]
+    pub fn dsl_mut(&mut self) -> &mut DslPool {
+        &mut self.dsl
+    }
+
+    /// The pool's free space (C `dsl_pool_free_space`).
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.dsl.free_space()
+    }
+
+    /// The pool's used space (C `dsl_pool_space_used`).
+    #[must_use]
+    pub fn used_space(&self) -> u64 {
+        self.dsl.used_space()
+    }
+
+    /// Space a new write may still use (C `dsl_pool_space_available`).
+    #[must_use]
+    pub fn space_available(&self) -> u64 {
+        self.dsl.space_available()
+    }
+
+    /// `dsobj`'s own available space (C `dsl_get_available`) — the
+    /// `zfs list AVAIL` / `zfs get available` display value (the dir walk +
+    /// the `refreservation` headroom − the `refquota` cap), distinct from the
+    /// write-gate [`Self::space_available`].
+    #[must_use]
+    pub fn dataset_available(&self, dsobj: u64) -> u64 {
+        self.dsl.dataset_available(dsobj)
+    }
+
+    /// The pool's datasets: `dsobj → dataset` (C `dp_map`).
+    #[must_use]
+    pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {
+        self.dsl.datasets()
+    }
+
+    /// Create a dataset under the pool root at the current txg (C
+    /// `zfs create` → `dsl_dataset_create`). The composition root's time
+    /// source seeds the record's `ds_creation_time` (C's
+    /// `gethrestime_sec()` at create, dsl_dataset.c:1208 — O4 D2).
+    pub fn create_dataset(&mut self, name: &str, time: &dyn TimeSource) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        self.dsl
+            .create_dataset(name, Txg::from_u64(self.txg.lock().ensure_open_txg()))
+    }
+
+    /// Create a snapshot at the current txg (C `zfs snapshot` →
+    /// `dsl_dataset_create_snapshot` → `dsl_dataset_snapshot_sync`): the
+    /// pool's open txg stamps the record, never a caller-supplied one (a
+    /// stale txg would misorder the head's snapshot chain against the
+    /// pool's last sync). The time source seeds the snapshot's
+    /// `ds_creation_time` (C's `gethrestime_sec()`, dsl_dataset.c:1774).
+    pub fn snapshot(&mut self, name: &str, tag: &str, time: &dyn TimeSource) -> OxideResult<u64> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        self.dsl
+            .snapshot(name, tag, Txg::from_u64(self.txg.lock().ensure_open_txg()))
+    }
+
+    /// Destroy a dataset of the pool at the current txg (C
+    /// `zfs destroy` → `dsl_dataset_destroy`).
+    pub fn destroy_dataset(&mut self, name: &str, recursive: bool, defer: bool) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.destroy_dataset(
+            name,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+            recursive,
+            defer,
+        )
+    }
+}

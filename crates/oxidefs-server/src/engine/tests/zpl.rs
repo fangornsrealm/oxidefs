@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests: ZPL I/O (crash-replay, in-pool mounts, accounting).
+
+use super::*;
+use super::common::*;
+
+/// ZPL: init → ops → crash (drop) → remount (ZIL replay) → every
+/// effect holds (mkdir / create / write / rename / unlink).
+#[test]
+pub(super) fn zpl_ops_survive_crash_and_replay() {
+    let root = temp_root("eng_zpl_replay");
+    let root = root.path();
+
+    {
+        let mut zfs = zpl_create(root, "fs1", VDEV_SIZE, TXG).expect("zpl create");
+        let txg = TXG;
+        let root_obj = ZFS_ROOT_OBJECT;
+        let dir = zfs
+            .mkdir(root_obj, b"dir", txg, FIXED_NOW, 0, 0, 0o755)
+            .expect("mkdir");
+        let file = zfs
+            .create(dir, b"file", txg, FIXED_NOW, 0, 0, 0o644)
+            .expect("create");
+        let data: Vec<u8> = (0..4096).map(|i| (i % 127) as u8).collect();
+        let newsize = zfs.write(file, 0, &data, txg, FIXED_NOW).expect("write");
+        assert_eq!(newsize, data.len() as u64);
+        zfs.unlink(root_obj, b"gone", txg)
+            .expect_err("unlink of a missing file fails");
+        // rename dir/file → dir/file2, then drop without fsync/close:
+        // the ZIL must replay the rename on remount.
+        zfs.rename(dir, b"file", dir, b"file2", txg)
+            .expect("rename");
+        // Crash: drop without `close()`.
+    }
+
+    let zfs = zpl_mount(root, "fs1", TXG).expect("zpl remount");
+    let txg = TXG;
+    let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", txg).expect("dir holds");
+    let file2 = zfs.lookup(dir, b"file2", txg).expect("renamed file holds");
+    let back = zfs.read(file2, 0, 4096, txg).expect("read back");
+    let data: Vec<u8> = (0..4096).map(|i| (i % 127) as u8).collect();
+    assert_eq!(back, data);
+    // The old name must be gone (the replay renamed, not copied).
+    assert!(zfs.lookup(dir, b"file", txg).is_err());
+    // readdir sees exactly the one entry (the renamed file).
+    let entries = zfs.readdir(dir, txg).expect("readdir");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "file2");
+    // The root sees exactly the one directory.
+    let root_entries = zfs.readdir(ZFS_ROOT_OBJECT, txg).expect("root readdir");
+    assert_eq!(root_entries.len(), 1);
+    assert_eq!(root_entries[0].0, "dir");
+    // statfs works on the remounted dataset.
+    let st = zfs.statfs();
+    assert!(st.f_blocks > 0);
+}
+
+/// The `ofs fs` CLI sequence (each sub-command a separate process):
+/// format → mkdir → create → mkdir → write(4 KiB) → read across the
+/// crash-replay boundary.
+#[test]
+pub(super) fn zpl_cli_sequence_write_survives() {
+    let root = temp_root("eng_zpl_cli");
+    let root = root.path();
+    let data: Vec<u8> = (0..512).map(|i| (i % 127) as u8).collect();
+
+    // process: format.
+    {
+        let _zfs = zpl_create(root, "d2", VDEV_SIZE, TXG).expect("format");
+    }
+    // process: mkdir dir.
+    {
+        let mut zfs = zpl_mount(root, "d2", TXG).expect("mount mkdir");
+        zfs.mkdir(ZFS_ROOT_OBJECT, b"dir", TXG, FIXED_NOW, 0, 0, 0o755)
+            .expect("mkdir");
+    }
+    // process: create dir/f1.
+    {
+        let mut zfs = zpl_mount(root, "d2", TXG).expect("mount create");
+        let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).expect("dir");
+        zfs.create(dir, b"f1", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create");
+    }
+    // process: write dir/f1.
+    {
+        let mut zfs = zpl_mount(root, "d2", TXG).expect("mount write");
+        let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).expect("dir");
+        let f1 = zfs.lookup(dir, b"f1", TXG).expect("f1");
+        zfs.write(f1, 0, &data, TXG, FIXED_NOW).expect("write");
+    }
+    // process: read dir/f1 (the crash-replay boundary).
+    let zfs = zpl_mount(root, "d2", TXG).expect("mount read");
+    let dir = zfs.lookup(ZFS_ROOT_OBJECT, b"dir", TXG).expect("dir");
+    let f1 = zfs.lookup(dir, b"f1", TXG).expect("f1");
+    let back = zfs.read(f1, 0, data.len() as u64, TXG).expect("read");
+    assert_eq!(back, data);
+}
+
+/// D10 project-id round-trip through the engine facade: set > get >
+/// remount > get, mirroring the `ofs project -s/-g` CLI (which routes to
+/// the same `Zfs::set_projid`/`get_projid`).
+#[test]
+pub(super) fn zpl_project_id_survives_remount() {
+    let root = temp_root("eng_zpl_projid");
+    let root = root.path();
+
+    {
+        let mut zfs = zpl_create(root, "proj", VDEV_SIZE, TXG).expect("zpl create");
+        let file = zfs
+            .create(ZFS_ROOT_OBJECT, b"file", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create");
+        assert_eq!(zfs.get_projid(file, TXG).expect("get unset"), 0);
+        zfs.set_projid(file, 42, TXG).expect("set projid");
+        assert_eq!(zfs.get_projid(file, TXG).expect("get set"), 42);
+    }
+
+    let zfs = zpl_mount(root, "proj", TXG).expect("zpl remount");
+    let file = zfs
+        .lookup(ZFS_ROOT_OBJECT, b"file", TXG)
+        .expect("file holds");
+    assert_eq!(zfs.get_projid(file, TXG).expect("get after remount"), 42);
+
+    // `0` clears it (C `ZFS_DEFAULT_PROJID` / unset).
+    let mut zfs = zpl_mount(root, "proj", TXG).expect("zpl remount 2");
+    let file = zfs
+        .lookup(ZFS_ROOT_OBJECT, b"file", TXG)
+        .expect("file holds 2");
+    zfs.set_projid(file, 0, TXG).expect("clear projid");
+    assert_eq!(zfs.get_projid(file, TXG).expect("get cleared"), 0);
+}
+
+/// `resolve_path` walks from the root and refuses parent traversal.
+#[test]
+pub(super) fn resolve_path_walks_from_root() {
+    let root = temp_root("eng_zpl_path");
+    let root = root.path();
+    let mut zfs = zpl_create(root, "fs2", VDEV_SIZE, TXG).expect("zpl create");
+    let dir = zfs
+        .mkdir(ZFS_ROOT_OBJECT, b"dir", TXG, FIXED_NOW, 0, 0, 0o755)
+        .expect("mkdir");
+    let file = zfs
+        .create(dir, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+        .expect("create");
+
+    assert_eq!(resolve_path(&zfs, "/", TXG).expect("root"), ZFS_ROOT_OBJECT);
+    assert_eq!(resolve_path(&zfs, "/dir", TXG).expect("dir"), dir);
+    assert_eq!(resolve_path(&zfs, "/dir/f", TXG).expect("file"), file);
+    assert_eq!(resolve_path(&zfs, "dir/f", TXG).expect("relative"), file);
+    assert_eq!(
+        resolve_path(&zfs, "/missing", TXG).unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(
+        resolve_path(&zfs, "/../etc", TXG).unwrap_err(),
+        Error::NotSupported
+    );
+}
+
+/// The clone's ZPL data plane: a failed clone rolls the vdev copy
+/// back; a successful clone copies the head's vdev; destroying the
+/// clone removes the copy (the origin's vdev is untouched).
+#[test]
+pub(super) fn clone_destroy_removes_zpl_vdev() {
+    let root = temp_root("eng_k5_zpl");
+    let root = root.path();
+
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        pool.create_dataset("data", TXG).expect("data");
+    }
+    {
+        let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("format");
+        let f = zfs
+            .create(ZFS_ROOT_OBJECT, b"x", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("file");
+        zfs.write(f, 0, b"payload", TXG, FIXED_NOW).expect("write");
+    }
+
+    let clone_vdev = zpl_vdev_path(root, "tank/cl1");
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+
+    // Failed clones: the (partially copied) vdev must be rolled back,
+    // and the registry must have no `cl1`.
+    assert_eq!(
+        pool.clone("tank/data@missing", "cl1", TXG).unwrap_err(),
+        Error::DatasetNotFound
+    );
+    assert!(!clone_vdev.is_file(), "failed clone leaves no vdev copy");
+    assert_eq!(
+        pool.clone("tank/data", "cl1", TXG).unwrap_err(),
+        Error::NotSupported
+    );
+    assert!(
+        !clone_vdev.is_file(),
+        "non-snapshot origin leaves no vdev copy"
+    );
+    assert_eq!(
+        pool.clone("tank/data@nope", "data", TXG).unwrap_err(),
+        Error::AlreadyExists
+    );
+    assert_eq!(
+        pool.clone("tank/data@nope", "ghost/cl1", TXG).unwrap_err(),
+        Error::DatasetNotFound
+    );
+
+    // The successful clone: the vdev is copied and COW-separated.
+    pool.snapshot("data", "s1", TXG).expect("snap");
+    pool.clone("tank/data@s1", "cl1", TXG).expect("clone");
+    assert!(clone_vdev.is_file());
+    {
+        let zc = zpl_mount(root, "tank/cl1", TXG).expect("mount clone");
+        let zf = zc.lookup(ZFS_ROOT_OBJECT, b"x", TXG).expect("file");
+        let got = zc.read(zf, 0, 64, TXG).expect("read");
+        assert_eq!(&got[..7], b"payload");
+    }
+
+    // Destroying the clone removes its vdev file (the origin keeps
+    // its own).
+    pool.destroy_dataset("tank/cl1", TXG, false, false)
+        .expect("destroy clone");
+    assert!(!clone_vdev.is_file());
+    assert!(zpl_vdev_path(root, "tank/data").is_file());
+}
+
+// -- K6-10: engine send / receive verbs ---------------------------------
+
+/// K5 D3.3/D3.4 end-to-end: ZPL writes / unlinks keep the pool's
+/// `used` / `refer` live (each CLI verb a separate process over the
+/// vdev files), and a clone's born block charges the **clone's own**
+/// dir with the origin head untouched (C `dsl_dataset_apply_deltas`
+/// → `dsl_dir_diduse_transfer_space`; the MVP does not model the
+/// `refreservation` charge/consume that C rides on `usedrefreserv`).
+#[test]
+pub(super) fn zpl_writes_keep_pool_accounting_clone_charges_own_dir() {
+    let root = temp_root("eng_k5_space");
+    let root = root.path();
+
+    // CLI 1: pool + head dataset.
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create data");
+    }
+    // CLI 2: format the head's ZPL.
+    let _zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("zpl format");
+    drop(_zfs);
+
+    // CLI 3: mount + write (the mount wires the space sink).
+    {
+        let mut zfs = zpl_mount(root, "tank/data", TXG).expect("mount head");
+        let f = zfs
+            .create(ZFS_ROOT_OBJECT, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create f");
+        zfs.write(f, 0, &[7u8; 4096], TXG, FIXED_NOW)
+            .expect("write f");
+    }
+
+    // CLI 4: reopen — the head's used / refer grew by the write
+    // (asserted as deltas: the setup dirties non-zero space).
+    let pool = Pool::open(root, "tank", TXG).expect("open after head write");
+    let head = pool.dataset("tank/data").expect("head");
+    assert_eq!(head.prop_refer(), 4096, "the head's referenced grew");
+    assert_eq!(head.prop_used(), 4096, "the head's used grew");
+    assert_eq!(
+        head.prop_usedrefreserv(),
+        0,
+        "no refreservation is modeled in the MVP"
+    );
+    drop(pool);
+
+    // CLI 5: snapshot + clone (C: no used charge at clone time).
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open for snapshot");
+        pool.snapshot("data", "s1", TXG).expect("snapshot");
+        pool.clone("tank/data@s1", "cl1", TXG).expect("clone");
+    }
+    let pool = Pool::open(root, "tank", TXG).expect("open after clone");
+    let clone_refer_before = pool.dataset("tank/cl1").expect("clone").prop_refer();
+    let clone_used_before = pool.dataset("tank/cl1").expect("clone").prop_used();
+    let head_used_before = pool.dataset("tank/data").expect("head").prop_used();
+    let head_refr_before = pool
+        .dataset("tank/data")
+        .expect("head")
+        .prop_usedrefreserv();
+    assert_eq!(clone_refer_before, 0, "a fresh clone has no referenced");
+    drop(pool);
+
+    // CLI 6: mount the clone + write a NEW file (a new hole slot —
+    // the charge point; an in-place rewrite of an inherited block
+    // is not a new allocation). The C model charges the clone's own
+    // dir; the origin head must be untouched.
+    {
+        let mut zc = zpl_mount(root, "tank/cl1", TXG).expect("mount clone");
+        let g = zc
+            .create(ZFS_ROOT_OBJECT, b"g", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create g");
+        zc.write(g, 0, &[9u8; 4096], TXG, FIXED_NOW)
+            .expect("write g");
+    }
+
+    let pool = Pool::open(root, "tank", TXG).expect("open after clone write");
+    let clone = pool.dataset("tank/cl1").expect("clone");
+    assert_eq!(clone.prop_refer(), 4096, "the clone's referenced grew");
+    assert_eq!(
+        clone.prop_used(),
+        clone_used_before + 4096,
+        "the clone's own used grew (C model)"
+    );
+    let head = pool.dataset("tank/data").expect("head");
+    assert_eq!(
+        head.prop_used(),
+        head_used_before,
+        "the origin head's used is untouched"
+    );
+    assert_eq!(
+        head.prop_usedrefreserv(),
+        head_refr_before,
+        "the origin head's usedrefreserv is untouched"
+    );
+    drop(pool);
+
+    // CLI 7: the release leg — unlinking the clone's file releases
+    // the clone's own used (the head stays untouched).
+    {
+        let mut zc = zpl_mount(root, "tank/cl1", TXG).expect("remount clone");
+        zc.unlink(ZFS_ROOT_OBJECT, b"g", TXG).expect("unlink g");
+    }
+
+    let pool = Pool::open(root, "tank", TXG).expect("open after clone unlink");
+    let clone = pool.dataset("tank/cl1").expect("clone");
+    assert_eq!(clone.prop_refer(), 0, "the clone's referenced released");
+    assert_eq!(
+        clone.prop_used(),
+        clone_used_before,
+        "the clone's own used released"
+    );
+    let head = pool.dataset("tank/data").expect("head");
+    assert_eq!(
+        head.prop_used(),
+        head_used_before,
+        "the head is still untouched"
+    );
+}
+
+/// K9 G3.3 follow-up — the A→B front-end data plane end to end over a
+/// **live C pool**: `SpaPool::create` + `zfs create tank/data` lay down
+/// the C layout (the golden ZPL dataset shape — the master node's
+/// micro-ZAP `ROOT → 34`, a fresh root dir with **no child ZAP**),
+/// then `zpl_mount_in_pool` + `create` + `write` + `commit` (adopt +
+/// sync), and a re-import reads the file back byte-exact. The C
+/// translation (I2/I3) drives the in-pool dataset: the root is
+/// discovered from the master node (not the zfsfs convention 2), the
+/// first create lazily seeds the empty root's child ZAP, and the write
+/// is C-visible after the commit (re-importable).
+#[test]
+pub(super) fn zpl_mount_in_pool_writes_are_c_visible_after_reimport() {
+    let root = temp_root("eng_zpl_inpool");
+    let root = root.path();
+    // The C pool: one file-backed vdev (64 MiB, the parity baseline).
+    let dev = root.join("tank.vdev");
+    {
+        let f = fs::File::create(&dev).expect("create the vdev file");
+        f.set_len(64 << 20).expect("size the vdev");
+    }
+    // `zpool create tank <dev>` (the C layout — `Spa::create` →
+    // `DslPool::create_with_config`) + `zfs create tank/data` + the
+    // commit sync (the child's data objset is wired — the golden ZPL
+    // shape: root zoid 34, no child ZAP on the fresh root dir).
+    SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .create_dataset("data", &crate::spa_engine::RealTime)
+            .expect("create the dataset");
+        pool.sync()
+            .expect("commit the dataset (wire the data objset)");
+    }
+
+    // `ofs fs create tank/data file` + `ofs fs write tank/data file -d
+    // <data>` over the in-pool surface: the root is the C convention
+    // (34, via the master node), and the first create must seed the
+    // root's child ZAP (a fresh C root has none).
+    let data = b"hello C pool";
+    {
+        let mut mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount in pool");
+        assert_eq!(
+            mount.root(),
+            34,
+            "the C root is the master node's ROOT entry (not 2)"
+        );
+        let st = mount.getattr(mount.root(), TXG).expect("stat the root");
+        assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
+        assert!(
+            mount
+                .readdir(mount.root(), TXG)
+                .expect("readdir the empty root")
+                .is_empty(),
+            "a fresh C dataset's root is empty (no child ZAP yet)"
+        );
+        let root = mount.root();
+        let zoid = mount
+            .create(root, b"file", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create the file in the empty root");
+        mount
+            .write(zoid, 0, data, TXG, FIXED_NOW)
+            .expect("write the data");
+        assert_eq!(
+            mount
+                .read(zoid, 0, data.len() as u64, TXG)
+                .expect("read it back"),
+            data.to_vec()
+        );
+        mount.commit().expect("commit (adopt the sb + sync)");
+    }
+
+    // The re-import (a fresh pool open + dataset mount): the write is
+    // C-visible and reads back byte-exact.
+    let mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("re-import the pool");
+    assert_eq!(
+        mount.root(),
+        34,
+        "the root is still the master node's ROOT entry"
+    );
+    let zoid = mount
+        .lookup(mount.root(), b"file", TXG)
+        .expect("lookup the file");
+    let st = mount.getattr(zoid, TXG).expect("stat the file");
+    assert_eq!(st.st_mode & 0o170000, 0o100000, "a regular file");
+    assert_eq!(st.st_size, data.len() as u64);
+    assert_eq!(
+        mount.read(zoid, 0, st.st_size, TXG).expect("read the file"),
+        data.to_vec()
+    );
+    let mut entries = mount.readdir(mount.root(), TXG).expect("readdir the root");
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(entries, vec![("file".to_string(), zoid)]);
+    // Object 2 is **not** a znode on a C dataset (the zfsfs root
+    // convention does not apply).
+    assert_eq!(
+        mount.getattr(2, TXG).unwrap_err(),
+        Error::NotFound,
+        "obj 2 is absent on a C dataset"
+    );
+}
+
+/// O10 L4 regression: a depth-3 dataset (`tank/data/child`) must
+/// resolve its pool name from the **first** segment (`tank`). The
+/// prior `rsplit_once` read the last-segment split (`tank/data`) as
+/// the pool and surfaced a spurious `PoolNotFound` (CLI: `cannot open
+/// 'tank/data/child': no such pool`) — and `zpl_space_sink` silently
+/// dropped the space accounting for such datasets.
+#[test]
+pub(super) fn zpl_mount_in_pool_resolves_the_first_segment_for_depth_three() {
+    let root = temp_root("eng_zpl_depth3");
+    let root = root.path();
+    let dev = root.join("tank.vdev");
+    {
+        let f = fs::File::create(&dev).expect("create the vdev file");
+        f.set_len(64 << 20).expect("size the vdev");
+    }
+    SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .create_dataset("data", &crate::spa_engine::RealTime)
+            .expect("create data");
+        pool.spa
+            .create_dataset("data/child", &crate::spa_engine::RealTime)
+            .expect("create data/child");
+        pool.sync().expect("commit the datasets");
+    }
+    // The depth-3 name opens against pool `tank` (not `tank/data`).
+    let mount = zpl_mount_in_pool(root, "tank/data/child", TXG)
+        .expect("mount the depth-3 dataset in pool");
+    let st = mount.getattr(mount.root(), TXG).expect("stat the root");
+    assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
+    // And the depth-2 name still resolves `tank` (unchanged behavior).
+    let mount =
+        zpl_mount_in_pool(root, "tank/data", TXG).expect("mount the depth-2 dataset in pool");
+    let st = mount.getattr(mount.root(), TXG).expect("stat the root");
+    assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
+}

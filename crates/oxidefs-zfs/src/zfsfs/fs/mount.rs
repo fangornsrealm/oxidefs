@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Dataset lifecycle — `Zfs::init` / `mount` (zfsfs + C layouts) / close.
+
+use super::*;
+
+impl Zfs {
+    /// Create a fresh dataset on a vdev of `vdev_size` (C `zfs_dataset_create`
+    /// + the objset/znode/ZAP bootstrap): the dataset's DMU objset, the
+    /// header object, the root-directory znode, and the root-directory ZAP.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSpaceLeft`] — the vdev is too small for the bootstrap;
+    /// - the mapped ZIO error on a write failure.
+    pub fn init(
+        vdev_size: u64,
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        txg: Txg,
+        now: u64,
+    ) -> OxideResult<Zfs> {
+        let os_id: u64 = 1;
+        let blocksize = ZFS_DATASET_BLOCKSIZE;
+        let mut os = Objset::create(vdev_size, blocksize)?;
+        debug_assert_eq!(os.id(), os_id);
+
+        // Object 3 block 0 — the dataset header (the ZIL header is zeroed;
+        // the `next_zoid` counter starts past the reserved 1..=4).
+        let header = ZfsHeader::new(1, ZFS_FIRST_ZOID);
+        os.write(
+            ZFS_HEADER_OBJECT,
+            0,
+            pad(header.to_bytes(), blocksize as usize),
+            txg,
+            &arc,
+            &exec,
+        )?;
+
+        // Object 1 block 2 — the root-directory znode record.
+        let root_rec = dir_record(ZFS_ROOT_OBJECT, now, 0, 0, 0o755);
+        os.write(
+            ZFS_ZNODE_OBJECT,
+            ZFS_ROOT_OBJECT,
+            pad(root_rec.to_bytes(), blocksize as usize),
+            txg,
+            &arc,
+            &exec,
+        )?;
+
+        // Object 2 block 0 — the root-directory ZAP (a fresh micro header).
+        let micro = micro_zap_block0(blocksize)?;
+        os.write(ZFS_ROOT_OBJECT, 0, micro, txg, &arc, &exec)?;
+
+        let sb = os.close();
+
+        let shared = Arc::new(Shared {
+            arc,
+            exec: Arc::new(ErasedExecutor::new(exec)),
+            os_id,
+            blocksize,
+            vdev_size,
+        });
+        let weak = Arc::downgrade(&shared);
+        let mut zil = Zilog::new(os_id, blocksize);
+        zil.set_replay(Box::new(ZfsReplay { core: weak.clone() }));
+        zil.get_data = Some(Box::new(ZfsGetData { core: weak }));
+
+        Ok(Zfs {
+            inner: Inner {
+                sb,
+                os_id,
+                root: ZFS_ROOT_OBJECT,
+                header,
+                zil,
+                shared,
+                blocksize,
+                space_sink: None,
+                layout: Layout::Zfsfs,
+            },
+        })
+    }
+
+    /// Open (mount) an existing dataset on the device (C `zfs_mount`): load
+    /// the superblock + header, restore the ZIL from the header, and
+    /// **crash-replay** any un-replayed intent-log records (idempotently)
+    /// before crash-cleaning the stale log space.
+    ///
+    /// This is the **standalone-vdev** special case: the superblock is read
+    /// from the device and the dataset is the pool's first objset (`os_id =
+    /// 1`). Mounting over an *already-loaded* pool superblock and an
+    /// arbitrary dataset objset id is [`Zfs::mount_objset`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — a bad header (magic) or superblock;
+    /// - [`Error::Io`] / [`Error::NotSupported`] — a replayed record failed
+    ///   (the open aborts, matching the C `zil_replay` behavior);
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn mount(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        let sb = read_superblock(&exec, txg)?;
+        Self::mount_core(arc, exec, sb, 1, txg)
+    }
+
+    /// Open (mount) a dataset over an **already-loaded** pool superblock `sb`
+    /// and an **arbitrary** objset id `os_id` (C `dmu_objset_open`): the
+    /// **in-pool** path, where the pool's superblock is provided and the
+    /// dataset is one of many objsets (its `dsobj`) rather than the
+    /// standalone-vdev special case (`Zfs::mount`, objset 1 over a freshly-
+    /// read superblock).
+    ///
+    /// The superblock is not re-read from the device: it is taken by value
+    /// from the caller (the DSL layer's already-loaded pool superblock).
+    ///
+    /// # Errors
+    ///
+    /// As [`Zfs::mount`], plus:
+    ///
+    /// - [`Error::NotFound`] — no objset with `os_id` in `sb`.
+    pub fn mount_objset(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        sb: DmuSuperblock,
+        os_id: u64,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        Self::mount_core(arc, exec, sb, os_id, txg)
+    }
+
+    /// Open (mount) a **C-layout ZPL** dataset over an **already-loaded** pool
+    /// superblock `sb` and objset id `os_id` (K9 G3.3 I2): the A→B in-pool
+    /// read path, where the dataset's znodes are C dnodes (bonus = the 264-
+    /// byte legacy ZPL SA bonus, a directory's child ZAP in the dir znode's
+    /// own object) rather than the zfsfs-native object map.
+    ///
+    /// A C dataset has **no** zfsfs header object (object 3) and **no** ZIL —
+    /// so unlike [`Self::mount_core`] this performs no header / ZIL I/O and
+    /// no replay: the `ZfsHeader` / `Zilog` fields are dummies, unused by the
+    /// C read path (`getattr` / `znode` / `readdir` / `lookup` / `read`) or
+    /// the C write path (I3: `create` / `mkdir` / `unlink` / `rmdir` /
+    /// `rename` / `link` / `write` / `truncate` / `setattr` — the DMU ops are
+    /// write-through, so there is no ZIL to log to or header to write back).
+    /// The zfsfs-table-backed operations (quota / projid setters, `recv`)
+    /// still refuse with [`Error::NotSupported`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no objset with `os_id` in `sb`.
+    pub fn mount_c(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        sb: DmuSuperblock,
+        os_id: u64,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        // Verify the objset exists (the open also loads the dnode registry);
+        // no header / ZIL I/O (a C dataset carries neither).
+        let sb = {
+            let os = Objset::open(sb, &arc, os_id, txg, &exec)?;
+            os.close()
+        };
+        // The C root zoid (the master node's micro-ZAP `ROOT` entry) — a
+        // live C dataset's root is **not** the zfsfs-conventional object 2
+        // (OpenZFS allocates it after the reserved 1–36; 34 in the golden
+        // layout). Any error (a simplified fixture's master node without a
+        // ZAP, or a master node without the entry) falls back to the zfsfs
+        // convention, keeping both layouts' read paths working.
+        let root = c_root_zoid(&arc, &exec, &sb, os_id, txg);
+        let blocksize = ZFS_DATASET_BLOCKSIZE;
+        let shared = Arc::new(Shared {
+            arc,
+            exec: Arc::new(ErasedExecutor::new(exec)),
+            os_id,
+            blocksize,
+            vdev_size: sb.vdev_size,
+        });
+        Ok(Zfs {
+            inner: Inner {
+                sb,
+                os_id,
+                root,
+                // Dummies: a C dataset has no header object / ZIL; the C
+                // read path never touches these (the mutation gate refuses
+                // before any ZIL / header write could happen).
+                header: ZfsHeader::new(1, ZFS_FIRST_ZOID),
+                zil: Zilog::new(os_id, blocksize),
+                shared,
+                blocksize,
+                space_sink: None,
+                layout: Layout::C,
+            },
+        })
+    }
+
+    /// The shared open path for both [`Zfs::mount`] and [`Zfs::mount_objset`]:
+    /// load the header + ZIL from an already-loaded superblock `sb` for objset
+    /// `os_id`, crash-replay any un-replayed intent-log records (idempotently)
+    /// before crash-cleaning the stale log space, and persist the
+    /// (crash-cleaned) header + superblock so the durable state reflects the
+    /// replay.
+    ///
+    /// `exec` is borrowed for the header read, then moved into the (erased) I/O
+    /// context; all borrows complete before the move.
+    pub(super) fn mount_core(
+        arc: ArcCache,
+        exec: impl ZioExecutor + Send + Sync + 'static,
+        sb: DmuSuperblock,
+        os_id: u64,
+        txg: Txg,
+    ) -> OxideResult<Zfs> {
+        let blocksize = ZFS_DATASET_BLOCKSIZE;
+        let mut sb = sb;
+
+        // The header (object 3, block 0).
+        let mut os = Objset::open(sb.clone(), &arc, os_id, txg, &exec)?;
+        let block = os.read(ZFS_HEADER_OBJECT, 0, txg, &arc, &exec)?;
+        sb = os.close();
+        if block.len() < ZfsHeader::SIZE {
+            return Err(Error::Corrupt);
+        }
+        let mut header = ZfsHeader::from_bytes(&block);
+        if header.magic != ZFS_HEADER_MAGIC {
+            return Err(Error::Corrupt);
+        }
+
+        let shared = Arc::new(Shared {
+            arc,
+            exec: Arc::new(ErasedExecutor::new(exec)),
+            os_id,
+            blocksize,
+            vdev_size: sb.vdev_size,
+        });
+        let weak = Arc::downgrade(&shared);
+        let mut zil = Zilog::with_header(os_id, blocksize, header.zh);
+        zil.set_replay(Box::new(ZfsReplay { core: weak.clone() }));
+        zil.get_data = Some(Box::new(ZfsGetData { core: weak }));
+
+        // The open path: replay the un-replayed records, then crash-clean.
+        zil.reset(&mut sb, shared.exec.as_ref())?;
+        header.zh = zil.header;
+
+        let inner = Inner {
+            sb,
+            os_id,
+            root: ZFS_ROOT_OBJECT,
+            header,
+            zil,
+            shared,
+            blocksize,
+            space_sink: None,
+            layout: Layout::Zfsfs,
+        };
+        let mut zfs = Zfs { inner };
+        // Persist the (crash-cleaned) header + superblock so the durable
+        // state reflects the replay.
+        zfs.persist_header_and_sb(txg)?;
+        Ok(zfs)
+    }
+
+    /// Wire the dataset's pool-space sink (K5 D3.3/D3.4): subsequent
+    /// writes (block births) and unlink / rmdir (block kills) are reported
+    /// to `sink` (the DSL layer's `used` / `refer` / breakdown
+    /// accounting). Non-breaking: a dataset created without a sink
+    /// behaves exactly as before.
+    #[must_use]
+    pub fn with_space_sink(mut self, sink: Arc<dyn SpaceSink>) -> Self {
+        self.inner.space_sink = Some(sink);
+        self
+    }
+
+    /// Close the dataset, handing back the pool superblock (every write is
+    /// already durable, so this is a hand-off, not a flush).
+    pub fn close(self) -> DmuSuperblock {
+        self.inner.sb
+    }
+
+    /// The dataset's root-directory zoid (K9 G3.3 follow-up):
+    /// [`ZFS_ROOT_OBJECT`] (2) in the zfsfs layout; the master node's
+    /// micro-ZAP `ROOT` entry in a C layout (a live C dataset's root is 34
+    /// in the golden layout, **not** the zfsfs convention). The front-end's
+    /// path resolution and root-relative ops key off this.
+    #[must_use]
+    pub fn root(&self) -> u64 {
+        self.inner.root
+    }
+
+    // -- read path (C `zfs_znode` / `zfs_vop_*`) --------------------------
+}
+
+/// The C ZPL root zoid (K9 G3.3 follow-up): the master node's (object
+/// [`ZFS_ZNODE_OBJECT`]) micro-ZAP `ROOT` entry — a live C dataset's root is
+/// **not** the zfsfs-conventional [`ZFS_ROOT_OBJECT`] (2) (OpenZFS allocates
+/// it after the reserved 1–36; 34 in the golden layout). Any error (a
+/// simplified fixture's master node without a ZAP, or a master node without
+/// the entry) falls back to the zfsfs convention, keeping both layouts' read
+/// paths working.
+pub(super) fn c_root_zoid<E: ZioExecutor + Send + Sync>(
+    arc: &ArcCache,
+    exec: &E,
+    sb: &DmuSuperblock,
+    os_id: u64,
+    txg: Txg,
+) -> u64 {
+    let io = ZapIo::new(txg, arc, exec);
+    Zap::open(sb.clone(), os_id, ZFS_ZNODE_OBJECT, &io)
+        .and_then(|mut zap| zap.lookup(b"ROOT", &io))
+        .unwrap_or(ZFS_ROOT_OBJECT)
+}
+
+
+// ─────────────────────────────────────────────────────────────────────
+// Substrate helpers (drive the by-value Objset / Zap through the context)
+// ─────────────────────────────────────────────────────────────────────

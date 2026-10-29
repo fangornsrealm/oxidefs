@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Pool open / close and superblock persistence.
+
+use super::*;
+
+impl DslPool {
+    /// Open an existing pool (C `dsl_pool_open`): read the superblock, detect
+    /// the on-disk layout (K2a Step 2 — the NEW C-importable dir-tree vs the
+    /// OLD name-ZAP MVP), and reconstruct the dataset map from the durable
+    /// state (the dir-tree walk for NEW, the name ZAP + block-0 headers for
+    /// OLD). A crashed create / destroy is swept on the way in (C
+    /// `dsl_destroy_inconsistent`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — no dataset is named `name` (the wrong
+    ///   pool for this device);
+    /// - [`Error::Corrupt`] — a bad superblock, dir / dataset bonus, or
+    ///   dataset block;
+    /// - the mapped ZIO error on a read failure.
+    pub fn open(name: &str, arc: ArcCache, exec: DslExecutor, txg: Txg) -> OxideResult<Self> {
+        Self::open_impl(name, arc, exec, txg, None)
+    }
+
+    /// Open a pool whose durable state is the **C on-disk model** (the A→B
+    /// import, K9 Work Item C): there is no OxideFS superblock, so the MOS is
+    /// reconstructed from the label's `ub_rootbp` (the C `objset_phys_t` root
+    /// — [`c_root_superblock`]), and the C space allocator is seeded from the
+    /// pool's space maps (K9 Work Item D / item 3). `vdev_size` bounds the
+    /// geometry. `ashift_hint` / `ms_shift_hint` are the label config's
+    /// top-vdev `ashift` / `metaslab_shift` (C persists its own
+    /// `vd->vdev_ashift` / `vd->vdev_ms_shift` there) — **hints**, not
+    /// decode re-derives them from the pool's own data: `ashift` from the
+    /// space maps' `smp_alloc` ([`resolve_ashift`]); `ms_shift` is a
+    /// deterministic function of the vdev size ([`metaslab_shift_for`]), so the
+    /// label hint (the same value C stored) only breaks the absent case.
+    /// `metaslab_array = None` (or `0`) means a fresh pool — the group is
+    /// all-free and lazy (C `vdev_metaslab_create`), otherwise its
+    /// `metaslab_array` object's entries name each metaslab's space-map
+    /// object. `top_zap = None` (or `0`) means no C log-spacemap state is
+    /// addressable — the pool's unflushed txg array and log ZAP are skipped
+    /// (all-free deltas, the B→A / no-crash state); otherwise the label's
+    /// top-node `com.delphix:vdev_zap_top` object is opened for the
+    /// `ms_unflushed_phys_txgs` array and the C log space maps (the
+    /// `com.delphix:log_spacemap` ZAP, named by the pool dir) are replayed
+    /// onto the group (C `spa_ld_log_sm_cb`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — the root is a hole (no C MOS on disk);
+    /// - [`Error::Corrupt`] — a bad `objset_phys_t` / dnode array, or a C
+    ///   log-spacemap invariant violation (an unflushed txg with no log);
+    /// - the mapped ZIO error on a read / verify failure.
+    pub fn open_from_c_root(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        root: BlkPtr,
+        vdev_size: u64,
+        ashift_hint: Option<u64>,
+        ms_shift_hint: Option<u64>,
+        metaslab_array: Option<u64>,
+        top_zap: Option<u64>,
+    ) -> OxideResult<Self> {
+        Self::open_impl(
+            name,
+            arc,
+            exec,
+            txg,
+            Some((
+                root,
+                vdev_size,
+                ashift_hint,
+                ms_shift_hint,
+                metaslab_array.filter(|&a| a != 0),
+                top_zap.filter(|&t| t != 0),
+            )),
+        )
+    }
+
+    /// [`Self::open`] with an optional A→B C-state fallback (`c_state` = the
+    /// label's `ub_rootbp` + `vdev_size` + `ashift` hint + `metaslab_shift`
+    /// hint + `metaslab_array` + `top_zap`): when the OxideFS superblock is
+    /// absent / corrupt, the durable state is rebuilt from the C MOS root.
+    pub(super) fn open_impl(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        c_state: Option<(
+            BlkPtr,
+            u64,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+        )>,
+    ) -> OxideResult<Self> {
+        if name.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        // The durable state: the OxideFS superblock, or (A→B) the C MOS root.
+        // A C pool has no OxideFS superblock at `SUPERBLOCK_OFFSET` (its magic
+        // check fails), so the legacy read falls through to the C path.
+        let (mut sb, space_map_objs, metaslab_array_obj, log_sm_objs) =
+            match read_superblock(&exec, txg) {
+                Ok(sb) => (sb, Vec::new(), None, Vec::new()),
+                Err(_) => {
+                    let (root, vdev_size, ashift_hint, ms_shift_hint, metaslab_array, top_zap) =
+                        c_state.ok_or(Error::PoolNotFound)?;
+                    let r = c_root_superblock(
+                        &arc,
+                        &exec,
+                        txg,
+                        root,
+                        vdev_size,
+                        ashift_hint,
+                        ms_shift_hint,
+                        metaslab_array,
+                        top_zap,
+                    );
+                    match r {
+                        Ok(v) => v,
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+
+        // Layout detection (K2a Step 2): the NEW C-importable layout names
+        // `root_dataset` in the pool dir (MOS object 1); the OLD name-ZAP
+        // layout (the K2 MVP) has no such key, so it falls through to the
+        // name-map reconstruction.
+        let is_new = {
+            let io = ZapIo::new(txg, &arc, &exec);
+            let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
+                crate::p07ab!("P07AB_OI Zap::open failed: {e:?}");
+                e
+            })?;
+            let present = matches!(zap.lookup(b"root_dataset", &io), Ok(_));
+            sb = zap.close();
+            present
+        };
+
+        let (mut datasets, root_dsobj) = if is_new {
+            open_new_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
+                crate::p07ab!("P07AB_OI open_new_layout failed: {e:?}");
+                e
+            })?
+        } else {
+            open_old_layout(sb.clone(), &arc, &exec, txg, name).map_err(|e| {
+                crate::p07ab!("P07AB_OI open_old_layout failed: {e:?}");
+                e
+            })?
+        };
+        let layout = if is_new {
+            DslLayout::New
+        } else {
+            DslLayout::Old
+        };
+
+        // Derive each clone's origin name (C `dsl_dataset_origin_snapname`):
+        // `dd_origin_obj` is the durable record, the name is derived from the
+        // pool's name map at open — `origin_name` is not a wire field (see
+        // [`DslDataset::origin_name`]), so it does not survive a reopen unless
+        // resolved here.
+        let obj_to_name: BTreeMap<u64, String> = datasets
+            .iter()
+            .map(|(obj, d)| (*obj, d.name.clone()))
+            .collect();
+        // The pool's `$ORIGIN` origin snap (C `dp_origin_snap`): a dataset whose
+        // `dd_origin_obj` is this snap is NOT a clone (C `dsl_dir_is_clone`,
+        // dsl_dir.c:994), so its `origin` property is empty (`-` in the
+        // display). C sets `dd_origin_obj = dp->dp_origin_snap` on every
+        // created dataset, so this must be suppressed or every row shows the
+        // `$ORIGIN` snap. The root dir's `dd_origin_obj` names it.
+        let origin_snap_obj = datasets
+            .get(&root_dsobj)
+            .map(|d| d.dd.dd_origin_obj)
+            .unwrap_or(0);
+        for ds in datasets.values_mut() {
+            if ds.dd.dd_origin_obj != 0 && ds.dd.dd_origin_obj != origin_snap_obj {
+                if let Some(name) = obj_to_name.get(&ds.dd.dd_origin_obj) {
+                    ds.origin_name = name.clone();
+                }
+            }
+        }
+
+        let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
+        let space_map_len = space_map_objs.len();
+        // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
+        // — recovered from the durable records so the sync's hole-filling
+        // sweep exempts them across a reopen too (O1): the root dir's
+        // `dd_origin_obj` names the origin snap (C `dsl_dir_phys_t`), and
+        // the head is the other dataset of the snap's `$ORIGIN` dir.
+        let mut origin_datasets = BTreeSet::new();
+        if layout == DslLayout::New {
+            if let Some(root_ds) = datasets.get(&root_dsobj) {
+                let snap_obj = root_ds.dd.dd_origin_obj;
+                if snap_obj != 0 {
+                    if let Some(snap_ds) = datasets.get(&snap_obj) {
+                        origin_datasets.insert(snap_obj);
+                        let origin_dir = snap_ds.ds.ds_dir_obj;
+                        for (obj, ds) in &datasets {
+                            if *obj != snap_obj && ds.ds.ds_dir_obj == origin_dir {
+                                origin_datasets.insert(*obj);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // C-parity clone origins beyond the `$ORIGIN` pair: every record
+            // carrying a live `ds_next_clones_obj` ZAP (C
+            // `dsl_dataset_create_sync_dd` allocates it on the first clone,
+            // dsl_dataset.c:1257-1264, and never frees it while the snapshot
+            // lives — the `l3x` pool's `data@o` record, `next_clones = 395`,
+            // among them). Such an origin uses the D5 protocol — the
+            // `ds_num_children` counter plus the `ds_next_clones_obj` /
+            // `dd_clones` ZAPs — not the O13 `dd_clones` count, so it must be
+            // registered: the clone destroy (`destroy_clone_bookkeeping`),
+            // the `snap_clone_count` gate, and the G6 `dd_clones` free all
+            // dispatch on [`Self::clone_bookkeeping_is_d5`] (this set **or**
+            // a `ds_num_children != 0` record — the latter half covers a C
+            // snapshot that has never carried a clone, both ZAP ids still 0)
+            // (C `dsl_destroy_head_sync_impl`, dsl_destroy.c:1049-1099 — a
+            // clone whose origin took the O13 path instead left the origin's
+            // count and both ZAP entries dangling, the
+            // `l3x_clone_destroy.sh` failure signature).
+            // The predicate here is the ZAP, not `ds_num_children`: an OX
+            // head counts its snapshots in `ds_num_children` (see
+            // [`Self::snapshot`]), which a count-based filter would
+            // mis-register in this set (the set also feeds the O1
+            // hole-filling exemption and the G6 free, where a head member is
+            // significant).
+            for (obj, d) in &datasets {
+                if d.ds.ds_next_clones_obj != 0 {
+                    origin_datasets.insert(*obj);
+                }
+            }
+        }
+        let mut pool = Self {
+            sb,
+            name: name.to_string(),
+            root_dsobj,
+            origin_datasets,
+            datasets,
+            layout,
+            arc,
+            exec,
+            sync_jobs: Vec::new(),
+            early_jobs: Vec::new(),
+            dirty_space: 0,
+            last_sync_txg: Txg::INITIAL,
+            guid_counter,
+            creation_clock: 0,
+            data_root_offs: BTreeMap::new(),
+            mos_array_offs: Vec::new(),
+            mos_ind_off: None,
+            mos_root_off: None,
+            mos_dirty: false,
+            last_mos_root: None,
+            dir_used_seed: None,
+            space_map_objs,
+            log_sm_objs,
+            metaslab_array_obj,
+            space_map_state: alloc::vec![None; space_map_len],
+            metaslab_array_body: None,
+            data_offs: BTreeMap::new(),
+            data_dirty: BTreeSet::new(),
+            empty_bpobj: None,
+            features_write_obj: None,
+            errlog_scrub: None,
+            errlog_last: None,
+        };
+        // K4: recover the recorded data-objset root offsets from the on-disk
+        // `ds_bp`s (the in-memory `data_root_offs` was reset above) so a
+        // re-wire at [`Self::sync`] reuses them in place. The MOS root's
+        // offsets (`mos_root_off` / `mos_array_offs`) need the label's
+        // `ub_rootbp`, which only the `Spa` layer holds — it calls
+        // [`Self::restore_mos_offsets`] after this.
+        if layout == DslLayout::New {
+            for (dsobj, ds) in &pool.datasets {
+                let bp = BlkPtr::from_raw(ds.ds.ds_bp);
+                if !bp.is_hole() {
+                    pool.data_root_offs.insert(*dsobj, bp.blk_dva[0].offset);
+                }
+            }
+        }
+        // B1 (99.08 P1.1): the pool's shared `empty_bpobj` + the
+        // `features_for_write` ZAP (the `EMPTY_BPOBJ` refcount). C's
+        // `dsl_pool_open` loads `dp_empty_bpobj` from the pool dir (MOS obj 1)
+        // key `empty_bpobj` (bpobj.c, dmu.h:408); the refcount lives in the
+        // `features_for_write` ZAP keyed by the `com.delphix:empty_bpobj` GUID
+        // (zfeature.c). A B→A pool that created private per-dataset seeds has
+        // no `empty_bpobj` key → `None` (the no-decrement path).
+        // B5 (99.08 P1.5): the `head_errlog` top ZAPs (C `spa_errlog_init`'s
+        // pool dir keys `errlog_scrub` / `errlog_last`) — absent on a B→A
+        // pool (OX create writes no errlogs; C creates its own lazily).
+        if layout == DslLayout::New {
+            if let Ok((empty, fw, scrub, last)) = pool.with_zap(txg, NAME_ZAP_OBJ, |zap, io| {
+                let empty = zap.lookup(b"empty_bpobj", io).unwrap_or(0);
+                let fw = zap.lookup(b"features_for_write", io).unwrap_or(0);
+                let scrub = zap.lookup(b"errlog_scrub", io).unwrap_or(0);
+                let last = zap.lookup(b"errlog_last", io).unwrap_or(0);
+                Ok((empty, fw, scrub, last))
+            }) {
+                if empty != 0 {
+                    pool.empty_bpobj = Some(empty);
+                }
+                if fw != 0 {
+                    pool.features_write_obj = Some(fw);
+                }
+                if scrub != 0 {
+                    pool.errlog_scrub = Some(scrub);
+                }
+                if last != 0 {
+                    pool.errlog_last = Some(last);
+                }
+            }
+        }
+        pool.destroy_inconsistent(txg)?;
+        Ok(pool)
+    }
+
+    /// Close the pool (C `dsl_pool_close`), handing back the superblock.
+    /// Every write is already durable (write-through), so this is a
+    /// hand-off, not a flush.
+    #[must_use]
+    pub fn close(self) -> DmuSuperblock {
+        self.sb
+    }
+
+    // -- accessors ---------------------------------------------------------
+
+    /// Persist the pool superblock (the durable state's commit point, the
+    /// crash-consistent order's last data step: an old superblock never
+    /// references a missing record).
+    ///
+    /// A C-model pool's [`DmuSuperblock::persist`] is a no-op — the legacy
+    /// blob at [`SUPERBLOCK_OFFSET`] must not exist (C allocates from asize 0
+    /// up); a legacy (Old-layout) pool writes it to [`SUPERBLOCK_OFFSET`].
+    ///
+    /// # Errors
+    ///
+    /// The mapped ZIO error on a write failure (legacy pools only).
+    pub(crate) fn persist_superblock(&self, txg: Txg) -> OxideResult<()> {
+        self.sb.persist(txg, &self.exec)
+    }
+
+    /// The root [`BlkPtr`] of the last-assembled C-visible MOS (`None` until
+    /// the first assembly) — the `ub_rootbp` refresh the `Spa` sync / export
+    /// paths apply after [`Self::sync`] (K4, C `spa_sync`'s rootbp update).
+    #[must_use]
+    pub(crate) const fn last_mos_root(&self) -> Option<BlkPtr> {
+        self.last_mos_root
+    }
+
+    /// The `metaslab_array` object id (C `vd->vdev_ms_array`; `None` until
+    /// the first [`Self::sync`] that persisted the space maps) — the value
+    /// the `Spa` create/sync paths stamp into the vdev config (K9 item 5).
+    #[must_use]
+    pub fn metaslab_array_obj(&self) -> Option<u64> {
+        self.metaslab_array_obj
+    }
+
+    /// Rewrite the MOS config object (C `DMU_POOL_CONFIG`)'s body with a new
+    /// XDR-packed nvlist, refreshing the 8-byte `nvsize` bonus (K9 item 5):
+    /// after the first [`Self::sync`] creates the `metaslab_array` object,
+    /// the trusted config a C `zpool import` reads must carry its id — a
+    /// stale `0` makes C re-seed all-free space maps and double-allocate.
+    ///
+    /// Crash-consistent order: the body block first, then the bonus (the
+    /// dnode record) as the commit point — the inverse of
+    /// [`Self::create_with_config`]'s config-object write.
+    ///
+    /// Both writes land on blocks already packed into the C-MOS (the
+    /// record's bytes and its body block change after the last pack), so
+    /// the packed array's checksums are stale until the next
+    /// [`Self::assemble_mos_root`] — the caller re-packs (in place) before
+    /// committing any label that references this C-MOS.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `config` exceeds the 16 KiB block;
+    /// - the MOS write error.
+    pub(crate) fn rewrite_mos_config(&mut self, config: &[u8], txg: Txg) -> OxideResult<()> {
+        if config.len() > SPA_CONFIG_BLOCKSIZE as usize {
+            return Err(Error::InvalidArgument);
+        }
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut config_block = vec![0u8; SPA_CONFIG_BLOCKSIZE as usize];
+        config_block[..config.len()].copy_from_slice(config);
+        mos.write(MOS_CONFIG_OBJ, 0, config_block, txg, &self.arc, &self.exec)?;
+        mos.set_bonus(
+            MOS_CONFIG_OBJ,
+            &(config.len() as u64).to_le_bytes(),
+            &self.arc,
+            txg,
+            &self.exec,
+        )?;
+        // The packed C-MOS is stale (the record + body changed after the
+        // last pack) — the C-visible MOS must be re-packed before it is
+        // referenced by any label.
+        self.mos_dirty = true;
+        self.sb = mos.close();
+        Ok(())
+    }
+
+    /// Recover the last-assembled C-visible MOS block offsets (K4):
+    /// [`Self::open`] resets the offset tracking, so without this the first
+    /// re-assembly at [`Self::sync`] would allocate **fresh** blocks and
+    /// orphan the previous ones — defeating the in-place intent of
+    /// [`Self::assemble_mos_root`] (a stale label's `ub_rootbp` stays valid
+    /// across a crash, and the allocator cursor does not advance). `root` is
+    /// the caller's durable record of the last assembly (C `spa_load`'s
+    /// `ub_rootbp`); a HOLE root (a pool without a C-MOS) or an OLD-layout
+    /// pool is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// The mapped ZIO error on a read failure.
+    pub(crate) fn restore_mos_offsets(&mut self, root: BlkPtr, txg: Txg) -> OxideResult<()> {
+        if self.layout != DslLayout::New || root.is_hole() {
+            return Ok(());
+        }
+        // Restore the root reservation on any real allocation (`asize`
+        // above the 512-byte minimum alloc). Both C and oxide store the
+        // `objset_phys_t` LZ4-compressed (a few hundred bytes `asize` against
+        // the 4 KiB logical size), so the reservation is smaller than the
+        // logical block by design. Whether the reservation is big enough for
+        // *this* pass's stored bytes is decided authoritatively in
+        // [`Self::assemble_mos_root`] (`m.asize >= stored` — it allocates a
+        // fresh block instead of overflowing the reservation), and a C-owned
+        // reservation is never freed (leaked into C's space map rather than
+        // double-allocated), so restoring it unconditionally is safe.
+        const MIN_ALLOC: u64 = 1 << 9;
+        if root.blk_dva[0].asize >= MIN_ALLOC {
+            self.mos_root_off = Some(MosBlock {
+                offs: replica_offsets(&root),
+                asize: root.blk_dva[0].asize,
+                ours: false,
+            });
+        }
+        // The `objset_phys_t` and the interior block go through the ARC
+        // (decompress + checksum-verify — the A→B C pools carry LZ4-compressed
+        // roots, whose raw bytes are not a parseable `objset_phys_t`; the
+        // same bookmark keying as [`c_root_superblock`] / the B→A writer).
+        let root_bytes = self
+            .arc
+            .read(
+                Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
+                &root,
+                txg,
+                &self.exec,
+            )
+            .map_err(zio_err)?;
+        if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
+            return Err(Error::Corrupt);
+        }
+        let os = ObjsetPhys::from_bytes(&root_bytes);
+        let mdn = os.os_meta_dnode;
+        if (mdn.dn_nlevels as usize) <= 1 {
+            // One level: the level-0 blocks are the meta-dnode tail. Restore
+            // every real reservation (a compressed dnode-array block's `asize`
+            // is well below the 16 KiB logical size — see the root guard
+            // above for the safety argument).
+            const MIN_ALLOC: u64 = 1 << 9;
+            for i in 0..mdn.dn_nblkptr as usize {
+                let bp = mdn.blkptr(i);
+                if bp.is_hole() {
+                    continue;
+                }
+                if bp.blk_dva[0].asize >= MIN_ALLOC {
+                    self.mos_array_offs.push(MosBlock {
+                        offs: replica_offsets(&bp),
+                        asize: bp.blk_dva[0].asize,
+                        ours: false,
+                    });
+                }
+            }
+        } else {
+            // Two levels: `dn_nblkptr > 1` means several interior blocks
+            // (C `dn_blkptr[3]`) — their level-0 blkptrs concatenate in
+            // blkptr order, so walk them all. Only the **first** non-hole
+            // interior can be reused by [`Self::assemble_mos_root`] (it writes
+            // a single 128 KiB interior block); the rest are already accounted
+            // as allocated in the C space map, so leaving them in place is safe
+            // (no double-allocation, a little space left behind). The bookmark
+            // matches [`c_root_superblock`] / the B→A writer keying `(MOS,0,1,i)`.
+            //
+            const MIN_ALLOC: u64 = 1 << 9;
+            for i in 0..mdn.dn_nblkptr as usize {
+                let ind = mdn.blkptr(i);
+                if ind.is_hole() {
+                    continue;
+                }
+                if self.mos_ind_off.is_none() && ind.blk_dva[0].asize >= MIN_ALLOC {
+                    self.mos_ind_off = Some(MosBlock {
+                        offs: replica_offsets(&ind),
+                        asize: ind.blk_dva[0].asize,
+                        ours: false,
+                    });
+                }
+                let bytes = self
+                    .arc
+                    .read(
+                        Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, i as u64),
+                        &ind,
+                        txg,
+                        &self.exec,
+                    )
+                    .map_err(zio_err)?;
+                for chunk in bytes.chunks_exact(mem::size_of::<BlkPtrRaw>()) {
+                    let bp = BlkPtr::from_raw(blkptr_raw_from_bytes(chunk));
+                    if bp.is_hole() {
+                        // C frees a level-0 block without shifting the rest, so
+                        // the interior carries interior holes — skip them and
+                        // keep walking (a `break` here dropped every later
+                        // block, desyncing `mos_array_offs`).
+                        continue;
+                    }
+                    // Restore every real reservation (see the root guard above
+                    // — the size check against this pass's stored bytes lives in
+                    // [`Self::assemble_mos_root`]).
+                    if bp.blk_dva[0].asize >= MIN_ALLOC {
+                        self.mos_array_offs.push(MosBlock {
+                            offs: replica_offsets(&bp),
+                            asize: bp.blk_dva[0].asize,
+                            ours: false,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adopt the superblock a caller advanced over this pool's MOS (C
+    /// `dmu_objset_close`'s hand-off, the way [`Self::create_volume`] /
+    /// [`Self::write_dataset`] take `mos.close()` back). The Layer 9 volume
+    /// read/write path runs the same open→use→close dance over the pool's MOS
+    /// from the sibling `zvol` module; it hands the refreshed superblock
+    /// (the advanced allocator cursor) back through this so the pool's space
+    /// accounting stays in step with the durable state.
+    pub(crate) fn adopt_superblock(&mut self, sb: DmuSuperblock) {
+        self.sb = sb;
+    }
+}

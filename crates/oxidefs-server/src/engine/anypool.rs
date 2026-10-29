@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `AnyPool` — the unified pool handle for the dataset verbs.
+
+use super::*;
+
+impl AnyPool {
+    /// Open the registered pool `name` (C `zfs_open`'s pool lookup): the
+    /// SPA registry is consulted first (a name registered in both stays on
+    /// the C-compatible path — C's import wins the name space), else the
+    /// engine pool.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — the name is in neither registry (the
+    ///   CLI's `cannot open '<ds>': dataset does not exist`);
+    /// - as in [`Pool::open`] / [`SpaPool::open`].
+    pub fn open(root: &Path, name: &str) -> OxideResult<AnyPool> {
+        if crate::spa_engine::spa_pool_registered(root, name) {
+            return SpaPool::open(root, name).map(AnyPool::Spa);
+        }
+        Pool::open(root, name, Txg::MINIMUM).map(AnyPool::Engine)
+    }
+
+    /// The pool name (C `zfs_get_pool`).
+    #[must_use]
+    pub fn name(&self) -> String {
+        match self {
+            Self::Engine(pool) => pool.name.clone(),
+            Self::Spa(pool) => pool.name.clone(),
+        }
+    }
+
+    /// The shared dataset layer (both backends expose the same [`DslPool`]).
+    #[must_use]
+    pub fn dsl(&self) -> &DslPool {
+        match self {
+            Self::Engine(pool) => &pool.pool,
+            Self::Spa(pool) => &pool.spa.dsl,
+        }
+    }
+
+    /// The pool's `altroot` (C `zpool create -R`; `None` when unset) — both
+    /// backends persist it in their registry (see [`Pool::altroot`] /
+    /// [`SpaPool::altroot`]).
+    #[must_use]
+    pub fn altroot(&self) -> Option<&str> {
+        match self {
+            Self::Engine(pool) => pool.altroot.as_deref(),
+            Self::Spa(pool) => pool.altroot.as_deref(),
+        }
+    }
+
+    /// The shared dataset layer, mutable.
+    #[must_use]
+    pub fn dsl_mut(&mut self) -> &mut DslPool {
+        match self {
+            Self::Engine(pool) => &mut pool.pool,
+            Self::Spa(pool) => &mut pool.spa.dsl,
+        }
+    }
+
+    /// The dataset by caller name (full or relative), if present (C
+    /// `zfs_open`'s dataset lookup).
+    #[must_use]
+    pub fn dataset(&self, name: &str) -> Option<&DslDataset> {
+        let dsl = self.dsl();
+        let full = dsl.resolve_name(name).ok()?;
+        dsl.dataset_by_name(&full)
+    }
+
+    /// The dataset's object id (C `zfs_open` → `zfs_get_dsobj`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    pub fn dataset_dsobj(&self, name: &str) -> OxideResult<u64> {
+        let dsl = self.dsl();
+        let full = dsl.resolve_name(name)?;
+        dsl.dataset_by_name(&full)
+            .map(|ds| ds.dsobj)
+            .ok_or(Error::DatasetNotFound)
+    }
+
+    /// The dataset's creation txg (C `zfs get createtxg`; a dataset-level
+    /// field in C `zfs get -j`'s per-dataset object).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    pub fn create_txg(&self, name: &str) -> OxideResult<u64> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let ds = self.dsl().dataset(dsobj).expect("resolved above");
+        Ok(ds.ds.ds_creation_txg)
+    }
+
+    /// The head's fs/vol descendants (C `zfs_iter_filesystems_v2`; the
+    /// head itself first, snapshots never listed).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the head does not exist.
+    pub fn descendants_of(&self, name: &str) -> OxideResult<Vec<String>> {
+        self.dsl().descendants_of(name)
+    }
+
+    /// Create a snapshot (C `zfs snapshot <head>@<tag>`): the record
+    /// is created, then the pool is committed (the SPA backend commits
+    /// explicitly — C `spa_sync`'s `dsl_pool_sync` + label rewrite, the same
+    /// step `ofs create` takes; without it the mutation only exists in the
+    /// open pool's MOS and the next import reads stale state).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name or tag;
+    /// - [`Error::DatasetNotFound`] — the head does not exist;
+    /// - [`Error::NotSupported`] — the head is itself a snapshot;
+    /// - [`Error::AlreadyExists`] — the snapshot already exists;
+    /// - the mapped ZIO error on the commit failure.
+    pub fn snapshot(&mut self, head: &str, tag: &str) -> OxideResult<()> {
+        self.snapshot_create(head, tag)?;
+        self.commit()
+    }
+
+    /// C `zfs snapshot -r <head>@<tag>`: create `head@tag` and `child@tag`
+    /// for every descendant filesystem (C `zfs_snapshot` recursive: the head
+    /// plus `zfs_iter_filesystems_v2` descendants → one `zfs_snapshot_nvl`
+    /// batch), on whichever backend owns the pool.
+    ///
+    /// **All-or-nothing, all errors reported**: the check phase collects
+    /// every node that already carries the snapshot; if any exist, C prints
+    /// `cannot create snapshot '<name>': dataset already exists` for **each**
+    /// of them (tree order) and creates **nothing** — surfaced here as
+    /// [`RecursiveSnapshot::AlreadyExists`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the head is missing (C: `cannot open
+    ///   '<head>': dataset does not exist`, before any creation);
+    /// - as in [`Self::snapshot`].
+    pub fn snapshot_recursive(&mut self, head: &str, tag: &str) -> OxideResult<RecursiveSnapshot> {
+        let nodes = self.descendants_of(head)?;
+        let existing: Vec<String> = nodes
+            .iter()
+            .filter(|n| self.dsl().dataset_by_name(&format!("{n}@{tag}")).is_some())
+            .map(|n| format!("{n}@{tag}"))
+            .collect();
+        if !existing.is_empty() {
+            return Ok(RecursiveSnapshot::AlreadyExists(existing));
+        }
+        for n in &nodes {
+            self.snapshot_create(n, tag)?;
+        }
+        self.commit()?;
+        Ok(RecursiveSnapshot::Created)
+    }
+
+    /// Create one snapshot record (the per-node phase of [`Self::snapshot`]
+    /// and [`Self::snapshot_recursive`] — the commit rides on
+    /// [`Self::commit`] once per mutation, not per node).
+    pub(super) fn snapshot_create(&mut self, head: &str, tag: &str) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.snapshot(head, tag, Txg::MINIMUM),
+            Self::Spa(pool) => pool
+                .spa
+                .snapshot(head, tag, &crate::spa_engine::RealTime)
+                .map(|_| ()),
+        }
+    }
+
+    /// The `zfs list` rows for the pool (snapshots included when
+    /// `include_snaps` — C `zfs list --snaps`).
+    #[must_use]
+    pub fn dataset_rows(&self, include_snaps: bool) -> Vec<DatasetRow> {
+        match self {
+            Self::Engine(pool) => dataset_rows(pool)
+                .into_iter()
+                .filter(|r| include_snaps || !r.name.contains('@'))
+                .collect(),
+            Self::Spa(pool) => crate::spa_engine::dataset_rows(pool, include_snaps),
+        }
+    }
+
+    /// `zfs get <prop>... <name>` — resolve one or more of a dataset's
+    /// properties (the shared [`get_properties_impl`]; `all`, the
+    /// chain-visible user properties, the derived rows, and the C
+    /// `mountpoint` display all resolve identically on both backends).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — one of `props` is not a known property.
+    pub fn get_properties(&self, name: &str, props: &[String]) -> OxideResult<Vec<PropertyRow>> {
+        get_properties_impl(self.dsl(), name, props, self.altroot())
+    }
+
+    /// `zfs set <prop>=<value> <name>` — set a stored property on the
+    /// dataset (C `zfs set` → `dsl_prop_set`), then commit (see
+    /// [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — `prop` is not a known property;
+    /// - [`Error::InvalidArgument`] — `prop` is derived (read-only) or
+    ///   `value` is the wrong type for the property.
+    pub fn set_property(
+        &mut self,
+        name: &str,
+        prop: &str,
+        value: DslPropValue,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = prop_set(self.dsl_mut(), dsobj, prop, value, txg);
+        res.and_then(|_| self.commit())
+    }
+
+    /// `zfs set reservation=<size> <name>` — set the dataset's
+    /// `reservation` (C `zfs set` → `dsl_dataset_set_reservation`), then
+    /// commit (see [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NoSpaceLeft`] — the value exceeds the pool's available
+    ///   space (C `size is greater than available space`).
+    pub fn set_reservation(&mut self, name: &str, value: u64, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = prop_set_reservation(self.dsl_mut(), dsobj, value, txg);
+        res.and_then(|_| self.commit())
+    }
+
+    /// `zfs set refreservation=<size> <name>` — set the dataset's
+    /// `refreservation` (C `zfs set` → `dsl_dataset_set_refreservation`),
+    /// then commit (see [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NoSpaceLeft`] — the value exceeds the pool's available
+    ///   space (C `size is greater than available space`).
+    pub fn set_refreservation(&mut self, name: &str, value: u64, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = prop_set_refreservation(self.dsl_mut(), dsobj, value, txg);
+        res.and_then(|_| self.commit())
+    }
+
+    /// `zfs inherit [-S] <prop> <name>` — clear the local value so `prop`
+    /// resolves to the inherited (parent / default) value; with `received`
+    /// (C `-S`) it instead reverts to the received value (C `zfs inherit`
+    /// → `dsl_prop_set`'s `ZPROP_SRC_INHERITED` / `ZPROP_SRC_NONE` modes),
+    /// then commit (see [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::NotFound`] — `prop` is not a known property;
+    /// - [`Error::InvalidArgument`] — `prop` is derived (read-only).
+    pub fn inherit_property(
+        &mut self,
+        name: &str,
+        prop: &str,
+        received: bool,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = if received {
+            prop_inherit_received(self.dsl_mut(), dsobj, prop, txg)
+        } else {
+            prop_inherit(self.dsl_mut(), dsobj, prop, txg)
+        };
+        res.and_then(|_| self.commit())
+    }
+
+    /// Commit a mutation on the SPA backend (K4): the txg sync re-packs the
+    /// C-visible MOS and rewrites the labels — the same commit `ofs create`
+    /// / `ofs destroy` run after a SPA mutation (without it a C import reads
+    /// stale MOS state). A no-op on the engine backend (its writes are
+    /// durable inline).
+    ///
+    /// # Errors
+    ///
+    /// As in [`SpaPool::sync`].
+    pub(super) fn commit(&mut self) -> OxideResult<()> {
+        match self {
+            Self::Engine(_) => Ok(()),
+            Self::Spa(pool) => pool.sync(),
+        }
+    }
+}
+
+/// The unified pool handle for the dataset verbs (`zfs get` / `zfs set` /
+/// `zfs inherit`): either a separate-vdev engine pool ([`Pool`]) or a
+/// C-compatible SPA pool ([`SpaPool`]) — both backends expose the same
+/// dataset layer ([`DslPool`]), so the property surface is identical
+/// (C `zfs_open` opens whichever registered pool owns the dataset; the
+/// CLI cannot tell the two apart).
+pub enum AnyPool {
+    /// A separate-vdev engine pool (`pools.json`).
+    Engine(Pool),
+    /// A C-compatible SPA pool (`spa_pools.json`).
+    Spa(SpaPool),
+}
+
+
+// ─────────────────────────────────────────────────────────────────────
+// `zfs list` rows
+// ─────────────────────────────────────────────────────────────────────

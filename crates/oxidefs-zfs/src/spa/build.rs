@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Vdev-tree construction + label / I/O helpers shared by create / import / sync.
+
+use super::*;
+
+/// Map a ZIO error class to the workspace-wide error.
+pub(super) fn zio_err(e: ZioError) -> Error {
+    e.to_oxidefs_error()
+}
+
+/// Build a leaf vdev of the requested kind (disk or file; the rest of the
+/// kind set is import-only / refused).
+pub(super) fn new_leaf(kind: VdevKind, path: &str, guid: u64) -> OxideResult<Vdev> {
+    match kind {
+        VdevKind::Disk => Vdev::new_disk(path, guid),
+        VdevKind::File => Vdev::new_file(path, guid),
+        _ => Err(Error::NotSupported),
+    }
+}
+
+/// The pool's address-space size (the DMU/DSL `vdev_size`): the smallest
+/// leaf's `psize` minus the two label regions (a mirror's is bounded by its
+/// smallest leg — C `vdev_mirror`; `None` if there is no leaf).
+pub(super) fn data_region_size_of(psizes: &[u64]) -> Option<u64> {
+    let min_leaf = psizes.iter().copied().filter(|p| *p > 0).min()?;
+    Some(
+        min_leaf
+            .saturating_sub(VDEV_LABEL_START_SIZE)
+            .saturating_sub(VDEV_LABEL_END_SIZE),
+    )
+}
+
+/// The pool's ARC admission target (C `arc_target`, MVP fixed target): a
+/// quarter of the pool's address space (the OpenZFS `arc_max` scale).
+pub(super) fn default_arc_target(data_region_size: u64) -> u64 {
+    data_region_size / 4
+}
+
+/// The pool's I/O executor for the DSL/DMU data layers: a RAID-Z executor
+/// (parity generation + reconstruction over the real legs) when the top vdev
+/// is a RAID-Z, otherwise the mirror/single-leg pool executor. `legs` is the
+/// leaf devices in config order; a RAID-Z's first `nparity` legs are its
+/// parity columns (the executor maps window `0..nparity` → parity).
+pub(super) fn dsl_executor(top_idx: usize, vdevs: &[Vdev], legs: Vec<Arc<dyn BlockIo>>) -> DslExecutor {
+    if vdevs[top_idx].kind == VdevKind::Raidz {
+        DslExecutor::new(RaidzExecutor::new(
+            legs,
+            vdevs[top_idx].nparity as usize,
+            vdevs[top_idx].ashift() as u32,
+            VDEV_LABEL_START_SIZE,
+        ))
+    } else {
+        DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE))
+    }
+}
+
+/// Recursively rebuild one vdev (and its subtree) from a label config node.
+///
+/// `parent_id` is the internal id of the caller's vdev (or `None` for the
+/// root); `top` is resolved from the node's `top_guid`: a node is its own
+/// top when `top_guid == guid` (C `vd == vd->vdev_top`), otherwise the
+/// already-built ancestor carrying that guid.
+/// Set internal vdevs' `ashift` from their children, mirroring C
+/// `vdev_open` (`logical_ashift = MAX(children)` fed back to mirror/root
+/// parents by `vdev_mirror_open` / `vdev_root_open`).
+pub(super) fn propagate_ashift(vdevs: &[Vdev]) {
+    for i in (0..vdevs.len()).rev() {
+        if vdevs[i].children.is_empty() {
+            continue;
+        }
+        let max_child = vdevs[i]
+            .children
+            .iter()
+            .map(|c| vdevs[c.get() as usize - 1].ashift())
+            .max()
+            .unwrap_or(0);
+        vdevs[i].set_ashift(vdevs[i].ashift().max(max_child));
+    }
+}
+
+/// Set each non-leaf vdev's `asize` from its children (C `vdev_mirror_open`:
+/// the mirror's allocatable space is bounded by its smallest leg;
+/// C `vdev_raidz_open`: the RAID-Z's is the smallest leg's **× ncols**,
+/// parity included — the pool's addressable *data* region is then
+/// `raidz_asize_to_psize` of that).
+pub(super) fn propagate_asize(vdevs: &[Vdev]) {
+    for i in (0..vdevs.len()).rev() {
+        if vdevs[i].children.is_empty() {
+            continue;
+        }
+        let min_child = vdevs[i]
+            .children
+            .iter()
+            .map(|c| vdevs[c.get() as usize - 1].asize())
+            .min()
+            .unwrap_or(0);
+        match vdevs[i].kind {
+            VdevKind::Raidz => {
+                let ncols = vdevs[i].children.len() as u64;
+                vdevs[i].set_asize(min_child.saturating_mul(ncols));
+            }
+            _ => vdevs[i].set_asize(min_child),
+        }
+    }
+}
+
+pub(super) fn build_node(
+    node: &Nvlist,
+    parent_id: Option<NonZeroU64>,
+    leaves: &[(String, Arc<dyn BlockIo>, u64)],
+    vdevs: &mut Vec<Vdev>,
+    devices: &mut Vec<Option<Arc<dyn BlockIo>>>,
+    psizes: &mut Vec<u64>,
+) -> OxideResult<NonZeroU64> {
+    // C `vdev_alloc` (vdev.c:822-841) fails with `EINVAL` on a missing or
+    // unknown type string. A garbage type must **not** become a working-looking
+    // disk vdev (the old `_ => new_disk` fallback) — that is the data-integrity
+    // line (VDEV-1, semantics §1.1).
+    let kind = match node.get_string("type").and_then(VdevKind::from_name) {
+        Some(k) => k,
+        None => {
+            #[cfg(not(feature = "no_std"))]
+            crate::p07ab!(
+                "P07AB_BN type={:?} missing/unknown",
+                node.get_string("type")
+            );
+            return Err(Error::InvalidArgument);
+        }
+    };
+    let guid = node.get_u64("guid").ok_or_else(|| {
+        #[cfg(not(feature = "no_std"))]
+        crate::p07ab!(
+            "P07AB_BN type={kind:?} path={:?} NO GUID",
+            node.get_string("path")
+        );
+        Error::Corrupt
+    })?;
+    let top_guid = node.get_u64("top_guid");
+    let path = node.get_string("path").unwrap_or("");
+
+    let is_leaf = matches!(
+        kind,
+        VdevKind::Disk | VdevKind::File | VdevKind::Missing | VdevKind::Hole
+    );
+
+    // Explicit per-kind constructors (VDEV-1): no unrecognized composite is
+    // silently carried as a disk leaf. `top` is Rust-only (C has no `top` type,
+    // `vdev_alloc` fails EINVAL on it), so it is refused at construction.
+    let mut vd = match kind {
+        VdevKind::Root => Vdev::new_root()?,
+        VdevKind::Mirror => Vdev::new_mirror()?,
+        VdevKind::Disk => Vdev::new_disk(path, guid)?,
+        VdevKind::File => Vdev::new_file(path, guid)?,
+        VdevKind::Missing => crate::vdev::missing::missing_new(guid)?,
+        VdevKind::Hole => crate::vdev::missing::hole_new(guid)?,
+        VdevKind::Raidz => crate::vdev::raidz::raidz_new(Some(path), guid)?,
+        VdevKind::Draid => crate::vdev::draid::draid_new(Some(path), guid)?,
+        VdevKind::Dspare => crate::vdev::draid::draid_spare_new(Some(path), guid)?,
+        VdevKind::Spare => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Log => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::L2cache => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Indirect => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Replacing => crate::vdev::refused::refused_new(kind, guid)?,
+        VdevKind::Top => return Err(Error::InvalidArgument),
+    };
+    vd.guid = guid;
+    vd.parent = parent_id;
+    if matches!(kind, VdevKind::Raidz | VdevKind::Draid) {
+        // C `vdev_raidz_init` (vdev_raidz.c:5318): the label's `nparity`
+        // (C's fallback when the key is absent is 1); an out-of-range value
+        // is rejected by the kind's `open` (`BadLabel`).
+        vd.nparity = node.get_u64("nparity").unwrap_or(1) as u8;
+    }
+
+    let own_id = NonZeroU64::try_from(vdevs.len() as u64 + 1).map_err(|_| Error::Internal)?;
+    // `top` semantics (C `vdev_top_update`): the root has no top, the
+    // root's children are their own tops, and deeper nodes inherit their
+    // parent's top. The C labels carry **no** node `top_guid` (it appears
+    // only in C's load paths), so the structural rule is the C path; a
+    // `top_guid` key, when present, still resolves as before.
+    vd.top = match top_guid {
+        Some(tg) if tg == guid => Some(own_id),
+        Some(tg) => vdevs
+            .iter()
+            .position(|v| v.guid == tg)
+            .map(|i| NonZeroU64::try_from(i as u64 + 1).expect("vdev id fits")),
+        None => match parent_id {
+            None => None,
+            Some(p) => {
+                // The parent precedes this node in the pre-order build, so
+                // its (already-set) `top` is available: the root's own
+                // `top` is `None`, which re-derives to "own id" for the
+                // root's children (the true tops).
+                let pidx = p.get() as usize - 1;
+                vdevs.get(pidx).and_then(|v| v.top).or(Some(own_id))
+            }
+        },
+    };
+
+    vdevs.push(vd);
+    if is_leaf {
+        // Match the leaf device: the exact path first, then the basename —
+        // a C-created pool's label records the path as it was at `zpool
+        // create` time (often absolute), while an `import -d dir` supplies
+        // the dir-relative name (C's userland finds the device the same
+        // way: scan the directory, match the recorded leaf).
+        let matched = leaves
+            .iter()
+            .find(|(p, _, _)| p.as_str() == path)
+            .or_else(|| {
+                let base = path.rsplit('/').next();
+                leaves
+                    .iter()
+                    .find(|(p, _, _)| p.as_str().rsplit('/').next() == base)
+            });
+        if let Some((_, dev, psize)) = matched {
+            devices.push(Some(Arc::clone(dev)));
+            psizes.push(*psize);
+        } else {
+            devices.push(None);
+            psizes.push(0);
+        }
+    } else {
+        devices.push(None);
+        psizes.push(0);
+    }
+
+    if let Some(children) = node.get_nvlist_array("children") {
+        let mut child_ids = Vec::with_capacity(children.len());
+        for child in children {
+            child_ids.push(build_node(
+                child,
+                Some(own_id),
+                leaves,
+                vdevs,
+                devices,
+                psizes,
+            )?);
+        }
+        vdevs[own_id.get() as usize - 1].children = child_ids;
+    }
+
+    Ok(own_id)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────

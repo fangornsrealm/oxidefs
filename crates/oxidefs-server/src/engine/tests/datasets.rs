@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests: dataset verbs (snapshot / clone / promote / rename / volume).
+
+use super::*;
+use super::common::*;
+
+/// A volume write is durable across a pool reopen: 4 KiB at offset 0,
+/// a partial-block RMW mid-volume, and a hole read.
+#[test]
+pub(super) fn volume_write_read_roundtrip_survives_reopen() {
+    let root = temp_root("eng_vol_rw");
+    let root = root.path();
+    let size = 1 << 20;
+
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        let vol = pool
+            .create_volume("disk", size, ZVOL_DEFAULT_VOLBLOCKSIZE, TXG)
+            .expect("volume");
+        let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+        pool.volume_write(&vol, 0, data.clone(), TXG)
+            .expect("write 0");
+        // A partial-block write (the RMW path), past the first read.
+        let mid = vec![0xA5u8; 100];
+        pool.volume_write(&vol, 8000, mid.clone(), TXG)
+            .expect("write mid");
+        // A hole reads zeros.
+        let hole = pool.volume_read(&vol, 16384, 4096, TXG).expect("read hole");
+        assert!(hole.iter().all(|b| *b == 0));
+    }
+
+    // Reopen: the writes must be on disk.
+    let pool = Pool::open(root, "tank", TXG).expect("open");
+    let vol = Volume::open(&pool.pool, "tank/disk").expect("vol open");
+    let back = pool.volume_read(&vol, 0, 4096, TXG).expect("read back");
+    let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+    assert_eq!(back, data);
+    let mid_back = pool.volume_read(&vol, 8000, 100, TXG).expect("mid back");
+    assert_eq!(mid_back, vec![0xA5u8; 100]);
+}
+
+/// K5 round-trip: snapshot → clone (COW isolation) → promote → the
+/// renamed snapshot + role swap — every step durable across a
+/// `Pool::open` reopen (each CLI verb is a separate process over the
+/// vdev file).
+#[test]
+pub(super) fn snapshot_clone_promote_roundtrip() {
+    let root = temp_root("eng_k5_rt");
+    let root = root.path();
+
+    // Create the head + ZPL data.
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create data");
+    }
+    {
+        let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("zpl format");
+        let f = zfs
+            .create(ZFS_ROOT_OBJECT, b"hello", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create file");
+        zfs.write(f, 0, b"origin-data", TXG, FIXED_NOW)
+            .expect("write");
+    }
+
+    // Snapshot (the verb errors: duplicate + missing head).
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    pool.snapshot("data", "s1", TXG).expect("snapshot");
+    assert_eq!(
+        pool.snapshot("data", "s1", TXG).unwrap_err(),
+        Error::AlreadyExists
+    );
+    assert_eq!(
+        pool.snapshot("nope", "s1", TXG).unwrap_err(),
+        Error::DatasetNotFound
+    );
+    let snap = pool.dataset("tank/data@s1").expect("snapshot row");
+    assert_eq!(snap.prop_type(), "snapshot");
+
+    // Clone: COW isolation — the clone owns its own ZPL vdev copy.
+    pool.clone("tank/data@s1", "cl1", TXG).expect("clone");
+    assert!(zpl_vdev_path(root, "tank/cl1").is_file());
+    let cl = pool.dataset("tank/cl1").expect("clone row");
+    assert_eq!(cl.prop_origin(), "tank/data@s1");
+
+    // A write to the clone must not touch the origin's bytes.
+    {
+        let mut zc = zpl_mount(root, "tank/cl1", TXG).expect("mount clone");
+        let zf = zc
+            .lookup(ZFS_ROOT_OBJECT, b"hello", TXG)
+            .expect("clone file");
+        zc.write(zf, 0, b"clone-data", TXG, FIXED_NOW)
+            .expect("write clone");
+    }
+    {
+        let zo = zpl_mount(root, "tank/data", TXG).expect("mount origin");
+        let fo = zo
+            .lookup(ZFS_ROOT_OBJECT, b"hello", TXG)
+            .expect("origin file");
+        let got = zo.read(fo, 0, 4096, TXG).expect("read origin");
+        assert_eq!(&got[..11], b"origin-data");
+    }
+
+    // A cloned snapshot refuses destruction (EBUSY).
+    assert_eq!(
+        pool.destroy_dataset("tank/data@s1", TXG, false, false)
+            .unwrap_err(),
+        Error::TemporarilyUnavailable
+    );
+
+    // Promote: the clone becomes the head; the snapshot is renamed.
+    pool.promote("cl1", TXG).expect("promote");
+    let new_head = pool.dataset("tank/cl1").expect("new head");
+    assert_eq!(new_head.prop_origin(), "");
+    let old_head = pool.dataset("tank/data").expect("old head");
+    assert_eq!(old_head.prop_origin(), "tank/cl1@s1");
+    assert!(
+        pool.dataset("tank/data@s1").is_none(),
+        "old snapshot name is gone"
+    );
+    assert!(
+        pool.dataset("tank/cl1@s1").is_some(),
+        "snapshot renamed to clone@tag"
+    );
+
+    // Durability: the promote + rename survive a reopen.
+    {
+        let pool = Pool::open(root, "tank", TXG).expect("reopen");
+        assert_eq!(pool.dataset("tank/cl1").expect("head").prop_origin(), "");
+        assert_eq!(
+            pool.dataset("tank/data").expect("old").prop_origin(),
+            "tank/cl1@s1"
+        );
+        assert!(pool.dataset("tank/cl1@s1").is_some());
+    }
+
+    // Promote errors: non-clone, a snapshot name, a missing dataset.
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    pool.create_dataset("plain", TXG).expect("plain");
+    assert_eq!(pool.promote("plain", TXG).unwrap_err(), Error::NotSupported);
+    assert_eq!(
+        pool.promote("tank/cl1@s1", TXG).unwrap_err(),
+        Error::NotSupported
+    );
+    assert_eq!(
+        pool.promote("ghost", TXG).unwrap_err(),
+        Error::DatasetNotFound
+    );
+
+    // Hold gate on the (renamed) snapshot; then the destroy sequence:
+    // the clone ref drops when the old head goes, freeing the
+    // snapshot, then the head.
+    pool.hold("tank/cl1@s1", "keep", TXG).expect("hold snap");
+    assert_eq!(
+        pool.destroy_dataset("tank/cl1@s1", TXG, false, false)
+            .unwrap_err(),
+        Error::TemporarilyUnavailable
+    );
+    pool.release("tank/cl1@s1", "keep", TXG)
+        .expect("release snap");
+    pool.destroy_dataset("tank/data", TXG, false, false)
+        .expect("destroy old head (drops the clone ref)");
+    pool.destroy_dataset("tank/cl1@s1", TXG, false, false)
+        .expect("destroy renamed snapshot");
+    pool.destroy_dataset("tank/cl1", TXG, false, false)
+        .expect("destroy new head");
+    pool.destroy_dataset("tank/plain", TXG, false, false)
+        .expect("destroy plain");
+
+    let pool = Pool::open(root, "tank", TXG).expect("reopen");
+    assert!(pool.dataset("tank/data").is_none());
+    assert!(pool.dataset("tank/cl1").is_none());
+    assert!(pool.dataset("tank/cl1@s1").is_none());
+}
+
+/// K4 D05: rename the head (C `zfs rename` → `dsl_dir_rename`) — the
+/// head's snapshots and descendants follow, siblings are untouched, the
+/// no-op (identical names) succeeds, the gate set refuses (missing
+/// source, snapshot source, descendant / snapshot / cross-pool target,
+/// pool root, existing target) — and the rename set survives a reopen.
+#[test]
+pub(super) fn rename_head_subtree_follows() {
+    let root = temp_root("eng_d05_rename");
+    let root = root.path();
+
+    // Tree: data, data/child, data@s1, and a sibling that must survive.
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("data");
+        pool.create_dataset("data/child", TXG).expect("child");
+        pool.snapshot("data", "s1", TXG).expect("snapshot");
+        pool.create_dataset("other", TXG).expect("sibling");
+    }
+
+    // No-op (C `zfs_rename`'s strcmp gate).
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    pool.rename("tank/data", "tank/data", TXG)
+        .expect("no-op rename");
+
+    // Rename: head + child + snapshot follow; the old names are gone.
+    pool.rename("tank/data", "tank/data2", TXG).expect("rename");
+    assert!(pool.dataset("tank/data").is_none(), "old head gone");
+    assert!(pool.dataset("tank/data/child").is_none(), "old child gone");
+    assert!(pool.dataset("tank/data@s1").is_none(), "old snapshot gone");
+    assert_eq!(
+        pool.dataset("tank/data2").expect("new head").prop_type(),
+        "filesystem"
+    );
+    assert!(pool.dataset("tank/data2/child").is_some(), "child followed");
+    assert!(pool.dataset("tank/data2@s1").is_some(), "snapshot followed");
+    assert!(pool.dataset("tank/other").is_some(), "sibling untouched");
+
+    // Durability: the rename set survives a reopen.
+    {
+        let pool = Pool::open(root, "tank", TXG).expect("reopen");
+        assert!(pool.dataset("tank/data2").is_some());
+        assert!(pool.dataset("tank/data2/child").is_some());
+        assert!(pool.dataset("tank/data2@s1").is_some());
+        assert!(pool.dataset("tank/data").is_none());
+    }
+
+    // The DSL op's gate set (self-contained — the CLI pre-gates map
+    // these onto the C wording).
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    assert_eq!(
+        pool.rename("tank/ghost", "tank/x", TXG).unwrap_err(),
+        Error::DatasetNotFound
+    );
+    assert_eq!(
+        pool.rename("tank/data2@s1", "tank/data2@s2", TXG)
+            .unwrap_err(),
+        Error::NotSupported
+    );
+    assert_eq!(
+        pool.rename("tank/data2", "tank/data2/child2", TXG)
+            .unwrap_err(),
+        Error::InvalidArgument
+    );
+    assert_eq!(
+        pool.rename("tank/data2", "tank/data2@s2", TXG).unwrap_err(),
+        Error::InvalidArgument
+    );
+    assert_eq!(
+        pool.rename("tank", "tank/renamed", TXG).unwrap_err(),
+        Error::InvalidArgument
+    );
+    // A cross-pool target's parent does not exist in this pool.
+    assert_eq!(
+        pool.rename("tank/data2", "otherpool/data2", TXG)
+            .unwrap_err(),
+        Error::DatasetNotFound
+    );
+    // The target already exists (C `dsl_dir_rename_check`'s EEXIST).
+    assert_eq!(
+        pool.rename("tank/data2", "tank/other", TXG).unwrap_err(),
+        Error::AlreadyExists
+    );
+}

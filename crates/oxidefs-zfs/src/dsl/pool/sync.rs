@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The sync engine (C `dsl_pool_sync` / `dsl_sync_task`).
+
+use super::*;
+
+impl DslPool {
+    /// The last txg that completed a [`Self::sync`] ([`Txg::INITIAL`] until
+    /// the first one).
+    #[must_use]
+    pub const fn last_sync_txg(&self) -> Txg {
+        self.last_sync_txg
+    }
+
+    /// The pool-open sweep (C `dsl_destroy_inconsistent`, dsl_pool.c:930):
+    /// a crashed create / destroy leaves `DS_FLAG_INCONSISTENT` datasets
+    /// behind; reclaim them. The pool root is never swept (it cannot be
+    /// inconsistent in the MVP; a root failure is a pool failure).
+    ///
+    /// A `DS_FLAG_INCONSISTENT` dataset that carries a resumable-receive
+    /// state is **kept**, not reclaimed (C `dsl_destroy_inconsistent`:
+    /// `if (dsl_dataset_has_resume_receive_state(ds)) need_destroy = B_FALSE;`)
+    /// — it is a resumable receive paused mid-stream (K6-7), not a crashed
+    /// create / destroy, and `zfs send -t` + `zfs receive` resume it.
+    pub fn destroy_inconsistent(&mut self, txg: Txg) -> OxideResult<()> {
+        let doomed: Vec<(u64, String)> = self
+            .datasets
+            .values()
+            .filter(|d| {
+                d.ds.ds_flags & DS_FLAG_INCONSISTENT != 0
+                    && d.dsobj != self.root_dsobj
+                    && !d.has_resume_receive_state()
+            })
+            .map(|d| (d.dsobj, d.name.clone()))
+            .collect();
+        // C: `(void) dsl_destroy_head_sync(dp, ds, NULL, txg)` — the sweep
+        // stops at (and reports) the first hard failure.
+        let mut first_err: Option<Error> = None;
+        if !doomed.is_empty() {
+            crate::p07ab!("P07AB_DI doomed datasets: {doomed:?}");
+        }
+        for (dsobj, name) in doomed {
+            if first_err.is_some() {
+                continue;
+            }
+            if let Err(e) = self.free_dataset(&name, dsobj, txg) {
+                crate::p07ab!("P07AB_DI free_dataset({dsobj}, {name:?}) failed: {e:?}");
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    // -- the sync engine (C `dsl_sync_task` / `dsl_pool_sync`) -------------
+
+    /// Queue (or, with `wait`, run immediately) a sync task (C
+    /// `dsl_sync_task` / `dsl_sync_task_nowait`, dsl_synctask.c): the check
+    /// phase runs first (and its failure aborts the task without running
+    /// the sync phase), the sync phase runs at [`Self::sync`] over the
+    /// already-resolved argument.
+    ///
+    /// The argument is handed to both closures by value (C: `void *arg`
+    /// resolved once) — the type bound is `T: Clone + Send + Sync + 'static` (the
+    /// nowait path boxes the closures, which must cross threads — see
+    /// [`SyncJob`]).
+    pub fn sync_task<T>(
+        &mut self,
+        txg: Txg,
+        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + Send + Sync + 'static,
+        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + Send + Sync + 'static,
+        arg: T,
+        wait: bool,
+    ) -> OxideResult<()>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        if wait {
+            // C `dsl_sync_task` (wait): run both phases inline, no queue.
+            check(self, arg.clone())?;
+            sync(self, arg, txg)?;
+            return Ok(());
+        }
+        // C `dsl_sync_task_nowait`: erase into the queue (one copy of the
+        // argument per closure — both cannot move the same value).
+        let arg_check = arg.clone();
+        self.sync_jobs.push(SyncJob {
+            check: Box::new(move |pool: &mut DslPool| check(pool, arg_check)),
+            sync: Box::new(move |pool: &mut DslPool, txg: Txg| sync(pool, arg, txg)),
+        });
+        Ok(())
+    }
+
+    /// Queue an early sync task (C `dsl_early_sync_task` /
+    /// `dsl_early_sync_task_nowait`) — run before the regular queue at
+    /// [`Self::sync`].
+    pub fn early_sync_task<T>(
+        &mut self,
+        txg: Txg,
+        check: impl FnOnce(&mut DslPool, T) -> OxideResult<()> + Send + Sync + 'static,
+        sync: impl FnOnce(&mut DslPool, T, Txg) -> OxideResult<()> + Send + Sync + 'static,
+        arg: T,
+        wait: bool,
+    ) -> OxideResult<()>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        if wait {
+            check(self, arg.clone())?;
+            sync(self, arg, txg)?;
+            return Ok(());
+        }
+        let arg_check = arg.clone();
+        self.early_jobs.push(SyncJob {
+            check: Box::new(move |pool: &mut DslPool| check(pool, arg_check)),
+            sync: Box::new(move |pool: &mut DslPool, txg: Txg| sync(pool, arg, txg)),
+        });
+        Ok(())
+    }
+
+    // -- K9 item 4: the space-map sync (C `space_map_sync`) ----------------
+
+    /// The space-map sync (K9 item 4, B→A persistence — C `space_map_sync`
+    /// and `vdev_sync`'s `metaslab_group_sync` / `vdev_metaslab_array_sync`):
+    /// make a C-model pool's space allocator durable in the MOS —
+    ///
+    /// - one **space-map object** per metaslab that is not all-free (the C
+    ///   lazy-open contract: an all-free metaslab has no object and its
+    ///   `metaslab_array` entry stays `0`), with the 320-byte
+    ///   `space_map_phys_t` bonus (the header) and the entry-word body
+    ///   written as full 128 KiB blocks;
+    /// - the **`metaslab_array` object** (a `DMU_OT_OBJECT_ARRAY`, one LE u64
+    ///   per metaslab) written as full 512-byte blocks.
+    ///
+    /// The write is a **fixed point** (C re-syncs the txg until no new space
+    /// is allocated): writing a map body — and the array body — allocates
+    /// blocks from *this same* group, so every write dirties the maps until
+    /// the allocations land on blocks the maps already record (in-place
+    /// rewrites, converging in a couple of passes). A map whose encoding
+    /// matches its last write is never re-written (C `space_map_sync` skips
+    /// a stable map).
+    ///
+    /// Crash-consistent order per object: body blocks first, then the dnode
+    /// record (the bonus header) as the commit point — a crash in between
+    /// orphans body blocks, never leaves a header referencing a missing body.
+    ///
+    /// A legacy (non-C) pool (no `c_space`) is a no-op.
+    ///
+    /// Returns `(added, wrote)`: whether this call **created** new MOS
+    /// objects (the `metaslab_array` or a space-map object), and whether it
+    /// **(re)wrote** any map body / header — a pack that ran before those
+    /// writes copied stale dnode records into the C-MOS array (the packed
+    /// slot's blkptr checksum no longer verifies), so the pack must run
+    /// again after the last write.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Internal`] — the maps do not reach a fixed point within
+    ///   [`SYNC_SPACE_MAP_MAX_PASSES`] passes (a runaway map);
+    /// - the MOS write error.
+    pub(super) fn sync_space_maps(&mut self, txg: Txg) -> OxideResult<(bool, bool)> {
+        let Some(group) = &self.sb.c_space else {
+            return Ok((false, false));
+        };
+        if self.space_map_objs.is_empty() {
+            return Ok((false, false));
+        }
+
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut added = false;
+        let mut wrote = false;
+
+        // The `metaslab_array` object (C `vd->vdev_ms_array`): ensure it
+        // exists — a `DMU_OT_OBJECT_ARRAY`, no bonus, `MIN_BLKSIZE` blocks.
+        let array_obj = match self.metaslab_array_obj {
+            Some(objid) => objid,
+            None => {
+                let objid = mos.next_object();
+                mos.create_object(
+                    objid,
+                    METASLAB_ARRAY_BLOCKSIZE,
+                    ot::OBJECT_ARRAY,
+                    ot::NONE,
+                    &[],
+                    txg,
+                    &self.exec,
+                )?;
+                self.metaslab_array_obj = Some(objid);
+                added = true;
+                objid
+            }
+        };
+
+        // The fixed point: each pass re-writes the `metaslab_array` body
+        // (cheap, in-place once the blocks exist), then re-encodes every map;
+        // a map whose encoding moved (its own body's first write, or the
+        // array body's) is re-written, and a stable set ends the loop. A map
+        // whose encoding matches its last write is skipped (C `space_map_sync`
+        // never re-writes a map that allocated nothing new).
+        let mut passes = 0;
+        loop {
+            passes += 1;
+
+            // The `metaslab_array` body: entry `m` = the space-map object id
+            // for metaslab `m` (`0` = still all-free), padded to full blocks.
+            let entries: Vec<u64> = self.space_map_objs.iter().map(|o| o.unwrap_or(0)).collect();
+            let mut array_body = array_to_bytes(&entries);
+            let array_blksz = METASLAB_ARRAY_BLOCKSIZE as usize;
+            if array_body.len() % array_blksz != 0 {
+                array_body.resize(
+                    ((array_body.len() + array_blksz - 1) / array_blksz) * array_blksz,
+                    0,
+                );
+            }
+            // Skip the array body write when the bytes are unchanged since
+            // the last write (C `space_map_sync`'s "an unchanged map is never
+            // re-written" contract). The write rewrites the `metaslab_array`
+            // dnode record in place (`sync_dnode_record` →
+            // `sync_c_view_in_place`), which rewrites the packed MOS dnode-
+            // array block and changes its checksum; a stable pass is where the
+            // sync loop converges (`added`/`wrote` both false), so a re-write
+            // here would desync the root's level-0 blkptr (still carrying the
+            // last `assemble_mos_root`'s checksum) and the import would fail
+            // `BadChecksum`. Writing only on change keeps the last pack's
+            // parent checksum authoritative.
+            if self.metaslab_array_body.as_deref() != Some(array_body.as_slice()) {
+                write_full_blocks(
+                    &mut mos,
+                    &self.arc,
+                    &self.exec,
+                    array_obj,
+                    &array_body,
+                    array_blksz,
+                    txg,
+                )?;
+                self.metaslab_array_body = Some(array_body);
+            }
+
+            // The space-map objects (body blocks first, then the header as
+            // the commit point).
+            let mut changed = false;
+            for (m, slot) in self.space_map_objs.iter_mut().enumerate() {
+                let Some((mut phys, body)) = group
+                    .encode_maps(SPACE_MAP_BLOCKSIZE)
+                    .get(m)
+                    .cloned()
+                    .flatten()
+                else {
+                    continue; // still all-free — no object (C lazy-open)
+                };
+                // C `space_map_write` maintains `smp_object == the SM's
+                // object id` ("for backwards compatibility"), so a
+                // byte-compatible header names the object — stamp it
+                // before serializing (the id is known or freshly handed
+                // out; a fresh object is created below carrying the
+                // stamped header).
+                let fresh = slot.is_none();
+                let objid = if fresh {
+                    mos.next_object()
+                } else {
+                    slot.expect("an existing space-map object id")
+                };
+                phys.smp_object = objid;
+                let header = phys.to_bytes_v0().to_vec();
+                if !fresh
+                    && self.space_map_state[m].as_ref() == Some(&(header.clone(), body.clone()))
+                {
+                    continue; // unchanged since the last write
+                }
+                changed = true;
+                wrote = true;
+                if fresh {
+                    // The header is fully precomputable, so create the
+                    // object carrying it; the loop corrects it later if
+                    // the body grows. Registered after a successful
+                    // create (a failed create must not leave a dangling
+                    // slot).
+                    mos.create_object(
+                        objid,
+                        SPACE_MAP_BLOCKSIZE,
+                        ot::SPACE_MAP,
+                        ot::SPACE_MAP_HEADER,
+                        &header,
+                        txg,
+                        &self.exec,
+                    )?;
+                    *slot = Some(objid);
+                    added = true;
+                }
+                // The body's entry words are zero-padded to full 128 KiB
+                // blocks — `sync_block` allocates `data.len()` bytes, so an
+                // unpadded (e.g. 16-byte) body would hand out a sub-512-byte
+                // block (an underflowing blkptr) instead of the oracle
+                // `dblksz` block.
+                let body_blksz = SPACE_MAP_BLOCKSIZE as usize;
+                let mut body_padded = body.clone();
+                if body_padded.len() % body_blksz != 0 {
+                    body_padded.resize(
+                        ((body_padded.len() + body_blksz - 1) / body_blksz) * body_blksz,
+                        0,
+                    );
+                }
+                write_full_blocks(
+                    &mut mos,
+                    &self.arc,
+                    &self.exec,
+                    objid,
+                    &body_padded,
+                    body_blksz,
+                    txg,
+                )?;
+                // Commit: the header (the dnode record) last.
+                mos.set_bonus(objid, &header, &self.arc, txg, &self.exec)?;
+                self.space_map_state[m] = Some((header, body));
+            }
+
+            if !changed {
+                break;
+            }
+            if passes >= SYNC_SPACE_MAP_MAX_PASSES {
+                self.sb = mos.close();
+                return Err(Error::Internal);
+            }
+        }
+
+        // A→B log-spacemap neutralization (one-shot, K9 G3.3): empty the
+        // bodies of the C log space maps replayed at import so a later C
+        // import has nothing to replay (its `spa_ld_log_sm_cb` applies only
+        // `smp_length` bytes — zeroed out) while C's import *invariants*
+        // still hold: the `log_spacemap_zap` ZAP entries and the
+        // `ms_unflushed` array are left untouched (C fails the import —
+        // ENOENT — if an unflushed txg has no log at it). C bumps its
+        // unflushed txg at its next sync, so the old empty logs are then
+        // skipped forever (`log_txg < unflushed_txg`). Body first, bonus as
+        // the commit point (the same crash order as the map writes above);
+        // the writes dirty the dnode records, so `wrote` forces the
+        // `assemble_mos_root` re-pack that makes the root checksums cover
+        // them (the G3.2 class of bug).
+        if !self.log_sm_objs.is_empty() {
+            for &log_obj in &self.log_sm_objs {
+                // Zero the whole body (the original `smp_length` may span
+                // several `dblksz` blocks; at least the first one).
+                let bonus = mos.bonus(log_obj, &self.arc, txg, &self.exec)?;
+                let orig_len = SpaceMapPhys::from_bytes(&bonus)
+                    .map(|p| p.smp_length)
+                    .unwrap_or(0) as usize;
+                let body_blksz = SPACE_MAP_BLOCKSIZE as usize;
+                let blocks = ((orig_len + body_blksz - 1) / body_blksz).max(1);
+                let zeros = vec![0u8; blocks * body_blksz];
+                write_full_blocks(
+                    &mut mos, &self.arc, &self.exec, log_obj, &zeros, body_blksz, txg,
+                )?;
+                // Commit: the bonus (the dnode record) last, sized to the
+                // dnode's actual bonuslen (`set_bonus` rejects longer),
+                // with `smp_object = the id` and `smp_length = 0`.
+                let mut header = vec![0u8; bonus.len()];
+                if header.len() >= 8 {
+                    header[0..8].copy_from_slice(&log_obj.to_le_bytes());
+                }
+                mos.set_bonus(log_obj, &header, &self.arc, txg, &self.exec)?;
+            }
+            wrote = true;
+            self.log_sm_objs.clear();
+        }
+
+        self.sb = mos.close();
+        Ok((added, wrote))
+    }
+
+    /// The txg sync (C `dsl_pool_sync` → `dsl_pool_sync_done`): run the
+    /// early queue, then the regular queue, each FIFO, each task's check
+    /// phase before its sync phase. The batch is atomic: the first failure
+    /// stops the sync (the remaining jobs are dropped) and the txg is not
+    /// recorded; on success the ZILs are synced + cleaned (C
+    /// `zil_sync` / `zil_clean`, from the objset's txg-sync path and
+    /// `dsl_pool_sync_done`), the datasets whose ZIL header changed are
+    /// persisted, the dirty space is cleared, and `txg` becomes the last
+    /// synced txg.
+    ///
+    /// # Errors
+    ///
+    /// The first task's check / sync error.
+    pub fn sync(&mut self, txg: Txg) -> OxideResult<()> {
+        for job in core::mem::take(&mut self.early_jobs) {
+            let check = job.check;
+            let sync = job.sync;
+            check(self)?;
+            sync(self, txg)?;
+        }
+        for job in core::mem::take(&mut self.sync_jobs) {
+            let check = job.check;
+            let sync = job.sync;
+            check(self)?;
+            sync(self, txg)?;
+        }
+        // The ZIL sync / clean step (C `dmu_objset_sync` → `zil_sync` +
+        // `dsl_pool_sync_done` → `zil_clean`): per dataset, mark `txg`'s
+        // itxs synced, free the synced log blocks back to the pool's
+        // superblock, and collect the datasets whose ZIL header changed so
+        // the caller of `write_dataset` (after the loop) persists them.
+        let txg64 = txg.to_u64();
+        let mut changed: Vec<u64> = Vec::new();
+        for (dsobj, ds) in self.datasets.iter_mut() {
+            let before = ds.zil.lock().header;
+            ds.zil_sync(txg64, &mut self.sb);
+            if ds.zil.lock().header != before {
+                changed.push(*dsobj);
+            }
+        }
+        for dsobj in changed {
+            self.write_dataset(dsobj, txg)?;
+        }
+
+        // K4: the C-visible MOS refresh (C `spa_sync`'s `ub_rootbp`
+        // update): datasets whose `ds_bp` is still a hole get a real
+        // data-objset root (a C `zfs list` aborts on the zero one a fresh
+        // [`Self::create_dataset_new`] leaves behind), and a changed
+        // dataset graph (create / destroy) re-packs the MOS dnode array
+        // and `objset_phys_t`. The rewrite is **in place** (the recorded
+        // offsets), so a stale label's `ub_rootbp` stays valid across a
+        // crash.
+        //
+        // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
+        // are **exempt** (O1): C's own pools carry them with a HOLE
+        // `ds_bp` (empty datasets — a C `zfs create` copies the HOLE into
+        // the new dataset and allocates a fresh data objset of its own,
+        // C `dmu_objset.c:1074`); wiring them instead makes C COW the
+        // origin's OX-written chain on `zfs create` and oops in
+        // `dbuf_write` (`module/zfs/dbuf.c:5411`).
+        if self.layout == DslLayout::New {
+            let holes: Vec<u64> = self
+                .datasets
+                .iter()
+                .filter(|(dsobj, ds)| {
+                    ds.ds.ds_bp == BlkPtrRaw::ZERO && !self.origin_datasets.contains(dsobj)
+                })
+                .map(|(dsobj, _)| *dsobj)
+                .collect();
+            for dsobj in holes {
+                self.wire_dataset_data_root(dsobj, txg)?;
+            }
+            // K9 item 4 (B→A persistence) + item 3 (A→B import): the
+            // C-model pool's space allocator lives only in the space-map
+            // objects, and the durable C-MOS (which the import reads) is
+            // the *packed* dnode array — so the two must be reconciled:
+            //
+            //   map pass → pack → map pass → … until the maps are stable.
+            //
+            // The map pass may create objects (first sync) and may write
+            // bodies after the pack (capturing the pack's own
+            // allocations — C `vdev_sync` runs `space_map_sync` after all
+            // `dmu`/`dsl` work, exactly this order). A pack that runs
+            // before a map write copies stale dnode records into the
+            // array (the packed slot's blkptr checksum no longer verifies
+            // — the import's `BadChecksum`), so the pack re-runs after the
+            // last write. Once a map pass writes nothing, the last pack
+            // holds the final records and the loop ends. Each pack after
+            // the first allocates nothing (recorded offsets are reused),
+            // so the sequence converges; the guard is the runaway brake.
+            let mut guard = 0;
+            loop {
+                guard += 1;
+                // G3.1: the dirty datasets' data-objsets are re-packed
+                // **before** the space-map pass — their fresh allocations (a
+                // C block too small to rewrite in place) must land in this
+                // pass's maps, and a re-wired `ds_bp` (mos_dirty) must be
+                // packed into the MOS array in the same pass. A failed pack
+                // leaves the flag for the next sync (the loop aborts on the
+                // error).
+                let data_dirty: Vec<u64> = self.data_dirty.iter().copied().collect();
+                for dsobj in &data_dirty {
+                    self.assemble_data_root(*dsobj, txg)?;
+                }
+                let (added, wrote) = self.sync_space_maps(txg)?;
+                if self.mos_dirty || added || wrote || !data_dirty.is_empty() {
+                    self.assemble_mos_root(txg)?;
+                } else {
+                    break;
+                }
+                if guard >= 4 {
+                    return Err(Error::Internal);
+                }
+            }
+        } else {
+            // A legacy pool has no `c_space`; the call is a no-op, but keep
+            // it so the space-map path is exercised identically everywhere.
+            self.sync_space_maps(txg)?;
+        }
+
+        // Commit the durable state (the ZIL step above may have advanced
+        // the allocator; the refresh just wrote new blocks) before the
+        // labels — the crash-consistent order (data first, identity last).
+        self.persist_superblock(txg)?;
+
+        self.dirty_space = 0;
+        self.last_sync_txg = txg;
+        Ok(())
+    }
+
+    /// The open/mount path's ZIL step (C `zil_reset` / `zil_replay` at
+    /// `zfs_mount` / `zvol_open`): per dataset, replay the pending
+    /// intent-log records through the dataset's installed
+    /// [`Replay`](crate::zil::Replay) vector (the consumer seam — C
+    /// `zl_replayfunc`) and crash-clean, freeing the replayed blocks back to
+    /// the pool and resetting the header to a clean state. The datasets
+    /// whose header changed are persisted. A fresh dataset (hole log, no
+    /// `ZIL_REPLAY_NEEDED`) is a no-op.
+    ///
+    /// The pool's open path ([`Self::open`]) deliberately does **not** call
+    /// this — C re-plays the ZIL at the consumer's mount (`zfs_mount`,
+    /// `zvol_open`), where the replay vector is installed, not at pool open.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the replay vector's errors (a failed replay aborts the
+    /// open).
+    pub fn reset_zils(&mut self, txg: Txg) -> OxideResult<()> {
+        let mut changed: Vec<u64> = Vec::new();
+        for (dsobj, ds) in self.datasets.iter_mut() {
+            let before = ds.zil.lock().header;
+            ds.zil_reset(&mut self.sb, &self.exec)?;
+            if ds.zil.lock().header != before {
+                changed.push(*dsobj);
+            }
+        }
+        for dsobj in changed {
+            self.write_dataset(dsobj, txg)?;
+        }
+        Ok(())
+    }
+
+    // -- space accounting (C `dsl_pool_space_*`) ----------------------------
+}

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! ZPL (Layer 8) — one dataset per vdev, the mount surface, CLI error wording.
+
+use super::*;
+
+/// The vdev file backing a ZPL dataset named `name` under `root`
+/// (`<root>/fs/<name>.vdev`).
+#[must_use]
+pub fn zpl_vdev_path(root: &Path, name: &str) -> PathBuf {
+    root.join("fs").join(format!("{name}.vdev"))
+}
+
+/// Create a fresh ZPL dataset on a new vdev file (C `zfs create` + first
+/// mount): pre-size the file, write the bootstrap (header, root znode,
+/// root ZAP) with the fixed creation time.
+///
+/// # Errors
+///
+/// - [`Error::AlreadyExists`] — the vdev file already holds a dataset;
+/// - [`Error::NoSpaceLeft`] — the vdev is too small for the bootstrap;
+/// - [`Error::Io`] — a file-system error creating / pre-sizing the file.
+pub fn zpl_create(root: &Path, name: &str, size: u64, txg: Txg) -> OxideResult<Zfs> {
+    let path = zpl_vdev_path(root, name);
+    if path.is_file() {
+        return Err(Error::AlreadyExists);
+    }
+    fs::create_dir_all(path.parent().expect("a joined path has a parent")).map_err(map_io)?;
+    fs::File::create(&path)
+        .map_err(map_io)?
+        .set_len(size)
+        .map_err(map_io)?;
+    let io = FileBlockIo::open(&path, BLOCK_SIZE).map_err(map_io)?;
+    Zfs::init(
+        size,
+        ArcCache::new(ARC_TARGET),
+        BlockIoExecutor::new(Box::new(io)),
+        txg,
+        FIXED_NOW,
+    )
+}
+
+/// Mount (open) an existing ZPL dataset by name under `root` (C
+/// `zfs_mount`): load the superblock + header, crash-replay the ZIL, and
+/// crash-clean the stale log space.
+///
+/// K5 D3.3/D3.4: when the dataset is a record of a registered DSL pool
+/// (e.g. `tank/data` under pool `tank`), the dataset is wired to a
+/// [`SpaceSink`] so its writes (block births) and unlinks (block kills)
+/// keep the pool's `used` / `refer` accounting live — the dataset's own
+/// dir (a clone's unique space charges the clone's own dir, as in C's
+/// `dsl_dataset_apply_deltas`). A standalone dataset (no pool record)
+/// mounts sink-less, exactly as before.
+///
+/// # Errors
+///
+/// - [`Error::NotFound`] — no such dataset vdev file;
+/// - [`Error::Corrupt`] — a bad header or superblock;
+/// - [`Error::Io`] — a read failure on the vdev.
+pub fn zpl_mount(root: &Path, name: &str, txg: Txg) -> OxideResult<Zfs> {
+    let path = zpl_vdev_path(root, name);
+    if !path.is_file() {
+        return Err(Error::NotFound);
+    }
+    let io = FileBlockIo::open(&path, BLOCK_SIZE).map_err(map_io)?;
+    let mut zfs = Zfs::mount(
+        ArcCache::new(ARC_TARGET),
+        BlockIoExecutor::new(Box::new(io)),
+        txg,
+    )?;
+    if let Some(sink) = zpl_space_sink(root, name, txg) {
+        zfs = zfs.with_space_sink(sink);
+    }
+    Ok(zfs)
+}
+
+/// A mounted ZPL dataset (K9 G3.3 follow-up), in one of two places:
+/// standalone (its own vdev file) or in-pool (a C-layout dataset inside an
+/// imported SPA pool). Both expose the same [`Zfs`] data plane (via
+/// [`Deref`] / [`DerefMut`]); [`Self::commit`] is what makes an in-pool
+/// mount's writes C-visible (a standalone mount is already durable).
+pub enum ZplMount {
+    /// A standalone dataset vdev under `<root>/fs/` (the existing surface).
+    Standalone(Zfs),
+    /// A C-layout dataset inside an imported SPA pool (`<pool>/<ds>`): the
+    /// pool (kept open so it can be synced), the dataset's dsobj, and the
+    /// [`Zfs`] engine over the dataset's data objset.
+    InPool {
+        /// The [`Zfs`] engine (the data plane).
+        zfs: Zfs,
+        /// The imported SPA pool (the C data-objset's home).
+        pool: SpaPool,
+        /// The dataset's dsobj (the C data-objset id).
+        dsobj: u64,
+    },
+}
+
+impl Deref for ZplMount {
+    type Target = Zfs;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Standalone(zfs) => zfs,
+            Self::InPool { zfs, .. } => zfs,
+        }
+    }
+}
+
+impl DerefMut for ZplMount {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Standalone(zfs) => zfs,
+            Self::InPool { zfs, .. } => zfs,
+        }
+    }
+}
+
+impl ZplMount {
+    /// Commit the mount's mutations back to their backing store (K9 G3.3
+    /// follow-up): an in-pool mount adopts the closed superblock into the
+    /// pool (marking the dataset dirty) and syncs the SPA (re-packing the
+    /// dataset into the C-visible dnode array and refreshing the uberblock,
+    /// so the writes are C-visible and re-importable). A standalone mount is
+    /// already durable (its vdev is write-through), so this is a drop.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpaPool::sync`] (the label / uberblock write).
+    pub fn commit(self) -> OxideResult<()> {
+        match self {
+            Self::Standalone(zfs) => {
+                let _sb = zfs.close();
+                Ok(())
+            }
+            Self::InPool {
+                zfs,
+                mut pool,
+                dsobj,
+            } => {
+                let sb = zfs.close();
+                pool.spa.dsl_mut().adopt_dataset_objset_sb(dsobj, sb);
+                pool.sync()
+            }
+        }
+    }
+}
+
+/// Mount a C-layout ZPL dataset **inside an imported SPA pool** (K9 G3.3
+/// follow-up, the A→B in-pool data plane): `name` is the dataset's full
+/// name (`<pool>/<ds>`); the pool is opened from its registered leaf
+/// devices (the A→B import builds the dataset registry), the dataset's data
+/// objset is opened, and a [`Zfs`] engine is handed out over it — the
+/// front-end's C read / write translation (I2 / I3) then drives it. The
+/// returned [`ZplMount`] must be [`ZplMount::commit`]ed (or dropped, for a
+/// read-only op) so the writes are C-visible.
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — the pool is not registered / importable;
+/// - [`Error::DatasetNotFound`] — no such dataset in the pool;
+/// - [`Error::Corrupt`] / the mapped ZIO error — a bad data-objset root or
+///   a read failure.
+pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMount> {
+    // The pool name is the dataset name's first segment (`tank/data/child`
+    // → `tank`) — `split_once` on the FIRST slash; a slashless name is
+    // treated as its own (registered) pool.
+    let pool_name = name.split_once('/').map(|(head, _)| head).unwrap_or(name);
+    let mut pool = SpaPool::open(root, pool_name)?;
+    let dsobj = pool
+        .spa
+        .dsl()
+        .dataset_by_name(name)
+        .map(|d| d.dsobj)
+        .ok_or(Error::DatasetNotFound)?;
+    let zfs = pool.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
+    Ok(ZplMount::InPool { zfs, pool, dsobj })
+}
+
+/// The [`SpaceSink`] for the ZPL dataset `name` under `root` (K5
+/// D3.3/D3.4): its DSL pool (the dataset record's owner) + the dataset's
+/// dsobj. `None` when the dataset has no pool record (standalone datasets,
+/// or a pool that is not registered) — the ZPL data plane then accounts
+/// nothing beyond its own vdev.
+pub(super) fn zpl_space_sink(root: &Path, name: &str, txg: Txg) -> Option<KernelArc<dyn SpaceSink>> {
+    // The pool name is the dataset name's first segment (`tank/data/child`
+    // → `tank`) — `split_once` on the FIRST slash; a slashless dataset
+    // name is its own (unregistered) pool.
+    let pool_name = name.split_once('/').map(|(head, _)| head).unwrap_or(name);
+    let pool = Pool::open(root, pool_name, txg).ok()?;
+    let dsobj = pool.dataset_dsobj(name).ok()?;
+    // The kernel `Arc` has no stable `CoerceUnsized`, so the concrete sink
+    // is coerced to the `dyn SpaceSink` object via the layout-safe
+    // `space_sink_from_concrete` hand-off (see `oxidefs_kernel::blockio`'s
+    // `Arc<dyn BlockIo>::from_concrete` for the same pattern).
+    Some(space_sink_from_concrete(KernelArc::new(DslSpaceSink {
+        pool: Arc::new(Mutex::new(pool.pool)),
+        dsobj,
+        txg,
+    })))
+}
+
+/// The DSL-layer [`SpaceSink`] (K5 D3.3/D3.4): reports the ZPL dataset's
+/// block births / kills to its pool record — `diduse_block` / `unduse_block`
+/// under the dataset's dsobj (the dataset's own dir, as in C) — and
+/// persists the record the accounting moved, so the next `zfs get` /
+/// `zpool status` sees the live numbers (each CLI process is short-lived;
+/// the in-memory pool alone would die with it).
+pub(super) struct DslSpaceSink {
+    /// The dataset's pool (locked per report; the front-end may drive it
+    /// concurrently, so one thread at a time).
+    pool: Arc<Mutex<DslPool>>,
+    /// The dataset's dsobj (the sink's accounting target).
+    dsobj: u64,
+    /// The txg the records are persisted with (the engine's fixed txg).
+    txg: Txg,
+}
+
+impl SpaceSink for DslSpaceSink {
+    fn diduse_space(&self, bytes: u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.diduse_block(self.dsobj, bytes, bytes);
+            self.persist_records(&mut pool);
+        }
+    }
+    fn unduse_space(&self, bytes: u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.unduse_block(self.dsobj, bytes, bytes, false);
+            self.persist_records(&mut pool);
+        }
+    }
+}
+
+impl DslSpaceSink {
+    /// Persist the record(s) the last accounting moved (best-effort — the
+    /// ZPL write is already durable; a failed pool-record write degrades to
+    /// a stale `used`/`refer` reading, which the next accounting corrects).
+    fn persist_records(&self, pool: &mut DslPool) {
+        if let Err(e) = pool.write_dataset(self.dsobj, self.txg) {
+            eprintln!("ofs: warning: space accounting record not persisted: {e:?}");
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// `zfs holds` rendering (C `print_holds`, zfs_main.c)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Resolve a `/`-separated path relative to the dataset root to a zoid
+/// (C `zfs_zget`'s name walk).
+///
+/// # Errors
+///
+/// - [`Error::NotADirectory`] — an intermediate component is not a
+///   directory;
+/// - [`Error::NotFound`] — a component does not exist.
+pub fn resolve_path(zfs: &Zfs, path: &str, txg: Txg) -> OxideResult<u64> {
+    // The dataset's own root zoid (K9 G3.3 follow-up): the zfsfs convention
+    // (object 2) on a zfsfs mount, the master node's micro-ZAP `ROOT` entry
+    // (object 34 in the golden layout) on a C mount.
+    let mut zoid = zfs.root();
+    for component in path.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            // MVP: refuse parent traversal (C `zfs_zget` would resolve it
+            // via the parent pointer; the CLI surface does not expose it).
+            return Err(Error::NotSupported);
+        }
+        zoid = zfs.lookup(zoid, component.as_bytes(), txg)?;
+    }
+    Ok(zoid)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Error wording parity helpers
+// ─────────────────────────────────────────────────────────────────────
+
+/// Map an engine error to its OpenZFS-worded message for the CLI (C
+/// `zfs_destroy` / `zfs_create` stderr lines).
+pub fn error_message(op: &str, name: &str, err: &Error) -> String {
+    match err {
+        Error::AlreadyExists => format!("cannot {op} '{name}': dataset already exists"),
+        Error::DatasetNotFound | Error::NotFound => {
+            format!("cannot {op} '{name}': dataset does not exist")
+        }
+        // Verb-aware (C `zfs` CLI, probed from live OpenZFS 2.4.4): the
+        // pool-missing failure reads differently per verb.
+        Error::PoolNotFound => match op {
+            // C `zfs create`'s `check_parents`: `no such pool '<pool>'`
+            // (the pool is the name's first component).
+            "create" => {
+                let pool = name.split('/').next().unwrap_or(name);
+                format!("cannot create '{name}': no such pool '{pool}'")
+            }
+            // C `zfs_open`'s ENOENT aux ("dataset does not exist"): `zfs
+            // destroy`, `zfs get`, and `zfs set` report a missing pool the
+            // same way as a missing dataset.
+            "destroy" | "get" | "set property for" => {
+                format!("cannot open '{name}': dataset does not exist")
+            }
+            // Verbs with distinct OpenZFS rules (`snapshot` reports the
+            // head + usage at rc 2; `hold`/`holds` read `'<ds>' is not a
+            // snapshot`; `clone` reports the origin) special-case their
+            // wording before reaching this fallback — keep it generic.
+            _ => format!("cannot {op} '{name}': no such pool"),
+        },
+        Error::NotPermitted => format!("cannot {op} '{name}': operation not permitted"),
+        Error::NotEmpty => format!("cannot {op} '{name}': must force to destroy children"),
+        Error::TemporarilyUnavailable => busy_message(op, name),
+        other => format!("cannot {op} '{name}': {other}"),
+    }
+}

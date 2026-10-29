@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Name ZAP operations and MOS record I/O.
+
+use super::*;
+
+impl DslPool {
+    /// Read `len` raw bytes at `offset` (a raw physical read — the region is
+    /// not a checksummed data block).
+    pub(super) fn read_raw(&self, offset: u64, len: u64, txg: Txg) -> OxideResult<Vec<u8>> {
+        let zio = zio_read_phys(txg, ZioPriority::SyncRead, offset, len);
+        let err: ZioError = zio.execute(&self.exec);
+        if !err.is_ok() {
+            return Err(zio_err(err));
+        }
+        Ok(zio.data_slice())
+    }
+
+    /// Read one 512-byte dnode record verbatim from the vdev (a raw physical
+    /// read — the dnode record is not a checksummed data block).
+    pub(super) fn read_dnode_record(&self, offset: u64, txg: Txg) -> OxideResult<[u8; DNODE_MIN_SIZE]> {
+        let bytes = self.read_raw(offset, DNODE_MIN_SIZE as u64, txg)?;
+        if bytes.len() < DNODE_MIN_SIZE {
+            return Err(Error::InvalidArgument);
+        }
+        let mut out = [0u8; DNODE_MIN_SIZE];
+        out.copy_from_slice(&bytes[..DNODE_MIN_SIZE]);
+        Ok(out)
+    }
+
+    /// Write one 512-byte dnode record verbatim to the vdev (a raw physical
+    /// write — the dnode record is not a checksummed data block; the inverse
+    /// of [`Self::read_dnode_record`]).
+    ///
+    /// # Errors
+    ///
+    /// The mapped ZIO error on a write failure.
+    pub(super) fn write_dnode_record(
+        &self,
+        offset: u64,
+        record: &[u8; DNODE_MIN_SIZE],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let zio = zio_write_phys(txg, ZioPriority::SyncWrite, offset, DNODE_MIN_SIZE as u64);
+        zio.set_data(record);
+        let err: ZioError = zio.execute(&self.exec);
+        if !err.is_ok() {
+            return Err(zio_err(err));
+        }
+        Ok(())
+    }
+
+    /// Allocate-free write of a MOS root-layer block through the ARC (a
+    /// Fletcher4-verified block of `size` bytes at each ditto replica, block
+    /// `type_` and `level`), **LZ4-compressed** (C `os_compress = ON` → LZ4,
+    /// `dmu_objset.c:648`) and stored at the C-exact stored size
+    /// (`arc_write_replicas` → `lz4_stored_size`: round the compressed size up
+    /// to the vdev alloc unit, zero the tail, fall back to uncompressed when
+    /// it does not reach the 12.5% savings). Returns the final [`BlkPtr`]
+    /// (DVAs in replica order, `asize` = the stored size; C `nv_dva` = the
+    /// non-zero replica count).
+    /// `offs` must carry at least one non-zero offset.
+    pub(super) fn write_mos_block(
+        &mut self,
+        size: u64,
+        offs: [u64; 3],
+        type_: u8,
+        level: u8,
+        zb: Zbookmark,
+        data: &[u8],
+        txg: Txg,
+    ) -> OxideResult<BlkPtr> {
+        arc_write_replicas(
+            zb,
+            size,
+            &offs,
+            type_,
+            level,
+            ZioCompress::Lz4,
+            data,
+            txg,
+            &self.arc,
+            &self.exec,
+        )
+    }
+
+    /// Allocate-free write of a MOS / dataset block through the ARC, stored
+    /// **uncompressed** (C `ZIO_COMPRESS_OFF`): a dataset data block (C leaves
+    /// a dataset at the pool default, `off`) or a small block that C stores
+    /// uncompressed (a 512-byte record — its compressed size rounds up to the
+    /// min alloc == the logical size, so `OFF`). The same write as
+    /// [`Self::write_mos_block`] with the compression request `Off`.
+    pub(super) fn write_plain_block(
+        &mut self,
+        size: u64,
+        offs: [u64; 3],
+        type_: u8,
+        level: u8,
+        zb: Zbookmark,
+        data: &[u8],
+        txg: Txg,
+    ) -> OxideResult<BlkPtr> {
+        arc_write_replicas(
+            zb,
+            size,
+            &offs,
+            type_,
+            level,
+            ZioCompress::Off,
+            data,
+            txg,
+            &self.arc,
+            &self.exec,
+        )
+    }
+
+    /// The next GUID to hand out (C `dsl_pool_next_guid` — monotonic).
+    pub fn next_guid(&mut self) -> u64 {
+        self.guid_counter += 1;
+        self.guid_counter
+    }
+
+    /// Seed the wall-clock seconds the next dataset created on this pool
+    /// stamps as its `ds_creation_time` (C `dsl_dataset_create`'s
+    /// `gethrestime_sec()`, dsl_dataset.c:1208). The composition root calls
+    /// this with `time.wallclock_ns() / 1_000_000_000` (the kernel-free
+    /// no_std rule — the pool never touches `std::time` itself); see the
+    /// [`Self::creation_clock`] field.
+    pub fn set_now(&mut self, now: u64) {
+        self.creation_clock = now;
+    }
+
+    // -- MOS helpers (the open→use→close dance) ----------------------------
+
+    /// The next free MOS object id (C `dmu_objset_next_object(dp_mos)`, over
+    /// the MOS object registry — in-memory only, no I/O).
+    pub(super) fn mos_next_object(&self) -> u64 {
+        self.sb
+            .objsets
+            .get(&MOS_OBJSET_ID)
+            .map_or(1, |rec| rec.objects.keys().max().map_or(1, |m| m + 1))
+    }
+
+    /// Run `f` against the name ZAP (MOS object 1), refreshing the
+    /// superblock with the ZAP's durable state when done (C: operations on
+    /// `dp_names` run with the MOS held; the MVP's [`Zap`] owns its objset
+    /// by value, so it is opened and closed around each use).
+    pub(super) fn with_name_zap<R>(
+        &mut self,
+        txg: Txg,
+        f: impl FnOnce(&mut Zap, &ZapIo<DslExecutor>) -> OxideResult<R>,
+    ) -> OxideResult<R> {
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let mut zap = Zap::open(self.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+        let r = f(&mut zap, &io)?;
+        self.sb = zap.close();
+        Ok(r)
+    }
+
+    /// Run `f` against the ZAP at MOS object `zap_obj` (the NEW-layout child
+    /// maps), refreshing the superblock with the ZAP's durable state when
+    /// done (same open→use→close dance as [`Self::with_name_zap`]).
+    pub(super) fn with_zap<R>(
+        &mut self,
+        txg: Txg,
+        zap_obj: u64,
+        f: impl FnOnce(&mut Zap, &ZapIo<DslExecutor>) -> OxideResult<R>,
+    ) -> OxideResult<R> {
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let mut zap = Zap::open(self.sb.clone(), MOS_OBJSET_ID, zap_obj, &io)?;
+        let r = f(&mut zap, &io)?;
+        self.sb = zap.close();
+        Ok(r)
+    }
+
+    /// C `dsl_prop_set_sync_impl` (dsl_prop.c:726) — the props-ZAP half of a
+    /// property write: apply `source` to the dataset's props ZAP. C keeps
+    /// the property values **only** in this ZAP (the dataset dnode bonus
+    /// carries only the ZAP id — `dd_props_zapobj` for a head,
+    /// `ds_props_obj` for a snapshot), so without this write a fresh open
+    /// re-reads every property at its default (the O9 D2 persistence gap).
+    ///
+    /// The ZAP object is the head's `dd_props_zapobj` (C
+    /// `dsl_dir_phys(dd)->dd_props_zapobj`), a snapshot's `ds_props_obj`
+    /// (C `dsl_dataset_phys(ds)->ds_props_obj`; the MVP detects a snapshot
+    /// by name — C's `ds_is_snapshot`). C's `zapobj == 0` early return: no
+    /// props ZAP → nothing to write (C would `zap_create` one for a
+    /// snapshot — the MVP skips the create; C's
+    /// `zfs_valid_proplist` gates non-user props off snapshots anyway).
+    ///
+    /// Per-source effects (C `dsl_prop_set_sync_impl`'s switch, the
+    /// non-`$iuv` branches — C's two `$iuv` specials,
+    /// `snapdir=disabled` and `redundant_metadata=some|none`, ride the
+    /// generic branch in the MVP, whose `Str` value model has no index
+    /// table, a documented divergence):
+    ///
+    /// - **LOCAL** — `zap_remove(<name>$inherit)` (C tolerates ENOENT),
+    ///   `zap_update(<name>, value)` (a registry integer as the 8-byte
+    ///   little-endian value; a string value as C's NUL-terminated
+    ///   `intsz=1` sequence, `dsl_props_set_sync_impl`'s
+    ///   `intsz=1, numints=strlen+1`), then C `dsl_prop_set_iuv`'s generic
+    ///   branch (`zap_remove(<name>$iuv)`, ENOENT tolerated);
+    /// - **INHERITED** — `zap_remove(<name>)` + `zap_remove(<name>$iuv)`
+    ///   (ENOENT tolerated), and — once the dataset has received properties
+    ///   (C `dsl_prop_get_int_ds(ds, ZPROP_HAS_RECVD)`) — the
+    ///   explicit-inherit marker `<name>$inherit` (C writes a throwaway 0);
+    /// - **NONE** — `zap_remove(<name>)` + `zap_remove(<name>$inherit)`
+    ///   (ENOENT tolerated).
+    ///
+    /// The write dirties the MOS (ZAP blocks / dnode array) — the
+    /// C-visible MOS is re-packed at the next sync (K4, `mos_dirty`).
+    ///
+    /// An OLD-layout pool is a no-op (its properties live inline in the
+    /// dataset's block 0, which the caller's [`Self::write_dataset`]
+    /// persists).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - [`Error::Internal`] — `Local` without a value;
+    /// - the mapped ZAP error.
+    pub fn write_prop_zap(
+        &mut self,
+        dsobj: u64,
+        name: &str,
+        source: PropZapSource,
+        value: Option<DslPropValue>,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        if self.layout != DslLayout::New {
+            return Ok(());
+        }
+        let (zapobj, hasrecvd) = {
+            let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            let zapobj = if ds.name.contains('@') {
+                // A snapshot (the C `ds_is_snapshot` proxy; C stores its
+                // props in `ds_props_obj`, not the dir's ZAP).
+                ds.ds.ds_props_obj
+            } else {
+                ds.dd.dd_props_zapobj
+            };
+            (zapobj, ds.props.hasrecvd())
+        };
+        // C: "If we are removing objects from a non-existent ZAP just
+        // return" (the snapshot `zap_create` is the MVP gap above).
+        if zapobj == 0 {
+            return Ok(());
+        }
+        match source {
+            PropZapSource::Local => {
+                let value = value.ok_or(Error::Internal)?;
+                self.with_zap(txg, zapobj, |zap, io| {
+                    let inherit = format!("{name}{INHERIT_SUFFIX}");
+                    zap_remove_tolerant(zap, io, inherit.as_bytes())?;
+                    match value {
+                        DslPropValue::Int(v) => zap.update(name.as_bytes(), v, io),
+                        DslPropValue::Str(s) => {
+                            // C `dsl_props_set_sync_impl`'s string branch:
+                            // `intsz=1, numints=strlen+1` (NUL-terminated).
+                            let mut bytes = s.into_bytes();
+                            bytes.push(0);
+                            zap.update_raw(name.as_bytes(), &bytes, 1, bytes.len() as u64, io)
+                        }
+                    }?;
+                    let iuv = format!("{name}{IUV_SUFFIX}");
+                    zap_remove_tolerant(zap, io, iuv.as_bytes())
+                })?
+            }
+            PropZapSource::Inherited => {
+                self.with_zap(txg, zapobj, |zap, io| {
+                    zap_remove_tolerant(zap, io, name.as_bytes())?;
+                    let iuv = format!("{name}{IUV_SUFFIX}");
+                    zap_remove_tolerant(zap, io, iuv.as_bytes())?;
+                    if hasrecvd {
+                        // C: the explicit-inherit marker (a throwaway 0).
+                        let inherit = format!("{name}{INHERIT_SUFFIX}");
+                        return zap.update(inherit.as_bytes(), 0, io);
+                    }
+                    Ok(())
+                })?
+            }
+            PropZapSource::None => self.with_zap(txg, zapobj, |zap, io| {
+                zap_remove_tolerant(zap, io, name.as_bytes())?;
+                let inherit = format!("{name}{INHERIT_SUFFIX}");
+                zap_remove_tolerant(zap, io, inherit.as_bytes())
+            })?,
+        };
+        // The ZAP write dirtied the MOS (dnode array / blocks): refresh the
+        // C-visible MOS at the next sync (K4).
+        self.mos_dirty = true;
+        Ok(())
+    }
+
+    /// The dsobj for `name`, if registered (C `dsl_dataset_name_search`
+    /// over `dp_names`). Part of the name-map trio (`name_add` / `name_lookup`
+    /// / `name_remove`); exercised by the unit tests (the pool's runtime paths
+    /// walk the map via the cursor or the in-memory registry).
+    #[allow(dead_code)]
+    pub(super) fn name_lookup(&mut self, name: &str, txg: Txg) -> OxideResult<Option<u64>> {
+        self.with_name_zap(txg, |zap, io| match zap.lookup(name.as_bytes(), io) {
+            Ok(dsobj) => Ok(Some(dsobj)),
+            Err(Error::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Register `name` → `dsobj` (C `zap_add` on `dp_names`).
+    pub(crate) fn name_add(&mut self, name: &str, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        self.with_name_zap(txg, |zap, io| zap.add(name.as_bytes(), dsobj, io))
+    }
+
+    /// Remove `name` from the map (C `zap_remove` on `dp_names`).
+    pub(crate) fn name_remove(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
+        self.with_name_zap(txg, |zap, io| zap.remove(name.as_bytes(), io))
+    }
+
+    /// Persist the dataset's record (C: the dataset's dnode sync through the
+    /// MOS). Layout-aware:
+    ///
+    /// - **OLD layout** — the record is the object's block 0 (the combined
+    ///   header + props + holds + snaps + deadlist); write it.
+    /// - **NEW layout** — the record is the dnode **bonus** (C
+    ///   `dsl_dataset_phys_t` on the dataset object, `dsl_dir_phys_t` on its
+    ///   dir object); rewrite both bonuses (the in-memory `props` /
+    ///   `userholds` / `snapnames` / `deadlist` live in their own ZAP objects,
+    ///   written separately — only the two phys records are refreshed here).
+    ///
+    /// A bonus rewrite mutates the MOS dnode array, so the C-visible MOS must
+    /// be re-packed at the next sync (K4, C `spa_sync`'s `ub_rootbp` refresh).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - the mapped ZIO error on a write failure.
+    pub fn write_dataset(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        if self.layout == DslLayout::New {
+            let (ds_bytes, dd_bytes, dir_obj) = {
+                let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+                (ds.ds.to_bytes(), ds.dd.to_bytes(), ds.ds.ds_dir_obj)
+            };
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.set_bonus(dsobj, &ds_bytes, &self.arc, txg, &self.exec)?;
+            mos.set_bonus(dir_obj, &dd_bytes, &self.arc, txg, &self.exec)?;
+            // The dnode array carries the bonus: refresh the C-visible MOS at
+            // the next sync (K4), per the `rewrite_mos_config` precedent.
+            self.mos_dirty = true;
+            self.sb = mos.close();
+            return Ok(());
+        }
+        let block = {
+            let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            ds.header_bytes()
+        };
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        mos.write(dsobj, 0, block, txg, &self.arc, &self.exec)?;
+        self.sb = mos.close();
+        Ok(())
+    }
+
+    // -- dataset create / destroy (C `dsl_dataset_create` / `_destroy`) ----
+}
+
+/// C `zap_remove` with the ENOENT tolerance of
+/// `dsl_prop_set_sync_impl` (C's `ASSERT(err == 0 || err == ENOENT)`
+/// on every removal in the switch).
+pub(super) fn zap_remove_tolerant(zap: &mut Zap, io: &ZapIo<DslExecutor>, name: &[u8]) -> OxideResult<()> {
+    match zap.remove(name, io) {
+        Ok(()) => Ok(()),
+        Err(Error::NotFound) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Layout constants
+// ─────────────────────────────────────────────────────────────────────

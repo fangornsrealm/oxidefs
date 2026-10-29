@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests for `spa`, split by area.
+
+use super::*;
+
+use crate::dmu::objset::Objset;
+
+use oxidefs_kernel::blockio::{BlockIo, BlockIoError, FileBlockIo};
+
+use oxidefs_kernel::sync::Arc;
+
+mod access;
+mod common;
+mod create;
+mod export;
+mod import;
+mod scan;
+mod sync;
+mod vdev;
