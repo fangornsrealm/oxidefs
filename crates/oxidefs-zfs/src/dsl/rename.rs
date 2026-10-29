@@ -44,6 +44,10 @@
 //! 8. no renamed descendant collides with an existing name (stricter than
 //!    C, see above).
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use oxidefs_core::{Error, OxideResult, Txg};
 
 use super::pool::DslPool;

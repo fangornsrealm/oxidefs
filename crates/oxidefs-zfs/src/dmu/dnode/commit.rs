@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The commit path (C `dnode_sync` + `dbuf_write`).
 
+use alloc::vec;
+
 use super::*;
 
 impl Dnode {
@@ -390,6 +392,4 @@ impl Dnode {
         inner.phys.dn_used = used;
         Ok(())
     }
-
-
 }

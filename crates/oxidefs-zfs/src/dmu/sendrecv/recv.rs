@@ -925,6 +925,7 @@ fn dispatch<'a, E: ZioExecutor>(
 const DRR_OBJECT_SPILL_MASK: u8 = 1 << 2;
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use oxidefs_core::cabi::{

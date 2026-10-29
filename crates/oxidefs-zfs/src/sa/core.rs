@@ -38,6 +38,7 @@
 //! index tabs are owned / shared by value).
 
 use alloc::collections::BTreeMap;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 

@@ -5,6 +5,8 @@
 // the `use super::*` chain, which rustc's liveness analysis does not credit;
 // allow the lint (every item here is in fact exercised by the VFS ops / replay).
 #![allow(dead_code)]
+use alloc::vec;
+
 use super::*;
 
 pub(super) fn zap_io(c: &Inner, txg: Txg) -> ZapIo<'_, ErasedExecutor> {
@@ -243,7 +245,12 @@ pub(super) fn sa_u64(sa: &SaOs, hdl: &SaHandle, attr: u16) -> OxideResult<u64> {
 /// one [`ZnodeRecord`]) on a [`Layout::Zfsfs`] mount, the dnode's own
 /// 264-byte legacy ZPL bonus on a [`Layout::C`] mount (see
 /// [`write_c_znode_record`]).
-pub(super) fn write_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> OxideResult<()> {
+pub(super) fn write_znode_record(
+    c: &mut Inner,
+    zoid: u64,
+    rec: &ZnodeRecord,
+    txg: Txg,
+) -> OxideResult<()> {
     if c.layout == Layout::C {
         return write_c_znode_record(c, zoid, rec, txg);
     }
@@ -280,7 +287,12 @@ pub(super) fn write_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, tx
 /// `zfs_znode_alloc` rejects a legacy ZPL bonus with `zn_gen == 0`
 /// (`tmp_gen == 0` → NULL → `zfs_zget` returns ENOENT), so it carries the
 /// write's txg (C's "generation — txg of creation").
-pub(super) fn write_c_znode_record(c: &mut Inner, zoid: u64, rec: &ZnodeRecord, txg: Txg) -> OxideResult<()> {
+pub(super) fn write_c_znode_record(
+    c: &mut Inner,
+    zoid: u64,
+    rec: &ZnodeRecord,
+    txg: Txg,
+) -> OxideResult<()> {
     let bonus = c_znode_bonus(rec, txg.to_u64());
     // C regular files are `DMU_OT_PLAIN_FILE_CONTENTS`; directories are
     // `DMU_OT_ZAP` (their child map). `DMU_OT_ZNODE` is the *bonus* type,

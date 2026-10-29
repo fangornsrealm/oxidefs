@@ -32,6 +32,7 @@
 //!
 //! `no_std`-clean: `alloc` for the byte buffers, `core` otherwise.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use oxidefs_core::{Txg, Zbookmark};

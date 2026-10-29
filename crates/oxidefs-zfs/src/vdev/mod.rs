@@ -975,6 +975,7 @@ pub fn vdev_config_clean(_vdev: &Vdev) {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

@@ -24,6 +24,7 @@
 //!
 //! `no_std`-clean: `alloc` for the strings, `core` otherwise.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 

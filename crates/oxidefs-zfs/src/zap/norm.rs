@@ -29,6 +29,8 @@
 //! - [`u8_validate`] — validate a UTF-8 character (or string) and return
 //!   its byte length.
 
+use alloc::vec::Vec;
+
 use oxidefs_core::Error;
 
 use super::norm_data::*;

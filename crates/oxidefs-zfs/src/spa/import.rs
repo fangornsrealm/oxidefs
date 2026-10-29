@@ -407,6 +407,9 @@ impl Spa {
             Txg::from_u64(txg_number),
         ) {
             Ok(dsl) => dsl,
+            // `e` is consumed only by `p07ab!` in the std build (the macro is
+            // inert under `no_std`, which would otherwise leave it unused).
+            #[allow(unused_variables)]
             Err(e) => {
                 // A→B import (K9 Work Item C): there is no OxideFS superblock
                 // at `SUPERBLOCK_OFFSET`, so the durable state is the C MOS —

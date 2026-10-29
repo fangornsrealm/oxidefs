@@ -553,6 +553,7 @@ pub const fn p2roundup(x: usize, align: usize) -> usize {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
 

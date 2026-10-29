@@ -596,6 +596,7 @@ impl<Io: FdIo> StreamReader<Io> {
 // ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use oxidefs_core::cabi::{DdtKey, DRR_OBJECT, DRR_WRITE, MAXNAMELEN};

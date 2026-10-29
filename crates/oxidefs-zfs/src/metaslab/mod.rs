@@ -863,6 +863,7 @@ pub fn array_from_bytes(bytes: &[u8]) -> OxideResult<Vec<u64>> {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
     use crate::dmu::spacemap::MapType;

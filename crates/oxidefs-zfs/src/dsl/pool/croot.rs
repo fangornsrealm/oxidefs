@@ -625,6 +625,9 @@ pub(super) fn c_root_superblock(
             Err(e) if matches!(e, Error::NotFound) => None,
             Err(e) => return Err(e),
         },
+        // `e` is consumed only by `p07ab!` in the std build (the macro is
+        // inert under `no_std`, which would otherwise leave it unused).
+        #[allow(unused_variables)]
         Err(e) => {
             crate::p07ab!("P07AB_CRS pool dir not a ZAP ({e:?}) — no log ZAP");
             None

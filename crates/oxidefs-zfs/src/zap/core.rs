@@ -57,6 +57,7 @@
 //!   ([`zap_cursor_serialize`] / `cursor_init_serialized`) is implemented
 //!   C-faithfully (K6-14).
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
