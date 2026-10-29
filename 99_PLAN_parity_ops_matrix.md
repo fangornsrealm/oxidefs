@@ -65,11 +65,18 @@
   99.06-classified residuals; L2 ❌ CRITICAL pre-fix kernel PANIC + L3 ❌
   CRITICAL pre-fix on-disk corruption captured; D1 `-f` + D9 clone
   bookkeeping FIXED with regression tests; depth-3 `rsplit_once`→`split_once`
-  fixed; L2/L3 re-verify post-reboot). **O11–O12 tables:
-  ❌ not started.** Feature + tunable inventories
+  fixed; L2/L3 re-verify post-reboot). **O11 table ✅ CLOSED
+  (2026-10-29, `99.08_O11_destroy_hard_mimic.md` — Phase 3+4 done:
+  refuse-never-corrupt gate + durable-root fix, space-map invariant test,
+  M2 live PASS 19/0; 1286 suites green).** O12 table: ❌ not started.**
+  Feature + tunable inventories
   (§5/§6):
-  standard feature ZAPs match, but the **vendor** entries (`com.delphix:*`,
-  `com.klarasystems:*`) inventory is ❌ not started.
+  standard feature ZAPs match **including the vendor entries**
+  (`com.delphix:*`, `com.klarasystems:*` — `POOL_FEATURES` in
+  `dsl/feature.rs`, written at O1 create with fresh-pool refcounts +
+  enabled-txg + descriptions, pinned by
+  `pool_table_matches_the_c_2_4_4_fresh_pool`); the *read* side (import a C
+  pool with each feature toggled) is part of the O12 L3 gate, not started.
 - **Phase 2 (per-op green bars):** **O1 = structurally complete.**
   Closed (L1 + L4): D1 pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata,
   D4 3-DVA blkptr, D5 `$ORIGIN` snapshot + clone bookkeeping (zapified root
@@ -175,7 +182,10 @@
   (the D9 root cause — pool-origin clone bookkeeping, now fixed +
   regression-tested), L3 pre-fix on-disk corruption (evidence kept);
   D1 `-f` fixed; depth-3 pool-name resolution fixed; 1273/1273 + 146/146
-  + 123/123 suites green. **O11–O12: not started.**
+  + 123/123 suites green. **O11 ✅ CLOSED (2026-10-29,
+  `99.08_O11_destroy_hard_mimic.md` — gate + durable-root fix, P3.2
+  space-map invariant, P3.3 ledger §6, P4.1 M2 live PASS 19/0; 1286
+  suites green).** O12: not started.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -752,8 +762,12 @@ release CLI rebuilt (`opool`, `ofs`).
 - **C path:** `zpool_upgrade` → `spa_feature_upgrade` (`spa.c`:
   `spa_feature_table_write` per feature, refcount inc via `feature_sync`
   (`zfeature.c`)) + `zpool set feature@x=enabled`.
-- **Rust:** `dsl/feature.rs` (currently three empty ZAPs — must write
-  refcounts for enabled features and read every C-enabled state).
+- **Rust:** `dsl/feature.rs` — `POOL_FEATURES` (~42 entries incl. vendor;
+  fresh-pool ZAPs written at create in `dsl/pool/create.rs`: for_read/
+  for_write refcounts, enabled-txg, NUL-terminated descriptions). **Still
+  missing:** the `zpool upgrade` / `zpool set feature@x=enabled` path (C
+  `spa_feature_upgrade` refcount inc) + reading every C-enabled state on
+  import (a C pool with each feature toggled).
 - **Layers:** L0 (feature table: all 2.4.4 features, GUIDs, flags,
   default-enabled), L4, L1 (refcount ZAP contents byte-parity — the earlier
   zdb `expected 0 != actual 1` line is this gate), L2 (C upgrade on OX
