@@ -230,6 +230,13 @@ impl DslPool {
             mos.free_object(dsobj, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
             self.datasets.remove(&dsobj);
+            // Durable-root contract (99.08 §6.2 / audit §6.2): if the freed
+            // records are MOS C-views (`free_object` → `sync_c_view_in_place`),
+            // the in-place primary-only rewrite leaves the durable root's
+            // blkptr checksum stale — mark the MOS dirty so `sync` re-packs and
+            // repoints it, exactly as the `New` branch does via
+            // `free_dataset_new`.
+            self.mos_dirty = true;
             // The OLD layout's clone bookkeeping (G3): release this clone's
             // ref from the origin snap (protocol-dispatched — the O13
             // `dd_clones` decrement, since the OLD layout has no D5 origin).

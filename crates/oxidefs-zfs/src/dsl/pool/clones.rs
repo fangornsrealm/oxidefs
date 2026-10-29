@@ -249,6 +249,13 @@ impl DslPool {
             mos.free_object(snap_dsobj, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
             self.datasets.remove(&snap_dsobj);
+            // Durable-root contract (99.08 §6.2 / audit §6.2): if this record
+            // is a MOS C-view (`free_object` → `sync_c_view_in_place`), the
+            // in-place primary-only rewrite leaves the durable root's blkptr
+            // checksum stale — mark the MOS dirty so `sync` re-packs and
+            // repoints it, exactly as the `New` branch does via
+            // `free_snapshot_new`.
+            self.mos_dirty = true;
         }
         // The head: unchain + the charge-back (C `dsl_dataset_destroy_snap_sync`
         // prev/next rewiring + dir-undirty). The OX chain is newest-first via
