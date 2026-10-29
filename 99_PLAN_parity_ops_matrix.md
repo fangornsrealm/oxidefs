@@ -57,10 +57,13 @@
   advanced 22→24 (not regressed), C re-import ONLINE / no-data-errors / dmesg clean,
   `cfile` (C) + `oxf` (OX) both byte-identical; benign space-accounting anomaly
   `o8pool USED=16.0E` logged (O12 domain)). **O9 table ✅** (`tests/parity/ops/o9_properties.md`,
+  **O9 table ✅ CLOSED** (`tests/parity/ops/o9_properties.md`,
   D1–D5: L5 get-parity ✅ green bar PASS — 81/81 rows byte-identical, single delta the
-  VALUE-column width (D1 RENDERING, 99.06); L2 set-on-OX 🔴 CRASH A→B — `ofs set` on a
-  C-imported pool panics in the `metaslab_array` body write (D2, do-not-blind-fix);
-  D3 hidden/type-visible ✅ / D5 JSON ✅). **O10 table ✅ (Phase 1 +
+  VALUE-column width (D1 RENDERING, 99.06); L2 set-on-OX ✅ FIXED 2026-10-26
+  (Fix A′ front-unit reservation at A→B import + the props-ZAP persistence fix —
+  `ofs set` on a C-imported pool rc=0, fresh-process read-back `off/local` green;
+  the earlier 🔴 CRASH A→B do-not-blind-fix note is superseded, o9 §D2);
+  D3 hidden/type-visible ✅ / D4 set/inherit ✅ L2 GREEN / D5 JSON ✅). **O10 table ✅ (Phase 1 +
   Phase 2, 2026-10-26)** (`tests/parity/ops/o10_destroy.md` — L4 bar ✅
   99.06-classified residuals; L2 ❌ CRITICAL pre-fix kernel PANIC + L3 ❌
   CRITICAL pre-fix on-disk corruption captured; D1 `-f` + D9 clone
@@ -167,17 +170,25 @@
   dmesg clean (911→911), C selects OX's `ub_rootbp` (ub_txg 24), `cfile` (C-written) +
   `oxf` (OX-written) both byte-identical; benign space-accounting anomaly
   `o8pool USED=16.0E`/`AVAIL=0B` logged (O12 domain, no data impact).
-  **O9 ✅ (decision table + green bar, 2026-10-25)** — L5 get-parity surface ✅ green
-  bar PASS (81/81 property rows byte-identical between C `zfs get all` and OX
-  `ofs get all`; single delta the VALUE-column width, D1 RENDERING do-not-chase
-  99.06); L2 set-on-OX 🔴 **CRASH A→B** (`ofs set` on a C-imported pool panics at
-  `dmu/dnode.rs:124` in the `metaslab_array` body write during the full pool sync —
-  the in-place `sync_block` branch copies an all-zero-offset C-view slot → empty
-  replica list; B→A works; D2, **do-not-blind-fix**, deep C-view/import root cause
-  = separate debugging task). D3 hidden/type-visible ✅ (81 = 85 − 2 hidden − 2
-  no-`FS`); D5 JSON ✅; D4 set/inherit 🔍 blocked by D2. Prior
-  `mos_copies()==0` / "bonus-write-path" hypotheses **disproved** (see
-  `tests/parity/ops/o9_properties.md` §3). **O10 ✅ (Phase 2,
+  **O9 ✅ CLOSED (decision table + green bar, 2026-10-25; D2+D4 fixed
+  2026-10-26)** — L5 get-parity surface ✅ green bar PASS (81/81 property rows
+  byte-identical between C `zfs get all` and OX `ofs get all`; single delta the
+  VALUE-column width, D1 RENDERING do-not-chase 99.06); L2 set-on-OX ✅ **FIXED
+  (Fix A′)** — the pre-fix 🔴 CRASH A→B (`ofs set` on a C-imported pool panicked
+  at `dmu/dnode.rs:124` in the `metaslab_array` body write during the full pool
+  sync) was the **front unit**: C's decoded space map left unit 0 free, and
+  OX's lowest-free-unit allocator handed asize 0 out as a live replica —
+  offset 0 is OX's "no replica" sentinel, so the replica list was empty (debug
+  panic; release would silently re-write the block as a hole — silent
+  space-map corruption). Fix: reserve the front unit at A→B import
+  (`c_root_superblock`, `dsl/pool/croot.rs`, guarded by `is_allocated(0)`) —
+  the A→B half of the invariant `create_with_config` establishes on the B→A
+  path; + the props-ZAP persistence fix same day (D4). Green: A→B `set`
+  rc=0, fresh-process read-back `off/local`, txg advanced; B→A unchanged;
+  1272 suites green at the time (1286 now). D3 hidden/type-visible ✅
+  (81 = 85 − 2 hidden − 2 no-`FS`); D4 set/inherit ✅ L2 GREEN; D5 JSON ✅.
+  Prior `mos_copies()==0` / "bonus-write-path" / in-place-branch narratives
+  **disproved** (see `tests/parity/ops/o9_properties.md` §3 + §D2). **O10 ✅ (Phase 2,
   2026-10-26):** L4 space-reclamation bar PASS; L2 pre-fix kernel PANIC
   (the D9 root cause — pool-origin clone bookkeeping, now fixed +
   regression-tested), L3 pre-fix on-disk corruption (evidence kept);
@@ -696,16 +707,25 @@ done) and **Deferred** (after the core green bar).
   D1 VALUE-column width ⚠️ RENDERING do-not-chase (99.06) — C inflates the
   VALUE column by the longest property **name** (`zprop_width`) vs OX's
   value-driven width, 0/81 rows differ semantically. **Phase 2 (green bar):
-  L5 get-parity ✅ PASS (81/81 byte-identical); L2 set-on-OX 🔴 CRASH A→B** —
-  `ofs set atime=off` on a C-imported pool panics at `dmu/dnode.rs:124`
-  (`arc_write_replicas`, "at least one replica offset is required") in the
-  `metaslab_array`/space-map body write during the full pool sync (the in-place
-  `sync_block` branch reuses an all-zero-offset C-view slot); B→A works
-  (rc=0, `atime=off`, `local`). D2 is a genuine **un-deferred** correctness
-  gap and a C-view-specific defect — **reported, root-caused, NOT blindly
-  fixed** (deep cause = the C-view import of the `metaslab_array` dnode, a
-  separate debugging task). Prior `mos_copies()==0` / bonus-write-path
-  hypotheses disproved (§3). **O9 PARTIALLY GREEN (L5 ✅ / L2 🔴).**
+  L5 get-parity ✅ PASS (81/81 byte-identical); L2 set-on-OX ✅ FIXED
+  2026-10-26 (Fix A′ + D4 props-ZAP persistence)** — the pre-fix crash
+  (`ofs set atime=off` on a C-imported pool panicked at `dmu/dnode.rs:124`,
+  `arc_write_replicas` "at least one replica offset is required", in the
+  `metaslab_array`/space-map body write during the full pool sync) was the
+  **front unit**: the decoded C space map left unit 0 free, OX's
+  lowest-free-unit allocator handed asize 0 out as a live ditto replica, and
+  offset 0 is OX's "no replica" sentinel — empty replica list (debug panic;
+  release would have silently re-written the block as a hole). Fix A′:
+  reserve the front unit at A→B import (`c_root_superblock`,
+  `dsl/pool/croot.rs`: `if !group.is_allocated(0) { group.alloc(1 << ashift) }
+  ` after the log-spacemap replay) — the A→B half of the invariant
+  `create_with_config` establishes on the B→A path. Green bar
+  (2026-10-26, `scratch/parity/o9/setpersist/`): A→B `set atime=off` rc=0
+  no panic; fresh-process read-back `off/local` (the pre-persistence-fix
+  exit-0-but-lost trap closed by the `write_prop_zap` fix); txg 585→586;
+  B→A unchanged (rc=0, `atime=off`, `local`); 1272 suites green (1286 now).
+  Regression: `a_to_b_write_path_frees_and_destroys_a_dataset` + the
+  `spa::tests::vdev_*` mirror-op suite. D2/D4 closed. **O9 GREEN (L5 ✅ / L2 ✅).**
 
 ### O10 `zfs destroy` — Core
 
@@ -876,6 +896,8 @@ Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
    crash class recurred on the D5 pool (INCIDENT 2, identical signature to
    the 2026-10-18 pre-D5 crash; C module wedged again, reboot required).
    Not a D5 regression; likely the remaining D6/D7 sync-path state.
+   *(RESOLVED 2026-10-21 — `o1_ds` PASSES: the O1-ds `$ORIGIN` `ds_bp` HOLE
+   exemption, `99.07_O1_ds_crash_handoff.md`; O1 complete.)*
 
 ## 10. Risks
 
