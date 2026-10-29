@@ -820,11 +820,15 @@ pub(super) fn c_root_superblock(
 ///   class this plan hunts);
 /// - `smp_alloc_consistent` — `smp_alloc == sum(alloc runs) << ashift`
 ///   (C's `SM_ALLOC` length counter agrees with the body);
-/// - `full_coverage` — the ALLOC runs and the merged FREE runs cover
-///   exactly `[0, map_units)` with no gap and no double coverage (the
-///   "new FREE entries sorted + non-overlapping" invariant: the merged
-///   `free_runs` are sorted + non-overlapping by construction, and their
-///   union with `alloc_runs` is the whole map).
+/// - `alloc_sorted_disjoint` — the ALLOC runs (in on-disk order) are sorted
+///   + non-overlapping (no double-charge: two overlapping ALLOC runs would
+///   make C's `smp_nalloc` diverge from the range tree on load).
+///
+/// The caller (the P3.2 test) additionally asserts `free_runs` is **empty**:
+/// the on-disk form is C's delta log over an all-FREE base (free space is
+/// implicit — the complement of the ALLOC runs), so a FREE entry in the body
+/// would overflow `sm_size` and trip the `VERIFY` in C's
+/// `space_map_load_callback` (the kernel-wedge class this plan hunts).
 #[derive(Debug)]
 #[cfg(not(feature = "no_std"))]
 pub(super) struct VerifiedMap {
@@ -843,9 +847,9 @@ pub(super) struct VerifiedMap {
     /// `smp_alloc == sum(alloc_runs.run) << ashift` (C's `SM_ALLOC`
     /// length counter consistent with the body).
     pub smp_alloc_consistent: bool,
-    /// The ALLOC ∪ merged-FREE runs cover exactly `[0, map_units)`
-    /// (no gap, no double coverage).
-    pub full_coverage: bool,
+    /// The ALLOC runs (in on-disk order) are sorted + non-overlapping
+    /// (no double-charge).
+    pub alloc_sorted_disjoint: bool,
 }
 
 /// P3.2 (99.08): verify one decoded space map (bonus header + entry body)
@@ -932,30 +936,16 @@ pub(super) fn verify_c_replay_map(
         == alloc_units
             .checked_shl(ashift.min(63) as u32)
             .unwrap_or(u64::MAX);
-    // Full coverage: ALLOC ∪ merged FREE == `[0, map_units)`, no overlap.
-    let mut union: Vec<(u64, u64)> = alloc_runs
-        .iter()
-        .map(|&(s, r)| (s, s.saturating_add(r)))
-        .chain(co.iter().copied())
-        .collect();
-    union.sort();
-    let mut cov: Vec<(u64, u64)> = Vec::new();
-    let mut overlap = false;
-    for (a, b) in union {
-        if b <= a {
-            overlap = true;
-            continue;
+    // The delta log's own consistency: the ALLOC runs (in on-disk order)
+    // are sorted + non-overlapping (adjacent runs are fine; an overlap or an
+    // out-of-order run is the double-charge class).
+    let mut alloc_sorted_disjoint = true;
+    for pair in alloc_runs.windows(2) {
+        if pair[1].0 < pair[0].0.saturating_add(pair[0].1) {
+            alloc_sorted_disjoint = false;
+            break;
         }
-        if let Some(last) = cov.last_mut() {
-            if a < last.1 {
-                overlap = true;
-                last.1 = last.1.max(b);
-                continue;
-            }
-        }
-        cov.push((a, b));
     }
-    let full_coverage = !overlap && cov == vec![(0, map_units)];
     VerifiedMap {
         map_units,
         entries,
@@ -963,7 +953,7 @@ pub(super) fn verify_c_replay_map(
         free_runs: co,
         replay_ok,
         smp_alloc_consistent,
-        full_coverage,
+        alloc_sorted_disjoint,
     }
 }
 
@@ -1040,10 +1030,11 @@ pub(super) fn dbg_dump_c_replay(
             free.join(",")
         );
         crate::p07ab!(
-            "P07AB_RP   verdict: replay_ok={} smp_alloc_consistent={} full_coverage={}",
+            "P07AB_RP   verdict: replay_ok={} smp_alloc_consistent={} alloc_sorted_disjoint={} free_entries_in_body={}",
             map.replay_ok,
             map.smp_alloc_consistent,
-            map.full_coverage
+            map.alloc_sorted_disjoint,
+            !map.free_runs.is_empty()
         );
     }
 }

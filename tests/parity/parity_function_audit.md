@@ -418,3 +418,114 @@ the script):**
   limitation: ZAP *data-block* decodes systematically fail on these images —
   "no readable data block"; the raw dnode **bonus** dumps are the reliable
   ground truth.)
+
+---
+
+## 6. O11 P3.1 refuse-never-corrupt gate + P3.2 space-map invariant — **verified (2026-10-29)**
+
+**Context (99.08 §2).** On an A→B-imported pool (C created it, OX operates on
+it), OX's free path may not be able to model state C carries (an unmodeled
+active feature, dedup/encryption, another compression). Meta-rule 3: **refuse,
+never corrupt** — refuse the mutating verbs with C's "not supported" class and
+keep the read-only surface open (C imports and lists such a pool fine).
+
+### 6.1 P3.1 — the gate (✅ implemented, tests green)
+
+**OX.** `MutateGate { Modeled, Refused(reason) }` on `DslPool`
+(`dsl/pool.rs`), evaluated once at `open_from_c_root`
+(`dsl/pool/open.rs` `evaluate_mutate_gate` over the durable feature ZAPs +
+every dataset's dedup/encryption/compression props); `check_mutate_gate()` is
+the first statement of every mutating verb (create/destroy/snapshot/
+clone/promote, volume + dataset, `dsl/pool/access.rs`); constructors
+initialize `MutateGate::default()` (Modeled). Read-only surface
+(`feature_stats`, zfs list) stays open.
+
+**C parity.** C refuses unmodeled state with the "not supported" class
+(`zpool_main.c` message set, `zfs_main.c` likewise) — OX maps the refusal to
+`Error::NotSupported`, the same class C users see.
+
+**Tests** (`dsl/pool/tests/import.rs`): `gate_refuses_an_unmodeled_active_
+feature` (an active `com.delphix:bookmarks` — modeled GUID, refcount 1,
+outside the modeled *active* set — refuses create/destroy/snapshot, while
+`feature_stats` still reports it), `gate_refuses_a_deduped_dataset` (a
+`dedup=on` props-ZAP record), `gate_allows_the_modeled_fresh_pool` (the gate
+stays open on a clean pool and the A→B write path works).
+
+### 6.2 P3.1 root cause — the durable root went stale after the in-place C-view splice (✅ fixed, audited)
+
+**Symptom.** The gate's feature-half read (the feature ZAPs, MOS objs 24/25)
+on the imported pool returned `Err(Corrupt)` (checksum mismatch); the
+`None`-on-error fallback silently degraded the gate to `Modeled` and the gate
+failed to refuse.
+
+**Root cause (definitive).** The MOS dnode-array block is **triplicated
+(3 DVAs)**. `sync_c_view_in_place` (`dmu/objset.rs`) rewrites **only the
+primary replica** in place with a fresh checksum, but the durable root's
+meta-dnode level-0 blkptr kept the **stale** checksum. On import,
+`ArcCache::read`'s mirror-failover loop (`arc/mod.rs:768`) verifies against
+the *stale* checksum: primary (fresh) fails, secondary (untouched, still
+matching the stale checksum) succeeds → **stale bytes served** (the feature
+record showed refcount 0). The device block itself held the correct fresh
+record (probe-confirmed) — the desync was purely the durable-root checksum
+pointing at the stale mirror replicas.
+
+**Fix.** Mark the MOS dirty on a ZAP/MOS dnode-record change so `sync`
+re-runs `assemble_mos_root` (`dsl/pool/create.rs:1076`) and repoints the
+durable root's meta-dnode blkptr at the fresh checksum — exactly what C does
+(C re-packs the MOS at every sync). **Audit: every production `DslPool`
+ZAP-update site already sets `mos_dirty = true`** — `write_prop_zap`
+(`records.rs:289`), `write_dataset` (`records.rs:345`), `free_dataset_new`
+(`destroy.rs:735`), `create_dataset_new` (`create_ds.rs:316`),
+snapshot/clone/promote (`snaps.rs:344/606`, `clones.rs:601/810`). The failing
+test was the only raw-ZAP-update site missing it; it now sets
+`pool.mos_dirty = true` (faithfully simulating C). `sync_c_view_in_place`
+carries a "Durable-root contract" doc note so a future caller cannot
+silently regress the invariant. No production behavior change.
+
+**What is NOT the issue** (audit-verified): the splice stride
+(`DNODE_MIN_SIZE = 512`, 32 dnodes/array block), the ARC write path, the ZIO
+verify logic, `MockExecutor`, and the on-disk array block (it held the fresh
+record) are all correct as written.
+
+### 6.3 P3.2 — space-map invariant after OX free+sync (✅ test green)
+
+**C on-disk form (forensics, confirmed by the OX codec
+`dmu/spacemap.rs` `encode` and live C-pool decodes).** The space-map body is
+a **delta log over an all-FREE base**: only **ALLOC** runs are written; free
+space is implicit (the complement of the ALLOC runs). A fully-free map
+encodes to an empty body (`smp_length == 0`, C's lazy contract). A **FREE
+entry in the body would overflow `sm_size` and trip the `VERIFY` in C's
+`space_map_load_callback`** — the kernel-wedge class 99.08 hunts.
+(`space_map_load_length(SM_FREE)` pre-adds the whole `[sm_start,
+sm_start+sm_size)` as free and then, per entry, **removes** ALLOC runs — so
+explicit FREE entries are the corrupt state, not the valid one.)
+
+**Invariants** (verified by `destroy_free_sync_keeps_space_maps_c_replayable`,
+`dsl/pool/tests/space.rs`, on the A→B pool **before and after** the OX
+free+sync, re-read through a fresh ARC — what a `zpool import` would replay):
+
+| invariant | C basis | OX seam |
+|-----------|---------|---------|
+| `replay_ok` — every ALLOC run fully inside the free base | `space_map_load_length(SM_FREE)` replay (`spa.c`) | `verify_c_replay_map` (`dsl/pool/croot.rs`) |
+| `smp_alloc_consistent` — `smp_alloc == sum(ALLOC runs) << ashift` | the `SM_ALLOC` length counter | same |
+| `alloc_sorted_disjoint` — ALLOC runs sorted + non-overlapping (no double-charge) | `smp_nalloc` vs the range tree on load | same |
+| no FREE entries in the body | the `space_map_load_callback` `VERIFY` (kernel wedge) | `free_runs` empty |
+
+**Decode seam.** `fetch_space_maps` + `verify_c_replay_map`
+(`dsl/pool/croot.rs`) — the same loads C's `space_map_open` performs, so the
+test verifies exactly what a `zpool import` would replay.
+
+**Correction to the P3.1 handoff.** The handoff's `full_coverage` invariant
+(ALLOC ∪ explicit-FREE tiles `[0, map_units)`) is **wrong against C
+semantics** — a valid C map (ALLOC-only delta log) fails it by construction,
+as did both the pre- and post-destroy states of the live test pool (the pre
+state is the very state C accepts). It was replaced in the infra with
+`alloc_sorted_disjoint` + the FREE-entries-absent check (§6.3 table).
+
+### 6.4 Verification (2026-10-29)
+
+- `cargo test -p oxidefs-zfs --lib`: **1286/1286** (1285 baseline + the P3.2
+  test).
+- All three P3.1 gate tests green; `gate_probe_feature_scan` probe test and
+  all WDBG/ARCDBG/CKSUMDBG instrumentation removed.
+- `cargo check -p oxidefs-zfs`: clean, no warnings.

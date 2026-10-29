@@ -616,3 +616,155 @@ pub(super) fn reservation_rollup_survives_a_reopen() {
         "the available still reflects the hold"
     );
 }
+
+// -- P3.2 (99.08): space-map invariant — C-replay safety after free+sync --
+//
+// After OX's free+sync (the O11 destroy path) on an A→B-imported pool, every
+// non-zero metaslab's space map must remain a valid C delta log (99.08 §2
+// P3.2): C's `space_map_load_length(SM_FREE)` replay passes (every ALLOC run
+// inside the all-FREE base), `smp_alloc` consistent with the body, the ALLOC
+// runs sorted + non-overlapping (no double-charge), and the body free of
+// FREE entries (the on-disk form is a delta log over an all-FREE base — free
+// space is implicit; a FREE entry would trip C's `space_map_load_callback`
+// VERIFY, the kernel-wedge class 99.08 hunts). The decode seam is the same
+// `fetch_space_maps` + `verify_c_replay_map` loads C's `space_map_open`
+// performs (dsl/pool/croot.rs) — what a `zpool import` would replay.
+
+#[test]
+pub(super) fn destroy_free_sync_keeps_space_maps_c_replayable() {
+    // The 8 MiB `VDEV` leaves no free AVAIL after the pool's own metadata
+    // (see `c_props_zap_loads_mountpoint_refquota_and_sources`), so the
+    // dataset create below needs the larger pool.
+    const BIG_VDEV: u64 = 64 << 20;
+    let mem = Arc::new(Mutex::new(vec![0u8; BIG_VDEV as usize]));
+    let (mut pool, _root) = new_layout_pool_of(mem.clone(), BIG_VDEV);
+    pool.create_dataset("data", TXG).expect("create the dataset");
+    pool.sync(TXG).expect("sync (materialize the space maps)");
+    let root = pool.last_mos_root().expect("the MOS root");
+    let ms_array = pool.metaslab_array_obj().expect("a metaslab array object");
+
+    // A→B import (fresh ARC — the C-side view of the durable state).
+    let mut pool2 = DslPool::open_from_c_root(
+        "tank",
+        arc(),
+        DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        TXG,
+        root,
+        BIG_VDEV,
+        Some(ASHIFT),
+        None,
+        Some(ms_array),
+        None,
+    )
+    .expect("open_from_c_root");
+    pool2.restore_mos_offsets(root, TXG).expect("restore the C-MOS offsets");
+
+    // Decode one state's maps per metaslab index (the C `space_map_open`
+    // loads: metaslab array body → each non-zero map's bonus + body) and
+    // verify them under C's replay invariants.
+    let ms_shift = metaslab_shift_for(BIG_VDEV).clamp(MS_SHIFT_MIN, MS_SHIFT_MAX);
+    let snap =
+        |sb: &DmuSuperblock, pool_arc: &ArcCache, exec: &DslExecutor| -> Vec<Option<VerifiedMap>> {
+            let mut mos =
+                Objset::open(sb.clone(), pool_arc, MOS_OBJSET_ID, TXG, exec).expect("the MOS");
+            let body = mos
+                .read(ms_array, 0, TXG, pool_arc, exec)
+                .expect("the metaslab array body");
+            let mut entries = array_from_bytes(&body).expect("decode the metaslab array");
+            // The real metaslab count (`vdev_asize >> vdev_ms_shift`); the
+            // block-padded body carries extra zero entries beyond it.
+            let count = (BIG_VDEV >> ms_shift).max(1) as usize;
+            if entries.len() < count {
+                entries.resize(count, 0);
+            } else {
+                entries.truncate(count);
+            }
+            let fetched = fetch_space_maps(sb.clone(), pool_arc, exec, TXG, &entries)
+                .expect("fetch the space maps");
+            let present: Vec<&(SpaceMapPhys, Vec<u8>)> = fetched.values().collect();
+            let ashift = resolve_ashift(Some(ASHIFT), &present);
+            entries
+                .iter()
+                .map(|&o| {
+                    fetched.get(&o).map(|(phys, body)| {
+                        verify_c_replay_map(phys, body, ashift, ms_shift)
+                    })
+                })
+                .collect()
+        };
+
+    let pre = snap(&pool2.sb, &pool2.arc, &pool2.exec);
+    assert!(
+        pre.iter().any(|m| m.is_some()),
+        "the fresh pool carries at least one space map"
+    );
+
+    // The O11 destroy path: OX's free + sync on the imported pool.
+    pool2
+        .destroy_dataset("data", TXG, false, false)
+        .expect("destroy the dataset");
+    pool2.sync(TXG).expect("sync (flush the space-map FREEs)");
+    let new_root = pool2.last_mos_root().expect("a refreshed MOS root");
+
+    // The bar: a fresh import of the durable state (a fresh ARC — the
+    // `zpool import` C would perform) replays every map cleanly.
+    let pool3 = DslPool::open_from_c_root(
+        "tank",
+        arc(),
+        DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        TXG,
+        new_root,
+        BIG_VDEV,
+        Some(ASHIFT),
+        None,
+        Some(ms_array),
+        None,
+    )
+    .expect("open_from_c_root (the C re-import survives the OX free+sync)");
+
+    let post = snap(&pool3.sb, &pool3.arc, &pool3.exec);
+    assert_eq!(post.len(), pre.len(), "the metaslab count is unchanged");
+
+    // Zero/non-zero metaslab slots must not drift between the states.
+    for (i, (pre_m, post_m)) in pre.iter().zip(post.iter()).enumerate() {
+        assert_eq!(
+            pre_m.is_some(),
+            post_m.is_some(),
+            "ms {i}: zero/non-zero metaslab drift"
+        );
+    }
+
+    // Both states must be valid C delta logs: the pre-state is the A→B
+    // import's view, the post-state is what the C re-import replays.
+    for (tag, maps) in [("pre", &pre), ("post", &post)] {
+        for (i, m) in maps.iter().enumerate() {
+            let Some(map) = m else {
+                continue;
+            };
+            // C's `space_map_load_length(SM_FREE)` replay passes: every
+            // ALLOC was fully inside the free space when applied (a
+            // violation is the kernel-wedge class 99.08 hunts).
+            assert!(map.replay_ok, "{tag} ms {i}: the SM_FREE replay passes");
+            // `smp_alloc` (C's `SM_ALLOC` length counter) agrees with the body.
+            assert!(
+                map.smp_alloc_consistent,
+                "{tag} ms {i}: smp_alloc consistent with the body"
+            );
+            // The ALLOC runs are sorted + non-overlapping (no double-charge:
+            // two overlapping ALLOC runs would make C's `smp_nalloc` diverge
+            // from the range tree on load).
+            assert!(
+                map.alloc_sorted_disjoint,
+                "{tag} ms {i}: ALLOC runs sorted + non-overlapping"
+            );
+            // The body carries no FREE entries: the on-disk form is C's
+            // delta log over an all-FREE base (free space is implicit), and
+            // a FREE entry would trip C's `space_map_load_callback` VERIFY
+            // (the kernel-wedge class).
+            assert!(
+                map.free_runs.is_empty(),
+                "{tag} ms {i}: no FREE entries in the body"
+            );
+        }
+    }
+}

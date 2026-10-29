@@ -724,6 +724,25 @@ Suites: `oxidefs-zfs` 1273/1273, `oxidefs-server` 146/146, `ofs`
 
 ### O11 `zpool destroy` — Core
 
+**STATUS (2026-10-29): ✅ 99.08 hard-mimic plan closed** (plan:
+`99.08_O11_destroy_hard_mimic.md`; ledger §6):
+L3 (OX destroys C) — M2 two-consecutive-destroys live PASS 19/0
+(`tests/parity/m2_cross_destroy.sh`, 2026-10-29: C golden `m2` +
+`m2/data` + `m2/other`; OX destroys BOTH (the B1 `empty_bpobj` repro),
+pool root survives; C re-imports, `zfs create/destroy m2/x` (the
+`empty_bpobj` landmine defused), `zpool destroy` rc=0, dmesg clean) +
+L3x clone-destroy live PASS 22/0 (`tests/parity/l3x_clone_destroy.sh`,
+2026-10-28). P3.1 refuse-never-corrupt gate (`MutateGate` at A→B open;
+mutating verbs refuse unmodeled state with C's "not supported" class;
+three gate tests green). P3.2 space-map invariant
+(`destroy_free_sync_keeps_space_maps_c_replayable`: C delta-log
+semantics — SM_FREE replay ok, `smp_alloc` consistent, ALLOC runs
+sorted + disjoint, no FREE entries in the body). Root cause fixed +
+audited: durable-root staleness after the in-place C-view splice
+(`sync_c_view_in_place` — `mos_dirty` on MOS dnode-record change; all
+production sites already compliant). Suites: `oxidefs-zfs` 1286/1286;
+release CLI rebuilt (`opool`, `ofs`).
+
 - **C path:** `dsl_pool_destroy` (`dsl_pool.c`): datasets destroyed, MOS
   freed, labels/vdev state.
 - **Layers:** L2 (C tears down an OX pool — full teardown path), L3.
