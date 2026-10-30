@@ -280,17 +280,24 @@
     **STATE CHANGE (live, 2026-10-30, `--vdev=all --dangerous-ox2z`):** the
     WEDGE did not reproduce — all 5 oxide-built pools imported rc 0 with the
     dataset visible (no K8a), dmesg clean, no D-state residue; the failure
-    moved to the content read-back (empty md5) — but confounded: all 5 ox
-    cells had already tripped `oxide-clone-destroy-broke-live-read`, so the
-    ox2z rows cannot be scored until that gap is fixed (see the lifecycle
-    README state-change note).
+    moved to the content read-back (empty md5) — confounded: all 5 ox cells
+    had already tripped `oxide-clone-destroy-broke-live-read`. **Confound
+    RESOLVED (2026-10-30):** the clone-destroy gap is fixed (last-reference
+    gate in `free_data_objset_blocks`), the ox cells now export with the live
+    state intact (all 5 vdev types), and the ox2z rows are scorable — a clean
+    `--dangerous-ox2z` full run is still pending; the direction stays OFF by
+    default (the WEDGE/K8a hazard records stand).
   - **OxideFS gaps (recorded, not failures).** no `chmod`/`utime` verbs
-    (exercised + asserted on the zfs side); a live-dataset read fails after
-    `destroy_clone` + `destroy_snapshot_s2` (`oxide-clone-destroy-broke-live-read`,
-    recorded via `lc_gap_set`; the zfs cell is green); raidz scrub neither detects nor
+    (exercised + asserted on the zfs side); raidz scrub neither detects nor
     repairs a corrupted leg (mirror repair is green, p07); `opool add` on a
     raidz pool returns rc 0 but leaves the pool unopenable (mirror add is
-    green, p08). Safety: C calls are `timeout`-bounded + dmesg-guarded; a
+    green, p08). ✅ RESOLVED (2026-10-30): `oxide-clone-destroy-broke-live-read`
+    (the live-dataset read failure after `destroy_clone`) — root-caused to
+    the **shared** data objset's dnode records (the C-view slots) + structural
+    blocks being freed when a non-last reference was destroyed; fixed with the
+    last-reference gate in `free_data_objset_blocks` (dsl/pool/destroy.rs,
+    C objset-refcount semantics); the `lc_gap_set` guard in `lifecycle_ops.sh`
+    remains as a regression tripwire. Safety: C calls are `timeout`-bounded + dmesg-guarded; a
     wedged/failed cell's image set is poisoned (never re-imported); NEVER
     `opool destroy` on formatted SPA datasets (metaslab-reclaim panic) —
     teardown = `rm -rf $OFS_ROOT`; the `l2gbar` control pool is never

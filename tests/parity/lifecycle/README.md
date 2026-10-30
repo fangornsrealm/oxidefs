@@ -225,19 +225,48 @@ byte-exact). The attr-numbering-translation, layout-0-fallback, and
 "earlier read corrupts" theories were all **disproved** — do not chase
 them (see `96_PLAN_P0_8_sa.md` §4).
 
-### OxideFS ops gap: `oxide-clone-destroy-broke-live-read` (recorded, not failures)
+### OxideFS ops gap: `oxide-clone-destroy-broke-live-read` — ✅ RESOLVED (2026-10-30): root-caused, fixed, verified
 
-After `destroy_clone` + `destroy_snapshot_s2` on an **oxide-built**
-pool, reading the **live** dataset's `d1/file_a.txt` fails on the
-OxideFS side ("no such file or directory"; live probe 2026-10-30) — a
-clone/destroy data-integrity defect. The zfs cell is green (the file
-survives — asserted, the green bar). Recorded via `lc_gap_set`: the ox
-cell is gap-compromised (remaining ops skipped, not a hard FAIL); the
-row flips to PASS when oxide's clone-destroy no longer breaks the live
-dataset. **This is now the blocking gap**: as of the 2026-10-30
-`--vdev=all --dangerous-ox2z` run it fires on **all 5 ox cells**
-(single/mirror/raidz1/2/3), which also confounds every ox2z interop row
-(see the state-change note in the ox2z section below).
+After `destroy_clone` on an **oxide-built** pool, reading the **live**
+dataset's `d1/file_a.txt` failed on the OxideFS side ("no such file or
+directory"), the head's root dir rendered empty, and a C `zpool import` of
+the same images failed `zfs mount` ("Invalid exchange") — a clone/destroy
+data-integrity defect that corrupted the **origin/head** dataset's on-disk
+state (it fired on all 5 ox vdev cells in the `--dangerous-ox2z` run,
+confounding the ox2z rows).
+
+**Root cause (live instrumentation + env-gated bisection on HEAD):** the
+head, its snapshot, and its clone **share ONE data objset** (byte-identical
+`ds_bp` — C's model: one dnode array, one set of objects, one root per head
++ snaps + clones). `free_data_objset_blocks(dsobj)` (dsl/pool/destroy.rs)
+treated that objset as the destroyed dataset's own and freed the **shared**
+dnode records — zeroing the C-view slots the surviving head/snapshot still
+referenced — plus the shared structural blocks. The birth gate was
+exonerated (it kept all shared data blocks); bisect showed skipping the
+whole data-objset free fixes the repro while skipping only the structural
+free does not — the record/dnode free is the corrupting step.
+
+**Fix:** a **last-reference gate** in `free_data_objset_blocks` (after the
+`root_bp.is_hole()` early-return): free the data objset only when the
+destroyed dataset is the **last live** dataset sharing that `ds_bp` (C
+objset-refcount drop semantics). A clone or snapshot, or the head while
+clones/snapshots remain, shares the objset with a survivor and skips the
+free; the actual last reference (whichever dataset it is, in whatever
+destroy order) still frees everything — no leak, no double-free. The
+`free_dataset_new` step-7 registry cleanup is keyed by `dsobj`, so it drops
+only the destroyed dataset's entries and leaves the survivor's
+`sb.objsets` / `c_views` / `data_offs` entries intact.
+
+**Verified (2026-10-30, this fix):** variant bisect A (snap → clone →
+destroy clone), B (snap → snap → destroy snap), C (the suite sequence) all
+green on **both** backends (oxide read md5-exact + C import/mount/read-back
+md5-exact); `--vdev=single` fully GREEN incl. `state-parity`; `--vdev=all`
+green on every cell except the independent documented gaps
+(`oxide-raidz-scrub-no-repair` on the raidz ox cells,
+`oxide-import-multi-top-vdevs` on the redundant zfs interop rows);
+`cargo test -p oxidefs-zfs --lib` 1287/1287. The `lc_gap_set` guard in
+`lifecycle_ops.sh` (`destroy_clone`'s live-read check) remains as a
+regression tripwire.
 
 ### OxideFS → OpenZFS: 🔴 HAZARD (kernel wedge) + K8a — OFF by default
 
@@ -253,7 +282,11 @@ dataset. **This is now the blocking gap**: as of the 2026-10-30
 > empty read-back is consistent with the clone-destroy on-disk corruption
 > rather than an ox2z interop defect. **The ox2z rows cannot be scored
 > until the clone-destroy gap is fixed** (or a no-clone-destroy variant is
-> run). The WEDGE/K8a records below stand as the historical evidence; the
+> run). **Confound RESOLVED (2026-10-30):** the clone-destroy gap is fixed
+> (see the RESOLVED section above) — all 5 ox cells now pass their op
+> passes and `export_pool` with the live state intact, so the ox2z rows
+> are scorable; a clean `--dangerous-ox2z` full run is still pending.
+> The WEDGE/K8a records below stand as the historical evidence; the
 > direction remains OFF by default until a clean ox2z PASS exists.
 
 The inverse direction is **not safe to run by default**:

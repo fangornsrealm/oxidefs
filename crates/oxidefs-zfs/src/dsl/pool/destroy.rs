@@ -481,6 +481,21 @@ impl DslPool {
         if root_bp.is_hole() {
             return Ok(());
         }
+        // **Last-reference gate (C objset refcounting).** A dataset's data
+        // objset is shared with its head / snapshots / clones — they all
+        // carry the same `ds_bp`, so the shared dnode records and structural
+        // blocks belong to every survivor too. C frees them only when the
+        // LAST live dataset referencing the objset is destroyed; freeing
+        // them for a clone or snapshot (or a head with survivors) corrupts
+        // the sharing dataset (`oxide-clone-destroy-broke-live-read`).
+        let my_bp = root_bp.to_raw();
+        let last_ref = !self
+            .datasets
+            .values()
+            .any(|o| o.dsobj != dsobj && o.ds.ds_bp == my_bp);
+        if !last_ref {
+            return Ok(());
+        }
         // 1) Each object's data blocks (the full bptree, child-before-parent
         //    order is irrelevant — the frees are allocator bookkeeping only,
         //    the durable step is the space-map pass at the next sync). The

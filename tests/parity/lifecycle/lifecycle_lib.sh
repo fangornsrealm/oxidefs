@@ -348,8 +348,8 @@ lc_compare_fp() {
             sb="$(printf '%s\n' "$sb" | grep -v "^${excl}|" | LC_ALL=C sort)"
         fi
         if [ "$s" = "TREE" ] && [ -n "$pool_a" ] && [ -n "$pool_b" ]; then
-            sa="$(printf '%s\n' "$sa" | sed -E "s/^${pool_a}(\||$)/__POOL__\1/")"
-            sb="$(printf '%s\n' "$sb" | sed -E "s/^${pool_b}(\||$)/__POOL__\1/")"
+            sa="$(printf '%s\n' "$sa" | sed -E "s/^${pool_a}([/|])/__POOL__\1/; s/^${pool_a}$/__POOL__/")"
+            sb="$(printf '%s\n' "$sb" | sed -E "s/^${pool_b}([/|])/__POOL__\1/; s/^${pool_b}$/__POOL__/")"
         fi
         if [ "$s" = "FILES" ] && [ "${LC_FILES_NOV:-0}" = 1 ]; then
             sa="$(printf '%s\n' "$sa" | awk -F'|' 'NF >= 4 {print $1 "|" $2 "|" $4}')"

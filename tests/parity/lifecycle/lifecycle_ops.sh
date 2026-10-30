@@ -390,7 +390,7 @@ lc_op_attach_second_leg() {
         assert_rc 0 "$RC" "opool attach (single→mirror)"
         lc_opool status "$POOL"
         assert_rc 0 "$RC" "status after attach"
-        local n; n="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror[[:space:]]+ONLINE')"
+        local n; n="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror-[0-9]+[[:space:]]+ONLINE')"
         [ "$n" = 1 ] || fail "topology: expected exactly 1 top-level mirror, got [$n]: $OUT"
         ok "topology: single became a mirror"
         assert_contains "original leg still present" "${DEVS[0]}" "$OUT"
@@ -579,7 +579,7 @@ lc_op_add_same_layout_vdev() {
         assert_rc 0 "$RC" "status after add"
         local top
         if [ "$LC_VDEV" = mirror ]; then top=mirror; else top=raidz; fi
-        local cnt; cnt="$(printf '%s\n' "$OUT" | grep -cE "^[[:space:]]+${top}[0-9]*[[:space:]]+ONLINE")"
+        local cnt; cnt="$(printf '%s\n' "$OUT" | grep -cE "^[[:space:]]+${top}[0-9]*-[0-9]+[[:space:]]+ONLINE")"
         [ "$cnt" = 2 ] || fail "topology: expected 2 top-level $LC_VDEV vdevs, got [$cnt]: $OUT"
         ok "topology: two top-level $LC_VDEV vdevs (all legs ONLINE)"
         for d in "${legs[@]}"; do assert_contains "added leg $d in the config tree" "$d" "$OUT"; done
