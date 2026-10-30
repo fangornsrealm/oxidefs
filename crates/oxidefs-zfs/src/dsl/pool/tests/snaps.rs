@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: snapshots.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn snapshot_create_charges_head_and_links_the_chain() {
@@ -307,23 +307,53 @@ pub(super) fn new_layout_snapshot_roundtrip() {
 
     let s1 = pool.snapshot("a", "s1", TXG).expect("s1");
     let head = pool.dataset(head_dsobj).expect("a");
-    assert_eq!(head.prop_used(), DSL_DATASET_SPACE, "the head's charge");
-    assert_eq!(head.ds.ds_next_snap_obj, s1);
-    assert_eq!(head.ds.ds_num_children, 1);
+    let head_parent_dir = head.dd.dd_parent_obj;
+    // C-shape (dsl_dataset_snapshot_sync_impl): the head is untouched in
+    // `next` / `num_children` and advances only in `prev`; the snapshot
+    // shares the head's dir and links `next` back at the head.
+    assert_eq!(head.prop_used(), 0, "C-shape: no charge to the head");
+    assert_eq!(
+        head.ds.ds_next_snap_obj, 0,
+        "C-shape: the head's next stays 0"
+    );
+    assert_eq!(
+        head.ds.ds_num_children, 0,
+        "C-shape: the head's nchild stays 0"
+    );
+    assert_eq!(
+        head.ds.ds_prev_snap_obj, s1,
+        "the head advances to the snap"
+    );
     let snap = pool.dataset(s1).expect("s1");
     assert_eq!(snap.name, "tank/a@s1");
     assert_eq!(
-        snap.dd.dd_parent_obj, head_dir,
-        "the head's dir is the parent"
+        snap.ds.ds_dir_obj, head_dir,
+        "the snapshot shares the head's dir"
     );
     assert_eq!(
-        snap.dd.dd_head_dataset_obj, s1,
-        "the snapshot's own dir head"
+        snap.ds.ds_next_snap_obj, head_dsobj,
+        "the snapshot links back at the head"
+    );
+    assert_eq!(
+        snap.ds.ds_num_children, 1,
+        "the head counts as the snapshot's child"
+    );
+    assert_eq!(
+        snap.ds.ds_snapnames_zapobj, 0,
+        "the snapshot owns no snap-name ZAP"
+    );
+    assert_eq!(
+        snap.dd.dd_parent_obj, head_parent_dir,
+        "snap.dd == head.dd (byte-identical, G7)"
+    );
+    assert_eq!(
+        snap.dd.dd_head_dataset_obj, head_dsobj,
+        "snap.dd == head.dd (the head's dir head)"
     );
     assert_eq!(pool.dataset_by_name("tank/a@s1").expect("@ name").dsobj, s1);
     assert!(
         pool.free_space() < free_after_a,
-        "the seven record objects allocate space"
+        "the record objects allocate space"
     );
 
     // `@`-name destroy routes through the snapshot path and converges
@@ -362,25 +392,50 @@ pub(super) fn new_layout_snapshot_chain_survives_reopen() {
     let (mut pool, _root) = new_layout_pool(mem.clone());
     pool.create_dataset("a", TXG).expect("a");
     let head_dsobj = pool.dataset_by_name("tank/a").expect("a").dsobj;
+    // The head `a` is a clone of the root's `$ORIGIN` — the oldest snapshot
+    // links back to it (the head's original `prev`), not to 0.
+    let origin = pool
+        .dataset_by_name("tank")
+        .expect("root")
+        .ds
+        .ds_prev_snap_obj;
     let s1 = pool.snapshot("a", "s1", TXG).expect("s1");
     let s2 = pool.snapshot("a", "s2", TXG).expect("s2");
     pool.sync(TXG).expect("sync");
-    // Precondition: newest-first chain — head -> s2 -> s1 -> tail.
+    // Precondition: the C-shape chain — head.prev -> s2 ->(prev) s1 ->(prev)
+    // tail, each snap's `next` pointing forward (s1 -> s2 -> head).
     let head = pool.dataset(head_dsobj).expect("a");
     assert_eq!(
-        head.ds.ds_next_snap_obj, s2,
-        "the head points at the newest"
+        head.ds.ds_next_snap_obj, 0,
+        "C-shape: the head's next stays 0"
     );
-    assert_eq!(head.ds.ds_num_children, 2, "two snapshots");
     assert_eq!(
-        pool.dataset(s2).expect("s2").ds.ds_next_snap_obj,
+        head.ds.ds_num_children, 0,
+        "C-shape: the head's nchild stays 0"
+    );
+    assert_eq!(
+        head.ds.ds_prev_snap_obj, s2,
+        "the head points at the newest (prev)"
+    );
+    assert_eq!(
+        pool.dataset(s2).expect("s2").ds.ds_prev_snap_obj,
         s1,
-        "the newest links to the older"
+        "the newest links to the older (prev)"
+    );
+    assert_eq!(
+        pool.dataset(s1).expect("s1").ds.ds_prev_snap_obj,
+        origin,
+        "the oldest links back to the origin (the head's original prev)"
     );
     assert_eq!(
         pool.dataset(s1).expect("s1").ds.ds_next_snap_obj,
-        0,
-        "the oldest is the tail"
+        s2,
+        "the oldest links forward to the newer"
+    );
+    assert_eq!(
+        pool.dataset(s2).expect("s2").ds.ds_next_snap_obj,
+        head_dsobj,
+        "the newest links forward to the head"
     );
 
     let root = pool.last_mos_root().expect("root");
@@ -403,19 +458,36 @@ pub(super) fn new_layout_snapshot_chain_survives_reopen() {
     // the durable record — the consequence-2 regression this guards).
     let head2 = pool2.dataset(head_dsobj).expect("a");
     assert_eq!(
-        head2.ds.ds_next_snap_obj, s2,
+        head2.ds.ds_next_snap_obj, 0,
+        "C-shape: the head's next stays 0 (survives)"
+    );
+    assert_eq!(
+        head2.ds.ds_num_children, 0,
+        "C-shape: the head's nchild stays 0 (survives)"
+    );
+    assert_eq!(
+        head2.ds.ds_prev_snap_obj, s2,
         "the head's newest link survives"
     );
-    assert_eq!(head2.ds.ds_num_children, 2, "the child count survives");
     assert_eq!(
-        pool2.dataset(s2).expect("s2").ds.ds_next_snap_obj,
+        pool2.dataset(s2).expect("s2").ds.ds_prev_snap_obj,
         s1,
-        "the newest still links to the older"
+        "the newest still links to the older (prev)"
+    );
+    assert_eq!(
+        pool2.dataset(s1).expect("s1").ds.ds_prev_snap_obj,
+        origin,
+        "the oldest still links back to the origin"
     );
     assert_eq!(
         pool2.dataset(s1).expect("s1").ds.ds_next_snap_obj,
-        0,
-        "the oldest is still the tail"
+        s2,
+        "the oldest still links forward to the newer"
+    );
+    assert_eq!(
+        pool2.dataset(s2).expect("s2").ds.ds_next_snap_obj,
+        head_dsobj,
+        "the newest still links forward to the head"
     );
 }
 

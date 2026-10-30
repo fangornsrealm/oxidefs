@@ -9,7 +9,7 @@ impl DslPool {
     /// `ds_next_clones_obj` / `dd_clones` ZAPs — instead of the **O13**
     /// `dd_clones` count (the sites: [`Self::snap_clone_count`],
     /// [`Self::destroy_clone_bookkeeping`], the create-side half of
-    /// [`Self::clone_dataset_new`] / [`Self::create_dataset_new`]).
+    /// [`Self::clone_dataset_new`]).
     ///
     /// A member of [`Self::origin_datasets`] (the `$ORIGIN` pair and the
     /// imported snapshots carrying a `ds_next_clones_obj` ZAP) always does.
@@ -106,6 +106,34 @@ impl DslPool {
             snap.dd.dd_clones = clones_zap;
         }
         Ok((next_clones_zap, clones_zap))
+    }
+
+    /// Propagate the origin snapshot's `dd_clones` (the clones-ZAP id) to
+    /// every other dataset that **shares its dir** (G7, shared-dir
+    /// clobbering): [`Self::write_dataset`] writes `dd` to the shared
+    /// `ds_dir_obj` from *either* record, so every sharer must hold a
+    /// byte-identical `dd`. [`Self::ensure_clone_bookkeeping_zaps`] sets
+    /// `dd.dd_clones` on the origin snapshot only; its head (the usual
+    /// sharer) still carries the old value, and a later
+    /// `write_dataset(head)` would clobber the shared dir's `dd_clones`.
+    /// C's `zfs destroy` of the clone then trips the unguarded
+    /// `VERIFY0(zap_remove_int(P_dir->dd_clones, obj))` (dsl_destroy.c:
+    /// 1096-1098) — a kernel PANIC (the D9 site). Called after
+    /// [`Self::ensure_clone_bookkeeping_zaps`] + the `ds_num_children` bump,
+    /// before `write_dataset` persists the (now-synced) origin.
+    pub(super) fn sync_shared_dir_clones(&mut self, origin_dsobj: u64) {
+        let (dir, dd_clones) = match self.datasets.get(&origin_dsobj) {
+            Some(d) => (d.ds.ds_dir_obj, d.dd.dd_clones),
+            None => return,
+        };
+        if dir == 0 {
+            return;
+        }
+        for d in self.datasets.values_mut() {
+            if d.dsobj != origin_dsobj && d.ds.ds_dir_obj == dir {
+                d.dd.dd_clones = dd_clones;
+            }
+        }
     }
 
     /// Count the live clones of an origin snapshot (protocol-dispatched —
@@ -214,14 +242,14 @@ impl DslPool {
     ) -> OxideResult<()> {
         // Capture the snap's identity + the chain links before any `mut self`
         // I/O (NLL: don't hold the `datasets` borrow).
-        let (snap_name, snap_dsobj, next_snap_obj, prev_snap_obj, prev_snap_txg) = {
+        let (snap_name, snap_dsobj, snap_next, snap_prev, snap_prev_txg) = {
             let head = self
                 .datasets
                 .get(&head_dsobj)
                 .ok_or(Error::DatasetNotFound)?;
             let snap_dsobj = head.snap_lookup(tag).ok_or(Error::DatasetNotFound)?;
             let snap_name = format!("{}@{}", head.name, tag);
-            let (next_snap_obj, prev_snap_obj, prev_snap_txg) = self
+            let (snap_next, snap_prev, snap_prev_txg) = self
                 .datasets
                 .get(&snap_dsobj)
                 .map(|s| {
@@ -232,13 +260,7 @@ impl DslPool {
                     )
                 })
                 .unwrap_or((0, 0, 0));
-            (
-                snap_name,
-                snap_dsobj,
-                next_snap_obj,
-                prev_snap_obj,
-                prev_snap_txg,
-            )
+            (snap_name, snap_dsobj, snap_next, snap_prev, snap_prev_txg)
         };
         // The record reclaim (layout-dispatched, child before parent).
         if self.layout == DslLayout::New {
@@ -257,46 +279,98 @@ impl DslPool {
             // `free_snapshot_new`.
             self.mos_dirty = true;
         }
-        // The head: unchain + the charge-back (C `dsl_dataset_destroy_snap_sync`
-        // prev/next rewiring + dir-undirty). The OX chain is newest-first via
-        // `ds_next_snap_obj`, so the head's `ds_next_snap_obj` (when it
-        // pointed at the freed record) and every surviving link into it skip
-        // to the record's successor.
-        {
-            let head = self
-                .datasets
-                .get_mut(&head_dsobj)
-                .ok_or(Error::DatasetNotFound)?;
-            head.ds.ds_num_children = head.ds.ds_num_children.saturating_sub(1);
-            if head.ds.ds_next_snap_obj == snap_dsobj {
-                head.ds.ds_next_snap_obj = next_snap_obj;
-            }
-            // G5 (C `dsl_destroy.c:465-467`): the C-convention two-way chain
-            // also rewires the head's `ds_prev_snap_obj` (its newest-snap
-            // link) — for a head's only snap this clears it to the snap's own
-            // (older) link (0). Mutually exclusive with the OX
-            // `ds_next_snap_obj` guard above (the C-shape head's
-            // `ds_next_snap_obj` is 0).
-            if head.ds.ds_prev_snap_obj == snap_dsobj {
-                head.ds.ds_prev_snap_obj = prev_snap_obj;
-                head.ds.ds_prev_snap_txg = prev_snap_txg;
-            }
-            let _ = head.snapnames.remove(tag);
-        }
-        let survivors: Vec<u64> = self
-            .dataset(head_dsobj)
-            .map(|h| h.snapnames.values().copied().collect())
-            .unwrap_or_default();
-        for survivor in survivors {
-            if let Some(snap) = self.datasets.get_mut(&survivor) {
-                if snap.ds.ds_next_snap_obj == snap_dsobj {
-                    snap.ds.ds_next_snap_obj = next_snap_obj;
-                    self.write_dataset(survivor, txg)?;
+
+        if self.layout == DslLayout::New {
+            // -- NEW layout: the C `dsl_destroy_snapshot_sync_impl` unchain
+            //    (dsl_destroy.c:369-398) — operate on the snapshot's own
+            //    chain links (`prev` / `next`), not the head's (the C head's
+            //    `ds_next_snap_obj` is 0).
+            //
+            // P = the snapshot's prev (the older snapshot). Invert the
+            // create-time prev-swap (dsl_dataset.c:1796-1814): `P.next ==
+            // snap` → `P.next = snap.next`; else if `P.nextcl != 0` → remove
+            // `snap` from `P.nextcl` and add `snap.next`. Count-neutral.
+            if snap_prev != 0 {
+                let (p_next, p_nextcl) = self
+                    .datasets
+                    .get(&snap_prev)
+                    .map(|p| (p.ds.ds_next_snap_obj, p.ds.ds_next_clones_obj))
+                    .unwrap_or((0, 0));
+                if p_next == snap_dsobj {
+                    if let Some(p) = self.datasets.get_mut(&snap_prev) {
+                        p.ds.ds_next_snap_obj = snap_next;
+                    }
+                    self.write_dataset(snap_prev, txg)?;
+                } else if p_nextcl != 0 {
+                    self.with_zap(txg, p_nextcl, |zap, io| {
+                        match zap.remove(&zap_map_key(snap_dsobj), io) {
+                            Ok(()) | Err(Error::NotFound) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    })?;
+                    if snap_next != 0 {
+                        self.with_zap(txg, p_nextcl, |zap, io| {
+                            zap.add(&zap_map_key(snap_next), snap_next, io)
+                        })?;
+                    }
                 }
             }
+            // N = the snapshot's next (the newer dataset, usually the head):
+            // `N.prev = snap.prev`, `N.prevtxg = snap.prevtxg` (C
+            // dsl_destroy.c:412-421).
+            if snap_next != 0 {
+                if let Some(n) = self.datasets.get_mut(&snap_next) {
+                    n.ds.ds_prev_snap_obj = snap_prev;
+                    n.ds.ds_prev_snap_txg = snap_prev_txg;
+                }
+                self.write_dataset(snap_next, txg)?;
+            }
+            // The head's snap-name entry (C `dsl_dataset_snap_remove`,
+            // dsl_destroy.c:530-535) + the charge-back (layout-gated to the
+            // pool's dirty space; the head's `dd` is untouched).
+            if let Some(head) = self.datasets.get_mut(&head_dsobj) {
+                let _ = head.snapnames.remove(tag);
+            }
+            self.snapshot_unduse_space(head_dsobj, DSL_DATASET_SPACE);
+        } else {
+            // -- OLD layout: the OX newest-first unchain (via the head's
+            //    `ds_next_snap_obj`) + the charge-back.
+            {
+                let head = self
+                    .datasets
+                    .get_mut(&head_dsobj)
+                    .ok_or(Error::DatasetNotFound)?;
+                head.ds.ds_num_children = head.ds.ds_num_children.saturating_sub(1);
+                if head.ds.ds_next_snap_obj == snap_dsobj {
+                    head.ds.ds_next_snap_obj = snap_next;
+                }
+                // G5 (C `dsl_destroy.c:465-467`): the C-convention two-way
+                // chain also rewires the head's `ds_prev_snap_obj` (its
+                // newest-snap link) — for a head's only snap this clears it
+                // to the snap's own (older) link (0). Mutually exclusive with
+                // the OX `ds_next_snap_obj` guard above (the C-shape head's
+                // `ds_next_snap_obj` is 0).
+                if head.ds.ds_prev_snap_obj == snap_dsobj {
+                    head.ds.ds_prev_snap_obj = snap_prev;
+                    head.ds.ds_prev_snap_txg = snap_prev_txg;
+                }
+                let _ = head.snapnames.remove(tag);
+            }
+            let survivors: Vec<u64> = self
+                .dataset(head_dsobj)
+                .map(|h| h.snapnames.values().copied().collect())
+                .unwrap_or_default();
+            for survivor in survivors {
+                if let Some(snap) = self.datasets.get_mut(&survivor) {
+                    if snap.ds.ds_next_snap_obj == snap_dsobj {
+                        snap.ds.ds_next_snap_obj = snap_next;
+                        self.write_dataset(survivor, txg)?;
+                    }
+                }
+            }
+            self.snapshot_unduse_space(head_dsobj, DSL_DATASET_SPACE);
+            self.write_dataset(head_dsobj, txg)?;
         }
-        self.snapshot_unduse_space(head_dsobj, DSL_DATASET_SPACE);
-        self.write_dataset(head_dsobj, txg)?;
         Ok(())
     }
 
@@ -374,7 +448,6 @@ impl DslPool {
                 &segment,
                 &snap_name,
                 snap_dsobj,
-                parent_dsobj,
                 parent_dir,
                 parent_childmap,
                 txg,
@@ -395,7 +468,6 @@ impl DslPool {
         segment: &str,
         snap_name: &str,
         snap_dsobj: u64,
-        parent_dsobj: u64,
         parent_dir: u64,
         parent_childmap: u64,
         txg: Txg,
@@ -556,15 +628,9 @@ impl DslPool {
         };
         clone.origin_name = snap_name.to_string();
         self.datasets.insert(dsobj, clone);
-        // C charges the clone's creation overhead to the pool root; the MVP
-        // lands it on the direct parent's `usedchild` (symmetric with the
-        // `free_dataset` release).
-        self.charge_creation(parent_dsobj, 0, txg)?;
-
         // The origin snapshot gains a clone. Protocol-dispatched on
         // [`Self::clone_bookkeeping_is_d5`] (symmetric with
-        // [`Self::destroy_clone_bookkeeping`] and the D5 half of
-        // [`Self::create_dataset_new`], which this mirrors):
+        // [`Self::destroy_clone_bookkeeping`]):
         //
         // - **D5** (a C-parity origin): the `ds_num_children++` plus the
         //   clone's dsobj into BOTH the origin snap's `ds_next_clones_obj`
@@ -598,6 +664,11 @@ impl DslPool {
             if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
                 snap.ds.ds_num_children = snap.ds.ds_num_children.saturating_add(1);
             }
+            // G7: the origin's `dd.dd_clones` is now the clones-ZAP id, but
+            // the origin's head (its dir sharer) still holds the old value —
+            // sync every sharer so a later `write_dataset` of the head can't
+            // clobber the shared dir's `dd_clones` (the D9 `VERIFY0` site).
+            self.sync_shared_dir_clones(snap_dsobj);
         } else if let Some(snap) = self.datasets.get_mut(&snap_dsobj) {
             snap.dd.dd_clones = snap.dd.dd_clones.saturating_add(1);
         }

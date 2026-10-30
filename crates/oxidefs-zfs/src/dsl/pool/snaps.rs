@@ -86,11 +86,11 @@ impl DslPool {
         let snap_dsobj = if self.layout == DslLayout::New {
             self.snapshot_new(
                 &snap_name,
+                head_dsobj,
                 head_dir,
                 head_snapmap,
                 prev_snap_obj,
                 prev_snap_txg,
-                next_snap_obj,
                 txg,
             )?
         } else {
@@ -104,20 +104,28 @@ impl DslPool {
             )?
         };
 
-        // The head: the snap-name entry + the chain advance + the charge,
-        // persisted (C `dsl_dataset_snapshot_sync`'s dir-bump +
-        // `dsl_dataset_snap_add`).
+        // The head: the snap-name entry (the in-memory mirror of the ZAP
+        // entry `snapshot_new` wired) + the charge. The OLD layout also
+        // advances the head's chain (`ds_next_snap_obj` / `ds_num_children`);
+        // the NEW (C) layout keeps both at 0 — the snapshot's own
+        // `ds_next_snap_obj` points back at the head, and the head's
+        // `ds_prev_snap_obj` advances to the snapshot (done in
+        // `snapshot_new`).
         {
             let head = self
                 .datasets
                 .get_mut(&head_dsobj)
                 .expect("the head is still in the map");
-            head.ds.ds_next_snap_obj = snap_dsobj;
-            head.ds.ds_num_children += 1;
+            if self.layout != DslLayout::New {
+                head.ds.ds_next_snap_obj = snap_dsobj;
+                head.ds.ds_num_children += 1;
+            }
             head.snapnames.insert(tag, snap_dsobj);
         }
         self.snapshot_diduse_space(head_dsobj, DSL_DATASET_SPACE);
-        self.write_dataset(head_dsobj, txg)?;
+        if self.layout != DslLayout::New {
+            self.write_dataset(head_dsobj, txg)?;
+        }
         Ok(snap_dsobj)
     }
 
@@ -159,20 +167,36 @@ impl DslPool {
     }
 
     /// The NEW C-importable layout's snapshot record (C
-    /// `dsl_dataset_create_sync_dd` + `dsl_dataset_snapshot_sync`): the full
-    /// dir + dataset + ZAPs object set, the dir's head = the snapshot's own
-    /// dsobj (parent = the head's dir), and the `tag → dsobj` entry wired
-    /// into the head's `ds_snapnames_zapobj` (the commit point — the name
-    /// map the import walk and C `zfs list` read; the head dir's child map
-    /// holds child *datasets* only, never snapshots).
+    /// `dsl_dataset_snapshot_sync_impl`, dsl_dataset.c:1725-1888):
+    ///
+    /// - the snapshot **shares the head's dir** (`ds_dir_obj = head's
+    ///   dir`); it owns **no** dir / child-map / props / snap-name ZAP — the
+    ///   only new objects are the snapshot's dataset record and the head's
+    ///   **re-cloned** deadlist (C `dsl_deadlist_clone`) + its seed bpobj;
+    /// - the chain link is at the head's position: `prev = head's OLD prev`,
+    ///   `next = head`, `num_children = 1`, `snapnames_zapobj = 0`, and the
+    ///   **head's OLD deadlist** (the head is re-cloned below);
+    /// - the C **prev-swap** (dsl_dataset.c:1796-1814) rewires the head's
+    ///   old prev to point at the snapshot instead of the head;
+    /// - the head (the tail) advances: `prev = snap`, `prevtxg = crtxg`,
+    ///   `unique = 0`, `flags |= DS_FLAG_UNIQUE_ACCURATE`, `deadlist = NEW`
+    ///   (dsl_dataset.c:1880-1885); its `next` / `num_children` stay as-is;
+    /// - the `tag → dsobj` entry is wired into the head's
+    ///   `ds_snapnames_zapobj` (the commit point — the name map the import
+    ///   walk and C `zfs list` read).
+    ///
+    /// G7 (shared-dir clobbering): the snapshot's in-memory `dd` is a
+    /// **byte-identical copy of the head's** — `write_dataset` writes `dd`
+    /// to the shared `ds_dir_obj` from *either* record, so they must agree
+    /// or the dir's `dd` is corrupted.
     pub(super) fn snapshot_new(
         &mut self,
         snap_name: &str,
+        head_dsobj: u64,
         head_dir: u64,
         head_snapmap: u64,
         prev_snap_obj: u64,
         prev_snap_txg: u64,
-        next_snap_obj: u64,
         txg: Txg,
     ) -> OxideResult<u64> {
         if head_snapmap == 0 || head_dir == 0 {
@@ -182,64 +206,49 @@ impl DslPool {
             .rsplit_once('@')
             .map(|(_, t)| t)
             .unwrap_or(snap_name);
+        // C `dsl_dataset_snapshot_sync_impl` (dsl_dataset.c:1755-1758): the
+        // `$ORIGIN` snapshot is created at txg 1; every other snapshot at the
+        // current txg.
+        let crtxg = if tag == "$ORIGIN" { 1 } else { txg.to_u64() };
         let guid = self.next_guid();
         // C `dsl_dataset.c:1202-1204`: the snapshot's `ds_fsid_guid` /
         // `ds_guid` are independent (O4 D3) — same derivation as a head's.
         let fsid = fsid_from_guid(guid);
 
-        // Claim seven object ids and lay down the seven objects (child before
-        // parent, crash-consistent: the ZAPs + deadlist + seed bpobj +
-        // dataset before the child-map wiring below references the dir).
-        let (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj) = {
+        // Capture the head's current record (the snapshot copies several of
+        // its fields, and the shared-dir `dd` must stay byte-identical) +
+        // the head's old-prev chain links (the C prev-swap) before any
+        // `&mut self` I/O (NLL: don't hold the `datasets` borrow).
+        let (head_old_deadlist, head_flags, head_dd, prev_next, prev_nextcl) = {
+            let head = self
+                .datasets
+                .get(&head_dsobj)
+                .expect("the head is in the map");
+            let (prev_next, prev_nextcl) = self
+                .datasets
+                .get(&prev_snap_obj)
+                .map(|p| (p.ds.ds_next_snap_obj, p.ds.ds_next_clones_obj))
+                .unwrap_or((0, 0));
+            (
+                head.ds.ds_deadlist_obj,
+                head.ds.ds_flags,
+                head.dd,
+                prev_next,
+                prev_nextcl,
+            )
+        };
+
+        // Claim the snapshot's dsobj + the head's re-cloned deadlist ZAP +
+        // its seed bpobj (child before parent). No dir / child-map / props /
+        // snap-name ZAP — the snapshot shares the head's dir.
+        let (dsobj, deadlist, dl_bpobj) = {
             let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
-            let dir = mos.next_object();
             let dsobj = mos.next_object();
-            let childmap = mos.next_object();
-            let props = mos.next_object();
-            let snapmap = mos.next_object();
             let deadlist = mos.next_object();
             let dl_bpobj = mos.next_object();
 
-            // The dir (type 12, 256-byte bonus): the head = the snapshot's
-            // own dsobj, the parent = the head's dir, the child-map and
-            // props ZAPs.
-            mos.create_object(
-                dir,
-                MOS_BLOCKSIZE,
-                ot::DSL_DIR,
-                ot::DSL_DIR,
-                &dsl_dir_bonus(
-                    dsobj,
-                    head_dir,
-                    childmap,
-                    props,
-                    DD_FLAG_USED_BREAKDOWN,
-                    0,
-                    0,
-                ),
-                txg,
-                &self.exec,
-            )?;
-            // The empty ZAPs: child map (type 13), props (type 15), snap-name
-            // map (type 14) — each with a real ZAP type + a micro block 0.
-            for (zobj, ztype) in [
-                (childmap, ot::DSL_DIR_CHILD_MAP),
-                (props, ot::DSL_PROPS),
-                (snapmap, ot::DSL_DS_SNAP_MAP),
-            ] {
-                mos.create_object(zobj, MOS_BLOCKSIZE, ztype, ot::NONE, &[], txg, &self.exec)?;
-                mos.write(
-                    zobj,
-                    0,
-                    zap_block0(MOS_BLOCKSIZE),
-                    txg,
-                    &self.arc,
-                    &self.exec,
-                )?;
-            }
-            // The deadlist (type 50, 320-byte bonus + a micro-ZAP header
-            // block 0) — the MVP's empty deadlist; C `dsl_deadlist_clone` of
-            // the head's is the D5/K6 work.
+            // The head's re-cloned deadlist (type 50, 320-byte bonus + a
+            // micro-ZAP header block 0) — C `dsl_deadlist_clone`.
             mos.create_object(
                 deadlist,
                 MOS_BLOCKSIZE,
@@ -268,77 +277,118 @@ impl DslPool {
                 txg,
                 &self.exec,
             )?;
-            // The dataset (type 16, 320-byte bonus): the chain link at the
-            // head's position, `DS_FLAG_UNIQUE_ACCURATE` (not
-            // `DS_FLAG_INCONSISTENT`).
+            // The snapshot's dataset record (type 16, 320-byte bonus): the C
+            // `dsl_dataset_snapshot_sync_impl` shape — shares the head's dir,
+            // chains `next` back at the head, takes the head's OLD prev /
+            // deadlist, `num_children = 1`, no snap-name ZAP of its own.
+            // (`ds_referenced/compressed/uncompressed_bytes` are the head's
+            // for a faithful copy; all zero for the MVP's empty heads, which
+            // the helper's `zeroed()` tail already yields.)
             mos.create_object(
                 dsobj,
                 MOS_BLOCKSIZE,
                 ot::DSL_DATASET,
                 ot::DSL_DATASET,
                 &dsl_dataset_bonus(
-                    dir,
-                    prev_snap_obj,
-                    prev_snap_txg,
-                    next_snap_obj,
-                    0,
-                    snapmap,
-                    0,
-                    txg.to_u64(),
+                    head_dir,            // ds_dir_obj — the head's dir (SHARED)
+                    prev_snap_obj,       // ds_prev_snap_obj — the head's OLD prev
+                    prev_snap_txg,       // ds_prev_snap_txg
+                    head_dsobj,          // ds_next_snap_obj — the head
+                    0,                   // ds_next_clones_obj
+                    0,                   // ds_snapnames_zapobj — 0 (the snap has none)
+                    1,                   // ds_num_children
+                    crtxg,               // ds_creation_txg
                     self.creation_clock, // ds_creation_time (O4 D2)
-                    deadlist,
+                    head_old_deadlist,   // ds_deadlist_obj — the head's OLD deadlist
                     fsid,
                     guid,
-                    DS_FLAG_UNIQUE_ACCURATE,
+                    head_flags, // ds_flags — the head's (copied before its |= below)
                 ),
                 txg,
                 &self.exec,
             )?;
             self.sb = mos.close();
-            (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj)
+            (dsobj, deadlist, dl_bpobj)
         };
 
         // Wire `tag → snapshot dsobj` into the head's
         // `ds_snapnames_zapobj` (the commit point; C `zap_add` on the
-        // head's `ds_snapnames_zapobj` in `dsl_dataset_snapshot_sync` —
+        // head's `ds_snapnames_zapobj` in `dsl_dataset_snapshot_sync_impl` —
         // the entry `materialize_snaps` reads on re-import).
         self.with_zap(txg, head_snapmap, |zap, io| {
             zap.update(tag.as_bytes(), dsobj, io)
         })?;
-        // Seed the deadlist ZAP with the C `dsl_deadlist_add_key` entry
-        // (`mintxg 0 -> empty bpobj`), as `create_dataset_new` does.
+        // Seed the head's re-cloned deadlist with the C `dsl_deadlist_add_key`
+        // entry (`deadlist_key(0) → seed bpobj`), as `create_dataset_new` does.
         self.with_zap(txg, deadlist, |zap, io| {
             zap.update(&deadlist_key(0), dl_bpobj, io)
         })?;
 
-        // The in-memory record (C `dp_map`), mirroring the on-disk records.
+        // The C prev-swap (dsl_dataset.c:1796-1814), on P = the head's OLD
+        // prev: `P.next == head` → `P.next = snap`; else if `P.nextcl != 0` →
+        // remove `head` from `P.nextcl` and add `snap`. Count-neutral.
+        if prev_snap_obj != 0 {
+            if prev_next == head_dsobj {
+                if let Some(p) = self.datasets.get_mut(&prev_snap_obj) {
+                    p.ds.ds_next_snap_obj = dsobj;
+                }
+                self.write_dataset(prev_snap_obj, txg)?;
+            } else if prev_nextcl != 0 {
+                self.with_zap(txg, prev_nextcl, |zap, io| {
+                    match zap.remove(&zap_map_key(head_dsobj), io) {
+                        Ok(()) | Err(Error::NotFound) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                })?;
+                self.with_zap(txg, prev_nextcl, |zap, io| {
+                    zap.add(&zap_map_key(dsobj), dsobj, io)
+                })?;
+            }
+        }
+
+        // The head (the tail): `prev = snap`, `prevtxg = crtxg`, `unique = 0`,
+        // `flags |= DS_FLAG_UNIQUE_ACCURATE`, `deadlist = NEW` (C
+        // dsl_dataset.c:1880-1885). `next` / `num_children` stay as-is (0 for
+        // a fresh head; the C head never gains a `next` from a snapshot).
+        {
+            let head = self
+                .datasets
+                .get_mut(&head_dsobj)
+                .expect("the head is still in the map");
+            head.ds.ds_prev_snap_obj = dsobj;
+            head.ds.ds_prev_snap_txg = crtxg;
+            head.ds.ds_unique_bytes = 0;
+            head.ds.ds_flags |= DS_FLAG_UNIQUE_ACCURATE;
+            head.ds.ds_deadlist_obj = deadlist;
+        }
+
+        // The snapshot's in-memory record (C `dp_map`), mirroring the on-disk
+        // record. Its `dd` is a **byte-identical copy of the head's** (G7):
+        // the shared dir is written from either record, so they must agree.
         let mut snap =
             DslDataset::new(dsobj, snap_name.to_string(), self.creation_clock, txg, guid);
         snap.ds = DslDatasetPhys {
-            ds_dir_obj: dir,
+            ds_dir_obj: head_dir,
             ds_prev_snap_obj: prev_snap_obj,
             ds_prev_snap_txg: prev_snap_txg,
-            ds_next_snap_obj: next_snap_obj,
-            ds_snapnames_zapobj: snapmap,
+            ds_next_snap_obj: head_dsobj,
+            ds_num_children: 1,
             ds_creation_time: self.creation_clock, // O4 D2
-            ds_creation_txg: txg.to_u64(),
-            ds_deadlist_obj: deadlist,
+            ds_creation_txg: crtxg,
+            ds_deadlist_obj: head_old_deadlist,
             ds_fsid_guid: fsid, // O4 D3
             ds_guid: guid,
-            ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ds_flags: head_flags,
             ..DslDatasetPhys::zeroed()
         };
-        snap.dd = DslDirPhys {
-            dd_head_dataset_obj: dsobj,
-            dd_parent_obj: head_dir,
-            dd_child_dir_zapobj: childmap,
-            dd_props_zapobj: props,
-            dd_flags: DD_FLAG_USED_BREAKDOWN,
-            dd_used_bytes: DSL_DATASET_SPACE,
-            dd_used_breakdown: [DSL_DATASET_SPACE, 0, 0, 0, 0],
-            ..DslDirPhys::zeroed()
-        };
+        snap.dd = head_dd;
         self.datasets.insert(dsobj, snap);
+
+        // Persist the head (its new chain + deadlist) and the snapshot (its
+        // record + the shared dir). The shared dir is written from both, but
+        // they agree (G7), so the order is immaterial.
+        self.write_dataset(head_dsobj, txg)?;
+        self.write_dataset(dsobj, txg)?;
         // The dataset graph changed: the C-visible MOS must be re-packed
         // (dnode array) at the next sync (K4).
         self.mos_dirty = true;
@@ -613,22 +663,37 @@ impl DslPool {
     /// pool's dirty space. Not [`DslDataset::block_born`] — that would also
     /// bump the head's `referenced_bytes`, which a snapshot (all shared) does
     /// not.
+    ///
+    /// **Layout-gated:** the OLD (MVP) layout charges the head's dir
+    /// (`dd_used_bytes` + `dd_used_breakdown[DD_USED_SNAP]`) so the
+    /// OLD-layout pins (a fresh head's `prop_used == DSL_DATASET_SPACE` after
+    /// a snapshot) hold. The NEW C-parity layout charges **only** the pool's
+    /// `dirty_space` — C does not charge a snapshot's record onto the head's
+    /// dir (a head's `used` stays 0 for an empty head, which is the
+    /// C-destroyable `used == 0` invariant at dir-destroy); charging it here
+    /// would leave a non-zero `dd_used_bytes` the C `zfs destroy` refuses to
+    /// reconcile.
     pub(super) fn snapshot_diduse_space(&mut self, head_dsobj: u64, delta: u64) {
-        if let Some(head) = self.datasets.get_mut(&head_dsobj) {
-            head.dd.dd_used_bytes = head.dd.dd_used_bytes.saturating_add(delta);
-            head.dd.dd_used_breakdown[DD_USED_SNAP] =
-                head.dd.dd_used_breakdown[DD_USED_SNAP].saturating_add(delta);
+        if self.layout != DslLayout::New {
+            if let Some(head) = self.datasets.get_mut(&head_dsobj) {
+                head.dd.dd_used_bytes = head.dd.dd_used_bytes.saturating_add(delta);
+                head.dd.dd_used_breakdown[DD_USED_SNAP] =
+                    head.dd.dd_used_breakdown[DD_USED_SNAP].saturating_add(delta);
+            }
         }
         self.dirty_space = self.dirty_space.saturating_add(delta);
     }
 
     /// Cancel a [`Self::snapshot_diduse_space`] (the snapshot destroy path —
-    /// C `dsl_dataset_undirty_space` on the head's dir).
+    /// C `dsl_dataset_undirty_space` on the head's dir). Layout-gated to
+    /// mirror the charge (see the doc above).
     pub(super) fn snapshot_unduse_space(&mut self, head_dsobj: u64, delta: u64) {
-        if let Some(head) = self.datasets.get_mut(&head_dsobj) {
-            head.dd.dd_used_bytes = head.dd.dd_used_bytes.saturating_sub(delta);
-            head.dd.dd_used_breakdown[DD_USED_SNAP] =
-                head.dd.dd_used_breakdown[DD_USED_SNAP].saturating_sub(delta);
+        if self.layout != DslLayout::New {
+            if let Some(head) = self.datasets.get_mut(&head_dsobj) {
+                head.dd.dd_used_bytes = head.dd.dd_used_bytes.saturating_sub(delta);
+                head.dd.dd_used_breakdown[DD_USED_SNAP] =
+                    head.dd.dd_used_breakdown[DD_USED_SNAP].saturating_sub(delta);
+            }
         }
         self.dirty_space = self.dirty_space.saturating_sub(delta);
     }

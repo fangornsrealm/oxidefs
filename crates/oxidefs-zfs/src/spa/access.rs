@@ -134,4 +134,26 @@ impl Spa {
             defer,
         )
     }
+
+    /// Clone a snapshot into a new writable dataset (C `zfs clone` →
+    /// `dsl_dataset_create` + `dsl_clone`): the clone shares all blocks with
+    /// the origin (COW) — its record stamps `dd_origin_obj` = the snapshot.
+    /// At the current txg, from the composition root's time source (C
+    /// `gethrestime_sec()` at clone, dsl_dataset.c:1208 — O4 D2).
+    pub fn clone(
+        &mut self,
+        origin_snap: &str,
+        target: &str,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        self.dsl.clone_dataset(
+            origin_snap,
+            target,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
+    }
 }

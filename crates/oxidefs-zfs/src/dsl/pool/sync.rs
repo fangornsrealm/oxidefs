@@ -368,6 +368,36 @@ impl DslPool {
         Ok((added, wrote))
     }
 
+    /// Resolve the head that owns the data-objset `dsobj`'s `ds_bp` must
+    /// point at (C `dsl_dataset.c`): a **snapshot** points at its head
+    /// (`ds_next_snap_obj` — set only on a snapshot in the C-shape), and a
+    /// **clone** (a head of its own tree) points at its origin's head — so
+    /// the clone, its origin snapshot, and the origin head all share ONE
+    /// `ds_bp`. The walk stops at a head whose `dd_origin_obj` names the
+    /// pool's `$ORIGIN` origin snap: that is D5 bookkeeping (every OX-created
+    /// head carries `dd_origin_obj =` it, C `dsl_dataset.c:774`), not a clone
+    /// origin, so such a head owns its own fresh objset. (Following that
+    /// origin instead would sink the head into the `$ORIGIN` group and leave
+    /// its `ds_bp` a HOLE.)
+    fn objset_owner(&self, dsobj: u64) -> OxideResult<u64> {
+        let bound = self.datasets.len() + 1;
+        let mut cur = dsobj;
+        for _ in 0..bound {
+            let d = self.datasets.get(&cur).ok_or(Error::Corrupt)?;
+            if d.ds.ds_next_snap_obj != 0 {
+                cur = d.ds.ds_next_snap_obj;
+                continue;
+            }
+            let origin = d.dd.dd_origin_obj;
+            if origin != 0 && !self.origin_datasets.contains(&origin) {
+                cur = origin;
+                continue;
+            }
+            return Ok(cur);
+        }
+        Err(Error::Corrupt)
+    }
+
     /// The txg sync (C `dsl_pool_sync` → `dsl_pool_sync_done`): run the
     /// early queue, then the regular queue, each FIFO, each task's check
     /// phase before its sync phase. The batch is atomic: the first failure
@@ -429,16 +459,40 @@ impl DslPool {
         // origin's OX-written chain on `zfs create` and oops in
         // `dbuf_write` (`module/zfs/dbuf.c:5411`).
         if self.layout == DslLayout::New {
+            // C shares ONE data-objset per chain (C `dsl_dataset.c`: a
+            // snapshot copies its head's `ds_bp`, a clone copies its origin's;
+            // only a fresh head allocates one — C `dmu_objset_create`), so
+            // group the HOLE datasets by the head that owns their objset
+            // (`objset_owner`), wire that head to a single root, and point
+            // every member (snapshot / clone) at the same `bp`. The pool's
+            // `$ORIGIN` origin datasets stay HOLE (their owner is one of
+            // them — see [`Self::objset_owner`]).
             let holes: Vec<u64> = self
                 .datasets
                 .iter()
-                .filter(|(dsobj, ds)| {
-                    ds.ds.ds_bp == BlkPtrRaw::ZERO && !self.origin_datasets.contains(dsobj)
-                })
+                .filter(|(_, ds)| ds.ds.ds_bp == BlkPtrRaw::ZERO)
                 .map(|(dsobj, _)| *dsobj)
                 .collect();
+            let mut chains: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for dsobj in holes {
-                self.wire_dataset_data_root(dsobj, txg)?;
+                let head = self.objset_owner(dsobj)?;
+                chains.entry(head).or_default().push(dsobj);
+            }
+            for (head, members) in chains {
+                if self.origin_datasets.contains(&head) {
+                    continue;
+                }
+                let head_bp = self.datasets.get(&head).ok_or(Error::Corrupt)?.ds.ds_bp;
+                let bp = if head_bp == BlkPtrRaw::ZERO {
+                    self.wire_dataset_data_root(head, txg)?
+                } else {
+                    BlkPtr::from_raw(head_bp)
+                };
+                for member in members {
+                    if member != head {
+                        self.wire_dataset_bp(member, txg, bp)?;
+                    }
+                }
             }
             // K9 item 4 (B→A persistence) + item 3 (A→B import): the
             // C-model pool's space allocator lives only in the space-map

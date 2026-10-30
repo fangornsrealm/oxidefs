@@ -89,17 +89,13 @@ impl DslPool {
         let segment = segment.to_string();
         // The parent's dir + child map, captured before the `&mut self` I/O
         // below (NLL: don't hold the `datasets` borrow across the open→close).
-        let (parent_dsobj, parent_dir, parent_childmap) = {
+        let (parent_dir, parent_childmap) = {
             let parent = self
                 .datasets
                 .values()
                 .find(|d| d.name == parent_name)
                 .ok_or(Error::DatasetNotFound)?;
-            (
-                parent.dsobj,
-                parent.ds.ds_dir_obj,
-                parent.dd.dd_child_dir_zapobj,
-            )
+            (parent.ds.ds_dir_obj, parent.dd.dd_child_dir_zapobj)
         };
         if parent_dir == 0 || parent_childmap == 0 {
             return Err(Error::DatasetNotFound);
@@ -308,9 +304,6 @@ impl DslPool {
             ..DslDirPhys::zeroed()
         };
         self.datasets.insert(dsobj, ds);
-        // C charges the dataset-creation overhead to the pool root; the MVP
-        // lands it on the direct parent's `usedchild` (one `DSL_DATASET_SPACE`).
-        self.charge_creation(parent_dsobj, 0, txg)?;
         // The dataset graph changed: the C-visible MOS must be re-packed
         // (dnode array + the child's `ds_bp` wiring) at the next sync (K4).
         self.mos_dirty = true;

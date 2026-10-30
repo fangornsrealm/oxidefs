@@ -169,6 +169,30 @@ impl AnyPool {
         }
     }
 
+    /// Clone a snapshot into a new writable dataset (C `zfs clone
+    /// <head>@<tag> <target>`), then commit (see [`Self::commit`]). The
+    /// clone shares all blocks with the origin (COW) — the SPA backend needs
+    /// no separate vdev copy (the engine backend's one-vdev-per-ZPL model
+    /// rides on [`Pool::clone`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotSupported`] — the origin is not a `head@tag` snapshot;
+    /// - [`Error::AlreadyExists`] — the target exists;
+    /// - [`Error::DatasetNotFound`] — the origin snapshot, or the target's
+    ///   parent, does not exist;
+    /// - as in [`Self::snapshot`].
+    pub fn clone(&mut self, origin_snap: &str, target: &str) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.clone(origin_snap, target, Txg::MINIMUM),
+            Self::Spa(pool) => {
+                pool.spa
+                    .clone(origin_snap, target, &crate::spa_engine::RealTime)?;
+                self.commit()
+            }
+        }
+    }
+
     /// The `zfs list` rows for the pool (snapshots included when
     /// `include_snaps` — C `zfs list --snaps`).
     #[must_use]
@@ -303,7 +327,6 @@ pub enum AnyPool {
     /// A C-compatible SPA pool (`spa_pools.json`).
     Spa(SpaPool),
 }
-
 
 // ─────────────────────────────────────────────────────────────────────
 // `zfs list` rows

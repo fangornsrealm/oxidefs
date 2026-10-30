@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: clones + promote.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn clone_create_sets_origin_and_gates_snapshot_destroy() {
@@ -264,7 +264,11 @@ pub(super) fn new_layout_clone_and_promote_roundtrip() {
     assert_eq!(clone.prop_origin(), "tank/a@s1");
     assert_eq!(clone.dd.dd_origin_obj, snap_dsobj);
     assert_eq!(clone.prop_type(), "filesystem");
-    assert_eq!(pool.dataset(snap_dsobj).expect("snap").dd.dd_clones, 1);
+    assert_eq!(
+        pool.snap_clone_count(snap_dsobj, TXG).expect("clone count"),
+        1,
+        "D5: one clone ref in the clones ZAP"
+    );
 
     // The snapshot is EBUSY while cloned (the gate rides the NEW layout
     // record too).
@@ -285,5 +289,9 @@ pub(super) fn new_layout_clone_and_promote_roundtrip() {
         .expect("renamed snap");
     assert_eq!(new_snap.dsobj, snap_dsobj);
     assert_eq!(new_snap.name, "tank/a-clone@s1");
-    assert_eq!(new_snap.dd.dd_clones, 1);
+    assert_eq!(
+        pool.snap_clone_count(snap_dsobj, TXG).expect("clone count"),
+        1,
+        "D5: the clone ref survives promote"
+    );
 }

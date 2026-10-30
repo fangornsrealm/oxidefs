@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use oxidefs_core::dataset::{CloneInfo, SnapshotInfo};
-use oxidefs_core::{DatasetId, Error, Txg};
+use oxidefs_core::{DatasetId, Error};
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_CLONE};
 
 use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
@@ -28,7 +28,7 @@ pub fn run(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Resu
         }
         let origin_pool = origin.split('/').next().unwrap_or(origin);
         let root = oxidefs_server::engine::default_root();
-        let mut pool = match oxidefs_server::engine::Pool::open(&root, origin_pool, Txg::MINIMUM) {
+        let mut pool = match oxidefs_server::engine::AnyPool::open(&root, origin_pool) {
             Ok(p) => p,
             Err(_) => {
                 eprintln!("cannot open '{origin}': dataset does not exist");
@@ -56,7 +56,7 @@ pub fn run(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Resu
                 std::process::exit(1);
             }
         }
-        if let Err(e) = pool.clone(origin, clone, Txg::MINIMUM) {
+        if let Err(e) = pool.clone(origin, clone) {
             let msg = match e {
                 Error::AlreadyExists => format!("cannot create '{clone}': dataset already exists"),
                 Error::DatasetNotFound | Error::NotFound => {

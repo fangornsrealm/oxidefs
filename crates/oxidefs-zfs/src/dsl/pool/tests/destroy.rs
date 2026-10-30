@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: dataset destruction + C-parity clone bookkeeping.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// D5 (O10): C-parity clone bookkeeping against the pool's origin
 /// snapshot — the create adds the clone's dsobj to **both** the origin
@@ -740,6 +740,13 @@ pub(super) fn ox_shape_last_clone_destroy_reclaims_parked_snapshot() {
             head.dd.dd_props_zapobj,
         )
     };
+    // The head's (re-cloned at snapshot create) deadlist — distinct from the
+    // snap's (the head's OLD deadlist).
+    let head_deadlist = pool
+        .dataset(head_dsobj)
+        .expect("the head")
+        .ds
+        .ds_deadlist_obj;
 
     // Park the cloned snapshot (G1: defer + a live clone).
     pool.destroy_snaps("tank/data", vec!["s1".to_string()], TXG, true)
@@ -764,28 +771,32 @@ pub(super) fn ox_shape_last_clone_destroy_reclaims_parked_snapshot() {
         !mos.objects.contains_key(&snap_dsobj),
         "the snap's ds record is freed"
     );
-    // The snap's own objects are freed (OX-shape owns its dir).
+    // C-shape (G4: `shared_dir` is true): the snap SHARES the head's dir,
+    // so the dir / child map / props belong to the head and **survive**;
+    // only the snap's own ds record (freed above) + its deadlist (the
+    // head's OLD deadlist) are freed.
     for obj in [
-        snap_objs.0,
-        snap_objs.1,
-        snap_objs.2,
-        snap_objs.3,
-        snap_objs.4,
+        snap_objs.0, // == head's dir (shared)
+        snap_objs.1, // == head's child map (shared)
+        snap_objs.2, // == head's props (shared)
     ] {
         if obj != 0 {
             assert!(
-                !mos.objects.contains_key(&obj),
-                "the snap object {obj} is freed"
+                mos.objects.contains_key(&obj),
+                "the shared dir object {obj} survives (it is the head's)"
             );
         }
     }
-    // The head's dir / child map / props survive.
-    for obj in [head_objs.0, head_objs.1, head_objs.2] {
-        assert!(
-            mos.objects.contains_key(&obj),
-            "the head object {obj} survives"
-        );
-    }
+    // The snap's deadlist (the head's OLD deadlist) is freed; the head's
+    // NEW deadlist survives.
+    assert!(
+        !mos.objects.contains_key(&snap_objs.4),
+        "the snap's deadlist (the head's OLD deadlist) is freed"
+    );
+    assert!(
+        mos.objects.contains_key(&head_deadlist),
+        "the head's (re-cloned) deadlist survives"
+    );
     // The head unwires + loses the snapname.
     let head = pool.dataset(head_dsobj).expect("the head survives");
     assert!(
@@ -815,9 +826,9 @@ pub(super) fn ox_shape_two_clones_first_keeps_parked_second_reclaims() {
     let c1 = pool.dataset_by_name("tank/c1").expect("c1").dsobj;
     let c2 = pool.dataset_by_name("tank/c2").expect("c2").dsobj;
     assert_eq!(
-        pool.dataset(snap_dsobj).expect("the snap").dd.dd_clones,
+        pool.snap_clone_count(snap_dsobj, TXG).expect("clone count"),
         2,
-        "two clone refs"
+        "D5: two clone refs in the clones ZAP"
     );
 
     // Park the cloned snapshot (G1).
@@ -840,9 +851,9 @@ pub(super) fn ox_shape_two_clones_first_keeps_parked_second_reclaims() {
         "the snap survives the first clone's destroy"
     );
     assert_eq!(
-        pool.dataset(snap_dsobj).expect("the snap").dd.dd_clones,
+        pool.snap_clone_count(snap_dsobj, TXG).expect("clone count"),
         1,
-        "one clone ref remains"
+        "D5: one clone ref remains"
     );
 
     // Second (last) clone's destroy: the rmorigin reclaims the parked snap.
@@ -1247,8 +1258,8 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
     };
     let feat_write = {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
-        let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)
-            .expect("the pool dir");
+        let mut zap =
+            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         let fw = zap
             .lookup(b"features_for_write", &io)
             .expect("the `features_for_write` key");
@@ -1257,8 +1268,8 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
     };
     {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
-        let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)
-            .expect("the pool dir");
+        let mut zap =
+            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         zap.update(b"empty_bpobj", n, &io)
             .expect("wire `empty_bpobj -> N`");
         pool1.sb = zap.close();
@@ -1278,8 +1289,7 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
             .ds
             .ds_deadlist_obj;
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
-        let mut zap =
-            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
+        let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
         zap.update(&deadlist_key(0), n, &io)
             .expect("seed the deadlist at the shared bpobj");
         pool1.sb = zap.close();
@@ -1441,8 +1451,7 @@ pub(super) fn c_origin_destroy_frees_the_deadlist_bpobj() {
     };
     {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
-        let mut zap =
-            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
+        let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
         zap.update(&deadlist_key(0), n, &io)
             .expect("seed the deadlist at the plain bpobj");
         pool1.sb = zap.close();
@@ -1595,8 +1604,8 @@ pub(super) fn c_origin_destroy_frees_the_head_errlog() {
         zap.update(&key, per_ds_last, &io)
             .expect("wire the last per-ds errlog");
         pool1.sb = zap.close();
-        let mut dir = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)
-            .expect("the pool dir");
+        let mut dir =
+            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         dir.update(b"errlog_scrub", scrub, &io)
             .expect("wire `errlog_scrub`");
         dir.update(b"errlog_last", last, &io)
@@ -1659,8 +1668,7 @@ pub(super) fn c_origin_destroy_frees_the_head_errlog() {
     {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
         for top in [scrub, last] {
-            let mut zap =
-                Zap::open(pool.sb.clone(), MOS_OBJSET_ID, top, &io).expect("the top ZAP");
+            let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, top, &io).expect("the top ZAP");
             assert!(
                 zap.lookup(&key, &io).is_err(),
                 "the `{top}` top ZAP's entry is removed"

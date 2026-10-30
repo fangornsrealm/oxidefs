@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: the sync engine + the A→B write path.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// O1 root cause: the pool's `$ORIGIN` origin datasets (the head + the
 /// origin snap) keep a HOLE `ds_bp` after the sync's K4 sweep — C's own
@@ -126,6 +126,65 @@ pub(super) fn reopen_then_sync_still_exempts_origin_datasets() {
         snap_rec.ds.ds_bp,
         BlkPtrRaw::ZERO,
         "after a reopen + sync, the origin snap's ds_bp stays a HOLE"
+    );
+}
+
+/// K5 ds_bp parity: the C model shares ONE data-objset across a head, its
+/// snapshots, and its clones (C `dsl_dataset.c`: a snapshot copies its
+/// head's `ds_bp`, a clone copies its origin's — only a fresh head allocates
+/// one, C `dmu_objset_create`). The K4 sweep must therefore point the
+/// snapshot and the clone at the **head's** `ds_bp` (a single root), not
+/// allocate a fresh objset per dataset: the pre-fix per-dataset wiring
+/// (each of `data`, `data@o`, `data/c` getting its own root) made C resolve
+/// three distinct objsets where it expects one. The head still takes a real
+/// root and the `$ORIGIN` exemption is independent of that.
+#[test]
+pub(super) fn sync_sweep_shares_one_objset_over_head_snap_clone() {
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    let (mut pool, _root) = new_layout_pool(mem.clone());
+
+    // The L2 bar's dataset graph: `data` + snapshot `data@o` + clone
+    // `data/c` (a clone of the snapshot — `dd_origin_obj` names a real,
+    // non-origin snapshot, so the clone joins the head's objset group).
+    pool.create_dataset("data", TXG).expect("create data");
+    pool.snapshot("data", "o", TXG).expect("snapshot data@o");
+    pool.clone_dataset("data@o", "data/c", TXG)
+        .expect("clone data/c");
+    let head = pool.dataset_by_name("tank/data").expect("data").dsobj;
+    let snap = pool.dataset_by_name("tank/data@o").expect("data@o").dsobj;
+    let clone = pool.dataset_by_name("tank/data/c").expect("data/c").dsobj;
+
+    pool.sync(TXG).expect("sync");
+
+    let head_bp = pool.dataset(head).expect("data").ds.ds_bp;
+    let snap_bp = pool.dataset(snap).expect("data@o").ds.ds_bp;
+    let clone_bp = pool.dataset(clone).expect("data/c").ds.ds_bp;
+
+    // All three carry a real `ds_bp` (a C `zfs list` / `dmu_objset_hold` on
+    // a HOLE aborts), and they are byte-identical (the shared objset root).
+    assert_ne!(head_bp, BlkPtrRaw::ZERO, "the head's ds_bp is wired (K4)");
+    assert_eq!(snap_bp, head_bp, "the snapshot shares the head's ds_bp");
+    assert_eq!(clone_bp, head_bp, "the clone shares the origin's ds_bp");
+
+    // The `$ORIGIN` head/snap stay HOLE (the O1 exemption is unaffected by
+    // the shared-objset wiring) — the head's own `dd_origin_obj` names that
+    // snap, so the walk must not sink the head into the `$ORIGIN` group.
+    let root_rec = pool.dataset(pool.root_dsobj()).expect("the root dataset");
+    let origin_snap = root_rec.ds.ds_prev_snap_obj;
+    let origin_head = pool
+        .dataset(origin_snap)
+        .expect("the origin snap")
+        .ds
+        .ds_next_snap_obj;
+    assert_eq!(
+        pool.dataset(origin_head).expect("origin head").ds.ds_bp,
+        BlkPtrRaw::ZERO,
+        "the $ORIGIN head's ds_bp stays a HOLE"
+    );
+    assert_eq!(
+        pool.dataset(origin_snap).expect("origin snap").ds.ds_bp,
+        BlkPtrRaw::ZERO,
+        "the origin snap's ds_bp stays a HOLE"
     );
 }
 
@@ -1131,8 +1190,8 @@ pub(super) fn sync_repacks_the_mos_root_fill_to_the_live_mos_object_count() {
         assert_eq!(leaf.level, 0, "leaf is a level-0 array block");
         assert_eq!(leaf.type_, ot::DNODE, "leaf block type == DMU_OT_DNODE");
         let raw_leaf = read_block(&mem, leaf.blk_dva[0].offset, leaf.psize as usize);
-        let bytes = lz4_decompress(&raw_leaf, SLOTS_PER_BLOCK * DNODE_MIN_SIZE)
-            .expect("leaf decompresses");
+        let bytes =
+            lz4_decompress(&raw_leaf, SLOTS_PER_BLOCK * DNODE_MIN_SIZE).expect("leaf decompresses");
         let live_in_leaf = (0..SLOTS_PER_BLOCK)
             .filter(|&slot| {
                 let rec = &bytes[slot * DNODE_MIN_SIZE..(slot + 1) * DNODE_MIN_SIZE];
