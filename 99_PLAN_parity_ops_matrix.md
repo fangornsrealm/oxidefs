@@ -277,6 +277,13 @@
     dataset was invisible (K8a). `--dangerous-ox2z` (`LC_OX2Z=1`) opts in:
     bounded, dmesg-guarded, image-poisoning; rows recorded WEDGE /
     EXPECTED-FAIL (flip to PASS when the gap closes).
+    **STATE CHANGE (live, 2026-10-30, `--vdev=all --dangerous-ox2z`):** the
+    WEDGE did not reproduce — all 5 oxide-built pools imported rc 0 with the
+    dataset visible (no K8a), dmesg clean, no D-state residue; the failure
+    moved to the content read-back (empty md5) — but confounded: all 5 ox
+    cells had already tripped `oxide-clone-destroy-broke-live-read`, so the
+    ox2z rows cannot be scored until that gap is fixed (see the lifecycle
+    README state-change note).
   - **OxideFS gaps (recorded, not failures).** no `chmod`/`utime` verbs
     (exercised + asserted on the zfs side); a live-dataset read fails after
     `destroy_clone` + `destroy_snapshot_s2` (`oxide-clone-destroy-broke-live-read`,

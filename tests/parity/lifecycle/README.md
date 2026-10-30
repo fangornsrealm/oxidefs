@@ -234,9 +234,27 @@ clone/destroy data-integrity defect. The zfs cell is green (the file
 survives — asserted, the green bar). Recorded via `lc_gap_set`: the ox
 cell is gap-compromised (remaining ops skipped, not a hard FAIL); the
 row flips to PASS when oxide's clone-destroy no longer breaks the live
-dataset.
+dataset. **This is now the blocking gap**: as of the 2026-10-30
+`--vdev=all --dangerous-ox2z` run it fires on **all 5 ox cells**
+(single/mirror/raidz1/2/3), which also confounds every ox2z interop row
+(see the state-change note in the ox2z section below).
 
 ### OxideFS → OpenZFS: 🔴 HAZARD (kernel wedge) + K8a — OFF by default
+
+> **STATE CHANGE (live, 2026-10-30, `--dangerous-ox2z` full run, all 5 vdev
+> types):** the WEDGE did **not** reproduce — every `zpool import` of an
+> oxide-built pool completed (rc 0, no timeout, dmesg clean, no D-state
+> procs after the run), and C **saw the dataset** each time (`zfs list -r`
+> OK — no K8a XFAIL). The failure moved to the **content read-back**: `md5`
+> of `d1/file_a.txt` came back **empty** on all 5 ox cells. **Confound:**
+> every one of those ox cells had already tripped
+> `oxide-clone-destroy-broke-live-read` at `destroy_clone` (oxide's own
+> live read was broken pre-interop, and `export_pool` was skipped), so the
+> empty read-back is consistent with the clone-destroy on-disk corruption
+> rather than an ox2z interop defect. **The ox2z rows cannot be scored
+> until the clone-destroy gap is fixed** (or a no-clone-destroy variant is
+> run). The WEDGE/K8a records below stand as the historical evidence; the
+> direction remains OFF by default until a clean ox2z PASS exists.
 
 The inverse direction is **not safe to run by default**:
 
