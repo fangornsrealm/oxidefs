@@ -1,4 +1,4 @@
-.PHONY: all build test analyze check-data golden verify gate-k1 parity-algs clean userspace-test userspace-replay
+.PHONY: all build test analyze check-data golden verify gate-k1 parity parity-algs parity-lifecycle clean userspace-test userspace-replay
 
 all: build test
 
@@ -135,6 +135,21 @@ parity-interop:
 #   make parity-algs
 parity-algs:
 	bash tests/parity/alg_matrix.sh
+
+# Full-lifecycle parity suite (tests/parity/lifecycle/): for every vdev
+# type (single / mirror / raidz1 / raidz2 / raidz3), TWO cells run the full
+# op registry — one built by OxideFS (opool/ofs), one by live OpenZFS — then
+# assert state parity (tree / file size+md5 / snapshots / topology) and the
+# zfs→OxideFS interop read-back (the green bar). The OxideFS→OpenZFS interop
+# is a documented C-kernel-wedge hazard and is OFF by default (recorded as a
+# SKIP); LC_OX2Z=1 (--dangerous-ox2z) opts in: bounded, dmesg-guarded,
+# image-poisoning. Root required for the zfs backend. See
+# tests/parity/lifecycle/README.md.
+#   make parity-lifecycle                 all 5 vdev types
+#   make parity-lifecycle LC_VDEV=mirror  one vdev type (single|mirror|raidz1|raidz2|raidz3)
+#   make parity-lifecycle LC_OX2Z=1       opt into the ox2z interop (wedge risk)
+parity-lifecycle:
+	bash tests/parity/lifecycle/lifecycle_run.sh $(if $(LC_VDEV),--vdev=$(LC_VDEV),) $(if $(LC_OX2Z),--dangerous-ox2z,)
 
 # Userspace-kernel unit tests (70_PLAN_userspace_kernel_unit_tests.md §7/§8):
 #   L0 (G1) — nvpair/core/ioctl/safe unit suites + ZfsCmd offset const-asserts

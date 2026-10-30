@@ -1,0 +1,303 @@
+# tests/parity/lifecycle — full-lifecycle parity suite
+
+The **full-lifecycle** parity suite for OxideFS ↔ live OpenZFS 2.4.4 (the
+Klaras/Delphix fork). Where the D/P/S/X harness (`../*.sh`) exercises
+*individual* ops, this suite runs **every supported operation, in order, on
+both backends**, over all five vdev types, then asserts that the two backends
+end in the **same state** — and that they can **read each other's pools**.
+
+## What it runs
+
+For each vdev type `single / mirror / raidz1 / raidz2 / raidz3`, TWO cells:
+
+- `lc_<vdev>_ox` — built by **OxideFS** (`opool` + `ofs`, userspace, no kernel)
+- `lc_<vdev>_zfs` — built by **live OpenZFS** (`zpool` + `zfs`, C kernel)
+
+Both run the **same op registry** (`lifecycle_ops.sh`, single source of truth),
+then the suite asserts:
+
+| row | what it asserts |
+|-----|-----------------|
+| `lifecycle` (per cell) | every op in the registry succeeds (or is a documented GAP) on that backend |
+| `state-parity-<vdev>` | the two cells' **final state is identical** — dataset tree, file inventory (size + md5), surviving snapshots, topology |
+| `interop-z2ox-<vdev>` | the **zfs-built pool is imported by OxideFS**, OxideFS reads the full state back, exports, and C re-imports + reads it (the L3x green bar) — a documented **GAP** on multi-top pools (`oxide-import-multi-top-vdevs`) |
+| `interop-ox2z-<vdev>` | the **oxide-built pool is imported by C** — a documented **kernel-wedge hazard**, OFF by default |
+
+Status vocabulary (recorded to `results/summary.tsv`):
+`PASS` / `FAIL` / `SKIP` / `EXPECTED-FAIL` / `WEDGE` / `GAP`
+(a `GAP` row = a documented OxideFS gap; the cell completed and the row
+flips to PASS when the gap is fixed).
+
+### The op registry (per vdev type)
+
+`lifecycle_ops.sh:lc_ops_for <vdev>` is the single source of truth. The shared
+data-plane sequence (every vdev type):
+
+```
+create_pool → create_dataset → mount → create_dirs → create_files
+→ rename_file → rename_dir → remove_file → remove_dir
+→ change_permissions → change_timestamps
+→ snapshot_s1 → clone → snapshot_s2 → destroy_clone → destroy_snapshot_s2
+→ umount → export_pool
+```
+
+then the **vdev-specific tail**:
+
+- `single`: `attach_second_leg` (the pool becomes a mirror) → `fingerprint`
+- `mirror` / `raidz*`: `corrupt_leg` → `import_pool` → `scrub_rebuild`
+  → `add_same_layout_vdev` → `fingerprint`
+
+The union is **24 ops**. `lifecycle_run.sh` mechanically diffs this union
+against the Rust `OP_STEPS` (between the `OP_STEPS-BEGIN` / `OP_STEPS-END`
+markers in `commands/ofs/tests/lifecycle_parity.rs`) — the two registries
+cannot silently drift.
+
+### The data-plane fixture (identical on both backends)
+
+```
+pool/data
+  d1/
+    file_a.txt        lc_pattern lc-a     (8192 lines; chmod 640 / utime target)
+    d2/
+      mid.txt         lc_pattern lc-mid   (4096 lines)
+      d3 → d3x/       (rename_dir)
+        keep.txt      lc_pattern lc-keep  (16384 lines)
+    (tmp.txt)         create + write + remove_file
+  d4/
+    file_b.txt → file_b2.txt   (rename_file)
+  (d5/ d5/inner/x)    create + remove_dir
+  zz_scrub.bin        4 MiB urandom (the scrub target; EXCLUDED from the
+                      cross-cell compare — per-cell random payload, asserted
+                      per-cell against its own reference)
+```
+
+The deterministic payloads come from `lc_pattern <seed> <n>` in
+`lifecycle_lib.sh`; the Rust mirror `lc_pattern` in
+`commands/ofs/tests/lifecycle_parity.rs` is **byte-identical** (the same
+`lc <seed> <i:08d>\n` lines), so both suites assert against the same
+expected bytes.
+
+## The fingerprint (the normalized cross-backend state snapshot)
+
+`lc-fingerprint v1` (`lifecycle_lib.sh:lc_write_fingerprint`):
+
+```
+CELL  cell=<id> vdev=<type> builder=<backend> pool=<name>
+TREE  <name>|<type>|<origin>          (sorted; datasets + surviving snaps)
+FILES <relpath>|<size>|<mode>|<md5>   (sorted, under pool/data)
+TOPOLOGY tops=<n> types=<vdev> legs=<n> (base=<n>)
+SCRUB <event lines>                    (scrub_rebuild appends)
+```
+
+Cross-backend normalization in `lc_compare_fp`:
+
+- **TREE**: each fp's own pool name is mapped to `__POOL__` (the two cells
+  have different pool names — `lc_<vdev>_ox` vs `lc_<vdev>_zfs`).
+- **FILES**: the **mode column is projected out** (`rel|size|md5`) when
+  `LC_FILES_NOV=1` — **content** (size + md5) is the bar. OxideFS has no
+  `chmod` / `utime` verb (a documented gap), so one file's mode legitimately
+  diverges, and oxide renders modes as 4-digit octal (`0644`) vs zfs
+  `stat %a` (`644`). The mode stays in the fingerprint for per-backend
+  evidence.
+- **SCRUB**: the redundant cells' repair/integrity event lines.
+
+## Run it
+
+```
+make parity-lifecycle                 # all 5 vdev types, both backends
+make parity-lifecycle LC_VDEV=mirror  # one vdev type (single|mirror|raidz1|raidz2|raidz3)
+make parity-lifecycle LC_OX2Z=1       # opt into the ox2z interop (WEDGE risk)
+```
+
+directly:
+
+```
+bash tests/parity/lifecycle/lifecycle_run.sh [--vdev=NAME|all] [--dangerous-ox2z] [--cell=NAME]
+```
+
+The **Rust mirror** (OxideFS side, pure userspace — the debugging harness):
+
+```
+cargo test -p ofs --test lifecycle_parity
+```
+
+Results land in `tests/parity/lifecycle/results/` (`summary.tsv`, `FAILURES`,
+persisted fingerprints `fp_lc_<vdev>_{ox,zfs}.txt`, and `work/` cell scratch).
+
+## Current interop status (live evidence, 2026-10-30)
+
+### zfs → OxideFS: single-top ✅ GREEN; multi-top (after `zpool add`) 🔴 GAP
+
+**Single-top pools (the L3x bar):** C creates a pool on a **plain file
+vdev**; OxideFS imports, reads, and C re-imports the same content. Live
+probe (file vdev — **not** loop-device):
+
+- `opool import` → **rc 0**
+- `ofs list --pool P --snaps` → the dataset **and** the surviving snapshot
+- `ofs fs read` → the **exact** file bytes back
+- `ofs fs stat` → `size/mode: 0644 (regular file)/uid/gid`
+- `opool export` → rc 0
+- C `zpool import -d DIR` (re-import) → reads the **same** bytes
+
+This is the **L3x bar**, and it is what the suite's `interop-z2ox` row
+asserts per vdev type (full inventory incl. `zz_scrub.bin`, since OxideFS
+reads the exact on-disk bytes C wrote).
+
+**Multi-top pools (after C `zpool add` — the suite's
+`add_same_layout_vdev` op): GAP `oxide-import-multi-top-vdevs`.**
+`opool import` fails:
+
+    cannot import 'lc_mirror_zfs': data corrupt or checksum mismatch
+
+This is **not on-disk corruption** — it is a missing Rust import behavior
+(live probe + arithmetic, 2026-10-30; 4-leg pool = 2 mirror tops):
+
+- **On-disk evidence**: the uberblock's `ub_guid_sum` covers **all**
+  top-level vdevs. `ub_guid_sum = 0x56a7b237011836ca`, and
+  `pool_guid + (topA + leg0 + leg1) + (topB + legA + legB)`
+  (`0x473526… + 0x9b87fc0c084dc904 + 0x7362ff0218dec3a4`) reproduces it
+  **exactly**; the single-top sum (what the Rust import builds) is
+  `0xe344b334e8397326` — **exactly** the failing import's `P07AB_GS`
+  trace value.
+- **Why**: a C label holds only the leaf's **own** top's config
+  (`spa_config_generate`, `spa_config.c`: `vd = vd->vdev_top`;
+  `top_guid` = the leaf's top guid, `guid` = the leaf's own guid) — by
+  design, a multi-top pool's labels never contain the full pool tree.
+  C's **userland** closes the gap: `zutil_import.c:get_configs` reads
+  every leg's label, dedupes by top guid, and synthesizes a root nvlist
+  wrapping all tops before the kernel import.
+- **The Rust gap**: `import_opts`
+  (`crates/oxidefs-zfs/src/spa/import.rs`) reads the best config from
+  `leaves[0]` **only** and builds a single-top tree — no multi-top merge —
+  so the `BAD_GUID_SUM` check (a correct C-parity gate) fires as
+  `Error::Corrupt`.
+- **The C side is green on the same images** (live, 2026-10-30): `zpool
+  import` → `zpool status` shows `mirror-0` + `mirror-1` ONLINE, `zfs
+  list` shows `data` + `data@snap1`, and the read-back matches the cell
+  fingerprint byte-for-byte (`d1/file_a.txt` md5
+  `2f05d0f6a3a37fe9659fc8e9efd7be1a`, `zz_scrub.bin` md5
+  `96f3b1b48e70495b5d213c34ae3cbe54`).
+
+The suite detects the signature (≥2 distinct top guids in the leg labels
++ the Corrupt error class) and records the `interop-z2ox` row as **GAP**
+(the cell's op pass still PASSes); a single-top import failure remains a
+hard FAIL. The row flips to **PASS** when the Rust import merges the tops
+like C's userland. **Note**: the earlier "z2ox GREEN" evidence covered
+only single-top pools — the `add_same_layout_vdev` op is what exposed the
+gap.
+
+Side finding (live, 2026-10-30): C's `zpool export` **writes** the labels
+(state → EXPORTED, label/ub txg advanced, new uberblock slots) — a
+C-exported pool's images are not bit-stable across a C import/export
+cycle (all four leg images' md5 moved at the export, while the data plane
+still read back byte-exact and the `ub_guid_sum` was unchanged).
+per vdev type (full inventory incl. `zz_scrub.bin`, since OxideFS reads the
+exact on-disk bytes C wrote).
+
+### `fs stat d1` interop defect — ✅ RESOLVED (2026-10-30): test-harness bugs, engine exonerated
+
+The first `--vdev=single` run failed with
+`fs stat d1: unrecognized entry type` (d1 rendered `0755 (other)`).
+**Not an engine defect** — the C-layout SA read is correct (verified
+live: zoid 2, layout 2, correct TOC, mode/size/uid/gid all decode
+right; C and the engine share identical SA attr numbering). Three
+harness bugs in `lifecycle_lib.sh` / `lifecycle_run.sh`, fixed:
+
+1. **End-anchored case pattern** — `lc_fp_walk_files_oxide` matched
+   `*"(directory)"` at the *end* of `fs stat` output, but the `uid:` /
+   `gid:` lines follow the `mode: NNNN (kind)` line, so it never matched.
+   Fixed: match the kind **anywhere** (`*"(directory)"*`).
+2. **md5 of a `$(...)` capture** — `OUT="$(ofs fs read …)"` strips the
+   trailing newline (shell `$(…)` semantics), so the fingerprint md5 was
+   `md5(file − final byte)` for every `lc_pattern` payload (all end in
+   `\n`). Fixed: `lc_ofs_read_md5` streams `ofs fs read` to a temp file
+   and hashes that — byte-exact (verified: direct-pipe md5 == C-side
+   md5). The `scrub_rebuild` / `add_same_layout_vdev` oxide branches of
+   `lifecycle_ops.sh` use the same helper.
+3. **`zfs mount` after `zpool import`** — C's import **auto-mounts** the
+   datasets, so an explicit `zfs mount` failed "already mounted".
+   Fixed: umount-if-mounted, then mount explicitly (the mount path stays
+   exercised).
+
+Result: `lc_single_zfs` PASSES `lifecycle` + `interop-z2ox` (TREE / FILES
+/ TOPOLOGY identical across backends; `d1/file_a.txt` + `zz_scrub.bin`
+byte-exact). The attr-numbering-translation, layout-0-fallback, and
+"earlier read corrupts" theories were all **disproved** — do not chase
+them (see `96_PLAN_P0_8_sa.md` §4).
+
+### OxideFS ops gap: `oxide-clone-destroy-broke-live-read` (recorded, not failures)
+
+After `destroy_clone` + `destroy_snapshot_s2` on an **oxide-built**
+pool, reading the **live** dataset's `d1/file_a.txt` fails on the
+OxideFS side ("no such file or directory"; live probe 2026-10-30) — a
+clone/destroy data-integrity defect. The zfs cell is green (the file
+survives — asserted, the green bar). Recorded via `lc_gap_set`: the ox
+cell is gap-compromised (remaining ops skipped, not a hard FAIL); the
+row flips to PASS when oxide's clone-destroy no longer breaks the live
+dataset.
+
+### OxideFS → OpenZFS: 🔴 HAZARD (kernel wedge) + K8a — OFF by default
+
+The inverse direction is **not safe to run by default**:
+
+- **WEDGE** (live, 2026-10-30): `zpool import` of an oxide-built pool
+  **hung** the kernel — D-state `zpool` processes (e.g. PIDs 40641 / 40782)
+  in `dmu_objset_find` for ~12+ min, unkillable (`timeout` cannot signal
+  D-state); a reboot cleared it.
+- **K8a** (an earlier probe variant, same era): the import returned ONLINE but
+  `zfs list` → "dataset does not exist" — the dataset is invisible to C.
+
+This is the `matrix.sh` "poison the image set" crash class. That is why the
+`interop-ox2z` row is a **SKIP by default**; `--dangerous-ox2z` (`LC_OX2Z=1`)
+opts in with `timeout`-bounding + the dmesg guard + image poisoning, and
+records **WEDGE** / **EXPECTED-FAIL** rows that flip to **PASS** when the gap
+closes. The machine rebooted since the incident (no D-state procs remain as of
+2026-10-30), but the code path is unchanged, so re-running ox2z can wedge the
+kernel again — a reboot is the recovery.
+
+## Safety rules (carried from the crash-safe protocol)
+
+1. **C calls are `timeout`-bounded** (`lc_run_c`, the `matrix.sh` protocol): a
+   hang must not wedge the harness. rc 124 = TIMEOUT (kernel-wedge candidate).
+2. **dmesg guard** after every C call: any `kernel panic|PANIC at|Oops:|BUG:
+   |NULL pointer|general protection|dbuf_write|dnode_sync` in the window fails
+   the cell.
+3. **Image poisoning**: a WEDGE/FAIL cell's image set is never re-imported —
+   the cell dir is the unit of disposal.
+4. **NEVER `opool destroy`** on formatted SPA datasets (the metaslab-reclaim
+   panic class). Teardown = `rm -rf $OFS_ROOT` (the cell dir). The zfs cell is
+   torn down with `zpool destroy` (import first if exported — C rejects destroy
+   of an exported pool).
+5. **`zpool import -d DIR` is non-recursive** — the vdev images sit **directly**
+   in the cell dir (`leg_N.img`), not in a sub-directory.
+6. **Do not touch the `l2gbar` control pool** (pre-existing; must stay ONLINE).
+7. **Do not rebuild** the `target/debug/{ofs,opool}` binaries unless required
+   (they exist; ~85 MB each).
+8. **Avoid C-importing oxide-built pools** — that is exactly the ox2z wedge.
+
+## How to add a new op (the 3-place rule)
+
+`lifecycle_ops.sh` is the single source of truth. To add a supported
+operation:
+
+1. **Registry** — add its name to the applicable sequence(s) in
+   `lifecycle_ops.sh:lc_ops_for` (the shared sequence, or a vdev-specific tail).
+2. **Implementation** — implement `lc_op_<name>` in `lifecycle_ops.sh`,
+   branching on `$BACKEND` (`zfs` / `oxide`) and asserting rc + the observable
+   effect; record a `gap "…"` row for a documented oxide gap (the op is
+   exercised + asserted on the zfs side, where it is green).
+3. **Rust mirror** — add the name between the `OP_STEPS-BEGIN` / `OP_STEPS-END`
+   markers in `commands/ofs/tests/lifecycle_parity.rs` (and drive it there).
+
+`lifecycle_run.sh` diffs the shell union against the Rust `OP_STEPS` and
+**fails** on drift — so the two cannot silently diverge.
+
+## Files
+
+| file | what it is |
+|------|-----------|
+| `lifecycle_lib.sh` | shared helpers: status vocabulary, `lc_run`/`lc_run_c` (timeout + dmesg guard), `lc_opool`/`lc_ofs`, the fingerprint (`lc_write_fingerprint` + `lc_compare_fp`), the scrub-block locator |
+| `lifecycle_ops.sh` | **the op registry** — `lc_ops_for` (the sequences) + one `lc_op_<name>` per op (zfs/oxide branches) |
+| `lifecycle_run.sh` | the driver: registry consistency check, `run_cell` (fresh 128 MiB legs, per-cell pool, op pass, interop phase, teardown with forensic retention on FAIL), the interop phases, the matrix, `results/summary.tsv` |
+| `results/` | `summary.tsv`, `FAILURES`, persisted fingerprints, `work/` cell scratch |
+| `commands/ofs/tests/lifecycle_parity.rs` | the Rust mirror (userspace debugging harness) + the cross-checked `OP_STEPS` |

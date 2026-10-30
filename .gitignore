@@ -7,6 +7,7 @@ kernel/oxidefs-kmodule/rust/*
 _*
 *~
 tests/parity/results/
+tests/parity/lifecycle/results/
 tests/userspace-kernel/summary.tsv
 tools/parity/
 zfs-2.4.4

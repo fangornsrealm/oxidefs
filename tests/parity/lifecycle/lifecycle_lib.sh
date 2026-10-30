@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# lifecycle_lib.sh — shared helpers for the full-lifecycle parity suite.
+#
+# Design + current interop status: README.md in this directory.
+#
+# Env (set by lifecycle_run.sh before any op runs):
+#   BACKEND     oxide | zfs       — the BUILDER backend of the current cell
+#   LC_VDEV     single|mirror|raidz1|raidz2|raidz3
+#   POOL        the cell's pool name (unique per cell: lc_<vdev>_<builder>)
+#   CELL        the cell id (lc_<vdev>_ox / lc_<vdev>_zfs)
+#   CELL_DIR    the cell's scratch dir (vdev images, altroot, OFS_ROOT)
+#   DEVS        (array) the cell's base vdev leg files (absolute paths)
+#   EXTRA_DEVS  (array) the attach/add legs, if any for this vdev type
+#   ALTROOT     (zfs) the zfs altroot for the cell
+#   OFS_ROOT_DIR (oxide) the engine root for the cell
+#   FP_FILE     the cell's fingerprint output file
+#   FP_SCRUB    the cell's scrub-event file (appended by scrub_rebuild)
+#   SUDO_CMD    (zfs) the sudo command (empty when already root)
+#
+# Status vocabulary (recorded by the driver into results/summary.tsv):
+#   PASS           the cell/row completed green
+#   FAIL           a hard failure (recorded in results/FAILURES)
+#   SKIP           documented, inapplicable row (harness §3 exit 99)
+#   EXPECTED-FAIL  the row asserts a KNOWN current gap (K8a / K9-G3 / the
+#                  oxide fs setattr gap) — flips to PASS when the gap closes
+#   WEDGE          a C-kernel hang was observed (matrix.sh protocol: the
+#                  image set is poisoned, never re-imported)
+set -u
+
+LC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# tests/parity/lifecycle → three levels up is the workspace root.
+ROOT="$(cd "$LC_DIR/../../.." && pwd)"
+RESULTS_DIR="$LC_DIR/results"
+WORK="${CELL_DIR:-$RESULTS_DIR/work}/work"
+BIN="$ROOT/target/debug"
+CZ_TIMEOUT="${CZ_TIMEOUT:-30}"
+mkdir -p "$WORK" 2>/dev/null || true
+
+SUDO=( ${SUDO_CMD:-} )
+
+# ── basic vocabulary ────────────────────────────────────────────────────
+ok() { printf '  ok    %s\n' "$*"; }
+
+# A documented same-backend gap: the op is inapplicable on this backend
+# (no verb, engine gap). Printed + counted; NOT a failure, the cell
+# continues (the op is exercised on the other backend, where it is green).
+gap() { printf '  GAP   %s\n' "$*"; }
+
+# lc_gap_set <reason> — a documented same-backend gap (known engine
+# defect) was hit mid-pass: record it (summary.tsv + results/gaps_<cell>)
+# and mark the cell COMPROMISED, so the driver loop skips the remaining
+# ops (the pool state is unreliable — running more ops is not evidence).
+# Distinct from fail(): the cell still completes, and the row records the
+# gap instead of a hard FAIL (flips to green when the defect is fixed).
+LC_CELL_GAP=""
+lc_gap_set() {
+    LC_CELL_GAP="$1"
+    printf '  GAP   %s — cell compromised, remaining ops skipped\n' "$1"
+    printf '%s\n' "$1" >> "$RESULTS_DIR/gaps_${CELL:-unknown}.txt"
+    return 0
+}
+
+fail() {
+    printf '  FAIL  %s\n' "$*"
+    printf '%s\n' "$*" >> "$RESULTS_DIR/FAILURES"
+    exit 1
+}
+
+# ── command runners ─────────────────────────────────────────────────────
+# lc_run <cmd...> → sets RC, OUT (stdout), ERR (stderr). No C kernel
+# involvement (oxide CLI, plain shell ops).
+lc_run() {
+    OUT="$("$@" 2>"$WORK/err.txt")"
+    RC=$?
+    ERR="$(cat "$WORK/err.txt")"
+}
+
+# lc_run_c <timeout_s> <desc> <cmd...> — a C-kernel call, matrix.sh
+# protocol: bounded (a hang must not wedge the harness) + dmesg-guarded
+# (a kernel incident in the window fails the cell).
+#   rc 0: command rc 0; rc 1: command failed (RC/OUT/ERR hold its state);
+#   rc 2: TIMEOUT — kernel-wedge candidate; rc 3: dmesg guard hit.
+lc_run_c() {
+    local t="$1" desc="$2"; shift 2
+    lc_dmesg_snapshot
+    ( cd "$ROOT" && "${SUDO[@]}" timeout "$t" "$@" ) > "$WORK/c_out.txt" 2> "$WORK/c_err.txt"
+    RC=$?
+    OUT="$(cat "$WORK/c_out.txt")"
+    ERR="$(cat "$WORK/c_err.txt")"
+    if [ "$RC" -eq 124 ]; then
+        printf '  FAIL  C-side timeout (%ss): %s — kernel-wedge candidate (poisoning the cell image set)\n' "$t" "$desc"
+        return 2
+    fi
+    lc_dmesg_guard "$desc" || { printf '  FAIL  dmesg guard hit after: %s\n' "$desc"; return 3; }
+    return 0
+}
+
+DM_BASE="$WORK/.dmesg_base"
+lc_dmesg_snapshot() {
+    "${SUDO[@]}" dmesg 2>/dev/null | wc -l | tr -d ' ' > "$DM_BASE" 2>/dev/null || echo 0 > "$DM_BASE"
+}
+
+# lc_dmesg_guard <desc> → 0 clean, 1 hits (matrix.sh protocol patterns).
+lc_dmesg_guard() {
+    local desc="$1" base n new hits
+    base="$(cat "$DM_BASE" 2>/dev/null || echo 0)"
+    n="$("${SUDO[@]}" dmesg 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$n" -gt "$base" ]; then
+        new="$("${SUDO[@]}" dmesg 2>/dev/null | tail -n $((n - base)))"
+    else
+        new=""
+    fi
+    hits="$(printf '%s\n' "$new" | grep -Ei 'kernel panic|PANIC at|Oops:|BUG: |NULL pointer|general protection|dbuf_write|dnode_sync' || true)"
+    if [ -n "$hits" ]; then
+        printf '%s\n' "$hits"
+        return 1
+    fi
+    return 0
+}
+
+# oxide runners: OFS_ROOT env + CWD forced to the workspace root (l3x
+# protocol: vdev paths resolve against CWD — we pass absolute paths too).
+lc_opool() {
+    OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/opool" "$@" 2>"$WORK/err.txt")"
+    RC=$?
+    ERR="$(cat "$WORK/err.txt")"
+}
+
+lc_ofs() {
+    OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" "$@" 2>"$WORK/err.txt")"
+    RC=$?
+    ERR="$(cat "$WORK/err.txt")"
+}
+
+# lc_ofs_read_md5 <dataset> <path> → MD5=<hash> RC=<ofs rc>.
+# Streams `ofs fs read` to a temp file and hashes THAT: the OUT="$(...)"
+# capture in lc_ofs strips trailing newlines ($(…) semantics), which would
+# corrupt the hash of any file ending in \n (every lc_pattern payload).
+# Byte-exactness verified: direct-pipe md5 == C-side md5 (l3x probe 2026-10-30).
+lc_ofs_read_md5() {
+    local ds="$1" p="$2" tf
+    tf="$(mktemp "$WORK/.readtmp.XXXXXX")"
+    ( cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" fs read "$ds" "$p" ) > "$tf" 2> "$WORK/err.txt"
+    RC=$?
+    if [ "$RC" -ne 0 ]; then
+        MD5=""
+        ERR="$(cat "$WORK/err.txt")"
+        rm -f "$tf"
+        return 1
+    fi
+    MD5="$(md5sum "$tf" | cut -d' ' -f1)"
+    rm -f "$tf"
+}
+
+# zfs mountpoint of the cell's data dataset (fresh per call — altroot is
+# NON-persistent across an export/import, l3x note).
+lc_zfs_mp() {
+    local out rc
+    out="$("${SUDO[@]}" timeout "$CZ_TIMEOUT" zfs list -H -o mountpoint "$POOL/data" 2>"$WORK/err.txt")"
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+        fail "zfs mountpoint of $POOL/data (rc=$rc err=$(cat "$WORK/err.txt"))"
+    fi
+    printf '%s' "$out" | tr -d '[:space:]'
+}
+
+# ── assertions (tests/parity/lib.sh conventions) ─────────────────────────
+assert_rc() { # expected actual desc
+    if [ "$2" -eq "$1" ]; then ok "$3 (rc=$1)"; else fail "$3: expected rc=$1, got rc=$2 (stderr: ${ERR:-})"; fi
+}
+
+assert_eq() { # desc expected actual
+    if [ "$2" = "$3" ]; then ok "$1"; else fail "$1: expected [$2], got [$3]"; fi
+}
+
+assert_contains() { # desc needle haystack
+    case "$3" in
+        *"$2"*) ok "$1" ;;
+        *) fail "$1: [$3] does not contain [$2]" ;;
+    esac
+}
+
+# ── deterministic reproducible content (the parity payloads) ────────────
+# lc_pattern <seed> <n_bytes> → stdout. Byte-identical for the same
+# (seed, n) on any backend / language (the Rust mirror uses the same
+# format string in commands/ofs/tests/lifecycle_parity.rs).
+lc_pattern() {
+    local seed="$1" n="$2" i=0
+    while [ "$i" -lt "$n" ]; do
+        printf 'lc %s %08d\n' "$seed" "$i"
+        i=$((i + 1))
+    done
+}
+
+# ── the fingerprint (the normalized cross-backend state snapshot) ───────
+# Layout (lc-fingerprint v1):
+#   CELL  cell=<id> vdev=<type> builder=<backend> pool=<name>
+#   TREE  <name>|<type>|<origin>            (sorted; datasets + snapshots)
+#   FILES <relpath>|<size>|<mode>|<md5>     (sorted, under pool/data)
+#   TOPOLOGY tops=<n> types=<csv> legs=<n>
+#   SCRUB <event lines>                      (scrub_rebuild appends)
+#
+# The interop read-back (foreign backend) and the cross-cell comparison
+# are all plain text compares of these sections.
+
+# lc_fp_tree <backend> → the TREE section body.
+lc_fp_tree() {
+    local backend="$1"
+    if [ "$backend" = zfs ]; then
+        lc_run_c 20 "zfs list -r -t all" zfs list -H -r -t all -o name,type,origin "$POOL"
+        [ "$RC" -eq 0 ] || fail "fingerprint tree (zfs): rc=$RC err=${ERR:-}"
+        printf '%s\n' "$OUT" | tr '\t' '|' | LC_ALL=C sort
+    else
+        lc_ofs list --pool "$POOL" --snaps -o name,type,origin
+        [ "$RC" -eq 0 ] || fail "fingerprint tree (oxide): rc=$RC err=${ERR:-}"
+        printf '%s\n' "$OUT" | awk 'NF >= 3 && $1 != "NAME" {print $1 "|" $2 "|" $3}' | LC_ALL=C sort
+    fi
+}
+
+# lc_fp_files <backend> → the FILES section body (sorted, all files under
+# pool/data including zz_scrub.bin — the comparison decides what to filter).
+lc_fp_files() {
+    local backend="$1"
+    if [ "$backend" = zfs ]; then
+        local mp f rel
+        mp="$(lc_zfs_mp)"
+        [ -d "$mp" ] || fail "fingerprint files (zfs): mountpoint $mp missing"
+        # (exclude .zfs — the snapshot pseudo-tree is not part of the live inventory)
+        "${SUDO[@]}" find "$mp" -type f -not -path "$mp/.zfs/*" | LC_ALL=C sort | while IFS= read -r f; do
+            rel="${f#"$mp"/}"
+            printf '%s|%s|%s|%s\n' \
+                "$rel" \
+                "$("${SUDO[@]}" stat -c %s "$f")" \
+                "$("${SUDO[@]}" stat -c %a "$f")" \
+                "$("${SUDO[@]}" md5sum "$f" | cut -d' ' -f1)"
+        done
+    else
+        lc_fp_walk_files_oxide ""
+    fi
+}
+
+# lc_fp_walk_files_oxide <relprefix> — recursive `ofs fs ls` + `stat`
+# (directory/regular-file from the mode line) + `fs read | md5sum`.
+lc_fp_walk_files_oxide() {
+    local prefix="$1" entries e p size mode md5
+    if [ -n "$prefix" ]; then
+        lc_ofs fs ls "$POOL/data" "$prefix"
+    else
+        lc_ofs fs ls "$POOL/data"
+    fi
+    [ "$RC" -eq 0 ] || fail "fs ls ${prefix:-<root>}: rc=$RC err=${ERR:-}"
+    for e in $OUT; do
+        p="${prefix:+$prefix/}$e"
+        lc_ofs fs stat "$POOL/data" "$p"
+        [ "$RC" -eq 0 ] || fail "fs stat $p: rc=$RC err=${ERR:-}"
+        # `ofs fs stat` renders `mode: NNNN (kind)` followed by uid/gid
+        # lines, so the kind must be matched ANYWHERE (a trailing-anchored
+        # `*"(directory)"` would never match once uid/gid follow).
+        case "$OUT" in
+            *"(directory)"*)
+                lc_fp_walk_files_oxide "$p"
+                ;;
+            *"(regular file)"*)
+                size="$(printf '%s\n' "$OUT" | sed -nE 's/^size: ([0-9]+).*/\1/p')"
+                mode="$(printf '%s\n' "$OUT" | sed -nE 's/^mode: ([0-9]+).*/\1/p')"
+                lc_ofs_read_md5 "$POOL/data" "$p"
+                [ "$RC" -eq 0 ] || fail "fs read $p: rc=$RC err=${ERR:-}"
+                md5="$MD5"
+                printf '%s|%s|%s|%s\n' "$p" "$size" "$mode" "$md5"
+                ;;
+            *)
+                fail "fs stat $p: unrecognized entry type: $(printf '%s' "$OUT" | head -2 | tr '\n' ' ')"
+                ;;
+        esac
+    done
+}
+
+# lc_fp_topology — the TOPOLOGY section body. Derived from the cell's
+# vdev type + the ops it ran (attach/add are live-asserted in their own
+# ops against each backend's status output); both backends therefore
+# emit the identical line for the same vdev type.
+lc_fp_topology() {
+    local base total tops
+    case "$LC_VDEV" in
+        single) base=1;  total=2; tops=1 ;;   # attach_second_leg: 1 → mirror
+        mirror) base=2;  total=4; tops=2 ;;   # add_same_layout: +mirror
+        raidz1) base=3;  total=6; tops=2 ;;   # add_same_layout: +raidz1
+        raidz2) base=4;  total=8; tops=2 ;;
+        raidz3) base=5;  total=10; tops=2 ;;
+    esac
+    printf 'tops=%s types=%s legs=%s (base=%s)\n' "$tops" "$LC_VDEV" "$total" "$base"
+}
+
+# lc_write_fingerprint — capture the cell's final live state.
+lc_write_fingerprint() {
+    {
+        printf '# lc-fingerprint v1\n'
+        printf 'CELL cell=%s vdev=%s builder=%s pool=%s\n' "$CELL" "$LC_VDEV" "$BACKEND" "$POOL"
+        printf 'TREE\n'
+        lc_fp_tree "$BACKEND"
+        printf 'FILES\n'
+        lc_fp_files "$BACKEND"
+        printf 'TOPOLOGY\n'
+        printf '%s\n' "$(lc_fp_topology)"
+        printf 'SCRUB\n'
+        [ -f "$FP_SCRUB" ] && cat "$FP_SCRUB"
+    } > "$FP_FILE"
+    ok "fingerprint captured → $FP_FILE"
+}
+
+# lc_fp_section <fpfile> <SECTION> → the section body (up to the next
+# header or EOF).
+lc_fp_section() {
+    awk -v sec="$2" '
+        $0 == sec {f=1; next}
+        f && /^[A-Z]+$/ {exit}
+        f {print}
+    ' "$1"
+}
+
+# lc_compare_fp <fpA> <fpB> <exclude_rel|-> [sections...] — compare the
+# named sections (default TREE FILES TOPOLOGY SCRUB) after filtering the
+# excluded file (default: none).
+#
+# Cross-backend normalizations (both backends render "-" for an empty
+# origin, so no origin mapping is needed):
+#   TREE    the two cells' pools have DIFFERENT names (lc_<vdev>_ox vs
+#           lc_<vdev>_zfs) — each fp's own CELL-line pool name is mapped
+#           to __POOL__ before the compare (the interop read-back uses
+#           the same pool name on both sides, so the mapping is a no-op
+#           there).
+#   FILES   the MODE column is projected out (rel|size|md5) when
+#           LC_FILES_NOV=1 — the oxide setattr gap (no chmod/utime verb)
+#           makes one file's mode legitimately diverge across cells, and
+#           oxide renders modes as 4-digit octal (0644) vs zfs stat %a
+#           (644). The mode column stays IN the fingerprint itself for
+#           per-backend evidence; content (size + md5) is the bar.
+lc_compare_fp() {
+    local a="$1" b="$2" excl="${3:--}" secs="${4:-TREE FILES TOPOLOGY SCRUB}" sa sb
+    local s pool_a pool_b
+    pool_a="$(sed -n 's/^CELL .*pool=//p' "$a" | awk '{print $1}')"
+    pool_b="$(sed -n 's/^CELL .*pool=//p' "$b" | awk '{print $1}')"
+    for s in $secs; do
+        sa="$(lc_fp_section "$a" "$s" | LC_ALL=C sort)"
+        sb="$(lc_fp_section "$b" "$s" | LC_ALL=C sort)"
+        if [ "$excl" != "-" ]; then
+            sa="$(printf '%s\n' "$sa" | grep -v "^${excl}|" | LC_ALL=C sort)"
+            sb="$(printf '%s\n' "$sb" | grep -v "^${excl}|" | LC_ALL=C sort)"
+        fi
+        if [ "$s" = "TREE" ] && [ -n "$pool_a" ] && [ -n "$pool_b" ]; then
+            sa="$(printf '%s\n' "$sa" | sed -E "s/^${pool_a}(\||$)/__POOL__\1/")"
+            sb="$(printf '%s\n' "$sb" | sed -E "s/^${pool_b}(\||$)/__POOL__\1/")"
+        fi
+        if [ "$s" = "FILES" ] && [ "${LC_FILES_NOV:-0}" = 1 ]; then
+            sa="$(printf '%s\n' "$sa" | awk -F'|' 'NF >= 4 {print $1 "|" $2 "|" $4}')"
+            sb="$(printf '%s\n' "$sb" | awk -F'|' 'NF >= 4 {print $1 "|" $2 "|" $4}')"
+        fi
+        if [ "$sa" = "$sb" ]; then
+            ok "fingerprint section $s: identical across backends"
+        else
+            fail "fingerprint section $s MISMATCH:
+--- $s in $a ---
+$sa
+--- $s in $b ---
+$sb"
+        fi
+    done
+}
+
+# ── the scrub-corruption pattern (p07_scrub.sh, generalized) ────────────
+# The scrub-target payload (zz_scrub.bin) is incompressible (urandom), so
+# its first bytes are stored verbatim on the legs and can be located by
+# hex search (a metadata block can never match random bytes). Mirrors
+# p07 exactly (4 KiB window); the 512 B ladder + all-legs scan covers the
+# raidz stripe layout (a raidz block is distributed across its legs, so
+# the 4 KiB run may not appear contiguously on any single leg).
+LC_LOCATED_LEG=""
+LC_LOCATED_OFF=""
+LC_CORRUPT_LEN=512
+
+lc_locate_scrub_block() { # <ref_file> <leg1> [leg2...]
+    local ref="$1"; shift
+    # 2048 in the ladder: the raidz live probe located a 2048 B run (not
+    # 4096) on a leg — the stripe layout splits longer runs.
+    local lens=(4096 2048 1024 512) len leg hex pos win w
+    # Search the WHOLE leg (128 MiB) in 16 MiB windows with 1 MiB overlap.
+    # The SPA label occupies the first ~4 MiB; the snapshot/clone/destroy
+    # COW sequence can relocate the data block anywhere past that (p07
+    # located it in [6,10] MiB with NO snapshot/clone — the full lifecycle
+    # can move it further out, which is why a fixed [4,16] MiB window
+    # misses it on the zfs side). The needle is at most 4096 B so it cannot
+    # straddle a 16 MiB window; a metadata block can never match the random
+    # ref, so a false hit is impossible in practice.
+    for len in "${lens[@]}"; do
+        hex="$(od -An -tx1 -v -N "$len" "$ref" | tr -d ' \t\n')"
+        [ -n "$hex" ] || fail "could not hex-encode the ref start"
+        for leg in "$@"; do
+            for ((w = 4; w < 128; w += 15)); do
+                win="$(dd if="$leg" bs=1M skip="$w" count=16 2>/dev/null | od -An -tx1 -v | tr -d ' \t\n')"
+                pos="$(printf '%s\n' "$win" | grep -boF -- "$hex" 2>/dev/null | head -n1 | cut -d: -f1)"
+                if [ -n "$pos" ]; then
+                    LC_LOCATED_LEG="$leg"
+                    LC_LOCATED_OFF=$(( w * 1048576 + pos / 2 ))
+                    LC_CORRUPT_LEN="$len"
+                    return 0
+                fi
+            done
+        done
+    done
+    return 1
+}

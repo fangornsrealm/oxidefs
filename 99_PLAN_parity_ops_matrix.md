@@ -9,7 +9,7 @@
 > exactly the same, verify on-disk byte parity against a golden C pool, and
 > only then let C touch an OxideFS pool — as a crash-safe acceptance gate.
 
-## STATUS (updated 2026-10-23)
+## STATUS (updated 2026-10-30)
 
 - **Phase 0 (harness): ✅ DONE.** `parity_capture.py`, `diff_pool.py`,
   `matrix.sh` + crash-safe protocol, `hangmap.md`, 5 captures under `caps/`,
@@ -236,6 +236,58 @@
     `tests/parity/ops/INCIDENT_c_txg_sync_crash_2.md` +
     **`99.07_O1_ds_crash_handoff.md`** (full root-cause record +
     resolution).
+
+- **Full-lifecycle parity suite: ✅ added (2026-10-30).**
+  `tests/parity/lifecycle/` (`make parity-lifecycle`) + the Rust mirror
+  `commands/ofs/tests/lifecycle_parity.rs`. For every vdev type
+  (single/mirror/raidz1/2/3), two cells run the full op registry (create →
+  dataset → mount → reproducible dir tree + files → rename file/dir →
+  remove file/dir → chmod/utime → snapshot → clone → snapshot → destroy
+  clone → destroy snap → umount → export, then per-type: single
+  `attach`→mirror; mirror/raidz `corrupt`→`import`→`scrub`-rebuild→
+  `add` same-layout) — one OxideFS-built, one live-OpenZFS-built — then
+  assert **state parity** (tree / file size+md5 / snapshots / topology) and
+  the **zfs→OxideFS interop read-back** (the green bar). The op registry is
+  a single source of truth (`lifecycle_ops.sh`) mechanically cross-checked
+  against the Rust `OP_STEPS` (24 ops) — a new op must be added to both.
+  - **zfs→OxideFS interop: single-top ✅ GREEN; multi-top (after C
+    `zpool add`) 🔴 GAP `oxide-import-multi-top-vdevs` (live evidence
+    2026-10-30).** Single-top: C builds a plain-file-vdev pool; `opool
+    import` rc=0, `ofs list --snaps` shows the dataset + surviving
+    snapshot, `ofs fs read` returns the exact bytes, `opool export`
+    rc=0, and C re-imports + reads the same content (the L3x bar).
+    Loop-device pools are NOT the interop-compatible shape — use file
+    vdevs. Multi-top: after `zpool add`, `opool import` fails `data
+    corrupt or checksum mismatch` — the Rust import (`import_opts`)
+    rebuilds the vdev tree from ONE leg's label (C's label holds only
+    that leg's own top — `spa_config_generate`: `vd = vd->vdev_top`) and
+    never merges the tops the way C's userland does
+    (`zutil_import.c:get_configs` synthesizes the root over all tops
+    before the kernel import), so a multi-top pool's on-disk
+    `ub_guid_sum` (all tops) is unreachable — arithmetic verified
+    exactly (pool_guid + Σ top guids == ub_guid_sum), the C side imports
+    + reads the same images green (mirror-0 + mirror-1 ONLINE, data
+    byte-exact), recorded as a GAP row (op pass stays PASS), flips to
+    PASS when the Rust import does the multi-top merge (see
+    tests/parity/lifecycle/README.md).
+  - **OxideFS→OpenZFS interop: 🔴 HAZARD (kernel wedge) + K8a — OFF by
+    default.** `zpool import` of an oxide-built pool HUNG the kernel
+    (D-state `zpool` procs in `dmu_objset_find`, ~12+ min, unkillable,
+    requires reboot); an earlier probe variant imported ONLINE but the
+    dataset was invisible (K8a). `--dangerous-ox2z` (`LC_OX2Z=1`) opts in:
+    bounded, dmesg-guarded, image-poisoning; rows recorded WEDGE /
+    EXPECTED-FAIL (flip to PASS when the gap closes).
+  - **OxideFS gaps (recorded, not failures).** no `chmod`/`utime` verbs
+    (exercised + asserted on the zfs side); a live-dataset read fails after
+    `destroy_clone` + `destroy_snapshot_s2` (`oxide-clone-destroy-broke-live-read`,
+    recorded via `lc_gap_set`; the zfs cell is green); raidz scrub neither detects nor
+    repairs a corrupted leg (mirror repair is green, p07); `opool add` on a
+    raidz pool returns rc 0 but leaves the pool unopenable (mirror add is
+    green, p08). Safety: C calls are `timeout`-bounded + dmesg-guarded; a
+    wedged/failed cell's image set is poisoned (never re-imported); NEVER
+    `opool destroy` on formatted SPA datasets (metaslab-reclaim panic) —
+    teardown = `rm -rf $OFS_ROOT`; the `l2gbar` control pool is never
+    touched. See `tests/parity/lifecycle/README.md`.
 
 ## 1. Oracle (self-contained, in-repo)
 

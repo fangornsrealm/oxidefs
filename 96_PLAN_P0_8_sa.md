@@ -233,6 +233,17 @@ Key invariants (asserted in tests):
   part of the `dnode_phys_t` golden — it lives in the bonus region — so the
   goldens are unaffected; the `sa` ABI is pinned by its own tests).
 - 95 register: P0.8 → ✅ done with evidence (code location + tests).
+- **Live cross-backend verification (2026-10-30)**: the C-layout SA read
+  path was exercised end-to-end in the lifecycle z2ox interop
+  (`tests/parity/lifecycle`): a live OpenZFS 2.4.4–built pool imports into
+  OxideFS, `ofs fs stat` decodes mode/size/uid/gid correctly (d1 = zoid 2,
+  layout 2, correct TOC), and `ofs fs read` returns byte-exact content
+  (md5 == C-side md5). The C↔engine SA attr numbering is **identical** (C's
+  `sa_legacy_attrs[]` + `zfs_attr_table` registration order == the engine's
+  `SA_LEGACY_ATTRS` + `C_ZPL_DYNAMIC_ATTRS`) — the earlier
+  "attr-number translation" theory for the `fs stat d1` defect was
+  **disproved**; that defect was test-harness bugs (see
+  `tests/parity/lifecycle/README.md` §"`fs stat d1` interop defect").
 
 ## 5. Status
 
