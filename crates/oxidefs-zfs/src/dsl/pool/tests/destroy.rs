@@ -732,7 +732,7 @@ pub(super) fn ox_shape_last_clone_destroy_reclaims_parked_snapshot() {
             snap.ds.ds_deadlist_obj,
         )
     };
-    let head_objs = {
+    let _head_objs = {
         let head = pool.dataset(head_dsobj).expect("the head");
         (
             head.ds.ds_dir_obj,
@@ -1769,4 +1769,119 @@ pub(super) fn destroy_clone_releases_its_dirty_space() {
     );
     // The snapshot's clone ref is released (the `dd_clones` gate).
     assert_eq!(pool.dataset(snap_dsobj).expect("snap").dd.dd_clones, 0);
+}
+
+/// `oxide-clone-destroy-broke-live-read` regression pin: the head, its
+/// snapshot, and its clone share ONE data objset (byte-identical `ds_bp` —
+/// C's model). Destroying the clone must leave the surviving head's live
+/// data readable (C: the shared dnode records / structural blocks belong to
+/// every survivor and are freed only when the LAST reference dies). This is
+/// the NEW-layout (C-importable) shape — a `zfs mount` / `zfs list` after
+/// `zfs destroy cl1` would hit exactly this.
+#[test]
+pub(super) fn clone_destroy_leaves_origin_live_file_readable() {
+    use crate::dsl::zpl_fixture as z;
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    // A fresh `ofs` process: reopen from the durable MOS root (C root +
+    // metaslab array) and restore the in-memory MOS offsets.
+    let open = |mem: Arc<Mutex<Vec<u8>>>, root: BlkPtr, ms_array: u64| {
+        let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+        let mut p = DslPool::open_from_c_root(
+            "tank",
+            arc(),
+            exec,
+            TXG,
+            root,
+            VDEV,
+            Some(ASHIFT),
+            None,
+            Some(ms_array),
+            None,
+        )
+        .expect("reopen (fresh process)");
+        p.restore_mos_offsets(root, TXG)
+            .expect("restore the mos offsets");
+        p
+    };
+    // 1) Create the head and write a live file object (born in the head's
+    //    data objset — the head, its snapshot, and the clone will share it).
+    let (mut pool1, _root) = new_layout_pool(mem.clone());
+    pool1
+        .sync(TXG)
+        .expect("sync the B\u{2192}A pool (materialize the space maps)");
+    pool1.create_dataset("data", TXG2).expect("create data");
+    pool1.sync(TXG2).expect("sync (wire data's data objset)");
+    let data_dsobj = pool1.dataset_by_name("tank/data").expect("data").dsobj;
+    {
+        let mut os = pool1
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("open data's data objset");
+        os.write(36, 0, z::OBJ36_0.to_vec(), TXG, &arc(), &pool1.exec)
+            .expect("write obj 36");
+        pool1.close_dataset_objset(data_dsobj, os);
+    }
+    pool1.sync(TXG).expect("sync (re-pack the data objset)");
+    let root1 = pool1.last_mos_root().expect("the MOS root");
+    let ms_array = pool1
+        .metaslab_array_obj()
+        .expect("the metaslab_array object");
+
+    // 2) Snapshot (a fresh `ofs` process).
+    let mut pool2 = open(mem.clone(), root1, ms_array);
+    pool2.snapshot("data", "snap1", TXG).expect("snapshot");
+    pool2.sync(TXG).expect("sync (wire the snapshot)");
+    let root2 = pool2.last_mos_root().expect("the MOS root");
+
+    // 3) Clone (a fresh `ofs` process) — the clone shares the head's
+    //    data objset (`ds_bp`).
+    let mut pool3 = open(mem.clone(), root2, ms_array);
+    pool3
+        .clone_dataset("data@snap1", "cl1", TXG)
+        .expect("clone");
+    pool3.sync(TXG).expect("sync (wire the clone)");
+    let root3 = pool3.last_mos_root().expect("the MOS root");
+
+    // 4) Pre-destroy control: the head's live object is intact.
+    {
+        let mut pool4 = open(mem.clone(), root3, ms_array);
+        let mut os = pool4
+            .open_dataset_objset(data_dsobj, TXG)
+            .expect("open data's data objset (pre-destroy)");
+        assert_eq!(
+            os.read(36, 0, TXG, &arc(), &pool4.exec)
+                .expect("read obj 36 pre-destroy"),
+            z::OBJ36_0.to_vec()
+        );
+        pool4.close_dataset_objset(data_dsobj, os);
+    }
+
+    // 5) Destroy the clone (a fresh `ofs` process) — the defect corrupts the
+    //    shared head's data objset here.
+    let mut pool5 = open(mem.clone(), root3, ms_array);
+    pool5
+        .destroy_dataset("cl1", TXG, false, false)
+        .expect("destroy the clone");
+    pool5.sync(TXG).expect("sync after the destroy");
+    assert!(
+        pool5.dataset_by_name("tank/cl1").is_none(),
+        "the clone is gone"
+    );
+    // The destroy sync re-packed the C-MOS root in place (K4): the offset is
+    // stable but the blkptr checksum moved, and a fresh `ofs` process opens
+    // from the label's *refreshed* `ub_rootbp` (the C `spa_sync` rootbp
+    // update this `Spa::sync` applies) — not the pre-destroy one.
+    let root5 = pool5.last_mos_root().expect("the refreshed MOS root");
+
+    // 6) Tripwire: the head's live file must still be readable.
+    let mut pool6 = open(mem.clone(), root5, ms_array);
+    let mut os6 = pool6
+        .open_dataset_objset(data_dsobj, TXG)
+        .expect("open data's data objset (post-destroy)");
+    assert_eq!(
+        os6.read(36, 0, TXG, &arc(), &pool6.exec)
+            .expect("the head's live object survives the clone destroy"),
+        z::OBJ36_0.to_vec(),
+        "clone destroy leaves the origin's live file readable"
+    );
+    pool6.close_dataset_objset(data_dsobj, os6);
 }
