@@ -495,7 +495,7 @@ pub(super) fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
             .c_space
             .as_ref()
             .expect("a space allocator")
-            .is_allocated(LOG_POS_A),
+            .first().unwrap().is_allocated(LOG_POS_A),
         "the replayed run is allocated"
     );
 
@@ -545,7 +545,7 @@ pub(super) fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
     .expect("re-import (post-sync)");
     let rg = reimport.sb().c_space.as_ref().expect("a space allocator");
     assert!(
-        rg.is_allocated(LOG_POS_A),
+        rg.first().unwrap().is_allocated(LOG_POS_A),
         "the folded run stays allocated (applied exactly once, not freed)"
     );
     assert!(
@@ -1211,25 +1211,30 @@ pub(super) fn sync_repacks_the_mos_root_fill_to_the_live_mos_object_count() {
     );
 }
 
-// -- space-map bonus regression (the histogram / refcount mismatch) ---
+// -- space-map bonus (the histogram / refcount consistency) ---------
 
 #[test]
-pub(super) fn space_map_dnodes_carry_the_v0_header_not_the_histogram() {
-    // Regression: the space-map / feature-refcount mismatch (zdb's
-    // `expected 0 != actual 1, metaslab: 1`). C `space_map_alloc`
-    // writes the full 320-byte `space_map_phys_t` bonus — and
-    // `spa_feature_incr(SPA_FEATURE_SPACEMAP_HISTOGRAM)` — only when
-    // the feature is enabled; otherwise the 24-byte
-    // `SPACE_MAP_SIZE_V0` bonus. `sync_space_maps` previously wrote
-    // the 320-byte form, so the SM dnodes carried a histogram the
-    // pool's feature ZAPs never referenced. Each SM dnode's bonus
-    // must be the 24-byte V0 form so the on-disk state is
-    // self-consistent (no histogram ⇔ no feature refcount).
-    // Each SM dnode record (packed into the MOS dnode array — the
-    // registry names the slot, `c_views` names the block + slot) carries
-    // the V0 bonus: 24 bytes, not the 320-byte histogram form. The array
+pub(super) fn space_map_dnodes_carry_the_histogram_header() {
+    // C `space_map_alloc` writes the full 320-byte `space_map_phys_t` bonus
+    // (with the `smp_histogram`) **and** `spa_feature_incr(
+    // SPA_FEATURE_SPACEMAP_HISTOGRAM)` together, only when the
+    // `com.delphix:spacemap_histogram` feature is enabled; otherwise it
+    // writes the 24-byte `SPACE_MAP_SIZE_V0` bonus. This pool **enables** the
+    // feature (`POOL_FEATURES`: `spacemap_histogram`, `for_write: true`), so
+    // its space maps must carry the full 320-byte header — and the on-disk
+    // state is self-consistent (histogram present ⇔ feature referenced).
+    //
+    // Writing the short 24-byte V0 form while the histogram feature is on is
+    // the C-inconsistency that made `metaslab_set_fragmentation` (metaslab.c:
+    // 3172) see `db_size(24) != sizeof(space_map_phys_t)(320)` and force-
+    // condense the map, whose `vdev_ms_array` write-back (over oxide's shared
+    // array) is what panicked `metaslab_sync` (metaslab.c:4518). So each SM
+    // dnode's bonus must be the full 320-byte form.
+    // Each SM dnode record (packed into the MOS dnode array — the registry
+    // names the slot, `c_views` names the block + slot) carries the 320-byte
+    // bonus: the full `space_map_phys_t`, not the 24-byte V0 form. The array
     // block is LZ4-compressed (D3), so decompress it to read the slot.
-    use crate::dmu::spacemap::SPACE_MAP_SIZE_V0;
+    use crate::dmu::spacemap::SPACE_MAP_PHYS_SIZE;
     let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
     let (mut pool, _root) = new_layout_pool(mem.clone());
     pool.sync(TXG).expect("sync (materialize the space maps)");
@@ -1253,14 +1258,14 @@ pub(super) fn space_map_dnodes_carry_the_v0_header_not_the_histogram() {
         let dn = DnodePhys::from_bytes(&rec);
         assert_eq!(dn.dn_type, ot::SPACE_MAP, "obj {sm_obj} is a space map");
         assert_eq!(
-            dn.dn_bonuslen as usize, SPACE_MAP_SIZE_V0,
-            "obj {sm_obj}: the bonus is the 24-byte V0 header (no histogram)"
+            dn.dn_bonuslen as usize, SPACE_MAP_PHYS_SIZE,
+            "obj {sm_obj}: the bonus is the full 320-byte space_map_phys_t"
         );
-        // The bonus decodes as a V0 `space_map_phys_t` naming the
-        // object (its first word). The record's bonus starts after
-        // the core (64) + one blkptr (128) = 192.
-        let bonus = &rec[192..192 + SPACE_MAP_SIZE_V0];
-        let smp = SpaceMapPhys::from_bytes(bonus).expect("the V0 header");
+        // The bonus decodes as a full `space_map_phys_t` naming the object
+        // (its first word). The record's bonus starts after the core (64) +
+        // one blkptr (128) = 192.
+        let bonus = &rec[192..192 + SPACE_MAP_PHYS_SIZE];
+        let smp = SpaceMapPhys::from_bytes(bonus).expect("the phys header");
         assert_eq!(
             smp.smp_object, sm_obj,
             "obj {sm_obj}: smp_object names the SM"

@@ -783,10 +783,16 @@ impl DslDataset {
     /// from the pool's sync path): mark the itxs of `txg` synced and advance
     /// `zh_replay_seq` past every fully synced LWB, then free those blocks
     /// back to `sb`. A block with an un-synced record is never freed.
-    pub fn zil_sync(&mut self, txg: u64, sb: &mut DmuSuperblock) {
+    ///
+    /// # Errors
+    ///
+    /// As [`DmuSuperblock::free_block`]: a synced log block's region not
+    /// allocated (a double-free, or an out-of-model top vdev — the K7-4
+    /// limit).
+    pub fn zil_sync(&mut self, txg: u64, sb: &mut DmuSuperblock) -> OxideResult<()> {
         let mut zil = self.zil.lock();
         zil.sync(txg);
-        zil.clean(sb, txg);
+        zil.clean(sb, txg)
     }
 
     /// The dataset's open/mount ZIL step (C `zil_reset` / `zil_replay` at

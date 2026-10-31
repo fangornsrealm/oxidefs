@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: pool import (uberblock selection, feature tables, label versions).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn import_then_create_keeps_the_mos_root_in_place() {
@@ -675,4 +675,209 @@ pub(super) fn import_ignores_a_higher_label_version() {
     assert_eq!(imported.name, "vergate");
     imported.create_dataset("data", &FixedTime(T1)).unwrap();
     imported.sync(&FixedTime(T1)).unwrap();
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Multi-top import (C `zutil_import.c` `get_configs` shape)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A two-top pool (mirror + mirror, C `zpool add` shape) with data,
+/// exported — the fixture for the multi-top import regression tests.
+///
+/// Also returns the pool's `status()` config (captured pre-export), whose
+/// `vdev_tree` is the root-wrapped pool tree (the legacy OX label shape).
+fn multitop_fixture() -> (
+    Arc<dyn BlockIo>,
+    Arc<dyn BlockIo>,
+    Arc<dyn BlockIo>,
+    Arc<dyn BlockIo>,
+    Nvlist,
+) {
+    let d0 = dev_arc(MemDevice::new(PSIZE));
+    let d1 = dev_arc(MemDevice::new(PSIZE));
+    let d2 = dev_arc(MemDevice::new(PSIZE));
+    let d3 = dev_arc(MemDevice::new(PSIZE));
+    let mut spa = Spa::create(
+        "mt",
+        vec![
+            ("mt0".to_string(), VdevKind::Disk, d0.clone(), PSIZE),
+            ("mt1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
+        ],
+        &FixedTime(T0),
+    )
+    .unwrap();
+    spa.vdev_add(
+        vec![
+            ("mt2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
+            ("mt3".to_string(), VdevKind::Disk, d3.clone(), PSIZE),
+        ],
+        &FixedTime(T0),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+    let status = spa.status();
+    spa.export(false, &FixedTime(T0)).unwrap();
+    drop(spa);
+    (d0, d1, d2, d3, status)
+}
+
+/// The C per-top label contract end-to-end: each leg's config describes
+/// **its own top only** (`top_guid` the top's guid, `vdev_tree` that
+/// top's subtree — no `root` wrapper), and the import assembles the pool
+/// over the distinct tops (C `get_configs`) with the data top leading.
+#[test]
+pub(super) fn import_multitop_assembles_the_per_top_labels() {
+    let (d0, d1, d2, d3, _status) = multitop_fixture();
+
+    let c0 = vdev_label_read_best_config(d0.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    let c2 = vdev_label_read_best_config(d2.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    let t0 = c0.get_nvlist("vdev_tree").unwrap();
+    let t2 = c2.get_nvlist("vdev_tree").unwrap();
+    assert_eq!(
+        t0.get_string("type"),
+        Some("mirror"),
+        "top0's subtree, no root wrapper"
+    );
+    assert_eq!(
+        t2.get_string("type"),
+        Some("mirror"),
+        "top1's subtree, no root wrapper"
+    );
+    assert_eq!(t0.get_nvlist_array("children").map(|a| a.len()), Some(2));
+    assert_eq!(
+        c0.get_u64("vdev_children"),
+        Some(2),
+        "the pool's total top count"
+    );
+    assert_ne!(
+        c0.get_u64("top_guid"),
+        c2.get_u64("top_guid"),
+        "distinct tops carry distinct top_guids"
+    );
+
+    let imported = Spa::import(vec![
+        ("mt0".to_string(), d0, PSIZE),
+        ("mt1".to_string(), d1, PSIZE),
+        ("mt2".to_string(), d2, PSIZE),
+        ("mt3".to_string(), d3, PSIZE),
+    ])
+    .unwrap();
+    assert_eq!(
+        imported.vdevs[0].children.len(),
+        2,
+        "root carries both tops"
+    );
+    assert!(
+        matches!(imported.vdevs[1].kind, VdevKind::Mirror),
+        "data top (id 0) leads"
+    );
+    assert!(matches!(imported.vdevs[4].kind, VdevKind::Mirror));
+    assert!(
+        imported.dsl().dataset_by_name("mt/data").is_some(),
+        "data intact"
+    );
+    // The assembled tops are the legs' own tops (guids from the labels).
+    assert_eq!(c0.get_u64("top_guid"), Some(imported.vdevs[1].guid));
+    assert_eq!(c2.get_u64("top_guid"), Some(imported.vdevs[4].guid));
+}
+
+/// The import is robust to the label set C tolerates: a **stale** sibling
+/// (a lower-txg config on the same top — `add_config` takes the best per
+/// top) and a **foreign pool's** label on the same device (grouped away by
+/// `pool_guid`).
+#[test]
+pub(super) fn import_multitop_skips_stale_and_foreign_leg_labels() {
+    let (d0, d1, d2, d3, _status) = multitop_fixture();
+    let c0 = vdev_label_read_best_config(d0.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    let pool_guid = c0.get_u64("pool_guid").unwrap();
+
+    // Leg `mt1` (top0's sibling) keeps a STALE config.
+    let mut stale = vdev_label_read_best_config(d1.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    stale.set_u64("txg", stale.get_u64("txg").unwrap().wrapping_sub(1));
+    for l in 0..crate::vdev::VDEV_LABELS {
+        crate::vdev::label::vdev_label_write_config(d1.as_ref(), PSIZE, l, &stale).unwrap();
+    }
+
+    // Leg `mt2` (top1's sibling) carries ANOTHER pool's label — the
+    // importer must skip it and recover top1 from leg `mt3`.
+    let mut foreign = vdev_label_read_best_config(d2.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    foreign.set_u64("pool_guid", pool_guid.wrapping_add(1));
+    for l in 0..crate::vdev::VDEV_LABELS {
+        crate::vdev::label::vdev_label_write_config(d2.as_ref(), PSIZE, l, &foreign).unwrap();
+    }
+
+    let imported = Spa::import(vec![
+        ("mt0".to_string(), d0, PSIZE),
+        ("mt1".to_string(), d1, PSIZE),
+        ("mt2".to_string(), d2, PSIZE),
+        ("mt3".to_string(), d3, PSIZE),
+    ])
+    .unwrap();
+    assert_eq!(imported.vdevs[0].children.len(), 2, "both tops recovered");
+    assert!(matches!(imported.vdevs[1].kind, VdevKind::Mirror));
+    assert!(matches!(imported.vdevs[4].kind, VdevKind::Mirror));
+    assert!(
+        imported.dsl().dataset_by_name("mt/data").is_some(),
+        "data intact"
+    );
+}
+
+/// The legacy OX label shape — one **root-wrapped** pool tree on every leg
+/// (the `spa_sync`/MOS form) — still imports (the `type == "root"`
+/// branch), with both tops under the root and the data intact.
+#[test]
+pub(super) fn import_multitop_accepts_the_legacy_root_wrapped_label() {
+    let (d0, d1, d2, d3, status) = multitop_fixture();
+    let full = status.get_nvlist("vdev_tree").unwrap().clone();
+    assert_eq!(
+        full.get_string("type"),
+        Some("root"),
+        "status carries the root form"
+    );
+    assert_eq!(full.get_nvlist_array("children").map(|a| a.len()), Some(2));
+
+    // Re-stamp every leg with the root-wrapped shape (one config for all).
+    let mut cfg = vdev_label_read_best_config(d0.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    cfg.set_nvlist("vdev_tree", full);
+    cfg.set_u64("top_guid", cfg.get_u64("pool_guid").unwrap());
+    for d in [&d0, &d1, &d2, &d3] {
+        for l in 0..crate::vdev::VDEV_LABELS {
+            crate::vdev::label::vdev_label_write_config(d.as_ref(), PSIZE, l, &cfg).unwrap();
+        }
+    }
+
+    let imported = Spa::import(vec![
+        ("mt0".to_string(), d0, PSIZE),
+        ("mt1".to_string(), d1, PSIZE),
+        ("mt2".to_string(), d2, PSIZE),
+        ("mt3".to_string(), d3, PSIZE),
+    ])
+    .unwrap();
+    assert_eq!(
+        imported.vdevs[0].children.len(),
+        2,
+        "both tops under the root"
+    );
+    assert!(
+        matches!(imported.vdevs[1].kind, VdevKind::Mirror),
+        "data top leads"
+    );
+    assert!(matches!(imported.vdevs[4].kind, VdevKind::Mirror));
+    assert!(
+        imported.dsl().dataset_by_name("mt/data").is_some(),
+        "data intact"
+    );
 }

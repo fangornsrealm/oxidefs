@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: vdev topology ops (add / remove / attach / detach / replace / split).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
@@ -100,14 +100,53 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
     assert!(tops.iter().any(|t| t.get_string("type") == Some("disk")));
     assert!(tops.iter().any(|t| t.get_string("type") == Some("mirror")));
 
-    // ── The on-disk config (a C reader's view) carries the same tree.
+    // ── The on-disk config (a C reader's view): each leg's label
+    //    describes **its own top only** (C `spa_config_generate` with
+    //    `vd != rvd`) — no `root` wrapper (that shape made C's import
+    //    collapse the legs and abort in `vdev_alloc`). `dev0` belongs to
+    //    the first top (the plain disk), so its label carries that
+    //    single-disk subtree.
     let cfg = vdev_label_read_best_config(dev0.as_ref(), PSIZE)
         .unwrap()
         .unwrap();
     let tree = cfg.get_nvlist("vdev_tree").expect("vdev_tree");
-    assert_eq!(tree.get_string("type"), Some("root"));
-    let tops = tree.get_nvlist_array("children").expect("tops");
-    assert_eq!(tops.len(), 3);
+    assert_eq!(
+        tree.get_string("type"),
+        Some("disk"),
+        "per-top label: dev0's own top's subtree, no root wrapper"
+    );
+    assert_eq!(
+        cfg.get_u64("top_guid"),
+        Some(spa.vdevs[1].guid),
+        "top_guid = dev0's top (the first disk) guid"
+    );
+    assert_eq!(cfg.get_u64("vdev_children"), Some(3), "all tops counted");
+
+    // The added mirror's legs carry the mirror top's subtree.
+    let cfg = vdev_label_read_best_config(dev2.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    let tree = cfg.get_nvlist("vdev_tree").expect("vdev_tree");
+    assert_eq!(
+        tree.get_string("type"),
+        Some("mirror"),
+        "per-top label: the mirror top's subtree"
+    );
+    assert_eq!(
+        tree.get_nvlist_array("children").map(|c| c.len()),
+        Some(2),
+        "the mirror subtree has its two legs"
+    );
+    assert_eq!(
+        cfg.get_u64("top_guid"),
+        Some(spa.vdevs[3].guid),
+        "top_guid = the mirror top's guid (distinct from the disk top)"
+    );
+    assert_eq!(
+        tree.get_u64("id"),
+        Some(2),
+        "the top's id = its slot among the pool's tops"
+    );
 
     // ── The existing data is untouched (the I/O path is unchanged) ──
     assert_eq!(spa.used_space(), used_before, "used space unchanged");

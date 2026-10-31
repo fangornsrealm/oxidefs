@@ -524,17 +524,17 @@ impl DslPool {
             let mut freed = BTreeSet::new();
             for off in offs.level0.iter().flatten() {
                 if freed.insert(*off) {
-                    self.sb.free_block(*off, DNODE_ARRAY_BLK);
+                    self.sb.free_block(0, *off, DNODE_ARRAY_BLK)?;
                 }
             }
             for off in offs.interior.iter().flatten() {
                 if freed.insert(*off) {
-                    self.sb.free_block(*off, ind_size);
+                    self.sb.free_block(0, *off, ind_size)?;
                 }
             }
             if let Some(off) = offs.root {
                 if freed.insert(off) {
-                    self.sb.free_block(off, OBJSET_PHYS_SIZE_V3 as u64);
+                    self.sb.free_block(0, off, OBJSET_PHYS_SIZE_V3 as u64)?;
                 }
             }
         }

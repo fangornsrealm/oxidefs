@@ -42,7 +42,7 @@ impl Zfs {
             return Ok(());
         }
         c.zil.sync(txg.to_u64());
-        c.zil.clean(&mut c.sb, txg.to_u64());
+        c.zil.clean(&mut c.sb, txg.to_u64())?;
         c.header.zh = c.zil.header;
         self.persist_header_and_sb(txg)
     }

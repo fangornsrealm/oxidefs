@@ -17,7 +17,11 @@ impl DslPool {
 
     /// Read one 512-byte dnode record verbatim from the vdev (a raw physical
     /// read — the dnode record is not a checksummed data block).
-    pub(super) fn read_dnode_record(&self, offset: u64, txg: Txg) -> OxideResult<[u8; DNODE_MIN_SIZE]> {
+    pub(super) fn read_dnode_record(
+        &self,
+        offset: u64,
+        txg: Txg,
+    ) -> OxideResult<[u8; DNODE_MIN_SIZE]> {
         let bytes = self.read_raw(offset, DNODE_MIN_SIZE as u64, txg)?;
         if bytes.len() < DNODE_MIN_SIZE {
             return Err(Error::InvalidArgument);
@@ -58,11 +62,11 @@ impl DslPool {
     /// it does not reach the 12.5% savings). Returns the final [`BlkPtr`]
     /// (DVAs in replica order, `asize` = the stored size; C `nv_dva` = the
     /// non-zero replica count).
-    /// `offs` must carry at least one non-zero offset.
+    /// `dvas` must carry at least one non-zero offset.
     pub(super) fn write_mos_block(
         &mut self,
         size: u64,
-        offs: [u64; 3],
+        dvas: [(u64, u64); 3],
         type_: u8,
         level: u8,
         zb: Zbookmark,
@@ -72,7 +76,7 @@ impl DslPool {
         arc_write_replicas(
             zb,
             size,
-            &offs,
+            &dvas,
             type_,
             level,
             ZioCompress::Lz4,
@@ -92,7 +96,7 @@ impl DslPool {
     pub(super) fn write_plain_block(
         &mut self,
         size: u64,
-        offs: [u64; 3],
+        dvas: [(u64, u64); 3],
         type_: u8,
         level: u8,
         zb: Zbookmark,
@@ -102,7 +106,7 @@ impl DslPool {
         arc_write_replicas(
             zb,
             size,
-            &offs,
+            &dvas,
             type_,
             level,
             ZioCompress::Off,
@@ -362,7 +366,11 @@ impl DslPool {
 /// C `zap_remove` with the ENOENT tolerance of
 /// `dsl_prop_set_sync_impl` (C's `ASSERT(err == 0 || err == ENOENT)`
 /// on every removal in the switch).
-pub(super) fn zap_remove_tolerant(zap: &mut Zap, io: &ZapIo<DslExecutor>, name: &[u8]) -> OxideResult<()> {
+pub(super) fn zap_remove_tolerant(
+    zap: &mut Zap,
+    io: &ZapIo<DslExecutor>,
+    name: &[u8],
+) -> OxideResult<()> {
     match zap.remove(name, io) {
         Ok(()) => Ok(()),
         Err(Error::NotFound) => Ok(()),

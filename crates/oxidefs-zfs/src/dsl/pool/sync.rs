@@ -160,7 +160,10 @@ impl DslPool {
     ///   [`SYNC_SPACE_MAP_MAX_PASSES`] passes (a runaway map);
     /// - the MOS write error.
     pub(super) fn sync_space_maps(&mut self, txg: Txg) -> OxideResult<(bool, bool)> {
-        let Some(group) = &self.sb.c_space else {
+        // Phase 1: a single-top pool carries exactly one group (vdev 0), so the
+        // space-map sync writes that group's maps. Multi-top (phase 4) syncs
+        // each top's group to its own `metaslab_array`.
+        let Some(group) = self.sb.c_space.as_ref().and_then(|space| space.first()) else {
             return Ok((false, false));
         };
         if self.space_map_objs.is_empty() {
@@ -262,7 +265,15 @@ impl DslPool {
                     slot.expect("an existing space-map object id")
                 };
                 phys.smp_object = objid;
-                let header = phys.to_bytes_v0().to_vec();
+                // The `com.delphix:spacemap_histogram` feature is active on
+                // this pool, so C reads the full 320-byte `space_map_phys_t`
+                // (`SPACE_MAP_PHYS_SIZE`). Emitting the 24-byte V0 form made
+                // C's `metaslab_set_fragmentation` see a short record and
+                // force-condense the space map, which — over the shared
+                // `metaslab_array` — is what panicked `metaslab_sync`
+                // (metaslab.c:4518). The histogram is already populated by
+                // `SpaceMap::encode`, so the 320-byte header is complete.
+                let header = phys.to_bytes().to_vec();
                 if !fresh
                     && self.space_map_state[m].as_ref() == Some(&(header.clone(), body.clone()))
                 {
@@ -433,7 +444,7 @@ impl DslPool {
         let mut changed: Vec<u64> = Vec::new();
         for (dsobj, ds) in self.datasets.iter_mut() {
             let before = ds.zil.lock().header;
-            ds.zil_sync(txg64, &mut self.sb);
+            ds.zil_sync(txg64, &mut self.sb)?;
             if ds.zil.lock().header != before {
                 changed.push(*dsobj);
             }

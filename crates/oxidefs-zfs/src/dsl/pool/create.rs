@@ -1174,7 +1174,7 @@ impl DslPool {
                 // reserve a fresh one at the new stored size.
                 Some(m) => {
                     if m.ours {
-                        self.sb.free_block_replicas(&m.offs, m.asize);
+                        self.sb.free_block_replicas(&m.offs, m.asize)?;
                     }
                     let offs = self.sb.alloc_block_replicas(stored, self.sb.mos_copies())?;
                     MosBlock {
@@ -1227,7 +1227,7 @@ impl DslPool {
         if excess > 0 {
             for m in self.mos_array_offs.split_off(n_blocks as usize) {
                 if m.ours {
-                    self.sb.free_block_replicas(&m.offs, m.asize);
+                    self.sb.free_block_replicas(&m.offs, m.asize)?;
                 }
             }
         }
@@ -1268,7 +1268,7 @@ impl DslPool {
             if off != 0 {
                 self.write_plain_block(
                     DNODE_BYTES,
-                    [off, 0, 0],
+                    [(0, off), (0, 0), (0, 0)],
                     ot::DNODE,
                     0,
                     zero_zb,
@@ -1276,7 +1276,7 @@ impl DslPool {
                     txg,
                 )?;
             }
-            self.sb.free_block(off, DNODE_BYTES);
+            self.sb.free_block(0, off, DNODE_BYTES)?;
         }
 
         // 2) The meta-dnode (object 0): type 10, interior shift 17, 16 KiB data.
@@ -1299,7 +1299,7 @@ impl DslPool {
             // back at its stored size — only OX-owned ones are freeable).
             if let Some(m) = self.mos_ind_off.take() {
                 if m.ours {
-                    self.sb.free_block_replicas(&m.offs, m.asize);
+                    self.sb.free_block_replicas(&m.offs, m.asize)?;
                 }
             }
         } else {
@@ -1320,7 +1320,7 @@ impl DslPool {
                 Some(m) if m.asize >= stored => m,
                 Some(m) => {
                     if m.ours {
-                        self.sb.free_block_replicas(&m.offs, m.asize);
+                        self.sb.free_block_replicas(&m.offs, m.asize)?;
                     }
                     let offs = self.sb.alloc_block_replicas(stored, self.sb.mos_copies())?;
                     MosBlock {
@@ -1372,7 +1372,7 @@ impl DslPool {
             Some(m) if m.asize >= stored => m,
             Some(m) => {
                 if m.ours {
-                    self.sb.free_block_replicas(&m.offs, m.asize);
+                    self.sb.free_block_replicas(&m.offs, m.asize)?;
                 }
                 let offs = self.sb.alloc_block_replicas(stored, self.sb.mos_copies())?;
                 MosBlock {
@@ -1561,7 +1561,7 @@ impl DslPool {
     /// - [`Error::NoSpaceLeft`] — the vdev is too small for the ZPL tree;
     /// - the mapped ZIO error on a write failure.
     pub fn assemble_data_objset_root(&mut self, txg: Txg) -> OxideResult<BlkPtr> {
-        let os_off = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
+        let (_, os_off) = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
         self.data_root_offs.insert(self.root_dsobj, os_off);
         self.write_data_objset_root_at(self.root_dsobj, os_off, txg)
     }
@@ -1648,7 +1648,7 @@ impl DslPool {
         let zb = Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0);
         let mut bp = self.write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [offset, 0, 0],
+            [(0, offset), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             zb,
@@ -1672,13 +1672,20 @@ impl DslPool {
         fill: u64,
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
-        let off = self.sb.alloc_block(data.len() as u64)?;
+        let (_, off) = self.sb.alloc_block(data.len() as u64)?;
         // The data objset's id is the dataset's dnode id in the MOS (C
         // `dp_map` key) — the ARC key space of its blocks (unique per
         // (dataset, slot)).
         let zb = Zbookmark::from_parts(dsobj, slot, 0, 0);
-        let mut bp =
-            self.write_plain_block(data.len() as u64, [off, 0, 0], type_, level, zb, data, txg)?;
+        let mut bp = self.write_plain_block(
+            data.len() as u64,
+            [(0, off), (0, 0), (0, 0)],
+            type_,
+            level,
+            zb,
+            data,
+            txg,
+        )?;
         bp.fill = fill;
         Ok(bp)
     }
@@ -1709,7 +1716,7 @@ impl DslPool {
         let off = match self.data_root_offs.get(&dsobj).copied() {
             Some(o) => o,
             None => {
-                let o = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
+                let (_, o) = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
                 self.data_root_offs.insert(dsobj, o);
                 o
             }
@@ -1910,8 +1917,8 @@ impl DslPool {
         //    slot range; offsets are reused in place where recorded (K4).
         let mut level0: Vec<BlkPtr> = Vec::with_capacity(n_blocks as usize);
         for i in 0..n_blocks {
-            let off = match offs.level0.get(i as usize).copied().flatten() {
-                Some(o) => o,
+            let (_, off) = match offs.level0.get(i as usize).copied().flatten() {
+                Some(o) => (0, o),
                 None => self.sb.alloc_block(DNODE_ARRAY_BLK)?,
             };
             if (i as usize) < offs.level0.len() {
@@ -1956,7 +1963,7 @@ impl DslPool {
                 .count() as u64;
             let mut lbp = self.write_plain_block(
                 DNODE_ARRAY_BLK,
-                [off, 0, 0],
+                [(0, off), (0, 0), (0, 0)],
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(dsobj, 0, 0, i),
@@ -1972,7 +1979,7 @@ impl DslPool {
         if excess > 0 {
             for off in offs.level0.split_off(n_blocks as usize) {
                 if let Some(o) = off {
-                    self.sb.free_block(o, DNODE_ARRAY_BLK);
+                    self.sb.free_block(0, o, DNODE_ARRAY_BLK)?;
                 }
             }
         }
@@ -2009,7 +2016,7 @@ impl DslPool {
             if off != 0 {
                 self.write_plain_block(
                     DNODE_BYTES,
-                    [off, 0, 0],
+                    [(0, off), (0, 0), (0, 0)],
                     ot::DNODE,
                     0,
                     zero_zb,
@@ -2017,7 +2024,7 @@ impl DslPool {
                     txg,
                 )?;
             }
-            self.sb.free_block(off, DNODE_BYTES);
+            self.sb.free_block(0, off, DNODE_BYTES)?;
         }
 
         // 2) The meta-dnode chain, bottom-up: level 1 re-points at the
@@ -2076,7 +2083,10 @@ impl DslPool {
         // to preserve, while a fresh allocation holds unallocated space.
         let (root_off, root_fresh) = match offs.root {
             Some(o) => (o, false),
-            None => (self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?, true),
+            None => {
+                let (_, o) = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
+                (o, true)
+            }
         };
         let cur_bp = BlkPtr::from_raw(self.datasets.get(&dsobj).ok_or(Error::Corrupt)?.ds.ds_bp);
         if cur_bp.is_hole() {
@@ -2120,7 +2130,7 @@ impl DslPool {
         };
         let mut root_bp = self.write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [root_off, 0, 0],
+            [(0, root_off), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
@@ -2171,8 +2181,8 @@ impl DslPool {
         if (lvl as usize) > offs.interior.len() {
             return Err(Error::Corrupt);
         }
-        let off = match offs.interior[(lvl as usize) - 1] {
-            Some(o) => o,
+        let (_, off) = match offs.interior[(lvl as usize) - 1] {
+            Some(o) => (0, o),
             None => self.sb.alloc_block(ind_size)?,
         };
         offs.interior[(lvl as usize) - 1] = Some(off);
@@ -2185,7 +2195,7 @@ impl DslPool {
         }
         let mut bp = self.write_plain_block(
             ind_size,
-            [off, 0, 0],
+            [(0, off), (0, 0), (0, 0)],
             ot::DNODE,
             lvl as u8,
             Zbookmark::from_parts(dsobj, 0, lvl, 0),

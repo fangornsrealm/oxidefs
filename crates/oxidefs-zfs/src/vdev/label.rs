@@ -904,6 +904,24 @@ fn leaf_index(vdevs: &[Vdev], idx: usize) -> usize {
     vdevs[..=idx].iter().filter(|v| is_leaf(v)).count() - 1
 }
 
+/// `idx`'s position among the table's tops (only meaningful when
+/// [`is_top`] holds): the count of tops strictly before `idx` in pre-order.
+///
+/// A top added after create (K7-4 `vdev_add`) is a later position — the
+/// pool's per-vdev ZAP objects were allocated only for the **first** top at
+/// create time (one `top_zap`), so the add path stamps `vdev_zap_top` only
+/// for `top_index == 0` (the top that owns the ZAP) and leaves the added
+/// top's key absent (C tolerates the omission — `vdev_alloc` reads the
+/// per-vdev zap keys only when present).
+fn top_index(vdevs: &[Vdev], idx: usize) -> usize {
+    vdevs[..=idx]
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| is_top(vdevs, *i))
+        .count()
+        - 1
+}
+
 /// Recursively build the per-vdev config nvlist (OpenZFS
 /// `vdev_config_generate`), over the flat pre-order vdev table.
 ///
@@ -967,8 +985,37 @@ fn node_config(
         // space-map sync it is stamped with the real object id.
         // `metaslab_shift` is the Klaras geometry derived from
         // `asize` (C `vd->vdev_ms_shift`).
-        nv.set_u64("metaslab_array", metaslab_array.unwrap_or(0));
-        nv.set_u64("metaslab_shift", super::metaslab_shift_for(vd.asize()));
+        //
+        // C derives this surface from **per-vdev state** (C
+        // `vdev_noalloc` / `vdev_ms_array` / `vdev_ms_shift`, read back in
+        // `vdev_alloc`, vdev.c:1015-1022), not from the top's position. A top
+        // is either a real allocating top (`noalloc == false`, `ms_shift > 0`)
+        // or a config-only top (`noalloc == true`, `ms_shift == 0` →
+        // `vdev_metaslab_init` early-returns, vdev.c:1632, so C allocates no
+        // metaslabs for it). The state is set from the label on import
+        // (`build_node`) and on the `vdev_add` path, so a re-emit is faithful
+        // per-vdev. Emitting a real `ms_shift` on a config-only top is what
+        // wedged C: C would open metaslabs over a shared `metaslab_array`
+        // object at the same `ms_id` as the other top, and a space-map condense
+        // write-back of `vdev_ms_array[ms_id]` (metaslab.c:3995) clobbers the
+        // other top's pointer → `metaslab_sync` VERIFY (metaslab.c:4518 →
+        // `spl_panic`). `nonallocating` is emitted **only when set** (C
+        // `vdev_label.c`: `if (vd->vdev_noalloc)`).
+        if vd.noalloc {
+            nv.set_u64("metaslab_array", 0);
+            nv.set_u64("metaslab_shift", 0);
+            nv.set_u64("nonallocating", 1);
+        } else {
+            nv.set_u64(
+                "metaslab_array",
+                vd.ms_array.or(metaslab_array).unwrap_or(0),
+            );
+            nv.set_u64(
+                "metaslab_shift",
+                vd.ms_shift
+                    .unwrap_or_else(|| super::metaslab_shift_for(vd.asize())),
+            );
+        }
         nv.set_u64("ashift", vd.ashift() as u64);
         nv.set_u64("asize", vd.asize());
         nv.set_u64("min_alloc", min_alloc(vd));
@@ -991,13 +1038,26 @@ fn node_config(
         // gated on `vdev_root_ops` + `SPA_FEATURE_AVZ_V2` active — both hold
         // for this pool (`label_features` enables the feature), so it is
         // always stamped here.
+        //
+        // The layout names the ZAPs allocated at **create** time (the first
+        // top + its leaves, the pool's `has_per_vdev_zaps` set). A top added
+        // later (K7-4) owns **no** ZAP objects — its leaves were never
+        // allocated, so stamping a key for them would (a) index past the
+        // layout's `leaf_zaps` (out of bounds) and (b) name an object id
+        // that collides with an existing one. The layout is leaf-count-
+        // based, so the original leaves are exactly the first `leaf_zaps`
+        // in pre-order (an added top appends after them); bound the leaf
+        // index and stamp `vdev_zap_top` only for the first top (the one
+        // that owns the `top_zap`). C reads a per-vdev zap key only when
+        // present, so the added top's vdevs carry none — tolerated by the
+        // import gate (the sentinel + `vdev_zap_map` stay present).
         if is_leaf(vd) {
-            nv.set_u64(
-                "com.delphix:vdev_zap_leaf",
-                zaps.leaf_zaps[leaf_index(vdevs, idx)],
-            );
+            let li = leaf_index(vdevs, idx);
+            if li < zaps.leaf_zaps.len() {
+                nv.set_u64("com.delphix:vdev_zap_leaf", zaps.leaf_zaps[li]);
+            }
         }
-        if is_top(vdevs, idx) {
+        if is_top(vdevs, idx) && top_index(vdevs, idx) == 0 {
             nv.set_u64("com.delphix:vdev_zap_top", zaps.top_zap);
         }
         if matches!(vd.kind, super::VdevKind::Root) {
@@ -1074,16 +1134,31 @@ fn config_head(name: &str, pool_guid: u64, txg: u64, state: u64, vdevs: &[Vdev])
 /// `spa_config_generate` with `vd != rvd`) from the flat pre-order vdev
 /// table.
 ///
-/// The table must be pre-order with the root at index 0. The label's
-/// `vdev_tree` starts at the pool's *top* vdev — a single top vdev is
-/// emitted directly (C `vdev_tree_config` drops the root wrapper for a
-/// single-disk pool), multiple tops are emitted under a `root` node.
-/// `top_guid` is the top vdev's guid; `guid` is the guid of the **leaf
-/// whose label this config is written to** (`leg_guid`) — C
-/// `spa_config_generate` stamps the head `guid` from the vdev being
-/// labelled (`vd->vdev_guid`), so in a mirror pool the two legs carry
-/// different head `guid`s (equal for a single-disk pool, where leaf ==
-/// top).
+/// The table must be pre-order with the root at index 0. The label is
+/// written to **one leg** (the leaf named by `leg_guid`) and must describe
+/// **that leg's own top** — the C import contract (libzfs
+/// `zutil_import.c`): `add_config` groups a pool's labels by `top_guid` into
+/// one top-level vdev per distinct `top_guid`, then `get_configs` reads each
+/// top's `vdev_tree` + `id` and **synthesizes the pool's root over the
+/// collected per-top subtrees**. So:
+///
+/// - `top_guid` is the guid of the **top vdev that owns this leg** (a
+///   single-top pool: that one top; a multi-top pool: this leg's own top,
+///   so each top's legs carry a distinct `top_guid`);
+/// - `vdev_tree` is **that top's subtree only** (type `mirror` / `raidz` /
+///   `file` — **no `root` wrapper**), with the top node's `id` = its
+///   position among the root's `children`;
+/// - `guid` is the guid of the **leaf whose label this is** (`leg_guid`) —
+///   C `spa_config_generate` stamps the head `guid` from the vdev being
+///   labelled (`vd->vdev_guid`), so the two legs of a mirror carry different
+///   head `guid`s (equal for a single-disk pool, where leaf == top);
+/// - `vdev_children` is the total number of top-level vdevs
+///   (`root.children`), regardless of which top this leg belongs to.
+///
+/// A root-wrapped `vdev_tree` with `top_guid == pool_guid` (the shape a
+/// single-top pool must NOT have and a multi-top pool must never have) makes
+/// C collapse every leg into one top and nest a `root` inside the
+/// synthesized root → `vdev_alloc` `ERANGE` abort (rc 134) on import.
 ///
 /// `metaslab_array` (the top vdev's `metaslab_array` entry) is the
 /// `metaslab_array` object id (C `vd->vdev_ms_array`); `None` stamps `0`
@@ -1100,20 +1175,32 @@ pub fn vdev_config_generate(
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
     let root = &vdevs[0];
+    // Resolve the leg this label is written to (its guid is `leg_guid`),
+    // then the **top vdev that owns it** (C `vd->vdev_top`): a leaf points
+    // at its top; a vdev that is its own top (single-disk pool, or the
+    // display-only status path that passes a top/root guid) resolves to
+    // itself. The label carries that top's subtree, not the root-wrapped
+    // pool tree (see the doc note on the C import contract).
+    let leg_idx = vdevs
+        .iter()
+        .position(|v| v.guid == leg_guid)
+        .expect("leg_guid must name a vdev in the table");
+    let top_idx = vdevs[leg_idx]
+        .top
+        .map(|t| t.get() as usize - 1)
+        .unwrap_or(leg_idx);
+    // The top's `id` is its position among the root's `children` (C
+    // `vdev_top_config_generate` emits `id` = the top's slot in the pool).
+    let top_id_val = top_idx as u64 + 1;
+    let id = root
+        .children
+        .iter()
+        .position(|c| c.get() == top_id_val)
+        .unwrap_or(0) as u64;
+
     // The vdev-label config (`vd != rvd`) omits the `VDEV_CONFIG_MOS`-only
-    // keys — no `vdev_zaps` layout.
-    let (top_idx, tree) = if root.children.len() == 1 {
-        let top = root.children[0].get() as usize - 1;
-        (
-            top,
-            node_config(vdevs, top, 0, create_txg, metaslab_array, None),
-        )
-    } else {
-        (
-            0,
-            node_config(vdevs, 0, 0, create_txg, metaslab_array, None),
-        )
-    };
+    // keys — no `vdev_zaps` layout — and starts at the leg's own top.
+    let tree = node_config(vdevs, top_idx, id, create_txg, metaslab_array, None);
 
     let mut config = config_head(name, pool_guid, txg, state, vdevs);
     config.set_u64("top_guid", vdevs[top_idx].guid);
@@ -1630,6 +1717,88 @@ mod tests {
         );
         assert!(disks[0].get_u64("com.delphix:vdev_zap_top").is_none());
         assert!(disks[0].get_u64("com.klarasystems:vdev_zap_root").is_none());
+    }
+
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn mos_config_emits_each_top_s_own_metaslab_surface() {
+        // W1 regression: the per-top metaslab / alloc surface is **state-driven**
+        // (C `vdev_noalloc` / `vdev_ms_array` / `vdev_ms_shift`), not positional.
+        // A C-added real top keeps its own `ms_array`/`ms_shift` (the z2ox
+        // case); an OX-added config-only top is emitted non-allocating (the
+        // ox2z case). This is the class behind the C `metaslab_sync` wedge
+        // (`metaslab.c:4514-4518`): the old positional rule flattened every top
+        // after the first to `metaslab_shift:0 / nonallocating:1`, so C re-opened
+        // a C-built real top as config-only while its space maps stayed
+        // referenced → a `vdev_ms_array[ms_id]` write-back collided and the
+        // VERIFY fired.
+        use crate::vdev::Vdev;
+        use core::num::NonZeroU64;
+        let mut root = Vdev::new_root().unwrap();
+        root.guid = 1000;
+        // Two single-disk tops, each its own top (leaf == top).
+        root.children = vec![NonZeroU64::new(2).unwrap(), NonZeroU64::new(3).unwrap()];
+
+        // Top A: a real allocating top with its OWN metaslab surface (a C-added
+        // top — the z2ox case). Its `ms_array`/`ms_shift` come from the label.
+        let mut top_a = Vdev::new_disk("/dev/a", 2000).unwrap();
+        top_a.top = NonZeroU64::new(2);
+        top_a.parent = NonZeroU64::new(1);
+        top_a.set_ashift(12);
+        top_a.set_asize(1 << 30);
+        top_a.noalloc = false;
+        top_a.ms_array = Some(512); // its own object, not the live fallback below
+        top_a.ms_shift = Some(29);
+
+        // Top B: a config-only top (an OX-added top — the ox2z case): no
+        // metaslabs / space maps.
+        let mut top_b = Vdev::new_disk("/dev/b", 3000).unwrap();
+        top_b.top = NonZeroU64::new(3);
+        top_b.parent = NonZeroU64::new(1);
+        top_b.set_ashift(12);
+        top_b.set_asize(1 << 30);
+        top_b.noalloc = true;
+
+        let vdevs = vec![root, top_a, top_b];
+        let zaps = VdevZapLayout::for_vdevs(&vdevs); // 2 leaves
+                                                     // The live pool's metaslab-array object (the emit fallback) is 4096 —
+                                                     // top A's own 512 must win.
+        let config = vdev_mos_config_generate(
+            &vdevs,
+            "mp",
+            1000,
+            3,
+            POOL_STATE_ACTIVE,
+            1,
+            Some(4096),
+            &zaps,
+        );
+
+        let tree = config.get_nvlist("vdev_tree").unwrap();
+        let tops = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(tops.len(), 2, "both tops are present in the tree");
+
+        // Top A (real): its OWN metaslab surface, no `nonallocating` key.
+        assert_eq!(
+            tops[0].get_u64("metaslab_array"),
+            Some(512),
+            "a real top emits its own metaslab-array object (not the live fallback)"
+        );
+        assert_eq!(
+            tops[0].get_u64("metaslab_shift"),
+            Some(29),
+            "a real top emits its own shift"
+        );
+        assert!(
+            tops[0].get_u64("nonallocating").is_none(),
+            "a real top carries no `nonallocating` key (C emits it only when set)"
+        );
+
+        // Top B (config-only): `ms_shift == 0` makes C's `vdev_metaslab_init`
+        // early-return (vdev.c:1632), so C allocates no metaslabs for it.
+        assert_eq!(tops[1].get_u64("metaslab_array"), Some(0));
+        assert_eq!(tops[1].get_u64("metaslab_shift"), Some(0));
+        assert_eq!(tops[1].get_u64("nonallocating"), Some(1));
     }
 
     #[cfg(not(feature = "no_std"))]

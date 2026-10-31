@@ -41,7 +41,11 @@ pub(super) fn default_arc_target(data_region_size: u64) -> u64 {
 /// is a RAID-Z, otherwise the mirror/single-leg pool executor. `legs` is the
 /// leaf devices in config order; a RAID-Z's first `nparity` legs are its
 /// parity columns (the executor maps window `0..nparity` → parity).
-pub(super) fn dsl_executor(top_idx: usize, vdevs: &[Vdev], legs: Vec<Arc<dyn BlockIo>>) -> DslExecutor {
+pub(super) fn dsl_executor(
+    top_idx: usize,
+    vdevs: &[Vdev],
+    legs: Vec<Arc<dyn BlockIo>>,
+) -> DslExecutor {
     if vdevs[top_idx].kind == VdevKind::Raidz {
         DslExecutor::new(RaidzExecutor::new(
             legs,
@@ -171,6 +175,17 @@ pub(super) fn build_node(
         // is rejected by the kind's `open` (`BadLabel`).
         vd.nparity = node.get_u64("nparity").unwrap_or(1) as u8;
     }
+
+    // Per-top metaslab / alloc surface (C `vdev_noalloc` / `vdev_ms_array` /
+    // `vdev_ms_shift`, read back in `vdev_alloc`, vdev.c:1015-1022). C emits
+    // the keys only on tops (`vd == vd->vdev_top`, vdev_label.c:504-522), so
+    // they are absent on a composite/leaf → the defaults below. Carrying the
+    // label's own values (not a positional rule) is what makes a re-emit
+    // faithful per-vdev (W1): a C-added real top keeps its real `ms_shift` /
+    // `ms_array` instead of being flattened into a config-only top.
+    vd.noalloc = node.get_u64("nonallocating").unwrap_or(0) != 0;
+    vd.ms_array = node.get_u64("metaslab_array").filter(|&v| v != 0);
+    vd.ms_shift = node.get_u64("metaslab_shift").filter(|&v| v != 0);
 
     let own_id = NonZeroU64::try_from(vdevs.len() as u64 + 1).map_err(|_| Error::Internal)?;
     // `top` semantics (C `vdev_top_update`): the root has no top, the

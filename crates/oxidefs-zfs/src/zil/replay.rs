@@ -410,29 +410,36 @@ impl Zilog {
         if !log.is_hole() {
             self.replay(executor)?;
         }
-        self.crash_clean(sb);
+        self.crash_clean(sb)?;
         Ok(())
     }
 
     /// `zil_crash_clean(zl)` — after a successful replay: free every
     /// replayed log block (and the in-memory LWBs), and reset the header to
     /// a clean state.
-    pub fn crash_clean(&mut self, sb: &mut DmuSuperblock) {
-        let mut freed: Vec<(u64, u64)> = Vec::new();
+    ///
+    /// # Errors
+    ///
+    /// As [`DmuSuperblock::free_block`]: a block's region not allocated (a
+    /// double-free, or an out-of-model top vdev — the K7-4 limit).
+    pub fn crash_clean(&mut self, sb: &mut DmuSuperblock) -> OxideResult<()> {
+        let mut freed: Vec<(u64, u64, u64)> = Vec::new();
         for lwb in self.crash_lwbs.iter().chain(self.lwbs.iter()) {
             let off = lwb.blk.blk_dva[0].offset;
+            let vdev = lwb.blk.blk_dva[0].vdev;
             if off != 0 {
-                freed.push((off, lwb.sz));
+                freed.push((vdev, off, lwb.sz));
             }
         }
-        for (off, sz) in freed {
-            sb.free_block(off, sz);
+        for (vdev, off, sz) in freed {
+            sb.free_block(vdev, off, sz)?;
         }
         self.crash_lwbs.clear();
         self.lwbs.clear();
         self.header.zh_replay_seq = 0;
         self.header.set_log(BlkPtr::ZERO);
         self.header.zh_flags &= !ZIL_REPLAY_NEEDED;
+        Ok(())
     }
 
     // -- destroy (C `zil_destroy_sync` / `zil_noop_log_record`) ------------
@@ -469,15 +476,15 @@ impl Zilog {
 
         // Free every LWB but the first (C `zil_destroy` keeps the first
         // block valid; the rest is reclaimed by the clean).
-        let freed: Vec<(u64, u64)> = self
+        let freed: Vec<(u64, u64, u64)> = self
             .lwbs
             .iter()
             .skip(1)
-            .map(|lwb| (lwb.blk.blk_dva[0].offset, lwb.sz))
+            .map(|lwb| (lwb.blk.blk_dva[0].vdev, lwb.blk.blk_dva[0].offset, lwb.sz))
             .collect();
-        for (off, sz) in freed {
+        for (vdev, off, sz) in freed {
             if off != 0 {
-                sb.free_block(off, sz);
+                sb.free_block(vdev, off, sz)?;
             }
         }
         self.lwbs.truncate(1);

@@ -167,6 +167,12 @@ re-run (`l3x_clone_destroy.sh`) is pending a VM reboot** (C module dead).
 - B→A **write** of a non-clone destroy works (C re-imports cleanly).
 - **V1 force-semantics divergence** (headline; reproducible; both OX *and* the
   O2 test assert the inverted semantics).
+- **✅ W1 fixed (2026-10-31)** — the per-top `metaslab_array`/`shift`/
+  `nonallocating` surface is now carried in **per-vdev state** (`Vdev.noalloc` /
+  `ms_array` / `ms_shift`), populated from the label on import and emitted
+  state-driven (not by `top_index`); `vdev_add` marks the added top config-only.
+  Rust-side green (lib 1291, incl. the new regression). W2/W3/W4 intentionally
+  unchanged (oracle-matches). See **§7** + `parity_writes_findings.md`.
 
 **Ordered next (by expected value):**
 1. ✅ **L3x acceptance — PASS (2026-10-28, 22 ok / 0 fail)** — both waves
@@ -529,3 +535,202 @@ state is the very state C accepts). It was replaced in the infra with
 - All three P3.1 gate tests green; `gate_probe_feature_scan` probe test and
   all WDBG/ARCDBG/CKSUMDBG instrumentation removed.
 - `cargo check -p oxidefs-zfs`: clean, no warnings.
+
+---
+
+## 7. Writer surface (label-config / metaslab / feature emission) — audit 2026-10-31
+
+The "C panics on import / pool destroyed" wedge is a **writer-surface** bug:
+what OX writes to the label / MOS config on re-emission vs what C assumes it
+will find on import. **Root cause is confirmed this session — full findings
+(the code on both sides, the why-it-breaks, and the fix direction) are in
+[`parity_writes_findings.md`](parity_writes_findings.md), W1–W4.** The box was
+wedged during the audit; **every verdict below is source-derived (read-only)**,
+no ZFS command was run.
+
+| Step (what hits disk) | OX (oxidefs-zfs) | C (zfs-2.4.4) | Verdict |
+|---|---|---|---|
+| per-top `metaslab_array`/`shift`/`nonallocating` | NOW state-driven: `Vdev.noalloc/ms_array/ms_shift` + `node_config` + `build_node` populate + `vdev_add` set | read per-top state `vdev.c:1015-1022`; emit own state `vdev_label.c:504-522`; `ms_shift==0`⇒no metaslabs `vdev.c:1632`; add stamps real values + own ZAPs `spa.c:9190-9212` | ✅ **W1 FIXED** (state-driven, both directions) |
+| per-vdev ZAP stamp (`vdev_zap_top`/`_leaf`) | `node_config` `label.rs:1050-1062`; `VdevZapLayout` `label.rs:852-862` | added top MUST own its ZAPs (`ASSERT leaf_zap!=0`) `spa.c:9190-9212`; `vdev_label.c:581-606` | 🔴 **W1b** (couples W1) |
+| metaslab geometry (shift floor) | `metaslab_shift_for` `vdev/mod.rs:858-886` (`KLARAS_MIN_SHIFT=24`) | `vdev_metaslab_set_size` `vdev.c:2996-3038` (floor 16, **no** 24-floor); tunables `vdev.c:90-99` | ⚠️ **W2** — matches deployed oracle, not stock C |
+| `features_for_read` enabled set | `label_features` `label.rs:1282-1288` (emitted `label.rs:1206,1255`) | default-enabled `zfeature` superset `module/zfs/zfeature.c` | ⚠️ **W3** — reduced Klaras set; self-consistent for import |
+| create-time vdev/pool guid value | `guid_from_seed` `spa/mod.rs:211-225` | random `spa_generate_guid` when config guid==0 `vdev.c:700-735`; label's guid verbatim on import `vdev.c:2463` | ⚠️ **W4** — oracle masks guid; non-wedge |
+| config head (`version/name/state/txg/pool_guid/errata/min_alloc/max_alloc/hostname`) | `config_head` `label.rs:1114-1127` | `spa_config_generate` head `spa_config.c` | ❓ |
+| `hostname` value | `system_hostname` `label.rs:1267-1276` | `utsname()->nodename` | ❓ |
+| vdev-label vs MOS config split (`top_guid`/`guid`/`vdev_children` placement) | `vdev_config_generate` `label.rs:1162-1209`; `vdev_mos_config_generate` `label.rs:1233-1258` | `spa_config_generate` `vd!=rvd` / `vd==rvd` `spa_config.c:409-413` | ❓ (import contract in `label.rs:1129-1157`) |
+| `min_alloc` leaf-derivation | `min_alloc`/`pool_alloc` `label.rs:1086-1107` | `vdev_get_min_alloc` `vdev_label.c:513` | ❓ |
+| export re-emission of full config | `spa/export.rs:70-94` | `spa_export` state stamp `spa.c` | ⚠️ (feeds **W1** + **V1**) |
+| **z2ox multi-top EXPORT** (`dsl.sync` `Metaslab::free` of an unallocated region) | `spa/export.rs:44-47` (step 1 `dsl.sync`); `Metaslab::free` now fallible, propagates `NoSpaceLeft` to `Spa::export` | per-top `metaslab_free` over each top's own space map `metaslab.c` | 🔴 **E1** (multi-top `opool export` fails cleanly `no space left`, `rc=1` — **panic guarded**, was `rc=101` panic; single-top `rc=0`; **K7-4 single-address-space**, same root as **R1**; **NOT a W1 regression**; still blocks z2ox export→C re-import) |
+| space-map bonus V1 (committed length 320 vs V0 24) | `dsl/pool/sync.rs` | `metaslab.c` / `spacemap.c` | ✅ (V1 fixed, prior session) |
+
+**Model gap (the W1 root) — RESOLVED.** OX `Vdev` (`vdev/mod.rs`) now carries
+`noalloc` / `ms_array` / `ms_shift` (the C `vdev_noalloc` / `vdev_ms_array` /
+`vdev_ms_shift` fields), populated from the label on import (`build_node`) and
+emitted state-driven (`node_config` branches on `vd.noalloc`, not
+`top_index`); `vdev_add` marks an added top `noalloc`. So imported per-top real
+state is preserved and re-emitted faithfully.
+
+**Repro class (live re-run 2026-10-31).** ox2z **PASSES** (OX is the writer; the
+added top is state-marked `noalloc` and re-emitted as C's non-allocating shape).
+**z2ox W1 writer: PROVEN** — the OX import preserved each top's real state
+(top A `ms_array=256`, top B `ms_array=65`, both `ms_shift=24`/`noalloc=false`),
+so `node_config` (branches on `vd.noalloc`) would re-emit **both** tops as real
+(the W1 wedge — a real top flattened to config-only — is gone). **BUT the z2ox
+multi-top live proof is BLOCKED by E1** (see §9): `opool export` now **fails
+cleanly** in `dsl.sync` (`no space left on device`, `rc=1` — the former
+`metaslab free: NoSpaceLeft` panic is guarded by a fallible free path;
+multi-top specific, **K7-4 single-address-space**, same root as **R1**) *before*
+the label re-emit, so the "OX re-emits → C re-imports" step cannot be exercised
+until K7-4 (per-vdev DVA routing + per-top metaslabs) lands. Residual W1b
+(per-vdev ZAP stamp) remains a separate ZAP path.
+
+**Not yet line-checked (next).** `guid_from_seed` (`spa/mod.rs:211`) vs C
+path-derived guid (§2 G1 residual); `assemble_mos_root` dnode-array packing
+(`dsl/pool/create.rs:1074`) vs `dsl_pool_sync`; the export state stamp + force
+gate (**V1**); the per-vdev-ZAP *import* gate coupling (sentinel +
+`vdev_zap_map`, D2). A **fix plan follows later (user-driven)**.
+
+---
+
+## 8. R1 — z2ox multi-top READ-BACK = `Error::Corrupt` (read-path, 2026-10-31)
+
+**🔴 Root cause confirmed (source-derived) + EMPIRICALLY VERIFIED (A/B live run, 2026-10-31).** Full findings in
+[`parity_writes_findings.md`](parity_writes_findings.md), §R1.
+
+**Symptom (live).** C builds a 2-top pool (two 2-leg mirrors), writes 8 MiB,
+`zpool sync`, `zpool export`. OX `opool import` succeeds (both tops `ONLINE`);
+`ofs fs read <ds> payload.bin` → `rc=1`, empty file, `cannot read 'payload.bin':
+data corrupt or checksum mismatch` (`oxidefs_core::Error::Corrupt`, EIO).
+
+**Isolation experiment (RUN + CONFIRMED).** Single-top control `w1s1` (mirror,
+8 MiB): C write md5 `8c54362b58807cc13d75182952a35c85` → OX import → `ofs fs
+read` → read-back md5 **identical** (`✅`). Multi-top `w1proof` (2×2-leg): OX
+import OK, read-back **`Error::Corrupt` / empty**. The single-top-clean /
+multi-top-fail split is exactly R1's prediction — root cause confirmed by
+experiment, not just source.
+
+**Root cause.** OX's read path turns a DVA into a device I/O with **only
+`dva.offset` and never `dva.vdev`** — there is no `vdev_lookup(spa, dva_vdev)`
+equivalent anywhere in the OX read path:
+
+| Step | OX (oxidefs-zfs) | C (zfs-2.4.4) | Verdict |
+|---|---|---|---|
+| DVA→device I/O | `arc/mod.rs:768-772` `ArcCache::read` uses `dva.offset` only; `io/api.rs:44-49` `zio_read` + one fixed `BlockIo` backend | `module/zfs/spa.c` `spa_read` → `vdev_lookup(spa, dva_vdev)` picks the leg | ⚠️ **R1** (OX has no per-vdev routing) |
+| vdev id decode | `io/blkptr.rs:79-81` `DvaRaw::vdev()` (word0 bits 32-55) exists but is **never called** on read | read via `dva_vdev` | ⚠️ **R1** |
+| address space | one contiguous `[0, data_region_size)`; DVA `vdev` always 0 (`spa/vdev.rs:15-27`) | per-top metaslabs; DVA `vdev` = global pre-order id | ⚠️ **R1** (K7-4 scope) |
+
+**Why it fails on a C multi-top pool.** C stores blocks on specific legs, each
+DVA carrying a global pre-order vdev id + an offset relative to that leg. OX
+rebuilds the vdev table on import but reads **every** DVA from the **first top**
+at the DVA's offset. Top A blocks read back clean; **top B blocks read from top A
+at top-B-relative offsets → wrong bytes → checksum fail.**
+
+**Classification.** 🔴 root cause of the z2ox multi-top read-back failure.
+**Distinct from W1**: W1 is a *writer*-surface / label-re-emission concern
+(per-top `metaslab_array`/`shift`/`nonallocating`); R1 is a *reader*/
+address-space concern (DVA → leg). Fixing W1 cannot make OX read blocks on top B,
+because OX has no concept of "which leg this DVA points at."
+
+**Impact / scope.**
+- Multi-top z2ox read-back is **architecturally impossible** until OX implements
+  per-vdev DVA routing (K7-4: `vdev_lookup` + per-top metaslabs + a
+  multi-address-space write path). Not fixable by any writer-surface change.
+- **Single-top z2ox read-back should still work** (all blocks address the one
+  top) — the W1/data bar should be proven there; the multi-top cell is gated on
+  K7-4.
+- The always-on bidirectional harness must (a) use a **single-top** pool for the
+  z2ox read-back cell, or (b) mark the multi-top read-back cell **KNOWN-UNMET
+  (K7-4)** — not a regression.
+
+**Isolation experiment (C-side safe, no C re-import).** 1-top pool, write `A`;
+`zpool add` a 2nd top, write `B`; sync+export; OX import; read `A` and `B`.
+Under R1: `A` (top 1) clean, `B` (top 2) `Error::Corrupt`. If both behave the
+same, R1 is wrong and the cause is elsewhere.
+
+---
+
+## 9. E1 — z2ox multi-top **EXPORT** fails (`metaslab free: NoSpaceLeft`; sync-path, 2026-10-31) — **panic now guarded**
+
+**🔴 Live repro (2026-10-31), multi-top specific (A/B confirmed), same K7-4 root as R1 — NOT a W1 regression. Fixed this session: the `.expect` panic is replaced by fallible-free error propagation — the export now fails with a clean `NoSpaceLeft` error (`rc=1`) instead of a panic (`rc=101`); the multi-top export remains blocked on K7-4.**
+Full findings in [`parity_writes_findings.md`](parity_writes_findings.md), §E1.
+
+**Symptom (live, original).** OX `opool export w1proof` on the C-built 2-top pool panicked
+(**userland** — the box stays clean: D-state 0, zfs refcount 0, no kernel panic):
+```
+thread 'main' panicked at crates/oxidefs-zfs/src/metaslab/mod.rs:300:14:
+metaslab free: region must be allocated: NoSpaceLeft
+export rc=101
+```
+
+**Fixed (2026-10-31, live re-run).** The free path is now fallible end-to-end
+(`Metaslab::free`/`MetaslabGroup::free`/`DmuSuperblock::free_block`/
+`free_block_replicas` + callers across `dmu`/`dsl`/`zil`/`zfsfs`), so the
+`NoSpaceLeft`/`Corrupt` from a `SpaceMap::free` of an unallocated run propagates
+to `Spa::export` as a clean error:
+```
+OFS_ROOT=/tmp/w1proof/oxroot ./target/debug/opool export w1proof
+→ cannot export 'w1proof': no space left on device   (rc=1, no backtrace)
+```
+Single-top control `w1s1` still exports green (`rc=0`). Error-
+propagation was chosen over a silent no-op: a no-op free would hide double-frees
+and corrupt accounting (C detects double-frees under `ZFS_DEBUG_ZIO_FREE`);
+OX is now stricter than C's infallible `zfs_range_tree_subtract`. The
+`OFS_DEBUG_P07AB` free instrumentation was removed; C's own `w1proof` import was
+exported (box clean). **The multi-top export still fails**: the failing free is a
+top-B block (e.g. `0x2009000`, unallocated in OX's top-A map; `zdb`: C used
+top A 5.47M / top B 2.70M) that OX's one group cannot see — K7-4.
+
+**Isolation (live A/B).** Same command on the single-top `w1s1` control:
+**`rc=0` (success)**, D-state 0 → the failure is **multi-top specific**
+(single-top export unaffected by the guard).
+
+**Root cause (K7-4 single-address-space; same root as R1).** OX models a pool as
+**one global `MetaslabGroup`** (DVA `vdev` always 0, `spa/vdev.rs:15-27`). C's
+multi-top pool has **two distinct space maps** (`metaslab_array` object **256**
+on top A, object **65** on top B — confirmed on the C-orig labels and the
+OX-imported `Vdev` table). OX's one global metaslab group cannot represent both;
+during `dsl.sync` it `Metaslab::free`s a region (`metaslab/mod.rs:288-300`) its
+own space map reports as **not allocated** → `.expect("metaslab free: region must
+be allocated")` panics. This is the **sync/free** face of the same K7-4
+limitation that makes multi-top **read-back** fail (R1) — a **different code
+path**.
+
+**Relationship to W1 (proven independently).** The W1 label-config writer is
+**correct and proven for this pool**: the OX import preserved each top's real
+state (`Vdev` table: top A `noalloc=false, ms_array=256, ms_shift=24`; top B
+`noalloc=false, ms_array=65, ms_shift=24`), so `node_config` (branches on
+`vd.noalloc`, `label.rs:1004-1018`) would re-emit **both** tops as real.
+`mos_config_emits_each_top_s_own_metaslab_surface` pins this. E1 blocks the
+**full** export at the *sync* layer, but the W1 writer surface itself is
+faithful.
+
+| Step | OX (oxidefs-zfs) | C (zfs-2.4.4) | Verdict |
+|---|---|---|---|
+| export step 1 (`dsl.sync` → `Metaslab::free`) | `spa/export.rs:44-47`; `Metaslab::free` now fallible, propagates `NoSpaceLeft` to `Spa::export` | per-top `metaslab_free` over each top's own space map `metaslab.c` | 🔴 **E1** (multi-top export fails cleanly `NoSpaceLeft`, `rc=1`; **panic guarded**) |
+| address space | one global `MetaslabGroup`; DVA `vdev` always 0 (`spa/vdev.rs:15-27`) | per-top metaslabs; distinct space maps | 🔴 **K7-4 scope** (same root as R1) |
+
+**Impact / scope.** Still blocks the z2ox multi-top **export → C re-import** live
+proof — but as a **clean error**, not a panic. Multi-top z2ox is gated on K7-4
+(per-vdev DVA routing + per-top metaslabs) for **both** read-back (R1) and
+export (E1). **Not a W1 regression.** Design note:
+[`k7_4_design.md`](k7_4_design.md).
+
+**Phase 1 (K7-4, 2026-10-31).** `SpaSpace` + DVA-vdev threading landed
+(`k7_4_design.md` phase 1, verified): frees now route by the DVA's `vdev`
+(`DmuSuperblock::free_block(vdev, offset, size)` → `SpaSpace::free`), so a
+top-B DVA (vdev=1) names a top the phase-1 one-group model does not model, and
+the w1proof export now degrades as:
+```
+OFS_ROOT=/tmp/w1proof/oxroot ./target/debug/opool export w1proof
+→ cannot export 'w1proof': data corrupt or checksum mismatch   (rc=1, no backtrace)
+```
+`Corrupt` (not the phase-0 `NoSpaceLeft`) is the documented mapping for a DVA
+naming an unmodeled top (`SpaSpace::free` doc; C `metaslab_free_dva` asserts
+`vdev_lookup_top != NULL`) — stricter and safer than the phase-0 offset-only
+route, which would have silently freed the wrong region had a top-B offset fall
+inside an allocated range of top A's map. Single-top unchanged and re-verified:
+`w1s1` import rc=0 / export rc=0; ox2z C re-import **ONLINE, 0 errors**, the
+C-written payload reads back byte-identical (`w1s1/data/payload.bin` md5
+`8c54362b58807cc13d75182952a35c85`). Multi-top export remains blocked on
+phase 3 (multi-top import) + phase 4 (cross-top alloc/free + per-group
+space-map sync).

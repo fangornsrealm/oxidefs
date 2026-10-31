@@ -153,6 +153,15 @@ pub struct Spa {
     /// Pool creation txg (`ZPOOL_CONFIG_CREATE_TXG`).
     pub create_txg: u64,
 
+    /// The per-vdev ZAP object layout (D1/D2): the fixed ids the pool
+    /// allocated at create time for its `has_per_vdev_zaps` set (the root
+    /// + first top + their leaves). Stamped into the MOS config object on
+    /// every rewrite (create + the K7-4 `vdev_add` refresh); a top added
+    /// after create owns **no** ZAPs, so the layout (created from the
+    /// original leaf count) is kept as-is — [`vdev_mos_config_generate`
+    /// bounds the `vdev_zap_*` keys to the vdevs this layout names.
+    pub vdev_zaps: VdevZapLayout,
+
     // ── The pool's data layers (PLAN §8: the composer) ─────────────────
     /// The pool's address space as seen by the DMU/DSL layers: the smallest
     /// leaf's `psize` minus the two label regions (a mirror's is bounded by

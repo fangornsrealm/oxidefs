@@ -80,28 +80,42 @@ impl Zilog {
 
     /// `zil_free_log_block(zl, lwb)` — release an LWB block's pool space and
     /// drop it from this zilog's list (matched by block pointer).
-    pub fn free_log_block(&mut self, sb: &mut DmuSuperblock, lwb: &Lwb) {
+    ///
+    /// # Errors
+    ///
+    /// As [`DmuSuperblock::free_block`]: the block's region not allocated
+    /// (a double-free, or an out-of-model top vdev — the K7-4 limit).
+    pub fn free_log_block(&mut self, sb: &mut DmuSuperblock, lwb: &Lwb) -> OxideResult<()> {
         let off = lwb.blk.blk_dva[0].offset;
+        let vdev = lwb.blk.blk_dva[0].vdev;
         if off != 0 {
-            sb.free_block(off, lwb.sz);
+            sb.free_block(vdev, off, lwb.sz)?;
         }
         self.lwbs.retain(|l| l.blk != lwb.blk);
+        Ok(())
     }
 
     /// `zil_free_write(zl, lrw)` — release the data block of a
     /// `WR_INDIRECT` write record.
-    pub fn free_write(&mut self, sb: &mut DmuSuperblock, lrw: &LrWrite) {
+    ///
+    /// # Errors
+    ///
+    /// As [`DmuSuperblock::free_block`]: the block's region not allocated
+    /// (a double-free, or an out-of-model top vdev — the K7-4 limit).
+    pub fn free_write(&mut self, sb: &mut DmuSuperblock, lrw: &LrWrite) -> OxideResult<()> {
         let bp = BlkPtr::from_raw(lrw.lr_blkptr);
         if bp.is_hole() {
-            return;
+            return Ok(());
         }
         let off = bp.blk_dva[0].offset;
+        let vdev = bp.blk_dva[0].vdev;
         if off != 0 {
-            sb.free_block(off, bp.blk_dva[0].asize);
+            sb.free_block(vdev, off, bp.blk_dva[0].asize)?;
         }
         self.crash_lwbs.retain(|l| {
             l.blk.blk_dva[0].offset != off || l.blk.blk_dva[0].asize != bp.blk_dva[0].asize
         });
+        Ok(())
     }
 
     /// `zil_free_clone_range(zl, lr)` — a no-op (clone-range records are not
@@ -112,14 +126,25 @@ impl Zilog {
     /// record carries (the record itself lives in its LWB block): the
     /// `WR_INDIRECT` data block for `TX_WRITE`, the clone-range blocks for
     /// `TX_CLONE_RANGE`.
-    pub fn free_log_record(&mut self, sb: &mut DmuSuperblock, txtype: u64, lr: &[u8]) {
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::free_write`]: the record's data block's region not
+    /// allocated (a double-free, or an out-of-model top vdev — the K7-4
+    /// limit).
+    pub fn free_log_record(
+        &mut self,
+        sb: &mut DmuSuperblock,
+        txtype: u64,
+        lr: &[u8],
+    ) -> OxideResult<()> {
         match txtype {
             // A corrupt / short `lr` can't be parsed (`LrWrite::from_bytes`
             // asserts the record length). Skipping it leaks only the record's
             // auxiliary block (never a panic) — the record is unrecoverable.
             TX_WRITE if lr.len() >= LrWrite::SIZE => {
                 let lrw = LrWrite::from_bytes(lr);
-                self.free_write(sb, &lrw);
+                self.free_write(sb, &lrw)?;
             }
             TX_CLONE_RANGE if lr.len() >= LrCloneRange::SIZE => {
                 let lr = LrCloneRange::from_bytes(lr);
@@ -127,6 +152,7 @@ impl Zilog {
             }
             _ => {}
         }
+        Ok(())
     }
 
     // -- chain integrity -----------------------------------------------------
@@ -214,7 +240,7 @@ mod tests {
 
         // The clone's crash-clean reclaims the data block's space.
         let free_before = pool.sb.free_space();
-        clone.crash_clean(&mut pool.sb);
+        clone.crash_clean(&mut pool.sb).unwrap();
         assert!(clone.crash_lwbs.is_empty());
         assert_eq!(pool.sb.free_space(), free_before + 512);
 

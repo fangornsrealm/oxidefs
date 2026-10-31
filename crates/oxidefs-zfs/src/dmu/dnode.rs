@@ -98,7 +98,7 @@ use crate::io::zio::ZioExecutor;
 /// replicas, since the bytes are identical) plus the later replicas' DVAs.
 ///
 /// `type_` / `level` are set on every replica's blkptr (C `BP_SET_TYPE` /
-/// `BP_SET_LEVEL`). `offs` must carry at least one non-zero offset.
+/// `BP_SET_LEVEL`). `dvas` must carry at least one non-zero offset.
 ///
 /// `compress` is the requested compression (C `os_compress`): a MOS block is
 /// `ZIO_COMPRESS_LZ4` (C `dmu_objset.c:648`, the MOS-branch-only assignment),
@@ -111,7 +111,7 @@ use crate::io::zio::ZioExecutor;
 pub(crate) fn arc_write_replicas(
     zb: Zbookmark,
     lsize: u64,
-    offs: &[u64; 3],
+    dvas: &[(u64, u64); 3],
     type_: u8,
     level: u8,
     compress: ZioCompress,
@@ -120,7 +120,7 @@ pub(crate) fn arc_write_replicas(
     arc: &ArcCache,
     executor: &impl ZioExecutor,
 ) -> OxideResult<BlkPtr> {
-    let replicas: Vec<u64> = offs.iter().copied().filter(|&o| o != 0).collect();
+    let replicas: Vec<(u64, u64)> = dvas.iter().copied().filter(|&(_, o)| o != 0).collect();
     core::debug_assert!(
         !replicas.is_empty(),
         "at least one replica offset is required"
@@ -138,11 +138,11 @@ pub(crate) fn arc_write_replicas(
         _ => (lsize as usize, ZioCompress::Off),
     };
     let psize = stored as u64;
-    for (i, &off) in replicas.iter().enumerate() {
+    for (i, &(vdev, off)) in replicas.iter().enumerate() {
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = Dva {
             asize: psize,
-            vdev: 0,
+            vdev,
             offset: off,
             gang: false,
         };

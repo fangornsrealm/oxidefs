@@ -165,7 +165,17 @@ impl Deadlist {
     ///
     /// This is the P04 space-reclaim step: after it, `sb.free_space()` has
     /// grown by exactly the freed bytes.
-    pub fn process_sub_livelist(&mut self, sb: &mut DmuSuperblock, sub: Option<(u64, u64)>) -> u64 {
+    ///
+    /// # Errors
+    ///
+    /// As [`DmuSuperblock::free_block`]: an entry whose region is not
+    /// allocated (a double-free, or an out-of-model top vdev — the K7-4
+    /// limit) fails the call.
+    pub fn process_sub_livelist(
+        &mut self,
+        sb: &mut DmuSuperblock,
+        sub: Option<(u64, u64)>,
+    ) -> oxidefs_core::OxideResult<u64> {
         let to_free: Vec<(u64, u64)> = match sub {
             Some((start, end)) => self
                 .entries
@@ -176,11 +186,14 @@ impl Deadlist {
         };
         let mut freed = 0u64;
         for (offset, size) in to_free {
-            sb.free_block(offset, size);
+            // Phase 1: the deadlist is a single-top (offset, size) model —
+            // its blocks live on top 0. Multi-top (K7-4 phase 4) will carry
+            // the DVA's vdev per entry.
+            sb.free_block(0, offset, size)?;
             self.entries.remove(&offset);
             freed += size;
         }
-        freed
+        Ok(freed)
     }
 
     // -- persistence (the durable deadlist object form) -------------------
@@ -306,8 +319,8 @@ mod tests {
     fn process_sub_livelist_frees_blocks() {
         let vdev = 1 << 24;
         let mut sb = DmuSuperblock::new(vdev);
-        let off1 = sb.alloc_block(512).unwrap();
-        let off2 = sb.alloc_block(4096).unwrap();
+        let (_, off1) = sb.alloc_block(512).unwrap();
+        let (_, off2) = sb.alloc_block(4096).unwrap();
         let free_before = sb.free_space();
 
         let mut d = Deadlist::new();
@@ -315,7 +328,7 @@ mod tests {
         d.insert(off2, 4096);
         // Free a sub-range covering only the first block.
         let end = off1 + 512;
-        let freed = d.process_sub_livelist(&mut sb, Some((0, end)));
+        let freed = d.process_sub_livelist(&mut sb, Some((0, end))).unwrap();
         assert_eq!(freed, 512);
         assert_eq!(sb.free_space(), free_before + 512);
         // The second block is still allocated.
@@ -326,13 +339,13 @@ mod tests {
     fn process_sub_livelist_none_frees_all() {
         let vdev = 1 << 24;
         let mut sb = DmuSuperblock::new(vdev);
-        let off1 = sb.alloc_block(512).unwrap();
-        let off2 = sb.alloc_block(4096).unwrap();
+        let (_, off1) = sb.alloc_block(512).unwrap();
+        let (_, off2) = sb.alloc_block(4096).unwrap();
         let free_before = sb.free_space();
         let mut d = Deadlist::new();
         d.insert(off1, 512);
         d.insert(off2, 4096);
-        let freed = d.process_sub_livelist(&mut sb, None);
+        let freed = d.process_sub_livelist(&mut sb, None).unwrap();
         assert_eq!(freed, 512 + 4096);
         assert_eq!(sb.free_space(), free_before + 512 + 4096);
         assert!(d.is_empty());

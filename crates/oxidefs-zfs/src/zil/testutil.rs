@@ -52,11 +52,11 @@ impl Pool {
     /// Allocate a block of `size` bytes, write `bytes` to it, and return the
     /// block pointer (for `WR_INDIRECT` data blocks the tests need on device).
     pub fn write_block(&mut self, size: u64, bytes: &[u8]) -> BlkPtr {
-        let offset = self.sb.alloc_block(size).unwrap();
+        let (vdev, offset) = self.sb.alloc_block(size).unwrap();
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = crate::io::blkptr::Dva {
             asize: size,
-            vdev: 0,
+            vdev,
             offset,
             gang: false,
         };

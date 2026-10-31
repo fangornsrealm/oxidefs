@@ -65,11 +65,11 @@ impl Zilog {
     pub fn lwb_alloc(&mut self, sb: &mut DmuSuperblock, txg: u64) -> OxideResult<usize> {
         let sz = lwb_size(self);
         let min_sz = core::cmp::min(sz, 16384);
-        let offset = sb.alloc_block(sz)?;
+        let (vdev, offset) = sb.alloc_block(sz)?;
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = Dva {
             asize: sz,
-            vdev: 0,
+            vdev,
             offset,
             gang: false,
         };
@@ -83,11 +83,18 @@ impl Zilog {
     }
 
     /// `zil_free_lwb(lwb)` — release the pool space of an LWB block.
-    pub fn lwb_free(&mut self, sb: &mut DmuSuperblock, lwb: &Lwb) {
+    ///
+    /// # Errors
+    ///
+    /// As [`DmuSuperblock::free_block`]: the block's region not allocated
+    /// (a double-free, or an out-of-model top vdev — the K7-4 limit).
+    pub fn lwb_free(&mut self, sb: &mut DmuSuperblock, lwb: &Lwb) -> OxideResult<()> {
         let off = lwb.blk.blk_dva[0].offset;
+        let vdev = lwb.blk.blk_dva[0].vdev;
         if off != 0 {
-            sb.free_block(off, lwb.sz);
+            sb.free_block(vdev, off, lwb.sz)?;
         }
+        Ok(())
     }
 
     // -- commit (C `zil_commit` / `zil_commit_impl`) -----------------------
@@ -235,9 +242,14 @@ impl Zilog {
                     fire_callbacks(itx, -e.to_errno());
                 }
                 let off = self.lwbs[idx].blk.blk_dva[0].offset;
+                let vdev = self.lwbs[idx].blk.blk_dva[0].vdev;
                 let sz = self.lwbs[idx].sz;
                 if off != 0 {
-                    sb.free_block(off, sz);
+                    // Best-effort: the commit already failed with `e`, which
+                    // is the error that matters; a free that cannot be
+                    // honored (e.g. an out-of-model top vdev) does not
+                    // supersede it.
+                    let _ = sb.free_block(vdev, off, sz);
                 }
             }
             // The rolled-back LWBs are the last `written.len()` entries
@@ -293,22 +305,22 @@ impl Zilog {
     /// of the origin's reclaim. That gate lands with the DSL K5 clone path
     /// (the only producer of claimed blocks); until then the clone is the
     /// sole freeer of a claimed block, so the invariant holds.
-    pub fn clean(&mut self, sb: &mut DmuSuperblock, txg: u64) {
+    pub fn clean(&mut self, sb: &mut DmuSuperblock, txg: u64) -> OxideResult<()> {
         // Only free blocks whose every record is ≤ `txg` *and* the pool has
         // synced up to `txg` (the caller runs `sync(txg)` first — the C
         // `spa_sync` ordering).
         let freeable = self.last_synced_txg >= txg;
         if !freeable {
-            return;
+            return Ok(());
         }
-        let freed: Vec<(u64, u64)> = self
+        let freed: Vec<(u64, u64, u64)> = self
             .lwbs
             .iter()
             .filter(|lwb| lwb.max_txg <= txg)
-            .map(|lwb| (lwb.blk.blk_dva[0].offset, lwb.sz))
+            .map(|lwb| (lwb.blk.blk_dva[0].vdev, lwb.blk.blk_dva[0].offset, lwb.sz))
             .collect();
-        for (offset, sz) in freed {
-            sb.free_block(offset, sz);
+        for (vdev, offset, sz) in freed {
+            sb.free_block(vdev, offset, sz)?;
         }
         self.lwbs.retain(|lwb| lwb.max_txg > txg);
         // Re-point the chain head at the first surviving (oldest) block.
@@ -324,6 +336,7 @@ impl Zilog {
             // (C leaves an all-zero `zh_log` untouched).
             self.header.set_log(BlkPtr::ZERO);
         }
+        Ok(())
     }
 }
 
@@ -619,7 +632,7 @@ mod tests {
         let free_before = pool.sb.free_space();
         zl.sync(TXG);
         assert_eq!(zl.header.zh_replay_seq, 1);
-        zl.clean(&mut pool.sb, TXG);
+        zl.clean(&mut pool.sb, TXG).unwrap();
 
         assert_eq!(zl.lwbs.len(), 0);
         assert_eq!(pool.sb.free_space(), free_before + BLOCK_SIZE);
@@ -648,7 +661,7 @@ mod tests {
 
         let free_before = pool.sb.free_space();
         zl.sync(1);
-        zl.clean(&mut pool.sb, 1);
+        zl.clean(&mut pool.sb, 1).unwrap();
 
         // Block A (txg 1) freed; block B (txg 2) kept and is the new head.
         assert_eq!(zl.lwbs.len(), 1);

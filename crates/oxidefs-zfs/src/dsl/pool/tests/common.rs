@@ -34,7 +34,12 @@ pub(super) fn create_tank() -> DslPool {
 /// [`VdevZapLayout`] ids (the `children` nvlist arrays are the tree's
 /// edges; the keys are stamped in `node_config`'s three independent
 /// `if`s — root, top, leaf).
-pub(super) fn pin_vdev_tree(node: &Nvlist, zaps: &VdevZapLayout, leaf: &mut usize, saw: &mut [bool; 2]) {
+pub(super) fn pin_vdev_tree(
+    node: &Nvlist,
+    zaps: &VdevZapLayout,
+    leaf: &mut usize,
+    saw: &mut [bool; 2],
+) {
     if let Some(root_zap) = node.get_u64("com.klarasystems:vdev_zap_root") {
         assert_eq!(root_zap, zaps.root_zap, "the root vdev names its root ZAP");
         saw[0] = true;
@@ -109,8 +114,7 @@ pub(super) fn mos_dnodes(mem: &Arc<Mutex<Vec<u8>>>, root: &BlkPtr) -> Vec<(u64, 
     } else {
         let ind = mdn.blkptr(0);
         let raw_ind = read_block(mem, ind.blk_dva[0].offset, ind.psize as usize);
-        let bytes =
-            lz4_decompress(&raw_ind, ind.lsize as usize).expect("interior decompresses");
+        let bytes = lz4_decompress(&raw_ind, ind.lsize as usize).expect("interior decompresses");
         for chunk in bytes.chunks_exact(core::mem::size_of::<BlkPtrRaw>()) {
             let bp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(chunk));
             if bp.is_hole() {
@@ -242,8 +246,7 @@ pub(super) fn assert_cmos_consistent(
         let ind = mdn.blkptr(0);
         cmos.push(ind.blk_dva[0].offset);
         let raw_ind = read_block(mem, ind.blk_dva[0].offset, ind.psize as usize);
-        let bytes =
-            lz4_decompress(&raw_ind, ind.lsize as usize).expect("interior decompresses");
+        let bytes = lz4_decompress(&raw_ind, ind.lsize as usize).expect("interior decompresses");
         for chunk in bytes.chunks_exact(core::mem::size_of::<BlkPtrRaw>()) {
             let bp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(chunk));
             if bp.is_hole() {
@@ -274,6 +277,7 @@ pub(super) fn assert_cmos_consistent(
         .sb()
         .c_space
         .as_ref()
+        .and_then(|s| s.first())
         .expect("a C-model pool has a space allocator");
     for off in &cmos {
         assert!(
@@ -308,8 +312,8 @@ pub(super) fn assert_cmos_consistent(
         let array = arrays[(*dsobj / SLOTS_PER_BLOCK) as usize];
         let within = ((*dsobj % SLOTS_PER_BLOCK) as usize) * DNODE_MIN_SIZE;
         let raw_array = read_block(mem, array.blk_dva[0].offset, array.psize as usize);
-        let block = lz4_decompress(&raw_array, array.lsize as usize)
-            .expect("the array block decompresses");
+        let block =
+            lz4_decompress(&raw_array, array.lsize as usize).expect("the array block decompresses");
         let slot = DnodePhys::from_bytes(&block[within..within + DNODE_MIN_SIZE]);
         assert_ne!(
             slot.dn_type,

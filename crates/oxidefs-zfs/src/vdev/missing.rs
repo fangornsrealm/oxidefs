@@ -28,6 +28,9 @@ pub fn missing_new(guid: u64) -> OxideResult<Vdev> {
         parent: None,
         children: Vec::new(),
         nparity: 0,
+        noalloc: false,
+        ms_array: None,
+        ms_shift: None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
@@ -50,6 +53,9 @@ pub fn hole_new(guid: u64) -> OxideResult<Vdev> {
         parent: None,
         children: Vec::new(),
         nparity: 0,
+        noalloc: false,
+        ms_array: None,
+        ms_shift: None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })

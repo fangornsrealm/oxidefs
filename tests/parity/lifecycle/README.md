@@ -166,11 +166,20 @@ This is **not on-disk corruption** — it is a missing Rust import behavior
   C's **userland** closes the gap: `zutil_import.c:get_configs` reads
   every leg's label, dedupes by top guid, and synthesizes a root nvlist
   wrapping all tops before the kernel import.
-- **The Rust gap**: `import_opts`
-  (`crates/oxidefs-zfs/src/spa/import.rs`) reads the best config from
-  `leaves[0]` **only** and builds a single-top tree — no multi-top merge —
-  so the `BAD_GUID_SUM` check (a correct C-parity gate) fires as
-  `Error::Corrupt`.
+- **The Rust gap — RESOLVED in the working tree (2026-10-31, Rust-verified,
+  live re-verify pending):** `import_opts`
+  (`crates/oxidefs-zfs/src/spa/import.rs`) now reads the best config from
+  **every** leg, groups them by `top_guid`, and synthesizes the pool's root
+  over all the tops (C `zutil_import.c:get_configs`), so the `ub_guid_sum`
+  (all tops) is reachable and the `BAD_GUID_SUM` gate passes. The **write**
+  side (`vdev_config_generate`, `crates/oxidefs-zfs/src/vdev/label.rs`) now
+  stamps a **per-top** label on each leg (C `spa_config_generate`, `vd !=
+  rvd`) so C's own `get_configs` can reconstruct an oxide multi-top pool — the
+  old root-wrapped multi-top shape made C collapse the legs into one top and
+  abort in `vdev_alloc`. Rust-side green (oxidefs-zfs 1290 / server 147 /
+  core 238 / user 35, `no_std` clean); the contract is pinned by
+  `import_multitop_assembles_the_per_top_labels` +
+  `vdev_add_single_and_mirror_updates_config_identity`.
 - **The C side is green on the same images** (live, 2026-10-30): `zpool
   import` → `zpool status` shows `mirror-0` + `mirror-1` ONLINE, `zfs
   list` shows `data` + `data@snap1`, and the read-back matches the cell
@@ -180,11 +189,12 @@ This is **not on-disk corruption** — it is a missing Rust import behavior
 
 The suite detects the signature (≥2 distinct top guids in the leg labels
 + the Corrupt error class) and records the `interop-z2ox` row as **GAP**
-(the cell's op pass still PASSes); a single-top import failure remains a
-hard FAIL. The row flips to **PASS** when the Rust import merges the tops
-like C's userland. **Note**: the earlier "z2ox GREEN" evidence covered
-only single-top pools — the `add_same_layout_vdev` op is what exposed the
-gap.
+until the bounded live re-run clears it (a single-top import failure
+remains a hard FAIL). **The Rust-side fix is in** (the merge above);
+the row flips to **PASS** on the `--dangerous-ox2z` live re-run of the
+multi-top cells (the direction stays OFF by default — see the HAZARD
+section). **Note**: the earlier "z2ox GREEN" evidence covered only
+single-top pools — the `add_same_layout_vdev` op is what exposed the gap.
 
 Side finding (live, 2026-10-30): C's `zpool export` **writes** the labels
 (state → EXPORTED, label/ub txg advanced, new uberblock slots) — a
@@ -269,6 +279,88 @@ green on every cell except the independent documented gaps
 regression tripwire.
 
 ### OxideFS → OpenZFS: 🔴 HAZARD (kernel wedge) + K8a — OFF by default
+
+> **MULTI-TOP ENXIO root cause — ✅ RESOLVED (2026-10-31, Rust + live
+> verified):** a `zpool import` of an oxide **multi-top** pool failed
+> `BAD_GUID_SUM` → `ENXIO` and rendered only `mirror-0` ("Additional devices
+> are known to be part of this pool, though their exact configuration cannot
+> be determined"). The cause is **not** the labels, the userland merge, or
+> the C kernel — it is oxide's **MOS config object** (the `DMU_POOL_CONFIG`
+> object, C's *trusted* config source: `spa_ld_trusted_config` re-parses it
+> and `spa_ld_validate_vdevs` fails `vdev_guid_sum != ub_guid_sum`). The
+> create path stamped it with top A only, and the `vdev_add` path **never
+> rewrote it**, so after `opool add` the MOS config still described 1 top
+> while the labels + `ub_guid_sum` correctly described 2. **Fix** (working
+> tree, 2026-10-31): `Spa::vdev_add` (`crates/oxidefs-zfs/src/spa/vdev.rs`)
+> now regenerates the MOS config over the **full** vdev table via
+> `vdev_mos_config_generate` + `DslPool::rewrite_mos_config` before the
+> identity sync (mirroring C `spa_sync_nvlist` on every sync), so the trusted
+> tree carries both tops. `node_config` (`.../vdev/label.rs`) now bounds the
+> per-vdev `vdev_zap_leaf` key to the create-time `VdevZapLayout` and stamps
+> `vdev_zap_top` only for the first top (an added top owns no ZAP objects — C
+> tolerates the omission), keeping the `has_per_vdev_zaps` sentinel +
+> `vdev_zap_map` present. **Live before → after (2026-10-31):** before =
+> `state: UNAVAIL`, only `mirror-0`; after = `state: ONLINE`, `mirror-0` +
+> `mirror-1` (leg_0/1 + leg_2/3), importable — the same shape as the
+> C-built `mtop` reference. `cargo test -p oxidefs-zfs --lib` 1290 green.
+> The config-level (import-list) bar is **GREEN**. The full import was a
+> **🔴 PANIC (2026-10-31)** — the bounded `zpool import ox2z -d …` full run
+> wedged the kernel: `zpool` sat D-state in `txg_wait_synced`, and the
+> `txg_sync` kernel thread hit **`spl_panic` inside `metaslab_sync`** (a
+> C-kernel invariant firing on oxide's multi-top metaslab state) — unkillable,
+> reboot-only, and it also caught an unrelated `zfs list` behind the stuck
+> txg. So the ox2z full bar is worse than the earlier wedge: a `metaslab_sync`
+> panic.
+>
+> **FULL-IMPORT PANIC root cause — ✅ ROOT-CAUSED + FIXED (2026-10-31,
+> Rust-verified; live C re-verify pending).** Two defects combined to fire
+> C's `metaslab_sync` VERIFY (`metaslab.c:4518`,
+> `VERIFY3U(object == space_map_object(ms_sm))`):
+> - **V1 — short space-map bonus.** oxide enables
+>   `com.delphix:spacemap_histogram` (`dsl/feature.rs`, `for_write: true`)
+>   but committed the **24-byte V0** bonus (`dsl/pool/sync.rs`,
+>   `phys.to_bytes_v0()`). C's `metaslab_set_fragmentation` (`metaslab.c:
+>   3172`) sees `db_size(24) != sizeof(space_map_phys_t)(320)` with the
+>   feature on → `ms_condense_wanted = B_TRUE` + `vdev_dirty(VDD_METASLAB)`
+>   → the metaslabs land on the dirty list and `metaslab_condense` re-opens
+>   them with a fresh 320-byte object.
+> - **V2 — the shared metaslab array (the actual panic).** oxide stamps the
+>   **same** `metaslab_array` object on **every** top (`vdev/label.rs`
+>   `node_config`; `dsl/pool/create.rs` builds one global `MetaslabGroup`).
+>   C's `vdev_alloc` (`vdev.c:1014-1024`) reads `metaslab_array` **per top**,
+>   so both tops open metaslabs over the **same** array object at the same
+>   `ms_id`. `metaslab_condense`'s write-back of `vdev_ms_array[ms_id]`
+>   (`metaslab.c:3995`) clobbers the other top's pointer, and that top's
+>   `metaslab_sync` reads back the wrong object → the L4518 VERIFY →
+>   `spl_panic`.
+> **Fix** (working tree, 2026-10-31):
+> 1. `node_config` (`vdev/label.rs`) now stamps the real metaslab surface
+>    (`metaslab_array` + `metaslab_shift`) **only on the first top**
+>    (`top_index == 0`); an added top (K7-4 `vdev_add`) is emitted as C's own
+>    non-allocating shape (`vdev_label.c:506-522`): `metaslab_array: 0`,
+>    `metaslab_shift: 0` (the value that makes C's `vdev_metaslab_init`
+>    early-return, `vdev.c:1632`), `nonallocating: 1` — `ashift`/`asize`/
+>    `min_alloc`/`is_log` are kept on every top. C now force-condenses only
+>    the single data top's maps (a supported single-top path) instead of the
+>    cross-top collision.
+> 2. `dsl/pool/sync.rs` now commits the full **320-byte** bonus
+>    (`phys.to_bytes()`), the C `space_map_phys_t` form the enabled
+>    `spacemap_histogram` feature requires — the histogram is already
+>    populated by `SpaceMap::encode`, and C's zero-histogram division is
+>    guarded, so a complete 320-byte header is the self-consistent state.
+> 3. `spa/import.rs` now reads the geometry / metaslab hints from the **data
+>    top** (the one carrying a non-zero `metaslab_array`) instead of `top0`
+>    (min top-guid, which after a `vdev_add` may be an added top with a
+>    zeroed surface) — so oxide's own multi-top re-import still recovers the
+>    dataset.
+> `cargo test -p oxidefs-zfs --lib` **1290 green** (incl. the
+> `vdev_add` re-import regression + the full-`phys` bonus assertion,
+> renamed `space_map_dnodes_carry_the_histogram_header`); `opool` +
+> `oxidefs-server` green. The ox2z **full-import live re-verify is still
+> pending** (a bounded `zpool import` + D-state/dmesg guard) — the panic
+> trigger was the C-side condense over the shared array, which the fix
+> eliminates by making the added tops non-allocating; direction stays OFF by
+> default until the live re-run clears it.
 
 > **STATE CHANGE (live, 2026-10-30, `--dangerous-ox2z` full run, all 5 vdev
 > types):** the WEDGE did **not** reproduce — every `zpool import` of an

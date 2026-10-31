@@ -267,8 +267,15 @@
     `ub_guid_sum` (all tops) is unreachable — arithmetic verified
     exactly (pool_guid + Σ top guids == ub_guid_sum), the C side imports
     + reads the same images green (mirror-0 + mirror-1 ONLINE, data
-    byte-exact), recorded as a GAP row (op pass stays PASS), flips to
-    PASS when the Rust import does the multi-top merge (see
+    byte-exact), recorded as a GAP row (op pass stays PASS) until the live
+    re-run clears it. **Rust-side fix in the working tree (2026-10-31,
+    Rust-verified, live re-verify pending):** `import_opts` now does the
+    `get_configs` multi-top merge (group the legs by `top_guid`, synthesize
+    the root over all tops) and `vdev_config_generate` writes a per-top
+    label per leg (C `spa_config_generate`, `vd != rvd`) so C can
+    reconstruct an oxide multi-top pool; oxidefs-zfs 1290 / server 147 /
+    core 238 / user 35 green, `no_std` clean; the row flips to PASS on the
+    bounded `--dangerous-ox2z` re-run (see
     tests/parity/lifecycle/README.md).
   - **OxideFS→OpenZFS interop: 🔴 HAZARD (kernel wedge) + K8a — OFF by
     default.** `zpool import` of an oxide-built pool HUNG the kernel
@@ -277,6 +284,44 @@
     dataset was invisible (K8a). `--dangerous-ox2z` (`LC_OX2Z=1`) opts in:
     bounded, dmesg-guarded, image-poisoning; rows recorded WEDGE /
     EXPECTED-FAIL (flip to PASS when the gap closes).
+    **MULTI-TOP ENXIO root cause — ✅ RESOLVED (2026-10-31, Rust + live
+    verified):** `zpool import` of an oxide multi-top pool failed
+    `BAD_GUID_SUM`→`ENXIO` (only `mirror-0`, “additional devices … cannot
+    be determined”) — the cause was oxide's **MOS config object** (C's
+    *trusted* config, `spa_ld_trusted_config`), which `vdev_add` never
+    rewrote after `opool add` (still 1 top while labels + `ub_guid_sum`
+    say 2). `Spa::vdev_add` now regenerates it over the full vdev table
+    (`vdev_mos_config_generate` + `rewrite_mos_config`, mirroring C
+    `spa_sync_nvlist`) and `node_config` bounds the per-vdev `vdev_zap_*`
+    keys to the create-time layout. Live before→after (2026-10-31): before
+    `state: UNAVAIL`/1 top → after `state: ONLINE`/`mirror-0`+`mirror-1`,
+    matching the C-built `mtop` reference; `oxidefs-zfs` 1290 green.
+    Config-level (import-list) bar GREEN; the full import was a **🔴 PANIC
+    (2026-10-31)**: the bounded `zpool import ox2z` full run wedged the
+    kernel — `zpool` D-state in `txg_wait_synced`, `txg_sync` kernel thread
+    in **`spl_panic` inside `metaslab_sync`** (C invariant fire on oxide's
+    multi-top metaslab state), unkillable, reboot-only. **Root-caused +
+    FIXED (2026-10-31, Rust-verified; live re-verify pending):** two defects
+    combined — **V1** oxide enabled `com.delphix:spacemap_histogram` but
+    committed the 24-byte V0 bonus (`dsl/pool/sync.rs`), so C's
+    `metaslab_set_fragmentation` (`metaslab.c:3172`) force-condensed the map;
+    **V2** (the actual panic) oxide stamped the **same** `metaslab_array`
+    object on **every** top, so both tops opened metaslabs over the same array
+    at the same `ms_id` and `metaslab_condense`'s `vdev_ms_array[ms_id]`
+    write-back (`metaslab.c:3995`) clobbered the other top's pointer →
+    `metaslab_sync` VERIFY (`metaslab.c:4518`) → `spl_panic`. **Fix:** (1)
+    `node_config` (`vdev/label.rs`) stamps the real metaslab surface only on
+    the first top and emits added tops as C's non-allocating shape
+    (`metaslab_array:0`/`metaslab_shift:0`/`nonallocating:1`, so C's
+    `vdev_metaslab_init` early-returns, `vdev.c:1632`); (2) `sync.rs` commits
+    the full 320-byte `space_map_phys_t` bonus (`phys.to_bytes()`, the form
+    the enabled feature requires); (3) `spa/import.rs` reads the geometry /
+    metaslab hints from the **data top** (the one with a non-zero
+    `metaslab_array`) so oxide's own multi-top re-import still recovers the
+    dataset. `oxidefs-zfs` 1290 / `opool` / `oxidefs-server` green; ox2z
+    full-import live re-verify pending (the panic trigger — C's condense over
+    the shared array — is eliminated by making the added tops non-allocating);
+    direction stays OFF by default until the live re-run clears it.
     **STATE CHANGE (live, 2026-10-30, `--vdev=all --dangerous-ox2z`):** the
     WEDGE did not reproduce — all 5 oxide-built pools imported rc 0 with the
     dataset visible (no K8a), dmesg clean, no D-state residue; the failure

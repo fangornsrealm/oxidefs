@@ -278,6 +278,18 @@ impl Metaslab {
     /// Free space in this metaslab (C `metaslab_free` → `space_map_free`):
     /// the region must currently be allocated.
     ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the region is not (fully) allocated — a
+    /// double-free, or a free of space this metaslab never allocated. The
+    /// latter is the K7-4 single-address-space limit in action: on a C
+    /// multi-top pool a block C placed on another top vdev has the same
+    /// local offset but lives in that top's own metaslab group (C routes
+    /// the free by the DVA's `vdev` field, `metaslab_free_dva`), so this
+    /// pool's one group cannot see it. Failing here (rather than silently
+    /// no-op'ing, as C's `zfs_range_tree_subtract` would) keeps such frees
+    /// loud instead of corrupting the accounting.
+    ///
     /// # Panics
     ///
     /// Panics if `offset` is not within this metaslab's region
@@ -285,7 +297,7 @@ impl Metaslab {
     /// subtraction, so an out-of-region offset would wrap (debug) or
     /// underflow (release). Group-level [`MetaslabGroup::free`] range-checks
     /// before dispatching here; this guard protects direct callers.
-    pub fn free(&self, offset: u64, size: u64) {
+    pub fn free(&self, offset: u64, size: u64) -> OxideResult<()> {
         assert!(
             self.start <= offset && offset < self.start + self.size,
             "metaslab free: offset {offset} outside region [{}..{}]",
@@ -295,12 +307,11 @@ impl Metaslab {
         let mut st = self.inner.lock();
         let local = self.local_units_from_offset(offset);
         let units = self.units_from_bytes(size);
-        st.map
-            .free(local, units)
-            .expect("metaslab free: region must be allocated");
+        st.map.free(local, units)?;
         st.alloc_this_txg = st
             .alloc_this_txg
             .saturating_sub(self.bytes_from_units(units));
+        Ok(())
     }
 
     /// Claim space at a known-free offset (C `metaslab_claim`, for a mirror-leg
@@ -329,8 +340,13 @@ impl Metaslab {
     }
 
     /// Unclaim space.
-    pub fn unclaim(&self, offset: u64, size: u64) {
-        self.free(offset, size);
+    ///
+    /// # Errors
+    ///
+    /// As [`Metaslab::free`]: [`Error::NoSpaceLeft`] if the region is not
+    /// (fully) allocated.
+    pub fn unclaim(&self, offset: u64, size: u64) -> OxideResult<()> {
+        self.free(offset, size)
     }
 
     /// Get total free space (bytes).
@@ -682,21 +698,29 @@ impl MetaslabGroup {
     }
 
     /// Free space in the group.
-    pub fn free(&self, offset: u64, size: u64) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if `offset` is outside every metaslab of the
+    /// group (the block is not in this top vdev's address space at all);
+    /// [`Error::NoSpaceLeft`] if the region is not allocated (see
+    /// [`Metaslab::free`]).
+    pub fn free(&self, offset: u64, size: u64) -> OxideResult<()> {
         let mut g = self.inner.lock();
         for ms in g.metaslabs.iter() {
             if ms.start <= offset && offset < ms.start + ms.size {
                 let charged = ms.charged_bytes(size);
-                ms.free(offset, size);
+                ms.free(offset, size)?;
                 // C parity: keep the group counters current on every free
                 // (`metaslab_group_free` updates `mg_free` / `mg_alloc`), in
                 // the unit-rounded bytes the map returns (the allocation
                 // reserved whole units — see [`Metaslab::charged_bytes`]).
                 g.free_space += charged;
                 g.alloc_space = g.alloc_space.saturating_sub(charged);
-                break;
+                return Ok(());
             }
         }
+        Err(Error::Corrupt)
     }
 
     /// The bytes this group's space maps reserve (or return) for an
@@ -874,7 +898,7 @@ mod tests {
         let offset = ms.alloc(128).unwrap();
         assert_eq!(offset, 0);
         assert_eq!(ms.free_space(), 896);
-        ms.free(offset, 128);
+        ms.free(offset, 128).unwrap();
         assert_eq!(ms.free_space(), 1024);
     }
 
@@ -898,7 +922,7 @@ mod tests {
         // Group counters stay current (C `mg_free` / `mg_alloc` parity).
         assert_eq!(mg.alloc_space(), 4096);
         assert_eq!(mg.free_space(), 64 * 1024 * 1024 - 4096);
-        mg.free(offset, 4096);
+        mg.free(offset, 4096).unwrap();
         assert_eq!(mg.alloc_space(), 0);
         assert_eq!(mg.free_space(), 64 * 1024 * 1024);
     }
@@ -918,7 +942,7 @@ mod tests {
     #[should_panic(expected = "outside region")]
     fn free_out_of_region_panics() {
         let ms = Metaslab::new(None, 0, 4096, 1024); // region [4096..5120)
-        ms.free(0, 128); // before the region
+        let _ = ms.free(0, 128); // before the region (panics on the guard)
     }
 
     #[test]
@@ -951,7 +975,7 @@ mod tests {
         assert_eq!(mg.free_space(), base + 4096);
         // Allocation accounting still balances end to end.
         mg.alloc(4096);
-        mg.free(base, 4096);
+        mg.free(base, 4096).unwrap();
         assert_eq!(mg.alloc_space(), 0);
     }
 
@@ -977,7 +1001,7 @@ mod tests {
         mg.open(1);
         let offset = mg.alloc(4096).unwrap();
         assert_eq!(mg.alloc_space(), 4096);
-        mg.free(offset, 4096);
+        mg.free(offset, 4096).unwrap();
         assert_eq!(mg.alloc_space(), 0);
         mg.sync().unwrap();
     }
@@ -988,7 +1012,7 @@ mod tests {
         ms.rebalance();
         ms.sync().unwrap();
         let offset = ms.alloc(64).unwrap();
-        ms.unclaim(offset, 64);
+        ms.unclaim(offset, 64).unwrap();
         assert_eq!(ms.free_space(), 1024);
     }
 
@@ -1013,7 +1037,7 @@ mod tests {
         assert_eq!(off, DATA_START);
         assert_eq!(mg.alloc_space(), 4096);
         assert_eq!(mg.free_space(), ASIZE - 4096);
-        mg.free(off, 4096);
+        mg.free(off, 4096).unwrap();
         assert_eq!(mg.alloc_space(), 0);
     }
 
@@ -1026,8 +1050,8 @@ mod tests {
         assert_eq!(a, DATA_START);
         assert_eq!(b, DATA_START + 4096);
         assert_eq!(mg.alloc_space(), 8192);
-        mg.free(a, 4096);
-        mg.free(b, 4096);
+        mg.free(a, 4096).unwrap();
+        mg.free(b, 4096).unwrap();
         assert_eq!(mg.alloc_space(), 0);
     }
 
@@ -1066,7 +1090,7 @@ mod tests {
         // A non-trivial pattern: alloc two units, free the first (a hole), then
         // realloc it — proving free/alloc round-trips through the entries.
         let a = mg.alloc(8192).unwrap();
-        mg.free(a, 4096);
+        mg.free(a, 4096).unwrap();
         let c = mg.alloc(4096).unwrap();
         assert_eq!(c, a);
         assert_eq!(mg.alloc_space(), 8192);
@@ -1169,7 +1193,7 @@ mod tests {
         ms.claim(4096, 4096);
         assert_eq!(ms.alloc_space(), 8192);
         // Freeing allocated space works.
-        ms.free(off, 4096);
+        ms.free(off, 4096).unwrap();
         assert_eq!(ms.alloc_space(), 4096);
     }
 

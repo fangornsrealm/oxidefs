@@ -70,9 +70,12 @@ impl Dnode {
 
     /// Free every allocated block (C `dnode_free` + the `dnode_sync_free`
     /// collection): return the on-disk blocks to release to the pool and
-    /// empty the block map. The caller (the tx) frees the space and marks
+    /// empty the block map. Each entry is `(vdev, offset, size)` — the vdev is
+    /// the top the block's DVA names (C `metaslab_free_dva` routes the free
+    /// there), so a multi-top pool returns each replica to its own top.
+    /// The caller (the tx) frees the space and marks
     /// the object's dnode record for the zeroed sync.
-    pub fn free_all(&self, txg: Txg) -> Vec<(u64, u64)> {
+    pub fn free_all(&self, txg: Txg) -> Vec<(u64, u64, u64)> {
         let mut inner = self.inner.lock();
         let mut freed = Vec::new();
         for (_, _, bp) in inner.bptree.iter() {
@@ -86,7 +89,7 @@ impl Dnode {
                     // Return every replica (a ditto block reserves one
                     // allocation per DVA, C `metaslab_free` per copy).
                     for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                        freed.push((dva.offset, Self::block_size(bp)));
+                        freed.push((dva.vdev, dva.offset, Self::block_size(bp)));
                     }
                 }
             }
@@ -117,7 +120,7 @@ impl Dnode {
     /// partial head/tail blocks through `dbuf` writes first). Returns the
     /// on-disk blocks to release and leaves the freed slots as holes (the
     /// extent — and any containing interior block — survives).
-    pub fn free_range(&self, off: u64, len: u64) -> Vec<(u64, u64)> {
+    pub fn free_range(&self, off: u64, len: u64) -> Vec<(u64, u64, u64)> {
         let mut inner = self.inner.lock();
         let blksz = inner.phys.dblksz();
         let mut freed = Vec::new();
@@ -136,7 +139,7 @@ impl Dnode {
                     if !bp.is_embedded() {
                         // Return every replica (see `free_all`).
                         for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                            freed.push((dva.offset, Self::block_size(bp)));
+                            freed.push((dva.vdev, dva.offset, Self::block_size(bp)));
                         }
                     }
                     inner.bptree.set(0, blkid, BlkPtr::ZERO);

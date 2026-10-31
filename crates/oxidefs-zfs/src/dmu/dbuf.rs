@@ -236,7 +236,7 @@ impl DmuBuf {
     ///
     /// The caller frees the returned extents with
     /// [`DmuSuperblock::free_block`].
-    pub fn free(&self, off: u64, len: u64) -> Vec<(u64, u64)> {
+    pub fn free(&self, off: u64, len: u64) -> Vec<(u64, u64, u64)> {
         self.dnode.free_range(off, len)
     }
 
@@ -469,8 +469,8 @@ mod tests {
         // Free the block once: its extent comes back.
         let freed1 = buf.free(0, DBLKSZ);
         assert_eq!(freed1.len(), 1);
-        for (off, sz) in &freed1 {
-            sb.free_block(*off, *sz);
+        for &(vdev, off, sz) in &freed1 {
+            sb.free_block(vdev, off, sz).unwrap();
         }
         assert_eq!(sb.free_space(), free_before + DBLKSZ); // the block's space is back
         let free_after_first = sb.free_space();
@@ -478,8 +478,8 @@ mod tests {
         // Free it again: the slot is now a hole → no extent, no double-count.
         let freed2 = buf.free(0, DBLKSZ);
         assert!(freed2.is_empty());
-        for (off, sz) in &freed2 {
-            sb.free_block(*off, *sz);
+        for &(vdev, off, sz) in &freed2 {
+            sb.free_block(vdev, off, sz).unwrap();
         }
         assert_eq!(sb.free_space(), free_after_first); // unchanged — no double-count
     }

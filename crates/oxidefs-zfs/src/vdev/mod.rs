@@ -243,6 +243,25 @@ pub struct Vdev {
     /// the asize↔psize translation, and the parity data path.
     pub nparity: u8,
 
+    // Per-top metaslab / allocatable-space surface (C `vdev_t`'s
+    // `vdev_noalloc` / `vdev_ms_array` / `vdev_ms_shift`). C derives these
+    // from **per-vdev state**, not the top's position (vdev_label.c:504,
+    // vdev.c:1015-1022): a top is either a real allocating top
+    // (`noalloc = false`, `ms_shift > 0`) or a config-only top
+    // (`noalloc = true`, `ms_shift = 0`, so `vdev_metaslab_init`
+    // early-returns, vdev.c:1632). They are set from the label on import (W1)
+    // and on the `vdev_add` path, so a re-emit is faithful per-vdev instead of
+    // the old positional rule (top_index == 0) that flattened a C-added real
+    // top into a config-only one and wedged C's `metaslab_sync`.
+    /// `C vdev_noalloc` — the top is config-only (no metaslabs / space maps).
+    pub noalloc: bool,
+    /// `C vdev_ms_array` — the metaslab-array object id on this top
+    /// (`None` → emit the live pool's metaslab-array object).
+    pub ms_array: Option<u64>,
+    /// `C vdev_ms_shift` — the metaslab shift on this top (`None` → compute
+    /// from `asize` via [`metaslab_shift_for`]).
+    pub ms_shift: Option<u64>,
+
     // Stats (mirrored to oxidefs-core::vdev::VdevStats for status)
     pub stats: Mutex<VdevStats>,
 
@@ -543,6 +562,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            noalloc: false,
+            ms_array: None,
+            ms_shift: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -561,6 +583,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            noalloc: false,
+            ms_array: None,
+            ms_shift: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -579,6 +604,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            noalloc: false,
+            ms_array: None,
+            ms_shift: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -597,6 +625,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            noalloc: false,
+            ms_array: None,
+            ms_shift: None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })

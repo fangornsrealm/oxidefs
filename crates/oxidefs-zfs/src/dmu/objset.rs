@@ -493,8 +493,8 @@ impl Objset {
         // blocks — never the array block).
         let is_c_view = self.sb.c_views.contains_key(&(self.id, objid));
         let mut freed_bytes = 0u64;
-        for (offset, size) in freed {
-            self.sb.free_block(offset, size);
+        for (vdev, offset, size) in freed {
+            self.sb.free_block(vdev, offset, size)?;
             freed_bytes += size;
         }
         if is_c_view {
@@ -531,7 +531,7 @@ impl Objset {
                 txg,
                 executor,
             )?;
-            self.sb.free_block(dnode_offset, DNODE_BYTES);
+            self.sb.free_block(0, dnode_offset, DNODE_BYTES)?;
             freed_bytes += DNODE_BYTES;
             // A COW'd working copy (the data-objset C-view branch of
             // `sync_dnode_record`): its fresh raw home is returned here, on
@@ -605,8 +605,8 @@ impl Objset {
         let dnode_offset = dn.dnode_offset;
         let is_c_view = self.sb.c_views.contains_key(&(self.id, objid));
         let mut freed_bytes = 0u64;
-        for (offset, size) in freed {
-            self.sb.free_block(offset, size);
+        for (vdev, offset, size) in freed {
+            self.sb.free_block(vdev, offset, size)?;
             freed_bytes += size;
         }
         // A C-view record is a slot in a shared dnode-array block (the
@@ -627,7 +627,7 @@ impl Objset {
                 txg,
                 executor,
             )?;
-            self.sb.free_block(dnode_offset, DNODE_BYTES);
+            self.sb.free_block(0, dnode_offset, DNODE_BYTES)?;
             freed_bytes += DNODE_BYTES;
             self.sb.cow_homes.remove(&(self.id, objid));
         }
@@ -675,8 +675,8 @@ impl Objset {
             .expect("object present in the registry")
             .clone();
         let freed = dn.free_range(off, len);
-        for (offset, size) in freed {
-            self.sb.free_block(offset, size);
+        for (vdev, offset, size) in freed {
+            self.sb.free_block(vdev, offset, size)?;
         }
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
@@ -754,8 +754,8 @@ impl Objset {
         // Free the object's data blocks (emptying the bptree — the
         // `reallocate` precondition; C `do_free_range`'s `DMU_OBJECT_END` free).
         let freed = dn.free_all(txg);
-        for (offset, size) in freed {
-            self.sb.free_block(offset, size);
+        for (vdev, offset, size) in freed {
+            self.sb.free_block(vdev, offset, size)?;
         }
         // Re-allocate the dnode's attributes (C `dnode_reallocate`).
         dn.reallocate(txg, ot, dblksz, bonustype, bonus.len() as u16)?;
@@ -1263,7 +1263,11 @@ impl Objset {
         bonus: &[u8],
         txg: Txg,
     ) -> OxideResult<Arc<Dnode>> {
-        let offset = self.sb.alloc_block(DNODE_BYTES)?;
+        let (vdev, offset) = self.sb.alloc_block(DNODE_BYTES)?;
+        debug_assert_eq!(
+            vdev, 0,
+            "a single-top pool allocates its dnode home from top 0"
+        );
         let dn = Dnode::new(self.id, objid, offset);
         dn.allocate(txg, ot, dblksz, bonustype, bonus.len() as u16)?;
         if !bonus.is_empty() {

@@ -101,6 +101,11 @@ impl Spa {
             // Single-disk add: the leaf is its own vdev top (C `vd == vdev_top`).
             leaf.top = Some(top_id);
             leaf.parent = Some(root_id);
+            // oxide's MVP add is **config-only**: it commits config/identity,
+            // not metaslabs / space maps (W1). Mark the top non-allocating so
+            // a re-emit is faithful and C's `vdev_metaslab_init` (vdev.c:1632)
+            // skips it instead of wedging `metaslab_sync`.
+            leaf.noalloc = true;
             new_vdevs.push(leaf);
             new_devices.push(Some(Arc::clone(dev)));
             new_psizes.push(*psize);
@@ -109,6 +114,10 @@ impl Spa {
             mirror.guid = guid_from_seed(&self.name, top_index as u64);
             mirror.top = Some(top_id); // the mirror is its own top
             mirror.parent = Some(root_id);
+            // oxide's MVP add is **config-only** (no metaslabs / space maps,
+            // W1): mark the top non-allocating so the re-emit is faithful and
+            // C's `vdev_metaslab_init` skips it (vdev.c:1632).
+            mirror.noalloc = true;
             new_vdevs.push(mirror);
             new_devices.push(None);
             new_psizes.push(0);
@@ -174,6 +183,38 @@ impl Spa {
                     .map_err(zio_err)?;
             }
         }
+
+        // ── The MOS config object (C's trusted config) ────────────────
+        // C's `zpool import` reads the `DMU_POOL_CONFIG` object as its
+        // trusted vdev tree (C `spa_ld_trusted_config`), re-parses it,
+        // and fails `BAD_GUID_SUM` → `ENXIO` when the tree's root `vdev_
+        // guid_sum` does not match the labels' `ub_guid_sum`. The create
+        // path stamps that object with top A only; an added top must be
+        // reflected in it, or C sees one top where the labels say two (the
+        // ox2z `ENXIO`). Regenerate the MOS config over the **full**
+        // current vdev table and rewrite it — C's own `zpool add` keeps
+        // the MOS config fresh via `spa_sync_nvlist` on every sync.
+        //
+        // Crash-consistent order: the data (the MOS rewrite) is committed
+        // **before** the identity (the labels + uberblock) by the sync
+        // below, and the sync re-packs the C-MOS so the labels' `ub_rootbp`
+        // points at the refreshed root. The added top's vdevs carry no
+        // `vdev_zap_*` keys (the layout names the create-time ZAPs only —
+        // see [`vdev_mos_config_generate`]); the `has_per_vdev_zaps`
+        // sentinel + `vdev_zap_map` stay present, which the import gate
+        // requires.
+        let mos_config = vdev_mos_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            txg_number,
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+            &self.vdev_zaps,
+        );
+        self.dsl
+            .rewrite_mos_config(&mos_config.pack_xdr(), Txg::from_u64(txg_number))?;
 
         // Commit the identity to every leaf (config + uberblock, new guid sum).
         self.sync(time)

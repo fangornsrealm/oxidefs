@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: pool creation + MOS / data-objset assembly.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn create_with_config_lays_down_the_c_object_graph() {
@@ -65,8 +65,8 @@ pub(super) fn parity_o4_d2_child_creation_time_is_the_pool_clock() {
 
     // The on-disk bonus, byte-for-byte at the C offsets (the 320-byte
     // shape is pinned by the L1 layout diff; `ds_creation_txg` at 56).
-    let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
-        .expect("the MOS");
+    let mut mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     let bonus = mos
         .bonus(child.dsobj, &pool.arc, TXG, &pool.exec)
         .expect("the bonus");
@@ -101,8 +101,8 @@ pub(super) fn parity_o4_d3_fsid_guid_independent_from_guid() {
 
     // The on-disk bonus, byte-for-byte at the C offsets (fsid 104 / guid
     // 112) — the two values are distinct on disk, not just in memory.
-    let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
-        .expect("the MOS");
+    let mut mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     let bonus = mos
         .bonus(child.dsobj, &pool.arc, TXG, &pool.exec)
         .expect("the bonus");
@@ -146,8 +146,8 @@ pub(super) fn parity_o4_d2_d3_snapshot_carries_the_same_shape() {
 pub(super) fn parity_o1_d1_history_object_shape_and_record() {
     let pool = create_tank();
     let zaps = test_zaps();
-    let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
-        .expect("the MOS");
+    let mut mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
 
     // The dnode shape (the L1 type histogram pins this): data type 29
     // (`DMU_OT_SPA_HISTORY`), bonus type 30 (`DMU_OT_SPA_HISTORY_`
@@ -291,8 +291,8 @@ pub(super) fn parity_o1_d1_pool_dir_salt_and_crrd() {
     // The map and the log-spacemap ZAP's dnode shape (C
     // `vdev_create_link_zap`: `DMU_OTN_ZAP_METADATA`, the objset's 4 KiB
     // default block).
-    let mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
-        .expect("the MOS");
+    let mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     for obj in [zaps.vdev_zap_map, zaps.log_spacemap_zap] {
         assert_eq!(
             mos.object_type(obj),
@@ -322,8 +322,8 @@ pub(super) fn parity_o1_d2_per_vdev_zaps() {
     // `ms_unflushed` object (C `metaslab_update_ondisk_flush_data`:
     // `DMU_OTN_UINT64_METADATA`, the 128 KiB `SPA_OLD_MAXBLOCKSIZE`
     // block).
-    let mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
-        .expect("the MOS");
+    let mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     for obj in [zaps.root_zap, zaps.top_zap]
         .into_iter()
         .chain(zaps.leaf_zaps.iter().copied())
@@ -478,8 +478,8 @@ pub(super) fn parity_o1_d2_config_sentinel_and_per_vdev_keys() {
     )
     .expect("create_with_config");
 
-    let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
-        .expect("the MOS");
+    let mut mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
 
     // The config object's dnode shape (C `spa_sync_nvlist`: type 3
     // `DMU_OT_PACKED_NVLIST`, the 8-byte `DMU_OT_PACKED_NVLIST_SIZE`
@@ -710,10 +710,8 @@ pub(super) fn parity_o1_d3_dnode_array_lz4() {
         let block = lz4_decompress(&raw, 1 << 14).expect("dnode-array decompresses");
         let live = (0..((1 << 14) / DNODE_MIN_SIZE))
             .filter(|&slot| {
-                DnodePhys::from_bytes(
-                    &block[slot * DNODE_MIN_SIZE..(slot + 1) * DNODE_MIN_SIZE],
-                )
-                .dn_type
+                DnodePhys::from_bytes(&block[slot * DNODE_MIN_SIZE..(slot + 1) * DNODE_MIN_SIZE])
+                    .dn_type
                     != ot::NONE
             })
             .count() as u64;
@@ -802,8 +800,8 @@ pub(super) fn parity_o1_d5_clone_zaps_seeded() {
     // map): the origin snap's bonus names the NEXT_CLONES ZAP, the origin
     // dir's bonus names the DSL_CLONES ZAP, and the root dir's bonus names
     // the origin snap as its origin.
-    let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
-        .expect("the MOS");
+    let mut mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     let snap_phys = DslDatasetPhys::from_bytes(
         &mos.bonus(origin_snap, &pool.arc, TXG, &pool.exec)
             .expect("origin snap bonus"),
@@ -930,8 +928,8 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
     // pin.
     let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
     for (dlist, dlbp) in [(17u64, 28u64), (21u64, 29u64)] {
-        let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, dlist, &io)
-            .expect("the deadlist ZAP opens");
+        let mut zap =
+            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist ZAP opens");
         let key = deadlist_key(0);
         let value = zap
             .lookup(&key, &io)
@@ -954,8 +952,8 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
     // The origin snap's deadlist (obj 22) is the C-parity **empty** ZAP:
     // no seed entry at all (the snapshot inherits the head's
     // pre-snapshot, empty, deadlist — C allocates no bpobj for it).
-    let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 22, &io)
-        .expect("the snap deadlist ZAP opens");
+    let mut zap =
+        Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 22, &io).expect("the snap deadlist ZAP opens");
     assert!(
         zap.lookup(&deadlist_key(0), &io).is_err(),
         "the origin snap's deadlist stays empty (no seeded key)"
@@ -986,6 +984,7 @@ pub(super) fn create_installs_the_c_space_allocator() {
         .sb()
         .c_space
         .as_ref()
+        .and_then(|s| s.first())
         .expect("a B→A-created pool installs a C space allocator");
 
     // The MOS object graph (the dnode records + C-MOS blocks allocated
@@ -1034,9 +1033,15 @@ pub(super) fn create_allocates_via_the_c_map() {
 
     // A new allocation routes to the C space map (not the legacy bump
     // allocator) and is marked allocated there.
-    let off = pool.sb.alloc_block(4096).expect("the allocation");
+    let (vdev, off) = pool.sb.alloc_block(4096).expect("the allocation");
+    assert_eq!(vdev, 0, "single-top pool allocates from top 0");
     {
-        let group = pool.sb().c_space.as_ref().expect("the C space allocator");
+        let group = pool
+            .sb()
+            .c_space
+            .as_ref()
+            .and_then(|s| s.first())
+            .expect("the C space allocator");
         assert!(
             group.is_allocated(off),
             "the allocated offset is marked in the C space map"
@@ -1052,7 +1057,12 @@ pub(super) fn create_allocates_via_the_c_map() {
     // `encode_maps` emits a space-map object for it (the lazy-open
     // contract: an all-free metaslab has no object, a dirty one does).
     {
-        let group = pool.sb().c_space.as_ref().expect("the C space allocator");
+        let group = pool
+            .sb()
+            .c_space
+            .as_ref()
+            .and_then(|s| s.first())
+            .expect("the C space allocator");
         assert!(
             group.encode_maps(1 << 14).iter().any(|m| m.is_some()),
             "a dirty metaslab produces a space-map object"
@@ -1082,7 +1092,7 @@ pub(super) fn create_alloc_free_roundtrip_is_consistent() {
     // free space by exactly its (unit-rounded) size.
     let a = pool.sb.alloc_block(4096).expect("alloc a");
     let b = pool.sb.alloc_block(8192).expect("alloc b");
-    assert_ne!(a, b, "distinct allocations land at distinct offsets");
+    assert_ne!(a.1, b.1, "distinct allocations land at distinct offsets");
     assert_eq!(
         pool.free_space(),
         before - 4096 - 8192,
@@ -1090,7 +1100,7 @@ pub(super) fn create_alloc_free_roundtrip_is_consistent() {
     );
 
     // Free one block: exactly its space returns (no leak, no double count).
-    pool.sb.free_block(a, 4096);
+    pool.sb.free_block(a.0, a.1, 4096).unwrap();
     assert_eq!(
         pool.free_space(),
         before - 8192,
@@ -1366,8 +1376,7 @@ pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
         .collect();
     let used8 = used.to_le_bytes();
     let check = |objid: u64, expected: &DslDirPhys, label: &str| {
-        let rec =
-            &arr[(objid as usize) * DNODE_MIN_SIZE..(objid as usize + 1) * DNODE_MIN_SIZE];
+        let rec = &arr[(objid as usize) * DNODE_MIN_SIZE..(objid as usize + 1) * DNODE_MIN_SIZE];
         let phys = DnodePhys::from_bytes(rec);
         assert_eq!(phys.dn_type, ot::DSL_DIR, "{label}: type is dsl_dir");
         assert_eq!(

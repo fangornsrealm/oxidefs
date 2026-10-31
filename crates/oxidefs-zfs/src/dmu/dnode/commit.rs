@@ -104,23 +104,24 @@ impl Dnode {
             let offs = sb.alloc_block_replicas(lsize, sb.mos_copies())?;
             // Release the old block's **every** replica (each reserved space,
             // C `metaslab_free` per copy) so a triplicated slot does not leak
-            // two of its three allocations.
-            let prev_offs = [
-                prev.blk_dva[0].offset,
-                prev.blk_dva[1].offset,
-                prev.blk_dva[2].offset,
+            // two of its three allocations. Each replica is freed on the top
+            // its DVA names (C `metaslab_free_dva`).
+            let prev_dvas = [
+                (prev.blk_dva[0].vdev, prev.blk_dva[0].offset),
+                (prev.blk_dva[1].vdev, prev.blk_dva[1].offset),
+                (prev.blk_dva[2].vdev, prev.blk_dva[2].offset),
             ];
-            sb.free_block_replicas(&prev_offs, prev.psize);
+            sb.free_block_replicas(&prev_dvas, prev.psize)?;
             offs
         } else {
             // In place: reuse the old block's existing replicas (however many
-            // — 1 for a legacy pool, up to 3 for a ditto pool). C re-writes a
-            // block in place over its current DVAs; it does not grow a
-            // single-copy block into a triplicated one.
+            // — 1 for a legacy pool, up to 3 for a ditto pool), on the tops
+            // their DVAs name. C re-writes a block in place over its current
+            // DVAs; it does not grow a single-copy block into a triplicated one.
             [
-                prev.blk_dva[0].offset,
-                prev.blk_dva[1].offset,
-                prev.blk_dva[2].offset,
+                (prev.blk_dva[0].vdev, prev.blk_dva[0].offset),
+                (prev.blk_dva[1].vdev, prev.blk_dva[1].offset),
+                (prev.blk_dva[2].vdev, prev.blk_dva[2].offset),
             ]
         };
         self.write_regular(zb, lsize, offs, level, data, txg, arc, executor)
@@ -134,7 +135,7 @@ impl Dnode {
         &self,
         zb: Zbookmark,
         lsize: u64,
-        offs: [u64; 3],
+        dvas: [(u64, u64); 3],
         level: u64,
         data: &[u8],
         txg: Txg,
@@ -149,7 +150,7 @@ impl Dnode {
         let final_bp = arc_write_replicas(
             zb,
             lsize,
-            &offs,
+            &dvas,
             0,
             level as u8,
             ZioCompress::Off,

@@ -462,6 +462,7 @@ impl Spa {
             uberblock: Some(ub),
             features: SpaFeatures,
             create_txg: txg_number,
+            vdev_zaps,
             data_region_size,
             arc_target,
             dsl,

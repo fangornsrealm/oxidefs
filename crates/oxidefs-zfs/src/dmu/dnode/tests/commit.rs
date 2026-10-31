@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Commit-path tests.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 // -- the commit path ---------------------------------------------------
 
@@ -237,7 +237,7 @@ fn load_blocks_honors_a_c_origin_interior_block_geometry() {
 
     // Write the interior block to the pool (a level-1 block, blkid 0),
     // the way the oxide write path's `write_regular` does.
-    let offset = sb.alloc_block(indblksize).unwrap();
+    let (_, offset) = sb.alloc_block(indblksize).unwrap();
     let mut ibp = BlkPtr::ZERO;
     ibp.blk_dva[0] = Dva {
         asize: indblksize,
@@ -426,8 +426,8 @@ fn sync_block_reallocates_a_grown_rewrite_instead_of_clobbering_the_neighbor() {
 
     // C's layout: block 0 = compressed (512 B on disk) at DATA_START;
     // block 1 = a 4 KiB regular block right after it.
-    let x0 = sb.alloc_block(COMPRESSED).unwrap(); // block 0's alloc
-    let x1 = sb.alloc_block(DBLKSZ).unwrap(); // block 1's alloc
+    let (_, x0) = sb.alloc_block(COMPRESSED).unwrap(); // block 0's alloc
+    let (_, x1) = sb.alloc_block(DBLKSZ).unwrap(); // block 1's alloc
     assert_eq!(x1, x0 + COMPRESSED, "block 1 sits directly after block 0");
     let free_before = sb.free_space();
     dn.alloc_block(0, 0).unwrap();
@@ -527,8 +527,8 @@ fn free_all_collects_and_empties() {
     assert!(dn.is_freeing());
     assert!(dn.bptree().is_empty());
     assert_eq!(freed.len(), 3);
-    for (off, size) in &freed {
-        sb.free_block(*off, *size);
+    for &(vdev, off, size) in &freed {
+        sb.free_block(vdev, off, size).unwrap();
     }
     assert_eq!(sb.free_space(), free_after_write + 3 * DBLKSZ); // everything back
 
@@ -591,7 +591,7 @@ fn free_range_holes_the_middle_block() {
     assert!(dn.phys().blkptr(1).is_hole());
     assert!(!dn.phys().blkptr(0).is_hole());
     assert!(!dn.phys().blkptr(2).is_hole());
-    sb.free_block(freed[0].0, freed[0].1);
+    sb.free_block(freed[0].0, freed[0].1, freed[0].2).unwrap();
 }
 
 #[test]
@@ -675,4 +675,3 @@ fn dnode_sync_fresh_alloc_writes_the_record_only() {
     );
     assert!(dn.phys().blkptr(0).is_hole());
 }
-

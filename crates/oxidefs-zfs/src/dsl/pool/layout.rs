@@ -293,12 +293,12 @@ pub(super) fn txg_log_time_table(now: u64, txg: u64, months: bool) -> Vec<u8> {
 /// 0. A C MOS block carries the block at three distinct offsets (C
 /// `spa_max_replication` triplication on the mirror); a single-copy block
 /// (dataset data, C `os_copies == 1`) carries one.
-pub(super) fn replica_offsets(bp: &BlkPtr) -> [u64; 3] {
-    let mut offs = [0u64; 3];
+pub(super) fn replica_offsets(bp: &BlkPtr) -> [(u64, u64); 3] {
+    let mut offs = [(0u64, 0u64); 3];
     let mut i = 0;
     for dva in bp.blk_dva.iter() {
         if !dva.is_empty() {
-            offs[i] = dva.offset;
+            offs[i] = (dva.vdev, dva.offset);
             i += 1;
         }
     }
@@ -322,8 +322,8 @@ pub(super) fn replica_offsets(bp: &BlkPtr) -> [u64; 3] {
 /// free is unsafe.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MosBlock {
-    /// The ditto-replica offsets (unused replicas are 0).
-    pub(super) offs: [u64; 3],
+    /// The ditto-replica `(vdev, offset)` pairs (unused replicas are `(0, 0)`).
+    pub(super) offs: [(u64, u64); 3],
     /// The stored asize the `offs` were allocated at (the DVA `asize`).
     pub(super) asize: u64,
     /// OX made this reservation (freeable); `false` = C-owned (leak, never

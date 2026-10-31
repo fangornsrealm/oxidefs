@@ -161,7 +161,7 @@ impl Dnode {
     /// return nothing: their space lives in the dnode record, not on the
     /// device. The caller re-serializes the block's ancestor interior chain
     /// at sync and frees the returned space.
-    pub fn block_kill(&self, level: u64, blkid: u64, snap_txg: Txg) -> Vec<(u64, u64)> {
+    pub fn block_kill(&self, level: u64, blkid: u64, snap_txg: Txg) -> Vec<(u64, u64, u64)> {
         let mut inner = self.inner.lock();
         let mut freed = Vec::new();
         let bp = match inner.bptree.get(level, blkid).copied() {
@@ -175,7 +175,7 @@ impl Dnode {
             // Return every replica (a ditto block reserves one allocation
             // per DVA, C `metaslab_free` per copy).
             for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                freed.push((dva.offset, Self::block_size(&bp)));
+                freed.push((dva.vdev, dva.offset, Self::block_size(&bp)));
             }
         }
         inner.bptree.set(level, blkid, BlkPtr::ZERO);
@@ -196,7 +196,7 @@ impl Dnode {
     /// to the pool allocator, frees the 512-byte dnode record, and re-syncs
     /// the durable state (the shared blocks themselves need no write — the
     /// allocator record is the source of truth).
-    pub fn free_object(&self, txg: Txg, snap_txg: Txg) -> Vec<(u64, u64)> {
+    pub fn free_object(&self, txg: Txg, snap_txg: Txg) -> Vec<(u64, u64, u64)> {
         let mut inner = self.inner.lock();
         let mut freed = Vec::new();
         let slots: Vec<(u64, u64, BlkPtr)> =
@@ -209,7 +209,7 @@ impl Dnode {
                 // Return every replica (a ditto block reserves one
                 // allocation per DVA, C `metaslab_free` per copy).
                 for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                    freed.push((dva.offset, Self::block_size(&bp)));
+                    freed.push((dva.vdev, dva.offset, Self::block_size(&bp)));
                 }
             }
             inner.bptree.set(level, blkid, BlkPtr::ZERO);

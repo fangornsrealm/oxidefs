@@ -99,8 +99,9 @@ pub struct DnodeHold {
     /// The staged data blocks (C `THT_WRITE`), as `(level, blkid)` pairs.
     writes: BTreeSet<(u64, u64)>,
     /// The freed extents collected at hold time (C `THT_FREE`), as
-    /// `(offset, size)` pairs for the caller to release to the pool.
-    freed: Vec<(u64, u64)>,
+    /// `(vdev, offset, size)` triples for the caller to release to the pool
+    /// (routed to the top the block's DVA names).
+    freed: Vec<(u64, u64, u64)>,
     /// The target bonus length (C `THT_BONUS`; 0 = no bonus hold).
     bonus: u16,
     /// The net space this hold writes to the pool (C `txh_space_towrite`):
@@ -133,7 +134,7 @@ impl DnodeHold {
 
     /// The freed extents collected at hold time (C `THT_FREE`).
     #[must_use]
-    pub fn freed(&self) -> &[(u64, u64)] {
+    pub fn freed(&self) -> &[(u64, u64, u64)] {
         &self.freed
     }
 
@@ -286,12 +287,12 @@ impl Tx {
     /// [`DmuSuperblock::free_block`], or the pool does at the objset
     /// level). The freed extents are also kept on the hold (C
     /// `THT_FREE`) and visible via [`Self::freed_extents`].
-    pub fn hold_free(&mut self, dn: &Arc<Dnode>, off: u64, len: u64) -> Vec<(u64, u64)> {
+    pub fn hold_free(&mut self, dn: &Arc<Dnode>, off: u64, len: u64) -> Vec<(u64, u64, u64)> {
         let hold = self.register(dn);
         let freed = dn.free_range(off, len);
         // C `dmu_tx_count_free`: the freed bytes are net-negative space
         // (a free-dominated hold may drive the tx's total below zero).
-        let freed_bytes: i64 = freed.iter().map(|&(_, sz)| sz as i64).sum();
+        let freed_bytes: i64 = freed.iter().map(|&(_, _, sz)| sz as i64).sum();
         hold.space_towrite = hold.space_towrite.saturating_sub(freed_bytes);
         hold.freed.extend_from_slice(&freed);
         freed
@@ -532,7 +533,7 @@ impl Tx {
     /// The freed extents collected by [`Self::hold_free`] across all held
     /// dnodes (C `THT_FREE`), in hold order.
     #[must_use]
-    pub fn freed_extents(&self) -> Vec<(u64, u64)> {
+    pub fn freed_extents(&self) -> Vec<(u64, u64, u64)> {
         self.holds
             .values()
             .flat_map(|h| h.freed.iter().copied())
@@ -788,8 +789,8 @@ mod tests {
             1,
             "the extents are kept on the hold"
         );
-        for (off, sz) in &freed {
-            sb.free_block(*off, *sz);
+        for &(vdev, off, sz) in &freed {
+            sb.free_block(vdev, off, sz).unwrap();
         }
         tx.commit(&mut sb, &arc, &rec).expect("commit the free");
     }
@@ -1141,7 +1142,7 @@ mod tests {
         let mut tx = Tx::new(OS, &dn, TXG, false);
         let freed = tx.hold_free(&dn, 0, DBLKSZ);
         assert!(
-            tx.space_towrite() == -(freed.iter().map(|&(_, sz)| sz as i64).sum::<i64>()),
+            tx.space_towrite() == -(freed.iter().map(|&(_, _, sz)| sz as i64).sum::<i64>()),
             "the free dominates (net-negative)"
         );
 
@@ -1152,8 +1153,8 @@ mod tests {
 
         // The freed extents are released by the caller, as always — and the
         // commit of a free-only tx makes no new allocation.
-        for (off, sz) in freed {
-            sb.free_block(off, sz);
+        for (vdev, off, sz) in freed {
+            sb.free_block(vdev, off, sz).unwrap();
         }
         tx.commit(&mut sb, &arc, &rec).expect("commit");
         assert_eq!(sb.tempreserved(), 0);

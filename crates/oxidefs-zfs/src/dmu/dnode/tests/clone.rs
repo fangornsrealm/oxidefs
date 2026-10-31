@@ -249,8 +249,8 @@ fn block_kill_is_birth_gated() {
     let freed1 = dn.block_kill(0, 1, TXG);
     assert_eq!(freed1.len(), 1);
     assert!(dn.block(0, 1).unwrap().is_hole());
-    for (off, size) in freed0.iter().chain(freed1.iter()) {
-        sb.free_block(*off, *size);
+    for &(vdev, off, size) in freed0.iter().chain(freed1.iter()) {
+        sb.free_block(vdev, off, size).unwrap();
     }
 }
 
@@ -283,8 +283,8 @@ fn block_claim_transfers_ownership() {
     let freed = clone.block_kill(0, 0, TXG);
     assert_eq!(freed.len(), 1);
     assert!(clone.block(0, 0).unwrap().is_hole());
-    for (off, size) in freed {
-        sb.free_block(off, size);
+    for (vdev, off, size) in freed {
+        sb.free_block(vdev, off, size).unwrap();
     }
 
     // Claiming a hole (beyond the extent) is a no-such-block.
@@ -318,9 +318,9 @@ fn free_object_keeps_shared_blocks_and_reclaims_unique() {
     // Destroy the clone: only the unique (birth > TXG) block is freed.
     let freed = clone.free_object(TXG2, TXG);
     assert_eq!(freed.len(), 1, "only the COW block is unique");
-    assert_eq!(freed[0].0, new_bp.blk_dva[0].offset);
+    assert_eq!(freed[0].1, new_bp.blk_dva[0].offset);
     assert_ne!(
-        freed[0].0,
+        freed[0].1,
         origin.block(0, 0).unwrap().blk_dva[0].offset,
         "the freed block is the clone's copy, not the origin's"
     );
@@ -335,8 +335,8 @@ fn free_object_keeps_shared_blocks_and_reclaims_unique() {
         "shared block 2 survives"
     );
 
-    for (off, size) in &freed {
-        sb.free_block(*off, *size);
+    for &(vdev, off, size) in &freed {
+        sb.free_block(vdev, off, size).unwrap();
     }
     assert_eq!(
         sb.free_space(),

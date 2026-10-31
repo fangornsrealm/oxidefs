@@ -317,7 +317,7 @@ pub(super) fn import_seeds_next_id_from_holes() {
     let l0_bp = pool
         .write_plain_block(
             L0,
-            [off, 0, 0],
+            [(off.0, off.1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
@@ -344,7 +344,7 @@ pub(super) fn import_seeds_next_id_from_holes() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [root_off, 0, 0],
+            [(root_off.0, root_off.1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -419,7 +419,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let bp0 = pool
         .write_plain_block(
             LEAF,
-            [off0, 0, 0],
+            [(off0.0, off0.1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(DSOBJ, 0, 0, 0),
@@ -437,7 +437,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let bp4 = pool
         .write_plain_block(
             LEAF,
-            [off4, 0, 0],
+            [(off4.0, off4.1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(DSOBJ, 0, 0, 4),
@@ -457,7 +457,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let l1_bp = pool
         .write_plain_block(
             L1,
-            [off1, 0, 0],
+            [(off1.0, off1.1), (0, 0), (0, 0)],
             ot::DNODE,
             1,
             Zbookmark::from_parts(DSOBJ, 0, 1, 0),
@@ -485,7 +485,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [root_off, 0, 0],
+            [(root_off.0, root_off.1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(DSOBJ, 0, DATA_ROOT_LV, 0),
@@ -555,7 +555,7 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
     let unflushed_body_bp = pool
         .write_plain_block(
             UNFLUSHED_BODY,
-            [body_off, 0, 0],
+            [(body_off.0, body_off.1), (0, 0), (0, 0)],
             ot::OBJECT_ARRAY, // stands in for C `DMU_OTN_UINT64_METADATA`
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 4, 0, 0),
@@ -603,7 +603,7 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
     let l0_bp = pool
         .write_plain_block(
             L0,
-            [off, 0, 0],
+            [(off.0, off.1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
@@ -630,7 +630,7 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [root_off, 0, 0],
+            [(root_off.0, root_off.1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -783,7 +783,7 @@ pub(super) fn import_replays_c_log_spacemaps() {
         .as_ref()
         .expect("a C-model pool installs a space allocator");
     assert!(
-        !base_g.is_allocated(LOG_POS_A),
+        !base_g.first().unwrap().is_allocated(LOG_POS_A),
         "the no-log baseline's run stays free"
     );
 
@@ -808,7 +808,7 @@ pub(super) fn import_replays_c_log_spacemaps() {
         .as_ref()
         .expect("a C-model pool installs a space allocator");
     assert!(
-        g.is_allocated(LOG_POS_A),
+        g.first().unwrap().is_allocated(LOG_POS_A),
         "the replayed run is now allocated (the A→B import fix)"
     );
 }
@@ -856,10 +856,10 @@ pub(super) fn import_skips_logs_before_unflushed_txg() {
     let base_g = base.sb().c_space.as_ref().expect("a space allocator");
     let base_alloc = base_g.alloc_space();
     assert!(
-        base_g.is_allocated(LOG_POS_A),
+        base_g.first().unwrap().is_allocated(LOG_POS_A),
         "the txg-2 run is applied (no unflushed array to skip it)"
     );
-    assert!(base_g.is_allocated(LOG_POS_B), "the txg-5 run is applied");
+    assert!(base_g.first().unwrap().is_allocated(LOG_POS_B), "the txg-5 run is applied");
 
     // Unflushed array present (top ZAP): the txg-2 log (before the
     // unflushed txg 5) is skipped, but the txg-5 log (at the unflushed
@@ -879,11 +879,11 @@ pub(super) fn import_skips_logs_before_unflushed_txg() {
     .expect("import (unflushed array read)");
     let g = replay.sb().c_space.as_ref().expect("a space allocator");
     assert!(
-        !g.is_allocated(LOG_POS_A),
+        !g.first().unwrap().is_allocated(LOG_POS_A),
         "the txg-2 run (before the unflushed txg) stays free — C's skip rule"
     );
     assert!(
-        g.is_allocated(LOG_POS_B),
+        g.first().unwrap().is_allocated(LOG_POS_B),
         "the txg-5 run (at the unflushed txg) is applied"
     );
     assert_eq!(
@@ -1373,7 +1373,7 @@ pub(super) fn c_root_superblock_rejects_a_non_meta_root() {
     let bad_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [off, 0, 0],
+            [(0, off), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -1483,7 +1483,7 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
         l0_bps[i] = pool
             .write_plain_block(
                 L0,
-                [off, 0, 0],
+                [(off.0, off.1), (0, 0), (0, 0)],
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, flat),
@@ -1507,7 +1507,7 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
         ind_bps[i] = pool
             .write_plain_block(
                 IND,
-                [off, 0, 0],
+                [(off.0, off.1), (0, 0), (0, 0)],
                 ot::DNODE,
                 1,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, i as u64),
@@ -1539,7 +1539,7 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [root_off, 0, 0],
+            [(root_off.0, root_off.1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),

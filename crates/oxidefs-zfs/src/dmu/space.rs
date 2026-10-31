@@ -33,7 +33,7 @@ use core::mem;
 use alloc::collections::{BTreeMap, BTreeSet};
 
 use oxidefs_core::{Error, OxideResult, Txg};
-use oxidefs_kernel::sync::Arc;
+use oxidefs_kernel::sync::{Arc, Mutex};
 
 use crate::dmu::objset::write_raw;
 use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes, DNODES_PER_ARRAY_BLOCK};
@@ -255,6 +255,160 @@ impl ObjsetRecord {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// SpaSpace — the per-top metaslab-group holder (K7-4)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The pool's C-compatible space allocator (K7-4 phase 1): the set of per-top
+/// [`crate::metaslab::MetaslabGroup`]s, one per top-level vdev, routed by the
+/// DVA's `vdev` field.
+///
+/// C (`metaslab.c`) allocates and frees through a *metaslab class* that spans
+/// one group per top vdev (`mg->mg_vd`), with a rotor (`mca_rotor`) choosing
+/// where the next group-order walk starts, and every DVA stamped with the
+/// owning top's id (`metaslab.c:5530`). This mirrors that shape: each top's
+/// group owns that top's `[0, vdev_asize)` address space, and every alloc/free
+/// names the top by its vdev id. A single-top pool is a map of exactly one
+/// group (vdev 0) — byte-identical to the pre-K7-4 single group, so this is
+/// behavior-neutral for every existing pool.
+#[derive(Debug)]
+pub struct SpaSpace {
+    inner: Mutex<SpaSpaceInner>,
+}
+
+#[derive(Debug)]
+struct SpaSpaceInner {
+    /// The per-top groups, sorted by vdev id (= the top's 0-based child index
+    /// in the root, C `spa.c:9189`; *not* the OX vdev-table index, which is
+    /// `vdevs[id + 1]` since the root is index 0).
+    groups: Vec<(u64, Arc<crate::metaslab::MetaslabGroup>)>,
+    /// The rotor (C `mca_rotor`): index into `groups` for the next alloc walk.
+    rotor: usize,
+}
+
+impl SpaSpace {
+    /// A single-top space: exactly one group for `vdev` (0 for the one-top
+    /// pools phase 1 covers). The legacy entry point
+    /// ([`DmuSuperblock::set_c_space`]) wraps the pool's single group here.
+    pub fn new_single(vdev: u64, group: Arc<crate::metaslab::MetaslabGroup>) -> Arc<Self> {
+        let mut groups = alloc::vec::Vec::with_capacity(1);
+        groups.push((vdev, group));
+        Arc::new(Self {
+            inner: Mutex::new(SpaSpaceInner { groups, rotor: 0 }),
+        })
+    }
+
+    /// Add a top's group (inserted in vdev-id order) so it enters the rotor —
+    /// the `zpool add`'d top becomes allocatable. Phase 4 wires this in; the
+    /// method exists now for the API shape.
+    pub fn add_group(&self, vdev: u64, group: Arc<crate::metaslab::MetaslabGroup>) {
+        let mut st = self.inner.lock();
+        let pos = st.groups.partition_point(|&(id, _)| id < vdev);
+        st.groups.insert(pos, (vdev, group));
+    }
+
+    /// The number of tops in the space.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.inner.lock().groups.len()
+    }
+
+    /// The group for `vdev`, if this space has that top (C
+    /// `vdev_lookup_top`); `None` = a DVA naming a top this pool does not model.
+    #[must_use]
+    pub fn get(&self, vdev: u64) -> Option<Arc<crate::metaslab::MetaslabGroup>> {
+        self.inner
+            .lock()
+            .groups
+            .iter()
+            .find(|&&(id, _)| id == vdev)
+            .map(|(_, g)| Arc::clone(g))
+    }
+
+    /// The first (lowest vdev id) group — the single group a phase-1 single-top
+    /// pool carries (used by the per-group space-map sync and the pool-space
+    /// accounting that predate per-top routing).
+    #[must_use]
+    pub fn first(&self) -> Option<Arc<crate::metaslab::MetaslabGroup>> {
+        self.inner.lock().groups.first().map(|(_, g)| Arc::clone(g))
+    }
+
+    /// The free space across all tops (C: pool free = Σ tops' free).
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.inner
+            .lock()
+            .groups
+            .iter()
+            .map(|(_, g)| g.free_space())
+            .sum()
+    }
+
+    /// The allocated space across all tops.
+    #[must_use]
+    pub fn alloc_space(&self) -> u64 {
+        self.inner
+            .lock()
+            .groups
+            .iter()
+            .map(|(_, g)| g.alloc_space())
+            .sum()
+    }
+
+    /// The bytes an `asize`-byte reservation charges (the first group's unit
+    /// rounding — all tops of a pool share the ashift in practice).
+    #[must_use]
+    pub fn charged_bytes(&self, asize: u64) -> u64 {
+        match self.inner.lock().groups.first() {
+            Some((_, g)) => g.charged_bytes(asize),
+            None => asize,
+        }
+    }
+
+    /// Allocate `asize` bytes, routing across the tops by the rotor (C
+    /// `metaslab_alloc` class walk), returning `(vdev, offset)` for the top that
+    /// satisfied it. `None` when no top has a contiguous free region of that
+    /// size.
+    pub fn alloc(&self, asize: u64) -> Option<(u64, u64)> {
+        let mut st = self.inner.lock();
+        let n = st.groups.len();
+        if n == 0 {
+            return None;
+        }
+        // Walk starting at the rotor; on success advance the rotor past the
+        // group that served it (C `mca_rotor`), wrapping.
+        for step in 0..n {
+            let idx = (st.rotor + step) % n;
+            let vdev = st.groups[idx].0;
+            let off = st.groups[idx].1.alloc(asize);
+            if let Some(off) = off {
+                st.rotor = (idx + 1) % n;
+                return Some((vdev, off));
+            }
+        }
+        None
+    }
+
+    /// Free `size` bytes at `offset` on top `vdev` (C `metaslab_free_dva` →
+    /// `vdev_lookup_top` → `metaslab_free_impl(vd, ...)`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the space has no top `vdev`; otherwise the group's
+    /// own free result (`NoSpaceLeft` on a region the top's map does not have
+    /// allocated — a real double-free stays loud).
+    pub fn free(&self, vdev: u64, offset: u64, size: u64) -> OxideResult<()> {
+        let st = self.inner.lock();
+        let group = st
+            .groups
+            .iter()
+            .find(|&&(id, _)| id == vdev)
+            .map(|(_, g)| g)
+            .ok_or(Error::Corrupt)?;
+        group.free(offset, size)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // DmuSuperblock — the durable pool state
 // ─────────────────────────────────────────────────────────────────────
 
@@ -292,17 +446,17 @@ pub struct DmuSuperblock {
     /// (whose records are raw 512-byte regions addressed by
     /// [`ObjsetRecord::objects`]).
     pub c_views: BTreeMap<(u64, u64), (BlkPtr, u64)>,
-    /// The C-compatible space allocator (K9 Work Items D/E/F): the
-    /// per-metaslab space-map group whose `alloc` / `free` are routed through
-    /// [`Self::alloc_block`] / [`Self::free_block`] / [`Self::free_space`].
+    /// The C-compatible space allocator (K9 Work Items D/E/F, K7-4):
+    /// the per-top metaslab-group holder whose `alloc` / `free` are routed
+    /// through [`Self::alloc_block`] / [`Self::free_block`] / [`Self::free_space`].
     ///
     /// `None` = a legacy (Old-layout) pool, where the [`DmuSpace`] bump
     /// allocator above is the source of truth and the superblock blob at
     /// [`SUPERBLOCK_OFFSET`] is persisted on sync. `Some` = a C-model pool:
     /// space state lives in the per-metaslab space-map objects (not in this
     /// blob, which is *not* persisted — C allocates from offset 0 up), so
-    /// every allocator entry point routes to the group instead of `space`.
-    pub c_space: Option<Arc<crate::metaslab::MetaslabGroup>>,
+    /// every allocator entry point routes to the holder instead of `space`.
+    pub c_space: Option<Arc<SpaSpace>>,
     /// The pool top's RAID-Z geometry for psize→asize reservation
     /// ([`Self::alloc_block`] / [`Self::free_block`] route the reservation
     /// through it, C `vdev_psize_to_asize` at the metaslab layer). `None` =
@@ -432,14 +586,13 @@ impl DmuSuperblock {
     /// unit rounding are the C ones: the lowest contiguous free region of at
     /// least `size` bytes, rounded up to the vdev's `2^ashift` unit); a
     /// legacy pool uses the [`DmuSpace`] bump + first-fit allocator.
-    pub fn alloc_block(&mut self, size: u64) -> OxideResult<u64> {
+    pub fn alloc_block(&mut self, size: u64) -> OxideResult<(u64, u64)> {
         let asize = self.psize_to_asize(size);
-        let result = if let Some(group) = &self.c_space {
-            group.alloc(asize).ok_or(Error::NoSpaceLeft)
+        if let Some(space) = &self.c_space {
+            space.alloc(asize).ok_or(Error::NoSpaceLeft)
         } else {
-            self.space.alloc(asize)
-        };
-        result
+            Ok((0, self.space.alloc(asize)?))
+        }
     }
 
     /// Free a block (see [`DmuSpace::free`]).
@@ -450,12 +603,21 @@ impl DmuSuperblock {
     /// C-model pool routes to its metaslab group (the owning metaslab's
     /// space map marks the region free, unit-rounded); a legacy pool uses the
     /// [`DmuSpace`] free list.
-    pub fn free_block(&mut self, offset: u64, size: u64) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSpaceLeft`] if the C-model pool's space map does not have
+    /// the region allocated (a double-free, or a block C placed on a top
+    /// vdev this pool's single metaslab group does not model — the K7-4
+    /// single-address-space limit for multi-top pools); [`Error::Corrupt`]
+    /// if the offset is outside the group entirely.
+    pub fn free_block(&mut self, vdev: u64, offset: u64, size: u64) -> OxideResult<()> {
         let asize = self.psize_to_asize(size);
-        if let Some(group) = &self.c_space {
-            group.free(offset, asize);
+        if let Some(space) = &self.c_space {
+            space.free(vdev, offset, asize)
         } else {
             self.space.free(offset, asize);
+            Ok(())
         }
     }
 
@@ -500,7 +662,10 @@ impl DmuSuperblock {
     /// [`Self::free_space`] route to the group, and the legacy [`DmuSpace`]
     /// (and the superblock blob at [`SUPERBLOCK_OFFSET`]) are inert.
     pub fn set_c_space(&mut self, group: Arc<crate::metaslab::MetaslabGroup>) {
-        self.c_space = Some(group);
+        // Phase 1: a single-top pool wraps its one group as vdev 0 (the one-top
+        // pools are all root child 0 — byte-identical to the pre-K7-4 group).
+        // Multi-top import (phase 3) will add the other tops' groups.
+        self.c_space = Some(SpaSpace::new_single(0, group));
     }
 
     /// Install the pool top's RAID-Z geometry for psize→asize reservation
@@ -544,12 +709,12 @@ impl DmuSuperblock {
     /// [`Error::NoSpaceLeft`] when any of the `copies` allocations cannot be
     /// satisfied (the earlier ones in the loop stay allocated — the caller
     /// releases them on the error path).
-    pub fn alloc_block_replicas(&mut self, size: u64, copies: u8) -> OxideResult<[u64; 3]> {
-        let mut offs = [0u64; 3];
+    pub fn alloc_block_replicas(&mut self, size: u64, copies: u8) -> OxideResult<[(u64, u64); 3]> {
+        let mut dvas = [(0u64, 0u64); 3];
         for i in 0..copies.min(3) as usize {
-            offs[i] = self.alloc_block(size)?;
+            dvas[i] = self.alloc_block(size)?;
         }
-        Ok(offs)
+        Ok(dvas)
     }
 
     /// Release every non-zero replica in `offs` (each reserving `size` bytes of
@@ -557,12 +722,19 @@ impl DmuSuperblock {
     /// allocator — the inverse of [`Self::alloc_block_replicas`]. A zero slot is
     /// skipped (the block had fewer than three replicas, e.g. a legacy pool or
     /// a dataset-data block).
-    pub fn free_block_replicas(&mut self, offs: &[u64; 3], size: u64) {
-        for &off in offs.iter() {
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::free_block`]: the first replica whose region is not
+    /// allocated (a double-free, or an out-of-model top vdev — the K7-4
+    /// limit) fails the call.
+    pub fn free_block_replicas(&mut self, dvas: &[(u64, u64); 3], size: u64) -> OxideResult<()> {
+        for &(vdev, off) in dvas.iter() {
             if off != 0 {
-                self.free_block(off, size);
+                self.free_block(vdev, off, size)?;
             }
         }
+        Ok(())
     }
 
     // -- in-flight reservations (C `dd_tempreserved`) ---------------------
@@ -670,7 +842,7 @@ impl DmuSuperblock {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        let fresh = self.alloc_block(DNODE_BYTES)?;
+        let (_, fresh) = self.alloc_block(DNODE_BYTES)?;
         write_raw(fresh, record, txg, executor)?;
         self.objset_mut(os_id)
             .expect("objset record present")
@@ -923,9 +1095,9 @@ mod tests {
     #[test]
     fn alloc_is_lowest_first_and_512_granular() {
         let mut sb = DmuSuperblock::new(VDEV);
-        let a = sb.alloc_block(512).unwrap();
-        let b = sb.alloc_block(100).unwrap(); // rounds to 512
-        let c = sb.alloc_block(4096).unwrap();
+        let (_, a) = sb.alloc_block(512).unwrap();
+        let (_, b) = sb.alloc_block(100).unwrap(); // rounds to 512
+        let (_, c) = sb.alloc_block(4096).unwrap();
         assert_eq!(a, DATA_START);
         assert_eq!(b, DATA_START + 512);
         assert_eq!(c, DATA_START + 1024);
@@ -938,16 +1110,16 @@ mod tests {
     #[test]
     fn free_reuses_lowest_freed_block() {
         let mut sb = DmuSuperblock::new(VDEV);
-        let a = sb.alloc_block(512).unwrap();
-        let b = sb.alloc_block(512).unwrap();
-        let c = sb.alloc_block(512).unwrap();
-        sb.free_block(c, 512);
-        sb.free_block(a, 512);
+        let (_, a) = sb.alloc_block(512).unwrap();
+        let (_, b) = sb.alloc_block(512).unwrap();
+        let (_, c) = sb.alloc_block(512).unwrap();
+        sb.free_block(0, c, 512).unwrap();
+        sb.free_block(0, a, 512).unwrap();
         // Lowest freed (a) is reused before a fresh offset is handed out.
-        let d = sb.alloc_block(512).unwrap();
+        let (_, d) = sb.alloc_block(512).unwrap();
         assert_eq!(d, a);
         // `b` is untouched, and `c` (freed earlier, higher) is next.
-        let e = sb.alloc_block(512).unwrap();
+        let (_, e) = sb.alloc_block(512).unwrap();
         assert_eq!(e, c);
         let _ = b;
     }
@@ -955,15 +1127,15 @@ mod tests {
     #[test]
     fn free_coalesces_adjacent_blocks() {
         let mut sb = DmuSuperblock::new(VDEV);
-        let a = sb.alloc_block(512).unwrap();
-        let b = sb.alloc_block(512).unwrap();
-        let _c = sb.alloc_block(512).unwrap();
-        sb.free_block(a, 512);
-        sb.free_block(b, 512);
+        let (_, a) = sb.alloc_block(512).unwrap();
+        let (_, b) = sb.alloc_block(512).unwrap();
+        let _ = sb.alloc_block(512).unwrap();
+        sb.free_block(0, a, 512).unwrap();
+        sb.free_block(0, b, 512).unwrap();
         // a + b are now one 1024-byte hole.
         assert_eq!(sb.space.free.get(&a), Some(&1024));
         // A 1024-byte request must fit in the coalesced hole.
-        let d = sb.alloc_block(1024).unwrap();
+        let (_, d) = sb.alloc_block(1024).unwrap();
         assert_eq!(d, a);
     }
 
@@ -974,14 +1146,14 @@ mod tests {
         // out again and two live allocations overlap the same offset.
         let mut sb = DmuSuperblock::new(VDEV);
         // Carve out a 4096-byte hole (with a live block behind the cursor).
-        let hole = sb.alloc_block(4096).unwrap();
+        let (_, hole) = sb.alloc_block(4096).unwrap();
         let _ = sb.alloc_block(512).unwrap();
-        sb.free_block(hole, 4096);
+        sb.free_block(0, hole, 4096).unwrap();
         assert_eq!(sb.space.free.get(&hole), Some(&4096));
 
         // Split the hole with a 512-byte request: the front is handed out and
         // only the 3584-byte tail may remain as a free entry.
-        let front = sb.alloc_block(512).unwrap();
+        let (_, front) = sb.alloc_block(512).unwrap();
         assert_eq!(front, hole);
         assert_eq!(
             sb.space.free.get(&hole),
@@ -991,7 +1163,7 @@ mod tests {
         assert_eq!(sb.space.free.get(&(hole + 512)), Some(&3584));
 
         // A 4096-byte request must not overlap the 512-byte allocation.
-        let big = sb.alloc_block(4096).unwrap();
+        let (_, big) = sb.alloc_block(4096).unwrap();
         let big_start = big;
         let big_end = big + 4096;
         let front_end = hole + 512;
@@ -1005,10 +1177,10 @@ mod tests {
     fn alloc_fails_with_no_space_left() {
         // A tiny region: 2 KiB of data.
         let mut sb = DmuSuperblock::new(DATA_START + 2048);
-        assert_eq!(sb.alloc_block(512), Ok(DATA_START));
-        assert_eq!(sb.alloc_block(512), Ok(DATA_START + 512));
-        assert_eq!(sb.alloc_block(512), Ok(DATA_START + 1024));
-        assert_eq!(sb.alloc_block(512), Ok(DATA_START + 1536));
+        assert_eq!(sb.alloc_block(512), Ok((0, DATA_START)));
+        assert_eq!(sb.alloc_block(512), Ok((0, DATA_START + 512)));
+        assert_eq!(sb.alloc_block(512), Ok((0, DATA_START + 1024)));
+        assert_eq!(sb.alloc_block(512), Ok((0, DATA_START + 1536)));
         assert_eq!(sb.alloc_block(512), Err(Error::NoSpaceLeft));
     }
 
@@ -1031,15 +1203,15 @@ mod tests {
         let d1 = sb.alloc_block(512).unwrap();
         let d2 = sb.alloc_block(512).unwrap();
         // Free a hole so the free list is non-empty.
-        sb.free_block(d1, 512);
+        sb.free_block(d1.0, d1.1, 512).unwrap();
         let rec = sb
             .objsets
             .entry(o1)
             .or_insert_with(|| ObjsetRecord::new(8192));
         rec.quota = 1 << 20;
         rec.used = 65536;
-        rec.objects.insert(1, d1);
-        rec.objects.insert(7, d2);
+        rec.objects.insert(1, d1.1);
+        rec.objects.insert(7, d2.1);
         // The A→B C-dnode-array view (K9 C) round-trips too.
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = crate::io::blkptr::Dva {
@@ -1088,9 +1260,9 @@ mod tests {
     fn free_space_accounting_is_consistent() {
         let mut sb = DmuSuperblock::new(VDEV);
         let start = sb.free_space();
-        let a = sb.alloc_block(4096).unwrap();
+        let (_, a) = sb.alloc_block(4096).unwrap();
         assert_eq!(sb.free_space(), start - 4096);
-        sb.free_block(a, 4096);
+        sb.free_block(0, a, 4096).unwrap();
         assert_eq!(sb.free_space(), start);
     }
 }

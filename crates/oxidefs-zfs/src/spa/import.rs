@@ -110,11 +110,41 @@ impl Spa {
             return Err(Error::InvalidArgument);
         }
 
-        // ── Best config from the first device (`vdev_label_read_config`)
-        let config = vdev_label_read_best_config(leaves[0].1.as_ref(), leaves[0].2)
-            .map_err(zio_err)?
-            .ok_or(Error::PoolNotFound)?;
-
+        // ── Best config per device (`vdev_label_read_config`)
+        //
+        // A pool's legs can describe different toplevel vdevs (`top_guid`) —
+        // a multi-top pool (C `zpool add`) writes a **per-top** label to each
+        // leg (C `vdev_config_generate` / `spa_config_generate` with `vd !=
+        // rvd`): the label's `vdev_tree` is **that top's subtree only**, its
+        // `top_guid` the top's guid, and `vdev_children` the pool's total top
+        // count. C's import (`zutil_import.c` `add_config` + `get_configs`)
+        // therefore **groups the legs by `top_guid`**, picks the best
+        // per-top config, and synthesizes the pool's root over the collected
+        // tops in `id` order. A single-top pool is the degenerate case
+        // (one top, `vdev_children` = 1).
+        //
+        // Reading only `leaves[0]`'s `vdev_tree` (the prior behavior) rebuilt
+        // a single-top tree from a multi-top label and then failed the
+        // `ub_guid_sum` check below (the label's guid sum spans every top) —
+        // the "data corrupt or checksum mismatch" on every oxide multi-top
+        // re-import (the pool could not re-open after `zpool add`).
+        let mut configs: Vec<Nvlist> = Vec::new();
+        for (_path, dev, psize) in &leaves {
+            match vdev_label_read_best_config(dev.as_ref(), *psize) {
+                Ok(Some(cfg)) => configs.push(cfg),
+                Ok(None) => {}
+                Err(e) => return Err(zio_err(e)),
+            }
+        }
+        // The reference config (the first parsable label) supplies the
+        // pool-level fields (name / state / the `create_txg` fallback).
+        let Some(config) = configs.first() else {
+            return Err(Error::PoolNotFound); // no parsable pool on these devices
+        };
+        let pool_guid = config.get_u64("pool_guid").ok_or_else(|| {
+            crate::p07ab!("P07AB_IMP no pool_guid");
+            Error::Corrupt
+        })?;
         let label_name = config
             .get_string("name")
             .ok_or_else(|| {
@@ -122,16 +152,8 @@ impl Spa {
                 Error::Corrupt
             })?
             .to_string();
-        let pool_guid = config.get_u64("pool_guid").ok_or_else(|| {
-            crate::p07ab!("P07AB_IMP no pool_guid");
-            Error::Corrupt
-        })?;
         let cfg_txg = config.get_u64("txg").ok_or_else(|| {
             crate::p07ab!("P07AB_IMP no txg");
-            Error::Corrupt
-        })?;
-        let tree = config.get_nvlist("vdev_tree").ok_or_else(|| {
-            crate::p07ab!("P07AB_IMP no vdev_tree");
             Error::Corrupt
         })?;
 
@@ -166,51 +188,154 @@ impl Spa {
             _ => label_name.clone(),
         };
 
+        // ── Per-top assembly (C `zutil_import.c` `get_configs`) ───────
+        // Group the legs by `top_guid`, pick each top's best config
+        // (highest `txg`), and keep one subtree per distinct top. A
+        // single-top pool is the one-top case; a multi-top pool (C
+        // `zpool add`) is N tops, each leg's `vdev_tree` carrying only its
+        // own top's subtree.
+        let mut tops: Vec<(u64, Nvlist)> = Vec::new();
+        for c in &configs {
+            // A shared device can hold several pools (C `add_config`
+            // groups by `pool_guid`): skip labels from another pool.
+            if c.get_u64("pool_guid").unwrap_or(0) != pool_guid {
+                continue;
+            }
+            let tree = match c.get_nvlist("vdev_tree") {
+                Some(t) => t,
+                None => continue, // not a pool config (no `vdev_tree`)
+            };
+            let tg = c.get_u64("top_guid").unwrap_or(0);
+            let txg = c.get_u64("txg").unwrap_or(0);
+            match tops.iter_mut().find(|(g, _)| *g == tg) {
+                // Keep the highest-txg config for a given top (C's
+                // best-per-top selection); equal txgs keep the first.
+                Some((_, t)) if t.get_u64("txg").unwrap_or(0) >= txg => {}
+                Some((_, t)) => *t = (*tree).clone(),
+                None => tops.push((tg, (*tree).clone())),
+            }
+        }
+        if tops.is_empty() {
+            crate::p07ab!("P07AB_IMP no vdev_tree");
+            return Err(Error::Corrupt);
+        }
+
+        // The data top's subtree (`id` = 0): the source for the
+        // pool-level `create_txg` hint and the top-node tunables below.
+        let top0_tree = tops
+            .iter()
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, t)| (*t).clone())
+            .unwrap();
         // `create_txg` is stamped on the top vdev node (oracle label); older
         // labels carry it at the top level — prefer the node's copy.
-        let create_txg = tree
+        let create_txg = top0_tree
             .get_u64("create_txg")
             .or_else(|| config.get_u64("create_txg"))
             .unwrap_or(cfg_txg);
 
-        // ── Rebuild the flat pre-order table ──────────────────────────
+        // The geometry / metaslab hints (`ashift`, `metaslab_shift`, `asize`,
+        // `metaslab_array`) live on the top vdev — Klaras stamps them on the
+        // top node. They are the first source of truth but are never
+        // *assumed*: the uberblock ring (below) and the space maps
+        // (`c_root_superblock`'s `resolve_ms_shift` / `resolve_ashift`) are
+        // on-disk evidence that confirms or overrides them.
+        //
+        // A multi-top pool (`vdev_add`) stamps the **real** surface only on the
+        // data top (the first top); the added tops are non-allocating
+        // (`metaslab_array: 0`, `metaslab_shift: 0`). So the hints are read
+        // from the top that owns the surface — not from `top0_tree` (min
+        // top-guid, which after a `vdev_add` may be an added top carrying a
+        // zeroed surface). Scan every top's subtree for a non-zero
+        // `metaslab_array`, falling back to the first candidate for a fresh
+        // pool (no space maps yet — `metaslab_array: 0` on all tops).
+        // Computed here, before the build loop below consumes `tops`; the
+        // `com.delphix:vdev_zap_top` key is stamped only on the data top (an
+        // added top owns no per-vdev ZAP), which is exactly the top selected.
+        let (c_ashift_hint, c_ms_shift_hint, c_ms_array, c_asize_hint, c_top_zap) = {
+            let candidates: Vec<&Nvlist> = if top0_tree.get_string("type") == Some("root") {
+                let children = top0_tree.get_nvlist_array("children").ok_or_else(|| {
+                    crate::p07ab!("P07AB_IMP root tree has no children array");
+                    Error::Corrupt
+                })?;
+                if children.is_empty() {
+                    crate::p07ab!("P07AB_IMP root tree children empty");
+                    return Err(Error::Corrupt);
+                }
+                children.iter().collect()
+            } else {
+                tops.iter().map(|(_, t)| t).collect()
+            };
+            let first: &Nvlist = candidates.first().copied().expect("at least one top");
+            let data_top: &Nvlist = candidates
+                .iter()
+                .find(|t| (*t).get_u64("metaslab_array").unwrap_or(0) != 0)
+                .copied()
+                .unwrap_or(first);
+            (
+                data_top.get_u64("ashift"),
+                data_top.get_u64("metaslab_shift"),
+                data_top.get_u64("metaslab_array").filter(|&a| a != 0),
+                data_top.get_u64("asize").filter(|&a| a > 0),
+                data_top
+                    .get_u64("com.delphix:vdev_zap_top")
+                    .filter(|&z| z != 0),
+            )
+        };
+
+        // ── Rebuild the flat pre-order table (root + the tops in `id` order)
         let mut vdevs: Vec<Vdev> = Vec::new();
         let mut devices: Vec<Option<Arc<dyn BlockIo>>> = Vec::new();
         let mut psizes: Vec<u64> = Vec::new();
 
-        if tree.get_string("type") == Some("root") {
-            // `spa_sync` form: the tree starts at the root vdev.
-            build_node(tree, None, &leaves, &mut vdevs, &mut devices, &mut psizes).map_err(
-                |e| {
-                    crate::p07ab!("P07AB_IMP build_node(root) {e:?}");
-                    e
-                },
-            )?;
-        } else {
-            // `vdev_label_init` form: the tree starts at the top vdev;
-            // synthesize the root.
-            let mut root = Vdev::new_root()?;
-            root.guid = pool_guid;
-            vdevs.push(root);
-            devices.push(None);
-            psizes.push(0);
-            let top = build_node(
-                tree,
-                // `1` always fits; the `Option` form keeps this panic-free.
-                NonZeroU64::try_from(1).ok(),
+        if top0_tree.get_string("type") == Some("root") {
+            // `spa_sync` / MOS form: the tree starts at the root vdev and
+            // already carries every top as a child — build it verbatim.
+            build_node(
+                &top0_tree,
+                None,
                 &leaves,
                 &mut vdevs,
                 &mut devices,
                 &mut psizes,
             )
             .map_err(|e| {
-                crate::p07ab!(
-                    "P07AB_IMP build_node(top type={:?}) {e:?}",
-                    tree.get_string("type")
-                );
+                crate::p07ab!("P07AB_IMP build_node(root) {e:?}");
                 e
             })?;
-            vdevs[0].children = vec![top];
+        } else {
+            // `vdev_label_init` form: each top's subtree (no `root` wrapper);
+            // synthesize the pool's root over them (C `get_configs`).
+            let mut root = Vdev::new_root()?;
+            root.guid = pool_guid;
+            vdevs.push(root);
+            devices.push(None);
+            psizes.push(0);
+            let mut top_ids: Vec<(u64, NonZeroU64)> = Vec::new();
+            for (_tg, tree) in tops {
+                let id = tree.get_u64("id").unwrap_or(0);
+                let top = build_node(
+                    &tree,
+                    // `1` always fits; the `Option` form keeps this panic-free.
+                    NonZeroU64::try_from(1).ok(),
+                    &leaves,
+                    &mut vdevs,
+                    &mut devices,
+                    &mut psizes,
+                )
+                .map_err(|e| {
+                    crate::p07ab!(
+                        "P07AB_IMP build_node(top type={:?}) {e:?}",
+                        tree.get_string("type")
+                    );
+                    e
+                })?;
+                top_ids.push((id, top));
+            }
+            // The data top (`id` = 0) must lead — the single-address-space
+            // model routes every block to the root's first child.
+            top_ids.sort_by_key(|(id, _)| *id);
+            vdevs[0].children = top_ids.into_iter().map(|(_, t)| t).collect();
         }
 
         // guid sums, bottom-up (must match the label's ub_guid_sum).
@@ -231,39 +356,6 @@ impl Spa {
         }
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
-
-        // The top vdev's label-config hints (Klaras stamps `ashift`,
-        // `metaslab_shift`, `asize`, `metaslab_array` on the top node): the
-        // pool's own settings — install-time tunables that differ per C
-        // installation (`vdev_file_logical_ashift`, the auto-ashift bounds,
-        // `zfs_vdev_default_ms_shift`, …). They are the first source of truth
-        // but are never *assumed*: the uberblock ring (below) and the space
-        // maps (`c_root_superblock`'s `resolve_ms_shift` / `resolve_ashift`)
-        // are on-disk evidence that confirms or overrides them.
-        let top_node = if tree.get_string("type") == Some("root") {
-            tree.get_nvlist_array("children")
-                .ok_or_else(|| {
-                    crate::p07ab!("P07AB_IMP root tree has no children array");
-                    Error::Corrupt
-                })?
-                .first()
-                .ok_or_else(|| {
-                    crate::p07ab!("P07AB_IMP root tree children empty");
-                    Error::Corrupt
-                })?
-        } else {
-            &tree
-        };
-        let c_ashift_hint = top_node.get_u64("ashift");
-        let c_ms_shift_hint = top_node.get_u64("metaslab_shift");
-        let c_ms_array = top_node.get_u64("metaslab_array").filter(|&a| a != 0);
-        let c_asize_hint = top_node.get_u64("asize").filter(|&a| a > 0);
-        // The label top-node's `com.delphix:vdev_zap_top` (the vdev ZAP map's
-        // parent — the ZAP holding `ms_unflushed_phys_txgs` / the log ZAP
-        // pointer): addresses the C log-spacemap import state (K9 G3.3).
-        let c_top_zap = top_node
-            .get_u64("com.delphix:vdev_zap_top")
-            .filter(|&z| z != 0);
 
         // ── Best uberblock across all leaves (`vdev_uberblock_load`) ─
         // The uberblock ring's slot size is `1 << (ashift + 1)` — a function
@@ -456,6 +548,15 @@ impl Spa {
                 e
             })?;
 
+        // An imported pool's ZAP layout is best-effort (the on-disk
+        // `vdev_zap_*` keys are not re-read here): derive it from the
+        // current leaf count so a K7-4 `vdev_add` on the imported pool
+        // stamps a coherent layout for the pre-existing vdevs (an added
+        // top's vdevs still get no ZAP key — the bound-check in
+        // `vdev_mos_config_generate` handles that). Computed before `vdevs`
+        // is moved into the struct below.
+        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs);
+
         Ok(Spa {
             name,
             state: SpaState::Open,
@@ -467,6 +568,7 @@ impl Spa {
             uberblock: Some(ub),
             features: SpaFeatures,
             create_txg,
+            vdev_zaps,
             data_region_size,
             arc_target,
             dsl,
