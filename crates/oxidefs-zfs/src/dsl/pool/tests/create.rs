@@ -996,12 +996,13 @@ pub(super) fn create_installs_the_c_space_allocator() {
         group.alloc_space() > 0,
         "the MOS object graph consumed space"
     );
-    // The front unit (asize 0) is the pool's permanent sentinel
-    // reservation — the allocator must never hand offset 0 back out (it
-    // is the "no replica" sentinel in every `[u64; 3]` replica array).
+    // The front unit (asize 0) is the first real allocation (C allocates
+    // from asize 0 up — OX's replica arrays store offsets +1, so a live
+    // replica at offset 0 is distinguishable from the "no replica" sentinel
+    // and needs no permanent reservation).
     assert!(
         group.is_allocated(0),
-        "asize 0 is reserved (the 0-replica sentinel)"
+        "asize 0 is the first real allocation (C allocates from asize 0 up)"
     );
 
     // The space accounting is self-consistent: free + alloc == the pool's

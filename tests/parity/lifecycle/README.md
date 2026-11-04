@@ -124,6 +124,69 @@ cargo test -p ofs --test lifecycle_parity
 Results land in `tests/parity/lifecycle/results/` (`summary.tsv`, `FAILURES`,
 persisted fingerprints `fp_lc_<vdev>_{ox,zfs}.txt`, and `work/` cell scratch).
 
+## Stepwise binary parity (per-op raw-image diff)
+
+The fingerprint above proves **state** parity at the end. `lifecycle_stepwise.sh`
+goes one level lower: it runs the op registry **one step at a time**, exports
+both pools after each step, and compares the **raw vdev images** block-by-block —
+so it answers "at which operation do the two pools first stop being
+byte-identical?".
+
+```
+bash tests/parity/lifecycle/lifecycle_stepwise.sh --vdev=single --mode=compare
+```
+
+Per-step artifacts land in `results/stepwise/<vdev>/steps/NN_<op>/`:
+
+- `ox/leg_*.img` / `zf/leg_*.img` — the real raw images (one per leg)
+- `man_*.img` — **text manifests, not images** (a trap; never diff these as bytes)
+- `step_results.tsv` — per-step verdict (first data-region divergence is the stop signal)
+
+Block-level analysis tools (same directory):
+
+| tool | what it does |
+|------|--------------|
+| `lc_multiset.py` | md5 **content-bag** multiset of two images — separates *placement* differences from *content* differences |
+| `lc_blocks.py` | enumerates nonzero, non-label 4 KiB blocks grouped by content, with offsets + magic classification (ZAP_LEAF/ZAP_ROOT/SA/DNODE/OTHER) |
+
+### Finding (2026-11-03): first data-region divergence = `create_pool` (step 1)
+
+All 20 steps complete rc=0 on both backends, but **step 1 already differs in the
+data region**, and no later step is comparable on raw bytes:
+
+- **Zero shared block content** between the two `leg_0.img` images
+  (161 nonzero non-label blocks for oxide vs 52 for C; the multiset
+  intersection is empty) — i.e. it is not a placement difference.
+- **Object numbering diverges**: C numbers MOS objects by its own allocation
+  sequence (space maps 2–4, dsl dirs 32–42, feature zaps 51–53, config 128,
+  sync_bplist 129, vdev_zap_map 256, log_spacemap_zap 261, ms space maps
+  263–268); oxide numbers them **sequentially 1…42 in a fixed DSL-first order**
+  (root_dir=2, free_bpobj=11, config=23, log_spacemap_zap=33, ms_unflushed=40).
+  Object ids appear in dnode bonuses, ZAP values, and dnode arrays, so
+  **every cross-referencing block differs** → zero shared content.
+- **Micro-block packing**: oxide stores each 512 B micro-zap/dnode in a full
+  4 KiB block (`MOS_BLOCKSIZE`); C packs 8×512 B into one 4 KiB array block.
+  Reported allocation: `zpool get allocated` **140 K** vs `opool get allocated`
+  **2.39 M** (~17×).
+- Secondary: txg 1 vs 6 at snapshot time, and klarasystems-fork pool-dir
+  entries (`com.klarasystems:txg_log_time:*`) only C writes.
+
+Suspected Rust source: `crates/oxidefs-zfs/src/dsl/pool/create.rs`
+`create_with_config`. Note its doc comment describes the sequential object ids
+as an intentional **"allocation-class" ordering** (C-importable by name, not
+byte-identical), and `dsl/pool/tests/create.rs` asserts that order
+(`root_dsobj == 15`). So this is a **byte-parity gap, not an import-parity
+gap**. If byte parity is the goal: renumber MOS objects to C's sequence and
+pack micro-zaps/dnodes into 512 B slots, then re-run the stepwise pass to
+confirm the first divergence moves past `create_pool`.
+
+Oracle used (the safe direction only): import the **C-built** image with C
+(`zpool import -d <dir> -F <name>`) and decode MOS with `zdb -dddd` (saved
+as `results/stepwise/single/zdb_c_create.txt`). The oxide→C direction is the
+documented kernel-wedge hazard below — not needed to answer the question.
+Both imported pools were exported (`zpool export` / `opool export`) after the
+decode.
+
 ## Current interop status (live evidence, 2026-10-30)
 
 ### zfs → OxideFS: single-top ✅ GREEN; multi-top (after `zpool add`) 🔴 GAP
@@ -442,5 +505,8 @@ operation:
 | `lifecycle_lib.sh` | shared helpers: status vocabulary, `lc_run`/`lc_run_c` (timeout + dmesg guard), `lc_opool`/`lc_ofs`, the fingerprint (`lc_write_fingerprint` + `lc_compare_fp`), the scrub-block locator |
 | `lifecycle_ops.sh` | **the op registry** — `lc_ops_for` (the sequences) + one `lc_op_<name>` per op (zfs/oxide branches) |
 | `lifecycle_run.sh` | the driver: registry consistency check, `run_cell` (fresh 128 MiB legs, per-cell pool, op pass, interop phase, teardown with forensic retention on FAIL), the interop phases, the matrix, `results/summary.tsv` |
-| `results/` | `summary.tsv`, `FAILURES`, persisted fingerprints, `work/` cell scratch |
+| `lifecycle_stepwise.sh` | the **stepwise binary-parity** driver: one op at a time, raw-image compare per step, first data-region divergence is the stop signal |
+| `lc_multiset.py` | md5 content-bag comparison of two images (placement vs content difference) |
+| `lc_blocks.py` | nonzero/non-label 4 KiB block enumeration grouped by content, with offsets + magic classification |
+| `results/` | `summary.tsv`, `FAILURES`, persisted fingerprints, `work/` cell scratch, `stepwise/` per-step images + `step_results.tsv` |
 | `commands/ofs/tests/lifecycle_parity.rs` | the Rust mirror (userspace debugging harness) + the cross-checked `OP_STEPS` |

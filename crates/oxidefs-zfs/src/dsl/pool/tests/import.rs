@@ -241,15 +241,18 @@ pub(super) fn c_root_superblock_reconstructs_the_object_registry() {
     let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
     let (pool, root) = new_layout_pool(mem.clone());
     let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
-    let (sb, _space_map_objs, _ms_array, _log_sm_objs) = c_root_superblock(
+    let (sb, _top_space_maps, _log_sm_objs) = c_root_superblock(
         &arc(),
         &exec,
         TXG,
         root,
-        VDEV,
-        Some(ASHIFT),
-        None,
-        None,
+        &[TopSpaceImport {
+            vdev_id: 0,
+            vdev_size: VDEV,
+            ashift_hint: Some(ASHIFT),
+            ms_shift_hint: None,
+            metaslab_array: None,
+        }],
         None,
     )
     .expect("c root sb");
@@ -317,7 +320,7 @@ pub(super) fn import_seeds_next_id_from_holes() {
     let l0_bp = pool
         .write_plain_block(
             L0,
-            [(off.0, off.1), (0, 0), (0, 0)],
+            [(off.0, off.1 + 1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
@@ -344,7 +347,7 @@ pub(super) fn import_seeds_next_id_from_holes() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(root_off.0, root_off.1), (0, 0), (0, 0)],
+            [(root_off.0, root_off.1 + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -353,15 +356,18 @@ pub(super) fn import_seeds_next_id_from_holes() {
         )
         .expect("write the root");
 
-    let (sb, _smos, _msa, _log_sm) = c_root_superblock(
+    let (sb, _top_space_maps, _log_sm) = c_root_superblock(
         &arc(),
         &exec,
         TXG,
         root_bp,
-        VDEV,
-        Some(ASHIFT),
-        None,
-        None,
+        &[TopSpaceImport {
+            vdev_id: 0,
+            vdev_size: VDEV,
+            ashift_hint: Some(ASHIFT),
+            ms_shift_hint: None,
+            metaslab_array: None,
+        }],
         None,
     )
     .expect("the c root");
@@ -419,7 +425,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let bp0 = pool
         .write_plain_block(
             LEAF,
-            [(off0.0, off0.1), (0, 0), (0, 0)],
+            [(off0.0, off0.1 + 1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(DSOBJ, 0, 0, 0),
@@ -437,7 +443,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let bp4 = pool
         .write_plain_block(
             LEAF,
-            [(off4.0, off4.1), (0, 0), (0, 0)],
+            [(off4.0, off4.1 + 1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(DSOBJ, 0, 0, 4),
@@ -457,7 +463,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let l1_bp = pool
         .write_plain_block(
             L1,
-            [(off1.0, off1.1), (0, 0), (0, 0)],
+            [(off1.0, off1.1 + 1), (0, 0), (0, 0)],
             ot::DNODE,
             1,
             Zbookmark::from_parts(DSOBJ, 0, 1, 0),
@@ -485,7 +491,7 @@ pub(super) fn c_data_objset_registry_is_dense_over_sparse_leaves() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(root_off.0, root_off.1), (0, 0), (0, 0)],
+            [(root_off.0, root_off.1 + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(DSOBJ, 0, DATA_ROOT_LV, 0),
@@ -555,7 +561,7 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
     let unflushed_body_bp = pool
         .write_plain_block(
             UNFLUSHED_BODY,
-            [(body_off.0, body_off.1), (0, 0), (0, 0)],
+            [(body_off.0, body_off.1 + 1), (0, 0), (0, 0)],
             ot::OBJECT_ARRAY, // stands in for C `DMU_OTN_UINT64_METADATA`
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 4, 0, 0),
@@ -603,7 +609,7 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
     let l0_bp = pool
         .write_plain_block(
             L0,
-            [(off.0, off.1), (0, 0), (0, 0)],
+            [(off.0, off.1 + 1), (0, 0), (0, 0)],
             ot::DNODE,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, 0),
@@ -630,7 +636,7 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(root_off.0, root_off.1), (0, 0), (0, 0)],
+            [(root_off.0, root_off.1 + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -640,15 +646,18 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
         .expect("write the root");
 
     // The A→B import: accepts the unflushed object without decoding it.
-    let (sb, _smos, _msa, _log_sm) = c_root_superblock(
+    let (sb, _top_space_maps, _log_sm) = c_root_superblock(
         &arc(),
         &exec,
         TXG,
         root_bp,
-        VDEV,
-        Some(ASHIFT),
-        None,
-        None,
+        &[TopSpaceImport {
+            vdev_id: 0,
+            vdev_size: VDEV,
+            ashift_hint: Some(ASHIFT),
+            ms_shift_hint: None,
+            metaslab_array: None,
+        }],
         None,
     )
     .expect("import accepts the unflushed object");
@@ -859,7 +868,10 @@ pub(super) fn import_skips_logs_before_unflushed_txg() {
         base_g.first().unwrap().is_allocated(LOG_POS_A),
         "the txg-2 run is applied (no unflushed array to skip it)"
     );
-    assert!(base_g.first().unwrap().is_allocated(LOG_POS_B), "the txg-5 run is applied");
+    assert!(
+        base_g.first().unwrap().is_allocated(LOG_POS_B),
+        "the txg-5 run is applied"
+    );
 
     // Unflushed array present (top ZAP): the txg-2 log (before the
     // unflushed txg 5) is skipped, but the txg-5 log (at the unflushed
@@ -1351,10 +1363,13 @@ pub(super) fn c_root_superblock_rejects_a_hole_root() {
         &exec,
         TXG,
         BlkPtr::ZERO,
-        VDEV,
-        Some(ASHIFT),
-        None,
-        None,
+        &[TopSpaceImport {
+            vdev_id: 0,
+            vdev_size: VDEV,
+            ashift_hint: Some(ASHIFT),
+            ms_shift_hint: None,
+            metaslab_array: None,
+        }],
         None,
     )
     .unwrap_err();
@@ -1373,7 +1388,7 @@ pub(super) fn c_root_superblock_rejects_a_non_meta_root() {
     let bad_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(0, off), (0, 0), (0, 0)],
+            [(0, off + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -1387,10 +1402,13 @@ pub(super) fn c_root_superblock_rejects_a_non_meta_root() {
         &exec,
         TXG,
         bad_bp,
-        VDEV,
-        Some(ASHIFT),
-        None,
-        None,
+        &[TopSpaceImport {
+            vdev_id: 0,
+            vdev_size: VDEV,
+            ashift_hint: Some(ASHIFT),
+            ms_shift_hint: None,
+            metaslab_array: None,
+        }],
         None,
     )
     .unwrap_err();
@@ -1483,7 +1501,7 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
         l0_bps[i] = pool
             .write_plain_block(
                 L0,
-                [(off.0, off.1), (0, 0), (0, 0)],
+                [(off.0, off.1 + 1), (0, 0), (0, 0)],
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, flat),
@@ -1507,7 +1525,7 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
         ind_bps[i] = pool
             .write_plain_block(
                 IND,
-                [(off.0, off.1), (0, 0), (0, 0)],
+                [(off.0, off.1 + 1), (0, 0), (0, 0)],
                 ot::DNODE,
                 1,
                 Zbookmark::from_parts(MOS_OBJSET_ID, 0, 1, i as u64),
@@ -1539,7 +1557,7 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
     let root_bp = pool
         .write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(root_off.0, root_off.1), (0, 0), (0, 0)],
+            [(root_off.0, root_off.1 + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(MOS_OBJSET_ID, 0, 2, 0),
@@ -1550,15 +1568,18 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
 
     // 4) The A→B import: the registry is keyed by the **flat** block id, so
     //    every interior's records land at their flat-addressed objids.
-    let (sb, _smos, _msa, _log_sm) = c_root_superblock(
+    let (sb, _top_space_maps, _log_sm) = c_root_superblock(
         &arc(),
         &exec,
         TXG,
         root_bp,
-        VDEV,
-        Some(ASHIFT),
-        None,
-        None,
+        &[TopSpaceImport {
+            vdev_id: 0,
+            vdev_size: VDEV,
+            ashift_hint: Some(ASHIFT),
+            ms_shift_hint: None,
+            metaslab_array: None,
+        }],
         None,
     )
     .expect("the c root");

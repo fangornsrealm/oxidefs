@@ -69,7 +69,7 @@ pub use feature::{
     SPA_FEATURE_LARGE_BLOCKS, SPA_FEATURE_LARGE_DNODE, SPA_FEATURE_LARGE_MICROZAP,
     SPA_FEATURE_LONGNAME, SPA_FEATURE_REDACTED_DATASETS, SPFEATURES,
 };
-pub use pool::{DslExecutor, DslPool, MOS_OBJSET_ID};
+pub use pool::{DslExecutor, DslPool, TopSpaceImport, MOS_OBJSET_ID};
 pub use prop::{
     prop_desc, prop_get, prop_get_all, prop_inherit, prop_inherit_received, prop_is_derived,
     prop_known, prop_resolve_chain, prop_set, prop_set_refreservation, prop_set_reservation,

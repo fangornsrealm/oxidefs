@@ -767,7 +767,15 @@ impl ArcCache {
         let mut last_err = ZioError::Io;
         for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
             let z = zio_read(txg, ZioPriority::SyncRead, dva.offset, psize);
-            z.set_bp(*bp);
+            // The ZIO's primary DVA must name the replica being tried: the
+            // executor routes by `blk_dva[0].vdev` to the top that owns
+            // this replica (C `vdev_lookup_top`). A multi-top pool's tops
+            // have independent address spaces, so replica 0's `vdev` does
+            // not address replica 1's top — stamping the full multi-replica
+            // blkptr would mis-route every non-primary replica.
+            let mut zbp = *bp;
+            zbp.blk_dva[0] = *dva;
+            z.set_bp(zbp);
             install_transforms(&z, bp)?;
             let err = z.execute(executor);
             if err.is_ok() {

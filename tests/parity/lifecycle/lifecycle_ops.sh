@@ -155,7 +155,14 @@ lc_op_create_dirs() {
 
 lc_op_create_files() {
     local ref_scrub="$WORK/zz_scrub.bin"
-    head -c 4M /dev/urandom > "$ref_scrub"
+    if [ -n "${LC_SCRUB_REF:-}" ] && [ -f "$LC_SCRUB_REF" ]; then
+        # Stepwise binary parity: BOTH cells get the SAME urandom payload,
+        # so a data-region byte difference is a real divergence, never the
+        # per-cell random scrub content (lifecycle_stepwise.sh).
+        cp "$LC_SCRUB_REF" "$ref_scrub"
+    else
+        head -c 4M /dev/urandom > "$ref_scrub"
+    fi
     LC_SCRUB_MD5="$(md5sum "$ref_scrub" | cut -d' ' -f1)"
     [ -n "$LC_SCRUB_MD5" ] || fail "generate zz_scrub.bin reference"
 

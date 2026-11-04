@@ -41,6 +41,11 @@ pub(super) fn default_arc_target(data_region_size: u64) -> u64 {
 /// is a RAID-Z, otherwise the mirror/single-leg pool executor. `legs` is the
 /// leaf devices in config order; a RAID-Z's first `nparity` legs are its
 /// parity columns (the executor maps window `0..nparity` → parity).
+///
+/// The mirror executor gets the **per-top leg ranges** ([`top_leg_ranges`])
+/// so a multi-top pool's independent address spaces are honored: the DVA's
+/// `vdev` routes each I/O to the owning top's legs (a flat fan-out over all
+/// legs would clobber the other tops' blocks at the same top-local offset).
 pub(super) fn dsl_executor(
     top_idx: usize,
     vdevs: &[Vdev],
@@ -54,7 +59,42 @@ pub(super) fn dsl_executor(
             VDEV_LABEL_START_SIZE,
         ))
     } else {
-        DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE))
+        let nlegs = legs.len();
+        DslExecutor::new(PoolExecutor::new_tops(
+            legs,
+            top_leg_ranges(vdevs, nlegs),
+            VDEV_LABEL_START_SIZE,
+        ))
+    }
+}
+
+/// The per-top leg ranges of a multi-top mirror pool (C's independent
+/// per-top address spaces): the root's children (the tops, in `vdev_id`
+/// order — the DVA's `vdev` field) each own their leaf descendants, which
+/// are contiguous in the flat legs order (the pre-order build visits a
+/// top's subtree before the next top). A tree whose leaf count disagrees
+/// with the built legs list (a corrupt label) falls back to the legacy
+/// single range over all legs, so a single-top pool can never regress.
+pub(super) fn top_leg_ranges(vdevs: &[Vdev], nlegs: usize) -> Vec<(usize, usize)> {
+    fn leaf_count(vdevs: &[Vdev], id: u64) -> usize {
+        let vd = &vdevs[id as usize - 1];
+        if vd.children.is_empty() {
+            1
+        } else {
+            vd.children.iter().map(|c| leaf_count(vdevs, c.get())).sum()
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    for &child in &vdevs[0].children {
+        let n = leaf_count(vdevs, child.get());
+        ranges.push((cursor, cursor + n));
+        cursor += n;
+    }
+    if cursor != nlegs {
+        Vec::from([(0, nlegs)])
+    } else {
+        ranges
     }
 }
 
@@ -261,3 +301,68 @@ pub(super) fn build_node(
 // ─────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+
+    /// A root with two mirror tops, each with two file legs (the C
+    /// multi-top mirror shape: independent per-top address spaces).
+    fn two_top_tree() -> Vec<Vdev> {
+        let mut vdevs = Vec::new();
+        let root = Vdev::new_root().unwrap();
+        let top_a = Vdev::new_mirror().unwrap();
+        let leg_a0 = Vdev::new_file("leg_a0", 1).unwrap();
+        let leg_a1 = Vdev::new_file("leg_a1", 2).unwrap();
+        let top_b = Vdev::new_mirror().unwrap();
+        let leg_b0 = Vdev::new_file("leg_b0", 3).unwrap();
+        let leg_b1 = Vdev::new_file("leg_b1", 4).unwrap();
+        vdevs.push(root);
+        vdevs.push(top_a);
+        vdevs.push(leg_a0);
+        vdevs.push(leg_a1);
+        vdevs.push(top_b);
+        vdevs.push(leg_b0);
+        vdevs.push(leg_b1);
+        let nz = |i: u64| NonZeroU64::new(i).unwrap();
+        vdevs[1].children = vec![nz(3), nz(4)];
+        vdevs[4].children = vec![nz(6), nz(7)];
+        vdevs[0].children = vec![nz(2), nz(5)];
+        vdevs
+    }
+
+    #[test]
+    fn top_leg_ranges_partitions_the_legs_per_top() {
+        let vdevs = two_top_tree();
+        assert_eq!(top_leg_ranges(&vdevs, 4), vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn top_leg_ranges_single_top_is_one_flat_range() {
+        let mut vdevs = two_top_tree();
+        vdevs[0].children = vec![NonZeroU64::new(2).unwrap()];
+        assert_eq!(top_leg_ranges(&vdevs, 2), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn top_leg_ranges_falls_back_to_flat_on_a_legs_mismatch() {
+        // A corrupt label (tree and legs disagree) keeps the legacy flat
+        // view rather than mis-routing.
+        let vdevs = two_top_tree();
+        assert_eq!(top_leg_ranges(&vdevs, 2), vec![(0, 2)]);
+        assert_eq!(top_leg_ranges(&vdevs, 8), vec![(0, 8)]);
+    }
+
+    #[test]
+    fn top_leg_ranges_single_leg_pool() {
+        let mut vdevs = Vec::new();
+        let root = Vdev::new_root().unwrap();
+        let leg = Vdev::new_file("leg", 1).unwrap();
+        vdevs.push(root);
+        vdevs.push(leg);
+        let nz = |i: u64| NonZeroU64::new(i).unwrap();
+        vdevs[0].children = vec![nz(2)];
+        assert_eq!(top_leg_ranges(&vdevs, 1), vec![(0, 1)]);
+    }
+}

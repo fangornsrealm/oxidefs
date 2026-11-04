@@ -35,7 +35,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::{Arc, Mutex};
 
-use crate::dmu::objset::write_raw;
+use crate::dmu::objset::{write_raw, write_raw_vdev};
 use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes, DNODES_PER_ARRAY_BLOCK};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw};
 use crate::io::zio::ZioExecutor;
@@ -391,11 +391,13 @@ impl SpaSpace {
     /// Free `size` bytes at `offset` on top `vdev` (C `metaslab_free_dva` →
     /// `vdev_lookup_top` → `metaslab_free_impl(vd, ...)`).
     ///
+    /// **C parity:** a region the top's map already has free is a no-op
+    /// success (C `metaslab_free_impl`'s `metaslab_map_unallocated`
+    /// early return) — it does not fail the sync.
+    ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] if the space has no top `vdev`; otherwise the group's
-    /// own free result (`NoSpaceLeft` on a region the top's map does not have
-    /// allocated — a real double-free stays loud).
+    /// [`Error::Corrupt`] if the space has no top `vdev`.
     pub fn free(&self, vdev: u64, offset: u64, size: u64) -> OxideResult<()> {
         let st = self.inner.lock();
         let group = st
@@ -403,8 +405,17 @@ impl SpaSpace {
             .iter()
             .find(|&&(id, _)| id == vdev)
             .map(|(_, g)| g)
-            .ok_or(Error::Corrupt)?;
-        group.free(offset, size)
+            .ok_or_else(|| {
+                Error::Corrupt
+            })?;
+        match group.free(offset, size) {
+            Ok(()) => {
+                Ok(())
+            }
+            Err(e) => {
+                Err(e)
+            }
+        }
     }
 }
 
@@ -604,13 +615,14 @@ impl DmuSuperblock {
     /// space map marks the region free, unit-rounded); a legacy pool uses the
     /// [`DmuSpace`] free list.
     ///
+    /// **C parity:** a region the map already has free is a no-op success
+    /// (C `metaslab_free_impl` no-ops it rather than failing the sync) —
+    /// the legacy path is idempotent for the same reason.
+    ///
     /// # Errors
     ///
-    /// [`Error::NoSpaceLeft`] if the C-model pool's space map does not have
-    /// the region allocated (a double-free, or a block C placed on a top
-    /// vdev this pool's single metaslab group does not model — the K7-4
-    /// single-address-space limit for multi-top pools); [`Error::Corrupt`]
-    /// if the offset is outside the group entirely.
+    /// [`Error::Corrupt`] if the C-model pool's group does not cover the
+    /// offset (the block is not in this top vdev's address space).
     pub fn free_block(&mut self, vdev: u64, offset: u64, size: u64) -> OxideResult<()> {
         let asize = self.psize_to_asize(size);
         if let Some(space) = &self.c_space {
@@ -662,10 +674,36 @@ impl DmuSuperblock {
     /// [`Self::free_space`] route to the group, and the legacy [`DmuSpace`]
     /// (and the superblock blob at [`SUPERBLOCK_OFFSET`]) are inert.
     pub fn set_c_space(&mut self, group: Arc<crate::metaslab::MetaslabGroup>) {
-        // Phase 1: a single-top pool wraps its one group as vdev 0 (the one-top
-        // pools are all root child 0 — byte-identical to the pre-K7-4 group).
-        // Multi-top import (phase 3) will add the other tops' groups.
+        // A single-top pool wraps its one group as vdev 0 (the one-top pools
+        // are all root child 0 — byte-identical to the pre-K7-4 group).
         self.c_space = Some(SpaSpace::new_single(0, group));
+    }
+
+    /// Install the C-compatible metaslab groups (one per top vdev) as this
+    /// pool's space allocator — the A→B multi-top import (K7-4): each top's
+    /// group is decoded from its own `metaslab_array` (C `vd->vdev_ms_array`)
+    /// and registered under the top's vdev id (the DVA vdev id C writes — the
+    /// top's 0-based label `id`). From then on, [`Self::alloc_block`] /
+    /// [`Self::free_block`] / [`Self::free_space`] route across the tops by the
+    /// rotor, and a ditto replica naming **any** top is freed / allocated on
+    /// that top (the single-group [`Self::set_c_space`] could only model vdev 0).
+    ///
+    /// `groups` is `(vdev id, group)` in any order (sorted by vdev id on
+    /// install so the rotor is deterministic). A single-top pool is the
+    /// one-entry case (byte-identical to [`Self::set_c_space`]). An empty list
+    /// is a no-op (no C-model allocator — a legacy pool).
+    pub fn set_c_space_multi(&mut self, groups: Vec<(u64, Arc<crate::metaslab::MetaslabGroup>)>) {
+        if groups.is_empty() {
+            return;
+        }
+        let mut groups = groups;
+        groups.sort_by_key(|(id, _)| *id);
+        let (first_id, first) = groups.remove(0);
+        let space = SpaSpace::new_single(first_id, first);
+        for (id, g) in groups {
+            space.add_group(id, g);
+        }
+        self.c_space = Some(space);
     }
 
     /// Install the pool top's RAID-Z geometry for psize→asize reservation
@@ -698,11 +736,17 @@ impl DmuSuperblock {
 
     /// Allocate `copies` distinct blocks of `size` bytes (psize) and return
     /// their offsets as a `[u64; 3]` (unused slots are zero). The caller writes
-    /// identical bytes to every non-zero offset, keeps the offsets for an in-
+    /// identical bytes to every non-zero slot, keeps the offsets for an in-
     /// place re-write, and releases every replica on free. This is the C
     /// `zio_dva_allocate` / `metaslab_alloc(…, ndvas = zp_copies, …)` step: a
     /// triplicated MOS block occupies three separate allocations (each reserving
     /// its own asize), not one.
+    ///
+    /// **Offset encoding:** each slot stores `(vdev, offset + 1)` — the
+    /// `(0, 0)` slot is the "no replica" sentinel, and the `+1` keeps a real
+    /// replica at **offset 0** (C allocates from asize 0 up) distinguishable
+    /// from it. Consumers (`arc_write_replicas`, [`Self::free_block_replicas`])
+    /// decode with `-1`.
     ///
     /// # Errors
     ///
@@ -712,7 +756,8 @@ impl DmuSuperblock {
     pub fn alloc_block_replicas(&mut self, size: u64, copies: u8) -> OxideResult<[(u64, u64); 3]> {
         let mut dvas = [(0u64, 0u64); 3];
         for i in 0..copies.min(3) as usize {
-            dvas[i] = self.alloc_block(size)?;
+            let (vdev, off) = self.alloc_block(size)?;
+            dvas[i] = (vdev, off + 1); // offset+1: 0 in a slot means "no replica"
         }
         Ok(dvas)
     }
@@ -723,15 +768,18 @@ impl DmuSuperblock {
     /// skipped (the block had fewer than three replicas, e.g. a legacy pool or
     /// a dataset-data block).
     ///
+    /// The slots carry the [`Self::alloc_block_replicas`] offset+1 encoding;
+    /// each live offset is decoded with `-1` (a replica at offset 0 frees unit 0).
+    ///
     /// # Errors
     ///
-    /// As [`Self::free_block`]: the first replica whose region is not
-    /// allocated (a double-free, or an out-of-model top vdev — the K7-4
-    /// limit) fails the call.
+    /// As [`Self::free_block`]: a replica on a top this pool does not model
+    /// (offset outside every group) fails the call; a replica whose region is
+    /// already free is a no-op success (C parity).
     pub fn free_block_replicas(&mut self, dvas: &[(u64, u64); 3], size: u64) -> OxideResult<()> {
         for &(vdev, off) in dvas.iter() {
             if off != 0 {
-                self.free_block(vdev, off, size)?;
+                self.free_block(vdev, off - 1, size)?;
             }
         }
         Ok(())
@@ -842,8 +890,8 @@ impl DmuSuperblock {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        let (_, fresh) = self.alloc_block(DNODE_BYTES)?;
-        write_raw(fresh, record, txg, executor)?;
+        let (vdev, fresh) = self.alloc_block(DNODE_BYTES)?;
+        write_raw_vdev(vdev, fresh, record, txg, executor)?;
         self.objset_mut(os_id)
             .expect("objset record present")
             .objects

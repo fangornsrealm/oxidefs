@@ -241,19 +241,25 @@ impl Spa {
         // (`c_root_superblock`'s `resolve_ms_shift` / `resolve_ashift`) are
         // on-disk evidence that confirms or overrides them.
         //
-        // A multi-top pool (`vdev_add`) stamps the **real** surface only on the
-        // data top (the first top); the added tops are non-allocating
-        // (`metaslab_array: 0`, `metaslab_shift: 0`). So the hints are read
-        // from the top that owns the surface — not from `top0_tree` (min
-        // top-guid, which after a `vdev_add` may be an added top carrying a
-        // zeroed surface). Scan every top's subtree for a non-zero
-        // `metaslab_array`, falling back to the first candidate for a fresh
-        // pool (no space maps yet — `metaslab_array: 0` on all tops).
-        // Computed here, before the build loop below consumes `tops`; the
-        // `com.delphix:vdev_zap_top` key is stamped only on the data top (an
-        // added top owns no per-vdev ZAP), which is exactly the top selected.
-        let (c_ashift_hint, c_ms_shift_hint, c_ms_array, c_asize_hint, c_top_zap) = {
-            let candidates: Vec<&Nvlist> = if top0_tree.get_string("type") == Some("root") {
+        // Per top (K7-4): a C pool stamps the **real** surface on **every**
+        // top — `zpool add` tops included (`zdb` on a C multi-top mirror:
+        // top A owns `metaslab_array` object 133, top B its own 899 — the
+        // "pool-wide array" assumption is wrong). The `candidates` list
+        // (owned: the build loop below moves `tops`) feeds the per-top
+        // [`TopSpaceImport`] build at the C-root open (below), where each
+        // top decodes its metaslab group from its own `metaslab_array`
+        // object. The pool-level hints anchor on the data top — the one C
+        // stamps `com.delphix:vdev_zap_top` on (an added top owns no
+        // per-vdev ZAP) — selected by the `metaslab_array != 0` scan
+        // (falling back to the first candidate for a fresh pool —
+        // `metaslab_array: 0` on all tops). An OX-stamped multi-top label
+        // (B→A) instead marks the added tops non-allocating (`metaslab
+        // _array: 0`, `metaslab_shift: 0`): the per-top decode treats a
+        // zeroed surface as all-free + lazy, and a `0` shift as absent
+        // (`c_root_superblock` re-derives it from the top's size, C
+        // `vdev_metaslab_init`).
+        let (candidates, c_ashift_hint, c_asize_hint, c_top_zap) = {
+            let candidates: Vec<Nvlist> = if top0_tree.get_string("type") == Some("root") {
                 let children = top0_tree.get_nvlist_array("children").ok_or_else(|| {
                     crate::p07ab!("P07AB_IMP root tree has no children array");
                     Error::Corrupt
@@ -262,25 +268,21 @@ impl Spa {
                     crate::p07ab!("P07AB_IMP root tree children empty");
                     return Err(Error::Corrupt);
                 }
-                children.iter().collect()
+                children.iter().cloned().collect()
             } else {
-                tops.iter().map(|(_, t)| t).collect()
+                tops.iter().map(|(_, t)| (*t).clone()).collect()
             };
-            let first: &Nvlist = candidates.first().copied().expect("at least one top");
+            let first: &Nvlist = candidates.first().expect("at least one top");
             let data_top: &Nvlist = candidates
                 .iter()
-                .find(|t| (*t).get_u64("metaslab_array").unwrap_or(0) != 0)
-                .copied()
+                .find(|t| t.get_u64("metaslab_array").unwrap_or(0) != 0)
                 .unwrap_or(first);
-            (
-                data_top.get_u64("ashift"),
-                data_top.get_u64("metaslab_shift"),
-                data_top.get_u64("metaslab_array").filter(|&a| a != 0),
-                data_top.get_u64("asize").filter(|&a| a > 0),
-                data_top
-                    .get_u64("com.delphix:vdev_zap_top")
-                    .filter(|&z| z != 0),
-            )
+            let c_ashift_hint = data_top.get_u64("ashift");
+            let c_asize_hint = data_top.get_u64("asize").filter(|&a| a > 0);
+            let c_top_zap = data_top
+                .get_u64("com.delphix:vdev_zap_top")
+                .filter(|&z| z != 0);
+            (candidates, c_ashift_hint, c_asize_hint, c_top_zap)
         };
 
         // ── Rebuild the flat pre-order table (root + the tops in `id` order)
@@ -511,16 +513,35 @@ impl Spa {
                 if c_root.is_hole() {
                     return Err(Error::PoolNotFound);
                 }
-                match DslPool::open_from_c_root(
+                // The per-top space surfaces (K7-4): each top's label fields
+                // as one [`TopSpaceImport`], sorted by the label `id` so the
+                // data top (`id` 0) leads — its surface is the pool's primary
+                // one (`c_root_superblock`'s `sb.vdev_size` + the log-spacemap
+                // anchor). A top with a zeroed `metaslab_array` is all-free +
+                // lazy (C `vdev_metaslab_create`); a top without a label
+                // `asize` falls back to the pool-level `space_asize` bound.
+                let mut c_tops: Vec<TopSpaceImport> = candidates
+                    .iter()
+                    .map(|t| TopSpaceImport {
+                        vdev_id: t.get_u64("id").unwrap_or(0),
+                        vdev_size: t.get_u64("asize").filter(|&a| a > 0).unwrap_or(space_asize),
+                        ashift_hint: t.get_u64("ashift"),
+                        // A `0` shift is the non-allocating-top sentinel (an
+                        // OX-stamped label), not a valid value — treat it as
+                        // absent and let `c_root_superblock` re-derive it
+                        // from the top's size (C `vdev_metaslab_init`).
+                        ms_shift_hint: t.get_u64("metaslab_shift").filter(|&s| s != 0),
+                        metaslab_array: t.get_u64("metaslab_array").filter(|&a| a != 0),
+                    })
+                    .collect();
+                c_tops.sort_by_key(|t| t.vdev_id);
+                match DslPool::open_from_c_root_tops(
                     &label_name,
                     ArcCache::new(arc_target),
                     dsl_executor(top_idx, &vdevs, legs),
                     Txg::from_u64(txg_number),
                     c_root,
-                    space_asize,
-                    c_ashift_hint,
-                    c_ms_shift_hint,
-                    c_ms_array,
+                    c_tops,
                     c_top_zap,
                 ) {
                     Ok(d) => d,

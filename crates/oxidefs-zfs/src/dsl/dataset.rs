@@ -786,9 +786,9 @@ impl DslDataset {
     ///
     /// # Errors
     ///
-    /// As [`DmuSuperblock::free_block`]: a synced log block's region not
-    /// allocated (a double-free, or an out-of-model top vdev — the K7-4
-    /// limit).
+    /// As [`DmuSuperblock::free_block`]: a synced log block naming a top
+    /// this pool does not model fails the call; an already-free region is a
+    /// no-op success (C parity).
     pub fn zil_sync(&mut self, txg: u64, sb: &mut DmuSuperblock) -> OxideResult<()> {
         let mut zil = self.zil.lock();
         zil.sync(txg);

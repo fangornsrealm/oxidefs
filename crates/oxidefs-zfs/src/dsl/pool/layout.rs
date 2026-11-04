@@ -289,16 +289,18 @@ pub(super) fn txg_log_time_table(now: u64, txg: u64, months: bool) -> Vec<u8> {
 }
 
 /// The ditto replicas of a blkptr in DVA order (C `BP_GET_NDVAS` — the
-/// non-empty `blk_dva` slots), each as a plain offset; unused replicas are
-/// 0. A C MOS block carries the block at three distinct offsets (C
+/// non-empty `blk_dva` slots), each as `(vdev, offset + 1)`; unused replicas
+/// are `(0, 0)`. A C MOS block carries the block at three distinct offsets (C
 /// `spa_max_replication` triplication on the mirror); a single-copy block
-/// (dataset data, C `os_copies == 1`) carries one.
+/// (dataset data, C `os_copies == 1`) carries one. The offset is stored `+1`
+/// so a live replica at **offset 0** (C allocates from asize 0 up) stays
+/// distinguishable from the `(0, 0)` sentinel; consumers decode with `-1`.
 pub(super) fn replica_offsets(bp: &BlkPtr) -> [(u64, u64); 3] {
     let mut offs = [(0u64, 0u64); 3];
     let mut i = 0;
     for dva in bp.blk_dva.iter() {
         if !dva.is_empty() {
-            offs[i] = (dva.vdev, dva.offset);
+            offs[i] = (dva.vdev, dva.offset + 1);
             i += 1;
         }
     }
@@ -322,7 +324,9 @@ pub(super) fn replica_offsets(bp: &BlkPtr) -> [(u64, u64); 3] {
 /// free is unsafe.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MosBlock {
-    /// The ditto-replica `(vdev, offset)` pairs (unused replicas are `(0, 0)`).
+    /// The ditto-replica `(vdev, offset + 1)` pairs (unused replicas are
+    /// `(0, 0)`; the `+1` keeps a live replica at offset 0 distinct from the
+    /// sentinel).
     pub(super) offs: [(u64, u64); 3],
     /// The stored asize the `offs` were allocated at (the DVA `asize`).
     pub(super) asize: u64,

@@ -168,9 +168,9 @@ impl Deadlist {
     ///
     /// # Errors
     ///
-    /// As [`DmuSuperblock::free_block`]: an entry whose region is not
-    /// allocated (a double-free, or an out-of-model top vdev — the K7-4
-    /// limit) fails the call.
+    /// As [`DmuSuperblock::free_block`]: an entry naming a top this pool
+    /// does not model fails the call; an entry whose region is already free
+    /// is a no-op success (C parity).
     pub fn process_sub_livelist(
         &mut self,
         sb: &mut DmuSuperblock,

@@ -721,20 +721,25 @@ impl SpaceMap {
         Ok(())
     }
 
-    /// Free `[offset, offset + units)` (units), which must currently be ALLOC.
+    /// Free (mark FREE) `[offset, offset + units)` (units), whatever the
+    /// region's current state (C `metaslab_map_unalloc`): the already-free
+    /// no-op decision and the free pre-condition live in the metaslab layer
+    /// ([`crate::metaslab::Metaslab::free`], C `metaslab_free_impl`) — as in
+    /// C, where `metaslab_free_impl` checks `metaslab_map_unallocated`
+    /// *before* it reaches the range tree.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] if `units` is zero; [`Error::NoSpaceLeft`] if
-    /// the region is not (fully) allocated.
+    /// [`Error::InvalidArgument`] if `units` is zero; [`Error::Corrupt`] if
+    /// the region extends past the map's end.
     pub fn free(&mut self, offset: u64, units: u64) -> OxideResult<()> {
         if units == 0 {
             return Err(Error::InvalidArgument);
         }
-        if !self.region_is(offset, units, MapType::Alloc) {
-            return Err(Error::NoSpaceLeft);
+        let end = offset.checked_add(units).ok_or(Error::Corrupt)?;
+        if end > self.size {
+            return Err(Error::Corrupt);
         }
-        let end = offset + units;
         self.entries = convert_range(&self.entries, offset, end, MapType::Free);
         Ok(())
     }
@@ -764,7 +769,11 @@ impl SpaceMap {
 
     /// Whether `[offset, offset + units)` is entirely of `typ` in the current
     /// (coalesced) entries. Handles regions that begin or end inside a run.
-    fn region_is(&self, offset: u64, units: u64, typ: MapType) -> bool {
+    ///
+    /// This is the metaslab layer's already-free test (C
+    /// `metaslab_free_impl`'s `metaslab_map_unallocated` early return).
+    #[must_use]
+    pub fn region_is(&self, offset: u64, units: u64, typ: MapType) -> bool {
         let end = match offset.checked_add(units) {
             Some(end) => end,
             None => return false,
@@ -1261,9 +1270,14 @@ mod tests {
     }
 
     #[test]
-    fn free_not_allocated_is_error() {
+    /// Freeing an already-free region is a no-op success (C parity — the
+    /// metaslab layer's `metaslab_free_impl` early return): the map is
+    /// unchanged.
+    fn free_already_free_is_a_no_op() {
         let mut sm = SpaceMap::new(0, 10, ASHIFT).unwrap();
-        assert_eq!(sm.free(0, 5), Err(Error::NoSpaceLeft));
+        assert_eq!(sm.free(0, 5), Ok(()));
+        assert_eq!(sm.alloc_space(), 0);
+        assert_eq!(sm.free_space(), 10);
     }
 
     #[test]
@@ -1279,8 +1293,9 @@ mod tests {
         assert_eq!(sm.free(0, 5).is_ok(), true);
         // Releasing the claimed region is the normal free (ALLOC -> FREE).
         assert_eq!(sm.free(40, 10).is_ok(), true);
-        // Freeing an already-free region is rejected.
-        assert_eq!(sm.free(10, 10), Err(Error::NoSpaceLeft));
+        // Freeing an already-free region is a no-op success (C parity).
+        assert_eq!(sm.free(10, 10), Ok(()));
+        assert_eq!(sm.free_space(), 100);
     }
 
     #[test]

@@ -49,7 +49,7 @@ use crate::dmu::dnode::{ot, zio_err, Dnode, SPA_MAXBLOCKSIZE};
 use crate::dmu::phys::{DnodePhys, DNODES_PER_ARRAY_BLOCK, DNODE_MIN_SIZE};
 use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DMU_MOS_OBJSET_ID, DNODE_BYTES, MIN_BLKSIZE};
 use crate::io::api::{zio_read_phys, zio_write_phys};
-use crate::io::blkptr::{BlkPtr, BlkPtrRaw, BPE_PAYLOAD_SIZE};
+use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::ZioExecutor;
@@ -295,8 +295,13 @@ impl Objset {
         };
 
         // Reserve the block slot (C `dnode_alloc_block`), then make it durable.
-        dn.alloc_block(0, blkid)?;
-        dn.sync_block(0, blkid, &data, &mut self.sb, arc, txg, executor)?;
+        dn.alloc_block(0, blkid).map_err(|e| {
+            e
+        })?;
+        dn.sync_block(0, blkid, &data, &mut self.sb, arc, txg, executor)
+            .map_err(|e| {
+                e
+            })?;
 
         // The dirty set (the C `dn_dirty_records`): the data block, and its
         // full ancestor chain (the interior blocks a two-level tree has, and
@@ -306,7 +311,10 @@ impl Objset {
         for anc in dn.ancestor_chain(0, blkid) {
             dirty.insert(anc);
         }
-        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)?;
+        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)
+            .map_err(|e| {
+                e
+            })?;
 
         // Capture the dnode record, and refresh `used`, so the durable record
         // reflects the write.
@@ -315,7 +323,9 @@ impl Objset {
         self.refresh_used();
 
         // The dnode record, then the superblock (crash-consistent order).
-        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor).map_err(|e| {
+            e
+        })?;
         Ok(())
     }
 
@@ -1547,6 +1557,39 @@ pub(crate) fn write_raw(
     executor: &impl ZioExecutor,
 ) -> OxideResult<()> {
     let z = zio_write_phys(txg, ZioPriority::SyncWrite, offset, data.len() as u64);
+    z.set_data(data);
+    let err: ZioError = z.execute(executor);
+    if !err.is_ok() {
+        return Err(zio_err(err));
+    }
+    Ok(())
+}
+
+/// Write `data` verbatim to the device at `offset` **on top `vdev`** (the
+/// [`write_raw`] variant with the top stamped): the ZIO's DVA carries the
+/// vdev so a multi-top executor routes the write to that top's legs (C
+/// `vdev_lookup_top`) — a top-0 fall-through would clobber the pool's first
+/// top when the block lives on a later one.
+///
+/// # Errors
+///
+/// The mapped ZIO error on a write failure.
+pub(crate) fn write_raw_vdev(
+    vdev: u64,
+    offset: u64,
+    data: &[u8],
+    txg: Txg,
+    executor: &impl ZioExecutor,
+) -> OxideResult<()> {
+    let z = zio_write_phys(txg, ZioPriority::SyncWrite, offset, data.len() as u64);
+    let mut zbp = BlkPtr::ZERO;
+    zbp.blk_dva[0] = Dva {
+        asize: 0,
+        vdev,
+        offset,
+        gang: false,
+    };
+    z.set_bp(zbp);
     z.set_data(data);
     let err: ZioError = z.execute(executor);
     if !err.is_ok() {

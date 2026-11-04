@@ -53,6 +53,19 @@ impl Spa {
         // `guid` of each leg's label is **that leg's own guid** (C
         // `spa_config_generate`: `guid = vd->vdev_guid` for the vdev being
         // labelled), so the config is generated per leaf.
+        //
+        // C ordering (`spa_sync`: `dsl_pool_sync` **before**
+        // `vdev_config_sync` — a failed data commit never publishes the
+        // label / uberblock): abort before the label sync. Publishing a new
+        // txg on labels whose data layer did not commit makes the next open
+        // pick the higher-txg label and read a missing commit — and a
+        // failed export would overwrite the last valid labels, trashing the
+        // pool's identity (live evidence: after one failed multi-top z2ox
+        // export, neither C nor oxide could import the legs again).
+        if let Err(e) = dsl_result {
+            self.txg.lock().complete_sync();
+            return Err(e);
+        }
         let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
         ub.update(
             txg_number,
@@ -64,13 +77,10 @@ impl Spa {
         // K4: the DSL sync may have re-assembled the C-visible MOS (a new
         // dataset's `ds_bp` wiring + the re-packed dnode array) — refresh
         // `ub_rootbp` so the labels C reads point at the new root (C
-        // `spa_sync`'s rootbp update). Only on a clean DSL commit: a failed
-        // sync keeps the (still valid) prior rootbp.
-        if dsl_result.is_ok() {
-            if let Some(root) = self.dsl.last_mos_root() {
-                ub.ub_rootbp
-                    .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
-            }
+        // `spa_sync`'s rootbp update).
+        if let Some(root) = self.dsl.last_mos_root() {
+            ub.ub_rootbp
+                .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
         }
 
         let labels_result = (|| -> OxideResult<()> {
@@ -101,7 +111,7 @@ impl Spa {
 
         self.txg.lock().complete_sync();
         self.uberblock = Some(ub);
-        dsl_result.and(labels_result)
+        labels_result
     }
 
     /// Freeze the pool after an unrecoverable error (the **freeze-and-stop**

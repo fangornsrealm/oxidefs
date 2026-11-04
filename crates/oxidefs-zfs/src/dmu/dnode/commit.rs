@@ -89,7 +89,10 @@ impl Dnode {
         }
 
         let offs = if prev.is_hole() {
-            sb.alloc_block_replicas(lsize, sb.mos_copies())?
+            sb.alloc_block_replicas(lsize, sb.mos_copies())
+                .map_err(|e| {
+                    e
+                })?
         } else if lsize > prev.psize {
             // C stored this slot compressed, so its on-disk allocation is
             // `prev.psize < lsize` bytes. Re-writing it uncompressed
@@ -101,30 +104,56 @@ impl Dnode {
             // allocation(s).
             // Allocate **before** freeing so a `NoSpaceLeft` leaves the pool
             // (and the still-referenced old block) untouched.
-            let offs = sb.alloc_block_replicas(lsize, sb.mos_copies())?;
+            let offs = sb
+                .alloc_block_replicas(lsize, sb.mos_copies())
+                .map_err(|e| {
+                    e
+                })?;
             // Release the old block's **every** replica (each reserved space,
             // C `metaslab_free` per copy) so a triplicated slot does not leak
             // two of its three allocations. Each replica is freed on the top
             // its DVA names (C `metaslab_free_dva`).
+            //
+            // `free_block_replicas` takes the offset+1 encoded slots (a
+            // `(0, 0)` slot = no replica); the prev blkptr's DVAs carry the
+            // decoded raw byte offsets, so re-encode each live one (an
+            // empty DVA stays the sentinel).
             let prev_dvas = [
-                (prev.blk_dva[0].vdev, prev.blk_dva[0].offset),
-                (prev.blk_dva[1].vdev, prev.blk_dva[1].offset),
-                (prev.blk_dva[2].vdev, prev.blk_dva[2].offset),
+                Self::replica_slot(&prev.blk_dva[0]),
+                Self::replica_slot(&prev.blk_dva[1]),
+                Self::replica_slot(&prev.blk_dva[2]),
             ];
-            sb.free_block_replicas(&prev_dvas, prev.psize)?;
+            sb.free_block_replicas(&prev_dvas, prev.psize).map_err(|e| {
+                e
+            })?;
             offs
         } else {
             // In place: reuse the old block's existing replicas (however many
             // — 1 for a legacy pool, up to 3 for a ditto pool), on the tops
             // their DVAs name. C re-writes a block in place over its current
             // DVAs; it does not grow a single-copy block into a triplicated one.
+            // Re-encode into the offset+1 slot form `arc_write_replicas`
+            // decodes (an empty DVA stays the `(0, 0)` "no replica" sentinel).
             [
-                (prev.blk_dva[0].vdev, prev.blk_dva[0].offset),
-                (prev.blk_dva[1].vdev, prev.blk_dva[1].offset),
-                (prev.blk_dva[2].vdev, prev.blk_dva[2].offset),
+                Self::replica_slot(&prev.blk_dva[0]),
+                Self::replica_slot(&prev.blk_dva[1]),
+                Self::replica_slot(&prev.blk_dva[2]),
             ]
         };
         self.write_regular(zb, lsize, offs, level, data, txg, arc, executor)
+    }
+
+    /// The offset+1 encoded slot form of a replica DVA (the
+    /// [`DmuSuperblock::alloc_block_replicas`] contract): an empty DVA is the
+    /// `(0, 0)` "no replica" sentinel; a live replica at byte offset `o` is
+    /// `(vdev, o + 1)` — decoded with `-1` by
+    /// [`DmuSuperblock::free_block_replicas`] and [`arc_write_replicas`].
+    fn replica_slot(dva: &Dva) -> (u64, u64) {
+        if dva.is_empty() {
+            (0, 0)
+        } else {
+            (dva.vdev, dva.offset + 1)
+        }
     }
 
     /// The regular (non-embedded) block write: drive the write-through ARC

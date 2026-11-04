@@ -356,12 +356,12 @@ pub(super) fn c_root_superblock(
     exec: &DslExecutor,
     txg: Txg,
     root: BlkPtr,
-    vdev_size: u64,
-    ashift_hint: Option<u64>,
-    ms_shift_hint: Option<u64>,
-    metaslab_array: Option<u64>,
+    tops: &[TopSpaceImport],
     top_zap: Option<u64>,
-) -> OxideResult<(DmuSuperblock, Vec<Option<u64>>, Option<u64>, Vec<u64>)> {
+) -> OxideResult<(DmuSuperblock, Vec<TopSpaceMaps>, Vec<u64>)> {
+    if tops.is_empty() {
+        return Err(Error::InvalidArgument);
+    }
     if root.is_hole() {
         return Err(Error::PoolNotFound);
     }
@@ -510,102 +510,136 @@ pub(super) fn c_root_superblock(
 
     let mut rec = crate::dmu::space::ObjsetRecord::new(MOS_BLOCKSIZE);
     rec.objects = objects;
-    let mut sb = DmuSuperblock::new(vdev_size);
+    // The superblock's `vdev_size` is the legacy (inert on C-model pools)
+    // accounting bound — the data top's (`id` 0, `tops[0]` for the label-
+    // ordered import lists) surface.
+    let mut sb = DmuSuperblock::new(tops[0].vdev_size);
     sb.c_views = c_views;
     sb.objsets.insert(MOS_OBJSET_ID, rec);
     sb.next_objset_id = next_objset_id;
 
     // Seed the C space allocator from the pool's space maps (K9 Work Item D /
-    // item 3, A→B import): decode each metaslab's space-map object (bonus
-    // header + entry body) so a re-import never re-hands-out already-allocated
-    // bytes — the B→A clobber regression. A fresh pool (no `metaslab_array`)
-    // is all-free and lazy (C `vdev_metaslab_create`).
+    // item 3, A→B import): decode **each top's** metaslab group from its own
+    // `metaslab_array` object (C `vd->vdev_ms_array` is per-top — a `zpool
+    // add` top owns its own array, `zdb`-verified: top A object 133, top B
+    // 899) and its space maps' objects (bonus header + entry body), so a
+    // re-import never re-hands-out already-allocated bytes — the B→A clobber
+    // regression. A top with no `metaslab_array` is all-free and lazy (C
+    // `vdev_metaslab_create`). A single-top pool is the one-entry case
+    // (byte-identical to the pre-K7-4 single-group seed).
     //
     // `ashift` is a genuine install-time tunable (`vdev_file_logical_ashift`),
-    // so it is re-derived from the space maps' `smp_alloc` (bytes vs. units) —
-    // see [`resolve_ashift`]. `ms_shift` is **not** a user tunable: C computes
-    // it from the vdev's allocatable size (`vdev_metaslab_init` →
-    // [`metaslab_shift_for`]), so it is a deterministic function of `vdev_size`
-    // (the label hint, if present, is the very same value C stored). The
-    // `metaslab_array` body must **not** be used to infer it — C writes that
-    // body in full blocks (padded to a multiple of 64 entries), so its length
-    // is the block-padded width, not the metaslab count.
-    let ms_shift = ms_shift_hint
-        .unwrap_or_else(|| metaslab_shift_for(vdev_size))
-        .clamp(MS_SHIFT_MIN, MS_SHIFT_MAX);
+    // so it is re-derived per top from the space maps' `smp_alloc` (bytes vs.
+    // units) — see [`resolve_ashift`]. `ms_shift` is **not** a user tunable: C
+    // computes it from the vdev's allocatable size (`vdev_metaslab_init` →
+    // [`metaslab_shift_for`]), so it is a deterministic function of the top's
+    // `vdev_size` (the label hint, if present, is the very same value C
+    // stored). The `metaslab_array` body must **not** be used to infer it —
+    // C writes that body in full blocks (padded to a multiple of 64 entries),
+    // so its length is the block-padded width, not the metaslab count.
     #[cfg(not(feature = "no_std"))]
     crate::p07ab!(
-        "P07AB_CRS space-map section: metaslab_array={metaslab_array:?} vdev_size={vdev_size} ms_shift={ms_shift} ashift_hint={ashift_hint:?} objects={}",
+        "P07AB_CRS space-map section: tops={} objects={}",
+        tops.len(),
         sb.objsets.len()
     );
-    let (group, space_map_objs, ashift) = match metaslab_array {
-        Some(array_obj) => {
-            let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec).map_err(|e| {
-                crate::p07ab!("P07AB_CRS Objset::open failed: {e:?}");
-                e
-            })?;
-            let body = mos.read(array_obj, 0, txg, arc, exec).map_err(|e| {
-                crate::p07ab!("P07AB_CRS array body read obj={array_obj} failed: {e:?}");
-                e
-            })?;
-            let mut entries = array_from_bytes(&body).map_err(|e| {
+    // The primary top (the data top, `id` 0) — the log-spacemap replay below
+    // anchors on it (a no-op for a clean C export). `tops` is label-`id`
+    // order for the import lists, so the position is the stable pick
+    // regardless of order.
+    let primary_index = tops.iter().position(|t| t.vdev_id == 0).unwrap_or(0);
+    let mut groups: Vec<(u64, Arc<MetaslabGroup>)> = Vec::new();
+    let mut top_space_maps: Vec<TopSpaceMaps> = Vec::new();
+    for top in tops.iter() {
+        let vdev_size = top.vdev_size;
+        let metaslab_array = top.metaslab_array;
+        let ms_shift = top
+            .ms_shift_hint
+            .unwrap_or_else(|| metaslab_shift_for(vdev_size))
+            .clamp(MS_SHIFT_MIN, MS_SHIFT_MAX);
+        let (group, space_map_objs) = match metaslab_array {
+            Some(array_obj) => {
+                let mut mos =
+                    Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec).map_err(|e| {
+                        crate::p07ab!("P07AB_CRS Objset::open failed: {e:?}");
+                        e
+                    })?;
+                let body = mos.read(array_obj, 0, txg, arc, exec).map_err(|e| {
+                    crate::p07ab!("P07AB_CRS array body read obj={array_obj} failed: {e:?}");
+                    e
+                })?;
+                let mut entries = array_from_bytes(&body).map_err(|e| {
+                    crate::p07ab!(
+                        "P07AB_CRS array_from_bytes body_len={} failed: {e:?}",
+                        body.len()
+                    );
+                    e
+                })?;
+                // The real metaslab count (C `vdev_mscount = vdev_asize >>
+                // vdev_ms_shift`); the block-padded body carries extra zero
+                // entries beyond it, so keep exactly `count` (pad if the body
+                // was somehow shorter than the geometry demands).
+                let count = (vdev_size >> ms_shift).max(1) as usize;
+                if entries.len() < count {
+                    entries.resize(count, 0);
+                } else {
+                    entries.truncate(count);
+                }
+                // Fetch each non-zero map once; the ashift probe and the
+                // decode both consume it.
+                let fetched =
+                    fetch_space_maps(sb.clone(), arc, exec, txg, &entries).map_err(|e| {
+                        crate::p07ab!("P07AB_CRS fetch_space_maps failed: {e:?}");
+                        e
+                    })?;
+                let present: Vec<&(SpaceMapPhys, Vec<u8>)> = fetched.values().collect();
+                let ashift = resolve_ashift(top.ashift_hint, &present);
+                #[cfg(not(feature = "no_std"))]
                 crate::p07ab!(
-                    "P07AB_CRS array_from_bytes body_len={} failed: {e:?}",
-                    body.len()
+                    "P07AB_CRS decode top={} array={array_obj} count={} entries_len={} fetched={} ashift={ashift} ms_shift={ms_shift} vdev_size={vdev_size}",
+                    top.vdev_id,
+                    count, entries.len(), fetched.len()
                 );
-                e
-            })?;
-            // The real metaslab count (C `vdev_mscount = vdev_asize >>
-            // vdev_ms_shift`); the block-padded body carries extra zero
-            // entries beyond it, so keep exactly `count` (pad if the body was
-            // somehow shorter than the geometry demands).
-            let count = (vdev_size >> ms_shift).max(1) as usize;
-            if entries.len() < count {
-                entries.resize(count, 0);
-            } else {
-                entries.truncate(count);
+                #[cfg(not(feature = "no_std"))]
+                dbg_dump_c_replay(&entries, &fetched, ashift, ms_shift);
+                let group = MetaslabGroup::decode_from_array(
+                    None,
+                    ashift,
+                    ms_shift,
+                    0,
+                    vdev_size,
+                    &entries,
+                    |map_obj| fetched.get(&map_obj).cloned().ok_or(Error::Corrupt),
+                )
+                .map_err(|e| {
+                    crate::p07ab!("P07AB_CRS decode_from_array failed: {e:?}");
+                    e
+                })?;
+                let space_map_objs: Vec<Option<u64>> =
+                    entries.iter().map(|&e| (e != 0).then_some(e)).collect();
+                (group, space_map_objs)
             }
-            // Fetch each non-zero map once; the ashift probe and the decode
-            // both consume it.
-            let fetched = fetch_space_maps(sb.clone(), arc, exec, txg, &entries).map_err(|e| {
-                crate::p07ab!("P07AB_CRS fetch_space_maps failed: {e:?}");
-                e
-            })?;
-            let present: Vec<&(SpaceMapPhys, Vec<u8>)> = fetched.values().collect();
-            let ashift = resolve_ashift(ashift_hint, &present);
-            #[cfg(not(feature = "no_std"))]
-            crate::p07ab!(
-                "P07AB_CRS decode: count={} entries_len={} fetched={} ashift={ashift} ms_shift={ms_shift} vdev_size={vdev_size}",
-                count, entries.len(), fetched.len()
-            );
-            #[cfg(not(feature = "no_std"))]
-            dbg_dump_c_replay(&entries, &fetched, ashift, ms_shift);
-            let group = MetaslabGroup::decode_from_array(
-                None,
-                ashift,
-                ms_shift,
-                0,
-                vdev_size,
-                &entries,
-                |map_obj| fetched.get(&map_obj).cloned().ok_or(Error::Corrupt),
-            )
-            .map_err(|e| {
-                crate::p07ab!("P07AB_CRS decode_from_array failed: {e:?}");
-                e
-            })?;
-            let space_map_objs: Vec<Option<u64>> =
-                entries.iter().map(|&e| (e != 0).then_some(e)).collect();
-            (group, space_map_objs, ashift)
-        }
-        None => {
-            let ashift = ashift_hint
-                .filter(|h| (*h).ge(&ASHIFT_MIN) && (*h).le(&ASHIFT_MAX))
-                .unwrap_or(ASHIFT_MIN);
-            let group = MetaslabGroup::from_geometry(None, ashift, ms_shift, 0, vdev_size)?;
-            let count = group.metaslab_count() as usize;
-            (group, vec![None; count], ashift)
-        }
-    };
+            None => {
+                let ashift = top
+                    .ashift_hint
+                    .filter(|h| (*h).ge(&ASHIFT_MIN) && (*h).le(&ASHIFT_MAX))
+                    .unwrap_or(ASHIFT_MIN);
+                let group = MetaslabGroup::from_geometry(None, ashift, ms_shift, 0, vdev_size)?;
+                let count = group.metaslab_count() as usize;
+                (group, alloc::vec![None; count])
+            }
+        };
+        let count = space_map_objs.len();
+        groups.push((top.vdev_id, Arc::new(group)));
+        top_space_maps.push(TopSpaceMaps {
+            vdev_id: top.vdev_id,
+            space_map_objs,
+            metaslab_array_obj: metaslab_array,
+            space_map_state: alloc::vec![None; count],
+            metaslab_array_body: None,
+        });
+    }
+    let primary = Arc::clone(&groups[primary_index].1);
 
     // ── A→B log-spacemap import (C `spa_ld_log_sm_metadata` + `spa_ld_log_sm_
     // cb`) ── C's unflushed metaslab deltas live on disk in two places:
@@ -686,7 +720,9 @@ pub(super) fn c_root_superblock(
     //    missing = zero) and each log's entry words (`smp_length` bytes,
     //    multi-block bodies read one block at a time). Hole blocks read as
     //    zeros, so a short array / body zero-fills (C `dmu_read` contract).
-    let count = group.metaslab_count() as usize;
+    //    The unflushed array is per-metaslab of the **primary** top (the
+    //    data top's ZAP — `top_zap` names it).
+    let count = primary.metaslab_count() as usize;
     let mut unflushed = vec![0u64; count];
     let mut log_entries: Vec<(u64, Vec<SpaceMapEntry>)> = Vec::new();
     let mut log_sm_objs = Vec::new();
@@ -775,33 +811,22 @@ pub(super) fn c_root_superblock(
         }
     }
     // 4) Replay onto the base maps (ascending txg, last write wins) and
-    //    re-derive the group counters.
-    group
+    //    re-derive the group counters — onto the **primary** top's group
+    //    (the data top's unflushed array is the one addressed; a clean C
+    //    export has no logs at all — the no-op case).
+    primary
         .replay_log_spacemaps(&unflushed, &log_entries)
         .map_err(|e| {
             crate::p07ab!("P07AB_CRS replay_log_spacemaps failed: {e:?}");
             e
         })?;
-    // Reserve the pool's front unit (asize 0) permanently — the A→B import
-    // half of the invariant `create_with_config` establishes on the B→A path:
-    // OX's replica arrays (`[u64; 3]`, `mos_root_off`, `mos_array_offs`) use
-    // offset 0 as the "no replica" sentinel, so the allocator must never hand
-    // asize 0 back out as a live ditto slot (a replica at offset 0 is silently
-    // dropped by `arc_write_replicas`). C's decoded space map may leave unit 0
-    // free (a C-allocated-then-freed front unit — the O9 D2 pool) or already
-    // allocated; reserving it here guarantees offset 0 stays allocated either
-    // way. But only when it is **not** already allocated: `Metaslab::alloc`
-    // hands out the lowest free unit, so when unit 0 is already claimed (the
-    // B\u2192A-synced case \u2014 the pool's own space map has it) an unconditional
-    // alloc would grab the *next* unit and double-charge one, drifting the
-    // group counters against a re-import. When unit 0 is free it returns
-    // exactly offset 0. Placed after the log-spacemap replay so it is the last
-    // word on unit 0.
-    if !group.is_allocated(0) {
-        group.alloc(1 << ashift).ok_or(Error::NoSpaceLeft)?;
-    }
-    sb.set_c_space(Arc::new(group));
-    Ok((sb, space_map_objs, metaslab_array, log_sm_objs))
+    // No front-unit reservation: the replica arrays store offsets +1 (a slot
+    // of 0 is the "no replica" sentinel), so a live replica at asize 0 is
+    // distinguishable from the sentinel and unit 0 is an ordinary allocable
+    // unit — C's space map may legitimately leave it free (the O9 D2 pool)
+    // and OX may legitimately allocate it.
+    sb.set_c_space_multi(groups);
+    Ok((sb, top_space_maps, log_sm_objs))
 }
 
 /// P3.2 (99.08): one decoded space map's C-replay verification (the

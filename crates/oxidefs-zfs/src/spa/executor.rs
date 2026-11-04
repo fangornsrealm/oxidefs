@@ -23,13 +23,26 @@
 //! device offset 4 MiB — right after the start labels — and the pool's data
 //! can never collide with a label slot.
 //!
+//! ## Per-top routing (C independent per-top address spaces)
+//!
+//! A multi-top pool's tops have **independent address spaces** (C: the DVA's
+//! `vdev` field names the top — `vdev_lookup_top`, and per-top validity is
+//! checked against that top's own `asize`). A block on top `i` at offset
+//! `o` is a *different* block from top `j` at the same offset, so a write
+//! must fan out only to the legs of the top the DVA names — fanning out to
+//! **every** leg of the pool clobbers the other tops' blocks at the same
+//! top-local offset (the multi-top export corruption class). `read` and
+//! `write` therefore index the ZIO's primary DVA `vdev` into the per-top
+//! leg ranges; `flush` still reaches every leg (a device-level sync).
+//!
 //! ## Mirror semantics (PLAN §4.6)
 //!
-//! - **write** — to **all** legs; the ZIO fails if **any** leg fails (the
-//!   worst error class wins — C `vdev_mirror_io_start`'s all-children rule);
-//! - **read** — the **first** leg that succeeds serves the data (a bad leg is
-//!   skipped — the mirror hook); all legs failing fails the ZIO with the
-//!   worst error class;
+//! - **write** — to **all** legs of the DVA's top; the ZIO fails if **any**
+//!   leg fails (the worst error class wins — C `vdev_mirror_io_start`'s
+//!   all-children rule);
+//! - **read** — the **first** leg of the top that succeeds serves the data
+//!   (a bad leg is skipped — the mirror hook); all of the top's legs
+//!   failing fails the ZIO with the worst error class;
 //! - **flush** — every leg.
 //!
 //! ## no_std
@@ -54,8 +67,15 @@ use crate::vdev::raidz_math::{
 /// `vdev_mirror_io_start`'s fan-out + `vdev_disk_io_start`'s offset
 /// translation) — the backend the pool's data layers ([`DslPool`]) drive.
 pub struct PoolExecutor {
-    /// The leaf devices, one per leg (a single-leaf pool has one).
+    /// The leaf devices, one per leg (a single-leaf pool has one), in
+    /// config (pre-order) order.
     leaves: Vec<Arc<dyn BlockIo>>,
+    /// The per-top leg ranges into `leaves`: `tops[i] = (start, end)` is
+    /// the slice of legs serving top `i` — the DVA's `vdev` (the top's
+    /// 0-based child index in the root, C `vdev_id`) selects it. A
+    /// single-top pool has one range covering every leg, which is exactly
+    /// the legacy flat-mirror behavior.
+    tops: Vec<(usize, usize)>,
     /// The label-region skip: pool offset → device offset
     /// (`VDEV_LABEL_START_SIZE`).
     base: u64,
@@ -65,20 +85,53 @@ impl core::fmt::Debug for PoolExecutor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PoolExecutor")
             .field("leaves", &self.leaves.len())
+            .field("tops", &self.tops.len())
             .field("base", &self.base)
             .finish()
     }
 }
 
 impl PoolExecutor {
-    /// Wrap the pool's leaf devices.
+    /// Wrap the pool's leaf devices as a **single top** (a single-top
+    /// pool, or a test stand-in).
     ///
     /// `base` is the label start skip
     /// ([`crate::vdev::VDEV_LABEL_START_SIZE`]); every pool offset is
     /// translated by `+ base` before hitting a leaf.
     #[must_use]
     pub fn new(leaves: Vec<Arc<dyn BlockIo>>, base: u64) -> Self {
-        Self { leaves, base }
+        Self {
+            tops: vec![(0, leaves.len())],
+            leaves,
+            base,
+        }
+    }
+
+    /// Wrap a **multi-top** pool: `tops` is one `(start, end)` leg range
+    /// per top, in the root's child (vdev) order, partitioning `leaves`
+    /// (top `i` owns `leaves[start..end]`). See the module docs for the
+    /// per-top address-space semantics this enforces.
+    #[must_use]
+    pub fn new_tops(leaves: Vec<Arc<dyn BlockIo>>, tops: Vec<(usize, usize)>, base: u64) -> Self {
+        Self { tops, leaves, base }
+    }
+
+    /// The leg range serving the ZIO's top (C `vdev_lookup_top`): the
+    /// ZIO's primary DVA's `vdev` (the top's 0-based child index in the
+    /// root) picks the range; a DVA-less ZIO (raw phys I/O, `BlkPtr::ZERO`)
+    /// falls back to top 0 (C's non-DVA default — the pool's first top).
+    /// An unknown top fails the ZIO with the C `vdev_lookup_top` → NULL →
+    /// `EIO` error class rather than mis-routing.
+    fn legs_for(&self, zio: &Zio) -> Result<(usize, usize), ZioError> {
+        let dva = zio.bp().blk_dva[0];
+        let vdev = if dva.is_empty() { 0 } else { dva.vdev };
+        match self.tops.get(vdev as usize) {
+            Some(range) => {
+                #[cfg(not(feature = "no_std"))]
+                Ok(*range)
+            }
+            None => Err(ZioError::Io),
+        }
     }
 
     /// The leaf devices (one per leg, in config order).
@@ -96,6 +149,7 @@ impl PoolExecutor {
 
 impl ZioExecutor for PoolExecutor {
     fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+        let (start, end) = self.legs_for(zio)?;
         let size = zio.phys_size() as usize;
         let offset = zio.offset() + self.base;
         // Read into a fresh contiguous buffer, then install it (works for any
@@ -103,7 +157,7 @@ impl ZioExecutor for PoolExecutor {
         // `BlockIoExecutor` pattern).
         let mut tmp = vec![0u8; size];
         let mut worst = ZioError::Io;
-        for leaf in &self.leaves {
+        for leaf in &self.leaves[start..end] {
             match leaf.read(offset, &mut tmp) {
                 Ok(()) => {
                     // The first good leg serves the data (the mirror hook).
@@ -117,6 +171,7 @@ impl ZioExecutor for PoolExecutor {
     }
 
     fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+        let (start, end) = self.legs_for(zio)?;
         let size = zio.phys_size() as usize;
         let offset = zio.offset() + self.base;
         let mut bytes = zio.data_slice();
@@ -124,9 +179,10 @@ impl ZioExecutor for PoolExecutor {
             return Err(ZioError::Io);
         }
         bytes.truncate(size);
-        // Every leg takes the write; any failure fails the ZIO.
+        // Every leg of the DVA's top takes the write; any failure fails the
+        // ZIO (never the other tops' legs — independent address spaces).
         let mut worst = ZioError::Ok;
-        for leaf in &self.leaves {
+        for leaf in &self.leaves[start..end] {
             if let Err(e) = leaf.write(offset, &bytes) {
                 worst = worst_error(worst, ZioError::from_blockio_error(e));
             }
@@ -584,6 +640,7 @@ impl ZioExecutor for RaidzExecutor {
 mod tests {
     use super::*;
     use crate::io::api::{zio_read_phys, zio_write_phys};
+    use crate::io::blkptr::{BlkPtr, Dva};
     use crate::io::types::ZioPriority;
     use crate::io::ZioBuf;
     use oxidefs_core::Txg;
@@ -775,6 +832,159 @@ mod tests {
     fn pool_executor_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<PoolExecutor>();
+    }
+
+    // -- multi-top routing (C independent per-top address spaces) -------
+
+    /// A ZIO block pointer naming `vdev` at `offset` (the routing key the
+    /// executor reads: `blk_dva[0].vdev`).
+    fn bp_with(vdev: u64, offset: u64) -> BlkPtr {
+        let mut bp = BlkPtr::ZERO;
+        bp.blk_dva[0] = Dva {
+            asize: SIZE,
+            vdev,
+            offset,
+            gang: false,
+        };
+        bp
+    }
+
+    #[test]
+    fn multi_top_write_lands_only_on_the_named_top() {
+        // Two tops × two legs. A top-1 write must not touch top 0's legs at
+        // the same top-local offset (the C independent address spaces — the
+        // flat fan-out clobbered the other top's block here).
+        let t0a = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        let t0b = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        let t1a = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        let t1b = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        let exec = PoolExecutor::new_tops(
+            vec![
+                Arc::from_concrete(Arc::clone(&t0a)),
+                Arc::from_concrete(Arc::clone(&t0b)),
+                Arc::from_concrete(Arc::clone(&t1a)),
+                Arc::from_concrete(Arc::clone(&t1b)),
+            ],
+            vec![(0, 2), (2, 4)],
+            BASE,
+        );
+
+        let zio = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, SIZE);
+        zio.set_bp(bp_with(1, OFF));
+        zio.set_data_buf(ZioBuf::from_vec(vec![0x77u8; SIZE as usize]));
+        exec.write(&zio).unwrap();
+
+        assert_eq!(t1a.bytes(BASE + OFF, 4), vec![0x77u8; 4]);
+        assert_eq!(t1b.bytes(BASE + OFF, 4), vec![0x77u8; 4]);
+        // Top 0's legs are untouched at the same top-local offset.
+        assert_eq!(t0a.bytes(BASE + OFF, 4), vec![0u8; 4]);
+        assert_eq!(t0b.bytes(BASE + OFF, 4), vec![0u8; 4]);
+    }
+
+    #[test]
+    fn multi_top_write_top0_lands_only_on_top0() {
+        let t0 = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        let t1 = Arc::new(MemDev::new(BASE + OFF + SIZE));
+        let exec = PoolExecutor::new_tops(
+            vec![
+                Arc::from_concrete(Arc::clone(&t0)),
+                Arc::from_concrete(Arc::clone(&t1)),
+            ],
+            vec![(0, 1), (1, 2)],
+            BASE,
+        );
+
+        let zio = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, SIZE);
+        zio.set_bp(bp_with(0, OFF));
+        zio.set_data_buf(ZioBuf::from_vec(vec![0x42u8; SIZE as usize]));
+        exec.write(&zio).unwrap();
+
+        assert_eq!(t0.bytes(BASE + OFF, 4), vec![0x42u8; 4]);
+        assert_eq!(t1.bytes(BASE + OFF, 4), vec![0u8; 4]);
+    }
+
+    #[test]
+    fn multi_top_read_routes_to_the_named_top() {
+        // Both tops hold *different* bytes at the same top-local offset:
+        // the read must serve the top the DVA names, not the first leg that
+        // answers.
+        let t0 = MemDev::new(BASE + OFF + 8);
+        t0.put(BASE + OFF, &[1, 2, 3, 4]);
+        let t1 = MemDev::new(BASE + OFF + 8);
+        t1.put(BASE + OFF, &[9, 8, 7, 6]);
+        let exec = PoolExecutor::new_tops(vec![arc(t0), arc(t1)], vec![(0, 1), (1, 2)], BASE);
+
+        let zio = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4);
+        zio.set_bp(bp_with(1, OFF));
+        exec.read(&zio).unwrap();
+        assert_eq!(zio.data_slice(), vec![9, 8, 7, 6]);
+
+        let zio = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4);
+        zio.set_bp(bp_with(0, OFF));
+        exec.read(&zio).unwrap();
+        assert_eq!(zio.data_slice(), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn multi_top_read_fails_over_within_the_top() {
+        // Top 1's first leg is dead; the mirror failover stays inside top 1
+        // — top 0's leg would answer fine but must not serve the block.
+        let t0 = MemDev::new(BASE + OFF + 8);
+        t0.put(BASE + OFF, &[1, 2, 3, 4]);
+        let t1good = MemDev::new(BASE + OFF + 8);
+        t1good.put(BASE + OFF, &[9, 8, 7, 6]);
+        let exec = PoolExecutor::new_tops(
+            vec![arc(t0), arc(FailDev), arc(t1good)],
+            vec![(0, 1), (1, 3)],
+            BASE,
+        );
+
+        let zio = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4);
+        zio.set_bp(bp_with(1, OFF));
+        exec.read(&zio).unwrap();
+        assert_eq!(zio.data_slice(), vec![9, 8, 7, 6]);
+    }
+
+    #[test]
+    fn multi_top_write_fails_if_any_named_top_leg_fails() {
+        let ok_leg = MemDev::new(BASE + OFF + SIZE);
+        let exec =
+            PoolExecutor::new_tops(vec![arc(ok_leg), arc(FailDev)], vec![(0, 1), (1, 2)], BASE);
+
+        let zio = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, SIZE);
+        zio.set_bp(bp_with(1, OFF));
+        zio.set_data_buf(ZioBuf::from_vec(vec![0x55u8; SIZE as usize]));
+        assert_eq!(exec.write(&zio), Err(ZioError::Io));
+    }
+
+    #[test]
+    fn multi_top_unknown_vdev_fails_instead_of_misrouting() {
+        let t0 = MemDev::new(BASE + OFF + 8);
+        let exec = PoolExecutor::new(vec![arc(t0)], BASE);
+
+        let zio = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4);
+        zio.set_bp(bp_with(7, OFF));
+        assert_eq!(exec.read(&zio), Err(ZioError::Io));
+
+        let zio = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, 4);
+        zio.set_bp(bp_with(7, OFF));
+        zio.set_data_buf(ZioBuf::from_vec(vec![0u8; 4]));
+        assert_eq!(exec.write(&zio), Err(ZioError::Io));
+    }
+
+    #[test]
+    fn multi_top_no_bp_still_routes_to_first_top() {
+        // Raw phys I/O (`BlkPtr::ZERO`) keeps the legacy behavior: the
+        // pool's first top serves it (C's non-DVA default).
+        let t0 = MemDev::new(BASE + OFF + 8);
+        t0.put(BASE + OFF, &[1, 2, 3, 4]);
+        let t1 = MemDev::new(BASE + OFF + 8);
+        t1.put(BASE + OFF, &[9, 8, 7, 6]);
+        let exec = PoolExecutor::new_tops(vec![arc(t0), arc(t1)], vec![(0, 1), (1, 2)], BASE);
+
+        let zio = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4);
+        exec.read(&zio).unwrap();
+        assert_eq!(zio.data_slice(), vec![1, 2, 3, 4]);
     }
 
     // ─────────────────────────────────────────────────────────────────

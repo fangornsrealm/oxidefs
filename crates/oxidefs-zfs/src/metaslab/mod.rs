@@ -38,7 +38,7 @@
 
 pub mod range_tree;
 
-use crate::dmu::spacemap::{SpaceMap, SpaceMapEntry, SpaceMapPhys};
+use crate::dmu::spacemap::{MapType, SpaceMap, SpaceMapEntry, SpaceMapPhys};
 use crate::txg::TxgNumber;
 use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult};
@@ -276,19 +276,20 @@ impl Metaslab {
     }
 
     /// Free space in this metaslab (C `metaslab_free` → `space_map_free`):
-    /// the region must currently be allocated.
+    /// the region is marked free.
+    ///
+    /// **C parity (`metaslab_free_impl`):** a region that is already
+    /// fully free is a **no-op success** — the map is untouched and no
+    /// charge is taken (C returns before `metaslab_group_free`); a
+    /// partially-free region is marked free wholesale (C
+    /// `metaslab_map_unalloc`) and charged in full. This is what keeps an
+    /// A→B import of a C pool whose dnode history references an already-
+    /// freed block from wedging: C's `metaslab_free_impl` no-ops the same
+    /// situation rather than failing the sync.
     ///
     /// # Errors
     ///
-    /// [`Error::NoSpaceLeft`] if the region is not (fully) allocated — a
-    /// double-free, or a free of space this metaslab never allocated. The
-    /// latter is the K7-4 single-address-space limit in action: on a C
-    /// multi-top pool a block C placed on another top vdev has the same
-    /// local offset but lives in that top's own metaslab group (C routes
-    /// the free by the DVA's `vdev` field, `metaslab_free_dva`), so this
-    /// pool's one group cannot see it. Failing here (rather than silently
-    /// no-op'ing, as C's `zfs_range_tree_subtract` would) keeps such frees
-    /// loud instead of corrupting the accounting.
+    /// [`Error::InvalidArgument`] if the rounded `units` is zero.
     ///
     /// # Panics
     ///
@@ -307,11 +308,35 @@ impl Metaslab {
         let mut st = self.inner.lock();
         let local = self.local_units_from_offset(offset);
         let units = self.units_from_bytes(size);
+        // C `metaslab_free_impl`: an already-unallocated range is a no-op
+        // success (no charge — C's early return is before the free book-
+        // keeping); otherwise mark the range free and charge it.
+        if st.map.region_is(local, units, MapType::Free) {
+            return Ok(());
+        }
         st.map.free(local, units)?;
         st.alloc_this_txg = st
             .alloc_this_txg
             .saturating_sub(self.bytes_from_units(units));
         Ok(())
+    }
+
+    /// Whether `[offset, offset + size)` is entirely FREE in this metaslab's
+    /// space map (C `metaslab_free_impl`'s `metaslab_map_unallocated`
+    /// early-return test) — the no-op case of [`Self::free`], exposed so the
+    /// group can skip its `mg_free` / `mg_alloc` charge on the same path.
+    #[must_use]
+    pub fn region_is_free(&self, offset: u64, size: u64) -> bool {
+        assert!(
+            self.start <= offset && offset < self.start + self.size,
+            "metaslab region_is_free: offset {offset} outside region [{}..{}]",
+            self.start,
+            self.start + self.size
+        );
+        let st = self.inner.lock();
+        let local = self.local_units_from_offset(offset);
+        let units = self.units_from_bytes(size);
+        st.map.region_is(local, units, MapType::Free)
     }
 
     /// Claim space at a known-free offset (C `metaslab_claim`, for a mirror-leg
@@ -343,8 +368,8 @@ impl Metaslab {
     ///
     /// # Errors
     ///
-    /// As [`Metaslab::free`]: [`Error::NoSpaceLeft`] if the region is not
-    /// (fully) allocated.
+    /// As [`Metaslab::free`] — an already-free region is a no-op success
+    /// (C parity).
     pub fn unclaim(&self, offset: u64, size: u64) -> OxideResult<()> {
         self.free(offset, size)
     }
@@ -699,22 +724,30 @@ impl MetaslabGroup {
 
     /// Free space in the group.
     ///
+    /// **C parity (`metaslab_free_impl`):** an already-free region is a
+    /// no-op success — the group's `mg_free` / `mg_alloc` counters are
+    /// untouched (C's early return is before `metaslab_group_free`).
+    ///
     /// # Errors
     ///
     /// [`Error::Corrupt`] if `offset` is outside every metaslab of the
-    /// group (the block is not in this top vdev's address space at all);
-    /// [`Error::NoSpaceLeft`] if the region is not allocated (see
-    /// [`Metaslab::free`]).
+    /// group (the block is not in this top vdev's address space at all).
     pub fn free(&self, offset: u64, size: u64) -> OxideResult<()> {
         let mut g = self.inner.lock();
         for ms in g.metaslabs.iter() {
             if ms.start <= offset && offset < ms.start + ms.size {
+                // C `metaslab_free_impl`: the already-free no-op skips the
+                // group charge as well.
+                if ms.region_is_free(offset, size) {
+                    return Ok(());
+                }
                 let charged = ms.charged_bytes(size);
                 ms.free(offset, size)?;
                 // C parity: keep the group counters current on every free
-                // (`metaslab_group_free` updates `mg_free` / `mg_alloc`), in
-                // the unit-rounded bytes the map returns (the allocation
-                // reserved whole units — see [`Metaslab::charged_bytes`]).
+                // (`metaslab_group_free` updates `mg_free` /
+                // `mg_alloc`), in the unit-rounded bytes the map returns
+                // (the allocation reserved whole units — see
+                // [`Metaslab::charged_bytes`]).
                 g.free_space += charged;
                 g.alloc_space = g.alloc_space.saturating_sub(charged);
                 return Ok(());
@@ -831,17 +864,20 @@ impl Geometry {
     }
 
     /// `ms_count = asize >> ms_shift` — C `vdev_metaslab_init` computes
-    /// `newc = vdev_asize >> vdev_ms_shift` (a floor) and each metaslab is
-    /// exactly `1 << ms_shift` bytes (`metaslab_init`), so a span that is not
-    /// a whole number of metaslabs leaves the tail bytes unallocated on the C
-    /// side too. Round-up would produce an extra metaslab whose
-    /// `metaslab_array` entry C never has (import length-check failure) and
-    /// whose entry C would read as the space map of a non-existent last
-    /// metaslab (B→A corruption).
+    /// `newc = vdev_asize >> vdev_ms_shift` (a floor, **no** minimum-1 guard)
+    /// and each metaslab is exactly `1 << ms_shift` bytes (`metaslab_init`),
+    /// so a span that is not a whole number of metaslabs leaves the tail
+    /// bytes unallocated on the C side too. Round-up would produce an extra
+    /// metaslab whose `metaslab_array` entry C never has (import
+    /// length-check failure) and whose entry C would read as the space map
+    /// of a non-existent last metaslab (B→A corruption).
     ///
-    /// C also guards `if (newc == 0) newc = 1;`: a pool smaller than one
-    /// metaslab still gets exactly one (spanning the whole `asize`), so the
-    /// metaslab count is floored at 1.
+    /// The `.max(1)` is a Rust create-side floor only — this fork's C has no
+    /// such guard (vdev.c `vdev_metaslab_init`). It is load-bearing for
+    /// Rust-created sub-metaslab pools (the geometry must name at least one
+    /// metaslab) and is invisible to C on import, which reads the stored
+    /// `metaslab_array` length and `metaslab_shift` rather than recomputing
+    /// the count.
     fn ms_count(&self) -> u64 {
         (self.asize >> self.ms_shift).max(1)
     }

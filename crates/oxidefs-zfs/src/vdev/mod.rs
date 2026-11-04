@@ -893,7 +893,15 @@ pub fn metaslab_shift_for(asize: u64) -> u64 {
     const MAX_SHIFT: u64 = 34; // zfs_vdev_max_ms_shift
     const COUNT_LIMIT: u64 = 1 << 17; // zfs_vdev_ms_count_limit
     const MIN_BLOCKSHIFT: u64 = 16; // SPA_MAXBLOCKSHIFT
-    const KLARAS_MIN_SHIFT: u64 = 24; // Klaras floor (16 MiB metaslabs)
+                                    // Rust create-side floor (16 MiB metaslabs). This fork's C
+                                    // `vdev_metaslab_set_size` (vdev.c) has **no** such floor — it only
+                                    // clamps to `SPA_MAXBLOCKSHIFT` (16) / `zfs_vdev_max_ms_shift` (34). The
+                                    // floor is load-bearing for Rust-created small pools and is invisible to
+                                    // C on import, which honors the stored `metaslab_shift` rather than
+                                    // recomputing it. For `asize` in [16 MiB, 128 MiB) Rust and C would
+                                    // therefore pick different shifts (e.g. a 128 MiB vdev: C shift 23, Rust
+                                    // shift 24) — a create-side-only divergence.
+    const KLARAS_MIN_SHIFT: u64 = 24;
 
     let ms_count = asize >> DEFAULT_SHIFT;
     let mut ms_shift = if ms_count < MIN_COUNT {

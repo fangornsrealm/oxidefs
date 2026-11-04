@@ -88,7 +88,7 @@ use crate::dsl::DslExecutor;
 use crate::dsl::{
     resilver_full_region, scrub_blocks, DslScan, DslScanState, MOS_OBJSET_ID, POOL_SCAN_SCRUB,
 };
-use crate::dsl::{DslDataset, DslPool};
+use crate::dsl::{DslDataset, DslPool, TopSpaceImport};
 use crate::io::blkptr::BlkPtr;
 use crate::io::error::ZioError;
 use crate::txg::TxgManager;

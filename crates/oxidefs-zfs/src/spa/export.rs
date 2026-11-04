@@ -46,6 +46,17 @@ impl Spa {
         let dsl_result = self.dsl.sync(Txg::from_u64(txg_number));
         self.txg.lock().run_sync_callbacks();
 
+        // C ordering (same as [`Self::sync`]): a failed data commit never
+        // publishes the label / uberblock — abort before the label sync.
+        // Publishing the EXPORTED state on labels whose data layer did not
+        // commit overwrites the last valid labels and trashes the pool's
+        // identity (live evidence: after one failed multi-top z2ox export,
+        // neither C nor oxide could import the legs again).
+        if let Err(e) = dsl_result {
+            self.txg.lock().complete_sync();
+            return Err(e);
+        }
+
         // 2. The label sync with the EXPORTED state (C `spa_unload` →
         //    `vdev_config_sync`): the config and the uberblock go out as a
         //    pair at the committed txg (see the C-invariant note above),
@@ -60,11 +71,9 @@ impl Spa {
         );
         // K4: same `ub_rootbp` refresh as the sync path — a dataset created
         // since the last label write must be C-visible at export.
-        if dsl_result.is_ok() {
-            if let Some(root) = self.dsl.last_mos_root() {
-                ub.ub_rootbp
-                    .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
-            }
+        if let Some(root) = self.dsl.last_mos_root() {
+            ub.ub_rootbp
+                .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
         }
         // Head `guid` = the leg's own guid per label (C `spa_config_generate`).
         let labels_result = (|| -> OxideResult<()> {
@@ -100,7 +109,7 @@ impl Spa {
         self.close_vdevs()?;
 
         self.state = SpaState::Closed;
-        dsl_result.and(labels_result)
+        labels_result
     }
 
     /// Close every vdev, children before parents (C `spa_close`).

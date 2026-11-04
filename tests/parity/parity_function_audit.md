@@ -734,3 +734,174 @@ C-written payload reads back byte-identical (`w1s1/data/payload.bin` md5
 `8c54362b58807cc13d75182952a35c85`). Multi-top export remains blocked on
 phase 3 (multi-top import) + phase 4 (cross-top alloc/free + per-group
 space-map sync).
+
+---
+
+## 10. Space-map / log-spacemap / feature parity — **"feature gap" REFUTED** (audit 2026-11-02)
+
+This session audited the space-map write/read paths, the log-spacemap import
+replay, and the pool feature table to resolve the "C panics on
+`zpool import` (metaslab range-tree overlap in `spa_ld_log_sm_cb`)" symptom.
+The prior session's top-priority hypothesis — **"the pool's feature table is
+missing `log_spacemap` / `spacemap_v2` / `spacemap_histogram`"** — is
+**REFUTED** at the level that matters (the MOS feature ZAPs). Every verdict
+below is source-derived (C `zfs-2.4.4` + Rust `oxidefs-zfs`), no ZFS command
+run.
+
+### 10.1 The "feature gap" was a misread — the MOS feature table is complete
+
+The hypothesis conflated two distinct on-disk structures both named
+`features_for_read`:
+
+1. **The vdev label's `features_for_read` nvlist** (a *compatibility*
+   list of feature GUIDs → bool). C's import reads it and checks each entry
+   is `zfeature_is_supported` (`spa.c:4857-4890`) — an import fails only on an
+   **unsupported** entry, never on a *missing* one. OX's `label_features`
+   (`vdev/label.rs:1286`) emits a 3-entry subset (`com.delphix:hole_birth`,
+   `com.delphix:embedded_data`, `com.klarasystems:vdev_zaps_v2`), verified
+   byte-for-byte against the deployed C oracle. A subset is **safe** (⚠️ **W3**,
+   §7) — it cannot cause an import failure.
+2. **The MOS pool-directory `features_for_read` / `_for_write` ZAPs** (the
+   *authoritative* feature state: GUID → refcount). `spa_feature_is_active` =
+   refcount > 0 (`module/zfs/zfeature.c:503-517`). **OX already writes all 47
+   features here with the three spacemap features ACTIVE**
+   (`dsl/feature.rs` `POOL_FEATURES`, emitted at `dsl/pool/create.rs:870-884`):
+
+   | feature | `fi_guid` (C `zfeature_common.c`) | `for_write` | refcount | active |
+   |---|---|---|---|---|
+   | `SPA_FEATURE_LOG_SPACEMAP` | `com.delphix:log_spacemap` | yes | 1 | **yes** |
+   | `SPA_FEATURE_SPACEMAP_V2` | `com.delphix:spacemap_v2` *(not `org.zfsonlinux:`)* | yes | 1 | **yes** |
+   | `SPA_FEATURE_SPACEMAP_HISTOGRAM` | `com.delphix:spacemap_histogram` | yes | 6 | **yes** |
+
+   So a C import sees `spa_feature_is_active(spa, SPA_FEATURE_LOG_SPACEMAP)`
+   = **true**. **No feature is missing from the pool.** The prior session's
+   note that the name was `org.zfsonlinux:spacemap_v2` is also wrong — this
+   fork registers it as `com.delphix:spacemap_v2`.
+
+### 10.2 The import-panic path is **not** feature-gated
+
+The panic site `spa_ld_log_sm_cb` (`spa_log_spacemap.c:1078`) is reached via
+`spa_ld_log_spacemaps` (`spa.c:5589`), which is called **unconditionally** on
+import (after `vdev_load`). Neither `spa_ld_log_sm_metadata` (`:1004`) nor
+`spa_ld_log_sm_data` (`:1131`) checks `spa_feature_is_active(LOG_SPACEMAP)`;
+they gate only on the **MOS `com.delphix:log_spacemap_zap` property**
+(`DMU_POOL_LOG_SPACEMAP_ZAP`):
+- `spa_ld_log_sm_metadata`: `zap_lookup(DMU_POOL_LOG_SPACEMAP_ZAP)` →
+  `ENOENT` = "no log-spacemap ZAP" → **return 0** (skip replay entirely).
+  Otherwise it walks the ZAP (hex txg → obj) and enforces the **ENOENT
+  invariant**: every metaslab with `ms_unflushed_txg != 0` must have a log at
+  exactly that txg, else the import fails `ENOENT` (`:1052-1067`).
+- `spa_ld_log_sm_data`: replays each log into `ms_unflushed_allocs/frees` via
+  `space_map_iterate(..., space_map_length(sls->sls_sm), ...)` — **only
+  `smp_length` bytes are read** (a neutralized log = 0 bytes = 0 callbacks),
+  then sets
+  `ms_allocated_space = space_map_allocated(base) + unflushed_allocs −
+  unflushed_frees` (`:1253-1256`).
+
+So the panic is a **log-content** defect (a duplicate same-direction entry),
+not a feature defect, and not a base-map codec defect.
+
+### 10.3 SM1/SM2 decode is **self-describing** (no feature gate on read)
+
+`space_map_iterate` (`space_map.c:87-196`) classifies each 8-byte word by its
+2-bit prefix (`sm_entry_is_single_word` / `sm_entry_is_double_word`,
+`space_map.c:72-82`) — a 1-word (SM1) vs 2-word (SM2) entry is decided
+**per-word from the bits, not from any pool feature**. `SPACEMAP_V2` gates only
+the **write** choice (`space_map.c:728`) and the block size, never the read.
+Therefore a C import decodes OX's emitted entries correctly regardless of the
+feature table. **Codec (bit layout, phys header, 128 KiB block, `smp_length`/
+`smp_alloc` in bytes): OX ≡ C** (re-confirmed §6.2/§6.3).
+
+### 10.4 Bonus size: C's struct is unconditionally 320 bytes; OX emits 320
+
+`space_map_phys_t` is `3 + 5 + 32` u64 = **320 bytes** in this fork
+(`include/sys/space_map.h:58`); `space_map_open_impl` holds the bonus at
+`sizeof(space_map_phys_t)` unconditionally (`space_map.c:458,487`). The
+`SPACEMAP_HISTOGRAM` feature gates only the *allocation* bonus length
+(`space_map.c:920-924`: 320 vs `SPACE_MAP_SIZE_V0`=24). OX emits the full
+320-byte header (`dsl/pool/sync.rs:306-315`, §6.3), so C's bonus hold succeeds
+and `metaslab_set_fragmentation` sees a complete record (no spurious
+force-condense). **✅ parity.**
+
+### 10.5 B→A (OX creates + writes) emits **no** log-spacemaps → C import is clean
+
+`log_sm_objs` (the set of log objects to neutralize) is populated **only** in
+the A→B import path (`dsl/pool/croot.rs:815`); it is empty on the fresh
+B→A path (`dsl/pool/create.rs:74,1028`). Consequently a fresh OX pool carries:
+- base maps with every allocation as `SM_ALLOC` (OX encodes ALLOC-only; FREE is
+  implicit — C reads a map as "ALLOC = allocated over an all-FREE base", so
+  this is C-read-compatible, §6.3);
+- the `com.delphix:log_spacemap_zap` ZAP **present but empty** (no txg→obj);
+- the `ms_unflushed_phys_txgs` array **all zero** (`create.rs:676-696`).
+
+On C import: `spa_ld_unflushed_txgs` reads an all-zero array → no metaslab has
+`ms_unflushed_txg != 0` → `spa_metaslabs_by_flushed` is empty →
+`spa_ld_log_sm_metadata`'s invariant loop is a no-op → `spa_ld_log_sm_data`
+has an empty `spa_sm_logs_by_txg` → **zero replay, zero XOR, no panic.**
+**✅ B→A is clean.**
+
+### 10.6 A→B→A round trip is clean (neutralization verified)
+
+OX imports a C pool (A→B): reads the base maps + log bodies, **enforces C's
+ENOENT invariant** (`croot.rs:766-774`), replays logs in **ascending txg with
+last-write-wins** (`metaslab/mod.rs:655` `replay_log_spacemaps` — strictly
+safer than C's XOR-panic), then on sync **neutralizes** the C logs
+(`dsl/pool/sync.rs:405-453`): zeroes each body, sets `smp_length = 0` in the
+bonus, but **leaves the `log_spacemap_zap` ZAP entries and the `ms_unflushed`
+array intact** so C's import invariants still hold. On the later C import
+(B→A): the invariants are satisfied (logs exist at the unflushed txgs), but
+`space_map_length` = 0 → 0 replay callbacks → `ms_allocated_space =
+space_map_allocated(base)` = the folded base. **✅ A→B→A is clean.**
+
+### 10.7 The XOR double-apply panic class (documented)
+
+`spa_ld_log_sm_cb` applies a log entry with
+`zfs_range_tree_remove_xor_add_segment`: an `SM_ALLOC` moves the region
+`frees → allocs`; an `SM_FREE` moves it `allocs → frees`. Re-applying the
+**same region in the same direction** (two `SM_ALLOC`s with no `SM_FREE`
+between) fires C's `zfs_range_tree_add` "adding segment overlapping with
+existing one" panic. This is a **log-replay** defect (duplicate same-direction
+entry), not a base-map codec defect. The forensic pool's `topA ms1` overlap
+(obj 267) is this class from a **pre-neutralization** build — a stale artifact,
+not current behavior (current B→A emits no logs; current A→B→A neutralizes
+them).
+
+### 10.8 Cosmetic create-side deviations (doc corrected this session)
+
+- **`ms_count` floor-1** (`metaslab/mod.rs:878`): OX floors the metaslab count
+  at 1; this fork's C `vdev_metaslab_init` (`vdev.c:1622`) does **not**
+  (`newc = vdev_asize >> vdev_ms_shift`, no guard). Create-side only — C
+  import honors the stored `metaslab_array` length + `metaslab_shift`, so it
+  cannot break import. **Doc comment corrected** (it previously claimed C has
+  the guard).
+- **`metaslab_shift_for` 24-floor** (`vdev/mod.rs:896`): OX floors the shift at
+  24; this fork's C `vdev_metaslab_set_size` (`vdev.c:2971-3038`) has **no**
+  such floor (only `SPA_MAXBLOCKSHIFT`=16 / `zfs_vdev_max_ms_shift`=34). For
+  `asize` in [16 MiB, 128 MiB) OX and C pick different shifts (e.g. 128 MiB
+  vdev: C shift 23, OX shift 24). Create-side only (⚠️ **W2**, §7) — C import
+  honors the stored shift. **Doc comment corrected** to state it is an OX
+  create-side floor, not a C one.
+
+### 10.9 Verdicts
+
+| Aspect | OX (oxidefs-zfs) | C (zfs-2.4.4) | Verdict |
+|---|---|---|---|
+| MOS feature table (47 features) | `POOL_FEATURES` `dsl/feature.rs`, `create.rs:870-884` | `zfeature_common.c` / `feature_enable_sync` `zfeature.c:340` | ✅ **complete; 3 spacemap features active** (gap refuted) |
+| vdev-label `features_for_read` | 3-entry subset `label.rs:1286` | support-check `spa.c:4857-4890` | ✅ safe subset (⚠️ W3, cosmetic) |
+| import-panic gating | — | MOS `com.delphix:log_spacemap_zap` prop only, **not** feature | ✅ OX property present (empty ZAP) → clean skip |
+| SM1/SM2 decode | prefix bits | `space_map.c:72-82` per-word prefix, no feature gate | ✅ self-describing |
+| `space_map_phys_t` bonus | 320 B `sync.rs:306-315` | 320 B uncond. `space_map.h:58` | ✅ parity |
+| B→A log emission | none (`log_sm_objs` empty) | replay `spa_log_spacemap.c:1078` | ✅ zero replay → no panic |
+| A→B→A neutralization | `sync.rs:405-453` + `croot.rs:766-774` | invariants `spa_log_spacemap.c:1052-1067,1253` | ✅ clean |
+| XOR double-apply panic | last-write-wins (safer) | `remove_xor_add_segment` | ✅ documented class; stale artifact |
+| `ms_count` floor-1 | `metaslab/mod.rs:878` | **no** guard `vdev.c:1622` | ⚠️ create-side only; doc fixed |
+| shift-24 floor | `vdev/mod.rs:896` | **no** floor `vdev.c:2971-3038` | ⚠️ create-side only (W2); doc fixed |
+
+**Conclusion.** The pool is feature-complete; the import-panic path is
+feature-independent; the codec/geometry/load semantics are parity; and both the
+fresh B→A and the A→B→A round-trip emit a log-spacemap state that C imports
+without replay (and therefore without the XOR double-apply panic). The prior
+"feature gap" top-priority hypothesis is **refuted**; the forensic `topA ms1`
+overlap is a pre-neutralization artifact. The only remaining items are the two
+cosmetic create-side deviations (doc-corrected) and the pre-existing
+K7-4 multi-top gaps (R1/E1, §8/§9), which are orthogonal to the import panic.

@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// The A→B C-state fallback: the label's `ub_rootbp` (the C MOS root,
+/// rebuilt by [`c_root_superblock`]) plus the per-top space surfaces
+/// (each top's label fields — [`TopSpaceImport`] — `id` order) and the
+/// data top's ZAP (the C log-spacemap state, [`Self::open_from_c_root`]'s
+/// `top_zap`).
+pub(super) struct CState {
+    root: BlkPtr,
+    tops: Vec<TopSpaceImport>,
+    top_zap: Option<u64>,
+}
+
 impl DslPool {
     /// Open an existing pool (C `dsl_pool_open`): read the superblock, detect
     /// the on-disk layout (K2a Step 2 — the NEW C-importable dir-tree vs the
@@ -63,39 +74,80 @@ impl DslPool {
         metaslab_array: Option<u64>,
         top_zap: Option<u64>,
     ) -> OxideResult<Self> {
+        // The one-top case: the top's label fields are the pool's (C's
+        // one-top pools stamp the surface on the only top — byte-identical
+        // to the pre-K7-4 call shape).
+        Self::open_from_c_root_tops(
+            name,
+            arc,
+            exec,
+            txg,
+            root,
+            vec![TopSpaceImport {
+                vdev_id: 0,
+                vdev_size,
+                ashift_hint,
+                ms_shift_hint,
+                metaslab_array,
+            }],
+            top_zap,
+        )
+    }
+
+    /// [`Self::open_from_c_root`] over **every** top (the multi-top A→B
+    /// import, K7-4): `tops` carries one [`TopSpaceImport`] per top-level
+    /// vdev (its label's `id` / `asize` / `ashift` / `metaslab_shift` /
+    /// `metaslab_array`), each top decoding its own metaslab group from its
+    /// own `metaslab_array` object (C `vd->vdev_ms_array` is per-top — a
+    /// `zpool add` top owns its own array), all groups installed as one
+    /// C space allocator routed by vdev id ([`crate::dmu::space::SpaSpace`]).
+    ///
+    /// `tops` must be non-empty (a pool always has at least one top); its
+    /// order is irrelevant (the groups sort by vdev id on install) but the
+    /// data top's (`id` 0) surface must be present — the log-spacemap
+    /// replay anchors on it.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PoolNotFound`] — the root is a hole (no C MOS on disk);
+    /// - [`Error::Corrupt`] — a bad `objset_phys_t` / dnode array, a
+    ///   space map that does not decode, or a C log-spacemap invariant
+    ///   violation (an unflushed txg with no log);
+    /// - [`Error::InvalidArgument`] — `tops` is empty;
+    /// - the mapped ZIO error on a read / verify failure.
+    pub fn open_from_c_root_tops(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        root: BlkPtr,
+        tops: Vec<TopSpaceImport>,
+        top_zap: Option<u64>,
+    ) -> OxideResult<Self> {
         Self::open_impl(
             name,
             arc,
             exec,
             txg,
-            Some((
+            Some(CState {
                 root,
-                vdev_size,
-                ashift_hint,
-                ms_shift_hint,
-                metaslab_array.filter(|&a| a != 0),
-                top_zap.filter(|&t| t != 0),
-            )),
+                tops,
+                top_zap: top_zap.filter(|&t| t != 0),
+            }),
         )
     }
 
-    /// [`Self::open`] with an optional A→B C-state fallback (`c_state` = the
-    /// label's `ub_rootbp` + `vdev_size` + `ashift` hint + `metaslab_shift`
-    /// hint + `metaslab_array` + `top_zap`): when the OxideFS superblock is
-    /// absent / corrupt, the durable state is rebuilt from the C MOS root.
+    /// [`Self::open`] with an optional A→B C-state fallback (`c_state` =
+    /// the label's `ub_rootbp` + the per-top space surfaces
+    /// ([`TopSpaceImport`]) + the data top's ZAP): when the OxideFS
+    /// superblock is absent / corrupt, the durable state is rebuilt from
+    /// the C MOS root.
     pub(super) fn open_impl(
         name: &str,
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
-        c_state: Option<(
-            BlkPtr,
-            u64,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-        )>,
+        c_state: Option<CState>,
     ) -> OxideResult<Self> {
         if name.is_empty() {
             return Err(Error::InvalidArgument);
@@ -103,29 +155,24 @@ impl DslPool {
         // The durable state: the OxideFS superblock, or (A→B) the C MOS root.
         // A C pool has no OxideFS superblock at `SUPERBLOCK_OFFSET` (its magic
         // check fails), so the legacy read falls through to the C path.
-        let (mut sb, space_map_objs, metaslab_array_obj, log_sm_objs) =
-            match read_superblock(&exec, txg) {
-                Ok(sb) => (sb, Vec::new(), None, Vec::new()),
-                Err(_) => {
-                    let (root, vdev_size, ashift_hint, ms_shift_hint, metaslab_array, top_zap) =
-                        c_state.ok_or(Error::PoolNotFound)?;
-                    let r = c_root_superblock(
-                        &arc,
-                        &exec,
-                        txg,
-                        root,
-                        vdev_size,
-                        ashift_hint,
-                        ms_shift_hint,
-                        metaslab_array,
-                        top_zap,
-                    );
-                    match r {
-                        Ok(v) => v,
-                        Err(e) => return Err(e),
-                    }
+        let (mut sb, top_space_maps, log_sm_objs) = match read_superblock(&exec, txg) {
+            Ok(sb) => (sb, Vec::new(), Vec::new()),
+            Err(_) => {
+                let c_state = c_state.ok_or(Error::PoolNotFound)?;
+                let r = c_root_superblock(
+                    &arc,
+                    &exec,
+                    txg,
+                    c_state.root,
+                    &c_state.tops,
+                    c_state.top_zap,
+                );
+                match r {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
                 }
-            };
+            }
+        };
 
         // Layout detection (K2a Step 2): the NEW C-importable layout names
         // `root_dataset` in the pool dir (MOS object 1); the OLD name-ZAP
@@ -187,7 +234,6 @@ impl DslPool {
         }
 
         let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
-        let space_map_len = space_map_objs.len();
         // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
         // — recovered from the durable records so the sync's hole-filling
         // sweep exempts them across a reopen too (O1): the root dir's
@@ -261,11 +307,8 @@ impl DslPool {
             mos_dirty: false,
             last_mos_root: None,
             dir_used_seed: None,
-            space_map_objs,
+            top_space_maps,
             log_sm_objs,
-            metaslab_array_obj,
-            space_map_state: alloc::vec![None; space_map_len],
-            metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
             empty_bpobj: None,
@@ -365,12 +408,15 @@ impl DslPool {
         self.last_mos_root
     }
 
-    /// The `metaslab_array` object id (C `vd->vdev_ms_array`; `None` until
-    /// the first [`Self::sync`] that persisted the space maps) — the value
-    /// the `Spa` create/sync paths stamp into the vdev config (K9 item 5).
+    /// The data top's (`top_space_maps[0]`'s) `metaslab_array` object id
+    /// (C `vd->vdev_ms_array`; `None` until the first [`Self::sync`] that
+    /// persisted the space maps) — the value the `Spa` create/sync paths
+    /// stamp into the vdev config (K9 item 5).
     #[must_use]
     pub fn metaslab_array_obj(&self) -> Option<u64> {
-        self.metaslab_array_obj
+        self.top_space_maps
+            .first()
+            .and_then(|t| t.metaslab_array_obj)
     }
 
     /// Rewrite the MOS config object (C `DMU_POOL_CONFIG`)'s body with a new

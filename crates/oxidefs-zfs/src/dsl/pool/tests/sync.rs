@@ -495,7 +495,9 @@ pub(super) fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
             .c_space
             .as_ref()
             .expect("a space allocator")
-            .first().unwrap().is_allocated(LOG_POS_A),
+            .first()
+            .unwrap()
+            .is_allocated(LOG_POS_A),
         "the replayed run is allocated"
     );
 
@@ -1239,7 +1241,11 @@ pub(super) fn space_map_dnodes_carry_the_histogram_header() {
     let (mut pool, _root) = new_layout_pool(mem.clone());
     pool.sync(TXG).expect("sync (materialize the space maps)");
 
-    let sm_objs: Vec<u64> = pool.space_map_objs.iter().filter_map(|o| *o).collect();
+    let sm_objs: Vec<u64> = pool.top_space_maps[0]
+        .space_map_objs
+        .iter()
+        .filter_map(|o| *o)
+        .collect();
     assert!(!sm_objs.is_empty(), "the sync materialized a space map");
 
     let arrays: BTreeMap<u64, (BlkPtr, u64)> = pool

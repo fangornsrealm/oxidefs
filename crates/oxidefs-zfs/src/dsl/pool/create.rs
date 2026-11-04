@@ -70,11 +70,8 @@ impl DslPool {
             mos_dirty: false,
             last_mos_root: None,
             dir_used_seed: None,
-            space_map_objs: Vec::new(),
+            top_space_maps: Vec::new(),
             log_sm_objs: Vec::new(),
-            metaslab_array_obj: None,
-            space_map_state: Vec::new(),
-            metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
             empty_bpobj: None,
@@ -173,18 +170,14 @@ impl DslPool {
             0,         // data_start: the C asize space (C allocates from 0 up)
             vdev_size, // asize
         )?;
-        // Reserve the pool's **front unit** (asize 0) permanently: OX's
-        // replica arrays (`[u64; 3]`, `mos_root_off`, `mos_array_offs`) use
-        // offset 0 as the "no replica" sentinel, so the allocator must never
-        // hand asize 0 back out as a live ditto slot — a replica at offset 0
-        // is silently dropped by `arc_write_replicas` (a 2-DVA blkptr where
-        // C's reads `nv_dva == 3`) and its reservation leaks. On this B→A path
-        // the group is freshly all-free, so the first allocation is exactly
-        // the front unit. (A C pool imported on the A→B path may instead leave
-        // unit 0 *free* — the O9 D2 pool did — so `c_root_superblock` performs
-        // the same reservation there once the decoded space map is installed.)
-        let front = group.alloc(1 << ashift).ok_or(Error::NoSpaceLeft)?;
-        debug_assert_eq!(front, 0, "the front unit is the first allocation");
+        // The allocator hands out space from **asize 0 up**, exactly as C does
+        // (C allocates from asize 0 — its first block lands at offset 0). The
+        // replica arrays store offsets +1 (0 in a slot = "no replica"), so a
+        // live replica at asize 0 is distinguishable from the sentinel and
+        // needs no reservation: the earlier front-unit workaround consumed
+        // unit 0 and pushed OX's first real allocation to unit 1, where C
+        // places it at unit 0 — the source of the 1-unit offset. Asize 0 is
+        // now allocable; the first MOS block takes it.
         // The per-metaslab bookkeeping arrays (K9 item 4) are sized to the
         // group's metaslab count — the `metaslab_array` entry count C
         // checks on import.
@@ -1019,11 +1012,16 @@ impl DslPool {
             mos_dirty: false,
             last_mos_root: None,
             dir_used_seed: Some((root_dir, mos_dir)),
-            space_map_objs: alloc::vec![None; ms_count],
+            // The single top (`id` 0) — the one-group case of the per-top
+            // space state (see [`TopSpaceMaps`]).
+            top_space_maps: alloc::vec![TopSpaceMaps {
+                vdev_id: 0,
+                space_map_objs: alloc::vec![None; ms_count],
+                metaslab_array_obj: None,
+                space_map_state: alloc::vec![None; ms_count],
+                metaslab_array_body: None,
+            }],
             log_sm_objs: Vec::new(),
-            metaslab_array_obj: None,
-            space_map_state: alloc::vec![None; ms_count],
-            metaslab_array_body: None,
             data_offs: BTreeMap::new(),
             data_dirty: BTreeSet::new(),
             empty_bpobj: None,
@@ -1268,7 +1266,7 @@ impl DslPool {
             if off != 0 {
                 self.write_plain_block(
                     DNODE_BYTES,
-                    [(0, off), (0, 0), (0, 0)],
+                    [(0, off + 1), (0, 0), (0, 0)],
                     ot::DNODE,
                     0,
                     zero_zb,
@@ -1648,7 +1646,7 @@ impl DslPool {
         let zb = Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0);
         let mut bp = self.write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(0, offset), (0, 0), (0, 0)],
+            [(0, offset + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             zb,
@@ -1679,7 +1677,7 @@ impl DslPool {
         let zb = Zbookmark::from_parts(dsobj, slot, 0, 0);
         let mut bp = self.write_plain_block(
             data.len() as u64,
-            [(0, off), (0, 0), (0, 0)],
+            [(0, off + 1), (0, 0), (0, 0)],
             type_,
             level,
             zb,
@@ -1963,7 +1961,7 @@ impl DslPool {
                 .count() as u64;
             let mut lbp = self.write_plain_block(
                 DNODE_ARRAY_BLK,
-                [(0, off), (0, 0), (0, 0)],
+                [(0, off + 1), (0, 0), (0, 0)],
                 ot::DNODE,
                 0,
                 Zbookmark::from_parts(dsobj, 0, 0, i),
@@ -2016,7 +2014,7 @@ impl DslPool {
             if off != 0 {
                 self.write_plain_block(
                     DNODE_BYTES,
-                    [(0, off), (0, 0), (0, 0)],
+                    [(0, off + 1), (0, 0), (0, 0)],
                     ot::DNODE,
                     0,
                     zero_zb,
@@ -2130,7 +2128,7 @@ impl DslPool {
         };
         let mut root_bp = self.write_plain_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(0, root_off), (0, 0), (0, 0)],
+            [(0, root_off + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
@@ -2195,7 +2193,7 @@ impl DslPool {
         }
         let mut bp = self.write_plain_block(
             ind_size,
-            [(0, off), (0, 0), (0, 0)],
+            [(0, off + 1), (0, 0), (0, 0)],
             ot::DNODE,
             lvl as u8,
             Zbookmark::from_parts(dsobj, 0, lvl, 0),

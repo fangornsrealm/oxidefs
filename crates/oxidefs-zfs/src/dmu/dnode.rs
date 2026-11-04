@@ -98,7 +98,8 @@ use crate::io::zio::ZioExecutor;
 /// replicas, since the bytes are identical) plus the later replicas' DVAs.
 ///
 /// `type_` / `level` are set on every replica's blkptr (C `BP_SET_TYPE` /
-/// `BP_SET_LEVEL`). `dvas` must carry at least one non-zero offset.
+/// `BP_SET_LEVEL`). `dvas` must carry at least one non-zero slot (slots carry
+/// the offset+1 encoding, so a live replica at offset 0 is stored as `1`).
 ///
 /// `compress` is the requested compression (C `os_compress`): a MOS block is
 /// `ZIO_COMPRESS_LZ4` (C `dmu_objset.c:648`, the MOS-branch-only assignment),
@@ -120,6 +121,10 @@ pub(crate) fn arc_write_replicas(
     arc: &ArcCache,
     executor: &impl ZioExecutor,
 ) -> OxideResult<BlkPtr> {
+    // Every non-zero slot is a live replica; slots carry the `+1` offset
+    // encoding (`alloc_block_replicas` / `replica_offsets`), so a replica at
+    // offset 0 is stored as `1` and decoded back to `0` here (C allocates
+    // from asize 0 up — offset 0 is a live slot, not the sentinel).
     let replicas: Vec<(u64, u64)> = dvas.iter().copied().filter(|&(_, o)| o != 0).collect();
     core::debug_assert!(
         !replicas.is_empty(),
@@ -138,7 +143,8 @@ pub(crate) fn arc_write_replicas(
         _ => (lsize as usize, ZioCompress::Off),
     };
     let psize = stored as u64;
-    for (i, &(vdev, off)) in replicas.iter().enumerate() {
+    for (i, &(vdev, off_enc)) in replicas.iter().enumerate() {
+        let off = off_enc - 1; // decode the offset+1 encoding
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = Dva {
             asize: psize,

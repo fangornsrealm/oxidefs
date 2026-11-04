@@ -62,7 +62,9 @@ impl DslPool {
     /// it does not reach the 12.5% savings). Returns the final [`BlkPtr`]
     /// (DVAs in replica order, `asize` = the stored size; C `nv_dva` = the
     /// non-zero replica count).
-    /// `dvas` must carry at least one non-zero offset.
+    /// `dvas` must carry at least one live slot (slots carry the `offset + 1`
+    /// encoding — a live replica at offset 0 is stored as `1`, and only
+    /// `(0, 0)` means "no replica").
     pub(super) fn write_mos_block(
         &mut self,
         size: u64,

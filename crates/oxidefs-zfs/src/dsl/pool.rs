@@ -196,6 +196,81 @@ impl Default for MutateGate {
     }
 }
 
+/// One top-level vdev's import surface, as the A→B C-root open path
+/// consumes it (the per-top data model of the multi-top import, K7-4):
+/// the top's label config fields, exactly as C stamps them per top.
+///
+/// C writes a **per-top** label to each top's legs (C
+/// `vdev_config_generate` with `vd != rvd`), and `zpool add` stamps the
+/// added top's **own** metaslab surface there too (`zdb` on a C
+/// `zpool add` mirror pool: top A owns `metaslab_array` object 133,
+/// top B its own 899 — the "pool-wide array" assumption is wrong):
+/// each top decodes its metaslab group from its own `metaslab_array`
+/// object. A single-top pool is the one-entry list (top `id` 0 —
+/// byte-identical to the pre-K7-4 single-array import).
+#[derive(Debug, Clone, Copy)]
+pub struct TopSpaceImport {
+    /// The top's 0-based pool index (the label's `id`) — the vdev id a
+    /// DVA names this top by (C stamps the top's label `id` into its
+    /// allocated blocks, `metaslab.c:5530`).
+    pub vdev_id: u64,
+    /// The top's allocatable size (the label's `asize`, C
+    /// `vd->vdev_asize`) — the bound of its metaslab group's geometry.
+    pub vdev_size: u64,
+    /// The label's `ashift` (`None` = absent — re-derived from the top's
+    /// space maps' `smp_alloc`, [`crate::dsl::pool::import::resolve_ashift`]).
+    pub ashift_hint: Option<u64>,
+    /// The label's `metaslab_shift` (`None` = absent — a deterministic
+    /// function of `vdev_size`, [`crate::vdev::metaslab_shift_for`]).
+    pub ms_shift_hint: Option<u64>,
+    /// The top's `metaslab_array` object id (`None` = a fresh / all-free
+    /// top — the group is lazy, C `vdev_metaslab_create`). Its entries
+    /// name that top's space-map objects.
+    pub metaslab_array: Option<u64>,
+}
+
+/// One top's import-time space state (K9 item 4, B→A write-back; the
+/// multi-top import): its `metaslab_array` object, the space-map object
+/// per metaslab (C's lazy-open contract: `0` = still all-free), and the
+/// last-written bytes of both (the `sync_space_maps` skip / fixed-point
+/// comparison — C `space_map_sync` never re-writes an unchanged map).
+///
+/// `DslPool` carries one entry per top, in vdev-id order: C's
+/// `metaslab_sync` iterates **every** top's metaslabs, and a top whose
+/// space map is not synced leaves stale free space a later C import
+/// could double-allocate over OX's data (a top B replica freed onto a
+/// top A-only space map is the `lc_mirror_zfs` `Error::Corrupt`).
+#[derive(Debug)]
+pub(super) struct TopSpaceMaps {
+    /// The top's 0-based pool index (the label's `id`) — the vdev id its
+    /// metaslab group owns in the C space allocator.
+    pub vdev_id: u64,
+    /// The space-map object per metaslab (`space_map_objs[m]` = the
+    /// space-map object id for metaslab `m`, `None` = still all-free —
+    /// C's lazy-open contract: entry `0`).
+    pub space_map_objs: Vec<Option<u64>>,
+    /// The `metaslab_array` object itself (C `vd->vdev_ms_array` — the
+    /// `DMU_OT_OBJECT_ARRAY` whose body is the entries).
+    pub metaslab_array_obj: Option<u64>,
+    /// The last-written space-map state per metaslab (`(header bytes,
+    /// entry body)`) — the `sync_space_maps` skip / fixed-point
+    /// comparison (C `space_map_sync` re-syncs the txg until no new
+    /// space is allocated — an unchanged map is never re-written).
+    pub space_map_state: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+    /// The last-written `metaslab_array` body bytes (the padded entry
+    /// words). A stable `sync_space_maps` pass re-writes this body
+    /// through `write_full_blocks` → `sync_dnode_record` → `sync_c_view_in_`
+    /// `place`, which rewrites the packed MOS dnode-array block **in
+    /// place** and changes its checksum; if that is the pass where the
+    /// loop converges (`added`/`wrote` both false) the root's blkptr
+    /// still carries the pre-rewrite checksum and the import fails
+    /// `BadChecksum`. Skipping the write when the body is unchanged
+    /// (C `space_map_sync`'s "an unchanged map is never re-written"
+    /// contract) keeps the last `assemble_mos_root`'s parent checksum
+    /// authoritative.
+    pub metaslab_array_body: Option<Vec<u8>>,
+}
+
 /// One pool's dataset layer (C `dsl_pool_t`).
 ///
 /// The superblock is the single source of durable truth; the `datasets` map
@@ -292,12 +367,12 @@ pub struct DslPool {
     /// differ and whose bonuses C already seeded) — so the seed never rewrites
     /// the wrong records.
     dir_used_seed: Option<(u64, u64)>,
-    /// K9 item 4 (B→A sync write-back): the space-map object per metaslab
-    /// (`space_map_objs[m]` = the space-map object id for metaslab `m`,
-    /// `None` = still all-free — the C lazy-open contract: entry `0`), and
-    /// the `metaslab_array` object itself (C `vd->vdev_ms_array` — the
-    /// `DMU_OT_OBJECT_ARRAY` whose body is the entries).
-    space_map_objs: Vec<Option<u64>>,
+    /// K9 item 4 (B→A sync write-back) + K7-4 (multi-top A→B import): one
+    /// [`TopSpaceMaps`] per top-level vdev, in vdev-id order — C's
+    /// `metaslab_sync` iterates every top's metaslabs (see the struct),
+    /// and a single-top pool is the one-entry case (vdev 0, byte-identical
+    /// to the pre-K7-4 flat fields).
+    top_space_maps: Vec<TopSpaceMaps>,
     /// K9 G3.3 (A→B import): the C **log** space-map objects (the
     /// `com.delphix:log_spacemap` ZAP's non-empty entries) that were replayed
     /// onto this pool's metaslabs at import — pending **neutralization** at
@@ -306,23 +381,6 @@ pub struct DslPool {
     /// `ms_unflushed` array are left in place (C's import invariant demands
     /// both).
     log_sm_objs: Vec<u64>,
-    metaslab_array_obj: Option<u64>,
-    /// K9 item 4: the last-written space-map state per metaslab
-    /// (`(header bytes, entry body)`), the `sync_space_maps` skip / fixed-
-    /// point comparison (C `space_map_sync` re-syncs the txg until no new
-    /// space is allocated — an unchanged map is never re-written).
-    space_map_state: Vec<Option<(Vec<u8>, Vec<u8>)>>,
-    /// K9 G3.2: the last-written `metaslab_array` body bytes (the padded
-    /// entry words). A stable `sync_space_maps` pass re-writes this body
-    /// through `write_full_blocks` → `sync_dnode_record` → `sync_c_view_in_
-    /// place`, which rewrites the packed MOS dnode-array block **in place**
-    /// and changes its checksum; if that is the pass where the loop converges
-    /// (`added`/`wrote` both false) the root's blkptr still carries the pre-
-    /// rewrite checksum and the import fails `BadChecksum`. Skipping the write
-    /// when the body is unchanged (C `space_map_sync`'s "an unchanged map is
-    /// never re-written" contract) keeps the last `assemble_mos_root`'s parent
-    /// checksum authoritative.
-    metaslab_array_body: Option<Vec<u8>>,
     /// K9 G3.1 (A→B write path): the per-dataset data-objset block offsets
     /// recorded at [`Self::open_dataset_objset`] (from the C root), so
     /// [`Self::assemble_data_root`] re-writes them **in place** where C
