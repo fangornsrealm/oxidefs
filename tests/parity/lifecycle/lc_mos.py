@@ -217,16 +217,23 @@ def _walk_level(img, dnode):
             results += _collect_dnode_array(img, cbp, i * (1 << (14 - 9)))
         return results
     if nlvl == 2:
-        # dn_blkptr[0] -> level-1 indirect block -> dnode-array blocks
-        bp = decode_blkptr(dnode, 64)
-        blk = read_block(img, bp)
-        nchild = 1 << (indshift - 9 - SPA_BLKPTRSHIFT)
+        # Every dn_blkptr[i] is a level-1 indirect block (dbuf.c:3422
+        # dbuf_findbp): L1 block i covers level-0 dnode-array blocks
+        # i*2^epbs .. (i+1)*2^epbs - 1, each array block holds 32 dnodes.
+        epbs = indshift - SPA_BLKPTRSHIFT
+        nchild = 1 << epbs
         results = []
-        for i in range(nchild):
-            cbp = decode_blkptr(blk, i * 128)
-            if not bp_is_valid(cbp):
+        for i in range(nblk):
+            l1bp = decode_blkptr(dnode, 64 + i * 128)
+            if not bp_is_valid(l1bp):
                 continue
-            results += _collect_dnode_array(img, cbp, i * (1 << (14 - 9)))
+            l1 = read_block(img, l1bp)
+            base = i * nchild * (1 << (14 - 9))
+            for j in range(nchild):
+                cbp = decode_blkptr(l1, j * 128)
+                if not bp_is_valid(cbp):
+                    continue
+                results += _collect_dnode_array(img, cbp, base + j * (1 << (14 - 9)))
         return results
     raise RuntimeError(f"meta dnode nlvl={nlvl} not handled")
 
