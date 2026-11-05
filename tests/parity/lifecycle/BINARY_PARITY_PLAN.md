@@ -1,9 +1,11 @@
 # Binary Parity Plan — OxideFS `zpool create` vs OpenZFS 2.4.4 (klarasystems fork)
 
-Status: **implementation in progress.** Component 3 Item 2 (front-unit sentinel
-+ offset+1 replica bookkeeping) is done and test-green (1303/0) as of
-2026-11-04; the rest of the components below are pending. Every citation was
-verified against source on 2026-11-03.
+Status: **implementation in progress.** Component 0 (LZ4 + `blk_type`) landed
+2026-11-05 (§1.6, 1303/0, commit `61d454c2`); Component 3 Item 2 (front-unit
+sentinel) done 2026-11-04. The `create_pool` divergence is classified in §1.7
+(2026-11-05): the DSL core is **in parity by count (28 = 28)** and the whole
+remaining delta is ZAP/space-map objects + dnode geometry. Remaining components
+pending. Every citation was verified against source on 2026-11-03.
 
 ## 1. Goal and the allowed-difference contract
 
@@ -376,6 +378,116 @@ yet re-verified: the C-leg byte-parity decode (`lc_mos.py` on a fresh
 `indshift=17` / `nlvl=2` / ids 32–63) stand until a harness re-run on the
 fixed binary confirms which of them this fix closes.
 
+### 1.7 — 2026-11-05: `create_pool` divergence CLASSIFIED — DSL core in parity; the whole 8-object delta is ZAP/space-map + geometry
+
+Component 0 is in the tree; the stepwise harness (`--vdev=single --mode=compare`,
+both legs 128 MiB, both rc=0) was re-decoded with `lc_mos.py`. The first
+data-region divergence is still `create_pool` (94 blocks: 20 label + 85 data),
+and **all 20 steps report the same first divergence** — consistent with a
+single structural root, not a per-step bug. This is *not* a single-field bug;
+it reduces to the seven items below.
+
+**Decoded inventories (128 MiB vdev, `leg_0.img`).**
+
+| | C leg (`zf`) | OX leg (`ox`) |
+|---|---|---|
+| uberblock | `offset=0x21800` `version=5000` `txg=6` | `offset=0x20400` `version=5000` `txg=1` |
+| `ub_rootbp` | lsize=4096 psize=512 comp=15(LZ4) type=11(OBJSET); 3 ditto DVAs (virt 0xd400 / 0x100d400 / 0x400d200) | comp=15 type=11; 3 ditto DVAs (virt 0x0 / 0x800 / 0xa00) |
+| meta-dnode | type=10 nlvl=**2** nblk=**3** indshift=17 maxblkid=8 used=0x3c00 | type=10 nlvl=**1** nblk=**2** indshift=17 maxblkid=1 used=0x8fb0 |
+| live objects | **33**: obj 1 + objs **32–63** (2–31 never allocated) | **41**: obj 1 + objs **2–41** (dense) |
+
+Type multisets — the **DSL core is identical by count (28 = 28)** on both
+legs: OBJ_DIR×1, DSL_DIR×4, DSL_PROPS×4, CHILD_MAP×4, BPOBJ×4, DSL_DATASET×2,
+SNAP_MAP×2, DEADLIST×3, NEXT_CLONES×1, DSL_CLONES×1, SPA_HISTORY×1,
+PACKED_NVLIST×1. Every remaining delta is in the ZAP/space-map class:
+
+| class | C | OX |
+|---|---|---|
+| ZAP_M(196) | 5 | 10 |
+| ZAP_UINT64_M(195) | 0 | 1 |
+| OBJ_ARR(2) | 0 | 1 |
+| SPACE_MAP(8) | 0 | 1 |
+
+Notable C objects: obj 1 = OBJ_DIR (3×16 K LZ4 leaves — the fat pool dir);
+obj 53 = ZAP_M 2×16 K `maxid=1`; obj 60 = SPA_HISTORY 131 K; obj 61 =
+PACKED_NVLIST 16 K.
+
+**The seven-item reduction.**
+
+1. **(a) ZAP-object over-creation** — OX creates 6 more ZAP objects than C
+   (11 vs 5).
+2. **(b) Eager space-map objects** — OX eagerly creates OBJ_ARR + SPACE_MAP;
+   C allocates metaslab arrays and space maps lazily on first flush
+   (`metaslab.c:2907`; `space_map_alloc` uses `DMU_OT_SPACE_MAP`). Both OX
+   objects are Tier-B artifacts C has not yet produced at this txg.
+3. **(c) Object-id assignment** — C 32–63 with 2–31 free vs OX dense 2–41.
+4. **(d) Meta-dnode tree shape** — C nlvl=2/nblk=3 vs OX nlvl=1/nblk=2 (C's
+   3 dnode blocks need a 128 K interior; OX's 2 fit in the root block).
+5. **(e) Object-dnode `indshift`** — C=17 vs OX=12; a one-byte-per-dnode
+   delta.
+6. **(f) ZAP leaf sizing** — C 16 K leaves; OX mostly 4 K.
+7. **(g) Uberblock offset/txg + first-allocation placement** — at `0x400000`
+   C stores a PACKED_NVLIST, OX stores the MOS root block.
+
+**Source facts (both sides).**
+
+C fork (`~/zfs`):
+
+- `zfs_default_ibs = DN_MAX_INDBLKSHIFT = 17` (`dnode.c:83`); `dnode_allocate`
+  does `if (ibs == 0) ibs = zfs_default_ibs` → **every** C object dnode
+  carries `dn_indblkshift = 17`. Bounds `DN_MIN_INDBLKSHIFT=12` /
+  `DN_MAX_INDBLKSHIFT=17`, `DNODES_PER_BLOCK=32` (`dnode.h:63-118`).
+- Object-id allocation is a per-CPU **chunk allocator**
+  (`dmu_object_alloc_impl`, `dmu_object.c`; `dmu_object_alloc_chunk_shift=7`
+  → 128 slots/chunk) with a sparse-L1 hole search
+  (`dnode_next_offset(DNODE_FIND_HOLE, minlvl=2, blkfill=8)`) — the likely
+  mechanism behind C's 32–63 gap (still being traced when the session ended).
+- Object 0 = meta-dnode (`DMU_META_DNODE_OBJECT=0`, `dmu_objset.h:206`);
+  object 1 = pool dir (`DMU_POOL_DIRECTORY_OBJECT=1`, `dmu.h:382`).
+
+OX (`oxidefs-zfs`):
+
+- Object-dnode `indshift` default **12**: `DnodePhys::zeroed()`
+  (`phys.rs:136`); `Dnode::allocate`/`reallocate` (`allocate.rs:17/53`) never
+  set it — the concrete root of (e). The geometry machinery already honors
+  per-dnode shifts elsewhere (`indblksize(phys)` at `allocate.rs:158`,
+  `io.rs:200`, `commit.rs:462`), so the codebase supports non-12 shifts.
+- Meta-dnode builder (`create.rs:1296`): sets `dn_indblkshift=17` explicitly;
+  `dn_nlevels=1` when `n_blocks <= DN_MAX_NBLKPTR(3)` else `dn_nlevels=2`
+  with one 128 K interior — the concrete root of (d).
+
+**Regression risk (why (e) was NOT landed).** The dnode tests pin **4 K
+interiors** for default-shift dnodes: `dnode/tests/commit.rs:45`
+(`dn_used = 33*DBLKSZ + 2*IND_BLOCKSIZE`), `commit.rs:64` (iterates
+`IND_BLOCKPTRS`=32), `dbuf.rs:406` (hole-size assert `IND_BLOCKSIZE`).
+Flipping the default 12→17 regresses those; (e) needs its own focused
+increment **with** those test updates. `zpl_fixture.rs` is fixed
+`include_bytes!` goldens — unaffected by shift changes.
+
+**Decision.** Capture the classification + the next-increment plan instead of
+landing the marginal, regression-risky indshift flip and muddying the clean
+green baseline (1303/0).
+
+**Next increment (in leverage order).**
+
+1. **ZAP-object over-creation (a)** — determine exactly which micro-ZAPs C
+   creates at `zpool create` (2× `snapnames`, `next_clones`, `dd_clones`, +1
+   fork-specific?) vs OX's 11, and make OX's set match C's (Components 1/2
+   overlap; `dsl_dataset.c:1176-1290`, `spa_feature_create_zap_objects`).
+2. **Lazy space-map / OBJ_ARR (b)** — stop OX eagerly creating OBJ_ARR +
+   SPACE_MAP; allocate on first space-map flush like C.
+3. **Object-id numbering (c)** — replicate C's chunk-allocator + sparse-L1 id
+   assignment (Component 1).
+4. **Meta-dnode tree shape (d)** — match C nlvl=2/nblk=3 (Component 3).
+5. **Object-dnode `indshift` 12→17 (e)** — set in `Dnode::allocate` /
+   `reallocate` to `DN_MAX_INDBLKSHIFT`, **with** the 4 K-interior test
+   updates (`commit.rs:45,64`, `dbuf.rs:406`).
+6. **ZAP leaf sizing (f)** — C 16 K leaves; OX 4 K (Component 2).
+
+Verification after any change: `cargo check -p oxidefs-zfs --all-targets`
+clean → `cargo test -p oxidefs-zfs` (1303+/0) → harness re-run → `lc_mos.py`
+decode of both legs to confirm the specific delta closed.
+
 ## 2. Components
 
 ### Component 3 — Geometry & placement (do first)
@@ -566,3 +678,13 @@ sequence depends on block sizes (dnode-array growth cadence).
   `dsl_dataset.c:1188-1189` substitutes `dp_origin_snap`. Root **is** a clone
   of the origin snap; the clone ZAPs are seeded with the **root's** dsobj
   (not the snap's). Oxide's current D5 wiring is correct — don't "fix" it.
+- Do **not** flip the object-dnode `indshift` default 12→17 without updating
+  the 4 K-interior test assertions (`dnode/tests/commit.rs:45,64`,
+  `dbuf.rs:406`) — it regresses the suite (§1.7).
+- The earlier "space-map reservation asymmetry" root cause was a
+  **misattribution**; the real fix was the `mos_copies` restore (§1.6,
+  commit `61d454c2`) — do not re-introduce free-of-live-block workarounds.
+- `zdb` cannot open raw image paths in this environment — decode with
+  `lc_mos.py`/`lc_blocks.py`.
+- The stepwise harness `rm -rf`s `results/stepwise/<vdev>/` at start; the
+  retained step artifacts (first divergence +1) are what to analyze.
