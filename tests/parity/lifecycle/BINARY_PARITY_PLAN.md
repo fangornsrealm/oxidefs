@@ -378,14 +378,23 @@ yet re-verified: the C-leg byte-parity decode (`lc_mos.py` on a fresh
 `indshift=17` / `nlvl=2` / ids 32–63) stand until a harness re-run on the
 fixed binary confirms which of them this fix closes.
 
-### 1.7 — 2026-11-05: `create_pool` divergence CLASSIFIED — DSL core in parity; the whole 8-object delta is ZAP/space-map + geometry
+### 1.7 — 2026-11-05: `create_pool` divergence CLASSIFIED — *REVISED*: DSL core in parity; the ENTIRE object-count delta is SPACE_MAP (8 vs 1)
+
+> **ERRATUM (2026-11-05):** The first version of this section was built on a
+> bug in `lc_mos.py`'s meta-dnode walker: for `dn_nlevels==2` it only
+> followed `dn_blkptr[0]` and read its first 2 children, so the C leg (meta
+> dnode nlvl=2, nblk=3) decoded only objects ≤ 63. The "33 C objects",
+> the class table (ZAP_M 5 vs 10, UINT64_M 0 vs 1, OBJ_ARR 0 vs 1,
+> SPACE_MAP 0 vs 1) and the "C is lazy / OX over-creates ZAPs" narrative in
+> that version were all **artifacts of the bug** and are superseded below.
+> The walker fix + `lc_zap.py` ZAP decoder are committed (`fd2e8164`).
 
 Component 0 is in the tree; the stepwise harness (`--vdev=single --mode=compare`,
-both legs 128 MiB, both rc=0) was re-decoded with `lc_mos.py`. The first
-data-region divergence is still `create_pool` (94 blocks: 20 label + 85 data),
-and **all 20 steps report the same first divergence** — consistent with a
-single structural root, not a per-step bug. This is *not* a single-field bug;
-it reduces to the seven items below.
+both legs 128 MiB, both rc=0) was re-decoded with the fixed `lc_mos.py`
+(+ `lc_zap.py` for ZAP contents). The first data-region divergence is still
+`create_pool` (94 blocks: 20 label + 85 data), and **all 20 steps report the
+same first divergence** — consistent with a single structural root, not a
+per-step bug. This is *not* a single-field bug; it reduces to the items below.
 
 **Decoded inventories (128 MiB vdev, `leg_0.img`).**
 
@@ -394,35 +403,76 @@ it reduces to the seven items below.
 | uberblock | `offset=0x21800` `version=5000` `txg=6` | `offset=0x20400` `version=5000` `txg=1` |
 | `ub_rootbp` | lsize=4096 psize=512 comp=15(LZ4) type=11(OBJSET); 3 ditto DVAs (virt 0xd400 / 0x100d400 / 0x400d200) | comp=15 type=11; 3 ditto DVAs (virt 0x0 / 0x800 / 0xa00) |
 | meta-dnode | type=10 nlvl=**2** nblk=**3** indshift=17 maxblkid=8 used=0x3c00 | type=10 nlvl=**1** nblk=**2** indshift=17 maxblkid=1 used=0x8fb0 |
-| live objects | **33**: obj 1 + objs **32–63** (2–31 never allocated) | **41**: obj 1 + objs **2–41** (dense) |
+| live objects | **48**: obj 1 + objs **32–63** + **128–140** + **256–257** (gaps at 2–31, 64–127, 141–255) | **41**: obj 1 + objs **2–41** (dense) |
 
-Type multisets — the **DSL core is identical by count (28 = 28)** on both
-legs: OBJ_DIR×1, DSL_DIR×4, DSL_PROPS×4, CHILD_MAP×4, BPOBJ×4, DSL_DATASET×2,
-SNAP_MAP×2, DEADLIST×3, NEXT_CLONES×1, DSL_CLONES×1, SPA_HISTORY×1,
-PACKED_NVLIST×1. Every remaining delta is in the ZAP/space-map class:
+**Type multisets — every class is in exact count parity EXCEPT SPACE_MAP.**
 
-| class | C | OX |
-|---|---|---|
-| ZAP_M(196) | 5 | 10 |
-| ZAP_UINT64_M(195) | 0 | 1 |
-| OBJ_ARR(2) | 0 | 1 |
-| SPACE_MAP(8) | 0 | 1 |
+| class | C | OX | delta |
+|---|---|---|---|
+| OBJ_DIR(1) | 1 | 1 | — |
+| DSL_DIR(12) | 4 | 4 | — |
+| DSL_PROPS(15) | 4 | 4 | — |
+| CHILD_MAP(13) | 4 | 4 | — |
+| BPOBJ(5) | 4 | 4 | — |
+| DSL_DATASET(16) | 2 | 2 | — |
+| SNAP_MAP(14) | 2 | 2 | — |
+| DEADLIST(50) | 3 | 3 | — |
+| NEXT_CLONES(37) | 1 | 1 | — |
+| DSL_CLONES(52) | 1 | 1 | — |
+| SPA_HISTORY(29) | 1 | 1 | — |
+| PACKED_NVLIST(3) | 1 | 1 | — |
+| ZAP_M(196) | 10 | 10 | — |
+| ZAP_UINT64_M(195) (ms_unflushed, 128 K) | 1 | 1 | — |
+| OBJ_ARR(2) | 1 | 1 | — |
+| **SPACE_MAP(8)** | **8** (134–140, 256–257; data in 134/139/140/256/257, empty 135/137/138) | **1** (obj 41, with data) | **+7 = the entire 48-vs-41 count gap** |
 
-Notable C objects: obj 1 = OBJ_DIR (3×16 K LZ4 leaves — the fat pool dir);
-obj 53 = ZAP_M 2×16 K `maxid=1`; obj 60 = SPA_HISTORY 131 K; obj 61 =
-PACKED_NVLIST 16 K.
+C leg details: obj 1 = OBJ_DIR (3×16 K LZ4 leaves — the fat pool dir);
+feature ZAPs 51/52/53; **zapified root dataset = obj 54** (ZAP_M, bonus 320);
+**AVZ/vdev_zap_map = 128** with per-vdev ZAPs **129/130/131** (all created,
+**empty — no data block, `used=0`**); OBJ_ARR 132; log_sm_zap 133 (empty);
+ms_unflushed 136. Note C's space-map set spans non-contiguous ids (134–140,
+then 256–257) — consistent with lazy per-flush creation (see root cause).
 
-**The seven-item reduction.**
+**Pool directory (obj 1) — 17 entries, identical names on both legs.**
+Identical scalar values: `creation_version=5000`, `deflate=1`,
+`com.klarasystems:txg_log_time:{minutes,days,months}`, 32 B
+`org.illumos:checksum_salt` (different bytes per leg — allowed). Object
+values differ only by id assignment: `root_dataset` C→32 (a DSL_DIR; the
+zapified root dataset itself is obj 54) vs OX→2 (root ds is obj 15);
+`vdev_zap_map` C→128 vs OX→32; `log_spacemap_zap` C→133 vs OX→33. (Full
+17-entry decode pending the `lc_zap.py` fat-leaf fix; 13 of 17 verified.)
 
-1. **(a) ZAP-object over-creation** — OX creates 6 more ZAP objects than C
-   (11 vs 5).
-2. **(b) Eager space-map objects** — OX eagerly creates OBJ_ARR + SPACE_MAP;
-   C allocates metaslab arrays and space maps lazily on first flush
-   (`metaslab.c:2907`; `space_map_alloc` uses `DMU_OT_SPACE_MAP`). Both OX
-   objects are Tier-B artifacts C has not yet produced at this txg.
-3. **(c) Object-id assignment** — C 32–63 with 2–31 free vs OX dense 2–41.
-4. **(d) Meta-dnode tree shape** — C nlvl=2/nblk=3 vs OX nlvl=1/nblk=2 (C's
-   3 dnode blocks need a 128 K interior; OX's 2 fit in the root block).
+**The 3 per-vdev ZAPs are NOT 3 vdevs.** `vdev_construct_zaps`
+(`vdev.c:3613`, called from `spa_sync_config_object`, `spa.c:10296`,
+unconditionally) creates **leaf + top + root (AVZ_V2)** ZAPs per vdev; a
+single file vdev therefore contributes exactly 3, and both legs have exactly 3.
+
+**Space-map count root cause (the headline delta).** C uses the
+Klaras/Delphix **log-spacemap model** (`spa_log_spacemap.c`):
+space maps are **per-txg-flush log space maps**, lazily allocated (a new
+`sls_sm_obj` only when a metaslab has unflushed data to commit, 128 K,
+`DMU_OTN_UINT64_METADATA` for `ms_unflushed`) → 8 maps at this txg, some
+still empty. This is NOT one-per-metaslab: for 128 MiB, C's metaslab sizing
+(`vdev_metaslab_set_size`: min 16 / max 200, `default_ms_shift=29`,
+`max_ms_shift=34`) yields 16 metaslabs of 8 MiB. OX has no dedicated
+space-map/metaslab-on-disk module — it writes a **single whole-vdev space
+map** (obj 41, `word[2]=839680` ≈ whole vdev) via the generic object path;
+the write site is not yet located (search by dnode type 8 / 320-byte bonus
+writer in `dsl/pool/create.rs` / `metaslab/`).
+
+**The remaining deltas (revised).**
+
+1. **(a) SPACE_MAP count 8 vs 1** — C's lazy log-spacemap flushes vs OX's
+   single eager map. *Headline; largest item.``
+2. **(b) Object-id assignment** — C gapped 1, 32–63, 128–140, 256–257
+   (chunk allocator boundaries 0–127 / 128–255 / 256–383, consistent with
+   `dmu_object_alloc_chunk_shift=7`) vs OX dense 2–41.
+3. **(c) ZAP materialization** — C leaves AVZ/vdev/log-sm ZAPs **with no
+   data block** at create (empty `used=0`); OX eagerly writes 4 K micro
+   leaves (OX AVZ 32 has 3 entries `22→34, 23→35, 24→36`; vdev top ZAP 35
+   has `ms_unflushed_phys_txgs→37`). Target: materialize on first mutation.
+4. **(d) Meta-dnode tree shape** — C nlvl=2/nblk=3 vs OX nlvl=1/nblk=2
+   (driven by max object id: 257 needs the L1; 41 fits in the root block).
 5. **(e) Object-dnode `indshift`** — C=17 vs OX=12; a one-byte-per-dnode
    delta.
 6. **(f) ZAP leaf sizing** — C 16 K leaves; OX mostly 4 K.
@@ -468,21 +518,42 @@ increment **with** those test updates. `zpl_fixture.rs` is fixed
 landing the marginal, regression-risky indshift flip and muddying the clean
 green baseline (1303/0).
 
-**Next increment (in leverage order).**
+**Next increment (in leverage order, REVISED).**
 
-1. **ZAP-object over-creation (a)** — determine exactly which micro-ZAPs C
-   creates at `zpool create` (2× `snapnames`, `next_clones`, `dd_clones`, +1
-   fork-specific?) vs OX's 11, and make OX's set match C's (Components 1/2
-   overlap; `dsl_dataset.c:1176-1290`, `spa_feature_create_zap_objects`).
-2. **Lazy space-map / OBJ_ARR (b)** — stop OX eagerly creating OBJ_ARR +
-   SPACE_MAP; allocate on first space-map flush like C.
-3. **Object-id numbering (c)** — replicate C's chunk-allocator + sparse-L1 id
-   assignment (Component 1).
-4. **Meta-dnode tree shape (d)** — match C nlvl=2/nblk=3 (Component 3).
+1. **SPACE_MAP count 8 vs 1 (a)** — locate OX's single space-map write site
+   (type-8 object, 320-byte bonus; search by dnode type in `dsl/pool/create.rs`
+   meta-dnode builder / `metaslab/` — OX has no `space_map`/`metaslab`
+   symbol), then adopt C's log-spacemap model: per-flush lazily-allocated
+   128 K maps, matching C's data/empty pattern (5 with data, 3 empty at
+   create). `spa_log_spacemap.c` + `metaslab_update_ondisk_flush_data`
+   (`metaslab.c:6343`) are the C references.
+2. **ZAP materialization timing (c)** — make OX leave AVZ/vdev/log-sm ZAPs
+   with **no data block** at create (C behavior) instead of eagerly writing
+   4 K empty micros; materialize on first mutation. AVZ/vdev/link-ZAP code
+   paths in `vdev.c:3613` / `spa.c:10296` for the C reference behavior.
+3. **Object-id assignment (b)** — replicate C's gapped sequence
+   (1, 32–63, 128–140, 256–257) via the same chunk allocator
+   (`dmu_object_alloc_impl`, `dmu_object_alloc_chunk_shift=7`) — allocation
+   order must match so ids land in the same chunks (Component 1).
+4. **Meta-dnode tree shape (d)** — matches C nlvl=2/nblk=3 automatically once
+   max object id ≥ 1024-dnode-array granularity is driven by (b)
+   (Component 3). Do not hand-tune; it is a consequence of the id range.
 5. **Object-dnode `indshift` 12→17 (e)** — set in `Dnode::allocate` /
    `reallocate` to `DN_MAX_INDBLKSHIFT`, **with** the 4 K-interior test
-   updates (`commit.rs:45,64`, `dbuf.rs:406`).
+   updates (`dnode/tests/commit.rs:45,64`, `dbuf.rs:406`).
 6. **ZAP leaf sizing (f)** — C 16 K leaves; OX 4 K (Component 2).
+7. **Uberblock offset/txg + placement (g)** — lowest leverage; revisit after
+   the structural items land.
+
+**Tooling caveats (carry forward).**
+
+- Always re-verify inventories with the fixed `lc_mos.py` (post `fd2e8164`);
+  the pre-fix "33-object C" counts anywhere else in this plan are stale.
+- `lc_zap.py` **micro decode is reliable; fat-leaf decode is known-buggy**
+  (pool-dir leaf 2 shows only 4 of 8 entries, one uint value garbled) — do
+  not trust fat ZAP content until fixed.
+- The zapified **root dataset is a separate ZAP_M object** (C=54, OX=15)
+  distinct from the `root_dataset` pool-dir entry (a DSL_DIR: C=32, OX=2).
 
 Verification after any change: `cargo check -p oxidefs-zfs --all-targets`
 clean → `cargo test -p oxidefs-zfs` (1303+/0) → harness re-run → `lc_mos.py`
