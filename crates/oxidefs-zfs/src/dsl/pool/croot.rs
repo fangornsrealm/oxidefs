@@ -517,6 +517,21 @@ pub(super) fn c_root_superblock(
     sb.c_views = c_views;
     sb.objsets.insert(MOS_OBJSET_ID, rec);
     sb.next_objset_id = next_objset_id;
+    // The pool's ditto shape (C `os_copies = spa_max_replication(spa)`): a
+    // C-model pool writes every MOS block with as many DVAs as its replica
+    // count, so the root's non-empty DVA count is the durable `mos_copies`
+    // (3 = ditto, 1 = single). `DmuSuperblock::new` defaults it to 1, and
+    // leaving it there would re-write MOS blocks the *wrong* way on the A
+    // side — `write_compression` (the MOS compresses iff `mos_copies > 1`)
+    // would fall back to `Off` and `alloc_block_replicas` to a single
+    // replica. Re-writing a compressed triplicated block (e.g. the space-map
+    // body) would then take `sync_block`'s growth branch: allocate one full
+    // logical-size replica while freeing the small compressed reservations
+    // (a +128 KiB − 3×4 KiB reservation-accounting leak — the
+    // `a_to_b_write_path_frees_and_destroys_a_dataset` failure). Restoring
+    // the ditto shape makes the re-write in-place (compressed, over the old
+    // replicas) and charge-balanced. `set_mos_copies` clamps to `1..=3`.
+    sb.set_mos_copies(root.blk_dva.iter().filter(|d| !d.is_empty()).count() as u8);
 
     // Seed the C space allocator from the pool's space maps (K9 Work Item D /
     // item 3, A→B import): decode **each top's** metaslab group from its own

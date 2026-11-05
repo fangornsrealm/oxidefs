@@ -676,11 +676,6 @@ impl Zap {
         io: &ZapIo<E>,
     ) -> OxideResult<Self> {
         let mut os = Objset::open(sb, io.arc, os_id, io.txg, io.executor)?;
-        // The ZAP's block size is a *per-object* property (the dnode's
-        // `dn_datablkszsec << 9`; C `zap_fat.c`: `zap_block_shift =
-        // highbit64(db_size) - 1`), not the objset's default — a C pool's MOS
-        // pool dir is a 16 KiB fat ZAP living in a 4 KiB objset, and reading
-        // the default here misplaces the embedded pointer table.
         let blocksize = match os.object_blocksize(zap_obj) {
             Some(b) => b,
             None => os.blocksize(),
@@ -796,7 +791,8 @@ impl Zap {
     ) -> OxideResult<()> {
         self.check_name(name)?;
         let block0 = io.read(&mut self.os, self.obj, 0)?;
-        match Self::shape_of(&block0)? {
+        let shape = Self::shape_of(&block0)?;
+        match shape {
             Shape::Micro => self.micro_update(io, &block0, name, value),
             Shape::Fat => self.fat_add_str(io, name, value, false),
         }

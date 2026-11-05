@@ -120,6 +120,14 @@ pub(crate) fn arc_write_replicas(
     txg: Txg,
     arc: &ArcCache,
     executor: &impl ZioExecutor,
+    // C `DVA_SET_ASIZE` (metaslab.c:5459) — the DVA's `asize` is the block's
+    // *allocation* size: `vdev_psize_to_asize` = `P2ROUNDUP(psize, 2^ashift)`
+    // (`vdev_default_asize`), set at allocation and **persisted across in-place
+    // rewrites** (only `psize` moves). The free path and the in-place budget
+    // read it back, so a shrink-in-place cannot under-free the reservation.
+    // `reserved_bytes(stored)` for a fresh allocation, or the persisted
+    // `prev.blk_dva[0].asize` for an in-place rewrite (the caller decides).
+    asize: u64,
 ) -> OxideResult<BlkPtr> {
     // Every non-zero slot is a live replica; slots carry the `+1` offset
     // encoding (`alloc_block_replicas` / `replica_offsets`), so a replica at
@@ -147,7 +155,7 @@ pub(crate) fn arc_write_replicas(
         let off = off_enc - 1; // decode the offset+1 encoding
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = Dva {
-            asize: psize,
+            asize,
             vdev,
             offset: off,
             gang: false,

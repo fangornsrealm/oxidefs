@@ -75,6 +75,11 @@ impl DslPool {
         data: &[u8],
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
+        // C `DVA_SET_ASIZE` (metaslab.c:5459) = the reservation:
+        // `reserved_bytes(stored)`, where `stored` is the LZ4-compressed size
+        // (or `size` under the 12.5% fallback) — the same resolution
+        // `arc_write_replicas` applies at write time.
+        let stored = lz4_stored_size(data).unwrap_or(size as usize) as u64;
         arc_write_replicas(
             zb,
             size,
@@ -86,6 +91,7 @@ impl DslPool {
             txg,
             &self.arc,
             &self.exec,
+            self.sb.reserved_bytes(stored),
         )
     }
 
@@ -105,6 +111,8 @@ impl DslPool {
         data: &[u8],
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
+        // C `DVA_SET_ASIZE` = the reservation: `reserved_bytes(stored)`. Stored
+        // uncompressed here, so `stored == size`.
         arc_write_replicas(
             zb,
             size,
@@ -116,6 +124,7 @@ impl DslPool {
             txg,
             &self.arc,
             &self.exec,
+            self.sb.reserved_bytes(size),
         )
     }
 

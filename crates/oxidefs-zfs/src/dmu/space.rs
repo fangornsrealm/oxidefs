@@ -405,16 +405,10 @@ impl SpaSpace {
             .iter()
             .find(|&&(id, _)| id == vdev)
             .map(|(_, g)| g)
-            .ok_or_else(|| {
-                Error::Corrupt
-            })?;
+            .ok_or_else(|| Error::Corrupt)?;
         match group.free(offset, size) {
-            Ok(()) => {
-                Ok(())
-            }
-            Err(e) => {
-                Err(e)
-            }
+            Ok(()) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 }

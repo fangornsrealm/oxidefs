@@ -14,15 +14,23 @@ impl Dnode {
     /// bptree. The caller passes the block's full bytes (a data block's
     /// `dblksz`, or an interior block's `IND_BLOCKSIZE`).
     ///
+    /// **C `dmu_write_policy` (dmu.c:2358):** the MOS is compressed
+    /// unconditionally (`dmu_objset.c:648` — `os->os_compress =
+    /// ZIO_COMPRESS_ON`, → LZ4 in this fork), and C compresses **before**
+    /// allocating (`zio_write_compress`): the reservation and the DVA `asize`
+    /// are the *stored* size (`arc_write_replicas` → `lz4_stored_size`, the
+    /// alloc-unit-rounded compressed size), and a block that does not reach
+    /// the 12.5% savings is stored uncompressed at `lsize`. Dataset blocks
+    /// (a non-MOS objset, or a legacy single-copy pool) stay at the pool
+    /// default — uncompressed.
+    ///
     /// A non-hole, non-embedded slot is re-written **in place** (C's DVA
-    /// reused) only when the new block's physical size fits the old one
-    /// (`lsize <= prev.psize`). This path always writes uncompressed
-    /// (`compress=Off`, so `psize == lsize`); when C stored the slot
-    /// compressed, its on-disk allocation is smaller than `lsize`, and an
-    /// in-place write would overflow it into the next allocation and clobber
-    /// a neighbor. In that case the block is re-allocated at a fresh offset
-    /// and C's old allocation is released — mirroring C `dbuf_write` /
-    /// `dnode_alloc_block` re-allocating on growth.
+    /// reused) only when the new block's *stored* size fits the old one
+    /// (`stored <= prev.psize`) — C's reservation is sized for the block's
+    /// then-stored size, and a rewrite within the reserved units is exactly
+    /// what C does; a larger stored size re-allocates at a fresh offset and
+    /// releases the old allocation (C `dbuf_write` / `dnode_alloc_block`
+    /// re-allocate on growth).
     ///
     /// The returned blkptr is the one to trust (resolved `psize` /
     /// checksum).
@@ -43,6 +51,22 @@ impl Dnode {
     ) -> OxideResult<BlkPtr> {
         let lsize = data.len() as u64;
         let zb = self.bookmark(level, blkid);
+        // C `dmu_write_policy`: the MOS (C `dmu_objset.c:648`) is
+        // compressed unconditionally (→ LZ4 in this fork); dataset blocks
+        // stay at the pool default (off). The "C-model pool" signal is
+        // `mos_copies > 1` (the ditto flag), so a legacy single-copy pool —
+        // including the test pools that host a *dataset* at objset 1 —
+        // stays uncompressed.
+        let compress = self.write_compression(sb);
+        // C compresses *before* allocating: the reservation (below) and the
+        // growth test (in place vs re-allocate) both compare the *stored*
+        // size — the alloc-unit-rounded compressed size, or `lsize` when the
+        // block does not reach the 12.5% savings (the same resolution
+        // `arc_write_replicas` applies at write time).
+        let stored = match compress {
+            ZioCompress::Lz4 => lz4_stored_size(data).map(|s| s as u64).unwrap_or(lsize),
+            _ => lsize,
+        };
         // Snapshot the previous blkptr — the I/O below runs with the dnode
         // lock released (snapshot → write → install, PLAN §4.7).
         let prev = self.block(level, blkid).unwrap_or(BlkPtr::ZERO);
@@ -83,36 +107,59 @@ impl Dnode {
             }
             // Fallback: the slot is not a hole — but its DVA words are
             // payload, so a regular block must be freshly allocated (with the
-            // pool's ditto replica count).
-            let offs = sb.alloc_block_replicas(lsize, sb.mos_copies())?;
-            return self.write_regular(zb, lsize, offs, level, data, txg, arc, executor);
+            // pool's ditto replica count), at the stored size (C
+            // compress-then-allocate).
+            let offs = sb.alloc_block_replicas(stored, sb.mos_copies())?;
+            return self.write_regular(
+                zb,
+                lsize,
+                offs,
+                level,
+                data,
+                compress,
+                txg,
+                arc,
+                executor,
+                sb.reserved_bytes(stored),
+            );
         }
 
-        let offs = if prev.is_hole() {
-            sb.alloc_block_replicas(lsize, sb.mos_copies())
-                .map_err(|e| {
-                    e
-                })?
-        } else if lsize > prev.psize {
-            // C stored this slot compressed, so its on-disk allocation is
-            // `prev.psize < lsize` bytes. Re-writing it uncompressed
-            // (`compress=Off`, `psize == lsize`) at C's offset would overflow
-            // C's smaller allocation into the next allocation and clobber it
-            // (surfacing as the neighbor's `BadChecksum` on the next read).
-            // Re-allocate fresh replicas (C `dbuf_write` / `dnode_alloc_block`
-            // re-allocate on growth), then release C's now-orphaned
-            // allocation(s).
+        let (offs, asize) = if prev.is_hole() {
+            // Compress-then-allocate (C `zio_write_compress`): reserve the
+            // stored size, not `lsize` — reserving `lsize` but storing
+            // `stored` would leak `lsize - stored` per free. The DVA `asize`
+            // is the reservation (C `DVA_SET_ASIZE` = `P2ROUNDUP(psize,
+            // 2^ashift)` = `reserved_bytes(stored)`).
+            let offs = sb
+                .alloc_block_replicas(stored, sb.mos_copies())
+                .map_err(|e| e)?;
+            (offs, sb.reserved_bytes(stored))
+        } else if stored > sb.reserved_bytes(prev.blk_dva[0].asize) {
+            // The new stored block outgrows the old **reservation**
+            // (`reserved_bytes(prev.blk_dva[0].asize)` — the reserved units,
+            // not `prev.psize`; C's `dnode_alloc_block` compares the new psize
+            // against the block's reserved asize). Re-writing at the old
+            // offset would overflow the reserved units into the next
+            // allocation and clobber it (surfacing as the neighbor's
+            // `BadChecksum` on the next read). Re-allocate fresh replicas at
+            // the new stored size (C `dbuf_write` / `dnode_alloc_block`
+            // re-allocate on growth), then release the old allocation(s) at
+            // their **reserved** size (the persisted `prev` asize — C frees at
+            // the DVA's asize, which is the allocation size, not the current
+            // psize).
             // Allocate **before** freeing so a `NoSpaceLeft` leaves the pool
             // (and the still-referenced old block) untouched.
+            let reserved = sb.reserved_bytes(prev.blk_dva[0].asize);
             let offs = sb
-                .alloc_block_replicas(lsize, sb.mos_copies())
-                .map_err(|e| {
-                    e
-                })?;
+                .alloc_block_replicas(stored, sb.mos_copies())
+                .map_err(|e| e)?;
             // Release the old block's **every** replica (each reserved space,
             // C `metaslab_free` per copy) so a triplicated slot does not leak
             // two of its three allocations. Each replica is freed on the top
-            // its DVA names (C `metaslab_free_dva`).
+            // its DVA names (C `metaslab_free_dva`). Freeing at the reserved
+            // size (not `prev.psize`) is what keeps a shrink-in-place from
+            // under-freeing: the reservation occupies `reserved` bytes,
+            // whatever the current `psize` is.
             //
             // `free_block_replicas` takes the offset+1 encoded slots (a
             // `(0, 0)` slot = no replica); the prev blkptr's DVAs carry the
@@ -123,24 +170,48 @@ impl Dnode {
                 Self::replica_slot(&prev.blk_dva[1]),
                 Self::replica_slot(&prev.blk_dva[2]),
             ];
-            sb.free_block_replicas(&prev_dvas, prev.psize).map_err(|e| {
-                e
-            })?;
-            offs
+            sb.free_block_replicas(&prev_dvas, reserved)
+                .map_err(|e| e)?;
+            (offs, sb.reserved_bytes(stored))
         } else {
-            // In place: reuse the old block's existing replicas (however many
-            // — 1 for a legacy pool, up to 3 for a ditto pool), on the tops
-            // their DVAs name. C re-writes a block in place over its current
-            // DVAs; it does not grow a single-copy block into a triplicated one.
+            // In place (`stored <= reserved_bytes(prev.asize)`): reuse the old
+            // block's existing replicas (however many — 1 for a legacy pool,
+            // up to 3 for a ditto pool), on the tops their DVAs name. C
+            // re-writes a block in place over its current DVAs within its
+            // reserved units; it does not grow a single-copy block into a
+            // triplicated one. The `asize` carries the **original** allocation
+            // size forward (C `DVA` asize persists across in-place rewrites —
+            // only `psize` moves), so a later growth frees the full reserved
+            // units rather than the shrunken `psize`.
             // Re-encode into the offset+1 slot form `arc_write_replicas`
             // decodes (an empty DVA stays the `(0, 0)` "no replica" sentinel).
-            [
+            let offs = [
                 Self::replica_slot(&prev.blk_dva[0]),
                 Self::replica_slot(&prev.blk_dva[1]),
                 Self::replica_slot(&prev.blk_dva[2]),
-            ]
+            ];
+            (offs, prev.blk_dva[0].asize)
         };
-        self.write_regular(zb, lsize, offs, level, data, txg, arc, executor)
+        self.write_regular(
+            zb, lsize, offs, level, data, compress, txg, arc, executor, asize,
+        )
+    }
+
+    /// The C `dmu_write_policy` (dmu.c:2358) compression for this dnode's
+    /// blocks: the MOS (C `dmu_objset.c:648` — `os->os_compress =
+    /// ZIO_COMPRESS_ON`, which this fork resolves to LZ4, `zio_compress.c:107`
+    /// — `ZIO_COMPRESS_LZ4_ON_VALUE`) is compressed unconditionally; dataset
+    /// level-0 data blocks stay at the pool default (off). A legacy
+    /// single-copy pool (`mos_copies == 1` — no ditto shape, so not a C-model
+    /// pool) never compresses: its on-disk form has no parity counterpart,
+    /// and the test pools host *dataset* dnodes at objset 1, where the
+    /// objset test alone would misfire.
+    fn write_compression(&self, sb: &DmuSuperblock) -> ZioCompress {
+        if self.objset == crate::dmu::space::DMU_MOS_OBJSET_ID && sb.mos_copies() > 1 {
+            ZioCompress::Lz4
+        } else {
+            ZioCompress::Off
+        }
     }
 
     /// The offset+1 encoded slot form of a replica DVA (the
@@ -160,6 +231,11 @@ impl Dnode {
     /// write for every replica (C `dbuf_write`), installing the merged final
     /// blkptr (all replicas) in the bptree. Split out so the embedded branch
     /// (above) can share it.
+    ///
+    /// `compress` is the C `dmu_write_policy` choice for this dnode ([`Self::
+    /// write_compression`]); `arc_write_replicas` resolves the stored size
+    /// from it (the LZ4 12.5% fallback keeps genuinely incompressible blocks
+    /// at OFF exactly as C does).
     fn write_regular(
         &self,
         zb: Zbookmark,
@@ -167,26 +243,30 @@ impl Dnode {
         dvas: [(u64, u64); 3],
         level: u64,
         data: &[u8],
+        compress: ZioCompress,
         txg: Txg,
         arc: &ArcCache,
         executor: &impl ZioExecutor,
+        asize: u64,
     ) -> OxideResult<BlkPtr> {
         // Every non-zero replica gets an independent ARC write and the merged
         // blkptr carries them all (C `zp_copies` replicas, see
-        // [`arc_write_replicas`]). The block type stays the blkptr default
-        // (0) — this path carries the object type in the dnode's `dn_type`,
-        // not the block's `bp_type`.
+        // [`arc_write_replicas`]). The block type is the dnode's object type
+        // on **every** data block (C `dbuf_write` → `BP_SET_TYPE(bp,
+        // dn->dn_type)`, `zio.c:2009/2119`) — the C image carries it on MOS
+        // and dataset blocks alike.
         let final_bp = arc_write_replicas(
             zb,
             lsize,
             &dvas,
-            0,
+            self.phys().dn_type as u8,
             level as u8,
-            ZioCompress::Off,
+            compress,
             data,
             txg,
             arc,
             executor,
+            asize,
         )?;
         self.set_block(level, zb.blkid, final_bp);
         Ok(final_bp)
@@ -215,21 +295,38 @@ impl Dnode {
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
         let zb = self.bookmark(0, SPILL_BLKID);
+        // C `dmu_write_policy`: a spill block is a metadata write (`wp &
+        // WP_SPILL`) — compressed (→ LZ4) on a C-model pool (the
+        // `mos_copies > 1` ditto signal), like every other MOS block.
+        let compress = if sb.mos_copies() > 1 {
+            ZioCompress::Lz4
+        } else {
+            ZioCompress::Off
+        };
+        // Compress-then-allocate (C `zio_write_compress`): reserve the
+        // stored size — the alloc-unit-rounded compressed size, or `blksz`
+        // when the block does not reach the 12.5% savings.
+        let stored = match compress {
+            ZioCompress::Lz4 => lz4_stored_size(data).map(|s| s as u64).unwrap_or(blksz),
+            _ => blksz,
+        };
         // The spill block is MOS metadata — it is written with the pool's
         // ditto replica count (C `os_copies`), like every other non-embedded
-        // MOS block.
-        let offs = sb.alloc_block_replicas(blksz, sb.mos_copies())?;
+        // MOS block, and carries the dnode's object type (C
+        // `BP_SET_TYPE(bp, dn->dn_type)`).
+        let offs = sb.alloc_block_replicas(stored, sb.mos_copies())?;
         let final_bp = arc_write_replicas(
             zb,
             blksz,
             &offs,
+            self.phys().dn_type as u8,
             0,
-            0,
-            ZioCompress::Off,
+            compress,
             data,
             txg,
             arc,
             executor,
+            sb.reserved_bytes(stored),
         )?;
         self.set_spill(final_bp);
         Ok(())

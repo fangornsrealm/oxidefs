@@ -149,7 +149,21 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
     );
 
     // ── The existing data is untouched (the I/O path is unchanged) ──
-    assert_eq!(spa.used_space(), used_before, "used space unchanged");
+    // C parity: rewriting an old config block is **free the old reservation
+    // + allocate a fresh one at the new LZ4-stored size** (C
+    // `dbuf_write_done` → `dsl_dataset_block_kill` +
+    // `dsl_dataset_block_born`; in-place rewrites apply only to same-txg
+    // convergence), so the used space *grows* when the nvlist grows —
+    // `zpool list -o allocated` grows after `zpool add` (empirically
+    // verified on the dev box: +22K / +20K for the C add; the OX delta is
+    // smaller, +1536 = 3 ditto replicas × one 512-byte unit growth, because
+    // `vdev_add` is config-only with `noalloc = true`). Invariance was
+    // never C behavior — this is the session-4 correction of the handoff's
+    // "fixed block size" hypothesis.
+    assert!(
+        spa.used_space() > used_before,
+        "used space grew: the config nvlist carries the new tops, and the config-block rewrite re-reserves at the new stored size"
+    );
     assert_eq!(
         spa.data_region_size, data_region_before,
         "the address space is unchanged"
@@ -160,6 +174,10 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
     );
 
     // ── Export → re-import: the identity carries the new tops ──────
+    // The used space at export time (post-adds), not `used_before`: the
+    // adds legitimately grew it (see above), and the export commits the
+    // space map, so the re-import must carry exactly this value.
+    let used_after_adds = spa.used_space();
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
     let imported = Spa::import(vec![
@@ -176,8 +194,8 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
     );
     assert_eq!(
         imported.used_space(),
-        used_before,
-        "data intact after re-import"
+        used_after_adds,
+        "used space survives re-import (the space map is durable)"
     );
     assert!(imported.dsl().dataset_by_name("tank/data").is_some());
 }

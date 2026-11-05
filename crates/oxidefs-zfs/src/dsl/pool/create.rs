@@ -1230,6 +1230,23 @@ impl DslPool {
             }
         }
 
+        // A dnode-array block may have been re-allocated to a fresh offset
+        // this pass (LZ4 shrank/grew the stored block past the prior
+        // reservation — the `Some(m) =>` re-alloc branch above). Objects that
+        // were *already* C-views (packed in a prior sync) keep their registry
+        // slot and index, but their `c_views` entry still names the block's
+        // **old — now freed —** blkptr. Refresh every C-view slot packed in a
+        // block to the block's current blkptr so a later in-place C-view write
+        // (a re-patched slot, the 16 KiB array block rewritten through the
+        // ARC) lands on the live block, not a stale offset that the allocator
+        // has since re-handed out (a free then clobbers a re-purposed
+        // allocation — `Corrupt` on the next `Objset::open`). `cow_homes`
+        // records are untouched: `cow_c_view` drops their `c_views` entry, so
+        // this only refreshes live C-views, never a COW'd raw home.
+        for (i, bp) in level0.iter().enumerate() {
+            self.sb.refresh_c_view_block(MOS_OBJSET_ID, i as u64, *bp);
+        }
+
         // Converge the RAW records to the array slots (the registry now names
         // the durable slot, and `c_views` names it for the ARC), then free the
         // working copies. Convergence first: a later write to the record takes

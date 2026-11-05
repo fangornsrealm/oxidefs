@@ -295,13 +295,9 @@ impl Objset {
         };
 
         // Reserve the block slot (C `dnode_alloc_block`), then make it durable.
-        dn.alloc_block(0, blkid).map_err(|e| {
-            e
-        })?;
+        dn.alloc_block(0, blkid).map_err(|e| e)?;
         dn.sync_block(0, blkid, &data, &mut self.sb, arc, txg, executor)
-            .map_err(|e| {
-                e
-            })?;
+            .map_err(|e| e)?;
 
         // The dirty set (the C `dn_dirty_records`): the data block, and its
         // full ancestor chain (the interior blocks a two-level tree has, and
@@ -312,9 +308,7 @@ impl Objset {
             dirty.insert(anc);
         }
         dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)
-            .map_err(|e| {
-                e
-            })?;
+            .map_err(|e| e)?;
 
         // Capture the dnode record, and refresh `used`, so the durable record
         // reflects the write.
@@ -323,9 +317,8 @@ impl Objset {
         self.refresh_used();
 
         // The dnode record, then the superblock (crash-consistent order).
-        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor).map_err(|e| {
-            e
-        })?;
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
+            .map_err(|e| e)?;
         Ok(())
     }
 

@@ -187,6 +187,195 @@ Oxide current state (verified):
   `lifecycle_stepwise.sh` (`--vdev=… --mode=compare`, `lc_compare_step`
   L242ff).
 
+### 1.4 — 2026-11-05: fresh `leg_0.img` inventory + the LZ4/`blk_type` root cause
+
+Re-decoded both step-`01_create_pool` legs with `lc_mos.py` (the verified
+MOS-tree decoder; its `COMP_NAMES` now maps the fork's real `enum zio_compress`
+and prints `comp=N(NAME)` + the data-block `type` field). This supersedes the
+`scratch_probe` (txg 539) anchors above for the *current* fresh image.
+
+**Fork `enum zio_compress`** (`include/sys/zio_compress.h:41`; the 7-bit
+`blk_prop` field at bits 32–38, `SPA_COMPRESSBITS=7`): `0=INHERIT 1=ON 2=OFF
+3=LZJB 4=EMPTY 5..13=GZIP_1..9 14=ZLE 15=LZ4 16=ZSTD`. **LZ4 = 15** (the fork
+reorders vs upstream, where LZ4 = 4); **OFF = 2**.
+
+**Fresh `leg_0.img` side-by-side (128 MiB single vdev):**
+
+| | C (`zf/`) | OX (`ox/`) |
+|---|---|---|
+| best uberblock | `0x21800` (ring slot 6) | `0x20400` (ring slot 1) |
+| version / txg | 5000 / **txg 6** | 5000 / **txg 1** |
+| `ub_rootbp` | lsize 4096, psize 512, **comp=15 (LZ4)**, type=11 (OBJSET) | same comp/type, psize 512 |
+| root placement | virt **0xa400** / 0x100a400 / 0x400ba00 | virt **0x0** / 0x3200 / 0x3400 |
+| meta-dnode (obj 0) | type=10 **nlvl=2 nblk=3** indshift=17 | type=10 **nlvl=1 nblk=2** indshift=17 |
+| MOS live objects | **33** (obj 1 + objs 32–63) | **41** (objs 1–41) |
+| pool dir (obj 1) | **fat ZAP**: 3 LZ4 leaves @ 0x403800/403a00/404e00, `type`=1 | 3 × 16K blocks, **comp=OFF, `type`=0** |
+
+**🔴 ROOT CAUSE of the LZ4 / byte-parity gap (new; more fundamental than any
+§2 component): OX does not compress its MOS data blocks and does not set
+`blk_type`.**
+
+- Every C MOS **data** block (pool-dir leaves, ZAP blocks, `SPA_HISTORY`,
+  config/`PACKED_NVLIST`, dnode-arrays, objset root) is stored **`comp=15`
+  (LZ4)** with `psize < lsize`, and its `blk_prop` **`type` field = the object's
+  type** (pool dir = 1, ZAP = 196 / 0xC4, `PACKED_NVLIST` = 3,
+  `SPA_HISTORY` = 29, dnode-array / indirect = 10). This is **by
+  construction**: the meta-objset branch sets
+  `os->os_compress = ZIO_COMPRESS_ON` (`dmu_objset.c:648`), which in this fork
+  resolves to LZ4 (`ZIO_COMPRESS_LZ4_ON_VALUE = ZIO_COMPRESS_LZ4`), and every
+  blkptr carries `b_type = dn_type`. The MOS is **unconditionally** LZ4 — it
+  does not depend on the pool default.
+- Every OX MOS **data** block (pool dir, childmaps, props, snapmaps, clones,
+  deadlists, `PACKED_NVLIST`, `SPA_HISTORY`) is stored **`comp=2` (OFF)** with
+  `psize == lsize` and **`type = 0` (DMU_OT_NONE)**. Only the *structural*
+  blocks OX writes through `write_mos_block` (dnode-arrays / indirects / objset
+  root) come out LZ4 + typed; the ZAP / data-block writes take the uncompressed
+  path and come out OFF + untyped.
+
+**Code locations (the "OFF + type 0" path):**
+- `dsl/pool/records.rs:98 write_plain_block` — `arc_write_replicas(…, ZioCompress::Off)`;
+  the MOS data blocks (pool dir / childmaps / props / …) go through this or the
+  equivalent dnode-commit path.
+- `dmu/dnode/commit.rs:179 write_regular` — `arc_write_replicas(…, 0 /* type */, ZioCompress::Off)`;
+  the comment "the block type stays the blkptr default (0) — this path carries
+  the object type in the dnode's `dn_type`, not the block's `bp_type`" is
+  **disproven by the C image** (C sets `blk_type` on every data block).
+- The LZ4 + typed path that IS already correct: `dsl/pool/records.rs:68 write_mos_block`
+  (`ZioCompress::Lz4` + `type_`), honored by `arc_write_replicas` (dnode.rs:112,
+  which sets `bp.compress = effective.as_u8()` and `bp.type_ = type_`, with the
+  12.5 % `lz4_stored_size` fallback to OFF).
+
+**Fix direction (the real "LZ4 parity" target — do this before §2 sizing / §1
+numbering):** route the MOS data-block writes (pool dir, ZAP leaves + pointer
+table, childmaps, props, snapmaps, clones, deadlists, `PACKED_NVLIST`,
+`SPA_HISTORY`) through the LZ4 path with the correct object `type_` — i.e.
+`os_compress = ON` for the whole MOS. Then every MOS data block matches C's
+`comp=15` + `blk_type`, and the 12.5 % fallback keeps genuinely-unkempt blocks
+at OFF exactly as C does. Dataset (non-MOS) data is a separate matter (C leaves
+it at the pool default; there is none at step `01_create_pool`), so
+`write_plain_block` / `write_regular` stay correct **only** for dataset data.
+
+**Other confirmed divergences (secondary to the above):**
+- meta-dnode tree depth: C `nlvl=2/nblk=3` (level-1 indirect → 3 dnode arrays)
+  vs OX `nlvl=1/nblk=2` (2 direct dnode arrays) — the 33 vs 41 object counts and
+  the different id layout both flow from OX allocating a different set/shape.
+- root placement: C virt 0xa400 (spread triplication) vs OX virt 0x0.
+- ZAP format: C pool dir is **fat** (3 LZ4 leaves); OX pool dir is 3 16K
+  uncompressed blocks (not a fat ZAP).
+- txg count: C txg 6 vs OX txg 1 (different uberblock ring-slot population; the
+  same ring, base 0x20000, 1 KiB slots).
+
+### 1.5 — 2026-11-05: `lc_mos.py` finalized + the LZ4/type fix is NOT a one-line flip
+
+`lc_mos.py` is now a working, reusable MOS-tree decoder; re-run on both step-
+`01_create_pool` legs confirms the §1.4 side-by-side (C: 33 objects, obj 1 +
+32–63, meta-dnode `nlvl=2/nblk=3`, fat ZAP, all MOS data blocks `comp=15`
+(LZ4) + typed; OX: 41 objects, objs 1–41, meta-dnode `nlvl=1/nblk=2`, 3×16K
+uncompressed pool-dir blocks, `comp=2` (OFF) + `type=0`). **One stale value
+corrected:** OX's interior-block geometry is **`indshift=12` (4 KiB** interior
+blocks, 32 child blkptrs) in **both** the meta-dnode and obj 1, whereas C is
+**`indshift=17` (128 KiB** interior, 1024 child blkptrs) — a divergence the
+earlier §1.3/§1.4 text missed (line 210 above says OX `indshift=17`; the OX
+image is `12`). So OX's dnode trees are also shallower/wider than C's.
+
+**The LZ4/`blk_type` fix (§1.4 "Fix direction") was attempted and REVERTED —
+the tree is green (1303 passing) but the fix is a multi-part change entangled
+with the space allocator + layout assumptions, and none of it is verifiable
+without the C leg / byte-parity harness (not runnable in this sandbox). What
+the attempt proved (record so the next session does not re-derive it):**
+
+1. **Compression must be gated per-pool, not by objset id.** Keying on
+   `dnode.objset == DMU_MOS_OBJSET_ID` (1) misfires: the `dmu::dnode` tests
+   legitimately use `OS = 1` for a *dataset* (`PLAIN_FILE_CONTENTS`) dnode and
+   break. The codebase's existing "C-model pool" signal is `sb.mos_copies()
+   > 1` (the ditto-blocks flag, already used in `sync_block`) — gate
+   `write_regular`'s compression on that (`Lz4` vs `Off`). The **type** half
+   is universal and safe: C sets `BP_SET_TYPE(bp, dn->dn_type)` on *every*
+   data block, so `write_regular` should stamp `self.phys().dn_type as u8`
+   (replacing the hardcoded `0`) for both MOS and dataset blocks.
+2. **`sync_block`'s growth test must use the *stored* size, not `lsize`.** The
+   in-place-vs-reallocate branch (`dmu/dnode/commit.rs`) compares
+   `lsize > prev.psize`; for a compressed block `prev.psize < lsize`, so it
+   spuriously re-allocates + frees on *every* re-write, exhausting the tight 8
+   MiB test pools (`NoSpaceLeft`). Compare `new_stored > prev.psize` where
+   `new_stored = lz4_stored_size(data).unwrap_or(lsize)` for a LZ4 write
+   (`lz4_stored_size` is `crate::compress::lz4`, already in the dnode scope).
+3. **compress-then-allocate shifts the layout and is coupled to read-back
+   offset arithmetic.** Reserving the block at its *stored* size (C
+   compress-then-allocate) is the only self-consistent option (reserving `lsize`
+   but freeing `prev.psize`=stored **leaks** `lsize-stored` per freed block,
+   breaking the destroy free/leak tests). But the stored-size reservation moves
+   where blocks land and breaks `seed_dir_bonus` (`dsl/pool/create.rs:1459`,
+   `bonuslen != DSL_DIR_PHYS_SIZE → Error::Corrupt` — its
+   `read_record_for_pack` offset arithmetic assumed the old layout), the vdev
+   `used_space` invariant (`spa/tests/vdev.rs:152`), and the two destroy free/
+   leak tests. **A clean fix needs the allocator, the reservation, the free
+   size, and the read-back offset math to agree on one layout model, verified
+   step-by-step against the C image** — i.e. it belongs in a focused session
+   with `lifecycle_stepwise.sh --vdev=single --mode=compare` available, not an
+   offline flip.
+
+**Net:** the confirmed divergences (C LZ4+typed / fat ZAP / `indshift=17` /
+meta-dnode `nlvl=2` / object ids 32–63 vs OX OFF+`type=0` / micro-ZAP-ish /
+`indshift=12` / `nlvl=1` / ids 1–41) stand as the target; the *mechanical*
+LZ4/type piece is understood down to the three sub-fixes above but must be
+landed with the parity harness in the loop.
+
+**SUPERSEDED — see §1.6 (same day): the fix landed, and the suite is green.**
+
+### 1.6 — 2026-11-05: Component 0 (LZ4 + `blk_type`) LANDED — supersedes the §1.5 "REVERTED" state
+
+The §1.5 deferral is superseded: the full compress-then-allocate model is in
+the tree and `cargo test -p oxidefs-zfs` is 1303/0. What landed — the three
+§1.5 sub-fixes, completed, plus the two entangled corrections §1.5 could not
+see:
+
+1. **Per-pool compression gate (§1.5 #1)** — `write_compression()`
+   (`dmu/dnode/commit.rs`): MOS + `sb.mos_copies() > 1` → LZ4; dataset / legacy
+   single-copy pools → off (the `dmu::dnode` tests' `OS = 1` dataset dnodes
+   stay uncompressed, exactly the misfire §1.5 #1 flagged). `dn_type` is
+   stamped on every data block (C `BP_SET_TYPE(bp, dn->dn_type)`), including
+   spill blocks.
+2. **Stored-size growth test (§1.5 #2)** — `sync_block` now compares the new
+   *stored* size against the old **reservation** (`reserved_bytes(prev.blk_dva[0].asize)`
+   — C re-tests/frees at the DVA's *persisted* asize, not `prev.psize`), and
+   the in-place branch carries the original asize forward, so a shrink-in-place
+   never under-frees the reservation.
+3. **Compress-then-allocate reservation (§1.5 #3)** — reserve the stored size
+   (no `lsize − stored` leak per free), free old replicas at their reserved
+   size; `arc_write_replicas` (`dmu/dnode.rs`) takes an explicit `asize`
+   (C `DVA_SET_ASIZE` = `reserved_bytes(stored)`); the pool write paths
+   (`dsl/pool/records.rs`) pass `reserved_bytes(stored)`.
+4. **Entangled corrections (new, not in §1.5):**
+   - `create.rs` repack: a dnode-array block that re-allocates at a fresh
+     offset (LZ4 shrank/grew the stored block past the old reservation) must
+     refresh every C-view slot packed in it to the block's **current** blkptr —
+     a stale `c_views` entry pointed at the now-freed offset, and a later
+     in-place C-view write clobbered a re-purposed allocation (`Corrupt` on the
+     next `Objset::open`).
+   - `croot.rs` A→B import: `DmuSuperblock::new` defaults `mos_copies` to 1,
+     but the root's non-empty DVA count is the durable `mos_copies` (C
+     `os_copies = spa_max_replication(spa)`) — restore it. Leaving it 1 made
+     the A side re-write triplicated *compressed* MOS blocks as one
+     uncompressed replica, taking `sync_block`'s growth branch (+128 KiB
+     allocated, 3×4 KiB freed — the exact 118 784 B / 29-unit leak that broke
+     `a_to_b_write_path_frees_and_destroys_a_dataset`). Non-ditto pools are
+     unaffected (1 DVA → stays 1).
+   - `spa/tests/vdev.rs`: the `zpool add` config-nvlist rewrite is C
+     free-old-reservation + allocate-fresh-at-new-stored-size (in-place applies
+     only within a txg), so used space legitimately **grows** — the old
+     invariance assertion ("fixed block size" hypothesis) was never C behavior;
+     the re-import now asserts the post-adds value (the space map is durable).
+
+Validation: `cargo check -p oxidefs-zfs --all-targets` clean (no
+errors/warnings); `cargo test -p oxidefs-zfs` 1303 (lib) + 6 + 6 + 3 + 6
+passed / 0 failed, incl. the `a_to_b_write_path_frees_and_destroys_a_dataset`
+and `c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero` pins. NOT
+yet re-verified: the C-leg byte-parity decode (`lc_mos.py` on a fresh
+`leg_0.img` pair) — the §1.4 shape targets (C LZ4+typed / fat ZAP /
+`indshift=17` / `nlvl=2` / ids 32–63) stand until a harness re-run on the
+fixed binary confirms which of them this fix closes.
+
 ## 2. Components
 
 ### Component 3 — Geometry & placement (do first)
@@ -331,11 +520,15 @@ oddness/non-zero, `fsid != guid`).
 
 ## 3. Implementation order
 
-Per the agreed sequence: **3 (geometry/placement) → 2 (micro-ZAP sizing) →
-1 (object numbering) → 4 (salt/GUID sources) → 5 (harness mask) → 6 (tests)**.
-Geometry first because every later component's DVAs/sizes depend on the
-allocator; sizing before numbering because C's id sequence depends on block
-sizes (dnode-array growth cadence).
+Per the agreed sequence: **0 (compression + `blk_type`, §1.4) → 3
+(geometry/placement) → 2 (micro-ZAP sizing) → 1 (object numbering) → 4
+(salt/GUID sources) → 5 (harness mask) → 6 (tests)**. Component 0 first: it is
+the cheapest, highest-impact fix — C's MOS is **unconditionally LZ4**
+(`dmu_objset.c:648`, `ON`→LZ4) with `blk_type` on every data block, so until
+OX's data-block writes match that, *no* MOS data block can be byte-identical
+regardless of geometry/sizing/numbering. Then geometry (every later component's
+DVAs/sizes depend on the allocator); sizing before numbering because C's id
+sequence depends on block sizes (dnode-array growth cadence).
 
 ## 4. Verification loop
 
