@@ -1021,24 +1021,21 @@ impl MetaslabGroup {
     }
 
     /// Allocate space from the group.
-    /// Uses the OpenZFS-compatible policy: prefer the metaslab with the most
-    /// free space and lowest allocation in the current txg.
+    ///
+    /// **C parity (`metaslab_group_alloc`, `metaslab.c:5012`):** a single-copy
+    /// block (a dnode record) has no earlier copies on the top — `numpriors == 0`
+    /// — so it is a **PRIMARY** and takes exactly the sticky P/S path of
+    /// [`Self::alloc_dva`]: the first allocation picks the best fresh metaslab
+    /// (the weight comparator prefers fresh over partially-used, so a fresh
+    /// pool anchors its first allocations on ms0, as in C) and *binds* the
+    /// allocator's primary slot to it; later single-copy allocations reuse the
+    /// bound metaslab until it is passivated. This is what keeps a fresh pool's
+    /// dnode records on ms0 instead of the region-order first-fit that a plain
+    /// per-metaslab walk would give once ms0's weight drops below the others'.
     pub fn alloc(&self, asize: u64) -> Option<u64> {
-        // Simple policy: first metaslab (in region order) with enough space.
-        let mut g = self.inner.lock();
-        for ms in g.metaslabs.iter() {
-            if let Some(offset) = ms.alloc(asize) {
-                // C parity: keep the group counters current on every
-                // allocation (`metaslab_group_alloc` updates `mg_free` /
-                // `mg_alloc`), in the unit-rounded bytes the map actually
-                // reserved (see [`Metaslab::charged_bytes`]).
-                let charged = ms.charged_bytes(asize);
-                g.free_space = g.free_space.saturating_sub(charged);
-                g.alloc_space += charged;
-                return Some(offset);
-            }
-        }
-        None
+        // One copy, no prior DVAs (PRIMARY role); allocator 0, the DMU
+        // convention (`DmuSuperblock::alloc_block_replicas`).
+        self.alloc_dva(asize, &[], 0)
     }
 
     /// Free space in the group.
@@ -1884,10 +1881,15 @@ mod tests {
         .unwrap();
         assert_eq!(mg2.alloc_space(), 8192);
         assert_eq!(mg2.free_space(), ASIZE - 8192);
-        // Both groups now hold units 0 and 1 (8192 bytes) allocated, so the
-        // next allocation on each lands at the same lowest-free offset (unit 2)
-        // — proving the re-imported state is identical to the original.
-        assert_eq!(mg2.alloc(4096).unwrap(), mg.alloc(4096).unwrap());
+        // The space-map state round-tripped identically (counters above). The
+        // next allocation then diverges *by design* (`metaslab_group_alloc`):
+        // the live pool still holds its sticky primary binding (in-memory state,
+        // `metaslab.c:5058-5087`) and keeps packing ms0 at its next free unit,
+        // while a re-imported pool starts with no allocator binding — its
+        // `find_valid_metaslab` walk (`metaslab.c:931`) sees ms0 as
+        // partially-used (weight below the fresh metaslabs') and anchors ms1.
+        assert_eq!(mg.alloc(4096).unwrap(), a + 8192);
+        assert_eq!(mg2.alloc(4096).unwrap(), DATA_START + MS_SIZE);
     }
 
     #[test]

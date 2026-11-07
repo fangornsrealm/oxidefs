@@ -1197,29 +1197,55 @@ metaslab. C's *exact* metaslab set is per-run non-deterministic (see the
 §1.11 golden vs. this run) — the parity target is the **pattern** (distinct
 metaslabs per copy), which OX now matches.
 
-**ms0-skip fine point — CLOSED as tolerated (Session 7, 2026-11-07).**
-OX's PRIMARY copy starts at **ms1**, not ms0 (it consistently skips ms0),
-whereas C anchors PRIMARY on a still-fresh ms0. **Root cause (confirmed by
-live trace):** OX's create flow interleaves **single-copy 512-byte
-dnode-record staging** allocations (`alloc_block`) *before* the
-triplicated blocks — the first staging alloc lands at asize `0x0` (ms0),
-which drops ms0's weight below the still-fresh metaslabs, so the sticky
-PRIMARY binds to **ms1**. C issues no such single-copy staging before its
-first triplicated block, so its PRIMARY anchors on ms0. Both are valid
-ditto spreads (three distinct metaslabs, one copy each — P/S/CLAIM); only
-the absolute anchor differs. Per the carry-forward constraint (compare
-spread **pattern**, not exact offsets — C placement is per-run
-non-deterministic), this is **within tolerance, not a parity bug**.
-Disproven along the way: ms0 weight-0/`activate`→NoSpace, ms0 missing
-from the group, comparator/weight-port defects — OX's sticky-primary /
-roles / comparator / `find_valid_metaslab` port matches C semantics
-(`metaslab.c` compare ~931, find_valid ~4912, group_alloc ~5012,
-alloc_dva ~5445/5480). Final on-disk image is fully triplicated on both
-legs (staging records are packed into triplicated 16 KiB dnode-array
-blocks and freed — 0 single-copy blocks survive). If the ms0 anchor is
-ever needed, the lever is **allocation order** in `create_with_config`
-(triplicated blocks before single-copy staging) — not required for
-spread-pattern parity; risks perturbing pinned layout assertions.
+**ms0-skip fine point — RESOLVED (Session 8, 2026-11-07).**
+OX's PRIMARY copy used to start at **ms1**, not ms0 (it consistently
+skipped ms0), whereas C anchors PRIMARY on a still-fresh ms0. Root
+cause: OX's create flow interleaves **single-copy 512-byte dnode-record
+staging** allocations (`alloc_block`) *before* the triplicated blocks,
+and the simple region-order first-fit path
+(`MetaslabGroup::alloc`) **never bound the sticky P/S slots** — the
+first staging alloc dropped ms0's weight below the still-fresh
+metaslabs', so the triplicated PRIMARY bound **ms1**.
+**Fix (landed):** `MetaslabGroup::alloc`
+(`crates/oxidefs-zfs/src/metaslab/mod.rs`) now delegates to
+`alloc_dva(asize, &[], 0)` — a single-copy block is a **PRIMARY**
+(`numpriors == 0`, `metaslab_group_alloc`, `metaslab.c:5012`) and takes
+the same sticky P/S path as triplicated blocks: the first allocation
+picks the best fresh metaslab (weight comparator — fresh beats
+partially-used — so a fresh pool anchors ms0, as in C) and **binds**
+the allocator's primary slot to it; later single-copy allocations reuse
+the bound metaslab until passivation. The simple per-metaslab
+region-order first-fit is gone. C-faithful: C's single-copy blocks
+(dataset data, `copies=1`) go through the same sticky machinery and bind
+sticky — OX's simple `alloc` was the one unfaithful piece.
+**Test impact:** `encode_decode_roundtrip_preserves_allocation` now
+asserts the C-faithful divergence between a live pool (sticky primary
+still bound → keeps packing ms0 at its next free unit) and a
+re-imported pool (allocator binding is in-memory state, reset on import
+→ `find_valid_metaslab` prefers the fresh metaslab over the partially-
+used ms0) — the old equality assertion assumed the simple path. All
+other group-level tests unchanged and green (first-alloc anchors
+`DATA_START`/ms0 either way).
+**Decode (fresh step-01 `create_pool` legs, post-fix):**
+
+| leg | uber | live objs | regions | spread |
+|---|---|---|---|---|
+| **ox (fixed)** | txg=1 | 43 | 129 = 43×3 | **ms0(43)/ms1(43)/ms2(43)** — root P/S/C = ms0+0xc1400 / ms1+0xc000 / ms2+0xc000 |
+| **zf (C)** | txg=5 | 49 | 60 | ms0(4)/ms1(4)/ms3(16)/ms4(16)/ms6(20) — root = ms3+0x9a00 / ms4+0x9a00 / ms6+0x8200 (per-run non-deterministic; the §1.11 golden C run anchors the root at ms0+0x5600 / ms1+0x5600 / ms6+0xca00) |
+
+OX's PRIMARY now anchors the fresh ms0 — the §1.11 C parity target —
+while C's exact anchor varies per run (per-thread allocator selection
+across its multi-txg create). The earlier "reorder allocations in
+`create_with_config`" lever was never viable (dnode records must exist
+before any dnode-array block can pack them — `assemble_mos_root`) and
+is superseded by this fix. **Validation:** `cargo test -p oxidefs-zfs
+--lib` shows **0 new failures** vs. the pre-change baseline (the 11
+failing tests are the in-flight indshift-17 flip thread, unrelated —
+identical failure set before and after); `cargo build -p ofs -p opool`
+clean; full `lifecycle_stepwise.sh --vdev=single --mode=compare`: all
+20 steps rc=0 on both cells, first data divergence remains
+`create_pool` (C's per-run placement/txg non-determinism — the
+tolerated pattern class).
 **Dataset copy-count audit — CLOSED (2026-11-07, commit 959fdbe8).**
 The carry-forward audit found `sync_block`/`sync_spill` were passing the
 pool-global `mos_copies` (3) into **dataset** data-block writes, where C
