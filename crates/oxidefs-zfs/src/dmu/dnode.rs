@@ -13,17 +13,20 @@
 //! A full B-tree, up to [`MAX_NLEVELS`] (10) levels:
 //!
 //! - **level 0** — data blocks (the object's `dblksz`);
-//! - **levels 1…top** — interior blocks (`IND_BLOCKSIZE` = 4096 B = 32
-//!   blkptrs each). The dnode tail holds the **top** level's blkptrs
-//!   (`dn_blkptr[0..nblkptr]`); a bonus-holding dnode exposes only
-//!   `blkptr[0]` there (see [`Dnode::tail_nblkptr`]).
+//! - **levels 1…top** — interior blocks: `2^dn_indblkshift` bytes =
+//!   `indptrs` blkptrs each (a fresh OX dnode carries the C default
+//!   shift 17 → 128 KiB / 1024 blkptrs; an imported C-origin dnode may
+//!   carry any shift 12 → 4 KiB / 32 to 17). The dnode tail holds the
+//!   **top** level's blkptrs (`dn_blkptr[0..nblkptr]`); a bonus-holding
+//!   dnode exposes only `blkptr[0]` there (see [`Dnode::tail_nblkptr`]).
 //!
 //! Level-0 blkids are *global*: the block under a level-1 slot `i`, child
-//! slot `j` is blkid `i × 32 + j`, and in general a level-`L` block `i` owns
-//! children `i × 32 + j` at level `L−1` (the C `dnode_next_offset_level`
-//! `(blkid << epbs) + index` mapping, `epbs = 5`). A level-0 block's parent
-//! slot is `blkid / 32` one level up (`Dnode::top_of`). Levels above
-//! [`MAX_NLEVELS` − 1] are [`Error::NotSupported`].
+//! slot `j` is blkid `i × indptrs + j`, and in general a level-`L` block `i`
+//! owns children `i × indptrs + j` at level `L−1` (the C
+//! `dnode_next_offset_level` `(blkid << epbs) + index` mapping, `epbs =
+//! dn_indblkshift − 7`). A level-0 block's parent slot is `blkid / indptrs`
+//! one level up. Levels above [`MAX_NLEVELS` − 1] are
+//! [`Error::NotSupported`].
 //!
 //! ## Commit (`dnode_sync`)
 //!
@@ -31,9 +34,9 @@
 //! `dmu_tx` commit (the C `dnode_sync`), in the **child-before-parent**
 //! order that keeps a partial write crash-consistent:
 //!
-//! 1. each dirty **interior** block is re-serialized (its 32 child blkptrs)
-//!    and written — the data blocks it points at were already written by the
-//!    commit that ran before it;
+//! 1. each dirty **interior** block is re-serialized (its `indptrs` child
+//!    blkptrs) and written — the data blocks it points at were already
+//!    written by the commit that ran before it;
 //! 2. the top-level blkptrs are copied into the dnode tail
 //!    (`dn_nlevels` / `dn_nblkptr` / `dn_maxblkid` / `dn_used` refreshed);
 //! 3. the dnode's 512-byte record (and, by the caller, the superblock) is
@@ -79,7 +82,9 @@ use crate::compress::{lz4_compress, lz4_stored_size, ZioCompress};
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
-use crate::dmu::space::{DmuSuperblock, DNODE_BYTES, IND_BLOCKPTRS, MAX_NLEVELS, MIN_BLKSIZE};
+use crate::dmu::space::{
+    DmuSuperblock, DNODE_BYTES, DN_MAX_INDBLKSHIFT, DN_MIN_INDBLKSHIFT, MAX_NLEVELS, MIN_BLKSIZE,
+};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::zio::ZioExecutor;

@@ -265,6 +265,22 @@ impl Objset {
         Ok(())
     }
 
+    /// Set the interior (indirect) block shift of a loaded object `objid`
+    /// (C `dmu_object_alloc_ibs`'s `ibs` — the one seam C's `space_map_alloc`
+    /// uses to give its dnodes `space_map_ibs = 14` instead of the
+    /// `zfs_default_ibs = 17` [`Self::create_object`] leaves on them): it
+    /// must run before the dnode record's first sync, so the 512-byte record
+    /// on disk carries the shift (the interior blocks are not allocated yet).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such (loaded) object;
+    /// - [`Error::NotSupported`] — an interior level is already allocated.
+    pub fn set_indblkshift(&self, objid: u64, ibs: u8) -> OxideResult<()> {
+        let dn = self.dnode(objid).ok_or(Error::NotFound)?;
+        dn.set_indblkshift(ibs)
+    }
+
     // -- data (C `dmu_write` / `dmu_read`) -------------------------------
 
     /// Write block `blkid` of object `objid` (C `dmu_write`), committing it

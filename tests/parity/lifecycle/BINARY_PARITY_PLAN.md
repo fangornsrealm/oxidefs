@@ -1260,6 +1260,64 @@ blocks, not the MOS dnode array; locate the data block by payload
 content, then decode the blkptr that references it — the DVA word
 packing is `asize>>9 | vdev<<32` / `offset>>9`, per `lc_mos.decode_dva`.)
 
+### 1.14 — 2026-11-07: the indshift flip (17/14) + per-dnode keying LANDED — §5 pitfall closed
+
+**What landed.** The Tier-A `indshift` delta (§1.7 item (e), §1.8 item 4,
+§1.10(c)) is closed in two halves:
+
+1. **The flip** — `Dnode::allocate` now sets `dn_indblkshift =
+   DN_MAX_INDBLKSHIFT` (17, C `zfs_default_ibs`, `dnode.c:83`) on every
+   fresh dnode; a new `Dnode::set_indblkshift` (clamps 12–17, legal while
+   `top_level()==0`) + `Objset::set_indblkshift` give the fresh
+   space-map path (`dsl/pool/sync.rs`) C's `space_map_ibs` = 14
+   (`space_map.c:61`). `SPACE_MAP_IBS` lives in `dsl/pool/layout.rs` next
+   to `SPACE_MAP_BLOCKSIZE`.
+2. **Per-dnode keying** — the flip is only safe once the in-memory bptree
+   is keyed by *each dnode's own* `indblkptrs` (1024 at 17, 32 at a
+   C-origin 12), not the global 32: `dnode/blockmap.rs` (`ancestor_of` /
+   `required_top` / the `alloc_block_locked` span) threads
+   `indptrs = Dnode::indblkptrs(&phys)`; `dbuf.rs::parent()` divides by
+   `self.dnode.indptrs()`; the level-≥1 hole size in `dbuf.rs::read()` is
+   `Dnode::indblksize(&phys)`; new instance accessor `Dnode::indptrs()`;
+   the dead fixed-32 `Dnode::top_of` is deleted. Serialization
+   (`dnode_sync`) and load (`load_blocks`) were already shift-aware and
+   are unchanged. This also removes the dummy all-hole interior blocks
+   (a ≤3072-block OX object now serializes to C's exact single-128-KiB-
+   interior shape), and fixes quota-table objects (blkid = uid ≥ 32)
+   round-tripping, which fixed-32 keying silently serialized as holes.
+
+**Test updates (the §5 pitfall set, now closed).** `dnode/tests/commit.rs`
+two-level test: 33 blocks → **one** 128 KiB interior, `dn_used =
+33·DBLKSZ + (1<<17)`, 34 writes, single top block with 1024 slots (real
+iff blkid ≤ 32); both three-level tests pin `dn.set_indblkshift(12)`
+(the legal C-origin minimum) so 100 blocks still span three levels;
+`dbuf.rs` hole-size assert → `1<<17`, parent-link tests renumbered to
+1024-keying (blkid 1064 → slot 1) with the 3-level case pinned at shift
+12; `tests/blockmap.rs` renumbered (two-level extent `3×1024 = 3072`;
+promote at blkid 3072); `tx.rs` commit-order test pins shift 12 to keep
+its 2-interior case.
+
+**Validation.** `cargo test -p oxidefs-zfs` **1314 lib / 0 failed**
+(back to baseline; the 11 flip-thread failures of the pre-keying state
+are gone); `cargo build -p ofs -p opool` clean, no warnings;
+`lifecycle_stepwise.sh --vdev=single --mode=compare`: all 20 steps rc=0
+both cells, first data divergence remains `create_pool` (C per-run
+placement/txg non-determinism — the tolerated pattern class). Step-01
+decode (fresh pair): OX meta-dnode **indshift=17**, every OX object
+dnode **indshift=17**, OX SM dnodes (135/137/138) **indshift=14** —
+matching the C leg's 9 SM dnodes (all **indshift=14**, `bt=7`,
+bonus=320); OX spread still **ms0(43)/ms1(43)/ms2(43)** with root P/S/C
+= ms0+0xc1400 / ms1+0xc000 / ms2+0xc000 (the §1.13 sticky-PRIMARY fix
+holds post-keying); the object-count delta (43 vs 49) is entirely
+SPACE_MAP dnodes (3 vs 9 — the known SM-lifecycle class, §1.7/§1.8). The
+`ofs --test spa_get` failure was verified byte-identical pre/post this
+change (env/golden class, not this work).
+
+> Supersedes the §5 pitfall "Do not flip the object-dnode `indshift`
+> default 12→17 without updating the 4 K-interior test assertions" —
+> the flip **and** its test updates are now landed, together with the
+> per-dnode keying that makes the flip safe.
+
 ## 2. Components
 
 ### Component 3 — Geometry & placement (do first)
@@ -1465,9 +1523,13 @@ sequence depends on block sizes (dnode-array growth cadence).
   `dsl_dataset.c:1188-1189` substitutes `dp_origin_snap`. Root **is** a clone
   of the origin snap; the clone ZAPs are seeded with the **root's** dsobj
   (not the snap's). Oxide's current D5 wiring is correct — don't "fix" it.
-- Do **not** flip the object-dnode `indshift` default 12→17 without updating
-  the 4 K-interior test assertions (`dnode/tests/commit.rs:45,64`,
-  `dbuf.rs:406`) — it regresses the suite (§1.7).
+- ~~Do **not** flip the object-dnode `indshift` default 12→17 without
+  updating the 4 K-interior test assertions~~ — **RESOLVED (§1.14)**:
+  the flip landed with per-dnode bptree keying (`dnode/blockmap.rs`,
+  `dbuf.rs::parent`, `Dnode::indptrs`) plus the test updates; OX dnodes
+  carry 17 (SM dnodes 14), suite 1314/0. Do **not** revert to fixed-32
+  keying — it regresses every dnode with a level-0 blkid ≥ 32 (quota
+  tables, >32-block objects) and reserializes them as holes.
 - The earlier "space-map reservation asymmetry" root cause was a
   **misattribution**; the real fix was the `mos_copies` restore (§1.6,
   commit `61d454c2`) — do not re-introduce free-of-live-block workarounds.

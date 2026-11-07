@@ -57,6 +57,15 @@ impl Dnode {
         self.inner.lock().bptree.top_level()
     }
 
+    /// The number of block pointers one interior block of this dnode holds
+    /// (C `(1 << dn_indblkshift) / sizeof(blkptr_t)` — the branch factor this
+    /// dnode's tree is keyed by: 1024 at the default shift 17, 32 at a
+    /// C-origin shift 12). The inverse of [`Self::indblksize`].
+    #[must_use]
+    pub fn indptrs(&self) -> u64 {
+        Self::indblkptrs(&self.inner.lock().phys)
+    }
+
     /// The highest allocated blkid at `level` (the C `bptree_maxblkid`).
     #[must_use]
     pub fn level_maxblkid(&self, level: u64) -> u64 {
@@ -156,13 +165,4 @@ impl Dnode {
     pub fn bookmark(&self, level: u64, blkid: u64) -> Zbookmark {
         Zbookmark::from_parts(self.objset, self.objid, level, blkid)
     }
-
-    /// The top-level (`dn_blkptr` slot) that contains level-0 block `blkid`
-    /// (the C `(blkid << epbs)` with `epbs = log2(32)`).
-    #[must_use]
-    pub const fn top_of(blkid: u64) -> u64 {
-        blkid / IND_BLOCKPTRS
-    }
-
-
 }

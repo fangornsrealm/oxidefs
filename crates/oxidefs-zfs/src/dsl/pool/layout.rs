@@ -41,6 +41,12 @@ pub(super) const SPA_CONFIG_BLOCKSIZE: u64 = 1 << 14;
 /// 128 KiB blocks (the oracle `dblksz`).
 pub(super) const SPACE_MAP_BLOCKSIZE: u64 = 1 << 17;
 
+/// The space-map dnodes' interior-block shift (C `space_map_ibs = 14`,
+/// `space_map.c:61` — `space_map_alloc` allocates them via
+/// `dmu_object_alloc_ibs(..., space_map_ibs, ...)`), instead of the
+/// `zfs_default_ibs = 17` every other dnode carries.
+pub(super) const SPACE_MAP_IBS: u8 = 14;
+
 /// The metaslab-array object's data block size (C: the object array is the
 /// default `MIN_BLKSIZE`; the body is one LE u64 per metaslab, padded).
 pub(super) const METASLAB_ARRAY_BLOCKSIZE: u64 = MIN_BLKSIZE;

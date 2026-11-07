@@ -75,6 +75,30 @@ impl Dnode {
         Ok(())
     }
 
+    /// Set the interior (indirect) block shift (C: the `ibs` parameter of
+    /// `dnode_allocate`, clamped to [`DN_MIN_INDBLKSHIFT`]–[`DN_MAX_INDBLKSHIFT`]
+    /// at `dnode.c:741`): the one seam for C's `dmu_object_alloc_ibs` —
+    /// space maps are allocated with 14, every other dnode keeps the 17
+    /// default [`Self::allocate`] sets.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the dnode is not allocated;
+    /// - [`Error::NotSupported`] — an interior level is already allocated
+    ///   (a shift change would re-key the existing blocks).
+    pub fn set_indblkshift(&self, ibs: u8) -> OxideResult<()> {
+        let mut inner = self.inner.lock();
+        if inner.phys.dn_type == ot::NONE {
+            return Err(Error::NotFound);
+        }
+        if inner.bptree.top_level() != 0 {
+            return Err(Error::NotSupported);
+        }
+        inner.phys.dn_indblkshift = (DN_MIN_INDBLKSHIFT.max(ibs)).min(DN_MAX_INDBLKSHIFT);
+        inner.dirty = true;
+        Ok(())
+    }
+
     /// Set the object's checksum algorithm (C `dmu_object_set_checksum` →
     /// `dnode_set_checksum`).
     pub fn set_checksum(&self, ck: u8) {

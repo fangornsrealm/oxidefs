@@ -6,7 +6,6 @@
 
 use super::*;
 
-use crate::dmu::space::{IND_BLOCKSIZE, MAX_DATA_BLOCKS};
 use crate::io::error::ZioError;
 use crate::io::zio::{MockExecutor, Zio};
 use oxidefs_core::Txg;

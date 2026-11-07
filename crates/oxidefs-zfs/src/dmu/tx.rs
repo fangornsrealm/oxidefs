@@ -716,7 +716,11 @@ mod tests {
     #[test]
     fn commit_promotes_and_writes_interior_before_dnode() {
         // 40 data blocks: a two-level tree (interior blocks at level 1).
+        // A fresh OX dnode (shift 17, extent 3 × 1024) holds all 40 in one
+        // interior; pin the legal C-origin minimum shift (12 → extent 96)
+        // so 40 blocks span two interiors.
         let dn = fresh_dnode(OBJ, DNODE_OFFSET);
+        dn.set_indblkshift(12).unwrap();
         let mut tx = Tx::new(OS, &dn, TXG, true);
         for blkid in 0..40u64 {
             tx.hold_write(&dn, 0, blkid, vec![0u8; DBLKSZ as usize])

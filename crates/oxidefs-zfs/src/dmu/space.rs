@@ -12,14 +12,16 @@
 //! ```text
 //! [0]                 superblock — a length-prefixed serialized [`DmuSuperblock`]
 //! [DATA_START]        data region start (dnode / data / interior blocks)
-//! [..]                dnodes (512 B), data blocks (dblksz), interior blocks (4096 B)
+//! [..]                dnodes (512 B), data blocks (dblksz), interior blocks
+//!                     (2^dn_indblkshift — 128 KiB at the OX default shift 17)
 //! [data_end]          end of the data region (= vdev_size)
 //! ```
 //!
 //! All blocks are allocated out of `[data_start, data_end)` at 512-byte
 //! granularity (the min block size, `SPA_MINBLOCKSIZE`); a dnode is 512 B, a
-//! data block is the object's `dblksz`, an interior block is 4096 B
-//! (`IND_BLOCKPTRS × sizeof(blkptr_t)`).
+//! data block is the object's `dblksz`, an interior block is `2^dn_indblkshift`
+//! bytes per dnode (the OX default shift 17 → 128 KiB =
+//! `1024 × sizeof(blkptr_t)`; a C-origin dnode at shift 12 → 4 KiB).
 //!
 //! ## no_std
 //!
@@ -58,9 +60,12 @@ pub const MIN_BLKSIZE: u64 = 512;
 pub const DMU_MOS_OBJSET_ID: u64 = 1;
 /// A dnode's on-disk size in bytes (`DNODE_MIN_SIZE`).
 pub const DNODE_BYTES: u64 = 512;
-/// The number of blkptrs an interior block holds (`4096 / 128`).
+/// The number of blkptrs an interior block holds at the *minimum* shift
+/// (`DN_MIN_INDBLKSHIFT` = 12 → `4096 / 128`); a dnode's actual geometry is
+/// its own `dn_indblkshift` (the OX default 17 → 1024).
 pub const IND_BLOCKPTRS: u64 = 32;
-/// An interior block's size in bytes (`32 × sizeof(blkptr_t)` = 4096).
+/// An interior block's size in bytes at the *minimum* shift
+/// (`32 × sizeof(blkptr_t)` = 4096).
 pub const IND_BLOCKSIZE: u64 = 4096;
 /// The maximum indirection levels a dnode's B-tree may have (the C
 /// `DNODE_MAX_LEVELS` = 10: top = level 9). A bonus-holding dnode's tail
@@ -69,11 +74,20 @@ pub const IND_BLOCKSIZE: u64 = 4096;
 pub const MAX_NLEVELS: u8 = 10;
 /// The top-level blkptrs a dnode tail holds (`DN_MAX_NBLKPTR` = 3).
 pub const DN_MAX_NBLKPTR: usize = 3;
+/// The lower bound of a dnode's interior-block shift (`DN_MIN_INDBLKSHIFT`
+/// = 12 → 4 KiB interiors, 32 blkptrs; C `dnode.h`).
+pub const DN_MIN_INDBLKSHIFT: u8 = 12;
+/// The upper bound of a dnode's interior-block shift (`DN_MAX_INDBLKSHIFT`
+/// = 17 → 128 KiB interiors, 1024 blkptrs; C `dnode.h`) — also C's
+/// `zfs_default_ibs` (C `dnode.c:83`): every dnode C allocates carries 17
+/// unless an explicit shift is passed (`dmu_object_alloc_ibs`).
+pub const DN_MAX_INDBLKSHIFT: u8 = 17;
 /// The two-level data-block extent a *bonus-less* dnode's tail directly
-/// spans (`3 × IND_BLOCKPTRS` = 96) — the largest object that stays
-/// **one interior level** deep (levels 0–1). Objects beyond this promote to
-/// level 2 and up (up to [`MAX_NLEVELS`]), so this is a *boundary*, not a
-/// hard cap; retained as a named constant for the two-level boundary tests.
+/// spans at the *minimum* shift (`3 × 32` = 96; a default-shift 17 dnode
+/// spans `3 × 1024` = 3072) — the largest object that stays **one interior
+/// level** deep (levels 0–1). Objects beyond this promote to level 2 and up
+/// (up to [`MAX_NLEVELS`]), so this is a *boundary*, not a hard cap; retained
+/// as a named constant for the two-level boundary tests.
 pub const MAX_DATA_BLOCKS: u64 = (DN_MAX_NBLKPTR as u64) * IND_BLOCKPTRS;
 /// The offset of the superblock within the vdev (fixed).
 pub const SUPERBLOCK_OFFSET: u64 = 0;

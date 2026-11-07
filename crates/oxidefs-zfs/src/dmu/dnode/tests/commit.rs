@@ -36,42 +36,43 @@ fn sync_two_levels_writes_data_then_interior() {
     dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
         .unwrap();
     let (mut sb, arc, rec) = pool();
-    // 33 data blocks → 2 interior blocks (top slots 0 and 1).
+    // 33 data blocks → ONE interior block (top slot 0) — a fresh OX dnode
+    // carries shift 17, so its two-level extent is 3 × 1024 = 3072 blocks.
     write_n_blocks(&dn, 33, &mut sb, &arc, &rec).unwrap();
 
     assert_eq!(dn.phys().dn_nlevels, 2);
-    assert_eq!(dn.phys().dn_nblkptr, 2);
+    assert_eq!(dn.phys().dn_nblkptr, 1);
     assert_eq!(dn.phys().dn_maxblkid, 32);
-    assert_eq!(dn.phys().dn_used, 33 * DBLKSZ + 2 * IND_BLOCKSIZE);
+    assert_eq!(
+        dn.phys().dn_used,
+        33 * DBLKSZ + Dnode::indblksize(&dn.phys())
+    );
 
-    // Commit order: the 33 data writes first, then the 2 interior
-    // writes; with first-fit allocation the offsets are strictly
+    // Commit order: the 33 data writes first, then the one interior
+    // write; with first-fit allocation the offsets are strictly
     // ascending (child-before-parent, PLAN §4.7).
     let w = rec.writes();
-    assert_eq!(w.len(), 35);
+    assert_eq!(w.len(), 34);
     for pair in w.windows(2) {
         assert!(pair[0] < pair[1], "write order violated: {w:?}");
     }
 
-    // The dnode tail points at the two interior blocks, whose on-disk
-    // content holds the child blkptrs.
+    // The dnode tail points at the single interior block, whose on-disk
+    // content holds the child blkptrs (shift 17 → 1024 slots; blkids
+    // 0..=32 real, the rest holes).
     let mem = rec.mem();
-    for (i, top_bp) in [dn.phys().blkptr(0), dn.phys().blkptr(1)]
-        .iter()
-        .enumerate()
-    {
-        let off = top_bp.blk_dva[0].offset as usize;
-        for j in 0..IND_BLOCKPTRS as usize {
-            let offb = mem::size_of::<BlkPtrRaw>();
-            let raw = blkptr_raw_from_bytes(&mem[off + j * offb..off + (j + 1) * offb]);
-            let cbp = BlkPtr::from_raw(raw);
-            let blkid = i as u64 * IND_BLOCKPTRS + j as u64;
-            if blkid <= 32 {
-                let want = dn.block(0, blkid).unwrap();
-                assert_eq!(cbp, want, "child blkid {blkid} in top {i}");
-            } else {
-                assert!(cbp.is_hole());
-            }
+    let indptrs = Dnode::indblkptrs(&dn.phys());
+    let off = dn.phys().blkptr(0).blk_dva[0].offset as usize;
+    for j in 0..indptrs as usize {
+        let offb = mem::size_of::<BlkPtrRaw>();
+        let raw = blkptr_raw_from_bytes(&mem[off + j * offb..off + (j + 1) * offb]);
+        let cbp = BlkPtr::from_raw(raw);
+        let blkid = j as u64;
+        if blkid <= 32 {
+            let want = dn.block(0, blkid).unwrap();
+            assert_eq!(cbp, want, "child blkid {blkid}");
+        } else {
+            assert!(cbp.is_hole());
         }
     }
 }
@@ -110,10 +111,14 @@ fn load_roundtrip_two_levels() {
 #[test]
 fn sync_three_levels_writes_child_before_parent() {
     // 100 data blocks → a three-level tree: data (level 0), interior
-    // (level 1), and the top interior (level 2).
+    // (level 1), and the top interior (level 2). A fresh OX dnode's shift 17
+    // holds 100 blocks in two levels, so pin the legal C-origin minimum
+    // shift (12 → extent 3 × 32 = 96) before any write to keep the
+    // three-level coverage.
     let dn = Dnode::new(OS, OBJ, 4096);
     dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
         .unwrap();
+    dn.set_indblkshift(12).unwrap();
     let (mut sb, arc, rec) = pool();
     write_n_blocks(&dn, 100, &mut sb, &arc, &rec).unwrap();
 
@@ -138,7 +143,7 @@ fn sync_three_levels_writes_child_before_parent() {
     let mem = rec.mem();
     let off = top2_bp.blk_dva[0].offset as usize;
     let offb = mem::size_of::<BlkPtrRaw>();
-    for j in 0..IND_BLOCKPTRS as usize {
+    for j in 0..Dnode::indblkptrs(&dn.phys()) as usize {
         let raw = blkptr_raw_from_bytes(&mem[off + j * offb..off + (j + 1) * offb]);
         let cbp = BlkPtr::from_raw(raw);
         let l1_block = dn.block(1, j as u64);
@@ -158,13 +163,16 @@ fn sync_three_levels_writes_child_before_parent() {
 fn load_roundtrip_three_levels() {
     // Write + commit a 100-block (3-level) object, then load a fresh
     // dnode from the committed phys and verify the data blocks
-    // round-trip. (On-disk interior blocks expand the full 32-slot
+    // round-trip. As above, pin shift 12 (the legal C-origin minimum) so
+    // 100 blocks still span three levels — a shift-17 dnode holds them in
+    // two. (On-disk interior blocks expand the full indptrs-slot
     // window, so a loaded tree carries extra level-1 *holes* the in-memory
     // write path never materialized — assert non-hole data equality, not
     // full-map identity.)
     let dn = Dnode::new(OS, OBJ, 4096);
     dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
         .unwrap();
+    dn.set_indblkshift(12).unwrap();
     let (mut sb, arc, rec) = pool();
     write_n_blocks(&dn, 100, &mut sb, &arc, &rec).unwrap();
     let phys = dn.phys();

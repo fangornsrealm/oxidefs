@@ -24,7 +24,8 @@
 //!   durable by [`DmuBuf::sync`] (or the `tx` commit, which runs the same
 //!   path in data → interior → dnode order).
 //! - **parent** — [`DmuBuf::parent`] is the C `db_parent`: a level-0 block's
-//!   parent is its top-level slot (`blkid / 32`); a top-level block has no
+//!   parent is its top-level slot (`blkid / indptrs`, the dnode's own
+//!   interior-block children-per-block); a top-level block has no
 //!   parent (the dnode tail holds it). This is the commit-ordering link.
 //! - **free** — [`DmuBuf::free`] releases the block's on-disk extent (C
 //!   `dnode_free_range`); freeing an already-freed (hole) block is a no-op,
@@ -44,7 +45,7 @@ use oxidefs_kernel::sync::Arc;
 
 use crate::arc::ArcCache;
 use crate::dmu::dnode::{zio_err, Dnode};
-use crate::dmu::space::{DmuSuperblock, IND_BLOCKPTRS, IND_BLOCKSIZE};
+use crate::dmu::space::DmuSuperblock;
 use crate::io::blkptr::BlkPtr;
 use crate::io::zio::ZioExecutor;
 
@@ -110,20 +111,23 @@ impl DmuBuf {
 
     /// The parent block `(level, blkid)` for the commit ordering (the C
     /// `db_parent`): a block at `level` is owned by the `level + 1` slot
-    /// `blkid / 32` (the C `dnode_next_offset_level` inverse); a top-level
-    /// block has no parent (the dnode tail holds its blkptr).
+    /// `blkid / indptrs` (the C `dnode_next_offset_level` inverse, where
+    /// `indptrs` is this dnode's own interior-block children-per-block);
+    /// a top-level block has no parent (the dnode tail holds its blkptr).
     #[must_use]
     pub fn parent(&self) -> Option<(u64, u64)> {
-        // A level-0 (data) block's parent is its level-1 slot (`blkid / 32`) —
-        // structural, even before the tree is promoted.
+        let indptrs = self.dnode.indptrs();
+        // A level-0 (data) block's parent is its level-1 slot
+        // (`blkid / indptrs`) — structural, even before the tree is
+        // promoted.
         if self.level == 0 {
-            return Some((1, self.blkid / IND_BLOCKPTRS));
+            return Some((1, self.blkid / indptrs));
         }
         // A level-≥1 block's parent is one level up, unless this block is the
         // top level (the dnode tail holds its blkptr — no block parent).
         let top = self.dnode.top_level();
         if self.level + 1 <= top {
-            Some((self.level + 1, self.blkid / IND_BLOCKPTRS))
+            Some((self.level + 1, self.blkid / indptrs))
         } else {
             None
         }
@@ -138,7 +142,8 @@ impl DmuBuf {
     ///   handle to this object (a `Tx`, another `DmuBuf`) is visible here
     ///   (the C `dmu_read` → `db_dirty` write-coherence path, audit §3);
     /// - a **hole** reads as zeros sized by the dnode's block size (level 0 →
-    ///   `dblksz`, level 1 → [`IND_BLOCKSIZE`]) — the DMU hole contract;
+    ///   `dblksz`, level ≥ 1 → the dnode's interior block size
+    ///   [`Dnode::indblksize`]) — the DMU hole contract;
     /// - otherwise the block is read through the ARC (device on a miss).
     ///
     /// # Errors
@@ -162,7 +167,7 @@ impl DmuBuf {
             let blksz = if self.level == 0 {
                 self.dnode.dblksz()
             } else {
-                IND_BLOCKSIZE
+                Dnode::indblksize(&self.dnode.phys())
             };
             return Ok(vec![0u8; blksz as usize]);
         }
@@ -403,7 +408,7 @@ mod tests {
         dn2.alloc_block(1, 0).expect("alloc interior");
         let buf2 = DmuBuf::hold(dn2, 1, 0);
         let zeros2 = buf2.read(&arc, TXG, &rec).expect("read");
-        assert_eq!(zeros2.len(), IND_BLOCKSIZE as usize);
+        assert_eq!(zeros2.len(), 1usize << 17); // shift 17 → 128 KiB interior
         let _ = &mut sb;
     }
 
@@ -425,13 +430,14 @@ mod tests {
 
     #[test]
     fn parent_link_orders_the_tree() {
-        // A level-0 block's parent is its top-level slot (blkid / 32).
+        // A level-0 block's parent is its top-level slot (blkid / indptrs;
+        // a fresh OX dnode carries shift 17 → indptrs 1024).
         let buf = DmuBuf::hold(fresh_dnode(), 0, 0);
         assert_eq!(buf.parent(), Some((1, 0)));
         let buf = DmuBuf::hold(fresh_dnode(), 0, 5);
-        assert_eq!(buf.parent(), Some((1, 0))); // 5 / 32 = 0
-        let buf = DmuBuf::hold(fresh_dnode(), 0, 40);
-        assert_eq!(buf.parent(), Some((1, 1))); // 40 / 32 = 1
+        assert_eq!(buf.parent(), Some((1, 0))); // 5 / 1024 = 0
+        let buf = DmuBuf::hold(fresh_dnode(), 0, 1064);
+        assert_eq!(buf.parent(), Some((1, 1))); // 1064 / 1024 = 1
                                                 // A top-level block has no parent (the dnode tail holds it).
         let buf = DmuBuf::hold(fresh_dnode(), 1, 0);
         assert_eq!(buf.parent(), None);
@@ -441,7 +447,10 @@ mod tests {
     fn parent_link_orders_a_three_level_tree() {
         // Promote the tree to three levels (top = 2): a level-1 block's
         // parent is its level-2 slot, and the top level (2) has no parent.
+        // A fresh OX dnode (shift 17, extent 3072) only reaches two levels
+        // here, so keep the legal C-origin minimum shift (12, extent 96).
         let dn = fresh_dnode();
+        dn.set_indblkshift(12).expect("set_indblkshift");
         dn.alloc_block(0, 100).expect("promote to level 2");
         assert_eq!(dn.top_level(), 2);
 

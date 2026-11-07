@@ -29,6 +29,12 @@ impl Dnode {
         Self::validate_attributes(ot, dblksz, bonustype, bonuslen)?;
         inner.phys.dn_type = ot;
         inner.phys.set_dblksz(dblksz);
+        // C `dnode_allocate` defaults the interior shift to
+        // `zfs_default_ibs` (17 — 128 KiB interiors): every dnode C
+        // allocates carries [`DN_MAX_INDBLKSHIFT`] unless the caller passes
+        // one (C `dmu_object_alloc_ibs`; space maps use 14, `space_map.c:61`
+        // — the caller overrides it through [`Self::set_indblkshift`]).
+        inner.phys.dn_indblkshift = DN_MAX_INDBLKSHIFT;
         inner.phys.dn_nlevels = 1; // `dnode_sync` raises it as interior lands (C keeps live dnodes at ≥ 1)
         inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
         inner.phys.dn_bonustype = bonustype;
@@ -150,10 +156,11 @@ impl Dnode {
     /// The interior (indirect) block size in bytes for a dnode, derived from
     /// its own `dn_indblkshift` (C `1 << dn_indblkshift`).
     ///
-    /// Oxide objects are always [`IND_BLOCKSIZE`] (shift 12), but a
-    /// C-origin object may carry a **larger** shift (e.g. 17 → 128 KiB), so
-    /// the read/write paths must honor the dnode's declared geometry rather
-    /// than hardcode the oxide default.
+    /// Oxide dnodes carry [`DN_MAX_INDBLKSHIFT`] (17 → 128 KiB) by default
+    /// (C `zfs_default_ibs`), space maps carry 14, and an imported C object
+    /// may carry any shift in the [`DN_MIN_INDBLKSHIFT`]–[`DN_MAX_INDBLKSHIFT`]
+    /// range — so the read/write paths must honor the dnode's declared
+    /// geometry rather than hardcode a default.
     #[must_use]
     pub const fn indblksize(phys: &DnodePhys) -> u64 {
         1u64 << phys.dn_indblkshift

@@ -12,7 +12,7 @@ impl Dnode {
     /// consolidated): if the slot is a hole, allocate pool space for it;
     /// drive the write-through ARC write; store the **final** blkptr in the
     /// bptree. The caller passes the block's full bytes (a data block's
-    /// `dblksz`, or an interior block's `IND_BLOCKSIZE`).
+    /// `dblksz`, or an interior block's `indblksize`).
     ///
     /// **C `dmu_write_policy` (dmu.c:2358):** the MOS is compressed
     /// unconditionally (`dmu_objset.c:648` — `os->os_compress =
@@ -498,8 +498,8 @@ impl Dnode {
         }
         // Honor the dnode's own interior-block geometry (C `dn_indblkshift`):
         // each interior block it (re)serializes carries `indblkptrs` child
-        // blkptrs (oxide's 4 KiB default, shift 12 → 32; a C-origin object
-        // may be larger, e.g. 17 → 1024).
+        // blkptrs (oxide's default shift 17 → 1024; a C-origin object at
+        // the shift-12 minimum → 32).
         let indblkptrs = Self::indblkptrs(&self.phys()) as usize;
         if indblkptrs == 0 {
             return Err(Error::Corrupt);

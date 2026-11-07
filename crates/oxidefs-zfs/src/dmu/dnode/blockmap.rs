@@ -35,6 +35,10 @@ impl Dnode {
     pub(super) fn alloc_block_locked(inner: &mut Inner, level: u64, blkid: u64) -> OxideResult<()> {
         let top = inner.bptree.top_level();
         let ntop = Self::tail_nblkptr(inner.phys.dn_bonuslen);
+        // The dnode's own branch factor (C `dnode_next_offset_level`'s
+        // `epbs = dn_indblkshift − 7`): every keying step below is by this
+        // dnode's interior-block children-per-block, not a global constant.
+        let indptrs = Self::indblkptrs(&inner.phys);
         if level > top {
             // A block above the tree's current top has nowhere to hang off
             // yet — a level-0 write below promotes first (the caller passes
@@ -54,12 +58,12 @@ impl Dnode {
                 // Interior-block layout: promote to the smallest height that
                 // holds this blkid, inserting every ancestor slot (C
                 // `dnode_increase_indirection`).
-                let t = Self::required_top(blkid, ntop);
+                let t = Self::required_top(blkid, ntop, indptrs);
                 if t + 1 > MAX_NLEVELS as u64 {
                     return Err(Error::NotSupported);
                 }
                 for l in 1..=t {
-                    let anc = Self::ancestor_of(blkid, 0, l);
+                    let anc = Self::ancestor_of(blkid, 0, l, indptrs);
                     if !inner.bptree.contains(l, anc) {
                         inner.bptree.insert(l, anc, BlkPtr::ZERO);
                     }
@@ -72,10 +76,10 @@ impl Dnode {
             _ => {
                 // An explicit interior slot at `level` (≤ top): valid iff it
                 // falls in the top level's span at this level —
-                // `ntop × 32^(top − level)` slots.
+                // `ntop × indptrs^(top − level)` slots.
                 let mut span = ntop;
                 for _ in 0..(top - level) {
-                    span *= IND_BLOCKPTRS;
+                    span = span.saturating_mul(indptrs);
                 }
                 if blkid >= span {
                     return Err(Error::InvalidArgument);
@@ -89,13 +93,13 @@ impl Dnode {
     }
 
     /// The C `dnode_next_offset_level` inverse: the slot at `top` that owns
-    /// a level-`level` block `blkid` is `blkid / 32^(top − level)` (for
-    /// `level = 0`, level 1's slot is `blkid / 32` = [`Self::top_of`]).
-    const fn ancestor_of(blkid: u64, level: u64, top: u64) -> u64 {
+    /// a level-`level` block `blkid` is `blkid / indptrs^(top − level)`
+    /// (`indptrs` = this dnode's interior-block children-per-block).
+    const fn ancestor_of(blkid: u64, level: u64, top: u64, indptrs: u64) -> u64 {
         let mut shift = 1u64;
         let mut i = 0u64;
         while i < top - level {
-            shift *= IND_BLOCKPTRS;
+            shift = shift.saturating_mul(indptrs);
             i += 1;
         }
         blkid / shift
@@ -103,14 +107,16 @@ impl Dnode {
 
     /// The top level (index) of the smallest tree that holds `blkid` level-0
     /// blocks given `ntop` top-level tail slots: the smallest `top` with
-    /// `blkid < ntop × 32^top` (the C `dnode_increase_indirection` target).
-    /// `ntop ≥ 1`; `top ≤ MAX_NLEVELS − 1` (`32^9 ≈ 5.5e11`, no u64 overflow).
-    const fn required_top(blkid: u64, ntop: u64) -> u64 {
+    /// `blkid < ntop × indptrs^top` (the C `dnode_increase_indirection`
+    /// target). `ntop ≥ 1`; capped at [`MAX_NLEVELS`] (the caller rejects it
+    /// as [`Error::NotSupported`]); `saturating_mul` keeps `span` overflow
+    /// safe up to `indptrs` 1024.
+    const fn required_top(blkid: u64, ntop: u64, indptrs: u64) -> u64 {
         let mut top = 0u64;
         let mut span = ntop;
-        while span <= blkid {
+        while span <= blkid && top < MAX_NLEVELS as u64 {
             top += 1;
-            span *= IND_BLOCKPTRS;
+            span = span.saturating_mul(indptrs);
         }
         top
     }
@@ -122,9 +128,10 @@ impl Dnode {
     pub fn ancestor_chain(&self, level: u64, blkid: u64) -> Vec<(u64, u64)> {
         let inner = self.inner.lock();
         let top = inner.bptree.top_level();
+        let indptrs = Self::indblkptrs(&inner.phys);
         let mut chain = Vec::new();
         for l in (level + 1)..=top {
-            chain.push((l, Self::ancestor_of(blkid, level, l)));
+            chain.push((l, Self::ancestor_of(blkid, level, l, indptrs)));
         }
         chain
     }
@@ -135,8 +142,9 @@ impl Dnode {
     /// state can be (re)serialized. Idempotent.
     pub(super) fn mark_ancestors_locked(inner: &mut Inner, level: u64, blkid: u64) {
         let top = inner.bptree.top_level();
+        let indptrs = Self::indblkptrs(&inner.phys);
         for l in (level + 1)..=top {
-            let anc = Self::ancestor_of(blkid, level, l);
+            let anc = Self::ancestor_of(blkid, level, l, indptrs);
             if !inner.bptree.contains(l, anc) {
                 inner.bptree.insert(l, anc, BlkPtr::ZERO);
             }
