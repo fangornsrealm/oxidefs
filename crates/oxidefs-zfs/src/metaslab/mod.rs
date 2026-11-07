@@ -53,6 +53,48 @@ pub const METASLAB_REGION_MAX: u64 = 1024 * 1024 * 1024;
 /// Transaction group number
 pub type Txg = TxgNumber;
 
+// ─────────────────────────────────────────────────────────────────────
+// C allocator constants (module/zfs/metaslab.c, include/sys/metaslab_impl.h)
+// ─────────────────────────────────────────────────────────────────────
+
+/// `MAX_LBAS` (metaslab_impl.h:283) — the per-alignment-bucket cursor array
+/// width. Bucket `i` holds the cursor for blocks whose alignment is `2^(i+1)`.
+const MAX_LBAS: usize = 64;
+
+// The 3-bit active mask of the C metaslab weight (`metaslab_impl.h:77-83`):
+// bit 63 = PRIMARY, bit 62 = SECONDARY, bit 61 = CLAIM. ORed into the weight
+// so an activated metaslab's sort key carries its role (a claim metaslab sorts
+// above a plain fresh one within the inactive class).
+const MSW_PRIMARY: u64 = 1 << 63;
+const MSW_SECONDARY: u64 = 1 << 62;
+const MSW_CLAIM: u64 = 1 << 61;
+const MSW_ACTIVE_MASK: u64 = MSW_PRIMARY | MSW_SECONDARY | MSW_CLAIM;
+
+/// The 54-bit count field of the C segment weight (bits 0..53).
+const MSW_COUNT_MASK: u64 = (1 << 54) - 1;
+
+/// `metaslab_df_max_search` (metaslab.c:192) — the forward search window the
+/// cursor picker scans before falling back to a by-size fit.
+const METASLAB_DF_MAX_SEARCH: u64 = 16 * 1024 * 1024;
+
+/// `metaslab_min_search_count` (metaslab.c:199) — the minimum number of free
+/// segments the picker scans before giving up on the forward window.
+const METASLAB_MIN_SEARCH_COUNT: u64 = 100;
+
+/// `metaslab_df_alloc_threshold` (metaslab.c:169, `SPA_OLD_MAXBLOCKSIZE`) —
+/// below this largest allocatable run the picker skips the forward search and
+/// uses a by-size (lowest) fit directly.
+const METASLAB_DF_ALLOC_THRESHOLD: u64 = 128 * 1024;
+
+/// `metaslab_df_free_pct` (metaslab.c:177) — below this free-space percentage
+/// the picker switches to a by-size (lowest) fit directly.
+const METASLAB_DF_FREE_PCT: u32 = 4;
+
+/// `zfs_metaslab_switch_threshold` (metaslab.c:266) — a metaslab is
+/// proactively passivated once its largest free segment's bucket has dropped
+/// this many buckets below the bucket it had when activated.
+const METASLAB_SWITCH_THRESHOLD: u64 = 2;
+
 /// Per-metaslab mutable state, guarded by a [`Mutex`] so [`Metaslab`] is a
 /// shared, `Send + Sync` handle (the C `metaslab_t`).
 #[derive(Debug)]
@@ -68,20 +110,37 @@ struct MsInner {
     /// Current txg
     current_txg: Txg,
 
-    /// Weight for allocation preference (C `ms_weight`, lower is preferred).
-    ///
-    /// Reserved for the weighted allocation policy (C `metaslab_alloc`
-    /// orders candidates by weight before taking space). The current MVP
-    /// policy is "first region with enough space" and does not consult the
-    /// weight, so this is stored for C parity but intentionally unused.
-    #[allow(dead_code)]
+    /// The current C metaslab weight (see [`metaslab_weight`]), kept current on
+    /// every alloc/free/activate/passivate. This is the sort key used by
+    /// [`MetaslabGroup::alloc_dva`]'s `find_valid_metaslab` walk (C `ms_weight`):
+    /// the segment `(idx, count)` with the active-mask bits (PRIMARY/SECONDARY/
+    /// CLAIM) ORed in.
     weight: u64,
 
-    /// Activation weight (C `ms_activation_weight`: 0 = primary,
-    /// 1 = secondary, 2 = claim). Same status as [`MsInner::weight`]:
-    /// stored for parity, not yet consulted by the allocation policy.
-    #[allow(dead_code)]
+    /// The weight at the moment this metaslab was activated (C
+    /// `ms_activation_weight`); `0` = not currently activated. Used by the
+    /// proactive passivation test ([`Metaslab::segment_may_passivate`]).
     activation_weight: u64,
+
+    /// Owning allocator index, or `-1` when inactive or claim-activated
+    /// (C `ms_allocator`). A claim metaslab deliberately keeps `-1` so it is
+    /// re-selected fresh each time via the `find_valid_metaslab` walk.
+    allocator: i32,
+
+    /// Whether this metaslab is an **active primary** (vs. an active secondary)
+    /// for `allocator` (C `ms_primary`).
+    primary: bool,
+
+    /// Whether this metaslab is **claim-activated** (C `ms_weight &
+    /// METASLAB_WEIGHT_CLAIM`): it hosts CLAIM copies and sorts to the top of
+    /// the inactive class, so claims keep landing here until it passivates.
+    claim: bool,
+
+    /// Per-alignment-bucket allocation cursors — vdev byte offsets, `0` = unset
+    /// (C `ms_lbas[MAX_LBAS]`, indexed by `highbit64(align) - 1`). The picker
+    /// packs allocations forward from the cursor and only falls back to a
+    /// by-size (lowest) fit after the forward window is exhausted.
+    lbas: [u64; MAX_LBAS],
 }
 
 /// A metaslab manages free space within a region of a vdev.
@@ -117,6 +176,43 @@ pub struct Metaslab {
     inner: Mutex<MsInner>,
 }
 
+/// The C default allocator count (`spa_num_allocators`, spa_misc.c:398) — the
+/// number of per-allocator sticky primary/secondary slots a group carries. On
+/// the parity-target host `spa_alloc_count` resolves to this value, and C's
+/// `mg_allocator[]` (a flexible array in `metaslab_impl.h:275`) is sized to it.
+const SPA_ALLOC_COUNT: usize = 4;
+
+/// One allocator's sticky metaslab bindings (C `metaslab_group_allocator_t`
+/// `mga_primary` / `mga_secondary`): the region ids of the metaslabs this
+/// allocator currently owns as its primary and secondary, or `None`. A CLAIM
+/// metaslab never binds a slot (C keeps `ms_allocator == -1` for claims).
+#[derive(Debug, Clone, Copy, Default)]
+struct AllocatorSlots {
+    /// Region id of this allocator's sticky **primary** metaslab, if any.
+    primary: Option<u64>,
+    /// Region id of this allocator's sticky **secondary** metaslab, if any.
+    secondary: Option<u64>,
+}
+
+/// The outcome of a C `metaslab_activate` attempt (its return code, reduced to
+/// the single-threaded OX model): drives `activated` in `metaslab_group_alloc`
+/// and therefore whether a failed allocation passivates the metaslab or simply
+/// re-sorts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivateStatus {
+    /// `error == 0` — activated for this request (or already active for it).
+    /// A failed allocation from it will passivate it (clear the slot).
+    Activated,
+    /// `EBUSY` / `EEXIST` — the metaslab is active (for another allocator, or
+    /// its slot is taken). Use it for this allocation but it was **not**
+    /// (re)bound to our slot, so a failure must not passivate it (C keeps the
+    /// active mask and re-sorts it).
+    Stealed,
+    /// Other error (`ENOSPC` — the metaslab has no space): skip to the next
+    /// candidate metaslab (C `metaslab_group_alloc`'s `continue`).
+    NoSpace,
+}
+
 /// Per-group mutable state, guarded by a [`Mutex`] so [`MetaslabGroup`] is
 /// a shared, `Send + Sync` handle (the C `metaslab_group_t`).
 #[derive(Debug)]
@@ -130,6 +226,11 @@ struct MgInner {
     /// Total allocated space (maintained on every alloc/free, like C
     /// `mg_alloc`)
     alloc_space: u64,
+
+    /// Per-allocator sticky primary/secondary metaslabs (C
+    /// `mg_allocator[allocator]`), indexed by allocator index
+    /// (`0..SPA_ALLOC_COUNT`).
+    allocators: [AllocatorSlots; SPA_ALLOC_COUNT],
 }
 
 /// A metaslab group manages all metaslabs for a vdev.
@@ -177,24 +278,35 @@ impl Metaslab {
     /// map.
     pub fn from_map(vd: Option<u64>, region: u64, map: SpaceMap) -> Self {
         let shift = map.shift();
+        let start = map.start();
         let size = if shift == 0 {
             map.size()
         } else {
             map.size() << shift
         };
+        let mut inner = MsInner {
+            map,
+            alloc_this_txg: 0,
+            current_txg: 0,
+            weight: 0,
+            activation_weight: 0,
+            allocator: -1,
+            primary: false,
+            claim: false,
+            lbas: [0; MAX_LBAS],
+        };
+        // C initializes the weight at creation (`metaslab_weight` →
+        // `metaslab_segment_weight`): a fully-free metaslab carries
+        // `(idx = log2(size), count = 1)`, which sorts it above any
+        // partially-allocated metaslab in `find_valid_metaslab`.
+        Self::recompute_weight(&mut inner);
         Metaslab {
             vd,
             region,
-            start: map.start(),
+            start,
             size,
             shift,
-            inner: Mutex::new(MsInner {
-                map,
-                alloc_this_txg: 0,
-                current_txg: 0,
-                weight: 0,
-                activation_weight: 0,
-            }),
+            inner: Mutex::new(inner),
         }
     }
 
@@ -260,19 +372,219 @@ impl Metaslab {
             .expect("set_meta_size: the head of a fresh metaslab is free");
     }
 
-    /// Allocate space from this metaslab (C `metaslab_alloc` → `space_map_alloc`):
-    /// take the lowest contiguous free region of at least `asize` bytes.
+    /// Allocate space from this metaslab (C `metaslab_alloc` →
+    /// `metaslab_df_alloc`): the **dynamic-fit** picker packs forward from the
+    /// per-alignment cursor within the search window, else falls back to the
+    /// smallest (by-size) free run that fits. Returns the offset within the
+    /// vdev, or `None` if no free run is large enough.
     ///
-    /// Returns the offset within the vdev, or `None` if no contiguous free
-    /// region is large enough.
+    /// This is the OX stand-in for C's range-tree `ms_lbas[]` cursor picker:
+    /// on a fresh metaslab it packs from the metaslab start (identical to the
+    /// old "lowest free region"), and it only diverges once frees create holes
+    /// ahead of the cursor (the C behaviour OX previously lacked).
     pub fn alloc(&self, asize: u64) -> Option<u64> {
         let mut st = self.inner.lock();
-        let units = self.units_from_bytes(asize);
-        let local = st.map.alloc(units).ok()?;
-        st.alloc_this_txg += self.bytes_from_units(units);
+        let (local, found_units) = self.alloc_df_locked(&mut st, asize, asize)?;
+        st.alloc_this_txg += self.bytes_from_units(found_units);
         // The map's `start` is the metaslab's vdev start; `local` is a unit
         // offset from it.
         Some(st.map.start() + self.bytes_from_units(local))
+    }
+
+    /// The C `metaslab_df_alloc` picker over this metaslab's space map (called
+    /// with the metaslab lock held): reserve `[local, local + found_units)`
+    /// (units) and return them, or `None` when nothing fits. Advances the
+    /// per-alignment cursor exactly as C `metaslab_block_picker` does.
+    fn alloc_df_locked(&self, st: &mut MsInner, asize: u64, max_asize: u64) -> Option<(u64, u64)> {
+        let units = self.units_from_bytes(asize);
+        if units == 0 {
+            return None;
+        }
+        let max_units = self.units_from_bytes(max_asize);
+        let shift = st.map.shift();
+        let unit = if shift == 0 { 1 } else { 1 << shift };
+
+        // C low-space fast path (`metaslab_df_alloc`): once the largest
+        // allocatable run drops below the threshold, or free space falls below
+        // the pct, skip the forward search and take a by-size fit directly.
+        let total_bytes = st.map.size() * unit;
+        let free_bytes = st.map.free_space() * unit;
+        let free_pct = if total_bytes > 0 {
+            free_bytes * 100 / total_bytes
+        } else {
+            0
+        };
+        let largest_bytes = Self::largest_free_run_bytes(&st.map);
+        let use_forward =
+            largest_bytes >= METASLAB_DF_ALLOC_THRESHOLD && free_pct >= METASLAB_DF_FREE_PCT as u64;
+
+        // The alignment bucket for the cursor (`highbit64(max_size & -max_size) - 1`).
+        let align = max_asize & (!max_asize + 1);
+        let bucket = if align > 1 {
+            (63 - align.leading_zeros()) as usize
+        } else {
+            0
+        };
+
+        let mut cursor = st.lbas[bucket];
+        let (local, found_units) = if use_forward {
+            match Self::block_picker(&st.map, &mut cursor, units, max_units) {
+                // C: on a pick, `*cursor = offset + found_size` —
+                // `block_picker` already advanced it; commit that value.
+                Some(p) => {
+                    st.lbas[bucket] = cursor;
+                    p
+                }
+                // C: the picker resets `*cursor = 0` on a no-fit and the
+                // by-size fallback runs with the cursor left at 0.
+                None => {
+                    st.lbas[bucket] = 0;
+                    // C by-size fallback: the smallest free run that fits.
+                    Self::by_size_fit(&st.map, units)?
+                }
+            }
+        } else {
+            // C low-space fast path (`metaslab_block_alloc` directly): the
+            // cursor is left untouched.
+            Self::by_size_fit(&st.map, units)?
+        };
+
+        // Commit the reservation (C `metaslab_block_alloc` reserves exactly
+        // `size` from the run's start, splitting the run).
+        st.map
+            .alloc_region(local, found_units)
+            .expect("alloc_df: the picked run is free");
+        Self::recompute_weight(st);
+        Some((local, found_units))
+    }
+
+    /// Recompute this metaslab's C weight from the current space map, preserving
+    /// the active-mask bits (C keeps `ms_weight & METASLAB_ACTIVE_MASK` stable
+    /// while the metaslab stays activated; only the segment `(idx, count)` part
+    /// moves as space is allocated / freed).
+    ///
+    /// The segment weight mirrors C `metaslab_weight_from_range_tree`: the
+    /// highest non-empty free-run bucket (byte-based `idx = unit_bucket +
+    /// ashift`) and the run count in it. A fully-free metaslab gets
+    /// `(idx = log2(size_bytes), count = 1)` — C's `metaslab_segment_weight`
+    /// special case — which sorts above any partially-allocated metaslab, so
+    /// fresh metaslabs are preferred (C "fresh = unused" ordering).
+    fn recompute_weight(st: &mut MsInner) {
+        let active = if st.allocator >= 0 {
+            if st.primary {
+                MSW_PRIMARY
+            } else {
+                MSW_SECONDARY
+            }
+        } else if st.claim {
+            MSW_CLAIM
+        } else {
+            0
+        };
+        let shift = st.map.shift();
+        let size_bytes = st.map.size() << shift;
+        let (idx, count) = if st.map.alloc_space() == 0 {
+            // C `metaslab_segment_weight`: idx = highbit64(size_bytes) - 1, count = 1.
+            (63u64 - u64::from(size_bytes.leading_zeros().min(63)), 1u64)
+        } else {
+            let h = st.map.histogram();
+            let mut found = None;
+            for i in (0..h.len()).rev() {
+                if h[i] != 0 {
+                    found = Some((i as u64 + shift, h[i]));
+                    break;
+                }
+            }
+            found.unwrap_or((0, 0))
+        };
+        st.weight = active | ((idx & 0x3F) << 54) | (count & MSW_COUNT_MASK);
+    }
+
+    /// The C `metaslab_block_picker`: find a free run at/after the cursor that
+    /// holds `units`, scanning forward within the search window (or up to the
+    /// minimum segment count). Advances `cursor` past the pick. Returns
+    /// `(local offset, reserved units)` or `None` (and resets the cursor).
+    fn block_picker(
+        map: &SpaceMap,
+        cursor: &mut u64,
+        units: u64,
+        max_units: u64,
+    ) -> Option<(u64, u64)> {
+        let unit = if map.shift() == 0 {
+            1
+        } else {
+            1 << map.shift()
+        };
+        if *cursor == 0 {
+            *cursor = map.start(); // C: *cursor = rt->rt_start
+        }
+        let mut first_found: Option<u64> = None; // vdev byte offset
+        let mut count = 0u64;
+        for e in map.entries() {
+            if e.typ != MapType::Free || e.run == 0 {
+                continue;
+            }
+            let off = map.start() + e.offset * unit; // run start (vdev bytes)
+            let end = off + e.run * unit;
+            if end <= *cursor {
+                continue; // run entirely ahead of the cursor — skip
+            }
+            let base = first_found.get_or_insert(off);
+            if off - *base > METASLAB_DF_MAX_SEARCH && count >= METASLAB_MIN_SEARCH_COUNT {
+                break; // window + count both exhausted
+            }
+            count += 1;
+            if e.run >= units {
+                let found = e.run.min(max_units);
+                *cursor = off + found * unit;
+                return Some((e.offset, found));
+            }
+        }
+        *cursor = 0; // C: no fit → reset cursor
+        None
+    }
+
+    /// The C by-size fallback: the smallest free run that holds `units` (on a
+    /// tie, the lowest offset). C `metaslab_block_alloc` reserves exactly
+    /// `size` units from the run's start (splitting it), so the returned
+    /// count is `units`, not the run's full length.
+    fn by_size_fit(map: &SpaceMap, units: u64) -> Option<(u64, u64)> {
+        let mut best: Option<(u64, u64)> = None; // (run_len, offset)
+        for e in map.entries() {
+            if e.typ != MapType::Free || e.run < units {
+                continue;
+            }
+            let Some((blen, _)) = best else {
+                best = Some((e.run, e.offset));
+                continue;
+            };
+            if e.run < blen {
+                best = Some((e.run, e.offset));
+            }
+        }
+        best.map(|(_, off)| (off, units))
+    }
+
+    /// The largest free run in this metaslab, in bytes (C
+    /// `metaslab_largest_allocatable`).
+    pub fn largest_allocatable(&self) -> u64 {
+        let st = self.inner.lock();
+        Self::largest_free_run_bytes(&st.map)
+    }
+
+    /// Free-run length helper: the largest FREE run in `map`, in bytes.
+    fn largest_free_run_bytes(map: &SpaceMap) -> u64 {
+        let unit = if map.shift() == 0 {
+            1
+        } else {
+            1 << map.shift()
+        };
+        map.entries()
+            .iter()
+            .filter(|e| e.typ == MapType::Free && e.run != 0)
+            .map(|e| e.run * unit)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Free space in this metaslab (C `metaslab_free` → `space_map_free`):
@@ -318,6 +630,9 @@ impl Metaslab {
         st.alloc_this_txg = st
             .alloc_this_txg
             .saturating_sub(self.bytes_from_units(units));
+        // Keep the C weight current on frees too (C `metaslab_free` re-sorts
+        // the metaslab by its new fragment-weighted free space).
+        Self::recompute_weight(&mut st);
         Ok(())
     }
 
@@ -362,6 +677,9 @@ impl Metaslab {
             .alloc_region(local, units)
             .expect("metaslab claim: region must be free");
         st.alloc_this_txg += self.bytes_from_units(units);
+        // Keep the C weight current on claims (a claim shrinks the allocatable
+        // set, so the fragment-weighted free space — the sort key — moves).
+        Self::recompute_weight(&mut st);
     }
 
     /// Unclaim space.
@@ -449,6 +767,7 @@ impl MetaslabGroup {
                 metaslabs: Vec::new(),
                 free_space: 0,
                 alloc_space: 0,
+                allocators: [AllocatorSlots::default(); SPA_ALLOC_COUNT],
             }),
         }
     }
@@ -868,6 +1187,394 @@ impl MetaslabGroup {
             .metaslabs
             .get(m)
             .map(|ms| ms.encode(blocksize))
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Component 3 — C-parity per-copy (PRIMARY / SECONDARY / CLAIM) selection
+    // (port of `metaslab_group_alloc`, module/zfs/metaslab.c:5012)
+    // ─────────────────────────────────────────────────────────────────
+
+    /// Allocate one DVA (a single copy of a ditto block) of `asize` bytes,
+    /// choosing its metaslab exactly as C `metaslab_group_alloc` does:
+    ///
+    /// * **per-copy demotion** (`metaslab.c:5020-5030`): how many of this
+    ///   group's own copies are already placed earlier decides the role — copy 0
+    ///   is PRIMARY, the group's first repeat is SECONDARY, its second repeat
+    ///   CLAIM (`prior_dvas` are the block's earlier copies as `(vdev, offset)`);
+    /// * **sticky fast-path** (`metaslab.c:5058-5087`): an allocator reuses its
+    ///   bound primary/secondary metaslab until it is passivated;
+    /// * **`find_valid_metaslab`** (`metaslab.c:4912`): metaslabs are walked in
+    ///   comparator order (inactive → primary → secondary, weight descending,
+    ///   start ascending); PRIMARY accepts the first that fits, while SECONDARY /
+    ///   CLAIM on an inactive metaslab additionally require it be **unique** vs
+    ///   every earlier copy on this top (`metaslab_is_unique`, `metaslab.c:4704`);
+    /// * **activation / passivation** (`metaslab_activate` / `metaslab_passivate`,
+    ///   `metaslab.c:3549` / `3700`): a chosen metaslab binds the allocator's
+    ///   primary/secondary slot (CLAIM keeps `ms_allocator == -1`); a failed
+    ///   allocation passivates it and the walk continues to the next candidate;
+    /// * **dynamic-fit picker** ([`Metaslab::alloc`]): the chosen offset packs
+    ///   from the per-alignment cursor, else the smallest fit.
+    ///
+    /// `allocator_in` is the C `spa_select_allocator` index (`0..spa_alloc_count`);
+    /// the DMU currently supplies `0` (see `DmuSuperblock::alloc_block_replicas`).
+    /// Returns the offset within this group's vdev, or `None` when no metaslab
+    /// can satisfy the copy (C `ENOSPC`).
+    pub fn alloc_dva(
+        &self,
+        asize: u64,
+        prior_dvas: &[(u64, u64)],
+        allocator_in: u32,
+    ) -> Option<u64> {
+        let mut g = self.inner.lock();
+        Self::alloc_dva_locked(&mut g, self.vd, asize, prior_dvas, allocator_in)
+    }
+
+    /// The C `metaslab_group_alloc` loop (called with the group lock held).
+    fn alloc_dva_locked(
+        g: &mut MgInner,
+        my_vd: Option<u64>,
+        asize: u64,
+        prior_dvas: &[(u64, u64)],
+        allocator_in: u32,
+    ) -> Option<u64> {
+        if g.metaslabs.is_empty() {
+            return None;
+        }
+        // C `metaslab.c:5035`: not enough ready metaslabs to spread across
+        // allocators → fall back to the 0th slot.
+        let allocator = if (allocator_in as u64) >= (g.metaslabs.len() as u64 / 3) {
+            0
+        } else {
+            allocator_in as usize % SPA_ALLOC_COUNT
+        };
+
+        // Per-copy demotion (C `metaslab.c:5020-5030`): count earlier copies on
+        // this group's own top → PRIMARY → SECONDARY → CLAIM.
+        let mut activation_weight = MSW_PRIMARY;
+        for &(vd, _) in prior_dvas {
+            if activation_weight == MSW_PRIMARY && Some(vd) == my_vd {
+                activation_weight = MSW_SECONDARY;
+            } else if activation_weight == MSW_SECONDARY && Some(vd) == my_vd {
+                activation_weight = MSW_CLAIM;
+                break;
+            }
+        }
+
+        // Metaslabs already examined this call (C `find_valid_metaslab`'s
+        // `search` cursor: each candidate is considered at most once, so the
+        // walk terminates instead of re-examining the same metaslabs).
+        let mut tried: Vec<u64> = Vec::new();
+        for _ in 0..(2 * g.metaslabs.len() + 1) {
+            // Sticky fast-path (C `metaslab.c:5058-5087`).
+            let mut chosen: Option<(usize, bool /* was_active */)> = None;
+            if activation_weight == MSW_PRIMARY {
+                if let Some(r) = g.allocators[allocator].primary {
+                    if let Some(i) = Self::index_of(g, r) {
+                        chosen = Some((i, true));
+                    }
+                }
+            } else if activation_weight == MSW_SECONDARY {
+                if let Some(r) = g.allocators[allocator].secondary {
+                    if let Some(i) = Self::index_of(g, r) {
+                        chosen = Some((i, true));
+                    }
+                }
+            }
+            let (idx, was_active) = match chosen {
+                Some(c) => c,
+                None => match Self::find_valid_locked(
+                    g,
+                    my_vd,
+                    activation_weight,
+                    prior_dvas,
+                    asize,
+                    &mut tried,
+                ) {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            tried.push(g.metaslabs[idx].region);
+
+            // C `metaslab.c:5119`: it went inactive since we chose it → re-select.
+            if was_active && !Self::is_active(g, idx) {
+                continue;
+            }
+            // C `metaslab.c:5149`: a CLAIM metaslab while allocating P/S.
+            if Self::weight_bit(g, idx, MSW_CLAIM) && activation_weight != MSW_CLAIM {
+                let w = {
+                    let mut st = g.metaslabs[idx].inner.lock();
+                    Metaslab::recompute_weight(&mut st);
+                    st.weight
+                };
+                Self::passivate(g, idx, w & !MSW_CLAIM);
+                continue;
+            }
+
+            let status = Self::activate(g, idx, allocator as i32, activation_weight);
+            let activated = match status {
+                ActivateStatus::Activated => true,
+                ActivateStatus::Stealed => false,
+                ActivateStatus::NoSpace => continue, // C: `continue` on ENOSPC
+            };
+
+            // C `metaslab.c:5196`: still can't hold the request → passivate, retry.
+            if !Self::should_allocate(g, idx, asize) {
+                Self::on_fail(g, idx, activated);
+                continue;
+            }
+
+            if let Some(off) = Self::block_alloc(g, idx, asize) {
+                if activated {
+                    Self::segment_may_passivate(g, idx);
+                }
+                let charged = g.metaslabs[idx].charged_bytes(asize);
+                g.free_space = g.free_space.saturating_sub(charged);
+                g.alloc_space += charged;
+                return Some(off);
+            }
+
+            // Allocation failed from this metaslab → passivate + retry
+            // (C `metaslab.c:5243-5292`).
+            Self::on_fail(g, idx, activated);
+        }
+        None
+    }
+
+    /// The index of the metaslab with region `region`, or `None`.
+    fn index_of(g: &MgInner, region: u64) -> Option<usize> {
+        g.metaslabs.iter().position(|m| m.region == region)
+    }
+
+    /// The region containing vdev byte `offset` in this group (for
+    /// `metaslab_is_unique`), or `None` if no metaslab covers it.
+    fn region_of(g: &MgInner, offset: u64) -> Option<u64> {
+        g.metaslabs
+            .iter()
+            .find(|m| m.start <= offset && offset < m.start + m.size)
+            .map(|m| m.region)
+    }
+
+    fn is_active(g: &MgInner, idx: usize) -> bool {
+        Self::weight_bit(g, idx, MSW_ACTIVE_MASK)
+    }
+
+    fn weight_bit(g: &MgInner, idx: usize, bit: u64) -> bool {
+        g.metaslabs[idx].inner.lock().weight & bit != 0
+    }
+
+    /// C `metaslab_should_allocate` (loaded fast path): the metaslab's largest
+    /// free run must hold the request.
+    fn should_allocate(g: &MgInner, idx: usize, asize: u64) -> bool {
+        g.metaslabs[idx].largest_allocatable() >= asize
+    }
+
+    /// C `metaslab_block_alloc` → `metaslab_df_alloc` (the dynamic-fit picker).
+    fn block_alloc(g: &MgInner, idx: usize, asize: u64) -> Option<u64> {
+        g.metaslabs[idx].alloc(asize)
+    }
+
+    /// C `find_valid_metaslab` (`metaslab.c:4912`): the first metaslab in
+    /// comparator order that holds the request and satisfies the role's
+    /// uniqueness rule, skipping metaslabs already examined this call.
+    fn find_valid_locked(
+        g: &mut MgInner,
+        my_vd: Option<u64>,
+        activation_weight: u64,
+        prior_dvas: &[(u64, u64)],
+        asize: u64,
+        tried: &mut Vec<u64>,
+    ) -> Option<(usize, bool /* was_active */)> {
+        // Comparator order (C `metaslab_compare`, `metaslab.c:931`): class
+        // ascending (inactive → primary → secondary), weight descending, start
+        // ascending.
+        let mut order: Vec<(usize, u8, u64, u64)> = (0..g.metaslabs.len())
+            .map(|i| {
+                let st = g.metaslabs[i].inner.lock();
+                let class = if st.allocator >= 0 {
+                    if st.primary {
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+                let weight = st.weight;
+                drop(st);
+                (i, class, weight, g.metaslabs[i].start)
+            })
+            .collect();
+        order.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        for &(i, _class, _weight, _start) in &order {
+            let region = g.metaslabs[i].region;
+            if tried.contains(&region) {
+                continue;
+            }
+            tried.push(region);
+            if !Self::should_allocate(g, i, asize) {
+                continue; // C: too small → next candidate
+            }
+            let was_active = g.metaslabs[i].inner.lock().allocator != -1;
+            // C `metaslab.c:4954`: PRIMARY (first allocation on this top) or an
+            // already-active metaslab (we're stealing one) needs no uniqueness.
+            if activation_weight == MSW_PRIMARY || was_active {
+                return Some((i, was_active));
+            }
+            // C `metaslab.c:4957-4964`: SECONDARY / CLAIM on an inactive metaslab
+            // must be unique versus every earlier copy on this top.
+            let unique = prior_dvas.iter().all(|&(vd, off)| {
+                if Some(vd) != my_vd {
+                    return true; // different top
+                }
+                match Self::region_of(g, off) {
+                    Some(r) => r != g.metaslabs[i].region,
+                    None => true,
+                }
+            });
+            if unique {
+                return Some((i, was_active));
+            }
+        }
+        None
+    }
+
+    /// C `metaslab_activate` + `metaslab_activate_allocator`
+    /// (`metaslab.c:3590` / `3549`), single-threaded.
+    fn activate(
+        g: &mut MgInner,
+        idx: usize,
+        allocator: i32,
+        activation_weight: u64,
+    ) -> ActivateStatus {
+        // `metaslab_activate`: already active? C returns 0 here (use as-is;
+        // `activated = true`) — whether for us or another allocator.
+        {
+            let st = g.metaslabs[idx].inner.lock();
+            if st.weight & MSW_ACTIVE_MASK != 0 {
+                return ActivateStatus::Activated;
+            }
+            if st.weight == 0 {
+                return ActivateStatus::NoSpace;
+            }
+        }
+        // CLAIM: no allocator slot (C keeps `ms_allocator == -1`); just flag it.
+        if activation_weight == MSW_CLAIM {
+            let mut st = g.metaslabs[idx].inner.lock();
+            st.claim = true;
+            st.allocator = -1;
+            st.primary = false;
+            st.activation_weight = st.weight;
+            st.weight |= MSW_CLAIM;
+            return ActivateStatus::Activated;
+        }
+        // PRIMARY / SECONDARY: bind the allocator's slot (free in the single-
+        // threaded model; a taken slot is C `EEXIST` → use as-is).
+        let want_primary = activation_weight == MSW_PRIMARY;
+        {
+            let slots = &mut g.allocators[allocator as usize];
+            let slot = if want_primary {
+                &mut slots.primary
+            } else {
+                &mut slots.secondary
+            };
+            if slot.is_some() {
+                return ActivateStatus::Stealed;
+            }
+            *slot = Some(g.metaslabs[idx].region);
+        }
+        {
+            let mut st = g.metaslabs[idx].inner.lock();
+            st.allocator = allocator;
+            st.primary = want_primary;
+            st.claim = false;
+            st.activation_weight = st.weight;
+            st.weight |= activation_weight;
+        }
+        ActivateStatus::Activated
+    }
+
+    /// C `metaslab_passivate` + `metaslab_passivate_allocator`
+    /// (`metaslab.c:3700` / `3668`): clear the owning slot, drop the activation
+    /// mask, and re-sort by the (non-active) weight.
+    fn passivate(g: &mut MgInner, idx: usize, new_weight: u64) {
+        let (owner, was_primary) = {
+            let st = g.metaslabs[idx].inner.lock();
+            (st.allocator, st.primary)
+        };
+        if owner >= 0 {
+            let slots = &mut g.allocators[owner as usize];
+            if was_primary {
+                slots.primary = None;
+            } else {
+                slots.secondary = None;
+            }
+        }
+        let mut st = g.metaslabs[idx].inner.lock();
+        st.allocator = -1;
+        st.primary = false;
+        st.claim = false;
+        st.activation_weight = 0;
+        st.weight = new_weight & !MSW_ACTIVE_MASK;
+    }
+
+    /// C `metaslab_segment_may_passivate` (`metaslab.c:3732`): proactively
+    /// passivate once the largest free run's bucket has fallen this far below
+    /// the bucket at activation, unless one run still dominates the free space
+    /// (the 15/16 rule).
+    fn segment_may_passivate(g: &mut MgInner, idx: usize) {
+        let activation_idx = {
+            let st = g.metaslabs[idx].inner.lock();
+            (st.activation_weight >> 54) & 0x3F
+        };
+        // 15/16 rule: a single dominant free run → not fragmented → keep it.
+        let (largest, total) = {
+            let st = g.metaslabs[idx].inner.lock();
+            let unit = if st.map.shift() == 0 {
+                1
+            } else {
+                1 << st.map.shift()
+            };
+            (
+                Metaslab::largest_free_run_bytes(&st.map),
+                st.map.free_space() * unit,
+            )
+        };
+        if largest > total * 15 / 16 {
+            return;
+        }
+        let current_idx = {
+            let mut st = g.metaslabs[idx].inner.lock();
+            Metaslab::recompute_weight(&mut st);
+            (st.weight >> 54) & 0x3F
+        };
+        if current_idx <= activation_idx.saturating_sub(METASLAB_SWITCH_THRESHOLD) {
+            let w = {
+                let st = g.metaslabs[idx].inner.lock();
+                st.weight & !MSW_ACTIVE_MASK
+            };
+            Self::passivate(g, idx, w);
+        }
+    }
+
+    /// C `metaslab_group_alloc`'s `next:` bookkeeping (`metaslab.c:5262-5281`):
+    /// recompute the weight; passivate (clear the slot) if we activated it,
+    /// otherwise keep the active mask (we used another allocator's metaslab).
+    fn on_fail(g: &mut MgInner, idx: usize, activated: bool) {
+        let new_weight = {
+            let mut st = g.metaslabs[idx].inner.lock();
+            Metaslab::recompute_weight(&mut st);
+            st.weight
+        };
+        if activated {
+            Self::passivate(g, idx, new_weight);
+        }
+        // else: recompute_weight already preserved the active mask — no change.
     }
 }
 
@@ -1448,5 +2155,188 @@ mod tests {
             mg.replay_log_spacemaps(&[0, 0], &logs),
             Err(Error::Corrupt)
         ));
+    }
+
+    // ── Component 3: per-copy (PRIMARY / SECONDARY / CLAIM) selection ──────
+
+    /// Map a vdev byte offset to the owning metaslab region of a
+    /// [`MetaslabGroup::from_geometry`] group (metaslab `m` spans
+    /// `[data_start + m·ms_size, data_start + (m+1)·ms_size)`).
+    fn region_of_offset(offset: u64, data_start: u64, ms_size: u64) -> u64 {
+        (offset - data_start) / ms_size
+    }
+
+    #[test]
+    fn alloc_dva_spreads_a_triplicated_block_across_metaslabs() {
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 18; // 256 KiB metaslabs
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        const DATA_START: u64 = 5 * 1024 * 1024;
+        let mg = MetaslabGroup::from_geometry(Some(0), A_SHIFT, MS_SHIFT, DATA_START, 3 * MS_SIZE)
+            .unwrap();
+        assert_eq!(mg.num_metaslabs(), 3);
+
+        // One triplicated block laid out per-copy (C `metaslab_alloc_dva_range`):
+        // copy 0 PRIMARY, copy 1 SECONDARY, copy 2 CLAIM.
+        let d0 = mg.alloc_dva(4096, &[], 0).unwrap();
+        let d1 = mg.alloc_dva(4096, &[(0, d0)], 0).unwrap();
+        let d2 = mg.alloc_dva(4096, &[(0, d0), (0, d1)], 0).unwrap();
+
+        // Fresh pool: the three copies land in three distinct metaslabs, at
+        // the head of each (C `metaslab_group_alloc` demotion + uniqueness).
+        assert_eq!(region_of_offset(d0, DATA_START, MS_SIZE), 0);
+        assert_eq!(region_of_offset(d1, DATA_START, MS_SIZE), 1);
+        assert_eq!(region_of_offset(d2, DATA_START, MS_SIZE), 2);
+        assert_eq!(d0, DATA_START);
+        assert_eq!(d1, DATA_START + MS_SIZE);
+        assert_eq!(d2, DATA_START + 2 * MS_SIZE);
+    }
+
+    #[test]
+    fn alloc_dva_second_block_reuses_sticky_metaslabs() {
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 18;
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        const DATA_START: u64 = 5 * 1024 * 1024;
+        let mg = MetaslabGroup::from_geometry(Some(0), A_SHIFT, MS_SHIFT, DATA_START, 3 * MS_SIZE)
+            .unwrap();
+
+        // Block 1 establishes the sticky primaries/secondaries + the claim metaslab.
+        let b1c0 = mg.alloc_dva(4096, &[], 0).unwrap();
+        let b1c1 = mg.alloc_dva(4096, &[(0, b1c0)], 0).unwrap();
+        let b1c2 = mg.alloc_dva(4096, &[(0, b1c0), (0, b1c1)], 0).unwrap();
+        assert_eq!(
+            (
+                region_of_offset(b1c0, DATA_START, MS_SIZE),
+                region_of_offset(b1c1, DATA_START, MS_SIZE),
+                region_of_offset(b1c2, DATA_START, MS_SIZE)
+            ),
+            (0, 1, 2)
+        );
+
+        // Block 2 reuses those metaslabs (sticky P/S, and the claim metaslab
+        // stays claim-activated so the third copy keeps landing there), each
+        // offset packing forward right after block 1's.
+        let b2c0 = mg.alloc_dva(4096, &[], 0).unwrap();
+        let b2c1 = mg.alloc_dva(4096, &[(0, b2c0)], 0).unwrap();
+        let b2c2 = mg.alloc_dva(4096, &[(0, b2c0), (0, b2c1)], 0).unwrap();
+        assert_eq!(b2c0, b1c0 + 4096);
+        assert_eq!(b2c1, b1c1 + 4096);
+        assert_eq!(b2c2, b1c2 + 4096);
+    }
+
+    #[test]
+    fn alloc_dva_secondary_is_rejected_off_the_primarys_metaslab() {
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 18;
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        const DATA_START: u64 = 5 * 1024 * 1024;
+        let mg = MetaslabGroup::from_geometry(Some(0), A_SHIFT, MS_SHIFT, DATA_START, 2 * MS_SIZE)
+            .unwrap();
+        assert_eq!(mg.num_metaslabs(), 2);
+
+        // PRIMARY → ms0. SECONDARY must not reuse ms0 (it is non-unique — it
+        // already holds copy 0), so it lands in the unique ms1.
+        let d0 = mg.alloc_dva(4096, &[], 0).unwrap();
+        let d1 = mg.alloc_dva(4096, &[(0, d0)], 0).unwrap();
+        assert_eq!(region_of_offset(d0, DATA_START, MS_SIZE), 0);
+        assert_eq!(region_of_offset(d1, DATA_START, MS_SIZE), 1);
+    }
+
+    #[test]
+    fn alloc_dva_claim_reuses_active_metaslab_when_none_unique_left() {
+        // With only two metaslabs, a triplicated block's third (CLAIM) copy has
+        // no *unique* inactive metaslab. C does not fail this: `find_valid_metaslab`
+        // accepts an already-active metaslab *before* the uniqueness check
+        // (metaslab.c:4954, the `*was_active` short-circuit), so the claim reuses
+        // the active primary rather than returning ENOSPC.
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 18;
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        const DATA_START: u64 = 5 * 1024 * 1024;
+        let mg = MetaslabGroup::from_geometry(Some(0), A_SHIFT, MS_SHIFT, DATA_START, 2 * MS_SIZE)
+            .unwrap();
+
+        let d0 = mg.alloc_dva(4096, &[], 0).unwrap();
+        let d1 = mg.alloc_dva(4096, &[(0, d0)], 0).unwrap();
+        let d2 = mg.alloc_dva(4096, &[(0, d0), (0, d1)], 0);
+
+        // The claim succeeds by reusing the active primary (ms0) — not ENOSPC.
+        assert_eq!(region_of_offset(d2.unwrap(), DATA_START, MS_SIZE), 0);
+        assert_ne!(d2.unwrap(), d0); // a distinct offset from the primary copy
+    }
+
+    #[test]
+    fn alloc_dva_returns_none_when_no_metaslab_holds_the_request() {
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 18;
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        const DATA_START: u64 = 5 * 1024 * 1024;
+        let mg = MetaslabGroup::from_geometry(Some(0), A_SHIFT, MS_SHIFT, DATA_START, 3 * MS_SIZE)
+            .unwrap();
+
+        // A request larger than any single metaslab can never be satisfied
+        // (C `metaslab_group_alloc` returns -1 / ENOSPC).
+        assert!(mg.alloc_dva(2 * MS_SIZE, &[], 0).is_none());
+    }
+
+    #[test]
+    fn alloc_dva_passivates_a_sticky_primary_that_cant_hold_the_request() {
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 16; // 64 KiB metaslabs
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        const DATA_START: u64 = 5 * 1024 * 1024;
+        let mg = MetaslabGroup::from_geometry(Some(0), A_SHIFT, MS_SHIFT, DATA_START, 2 * MS_SIZE)
+            .unwrap();
+
+        // Occupy a sliver of ms0 → it becomes allocator 0's sticky primary.
+        let sliver = mg.alloc_dva(4096, &[], 0).unwrap();
+        assert_eq!(region_of_offset(sliver, DATA_START, MS_SIZE), 0);
+
+        // A 64 KiB request exceeds ms0's largest free run (60 KiB): the sticky
+        // primary is passivated and the block moves to the next metaslab.
+        let big = mg.alloc_dva(MS_SIZE, &[], 0).unwrap();
+        assert_eq!(region_of_offset(big, DATA_START, MS_SIZE), 1);
+    }
+
+    // ── Component 3: the dynamic-fit picker (C `metaslab_df_alloc`) ─────────
+
+    #[test]
+    fn metaslab_reuses_a_hole_once_the_forward_run_exhausts() {
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 20; // 1 MiB = 256 × 4 KiB units
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        const REQ: u64 = 128 * 1024; // 128 KiB = 32 units
+        let ms = Metaslab::new_with_shift(None, 0, 0, MS_SIZE, A_SHIFT).unwrap();
+
+        // Two forward requests, then free the first (a hole ahead of the cursor).
+        assert_eq!(ms.alloc(REQ).unwrap(), 0);
+        assert_eq!(ms.alloc(REQ).unwrap(), REQ);
+        ms.free(0, REQ).unwrap();
+        // The picker keeps packing forward into the large trailing run...
+        let mut off = 2 * REQ;
+        for _ in 0..6 {
+            assert_eq!(ms.alloc(REQ).unwrap(), off);
+            off += REQ;
+        }
+        // ...until the trailing run is exhausted; the by-size (lowest) fit then
+        // reuses the earliest hole — the one freed at the head.
+        assert_eq!(ms.alloc(REQ).unwrap(), 0);
+        // And the metaslab is now full.
+        assert!(ms.alloc(REQ).is_none());
+    }
+
+    #[test]
+    fn metaslab_low_space_takes_a_by_size_fit_directly() {
+        const A_SHIFT: u64 = 12;
+        const MS_SHIFT: u64 = 18; // 256 KiB = 64 units
+        const MS_SIZE: u64 = 1 << MS_SHIFT;
+        let ms = Metaslab::new_with_shift(None, 0, 0, MS_SIZE, A_SHIFT).unwrap();
+
+        // Occupy the front 192 KiB so the largest free run (64 KiB) drops below
+        // the 128 KiB forward-search threshold → the picker takes a by-size
+        // (lowest) fit directly, leaving the per-alignment cursor untouched.
+        assert_eq!(ms.alloc(192 * 1024).unwrap(), 0);
+        assert_eq!(ms.alloc(32 * 1024).unwrap(), 192 * 1024);
     }
 }

@@ -239,10 +239,18 @@ pub struct ObjsetRecord {
     pub used: u64,
     /// The object registry: `objid → dnode offset`.
     pub objects: BTreeMap<u64, u64>,
+    /// Object ids already handed out (`next_object` / `next_zoid`) but not
+    /// yet materialized (no dnode, absent from `objects`) — e.g. the pre-wired
+    /// canonical space-map ids at pool create. These must survive a
+    /// close/reopen: `Objset::open` seeds its claim set from here, and a
+    /// later `next_object` on the re-opened objset would otherwise re-hand
+    /// them (the in-memory-only claim set was lost at open, letting a
+    /// dataset's dir/dsobj/childmap collide with the space-map slots).
+    pub claimed: BTreeSet<u64>,
 }
 
 impl ObjsetRecord {
-    /// A fresh record (no objects).
+    /// A fresh record (no objects, no claims).
     #[must_use]
     pub fn new(blocksize: u64) -> Self {
         Self {
@@ -250,6 +258,7 @@ impl ObjsetRecord {
             quota: 0,
             used: 0,
             objects: BTreeMap::new(),
+            claimed: BTreeSet::new(),
         }
     }
 }
@@ -380,6 +389,48 @@ impl SpaSpace {
             let idx = (st.rotor + step) % n;
             let vdev = st.groups[idx].0;
             let off = st.groups[idx].1.alloc(asize);
+            if let Some(off) = off {
+                st.rotor = (idx + 1) % n;
+                return Some((vdev, off));
+            }
+        }
+        None
+    }
+
+    /// Allocate one DVA — a single copy of a ditto block — of `asize` bytes,
+    /// with the C per-copy (PRIMARY / SECONDARY / CLAIM) metaslab selection:
+    /// `prior_dvas` are this block's already-placed earlier copies as
+    /// `(vdev, offset)` (`metaslab.c:5020-5030` demotion + `metaslab.c:4704`
+    /// uniqueness), and `allocator` the C `spa_select_allocator` index (the
+    /// DMU supplies `0`). Returns `(vdev, offset)` for the top that satisfied
+    /// it, or `None` when no top can satisfy the copy (C `ENOSPC`).
+    ///
+    /// C `metaslab_alloc_dva_range` (`metaslab.c:5431`): for copy `d > 0` the
+    /// rotor walk resumes at the group *after* the one that owns copy `d-1`
+    /// (`vdev_get_mg(vd, mc)->mg_next`) — that is what spreads ditto across
+    /// distinct tops in the multi-top case.
+    pub fn alloc_dva(
+        &self,
+        asize: u64,
+        prior_dvas: &[(u64, u64)],
+        allocator: u32,
+    ) -> Option<(u64, u64)> {
+        let mut st = self.inner.lock();
+        let n = st.groups.len();
+        if n == 0 {
+            return None;
+        }
+        let start = match prior_dvas.last() {
+            Some(&(prev, _)) => match st.groups.iter().position(|&(id, _)| id == prev) {
+                Some(p) => (p + 1) % n, // C `mg_next`
+                None => st.rotor,
+            },
+            None => st.rotor,
+        };
+        for step in 0..n {
+            let idx = (start + step) % n;
+            let vdev = st.groups[idx].0;
+            let off = st.groups[idx].1.alloc_dva(asize, prior_dvas, allocator);
             if let Some(off) = off {
                 st.rotor = (idx + 1) % n;
                 return Some((vdev, off));
@@ -736,6 +787,15 @@ impl DmuSuperblock {
     /// triplicated MOS block occupies three separate allocations (each reserving
     /// its own asize), not one.
     ///
+    /// **C-model pools** take the C per-copy path
+    /// (`metaslab_alloc_range`, `metaslab.c:6001`): copy 0 is PRIMARY, the
+    /// first repeat on a top is SECONDARY, the next CLAIM (demotion on the
+    /// earlier copies' tops), each picked by the group's sticky /
+    /// `find_valid_metaslab` walk with the earlier copies as the uniqueness
+    /// reference — so a triplicated block lands on three *distinct*
+    /// metaslabs, and a failed copy rolls the earlier ones back
+    /// (`metaslab_unalloc_dva`).
+    ///
     /// **Offset encoding:** each slot stores `(vdev, offset + 1)` — the
     /// `(0, 0)` slot is the "no replica" sentinel, and the `+1` keeps a real
     /// replica at **offset 0** (C allocates from asize 0 up) distinguishable
@@ -745,13 +805,42 @@ impl DmuSuperblock {
     /// # Errors
     ///
     /// [`Error::NoSpaceLeft`] when any of the `copies` allocations cannot be
-    /// satisfied (the earlier ones in the loop stay allocated — the caller
-    /// releases them on the error path).
+    /// satisfied (C-model pools roll the earlier replicas back; a legacy pool
+    /// leaves them allocated — the caller releases them on the error path).
     pub fn alloc_block_replicas(&mut self, size: u64, copies: u8) -> OxideResult<[(u64, u64); 3]> {
+        let asize = self.psize_to_asize(size);
+        let space = self.c_space.clone();
+        let Some(space) = space else {
+            // Legacy (Old-layout) pool: the bump + first-fit allocator
+            // (behavior unchanged — the earlier replicas stay allocated on a
+            // failure; the caller releases them on the error path).
+            let mut dvas = [(0u64, 0u64); 3];
+            for i in 0..copies.min(3) as usize {
+                let off = self.space.alloc(asize)?;
+                dvas[i] = (0, off + 1); // offset+1: 0 in a slot means "no replica"
+            }
+            return Ok(dvas);
+        };
+
+        // C-model: per-copy PRIMARY / SECONDARY / CLAIM selection with the
+        // C `metaslab_alloc_range` rollback on a failed copy.
         let mut dvas = [(0u64, 0u64); 3];
+        let mut prior: Vec<(u64, u64)> = Vec::new();
         for i in 0..copies.min(3) as usize {
-            let (vdev, off) = self.alloc_block(size)?;
-            dvas[i] = (vdev, off + 1); // offset+1: 0 in a slot means "no replica"
+            match space.alloc_dva(asize, &prior, 0) {
+                Some((vdev, off)) => {
+                    dvas[i] = (vdev, off + 1); // offset+1: 0 in a slot means "no replica"
+                    prior.push((vdev, off));
+                }
+                None => {
+                    // C `metaslab_alloc_range` (metaslab.c:6032-6041): roll the
+                    // already-placed earlier copies back before failing.
+                    for &(vdev, off) in prior.iter() {
+                        let _ = space.free(vdev, off, asize);
+                    }
+                    return Err(Error::NoSpaceLeft);
+                }
+            }
         }
         Ok(dvas)
     }
@@ -936,6 +1025,21 @@ impl DmuSuperblock {
             v.extend_from_slice(&slot.to_le_bytes());
             v.extend_from_slice(&blkptr_raw_to_bytes(&bp.to_raw()));
         }
+        // The claimed object ids (handed out, not yet materialized — the
+        // durable half of the claim set, so a re-opened objset cannot re-hand
+        // them): a trailing, self-terminating section, like the C-view one —
+        // a blob without it (the old format) deserializes with no claims.
+        let mut claims: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+        for (&os_id, rec) in &self.objsets {
+            for &objid in &rec.claimed {
+                claims.push((os_id, objid));
+            }
+        }
+        v.extend_from_slice(&(claims.len() as u32).to_le_bytes());
+        for (os_id, objid) in claims {
+            v.extend_from_slice(&os_id.to_le_bytes());
+            v.extend_from_slice(&objid.to_le_bytes());
+        }
         v
     }
 
@@ -989,6 +1093,7 @@ impl DmuSuperblock {
                     quota,
                     used,
                     objects,
+                    claimed: BTreeSet::new(),
                 },
             );
         }
@@ -1004,6 +1109,21 @@ impl DmuSuperblock {
                 let slot = r.u64()?;
                 let raw = blkptr_raw_from_bytes(r.take(mem::size_of::<BlkPtrRaw>())?);
                 c_views.insert((os_id, objid), (BlkPtr::from_raw(raw), slot));
+            }
+        }
+
+        // The claimed ids: a second trailing section, the same self-terminating
+        // pattern — an old-format blob (or its zeroed device tail) yields no
+        // claims.
+        if r.pos < r.buf.len() {
+            for _ in 0..r.u32()? {
+                let os_id = r.u64()?;
+                let objid = r.u64()?;
+                objsets
+                    .get_mut(&os_id)
+                    .expect("a claimed id names a registered objset")
+                    .claimed
+                    .insert(objid);
             }
         }
 
@@ -1256,6 +1376,9 @@ mod tests {
         rec.used = 65536;
         rec.objects.insert(1, d1.1);
         rec.objects.insert(7, d2.1);
+        // The claimed (handed-out, unmaterialized) ids round-trip too.
+        rec.claimed.insert(32);
+        rec.claimed.insert(140);
         // The A→B C-dnode-array view (K9 C) round-trips too.
         let mut bp = BlkPtr::ZERO;
         bp.blk_dva[0] = crate::io::blkptr::Dva {
@@ -1271,12 +1394,15 @@ mod tests {
         let bytes = sb.serialize();
         let back = DmuSuperblock::deserialize(&bytes).unwrap();
         assert_eq!(back.serialize(), bytes);
+        let claims: BTreeSet<u64> = [32u64, 140].into_iter().collect();
+        assert_eq!(back.objsets.get(&o1).unwrap().claimed, claims);
 
-        // A v1 blob without the trailing section (the old format — truncated
-        // at the `objsets` section) still deserializes: empty view.
-        let legacy = &bytes[..bytes.len() - 156]; // cut the whole `c_views` section (4 + 152)
+        // A v1 blob without the trailing sections (the old format — truncated
+        // at the `objsets` section) still deserializes: empty view, no claims.
+        let legacy = &bytes[..bytes.len() - 192]; // cut `claims` (4 + 32) + `c_views` (4 + 152)
         let back = DmuSuperblock::deserialize(legacy).unwrap();
         assert!(back.c_views.is_empty());
+        assert!(back.objsets.get(&o1).unwrap().claimed.is_empty());
     }
 
     #[test]

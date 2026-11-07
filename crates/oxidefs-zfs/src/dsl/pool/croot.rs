@@ -618,7 +618,7 @@ pub(super) fn c_root_superblock(
                 #[cfg(not(feature = "no_std"))]
                 dbg_dump_c_replay(&entries, &fetched, ashift, ms_shift);
                 let group = MetaslabGroup::decode_from_array(
-                    None,
+                    Some(top.vdev_id), // vd: matches the id this group is registered under
                     ashift,
                     ms_shift,
                     0,
@@ -639,7 +639,13 @@ pub(super) fn c_root_superblock(
                     .ashift_hint
                     .filter(|h| (*h).ge(&ASHIFT_MIN) && (*h).le(&ASHIFT_MAX))
                     .unwrap_or(ASHIFT_MIN);
-                let group = MetaslabGroup::from_geometry(None, ashift, ms_shift, 0, vdev_size)?;
+                let group = MetaslabGroup::from_geometry(
+                    Some(top.vdev_id),
+                    ashift,
+                    ms_shift,
+                    0,
+                    vdev_size,
+                )?;
                 let count = group.metaslab_count() as usize;
                 (group, alloc::vec![None; count])
             }

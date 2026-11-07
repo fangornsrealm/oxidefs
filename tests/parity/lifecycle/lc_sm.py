@@ -32,11 +32,18 @@ def bf(x, low, ln):
     return (x >> low) & ((1 << ln) - 1)
 
 
-def decode_entries(data):
-    """Walk LE u64 words; yield dicts for each entry (1- or 2-word)."""
+def decode_entries(data, length=None):
+    """Walk LE u64 words; yield dicts for each entry (1- or 2-word).
+
+    `length` bounds the decode at the map's smp_length (valid bytes),
+    matching C's space_map_load_length(). Without it we would decode
+    the zeroed padding beyond the map as bogus 1-word entries.
+    A 2-word entry is only consumed if both words fall within the bound.
+    """
     out = []
     i = 0
-    n = len(data) // 8
+    avail = len(data) if length is None else min(len(data), length)
+    n = avail // 8
     while i < n:
         w = struct.unpack_from("<Q", data, i * 8)[0]
         pref = bf(w, 62, 2)
@@ -45,6 +52,8 @@ def decode_entries(data):
                             offset=bf(w, 16, 47), run=bf(w, 0, 15) + 1))
             i += 1
         elif pref == 3:
+            if i + 2 > n:
+                break  # would straddle the valid bound; treat as terminator
             w1 = struct.unpack_from("<Q", data, (i + 1) * 8)[0]
             out.append(dict(kind="2W", type=bf(w1, 63, 1),
                             offset=bf(w1, 0, 63),
@@ -149,7 +158,7 @@ def main():
             continue
         bp = M.decode_blkptr(d, 64)
         data = M.read_block(img, bp)
-        ents = decode_entries(data)
+        ents = decode_entries(data, smp_length)
         alloc_units = sum(e["run"] for e in ents if e["kind"] in ("E", "2W") and e["type"] == 0)
         free_units = sum(e["run"] for e in ents if e["kind"] in ("E", "2W") and e["type"] == 1)
         minoff = min((e["offset"] for e in ents if e["kind"] in ("E", "2W")), default=0)

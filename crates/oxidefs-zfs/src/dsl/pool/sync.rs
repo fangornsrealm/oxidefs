@@ -338,7 +338,21 @@ impl DslPool {
                     // below carrying the stamped header). Pre-wired but not
                     // yet materialized (the create pool's first sync) is a
                     // fresh object at its canonical id.
-                    let objid = slot.unwrap_or_else(|| mos.next_object());
+                    let mut objid = slot.unwrap_or_else(|| mos.next_object());
+                    // Stale pre-wired slot: the id is now a non-space-map
+                    // object (re-handed before the map was materialized).
+                    // The drain path clears such a slot at the top of this
+                    // loop; the fresh path must too — otherwise `set_bonus`
+                    // of the 320-byte header on the foreign dnode fails
+                    // (`InvalidArgument`). Hand out a fresh id instead of
+                    // failing the sync.
+                    if slot.is_some()
+                        && mos.contains_object(objid)
+                        && mos.object_type(objid) != Some(ot::SPACE_MAP)
+                    {
+                        *slot = None;
+                        objid = mos.next_object();
+                    }
                     let fresh = slot.is_none() || !mos.contains_object(objid);
                     phys.smp_object = objid;
                     // The `com.delphix:spacemap_histogram` feature is active
@@ -509,14 +523,22 @@ impl DslPool {
         for job in core::mem::take(&mut self.early_jobs) {
             let check = job.check;
             let sync = job.sync;
-            check(self).map_err(|e| e)?;
-            sync(self, txg).map_err(|e| e)?;
+            check(self).map_err(|e| {
+                e
+            })?;
+            sync(self, txg).map_err(|e| {
+                e
+            })?;
         }
         for job in core::mem::take(&mut self.sync_jobs) {
             let check = job.check;
             let sync = job.sync;
-            check(self).map_err(|e| e)?;
-            sync(self, txg).map_err(|e| e)?;
+            check(self).map_err(|e| {
+                e
+            })?;
+            sync(self, txg).map_err(|e| {
+                e
+            })?;
         }
         // The ZIL sync / clean step (C `dmu_objset_sync` → `zil_sync` +
         // `dsl_pool_sync_done` → `zil_clean`): per dataset, mark `txg`'s
@@ -527,7 +549,9 @@ impl DslPool {
         let mut changed: Vec<u64> = Vec::new();
         for (dsobj, ds) in self.datasets.iter_mut() {
             let before = ds.zil.lock().header;
-            ds.zil_sync(txg64, &mut self.sb).map_err(|e| e)?;
+            ds.zil_sync(txg64, &mut self.sb).map_err(|e| {
+                e
+            })?;
             if ds.zil.lock().header != before {
                 changed.push(*dsobj);
             }
@@ -618,11 +642,17 @@ impl DslPool {
                 // error).
                 let data_dirty: Vec<u64> = self.data_dirty.iter().copied().collect();
                 for dsobj in &data_dirty {
-                    self.assemble_data_root(*dsobj, txg).map_err(|e| e)?;
+                    self.assemble_data_root(*dsobj, txg).map_err(|e| {
+                        e
+                    })?;
                 }
-                let (added, wrote) = self.sync_space_maps(txg).map_err(|e| e)?;
+                let (added, wrote) = self.sync_space_maps(txg).map_err(|e| {
+                    e
+                })?;
                 if self.mos_dirty || added || wrote || !data_dirty.is_empty() {
-                    self.assemble_mos_root(txg).map_err(|e| e)?;
+                    self.assemble_mos_root(txg).map_err(|e| {
+                        e
+                    })?;
                 } else {
                     break;
                 }
@@ -639,7 +669,9 @@ impl DslPool {
         // Commit the durable state (the ZIL step above may have advanced
         // the allocator; the refresh just wrote new blocks) before the
         // labels — the crash-consistent order (data first, identity last).
-        self.persist_superblock(txg).map_err(|e| e)?;
+        self.persist_superblock(txg).map_err(|e| {
+            e
+        })?;
 
         self.dirty_space = 0;
         self.last_sync_txg = txg;

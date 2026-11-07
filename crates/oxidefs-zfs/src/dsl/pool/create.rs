@@ -168,8 +168,17 @@ impl DslPool {
         // allocator (and the superblock blob at [`SUPERBLOCK_OFFSET`]) are
         // inert — a C-model pool must not write that blob, or it would clobber
         // C-managed space at offset 0 (`DmuSuperblock::persist` no-ops it).
+        // The group's `vd` is this top's vdev id — **0** for a single-top pool
+        // (C `metaslab_group_alloc`'s per-copy demotion + uniqueness compare
+        // the group's own vdev id against the earlier copies' `zd_vdev`:
+        // `metaslab.c:5020-5030` / `metaslab_is_unique` at `:4704`). It must
+        // match the id the group is later registered under (`set_c_space` wraps
+        // a single top as vdev 0), or `alloc_dva_locked`'s `Some(vd) == my_vd`
+        // checks never fire and every ditto copy stays PRIMARY — the sticky
+        // primary absorbs all replicas into one metaslab instead of spreading
+        // PRIMARY / SECONDARY / CLAIM across distinct ones (C parity).
         let group = MetaslabGroup::from_geometry(
-            None,
+            Some(0), // vd: the top's vdev id (single-top pools are root child 0)
             ashift,
             metaslab_shift_for(vdev_size),
             0,         // data_start: the C asize space (C allocates from 0 up)

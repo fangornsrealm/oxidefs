@@ -1022,6 +1022,193 @@ allocator-cursor item; (c) SM body/units deltas (OX SM 135: `indshift=12`,
 `smp_length=200` against a 128 K body; C SMs `indshift=14`,
 `smp_length` = true body bytes (360/592)) — the SM codec item.
 
+### 1.11 — 2026-11-07: OFFSET RECONCILIATION RESOLVED + definitive final allocation list
+
+**The §1.10/handoff "wall" (blkptr offsets vs SM contents not reconciling) is
+CLOSED.** The hypothesis that the harness label/offset assumptions were wrong
+is **disproven by the fork source** — the decoder geometry is *correct*, not a
+bug:
+
+| assumption | value | fork proof |
+|---|---|---|
+| DVA offset decode | `(w1 & 0x7fff…)<<9` | `DVA_GET_OFFSET` = `BF64_GET_SB(w1,0,63,SPA_MINBLOCKSHIFT,0)` = `(w1&mask)<<9` (`spa.h:404`, `bitops.h:67`); `SPA_MINBLOCKSHIFT=9` |
+| `LABEL_START` | `0x400000` (4 MiB) | `VDEV_LABEL_START_SIZE = 2*sizeof(vdev_label_t)+VDEV_BOOT_SIZE = 2·0x40000 + (7<<19) = 0x400000` (`vdev_impl.h:560`) |
+| uber ring base | `0x20000` | `offsetof(vdev_label, vl_uberblock) = 8K(pad)+8K(be)+112K(phys) = 0x20000` (`vdev_impl.h:535-540`) |
+| 4 label magics | `0x21000,0x61000,0x7fa1000,0x7fe1000` | the 4 labels of a 128 MiB vdev (`VDEV_LABELS=4`): `0`, `0x40000`, `psize−0x80000=0x7F80000`, `psize−0x40000=0x7FC0000`, each uber at ring slot 4 (`0x1000` in) |
+
+So `lc_mos.py`'s `decode_dva`/`LABEL_START`/`find_uberblock(ring_base=0x20000)`
+are all correct for this file vdev. **Do not "fix" them.** (The only harness
+bug found was in the SM decoder — see below.)
+
+**Harness bug fixed (this session):** `lc_sm.py` decoded the *whole* physical
+block as entries instead of stopping at `smp_length`, so log-SM blocks (small
+`smp_length`, large zero-padded block) yielded thousands of spurious
+`ALLOC off=0x0 run=1` zero-entries (e.g. obj 132 showed `entries=16355`). Now
+`decode_entries(data, smp_length)` bounds at the map length (mirrors C's
+`space_map_load_length`, `space_map.h:212`); obj 132 cleanly decodes to 45
+entries, net `alloc_units−free_units = 18u = 9216 B = smp_alloc` ✓.
+
+**SM object taxonomy (C leg, step-01, 10 type-8 objects):** the *normal*
+per-metaslab SMs (259, 261–266) hold the base state (empty ones are
+*touched-then-drained* per §1.10); the *log* SMs hold the per-txg delta log —
+**132 (txg5), 258 (txg4), 384 (txg6)** — and are the **authoritative** record
+of *which vdev offset* each alloc/free hit (global vdev offsets in the 2-word
+entries). `ms_unflushed_phys` = obj 260. The final allocation state = normal
+base + log deltas (txg4→5→6); the surviving set is the live blkptrs.
+
+**DEFINITIVE FINAL ALLOCATION LIST (parity target for step-01 create).**
+Extracted by the new `lc_alloc_list.py` (union of every live vdev-0 region in
+the MOS tree, grouped by 16 MiB metaslab): **69 distinct regions, 3631 KiB**,
+spanning **ms0, ms1, ms3, ms4, ms6** (ms2 and ms5 are fully freed by txg6 —
+they appear only in the txg4 log SM, obj 258). Structure that OX must
+reproduce:
+
+- **ms0 ≡ ms1** — identical within-ms offsets & sizes (10 regions, 357 KiB
+each) → the **PRIMARY (ms0) / SECONDARY (ms1)** copy pair.
+- **ms3 ≈ ms4** — near-mirror (within-ms offsets differ by a constant 0x200;
+13 regions, 853 KiB each) → a copy pair.
+- **ms6** — 23 regions, 1210 KiB; hosts the **CLAIM** copies (e.g. the root
+block's copy2).
+- **root block (triplicated)** copies land at **ms0+0x5600 / ms1+0x5600 /
+ms6+0xca00** — i.e. *not* ms0/ms1/ms2; the claim copy is deliberately in a
+distinct metaslab (the `metaslab_is_unique` per-copy spread).
+
+**Root-cause correction to Component-3 item 3.** The "7+1 metaslab scatter"
+is **not** a weight tie-break artifact; it is the **PRIMARY/SECONDARY/CLAIM
+per-copy demotion** (`find_valid_metaslab` + `metaslab_is_unique`,
+`metaslab.c` ~L4912/5020) *plus* the within-metaslab `metaslab_df_alloc`
+cursor (`ms_lbas[]` per alignment bucket, packs from `ms_start`, advances
+monotonically). OX's `alloc_block_replicas` does **3 independent first-fits**
+(all copies → ms0); that is the core placement divergence to replace.
+
+### 1.12 — 2026-11-07: Component 3 closed out — allocator port + the claimed-ID persistence fix
+
+**The C `metaslab_group_alloc` parity port (Component 3) is complete** (the
+`dmu/space.rs` + `metaslab/mod.rs` allocator engine, Session 3). What it
+implements, against the C references:
+
+- the **allocator-index dimension** (the group rotor over the per-metaslab
+  maps, C `metaslab_group_alloc` / `mg_alloc`);
+- **`find_valid` / uniqueness / activation / `ms_new` semantics** with
+  **`try_hard=false`** (C `find_valid_metaslab` ~L4912 +
+  `metaslab_activate` / `metaslab_new`); Session-3 **corrected
+  claim-reuses-active finding**, verified against `metaslab.c` L4912/L3591:
+  a claim that finds no *new* metaslab **reuses the active primary** —
+  **do not** assert `None`/ENOSPC for a claim on a ≤2-metaslab group;
+- the **4 prior bug fixes** landed in Session 3 (allocator engine; details
+  in the Session-3 record);
+- one **recorded divergence, not masked**: the **CLAIM-passivate
+  weight-recompute** does not reach byte parity.
+
+**The claimed-ID persistence fix (Session 4, LANDED + verified).** Root cause
+of the failing `dsl::pool::tests::import::gate_refuses_a_deduped_dataset`
+(panic `InvalidArgument` in `sync_space_maps` → `set_bonus(138)` on a
+`DSL_DIR` dnode): the MOS objset's `claimed` object-id set — the pre-wired
+canonical space-map ids (136–140, claimed via `next_object` at
+`create_with_config`, **claimed but not materialized**) — lived **only in
+memory** (`Objset::claimed`); `Objset::open` reset it on every reopen, so
+`create_dataset_new`'s fresh `next_object` re-handed 136–140 to the dataset's
+dir/dsobj/childmap/props, clobbering the space-map slots (64 MiB pool ⇒
+4 metaslabs ⇒ 3 colliding `sm_rest` ids; the 1-metaslab 8 MiB pools masked
+the bug — their single pre-wired id the fresh path overwrote cleanly).
+
+**Fix (all under `crates/oxidefs-zfs/src`):**
+
+1. `dmu/space.rs` — `ObjsetRecord` (the durable half in `sb.objsets`) gains
+   `pub claimed: BTreeSet<u64>`; `ObjsetRecord::new` starts it empty; the
+   legacy superblob round-trip carries it as a **second trailing
+   self-terminating section** after `c_views` (a blob without it — or the
+   zeroed 256 KiB device tail — deserializes with no claims, so old-format
+   blobs stay readable; `serialize_roundtrip_preserves_state` extended + the
+   legacy-truncation arithmetic corrected to cut both sections).
+2. `dmu/objset.rs` — `Objset::open` **seeds** `claimed` from the record;
+   `next_object` / `next_zoid` mirror every hand-out into
+   `record.claimed`; `free_object` / `free_object_gated` mirror every
+   removal (the record stays the only claim state that outlives an instance).
+3. `dsl/pool/sync.rs` — **defense in depth**: the `sync_space_maps`
+   **fresh** path now carries the guard the drain path already had — a
+   pre-wired slot whose id is now a materialized **non-space-map** object is
+   stale: clear the slot and hand out a fresh id instead of failing
+   `set_bonus` on the foreign dnode (degrades gracefully, never corrupts).
+
+**Validation:** `gate_refuses_a_deduped_dataset` green; full
+`cargo test -p oxidefs-zfs --lib` → **1314 passed, 0 failed** (the 1313
+prior + this one). The other multi-metaslab (64 MiB) tests were always green
+only because they materialize the space maps **before** the dataset create —
+`gate_refuses_a_deduped_dataset` is the first create-then-sync order and the
+canary for claim persistence. (The `XXX-*` diagnostics markers added while
+root-causing are removed again.)
+
+### 1.13 — 2026-11-07: the `vd=None` wiring bug LANDED — OX now spreads ditto across metaslabs
+
+**Symptom (decode, `lc_alloc_list.py`, step-01 `create_pool` legs, both
+128 MiB / 8 metaslabs of 16 MiB):** before the fix OX **triplicated
+correctly** (3 DVAs per blkptr, `mos_copies=3` active) but **every copy of
+every block landed in one metaslab (ms1)** — 42 objects ⇒ 126 regions =
+42×3, all in `0x1000000..0x1032000`. C spreads the same triplicated MOS
+blocks across **distinct** metaslabs (this run: ms0/ms1/ms2/ms3/ms5).
+
+**Root cause (the `vd=None` wiring bug).** `create_with_config`
+(`dsl/pool/create.rs`) built the group with `MetaslabGroup::from_geometry`
+(**`vd = None`**), and the A→B reopens in `dsl/pool/croot.rs`
+(`decode_from_array` / the `from_geometry` fallback) did the same. In
+`metaslab/mod.rs` `alloc_dva_locked`, the C per-copy demotion
+(`metaslab.c:5020-5030`) and the uniqueness check
+(`metaslab_is_unique`, `:4704`) both test `Some(vd) == my_vd` /
+`Some(vd) != my_vd` against `my_vd = self.vd = None`. Those `Option`
+comparisons **never fire**, so:
+
+- every copy stays **PRIMARY** (the demotion never advances to SECONDARY →
+  CLAIM), and
+- the uniqueness check is always vacuously true (a copy is "on a different
+top").
+
+With every copy PRIMARY, the group's **sticky primary** (bound on the first
+alloc) absorbs **all** replicas into the same metaslab — exactly the
+"all in ms1" decode. The unit tests passed because they build the group
+with `from_geometry(Some(0), …)` — the production paths were the only
+`None` callers.
+
+**Fix (all under `crates/oxidefs-zfs/src`):** pass the top's vdev id so the
+group's `vd` matches the id the group is later registered under
+(`set_c_space` wraps a single top as vdev **0**; `set_c_space_multi`
+registers each top under `top.vdev_id`), so `prior_dvas` (which carry that
+same id from `SpaSpace::alloc_dva`) compares equal and the demotion +
+uniqueness engage:
+
+- `dsl/pool/create.rs` — `from_geometry(Some(0), …)` (single-top pool is
+  root child 0);
+- `dsl/pool/croot.rs` — `decode_from_array(Some(top.vdev_id), …)` and the
+  `from_geometry(Some(top.vdev_id), …)` fallback.
+
+**Validation:** full `cargo test -p oxidefs-zfs --lib` stays **1314 passed,
+0 failed** (the spread unit tests already use `Some(0)`, so they were green
+before and after; the production paths now behave like them). Re-decoding
+the step-01 legs after the fix:
+
+| leg | uber | live objs | regions | spread |
+|---|---|---|---|---|
+| **ox (fixed)** | txg=1 | 44 | 132 = 44×3 | **ms1(44)/ms2(44)/ms3(44)** — one copy of each object in each of 3 distinct metaslabs |
+| **zf (C)** | txg=5 | 48 | 60 | ms0(5)/ms1(5)/ms2(15)/ms3(15)/ms5(20) |
+
+OX now exhibits the **C-parity distinct-metaslab triplication spread**
+(one copy per metaslab, head-packed), instead of collapsing into a single
+metaslab. C's *exact* metaslab set is per-run non-deterministic (see the
+§1.11 golden vs. this run) — the parity target is the **pattern** (distinct
+metaslabs per copy), which OX now matches.
+
+**Remaining fine point (open, not yet byte-parity):** OX's PRIMARY copy
+starts at **ms1**, not ms0 (it consistently skips ms0), whereas C does place
+some blocks in ms0. Hypothesis: ms0 sorts below ms1 in the
+`find_valid_metaslab` comparator (class asc, weight desc, start asc), i.e.
+ms0 is partially reserved / lower-weight than the fully-free ms1 — to be
+confirmed against the ms0 space map and the weight init before chasing it.
+This is a placement nuance within C's own non-deterministic family, not a
+spread failure. Also noted: OX sticks to exactly 3 metaslabs (rigid
+PRIMARY/SECONDARY/CLAIM) across all 44 objects while C's sticky slots shift
+to 5 metaslabs as metaslabs passivate — the **CLAIM-passivate
+weight-recompute** divergence already recorded in §1.12.
+
 ## 2. Components
 
 ### Component 3 — Geometry & placement (do first)
@@ -1051,18 +1238,27 @@ ids: 258 SPA log / 260 unflushed / 266 normal ms0 / 132, 259, 261–266,
    *Scope note:* this satisfies **Item 2's mechanism** only. The Component 3
    acceptance (every block's DVAs/asizes match C; `metaslab_count` /
    `metaslab_array` match on import) still requires items 1, 3, and 4.
-3. **Allocator-cursor parity:** replicate C's deterministic
-   `metaslab_block_picker`/`metaslab_df_alloc` cursor behavior (per-alignment
-   bucket cursors, allocation rounding) so the **first** MOS allocation lands
-   at C's asize. **Verified anchor (2026-11-03, 128 MiB vdev): first
-   allocation at virtual unit 0; the root (`DMU_OT_OBJSET`, embedded
-   meta-dnode) at virtual unit 68** — the earlier "unit 36" reading is stale
-   and the "dnode-array block" phrasing does not apply to this fork (no dnode
-   arrays). The per-metaslab contiguous-from-0 runs (71/71/93/93/96/18 across
-   ms0..ms5) are the parity target; the mg-rotor's per-replica metaslab choice
-   (root at ms0+68 / ms1+68 or ms2+68 / ms5+6 — depends on the confirmed
-   metaslab size) is the one placement detail still to pin from
-   `metaslab_group_alloc`.
+3. **Allocator parity — TWO mechanisms** (§1.11 settled the target).
+   Replicate **both** C mechanisms, not just a cursor:
+   - **(a) per-metaslab selection = PRIMARY/SECONDARY/CLAIM demotion.**
+     `alloc_block_replicas` currently does `copies` independent first-fits (all
+     → ms0). Replace with C's `find_valid_metaslab` semantics (`metaslab.c`
+     ~L4912/5020): copy0 = PRIMARY → top of `mg_metaslab_tree` (highest weight,
+     then lowest `ms_start`); copy1 = SECONDARY → next metaslab with
+     `metaslab_is_unique` (not already holding a placed copy); copy2 = CLAIM →
+     a third distinct metaslab. On a fresh pool all weights are equal
+     (`metaslab_segment_weight` idx=24/count=1) so selection reduces to
+     `ms_start` order + uniqueness — but the *code path* must be the weight+
+     uniqueness one so it generalizes to churn. Observed C anchors (step-01):
+     root copies in **ms0/ms1/ms6**; ms0≡ms1 mirror, ms3≈ms4 mirror.
+   - **(b) within-metaslab picker = `metaslab_df_alloc` cursor**
+     (`metaslab.c` ~L1895): per-alignment-bucket cursor `ms_lbas[]`, packs
+     from `ms_start` and advances monotonically (not lowest-free-region). OX
+     `SpaceMap::alloc` (`spacemap.rs:688`) is lowest-contiguous-free — that
+     gives the right *first* region on a fresh metaslab but diverges as soon as
+     a free hole appears earlier than the cursor.
+   The parity target is the **§1.11 definitive list** (69 regions across
+   ms0/1/3/4/6, root at ms0+0x5600 / ms1+0x5600 / ms6+0xca00).
 4. **Triplication offsets:** verify oxide's ditto mapping reproduces C's
    `vdev_ditto_map` offsets for every (offset, size) reserved.
 

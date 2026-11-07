@@ -148,6 +148,11 @@ impl Objset {
             claimed: BTreeSet::new(),
             holds: AtomicUsize::new(0),
         };
+        // The claim set is durable (the record's `claimed`): seed it so a
+        // re-opened objset never re-hands an id already handed out but not
+        // yet materialized (a lost in-memory-only claim set let a later
+        // `next_object` collide with the pre-wired canonical space-map ids).
+        os.claimed = os.record().claimed.clone();
         let objects = os.record().objects.clone();
         for (objid, offset) in objects {
             if let Err(e) = os.load_dnode(objid, offset, arc, txg, executor) {
@@ -545,8 +550,9 @@ impl Objset {
         self.record_mut().objects.remove(&objid);
         self.dnodes.remove(&objid);
         // The id is a hole again (C `dmu_object_alloc` reuses freed dnodes):
-        // drop the claim so the next hand-out can take it (G4).
+        // drop the claim so the next hand-out can take it (G4) — durably too.
         self.claimed.remove(&objid);
+        self.record_mut().claimed.remove(&objid);
         self.refresh_used();
 
         // Durable: the superblock reflects the freed space.
@@ -637,6 +643,7 @@ impl Objset {
         self.record_mut().objects.remove(&objid);
         self.dnodes.remove(&objid);
         self.claimed.remove(&objid);
+        self.record_mut().claimed.remove(&objid);
         self.refresh_used();
 
         // Durable: the superblock reflects the freed space.
@@ -944,6 +951,10 @@ impl Objset {
             max_used + 1 // 128..255 → 129..256 (second chunk+, dense)
         };
         self.claimed.insert(id);
+        // Durable too: the claim must survive a close/reopen, or a re-opened
+        // objset re-hands the id (the record is the only claim state that
+        // outlives this instance).
+        self.record_mut().claimed.insert(id);
         id
     }
 
@@ -969,6 +980,8 @@ impl Objset {
         }
         let id = max_obj.wrapping_add(1);
         self.claimed.insert(id);
+        // Durable too (see `next_object` above).
+        self.record_mut().claimed.insert(id);
         id
     }
 

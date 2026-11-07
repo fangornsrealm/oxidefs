@@ -106,6 +106,4 @@ impl Dnode {
         inner.phys.dn_flags |= dnode_flags::SPILL_BLKPTR;
         inner.dirty = true;
     }
-
-
 }
