@@ -1241,13 +1241,6 @@ pub(super) fn space_map_dnodes_carry_the_histogram_header() {
     let (mut pool, _root) = new_layout_pool(mem.clone());
     pool.sync(TXG).expect("sync (materialize the space maps)");
 
-    let sm_objs: Vec<u64> = pool.top_space_maps[0]
-        .space_map_objs
-        .iter()
-        .filter_map(|o| *o)
-        .collect();
-    assert!(!sm_objs.is_empty(), "the sync materialized a space map");
-
     let arrays: BTreeMap<u64, (BlkPtr, u64)> = pool
         .sb
         .c_views
@@ -1255,6 +1248,17 @@ pub(super) fn space_map_dnodes_carry_the_histogram_header() {
         .filter(|((os_id, _), _)| *os_id == MOS_OBJSET_ID)
         .map(|((_, obj), v)| (*obj, *v))
         .collect();
+    // The slots are pre-wired to the layout's canonical ids; a metaslab that
+    // is still all-free keeps its reserved id with **no** dnode — only the
+    // materialized ones are in the MOS array.
+    let sm_objs: Vec<u64> = pool.top_space_maps[0]
+        .space_map_objs
+        .iter()
+        .filter_map(|o| *o)
+        .filter(|id| arrays.contains_key(id))
+        .collect();
+    assert!(!sm_objs.is_empty(), "the sync materialized a space map");
+
     for sm_obj in sm_objs {
         let (bp, slot) = arrays.get(&sm_obj).expect("the SM object's array view");
         let raw = read_block(&mem, bp.blk_dva[0].offset, bp.psize as usize);

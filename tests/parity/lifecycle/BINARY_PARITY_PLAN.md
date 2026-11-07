@@ -4,8 +4,12 @@ Status: **implementation in progress.** Component 0 (LZ4 + `blk_type`) landed
 2026-11-05 (§1.6, 1303/0, commit `61d454c2`); Component 3 Item 2 (front-unit
 sentinel) done 2026-11-04. The `create_pool` divergence is classified in §1.7
 (2026-11-05): the DSL core is **in parity by count (28 = 28)** and the whole
-remaining delta is ZAP/space-map objects + dnode geometry. Remaining components
-pending. Every citation was verified against source on 2026-11-03.
+remaining delta is ZAP/space-map objects + dnode geometry. The **1→32 numbering
+mechanism is now resolved** and the **canonical target is `img2_0.img`** — see
+§1.8 (2026-11-06: mechanism table, canonical object table, frozen target state,
+SM-churn model, and the OX rework spec that removes the `skip_ranges` hack).
+Remaining components pending. Every citation was verified against source on
+2026-11-03; the §1.8 mechanism was re-verified against the C tree on 2026-11-06.
 
 ## 1. Goal and the allowed-difference contract
 
@@ -388,6 +392,12 @@ fixed binary confirms which of them this fix closes.
 > SPACE_MAP 0 vs 1) and the "C is lazy / OX over-creates ZAPs" narrative in
 > that version were all **artifacts of the bug** and are superseded below.
 > The walker fix + `lc_zap.py` ZAP decoder are committed (`fd2e8164`).
+>
+> **SUPERSEDED (2026-11-06):** the inventory below is from `leg_0.img` (a single
+> run). The **canonical byte-parity target** is now `img2_0.img`, and the 1→32
+> numbering mechanism is fully resolved — see **§1.8** (mechanism, canonical
+> object table, frozen target, SM-churn model, OX rework spec). The DSL-core
+> identities and the space-map root causes below remain valid.
 
 Component 0 is in the tree; the stepwise harness (`--vdev=single --mode=compare`,
 both legs 128 MiB, both rc=0) was re-decoded with the fixed `lc_mos.py`
@@ -558,6 +568,417 @@ green baseline (1303/0).
 Verification after any change: `cargo check -p oxidefs-zfs --all-targets`
 clean → `cargo test -p oxidefs-zfs` (1303+/0) → harness re-run → `lc_mos.py`
 decode of both legs to confirm the specific delta closed.
+
+### 1.8 — 2026-11-06: the 1→32 allocation mechanism RESOLVED + canonical parity target `img2_0.img`
+
+> **Supersedes §1.7's reference image.** §1.7's inventory was decoded from
+> `leg_0.img` (a different run: 48 live objects `{1, 32–63, 128–140, 256–257}`).
+> The **DSL core is identical in both runs** (obj 1 + 32–63); the only difference
+> is the non-deterministic space-map / log-SM tail (per-CPU slot migration,
+> §1.8-B). The **canonical byte-parity target** is now
+> `tests/parity/lifecycle/results/churn_trace/img2_0.img` (run 2, 46 live
+> objects), decode-verified here with `lc_mos.py` / `lc_zap.py` / `lc_sm.py`.
+> §1.7's root causes (log-spacemap model, ZAP materialization, meta-dnode
+> shape, indshift) all still stand; this section adds the **deterministic
+> allocation-order mechanism** and the canonical object table.
+>
+> **Why this matters:** the standing directive is **Option A — "do not lie"**:
+> replay C's exact alloc/free sequence, not a memorized id set. §1.8-A shows the
+> whole numbering is *derivable* from three small rules, so the `skip_ranges`
+> hack in `dmu/objset.rs` + `dmu/space.rs` is **unnecessary and must be removed**
+> once the rework lands (§1.8-F).
+
+**A. The 1→32 mechanism — resolved, source-cited, reproducible.**
+
+On a fresh MOS the meta-dnode is `dn_nlevels == 0`, `dn_nblkptr == 0`,
+`dn_indblkshift == 17`: claiming obj 1 only dirties an in-memory dbuf, so no
+dnode-array block exists to scan. `dnode_next_offset` short-circuits on
+`dn_nlevels == 0` (returns ESRCH), and the obj-0 candidate is rejected by the
+explicit guard, so the first allocation falls through to the `P2ROUNDUP(·+1,32)`
+fallback = 32:
+
+| step | C path | result | citation |
+|---|---|---|---|
+| 1 | `object = *os_obj_next_percpu` | 0 (fresh CPU slot) | `dmu_object.c:107,72` |
+| 2 | `P2PHASE(0,128)==0` → chunk fetch; `object = os_obj_next_chunk` | 0 | `dmu_object.c:117,124` |
+| 3 | `P2PHASE(0,L1)==0` → `dnode_next_offset(meta,HOLE,&off,minlvl=2,blkfill=8,0)` | **ESRCH (3)**, `off` unchanged (`dn_nlevels==0` guard) | `dnode.c` (guard), `dmu_object.c:166` |
+| 4 | `os_obj_next_chunk = 0+128`; `cpuobj=0` | next chunk = **128** | `dmu_object.c:187–190` |
+| 5 | `object = atomic_add_64_nv(cpuobj,1) − 1` | 0 | `dmu_object.c:199` |
+| 6 | `dnode_hold_impl(os, 0, DNODE_MUST_BE_FREE, …)` | **EINVAL (22)** (obj-0 reserved) | `dnode.c:1487`, `dmu_object.c:207` |
+| 7 | `dmu_object_next(os,&object=0,hole,0)`: `start_obj=1`, `offset=512`, `dnode_next_offset(…,minlvl=0,…)` → ESRCH; `*objectp = 512>>9 = 1` | next_err=3, objectp=**1** | `dmu_object.c:471,515–520` |
+| 8 | `object = P2ROUNDUP(object+1, DNODES_PER_BLOCK) = P2ROUNDUP(2,32)` | **32** | `dmu_object.c:250` |
+| 9 | `dnode_hold_impl(os, 32, …)` → obj 32 free → `dnode_allocate` | **alloc = 32** (materializes L0 dnode-array block 1; block 0 at sync) | `dmu_object.c:207–231` |
+
+**OX can reproduce 32 deterministically from these rules alone** (reserve obj 0;
+while no dnode-array block exists, the first usable id is the 32-boundary round-up
+of 0/1). Identical for MOS (os=0) and the ZPL objset (os=54: C obj=1 → first A=32).
+The `dn_nlevels == 0 → ESRCH` guard is the explicit `if (dn->dn_phys->dn_nlevels == 0)
+return ESRCH` at the top of `dnode_next_offset` (`dnode.c`, verified in the C tree);
+the a0/a1/a2/n0/l0 instrumentation behind the default-0 `zfs_object_trace` module
+param confirmed the same sequence on a live `zpool create` (151-event trace, two
+independent runs agree).
+
+**B. The chunk model — empirically confirmed.**
+
+- `dnodes_per_chunk = 128`: `dmu_object_alloc_chunk_shift = 7`
+  (`dmu_object.c:45,69`), clamped to `[DNODES_PER_BLOCK=32, L1_dnode_count]`
+  (`dmu_object.c:89–92`); `L1_dnode_count = DNODES_PER_BLOCK << (dn_indblkshift −
+  SPA_BLKPTRSHIFT)` (`dmu_object.c:63–64`) is an upper bound that does not bind at
+  chunk=128.
+- `os_obj_next_chunk` advances `0 → 128 → 256 → 384` — each chunk fetch
+  (`dmu_object.c:187–189`) moves the global cursor by 128; the trace shows A 128 /
+  A 256 / A 384 all as chunk-fetches (`a0 cpuobj=0`).
+- **Per-CPU slot migration is the sole non-determinism.** Each CPU has its own
+  `os_obj_next_percpu` slot (`dmu_object.c:72–73`); allocating from an exhausted
+  slot triggers a chunk fetch. After obj 63 (the create-thread's slot), the next
+  alloc ran on a *different* CPU's empty slot → chunk fetch → obj 128. The
+  post-first-sync SM tails therefore differ run-to-run (run 1: A 64/65/66, F
+  134/64/65; run 2: A 256/257/384/258, F 134/256/257/384) — *do not "fix" it to
+  look regular*; the canonical target is run 2.
+- **Deterministic core (both runs, verbatim):** C 1 → A 32–63 → ZPL (C 1, A 32–36)
+  → A 60–63 → A 128–141, with the ZPL userused objects C −1/−2/−3
+  (`0xfffffffffffff..`) claimed between A 131 and A 132.
+
+**C. Canonical object table — decode-verified from `img2_0.img` (`lc_mos.py`).**
+
+Type and geometry columns are decode-certain; the identity column marks the
+confident anchors (from §1.3/§1.7 + `lc_zap.py`) and groups the rest as the
+DSL core (dir/props/childmap triples, datasets, deadlists, bpobjs, clones) per
+the §1.3 create order.
+
+| obj | type (decode) | geometry (decode) | identity |
+|---|---|---|---|
+| 1 | OBJ_DIR(1) | nblk=3; 3×16K LZ4 data; used=0x6600 | pool dir — **fat ZAP, 17 entries** |
+| 32 | DSL_DIR(12) | nblk=1; bonus=256 | `root_dataset` dir (§1.7) |
+| 33 | DSL_PROPS(15) | nblk=3 (hole bps) | dir props |
+| 34 | CHILD_MAP(13) | nblk=3 (hole bps) | dir childmap |
+| 35 | DSL_DIR(12) | nblk=1; bonus=256 | DSL dir (§1.3: `$MOS`) |
+| 36 | DSL_PROPS(15) | nblk=3 | dir props |
+| 37 | CHILD_MAP(13) | nblk=3 | dir childmap |
+| 38 | DSL_DIR(12) | nblk=1; bonus=256 | DSL dir (§1.3: `$FREE`) |
+| 39 | DSL_PROPS(15) | nblk=3 | dir props |
+| 40 | CHILD_MAP(13) | nblk=3 | dir childmap |
+| 41 | BPOBJ(5) | nblk=3; bt=6; bonus=48 | `$FREE` free_bpobj |
+| 42 | DSL_DIR(12) | nblk=1; bonus=256 | DSL dir (§1.3: `$ORIGIN` head) |
+| 43 | DSL_PROPS(15) | nblk=3 | dir props |
+| 44 | CHILD_MAP(13) | nblk=3 | dir childmap |
+| 45 | DSL_DATASET(16) | nblk=1; bonus=320 | dataset (§1.3: `$ORIGIN` snap) |
+| 46 | SNAP_MAP(14) | nblk=3 | dataset snapmap |
+| 47 | DEADLIST(50) | nblk=1; bonus=320 | dataset deadlist |
+| 48 | DSL_DATASET(16) | nblk=1; bonus=320 | **root dataset** (clone of `$ORIGIN` snap) |
+| 49 | DEADLIST(50) | nblk=1; bonus=320 | root deadlist |
+| 50 | BPOBJ(5) | nblk=3; bt=6; bonus=48 | deadlist seed bpobj |
+| 51 | OTN_ZAP_M(196) | nblk=3; lsize=2048 | feature ZAP |
+| 52 | OTN_ZAP_M(196) | nblk=3; lsize=1536 | feature ZAP |
+| 53 | OTN_ZAP_M(196) | nblk=3; lsize=16K (2 blk) | feature ZAP |
+| 54 | OTN_ZAP_M(196) | nblk=1; bt=16; bonus=320 | **zapified root dataset** (§1.7) |
+| 55 | SNAP_MAP(14) | nblk=3 | root snapmap |
+| 56 | DEADLIST(50) | nblk=1; bonus=320 | root deadlist (clone) |
+| 57 | BPOBJ(5) | nblk=3; bt=6; bonus=48 | clone seed bpobj |
+| 58 | NEXT_CLONES(37) | nblk=3 | `$ORIGIN`-snap `ds_next_clones` |
+| 59 | DSL_CLONES(52) | nblk=3 | `$ORIGIN` dir `dd_clones` |
+| 60 | SPA_HISTORY(29) | nblk=3; lsize=128K | pool history |
+| 61 | PACKED_NVLIST(3) | nblk=3; lsize=16K | config nvlist |
+| 62 | BPOBJ(5) | nblk=3; **comp=2 (OFF)** | `sync_bplist` |
+| 63 | OTN_ZAP_M(196) | nblk=3; lsize=3072 | **`feature_enabled_txg`** (47 entries, all txg=4) |
+| 128 | OTN_ZAP_M(196) | nblk=3 (hole) | **AVZ** `com.delphix:vdev_zap_map` |
+| 129 | OTN_ZAP_M(196) | nblk=3 (hole) | vdev top ZAP (empty) |
+| 130 | OTN_ZAP_M(196) | nblk=3 (hole) | vdev leaf ZAP (empty) |
+| 131 | OTN_ZAP_M(196) | nblk=3 (hole) | vdev root ZAP (empty) |
+| 132 | OBJ_ARR(2) | nblk=3 (hole) | **metaslab array** |
+| 133 | OTN_ZAP_M(196) | nblk=3 (hole) | `com.delphix:log_spacemap_zap` (empty) |
+| 135 | SPACE_MAP(8) | nblk=1; **indshift=14**; lsize=128K | per-metaslab flush SM |
+| 136 | OTN_UINT64_M(195) | nblk=3; lsize=128K | `ms_unflushed` (flush-data) |
+| 137 | SPACE_MAP(8) | nblk=1; indshift=14; lsize=128K | per-metaslab flush SM |
+| 138 | SPACE_MAP(8) | nblk=1; indshift=14; lsize=128K | per-metaslab flush SM |
+| 139 | SPACE_MAP(8) | nblk=1; indshift=14; lsize=128K | per-metaslab flush SM |
+| 140 | SPACE_MAP(8) | nblk=1; indshift=14; lsize=128K | per-metaslab flush SM |
+| 258 | SPACE_MAP(8) | nblk=1; indshift=14; lsize=128K; **psize=1536** | **live syncing log SM** |
+
+Freed this run: `134, 256, 257, 384` (all SPACE_MAP — transient per-sync-tick
+syncing log SMs, freed when a later txg's SM superseded them). Never allocated this
+run: `64–127` (the create-thread per-CPU slot only reached 63; the tail objects came
+from other CPUs' chunk fetches).
+
+**D. Frozen target state (`img2_0.img`).**
+
+- **Uberblock:** `offset=0x24800 version=5000 txg=18 ts=1793900711`, 3 ditto
+  replicas; `com.klarasystems` timestamps present. (txg auto-advanced 6→18 during
+  the brief live window — the freeze is whatever the decode shows; pick this one
+  image as the target and never let it advance again.)
+- **46 live objects:** `{1, 32–63, 128–133, 135–140, 258}`. Freed: `{134, 256, 257,
+  384}`. Never allocated: `64–127`.
+- **Root block (`ub_rootbp`):** lsize=4096, psize=512, comp=15 (LZ4),
+  type=11 (OBJSET), 3 ditto DVAs (phys `0x2405e00` / `0x3405e00` / `0x4410200`).
+- **Meta-dnode:** type=10 (DNODE), nlvl=2, nblk=3, indshift=17, datablkszsec=32,
+  maxblkid=12, used=0x3c00. L0 dnode-array blocks `{0, 1, 4, 8}` cover objs
+  0–31, 32–63, 128–159, 256–287.
+- **Dnode geometry split (parity targets):** DSL/feature/clone/history/nvlist
+  dnodes `indshift=17`; **SPACE_MAP dnodes `indshift=14`** (135/137–140/258) with
+  `nblk=1`, `bt=7`, bonus=320. OX currently writes `indshift=12` everywhere
+  (§1.7 item (e)) — so both the 12→17 (DSL) and 17→14 (SM) deltas must close.
+
+**E. Space-map churn model (Klaras/Delphix log-spacemap).**
+
+- The SM objects are the **non-deterministic tail** (per-CPU slot migration,
+  §1.8-B). Canonical target: 5 per-metaslab **flush SMs** (135, 137–140) + 1
+  **ms_unflushed** flush-data (136, OTN_UINT64_M) + 1 **live syncing log SM** (258),
+  with 4 **freed** syncing log SMs (134, 256, 257, 384) from earlier sync ticks.
+  `lc_sm.py` reports the type-8 set as `{135, 137, 138, 139, 140, 258}`.
+- SM dnode geometry: `indshift=14`, `nblk=1`, `lsize=128K`, `bt=7`, bonus=320;
+  per-metaslab `smp_object` self-reference + `smp_length`/`smp_alloc` (e.g. obj 135:
+  `smp_length=104`, `smp_alloc=35840`, 16384 units = 8 MiB metaslab, DBG header
+  `syncpass=1 txg=18`).
+- The **pool-dir ZAP (obj 1)** also carries the Klaras RRD
+  `com.klarasystems:txg_log_time:{minutes,days,months}` as **special value entries**
+  (not separate ZAP objects): days set txg=18, months txg=4, minutes empty.
+- **Per-txg log-SM lifecycle — PINNED** (`spa_log_spacemap.c` + `metaslab.c`,
+  verified in the C tree 2026-11-06):
+  - **Size:** every log SM is `zfs_log_sm_blksz = 1<<17 = 128 K`
+    (`spa_log_spacemap.c:181`) — matches the decode (`lsize=128 K` for every
+    SPACE_MAP object).
+  - **Allocate (one per txg that carries log data):**
+    `spa_generate_syncing_log_sm` (`spa_log_spacemap.c:952`) →
+    `space_map_alloc(mos, zfs_log_sm_blksz, tx)` (`:982`) = a new SPACE_MAP object
+    (the 256/257/384/258), then `zap_add_int_key(log_sm_zap, txg, sm_obj)` (`:983`).
+    The **log_sm_zap (obj 133) is created lazily on the first such txg** via
+    `zap_create(..., DMU_OTN_ZAP_METADATA, ...)` + `zap_add(pool_dir,
+    DMU_POOL_LOG_SPACEMAP_ZAP, …)` (`:970–974`) and the `log_spacemap` feature is
+    bumped (`:975`) — hence it appears in `feature_enabled_txg` (obj 63).
+  - **Free (cleanup):** `spa_cleanup_old_sm_logs` (`spa_log_spacemap.c:912`) — for
+    each log SM with `sls_txg < oldest_flushed_txg`: `space_map_free_obj(mos,
+    sls_sm_obj, tx)` (`:934`) + `zap_remove_int(log_sm_zap, sls_txg, tx)` (`:935`).
+    This is exactly what leaves **obj 133 empty at freeze** (every txg entry removed
+    as its SM flushed) and the **freed** SMs (134/256/257/384) while the newest (258)
+    survives.
+  - **Call sites / ordering:** `spa_flush_metaslabs` (`spa.c:10712`) drives the
+    flush; `metaslab_unflushed_bump` (`metaslab.c:4044`) calls
+    `spa_cleanup_old_sm_logs` (`metaslab.c:4076`) after each metaslab bump;
+    `spa_generate_syncing_log_sm` is called from `metaslab.c:4307`. The
+    per-metaslab **persistent** SMs (135/137–140, `msp->ms_sm`) are allocated
+    lazily per metaslab (§1.7, `metaslab.c:2907`) and are **distinct** from the
+    per-txg syncing log SMs (134/256/257/258/384).
+  - **ms_unflushed (obj 136, OTN_UINT64_M):** the Klaras "unflushed" structure
+    backing the metaslab flush accounting (`ms_unflushed_allocs`/`ms_unflushed_frees`,
+    `metaslab.c:4051–4052,4061`).
+  - **Net for OX:** the tail (258 live + 4 frees + obj 133 empty) is *derivable* from
+    these rules — generate per log-carrying txg, cleanup all but the newest on flush —
+    not a memorized id set. Only *which* txg carries log data (hence the exact SM ids
+    and the 256/257/384 vs 64/65/66 spread) is the per-CPU/scheduling non-determinism
+    that stays Tier-B (§1.8-F.4).
+
+**F. Implication for OX — rework spec (replaces the `skip_ranges` hack).**
+
+The `skip_ranges` mechanism (`dmu/objset.rs` `set_skip_ranges`/`skip_ranges`,
+`dmu/space.rs` `next_free_id_skipping`) currently *fabricates* C's gapped set by
+hardcoding the churn ranges {2–31, 64–127, 141–255}. That is the "lie" Option A
+rejects. Replace it with the **derivable rules** from §1.8-A/B:
+
+1. **Reserve obj 0** (meta-dnode); never allocate it.
+2. **First allocation → 32** — while no dnode-array block exists, the first free id
+   is the `P2ROUNDUP(first_candidate + 1, 32)` boundary (the `dn_nlevels==0 → ESRCH`
+   + obj-0-EINVAL + P2ROUNDUP rules, §1.8-A). Thereafter allocations are **contiguous
+   within the 128-slot chunk** (33, 34, … up to the 128 boundary); the next chunk
+   resumes at **128, 256, 384, …** (`os_obj_next_chunk` advance).
+3. **Replay the deterministic core order** (both C runs agree, §1.8-B):
+   `C 1 → A 32–63 → ZPL (C 1, A 32–36) → A 60–63 → A 128 (AVZ) → A 129–131 (vdev
+   zaps) → ZPL userused C −1/−2/−3 (between A 131 and A 132) → A 132 (ms array) →
+   A 133 (log_sm_zap) → A 135, 136, 137–140 (flush SMs + flush-data) → [tail]`.
+4. **The SM tail is Tier-B** (§1.2): reproduce the canonical target's specific set
+   (258 live; 134/256/257/384 freed) by replaying the per-txg log-SM lifecycle once
+   it is pinned (§1.8-E), or mask it. Do **not** "regularize" it to 64/65/66.
+5. **Remove** `skip_ranges` + `next_free_id_skipping` + `set_skip_ranges` once the
+   allocation-order-driven `next_object` reproduces `{1, 32–63, 128–133, 135–140,
+   258}` on its own. Update the module docs (currently describe the hack as
+   "churn") to cite the §1.8-A mechanism instead.
+
+**Next-increment plan (this session's follow-ups, in leverage order).**
+
+1. **(landed)** Mechanism + canonical table + target + SM model (§1.8-A..E).
+2. **(landed)** Per-txg log-SM lifecycle pinned in §1.8-E (`spa_log_spacemap.c` /
+   `metaslab.c`), with source citations for allocate/free/cleanup — the tail is now
+   *derived*, not memorized.
+3. **Rework OX `create.rs`** for faithful replay of the §1.8-F order; then
+   **remove/gate the `skip_ranges` hack** (§1.8-F.5).
+4. **Close the geometry deltas** against `img2_0.img`: indshift 12→17 (DSL) and
+   →14 (SM), ZAP materialization (empty `used=0` bps), meta-dnode nlvl=2/nblk=3.
+
+> **STILL PENDING — the full reproduce-the-tail pass (not done by the
+> mask-the-tail first increment).** The #3 first increment only lands the
+> *deterministic core* (obj 1 + 32–63 + 128–133 + 135–140) on OX's
+> allocation-order-driven `next_object` and **masks** the non-deterministic SM
+> tail as Tier-B. The **full step** — still open — is to *reproduce* that tail
+> faithfully rather than mask it:
+> 1. **Per-txg log-SM lifecycle in OX** (§1.8-E): generate one 128 K syncing log
+>    SM per log-carrying txg (`spa_generate_syncing_log_sm` → `space_map_alloc` +
+>    `zap_add_int_key`), lazy-create the `log_sm_zap` (obj 133) on the first such
+>    txg, and free all-but-newest on flush (`spa_cleanup_old_sm_logs` →
+>    `space_map_free_obj` + `zap_remove_int`) — so the canonical set
+>    `{135, 136, 137–140, 258}` live + `{134, 256, 257, 384}` freed emerges from
+>    the lifecycle, not a memorized id set.
+> 2. **SM geometry deltas** (item 4 above): SPACE_MAP dnodes `indshift` 12→14
+>    (DSL 12→17), empty-ZAP materialization, meta-dnode `nlvl=2`/`nblk=3`.
+>
+> Only once both land does the Tier-B mask on the tail come off and the full
+> `{1, 32–63, 128–133, 135–140, 258}` live set (with the four freed SMs) is
+> byte-reproduced against `img2_0.img`.
+
+**Verification (unchanged, §1.7):** `cargo check -p oxidefs-zfs --all-targets`
+clean → `cargo test -p oxidefs-zfs` (baseline 1309/0) → `bash
+tests/parity/lifecycle/lifecycle_stepwise.sh --vdev=single --mode=compare` → decode
+both legs with `lc_mos.py`/`lc_zap.py`/`lc_sm.py`/`lc_metatree.py` and close each
+delta against `img2_0.img`.
+
+### 1.9 — 2026-11-06: meta-dnode `dn_used` formula + `nblk` LANDED (first geometry increment)
+
+**Confirmed from ground truth** (decoded `img2_0.img` with `lc_mos.py` + a
+meta-dnode block-walk, `lc_meta_used.py`). The meta-dnode's `dn_used` is the
+*physical* space its data occupies: every allocated block (the level-0 dnode-array
+blocks **plus** the level-1 interior block) at its stored `asize`, times the
+replica count (`mos_copies`):
+
+    dn_used = mos_copies × Σ(stored asize of every allocated data block)
+
+Decode-verified against `img2_0.img`:
+
+| object | blocks (stored asize) | `dn_used` |
+|---|---|---|
+| obj 1 (pool dir) | `{512, 4096, 4096}` sum 0x2200 | 3×0x2200 = **0x6600** ✓ |
+| obj 51 (feature ZAP) | `{1024}` sum 0x400 | 3×0x400 = **0xc00** ✓ |
+| meta-dnode | L0 `{512,2048,1024,512}` sum 0x1000 + interior[0] 0x400 | 3×0x1400 = **0x3c00** ✓ |
+
+The meta-dnode's interior[1]/interior[2] are **holes** (C declares all three
+tail slots, `dn_blkptr[3]`, populating only `interior[0]`) — hence the canonical
+`nblk=3`, and only the live blocks count toward `dn_used`.
+
+**Landed** in `assemble_mos_root` (`dsl/pool/create.rs`):
+- `meta.dn_used` = `mos_copies × (Σ level-0 asizes + interior asize)` — was the
+  MOS objset's `used` space, a different quantity entirely.
+- 2-level meta-dnode `dn_nblkptr` = **3** (was 1) — matches the canonical `nblk=3`.
+
+Baseline green: `cargo test -p oxidefs-zfs` = 1303 passed / 0 failed (+21
+integration, 0 failed).
+
+**Not yet landed (the full reproduce-the-tail pass, §1.8-F).** The `dn_used`
+formula and `nblk` are correct for *any* L0 layout, but the remaining deltas are
+still open:
+- L0 layout is the dense 9-block shape (canonical: **gapped `{0,1,4,8}`** — falls
+  out of the object-id rework + chunk model, not a separate fix).
+- `dn_maxblkid` = `n_blocks-1` (canonical **12**; blkid-assignment rule still to
+  pin from C `dnode_set_blkptr` / the meta-dnode's alloc sequence).
+- `dn_indblkshift` default still **12** (DSL needs **17**, SPACE_MAP needs **14**)
+  — load-bearing (in-memory `IND_BLOCKPTRS`=32 vs on-disk `dn_indblkshift`),
+  needs its own focused increment with the `commit.rs`/`dbuf.rs` test updates (§1.7).
+- DSL-core ids still in the non-canonical order (childmap/props swapped for every
+  dir; dataset/deadlist/bpobj order wrong) and the vdev objects (AVZ/top/leaf/root/
+  ms-array/log_sm_zap) are still allocated in create at **61–66+** (canonical
+  **128–133**, allocated in the sync/tick phase) — coupled to the `next_object`
+  chunk model (32 → 128 → 256 → 384) and the sync-phase allocation.
+- Over-seeded ZAP writes (childmaps/snapmaps/clones/root-ds/AVZ/top-vdev) still
+  present — canonical leaves them `used=0` hole-bp empty; they must be removed.
+- The per-txg log-SM lifecycle (§1.8-E) is still absent — the `{258}` live +
+  `{134,256,257,384}` freed tail is the biggest open item.
+
+See the "STILL PENDING" note above for the remaining two-part pass.
+
+### 1.10 — 2026-11-07: space-map DRAIN contract + C `dn_used` rule LANDED
+
+**Root-cause correction for §1.7/§1.8 (the SM count).** The prior
+"one-SM-per-metaslab unconditionally" reading is a **misread**. Verified in
+the fork: `metaslab_sync` (`metaslab.c:4245`) **early-returns for untouched
+metaslabs** — a space-map object is allocated **only for a metaslab that was
+touched** (alloc/free activity) at least once, and **once allocated, C never
+frees it**. An empty (touched-then-drained) metaslab is always condensed to
+the all-free shape: `metaslab_should_condense` (`metaslab.c:3836`, "We always
+condense metaslabs that are empty" — `numsegs(ms_allocatable)==0`) →
+`space_map_truncate` (`space_map.c:860`: `dmu_free_range(obj, 0, -1)` body→
+holes + histogram cleared) and the flush re-adds the whole range as one free
+segment. So the canonical empty SMs (259–263 on the C leg; the `used=0x0`
+bonus=320 `nblk=1` hole-bp dnodes in `img2_0.img`) are **touched-then-drained**
+objects, not never-allocated ones.
+
+**Consequence for the OX SM count:** OX packs its create/churn allocations at
+`virt < 64 KiB`, so **only ms0 dirties** and OX's SM count **stays 1** until
+the Component-3 placement parity lands (C scatters across metaslabs via
+per-CPU slot migration — that is what gives C 5 touched metaslabs). The
+count delta is a **placement delta, not a materialization-loop bug**.
+
+**C `dn_used` rule (source-verified + decode-verified).** `dn_used` =
+Σ(asize per block, per copy) — the **bonus is never charged**; an empty
+bonus-holding dnode reads `dn_used == 0`. The fork maintains `dn_used`
+purely incrementally: `dnode_diduse_space` (`dnode.c:2504`), deltas from
+`bp_get_dsize_sync` (`spa_misc.c`) = Σ `DVA_GET_ASIZE` over the DVAs; the
+fork's `dnode.c` has **no** `dnode_space`/`dnode_phys_size`. Decode anchors:
+
+| dnode | OX before (this session) | canonical (`img2_0.img`) |
+|---|---|---|
+| SM 135 (1 body block) | `0x540` = 1024 + **320 bonus** | `0xc00` = 3×1024 |
+| empty DSL_DIR (bonus 256) | `bonuslen` written | `0x0` (obj 32/35/38) |
+| empty SMs (bonus 320) | `bonuslen` written | `0x0` (259–263) |
+
+**Quantified residual deltas (recorded, not fixed here):**
+1. Non-empty `dn_used` formula: OX = psize×**1** (+bonuslen before this
+   fix); C = asize×**copies**, no bonus. The bonus half is fixed below; the
+   **×copies half** (SM 135: 1024 vs 0xc00) is the ditto/geometry delta.
+2. Empty **no-bonus** dnode `dn_nblkptr`: OX **0** vs C **3** (canonical obj
+   33 `DSL_PROPS` empty: `nblk=3 used=0x0`) — part of the empty-ZAP
+   materialization increment.
+3. **Fixed this session:** `dn_nlevels` for a live blockless dnode — OX
+   wrote **0**; C keeps **1** (the fork's `dnode_sync` sets it on first
+   alloc, `dnode_sync.c:733`, and only the `dnode_sync_free` memset zeroes
+   it; **every** empty dnode in `img2_0.img` decodes `nlvl=1`).
+
+**Landed (all compile clean; `cargo test -p oxidefs-zfs` 1306 passed / 0
+failed, lib):**
+
+1. `dsl/pool/sync.rs` `sync_space_maps` — the materialized-slot arm is a
+   **drain path, never a clear**: body freed (`free_range`), the all-free
+   320-byte `space_map_phys_t` header committed via `set_bonus` (the commit
+   point, mirroring the log-SM neutralization), `space_map_state` memoed
+   (skip-if-unchanged). **Type guard:** if the slot id was re-handed to a
+   non-`SPACE_MAP` object the slot is cleared (old safe fallback) — observed
+   live: the dedup-import test's pre-wired slot 138 was a **`DSL_DIR`
+   (bonus 256)**, and the unguarded drain failed in `set_bonus`
+   (`InvalidArgument`: 320 B header vs `dn_bonuslen` 256). Untouched
+   (`slot == None`) stays lazy, per C.
+2. `dmu/objset.rs` `free_range` — builds the dirty set (freed level-0 blkids
+   + `ancestor_chain`) and runs `dnode_sync` before serializing the record
+   (C `dnode_free_range` → `dnode_sync`); without it the record kept the
+   stale `dn_used`/`dn_nblkptr`.
+3. `dmu/dnode/commit.rs` `dnode_sync` — the **bonus is never in `dn_used`**,
+   in **both** branches: the empty branch now writes `used=0`,
+   `nlevels=1`, `nblk=1` (bonus) / 0 (no bonus, the §2 delta); the non-empty
+   branch writes `used = space(true) − bonuslen`. Key subtlety:
+   `Dnode::free_range` leaves freed slots as **holes in the map** (not
+   removed), so a drained dnode syncs through the *non-empty* branch — the
+   bonus exclusion there is what makes a drained space map read `used=0x0`
+   (`space(true)` alone wrote `bonuslen`=320). `space()` itself is
+   untouched (shared with `try_claim`/`refresh_used` objset accounting).
+4. `metaslab/mod.rs` — new `MetaslabGroup::encode_map(m, blocksize)`
+   accessor (all-free header + empty body for a drained metaslab), cited
+   against `metaslab.c:4245`/`:3836` + `space_map.c:860`.
+5. Tests: `drain_of_a_bonus_dnode_syncs_to_c_empty_shape`
+   (`dmu/dnode/tests/commit.rs` — drain of a 320-bonus dnode → `nblk=1`
+   hole bp, `used=0`, `nlevels=1`, bonus preserved),
+   `free_range_refreshes_the_dnode_record` (`dmu/objset.rs` — durable
+   across close→reopen), and
+   `dnode_sync_fresh_alloc_writes_the_record_only` updated (`nlevels` 0→1
+   per C).
+
+**Open question (flagged, non-blocking).** How the C leg's empty SMs end
+with **no body at all** — the condense-rewrite would seem to leave a 16 B
+body (`used>0`), but the decodes show `nblk=1` HOLE + `used=0x0`. Most
+consistent reading: alloc + unflushed-add at create txg with the allocs
+routed to log SMs, then truncate-on-drain with no net `space_map_write`
+entries in this workload. Re-verify empirically on the harness re-run; the
+OX-side target shape is settled by the decode either way.
+
+**Empirical verification (needs the C-zfs env).** `bash
+tests/parity/lifecycle/lifecycle_stepwise.sh --vdev=single --mode=compare` →
+re-decode both legs + canon (`lc_mos.py`/`lc_sm.py`) → confirm OX
+drained-SM shape byte-matches C's empty SMs (`nblk=1` hole, `used=0x0`,
+`nlvl=1`, bonus 320) → C-import gate `sudo zdb -e -p . sw_single_ox`
+(bare filename — paths with `/` break zdb).
 
 ## 2. Components
 

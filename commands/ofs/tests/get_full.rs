@@ -218,7 +218,7 @@ fn all_property_table() {
          tank/data  usedbychildren          4608        -\n\
          tank/data  usedbyrefreservation    0           -\n\
          tank/data  logbias                 latency     default\n\
-         tank/data  objsetid                3           -\n\
+         tank/data  objsetid                33          -\n\
          tank/data  dedup                   off         default\n\
          tank/data  mlslabel                none        default\n\
          tank/data  sync                    standard    default\n\
@@ -337,7 +337,7 @@ fn column_selection() {
     expect_ok(
         &ofs(dir, &["get", "-o", "name,value", "all", "tank/data"]),
         &["get", "-o", "name,value", "all"],
-        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  9216\ntank/data  2598400\ntank/data  0\ntank/data  1.00\ntank/data  yes\ntank/data  0\ntank/data  0\ntank/data  131072\ntank/data  /data\ntank/data  off\ntank/data  on\ntank/data  lz4\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  off\ntank/data  off\ntank/data  hidden\ntank/data  discard\ntank/data  restricted\ntank/data  1\ntank/data  on\ntank/data  sa\ntank/data  1\ntank/data  5\ntank/data  off\ntank/data  none\ntank/data  sensitive\ntank/data  off\ntank/data  off\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  2\ntank/data  all\ntank/data  all\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  0\ntank/data  latency\ntank/data  3\ntank/data  off\ntank/data  none\ntank/data  standard\ntank/data  legacy\ntank/data  1.00\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  default\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  hidden\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  on\ntank/data  all\ntank/data  on\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  all\ntank/data  standard\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n",
+        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  9216\ntank/data  2598400\ntank/data  0\ntank/data  1.00\ntank/data  yes\ntank/data  0\ntank/data  0\ntank/data  131072\ntank/data  /data\ntank/data  off\ntank/data  on\ntank/data  lz4\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  off\ntank/data  off\ntank/data  hidden\ntank/data  discard\ntank/data  restricted\ntank/data  1\ntank/data  on\ntank/data  sa\ntank/data  1\ntank/data  5\ntank/data  off\ntank/data  none\ntank/data  sensitive\ntank/data  off\ntank/data  off\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  2\ntank/data  all\ntank/data  all\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  0\ntank/data  latency\ntank/data  33\ntank/data  off\ntank/data  none\ntank/data  standard\ntank/data  legacy\ntank/data  1.00\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  default\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  hidden\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  on\ntank/data  all\ntank/data  on\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  all\ntank/data  standard\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n",
     );
 }
 
@@ -610,7 +610,7 @@ fn source_filters() {
          tank/data  usedbydataset           0           -\n\
          tank/data  usedbychildren          4608        -\n\
          tank/data  usedbyrefreservation    0           -\n\
-         tank/data  objsetid                3           -\n\
+         tank/data  objsetid                33          -\n\
          tank/data  refcompressratio        1.00        -\n\
          tank/data  written                 0           -\n\
          tank/data  logicalused             0           -\n\
@@ -703,7 +703,7 @@ fn source_filters() {
          tank/data  usedbydataset           0           -\n\
          tank/data  usedbychildren          4608        -\n\
          tank/data  usedbyrefreservation    0           -\n\
-         tank/data  objsetid                3           -\n\
+         tank/data  objsetid                33          -\n\
          tank/data  refcompressratio        1.00        -\n\
          tank/data  written                 0           -\n\
          tank/data  logicalused             0           -\n\

@@ -66,8 +66,7 @@ pub struct Objset {
     /// Object ids handed out by [`Self::next_object`] but not yet materialized
     /// by a `create_object` / `write` — so a batch of claims is never
     /// re-handed before its owner commits (C `dmu_object_alloc` claims the id
-    /// at hand-out time). A freed object's id leaves this set and becomes a
-    /// hole the next hand-out reuses (G4).
+    /// at hand-out time).
     claimed: BTreeSet<u64>,
     /// Open holds (C `os_hold`).
     holds: AtomicUsize,
@@ -678,6 +677,30 @@ impl Objset {
             .expect("object present in the registry")
             .clone();
         let freed = dn.free_range(off, len);
+        // The dirty set for the sync (the C `dn_dirty_records`): the freed
+        // level-0 blocks and their full ancestor chains (C `dnode_free_range`
+        // marks the ancestor interiors for (re)serialization, then
+        // `dnode_sync`). Without the sync the record keeps the stale
+        // `dn_used` — C's `dn_used` is maintained incrementally
+        // (`dnode_diduse_space` per freed block), so a fully freed
+        // bonus-holding dnode (a drained space map) must read `dn_used == 0`
+        // — and the stale interior blkptrs on a multi-level tree.
+        let mut dirty = BTreeSet::new();
+        {
+            let blksz = dn.dblksz();
+            if blksz != 0 && len > 0 {
+                let first = off / blksz;
+                let last = (off + len - 1) / blksz;
+                for blkid in first..=last {
+                    dirty.insert((0, blkid));
+                    for anc in dn.ancestor_chain(0, blkid) {
+                        dirty.insert(anc);
+                    }
+                }
+            }
+        }
+        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)
+            .map_err(|e| e)?;
         for (vdev, offset, size) in freed {
             self.sb.free_block(vdev, offset, size)?;
         }
@@ -867,21 +890,59 @@ impl Objset {
 
     // -- object registry (C `dmu_objset_next_object`) --------------------
 
-    /// The next free object id (C `dmu_objset_next_object` / `dmu_object_alloc`):
-    /// the **lowest-free** id — a hole a freed object left behind is reused
-    /// before the cursor extends (G4). Ids already handed out but not yet
-    /// materialized are never re-handed (claim set).
+    /// The next free object id (C `dmu_objset_next_object` /
+    /// `dmu_object_alloc`), following the C **chunk model** (parity plan
+    /// §1.8-A/B, the 1→32 mechanism):
+    ///
+    /// - **obj 0 is reserved** (the meta-dnode) and obj 1 is the objset's
+    ///   reserved skeleton object (e.g. the pool dir / master node); neither is
+    ///   handed out here;
+    /// - on a **fresh** objset (no dnode-array block yet) the first
+    ///   allocation is **32** — C's `dn_nlevels==0 → ESRCH` + obj-0-`EINVAL`
+    ///   + `P2ROUNDUP(candidate+1, 32)` fallback (§1.8-A), so ids 2–31 are
+    ///   never allocated;
+    /// - the **first chunk** is 32–63 (the create thread's per-CPU slot, 32
+    ///   slots): allocations are dense within it (33, 34, …, 63);
+    /// - after the first chunk is exhausted (obj 63) the next allocation
+    ///   **jumps to 128** (a different CPU's empty slot triggers a chunk fetch,
+    ///   §1.8-B) and continues **dense within the 128-chunk** (128, 129, …,
+    ///   255); the ids 64–127 are never allocated (the per-CPU slot-migration
+    ///   gap, §1.8-B);
+    /// - the cursor is **monotonic** — a freed id is *not* back-filled before
+    ///   the cursor extends (the per-CPU slot never rewinds; §1.8-B). This is
+    ///   why C's live set is gapped `{1, 32–63, 128–133, 135–140, 258}`
+    ///   rather than dense.
+    ///
+    /// Ids already handed out but not yet materialized are never re-handed
+    /// (claim set).
     #[must_use]
     pub fn next_object(&mut self) -> u64 {
-        let mut used = self
-            .record()
-            .objects
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        used.extend(self.dnodes.keys().copied());
-        used.extend(self.claimed.iter().copied());
-        let id = crate::dmu::space::next_free_id(&used);
+        let mut max_used = 0u64;
+        for &obj in self.record().objects.keys() {
+            max_used = max_used.max(obj);
+        }
+        for &obj in self.dnodes.keys() {
+            max_used = max_used.max(obj);
+        }
+        for &obj in self.claimed.iter() {
+            max_used = max_used.max(obj);
+        }
+        // Chunk model (parity plan §1.8-A/B):
+        // - fresh objset (nothing used): first hand-out is 32 (the 1→32
+        //   boundary, §1.8-A);
+        // - first chunk (32–63): dense (the create phase);
+        // - after the first chunk (obj 63): jump to 128 (the 63→128 boundary,
+        //   §1.8-B), then dense within the 128-chunk (the sync phase);
+        // - the cursor is monotonic: a freed id is never back-filled.
+        let id = if max_used < 32 {
+            32
+        } else if max_used < 63 {
+            max_used + 1 // 32..62 → 33..63 (first chunk, dense)
+        } else if max_used < 128 {
+            128 // 63 (first chunk exhausted) or 64..127 (gap) → jump to 128
+        } else {
+            max_used + 1 // 128..255 → 129..256 (second chunk+, dense)
+        };
         self.claimed.insert(id);
         id
     }
@@ -1642,7 +1703,9 @@ mod tests {
         assert_eq!(os.id(), 1);
         assert_eq!(os.blocksize(), DBLKSZ);
         assert_eq!(os.object_count(), 0);
-        assert_eq!(os.next_object(), 1);
+        // §1.8-A: a fresh objset's first allocation is 32 (the 1→32
+        // boundary), never 1 — ids 2–31 are C's never-allocated churn.
+        assert_eq!(os.next_object(), 32);
     }
 
     #[test]
@@ -1873,6 +1936,58 @@ mod tests {
     }
 
     #[test]
+    fn free_range_refreshes_the_dnode_record() {
+        // C `dnode_free_range` → `dnode_sync`: a free must persist the
+        // refreshed record — and a fully freed bonus-holding dnode (a
+        // drained space map) reads `dn_used == 0` (the bonus is never
+        // charged to `dn_used`) with the bonus preserved, across a reopen.
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.create_object(
+            303,
+            DBLKSZ,
+            ot::SPACE_MAP,
+            ot::SPACE_MAP_HEADER,
+            &[0u8; 320],
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        os.write(303, 0, vec![0x5Au8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write");
+        let dn = os.dnodes.get(&303).expect("object");
+        assert_eq!(dn.phys().dn_nblkptr, 1);
+        assert!(!dn.phys().blkptr(0).is_hole());
+
+        os.free_range(303, 0, DBLKSZ, TXG, &a, &dev)
+            .expect("free_range");
+        let dn = os.dnodes.get(&303).expect("object");
+        assert_eq!(
+            dn.phys().dn_used,
+            0,
+            "the refreshed record reads used = 0 (the bonus is never charged)"
+        );
+        assert_eq!(dn.phys().dn_nblkptr, 1, "the slot survives as a hole");
+        assert!(dn.phys().blkptr(0).is_hole());
+        assert_eq!(
+            dn.phys().dn_bonuslen as usize,
+            320,
+            "the bonus is preserved"
+        );
+
+        // Durable across close → reopen (a fresh ARC, record reloaded).
+        let id = os.id();
+        let sb = os.close();
+        let a2 = arc();
+        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let dn2 = os2.dnodes.get(&303).expect("object durable");
+        assert_eq!(dn2.phys().dn_used, 0, "the refreshed record survives");
+        assert_eq!(dn2.phys().dn_bonuslen as usize, 320);
+        assert!(dn2.phys().blkptr(0).is_hole());
+    }
+
+    #[test]
     fn space_accounting_is_consistent() {
         let a = arc();
         let dev = dev();
@@ -1929,10 +2044,11 @@ mod tests {
     }
 
     #[test]
-    fn next_object_reuses_holes_left_by_freed_objects() {
-        // C `dmu_object_alloc` reuses the holes a freed object leaves (G4):
-        // hand out ids in lowest-free order, so freeing the middle of a run
-        // puts it back in the pool before the cursor extends past the run.
+    fn next_object_is_monotonic_and_does_not_backfill_freed_holes() {
+        // C's per-CPU allocation cursor is monotonic (§1.8-B): freeing an
+        // object does *not* put its id back in the pool before the cursor
+        // extends — the next hand-out is one past the highest, never the hole.
+        // (This is why C's live set is gapped rather than dense.)
         let a = arc();
         let dev = dev();
         let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
@@ -1949,11 +2065,36 @@ mod tests {
             .expect("w2");
         os.write(o3, 0, vec![3u8; DBLKSZ as usize], TXG, &a, &dev)
             .expect("w3");
-        // Free the middle object -> a hole at `o2`.
+        // Free the middle object → a hole at `o2`.
         os.free_object(o2, TXG, &a, &dev).expect("free the middle");
-        // The next hand-out is the hole, not one past `o3` (the old
-        // monotonic `max + 1` behavior skipped it).
-        assert_eq!(os.next_object(), o2, "G4: the freed id is reused");
+        // The cursor is monotonic: the next hand-out is one past `o3`, NOT the
+        // freed hole `o2` (the old lowest-free G4 behavior back-filled it).
+        assert_eq!(
+            os.next_object(),
+            o3 + 1,
+            "monotonic cursor: the hole is not back-filled"
+        );
+    }
+
+    #[test]
+    fn next_object_jumps_from_the_first_chunk_to_128() {
+        // The C chunk model (parity plan §1.8-A/B): the first chunk is 32–63
+        // (the create thread's per-CPU slot), and after it is exhausted (obj
+        // 63) the next allocation jumps to 128 (a different CPU's empty slot
+        // triggers a chunk fetch). The ids 64–127 are never allocated (the
+        // per-CPU slot-migration gap).
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        // The first chunk hands out 32..63 in order (32 objects).
+        let mut expect = 32u64;
+        for _ in 0..32 {
+            assert_eq!(os.next_object(), expect, "first chunk, dense");
+            expect += 1;
+        }
+        // Obj 63 (the first chunk's last slot) is now the highest; the next
+        // hand-out jumps to 128, skipping the 64–127 gap entirely.
+        assert_eq!(os.next_object(), 128, "the 63→128 chunk jump (§1.8-B)");
+        // …and continues dense within the 128-chunk.
+        assert_eq!(os.next_object(), 129);
     }
 
     #[test]

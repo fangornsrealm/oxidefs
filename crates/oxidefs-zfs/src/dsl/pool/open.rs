@@ -443,12 +443,24 @@ impl DslPool {
         if config.len() > SPA_CONFIG_BLOCKSIZE as usize {
             return Err(Error::InvalidArgument);
         }
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        // Resolve the config object's id from the pool dir (MOS obj 1, the
+        // `config` key): it is allocated at create by the chunk-model order
+        // (not a fixed constant), and C resolves it exactly this way — by
+        // name in the pool dir (C `DMU_POOL_CONFIG` lookup) — so both a B→A
+        // pool and an imported pool (where C placed it wherever its allocator
+        // did) name it the same object.
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let (config_obj, sb) = {
+            let mut dir = Zap::open(self.sb.clone(), MOS_OBJSET_ID, 1, &io)?;
+            let obj = dir.lookup(b"config", &io)?;
+            (obj, dir.close())
+        };
+        let mut mos = Objset::open(sb, &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
         let mut config_block = vec![0u8; SPA_CONFIG_BLOCKSIZE as usize];
         config_block[..config.len()].copy_from_slice(config);
-        mos.write(MOS_CONFIG_OBJ, 0, config_block, txg, &self.arc, &self.exec)?;
+        mos.write(config_obj, 0, config_block, txg, &self.arc, &self.exec)?;
         mos.set_bonus(
-            MOS_CONFIG_OBJ,
+            config_obj,
             &(config.len() as u64).to_le_bytes(),
             &self.arc,
             txg,

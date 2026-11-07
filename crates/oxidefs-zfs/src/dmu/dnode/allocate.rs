@@ -29,7 +29,7 @@ impl Dnode {
         Self::validate_attributes(ot, dblksz, bonustype, bonuslen)?;
         inner.phys.dn_type = ot;
         inner.phys.set_dblksz(dblksz);
-        inner.phys.dn_nlevels = 1; // corrected by `dnode_sync` as blocks land
+        inner.phys.dn_nlevels = 1; // `dnode_sync` raises it as interior lands (C keeps live dnodes at ≥ 1)
         inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
         inner.phys.dn_bonustype = bonustype;
         inner.phys.set_bonuslen(bonuslen);

@@ -846,6 +846,29 @@ impl MetaslabGroup {
             })
             .collect()
     }
+
+    /// The space-map encoding of metaslab `m` — the [`Self::encode_maps`] element
+    /// **without** the lazy filter: an all-free metaslab still encodes, to the
+    /// all-free header (`smp_length == 0`, `smp_alloc == 0`, the one free
+    /// segment's histogram) and an empty body. `None` if `m` is out of range.
+    ///
+    /// C's `metaslab_flush` condense branch (always taken when the metaslab
+    /// is empty — `metaslab_should_condense`: "We always condense metaslabs
+    /// that are empty", `metaslab.c:3836`) needs exactly this shape for a
+    /// materialized-then-drained metaslab: `space_map_truncate` (`space_map.c:860`)
+    /// frees the body and zeroes the header, and the flush re-adds the whole
+    /// range as one free segment (`space_map_histogram_add`) — while
+    /// [`Self::encode_maps`] reports the same metaslab as `None` (its
+    /// `metaslab_array` entry semantics: a *never-touched* metaslab has no
+    /// object at all, `metaslab_sync` early-return, `metaslab.c:4245`).
+    #[must_use]
+    pub fn encode_map(&self, m: usize, blocksize: u64) -> Option<(SpaceMapPhys, Vec<u8>)> {
+        self.inner
+            .lock()
+            .metaslabs
+            .get(m)
+            .map(|ms| ms.encode(blocksize))
+    }
 }
 
 /// The metaslab geometry derived from the vdev label config

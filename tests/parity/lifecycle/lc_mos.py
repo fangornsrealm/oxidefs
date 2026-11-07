@@ -64,6 +64,7 @@ def lz4_decompress(src, dstsize):
 
 # --- constants ---
 ZFS_NO_COMPRESS = 0
+ZFS_COMPRESS_OFF = 2
 ZFS_COMPRESS_LZ4 = 15
 CK_NAMES = {0: "NONE", 1: "SUM32", 2: "SUM256", 3: "SHA256", 4: "SKEIN", 5: "EDON_R"}
 # Fork `enum zio_compress` (include/sys/zio_compress.h:41). Note 2 = OFF, 15 = LZ4
@@ -182,7 +183,7 @@ def read_block(img, bp):
         raise RuntimeError(f"vdev {vdev} not supported in single-vdev decode")
     phys = offset + LABEL_START
     raw = img.read(phys, max(asize, BLOCK))
-    if bp["comp"] == ZFS_NO_COMPRESS:
+    if bp["comp"] in (ZFS_NO_COMPRESS, ZFS_COMPRESS_OFF):
         return raw[:bp["lsize"]]
     if bp["comp"] == ZFS_COMPRESS_LZ4:
         bufsiz = struct.unpack_from(">I", raw, 0)[0]

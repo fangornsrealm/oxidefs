@@ -276,17 +276,24 @@ impl Spa {
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
         // The per-vdev ZAP layout: a single source of truth for the D1/D2
-        // objects this create allocates (the `history` object, the
-        // `vdev_zap_map` / `log_spacemap_zap` / root / top / one-per-leaf ZAPs,
-        // and the `ms_unflushed` object). The MOS config keys it stamps and the
-        // dnodes `create_with_config` allocates must reference the **same** ids,
-        // so both derive from this layout (computed once here, threaded into the
-        // two `vdev_mos_config_generate` calls and the `create_with_config` below
-        // — the `has_per_vdev_zaps` sentinel and the `vdev_zap_map` object land
-        // together, as the C import gate requires). `now` is the wall-clock
-        // seconds used for the history record and the crrd `txg_log_time` tables
+        // objects this create allocates (the per-vdev ZAPs, the metaslab
+        // array, the log-spacemap ZAP, the space maps, and
+        // the `ms_unflushed` object). The MOS config keys it stamps and the
+        // dnodes `create_with_config` allocates must reference the **same**
+        // ids, so both derive from this layout (computed once here, threaded
+        // into the two `vdev_mos_config_generate` calls and the
+        // `create_with_config` below — the `has_per_vdev_zaps` sentinel and
+        // the `vdev_zap_map` object land together, as the C import gate
+        // requires). `now` is the wall-clock seconds used for the history
+        // record and the crrd `txg_log_time` tables
         // (C `gethrestime_sec()`).
-        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs);
+        // The metaslab count is the group's geometry (the same
+        // `metaslab_shift_for(space_asize)` shift `create_with_config`
+        // derives for its allocator — the layout's space-map set must name
+        // exactly the metaslabs the group owns).
+        let ms_count =
+            (space_asize >> crate::vdev::metaslab_shift_for(space_asize)).max(1) as usize;
+        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
         let now = time.wallclock_ns() / NANOS_PER_SEC;
         // The C-importable MOS object graph (K2a Step 2): the pool dir, the
         // special dirs ($MOS/$ORIGIN/$FREE), the root + $ORIGIN datasets, the
@@ -309,7 +316,7 @@ impl Spa {
             txg_number,
             POOL_STATE_ACTIVE,
             txg_number,
-            None, // the metaslab_array object does not exist until the first sync
+            Some(vdev_zaps.ms_array), // the dnode materializes at the first sync
             &vdev_zaps,
         );
         let config_packed = mos_config.pack_xdr();

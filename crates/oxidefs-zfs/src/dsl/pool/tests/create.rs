@@ -21,24 +21,28 @@ pub(super) fn create_with_config_lays_down_the_c_object_graph() {
     )
     .expect("create_with_config");
 
-    // All 29 objects of the graph exist (pool dir, 4 dirs + childmaps +
-    // props, free bpobj + sync_bplist bpobj, 3 datasets + snapmaps +
-    // deadlists + the 2 deadlist seed bpobjs, config, 3 feature tables).
-    assert_eq!(pool.root_dsobj, 15);
+    // The object ids follow the chunk-model allocation order (parity plan
+    // §1.8-A): the pool dir is the reserved obj 1, then the dirs
+    // (32–44), the `$ORIGIN` head (45) + snapmap (46) + pre-snapshot
+    // deadlist (47), the `$ORIGIN` origin snap (48), the head's deadlist
+    // (49) + seed bpobj (50), the feature tables (51–53), and the
+    // **zapified root dataset** (54) + its snapmap / deadlist /
+    // seed bpobj / clone tables (55–59).
+    assert_eq!(pool.root_dsobj, 54);
     assert_eq!(pool.datasets.len(), 3);
 
-    // The root dataset's dir is the root dir (obj 2) and the root is a
-    // clone of the `$ORIGIN` origin snap (obj 19) — the C
-    // `dsl_dataset.c:774` invariant chain: root.prev = snap 19,
-    // head.prev = snap 19, snap.children = 2.
-    let root = &pool.datasets[&15];
-    assert_eq!(root.ds.ds_dir_obj, 2);
-    assert_eq!(root.ds.ds_prev_snap_obj, 19);
+    // The root dataset's dir is the root dir (obj 32) and the root is a
+    // clone of the `$ORIGIN` origin snap (obj 48) — the C
+    // `dsl_dataset.c:774` invariant chain: root.prev = snap 48,
+    // head.prev = snap 48, snap.children = 2.
+    let root = &pool.datasets[&54];
+    assert_eq!(root.ds.ds_dir_obj, 32);
+    assert_eq!(root.ds.ds_prev_snap_obj, 48);
     assert_eq!(root.ds.ds_flags, DS_FLAG_UNIQUE_ACCURATE);
     assert_ne!(root.ds.ds_guid, 0);
-    assert_eq!(pool.datasets[&18].ds.ds_prev_snap_obj, 19);
-    assert_eq!(pool.datasets[&19].ds.ds_num_children, 2);
-    assert_eq!(pool.datasets[&19].ds.ds_next_snap_obj, 18);
+    assert_eq!(pool.datasets[&45].ds.ds_prev_snap_obj, 48);
+    assert_eq!(pool.datasets[&48].ds.ds_num_children, 2);
+    assert_eq!(pool.datasets[&48].ds.ds_next_snap_obj, 45);
 }
 
 // -- L4 parity pins: the D1 (pool-dir extras) / D2 (per-vdev ZAPs) --
@@ -144,8 +148,8 @@ pub(super) fn parity_o4_d2_d3_snapshot_carries_the_same_shape() {
 /// the native-packed nvlist — C `spa_history_log_sync`).
 #[test]
 pub(super) fn parity_o1_d1_history_object_shape_and_record() {
+    use crate::vdev::label::HISTORY_OBJECT;
     let pool = create_tank();
-    let zaps = test_zaps();
     let mut mos =
         Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
 
@@ -153,17 +157,17 @@ pub(super) fn parity_o1_d1_history_object_shape_and_record() {
     // (`DMU_OT_SPA_HISTORY`), bonus type 30 (`DMU_OT_SPA_HISTORY_`
     // `OFFSETS`), the 128 KiB block floor.
     assert_eq!(
-        mos.object_type(zaps.history),
+        mos.object_type(HISTORY_OBJECT),
         Some(ot::SPA_HISTORY),
         "the history object's data type"
     );
     assert_eq!(
-        mos.object_bonus_type(zaps.history),
+        mos.object_bonus_type(HISTORY_OBJECT),
         Some(ot::SPA_HISTORY_OFFSETS),
         "the history object's bonus type"
     );
     assert_eq!(
-        mos.object_blocksize(zaps.history),
+        mos.object_blocksize(HISTORY_OBJECT),
         Some(OLD_MAXBLOCKSIZE),
         "the history object's block size (SPA_OLD_MAXBLOCKSIZE)"
     );
@@ -174,7 +178,7 @@ pub(super) fn parity_o1_d1_history_object_shape_and_record() {
     // equal on the first write), `sh_phys_max_off` at the 128 KiB
     // floor, `sh_records_lost = 0`.
     let bonus = mos
-        .bonus(zaps.history, &pool.arc, TXG, &pool.exec)
+        .bonus(HISTORY_OBJECT, &pool.arc, TXG, &pool.exec)
         .expect("the bonus");
     assert_eq!(bonus.len(), 40, "the 40-byte spa_history_phys_t bonus");
     let le = |i: usize| u64::from_le_bytes(bonus[i..i + 8].try_into().expect("8 bytes"));
@@ -185,7 +189,7 @@ pub(super) fn parity_o1_d1_history_object_shape_and_record() {
     // Block 0: the single create record — the `LE64(reclen)` prefix,
     // then the record — within the span the bonus names.
     let block0 = mos
-        .read(zaps.history, 0, TXG, &pool.arc, &pool.exec)
+        .read(HISTORY_OBJECT, 0, TXG, &pool.arc, &pool.exec)
         .expect("block 0");
     assert_eq!(
         block0.len(),
@@ -240,7 +244,7 @@ pub(super) fn parity_o1_d1_pool_dir_salt_and_crrd() {
         Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
     assert_eq!(
         zap.lookup(b"history", &io).expect("the history entry"),
-        zaps.history,
+        crate::vdev::label::HISTORY_OBJECT,
         "the pool dir's `history` entry"
     );
     assert_eq!(
@@ -481,21 +485,30 @@ pub(super) fn parity_o1_d2_config_sentinel_and_per_vdev_keys() {
     let mut mos =
         Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
 
+    // The config object's id is allocated at create (the chunk-model order,
+    // obj 53 here), not a fixed constant — resolve it from the pool dir
+    // (MOS obj 1, the `config` key) the way C does.
+    let config_obj = {
+        let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
+        let mut dir = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 1, &io).expect("the pool dir");
+        dir.lookup(b"config", &io).expect("the config key")
+    };
+
     // The config object's dnode shape (C `spa_sync_nvlist`: type 3
     // `DMU_OT_PACKED_NVLIST`, the 8-byte `DMU_OT_PACKED_NVLIST_SIZE`
     // bonus = the packed size, 16 KiB `SPA_CONFIG_BLOCKSIZE` blocks).
     assert_eq!(
-        mos.object_type(MOS_CONFIG_OBJ),
+        mos.object_type(config_obj),
         Some(ot::PACKED_NVLIST),
         "the config object's data type"
     );
     assert_eq!(
-        mos.object_blocksize(MOS_CONFIG_OBJ),
+        mos.object_blocksize(config_obj),
         Some(SPA_CONFIG_BLOCKSIZE),
         "the config object's block size"
     );
     let bonus = mos
-        .bonus(MOS_CONFIG_OBJ, &pool.arc, TXG, &pool.exec)
+        .bonus(config_obj, &pool.arc, TXG, &pool.exec)
         .expect("the bonus");
     assert_eq!(bonus.len(), 8, "the 8-byte packed-size bonus");
     let nvsize = u64::from_le_bytes(bonus.try_into().expect("8 bytes")) as usize;
@@ -506,11 +519,11 @@ pub(super) fn parity_o1_d2_config_sentinel_and_per_vdev_keys() {
     );
 
     // Block 0 is the XDR-packed nvlist (C `nvlist_pack(...,`
-    // `NV_ENCODE_XDR)`), zero-padded to the 16 KiB block; it carries the
+    // `NV_ENCODE_XDR`), zero-padded to the 16 KiB block; it carries the
     // `has_per_vdev_zaps` sentinel and the `vdev_tree` that names the
     // layout's ZAPs.
     let block0 = mos
-        .read(MOS_CONFIG_OBJ, 0, TXG, &pool.arc, &pool.exec)
+        .read(config_obj, 0, TXG, &pool.arc, &pool.exec)
         .expect("block 0");
     assert_eq!(
         block0.len(),
@@ -580,35 +593,67 @@ pub(super) fn parity_o1_d4_mos_blkptrs_nv_dva() {
     );
     let mdn = os.os_meta_dnode;
 
-    // The dnode-array blkptr (meta-dnode slot 0) carries the triple, and
-    // its replicas are byte-identical (the stored, compressed bytes).
-    let arr = mdn.blkptr(0);
-    assert!(!arr.is_hole(), "the dnode-array blkptr is non-HOLE");
-    assert_ditto_shape(arr, "meta_dnode array blkptr");
-    let a0_raw = read_block(&mem, arr.blk_dva[0].offset, arr.psize as usize);
+    // The meta-dnode is level 2 (the C `dnode_new_blkid` promotion: the
+    // 43-dnode MOS now overflows the level-1 tail capacity) — `tail[0]`
+    // names the interior (`dn_indblkshift == 17` → 128 KiB, body is the
+    // ordered set of leaf blkptrs), `tail[1]` / `tail[2]` are HOLE (the
+    // `dn_nblkptr == 3` capacity, DVA-empty per the fork's `BP_IS_HOLE`,
+    // `spa.h:592`).
+    let ind = mdn.blkptr(0);
+    assert!(!ind.is_hole(), "the interior blkptr (tail 0) is non-HOLE");
+    assert_ditto_shape(ind, "meta_dnode interior blkptr");
+    assert!(
+        mdn.blkptr(1).is_hole() && mdn.blkptr(2).is_hole(),
+        "tail 1 / tail 2 are HOLE (unused capacity)"
+    );
+    let ind_raw = read_block(&mem, ind.blk_dva[0].offset, ind.psize as usize);
     for i in 1..3 {
-        let a = read_block(&mem, arr.blk_dva[i].offset, arr.psize as usize);
-        assert_eq!(a, a0_raw, "array replica {i} is byte-identical");
+        let b = read_block(&mem, ind.blk_dva[i].offset, ind.psize as usize);
+        assert_eq!(b, ind_raw, "interior replica {i} is byte-identical");
     }
-    let a0 = lz4_decompress(&a0_raw, 1 << 14).expect("array decompresses");
+    let ind_bytes = lz4_decompress(&ind_raw, ind.lsize as usize).expect("interior decompresses");
 
-    // Every non-HOLE top-level blkptr of every live object packed in the
-    // array carries the same triple (object 0 lives in the `objset_phys_t`
+    // Walk the interior's ordered leaf blkptrs (object order preserved —
+    // the C interior body is the `blkid`-ordered child set).
+    let mut leaves: Vec<BlkPtr> = Vec::new();
+    for chunk in ind_bytes.chunks_exact(core::mem::size_of::<BlkPtrRaw>()) {
+        let bp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(chunk));
+        if bp.is_hole() {
+            break;
+        }
+        leaves.push(bp);
+    }
+    assert!(!leaves.is_empty(), "the interior names at least one leaf");
+
+    // Every leaf carries the ditto triple (byte-identical replicas), and
+    // every non-HOLE top-level blkptr of every live object packed in a
+    // leaf carries the same triple (object 0 lives in the `objset_phys_t`
     // and is not packed; its slot reads zeroed).
     let mut data_bps = 0;
-    for objid in 0..32 {
-        let slot = objid * DNODE_MIN_SIZE;
-        let rec = DnodePhys::from_bytes(&a0[slot as usize..(slot + DNODE_MIN_SIZE) as usize]);
-        if rec.dn_type == 0 {
-            continue; // free slot (or object 0's reserved slot)
+    for (li, leaf) in leaves.iter().enumerate() {
+        assert!(!leaf.is_hole(), "leaf {li} non-HOLE");
+        assert_ditto_shape(*leaf, &alloc::format!("meta_dnode leaf {li}"));
+        let raw = read_block(&mem, leaf.blk_dva[0].offset, leaf.psize as usize);
+        for i in 1..3 {
+            let b = read_block(&mem, leaf.blk_dva[i].offset, leaf.psize as usize);
+            assert_eq!(b, raw, "leaf {li} replica {i} is byte-identical");
         }
-        for i in 0..(rec.dn_nblkptr.min(DN_MAX_NBLKPTR as u8) as usize) {
-            let bp = rec.blkptr(i);
-            if bp.is_hole() {
-                continue;
+        let block = lz4_decompress(&raw, leaf.lsize as usize).expect("leaf decompresses");
+        let slots = leaf.lsize as usize / DNODE_MIN_SIZE;
+        for slot in 0..slots {
+            let rec =
+                DnodePhys::from_bytes(&block[slot * DNODE_MIN_SIZE..(slot + 1) * DNODE_MIN_SIZE]);
+            if rec.dn_type == 0 {
+                continue; // free slot (or object 0's reserved slot)
             }
-            assert_ditto_shape(bp, &alloc::format!("obj {objid} blkptr {i}"));
-            data_bps += 1;
+            for i in 0..(rec.dn_nblkptr.min(DN_MAX_NBLKPTR as u8) as usize) {
+                let bp = rec.blkptr(i);
+                if bp.is_hole() {
+                    continue;
+                }
+                assert_ditto_shape(bp, &alloc::format!("leaf {li} slot {slot} blkptr {i}"));
+                data_bps += 1;
+            }
         }
     }
     assert!(
@@ -679,15 +724,61 @@ pub(super) fn parity_o1_d3_dnode_array_lz4() {
     );
     let mdn = os.os_meta_dnode;
     assert_eq!(
-        mdn.dn_nlevels, 1,
-        "this pool's meta-dnode is level 1 (the array lives in the tail)"
+        mdn.dn_nlevels, 2,
+        "this pool's meta-dnode is level 2 (the leaves live one level down)"
     );
-    assert!(mdn.dn_nblkptr >= 1, "the meta-dnode has a level-0 blkptr");
+    assert_eq!(
+        mdn.dn_nblkptr, 3,
+        "the meta-dnode carries the C `dn_nblkptr == 3` capacity"
+    );
 
-    // The level-0 blocks are the dnode array; pin each of them.
-    for i in 0..mdn.dn_nblkptr as usize {
-        let bp = mdn.blkptr(i);
-        assert!(!bp.is_hole(), "dnode-array blkptr {i} non-HOLE");
+    // tail[0] is the interior (level-1 block); tail[1] / tail[2] are the
+    // unused capacity slots (HOLE — DVA-empty, the fork's `BP_IS_HOLE`
+    // form, `spa.h:592`). The interior is LZ4 at its 128 KiB logical size
+    // (`dn_indblkshift == 17`), stored at an alloc-unit multiple.
+    let ind = mdn.blkptr(0);
+    assert!(!ind.is_hole(), "interior (tail 0) non-HOLE");
+    assert!(mdn.blkptr(1).is_hole(), "tail 1 is HOLE");
+    assert!(mdn.blkptr(2).is_hole(), "tail 2 is HOLE");
+    assert_eq!(
+        ind.compress,
+        ZioCompress::Lz4.as_u8(),
+        "interior comp == 15 (LZ4)"
+    );
+    assert_eq!(
+        ind.lsize,
+        1 << 17,
+        "interior lsize == 128 KiB (dn_indblkshift 17)"
+    );
+    assert!(
+        ind.psize > 0 && ind.psize < ind.lsize,
+        "interior: 0 < psize < lsize (LZ4 stored)"
+    );
+    assert_eq!(
+        ind.psize % (LZ4_MIN_ALLOC as u64),
+        0,
+        "interior psize is an alloc-unit multiple"
+    );
+
+    // Walk the interior's ordered leaves and pin each of them (C compresses
+    // every MOS block — the root, the dnode array, and the interior alike).
+    let ind_bytes = lz4_decompress(
+        &read_block(&mem, ind.blk_dva[0].offset, ind.psize as usize),
+        ind.lsize as usize,
+    )
+    .expect("interior decompresses");
+    let mut leaves: Vec<BlkPtr> = Vec::new();
+    for chunk in ind_bytes.chunks_exact(core::mem::size_of::<BlkPtrRaw>()) {
+        let bp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(chunk));
+        if bp.is_hole() {
+            break;
+        }
+        leaves.push(bp);
+    }
+    assert!(!leaves.is_empty(), "the interior names at least one leaf");
+
+    let mut total_live = 0u64;
+    for (i, bp) in leaves.iter().enumerate() {
         assert_eq!(
             bp.compress,
             ZioCompress::Lz4.as_u8(),
@@ -703,9 +794,9 @@ pub(super) fn parity_o1_d3_dnode_array_lz4() {
             0,
             "dnode-array {i} psize is an alloc-unit multiple"
         );
-        // The stored bytes decode to a 16 KiB array that holds live
-        // dnodes (the packed MOS objects; the leaf's `fill` names the
-        // live count).
+        // The stored bytes decode to a 16 KiB array; the leaf's `fill`
+        // names its live-dnode count (empty ranges — the 64–127 slot
+        // churn — allocate the block with `fill == 0`).
         let raw = read_block(&mem, bp.blk_dva[0].offset, bp.psize as usize);
         let block = lz4_decompress(&raw, 1 << 14).expect("dnode-array decompresses");
         let live = (0..((1 << 14) / DNODE_MIN_SIZE))
@@ -716,8 +807,19 @@ pub(super) fn parity_o1_d3_dnode_array_lz4() {
             })
             .count() as u64;
         assert_eq!(live, bp.fill, "dnode-array {i}: live slots == fill");
-        assert!(live >= 1, "dnode-array {i} holds at least one live dnode");
+        total_live += live;
     }
+    // The interior's `fill` is the sum of its children's fills (C
+    // `dnode.c` interior accounting, not a child count) — the whole
+    // live-dnode set of the MOS.
+    assert_eq!(
+        ind.fill, total_live,
+        "interior fill == sum of the leaf fills"
+    );
+    assert!(
+        total_live >= 1,
+        "the dnode array holds at least one live dnode"
+    );
 }
 
 /// D5: the root dataset is **zapified** — its dnode type is
@@ -927,7 +1029,7 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
     // a lone key AT the birth still panics — so this entry is a C parity
     // pin.
     let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
-    for (dlist, dlbp) in [(17u64, 28u64), (21u64, 29u64)] {
+    for (dlist, dlbp) in [(56u64, 57u64), (49u64, 50u64)] {
         let mut zap =
             Zap::open(pool.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist ZAP opens");
         let key = deadlist_key(0);
@@ -949,11 +1051,12 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
         );
     }
 
-    // The origin snap's deadlist (obj 22) is the C-parity **empty** ZAP:
+    // The origin snap's deadlist (obj 47 — the head's pre-snapshot
+    // deadlist, now the snap's) is the C-parity **empty** ZAP:
     // no seed entry at all (the snapshot inherits the head's
     // pre-snapshot, empty, deadlist — C allocates no bpobj for it).
     let mut zap =
-        Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 22, &io).expect("the snap deadlist ZAP opens");
+        Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 47, &io).expect("the snap deadlist ZAP opens");
     assert!(
         zap.lookup(&deadlist_key(0), &io).is_err(),
         "the origin snap's deadlist stays empty (no seeded key)"
@@ -1222,12 +1325,23 @@ pub(super) fn assemble_mos_root_is_a_valid_objset_header() {
     assert_eq!(mdn.dn_indblkshift, 17, "interior block shift == 128 KiB");
     assert_eq!(mdn.dblksz(), 1 << 14, "data block size == 16 KiB");
     assert_eq!(mdn.dn_datablkszsec, 32, "dn_datablkszsec == 32");
-    assert_eq!(mdn.dn_nlevels, 1, "two MOS objects fit in one level");
-    assert_eq!(mdn.dn_nblkptr, 1, "one level-0 block pointer");
+    // The live objects are 1 (name ZAP skeleton) and 32 (the root dataset —
+    // the chunk model's first allocation, parity plan §1.8-A; ids 2–31 are
+    // C's never-allocated churn). Object ids index the array sparsely (slot
+    // = objid × 512), so 33 slots span two 16 KiB blocks (slots 0–31 and
+    // 32–63): block 0 holds obj 1, block 1 holds obj 32.
     assert_eq!(
-        mdn.dn_maxblkid, 0,
-        "max array-block id (1 array block = index 0; C's dn_maxblkid \
-         bounds level-0 block ids, not object ids)"
+        mdn.dn_nlevels, 1,
+        "two array blocks fit in the tail's level"
+    );
+    assert_eq!(
+        mdn.dn_nblkptr, 2,
+        "one level-0 block per 32 slots: objs 1 and 32"
+    );
+    assert_eq!(
+        mdn.dn_maxblkid, 1,
+        "largest allocated array-block id (obj 32 is in block 1; C's \
+         dn_maxblkid bounds level-0 block ids, not object ids)"
     );
     let l0 = mdn.blkptr(0);
     assert!(
@@ -1340,8 +1454,8 @@ pub(super) fn data_objset_is_a_valid_zfs_objset_and_wired() {
 }
 
 /// Defect #2 oracle — the used-space seed: after the full C-MOS commit +
-/// sync + final pack, the packed dnode-array block's root-dir (obj 2) and
-/// $MOS-dir (obj 5) records must byte-match the in-memory bonuses and
+/// sync + final pack, the packed dnode-array block's root-dir (obj 32) and
+/// $MOS-dir (obj 35) records must byte-match the in-memory bonuses and
 /// carry the C `dp_mos_used_delta` seed (used/compressed/uncompressed ==
 /// the pool's `used_space()`, the `DD_USED_CHILD` breakdown class summing
 /// to it). Prints the exact divergent bonus-relative byte ranges on
@@ -1360,10 +1474,41 @@ pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
     let os = ObjsetPhys::from_bytes(
         &lz4_decompress(&root_raw, OBJSET_PHYS_SIZE_V3).expect("root decompresses"),
     );
-    let arr_bp = os.os_meta_dnode.blkptr(0);
-    assert!(!arr_bp.is_hole(), "the array blkptr is non-HOLE");
-    let arr_raw = read_block(&mem, arr_bp.blk_dva[0].offset, arr_bp.psize as usize);
-    let arr = lz4_decompress(&arr_raw, (1 << 14) as usize).expect("array decompresses");
+    let mdn = os.os_meta_dnode;
+    // The meta-dnode is level 2 (the C `dnode_new_blkid` promotion): the
+    // dnode array lives one level down, behind the `tail[0]` interior. The
+    // interior's body is the blkid-ordered set of 16 KiB leaf blocks
+    // (arrays 0–4 = objids 0–31, 32–63, 64–95, 96–127, 128–159), so
+    // concatenating them in that order keeps the absolute
+    // `objid × DNODE_MIN_SIZE` indexing below valid (object ids index the
+    // array sparsely, slot = objid × 512; obj 1 alone in array 0, the
+    // dirs checked below in array 1).
+    let ind = mdn.blkptr(0);
+    assert!(!ind.is_hole(), "the interior (tail 0) is non-HOLE");
+    let ind_bytes = lz4_decompress(
+        &read_block(&mem, ind.blk_dva[0].offset, ind.psize as usize),
+        ind.lsize as usize,
+    )
+    .expect("interior decompresses");
+    let mut leaves: Vec<BlkPtr> = Vec::new();
+    for chunk in ind_bytes.chunks_exact(core::mem::size_of::<BlkPtrRaw>()) {
+        let bp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(chunk));
+        if bp.is_hole() {
+            break;
+        }
+        leaves.push(bp);
+    }
+    assert!(
+        !leaves.is_empty(),
+        "the interior names at least one array block"
+    );
+    let mut arr = Vec::with_capacity(leaves.len() * (1 << 14));
+    for leaf in &leaves {
+        let raw = read_block(&mem, leaf.blk_dva[0].offset, leaf.psize as usize);
+        arr.extend_from_slice(
+            &lz4_decompress(&raw, (1 << 14) as usize).expect("array block decompresses"),
+        );
+    }
 
     // The used-space seed (C `dp_mos_used_delta`): both dirs carry the
     // pool's allocated space, with a single-class breakdown that sums to
@@ -1429,18 +1574,18 @@ pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
     };
 
     check(
-        2,
+        32,
         &pool.dataset(pool.root_dsobj()).expect("root dataset").dd,
-        "root dir (obj 2)",
+        "root dir (obj 32)",
     );
-    // The $MOS dir (obj 5) has no head dataset (no `DslDataset` view),
+    // The $MOS dir (obj 35) has no head dataset (no `DslDataset` view),
     // but it carries the same used-space seed under `DD_USED_HEAD`
     // (its own footprint), so the packed on-disk bytes must match.
-    let mos_rec = &arr[5 * DNODE_MIN_SIZE..6 * DNODE_MIN_SIZE];
+    let mos_rec = &arr[35 * DNODE_MIN_SIZE..36 * DNODE_MIN_SIZE];
     assert_eq!(
         DnodePhys::from_bytes(mos_rec).dn_type,
         ot::DSL_DIR,
-        "obj 5 is dsl_dir"
+        "obj 35 is dsl_dir"
     );
     let mos_bonus = &mos_rec[192..192 + DSL_DIR_PHYS_SIZE];
     assert_eq!(

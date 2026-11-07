@@ -110,8 +110,8 @@ fn get_derived_space() {
         &ofs(dir, &["get", "used,available,type", "spapool"]),
         &["get", "used,available,type", "spapool"],
         "NAME     PROPERTY   VALUE       SOURCE\n\
-         spapool  used       2509824     -\n\
-         spapool  available  22656000    -\n\
+         spapool  used       847360      -\n\
+         spapool  available  24318464    -\n\
          spapool  type       filesystem  -\n",
     );
     expect_ok(
@@ -119,7 +119,7 @@ fn get_derived_space() {
         &["get", "used,available,type", "spapool/data"],
         "NAME          PROPERTY   VALUE       SOURCE\n\
          spapool/data  used       0           -\n\
-         spapool/data  available  22656000    -\n\
+         spapool/data  available  24318464    -\n\
          spapool/data  type       filesystem  -\n",
     );
 }
@@ -170,7 +170,7 @@ fn get_all_registry() {
          spapool/data  type                    filesystem     -\n\
          spapool/data  creation                {creation:<13}  -\n\
          spapool/data  used                    0              -\n\
-         spapool/data  available               22656000       -\n\
+         spapool/data  available               24318464       -\n\
          spapool/data  referenced              0              -\n\
          spapool/data  compressratio           1.00           -\n\
          spapool/data  mounted                 yes            -\n\
@@ -211,7 +211,7 @@ fn get_all_registry() {
          spapool/data  usedbychildren          0              -\n\
          spapool/data  usedbyrefreservation    0              -\n\
          spapool/data  logbias                 latency        default\n\
-         spapool/data  objsetid                43             -\n\
+         spapool/data  objsetid                138            -\n\
          spapool/data  dedup                   off            default\n\
          spapool/data  mlslabel                none           default\n\
          spapool/data  sync                    standard       default\n\

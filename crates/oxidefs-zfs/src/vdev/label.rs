@@ -837,11 +837,39 @@ fn is_top(vdevs: &[Vdev], idx: usize) -> bool {
     vdevs[idx].top == own_id
 }
 
+/// A fresh MOS objset's first allocated object id (parity plan §1.8-A: obj 0
+/// is the meta-dnode, obj 1 is reserved as the pool dir, so the first
+/// allocation is 32).
+const FIRST_MOS_OBJECT: u64 = 32;
+/// The `history` object: the create-phase core's 29th object (obj 60 of a
+/// fresh MOS — `create_with_config` allocates the core `32..=63` before the
+/// sync-phase block). It sits in the create-phase core, not in the D1/D2
+/// block below, so it is not part of [`VdevZapLayout`].
+pub const HISTORY_OBJECT: u64 = FIRST_MOS_OBJECT + 28;
+/// The first id of the D1/D2 **sync-phase** block: the create thread's
+/// per-CPU object slot stops at 63 and the sync thread's fresh slot starts
+/// a new chunk at 128 (parity plan §1.8-B — the 64–127 ids are the
+/// slot-migration gap, never allocated).
+const SYNC_BLOCK_START: u64 = 128;
+
 /// The fixed object-id layout of the D1/D2 objects (`99.01` / `99.02`) that
-/// [`crate::dsl::DslPool::create_with_config`] allocates **after** the
-/// object-30 graph: the `history` object, the `vdev_zap_map` and
-/// `log_spacemap_zap` ZAPs, the per-vdev ZAPs (root / top / each leaf), and
-/// the `ms_unflushed` UINT64 object.
+/// [`crate::dsl::DslPool::create_with_config`] allocates after the 32-object
+/// core graph (objects `32..=63`), in the C canonical order (decode-verified
+/// from `img2_0.img`, parity plan §1.8):
+///
+/// ```text
+/// 128 vdev_zap_map    (ZAP)           133 log_spacemap_zap (ZAP)
+/// 129 top             (ZAP)           134 log_SM           (SPACEMAP, lazy)
+/// 130.. leaves        (ZAP)           135 sm_first         (SPACEMAP, ms 0)
+/// 131 root            (ZAP)           136 ms_unflushed     (UINT64_METADATA)
+/// 132 ms_array        (OBJECT_ARRAY)  137.. sm_rest        (SPACEMAP, ms 1..)
+/// ```
+///
+/// The block starts at [`SYNC_BLOCK_START`] (128): a fresh MOS objset's
+/// first *allocated* id is [`FIRST_MOS_OBJECT`] (obj 0 is the meta-dnode,
+/// obj 1 is the reserved pool dir; parity plan §1.8-A), the create phase
+/// fills the core `32..=63`, and the 63→128 jump is the per-CPU
+/// slot-migration boundary (parity plan §1.8-B).
 ///
 /// Single source of truth: the MOS-config keys this struct stamps and the
 /// dnodes `create_with_config` allocates must reference the **same** ids, so
@@ -850,51 +878,81 @@ fn is_top(vdevs: &[Vdev], idx: usize) -> bool {
 /// number).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VdevZapLayout {
-    /// The `history` object (type 29, bonus type 30, 128K block, 40B bonus).
-    pub history: u64,
     /// The `com.delphix:vdev_zap_map` ZAP (type 196) — the set of vdev ZAPs.
     pub vdev_zap_map: u64,
-    /// The `com.delphix:log_spacemap_zap` ZAP (type 196).
-    pub log_spacemap_zap: u64,
-    /// The root vdev's ZAP (type 196) — present because
-    /// `com.klarasystems:vdev_zaps_v2` is active on this pool.
-    pub root_zap: u64,
     /// The top vdev's ZAP (type 196) — carries the `ms_unflushed` pointer.
     pub top_zap: u64,
     /// One ZAP (type 196) per leaf vdev, in pre-order leaf index.
     pub leaf_zaps: alloc::vec::Vec<u64>,
-    /// The `ms_unflushed` object (type 195, 128K block, one zero u64).
+    /// The root vdev's ZAP (type 196) — present because
+    /// `com.klarasystems:vdev_zaps_v2` is active on this pool.
+    pub root_zap: u64,
+    /// The metaslab array object (type 2, `DMU_OT_OBJECT_ARRAY`) — one entry
+    /// per metaslab naming its space-map object id (`0` = still all-free).
+    pub ms_array: u64,
+    /// The `com.delphix:log_spacemap_zap` ZAP (type 196) — the per-txg log
+    /// space-map log.
+    pub log_spacemap_zap: u64,
+    /// The first sync's log space map (type 8, `DMU_OT_SPACE_MAP`) — C's
+    /// `spa_generate_syncing_log_sm` hands it the id at the create sync
+    /// (C frees it again by the next sync). The OX create pool keeps the id
+    /// reserved but materializes no dnode: its `ms_unflushed` is all-zero
+    /// (unflushed txg 0), so a C import looks no log up at it.
+    pub log_sm: u64,
+    /// Metaslab 0's space map (type 8).
+    pub sm_first: u64,
+    /// The `ms_unflushed` object (type 195, 128K block, one u64 per
+    /// metaslab) — sits immediately after `sm_first`, before the rest of
+    /// the space maps, in the C create-sync order.
     pub ms_unflushed: u64,
+    /// Metaslabs 1..`ms_count`'s space maps (type 8) — `ms_count - 1` ids
+    /// following `ms_unflushed`.
+    pub sm_rest: alloc::vec::Vec<u64>,
 }
 
 impl VdevZapLayout {
-    /// The layout for `nleaf` leaf vdevs, in the fixed allocation order
-    /// starting at id 31 (object 30 is the `feature_enabled_txg` ZAP — the
-    /// last of the existing graph).
-    pub fn new(nleaf: usize) -> Self {
-        let history = 31;
-        let vdev_zap_map = 32;
-        let log_spacemap_zap = 33;
-        let root_zap = 34;
-        let top_zap = 35;
-        let leaf_base = 36u64;
+    /// The layout for `nleaf` leaf vdevs and `ms_count` metaslabs, in the C
+    /// canonical allocation order (parity plan §1.8).
+    ///
+    /// The block starts at [`SYNC_BLOCK_START`] (128) — see the struct's
+    /// docs for the 63→128 slot-migration boundary. The
+    /// `debug_assert_eq!`s in `create_with_config` are the safety net that
+    /// fails loudly if the core count or the metaslab count ever diverges
+    /// from this layout.
+    pub fn new(nleaf: usize, ms_count: usize) -> Self {
+        let vdev_zap_map = SYNC_BLOCK_START;
+        let top_zap = vdev_zap_map + 1;
+        let leaf_base = top_zap + 1;
         let leaf_zaps = (0..nleaf).map(|i| leaf_base + i as u64).collect();
-        let ms_unflushed = leaf_base + nleaf as u64;
+        let root_zap = leaf_base + nleaf as u64;
+        let ms_array = root_zap + 1;
+        let log_spacemap_zap = ms_array + 1;
+        let log_sm = log_spacemap_zap + 1;
+        let sm_first = log_sm + 1;
+        let ms_unflushed = sm_first + 1;
+        let sm_rest_base = ms_unflushed + 1;
+        let sm_rest = (0..ms_count.saturating_sub(1))
+            .map(|i| sm_rest_base + i as u64)
+            .collect();
         Self {
-            history,
             vdev_zap_map,
-            log_spacemap_zap,
-            root_zap,
             top_zap,
             leaf_zaps,
+            root_zap,
+            ms_array,
+            log_spacemap_zap,
+            log_sm,
+            sm_first,
             ms_unflushed,
+            sm_rest,
         }
     }
 
     /// The layout for a flat pre-order vdev table (leaf = a `Disk` / `File`
-    /// node, the C `vdev_op_leaf` set this pool creates).
-    pub fn for_vdevs(vdevs: &[Vdev]) -> Self {
-        Self::new(vdevs.iter().filter(|v| is_leaf(v)).count())
+    /// node, the C `vdev_op_leaf` set this pool creates) with `ms_count`
+    /// metaslabs on the allocating top.
+    pub fn for_vdevs(vdevs: &[Vdev], ms_count: usize) -> Self {
+        Self::new(vdevs.iter().filter(|v| is_leaf(v)).count(), ms_count)
     }
 }
 
@@ -1647,7 +1705,7 @@ mod tests {
         disk1.set_ashift(12);
 
         let vdevs = vec![root, mirror, disk0, disk1];
-        let zaps = VdevZapLayout::for_vdevs(&vdevs); // 2 leaves
+        let zaps = VdevZapLayout::for_vdevs(&vdevs, 3); // 2 leaves, 3 metaslabs
         let config =
             vdev_mos_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, &zaps);
 
@@ -1760,9 +1818,9 @@ mod tests {
         top_b.noalloc = true;
 
         let vdevs = vec![root, top_a, top_b];
-        let zaps = VdevZapLayout::for_vdevs(&vdevs); // 2 leaves
-                                                     // The live pool's metaslab-array object (the emit fallback) is 4096 —
-                                                     // top A's own 512 must win.
+        let zaps = VdevZapLayout::for_vdevs(&vdevs, 3); // 2 leaves, 3 metaslabs
+                                                        // The live pool's metaslab-array object (the emit fallback) is 4096 —
+                                                        // top A's own 512 must win.
         let config = vdev_mos_config_generate(
             &vdevs,
             "mp",
@@ -1804,23 +1862,46 @@ mod tests {
     #[cfg(not(feature = "no_std"))]
     #[test]
     fn vdev_zap_layout_is_the_fixed_allocation_order() {
-        let zaps = VdevZapLayout::new(2);
-        assert_eq!(zaps.history, 31);
-        assert_eq!(zaps.vdev_zap_map, 32);
-        assert_eq!(zaps.log_spacemap_zap, 33);
-        assert_eq!(zaps.root_zap, 34);
-        assert_eq!(zaps.top_zap, 35);
-        assert_eq!(zaps.leaf_zaps, vec![36, 37]);
-        assert_eq!(zaps.ms_unflushed, 38);
-        // A single-disk pool: one leaf, the ids still contiguous from 31.
-        let one = VdevZapLayout::new(1);
-        assert_eq!(one.leaf_zaps, vec![36]);
-        assert_eq!(one.ms_unflushed, 37);
+        // The block starts at 128 (parity plan §1.8-B: the create thread's
+        // per-CPU slot fills the core `32..=63`, and the sync thread's fresh
+        // slot starts a new chunk at 128 — see `SYNC_BLOCK_START`).
+        let zaps = VdevZapLayout::new(2, 5);
+        assert_eq!(zaps.vdev_zap_map, 128);
+        assert_eq!(zaps.top_zap, 129);
+        assert_eq!(zaps.leaf_zaps, vec![130, 131]);
+        assert_eq!(zaps.root_zap, 132);
+        assert_eq!(zaps.ms_array, 133);
+        assert_eq!(zaps.log_spacemap_zap, 134);
+        assert_eq!(zaps.log_sm, 135);
+        assert_eq!(zaps.sm_first, 136);
+        assert_eq!(zaps.ms_unflushed, 137);
+        assert_eq!(zaps.sm_rest, vec![138, 139, 140, 141]);
+        // The canonical oracle (`img2_0.img`, one leaf / five metaslabs —
+        // parity plan §1.8): the decode-verified frozen target.
+        let oracle = VdevZapLayout::new(1, 5);
+        assert_eq!(oracle.vdev_zap_map, 128);
+        assert_eq!(oracle.top_zap, 129);
+        assert_eq!(oracle.leaf_zaps, vec![130]);
+        assert_eq!(oracle.root_zap, 131);
+        assert_eq!(oracle.ms_array, 132);
+        assert_eq!(oracle.log_spacemap_zap, 133);
+        assert_eq!(oracle.log_sm, 134);
+        assert_eq!(oracle.sm_first, 135);
+        assert_eq!(oracle.ms_unflushed, 136);
+        assert_eq!(oracle.sm_rest, vec![137, 138, 139, 140]);
+        // A single-disk pool: one leaf, one metaslab — no `sm_rest`.
+        let one = VdevZapLayout::new(1, 1);
+        assert_eq!(one.leaf_zaps, vec![130]);
+        assert_eq!(one.ms_unflushed, 136);
+        assert_eq!(one.sm_rest, Vec::<u64>::new());
         // `for_vdevs` counts the `Disk`/`File` nodes only.
         use crate::vdev::Vdev;
         let root = Vdev::new_root().unwrap();
         let leaf = Vdev::new_disk("/dev/d0", 1).unwrap();
         let vdevs = vec![root, leaf];
-        assert_eq!(VdevZapLayout::for_vdevs(&vdevs), VdevZapLayout::new(1));
+        assert_eq!(
+            VdevZapLayout::for_vdevs(&vdevs, 1),
+            VdevZapLayout::new(1, 1)
+        );
     }
 }

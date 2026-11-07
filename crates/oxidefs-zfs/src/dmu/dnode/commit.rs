@@ -441,17 +441,33 @@ impl Dnode {
         // stable across the walk.
         let tree = self.bptree();
         if tree.is_empty() {
-            // No blocks: a zeroed extent (C: a freeing dnode syncs to
-            // `dn_nlevels == 0`). A bonus-holding dnode must still carry
-            // `dn_nblkptr == 1` so C reads the bonus at K2's fixed offset
-            // (after exactly one blkptr), not at the core.
-            let used = self.space(true);
+            // No blocks: a live dnode with an empty extent. C keeps
+            // `dn_nlevels == 1` here — the fork's `dnode_sync` sets it on
+            // first alloc (`dnode_sync.c:733`) and only the `dnode_sync_free`
+            // memset drops it to 0 (`dnode_sync.c:600`); every empty dnode in
+            // `img2_0.img` decodes `nlvl=1` (obj 32 `DSL_DIR` bonus=256,
+            // obj 33 `DSL_PROPS`, the empty SMs). A bonus-holding dnode must
+            // still carry `dn_nblkptr == 1` so C reads the bonus at K2's
+            // fixed offset (after exactly one blkptr), not at the core.
+            //
+            // `dn_used == 0`, never `space(true)`: C charges `dn_used`
+            // from real blocks only — `dnode_diduse_space` is driven by
+            // `bp_get_dsize_sync` (the `DVA_GET_ASIZE` sum over the DVAs),
+            // and the bonus is **never** charged (the fork maintains
+            // `dn_used` purely through those increments; `dnode_space`
+            // includes the bonus, `dn_used` does not). This branch is the
+            // no-entry case; the drained-space-map case (body freed, the
+            // slots left as holes — a non-empty map, the bonus header still
+            // in the bonus) reaches the same `dn_used == 0` through the
+            // non-empty branch's bonus exclusion below (both match C's
+            // empty metaslab space maps: `img2_0.img` SMs 259-263 decode
+            // `used=0x0` with a 320-byte bonus; the old `space(true)` form
+            // wrote `bonuslen` here).
             let mut inner = self.inner.lock();
-            inner.phys.dn_nlevels = 0;
-            inner.phys.clear_blocks();
+            inner.phys.clear_blocks(); // zeros the tail + nlevels/nblkptr/maxblkid
+            inner.phys.dn_nlevels = 1; // C keeps live dnodes at level 1 (see above)
             inner.phys.dn_nblkptr = if inner.phys.dn_bonuslen > 0 { 1 } else { 0 };
-            inner.phys.dn_maxblkid = 0;
-            inner.phys.dn_used = used;
+            inner.phys.dn_used = 0;
             return Ok(());
         }
 
@@ -506,9 +522,15 @@ impl Dnode {
             top_bps.push(self.block(top, i as u64).unwrap_or(BlkPtr::ZERO));
         }
 
-        // 3) the accounting fields (C `dnode_sync`).
+        // 3) the accounting fields (C `dnode_sync`). `dn_used` never
+        //    charges the bonus (C maintains it incrementally —
+        //    `dnode_diduse_space` from `bp_get_dsize_sync` = block bytes
+        //    only), so subtract `space(true)`'s bonus term — kept for the
+        //    objset-level `refresh_used` accounting. A fully holed body
+        //    (a drained space map, freed slots still mapped as holes)
+        //    reads `dn_used == 0` through this branch.
         let maxblkid = tree.level_maxblkid(0);
-        let used = self.space(true);
+        let used = self.space(true) - self.phys().dn_bonuslen as u64;
         let mut inner = self.inner.lock();
         inner.phys.dn_nlevels = (top + 1) as u8;
         for (i, bp) in top_bps.iter().enumerate() {

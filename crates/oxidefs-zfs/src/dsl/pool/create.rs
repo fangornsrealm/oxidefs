@@ -6,8 +6,10 @@ use super::*;
 impl DslPool {
     /// Create a fresh pool (C `dsl_pool_create` + `dsl_dataset_create` for
     /// the root dataset): a MOS (objset 1, 4096-byte blocks), the name ZAP
-    /// (MOS object 1) seeded with `free_bpobj` and the root name, and the
-    /// root dataset (MOS object 2, block 0 = the combined header + extras).
+    /// (MOS object 1, the reserved skeleton) seeded with `free_bpobj` and
+    /// the root name, and the root dataset (MOS object 32 — the first
+    /// chunk-model allocation, §1.8-A, block 0 = the combined header +
+    /// extras).
     ///
     /// # Errors
     ///
@@ -25,8 +27,11 @@ impl DslPool {
         }
         let mut mos = Objset::create(vdev_size, MOS_BLOCKSIZE)?;
 
-        // The name ZAP (C `dp_names`): MOS object 1, micro, registered below.
-        let zap_obj = mos.next_object();
+        // The name ZAP (C `dp_names`): the objset's reserved skeleton object 1
+        // (a fresh objset's first *allocated* id is 32 — parity plan §1.8-A —
+        // but the OLD layout's readers hardcode object 1, so it reserves the
+        // skeleton slot the way the NEW layout's pool dir does).
+        let zap_obj = 1;
         let header = MzapHeader::micro(NAME_ZAP_SALT, 0).to_bytes();
         let mut zap_block0 = vec![0u8; MOS_BLOCKSIZE as usize];
         zap_block0[..header.len()].copy_from_slice(&header);
@@ -194,90 +199,133 @@ impl DslPool {
         // `os_copies == 1`) are not triplicated and never read this field.
         mos.set_mos_copies(3);
 
-        // Allocate the MOS object ids in order (C `dmu_objset_next_object`).
-        let pool_dir = mos.next_object(); // 1
-        let root_dir = mos.next_object(); // 2
-        let root_childmap = mos.next_object(); // 3
-        let root_props = mos.next_object(); // 4
-        let mos_dir = mos.next_object(); // 5
-        let mos_childmap = mos.next_object(); // 6
-        let mos_props = mos.next_object(); // 7
-        let free_dir = mos.next_object(); // 8
-        let free_childmap = mos.next_object(); // 9
-        let free_props = mos.next_object(); // 10
-        let free_bpobj = mos.next_object(); // 11
-        let origin_dir = mos.next_object(); // 12
-        let origin_childmap = mos.next_object(); // 13
-        let origin_props = mos.next_object(); // 14
-        let root_ds = mos.next_object(); // 15
-        let root_snapmap = mos.next_object(); // 16
-        let root_deadlist = mos.next_object(); // 17
-        let origin_head = mos.next_object(); // 18 ($ORIGIN head)
-        let origin_snap = mos.next_object(); // 19 ($ORIGIN origin snap)
-        let head_snapmap = mos.next_object(); // 20 ($ORIGIN head snap map)
-        let head_deadlist = mos.next_object(); // 21
-        let snap_deadlist = mos.next_object(); // 22
-        let config_obj = mos.next_object(); // 23
-        let feat_read = mos.next_object(); // 24
-        let feat_write = mos.next_object(); // 25
-        let feat_desc = mos.next_object(); // 26
-                                           // The deferred-free bpobj (C `sync_bplist`, obj 27). Required by the
-                                           // C import, not optional: `spa_ld_get_props` (spa.c:5342) does
-                                           // `spa_dir_prop(spa, DMU_POOL_SYNC_BPOBJ, &obj, B_TRUE)` — required,
-                                           // unlike the ENOENT-tolerated optional pool-dir entries — and
-                                           // `bpobj_open`s it as the pool's deferred-frees bpobj; a missing
-                                           // `sync_bplist` aborts the import with EIO ("error opening
-                                           // deferred-frees bpobj"). C's create-time shape (spa.c:7304): a
-                                           // `bpobj_alloc` (16 KiB, compression off) wired into the pool dir.
-        let sync_bpobj = mos.next_object(); // 27
-                                            // The root's and `$ORIGIN` head's deadlist seed bpobjs (C
-                                            // `dsl_deadlist_add_key` → `bpobj_alloc_empty`: this pool does
-                                            // not claim the `empty_bpobj` feature, so C allocates one fresh
-                                            // empty bpobj per seeded key — `bpobj_alloc`, the `free_bpobj`
-                                            // / `sync_bpobj` shape below). C allocates none for the origin
-                                            // snap's deadlist — it stays an empty ZAP.
-        let root_dl_bpobj = mos.next_object(); // 28
-        let head_dl_bpobj = mos.next_object(); // 29
-                                               // The `feature_enabled_txg` ZAP (C `feature_enable_sync`: allocated via
-                                               // `zap_create_link` when the `enabled_txg` feature is enabled at pool
-                                               // create — it is, so a fresh pool always carries it). Object 30: the
-                                               // id is allocation-class (C's own lands wherever its allocator puts
-                                               // it), only the contents and the pool-dir wiring matter for parity.
-        let feat_enabled_txg = mos.next_object(); // 30
+        // Allocate the MOS object ids in the C **canonical order** (parity plan
+        // §1.8-C, decode-verified from `img2_0.img` via `lc_mos.py` /
+        // `lc_obj54.py`).
+        //
+        // The pool dir is C's reserved `DMU_POOL_DIRECTORY_OBJECT = 1` — a
+        // skeleton object, not handed out by the allocator (parity plan
+        // §1.8-F.1: reserve obj 0 the meta-dnode and obj 1 the pool dir).
+        // Every other MOS object comes from the chunk-model allocator, whose
+        // first hand-out is **32** (the 1→32 boundary, §1.8-A).
+        //
+        // The **create phase** fills the first chunk (32–63, the create
+        // thread's per-CPU slot): for every dir the C `dsl_dir_create_sync`
+        // order is `dir → props → childmap`; the `$ORIGIN` head / snap cluster
+        // (45–50) precedes the feature ZAPs (51–53); the root dataset is
+        // **zapified** (54, type 196, no data block, no entries) and its
+        // cluster is 54–59; then `history` (60), `config` (61), `sync_bpobj`
+        // (62), and `feature_enabled_txg` (63) — the last four after the ZPL
+        // objset in C's trace.
+        //
+        // The **sync phase** objects (the per-vdev ZAPs, the metaslab array,
+        // the log-spacemap ZAP, and `ms_unflushed`) land in the second chunk
+        // (128+): the 63→128 jump is the per-CPU slot-migration boundary
+        // (§1.8-B) — the create thread's slot stopped at 63 and the sync
+        // thread's fresh slot fetches a new chunk. The ids 64–127 are never
+        // allocated (the slot-migration gap).
+        let pool_dir = 1; // reserved (C `DMU_POOL_DIRECTORY_OBJECT`)
+                          // The four dirs, each `dir → props → childmap` (C `dsl_dir_create_sync`).
+        let root_dir = mos.next_object(); // 32
+        let root_props = mos.next_object(); // 33
+        let root_childmap = mos.next_object(); // 34
+        let mos_dir = mos.next_object(); // 35
+        let mos_props = mos.next_object(); // 36
+        let mos_childmap = mos.next_object(); // 37
+        let free_dir = mos.next_object(); // 38
+        let free_props = mos.next_object(); // 39
+        let free_childmap = mos.next_object(); // 40
+        let free_bpobj = mos.next_object(); // 41
+        let origin_dir = mos.next_object(); // 42
+        let origin_props = mos.next_object(); // 43
+        let origin_childmap = mos.next_object(); // 44
+                                                 // The `$ORIGIN` head / snap cluster (decode-verified: 45 = head, 48 =
+                                                 // snap). The head's deadlist is 49 (post-snapshot) and its seed bpobj
+                                                 // is 50 (allocated, unreferenced — C `dsl_deadlist_add_key`);
+                                                 // 47 is the head's pre-snapshot deadlist which becomes the snap's.
+        let origin_head = mos.next_object(); // 45 ($ORIGIN head)
+        let head_snapmap = mos.next_object(); // 46 (head's snap map)
+        let head_pre_deadlist = mos.next_object(); // 47 (→ snap's deadlist)
+        let origin_snap = mos.next_object(); // 48 ($ORIGIN origin snap)
+        let head_deadlist = mos.next_object(); // 49 (head's deadlist)
+        let head_dl_bpobj = mos.next_object(); // 50 (head's seed bpobj)
+                                               // The pool feature ZAPs (51–53) precede the root dataset (54).
+        let feat_read = mos.next_object(); // 51
+        let feat_write = mos.next_object(); // 52
+        let feat_desc = mos.next_object(); // 53
+                                           // The root dataset (54) is **zapified** (type 196, no data block, no
+                                           // entries) with its cluster 54–59: snap map (55), deadlist (56),
+                                           // seed bpobj (57), and the D5 clone-bookkeeping ZAPs (58, 59).
+        let root_ds = mos.next_object(); // 54 (zapified root dataset)
+        let root_snapmap = mos.next_object(); // 55
+        let root_deadlist = mos.next_object(); // 56
+        let root_dl_bpobj = mos.next_object(); // 57 (root's seed bpobj)
+                                               // The D5 clone-bookkeeping ZAPs (C `dsl_dataset_create_sync_dd`):
+                                               // the origin snap's `ds_next_clones_obj` (type 37) and the origin dir's
+                                               // `dd_clones` (type 52). In the Klaras fork the `zap_add_int` seed
+                                               // calls are suppressed — both stay **empty** (no `{54:54}` entry).
+        let next_clones = mos.next_object(); // 58
+        let clones = mos.next_object(); // 59
+                                        // The last four create-phase objects (60–63): history, config,
+                                        // sync_bpobj, feature_enabled_txg (after the ZPL objset in C's trace).
+        let history = mos.next_object(); // 60
+        let config_obj = mos.next_object(); // 61
+                                            // The deferred-free bpobj (C `sync_bplist`). Required by the C import:
+                                            // `spa_ld_get_props` (spa.c:5342) does
+                                            // `spa_dir_prop(spa, DMU_POOL_SYNC_BPOBJ, &obj, B_TRUE)` — required,
+                                            // unlike the ENOENT-tolerated optional pool-dir entries — and
+                                            // `bpobj_open`s it as the pool's deferred-frees bpobj. C's
+                                            // create-time shape (spa.c:7304): a `bpobj_alloc` (16 KiB,
+                                            // **compression off** — `comp=2`, the 2.4.4 oracle value) wired into
+                                            // the pool dir.
+        let sync_bpobj = mos.next_object(); // 62
+        let feat_enabled_txg = mos.next_object(); // 63
 
-        // The D1/D2 objects (C `spa_history_create_obj` / `vdev_construct_zaps`
-        // / `metaslab_update_ondisk_flush_data`): the `history` object (type
-        // 29), the per-vdev ZAPs (type 196) — `vdev_zap_map`, `log_spacemap_`
-        // `zap`, and the root/top/leaf ZAPs — and the `ms_unflushed` object
-        // (type 195). Allocated in the [`VdevZapLayout`] order; a C `zpool
-        // import` looks each up by name / entry, never by number, so the ids
-        // themselves are allocation-class (the layout just fixes *our* order so
-        // the config keys and the pool-dir entries reference the same objects).
-        let history = mos.next_object();
-        let vdev_zap_map = mos.next_object();
-        let log_spacemap_zap = mos.next_object();
-        let root_zap = mos.next_object();
-        let top_zap = mos.next_object();
+        // The D1/D2 **sync-phase** objects (C `vdev_construct_zaps` /
+        // `metaslab_array_alloc` / `space_map_alloc` /
+        // `metaslab_update_ondisk_flush_data` / `spa_generate_syncing_log_sm`):
+        // the per-vdev ZAPs (type 196) — `vdev_zap_map`, `log_spacemap_zap`,
+        // and the root / top / leaf ZAPs — the metaslab array (type 2), the
+        // log-SM id (type 8, lazy — no dnode; the OX create pool's
+        // `ms_unflushed` is zero, so a C import looks no log up), the
+        // per-metaslab space maps (type 8 — `sm_first` + one per remaining
+        // metaslab; dnodes materialized at the first sync), and the
+        // `ms_unflushed` object (type 195, between `sm_first` and the rest —
+        // the C create-sync order). These land in the second chunk (128+):
+        // the 63→128 jump is the per-CPU slot-migration boundary (§1.8-B).
+        // A C `zpool import` looks each up by name / entry, never by number,
+        // so the ids themselves are allocation-class (the layout just fixes
+        // *our* order so the config keys and the pool-dir entries reference
+        // the same objects).
+        debug_assert_eq!(
+            vdev_zaps.sm_rest.len() + 1,
+            ms_count,
+            "the layout's space-map set names the group's metaslabs"
+        );
+        let vdev_zap_map = mos.next_object(); // 128
+        let top_zap = mos.next_object(); // 129
         let leaf_zaps: Vec<u64> = (0..vdev_zaps.leaf_zaps.len())
             .map(|_| mos.next_object())
-            .collect();
+            .collect(); // 130+
+        let root_zap = mos.next_object();
+        let ms_array = mos.next_object();
+        let log_spacemap_zap = mos.next_object();
+        let log_sm = mos.next_object(); // the create sync's log SM (C §1.8; lazy here)
+        let sm_first = mos.next_object(); // metaslab 0's space map
         let ms_unflushed = mos.next_object();
-        // The D5 clone-bookkeeping ZAPs (C `dsl_dataset_create_sync_dd`,
-        // dsl_dataset.c:1253-1280): the origin snap's `ds_next_clones_obj`
-        // (`DMU_OT_NEXT_CLONES`, type 37) and the origin dir's `dd_clones`
-        // (`DMU_OT_DSL_CLONES`, type 52) — both seeded with the clone's dsobj
-        // (the root ds) via `zap_add_int`. Allocated after `ms_unflushed` so
-        // the D1/D2 vdev / feature ids above are unchanged; a C import looks
-        // these up through the dataset / dir bonus, never by id.
-        let next_clones = mos.next_object();
-        let clones = mos.next_object();
-        debug_assert_eq!(history, vdev_zaps.history);
+        let sm_rest: Vec<u64> = (0..vdev_zaps.sm_rest.len())
+            .map(|_| mos.next_object())
+            .collect(); // metaslabs 1..ms_count
         debug_assert_eq!(vdev_zap_map, vdev_zaps.vdev_zap_map);
-        debug_assert_eq!(log_spacemap_zap, vdev_zaps.log_spacemap_zap);
-        debug_assert_eq!(root_zap, vdev_zaps.root_zap);
         debug_assert_eq!(top_zap, vdev_zaps.top_zap);
         debug_assert_eq!(leaf_zaps, vdev_zaps.leaf_zaps);
+        debug_assert_eq!(root_zap, vdev_zaps.root_zap);
+        debug_assert_eq!(ms_array, vdev_zaps.ms_array);
+        debug_assert_eq!(log_spacemap_zap, vdev_zaps.log_spacemap_zap);
+        debug_assert_eq!(log_sm, vdev_zaps.log_sm);
+        debug_assert_eq!(sm_first, vdev_zaps.sm_first);
         debug_assert_eq!(ms_unflushed, vdev_zaps.ms_unflushed);
+        debug_assert_eq!(sm_rest, vdev_zaps.sm_rest);
 
         // The pool directory (C `dsl_pool_create`: `zap_create_claim(
         // DMU_POOL_DIRECTORY_OBJECT = 1, DMU_OT_OBJECT_DIRECTORY,
@@ -445,7 +493,7 @@ impl DslPool {
         // a bonus-only dnode (no block 0) makes that read EIO (5) instead of
         // ENOENT (2), so the empty micro header must be written exactly like
         // every other ZAP in this pool (child map, props, snap map, pool dir).
-        for dlist in [root_deadlist, head_deadlist, snap_deadlist] {
+        for dlist in [root_deadlist, head_deadlist, head_pre_deadlist] {
             mos.create_object(
                 dlist,
                 MOS_BLOCKSIZE,
@@ -595,7 +643,7 @@ impl DslPool {
                 2,
                 txg.to_u64(),
                 0, // ds_creation_time — the O1 pool-create path stamps none
-                snap_deadlist,
+                head_pre_deadlist,
                 3,
                 3,
                 DS_FLAG_UNIQUE_ACCURATE,
@@ -974,7 +1022,7 @@ impl DslPool {
             ds_next_clones_obj: next_clones, // the origin snap's NEXT_CLONES ZAP (D5)
             ds_num_children: 2,
             ds_creation_txg: txg.to_u64(),
-            ds_deadlist_obj: snap_deadlist,
+            ds_deadlist_obj: head_pre_deadlist,
             ds_fsid_guid: 3,
             ds_guid: 3,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
@@ -1013,11 +1061,21 @@ impl DslPool {
             last_mos_root: None,
             dir_used_seed: Some((root_dir, mos_dir)),
             // The single top (`id` 0) — the one-group case of the per-top
-            // space state (see [`TopSpaceMaps`]).
+            // space state (see [`TopSpaceMaps`]). The `metaslab_array` object
+            // and every metaslab's space-map object are **pre-wired** to the
+            // layout's canonical ids: `sync_space_maps` materializes the
+            // dnodes at exactly those ids (creating each once, gated on
+            // `contains_object`), so the C-visible object numbering is the
+            // layout's (a slot whose metaslab is still all-free stays a
+            // `0` array entry until its dnode exists — the C lazy-open
+            // contract).
             top_space_maps: alloc::vec![TopSpaceMaps {
                 vdev_id: 0,
-                space_map_objs: alloc::vec![None; ms_count],
-                metaslab_array_obj: None,
+                space_map_objs: core::iter::once(vdev_zaps.sm_first)
+                    .chain(vdev_zaps.sm_rest.iter().copied())
+                    .map(Some)
+                    .collect(),
+                metaslab_array_obj: Some(vdev_zaps.ms_array),
                 space_map_state: alloc::vec![None; ms_count],
                 metaslab_array_body: None,
             }],
@@ -1081,11 +1139,6 @@ impl DslPool {
         if self.dir_used_seed.is_some() {
             self.seed_dir_used_space(txg)?;
         }
-        let used = self
-            .sb
-            .objset(MOS_OBJSET_ID)
-            .expect("MOS objset present")
-            .used;
         let objects: Vec<(u64, u64)> = {
             let rec = self.sb.objset(MOS_OBJSET_ID).expect("MOS objset present");
             rec.objects.iter().map(|(k, v)| (*k, *v)).collect()
@@ -1300,7 +1353,6 @@ impl DslPool {
         meta.dn_indblkshift = 17; // 128 KiB interior blocks (C `DN_MAX_INDBLKSHIFT`)
         meta.set_dblksz(DNODE_ARRAY_BLK); // 16 KiB data blocks
         meta.dn_maxblkid = n_blocks - 1;
-        meta.dn_used = used;
 
         if n_blocks as usize <= DN_MAX_NBLKPTR {
             // One level: the dnode tail carries the level-0 blkptrs directly
@@ -1367,9 +1419,22 @@ impl DslPool {
             // `dbuf_write_ready`): the level-0 live-dnode total it points at.
             ind_bp.fill = level0.iter().map(|b| b.fill).sum::<u64>();
             meta.dn_nlevels = 2;
-            meta.dn_nblkptr = 1;
+            // C declares all three tail slots once the array outgrows the tail
+            // (`dn_blkptr[3]`) even though only the first interior block holds
+            // data at 128 KiB granularity — `img2_0.img` meta-dnode is
+            // `nblk=3` with `interior[1]`/`[2]` holes.
+            meta.dn_nblkptr = 3;
             meta.set_blkptr(0, ind_bp);
         }
+
+        // The meta-dnode's `dn_used` is the physical space its data occupies:
+        // every allocated block (the level-0 array blocks plus the level-1
+        // interior block, when present) at its stored `asize`, times the
+        // replica count — C `dn_used`, decode-verified against `img2_0.img`
+        // (obj 1 → 3×(512+4096+4096)=0x6600; meta → 3×(4096+1024)=0x3c00).
+        let meta_data: u64 = level0.iter().map(|bp| bp.blk_dva[0].asize).sum::<u64>()
+            + self.mos_ind_off.as_ref().map(|m| m.asize).unwrap_or(0);
+        meta.dn_used = meta_data * self.sb.mos_copies() as u64;
 
         // 3) The `objset_phys_t` (the root): the meta-dnode first, the rest
         //    zero. The reservation is reused across re-assemblies (K4, see the

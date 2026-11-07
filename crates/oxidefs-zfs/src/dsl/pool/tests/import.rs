@@ -275,7 +275,17 @@ pub(super) fn c_root_superblock_reconstructs_the_object_registry() {
         .copied()
         .collect::<alloc::collections::BTreeSet<_>>();
     assert_eq!(got, want);
-    assert_eq!(sb.next_objset_id, *want.iter().max().unwrap() + 1);
+    // G4 (C `dmu_object_alloc` reuses holes): the import seeds the next id
+    // at the **lowest free** id, not one past the highest. Under the
+    // chunk-model layout (obj 1 + 32–70; ids 2–31 are C's never-allocated
+    // churn, parity plan §1.8-A) that lowest free id is the first churn
+    // hole — exactly where C's post-import allocator lands (obj-0 rejected,
+    // `dmu_object_next` finds hole 2 in block 0, §1.8-A steps 7–8).
+    assert_eq!(
+        sb.next_objset_id,
+        crate::dmu::space::next_free_id(&want),
+        "next id = lowest free (G4), not max + 1"
+    );
 
     // The C view addresses every record inside its dnode-array block
     // (slot < 32, a non-hole block pointer).
@@ -752,12 +762,20 @@ pub(super) fn import_replays_c_log_spacemaps() {
     // The baseline: an identical C pool with no log state (a clean C
     // export — an empty `log_spacemap_zap` and an all-zero `ms_unflushed`
     // array). Its 4 MiB run is free, so the contrast isolates the replay.
+    //
+    // The baseline is a **fresh** pool (no sync): C lazy-opens the space
+    // maps and the `metaslab_array` (C `vdev_metaslab_create` /
+    // `metaslab_array_alloc`), so a fresh pool has **no** `metaslab_array`
+    // object on disk. The import's `metaslab_array = None` case is the
+    // all-free / lazy group — exactly the fresh-pool state. (The log pool
+    // below **does** sync, so its `metaslab_array` is materialized and is
+    // passed through as-is.)
     let base_mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
-    let (base_pool, base_root) = new_layout_pool(base_mem.clone());
-    let base_ms_array = base_pool.metaslab_array_obj();
-    // The log pool: one `2^ashift` block ALLOC at 4 MiB, unflushed at
-    // txg 2 (a log at txg 2 — applied by C's skip rule; `log_txg <
-    // unflushed_txg` is the only skip, and 2 < 2 is false).
+    let (_base_pool, base_root) = new_layout_pool(base_mem.clone());
+    let base_ms_array: Option<u64> = None; // fresh pool → no metaslab array (C lazy-opens it)
+                                           // The log pool: one `2^ashift` block ALLOC at 4 MiB, unflushed at
+                                           // txg 2 (a log at txg 2 — applied by C's skip rule; `log_txg <
+                                           // unflushed_txg` is the only skip, and 2 < 2 is false).
     let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
     let (mut pool, _) = new_layout_pool(mem.clone());
     add_log_state(

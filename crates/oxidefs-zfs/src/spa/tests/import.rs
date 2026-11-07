@@ -589,10 +589,13 @@ pub(super) fn import_ignores_unknown_feature_tables() {
     )
     .unwrap();
 
-    // Patch the `features_for_read` ZAP (MOS object 24 in the new
-    // layout — `create_with_config`: `feat_read = mos.next_object();
-    // // 24`) with an unknown feature at a non-zero refcount — the
-    // shape C's `spa_features_check` walks (zfeature.c:175).
+    // Patch the `features_for_read` ZAP with an unknown feature at a
+    // non-zero refcount — the shape C's `spa_features_check` walks
+    // (zfeature.c:175).
+    //
+    // The ZAP's object id is allocated at create (the chunk-model order),
+    // so resolve it from the pool dir (MOS obj 1, the `features_for_read`
+    // key) the way C does, rather than pinning a number.
     //
     // The executor must carry the pool's label-region skip (`Spa::create`
     // writes through a `PoolExecutor` that translates pool offset `o` →
@@ -605,13 +608,16 @@ pub(super) fn import_ignores_unknown_feature_tables() {
             VDEV_LABEL_START_SIZE,
         ));
         let io = crate::zap::core::ZapIo::new(Txg::from_u64(1), &arc, &exec);
-        let mut zap = crate::zap::core::Zap::open(
-            spa.dsl().sb().clone(),
-            crate::dsl::pool::MOS_OBJSET_ID,
-            24,
-            &io,
-        )
-        .unwrap();
+        let sb = spa.dsl().sb().clone();
+        let (feat_read, sb) = {
+            let mut dir =
+                crate::zap::core::Zap::open(sb, crate::dsl::pool::MOS_OBJSET_ID, 1, &io).unwrap();
+            let obj = dir.lookup(b"features_for_read", &io).unwrap();
+            (obj, dir.close())
+        };
+        let mut zap =
+            crate::zap::core::Zap::open(sb, crate::dsl::pool::MOS_OBJSET_ID, feat_read, &io)
+                .unwrap();
         zap.update(b"com.parity:unknown_probe", 1, &io).unwrap();
         spa.dsl_mut().adopt_superblock(zap.close());
     }

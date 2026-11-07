@@ -36,12 +36,6 @@ pub(super) const ZVOL_BONUS_LEN: usize = 16;
 /// `include/sys/spa.h` = 1 << 14): the config is written as full 16 KiB blocks.
 pub(super) const SPA_CONFIG_BLOCKSIZE: u64 = 1 << 14;
 
-/// The MOS config object (C `DMU_POOL_CONFIG`) — object 23 in
-/// [`Self::create_with_config`]'s fixed allocation order (C looks it up by
-/// name in the pool-dir ZAP, so its number is not a parity pin; ours is
-/// stable with the create sequence).
-pub(super) const MOS_CONFIG_OBJ: u64 = 23;
-
 /// The space-map object's data block size (C `space_map.c`:
 /// `sm->sm_datablksz = 1 << 17`): the entry-word body is written as full
 /// 128 KiB blocks (the oracle `dblksz`).

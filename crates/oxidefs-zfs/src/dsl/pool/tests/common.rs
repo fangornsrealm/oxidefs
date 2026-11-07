@@ -4,9 +4,11 @@
 use super::*;
 
 /// The D1/D2 layout for the 2-leaf test pool (a single-disk `Disk`/`File`
-/// pair under one top), matching the leaf count `create_with_config` gets.
+/// pair under one top), matching the leaf count and metaslab count
+/// (one — the 8 MiB test vdev tiles to a single 16 MiB metaslab at the
+/// Klaras shift floor) `create_with_config` gets.
 pub(super) fn test_zaps() -> VdevZapLayout {
-    VdevZapLayout::new(2)
+    VdevZapLayout::new(2, 1)
 }
 
 /// A fresh 2-leaf test pool (the D1/D2 layout under [`test_zaps`]) — the
@@ -176,14 +178,22 @@ pub(super) fn new_layout_pool(mem: Arc<Mutex<Vec<u8>>>) -> (DslPool, BlkPtr) {
 /// `new_layout_pool` with an explicit device size (the `8 MiB` `VDEV`
 /// is too small to leave free AVAIL after the pool's own metadata, so
 /// the `refquota`-cap test uses a larger pool where the cap is binding).
+///
+/// The D1/D2 layout's space-map set is sized by the group's geometry —
+/// the same `(asize >> metaslab_shift_for(asize))` the production create
+/// derives (`spa/create.rs`) — so a 64 MiB pool (KLARAS shift floor 24 →
+/// 4 metaslabs) gets 4 space maps, not the 8 MiB pool's 1. The `2`
+/// leaf count is the test device's shape and is independent of size.
 pub(super) fn new_layout_pool_of(mem: Arc<Mutex<Vec<u8>>>, size: u64) -> (DslPool, BlkPtr) {
+    let ms_count = (size >> metaslab_shift_for(size)).max(1) as usize;
+    let zaps = VdevZapLayout::new(2, ms_count);
     let mut pool = DslPool::create_with_config(
         "tank",
         &[1, 2, 3, 4],
         size,
         ASHIFT,
         None,
-        &test_zaps(),
+        &zaps,
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),

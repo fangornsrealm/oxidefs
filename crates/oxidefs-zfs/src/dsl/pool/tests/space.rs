@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: space accounting + reservations / quotas.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn space_willuse_boundaries_and_quota() {
@@ -638,8 +638,19 @@ pub(super) fn destroy_free_sync_keeps_space_maps_c_replayable() {
     const BIG_VDEV: u64 = 64 << 20;
     let mem = Arc::new(Mutex::new(vec![0u8; BIG_VDEV as usize]));
     let (mut pool, _root) = new_layout_pool_of(mem.clone(), BIG_VDEV);
-    pool.create_dataset("data", TXG).expect("create the dataset");
-    pool.sync(TXG).expect("sync (materialize the space maps)");
+    // Materialize the space maps + `metaslab_array` **before** the dataset
+    // create (C's create sync does this): a post-create allocation
+    // (`create_dataset`) opens a fresh MOS whose `next_object` cursor is the
+    // max *persisted* object id, so an unmaterialized (deferred-to-sync)
+    // space-map slot would be re-handed to the dataset's objects — an id
+    // collision. Syncing first persists the canonical ids, so the dataset
+    // allocates past them (C order: create sync → `zfs create`).
+    pool.sync(TXG)
+        .expect("create sync (materialize the space maps)");
+    pool.create_dataset("data", TXG)
+        .expect("create the dataset");
+    pool.sync(TXG)
+        .expect("sync (capture the dataset's allocations)");
     let root = pool.last_mos_root().expect("the MOS root");
     let ms_array = pool.metaslab_array_obj().expect("a metaslab array object");
 
@@ -657,7 +668,9 @@ pub(super) fn destroy_free_sync_keeps_space_maps_c_replayable() {
         None,
     )
     .expect("open_from_c_root");
-    pool2.restore_mos_offsets(root, TXG).expect("restore the C-MOS offsets");
+    pool2
+        .restore_mos_offsets(root, TXG)
+        .expect("restore the C-MOS offsets");
 
     // Decode one state's maps per metaslab index (the C `space_map_open`
     // loads: metaslab array body → each non-zero map's bonus + body) and
@@ -686,9 +699,9 @@ pub(super) fn destroy_free_sync_keeps_space_maps_c_replayable() {
             entries
                 .iter()
                 .map(|&o| {
-                    fetched.get(&o).map(|(phys, body)| {
-                        verify_c_replay_map(phys, body, ashift, ms_shift)
-                    })
+                    fetched
+                        .get(&o)
+                        .map(|(phys, body)| verify_c_replay_map(phys, body, ashift, ms_shift))
                 })
                 .collect()
         };

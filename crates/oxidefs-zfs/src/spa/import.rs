@@ -571,12 +571,21 @@ impl Spa {
 
         // An imported pool's ZAP layout is best-effort (the on-disk
         // `vdev_zap_*` keys are not re-read here): derive it from the
-        // current leaf count so a K7-4 `vdev_add` on the imported pool
-        // stamps a coherent layout for the pre-existing vdevs (an added
-        // top's vdevs still get no ZAP key — the bound-check in
-        // `vdev_mos_config_generate` handles that). Computed before `vdevs`
-        // is moved into the struct below.
-        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs);
+        // current leaf count and the data top's label metaslab surface so a
+        // K7-4 `vdev_add` on the imported pool stamps a coherent layout for
+        // the pre-existing vdevs (an added top's vdevs still get no ZAP key
+        // — the bound-check in `vdev_mos_config_generate` handles that).
+        // Computed before `vdevs` is moved into the struct below.
+        let top_asize = if vdevs[top_idx].asize() > 0 {
+            vdevs[top_idx].asize()
+        } else {
+            space_asize
+        };
+        let ms_shift = vdevs[top_idx]
+            .ms_shift
+            .unwrap_or_else(|| crate::vdev::metaslab_shift_for(top_asize));
+        let ms_count = (top_asize >> ms_shift).max(1) as usize;
+        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
 
         Ok(Spa {
             name,

@@ -23,7 +23,7 @@ classic illumos-style ZAP layout, NOT the OpenZFS 2.x zap_block_t layout):
     48  zt_blks_copied u64  56  zap_freeblk u64
     64  zap_num_leafs u64   72  zap_num_entries u64
     80  zap_salt u64        88  zap_normflags u64
-    96  zap_flags u64
+    96  zap_flags u64       (ZAP_FLAG_UINT64_KEY = 1 << 1, sys/zap.h:108)
     104 pad; embedded pointer table (1<<shift 8-B leaf-block numbers)
         occupies the second half of the first block
         (16 K block: entries @ 8192, 1024 entries).
@@ -43,8 +43,36 @@ classic illumos-style ZAP layout, NOT the OpenZFS 2.x zap_block_t layout):
       ARRAY (251): type u8, array[21] u8, next u16   (next==0xFFFF ends)
       FREE  (253): type u8, pad, next u16
 
+Byte-order and length semantics (verified against the C source):
+
+  * ZAP leaf integers (values, and names of u64-keyed ZAPs) are stored
+    BIG-ENDIAN on disk regardless of host byte order:
+    `zap_leaf_array_create` (zap_leaf.c) emits each integer MSB-first;
+    `zap_leaf_array_read` reverses.
+  * dnode bonus bytes are LITTLE-ENDIAN (native memcpy via dmu; the ZAP
+    BE serializer is NOT involved). Space-map `space_map_phys_t`
+    bonuses must be decoded LE.
+  * Micro-ZAP `mze_value` u64s are native (LE on x86) — the whole block
+    is written by dmu without the ZAP serializer.
+  * Value byte count == `value_numints * value_intlen` exactly
+    (zap_leaf.c:556 `zap_entry_update`, :844 `zap_leaf_find_chunk`).
+  * Name byte count == `name_numints` for string keys (intlen 1), or
+    `name_numints * 8` for u64 keys (`ZAP_FLAG_UINT64_KEY`,
+    zap_leaf.c:537-543 `zap_entry_read_name`).
+  * A well-formed array chain holds at least the declared bytes (C
+    allocates ceil(n/21) chunks); a shorter chain is reported, not
+    silently truncated.
+
+  * `com.klarasystems:txg_log_time:{minutes,days,months}` pool-dir
+    entries are 4120-byte `rrd_t` rings (zfs_crrd.h), NOT u64 counters:
+    head u64, tail u64, length u64, then 256 × {rrdd_time u64,
+    rrdd_txg u64}; (24 + 256*16)/8 = 515 u64s == the
+    `value_numints` the ZAP stores. Written by `spa_sync_time_logger`
+    (spa.c:2188ff) with RRD_ENTRY_SIZE=8, RRD_STRUCT_ELEM=515.
+
 Usage: lc_zap.py <img> <objid> [objid ...]
 """
+import datetime
 import struct
 import sys
 
@@ -63,6 +91,10 @@ CHUNK_ENTRY = 252
 CHUNK_ARRAY = 251
 CHAIN_END = 0xFFFF
 CHUNKSIZE = 24
+
+ZAP_FLAG_UINT64_KEY = 1 << 1  # sys/zap.h:108
+RRD_MAX_ENTRIES = 256         # zfs_crrd.h:34
+RRD_SIZE = 3 * 8 + RRD_MAX_ENTRIES * 16  # rrd_t == 4120 B
 
 
 def get_object(img, meta, obj_id):
@@ -92,7 +124,7 @@ def printable(b):
     return s if all(32 <= ord(c) < 127 or c == "\t" for c in s) else None
 
 
-def fmt_val(vbytes, intlen, numints):
+def fmt_val(vbytes, intlen):
     if not vbytes:
         return "<empty>"
     # Classic ZAP stores leaf integers big-endian (network byte order).
@@ -109,8 +141,58 @@ def fmt_val(vbytes, intlen, numints):
     return f"{len(vbytes)}B {vbytes.hex()}"
 
 
-def decode_leaf(img, leafblk, bs_shift=14):
-    """Decode one fat-ZAP leaf block (16 K by default)."""
+def fmt_epoch(t):
+    try:
+        return datetime.datetime.fromtimestamp(
+            t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return "n/a"
+
+
+def decode_rrd(vbytes):
+    """`rrd_t` ring (zfs_crrd.h): head, tail, length, then
+    256 × {rrdd_time u64, rrdd_txg u64}. All big-endian on disk (the
+    value went through `zap_leaf_array_create`, intlen 8)."""
+    if len(vbytes) != RRD_SIZE:
+        return None
+    head, tail, length = struct.unpack_from(">QQQ", vbytes, 0)
+    entries = []
+    for i in range(RRD_MAX_ENTRIES):
+        t, x = struct.unpack_from(">QQ", vbytes, 24 + i * 16)
+        if t or x:
+            entries.append((t, x))
+    return dict(head=head, tail=tail, length=length, entries=entries)
+
+
+def read_chain(leafblk, chunks_base, first, expected):
+    """Follow an ARRAY chunk chain from `first`.
+
+    Returns (bytes, complete): everything the chain supplied, and whether
+    it held at least `expected` bytes before terminating. C allocates
+    exactly ceil(n/21) chunks for an n-byte value (zap_leaf.c:556, 844),
+    so a well-formed chain is always `complete`; callers must WARN on a
+    short chain rather than silently truncating.
+    """
+    nchunks = (len(leafblk) - chunks_base) // CHUNKSIZE
+    buf = bytearray()
+    cc = first
+    hops = 0
+    while cc != CHAIN_END and hops < 4096 and cc < nchunks:
+        coff = chunks_base + cc * CHUNKSIZE
+        if leafblk[coff] != CHUNK_ARRAY:
+            break
+        buf += leafblk[coff + 1:coff + 22]
+        cc = struct.unpack_from("<H", leafblk, coff + 22)[0]
+        hops += 1
+    return bytes(buf), len(buf) >= expected
+
+
+def decode_leaf(leafblk, bs_shift=14, u64key=False):
+    """Decode one fat-ZAP leaf block (16 K by default).
+
+    `u64key` = `ZAP_FLAG_UINT64_KEY`: names are u64 arrays (8 bytes each)
+    instead of string bytes (zap_leaf.c:537ff `zap_entry_read_name`).
+    """
     lh_block_type = struct.unpack_from("<Q", leafblk, 0)[0]
     if lh_block_type != ZBT_LEAF:
         raise RuntimeError(f"not a leaf: block_type=0x{lh_block_type:x}")
@@ -136,25 +218,42 @@ def decode_leaf(img, leafblk, bs_shift=14):
         cd = struct.unpack_from("<I", leafblk, off + 12)[0]
         h = struct.unpack_from("<Q", leafblk, off + 16)[0]
 
-        def read_chain(first, maxbytes):
-            buf = bytearray()
-            cc = first
-            hops = 0
-            while cc != CHAIN_END and hops < 4096 and cc < (
-                    (len(leafblk) - chunks_base) // CHUNKSIZE):
-                coff = chunks_base + cc * CHUNKSIZE
-                if leafblk[coff] != CHUNK_ARRAY:
-                    break
-                buf += leafblk[coff + 1:coff + 22]
-                cc = struct.unpack_from("<H", leafblk, coff + 22)[0]
-                hops += 1
-            return bytes(buf[:maxbytes])
-
-        name = read_chain(name_chunk, name_numints * 8)
-        value = read_chain(value_chunk, value_numints * max(value_intlen, 1))
+        # String keys: numints is the byte count (intlen 1); u64 keys:
+        # numints u64s (zap_leaf.c:537ff). Values: numints * intlen.
+        name_cap = name_numints * (8 if u64key else 1)
+        value_cap = value_numints * max(value_intlen, 1)
+        nbuf, ncomplete = read_chain(leafblk, chunks_base,
+                                     name_chunk, name_cap)
+        vbuf, vcomplete = read_chain(leafblk, chunks_base,
+                                     value_chunk, value_cap)
+        name = nbuf[:name_cap]
+        value = vbuf[:value_cap]
+        p = printable(name)
+        nm = p if p is not None else name.hex()
+        if not ncomplete:
+            print(f"  !! WARN {nm}: name chain holds {len(nbuf)} of "
+                  f"{name_cap} declared bytes (broken chain?)",
+                  file=sys.stderr)
+        if not vcomplete:
+            print(f"  !! WARN {nm}: value chain holds {len(vbuf)} of "
+                  f"{value_cap} declared bytes (broken chain?)",
+                  file=sys.stderr)
         entries.append((name, value, value_intlen, cd, h))
     return dict(nfree=nfree, nentries=nentries, prefix_len=prefix_len,
                 entries=entries)
+
+
+def print_entry(nm, value, intlen, cd, h):
+    if nm.startswith("com.klarasystems:txg_log_time") and \
+            len(value) == RRD_SIZE:
+        r = decode_rrd(value)
+        if r is not None:
+            print(f"    {nm}: rrd head={r['head']} tail={r['tail']} "
+                  f"length={r['length']} ({len(r['entries'])} set)")
+            for t, x in r["entries"]:
+                print(f"      txg={x} time={t} ({fmt_epoch(t)})")
+            return
+    print(f"    {nm}: {fmt_val(value, intlen)} cd={cd} hash={h}")
 
 
 def decode_micro(blk, lsize):
@@ -210,10 +309,11 @@ def decode_object(img, meta, obj_id):
         salt = struct.unpack_from("<Q", blk0, 80)[0]
         normflags = struct.unpack_from("<Q", blk0, 88)[0]
         flags = struct.unpack_from("<Q", blk0, 96)[0]
+        u64key = bool(flags & ZAP_FLAG_UINT64_KEY)
         print(f"  FAT magic=ok zt_blk={zt_blk} zt_numblks={zt_numblks} "
               f"zt_shift={zt_shift} leafs={num_leafs} "
               f"entries={num_entries} salt={salt:#x} norm={normflags} "
-              f"flags={flags:#x}")
+              f"flags={flags:#x} u64key={u64key}")
         # embedded ptrtbl: second half of first block (16 K: @8192).
         # zt_shift == ZAP_EMBEDDED_PTRTBL_SHIFT (bs-3-1 == 10 for 16 K)
         #   -> embedded; larger -> external ptrtbl blocks (zap.c:358ff).
@@ -235,15 +335,14 @@ def decode_object(img, meta, obj_id):
             if leaf is None:
                 print(f"  leaf blk {bid}: MISSING")
                 continue
-            info = decode_leaf(img, leaf[1])
+            info = decode_leaf(leaf[1], u64key=u64key)
             print(f"  leaf blk={bid} nfree={info['nfree']} "
                   f"nentries={info['nentries']} "
                   f"prefix_len={info['prefix_len']}")
             for name, value, intlen, cd, h in info["entries"]:
                 p = printable(name)
                 nm = p if p is not None else name.hex()
-                print(f"    {nm}: {fmt_val(value, intlen, 0)} cd={cd} "
-                      f"hash={h}")
+                print_entry(nm, value, intlen, cd, h)
         return
     raise RuntimeError(f"unknown first block type 0x{first:x}")
 

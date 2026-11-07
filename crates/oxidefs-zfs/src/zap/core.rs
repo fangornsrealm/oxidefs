@@ -555,7 +555,11 @@ impl Zap {
             return Err(Error::InvalidArgument);
         }
         let mut os = Objset::create(vdev_size, blocksize)?;
-        let obj = os.next_object();
+        // The table is this standalone objset's reserved skeleton object (obj 1),
+        // not a chunk-model allocation: a fresh objset's first *allocated* id is
+        // 32 (parity plan §1.8-A), but a single-table standalone ZAP reserves the
+        // skeleton slot the way a dataset's master node or the pool dir does.
+        let obj = 1;
         Self::init_table(&mut os, obj, salt, normflags, flags, io)?;
         Ok(Self {
             os,

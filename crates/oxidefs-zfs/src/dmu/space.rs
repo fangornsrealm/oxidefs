@@ -1121,6 +1121,8 @@ mod tests {
         assert_eq!(next_free_id(&used), 2);
     }
 
+    // -- `fresh_pool_has_expected_geometry` ------------------------------
+
     #[test]
     fn fresh_pool_has_expected_geometry() {
         let sb = DmuSuperblock::new(VDEV);

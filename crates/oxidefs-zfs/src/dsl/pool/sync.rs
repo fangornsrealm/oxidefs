@@ -172,9 +172,7 @@ impl DslPool {
         }
 
         let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)
-            .map_err(|e| {
-                e
-            })?;
+            .map_err(|e| e)?;
         let mut added = false;
         let mut wrote = false;
 
@@ -206,30 +204,41 @@ impl DslPool {
                 }
                 // The top's `metaslab_array` object (C `vd->vdev_ms_array`):
                 // ensure it exists — a `DMU_OT_OBJECT_ARRAY`, no bonus,
-                // `MIN_BLKSIZE` blocks.
+                // `MIN_BLKSIZE` blocks. A create-time pool **pre-wires** the
+                // layout's canonical id but materializes no dnode, so the
+                // `Some` arm must still create it (once) — an imported pool's
+                // id names an existing dnode and is left untouched.
                 let array_obj = match top.metaslab_array_obj {
                     Some(objid) => objid,
                     None => {
                         let objid = mos.next_object();
-                        mos.create_object(
-                            objid,
-                            METASLAB_ARRAY_BLOCKSIZE,
-                            ot::OBJECT_ARRAY,
-                            ot::NONE,
-                            &[],
-                            txg,
-                            &self.exec,
-                        )?;
                         top.metaslab_array_obj = Some(objid);
-                        added = true;
                         objid
                     }
                 };
+                if !mos.contains_object(array_obj) {
+                    mos.create_object(
+                        array_obj,
+                        METASLAB_ARRAY_BLOCKSIZE,
+                        ot::OBJECT_ARRAY,
+                        ot::NONE,
+                        &[],
+                        txg,
+                        &self.exec,
+                    )?;
+                    added = true;
+                }
 
                 // The top's `metaslab_array` body: entry `m` = the space-map
                 // object id for metaslab `m` (`0` = still all-free), padded
-                // to full blocks.
-                let entries: Vec<u64> = top.space_map_objs.iter().map(|o| o.unwrap_or(0)).collect();
+                // to full blocks. A pre-wired slot whose dnode does not exist
+                // yet must read as `0` (a non-zero entry naming a missing
+                // object would fail a C `zpool import` with ENOENT).
+                let entries: Vec<u64> = top
+                    .space_map_objs
+                    .iter()
+                    .map(|o| o.filter(|id| mos.contains_object(*id)).unwrap_or(0))
+                    .collect();
                 let mut array_body = array_to_bytes(&entries);
                 let array_blksz = METASLAB_ARRAY_BLOCKSIZE as usize;
                 if array_body.len() % array_blksz != 0 {
@@ -260,9 +269,7 @@ impl DslPool {
                         array_blksz,
                         txg,
                     )
-                    .map_err(|e| {
-                        e
-                    })?;
+                    .map_err(|e| e)?;
                     top.metaslab_array_body = Some(array_body);
                 }
 
@@ -275,20 +282,64 @@ impl DslPool {
                         .cloned()
                         .flatten()
                     else {
-                        continue; // still all-free — no object (C lazy-open)
+                        let Some(objid) = *slot else {
+                            continue;
+                        };
+                        // C `metaslab_sync` (metaslab.c:4245) never frees a
+                        // metaslab's space-map object once it is allocated:
+                        // a drained metaslab is always condensed to the
+                        // all-free shape (`metaslab_should_condense`,
+                        // metaslab.c:3836 — "We always condense metaslabs
+                        // that are empty"; `space_map_truncate`,
+                        // space_map.c:860). A materialized slot must
+                        // therefore be drained in place, not cleared —
+                        // clearing would orphan the created dnode (body
+                        // blocks leaked, `metaslab_array` entry dangling).
+                        //
+                        // Guard on the dnode type: if the slot id was
+                        // re-handed to a non-space-map object, the slot is
+                        // stale — clear it. Otherwise `set_bonus` of a
+                        // 320-byte header on a dnode with `dn_bonuslen <
+                        // 320` would fail (`InvalidArgument`).
+                        if mos.object_type(objid) != Some(ot::SPACE_MAP) {
+                            *slot = None;
+                            continue;
+                        }
+                        let (mut all_free, body) = group
+                            .encode_map(m, SPACE_MAP_BLOCKSIZE)
+                            .expect("a slot exists for metaslab m");
+                        all_free.smp_object = objid;
+                        let header = all_free.to_bytes().to_vec();
+                        if top.space_map_state[m].as_ref() == Some(&(header.clone(), body.clone()))
+                        {
+                            continue;
+                        }
+                        let bonus = mos.bonus(objid, &self.arc, txg, &self.exec)?;
+                        let prev_len = SpaceMapPhys::from_bytes(&bonus)
+                            .map(|p| p.smp_length)
+                            .unwrap_or(0);
+                        if prev_len > 0 {
+                            mos.free_range(objid, 0, prev_len, txg, &self.arc, &self.exec)?;
+                        }
+                        // The all-free header is the commit point (the body
+                        // is now hole, so the record is C's empty shape:
+                        // `nblk=1` hole bp, `used=0`, bonus preserved).
+                        mos.set_bonus(objid, &header, &self.arc, txg, &self.exec)?;
+                        top.space_map_state[m] = Some((header, body));
+                        changed = true;
+                        wrote = true;
+                        continue;
                     };
                     // C `space_map_write` maintains `smp_object == the SM's
                     // object id` ("for backwards compatibility"), so a
                     // byte-compatible header names the object — stamp it
-                    // before serializing (the id is known or freshly handed
-                    // out; a fresh object is created below carrying the
-                    // stamped header).
-                    let fresh = slot.is_none();
-                    let objid = if fresh {
-                        mos.next_object()
-                    } else {
-                        slot.expect("an existing space-map object id")
-                    };
+                    // before serializing (the id is the pre-wired canonical
+                    // one or freshly handed out; a fresh object is created
+                    // below carrying the stamped header). Pre-wired but not
+                    // yet materialized (the create pool's first sync) is a
+                    // fresh object at its canonical id.
+                    let objid = slot.unwrap_or_else(|| mos.next_object());
+                    let fresh = slot.is_none() || !mos.contains_object(objid);
                     phys.smp_object = objid;
                     // The `com.delphix:spacemap_histogram` feature is active
                     // on this pool, so C reads the full 320-byte
@@ -322,9 +373,7 @@ impl DslPool {
                             txg,
                             &self.exec,
                         )
-                        .map_err(|e| {
-                            e
-                        })?;
+                        .map_err(|e| e)?;
                         *slot = Some(objid);
                         added = true;
                     }
@@ -350,14 +399,10 @@ impl DslPool {
                         body_blksz,
                         txg,
                     )
-                    .map_err(|e| {
-                        e
-                    })?;
+                    .map_err(|e| e)?;
                     // Commit: the header (the dnode record) last.
                     mos.set_bonus(objid, &header, &self.arc, txg, &self.exec)
-                        .map_err(|e| {
-                            e
-                        })?;
+                        .map_err(|e| e)?;
                     top.space_map_state[m] = Some((header, body));
                 }
             }
@@ -390,9 +435,7 @@ impl DslPool {
                 // several `dblksz` blocks; at least the first one).
                 let bonus = mos
                     .bonus(log_obj, &self.arc, txg, &self.exec)
-                    .map_err(|e| {
-                        e
-                    })?;
+                    .map_err(|e| e)?;
                 let orig_len = SpaceMapPhys::from_bytes(&bonus)
                     .map(|p| p.smp_length)
                     .unwrap_or(0) as usize;
@@ -466,22 +509,14 @@ impl DslPool {
         for job in core::mem::take(&mut self.early_jobs) {
             let check = job.check;
             let sync = job.sync;
-            check(self).map_err(|e| {
-                e
-            })?;
-            sync(self, txg).map_err(|e| {
-                e
-            })?;
+            check(self).map_err(|e| e)?;
+            sync(self, txg).map_err(|e| e)?;
         }
         for job in core::mem::take(&mut self.sync_jobs) {
             let check = job.check;
             let sync = job.sync;
-            check(self).map_err(|e| {
-                e
-            })?;
-            sync(self, txg).map_err(|e| {
-                e
-            })?;
+            check(self).map_err(|e| e)?;
+            sync(self, txg).map_err(|e| e)?;
         }
         // The ZIL sync / clean step (C `dmu_objset_sync` → `zil_sync` +
         // `dsl_pool_sync_done` → `zil_clean`): per dataset, mark `txg`'s
@@ -492,9 +527,7 @@ impl DslPool {
         let mut changed: Vec<u64> = Vec::new();
         for (dsobj, ds) in self.datasets.iter_mut() {
             let before = ds.zil.lock().header;
-            ds.zil_sync(txg64, &mut self.sb).map_err(|e| {
-                e
-            })?;
+            ds.zil_sync(txg64, &mut self.sb).map_err(|e| e)?;
             if ds.zil.lock().header != before {
                 changed.push(*dsobj);
             }
@@ -536,9 +569,7 @@ impl DslPool {
                 .collect();
             let mut chains: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for dsobj in holes {
-                let head = self.objset_owner(dsobj).map_err(|e| {
-                    e
-                })?;
+                let head = self.objset_owner(dsobj).map_err(|e| e)?;
                 chains.entry(head).or_default().push(dsobj);
             }
             for (head, members) in chains {
@@ -547,17 +578,13 @@ impl DslPool {
                 }
                 let head_bp = self.datasets.get(&head).ok_or(Error::Corrupt)?.ds.ds_bp;
                 let bp = if head_bp == BlkPtrRaw::ZERO {
-                    self.wire_dataset_data_root(head, txg).map_err(|e| {
-                        e
-                    })?
+                    self.wire_dataset_data_root(head, txg).map_err(|e| e)?
                 } else {
                     BlkPtr::from_raw(head_bp)
                 };
                 for member in members {
                     if member != head {
-                        self.wire_dataset_bp(member, txg, bp).map_err(|e| {
-                            e
-                        })?;
+                        self.wire_dataset_bp(member, txg, bp).map_err(|e| e)?;
                     }
                 }
             }
@@ -591,17 +618,11 @@ impl DslPool {
                 // error).
                 let data_dirty: Vec<u64> = self.data_dirty.iter().copied().collect();
                 for dsobj in &data_dirty {
-                    self.assemble_data_root(*dsobj, txg).map_err(|e| {
-                        e
-                    })?;
+                    self.assemble_data_root(*dsobj, txg).map_err(|e| e)?;
                 }
-                let (added, wrote) = self.sync_space_maps(txg).map_err(|e| {
-                    e
-                })?;
+                let (added, wrote) = self.sync_space_maps(txg).map_err(|e| e)?;
                 if self.mos_dirty || added || wrote || !data_dirty.is_empty() {
-                    self.assemble_mos_root(txg).map_err(|e| {
-                        e
-                    })?;
+                    self.assemble_mos_root(txg).map_err(|e| e)?;
                 } else {
                     break;
                 }
@@ -618,9 +639,7 @@ impl DslPool {
         // Commit the durable state (the ZIL step above may have advanced
         // the allocator; the refresh just wrote new blocks) before the
         // labels — the crash-consistent order (data first, identity last).
-        self.persist_superblock(txg).map_err(|e| {
-            e
-        })?;
+        self.persist_superblock(txg).map_err(|e| e)?;
 
         self.dirty_space = 0;
         self.last_sync_txg = txg;

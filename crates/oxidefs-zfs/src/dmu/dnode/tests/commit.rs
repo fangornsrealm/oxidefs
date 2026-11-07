@@ -595,6 +595,48 @@ fn free_range_holes_the_middle_block() {
 }
 
 #[test]
+fn drain_of_a_bonus_dnode_syncs_to_c_empty_shape() {
+    // C `dnode_sync` never charges the bonus to `dn_used` (the fork
+    // maintains it incrementally — `dnode_diduse_space` = block bytes only;
+    // `dnode_space` includes the bonus, `dn_used` does not), and an empty
+    // bonus-holding dnode serializes to `nblk=1` with the body a hole.
+    // A fully drained space map (body freed, the all-free header still in
+    // the bonus — the object survives, C `dnode_free_range`, not
+    // `dnode_free`/`dnode_sync_free`) must read `dn_used == 0` — C's empty
+    // metaslab shape (`img2_0.img` SMs 259-263: `nblk=1` hole, `used=0x0`,
+    // bonus 320).
+    let bonuslen: u16 = 320; // `SPACE_MAP_PHYS_SIZE`
+    let dn = Dnode::new(OS, OBJ, 4096);
+    dn.allocate(TXG, ot::SPACE_MAP, DBLKSZ, ot::SPACE_MAP_HEADER, bonuslen)
+        .unwrap();
+    let (mut sb, arc, rec) = pool();
+    write_n_blocks(&dn, 1, &mut sb, &arc, &rec).unwrap();
+    assert_eq!(dn.phys().dn_nblkptr, 1);
+    assert!(!dn.phys().blkptr(0).is_hole());
+
+    // Drain: free the single body block (the slot is holed, not removed —
+    // the map stays non-empty), then the sync.
+    let freed = dn.free_range(0, DBLKSZ);
+    assert_eq!(freed.len(), 1);
+    for (vdev, off, size) in &freed {
+        sb.free_block(*vdev, *off, *size).unwrap();
+    }
+    let dirty = BTreeSet::from([(0u64, 0u64)]);
+    dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
+
+    assert_eq!(dn.phys().dn_nlevels, 1, "C keeps the live dnode at level 1");
+    assert_eq!(dn.phys().dn_nblkptr, 1, "a bonus dnode keeps its one slot");
+    assert!(dn.phys().blkptr(0).is_hole(), "the body is a hole");
+    assert_eq!(
+        dn.phys().dn_used,
+        0,
+        "the bonus is never charged; the drained dnode reads used = 0"
+    );
+    assert_eq!(dn.phys().dn_bonuslen, bonuslen, "the bonus is preserved");
+    assert_eq!(dn.phys().dn_maxblkid, 0);
+}
+
+#[test]
 fn dnode_sync_freed_dnode_skips_blocks_and_zeroes_the_record() {
     // C `dnode_sync`'s `freeing_dnode` gate (`dn_free_txg > 0 &&
     // dn_free_txg <= txg` → `dnode_sync_free`): a dnode being freed in
@@ -667,7 +709,11 @@ fn dnode_sync_fresh_alloc_writes_the_record_only() {
     assert_eq!(dn.phys().dn_type, ot::PLAIN_FILE_CONTENTS);
     assert_eq!(dn.phys().dn_bonustype, ot::ZNODE);
     assert_eq!(dn.phys().dn_bonuslen, 256);
-    assert_eq!(dn.phys().dn_nlevels, 0);
+    assert_eq!(
+        dn.phys().dn_nlevels,
+        1,
+        "C keeps `dn_nlevels == 1` on a live blockless dnode (only the free\n        path zeroes it)"
+    );
     assert_eq!(
         dn.phys().dn_nblkptr,
         1,

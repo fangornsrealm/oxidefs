@@ -310,7 +310,6 @@ pub(super) fn c_root_zoid<E: ZioExecutor + Send + Sync>(
         .unwrap_or(ZFS_ROOT_OBJECT)
 }
 
-
 // ─────────────────────────────────────────────────────────────────────
 // Substrate helpers (drive the by-value Objset / Zap through the context)
 // ─────────────────────────────────────────────────────────────────────
