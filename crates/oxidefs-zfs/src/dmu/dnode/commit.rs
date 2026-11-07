@@ -107,9 +107,9 @@ impl Dnode {
             }
             // Fallback: the slot is not a hole — but its DVA words are
             // payload, so a regular block must be freshly allocated (with the
-            // pool's ditto replica count), at the stored size (C
+            // dnode's objset copy count), at the stored size (C
             // compress-then-allocate).
-            let offs = sb.alloc_block_replicas(stored, sb.mos_copies())?;
+            let offs = sb.alloc_block_replicas(stored, self.write_copies(sb))?;
             return self.write_regular(
                 zb,
                 lsize,
@@ -131,7 +131,7 @@ impl Dnode {
             // is the reservation (C `DVA_SET_ASIZE` = `P2ROUNDUP(psize,
             // 2^ashift)` = `reserved_bytes(stored)`).
             let offs = sb
-                .alloc_block_replicas(stored, sb.mos_copies())
+                .alloc_block_replicas(stored, self.write_copies(sb))
                 .map_err(|e| e)?;
             (offs, sb.reserved_bytes(stored))
         } else if stored > sb.reserved_bytes(prev.blk_dva[0].asize) {
@@ -151,7 +151,7 @@ impl Dnode {
             // (and the still-referenced old block) untouched.
             let reserved = sb.reserved_bytes(prev.blk_dva[0].asize);
             let offs = sb
-                .alloc_block_replicas(stored, sb.mos_copies())
+                .alloc_block_replicas(stored, self.write_copies(sb))
                 .map_err(|e| e)?;
             // Release the old block's **every** replica (each reserved space,
             // C `metaslab_free` per copy) so a triplicated slot does not leak
@@ -211,6 +211,22 @@ impl Dnode {
             ZioCompress::Lz4
         } else {
             ZioCompress::Off
+        }
+    }
+
+    /// The C `dmu_write_policy` copy count for this dnode's blocks: the
+    /// copies come from the dnode's **objset** (C `os->os_copies`), not from
+    /// the pool — the MOS (C `dmu_objset.c:651` — `os->os_copies =
+    /// spa_max_replication(spa)`, the fork's ditto shape) carries the pool's
+    /// `mos_copies` (3 on a C-model pool), while a dataset objset stays at
+    /// its `copies` property default of **1** (C `copies_changed_cb`;
+    /// dataset-data blocks are never triplicated and never read the pool's
+    /// ditto field — the [`DmuSuperblock::mos_copies`] field contract).
+    fn write_copies(&self, sb: &DmuSuperblock) -> u8 {
+        if self.objset == crate::dmu::space::DMU_MOS_OBJSET_ID {
+            sb.mos_copies()
+        } else {
+            1
         }
     }
 
@@ -297,8 +313,12 @@ impl Dnode {
         let zb = self.bookmark(0, SPILL_BLKID);
         // C `dmu_write_policy`: a spill block is a metadata write (`wp &
         // WP_SPILL`) — compressed (→ LZ4) on a C-model pool (the
-        // `mos_copies > 1` ditto signal), like every other MOS block.
-        let compress = if sb.mos_copies() > 1 {
+        // `mos_copies > 1` ditto signal), like every other MOS block. A
+        // **dataset** dnode's spill keeps the dataset's own write policy
+        // (compression off, single copy) — the copies/compression both come
+        // from the dnode's objset in C, not from the pool.
+        let compress = if self.objset == crate::dmu::space::DMU_MOS_OBJSET_ID && sb.mos_copies() > 1
+        {
             ZioCompress::Lz4
         } else {
             ZioCompress::Off
@@ -310,11 +330,12 @@ impl Dnode {
             ZioCompress::Lz4 => lz4_stored_size(data).map(|s| s as u64).unwrap_or(blksz),
             _ => blksz,
         };
-        // The spill block is MOS metadata — it is written with the pool's
-        // ditto replica count (C `os_copies`), like every other non-embedded
-        // MOS block, and carries the dnode's object type (C
+        // The spill block carries the dnode's objset copy count (C
+        // `dmu_write_policy`: `zp_copies = os->os_copies` — the MOS
+        // `spa_max_replication` ditto shape for a MOS dnode, `copies = 1`
+        // for a dataset dnode), and the dnode's object type (C
         // `BP_SET_TYPE(bp, dn->dn_type)`).
-        let offs = sb.alloc_block_replicas(stored, sb.mos_copies())?;
+        let offs = sb.alloc_block_replicas(stored, self.write_copies(sb))?;
         let final_bp = arc_write_replicas(
             zb,
             blksz,

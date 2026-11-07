@@ -1197,14 +1197,30 @@ metaslab. C's *exact* metaslab set is per-run non-deterministic (see the
 §1.11 golden vs. this run) — the parity target is the **pattern** (distinct
 metaslabs per copy), which OX now matches.
 
-**Remaining fine point (open, not yet byte-parity):** OX's PRIMARY copy
-starts at **ms1**, not ms0 (it consistently skips ms0), whereas C does place
-some blocks in ms0. Hypothesis: ms0 sorts below ms1 in the
-`find_valid_metaslab` comparator (class asc, weight desc, start asc), i.e.
-ms0 is partially reserved / lower-weight than the fully-free ms1 — to be
-confirmed against the ms0 space map and the weight init before chasing it.
-This is a placement nuance within C's own non-deterministic family, not a
-spread failure. Also noted: OX sticks to exactly 3 metaslabs (rigid
+**ms0-skip fine point — CLOSED as tolerated (Session 7, 2026-11-07).**
+OX's PRIMARY copy starts at **ms1**, not ms0 (it consistently skips ms0),
+whereas C anchors PRIMARY on a still-fresh ms0. **Root cause (confirmed by
+live trace):** OX's create flow interleaves **single-copy 512-byte
+dnode-record staging** allocations (`alloc_block`) *before* the
+triplicated blocks — the first staging alloc lands at asize `0x0` (ms0),
+which drops ms0's weight below the still-fresh metaslabs, so the sticky
+PRIMARY binds to **ms1**. C issues no such single-copy staging before its
+first triplicated block, so its PRIMARY anchors on ms0. Both are valid
+ditto spreads (three distinct metaslabs, one copy each — P/S/CLAIM); only
+the absolute anchor differs. Per the carry-forward constraint (compare
+spread **pattern**, not exact offsets — C placement is per-run
+non-deterministic), this is **within tolerance, not a parity bug**.
+Disproven along the way: ms0 weight-0/`activate`→NoSpace, ms0 missing
+from the group, comparator/weight-port defects — OX's sticky-primary /
+roles / comparator / `find_valid_metaslab` port matches C semantics
+(`metaslab.c` compare ~931, find_valid ~4912, group_alloc ~5012,
+alloc_dva ~5445/5480). Final on-disk image is fully triplicated on both
+legs (staging records are packed into triplicated 16 KiB dnode-array
+blocks and freed — 0 single-copy blocks survive). If the ms0 anchor is
+ever needed, the lever is **allocation order** in `create_with_config`
+(triplicated blocks before single-copy staging) — not required for
+spread-pattern parity; risks perturbing pinned layout assertions.
+Also noted: OX sticks to exactly 3 metaslabs (rigid
 PRIMARY/SECONDARY/CLAIM) across all 44 objects while C's sticky slots shift
 to 5 metaslabs as metaslabs passivate — the **CLAIM-passivate
 weight-recompute** divergence already recorded in §1.12.
