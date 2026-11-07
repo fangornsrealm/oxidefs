@@ -1220,10 +1220,19 @@ blocks and freed — 0 single-copy blocks survive). If the ms0 anchor is
 ever needed, the lever is **allocation order** in `create_with_config`
 (triplicated blocks before single-copy staging) — not required for
 spread-pattern parity; risks perturbing pinned layout assertions.
-Also noted: OX sticks to exactly 3 metaslabs (rigid
-PRIMARY/SECONDARY/CLAIM) across all 44 objects while C's sticky slots shift
-to 5 metaslabs as metaslabs passivate — the **CLAIM-passivate
-weight-recompute** divergence already recorded in §1.12.
+**Dataset copy-count audit — CLOSED (2026-11-07, commit 959fdbe8).**
+The carry-forward audit found `sync_block`/`sync_spill` were passing the
+pool-global `mos_copies` (3) into **dataset** data-block writes, where C
+uses the dnode's objset copies (dataset `copies = 1`, `dmu_write_policy`
+→ `zp_copies = os->os_copies` for all block kinds). Fixed with an
+objset-scoped `Dnode::write_copies()`. Verified end-to-end on a fresh
+C-model OX leg (128 MiB, `opool create` + `ofs create` + `ofs fs
+write`): both 4 KiB dataset data blocks decode with **`nv_dva=1`**
+(DVA1/DVA2 empty), while every MOS block stays `nv_dva=3` — the C
+shape. (Decode note: dataset dnodes live in the golden ZPL fixture
+blocks, not the MOS dnode array; locate the data block by payload
+content, then decode the blkptr that references it — the DVA word
+packing is `asize>>9 | vdev<<32` / `offset>>9`, per `lc_mos.decode_dva`.)
 
 ## 2. Components
 
