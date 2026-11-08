@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: pool creation (single disk, mirror, RAID-Z, file-backed).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn create_single_disk_pool() {
@@ -30,9 +30,13 @@ pub(super) fn create_single_disk_pool() {
     assert_eq!(spa.vdevs[1].top, Some(NonZeroU64::try_from(2).unwrap()));
     assert_eq!(spa.vdevs[1].parent, Some(NonZeroU64::try_from(1).unwrap()));
 
-    // Guid sums bottom-up.
+    // Guid sums bottom-up (C `ub_guid_sum` wraps — random 64-bit guids
+    // overflow a plain `+` in debug builds; the engine sums with wrapping).
     assert_eq!(spa.vdevs[1].guid_sum, spa.vdevs[1].guid);
-    assert_eq!(spa.vdevs[0].guid_sum, spa.vdevs[0].guid + spa.vdevs[1].guid);
+    assert_eq!(
+        spa.vdevs[0].guid_sum,
+        spa.vdevs[0].guid.wrapping_add(spa.vdevs[1].guid)
+    );
     assert_eq!(spa.guid, spa.vdevs[0].guid);
 
     // On-disk uberblock: txg 1, matching guid sum.
@@ -210,7 +214,7 @@ pub(super) fn create_mirror_pool_and_import() {
 #[test]
 pub(super) fn create_raidz_pool_shape_and_config() {
     // RAID-Z1 over 3 legs: root(0) → raidz(1, the top) → 3 disks.
-    let spa = Spa::create_raidz("rpool", raidz_leaves(3), 1, &FixedTime(T0), entropy(),).unwrap();
+    let spa = Spa::create_raidz("rpool", raidz_leaves(3), 1, &FixedTime(T0), entropy()).unwrap();
 
     assert_eq!(spa.state, SpaState::Open);
     assert_eq!(spa.name, "rpool");
@@ -277,7 +281,7 @@ pub(super) fn create_raidz_pool_shape_and_config() {
 #[test]
 pub(super) fn create_raidz_parity_2_and_parity_3() {
     // RAID-Z2 over 4 legs (2 parity + 2 data): data capacity is 2× leg.
-    let z2 = Spa::create_raidz("rpool2", raidz_leaves(4), 2, &FixedTime(T0), entropy(),).unwrap();
+    let z2 = Spa::create_raidz("rpool2", raidz_leaves(4), 2, &FixedTime(T0), entropy()).unwrap();
     assert_eq!(z2.vdevs[1].nparity, 2);
     assert_eq!(z2.vdevs.len(), 6); // root + raidz + 4 disks
     let leg_data = PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE;
@@ -288,7 +292,7 @@ pub(super) fn create_raidz_parity_2_and_parity_3() {
     assert_eq!(t2.get_nvlist_array("children").unwrap().len(), 4);
 
     // RAID-Z3 over 4 legs (3 parity + 1 data): data capacity is 1× leg.
-    let z3 = Spa::create_raidz("rpool3", raidz_leaves(4), 3, &FixedTime(T0), entropy(),).unwrap();
+    let z3 = Spa::create_raidz("rpool3", raidz_leaves(4), 3, &FixedTime(T0), entropy()).unwrap();
     assert_eq!(z3.vdevs[1].nparity, 3);
     assert_eq!(z3.data_region_size, leg_data);
     let st3 = z3.status();
@@ -373,9 +377,9 @@ pub(super) fn create_raidz_rejects_bad_parity() {
 pub(super) fn create_refuses_in_use_device() {
     let dev = dev_arc(MemDevice::new(PSIZE));
     let leaves = vec![("dup".to_string(), VdevKind::Disk, dev, PSIZE)];
-    let spa = Spa::create("used", leaves.clone(), &FixedTime(T0), entropy(),).unwrap();
+    let spa = Spa::create("used", leaves.clone(), &FixedTime(T0), entropy()).unwrap();
     drop(spa);
-    let again = Spa::create("other", leaves, &FixedTime(T0), entropy(),);
+    let again = Spa::create("other", leaves, &FixedTime(T0), entropy());
     assert!(matches!(again, Err(Error::AlreadyExists)));
 }
 
