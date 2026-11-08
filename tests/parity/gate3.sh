@@ -17,23 +17,23 @@
 #                                        labels (config nvlist + uberblock
 #                                        structurally equal modulo the unique
 #                                        per-pool IDs).  This is the bar.
-#     * label_compare.py --compare-rootbp → expected to FAIL with exactly one
-#                                        diff class (ub_rootbp), pinning the
-#                                        K8 gap.
-#     * mos_dump.py                      → C image NON-HOLE (real MOS meta
-#                                        structure); K2 image HOLE (no MOS).
+#     * label_compare.py --compare-rootbp → still exactly one diff class
+#                                        (ub_rootbp), but now because it is
+#                                        pool-specific (obj number/birth/
+#                                        checksum) — NOT a HOLE: both images
+#                                        persist a real MOS payload.
+#     * mos_dump.py                      → BOTH images NON-HOLE (real MOS meta
+#                                        structure) since Component 4.
 #   This touches NO kernel module, so it CANNOT wedge the zfs module.
 #
 # ── K8 PROBE — opt-in (G3_IMPORT=1), REBOOT-EXPECTED ─────────────────────
 #   The real `zpool import` (list + by-name) to ONLINE. NOT a safe default:
-#   `zpool import` reaches the KERNEL, and C's import of a K2 pool panics it
-#   once it reaches MOS load — K2's MOS is an in-memory Rust structure (space
-#   allocator + object registry, `dmu/space.rs` / `dsl/pool.rs`), not a ZFS
-#   DMU objset, so `ub_rootbp` is a HOLE and the import does
-#   `zio_buf_alloc(0)` → `VERIFY` → `spl_panic`, hanging the `zpool` thread in
-#   D-state and wedging the zfs module until a reboot.  (A prior session
-#   disproved the earlier assumption that the *list* is a safe userland-only
-#   scan — it is not.)
+#   `zpool import` reaches the KERNEL, and a wedged zfs module needs a reboot.
+#   (The K2-era panic rationale — import on a HOLE `ub_rootbp`, because the
+#   MOS was an in-memory Rust structure — is STALE: since Component 4 both
+#   legs persist a real MOS payload, so the probe's behavior may have changed.
+#   A prior session also disproved the assumption that the *list* is a safe
+#   userland-only scan — it is not.)
 #
 # Root is required for the C backend.  The C reference pool + both images + any
 # loop device are torn down on EXIT; the C commands are bounded by `timeout` so
@@ -53,7 +53,7 @@ CPOOL="${G3CPOOL:-$POOL}"         # C oracle reference pool name (same name)
 SIZE="${G3SIZE:-64M}"
 # Opt-in K8 probe (see header). Default: DISCOVERED bar only — the safe,
 # kernel-free byte-for-byte comparison. G3_IMPORT=1 additionally runs the real
-# `zpool import` (reboot-expected) to probe the ONLINE-import K8 gap.
+# `zpool import` (reboot-expected if the module wedges) to probe ONLINE import.
 G3_IMPORT="${G3_IMPORT:-0}"
 mkdir -p "$WORK"
 
@@ -152,7 +152,7 @@ if [ "$RC" -ne 0 ]; then
 fi
 ok "C reads the K2 pool's labels (label_compare default PASS)"
 
-note "--- label compare: --compare-rootbp (pin the K8 gap) ---"
+note "--- label compare: --compare-rootbp (expect the pool-specific ub_rootbp diff) ---"
 CMP_ROOTBP="$("$PY" "$LC" "$C_IMG" "$R_IMG" --compare-rootbp 2>&1)"; RC=$?
 printf '%s\n' "$CMP_ROOTBP" | sed 's/^/    /'
 if [ "$RC" -eq 0 ]; then
@@ -160,7 +160,7 @@ if [ "$RC" -eq 0 ]; then
 else
     DIFFS="$(printf '%s\n' "$CMP_ROOTBP" | grep -oE '(config|uberblock)\.[a-zA-Z_0-9]+' | sort -u | tr '\n' ' ')"
     if [ "$DIFFS" = "uberblock.ub_rootbp " ]; then
-        ok "only structural diff is ub_rootbp (C real blkptr vs K2 HOLE) — the K8 gap"
+        ok "only structural diff is ub_rootbp (pool-specific obj number/birth/checksum; both MOS payloads real)"
     else
         note "structural diffs: ${DIFFS:-<none extracted>}"
     fi
@@ -193,7 +193,7 @@ if [ "$G3_IMPORT" = "1" ]; then
                 note "C imported '$POOL' but it is not ONLINE yet"
             fi
         else
-            note "C import failed/wedged (tracked K8 gap) — the DISCOVERED bar still holds"
+            note "C import failed/wedged — the DISCOVERED bar still holds"
         fi
         [ "$CLASS" = "IMPORTED" ] || CLASS="DISCOVERED"
     fi
@@ -209,7 +209,7 @@ case "$CLASS" in
         ;;
     DISCOVERED)
         printf '== K2 gate-3 PASS: C reads the Rust pool (labels C-readable) ==\n'
-        printf '   (the only structural gap is ub_rootbp/MOS — the K8-scope target)\n'
+        printf '   (the only structural diff is the pool-specific ub_rootbp — both MOS payloads are real)\n'
         exit 0
         ;;
     NOT_FOUND|NOLOOP)

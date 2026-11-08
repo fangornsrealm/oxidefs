@@ -1320,7 +1320,7 @@ change (env/golden class, not this work).
 > the flip **and** its test updates are now landed, together with the
 > per-dnode keying that makes the flip safe.
 
-### 1.15 — 2026-11-08: Component 4 LANDED — salt/GUID sources are real random draws
+### 1.15 — 2026-11-08: Component 4 LANDED — salt/GUID sources are real random draws (commit `309368ac`)
 
 **The change.** All five §1.1 mask-class identifiers that were
 name-derived / FNV / fixed-constant are now **per-run random draws** from a
@@ -1386,6 +1386,11 @@ pool, same name+size → **all 4 labels structurally equal** modulo the guid
 masks (`pool_guid`, `top_guid`, `guid`, `txg`, `ub_guid_sum`,
 `ub_timestamp`); both legs now persist a real MOS payload (non-hole
 `ub_rootbp`, real obj 0 dnode — the K2-era "HOLE" note is stale).
+`lifecycle_stepwise.sh --vdev=single --mode=compare` (re-run post-C4,
+2026-11-08): all 20 steps rc=0 on both cells; the first data-region
+divergence remains `create_pool` (step 1; 20 label + 84 data blocks —
+the known §1.7/§1.8 ZAP/space-map + dnode-geometry delta), i.e. C4
+introduced no new divergence.
 
 ## 2. Components
 
