@@ -76,6 +76,14 @@ pub const ZAP_HASHBITS_DEFAULT: u32 = 28;
 /// `fzap_default_block_shift` — the default fat leaf block size (16 KiB).
 pub const FZAP_DEFAULT_BLOCK_SHIFT: u32 = 14;
 
+/// `SPA_OLD_MAXBLOCKSIZE` (128 KiB, `include/sys/fs/zfs.h` `1 << 17`) — the cap
+/// on a micro table's grown block size (C `zap_get_micro_max_size`,
+/// `zap_micro.c:63`): a full micro add grows the block by
+/// `SPA_MINBLOCKSIZE` (512, C `zap_lockdir`) while the new size stays within
+/// this limit, and only once it would exceed it does the table upgrade to a
+/// 16 KiB fat table (C `zap_micro.c:680`, `mzap_upgrade`).
+pub const ZAP_MICRO_MAX_SIZE: u64 = 1 << 17;
+
 // ─────────────────────────────────────────────────────────────────────
 // Leaf geometry helpers (the `ZAP_LEAF_*_BS(bs)` macros)
 // ─────────────────────────────────────────────────────────────────────

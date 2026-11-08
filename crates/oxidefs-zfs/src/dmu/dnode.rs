@@ -323,6 +323,56 @@ pub mod ot {
     pub const UINT64_METADATA: u8 = 195;
     /// `DMU_OTN_ZAP_METADATA` — a ZAP metadata object (C type 196).
     pub const ZAP_METADATA: u8 = 196;
+
+    /// C `DMU_OT_IS_METADATA(ot)` (`include/sys/dmu.h:140`): whether an
+    /// object type's blocks are metadata. C's `dmu_ot[]` table
+    /// (`module/zfs/dmu.c:105`) marks **every** standard type as metadata
+    /// except the plain-data types — `PLAIN_FILE_CONTENTS` (19), `ZVOL`
+    /// (23), `PLAIN_OTHER` (25), `UINT64_OTHER` (26), and `DEDUP` (49). A
+    /// newtype (`NEWTYPE`, 0x80) carries its metadata flag in the `0x40`
+    /// bit instead (the C `DMU_OT(byteswap, metadata, encrypted)` encoding).
+    pub const fn is_metadata(ot: u8) -> bool {
+        if ot & NEWTYPE != 0 {
+            ot & 0x40 != 0
+        } else {
+            ot != PLAIN_FILE_CONTENTS
+                && ot != ZVOL
+                && ot != PLAIN_OTHER
+                && ot != UINT64_OTHER
+                && ot != DEDUP
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// C `dmu_ot[]` (dmu.c:105): the only standard types that are
+        /// **not** metadata are the plain-data types (file / zvol contents,
+        /// the test-only `*_OTHER` types, and the fake dedup bp) — every
+        /// other type (ZAP, SA, DSL, DNODE, OBJSET, …) is metadata.
+        #[test]
+        fn is_metadata_matches_c_dmu_ot_table() {
+            // Non-metadata (C `ot_metadata == FALSE`).
+            assert!(!is_metadata(PLAIN_FILE_CONTENTS));
+            assert!(!is_metadata(ZVOL));
+            assert!(!is_metadata(PLAIN_OTHER));
+            assert!(!is_metadata(UINT64_OTHER));
+            assert!(!is_metadata(DEDUP));
+            // Metadata (C `ot_metadata == TRUE`) — the step-01 ZPL types.
+            assert!(is_metadata(OBJSET));
+            assert!(is_metadata(DNODE));
+            assert!(is_metadata(OBJECT_DIRECTORY)); // ZAP
+            assert!(is_metadata(DSL_DATASET));
+            assert!(is_metadata(DSL_DIR));
+            assert!(is_metadata(SA));
+            assert!(is_metadata(SA_ATTR_LAYOUTS)); // obj 36 (SA_LAYOUTS)
+            assert!(is_metadata(DEADLIST));
+            // A newtype carries its metadata flag in the 0x40 bit.
+            assert!(is_metadata(ZAP_METADATA)); // 0x80 | 0x40 | 4
+            assert!(is_metadata(UINT64_METADATA)); // 0x80 | 0x40 | 3
+        }
+    }
 }
 
 /// `SPA_MAXBLOCKSIZE` — the largest data block (1 MiB, `include/sys/spa.h`).

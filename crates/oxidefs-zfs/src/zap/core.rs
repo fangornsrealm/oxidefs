@@ -65,7 +65,7 @@ use oxidefs_core::{Error, OxideResult, Txg};
 
 use crate::arc::ArcCache;
 use crate::dmu::objset::Objset;
-use crate::dmu::space::DmuSuperblock;
+use crate::dmu::space::{DmuSuperblock, MIN_BLKSIZE};
 use crate::io::zio::ZioExecutor;
 
 use super::abi::*;
@@ -1378,8 +1378,10 @@ impl Zap {
         }
     }
 
-    /// Insert `name` into a micro table, upgrading to fat if it is full or the
-    /// name exceeds the inline 50-byte slot (C `mzap_addent` → `mzap_upgrade`).
+    /// Insert `name` into a micro table: add in-place if a free slot remains,
+    /// grow the block by `SPA_MINBLOCKSIZE` (512) if it is full but still
+    /// within the micro cap, and only beyond that upgrade to a 16 KiB fat
+    /// table (C `mzap_addent` / `zap_lockdir` → `mzap_upgrade`).
     fn micro_add_or_upgrade<E: ZioExecutor>(
         &mut self,
         io: &ZapIo<E>,
@@ -1395,6 +1397,26 @@ impl Zap {
             let mut micro = micro;
             micro.add(name, value)?;
             return io.write(&mut self.os, self.obj, 0, micro.serialize(self.blocksize));
+        }
+        // A full micro table whose next entry still fits inline grows its
+        // block by `SPA_MINBLOCKSIZE` (512) rather than jumping straight to a
+        // 16 KiB fat table — C `zap_lockdir` → `dmu_object_set_blocksize
+        // (db->db_size + SPA_MINBLOCKSIZE)` — so a 25-entry table lands at
+        // 2048 B (31 slots), 22 at 1536, 42 at 3072 (the C oracle), not 16 KiB.
+        // Only once the grown size would exceed the micro cap
+        // (`ZAP_MICRO_MAX_SIZE`, 128 KiB) — or the name won't fit inline —
+        // does the table upgrade to fat.
+        if name_fits_inline && self.blocksize + MIN_BLKSIZE <= ZAP_MICRO_MAX_SIZE {
+            let new_blocksize = self.blocksize + MIN_BLKSIZE;
+            let mut micro = micro;
+            micro.grow(new_blocksize)?;
+            micro.add(name, value)?;
+            // Crash-consistent order (C `zap_lockdir`): raise the dnode's
+            // block size *before* writing the grown block 0, so an old dnode
+            // never references a block larger than its declared size.
+            self.os.set_object_blocksize(self.obj, new_blocksize)?;
+            self.blocksize = new_blocksize;
+            return io.write(&mut self.os, self.obj, 0, micro.serialize(new_blocksize));
         }
         self.micro_upgrade(io, micro, name, &value.to_le_bytes(), 8, 1)
     }
@@ -1842,6 +1864,88 @@ mod tests {
         let long = vec![b'x'; ZAP_MAXNAMELEN as usize + 1];
         assert_eq!(z.add(&long, 1, &i), Err(Error::InvalidArgument));
         assert_eq!(z.update(&long, 1, &i), Err(Error::InvalidArgument));
+    }
+
+    #[test]
+    fn micro_grows_by_min_blocksize_on_overflow() {
+        // C `zap_lockdir` grows a full micro table by `SPA_MINBLOCKSIZE`
+        // (512) rather than upgrading straight to fat: 7 entries fill the
+        // 512 B block, the 8th grows it to 1024 (15 slots), the 16th to
+        // 1536, the 24th to 2048 (31 slots) — the oracle's grown feature
+        // table sizes (finding #4).
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, MIN_BLKSIZE, SALT, 0, 0, &i).unwrap();
+        assert_eq!(z.os.object_blocksize(1), Some(MIN_BLKSIZE));
+        for k in 0..7u64 {
+            z.add(format!("k{k}").as_bytes(), k, &i).unwrap();
+        }
+        assert_eq!(
+            z.os.object_blocksize(1),
+            Some(MIN_BLKSIZE),
+            "7 entries fill the 512 B block exactly"
+        );
+        z.add(b"k7", 7, &i).unwrap();
+        assert_eq!(
+            z.os.object_blocksize(1),
+            Some(1024),
+            "the 8th entry grows the block by 512"
+        );
+        assert_eq!(z.count(&i), Ok(8));
+        assert_eq!(z.lookup(b"k0", &i), Ok(0));
+        for k in 8..16u64 {
+            z.add(format!("k{k}").as_bytes(), k, &i).unwrap();
+        }
+        assert_eq!(
+            z.os.object_blocksize(1),
+            Some(1536),
+            "16 entries need 1536 (23 slots)"
+        );
+        for k in 16..24u64 {
+            z.add(format!("k{k}").as_bytes(), k, &i).unwrap();
+        }
+        assert_eq!(
+            z.os.object_blocksize(1),
+            Some(2048),
+            "24 entries need 2048 (31 slots)"
+        );
+        assert_eq!(z.count(&i), Ok(24));
+        assert_eq!(z.lookup(b"k23", &i), Ok(23));
+
+        // The growth is durable: a fresh-ARC reopen reads the 2048 B block
+        // (and its size) back from the device.
+        let sb = z.close();
+        let a2 = arc();
+        let i2 = ctx(&a2, &d);
+        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        assert_eq!(z2.blocksize, 2048, "the block size survives reopen");
+        assert_eq!(z2.count(&i2), Ok(24));
+        assert_eq!(z2.lookup(b"k23", &i2), Ok(23));
+    }
+
+    #[test]
+    fn micro_name_too_long_upgrades_to_fat() {
+        // A name that won't fit the inline 50-byte micro slot cannot be
+        // grown inline — the table upgrades to the 16 KiB fat default (C
+        // `mzap_addent` → `mzap_upgrade`) with every existing entry
+        // re-driven.
+        let a = arc();
+        let d = dev();
+        let i = ctx(&a, &d);
+        let mut z = Zap::create(VDEV, MIN_BLKSIZE, SALT, 0, 0, &i).unwrap();
+        for k in 0..7u64 {
+            z.add(format!("k{k}").as_bytes(), k, &i).unwrap();
+        }
+        let long = vec![b'x'; 60];
+        z.add(&long, 42, &i).unwrap();
+        assert_eq!(z.blocksize, 16384, "upgraded to the 16 KiB fat default");
+        assert_eq!(z.os.object_blocksize(1), Some(16384));
+        for k in 0..7u64 {
+            assert_eq!(z.lookup(format!("k{k}").as_bytes(), &i), Ok(k));
+        }
+        assert_eq!(z.lookup(&long, &i), Ok(42));
+        assert_eq!(z.count(&i), Ok(8));
     }
 
     #[test]

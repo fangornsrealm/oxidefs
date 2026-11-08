@@ -8,7 +8,14 @@ use oxidefs_kernel::{EntropyError, EntropySource, SplitMixEntropy};
 /// The name ZAP's object in MOS (C `dp_names`).
 pub(super) const NAME_ZAP_OBJ: u64 = 1;
 
-/// The MOS block size (C `SPA_OLD_MAXBLOCKSIZE`).
+/// The MOS objset's default data block size (the objset-record blocksize —
+/// `Objset::create`'s `blocksize`, and the `dn_datablksz` fallback for an
+/// object that carries no explicit per-object size): 4096. Distinct from the
+/// per-object block sizes this engine writes — 512 B micro, 128 KiB BPOBJ /
+/// history / space-map, 16 KiB config / sync-bpobj — and from the **default a
+/// C `zap_create` object gets** (512, C `dnode_allocate`'s `blocksize == 0`
+/// branch, `dnode.c:733`): C's per-object block sizes are the finding #4 table,
+/// not this objset default.
 pub(super) const MOS_BLOCKSIZE: u64 = 4096;
 
 /// The history / `ms_unflushed` block size (C `SPA_OLD_MAXBLOCKSIZE` = 128 KiB).
@@ -16,6 +23,11 @@ pub(super) const MOS_BLOCKSIZE: u64 = 4096;
 /// objects (the `history` log and the `ms_unflushed` array) are `128 << 10`,
 /// **not** `SPA_MAXBLOCKSIZE`.
 pub(super) const OLD_MAXBLOCKSIZE: u64 = 128 << 10;
+
+/// The deferred-sync bplist's block size (C `spa.c:7302`: `bpobj_alloc(
+/// spa->spa_meta_objset, 1 << 14, ...)`): 16 KiB — smaller than the other
+/// MOS BPOBJs' `SPA_OLD_MAXBLOCKSIZE` (128 KiB).
+pub(super) const SYNC_BPOBJ_BLOCKSIZE: u64 = 1 << 14;
 
 /// The data-objset root's bookmark **level** (K9 G3.1): the `objset_phys_t`
 /// sits above the meta-dnode's block tree, so it must key **above** the

@@ -179,6 +179,32 @@ impl Micro {
         leaf_numchunks(FZAP_DEFAULT_BLOCK_SHIFT) as u64 > mzap_ents * mzap_ent_chunks
     }
 
+    /// Grow the table to a larger `new_blocksize` (C `zap_lockdir`'s
+    /// `dmu_object_set_blocksize(db->db_size + SPA_MINBLOCKSIZE)` + the
+    /// re-count of `zap_num_chunks`): the existing inline entries are
+    /// preserved in place and the extra 512-byte increments become free
+    /// slots. The caller raises the dnode's block size (crash-consistent
+    /// order) and serializes at `new_blocksize`.
+    ///
+    /// `new_blocksize` must be at least the parsed size and a multiple of
+    /// [`MZAP_ENT_LEN`] (the slot count is `new_blocksize / MZAP_ENT_LEN - 1`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `new_blocksize` would shrink the table
+    ///   (fewer slots than already allocated).
+    pub fn grow(&mut self, new_blocksize: u64) -> OxideResult<()> {
+        let new_n = (new_blocksize / MZAP_ENT_LEN) as usize - 1;
+        if new_n < self.entries.len() {
+            return Err(Error::InvalidArgument);
+        }
+        for _ in self.entries.len()..new_n {
+            self.entries.push(MzapEntPhys::empty());
+            self.hashes.push(0);
+        }
+        Ok(())
+    }
+
     /// Insert `name` → `value`, allocating a fresh collision differentiator
     /// (C `mzap_addent`). The name must already fit (`< MZAP_NAME_LEN`).
     ///

@@ -298,8 +298,10 @@ pub(super) fn parity_o1_d1_pool_dir_salt_and_crrd() {
     drop(zap);
 
     // The map and the log-spacemap ZAP's dnode shape (C
-    // `vdev_create_link_zap`: `DMU_OTN_ZAP_METADATA`, the objset's 4 KiB
-    // default block).
+    // `vdev_create_link_zap` → `zap_create`: `DMU_OTN_ZAP_METADATA`, the
+    // 512 B micro block — finding #4: C's micro ZAPs start at
+    // `SPA_MINBLOCKSIZE` (C `dnode_allocate`, `dnode.c:733`), not the
+    // objset's 4 KiB default).
     let mos =
         Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     for obj in [zaps.vdev_zap_map, zaps.log_spacemap_zap] {
@@ -310,8 +312,8 @@ pub(super) fn parity_o1_d1_pool_dir_salt_and_crrd() {
         );
         assert_eq!(
             mos.object_blocksize(obj),
-            Some(MOS_BLOCKSIZE),
-            "ZAP {obj}: 4 KiB blocks"
+            Some(MIN_BLKSIZE),
+            "ZAP {obj}: the 512 B micro block"
         );
     }
 }
@@ -326,11 +328,11 @@ pub(super) fn parity_o1_d2_per_vdev_zaps() {
     let zaps = test_zaps();
 
     // The dnode shapes (the L1 type histogram pins these): the six vdev
-    // ZAPs (C `vdev_construct_zaps` / `vdev_create_link_zap`:
-    // `DMU_OTN_ZAP_METADATA`, the objset's 4 KiB default block) and the
-    // `ms_unflushed` object (C `metaslab_update_ondisk_flush_data`:
-    // `DMU_OTN_UINT64_METADATA`, the 128 KiB `SPA_OLD_MAXBLOCKSIZE`
-    // block).
+    // ZAPs (C `vdev_construct_zaps` / `vdev_create_link_zap` →
+    // `zap_create`: `DMU_OTN_ZAP_METADATA`, the 512 B micro block —
+    // finding #4) and the `ms_unflushed` object (C
+    // `metaslab_update_ondisk_flush_data`: `DMU_OTN_UINT64_METADATA`, the
+    // 128 KiB `SPA_OLD_MAXBLOCKSIZE` block).
     let mos =
         Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     for obj in [zaps.root_zap, zaps.top_zap]
@@ -344,8 +346,8 @@ pub(super) fn parity_o1_d2_per_vdev_zaps() {
         );
         assert_eq!(
             mos.object_blocksize(obj),
-            Some(MOS_BLOCKSIZE),
-            "ZAP {obj}: 4 KiB blocks"
+            Some(MIN_BLKSIZE),
+            "ZAP {obj}: the 512 B micro block"
         );
     }
     assert_eq!(
@@ -854,6 +856,17 @@ pub(super) fn parity_o1_d5_root_ds_zapified() {
         dn.2,
         ot::DSL_DATASET,
         "the root ds bonus type == 16 (dsl_dataset_phys)"
+    );
+    // Finding #4: the zapified root ds dnode's block is the 512 B micro
+    // size (C `dsl_dataset_activate_feature` → `dmu_object_zapify` →
+    // `zap_create` → `blocksize == 0` → `SPA_MINBLOCKSIZE`,
+    // `dnode.c:733`) — not the objset's 4 KiB default.
+    let mos =
+        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+    assert_eq!(
+        mos.object_blocksize(root_ds),
+        Some(MIN_BLKSIZE),
+        "the root ds ZAP block == 512 B micro"
     );
 
     // Its per-dataset feature ZAP (the oracle's root-ds block 0) holds the
