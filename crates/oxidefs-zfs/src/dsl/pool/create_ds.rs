@@ -116,9 +116,9 @@ impl DslPool {
         let guid = self.next_guid();
         // C `dsl_dataset.c:1202-1204`: `ds_fsid_guid = unique_create()` (a
         // 56-bit id) and `ds_guid = random_get_pseudo_bytes(...)` are two
-        // **independent** values (O4 D3) — ours derive the fsid from the
-        // guid, 56 bits, never equal to it.
-        let fsid = fsid_from_guid(guid);
+        // **independent** values (O4 D3) — ours are two independent random
+        // draws, the fsid masked to 56 bits and never equal to the guid.
+        let fsid = draw_fsid(&self.entropy, guid);
 
         // Claim seven object ids and lay down the seven objects (child before
         // parent, crash-consistent: the ZAPs + deadlist + seed bpobj +
@@ -167,7 +167,7 @@ impl DslPool {
                 mos.write(
                     zobj,
                     0,
-                    zap_block0(MOS_BLOCKSIZE),
+                    zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
                     txg,
                     &self.arc,
                     &self.exec,
@@ -189,7 +189,7 @@ impl DslPool {
             mos.write(
                 deadlist,
                 0,
-                zap_block0(MOS_BLOCKSIZE),
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
                 txg,
                 &self.arc,
                 &self.exec,

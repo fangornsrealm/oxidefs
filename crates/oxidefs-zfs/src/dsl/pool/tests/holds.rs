@@ -12,6 +12,7 @@ pub(super) fn release_clears_persisted_hold() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");

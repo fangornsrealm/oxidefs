@@ -15,6 +15,7 @@ pub(super) fn status_shape() {
             ("diskB".to_string(), VdevKind::Disk, d2, PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -84,6 +85,7 @@ pub(super) fn data_region_size_is_the_smallest_leg_minus_labels() {
         "dr1",
         vec![("dr1".to_string(), VdevKind::Disk, d1, PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(
@@ -103,6 +105,7 @@ pub(super) fn data_region_size_is_the_smallest_leg_minus_labels() {
             ("dr2b".to_string(), VdevKind::Disk, d3, big),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(
@@ -119,6 +122,7 @@ pub(super) fn status_reports_capacity() {
         "cap",
         vec![("cap".to_string(), VdevKind::Disk, d1, PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 

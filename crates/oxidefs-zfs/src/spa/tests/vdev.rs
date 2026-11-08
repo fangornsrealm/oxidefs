@@ -16,6 +16,7 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -208,6 +209,7 @@ pub(super) fn vdev_add_refuses_in_use_and_duplicate() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -247,6 +249,7 @@ pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -398,6 +401,7 @@ pub(super) fn vdev_detach_mirror_to_single() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -507,6 +511,7 @@ pub(super) fn vdev_detach_wider_mirror_keeps_the_top() {
             ("leg2".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -593,6 +598,7 @@ pub(super) fn vdev_detach_refuses_a_non_mirror_top_and_unknown_legs() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(
@@ -637,6 +643,7 @@ pub(super) fn vdev_remove_drops_the_added_top() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -717,6 +724,7 @@ pub(super) fn vdev_remove_renumbers_the_later_tops() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -815,6 +823,7 @@ pub(super) fn vdev_remove_refuses_the_data_top_and_unknown_paths() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(
@@ -859,6 +868,7 @@ pub(super) fn vdev_replace_single_disk_swaps_the_top() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -955,6 +965,7 @@ pub(super) fn vdev_replace_mirror_leg_keeps_the_top() {
             ("leg1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -1053,6 +1064,7 @@ pub(super) fn vdev_replace_refuses_unknown_and_in_use() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -1087,6 +1099,7 @@ pub(super) fn vdev_replace_refuses_unknown_and_in_use() {
         "other",
         vec![("other0".to_string(), VdevKind::Disk, dev2.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(
@@ -1112,11 +1125,13 @@ pub(super) fn vdev_split_makes_two_independent_pools() {
             ("leg1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
     spa.sync(&FixedTime(T1)).unwrap();
     let used_before = spa.used_space();
+    let guid_before = spa.guid; // the original pool's guid (a random draw — Component 4)
 
     // Split the mirror into two pools: "tank" keeps leg0; "tank2" gets
     // leg1 (a fresh guid derived from its name, as `create` does).
@@ -1139,11 +1154,7 @@ pub(super) fn vdev_split_makes_two_independent_pools() {
         "leg0 is the survivor"
     );
     assert_eq!(spa.name, "tank");
-    assert_eq!(
-        spa.guid,
-        guid_from_seed("tank", 0),
-        "the original guid is unchanged"
-    );
+    assert_eq!(spa.guid, guid_before, "the original guid is unchanged");
 
     // The split leg's labels now carry the NEW pool's identity: the new
     // name, the new guid, and a single-disk tree.
@@ -1167,7 +1178,10 @@ pub(super) fn vdev_split_makes_two_independent_pools() {
     spa.export(false, &FixedTime(T0)).unwrap();
     let imported = Spa::import(vec![("leg0".to_string(), dev0, PSIZE)]).unwrap();
     assert_eq!(imported.name, "tank");
-    assert_eq!(imported.guid, guid_from_seed("tank", 0));
+    assert_eq!(
+        imported.guid, guid_before,
+        "the random guid round-trips the labels"
+    );
     assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
     assert_eq!(
         imported.vdevs[1].path.as_deref(),
@@ -1212,6 +1226,7 @@ pub(super) fn vdev_split_refuses_non_two_leg() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(
@@ -1232,6 +1247,7 @@ pub(super) fn vdev_split_refuses_non_two_leg() {
             ("leg1".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(
@@ -1256,6 +1272,7 @@ pub(super) fn vdev_attach_refuses_a_non_leaf_target() {
             ("tank1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -1278,6 +1295,7 @@ pub(super) fn vdev_attach_refuses_in_use_and_duplicate() {
         "tank",
         vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -1298,6 +1316,7 @@ pub(super) fn vdev_attach_refuses_in_use_and_duplicate() {
         "other",
         vec![("other0".to_string(), VdevKind::Disk, dev2.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     let err = spa

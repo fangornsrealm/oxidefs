@@ -345,6 +345,15 @@ impl Spa {
             self.vdevs[i].guid_sum = sum;
         }
 
+        // The removed top's space leaves the pool (C `zpool remove` →
+        // `vdev_free`: the vdev's metaslabs are freed — the space is neither
+        // allocatable nor counted as free). Drop it from the space allocator
+        // **before** the commit sync: the sync must not still see the top's
+        // group (it would materialize the top's `metaslab_array` / space maps
+        // as fresh MOS objects on the removal's own sync), and the pool's free
+        // space must stop counting the freed device.
+        self.dsl.remove_space_group(top_id.get() - 1);
+
         // Re-open the surviving vdevs — idempotent (C re-runs `vdev_open`
         // on a topology change).
         for i in (1..self.vdevs.len()).rev() {

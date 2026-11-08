@@ -45,6 +45,14 @@ anyhow = "1"
 thiserror = "1"
 log = "0.4"
 env_logger = "0.11"
+# Kernel-safe entropy source (Component 4 — salt/GUID RNG sources). Wraps the
+# OS entropy primitive (`/dev/urandom` via the `getrandom(2)` syscall on
+# Linux) so the pool's `checksum_salt` / pool+vdev GUIDs / per-dataset
+# `ds_guid` / ZAP `mz_salt` are drawn from real, non-reproducible entropy,
+# matching C's `random_get_pseudo_bytes` (this fork reads `/dev/urandom`).
+# `no_std`-safe (a pure syscall wrapper); `oxidefs-kernel` uses it only in the
+# userspace build and stubs it in the `no_std`/in-kernel build.
+getrandom = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 # no_std-compatible checksum / compression backends (Layer 1 optional tasks,

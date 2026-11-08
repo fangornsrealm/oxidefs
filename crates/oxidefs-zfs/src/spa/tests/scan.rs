@@ -123,6 +123,7 @@ pub(super) fn cancel_scan_mid_sweep_leaves_pool_intact() {
         "tank",
         vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -151,6 +152,7 @@ pub(super) fn scrub_pause_resume_and_error_cases() {
         "tank",
         vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();

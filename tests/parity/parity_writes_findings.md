@@ -237,6 +237,16 @@ oracle must keep masking guids), not a functional break. **Residual risk:** if
 OX ever *recreates* (not imports) a C pool, the FNV guids/guid_sums diverge
 from C's random originals — a create-parity question, not the import wedge.
 
+**RESOLVED (2026-11-08, Component 4 — `BINARY_PARITY_PLAN.md` §1.15).** The
+FNV stand-in is gone: `guid_from_seed` was replaced by per-run random draws
+via the `EntropySource` trait (`oxidefs-kernel/src/random.rs`; userspace
+`StdEntropy` over `/dev/urandom`, matching C `random_get_pseudo_bytes`; the
+deterministic `SplitMixEntropy` remains only as the documented test-fixture /
+no_std placeholder). The "residual risk" (recreate-parity divergence) is
+closed: OX create now emits the same *class* of guid C does, and the oracle's
+guid masking (`label_compare.py` `CONFIG_MASKS_TOP`) continues to hold —
+gate-3 verified PASS post-change (all 4 labels equal modulo masks).
+
 ---
 
 ---

@@ -20,7 +20,13 @@
 //! All engine operations take an explicit [`Txg`] (the CLIs use
 //! [`Txg::MINIMUM`]) and a fixed current time ([`FIXED_NOW`]) so that
 //! on-disk state — and therefore crash-replay behavior — is
-//! reproducible across runs.
+//! reproducible across runs. The create-time identifiers (the pool /
+//! top / leg GUIDs, the dataset `ds_guid` / `ds_fsid_guid`, the ZAP
+//! `mz_salt`s and the pool-dir `checksum_salt`) are the sanctioned
+//! exception: like C (`random_get_pseudo_bytes` → `/dev/urandom`), they
+//! are drawn from OS entropy at create time, so their specific bytes are
+//! volatile across runs — their **shape** (non-zero / odd / distinct /
+//! 32-byte) is what the parity oracle pins (Component 4).
 
 use std::collections::BTreeMap;
 use std::ffi::CString;

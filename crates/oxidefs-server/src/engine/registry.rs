@@ -3,6 +3,8 @@
 
 use super::*;
 
+use oxidefs_kernel::{entropy_arc, StdEntropy};
+
 impl Pool {
     /// Create a new pool on a fresh vdev file under `root`
     /// (C `zpool create`): pre-size the file to `size`, create the
@@ -58,7 +60,18 @@ impl Pool {
             .map_err(map_io)?;
         let io = FileBlockIo::open(&vdev, BLOCK_SIZE).map_err(map_io)?;
         let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        let pool = DslPool::create(name, size, ArcCache::new(ARC_TARGET), exec, txg)?;
+        // The root dataset's `ds_guid` / `ds_fsid_guid`, the ZAP `mz_salt`
+        // and the pool-dir `checksum_salt` are real random draws (C
+        // `random_get_pseudo_bytes` → `/dev/urandom`) — the `StdEntropy`
+        // backend (Component 4).
+        let pool = DslPool::create(
+            name,
+            size,
+            ArcCache::new(ARC_TARGET),
+            exec,
+            entropy_arc(StdEntropy),
+            txg,
+        )?;
         let name = pool.name().to_string();
         reg.pools.insert(
             name.clone(),

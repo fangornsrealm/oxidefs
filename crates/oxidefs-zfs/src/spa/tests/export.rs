@@ -11,6 +11,7 @@ pub(super) fn export_closes_and_blocks_ops() {
         "exp",
         vec![("exp".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -32,6 +33,7 @@ pub(super) fn destroy_clears_labels() {
         "dst",
         vec![("dst".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -61,6 +63,7 @@ pub(super) fn destroy_refuses_without_force_and_reclaims_with_force() {
         "dstds",
         vec![("dstds".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -96,6 +99,7 @@ pub(super) fn export_marks_labels_exported_and_refuses_reexport() {
         "exp2",
         vec![("exp2".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -134,6 +138,7 @@ pub(super) fn export_import_round_trip_after_reopen() {
         "rt",
         vec![("rt".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     // `spa_export_pool` re-opens the pool before exporting it.
@@ -160,6 +165,7 @@ pub(super) fn export_flushes_unsynced_datasets() {
         "flush",
         vec![("flush".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 

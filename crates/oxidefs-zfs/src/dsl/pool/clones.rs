@@ -82,7 +82,7 @@ impl DslPool {
                     txg,
                     &self.exec,
                 )?;
-                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE), txg, &self.arc, &self.exec)?;
+                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)), txg, &self.arc, &self.exec)?;
                 next_clones_zap = z;
             }
             if clones_zap == 0 {
@@ -96,7 +96,7 @@ impl DslPool {
                     txg,
                     &self.exec,
                 )?;
-                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE), txg, &self.arc, &self.exec)?;
+                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)), txg, &self.arc, &self.exec)?;
                 clones_zap = z;
             }
             self.sb = mos.close();
@@ -484,7 +484,7 @@ impl DslPool {
         let guid = self.next_guid();
         // C `dsl_dataset.c:1202-1204`: the clone's `ds_fsid_guid` / `ds_guid`
         // are independent (O4 D3) — same derivation as a head's.
-        let fsid = fsid_from_guid(guid);
+        let fsid = draw_fsid(&self.entropy, guid);
 
         // Claim seven object ids and lay down the seven objects (child before
         // parent, crash-consistent), exactly as `create_dataset_new` does —
@@ -525,7 +525,7 @@ impl DslPool {
                 mos.write(
                     zobj,
                     0,
-                    zap_block0(MOS_BLOCKSIZE),
+                    zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
                     txg,
                     &self.arc,
                     &self.exec,
@@ -543,7 +543,7 @@ impl DslPool {
             mos.write(
                 deadlist,
                 0,
-                zap_block0(MOS_BLOCKSIZE),
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
                 txg,
                 &self.arc,
                 &self.exec,

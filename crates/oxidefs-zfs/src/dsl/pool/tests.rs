@@ -60,7 +60,18 @@ pub(super) fn create_dataset_builds_the_tree() {
     pool.create_dataset("a/b", TXG).expect("a/b");
     pool.create_dataset("a/b/c", TXG).expect("a/b/c");
     assert_eq!(pool.datasets().len(), 4);
-    assert_eq!(pool.dataset_by_name("tank/a").expect("a").ds.ds_guid, 2);
+    // The dataset's `ds_guid` is a random draw (C `random_get_pseudo_bytes`
+    // `dsl_dataset.c:1204`): non-zero, distinct from the root's, and its
+    // `ds_fsid_guid` never equals it (the oracle masks the values, so shape
+    // is what the pins check — Component 4).
+    let root = pool.dataset_by_name("tank").expect("tank");
+    let a = pool.dataset_by_name("tank/a").expect("a");
+    assert_ne!(a.ds.ds_guid, 0, "the guid is set");
+    assert_ne!(
+        a.ds.ds_guid, root.ds.ds_guid,
+        "distinct from the root's guid"
+    );
+    assert_ne!(a.ds.ds_fsid_guid, a.ds.ds_guid, "the fsid != guid");
     assert_eq!(
         pool.dataset_by_name("tank/a/b/c")
             .expect("c")

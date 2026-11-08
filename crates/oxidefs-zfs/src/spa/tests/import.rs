@@ -11,6 +11,7 @@ pub(super) fn import_then_create_keeps_the_mos_root_in_place() {
         "k4",
         vec![("k40".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     let root_before = root_bp(spa.uberblock.as_ref().unwrap());
@@ -56,6 +57,7 @@ pub(super) fn import_continues_the_txg_counter_from_the_loaded_uberblock() {
         "txgseed",
         vec![("txgseed0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.txg.lock().open();
@@ -97,6 +99,7 @@ pub(super) fn import_rejects_bad_guid_sum() {
         "badsum",
         vec![("badsum".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -126,6 +129,7 @@ pub(super) fn file_pool_survives_reopen() {
             "persist",
             vec![(path_str.clone(), VdevKind::File, dev.clone(), PSIZE)],
             &FixedTime(T0),
+            entropy(),
         )
         .unwrap();
         spa.txg.lock().open(); // rotate to txg 2
@@ -359,12 +363,14 @@ pub(super) fn tryimport_finds_and_dedupes_candidates() {
         "alpha",
         vec![("a".to_string(), VdevKind::Disk, a.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     Spa::create(
         "beta",
         vec![("b".to_string(), VdevKind::Disk, b.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     // A mirror: both legs report the same pool.
@@ -375,6 +381,7 @@ pub(super) fn tryimport_finds_and_dedupes_candidates() {
             ("m2".to_string(), VdevKind::Disk, m2.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -416,6 +423,7 @@ pub(super) fn import_opts_gates_active_state_and_guid() {
         "gate",
         vec![("gate".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     let guid = spa.guid;
@@ -448,6 +456,7 @@ pub(super) fn import_opts_renames_the_namespace_name() {
         "tank",
         vec![("tank".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -484,6 +493,7 @@ pub(super) fn destroyed_labels_are_never_importable() {
         "gone",
         vec![("gone".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -534,6 +544,7 @@ pub(super) fn import_selects_the_best_uberblock_across_leaves() {
             ("dualedge1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.txg.lock().open();
@@ -586,6 +597,7 @@ pub(super) fn import_ignores_unknown_feature_tables() {
         "featgate",
         vec![("featgate0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -655,6 +667,7 @@ pub(super) fn import_ignores_a_higher_label_version() {
         "vergate",
         vec![("vergate0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.export(false, &FixedTime(T0)).unwrap();
@@ -710,6 +723,7 @@ fn multitop_fixture() -> (
             ("mt1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.vdev_add(

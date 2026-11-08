@@ -98,6 +98,7 @@ pub(super) fn close_and_open_roundtrip_preserves_state() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");
@@ -137,6 +138,7 @@ pub(super) fn open_rejects_a_wrong_pool_name() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");
@@ -161,6 +163,7 @@ pub(super) fn inconsistent_dataset_is_swept_on_open() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");
@@ -201,6 +204,7 @@ pub(super) fn inconsistent_dataset_with_resume_state_is_kept_on_open() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");

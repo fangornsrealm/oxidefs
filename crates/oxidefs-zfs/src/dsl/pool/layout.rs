@@ -3,11 +3,10 @@
 
 use super::*;
 
+use oxidefs_kernel::{EntropyError, EntropySource, SplitMixEntropy};
+
 /// The name ZAP's object in MOS (C `dp_names`).
 pub(super) const NAME_ZAP_OBJ: u64 = 1;
-
-/// The name ZAP's hash salt (non-zero; fixed so pools interoperate).
-pub(super) const NAME_ZAP_SALT: u64 = 0x603d95c6a909b2e5;
 
 /// The MOS block size (C `SPA_OLD_MAXBLOCKSIZE`).
 pub(super) const MOS_BLOCKSIZE: u64 = 4096;
@@ -130,29 +129,52 @@ pub(super) fn dsl_dir_bonus(
 /// `dsl_dataset.c:1202-1204` assigns the two independently).
 pub(super) const UNIQUE_MASK: u64 = (1u64 << 56) - 1;
 
-/// The dataset's `ds_fsid_guid` (C `unique_create()` at create, dsl_dataset.c:1202):
-/// a 56-bit value distinct from the immutable `ds_guid`. C draws the two from
-/// independent random sources; OX derives the fsid deterministically (a
-/// splitmix64 mix of the guid masked to 56 bits — a bijection per input, so the
-/// pair is stable across re-creates) and re-seeds until it differs from the
-/// guid (guaranteeing the `ds_fsid_guid != ds_guid` shape C produces).
-#[must_use]
-pub(super) fn fsid_from_guid(guid: u64) -> u64 {
-    const RESEED: u64 = 0x9e37_79b9_7f4a_7c15; // the splitmix64 golden increment
-    let mut seed = guid;
+/// One non-zero 64-bit random draw (C `random_get_pseudo_bytes(&x, 8)` /
+/// `spa_generate_guid`), with a no-panics fallback for the (effectively dead)
+/// entropy-error path: a deterministic SplitMix64 draw over a fixed seed.
+/// `getrandom` is infallible on Linux, so the fallback is a safety net, not a
+/// source (the no-panics kernel invariant).
+pub(super) fn draw_guid(entropy: &Arc<dyn EntropySource>) -> u64 {
     loop {
-        let mut v = seed;
-        v ^= v >> 30;
-        v = v.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        v ^= v >> 27;
-        v = v.wrapping_mul(0x94d0_49bb_1331_11eb);
-        v ^= v >> 31;
-        let fsid = v & UNIQUE_MASK;
-        if fsid != guid {
-            return fsid;
+        let v = entropy
+            .u64()
+            .unwrap_or_else(|_| SplitMixEntropy::default().u64().unwrap_or(1));
+        if v != 0 {
+            return v;
         }
-        seed = seed.wrapping_add(RESEED);
     }
+}
+
+/// A 56-bit random value distinct from `guid` (C `unique_create()`,
+/// dsl_dataset.c:1202 — the `ds_fsid_guid`).
+pub(super) fn draw_fsid(entropy: &Arc<dyn EntropySource>, guid: u64) -> u64 {
+    loop {
+        let v = draw_guid(entropy) & UNIQUE_MASK;
+        if v != guid {
+            return v;
+        }
+    }
+}
+
+/// An odd, non-zero ZAP micro-header salt (C `mz_salt = (db ^ tx ^
+/// (obj << 1)) | 1`, zap_micro.c:846).
+pub(super) fn draw_zap_salt(entropy: &Arc<dyn EntropySource>) -> u64 {
+    draw_guid(entropy) | 1
+}
+
+/// `n` random bytes (C `random_get_pseudo_bytes(buf, n)`) — the pool-dir
+/// `checksum_salt` (32 bytes, `intlen = 1`).
+///
+/// # Errors
+///
+/// [`Error::Io`] / [`Error::NotSupported`] on an entropy draw failure.
+pub(super) fn draw_bytes(entropy: &Arc<dyn EntropySource>, n: usize) -> OxideResult<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    entropy.fill(&mut buf).map_err(|e| match e {
+        EntropyError::Io => Error::Io,
+        EntropyError::Unavailable => Error::NotSupported,
+    })?;
+    Ok(buf)
 }
 
 /// The C `dsl_dataset_phys_t` bonus bytes (K2a Step 2): the owning dir, the
@@ -202,10 +224,11 @@ pub(super) fn dsl_dataset_bonus(
     .to_bytes()
 }
 
-/// A ZAP's block 0: a fresh (entry-less) micro header padded to `blocksize`
-/// (C `mzap_create_impl` — the inline entries follow the 64-byte header).
-pub(super) fn zap_block0(blocksize: u64) -> Vec<u8> {
-    let header = MzapHeader::micro(NAME_ZAP_SALT, 0).to_bytes();
+/// A ZAP's block 0: a fresh (entry-less) micro header (with salt `salt`)
+/// padded to `blocksize` (C `mzap_create_impl` — the inline entries follow
+/// the 64-byte header).
+pub(super) fn zap_block0(blocksize: u64, salt: u64) -> Vec<u8> {
+    let header = MzapHeader::micro(salt, 0).to_bytes();
     let mut block = vec![0u8; blocksize as usize];
     block[..header.len()].copy_from_slice(&header);
     block
@@ -241,28 +264,6 @@ pub(super) fn zap_map_key(zapobj: u64) -> [u8; 8] {
 /// carries its refcount (B1, 99.08; C `spa_feature_decr` →
 /// `feature_do_action` reads / writes exactly this key).
 pub(super) const EMPTY_BPOBJ_GUID: &[u8] = b"com.delphix:empty_bpobj";
-
-/// The pool's checksum salt (C `spa_ld_get_props` / the `zap_add` at
-/// spa.c:10593 — 32 random bytes, `intlen = 1` / `numints = 32`). C's value
-/// is random (`random_get_pseudo_bytes`), so its bytes are volatile; a
-/// deterministic FNV-1a over the pool name (seeded, expanded to 32 bytes) keeps
-/// ours stable across re-creates while matching the required shape.
-#[must_use]
-pub(super) fn checksum_salt(name: &str) -> [u8; 32] {
-    const FNV_PRIME: u64 = 0x1_000_0000_01b3;
-    const FNV_OFFSET: u64 = 0xcbf_29ce4_8422_2325;
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let mut h = FNV_OFFSET ^ ((i / 8) as u64);
-        h = h.wrapping_mul(FNV_PRIME);
-        for b in name.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        *slot = (h >> (8 * (i % 8))) as u8;
-    }
-    out
-}
 
 /// A crrd `rrd_t` table (C `zfs_crrd.h`): 515 little-endian u64 —
 /// `head, tail, length` + 256 × `{rrdd_time, rrdd_txg}`.

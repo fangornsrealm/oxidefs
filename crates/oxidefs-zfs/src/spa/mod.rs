@@ -79,6 +79,7 @@ use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
 use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_kernel::sync::{Arc, Mutex};
 use oxidefs_kernel::time::TimeSource;
+use oxidefs_kernel::EntropySource;
 use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;

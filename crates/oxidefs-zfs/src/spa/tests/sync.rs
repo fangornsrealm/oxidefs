@@ -11,6 +11,7 @@ pub(super) fn sync_retains_the_mos_rootbp() {
         "k8a-sync",
         vec![("k8a-sync0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     let before = spa.uberblock.as_ref().unwrap().ub_rootbp;
@@ -38,6 +39,7 @@ pub(super) fn freeze_stops_the_pool_and_is_idempotent() {
         "frozen",
         vec![("frozen0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     assert_eq!(spa.state, SpaState::Open);
@@ -86,6 +88,7 @@ pub(super) fn two_syncs_under_one_import_take_distinct_txgs() {
         "dualsync",
         vec![("dualsync0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     drop(spa);
@@ -127,6 +130,7 @@ pub(super) fn sync_writes_current_txg() {
         "synctank",
         vec![("sync".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -157,6 +161,7 @@ pub(super) fn sync_with_active_scan_advances_and_finishes() {
         "tank",
         vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -195,6 +200,7 @@ pub(super) fn sync_without_scan_is_noop() {
         "tank",
         vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();

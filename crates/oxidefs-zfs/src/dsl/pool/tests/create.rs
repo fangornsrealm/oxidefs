@@ -17,6 +17,7 @@ pub(super) fn create_with_config_lays_down_the_c_object_graph() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");
@@ -267,13 +268,17 @@ pub(super) fn parity_o1_d1_pool_dir_salt_and_crrd() {
     while let Some(attr) = cursor.next() {
         entries.insert(attr.name.clone(), attr.value_bytes.clone());
     }
-    let want_salt = checksum_salt("tank").to_vec();
     let want_flat = txg_log_time_table(NOW, TXG.to_u64(), false);
     let want_months = txg_log_time_table(NOW, TXG.to_u64(), true);
+    // The pool-dir `checksum_salt` is 32 random bytes (C
+    // `random_get_pseudo_bytes`): the value is volatile (Component 4), so
+    // pin the shape only — a 32-byte entry.
     assert_eq!(
-        entries.get(b"org.illumos:checksum_salt" as &[u8]),
-        Some(&want_salt),
-        "the 32-byte org.illumos:checksum_salt"
+        entries
+            .get(b"org.illumos:checksum_salt" as &[u8])
+            .map(|b| b.len()),
+        Some(32),
+        "the org.illumos:checksum_salt entry is 32 bytes"
     );
     assert_eq!(
         entries.get(b"com.klarasystems:txg_log_time:minutes" as &[u8]),
@@ -478,6 +483,7 @@ pub(super) fn parity_o1_d2_config_sentinel_and_per_vdev_keys() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");
@@ -1015,6 +1021,7 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");
@@ -1076,6 +1083,7 @@ pub(super) fn create_installs_the_c_space_allocator() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");
@@ -1130,6 +1138,7 @@ pub(super) fn create_allocates_via_the_c_map() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");
@@ -1187,6 +1196,7 @@ pub(super) fn create_alloc_free_roundtrip_is_consistent() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");
@@ -1247,6 +1257,7 @@ pub(super) fn feature_stats_is_the_union_of_both_feature_zaps() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");
@@ -1281,6 +1292,7 @@ pub(super) fn assemble_mos_root_is_a_valid_objset_header() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");
@@ -1391,6 +1403,7 @@ pub(super) fn data_objset_is_a_valid_zfs_objset_and_wired() {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");

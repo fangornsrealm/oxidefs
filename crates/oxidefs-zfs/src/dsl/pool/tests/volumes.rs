@@ -102,6 +102,7 @@ pub(super) fn close_and_open_roundtrip_preserves_volume() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");

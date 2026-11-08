@@ -11,17 +11,25 @@ name = "oxidefs_kernel"
 path = "src/lib.rs"
 
 [features]
-default = ["linux"]
+default = ["linux", "random"]
 # OS backends (exactly one selected at build time)
 linux = []
 freebsd = []
 # `no_std` build for in-kernel use (requires a kernel-provided allocator)
 no_std = ["oxidefs-core/no_std", "dep:spin"]
+# Real entropy source (Component 4): pulls in the `getrandom` crate and
+# enables the userspace `StdEntropy` backend (C `random_get_pseudo_bytes`
+# → `/dev/urandom`). On by default (the userspace build); the `no_std` /
+# in-kernel build does **not** enable it and falls back to the always-
+# available deterministic `SplitMixEntropy` stub (a documented placeholder
+# for `get_random_bytes`).
+random = ["dep:getrandom"]
 
 [dependencies]
 oxidefs-core = { workspace = true }
 log = { workspace = true }
 spin = { version = "0.10", optional = true }
+getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }

@@ -283,6 +283,14 @@ mod tests {
         ArcCache::new(1 << 20)
     }
 
+    /// The tests' entropy source (Component 4): a deterministic
+    /// `SplitMixEntropy` fixture — the root dataset's `ds_guid` draw the
+    /// create path makes is reproducible (C draws it from
+    /// `random_get_pseudo_bytes`; the oracle masks the value).
+    fn entropy() -> oxidefs_kernel::sync::Arc<dyn oxidefs_kernel::EntropySource> {
+        oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::default())
+    }
+
     /// A fresh pool over a shared in-memory vdev (so close/reopen re-reads
     /// the same durable state).
     fn shared_pool() -> (DslPool, Arc<Mutex<Vec<u8>>>) {
@@ -292,6 +300,7 @@ mod tests {
             VDEV,
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+            entropy(),
             TXG,
         )
         .expect("create pool");

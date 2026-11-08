@@ -146,7 +146,7 @@ pub(super) fn clone_destroy_updates_origin_clone_bookkeeping_c_parity() {
         mos.write(
             l3x_next,
             0,
-            zap_block0(MOS_BLOCKSIZE),
+            zap_block0(MOS_BLOCKSIZE, 0x603d95c6a909b2e5),
             TXG,
             &pool.arc,
             &pool.exec,
@@ -165,7 +165,7 @@ pub(super) fn clone_destroy_updates_origin_clone_bookkeeping_c_parity() {
         mos.write(
             l3x_clones,
             0,
-            zap_block0(MOS_BLOCKSIZE),
+            zap_block0(MOS_BLOCKSIZE, 0x603d95c6a909b2e5),
             TXG,
             &pool.arc,
             &pool.exec,
@@ -1581,7 +1581,7 @@ pub(super) fn c_origin_destroy_frees_the_head_errlog() {
             mos.write(
                 z,
                 0,
-                zap_block0(MOS_BLOCKSIZE),
+                zap_block0(MOS_BLOCKSIZE, 0x603d95c6a909b2e5),
                 TXG,
                 &pool1.arc,
                 &pool1.exec,

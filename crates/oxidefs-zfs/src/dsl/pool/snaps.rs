@@ -213,7 +213,7 @@ impl DslPool {
         let guid = self.next_guid();
         // C `dsl_dataset.c:1202-1204`: the snapshot's `ds_fsid_guid` /
         // `ds_guid` are independent (O4 D3) — same derivation as a head's.
-        let fsid = fsid_from_guid(guid);
+        let fsid = draw_fsid(&self.entropy, guid);
 
         // Capture the head's current record (the snapshot copies several of
         // its fields, and the shared-dir `dd` must stay byte-identical) +
@@ -261,7 +261,7 @@ impl DslPool {
             mos.write(
                 deadlist,
                 0,
-                zap_block0(MOS_BLOCKSIZE),
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
                 txg,
                 &self.arc,
                 &self.exec,

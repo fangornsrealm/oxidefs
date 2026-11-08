@@ -299,6 +299,7 @@ pub(super) fn dsl_crash_before_sync_replays_on_reset() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");
@@ -375,6 +376,7 @@ pub(super) fn dsl_sync_reclaims_lwb_and_remount_is_a_noop() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");

@@ -22,12 +22,13 @@ impl Spa {
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         nparity: u8,
         time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Spa> {
         let max = crate::vdev::raidz_math::VDEV_RAIDZ_MAXPARITY as u8;
         if nparity < 1 || nparity > max || leaves.len() < nparity as usize + 1 {
             return Err(Error::InvalidArgument);
         }
-        Self::create_impl(name, leaves, nparity, time)
+        Self::create_impl(name, leaves, nparity, time, entropy)
     }
 
     /// Create a new pool over `leaves` (each `(path, kind, device, psize)`).
@@ -49,8 +50,9 @@ impl Spa {
         name: &str,
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Spa> {
-        Self::create_impl(name, leaves, 0, time)
+        Self::create_impl(name, leaves, 0, time, entropy)
     }
 
     /// The shared create body. `parity == 0` is the mirror/single surface;
@@ -60,6 +62,7 @@ impl Spa {
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         parity: u8,
         time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Spa> {
         if name.is_empty() || leaves.is_empty() {
             return Err(Error::InvalidArgument);
@@ -73,7 +76,7 @@ impl Spa {
             }
         }
 
-        let pool_guid = guid_from_seed(name, 0);
+        let pool_guid = random_guid(&entropy);
         // The constants 1 and 2 always fit; the `let-else` form keeps the
         // conversion panic-free (a panic here would be a kernel oops).
         let Ok(top_id) = NonZeroU64::try_from(2) else {
@@ -96,7 +99,7 @@ impl Spa {
 
         if parity == 0 && leaves.len() == 1 {
             let (path, kind, dev, psize) = &leaves[0];
-            let mut leaf = new_leaf(*kind, path, guid_from_seed(path, vdevs.len() as u64))?;
+            let mut leaf = new_leaf(*kind, path, random_guid(&entropy))?;
             // Single-leaf pool: the leaf is its own vdev top.
             leaf.top = Some(top_id);
             leaf.parent = Some(root_id);
@@ -108,7 +111,7 @@ impl Spa {
             // The first `parity` legs are the parity columns, the rest data
             // (the legs keep the user's config order; the executor maps window
             // `0..parity` → parity, `parity..` → data).
-            let mut raidz = crate::vdev::raidz::raidz_new(None, guid_from_seed(name, 1))?;
+            let mut raidz = crate::vdev::raidz::raidz_new(None, random_guid(&entropy))?;
             raidz.nparity = parity;
             raidz.top = Some(top_id); // the raidz is its own top
             raidz.parent = Some(root_id);
@@ -117,7 +120,7 @@ impl Spa {
             psizes.push(0);
 
             for (path, kind, dev, psize) in &leaves {
-                let mut leaf = new_leaf(*kind, path, guid_from_seed(path, vdevs.len() as u64))?;
+                let mut leaf = new_leaf(*kind, path, random_guid(&entropy))?;
                 leaf.top = Some(top_id);
                 leaf.parent = Some(top_id);
                 vdevs.push(leaf);
@@ -140,7 +143,7 @@ impl Spa {
             vdevs[raidz_idx].children = children;
         } else {
             let mut mirror = Vdev::new_mirror()?;
-            mirror.guid = guid_from_seed(name, 1);
+            mirror.guid = random_guid(&entropy);
             mirror.top = Some(top_id); // the mirror is its own top
             mirror.parent = Some(root_id);
             vdevs.push(mirror);
@@ -148,7 +151,7 @@ impl Spa {
             psizes.push(0);
 
             for (path, kind, dev, psize) in &leaves {
-                let mut leaf = new_leaf(*kind, path, guid_from_seed(path, vdevs.len() as u64))?;
+                let mut leaf = new_leaf(*kind, path, random_guid(&entropy))?;
                 leaf.top = Some(top_id);
                 leaf.parent = Some(top_id);
                 vdevs.push(leaf);
@@ -341,6 +344,7 @@ impl Spa {
             now,
             ArcCache::new(arc_target),
             dsl_executor(top_idx, &vdevs, legs),
+            Arc::clone(&entropy),
             Txg::from_u64(txg_number),
         )?;
 
@@ -475,5 +479,18 @@ impl Spa {
             dsl,
             scan: None,
         })
+    }
+}
+
+/// A non-zero 64-bit random draw (C `spa_generate_guid`: 8 random bytes,
+/// `random_get_pseudo_bytes`, retry while zero — the pool / top / leaf
+/// guids). The fallback keeps the (effectively dead) entropy-error path
+/// panic-free (the no-panics kernel invariant).
+fn random_guid(entropy: &Arc<dyn EntropySource>) -> u64 {
+    loop {
+        let v = entropy.u64().unwrap_or(1);
+        if v != 0 {
+            return v;
+        }
     }
 }

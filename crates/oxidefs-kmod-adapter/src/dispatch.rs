@@ -698,7 +698,17 @@ mod tests {
         fn create_pool(&self, name: &str, vdev_spec: &Nvlist, txg: Txg) -> OxideResult<DslPool> {
             let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
             let exec = self.make_executor(name, vdev_size)?;
-            DslPool::create(name, vdev_size, ArcCache::new(1 << 20), exec, txg)
+            // The tests' entropy source (Component 4): the deterministic
+            // `SplitMixEntropy` fixture (C draws from `random_get_pseudo_bytes`;
+            // the oracle masks the values).
+            DslPool::create(
+                name,
+                vdev_size,
+                ArcCache::new(1 << 20),
+                exec,
+                oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::default()),
+                txg,
+            )
         }
 
         fn open_pool(&self, name: &str, _vdev_spec: &Nvlist, txg: Txg) -> OxideResult<DslPool> {

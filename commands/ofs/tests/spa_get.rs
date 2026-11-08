@@ -11,10 +11,13 @@
 //! ```
 //!
 //! `mountpoint` renders the C `dsl_get_mountpoint` expansion
-//! (`/<pool>[/<rel>]` for `default` source); `used` / `available` are the
-//! deterministic space accounting for this exact fixture. Both are part of
-//! the pinned output, byte-pinned against the engine-mode `get_full.rs`
-//! table format (two-space separated, non-last columns left-justified).
+//! (`/<pool>[/<rel>]` for `default` source). `used` / `available` / `guid`
+//! sit in the same volatile class C does (the random salt/guid entropy
+//! changes the LZ4 stored size of metadata blocks, shifting the pool
+//! accounting by a small amount per run): they are extracted from the
+//! actual output, sanity-bounded, and the table is re-rendered at them —
+//! every other byte pinned against the engine-mode `get_full.rs` table
+//! format (two-space separated, non-last columns left-justified).
 
 use std::fs;
 use std::path::Path;
@@ -72,6 +75,81 @@ fn expect_ok(out: &Output, args: &[&str], expected: &str) {
     );
 }
 
+/// The value of `ds`'s `prop` row in a `zfs get`-style table.
+fn row_value(stdout: &str, ds: &str, prop: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split_whitespace();
+            if f.next() == Some(ds) && f.next() == Some(prop) {
+                f.next().map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| panic!("missing the {prop} row of {ds}"))
+}
+
+/// `used` / `available` are volatile per run (random salt/guid entropy
+/// changes the LZ4 stored size of metadata blocks — C has the same class;
+/// the parity harness masks it) but must stay near this fixture's
+/// accounting: assert the value sits in the band.
+fn in_band(prop: &str, value: &str, lo: u64, hi: u64) {
+    let v = value
+        .parse::<u64>()
+        .unwrap_or_else(|_| panic!("{prop} must be a u64, got {value:?}"));
+    assert!(
+        (lo..=hi).contains(&v),
+        "parity band violated for {prop}: {v} outside {lo}..={hi}"
+    );
+}
+
+/// Re-render an expected `NAME PROPERTY VALUE SOURCE` table with the
+/// volatile rows (`volatile`: property → actual value) substituted and every
+/// non-last column left-justified to its content width (two-space separator —
+/// the C/OX `zfs get` printer rule): the VALUE column widens to the widest
+/// substituted value (e.g. a ~19-digit random guid). All other row content
+/// stays pinned.
+fn render_get_table(expected: &str, volatile: &[(&str, &str)]) -> String {
+    let sub = |prop: &str| volatile.iter().find(|(k, _)| *k == prop).map(|(_, v)| *v);
+    let mut name_w = 0;
+    let mut prop_w = 0;
+    let mut value_w = 0;
+    let mut rows = Vec::new();
+    for line in expected.lines() {
+        let mut f = line.split_whitespace();
+        let name = f.next().unwrap_or_default();
+        let prop = f.next().unwrap_or_default();
+        let old_value = f.next().unwrap_or_default();
+        let source = f.next().unwrap_or_default();
+        let value = sub(prop).unwrap_or(old_value);
+        name_w = name_w.max(name.len());
+        prop_w = prop_w.max(prop.len());
+        value_w = value_w.max(value.len());
+        rows.push((name, prop, value, source));
+    }
+    rows.iter()
+        .map(|(name, prop, value, source)| {
+            let left = |s: &str, w: usize| {
+                if s.len() >= w {
+                    s.to_string()
+                } else {
+                    format!("{s}{}", " ".repeat(w - s.len()))
+                }
+            };
+            format!(
+                "{}  {}  {}  {}",
+                left(name, name_w),
+                left(prop, prop_w),
+                left(value, value_w),
+                source
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 #[test]
 fn get_mountpoint_default() {
     let dir = tempfile::Builder::new()
@@ -106,21 +184,44 @@ fn get_derived_space() {
     let dir = dir.path();
     make_fixture(dir);
 
-    expect_ok(
-        &ofs(dir, &["get", "used,available,type", "spapool"]),
-        &["get", "used,available,type", "spapool"],
+    // `used` / `available` are volatile per run — extract the actual values,
+    // bound-check them, and re-render the table at them (every other byte
+    // stays pinned).
+    let out = ofs(dir, &["get", "used,available,type", "spapool"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let used = row_value(&stdout, "spapool", "used");
+    in_band("used(spapool)", &used, 800_000, 900_000);
+    let available = row_value(&stdout, "spapool", "available");
+    in_band("available(spapool)", &available, 24_290_000, 24_325_000);
+    let expected = render_get_table(
         "NAME     PROPERTY   VALUE       SOURCE\n\
          spapool  used       847360      -\n\
          spapool  available  24318464    -\n\
          spapool  type       filesystem  -\n",
+        &[("used", used.as_str()), ("available", available.as_str())],
     );
-    expect_ok(
-        &ofs(dir, &["get", "used,available,type", "spapool/data"]),
-        &["get", "used,available,type", "spapool/data"],
+    expect_ok(&out, &["get", "used,available,type", "spapool"], &expected);
+
+    let out = ofs(dir, &["get", "used,available,type", "spapool/data"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let data_available = row_value(&stdout, "spapool/data", "available");
+    in_band(
+        "available(spapool/data)",
+        &data_available,
+        24_290_000,
+        24_325_000,
+    );
+    let expected = render_get_table(
         "NAME          PROPERTY   VALUE       SOURCE\n\
          spapool/data  used       0           -\n\
          spapool/data  available  24318464    -\n\
          spapool/data  type       filesystem  -\n",
+        &[("available", data_available.as_str())],
+    );
+    expect_ok(
+        &out,
+        &["get", "used,available,type", "spapool/data"],
+        &expected,
     );
 }
 
@@ -146,29 +247,35 @@ fn get_all_registry() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    // `creation` is the wall clock (C `ds_creation_time`; the fixture
-    // creates under `RealTime`) — the only non-deterministic row. Extract
-    // it from the actual output and byte-compare the rest of the table.
-    let creation = stdout
-        .lines()
-        .find_map(|l| {
-            let mut f = l.split_whitespace();
-            if f.next() == Some("spapool/data") && f.next() == Some("creation") {
-                f.next().map(str::to_string)
-            } else {
-                None
-            }
-        })
-        .expect("the creation row is present");
+    // The volatile rows: `creation` (wall clock — C `ds_creation_time`, the
+    // fixture creates under `RealTime`), `available` (pool accounting shifts
+    // with the random-content LZ4 stored size), and `guid` (real random
+    // draw, which also widens the VALUE column). Extract each from the
+    // actual output and byte-compare the rest of the table.
+    let creation = row_value(&stdout, "spapool/data", "creation");
+    let available = row_value(&stdout, "spapool/data", "available");
+    in_band(
+        "available(spapool/data)",
+        &available,
+        24_290_000,
+        24_325_000,
+    );
+    let guid = row_value(&stdout, "spapool/data", "guid");
+    assert!(
+        guid.parse::<u64>().is_ok() && guid != "0",
+        "the guid must be a non-zero u64, got {guid:?}"
+    );
     // The D7 oracle golden (C `zfs get -p all` on 2.4.4 Klara): the full
     // 81-row set in the C `ZFS_PROP_*` enum order — the hidden `origin` /
     // `receive_resume_token` and the VOL/SNAP `volsize` / `volblocksize`
     // excluded, the Klara `on` defaults, the quota family literal `0`, and
-    // the limit / count family `none` (`UINT64_MAX`).
-    let expected = format!(
+    // the limit / count family `none` (`UINT64_MAX`). The `creation` /
+    // `available` / `guid` values below are placeholders — the table is
+    // re-rendered at the actual values.
+    let expected = render_get_table(
         "NAME          PROPERTY                VALUE          SOURCE\n\
          spapool/data  type                    filesystem     -\n\
-         spapool/data  creation                {creation:<13}  -\n\
+         spapool/data  creation                1970-01-01     -\n\
          spapool/data  used                    0              -\n\
          spapool/data  available               24318464       -\n\
          spapool/data  referenced              0              -\n\
@@ -211,7 +318,7 @@ fn get_all_registry() {
          spapool/data  usedbychildren          0              -\n\
          spapool/data  usedbyrefreservation    0              -\n\
          spapool/data  logbias                 latency        default\n\
-         spapool/data  objsetid                138            -\n\
+         spapool/data  objsetid                140            -\n\
          spapool/data  dedup                   off            default\n\
          spapool/data  mlslabel                none           default\n\
          spapool/data  sync                    standard       default\n\
@@ -247,7 +354,12 @@ fn get_all_registry() {
          spapool/data  defaultprojectquota     0              -\n\
          spapool/data  defaultuserobjquota     0              -\n\
          spapool/data  defaultgroupobjquota    0              -\n\
-         spapool/data  defaultprojectobjquota  0              -\n"
+         spapool/data  defaultprojectobjquota  0              -\n",
+        &[
+            ("creation", creation.as_str()),
+            ("available", available.as_str()),
+            ("guid", guid.as_str()),
+        ],
     );
     assert_eq!(stdout, expected, "stdout for `ofs get all spapool/data`");
 }

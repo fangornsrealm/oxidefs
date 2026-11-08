@@ -39,6 +39,7 @@ use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_kernel::sync::Arc;
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::FileBlockIo;
+use oxidefs_kernel::{entropy_arc, StdEntropy};
 use oxidefs_nvpair::Nvlist;
 use oxidefs_zfs::dsl::{DslDataset, POOL_SCAN_SCRUB};
 use oxidefs_zfs::io::ZioError;
@@ -440,10 +441,13 @@ impl SpaPool {
             leaves.push((path.display().to_string(), kind, dev, psize));
         }
 
+        // The pool / top / leg GUIDs and the pool-dir `checksum_salt` are
+        // real random draws (C `spa_generate_guid` / `random_get_pseudo_bytes`
+        // → `/dev/urandom`) — the `StdEntropy` backend (Component 4).
         let spa = if parity > 0 {
-            Spa::create_raidz(name, leaves, parity, &RealTime)?
+            Spa::create_raidz(name, leaves, parity, &RealTime, entropy_arc(StdEntropy))?
         } else {
-            Spa::create(name, leaves, &RealTime)?
+            Spa::create(name, leaves, &RealTime, entropy_arc(StdEntropy))?
         };
         let name = spa.name.clone();
 

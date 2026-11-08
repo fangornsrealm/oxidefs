@@ -9,6 +9,19 @@ pub(super) fn dev_arc(io: impl BlockIo + 'static) -> Arc<dyn BlockIo> {
     Arc::from_concrete(Arc::new(io))
 }
 
+/// The tests' entropy source (Component 4): a deterministic
+/// `SplitMixEntropy` fixture with a per-instance seed — the pool / top /
+/// leg GUID draws the create path makes are reproducible across runs (C
+/// draws them from `random_get_pseudo_bytes`; the oracle masks the values,
+/// so shape is what the pins check), and two pools in one test get
+/// distinct streams (no GUID collisions).
+pub(super) fn entropy() -> oxidefs_kernel::sync::Arc<dyn oxidefs_kernel::EntropySource> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = 0x853c_49e6_748f_ea9b + NEXT.fetch_add(1, Ordering::Relaxed);
+    oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::with_seed(seed))
+}
+
 /// An in-memory [`BlockIo`] backed by a byte vector (a full device).
 ///
 /// The buffer is shared-ownership so a `crate::io::zio::MockExecutor`
@@ -132,6 +145,7 @@ pub(super) fn fresh_mirror() -> (Spa, Arc<MemDevice>, Arc<MemDevice>) {
             ),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     (spa, l0, l1)

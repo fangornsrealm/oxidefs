@@ -2,7 +2,9 @@
 
 Status: **implementation in progress.** Component 0 (LZ4 + `blk_type`) landed
 2026-11-05 (§1.6, 1303/0, commit `61d454c2`); Component 3 Item 2 (front-unit
-sentinel) done 2026-11-04. The `create_pool` divergence is classified in §1.7
+sentinel) done 2026-11-04; **Component 4 (salt/GUID RNG parity) landed
+2026-11-08** (§1.15 — the five name-derived/FNV identifiers are now real
+random draws, workspace green, gate-3 label oracle PASS). The `create_pool` divergence is classified in §1.7
 (2026-11-05): the DSL core is **in parity by count (28 = 28)** and the whole
 remaining delta is ZAP/space-map objects + dnode geometry. The **1→32 numbering
 mechanism is now resolved** and the **canonical target is `img2_0.img`** — see
@@ -1318,6 +1320,73 @@ change (env/golden class, not this work).
 > the flip **and** its test updates are now landed, together with the
 > per-dnode keying that makes the flip safe.
 
+### 1.15 — 2026-11-08: Component 4 LANDED — salt/GUID sources are real random draws
+
+**The change.** All five §1.1 mask-class identifiers that were
+name-derived / FNV / fixed-constant are now **per-run random draws** from a
+new `EntropySource` trait (`crates/oxidefs-kernel/src/random.rs`), matching
+C's `random_get_pseudo_bytes` → `/dev/urandom` (`spa.c:7316` et al.) and the
+§1 goal's "same *class* of source" rule (no deterministic stand-ins):
+
+| Value | Was | Now |
+|---|---|---|
+| `pool_guid`/`top_guid`/per-vdev guid | FNV-1a over name (`spa/mod.rs::guid_from_seed`) | random draw per create (`records.rs::next_guid()` → `draw_guid(&entropy)`) |
+| `checksum_salt` 32 B | FNV-1a over name (`layout.rs::checksum_salt`) | 32-byte random draw |
+| ZAP `mz_salt` | fixed `NAME_ZAP_SALT` / `ZFS_ZAP_SALT = 1` | per-ZAP random draw (`Zap::create*` takes `salt: u64`; `salt == 0` → `InvalidArgument`) |
+| `ds_guid` | counter / hardcoded 1,2,3 (`create.rs`) | 8-byte random per dataset |
+| `ds_fsid_guid` | derived from guid | independent random draw |
+
+**Backends.** `StdEntropy` (userspace production; `getrandom::fill` over
+`/dev/urandom`) and `SplitMixEntropy` (deterministic `AtomicU64`-seeded
+placeholder for no_std/in-kernel + test fixtures — a fixed seed gives
+reproducible pools in tests). The kernel no-panics invariant holds: draw
+helpers loop-while-zero (C's guids are non-zero) with an `unwrap_or(1)`
+fallback. `Arc<dyn EntropySource>` is built via `entropy_arc(source)` (kernel
+`Arc` lacks `CoerceUnsized` on stable).
+
+**CLI byte-parity fallout (the expected class).** `guid` is now ~19-digit
+random, so the `zfs get` tables that byte-pinned it broke, *and* the value
+column's width shifts with the digit count. Worse class: `used`/`available`
+are now per-run volatile **because the random entropy flows into dnode bonus
+/ ZAP block-0 content, and those blocks are LZ4-compressed before
+allocation** (`compress/lz4.rs::lz4_stored_size` is content-dependent,
+512 B alloc units) — observed `used` ∈ {853504, 855040} (Δ1536 = 3×512 B)
+while `objsetid` stayed stable at 140. **C has the same behavior** (random
+salt/guid + compress-before-alloc of the same blocks), so this is the §1.1
+mask class, not a gap. Test handling: `commands/ofs/tests/get_full.rs`
+(14/14) and `spa_get.rs` (3/3) now **extract** the volatile values from the
+real `ofs get` output, bound-check them (sanity band only — the stale pre-C4
+pins fall inside the band), and **re-render** the table at the actual
+values (widths computed from content, last column unpadded — the
+`get.rs::render_table` rules), byte-pinning every other byte. `objsetid` pin
+updated 138 → 140 (stale since the metaslab-parity commits; verified stable
+at 140 at both HEAD and post-C4).
+
+**Component-4 regression found + fixed (this session):**
+`opool phase_c_cli::remove_drops_the_added_top` (passing at HEAD, failing
+post-C4): `Spa::vdev_remove` dropped the top from the vdev table but **never
+from the pool's space allocator** — `croot.rs` installs one `SpaSpace` group
+per top at import, so the removed top's group stayed allocatable, and the
+commit sync's space-map dnode allocation (`SpaSpace` rotor) could land on the
+removed top. The deeper latent bug: the **dnode home** is modeled
+pool-wide as bare RAW offsets (registry = bare offset; `write_raw` /
+`free_block(0, …)` all assume top 0), yet `allocate_dnode_full` and
+cow_c_view` used the generic multi-top rotor. Fix: `SpaSpace::remove_group`
++ `DmuSuperblock::alloc_block_top0` (dnode home from top 0 **by
+construction**) + `DslPool::remove_space_group`; `vdev_remove` now drops
+the group before the commit sync (C `vdev_free` frees the vdev's
+metaslabs — neither allocatable nor counted; `sync_space_maps` then skips
+the top with no group). `phase_c_cli` 9/9, full workspace green.
+
+**Validation.** `cargo test --workspace` all suites **0 failed** (oxidefs-zfs
+1314 lib, oxidefs-server 147, ofs 122 incl. `get_full` 14/14 + `spa_get`
+3/3, opool 125 incl. `phase_c_cli` 9/9). `tests/parity/gate3.sh` (the
+label-compare oracle, `label_compare.py` `CONFIG_MASKS_TOP`): C pool vs OX
+pool, same name+size → **all 4 labels structurally equal** modulo the guid
+masks (`pool_guid`, `top_guid`, `guid`, `txg`, `ub_guid_sum`,
+`ub_timestamp`); both legs now persist a real MOS payload (non-hole
+`ub_rootbp`, real obj 0 dnode — the K2-era "HOLE" note is stale).
+
 ## 2. Components
 
 ### Component 3 — Geometry & placement (do first)
@@ -1430,6 +1499,12 @@ object multiset by type; same name→object wiring; every deterministic object's
 id equal.
 
 ### Component 4 — Salt/GUID sources (per-run non-deterministic)
+
+**Status: DONE (2026-11-08).** See §1.15 — `EntropySource`
+(`oxidefs-kernel/src/random.rs`) with `StdEntropy` (userspace
+`/dev/urandom`) and `SplitMixEntropy` (fixtures/no_std placeholder);
+all five values drawn per create; workspace green; gate-3 label oracle
+PASS (guids masked, everything else byte-equal).
 
 | Value | From | To (C class) |
 |---|---|---|

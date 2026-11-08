@@ -104,6 +104,75 @@ fn expect_fail(out: &Output, args: &[&str], code: i32, stderr_line: &str) {
     );
 }
 
+// ── Volatile values (C-parity random entropy) ────────────────────────────
+
+/// The create path draws the dataset `guid` from a real entropy source (C
+/// `random_get_pseudo_bytes` → `/dev/urandom`), so the guid value — and with
+/// it the VALUE column width (left-justified to the widest printed value) —
+/// varies per run. The parity harness (`tests/parity`) masks the same class;
+/// here the actual value is extracted once and the expected table re-rendered
+/// at it, every other byte staying pinned.
+fn actual_guid(dir: &Path) -> String {
+    let out = ofs(dir, &["get", "-H", "-o", "value", "guid", "tank/data"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected rc 0 for `ofs get guid`; stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let guid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        guid.parse::<u64>().is_ok() && guid != "0",
+        "the guid must be a non-zero u64, got {guid:?}"
+    );
+    guid
+}
+
+/// Re-render an expected `NAME PROPERTY VALUE SOURCE` table with the
+/// volatile rows (`volatile`: property → actual value) substituted and every
+/// non-last column left-justified to its content width (two-space separator —
+/// the C/OX `zfs get` printer rule): the VALUE column widens to the widest
+/// substituted value. All other row content stays pinned.
+fn render_get_table(expected: &str, volatile: &[(&str, &str)]) -> String {
+    let sub = |prop: &str| volatile.iter().find(|(k, _)| *k == prop).map(|(_, v)| *v);
+    let mut name_w = 0;
+    let mut prop_w = 0;
+    let mut value_w = 0;
+    let mut rows = Vec::new();
+    for line in expected.lines() {
+        let mut f = line.split_whitespace();
+        let name = f.next().unwrap_or_default();
+        let prop = f.next().unwrap_or_default();
+        let old_value = f.next().unwrap_or_default();
+        let source = f.next().unwrap_or_default();
+        let value = sub(prop).unwrap_or(old_value);
+        name_w = name_w.max(name.len());
+        prop_w = prop_w.max(prop.len());
+        value_w = value_w.max(value.len());
+        rows.push((name, prop, value, source));
+    }
+    rows.iter()
+        .map(|(name, prop, value, source)| {
+            let left = |s: &str, w: usize| {
+                if s.len() >= w {
+                    s.to_string()
+                } else {
+                    format!("{s}{}", " ".repeat(w - s.len()))
+                }
+            };
+            format!(
+                "{}  {}  {}  {}",
+                left(name, name_w),
+                left(prop, prop_w),
+                left(value, value_w),
+                source
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 // ── Base table ────────────────────────────────────────────────────────────
 
 #[test]
@@ -170,9 +239,11 @@ fn all_property_table() {
     // `all` = the registry in C order (the D7 81-row oracle golden); derived
     // properties carry source `-`; the quota family renders literal `0` (the
     // OX `zfs get` = C `-p` surface); the limit / count family `none`.
-    expect_ok(
-        &ofs(dir, &["get", "all", "tank/data"]),
-        &["get", "all", "tank/data"],
+    // The `guid` row is volatile (C-parity random entropy — see
+    // `actual_guid`): the actual value is extracted and the table re-rendered
+    // at the widened VALUE column.
+    let guid = actual_guid(dir);
+    let expected = render_get_table(
         "NAME       PROPERTY                VALUE       SOURCE\n\
          tank/data  type                    filesystem  -\n\
          tank/data  creation                0           -\n\
@@ -255,6 +326,12 @@ fn all_property_table() {
          tank/data  defaultuserobjquota     0           -\n\
          tank/data  defaultgroupobjquota    0           -\n\
          tank/data  defaultprojectobjquota  0           -\n",
+        &[("guid", guid.as_str())],
+    );
+    expect_ok(
+        &ofs(dir, &["get", "all", "tank/data"]),
+        &["get", "all", "tank/data"],
+        &expected,
     );
 }
 
@@ -333,11 +410,19 @@ fn column_selection() {
         "NAME       PROPERTY     VALUE  SOURCE\n\
          tank/data  compression  lz4    local\n",
     );
-    // `name,value` over `all`: the header counts toward the widths.
+    // `name,value` over `all`: the header counts toward the widths. The
+    // `guid` value is volatile (C-parity random entropy); the VALUE column
+    // is last (unpadded), so swapping the token in keeps every other byte
+    // pinned (the old deterministic `2` is the table's only value that is).
+    let guid = actual_guid(dir);
+    let expected = "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  9216\ntank/data  2598400\ntank/data  0\ntank/data  1.00\ntank/data  yes\ntank/data  0\ntank/data  0\ntank/data  131072\ntank/data  /data\ntank/data  off\ntank/data  on\ntank/data  lz4\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  off\ntank/data  off\ntank/data  hidden\ntank/data  discard\ntank/data  restricted\ntank/data  1\ntank/data  on\ntank/data  sa\ntank/data  1\ntank/data  5\ntank/data  off\ntank/data  none\ntank/data  sensitive\ntank/data  off\ntank/data  off\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  2\ntank/data  all\ntank/data  all\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  0\ntank/data  latency\ntank/data  33\ntank/data  off\ntank/data  none\ntank/data  standard\ntank/data  legacy\ntank/data  1.00\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  default\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  hidden\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  on\ntank/data  all\ntank/data  on\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  all\ntank/data  standard\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n".replace(
+        "tank/data  2\n",
+        &format!("tank/data  {guid}\n"),
+    );
     expect_ok(
         &ofs(dir, &["get", "-o", "name,value", "all", "tank/data"]),
         &["get", "-o", "name,value", "all"],
-        "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  9216\ntank/data  2598400\ntank/data  0\ntank/data  1.00\ntank/data  yes\ntank/data  0\ntank/data  0\ntank/data  131072\ntank/data  /data\ntank/data  off\ntank/data  on\ntank/data  lz4\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  off\ntank/data  off\ntank/data  hidden\ntank/data  discard\ntank/data  restricted\ntank/data  1\ntank/data  on\ntank/data  sa\ntank/data  1\ntank/data  5\ntank/data  off\ntank/data  none\ntank/data  sensitive\ntank/data  off\ntank/data  off\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  2\ntank/data  all\ntank/data  all\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  0\ntank/data  latency\ntank/data  33\ntank/data  off\ntank/data  none\ntank/data  standard\ntank/data  legacy\ntank/data  1.00\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  default\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  hidden\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  on\ntank/data  all\ntank/data  on\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  all\ntank/data  standard\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n",
+        &expected,
     );
 }
 
@@ -588,10 +673,10 @@ fn source_filters() {
         &["get", "-s", "local"],
         "NAME       PROPERTY     VALUE  SOURCE\ntank/data  mountpoint   /data  local\ntank/data  compression  lz4    local\n",
     );
-    // `none` (source `-`): the derived properties.
-    expect_ok(
-        &ofs(dir, &["get", "-s", "none", "all", "tank/data"]),
-        &["get", "-s", "none"],
+    // `none` (source `-`): the derived properties. The `guid` row is
+    // volatile (C-parity random entropy — see `actual_guid`).
+    let guid = actual_guid(dir);
+    let expected = render_get_table(
         "NAME       PROPERTY                VALUE       SOURCE\n\
          tank/data  type                    filesystem  -\n\
          tank/data  creation                0           -\n\
@@ -621,6 +706,12 @@ fn source_filters() {
          tank/data  defaultuserobjquota     0           -\n\
          tank/data  defaultgroupobjquota    0           -\n\
          tank/data  defaultprojectobjquota  0           -\n",
+        &[("guid", guid.as_str())],
+    );
+    expect_ok(
+        &ofs(dir, &["get", "-s", "none", "all", "tank/data"]),
+        &["get", "-s", "none"],
+        &expected,
     );
     expect_ok(
         &ofs(dir, &["get", "-s", "default", "all", "tank/data"]),
@@ -680,9 +771,10 @@ fn source_filters() {
     );
     // A union selects every matching row (registry order; here only
     // `mountpoint` and `compression` are local, `recordsize` is default).
-    expect_ok(
-        &ofs(dir, &["get", "-s", "local,none", "all", "tank/data"]),
-        &["get", "-s", "local,none"],
+    // The `guid` row is volatile (C-parity random entropy — see
+    // `actual_guid`); `guid` was extracted once for the `none` table above
+    // (same pool, same value).
+    let expected = render_get_table(
         "NAME       PROPERTY                VALUE       SOURCE\n\
          tank/data  type                    filesystem  -\n\
          tank/data  creation                0           -\n\
@@ -714,6 +806,12 @@ fn source_filters() {
          tank/data  defaultuserobjquota     0           -\n\
          tank/data  defaultgroupobjquota    0           -\n\
          tank/data  defaultprojectobjquota  0           -\n",
+        &[("guid", guid.as_str())],
+    );
+    expect_ok(
+        &ofs(dir, &["get", "-s", "local,none", "all", "tank/data"]),
+        &["get", "-s", "local,none"],
+        &expected,
     );
     // A source filter that drops every row prints nothing (rc 0).
     expect_ok(

@@ -20,6 +20,7 @@ impl DslPool {
         vdev_size: u64,
         arc: ArcCache,
         exec: DslExecutor,
+        entropy: Arc<dyn EntropySource>,
         txg: Txg,
     ) -> OxideResult<Self> {
         if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
@@ -32,14 +33,14 @@ impl DslPool {
         // but the OLD layout's readers hardcode object 1, so it reserves the
         // skeleton slot the way the NEW layout's pool dir does).
         let zap_obj = 1;
-        let header = MzapHeader::micro(NAME_ZAP_SALT, 0).to_bytes();
+        let header = MzapHeader::micro(draw_zap_salt(&entropy), 0).to_bytes();
         let mut zap_block0 = vec![0u8; MOS_BLOCKSIZE as usize];
         zap_block0[..header.len()].copy_from_slice(&header);
         mos.write(zap_obj, 0, zap_block0, txg, &arc, &exec)?;
 
         // The root dataset (C `dsl_dataset_create_sync_dd`): the next object.
         let root_dsobj = mos.next_object();
-        let mut root = DslDataset::new(root_dsobj, name.to_string(), 0, txg, 1);
+        let mut root = DslDataset::new(root_dsobj, name.to_string(), 0, txg, draw_guid(&entropy));
         root.props
             .set("mountpoint", DslPropValue::Str("/".to_string()))?;
         mos.write(root_dsobj, 0, root.header_bytes(), txg, &arc, &exec)?;
@@ -66,7 +67,7 @@ impl DslPool {
             early_jobs: Vec::new(),
             dirty_space: 0,
             last_sync_txg: Txg::INITIAL,
-            guid_counter: 1,
+            entropy,
             creation_clock: 0,
             data_root_offs: BTreeMap::new(),
             mos_array_offs: Vec::new(),
@@ -141,6 +142,7 @@ impl DslPool {
         now: u64,
         arc: ArcCache,
         exec: DslExecutor,
+        entropy: Arc<dyn EntropySource>,
         txg: Txg,
     ) -> OxideResult<Self> {
         if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
@@ -349,7 +351,14 @@ impl DslPool {
             txg,
             &exec,
         )?;
-        mos.write(pool_dir, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.write(
+            pool_dir,
+            0,
+            zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+            txg,
+            &arc,
+            &exec,
+        )?;
 
         // The four dirs (C `dsl_dir_create`: type 12, 256-byte bonus). The
         // root dir's head is the root dataset; `$MOS` / `$FREE` have no head;
@@ -435,7 +444,14 @@ impl DslPool {
                 txg,
                 &exec,
             )?;
-            mos.write(zobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+            mos.write(
+                zobj,
+                0,
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+                txg,
+                &arc,
+                &exec,
+            )?;
         }
         for pobj in [root_props, mos_props, free_props, origin_props] {
             mos.create_object(
@@ -447,7 +463,14 @@ impl DslPool {
                 txg,
                 &exec,
             )?;
-            mos.write(pobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+            mos.write(
+                pobj,
+                0,
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+                txg,
+                &arc,
+                &exec,
+            )?;
         }
 
         // The free bpobj (C `free_bpobj` — type 5, 48-byte bonus, the 2.4.4
@@ -512,7 +535,14 @@ impl DslPool {
                 txg,
                 &exec,
             )?;
-            mos.write(dlist, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+            mos.write(
+                dlist,
+                0,
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+                txg,
+                &arc,
+                &exec,
+            )?;
         }
 
         // The snap-name map ZAPs (type 14): the root's is empty, the `$ORIGIN`
@@ -526,7 +556,14 @@ impl DslPool {
             txg,
             &exec,
         )?;
-        mos.write(root_snapmap, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.write(
+            root_snapmap,
+            0,
+            zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+            txg,
+            &arc,
+            &exec,
+        )?;
         mos.create_object(
             head_snapmap,
             MOS_BLOCKSIZE,
@@ -536,7 +573,14 @@ impl DslPool {
             txg,
             &exec,
         )?;
-        mos.write(head_snapmap, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.write(
+            head_snapmap,
+            0,
+            zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+            txg,
+            &arc,
+            &exec,
+        )?;
 
         // The D5 clone-bookkeeping ZAPs (C `dsl_dataset_create_sync_dd`,
         // dsl_dataset.c:1253-1280): the origin snap's `ds_next_clones_obj`
@@ -553,7 +597,14 @@ impl DslPool {
             txg,
             &exec,
         )?;
-        mos.write(next_clones, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.write(
+            next_clones,
+            0,
+            zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+            txg,
+            &arc,
+            &exec,
+        )?;
         mos.create_object(
             clones,
             MOS_BLOCKSIZE,
@@ -563,7 +614,14 @@ impl DslPool {
             txg,
             &exec,
         )?;
-        mos.write(clones, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.write(
+            clones,
+            0,
+            zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+            txg,
+            &arc,
+            &exec,
+        )?;
 
         // The three datasets (C `dsl_dataset_create_sync_dd`: type 16, 320-byte
         // bonus). Both heads (the root ds and the `$ORIGIN` head) are `HEAD`s
@@ -590,6 +648,17 @@ impl DslPool {
         // EIO in C, so the empty micro header must be written exactly like
         // every other ZAP here. The bonus type stays `DSL_DATASET` (16) — C
         // reads the `dsl_dataset_phys_t` out of the bonus in either case.
+        // Each dataset's `ds_guid` / `ds_fsid_guid` are independent random
+        // draws (C `dsl_dataset.c:1202-1204`: `ds_guid` = 8 random bytes,
+        // `ds_fsid_guid` = `unique_create()`, the two never equal) — drawn
+        // once here so the on-disk bonus and the in-memory record below
+        // carry the same pair.
+        let root_guid = draw_guid(&entropy);
+        let root_fsid = draw_fsid(&entropy, root_guid);
+        let head_guid = draw_guid(&entropy);
+        let head_fsid = draw_fsid(&entropy, head_guid);
+        let snap_guid = draw_guid(&entropy);
+        let snap_fsid = draw_fsid(&entropy, snap_guid);
         mos.create_object(
             root_ds,
             MOS_BLOCKSIZE,
@@ -606,14 +675,21 @@ impl DslPool {
                 txg.to_u64(),
                 0, // ds_creation_time — the O1 pool-create path stamps none
                 root_deadlist,
-                1,
-                1,
+                root_fsid,
+                root_guid,
                 DS_FLAG_UNIQUE_ACCURATE,
             ),
             txg,
             &exec,
         )?;
-        mos.write(root_ds, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+        mos.write(
+            root_ds,
+            0,
+            zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+            txg,
+            &arc,
+            &exec,
+        )?;
         mos.create_object(
             origin_head,
             MOS_BLOCKSIZE,
@@ -630,8 +706,8 @@ impl DslPool {
                 txg.to_u64(),
                 0, // ds_creation_time — the O1 pool-create path stamps none
                 head_deadlist,
-                0,
-                2,
+                head_fsid,
+                head_guid,
                 DS_FLAG_UNIQUE_ACCURATE,
             ),
             txg,
@@ -653,8 +729,8 @@ impl DslPool {
                 txg.to_u64(),
                 0, // ds_creation_time — the O1 pool-create path stamps none
                 head_pre_deadlist,
-                3,
-                3,
+                snap_fsid,
+                snap_guid,
                 DS_FLAG_UNIQUE_ACCURATE,
             ),
             txg,
@@ -701,7 +777,14 @@ impl DslPool {
                 txg,
                 &exec,
             )?;
-            mos.write(fobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+            mos.write(
+                fobj,
+                0,
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+                txg,
+                &arc,
+                &exec,
+            )?;
         }
 
         // The D1/D2 objects (C `spa_history_create_obj` / `vdev_create_link_`
@@ -724,7 +807,14 @@ impl DslPool {
                 txg,
                 &exec,
             )?;
-            mos.write(fobj, 0, zap_block0(MOS_BLOCKSIZE), txg, &arc, &exec)?;
+            mos.write(
+                fobj,
+                0,
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&entropy)),
+                txg,
+                &arc,
+                &exec,
+            )?;
         }
         // The `ms_unflushed` object (C `metaslab_update_ondisk_flush_data`:
         // type 195, `SPA_OLD_MAXBLOCKSIZE` block, `DMU_OT_NONE` bonus). A fresh
@@ -842,7 +932,7 @@ impl DslPool {
         let mut zap = Zap::open(sb, MOS_OBJSET_ID, pool_dir, &io)?;
         zap.update_raw(
             b"org.illumos:checksum_salt",
-            &checksum_salt(name),
+            &draw_bytes(&entropy, 32)?,
             1,
             32,
             &io,
@@ -972,7 +1062,7 @@ impl DslPool {
         // on-disk bonus written above (the import path is served by C, but the
         // mirror stays coherent).
         let mut datasets = BTreeMap::new();
-        let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, 1);
+        let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, root_guid);
         root.ds = DslDatasetPhys {
             ds_dir_obj: root_dir,
             ds_prev_snap_obj: origin_snap,
@@ -980,8 +1070,8 @@ impl DslPool {
             ds_snapnames_zapobj: root_snapmap,
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: root_deadlist,
-            ds_fsid_guid: 1,
-            ds_guid: 1,
+            ds_fsid_guid: root_fsid,
+            ds_guid: root_guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
         };
@@ -995,7 +1085,7 @@ impl DslPool {
             ..DslDirPhys::zeroed()
         };
         datasets.insert(root_ds, root);
-        let mut head = DslDataset::new(origin_head, "$ORIGIN".to_string(), 0, txg, 2);
+        let mut head = DslDataset::new(origin_head, "$ORIGIN".to_string(), 0, txg, head_guid);
         head.ds = DslDatasetPhys {
             ds_dir_obj: origin_dir,
             ds_prev_snap_obj: origin_snap,
@@ -1003,8 +1093,8 @@ impl DslPool {
             ds_snapnames_zapobj: head_snapmap,
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: head_deadlist,
-            ds_fsid_guid: 2,
-            ds_guid: 2,
+            ds_fsid_guid: head_fsid,
+            ds_guid: head_guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
         };
@@ -1024,7 +1114,13 @@ impl DslPool {
         };
         head.dd = origin_dir_phys;
         datasets.insert(origin_head, head);
-        let mut snap = DslDataset::new(origin_snap, "$ORIGIN@$ORIGIN".to_string(), 0, txg, 3);
+        let mut snap = DslDataset::new(
+            origin_snap,
+            "$ORIGIN@$ORIGIN".to_string(),
+            0,
+            txg,
+            snap_guid,
+        );
         snap.ds = DslDatasetPhys {
             ds_dir_obj: origin_dir,
             ds_next_snap_obj: origin_head,
@@ -1032,8 +1128,8 @@ impl DslPool {
             ds_num_children: 2,
             ds_creation_txg: txg.to_u64(),
             ds_deadlist_obj: head_pre_deadlist,
-            ds_fsid_guid: 3,
-            ds_guid: 3,
+            ds_fsid_guid: snap_fsid,
+            ds_guid: snap_guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
         };
@@ -1060,7 +1156,7 @@ impl DslPool {
             early_jobs: Vec::new(),
             dirty_space: 0,
             last_sync_txg: Txg::INITIAL,
-            guid_counter: 3,
+            entropy,
             creation_clock: now,
             data_root_offs: BTreeMap::new(),
             mos_array_offs: Vec::new(),

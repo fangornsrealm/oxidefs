@@ -376,12 +376,21 @@ mod tests {
         ArcCache::new(1 << 20)
     }
 
+    /// The tests' entropy source (Component 4): a deterministic
+    /// `SplitMixEntropy` fixture — the `ds_guid` draws the create path
+    /// makes are reproducible (C draws them from `random_get_pseudo_bytes`;
+    /// the oracle masks the values).
+    fn entropy() -> oxidefs_kernel::sync::Arc<dyn oxidefs_kernel::EntropySource> {
+        oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::default())
+    }
+
     fn make_pool() -> DslPool {
         DslPool::create(
             "tank",
             VDEV,
             arc(),
             DslExecutor::new(MockExecutor::new(VDEV as usize)),
+            entropy(),
             TXG,
         )
         .expect("create pool")

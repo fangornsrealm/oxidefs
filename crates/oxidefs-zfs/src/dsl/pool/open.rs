@@ -3,6 +3,8 @@
 
 use super::*;
 
+use oxidefs_kernel::{entropy_arc, SplitMixEntropy};
+
 /// The A→B C-state fallback: the label's `ub_rootbp` (the C MOS root,
 /// rebuilt by [`c_root_superblock`]) plus the per-top space surfaces
 /// (each top's label fields — [`TopSpaceImport`] — `id` order) and the
@@ -233,7 +235,6 @@ impl DslPool {
             }
         }
 
-        let guid_counter = datasets.values().map(|d| d.ds.ds_guid).max().unwrap_or(1);
         // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
         // — recovered from the durable records so the sync's hole-filling
         // sweep exempts them across a reopen too (O1): the root dir's
@@ -298,7 +299,7 @@ impl DslPool {
             early_jobs: Vec::new(),
             dirty_space: 0,
             last_sync_txg: Txg::INITIAL,
-            guid_counter,
+            entropy: entropy_arc(SplitMixEntropy::default()),
             creation_clock: 0,
             data_root_offs: BTreeMap::new(),
             mos_array_offs: Vec::new(),
@@ -417,6 +418,18 @@ impl DslPool {
         self.top_space_maps
             .first()
             .and_then(|t| t.metaslab_array_obj)
+    }
+
+    /// Drop `vdev`'s group from the pool's space allocator — the inverse of
+    /// the import's per-top install (`c_root_superblock` → `set_c_space_multi`):
+    /// a `zpool remove`'d top's space leaves the pool (C `zpool remove` →
+    /// `vdev_free` frees the vdev's metaslabs — the space is neither
+    /// allocatable nor counted as free), and the space-map sync stops
+    /// materializing the top's `metaslab_array` / space maps (a removed top
+    /// must not grow fresh MOS objects on its removal's commit sync).
+    /// `false` when the pool has no C-model allocator or no such top.
+    pub fn remove_space_group(&self, vdev: u64) -> bool {
+        self.sb.remove_c_space_group(vdev)
     }
 
     /// Rewrite the MOS config object (C `DMU_POOL_CONFIG`)'s body with a new

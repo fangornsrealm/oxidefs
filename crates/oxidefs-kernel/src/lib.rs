@@ -81,6 +81,7 @@ pub mod fdio;
 pub mod features;
 pub mod log;
 pub mod mem;
+pub mod random;
 pub mod sync;
 pub mod time;
 
@@ -110,6 +111,9 @@ pub use fdio::{FdIo, FdIoError};
 pub use features::KernelFeatures;
 pub use log::KernelLogger;
 pub use mem::MemAllocator;
+#[cfg(feature = "random")]
+pub use random::StdEntropy;
+pub use random::{entropy_arc, EntropyError, EntropySource, SplitMixEntropy};
 pub use sync::{Arc, Mutex, MutexGuard, Waiter};
 pub use time::TimeSource;
 

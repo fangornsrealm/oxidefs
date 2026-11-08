@@ -37,7 +37,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::{Arc, Mutex};
 
-use crate::dmu::objset::{write_raw, write_raw_vdev};
+use crate::dmu::objset::write_raw;
 use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes, DNODES_PER_ARRAY_BLOCK};
 use crate::io::blkptr::{BlkPtr, BlkPtrRaw};
 use crate::io::zio::ZioExecutor;
@@ -327,6 +327,23 @@ impl SpaSpace {
         let mut st = self.inner.lock();
         let pos = st.groups.partition_point(|&(id, _)| id < vdev);
         st.groups.insert(pos, (vdev, group));
+    }
+
+    /// Remove a top's group (it exits the rotor and the space accounting) —
+    /// the inverse of [`Self::add_group`]: a `zpool remove`'d top's space no
+    /// longer belongs to the pool (C `vdev_free` frees the vdev's metaslabs
+    /// — its space is neither allocatable nor counted as free). The rotor
+    /// stays in range. `false` when the space has no such top.
+    pub fn remove_group(&self, vdev: u64) -> bool {
+        let mut st = self.inner.lock();
+        let before = st.groups.len();
+        st.groups.retain(|&(id, _)| id != vdev);
+        if st.groups.len() != before {
+            st.rotor = st.rotor % st.groups.len().max(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// The number of tops in the space.
@@ -665,6 +682,25 @@ impl DmuSuperblock {
         }
     }
 
+    /// Allocate a dnode **home** (a standalone 512-byte record) — the first
+    /// top only (vdev 0). The DMU registry names a dnode by its **bare**
+    /// offset (`objects` / `cow_homes`), the RAW record sync writes at that
+    /// offset on the top-0 fall-through (`write_raw`), and a free returns it
+    /// to vdev 0 (`free_block(0, …)`) — a dnode home on a later top would be
+    /// unreadable / un-freeable through that bare-offset path. The generic
+    /// [`Self::alloc_block`] rotor is for DVA-stamped blocks only.
+    pub fn alloc_block_top0(&mut self, size: u64) -> OxideResult<u64> {
+        let asize = self.psize_to_asize(size);
+        match &self.c_space {
+            Some(space) => space
+                .first()
+                .ok_or(Error::NoSpaceLeft)?
+                .alloc(asize)
+                .ok_or(Error::NoSpaceLeft),
+            None => Ok(self.space.alloc(asize)?),
+        }
+    }
+
     /// Free a block (see [`DmuSpace::free`]).
     ///
     /// The freed span is the block's **asize** reservation (C
@@ -763,6 +799,20 @@ impl DmuSuperblock {
             space.add_group(id, g);
         }
         self.c_space = Some(space);
+    }
+
+    /// Remove `vdev`'s group from the C-model allocator — the inverse of the
+    /// import's per-top install ([`Self::set_c_space_multi`]): a
+    /// `zpool remove`'d top's space leaves the pool (C `vdev_free` frees the
+    /// vdev's metaslabs — the space is neither allocatable nor counted as
+    /// free), and the space-map sync stops materializing the top's
+    /// `metaslab_array` / space maps. `false` when the pool has no C-model
+    /// allocator or no such top.
+    pub fn remove_c_space_group(&self, vdev: u64) -> bool {
+        match &self.c_space {
+            Some(space) => space.remove_group(vdev),
+            None => false,
+        }
     }
 
     /// Install the pool top's RAID-Z geometry for psize→asize reservation
@@ -987,8 +1037,12 @@ impl DmuSuperblock {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
-        let (vdev, fresh) = self.alloc_block(DNODE_BYTES)?;
-        write_raw_vdev(vdev, fresh, record, txg, executor)?;
+        // The dnode home is a standalone record named by its **bare** offset
+        // in the registry (and freed back to vdev 0 — `free_block(0, …)`),
+        // so it must live on the first top: a rotor pick on a later top would
+        // leave the record unreadable / un-freeable through the RAW path.
+        let fresh = self.alloc_block_top0(DNODE_BYTES)?;
+        write_raw(fresh, record, txg, executor)?;
         self.objset_mut(os_id)
             .expect("objset record present")
             .objects

@@ -415,8 +415,18 @@ mod tests {
             .expect("pre-size vdev");
         let io = FileBlockIo::open(&vdev, 4096).expect("open blockio");
         let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        let pool = DslPool::create(name, vdev_size, ArcCache::new(1 << 20), exec, Txg::MINIMUM)
-            .expect("create pool");
+        let pool = DslPool::create(
+            name,
+            vdev_size,
+            ArcCache::new(1 << 20),
+            exec,
+            // The tests' entropy source (Component 4): the deterministic
+            // `SplitMixEntropy` fixture (C draws from `random_get_pseudo_bytes`;
+            // the oracle masks the values).
+            oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::default()),
+            Txg::MINIMUM,
+        )
+        .expect("create pool");
         (pool, dir)
     }
 

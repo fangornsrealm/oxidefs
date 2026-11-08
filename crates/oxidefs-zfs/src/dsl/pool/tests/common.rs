@@ -25,6 +25,7 @@ pub(super) fn create_tank() -> DslPool {
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config")
@@ -145,6 +146,19 @@ pub(super) fn arc() -> ArcCache {
     ArcCache::new(1 << 20)
 }
 
+/// The tests' entropy source (Component 4): a deterministic
+/// `SplitMixEntropy` fixture with a per-instance seed — the `ds_guid` /
+/// `ds_fsid_guid` / ZAP salt / `checksum_salt` draws the create path makes
+/// are reproducible across runs (C draws them from `random_get_pseudo_bytes`;
+/// the oracle masks the values, so shape is what the pins check), and two
+/// pools in one test get distinct streams (no GUID collisions).
+pub(super) fn entropy() -> oxidefs_kernel::sync::Arc<dyn oxidefs_kernel::EntropySource> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = 0x853c_49e6_748f_ea9b + NEXT.fetch_add(1, Ordering::Relaxed);
+    oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::with_seed(seed))
+}
+
 // -- K9 Work Item E (B→A create seeding): the C space allocator ---------
 
 pub(super) fn make_pool() -> DslPool {
@@ -153,6 +167,7 @@ pub(super) fn make_pool() -> DslPool {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::new(VDEV as usize)),
+        entropy(),
         TXG,
     )
     .expect("create pool")
@@ -197,6 +212,7 @@ pub(super) fn new_layout_pool_of(mem: Arc<Mutex<Vec<u8>>>, size: u64) -> (DslPoo
         NOW,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
+        entropy(),
         TXG,
     )
     .expect("create_with_config");

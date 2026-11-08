@@ -62,6 +62,7 @@ use core::mem;
 
 use oxidefs_core::{Error, OxideResult, Txg, Zbookmark};
 use oxidefs_kernel::sync::Arc;
+use oxidefs_kernel::EntropySource;
 use oxidefs_nvpair::Nvlist;
 
 use crate::arc::ArcCache;
@@ -329,8 +330,13 @@ pub struct DslPool {
     dirty_space: u64,
     /// The last txg that completed a sync (C `dsl_pool_sync` bookkeeping).
     last_sync_txg: Txg,
-    /// The highest GUID handed out (C `dp_guid`; the root took 1).
-    guid_counter: u64,
+    /// The pool's entropy source (Component 4 — salt/GUID RNG): the
+    /// `ds_guid` / `ds_fsid_guid` / ZAP `mz_salt` / `checksum_salt` draws are
+    /// taken from it (see the draw helpers in the `layout` submodule). Real OS entropy
+    /// (`StdEntropy`) in the userspace build; a deterministic
+    /// `SplitMixEntropy` stub in the `no_std`/in-kernel build and in tests
+    /// (a reproducible fixture). C's `random_get_pseudo_bytes` here.
+    entropy: Arc<dyn EntropySource>,
     /// The wall-clock seconds a dataset created on this pool stamps as its
     /// `ds_creation_time` (C `dsl_dataset_create`'s `gethrestime_sec()`,
     /// dsl_dataset.c:1208). The kernel-free no_std rule: the pool never

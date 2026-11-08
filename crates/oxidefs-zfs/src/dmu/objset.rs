@@ -49,7 +49,7 @@ use crate::dmu::dnode::{ot, zio_err, Dnode, SPA_MAXBLOCKSIZE};
 use crate::dmu::phys::{DnodePhys, DNODES_PER_ARRAY_BLOCK, DNODE_MIN_SIZE};
 use crate::dmu::space::{DmuSuperblock, ObjsetRecord, DMU_MOS_OBJSET_ID, DNODE_BYTES, MIN_BLKSIZE};
 use crate::io::api::{zio_read_phys, zio_write_phys};
-use crate::io::blkptr::{BlkPtr, BlkPtrRaw, Dva, BPE_PAYLOAD_SIZE};
+use crate::io::blkptr::{BlkPtr, BlkPtrRaw, BPE_PAYLOAD_SIZE};
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::ZioExecutor;
@@ -1356,11 +1356,11 @@ impl Objset {
         bonus: &[u8],
         txg: Txg,
     ) -> OxideResult<Arc<Dnode>> {
-        let (vdev, offset) = self.sb.alloc_block(DNODE_BYTES)?;
-        debug_assert_eq!(
-            vdev, 0,
-            "a single-top pool allocates its dnode home from top 0"
-        );
+        // The dnode home is a standalone 512-byte record named by its **bare**
+        // offset in the registry: it must live on the first top (the RAW sync
+        // path writes it at that offset on the top-0 fall-through and a free
+        // returns it to vdev 0) — never on a rotor pick of a later top.
+        let offset = self.sb.alloc_block_top0(DNODE_BYTES)?;
         let dn = Dnode::new(self.id, objid, offset);
         dn.allocate(txg, ot, dblksz, bonustype, bonus.len() as u16)?;
         if !bonus.is_empty() {
@@ -1640,39 +1640,6 @@ pub(crate) fn write_raw(
     executor: &impl ZioExecutor,
 ) -> OxideResult<()> {
     let z = zio_write_phys(txg, ZioPriority::SyncWrite, offset, data.len() as u64);
-    z.set_data(data);
-    let err: ZioError = z.execute(executor);
-    if !err.is_ok() {
-        return Err(zio_err(err));
-    }
-    Ok(())
-}
-
-/// Write `data` verbatim to the device at `offset` **on top `vdev`** (the
-/// [`write_raw`] variant with the top stamped): the ZIO's DVA carries the
-/// vdev so a multi-top executor routes the write to that top's legs (C
-/// `vdev_lookup_top`) — a top-0 fall-through would clobber the pool's first
-/// top when the block lives on a later one.
-///
-/// # Errors
-///
-/// The mapped ZIO error on a write failure.
-pub(crate) fn write_raw_vdev(
-    vdev: u64,
-    offset: u64,
-    data: &[u8],
-    txg: Txg,
-    executor: &impl ZioExecutor,
-) -> OxideResult<()> {
-    let z = zio_write_phys(txg, ZioPriority::SyncWrite, offset, data.len() as u64);
-    let mut zbp = BlkPtr::ZERO;
-    zbp.blk_dva[0] = Dva {
-        asize: 0,
-        vdev,
-        offset,
-        gang: false,
-    };
-    z.set_bp(zbp);
     z.set_data(data);
     let err: ZioError = z.execute(executor);
     if !err.is_ok() {

@@ -11,6 +11,7 @@ pub(super) fn create_single_disk_pool() {
         "tank",
         vec![("disk0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -68,6 +69,7 @@ pub(super) fn create_stamps_a_valid_mos_rootbp() {
         "k8a",
         vec![("k8a0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -138,6 +140,7 @@ pub(super) fn create_failure_rolls_back_partial_labels() {
         "halfmade",
         vec![("half0".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     );
     assert!(created.is_err(), "create fails when a label write fails");
 
@@ -162,6 +165,7 @@ pub(super) fn create_mirror_pool_and_import() {
             ("disk2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -206,7 +210,7 @@ pub(super) fn create_mirror_pool_and_import() {
 #[test]
 pub(super) fn create_raidz_pool_shape_and_config() {
     // RAID-Z1 over 3 legs: root(0) → raidz(1, the top) → 3 disks.
-    let spa = Spa::create_raidz("rpool", raidz_leaves(3), 1, &FixedTime(T0)).unwrap();
+    let spa = Spa::create_raidz("rpool", raidz_leaves(3), 1, &FixedTime(T0), entropy(),).unwrap();
 
     assert_eq!(spa.state, SpaState::Open);
     assert_eq!(spa.name, "rpool");
@@ -273,7 +277,7 @@ pub(super) fn create_raidz_pool_shape_and_config() {
 #[test]
 pub(super) fn create_raidz_parity_2_and_parity_3() {
     // RAID-Z2 over 4 legs (2 parity + 2 data): data capacity is 2× leg.
-    let z2 = Spa::create_raidz("rpool2", raidz_leaves(4), 2, &FixedTime(T0)).unwrap();
+    let z2 = Spa::create_raidz("rpool2", raidz_leaves(4), 2, &FixedTime(T0), entropy(),).unwrap();
     assert_eq!(z2.vdevs[1].nparity, 2);
     assert_eq!(z2.vdevs.len(), 6); // root + raidz + 4 disks
     let leg_data = PSIZE - VDEV_LABEL_START_SIZE - VDEV_LABEL_END_SIZE;
@@ -284,7 +288,7 @@ pub(super) fn create_raidz_parity_2_and_parity_3() {
     assert_eq!(t2.get_nvlist_array("children").unwrap().len(), 4);
 
     // RAID-Z3 over 4 legs (3 parity + 1 data): data capacity is 1× leg.
-    let z3 = Spa::create_raidz("rpool3", raidz_leaves(4), 3, &FixedTime(T0)).unwrap();
+    let z3 = Spa::create_raidz("rpool3", raidz_leaves(4), 3, &FixedTime(T0), entropy(),).unwrap();
     assert_eq!(z3.vdevs[1].nparity, 3);
     assert_eq!(z3.data_region_size, leg_data);
     let st3 = z3.status();
@@ -307,6 +311,7 @@ pub(super) fn create_raidz_import_round_trip() {
         ],
         1,
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
     let (name, guid, data_region_size) = (spa.name.clone(), spa.guid, spa.data_region_size);
@@ -338,12 +343,12 @@ pub(super) fn create_raidz_import_round_trip() {
 pub(super) fn create_raidz_rejects_too_few_leaves() {
     // Parity 2 needs ≥ 3 legs; 2 legs is an "invalid vdev specification".
     assert!(matches!(
-        Spa::create_raidz("bad", raidz_leaves(2), 2, &FixedTime(T0)),
+        Spa::create_raidz("bad", raidz_leaves(2), 2, &FixedTime(T0), entropy(),),
         Err(Error::InvalidArgument)
     ));
     // Parity 1 needs ≥ 2 legs; a single leg is rejected.
     assert!(matches!(
-        Spa::create_raidz("bad1", raidz_leaves(1), 1, &FixedTime(T0)),
+        Spa::create_raidz("bad1", raidz_leaves(1), 1, &FixedTime(T0), entropy(),),
         Err(Error::InvalidArgument)
     ));
 }
@@ -352,12 +357,12 @@ pub(super) fn create_raidz_rejects_too_few_leaves() {
 pub(super) fn create_raidz_rejects_bad_parity() {
     // Parity 4 exceeds `VDEV_RAIDZ_MAXPARITY` (3).
     assert!(matches!(
-        Spa::create_raidz("bad", raidz_leaves(6), 4, &FixedTime(T0)),
+        Spa::create_raidz("bad", raidz_leaves(6), 4, &FixedTime(T0), entropy(),),
         Err(Error::InvalidArgument)
     ));
     // Parity 0 is not a RAID-Z (that is the mirror/single surface).
     assert!(matches!(
-        Spa::create_raidz("bad0", raidz_leaves(3), 0, &FixedTime(T0)),
+        Spa::create_raidz("bad0", raidz_leaves(3), 0, &FixedTime(T0), entropy(),),
         Err(Error::InvalidArgument)
     ));
 }
@@ -368,9 +373,9 @@ pub(super) fn create_raidz_rejects_bad_parity() {
 pub(super) fn create_refuses_in_use_device() {
     let dev = dev_arc(MemDevice::new(PSIZE));
     let leaves = vec![("dup".to_string(), VdevKind::Disk, dev, PSIZE)];
-    let spa = Spa::create("used", leaves.clone(), &FixedTime(T0)).unwrap();
+    let spa = Spa::create("used", leaves.clone(), &FixedTime(T0), entropy(),).unwrap();
     drop(spa);
-    let again = Spa::create("other", leaves, &FixedTime(T0));
+    let again = Spa::create("other", leaves, &FixedTime(T0), entropy(),);
     assert!(matches!(again, Err(Error::AlreadyExists)));
 }
 
@@ -384,6 +389,7 @@ pub(super) fn create_catches_duplicate_leaf_in_one_call() {
             ("dup2".to_string(), VdevKind::Disk, dev.clone(), PSIZE),
         ],
         &FixedTime(T0),
+        entropy(),
     );
     assert!(matches!(dup, Err(Error::AlreadyExists)));
 }
@@ -399,6 +405,7 @@ pub(super) fn create_file_pool_and_import() {
         "filepool",
         vec![(path_str.clone(), VdevKind::File, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 
@@ -471,6 +478,7 @@ pub(super) fn create_file_pool_too_small() {
             small,
         )],
         &FixedTime(T0),
+        entropy(),
     );
     assert!(result.is_err());
 
@@ -491,6 +499,7 @@ pub(super) fn create_rejects_non_leaf_kinds() {
         "badkind",
         vec![("raidz0".to_string(), VdevKind::Raidz, dev, PSIZE)],
         &FixedTime(T0),
+        entropy(),
     );
     assert!(matches!(result, Err(Error::NotSupported)));
 }
@@ -507,6 +516,7 @@ pub(super) fn create_import_round_trip_preserves_datasets() {
         "rt",
         vec![("rt".to_string(), VdevKind::Disk, dev.clone(), PSIZE)],
         &FixedTime(T0),
+        entropy(),
     )
     .unwrap();
 

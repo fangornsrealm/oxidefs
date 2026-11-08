@@ -280,6 +280,7 @@ pub(super) fn dataset_reservation_survives_a_reopen() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");
@@ -584,6 +585,7 @@ pub(super) fn reservation_rollup_survives_a_reopen() {
         VDEV,
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        entropy(),
         TXG,
     )
     .expect("create");

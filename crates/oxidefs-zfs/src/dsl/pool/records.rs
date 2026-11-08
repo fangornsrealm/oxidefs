@@ -128,10 +128,12 @@ impl DslPool {
         )
     }
 
-    /// The next GUID to hand out (C `dsl_pool_next_guid` — monotonic).
-    pub fn next_guid(&mut self) -> u64 {
-        self.guid_counter += 1;
-        self.guid_counter
+    /// The next dataset `ds_guid` (C `random_get_pseudo_bytes(&guid, 8)`,
+    /// dsl_dataset.c:1204): a non-zero 64-bit draw — the pool no longer hands
+    /// out a monotonic counter (C draws each independently, and the parity
+    /// oracle masks the value, so the draws are compared by shape, not order).
+    pub fn next_guid(&self) -> u64 {
+        draw_guid(&self.entropy)
     }
 
     /// Seed the wall-clock seconds the next dataset created on this pool
