@@ -20,6 +20,17 @@
 #     divergence: block placement, content, checksum, txg, or any other
 #     metadata word. The first such step = THE divergent operation.
 #
+#     EXCEPTION — the §1.1 mask class (BINARY_PARITY_PLAN.md, lc_mask.py):
+#     the words C itself draws from RNG or wall clock (ZAP salts, dataset
+#     guid/fsid, creation times, txg/time-stamped pool-dir entries, and
+#     the dnode block checksums over them) are EXPECTED to vary between
+#     two independent pools. lc_mask.py decodes each differing block
+#     slot-by-slot under the 512 B slot model (dnode / micro-ZAP / free
+#     slots; a 16 K ZAP fat/leaf object spanning the block classifies it
+#     as `leaf`). A data block differing ONLY in those masked words is
+#     STATUS MASKED-IDENTICAL (weight 2 — not a divergence; the stop
+#     condition is still a genuine DATA-DIFF, weight 3).
+#
 # Wall-clock caveat: every file dnode SA carries atime/mtime/ctime set at
 # write time, so dnode blocks can legitimately differ by a HANDFUL of
 # words (time fields + the block checksum). The per-block DEEP dump
@@ -238,14 +249,15 @@ lc_step_note() { # <op>
 }
 
 # ── the per-step binary compare ──────────────────────────────────────────
-# lc_compare_step <n> <op> <stepdir> → 0 label-only/identical, 3 data-diff.
+# lc_compare_step <n> <op> <stepdir> → 0 identical, 1 label-only,
+# 2 masked-identical, 3 data-diff.
 # Compares every leg file of the two cells (base legs + the attach/add leg;
 # before attach/add both are zero → identical), writes the per-leg reports
 # + manifests into <stepdir>.
 lc_compare_step() { # <n> <op> <stepdir>
     local n="$1" op="$2" stepdir="$3"
     local leg oxleg zfleg base report status l
-    local worst=0    # 0 identical, 1 label-only, 3 data-diff
+    local worst=0    # 0 identical, 1 label-only, 2 masked-identical, 3 data-diff
     local tot_label=0 tot_data=0
     local legs zflegs
     legs="$(leg_paths "$ENV_OX")"
@@ -266,6 +278,7 @@ lc_compare_step() { # <n> <op> <stepdir>
             --a "$stepdir/man_ox_$base" --b "$stepdir/man_zf_$base" \
             --fa "$oxleg" --fb "$zfleg" > "$report" 2>&1
         status="$(sed -n 's/^STATUS //p' "$report" | head -1)"
+        status="${status%% *}"   # single-token contract (e.g. `LABEL-ONLY (...)` → LABEL-ONLY)
         lblocks="$(sed -n 's/.*label=\([0-9]*\).*/\1/p' "$report" | head -1)"
         dblocks="$(sed -n 's/.*data=\([0-9]*\).*/\1/p' "$report" | head -1)"
         lblocks="${lblocks:-0}"; dblocks="${dblocks:-0}"
@@ -273,16 +286,16 @@ lc_compare_step() { # <n> <op> <stepdir>
         printf '  leg %-14s STATUS=%-10s label_blocks=%s data_blocks=%s\n' \
             "$base" "$status" "$lblocks" "$dblocks"
         case "$status" in
-            DATA-DIFF) worst=3 ;;
-            LABEL-ONLY) [ "$worst" -lt 1 ] && worst=1 ;;
+            DATA-DIFF)        worst=3 ;;
+            MASKED-IDENTICAL) [ "$worst" -lt 2 ] && worst=2 ;;
+            LABEL-ONLY)       [ "$worst" -lt 1 ] && worst=1 ;;
         esac
     done
     local note
     note="$(lc_step_note "$op")"
     if [ -n "$note" ]; then printf '%s\n' "$note"; fi
     printf '  STEP %s (%s): worst=%s label=%s data=%s\n' "$n" "$op" "$worst" "$tot_label" "$tot_data"
-    [ "$worst" -eq 3 ] && return 3
-    return 0
+    return "$worst"
 }
 
 # ── the step loop ────────────────────────────────────────────────────────
@@ -330,6 +343,7 @@ if [ "$MODE" != ximport ]; then
         fi
         status_word=IDENTICAL
         [ "$cstat" -eq 1 ] && status_word=LABEL-ONLY
+        [ "$cstat" -eq 2 ] && status_word=MASKED-IDENTICAL
         [ "$cstat" -eq 3 ] && status_word=DATA-DIFF
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$n" "$op" "$rc_ox" "$rc_zf" "$status_word" "$FIRST_DATA_DIFF" \
@@ -420,9 +434,13 @@ ximport_pass() {
                 > "$xdir/xreport_$base.txt" 2>&1
             local s
             s="$(sed -n 's/^STATUS //p' "$xdir/xreport_$base.txt" | head -1)"
+            s="${s%% *}"   # single-token contract (as above)
             case "$s" in
                 IDENTICAL) printf '    leg %s: C rewrote NOTHING (bit-stable)\n' "$base" ;;
                 LABEL-ONLY) printf '    leg %s: C rewrote label/ub region only (expected: state/time/ub)\n' "$base" ;;
+                MASKED-IDENTICAL)
+                    printf '    leg %s: C rewrote §1.1 mask-class words only (salt/guid/time/txg + their checksums) — benign, not a data divergence\n' "$base"
+                    ;;
                 DATA-DIFF)
                     printf '    leg %s: C REWROTE DATA-REGION BLOCKS — oxide state diverged from C at/before %s:\n' "$base" "$opname"
                     sed -n '/^DATA /p;/  DEEP/p;/    +0x/p' "$xdir/xreport_$base.txt" | head -40 | sed 's/^/      /'
@@ -437,7 +455,7 @@ ximport_pass() {
     [ -n "$first_reject" ] && printf '   first REJECTED import:     %s → the last C-valid step is the previous one\n' "$first_reject"
     [ -n "$first_data_rewrite" ] && printf '   first C data rewrite:      %s → OpenZFS normalized oxide state here\n' "$first_data_rewrite"
     [ -z "$first_wedge" ] && [ -z "$first_reject" ] && [ -z "$first_data_rewrite" ] && \
-        printf '   all imported steps: C rewrote label region only — the oxide image sets are C-compatible at every retained step\n'
+        printf '   all imported steps: C rewrote label region or §1.1 mask-class words only — the oxide image sets are C-compatible at every retained step\n'
     return 0
 }
 
@@ -478,10 +496,11 @@ if [ "$MODE" != ximport ]; then
         printf ' → the operation that makes the two pools differ is: %s\n' "$FIRST_DATA_DIFF"
         printf '   inspect: %s/steps/*/report_*.txt (DEEP word-level dumps)\n' "$SWDIR"
     else
-        printf ' all steps: IDENTICAL or LABEL-ONLY — the pools do NOT diverge\n'
-        printf ' in any data-region block at any step. Next: the cross-import\n'
-        printf ' oracle (C imports each step image and rewrites what it\n'
-        printf ' considers invalid):\n'
+        printf ' all steps: IDENTICAL, LABEL-ONLY or MASKED-IDENTICAL —\n'
+        printf ' the pools do NOT diverge (any data-region differences are\n'
+        printf ' only §1.1 mask-class words: salt/guid/time/txg).\n'
+        printf ' Next: the cross-import oracle (C imports each step image\n'
+        printf ' and rewrites what it considers invalid):\n'
         printf '   %s --vdev=%s --mode=ximport --dangerous-ximport\n' "$0" "$VDEV"
     fi
 fi

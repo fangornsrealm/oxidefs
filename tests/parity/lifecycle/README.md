@@ -148,15 +148,17 @@ Block-level analysis tools (same directory):
 |------|--------------|
 | `lc_multiset.py` | md5 **content-bag** multiset of two images — separates *placement* differences from *content* differences |
 | `lc_blocks.py` | enumerates nonzero, non-label 4 KiB blocks grouped by content, with offsets + magic classification (ZAP_LEAF/ZAP_ROOT/SA/DNODE/OTHER) |
+| `lc_mask.py` | the **§1.1 mask table** — decodes a 4 KiB block **slot-by-slot** (512 B dnode/micro-ZAP/free slots; 16 K ZAP fat/leaf objects bleeding across slots and blocks) and emits the byte ranges whose words are expected to vary between two independent pools; `lc_bin.py diff` classifies every differing data word `[M]` (inside a mask range) vs `[R]` (a real divergence) |
 
-### Finding (2026-11-03): first data-region divergence = `create_pool` (step 1)
+### Finding: first data-region divergence = `create_pool` (step 1)
 
 All 20 steps complete rc=0 on both backends, but **step 1 already differs in the
 data region**, and no later step is comparable on raw bytes:
 
 - **Zero shared block content** between the two `leg_0.img` images
   (161 nonzero non-label blocks for oxide vs 52 for C; the multiset
-  intersection is empty) — i.e. it is not a placement difference.
+  intersection is empty) — the images share no 4 KiB block at all, so this
+  is a placement AND content divergence, not placement alone.
 - **Object numbering diverges**: C numbers MOS objects by its own allocation
   sequence (space maps 2–4, dsl dirs 32–42, feature zaps 51–53, config 128,
   sync_bplist 129, vdev_zap_map 256, log_spacemap_zap 261, ms space maps
@@ -164,21 +166,70 @@ data region**, and no later step is comparable on raw bytes:
   (root_dir=2, free_bpobj=11, config=23, log_spacemap_zap=33, ms_unflushed=40).
   Object ids appear in dnode bonuses, ZAP values, and dnode arrays, so
   **every cross-referencing block differs** → zero shared content.
-- **Micro-block packing**: oxide stores each 512 B micro-zap/dnode in a full
-  4 KiB block (`MOS_BLOCKSIZE`); C packs 8×512 B into one 4 KiB array block.
-  Reported allocation: `zpool get allocated` **140 K** vs `opool get allocated`
-  **2.39 M** (~17×).
-- Secondary: txg 1 vs 6 at snapshot time, and klarasystems-fork pool-dir
-  entries (`com.klarasystems:txg_log_time:*`) only C writes.
+- **Object geometry differs**: both legs pack MOS objects in 512 B slots
+  (a 4 KiB block = 8 slots: dnode / micro-ZAP / free; oxide places its ZAP
+  heads and micros at **non-4K** slot offsets — byte-verified in step 01),
+  but the container objects use different block sizes: oxide's dnode arrays
+  and ZAP fat/leaf objects are 16 KiB (dnode array = 32 slots; one FAT =
+  16 K header + 16 K leaf, `num_leafs=1`), while C's root is a 4 KiB `OBJSET`
+  block with the meta-dnode embedded and its pool dir a FAT with 2 leaf
+  blocks (measured — BINARY_PARITY_PLAN.md §1.3). Reported allocation:
+  `zpool get allocated` **140 K** vs `opool get allocated` **2.39 M** (~17×).
+- Secondary (original 2026-11-03 run): txg 1 vs 6 at snapshot time, and
+  klarasystems-fork pool-dir entries (`com.klarasystems:txg_log_time:*`).
 
-Suspected Rust source: `crates/oxidefs-zfs/src/dsl/pool/create.rs`
-`create_with_config`. Note its doc comment describes the sequential object ids
-as an intentional **"allocation-class" ordering** (C-importable by name, not
-byte-identical), and `dsl/pool/tests/create.rs` asserts that order
-(`root_dsobj == 15`). So this is a **byte-parity gap, not an import-parity
-gap**. If byte parity is the goal: renumber MOS objects to C's sequence and
-pack micro-zaps/dnodes into 512 B slots, then re-run the stepwise pass to
-confirm the first divergence moves past `create_pool`.
+**§1.1 mask class + `MASKED-IDENTICAL` (Components 4 + 5, 2026-11-08).** The
+contract (BINARY_PARITY_PLAN.md §1) allows differences **only** where C itself
+draws from RNG or wall clock — pool/dataset **salts**, `ds_guid` /
+`ds_fsid_guid`, creation times, ZAP salts, txg/time-stamped pool-dir entries,
+and the dnode block checksums over them — and requires oxide to use the same
+*class* of source. Since Component 4 (commit `309368ac`) the five salt/GUID
+identifiers are per-run random draws on the oxide side, and since Component 5
+the harness enforces the contract: `lc_bin.py diff` decodes **every
+differing data block slot-by-slot** (the 512 B slot model — dnode / micro-ZAP
+/ free slots, with 16 K ZAP fat/leaf objects spanning the block) and tags
+each differing word `[M]` (fully inside a mask range — expected to vary) or
+`[R]` (a real divergence), and reports
+
+- `STATUS IDENTICAL` — no differing blocks
+- `STATUS LABEL-ONLY` — differences only in the label/UB region
+- `STATUS MASKED-IDENTICAL` — data-region differences **only** in `[M]` words
+  (a pass verdict, weight 2, not a divergence)
+- `STATUS DATA-DIFF` — any `[R]` word
+
+The harness stop condition is unchanged: the first step with a genuine `[R]`
+word is `FIRST_DATA_DIFF`.
+
+**`create_pool` stays `DATA-DIFF` — and honestly so.** The object-numbering
+and geometry deltas above are **not** in the mask class, and the mask table
+cannot — and should not — hide them: OX and C place their MOS objects at
+entirely different offsets (at OX's ZAP offsets the C image is all-zero or
+all-`0xFF`), so `MASKED-IDENTICAL` is unreachable for `create_pool` until OX
+pool placement matches C (blocked on §1.8). The canonical target state for
+closing it is documented in BINARY_PARITY_PLAN.md §1.7–§1.11 (the
+`img2_0.img` canonical object table + definitive allocation list).
+
+Empirical ground truth behind the mask table (step-01 images, byte-verified
+2026-11-08):
+
+- **OX ZAP inventory**: 2 empty micro ZAPs (salts `0x29026553` @ `0x40ca00`,
+  `0x29011a37` @ `0x40fc00` — at 512 B slot offsets, **not** 4 KiB-aligned),
+  1 FAT head (salt `0x29010c49`, `zt_shift=10`, `num_leafs=1`,
+  `num_entries=1` @ `0x410200`; the 16 K header block spans
+  `0x410200..0x414200`), and 1 16 K leaf (`bs=14`, 1 entry @ `0x414200`,
+  spanning `0x414200..0x418200`). This is why the old 4 K-block-only probing
+  missed every OX salt — the reworked mask table now classifies each 4 KiB
+  block slot-by-slot, and the three OX salts classify `[M]`.
+- **C leg**: no ZAP magic (`ZBT_LEAF`/`ZBT_HEADER`/`ZBT_MICRO`, `ZAP_MAGIC`)
+  anywhere in the raw image, while ZAP-leaf-like name fragments appear in
+  low-entropy blocks — the C ZAP encoding is **unrecognized** by the
+  harness. Decoding it is Tier-B (`zdb` on the C leg), a follow-up, not part
+  of the mask-table fix. (The step-01 entropy scan — no 4 K block
+  ≥7.5 bits/byte in either image, max ≈6.2 — neither confirms nor rules out
+  LZ4 on C's leaf blocks: LZ4 of low-entropy metadata stays low-entropy, so
+  that question stays open until Tier-B.)
+
+Run `lc_bin.py diff --no-mask` to see the raw unmasked word split.
 
 Oracle used (the safe direction only): import the **C-built** image with C
 (`zpool import -d <dir> -F <name>`) and decode MOS with `zdb -dddd` (saved
@@ -508,5 +559,7 @@ operation:
 | `lifecycle_stepwise.sh` | the **stepwise binary-parity** driver: one op at a time, raw-image compare per step, first data-region divergence is the stop signal |
 | `lc_multiset.py` | md5 content-bag comparison of two images (placement vs content difference) |
 | `lc_blocks.py` | nonzero/non-label 4 KiB block enumeration grouped by content, with offsets + magic classification |
+| `lc_bin.py` | per-4 KiB-block manifests + the stepwise diff engine: `diff` classifies differing blocks LABEL/DATA, tags differing words `[M]`/`[R]` against the mask table, and prints `STATUS IDENTICAL|LABEL-ONLY|MASKED-IDENTICAL|DATA-DIFF` |
+| `lc_mask.py` | the §1.1 mask table (512 B slot model); standalone probe `lc_mask.py IMAGE --block N` + `--selftest` |
 | `results/` | `summary.tsv`, `FAILURES`, persisted fingerprints, `work/` cell scratch, `stepwise/` per-step images + `step_results.tsv` |
 | `commands/ofs/tests/lifecycle_parity.rs` | the Rust mirror (userspace debugging harness) + the cross-checked `OP_STEPS` |

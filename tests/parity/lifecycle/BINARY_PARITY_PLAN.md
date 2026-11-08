@@ -4,7 +4,12 @@ Status: **implementation in progress.** Component 0 (LZ4 + `blk_type`) landed
 2026-11-05 (§1.6, 1303/0, commit `61d454c2`); Component 3 Item 2 (front-unit
 sentinel) done 2026-11-04; **Component 4 (salt/GUID RNG parity) landed
 2026-11-08** (§1.15 — the five name-derived/FNV identifiers are now real
-random draws, workspace green, gate-3 label oracle PASS). The `create_pool` divergence is classified in §1.7
+random draws, workspace green, gate-3 label oracle PASS); **Component 5
+(harness mask table) landed 2026-11-08** (§1.1 enforced in the harness —
+`lc_mask.py` 512 B slot-model mask table, `lc_bin.py diff` `[M]`/`[R]` word
+classification, `STATUS MASKED-IDENTICAL` wired into
+`lifecycle_stepwise.sh`; `create_pool` remains `DATA-DIFF` — the OX↔C
+placement gap is not maskable, blocked on §1.8). The `create_pool` divergence is classified in §1.7
 (2026-11-05): the DSL core is **in parity by count (28 = 28)** and the whole
 remaining delta is ZAP/space-map objects + dnode geometry. The **1→32 numbering
 mechanism is now resolved** and the **canonical target is `img2_0.img`** — see
@@ -1525,6 +1530,30 @@ oddness/non-zero, `fsid != guid`).
 
 ### Component 5 — Harness mask & normalization
 
+**Status: items 1 + 3 + 5 DONE (2026-11-08); item 2 (Tier-B decoded
+comparison) open.** `lc_mask.py` landed as a standalone module under the
+**512 B slot model**: a 4 KiB vdev block is 8 slots, each a dnode / micro
+ZAP / free slot; a ZAP FAT head is the first slot of a 16 K header block
+and a leaf the first slot of a 16 K leaf block, so a block inside a leaf's
+span classifies `leaf` as a whole and the leaf's volatile value chains are
+decoded across the leaf's blocks. `lc_bin.py diff` tags every differing
+word `[M]` (inside a mask range) / `[R]` (real) and reports
+`STATUS MASKED-IDENTICAL` (weight 2) between `LABEL-ONLY` and `DATA-DIFF`;
+`lifecycle_stepwise.sh` wires it in — the `sed 's/^STATUS //p'` parser
+requires **single-token** statuses (`MASKED-IDENTICAL` is hyphenated for
+that reason, and `LABEL-ONLY (…)` is trimmed to its first token).
+`lc_mask.py --selftest` green; on the real step-01 OX image the three
+salts (`0x29026553`, `0x29011a37`, `0x29010c49`) now classify `[M]`.
+**`create_pool` remains `DATA-DIFF` — honestly:** OX and C place their MOS
+objects at entirely different offsets (at OX's ZAP offsets the C image is
+all-zero or all-`0xFF`), so `MASKED-IDENTICAL` is unreachable for
+`create_pool` until OX pool placement matches C (blocked on §1.8). The C
+leg's ZAP encoding is **unrecognized** by the harness (no ZAP magic
+anywhere in the raw C image; leaf-like name content in low-entropy blocks —
+the step-01 entropy scan, no 4 K block ≥7.5 bits/byte, neither confirms nor
+rules out LZ4: LZ4 of low-entropy metadata stays low-entropy) — that decode
+is part of item 2 (Tier-B, `zdb` on the C leg).
+
 1. **Mask table** in `lc_bin.py` (or a new `lc_mask.py`): per-decoded-field
    byte ranges — checksum salt (32 B, pool-dir ZAP value), `mz_salt` (8 B at
    micro-header offset), `ds_guid`/`ds_fsid_guid` (bonus offsets),
@@ -1543,6 +1572,8 @@ oddness/non-zero, `fsid != guid`).
 4. `man_*.img` are **text manifests — never byte-diff them**.
 5. Update `tests/parity/lifecycle/README.md`: replace the stale
    "allocation-class intentional" conclusion with the §1 contract.
+   (done 2026-11-08 — the stale "one 512 B object per 4 K block" / allocation
+   reading is replaced by the slot-model + §1 contract text)
 
 ### Component 6 — Test updates
 
