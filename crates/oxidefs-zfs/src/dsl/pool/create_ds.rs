@@ -145,6 +145,7 @@ impl DslPool {
                 ot::DSL_DIR,
                 ot::DSL_DIR,
                 &dsl_dir_bonus(
+                    self.creation_clock, // `dd_creation_time` — C dsl_dir.c:974
                     dsobj,
                     parent_dir,
                     childmap,

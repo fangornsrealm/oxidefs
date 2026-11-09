@@ -23,6 +23,38 @@ impl DslPool {
         (self.sb.vdev_size - DATA_START).saturating_sub(self.sb.free_space())
     }
 
+    /// Finding #3 (C `dsl_dataset_block_born`, dsl_dataset.c:139): charge one
+    /// data-objset block — `used` = the Σ `dva.asize` (the C `bp_get_dsize_sync`,
+    /// every replica), `comp` = the stored `psize` (`BP_GET_PSIZE`, once),
+    /// `uncomp` = the `ucsize` (`BP_GET_UCSIZE`, == `psize` for these metadata
+    /// blocks). Accumulates into [`Self::data_charge`] for the owning dataset —
+    /// the honest OX charge (C's target is LZ4-derived and differs; Finding #1).
+    pub(super) fn charge_data_block(&mut self, dsobj: u64, bp: &BlkPtr) {
+        let used = bp.blk_dva.iter().map(|d| d.asize).sum::<u64>();
+        let c = self.data_charge.entry(dsobj).or_insert((0, 0, 0));
+        c.0 = c.0.saturating_add(used);
+        c.1 = c.1.saturating_add(bp.psize);
+        c.2 = c.2.saturating_add(bp.psize);
+    }
+
+    /// Finding #3: the pool's total data charge (the Σ over every dataset's
+    /// data-objset blocks) as `(used, comp, uncomp)` — the head datasets'
+    /// `DD_USED_HEAD` breakdown class and `ds_referenced` / `ds_compressed` /
+    /// `ds_uncompressed` (a fresh dataset's `ds_unique` == its `ds_referenced`)
+    /// — the C `dsl_dataset_block_born` charge for the non-MOS space.
+    #[must_use]
+    pub(super) fn data_charge_total(&self) -> (u64, u64, u64) {
+        self.data_charge
+            .values()
+            .fold((0u64, 0u64, 0u64), |(mu, mc, mun), e| {
+                (
+                    mu.saturating_add(e.0),
+                    mc.saturating_add(e.1),
+                    mun.saturating_add(e.2),
+                )
+            })
+    }
+
     /// Space dirtied since the last [`Self::sync`] (C `dp_dirty_sync`).
     #[must_use]
     pub const fn dirty_space_used(&self) -> u64 {

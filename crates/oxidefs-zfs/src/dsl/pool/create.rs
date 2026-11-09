@@ -76,6 +76,7 @@ impl DslPool {
             mos_dirty: false,
             last_mos_root: None,
             dir_used_seed: None,
+            data_charge: BTreeMap::new(),
             top_space_maps: Vec::new(),
             log_sm_objs: Vec::new(),
             data_offs: BTreeMap::new(),
@@ -369,6 +370,7 @@ impl DslPool {
             ot::DSL_DIR,
             ot::DSL_DIR,
             &dsl_dir_bonus(
+                now, // `dd_creation_time` — C dsl_dir.c:974 gethrestime_sec()
                 root_ds,
                 0,
                 root_childmap,
@@ -386,6 +388,7 @@ impl DslPool {
             ot::DSL_DIR,
             ot::DSL_DIR,
             &dsl_dir_bonus(
+                now, // `dd_creation_time` — C dsl_dir.c:974 gethrestime_sec()
                 0,
                 root_dir,
                 mos_childmap,
@@ -403,6 +406,7 @@ impl DslPool {
             ot::DSL_DIR,
             ot::DSL_DIR,
             &dsl_dir_bonus(
+                now, // `dd_creation_time` — C dsl_dir.c:974 gethrestime_sec()
                 0,
                 root_dir,
                 free_childmap,
@@ -420,6 +424,7 @@ impl DslPool {
             ot::DSL_DIR,
             ot::DSL_DIR,
             &dsl_dir_bonus(
+                now, // `dd_creation_time` — C dsl_dir.c:974 gethrestime_sec()
                 origin_head,
                 root_dir,
                 origin_childmap,
@@ -1075,6 +1080,7 @@ impl DslPool {
             ..DslDatasetPhys::zeroed()
         };
         root.dd = DslDirPhys {
+            dd_creation_time: now, // C dsl_dir.c:974 gethrestime_sec()
             dd_head_dataset_obj: root_ds,
             dd_parent_obj: 0,
             dd_child_dir_zapobj: root_childmap,
@@ -1103,6 +1109,7 @@ impl DslPool {
         // create/destroy bookkeeping reads the dir's `dd_clones` ZAP from
         // here), so the in-memory record must mirror the on-disk bonus.
         let origin_dir_phys = DslDirPhys {
+            dd_creation_time: now, // C dsl_dir.c:974 gethrestime_sec()
             dd_head_dataset_obj: origin_head,
             dd_parent_obj: root_dir,
             dd_child_dir_zapobj: origin_childmap,
@@ -1164,6 +1171,7 @@ impl DslPool {
             mos_dirty: false,
             last_mos_root: None,
             dir_used_seed: Some((root_dir, mos_dir)),
+            data_charge: BTreeMap::new(),
             // The single top (`id` 0) — the one-group case of the per-top
             // space state (see [`TopSpaceMaps`]). The `metaslab_array` object
             // and every metaslab's space-map object are **pre-wired** to the
@@ -1614,39 +1622,120 @@ impl DslPool {
     /// `used` = its footprint).
     pub(super) fn seed_dir_used_space(&mut self, txg: Txg) -> OxideResult<()> {
         let (root_dir, mos_dir) = self.dir_used_seed.expect("dir seed is set");
-        let used = self.used_space();
-        if used != 0 {
-            self.seed_dir_bonus(root_dir, DD_USED_CHILD, used, txg)?;
-            self.seed_dir_bonus(mos_dir, DD_USED_HEAD, used, txg)?;
+        let total = self.used_space();
+        if total == 0 {
+            return Ok(());
         }
+        // Finding #3 (C `dp_mos_used_delta` + `dsl_dataset_block_born`): the
+        // pool's space splits into the **data** (the datasets' data objsets —
+        // the head datasets' `DD_USED_HEAD` class) and the **MOS** (the `$MOS`
+        // child). The data share is the honest OX charge accumulated as the ZPL
+        // blocks were written ([`Self::data_charge_total`]); the MOS share is
+        // the remainder (the C `$MOS` dir *is* the MOS). A triplicated MOS
+        // block reserves `copies` × its stored size, so `mos_used = copies ×
+        // mos_comp` — the same `used = copies × comp` a C single-vdev pool
+        // carries (`92160 = 3 × 30720`). (The C target's `comp` is
+        // LZ4-derived and differs from OX's honest `psize`; that residual is
+        // Finding #1.)
+        let (data_used, data_comp, data_uncomp) = self.data_charge_total();
+        let copies = self.sb.mos_copies().max(1) as u64;
+        let mos_used = total.saturating_sub(data_used);
+        let mos_comp = mos_used / copies;
+        let mos_uncomp = mos_comp; // MOS blocks are all metadata (C `dsl_pool_mos_diduse_space` asserts `comp == uncomp`)
+
+        // The root dir: the data (HEAD) + the MOS (CHILD). C `zdb -dddd`: root
+        // dir `used` = head REFER + $MOS child.
+        let mut root_bd = [0u64; DD_USED_NUM];
+        root_bd[DD_USED_HEAD] = data_used;
+        root_bd[DD_USED_CHILD] = mos_used;
+        let root_used = data_used.saturating_add(mos_used);
+        let root_comp = data_comp.saturating_add(mos_comp);
+        let root_uncomp = data_uncomp.saturating_add(mos_uncomp);
+        self.seed_dir_bonus(root_dir, root_used, root_comp, root_uncomp, root_bd, txg)?;
+
+        // The `$MOS` dir: its own footprint, all under `DD_USED_HEAD` (no head
+        // dataset — C charges MOS space straight to the $MOS dir's HEAD class).
+        let mut mos_bd = [0u64; DD_USED_NUM];
+        mos_bd[DD_USED_HEAD] = mos_used;
+        self.seed_dir_bonus(mos_dir, mos_used, mos_comp, mos_uncomp, mos_bd, txg)?;
+
+        // The root dataset's own charge (C `dsl_dataset_block_born`): its
+        // referenced / compressed / uncompressed = the data, and a fresh
+        // dataset's unique == its referenced (all its blocks are unique to the
+        // head — no snapshots yet).
+        self.seed_ds_bonus(
+            self.root_dsobj,
+            data_used,
+            data_comp,
+            data_uncomp,
+            data_used,
+            txg,
+        )?;
+
         // Keep the in-memory mirror coherent (C `dp_map`) so `prop_used()` and
         // the final-pack re-read agree with the durable bonus.
         if let Some(ds) = self.datasets.get_mut(&self.root_dsobj) {
-            ds.dd.dd_used_bytes = used;
-            ds.dd.dd_compressed_bytes = used;
-            ds.dd.dd_uncompressed_bytes = used;
+            ds.dd.dd_used_bytes = root_used;
+            ds.dd.dd_compressed_bytes = root_comp;
+            ds.dd.dd_uncompressed_bytes = root_uncomp;
             ds.dd.dd_flags |= DD_FLAG_USED_BREAKDOWN;
-            ds.dd.dd_used_breakdown[DD_USED_CHILD] = used;
+            ds.dd.dd_used_breakdown = root_bd;
+            ds.ds.ds_referenced_bytes = data_used;
+            ds.ds.ds_compressed_bytes = data_comp;
+            ds.ds.ds_uncompressed_bytes = data_uncomp;
+            ds.ds.ds_unique_bytes = data_used;
         }
         Ok(())
     }
 
-    /// Set one dir record's used-space bonus fields to `used` (the
-    /// `breakdown_idx` class carrying the whole `used` so the breakdown sums
-    /// to `dd_used_bytes`), preserving the record's other fields (the head /
-    /// parent / child-map / props wiring from [`Self::create_with_config`]).
-    /// The dnode record is rewritten in place (no new space is allocated and
-    /// the value is not invalidated), and the next [`Self::assemble_mos_root`]
-    /// pack carries it into the C-visible dnode array. A **C-view** record
-    /// (a slot in the packed array block) is rewritten through the ARC (the
+    /// Read one MOS record's dnode (verifying its bonus holds exactly
+    /// `bonus_size` bytes) for an in-place bonus rewrite. A corrupt
+    /// `dn_bonuslen` (a bit-flip, a torn dnode write) is rejected — the
+    /// `&dn.bonus()[..bonus_size]` slice or the `copy_from_slice` in the caller
+    /// would otherwise panic (an out-of-bounds read or a length-mismatched
+    /// write): a kernel oops on a storage path.
+    pub(super) fn read_mos_dnode(
+        &self,
+        obj: u64,
+        bonus_size: usize,
+        txg: Txg,
+    ) -> OxideResult<DnodePhys> {
+        let offset = self
+            .sb
+            .objset(MOS_OBJSET_ID)
+            .expect("MOS objset present")
+            .objects
+            .get(&obj)
+            .copied()
+            .ok_or(Error::Corrupt)?;
+        // The record's array-block index (32 dnodes per 16 KiB block) for the
+        // C-view ARC keying (`(MOS, 0, 0, block-index)`).
+        const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64;
+        let record =
+            self.read_record_for_pack(MOS_OBJSET_ID, obj, offset, obj / SLOTS_PER_BLOCK, txg)?;
+        let dn = DnodePhys::from_bytes(&record);
+        if dn.dn_bonuslen as usize != bonus_size {
+            return Err(Error::Corrupt);
+        }
+        Ok(dn)
+    }
+
+    /// Write one MOS record's dnode back in place (no new space is allocated
+    /// and the value is not invalidated), so the next [`Self::assemble_mos_root`]
+    /// pack carries it into the C-visible dnode array. A **C-view** record (a
+    /// slot in the packed array block) is rewritten through the ARC (the
     /// [`Self::wire_dataset_bp`] pattern): a raw write there would bypass the
-    /// ARC cache, and the pack's `read_record_for_pack` would then re-pack
-    /// the stale cached block, clobbering the seeded bonus.
-    pub(super) fn seed_dir_bonus(
+    /// ARC cache, and the pack's `read_record_for_pack` would then re-pack the
+    /// stale cached block, clobbering the rewritten bonus. The in-place write
+    /// is legal while the block's stored (LZ4) size fits the reservation's
+    /// charged units (C compresses before allocating — a grown write within the
+    /// reserved units is what C re-writes in place); a write past the units
+    /// COWs to a fresh raw home (the pack carries it with its size-safe
+    /// reserve/reuse).
+    pub(super) fn write_mos_dnode(
         &mut self,
-        dir_obj: u64,
-        breakdown_idx: usize,
-        used: u64,
+        obj: u64,
+        dn: &DnodePhys,
         txg: Txg,
     ) -> OxideResult<()> {
         let offset = self
@@ -1654,49 +1743,12 @@ impl DslPool {
             .objset(MOS_OBJSET_ID)
             .expect("MOS objset present")
             .objects
-            .get(&dir_obj)
+            .get(&obj)
             .copied()
             .ok_or(Error::Corrupt)?;
-        // The record's array-block index (32 dnodes per 16 KiB block) for
-        // the C-view ARC keying (`(MOS, 0, 0, block-index)`).
         const SLOTS_PER_BLOCK: u64 = (1 << 14) / DNODE_MIN_SIZE as u64;
-        let record = self.read_record_for_pack(
-            MOS_OBJSET_ID,
-            dir_obj,
-            offset,
-            dir_obj / SLOTS_PER_BLOCK,
-            txg,
-        )?;
-        let mut dn = DnodePhys::from_bytes(&record);
-        let bonuslen = dn.dn_bonuslen as usize;
-        // The dir record's bonus must hold exactly one `DslDirPhys` (seeded
-        // with `dn_bonuslen == DSL_DIR_PHYS_SIZE`). A corrupt `dn_bonuslen`
-        // (a bit-flip, a torn dnode write) would otherwise make the
-        // `&dn.bonus()[..bonuslen]` slice or the `copy_from_slice` below panic
-        // (an out-of-bounds read or a length-mismatched write) — a kernel oops
-        // on a storage path. Reject the record as corrupt instead.
-        if bonuslen != DSL_DIR_PHYS_SIZE {
-            return Err(Error::Corrupt);
-        }
-        let mut dd = DslDirPhys::from_bytes(&dn.bonus()[..bonuslen]);
-        dd.dd_used_bytes = used;
-        dd.dd_compressed_bytes = used;
-        dd.dd_uncompressed_bytes = used;
-        dd.dd_flags |= DD_FLAG_USED_BREAKDOWN;
-        dd.dd_used_breakdown[breakdown_idx] = used;
-        dn.bonus_mut()[..bonuslen].copy_from_slice(&dd.to_bytes());
-        if let Some((bp_arr, slot)) = self.sb.c_views.get(&(MOS_OBJSET_ID, dir_obj)).copied() {
-            // In-place slot rewrite through the ARC (see above): the cache
-            // entry is refreshed in place, and `c_views` keeps the final
-            // blkptr (fresh checksum), so the pack reads the seeded record.
-            // The in-place write is legal while the block's stored (LZ4) size
-            // fits the reservation's charged units (C compresses before
-            // allocating — a grown write within the reserved units is what C
-            // re-writes in place); only a write past the units itself would
-            // spill into adjacent live space, and then the record COWs to a
-            // fresh raw home (the pack carries it with its size-safe
-            // reserve/reuse).
-            let zb = Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, dir_obj / SLOTS_PER_BLOCK);
+        if let Some((bp_arr, slot)) = self.sb.c_views.get(&(MOS_OBJSET_ID, obj)).copied() {
+            let zb = Zbookmark::from_parts(MOS_OBJSET_ID, 0, 0, obj / SLOTS_PER_BLOCK);
             let mut block = self
                 .arc
                 .read(zb, &bp_arr, txg, &self.exec)
@@ -1706,19 +1758,69 @@ impl DslPool {
             let stored = lz4_stored_size(&block).unwrap_or(block.len()) as u64;
             if stored > self.sb.reserved_bytes(bp_arr.blk_dva[0].asize) {
                 self.sb
-                    .cow_c_view(MOS_OBJSET_ID, dir_obj, &dn.to_bytes(), txg, &self.exec)?;
+                    .cow_c_view(MOS_OBJSET_ID, obj, &dn.to_bytes(), txg, &self.exec)?;
             } else {
                 let final_bp = self
                     .arc
                     .write(zb, &bp_arr, &block, txg, &self.exec)
                     .map_err(zio_err)?;
                 self.sb
-                    .refresh_c_view_block(MOS_OBJSET_ID, dir_obj / SLOTS_PER_BLOCK, final_bp);
+                    .refresh_c_view_block(MOS_OBJSET_ID, obj / SLOTS_PER_BLOCK, final_bp);
             }
         } else {
             self.write_dnode_record(offset, &dn.to_bytes(), txg)?;
         }
         Ok(())
+    }
+
+    /// Set one dir record's used-space bonus fields (the C `dp_mos_used_delta`
+    /// seed): `used` / `comp` / `uncomp` and the `dd_used_breakdown` (summing
+    /// to `used`, C's `ZFS_DEBUG` assert), preserving the record's other
+    /// fields (the head / parent / child-map / props wiring from
+    /// [`Self::create_with_config`]).
+    pub(super) fn seed_dir_bonus(
+        &mut self,
+        dir_obj: u64,
+        used: u64,
+        comp: u64,
+        uncomp: u64,
+        breakdown: [u64; DD_USED_NUM],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let mut dn = self.read_mos_dnode(dir_obj, DSL_DIR_PHYS_SIZE, txg)?;
+        let bonuslen = dn.dn_bonuslen as usize;
+        let mut dd = DslDirPhys::from_bytes(&dn.bonus()[..bonuslen]);
+        dd.dd_used_bytes = used;
+        dd.dd_compressed_bytes = comp;
+        dd.dd_uncompressed_bytes = uncomp;
+        dd.dd_flags |= DD_FLAG_USED_BREAKDOWN;
+        dd.dd_used_breakdown = breakdown;
+        dn.bonus_mut()[..bonuslen].copy_from_slice(&dd.to_bytes());
+        self.write_mos_dnode(dir_obj, &dn, txg)
+    }
+
+    /// Set one dataset record's charge bonus fields (the C
+    /// `dsl_dataset_block_born` seed): `ds_referenced` / `ds_compressed` /
+    /// `ds_uncompressed` / `ds_unique`, preserving the record's other fields
+    /// (the dir / snap-chain / guids wiring from [`Self::create_with_config`]).
+    pub(super) fn seed_ds_bonus(
+        &mut self,
+        ds_obj: u64,
+        referenced: u64,
+        comp: u64,
+        uncomp: u64,
+        unique: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let mut dn = self.read_mos_dnode(ds_obj, DSL_DATASET_PHYS_SIZE, txg)?;
+        let bonuslen = dn.dn_bonuslen as usize;
+        let mut ds = DslDatasetPhys::from_bytes(&dn.bonus()[..bonuslen]);
+        ds.ds_referenced_bytes = referenced;
+        ds.ds_compressed_bytes = comp;
+        ds.ds_uncompressed_bytes = uncomp;
+        ds.ds_unique_bytes = unique;
+        dn.bonus_mut()[..bonuslen].copy_from_slice(&ds.to_bytes());
+        self.write_mos_dnode(ds_obj, &dn, txg)
     }
 
     /// Allocate + write the root dataset's data objset — the **golden ZPL
@@ -1840,6 +1942,9 @@ impl DslPool {
             txg,
         )?;
         bp.fill = z::ROOT_FILL;
+        // Finding #3: the objset root is part of the dataset's data (charge it
+        // like the tree blocks it references).
+        self.charge_data_block(dsobj, &bp);
         Ok(bp)
     }
 
@@ -1871,6 +1976,8 @@ impl DslPool {
             txg,
         )?;
         bp.fill = fill;
+        // Finding #3: charge this data block (C `dsl_dataset_block_born`).
+        self.charge_data_block(dsobj, &bp);
         Ok(bp)
     }
 

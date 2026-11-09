@@ -308,6 +308,7 @@ impl DslPool {
             mos_dirty: false,
             last_mos_root: None,
             dir_used_seed: None,
+            data_charge: BTreeMap::new(),
             top_space_maps,
             log_sm_objs,
             data_offs: BTreeMap::new(),

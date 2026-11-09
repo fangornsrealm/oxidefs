@@ -82,7 +82,14 @@ impl DslPool {
                     txg,
                     &self.exec,
                 )?;
-                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)), txg, &self.arc, &self.exec)?;
+                mos.write(
+                    z,
+                    0,
+                    zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
+                    txg,
+                    &self.arc,
+                    &self.exec,
+                )?;
                 next_clones_zap = z;
             }
             if clones_zap == 0 {
@@ -96,7 +103,14 @@ impl DslPool {
                     txg,
                     &self.exec,
                 )?;
-                mos.write(z, 0, zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)), txg, &self.arc, &self.exec)?;
+                mos.write(
+                    z,
+                    0,
+                    zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
+                    txg,
+                    &self.arc,
+                    &self.exec,
+                )?;
                 clones_zap = z;
             }
             self.sb = mos.close();
@@ -505,6 +519,7 @@ impl DslPool {
                 ot::DSL_DIR,
                 ot::DSL_DIR,
                 &dsl_dir_bonus(
+                    self.creation_clock, // `dd_creation_time` — C dsl_dir.c:974
                     dsobj,
                     parent_dir,
                     childmap,

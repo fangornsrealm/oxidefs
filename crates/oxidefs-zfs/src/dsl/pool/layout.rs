@@ -112,8 +112,13 @@ pub(super) fn zvol_bonus(volsize: u64, volblocksize: u64) -> [u8; ZVOL_BONUS_LEN
 /// clone's origin dataset (the root dir: the `$ORIGIN` origin snap), and
 /// `dd_clones` names the origin dir's `DSL_CLONES` ZAP (type 52, seeded with
 /// each clone's dsobj — C `zap_add_int`).
+///
+/// `creation_time` is the dir's `dd_creation_time` (C `dsl_dir.c:974`
+/// `ddphys->dd_creation_time = gethrestime_sec()`): the wall-clock seconds
+/// at creation (Finding #3 — C pools carry the per-run create time, not 0).
 #[must_use]
 pub(super) fn dsl_dir_bonus(
+    creation_time: u64,
     head: u64,
     parent: u64,
     childmap: u64,
@@ -123,6 +128,7 @@ pub(super) fn dsl_dir_bonus(
     clones: u64,
 ) -> [u8; DSL_DIR_PHYS_SIZE] {
     DslDirPhys {
+        dd_creation_time: creation_time,
         dd_head_dataset_obj: head,
         dd_parent_obj: parent,
         dd_child_dir_zapobj: childmap,

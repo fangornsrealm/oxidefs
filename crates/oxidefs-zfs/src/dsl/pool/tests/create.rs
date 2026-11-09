@@ -1479,13 +1479,17 @@ pub(super) fn data_objset_is_a_valid_zfs_objset_and_wired() {
     assert_eq!(bp.blk_dva[0].offset, root.blk_dva[0].offset);
 }
 
-/// Defect #2 oracle — the used-space seed: after the full C-MOS commit +
-/// sync + final pack, the packed dnode-array block's root-dir (obj 32) and
-/// $MOS-dir (obj 35) records must byte-match the in-memory bonuses and
-/// carry the C `dp_mos_used_delta` seed (used/compressed/uncompressed ==
-/// the pool's `used_space()`, the `DD_USED_CHILD` breakdown class summing
-/// to it). Prints the exact divergent bonus-relative byte ranges on
-/// failure.
+/// Defect #2 / Finding #3 oracle — the used-space seed: after the full
+/// C-MOS commit + sync + final pack, the packed dnode-array block's
+/// root-dir (obj 32) and $MOS-dir (obj 35) records must byte-match the
+/// in-memory bonuses and carry the honest C `dp_mos_used_delta` seed — the
+/// pool's `used_space()` split into the data share (the root dataset's
+/// charged ZPL blocks, the root dir's `DD_USED_HEAD` class) and the MOS
+/// share (the root dir's `DD_USED_CHILD` / the $MOS dir's `DD_USED_HEAD`),
+/// with `comp = used / copies` for the triplicated MOS. The root dataset
+/// bonus carries the data share as its ref/comp/uncomp/unique charge
+/// (C `dsl_dataset_block_born`). Prints the exact divergent bonus-relative
+/// byte ranges on failure.
 #[test]
 pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
     let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
@@ -1536,18 +1540,30 @@ pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
         );
     }
 
-    // The used-space seed (C `dp_mos_used_delta`): both dirs carry the
-    // pool's allocated space, with a single-class breakdown that sums to
-    // it (the root dir under `DD_USED_CHILD`, the $MOS dir under
-    // `DD_USED_HEAD`).
+    // The used-space seed (C `dp_mos_used_delta` + `dsl_dataset_block_born`,
+    // Finding #3): the pool's space splits into the **data** (the root
+    // dataset's charged data objset — the root dir's `DD_USED_HEAD` class)
+    // and the **MOS** (the `$MOS` child — the root dir's `DD_USED_CHILD`)
+    // : `used = data + mos`, `comp = data_comp + mos_used / copies` (a
+    // triplicated MOS block reserves `copies` × its stored size), and the
+    // MOS metadata share carries `comp == uncomp`.
     let used = pool.used_space();
     assert!(used > 0, "a fresh pool has allocated space");
-    let used3: Vec<u8> = [used, used, used]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let used8 = used.to_le_bytes();
-    let check = |objid: u64, expected: &DslDirPhys, label: &str| {
+    let (data_used, data_comp, data_uncomp) = pool.data_charge_total();
+    assert!(data_used > 0, "the ZPL tree's blocks were charged");
+    let copies = pool.sb.mos_copies().max(1) as u64;
+    let mos_used = used.saturating_sub(data_used);
+    let mos_comp = mos_used / copies;
+    let root_comp = data_comp.saturating_add(mos_comp);
+    let root_uncomp = data_uncomp.saturating_add(mos_comp);
+    let check = |objid: u64,
+                 expected: &DslDirPhys,
+                 label: &str,
+                 used_v: u64,
+                 comp_v: u64,
+                 uncomp_v: u64,
+                 head_v: u64,
+                 child_v: u64| {
         let rec = &arr[(objid as usize) * DNODE_MIN_SIZE..(objid as usize + 1) * DNODE_MIN_SIZE];
         let phys = DnodePhys::from_bytes(rec);
         assert_eq!(phys.dn_type, ot::DSL_DIR, "{label}: type is dsl_dir");
@@ -1574,28 +1590,33 @@ pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
             }
             panic!("{label}: bonus mismatch; divergent bonus-relative ranges: {ranges:?}");
         }
-        // The used-space seed: used / compressed / uncompressed all carry
-        // the pool's allocated space, and the root dir's `DD_USED_CHILD`
-        // breakdown class (offset 120) sums to it.
+        // The used-space seed: used / compressed / uncompressed carry the
+        // dir's honest split, and the `DD_USED_HEAD` / `DD_USED_CHILD`
+        // breakdown classes (offsets 104 / 120) carry the data / MOS
+        // shares — summed across both they equal `used_space()`.
+        let triple = [used_v, comp_v, uncomp_v]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>();
         assert_eq!(
             &in_mem[40..64],
-            used3.as_slice(),
-            "{label}: used/compressed/uncompressed == used_space()"
-        );
-        assert_eq!(
-            &in_mem[120..128],
-            &used8,
-            "{label}: breakdown[CHILD] == used_space()"
+            triple.as_slice(),
+            "{label}: used/comp/uncomp == honest split"
         );
         assert_eq!(
             &on_disk[40..64],
-            used3.as_slice(),
-            "{label}: on-disk used/compressed/uncompressed == used_space()"
+            triple.as_slice(),
+            "{label}: on-disk used/comp/uncomp == honest split"
         );
         assert_eq!(
-            &on_disk[120..128],
-            &used8,
-            "{label}: on-disk breakdown[CHILD] == used_space()"
+            &in_mem[104..112],
+            &head_v.to_le_bytes(),
+            "{label}: breakdown[HEAD] == data share"
+        );
+        assert_eq!(
+            &in_mem[120..128],
+            &child_v.to_le_bytes(),
+            "{label}: breakdown[CHILD] == MOS share"
         );
     };
 
@@ -1603,10 +1624,16 @@ pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
         32,
         &pool.dataset(pool.root_dsobj()).expect("root dataset").dd,
         "root dir (obj 32)",
+        used,
+        root_comp,
+        root_uncomp,
+        data_used,
+        mos_used,
     );
     // The $MOS dir (obj 35) has no head dataset (no `DslDataset` view),
-    // but it carries the same used-space seed under `DD_USED_HEAD`
-    // (its own footprint), so the packed on-disk bytes must match.
+    // but it carries its own MOS footprint under `DD_USED_HEAD` (used =
+    // `mos_used`, comp/uncomp = `mos_used / copies`), so the packed
+    // on-disk bytes must carry those.
     let mos_rec = &arr[35 * DNODE_MIN_SIZE..36 * DNODE_MIN_SIZE];
     assert_eq!(
         DnodePhys::from_bytes(mos_rec).dn_type,
@@ -1614,15 +1641,41 @@ pub(super) fn oracle_root_and_mos_dir_records_match_in_memory() {
         "obj 35 is dsl_dir"
     );
     let mos_bonus = &mos_rec[192..192 + DSL_DIR_PHYS_SIZE];
+    let mos_triple = [mos_used, mos_comp, mos_comp]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<u8>>();
     assert_eq!(
         &mos_bonus[40..64],
-        used3.as_slice(),
-        "$MOS dir: on-disk used/compressed/uncompressed == used_space()"
+        mos_triple.as_slice(),
+        "$MOS dir: on-disk used/comp/uncomp == (mos_used, mos_comp, mos_comp)"
     );
     assert_eq!(
         &mos_bonus[104..112],
-        &used8,
-        "$MOS dir: on-disk breakdown[HEAD] == used_space()"
+        &mos_used.to_le_bytes(),
+        "$MOS dir: on-disk breakdown[HEAD] == mos_used"
+    );
+
+    // The root dataset's own charge (C `dsl_dataset_block_born`, Finding
+    // #3): referenced / compressed / uncompressed = the data share, and a
+    // fresh dataset's unique == its referenced (every block is unique to
+    // the head — no snapshots yet).
+    let root_ds = pool.dataset(pool.root_dsobj()).expect("root dataset");
+    assert_eq!(
+        root_ds.ds.ds_referenced_bytes, data_used,
+        "root ds referenced == data charge"
+    );
+    assert_eq!(
+        root_ds.ds.ds_compressed_bytes, data_comp,
+        "root ds compressed == data charge"
+    );
+    assert_eq!(
+        root_ds.ds.ds_uncompressed_bytes, data_uncomp,
+        "root ds uncompressed == data charge"
+    );
+    assert_eq!(
+        root_ds.ds.ds_unique_bytes, data_used,
+        "root ds unique == referenced (fresh dataset)"
     );
 }
 

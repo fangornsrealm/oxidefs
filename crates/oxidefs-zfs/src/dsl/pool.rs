@@ -91,8 +91,8 @@ use crate::zfsfs::Zfs;
 
 use super::abi::{
     DslDatasetPhys, DslDirPhys, DD_FLAG_USED_BREAKDOWN, DD_USED_CHILD, DD_USED_CHILD_RSRV,
-    DD_USED_HEAD, DD_USED_REFRSRV, DD_USED_SNAP, DSL_DATASET_PHYS_SIZE, DSL_DIR_PHYS_SIZE,
-    DS_FLAG_DEFER_DESTROY, DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
+    DD_USED_HEAD, DD_USED_NUM, DD_USED_REFRSRV, DD_USED_SNAP, DSL_DATASET_PHYS_SIZE,
+    DSL_DIR_PHYS_SIZE, DS_FLAG_DEFER_DESTROY, DS_FLAG_INCONSISTENT, DS_FLAG_UNIQUE_ACCURATE,
 };
 use super::dataset::{DslDataset, DSL_DATASET_SPACE};
 use super::feature::{POOL_FEATURES, POOL_FEATURE_ENABLED_TXG};
@@ -373,6 +373,16 @@ pub struct DslPool {
     /// differ and whose bonuses C already seeded) — so the seed never rewrites
     /// the wrong records.
     dir_used_seed: Option<(u64, u64)>,
+    /// Finding #3 (the C `dsl_dataset_block_born` charge ledger): per
+    /// dataset dsobj, the `(used, comp, uncomp)` of its data-objset blocks,
+    /// accumulated as the ZPL tree blocks are written ([`Self::charge_data_block`])
+    /// — the C `bp_get_dsize_sync` / `BP_GET_PSIZE` / `BP_GET_UCSIZE` (the
+    /// **honest** OX charge, versus C's LZ4-compressed target). The root
+    /// dataset's `ds_referenced` / `ds_compressed` / `ds_uncompressed` /
+    /// `ds_unique` and its dir's `DD_USED_HEAD` breakdown class are seeded
+    /// from this at [`Self::seed_dir_used_space`]; the `$MOS` share is the
+    /// pool's `used_space()` minus this total (the C `$MOS` dir = the MOS).
+    data_charge: BTreeMap<u64, (u64, u64, u64)>,
     /// K9 item 4 (B→A sync write-back) + K7-4 (multi-top A→B import): one
     /// [`TopSpaceMaps`] per top-level vdev, in vdev-id order — C's
     /// `metaslab_sync` iterates every top's metaslabs (see the struct),

@@ -68,14 +68,20 @@ def main():
                   f"used={v[5]}/{v[6]}/{v[7]} quota={v[8]} resv={v[9]} "
                   f"props={v[10]} deleg={v[11]} flags={v[12]} "
                   f"breakdown={list(v[13:20])}")
-        elif t == 16 and bonuslen >= 280:  # DSL_DATASET
-            v = struct.unpack_from("<18Q", bonus, 0)
+        elif t in (16, 196) and bonuslen >= 280:  # DSL_DATASET (0x10; ZAP-ified 0x80|0x40|0x04)
+            v = struct.unpack_from("<16Q", bonus, 0)
+            dsbp = decode_blkptr(bonus, 128)  # ds_bp at offset 128 (128 B)
+            tail = struct.unpack_from("<3Q", bonus, 256)  # clones/props/userrefs
+            a, vd, o, g = dsbp["dva"][0]
             print(f"obj {oid} DSL_DATASET: dir={v[0]} prev={v[1]}/{v[2]} "
                   f"next={v[3]} snapnames={v[4]} children={v[5]} "
                   f"crt={v[6]}/{v[7]} deadlist={v[8]} "
                   f"ref={v[9]}/{v[10]}/{v[11]} uniq={v[12]} "
                   f"fsid={v[13]:#x} guid={v[14]:#x} flags={v[15]} "
-                  f"clones={v[16]} props={v[17]}")
+                  f"bp=(asize={a} vdev={vd} off=0x{o:x} lsize={dsbp['lsize']} "
+                  f"psize={dsbp['psize']} comp={dsbp['comp']} "
+                  f"type={dsbp['typ']}) "
+                  f"clones={tail[0]} props={tail[1]} userrefs={tail[2]}")
         elif t == 5 and bonuslen >= 48:  # BPOBJ
             v = struct.unpack_from("<6Q", bonus, 0)
             print(f"obj {oid} BPOBJ: {v}")
