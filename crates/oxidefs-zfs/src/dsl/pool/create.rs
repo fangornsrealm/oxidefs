@@ -1847,9 +1847,10 @@ impl DslPool {
     /// - [`Error::NoSpaceLeft`] — the vdev is too small for the ZPL tree;
     /// - the mapped ZIO error on a write failure.
     pub fn assemble_data_objset_root(&mut self, txg: Txg) -> OxideResult<BlkPtr> {
-        let (_, os_off) = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
-        self.data_root_offs.insert(self.root_dsobj, os_off);
-        self.write_data_objset_root_at(self.root_dsobj, os_off, txg)
+        let bp = self.write_data_objset_root_at(self.root_dsobj, None, txg)?;
+        self.data_root_offs
+            .insert(self.root_dsobj, bp.blk_dva[0].offset);
+        Ok(bp)
     }
 
     /// Assemble `dsobj`'s data objset (the [`crate::dsl::zpl_fixture`] golden ZPL tree)
@@ -1858,7 +1859,7 @@ impl DslPool {
     pub(super) fn write_data_objset_root_at(
         &mut self,
         dsobj: u64,
-        offset: u64,
+        offset: Option<u64>,
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
         use crate::dsl::zpl_fixture as z;
@@ -1927,18 +1928,34 @@ impl DslPool {
         zpl_patch_bp(&mut l5, 0, &bl4);
         let bl5 = self.zpl_block(dsobj, 11, &l5, ot::DNODE, 5, z::LEVEL_FILL, txg)?;
 
-        // The objset root last (at the recorded offset — in place on
-        // re-assembly): re-point the meta-dnode's slot 0 at L5.
+        // The objset root last (in place on re-assembly): re-point the
+        // meta-dnode's slot 0 at L5. C compresses **before** allocating, so a
+        // fresh root is reserved at its LZ4-stored size (the free path reads
+        // back the persisted stored `asize`); an in-place re-assembly reuses
+        // the recorded offset (Finding #1).
         let mut root = z::ROOT.to_vec();
         zpl_patch_bp(&mut root, z::ROOT_META_SLOT0, &bl5);
+        let root_off = match offset {
+            Some(o) => o,
+            None => {
+                let stored =
+                    crate::compress::lz4_stored_size(&root).unwrap_or(OBJSET_PHYS_SIZE_V3) as u64;
+                let (_, o) = self.sb.alloc_block(stored)?;
+                o
+            }
+        };
+        // The objset root is a metadata block (C `dmu_write_policy` / `ismd`)
+        // ⇒ **LZ4** even on a `compression=off` pool (Finding #1) — the same
+        // writer as the tree's level / leaf / body blocks.
         let zb = Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0);
-        let mut bp = self.write_plain_block(
+        let mut bp = self.write_arc_block(
             OBJSET_PHYS_SIZE_V3 as u64,
-            [(0, offset + 1), (0, 0), (0, 0)],
+            [(0, root_off + 1), (0, 0), (0, 0)],
             ot::OBJSET,
             0,
             zb,
             &root,
+            ZioCompress::Lz4,
             txg,
         )?;
         bp.fill = z::ROOT_FILL;
@@ -1948,9 +1965,13 @@ impl DslPool {
         Ok(bp)
     }
 
-    /// Allocate + write one plain (uncompressed, fletcher4) block of the
-    /// golden ZPL tree, returning the block pointer that references it
-    /// (C's `fill` carried verbatim; the ARC path fills the digest).
+    /// Allocate + write one block of the golden ZPL tree, returning the block
+    /// pointer that references it (C's `fill` carried verbatim; the ARC path
+    /// fills the digest). C `dmu_write_policy` (`ismd`: the tree's blocks are
+    /// all metadata types) ⇒ **LZ4** even on a `compression=off` pool
+    /// (Finding #1) — the same writer the MOS blocks use, resolved to the
+    /// C-exact `lz4_stored_size` (genuinely incompressible blocks fall back to
+    /// OFF, exactly as C does).
     pub(super) fn zpl_block(
         &mut self,
         dsobj: u64,
@@ -1961,18 +1982,25 @@ impl DslPool {
         fill: u64,
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
-        let (_, off) = self.sb.alloc_block(data.len() as u64)?;
+        // C compresses **before** allocating (`zio_write_compress`): the
+        // reservation is the LZ4-stored size (or the logical size when the
+        // block is incompressible → OFF), **not** the logical size — the free
+        // path reads back the persisted stored `asize`, so over-reserving the
+        // compression savings would leak them on free (Finding #1).
+        let stored = crate::compress::lz4_stored_size(data).unwrap_or(data.len()) as u64;
+        let (_, off) = self.sb.alloc_block(stored)?;
         // The data objset's id is the dataset's dnode id in the MOS (C
         // `dp_map` key) — the ARC key space of its blocks (unique per
         // (dataset, slot)).
         let zb = Zbookmark::from_parts(dsobj, slot, 0, 0);
-        let mut bp = self.write_plain_block(
+        let mut bp = self.write_arc_block(
             data.len() as u64,
             [(0, off + 1), (0, 0), (0, 0)],
             type_,
             level,
             zb,
             data,
+            ZioCompress::Lz4,
             txg,
         )?;
         bp.fill = fill;
@@ -2004,15 +2032,9 @@ impl DslPool {
         if self.origin_datasets.contains(&dsobj) {
             return Err(Error::InvalidArgument);
         }
-        let off = match self.data_root_offs.get(&dsobj).copied() {
-            Some(o) => o,
-            None => {
-                let (_, o) = self.sb.alloc_block(OBJSET_PHYS_SIZE_V3 as u64)?;
-                self.data_root_offs.insert(dsobj, o);
-                o
-            }
-        };
-        let bp = self.write_data_objset_root_at(dsobj, off, txg)?;
+        let recorded = self.data_root_offs.get(&dsobj).copied();
+        let bp = self.write_data_objset_root_at(dsobj, recorded, txg)?;
+        self.data_root_offs.insert(dsobj, bp.blk_dva[0].offset);
         self.wire_dataset_bp(dsobj, txg, bp)?;
         Ok(bp)
     }
@@ -2271,6 +2293,10 @@ impl DslPool {
             for off in offs.level0.split_off(n_blocks as usize) {
                 if let Some(o) = off {
                     self.sb.free_block(0, o, DNODE_ARRAY_BLK)?;
+                    // The reservation was also recorded at import — drop it
+                    // from the charged list, or the destroy's free would
+                    // return it twice.
+                    offs.charged.retain(|(co, _)| *co != o);
                 }
             }
         }

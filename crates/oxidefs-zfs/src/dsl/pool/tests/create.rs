@@ -1425,17 +1425,31 @@ pub(super) fn data_objset_is_a_valid_zfs_objset_and_wired() {
         .expect("assemble data objset");
     pool.wire_root_dataset_bp(TXG, root).expect("wire ds_bp");
 
-    // A non-HOLE, level-0, uncompressed `DMU_OT_OBJSET` block — the
-    // per-dataset data objset (distinct from the MOS root).
+    // A non-HOLE, level-0 `DMU_OT_OBJSET` block — the per-dataset data
+    // objset (distinct from the MOS root). C `dmu_write_policy` (`ismd`:
+    // the objset root is a metadata block) ⇒ **LZ4** even on a
+    // `compression=off` pool (Finding #1) — the same stored shape as the MOS
+    // root (the 4 KiB `objset_phys_t` is ~all zeros and compresses to the
+    // 512-byte min alloc).
     assert!(!root.is_hole(), "data objset root must be non-HOLE");
     assert_eq!(root.type_, ot::OBJSET, "root block type == DMU_OT_OBJSET");
     assert_eq!(root.level, 0, "root is a level-0 block");
     assert_eq!(root.lsize, OBJSET_PHYS_SIZE_V3 as u64, "lsize == 4096");
+    assert_eq!(
+        root.compress,
+        ZioCompress::Lz4.as_u8(),
+        "rootbp comp == 15 (LZ4) — Finding #1"
+    );
+    assert!(
+        root.psize < root.lsize && root.psize % (LZ4_MIN_ALLOC as u64) == 0,
+        "0 < psize < lsize, an alloc-unit multiple (LZ4 stored)"
+    );
 
-    // The block parses as an `objset_phys_t` with `os_type == 2`
+    // The block decompresses to an `objset_phys_t` with `os_type == 2`
     // (DMU_OST_ZFS) and the golden ZPL meta-dnode (C's fresh-dataset
     // shape: `dn_nlevels == 6`, 128 KiB interiors, 16 KiB dnode arrays).
-    let bytes = read_block(&mem, root.blk_dva[0].offset, OBJSET_PHYS_SIZE_V3);
+    let raw = read_block(&mem, root.blk_dva[0].offset, root.psize as usize);
+    let bytes = lz4_decompress(&raw, OBJSET_PHYS_SIZE_V3).expect("root decompresses");
     let os = ObjsetPhys::from_bytes(&bytes);
     assert_eq!(os.os_type, 2, "data objset os_type == DMU_OST_ZFS (2)");
     assert_eq!(

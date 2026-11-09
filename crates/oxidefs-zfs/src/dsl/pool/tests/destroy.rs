@@ -1042,17 +1042,28 @@ pub(super) fn a_to_b_write_path_frees_and_destroys_a_dataset() {
     let freed = os
         .free_object(36, TXG, &arc(), &pool.exec)
         .expect("free obj 36");
+    // Obj 36's two body blocks are stored exactly as C stores them: blk 0 is
+    // the baseline rewrite through the **normal** write path — a dataset data
+    // block at the pool's `compression=off` default, so plain (logical
+    // 16 KiB); blk 1 is the fixture's **assembly-time** block, LZ4-compressed
+    // (the C `dmu_write_policy`/`ismd` metadata form — every ZPL-tree block is
+    // LZ4 even on an `off` pool), so it occupies only its `lz4_stored_size`.
+    let blk1_stored = crate::compress::lz4_stored_size(z::OBJ36_1)
+        .expect("the fixture's obj 36 blk 1 is LZ4-storable");
     assert_eq!(
         freed,
-        (z::OBJ36_0.len() + z::OBJ36_1.len()) as u64 + crate::dmu::space::DNODE_BYTES,
-        "the freed bytes are obj 36's two body blocks + its dnode record — the baseline write moved the record off the array slot (a standalone allocation now, not the shared array's, so it frees; a still-C-view record would not)"
+        (z::OBJ36_0.len() + blk1_stored) as u64 + crate::dmu::space::DNODE_BYTES,
+        "the freed bytes are obj 36's two body blocks (blk 0 plain at the data-block `off` default, blk 1 its assembly-time LZ4 stored size) + its dnode record — the baseline write moved the record off the array slot (a standalone allocation now, not the shared array's, so it frees; a still-C-view record would not)"
     );
     pool.close_dataset_objset(data2_dsobj, os);
     pool.sync(TXG).expect("sync (re-pack with the slot zeroed)");
     assert_eq!(
         pool.free_space(),
-        f_setup + (z::OBJ36_0.len() + z::OBJ36_1.len()) as u64 + (1u64 << ASHIFT),
-        "no double-free, no leak: the two 16 KiB bodies are unit-aligned, and the 512-byte dnode record reserves one full 4 KiB unit — C charges the unit-rounded size (metaslab_block_alloc verifies P2PHASE(size, 1 << vdev_ashift)), so the free returns that unit, not the raw 512"
+        f_setup
+            + pool.sb.reserved_bytes(z::OBJ36_0.len() as u64)
+            + pool.sb.reserved_bytes(blk1_stored as u64)
+            + pool.sb.reserved_bytes(crate::dmu::space::DNODE_BYTES),
+        "no double-free, no leak: each freed block returns its **unit-rounded** reservation (the metaslab charges whole 4 KiB units — C `metaslab_block_alloc` verifies P2PHASE(size, 1 << vdev_ashift)), so the plain 16 KiB block returns 4 units while the LZ4-stored block and the 512-byte record each round up to one full unit — the free returns the reservation, not the raw stored size"
     );
 
     // Re-import (the C `zfs list` + `zfs mount` half): the freed object

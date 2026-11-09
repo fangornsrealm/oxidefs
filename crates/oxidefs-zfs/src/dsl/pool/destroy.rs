@@ -537,6 +537,21 @@ impl DslPool {
                     self.sb.free_block(0, off, OBJSET_PHYS_SIZE_V3 as u64)?;
                 }
             }
+            // The charged reservations the reuse guards withheld (the `None`
+            // slots — compressed blocks the re-pack superseded with fresh
+            // full-size blocks, leaving the old reservations charged in the
+            // space map). The last-reference gate above already ran (no
+            // other dataset references this objset), so the superseded tree
+            // is unreachable — return each reservation at its own persisted
+            // `asize` (the exact charge — never the logical size, which
+            // would mis-free a compressed block). Deduped by offset: a block
+            // the re-pack rewrote in place (the root, a full-size array) was
+            // already freed above.
+            for (off, asize) in &offs.charged {
+                if freed.insert(*off) {
+                    self.sb.free_block(0, *off, *asize)?;
+                }
+            }
         }
         Ok(())
     }

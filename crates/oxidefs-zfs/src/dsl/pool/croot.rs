@@ -51,6 +51,20 @@ pub(super) struct DataObjsetOffs {
     /// interior levels run 1..=`dn_nlevels - 1`; empty for `dn_nlevels ==
     /// 1`). Same `None` guard as [`Self::level0`].
     pub(super) interior: Vec<Option<u64>>,
+    /// Every structural block the walk saw — the root, the interior chain,
+    /// the level-0 arrays — as `(offset, persisted asize)`, **independent
+    /// of the `None` guards above**: a compressed reservation is `None` in
+    /// `level0` / `interior` (the re-pack cannot rewrite it in place, so it
+    /// supersedes it with a fresh full-size block and leaves the old
+    /// reservation charged in the space map), but the reservation is still
+    /// accounted and must be returned on the dataset's last destroy. The
+    /// free path ([`DslPool::free_data_objset_blocks`], behind its last-
+    /// reference gate) returns each entry at its own `asize` — the exact
+    /// charge, never the logical size — deduped by offset (a block the
+    /// re-pack rewrote in place was already freed there). Entries the
+    /// re-pack returned as excess (an array shrink) are dropped from this
+    /// list so the destroy cannot double-free them.
+    pub(super) charged: Vec<(u64, u64)>,
 }
 
 /// Open a C-origin dataset's **data objset** (the A→B half of
@@ -133,7 +147,12 @@ pub(super) fn c_data_objset(
         } else {
             alloc::vec![None; (meta.dn_nlevels - 1) as usize]
         },
+        charged: Vec::new(),
     };
+    // The root is live (the hole check above): its reservation is charged
+    // whether or not the reuse guard admits it.
+    offs.charged
+        .push((root.blk_dva[0].offset, root.blk_dva[0].asize));
 
     // 2) The dnode-array level-0 blocks. C's fresh datasets carry the
     //    single-chain shape (meta-dnode → L(N-1) → … → L1 → [leaves], slot 0
@@ -173,6 +192,10 @@ pub(super) fn c_data_objset(
                 if bp.blk_dva[0].asize >= ind_size {
                     offs.interior[(lvl - 1) as usize] = Some(bp.blk_dva[0].offset);
                 }
+                // The reservation is charged whether or not the reuse guard
+                // admits the offset — record it for the destroy's return.
+                offs.charged
+                    .push((bp.blk_dva[0].offset, bp.blk_dva[0].asize));
                 let bytes = arc
                     .read(
                         Zbookmark::from_parts(dsobj, 0, lvl as u64, 0),
@@ -221,6 +244,10 @@ pub(super) fn c_data_objset(
             // block id — past it, no array block is live.
             break;
         }
+        // The reservation is charged whether or not the reuse guard admits
+        // the offset — record it for the destroy's return.
+        offs.charged
+            .push((bp.blk_dva[0].offset, bp.blk_dva[0].asize));
         let block = arc
             .read(Zbookmark::from_parts(dsobj, 0, 0, bi as u64), bp, txg, exec)
             .map_err(zio_err)?;

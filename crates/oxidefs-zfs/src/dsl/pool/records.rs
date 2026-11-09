@@ -75,24 +75,7 @@ impl DslPool {
         data: &[u8],
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
-        // C `DVA_SET_ASIZE` (metaslab.c:5459) = the reservation:
-        // `reserved_bytes(stored)`, where `stored` is the LZ4-compressed size
-        // (or `size` under the 12.5% fallback) — the same resolution
-        // `arc_write_replicas` applies at write time.
-        let stored = lz4_stored_size(data).unwrap_or(size as usize) as u64;
-        arc_write_replicas(
-            zb,
-            size,
-            &dvas,
-            type_,
-            level,
-            ZioCompress::Lz4,
-            data,
-            txg,
-            &self.arc,
-            &self.exec,
-            self.sb.reserved_bytes(stored),
-        )
+        self.write_arc_block(size, dvas, type_, level, zb, data, ZioCompress::Lz4, txg)
     }
 
     /// Allocate-free write of a MOS / dataset block through the ARC, stored
@@ -111,20 +94,51 @@ impl DslPool {
         data: &[u8],
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
-        // C `DVA_SET_ASIZE` = the reservation: `reserved_bytes(stored)`. Stored
-        // uncompressed here, so `stored == size`.
+        self.write_arc_block(size, dvas, type_, level, zb, data, ZioCompress::Off, txg)
+    }
+
+    /// The shared ARC block write (C `dbuf_write`) parameterized by the
+    /// requested compression (C `dmu_write_policy` / `os_compress`): `Lz4`
+    /// stores the C-exact `lz4_stored_size` (round the compressed size up to
+    /// the vdev alloc unit, zero the tail, fall back to uncompressed when it
+    /// does not reach the 12.5% savings — exactly as C does); `Off` stores
+    /// uncompressed. Returns the final [`BlkPtr`] (DVAs in replica order,
+    /// `asize` = the reservation for the — possibly compressed — stored size,
+    /// identity for a single/leaf vdev; C `nv_dva` = the non-zero replica
+    /// count). `dvas` must carry at least one live slot (the `offset + 1`
+    /// encoding — a live replica at offset 0 is stored as `1`, and only
+    /// `(0, 0)` means "no replica").
+    pub(super) fn write_arc_block(
+        &mut self,
+        size: u64,
+        dvas: [(u64, u64); 3],
+        type_: u8,
+        level: u8,
+        zb: Zbookmark,
+        data: &[u8],
+        compress: ZioCompress,
+        txg: Txg,
+    ) -> OxideResult<BlkPtr> {
+        // C `DVA_SET_ASIZE` (metaslab.c:5459) = the reservation:
+        // `reserved_bytes(stored)`, where `stored` is the LZ4-compressed size
+        // (or `size` under the 12.5% fallback) — the same resolution
+        // `arc_write_replicas` applies at write time.
+        let stored = match compress {
+            ZioCompress::Lz4 => lz4_stored_size(data).unwrap_or(size as usize) as u64,
+            _ => size,
+        };
         arc_write_replicas(
             zb,
             size,
             &dvas,
             type_,
             level,
-            ZioCompress::Off,
+            compress,
             data,
             txg,
             &self.arc,
             &self.exec,
-            self.sb.reserved_bytes(size),
+            self.sb.reserved_bytes(stored),
         )
     }
 
