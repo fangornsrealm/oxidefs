@@ -14,9 +14,10 @@
 //! the *full* surface is known and recognized, but only a subset implements a
 //! transform: **fletcher2, fletcher4, sha256, sha512, label, gang_header,
 //! zilog, zilog2 and noparity are implemented** (T1); the salted trio
-//! (skein / edonr / blake3) is recognized and **rejected** on the data path
-//! (its keyed digest needs the pool salt, which is outside this surface) —
-//! never silently misread.
+//! (skein / edonr / blake3) is **implemented as keyed MACs** — their digests
+//! take the pool's 32-byte salt (`spa_cksum_salt`) as an argument, which the
+//! ARC / ZIO data path threads in at compute time — and is never silently
+//! misread.
 //!
 //! ### The 16-bit option surface (`ZIO_CHECKSUM_VERIFY`)
 //!
@@ -436,8 +437,10 @@ impl ZioChecksum {
     ///   mirroring C `abd_checksum_off`), selectable and inert.
     /// - `skein` / `edonr` / `blake3` — the salted (keyed) checksums, ported
     ///   from the OpenZFS C references (`module/icp/algs/{skein,edonr,blake3}`)
-    ///   and byte-for-byte verified against them (rule #10, §9 R4); their keyed
-    ///   digests need the pool salt, which is outside the ZIO/ARC data path.
+    ///   and byte-for-byte verified against them (rule #10, §9 R4); their
+    ///   keyed digests are computed with the pool's 32-byte salt, which the
+    ///   ARC / ZIO data path threads in at compute time
+    ///   (`Zio::cksum_salt`, C `spa_cksum_salt`).
     #[must_use]
     pub const fn is_implemented(self) -> bool {
         matches!(
@@ -631,21 +634,34 @@ pub fn fletcher4_verify(data: &[u8], zc: ZioCksum) -> bool {
 /// Compute the SHA-256 checksum of `data` (OpenZFS `ZIO_CHECKSUM_SHA256`).
 ///
 /// Port of `abd_checksum_sha256` (`module/zfs/sha2_zfs.c`) via the `sha2`
-/// `no_std` crate (rule #10). The digest is stored in canonical byte order —
-/// the C code's `BE_64(word)` per word reproduces exactly the standard
-/// (e.g. `sha256sum`) byte sequence on a little-endian host, so the crate's
-/// digest bytes can be stored directly.
+/// `no_std` crate (rule #10).
+///
+/// Word-order convention (byte-verified against a C-built pool): the
+/// stored 32 bytes are the standard SHA-256 digest with each 8-byte word
+/// byte-reversed. In C, `SHA2Final()` (`module/zfs/sha2_zfs.c`) fills
+/// `tmp.zc_word` reading the digest bytes in host order, then the function
+/// applies `BE_64()` per word to restore the standard digest word values,
+/// and this fork writes blkptr checksum words raw (native order) — the net
+/// on-disk form is the per-word byte-reversed standard digest (the C
+/// comment's "preserve on-disk compatibility" note). `ZioCksum` keeps its
+/// raw bytes canonical, so we return the standard digest with each 64-bit
+/// word byte-swapped. (On a little-endian host the stored bytes are *not*
+/// the `sha256sum` byte sequence — that was a false assumption; C parity is
+/// the oracle.)
 ///
 /// ```
-/// use oxidefs_zfs::chksum::sha256_compute;
-/// // SHA-256 of "abc" (standard test vector).
+/// use oxidefs_zfs::chksum::{sha256_compute, ZioCksum};
+/// // SHA-256 of "abc" (standard test vector, `sha256sum`),
+/// // word-byte-swapped (each 8-byte group reversed):
+/// //   ba7816bf 8f01cfea 414140de 5dae2223
+/// //   b00361a3 96177a9c b410ff61 f20015ad
 /// let zc = sha256_compute(b"abc");
 /// assert_eq!(
 ///     zc.as_bytes(),
 ///     [
-///         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40,
-///         0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17,
-///         0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+///         0xea, 0xcf, 0x01, 0x8f, 0xbf, 0x16, 0x78, 0xba, 0x23, 0x22, 0xae,
+///         0x5d, 0xde, 0x40, 0x41, 0x41, 0x9c, 0x7a, 0x17, 0x96, 0xa3, 0x61,
+///         0x03, 0xb0, 0xad, 0x15, 0x00, 0xf2, 0x61, 0xff, 0x10, 0xb4,
 ///     ]
 /// );
 /// ```
@@ -655,7 +671,7 @@ pub fn sha256_compute(data: &[u8]) -> ZioCksum {
     let mut hasher = sha2::Sha256::new();
     hasher.update(data);
     let digest: [u8; ZIO_CKSUM_BYTES] = hasher.finalize().into();
-    ZioCksum::from_bytes(digest)
+    ZioCksum::from_bytes(digest).bswap()
 }
 
 /// Verify `data` against a previously computed sha256 digest `zc`.
@@ -673,7 +689,17 @@ pub fn sha256_verify(data: &[u8], zc: ZioCksum) -> bool {
 /// Port of `abd_checksum_sha512_native` (`module/zfs/sha2_zfs.c`), which uses
 /// `SHA2Init(SHA512_256, …)`: the **256-bit** SHA-512/256 digest (not plain
 /// SHA-512 — its 512-bit output would not fit the 32-byte `ZioCksum`), via
-/// the `sha2` `no_std` crate (rule #10), stored in canonical byte order.
+/// the `sha2` `no_std` crate (rule #10).
+///
+/// Word-order convention — **deliberately different from sha256** (verified
+/// against a C-built pool): `abd_checksum_sha512_native` applies the kernel
+/// `SHA2Final()` output to `zcp` *directly* — no per-word `BE_64()` fixup
+/// (unlike `abd_checksum_sha256`). Since `SHA2Final()` fills the words in
+/// host order and this fork stores blkptr checksums raw, the on-disk bytes
+/// are the standard SHA-512/256 digest byte sequence **as-is** — the
+/// crate's digest bytes can be stored directly, no `bswap()`.
+/// (The `*_byteswap` variant, used for big-endian-originated blocks,
+/// *is* the per-word byte-swapped form: see `sha512_compute_byteswap`.)
 #[must_use]
 pub fn sha512_compute(data: &[u8]) -> ZioCksum {
     use sha2::Digest;
@@ -1540,27 +1566,36 @@ mod tests {
 
     #[test]
     fn sha256_known_vectors() {
-        // Standard (FIPS 180 / sha256sum) vectors — the on-disk bytes must
-        // equal the canonical digest byte order (parity with `sha256sum`).
+        // Standard (FIPS 180 / sha256sum) vectors, with the C word-order
+        // convention applied: each 64-bit digest word byte-swapped
+        // (`sha2_zfs.c` `SHA2Final` host order + `BE_64`), i.e.
+        // `ZioCksum::from_bytes(standard).bswap()`.
         let empty = sha256_compute(b"");
-        assert_eq!(
-            empty.as_bytes(),
-            [
-                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
-                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
-                0x78, 0x52, 0xb8, 0x55,
-            ]
-        );
+        let standard_empty = ZioCksum::from_bytes([
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+            0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+            0x78, 0x52, 0xb8, 0x55,
+        ]);
+        assert_eq!(empty, standard_empty.bswap());
         let abc = sha256_compute(b"abc");
-        assert_eq!(abc.as_bytes()[..4], [0xba, 0x78, 0x16, 0xbf]);
-        assert_eq!(abc.as_bytes()[28..], [0xf2, 0x00, 0x15, 0xad]);
+        let standard_abc = ZioCksum::from_bytes([
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ]);
+        assert_eq!(abc, standard_abc.bswap());
+        // Spot-check the byte-swapped shape of the first and last words
+        // (each 8-byte word reversed, e.g. W0 `ba 78 16 bf 8f 01 cf ea`
+        // → `ea cf 01 8f bf 16 78 ba`).
+        assert_eq!(abc.as_bytes()[..4], [0xea, 0xcf, 0x01, 0x8f]);
+        assert_eq!(abc.as_bytes()[28..], [0x61, 0xff, 0x10, 0xb4]);
     }
 
     #[test]
     fn sha512_is_sha512_256() {
-        // NIST SHA-512/256 vector: SHA-512/256("") and SHA-512/256("abc")
-        // (the C reference uses `SHA2Init(SHA512_256, …)`, *not* plain
-        // SHA-512, whose 512-bit output would not fit `ZioCksum`).
+        // NIST SHA-512/256 vectors: the on-disk bytes are the standard
+        // digest byte sequence as-is (`abd_checksum_sha512_native` has no
+        // `BE_64` fixup, unlike sha256).
         let empty = sha512_compute(b"");
         assert_eq!(
             empty.as_bytes(),

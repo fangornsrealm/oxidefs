@@ -304,6 +304,12 @@ struct ArcInner {
     hits: u64,
     misses: u64,
     evictions: u64,
+    /// The pool's 32-byte checksum salt (C `spa_cksum_salt`): the salted
+    /// (keyed) checksums skein / edonr / blake3 are MACs over the block data
+    /// keyed by this salt; threaded into every ZIO transform pipeline on
+    /// read and write. All-zero by default (C: the salt is 32 zero bytes
+    /// until `spa_load` reads the pool dir's `org.illumos:checksum_salt`).
+    cksum_salt: [u8; 32],
 }
 
 impl ArcInner {
@@ -375,11 +381,26 @@ impl ArcCache {
                 hits: 0,
                 misses: 0,
                 evictions: 0,
+                cksum_salt: [0u8; 32],
             })),
         }
     }
 
     // -- accounting ----------------------------------------------------
+
+    /// The pool's 32-byte checksum salt (C `spa_cksum_salt`) for the salted
+    /// (keyed) checksums skein / edonr / blake3; all-zero by default.
+    #[must_use]
+    pub fn cksum_salt(&self) -> [u8; 32] {
+        self.inner.lock().cksum_salt
+    }
+
+    /// Set the pool's checksum salt (C `spa_load` reads it from the pool
+    /// dir's `org.illumos:checksum_salt` entry). Must be called before any
+    /// salted block is read or written.
+    pub fn set_cksum_salt(&self, salt: [u8; 32]) {
+        self.inner.lock().cksum_salt = salt;
+    }
 
     /// The current cache size in bytes (C `arc_size`).
     #[must_use]
@@ -765,8 +786,13 @@ impl ArcCache {
         // leg that verifies wins. A buffer that fails on every leg is
         // dropped, never cached (the mirror hook).
         let mut last_err = ZioError::Io;
+        // The salted (keyed) checksums are MACs over the data + the pool's
+        // salt (C `spa_cksum_salt`): thread it into the ZIO pipeline before
+        // the transforms run.
+        let salt = self.cksum_salt();
         for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
             let z = zio_read(txg, ZioPriority::SyncRead, dva.offset, psize);
+            z.set_cksum_salt(salt);
             // The ZIO's primary DVA must name the replica being tried: the
             // executor routes by `blk_dva[0].vdev` to the top that owns
             // this replica (C `vdev_lookup_top`). A multi-top pool's tops
@@ -856,6 +882,10 @@ impl ArcCache {
         let z = zio_write(txg, ZioPriority::SyncWrite, offset, lsize);
         z.set_bp(zbp);
         z.set_data(data);
+        // The salted (keyed) checksums are MACs over the data + the pool's
+        // salt (C `spa_cksum_salt`): thread it into the ZIO pipeline before
+        // the transforms run.
+        z.set_cksum_salt(self.cksum_salt());
         install_transforms(&z, bp)?;
         let err = z.execute(executor);
         if !err.is_ok() {
@@ -1200,19 +1230,76 @@ mod tests {
 
     #[test]
     fn unresolvable_checksum_is_rejected_on_read_and_write() {
-        // A checksum the MVP does not compute is rejected rather than
-        // silently skipped (recognized, never misread).
+        // A checksum the MVP does not compute (the embedded-transport
+        // special value `zilog`) is rejected rather than silently skipped
+        // (recognized, never misread).
         let exec = MockExecutor::new(16 * 1024);
         let arc = ArcCache::new(1 << 20);
         let key = zb(1, 7, 0, 6);
         let data = vec![0x55; 512];
         let mut bp = fletcher4_bp(0, 512, &data);
-        bp.checksum = ZioChecksum::Skein.as_u8();
+        bp.checksum = ZioChecksum::Zilog.as_u8();
 
         assert_eq!(arc.read(key, &bp, TXG, &exec), Err(ZioError::Io));
         assert_eq!(arc.write(key, &bp, &data, TXG, &exec), Err(ZioError::Io));
         assert!(!arc.has_data(key));
         assert_eq!(arc.stats().size, 0);
+    }
+
+    #[test]
+    fn salted_checksum_roundtrip_threads_the_pool_salt() {
+        // The salted (keyed) checksums skein / edonr / blake3: the read path
+        // verifies the C-stored digest against the pool salt, the write path
+        // computes the keyed digest with it — and a wrong salt fails verify
+        // (the MAC is keyed; the salt is what makes it a pool secret).
+        let exec = MockExecutor::new(16 * 1024);
+        let data: Vec<u8> = (0..512u16).map(|i| ((i * 11) % 253) as u8).collect();
+        let salt_a = [0x5Au8; 32];
+        let mut salt_b = [0x5Bu8; 32];
+        salt_b[0] ^= 1;
+        type Salted = fn(&[u8; 32], &[u8]) -> ZioCksum;
+        for (c, compute) in [
+            (ZioChecksum::Skein, crate::chksum::skein_compute as Salted),
+            (ZioChecksum::Edonr, crate::chksum::edonr_compute as Salted),
+            (ZioChecksum::Blake3, crate::chksum::blake3_compute as Salted),
+        ] {
+            // Read path: the device holds the (uncompressed) data, the blkptr
+            // carries the keyed digest; the salt is threaded into the ZIO and
+            // the verify succeeds — only with the *right* salt.
+            let arc = ArcCache::new(1 << 20);
+            let key = zb(1, 7, 0, 9);
+            let mut bp = fletcher4_bp(0, 512, &data);
+            bp.checksum = c.as_u8();
+            bp.cksum = compute(&salt_a, &data);
+            prime_device(&exec, 0, &data);
+
+            arc.set_cksum_salt(salt_b);
+            assert_eq!(
+                arc.read(key, &bp, TXG, &exec),
+                Err(ZioError::BadChecksum),
+                "a different salt must fail the keyed verify"
+            );
+            assert!(!arc.has_data(key), "a failed salted read is not cached");
+
+            arc.set_cksum_salt(salt_a);
+            assert_eq!(arc.read(key, &bp, TXG, &exec), Ok(data.clone()));
+            assert!(arc.has_data(key));
+
+            // Write path: the pipeline computes the keyed digest with the
+            // pool salt and lands the bytes on the device.
+            let arc2 = ArcCache::new(1 << 20);
+            let key2 = zb(1, 7, 0, 10);
+            let mut wbp = fletcher4_bp(2048, 512, &data);
+            wbp.checksum = c.as_u8();
+            wbp.cksum = ZioCksum::ZERO; // the pipeline computes it
+            arc2.set_cksum_salt(salt_a);
+            let out_bp = arc2.write(key2, &wbp, &data, TXG, &exec).unwrap();
+            assert_eq!(out_bp.cksum, compute(&salt_a, &data));
+
+            let m = exec.memory();
+            let mem = m.lock().expect("mem");
+            assert_eq!(&mem[2048..2048 + 512], &data[..]);
+        }
     }
 
     // -- write path ----------------------------------------------------

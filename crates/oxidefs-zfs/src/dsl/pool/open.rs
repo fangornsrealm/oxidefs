@@ -365,6 +365,22 @@ impl DslPool {
                 }
             }
         }
+        // The pool's checksum salt (C `spa_load` reads the pool dir's
+        // `org.illumos:checksum_salt` — 32 bytes, the `spa_cksum_salt`): the
+        // salted (keyed) checksums skein / edonr / blake3 are MACs over the
+        // block data + this salt, so the ARC threads it into the ZIO
+        // transform pipeline. Absent (or wrong length) → the all-zero
+        // default (C: `spa_cksum_salt` is 32 zero bytes until `spa_load`
+        // reads it). Not gated on the layout — C pools carry the entry on
+        // both layouts, and so do OX-created ones (`create.rs`).
+        let salt = pool
+            .with_zap(txg, NAME_ZAP_OBJ, |zap, io| {
+                zap.lookup_bytes(b"org.illumos:checksum_salt", io)
+            })
+            .unwrap_or_default();
+        if salt.len() == 32 {
+            pool.arc.set_cksum_salt(salt.try_into().expect("32 bytes"));
+        }
         // P3.1 (99.08): the refuse-never-corrupt gate — evaluate the pool's
         // active feature set (the pool dir's `features_for_read` /
         // `features_for_write` ZAPs) and every dataset's `dedup` /

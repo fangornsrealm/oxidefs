@@ -20,9 +20,9 @@ use super::eck::ZioEck;
 use super::error::{worst_error, ZioError};
 use super::types::{ZioFlags, ZioPriority, ZioProp, ZioType};
 use crate::chksum::{
-    fletcher2_compute, fletcher2_compute_byteswap, fletcher4_compute, fletcher4_compute_byteswap,
-    sha256_compute, sha512_compute, sha512_compute_byteswap, ZioChecksum, ZioCksum,
-    ZIO_CHECKSUM_ON_VALUE,
+    blake3_compute, edonr_compute, fletcher2_compute, fletcher2_compute_byteswap,
+    fletcher4_compute, fletcher4_compute_byteswap, sha256_compute, sha512_compute,
+    sha512_compute_byteswap, skein_compute, ZioChecksum, ZioCksum, ZIO_CHECKSUM_ON_VALUE,
 };
 use crate::compress::{
     gzip_compress, lz4_compress, lz4_stored_size, lzjb_compress, zio_decompress_data, zle_compress,
@@ -30,6 +30,25 @@ use crate::compress::{
 };
 #[cfg(feature = "zstd")]
 use crate::compress::{zstd_compress, ZIO_ZSTD_LEVEL_DEFAULT};
+
+/// Debug trace for checksum verification failures (parity forensics):
+/// set `OFS_DEBUG_CKSUM` in the environment to print the algorithm, byte
+/// order, and the reference-vs-computed digests on every `BadChecksum`.
+fn cksum_dbg(msg: &str) {
+    #[cfg(not(feature = "no_std"))]
+    if std::env::var_os("OFS_DEBUG_CKSUM").is_some() {
+        eprintln!("cksum: {msg}");
+    }
+}
+
+/// Hex-encode a digest for [`cksum_dbg`] traces.
+fn cksum_hex(zc: &ZioCksum) -> String {
+    let mut s = String::new();
+    for b in zc.as_bytes() {
+        s.push_str(&alloc::format!("{b:02x}"));
+    }
+    s
+}
 use crate::crypt::{
     aes_ccm_decrypt, aes_ccm_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, CryptoContext, CryptoError,
     ZioCrypt, ZIO_CRYPT_ON_VALUE,
@@ -221,6 +240,12 @@ pub struct Zio {
     /// The embedded-checksum trailer (`zio_eck_t`) for an embedded block;
     /// the all-zero (invalid) form means "no trailer".
     eck: Mutex<ZioEck>,
+    /// The pool's 32-byte checksum salt (C `spa_cksum_salt`) for the salted
+    /// (keyed) checksums skein / edonr / blake3 — attached by the ARC
+    /// (C: the salt is threaded into the checksum context template at
+    /// `spa.c`); zero by default, which matches C (`spa_cksum_salt` is
+    /// 32 zero bytes until `spa_load` reads the pool dir).
+    cksum_salt: Mutex<[u8; 32]>,
     /// The children of this ZIO, split into live/settled (see [`ChildLinks`]).
     children: Mutex<ChildLinks>,
     /// The parents of this ZIO (the reverse links of [`Zio::children`];
@@ -278,6 +303,7 @@ impl Zio {
             crypto: Mutex::new(None),
             prop: Mutex::new(ZioProp::default()),
             eck: Mutex::new(ZioEck::default()),
+            cksum_salt: Mutex::new([0u8; 32]),
             children: Mutex::new(ChildLinks::default()),
             parents: Mutex::new(Vec::new()),
             outstanding: AtomicUsize::new(0),
@@ -389,6 +415,18 @@ impl Zio {
     }
     pub fn set_cksum(&self, c: ZioCksum) {
         *self.cksum.lock() = c;
+    }
+    /// The pool's 32-byte checksum salt (C `spa_cksum_salt`) for the salted
+    /// (keyed) checksums skein / edonr / blake3; all-zero by default
+    /// (C: the salt is 32 zero bytes until `spa_load` reads the pool dir).
+    #[must_use]
+    pub fn cksum_salt(&self) -> [u8; 32] {
+        *self.cksum_salt.lock()
+    }
+    /// Set the pool checksum salt (C: the salt threaded into the checksum
+    /// context template, `spa.c` `ci->ci_tmpl_init(&spa->spa_cksum_salt)`).
+    pub fn set_cksum_salt(&self, salt: [u8; 32]) {
+        *self.cksum_salt.lock() = salt;
     }
     #[must_use]
     pub fn error(&self) -> ZioError {
@@ -543,11 +581,16 @@ impl Zio {
     ///   (OpenZFS registers fletcher-4 for `zilog2`)
     /// - **sha512**: [`sha512_compute`] / [`sha512_compute_byteswap`]
     /// - **sha256 / label / gang_header**: [`sha256_compute`] for *both* —
-    ///   OpenZFS registers the same function in both table slots (the digest
-    ///   is already in canonical big-endian word order), so there is no
-    ///   byteswap variant.
+    ///   OpenZFS registers the same function in both table slots (no
+    ///   byteswap variant); the on-disk form is the standard digest with
+    ///   each 64-bit word byte-reversed (see [`sha256_compute`]).
+    /// - **skein / edonr / blake3**: the salted (keyed) digests over
+    ///   `bytes` keyed by the pool's 32-byte `salt` ([`Zio::cksum_salt`]);
+    ///   the byteswap variant is the per-word `BSWAP_64` of the native
+    ///   digest (C `*_checksum_{skein,edonr,blake3}_byteswap`: "internally
+    ///   endian-insensitive").
     /// - **noparity**: `ZioCksum::ZERO` (`abd_checksum_off`).
-    fn compute_checksum(t: ZioChecksum, byteswap: bool, bytes: &[u8]) -> ZioCksum {
+    fn compute_checksum(t: ZioChecksum, byteswap: bool, bytes: &[u8], salt: &[u8; 32]) -> ZioCksum {
         match (t, byteswap) {
             (ZioChecksum::Fletcher2 | ZioChecksum::Zilog, false) => fletcher2_compute(bytes),
             (ZioChecksum::Fletcher2 | ZioChecksum::Zilog, true) => {
@@ -562,6 +605,12 @@ impl Zio {
             }
             (ZioChecksum::Sha512, false) => sha512_compute(bytes),
             (ZioChecksum::Sha512, true) => sha512_compute_byteswap(bytes),
+            (ZioChecksum::Skein, false) => skein_compute(salt, bytes),
+            (ZioChecksum::Skein, true) => skein_compute(salt, bytes).bswap(),
+            (ZioChecksum::Edonr, false) => edonr_compute(salt, bytes),
+            (ZioChecksum::Edonr, true) => edonr_compute(salt, bytes).bswap(),
+            (ZioChecksum::Blake3, false) => blake3_compute(salt, bytes),
+            (ZioChecksum::Blake3, true) => blake3_compute(salt, bytes).bswap(),
             // `resolve_checksum` only ever returns implemented algorithms;
             // `noparity` (`abd_checksum_off`) computes the zero digest.
             (ZioChecksum::NoParity, _) | _ => ZioCksum::ZERO,
@@ -575,12 +624,17 @@ impl Zio {
     /// The linear fast path hashes the single segment directly (no copy); a
     /// multi-segment buffer is hashed over its flattened bytes.
     fn cksum_of(&self, t: ZioChecksum, byteswap: bool) -> ZioCksum {
+        // Copy the salt out *before* locking `data` — the kernel `Mutex` is
+        // a non-reentrant spinlock, and no other path takes `data` under
+        // `cksum_salt` (lock order: `cksum_salt` → `data`, never the
+        // reverse).
+        let salt = self.cksum_salt();
         let data = self.data.lock();
         if data.is_linear() {
-            Self::compute_checksum(t, byteswap, data.as_slice())
+            Self::compute_checksum(t, byteswap, data.as_slice(), &salt)
         } else {
             let bytes = data.as_flat();
-            Self::compute_checksum(t, byteswap, &bytes)
+            Self::compute_checksum(t, byteswap, &bytes, &salt)
         }
     }
 
@@ -650,6 +704,11 @@ impl Zio {
                         *self.cksum.lock() = computed;
                         Ok(())
                     } else {
+                        cksum_dbg(&alloc::format!(
+                            "embedded mismatch: alg={checksum_type:?} byteswap={byteswap} size={} off=0x{:x} eck={} computed={}",
+                            self.data.lock().len(), self.offset.load(AtomicOrdering::Relaxed),
+                            cksum_hex(&expected), cksum_hex(&computed)
+                        ));
                         Err(ZioError::BadChecksum)
                     }
                 }
@@ -670,6 +729,11 @@ impl Zio {
                     *self.cksum.lock() = computed;
                     Ok(())
                 } else {
+                    cksum_dbg(&alloc::format!(
+                        "mismatch: alg={checksum_type:?} byteswap={byteswap} size={} off=0x{:x} bp_cksum={} computed={}",
+                        self.data.lock().len(), self.offset.load(AtomicOrdering::Relaxed),
+                        cksum_hex(&reference), cksum_hex(&computed)
+                    ));
                     Err(ZioError::BadChecksum)
                 }
             }

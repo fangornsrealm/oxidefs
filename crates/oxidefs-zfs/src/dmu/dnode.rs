@@ -326,11 +326,15 @@ pub mod ot {
 
     /// C `DMU_OT_IS_METADATA(ot)` (`include/sys/dmu.h:140`): whether an
     /// object type's blocks are metadata. C's `dmu_ot[]` table
-    /// (`module/zfs/dmu.c:105`) marks **every** standard type as metadata
-    /// except the plain-data types — `PLAIN_FILE_CONTENTS` (19), `ZVOL`
-    /// (23), `PLAIN_OTHER` (25), `UINT64_OTHER` (26), and `DEDUP` (49). A
-    /// newtype (`NEWTYPE`, 0x80) carries its metadata flag in the `0x40`
-    /// bit instead (the C `DMU_OT(byteswap, metadata, encrypted)` encoding).
+    /// (`module/zfs/dmu.c:105`, struct `dmu_object_type_info_t` — the
+    /// `ot_metadata` field is the **second** column) marks a type
+    /// **non**-metadata (`ot_metadata == FALSE`) for exactly the ZFS
+    /// data-block types: `PLAIN_FILE_CONTENTS` (19), `ZVOL` (23),
+    /// `PLAIN_OTHER` (25), `UINT64_OTHER` (26), and `DEDUP` (49). Every
+    /// other type — including `ZNODE` (17), `DIRECTORY_CONTENTS` (20), the
+    /// SA / ACL / DDT ZAPs, … — has `ot_metadata == TRUE`. A newtype
+    /// (`NEWTYPE`, 0x80) carries its metadata flag in the `0x40` bit instead
+    /// (the C `DMU_OT(byteswap, metadata, encrypted)` encoding).
     pub const fn is_metadata(ot: u8) -> bool {
         if ot & NEWTYPE != 0 {
             ot & 0x40 != 0
@@ -347,30 +351,51 @@ pub mod ot {
     mod tests {
         use super::*;
 
-        /// C `dmu_ot[]` (dmu.c:105): the only standard types that are
-        /// **not** metadata are the plain-data types (file / zvol contents,
-        /// the test-only `*_OTHER` types, and the fake dedup bp) — every
-        /// other type (ZAP, SA, DSL, DNODE, OBJSET, …) is metadata.
+        /// C `dmu_ot[]` (dmu.c:105): the `ot_metadata == FALSE` column is
+        /// exactly the five ZFS data-block types (file / zvol contents, the
+        /// two `*_OTHER` buffer types, and the fake dedup bp) — every other
+        /// type (ZNODE, ZAP, DSL, DNODE, OBJSET, SA, ACL, …) is metadata.
         #[test]
         fn is_metadata_matches_c_dmu_ot_table() {
-            // Non-metadata (C `ot_metadata == FALSE`).
-            assert!(!is_metadata(PLAIN_FILE_CONTENTS));
-            assert!(!is_metadata(ZVOL));
-            assert!(!is_metadata(PLAIN_OTHER));
-            assert!(!is_metadata(UINT64_OTHER));
-            assert!(!is_metadata(DEDUP));
-            // Metadata (C `ot_metadata == TRUE`) — the step-01 ZPL types.
-            assert!(is_metadata(OBJSET));
-            assert!(is_metadata(DNODE));
-            assert!(is_metadata(OBJECT_DIRECTORY)); // ZAP
-            assert!(is_metadata(DSL_DATASET));
-            assert!(is_metadata(DSL_DIR));
-            assert!(is_metadata(SA));
-            assert!(is_metadata(SA_ATTR_LAYOUTS)); // obj 36 (SA_LAYOUTS)
-            assert!(is_metadata(DEADLIST));
-            // A newtype carries its metadata flag in the 0x40 bit.
+            // Non-metadata (C `ot_metadata == FALSE`), in C table order.
+            assert!(!is_metadata(PLAIN_FILE_CONTENTS)); // 19
+            assert!(!is_metadata(ZVOL)); // 23
+            assert!(!is_metadata(PLAIN_OTHER)); // 25
+            assert!(!is_metadata(UINT64_OTHER)); // 26
+            assert!(!is_metadata(DEDUP)); // 49
+                                          // Metadata (C `ot_metadata == TRUE`) — the data-block
+                                          // *neighbors* the C table marks TRUE, plus the step-01 ZPL types.
+            assert!(is_metadata(NONE));
+            assert!(is_metadata(ZNODE)); // 17 — a znode block IS metadata
+            assert!(is_metadata(OLDACL)); // 18
+            assert!(is_metadata(DIRECTORY_CONTENTS)); // 20
+            assert!(is_metadata(MASTER_NODE)); // 21
+            assert!(is_metadata(UNLINKED_SET)); // 22
+            assert!(is_metadata(ZVOL_PROP)); // 24
+            assert!(is_metadata(ZAP_OTHER)); // 27
+            assert!(is_metadata(ERROR_LOG)); // 28
+            assert!(is_metadata(ACL)); // 33
+            assert!(is_metadata(SYSACL)); // 34
+            assert!(is_metadata(SCAN_QUEUE)); // 38
+            assert!(is_metadata(USERGROUP_USED)); // 39
+            assert!(is_metadata(USERGROUP_QUOTA)); // 40
+            assert!(is_metadata(DDT_ZAP)); // 42
+            assert!(is_metadata(DDT_STATS)); // 43
+            assert!(is_metadata(SA)); // 44
+            assert!(is_metadata(SA_MASTER_NODE)); // 45
+            assert!(is_metadata(SA_ATTR_REGISTRATION)); // 46
+            assert!(is_metadata(SA_ATTR_LAYOUTS)); // 47
+            assert!(is_metadata(OBJSET)); // 11
+            assert!(is_metadata(DNODE)); // 10
+            assert!(is_metadata(OBJECT_DIRECTORY)); // 1 — ZAP
+            assert!(is_metadata(DSL_DATASET)); // 16
+            assert!(is_metadata(DSL_DIR)); // 12
+            assert!(is_metadata(DEADLIST)); // 50
+            assert!(is_metadata(POOL_PROPS)); // 31
+                                              // A newtype carries its metadata flag in the 0x40 bit.
             assert!(is_metadata(ZAP_METADATA)); // 0x80 | 0x40 | 4
             assert!(is_metadata(UINT64_METADATA)); // 0x80 | 0x40 | 3
+            assert!(!is_metadata(0x80u8 | 3)); // DMU_OTN_UINT64 (no metadata bit)
         }
     }
 }

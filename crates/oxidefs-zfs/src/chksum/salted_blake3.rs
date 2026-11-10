@@ -670,10 +670,15 @@ fn blake3_compress_subtree_wide(
     let right_input = &input[left_input_len..];
     let right_chunk_counter = chunk_counter + (left_input_len / CHUNK_LEN) as u64;
 
-    let cv_array = vec![0u8; 2 * 2 * OUT_LEN]; // enough for degree 2
-    let degree = 2usize;
+    // Size the shared child-CV buffer like the C reference
+    // (`cv_array[2 * MAX_SIMD_DEGREE_OR_2 * BLAKE3_OUT_LEN]`): each recursive
+    // half needs room for up to `MAX_SIMD_DEGREE` CVs. `compress_chunks_parallel`
+    // emits `input_len / CHUNK_LEN` of them, and the guard above caps that at
+    // `MAX_SIMD_DEGREE`. A 2-CV buffer (the old `degree = 2`) overruns as soon
+    // as a half spans >2 chunks (e.g. 4096 B = 4 chunks), panicking on the
+    // write. Each half is given its own contiguous half of the shared buffer.
+    let degree = MAX_SIMD_DEGREE;
     let mut cv_array_buf: Vec<u8> = vec![0u8; 2 * degree * OUT_LEN];
-    let right_cvs = degree * OUT_LEN;
 
     let left_n = blake3_compress_subtree_wide(
         input,
@@ -689,7 +694,7 @@ fn blake3_compress_subtree_wide(
         key,
         right_chunk_counter,
         flags,
-        &mut cv_array_buf[right_cvs..2 * degree * OUT_LEN],
+        &mut cv_array_buf[degree * OUT_LEN..2 * degree * OUT_LEN],
     );
 
     if left_n == 1 {
@@ -698,7 +703,6 @@ fn blake3_compress_subtree_wide(
     }
 
     let num_cvs = left_n + right_n;
-    let _ = cv_array;
     // Merge into a single buffer for compress_parents_parallel.
     let merged: Vec<u8> = cv_array_buf[..num_cvs * OUT_LEN].to_vec();
     let mut parent_out: Vec<u8> = vec![0u8; (num_cvs / 2 + 1) * OUT_LEN];

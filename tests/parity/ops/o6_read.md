@@ -103,7 +103,7 @@ in O1).
 | dbuf read | `dmu/dbuf.rs::read` (:147) | block read through the ARC |
 | ARC read | `arc/mod.rs::read` (:740) | hit = cached (verified at insert); miss = ZIO with **per-DVA-leg mirror failover** (the first leg that verifies wins — Klaras triplication); a failed buffer is **never cached** |
 | transform order | `arc/mod.rs::install_transforms` (:1052) | pushes [Compress, Checksum]; `io/zio.rs::run_transforms` (:490) "onion" — read (`Revert`) runs reversed = **checksum-verify (over the compressed bytes) → decompress** — matches §0b exactly |
-| checksum | `chksum/mod.rs` | the full Klara `ZioChecksum` enum with the exact C values; implements f2/f4/sha256/sha512/zilog2/noparity **and** skein/edonr/blake3 (keyed — `chksum/salted_blake3.rs` is a complete keyed-BLAKE3 port); `arc_cksum_needed` **rejects** label/gang/zilog/salted |
+| checksum | `chksum/mod.rs` | the full Klara `ZioChecksum` enum with the exact C values; implements f2/f4/sha256/sha512/zilog2/noparity **and** skein/edonr/blake3 (keyed — `chksum/salted_blake3.rs` is a complete keyed-BLAKE3 port, now **wired with the pool's `org.illumos:checksum_salt`**); `arc_cksum_needed` **rejects** label/gang/zilog |
 | checksum map | `io/zio.rs::compute_checksum` | matches the C table (f2/zilog→f2, zilog2→f4, sha256 for both the label/gang slots, noparity→ZERO) |
 | compression | `compress.rs` | `ZioCompress` values exactly match C (0–16, 17); `zio_decompress_data` (:328) implements **lz4, zstd (feature-gated), zle, lzjb, gzip1-9**; lz4 on-disk = 4-byte BE length prefix + LZ4 block (`lz4_compress` :398) |
 | ZAP | `zap/` | full microZAP (`micro.rs`) + fat (`leaf.rs`, `hash.rs`, `norm.rs`) |
@@ -133,16 +133,20 @@ the compressed bytes, then decompress (`io/zio.rs:490`). **Identical
 ordering.** Empirically: O2 L3 read the C golden's LZ4 metadata blocks;
 O5 L5 had C read OX's LZ4 + plain blocks. 🔍 Phase 2 on user data.
 
-### D2 — checksum coverage (salted / label / gang / zilog not wired in OX)  ⚠️ OPEN GAP (accepted MVP class)
+### D2 — checksum coverage (label/gang/zilog unwired; salted now WIRed + green-bar green)  🟡 PARTIAL (salted closed [99.10]; label/gang/zilog = accepted MVP class)
 C's table (§0c) accepts all 15 values; OX's `arc_cksum_needed`
-**rejects** label/gang/zilog/salted with `ZioError::Io` (a block asking
-for a checksum the MVP does not compute is refused, not read unchecked).
-The salted trio (skein/edonr/blake3) is **fully implemented** in
-`chksum/` (incl. the keyed `salted_blake3.rs`) but the salt context
-(`org.illumos:checksum_salt` → keyed init) is not wired into ARC verify.
-**The green-bar pools use fletcher4 (the pool default `on`) — out of the
-bar.** 99.06 MVP class — documented, do-not-chase; re-open deliberately
-later (a `zfs set checksum=sha512|skein…` pool is a later-pass L3 cell).
+**rejects** label/gang/zilog with `ZioError::Io` (a block asking for a
+checksum the MVP does not compute is refused, not read unchecked).
+**The salted trio (skein/edonr/blake3) is now fully wired [99.10]:** the
+pool's 32-byte salt is read from the pool dir's `org.illumos:checksum_salt`
+at open (`dsl/pool/open.rs`) and threaded ARC → ZIO into the keyed-MAC
+compute (`arc/mod.rs`, `io/zio.rs`, `arc/cksum.rs`, `chksum/mod.rs`);
+the `lifecycle_features.sh` salted trio is **green-bar PASS**
+(md5-exact C read-back, `results/feature_summary.tsv`).
+Label/gang/zilog remain unwired. **The green-bar pools use fletcher4
+(the pool default `on`).** 99.06 MVP class for label/gang/zilog —
+documented, do-not-chase; re-open deliberately later (a `zfs set
+checksum=…` label/gang/zilog pool is a later-pass L3 cell).
 
 ### D3 — compression coverage (read direction)  ✅ PARITY (+ O5 D3 reframe)
 Every C algorithm (lzjb/empty/gzip1-9/zle/lz4/zstd) has an OX decoder
@@ -287,7 +291,7 @@ is in the accepted-MVP open gap (D2, 99.06).
 | cluster | status |
 |---------|--------|
 | D1 read pipeline order | ✅ PARITY (code + O2/O5 empirical + Phase 2 user data) |
-| D2 checksum coverage | ⚠️ OPEN GAP (salted/label/gang/zilog unwired — 99.06 MVP class, do-not-chase; bar uses f4) |
+| D2 checksum coverage | 🟡 PARTIAL (salted skein/edonr/blake3 WIRed + green-bar green [99.10]; label/gang/zilog unwired — 99.06 MVP class, do-not-chase) |
 | D3 compression coverage | ✅ PARITY (all algorithms implemented; lz4 exercised on user data in Phase 2) + O5 D3 reframe |
 | D4 embedded blocks | ✅ PARITY (both forms, both directions; Phase 2 `mixedfile` = dnode-tail-embedded LZ4) |
 | D5 DVA/mirror failover | ✅ PARITY (code + L4 pins + Phase 2 user-data reads through the mirror; 🔍 corrupt-leg cell not yet run) |

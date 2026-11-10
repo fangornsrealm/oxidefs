@@ -15,6 +15,10 @@ zfs-2.4.4/*
 zfs-2.4.4/.github/*
 scratch/*
 
+# throwaway per-session forensic probes (parity lifecycle) — never commit;
+# in particular the compiled `zz_fcheck` / `zz_lz4test` binaries + `zz_lz4test.bin`
+tests/parity/lifecycle/zz_*
+
 # cached patched kernel build tree (see kernel/Makefile 'prep')
 kernel/build*/
 # out-of-tree module build artifacts
