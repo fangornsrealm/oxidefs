@@ -499,7 +499,16 @@ validation visible.
   import ✅, `zfs list` ✅, `zfs mount` ✅, but the 4 MiB `dd` write wedged
   C: `PANIC: blkptr at … has invalid BLK_BIRTH 1` at
   `dsl_deadlist_insert` (`zfs_panic_recover`, recovered-panic path),
-  `txg_sync` + `dd` stuck D-state (evidence: `k4evidence/dmesg_repro2.txt`
+  `txg_sync` + `dd` stuck D-state. **Wedge mechanism (confirmed in the
+  SPL sources — it is a *recover-panic thread halt*, not a deadlock and not a
+  kernel crash):** in this build `zfs_recover=0`, so `vcmn_err(CE_PANIC)`
+  (`spl/spl-err.c`) does `panic()` + `_dumpstack()` and then
+  `current_state(TASK_UNINTERRUPTIBLE); while (1) schedule()` — SPL halts the
+  *calling* thread in D-state forever. The caller is the `txg_sync` thread
+  (its stack ends in `vcmn_err.cold`), so the txg never completes and every
+  `txg_wait_synced` waiter (the `dd` write, the `zpool destroy`) blocks in
+  `cv_wait` → permanent D-state; only a reboot clears it. (evidence:
+  `k4evidence/dmesg_repro2.txt`
   line 916, `k4probe.img.repro2` the exact panicked pool image). **Root
   cause (traced in the C sources, `dsl_deadlist.c` ~L496-508, not the
   earlier "empty tree" inference):** C's insert needs the entry
@@ -535,7 +544,13 @@ validation visible.
   ds_prev_snap_txg`, so the seed key 0 survives into the merge target and
   `insert_bpobj` always finds a predecessor below the merged birth. `zdb`
   remains unusable as an oracle in this fork (no pool lookup for imported
-  pools, no image-file open) — the live probe supersedes it.
+  pools, no image-file open) — the live probe supersedes it. **Re-validated
+  on the current tree (2026-11-10):** freshly built `target/debug/{ofs,opool}`
+  → `k4probe_defect4.sh` green (k4p3 root + k4p4 child/nested, 0 failed
+  checks, incl. the previously-fatal 4 MiB dd and snapshot/destroy on live C
+  2.4.4) and the full `k4_matrix.sh` **66 pass / 0 fail / 0 invalid** (a
+  superset of the 62/0/0 baseline — the A→B G3.3 data-plane checks landed
+  since); dmesg clean, no D-state tasks, no residual pools.
 
 **Known open:** (the live-C **write** path of an OxideFS pool was **blocked
 by Defect #4** — **CLOSED 2026-09-27:** Defect #4 is live-validated by

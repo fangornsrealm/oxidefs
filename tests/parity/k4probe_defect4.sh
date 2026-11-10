@@ -81,8 +81,9 @@ EOF
     exit 99
 }
 
-# dstate_check — abort only if a D-state task PERSISTS (a true wedge: an
-# unkillable txg_sync thread deadlocked). Benign transient I/O (a dd, a log
+# dstate_check — abort only if a D-state task PERSISTS (a true wedge: the
+# txg_sync thread halted in TASK_UNINTERRUPTIBLE by the SPL's CE_PANIC
+# recover-panic path — a thread halt, not a deadlock). Benign transient I/O (a dd, a log
 # flush, this harness's own setup) shows D-state for milliseconds and clears
 # within well under 2s, so a single-sample count would false-positive (it did,
 # on the probe's own dd/mkdir). Sample twice ~2s apart and require the SAME
