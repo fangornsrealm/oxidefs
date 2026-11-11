@@ -10,9 +10,12 @@
 # difference exactly the way OpenZFS does.
 #
 #   For each feature F (single feature != the C default):
-#     z2ox  C builds a pool + a dataset carrying F (dataset+fixture), reads it
-#           back (proves C uses the feature), exports; OxideFS imports it and
-#           reads the SAME BYTES back (the drop-in bar — the on-disk data is
+#     z2ox  C builds a pool + a dataset carrying F, then exercises F under
+#           churn before the cross-import: files at 3 directory depths, a
+#           child dataset (inherits F) created and then destroyed, junk files
+#           written and removed, bracketed by 2 explicit zpool sync rounds — and reads the surviving set back (proves C uses the
+#           feature); OxideFS imports the pool and reads the SAME SURVIVING
+#           SET back, the SAME BYTES (the drop-in bar — the on-disk data is
 #           binary-identical to what C stored). checksum, compression, and
 #           encryption are dataset-level properties in C (not pool props), so
 #           the pool is created at defaults and F lands on $POOL/data — which
@@ -202,12 +205,6 @@ c_feature_setup() {
         return 0
     fi
 
-    # The fixture: a compressible multi-block payload (lc_pattern), so the
-    # compression feature genuinely engages on the C side; the content
-    # round-trips losslessly, so the md5 is the parity bar.
-    local payload="$CELL_DIR/fixture.bin"
-    lc_pattern "feat-$kind-$value" 524288 > "$payload"
-    local want; want="$(md5sum "$payload" | cut -d' ' -f1)"
     # Safe mountpoint lookup: lc_zfs_mp calls fail() → exit 1 and would kill
     # the whole matrix, so look it up here and degrade to C-REJECT instead.
     local mp
@@ -217,18 +214,96 @@ c_feature_setup() {
         printf '  C-REJECT C could not find a mountpoint for %s/data\n' "$POOL"
         return 0
     fi
-    lc_run sudo cp "$payload" "$mp/fixture.bin"
-    if [ "$RC" -ne 0 ]; then C_OK=0; printf '  C-REJECT C could not write the fixture: %s\n' "${ERR:-}"; return 0; fi
-    local got; got="$("${SUDO[@]}" md5sum "$mp/fixture.bin" | cut -d' ' -f1)"
-    if [ "$want" != "$got" ]; then
+    # The directory tree the survivors live in (3 depths).
+    lc_run sudo mkdir -p "$mp/d1/d2/d3"
+    if [ "$RC" -ne 0 ]; then
         C_OK=0
-        printf '  C-REJECT C read-back mismatched its own write (want %s got %s)\n' "$want" "$got"
+        printf '  C-REJECT C could not create the directory tree: %s\n' "${ERR:-}"
         return 0
     fi
+
+    # The surviving set (the drop-in bar): lc_pattern payloads at THREE
+    # directory depths (deterministic per seed; compressible, so the
+    # compression feature genuinely engages; checksum/encryption apply to
+    # every written block). The survivors.tsv manifest (relpath → md5) is
+    # what ox_feature_probe reads back through OX.
+    local seed="feat-$kind-$value"
+    local rel size want got p
+    : > "$CELL_DIR/survivors.tsv"
+    while IFS='|' read -r rel size; do
+        p="$CELL_DIR/payload_$(printf '%s' "$rel" | tr '/' '_')"
+        lc_pattern "$seed-$rel" "$size" > "$p"
+        want="$(md5sum "$p" | cut -d' ' -f1)"
+        lc_run sudo cp "$p" "$mp/$rel"
+        if [ "$RC" -ne 0 ]; then
+            C_OK=0
+            printf '  C-REJECT C could not write %s: %s\n' "$rel" "${ERR:-}"
+            return 0
+        fi
+        got="$(${SUDO[@]} md5sum "$mp/$rel" | cut -d' ' -f1)"
+        if [ "$want" != "$got" ]; then
+            C_OK=0
+            printf '  C-REJECT C read-back mismatched its own write of %s (want %s got %s)\n' "$rel" "$want" "$got"
+            return 0
+        fi
+        printf '%s\t%s\n' "$rel" "$want" >> "$CELL_DIR/survivors.tsv"
+    done <<'EOF'
+fixture.bin|524288
+d1/f_1.bin|262144
+d1/d2/f_2.bin|131072
+d1/d2/d3/f_3.bin|65536
+EOF
+
+    # ── churn: junk files + a child dataset (which inherits F) ──────────
+    local jp="$CELL_DIR/payload_junk"
+    lc_pattern "$seed-junk_a" 65536 > "$jp"
+    lc_run sudo cp "$jp" "$mp/junk_a.bin"
+    [ "$RC" -eq 0 ] || { C_OK=0; printf '  C-REJECT C could not write junk_a.bin: %s\n' "${ERR:-}"; return 0; }
+    lc_pattern "$seed-junk_b" 65536 > "$jp"
+    lc_run sudo cp "$jp" "$mp/d1/junk_b.bin"
+    [ "$RC" -eq 0 ] || { C_OK=0; printf '  C-REJECT C could not write d1/junk_b.bin: %s\n' "${ERR:-}"; return 0; }
+    lc_run_c 20 "zfs create data/nested (inherits $kind=$value)" zfs create "$POOL/data/nested"
+    if [ "$RC" -ne 0 ]; then
+        C_OK=0
+        printf '  C-REJECT C could not create the child dataset: %s\n' "$(printf '%s' "${ERR:-}${OUT:-}" | head -1 | tr -d '\n')"
+        return 0
+    fi
+    local nmp="$ALTROOT/$POOL/data/nested"
+    lc_pattern "$seed-nested" 131072 > "$jp"
+    lc_run sudo cp "$jp" "$nmp/nf.bin"
+    [ "$RC" -eq 0 ] || { C_OK=0; printf '  C-REJECT C could not write nested/nf.bin: %s\n' "${ERR:-}"; return 0; }
+
+    # ── sync round 1: commit the writes + the child dataset ──────────────
+    # (this C build has no `zfs sync` — `zpool sync` is the sync verb; it
+    # covers the whole pool, a superset of the dataset sync)
+    lc_run_c 30 "zpool sync (round 1)" zpool sync "$POOL"
+    [ "$RC" -eq 0 ] || { C_OK=0; printf '  C-REJECT zpool sync (round 1) failed: %s\n' "${ERR:-}"; return 0; }
+
+    # ── the delete churn: junk files + the child dataset (frees F blocks) ─
+    lc_run sudo rm -f "$mp/junk_a.bin" "$mp/d1/junk_b.bin"
+    [ "$RC" -eq 0 ] || { C_OK=0; printf '  C-REJECT rm of the junk files failed: %s\n' "${ERR:-}"; return 0; }
+    lc_run_c 30 "zfs destroy data/nested" zfs destroy "$POOL/data/nested"
+    [ "$RC" -eq 0 ] || { C_OK=0; printf '  C-REJECT zfs destroy data/nested failed: %s\n' "${ERR:-}"; return 0; }
+
+    # ── sync round 2: commit the frees (dnode + space-map churn) ─────────
+    lc_run_c 30 "zpool sync (round 2)" zpool sync "$POOL"
+    [ "$RC" -eq 0 ] || { C_OK=0; printf '  C-REJECT zpool sync (round 2) failed: %s\n' "${ERR:-}"; return 0; }
+
+    # ── C self-verification after the churn: every survivor still exact ──
+    local relpath csum
+    while IFS=$'\t' read -r relpath csum; do
+        got="$(${SUDO[@]} md5sum "$mp/$relpath" | cut -d' ' -f1)"
+        if [ "$got" != "$csum" ]; then
+            C_OK=0
+            printf '  C-REJECT C survivor diverged after churn (%s want %s got %s)\n' "$relpath" "$csum" "$got"
+            return 0
+        fi
+    done < "$CELL_DIR/survivors.tsv"
+
     C_OK=1
-    C_FIXTURE_MD5="$want"
+    C_FIXTURE_MD5="$(awk -F'\t' '$1 == "fixture.bin" {print $2}' "$CELL_DIR/survivors.tsv")"
     export C_FIXTURE_MD5
-    printf '  ok    C pool %s=%s built; C reads back the fixture (%s)\n' "$kind" "$value" "$want"
+    printf '  ok    C pool %s=%s built with churn (4 survivors at 3 depths; junk + child dataset written, destroyed, 2 sync rounds); C reads back all survivors\n' "$kind" "$value"
 
     # Export (the pool is C-exported on the images for the OX import).
     lc_run_c 30 "zpool export" zpool export "$POOL"
@@ -261,26 +336,38 @@ ox_feature_probe() {
         return 0
     fi
 
-    # Imported — read the fixture back through OX.
-    lc_ofs_read_md5 "$POOL/data" fixture.bin
-    local rrc=$RC
-    if [ "$rrc" -ge 128 ]; then
-        OX_VERDICT="CRASH"; OX_MSG="read rc=$rrc (signal)"
+    # Imported — read the FULL surviving set back through OX (the drop-in
+    # bar): every file C left behind after the churn, at each directory
+    # depth, byte-exact (driven by the survivors.tsv manifest).
+    local manifest="$CELL_DIR/survivors.tsv"
+    if [ ! -s "$manifest" ]; then
+        OX_VERDICT="NO-SURVIVORS"
+        OX_MSG="the survivors manifest is missing/empty (the C side never recorded it)"
         return 0
     fi
-    if [ "$rrc" -ne 0 ]; then
-        OX_VERDICT="REFUSED-READ"
-        OX_MSG="$(printf '%s' "${ERR:-}${OUT:-}" | head -1 | head -c 200)"
-        return 0
-    fi
-    # Read OK — the bytes must match C's exact content (the drop-in bar).
-    if [ "${MD5:-}" = "${C_FIXTURE_MD5}" ]; then
-        OX_VERDICT="PARITY-OK"
-        OX_MSG="md5 ${MD5} matches C"
-    else
-        OX_VERDICT="CORRUPTION"
-        OX_MSG="md5 ${MD5:-<none>} != C ${C_FIXTURE_MD5} (OX returned different bytes)"
-    fi
+    local relpath want n=0
+    while IFS=$'\t' read -r relpath want; do
+        lc_ofs_read_md5 "$POOL/data" "$relpath" < /dev/null
+        local rrc=$RC
+        if [ "$rrc" -ge 128 ]; then
+            OX_VERDICT="CRASH"; OX_MSG="read rc=$rrc (signal) on $relpath"
+            return 0
+        fi
+        if [ "$rrc" -ne 0 ]; then
+            OX_VERDICT="REFUSED-READ"
+            OX_MSG="$(printf '%s' "${ERR:-}${OUT:-}" | head -1 | head -c 200) [reading $relpath]"
+            return 0
+        fi
+        # Read OK — the bytes must match C's exact content (the drop-in bar).
+        if [ "${MD5:-}" != "$want" ]; then
+            OX_VERDICT="CORRUPTION"
+            OX_MSG="$relpath: md5 ${MD5:-<none>} != C ${want} (OX returned different bytes)"
+            return 0
+        fi
+        n=$((n + 1))
+    done < "$manifest"
+    OX_VERDICT="PARITY-OK"
+    OX_MSG="$n survivors (3 depths) byte-exact; fixture md5 ${C_FIXTURE_MD5:-<none>} matches C"
     return 0
 }
 
