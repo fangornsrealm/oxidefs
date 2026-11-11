@@ -4,6 +4,231 @@
 use super::common::*;
 use super::*;
 
+/// K7-4 on a RAID-Z pool: an added top must survive export → import
+/// (the p08 mirror-pool path is green; the raidz-top pool left itself
+/// unimportable — the MOS-root read back through the RAID-Z executor
+/// failed, `c_root_superblock` → `Corrupt`).
+#[test]
+pub(super) fn vdev_add_on_raidz_pool_survives_reimport() {
+    let d0 = dev_arc(MemDevice::new(PSIZE));
+    let d1 = dev_arc(MemDevice::new(PSIZE));
+    let d2 = dev_arc(MemDevice::new(PSIZE));
+    let a0 = dev_arc(MemDevice::new(PSIZE));
+    let a1 = dev_arc(MemDevice::new(PSIZE));
+    let a2 = dev_arc(MemDevice::new(PSIZE));
+
+    let mut spa = Spa::create_raidz(
+        "rpool",
+        vec![
+            ("rleg0".to_string(), VdevKind::Disk, d0.clone(), PSIZE),
+            ("rleg1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
+            ("rleg2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
+        ],
+        1,
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.vdev_add(
+        vec![
+            ("add0".to_string(), VdevKind::Disk, a0.clone(), PSIZE),
+            ("add1".to_string(), VdevKind::Disk, a1.clone(), PSIZE),
+            ("add2".to_string(), VdevKind::Disk, a2.clone(), PSIZE),
+        ],
+        &FixedTime(T1),
+    )
+    .unwrap();
+    let (name, guid) = (spa.name.clone(), spa.guid);
+    drop(spa);
+
+    let imported = Spa::import(
+        vec![
+            ("rleg0".to_string(), d0, PSIZE),
+            ("rleg1".to_string(), d1, PSIZE),
+            ("rleg2".to_string(), d2, PSIZE),
+            ("add0".to_string(), a0, PSIZE),
+            ("add1".to_string(), a1, PSIZE),
+            ("add2".to_string(), a2, PSIZE),
+        ],
+        entropy(),
+    )
+    .expect("a raidz pool with an added top must re-import (C accepts the same pool)");
+    assert_eq!(imported.name, name);
+    assert_eq!(imported.guid, guid);
+    assert!(matches!(imported.vdevs[1].kind, VdevKind::Raidz));
+    assert_eq!(imported.vdevs[1].nparity, 1);
+}
+
+/// K7-4 on a RAID-Z pool, the live-failure gate: allocations that land in
+/// the pool **after** the `vdev_add` (the MOS meta-dnode / ZAP growth a
+/// post-add `create_dataset` forces) must be stamped with the data top's
+/// vdev (0 — the added top is config-only, no allocator group) and must
+/// **read back through the per-top executor** after export → re-import
+/// (the live `add_raidz` pool failed here: post-add MOS blocks hit
+/// `BadChecksum` on every replica because the re-import routed them to the
+/// wrong top). The read-back is what `ofs fs ls` does on the imported
+/// pool — import + the dataset-list lookup + opening both datasets' objsets.
+#[test]
+pub(super) fn vdev_add_on_raidz_pool_post_add_writes_survive_reimport() {
+    let d0 = dev_arc(MemDevice::new(PSIZE));
+    let d1 = dev_arc(MemDevice::new(PSIZE));
+    let d2 = dev_arc(MemDevice::new(PSIZE));
+    let a0 = dev_arc(MemDevice::new(PSIZE));
+    let a1 = dev_arc(MemDevice::new(PSIZE));
+    let a2 = dev_arc(MemDevice::new(PSIZE));
+
+    let mut spa = Spa::create_raidz(
+        "tank",
+        vec![
+            ("rleg0".to_string(), VdevKind::Disk, d0.clone(), PSIZE),
+            ("rleg1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
+            ("rleg2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
+        ],
+        1,
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+
+    // A dataset before the add (the pre-add MOS tree + its ZAP entries).
+    spa.create_dataset("pre", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // Add the mirror top (top 1).
+    spa.vdev_add(
+        vec![
+            ("add0".to_string(), VdevKind::Disk, a0.clone(), PSIZE),
+            ("add1".to_string(), VdevKind::Disk, a1.clone(), PSIZE),
+            ("add2".to_string(), VdevKind::Disk, a2.clone(), PSIZE),
+        ],
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    // The post-add write: a dataset whose MOS records (the dataset objset's
+    // dnode + the pool's ZAP entry) force new MOS meta-dnode blocks — the
+    // exact block class the live pool failed to read back.
+    spa.create_dataset("post", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // Invariant (a): every durable DVA the pool carries names top 0 (the
+    // added top is config-only — no allocator group, so no alloc can name
+    // it) and fits top 0's address space (a RAID-Z top's asize is its data
+    // columns — wider than one leg); no two reservations overlap.
+    let top0_asize = spa.vdevs[1].asize();
+    let txg = Txg::from_u64(spa.txg.lock().current_txg());
+    let mut regions: Vec<(u64, u64)> = Vec::new();
+    let mut walk = |os: &Objset| {
+        for objid in os.object_ids() {
+            let Some(dn) = os.dnode(objid) else {
+                continue;
+            };
+            for (_level, _blkid, bp) in dn.bptree().iter() {
+                if bp.is_hole() || bp.is_embedded() {
+                    continue;
+                }
+                for (i, dva) in bp.blk_dva.iter().enumerate() {
+                    if dva.is_empty() {
+                        continue;
+                    }
+                    assert_eq!(
+                        dva.vdev, 0,
+                        "obj {objid} copy {i}: a DVA names the added top (vdev {:#x})",
+                        dva.vdev
+                    );
+                    assert!(
+                        dva.offset + dva.asize <= top0_asize,
+                        "obj {objid} copy {i}: DVA [{:#x}, {:#x}) escapes top 0's address space ({:#x})",
+                        dva.offset,
+                        dva.offset + dva.asize,
+                        top0_asize
+                    );
+                    regions.push((dva.offset, dva.asize));
+                }
+            }
+        }
+    };
+    let mos = Objset::open(
+        spa.dsl().sb().clone(),
+        spa.dsl().arc(),
+        MOS_OBJSET_ID,
+        txg,
+        spa.dsl().exec(),
+    )
+    .unwrap();
+    walk(&mos);
+    for name in ["pre", "post"] {
+        let dsobj = spa
+            .dsl()
+            .dataset_by_name(&format!("tank/{name}"))
+            .expect("the dataset")
+            .dsobj;
+        walk(&spa.dsl().open_objset_for_scan(dsobj, txg).unwrap());
+    }
+    assert!(!regions.is_empty(), "durable blocks were allocated");
+    regions.sort();
+    let mut prev_end = 0u64;
+    for &(off, asize) in &regions {
+        assert!(
+            off >= prev_end,
+            "top 0 double-allocation: [{off:#x}, {off:#x} + {asize:#x}) overlaps the reservation ending at {prev_end:#x}"
+        );
+        prev_end = off + asize;
+    }
+
+    // Invariant (b): the post-add MOS blocks must **read back** after
+    // export → re-import — the MOS tree (the dataset-list + both dataset
+    // records) is the first thing `ofs fs ls` touches on the imported pool.
+    spa.export(false, &FixedTime(T0)).unwrap();
+    drop(spa);
+    let imported = Spa::import(
+        vec![
+            ("rleg0".to_string(), d0, PSIZE),
+            ("rleg1".to_string(), d1, PSIZE),
+            ("rleg2".to_string(), d2, PSIZE),
+            ("add0".to_string(), a0, PSIZE),
+            ("add1".to_string(), a1, PSIZE),
+            ("add2".to_string(), a2, PSIZE),
+        ],
+        entropy(),
+    )
+    .expect("the post-add writes must survive re-import (the live gate)");
+
+    // The dataset list (the MOS ZAP / meta-dnode tree the live pool could
+    // not read back) resolves both datasets, and each dataset's objset
+    // opens (its meta-dnode tree reads back through the RAID-Z executor).
+    let pre = imported
+        .dsl()
+        .dataset_by_name("tank/pre")
+        .expect("pre-add dataset");
+    let post = imported
+        .dsl()
+        .dataset_by_name("tank/post")
+        .expect("post-add dataset");
+    assert_ne!(pre.dsobj, post.dsobj, "two distinct datasets");
+    let itxg = Txg::from_u64(imported.txg.lock().current_txg());
+    for (label, dsobj) in [("pre", pre.dsobj), ("post", post.dsobj)] {
+        let os = imported
+            .dsl()
+            .open_objset_for_scan(dsobj, itxg)
+            .unwrap_or_else(|e| panic!("dataset {label} objset must open (read-back): {e}"));
+        let mut real_blocks = 0usize;
+        for objid in os.object_ids() {
+            if let Some(dn) = os.dnode(objid) {
+                for (_level, _blkid, bp) in dn.bptree().iter() {
+                    if !bp.is_hole() && !bp.is_embedded() {
+                        real_blocks += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            real_blocks > 0,
+            "dataset {label} objset: no real blocks read back"
+        );
+    }
+}
+
 #[test]
 pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
     // A single-disk pool with data (a dataset + a sync).
@@ -181,12 +406,15 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
     let used_after_adds = spa.used_space();
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
-    let imported = Spa::import(vec![
-        ("tank0".to_string(), dev0, PSIZE),
-        ("add1".to_string(), dev1, PSIZE),
-        ("add2".to_string(), dev2, PSIZE),
-        ("add3".to_string(), dev3, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("add1".to_string(), dev1, PSIZE),
+            ("add2".to_string(), dev2, PSIZE),
+            ("add3".to_string(), dev3, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -375,12 +603,15 @@ pub(super) fn vdev_add_top_is_config_only_and_stays_out_of_the_allocator() {
     // double-allocation was durable — a re-import is how C saw it).
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
-    let imported = Spa::import(vec![
-        ("tank0".to_string(), dev0, PSIZE),
-        ("tank1".to_string(), dev1, PSIZE),
-        ("add0".to_string(), dev2, PSIZE),
-        ("add1".to_string(), dev3, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("tank1".to_string(), dev1, PSIZE),
+            ("add0".to_string(), dev2, PSIZE),
+            ("add1".to_string(), dev3, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -521,10 +752,13 @@ pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
     // ── Export → re-import: the identity carries the mirror ──────────
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
-    let imported = Spa::import(vec![
-        ("tank0".to_string(), dev0, PSIZE),
-        ("attach1".to_string(), dev1, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("attach1".to_string(), dev1, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -638,10 +872,13 @@ pub(super) fn vdev_detach_mirror_to_single() {
     // The freed leg may still be passed (a registry that lagged):
     // the config names only the survivor, so the import must ignore
     // it (this exercises the guid-sum invariant on the new shape).
-    let imported = Spa::import(vec![
-        ("tank0".to_string(), dev0, PSIZE),
-        ("attach1".to_string(), dev1, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("attach1".to_string(), dev1, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.vdevs.len(), 2, "single leg after re-import");
     assert!(
@@ -725,10 +962,13 @@ pub(super) fn vdev_detach_wider_mirror_keeps_the_top() {
     // ── Export → re-import: the two-leg mirror survives ───────────
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
-    let imported = Spa::import(vec![
-        ("leg0".to_string(), dev0, PSIZE),
-        ("leg2".to_string(), dev2, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("leg0".to_string(), dev0, PSIZE),
+            ("leg2".to_string(), dev2, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.vdevs.len(), 4, "mirror + two legs after re-import");
     assert!(
@@ -857,10 +1097,13 @@ pub(super) fn vdev_remove_drops_the_added_top() {
     // The freed top may still be passed (a registry that lagged):
     // the config names only the survivor, so the import must ignore
     // it.
-    let imported = Spa::import(vec![
-        ("tank0".to_string(), dev0, PSIZE),
-        ("added0".to_string(), dev1, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("added0".to_string(), dev1, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
     assert_eq!(
@@ -960,11 +1203,14 @@ pub(super) fn vdev_remove_renumbers_the_later_tops() {
     // ── Export → re-import: two tops, the mirror intact ────────────
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
-    let imported = Spa::import(vec![
-        ("tank0".to_string(), dev0, PSIZE),
-        ("topb0".to_string(), devb0, PSIZE),
-        ("topb1".to_string(), devb1, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("topb0".to_string(), devb0, PSIZE),
+            ("topb1".to_string(), devb1, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -1092,10 +1338,13 @@ pub(super) fn vdev_replace_single_disk_swaps_the_top() {
     drop(spa);
     // The freed old disk may still be passed (a lagging registry): the
     // config names only the new disk, so the import must ignore it.
-    let imported = Spa::import(vec![
-        ("replace0".to_string(), dev1, PSIZE),
-        ("tank0".to_string(), dev0, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("replace0".to_string(), dev1, PSIZE),
+            ("tank0".to_string(), dev0, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
     assert_eq!(
@@ -1196,10 +1445,13 @@ pub(super) fn vdev_replace_mirror_leg_keeps_the_top() {
     //    the old, data intact. ────────────────────────────────
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
-    let imported = Spa::import(vec![
-        ("leg1".to_string(), dev1, PSIZE),
-        ("newleg".to_string(), dev2, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("leg1".to_string(), dev1, PSIZE),
+            ("newleg".to_string(), dev2, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.vdevs.len(), 4, "mirror + two legs after re-import");
     assert!(matches!(imported.vdevs[1].kind, VdevKind::Mirror));

@@ -93,6 +93,7 @@ use crate::dsl::{
 use crate::dsl::{DslDataset, DslPool, TopSpaceImport};
 use crate::io::blkptr::BlkPtr;
 use crate::io::error::ZioError;
+use crate::io::zio::ZioExecutor;
 use crate::txg::TxgManager;
 use crate::vdev::label::{
     vdev_config_generate, vdev_config_sync, vdev_label_clear, vdev_label_init,
@@ -104,7 +105,7 @@ use crate::vdev::{
     VDEV_LABEL_START_SIZE,
 };
 
-pub use executor::{LegExecutor, PoolExecutor, RaidzExecutor};
+pub use executor::{LegExecutor, PoolExecutor, RaidzExecutor, TopRouter};
 
 /// Wall-clock seconds from nanoseconds (the `ub_timestamp` unit).
 const NANOS_PER_SEC: u64 = 1_000_000_000;

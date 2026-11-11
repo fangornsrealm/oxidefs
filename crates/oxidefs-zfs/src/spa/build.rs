@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Vdev-tree construction + label / I/O helpers shared by create / import / sync.
 
+use alloc::boxed::Box;
+
 use super::*;
 
 /// Map a ZIO error class to the workspace-wide error.
@@ -36,36 +38,66 @@ pub(super) fn default_arc_target(data_region_size: u64) -> u64 {
     data_region_size / 4
 }
 
-/// The pool's I/O executor for the DSL/DMU data layers: a RAID-Z executor
-/// (parity generation + reconstruction over the real legs) when the top vdev
-/// is a RAID-Z, otherwise the mirror/single-leg pool executor. `legs` is the
-/// leaf devices in config order; a RAID-Z's first `nparity` legs are its
-/// parity columns (the executor maps window `0..nparity` → parity).
+/// The pool's I/O executor for the DSL/DMU data layers, per C's
+/// **per-top vdev model**:
 ///
-/// The mirror executor gets the **per-top leg ranges** ([`top_leg_ranges`])
-/// so a multi-top pool's independent address spaces are honored: the DVA's
-/// `vdev` routes each I/O to the owning top's legs (a flat fan-out over all
-/// legs would clobber the other tops' blocks at the same top-local offset).
+/// - a **single-top** pool keeps the flat single-executor view: a
+///   RAID-Z executor (parity generation + reconstruction over the
+///   top's own legs — its `ncols`, the C layout) when the top is a
+///   RAID-Z, otherwise the mirror executor;
+/// - a **multi-top** pool gets a [`TopRouter`] (C `vdev_lookup_top`):
+///   one executor per top, each over **its own legs only** — a RAID-Z
+///   top's [`RaidzExecutor`] (its own columns — a flat fan-out over the
+///   pool's legs inflates `ncols` and mis-lays out every row, the K7-4
+///   re-import `Corrupt`) or a mirror / single top's [`PoolExecutor`]
+///   (its own legs — the DVA's `vdev` routes each I/O there; a flat
+///   fan-out would clobber the other tops' blocks at the same
+///   top-local offset). A tree whose leaf count disagrees with the
+///   built legs list (a corrupt label, an offline leg) falls back to
+///   the flat view, so a single-top pool can never regress.
+///
+/// `legs` is the leaf devices in config order.
 pub(super) fn dsl_executor(
     top_idx: usize,
     vdevs: &[Vdev],
     legs: Vec<Arc<dyn BlockIo>>,
 ) -> DslExecutor {
-    if vdevs[top_idx].kind == VdevKind::Raidz {
-        DslExecutor::new(RaidzExecutor::new(
-            legs,
-            vdevs[top_idx].nparity as usize,
-            vdevs[top_idx].ashift() as u32,
-            VDEV_LABEL_START_SIZE,
-        ))
-    } else {
-        let nlegs = legs.len();
-        DslExecutor::new(PoolExecutor::new_tops(
-            legs,
-            top_leg_ranges(vdevs, nlegs),
-            VDEV_LABEL_START_SIZE,
-        ))
+    let ranges = top_leg_ranges(vdevs, legs.len());
+    if ranges.len() == 1 {
+        // A single top (or the corrupt-label fallback): the flat view over
+        // every leg, exactly the legacy behavior.
+        if vdevs[top_idx].kind == VdevKind::Raidz {
+            return DslExecutor::new(RaidzExecutor::new(
+                legs,
+                vdevs[top_idx].nparity as usize,
+                vdevs[top_idx].ashift() as u32,
+                VDEV_LABEL_START_SIZE,
+            ));
+        }
+        return DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE));
     }
+    // A multi-top pool: the ranges partition `legs` in the root's child
+    // (vdev) order, so range `i` is top `i`'s legs (`vdevs[0].children[i]`
+    // subtree — the pre-order build visits a top's subtree before the next
+    // top). One executor per top, each bound to its own legs only.
+    let mut tops: Vec<Box<dyn ZioExecutor + Send + Sync>> = Vec::with_capacity(ranges.len());
+    for (i, &(start, end)) in ranges.iter().enumerate() {
+        let vd = &vdevs[vdevs[0].children[i].get() as usize - 1];
+        let slice: Vec<Arc<dyn BlockIo>> = legs[start..end].to_vec();
+        if vd.kind == VdevKind::Raidz {
+            tops.push(Box::new(RaidzExecutor::new(
+                slice,
+                vd.nparity as usize,
+                vd.ashift() as u32,
+                VDEV_LABEL_START_SIZE,
+            )));
+        } else {
+            // Mirror or single-disk top: the mirror per-leg semantics over
+            // its own legs (a single disk is a one-leg mirror).
+            tops.push(Box::new(PoolExecutor::new(slice, VDEV_LABEL_START_SIZE)));
+        }
+    }
+    DslExecutor::new(TopRouter::new(tops))
 }
 
 /// The per-top leg ranges of a multi-top mirror pool (C's independent

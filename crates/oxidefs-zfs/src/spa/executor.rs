@@ -49,6 +49,7 @@
 //!
 //! `no_std`-clean: `alloc` for the scratch read buffer, `core` otherwise.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1002,6 +1003,115 @@ impl ZioExecutor for RaidzExecutor {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// TopRouter — the per-top pool dispatcher (C's per-top vdev model)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The pool-level [`ZioExecutor`] for a **multi-top** pool (C's per-top
+/// vdev model — `vdev_lookup_top`): the ZIO's primary DVA's `vdev` (the
+/// top's 0-based child index in the root) selects the sub-executor that
+/// owns that top — a RAID-Z top's [`RaidzExecutor`] over **its own
+/// columns** (its own `ncols` — a flat fan-out over the pool's legs
+/// inflates `ncols` and mis-lays out every row, the K7-4 re-import
+/// `Corrupt`), or a mirror / single top's [`PoolExecutor`] over **its own
+/// legs** (fanning a mirror top's block into a RAID-Z row clobbers the
+/// data top at the same top-local offset).
+///
+/// A DVA-less ZIO (raw physical I/O, `BlkPtr::ZERO`) lands on top 0 — the
+/// same non-DVA default [`PoolExecutor::legs_for`] uses. An unknown top
+/// fails with the C `vdev_lookup_top` → NULL → `EIO` error class rather
+/// than mis-routing. `flush` reaches every top's legs (a device-level
+/// sync), and `recover_read` delegates to the routed top (a RAID-Z top
+/// keeps its combrec reconstruction; a mirror top has none, as before).
+pub struct TopRouter {
+    /// One sub-executor per top, in the root's child (vdev) order.
+    tops: Vec<Box<dyn ZioExecutor + Send + Sync>>,
+}
+
+impl core::fmt::Debug for TopRouter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TopRouter")
+            .field("tops", &self.tops.len())
+            .finish()
+    }
+}
+
+impl TopRouter {
+    /// Wrap one executor per top (in the root's child order). Each sub-
+    /// executor is already bound to its top's legs only (a RAID-Z top's
+    /// [`RaidzExecutor`], a mirror / single top's [`PoolExecutor`]).
+    #[must_use]
+    pub fn new(tops: Vec<Box<dyn ZioExecutor + Send + Sync>>) -> Self {
+        Self { tops }
+    }
+
+    /// The sub-executor owning the ZIO's top (C `vdev_lookup_top`): the
+    /// ZIO's primary DVA's `vdev` selects it; a DVA-less ZIO falls back to
+    /// top 0. `None` for an unknown top (the caller fails the ZIO).
+    fn top_for(&self, zio: &Zio) -> Option<&(dyn ZioExecutor + Send + Sync)> {
+        let dva = zio.bp().blk_dva[0];
+        let vdev = if dva.is_empty() { 0 } else { dva.vdev };
+        self.tops.get(vdev as usize).map(|t| t.as_ref())
+    }
+
+    /// De-globalize the routing key: the DVA's `vdev` names a **pool-level**
+    /// top, but the sub-executor sees its own top as index 0 (its `tops`
+    /// vector is top-local — a [`PoolExecutor`] over its own legs has a
+    /// single top at index 0). The caller re-stamps the ZIO's bp per
+    /// replica / write (`arc.read` / `arc.write`), so the rewrite is
+    /// observationally inert outside the dispatch.
+    fn localize_top(zio: &Zio) {
+        let mut bp = zio.bp();
+        if !bp.blk_dva[0].is_empty() && bp.blk_dva[0].vdev != 0 {
+            bp.blk_dva[0].vdev = 0;
+            zio.set_bp(bp);
+        }
+    }
+}
+
+impl ZioExecutor for TopRouter {
+    fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+        let top = self.top_for(zio).ok_or(ZioError::Io)?;
+        Self::localize_top(zio);
+        top.read(zio)
+    }
+
+    fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+        let top = self.top_for(zio).ok_or(ZioError::Io)?;
+        Self::localize_top(zio);
+        top.write(zio)
+    }
+
+    /// Delegate to the routed top: a RAID-Z top keeps its combrec
+    /// reconstruction; a mirror top has none (the trait default `None`).
+    fn recover_read(
+        &self,
+        zio: &Zio,
+        verify: &dyn Fn(&Zio) -> bool,
+    ) -> Option<Result<(), ZioError>> {
+        let Some(top) = self.top_for(zio) else {
+            return Some(Err(ZioError::Io));
+        };
+        Self::localize_top(zio);
+        top.recover_read(zio, verify)
+    }
+
+    /// A device-level sync: every top's legs (a failed top fails the pool).
+    fn flush(&self) -> Result<(), ZioError> {
+        let mut worst = ZioError::Ok;
+        for top in &self.tops {
+            if let Err(e) = top.flush() {
+                worst = worst_error(worst, e);
+            }
+        }
+        if worst.is_ok() {
+            Ok(())
+        } else {
+            Err(worst)
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {
@@ -1354,7 +1464,167 @@ mod tests {
         assert_eq!(zio.data_slice(), vec![1, 2, 3, 4]);
     }
 
-    // ─────────────────────────────────────────────────────────────────
+    // ── TopRouter (per-top dispatch: a raidz top + a mirror top) ─────
+
+    /// The K7-4 shape as the executor sees it: a 3-leg raidz top (nparity 1)
+    /// plus a 2-leg mirror top, dispatched by the DVA's `vdev`.
+    fn router_shape() -> (TopRouter, Vec<Arc<MemDev>>, Vec<Arc<MemDev>>) {
+        let (r_legs, r_dev) = raidz_legs(3);
+        let (m_legs, m_dev) = raidz_legs(2);
+        let router = TopRouter::new(vec![
+            Box::new(RaidzExecutor::new(r_legs, 1, ASHIFT, BASE)),
+            Box::new(PoolExecutor::new(m_legs, BASE)),
+        ]);
+        (router, r_dev, m_dev)
+    }
+
+    #[test]
+    fn top_router_raidz_top_roundtrips_on_its_own_columns() {
+        // The K7-4 regression: a raidz top inside a multi-top pool must use
+        // its **own** 3-column layout (ncols = 3), not a flat fan-out over
+        // the pool's 5 legs (ncols = 5) — the inflated layout mis-placed
+        // every column and the re-import failed `Corrupt`.
+        let (router, _r_dev, m_dev) = router_shape();
+        let data = pattern(7, 4096 as usize);
+
+        let w = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, 4096);
+        w.set_bp(bp_with(0, OFF));
+        w.set_data_buf(ZioBuf::from_vec(data.clone()));
+        assert_eq!(router.write(&w), Ok(()));
+
+        let r = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4096);
+        r.set_bp(bp_with(0, OFF));
+        assert_eq!(router.read(&r), Ok(()));
+        assert_eq!(r.data_slice(), data);
+        // The mirror top's legs are untouched (independent address spaces).
+        for leg in &m_dev {
+            assert_eq!(leg.bytes(BASE + OFF, 4), vec![0u8; 4]);
+        }
+    }
+
+    #[test]
+    fn top_router_mirror_top_io_stays_inside_the_mirror_top() {
+        // Both tops hold *different* bytes at the same top-local offset:
+        // each DVA must serve the top it names, and a mirror top's write
+        // must not leak into the raidz top's columns.
+        let (router, _r_dev, m_dev) = router_shape();
+        let t0data = pattern(0x11, 4096 as usize);
+        let t1data = pattern(0x22, 4096 as usize);
+
+        let w = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, 4096);
+        w.set_bp(bp_with(0, OFF));
+        w.set_data_buf(ZioBuf::from_vec(t0data.clone()));
+        assert_eq!(router.write(&w), Ok(()));
+
+        let w = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, 4096);
+        w.set_bp(bp_with(1, OFF));
+        w.set_data_buf(ZioBuf::from_vec(t1data.clone()));
+        assert_eq!(router.write(&w), Ok(()));
+
+        // Both mirror legs carry the top-1 bytes (the mirror write) ...
+        assert_eq!(m_dev[0].bytes(BASE + OFF, 4), t1data[..4]);
+        assert_eq!(m_dev[1].bytes(BASE + OFF, 4), t1data[..4]);
+        // ... while the raidz top's data still assembles to its own bytes
+        // (a flat 5-column layout would have torn both blocks apart).
+        let r = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4096);
+        r.set_bp(bp_with(0, OFF));
+        assert_eq!(router.read(&r), Ok(()));
+        assert_eq!(r.data_slice(), t0data);
+
+        let r = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4096);
+        r.set_bp(bp_with(1, OFF));
+        assert_eq!(router.read(&r), Ok(()));
+        assert_eq!(r.data_slice(), t1data);
+    }
+
+    #[test]
+    fn top_router_no_bp_routes_to_first_top() {
+        // Raw phys I/O (`BlkPtr::ZERO`) keeps the legacy behavior: the
+        // pool's first top (the raidz top) serves it (C's non-DVA default).
+        let (router, _r_dev, m_dev) = router_shape();
+
+        let w = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, 4096);
+        w.set_data_buf(ZioBuf::from_vec(pattern(1, 4096 as usize)));
+        assert_eq!(router.write(&w), Ok(()));
+
+        // The write landed in the raidz top's columns; the mirror top's
+        // legs are untouched at the same top-local offset.
+        for leg in &m_dev {
+            assert_eq!(leg.bytes(BASE + OFF, 4), vec![0u8; 4]);
+        }
+    }
+
+    #[test]
+    fn top_router_unknown_vdev_fails_instead_of_misrouting() {
+        let (router, _, _) = router_shape();
+
+        let r = zio_read_phys(TXG, ZioPriority::SyncRead, OFF, 4);
+        r.set_bp(bp_with(5, OFF));
+        assert_eq!(router.read(&r), Err(ZioError::Io));
+
+        let w = zio_write_phys(TXG, ZioPriority::SyncWrite, OFF, 4);
+        w.set_bp(bp_with(5, OFF));
+        w.set_data_buf(ZioBuf::from_vec(vec![0u8; 4]));
+        assert_eq!(router.write(&w), Err(ZioError::Io));
+    }
+
+    #[test]
+    fn top_router_flush_reaches_every_top_and_fails_if_any_fails() {
+        // A flush is a device-level sync: every top's legs must be reached,
+        // and one flush-failing leg anywhere fails the pool flush.
+        let (r_legs, _) = raidz_legs(3);
+        let (m_legs, _) = raidz_legs(2);
+        let ok = TopRouter::new(vec![
+            Box::new(RaidzExecutor::new(r_legs, 1, ASHIFT, BASE)),
+            Box::new(PoolExecutor::new(m_legs, BASE)),
+        ]);
+        assert_eq!(ok.flush(), Ok(()));
+
+        let (r_legs, _) = raidz_legs(3);
+        let bad = TopRouter::new(vec![
+            Box::new(RaidzExecutor::new(r_legs, 1, ASHIFT, BASE)),
+            Box::new(PoolExecutor::new(vec![arc(FlushFailDev)], BASE)),
+        ]);
+        assert_eq!(bad.flush(), Err(ZioError::Io));
+    }
+
+    #[test]
+    fn top_router_recover_read_delegates_to_the_raidz_top() {
+        // Z1 raidz top inside a multi-top pool: one silently corrupted
+        // data sector must still recover through the dispatcher (the
+        // combrec reconstruction on the routed top), the C read-path
+        // error-correction the flat mislaid-column executor lost.
+        let (router, r_dev, _m_dev) = router_shape();
+        // Full row, ncols = 3: b = 9, f = 0, o = 1536, 2 sectors per data
+        // column — D0 on leg 1, D1 on leg 2 (the Z1 corruption placement).
+        let off = 9 * SECTOR;
+        let data = pattern(0x77, (4 * SECTOR) as usize);
+        let w = zio_write_phys(TXG, ZioPriority::SyncWrite, off, data.len() as u64);
+        w.set_bp(bp_with(0, off));
+        w.set_data_buf(ZioBuf::from_vec(data.clone()));
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(&router), ZioError::Ok);
+        let cksum = w.cksum();
+
+        r_dev[1].put(BASE + 1536 + SECTOR, &[0xFFu8; 512]); // corrupt D0's sector
+
+        let mut bp = fletcher4_bp(cksum);
+        bp.blk_dva[0].vdev = 0;
+        bp.blk_dva[0].offset = off;
+        let r = zio_read_phys(TXG, ZioPriority::SyncRead, off, 4 * SECTOR);
+        r.set_bp(bp);
+        r.push_transform(ZioTransform::Checksum);
+        assert_eq!(r.execute(&router), ZioError::Ok);
+        assert_eq!(r.data_slice(), data);
+    }
+
+    #[test]
+    fn top_router_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TopRouter>();
+    }
+
+    // ─────────────────────────────────────────────────────────────
     // RaidzExecutor tests
     // ─────────────────────────────────────────────────────────────────
 

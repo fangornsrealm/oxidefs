@@ -207,3 +207,4 @@ existing (single-top) pool — it is the safe refactor that phases 2-4 build on.
   single-top control `w1s1` at `/tmp/w1s1/{s0,s1}.img`.
 - C source of record: `/home/alexander/zfs/module/zfs/` (read-only via
   terminal; not in the project tree).
+- **Item 2 (done 2026-11-11, opool add on a RAID-Z pool):** the live add_raidz pool's post-add corruption was a pre-fix-binary artifact (a flat fan-out executor wrote mirror-leg data stamped vdev=0, unroutable under any correct model; C lists it ONLINE at label level). A fresh pool written by the fixed per-top executor (TopRouter) passes the full gate: create raidz1 -> pre-add write -> opool add mirror -> post-add write -> export -> import -> dataset list + both files md5-identical; C imports the same image, reads both files md5-identical, zpool destroy clean (dmesg quiet). Regression gate: vdev_add_on_raidz_pool_post_add_writes_survive_reimport.
