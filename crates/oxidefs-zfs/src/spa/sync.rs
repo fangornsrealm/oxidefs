@@ -28,18 +28,32 @@ impl Spa {
 
         // K7-6: drive the active scan (C `spa_sync` order: scan check →
         // data sync → scan sync → config sync). No-op when no scan is in
-        // progress (the hook must be transparent to existing callers).
+        // progress (the hook must be transparent to existing callers); each
+        // block dispatches to its top's repair semantics (mirror copy vs
+        // RAID-Z combrec) and a repaired block's bad legs fold into the
+        // owning leaf vdevs' checksum stat (C `vs_checksum`).
         if let Some(active) = self.scan.as_mut() {
             if active.scan.state() == DslScanState::Scanning {
                 let remaining = &active.blocks[active.cursor..];
                 if !remaining.is_empty() {
-                    let _ = scrub_blocks(
-                        &active.legs,
-                        active.base,
-                        active.txg,
-                        remaining,
-                        &mut active.scan,
-                    );
+                    for (bm, bp) in remaining {
+                        let (_, bad) = super::scan::scan_block_step(
+                            &active.tops,
+                            active.base,
+                            active.txg,
+                            *bm,
+                            bp,
+                            &mut active.scan,
+                        );
+                        if let Some((t, legs)) = bad {
+                            for &leg in &legs {
+                                if let Some(vi) = active.leaf_vdevs.get(t).and_then(|v| v.get(leg))
+                                {
+                                    self.vdevs[*vi as usize].stats.lock().checksum_errors += 1;
+                                }
+                            }
+                        }
+                    }
                     active.cursor = active.blocks.len();
                 }
                 active.scan.finish();

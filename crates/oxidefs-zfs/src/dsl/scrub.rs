@@ -44,7 +44,8 @@ use crate::io::blkptr::BlkPtr;
 use crate::io::error::ZioError;
 use crate::io::types::{ZioFlags, ZioPriority};
 use crate::io::zio::ZioTransform;
-use crate::spa::LegExecutor;
+use crate::io::ZioBuf;
+use crate::spa::{LegExecutor, RaidzExecutor};
 use crate::vdev::Dtl;
 
 use super::scan::DslScan;
@@ -101,7 +102,7 @@ fn leg_read_verify(
 /// The per-block scrub step (plan §2.3): read + verify every leg, repair
 /// the bad legs from a good one's physical bytes, and fold the outcome into
 /// `scan` (the K7-2 repair seams).
-fn scrub_block(
+pub fn scrub_block(
     legs: &[Arc<dyn BlockIo>],
     base: u64,
     txg: Txg,
@@ -200,6 +201,70 @@ pub fn scrub_blocks(
         .iter()
         .map(|(bm, bp)| scrub_block(legs, base, txg, *bm, bp, scan))
         .collect()
+}
+
+/// The per-block scrub step for a **RAID-Z** top (C `dsl_scan_scrub_cb` on a
+/// raidz vdev + `vdev_raidz_io_done_verified`'s self-heal): the block is a
+/// striped row, so the whole row is fresh-read and the assembled block
+/// checksummed against the block pointer's digest; on failure the suspect
+/// column combination is found by combrec and the reconstructed columns are
+/// written back to the bad legs (the repair write — C
+/// `ZIO_FLAG_IO_REPAIR | ZIO_FLAG_SELF_HEAL`).
+///
+/// Returns the outcome plus the `devidx` list of the legs that carried the
+/// bad copy (the caller folds them into the leaf vdev's checksum stats —
+/// C `vdev_handle_error`'s `vs_checksum` increment; empty for a clean or
+/// unrecoverable block).
+pub fn scrub_block_raidz(
+    exec: &RaidzExecutor,
+    txg: Txg,
+    bm: Zbookmark,
+    bp: &BlkPtr,
+    scan: &mut DslScan,
+) -> (ScrubBlockOutcome, Vec<usize>) {
+    // Holes and embedded blocks are scanned inside their containing block
+    // (C skips them here — no I/O of their own).
+    if bp.is_hole() || bp.is_embedded() {
+        scan.visit(bm, 0, true);
+        return (ScrubBlockOutcome::Skipped, Vec::new());
+    }
+
+    let offset = bp.blk_dva[0].offset;
+    let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+
+    // The checksum gate (K7-3's `ZIO_FLAG_RAW` semantics): install the
+    // candidate's physical (as-stored) bytes and re-verify against the
+    // block pointer's digest.
+    let zio = zio_read_phys(txg, ZioPriority::Scrub, offset, psize);
+    zio.set_bp(*bp);
+    let gate = |buf: &[u8]| {
+        zio.set_data_buf(ZioBuf::from_vec(buf.to_vec()));
+        zio.verify_checksum_only().is_ok()
+    };
+
+    match exec.scrub_repair(offset, psize, &gate) {
+        Ok(bad) if bad.is_empty() => {
+            // Every column verified — a clean block (C `dsl_scan_scrub_cb`
+            // clean path: examined, zero repair I/O).
+            scan.visit(bm, psize, false);
+            (ScrubBlockOutcome::Clean, Vec::new())
+        }
+        Ok(bad) => {
+            // The K7 fold (once per block): a repaired block counts as
+            // error + repaired.
+            scan.record_error();
+            scan.record_processed(psize);
+            scan.visit(bm, psize, false);
+            (ScrubBlockOutcome::Repaired, bad)
+        }
+        Err(_) => {
+            // No combination verified, or a device failure: an error was
+            // recorded; the scan survives (C `dsl_scan_scrub_done`).
+            scan.record_error();
+            scan.visit(bm, psize, false);
+            (ScrubBlockOutcome::Unrecoverable, Vec::new())
+        }
+    }
 }
 
 /// Resilver one block from a good (source) leg to a not-yet-participating

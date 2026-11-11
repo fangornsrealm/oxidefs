@@ -704,11 +704,21 @@ impl SpaPool {
         let mut config = self.spa.status();
 
         let tree = {
+            // Each vdev's live `checksum_errors` count, keyed by vdev guid
+            // (`node_config` stamps the same guid on the matching
+            // `vdev_tree` node) — the scan folds repaired / unrecoverable
+            // blocks in here per bad leaf.
+            let checksum_by_guid: std::collections::BTreeMap<u64, u64> = self
+                .spa
+                .vdevs
+                .iter()
+                .map(|v| (v.guid, v.stats.lock().checksum_errors))
+                .collect();
             let top = config
                 .get_nvlist("vdev_tree")
                 .expect("vdev_config_generate always emits a vdev_tree")
                 .clone();
-            let top = inject_vdev_stats(top);
+            let top = inject_vdev_stats(top, &checksum_by_guid);
             if top.get_string("type") == Some("root") {
                 // Multi-top pools already carry the root wrapper.
                 top
@@ -717,7 +727,7 @@ impl SpaPool {
                 // node the `zpool status` renderer expects.
                 let mut root = Nvlist::new();
                 root.set_string("type", "root");
-                root = inject_vdev_stats(root);
+                root = inject_vdev_stats(root, &checksum_by_guid);
                 root.set_nvlist_array("children", vec![top]);
                 root
             }
@@ -1281,6 +1291,8 @@ pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
 
 /// `vs_state` (index 1 of the `vdev_stats` array).
 const VS_STATE: usize = 1;
+/// `vs_checksum_errors` (index 22 — the `zpool status -v` CKSUM column).
+const VS_CHECKSUM_ERRORS: usize = 22;
 /// `VDEV_STATE_HEALTHY` (alias `VDEV_STATE_ONLINE`).
 const VDEV_STATE_HEALTHY: u64 = 7;
 /// The `vdev_stats` array length (up to `vs_slow_ios`, index 34).
@@ -1293,14 +1305,27 @@ fn healthy_stats() -> [u64; VDEV_STATS_LEN] {
     stats
 }
 
-/// Stamps `vdev_stats` on `nv` and every `children` node (the pool is open
-/// and healthy — the MVP surface, matching the engine's status synthesis).
-fn inject_vdev_stats(mut nv: Nvlist) -> Nvlist {
-    nv.set_u64_array("vdev_stats", &healthy_stats());
+/// Stamps `vdev_stats` on `nv` and every `children` node. A node whose
+/// `guid` matches `checksum_by_guid` reports that leaf's live
+/// `checksum_errors` count (folded in by the scan) in the CKSUM column —
+/// C keeps the vdev ONLINE regardless (scrub errors surface through the
+/// scan block), so every other counter stays zero, matching the engine's
+/// status synthesis.
+fn inject_vdev_stats(
+    mut nv: Nvlist,
+    checksum_by_guid: &std::collections::BTreeMap<u64, u64>,
+) -> Nvlist {
+    let mut stats = healthy_stats();
+    if let Some(guid) = nv.get_u64("guid") {
+        if let Some(&errors) = checksum_by_guid.get(&guid) {
+            stats[VS_CHECKSUM_ERRORS] = errors;
+        }
+    }
+    nv.set_u64_array("vdev_stats", &stats);
     if let Some(children) = nv.get_nvlist_array("children") {
         let mut cloned: Vec<Nvlist> = children.to_vec();
         for child in &mut cloned {
-            *child = inject_vdev_stats(std::mem::take(child));
+            *child = inject_vdev_stats(std::mem::take(child), checksum_by_guid);
         }
         nv.set_nvlist_array("children", cloned);
     }
@@ -1370,6 +1395,39 @@ mod tests {
             leaf.get_string("path"),
             Some(dev.display().to_string().as_str())
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// GAP 2 (site 7): the `zpool status -v` CKSUM column reads each leaf
+    /// vdev's live `checksum_errors` count (the scan's per-leaf fold, C
+    /// `vdev_handle_error`'s `vs_checksum`) instead of the hard-coded zero.
+    #[test]
+    fn status_renders_leaf_checksum_errors_in_the_cksum_column() {
+        let root = temp_root();
+        let a = dev_file(&root, "a");
+        let b = dev_file(&root, "b");
+
+        let pool = SpaPool::create(&root, "spapool", &[a.clone(), b.clone()]).unwrap();
+        // The scan's per-leaf fold landed on leg 1's vdev (the leg that
+        // carried the bad copy).
+        let top_idx = pool.spa.vdevs[0].children[0].get() as usize - 1;
+        let leaf_idx = pool.spa.vdevs[top_idx].children[1].get() as usize - 1;
+        pool.spa.vdevs[leaf_idx].stats.lock().checksum_errors = 3;
+
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let top = &tree.get_nvlist_array("children").unwrap()[0];
+        let legs = top.get_nvlist_array("children").unwrap();
+        let counts: Vec<u64> = legs
+            .iter()
+            .map(|l| l.get_u64_array("vdev_stats").unwrap()[VS_CHECKSUM_ERRORS])
+            .collect();
+        assert_eq!(counts, vec![0, 3], "the per-leg CKSUM column");
+        // The state column is untouched (C keeps the vdev ONLINE).
+        assert!(legs
+            .iter()
+            .all(|l| l.get_u64_array("vdev_stats").unwrap()[VS_STATE] == VDEV_STATE_HEALTHY));
 
         fs::remove_dir_all(&root).ok();
     }

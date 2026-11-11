@@ -3,6 +3,53 @@
 
 use super::*;
 
+/// The per-block scrub dispatch (C `dsl_scan_scrub_cb` picks the repair
+/// hook on the top's vdev kind): the block's DVA `vdev` (the top's 0-based
+/// child index in the root — the [`super::PoolExecutor::legs_for`] routing;
+/// a DVA-less block falls back to top 0) selects the top, and that top's
+/// repair semantics run — the mirror per-leg copy or the RAID-Z combrec
+/// write-back.
+///
+/// Returns the outcome plus, when a repair landed, `Some((top, legs))` —
+/// the top's index and the legs that carried the bad copy — so the caller
+/// can fold the checksum increment into the owning leaf vdevs (C
+/// `vdev_handle_error`'s per-leaf `vs_checksum`).
+pub(crate) fn scan_block_step(
+    tops: &[ScanTop],
+    base: u64,
+    txg: Txg,
+    bm: Zbookmark,
+    bp: &BlkPtr,
+    scan: &mut DslScan,
+) -> (ScrubBlockOutcome, Option<(usize, Vec<usize>)>) {
+    let vdev = if bp.blk_dva[0].is_empty() {
+        0
+    } else {
+        bp.blk_dva[0].vdev
+    };
+    let Some((i, top)) = tops.get(vdev as usize).map(|t| (vdev as usize, t)) else {
+        // A block naming a top this pool does not model (C
+        // `vdev_lookup_top` -> NULL -> EIO): an error, no repair.
+        let psize = if bp.is_hole() || bp.is_embedded() {
+            0
+        } else if bp.psize != 0 {
+            bp.psize
+        } else {
+            bp.lsize
+        };
+        scan.record_error();
+        scan.visit(bm, psize, false);
+        return (ScrubBlockOutcome::Unrecoverable, None);
+    };
+    match top {
+        ScanTop::Mirror { legs } => (scrub_block(legs, base, txg, bm, bp, scan), None),
+        ScanTop::Raidz { exec } => {
+            let (outcome, bad) = scrub_block_raidz(exec, txg, bm, bp, scan);
+            (outcome, if bad.is_empty() { None } else { Some((i, bad)) })
+        }
+    }
+}
+
 impl Spa {
     /// The pool's full scrub traversal target (C `dsl_scan` over every
     /// objset of the pool): the MOS (objset 1) **plus every dataset's data
@@ -52,9 +99,18 @@ impl Spa {
             return Err(Error::NotPermitted);
         }
 
-        // The mirror legs (the leaf devices, in config order).
-        let legs: Vec<Arc<dyn BlockIo>> = self.devices.iter().flatten().cloned().collect();
-        if legs.is_empty() {
+        // The pool's tops (per-top repair semantics — the mirror per-leg
+        // copy or the RAID-Z combrec write-back); nothing to scrub when no
+        // top has a leaf device.
+        let (tops, leaf_vdevs) = self.build_scan_tops();
+        let total_legs: usize = tops
+            .iter()
+            .map(|t| match t {
+                ScanTop::Mirror { legs } => legs.len(),
+                ScanTop::Raidz { exec } => exec.leaves().len(),
+            })
+            .sum();
+        if total_legs == 0 {
             return Err(Error::InvalidArgument);
         }
 
@@ -69,10 +125,20 @@ impl Spa {
         // traversal (object → dnode → block tree) over every objset.
         let blocks = self.gather_scan_blocks(txg);
 
-        // The per-block read/verify/repair step (K7-3) + the K7-2 folds.
-        // (The per-block outcomes are the acceptance surface; the stats are
-        // the returned `status()`.)
-        let _ = scrub_blocks(&legs, base, txg, &blocks, &mut scan);
+        // The per-block read/verify/repair step (K7-3) + the K7-2 folds,
+        // dispatched per top (the per-block outcomes are the acceptance
+        // surface; the stats are the returned `status()`); a repaired
+        // block's bad legs fold into the owning leaf vdevs' checksum stat.
+        for (bm, bp) in &blocks {
+            let (_, bad) = scan_block_step(&tops, base, txg, *bm, bp, &mut scan);
+            if let Some((t, legs)) = bad {
+                for &leg in &legs {
+                    if let Some(vi) = leaf_vdevs.get(t).and_then(|v| v.get(leg)) {
+                        self.vdevs[*vi as usize].stats.lock().checksum_errors += 1;
+                    }
+                }
+            }
+        }
 
         // Complete the scan (C `dsl_scan_done` → `DSS_FINISHED`) and stamp
         // the end time (the caller supplies the clock).
@@ -109,8 +175,17 @@ impl Spa {
                 return Err(Error::PoolStateError);
             }
         }
-        let legs: Vec<Arc<dyn BlockIo>> = self.devices.iter().flatten().cloned().collect();
-        if legs.is_empty() {
+        // The pool's tops (per-top repair semantics); nothing to scan when
+        // no top has a leaf device.
+        let (tops, leaf_vdevs) = self.build_scan_tops();
+        let total_legs: usize = tops
+            .iter()
+            .map(|t| match t {
+                ScanTop::Mirror { legs } => legs.len(),
+                ScanTop::Raidz { exec } => exec.leaves().len(),
+            })
+            .sum();
+        if total_legs == 0 {
             return Err(Error::InvalidArgument);
         }
         let base = VDEV_LABEL_START_SIZE;
@@ -142,7 +217,8 @@ impl Spa {
             scan,
             blocks,
             cursor: 0,
-            legs,
+            tops,
+            leaf_vdevs,
             base,
             txg,
         });
@@ -229,4 +305,56 @@ impl Spa {
     }
 
     // ── The pool's data layers (the C `spa->spa_dsl` surface) ─────────────
+
+    /// The pool's scrub tops (one per root child, in the `dva.vdev` order)
+    /// plus, per top, its leaf vdev table indices (0-based, into
+    /// [`Spa::vdevs`]) in leg order — the checksum-stat targets a repaired
+    /// block's bad legs fold into.
+    ///
+    /// A top's legs are its leaf descendants (pre-order; a single-disk top
+    /// is its own leaf); a missing leaf device (an offline leg) is excluded
+    /// from the legs and the stat mapping alike, so the two stay aligned.
+    /// A RAID-Z top (C `vdev_raidz`) wraps its legs in a
+    /// [`RaidzExecutor`]; every other top keeps the mirror per-leg
+    /// semantics (a single disk is a one-leg mirror).
+    fn build_scan_tops(&self) -> (Vec<ScanTop>, Vec<Vec<u64>>) {
+        fn collect_leaf_ids(vdevs: &[Vdev], id: usize, out: &mut Vec<u64>) {
+            if vdevs[id].children.is_empty() {
+                out.push(id as u64);
+                return;
+            }
+            for &c in &vdevs[id].children {
+                collect_leaf_ids(vdevs, c.get() as usize - 1, out);
+            }
+        }
+        let mut tops: Vec<ScanTop> = Vec::new();
+        let mut leaf_vdevs: Vec<Vec<u64>> = Vec::new();
+        for &child in &self.vdevs[0].children {
+            let top_idx = child.get() as usize - 1;
+            let mut ids: Vec<u64> = Vec::new();
+            collect_leaf_ids(&self.vdevs, top_idx, &mut ids);
+            let mut legs: Vec<Arc<dyn BlockIo>> = Vec::new();
+            let mut top_leaf_vdevs: Vec<u64> = Vec::new();
+            for &i in &ids {
+                if let Some(dev) = &self.devices[i as usize] {
+                    legs.push(Arc::clone(dev));
+                    top_leaf_vdevs.push(i);
+                }
+            }
+            if self.vdevs[top_idx].kind == VdevKind::Raidz && self.vdevs[top_idx].nparity >= 1 {
+                tops.push(ScanTop::Raidz {
+                    exec: RaidzExecutor::new(
+                        legs,
+                        self.vdevs[top_idx].nparity as usize,
+                        self.vdevs[top_idx].ashift() as u32,
+                        VDEV_LABEL_START_SIZE,
+                    ),
+                });
+            } else {
+                tops.push(ScanTop::Mirror { legs });
+            }
+            leaf_vdevs.push(top_leaf_vdevs);
+        }
+        (tops, leaf_vdevs)
+    }
 }

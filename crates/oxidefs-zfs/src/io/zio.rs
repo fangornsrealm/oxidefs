@@ -174,6 +174,36 @@ pub trait ZioExecutor {
     fn write(&self, zio: &Zio) -> Result<(), ZioError>;
     /// Flush writes to stable storage.
     fn flush(&self) -> Result<(), ZioError>;
+    /// Optional read-recovery hook, called when the leaf read **succeeded**
+    /// but its checksum verification failed — the bad-but-readable data
+    /// class (C `vdev_raidz_io_done` → `vdev_raidz_read_all` +
+    /// `vdev_raidz_combrec`: re-read every column, reconstruct each
+    /// suspect-column combination, and keep the first candidate that
+    /// verifies). In-memory correction only — no repair writes (C's plain
+    /// reads never rewrite; scrub owns on-disk repair).
+    ///
+    /// `verify` re-checks **only** the checksum transform over `zio`'s
+    /// current data buffer, so a candidate can be tested before it is
+    /// committed. A candidate is raw physical bytes (the block as stored —
+    /// `phys_size()` long, still compressed/encrypted when applicable), so
+    /// the pipeline re-runs the revert transforms on a passing one.
+    ///
+    /// - `Some(Ok)` — a verified candidate is installed as `zio`'s data
+    ///   buffer; the pipeline completes the revert transforms on it;
+    /// - `Some(Err)` — recovery was attempted and exhausted (or impossible);
+    /// - `None` (the default) — no recovery available; the caller's
+    ///   `BadChecksum` stands.
+    fn recover_read(
+        &self,
+        _zio: &Zio,
+        _verify: &dyn Fn(&Zio) -> bool,
+    ) -> Option<Result<(), ZioError>> {
+        #[cfg(not(feature = "no_std"))]
+        if std::env::var_os("OFS_DEBUG_CKSUM").is_some() {
+            eprintln!("recover_read: TRAIT DEFAULT (no recovery available)");
+        }
+        None
+    }
 }
 
 /// The parent-side view of its children, split into the two settlement states
@@ -547,6 +577,19 @@ impl Zio {
     #[must_use]
     pub fn pop_transforms(&self, dir: TransformDir) -> ZioError {
         self.run_transforms(dir)
+    }
+
+    /// Re-verify **only** the checksum transform over the current data
+    /// buffer — the candidate gate of [`ZioExecutor::recover_read`].
+    ///
+    /// The buffer is left untouched on failure; on success the zio's
+    /// checksum is recorded (idempotent — the pipeline's later full revert
+    /// re-verifies and records it again).
+    #[must_use]
+    pub fn verify_checksum_only(&self) -> ZioError {
+        self.apply_transform(ZioTransform::Checksum, TransformDir::Revert)
+            .err()
+            .unwrap_or(ZioError::Ok)
     }
 
     fn apply_transform(&self, t: ZioTransform, dir: TransformDir) -> Result<(), ZioError> {
@@ -1397,6 +1440,26 @@ impl Zio {
                     err = e;
                 } else {
                     err = self.run_transforms(TransformDir::Revert);
+                    if err == ZioError::BadChecksum {
+                        // Bad-but-readable data: give the executor a
+                        // recovery chance (C `vdev_raidz_combrec`). On
+                        // success a verified candidate (raw physical bytes)
+                        // is installed; complete the revert pipeline on it
+                        // (checksum re-verified, then decompressed).
+                        cksum_dbg(&alloc::format!(
+                            "execute_leaf: BadChecksum read off=0x{:x} size={}; trying recover_read",
+                            self.offset.load(AtomicOrdering::Relaxed),
+                            self.size.load(AtomicOrdering::Relaxed)
+                        ));
+                        if let Some(re) =
+                            executor.recover_read(self, &|z| z.verify_checksum_only().is_ok())
+                        {
+                            match re {
+                                Ok(()) => err = self.run_transforms(TransformDir::Revert),
+                                Err(re) => err = re,
+                            }
+                        }
+                    }
                 }
             }
             ZioType::Write => {

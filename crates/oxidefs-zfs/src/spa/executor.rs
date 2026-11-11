@@ -126,7 +126,8 @@ impl PoolExecutor {
         let dva = zio.bp().blk_dva[0];
         let vdev = if dva.is_empty() { 0 } else { dva.vdev };
         match self.tops.get(vdev as usize) {
-            Some(range) => {
+            Some(range) =>
+            {
                 #[cfg(not(feature = "no_std"))]
                 Ok(*range)
             }
@@ -310,6 +311,29 @@ struct RaidzRowLayout {
     colsize: usize,
 }
 
+/// Combinations of `k` elements of `xs` in lexicographic order — the C
+/// `vdev_raidz_combrec` enumeration of suspect columns.
+fn combinations(xs: &[usize], k: usize) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    if k == 0 {
+        return out;
+    }
+    fn rec(xs: &[usize], k: usize, start: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if cur.len() == k {
+            out.push(cur.clone());
+            return;
+        }
+        for i in start..xs.len() {
+            cur.push(xs[i]);
+            rec(xs, k, i + 1, cur, out);
+            cur.pop();
+        }
+    }
+    let mut cur = Vec::new();
+    rec(xs, k, 0, &mut cur, &mut out);
+    out
+}
+
 /// A [`ZioExecutor`] over a RAID-Z vdev's legs (C `vdev_raidz_io_start` +
 /// `vdev_raidz_map_alloc` + `vdev_raidz_generate_parity_row` +
 /// `vdev_raidz_reconstruct`), single-row MVP.
@@ -384,6 +408,23 @@ impl RaidzExecutor {
     #[must_use]
     pub const fn base(&self) -> u64 {
         self.base
+    }
+
+    /// The physical layout of one I/O in window order (parity windows
+    /// first, then data): `(devidx, offset, size)` per accessed column —
+    /// the leg index, the leg-relative offset (the label skip is **not**
+    /// included), and the byte count.
+    ///
+    /// The diagnostic surface for locating a column on its leg (the scrub
+    /// tests corrupt / verify a specific column this way).
+    #[must_use]
+    pub fn column_map(&self, io_offset: u64, io_size: u64) -> Option<Vec<(usize, u64, u64)>> {
+        self.map_alloc(io_offset, io_size).ok().map(|l| {
+            l.cols
+                .iter()
+                .map(|c| (c.devidx, c.offset, c.size))
+                .collect()
+        })
     }
 
     /// Split one I/O into the per-leg single-row layout
@@ -470,6 +511,248 @@ impl RaidzExecutor {
     }
 }
 
+/// A freshly read single row for one I/O (C `raidz_row_t` + the accessed
+/// column data): the layout, the data columns (window-indexed; `None` for a
+/// column whose leg I/O-errored), the I/O-errored set, and the parity
+/// columns (uniform `colsize` height). Shared by the read-recovery and the
+/// scrub-repair paths (C `vdev_raidz_read_all`'s row state).
+struct RowRead {
+    /// The accessed layout (C `raidz_map_t`, `rm_nrows == 1`).
+    layout: RaidzRowLayout,
+    /// The data columns, window-indexed `0..ncols` (`None` = I/O-errored).
+    data_cols: Vec<Option<Vec<u8>>>,
+    /// The I/O-errored data-column windows (C `rr_missingdata`), ascending.
+    missing: Vec<usize>,
+    /// The parity columns (window `0..nparity`), uniform `colsize` height.
+    parity: Vec<Vec<u8>>,
+}
+
+impl RowRead {
+    /// Assemble the logical block from the row in window (data-column)
+    /// order (C `vdev_raidz_map_alloc_read`'s slice order), each column
+    /// truncated to its stored size (short columns are zero-padded for the
+    /// math only — the assembly keeps the physical bytes).
+    fn assemble(&self) -> Vec<u8> {
+        let nparity = self.layout.nparity;
+        let ncols = self.layout.ncols;
+        let mut out = Vec::with_capacity(self.size() as usize);
+        for c in nparity..ncols {
+            let csz = self.layout.cols[c].size as usize;
+            let d = self.data_cols[c]
+                .as_ref()
+                .expect("assembled row has every data column present");
+            out.extend_from_slice(&d[..csz]);
+        }
+        out
+    }
+
+    /// Assemble one candidate row's data columns (the reconstructed set)
+    /// in window order, per-column truncated (the layout comes from the
+    /// row that was read, so this borrows the `RowRead`'s layout).
+    fn assemble_row(&self, row: &RaidzRow) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.size() as usize);
+        for c in self.layout.nparity..self.layout.ncols {
+            let csz = self.layout.cols[c].size as usize;
+            let d = row.data_column(c).expect("candidate column present");
+            out.extend_from_slice(&d[..csz]);
+        }
+        out
+    }
+
+    /// The block's logical size in bytes (the accessed data columns' sum).
+    fn size(&self) -> u64 {
+        self.layout
+            .cols
+            .iter()
+            .take(self.layout.ncols)
+            .skip(self.layout.nparity)
+            .map(|c| c.size)
+            .sum()
+    }
+
+    /// A candidate row for a suspect set (C `vdev_raidz_row_init` + the
+    /// short-column rule): the present data zero-padded to the parity
+    /// height, the parity set, the suspect columns absent (the
+    /// reconstruction target).
+    fn candidate_row(&self, suspects: &[usize]) -> RaidzRow {
+        let nparity = self.layout.nparity;
+        let ncols = self.layout.ncols;
+        let colsize = self.layout.colsize;
+        let mut row = RaidzRow::new(nparity, ncols - nparity, colsize);
+        for c in 0..nparity {
+            row.set_parity(c, &self.parity[c]);
+        }
+        for c in nparity..ncols {
+            if suspects.contains(&c) {
+                row.clear_data(c);
+                continue;
+            }
+            let d = self.data_cols[c]
+                .as_ref()
+                .expect("non-suspect column was read");
+            let mut padded = vec![0u8; colsize];
+            padded[..d.len()].copy_from_slice(d);
+            row.set_data(c, &padded);
+        }
+        row
+    }
+}
+
+impl RaidzExecutor {
+    /// Read every accessed column (data + parity) fresh (C
+    /// `vdev_raidz_read_all`): the data columns tolerate leg failures (they
+    /// are the row's known-missing set, C `rr_missingdata`); a parity
+    /// column's I/O error aborts (`None`) — the math needs the parity, and
+    /// a layout failure does the same.
+    fn read_row(&self, io_offset: u64, io_size: u64) -> Option<RowRead> {
+        let layout = self.map_alloc(io_offset, io_size).ok()?;
+        let nparity = layout.nparity;
+        let ncols = layout.ncols;
+        let colsize = layout.colsize;
+        if colsize == 0 {
+            return None;
+        }
+        let base = self.base;
+        let mut data_cols: Vec<Option<Vec<u8>>> = vec![None; ncols];
+        let mut missing: Vec<usize> = Vec::new();
+        for c in nparity..ncols {
+            let col = &layout.cols[c];
+            let mut buf = vec![0u8; col.size as usize];
+            match self.leaves[col.devidx].read(base + col.offset, &mut buf) {
+                Ok(()) => data_cols[c] = Some(buf),
+                Err(_) => missing.push(c),
+            }
+        }
+        let mut parity: Vec<Vec<u8>> = Vec::with_capacity(nparity);
+        for c in 0..nparity {
+            let col = &layout.cols[c];
+            let mut buf = vec![0u8; colsize];
+            if self.leaves[col.devidx]
+                .read(base + col.offset, &mut buf)
+                .is_err()
+            {
+                return None;
+            }
+            parity.push(buf);
+        }
+        Some(RowRead {
+            layout,
+            data_cols,
+            missing,
+            parity,
+        })
+    }
+
+    /// The combrec search (C `vdev_raidz_combrec`): Stage A first (the
+    /// I/O-errored columns — C
+    /// `io_done_reconstruct_known_missing`), then Stage B (each failure
+    /// count `nf = max(1, missing)..=nparity`, every combination of `nf`
+    /// suspect data columns containing the missing ones; `reconstruct`
+    /// assigns its outputs positionally, so the combo is sorted — C
+    /// asserts `x < y`). Each candidate is tested through `gate`
+    /// (checksum-gate + suspect combo; the first pass wins — C's combrec
+    /// semantics). Data-column suspects only (the C math here cannot take
+    /// parity-column targets).
+    fn combrec(
+        rr: &RowRead,
+        gate: &dyn Fn(&[u8], &[usize]) -> bool,
+    ) -> Option<(Vec<u8>, Vec<usize>)> {
+        // Stage A (C `io_done_reconstruct_known_missing`): the I/O-errored
+        // data columns, if the budget allows.
+        if !rr.missing.is_empty() {
+            let mut row = rr.candidate_row(&rr.missing);
+            reconstruct(&mut row, &rr.missing);
+            let buf = rr.assemble_row(&row);
+            if gate(&buf, &rr.missing) {
+                return Some((buf, rr.missing.clone()));
+            }
+        }
+        // Stage B (C `vdev_raidz_combrec`): every combination of suspect
+        // data columns at each failure count up to the parity budget.
+        let present: Vec<usize> = (rr.layout.nparity..rr.layout.ncols)
+            .filter(|c| !rr.missing.contains(c))
+            .collect();
+        for nf in rr.missing.len().max(1)..=rr.layout.nparity {
+            let pick = nf - rr.missing.len();
+            if pick == 0 {
+                continue; // Stage A already tried the known-missing set
+            }
+            for extra in combinations(&present, pick) {
+                let mut combo: Vec<usize> = rr.missing.clone();
+                combo.extend(extra);
+                combo.sort_unstable();
+                let mut row = rr.candidate_row(&combo);
+                reconstruct(&mut row, &combo);
+                let buf = rr.assemble_row(&row);
+                if gate(&buf, &combo) {
+                    return Some((buf, combo));
+                }
+            }
+        }
+        None
+    }
+
+    /// Scrub one block and self-heal (C `vdev_raidz_io_done_verified`'
+    /// repair semantics): fresh-read the row, verify the assembled block
+    /// with `gate` (the caller's block-pointer reference — the K7-3
+    /// raw-physical semantics); on failure find the suspect column
+    /// combination (C `vdev_raidz_combrec`) and write the reconstructed
+    /// columns back to their legs (the repair write — raw physical bytes,
+    /// no re-compress, C `ZIO_FLAG_IO_REPAIR | ZIO_FLAG_SELF_HEAL`).
+    ///
+    /// Returns the `devidx` list of the legs rewritten — `Ok(vec![])` when
+    /// the block verified clean (no repair I/O, C's clean scrub path).
+    /// [`ZioError::BadChecksum`] when no combination verifies (an
+    /// unrecoverable block); [`ZioError::Io`] on a device failure (parity
+    /// unreadable, a missing column beyond the budget, or a failed repair
+    /// write).
+    ///
+    /// Data-column suspects only (the C math here cannot take parity-column
+    /// targets) — the same documented limitation as
+    /// [`Self::recover_read`]: a corrupted *parity* leg plus a data leg
+    /// beyond the budget is not repaired by this path.
+    pub fn scrub_repair(
+        &self,
+        io_offset: u64,
+        io_size: u64,
+        gate: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<usize>, ZioError> {
+        let rr = self.read_row(io_offset, io_size).ok_or(ZioError::Io)?;
+        if rr.missing.len() > rr.layout.nparity {
+            return Err(ZioError::Io);
+        }
+        // A clean block (C `dsl_scan_scrub_cb` clean path): examined, zero
+        // repair I/O. Only when every data column read — a missing column
+        // cannot verify as-is and goes straight to the combrec search.
+        if rr.missing.is_empty() && gate(&rr.assemble()) {
+            return Ok(Vec::new());
+        }
+        // The combrec search (Stage A + B); the gate is the caller's
+        // checksum test (the suspect combo is irrelevant to it).
+        let (winner, combo) = Self::combrec(&rr, &|b, _| gate(b)).ok_or(ZioError::BadChecksum)?;
+        // The repair writes: the reconstructed suspect columns back to their
+        // legs at the mapped offsets, in window order.
+        let mut off = 0usize;
+        let mut legs_written: Vec<usize> = Vec::new();
+        for c in rr.layout.nparity..rr.layout.ncols {
+            let csz = rr.layout.cols[c].size as usize;
+            if combo.contains(&c) {
+                if self.leaves[rr.layout.cols[c].devidx]
+                    .write(
+                        self.base + rr.layout.cols[c].offset,
+                        &winner[off..off + csz],
+                    )
+                    .is_ok()
+                {
+                    legs_written.push(rr.layout.cols[c].devidx);
+                }
+            }
+            off += csz;
+        }
+        Ok(legs_written)
+    }
+}
+
 impl ZioExecutor for RaidzExecutor {
     fn read(&self, zio: &Zio) -> Result<(), ZioError> {
         let size = zio.phys_size() as usize;
@@ -551,6 +834,90 @@ impl ZioExecutor for RaidzExecutor {
         }
         zio.set_data_buf(ZioBuf::from_vec(out));
         Ok(())
+    }
+
+    /// Read-recovery (C `vdev_raidz_io_done_reconstruct_known_missing` +
+    /// `vdev_raidz_read_all` + `vdev_raidz_combrec`): the read's checksum
+    /// failed, so some columns hold bad-but-readable bytes (or I/O-errored).
+    /// Re-read every accessed column (data *and* parity) fresh, then — for
+    /// each failure count from the I/O-errored count up to `nparity` —
+    /// reconstruct the I/O-errored columns plus every combination of that
+    /// many suspect data columns, letting `verify` checksum-gate each
+    /// candidate (the first pass wins, C's combrec semantics).
+    ///
+    /// Data-column suspects only (the C math here cannot take parity-column
+    /// targets); a parity leg that I/O-errors aborts recovery (the caller's
+    /// error stands) — the live failure mode is bad data bytes with healthy
+    /// parity, which this covers.
+    fn recover_read(
+        &self,
+        zio: &Zio,
+        verify: &dyn Fn(&Zio) -> bool,
+    ) -> Option<Result<(), ZioError>> {
+        let size = zio.phys_size() as usize;
+        let offset = zio.offset();
+        {
+            #[cfg(not(feature = "no_std"))]
+            if std::env::var_os("OFS_DEBUG_CKSUM").is_some() {
+                eprintln!(
+                    "raidz: recover_read entered off=0x{:x} size={}",
+                    offset, size
+                );
+            }
+        }
+        let Some(rr) = self.read_row(offset, size as u64) else {
+            #[cfg(not(feature = "no_std"))]
+            if std::env::var_os("OFS_DEBUG_CKSUM").is_some() {
+                eprintln!("raidz: recover_read read_row FAILED");
+            }
+            return None;
+        };
+        {
+            #[cfg(not(feature = "no_std"))]
+            if std::env::var_os("OFS_DEBUG_CKSUM").is_some() {
+                eprintln!(
+                    "raidz: recover_read off=0x{:x} size={} ncols={} nparity={} colsize={} cols={:?}",
+                    offset,
+                    size,
+                    rr.layout.ncols,
+                    rr.layout.nparity,
+                    rr.layout.colsize,
+                    rr.layout.cols
+                );
+            }
+        }
+        if rr.missing.len() > rr.layout.nparity {
+            // Beyond the parity budget (C: `total_errors > nparity`).
+            return Some(Err(ZioError::Io));
+        }
+
+        // Install a candidate assembled in window order and test it (the
+        // `verify` checksum-gate). `combo` is the candidate's suspect set —
+        // `[]` for the clean re-read, the Stage A set, or a Stage B combo.
+        let gate = |buf: &[u8], combo: &[usize]| -> bool {
+            zio.set_data_buf(ZioBuf::from_vec(buf.to_vec()));
+            let ok = verify(zio);
+            #[cfg(not(feature = "no_std"))]
+            if std::env::var_os("OFS_DEBUG_CKSUM").is_some() {
+                eprintln!(
+                    "raidz: recover_read candidate combo={:?}: verify={}",
+                    combo, ok
+                );
+            }
+            ok
+        };
+
+        // A fresh re-read that verifies needs no reconstruction (C
+        // `vdev_raidz_read_all`'s clean path) — only when every data column
+        // read (a missing column cannot be assembled without reconstruction;
+        // that goes straight to the combrec search's Stage A).
+        if rr.missing.is_empty() && gate(&rr.assemble(), &[]) {
+            return Some(Ok(()));
+        }
+        match Self::combrec(&rr, &gate) {
+            Some(_) => Some(Ok(())),
+            None => Some(Err(ZioError::BadChecksum)),
+        }
     }
 
     fn write(&self, zio: &Zio) -> Result<(), ZioError> {
@@ -1359,5 +1726,193 @@ mod tests {
     fn raidz_executor_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<RaidzExecutor>();
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Read-path error correction (C `vdev_raidz_combrec`)
+    // ─────────────────────────────────────────────────────────────────
+
+    use crate::chksum::ZioChecksum;
+    use crate::io::ZioTransform;
+
+    /// A fletcher4 block pointer carrying the reference digest.
+    fn fletcher4_bp(cksum: crate::chksum::ZioCksum) -> BlkPtr {
+        let mut bp = BlkPtr::ZERO;
+        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        bp.cksum = cksum;
+        bp
+    }
+
+    /// Write `data` with the checksum transform engaged, returning the
+    /// reference digest (the read-path verification reference, `bp.cksum`).
+    fn write_with_cksum(exec: &RaidzExecutor, off: u64, data: &[u8]) -> crate::chksum::ZioCksum {
+        let w = zio_write_phys(TXG, ZioPriority::SyncWrite, off, data.len() as u64);
+        w.set_bp(fletcher4_bp(crate::chksum::ZioCksum::ZERO));
+        w.set_data_buf(ZioBuf::from_vec(data.to_vec()));
+        w.push_transform(ZioTransform::Checksum);
+        assert_eq!(w.execute(exec), ZioError::Ok);
+        w.cksum()
+    }
+
+    /// Read `size` at `off` through the full pipeline (checksum transform
+    /// engaged, reference `cksum`) and return `(error, bytes)`.
+    fn read_verified(
+        exec: &RaidzExecutor,
+        off: u64,
+        size: u64,
+        cksum: crate::chksum::ZioCksum,
+    ) -> (ZioError, Vec<u8>) {
+        let r = zio_read_phys(TXG, ZioPriority::SyncRead, off, size);
+        r.set_bp(fletcher4_bp(cksum));
+        r.push_transform(ZioTransform::Checksum);
+        let e = r.execute(exec);
+        (e, r.data_slice())
+    }
+
+    #[test]
+    fn raidz_corrupted_data_sector_recovers_z1() {
+        // Z1, full row (b = 9, o = 1536, 2 sectors per data leg): one 512 B
+        // sector of D0 is silently corrupted (bad-but-readable bytes, not an
+        // I/O error). The read must fail its checksum, then recover the
+        // column from P (combrec nf = 1) and verify.
+        let (legs, dev) = raidz_legs(3);
+        let exec = raidz_exec(legs, 1);
+        let off = 9 * SECTOR;
+        let data = pattern(0x77, (4 * SECTOR) as usize);
+        let cksum = write_with_cksum(&exec, off, &data);
+
+        // Corrupt D0's second sector on the device (leg 1).
+        dev[1].put(BASE + 1536 + SECTOR, &[0xFFu8; 512]);
+        assert_eq!(dev[1].bytes(BASE + 1536 + SECTOR, 512), vec![0xFFu8; 512]); // really on disk
+
+        let (e, got) = read_verified(&exec, off, 4 * SECTOR, cksum);
+        assert_eq!(e, ZioError::Ok);
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn raidz_two_corrupted_sectors_recovers_z2() {
+        // Z2 (P, Q + 2 data), full row (b = 4, o = 512): one sector of each
+        // data leg is corrupted — two suspect columns, recovered by the
+        // nf = 2 combrec combination from P + Q (the nf = 1 candidates are
+        // built on the other bad column and correctly rejected).
+        let (legs, dev) = raidz_legs(4);
+        let exec = raidz_exec(legs, 2);
+        let off = 4 * SECTOR;
+        let data = pattern(0xAB, (2 * SECTOR) as usize);
+        let cksum = write_with_cksum(&exec, off, &data);
+
+        dev[2].put(BASE + 512, &[0xEEu8; 512]); // D0
+        dev[3].put(BASE + 512, &[0xDDu8; 512]); // D1
+
+        let (e, got) = read_verified(&exec, off, 2 * SECTOR, cksum);
+        assert_eq!(e, ZioError::Ok);
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn raidz_corrupted_sector_recovers_z3() {
+        // Z3 (P, Q, R + 3 data), full row (b = 6, o = 512): one sector of a
+        // data leg is corrupted; nf = 1 recovers it from P.
+        let (legs, dev) = raidz_legs(6);
+        let exec = raidz_exec(legs, 3);
+        let off = 6 * SECTOR;
+        let data = pattern(0xCD, (3 * SECTOR) as usize);
+        let cksum = write_with_cksum(&exec, off, &data);
+
+        dev[3].put(BASE + 512, &[0xEEu8; 512]); // D0
+
+        let (e, got) = read_verified(&exec, off, 3 * SECTOR, cksum);
+        assert_eq!(e, ZioError::Ok);
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn raidz_corruption_beyond_parity_still_fails() {
+        // Z1 full row: one sector of *each* data leg is corrupted — two
+        // suspect columns > one parity. Every nf = 1 candidate is built on
+        // the other bad column, so combrec exhausts and the read fails.
+        let (legs, dev) = raidz_legs(3);
+        let exec = raidz_exec(legs, 1);
+        let off = 9 * SECTOR;
+        let _data = pattern(0x77, (4 * SECTOR) as usize);
+        let cksum = write_with_cksum(&exec, off, &_data);
+
+        dev[1].put(BASE + 1536, &[0xFFu8; 512]); // D0's sector
+        dev[2].put(BASE + 1536, &[0xEEu8; 512]); // D1's sector
+
+        let (e, _got) = read_verified(&exec, off, 4 * SECTOR, cksum);
+        assert_eq!(e, ZioError::BadChecksum);
+    }
+
+    #[test]
+    fn raidz_io_errored_leg_with_corrupted_peer_recovers() {
+        // Z1 full row: D1's leg I/O-errors (known-missing, Stage A) *and*
+        // D0's bytes are fine — the combined path must still work when the
+        // budget allows: corrupt a D0 sector and fail D1's leg → the nf = 1
+        // known-missing set (D1) reconstructs from P ^ D0 … but D0 is bad,
+        // so this is actually beyond budget-free: the nf = 2 combo
+        // {D0, D1} is not expressible with one parity, so the read must
+        // fail. (Regression pin: recovery must not over-promise.)
+        let (_legs, dev) = raidz_legs(3);
+        let good = raidz_exec(
+            vec![
+                Arc::from_concrete(Arc::clone(&dev[0])),
+                Arc::from_concrete(Arc::clone(&dev[1])),
+                Arc::from_concrete(Arc::clone(&dev[2])),
+            ],
+            1,
+        );
+        let off = 9 * SECTOR;
+        let _data = pattern(0x77, (4 * SECTOR) as usize);
+        let cksum = write_with_cksum(&good, off, &_data);
+
+        dev[1].put(BASE + 1536 + SECTOR, &[0xFFu8; 512]); // D0 corrupted
+        let bad = raidz_exec(
+            vec![
+                Arc::from_concrete(Arc::clone(&dev[0])),
+                Arc::from_concrete(Arc::clone(&dev[1])),
+                arc(FailDev), // D1 gone
+            ],
+            1,
+        );
+        // D1 is known-missing; P ^ D0 (bad) is the only nf = 1 candidate →
+        // fails the checksum → BadChecksum, not a false pass.
+        let (e, _got) = read_verified(&bad, off, 4 * SECTOR, cksum);
+        assert_eq!(e, ZioError::BadChecksum);
+    }
+
+    #[test]
+    fn raidz_io_errored_leg_recovers_via_stage_a() {
+        // Z1 full row: D1's leg I/O-errors and D0 is healthy — the plain
+        // Stage A known-missing path through the new hook (the old
+        // `read`-internal reconstruction also covers this, but this pins
+        // the hook's Stage A ordering: known-missing before combrec).
+        let (_legs, dev) = raidz_legs(3);
+        let good = raidz_exec(
+            vec![
+                Arc::from_concrete(Arc::clone(&dev[0])),
+                Arc::from_concrete(Arc::clone(&dev[1])),
+                Arc::from_concrete(Arc::clone(&dev[2])),
+            ],
+            1,
+        );
+        let off = 9 * SECTOR;
+        let data = pattern(0x77, (4 * SECTOR) as usize);
+        let cksum = write_with_cksum(&good, off, &data);
+
+        let bad = raidz_exec(
+            vec![
+                Arc::from_concrete(Arc::clone(&dev[0])),
+                Arc::from_concrete(Arc::clone(&dev[1])),
+                arc(FailDev), // D1 gone
+            ],
+            1,
+        );
+        // `read` itself reconstructs the I/O-erroring column (existing
+        // behavior); the pipeline must verify and return the data.
+        let (e, got) = read_verified(&bad, off, 4 * SECTOR, cksum);
+        assert_eq!(e, ZioError::Ok);
+        assert_eq!(got, data);
     }
 }

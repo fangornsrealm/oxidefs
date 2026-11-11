@@ -87,7 +87,8 @@ use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
 use crate::dsl::{
-    resilver_full_region, scrub_blocks, DslScan, DslScanState, MOS_OBJSET_ID, POOL_SCAN_SCRUB,
+    resilver_full_region, scrub_block, scrub_block_raidz, DslScan, DslScanState, ScrubBlockOutcome,
+    MOS_OBJSET_ID, POOL_SCAN_SCRUB,
 };
 use crate::dsl::{DslDataset, DslPool, TopSpaceImport};
 use crate::io::blkptr::BlkPtr;
@@ -185,8 +186,27 @@ pub struct Spa {
     scan: Option<ActiveScan>,
 }
 
+/// One top's scrub/repair semantics (C `dsl_scan_scrub_cb` dispatches the
+/// repair hook on the top's vdev kind): a mirror top's legs carry identical
+/// whole-block copies (repair = copy from a good leg); a RAID-Z top's legs
+/// carry the striped row's columns (repair = combrec + the reconstructed
+/// column's write-back).
+enum ScanTop {
+    /// A mirror / single-disk top (K7-3's per-leg read + copy repair).
+    Mirror {
+        /// The top's legs (leaf devices, in config order).
+        legs: Vec<Arc<dyn BlockIo>>,
+    },
+    /// A RAID-Z top (C `vdev_raidz_io_done_verified` self-heal).
+    Raidz {
+        /// The RAID-Z executor over the top's legs (layout + the parity
+        /// math + the repair writes).
+        exec: RaidzExecutor,
+    },
+}
+
 /// The in-progress scan state (K7-6): the [`DslScan`] state machine +
-/// the block list being scanned + the I/O context (legs, base offset, txg).
+/// the block list being scanned + the I/O context (tops, base offset, txg).
 struct ActiveScan {
     /// The scan state machine (C `dsl_scan_t`).
     scan: DslScan,
@@ -196,8 +216,14 @@ struct ActiveScan {
     /// Index into [`Self::blocks`] of the next block to process (0 =
     /// start; `blocks.len()` = all done).
     cursor: usize,
-    /// The mirror legs (leaf devices, in config order).
-    legs: Vec<Arc<dyn BlockIo>>,
+    /// The pool's tops in the root's child order (each with its legs /
+    /// RAID-Z executor — the per-block repair dispatch target).
+    tops: Vec<ScanTop>,
+    /// Per top, the leaf vdev table indices (0-based, into
+    /// [`Spa::vdevs`]) in leg order — the checksum-stat targets a repaired
+    /// block's bad legs fold into (C `vdev_handle_error`'s per-leaf
+    /// `vs_checksum` increment).
+    leaf_vdevs: Vec<Vec<u64>>,
     /// The label offset (C `VDEV_LABEL_START_SIZE`).
     base: u64,
     /// The transaction group the scan runs at.

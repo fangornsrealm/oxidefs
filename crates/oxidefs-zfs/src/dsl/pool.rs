@@ -162,6 +162,17 @@ impl ZioExecutor for DslExecutor {
     fn flush(&self) -> Result<(), ZioError> {
         self.inner.flush()
     }
+    fn recover_read(
+        &self,
+        zio: &Zio,
+        verify: &dyn Fn(&Zio) -> bool,
+    ) -> Option<Result<(), ZioError>> {
+        #[cfg(not(feature = "no_std"))]
+        if std::env::var_os("OFS_DEBUG_CKSUM").is_some() {
+            eprintln!("recover_read: DslExecutor delegating");
+        }
+        self.inner.recover_read(zio, verify)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────

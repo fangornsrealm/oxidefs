@@ -151,6 +151,17 @@ impl ZioExecutor for ErasedExecutor {
     fn flush(&self) -> Result<(), ZioError> {
         self.inner.flush()
     }
+    /// The read-recovery hook must pass through the erasure (an in-pool
+    /// dataset's executor is `DslExecutor { RaidzExecutor }`; erasing it here
+    /// without this delegation drops the RAID-Z `combrec` recovery the
+    /// `Zfs` data plane drives).
+    fn recover_read(
+        &self,
+        zio: &Zio,
+        verify: &dyn Fn(&Zio) -> bool,
+    ) -> Option<Result<(), ZioError>> {
+        self.inner.recover_read(zio, verify)
+    }
 }
 
 /// The immutable I/O context a [`Zfs`] dataset drives its substrate with.
