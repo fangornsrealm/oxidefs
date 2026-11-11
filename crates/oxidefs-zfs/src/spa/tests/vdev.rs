@@ -1037,6 +1037,143 @@ pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
     );
 }
 
+/// K8a regression pin (the ox2z `lc_single_ox` cell): after
+/// `vdev_attach`, the MOS `DMU_POOL_CONFIG` object — C `zpool import`'s
+/// **trusted** vdev tree (`spa_ld_trusted_config` → `spa_ld_verify_mos`)
+/// — must describe the **post-attach** mirror tree: its `vdev_tree`'s
+/// bottom-up guid sum (the `vdev_guid_sum` C recomputes) must equal the
+/// labels' `ub_guid_sum`. Leaving the pre-attach single-disk tree in
+/// place is exactly the `BAD_GUID_SUM` → `ENXIO` ("one or more devices
+/// is currently unavailable") C refused the pool with.
+#[test]
+pub(super) fn vdev_attach_rewrites_the_mos_config_object() {
+    use crate::zap::{Zap, ZapIo};
+
+    let mem0 = Arc::new(MemDevice::new(PSIZE));
+    let dev0 = Arc::from_concrete(Arc::clone(&mem0));
+    let dev1 = dev_arc(MemDevice::new(PSIZE));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+    let pre_attach_sum = spa.vdevs[0].guid_sum; // pool guid + the source leg
+
+    spa.vdev_attach(
+        ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    // Read the `DMU_POOL_CONFIG` object back exactly as C does: the pool
+    // dir (MOS obj 1, the `config` key) resolves the object, its 8-byte
+    // `nvsize` bonus names the packed size, block 0 is the XDR-packed
+    // nvlist.
+    let txg = Txg::from_u64(spa.txg.lock().current_txg());
+    let config_obj = {
+        let io = ZapIo::new(txg, spa.dsl.arc(), spa.dsl.exec());
+        let mut dir = Zap::open(spa.dsl.sb().clone(), MOS_OBJSET_ID, 1, &io).expect("the pool dir");
+        dir.lookup(b"config", &io).expect("the config key")
+    };
+    let mut mos = Objset::open(
+        spa.dsl.sb().clone(),
+        spa.dsl.arc(),
+        MOS_OBJSET_ID,
+        txg,
+        spa.dsl.exec(),
+    )
+    .expect("the MOS");
+    let bonus = mos
+        .bonus(config_obj, spa.dsl.arc(), txg, spa.dsl.exec())
+        .expect("the bonus");
+    assert_eq!(bonus.len(), 8, "the 8-byte packed-size bonus");
+    let nvsize = u64::from_le_bytes(bonus.try_into().expect("8 bytes")) as usize;
+    let block0 = mos
+        .read(config_obj, 0, txg, spa.dsl.arc(), spa.dsl.exec())
+        .expect("block 0");
+    let cfg = Nvlist::unpack_xdr(&block0[..nvsize]).expect("the XDR config unpacks");
+
+    // The MOS flavor (`vd == rvd`): no pool-level `guid` / `top_guid`, the
+    // sentinel stays present (the import gate couples it with the ZAP map).
+    assert!(
+        cfg.get_u64("guid").is_none(),
+        "the MOS config carries no pool-level guid"
+    );
+    assert!(
+        cfg.get_bool("com.delphix:has_per_vdev_zaps").unwrap(),
+        "the per-vdev-zaps sentinel stays"
+    );
+    let tree = cfg.get_nvlist("vdev_tree").expect("the vdev_tree");
+    assert_eq!(
+        tree.get_string("type"),
+        Some("root"),
+        "the trusted tree starts at the root"
+    );
+    assert_eq!(
+        tree.get_u64("guid"),
+        Some(spa.guid),
+        "the root vdev's guid is the pool guid"
+    );
+
+    // The post-attach topology: one top — a mirror with two disk legs —
+    // with both legs' stored guids (the pre-attach shape was one top, one
+    // disk leaf).
+    let tops = tree
+        .get("children")
+        .and_then(|v| v.as_nvlist_array())
+        .expect("the root's children");
+    assert_eq!(tops.len(), 1, "one top in the trusted tree");
+    let top = &tops[0];
+    assert_eq!(
+        top.get_string("type"),
+        Some("mirror"),
+        "the attach's mirror is the trusted top"
+    );
+    let legs = top
+        .get("children")
+        .and_then(|v| v.as_nvlist_array())
+        .expect("the mirror's legs");
+    assert_eq!(legs.len(), 2, "the mirror carries both legs");
+    assert_eq!(
+        legs[0].get_u64("guid"),
+        Some(spa.vdevs[2].guid),
+        "the source leg keeps its guid"
+    );
+    assert_eq!(
+        legs[1].get_u64("guid"),
+        Some(spa.vdevs[3].guid),
+        "the fresh leg carries its guid"
+    );
+
+    // C's actual gate: the tree's guid sum (recomputed bottom-up, the
+    // `vdev_guid_sum`) must equal the labels' `ub_guid_sum` — otherwise
+    // `spa_ld_verify_mos` → `BAD_GUID_SUM` → `ENXIO`.
+    fn tree_sum(nv: &Nvlist) -> u64 {
+        let mut sum = nv.get_u64("guid").expect("every vdev carries a guid");
+        if let Some(children) = nv.get("children").and_then(|v| v.as_nvlist_array()) {
+            for c in children {
+                sum = sum.wrapping_add(tree_sum(c));
+            }
+        }
+        sum
+    }
+    assert_eq!(
+        tree_sum(tree),
+        spa.uberblock.as_ref().expect("an uberblock").ub_guid_sum,
+        "the trusted tree's guid sum must match ub_guid_sum (C's BAD_GUID_SUM gate)"
+    );
+    assert_ne!(
+        tree_sum(tree),
+        pre_attach_sum,
+        "the MOS tree must no longer be the pre-attach single-disk tree"
+    );
+}
+
 #[test]
 pub(super) fn vdev_detach_mirror_to_single() {
     // A single-disk pool with data, then a second leg attached.
@@ -1687,7 +1824,20 @@ pub(super) fn vdev_replace_mirror_leg_keeps_the_top() {
             .is_some(),
         "the new leg carries the pool identity"
     );
-    assert_eq!(spa.used_space(), used_before, "used space unchanged");
+    // The replace's MOS config rewrite re-packs the C-MOS dnode array, and
+    // its LZ4 stored size can shift (`assemble_mos_root`'s re-alloc branch —
+    // free the old reservation, alloc a new one at a fresh offset), so the
+    // allocator's used space may move by a bounded amount (a dnode-array
+    // block) rather than stay exact. C's own config rewrite has the same
+    // effect. Assert a bounded delta, not strict equality (the data itself
+    // is unchanged — the re-import below checks it).
+    let used_after = spa.used_space();
+    assert!(
+        (used_before..=used_before + (1 << 16)).contains(&used_after),
+        "used space within the bounded re-alloc delta (was {}, now {})",
+        used_before,
+        used_after
+    );
     assert!(
         spa.dsl().dataset_by_name("tank/data").is_some(),
         "the dataset survives"
@@ -1712,10 +1862,12 @@ pub(super) fn vdev_replace_mirror_leg_keeps_the_top() {
         2,
         "two legs after re-import"
     );
-    assert_eq!(
-        imported.used_space(),
-        used_before,
-        "data intact after re-import"
+    // The re-import recovers the post-replace allocator state (the bounded
+    // re-alloc delta carries over from the pool above).
+    assert!(
+        (used_before..=used_before + (1 << 16)).contains(&imported.used_space()),
+        "data intact after re-import (used space within the bounded re-alloc delta, now {})",
+        imported.used_space()
     );
     assert!(
         imported.dsl().dataset_by_name("tank/data").is_some(),

@@ -257,35 +257,18 @@ impl Spa {
 
         // ── The MOS config object (C's trusted config) ────────────────
         // C's `zpool import` reads the `DMU_POOL_CONFIG` object as its
-        // trusted vdev tree (C `spa_ld_trusted_config`), re-parses it,
-        // and fails `BAD_GUID_SUM` → `ENXIO` when the tree's root `vdev_
-        // guid_sum` does not match the labels' `ub_guid_sum`. The create
-        // path stamps that object with top A only; an added top must be
-        // reflected in it, or C sees one top where the labels say two (the
-        // ox2z `ENXIO`). Regenerate the MOS config over the **full**
-        // current vdev table and rewrite it — C's own `zpool add` keeps
-        // the MOS config fresh via `spa_sync_nvlist` on every sync.
-        //
-        // Crash-consistent order: the data (the MOS rewrite) is committed
-        // **before** the identity (the labels + uberblock) by the sync
-        // below, and the sync re-packs the C-MOS so the labels' `ub_rootbp`
-        // points at the refreshed root. The added top's vdevs carry no
-        // `vdev_zap_*` keys (the layout names the create-time ZAPs only —
-        // see [`vdev_mos_config_generate`]); the `has_per_vdev_zaps`
-        // sentinel + `vdev_zap_map` stay present, which the import gate
-        // requires.
-        let mos_config = vdev_mos_config_generate(
-            &self.vdevs,
-            &self.name,
-            self.guid,
-            txg_number,
-            POOL_STATE_ACTIVE,
-            self.create_txg,
-            self.dsl.metaslab_array_obj(),
-            &self.vdev_zaps,
-        );
-        self.dsl
-            .rewrite_mos_config(&mos_config.pack_xdr(), Txg::from_u64(txg_number))?;
+        // trusted vdev tree (C `spa_ld_trusted_config`), re-parses it, and
+        // fails `BAD_GUID_SUM` → `ENXIO` when the tree's root `vdev_guid_sum`
+        // does not match the labels' `ub_guid_sum`. The create path stamps
+        // that object with top A only; an added top must be reflected in it,
+        // or C sees one top where the labels say two (the ox2z `ENXIO`).
+        // C's own `zpool add` keeps the MOS config fresh via
+        // `spa_sync_nvlist` on every sync. Crash-consistent order: the data
+        // (the MOS rewrite) is committed **before** the identity (the labels
+        // + uberblock) by the sync below, and the sync re-packs the C-MOS so
+        // the labels' `ub_rootbp` points at the refreshed root. See
+        // [`Self::commit_mos_config`] for the full contract.
+        self.commit_mos_config(txg_number)?;
 
         // Commit the identity to every leaf (config + uberblock, new guid sum).
         self.sync(time)
@@ -433,8 +416,11 @@ impl Spa {
         propagate_ashift(&self.vdevs);
         propagate_asize(&self.vdevs);
 
-        // Commit the identity (the new config + the uberblock with the new
-        // guid sum) to every surviving leg (C `vdev_config_sync`).
+        // Commit the MOS config (C's trusted tree) + the identity (the new
+        // config + the uberblock with the new guid sum) to every surviving
+        // leg (C `vdev_config_sync`).
+        let txg_number = self.txg.lock().ensure_open_txg();
+        self.commit_mos_config(txg_number)?;
         self.sync(time)?;
 
         Ok(removed_paths)
@@ -625,9 +611,11 @@ impl Spa {
         );
         vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
 
-        // Commit the identity (mirror config + uberblock with the new guid
-        // sum) to every leg (C `vdev_config_sync`) — the crash-consistent
-        // step before the data is replicated.
+        // Commit the MOS config (C's trusted tree) + the identity (mirror
+        // config + uberblock with the new guid sum) to every leg
+        // (C `vdev_config_sync`) — the crash-consistent step before the data
+        // is replicated.
+        self.commit_mos_config(txg_number)?;
         self.sync(time)?;
 
         // ── Resilver the fresh leg from the source leg (K7-5) ──────
@@ -792,9 +780,19 @@ impl Spa {
         propagate_ashift(&self.vdevs);
         propagate_asize(&self.vdevs);
 
-        // Commit the identity (the new config + the uberblock with the new
-        // guid sum) to every surviving leg (C `vdev_config_sync`).
+        // Commit the MOS config (C's trusted tree) + the identity (the new
+        // config + the uberblock with the new guid sum) to every surviving
+        // leg (C `vdev_config_sync`).
+        let txg_number = self.txg.lock().ensure_open_txg();
+        self.commit_mos_config(txg_number)?;
         self.sync(time)?;
+
+        // The executor's leg list is frozen (see [`Self::catch_up_unreached_legs`]):
+        // a survivor that is not a fan-out leg (the attach-added leg of a
+        // single-disk replace) missed this sync's C-MOS re-pack. Its data is
+        // still a valid copy of the just-freed leg's (a full mirror replica),
+        // so copy from there when the fan-out source is gone from the table.
+        self.catch_up_unreached_legs(Some((leg_dev, leg_psize)))?;
 
         Ok(())
     }
@@ -949,6 +947,7 @@ impl Spa {
             self.vdevs[new_idx].guid,
         );
         vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
+        self.commit_mos_config(txg_number)?;
         self.sync(time)?;
 
         // ── Resilver the new leg from the old leg (K7-5) ──────────────────
@@ -997,10 +996,20 @@ impl Spa {
 
         self.recompute_guids_and_reopen()?;
 
-        // Commit the identity (the new config + the uberblock with the new
-        // guid sum, minus the freed leg) to every surviving leg (C
-        // `vdev_config_sync`).
-        self.sync(time)
+        // Commit the MOS config (C's trusted tree) + the identity (the new
+        // config + the uberblock with the new guid sum, minus the freed leg)
+        // to every surviving leg (C `vdev_config_sync`).
+        let txg_number = self.txg.lock().ensure_open_txg();
+        self.commit_mos_config(txg_number)?;
+        let result = self.sync(time)?;
+
+        // The executor's leg list is frozen (see [`Self::catch_up_unreached_legs`]):
+        // the new leg (the replace target) missed this sync's C-MOS re-pack. A
+        // surviving original leg (a fan-out leg) is still in the pool and
+        // current, so copy from it; `old_dev` (the freed leg) is the fallback.
+        self.catch_up_unreached_legs(Some((old_dev, old_psize)))?;
+
+        Ok(result)
     }
 
     /// Split the pool's two-leg mirror into two independent single-disk
@@ -1079,6 +1088,26 @@ impl Spa {
         // committed to the surviving leg.
         self.vdev_detach(&leg_path, time)?;
 
+        // The detach's final sync re-packed the C-MOS to the single-disk
+        // topology and committed it to the pool's fan-out leg (the survivor);
+        // the split leg — detached **before** that re-pack — still holds the
+        // pre-detach (mirror) C-MOS, while its label (rewritten below) points
+        // at the post-detach root. A re-import reading the split leg's C-MOS
+        // root at that `ub_rootbp` would verify the mirror-state block
+        // (`Corrupt`). Copy the survivor's data region over so the split leg
+        // holds the same single-disk C-MOS as its label names (C `zpool split`
+        // hands `pool2` a full replica of `pool1`'s current state). Harmless
+        // (a byte-identical copy) when the pool was created as a mirror and
+        // both legs already carry the post-detach C-MOS.
+        let survivor_idx = self.vdevs[0].children.first().expect("one top").get() as usize - 1;
+        let survivor_dev = self.devices[survivor_idx]
+            .as_ref()
+            .expect("a leaf has a device");
+        let survivor_psize = self.psizes[survivor_idx];
+        let data_size = survivor_psize.saturating_sub(VDEV_LABEL_START_SIZE);
+        resilver_full_region(survivor_dev, &leg_dev, VDEV_LABEL_START_SIZE, data_size)
+            .map_err(zio_err)?;
+
         // The new pool's uberblock: the post-detach one (its `ub_rootbp`
         // names the re-committed MOS root the split leg's snapshot now holds,
         // byte-for-byte), with the new tree's guid sum in place of the
@@ -1154,5 +1183,120 @@ impl Spa {
         propagate_ashift(&self.vdevs);
         propagate_asize(&self.vdevs);
         Ok(())
+    }
+
+    /// The DSL executor's leg list is frozen at create / import time (a later
+    /// [`Self::vdev_attach`] leg is "not yet wired into the pool's write
+    /// fan-out"), so a topology op whose final `sync` re-packs the C-MOS
+    /// **after** the executor was built writes the re-packed blocks only to the
+    /// legs the executor reaches ([`Self::fanout_legs`]) — the other current
+    /// legs (an attach-added survivor, a replace's new leg) keep the
+    /// pre-rewrite data. Their labels, however, already point at the new
+    /// `ub_rootbp` (the sync's label loop covers the current table), so a
+    /// re-import reading from them hits stale blocks (`Corrupt`).
+    ///
+    /// This closes that gap: it copies the data region (everything past the
+    /// start label region — the MOS data blocks **and** the C-MOS root) from a
+    /// known-good leg to every current leg the fan-out did not reach. It is a
+    /// no-op when every current leg is a fan-out leg (nothing to catch up —
+    /// the common `vdev_split` / wider-mirror cases).
+    ///
+    /// `fallback` is the good source to use when none of the fan-out legs is
+    /// still in the pool (a `vdev_detach` of the original leg, the single-disk
+    /// replace): the fan-out source was just freed, but its data region — a
+    /// full mirror replica — is still valid, so it is a valid copy source:
+    /// `(device, psize)`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotSupported`] — the pool has no top, or there is neither a
+    ///   fan-out leg in the pool nor a `fallback` to copy from;
+    /// - the mapped ZIO error on a bulk copy.
+    pub(super) fn catch_up_unreached_legs(
+        &self,
+        fallback: Option<(Arc<dyn BlockIo>, u64)>,
+    ) -> OxideResult<()> {
+        let top_idx = self.vdevs[0]
+            .children
+            .first()
+            .ok_or(Error::NotSupported)?
+            .get() as usize
+            - 1;
+        // The data top's leaf indices (a single-disk top is its own leaf).
+        let top = &self.vdevs[top_idx];
+        let leg_idxs: Vec<usize> = if top.children.is_empty() {
+            vec![top_idx]
+        } else {
+            top.children.iter().map(|c| c.get() as usize - 1).collect()
+        };
+        let current: Vec<(Arc<dyn BlockIo>, u64)> = leg_idxs
+            .iter()
+            .filter_map(|&i| {
+                self.devices[i]
+                    .as_ref()
+                    .map(|d| (Arc::clone(d), self.psizes[i]))
+            })
+            .collect();
+        // No-op: every current leg is a fan-out leg (it received the final
+        // sync's re-pack).
+        if current
+            .iter()
+            .all(|(d, _)| self.fanout_legs.iter().any(|f| Arc::ptr_eq(f, d)))
+        {
+            return Ok(());
+        }
+        // The good source: a fan-out leg still in the pool; else the fallback
+        // (a just-freed leg whose replica data region is still valid).
+        let source: (Arc<dyn BlockIo>, u64) = current
+            .iter()
+            .find(|(d, _)| self.fanout_legs.iter().any(|f| Arc::ptr_eq(f, d)))
+            .cloned()
+            .or(fallback)
+            .ok_or(Error::NotSupported)?;
+        // Copy the source's data region to every current leg it did not reach.
+        for (dst, dst_psize) in &current {
+            if Arc::ptr_eq(dst, &source.0) {
+                continue;
+            }
+            if self.fanout_legs.iter().any(|f| Arc::ptr_eq(f, dst)) {
+                continue; // already up to date
+            }
+            let data_size = dst_psize.saturating_sub(VDEV_LABEL_START_SIZE);
+            resilver_full_region(&source.0, dst, VDEV_LABEL_START_SIZE, data_size)
+                .map_err(zio_err)?;
+        }
+        Ok(())
+    }
+
+    /// Regenerate the MOS pool config object (C `DMU_POOL_CONFIG`) over the
+    /// current vdev table and stage it for the commit sync that follows
+    /// (C `spa_sync` rewrites the pool config on every topology change —
+    /// `vdev->vdev_config_dirty` → `dsl_pool_sync`).
+    ///
+    /// C's `zpool import` reads this object as its **trusted** vdev tree
+    /// (C `spa_ld_trusted_config`: it discards the label-derived tree, opens
+    /// the MOS tree, and `spa_ld_verify_mos` fails `BAD_GUID_SUM` → `ENXIO`
+    /// when the MOS tree's root `vdev_guid_sum` does not match the labels'
+    /// `ub_guid_sum`). Every topology transform (attach / detach / replace /
+    /// remove) therefore rewrites it before the identity sync, or C imports
+    /// the **previous** topology against the new labels' guid sum (the ox2z
+    /// single-cell `ENXIO` after `zpool attach`). [`Self::vdev_add`] keeps
+    /// the same contract; the added top's vdevs carry no `vdev_zap_*` keys
+    /// (the layout names the create-time ZAPs only — see
+    /// [`vdev_mos_config_generate`]); the `has_per_vdev_zaps` sentinel +
+    /// `vdev_zap_map` stay present, which the import gate requires.
+    pub(super) fn commit_mos_config(&mut self, txg_number: u64) -> OxideResult<()> {
+        let mos_config = vdev_mos_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            txg_number,
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+            &self.vdev_zaps,
+        );
+        self.dsl
+            .rewrite_mos_config(&mos_config.pack_xdr(), Txg::from_u64(txg_number))
     }
 }

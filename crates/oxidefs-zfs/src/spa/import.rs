@@ -606,6 +606,10 @@ impl Spa {
         let ms_count = (top_asize >> ms_shift).max(1) as usize;
         let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
 
+        // The executor's leg list is frozen here (see `Spa::fanout_legs`):
+        // at import, the current table **is** the fan-out set.
+        let fanout_legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
+
         Ok(Spa {
             name,
             state: SpaState::Open,
@@ -621,6 +625,7 @@ impl Spa {
             data_region_size,
             arc_target,
             dsl,
+            fanout_legs,
             scan: None,
         })
     }

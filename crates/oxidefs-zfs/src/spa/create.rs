@@ -462,6 +462,10 @@ impl Spa {
         // the rollback obligation is over.
         rollback.disown();
 
+        // The executor's leg list is frozen here (see `Spa::fanout_legs`):
+        // at create, the current table **is** the fan-out set.
+        let fanout_legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
+
         Ok(Spa {
             name: name.to_string(),
             state: SpaState::Open,
@@ -477,6 +481,7 @@ impl Spa {
             data_region_size,
             arc_target,
             dsl,
+            fanout_legs,
             scan: None,
         })
     }

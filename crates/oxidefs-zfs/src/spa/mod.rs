@@ -181,6 +181,17 @@ pub struct Spa {
     /// leaves alive alongside [`Self::devices`]).
     pub dsl: DslPool,
 
+    /// The leaf devices the DSL executor was built to write to — frozen at
+    /// create / import time (the executor's leg list does **not** grow with a
+    /// later [`Self::vdev_attach`], whose fresh leg "is not yet wired into
+    /// the pool's write fan-out"). A topology op whose final `sync` re-packs
+    /// the C-MOS after the executor was built (a `vdev_detach` / replace whose
+    /// survivor is an attach-added leg) therefore leaves the non-fan-out legs
+    /// with the pre-rewrite data while their labels already point at the new
+    /// `ub_rootbp`; [`Self::catch_up_unreached_legs`] copies the data region
+    /// from a fan-out leg to close that gap.
+    fanout_legs: Vec<Arc<dyn BlockIo>>,
+
     /// Active scan state (K7-6): `None` when no scan is in progress or
     /// the scan has reached a terminal state (the caller may query
     /// [`Self::scan_status`] until the next [`Self::start_scan`]).

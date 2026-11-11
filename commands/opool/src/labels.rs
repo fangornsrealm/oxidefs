@@ -85,9 +85,8 @@ fn render_device_labels(device: &str, labels: &[LabelInfo]) {
     }
 }
 
-/// Render a config nvlist's scalar fields under `indent` (nested nvlists are
-/// summarised rather than expanded — a label config's `vdev_tree` is large
-/// and not useful inline for a debugging dump).
+/// Render a config nvlist's fields under `indent` (nested nvlists are expanded
+/// recursively — the `vdev_tree` is the tree C's import matcher walks).
 fn render_nvlist(indent: &str, nv: &Nvlist) {
     println!("{indent}config:");
     for (key, value) in nv.iter() {
@@ -97,7 +96,16 @@ fn render_nvlist(indent: &str, nv: &Nvlist) {
             NvpairValue::I64(v) => println!("{indent}  {key}:  {v}"),
             NvpairValue::Bool(b) => println!("{indent}  {key}:  {b}"),
             NvpairValue::BoolValue(b) => println!("{indent}  {key}:  {b}"),
-            NvpairValue::Nvlist(_) => println!("{indent}  {key}:  <nvlist>"),
+            NvpairValue::Nvlist(nested) => {
+                println!("{indent}  {key}:");
+                render_nvlist(&format!("{indent}  "), nested);
+            }
+            NvpairValue::NvlistArray(nested) => {
+                for n in nested {
+                    println!("{indent}  {key}:");
+                    render_nvlist(&format!("{indent}    "), n);
+                }
+            }
             _ => println!("{indent}  {key}:  <data>"),
         }
     }
@@ -127,7 +135,10 @@ fn value_json(value: &NvpairValue) -> serde_json::Value {
         NvpairValue::I64(v) => serde_json::json!(*v),
         NvpairValue::Bool(b) => serde_json::json!(*b),
         NvpairValue::BoolValue(b) => serde_json::json!(*b),
-        NvpairValue::Nvlist(_) => serde_json::json!(null),
+        NvpairValue::Nvlist(nested) => config_json(nested),
+        NvpairValue::NvlistArray(nested) => {
+            serde_json::json!(nested.iter().map(config_json).collect::<Vec<_>>())
+        }
         _ => serde_json::json!(null),
     }
 }
