@@ -14,6 +14,7 @@ zfs-2.4.4
 zfs-2.4.4/*
 zfs-2.4.4/.github/*
 scratch/*
+!scratch/README.md
 
 # throwaway per-session forensic probes (parity lifecycle) — never commit;
 # in particular the compiled `zz_fcheck` / `zz_lz4test` binaries + `zz_lz4test.bin`

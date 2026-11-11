@@ -329,7 +329,7 @@ causes.
 > `tests/parity/forensics/kcore/oops_20261019_o1ds.txt` and the kcore scene
 > as `crash_*.bin` + `dmesg_crash_20261020.txt` in the same kit.
 
-- Scan (fixed): `scratch/oxscan_smoking_gun.py` — `python3 oxscan_smoking_gun.py scratch/ox/o_a.img OX_a`
-- Crash: `scratch/kcore_dump_out.txt`, `scratch/oops_dbuf_write.txt`
-- Notes/runbook: `scratch/NOTES_oxidefs_p07x.md` (authoritative; §7/§8.4/§8.5), `scratch/RUNBOOK_p07x.md`
+- Scan (fixed): the one-shot `oxscan_smoking_gun.py` was removed in the 2026-10-23 cleanup; its capability (blkptr / blk_prop decode) now lives in `tests/parity/forensics/decode_mos.py` (single leg) and `mosdump.py` (multi-leg).
+- Crash: `tests/parity/forensics/kcore/` — `oops_20261019_o1ds.txt`, `dmesg_crash_20261020.txt`, `crash_*.bin`, `dbuf_write_disasm.txt`.
+- Notes/runbook: `tests/parity/ops/NOTES_oxidefs_p07x.md` (authoritative; §7/§8.4/§8.5) — the runbook was folded into the ops notes.
 - C tree: `/home/alexander/zfs` (OpenZFS 2.4.4). Rust: `crates/oxidefs-zfs/src/`.

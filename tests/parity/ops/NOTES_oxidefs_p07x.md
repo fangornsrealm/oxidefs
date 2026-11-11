@@ -481,7 +481,8 @@ caller :1172 with levels=0).
 - Pools both named `pdiff` — import by GUID: C `11975644489807787753`
   (loop0/1), OX `1242656174340101740` (loop2/3).
 - `db_state=4` is `DB_CACHED`. Use the v2 kcore dumper
-  (`scratch/kcore_dump.py`).
+  (`tests/parity/forensics/kcore/decode_oops_live.py`; the old `scratch/kcore_dump.py` was
+  folded into that kit).
 - Do not assume `dn_dbuf=NULL` is the bug (normal for this meta-dnode); do
   not assume `dn_nlevels=6` is wrong (it is the auto-computed max for this
   geometry).
