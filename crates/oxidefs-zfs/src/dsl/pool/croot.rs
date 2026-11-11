@@ -586,13 +586,26 @@ pub(super) fn c_root_superblock(
         sb.objsets.len()
     );
     // The primary top (the data top, `id` 0) — the log-spacemap replay below
-    // anchors on it (a no-op for a clean C export). `tops` is label-`id`
-    // order for the import lists, so the position is the stable pick
-    // regardless of order.
-    let primary_index = tops.iter().position(|t| t.vdev_id == 0).unwrap_or(0);
+    // anchors on it (a no-op for a clean C export). A non-allocating top
+    // installs no group (below), so the primary is picked by vdev id
+    // (falling back to the first installed group) rather than position.
+    let primary_id = tops
+        .iter()
+        .find(|t| t.vdev_id == 0)
+        .map(|t| t.vdev_id)
+        .unwrap_or(tops[0].vdev_id);
     let mut groups: Vec<(u64, Arc<MetaslabGroup>)> = Vec::new();
     let mut top_space_maps: Vec<TopSpaceMaps> = Vec::new();
     for top in tops.iter() {
+        // A non-allocating top (a config-only add, the label's
+        // `nonallocating = 1`) has no metaslab in C (`vdev_metaslab_init`
+        // early-returns, `vdev.c:1632`): install **no** allocatable group
+        // (the rotor must never reach it — allocating on it is the
+        // double-allocation class C's `zpool destroy` panics on) and no
+        // space-map surface (C creates neither).
+        if top.noalloc {
+            continue;
+        }
         let vdev_size = top.vdev_size;
         let metaslab_array = top.metaslab_array;
         let ms_shift = top
@@ -687,7 +700,12 @@ pub(super) fn c_root_superblock(
             metaslab_array_body: None,
         });
     }
-    let primary = Arc::clone(&groups[primary_index].1);
+    let primary = groups
+        .iter()
+        .find(|&&(id, _)| id == primary_id)
+        .map(|(_, g)| Arc::clone(g))
+        .or_else(|| groups.first().map(|(_, g)| Arc::clone(g)))
+        .ok_or(Error::Corrupt)?;
 
     // ── A→B log-spacemap import (C `spa_ld_log_sm_metadata` + `spa_ld_log_sm_
     // cb`) ── C's unflushed metaslab deltas live on disk in two places:

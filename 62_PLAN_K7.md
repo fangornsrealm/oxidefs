@@ -898,13 +898,18 @@ lands in *this repo*, and the unit test that must exist when it's done.
     (a) the data region is **interleaved with free space** — scrub only
     rewrites allocated blocks, so unallocated bytes in the region stay
     corrupted and the legs still differ; (b) the engine places 4 KiB blocks
-    at **512B-aligned (not 4K-aligned)** offsets (all 1024 blocks of the
-    4 MiB file sit at `≡ 0xA00 mod 0x1000`, packed contiguously past the
-    4 MiB label + ~3 MiB of MOS/ZPL metadata), so a 4K-grid scan finds no
-    block. The gate now locates ONE file-data block by its bytes — the
-    first 4 KiB of the random ref file, hex-encoded and `grep -boF`'d over
-    the [6,10] MiB window in one O(n) pass (a metadata block can never
-    match random ref data) — corrupts that exact block, and asserts the
+    at **512B-aligned (not 4K-aligned)** offsets interleaved with free
+    space, and the FIRST block of the 4 MiB file lands ~4.74 MiB — just
+    past the 4 MiB label region plus the dataset's tail metadata (~750 KiB
+    ahead), with the exact offset shifting per pool (per-pool salt /
+    metadata block count), so a 4K-grid scan finds no block and a fixed
+    window is fragile (the original driver assumed the data sat ~3 MiB
+    past the label — in a [6,10] MiB window — and the 2026-11-11 red proved
+    that wrong: the block was BELOW the 6 MiB lower bound). The gate now
+    locates ONE file-data block by its bytes — the first 4 KiB of the
+    random ref file, hex-encoded and `grep -boF`'d over the WHOLE leg in
+    one O(n) pass (a metadata block can never match random ref data) —
+    corrupts that exact block, and asserts the
     block is byte-identical to leg B's good copy after `opool scrub -w`
     (durable in the backing file; `pool_file_md5` intact; second `scrub -w`
     rc 0). `run.sh`: `run_x oxide P07` → `run_d oxide P07` (no longer a

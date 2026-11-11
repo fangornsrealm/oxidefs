@@ -26,8 +26,7 @@ pub(super) fn release_clears_persisted_hold() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem.clone())),
-        TXG,
-    )
+        TXG, entropy())
     .expect("open");
     assert_eq!(user_get_holds(&pool2, dsobj).expect("holds").len(), 1);
     assert!(
@@ -45,8 +44,7 @@ pub(super) fn release_clears_persisted_hold() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG,
-    )
+        TXG, entropy())
     .expect("open");
     assert!(
         user_get_holds(&pool3, dsobj).expect("holds").is_empty(),

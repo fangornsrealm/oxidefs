@@ -237,8 +237,9 @@ fn all_property_table() {
     make_fixture(dir);
 
     // `all` = the registry in C order (the D7 81-row oracle golden); derived
-    // properties carry source `-`; the quota family renders literal `0` (the
-    // OX `zfs get` = C `-p` surface); the limit / count family `none`.
+    // properties carry source `-`; the `quota` / `refquota` /
+    // `reservation` / `refreservation` family renders C-style (`0` → `none`,
+    // C default surface, probed); the limit / count family `none`.
     // The `guid` row is volatile (C-parity random entropy — see
     // `actual_guid`): the actual value is extracted and the table re-rendered
     // at the widened VALUE column.
@@ -252,8 +253,8 @@ fn all_property_table() {
          tank/data  referenced              0           -\n\
          tank/data  compressratio           1.00        -\n\
          tank/data  mounted                 yes         -\n\
-         tank/data  quota                   0           default\n\
-         tank/data  reservation             0           default\n\
+         tank/data  quota                   none        default\n\
+         tank/data  reservation             none        default\n\
          tank/data  recordsize              131072      default\n\
          tank/data  mountpoint              /data       local\n\
          tank/data  sharenfs                off         default\n\
@@ -279,8 +280,8 @@ fn all_property_table() {
          tank/data  vscan                   off         default\n\
          tank/data  nbmand                  off         default\n\
          tank/data  sharesmb                off         default\n\
-         tank/data  refquota                0           default\n\
-         tank/data  refreservation          0           default\n\
+         tank/data  refquota                none        default\n\
+         tank/data  refreservation          none        default\n\
          tank/data  guid                    2           -\n\
          tank/data  primarycache            all         default\n\
          tank/data  secondarycache          all         default\n\
@@ -415,7 +416,7 @@ fn column_selection() {
     // is last (unpadded), so swapping the token in keeps every other byte
     // pinned (the old deterministic `2` is the table's only value that is).
     let guid = actual_guid(dir);
-    let expected = "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  9216\ntank/data  2598400\ntank/data  0\ntank/data  1.00\ntank/data  yes\ntank/data  0\ntank/data  0\ntank/data  131072\ntank/data  /data\ntank/data  off\ntank/data  on\ntank/data  lz4\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  off\ntank/data  off\ntank/data  hidden\ntank/data  discard\ntank/data  restricted\ntank/data  1\ntank/data  on\ntank/data  sa\ntank/data  1\ntank/data  5\ntank/data  off\ntank/data  none\ntank/data  sensitive\ntank/data  off\ntank/data  off\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  2\ntank/data  all\ntank/data  all\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  0\ntank/data  latency\ntank/data  33\ntank/data  off\ntank/data  none\ntank/data  standard\ntank/data  legacy\ntank/data  1.00\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  default\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  hidden\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  on\ntank/data  all\ntank/data  on\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  all\ntank/data  standard\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n".replace(
+    let expected = "NAME       VALUE\ntank/data  filesystem\ntank/data  0\ntank/data  9216\ntank/data  2598400\ntank/data  0\ntank/data  1.00\ntank/data  yes\ntank/data  none\ntank/data  none\ntank/data  131072\ntank/data  /data\ntank/data  off\ntank/data  on\ntank/data  lz4\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  on\ntank/data  off\ntank/data  off\ntank/data  hidden\ntank/data  discard\ntank/data  restricted\ntank/data  1\ntank/data  on\ntank/data  sa\ntank/data  1\ntank/data  5\ntank/data  off\ntank/data  none\ntank/data  sensitive\ntank/data  off\ntank/data  off\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  2\ntank/data  all\ntank/data  all\ntank/data  4608\ntank/data  0\ntank/data  4608\ntank/data  0\ntank/data  latency\ntank/data  33\ntank/data  off\ntank/data  none\ntank/data  standard\ntank/data  legacy\ntank/data  1.00\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  default\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  hidden\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  none\ntank/data  on\ntank/data  all\ntank/data  on\ntank/data  off\ntank/data  none\ntank/data  none\ntank/data  0\ntank/data  0\ntank/data  all\ntank/data  standard\ntank/data  off\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\ntank/data  0\n".replace(
         "tank/data  2\n",
         &format!("tank/data  {guid}\n"),
     );
@@ -717,8 +718,8 @@ fn source_filters() {
         &ofs(dir, &["get", "-s", "default", "all", "tank/data"]),
         &["get", "-s", "default"],
         "NAME       PROPERTY              VALUE       SOURCE\n\
-         tank/data  quota                 0           default\n\
-         tank/data  reservation           0           default\n\
+         tank/data  quota                 none        default\n\
+         tank/data  reservation           none        default\n\
          tank/data  recordsize            131072      default\n\
          tank/data  sharenfs              off         default\n\
          tank/data  checksum              on          default\n\
@@ -737,8 +738,8 @@ fn source_filters() {
          tank/data  vscan                 off         default\n\
          tank/data  nbmand                off         default\n\
          tank/data  sharesmb              off         default\n\
-         tank/data  refquota              0           default\n\
-         tank/data  refreservation        0           default\n\
+         tank/data  refquota              none        default\n\
+         tank/data  refreservation        none        default\n\
          tank/data  primarycache          all         default\n\
          tank/data  secondarycache        all         default\n\
          tank/data  logbias               latency     default\n\

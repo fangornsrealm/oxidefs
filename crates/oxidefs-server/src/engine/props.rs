@@ -500,12 +500,31 @@ pub(super) fn compress_ratio(compressed: u64, uncompressed: u64) -> u64 {
 }
 
 /// The display value for a resolved property (C `zfs get` — the OX surface
-/// is C's literal `-p` form, the oracle golden): Ints render raw, except
-/// the `filesystem_limit` / `snapshot_limit` / `filesystem_count` /
-/// `snapshot_count` family where C still renders `UINT64_MAX` as `none`
-/// (even with `-p`), and the ratio family where C renders the ×100 value as
-/// `N.NN` (`%llu.%02llu`) — no nicenum, no `x` suffix.
+/// is C's literal `-p` form, the oracle golden): the rest of the Ints render
+/// raw.  Exceptions, all pinned to the C default (non-`-p`) render, probed
+/// on the 2.4.4 oracle:
+///
+/// - the `quota` / `refquota` / `reservation` / `refreservation` family:
+///   `0` (C `none`) renders `none`, else the nicenum-BYTES (`1M`, `512B` —
+///   C `zfs_nicenum(ZFS_NICENUM_BYTES)`);
+/// - the `filesystem_limit` / `snapshot_limit` / `filesystem_count` /
+///   `snapshot_count` family: C renders `UINT64_MAX` as `none` (even with
+///   `-p`);
+/// - the ratio family: C renders the ×100 value as `N.NN`
+///   (`%llu.%02llu`) — no nicenum, no `x` suffix.
 pub(super) fn render_value(prop: &str, value: &DslPropValue) -> String {
+    if matches!(
+        prop,
+        "quota" | "refquota" | "reservation" | "refreservation"
+    ) {
+        if let DslPropValue::Int(v) = value {
+            return if *v == 0 {
+                "none".to_string()
+            } else {
+                oxidefs_core::format::zfs_nicenum_bytes(*v)
+            };
+        }
+    }
     if matches!(
         prop,
         "filesystem_limit" | "snapshot_limit" | "filesystem_count" | "snapshot_count"

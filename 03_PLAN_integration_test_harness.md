@@ -200,10 +200,12 @@ make parity-interop [G3SIZE=64M] [G3POOL=g3interop]
   good copy in the **durable backing file** (the scan state is in-memory,
   K7-D6 — a separate `opool status` never shows the `scan:` block). The oxide
   leg locates the block by its bytes (the first 4 KiB of the random ref,
-  hex-encoded, one O(n) `grep -boF` pass over the [6,10] MiB window) — the
-  engine places 4 KiB blocks at **512B-aligned (not 4K-aligned)** offsets
-  interleaved with free space, so a 4K-grid scan or a region byte-compare
-  cannot pin it down (a corrupted unallocated byte is not scrubbed). `run.sh`:
+  hex-encoded, one O(n) `grep -boF` pass over the WHOLE leg) — the engine
+  places 4 KiB blocks at **512B-aligned (not 4K-aligned)** offsets
+  interleaved with free space, and the first block lands ~4.74 MiB (below
+  the original [6,10] MiB window's lower bound — the 2026-11-11 red), so a
+  4K-grid scan or a region byte-compare cannot pin it down (a corrupted
+  unallocated byte is not scrubbed). `run.sh`:
   `run_d oxide P07` (was `run_x` + self-SKIP as the "documented engine gap").
 
 **Referenced by:** `PLAN_K0.md` (P03/D02), `PLAN_K2.md` (P01/P03/P04),

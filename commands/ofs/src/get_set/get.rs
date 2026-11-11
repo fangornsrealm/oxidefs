@@ -7,8 +7,9 @@
 //! - `-r` recursion in C order (node → its snapshots → children), `-d MAX`
 //!   caps the depth and implies `-r` (C `parse_depth`);
 //! - `-H` elides the header (rows then render tab-separated, C `-H`);
-//! - `-p` is accepted as a no-op (the engine already renders the literal
-//!   form — C's `zfs get -p`);
+//! - `-p` is accepted as a no-op (the engine renders the literal form —
+//!   C's `zfs get -p` — except the `quota` / `refquota` / `reservation` /
+//!   `refreservation` family, which renders C's default nicenum/`none`);
 //! - `-j` / `--json-int` — C-shaped JSON (`output_version` + a `datasets`
 //!   object keyed by name, C key order, compact);
 //! - `-o FIELDS` — the output columns (`name,property,value,source,all`);

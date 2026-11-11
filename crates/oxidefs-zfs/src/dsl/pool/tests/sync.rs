@@ -100,8 +100,7 @@ pub(super) fn reopen_then_sync_still_exempts_origin_datasets() {
         Some(ASHIFT),
         None,
         ms_array,
-        None,
-    )
+        None, entropy())
     .expect("reopen the pool");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the C-MOS offsets");
@@ -336,8 +335,7 @@ pub(super) fn dsl_crash_before_sync_replays_on_reset() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG,
-    )
+        TXG, entropy())
     .expect("open");
     pool.dataset_mut(root)
         .expect("root")
@@ -422,8 +420,7 @@ pub(super) fn dsl_sync_reclaims_lwb_and_remount_is_a_noop() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG,
-    )
+        TXG, entropy())
     .expect("open");
     pool.dataset_mut(root)
         .expect("root")
@@ -482,8 +479,7 @@ pub(super) fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
         Some(ASHIFT),
         None,
         ms_array,
-        Some(test_zaps().top_zap),
-    )
+        Some(test_zaps().top_zap), entropy())
     .expect("replayed import");
     let replay_alloc = replay
         .sb()
@@ -544,8 +540,7 @@ pub(super) fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
         Some(ASHIFT),
         None,
         ms_array,
-        Some(test_zaps().top_zap),
-    )
+        Some(test_zaps().top_zap), entropy())
     .expect("re-import (post-sync)");
     let rg = reimport.sb().c_space.as_ref().expect("a space allocator");
     assert!(
@@ -601,8 +596,7 @@ pub(super) fn a_to_b_write_path_creates_and_syncs_a_dataset() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None,
-    )
+        None, entropy())
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -693,8 +687,7 @@ pub(super) fn a_to_b_write_path_creates_and_syncs_a_dataset() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None,
-    )
+        None, entropy())
     .expect("re-import after the A→B sync");
     let names2: alloc::collections::BTreeSet<_> =
         pool2.datasets().values().map(|d| d.name.clone()).collect();
@@ -751,8 +744,7 @@ pub(super) fn a_to_b_write_path_writes_a_data_block_to_a_dataset() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None,
-    )
+        None, entropy())
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -790,8 +782,7 @@ pub(super) fn a_to_b_write_path_writes_a_data_block_to_a_dataset() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None,
-    )
+        None, entropy())
     .expect("re-import after the A→B sync");
     pool2
         .restore_mos_offsets(new_root, TXG)
@@ -874,8 +865,7 @@ pub(super) fn a_to_b_write_path_re_reads_the_root_on_arc_miss() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None,
-    )
+        None, entropy())
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -928,8 +918,7 @@ pub(super) fn a_to_b_write_path_re_reads_the_root_on_arc_miss() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None,
-    )
+        None, entropy())
     .expect("re-import after the A→B sync");
     pool2
         .restore_mos_offsets(new_root, TXG)
@@ -996,8 +985,7 @@ pub(super) fn a_to_b_write_path_repacts_the_data_root_fill_to_the_live_dnode_cou
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None,
-    )
+        None, entropy())
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");

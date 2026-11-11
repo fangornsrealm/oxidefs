@@ -186,7 +186,7 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
         ("add1".to_string(), dev1, PSIZE),
         ("add2".to_string(), dev2, PSIZE),
         ("add3".to_string(), dev3, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -233,6 +233,168 @@ pub(super) fn vdev_add_refuses_in_use_and_duplicate() {
         )
         .unwrap_err();
     assert!(matches!(err, Error::AlreadyExists));
+}
+
+// -- K7-4 / C `zpool destroy` panic: the added top stays config-only ---
+
+#[test]
+pub(super) fn vdev_add_top_is_config_only_and_stays_out_of_the_allocator() {
+    // The topology whose stale pool C's `zpool destroy` panicked on: a
+    // two-leg mirror (top 0) plus an added two-leg mirror (top 1). The
+    // stale allocator allocated MOS dnode-array blocks on top 1 and
+    // double-allocated two of them there (`[0x600,0x1000)` ∩
+    // `[0xa00,0xe00)` ≠ ∅); C freed both in `ms_defer` and its range tree
+    // panicked. Option B (the current code): the added top gets **no**
+    // allocator group at all. Pin the full invariant:
+    //   (a) the space allocator models top 0 only;
+    //   (b) no durable MOS / dataset DVA names top 1;
+    //   (c) no two reservations on top 0 overlap.
+    let dev0 = dev_arc(MemDevice::new(PSIZE));
+    let dev1 = dev_arc(MemDevice::new(PSIZE));
+    let dev2 = dev_arc(MemDevice::new(PSIZE));
+    let dev3 = dev_arc(MemDevice::new(PSIZE));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![
+            ("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE),
+            ("tank1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        ],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    assert!(
+        matches!(spa.vdevs[1].kind, VdevKind::Mirror),
+        "top 0 is a two-leg mirror"
+    );
+    assert_eq!(spa.vdevs[0].children.len(), 1, "one top before the add");
+
+    // Data before the add (MOS + dataset-objset allocations).
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // Add the second mirror top (top 1) — the config-only add.
+    spa.vdev_add(
+        vec![
+            ("add0".to_string(), VdevKind::Disk, dev2.clone(), PSIZE),
+            ("add1".to_string(), VdevKind::Disk, dev3.clone(), PSIZE),
+        ],
+        &FixedTime(T1),
+    )
+    .unwrap();
+    assert_eq!(spa.vdevs[0].children.len(), 2, "two tops after the add");
+
+    // Allocate after the add — the window in which the stale allocator
+    // double-allocated on top 1 (its dnode-array blocks landed there).
+    spa.create_dataset("more", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // (a) The C-model allocator models top 0 only: the group ids are the
+    //     tops' 0-based child indices in the root, so top 1 would be vdev 1.
+    let space = spa
+        .dsl()
+        .sb()
+        .c_space
+        .as_ref()
+        .expect("a C-model pool carries the per-top allocator");
+    assert_eq!(space.count(), 1, "exactly one allocatable top");
+    assert!(space.get(0).is_some(), "top 0 is allocatable");
+    assert!(
+        space.get(1).is_none(),
+        "top 1 (the added mirror) must have no allocator group (config-only)"
+    );
+
+    // (b) + (c) Walk every durable block pointer the pool carries (the MOS
+    //     and both datasets' data objsets — what C reads first on import
+    //     and on `zpool destroy`): no DVA names top 1, every region fits
+    //     top 0's address space, and no two reservations overlap.
+    let txg = Txg::from_u64(spa.txg.lock().current_txg());
+    let mut regions: Vec<(u64, u64)> = Vec::new();
+    let mut walk = |os: &Objset| {
+        for objid in os.object_ids() {
+            let Some(dn) = os.dnode(objid) else {
+                continue;
+            };
+            for (_level, _blkid, bp) in dn.bptree().iter() {
+                if bp.is_hole() || bp.is_embedded() {
+                    continue;
+                }
+                for (i, dva) in bp.blk_dva.iter().enumerate() {
+                    if dva.is_empty() {
+                        continue;
+                    }
+                    assert_eq!(
+                        dva.vdev, 0,
+                        "obj {objid} copy {i}: a DVA names top 1 (vdev {:#x}) — the config-only top must never be allocated",
+                        dva.vdev
+                    );
+                    assert!(
+                        dva.offset + dva.asize <= PSIZE,
+                        "obj {objid} copy {i}: DVA [{:#x}, {:#x}) escapes top 0's address space",
+                        dva.offset,
+                        dva.offset + dva.asize
+                    );
+                    regions.push((dva.offset, dva.asize));
+                }
+            }
+        }
+    };
+    let mos = Objset::open(
+        spa.dsl().sb().clone(),
+        spa.dsl().arc(),
+        MOS_OBJSET_ID,
+        txg,
+        spa.dsl().exec(),
+    )
+    .unwrap();
+    walk(&mos);
+    for name in ["data", "more"] {
+        let dsobj = spa
+            .dsl()
+            .dataset_by_name(&format!("tank/{name}"))
+            .expect("the dataset")
+            .dsobj;
+        walk(&spa.dsl().open_objset_for_scan(dsobj, txg).unwrap());
+    }
+    assert!(
+        !regions.is_empty(),
+        "at least one durable block was allocated"
+    );
+    regions.sort();
+    let mut prev_end = 0u64;
+    for &(off, asize) in &regions {
+        assert!(
+            off >= prev_end,
+            "top 0 double-allocation: [{off:#x}, {off:#x} + {asize:#x}) overlaps the reservation ending at {prev_end:#x}"
+        );
+        prev_end = off + asize;
+    }
+
+    // The invariant must survive export → re-import (the stale pool's
+    // double-allocation was durable — a re-import is how C saw it).
+    spa.export(false, &FixedTime(T0)).unwrap();
+    drop(spa);
+    let imported = Spa::import(vec![
+        ("tank0".to_string(), dev0, PSIZE),
+        ("tank1".to_string(), dev1, PSIZE),
+        ("add0".to_string(), dev2, PSIZE),
+        ("add1".to_string(), dev3, PSIZE),
+    ], entropy())
+    .unwrap();
+    assert_eq!(
+        imported.vdevs[0].children.len(),
+        2,
+        "two tops after re-import"
+    );
+    let space = imported
+        .dsl()
+        .sb()
+        .c_space
+        .as_ref()
+        .expect("the re-imported pool carries the per-top allocator");
+    assert_eq!(space.count(), 1, "still exactly one allocatable top");
+    assert!(space.get(1).is_none(), "top 1 still has no allocator group");
 }
 
 // -- K7-5: vdev_attach (single→mirror + resilver) ---------------------
@@ -362,7 +524,7 @@ pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
     let imported = Spa::import(vec![
         ("tank0".to_string(), dev0, PSIZE),
         ("attach1".to_string(), dev1, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -479,7 +641,7 @@ pub(super) fn vdev_detach_mirror_to_single() {
     let imported = Spa::import(vec![
         ("tank0".to_string(), dev0, PSIZE),
         ("attach1".to_string(), dev1, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.vdevs.len(), 2, "single leg after re-import");
     assert!(
@@ -566,7 +728,7 @@ pub(super) fn vdev_detach_wider_mirror_keeps_the_top() {
     let imported = Spa::import(vec![
         ("leg0".to_string(), dev0, PSIZE),
         ("leg2".to_string(), dev2, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.vdevs.len(), 4, "mirror + two legs after re-import");
     assert!(
@@ -698,7 +860,7 @@ pub(super) fn vdev_remove_drops_the_added_top() {
     let imported = Spa::import(vec![
         ("tank0".to_string(), dev0, PSIZE),
         ("added0".to_string(), dev1, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
     assert_eq!(
@@ -802,7 +964,7 @@ pub(super) fn vdev_remove_renumbers_the_later_tops() {
         ("tank0".to_string(), dev0, PSIZE),
         ("topb0".to_string(), devb0, PSIZE),
         ("topb1".to_string(), devb1, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -933,7 +1095,7 @@ pub(super) fn vdev_replace_single_disk_swaps_the_top() {
     let imported = Spa::import(vec![
         ("replace0".to_string(), dev1, PSIZE),
         ("tank0".to_string(), dev0, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.vdevs.len(), 2, "single top after re-import");
     assert_eq!(
@@ -1037,7 +1199,7 @@ pub(super) fn vdev_replace_mirror_leg_keeps_the_top() {
     let imported = Spa::import(vec![
         ("leg1".to_string(), dev1, PSIZE),
         ("newleg".to_string(), dev2, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.vdevs.len(), 4, "mirror + two legs after re-import");
     assert!(matches!(imported.vdevs[1].kind, VdevKind::Mirror));
@@ -1176,7 +1338,7 @@ pub(super) fn vdev_split_makes_two_independent_pools() {
 
     // ── Re-import: both pools independently, data intact ─────────
     spa.export(false, &FixedTime(T0)).unwrap();
-    let imported = Spa::import(vec![("leg0".to_string(), dev0, PSIZE)]).unwrap();
+    let imported = Spa::import(vec![("leg0".to_string(), dev0, PSIZE)], entropy()).unwrap();
     assert_eq!(imported.name, "tank");
     assert_eq!(
         imported.guid, guid_before,
@@ -1194,7 +1356,7 @@ pub(super) fn vdev_split_makes_two_independent_pools() {
         "the dataset survives re-import"
     );
 
-    let imported2 = Spa::import(vec![("leg1".to_string(), dev1, PSIZE)]).unwrap();
+    let imported2 = Spa::import(vec![("leg1".to_string(), dev1, PSIZE)], entropy()).unwrap();
     assert_eq!(imported2.name, "tank2");
     assert_eq!(
         imported2.guid,

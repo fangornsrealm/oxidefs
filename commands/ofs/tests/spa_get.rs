@@ -281,8 +281,8 @@ fn get_all_registry() {
          spapool/data  referenced              0              -\n\
          spapool/data  compressratio           1.00           -\n\
          spapool/data  mounted                 yes            -\n\
-         spapool/data  quota                   0              default\n\
-         spapool/data  reservation             0              default\n\
+         spapool/data  quota                   none          default\n\
+         spapool/data  reservation             none          default\n\
          spapool/data  recordsize              131072         default\n\
          spapool/data  mountpoint              /spapool/data  default\n\
          spapool/data  sharenfs                off            default\n\
@@ -308,8 +308,8 @@ fn get_all_registry() {
          spapool/data  vscan                   off            default\n\
          spapool/data  nbmand                  off            default\n\
          spapool/data  sharesmb                off            default\n\
-         spapool/data  refquota                0              default\n\
-         spapool/data  refreservation          0              default\n\
+         spapool/data  refquota                none          default\n\
+         spapool/data  refreservation          none          default\n\
          spapool/data  guid                    4              -\n\
          spapool/data  primarycache            all            default\n\
          spapool/data  secondarycache          all            default\n\

@@ -49,7 +49,10 @@ fn main() {
         leaves.push((a.clone(), dev, psize));
     }
 
-    let spa = match Spa::import(leaves) {
+    let spa = match Spa::import(
+        leaves,
+        oxidefs_kernel::entropy_arc(oxidefs_kernel::StdEntropy),
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("import failed: {e:?}");

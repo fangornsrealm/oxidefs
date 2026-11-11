@@ -18,8 +18,16 @@ impl Spa {
     /// refused on **every** path (C never re-imports a destroyed pool
     /// except via `zpool import -Df`, which is unsupported). Use
     /// [`Self::import_opts`] for the `zpool import` option surface.
-    pub fn import(leaves: Vec<(String, Arc<dyn BlockIo>, u64)>) -> OxideResult<Spa> {
-        Self::import_opts(leaves, None, None, true)
+    ///
+    /// `entropy` — the draw source for datasets created after the import
+    /// (C `random_get_pseudo_bytes`): std callers pass the OS RNG so a
+    /// re-import in a new process draws fresh guids (see
+    /// [`DslPool::open`]).
+    pub fn import(
+        leaves: Vec<(String, Arc<dyn BlockIo>, u64)>,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Spa> {
+        Self::import_opts(leaves, None, None, true, entropy)
     }
 
     /// Probe for importable pools (C `spa_tryimport`): read each leaf's
@@ -105,6 +113,7 @@ impl Spa {
         expect_guid: Option<u64>,
         rename: Option<&str>,
         force: bool,
+        entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Spa> {
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
@@ -499,6 +508,7 @@ impl Spa {
             ArcCache::new(arc_target),
             dsl_executor(top_idx, &vdevs, legs.clone()),
             Txg::from_u64(txg_number),
+            entropy.clone(),
         ) {
             Ok(dsl) => dsl,
             // `e` is consumed only by `p07ab!` in the std build (the macro is
@@ -532,6 +542,14 @@ impl Spa {
                         // from the top's size (C `vdev_metaslab_init`).
                         ms_shift_hint: t.get_u64("metaslab_shift").filter(|&s| s != 0),
                         metaslab_array: t.get_u64("metaslab_array").filter(|&a| a != 0),
+                        // A config-only added top (C `vd->vdev_nonallocating`):
+                        // no metaslab in C (`vdev_metaslab_init` early
+                        // returns) — the import must not install an
+                        // allocatable group for it (it would re-enter the
+                        // rotor and C `zpool destroy` would meet the
+                        // double-allocation class this flag exists to
+                        // prevent).
+                        noalloc: t.get_u64("nonallocating").unwrap_or(0) != 0,
                     })
                     .collect();
                 c_tops.sort_by_key(|t| t.vdev_id);
@@ -543,6 +561,7 @@ impl Spa {
                     c_root,
                     c_tops,
                     c_top_zap,
+                    entropy,
                 ) {
                     Ok(d) => d,
                     Err(e) => {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: send / receive (full, raw, resumable, incremental).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// K6-10: `Pool::send` → capture the stream; `Pool::receive` → replay
 /// into a fresh dataset; the received dataset mounts and reads back.
@@ -198,8 +198,7 @@ pub(super) fn receive_refuses_existing_and_forces() {
 #[test]
 pub(super) fn send_receive_resumable_flow() {
     use oxidefs_core::cabi::{
-        dmu_get_featureflags, dmu_get_stream_hdrtype, DMU_BACKUP_FEATURE_RESUMING,
-        DMU_SUBSTREAM,
+        dmu_get_featureflags, dmu_get_stream_hdrtype, DMU_BACKUP_FEATURE_RESUMING, DMU_SUBSTREAM,
     };
     use oxidefs_kernel::fdio::MemFdIo;
     const FD: u64 = 7;
@@ -628,4 +627,113 @@ pub(super) fn incremental_receive_gates_the_target() {
             )
         );
     }
+}
+
+/// X02 (parity): the incremental guid gate above only discriminates when
+/// the snapshots of two heads carry **distinct** guids — and the gate's
+/// fixture must mirror the `ofs` CLI flow, where every dataset is created
+/// in its **own** `Pool::open` cycle (separate processes).
+///
+/// Regression: the open path used to install a fresh fixed-seed
+/// deterministic RNG (`SplitMixEntropy::default()`), so the first draw of
+/// every new open — hence every dataset created in a separate `ofs`
+/// invocation — replayed the **same** guid. The mismatched-anchor delta
+/// was then accepted (the `tank/dst` case above stayed green only because
+/// it created both snapshots inside one open cycle, where the counter
+/// advances and the draws differ).
+#[test]
+pub(super) fn incremental_receive_rejects_a_mismatched_anchor_across_opens() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_x02_cross_open");
+    let root = root.path();
+    make_source_dataset(root);
+    // A second head (created in its own open cycle, as `ofs create` does).
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.create_dataset("alt", TXG).expect("alt");
+    }
+    zpl_create(root, "tank/alt", VDEV_SIZE, TXG).expect("format alt");
+
+    // Two snapshots, each in its **own** open cycle (the `ofs snapshot`
+    // shape): the anchor (`data@base`) and a local one on `alt`.
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.snapshot("tank/data", "base", TXG)
+            .expect("snap data@base");
+    }
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.snapshot("tank/alt", "base", TXG)
+            .expect("snap alt@base");
+    }
+
+    // Root cause: the cross-open draws must be distinct.
+    let g_anchor = {
+        let pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.pool
+            .dataset_by_name("tank/data@base")
+            .expect("data@base")
+            .ds
+            .ds_guid
+    };
+    let g_alt = {
+        let pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.pool
+            .dataset_by_name("tank/alt@base")
+            .expect("alt@base")
+            .ds
+            .ds_guid
+    };
+    assert_ne!(
+        g_anchor, g_alt,
+        "snapshots created in separate open cycles must draw distinct guids"
+    );
+
+    let delta = {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send(
+                "tank/data",
+                Some("tank/data@base"),
+                TXG,
+                io,
+                FD,
+                false,
+                false,
+            )
+            .expect("delta send");
+        io.written(FD)
+    };
+    assert!(!delta.is_empty());
+
+    // Positive: the delta into the true anchor still applies.
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, delta.clone());
+        let state = pool
+            .receive("tank/data", VDEV_SIZE, TXG, io, FD, false, false)
+            .expect("delta into the true anchor");
+        assert!(matches!(state, ReceiveOutcome::Completed));
+    }
+
+    // Negative: the mismatched anchor is refused (C wording) — the X02 pin.
+    let err = {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, delta);
+        pool.receive("tank/alt", VDEV_SIZE, TXG, io, FD, false, false)
+            .unwrap_err()
+    };
+    assert_eq!(
+        err,
+        Error::Other(
+            "cannot receive incremental stream: most recent snapshot of tank/alt does not match incremental source"
+                .to_string()
+        )
+    );
 }

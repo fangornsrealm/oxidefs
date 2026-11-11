@@ -27,9 +27,10 @@ assert_first_line() {
     if [ "$first" = "$2" ]; then ok "$1"; else fail "$1: expected [$2], got [$first]"; fi
 }
 
-# list_pool — the pool tree + snapshots (zfs row order is tree order —
-# each dataset, its snapshots, then its children; oxide is name order,
-# datasets first, snapshots last).
+# list_pool — the pool tree + snapshots.  Both backends share the C row
+# order — each dataset, its snapshots, then its children (oxide emits it
+# since the O3 row-order parity fix, 74d9c1db; the zfs `-H` call suppresses
+# the header row).
 list_pool() {
     if [ "$BACKEND" = zfs ]; then
         zfs list -H -o name -r -t filesystem,snapshot "$POOL"
@@ -240,8 +241,8 @@ else
     EXPECTED="NAME
 $POOL
 $POOL/data
-$CHILD
-${POOL}/data@snap2"
+${POOL}/data@snap2
+$CHILD"
 fi
 assert_rc 0 "$RC" "list after snapshot rename"
 assert_eq "the tag followed the rename (old tag gone)" "$EXPECTED" "$OUT"
@@ -273,13 +274,15 @@ ${POOL}/data@snapr2
 $CHILD
 ${CHILD}@snapr2"
 else
+    # C order, with the header row: head, its snapshots (tag order),
+    # then its children (recursed).
     EXPECTED="NAME
 $POOL
 $POOL/data
-$CHILD
-${CHILD}@snapr2
 ${POOL}/data@snap1
-${POOL}/data@snapr2"
+${POOL}/data@snapr2
+$CHILD
+${CHILD}@snapr2"
 fi
 assert_rc 0 "$RC" "list after recursive snapshot rename"
 assert_eq "the tag re-tagged head AND child" "$EXPECTED" "$OUT"
@@ -346,9 +349,9 @@ assert_rc 0 "$RC" "rename $POOL/data -> $NEW"
 assert_eq "rename is silent" "" "$OUT"
 
 # The whole pool tree afterwards: the pool root + the renamed subtree
-# (head, child, snapshot) in name order — the full table is the assertion
-# (the old names are gone; the `data` prefix cannot false-match `data3`
-# inside a line-anchored table).
+# (head, its snapshot, its child) in C row order — the full table is the
+# assertion (the old names are gone; the `data` prefix cannot false-match
+# `data3` inside a line-anchored table).
 list_pool
 if [ "$BACKEND" = zfs ]; then
     # C `zfs list` row order is tree order (each dataset, its snapshots,
@@ -358,14 +361,13 @@ $NEW
 $NEW_SNAP
 $NEW_CHILD"
 else
-    # oxide `list` lists named datasets exactly (no implicit recursion, a
-    # documented deviation) — `--pool` selects the pool tree, `--snaps`
-    # adds the snapshot rows.
+    # C row order (head, its snapshots, then its children), with the
+    # header row.
     EXPECTED="NAME
 $POOL
 $NEW
-$NEW_CHILD
-$NEW_SNAP"
+$NEW_SNAP
+$NEW_CHILD"
 fi
 assert_rc 0 "$RC" "list pool tree"
 assert_eq "renamed subtree (head, child, snapshot) is the whole tree" "$EXPECTED" "$OUT"

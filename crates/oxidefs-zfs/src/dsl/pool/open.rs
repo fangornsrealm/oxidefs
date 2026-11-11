@@ -3,7 +3,7 @@
 
 use super::*;
 
-use oxidefs_kernel::{entropy_arc, SplitMixEntropy};
+use oxidefs_kernel::{sync::Arc, EntropySource};
 
 /// The A→B C-state fallback: the label's `ub_rootbp` (the C MOS root,
 /// rebuilt by [`c_root_superblock`]) plus the per-top space surfaces
@@ -24,6 +24,14 @@ impl DslPool {
     /// OLD). A crashed create / destroy is swept on the way in (C
     /// `dsl_destroy_inconsistent`).
     ///
+    /// `entropy` — the draw source for any dataset created **after** the open
+    /// (C `random_get_pseudo_bytes`, `dsl_dataset.c:1204`): the caller must
+    /// supply a source that is fresh across opens — the std callers use the
+    /// OS RNG (as [`Self::create`] does), so a pool re-opened by a new
+    /// process draws fresh guids instead of replaying a deterministic stream
+    /// (a per-open fixed seed would hand every post-open dataset in a new
+    /// process the same guid, defeating the incremental-receive guid gate).
+    ///
     /// # Errors
     ///
     /// - [`Error::PoolNotFound`] — no dataset is named `name` (the wrong
@@ -31,8 +39,14 @@ impl DslPool {
     /// - [`Error::Corrupt`] — a bad superblock, dir / dataset bonus, or
     ///   dataset block;
     /// - the mapped ZIO error on a read failure.
-    pub fn open(name: &str, arc: ArcCache, exec: DslExecutor, txg: Txg) -> OxideResult<Self> {
-        Self::open_impl(name, arc, exec, txg, None)
+    pub fn open(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Self> {
+        Self::open_impl(name, arc, exec, txg, entropy, None)
     }
 
     /// Open a pool whose durable state is the **C on-disk model** (the A→B
@@ -75,6 +89,7 @@ impl DslPool {
         ms_shift_hint: Option<u64>,
         metaslab_array: Option<u64>,
         top_zap: Option<u64>,
+        entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Self> {
         // The one-top case: the top's label fields are the pool's (C's
         // one-top pools stamp the surface on the only top — byte-identical
@@ -91,8 +106,10 @@ impl DslPool {
                 ashift_hint,
                 ms_shift_hint,
                 metaslab_array,
+                noalloc: false,
             }],
             top_zap,
+            entropy,
         )
     }
 
@@ -125,12 +142,14 @@ impl DslPool {
         root: BlkPtr,
         tops: Vec<TopSpaceImport>,
         top_zap: Option<u64>,
+        entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Self> {
         Self::open_impl(
             name,
             arc,
             exec,
             txg,
+            entropy,
             Some(CState {
                 root,
                 tops,
@@ -149,6 +168,7 @@ impl DslPool {
         arc: ArcCache,
         exec: DslExecutor,
         txg: Txg,
+        entropy: Arc<dyn EntropySource>,
         c_state: Option<CState>,
     ) -> OxideResult<Self> {
         if name.is_empty() {
@@ -299,7 +319,7 @@ impl DslPool {
             early_jobs: Vec::new(),
             dirty_space: 0,
             last_sync_txg: Txg::INITIAL,
-            entropy: entropy_arc(SplitMixEntropy::default()),
+            entropy,
             creation_clock: 0,
             data_root_offs: BTreeMap::new(),
             mos_array_offs: Vec::new(),

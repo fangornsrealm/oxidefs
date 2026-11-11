@@ -133,7 +133,7 @@ elif [ "$BACKEND" = oxide ]; then
     assert_rc 0 "$RC" "opool add $POOL_P mirror"
     run_cmd "$BIN/opool" status "$POOL_P"
     assert_rc 0 "$RC" "status after add"
-    N_MIRRORS="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror[[:space:]]+ONLINE')"
+    N_MIRRORS="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror-[0-9]+[[:space:]]+ONLINE')"
     [ "$N_MIRRORS" = 2 ] || fail "topology: expected 2 top-level mirrors, got [$N_MIRRORS]"
     ok "topology: two top-level mirrors (all legs ONLINE)"
     assert_contains "added leg $DEV_C in the config tree" "$DEV_C" "$OUT"

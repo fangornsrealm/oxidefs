@@ -21,7 +21,7 @@ pub(super) fn import_then_create_keeps_the_mos_root_in_place() {
     // the C-MOS offsets the label records, so the next sync's
     // re-assembly rewrites the same blocks in place instead of
     // allocating fresh ones (orphaning the previous C-MOS).
-    let mut spa = Spa::import(vec![("k40".to_string(), dev.clone(), PSIZE)]).unwrap();
+    let mut spa = Spa::import(vec![("k40".to_string(), dev.clone(), PSIZE)], entropy()).unwrap();
     spa.create_dataset("data", &FixedTime(T1)).unwrap();
     spa.sync(&FixedTime(T1)).unwrap();
 
@@ -67,7 +67,7 @@ pub(super) fn import_continues_the_txg_counter_from_the_loaded_uberblock() {
     drop(spa);
 
     // Reopen + create + sync (the CLI `ofs create pool/data` path).
-    let mut imported = Spa::import(vec![("txgseed0".to_string(), dev.clone(), PSIZE)]).unwrap();
+    let mut imported = Spa::import(vec![("txgseed0".to_string(), dev.clone(), PSIZE)], entropy()).unwrap();
     imported.create_dataset("data", &FixedTime(T1)).unwrap();
     imported.sync(&FixedTime(T1)).unwrap();
 
@@ -112,7 +112,7 @@ pub(super) fn import_rejects_bad_guid_sum() {
     }
     drop(spa);
 
-    let imported = Spa::import(vec![("badsum".to_string(), dev, PSIZE)]);
+    let imported = Spa::import(vec![("badsum".to_string(), dev, PSIZE)], entropy());
     assert!(matches!(imported, Err(Error::Corrupt)));
 }
 
@@ -141,7 +141,7 @@ pub(super) fn file_pool_survives_reopen() {
 
     // Process B: open the same file fresh and import.
     let dev2 = dev_arc(FileBlockIo::open(&path, 4096).unwrap());
-    let imported = Spa::import(vec![(path_str.clone(), dev2, PSIZE)]).unwrap();
+    let imported = Spa::import(vec![(path_str.clone(), dev2, PSIZE)], entropy()).unwrap();
     assert_eq!(imported.name, "persist");
     assert!(matches!(imported.vdevs[1].kind, VdevKind::File));
     assert_eq!(imported.vdevs[1].state(), crate::vdev::VdevState::Healthy);
@@ -432,16 +432,16 @@ pub(super) fn import_opts_gates_active_state_and_guid() {
 
     // The create-time label says ACTIVE: refused without force.
     assert!(matches!(
-        Spa::import_opts(leaves(), None, None, false),
+        Spa::import_opts(leaves(), None, None, false, entropy()),
         Err(Error::TemporarilyUnavailable)
     ));
     // Guid mismatch → the EINVAL surface (C `zfs_ioc_pool_import`).
     assert!(matches!(
-        Spa::import_opts(leaves(), Some(0xdead_beef), None, true),
+        Spa::import_opts(leaves(), Some(0xdead_beef), None, true, entropy()),
         Err(Error::InvalidArgument)
     ));
     // Correct guid + force → imported.
-    let imported = Spa::import_opts(leaves(), Some(guid), None, true).unwrap();
+    let imported = Spa::import_opts(leaves(), Some(guid), None, true, entropy()).unwrap();
     assert_eq!(imported.name, "gate");
     assert_eq!(imported.guid, guid);
     drop(imported);
@@ -469,8 +469,7 @@ pub(super) fn import_opts_renames_the_namespace_name() {
         vec![("tank".to_string(), dev, PSIZE)],
         None,
         Some("tank2"),
-        false,
-    )
+        false, entropy())
     .unwrap();
     assert_eq!(imported.name, "tank2");
     // The data layer keeps the on-disk identity (the original name).
@@ -512,11 +511,11 @@ pub(super) fn destroyed_labels_are_never_importable() {
     // is the only path that sees a destroyed pool; unsupported here).
     let leaves = || vec![("gone".to_string(), dev.clone(), PSIZE)];
     assert!(matches!(
-        Spa::import_opts(leaves(), None, None, false),
+        Spa::import_opts(leaves(), None, None, false, entropy()),
         Err(Error::PoolNotFound)
     ));
     assert!(matches!(
-        Spa::import_opts(leaves(), None, None, true),
+        Spa::import_opts(leaves(), None, None, true, entropy()),
         Err(Error::PoolNotFound)
     ));
     // And the scan never lists the pool (C: "no pools available
@@ -572,7 +571,7 @@ pub(super) fn import_selects_the_best_uberblock_across_leaves() {
         ("dualedge1".to_string(), dev1, PSIZE),
         ("dualedge0".to_string(), dev0, PSIZE),
     ];
-    let imported = Spa::import_opts(leaves, None, None, true).unwrap();
+    let imported = Spa::import_opts(leaves, None, None, true, entropy()).unwrap();
     assert_eq!(
         imported.uberblock.as_ref().unwrap().ub_txg,
         2,
@@ -645,8 +644,7 @@ pub(super) fn import_ignores_unknown_feature_tables() {
         vec![("featgate0".to_string(), dev.clone(), PSIZE)],
         None,
         None,
-        false,
-    )
+        false, entropy())
     .unwrap();
     assert_eq!(imported.name, "featgate");
     imported.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -688,8 +686,7 @@ pub(super) fn import_ignores_a_higher_label_version() {
         vec![("vergate0".to_string(), dev.clone(), PSIZE)],
         None,
         None,
-        false,
-    )
+        false, entropy())
     .unwrap();
     assert_eq!(imported.name, "vergate");
     imported.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -785,7 +782,7 @@ pub(super) fn import_multitop_assembles_the_per_top_labels() {
         ("mt1".to_string(), d1, PSIZE),
         ("mt2".to_string(), d2, PSIZE),
         ("mt3".to_string(), d3, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -842,7 +839,7 @@ pub(super) fn import_multitop_skips_stale_and_foreign_leg_labels() {
         ("mt1".to_string(), d1, PSIZE),
         ("mt2".to_string(), d2, PSIZE),
         ("mt3".to_string(), d3, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.vdevs[0].children.len(), 2, "both tops recovered");
     assert!(matches!(imported.vdevs[1].kind, VdevKind::Mirror));
@@ -884,7 +881,7 @@ pub(super) fn import_multitop_accepts_the_legacy_root_wrapped_label() {
         ("mt1".to_string(), d1, PSIZE),
         ("mt2".to_string(), d2, PSIZE),
         ("mt3".to_string(), d3, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),

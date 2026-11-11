@@ -228,6 +228,13 @@ pub struct TopSpaceImport {
     /// top — the group is lazy, C `vdev_metaslab_create`). Its entries
     /// name that top's space-map objects.
     pub metaslab_array: Option<u64>,
+    /// The label's `nonallocating` flag (C `vd->vdev_nonallocating`):
+    /// the top carries **no** metaslab (C `vdev_metaslab_init` early
+    /// returns, `vdev.c:1632`) — it must not enter the space allocator
+    /// (no group, no rotor walk, no space-map sync). A config-only added
+    /// top (OX Option B) is the case: it is present in the config and
+    /// identity, but allocatable space belongs to the data top only.
+    pub noalloc: bool,
 }
 
 /// One top's import-time space state (K9 item 4, B→A write-back; the

@@ -120,7 +120,7 @@ elif [ "$BACKEND" = oxide ]; then
     assert_rc 0 "$RC" "opool attach $POOL_P (single→mirror)"
     run_cmd "$BIN/opool" status "$POOL_P"
     assert_rc 0 "$RC" "status after attach"
-    N_MIRRORS="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror[[:space:]]+ONLINE')"
+    N_MIRRORS="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror-[0-9]+[[:space:]]+ONLINE')"
     [ "$N_MIRRORS" = 1 ] || fail "topology: expected exactly 1 top-level mirror, got [$N_MIRRORS]"
     ok "topology: single became a mirror"
     assert_contains "original leg $DEV_A still present" "$DEV_A" "$OUT"

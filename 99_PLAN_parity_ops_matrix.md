@@ -332,6 +332,54 @@
     state intact (all 5 vdev types), and the ox2z rows are scorable — a clean
     `--dangerous-ox2z` full run is still pending; the direction stays OFF by
     default (the WEDGE/K8a hazard records stand).
+  - **C `zpool destroy` on an oxide mirror pool: 🔴 PANIC (`ms_defer`) —
+    root cause RESOLVED (2026-11-10); live re-verify pending.** C's bounded
+    `zpool destroy lc_mirror_ox` panics in `metaslab.c` `ms_defer` —
+    “segment (offset=600 size=a00) overlapping with existing one
+    (offset=a00 size=400)”: a **physical double-allocation on top 1** — two
+    MOS dnode-array blocks (`[0x600,0x1000)` ∩ `[0xa00,0xe00)`) both
+    allocated on the added top. The scene pool
+    (`tests/parity/lifecycle/results/work/lc_mirror_ox/`, gitignored) is
+    **STALE** (pre-Option-B: its top 1 is an *allocating* top,
+    `metaslab_array=257`, no `nonallocating`). The current OX code already
+    implements Option B (added top = config-only / non-allocating: `vdev_add`
+    sets `noalloc`, no `SpaSpace` group, `node_config` emits
+    `metaslab_array:0`/`metaslab_shift:0`/`nonallocating:1`) — verified.
+    **New gap found + fixed (2026-11-10):** the OX *re-import*
+    (`c_root_superblock`) installed an all-free allocator group for every
+    top with no `metaslab_array` — including the non-allocating one — so a
+    re-imported pool could allocate on top 1 again (the stale-pool class).
+    Fix: `TopSpaceImport.noalloc` (from the label's `nonallocating`),
+    `c_root_superblock` installs **no** group / space-map surface for such
+    tops (C `vdev_metaslab_init` early-returns, `vdev.c:1632`), primary
+    picked by vdev id. Regression test:
+    `spa::tests::vdev::vdev_add_top_is_config_only_and_stays_out_of_the_allocator`
+    (allocator models top 0 only; no MOS / dataset DVA names top 1; no two
+    reservations on top 0 overlap; invariant survives export → re-import —
+    the test caught the import gap). `oxidefs-zfs` 1320 / 0.
+    **Pending:** one bounded `sudo timeout 60 zpool destroy` on a **fresh**
+    oxide mirror pool (reboot-only recovery — needs sign-off).
+    **Forensics CLOSED (2026-11-10, corrected decoders, txg=42 ground truth):**
+    the **sole confirmed** stale-pool defect is the **top-1
+    double-allocation** (`array[1] [0x600,0x1000)` ∩ `array[5] [0xa00,0xe00)`,
+    overlap 0x400 — the `ms_defer` panic; `array[5]` is the clobbered /
+    unreadable one; every other top-1 span is non-overlapping). The former
+    "corruption" suspects are **false positives**: obj 134 (ZAP) + 257
+    (top-1 `metaslab_array`) are valid Delphix **embedded blocks** (`bit39`
+    of `blk_prop`, `BPE_*` inline payload, re-verified at the correct
+    offset), and every ditto triple — incl. all replica DVAs — decodes
+    clean (fork `dva` layout: vdev bits **32-55**) and is **byte-identical
+    on-device** (21/21 replicas compared; un-ganged). One real stale
+    artifact class beyond the overlap: **7 objects (52/60/61/137/138/258/
+    260) carry ditto replicas on the added top** (mixed-top triples; top-1
+    spans inventoried in `zz_verify.py`; all non-overlapping) — the
+    pre-Option-B "added top = allocating" behavior; C reads them fine, but
+    it violates the current invariant (no DVA names top 1). Decoder fixes
+    this round: the embedded bit must be read from `blk_prop` = blkptr+48
+    (= dnode+112, NOT DVA0.word0 @ dnode+64) — `zz_arrmap` / `zz_replica` /
+    `zz_rawdn` corrected; `scratch/zz1110/zz_verify.py` is the
+    authoritative re-check (prop, ditto byte-identity, full top-1 DVA scan,
+    overlap report).
   - **OxideFS gaps (recorded, not failures).** no `chmod`/`utime` verbs
     (exercised + asserted on the zfs side); raidz scrub neither detects nor
     repairs a corrupted leg (mirror repair is green, p07); `opool add` on a

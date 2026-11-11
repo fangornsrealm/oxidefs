@@ -391,8 +391,7 @@ mod tests {
             "tank",
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
-            TXG,
-        )
+            TXG, entropy())
         .expect("reopen");
         // The volume still resolves with the same link and size.
         let vol2 = Volume::open(&pool2, "vol").expect("the volume survives a reopen");

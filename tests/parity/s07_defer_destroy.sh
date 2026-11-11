@@ -17,10 +17,17 @@
 #   list`) — defer defers only what the gates would block;
 # - the clone survives a deferred destroy and stays destroyable.
 #
-# Documented D5 nuance (NOT asserted here): on C the gated snapshot lingers
-# in `zfs list` with `defer_destroy: on` until a later pool txg reclaims it
-# (C `dd_deferred`); the MVP has no background reclamation and frees it
-# inline. Both backends agree on every rc/stdout/stderr asserted below.
+# Documented D5 nuance (NOT asserted here): a GATED snapshot (held, or with
+# a live clone) is PARKED on BOTH backends — C `dsl_destroy.c:322-331` sets
+# `DS_FLAG_DEFER_DESTROY` (the record + the hold survive, so it lingers in
+# `zfs list` with `defer_destroy: on`); the OX engine parks identically (it
+# is NOT freed inline). The only divergence is the eventual reclaim: C
+# reclaims a parked snap in a LATER pool txg once the gate clears (C
+# `dd_deferred`); the OX MVP has no background reclamation, so the parked
+# snap is reclaimed by an explicit destroy after the gate clears — the
+# teardown below releases the hold, then the recursive head destroy frees
+# the now-unheld snap. Both backends agree on every rc/stdout/stderr
+# asserted below.
 #
 # ZFS-branch busy race (observed once in the full-harness context; C-vs-C,
 # the zfs branch runs zero Rust): `zfs destroy <auto-mounted fs>` unmounts
@@ -151,12 +158,15 @@ zfs destroy -d "$DS@h"
 assert_rc 0 "$RC" "destroy -d bypasses the hold gate"
 assert_eq "destroy -d is silent" "" "$OUT"
 
-# Teardown: on C the deferred snapshot still carries the hold (release it);
-# on the oxide backend it is already freed. Then reap the head recursively.
-if [ "$BACKEND" = zfs ]; then
-    zfs release t "$DS@h"
-    assert_rc 0 "$RC" "release tag t (deferred snapshot still holds it)"
-fi
+# Teardown: the deferred snapshot is PARKED on BOTH backends (C
+# `dsl_destroy.c:322-331` sets `DS_FLAG_DEFER_DESTROY`; the record and the
+# hold survive — OX parks identically, so it is NOT freed inline). C
+# `zfs destroy -r` destroys the head's snapshots with `defer = B_FALSE`
+# (`destroy_batched`) and `dsl_destroy_snapshot_check_impl` → `EBUSY` on a
+# still-held snap, so release the hold first on both backends, then reap the
+# head recursively (freeing the now-unheld parked snap).
+zfs release t "$DS@h"
+assert_rc 0 "$RC" "release tag t (deferred snapshot still holds it)"
 zfs_destroy_retry "teardown destroy -r $DS (held/deferred)" -r "$DS"
 
 # 4. name-level refusals (before any open, probed on C).

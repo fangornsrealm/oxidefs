@@ -715,7 +715,13 @@ mod tests {
             let vdev = self.root.join(format!("{name}.vdev"));
             let io = FileBlockIo::open(&vdev, 4096).map_err(|_| Error::Io)?;
             let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-            DslPool::open(name, ArcCache::new(1 << 20), exec, txg)
+            DslPool::open(
+                name,
+                ArcCache::new(1 << 20),
+                exec,
+                txg,
+                oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::default()),
+            )
         }
     }
 

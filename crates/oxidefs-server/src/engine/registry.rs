@@ -109,7 +109,18 @@ impl Pool {
         }
         let io = FileBlockIo::open(&vdev, BLOCK_SIZE).map_err(map_io)?;
         let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        let pool = DslPool::open(name, ArcCache::new(ARC_TARGET), exec, txg)?;
+        // The same OS-RNG draw source the create path uses (C
+        // `random_get_pseudo_bytes`): a fresh draw per open, so a dataset
+        // created by a new `ofs` process does not replay the create-time
+        // guid stream (the incremental-receive guid gate relies on the
+        // draws being distinct).
+        let pool = DslPool::open(
+            name,
+            ArcCache::new(ARC_TARGET),
+            exec,
+            txg,
+            entropy_arc(StdEntropy),
+        )?;
         Ok(Self {
             name: pool.name().to_string(),
             vdev,

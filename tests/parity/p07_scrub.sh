@@ -139,19 +139,25 @@ elif [ "$BACKEND" = oxide ]; then
     assert_rc 0 "$RC" "write file.bin"
 
     # The 4 MiB file data is stored verbatim on both legs past the 4 MiB
-    # label, but the engine places 4 KiB blocks at 512B-aligned (not
-    # 4K-aligned) offsets interleaved with metadata — so the block can only
-    # be located by its bytes: the first 4 KiB of the random ref file (a
-    # metadata block can never match it). Both sides are hex-encoded
-    # (binary-safe, one O(n) pass; no 4K-grid assumption). The repair is
+    # label. Verified layout (2026-11-10, scratch/p07diag full-leg scan,
+    # 4 independent pools): the 1024 x 4 KiB blocks sit in [~4.7, ~8.9] MiB
+    # at 512B-aligned (not 4K-aligned) offsets, 4 KiB stride, with a single
+    # 128 KiB metadata gap near the start (the dataset's tail metadata
+    # interleaves the data region). The FIRST block — the ref file's first
+    # 4 KiB — always lands ~4.74 MiB, BELOW the old [6,10] MiB window
+    # (that window's lower bound was the bug: it assumed the data starts
+    # past 6 MiB). The byte search below therefore scans the whole leg
+    # (no window assumption; one O(n) pass, negligible cost at 64 MiB). A
+    # metadata block can never match the random ref prefix. Both sides are
+    # hex-encoded (binary-safe; no alignment assumption). The repair is
     # durable in the backing file (K7-D6: the `scan:` block itself is
     # in-memory and not visible to a separate `opool status`).
     REFHEX="$(od -An -tx1 -v -N 4096 "$WORK/p07o_ref.bin" | tr -d ' \t\n')"
     [ -n "$REFHEX" ] || fail "could not hex-encode the ref file start"
-    dd if="$DEV_A" bs=1M skip=6 count=4 2>/dev/null | od -An -tx1 -v | tr -d ' \t\n' > "$WORK/p07o_leg.hex"
+    dd if="$DEV_A" bs=1M skip=0 count=64 2>/dev/null | od -An -tx1 -v | tr -d ' \t\n' > "$WORK/p07o_leg.hex"
     POS="$(grep -boF -- "$REFHEX" "$WORK/p07o_leg.hex" 2>/dev/null | head -n1 | cut -d: -f1)"
-    [ -n "$POS" ] || fail "no file-data block (ref start) found on leg A in [6,10] MiB"
-    OFF=$(( 6 * 1048576 + POS / 2 ))
+    [ -n "$POS" ] || fail "no file-data block (ref start) found on leg A"
+    OFF=$(( POS / 2 ))
     ok "located a file-data block at offset $OFF (0x$(printf '%x' "$OFF")) on leg $(basename "$DEV_A")"
 
     GOOD_BLK="$(dd if="$DEV_B" bs=1 skip="$OFF" count=4096 2>/dev/null | md5sum | cut -d' ' -f1)"

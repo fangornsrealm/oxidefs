@@ -26,9 +26,11 @@
 //! - `-o` has four fields (`name,property,value,source`); C's `received`
 //!   column (K6) is out of scope — `received` is not a valid `-o` token and
 //!   `-o all` selects these four (C selects five);
-//! - integer properties render in the literal form (the engine already does
-//!   — C's `zfs get -p` form); C's default is a nicenum (`128K`), so `-p`
-//!   is accepted as a no-op;
+//! - integer properties render in the literal form (C's `zfs get -p`
+//!   form; C's default is a nicenum, e.g. `128K`, so `-p` is accepted as a
+//!   no-op) — except the `quota` / `refquota` / `reservation` /
+//!   `refreservation` family, which renders C's default form (probed:
+//!   `0` → `none`, `1048576` → `1M`, `512` → `512B`);
 //! - JSON's `inherited` source carries `data: "-"` (the inherited-from
 //!   dataset is not tracked in the MVP);
 //! - the quota-family specifics are documented in [`quota`]'s header

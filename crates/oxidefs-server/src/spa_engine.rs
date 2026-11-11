@@ -497,7 +497,10 @@ impl SpaPool {
             leaves.push((path.display().to_string(), dev, psize));
         }
 
-        let spa = Spa::import(leaves)?;
+        // The OS-RNG draw source (C `random_get_pseudo_bytes`), so a
+        // dataset created after the import draws a fresh guid per process
+        // (the same draw the create path uses).
+        let spa = Spa::import(leaves, entropy_arc(StdEntropy))?;
         Ok(Self {
             name: spa.name.clone(),
             leaves: entry
@@ -673,7 +676,7 @@ impl SpaPool {
             leaves.insert(0, entry);
         }
 
-        let spa = Spa::import_opts(leaves, Some(guid), rename, force)?;
+        let spa = Spa::import_opts(leaves, Some(guid), rename, force, entropy_arc(StdEntropy))?;
 
         fs::create_dir_all(root).map_err(map_io)?;
         let mut reg = load_registry(root);

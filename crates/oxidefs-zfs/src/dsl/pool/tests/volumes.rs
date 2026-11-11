@@ -129,8 +129,7 @@ pub(super) fn close_and_open_roundtrip_preserves_volume() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG,
-    )
+        TXG, entropy())
     .expect("open");
     let ds2 = pool2
         .dataset_by_name("tank/vol")

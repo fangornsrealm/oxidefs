@@ -22,7 +22,7 @@ pub(super) fn export_closes_and_blocks_ops() {
     assert!(matches!(spa.destroy(false), Err(Error::NotPermitted)));
 
     // The pool can still be imported afterwards.
-    let imported = Spa::import(vec![("exp".to_string(), dev, PSIZE)]).unwrap();
+    let imported = Spa::import(vec![("exp".to_string(), dev, PSIZE)], entropy()).unwrap();
     assert_eq!(imported.state, SpaState::Open);
 }
 
@@ -49,7 +49,7 @@ pub(super) fn destroy_clears_labels() {
         .is_none());
 
     // ...so the pool is gone.
-    let gone = Spa::import(vec![("dst".to_string(), dev, PSIZE)]);
+    let gone = Spa::import(vec![("dst".to_string(), dev, PSIZE)], entropy());
     assert!(matches!(gone, Err(Error::PoolNotFound)));
 }
 
@@ -85,7 +85,7 @@ pub(super) fn destroy_refuses_without_force_and_reclaims_with_force() {
     assert!(vdev_label_read_best_config(dev.as_ref(), PSIZE)
         .unwrap()
         .is_none());
-    let gone = Spa::import(vec![("dstds".to_string(), dev, PSIZE)]);
+    let gone = Spa::import(vec![("dstds".to_string(), dev, PSIZE)], entropy());
     assert!(matches!(gone, Err(Error::PoolNotFound)));
 }
 
@@ -122,7 +122,7 @@ pub(super) fn export_marks_labels_exported_and_refuses_reexport() {
     assert_eq!(cfg.get_u64("txg"), Some(1));
 
     // ...and the pool still imports (the plain fast path is check-free).
-    let imported = Spa::import(vec![("exp2".to_string(), dev, PSIZE)]).unwrap();
+    let imported = Spa::import(vec![("exp2".to_string(), dev, PSIZE)], entropy()).unwrap();
     assert_eq!(imported.state, SpaState::Open);
 }
 
@@ -142,15 +142,14 @@ pub(super) fn export_import_round_trip_after_reopen() {
     )
     .unwrap();
     // `spa_export_pool` re-opens the pool before exporting it.
-    let mut spa2 = Spa::import(vec![("rt".to_string(), dev.clone(), PSIZE)]).unwrap();
+    let mut spa2 = Spa::import(vec![("rt".to_string(), dev.clone(), PSIZE)], entropy()).unwrap();
     spa2.export(false, &FixedTime(T0)).unwrap();
     drop(spa2);
     let imported = Spa::import_opts(
         vec![("rt".to_string(), dev, PSIZE)],
         None,
         Some("rt2"),
-        false,
-    )
+        false, entropy())
     .unwrap();
     assert_eq!(imported.dsl().name(), "rt");
 }
@@ -175,7 +174,7 @@ pub(super) fn export_flushes_unsynced_datasets() {
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
 
-    let imported = Spa::import(vec![("flush".to_string(), dev, PSIZE)]).unwrap();
+    let imported = Spa::import(vec![("flush".to_string(), dev, PSIZE)], entropy()).unwrap();
     assert!(imported.dsl().dataset_by_name("flush/data").is_some());
 }
 

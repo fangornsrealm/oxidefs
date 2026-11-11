@@ -197,7 +197,7 @@ pub(super) fn create_mirror_pool_and_import() {
     let imported = Spa::import(vec![
         ("disk1".to_string(), d1, PSIZE),
         ("disk2".to_string(), d2, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.state, SpaState::Open);
     assert_eq!(imported.name, "mirror");
@@ -328,7 +328,7 @@ pub(super) fn create_raidz_import_round_trip() {
         ("rleg0".to_string(), d0, PSIZE),
         ("rleg1".to_string(), d1, PSIZE),
         ("rleg2".to_string(), d2, PSIZE),
-    ])
+    ], entropy())
     .unwrap();
     assert_eq!(imported.state, SpaState::Open);
     assert_eq!(imported.name, name);
@@ -430,7 +430,7 @@ pub(super) fn create_file_pool_and_import() {
     }
 
     // Import over the *same file*: identity + kind must survive.
-    let imported = Spa::import(vec![(path_str.clone(), dev.clone(), PSIZE)]).unwrap();
+    let imported = Spa::import(vec![(path_str.clone(), dev.clone(), PSIZE)], entropy()).unwrap();
     assert_eq!(imported.state, SpaState::Open);
     assert_eq!(imported.name, "filepool");
     assert_eq!(imported.guid, spa.guid);
@@ -533,7 +533,7 @@ pub(super) fn create_import_round_trip_preserves_datasets() {
     spa.export(false, &FixedTime(T0)).unwrap();
     drop(spa);
 
-    let imported = Spa::import(vec![("rt".to_string(), dev, PSIZE)]).unwrap();
+    let imported = Spa::import(vec![("rt".to_string(), dev, PSIZE)], entropy()).unwrap();
     let dsl = imported.dsl();
     assert_eq!(dsl.datasets().len(), 5);
     let root = dsl.dataset_by_name("rt").expect("the root dataset");
