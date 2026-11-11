@@ -17,15 +17,25 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
     if !engine_mode() {
         bail!("opool add requires the engine mode (set OFS_ROOT)");
     }
-    let devices = parse_add_vdevs(vdevs);
+    let (nparity, devices) = parse_add_vdevs(vdevs)?;
     if devices.is_empty() {
         bail!("missing vdev specification");
+    }
+    // C `zpool add pool raidz[N]…`: a RAID-Z top needs at least `nparity + 1`
+    // legs — validate before opening any device (C "invalid vdev
+    // specification"), matching `opool create`.
+    if nparity > 0 && devices.len() < nparity as usize + 1 {
+        bail!(
+            "invalid vdev specification: raidz requires at least {} devices ({} parity + 1 data)",
+            nparity + 1,
+            nparity
+        );
     }
     let root = oxidefs_server::engine::default_root();
     let paths: Vec<PathBuf> = devices.iter().map(PathBuf::from).collect();
     let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
-    pool.add(&paths)
+    pool.add(&paths, nparity)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
     // Record the new device(s) in the registry so a *subsequent* `opool status`
     // re-opens them (cross-invocation persistence for C `zpool add`).
@@ -160,79 +170,134 @@ pub(crate) fn cmd_remove(name: &str, vdev: &str) -> Result<()> {
     Ok(())
 }
 
-/// Extract the device paths from an `opool add` vdev specification, stripping
-/// a leading vdev-type keyword (`mirror`, `raidz`, `log`, `cache`, …). The MVP
-/// engine adds each device as a top-level vdev, so only the device paths are
-/// forwarded (the grouping keyword is a documented no-op).
-fn parse_add_vdevs(specs: &[String]) -> Vec<String> {
-    const TYPES: &[&str] = &[
-        "mirror", "raidz", "raidze", "raidz1", "raidz2", "raidz3", "raidz4", "log", "cache",
-    ];
-    let mut out = Vec::new();
+/// Extract the device paths from an `opool add` vdev specification and resolve
+/// a leading vdev-type keyword into the top layout.
+///
+/// Returns `(nparity, devices)`:
+///
+/// - `nparity == 0` — the single/mirror surface (one device → a single-disk
+///   top; two or more → one mirror top, the MVP's keyword-less grouping).
+/// - `nparity == 1..=3` — a RAID-Z top with that many parity columns (C
+///   `zpool add pool raidz` / `raidz2` / `raidz3`).
+///
+/// The grouping keywords `mirror` / `log` / `cache` carry no grouping intent in
+/// the engine (`log`/`cache` tops are unmodelled) and are a documented no-op —
+/// the devices pass through ungrouped. `raidze` and `raidz4` (parity ≥ 4)
+/// exceed the engine's `VDEV_RAIDZ_MAXPARITY` (3) and are rejected, matching
+/// `opool create`.
+fn parse_add_vdevs(specs: &[String]) -> Result<(u8, Vec<String>)> {
+    const RAIDZ: &[(&str, u8)] = &[("raidz", 1), ("raidz1", 1), ("raidz2", 2), ("raidz3", 3)];
+    const NO_GROUP: &[&str] = &["mirror", "log", "cache"];
+    const REJECTED: &[&str] = &["raidze", "raidz4"];
+
+    let mut devices = Vec::new();
+    let mut nparity: u8 = 0;
     for (i, s) in specs.iter().enumerate() {
-        if i == 0 && TYPES.contains(&s.as_str()) {
-            continue;
+        if i == 0 {
+            if let Some((_, p)) = RAIDZ.iter().find(|(k, _)| *k == s.as_str()) {
+                nparity = *p;
+                continue;
+            }
+            if NO_GROUP.contains(&s.as_str()) {
+                continue;
+            }
+            if REJECTED.contains(&s.as_str()) {
+                bail!(
+                    "invalid vdev specification: '{s}' is not supported (raidz parity 4+ and raidze exceed the engine's max parity 3)"
+                );
+            }
         }
-        out.push(s.clone());
+        devices.push(s.clone());
     }
-    out
+    Ok((nparity, devices))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A bare device path is passed through unchanged.
+    /// A bare device path yields no parity and passes through unchanged.
     #[test]
     fn add_vdevs_passthrough_single() {
         assert_eq!(
-            parse_add_vdevs(&["/dev/c".to_string()]),
-            vec!["/dev/c".to_string()]
+            parse_add_vdevs(&["/dev/c".to_string()]).unwrap(),
+            (0, vec!["/dev/c".to_string()])
         );
     }
 
-    /// A leading `mirror` grouping keyword is stripped; the devices remain.
+    /// A leading `mirror` grouping keyword sets no parity; the devices remain.
     #[test]
     fn add_vdevs_strips_leading_mirror() {
-        let got = parse_add_vdevs(&[
-            "mirror".to_string(),
-            "/dev/a".to_string(),
-            "/dev/b".to_string(),
-        ]);
-        assert_eq!(got, vec!["/dev/a".to_string(), "/dev/b".to_string()]);
-    }
-
-    /// A leading `raidz` grouping keyword is stripped; all three devices remain.
-    #[test]
-    fn add_vdevs_strips_leading_raidz() {
-        let got = parse_add_vdevs(&[
-            "raidz".to_string(),
-            "/dev/a".to_string(),
-            "/dev/b".to_string(),
-            "/dev/c".to_string(),
-        ]);
         assert_eq!(
-            got,
-            vec![
+            parse_add_vdevs(&[
+                "mirror".to_string(),
                 "/dev/a".to_string(),
                 "/dev/b".to_string(),
-                "/dev/c".to_string()
-            ]
+            ])
+            .unwrap(),
+            (0, vec!["/dev/a".to_string(), "/dev/b".to_string()])
         );
     }
 
-    /// A type keyword with no devices yields an empty device list (the caller
-    /// reports `missing vdev specification`).
+    /// A leading `raidz` grouping keyword selects a 1-parity RAID-Z top;
+    /// all three devices remain.
+    #[test]
+    fn add_vdevs_leading_raidz_is_parity_1() {
+        assert_eq!(
+            parse_add_vdevs(&[
+                "raidz".to_string(),
+                "/dev/a".to_string(),
+                "/dev/b".to_string(),
+                "/dev/c".to_string(),
+            ])
+            .unwrap(),
+            (
+                1,
+                vec![
+                    "/dev/a".to_string(),
+                    "/dev/b".to_string(),
+                    "/dev/c".to_string()
+                ]
+            )
+        );
+    }
+
+    /// `raidz1` / `raidz2` / `raidz3` select parity 1 / 2 / 3.
+    #[test]
+    fn add_vdevs_raidzN_selects_parity() {
+        for (kw, want) in [("raidz1", 1u8), ("raidz2", 2), ("raidz3", 3)] {
+            assert_eq!(
+                parse_add_vdevs(&[kw.to_string(), "/dev/a".to_string()]).unwrap(),
+                (want, vec!["/dev/a".to_string()])
+            );
+        }
+    }
+
+    /// `raidze` and `raidz4` exceed the engine's max parity (3) and are
+    /// rejected (matching `opool create`).
+    #[test]
+    fn add_vdevs_rejects_raidze_and_raidz4() {
+        assert!(parse_add_vdevs(&["raidze".to_string(), "/dev/a".to_string()]).is_err());
+        assert!(parse_add_vdevs(&["raidz4".to_string(), "/dev/a".to_string()]).is_err());
+    }
+
+    /// A grouping keyword with no devices yields an empty device list (the
+    /// caller reports `missing vdev specification`).
     #[test]
     fn add_vdevs_type_only_is_empty() {
-        assert!(parse_add_vdevs(&["mirror".to_string()]).is_empty());
+        assert!(parse_add_vdevs(&["mirror".to_string()])
+            .unwrap()
+            .1
+            .is_empty());
     }
 
     /// Only the *first* token may be a grouping keyword; a later `mirror` is a
     /// device name and is preserved.
     #[test]
     fn add_vdevs_only_first_index_stripped() {
-        let got = parse_add_vdevs(&["mirror".to_string(), "mirror".to_string()]);
-        assert_eq!(got, vec!["mirror".to_string()]);
+        assert_eq!(
+            parse_add_vdevs(&["mirror".to_string(), "mirror".to_string()]).unwrap(),
+            (0, vec!["mirror".to_string()])
+        );
     }
 }

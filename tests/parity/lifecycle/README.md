@@ -20,8 +20,8 @@ then the suite asserts:
 |-----|-----------------|
 | `lifecycle` (per cell) | every op in the registry succeeds (or is a documented GAP) on that backend |
 | `state-parity-<vdev>` | the two cells' **final state is identical** — dataset tree, file inventory (size + md5), surviving snapshots, topology |
-| `interop-z2ox-<vdev>` | the **zfs-built pool is imported by OxideFS**, OxideFS reads the full state back, exports, and C re-imports + reads it (the L3x green bar) — a documented **GAP** on multi-top pools (`oxide-import-multi-top-vdevs`) |
-| `interop-ox2z-<vdev>` | the **oxide-built pool is imported by C** — a documented **kernel-wedge hazard**, OFF by default |
+| `interop-z2ox-<vdev>` | the **zfs-built pool is imported by OxideFS**, OxideFS reads the full state back, exports, and C re-imports + reads it (the L3x green bar) — single-top **GREEN**; multi-top (after `add_same_layout_vdev`): the OX-side round-trip is **GREEN** (K7-4, 7443f9a5), but the **C re-import after the OX round-trip is a 🔴 WEDGE hazard** (metaslab segment-overlap panic, live 2026-11-11; gap `z2ox-multi-top-c-reimport-wedge`) |
+| `interop-ox2z-<vdev>` | the **oxide-built pool is imported by C** — **ON by default**: bounded, dmesg-guarded, image-poisoning on wedge (the K8a closure bar, live GREEN 2026-11-11) |
 
 Status vocabulary (recorded to `results/summary.tsv`):
 `PASS` / `FAIL` / `SKIP` / `EXPECTED-FAIL` / `WEDGE` / `GAP`
@@ -106,13 +106,12 @@ Cross-backend normalization in `lc_compare_fp`:
 ```
 make parity-lifecycle                 # all 5 vdev types, both backends
 make parity-lifecycle LC_VDEV=mirror  # one vdev type (single|mirror|raidz1|raidz2|raidz3)
-make parity-lifecycle LC_OX2Z=1       # opt into the ox2z interop (WEDGE risk)
 ```
 
 directly:
 
 ```
-bash tests/parity/lifecycle/lifecycle_run.sh [--vdev=NAME|all] [--dangerous-ox2z] [--cell=NAME]
+bash tests/parity/lifecycle/lifecycle_run.sh [--vdev=NAME|all] [--cell=NAME]
 ```
 
 The **Rust mirror** (OxideFS side, pure userspace — the debugging harness):
@@ -240,7 +239,7 @@ decode.
 
 ## Current interop status (live evidence, 2026-10-30)
 
-### zfs → OxideFS: single-top ✅ GREEN; multi-top (after `zpool add`) 🔴 GAP
+### zfs → OxideFS: OX-side single + multi-top ✅ GREEN; multi-top C re-import 🔴 WEDGE hazard (2026-11-11)
 
 **Single-top pools (the L3x bar):** C creates a pool on a **plain file
 vdev**; OxideFS imports, reads, and C re-imports the same content. Live
@@ -301,14 +300,26 @@ This is **not on-disk corruption** — it is a missing Rust import behavior
   `2f05d0f6a3a37fe9659fc8e9efd7be1a`, `zz_scrub.bin` md5
   `96f3b1b48e70495b5d213c34ae3cbe54`).
 
-The suite detects the signature (≥2 distinct top guids in the leg labels
-+ the Corrupt error class) and records the `interop-z2ox` row as **GAP**
-until the bounded live re-run clears it (a single-top import failure
-remains a hard FAIL). **The Rust-side fix is in** (the merge above);
-the row flips to **PASS** on the `--dangerous-ox2z` live re-run of the
-multi-top cells (the direction stays OFF by default — see the HAZARD
-section). **Note**: the earlier "z2ox GREEN" evidence covered only
-single-top pools — the `add_same_layout_vdev` op is what exposed the gap.
+**Status (2026-11-11, K7-4):** the `oxide-import-multi-top-vdevs` gap is
+**RESOLVED** — `opool import` of the C-built multi-top pool (raidz3 + a
+second raidz3 top) imports, reads the full state back byte-exact, and
+exports green (live, the `lc_raidz3_zfs` cell; the multi-top merge +
+per-top executor routing of 7443f9a5). The **new hazard** is C's
+*re-import after that OX import→export round-trip*: `zpool import`
+**panics** in `metaslab_activate` ("adding segment (offset=1d000
+size=1800) overlapping with existing one (offset=1d000 size=3fe3000)")
+and wedges the zfs module until reboot (dmesg 2026-11-11, the
+`lc_raidz3_zfs` cell — the image set is kept C-poisoned as forensics).
+The round-trip is the only actor between C's export and C's re-import,
+so the OX export's free-space state is the prime suspect (a C-only
+add/export/re-import control run is the pending discriminating
+experiment). The suite detects the multi-top cell (≥2 distinct top
+guids in the leg labels), records gap **`z2ox-multi-top-c-reimport-
+wedge`** instead of attempting the unsafe C import (an in-run attempt
+wedges the module and kills every later C cell), skips the C teardown
+for that cell, and the `interop-z2ox` row is **GAP** — it flips to PASS
+when the round-trip leaves C-acceptable state. (A *single-top* import
+or re-import failure remains a hard FAIL.)
 
 Side finding (live, 2026-10-30): C's `zpool export` **writes** the labels
 (state → EXPORTED, label/ub txg advanced, new uberblock slots) — a
@@ -392,7 +403,19 @@ green on every cell except the independent documented gaps
 `lifecycle_ops.sh` (`destroy_clone`'s live-read check) remains as a
 regression tripwire.
 
-### OxideFS → OpenZFS: 🔴 HAZARD (kernel wedge) + K8a — OFF by default
+### OxideFS → OpenZFS: ✅ GREEN — ON by default (K8a closure, live 2026-11-11)
+
+> **STATUS CHANGE (live, 2026-11-11):** the direction is **ON by
+default** in the suite — the `--dangerous-ox2z` / `LC_OX2Z=1` opt-in is
+removed. The K8a closure bar passes: `zpool import` of the oxide-built
+**RAID-Z3** pool completed ONLINE, the dataset is visible
+(`zfs list -r`), the closure read-back of `d1/file_a.txt` is
+byte-exact, and `zpool destroy` is clean (dmesg clean, no D-state) —
+the `lc_raidz3_ox` cell, 2026-11-11. This joins the multi-top
+(raidz1 + mirror add) ox2z verification from K7-4 item 2 (7443f9a5).
+The run stays bounded + dmesg-guarded + image-poisoning-on-wedge: the
+WEDGE / EXPECTED-FAIL rows below stand as the historical evidence, and
+the guards stay because the failure mode (reboot-only) is unchanged.
 
 > **MULTI-TOP ENXIO root cause — ✅ RESOLVED (2026-10-31, Rust + live
 > verified):** a `zpool import` of an oxide **multi-top** pool failed
@@ -494,8 +517,9 @@ regression tripwire.
 > are scorable; a clean `--dangerous-ox2z` full run is still pending.
 > The WEDGE/K8a records below stand as the historical evidence; the
 > direction remains OFF by default until a clean ox2z PASS exists.
+> (**Superseded by the STATUS CHANGE 2026-11-11 above.**)
 
-The inverse direction is **not safe to run by default**:
+Historical evidence (the records the guards above protect against):
 
 - **WEDGE** (live, 2026-10-30): `zpool import` of an oxide-built pool
   **hung** the kernel — D-state `zpool` processes (e.g. PIDs 40641 / 40782)
@@ -504,13 +528,15 @@ The inverse direction is **not safe to run by default**:
 - **K8a** (an earlier probe variant, same era): the import returned ONLINE but
   `zfs list` → "dataset does not exist" — the dataset is invisible to C.
 
-This is the `matrix.sh` "poison the image set" crash class. That is why the
-`interop-ox2z` row is a **SKIP by default**; `--dangerous-ox2z` (`LC_OX2Z=1`)
-opts in with `timeout`-bounding + the dmesg guard + image poisoning, and
-records **WEDGE** / **EXPECTED-FAIL** rows that flip to **PASS** when the gap
-closes. The machine rebooted since the incident (no D-state procs remain as of
-2026-10-30), but the code path is unchanged, so re-running ox2z can wedge the
-kernel again — a reboot is the recovery.
+The direction is **ON by default** in the suite, guards intact:
+`timeout`-bounding + the dmesg guard + image poisoning, with
+**WEDGE** / **EXPECTED-FAIL** rows recorded if the module hangs or C
+cannot see the dataset (both flip to **PASS** — and have, per the
+status change above). Manual (out-of-suite) C imports of oxide pools
+remain hazardous — a WEDGE is reboot-only — so keep those to
+scratch/disposable images. And **never C-import a multi-top pool that
+OX round-tripped** (the z2ox `z2ox-multi-top-c-reimport-wedge` hazard —
+the metaslab panic above).
 
 ## Safety rules (carried from the crash-safe protocol)
 
@@ -530,7 +556,11 @@ kernel again — a reboot is the recovery.
 6. **Do not touch the `l2gbar` control pool** (pre-existing; must stay ONLINE).
 7. **Do not rebuild** the `target/debug/{ofs,opool}` binaries unless required
    (they exist; ~85 MB each).
-8. **Avoid C-importing oxide-built pools** — that is exactly the ox2z wedge.
+8. **Manual (out-of-suite) C imports of oxide pools are hazardous** — an ox2z
+   WEDGE is reboot-only. The suite's ox2z bar is bounded + guarded and runs
+   by default; manual C imports belong on scratch/disposable images. And
+   **never C-import a multi-top pool that OX round-tripped** (the z2ox
+   `z2ox-multi-top-c-reimport-wedge` hazard).
 
 ## How to add a new op (the 3-place rule)
 

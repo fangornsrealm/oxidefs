@@ -6,8 +6,11 @@ use super::*;
 impl Spa {
     /// Add a new top-level vdev to the pool (C `spa_vdev_add` →
     /// `vdev_create`): a single disk/file leaf, or a mirror of several, becomes
-    /// a **new child of the root** (a new vdev top). The pool's config is
-    /// regenerated to carry the new top, the new leaves' labels are
+    /// a **new child of the root** (a new vdev top). A single device
+    /// (`zpool add` with no grouping keyword) becomes its own top; two or more
+    /// (`mirror`, or the MVP's keyword-less multi-device form) become one
+    /// mirror top. For a RAID-Z top use [`Self::vdev_add_raidz`]. The pool's
+    /// config is regenerated to carry the new top, the new leaves' labels are
     /// initialized, and the identity (the config + the uberblock with the
     /// **recomputed** `ub_guid_sum`) is committed to every leaf by the
     /// following sync.
@@ -45,11 +48,48 @@ impl Spa {
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
     ) -> OxideResult<()> {
+        self.vdev_add_impl(leaves, 0, time)
+    }
+
+    /// Add a new **RAID-Z** top to the pool (C `zpool add pool raidz[N]…`):
+    /// the leaves become one `raidz` composite with `nparity` parity columns
+    /// (`1..=3`) followed by the data columns. The same config-only / identity
+    /// contract as [`Self::vdev_add`] applies (the top is non-allocating, W1).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `nparity` outside `1..=3`, or fewer
+    ///   than `nparity + 1` leaves (C `vdev_raidz_open`'s `EINVAL`);
+    /// - [`Self::vdev_add`]'s errors.
+    pub fn vdev_add_raidz(
+        &mut self,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        nparity: u8,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if nparity == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        self.vdev_add_impl(leaves, nparity, time)
+    }
+
+    fn vdev_add_impl(
+        &mut self,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        nparity: u8,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
+        }
+        if nparity > 0 {
+            let max = crate::vdev::raidz_math::VDEV_RAIDZ_MAXPARITY as u8;
+            if nparity < 1 || nparity > max || leaves.len() < nparity as usize + 1 {
+                return Err(Error::InvalidArgument);
+            }
         }
         for (_, kind, _, _) in &leaves {
             if !matches!(kind, VdevKind::Disk | VdevKind::File) {
@@ -95,7 +135,38 @@ impl Spa {
         let mut new_devices: Vec<Option<Arc<dyn BlockIo>>> = Vec::new();
         let mut new_psizes: Vec<u64> = Vec::new();
 
-        if leaves.len() == 1 {
+        if nparity > 0 {
+            // A RAID-Z top (C `zpool add pool raidz[N]…`): `root → raidz → legs`.
+            // The first `nparity` legs are the parity columns, the rest data
+            // (the legs keep the user's config order; the executor maps window
+            // `0..nparity` → parity, `nparity..` → data) — the same shape the
+            // create path builds in [`Self::create_raidz`].
+            let mut raidz =
+                crate::vdev::raidz::raidz_new(None, guid_from_seed(&self.name, top_index as u64))?;
+            raidz.nparity = nparity;
+            raidz.top = Some(top_id); // the raidz is its own top
+            raidz.parent = Some(root_id);
+            // oxide's MVP add is **config-only** (no metaslabs / space maps,
+            // W1): mark the top non-allocating so the re-emit is faithful and
+            // C's `vdev_metaslab_init` skips it (vdev.c:1632).
+            raidz.noalloc = true;
+            new_vdevs.push(raidz);
+            new_devices.push(None);
+            new_psizes.push(0);
+            for (path, kind, dev, psize) in &leaves {
+                let index = top_index + new_vdevs.len();
+                let mut leaf = new_leaf(*kind, path, guid_from_seed(path, index as u64))?;
+                leaf.top = Some(top_id);
+                leaf.parent = Some(top_id);
+                new_vdevs.push(leaf);
+                new_devices.push(Some(Arc::clone(dev)));
+                new_psizes.push(*psize);
+            }
+            let children = (top_index + 1..top_index + new_vdevs.len())
+                .map(|i| NonZeroU64::try_from(i as u64 + 1).expect("vdev id fits"))
+                .collect();
+            new_vdevs[0].children = children;
+        } else if leaves.len() == 1 {
             let (path, kind, dev, psize) = &leaves[0];
             let mut leaf = new_leaf(*kind, path, guid_from_seed(path, top_index as u64))?;
             // Single-disk add: the leaf is its own vdev top (C `vd == vdev_top`).

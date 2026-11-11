@@ -32,7 +32,7 @@
 #   --prop` is accepted by the CLI but ignored by the engine), so an OX
 #   pool is always at the default — its absence of F IS the documented
 #   support boundary. The default-feature ox2z interop is covered by
-#   lifecycle_run.sh (interop-ox2z, --dangerous-ox2z).
+#   lifecycle_run.sh (interop-ox2z — on by default, bounded + dmesg-guarded).
 #
 # Feature verdicts (recorded per row in results/feature_summary.tsv):
 #   PASS            OX imported + read the exact C bytes (drop-in green).

@@ -14,12 +14,12 @@
 #                         OxideFS reads the same content back, exports,
 #                         and C re-imports + reads it (the L3x bar)
 #   interop-ox2z-<vdev>   the oxide-built pool is imported by C —
-#                         DEFAULT OFF: a kernel-wedge hazard (live
-#                         evidence in README.md). --dangerous-ox2z opts
-#                         in: bounded, dmesg-guarded, image-poisoning.
+#                         ON by default: bounded, dmesg-guarded,
+#                         image-poisoning on wedge (the K8a closure bar;
+#                         live evidence in README.md).
 #
 # Usage:
-#   lifecycle_run.sh [--vdev=NAME|all] [--dangerous-ox2z] [--cell=NAME]
+#   lifecycle_run.sh [--vdev=NAME|all] [--cell=NAME]
 #
 # Exit: 0 all PASS/SKIP/EXPECTED-FAIL; 1 on any FAIL.
 set -u
@@ -37,12 +37,10 @@ mkdir -p "$RESULTS"
 
 # ── arguments ────────────────────────────────────────────────────────────
 VDEV_FILTER="all"
-DANGEROUS_OX2Z=0
 CELL_FILTER=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --vdev=*)   VDEV_FILTER="${1#--vdev=}" ;;
-        --dangerous-ox2z) DANGEROUS_OX2Z=1 ;;
         --cell=*)   CELL_FILTER="${1#--cell=}" ;;
         *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -174,6 +172,22 @@ lc_interop_z2ox() {
 
     # THE BAR: C re-imports the pool after oxide touched it, sees the same
     # tree, reads the same bytes (l3x_clone_destroy.sh protocol).
+    # Multi-top hazard (live evidence 2026-11-11, dmesg): C's re-import of
+    # the multi-top pool after the OX import→export round-trip PANICS in
+    # metaslab_activate ("adding segment (offset=1d000 ...) overlapping
+    # with existing one") and wedges the zfs module until reboot — an
+    # in-run attempt is NOT safe (every C cell after it dies). The OX-side
+    # round-trip above (import + read + export) is green; the defect is
+    # the free-space state C then sees (root cause open — OX export
+    # round-trip prime suspect; a C-only add/export/re-import control is
+    # the discriminating experiment). Recorded as gap
+    # z2ox-multi-top-c-reimport-wedge; flips to PASS when the round-trip
+    # leaves C-acceptable state.
+    if lc_z2ox_multi_top; then
+        printf '  GAP   z2ox: C re-import of the multi-top pool after the OX import→export round-trip panics C (metaslab segment overlap, dmesg 2026-11-11) and wedges the zfs module (reboot clears). The image set is C-poisoned; the OX-side round-trip is green.\n'
+        printf '%s\n' "z2ox-multi-top-c-reimport-wedge" >> "$RESULTS_DIR/gaps_${CELL:-unknown}.txt"
+        return 20
+    fi
     lc_run_c 60 "zpool import" zpool import "$POOL" -d "$CELL_DIR"
     assert_rc 0 "$RC" "z2ox: C re-import after oxide import/export"
     lc_run_c 20 "zfs list -r -t all" zfs list -H -r -t all -o name "$POOL"
@@ -208,17 +222,13 @@ lc_interop_z2ox() {
     assert_rc 0 "$RC" "z2ox: teardown zpool destroy"
 }
 
-# ox2z DEFAULT: documented hazard, NOT executed (README.md, live
-# evidence 2026-10-30).
-lc_interop_ox2z_default() {
+# ox2z (ON by default): bounded + guarded + poisoned on wedge. The
+# direction has historical kernel-wedge evidence (K8a, 2026-10-30); the
+# K8a closure bar is now green (live evidence in README.md, incl.
+# multi-top 2026-11-11), so it runs as the default interop bar.
+lc_interop_ox2z() {
     printf '  --- interop ox2z (oxide-built → C import) ---\n'
-    printf '  SKIP  ox2z interop is a C-kernel wedge hazard (live evidence: `zpool import` of the oxide-built pool wedged in `dmu_objset_find`, D-state; the earlier probe variant imported ONLINE but the dataset was invisible — K8a). Opt in explicitly: --dangerous-ox2z\n'
-}
-
-# ox2z DANGEROUS: bounded + guarded + poisoned on wedge.
-lc_interop_ox2z_dangerous() {
-    printf '  --- interop ox2z DANGEROUS (oxide-built → C import) ---\n'
-    printf '  WARN  this direction has live kernel-wedge evidence — proceeding (--dangerous-ox2z)\n'
+    printf '  NOTE  historical kernel-wedge evidence in this direction (K8a) — running bounded + dmesg-guarded\n'
     local guard rc=0
     lc_run_c 20 "zpool import (ox2z)" zpool import "$POOL" -d "$CELL_DIR" || rc=$?
     if [ "$rc" -ge 2 ]; then
@@ -341,18 +351,14 @@ run_cell() {
         if [ "$builder" = zfs ]; then
             lc_interop_z2ox
         else
-            if [ "$DANGEROUS_OX2Z" = 1 ]; then
-                lc_interop_ox2z_dangerous
-                local i2z=$?
-                case "$i2z" in
-                    0|12) : ;;                        # PASS / K8a-closure PASS
-                    10) exit 10 ;;                    # WEDGE
-                    11) exit 11 ;;                    # EXPECTED-FAIL
-                    *) exit 1 ;;
-                esac
-            else
-                lc_interop_ox2z_default
-            fi
+            lc_interop_ox2z
+            local i2z=$?
+            case "$i2z" in
+                0|12) : ;;                            # PASS / K8a-closure PASS
+                10) exit 10 ;;                        # WEDGE
+                11) exit 11 ;;                        # EXPECTED-FAIL
+                *) exit 1 ;;
+            esac
         fi
     )
     rc=$?
@@ -360,14 +366,21 @@ run_cell() {
     # Teardown (leaves artifacts on FAIL for forensics). The destroy is
     # timeout-bounded (a wedged module must not hang the harness either).
     if [ "$builder" = zfs ]; then
-        # C refuses to destroy an exported pool (the z2ox GAP/FAIL paths
-        # leave it C-exported on the images) — import it first, then
-        # destroy (safety rule 4). A destroyed/no-pool import is a
-        # harmless no-op (|| true).
-        if ! "${SUDO[@]}" zpool list "$POOL" >/dev/null 2>&1; then
-            "${SUDO[@]}" timeout 60 zpool import "$POOL" -d "$CELL_DIR" >/dev/null 2>&1 || true
+        # Multi-top z2ox hazard (see lc_interop_z2ox): the round-tripped
+        # image set is C-poisoned (a C re-import of it PANICS) — skip the
+        # C teardown for that cell (artifacts kept for forensics).
+        if grep -qs 'z2ox-multi-top-c-reimport-wedge' "$RESULTS/gaps_$CELL.txt"; then
+            printf '  (C teardown skipped: the image set is C-poisoned by the z2ox multi-top wedge hazard)\n'
+        else
+            # C refuses to destroy an exported pool (the z2ox GAP/FAIL
+            # paths leave it C-exported on the images) — import it first,
+            # then destroy (safety rule 4). A destroyed/no-pool import is
+            # a harmless no-op (|| true).
+            if ! "${SUDO[@]}" zpool list "$POOL" >/dev/null 2>&1; then
+                "${SUDO[@]}" timeout 60 zpool import "$POOL" -d "$CELL_DIR" >/dev/null 2>&1 || true
+            fi
+            "${SUDO[@]}" timeout 60 zpool destroy "$POOL" 2>/dev/null || true
         fi
-        "${SUDO[@]}" timeout 60 zpool destroy "$POOL" 2>/dev/null || true
     fi
     if [ "$rc" -ne 0 ]; then
         printf '  (artifacts left for forensics: %s)\n' "$CELL_DIR"
@@ -399,9 +412,6 @@ run_cell() {
     # is already a FAIL above).
     if [ "$builder" = zfs ] && [ "$rc" -eq 0 ]; then
         lc_record "$CELL" "interop-z2ox" "PASS"
-    fi
-    if [ "$builder" = oxide ] && [ "$DANGEROUS_OX2Z" != 1 ] && [ "$rc" -eq 0 ]; then
-        lc_record "$CELL" "interop-ox2z" "SKIP"
     fi
     # 11/12: the lifecycle PASSed (the ox2z row carries the interop
     # status). 20: same for z2ox (the gap row carries the detail).

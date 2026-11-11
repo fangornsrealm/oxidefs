@@ -505,19 +505,11 @@ lc_op_scrub_rebuild() {
         lc_run_c 20 "zpool status (2nd)" zpool status "$POOL"
         assert_contains "second scrub repaired 0B (clean)" "repaired 0B" "$(printf '%s\n' "$OUT" | grep -m1 'scan:' || true)"
     else
-        if [ "${LC_VDEV#raidz}" != "$LC_VDEV" ]; then
-            # GAP (live probe 2026-10-30, README.md): on a raidz pool the
-            # corrupted leg data block is neither detected NOR repaired —
-            # `opool scrub -w` returns rc=0 + "No known data errors", the
-            # leg region keeps the corrupted bytes, and the data read-back
-            # md5 MISMATCHES. Contrast mirror: repair is green (p07).
-            # Recorded as a gap (NOT a hard FAIL): the zfs side runs this
-            # op green, the oxide side documents the defect. The cell is
-            # compromised — the driver loop skips the remaining ops
-            # (add/fingerprint/umount/export) against the unreliable pool.
-            lc_gap_set "oxide-raidz-scrub-no-repair"
-            return 0
-        fi
+        # Mirror and raidz share this path: the earlier raidz
+        # scrub-repair gap (oxide-raidz-scrub-no-repair, live probe
+        # 2026-10-30) was closed by 8b85748f (per-top dispatch +
+        # combrec self-heal; the 3 raidz scrub unit tests are green),
+        # so the same assertions apply to both redundant layouts.
         lc_opool scrub "$POOL" -w
         assert_rc 0 "$RC" "opool scrub -w (repair)"
         # The repair is durable in the backing file: the corrupted region
@@ -567,7 +559,7 @@ lc_op_add_same_layout_vdev() {
     local kw
     case "$LC_VDEV" in
         mirror) kw=mirror ;;
-        raidz*) kw="$LC_VDEV" ;;   # zfs: raidz1|2|3; oxide: the `raidz` led spec
+        raidz*) kw="$LC_VDEV" ;;   # both backends: raidz1|2|3 (parity matches the cell)
     esac
     if [ "$BACKEND" = zfs ]; then
         lc_run_c 60 "zpool add" zpool add "$POOL" "$kw" "${legs[@]}"
@@ -579,7 +571,7 @@ lc_op_add_same_layout_vdev() {
         if [ "$LC_VDEV" = mirror ]; then
             lc_opool add "$POOL" mirror "${legs[@]}"
         else
-            lc_opool add "$POOL" raidz "${legs[@]}"
+            lc_opool add "$POOL" "$kw" "${legs[@]}"
         fi
         assert_rc 0 "$RC" "opool add $POOL ($LC_VDEV layout)"
         lc_opool status "$POOL"

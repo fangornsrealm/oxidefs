@@ -853,14 +853,20 @@ impl SpaPool {
     }
 
     /// Add a new top-level vdev to the pool (C `zpool add` →
-    /// [`Spa::vdev_add`]).
+    /// [`Spa::vdev_add`] / [`Spa::vdev_add_raidz`]).
+    ///
+    /// `nparity` selects the top layout: `0` is the single/mirror surface (one
+    /// device → a single-disk top, two or more → one mirror top); `1..=3` is
+    /// a RAID-Z top with that many parity columns (C `zpool add pool
+    /// raidz[N]…`).
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidArgument`] — no devices or a bad device path;
+    /// - [`Error::InvalidArgument`] — no devices, a bad device path, or a
+    ///   RAID-Z spec with too few legs;
     /// - [`Error::AlreadyExists`] — a device is already in the pool;
     /// - [`Error::NoSpaceLeft`] — a device is too small.
-    pub fn add(&mut self, devices: &[PathBuf]) -> OxideResult<()> {
+    pub fn add(&mut self, devices: &[PathBuf], nparity: u8) -> OxideResult<()> {
         if devices.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -872,7 +878,11 @@ impl SpaPool {
             let dev = Arc::from_concrete(Arc::new(io));
             leaves.push((path.display().to_string(), kind, dev, psize));
         }
-        self.spa.vdev_add(leaves, &RealTime)
+        if nparity > 0 {
+            self.spa.vdev_add_raidz(leaves, nparity, &RealTime)
+        } else {
+            self.spa.vdev_add(leaves, &RealTime)
+        }
     }
 
     /// Attach a new leg to a single-leaf top (C `zpool attach` →
@@ -1723,9 +1733,9 @@ mod tests {
         let dev_a = dev_file(&root, "a");
         let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
 
-        // Add a second top-level vdev.
+        // Add a second top-level vdev (a single-disk top).
         let dev_b = dev_file(&root, "b");
-        pool.add(&[dev_b.clone()]).unwrap();
+        pool.add(&[dev_b.clone()], 0).unwrap();
 
         // The status now shows two top vdevs (the original + the new one).
         let status = pool.status();

@@ -429,6 +429,258 @@ pub(super) fn vdev_add_single_and_mirror_updates_config_identity() {
     assert!(imported.dsl().dataset_by_name("tank/data").is_some());
 }
 
+/// K7-4 `opool add raidz`: adding a **RAID-Z** top (not a mirror) — the added
+/// top is a `raidz` composite carrying the requested `nparity`, appears in the
+/// config / status with its parity, its legs carry that top's subtree, and it
+/// survives export → re-import as a RAID-Z top (not a mirror). This is the
+/// `add_same_layout_vdev` op on a raidz cell: previously `opool add raidz`
+/// silently built a mirror top instead.
+#[test]
+pub(super) fn vdev_add_raidz_updates_config_identity() {
+    // A single-disk pool with data (a dataset + a sync).
+    let dev0 = dev_arc(MemDevice::new(PSIZE));
+    let a0 = dev_arc(MemDevice::new(PSIZE));
+    let a1 = dev_arc(MemDevice::new(PSIZE));
+    let a2 = dev_arc(MemDevice::new(PSIZE));
+    let a3 = dev_arc(MemDevice::new(PSIZE));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    assert_eq!(spa.vdevs[0].children.len(), 1, "one top after create");
+
+    // ── Add a RAID-Z2 top (parity 2 over 4 legs) ────────────────────
+    spa.vdev_add_raidz(
+        vec![
+            ("add0".to_string(), VdevKind::Disk, a0.clone(), PSIZE),
+            ("add1".to_string(), VdevKind::Disk, a1.clone(), PSIZE),
+            ("add2".to_string(), VdevKind::Disk, a2.clone(), PSIZE),
+            ("add3".to_string(), VdevKind::Disk, a3.clone(), PSIZE),
+        ],
+        2,
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    // The added top is a RAID-Z composite (index 2: root=0, disk=1, raidz=2),
+    // not a mirror, carrying the requested parity.
+    assert_eq!(spa.vdevs.len(), 7, "root + disk + raidz + 4 legs");
+    assert!(
+        matches!(spa.vdevs[2].kind, VdevKind::Raidz),
+        "the added top is a RAID-Z (not a mirror)"
+    );
+    assert_eq!(spa.vdevs[2].nparity, 2, "the added top carries parity 2");
+    assert_eq!(spa.vdevs[2].children.len(), 4, "the raidz top has 4 legs");
+    assert_eq!(
+        spa.vdevs[2].top,
+        Some(NonZeroU64::try_from(3).unwrap()),
+        "the raidz top is its own top"
+    );
+    assert_eq!(
+        spa.vdevs[2].parent,
+        Some(NonZeroU64::try_from(1).unwrap()),
+        "child of the root"
+    );
+    assert_eq!(
+        spa.vdevs[0].children.len(),
+        2,
+        "two tops after the raidz add"
+    );
+
+    // ── status() shows the raidz top with its parity ────────────────
+    let status = spa.status();
+    let tree = status.get_nvlist("vdev_tree").expect("vdev_tree");
+    let tops = tree.get_nvlist_array("children").expect("tops");
+    assert_eq!(tops.len(), 2, "status shows two tops");
+    let raidz_top = tops
+        .iter()
+        .find(|t| t.get_string("type") == Some("raidz"))
+        .expect("a raidz top");
+    assert_eq!(
+        raidz_top.get_u64("nparity"),
+        Some(2),
+        "the status raidz top carries parity 2"
+    );
+    assert_eq!(
+        raidz_top.get_nvlist_array("children").map(|c| c.len()),
+        Some(4),
+        "the raidz top has 4 legs in the status"
+    );
+
+    // ── The on-disk label of an added leg carries the raidz subtree ──
+    let cfg = vdev_label_read_best_config(a0.as_ref(), PSIZE)
+        .unwrap()
+        .unwrap();
+    let ltree = cfg.get_nvlist("vdev_tree").expect("vdev_tree");
+    assert_eq!(
+        ltree.get_string("type"),
+        Some("raidz"),
+        "the leg's label describes its raidz top"
+    );
+    assert_eq!(
+        ltree.get_u64("nparity"),
+        Some(2),
+        "the label carries parity 2"
+    );
+    assert_eq!(
+        cfg.get_u64("top_guid"),
+        Some(spa.vdevs[2].guid),
+        "top_guid = the raidz top's guid (distinct from the disk top)"
+    );
+
+    // ── Export → re-import: the added top re-imports as a RAID-Z ────
+    spa.export(false, &FixedTime(T0)).unwrap();
+    drop(spa);
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("add0".to_string(), a0, PSIZE),
+            ("add1".to_string(), a1, PSIZE),
+            ("add2".to_string(), a2, PSIZE),
+            ("add3".to_string(), a3, PSIZE),
+        ],
+        entropy(),
+    )
+    .expect("a pool with an added raidz top must re-import (C accepts the same pool)");
+    assert_eq!(
+        imported.vdevs[0].children.len(),
+        2,
+        "two tops after re-import"
+    );
+    assert!(
+        matches!(imported.vdevs[2].kind, VdevKind::Raidz),
+        "re-import: the added top is a RAID-Z (not a mirror)"
+    );
+    assert_eq!(
+        imported.vdevs[2].nparity, 2,
+        "re-import: parity 2 preserved"
+    );
+    assert!(imported.dsl().dataset_by_name("tank/data").is_some());
+}
+
+/// `vdev_add_raidz` validates the RAID-Z geometry (C `vdev_raidz_open`'s
+/// `EINVAL`): parity must be `1..=3` and the top needs at least
+/// `nparity + 1` legs.
+#[test]
+pub(super) fn vdev_add_raidz_rejects_bad_geometry() {
+    let base = dev_arc(MemDevice::new(PSIZE));
+    let mut spa = Spa::create(
+        "t",
+        vec![("b".to_string(), VdevKind::Disk, base, PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    let mk = || {
+        vec![(
+            "x".to_string(),
+            VdevKind::Disk,
+            dev_arc(MemDevice::new(PSIZE)),
+            PSIZE,
+        )]
+    };
+
+    // Parity 1 needs ≥ 2 legs; a single leg is rejected.
+    assert!(matches!(
+        spa.vdev_add_raidz(mk(), 1, &FixedTime(T1)),
+        Err(Error::InvalidArgument)
+    ));
+
+    // Parity 0 is not a RAID-Z (that is the mirror/single surface).
+    assert!(matches!(
+        spa.vdev_add_raidz(
+            vec![
+                (
+                    "x0".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+                (
+                    "x1".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+                (
+                    "x2".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+            ],
+            0,
+            &FixedTime(T1)
+        ),
+        Err(Error::InvalidArgument)
+    ));
+
+    // Parity 2 needs ≥ 3 legs; 2 legs is rejected.
+    assert!(matches!(
+        spa.vdev_add_raidz(
+            vec![
+                (
+                    "x0".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+                (
+                    "x1".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+            ],
+            2,
+            &FixedTime(T1)
+        ),
+        Err(Error::InvalidArgument)
+    ));
+
+    // Parity 4 exceeds `VDEV_RAIDZ_MAXPARITY` (3).
+    assert!(matches!(
+        spa.vdev_add_raidz(
+            vec![
+                (
+                    "x0".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+                (
+                    "x1".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+                (
+                    "x2".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+                (
+                    "x3".to_string(),
+                    VdevKind::Disk,
+                    dev_arc(MemDevice::new(PSIZE)),
+                    PSIZE
+                ),
+            ],
+            4,
+            &FixedTime(T1)
+        ),
+        Err(Error::InvalidArgument)
+    ));
+}
+
 #[test]
 pub(super) fn vdev_add_refuses_in_use_and_duplicate() {
     let dev0 = dev_arc(MemDevice::new(PSIZE));

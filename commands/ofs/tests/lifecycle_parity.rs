@@ -26,12 +26,11 @@
 //!   - no `chmod` / `utime` verbs — `change_permissions` /
 //!     `change_timestamps` are exercised + asserted on the zfs side in
 //!     the shell suite; recorded here.
-//!   - raidz scrub neither detects NOR repairs a corrupted leg data
-//!     block (`opool scrub -w` rc 0, "No known data errors") — mirror
-//!     repair IS green (p07). The cell records the gap and stops
-//!     (compromised pool state).
-//!   - `opool add` on a raidz pool returns rc 0 but the pool is then
-//!     unopenable — recorded the same way. (Mirror add is green, p08.)
+//!   - raidz scrub repair + `opool add` on raidz were the 2026-10-30
+//!     gaps; both are RESOLVED (8b85748f per-top scrub dispatch + combrec
+//!     self-heal; 7443f9a5 per-top executor routing) — the same green
+//!     bars as mirror apply below, so a regression FAILs (it no longer
+//!     records a gap and continues).
 //!   - `ofs destroy <clone>` removes a pre-snapshot file from the LIVE
 //!     dataset (the clone only shared blocks via the snapshot; the
 //!     destroy must not touch the origin). After `snapshot → clone →
@@ -42,21 +41,13 @@
 //!     this (p07's green bar has no snapshot/clone). Recorded + the
 //!     cell's read-back asserts are skipped.
 //!   - `opool import` (the z2ox interop, shell suite only) of a pool with
-//!     **multiple top-level vdevs** (a C `zpool add` pool) fails with
-//!     `data corrupt or checksum mismatch`: the Rust import rebuilds the
-//!     vdev tree from ONE leg's label (C's label holds only that leg's
-//!     own top — `spa_config_generate`: `vd = vd->vdev_top`), so the
-//!     rebuilt guid-sum can never match a multi-top pool's on-disk
-//!     `ub_guid_sum` (which covers ALL tops). C's userland merges every
-//!     leg's top into a synthesized root before the kernel import
-//!     (`zutil_import.c:get_configs`); the Rust import
-//!     (`crates/oxidefs-zfs/src/spa/import.rs:import_opts` reads
-//!     `leaves[0]` only) has no such merge. The C side imports + reads
-//!     the same images green, and the arithmetic was verified exactly
-//!     (live evidence 2026-10-30, `tests/parity/lifecycle/README.md`).
-//!     Recorded there as gap `oxide-import-multi-top-vdevs`; the `interop-
-//!     z2ox` row is GAP (not FAIL) and flips to PASS when the Rust import
-//!     does the multi-top merge.
+//!     **multiple top-level vdevs** (a C `zpool add` pool) was the
+//!     `oxide-import-multi-top-vdevs` gap (2026-10-30); it is RESOLVED —
+//!     the K7-4 per-top build (7443f9a5) imports + reads the C-built
+//!     multi-top pools. The OPEN hazard is now the z2ox *C re-import*
+//!     after the OX import→export round-trip (metaslab segment overlap
+//!     panic, live evidence 2026-11-11) — recorded in the shell suite as
+//!     gap `z2ox-multi-top-c-reimport-wedge`.
 //!
 //! Teardown is dropping the tempdir (`rm -rf` of OFS_ROOT + leg images):
 //! NEVER `opool destroy` on formatted SPA datasets (metaslab-reclaim
@@ -542,8 +533,9 @@ fn assert_final_state(root: &Path, pool: &str, fx: &Fixture) {
 }
 
 /// The per-type tail for the redundant layouts: export → corrupt a leg →
-/// re-import → scrub (assert the repair, or record the raidz gap) → add
-/// the same-layout vdev (assert the topology, or record the raidz gap).
+/// re-import → scrub (assert the repair — 8b85748f closed the raidz gap) →
+/// add the same-layout vdev (assert the topology — 7443f9a5 closed the
+/// raidz add gap).
 fn redundant_tail(
     vdev: &str,
     pool: &str,
@@ -602,62 +594,37 @@ fn redundant_tail(
         "opool import after corruption",
     );
 
-    // scrub_rebuild
+    // scrub_rebuild (the 2026-10-30 raidz scrub-repair gap was closed
+    // by 8b85748f — the same bar as mirror: the corrupted leg block is
+    // repaired; a regression here must FAIL, not record a gap)
     ok(&run(&opool, root, &["scrub", pool, "-w"]), "opool scrub -w");
     let repaired = region_hex(&leg, off, len) == hex(&fx.scrub_ref[..len]);
-    if !repaired {
-        if is_mirror {
-            panic!(
-                "mirror scrub did NOT repair the corrupted leg block \
-                 (offset {off}, {len} B) — p07 is the green bar; this is a regression"
-            );
-        }
-        // EXPECTED GAP (live probe 2026-10-30, README.md): oxide raidz
-        // scrub neither detects nor repairs — rc 0 + "No known data
-        // errors", the leg region stays corrupted, the read-back md5
-        // mismatches. The cell is compromised (the add defect follows) —
-        // record the gap and stop (this branch flips to the green path
-        // when the defect is fixed).
-        eprintln!(
-            "  GAP   oxide-raidz-scrub-no-repair: scrub rc=0 but the \
-             corrupted leg block was not repaired; cell compromised, \
-             remaining steps skipped"
-        );
-        return;
-    }
+    assert!(
+        repaired,
+        "{vdev} scrub did NOT repair the corrupted leg block \
+         (offset {off}, {len} B) — the p07/8b85748f green bar; this is a regression"
+    );
     read_and_eq(root, &fx.ds, "zz_scrub.bin", &fx.scrub_ref);
     ok(
         &run(&opool, root, &["scrub", pool, "-w"]),
         "second scrub -w (clean)",
     );
 
-    // add_same_layout_vdev
-    let kw = if is_mirror { "mirror" } else { "raidz" };
+    // add_same_layout_vdev (the added top's parity matches the cell's — the
+    // C side adds `raidzN`, so oxide must add the same layout, 7443f9a5 bar)
+    let kw = if is_mirror { "mirror" } else { vdev };
     let mut args: Vec<String> = vec!["add".into(), pool.into(), kw.into()];
     args.extend(add_legs.iter().map(|p| p.to_string_lossy().into_owned()));
     let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     ok(&run(&opool, root, &a), &format!("opool add {kw}"));
     let st = run(&opool, root, &["status", pool]);
-    if st.status.code() != Some(0) {
-        if is_mirror {
-            panic!(
-                "status after `opool add` failed on a MIRROR pool (p08 is \
-                 the green bar): stderr: {}",
-                String::from_utf8_lossy(&st.stderr)
-            );
-        }
-        // EXPECTED GAP (live probe 2026-10-30, README.md): `opool add`
-        // on raidz returns rc 0 but the pool is then unopenable (the
-        // MVP `vdev_add` always builds a mirror top; the raidz path
-        // corrupts the re-imported identity). Record + stop (flips to
-        // the green path when the defect is fixed).
-        eprintln!(
-            "  GAP   oxide-raidz-add-loses-pool: `opool add` rc=0 but \
-             `opool status` → {}; cell compromised, remaining steps skipped",
-            String::from_utf8_lossy(&st.stderr)
-        );
-        return;
-    }
+    assert_eq!(
+        st.status.code(),
+        Some(0),
+        "status after `opool add` failed on a {vdev} pool \
+         (7443f9a5 is the green bar): stderr: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
     let st = String::from_utf8_lossy(&st.stdout).into_owned();
     let top = if is_mirror { "mirror" } else { "raidz" };
     let tops = st

@@ -212,7 +212,16 @@ pub(super) fn build_node(
         Error::Corrupt
     })?;
     let top_guid = node.get_u64("top_guid");
-    let path = node.get_string("path").unwrap_or("");
+    let path = node.get_string("path").unwrap_or("").to_string();
+    // Composite vdevs carry **no** `path` in C (`vdev_path` is a leaf
+    // property); a node without the key must not become `Some("")` — an
+    // empty-string path re-emits as `path: ""` and the `zpool status`
+    // name logic renders a blank top (it shows the path over the type).
+    let composite_path = if path.is_empty() {
+        None
+    } else {
+        Some(path.as_str())
+    };
 
     let is_leaf = matches!(
         kind,
@@ -225,13 +234,13 @@ pub(super) fn build_node(
     let mut vd = match kind {
         VdevKind::Root => Vdev::new_root()?,
         VdevKind::Mirror => Vdev::new_mirror()?,
-        VdevKind::Disk => Vdev::new_disk(path, guid)?,
-        VdevKind::File => Vdev::new_file(path, guid)?,
+        VdevKind::Disk => Vdev::new_disk(path.as_str(), guid)?,
+        VdevKind::File => Vdev::new_file(path.as_str(), guid)?,
         VdevKind::Missing => crate::vdev::missing::missing_new(guid)?,
         VdevKind::Hole => crate::vdev::missing::hole_new(guid)?,
-        VdevKind::Raidz => crate::vdev::raidz::raidz_new(Some(path), guid)?,
-        VdevKind::Draid => crate::vdev::draid::draid_new(Some(path), guid)?,
-        VdevKind::Dspare => crate::vdev::draid::draid_spare_new(Some(path), guid)?,
+        VdevKind::Raidz => crate::vdev::raidz::raidz_new(composite_path, guid)?,
+        VdevKind::Draid => crate::vdev::draid::draid_new(composite_path, guid)?,
+        VdevKind::Dspare => crate::vdev::draid::draid_spare_new(composite_path, guid)?,
         VdevKind::Spare => crate::vdev::refused::refused_new(kind, guid)?,
         VdevKind::Log => crate::vdev::refused::refused_new(kind, guid)?,
         VdevKind::L2cache => crate::vdev::refused::refused_new(kind, guid)?,
