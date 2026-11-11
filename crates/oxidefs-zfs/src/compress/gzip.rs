@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! gzip codec (pure-Rust port of `module/zfs/gzip.c`, rule #10).
 
-use alloc::vec;
 use super::*;
+use alloc::vec;
 
 //
 // A self-contained zlib (RFC-1950) wrapper over an in-crate DEFLATE
@@ -81,21 +81,26 @@ pub fn gzip_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, GzipErro
     }
     let cmf = block[0] as u32;
     let flg = block[1] as u32;
-    // RFC-1950: CM must be 8 (DEFLATE); window size ≤ 32 KiB; the 2-byte
-    // header's checksum `(CMF * 256 + FLG) % 31` must be 0.
-    if cmf & 0x0F != 8 || (cmf >> 4) > 8 || ((cmf << 8) + flg) % 31 != 0 {
+    // RFC-1950 / C `zlib` header gates (inflate.c `HEAD`): CM must be 8
+    // (DEFLATE); the window is `CINFO + 8` bits and must be `<= 15` (i.e.
+    // CINFO `<= 7`, 32 KiB max — C rejects CINFO `== 8`); and the
+    // 2-byte header's checksum `(CMF * 256 + FLG) % 31` must be 0.
+    if cmf & 0x0F != 8 || (cmf >> 4) > 7 || ((cmf << 8) + flg) % 31 != 0 {
         return Err(GzipError::Corrupt);
     }
-    // Preset dictionaries (FDICT, bit 6) are not supported (zlib rejects
-    // them too).
-    if flg & 0x40 != 0 {
-        return Err(GzipError::Corrupt);
-    }
-    // Skip the optional 2-byte header CRC (FHCRC, bit 5).
-    let mut pos = 2usize;
+    // Preset-dictionary flag (FLG bit 5, `0x20`): C `zlib` routes these
+    // to the dictionary path — inflate.c `HEAD` checks `hold & 0x200`
+    // *after* `DROPBITS(4)`, i.e. bit 5 of FLG — and returns
+    // `Z_NEED_DICT`; OpenZFS never supplies a dictionary, so this is a
+    // hard error (rule #10: recognized-and-rejected). The high bits
+    // `0x40`/`0x80` are FCHECK filler / reserved — C `zlib` ignores them
+    // and its own standard headers set them (`78 9C` default, `78 DA`
+    // level 9): they must NOT be treated as flags (treating `0x40` as a
+    // flag is exactly what refused every `compression=gzip-9` block).
     if flg & 0x20 != 0 {
-        pos += 2;
+        return Err(GzipError::Corrupt);
     }
+    let pos = 2usize;
 
     // Expansion cap (allocation / DoS guard). A *valid* DEFLATE stream of P
     // bytes expands to at most 1032*P bytes: the worst case is a

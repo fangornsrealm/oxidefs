@@ -108,6 +108,8 @@ FEATURES=(
     "compression=zle"
     "compression=lzjb"
     "compression=gzip-1"
+    "compression=gzip-7"
+    "compression=gzip-8"
     "compression=gzip-9"
     "encryption=aes-128-ccm"
     "encryption=aes-256-ccm"
@@ -115,14 +117,19 @@ FEATURES=(
 )
 
 # The OX support map (the expected bar per feature). PARITY = OX must import
-# + read the exact C bytes (a supported feature — OX implements the
-# checksum table and models off/lz4 compression); REFUSAL = OX must refuse
-# cleanly (an unmodeled feature — encryption, zle/lzjb/gzip compression).
+# + read the exact C bytes (a supported feature — OX implements the checksum
+# table and the off/lz4/zle/lzjb/gzip-N compression decoders); REFUSAL = OX
+# must refuse cleanly (an unmodeled feature — encryption, and the zstd
+# decoder behind the opt-in `zstd` feature, off by default).
 ox_expect() { # <kind> <value> → PARITY | REFUSAL
     case "$1=$2" in
         checksum=fletcher2|checksum=sha256|checksum=sha512|checksum=skein|\
         checksum=edonr|checksum=blake3|checksum=noparity) printf 'PARITY' ;;
-        compression=lz4)                                  printf 'PARITY' ;;
+        compression=lz4|compression=zle|compression=lzjb|\
+        compression=gzip-1|compression=gzip-2|compression=gzip-3|\
+        compression=gzip-4|compression=gzip-5|compression=gzip-6|\
+        compression=gzip-7|compression=gzip-8|compression=gzip-9)
+                                                          printf 'PARITY' ;;
         *)                                                 printf 'REFUSAL' ;;
     esac
 }

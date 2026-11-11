@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! gzip tests.
 
+use super::common::hex;
 use super::*;
 use alloc::vec;
-use super::common::hex;
 
 // Reference vectors: outputs of C zlib (OpenZFS's `compress2`), decoded
 // here — pinning the DEFLATE decoder against a reference implementation.
@@ -65,8 +65,10 @@ fn gzip_matches_c_oracle() {
         }
     }
 
-    let text = core::str::from_utf8(include_bytes!("../../../../../tests/oracle/golden/gzip.txt"))
-        .expect("gzip golden is UTF-8");
+    let text = core::str::from_utf8(include_bytes!(
+        "../../../../../tests/oracle/golden/gzip.txt"
+    ))
+    .expect("gzip golden is UTF-8");
     let mut vectors = 0;
     for line in text.lines() {
         if line.is_empty() {
@@ -149,23 +151,42 @@ fn gzip_rejects_bad_fcheck() {
 
 #[test]
 fn gzip_rejects_fdict() {
-    // FDICT (FLG bit 6) set: a preset-dictionary stream, which is
-    // unsupported. FLG = 0x40 | 0x1E, and (0x78 << 8 | 0x5E) % 31 == 0,
-    // so the header checksum passes and the FDICT bit is what rejects it.
+    // FDICT (FLG bit 1, `0x02`) set: a preset-dictionary stream, which
+    // C `zlib` refuses without `inflateSetDictionary` (`Z_NEED_DICT`) —
+    // OpenZFS never supplies one, so this is a hard error. FLG = 0x5E
+    // carries that bit, and (0x78 << 8 | 0x5E) % 31 == 0, so the header
+    // checksum passes and the FDICT bit is what rejects it.
     let mut block = hex("785e");
     block.extend_from_slice(&hex("cb48cdc9c957c8c0470200eb550d19"));
     assert!(gzip_decompress(&block, 34).is_err());
 }
 
 #[test]
-fn gzip_accepts_fhcrc_header() {
-    // FHCRC (FLG bit 5) set: a 2-byte header CRC follows the zlib header
-    // and is skipped; the stream then decodes normally. Rebuilds the
-    // reference dynamic vector with header `78 20` + a 2-byte CRC.
+fn gzip_accepts_standard_zlib_headers() {
+    // C `zlib`'s standard headers — `78 01` (fast), `78 9C` (default),
+    // `78 DA` (level 9) — differ in the high FLG bits, which are only
+    // FCHECK filler (not flags); the decoder must accept all of them.
+    // The `78 DA` case is the interop regression: C `zlib` level 9
+    // (e.g. `compression=gzip-9`) emits it, and the old decoder read the
+    // `0x40` filler bit as "FDICT" and refused every such block.
+    let data = b"hello hello hello hello hello hello";
+    for flg in [0x01u8, 0x9C, 0xDA] {
+        let mut block = vec![0x78u8, flg];
+        block.extend_from_slice(&hex("cb48cdc9c957c8c0470200eb550d19"));
+        let decoded = gzip_decompress(&block, data.len()).expect("standard header decodes");
+        assert_eq!(decoded, data, "FLG 0x{flg:02X}");
+    }
+}
+
+#[test]
+fn gzip_rejects_fhcrc_crc_bytes() {
+    // A `78 20` header followed by two "header CRC" bytes is not
+    // decodable by C `zlib` either (its inflate has no FHCRC mode — the
+    // `00 00` bytes land in the DEFLATE stream and break the first block
+    // header), so the parity behavior is rejection, not a 2-byte skip.
     let data = b"hello hello hello hello hello hello";
     let block = hex("78200000cb48cdc9c957c8c0470200eb550d19");
-    let decoded = gzip_decompress(&block, data.len()).expect("FHCRC stream decodes");
-    assert_eq!(decoded, data);
+    assert!(gzip_decompress(&block, data.len()).is_err());
 }
 
 #[test]
@@ -272,6 +293,24 @@ fn gzip_level_variants_roundtrip() {
         let decoded = gzip_decompress(&block, data.len()).expect("decodes at any level");
         assert_eq!(decoded, data, "level {level} must round-trip exactly");
     }
+}
+
+#[test]
+fn gzip_decodes_c_zlib_level9_stream() {
+    // A C `zlib` level-9 stream (`compression=gzip-9` interop): header
+    // `78 DA`, a single dynamic-Huffman block. Pins both the header
+    // contract (the `0x40` filler bit must not be read as a flag — the
+    // old decoder refused this exact stream) and the dynamic decode path
+    // against a reference-encoder vector.
+    let unit = b"the quick brown fox jumps over the lazy dog. ";
+    let mut data: Vec<u8> = Vec::with_capacity(1024);
+    for _ in 0..32 {
+        data.extend_from_slice(unit);
+    }
+    data.truncate(1024);
+    let block = hex("78da2bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb8179a38a47158f2a1e368a01b08572e9");
+    let decoded = gzip_decompress(&block, data.len()).expect("C level-9 stream decodes");
+    assert_eq!(decoded, data);
 }
 
 #[test]
