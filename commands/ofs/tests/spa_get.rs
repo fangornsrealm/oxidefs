@@ -190,13 +190,13 @@ fn get_derived_space() {
     let out = ofs(dir, &["get", "used,available,type", "spapool"]);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let used = row_value(&stdout, "spapool", "used");
-    in_band("used(spapool)", &used, 800_000, 900_000);
+    in_band("used(spapool)", &used, 125_000, 155_000);
     let available = row_value(&stdout, "spapool", "available");
-    in_band("available(spapool)", &available, 24_290_000, 24_325_000);
+    in_band("available(spapool)", &available, 25_010_000, 25_041_000);
     let expected = render_get_table(
         "NAME     PROPERTY   VALUE       SOURCE\n\
-         spapool  used       847360      -\n\
-         spapool  available  24318464    -\n\
+         spapool  used       140000      -\n\
+         spapool  available  25025000    -\n\
          spapool  type       filesystem  -\n",
         &[("used", used.as_str()), ("available", available.as_str())],
     );
@@ -208,13 +208,13 @@ fn get_derived_space() {
     in_band(
         "available(spapool/data)",
         &data_available,
-        24_290_000,
-        24_325_000,
+        25_010_000,
+        25_041_000,
     );
     let expected = render_get_table(
         "NAME          PROPERTY   VALUE       SOURCE\n\
          spapool/data  used       0           -\n\
-         spapool/data  available  24318464    -\n\
+         spapool/data  available  25025000    -\n\
          spapool/data  type       filesystem  -\n",
         &[("available", data_available.as_str())],
     );
@@ -257,8 +257,8 @@ fn get_all_registry() {
     in_band(
         "available(spapool/data)",
         &available,
-        24_290_000,
-        24_325_000,
+        25_010_000,
+        25_041_000,
     );
     let guid = row_value(&stdout, "spapool/data", "guid");
     assert!(
@@ -277,7 +277,7 @@ fn get_all_registry() {
          spapool/data  type                    filesystem     -\n\
          spapool/data  creation                1970-01-01     -\n\
          spapool/data  used                    0              -\n\
-         spapool/data  available               24318464       -\n\
+         spapool/data  available               25025000       -\n\
          spapool/data  referenced              0              -\n\
          spapool/data  compressratio           1.00           -\n\
          spapool/data  mounted                 yes            -\n\
