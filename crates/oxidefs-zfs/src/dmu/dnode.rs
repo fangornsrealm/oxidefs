@@ -77,8 +77,9 @@ use oxidefs_kernel::sync::Mutex;
 
 use crate::arc::ArcCache;
 use crate::bptree::Bptree;
-use crate::chksum::ZioChecksum;
+use crate::chksum::{fletcher4_compute, ZioChecksum};
 use crate::compress::{lz4_compress, lz4_stored_size, ZioCompress};
+use crate::crypt::ZIO_DATA_MAC_LEN;
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
@@ -114,6 +115,14 @@ use crate::io::zio::ZioExecutor;
 /// the DVA `asize` and `psize` carry that stored size (C compresses *before*
 /// allocating, `zio_write_compress`), and the block is written LZ4; when the
 /// block cannot reach the 12.5% savings it is stored uncompressed (`OFF`).
+///
+/// `crypt` marks the block for encryption (the dataset key is registered in
+/// the ARC). The stored size then grows by the 16-byte authentication tag
+/// (`ciphertext || mac`), and the block pointer is pre-set with `bp.crypt`
+/// and the *plaintext* checksum (`fletcher4(data)`) **before** the write —
+/// the same pattern the ZIO `encrypted_write` test helper uses — so the
+/// write-time AAD (`bp.auth_buf()`, which binds `blk_prop` + the checksum)
+/// equals the on-disk AAD the read path re-derives from the stored blkptr.
 pub(crate) fn arc_write_replicas(
     zb: Zbookmark,
     lsize: u64,
@@ -121,6 +130,7 @@ pub(crate) fn arc_write_replicas(
     type_: u8,
     level: u8,
     compress: ZioCompress,
+    crypt: bool,
     data: &[u8],
     txg: Txg,
     arc: &ArcCache,
@@ -155,6 +165,13 @@ pub(crate) fn arc_write_replicas(
         },
         _ => (lsize as usize, ZioCompress::Off),
     };
+    // Encryption stores `ciphertext || 16B MAC`: the physical payload (and the
+    // reservation, C compress-then-allocate) grows by the tag.
+    let stored = if crypt {
+        stored + ZIO_DATA_MAC_LEN
+    } else {
+        stored
+    };
     let psize = stored as u64;
     for (i, &(vdev, off_enc)) in replicas.iter().enumerate() {
         let off = off_enc - 1; // decode the offset+1 encoding
@@ -171,6 +188,14 @@ pub(crate) fn arc_write_replicas(
         bp.compress = effective.as_u8();
         bp.type_ = type_;
         bp.level = level;
+        // Encryption: mark the block and pre-set the *plaintext* checksum so
+        // the write-time AAD (`bp.auth_buf()`) matches the on-disk blkptr the
+        // read path derives its AAD from (the checksum transform recomputes
+        // the same fletcher4 over the plaintext, datasets are compress=Off).
+        if crypt {
+            bp.crypt = true;
+            bp.cksum = fletcher4_compute(data);
+        }
         // Klaras requires a non-zero birth on every non-embedded blkptr it
         // reads (`BP_GET_PHYSICAL_BIRTH` asserted `!= 0` in arc.c); a fresh
         // write carries the logical birth (txg) in `blk_birth_word[1]`.

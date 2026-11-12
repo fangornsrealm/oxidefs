@@ -3,6 +3,8 @@
 
 use super::*;
 
+use crate::crypt::{DatasetKey, ZioCrypt};
+
 impl DslPool {
     /// Create a dataset under the pool root (C `zfs_dataset_create` →
     /// `dsl_dataset_create`): `name` is relative to the pool (e.g. `a/b` on
@@ -72,6 +74,62 @@ impl DslPool {
         // creation and a destroy releases it exactly (D03).
         self.charge_creation(parent_dsobj, 0, txg)?;
         Ok(())
+    }
+
+    /// Create an **encrypted** dataset under the pool root (C
+    /// `zfs create -o encryption=<cipher>` → `dsl_dataset_create` + the
+    /// `zio_crypt` key setup): create the dataset as usual, then generate
+    /// a fresh key bundle under the caller's **raw root key** (exactly
+    /// `crypt.key_len()` bytes) and persist it in the hidden `keydata`
+    /// property, with the C-convention `encryption` / `keyformat` /
+    /// `keylocation` properties alongside.
+    ///
+    /// The key bundle (C `zio_crypt_keydata_t`) is what makes the dataset
+    /// re-openable: at every mount the `keydata` is unwrapped under the
+    /// root key and the derived data key registered with the ARC key
+    /// registry — without a registered key the dataset's data blocks are
+    /// unreadable and unwritable. This call only makes the key *durable*;
+    /// it does not touch the ARC (the caller's process is not going to
+    /// mount the dataset in this call).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a non-cipher `crypt` (e.g. `off` /
+    ///   `inherit`) or a root key that is not exactly `crypt.key_len()`
+    ///   bytes;
+    /// - as [`Self::create_dataset`].
+    pub fn create_dataset_crypt(
+        &mut self,
+        name: &str,
+        crypt: ZioCrypt,
+        root_key: &[u8],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let klen = crypt.key_len();
+        if klen == 0 || root_key.len() != klen {
+            return Err(Error::InvalidArgument);
+        }
+        self.create_dataset(name, txg)?;
+        let full_name = format!("{}/{}", self.name, name);
+        let dsobj = self
+            .dataset_by_name(&full_name)
+            .map(|d| d.dsobj)
+            .ok_or(Error::Internal)?;
+        let bundle = DatasetKey::generate(crypt, root_key, self.entropy.as_ref())?;
+        for (prop, value) in [
+            ("encryption", crypt.name().to_string()),
+            ("keyformat", "raw".to_string()),
+            ("keylocation", "prompt".to_string()),
+            ("keydata", bundle.encode_hex()),
+        ] {
+            let value = DslPropValue::Str(value);
+            self.dataset_mut(dsobj)
+                .expect("created above")
+                .props
+                .set(prop, value.clone())?;
+            self.write_prop_zap(dsobj, prop, PropZapSource::Local, Some(value), txg)?;
+        }
+        self.write_dataset(dsobj, txg)
     }
 
     /// Create a dataset on the NEW C-importable layout (K2a Step 2, C

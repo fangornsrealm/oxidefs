@@ -152,13 +152,52 @@ impl ZplMount {
 /// returned [`ZplMount`] must be [`ZplMount::commit`]ed (or dropped, for a
 /// read-only op) so the writes are C-visible.
 ///
+/// An **encrypted** dataset (its `keydata` property set — C `zfs create
+/// -o encryption=...`) cannot be mounted without its root key: use
+/// [`Self::zpl_mount_in_pool_keyed`] with the raw root key.
+///
 /// # Errors
 ///
 /// - [`Error::PoolNotFound`] — the pool is not registered / importable;
 /// - [`Error::DatasetNotFound`] — no such dataset in the pool;
+/// - [`Error::InvalidArgument`] — the dataset is encrypted and no root key
+///   was supplied;
 /// - [`Error::Corrupt`] / the mapped ZIO error — a bad data-objset root or
 ///   a read failure.
 pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMount> {
+    zpl_mount_in_pool_keyed(root, name, txg, None)
+}
+
+/// Mount a C-layout ZPL dataset inside an imported SPA pool with explicit
+/// root-key delivery (the dataset-encryption surface, C `zfs create
+/// -o encryption=<cipher>`): when the dataset persists a key bundle (its
+/// `keydata` property), `root_key` (the **raw** root key, exactly the
+/// cipher's key length) is required — the bundle is unwrapped under it and
+/// the derived data key registered with the dataset's ARC key registry, so
+/// the data blocks decrypt on the read path and encrypt on the write path.
+/// A dataset without a `keydata` property ignores `root_key`.
+///
+/// The key registry is in-memory (per process): every CLI invocation that
+/// touches an encrypted dataset must supply the root key again (the MVP's
+/// delivery is the `OFS_DATASET_KEY` environment variable, a documented
+/// divergence from C's interactive `keylocation=prompt`).
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — the pool is not registered / importable;
+/// - [`Error::DatasetNotFound`] — no such dataset in the pool;
+/// - [`Error::InvalidArgument`] — the dataset is encrypted but no root key
+///   was supplied, or the root key is mis-sized for its cipher;
+/// - [`Error::Corrupt`] — the root key does not verify the wrapped key
+///   data (a bad key), the `keydata` is malformed, or a bad data-objset
+///   root;
+/// - the mapped ZIO error — a read failure.
+pub fn zpl_mount_in_pool_keyed(
+    root: &Path,
+    name: &str,
+    txg: Txg,
+    root_key: Option<&[u8]>,
+) -> OxideResult<ZplMount> {
     // The pool name is the dataset name's first segment (`tank/data/child`
     // → `tank`) — `split_once` on the FIRST slash; a slashless name is
     // treated as its own (registered) pool.
@@ -171,7 +210,29 @@ pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMo
         .map(|d| d.dsobj)
         .ok_or(Error::DatasetNotFound)?;
     let zfs = pool.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
+    // Dataset encryption: the key bundle persisted in the dataset's
+    // `keydata` property (C `zio_crypt_keydata_t`) is unwrapped under the
+    // caller's raw root key, and the derived data key registered with the
+    // ARC key registry — the write path's encryption flag is the
+    // registration's presence, and the read path's key lookup uses it.
+    if let Some(keydata) = dataset_keydata(pool.spa.dsl(), name) {
+        let root_key = root_key.ok_or(Error::InvalidArgument)?;
+        let (crypt, key) =
+            oxidefs_zfs::crypt::DatasetKey::decode_hex(&keydata)?.unlock(root_key)?;
+        zfs.set_dataset_key(crypt, key);
+    }
     Ok(ZplMount::InPool { zfs, pool, dsobj })
+}
+
+/// The dataset's persisted key bundle (its `keydata` property value), when
+/// it is encrypted (`keydata` set to anything other than the `none`
+/// default).
+fn dataset_keydata(dsl: &oxidefs_zfs::DslPool, name: &str) -> Option<String> {
+    let ds = dsl.dataset_by_name(name)?;
+    match ds.props.get("keydata") {
+        Ok(DslPropValue::Str(v)) if v != "none" => Some(v),
+        _ => None,
+    }
 }
 
 /// The [`SpaceSink`] for the ZPL dataset `name` under `root` (K5
@@ -179,7 +240,11 @@ pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMo
 /// dsobj. `None` when the dataset has no pool record (standalone datasets,
 /// or a pool that is not registered) — the ZPL data plane then accounts
 /// nothing beyond its own vdev.
-pub(super) fn zpl_space_sink(root: &Path, name: &str, txg: Txg) -> Option<KernelArc<dyn SpaceSink>> {
+pub(super) fn zpl_space_sink(
+    root: &Path,
+    name: &str,
+    txg: Txg,
+) -> Option<KernelArc<dyn SpaceSink>> {
     // The pool name is the dataset name's first segment (`tank/data/child`
     // → `tank`) — `split_once` on the FIRST slash; a slashless dataset
     // name is its own (unregistered) pool.

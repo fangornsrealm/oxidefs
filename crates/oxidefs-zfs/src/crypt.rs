@@ -50,6 +50,7 @@
 
 use core::fmt;
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -260,6 +261,26 @@ impl ZioCrypt {
         }
     }
 
+    /// Construct from the OpenZFS name (`zio_crypt_table[...].ci_name`).
+    ///
+    /// `None` for anything outside the option surface (including the
+    /// `functions` sentinel).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "inherit" => ZioCrypt::Inherit,
+            "on" => ZioCrypt::On,
+            "off" => ZioCrypt::Off,
+            "aes-128-ccm" => ZioCrypt::Aes128Ccm,
+            "aes-192-ccm" => ZioCrypt::Aes192Ccm,
+            "aes-256-ccm" => ZioCrypt::Aes256Ccm,
+            "aes-128-gcm" => ZioCrypt::Aes128Gcm,
+            "aes-192-gcm" => ZioCrypt::Aes192Gcm,
+            "aes-256-gcm" => ZioCrypt::Aes256Gcm,
+            _ => return None,
+        })
+    }
+
     /// The OpenZFS name for this encryption option
     /// (`zio_crypt_table[...].ci_name`).
     #[must_use]
@@ -327,6 +348,24 @@ impl fmt::Display for CryptoError {
             CryptoError::InvalidTag => "invalid authentication tag",
         };
         f.write_str(s)
+    }
+}
+
+impl From<CryptoError> for oxidefs_core::Error {
+    /// Map the crypto failure to the unified error surface: a caller
+    /// argument gone wrong (key / IV / salt length, a non-cipher option) is
+    /// `EINVAL`; a cipher step failure is an I/O fault (`EIO`); a
+    /// tag-verification failure is the data-integrity error (C
+    /// `CRYPTO_INVALID_MAC` → `E_BADCKSUM`, `EIO`-class).
+    fn from(err: CryptoError) -> Self {
+        match err {
+            CryptoError::BadKey
+            | CryptoError::BadIv
+            | CryptoError::BadSalt
+            | CryptoError::UnsupportedCipher => Self::InvalidArgument,
+            CryptoError::Crypto => Self::Io,
+            CryptoError::InvalidTag => Self::Corrupt,
+        }
     }
 }
 
@@ -928,7 +967,263 @@ pub struct CryptoContext {
     pub aad: Vec<u8>,
 }
 
-// ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────
+// Dataset key bundle (wrapped master + HMAC key data)
+// ─────────────────────────────────────────────────────────────────
+
+use oxidefs_kernel::EntropySource;
+
+/// A dataset's key bundle — the on-disk key data of an encrypted dataset
+/// (OpenZFS `zio_crypt`'s master + HMAC key data, wrapped under the
+/// dataset's root key):
+///
+/// * `crypt` — the cipher (one of the six AES-128/192/256 CCM/GCM options);
+/// * `salt` — the 8-byte data-key salt (HKDF expand `info`);
+/// * `wrap_iv` — the 12-byte key-wrap IV;
+/// * `guid` — the dataset GUID (part of the key-wrap AAD);
+/// * `version` — the key-format version ([`ZIO_CRYPT_KEY_CURRENT_VERSION`]);
+/// * `wrapped` — the [`wrap_key`] output: `ciphertext(master ‖ hmac) || mac`.
+///
+/// The master key and HMAC key are never stored directly — only their
+/// wrapping. [`DatasetKey::unlock`] recovers the master key under the root
+/// key and derives the current data key exactly as OpenZFS
+/// `zio_crypt_key_init` / `zio_crypt_key_unlock` do:
+/// `hkdf_sha512(master, NULL, salt, key_len)`.
+///
+/// The bundle is persisted as the dataset's `keydata` property
+/// ([`DatasetKey::encode_hex`] / [`DatasetKey::decode_hex`]) — the same
+/// self-describing content C stores under the `keyformat` scheme (here:
+/// `raw` key format, root key = the wrapping key itself).
+#[derive(Debug, Clone)]
+pub struct DatasetKey {
+    /// The cipher.
+    pub crypt: ZioCrypt,
+    /// The 8-byte data-key salt.
+    pub salt: [u8; ZIO_DATA_SALT_LEN],
+    /// The 12-byte key-wrap IV.
+    pub wrap_iv: [u8; WRAPPING_IV_LEN],
+    /// The dataset GUID (key-wrap AAD).
+    pub guid: u64,
+    /// The key-format version.
+    pub version: u64,
+    /// The wrapped keydata (`ciphertext || mac`).
+    pub wrapped: Vec<u8>,
+}
+
+impl DatasetKey {
+    /// The expected wrapped-keydata length for this bundle's cipher:
+    /// `master_key_len ‖ hmac_key_len + mac_len`.
+    #[must_use]
+    pub fn wrapped_len(&self) -> usize {
+        self.crypt.key_len() + SHA512_HMAC_KEYLEN + WRAPPING_MAC_LEN
+    }
+
+    /// Generate a fresh key bundle for `crypt` under `root_key` (raw key
+    /// format — the root key *is* the wrapping key and must be exactly
+    /// `crypt.key_len()` bytes).
+    ///
+    /// Draws master (`key_len`) + HMAC (64) + salt (8) + wrap IV (12) bytes
+    /// and a GUID from `entropy`, then wraps the key data.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::UnsupportedCipher`] for a non-cipher option,
+    /// [`CryptoError::BadKey`] for a mis-sized root key, or
+    /// [`CryptoError::Crypto`] on an entropy-draw / wrap failure.
+    pub fn generate(
+        crypt: ZioCrypt,
+        root_key: &[u8],
+        entropy: &dyn EntropySource,
+    ) -> Result<Self, CryptoError> {
+        let klen = crypt.key_len();
+        if klen == 0 {
+            return Err(CryptoError::UnsupportedCipher);
+        }
+        if root_key.len() != klen {
+            return Err(CryptoError::BadKey);
+        }
+        let master = random_bytes(entropy, klen)?;
+        let hmac_key = random_bytes(entropy, SHA512_HMAC_KEYLEN)?;
+        let salt = fill_bytes::<ZIO_DATA_SALT_LEN>(entropy)?;
+        let wrap_iv = fill_bytes::<WRAPPING_IV_LEN>(entropy)?;
+        let guid = entropy.u64().map_err(|_| CryptoError::Crypto)?;
+        let version = ZIO_CRYPT_KEY_CURRENT_VERSION;
+        let wrapped = wrap_key(root_key, &wrap_iv, crypt, version, guid, &master, &hmac_key)?;
+        Ok(Self {
+            crypt,
+            salt,
+            wrap_iv,
+            guid,
+            version,
+            wrapped,
+        })
+    }
+
+    /// Unlock the bundle under `root_key`: recover the master + HMAC key
+    /// data (tag-verified) and derive the current data key.
+    ///
+    /// Returns `(crypt, data_key)` — ready for [`CryptoContext`].
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidTag`] (or another crypto error) if the root
+    /// key does not verify the wrapped key data.
+    pub fn unlock(&self, root_key: &[u8]) -> Result<(ZioCrypt, Vec<u8>), CryptoError> {
+        let klen = self.crypt.key_len();
+        if klen == 0 {
+            return Err(CryptoError::UnsupportedCipher);
+        }
+        if root_key.len() != klen {
+            return Err(CryptoError::BadKey);
+        }
+        let (master, _hmac) = unwrap_key(
+            root_key,
+            &self.wrap_iv,
+            self.crypt,
+            self.version,
+            self.guid,
+            &self.wrapped,
+        )?;
+        let data_key = derive_data_key(&master, &self.salt, klen)?;
+        Ok((self.crypt, data_key))
+    }
+
+    /// The self-describing binary form (little-endian):
+    ///
+    /// ```text
+    /// [ 0.. 8]  version            (u64 LE)
+    /// [ 8.. 9]  crypt              (u8)
+    /// [ 9..17]  salt               (8 bytes)
+    /// [17..29]  wrap_iv            (12 bytes)
+    /// [29..37]  guid               (u64 LE)
+    /// [37..45]  wrapped.len()      (u64 LE)
+    /// [45.. ]  wrapped
+    /// ```
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(45 + self.wrapped.len());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.push(self.crypt.as_u8());
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.wrap_iv);
+        out.extend_from_slice(&self.guid.to_le_bytes());
+        out.extend_from_slice(&(self.wrapped.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.wrapped);
+        out
+    }
+
+    /// Inverse of [`DatasetKey::encode`].
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Crypto`] for a mis-sized / unknown-cipher buffer.
+    pub fn decode(buf: &[u8]) -> Result<Self, CryptoError> {
+        const HEADER: usize = 8 + 1 + ZIO_DATA_SALT_LEN + WRAPPING_IV_LEN + 8 + 8;
+        if buf.len() < HEADER {
+            return Err(CryptoError::Crypto);
+        }
+        let version = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let crypt = ZioCrypt::from_u8(buf[8]).ok_or(CryptoError::Crypto)?;
+        if !crypt.is_implemented() || crypt.key_len() == 0 {
+            return Err(CryptoError::Crypto);
+        }
+        let salt = buf[9..9 + ZIO_DATA_SALT_LEN].try_into().unwrap();
+        let wrap_iv = buf[9 + ZIO_DATA_SALT_LEN..9 + ZIO_DATA_SALT_LEN + WRAPPING_IV_LEN]
+            .try_into()
+            .unwrap();
+        let guid = u64::from_le_bytes(buf[29..37].try_into().unwrap());
+        let wlen = u64::from_le_bytes(buf[37..45].try_into().unwrap()) as usize;
+        if buf.len() != HEADER + wlen {
+            return Err(CryptoError::Crypto);
+        }
+        Ok(Self {
+            crypt,
+            salt,
+            wrap_iv,
+            guid,
+            version,
+            wrapped: buf[HEADER..].to_vec(),
+        })
+    }
+
+    /// [`DatasetKey::encode`] hex-encoded — the form stored in the `keydata`
+    /// dataset property.
+    #[must_use]
+    pub fn encode_hex(&self) -> String {
+        to_hex(&self.encode())
+    }
+
+    /// Decode a `keydata` property value (hex of [`DatasetKey::encode`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Crypto`] for non-hex input or a malformed bundle.
+    pub fn decode_hex(s: &str) -> Result<Self, CryptoError> {
+        Self::decode(&from_hex(s)?)
+    }
+}
+
+/// `n` random bytes from the kernel entropy source (C
+/// `random_get_pseudo_bytes`).
+fn random_bytes(entropy: &dyn EntropySource, n: usize) -> Result<Vec<u8>, CryptoError> {
+    let mut buf = vec![0u8; n];
+    entropy.fill(&mut buf).map_err(|_| CryptoError::Crypto)?;
+    Ok(buf)
+}
+
+/// `N` random bytes, filled straight into a fixed-size array.
+fn fill_bytes<const N: usize>(entropy: &dyn EntropySource) -> Result<[u8; N], CryptoError> {
+    let mut buf = [0u8; N];
+    entropy.fill(&mut buf).map_err(|_| CryptoError::Crypto)?;
+    Ok(buf)
+}
+
+/// Lowercase hex encode (no-alloc dependency — the `hex` crate is not in
+/// the workspace).
+#[must_use]
+pub fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Hex decode (lower- or upper-case). The inverse of [`Self::to_hex`]
+/// (no-alloc dependency — the `hex` crate is not in the workspace).
+///
+/// # Errors
+///
+/// [`CryptoError::Crypto`] on odd length or a non-hex digit.
+pub fn from_hex(s: &str) -> Result<Vec<u8>, CryptoError> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return Err(CryptoError::Crypto);
+    }
+    fn nibble(c: u8) -> Option<u8> {
+        if c.is_ascii_digit() {
+            Some(c - b'0')
+        } else if (b'a'..=b'f').contains(&c) {
+            Some(c - b'a' + 10)
+        } else if (b'A'..=b'F').contains(&c) {
+            Some(c - b'A' + 10)
+        } else {
+            None
+        }
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        out.push(
+            (nibble(b[i]).ok_or(CryptoError::Crypto)? << 4)
+                | nibble(b[i + 1]).ok_or(CryptoError::Crypto)?,
+        );
+    }
+    Ok(out)
+}
+
+// ─────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
@@ -936,6 +1231,20 @@ pub struct CryptoContext {
 #[cfg(not(feature = "no_std"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crypto_error_maps_to_the_oxidefs_error() {
+        use oxidefs_core::Error;
+        assert_eq!(Error::from(CryptoError::BadKey), Error::InvalidArgument);
+        assert_eq!(Error::from(CryptoError::BadIv), Error::InvalidArgument);
+        assert_eq!(Error::from(CryptoError::BadSalt), Error::InvalidArgument);
+        assert_eq!(
+            Error::from(CryptoError::UnsupportedCipher),
+            Error::InvalidArgument
+        );
+        assert_eq!(Error::from(CryptoError::Crypto), Error::Io);
+        assert_eq!(Error::from(CryptoError::InvalidTag), Error::Corrupt);
+    }
 
     #[test]
     fn crypto_enum_values_match_c() {
@@ -1906,5 +2215,109 @@ mod tests {
                 prop_assert_eq!(plain, pt);
             }
         }
+    }
+
+    // ── from_name ──
+
+    #[test]
+    fn crypto_from_name_roundtrip_and_reject() {
+        for v in 0..ZioCrypt::FUNCTIONS {
+            let c = ZioCrypt::from_u8(v).unwrap();
+            assert_eq!(ZioCrypt::from_name(c.name()), Some(c), "{}", c.name());
+        }
+        assert!(ZioCrypt::from_name("functions").is_none());
+        assert!(ZioCrypt::from_name("aes-128").is_none());
+        assert!(ZioCrypt::from_name("AES-256-GCM").is_none());
+        assert!(ZioCrypt::from_name("").is_none());
+        assert!(ZioCrypt::from_name("off").is_some());
+    }
+
+    // ── DatasetKey ──
+
+    #[test]
+    fn dataset_key_generate_unlock_roundtrip() {
+        use oxidefs_kernel::SplitMixEntropy;
+        for (seed, crypt) in [
+            (1u64, ZioCrypt::Aes128Gcm),
+            (2, ZioCrypt::Aes192Gcm),
+            (3, ZioCrypt::Aes256Gcm),
+            (4, ZioCrypt::Aes128Ccm),
+            (5, ZioCrypt::Aes192Ccm),
+            (6, ZioCrypt::Aes256Ccm),
+        ] {
+            let klen = crypt.key_len();
+            let root = random_bytes(&SplitMixEntropy::with_seed(seed), klen).expect("root");
+            let entropy = SplitMixEntropy::with_seed(seed ^ 0x50);
+            let key = DatasetKey::generate(crypt, &root, &entropy).expect("generate");
+            assert_eq!(key.version, ZIO_CRYPT_KEY_CURRENT_VERSION);
+            assert_eq!(key.wrapped.len(), key.wrapped_len());
+            let (unlock_crypt, data_key) = key.unlock(&root).expect("unlock");
+            assert_eq!(unlock_crypt, crypt);
+            assert_eq!(data_key.len(), klen);
+            // The data key is the HKDF derivation of the master — stable for
+            // a fixed bundle.
+            let (_, again) = key.unlock(&root).expect("unlock again");
+            assert_eq!(data_key, again);
+        }
+    }
+
+    #[test]
+    fn dataset_key_unlock_rejects_wrong_root_key() {
+        use oxidefs_kernel::SplitMixEntropy;
+        let root = random_bytes(&SplitMixEntropy::with_seed(0x5A5A), 32).expect("root");
+        let wrong = random_bytes(&SplitMixEntropy::with_seed(0x9C9C), 32).expect("wrong");
+        let key = DatasetKey::generate(ZioCrypt::Aes256Gcm, &root, &SplitMixEntropy::new())
+            .expect("generate");
+        let err = key.unlock(&wrong).expect_err("wrong root key must fail");
+        assert_eq!(err, CryptoError::InvalidTag);
+    }
+
+    #[test]
+    fn dataset_key_generate_rejects_bad_inputs() {
+        use oxidefs_kernel::SplitMixEntropy;
+        let entropy = SplitMixEntropy::new();
+        assert_eq!(
+            DatasetKey::generate(ZioCrypt::Off, &[0u8; 32], &entropy).unwrap_err(),
+            CryptoError::UnsupportedCipher
+        );
+        assert_eq!(
+            DatasetKey::generate(ZioCrypt::Aes256Gcm, &[0u8; 16], &entropy).unwrap_err(),
+            CryptoError::BadKey
+        );
+        assert_eq!(
+            DatasetKey::generate(ZioCrypt::Aes128Gcm, &[0u8; 32], &entropy).unwrap_err(),
+            CryptoError::BadKey
+        );
+    }
+
+    #[test]
+    fn dataset_key_encode_decode_roundtrip_and_reject() {
+        use oxidefs_kernel::SplitMixEntropy;
+        let root = random_bytes(&SplitMixEntropy::with_seed(0x1234), 24).expect("root");
+        let key = DatasetKey::generate(ZioCrypt::Aes192Gcm, &root, &SplitMixEntropy::new())
+            .expect("generate");
+
+        let enc = key.encode();
+        let back = DatasetKey::decode(&enc).expect("decode");
+        assert_eq!(back.crypt, key.crypt);
+        assert_eq!(back.salt, key.salt);
+        assert_eq!(back.wrap_iv, key.wrap_iv);
+        assert_eq!(back.guid, key.guid);
+        assert_eq!(back.version, key.version);
+        assert_eq!(back.wrapped, key.wrapped);
+
+        // The hex property form round-trips too, and still unlocks.
+        let hex = key.encode_hex();
+        let back2 = DatasetKey::decode_hex(&hex).expect("decode_hex");
+        let (c, dk) = back2.unlock(&root).expect("unlock after hex");
+        assert_eq!((c, dk), key.unlock(&root).expect("unlock"));
+
+        // Malformed forms are rejected.
+        assert!(DatasetKey::decode(b"short").is_err());
+        assert!(DatasetKey::decode_hex("zz").is_err());
+        assert!(DatasetKey::decode_hex("abc").is_err());
+        let mut bad = enc.clone();
+        bad[8] = 9; // Functions sentinel
+        assert!(DatasetKey::decode(&bad).is_err());
     }
 }

@@ -134,6 +134,7 @@ impl DslPool {
             type_,
             level,
             compress,
+            false, // MOS / pool records are never encrypted (no dataset key)
             data,
             txg,
             &self.arc,

@@ -6,6 +6,59 @@ use super::*;
 
 // -- the commit path ---------------------------------------------------
 
+/// An encrypted (dataset-key-registered) level-0 data block: the persisted
+/// blkptr `psize` is quantized to 512-byte units (the `blk_prop` size field,
+/// [`BlkPtr::to_raw`]), so it carries the 512-aligned floor of the stored
+/// `ciphertext || 16B MAC` — and the read path must restore the 16-byte tag
+/// when sizing the device I/O (OpenZFS does the same for `BP_IS_ENCRYPTED`
+/// blocks). Regression test: the blkptr survives the dnode serialization
+/// (crypt bit intact, psize quantized) and a **fresh** ARC reads the exact
+/// plaintext under the persisted (quantized) blkptr — the earlier bug read
+/// only the 512-aligned floor, truncating the GCM tag (`InvalidTag` →
+/// `Corrupt` on re-import).
+#[test]
+fn encrypted_block_reads_back_under_the_persisted_blkptr() {
+    use crate::crypt::{ZioCrypt, ZIO_DATA_MAC_LEN};
+    const CRYPT_OS: u64 = 138; // non-MOS
+    let dn = Dnode::new(CRYPT_OS, OBJ, 512);
+    dn.allocate(TXG, ot::DIRECTORY_CONTENTS, 512, ot::NONE, 0)
+        .unwrap();
+    let (mut sb, arc, rec) = pool();
+    arc.set_dataset_key(CRYPT_OS, ZioCrypt::Aes256Gcm, vec![0x2A; 32]);
+    let data: Vec<u8> = vec![0x42u8; 512];
+    dn.alloc_block(0, 0).unwrap();
+    let bp = dn
+        .sync_block(0, 0, &data, &mut sb, &arc, TXG, &rec)
+        .unwrap();
+    assert!(bp.crypt, "the block is encrypted");
+    assert_eq!(bp.lsize, 512);
+    assert_eq!(bp.psize, 512 + ZIO_DATA_MAC_LEN as u64);
+
+    let mut dirty = BTreeSet::new();
+    dirty.insert((0, 0));
+    dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
+
+    // The serialized blkptr: the crypt bit is intact and the psize is the
+    // 512-aligned floor of the stored `ciphertext || MAC`.
+    let tail = dn.phys().blkptr(0);
+    assert!(tail.crypt, "the persisted blkptr stays marked encrypted");
+    assert_eq!(tail.lsize, 512);
+    assert_eq!(
+        tail.psize, 512,
+        "the persisted psize is quantized to 512-byte units"
+    );
+
+    // A fresh ARC (a cache miss → device I/O) reads the exact plaintext
+    // under the persisted blkptr: the read path restores the 16-byte tag
+    // for the I/O size, so the GCM tag verifies.
+    let arc2 = ArcCache::new(1 << 20);
+    arc2.set_dataset_key(CRYPT_OS, ZioCrypt::Aes256Gcm, vec![0x2A; 32]);
+    assert_eq!(
+        arc2.read(dn.bookmark(0, 0), &tail, TXG, &rec).unwrap(),
+        data
+    );
+}
+
 #[test]
 fn sync_one_level_serializes_top_blkptrs() {
     let dn = Dnode::new(OS, OBJ, 4096);

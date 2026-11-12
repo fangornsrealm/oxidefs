@@ -58,15 +58,30 @@ impl Dnode {
         // including the test pools that host a *dataset* at objset 1 —
         // stays uncompressed.
         let compress = self.write_compression(sb);
+        // The dataset encryption flag (C `dmu_write_policy` + the dataset's
+        // `zio_crypt` keyring): a **non-MOS level-0 (leaf) data block** is
+        // encrypted iff its objset has a registered dataset key in the ARC
+        // (the key registry doubles as the flag — see
+        // [`ArcCache::set_dataset_key`]). Interior blocks (`level > 0` —
+        // arrays of blkptrs) and the MOS are never encrypted here (documented
+        // divergence from C raw-mode, which also encrypts dnode / interior
+        // blocks; our dnode records are written raw, so their blkptrs are).
+        let crypt = level == 0
+            && self.objset != crate::dmu::space::DMU_MOS_OBJSET_ID
+            && arc.dataset_key(self.objset).is_some();
         // C compresses *before* allocating: the reservation (below) and the
         // growth test (in place vs re-allocate) both compare the *stored*
         // size — the alloc-unit-rounded compressed size, or `lsize` when the
         // block does not reach the 12.5% savings (the same resolution
-        // `arc_write_replicas` applies at write time).
-        let stored = match compress {
+        // `arc_write_replicas` applies at write time). An encrypted block
+        // stores `ciphertext || 16B MAC`, so its stored size grows by the tag.
+        let mut stored = match compress {
             ZioCompress::Lz4 => lz4_stored_size(data).map(|s| s as u64).unwrap_or(lsize),
             _ => lsize,
         };
+        if crypt {
+            stored += crate::crypt::ZIO_DATA_MAC_LEN as u64;
+        }
         // Snapshot the previous blkptr — the I/O below runs with the dnode
         // lock released (snapshot → write → install, PLAN §4.7).
         let prev = self.block(level, blkid).unwrap_or(BlkPtr::ZERO);
@@ -117,6 +132,7 @@ impl Dnode {
                 level,
                 data,
                 compress,
+                false,
                 txg,
                 arc,
                 executor,
@@ -193,7 +209,7 @@ impl Dnode {
             (offs, prev.blk_dva[0].asize)
         };
         self.write_regular(
-            zb, lsize, offs, level, data, compress, txg, arc, executor, asize,
+            zb, lsize, offs, level, data, compress, crypt, txg, arc, executor, asize,
         )
     }
 
@@ -251,7 +267,8 @@ impl Dnode {
     /// `compress` is the C `dmu_write_policy` choice for this dnode ([`Self::
     /// write_compression`]); `arc_write_replicas` resolves the stored size
     /// from it (the LZ4 12.5% fallback keeps genuinely incompressible blocks
-    /// at OFF exactly as C does).
+    /// at OFF exactly as C does). `crypt` marks the block for encryption (the
+    /// dataset key is registered in the ARC) — see [`arc_write_replicas`].
     fn write_regular(
         &self,
         zb: Zbookmark,
@@ -260,6 +277,7 @@ impl Dnode {
         level: u64,
         data: &[u8],
         compress: ZioCompress,
+        crypt: bool,
         txg: Txg,
         arc: &ArcCache,
         executor: &impl ZioExecutor,
@@ -278,6 +296,7 @@ impl Dnode {
             self.phys().dn_type as u8,
             level as u8,
             compress,
+            crypt,
             data,
             txg,
             arc,
@@ -335,6 +354,11 @@ impl Dnode {
         // `spa_max_replication` ditto shape for a MOS dnode, `copies = 1`
         // for a dataset dnode), and the dnode's object type (C
         // `BP_SET_TYPE(bp, dn->dn_type)`).
+        //
+        // Spill blocks are dnode **metadata** (bonus / spill) — like dnode
+        // records and interior blocks they are *not* encrypted (documented
+        // scope: only non-MOS level-0 data blocks are); written unencrypted
+        // and read back unencrypted, self-consistent.
         let offs = sb.alloc_block_replicas(stored, self.write_copies(sb))?;
         let final_bp = arc_write_replicas(
             zb,
@@ -343,6 +367,7 @@ impl Dnode {
             self.phys().dn_type as u8,
             0,
             compress,
+            false,
             data,
             txg,
             arc,

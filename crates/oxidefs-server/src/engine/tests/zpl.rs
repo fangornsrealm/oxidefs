@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: ZPL I/O (crash-replay, in-pool mounts, accounting).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// ZPL: init → ops → crash (drop) → remount (ZIL replay) → every
 /// effect holds (mkdir / create / write / rename / unlink).
@@ -469,8 +469,8 @@ pub(super) fn zpl_mount_in_pool_resolves_the_first_segment_for_depth_three() {
         pool.sync().expect("commit the datasets");
     }
     // The depth-3 name opens against pool `tank` (not `tank/data`).
-    let mount = zpl_mount_in_pool(root, "tank/data/child", TXG)
-        .expect("mount the depth-3 dataset in pool");
+    let mount =
+        zpl_mount_in_pool(root, "tank/data/child", TXG).expect("mount the depth-3 dataset in pool");
     let st = mount.getattr(mount.root(), TXG).expect("stat the root");
     assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
     // And the depth-2 name still resolves `tank` (unchanged behavior).
@@ -478,4 +478,182 @@ pub(super) fn zpl_mount_in_pool_resolves_the_first_segment_for_depth_three() {
         zpl_mount_in_pool(root, "tank/data", TXG).expect("mount the depth-2 dataset in pool");
     let st = mount.getattr(mount.root(), TXG).expect("stat the root");
     assert_eq!(st.st_mode & 0o170000, 0o040000, "the root is a directory");
+}
+
+/// Dataset encryption end to end (C `zfs create -o encryption=...`): the
+/// key bundle is **persisted** in the dataset's `keydata` property
+/// (survives a re-open), mounting gates on the raw root key (absent /
+/// wrong-sized → `InvalidArgument`, wrong key → the wrapped-key tag
+/// fails → `Corrupt`), and with the key the data block is written as
+/// ciphertext (the plaintext never appears on the device) and reads back
+/// byte-exact after a re-import.
+#[test]
+pub(super) fn encrypted_dataset_roundtrip_and_key_gating() {
+    let root = temp_root("eng_zpl_crypt");
+    let root = root.path();
+    let dev = root.join("tank.vdev");
+    {
+        let f = fs::File::create(&dev).expect("create the vdev file");
+        f.set_len(64 << 20).expect("size the vdev");
+    }
+    // `zpool create tank <dev>` + `zfs create -o encryption=aes-256-gcm
+    // tank/secret` (the wrapped key bundle lands in `keydata`).
+    let root_key: [u8; 32] = [0x5a; 32];
+    SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .create_dataset_crypt(
+                "secret",
+                ZioCrypt::Aes256Gcm,
+                &root_key,
+                &crate::spa_engine::RealTime,
+            )
+            .expect("create the encrypted dataset");
+        pool.sync().expect("commit the dataset");
+    }
+
+    // The properties are persisted (a fresh open reads them back).
+    {
+        let pool = SpaPool::open(root, "tank").expect("open the pool");
+        let ds = pool
+            .spa
+            .dsl()
+            .dataset_by_name("tank/secret")
+            .expect("the dataset");
+        assert_eq!(
+            ds.props.get("encryption").expect("encryption"),
+            DslPropValue::Str("aes-256-gcm".into())
+        );
+        assert_eq!(
+            ds.props.get("keyformat").expect("keyformat"),
+            DslPropValue::Str("raw".into())
+        );
+        assert_eq!(
+            ds.props.get("keylocation").expect("keylocation"),
+            DslPropValue::Str("prompt".into())
+        );
+        match ds.props.get("keydata").expect("keydata") {
+            DslPropValue::Str(s) => {
+                assert!(!s.is_empty() && s != "none", "the bundle is persisted")
+            }
+            _ => unreachable!("keydata is a string property"),
+        }
+    }
+
+    // The key gating: no root key / a mis-sized key / a wrong key.
+    assert_eq!(
+        zpl_mount_in_pool_keyed(root, "tank/secret", TXG, None)
+            .err()
+            .unwrap(),
+        Error::InvalidArgument,
+        "an encrypted dataset without a root key is refused"
+    );
+    assert_eq!(
+        zpl_mount_in_pool_keyed(root, "tank/secret", TXG, Some(&[0u8; 16]))
+            .err()
+            .unwrap(),
+        Error::InvalidArgument,
+        "a mis-sized root key is refused"
+    );
+    assert_eq!(
+        zpl_mount_in_pool_keyed(root, "tank/secret", TXG, Some(&[0xab; 32]))
+            .err()
+            .unwrap(),
+        Error::Corrupt,
+        "a wrong key fails the wrapped-key tag"
+    );
+
+    // With the key: the file's data block is written **encrypted**.
+    let data: Vec<u8> = (0..200)
+        .map(|i| b"oxidized-secret-payload-0123456789abcdef"[i % 36])
+        .collect();
+    {
+        let mut mount = zpl_mount_in_pool_keyed(root, "tank/secret", TXG, Some(&root_key))
+            .expect("mount with the key");
+        let root_zoid = mount.root();
+        let zoid = mount
+            .create(root_zoid, b"file", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create the file");
+        mount
+            .write(zoid, 0, &data, TXG, FIXED_NOW)
+            .expect("write the file");
+        assert_eq!(
+            mount
+                .read(zoid, 0, data.len() as u64, TXG)
+                .expect("read it back"),
+            data
+        );
+        mount.commit().expect("commit (adopt the sb + sync)");
+    }
+
+    // On-device ciphertext: the plaintext must not appear anywhere in the
+    // vdev (the data block is AES-GCM ciphertext + MAC).
+    let vdev = fs::read(&dev).expect("read the vdev");
+    assert!(
+        !vdev.windows(data.len()).any(|w| w == data.as_slice()),
+        "the file's plaintext must not appear on the device (it is encrypted)"
+    );
+
+    // Re-import (a fresh pool open + dataset mount, same key): byte-exact.
+    let mount =
+        zpl_mount_in_pool_keyed(root, "tank/secret", TXG, Some(&root_key)).expect("re-import");
+    let zoid = mount
+        .lookup(mount.root(), b"file", TXG)
+        .expect("lookup the file");
+    assert_eq!(
+        mount
+            .read(zoid, 0, data.len() as u64, TXG)
+            .expect("read the file"),
+        data
+    );
+}
+
+/// The B→A (separate-vdev engine) branch: `Pool::create_dataset_crypt`
+/// persists the key bundle + props, rejects a mis-sized root key and a
+/// non-cipher option, and the bundle unwraps under the right key (not a
+/// wrong one) after a re-open.
+#[test]
+pub(super) fn encrypted_dataset_persists_the_key_bundle() {
+    let root = temp_root("eng_crypt_pool");
+    let root = root.path();
+    let root_key: [u8; 32] = [0x77; 32];
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create");
+        pool.create_dataset_crypt("secret", ZioCrypt::Aes256Gcm, &root_key, TXG)
+            .expect("create the encrypted dataset");
+        assert_eq!(
+            pool.create_dataset_crypt("bad", ZioCrypt::Aes256Gcm, &[0u8; 16], TXG)
+                .unwrap_err(),
+            Error::InvalidArgument,
+            "a mis-sized root key is refused"
+        );
+        assert_eq!(
+            pool.create_dataset_crypt("off", ZioCrypt::Off, &root_key, TXG)
+                .unwrap_err(),
+            Error::InvalidArgument,
+            "a non-cipher option is refused"
+        );
+    }
+    // Re-open: the props + bundle survive, and the bundle unwraps under
+    // the right key only.
+    let pool = Pool::open(root, "tank", TXG).expect("open");
+    let ds = pool.dataset("secret").expect("the dataset");
+    assert_eq!(
+        ds.props.get("encryption").expect("encryption"),
+        DslPropValue::Str("aes-256-gcm".into())
+    );
+    let keydata = match ds.props.get("keydata").expect("keydata") {
+        DslPropValue::Str(s) => s,
+        _ => unreachable!("keydata is a string property"),
+    };
+    let bundle = oxidefs_zfs::crypt::DatasetKey::decode_hex(&keydata).expect("decode the bundle");
+    let (crypt, _key) = bundle
+        .unlock(&root_key)
+        .expect("unlock under the right key");
+    assert_eq!(crypt, ZioCrypt::Aes256Gcm);
+    assert!(
+        bundle.unlock(&[0u8; 32]).is_err(),
+        "a wrong key must not verify the wrapped key data"
+    );
 }

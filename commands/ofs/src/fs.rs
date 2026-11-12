@@ -53,7 +53,13 @@ fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
     let txg = Txg::MINIMUM;
     let in_pool = dataset.contains('/');
     let mount = if in_pool {
-        oxidefs_server::engine::zpl_mount_in_pool(&root, dataset, txg).or_else(|e_inpool| {
+        oxidefs_server::engine::zpl_mount_in_pool_keyed(
+            &root,
+            dataset,
+            txg,
+            env_root_key().as_deref(),
+        )
+        .or_else(|e_inpool| {
             oxidefs_server::engine::zpl_mount(&root, dataset, txg)
                 .map(oxidefs_server::engine::ZplMount::Standalone)
                 .map_err(|e_standalone| (e_inpool, e_standalone))
@@ -62,8 +68,13 @@ fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
         oxidefs_server::engine::zpl_mount(&root, dataset, txg)
             .map(oxidefs_server::engine::ZplMount::Standalone)
             .or_else(|e_standalone| {
-                oxidefs_server::engine::zpl_mount_in_pool(&root, dataset, txg)
-                    .map_err(|e_inpool| (e_inpool, e_standalone))
+                oxidefs_server::engine::zpl_mount_in_pool_keyed(
+                    &root,
+                    dataset,
+                    txg,
+                    env_root_key().as_deref(),
+                )
+                .map_err(|e_inpool| (e_inpool, e_standalone))
             })
     };
     match mount {
@@ -77,13 +88,34 @@ fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
         // neither a vdev nor a pool root).
         Err((e_inpool, e_standalone)) => {
             let e = if in_pool { &e_inpool } else { &e_standalone };
-            eprintln!(
-                "{}",
-                oxidefs_server::engine::error_message("open", dataset, e)
-            );
+            // The key-delivery failures (the dataset is encrypted): the
+            // generic line would not say what to do — point at the key.
+            let msg = match e {
+                Error::InvalidArgument => format!(
+                    "cannot open '{dataset}': dataset is encrypted (set OFS_DATASET_KEY to the hex root key)"
+                ),
+                Error::Corrupt if std::env::var_os("OFS_DATASET_KEY").is_some() => {
+                    format!(
+                        "cannot open '{dataset}': bad key (check OFS_DATASET_KEY) or corrupt dataset"
+                    )
+                }
+                other => oxidefs_server::engine::error_message("open", dataset, other),
+            };
+            eprintln!("{msg}");
             std::process::exit(1);
         }
     }
+}
+
+/// The dataset's raw root key from the environment (`OFS_DATASET_KEY`,
+/// hex-encoded), when supplied (encrypted datasets — the MVP's key
+/// delivery, C `zfs create -o encryption=...`).
+fn env_root_key() -> Option<Vec<u8>> {
+    let hex = std::env::var("OFS_DATASET_KEY").ok()?.trim().to_string();
+    if hex.is_empty() {
+        return None;
+    }
+    oxidefs_server::engine::from_hex(&hex).ok()
 }
 
 /// Open the dataset and run `f` over it, mapping an engine error to the

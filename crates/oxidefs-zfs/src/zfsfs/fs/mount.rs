@@ -287,6 +287,25 @@ impl Zfs {
         self.inner.root
     }
 
+    /// Register this dataset's encryption key on the shared ARC (keyed by the
+    /// dataset's objset id — [`Self::os_id`] through the shared context): the
+    /// cipher and the current data key. Must be called after [`Zfs::mount`]
+    /// (or [`Zfs::init`]) and **before** any encrypted block of the dataset
+    /// is read or written (the write path's encryption flag is the presence
+    /// of this registration, and the read path's key lookup uses it).
+    pub fn set_dataset_key(&self, crypt: crate::crypt::ZioCrypt, key: Vec<u8>) {
+        let shared = &self.inner.shared;
+        shared.arc.set_dataset_key(shared.os_id, crypt, key);
+    }
+
+    /// The dataset's DMU objset id (the key under which its encryption key
+    /// is registered in the shared ARC, and the `zb_objset` of every block
+    /// the dataset reads / writes).
+    #[must_use]
+    pub fn os_id(&self) -> u64 {
+        self.inner.os_id
+    }
+
     // -- read path (C `zfs_znode` / `zfs_vop_*`) --------------------------
 }
 

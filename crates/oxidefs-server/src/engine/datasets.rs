@@ -17,6 +17,25 @@ impl Pool {
         self.pool.create_dataset(name, txg)
     }
 
+    /// Create an **encrypted** filesystem dataset (C `zfs create
+    /// -o encryption=<cipher>`): the dataset record plus the wrapped key
+    /// bundle (the hidden `keydata` property) generated under the caller's
+    /// raw root key (exactly the cipher's key length).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_dataset`], plus [`Error::InvalidArgument`] for a
+    /// non-cipher `crypt` or a mis-sized root key.
+    pub fn create_dataset_crypt(
+        &mut self,
+        name: &str,
+        crypt: ZioCrypt,
+        root_key: &[u8],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        self.pool.create_dataset_crypt(name, crypt, root_key, txg)
+    }
+
     /// Destroy a dataset (C `zfs destroy <pool>/<name>`).
     ///
     /// A destroyed **clone**'s ZPL vdev file (`<root>/fs/<name>.vdev`) is

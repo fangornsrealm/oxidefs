@@ -81,7 +81,8 @@ use oxidefs_kernel::sync::{Arc, Mutex};
 use crate::arc::cksum::arc_cksum_needed;
 use crate::chksum::{ZioChecksum, ZioCksum};
 use crate::compress::ZioCompress;
-use crate::io::blkptr::BlkPtr;
+use crate::crypt::{CryptoContext, ZioCrypt, ZIO_DATA_MAC_LEN};
+use crate::io::blkptr::{BlkPtr, SPA_MINBLOCKSHIFT};
 use crate::io::buf::ZioBuf;
 use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
@@ -310,6 +311,15 @@ struct ArcInner {
     /// read and write. All-zero by default (C: the salt is 32 zero bytes
     /// until `spa_load` reads the pool dir's `org.illumos:checksum_salt`).
     cksum_salt: [u8; 32],
+    /// The registered dataset encryption keys, keyed by the dataset's
+    /// data-objset id (`zb_objset`): `dsobj → (cipher, data key)`.
+    ///
+    /// This registry *doubles as the encryption flag* for the write path:
+    /// a non-MOS leaf block is encrypted iff its objset has a key
+    /// registered (C: the `zio_crypt` in the dataset's keyring — the pool
+    /// shares one keyring/ARC, so the registry lives here and is keyed by
+    /// objset).
+    crypt_keys: BTreeMap<u64, (ZioCrypt, Vec<u8>)>,
 }
 
 impl ArcInner {
@@ -382,6 +392,7 @@ impl ArcCache {
                 misses: 0,
                 evictions: 0,
                 cksum_salt: [0u8; 32],
+                crypt_keys: BTreeMap::new(),
             })),
         }
     }
@@ -400,6 +411,28 @@ impl ArcCache {
     /// salted block is read or written.
     pub fn set_cksum_salt(&self, salt: [u8; 32]) {
         self.inner.lock().cksum_salt = salt;
+    }
+
+    // -- dataset encryption keys (the `zio_crypt` keyring) --------------
+
+    /// Register the dataset `dsobj`'s (data-objset) encryption key: the
+    /// cipher and the current data key (derived from the master key at
+    /// unlock time). Must be called before any encrypted block of the
+    /// dataset is read or written.
+    pub fn set_dataset_key(&self, dsobj: u64, crypt: ZioCrypt, key: Vec<u8>) {
+        self.inner.lock().crypt_keys.insert(dsobj, (crypt, key));
+    }
+
+    /// The dataset `dsobj`'s registered encryption key, if any: `(cipher,
+    /// data key)`. A `None` result means the dataset is unencrypted (and an
+    /// encrypted block pointer for it is an error at transform time).
+    #[must_use]
+    pub fn dataset_key(&self, dsobj: u64) -> Option<(ZioCrypt, Vec<u8>)> {
+        self.inner
+            .lock()
+            .crypt_keys
+            .get(&dsobj)
+            .map(|(c, k)| (*c, k.clone()))
     }
 
     /// The current cache size in bytes (C `arc_size`).
@@ -776,7 +809,24 @@ impl ArcCache {
         }
 
         // Miss: drive the ZIO read (device + decompress + verify checksum).
+        //
+        // An encrypted block stores `ciphertext || 16B MAC`, but the
+        // persisted blkptr `psize` is quantized to 512-byte units (the
+        // `blk_prop` size field, [`BlkPtr::to_raw`]), so the 16-byte
+        // authentication tag is *not* part of the persisted size: a
+        // deserialized bp carries the 512-aligned floor (512 for a stored
+        // 528-byte payload) while an in-memory bp may carry the exact
+        // ciphertext length. Flooring and then restoring the tag makes both
+        // forms resolve to the bytes actually stored — the same restoration
+        // OpenZFS performs at read time for `BP_IS_ENCRYPTED` blocks. Fetching
+        // only the persisted `psize` truncates the MAC and fails the GCM tag
+        // (`InvalidTag` → `Corrupt`).
         let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+        let psize = if bp.crypt {
+            (psize & !((1u64 << SPA_MINBLOCKSHIFT) - 1)) + ZIO_DATA_MAC_LEN as u64
+        } else {
+            psize
+        };
 
         // Mirror failover (C `spa_read` over the mirror vdev): try each
         // non-empty replica DVA in order. A triplicated block (Klaras
@@ -801,8 +851,14 @@ impl ArcCache {
             // blkptr would mis-route every non-primary replica.
             let mut zbp = *bp;
             zbp.blk_dva[0] = *dva;
+            // The executor sizes the device I/O from the zio's bp psize
+            // (`Zio::phys_size`), so the restored stored size (persisted
+            // psize + the 16-byte MAC, for an encrypted block) must be
+            // stamped on it — the quantized `bp.psize` alone would truncate
+            // the MAC.
+            zbp.psize = psize;
             z.set_bp(zbp);
-            install_transforms(&z, bp)?;
+            install_transforms(&z, bp, zb.objset, self)?;
             let err = z.execute(executor);
             if err.is_ok() {
                 let data = z.data_buf();
@@ -886,7 +942,7 @@ impl ArcCache {
         // salt (C `spa_cksum_salt`): thread it into the ZIO pipeline before
         // the transforms run.
         z.set_cksum_salt(self.cksum_salt());
-        install_transforms(&z, bp)?;
+        install_transforms(&z, bp, zb.objset, self)?;
         let err = z.execute(executor);
         if !err.is_ok() {
             // The on-disk state is unchanged: keep the previous cached data
@@ -1087,7 +1143,17 @@ impl Drop for Buf<'_> {
 /// transform), and `zio_push_transform` swaps in the compressed buffer
 /// immediately. On a read (`Revert`) the pipeline reverses: the checksum is
 /// verified over the compressed block, *then* the block is decompressed.
-fn install_transforms(z: &Zio, bp: &BlkPtr) -> Result<(), ZioError> {
+///
+/// **Encryption**: an encrypted block (`bp.crypt`) pushes the `Encrypt`
+/// transform *after* the checksum — the write pipeline then runs
+/// checksum(plaintext) → encrypt, and the read pipeline reverses it:
+/// decrypt → verify checksum(plaintext) → decompress. The key / IV / AAD
+/// come from the dataset's registered encryption key (looked up by `dsobj`)
+/// and the block's [`BlkPtr::auth_buf`]: IV = the first 12 bytes, AAD = all
+/// 32 — the same binding the `encrypted_write` ZIO tests pin. A `bp.crypt`
+/// block whose dataset has no registered key is an error (`ZioError::Io`) —
+/// the key is never guessed.
+fn install_transforms(z: &Zio, bp: &BlkPtr, dsobj: u64, arc: &ArcCache) -> Result<(), ZioError> {
     let checksum = bp.checksum_typed().ok_or(ZioError::Io)?;
     if checksum != ZioChecksum::Off && !arc_cksum_needed(checksum) {
         return Err(ZioError::Io);
@@ -1098,6 +1164,23 @@ fn install_transforms(z: &Zio, bp: &BlkPtr) -> Result<(), ZioError> {
     }
     if checksum != ZioChecksum::Off {
         z.push_transform(ZioTransform::Checksum);
+    }
+    if bp.crypt {
+        let (crypt, key) = arc.dataset_key(dsobj).ok_or_else(|| {
+            log::error!("arc: encrypted block for unregistered dataset {dsobj}");
+            ZioError::Io
+        })?;
+        let aad = bp.auth_buf();
+        let iv: [u8; crate::crypt::ZIO_DATA_IV_LEN] = aad[..crate::crypt::ZIO_DATA_IV_LEN]
+            .try_into()
+            .expect("auth_buf is 32 bytes");
+        z.set_crypto(CryptoContext {
+            crypt,
+            key,
+            iv,
+            aad: aad.to_vec(),
+        });
+        z.push_transform(ZioTransform::Encrypt);
     }
     Ok(())
 }
@@ -1729,5 +1812,75 @@ mod tests {
             .expect_err("no_grow_shift > shrink_shift must be rejected");
         assert!(matches!(err, oxidefs_core::Error::InvalidArgument));
         assert_eq!(arc.target(), target_before, "state must be unchanged");
+    }
+
+    // -- encryption (the dataset key registry + encrypt transform) -------
+
+    #[test]
+    fn encrypted_write_read_roundtrip_and_key_binding() {
+        use crate::crypt::{ZioCrypt, ZIO_DATA_MAC_LEN};
+        let exec = MockExecutor::new(16 * 1024);
+        let data: Vec<u8> = (0..512u16).map(|i| ((i * 17) % 251) as u8).collect();
+        let key_bytes = [0x2Au8; 32];
+        let other_key = [0x2Bu8; 32];
+
+        // Write path: a registered dataset key → the block is encrypted
+        // (on-disk `ciphertext || 16B MAC`, `psize = lsize + 16`), and the
+        // checksum is over the *plaintext* (the AAD binds it).
+        let arc = ArcCache::new(1 << 20);
+        arc.set_dataset_key(1, ZioCrypt::Aes256Gcm, key_bytes.to_vec());
+        let key = zb(1, 7, 0, 11);
+        let mut wbp = fletcher4_bp(0, 512, &data); // `bp.cksum` pre-set (AAD)
+        wbp.crypt = true;
+        let out_bp = arc.write(key, &wbp, &data, TXG, &exec).unwrap();
+        assert!(out_bp.crypt);
+        assert_eq!(out_bp.psize, 512 + ZIO_DATA_MAC_LEN as u64);
+        assert_eq!(out_bp.lsize, 512);
+        assert_eq!(out_bp.cksum, fletcher4_compute(&data));
+
+        // The on-device bytes are ciphertext, not the plaintext.
+        let m = exec.memory();
+        let mem = m.lock().expect("mem");
+        assert_ne!(&mem[..512], &data[..], "on-disk bytes must be encrypted");
+        drop(mem);
+
+        // The cache holds the logical (plaintext) bytes.
+        assert_eq!(arc.buf_hold(key).data(), Some(data.clone()));
+
+        // Read path (fresh ARC, same key): decrypt + verify → plaintext.
+        let arc2 = ArcCache::new(1 << 20);
+        arc2.set_dataset_key(1, ZioCrypt::Aes256Gcm, key_bytes.to_vec());
+        assert_eq!(arc2.read(key, &out_bp, TXG, &exec), Ok(data.clone()));
+        assert!(arc2.has_data(key));
+
+        // A different key fails the authentication tag (never returns data).
+        let arc3 = ArcCache::new(1 << 20);
+        arc3.set_dataset_key(1, ZioCrypt::Aes256Gcm, other_key.to_vec());
+        assert_eq!(
+            arc3.read(key, &out_bp, TXG, &exec),
+            Err(ZioError::BadChecksum)
+        );
+        assert!(!arc3.has_data(key), "a failed decrypt must not be cached");
+
+        // No registered key: an encrypted block is an error, not a no-op.
+        let arc4 = ArcCache::new(1 << 20);
+        assert_eq!(arc4.read(key, &out_bp, TXG, &exec), Err(ZioError::Io));
+        assert!(!arc4.has_data(key));
+    }
+
+    #[test]
+    fn encrypted_write_rejects_unregistered_dataset() {
+        // A `bp.crypt` block whose dataset has no registered key must fail
+        // (the key is never guessed / the block never silently unencrypted).
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let data = vec![0x69; 512];
+        let mut wbp = fletcher4_bp(0, 512, &data);
+        wbp.crypt = true; // objset 1 has no key registered
+        assert_eq!(
+            arc.write(zb(1, 7, 0, 12), &wbp, &data, TXG, &exec),
+            Err(ZioError::Io)
+        );
+        assert!(!arc.has_data(zb(1, 7, 0, 12)));
     }
 }

@@ -5,7 +5,7 @@
 //! in the real pool via the Layer-8/9 engine.  C `zfs create` is silent on
 //! success.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use oxidefs_core::dataset::DatasetType;
 use oxidefs_core::format::zfs_nicenum;
 use oxidefs_core::Txg;
@@ -14,6 +14,42 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_CREATE};
 use crate::common::{
     dispatch_via_fuse, engine_mode, parse_volume_size, validate_dataset_name, CommandDescriptor,
 };
+use oxidefs_server::engine::{from_hex, ZioCrypt, ZIO_CRYPT_ON_VALUE};
+
+/// Resolve the `encryption=<cipher>` create property to its cipher + the
+/// raw root key. C `zfs create -o encryption=on` resolves to the pool
+/// default cipher (`ZIO_CRYPT_ON_VALUE` = `aes-256-gcm`); the other
+/// accepted values are the six AES ciphers. The raw root key arrives via
+/// the `OFS_DATASET_KEY` environment variable (hex-encoded, exactly the
+/// cipher's key length) — the MVP's key delivery, a documented divergence
+/// from C's interactive `keylocation=prompt`.
+fn encryption_root_key(name: &str, cipher_name: &str) -> Result<(ZioCrypt, Vec<u8>)> {
+    let cipher = match ZioCrypt::from_name(cipher_name) {
+        Some(ZioCrypt::On) => ZIO_CRYPT_ON_VALUE,
+        Some(c) if c.key_len() > 0 => c,
+        _ => {
+            bail!("cannot create '{name}': invalid value '{cipher_name}' for property 'encryption'")
+        }
+    };
+    let hex = std::env::var("OFS_DATASET_KEY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "cannot create '{name}': no key supplied for encryption {cipher} (set OFS_DATASET_KEY to the hex root key)"
+            )
+        })?;
+    let key = from_hex(&hex)
+        .map_err(|e| anyhow!("cannot create '{name}': OFS_DATASET_KEY is not valid hex: {e}"))?;
+    if key.len() != cipher.key_len() {
+        bail!(
+            "cannot create '{name}': OFS_DATASET_KEY must be {} hex chars (a {}-byte root key) for encryption {cipher}",
+            cipher.key_len() * 2,
+            cipher.key_len()
+        );
+    }
+    Ok((cipher, key))
+}
 
 /// Arguments for the `ofs create` command handler.
 #[derive(Debug)]
@@ -69,6 +105,12 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
 
     let size_bytes = size.map(parse_volume_size).transpose()?;
     let props = parse_properties(properties)?;
+    // C `zfs create -o encryption=<cipher>`: the encrypted path (a fresh
+    // wrapped key bundle under the `OFS_DATASET_KEY` root key).
+    let encryption = props
+        .iter()
+        .find(|(k, _)| k == "encryption")
+        .map(|(_, v)| v.clone());
 
     let payload = serde_json::json!({
         "name": name,
@@ -111,10 +153,19 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = pool
-                .spa
-                .create_dataset(rel, &oxidefs_server::spa_engine::RealTime)
-            {
+            let res = if let Some(cipher_name) = &encryption {
+                let (cipher, key) = encryption_root_key(name, cipher_name)?;
+                pool.spa.create_dataset_crypt(
+                    rel,
+                    cipher,
+                    &key,
+                    &oxidefs_server::spa_engine::RealTime,
+                )
+            } else {
+                pool.spa
+                    .create_dataset(rel, &oxidefs_server::spa_engine::RealTime)
+            };
+            if let Err(e) = res {
                 eprintln!(
                     "{}",
                     oxidefs_server::engine::error_message("create", name, &e)

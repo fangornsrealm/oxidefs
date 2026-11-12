@@ -106,6 +106,37 @@ impl Spa {
             .create_dataset(name, Txg::from_u64(self.txg.lock().ensure_open_txg()))
     }
 
+    /// Create an **encrypted** dataset under the pool root (C `zfs create
+    /// -o encryption=<cipher>`) at the current txg: the dataset record plus
+    /// the wrapped key bundle (the hidden `keydata` property) generated
+    /// under the caller's raw root key. See
+    /// [`DslPool::create_dataset_crypt`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — a non-cipher `crypt` or a mis-sized
+    ///   root key;
+    /// - as [`Self::create_dataset`].
+    pub fn create_dataset_crypt(
+        &mut self,
+        name: &str,
+        crypt: crate::crypt::ZioCrypt,
+        root_key: &[u8],
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        self.dsl.create_dataset_crypt(
+            name,
+            crypt,
+            root_key,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
+    }
+
     /// Create a snapshot at the current txg (C `zfs snapshot` →
     /// `dsl_dataset_create_snapshot` → `dsl_dataset_snapshot_sync`): the
     /// pool's open txg stamps the record, never a caller-supplied one (a

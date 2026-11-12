@@ -72,6 +72,10 @@ pub use oxidefs_zfs::resume::ResumeToken;
 pub use oxidefs_zfs::zfsfs::{
     read_superblock, space_sink_from_concrete, SpaceSink, Zfs, ZFS_ROOT_OBJECT,
 };
+// Re-export the dataset-encryption surface so the CLIs can drive
+// `ofs create -o encryption=...` and root-key unlock without a direct
+// `oxidefs-zfs` dependency.
+pub use oxidefs_zfs::crypt::{from_hex, ZioCrypt, ZIO_CRYPT_ON_VALUE};
 use oxidefs_zfs::{ArcCache, Objset, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
 
 use serde::{Deserialize, Serialize};
@@ -95,7 +99,8 @@ pub use registry::{
     BLOCK_SIZE, FIXED_NOW,
 };
 pub use zpl::{
-    error_message, resolve_path, zpl_create, zpl_mount, zpl_mount_in_pool, zpl_vdev_path, ZplMount,
+    error_message, resolve_path, zpl_create, zpl_mount, zpl_mount_in_pool, zpl_mount_in_pool_keyed,
+    zpl_vdev_path, ZplMount,
 };
 // The private helpers the sibling submodules and the tests share (a glob in
 // this module makes them reachable through each submodule's `use super::*;`).

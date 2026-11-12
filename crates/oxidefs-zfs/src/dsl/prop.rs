@@ -924,6 +924,18 @@ pub const KNOWN_PROPS: &[DslPropDesc] = &[
         PROP_TYPE_FS | PROP_TYPE_VOL,
         false,
     ),
+    // C `ZPROP_HIDDEN`: the dataset's wrapped key data (the master + HMAC
+    // key bundle under the root key, `keyformat` = raw). Settable only at
+    // dataset creation — the value is `DatasetKey::encode_hex`.
+    prop(
+        "keydata",
+        DslPropKind::Str,
+        DslPropDefault::Str("none"),
+        false,
+        false,
+        PROP_TYPE_FS | PROP_TYPE_VOL,
+        true,
+    ),
     prop(
         "special_small_blocks",
         DslPropKind::Int,
@@ -2147,10 +2159,26 @@ mod tests {
                 "{name} defaults to 0"
             );
         }
-        // The D7 registry (C 2.4.4 Klara): the full 85-entry set in C
-        // `ZFS_PROP_*` enum order, with the C flag semantics and the Klara
-        // defaults.
-        assert_eq!(KNOWN_PROPS.len(), 85, "the D7 registry is the full C set");
+        // The D7 registry (C 2.4.4 Klara): the full 85-entry C `ZFS_PROP_*`
+        // set (in C enum order, with the C flag semantics and the Klara
+        // defaults), plus `keydata` — the hidden key-persistence property
+        // (upstream OpenZFS `ZFS_PROP_KEYDATA`; this Klara fork manages the
+        // wrapped key data via the keyring / `KEYSTATUS` rather than exposing
+        // it as a property, so OX adds it explicitly to persist the dataset
+        // key). Hence 86.
+        assert_eq!(
+            KNOWN_PROPS.len(),
+            86,
+            "the D7 registry is the full C set + keydata"
+        );
+        assert!(
+            prop_known("keydata"),
+            "keydata is the hidden key-persistence prop"
+        );
+        assert!(
+            prop_desc("keydata").expect("keydata").hidden,
+            "keydata is hidden"
+        );
         assert_eq!(KNOWN_PROPS[0].name, "type");
         assert_eq!(
             KNOWN_PROPS.last().expect("registry is non-empty").name,
