@@ -1,8 +1,8 @@
 //! K6-7 resume-token golden test (`61_PLAN_K6.md` §2.5).
 //!
 //! Pins the Rust [`oxidefs_zfs::resume`] codec against the *installed*
-//! OpenZFS C implementation (zfs-2.4.4, built from the sibling source tree
-//! this repository lives in), using the same compile-a-C-probe pattern as
+//! OpenZFS C implementation (zfs-2.4.4), using the same compile-a-C-probe
+//! pattern as
 //! `abi_test.rs`:
 //!
 //! * **A — nvlist wire format.** C `nvlist_pack` (libnvpair) of the fixed
@@ -22,7 +22,7 @@
 //!
 //! The goldens are the installed C libraries: `/usr/lib/libnvpair.so`,
 //! `/usr/lib/libzfs.so`, zlib.  The probe compiles against the installed
-//! libzfs headers (`/usr/include/libzfs`) with the sibling tree's libspl
+//! libzfs headers (`/usr/include/libzfs`) with the vendored tree's libspl
 //! shims for the Illumos typedefs the nvpair header needs (the same trick
 //! `abi_test.rs` uses for the kernel headers).  Without the installed
 //! libraries this golden test cannot run and panics with a clear message
@@ -68,7 +68,7 @@ fn zfs_root() -> PathBuf {
     env::var_os("ABI_ZFS_ROOT")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| manifest_dir().join("../../.."))
+        .unwrap_or_else(|| manifest_dir().join("../../zfs-2.4.4"))
 }
 
 /// Find a C compiler on `PATH` (same search as `abi_test.rs`).
@@ -155,7 +155,7 @@ fn compile_probe() -> PathBuf {
         let mut cmd = Command::new(&compiler);
         cmd.arg(&src).arg("-o").arg(&out);
         // Installed libzfs headers first (they match the installed .so's),
-        // then the sibling tree's libspl shims for the Illumos typedefs
+        // then the vendored tree's libspl shims for the Illumos typedefs
         // (`uint_t`, `boolean_t`, …) the installed `sys/nvpair.h` needs.
         cmd.arg("-I").arg(LIBZFS_INCLUDE);
         cmd.arg("-I").arg(zfs_root().join("lib/libspl/include"));

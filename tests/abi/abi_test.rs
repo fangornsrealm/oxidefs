@@ -19,9 +19,9 @@
 //!    values.  This is the actual "does our Rust mirror match the wire"
 //!    assertion the plan calls for.
 //!
-//! The OpenZFS include tree defaults to the sibling of this project
-//! (`<manifest_dir>/../../..` — the OpenZFS 2.4.4 source tree that this
-//! repository sits in).  Override the tree root with:
+//! The OpenZFS include tree defaults to the vendored OpenZFS 2.4.4
+//! source tree inside this project (`<manifest_dir>/../../zfs-2.4.4`).
+//! Override the tree root with:
 //!
 //! * `ABI_ZFS_ROOT` — checked first;
 //! * `ABI_ZFS_INCLUDE` — checked second (same meaning: the tree root).
@@ -110,7 +110,7 @@ fn golden_path() -> PathBuf {
 /// `lib/libspl/include/…`.
 ///
 /// Resolution order: `ABI_ZFS_ROOT` → `ABI_ZFS_INCLUDE` →
-/// `<manifest_dir>/../../..` (the sibling OpenZFS tree).
+/// `<manifest_dir>/../../zfs-2.4.4` (the vendored OpenZFS tree).
 fn zfs_root() -> PathBuf {
     for var in ["ABI_ZFS_ROOT", "ABI_ZFS_INCLUDE"] {
         if let Some(val) = env::var_os(var) {
@@ -120,7 +120,7 @@ fn zfs_root() -> PathBuf {
             }
         }
     }
-    manifest_dir().join("../../..")
+    manifest_dir().join("../../zfs-2.4.4")
 }
 
 /// The four include directories the probe needs: the libspl shims (which

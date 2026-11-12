@@ -24,8 +24,9 @@
 //! NFKC/NFC rejecting certain ligatures, coarse combining classes, no
 //! reordering) — is the specification, not RFC 3629/Unicode D&D.
 //!
-//! The OpenZFS source tree is expected at `/home/alexander/zfs`
-//! (override with `U8_ORACLE_ZFS_ROOT`). Requires a C compiler on
+//! The OpenZFS source tree defaults to the vendored `zfs-2.4.4` tree
+//! inside this project (override with `U8_ORACLE_ZFS_ROOT`). Requires a
+//! C compiler on `PATH`.
 //! `PATH`. The oracle compile is serialised with an advisory `flock(2)`
 //! lockfile (mirroring `zstd_oracle_test.rs`).
 
@@ -44,8 +45,9 @@ const ORACLE_C_REL: &str = "../../tests/oracle/u8_textprep_oracle.c";
 const SHIM_REL: &str = "../../tests/oracle/u8_textprep_shim";
 /// The parity corpus.
 const CORPUS_REL: &str = "../../tests/oracle/u8_textprep_corpus.txt";
-/// Default location of the OpenZFS source tree (the C reference).
-const DEFAULT_ZFS_ROOT: &str = "/home/alexander/zfs";
+/// Default location of the OpenZFS source tree (the C reference),
+/// relative to the crate manifest dir (the vendored tree in this project).
+const DEFAULT_ZFS_ROOT_REL: &str = "../../zfs-2.4.4";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -64,7 +66,7 @@ fn manifest_dir() -> PathBuf {
 fn zfs_root() -> PathBuf {
     let root = match env::var_os("U8_ORACLE_ZFS_ROOT") {
         Some(override_path) => PathBuf::from(override_path),
-        None => PathBuf::from(DEFAULT_ZFS_ROOT),
+        None => manifest_dir().join(DEFAULT_ZFS_ROOT_REL),
     };
     let c_source = root.join("module/unicode/u8_textprep.c");
     let header = root.join("include/sys/u8_textprep.h");
