@@ -72,8 +72,11 @@
   (2026-10-29, `99.08_O11_destroy_hard_mimic.md` — Phase 3+4 done:
   refuse-never-corrupt gate + durable-root fix, space-map invariant test,
   M2 live PASS 19/0; 1286 suites green).** O12: write path (feature
-  enablement) implemented 2026-11-15 (see §4 O12); decision table + L1/L2/L3
-  parity gates still open.**
+  enablement) + decision table
+  (`tests/parity/ops/o12_zpool_upgrade.md`) + the read-side L4 pin
+  (`import_reads_every_feature_state_on_a_toggled_c_pool`) all CLOSED
+  2026-11-15 (see §4 O12); only the L1/L2/L3 live-C byte bars remain open
+  (Wedge discipline — a supervised C session is required).**
   Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match **including the vendor entries**
@@ -84,7 +87,9 @@
   upgrade` / `zpool set feature@x=enabled` on-disk effects) is implemented
   (O12, 2026-11-15 — `DslPool::feature_enable` + the Spa/SpaPool/CLI/
   control-plane layers, §4 O12); the *read* side (import a C pool with each
-  feature toggled) is part of the O12 L3 gate, not started.
+  feature toggled) is L4-verified
+  (`import_reads_every_feature_state_on_a_toggled_c_pool`, 2026-11-15) —
+  its live-C bar is the O12 L3 gate.
 - **Phase 2 (per-op green bars):** **O1 = structurally complete.**
   Closed (L1 + L4): D1 pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata,
   D4 3-DVA blkptr, D5 `$ORIGIN` snapshot + clone bookkeeping (zapified root
@@ -201,9 +206,12 @@
   + 123/123 suites green. **O11 ✅ CLOSED (2026-10-29,
   `99.08_O11_destroy_hard_mimic.md` — gate + durable-root fix, P3.2
   space-map invariant, P3.3 ledger §6, P4.1 M2 live PASS 19/0; 1286
-  suites green).** O12: write path (feature enablement) implemented
-  2026-11-15 (`DslPool::feature_enable` + Spa/SpaPool/CLI/control layers,
-  §4 O12); decision table + L1/L2/L3 gates open.**
+  suites green).** O12: write path (feature enablement) + decision table +
+  read-side L4 pin CLOSED 2026-11-15 (`DslPool::feature_enable` +
+  Spa/SpaPool/CLI/control layers +
+  `tests/parity/ops/o12_zpool_upgrade.md` +
+  `import_reads_every_feature_state_on_a_toggled_c_pool`, §4 O12);
+  L1/L2/L3 live-C bars open.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -949,8 +957,11 @@ release CLI rebuilt (`opool`, `ofs`).
 
 ### O12 `zpool upgrade` / feature toggle — Core
 
-**STATUS (2026-11-15): ✅ Rust write path (feature enablement) implemented** —
-the prior "still missing" gap is closed:
+**STATUS (2026-11-15): ✅ CLOSED at L4 (logic)** — the write path (feature
+enablement), the decision table
+(`tests/parity/ops/o12_zpool_upgrade.md`), and the read-side L4 pin are all
+done; D1–D4 are ✅ PARITY on code. Only the L1/L2/L3 live-C byte bars
+remain (Wedge discipline). The prior "still missing" gap is closed:
 - `PoolFeature` (47 entries, `dsl/feature.rs`) now carries C's
   `ACTIVATE_ON_ENABLE` / `fi_depends` / `NO_UPGRADE` metadata; helpers
   `feature_uname` / `feature_by_name` (C `zfeature_uname` / `zpool_set`
@@ -991,9 +1002,15 @@ the prior "still missing" gap is closed:
   all suites green (the `upgrade` happy-path test now pins the C no-upgrade
   outcome instead of the wire descriptor); `oxidefs-fuse` 86+8+1 green
   (userspace matrix row 10 flipped to a success row).
-- **Still open:** the parity decision table (`tests/parity/ops/o12_*.md`) +
-  L1 (refcount ZAP byte-parity on a C pool), L2 (C `zpool upgrade` on an OX
-  pool), L3 (OX import of a C pool with each feature toggled).
+- **Closed 2026-11-15:** the parity decision table
+  (`tests/parity/ops/o12_zpool_upgrade.md`) — D1–D4 all ✅ PARITY on code,
+  the read-side L4 pin
+  (`upgrade.rs::import_reads_every_feature_state_on_a_toggled_c_pool`),
+  and the L4 logic bar (write + read + gate + status + render) all green.
+- **Still open (live C, Wedge discipline):** L1 (refcount ZAP byte-parity
+  on a C pool), L2 (C `zpool upgrade` on an OX pool), L3 (OX import of a
+  C pool with each feature toggled) — the L3 read half is now L4-pinned;
+  the live bars only verify the bytes against a real C pool.
 
 - **C path:** `zpool_upgrade` → `spa_feature_upgrade` (`spa.c`:
   `spa_feature_table_write` per feature, refcount inc via `feature_sync`
@@ -1001,9 +1018,12 @@ the prior "still missing" gap is closed:
 - **Rust:** `dsl/feature.rs` — `POOL_FEATURES` (47 entries incl. vendor;
   fresh-pool ZAPs written at create in `dsl/pool/create.rs`: for_read/
   for_write refcounts, enabled-txg, NUL-terminated descriptions). **Closed
-  2026-11-15:** the `zpool upgrade` / `zpool set feature@x=enabled` path —
-  see the STATUS block above. **Still missing:** reading every C-enabled
-  state on import (a C pool with each feature toggled — the L3 gate).
+  2026-11-15:** the `zpool upgrade` / `zpool set feature@x=enabled` path,
+  the decision table (`tests/parity/ops/o12_zpool_upgrade.md`), and the
+  read-side L4 pin
+  (`upgrade.rs::import_reads_every_feature_state_on_a_toggled_c_pool`) —
+  reading every C-enabled state on import is now L4-verified (the L3 gate's
+  read half); see the STATUS block above and the table.
 - **Layers:** L0 (feature table: all 2.4.4 features, GUIDs, flags,
   default-enabled), L4, L1 (refcount ZAP contents byte-parity — the earlier
   zdb `expected 0 != actual 1` line is this gate), L2 (C upgrade on OX

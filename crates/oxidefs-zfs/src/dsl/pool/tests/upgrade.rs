@@ -191,3 +191,125 @@ pub(super) fn feature_enable_enables_stripped_dependencies() {
         );
     }
 }
+
+// -- O12 read side: the L3 gate ("OX import of a C pool with each feature
+//    toggled"), pinned at L4 (C `spa_feature_stats_from_disk`, `spa.c:6719`
+//    → the union of the two feature ZAPs; C `zpool_prop_get_feature`,
+//    `libzfs_pool.c:1145` → the refcount-to-state render: absent → disabled,
+//    0 → enabled, >0 → active).
+//
+// The write-path pins above (and `feature_stats_is_the_union_of_both_feature_
+// zaps`, create.rs) verify the read union on a **fresh OX pool**. This pin
+// verifies the same read surface on a C-shaped pool **after an A→B import**,
+// with the features each in a distinct C state — the L3 gate's read half.
+
+/// The three C feature states, each demonstrated on a feature in a
+/// different target ZAP (the union must span both):
+///   ACTIVE   — `org.illumos:lz4_compress`     (for_read,  refcount 1)
+///   ACTIVE   — `com.delphix:spacemap_histogram` (for_write, refcount 6)
+///   ENABLED  — `com.delphix:async_destroy`     (for_write, refcount 0)
+///   DISABLED — `com.datto:encryption`          (for_read,  absent)
+#[test]
+pub(super) fn import_reads_every_feature_state_on_a_toggled_c_pool() {
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    let (mut pool, _root) = new_layout_pool(mem.clone());
+    // Materialize the space maps (the A→B import seeds the C space
+    // allocator from them) — the proven pattern from the P3.1 gate tests.
+    pool.sync(TXG).expect("sync (materialize the space maps)");
+
+    // Drop `encryption` from its target ZAPs → the DISABLED state (C: the
+    // feature's refcount entry is absent from the union). The other three
+    // are already in their target states on a fresh pool.
+    strip_feature(&mut pool, "com.datto:encryption");
+
+    // The pre-import state (the union spans both ZAPs).
+    let pre = pool.feature_stats(TXG).expect("pre-import feature_stats");
+    assert_eq!(
+        pre.get_u64("org.illumos:lz4_compress"),
+        Some(1),
+        "active (for_read)"
+    );
+    assert_eq!(
+        pre.get_u64("com.delphix:spacemap_histogram"),
+        Some(6),
+        "active (for_write)"
+    );
+    assert_eq!(
+        pre.get_u64("com.delphix:async_destroy"),
+        Some(0),
+        "enabled (for_write)"
+    );
+    assert_eq!(
+        pre.get_u64("com.datto:encryption"),
+        None,
+        "disabled (absent)"
+    );
+
+    // Persist the removal. The ZAP update re-wrote the MOS dnode array in
+    // place, so mark the MOS dirty so the sync re-assembles the root and
+    // refreshes the durable `ub_rootbp` (the proven gate-test pattern).
+    pool.mos_dirty = true;
+    pool.sync(TXG).expect("sync (persist the toggles)");
+    let root = pool.last_mos_root().expect("a refreshed MOS root");
+    let ms_array = pool.metaslab_array_obj();
+
+    // The A→B import: OX reads the C pool's feature state from disk.
+    let pool2 = DslPool::open_from_c_root(
+        "tank",
+        arc(),
+        DslExecutor::new(MockExecutor::with_memory(mem.clone())),
+        TXG,
+        root,
+        VDEV,
+        Some(ASHIFT),
+        None,
+        ms_array,
+        None,
+        entropy(),
+    )
+    .expect("import the C pool");
+
+    // The read surface returns the union with each feature's exact refcount
+    // — the state C's `zpool get feature@` renders (absent → disabled,
+    // 0 → enabled, >0 → active). Each of the four toggled states must
+    // survive the import.
+    let stats = pool2
+        .feature_stats(TXG)
+        .expect("feature_stats is read-only");
+    assert_eq!(
+        stats.get_u64("org.illumos:lz4_compress"),
+        Some(1),
+        "active (for_read) reads back refcount 1"
+    );
+    assert_eq!(
+        stats.get_u64("com.delphix:spacemap_histogram"),
+        Some(6),
+        "active (for_write) reads back refcount 6"
+    );
+    assert_eq!(
+        stats.get_u64("com.delphix:async_destroy"),
+        Some(0),
+        "enabled (for_write) reads back refcount 0"
+    );
+    assert_eq!(
+        stats.get_u64("com.datto:encryption"),
+        None,
+        "disabled reads back absent"
+    );
+    assert_eq!(
+        stats.len(),
+        46,
+        "the union has 46 entries (47 − the disabled one)"
+    );
+
+    // The refuse-never-corrupt gate stays OPEN on this pool: every active
+    // feature (`lz4_compress`, `spacemap_histogram`) is inside OX's modeled
+    // active set, and the disabled one is absent — the pool is fully
+    // modeled, so the mutating verbs are permitted (the P3.1 gate's
+    // allow-half, pinned end-to-end by the `gate_allows_*` tests).
+    assert_eq!(
+        pool2.mutate_gate,
+        MutateGate::Modeled,
+        "the modeled pool's gate stays open"
+    );
+}
