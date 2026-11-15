@@ -22,8 +22,8 @@ two strategies, the wire format, and the green gates).
 | Gate | Command | Bar |
 |---|---|---|
 | **G1 (L0)** | `make userspace-test` (runs L0) | `oxidefs-nvpair`/`oxidefs-core`/`oxidefs-ioctl`/`oxidefs-safe` green; `ZfsCmd` offset const-asserts pass |
-| **G2 (L1)** | `cargo test -p oxidefs-fuse --test userspace` | all **44** `IocCmd` rows: registered → masked-golden + correct `errno`; the 12 unregistered arms → `EOPNOTSUPP` (NotSupported); negatives → C-parity `errno` |
-| **G3 (L1 record)** | `bash tests/userspace-kernel/record.sh` (or `make userspace-test`) | complete `fixtures/` + `manifest.tsv` (44 `.req` / 44 `.resp` / 44 manifest rows), no FAIL |
+| **G2 (L1)** | `cargo test -p oxidefs-fuse --test userspace` | all **58** `IocCmd` rows: registered → masked-golden + correct `errno`; the 11 unregistered arms → `EOPNOTSUPP` (NotSupported); negatives → C-parity `errno` |
+| **G3 (L1 record)** | `bash tests/userspace-kernel/record.sh` (or `make userspace-test`) | complete `fixtures/` + `manifest.tsv` (58 `.req` / 58 `.resp` / 58 manifest rows), no FAIL |
 | **G4 (L2 replay)** | `REPLAY_KERNEL=1 bash tests/userspace-kernel/replay.sh` | PASS or a documented SKIP/DIFF for every row; **module refcount 0 at exit** |
 
 Run L0+L1 (no root) with `make userspace-test`; the L2 opt-in leg with
@@ -92,7 +92,7 @@ tests/userspace-kernel/
 ├── lib.sh               harness helpers (ok/fail/skip, summary.tsv, refcount guard)
 ├── summary.tsv          G4 per-row classification (written by replay.sh)
 └── fixtures/
-    ├── NN_<command>.req / .resp    one pair per IocCmd::ALL row (44 rows)
+    ├── NN_<command>.req / .resp    one pair per IocCmd::ALL row (58 rows)
     └── manifest.tsv                fixture  cmd  case  errno  cmd_num
 ```
 

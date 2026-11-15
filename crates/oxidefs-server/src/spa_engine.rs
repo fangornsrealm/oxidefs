@@ -766,6 +766,45 @@ impl SpaPool {
         self.spa.sync(&RealTime)
     }
 
+    /// Upgrade the pool (C `zpool upgrade`): enable every supported feature
+    /// that is not yet enabled, skipping the `NO_UPGRADE` ones (C
+    /// `upgrade_enable_all`), and commit once.
+    ///
+    /// Returns the feature names newly enabled — empty when the pool already
+    /// has all supported and requested features enabled (C "already has all
+    /// supported and requested features enabled").
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as [`Spa::upgrade_features`].
+    pub fn upgrade(&mut self) -> OxideResult<Vec<String>> {
+        self.spa.upgrade_features(&RealTime)
+    }
+
+    /// Enable a single pool feature by name (C `zpool set
+    /// feature@<name>=enabled` → `spa_feature_enable`), and commit when it
+    /// was newly enabled.
+    ///
+    /// `name` is the feature's user-facing name (C `zfeature_uname`, the
+    /// GUID suffix after its `:`) — or the GUID itself.
+    ///
+    /// Returns `true` when the feature was newly enabled, `false` when it
+    /// was already present (C's no-op branch).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::NotSupported`] — the feature name is not in the pool's
+    ///   feature table (C "feature '<name>' unsupported by kernel");
+    /// - as [`Spa::enable_feature`].
+    pub fn set_feature(&mut self, name: &str) -> OxideResult<bool> {
+        let guid = oxidefs_zfs::dsl::feature::feature_by_name(name)
+            .map(|f| f.guid)
+            .ok_or(Error::NotSupported)?;
+        self.spa.enable_feature(guid, &RealTime)
+    }
+
     /// Export the pool (C `zpool export`): commit the data layers, write
     /// the `POOL_STATE_EXPORTED` labels (config + uberblock as a pair at the
     /// committed txg — the invariant C's import enforces), and close the

@@ -12,9 +12,12 @@
 //!   once it implements these verbs.
 //! * **JSON** — the `--json` descriptor is a well-formed document.
 //!
-//! The engine deliberately reports these verbs as `NotSupported` today (see the
-//! `unsupported_commands` contract tests in `oxidefs-fuse`); these tests pin the
-//! *CLI surface* — arg handling + no-pool parity + the descriptor it emits.
+//! The engine reports `checkpoint` / `history` as `NotSupported` today (see
+//! the `unsupported_commands` contract tests in `oxidefs-fuse`); these tests
+//! pin the *CLI surface* — arg handling + no-pool parity + the descriptor
+//! they emit. `upgrade` is now a real engine verb (O12): the happy path
+//! pins C `zpool upgrade`'s "all features already enabled" outcome instead
+//! of the descriptor.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -127,7 +130,7 @@ fn checkpoint_emits_the_pool_checkpoint_descriptor() {
 }
 
 #[test]
-fn upgrade_emits_the_pool_upgrade_descriptor() {
+fn upgrade_reports_all_features_enabled() {
     let (dir, _img) = make_pool();
     let got = opool(Some(dir.path()), &["upgrade", "tank"]);
     assert!(
@@ -135,12 +138,16 @@ fn upgrade_emits_the_pool_upgrade_descriptor() {
         "upgrade failed: {}",
         String::from_utf8_lossy(&got.stderr)
     );
-    let out = String::from_utf8_lossy(&got.stdout);
+    // C `zpool upgrade` on a pool whose features are all enabled: the
+    // "already has all supported and requested features enabled" line on
+    // stderr, nothing on stdout.
+    let err = String::from_utf8_lossy(&got.stderr);
     assert!(
-        out.contains("PoolUpgrade"),
-        "expected the PoolUpgrade descriptor: {out}"
+        err.contains("Pool 'tank' already has all supported and requested features enabled."),
+        "expected the C all-features-enabled line, got: {err}"
     );
-    assert!(out.contains("0x005a09"), "expected cmd_num 0x005a09: {out}");
+    let out = String::from_utf8_lossy(&got.stdout);
+    assert!(out.is_empty(), "stdout must be empty, got: {out}");
 }
 
 #[test]

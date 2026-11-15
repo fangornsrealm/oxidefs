@@ -187,4 +187,64 @@ impl Spa {
             Txg::from_u64(self.txg.lock().ensure_open_txg()),
         )
     }
+
+    /// Enable one pool feature (C `zpool set feature@<name>=enabled` →
+    /// `spa_feature_enable` → `feature_enable_sync`): enable it (and its
+    /// dependencies) at the current txg, then commit.
+    ///
+    /// Returns `true` when the feature was newly enabled, `false` when it was
+    /// already present (C's no-op branch).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::NotSupported`] — the feature is not in the pool's feature
+    ///   table;
+    /// - as [`DslPool::feature_enable`] and [`Self::sync`].
+    pub fn enable_feature(&mut self, guid: &str, time: &dyn TimeSource) -> OxideResult<bool> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        let newly = self
+            .dsl
+            .feature_enable(guid, Txg::from_u64(self.txg.lock().ensure_open_txg()))?;
+        if newly {
+            self.sync(time)?;
+        }
+        Ok(newly)
+    }
+
+    /// Enable every pool feature `zpool upgrade` would (C `upgrade_enable_all`,
+    /// zpool_main.c): iterate the table in registration order, skip the
+    /// `NO_UPGRADE` features and the already-enabled, and enable the rest — a
+    /// single commit at the end.
+    ///
+    /// Returns the names newly enabled (C `zpool upgrade`'s display names,
+    /// C `zfeature_uname`), in that order — empty for a pool whose
+    /// features are all already enabled (the `zpool upgrade` "already has all
+    /// supported and requested features enabled" path).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as [`Self::enable_feature`].
+    pub fn upgrade_features(&mut self, time: &dyn TimeSource) -> OxideResult<Vec<String>> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        let txg = Txg::from_u64(self.txg.lock().ensure_open_txg());
+        let mut enabled = Vec::new();
+        for f in crate::dsl::feature::POOL_FEATURES {
+            if f.no_upgrade {
+                continue;
+            }
+            if self.dsl.feature_enable(f.guid, txg)? {
+                enabled.push(crate::dsl::feature::feature_uname(f.guid).to_owned());
+            }
+        }
+        if !enabled.is_empty() {
+            self.sync(time)?;
+        }
+        Ok(enabled)
+    }
 }

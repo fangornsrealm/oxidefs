@@ -473,6 +473,7 @@ mod records;
 mod snaps;
 mod space;
 mod sync;
+mod upgrade;
 
 use croot::*;
 use import::*;

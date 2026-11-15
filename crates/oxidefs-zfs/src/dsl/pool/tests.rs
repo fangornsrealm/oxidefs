@@ -32,6 +32,7 @@ mod import;
 mod snaps;
 mod space;
 mod sync;
+mod upgrade;
 mod volumes;
 
 use common::*;

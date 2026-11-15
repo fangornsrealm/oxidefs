@@ -5,7 +5,8 @@ use oxidefs_core::pool::PoolConfig;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_SET_PROPS};
 
 use crate::common::{
-    dispatch_via_fuse, emit_cmd, pool_exists, set_no_pool, usage_error, CommandDescriptor,
+    dispatch_via_fuse, emit_cmd, engine_err_text, engine_mode, pool_exists, set_no_pool,
+    usage_error, CommandDescriptor,
 };
 
 /// Usage body (C `zpool set` `usage(B_FALSE)`), byte-exact.
@@ -95,7 +96,56 @@ pub(crate) fn cmd_set(
             std::process::exit(1);
         }
     }
+    // Engine path (C `zpool set feature@<name>=…`): enable a pool feature
+    // on the SPA pool.
+    if engine_mode() {
+        if let Some((prop, value)) = prop_value.split_once('=') {
+            if let Some(name) = prop.strip_prefix("feature@") {
+                return set_feature_engine(name, value, pool);
+            }
+        }
+    }
     emit_cmd(IocCmd::PoolSetProps, desc, mount, json)
+}
+
+/// Engine-mode `opool set feature@<name>=…` (C `zpool_set`'s `feature@`
+/// handling, `zpool_main.c`): the unknown-feature and `disabled` / bad-value
+/// rejections (the live-C messages, rc 1); `enabled` enables the feature on
+/// the SPA pool (C `zpool set feature@<name>=enabled`) — silent on success.
+///
+/// The pool-existence check already ran in [`cmd_set`] (C `zf_open` order).
+fn set_feature_engine(name: &str, value: &str, pool: &str) -> Result<()> {
+    // C `zpool_set`: `zfeature_check` first — "feature '<name>' unsupported
+    // by kernel" (rc 1), regardless of the value.
+    if oxidefs_core::feature::feature_by_name(name).is_none() {
+        eprintln!("feature '{name}' unsupported by kernel");
+        std::process::exit(1);
+    }
+    match value {
+        "disabled" => {
+            eprintln!(
+                "cannot set property for '{pool}': property 'feature@{name}' can only be set to 'disabled' at creation time"
+            );
+            std::process::exit(1);
+        }
+        "enabled" => {
+            let root = oxidefs_server::engine::default_root();
+            if !oxidefs_server::spa_engine::spa_pool_registered(&root, pool) {
+                set_no_pool(pool);
+            }
+            let mut spa = oxidefs_server::spa_engine::SpaPool::open(&root, pool)
+                .map_err(|e| anyhow::anyhow!(engine_err_text(pool, "set", &e)))?;
+            spa.set_feature(name)
+                .map_err(|e| anyhow::anyhow!(engine_err_text(pool, "set feature", &e)))?;
+            Ok(())
+        }
+        _ => {
+            eprintln!(
+                "cannot set property for '{pool}': property 'feature@{name}' can only be set to 'enabled' or 'disabled'"
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]

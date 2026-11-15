@@ -76,6 +76,7 @@ pub mod cabi;
 pub mod cabi_fields;
 pub mod dataset;
 pub mod error;
+pub mod feature;
 pub mod format;
 pub mod pool;
 pub mod tunables;

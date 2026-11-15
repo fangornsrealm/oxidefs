@@ -106,7 +106,7 @@ pub fn dispatch_control(
         IocCmd::PoolTryImport => pool_tryimport(ctx, payload),
         IocCmd::PoolScan => Err(Error::NotSupported),
         IocCmd::PoolFreeze => Err(Error::NotSupported),
-        IocCmd::PoolUpgrade => Err(Error::NotSupported),
+        IocCmd::PoolUpgrade => pool_upgrade(ctx, payload),
         IocCmd::PoolGetHistory => Err(Error::NotSupported),
 
         // ── Vdev introspection ─────────────────────────────────────
@@ -533,15 +533,74 @@ fn pool_set_props(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResul
     let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
     let name = p
         .get("name")
+        .or_else(|| p.get("pool"))
+        .and_then(|v| v.as_str())
+        .ok_or(Error::InvalidArgument)?;
+
+    let _pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
+
+    // C `zpool set feature@<name>=…` (in-memory registry: pools are
+    // created with every feature enabled, so `enabled` is the success
+    // no-op; an unknown feature is C "feature '<name>' unsupported by
+    // kernel").
+    if let Some(prop) = p.get("prop").and_then(|v| v.as_str()) {
+        if let Some((feature, value)) = prop
+            .strip_prefix("feature@")
+            .and_then(|rest| rest.split_once('='))
+        {
+            if oxidefs_core::feature::feature_by_name(feature).is_none() {
+                return Err(Error::NotSupported);
+            }
+            match value {
+                "enabled" => {
+                    return Ok(DispatchResult {
+                        command: IocCmd::PoolSetProps.to_string(),
+                        cmd_num: IocCmd::PoolSetProps.to_u32(),
+                        payload: serde_json::json!({
+                            "name": name,
+                            "prop": prop,
+                            "set": true,
+                            "feature_enabled": true,
+                        })
+                        .to_string(),
+                    });
+                }
+                // C: `disabled` / any other value is rejected.
+                _ => return Err(Error::InvalidArgument),
+            }
+        }
+    }
+
+    Ok(DispatchResult {
+        command: IocCmd::PoolSetProps.to_string(),
+        cmd_num: IocCmd::PoolSetProps.to_u32(),
+        payload: serde_json::json!({ "name": name, "set": true }).to_string(),
+    })
+}
+
+/// `zpool upgrade` (C `zpool_upgrade`): the in-memory registry's pools
+/// carry every feature enabled at creation, so the upgrade is the C
+/// "already has all supported and requested features enabled" success
+/// no-op (no feature list to report).
+fn pool_upgrade(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
+    let p: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidArgument)?;
+    let name = p
+        .get("name")
+        .or_else(|| p.get("pool"))
         .and_then(|v| v.as_str())
         .ok_or(Error::InvalidArgument)?;
 
     let _pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
 
     Ok(DispatchResult {
-        command: IocCmd::PoolSetProps.to_string(),
-        cmd_num: IocCmd::PoolSetProps.to_u32(),
-        payload: serde_json::json!({ "name": name, "set": true }).to_string(),
+        command: IocCmd::PoolUpgrade.to_string(),
+        cmd_num: IocCmd::PoolUpgrade.to_u32(),
+        payload: serde_json::json!({
+            "name": name,
+            "upgraded": true,
+            "enabled": [],
+        })
+        .to_string(),
     })
 }
 
@@ -1958,7 +2017,6 @@ mod tests {
         for cmd in [
             IocCmd::PoolScan,
             IocCmd::PoolFreeze,
-            IocCmd::PoolUpgrade,
             IocCmd::PoolGetHistory,
             IocCmd::PoolCheckpoint,
             IocCmd::PoolDiscardCheckpoint,
@@ -2427,7 +2485,6 @@ mod tests {
         for cmd in [
             IocCmd::PoolScan,
             IocCmd::PoolFreeze,
-            IocCmd::PoolUpgrade,
             IocCmd::PoolGetHistory,
             IocCmd::PoolCheckpoint,
             IocCmd::PoolDiscardCheckpoint,
@@ -2541,6 +2598,64 @@ mod tests {
             serde_json::json!({"name":"tank"})
         )
         .is_ok());
+    }
+
+    #[test]
+    fn dispatch_pool_upgrade_reports_all_features_enabled() {
+        let ctx = ctx_with_pool("tank");
+        let r = dispatch(
+            &ctx,
+            IocCmd::PoolUpgrade,
+            serde_json::json!({"name":"tank"}),
+        )
+        .unwrap();
+        assert_eq!(r.cmd_num, IocCmd::PoolUpgrade.to_u32());
+        let v: serde_json::Value = serde_json::from_str(&r.payload).unwrap();
+        assert_eq!(v["name"], "tank");
+        assert_eq!(v["upgraded"], true);
+        assert!(v["enabled"].as_array().unwrap().is_empty());
+        // A missing pool must fail with PoolNotFound.
+        let res = dispatch(
+            &ctx,
+            IocCmd::PoolUpgrade,
+            serde_json::json!({"name":"nope"}),
+        );
+        assert!(matches!(res, Err(Error::PoolNotFound)));
+    }
+
+    #[test]
+    fn dispatch_pool_set_feature() {
+        let ctx = ctx_with_pool("tank");
+        // `enabled` — the success no-op (the registry's pools carry every
+        // feature enabled at creation).
+        let r = dispatch(
+            &ctx,
+            IocCmd::PoolSetProps,
+            serde_json::json!({"name":"tank","prop":"feature@lz4_compress=enabled"}),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r.payload).unwrap();
+        assert_eq!(v["feature_enabled"], true);
+        // Unknown feature — C "feature '<name>' unsupported by kernel".
+        let res = dispatch(
+            &ctx,
+            IocCmd::PoolSetProps,
+            serde_json::json!({"name":"tank","prop":"feature@no_such_feature=enabled"}),
+        );
+        assert!(matches!(res, Err(Error::NotSupported)));
+        // `disabled` (and any other value) is rejected (C rc 1).
+        let res = dispatch(
+            &ctx,
+            IocCmd::PoolSetProps,
+            serde_json::json!({"name":"tank","prop":"feature@lz4_compress=disabled"}),
+        );
+        assert!(matches!(res, Err(Error::InvalidArgument)));
+        let res = dispatch(
+            &ctx,
+            IocCmd::PoolSetProps,
+            serde_json::json!({"name":"tank","prop":"feature@lz4_compress=active"}),
+        );
+        assert!(matches!(res, Err(Error::InvalidArgument)));
     }
 
     #[test]

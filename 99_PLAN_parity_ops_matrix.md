@@ -71,15 +71,20 @@
   fixed; L2/L3 re-verify post-reboot). **O11 table ✅ CLOSED
   (2026-10-29, `99.08_O11_destroy_hard_mimic.md` — Phase 3+4 done:
   refuse-never-corrupt gate + durable-root fix, space-map invariant test,
-  M2 live PASS 19/0; 1286 suites green).** O12 table: ❌ not started.**
+  M2 live PASS 19/0; 1286 suites green).** O12: write path (feature
+  enablement) implemented 2026-11-15 (see §4 O12); decision table + L1/L2/L3
+  parity gates still open.**
   Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match **including the vendor entries**
   (`com.delphix:*`, `com.klarasystems:*` — `POOL_FEATURES` in
   `dsl/feature.rs`, written at O1 create with fresh-pool refcounts +
   enabled-txg + descriptions, pinned by
-  `pool_table_matches_the_c_2_4_4_fresh_pool`); the *read* side (import a C
-  pool with each feature toggled) is part of the O12 L3 gate, not started.
+  `pool_table_matches_the_c_2_4_4_fresh_pool`); the *write* side (`zpool
+  upgrade` / `zpool set feature@x=enabled` on-disk effects) is implemented
+  (O12, 2026-11-15 — `DslPool::feature_enable` + the Spa/SpaPool/CLI/
+  control-plane layers, §4 O12); the *read* side (import a C pool with each
+  feature toggled) is part of the O12 L3 gate, not started.
 - **Phase 2 (per-op green bars):** **O1 = structurally complete.**
   Closed (L1 + L4): D1 pool-dir extras, D2 per-vdev zaps, D3 LZ4 metadata,
   D4 3-DVA blkptr, D5 `$ORIGIN` snapshot + clone bookkeeping (zapified root
@@ -196,7 +201,9 @@
   + 123/123 suites green. **O11 ✅ CLOSED (2026-10-29,
   `99.08_O11_destroy_hard_mimic.md` — gate + durable-root fix, P3.2
   space-map invariant, P3.3 ledger §6, P4.1 M2 live PASS 19/0; 1286
-  suites green).** O12: not started.**
+  suites green).** O12: write path (feature enablement) implemented
+  2026-11-15 (`DslPool::feature_enable` + Spa/SpaPool/CLI/control layers,
+  §4 O12); decision table + L1/L2/L3 gates open.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -938,15 +945,61 @@ release CLI rebuilt (`opool`, `ofs`).
 
 ### O12 `zpool upgrade` / feature toggle — Core
 
+**STATUS (2026-11-15): ✅ Rust write path (feature enablement) implemented** —
+the prior "still missing" gap is closed:
+- `PoolFeature` (47 entries, `dsl/feature.rs`) now carries C's
+  `ACTIVATE_ON_ENABLE` / `fi_depends` / `NO_UPGRADE` metadata; helpers
+  `feature_uname` / `feature_by_name` (C `zfeature_uname` / `zpool_set`
+  name resolution).
+- `DslPool::feature_enable` (`dsl/pool/upgrade.rs`) mirrors C
+  `feature_enable_sync`'s 5-step order exactly (no-op check on the ONE
+  target ZAP → dependency recursion in C listed order → NUL-terminated
+  description → refcount stamp (`1` for `ACTIVATE_ON_ENABLE`, else `0`) →
+  `feature_enabled_txg` bookkeeping when that feature is enabled); no sync
+  (the `Spa` layer commits).
+- `Spa::enable_feature` / `Spa::upgrade_features` (C `upgrade_enable_all`:
+  table order, skip `NO_UPGRADE`, single commit) → `SpaPool::set_feature` /
+  `SpaPool::upgrade` (`oxidefs-server/src/spa_engine.rs`).
+- CLI engine branches: `opool upgrade` (C `zpool_upgrade` stderr outcomes:
+  "already has all supported and requested features enabled." /
+  "Enabled the following features on '<p>':" + tab-indented names) and
+  `opool set feature@x=…` (C `zpool_set` messages: unknown → "feature
+  '<name>' unsupported by kernel"; `disabled` → "can only be set to
+  'disabled' at creation time"; bad value → "can only be set to 'enabled'
+  or 'disabled'"; `enabled` → silent rc 0).
+- Control plane: `IocCmd::PoolUpgrade` handler + `PoolSetProps` `feature@`
+  branch in `dispatch_control` (in-memory: pools carry all features
+  enabled → success no-ops); `10_pool_upgrade` golden re-recorded to errno
+  0 (manifest rows 45–58 completed in the re-record).
+- L4 pins: 5 new `dsl/pool/tests/upgrade.rs` tests (no-op when enabled,
+  unregistered GUID → `NotSupported`, the C on-disk effects,
+  `ACTIVATE_ON_ENABLE` refcount, stripped-dependency enablement).
+- Layering (same day): the pool-level feature table + `PoolFeature` +
+  `feature_uname` / `feature_by_name` (the Rust twin of C `zfeature_common.c`,
+  one table shared by kernel *and* userspace in C) moved from
+  `oxidefs-zfs::dsl::feature` to `oxidefs-core::feature` (no_std-clean
+  protocol metadata); the engine re-exports them so internal paths are
+  unchanged, and `opool` dropped its direct `oxidefs-zfs` dependency — the
+  CLI now validates `feature@<name>` names against the shared table only.
+- Suites: `oxidefs-core` 239/239 (incl. the table-pin test,
+  `pool_table_matches_the_c_2_4_4_fresh_pool`, moved with the table); `oxidefs-zfs` 1375/1375; `oxidefs-server` 151/153 (the 2 `zpl`
+  mount failures pre-date this change, verified on a clean tree); `opool`
+  all suites green (the `upgrade` happy-path test now pins the C no-upgrade
+  outcome instead of the wire descriptor); `oxidefs-fuse` 86+8+1 green
+  (userspace matrix row 10 flipped to a success row).
+- **Still open:** the parity decision table (`tests/parity/ops/o12_*.md`) +
+  L1 (refcount ZAP byte-parity on a C pool), L2 (C `zpool upgrade` on an OX
+  pool), L3 (OX import of a C pool with each feature toggled).
+
 - **C path:** `zpool_upgrade` → `spa_feature_upgrade` (`spa.c`:
   `spa_feature_table_write` per feature, refcount inc via `feature_sync`
   (`zfeature.c`)) + `zpool set feature@x=enabled`.
-- **Rust:** `dsl/feature.rs` — `POOL_FEATURES` (~42 entries incl. vendor;
+- **Rust:** `dsl/feature.rs` — `POOL_FEATURES` (47 entries incl. vendor;
   fresh-pool ZAPs written at create in `dsl/pool/create.rs`: for_read/
-  for_write refcounts, enabled-txg, NUL-terminated descriptions). **Still
-  missing:** the `zpool upgrade` / `zpool set feature@x=enabled` path (C
-  `spa_feature_upgrade` refcount inc) + reading every C-enabled state on
-  import (a C pool with each feature toggled).
+  for_write refcounts, enabled-txg, NUL-terminated descriptions). **Closed
+  2026-11-15:** the `zpool upgrade` / `zpool set feature@x=enabled` path —
+  see the STATUS block above. **Still missing:** reading every C-enabled
+  state on import (a C pool with each feature toggled — the L3 gate).
 - **Layers:** L0 (feature table: all 2.4.4 features, GUIDs, flags,
   default-enabled), L4, L1 (refcount ZAP contents byte-parity — the earlier
   zdb `expected 0 != actual 1` line is this gate), L2 (C upgrade on OX

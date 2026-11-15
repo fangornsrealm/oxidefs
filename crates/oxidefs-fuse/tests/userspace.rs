@@ -8,7 +8,7 @@
 //! asserts three things per row (70_PLAN §5.2):
 //!
 //!   1. **errno** — `0` on success, else the positive C-parity `errno`
-//!      (`Error::to_errno`). Registered handlers → `0`; the 26 unregistered
+//!      (`Error::to_errno`). Registered handlers → `0`; the 25 unregistered
 //!      arms → `EOPNOTSUPP` (`NotSupported`) at L1 (`ENOTTY` is the C-kernel
 //!      L2 bar — see §6 / `replay.sh`).
 //!   2. **typed response** (Strategy B) — the handler's JSON fields match the
@@ -280,7 +280,19 @@ fn all_rows() -> Vec<Row> {
         ),
         not_supported("08_pool_scan", IocCmd::PoolScan),
         not_supported("09_pool_freeze", IocCmd::PoolFreeze),
-        not_supported("10_pool_upgrade", IocCmd::PoolUpgrade),
+        row(
+            "10_pool_upgrade",
+            IocCmd::PoolUpgrade,
+            "tank",
+            EXPORT_TANK,
+            pool_setup(),
+            0,
+            vec![
+                ("name", json!("tank")),
+                ("upgraded", json!(true)),
+                ("enabled", json!(0)),
+            ],
+        ),
         not_supported("11_pool_get_history", IocCmd::PoolGetHistory),
         row(
             "12_pool_scrub",
@@ -735,14 +747,13 @@ fn l1_dispatch_matrix_all_58() {
     );
 }
 
-/// The 12 unregistered commands report `NotSupported` → `EOPNOTSUPP` at L1
+/// The 11 unregistered commands report `NotSupported` → `EOPNOTSUPP` at L1
 /// (the C-kernel L2 bar is `ENOTTY`; see §6).
 #[test]
 fn l1_not_supported_commands_report_eopnotsupp() {
     let not_supported = [
         IocCmd::PoolScan,
         IocCmd::PoolFreeze,
-        IocCmd::PoolUpgrade,
         IocCmd::PoolGetHistory,
         IocCmd::SendProgress,
         IocCmd::SendSpace,
