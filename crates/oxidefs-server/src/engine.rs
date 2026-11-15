@@ -75,7 +75,7 @@ pub use oxidefs_zfs::zfsfs::{
 // Re-export the dataset-encryption surface so the CLIs can drive
 // `ofs create -o encryption=...` and root-key unlock without a direct
 // `oxidefs-zfs` dependency.
-pub use oxidefs_zfs::crypt::{from_hex, ZioCrypt, ZIO_CRYPT_ON_VALUE};
+pub use oxidefs_zfs::crypt::{from_hex, ZioCrypt, WRAPPING_KEY_LEN, ZIO_CRYPT_ON_VALUE};
 use oxidefs_zfs::{ArcCache, Objset, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
 
 use serde::{Deserialize, Serialize};

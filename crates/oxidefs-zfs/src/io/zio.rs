@@ -1358,9 +1358,9 @@ impl Zio {
     /// dva_word[0] == 0 && dva_word[1] == 0`) zeroes the **entire** prop;
     /// otherwise a non-zero level zeroes byteorder + compress and sets the
     /// psize field to the 512B sentinel (`BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)`
-    /// = field `(512 >> 9) - 1 = 1`, not 0) *in addition to*; and every
-    /// non-hole bp has dedup and checksum zeroed. Sizes, type, level and
-    /// crypt are preserved.
+    /// = field `(512 >> 9) - 1 = 0` under the bias+1 `BF64_SET_SB` convention)
+    /// *in addition to*; and every non-hole bp has dedup and checksum zeroed.
+    /// Sizes, type, level and crypt are preserved.
     #[must_use]
     fn dnode_bp_auth_buf(bp: &[u8], byteswap: bool) -> [u8; 32] {
         let word = |off: usize| u64::from_le_bytes(bp[off..off + 8].try_into().expect("8 bytes"));
@@ -1386,9 +1386,10 @@ impl Zio {
             if level != 0 {
                 p &= !(1u64 << 63); // `BP_SET_BYTEORDER(bp, 0)`
                 p &= !(0x7Fu64 << 32); // `BP_SET_COMPRESS(bp, 0)`
-                                       // `BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)` — bias+1 convention
-                                       // (C `BF64_SET_SB`): field = (512 >> 9) - 1 = 1.
-                p = (p & !(0xFFFFu64 << 16)) | (1u64 << 16);
+                                       // `BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)` — bias+1
+                                       // convention (C `BF64_SET_SB`): field =
+                                       // (512 >> 9) - 1 = 0.
+                p &= !(0xFFFFu64 << 16);
             }
             p &= !(1u64 << 62); // `BP_SET_DEDUP(bp, 0)`
             p &= !(0xFFu64 << 40); // `BP_SET_CHECKSUM(bp, 0)`
@@ -3543,8 +3544,9 @@ mod tests {
     #[test]
     fn dnode_bp_auth_buf_level_nonzero_zeroes_nonportable() {
         // A non-hole bp with `level != 0` zeroes byteorder + compress and
-        // sets the psize field to the 512B sentinel (field 1, C
-        // `BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)`) *in addition to* the
+        // sets the psize field to the 512B sentinel (field 0, C
+        // `BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)` = `(512 >> 9) - 1 = 0` under
+        // the bias+1 `BF64_SET_SB` convention) *in addition to* the
         // always-zeroed dedup and checksum; type, lsize, level, crypt and
         // embedded are preserved.
         let w2 = 0x1122_3344_5566_7788u64;
@@ -3566,9 +3568,8 @@ mod tests {
         );
         let ab = Zio::dnode_bp_auth_buf(&bp, false);
         // Preserved: lsize, type, level, crypt. Zeroed: byteorder, dedup,
-        // checksum, compress. psize: normalized to the 512B sentinel field.
+        // checksum, compress. psize: normalized to the 512B sentinel field 0.
         let expected = (1u64) // lsize
-            | (1u64 << 16) // psize field = (512 >> 9) - 1 = 1
             | (0x10u64 << 48) // type
             | (1u64 << 56) // level
             | (1u64 << 61); // crypt

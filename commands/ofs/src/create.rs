@@ -14,15 +14,16 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_CREATE};
 use crate::common::{
     dispatch_via_fuse, engine_mode, parse_volume_size, validate_dataset_name, CommandDescriptor,
 };
-use oxidefs_server::engine::{from_hex, ZioCrypt, ZIO_CRYPT_ON_VALUE};
+use oxidefs_server::engine::{from_hex, ZioCrypt, WRAPPING_KEY_LEN, ZIO_CRYPT_ON_VALUE};
 
 /// Resolve the `encryption=<cipher>` create property to its cipher + the
 /// raw root key. C `zfs create -o encryption=on` resolves to the pool
 /// default cipher (`ZIO_CRYPT_ON_VALUE` = `aes-256-gcm`); the other
 /// accepted values are the six AES ciphers. The raw root key arrives via
 /// the `OFS_DATASET_KEY` environment variable (hex-encoded, exactly the
-/// cipher's key length) — the MVP's key delivery, a documented divergence
-/// from C's interactive `keylocation=prompt`.
+/// 32-byte `WRAPPING_KEY_LEN` wrapping key regardless of the dataset
+/// cipher — the AES core is always AES-256) — the MVP's key delivery, a
+/// documented divergence from C's interactive `keylocation=prompt`.
 fn encryption_root_key(name: &str, cipher_name: &str) -> Result<(ZioCrypt, Vec<u8>)> {
     let cipher = match ZioCrypt::from_name(cipher_name) {
         Some(ZioCrypt::On) => ZIO_CRYPT_ON_VALUE,
@@ -41,11 +42,11 @@ fn encryption_root_key(name: &str, cipher_name: &str) -> Result<(ZioCrypt, Vec<u
         })?;
     let key = from_hex(&hex)
         .map_err(|e| anyhow!("cannot create '{name}': OFS_DATASET_KEY is not valid hex: {e}"))?;
-    if key.len() != cipher.key_len() {
+    if key.len() != WRAPPING_KEY_LEN {
         bail!(
-            "cannot create '{name}': OFS_DATASET_KEY must be {} hex chars (a {}-byte root key) for encryption {cipher}",
-            cipher.key_len() * 2,
-            cipher.key_len()
+            "cannot create '{name}': OFS_DATASET_KEY must be {} hex chars (a {}-byte root key — the AES-256 wrapping key, independent of the dataset cipher) for encryption {cipher}",
+            WRAPPING_KEY_LEN * 2,
+            WRAPPING_KEY_LEN
         );
     }
     Ok((cipher, key))

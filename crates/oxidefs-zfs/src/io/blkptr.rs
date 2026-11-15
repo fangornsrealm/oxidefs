@@ -661,19 +661,11 @@ impl BlkPtr {
     pub const fn to_raw(self) -> BlkPtrRaw {
         let mut p = 0u64;
         // `BP_SET_LSIZE`/`BP_SET_PSIZE` carry bias+1:  field = (real >> 9) - 1.
-        // A hole / sub-minimum size (0) saturates to field 0 rather than
-        // underflowing, keeping an all-zero `blk_prop` for `BlkPtr::ZERO`
-        // (same convention as `DdtKey::encode` in `ddt.rs`).
-        let lsize = if self.lsize == 0 {
-            0
-        } else {
-            (self.lsize >> SPA_MINBLOCKSHIFT) - 1
-        };
-        let psize = if self.psize == 0 {
-            0
-        } else {
-            (self.psize >> SPA_MINBLOCKSHIFT) - 1
-        };
+        // A hole / sub-minimum size (0, or 1–511 bytes) saturates to field 0
+        // rather than underflowing, keeping an all-zero `blk_prop` for
+        // `BlkPtr::ZERO` (same convention as `DdtKey::encode` in `ddt.rs`).
+        let lsize = (self.lsize >> SPA_MINBLOCKSHIFT).saturating_sub(1);
+        let psize = (self.psize >> SPA_MINBLOCKSHIFT).saturating_sub(1);
         p |= lsize & 0xFFFF;
         p |= (psize & 0xFFFF) << 16;
         // NB: parenthesize the mask before shifting — in Rust `<<` binds tighter
@@ -939,6 +931,32 @@ mod tests {
         let back = BlkPtr::from_raw(raw);
         assert_eq!(back.lsize, 1 << 20);
         assert_eq!(back.psize, 1 << 16);
+    }
+
+    #[test]
+    fn to_raw_saturates_sub_minblock_sizes() {
+        // A non-zero lsize/psize below `SPA_MINBLOCKSIZE` (e.g. a 1-byte tail
+        // block) must saturate to field 0 rather than underflowing
+        // `(size >> SPA_MINBLOCKSHIFT) - 1`.
+        let bp = BlkPtr {
+            lsize: 1,
+            psize: 511,
+            ..BlkPtr::ZERO
+        };
+        let raw = bp.to_raw();
+        assert_eq!(
+            raw.blk_prop & 0xFFFF,
+            0,
+            "sub-512B lsize saturates to field 0"
+        );
+        assert_eq!(
+            (raw.blk_prop >> 16) & 0xFFFF,
+            0,
+            "sub-512B psize saturates to field 0"
+        );
+        // `from_raw` decodes field 0 as `SPA_MINBLOCKSIZE` — the usual sub-
+        // minimum boundary; the on-disk field (0) is what matters here.
+        assert_eq!(BlkPtr::from_raw(raw).lsize, 512);
     }
 
     #[test]

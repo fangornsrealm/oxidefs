@@ -1052,3 +1052,128 @@ pub(super) fn c_layout_encrypted_readdir_lists_all_entries_on_fresh_arc() {
     assert_eq!(zfs.read(HELLO, 0, 4096, TXG).expect("read hello"), hello);
     assert_eq!(zfs.read(WORLD, 0, 4096, TXG).expect("read world"), world);
 }
+
+#[test]
+pub(super) fn c_layout_encrypted_multiblock_file_reads_back_on_fresh_arc() {
+    // Reproduction (enc C-layout empty/failed readdir): a C-layout encrypted
+    // dataset whose single file spans **many** blocks (a 2-level b-tree block
+    // map). The 1-block case round-trips (`c_layout_encrypted_reads_back_on_
+    // fresh_arc`); the moment the file needs indirect block-map blocks, the
+    // read path must still resolve + decrypt every leaf. This pins the
+    // multi-block (indirect blkptr) + encryption interaction — in particular
+    // the child blkptrs' AAD auth buffers (the C `BP_SET_PSIZE` sentinel).
+    use crate::crypt::{ZioCrypt, ZIO_DATA_SALT_LEN};
+    const ROOT: u64 = 34;
+    const FILE: u64 = 35;
+    const MASTER: u64 = 1;
+    const KEY: [u8; 32] = [0xAB; 32];
+    const SALT: [u8; ZIO_DATA_SALT_LEN] = [0x5A; ZIO_DATA_SALT_LEN];
+    // 64 full 4K blocks + 1 byte — 65 leaves outgrow one 4K dnode's 31
+    // blkptr slots, forcing an indirect (2-level) block map.
+    const BIG: usize = (64 * 4096) + 1;
+
+    let mem = fresh_mem();
+    let exec = MockExecutor::with_memory(mem.clone());
+    let arc = ArcCache::new(64 << 20);
+    arc.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+
+    let mut os = Objset::create_with_mos(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+    os.create_object(
+        MASTER,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::NONE,
+        ot::NONE,
+        &[],
+        TXG,
+        &exec,
+    )
+    .expect("master node");
+    os.write(
+        MASTER,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("m"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("master node ZAP block 0");
+    let root_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 0, 2, 0, 0);
+    os.create_object(
+        ROOT,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::OBJECT_DIRECTORY,
+        ot::ZNODE,
+        &root_bonus,
+        TXG,
+        &exec,
+    )
+    .expect("root znode");
+    os.write(
+        ROOT,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("r"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("root ZAP block 0");
+    let file_bonus = legacy_zpl_bonus(
+        1000,
+        2000,
+        3000,
+        500,
+        S_IFREG | 0o644,
+        BIG as u64,
+        ROOT,
+        1,
+        1000,
+        1001,
+    );
+    os.create_object(
+        FILE,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::PLAIN_FILE_CONTENTS,
+        ot::ZNODE,
+        &file_bonus,
+        TXG,
+        &exec,
+    )
+    .expect("file znode");
+    let data: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
+    // C data blocks are always the full dnode block size: the zfsfs write
+    // path (`write_data`) read-modify-writes whole 4096-byte blocks, and
+    // `BP_SET_LSIZE`/`BP_SET_PSIZE` (`BF64_SET_SB`) assert 512-aligned
+    // sizes — a sub-block lsize is a state C can never persist. The file's
+    // exact size lives in the znode bonus (`zn_size` = `BIG`), not in the
+    // block's lsize, so the last block is zero-padded to a full 4096.
+    let blk = ZFS_DATASET_BLOCKSIZE as usize;
+    for (i, chunk) in data.chunks(blk).enumerate() {
+        let mut block = vec![0u8; blk];
+        block[..chunk.len()].copy_from_slice(chunk);
+        os.write(FILE, i as u64, block, TXG, &arc, &exec)
+            .unwrap_or_else(|e| panic!("file data block {i}: {e}"));
+    }
+    let sb = os.close();
+
+    let io = ZapIo::new(TXG, &arc, &exec);
+    let mut zap = Zap::open(sb.clone(), 2, ROOT, &io).expect("root ZAP");
+    zap.add(b"file", FILE, &io).expect("add file entry");
+    let sb = zap.close();
+    let mut zap = Zap::open(sb.clone(), 2, MASTER, &io).expect("master node ZAP");
+    zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
+    let sb = zap.close();
+
+    let arc2 = ArcCache::new(64 << 20);
+    arc2.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+    let exec2 = MockExecutor::with_memory(mem.clone());
+    let zfs = Zfs::mount_c(arc2, exec2, sb, 2, TXG).expect("mount_c (multiblock encrypted)");
+    assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
+    assert_eq!(zfs.lookup(ROOT, b"file", TXG).expect("lookup"), FILE);
+    let got = zfs
+        .read(FILE, 0, BIG as u64, TXG)
+        .expect("read the 2-block file");
+    assert_eq!(
+        got, data,
+        "the 2-block encrypted file reads back byte-exact"
+    );
+}

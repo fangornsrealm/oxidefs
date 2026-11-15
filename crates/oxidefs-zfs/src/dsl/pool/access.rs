@@ -248,25 +248,31 @@ impl DslPool {
         // The cipher, from the CKO's suite value (C `zio_crypt_table` index).
         let crypt = crate::crypt::ZioCrypt::from_u8(suite as u8).ok_or(Error::Corrupt)?;
 
-        // The import gate: `keyformat=raw` + the three parity ciphers.
+        // The import gate: `keyformat=raw` + a cipher OX implements. All six
+        // AES-128/192/256 CCM/GCM ciphers are implemented (in-crate CCM core +
+        // the `aes-gcm` crate); the transform is cipher-generic and keyed off
+        // `key_len()`, so the gate only needs to exclude the non-cipher
+        // options (`inherit` / `on` / `off`).
         const RAW: u64 = 1; // `ZFS_KEYFORMAT_RAW`.
         if keyformat != RAW || pbkdf2iters != 0 {
             // A `passphrase` CKO (the PBKDF2 branch of C
             // `zio_crypt_key_unwrap`): outside OX's modeled import set.
             return Err(Error::NotSupported);
         }
-        if !matches!(
-            crypt,
-            crate::crypt::ZioCrypt::Aes128Ccm
-                | crate::crypt::ZioCrypt::Aes256Ccm
-                | crate::crypt::ZioCrypt::Aes256Gcm
-        ) {
+        if crypt.key_len() == 0 || !crypt.is_implemented() {
             return Err(Error::NotSupported);
         }
 
-        // The keydata sizes (C: master = key_len, hmac = 64, iv = 12, mac = 16).
+        // The keydata sizes. C `dsl_crypt.c` writes the master-key entry as a
+        // fixed `MASTER_KEY_MAX_LEN` (32) byte field — only the first
+        // `key_len` bytes are the wrapped master key, the remainder is padding
+        // (C `zio_crypt_key_wrap` fills `ci_keylen` bytes of the 32-byte
+        // buffer, and `dsl_crypto_key_sync_impl` stores all 32). So the entry
+        // must be at least `key_len` and at most `MASTER_KEY_MAX_LEN`; we use
+        // only the leading `key_len` bytes below. (hmac = 64, iv = 12, mac = 16.)
         let klen = crypt.key_len();
-        if master_data.len() != klen
+        if master_data.len() < klen
+            || master_data.len() > crate::crypt::MASTER_KEY_MAX_LEN
             || hmac_data.len() != crate::crypt::SHA512_HMAC_KEYLEN
             || iv.len() != crate::crypt::WRAPPING_IV_LEN
             || mac.len() != crate::crypt::WRAPPING_MAC_LEN
@@ -277,10 +283,11 @@ impl DslPool {
         // `wrapped` = `ciphertext(master ‖ hmac) ‖ mac` (C
         // `zio_crypt_key_unwrap`'s cipher_iovecs), unwrapped under the raw
         // root key. `unwrap_key` verifies the tag and returns the master key.
+        let wrapped_master = &master_data[..klen];
         let mut wrapped = Vec::with_capacity(
             klen + crate::crypt::SHA512_HMAC_KEYLEN + crate::crypt::WRAPPING_MAC_LEN,
         );
-        wrapped.extend_from_slice(&master_data);
+        wrapped.extend_from_slice(wrapped_master);
         wrapped.extend_from_slice(&hmac_data);
         wrapped.extend_from_slice(&mac);
 

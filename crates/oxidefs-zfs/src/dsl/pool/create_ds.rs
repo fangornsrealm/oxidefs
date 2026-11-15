@@ -3,7 +3,7 @@
 
 use super::*;
 
-use crate::crypt::{DatasetKey, ZioCrypt};
+use crate::crypt::{DatasetKey, ZioCrypt, WRAPPING_KEY_LEN};
 
 impl DslPool {
     /// Create a dataset under the pool root (C `zfs_dataset_create` →
@@ -80,9 +80,10 @@ impl DslPool {
     /// `zfs create -o encryption=<cipher>` → `dsl_dataset_create` + the
     /// `zio_crypt` key setup): create the dataset as usual, then generate
     /// a fresh key bundle under the caller's **raw root key** (exactly
-    /// `crypt.key_len()` bytes) and persist it in the hidden `keydata`
-    /// property, with the C-convention `encryption` / `keyformat` /
-    /// `keylocation` properties alongside.
+    /// `WRAPPING_KEY_LEN` (32) bytes — the root key is always the 32-byte
+    /// AES-256 wrapping key, independent of the dataset cipher) and persist
+    /// it in the hidden `keydata` property, with the C-convention
+    /// `encryption` / `keyformat` / `keylocation` properties alongside.
     ///
     /// The key bundle (C `zio_crypt_keydata_t`) is what makes the dataset
     /// re-openable: at every mount the `keydata` is unwrapped under the
@@ -95,8 +96,9 @@ impl DslPool {
     /// # Errors
     ///
     /// - [`Error::InvalidArgument`] — a non-cipher `crypt` (e.g. `off` /
-    ///   `inherit`) or a root key that is not exactly `crypt.key_len()`
-    ///   bytes;
+    ///   `inherit`) or a root key that is not exactly the 32-byte
+    ///   `WRAPPING_KEY_LEN` (the AES core is always AES-256, so the root
+    ///   key is cipher-independent);
     /// - as [`Self::create_dataset`].
     pub fn create_dataset_crypt(
         &mut self,
@@ -105,8 +107,7 @@ impl DslPool {
         root_key: &[u8],
         txg: Txg,
     ) -> OxideResult<()> {
-        let klen = crypt.key_len();
-        if klen == 0 || root_key.len() != klen {
+        if crypt.key_len() == 0 || root_key.len() != WRAPPING_KEY_LEN {
             return Err(Error::InvalidArgument);
         }
         self.create_dataset(name, txg)?;

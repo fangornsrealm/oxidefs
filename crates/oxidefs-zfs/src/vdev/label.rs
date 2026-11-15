@@ -341,13 +341,20 @@ impl Default for Uberblock {
 ///
 /// Labels 0,1 sit at the start (0, 256K); labels 2,3 sit at the end
 /// (psize−512K, psize−256K).
+///
+/// Total (never panics): the trailing-label branch is expressed with a
+/// saturating subtraction so a device whose size is below the four-label
+/// minimum (e.g. an arbitrary non-pool file probed during an import scan,
+/// whose size lands in `[VDEV_LABEL_END_SIZE, 4·VDEV_LABEL_SIZE)`) degrades
+/// to a clamped offset instead of an underflow panic. A real vdev is always
+/// well above the minimum, so valid offsets are unchanged.
 #[must_use]
 pub fn vdev_label_offset(psize: u64, l: usize) -> u64 {
     assert!(l < VDEV_LABELS, "invalid label number {l}");
     if l < VDEV_LABELS / 2 {
         (l as u64) * VDEV_LABEL_SIZE
     } else {
-        psize - (VDEV_LABELS as u64 * VDEV_LABEL_SIZE) + (l as u64 * VDEV_LABEL_SIZE)
+        psize.saturating_sub(VDEV_LABELS as u64 * VDEV_LABEL_SIZE) + (l as u64 * VDEV_LABEL_SIZE)
     }
 }
 
@@ -504,9 +511,13 @@ pub fn vdev_label_read_config(
     psize: u64,
     l: usize,
 ) -> Result<Option<Nvlist>, ZioError> {
-    // A device shorter than the end-label region cannot hold the trailing
-    // labels (C's wrapped offset there just fails the read → `NULL`).
-    if l >= VDEV_LABELS / 2 && psize < VDEV_LABEL_END_SIZE {
+    // A device shorter than the four-label minimum cannot hold the trailing
+    // labels (C's wrapped offset there just fails the read → `NULL`). The
+    // minimum is the size at which `vdev_label_offset`'s trailing branch is
+    // well-defined (all four labels fit: start pair + end pair), i.e.
+    // `VDEV_LABELS·VDEV_LABEL_SIZE` — tighter than `VDEV_LABEL_END_SIZE`,
+    // which only covers the end pair.
+    if l >= VDEV_LABELS / 2 && psize < (VDEV_LABELS as u64) * VDEV_LABEL_SIZE {
         return Ok(None);
     }
     let offset = vdev_label_offset(psize, l) + VDEV_PHYS_OFFSET;
