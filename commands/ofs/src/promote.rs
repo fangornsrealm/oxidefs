@@ -32,6 +32,22 @@ pub fn run(clone: &str) -> Result<()> {
     if let Err(e) = pool.promote(clone, Txg::MINIMUM) {
         let msg = match e {
             Error::NotSupported => format!("cannot promote '{clone}': not a cloned filesystem"),
+            // C `zfs_promote`'s EEXIST aux (libzfs_dataset.c): the clone
+            // head already owns a snapshot under the origin's tag — the
+            // conflicting name is the tag, the parent is the clone's origin.
+            Error::AlreadyExists => {
+                let parent = pool
+                    .dataset(clone)
+                    .map(|d| d.origin_name.clone())
+                    .unwrap_or_default();
+                let snapname = parent
+                    .rsplit_once('@')
+                    .map(|(_, t)| t.to_string())
+                    .unwrap_or_default();
+                format!(
+                    "cannot promote '{clone}': conflicting snapshot '{snapname}' from parent '{parent}'"
+                )
+            }
             Error::DatasetNotFound | Error::NotFound => {
                 format!("cannot open '{clone}': dataset does not exist")
             }

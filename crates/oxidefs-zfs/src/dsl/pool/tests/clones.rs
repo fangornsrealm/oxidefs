@@ -205,6 +205,47 @@ pub(super) fn promote_rejects_non_clone_and_snapshot() {
     assert_eq!(pool.datasets().len(), 4);
 }
 
+#[test]
+pub(super) fn promote_refuses_when_the_clone_has_a_conflicting_snapshot() {
+    let (mut pool, _head_dsobj, _snap_dsobj, clone_dsobj) = clone_setup();
+
+    // The clone head takes its own snapshot under the origin's tag
+    // (`a@s1`) — C `dsl_dataset_promote_check` refuses the promote
+    // (EEXIST; C `zfs_promote` renders "conflicting snapshot 's1' from
+    // parent 'tank/a@s1'"), it does not overwrite the clone's snapshot.
+    pool.snapshot("a-clone", "s1", TXG)
+        .expect("the clone's own s1");
+    let clone_snap_dsobj = pool
+        .dataset_by_name("tank/a-clone@s1")
+        .expect("a-clone@s1")
+        .dsobj;
+    let count_before = pool.datasets().len();
+
+    assert!(
+        matches!(
+            pool.promote_dataset("a-clone", TXG),
+            Err(Error::AlreadyExists)
+        ),
+        "promote refuses the conflicting snapshot"
+    );
+
+    // The pool is unchanged: the shared snapshot still lives under the
+    // origin head, the clone's own snapshot is intact, and no roles
+    // swapped.
+    assert_eq!(pool.datasets().len(), count_before, "nothing was touched");
+    let clone = pool.dataset(clone_dsobj).expect("clone");
+    assert!(clone.dd.dd_origin_obj != 0, "the clone is still a clone");
+    assert_eq!(
+        clone.snap_lookup("s1"),
+        Some(clone_snap_dsobj),
+        "the clone's own snapshot is intact"
+    );
+    assert!(
+        pool.dataset_by_name("tank/a@s1").is_some(),
+        "the shared snapshot still lives under the origin"
+    );
+}
+
 // -- K5 D3.3/D3.4: block-level used / refer accounting --------------
 
 #[test]

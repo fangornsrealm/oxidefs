@@ -754,6 +754,9 @@ impl DslPool {
     /// - [`Error::NotSupported`] — the target is a snapshot, or not a clone
     ///   (both `cannot promote 'NAME': ...` in C);
     /// - [`Error::DatasetNotFound`] — the clone's origin snapshot is gone;
+    /// - [`Error::AlreadyExists`] — the clone head already has a snapshot
+    ///   under the moved tag (C `dsl_dataset_promote_check` → EEXIST,
+    ///   "conflicting snapshot ... from parent ...");
     /// - the mapped ZIO error on a write failure.
     pub fn promote_dataset(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
         self.check_mutate_gate()?;
@@ -808,6 +811,20 @@ impl DslPool {
         };
         if tag.is_empty() {
             return Err(Error::DatasetNotFound);
+        }
+        // C `dsl_dataset_promote_check` (the per-shared-snapshot loop): if
+        // the clone head already owns a snapshot under the moved tag, the
+        // promote is refused (EEXIST — C `zfs_promote` renders "conflicting
+        // snapshot 'tag' from parent 'head@tag'" with the name in
+        // `zc_string`); moving it over would silently overwrite the clone's
+        // own snapshot record. The moved snapshot *is* the origin's, so
+        // checking the clone's own `snapnames` for that tag is the exact
+        // condition.
+        if self
+            .dataset(clone_dsobj)
+            .is_some_and(|c| c.snap_lookup(&tag).is_some())
+        {
+            return Err(Error::AlreadyExists);
         }
         // (K5 D3.4, C model) The used-accounting is promotion-neutral: under
         // C's model (`dsl_dataset_apply_deltas` / `dsl_dir_diduse_transfer_space`)

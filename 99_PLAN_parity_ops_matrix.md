@@ -76,7 +76,15 @@
   (`tests/parity/ops/o12_zpool_upgrade.md`) + the read-side L4 pin
   (`import_reads_every_feature_state_on_a_toggled_c_pool`) all CLOSED
   2026-11-15 (see §4 O12); only the L1/L2/L3 live-C byte bars remain open
-  (Wedge discipline — a supervised C session is required).**
+  (Wedge discipline — a supervised C session is required).** O13:
+  snapshot/clone/promote/destroy/rmorigin surface — the DSL surface was
+  already implemented + L4-pinned; the missing **promote conflict check**
+  (C `dsl_dataset_promote_check`'s EEXIST refusal) + the CLI message are
+  closed in `promote_dataset` + `ofs promote`, and the decision table
+  (`tests/parity/ops/o13_snapshots_clones.md`) + the L4 pin
+  (`promote_refuses_when_the_clone_has_a_conflicting_snapshot`) are CLOSED
+  2026-11-15; only the L1/L2/L3 live-C byte bars remain open (Wedge
+  discipline).**
   Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match **including the vendor entries**
@@ -211,7 +219,13 @@
   Spa/SpaPool/CLI/control layers +
   `tests/parity/ops/o12_zpool_upgrade.md` +
   `import_reads_every_feature_state_on_a_toggled_c_pool`, §4 O12);
-  L1/L2/L3 live-C bars open.**
+  L1/L2/L3 live-C bars open.** O13: the snapshot/clone/promote/destroy/
+  rmorigin surface was already implemented + L4-pinned; the missing
+  promote conflict check + the CLI message are closed (2026-11-15, §4
+  O13), the decision table (`tests/parity/ops/o13_snapshots_clones.md`)
+  + the L4 pin
+  (`promote_refuses_when_the_clone_has_a_conflicting_snapshot`) are CLOSED
+  2026-11-15; L1/L2/L3 live-C bars open.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -1033,7 +1047,15 @@ remain (Wedge discipline). The prior "still missing" gap is closed:
 
 - **O13 snapshots/clones** — `dsl_dataset_create_snapshot`/`_clone`
   (checkpoint/indirect-vdev surface: `dmu_send.c`, `vdev_indirect.c`).
-  L0 → L4 → L1 → L2/L3.
+  L0 → L4 → L1 → L2/L3. **CLOSED 2026-11-15 at L4 (logic):** the DSL
+  surface (snapshot / clone / promote / destroy / rmorigin) was already
+  implemented + L4-pinned (`dsl/pool/tests/{snaps,clones,destroy}.rs`);
+  the one genuine gap — the **promote conflict check** (C
+  `dsl_dataset_promote_check`'s EEXIST "conflicting snapshot ... from
+  parent ...") — is closed in `promote_dataset` + `ofs promote`, and the
+  decision table is `tests/parity/ops/o13_snapshots_clones.md`; only the
+  L1/L2/L3 live-C byte bars remain open (Wedge discipline — a supervised
+  C session is required).
 - **O14 `zfs send`/`receive`** — `dmu_send.c`/`dmu_recv.c`; Rust already has
   `dmu/sendrecv` + `resume.rs` decode. L0 → L4 → L3 (receive onto OX pool,
   C reads back) → L2.
