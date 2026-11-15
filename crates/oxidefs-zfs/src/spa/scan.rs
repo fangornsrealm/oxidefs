@@ -159,19 +159,30 @@ impl Spa {
     /// scan start time (the caller supplies the clock; the machine is
     /// clock-free, `no_std`).
     ///
+    /// C `dsl_scan` (dsl_scan.c:1043): a scrub start command against a
+    /// **paused** scrub RESUMES it (`dsl_scrub_set_pause_resume`
+    /// `POOL_SCRUB_NORMAL`) and succeeds — it is not an error.
+    ///
     /// # Errors
     ///
     /// - [`Error::NotPermitted`] — the pool is not open;
     /// - [`Error::InvalidArgument`] — no leaf devices;
-    /// - [`Error::PoolStateError`] — a scan is already in progress
-    ///   (C `EBUSY`).
+    /// - [`Error::PoolStateError`] — a scan is already in progress and is
+    ///   not a paused scrub (C `dsl_scan_setup_check` `EBUSY`).
     pub fn start_scan(&mut self, func: u64, unix_time: u64) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
-        // A scan already in progress is refused (C `dsl_scan_init` EBUSY).
-        if let Some(active) = &self.scan {
+        if let Some(active) = self.scan.as_mut() {
             if !active.scan.is_done() {
+                // C `dsl_scan` (dsl_scan.c:1043): "got scrub start cmd,
+                // resume paused scrub" — the start command is the resume.
+                if func == POOL_SCAN_SCRUB && active.scan.is_paused_scrub() {
+                    active.scan.resume(unix_time);
+                    return Ok(());
+                }
+                // A scan already in progress is refused (C
+                // `dsl_scan_setup_check` EBUSY).
                 return Err(Error::PoolStateError);
             }
         }
@@ -249,7 +260,7 @@ impl Spa {
         self.scan.as_ref().map(|a| a.scan.pool_scan_stat())
     }
 
-    /// Cancel the active scan (C `zpool scrub` cancel → `dsl_scan_cancel`
+    /// Cancel the active scan (C `zpool scrub -s` → `dsl_scan_cancel`
     /// → `DSS_CANCELED`). The partial stats remain queryable via
     /// [`Self::scan_status`]; the pool is unaffected (data intact,
     /// importable).
@@ -258,15 +269,21 @@ impl Spa {
     ///
     /// # Errors
     ///
-    /// - [`Error::NotPermitted`] — no scan has been started.
+    /// - [`Error::NotFound`] — no scan is **in progress** (C
+    ///   `dsl_scan_cancel_check` ENOENT — the same for a scan that has
+    ///   already reached a terminal state; C `zpool_scrub` renders the
+    ///   ENOENT as `EZFS_NO_SCRUB`, "there is no active scrub").
     pub fn cancel_scan(&mut self, unix_time: u64) -> OxideResult<()> {
         let Some(active) = self.scan.as_mut() else {
-            return Err(Error::NotPermitted);
+            return Err(Error::NotFound);
         };
-        if !active.scan.is_done() {
-            active.scan.cancel();
-            active.scan.set_end_time(unix_time);
+        if active.scan.is_done() {
+            // C `dsl_scan_cancel_check`: a finished scan is not running →
+            // ENOENT, not a silent success.
+            return Err(Error::NotFound);
         }
+        active.scan.cancel();
+        active.scan.set_end_time(unix_time);
         Ok(())
     }
 

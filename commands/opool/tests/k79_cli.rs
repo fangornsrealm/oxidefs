@@ -171,6 +171,69 @@ fn scrub_wait_completes_in_one_invocation() {
 }
 
 #[test]
+fn scrub_cancel_when_idle_reports_c_text() {
+    let root = tempfile::tempdir().unwrap();
+    let dev = dev_file(root.path(), "a");
+    let create = opool(
+        Some(root.path()),
+        &["create", "tank", dev.to_string_lossy().as_ref()],
+    );
+    assert!(
+        create.status.success(),
+        "create failed: stderr={}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    // C `zpool scrub -s` with no scan in progress: `dsl_scan_cancel_check`
+    // ENOENT → `EZFS_NO_SCRUB` — byte-exact text, rc 1, no stdout.
+    let got = opool(Some(root.path()), &["scrub", "-c", "tank"]);
+    assert_eq!(got.status.code(), Some(1), "expected exit code 1");
+    assert!(
+        got.stdout.is_empty(),
+        "no stdout expected, got: {}",
+        String::from_utf8_lossy(&got.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&got.stderr),
+        "cannot cancel scrubbing tank: there is no active scrub\n"
+    );
+}
+
+#[test]
+fn scrub_pause_when_idle_succeeds_silently() {
+    let root = tempfile::tempdir().unwrap();
+    let dev = dev_file(root.path(), "a");
+    let create = opool(
+        Some(root.path()),
+        &["create", "tank", dev.to_string_lossy().as_ref()],
+    );
+    assert!(
+        create.status.success(),
+        "create failed: stderr={}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    // C `zpool scrub -p` with no scrub in progress: the kernel ENOENT is
+    // swallowed by libzfs (`zpool_scrub`, libzfs_pool.c) → rc 0, silent.
+    let got = opool(Some(root.path()), &["scrub", "-p", "tank"]);
+    assert!(
+        got.status.success(),
+        "expected success, stderr={}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    assert!(
+        got.stdout.is_empty(),
+        "no stdout expected, got: {}",
+        String::from_utf8_lossy(&got.stdout)
+    );
+    assert!(
+        got.stderr.is_empty(),
+        "no stderr expected, got: {}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+}
+
+#[test]
 fn add_grows_topology_and_persists_for_status() {
     let root = tempfile::tempdir().unwrap();
     let dev_a = dev_file(root.path(), "a");

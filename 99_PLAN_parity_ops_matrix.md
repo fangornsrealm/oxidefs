@@ -94,7 +94,23 @@
   to C's two-line message, and the decision table
   (`tests/parity/ops/o14_send_receive.md`) + the three new L4 pins are CLOSED
   2026-11-15; only the L1/L2/L3 live-C byte bars remain open (Wedge
-  discipline).**
+  discipline).** O15:
+  scrub/scan — the repair engine + scan state machine + `opool scrub` CLI
+  surface (start / `-w` wait / cancel / status / pause / resume + the
+  `scan:` render) was already implemented + L4-pinned; the four genuine
+  gaps (start-while-paused→C resumes, OX refused; cancel-when-finished→C
+  refuses, OX silently succeeded; the busy/paused/cancel CLI texts not
+  C-exact; pause-when-idle→C silent success, OX errored) are closed in
+  `Spa::start_scan` / `Spa::cancel_scan` + `opool scrub`, and the decision
+  table (`tests/parity/ops/o15_scrub_scan.md`) + the new L4 pins
+  (`scrub_start_while_paused_resumes_the_scrub`,
+  `scrub_cancel_when_not_running_is_refused`,
+  `scrub_cancel_when_idle_reports_c_text`,
+  `scrub_pause_when_idle_succeeds_silently`,
+  `scrub_busy_text_matches_c`) are CLOSED 2026-11-15; accepted-class
+  notes (in-memory scan state, the `-s`=status-vs-C-`-s`=stop
+  flag-convention, the Klaras `-e`/`-C`/`-S`/`-E` flags); only the
+  L1/L2/L3 live-C byte bars remain open (Wedge discipline).**
   Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match **including the vendor entries**
@@ -242,7 +258,22 @@
   snapshot-named target creating a bogus `@`-named record) are closed in
   `Pool::receive` + `ofs receive`, the existing-target CLI text is corrected,
   the decision table (`tests/parity/ops/o14_send_receive.md`) + the three new
-  L4 pins are CLOSED 2026-11-15; L1/L2/L3 live-C bars open.**
+  L4 pins are CLOSED 2026-11-15; L1/L2/L3 live-C bars open.** O15: the
+  scrub/scan surface (the repair engine + scan state machine + `opool
+  scrub` CLI + the `scan:` render) was already implemented + L4-pinned; the
+  four genuine gaps (start-while-paused→resume, cancel-finished→refuse,
+  the C-exact busy/paused/cancel texts, pause-when-idle→silent) are closed
+  in `Spa::start_scan` / `Spa::cancel_scan` + `opool scrub` (2026-11-15,
+  §4 O15); the decision table
+  (`tests/parity/ops/o15_scrub_scan.md`) + the new L4 pins
+  (`scrub_start_while_paused_resumes_the_scrub`,
+  `scrub_cancel_when_not_running_is_refused`,
+  `scrub_cancel_when_idle_reports_c_text`,
+  `scrub_pause_when_idle_succeeds_silently`,
+  `scrub_busy_text_matches_c`) are CLOSED 2026-11-15; accepted-class
+  notes (in-memory scan state, the flag-convention `-s`=status vs C
+  `-s`=stop, the Klaras `-e`/`-C`/`-S`/`-E` flags); L1/L2/L3 live-C bars
+  open.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -1089,7 +1120,24 @@ remain (Wedge discipline). The prior "still missing" gap is closed:
   is `tests/parity/ops/o14_send_receive.md`; only the L1/L2/L3 live-C byte
   bars remain open (Wedge discipline — a supervised C session is required).
 - **O15 scrub/scan** — `dsl_scan.c`; Rust `scan.rs`/`scrub.rs`. L0 → L4 →
-  L2 (C scrub on OX pool is a deep reader exercise).
+  L2 (C scrub on OX pool is a deep reader exercise). **CLOSED 2026-11-15 at
+  L4 (logic):** the scrub surface (the repair engine — mirror per-leg +
+  RAID-Z combrec repair over every objset; the `DslScan` state machine;
+  the `opool scrub` CLI — start / `-w` / cancel / status / pause / resume;
+  the `scan:` status render) was already implemented + L4-pinned
+  (`crates/oxidefs-zfs/src/spa/tests/scan.rs` +
+  `crates/oxidefs-zfs/src/dsl/scan.rs` +
+  `crates/oxidefs-server/src/spa_engine.rs` +
+  `commands/opool/tests/k79_cli.rs`); the four genuine gaps — a start
+  against a **paused** scrub was refused (C `dsl_scan` *resumes* it), a
+  cancel of a **finished** scan silently succeeded (C `EZFS_NO_SCRUB`
+  refusal), the busy/paused/cancel CLI texts were not C-exact, and a
+  pause with no scrub errored (C swallows the ENOENT — silent success) —
+  are closed in `Spa::start_scan` / `Spa::cancel_scan` + `opool scrub`
+  (refuse-never-corrupt, each L4-pinned); the decision table is
+  `tests/parity/ops/o15_scrub_scan.md`; only the L1/L2/L3 live-C byte
+  bars remain open (Wedge discipline — a supervised C session is
+  required).
 - **O16 zvol** — `zvol.c`/`zvol_vnops.c`; Rust `zvol.rs`. L0 → L4 → L2/L3.
 
 ## 5. Feature inventory (2.4.4) — complete in Phase 1

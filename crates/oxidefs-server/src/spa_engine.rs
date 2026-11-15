@@ -832,12 +832,15 @@ impl SpaPool {
         self.spa.destroy(force)
     }
 
-    /// Start a scrub (C `zpool scrub` → [`Spa::start_scan`]).
+    /// Start a scrub (C `zpool scrub` → [`Spa::start_scan`]). A start
+    /// command against a **paused** scrub resumes it (C `dsl_scan`,
+    /// dsl_scan.c:1043) and succeeds.
     ///
     /// # Errors
     ///
     /// - [`Error::NotPermitted`] — the pool is not open;
-    /// - [`Error::PoolStateError`] — a scan is already in progress.
+    /// - [`Error::PoolStateError`] — a scan is already in progress and is
+    ///   not a paused scrub (C `EBUSY`).
     pub fn scrub(&mut self) -> OxideResult<()> {
         let unix_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -846,11 +849,12 @@ impl SpaPool {
         self.spa.start_scan(POOL_SCAN_SCRUB, unix_time)
     }
 
-    /// Cancel the active scrub (C `zpool scrub -c` → [`Spa::cancel_scan`]).
+    /// Cancel the active scrub (C `zpool scrub -s` → [`Spa::cancel_scan`]).
     ///
     /// # Errors
     ///
-    /// - [`Error::NotPermitted`] — no scan has been started.
+    /// - [`Error::NotFound`] — no scan is in progress (C ENOENT /
+    ///   `EZFS_NO_SCRUB`; the same for a scan that has already finished).
     pub fn cancel_scrub(&mut self) -> OxideResult<()> {
         let unix_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1762,6 +1766,57 @@ mod tests {
         pool.resume_scrub();
         let stat = pool.scan_status().unwrap();
         assert_eq!(stat.zs_state, 3, "resumed scrub still in progress");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scrub_start_while_paused_resumes_the_scrub() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+
+        // Start a scrub and pause it (C `zpool scrub -p`).
+        pool.scrub().unwrap();
+        pool.pause_scrub().unwrap();
+
+        // C `dsl_scan` (dsl_scan.c:1043): a scrub START against a paused
+        // scrub RESUMES it (rc 0) — not an EBUSY refusal.
+        pool.scrub().unwrap();
+
+        // Resumed: pausing succeeds again (it is refused while still
+        // paused — C EBUSY).
+        pool.pause_scrub().unwrap();
+        // ...and re-starting resumes it again (C: the start command is the
+        // resume).
+        pool.scrub().unwrap();
+
+        // A start against a RUNNING (not paused) scrub is refused (C
+        // `dsl_scan_setup_check` EBUSY → `EZFS_SCRUBBING`).
+        assert!(matches!(pool.scrub(), Err(Error::PoolStateError)));
+
+        // The scan still completes.
+        let stat = pool.wait_op().unwrap();
+        assert_eq!(stat.zs_state, 0, "scan finished → zs_state == 0");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scrub_cancel_when_not_running_is_refused() {
+        let root = temp_root();
+        let dev = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev.clone()]).unwrap();
+
+        // C `zpool scrub -s` with no scan in progress: `dsl_scan_cancel_check`
+        // ENOENT → `EZFS_NO_SCRUB` ("there is no active scrub").
+        assert!(matches!(pool.cancel_scrub(), Err(Error::NotFound)));
+
+        // The same ENOENT applies once the scan has FINISHED (C frees the
+        // scan on completion — `dsl_scan_done`).
+        pool.scrub().unwrap();
+        pool.wait_op().unwrap();
+        assert!(matches!(pool.cancel_scrub(), Err(Error::NotFound)));
 
         fs::remove_dir_all(&root).ok();
     }

@@ -60,9 +60,11 @@ pub(crate) fn engine_mode() -> bool {
     std::env::var_os("OFS_ROOT").is_some()
 }
 
-/// Map an engine [`oxidefs_core::Error`] from a scrub/add/attach verb to a
-/// C-`zpool`-style error text (C `zpool_do_scrub` / `zpool_do_add` /
-/// `zpool_do_attach` stderr).
+/// Map an engine [`oxidefs_core::Error`] from a vdev verb to a
+/// C-`zpool`-style error text (C `zpool_do_add` / `zpool_do_attach` stderr).
+/// The `scrub` verb carries its own C-exact texts in `scrub.rs` (the
+/// `zpool_scan_range` EBUSY / ENOENT auxiliaries), which take precedence over
+/// the arms below.
 pub(crate) fn engine_err_text(name: &str, verb: &str, err: &Error) -> String {
     match err {
         Error::PoolNotFound => format!("cannot open '{name}': no such pool"),
@@ -454,7 +456,9 @@ mod tests {
     }
 
     /// Dedicated [`oxidefs_core::Error`] arms map to C-`zpool`-style messages
-    /// (C `zpool_do_scrub` / `zpool_do_add` / `zpool_do_attach`).
+    /// (C `zpool_do_add` / `zpool_do_attach`). The `scrub` verb's own
+    /// C-exact texts live in `scrub.rs` (`scrub_busy_text` + the inline
+    /// pause/cancel arms) and are pinned there / in `k79_cli.rs`.
     #[test]
     fn engine_err_text_maps_variants() {
         assert_eq!(
@@ -476,14 +480,6 @@ mod tests {
         assert_eq!(
             engine_err_text("tank", "attach", &Error::InvalidArgument),
             "cannot attach 'tank': invalid vdev"
-        );
-        assert_eq!(
-            engine_err_text("tank", "cancel scrub", &Error::NotPermitted),
-            "cannot cancel scrub 'tank': no scan in progress"
-        );
-        assert_eq!(
-            engine_err_text("tank", "scrub", &Error::PoolStateError),
-            "cannot scrub 'tank': scrub or resilver in progress"
         );
         assert_eq!(
             engine_err_text("tank", "scrub", &Error::NoSpaceLeft),
