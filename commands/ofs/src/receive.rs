@@ -105,6 +105,13 @@ fn receive_engine(
             // rather than letting `error_message` wrap it.
             if let Error::Other(msg) = &e {
                 eprintln!("{msg}");
+            } else if let Error::AlreadyExists = &e {
+                // C `zfs_receive_one` (libzfs_sendrecv.c, the
+                // `stream_wantsnewfs && !flags->force` check): the existing-target
+                // refusal carries C's two-line auxiliary text.
+                eprintln!(
+                    "cannot receive: destination '{target}' exists\nmust specify -F to overwrite it"
+                );
             } else {
                 eprintln!(
                     "{}",

@@ -184,6 +184,156 @@ pub(super) fn receive_refuses_existing_and_forces() {
     );
 }
 
+/// K6-14 (O14 D4): `receive -F` onto a destination that **has snapshots**
+/// is refused — C `zfs_receive_one` (the `ZFS_IOC_SNAPSHOT_LIST_NEXT`
+/// check) says the user must destroy them first (`destination has
+/// snapshots (eg. ...)`), it never destroys them implicitly. OX must
+/// refuse the same way (and leave the target + snapshot intact).
+#[test]
+pub(super) fn receive_refuses_a_force_overwrite_when_the_target_has_snapshots() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_k6_recv_force_snaps");
+    let root = root.path();
+    make_source_dataset(root);
+
+    let bytes = {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data", None, TXG, io, FD, false, false)
+            .expect("send");
+        io.written(FD)
+    };
+
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    pool.create_dataset("copy", TXG).expect("target");
+    zpl_create(root, "tank/copy", VDEV_SIZE, TXG).expect("format target");
+    pool.snapshot("copy", "keep", TXG)
+        .expect("snapshot the target");
+
+    let io = MemFdIo::new();
+    io.register(FD, bytes);
+    let err = pool
+        .receive("tank/copy", VDEV_SIZE, TXG, io, FD, true, false)
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::Other(msg) if msg.contains("destination 'tank/copy' has snapshots (eg. tank/copy@keep)")
+                && msg.contains("must destroy them to overwrite it")
+        ),
+        "the refusal carries C's two-line text: {err:?}"
+    );
+    drop(pool);
+
+    // The target **and** its snapshot survive (C refuses before destroying).
+    let pool = Pool::open(root, "tank", TXG).expect("reopen");
+    let copy = pool.dataset("tank/copy").expect("the target is intact");
+    assert!(
+        copy.snap_lookup("keep").is_some(),
+        "the target's snapshot survived the refused overwrite"
+    );
+}
+
+/// K6-14 (O14 D4): `receive -F` onto a **clone** destination is refused
+/// (C `zfs_receive_one`'s `dds_origin` check: `destination '...' is a
+/// clone\nmust destroy it to overwrite it`) — OX must not silently destroy
+/// the clone.
+#[test]
+pub(super) fn receive_refuses_a_force_overwrite_of_a_clone_target() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_k6_recv_force_clone");
+    let root = root.path();
+    make_source_dataset(root);
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.snapshot("data", "s1", TXG).expect("anchor snap");
+        pool.clone("data@s1", "copy", TXG)
+            .expect("the clone target");
+    }
+
+    let bytes = {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data", None, TXG, io, FD, false, false)
+            .expect("send");
+        io.written(FD)
+    };
+
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    let io = MemFdIo::new();
+    io.register(FD, bytes);
+    let err = pool
+        .receive("tank/copy", VDEV_SIZE, TXG, io, FD, true, false)
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::Other(msg) if msg.contains("destination 'tank/copy' is a clone")
+                && msg.contains("must destroy it to overwrite it")
+        ),
+        "the refusal carries C's two-line text: {err:?}"
+    );
+    drop(pool);
+
+    // The clone survives (its origin bookkeeping is intact).
+    let pool = Pool::open(root, "tank", TXG).expect("reopen");
+    let copy = pool.dataset("tank/copy").expect("the clone is intact");
+    assert_ne!(copy.dd.dd_origin_obj, 0, "the clone is still a clone");
+}
+
+/// K6-14 (O14 D4): a **snapshot-named** target (`tank/new@s1`) is refused
+/// — C creates the filesystem **and** the snapshot from the stream, which
+/// this engine does not model; it must refuse rather than create a dataset
+/// record with a `@` in its name (refuse-never-corrupt).
+#[test]
+pub(super) fn receive_refuses_a_snapshot_target() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_k6_recv_snap_target");
+    let root = root.path();
+    make_source_dataset(root);
+
+    let bytes = {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data", None, TXG, io, FD, false, false)
+            .expect("send");
+        io.written(FD)
+    };
+
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    let io = MemFdIo::new();
+    io.register(FD, bytes);
+    let err = pool
+        .receive("tank/new@s1", VDEV_SIZE, TXG, io, FD, false, false)
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::Other(msg) if msg.contains("cannot receive to 'tank/new@s1': receiving to a snapshot target is not supported yet")
+        ),
+        "the refusal is honest (no fake success): {err:?}"
+    );
+
+    // No dataset was created — neither a `@`-named record nor a head.
+    assert!(
+        pool.dataset("tank/new@s1").is_none(),
+        "no `@`-named dataset record"
+    );
+    assert!(pool.dataset("tank/new").is_none(), "no head either");
+}
+
 /// K6-7/K6-8 (X04): the resumable send/receive flow (C `zfs receive -s`
 /// + `zfs send -t`). A **complete** `-s` receive clears the resume state
 /// (C `dmu_recv_end_sync` — `receive_resume_token` reads `-`) and lands

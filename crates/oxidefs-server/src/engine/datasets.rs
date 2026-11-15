@@ -418,8 +418,12 @@ impl Pool {
     ///
     /// # Errors
     ///
+    /// - [`Error::Other`] — the target is a snapshot name (`pool/head@tag`):
+    ///   C creates the fs **and** the snapshot, which this engine does not
+    ///   model (refuse-never-corrupt) — the full C-style refusal line;
     /// - [`Error::AlreadyExists`] — a full stream's target exists and `force`
-    ///   is false;
+    ///   is false (C `cannot receive: destination '...' exists\nmust specify
+    ///   -F to overwrite it`);
     /// - [`Error::DatasetNotFound`] — the target's parent does not;
     /// - [`Error::InvalidArgument`] — a resume stream's target is not a
     ///   partial (`INCONSISTENT`) dataset with a matching saved state (C
@@ -427,7 +431,10 @@ impl Pool {
     /// - [`Error::Other`] — an incremental target is absent (C `cannot receive
     ///   incremental stream: destination ... does not exist`) or its
     ///   most-recent snapshot does not match the delta's anchor (C `... does
-    ///   not match incremental source`);
+    ///   not match incremental source`); a `force` overwrite of a destination
+    ///   that still has snapshots (C `destination ... has snapshots (eg. ...)`:
+    ///   `must destroy them to overwrite it`) or is a clone (C `destination ...`
+    ///   is a clone: `must destroy it to overwrite it`);
     /// - the mapped receive error (an unknown feature flag, a malformed record,
     ///   a truncated / checksum-mismatched stream, a backend failure).
     pub fn receive<Io: FdIo>(
@@ -445,6 +452,18 @@ impl Pool {
             .strip_prefix(&format!("{}/", self.name))
             .unwrap_or(&full)
             .to_string();
+
+        // A snapshot-named target (`pool/head@tag`): C creates the
+        // filesystem **and** the snapshot from the stream; this engine
+        // models a receive as a head (without the fs+snapshot compound
+        // creation), so it refuses honestly rather than create a dataset
+        // record with a `@` in its name (which would corrupt the
+        // snapshot / name space). Refuse-never-corrupt (meta-rule 3).
+        if full.contains('@') {
+            return Err(Error::Other(format!(
+                "cannot receive to '{full}': receiving to a snapshot target is not supported yet"
+            )));
+        }
 
         // Consume the BEGIN before anything else: the stream is read-once
         // (it can't be peeked and un-read), and its type selects the path —
@@ -565,6 +584,26 @@ impl Pool {
             if self.pool.dataset_by_name(&full).is_some() {
                 if !force {
                     return Err(Error::AlreadyExists);
+                }
+                // C `zfs_receive_one` (libzfs_sendrecv.c): a `-F` overwrite
+                // **refuses** a destination that still has snapshots (the
+                // user must destroy them first) or that is a clone — it never
+                // destroys them implicitly. `eg.` is C's first
+                // `ZFS_IOC_SNAPSHOT_LIST_NEXT` (OX: the first snapname).
+                let (first_snap, is_clone) = {
+                    let d = self.pool.dataset_by_name(&full).expect("checked above");
+                    let first = d.snapnames.keys().next().map(|t| format!("{full}@{t}"));
+                    (first, d.dd.dd_origin_obj != 0)
+                };
+                if let Some(snap) = first_snap {
+                    return Err(Error::Other(format!(
+                        "cannot receive: destination '{full}' has snapshots (eg. {snap})\nmust destroy them to overwrite it"
+                    )));
+                }
+                if is_clone {
+                    return Err(Error::Other(format!(
+                        "cannot receive: destination '{full}' is a clone\nmust destroy it to overwrite it"
+                    )));
                 }
                 self.destroy_dataset(&full, txg, true, false)?;
             }

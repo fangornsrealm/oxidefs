@@ -84,6 +84,16 @@
   (`tests/parity/ops/o13_snapshots_clones.md`) + the L4 pin
   (`promote_refuses_when_the_clone_has_a_conflicting_snapshot`) are CLOSED
   2026-11-15; only the L1/L2/L3 live-C byte bars remain open (Wedge
+  discipline).** O14:
+  send/receive — full + incremental + `-t` resume send and full / `-F` /
+  incremental / `-s` receive were already implemented + L4-pinned; the three
+  genuine gaps (a `receive -F` silently destroying a destination's snapshots
+  or clone-ness, and a snapshot-named target creating a bogus `@`-named
+  dataset record — all refuse-never-corrupt violations) are closed in
+  `Pool::receive` + `ofs receive`, the existing-target CLI text is corrected
+  to C's two-line message, and the decision table
+  (`tests/parity/ops/o14_send_receive.md`) + the three new L4 pins are CLOSED
+  2026-11-15; only the L1/L2/L3 live-C byte bars remain open (Wedge
   discipline).**
   Feature + tunable inventories
   (§5/§6):
@@ -225,7 +235,14 @@
   O13), the decision table (`tests/parity/ops/o13_snapshots_clones.md`)
   + the L4 pin
   (`promote_refuses_when_the_clone_has_a_conflicting_snapshot`) are CLOSED
-  2026-11-15; L1/L2/L3 live-C bars open.**
+  2026-11-15; L1/L2/L3 live-C bars open.** O14: the send/receive surface
+  (full/incremental/`-t` resume send; full/`-F`/incremental/`-s` receive) was
+  already implemented + L4-pinned; the three genuine gaps (force-overwrite
+  silently destroying a destination's snapshots or clone-ness, and a
+  snapshot-named target creating a bogus `@`-named record) are closed in
+  `Pool::receive` + `ofs receive`, the existing-target CLI text is corrected,
+  the decision table (`tests/parity/ops/o14_send_receive.md`) + the three new
+  L4 pins are CLOSED 2026-11-15; L1/L2/L3 live-C bars open.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -1058,7 +1075,19 @@ remain (Wedge discipline). The prior "still missing" gap is closed:
   C session is required).
 - **O14 `zfs send`/`receive`** — `dmu_send.c`/`dmu_recv.c`; Rust already has
   `dmu/sendrecv` + `resume.rs` decode. L0 → L4 → L3 (receive onto OX pool,
-  C reads back) → L2.
+  C reads back) → L2. **CLOSED 2026-11-15 at L4 (logic):** the send/receive
+  surface (full / incremental / `-t` resume send; full / `-F` / incremental /
+  `-s` receive) was already implemented + L4-pinned
+  (`engine/tests/sendrecv.rs` + `commands/ofs/tests/send_receive.rs`); the
+  three genuine gaps — a `receive -F` **silently destroying** a destination's
+  snapshots or clone-ness (C refuses: `destination has snapshots (eg. …)` /
+  `destination … is a clone`), and a **snapshot-named** receive target creating
+  a bogus `@`-named dataset record (C creates the fs *and* the snapshot) — are
+  closed in `Pool::receive` + `ofs receive` (refuse-never-corrupt, each
+  L4-pinned), and the existing-target CLI text is corrected to C's two-line
+  `destination … exists\nmust specify -F to overwrite it`; the decision table
+  is `tests/parity/ops/o14_send_receive.md`; only the L1/L2/L3 live-C byte
+  bars remain open (Wedge discipline — a supervised C session is required).
 - **O15 scrub/scan** — `dsl_scan.c`; Rust `scan.rs`/`scrub.rs`. L0 → L4 →
   L2 (C scrub on OX pool is a deep reader exercise).
 - **O16 zvol** — `zvol.c`/`zvol_vnops.c`; Rust `zvol.rs`. L0 → L4 → L2/L3.

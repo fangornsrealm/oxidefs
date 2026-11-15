@@ -779,8 +779,9 @@ fn receive_error_texts() {
         "cannot receive 'ghost/copy': no such pool",
     );
 
-    // An existing target without force is refused (C `dataset already
-    // exists`). The target check runs once the stream type is known (C reads
+    // An existing target without force is refused (C `zfs_receive_one`'s
+    // `stream_wantsnewfs && !flags->force` check — the two-line auxiliary text
+    // is C's). The target check runs once the stream type is known (C reads
     // the BEGIN first), so the fixture drives a real full stream.
     {
         let mut pool = Pool::open(dir, "tank", Txg::MINIMUM).expect("open");
@@ -797,7 +798,15 @@ fn receive_error_texts() {
     );
     expect_fail(
         &ofs(dir, &["receive", "--target", "tank/copy", "-i", &full_s]),
-        "cannot receive 'tank/copy': dataset already exists",
+        "cannot receive: destination 'tank/copy' exists\nmust specify -F to overwrite it",
+    );
+
+    // A snapshot-named target is refused (C creates the fs **and** the
+    // snapshot — OX refuses rather than create a `@`-named dataset record;
+    // the pool is left unchanged).
+    expect_fail(
+        &ofs(dir, &["receive", "--target", "tank/new@s1", "-i", &full_s]),
+        "cannot receive to 'tank/new@s1': receiving to a snapshot target is not supported yet",
     );
 }
 
