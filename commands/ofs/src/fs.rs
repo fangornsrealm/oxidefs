@@ -257,6 +257,64 @@ pub fn run(op: &FsOp) -> Result<()> {
             });
             Ok(())
         }
+        FsOp::Chmod {
+            dataset,
+            path,
+            mode,
+        } => {
+            // C `chmod`: octal permission bits (type bits preserved by the
+            // engine); the change time becomes `now`.
+            let perms = u64::from_str_radix(mode, 8)
+                .map_err(|_| anyhow::anyhow!("invalid mode '{mode}': use octal (e.g. 640)"))?;
+            if perms > 0o7777 {
+                bail!("invalid mode '{mode}': permission bits exceed 0o7777");
+            }
+            fs_run("chmod", dataset, path, |zfs| {
+                let zoid = oxidefs_server::engine::resolve_path(zfs, path, txg)?;
+                zfs.setattr(
+                    zoid,
+                    oxidefs_server::engine::ZFS_SET_MODE,
+                    perms,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    txg,
+                    now,
+                )?;
+                Ok(())
+            });
+            Ok(())
+        }
+        FsOp::Utime {
+            dataset,
+            path,
+            time,
+        } => {
+            // C `touch -d`: atime + mtime → the given epoch seconds; the
+            // change time becomes `now`.
+            let when = time.parse::<u64>().map_err(|_| {
+                anyhow::anyhow!("invalid time '{time}': use epoch seconds (e.g. 1577836800)")
+            })?;
+            fs_run("utime", dataset, path, |zfs| {
+                let zoid = oxidefs_server::engine::resolve_path(zfs, path, txg)?;
+                zfs.setattr(
+                    zoid,
+                    oxidefs_server::engine::ZFS_SET_ATIME | oxidefs_server::engine::ZFS_SET_MTIME,
+                    0,
+                    0,
+                    0,
+                    0,
+                    when,
+                    when,
+                    txg,
+                    now,
+                )?;
+                Ok(())
+            });
+            Ok(())
+        }
         FsOp::Ls { dataset, path } => {
             let zfs = fs_mount(dataset);
             let zoid = oxidefs_server::engine::resolve_path(&zfs, path, txg).unwrap_or_else(|e| {
@@ -294,6 +352,9 @@ pub fn run(op: &FsOp) -> Result<()> {
             println!("mode: {:04o} ({kind})", st.st_mode & 0o7777);
             println!("uid: {}", st.st_uid);
             println!("gid: {}", st.st_gid);
+            println!("atime: {}", st.st_atime);
+            println!("mtime: {}", st.st_mtime);
+            println!("ctime: {}", st.st_ctime);
             Ok(())
         }
     }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: crash-reopen effects (ZIL replay, the init / mount round-trips).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn init_then_mount_roundtrip() {
@@ -291,6 +291,45 @@ pub(super) fn setattr_then_crash_reopen_effect_holds() {
     let zfs2 = reopen(&mem);
     let st = zfs2.getattr(zoid, TXG).unwrap();
     assert_eq!(st.st_mode & 0o777, 0o600);
+}
+
+#[test]
+pub(super) fn setattr_chmod_utime_semantics_match_c() {
+    let mem = fresh_mem();
+    let mut zfs = make_fs(mem.clone());
+    let root = ZFS_ROOT_OBJECT;
+    let zoid = zfs.create(root, b"ts", TXG, 100, 0, 0, 0o644).unwrap();
+
+    // C `zfs_vnops.c` `zfs_setattr` chmod: the permission bits are replaced
+    // (the `S_IFMT` type bits preserved), ctime → now, atime/mtime untouched.
+    let before = zfs.getattr(zoid, TXG).unwrap();
+    zfs.setattr(zoid, ZFS_SET_MODE, 0o640, 0, 0, 0, 0, 0, TXG, 200)
+        .unwrap();
+    let st = zfs.getattr(zoid, TXG).unwrap();
+    assert_eq!(st.st_mode & S_IFMT, S_IFREG);
+    assert_eq!(st.st_mode & 0o777, 0o640);
+    assert_eq!(st.st_ctime, 200, "chmod bumps ctime to now");
+    assert_eq!(st.st_mtime, before.st_mtime, "chmod must not touch mtime");
+
+    // C utime (`touch -d`: atime + mtime → the given value, ctime → now).
+    zfs.setattr(
+        zoid,
+        ZFS_SET_ATIME | ZFS_SET_MTIME,
+        0,
+        0,
+        0,
+        0,
+        1_577_836_800,
+        1_577_836_800,
+        TXG,
+        300,
+    )
+    .unwrap();
+    let st = zfs.getattr(zoid, TXG).unwrap();
+    assert_eq!(st.st_atime, 1_577_836_800);
+    assert_eq!(st.st_mtime, 1_577_836_800);
+    assert_eq!(st.st_ctime, 300, "utime bumps ctime to now");
+    assert_eq!(st.st_mode & 0o777, 0o640, "utime must not touch the mode");
 }
 
 #[test]

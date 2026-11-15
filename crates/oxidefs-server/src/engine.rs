@@ -67,10 +67,12 @@ pub use oxidefs_zfs::dsl::{
 };
 use oxidefs_zfs::io::BlockIoExecutor;
 // Re-export the ZPL surface so the CLIs can drive D04 I/O through the engine
-// without a direct `oxidefs-zfs` dependency.
+// without a direct `oxidefs-zfs` dependency (the `ZFS_SET_*` setattr mask
+// bits included — `ofs fs chmod` / `ofs fs utime`).
 pub use oxidefs_zfs::resume::ResumeToken;
 pub use oxidefs_zfs::zfsfs::{
-    read_superblock, space_sink_from_concrete, SpaceSink, Zfs, ZFS_ROOT_OBJECT,
+    read_superblock, space_sink_from_concrete, SpaceSink, Zfs, ZFS_ROOT_OBJECT, ZFS_SET_ATIME,
+    ZFS_SET_GID, ZFS_SET_MODE, ZFS_SET_MTIME, ZFS_SET_SIZE, ZFS_SET_UID,
 };
 // Re-export the dataset-encryption surface so the CLIs can drive
 // `ofs create -o encryption=...` and root-key unlock without a direct

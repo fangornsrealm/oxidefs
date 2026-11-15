@@ -555,6 +555,32 @@ enum FsOp {
         dst: String,
     },
 
+    /// Change the permission bits of the entry at `path` (C `chmod`; the
+    /// change time is set to now).
+    Chmod {
+        /// The dataset name.
+        dataset: String,
+
+        /// The path (dataset-root-relative).
+        path: String,
+
+        /// The new mode, octal (e.g. `640`).
+        mode: String,
+    },
+
+    /// Set the access and modification times of the entry at `path` (C
+    /// `utime` / `touch -d`; the change time is set to now).
+    Utime {
+        /// The dataset name.
+        dataset: String,
+
+        /// The path (dataset-root-relative).
+        path: String,
+
+        /// The new atime + mtime, epoch seconds (e.g. `1577836800`).
+        time: String,
+    },
+
     /// List the entries of the directory at `path` (sorted by name).
     Ls {
         /// The dataset name.

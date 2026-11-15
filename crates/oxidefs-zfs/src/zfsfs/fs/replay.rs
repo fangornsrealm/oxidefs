@@ -204,7 +204,12 @@ impl ZfsReplay {
                 let lr_sa = LrSetattr::from_bytes(lr);
                 let mut rec = read_znode_record_shared(shared, &sb, lr_sa.lr_foid, txg)?;
                 if lr_sa.lr_mask & ZFS_SET_MODE != 0 {
-                    rec.zn_mode = lr_sa.lr_mode;
+                    // C `zfs_replay.c` / `zfs_setattr` `Z_ATTR_MODE`: the
+                    // file type (`S_IFMT`) is preserved — the log record
+                    // carries only the permission bits, so a full replacement
+                    // would drop `S_IFREG` (turning a regular file into
+                    // `S_IFMT == 0`). Mirror the live `vfs.rs` setattr.
+                    rec.zn_mode = (rec.zn_mode & S_IFMT) | lr_sa.lr_mode;
                 }
                 if lr_sa.lr_mask & ZFS_SET_UID != 0 {
                     rec.zn_uid = lr_sa.lr_uid;

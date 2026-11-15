@@ -266,10 +266,12 @@ lc_op_change_permissions() {
         lc_run sudo stat -c %a "$mp/d1/file_a.txt"
         assert_eq "mode is 640 after chmod" "640" "$(printf '%s' "$OUT" | tr -d '[:space:]')"
     else
-        # GAP: oxide has no file chmod verb (`ofs fs`: no chmod). The op is
-        # exercised + asserted on the zfs side; the oxide side records the
-        # gap. Flips when the setattr surface lands.
-        gap "change_permissions: oxide has no file chmod verb (ofs fs: no chmod) — exercised on the zfs side"
+        lc_ofs fs chmod "$POOL/data" d1/file_a.txt 640
+        assert_rc 0 "$RC" "chmod 640 d1/file_a.txt"
+        lc_ofs fs stat "$POOL/data" d1/file_a.txt
+        assert_rc 0 "$RC" "stat d1/file_a.txt (post-chmod)"
+        assert_eq "mode is 640 after chmod" "640" \
+            "$(printf '%s' "$OUT" | sed -n 's/^mode: \([0-7]*\) .*/\1/p' | sed 's/^0*//')"
     fi
 }
 
@@ -281,9 +283,12 @@ lc_op_change_timestamps() {
         lc_run sudo stat -c %Y "$mp/d1/file_a.txt"
         assert_eq "mtime is 2020-01-01Z after touch" "1577836800" "$(printf '%s' "$OUT" | tr -d '[:space:]')"
     else
-        # GAP: oxide has no file utime verb (`ofs fs`: no utime). Same
-        # treatment as change_permissions.
-        gap "change_timestamps: oxide has no file utime verb (ofs fs: no utime) — exercised on the zfs side"
+        lc_ofs fs utime "$POOL/data" d1/file_a.txt 1577836800
+        assert_rc 0 "$RC" "utime 2020-01-01Z d1/file_a.txt"
+        lc_ofs fs stat "$POOL/data" d1/file_a.txt
+        assert_rc 0 "$RC" "stat d1/file_a.txt (post-utime)"
+        assert_eq "mtime is 2020-01-01Z after touch" "1577836800" \
+            "$(printf '%s' "$OUT" | sed -n 's/^mtime: \([0-9]*\).*/\1/p')"
     fi
 }
 

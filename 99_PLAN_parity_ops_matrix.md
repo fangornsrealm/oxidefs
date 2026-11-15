@@ -387,8 +387,12 @@
     `zz_rawdn` corrected; `scratch/zz1110/zz_verify.py` is the
     authoritative re-check (prop, ditto byte-identity, full top-1 DVA scan,
     overlap report).
-  - **OxideFS gaps (recorded, not failures).** no `chmod`/`utime` verbs
-    (exercised + asserted on the zfs side); raidz scrub neither detects nor
+  - **OxideFS gaps (recorded, not failures).** ✅ CLOSED (2026-11-15):
+    `chmod`/`utime` verbs — `ofs fs chmod`/`ofs fs utime` over the engine
+    `Zfs::setattr` surface (the lifecycle suite's `change_permissions` /
+    `change_timestamps` oxide branches flipped from `gap` to real ops +
+    asserts; `ofs fs stat` gained atime/mtime/ctime lines). Remaining:
+    raidz scrub neither detects nor
     repairs a corrupted leg (mirror repair is green, p07); `opool add` on a
     raidz pool returns rc 0 but leaves the pool unopenable (mirror add is
     green, p08). ✅ RESOLVED (2026-10-30): `oxide-clone-destroy-broke-live-read`

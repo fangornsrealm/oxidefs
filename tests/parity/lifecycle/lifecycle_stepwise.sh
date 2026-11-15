@@ -234,13 +234,13 @@ run_op_cell() { # <envfile> <op> <log>
 }
 
 # Expected-variable notes for the known per-run differences (wall-clock
-# times, the documented oxide setattr gap, the intentional corruption).
+# times, the intentional corruption).
 lc_step_note() { # <op>
     case "$1" in
         change_permissions)
-            printf 'NOTE known oxide gap (no chmod verb): the zfs cell chmods d1/file_a.txt to 640 — the dnode SA mode word + block checksum are EXPECTED to differ on the oxide cell; a difference beyond that is a divergence\n' ;;
+            printf 'NOTE wall-clock: both cells chmod d1/file_a.txt to 640 — the dnode SA ctime word (real time on each cell) + the block checksum differ by CONSTRUCTION; the mode word must agree; words beyond those are a divergence\n' ;;
         change_timestamps)
-            printf 'NOTE known oxide gap (no utime verb): the zfs cell touches d1/file_a.txt to 2020-01-01Z — the dnode SA mtime/ctime words + block checksum are EXPECTED to differ on the oxide cell; a difference beyond that is a divergence\n' ;;
+            printf 'NOTE wall-clock: both cells set d1/file_a.txt atime+mtime to 2020-01-01Z — the dnode SA ctime word (real time on each cell) + the block checksum differ by CONSTRUCTION; the atime/mtime words must agree; words beyond those are a divergence\n' ;;
         corrupt_leg)
             printf 'NOTE intentional corruption (both cells, per-cell urandom damage): the corrupted scrub block(s) differ by CONSTRUCTION — not a divergence. The scrub_rebuild step is where both pools must converge back to the shared payload bytes\n' ;;
         create_files|rename_file|rename_dir|remove_file|remove_dir|snapshot_s1|clone|snapshot_s2|destroy_clone|destroy_snapshot_s2)

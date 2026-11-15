@@ -378,15 +378,42 @@ fn common_lifecycle(vdev: &str, pool: &str, t: &Path, root: &Path, legs: &[PathB
     );
     ok(&ofs(root, &["fs", "rmdir", &ds, "d5"]), "remove d5");
 
-    // change_permissions / change_timestamps
-    // GAP: oxide has no file chmod / utime verb — the ops are exercised
-    // + asserted on the zfs side (shell suite); recorded here.
-    eprintln!(
-        "  GAP   change_permissions: oxide has no file chmod verb (exercised on the zfs side)"
+    // change_permissions (C `chmod`: mode → 640, ctime → now)
+    ok(
+        &ofs(root, &["fs", "chmod", &ds, "d1/file_a.txt", "640"]),
+        "chmod 640 d1/file_a.txt",
     );
-    eprintln!(
-        "  GAP   change_timestamps: oxide has no file utime verb (exercised on the zfs side)"
+    {
+        let st = ofs(root, &["fs", "stat", &ds, "d1/file_a.txt"]);
+        ok(&st, "stat d1/file_a.txt (post-chmod)");
+        let st = String::from_utf8_lossy(&st.stdout).into_owned();
+        let mode_line = st.lines().find(|l| l.starts_with("mode: ")).unwrap_or("");
+        let digits = mode_line
+            .strip_prefix("mode: ")
+            .unwrap_or("")
+            .split(' ')
+            .next()
+            .unwrap_or("");
+        assert_eq!(digits, "0640", "mode is 0640 after chmod: [{mode_line}]");
+    }
+    // change_timestamps (C `touch -d`: atime+mtime → 2020-01-01Z, ctime → now)
+    ok(
+        &ofs(root, &["fs", "utime", &ds, "d1/file_a.txt", "1577836800"]),
+        "utime 2020-01-01Z d1/file_a.txt",
     );
+    {
+        let st = ofs(root, &["fs", "stat", &ds, "d1/file_a.txt"]);
+        ok(&st, "stat d1/file_a.txt (post-utime)");
+        let st = String::from_utf8_lossy(&st.stdout).into_owned();
+        assert!(
+            st.contains("mtime: 1577836800"),
+            "mtime is 2020-01-01Z after utime:\n{st}"
+        );
+        assert!(
+            st.contains("atime: 1577836800"),
+            "atime is 2020-01-01Z after utime:\n{st}"
+        );
+    }
 
     // snapshot_s1
     let snap1 = format!("{pool}/data@snap1");
@@ -504,9 +531,8 @@ fn assert_final_state(root: &Path, pool: &str, fx: &Fixture) {
     );
     read_and_eq(root, &fx.ds, "zz_scrub.bin", &fx.scrub_ref);
 
-    // fs stat: shape checks (oxide renders modes as 4-digit octal; the
-    // chmod GAP means the value is oxide's create-default, so assert the
-    // shape, not the digits).
+    // fs stat: the chmod/utime ops above landed on d1/file_a.txt (mode 0640,
+    // mtime 2020-01-01Z) — assert the values, not just the shape.
     let st = ofs(root, &["fs", "stat", &fx.ds, "d1/file_a.txt"]);
     ok(&st, "fs stat d1/file_a.txt");
     let st = String::from_utf8_lossy(&st.stdout).into_owned();
@@ -522,9 +548,13 @@ fn assert_final_state(root: &Path, pool: &str, fx: &Fixture) {
         .split(' ')
         .next()
         .unwrap_or("");
+    assert_eq!(
+        digits, "0640",
+        "stat mode is 0640 (chmod 640 landed): [{mode_line}]"
+    );
     assert!(
-        digits.len() == 4 && digits.chars().all(|c| matches!(c, '0'..='7')),
-        "stat mode shape (4-digit octal): [{mode_line}]"
+        st.contains("mtime: 1577836800"),
+        "stat mtime is 2020-01-01Z (utime landed):\n{st}"
     );
     assert!(
         st.contains("(regular file)"),

@@ -442,6 +442,64 @@ pub(super) fn zpl_mount_in_pool_writes_are_c_visible_after_reimport() {
     );
 }
 
+/// Bisection (chmod type-bit loss over a live C pool): the `S_IFMT` type
+/// bits must survive create → chmod → commit (adopt + sync) → re-import.
+#[test]
+pub(super) fn zpl_chmod_preserves_type_bits_through_commit() {
+    let root = temp_root("eng_zpl_chmod");
+    let root = root.path();
+    let dev = root.join("tank.vdev");
+    {
+        let f = fs::File::create(&dev).expect("create the vdev file");
+        f.set_len(128 << 20).expect("size the vdev");
+    }
+    SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .create_dataset("data", &crate::spa_engine::RealTime)
+            .expect("create the dataset");
+        pool.sync().expect("commit the dataset");
+    }
+
+    // Mount #1: create + chmod + getattr (the same session).
+    {
+        let mut mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount in pool");
+        let root_obj = mount.root();
+        let zoid = mount
+            .create(root_obj, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create the file");
+        let st = mount.getattr(zoid, TXG).expect("stat before chmod");
+        assert_eq!(st.st_mode & 0o170000, 0o100000, "regular file before chmod");
+        mount
+            .setattr(zoid, ZFS_SET_MODE, 0o640, 0, 0, 0, 0, 0, TXG, FIXED_NOW)
+            .expect("chmod 640");
+        let st = mount
+            .getattr(zoid, TXG)
+            .expect("stat after chmod (same session)");
+        assert_eq!(
+            st.st_mode & 0o170000,
+            0o100000,
+            "regular file after chmod (same session)"
+        );
+        assert_eq!(st.st_mode & 0o7777, 0o640, "permissions replaced");
+        mount.commit().expect("commit (adopt + sync)");
+    }
+
+    // Mount #2 (re-import): the type bits must survive the commit.
+    let mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("re-import the pool");
+    let zoid = mount
+        .lookup(mount.root(), b"f", TXG)
+        .expect("lookup the file");
+    let st = mount.getattr(zoid, TXG).expect("stat after re-import");
+    assert_eq!(
+        st.st_mode & 0o170000,
+        0o100000,
+        "regular file after re-import"
+    );
+    assert_eq!(st.st_mode & 0o7777, 0o640, "permissions held");
+}
+
 /// O10 L4 regression: a depth-3 dataset (`tank/data/child`) must
 /// resolve its pool name from the **first** segment (`tank`). The
 /// prior `rsplit_once` read the last-segment split (`tank/data`) as

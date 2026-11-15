@@ -94,11 +94,12 @@ Cross-backend normalization in `lc_compare_fp`:
 - **TREE**: each fp's own pool name is mapped to `__POOL__` (the two cells
   have different pool names — `lc_<vdev>_ox` vs `lc_<vdev>_zfs`).
 - **FILES**: the **mode column is projected out** (`rel|size|md5`) when
-  `LC_FILES_NOV=1` — **content** (size + md5) is the bar. OxideFS has no
-  `chmod` / `utime` verb (a documented gap), so one file's mode legitimately
-  diverges, and oxide renders modes as 4-digit octal (`0644`) vs zfs
-  `stat %a` (`644`). The mode stays in the fingerprint for per-backend
-  evidence.
+  `LC_FILES_NOV=1` — **content** (size + md5) is the bar. Both cells now
+  `chmod 640` `d1/file_a.txt` (the prior OxideFS chmod/utime gap closed —
+  `ofs fs chmod`/`utime` over the engine `setattr` surface), so the modes
+  agree at `640`; oxide renders modes as 4-digit octal (`0640`) vs zfs
+  `stat %a` (`640`) — that rendering difference is why the column stays
+  projected. The mode stays in the fingerprint for per-backend evidence.
 - **SCRUB**: the redundant cells' repair/integrity event lines.
 
 ## Run it
