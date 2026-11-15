@@ -115,7 +115,10 @@ FEATURES=(
     "compression=gzip-8"
     "compression=gzip-9"
     "encryption=aes-128-ccm"
+    "encryption=aes-192-ccm"
     "encryption=aes-256-ccm"
+    "encryption=aes-128-gcm"
+    "encryption=aes-192-gcm"
     "encryption=aes-256-gcm"
 )
 
@@ -134,9 +137,11 @@ ox_expect() { # <kind> <value> → PARITY | REFUSAL
         compression=gzip-4|compression=gzip-5|compression=gzip-6|\
         compression=gzip-7|compression=gzip-8|compression=gzip-9)
                                                           printf 'PARITY' ;;
-        # The parity ciphers: OX reads a C-built CKO (MOS ZAP) and unwraps the
-        # master key under the raw root key (C `dsl_crypt.c` / `zio_crypt.c`).
-        encryption=aes-128-ccm|encryption=aes-256-ccm|encryption=aes-256-gcm)
+        # The parity ciphers — all six: OX reads a C-built CKO (MOS ZAP) and
+        # unwraps the master key under the raw root key (C `dsl_crypt.c` /
+        # `zio_crypt.c`), cipher-generic via `key_len()`.
+        encryption=aes-128-ccm|encryption=aes-192-ccm|encryption=aes-256-ccm|\
+        encryption=aes-128-gcm|encryption=aes-192-gcm|encryption=aes-256-gcm)
                                                           printf 'PARITY' ;;
         *)                                                 printf 'REFUSAL' ;;
     esac

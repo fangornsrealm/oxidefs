@@ -171,9 +171,9 @@ impl DslPool {
     /// (`dsl_dataset_crypt_stats`), never stored — so the CKO's presence (not
     /// a prop) is the encryption marker.
     ///
-    /// The import gate: only `keyformat=raw`, `pbkdf2iters==0`, and the three
-    /// parity ciphers (`aes-128-ccm` / `aes-256-ccm` / `aes-256-gcm`) are
-    /// accepted — a passphrase CKO or an unmodeled cipher refuses
+    /// The import gate: only `keyformat=raw`, `pbkdf2iters==0`, and a cipher
+    /// OX implements (all six AES-128/192/256 CCM/GCM) are accepted — a
+    /// passphrase CKO or a non-cipher option refuses
     /// (meta-rule 3: refuse, never corrupt).
     ///
     /// Returns `Ok(None)` when the dataset is **not** C-encrypted (no CKO in
