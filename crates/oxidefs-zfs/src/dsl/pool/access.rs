@@ -211,6 +211,28 @@ impl DslPool {
 
         let io = ZapIo::new(txg, self.arc(), self.exec());
 
+        // C `dsl_dir_is_zapified` (dsl_dir.c:2333): the `com.datto:crypto_key_obj`
+        // entry is read from the dsl_dir **only when it is zapified** — i.e. the
+        // dsl_dir dnode's data type is `DMU_OTN_ZAP_METADATA` (the guard at
+        // `dsl_dir.c:206-219` around `zap_lookup(mos, ddobj, DD_FIELD_CRYPTO_KEY_OBJ,
+        // …)`). A plain dsl_dir (type `DMU_OT_DSL_DIR`) is a regular dnode with a
+        // `DslDirPhys` bonus, **not** a ZAP: `Zap::open` on it reads the dnode
+        // record as a ZAP header and reports `Corrupt`, and C skips the lookup
+        // entirely. So a non-zapified dsl_dir is not C-encrypted — return `None`
+        // (the dataset is unencrypted and `root_key` is ignored by the caller).
+        {
+            let mos = Objset::open(
+                self.sb().clone(),
+                self.arc(),
+                MOS_OBJSET_ID,
+                txg,
+                self.exec(),
+            )?;
+            if mos.object_type(ddobj) != Some(ot::ZAP_METADATA) {
+                return Ok(None);
+            }
+        }
+
         // The CKO object id: the dsl_dir's `com.datto:crypto_key_obj` ZAP
         // entry (C `DD_FIELD_CRYPTO_KEY_OBJ`, dsl_dir.c — a zapified-dnode
         // micro ZAP in the MOS). A dsl_dir without the entry is not
