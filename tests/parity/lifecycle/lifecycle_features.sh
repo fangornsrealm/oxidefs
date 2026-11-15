@@ -121,9 +121,10 @@ FEATURES=(
 
 # The OX support map (the expected bar per feature). PARITY = OX must import
 # + read the exact C bytes (a supported feature — OX implements the checksum
-# table and the off/lz4/zle/lzjb/gzip-N compression decoders); REFUSAL = OX
-# must refuse cleanly (an unmodeled feature — encryption, and the zstd
-# decoder behind the opt-in `zstd` feature, off by default).
+# table, the off/lz4/zle/lzjb/gzip-N compression decoders, and the C CKO
+# dataset-encryption read path); REFUSAL = OX must refuse cleanly (an
+# unmodeled feature — the zstd decoder behind the opt-in `zstd` feature,
+# off by default).
 ox_expect() { # <kind> <value> → PARITY | REFUSAL
     case "$1=$2" in
         checksum=fletcher2|checksum=sha256|checksum=sha512|checksum=skein|\
@@ -132,6 +133,10 @@ ox_expect() { # <kind> <value> → PARITY | REFUSAL
         compression=gzip-1|compression=gzip-2|compression=gzip-3|\
         compression=gzip-4|compression=gzip-5|compression=gzip-6|\
         compression=gzip-7|compression=gzip-8|compression=gzip-9)
+                                                          printf 'PARITY' ;;
+        # The parity ciphers: OX reads a C-built CKO (MOS ZAP) and unwraps the
+        # master key under the raw root key (C `dsl_crypt.c` / `zio_crypt.c`).
+        encryption=aes-128-ccm|encryption=aes-256-ccm|encryption=aes-256-gcm)
                                                           printf 'PARITY' ;;
         *)                                                 printf 'REFUSAL' ;;
     esac
@@ -176,15 +181,14 @@ c_feature_setup() {
         checksum)    props=(-o checksum="$value") ;;
         compression) props=(-o compression="$value") ;;
         encryption)
-            local keylen
-            case "$value" in
-                *128*) keylen=128 ;;
-                *192*) keylen=192 ;;
-                *)     keylen=256 ;;
-            esac
+            # This C build has NO keylength/keypath props — only keyformat
+            # (raw/hex/passphrase) + keylocation (a file:// URI). The raw key
+            # is always 32 bytes regardless of the dataset cipher (the
+            # cipher selects only CCM-vs-GCM + the master-key length); the
+            # wrapping op is always AES-256.
             C_KEYFILE="$CELL_DIR/enc.key"
-            head -c $(( keylen / 8 )) /dev/urandom > "$C_KEYFILE"
-            props=(-o encryption=on -o keyformat=raw -o keylength="$keylen" -o keypath="$C_KEYFILE")
+            head -c 32 /dev/urandom > "$C_KEYFILE"
+            props=(-o encryption="$value" -o keyformat=raw -o keylocation="file://$C_KEYFILE")
             ;;
     esac
     export C_KEYFILE
@@ -321,6 +325,18 @@ ox_feature_probe() {
     export CELL POOL CELL_DIR
     OFS_ROOT_DIR="$CELL_DIR/oxroot"; mkdir -p "$OFS_ROOT_DIR"
     export OFS_ROOT_DIR
+
+    # Encrypted dataset (C CKO read path): the OX `ofs` CLI unwraps the CKO's
+    # wrapped master key under the **raw** root key, delivered hex-encoded as
+    # `OFS_DATASET_KEY` (the CLI's keyfile delivery, C `zfs create -o
+    # keyformat=raw`'s keylocation file — the same 32-byte key C used). Only
+    # set for the encryption cells; unencrypted datasets ignore it.
+    if [ -n "${C_KEYFILE:-}" ] && [ -f "${C_KEYFILE}" ]; then
+        OFS_DATASET_KEY="$(od -An -v -tx1 "$C_KEYFILE" | tr -d ' \n')"
+        export OFS_DATASET_KEY
+    else
+        unset OFS_DATASET_KEY
+    fi
 
     lc_opool import "$POOL" -d "$CELL_DIR"
     local rc=$RC

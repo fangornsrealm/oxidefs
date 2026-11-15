@@ -288,14 +288,22 @@ impl Zfs {
     }
 
     /// Register this dataset's encryption key on the shared ARC (keyed by the
-    /// dataset's objset id — [`Self::os_id`] through the shared context): the
-    /// cipher and the current data key. Must be called after [`Zfs::mount`]
-    /// (or [`Zfs::init`]) and **before** any encrypted block of the dataset
-    /// is read or written (the write path's encryption flag is the presence
-    /// of this registration, and the read path's key lookup uses it).
-    pub fn set_dataset_key(&self, crypt: crate::crypt::ZioCrypt, key: Vec<u8>) {
+    /// dataset's objset id — [`Self::os_id`] through the shared context):
+    /// the cipher, the **master key** (the HKDF base for the per-block data
+    /// key, C `zio_do_crypt_data`), and the dataset's stable write salt
+    /// (C reuses `zk_salt`; read blocks use their blkptr's salt). Must be
+    /// called after [`Zfs::mount`] (or [`Zfs::init`]) and **before** any
+    /// encrypted block of the dataset is read or written (the write path's
+    /// encryption flag is the presence of this registration, and the read
+    /// path's key lookup uses it).
+    pub fn set_dataset_key(
+        &self,
+        crypt: crate::crypt::ZioCrypt,
+        key: Vec<u8>,
+        salt: [u8; crate::crypt::ZIO_DATA_SALT_LEN],
+    ) {
         let shared = &self.inner.shared;
-        shared.arc.set_dataset_key(shared.os_id, crypt, key);
+        shared.arc.set_dataset_key(shared.os_id, crypt, key, salt);
     }
 
     /// The dataset's DMU objset id (the key under which its encryption key

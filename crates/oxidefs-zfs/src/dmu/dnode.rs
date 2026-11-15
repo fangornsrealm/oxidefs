@@ -77,9 +77,8 @@ use oxidefs_kernel::sync::Mutex;
 
 use crate::arc::ArcCache;
 use crate::bptree::Bptree;
-use crate::chksum::{fletcher4_compute, ZioChecksum};
+use crate::chksum::ZioChecksum;
 use crate::compress::{lz4_compress, lz4_stored_size, ZioCompress};
-use crate::crypt::ZIO_DATA_MAC_LEN;
 use crate::dmu::phys::{
     blkptr_raw_from_bytes, blkptr_raw_to_bytes, DnodePhys, DN_MAX_NBLKPTR, DN_OLD_MAX_BONUSLEN,
 };
@@ -117,12 +116,11 @@ use crate::io::zio::ZioExecutor;
 /// block cannot reach the 12.5% savings it is stored uncompressed (`OFF`).
 ///
 /// `crypt` marks the block for encryption (the dataset key is registered in
-/// the ARC). The stored size then grows by the 16-byte authentication tag
-/// (`ciphertext || mac`), and the block pointer is pre-set with `bp.crypt`
-/// and the *plaintext* checksum (`fletcher4(data)`) **before** the write —
-/// the same pattern the ZIO `encrypted_write` test helper uses — so the
-/// write-time AAD (`bp.auth_buf()`, which binds `blk_prop` + the checksum)
-/// equals the on-disk AAD the read path re-derives from the stored blkptr.
+/// the ARC): the block pointer is pre-set with `bp.crypt` **before** the
+/// write, and the encrypt transform stores the per-block salt / IV / MAC
+/// (`ciphertext` only on the device — the MAC rides in `cksum.w2/w3`, C
+/// `zio_crypt_encode_mac_bp`), so the stored `psize` is exactly the
+/// ciphertext length (GCM / CCM are stream modes: `psize == lsize`).
 pub(crate) fn arc_write_replicas(
     zb: Zbookmark,
     lsize: u64,
@@ -157,20 +155,16 @@ pub(crate) fn arc_write_replicas(
     // Resolve the stored size (and the effective on-disk compression) up front,
     // so the DVA `asize` matches the bytes the write transform will actually
     // store. `ZioCompress::Lz4` compresses (C `os_compress = ON` → LZ4); any
-    // other value (dataset data: `Off`) is stored as-is at `lsize`.
+    // other value (dataset data: `Off`) is stored as-is at `lsize`. An
+    // encrypted block stores the **ciphertext only** (the 16-byte MAC is in
+    // the blkptr's `cksum.w2/w3`, not the payload), and GCM / CCM are stream
+    // modes — `psize == lsize` (C `BP_GET_PSIZE`).
     let (stored, effective) = match compress {
         ZioCompress::Lz4 => match lz4_stored_size(data) {
             Some(s) => (s, ZioCompress::Lz4),
             None => (lsize as usize, ZioCompress::Off),
         },
         _ => (lsize as usize, ZioCompress::Off),
-    };
-    // Encryption stores `ciphertext || 16B MAC`: the physical payload (and the
-    // reservation, C compress-then-allocate) grows by the tag.
-    let stored = if crypt {
-        stored + ZIO_DATA_MAC_LEN
-    } else {
-        stored
     };
     let psize = stored as u64;
     for (i, &(vdev, off_enc)) in replicas.iter().enumerate() {
@@ -188,13 +182,12 @@ pub(crate) fn arc_write_replicas(
         bp.compress = effective.as_u8();
         bp.type_ = type_;
         bp.level = level;
-        // Encryption: mark the block and pre-set the *plaintext* checksum so
-        // the write-time AAD (`bp.auth_buf()`) matches the on-disk blkptr the
-        // read path derives its AAD from (the checksum transform recomputes
-        // the same fletcher4 over the plaintext, datasets are compress=Off).
+        // Encryption: mark the block for the encrypt transform (which derives
+        // the per-block data key from the registered master key, and stores
+        // the salt / IV / MAC in the blkptr — the checksum transform then
+        // covers the ciphertext and preserves the MAC in `cksum.w2/w3`).
         if crypt {
             bp.crypt = true;
-            bp.cksum = fletcher4_compute(data);
         }
         // Klaras requires a non-zero birth on every non-embedded blkptr it
         // reads (`BP_GET_PHYSICAL_BIRTH` asserted `!= 0` in arc.c); a fresh
@@ -372,6 +365,51 @@ pub mod ot {
         }
     }
 
+    /// C `DMU_OT_IS_ENCRYPTED(ot)` (`include/sys/dmu.h:157`): whether an
+    /// object type's blocks are **encrypted** (AES) — as opposed to merely
+    /// authenticated (plaintext + HMAC). C's `dmu_ot[]` table
+    /// (`module/zfs/dmu.c:105`, the **fourth** column `ot_encrypt`) marks a
+    /// type encrypted for exactly:
+    /// INTENT_LOG (9), DNODE (10), OLDACL (18), PLAIN_FILE_CONTENTS (19),
+    /// DIRECTORY_CONTENTS (20), UNLINKED_SET (22), ZVOL (23), PLAIN_OTHER
+    /// (25), UINT64_OTHER (26), ACL (33), SYSACL (34), FUID (35),
+    /// USERGROUP_USED (39), USERGROUP_QUOTA (40), SA (44), SA_MASTER_NODE
+    /// (45), SA_ATTR_REGISTRATION (46), SA_ATTR_LAYOUTS (47), DEDUP (49).
+    /// Every other type — including `OBJSET` (11) and `ZNODE` (17) — is
+    /// **not** encrypted: an encrypted-dataset block of those types is
+    /// `BP_IS_AUTHENTICATED` (plaintext + HMAC; the OBJSET authenticates via
+    /// its embedded `os_portable_mac` / `os_local_mac`), not
+    /// `BP_IS_ENCRYPTED`. A newtype (`NEWTYPE`, 0x80) carries its encrypt
+    /// flag in the `0x20` bit (C `DMU_OT_ENCRYPTED` = 0x20).
+    pub const fn is_encrypted(ot: u8) -> bool {
+        if ot & NEWTYPE != 0 {
+            ot & 0x20 != 0
+        } else {
+            matches!(
+                ot,
+                INTENT_LOG
+                    | DNODE
+                    | OLDACL
+                    | PLAIN_FILE_CONTENTS
+                    | DIRECTORY_CONTENTS
+                    | UNLINKED_SET
+                    | ZVOL
+                    | PLAIN_OTHER
+                    | UINT64_OTHER
+                    | ACL
+                    | SYSACL
+                    | FUID
+                    | USERGROUP_USED
+                    | USERGROUP_QUOTA
+                    | SA
+                    | SA_MASTER_NODE
+                    | SA_ATTR_REGISTRATION
+                    | SA_ATTR_LAYOUTS
+                    | DEDUP
+            )
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -421,6 +459,51 @@ pub mod ot {
             assert!(is_metadata(ZAP_METADATA)); // 0x80 | 0x40 | 4
             assert!(is_metadata(UINT64_METADATA)); // 0x80 | 0x40 | 3
             assert!(!is_metadata(0x80u8 | 3)); // DMU_OTN_UINT64 (no metadata bit)
+        }
+
+        /// C `dmu_ot[]` (dmu.c:105): the `ot_encrypt == TRUE` column is the
+        /// ZFS file-block + DNODE + SA/ACL/FUID/USED/QUOTA/DEDUP set — every
+        /// other type (OBJSET, ZNODE, the DSL ZAPs, the space maps, …) is
+        /// **not** encrypted (authenticated instead, when a key applies).
+        #[test]
+        fn is_encrypted_matches_c_dmu_ot_table() {
+            // Encrypted (C `ot_encrypt == TRUE`), in C table order.
+            assert!(is_encrypted(INTENT_LOG)); // 9
+            assert!(is_encrypted(DNODE)); // 10
+            assert!(is_encrypted(OLDACL)); // 18
+            assert!(is_encrypted(PLAIN_FILE_CONTENTS)); // 19
+            assert!(is_encrypted(DIRECTORY_CONTENTS)); // 20
+            assert!(is_encrypted(UNLINKED_SET)); // 22
+            assert!(is_encrypted(ZVOL)); // 23
+            assert!(is_encrypted(PLAIN_OTHER)); // 25
+            assert!(is_encrypted(UINT64_OTHER)); // 26
+            assert!(is_encrypted(ACL)); // 33
+            assert!(is_encrypted(SYSACL)); // 34
+            assert!(is_encrypted(FUID)); // 35
+            assert!(is_encrypted(USERGROUP_USED)); // 39
+            assert!(is_encrypted(USERGROUP_QUOTA)); // 40
+            assert!(is_encrypted(SA)); // 44
+            assert!(is_encrypted(SA_MASTER_NODE)); // 45
+            assert!(is_encrypted(SA_ATTR_REGISTRATION)); // 46
+            assert!(is_encrypted(SA_ATTR_LAYOUTS)); // 47
+            assert!(is_encrypted(DEDUP)); // 49
+                                          // Not encrypted (C `ot_encrypt == FALSE`) — the metadnode,
+                                          // znodes, and the metadata ZAPs/authenticated types.
+            assert!(!is_encrypted(OBJSET)); // 11 — authenticated, not encrypted
+            assert!(!is_encrypted(ZNODE)); // 17
+            assert!(!is_encrypted(MASTER_NODE)); // 21
+            assert!(!is_encrypted(ZVOL_PROP)); // 24
+            assert!(!is_encrypted(ZAP_OTHER)); // 27
+            assert!(!is_encrypted(SPA_HISTORY)); // 29
+            assert!(!is_encrypted(POOL_PROPS)); // 31
+            assert!(!is_encrypted(OBJECT_DIRECTORY)); // 1 — ZAP
+            assert!(!is_encrypted(DSL_DATASET)); // 16
+            assert!(!is_encrypted(SPACE_MAP)); // 8
+            assert!(!is_encrypted(SCAN_QUEUE)); // 38
+            assert!(!is_encrypted(DDT_ZAP)); // 42
+                                             // A newtype carries its encrypt flag in the 0x20 bit.
+            assert!(is_encrypted(0x80u8 | 0x20 | 3)); // DMU_OTN_UINT64_ENCRYPTED
+            assert!(!is_encrypted(0x80u8 | 3)); // DMU_OTN_UINT64 (no encrypt bit)
         }
     }
 }

@@ -50,8 +50,8 @@ fn cksum_hex(zc: &ZioCksum) -> String {
     s
 }
 use crate::crypt::{
-    aes_ccm_decrypt, aes_ccm_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, CryptoContext, CryptoError,
-    ZioCrypt, ZIO_CRYPT_ON_VALUE,
+    aes_ccm_decrypt, aes_ccm_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, derive_data_key,
+    CryptoContext, CryptoError, ZioCrypt, ZIO_CRYPT_ON_VALUE, ZIO_DATA_IV_LEN, ZIO_DATA_MAC_LEN,
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -757,21 +757,88 @@ impl Zio {
                 }
             };
         }
-        // Non-embedded (`fletcher2` / `fletcher4` / `sha256` / `sha512`):
-        // the reference digest is `bp.cksum`.
-        let reference = self.bp.lock().cksum;
+        // Non-embedded checksum *algorithm* (`fletcher2` / `fletcher4` /
+        // `sha256` / `sha512`): the reference digest is `bp.cksum`.
+        //
+        // For an **encrypted** block the checksum covers the *ciphertext*
+        // (the physical bytes), and the 16-byte encryption MAC rides in
+        // `cksum.w2/w3` (C `zio_crypt_encode_mac_bp`) — **including embedded
+        // blocks**, whose digest lives in the `zio_eck_t` trailer (set by the
+        // encrypt transform) while `bp.cksum` must keep the MAC for the
+        // reader's tag verification. The weak (non-dedup) checksums spread
+        // their entropy with `w0 ^= w2; w1 ^= w3` before the MAC overwrites
+        // w2/w3 (C `zio_checksum_handle_crypt`); on read the same XOR is
+        // applied to the freshly computed digest and w2/w3 are zeroed on
+        // both sides before the compare — the MAC itself is verified by the
+        // AES tag check, not the checksum (C `zio_checksum_error_impl`).
+        let (reference, encrypted) = {
+            let bp = self.bp.lock();
+            // The metadnode (`DMU_OT_OBJSET`) is carried **plaintext** even
+            // on an encrypted dataset — C `zio.c`: "Objset blocks are a
+            // special case since they have 2 256-bit MACs embedded within
+            // them" (`BP_SET_CRYPT` is set, but no encrypt transform, and
+            // the checksum keeps the *plain* digest: C
+            // `zio_checksum_handle_crypt` is applied only when
+            // `BP_USES_CRYPT(bp) && BP_GET_TYPE(bp) != DMU_OT_OBJSET`).
+            (
+                bp.cksum,
+                bp.crypt && bp.type_ != crate::dmu::dnode::ot::OBJSET,
+            )
+        };
         let computed = self.cksum_of(checksum_type, byteswap);
+        // The weak (non-dedup) checksums (fletcher2 / fletcher4) get the C
+        // `zio_checksum_handle_crypt` entropy-spread XOR; the strong (dedup)
+        // ones (sha256 / sha512 / skein / edonr / blake3) do not.
+        let weak = !matches!(
+            checksum_type,
+            ZioChecksum::Sha256
+                | ZioChecksum::Sha512
+                | ZioChecksum::Skein
+                | ZioChecksum::Edonr
+                | ZioChecksum::Blake3
+        );
         match dir {
             TransformDir::Apply => {
-                *self.cksum.lock() = computed;
-                self.bp.lock().cksum = computed;
+                let final_ck = if encrypted {
+                    let mut w = computed.as_words();
+                    if weak {
+                        w[0] ^= w[2];
+                        w[1] ^= w[3];
+                    }
+                    // The MAC (w2/w3) was set by the encrypt transform (which
+                    // runs before this one on the write path) — preserve it.
+                    w[2] = reference.as_words()[2];
+                    w[3] = reference.as_words()[3];
+                    ZioCksum::from_words(w)
+                } else {
+                    computed
+                };
+                *self.cksum.lock() = final_ck;
+                self.bp.lock().cksum = final_ck;
                 Ok(())
             }
             TransformDir::Revert => {
+                let (computed, reference) = if encrypted {
+                    let mut cw = computed.as_words();
+                    if weak {
+                        cw[0] ^= cw[2];
+                        cw[1] ^= cw[3];
+                    }
+                    cw[2] = 0;
+                    cw[3] = 0;
+                    let mut rw = reference.as_words();
+                    rw[2] = 0;
+                    rw[3] = 0;
+                    (ZioCksum::from_words(cw), ZioCksum::from_words(rw))
+                } else {
+                    (computed, reference)
+                };
                 if computed == reference {
                     *self.cksum.lock() = computed;
                     Ok(())
                 } else {
+                    crate::p07ab!("[T1] cksum_fail dir={:?} alg={:?} encrypted={} bp_type={} lsize={} ref={:?} comp={:?}",
+                        dir, checksum_type, encrypted, self.bp.lock().type_, self.data.lock().len(), reference, computed);
                     cksum_dbg(&alloc::format!(
                         "mismatch: alg={checksum_type:?} byteswap={byteswap} size={} off=0x{:x} bp_cksum={} computed={}",
                         self.data.lock().len(), self.offset.load(AtomicOrdering::Relaxed),
@@ -1067,19 +1134,23 @@ impl Zio {
         }
     }
 
-    /// The encrypt transform (OpenZFS `zio_do_encrypt`): AES-GCM or AES-CCM
-    /// with a 12-byte IV and a 16-byte postfix MAC, AAD = the 32-byte
-    /// `blkptr_auth_buf_t` (from the attached [`crate::crypt::CryptoContext`]).
+    /// The encrypt transform (OpenZFS `zio_do_crypt_data` + `zio_encrypt`):
+    /// AES-GCM or AES-CCM with a 12-byte IV and a 16-byte MAC stored in the
+    /// blkptr's `cksum.w2/w3` (NOT appended to the payload), AAD **empty**
+    /// for normal data blocks, and a per-block data key derived from
+    /// (`master, salt`) — the master key from the attached
+    /// [`crate::crypt::CryptoContext`], the per-block salt / IV from the
+    /// blkptr.
     ///
-    /// The checksum is over the **plaintext** (computed by the checksum
-    /// transform, which runs before this one on the write path and after it
-    /// on the read path); the AAD binds that plaintext checksum — plus the
-    /// portable `blk_prop` — to the ciphertext.
+    /// The checksum is over the **ciphertext** (the physical bytes): the
+    /// checksum transform runs *after* this one on the write path and *before*
+    /// it on the read path (see [`crate::arc`]'s `install_transforms`).
     fn encrypt_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
         // Resolve the cipher (mirrors `BP_IS_ENCRYPTED` +
         // `ZIO_CRYPT_ON_VALUE`): the `bp.crypt` flag marks the block as
-        // encrypted, and the attached context carries the key / IV / AAD (and
-        // the cipher option, which may be `On` / `Inherit`).
+        // encrypted, and the attached context carries the master key + the
+        // stable write salt (and the cipher option, which may be `On` /
+        // `Inherit`).
         let bp_crypt = self.bp.lock().crypt;
         let ctx = match self.crypto() {
             Some(ctx) => ctx,
@@ -1105,26 +1176,56 @@ impl Zio {
     }
 
     fn aes_encrypt(&self, crypt: ZioCrypt, ctx: &CryptoContext) -> Result<(), ZioError> {
+        // C `zio_crypt_init_uios` routes a level-0 `DMU_OT_DNODE` block to
+        // `zio_crypt_init_uios_dnode` (NOT `zio_crypt_init_uios_normal`): the
+        // block is *not* whole-block ciphertext — see the DNODE section below.
+        if self.bp.lock().type_ == crate::dmu::dnode::ot::DNODE {
+            return self.aes_encrypt_dnode(crypt, ctx);
+        }
         let data = self.data_slice();
         let lsize = data.len();
-        // On-disk form: `ciphertext || mac` (the MAC postfix,
-        // `cipherdata.cd_length = datalen + maclen`). CCM and GCM are
-        // distinct modes — dispatch on the option, never through the wrong
-        // entry point.
+        // Per-block salt / IV (C `zio_crypt_key_get_salt` / `zio_crypt_generate_iv`).
+        // The write salt is the dataset's stable salt (C reuses `zk_salt`);
+        // the IV is derived deterministically from the block's DVA offset
+        // (unique per device slot) + the salt — persisted in the blkptr so the
+        // reader reconstructs it exactly. (C draws a random IV per block; this
+        // deterministic form is a byte-compatible MVP divergence.)
+        let salt = ctx.stable_salt;
+        let offset = self.bp.lock().blk_dva[0].offset;
+        let mut iv = [0u8; ZIO_DATA_IV_LEN];
+        iv[0..8].copy_from_slice(&offset.to_le_bytes());
+        iv[8..12].copy_from_slice(&salt[..4]);
+        // Per-block data key (C `zio_do_crypt_data`): `hkdf_sha512(master,
+        // NULL, salt, key_len)`.
+        let data_key = derive_data_key(&ctx.master_key, &salt, crypt.key_len())
+            .map_err(zio_error_from_crypto)?;
+        // AAD is **empty** for normal data blocks (C `zio_crypt_init_uios`
+        // `default:` → `authbuf=NULL, auth_len=0`).
         let cipher = if crypt.is_ccm() {
-            aes_ccm_encrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &data)
+            aes_ccm_encrypt(crypt, &data_key, &iv, &[], &data)
         } else {
-            aes_gcm_encrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &data)
+            aes_gcm_encrypt(crypt, &data_key, &iv, &[], &data)
         }
         .map_err(zio_error_from_crypto)?;
+        // On-disk form: **ciphertext only** (the 16-byte MAC is NOT appended —
+        // it lives in the blkptr's `cksum.w2/w3`). The MAC is the trailing 16
+        // bytes of the cipher output (`ciphertext || mac`).
+        let mac: [u8; ZIO_DATA_MAC_LEN] = cipher[cipher.len() - ZIO_DATA_MAC_LEN..]
+            .try_into()
+            .expect("MAC length");
+        let ct = &cipher[..cipher.len() - ZIO_DATA_MAC_LEN];
         {
             let mut bp = self.bp.lock();
             bp.crypt = true;
             bp.lsize = lsize as u64;
-            // The physical payload grows by the 16-byte authentication tag.
-            bp.psize = cipher.len() as u64;
+            // `psize` = the ciphertext length (== the plaintext length for the
+            // stream modes), NOT ciphertext + MAC (C `BP_GET_PSIZE`).
+            bp.psize = ct.len() as u64;
+            // Persist the per-block salt / IV / MAC (C
+            // `zio_crypt_encode_params_bp` / `zio_crypt_encode_mac_bp`).
+            bp.set_crypt_params(salt, iv, mac);
         }
-        self.set_data(&cipher);
+        self.set_data(ct);
         // An embedded block carries the `zio_eck_t` trailer over the *final*
         // (encrypted) bytes stored in the dnode — recompute the checksum over
         // the ciphertext (OpenZFS `zio_do_encrypt` + `BP_IS_EMBEDDED`).
@@ -1136,11 +1237,10 @@ impl Zio {
     }
 
     fn aes_decrypt(&self, crypt: ZioCrypt, ctx: &CryptoContext) -> Result<(), ZioError> {
+        // The buffer holds the **ciphertext only** (the MAC is in the blkptr,
+        // not the payload). An embedded block's `zio_eck_t` trailer
+        // authenticates the ciphertext: verify it before decrypting.
         let cipher = self.data_slice();
-        // An embedded block's `zio_eck_t` trailer authenticates the
-        // *encrypted* bytes: verify it before decrypting (the plaintext
-        // checksum is verified by the checksum transform, which runs after
-        // this one on the read path).
         let eck = self.eck();
         if self.bp.lock().embedded && eck.is_valid() {
             let zc = self.embedded_cksum()?;
@@ -1148,13 +1248,384 @@ impl Zio {
                 return Err(ZioError::BadChecksum);
             }
         }
-        let plain = if crypt.is_ccm() {
-            aes_ccm_decrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &cipher)
+        // Per-block salt / IV / MAC from the blkptr (C
+        // `zio_crypt_decode_params_bp` / `zio_crypt_decode_mac_bp`).
+        let (salt, iv, mac) = {
+            let bp = self.bp.lock();
+            (bp.crypt_salt(), bp.crypt_iv(), bp.crypt_mac())
+        };
+        // Per-block data key (C `zio_do_crypt_data`): `hkdf_sha512(master,
+        // NULL, salt, key_len)`. The cipher verifies the 16-byte tag against
+        // the blkptr's MAC (passed as the trailing 16 bytes of the
+        // `ciphertext || mac` form the primitives expect). AAD is empty.
+        let data_key = derive_data_key(&ctx.master_key, &salt, crypt.key_len())
+            .map_err(zio_error_from_crypto)?;
+        // C `zio_crypt_init_uios`: a level-0 `DMU_OT_DNODE` block uses the
+        // dnode AAD/ciphertext model, not whole-block AES.
+        if self.bp.lock().type_ == crate::dmu::dnode::ot::DNODE {
+            return self.aes_decrypt_dnode(&cipher, crypt, &data_key, &iv, &mac);
+        }
+        let mut cipher_with_mac = cipher;
+        cipher_with_mac.extend_from_slice(&mac);
+        let dec = if crypt.is_ccm() {
+            aes_ccm_decrypt(crypt, &data_key, &iv, &[], &cipher_with_mac)
         } else {
-            aes_gcm_decrypt(crypt, &ctx.key, &ctx.iv, &ctx.aad, &cipher)
+            aes_gcm_decrypt(crypt, &data_key, &iv, &[], &cipher_with_mac)
+        };
+        if let Err(e) = &dec {
+            let bp = self.bp.lock();
+            let raw = bp.to_raw();
+            crate::p07ab!(
+                "[T1] tag_fail bp_type={} bp_level={} lsize={} crypt={:?} dva0_asize={:#x} dva0_off={:#x} salt={:02x?} iv={:02x?} mac={:02x?} cksum={:?} err={:?}",
+                bp.type_,
+                bp.level,
+                self.data.lock().len(),
+                crypt,
+                bp.blk_dva[0].asize,
+                bp.blk_dva[0].offset,
+                salt,
+                iv,
+                mac,
+                bp.cksum.as_words(),
+                e
+            );
+            crate::p07ab!(
+                "[T1] raw_dva0=({:016x},{:016x}) raw_dva1=({:016x},{:016x}) raw_dva2=({:016x},{:016x}) prop={:016x} prop2={:016x} pad={:016x} birth=({:016x},{:016x}) fill={:016x} cksum_bytes={:02x?}",
+                raw.blk_dva[0].word0,
+                raw.blk_dva[0].word1,
+                raw.blk_dva[1].word0,
+                raw.blk_dva[1].word1,
+                raw.blk_dva[2].word0,
+                raw.blk_dva[2].word1,
+                raw.blk_prop,
+                raw.blk_prop2,
+                raw.blk_pad,
+                raw.blk_birth_word[0],
+                raw.blk_birth_word[1],
+                raw.blk_fill,
+                raw.blk_cksum
+            );
+        }
+        let plain = dec.map_err(zio_error_from_crypto)?;
+        self.set_data(&plain);
+        Ok(())
+    }
+
+    // -- DNODE-block encryption (C `zio_crypt_init_uios_dnode`) --------
+    //
+    // A level-0 DNODE block is *not* whole-block ciphertext (C
+    // `module/os/linux/zfs/zio_crypt.c:1614`): per dnode (strided by
+    // `dn_extra_slots + 1` slots) the **AAD** is the 64-byte core
+    // (`offsetof(dnode_phys_t, dn_blkptr)`, with `dn_flags &=
+    // DNODE_CRYPT_PORTABLE_FLAGS_MASK` (= `DNODE_FLAG_SPILL_BLKPTR`, 0x04) and
+    // `dn_used = 0`), each of the `dn_nblkptr` child blkptrs as a 32-byte
+    // `blkptr_auth_buf_t`, the spill blkptr auth buffer (when
+    // `dn_flags & 0x04`), and the bonus region *only when it is not
+    // encrypted*. The **ciphertext** is the concatenated encrypted bonus
+    // regions (a dnode's bonus is encrypted iff `dn_type != DMU_OT_NONE &&
+    // DMU_OT_IS_ENCRYPTED(dn_bonustype) && dn_bonuslen != 0`, each span
+    // `DN_MAX_BONUS_LEN` long). With **zero** encrypted bonus regions the
+    // ciphertext is empty, and the cipher still runs: the 16-byte tag over
+    // the AAD alone is the block's MAC (C `zio_do_crypt_uio` always invokes
+    // the mechanism — the MAC is the last iovec of the cipher uio).
+
+    /// `sizeof(blkptr_t)` — 128 bytes (C `include/sys/spa.h`).
+    const BLKPTR_LEN: usize = 128;
+    /// `DNODE_SHIFT` — the dnode slot size (512B, C `include/sys/dnode.h`).
+    const DNODE_SLOT: usize = 512;
+    /// `offsetof(dnode_phys_t, dn_blkptr)` — the dnode core (C `dnode.h:213`).
+    const DNODE_CORE: usize = 64;
+    /// `offsetof(dnode_phys_t, dn_bonus_flexible)` — core + one blkptr
+    /// (C `dnode.h:213`, the `dn_bonus_flexible` union member).
+    const DNODE_BONUS_BASE: usize = 64 + 128;
+    /// `DNODE_CRYPT_PORTABLE_FLAGS_MASK` — the dnode flags preserved in the
+    /// AAD core (C `dnode.h:160`): exactly `DNODE_FLAG_SPILL_BLKPTR` (0x04).
+    const DNODE_CRYPT_PORTABLE_FLAGS: u8 = 0x04;
+
+    /// The `blkptr_auth_buf_t` (32 bytes) for one 128-byte raw child / spill
+    /// blkptr — the AAD contribution of a dnode's block pointers (C
+    /// `zio_crypt_bp_auth_init` + `zio_crypt_bp_zero_nonportable_blkprop`,
+    /// version 1): the `blk_prop` word with the non-portable bits zeroed
+    /// (emitted LE), the 16-byte MAC (the child's `blk_cksum` words 2/3),
+    /// and 8 reserved zero bytes.
+    ///
+    /// Byte order: C byteswaps the **whole** blkptr when the **block** was
+    /// written big-endian (C passes the block's `BP_SHOULD_BYTESWAP`, not
+    /// the child's bit) *before* decoding the MAC and zeroing the prop —
+    /// so a byteswapped prop comes out byteswapped too.
+    ///
+    /// Zeroing rules (C, key version 1): a hole (`!embedded &&
+    /// dva_word[0] == 0 && dva_word[1] == 0`) zeroes the **entire** prop;
+    /// otherwise a non-zero level zeroes byteorder + compress and sets the
+    /// psize field to the 512B sentinel (`BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)`
+    /// = field `(512 >> 9) - 1 = 1`, not 0) *in addition to*; and every
+    /// non-hole bp has dedup and checksum zeroed. Sizes, type, level and
+    /// crypt are preserved.
+    #[must_use]
+    fn dnode_bp_auth_buf(bp: &[u8], byteswap: bool) -> [u8; 32] {
+        let word = |off: usize| u64::from_le_bytes(bp[off..off + 8].try_into().expect("8 bytes"));
+        // C `spa.h` word layout of the 128-byte blkptr: `blk_dva[3]` =
+        // words 0–5 (each DVA is 16 bytes), `blk_prop` = **word 6** (offset
+        // 48), `blk_cksum` = words 12–15 (offsets 96–127), so the MAC words
+        // `zc_word[2]/[3]` are at offsets 112/120.
+        let mut prop = word(48);
+        let mut w2 = word(112); // `blk_cksum.zc_word[2]`
+        let mut w3 = word(120); // `blk_cksum.zc_word[3]`
+        if byteswap {
+            prop = prop.swap_bytes();
+            w2 = w2.swap_bytes();
+            w3 = w3.swap_bytes();
+        }
+        let embedded = prop & (1u64 << 39) != 0;
+        let hole = !embedded && word(0) == 0 && word(8) == 0;
+        let level = (prop >> 56) & 0x1F;
+        let mut p = prop;
+        if hole {
+            p = 0;
+        } else {
+            if level != 0 {
+                p &= !(1u64 << 63); // `BP_SET_BYTEORDER(bp, 0)`
+                p &= !(0x7Fu64 << 32); // `BP_SET_COMPRESS(bp, 0)`
+                                       // `BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)` — bias+1 convention
+                                       // (C `BF64_SET_SB`): field = (512 >> 9) - 1 = 1.
+                p = (p & !(0xFFFFu64 << 16)) | (1u64 << 16);
+            }
+            p &= !(1u64 << 62); // `BP_SET_DEDUP(bp, 0)`
+            p &= !(0xFFu64 << 40); // `BP_SET_CHECKSUM(bp, 0)`
+        }
+        let mut ab = [0u8; 32];
+        ab[0..8].copy_from_slice(&p.to_le_bytes());
+        ab[8..16].copy_from_slice(&w2.to_le_bytes());
+        ab[16..24].copy_from_slice(&w3.to_le_bytes());
+        ab
+    }
+
+    /// Parse a raw (on-disk) DNODE block and build the AAD and ciphertext
+    /// spans of C `zio_crypt_init_uios_dnode` (see the section comment above
+    /// for the exact model).
+    ///
+    /// Returns `(aad, spans)`, where `spans` are the `(offset, len)`
+    /// encrypted bonus regions inside the block (the GCM/CCM plaintext).
+    ///
+    /// Note: the bonus span is a **relative** offset within each dnode's
+    /// slot span (C's `DN_MAX_BONUS_LEN` is relative to the dnode's base);
+    /// `spans` are emitted as absolute block offsets.
+    ///
+    /// `Err` on a malformed block (a dnode stride or blkptr region running
+    /// past the block) — rejected rather than mis-decoded (C would
+    /// `ASSERT`); the checksum / MAC then have nothing to authenticate.
+    #[must_use]
+    fn dnode_crypt_layout(
+        block: &[u8],
+        byteswap: bool,
+    ) -> Result<(Vec<u8>, Vec<(usize, usize)>), ()> {
+        let max_dnp = block.len() / Self::DNODE_SLOT;
+        if max_dnp == 0 {
+            return Err(());
+        }
+        let mut aad = Vec::with_capacity(block.len());
+        let mut spans = Vec::new();
+        // `dnode_phys_t` core field offsets (C `include/sys/dnode.h:213`):
+        // `dn_type`(0), `dn_nblkptr`(3), `dn_bonustype`(4), `dn_flags`(7),
+        // `dn_bonuslen`(10, u16), `dn_extra_slots`(12), `dn_used`(24, u64).
+        // C reads them as 8-bit / `!= 0` values — byte-order independent —
+        // so the raw bytes are used as-is (the block may not be byteswapped
+        // yet; C notes the same in `zio_crypt_init_uios_dnode`).
+        let mut i = 0usize;
+        while i < max_dnp {
+            let base = i * Self::DNODE_SLOT;
+            let core = &block[base..base + Self::DNODE_CORE];
+            let extra = core[12] as usize; // `dn_extra_slots`
+            let slot = extra + 1;
+            if i + slot > max_dnp {
+                return Err(());
+            }
+            let slot_end = (i + slot) * Self::DNODE_SLOT;
+            let dn_type = core[0];
+            let nblkptr = core[3] as usize;
+            let bonustype = core[4];
+            let flags = core[7];
+            let bonuslen = u16::from_le_bytes(core[10..12].try_into().expect("2 bytes"));
+            let has_spill = flags & Self::DNODE_CRYPT_PORTABLE_FLAGS != 0;
+
+            // (a) The 64-byte core — raw bytes, `dn_flags &= 0x04`,
+            // `dn_used = 0` (C: `adnp->dn_flags &= DNODE_CRYPT_PORTABLE_FLAGS_MASK;
+            // adnp->dn_used = 0`).
+            aad.extend_from_slice(core);
+            let at = aad.len() - Self::DNODE_CORE;
+            aad[at + 7] &= Self::DNODE_CRYPT_PORTABLE_FLAGS;
+            aad[at + 24..at + 32].fill(0);
+
+            // (b) The `dn_nblkptr` child blkptrs, each a 32-byte auth buffer.
+            for j in 0..nblkptr {
+                let bp_off = base + Self::DNODE_CORE + j * Self::BLKPTR_LEN;
+                if bp_off + Self::BLKPTR_LEN > slot_end {
+                    return Err(());
+                }
+                aad.extend_from_slice(&Self::dnode_bp_auth_buf(
+                    &block[bp_off..bp_off + Self::BLKPTR_LEN],
+                    byteswap,
+                ));
+            }
+
+            // (c) The spill blkptr (when flagged) — always the last 128
+            // bytes of the dnode's slot span (C `DN_SPILL_BLKPTR`).
+            if has_spill {
+                aad.extend_from_slice(&Self::dnode_bp_auth_buf(
+                    &block[slot_end - Self::BLKPTR_LEN..slot_end],
+                    byteswap,
+                ));
+            }
+
+            // (d) The bonus region: ciphertext iff encrypted, else AAD.
+            // `DN_BONUS(dnp) = dn_bonus_flexible + (dn_nblkptr - 1) *
+            // sizeof(blkptr_t)` — with `dn_nblkptr == 0` the C integer
+            // arithmetic yields core-only (64) — a signed wrap, not 255 slots.
+            let bonus_start = (Self::DNODE_BONUS_BASE as isize)
+                + (nblkptr as isize - 1) * (Self::BLKPTR_LEN as isize);
+            // `bonus_end` is RELATIVE to this dnode's base (`slot * DNODE_SLOT`,
+            // minus the trailing spill blkptr) — C's `DN_MAX_BONUS_LEN` is a
+            // relative span, so `base` is added exactly once at the end.
+            let bonus_end = (slot * Self::DNODE_SLOT) as isize
+                - if has_spill {
+                    Self::BLKPTR_LEN as isize
+                } else {
+                    0
+                };
+            if bonus_start < 0 || bonus_start >= bonus_end {
+                return Err(());
+            }
+            let (bs, be) = (base + bonus_start as usize, base + bonus_end as usize);
+            if dn_type != crate::dmu::dnode::ot::NONE
+                && crate::dmu::dnode::ot::is_encrypted(bonustype)
+                && bonuslen != 0
+            {
+                spans.push((bs, be - bs));
+            } else {
+                aad.extend_from_slice(&block[bs..be]);
+            }
+
+            i += slot;
+        }
+        Ok((aad, spans))
+    }
+
+    /// The DNODE-block write path (C `zio_crypt_init_uios_dnode`, encrypt
+    /// direction): AAD over the dnode cores + child / spill blkptr auth bufs
+    /// + unencrypted bonus; the encrypted bonus regions as the concatenated
+    /// ciphertext; the 16-byte GCM/CCM tag stored in the blkptr's
+    /// `cksum.w2/w3` (C `zio_crypt_encode_mac_bp`). The on-disk size is the
+    /// whole block (the bonus regions are encrypted *in place*), so `psize`
+    /// stays the block size.
+    fn aes_encrypt_dnode(&self, crypt: ZioCrypt, ctx: &CryptoContext) -> Result<(), ZioError> {
+        let data = self.data_slice();
+        let byteswap = self.bp.lock().should_byteswap();
+        let (aad, spans) = Self::dnode_crypt_layout(&data, byteswap).map_err(|_| ZioError::Io)?;
+        let salt = ctx.stable_salt;
+        // Deterministic IV (DVA offset + salt) — the same documented MVP
+        // divergence as the whole-block path, persisted in the blkptr so the
+        // reader reconstructs it exactly.
+        let offset = self.bp.lock().blk_dva[0].offset;
+        let mut iv = [0u8; ZIO_DATA_IV_LEN];
+        iv[0..8].copy_from_slice(&offset.to_le_bytes());
+        iv[8..12].copy_from_slice(&salt[..4]);
+        let data_key = derive_data_key(&ctx.master_key, &salt, crypt.key_len())
+            .map_err(zio_error_from_crypto)?;
+        let pt_len: usize = spans.iter().map(|(_, l)| *l).sum();
+        let mut pt = Vec::with_capacity(pt_len);
+        for (off, len) in &spans {
+            pt.extend_from_slice(&data[*off..*off + *len]);
+        }
+        // GCM / CCM runs even with an empty plaintext (zero encrypted bonus):
+        // the output is then exactly the 16-byte tag over the AAD.
+        let cipher_out = if crypt.is_ccm() {
+            aes_ccm_encrypt(crypt, &data_key, &iv, &aad, &pt)
+        } else {
+            aes_gcm_encrypt(crypt, &data_key, &iv, &aad, &pt)
         }
         .map_err(zio_error_from_crypto)?;
-        self.set_data(&plain);
+        let mac: [u8; ZIO_DATA_MAC_LEN] = cipher_out[pt_len..pt_len + ZIO_DATA_MAC_LEN]
+            .try_into()
+            .expect("MAC length");
+        let ct = &cipher_out[..pt_len];
+        let mut block = data;
+        let mut pos = 0usize;
+        for (off, len) in &spans {
+            block[*off..*off + *len].copy_from_slice(&ct[pos..pos + *len]);
+            pos += *len;
+        }
+        {
+            let mut bp = self.bp.lock();
+            bp.crypt = true;
+            let size = block.len() as u64;
+            bp.lsize = size;
+            // The whole block is stored (the bonus regions are encrypted in
+            // place) — `psize` is the block size, not a ciphertext length.
+            bp.psize = size;
+            bp.set_crypt_params(salt, iv, mac);
+        }
+        self.set_data(&block);
+        if self.bp.lock().embedded {
+            let zc = self.embedded_cksum()?;
+            *self.eck.lock() = ZioEck::new(zc);
+        }
+        Ok(())
+    }
+
+    /// The DNODE-block read path (C `zio_crypt_init_uios_dnode`, decrypt
+    /// direction): verify the 16-byte MAC (the blkptr's `cksum.w2/w3`) as
+    /// the GCM/CCM tag over the AAD + encrypted bonus ciphertext, and decrypt
+    /// the bonus regions in place. With **zero** encrypted bonus regions the
+    /// cipher runs over an empty plaintext — the tag is purely over the AAD
+    /// (C `zio_do_crypt_uio` always invokes the mechanism; the MAC is the
+    /// last iovec of the cipher uio).
+    fn aes_decrypt_dnode(
+        &self,
+        block: &[u8],
+        crypt: ZioCrypt,
+        data_key: &[u8],
+        iv: &[u8],
+        mac: &[u8; ZIO_DATA_MAC_LEN],
+    ) -> Result<(), ZioError> {
+        let byteswap = self.bp.lock().should_byteswap();
+        let (aad, spans) = Self::dnode_crypt_layout(block, byteswap).map_err(|_| ZioError::Io)?;
+        // Ciphertext = the encrypted bonus spans concatenated; the 16-byte
+        // MAC is the postfix tag (the `ciphertext || mac` form the
+        // primitives expect).
+        let pt_len: usize = spans.iter().map(|(_, l)| *l).sum();
+        let mut cipher_in = Vec::with_capacity(pt_len + ZIO_DATA_MAC_LEN);
+        for (off, len) in &spans {
+            cipher_in.extend_from_slice(&block[*off..*off + *len]);
+        }
+        cipher_in.extend_from_slice(mac);
+        let dec = if crypt.is_ccm() {
+            aes_ccm_decrypt(crypt, data_key, iv, &aad, &cipher_in)
+        } else {
+            aes_gcm_decrypt(crypt, data_key, iv, &aad, &cipher_in)
+        };
+        if let Err(e) = &dec {
+            let bp = self.bp.lock();
+            crate::p07ab!(
+                "[T1] dnode_tag_fail lsize={} crypt={:?} salt={:02x?} iv={:02x?} mac={:02x?} cksum={:?} err={:?}",
+                bp.lsize,
+                crypt,
+                bp.crypt_salt(),
+                bp.crypt_iv(),
+                mac,
+                bp.cksum.as_words(),
+                e
+            );
+        }
+        let plain = dec.map_err(zio_error_from_crypto)?;
+        // The rest of the block (cores, blkptrs, unencrypted bonus) is
+        // already plaintext — write only the decrypted bonus back in place.
+        let mut out = block.to_vec();
+        let mut pos = 0usize;
+        for (off, len) in spans {
+            out[off..off + len].copy_from_slice(&plain[pos..pos + len]);
+            pos += len;
+        }
+        self.set_data(&out);
         Ok(())
     }
 
@@ -2598,149 +3069,157 @@ mod tests {
         assert_eq!(r.data_slice(), data);
     }
 
-    // ── R1: AES-GCM encrypt transform ─────────────────────────────────────
+    // ── R1: AES-GCM / CCM encrypt transform (C `zio_do_crypt_data`) ──────
 
-    /// A `On` (→ AES-256-GCM) context with a fixed 32-byte key / IV and the
-    /// caller-supplied AAD (the `blkptr_auth_buf_t`).
-    fn aes_ctx(aad: Vec<u8>) -> CryptoContext {
+    /// A crypto context with a fixed master key + stable write salt. The AAD
+    /// is **empty** for normal data blocks (C `zio_crypt_init_uios`
+    /// `default:` → `authbuf=NULL, auth_len=0`), so nothing else is attached.
+    fn crypto_ctx(crypt: ZioCrypt, master: Vec<u8>, salt: [u8; 8]) -> CryptoContext {
         CryptoContext {
-            crypt: ZioCrypt::On,
-            key: (0..32u8).collect(),
-            iv: [0x11u8; 12],
-            aad,
+            crypt,
+            master_key: master,
+            stable_salt: salt,
         }
     }
 
-    /// Write `data` (512 B) through `[Checksum, Encrypt]` with the AES-256-GCM
-    /// context; returns the post-write bp (checksum over the plaintext is in
-    /// `bp.cksum`, `bp.psize == 528`). The dnode layer pre-sets `BP_CRYPT` on
-    /// an encrypted object, and the AAD (auth buffer) is built from that bp —
-    /// so it binds the on-disk block pointer state (including the crypt bit).
-    fn encrypted_write(mem: &MockExecutor, data: &[u8]) -> BlkPtr {
-        let cksum = fletcher4_compute(data);
-        let mut wbp = fletcher4_bp(cksum);
+    /// Write `data` (512 B) through `[Encrypt, Checksum]` (C pipeline order:
+    /// `ENCRYPT` → `CHECKSUM_GENERATE`): the stored payload is the
+    /// **ciphertext only** (the 16-byte MAC rides in `bp.cksum.w2/w3`, C
+    /// `zio_crypt_encode_mac_bp`, `psize == 512`), and the checksum covers
+    /// the ciphertext. Returns the post-write blkptr.
+    fn encrypted_write(mem: &MockExecutor, data: &[u8], ctx: CryptoContext) -> BlkPtr {
+        let mut wbp = BlkPtr::ZERO;
+        wbp.checksum = ZioChecksum::Fletcher4.as_u8();
         wbp.crypt = true;
-        let aad = wbp.auth_buf().to_vec();
         let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
         w.set_size(512);
         w.set_offset(0);
         w.set_bp(wbp);
         w.set_data(data);
-        w.set_crypto(aes_ctx(aad));
-        w.push_transform(ZioTransform::Checksum);
+        w.set_crypto(ctx);
         w.push_transform(ZioTransform::Encrypt);
+        w.push_transform(ZioTransform::Checksum);
         assert_eq!(w.execute(mem), ZioError::Ok);
         w.bp()
     }
 
-    /// Read the 528-byte on-device block back through `[Checksum, Encrypt]`
-    /// with the given context (defaults mirror `encrypted_write`).
+    /// Read the 512-byte on-device block back through `[Encrypt, Checksum]`
+    /// (revert order: verify the checksum over the **ciphertext** first, then
+    /// decrypt — the tag-verified plaintext replaces the buffer).
     fn encrypted_read(mem: &MockExecutor, rbp: BlkPtr, ctx: CryptoContext) -> ZioError {
         let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
         r.set_size(512);
         r.set_offset(0);
         r.set_bp(rbp);
         r.set_crypto(ctx);
-        r.push_transform(ZioTransform::Checksum);
         r.push_transform(ZioTransform::Encrypt);
+        r.push_transform(ZioTransform::Checksum);
         r.execute(mem)
+    }
+
+    /// The checksum expected for an encrypted block (C
+    /// `zio_checksum_handle_crypt`): fletcher4 over the ciphertext with the
+    /// weak-checksum entropy spread (`w0 ^= w2; w1 ^= w3` on the digest's own
+    /// words), then the MAC in words 2/3.
+    fn expected_encrypted_cksum(ct: &[u8], mac: [u8; ZIO_DATA_MAC_LEN]) -> ZioCksum {
+        let mut w = fletcher4_compute(ct).as_words();
+        w[0] ^= w[2];
+        w[1] ^= w[3];
+        w[2] = u64::from_le_bytes(mac[0..8].try_into().unwrap());
+        w[3] = u64::from_le_bytes(mac[8..16].try_into().unwrap());
+        ZioCksum::from_words(w)
     }
 
     #[test]
     fn aes256_gcm_encrypted_write_read_roundtrip() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let cksum = fletcher4_compute(&data);
-        let wbp = encrypted_write(&mem, &data);
+        let master = (0..32u8).collect::<Vec<u8>>();
+        let salt = [0x5Au8; 8];
+        let ctx = crypto_ctx(ZioCrypt::Aes256Gcm, master.clone(), salt);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
         assert!(wbp.crypt);
         assert_eq!(wbp.lsize, 512);
-        assert_eq!(wbp.psize, 528, "ciphertext + 16-byte GCM tag");
-        assert_eq!(wbp.cksum, cksum, "the checksum is over the plaintext");
-        // The on-device bytes must be ciphertext, not the plaintext.
+        assert_eq!(
+            wbp.psize, 512,
+            "the stored size is the ciphertext length (the MAC is in the blkptr)"
+        );
+
+        // The on-device bytes are ciphertext, not the plaintext — and the
+        // layout is exactly reproducible: the per-block data key is
+        // `hkdf_sha512(master, NULL, salt, 32)`, the IV is the DVA offset
+        // (0 here) + the salt's first 4 bytes, and the AAD is empty.
         let stored = {
             let dev = mem.memory();
             let m = dev.lock();
-            m[..528].to_vec()
+            m[..512].to_vec()
         };
-        assert_ne!(&stored[..512], &data[..]);
-        // Read back: decrypt first, then verify the plaintext checksum.
-        assert_eq!(
-            encrypted_read(&mem, wbp, aes_ctx(wbp.auth_buf().to_vec())),
-            ZioError::Ok
-        );
+        let mut iv = [0u8; ZIO_DATA_IV_LEN];
+        iv[8..12].copy_from_slice(&salt[..4]);
+        let dk = derive_data_key(&master, &salt, 32).unwrap();
+        let cipher = aes_gcm_encrypt(ZioCrypt::Aes256Gcm, &dk, &iv, &[], &data).unwrap();
+        let ct = cipher[..512].to_vec();
+        let mac: [u8; ZIO_DATA_MAC_LEN] = cipher[512..].try_into().unwrap();
+        assert_eq!(stored, ct, "the stored bytes are the ciphertext");
+        assert_ne!(stored, data);
+
+        // The blkptr carries the per-block salt / IV / MAC, and the
+        // checksum is over the **ciphertext** with the MAC in words 2/3.
+        assert_eq!(wbp.crypt_salt(), salt);
+        assert_eq!(wbp.crypt_iv(), iv);
+        assert_eq!(wbp.crypt_mac(), mac);
+        assert_eq!(wbp.cksum, expected_encrypted_cksum(&ct, mac));
+
+        // Read back: verify the ciphertext checksum, then decrypt.
+        assert_eq!(encrypted_read(&mem, wbp, ctx.clone()), ZioError::Ok);
         // (Re-)read and compare the restored plaintext.
         let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
         r.set_size(512);
         r.set_offset(0);
         r.set_bp(wbp);
-        r.set_crypto(aes_ctx(wbp.auth_buf().to_vec()));
-        r.push_transform(ZioTransform::Checksum);
+        r.set_crypto(ctx);
         r.push_transform(ZioTransform::Encrypt);
+        r.push_transform(ZioTransform::Checksum);
         assert_eq!(r.execute(&mem), ZioError::Ok);
         assert_eq!(r.data_slice(), data);
-        assert_eq!(r.cksum(), cksum);
     }
 
     #[test]
     fn aes256_gcm_bitflip_is_bad_checksum() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let wbp = encrypted_write(&mem, &data);
-        // Flip a single bit in the on-device ciphertext → GCM tag
-        // verification must fail (E_BADCKSUM).
+        let ctx = crypto_ctx(ZioCrypt::Aes256Gcm, (0..32u8).collect(), [0x5Au8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        // Flip a single bit in the on-device ciphertext → the
+        // checksum over the ciphertext must fail (E_BADCKSUM).
         {
             let dev = mem.memory();
             let mut m = dev.lock();
             m[10] ^= 0x01;
         }
-        assert_eq!(
-            encrypted_read(&mem, wbp, aes_ctx(wbp.auth_buf().to_vec())),
-            ZioError::BadChecksum
-        );
+        assert_eq!(encrypted_read(&mem, wbp, ctx), ZioError::BadChecksum);
     }
 
     // ── R2: AES-CCM encrypt transform ────────────────────────────────────
 
     #[test]
     fn aes256_ccm_encrypted_write_read_roundtrip() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let cksum = fletcher4_compute(&data);
-        let mut wbp = fletcher4_bp(cksum);
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes256Ccm,
-            key: (0..32u8).collect(),
-            iv: [0x11u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        assert!(w.bp().crypt);
-        assert_eq!(w.bp().lsize, 512);
-        assert_eq!(w.bp().psize, 528, "ciphertext + 16-byte CCM tag");
-        assert_eq!(w.bp().cksum, cksum, "the checksum is over the plaintext");
-        // The on-device bytes must be ciphertext, not the plaintext.
+        let ctx = crypto_ctx(ZioCrypt::Aes256Ccm, (0..32u8).collect(), [0x11u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        assert!(wbp.crypt);
+        assert_eq!(wbp.lsize, 512);
+        assert_eq!(wbp.psize, 512, "the stored size is the ciphertext length");
+        // The on-device bytes are the ciphertext, not the plaintext.
         let stored = {
             let dev = mem.memory();
             let m = dev.lock();
-            m[..528].to_vec()
+            m[..512].to_vec()
         };
-        assert_ne!(&stored[..512], &data[..]);
-        // Read back with the on-disk block pointer — `psize == 528` selects
-        // the full ciphertext + tag for the device read (the pre-write `wbp`
-        // has `psize == 0` and would truncate the read to 512 bytes, dropping
-        // the stored tag). Decrypt first, then verify the plaintext checksum.
-        let rbp = w.bp();
+        assert_ne!(stored, data);
         assert_eq!(
-            encrypted_read(&mem, rbp, ctx.clone()),
+            encrypted_read(&mem, wbp, ctx.clone()),
             ZioError::Ok,
             "AES-256-CCM must round-trip"
         );
@@ -2748,41 +3227,24 @@ mod tests {
         let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
         r.set_size(512);
         r.set_offset(0);
-        r.set_bp(rbp);
+        r.set_bp(wbp);
         r.set_crypto(ctx);
-        r.push_transform(ZioTransform::Checksum);
         r.push_transform(ZioTransform::Encrypt);
+        r.push_transform(ZioTransform::Checksum);
         assert_eq!(r.execute(&mem), ZioError::Ok);
         assert_eq!(r.data_slice(), data);
-        assert_eq!(r.cksum(), cksum);
     }
 
     #[test]
     fn aes128_ccm_encrypted_write_read_roundtrip() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let cksum = fletcher4_compute(&data);
-        let mut wbp = fletcher4_bp(cksum);
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes128Ccm,
-            key: (0..16u8).collect(),
-            iv: [0x22u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        assert!(w.bp().crypt);
-        assert_eq!(w.bp().psize, 528);
+        let ctx = crypto_ctx(ZioCrypt::Aes128Ccm, (0..16u8).collect(), [0x22u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        assert!(wbp.crypt);
+        assert_eq!(wbp.psize, 512);
         assert_eq!(
-            encrypted_read(&mem, w.bp(), ctx),
+            encrypted_read(&mem, wbp, ctx),
             ZioError::Ok,
             "the 16-byte-key AES-128-CCM path must round-trip"
         );
@@ -2790,31 +3252,14 @@ mod tests {
 
     #[test]
     fn aes192_ccm_encrypted_write_read_roundtrip() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let cksum = fletcher4_compute(&data);
-        let mut wbp = fletcher4_bp(cksum);
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes192Ccm,
-            key: (0..24u8).collect(),
-            iv: [0x33u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        assert!(w.bp().crypt);
-        assert_eq!(w.bp().psize, 528, "ciphertext + 16-byte CCM tag");
-        assert_eq!(w.bp().cksum, cksum, "the checksum is over the plaintext");
+        let ctx = crypto_ctx(ZioCrypt::Aes192Ccm, (0..24u8).collect(), [0x33u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        assert!(wbp.crypt);
+        assert_eq!(wbp.psize, 512, "the stored size is the ciphertext length");
         assert_eq!(
-            encrypted_read(&mem, w.bp(), ctx),
+            encrypted_read(&mem, wbp, ctx),
             ZioError::Ok,
             "the 24-byte-key AES-192-CCM path must round-trip"
         );
@@ -2822,33 +3267,18 @@ mod tests {
 
     #[test]
     fn aes256_ccm_tamper_is_bad_checksum() {
-        // The CCM tag binds key, IV, AAD and payload: a single flipped bit
-        // in the stored block or a wrong key must fail (E_BADCKSUM).
-        let mem = MockExecutor::new(528);
+        // The CCM tag binds the per-block data key, IV and payload: a wrong
+        // master key (a different HKDF derivation) or a single flipped bit
+        // in the stored block must fail (E_BADCKSUM).
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let mut wbp = fletcher4_bp(fletcher4_compute(&data));
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes256Ccm,
-            key: (0..32u8).collect(),
-            iv: [0x11u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        let rbp = w.bp();
-        // A wrong key for the same stored block → invalid tag.
+        let ctx = crypto_ctx(ZioCrypt::Aes256Ccm, (0..32u8).collect(), [0x11u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        // A wrong master key for the same stored block → invalid tag.
         let mut wrong = ctx.clone();
-        wrong.key[0] ^= 0xFF;
+        wrong.master_key[0] ^= 0xFF;
         assert_eq!(
-            encrypted_read(&mem, rbp, wrong),
+            encrypted_read(&mem, wbp, wrong),
             ZioError::BadChecksum,
             "a wrong AES-256-CCM key must be rejected"
         );
@@ -2859,45 +3289,26 @@ mod tests {
             let mut m = dev.lock();
             m[10] ^= 0x01;
         }
-        assert_eq!(encrypted_read(&mem, rbp, ctx), ZioError::BadChecksum);
+        assert_eq!(encrypted_read(&mem, wbp, ctx), ZioError::BadChecksum);
     }
 
     #[test]
-    fn aes256_ccm_aad_change_is_bad_checksum() {
-        // The AAD binds the plaintext checksum to the ciphertext: reading
-        // with a *different* auth buffer must fail.
-        let mem = MockExecutor::new(528);
+    fn ccm_mac_tamper_is_bad_checksum() {
+        // The 16-byte MAC is stored in the blkptr (C `zio_crypt_encode_mac_bp`),
+        // not appended to the payload: corrupting the stored MAC words must
+        // fail tag verification (E_BADCKSUM).
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let mut wbp = fletcher4_bp(fletcher4_compute(&data));
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes256Ccm,
-            key: (0..32u8).collect(),
-            iv: [0x11u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        let mut bad_aad = wbp.auth_buf().to_vec();
-        bad_aad[20] ^= 0xFF; // inside the checksum portion of the auth buffer
+        let ctx = crypto_ctx(ZioCrypt::Aes256Ccm, (0..32u8).collect(), [0x11u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        let mut bad = wbp;
+        let mut mac = wbp.crypt_mac();
+        mac[0] ^= 0x01; // a bit inside the stored MAC (`cksum.w2`)
+        bad.set_crypt_params(wbp.crypt_salt(), wbp.crypt_iv(), mac);
         assert_eq!(
-            encrypted_read(
-                &mem,
-                wbp,
-                CryptoContext {
-                    aad: bad_aad,
-                    ..ctx
-                }
-            ),
+            encrypted_read(&mem, bad, ctx),
             ZioError::BadChecksum,
-            "a different CCM AAD must be rejected"
+            "a corrupted stored MAC must be rejected"
         );
     }
 
@@ -2916,56 +3327,35 @@ mod tests {
     }
 
     #[test]
-    fn aad_tamper_is_bad_checksum() {
-        // The AAD binds the plaintext checksum to the ciphertext: reading with
-        // a *different* auth buffer (a different bound checksum) must fail.
-        let mem = MockExecutor::new(528);
+    fn iv_tamper_is_bad_checksum() {
+        // The per-block IV is stored in the blkptr (C
+        // `zio_crypt_encode_params_bp`): a corrupted IV must fail tag
+        // verification (E_BADCKSUM).
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let wbp = encrypted_write(&mem, &data);
-        let mut bad_aad = wbp.auth_buf().to_vec();
-        bad_aad[20] ^= 0xFF; // inside the checksum portion of the auth buffer
+        let ctx = crypto_ctx(ZioCrypt::Aes256Gcm, (0..32u8).collect(), [0x5Au8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        let mut bad = wbp;
+        let mut iv = wbp.crypt_iv();
+        iv[0] ^= 0x01; // a different per-block IV → invalid tag
+        bad.set_crypt_params(wbp.crypt_salt(), iv, wbp.crypt_mac());
         assert_eq!(
-            encrypted_read(&mem, wbp, aes_ctx(bad_aad)),
-            ZioError::BadChecksum
+            encrypted_read(&mem, bad, ctx),
+            ZioError::BadChecksum,
+            "a corrupted stored IV must be rejected"
         );
     }
 
     #[test]
-    fn iv_tamper_is_bad_checksum() {
-        let mem = MockExecutor::new(528);
-        let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let wbp = encrypted_write(&mem, &data);
-        let mut ctx = aes_ctx(wbp.auth_buf().to_vec());
-        ctx.iv[0] ^= 0x01; // a different per-block IV → invalid tag
-        assert_eq!(encrypted_read(&mem, wbp, ctx), ZioError::BadChecksum);
-    }
-
-    #[test]
     fn aes128_gcm_encrypted_write_read_roundtrip() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let cksum = fletcher4_compute(&data);
-        let mut wbp = fletcher4_bp(cksum);
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes128Gcm,
-            key: (0..16u8).collect(),
-            iv: [0x22u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        assert!(w.bp().crypt);
-        assert_eq!(w.bp().psize, 528);
+        let ctx = crypto_ctx(ZioCrypt::Aes128Gcm, (0..16u8).collect(), [0x22u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        assert!(wbp.crypt);
+        assert_eq!(wbp.psize, 512);
         assert_eq!(
-            encrypted_read(&mem, w.bp(), ctx),
+            encrypted_read(&mem, wbp, ctx),
             ZioError::Ok,
             "the 16-byte-key AES-128-GCM path must round-trip"
         );
@@ -2973,39 +3363,21 @@ mod tests {
 
     #[test]
     fn aes192_gcm_encrypted_write_read_roundtrip() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let cksum = fletcher4_compute(&data);
-        let mut wbp = fletcher4_bp(cksum);
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes192Gcm,
-            key: (0..24u8).collect(),
-            iv: [0x33u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        assert!(w.bp().crypt);
-        assert_eq!(w.bp().psize, 528, "ciphertext + 16-byte GCM tag");
-        assert_eq!(w.bp().cksum, cksum, "the checksum is over the plaintext");
-        // The on-device bytes must be ciphertext, not the plaintext.
+        let ctx = crypto_ctx(ZioCrypt::Aes192Gcm, (0..24u8).collect(), [0x33u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        assert!(wbp.crypt);
+        assert_eq!(wbp.psize, 512, "the stored size is the ciphertext length");
+        // The on-device bytes are the ciphertext, not the plaintext.
         let stored = {
             let dev = mem.memory();
             let m = dev.lock();
-            m[..528].to_vec()
+            m[..512].to_vec()
         };
-        assert_ne!(&stored[..512], &data[..]);
-        // Read back: decrypt first, then verify the plaintext checksum.
+        assert_ne!(stored, data);
         assert_eq!(
-            encrypted_read(&mem, w.bp(), ctx),
+            encrypted_read(&mem, wbp, ctx),
             ZioError::Ok,
             "the 24-byte-key AES-192-GCM path must round-trip"
         );
@@ -3013,33 +3385,18 @@ mod tests {
 
     #[test]
     fn aes192_gcm_tamper_and_wrong_key_rejected() {
-        // The GCM tag binds key, IV, AAD and payload: a wrong key must be
-        // rejected, and so must a single bit flipped in the stored block.
-        let mem = MockExecutor::new(528);
+        // The GCM tag binds the per-block data key, IV and payload: a wrong
+        // master key must be rejected, and so must a single bit flipped in
+        // the stored block.
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let mut wbp = fletcher4_bp(fletcher4_compute(&data));
-        wbp.crypt = true;
-        let ctx = CryptoContext {
-            crypt: ZioCrypt::Aes192Gcm,
-            key: (0..24u8).collect(),
-            iv: [0x33u8; 12],
-            aad: wbp.auth_buf().to_vec(),
-        };
-        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
-        w.set_size(512);
-        w.set_offset(0);
-        w.set_bp(wbp);
-        w.set_data(&data);
-        w.set_crypto(ctx.clone());
-        w.push_transform(ZioTransform::Checksum);
-        w.push_transform(ZioTransform::Encrypt);
-        assert_eq!(w.execute(&mem), ZioError::Ok);
-        let rbp = w.bp();
-        // A different key for the same stored block → invalid tag.
+        let ctx = crypto_ctx(ZioCrypt::Aes192Gcm, (0..24u8).collect(), [0x33u8; 8]);
+        let wbp = encrypted_write(&mem, &data, ctx.clone());
+        // A different master key for the same stored block → invalid tag.
         let mut wrong = ctx.clone();
-        wrong.key[0] ^= 0xFF;
+        wrong.master_key[0] ^= 0xFF;
         assert_eq!(
-            encrypted_read(&mem, rbp, wrong),
+            encrypted_read(&mem, wbp, wrong),
             ZioError::BadChecksum,
             "a wrong AES-192 key must be rejected"
         );
@@ -3050,51 +3407,60 @@ mod tests {
             let mut m = dev.lock();
             m[10] ^= 0x01;
         }
-        assert_eq!(encrypted_read(&mem, rbp, ctx), ZioError::BadChecksum);
+        assert_eq!(encrypted_read(&mem, wbp, ctx), ZioError::BadChecksum);
     }
 
     #[test]
     fn embedded_block_eck_over_ciphertext() {
-        let mem = MockExecutor::new(528);
+        let mem = MockExecutor::new(512);
         let data: Vec<u8> = (0..512u16).map(|i| i as u8).collect();
-        let cksum = fletcher4_compute(&data);
-        let mut wbp = fletcher4_bp(cksum);
+        let mut wbp = fletcher4_bp(ZioCksum::ZERO);
         wbp.embedded = true;
         wbp.crypt = true;
-        let ctx = aes_ctx(wbp.auth_buf().to_vec());
+        let ctx = crypto_ctx(ZioCrypt::Aes256Ccm, (0..32u8).collect(), [0x11u8; 8]);
         let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
         w.set_size(512);
         w.set_offset(0);
         w.set_bp(wbp);
         w.set_data(&data);
-        w.set_crypto(ctx);
-        w.push_transform(ZioTransform::Checksum);
+        w.set_crypto(ctx.clone());
         w.push_transform(ZioTransform::Encrypt);
+        w.push_transform(ZioTransform::Checksum);
         assert_eq!(w.execute(&mem), ZioError::Ok);
         // The `zio_eck_t` trailer authenticates the *final* (encrypted) bytes:
         // the fletcher4 digest of the on-device ciphertext.
         let stored = {
             let dev = mem.memory();
             let m = dev.lock();
-            m[..528].to_vec()
+            m[..512].to_vec()
         };
+        assert_ne!(stored, data);
         let eck = w.eck();
         assert!(eck.is_valid());
         assert_eq!(eck.cksum, fletcher4_compute(&stored));
-        // Read with the valid trailer → Ok; with a stale one → BadChecksum.
+        // Read with the valid trailer → Ok.
         let rbp = w.bp();
-        assert_eq!(
-            encrypted_read(&mem, rbp, aes_ctx(rbp.auth_buf().to_vec())),
-            ZioError::Ok
-        );
+        {
+            let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+            r.set_size(512);
+            r.set_offset(0);
+            r.set_bp(rbp);
+            r.set_crypto(ctx.clone());
+            r.set_eck(w.eck());
+            r.push_transform(ZioTransform::Encrypt);
+            r.push_transform(ZioTransform::Checksum);
+            assert_eq!(r.execute(&mem), ZioError::Ok);
+            assert_eq!(r.data_slice(), data);
+        }
+        // ...and with a stale one → BadChecksum.
         let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
         r.set_size(512);
         r.set_offset(0);
         r.set_bp(rbp);
-        r.set_crypto(aes_ctx(rbp.auth_buf().to_vec()));
+        r.set_crypto(ctx);
         r.set_eck(ZioEck::new(ZioCksum::ZERO)); // stale trailer
-        r.push_transform(ZioTransform::Checksum);
         r.push_transform(ZioTransform::Encrypt);
+        r.push_transform(ZioTransform::Checksum);
         assert_eq!(r.execute(&mem), ZioError::BadChecksum);
     }
 
@@ -3112,6 +3478,401 @@ mod tests {
         w.set_data(&[0u8; 512]);
         w.push_transform(ZioTransform::Encrypt);
         assert_eq!(w.execute(&mem), ZioError::Io);
+    }
+
+    // ── DNODE-block encryption (C `zio_crypt_init_uios_dnode`) ──────────
+    //
+    // A level-0 DNODE block is *not* whole-block ciphertext: per dnode the
+    // AAD is the 64-byte core (`dn_flags &= 0x04`, `dn_used = 0`) + the
+    // `dn_nblkptr` child-bp `blkptr_auth_buf_t`s + the spill-bp auth buf (when
+    // flagged) + the bonus region *only when it is not encrypted*; the
+    // ciphertext is the concatenated encrypted bonus regions. With zero
+    // encrypted bonus the cipher still runs — the 16-byte tag over the AAD
+    // alone is the block's MAC.
+
+    /// A 512-byte raw dnode block with the given core fields and a
+    /// recognizable fill pattern in the block-pointer region `[64, 64 +
+    /// nblkptr*128)` and the bonus region `[64 + nblkptr*128, 512)`.
+    fn dnode_block(dn_type: u8, nblkptr: u8, bonustype: u8, bonuslen: u16, flags: u8) -> Vec<u8> {
+        let mut block = vec![0u8; 512];
+        block[0] = dn_type;
+        block[3] = nblkptr;
+        block[4] = bonustype;
+        block[7] = flags;
+        block[10..12].copy_from_slice(&bonuslen.to_le_bytes());
+        // `dn_extra_slots` (core[12]) stays 0 → one slot.
+        let bp_end = 64 + (nblkptr as usize) * 128;
+        for i in 64..bp_end {
+            block[i] = 0xB0u8.wrapping_add((i % 200) as u8);
+        }
+        for i in bp_end..512 {
+            block[i] = 0x70u8.wrapping_add((i % 200) as u8);
+        }
+        block
+    }
+
+    /// A raw 128-byte child / spill block pointer with the given `blk_prop`
+    /// (word 6, offset 48 — C `spa.h` word layout), `dva0` words, and
+    /// `blk_cksum` words 2/3 (the MAC source, offsets 112/120).
+    fn raw_child_bp(dva0_w0: u64, dva0_w1: u64, prop: u64, w2: u64, w3: u64) -> [u8; 128] {
+        let mut bp = [0u8; 128];
+        bp[0..8].copy_from_slice(&dva0_w0.to_le_bytes());
+        bp[8..16].copy_from_slice(&dva0_w1.to_le_bytes());
+        bp[48..56].copy_from_slice(&prop.to_le_bytes());
+        bp[112..120].copy_from_slice(&w2.to_le_bytes());
+        bp[120..128].copy_from_slice(&w3.to_le_bytes());
+        bp
+    }
+
+    #[test]
+    fn dnode_bp_auth_buf_hole_zeroes_prop() {
+        // A hole (`!embedded && dva0 empty`) zeroes the **entire** prop;
+        // the MAC is still the child's `blk_cksum.zc_word[2]/[3]` and the
+        // pad is zero.
+        let prop = 0xFF00_0000_0000_0000u64; // checksum bits set, no embedded
+        let w2 = 0x1122_3344_5566_7788u64;
+        let w3 = 0x99AA_BBCD_DDEE_FF00u64;
+        let bp = raw_child_bp(0, 0, prop, w2, w3);
+        let ab = Zio::dnode_bp_auth_buf(&bp, false);
+        assert_eq!(&ab[0..8], &[0u8; 8], "a hole zeroes the prop");
+        assert_eq!(&ab[8..16], &w2.to_le_bytes(), "MAC word 2 is preserved");
+        assert_eq!(&ab[16..24], &w3.to_le_bytes(), "MAC word 3 is preserved");
+        assert_eq!(&ab[24..32], &[0u8; 8], "the pad is zero");
+    }
+
+    #[test]
+    fn dnode_bp_auth_buf_level_nonzero_zeroes_nonportable() {
+        // A non-hole bp with `level != 0` zeroes byteorder + compress and
+        // sets the psize field to the 512B sentinel (field 1, C
+        // `BP_SET_PSIZE(bp, SPA_MINBLOCKSIZE)`) *in addition to* the
+        // always-zeroed dedup and checksum; type, lsize, level, crypt and
+        // embedded are preserved.
+        let w2 = 0x1122_3344_5566_7788u64;
+        let w3 = 0x99AA_BBCD_DDEE_FF00u64;
+        let bp = raw_child_bp(
+            0x1111_1111_2222_2222,
+            0x3333_3333_4444_4444,
+            (1u64) // lsize field (bits 0–15)
+                | (0x123u64 << 16) // psize field (bits 16–31)
+                | (0x7Fu64 << 32) // compress (bits 32–38)
+                | (0xFFu64 << 40) // checksum (bits 40–47)
+                | (0x10u64 << 48) // type (bits 48–55)
+                | (1u64 << 56) // level (bits 56–60)
+                | (1u64 << 61) // crypt
+                | (1u64 << 62) // dedup
+                | (1u64 << 63), // byteorder
+            w2,
+            w3,
+        );
+        let ab = Zio::dnode_bp_auth_buf(&bp, false);
+        // Preserved: lsize, type, level, crypt. Zeroed: byteorder, dedup,
+        // checksum, compress. psize: normalized to the 512B sentinel field.
+        let expected = (1u64) // lsize
+            | (1u64 << 16) // psize field = (512 >> 9) - 1 = 1
+            | (0x10u64 << 48) // type
+            | (1u64 << 56) // level
+            | (1u64 << 61); // crypt
+        assert_eq!(&ab[0..8], &expected.to_le_bytes());
+        assert_eq!(&ab[8..16], &w2.to_le_bytes());
+        assert_eq!(&ab[16..24], &w3.to_le_bytes());
+        assert_eq!(&ab[24..32], &[0u8; 8]);
+    }
+
+    #[test]
+    fn dnode_bp_auth_buf_level_zero_keeps_sizes() {
+        // A non-hole bp with `level == 0` zeroes **only** dedup and
+        // checksum; byteorder, compress and psize are preserved (unlike
+        // the level!=0 case).
+        let w2 = 0x1122_3344_5566_7788u64;
+        let w3 = 0x99AA_BBCD_DDEE_FF00u64;
+        let bp = raw_child_bp(
+            0x1111_1111_2222_2222,
+            0x3333_3333_4444_4444,
+            (1u64) // lsize field (bits 0–15)
+                | (0x123u64 << 16) // psize field (bits 16–31)
+                | (0x7Fu64 << 32) // compress (bits 32–38)
+                | (0xFFu64 << 40) // checksum (bits 40–47)
+                | (0x10u64 << 48) // type (bits 48–55)
+                // level = 0
+                | (1u64 << 61) // crypt
+                | (1u64 << 62) // dedup
+                | (1u64 << 63), // byteorder
+            w2,
+            w3,
+        );
+        let ab = Zio::dnode_bp_auth_buf(&bp, false);
+        // Preserved: byteorder, crypt, type, compress, psize, lsize.
+        // Cleared: dedup, checksum.
+        let expected = (1u64) // lsize
+            | (0x123u64 << 16) // psize kept at L0
+            | (0x7Fu64 << 32) // compress kept at L0
+            | (0x10u64 << 48) // type
+            | (1u64 << 61) // crypt
+            | (1u64 << 63); // byteorder kept at L0
+        assert_eq!(&ab[0..8], &expected.to_le_bytes());
+        assert_eq!(&ab[8..16], &w2.to_le_bytes());
+        assert_eq!(&ab[16..24], &w3.to_le_bytes());
+        assert_eq!(&ab[24..32], &[0u8; 8]);
+    }
+
+    #[test]
+    fn dnode_bp_auth_buf_byteswap_swaps_mac() {
+        // The MAC words are byte-swapped when the **block** was written
+        // big-endian (C passes the block's `BP_SHOULD_BYTESWAP`). C also
+        // byteswaps the *whole* blkptr, so the prop is swapped too.
+        let w2 = 0x1122_3344_5566_7788u64;
+        let w3 = 0x99AA_BBCD_DDEE_FF00u64;
+
+        // (a) prop = 0 (non-hole via the DVA): no zeroing applies, so the
+        // MAC swap is verified in isolation and the prop stays 0.
+        let bp = raw_child_bp(0x1111_1111_2222_2222, 0, 0u64, w2, w3);
+        let ab = Zio::dnode_bp_auth_buf(&bp, false);
+        assert_eq!(&ab[0..8], &[0u8; 8]);
+        assert_eq!(&ab[8..16], &w2.to_le_bytes());
+        assert_eq!(&ab[16..24], &w3.to_le_bytes());
+        let ab = Zio::dnode_bp_auth_buf(&bp, true);
+        assert_eq!(&ab[0..8], &[0u8; 8]);
+        assert_eq!(&ab[8..16], &w2.swap_bytes().to_le_bytes());
+        assert_eq!(&ab[16..24], &w3.swap_bytes().to_le_bytes());
+
+        // (b) A prop whose byteswapped image lands entirely in the
+        // always-preserved type field (bits 48–55) with level = 0, so the
+        // output prop is *exactly* the input prop byteswapped — no zeroing
+        // interferes, which makes the expected value self-evident.
+        let prop_in = 0x0100u64; // bit 8 (lsize field, byte 1)
+        let prop_out = prop_in.swap_bytes(); // 0x0100_0000_0000_0000 (type field)
+        assert_eq!((prop_out >> 56) & 0x1F, 0, "sanity: level stays 0");
+        let bp2 = raw_child_bp(0x1111_1111_2222_2222, 0, prop_in, w2, w3);
+        let ab2 = Zio::dnode_bp_auth_buf(&bp2, true);
+        assert_eq!(&ab2[0..8], &prop_out.to_le_bytes());
+    }
+
+    #[test]
+    fn dnode_crypt_layout_all_zero_block() {
+        // An all-zero dnode: `dn_type = NONE`, `nblkptr = 0`, no spill,
+        // `bonuslen = 0`. The AAD is the 64-byte core + the (unencrypted)
+        // bonus `[64, 512)` = 512 bytes; there are zero ciphertext spans.
+        let block = [0u8; 512];
+        let (aad, spans) = Zio::dnode_crypt_layout(&block, false).unwrap();
+        assert_eq!(aad, vec![0u8; 512]);
+        assert!(spans.is_empty(), "no encrypted bonus → zero spans");
+    }
+
+    #[test]
+    fn dnode_crypt_layout_encrypted_bonus_span() {
+        // A dnode with 3 block pointers and an **encrypted** bonus (a span):
+        // the bonus `[448, 512)` is the ciphertext; the core + 3 bp auth
+        // bufs are the AAD (160 bytes).
+        let mut block = [0u8; 512];
+        block[0] = 19; // `dn_type` = PLAIN_FILE_CONTENTS (not NONE)
+        block[3] = 3; // `dn_nblkptr` = 3
+        block[4] = 19; // `dn_bonustype` = PLAIN_FILE_CONTENTS (encrypted)
+        block[7] = 0; // `dn_flags` = 0 (no spill)
+        block[10..12].copy_from_slice(&256u16.to_le_bytes()); // `dn_bonuslen`
+                                                              // The 3 bps `[64, 448)` are zero → each auth buf is `[0; 32]`.
+        let (aad, spans) = Zio::dnode_crypt_layout(&block, false).unwrap();
+        assert_eq!(aad.len(), 160, "AAD = core (64) + 3 bp auth bufs (96)");
+        assert_eq!(&aad[0..64], &block[0..64], "the core is preserved");
+        assert_eq!(&aad[64..160], &[0u8; 96], "3 zero bp auth bufs");
+        // The encrypted bonus `[448, 512)` → one span of 64 bytes.
+        assert_eq!(spans, vec![(448usize, 64usize)]);
+    }
+
+    #[test]
+    fn dnode_crypt_layout_multi_dnode_block() {
+        // A 16384-byte block with 32 dnodes: the first 31 dnodes are
+        // all-zero (unencrypted → AAD only), and dnode 31 has 3 bps and an
+        // **encrypted** bonus. Its span must land at the absolute offset
+        // `15872 + [448, 512)` — the previous code computed the bonus end
+        // from the absolute `slot_end` and added `base` again, panicking
+        // with "end index out of range" on exactly this shape.
+        let mut block = vec![0u8; 16384];
+        let base = 31 * 512;
+        block[base] = 19; // `dn_type` = PLAIN_FILE_CONTENTS (not NONE)
+        block[base + 3] = 3; // `dn_nblkptr` = 3
+        block[base + 4] = 19; // `dn_bonustype` (encrypted)
+        block[base + 7] = 0; // `dn_flags` = 0 (no spill)
+        block[base + 10..base + 12].copy_from_slice(&256u16.to_le_bytes());
+        let (aad, spans) = Zio::dnode_crypt_layout(&block, false).unwrap();
+        assert_eq!(
+            aad.len(),
+            31 * 512 + 64 + 3 * 32,
+            "31 all-zero dnodes (512 B AAD each) + core + 3 bp auth bufs"
+        );
+        assert_eq!(spans, vec![(base + 448, 64)], "one span, absolute offset");
+    }
+
+    #[test]
+    fn dnode_crypt_layout_multi_dnode_spill_bonus() {
+        // A spill dnode mid-block (dnode 5 of 32): the bonus `[192, 384)`
+        // is the encrypted span, and the trailing spill bp `[384, 512)`
+        // contributes its 32-byte auth buf to the AAD instead of bonus.
+        let mut block = vec![0u8; 16384];
+        let base = 5 * 512;
+        block[base] = 19; // `dn_type` = PLAIN_FILE_CONTENTS
+        block[base + 3] = 1; // `dn_nblkptr` = 1
+        block[base + 4] = 19; // `dn_bonustype` (encrypted)
+        block[base + 7] = 0x04; // `DNODE_FLAG_SPILL_BLKPTR`
+        block[base + 10..base + 12].copy_from_slice(&100u16.to_le_bytes());
+        let (aad, spans) = Zio::dnode_crypt_layout(&block, false).unwrap();
+        assert_eq!(
+            aad.len(),
+            31 * 512 + 64 + 32 + 32,
+            "31 plain dnodes + core + child bp buf + spill bp buf"
+        );
+        assert_eq!(
+            spans,
+            vec![(base + 192, 192)],
+            "bonus ends before the spill bp"
+        );
+    }
+
+    #[test]
+    fn dnode_crypt_layout_rejects_malformed() {
+        // A block smaller than one dnode slot (512 B) is malformed.
+        let small = [0u8; 256];
+        assert!(Zio::dnode_crypt_layout(&small, false).is_err());
+        // A dnode stride (`dn_extra_slots + 1`) running past the block is
+        // malformed (C would `ASSERT`).
+        let mut block = [0u8; 1024]; // 2 slots
+        block[12] = 5; // `dn_extra_slots` = 5 → stride = 6 > 2 slots
+        assert!(Zio::dnode_crypt_layout(&block, false).is_err());
+    }
+
+    #[test]
+    fn dnode_block_unencrypted_bonus_roundtrip() {
+        // A dnode with a znode bonus (unencrypted → AAD): the cipher runs
+        // over an EMPTY plaintext — the 16-byte tag is purely over the AAD
+        // (core + bp + bonus), the C `zio_do_crypt_uio` zero-bonus case.
+        let mem = MockExecutor::new(512);
+        let block = dnode_block(17, 1, 17, 256, 0); // `dn_type`=ZNODE, 1 bp, bonus=ZNODE
+        let salt = [0x5Au8; 8];
+        let ctx = crypto_ctx(ZioCrypt::Aes256Gcm, (0..32u8).collect::<Vec<u8>>(), salt);
+        // Write
+        let mut wbp = BlkPtr::ZERO;
+        wbp.type_ = crate::dmu::dnode::ot::DNODE;
+        wbp.crypt = true;
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&block);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        // The bonus is unencrypted → the whole block is stored in plaintext;
+        // the MAC (the tag over the AAD) rides in the bp's `cksum.w2/w3`.
+        let stored = {
+            let dev = mem.memory();
+            let m = dev.lock();
+            m[..512].to_vec()
+        };
+        assert_eq!(
+            stored, block,
+            "the bonus is unencrypted → stored in plaintext"
+        );
+        let wbp = w.bp();
+        assert!(wbp.crypt);
+        assert_eq!(wbp.psize, 512);
+        assert_eq!(wbp.lsize, 512);
+        assert_eq!(wbp.crypt_salt(), salt);
+        // Read back: the tag over the AAD must verify (empty plaintext).
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(wbp);
+        r.set_crypto(ctx);
+        r.push_transform(ZioTransform::Encrypt);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), block);
+    }
+
+    #[test]
+    fn dnode_block_encrypted_bonus_roundtrip() {
+        // A dnode with an **encrypted** bonus (a span): the bonus region is
+        // encrypted in place; the core and block pointer are stored as-is.
+        let mem = MockExecutor::new(512);
+        let block = dnode_block(19, 1, 19, 256, 0); // 1 bp, bonus=PLAIN_FILE_CONTENTS (encrypted)
+        let salt = [0x5Au8; 8];
+        let ctx = crypto_ctx(ZioCrypt::Aes256Gcm, (0..32u8).collect::<Vec<u8>>(), salt);
+        // Write
+        let mut wbp = BlkPtr::ZERO;
+        wbp.type_ = crate::dmu::dnode::ot::DNODE;
+        wbp.crypt = true;
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&block);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        // The bonus `[192, 512)` is encrypted (a span); the core + bp
+        // `[0, 192)` are stored as-is.
+        let stored = {
+            let dev = mem.memory();
+            let m = dev.lock();
+            m[..512].to_vec()
+        };
+        assert_ne!(
+            &stored[192..512],
+            &block[192..512],
+            "the bonus is encrypted"
+        );
+        assert_eq!(
+            &stored[0..192],
+            &block[0..192],
+            "the core and bp are plaintext"
+        );
+        let wbp = w.bp();
+        assert!(wbp.crypt);
+        assert_eq!(wbp.psize, 512);
+        assert_eq!(wbp.lsize, 512);
+        // Read back: the bonus is decrypted and the tag must verify.
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(wbp);
+        r.set_crypto(ctx);
+        r.push_transform(ZioTransform::Encrypt);
+        assert_eq!(r.execute(&mem), ZioError::Ok);
+        assert_eq!(r.data_slice(), block);
+    }
+
+    #[test]
+    fn dnode_block_wrong_key_is_bad_checksum() {
+        // A different master key derives a different per-block data key →
+        // the GCM tag over the AAD + bonus ciphertext fails verification
+        // (E_BADCKSUM).
+        let mem = MockExecutor::new(512);
+        let block = dnode_block(19, 1, 19, 256, 0);
+        let ctx = crypto_ctx(
+            ZioCrypt::Aes256Gcm,
+            (0..32u8).collect::<Vec<u8>>(),
+            [0x5Au8; 8],
+        );
+        // Write
+        let mut wbp = BlkPtr::ZERO;
+        wbp.type_ = crate::dmu::dnode::ot::DNODE;
+        wbp.crypt = true;
+        let w = Zio::new(ZioType::Write, Txg::from_u64(1), ZioPriority::SyncWrite);
+        w.set_size(512);
+        w.set_offset(0);
+        w.set_bp(wbp);
+        w.set_data(&block);
+        w.set_crypto(ctx.clone());
+        w.push_transform(ZioTransform::Encrypt);
+        assert_eq!(w.execute(&mem), ZioError::Ok);
+        // Read with a different master key → invalid tag.
+        let mut wrong = ctx.clone();
+        wrong.master_key[0] ^= 0xFF;
+        let r = Zio::new(ZioType::Read, Txg::from_u64(1), ZioPriority::SyncRead);
+        r.set_size(512);
+        r.set_offset(0);
+        r.set_bp(w.bp());
+        r.set_crypto(wrong);
+        r.push_transform(ZioTransform::Encrypt);
+        assert_eq!(r.execute(&mem), ZioError::BadChecksum);
     }
 
     // -- R3: asynchronous / multi-threaded completion -------------------

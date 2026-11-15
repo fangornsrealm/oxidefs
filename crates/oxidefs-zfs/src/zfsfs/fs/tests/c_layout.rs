@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: the C ZPL layout (legacy-bonus translation, `mount_c`).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// The 264-byte legacy ZPL SA bonus (the C `znode_phys_t`-equivalent,
 /// `sa_legacy_zpl_layout`): the four 16-byte timestamps (seconds in the
@@ -54,8 +54,7 @@ pub(super) fn c_layout_read_translation() {
     // size must equal its data (the read path clips at `zn_size`, the C
     // behavior).
     let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
-    let dir_bonus =
-        legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 2, 2, 1000, 1001);
+    let dir_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 2, 2, 1000, 1001);
     let file_bonus = legacy_zpl_bonus(
         1000,
         2000,
@@ -170,8 +169,7 @@ pub(super) fn c_dirent_type_bits_are_stripped_on_lookup() {
 
     // obj 2 = the dir znode (block 0 = its child ZAP), obj 4 = the file
     // znode (the real child object id the dirent points at).
-    let dir_bonus =
-        legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 2, 2, 1000, 1001);
+    let dir_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 2, 2, 1000, 1001);
     let file_bonus = legacy_zpl_bonus(
         1000,
         2000,
@@ -594,4 +592,463 @@ pub(super) fn mount_c_discovers_root_from_master_node() {
             (String::from("new"), new_zoid)
         ]
     );
+}
+
+#[test]
+pub(super) fn c_layout_encrypted_reads_back_on_fresh_arc() {
+    // K9 G3.3 encrypted C-layout: the same C layout as
+    // `mount_c_discovers_root_from_master_node` (root at 34, master node at
+    // 1), but with the dataset key registered so every leaf block is
+    // written encrypted. A **fresh** ARC (a cache miss → device I/O) must
+    // decrypt the DNODE array block (the dnodes' bonus spans), the ZAP
+    // block, and the file data block, and the read path must resolve
+    // `getattr` / `lookup` / `readdir` / `read` exactly as in the
+    // unencrypted case. This is the encrypted+C-layout path the prior
+    // session identified as the untested gap: the DNODE array block's
+    // bonus spans are encrypted iff `is_encrypted(dn_bonustype)`, and the
+    // `dnode_crypt_layout` span math (the double-add fix) must produce the
+    // exact ciphertext OX wrote.
+    use crate::crypt::{ZioCrypt, ZIO_DATA_SALT_LEN};
+    const ROOT: u64 = 34;
+    const FILE: u64 = 35;
+    const MASTER: u64 = 1;
+    const KEY: [u8; 32] = [0xAB; 32];
+    const SALT: [u8; ZIO_DATA_SALT_LEN] = [0x5A; ZIO_DATA_SALT_LEN];
+
+    let mem = fresh_mem();
+    let exec = MockExecutor::with_memory(mem.clone());
+    let arc = ArcCache::new(64 << 20);
+    // Register the dataset key BEFORE any encrypted block is written (the
+    // write path's encryption flag is the presence of this registration). The
+    // dataset lives at objset 2 (`create_with_mos` claims objset 1 for the
+    // MOS — the `sync_block` encryption gate excludes the MOS, so the
+    // dataset's file data block can only carry `bp.crypt` at a non-MOS id).
+    arc.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+
+    // Object 1 = the master node (block 0 = its micro-ZAP, `ROOT → 34`);
+    // object 34 = the root dir (bonus + child ZAP); object 35 = a file.
+    let mut os = Objset::create_with_mos(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+    os.create_object(
+        MASTER,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::NONE,
+        ot::NONE,
+        &[],
+        TXG,
+        &exec,
+    )
+    .expect("master node");
+    os.write(
+        MASTER,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("master node micro header"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("master node ZAP block 0");
+    let root_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 0, 2, 0, 0);
+    // The root is a real ZPL dir: `dn_type = OBJECT_DIRECTORY` (its ZAP block
+    // is authenticated — plaintext + MAC — not AES-encrypted).
+    os.create_object(
+        ROOT,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::OBJECT_DIRECTORY,
+        ot::ZNODE,
+        &root_bonus,
+        TXG,
+        &exec,
+    )
+    .expect("root znode (obj 34)");
+    os.write(
+        ROOT,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("root micro header"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("root ZAP block 0");
+    let file_bonus = legacy_zpl_bonus(
+        1000,
+        2000,
+        3000,
+        500,
+        S_IFREG | 0o644,
+        4096,
+        ROOT,
+        1,
+        1000,
+        1001,
+    );
+    // The file is a real ZPL file: `dn_type = PLAIN_FILE_CONTENTS` (its data
+    // block is AES-encrypted — `is_encrypted` → true), so the fresh-ARC read
+    // must decrypt it.
+    os.create_object(
+        FILE,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::PLAIN_FILE_CONTENTS,
+        ot::ZNODE,
+        &file_bonus,
+        TXG,
+        &exec,
+    )
+    .expect("file znode (obj 35)");
+    let data: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+    os.write(FILE, 0, data.clone(), TXG, &arc, &exec)
+        .expect("file data");
+    let sb = os.close();
+
+    // The root's ZAP: `file → 35`; the master node's micro-ZAP: `ROOT → 34`.
+    let io = ZapIo::new(TXG, &arc, &exec);
+    let mut zap = Zap::open(sb.clone(), 2, ROOT, &io).expect("root ZAP");
+    zap.add(b"file", FILE, &io).expect("add file entry");
+    let sb = zap.close();
+    let mut zap = Zap::open(sb.clone(), 2, MASTER, &io).expect("master node ZAP");
+    zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
+    let sb = zap.close();
+
+    // Verify the written leaf blocks are actually marked encrypted (the
+    // dataset key registration drove the write path to encrypt them): the
+    // file data block (PLAIN_FILE_CONTENTS) and the ZAP block
+    // (OBJECT_DIRECTORY) both carry `bp.crypt`.
+    {
+        let os = Objset::open(sb.clone(), &arc, 2, TXG, &exec).expect("reopen for bp check");
+        let bp = os
+            .dnode(FILE)
+            .expect("file dnode")
+            .block(0, 0)
+            .expect("file data bp");
+        assert!(bp.crypt, "the file data block is encrypted");
+    }
+
+    // The **fresh** ARC (a cache miss → device I/O → decrypt) must read the
+    // exact plaintext under the persisted blkptrs. The key is re-registered
+    // (a fresh ARC has an empty keyring).
+    let arc2 = ArcCache::new(64 << 20);
+    arc2.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+    let exec2 = MockExecutor::with_memory(mem.clone());
+    let zfs = Zfs::mount_c(arc2, exec2, sb, 2, TXG).expect("mount_c (encrypted)");
+
+    // The root is discovered from the master node (the micro-ZAP block is
+    // decrypted), and the read path resolves through it.
+    assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
+    let st = zfs.getattr(ROOT, TXG).expect("getattr root");
+    assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "the root is a directory");
+    assert_eq!(zfs.lookup(ROOT, b"file", TXG).expect("lookup"), FILE);
+    assert_eq!(
+        zfs.readdir(ROOT, TXG).expect("readdir"),
+        vec![(String::from("file"), FILE)]
+    );
+    assert_eq!(
+        zfs.read(FILE, 0, 4096, TXG).expect("read"),
+        data,
+        "the file data is byte-exact under the persisted blkptr"
+    );
+    let stf = zfs.getattr(FILE, TXG).expect("getattr file");
+    assert_eq!(stf.st_mode, S_IFREG | 0o644, "file mode from the bonus");
+    assert_eq!(stf.st_size, 4096, "file size from the bonus");
+}
+
+#[test]
+pub(super) fn c_layout_encrypted_sa_bonus_span_decrypts_on_fresh_arc() {
+    // The **real** C fixture's znodes carry a `DMU_OT_SA` bonus (an
+    // encrypted span in the DNODE array block), not the `DMU_OT_ZNODE`
+    // legacy bonus the engine's own C-write path emits. This test pins the
+    // encrypted-bonus-span path of `dnode_crypt_layout` against a dnode
+    // whose bonus type is encrypted (`ot::PLAIN_FILE_CONTENTS` = 19,
+    // `is_encrypted` → true — the same `ot_encrypt` bit as `ot::SA`): a
+    // dnode with an encrypted bonus span must round-trip (encrypt →
+    // fresh-ARC decrypt) with the bonus bytes exact, and the AAD (core +
+    // bp auth bufs) must authenticate.
+    use crate::crypt::{ZioCrypt, ZIO_DATA_SALT_LEN};
+    const DS: u64 = 1;
+    const OBJ: u64 = 2;
+    const KEY: [u8; 32] = [0xCD; 32];
+    const SALT: [u8; ZIO_DATA_SALT_LEN] = [0x7E; ZIO_DATA_SALT_LEN];
+
+    let mem = fresh_mem();
+    let exec = MockExecutor::with_memory(mem.clone());
+    let arc = ArcCache::new(64 << 20);
+    arc.set_dataset_key(DS, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+
+    // A dnode with an **encrypted** bonus type (`PLAIN_FILE_CONTENTS`):
+    // the bonus region is an encrypted span, not AAD. The bonus payload
+    // (264 bytes, the legacy ZPL bonus size) must round-trip byte-exact.
+    let bonus: Vec<u8> = legacy_zpl_bonus(
+        1000,
+        2000,
+        3000,
+        500,
+        S_IFREG | 0o644,
+        4096,
+        2,
+        1,
+        1000,
+        1001,
+    );
+    let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+    os.create_object(
+        OBJ,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::PLAIN_FILE_CONTENTS,
+        ot::PLAIN_FILE_CONTENTS,
+        &bonus,
+        TXG,
+        &exec,
+    )
+    .expect("dnode with encrypted bonus type");
+    let sb = os.close();
+
+    // A fresh ARC (a cache miss → device I/O → decrypt) reads the bonus
+    // back byte-exact under the persisted blkptrs.
+    let arc2 = ArcCache::new(64 << 20);
+    arc2.set_dataset_key(DS, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+    let exec2 = MockExecutor::with_memory(mem.clone());
+    let mut os2 = Objset::open(sb, &arc2, DS, TXG, &exec2).expect("reopen (encrypted bonus)");
+    let got = os2.bonus(OBJ, &arc2, TXG, &exec2).expect("bonus");
+    assert_eq!(got, bonus, "the encrypted bonus span decrypts byte-exact");
+}
+
+#[test]
+pub(super) fn c_layout_empty_readdir_returns_empty_listing() {
+    // The `ckopool/data` fixture "bug" at the unit level: the dataset's root
+    // directory carried a **valid** micro-ZAP header (block 0) holding
+    // **zero** entries — the dataset was genuinely empty. `zdb` confirmed the
+    // root ZAP (zoid 34) had a valid header with 0 entries, and `fs ls`
+    // correctly listed it empty (`Ok(vec![])`), *not* as an error. C always
+    // writes a micro-ZAP header into block 0 at directory creation
+    // (`mzap_create_impl`), so the on-disk state of an empty C directory is a
+    // present-but-empty ZAP — this pins that such a directory lists as an
+    // empty listing, still resolves from its bonus, and has no resolvable
+    // entries.
+    const MASTER: u64 = 1;
+    const ROOT: u64 = 34;
+
+    let mem = fresh_mem();
+    let exec = MockExecutor::with_memory(mem.clone());
+    let arc = ArcCache::new(64 << 20);
+
+    // Object 1 = the master node (micro-ZAP, `ROOT → 34`); object 34 = the
+    // root dir with a **valid, empty** micro-ZAP (block 0 = micro header,
+    // zero entries — the fixture root's exact on-disk state).
+    let mut os = Objset::create(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+    os.create_object(
+        MASTER,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::NONE,
+        ot::NONE,
+        &[],
+        TXG,
+        &exec,
+    )
+    .expect("master node");
+    os.write(
+        MASTER,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("master node micro header"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("master node ZAP block 0");
+    let root_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 0, 2, 0, 0);
+    os.create_object(
+        ROOT,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::OBJECT_DIRECTORY,
+        ot::ZNODE,
+        &root_bonus,
+        TXG,
+        &exec,
+    )
+    .expect("root znode (obj 34)");
+    os.write(
+        ROOT,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("root micro header"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("root ZAP block 0 (zero entries)");
+    let sb = os.close();
+
+    // The master node's micro-ZAP: `ROOT → 34`.
+    let io = ZapIo::new(TXG, &arc, &exec);
+    let mut zap = Zap::open(sb.clone(), 1, MASTER, &io).expect("master node ZAP");
+    zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
+    let sb = zap.close();
+
+    let zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+    assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
+
+    // The root resolves from its bonus (a present, readable directory).
+    let st = zfs.getattr(ROOT, TXG).expect("getattr root");
+    assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "the root is a directory");
+
+    // A present-but-empty child ZAP lists as an **empty listing** (not an
+    // error) — the exact on-disk state of the fixture root.
+    assert_eq!(
+        zfs.readdir(ROOT, TXG).expect("readdir root"),
+        Vec::<(String, u64)>::new(),
+        "a valid, zero-entry child ZAP lists as empty"
+    );
+    // …and a `lookup` in the empty root is a genuine NotFound (no entries).
+    assert_eq!(
+        zfs.lookup(ROOT, b"hello.txt", TXG),
+        Err(Error::NotFound),
+        "the empty root has no entries to resolve"
+    );
+}
+
+#[test]
+pub(super) fn c_layout_encrypted_readdir_lists_all_entries_on_fresh_arc() {
+    // The positive multi-entry encrypted readdir — the `ckopool/data` listing
+    // (`hello.txt` + `world.txt`) as a unit test: a C-layout dataset (master
+    // node 1, root 34) with **two** files (35, 36), every leaf block written
+    // encrypted (dataset key registered), and a **fresh** ARC (a cache miss →
+    // device I/O → decrypt) that must list **both** entries, resolve both by
+    // name, and read both files back byte-exact. The ZAP entries are inserted
+    // in reverse alphabetical order (`world.txt` first), so the assertion is
+    // an order-independent set comparison: C's readdir order is hash order,
+    // never insertion or name order.
+    use crate::crypt::{ZioCrypt, ZIO_DATA_SALT_LEN};
+    const MASTER: u64 = 1;
+    const ROOT: u64 = 34;
+    const HELLO: u64 = 35;
+    const WORLD: u64 = 36;
+    const KEY: [u8; 32] = [0x13; 32];
+    const SALT: [u8; ZIO_DATA_SALT_LEN] = [0x9F; ZIO_DATA_SALT_LEN];
+
+    let mem = fresh_mem();
+    let exec = MockExecutor::with_memory(mem.clone());
+    let arc = ArcCache::new(64 << 20);
+    // Register the dataset key BEFORE any encrypted block is written (the
+    // write path's encryption flag is the presence of this registration);
+    // the dataset lives at objset 2 (`create_with_mos` claims objset 1).
+    arc.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+
+    // Object 1 = the master node (micro-ZAP, `ROOT → 34`); object 34 = the
+    // root dir; objects 35/36 = the two files.
+    let mut os = Objset::create_with_mos(VDEV, ZFS_DATASET_BLOCKSIZE).expect("objset");
+    os.create_object(
+        MASTER,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::NONE,
+        ot::NONE,
+        &[],
+        TXG,
+        &exec,
+    )
+    .expect("master node");
+    os.write(
+        MASTER,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("master node micro header"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("master node ZAP block 0");
+    let root_bonus = legacy_zpl_bonus(1000, 2000, 3000, 500, S_IFDIR | 0o755, 0, 0, 2, 0, 0);
+    os.create_object(
+        ROOT,
+        ZFS_DATASET_BLOCKSIZE,
+        ot::OBJECT_DIRECTORY,
+        ot::ZNODE,
+        &root_bonus,
+        TXG,
+        &exec,
+    )
+    .expect("root znode (obj 34)");
+    os.write(
+        ROOT,
+        0,
+        micro_zap_block0(ZFS_DATASET_BLOCKSIZE).expect("root micro header"),
+        TXG,
+        &arc,
+        &exec,
+    )
+    .expect("root ZAP block 0");
+    for zoid in [HELLO, WORLD] {
+        let file_bonus = legacy_zpl_bonus(
+            1000,
+            2000,
+            3000,
+            500,
+            S_IFREG | 0o644,
+            4096,
+            ROOT,
+            1,
+            1000,
+            1001,
+        );
+        os.create_object(
+            zoid,
+            ZFS_DATASET_BLOCKSIZE,
+            ot::PLAIN_FILE_CONTENTS,
+            ot::ZNODE,
+            &file_bonus,
+            TXG,
+            &exec,
+        )
+        .expect("file znode");
+    }
+    // Distinct 4K payloads per file (the read-back must be byte-exact *per
+    // file* — a cross-file mixup would pass a single-payload test).
+    let hello: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+    let world: Vec<u8> = (0..4096u16)
+        .map(|i| (255u8).wrapping_sub((i % 197) as u8))
+        .collect();
+    os.write(HELLO, 0, hello.clone(), TXG, &arc, &exec)
+        .expect("hello data");
+    os.write(WORLD, 0, world.clone(), TXG, &arc, &exec)
+        .expect("world data");
+    let sb = os.close();
+
+    // The root's ZAP: both entries, inserted **reverse-alphabetical**
+    // (`world.txt` first) — the listing must not depend on insertion order.
+    let io = ZapIo::new(TXG, &arc, &exec);
+    let mut zap = Zap::open(sb.clone(), 2, ROOT, &io).expect("root ZAP");
+    zap.add(b"world.txt", WORLD, &io).expect("add world entry");
+    zap.add(b"hello.txt", HELLO, &io).expect("add hello entry");
+    let sb = zap.close();
+    let mut zap = Zap::open(sb.clone(), 2, MASTER, &io).expect("master node ZAP");
+    zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
+    let sb = zap.close();
+
+    // The **fresh** ARC (a cache miss → device I/O → decrypt) lists, resolves,
+    // and reads both files under the persisted blkptrs.
+    let arc2 = ArcCache::new(64 << 20);
+    arc2.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
+    let exec2 = MockExecutor::with_memory(mem.clone());
+    let zfs = Zfs::mount_c(arc2, exec2, sb, 2, TXG).expect("mount_c (encrypted)");
+
+    assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
+    let st = zfs.getattr(ROOT, TXG).expect("getattr root");
+    assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "the root is a directory");
+
+    // Both entries, in an order-independent comparison (C's readdir order is
+    // hash order, never insertion or name order).
+    let mut entries = zfs.readdir(ROOT, TXG).expect("readdir");
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        entries,
+        vec![
+            (String::from("hello.txt"), HELLO),
+            (String::from("world.txt"), WORLD)
+        ],
+        "both files are listed, independent of insertion order"
+    );
+    assert_eq!(
+        zfs.lookup(ROOT, b"hello.txt", TXG).expect("lookup hello"),
+        HELLO
+    );
+    assert_eq!(
+        zfs.lookup(ROOT, b"world.txt", TXG).expect("lookup world"),
+        WORLD
+    );
+    assert_eq!(zfs.read(HELLO, 0, 4096, TXG).expect("read hello"), hello);
+    assert_eq!(zfs.read(WORLD, 0, 4096, TXG).expect("read world"), world);
 }

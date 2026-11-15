@@ -171,10 +171,12 @@ pub fn zpl_mount_in_pool(root: &Path, name: &str, txg: Txg) -> OxideResult<ZplMo
 /// Mount a C-layout ZPL dataset inside an imported SPA pool with explicit
 /// root-key delivery (the dataset-encryption surface, C `zfs create
 /// -o encryption=<cipher>`): when the dataset persists a key bundle (its
-/// `keydata` property), `root_key` (the **raw** root key, exactly the
-/// cipher's key length) is required — the bundle is unwrapped under it and
-/// the derived data key registered with the dataset's ARC key registry, so
-/// the data blocks decrypt on the read path and encrypt on the write path.
+/// `keydata` property), `root_key` (the **raw** root key — always 32 bytes,
+/// `WRAPPING_KEY_LEN`; the AES core is always AES-256) is required — the
+/// bundle is unwrapped under it and the **master key** (the HKDF base for
+/// the per-block data key) + the bundle's salt registered with the dataset's
+/// ARC key registry, so the data blocks decrypt on the read path and encrypt
+/// on the write path.
 /// A dataset without a `keydata` property ignores `root_key`.
 ///
 /// The key registry is in-memory (per process): every CLI invocation that
@@ -209,18 +211,50 @@ pub fn zpl_mount_in_pool_keyed(
         .dataset_by_name(name)
         .map(|d| d.dsobj)
         .ok_or(Error::DatasetNotFound)?;
-    let zfs = pool.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
-    // Dataset encryption: the key bundle persisted in the dataset's
-    // `keydata` property (C `zio_crypt_keydata_t`) is unwrapped under the
-    // caller's raw root key, and the derived data key registered with the
-    // ARC key registry — the write path's encryption flag is the
-    // registration's presence, and the read path's key lookup uses it.
-    if let Some(keydata) = dataset_keydata(pool.spa.dsl(), name) {
-        let root_key = root_key.ok_or(Error::InvalidArgument)?;
-        let (crypt, key) =
-            oxidefs_zfs::crypt::DatasetKey::decode_hex(&keydata)?.unlock(root_key)?;
-        zfs.set_dataset_key(crypt, key);
+
+    // Dataset encryption, two on-disk key stores:
+    //
+    // 1. OX's own `keydata` property (a hex-encoded wrapped bundle — OX
+    //    created the dataset with `OFS_DATASET_KEY`);
+    // 2. the C **CKO** ZAP (C `dsl_crypt.c` / `zio_crypt.c`): a C-built pool
+    //    stores the dataset's wrapped keydata in a standalone MOS ZAP named
+    //    by the dsl_dir's `com.datto:crypto_key_obj` entry — read and
+    //    unwrapped under the caller's raw root key.
+    //
+    // Either way the **master key** (the HKDF base for the per-block data
+    // key) + the dataset's stable salt are registered on the shared ARC key
+    // registry — the write path's encryption flag is the registration's
+    // presence, and the read path's key lookup uses it. A dataset without
+    // either key store is not encrypted and ignores `root_key`.
+    //
+    // The registration MUST precede the mount: `zpl_mount_c`'s own reads
+    // (the master node's ZAP, the root znode) are encrypted blocks that
+    // decrypt against this registration — so a C-encrypted dataset that has
+    // not yet had its key registered cannot even be opened.
+    {
+        let dsl = pool.spa.dsl();
+        if let Some(keydata) = dataset_keydata(dsl, name) {
+            // OX's own `keydata` property (a hex-encoded wrapped bundle —
+            // the dataset was created with `OFS_DATASET_KEY`).
+            let root_key = root_key.ok_or(Error::InvalidArgument)?;
+            let dk = oxidefs_zfs::crypt::DatasetKey::decode_hex(&keydata)?;
+            let (crypt, master) = dk.unlock(root_key)?;
+            dsl.register_dataset_key(dsobj, crypt, master, dk.salt);
+        } else if let Some((crypt, master, salt)) = dsl.c_dataset_key(name, root_key, txg)? {
+            // The C **CKO** read path (C `dsl_crypt.c` / `zio_crypt.c`): a
+            // C-built pool stores the dataset's wrapped keydata in a
+            // standalone MOS ZAP named by the dsl_dir's
+            // `com.datto:crypto_key_obj` entry — the raw root key (always 32
+            // bytes — the AES core is always AES-256) unwraps the CKO's
+            // wrapped master keydata. `None` (no error) means the dataset
+            // is not C-encrypted and `root_key` is ignored.
+            dsl.register_dataset_key(dsobj, crypt, master, salt);
+        }
     }
+
+    // Now mount the data-objset (its reads decrypt against the registered
+    // key, when the dataset is encrypted).
+    let zfs = pool.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
     Ok(ZplMount::InPool { zfs, pool, dsobj })
 }
 

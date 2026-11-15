@@ -123,6 +123,46 @@ impl Objset {
         })
     }
 
+    /// Create a fresh pool with the canonical C shape — a **MOS** at objset
+    /// [`DMU_MOS_OBJSET_ID`] (id 1) and a **dataset** objset at id 2 — and
+    /// return the **dataset** (C `dmu_objset_create` allocates the MOS first,
+    /// then the dataset from the MOS's space; the dataset's id is therefore
+    /// always `> DMU_MOS_OBJSET_ID`).
+    ///
+    /// [`Self::create`] hands out id 1 for the single objset — convenient for
+    /// the non-encrypted C-layout tests, but it collides with the MOS id and
+    /// so the `sync_block` dataset-encryption gate (`self.objset !=
+    /// DMU_MOS_OBJSET_ID`) never sets `bp.crypt` on its blocks. A test that
+    /// must exercise the **encrypted** data-block path needs the dataset at a
+    /// non-MOS id, which this constructor provides: the MOS occupies id 1 and
+    /// the dataset is handed id 2, so a level-0 block in the dataset carries
+    /// `bp.crypt` when the dataset key is registered in the ARC.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `blocksize` is outside
+    /// `[MIN_BLKSIZE, SPA_MAXBLOCKSIZE]`.
+    pub fn create_with_mos(vdev_size: u64, blocksize: u64) -> OxideResult<Self> {
+        if blocksize < MIN_BLKSIZE || blocksize > SPA_MAXBLOCKSIZE {
+            return Err(Error::InvalidArgument);
+        }
+        let mut sb = DmuSuperblock::new(vdev_size);
+        // The MOS claims id 1 (the canonical C position) so the dataset lands
+        // on a non-MOS id — the `sync_block` encryption gate keys off exactly
+        // this distinction.
+        let mos = sb.alloc_objset();
+        sb.objsets.insert(mos, ObjsetRecord::new(blocksize));
+        let id = sb.alloc_objset();
+        sb.objsets.insert(id, ObjsetRecord::new(blocksize));
+        Ok(Self {
+            id,
+            sb,
+            dnodes: BTreeMap::new(),
+            claimed: BTreeSet::new(),
+            holds: AtomicUsize::new(0),
+        })
+    }
+
     /// Open an existing objset in the pool (C `dmu_objset_open`): rebuild the
     /// in-memory dnodes from the durable state (each dnode's 512-byte record +
     /// its block map, read from the vdev).

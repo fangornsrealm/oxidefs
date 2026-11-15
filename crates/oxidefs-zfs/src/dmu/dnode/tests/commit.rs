@@ -6,25 +6,28 @@ use super::*;
 
 // -- the commit path ---------------------------------------------------
 
-/// An encrypted (dataset-key-registered) level-0 data block: the persisted
-/// blkptr `psize` is quantized to 512-byte units (the `blk_prop` size field,
-/// [`BlkPtr::to_raw`]), so it carries the 512-aligned floor of the stored
-/// `ciphertext || 16B MAC` — and the read path must restore the 16-byte tag
-/// when sizing the device I/O (OpenZFS does the same for `BP_IS_ENCRYPTED`
-/// blocks). Regression test: the blkptr survives the dnode serialization
-/// (crypt bit intact, psize quantized) and a **fresh** ARC reads the exact
-/// plaintext under the persisted (quantized) blkptr — the earlier bug read
-/// only the 512-aligned floor, truncating the GCM tag (`InvalidTag` →
-/// `Corrupt` on re-import).
+/// An encrypted (dataset-key-registered) level-0 data block: the stored
+/// `psize` is exactly the ciphertext length (GCM / CCM are stream modes,
+/// the 16-byte MAC rides in the blkptr's `cksum.w2/w3`, not the payload —
+/// C `zio_crypt_encode_mac_bp`), and the read path must decrypt the exact
+/// plaintext under the persisted blkptr. Regression test: the blkptr
+/// survives the dnode serialization (crypt bit intact, salt / IV / MAC in
+/// the `blk_dva[2]` / `blk_fill` / `blk_cksum` words) and a **fresh** ARC
+/// reads the exact plaintext under the persisted blkptr.
 #[test]
 fn encrypted_block_reads_back_under_the_persisted_blkptr() {
-    use crate::crypt::{ZioCrypt, ZIO_DATA_MAC_LEN};
+    use crate::crypt::{ZioCrypt, ZIO_DATA_SALT_LEN};
     const CRYPT_OS: u64 = 138; // non-MOS
     let dn = Dnode::new(CRYPT_OS, OBJ, 512);
     dn.allocate(TXG, ot::DIRECTORY_CONTENTS, 512, ot::NONE, 0)
         .unwrap();
     let (mut sb, arc, rec) = pool();
-    arc.set_dataset_key(CRYPT_OS, ZioCrypt::Aes256Gcm, vec![0x2A; 32]);
+    arc.set_dataset_key(
+        CRYPT_OS,
+        ZioCrypt::Aes256Gcm,
+        vec![0x2A; 32],
+        [0x5A; ZIO_DATA_SALT_LEN],
+    );
     let data: Vec<u8> = vec![0x42u8; 512];
     dn.alloc_block(0, 0).unwrap();
     let bp = dn
@@ -32,14 +35,18 @@ fn encrypted_block_reads_back_under_the_persisted_blkptr() {
         .unwrap();
     assert!(bp.crypt, "the block is encrypted");
     assert_eq!(bp.lsize, 512);
-    assert_eq!(bp.psize, 512 + ZIO_DATA_MAC_LEN as u64);
+    assert_eq!(
+        bp.psize, 512,
+        "the stored size is the ciphertext length (the MAC is in the blkptr)"
+    );
 
     let mut dirty = BTreeSet::new();
     dirty.insert((0, 0));
     dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
 
-    // The serialized blkptr: the crypt bit is intact and the psize is the
-    // 512-aligned floor of the stored `ciphertext || MAC`.
+    // The serialized blkptr: the crypt bit is intact, the psize is the
+    // ciphertext length (quantized to 512-byte units), and the per-block
+    // salt / IV / MAC survive the dnode serialization.
     let tail = dn.phys().blkptr(0);
     assert!(tail.crypt, "the persisted blkptr stays marked encrypted");
     assert_eq!(tail.lsize, 512);
@@ -47,12 +54,17 @@ fn encrypted_block_reads_back_under_the_persisted_blkptr() {
         tail.psize, 512,
         "the persisted psize is quantized to 512-byte units"
     );
+    assert_eq!(tail.crypt_salt(), [0x5A; ZIO_DATA_SALT_LEN]);
 
     // A fresh ARC (a cache miss → device I/O) reads the exact plaintext
-    // under the persisted blkptr: the read path restores the 16-byte tag
-    // for the I/O size, so the GCM tag verifies.
+    // under the persisted blkptr.
     let arc2 = ArcCache::new(1 << 20);
-    arc2.set_dataset_key(CRYPT_OS, ZioCrypt::Aes256Gcm, vec![0x2A; 32]);
+    arc2.set_dataset_key(
+        CRYPT_OS,
+        ZioCrypt::Aes256Gcm,
+        vec![0x2A; 32],
+        [0x5A; ZIO_DATA_SALT_LEN],
+    );
     assert_eq!(
         arc2.read(dn.bookmark(0, 0), &tail, TXG, &rec).unwrap(),
         data

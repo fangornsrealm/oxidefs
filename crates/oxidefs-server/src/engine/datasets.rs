@@ -20,7 +20,8 @@ impl Pool {
     /// Create an **encrypted** filesystem dataset (C `zfs create
     /// -o encryption=<cipher>`): the dataset record plus the wrapped key
     /// bundle (the hidden `keydata` property) generated under the caller's
-    /// raw root key (exactly the cipher's key length).
+    /// raw root key (always 32 bytes — `WRAPPING_KEY_LEN`; the AES core is
+    /// always AES-256, the cipher selects only the CCM/GCM mode).
     ///
     /// # Errors
     ///

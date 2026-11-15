@@ -873,16 +873,122 @@ pub fn key_wrap_aad(crypt: ZioCrypt, version: u64, guid: u64) -> Vec<u8> {
     aad
 }
 
+/// The AES-256 core in CCM mode, used **only** for key wrapping. In
+/// OpenZFS the wrap/unwrap op always runs on the 32-byte wrapping key
+/// (`WRAPPING_KEY_LEN`) — the AES core is therefore always AES-256 — while
+/// the mode (CCM vs GCM) is taken from the dataset cipher's
+/// `ci_mechname` (`module/zfs/zio_crypt.c` `zio_crypt_key_wrap` →
+/// `zio_encrypt_os`, where the key length, not `ci_keylen`, selects the core).
+/// So an `aes-128-ccm` dataset wraps its master + HMAC key with AES-256-CCM,
+/// not AES-128-CCM. These are distinct from the data-block entry points
+/// ([`aes_ccm_encrypt`] / [`aes_ccm_decrypt`]), whose core follows the
+/// dataset cipher (a 16/24/32-byte *data* key).
+fn wrap_ccm_encrypt(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if iv.len() != ZIO_DATA_IV_LEN {
+        return Err(CryptoError::BadIv);
+    }
+    let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+    let (tag, ks) = ccm_core(&cipher, iv, aad, plaintext, ZIO_DATA_MAC_LEN);
+    let mut out = Vec::with_capacity(plaintext.len() + tag.len());
+    for (p, k) in plaintext.iter().zip(ks) {
+        out.push(p ^ k);
+    }
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+/// The AES-256 core in CCM mode for key unwrapping (tag verified).
+fn wrap_ccm_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if iv.len() != ZIO_DATA_IV_LEN {
+        return Err(CryptoError::BadIv);
+    }
+    if ciphertext.len() < ZIO_DATA_MAC_LEN {
+        return Err(CryptoError::InvalidTag);
+    }
+    let ct_len = ciphertext.len() - ZIO_DATA_MAC_LEN;
+    let (ct, mac) = ciphertext.split_at(ct_len);
+    let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+    let ks = ccm_keystream(&cipher, iv, ct_len);
+    let plain = xor_slices(ct, &ks);
+    let tag = ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN);
+    let mut diff = 0u8;
+    for (a, b) in mac.iter().zip(&tag) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(plain)
+}
+
+/// The AES-256 core in GCM mode, used **only** for key wrapping (see
+/// [`wrap_ccm_encrypt`]).
+fn wrap_gcm_encrypt(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if iv.len() != ZIO_DATA_IV_LEN {
+        return Err(CryptoError::BadIv);
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+    let nonce = Nonce::<Aes256Gcm>::from_slice(iv);
+    cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::Crypto)
+}
+
+/// The AES-256 core in GCM mode for key unwrapping (tag verified).
+fn wrap_gcm_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if iv.len() != ZIO_DATA_IV_LEN {
+        return Err(CryptoError::BadIv);
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+    let nonce = Nonce::<Aes256Gcm>::from_slice(iv);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::InvalidTag)
+}
+
 /// Wrap a dataset's master + HMAC key data under the wrapping key — the
 /// port of OpenZFS `zio_crypt_key_wrap` (`module/zfs/zio_crypt.c`):
 /// encrypts `master_keydata(ci_keylen) ‖ hmac_keydata(SHA512_HMAC_KEYLEN)`
-/// under the wrapping key with the *dataset's* cipher, the 12-byte
-/// `WRAPPING_IV_LEN` IV, the 16-byte postfix `WRAPPING_MAC_LEN` MAC, and
-/// the [`key_wrap_aad`] associated data.
+/// under the wrapping key with the *dataset's* cipher **mode** (CCM/GCM),
+/// the 12-byte `WRAPPING_IV_LEN` IV, the 16-byte postfix `WRAPPING_MAC_LEN`
+/// MAC, and the [`key_wrap_aad`] associated data.
 ///
-/// `wrap_key` must be `crypt.key_len()` bytes (`WRAPPING_KEY_LEN` = 32 for
-/// the AES-256 axis pinned by the oracle); `iv` [`WRAPPING_IV_LEN`] bytes;
-/// `version` 0 (legacy AAD) or [`ZIO_CRYPT_KEY_CURRENT_VERSION`].
+/// `wrap_key` must be 32 bytes (`WRAPPING_KEY_LEN`); the AES core is always
+/// AES-256 (the wrapping key's length) regardless of the dataset cipher, so
+/// an `aes-128-ccm` dataset wraps with AES-256-CCM. `iv` [`WRAPPING_IV_LEN`]
+/// bytes; `version` 0 (legacy AAD) or [`ZIO_CRYPT_KEY_CURRENT_VERSION`].
 ///
 /// Returns the on-disk shape `ciphertext || mac`.
 pub fn wrap_key(
@@ -902,8 +1008,8 @@ pub fn wrap_key(
     pt.extend_from_slice(hmac_key);
     let aad = key_wrap_aad(crypt, version, guid);
     match crypt.crypt_type() {
-        ZioCryptType::Gcm => aes_gcm_encrypt(crypt, wrap_key, iv, &aad, &pt),
-        ZioCryptType::Ccm => aes_ccm_encrypt(crypt, wrap_key, iv, &aad, &pt),
+        ZioCryptType::Gcm => wrap_gcm_encrypt(wrap_key, iv, &aad, &pt),
+        ZioCryptType::Ccm => wrap_ccm_encrypt(wrap_key, iv, &aad, &pt),
         ZioCryptType::None => Err(CryptoError::UnsupportedCipher),
     }
 }
@@ -935,9 +1041,11 @@ pub fn unwrap_key(
         return Err(CryptoError::Crypto);
     }
     let aad = key_wrap_aad(crypt, version, guid);
+    // The AES core is always AES-256 (the 32-byte wrapping key); only the
+    // mode (CCM/GCM) follows the dataset cipher (see `wrap_ccm_encrypt`).
     let pt = match crypt.crypt_type() {
-        ZioCryptType::Gcm => aes_gcm_decrypt(crypt, wrap_key, iv, &aad, wrapped)?,
-        ZioCryptType::Ccm => aes_ccm_decrypt(crypt, wrap_key, iv, &aad, wrapped)?,
+        ZioCryptType::Gcm => wrap_gcm_decrypt(wrap_key, iv, &aad, wrapped)?,
+        ZioCryptType::Ccm => wrap_ccm_decrypt(wrap_key, iv, &aad, wrapped)?,
         ZioCryptType::None => return Err(CryptoError::UnsupportedCipher),
     };
     Ok((pt[..klen].to_vec(), pt[klen..].to_vec()))
@@ -947,24 +1055,29 @@ pub fn unwrap_key(
 // Per-ZIO crypto context (the key / IV / AAD attached to a transform)
 // ─────────────────────────────────────────────────────────────────────
 
-/// The per-ZIO crypto context: the requested cipher, the (data) key, the
-/// per-block IV, and the associated data (the `blkptr_auth_buf_t`).
+/// The per-ZIO crypto context for a normal (file-data) encrypted block: the
+/// dataset's cipher, the **master key** (the HKDF base), and the dataset's
+/// stable write salt.
 ///
-/// This is the "attached key/IV/AAD context" the [`crate::io::ZioTransform::Encrypt`]
-/// slot operates on. In a full stack the key comes from the keyring /
-/// `dsl_crypt` layer (future); at this layer it is set explicitly on the ZIO
-/// so the transform slot can encrypt / decrypt.
+/// The per-block material (the data key, the IV, and the MAC) is NOT here —
+/// each block carries its own salt / IV in the blkptr (`BlkPtr::crypt_salt` /
+/// `crypt_iv` / `crypt_mac`), and the data key is derived per block from
+/// (master, that salt) exactly as OpenZFS `zio_do_crypt_data` does:
+/// `hkdf_sha512(master, NULL, salt, key_len)`. The associated data (AAD) is
+/// **empty** for normal blocks (C `zio_crypt_init_uios` `default:` →
+/// `authbuf=NULL, auth_len=0`); only ZIL and dnode blocks carry AAD (a later
+/// phase). So the transform needs only the master key + the write salt here.
 #[derive(Debug, Clone)]
 pub struct CryptoContext {
     /// The requested cipher (may be `On` / `Inherit`, resolved by the
     /// transform).
     pub crypt: ZioCrypt,
-    /// The data key (16 / 24 / 32 bytes for AES-128 / 192 / 256).
-    pub key: Vec<u8>,
-    /// The per-block IV ([`ZIO_DATA_IV_LEN`] bytes).
-    pub iv: [u8; ZIO_DATA_IV_LEN],
-    /// The associated data (the 32-byte `blkptr_auth_buf_t`).
-    pub aad: Vec<u8>,
+    /// The dataset's master key (16 / 24 / 32 bytes for AES-128 / 192 / 256)
+    /// — the HKDF base for the per-block data key.
+    pub master_key: Vec<u8>,
+    /// The dataset's stable write salt (8 bytes) — the salt used for OX's own
+    /// writes (C reuses `zk_salt`); read blocks use their blkptr's salt.
+    pub stable_salt: [u8; ZIO_DATA_SALT_LEN],
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -1019,8 +1132,10 @@ impl DatasetKey {
     }
 
     /// Generate a fresh key bundle for `crypt` under `root_key` (raw key
-    /// format — the root key *is* the wrapping key and must be exactly
-    /// `crypt.key_len()` bytes).
+    /// format — the root key *is* the wrapping key and must be exactly 32
+    /// bytes, [`WRAPPING_KEY_LEN`], regardless of the dataset cipher: the
+    /// AES core is always AES-256, the cipher selects only the CCM/GCM mode
+    /// and the master-keydata length).
     ///
     /// Draws master (`key_len`) + HMAC (64) + salt (8) + wrap IV (12) bytes
     /// and a GUID from `entropy`, then wraps the key data.
@@ -1039,7 +1154,7 @@ impl DatasetKey {
         if klen == 0 {
             return Err(CryptoError::UnsupportedCipher);
         }
-        if root_key.len() != klen {
+        if root_key.len() != WRAPPING_KEY_LEN {
             return Err(CryptoError::BadKey);
         }
         let master = random_bytes(entropy, klen)?;
@@ -1060,9 +1175,16 @@ impl DatasetKey {
     }
 
     /// Unlock the bundle under `root_key`: recover the master + HMAC key
-    /// data (tag-verified) and derive the current data key.
+    /// data (tag-verified) and return the **master key** (the HKDF base for
+    /// the per-block data key derivation).
     ///
-    /// Returns `(crypt, data_key)` — ready for [`CryptoContext`].
+    /// `root_key` is the 32-byte wrapping key ([`WRAPPING_KEY_LEN`]) — the
+    /// AES core is always AES-256, so the key size is independent of the
+    /// dataset cipher.
+    ///
+    /// Returns `(crypt, master_key)` — the caller registers it (plus the
+    /// bundle's [`Self::salt`] as the stable write salt) for
+    /// [`CryptoContext`].
     ///
     /// # Errors
     ///
@@ -1073,9 +1195,13 @@ impl DatasetKey {
         if klen == 0 {
             return Err(CryptoError::UnsupportedCipher);
         }
-        if root_key.len() != klen {
+        if root_key.len() != WRAPPING_KEY_LEN {
             return Err(CryptoError::BadKey);
         }
+        // Return the **master** key (the HKDF base), not a pre-derived data
+        // key: each block derives its own data key from (master, that block's
+        // blkptr salt) exactly as OpenZFS `zio_do_crypt_data` does, so the
+        // registry must hold the master, and `derive_data_key` runs per block.
         let (master, _hmac) = unwrap_key(
             root_key,
             &self.wrap_iv,
@@ -1084,8 +1210,10 @@ impl DatasetKey {
             self.guid,
             &self.wrapped,
         )?;
-        let data_key = derive_data_key(&master, &self.salt, klen)?;
-        Ok((self.crypt, data_key))
+        if master.len() != klen {
+            return Err(CryptoError::Crypto);
+        }
+        Ok((self.crypt, master))
     }
 
     /// The self-describing binary form (little-endian):
@@ -2137,6 +2265,96 @@ mod tests {
     }
 
     #[test]
+    fn wrap_key_forces_the_aes256_core() {
+        // Bug (a) regression: OpenZFS always wraps the master + HMAC keydata
+        // with the 32-byte wrapping key (WRAPPING_KEY_LEN) — the AES core is
+        // therefore ALWAYS AES-256 — while only the mode (CCM vs GCM) is taken
+        // from the dataset cipher (module/zfs/zio_crypt.c `zio_crypt_key_wrap`
+        // → zio_encrypt_os, where the *key length*, not `ci_keylen`, selects
+        // the core). So an `aes-128-ccm` dataset must wrap with AES-256-CCM,
+        // not AES-128-CCM. Before the fix, `wrap_key(Aes128Ccm, …)` routed
+        // through the AES-128 core and failed on the 32-byte wrapping key.
+        let wkey = [0x5au8; 32]; // the 32-byte wrapping key (WRAPPING_KEY_LEN)
+        let iv = [0x42u8; 12];
+        let guid = 0x0102_0304_0506_0708u64;
+        let version = ZIO_CRYPT_KEY_CURRENT_VERSION;
+
+        // aes-128-ccm: 16-byte master keydata, 64-byte HMAC keydata.
+        let master16 = [0xa5u8; 16];
+        let hmac64 = [0xb7u8; 64];
+        let aad = key_wrap_aad(ZioCrypt::Aes128Ccm, version, guid);
+        let pt = [&master16[..], &hmac64[..]].concat();
+        // The wrap must equal a direct AES-256-CCM encryption of the same
+        // key/IV/AAD/plaintext (the AES-256 core is already pinned against the
+        // C oracle by `ccm256_matches_c_oracle`).
+        let direct_ccm =
+            aes_ccm_encrypt(ZioCrypt::Aes256Ccm, &wkey, &iv, &aad, &pt).expect("aes-256-ccm");
+        let wrapped = wrap_key(
+            &wkey,
+            &iv,
+            ZioCrypt::Aes128Ccm,
+            version,
+            guid,
+            &master16,
+            &hmac64,
+        )
+        .expect("aes-128-ccm wrap (must use the AES-256 core)");
+        assert_eq!(
+            wrapped, direct_ccm,
+            "aes-128-ccm wrap must use the AES-256 core, not the AES-128 core"
+        );
+        // Round-trip: recover both key buffers (tag verified).
+        let (m, h) =
+            unwrap_key(&wkey, &iv, ZioCrypt::Aes128Ccm, version, guid, &wrapped).expect("unwrap");
+        assert_eq!(m, master16);
+        assert_eq!(h, hmac64);
+
+        // aes-128-gcm: the wrap must equal a direct AES-256-GCM encryption.
+        let aad_gcm = key_wrap_aad(ZioCrypt::Aes128Gcm, version, guid);
+        let direct_gcm =
+            aes_gcm_encrypt(ZioCrypt::Aes256Gcm, &wkey, &iv, &aad_gcm, &pt).expect("aes-256-gcm");
+        let wrapped_gcm = wrap_key(
+            &wkey,
+            &iv,
+            ZioCrypt::Aes128Gcm,
+            version,
+            guid,
+            &master16,
+            &hmac64,
+        )
+        .expect("aes-128-gcm wrap (must use the AES-256 core)");
+        assert_eq!(
+            wrapped_gcm, direct_gcm,
+            "aes-128-gcm wrap must use the AES-256 core, not the AES-128 core"
+        );
+        let (m, h) = unwrap_key(&wkey, &iv, ZioCrypt::Aes128Gcm, version, guid, &wrapped_gcm)
+            .expect("unwrap");
+        assert_eq!(m, master16);
+        assert_eq!(h, hmac64);
+
+        // aes-192-ccm: 24-byte master keydata (still the AES-256 core).
+        let master24 = [0x9cu8; 24];
+        let aad192 = key_wrap_aad(ZioCrypt::Aes192Ccm, version, guid);
+        let pt192 = [&master24[..], &hmac64[..]].concat();
+        let direct192 =
+            aes_ccm_encrypt(ZioCrypt::Aes256Ccm, &wkey, &iv, &aad192, &pt192).expect("aes-256-ccm");
+        let wrapped192 = wrap_key(
+            &wkey,
+            &iv,
+            ZioCrypt::Aes192Ccm,
+            version,
+            guid,
+            &master24,
+            &hmac64,
+        )
+        .expect("aes-192-ccm wrap (must use the AES-256 core)");
+        assert_eq!(
+            wrapped192, direct192,
+            "aes-192-ccm wrap must use the AES-256 core"
+        );
+    }
+
+    #[test]
     fn hmac_sha512_known_vector() {
         // RFC 4231 test case 2 input with SHA-512: key = 0xaa*20, data =
         // "Hi There" — full 64-byte HMAC-SHA512 digest.
@@ -2246,7 +2464,10 @@ mod tests {
             (6, ZioCrypt::Aes256Ccm),
         ] {
             let klen = crypt.key_len();
-            let root = random_bytes(&SplitMixEntropy::with_seed(seed), klen).expect("root");
+            // The root key is always the 32-byte wrapping key (WRAPPING_KEY_LEN)
+            // regardless of the cipher — the AES core is always AES-256.
+            let root =
+                random_bytes(&SplitMixEntropy::with_seed(seed), WRAPPING_KEY_LEN).expect("root");
             let entropy = SplitMixEntropy::with_seed(seed ^ 0x50);
             let key = DatasetKey::generate(crypt, &root, &entropy).expect("generate");
             assert_eq!(key.version, ZIO_CRYPT_KEY_CURRENT_VERSION);
@@ -2285,7 +2506,7 @@ mod tests {
             CryptoError::BadKey
         );
         assert_eq!(
-            DatasetKey::generate(ZioCrypt::Aes128Gcm, &[0u8; 32], &entropy).unwrap_err(),
+            DatasetKey::generate(ZioCrypt::Aes128Gcm, &[0u8; 16], &entropy).unwrap_err(),
             CryptoError::BadKey
         );
     }
@@ -2293,7 +2514,8 @@ mod tests {
     #[test]
     fn dataset_key_encode_decode_roundtrip_and_reject() {
         use oxidefs_kernel::SplitMixEntropy;
-        let root = random_bytes(&SplitMixEntropy::with_seed(0x1234), 24).expect("root");
+        let root =
+            random_bytes(&SplitMixEntropy::with_seed(0x1234), WRAPPING_KEY_LEN).expect("root");
         let key = DatasetKey::generate(ZioCrypt::Aes192Gcm, &root, &SplitMixEntropy::new())
             .expect("generate");
 

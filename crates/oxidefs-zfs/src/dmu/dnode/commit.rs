@@ -74,14 +74,12 @@ impl Dnode {
         // size — the alloc-unit-rounded compressed size, or `lsize` when the
         // block does not reach the 12.5% savings (the same resolution
         // `arc_write_replicas` applies at write time). An encrypted block
-        // stores `ciphertext || 16B MAC`, so its stored size grows by the tag.
-        let mut stored = match compress {
+        // stores the ciphertext only (the 16-byte MAC rides in the blkptr's
+        // `cksum.w2/w3`), and GCM / CCM are stream modes — `stored == lsize`.
+        let stored = match compress {
             ZioCompress::Lz4 => lz4_stored_size(data).map(|s| s as u64).unwrap_or(lsize),
             _ => lsize,
         };
-        if crypt {
-            stored += crate::crypt::ZIO_DATA_MAC_LEN as u64;
-        }
         // Snapshot the previous blkptr — the I/O below runs with the dnode
         // lock released (snapshot → write → install, PLAN §4.7).
         let prev = self.block(level, blkid).unwrap_or(BlkPtr::ZERO);

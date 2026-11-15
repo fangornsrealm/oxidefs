@@ -136,6 +136,189 @@ impl DslPool {
         &self.exec
     }
 
+    // -- the C CKO dataset key (C `dsl_crypt.c` / `zio_crypt.c`) -----------
+
+    /// The dataset's **C CKO** master key (the C crypto-key-object read path,
+    /// C `dsl_crypt.c:dsl_crypto_key_open` + `zio_crypt.c:zio_crypt_key_unwrap`).
+    ///
+    /// A C-built encrypted dataset stores its key material in a standalone
+    /// **CKO ZAP in the MOS** (C `dsl_crypto_key_create_sync` →
+    /// `zap_create(mos, DMU_OTN_ZAP_METADATA, ...)`). The CKO's object id is
+    /// named by the owning `dsl_dir`'s `com.datto:crypto_key_obj` ZAP entry
+    /// (C `DD_FIELD_CRYPTO_KEY_OBJ`, `dsl_dir.c` — a zapified-dnode micro
+    /// ZAP), and the CKO's fields are (C `dsl_crypt.h`):
+    ///
+    /// | field                     | value                                    |
+    /// |---------------------------|------------------------------------------|
+    /// | `DSL_CRYPTO_SUITE`        | the `enum zio_encrypt` value (cipher)    |
+    /// | `DSL_CRYPTO_GUID`         | the key-wrap GUID (part of the AAD)      |
+    /// | `DSL_CRYPTO_VERSION`      | the key-format version (0 / 1)           |
+    /// | `DSL_CRYPTO_IV`           | the 12-byte key-wrap IV                  |
+    /// | `DSL_CRYPTO_MAC`          | the 16-byte key-wrap authentication tag  |
+    /// | `DSL_CRYPTO_MASTER_KEY_1` | wrapped master keydata (`key_len` bytes) |
+    /// | `DSL_CRYPTO_HMAC_KEY_1`   | wrapped HMAC keydata (64 bytes)          |
+    /// | `keyformat`               | `ZFS_KEYFORMAT_*` (1 = `raw` is in-scope)|
+    /// | `pbkdf2iters`             | PBKDF2 iterations (0 for `raw`)          |
+    ///
+    /// The master key is recovered exactly as C `zio_crypt_key_unwrap` does:
+    /// `wrapped = master(key_len) ‖ hmac(64) ‖ mac(16)` is AES-decrypted
+    /// under the caller's **raw root key** (always 32 bytes — the AES core is
+    /// always AES-256; the cipher selects only the CCM/GCM mode and the
+    /// master-keydata length), with the AAD derived from
+    /// `(guid, crypt, version)`. C then draws a **fresh random salt** at load
+    /// (`random_get_bytes`) and uses it as the write salt; OX draws the same
+    /// here. The dataset's own `encryption` property is **synthesized** by C
+    /// (`dsl_dataset_crypt_stats`), never stored — so the CKO's presence (not
+    /// a prop) is the encryption marker.
+    ///
+    /// The import gate: only `keyformat=raw`, `pbkdf2iters==0`, and the three
+    /// parity ciphers (`aes-128-ccm` / `aes-256-ccm` / `aes-256-gcm`) are
+    /// accepted — a passphrase CKO or an unmodeled cipher refuses
+    /// (meta-rule 3: refuse, never corrupt).
+    ///
+    /// Returns `Ok(None)` when the dataset is **not** C-encrypted (no CKO in
+    /// its `dsl_dir`) — the caller then ignores `root_key`. Otherwise returns
+    /// `Ok(Some((crypt, master_key, write_salt)))` for the caller to register
+    /// with the dataset's ARC key registry (`Zfs::set_dataset_key`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `name`;
+    /// - [`Error::InvalidArgument`] — the dataset is C-encrypted but no root
+    ///   key was supplied, or the root key is mis-sized;
+    /// - [`Error::NotSupported`] — a `keyformat` other than `raw`, a nonzero
+    ///   `pbkdf2iters`, or a cipher outside the parity set;
+    /// - [`Error::Corrupt`] — a CKO field is absent / mis-sized, or the root
+    ///   key fails to verify the wrapped keydata (a bad key); the mapped ZIO
+    ///   error on a read failure.
+    pub fn c_dataset_key(
+        &self,
+        name: &str,
+        root_key: Option<&[u8]>,
+        txg: Txg,
+    ) -> OxideResult<
+        Option<(
+            crate::crypt::ZioCrypt,
+            Vec<u8>,
+            [u8; crate::crypt::ZIO_DATA_SALT_LEN],
+        )>,
+    > {
+        let ds = self.dataset_by_name(name).ok_or(Error::DatasetNotFound)?;
+        let ddobj = ds.ds.ds_dir_obj;
+        if ddobj == 0 {
+            return Ok(None);
+        }
+
+        let io = ZapIo::new(txg, self.arc(), self.exec());
+
+        // The CKO object id: the dsl_dir's `com.datto:crypto_key_obj` ZAP
+        // entry (C `DD_FIELD_CRYPTO_KEY_OBJ`, dsl_dir.c — a zapified-dnode
+        // micro ZAP in the MOS). A dsl_dir without the entry is not
+        // C-encrypted.
+        let mut dd = Zap::open(self.sb().clone(), MOS_OBJSET_ID, ddobj, &io)?;
+        let cko_obj = match dd.lookup(b"com.datto:crypto_key_obj", &io) {
+            Ok(o) if o != 0 => o,
+            Ok(_) => {
+                dd.close();
+                return Ok(None);
+            }
+            Err(Error::NotFound) => {
+                dd.close();
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        dd.close();
+
+        // The CKO is a standalone fat ZAP in the MOS (C
+        // `dsl_crypto_key_create_sync` → `zap_create(mos, DMU_OTN_ZAP_METADATA,
+        // ...)`); read its key material (C `dsl_crypto_key_open`).
+        let mut cko = Zap::open(self.sb().clone(), MOS_OBJSET_ID, cko_obj, &io)?;
+        let suite = cko.lookup(b"DSL_CRYPTO_SUITE", &io)?;
+        let guid = cko.lookup(b"DSL_CRYPTO_GUID", &io)?;
+        let version = cko.lookup(b"DSL_CRYPTO_VERSION", &io).unwrap_or(0);
+        let keyformat = cko.lookup(b"keyformat", &io)?;
+        let pbkdf2iters = cko.lookup(b"pbkdf2iters", &io).unwrap_or(0);
+        let master_data = cko.lookup_bytes(b"DSL_CRYPTO_MASTER_KEY_1", &io)?;
+        let hmac_data = cko.lookup_bytes(b"DSL_CRYPTO_HMAC_KEY_1", &io)?;
+        let iv = cko.lookup_bytes(b"DSL_CRYPTO_IV", &io)?;
+        let mac = cko.lookup_bytes(b"DSL_CRYPTO_MAC", &io)?;
+        cko.close();
+
+        // The cipher, from the CKO's suite value (C `zio_crypt_table` index).
+        let crypt = crate::crypt::ZioCrypt::from_u8(suite as u8).ok_or(Error::Corrupt)?;
+
+        // The import gate: `keyformat=raw` + the three parity ciphers.
+        const RAW: u64 = 1; // `ZFS_KEYFORMAT_RAW`.
+        if keyformat != RAW || pbkdf2iters != 0 {
+            // A `passphrase` CKO (the PBKDF2 branch of C
+            // `zio_crypt_key_unwrap`): outside OX's modeled import set.
+            return Err(Error::NotSupported);
+        }
+        if !matches!(
+            crypt,
+            crate::crypt::ZioCrypt::Aes128Ccm
+                | crate::crypt::ZioCrypt::Aes256Ccm
+                | crate::crypt::ZioCrypt::Aes256Gcm
+        ) {
+            return Err(Error::NotSupported);
+        }
+
+        // The keydata sizes (C: master = key_len, hmac = 64, iv = 12, mac = 16).
+        let klen = crypt.key_len();
+        if master_data.len() != klen
+            || hmac_data.len() != crate::crypt::SHA512_HMAC_KEYLEN
+            || iv.len() != crate::crypt::WRAPPING_IV_LEN
+            || mac.len() != crate::crypt::WRAPPING_MAC_LEN
+        {
+            return Err(Error::Corrupt);
+        }
+
+        // `wrapped` = `ciphertext(master ‖ hmac) ‖ mac` (C
+        // `zio_crypt_key_unwrap`'s cipher_iovecs), unwrapped under the raw
+        // root key. `unwrap_key` verifies the tag and returns the master key.
+        let mut wrapped = Vec::with_capacity(
+            klen + crate::crypt::SHA512_HMAC_KEYLEN + crate::crypt::WRAPPING_MAC_LEN,
+        );
+        wrapped.extend_from_slice(&master_data);
+        wrapped.extend_from_slice(&hmac_data);
+        wrapped.extend_from_slice(&mac);
+
+        let root_key = root_key.ok_or(Error::InvalidArgument)?;
+        let unwrap_res = crate::crypt::unwrap_key(root_key, &iv, crypt, version, guid, &wrapped);
+        let (master, _hmac) = unwrap_res?;
+
+        // The CKO does not persist the dataset's data-key salt — C
+        // `zio_crypt_key_unwrap` draws a fresh one at load
+        // (`random_get_bytes(zk_salt, ZIO_DATA_SALT_LEN)`) and uses it as the
+        // write salt; draw ours the same way.
+        let salt_bytes = draw_bytes(&self.entropy, crate::crypt::ZIO_DATA_SALT_LEN)?;
+        let salt: [u8; crate::crypt::ZIO_DATA_SALT_LEN] = salt_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Corrupt)?;
+
+        Ok(Some((crypt, master, salt)))
+    }
+
+    /// Register a resolved dataset encryption key on the pool's shared ARC,
+    /// keyed by the data-objset id `dsobj` (C `zio_crypt`'s keyring, the
+    /// `arc.dataset_key` the read / write transforms look up).
+    ///
+    /// This is the [`Self::c_dataset_key`] (and the OX-native `keydata`)
+    /// companion: it must run **before** the data-objset is mounted, because
+    /// the mount's own reads (the master node's ZAP, the root znode) are
+    /// encrypted blocks that decrypt against this registration.
+    pub fn register_dataset_key(
+        &self,
+        dsobj: u64,
+        crypt: crate::crypt::ZioCrypt,
+        master: Vec<u8>,
+        salt: [u8; crate::crypt::ZIO_DATA_SALT_LEN],
+    ) {
+        self.arc().set_dataset_key(dsobj, crypt, master, salt);
+    }
+
     // -- the pool's feature statistics (C `spa_feature_stats_from_disk`) ---
 
     /// The pool's `feature_stats` (C `spa_feature_stats_from_disk`, `spa.c`):

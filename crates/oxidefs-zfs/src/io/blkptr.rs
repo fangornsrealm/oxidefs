@@ -518,6 +518,104 @@ impl BlkPtr {
         ab
     }
 
+    /// The raw `blk_dva[2]` words (the third device vector). For an encrypted
+    /// block this slot is *not* an address — OpenZFS repurposes it to carry
+    /// the per-block encryption salt (`dva_word[0]`) and the low 8 bytes of
+    /// the IV (`dva_word[1]`) (`zio_crypt_encode_params_bp`). The safe view
+    /// misreads it as `asize`/`vdev`/`offset`/`gang`, but the `dva_reserved`
+    /// bits make the `from_raw` / `to_raw` round-trip byte-exact, so
+    /// reconstructing the raw words recovers the salt / IV-low exactly.
+    const fn raw_dva2(self) -> DvaRaw {
+        Self::apply_reserved(self.blk_dva[2].to_raw(), self.dva_reserved[2])
+    }
+
+    /// The per-block encryption **salt** (8 bytes) — `blk_dva[2].dva_word[0]`
+    /// (C `zio_crypt_decode_params_bp`), byte-swapped when the block was
+    /// written on the opposite endianness (`BP_SHOULD_BYTESWAP`).
+    ///
+    /// The HKDF `info` for the per-block data-key derivation
+    /// (`hkdf_sha512(master, NULL, salt, key_len)`).
+    #[must_use]
+    pub fn crypt_salt(self) -> [u8; 8] {
+        let mut salt = self.raw_dva2().word0.to_le_bytes();
+        if self.should_byteswap() {
+            salt.reverse();
+        }
+        salt
+    }
+
+    /// The per-block encryption **IV** (12 bytes) — the low 8 bytes from
+    /// `blk_dva[2].dva_word[1]` and the high 4 bytes from
+    /// `BF64_GET(blk_fill, 32, 32)` (C `zio_crypt_decode_params_bp` /
+    /// `BP_GET_IV2`), each word byte-swapped when `BP_SHOULD_BYTESWAP`.
+    #[must_use]
+    pub fn crypt_iv(self) -> [u8; 12] {
+        let raw2 = self.raw_dva2();
+        let mut lo = raw2.word1;
+        let mut hi = (self.fill >> 32) as u32;
+        if self.should_byteswap() {
+            lo = lo.swap_bytes();
+            hi = hi.swap_bytes();
+        }
+        let mut iv = [0u8; 12];
+        iv[0..8].copy_from_slice(&lo.to_le_bytes());
+        iv[8..12].copy_from_slice(&hi.to_le_bytes());
+        iv
+    }
+
+    /// The per-block encryption **MAC** (16 bytes) — `blk_cksum.zc_word[2]`
+    /// + `zc_word[3]` (C `zio_crypt_decode_mac_bp`), each word byte-swapped
+    /// when `BP_SHOULD_BYTESWAP`. (The cipher itself verifies the tag against
+    /// the buffer's trailing 16 bytes; this copy is what the checksum XORs
+    /// with and what the DNODE / objset blocks authenticate.)
+    #[must_use]
+    pub fn crypt_mac(self) -> [u8; 16] {
+        let w = self.cksum.as_words();
+        let mut mac_lo = w[2];
+        let mut mac_hi = w[3];
+        if self.should_byteswap() {
+            mac_lo = mac_lo.swap_bytes();
+            mac_hi = mac_hi.swap_bytes();
+        }
+        let mut mac = [0u8; 16];
+        mac[0..8].copy_from_slice(&mac_lo.to_le_bytes());
+        mac[8..16].copy_from_slice(&mac_hi.to_le_bytes());
+        mac
+    }
+
+    /// Store the per-block encryption **salt / IV / MAC** in the blkptr
+    /// (`zio_crypt_encode_params_bp` + `zio_crypt_encode_mac_bp`): salt →
+    /// `blk_dva[2].dva_word[0]`, IV-low → `dva_word[1]`, IV-high →
+    /// `BF64_GET(blk_fill, 32, 32)`, MAC → `blk_cksum.zc_word[2..4]` — each
+    /// byte-swapped when the block's byte order requires it. The write path
+    /// calls this *after* deriving the key and encrypting, so the blkptr
+    /// persists the exact parameters the reader needs to reconstruct them.
+    pub fn set_crypt_params(&mut self, salt: [u8; 8], iv: [u8; 12], mac: [u8; 16]) {
+        let mut salt_val = u64::from_le_bytes(salt);
+        let mut iv_lo = u64::from_le_bytes(iv[0..8].try_into().unwrap());
+        let mut iv_hi = u32::from_le_bytes(iv[8..12].try_into().unwrap());
+        let mut mac_lo = u64::from_le_bytes(mac[0..8].try_into().unwrap());
+        let mut mac_hi = u64::from_le_bytes(mac[8..16].try_into().unwrap());
+        if self.should_byteswap() {
+            salt_val = salt_val.swap_bytes();
+            iv_lo = iv_lo.swap_bytes();
+            iv_hi = iv_hi.swap_bytes();
+            mac_lo = mac_lo.swap_bytes();
+            mac_hi = mac_hi.swap_bytes();
+        }
+        let raw2 = DvaRaw {
+            word0: salt_val,
+            word1: iv_lo,
+        };
+        self.blk_dva[2] = Dva::from_raw(raw2);
+        self.dva_reserved[2] = Self::dva_reserved_bits(raw2);
+        self.fill = (self.fill & 0xFFFF_FFFF) | ((iv_hi as u64) << 32);
+        let mut w = self.cksum.as_words();
+        w[2] = mac_lo;
+        w[3] = mac_hi;
+        self.cksum = ZioCksum::from_words(w);
+    }
+
     // -- decode / encode ------------------------------------------------
 
     /// Decode from the raw C form.
