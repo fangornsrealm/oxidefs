@@ -110,7 +110,27 @@
   `scrub_busy_text_matches_c`) are CLOSED 2026-11-15; accepted-class
   notes (in-memory scan state, the `-s`=status-vs-C-`-s`=stop
   flag-convention, the Klaras `-e`/`-C`/`-S`/`-E` flags); only the
-  L1/L2/L3 live-C byte bars remain open (Wedge discipline).**
+  L1/L2/L3 live-C byte bars remain open (Wedge discipline).** O16:
+  zvol — the volume data surface (the `Volume` create/open/read/write,
+  the whole-`volsize` reservation) was already implemented + L4-pinned;
+  the genuine CLI gaps (the pool-aware default `volblocksize` — C
+  `default_volblocksize` over `spa_max_alloc`, the 16 KiB floor, **no
+  clamp** — was OX-legacy 128 KiB; the create-time synthetic
+  `refreservation` was never set on the CLI path; a `set volsize` did
+  not track the synthetic resv nor roll back on ENOSPC; the ENOSPC
+  wordings were non-C) are closed in
+  `zvol::zvol_default_volblocksize` / `Spa::max_alloc` / `create.rs`
+  (both branches, all-or-nothing) + `set.rs` (the
+  `zfs_add_synthetic_resv` tracking + ENOSPC rollback) + the
+  `NoSpaceLeft`→`out of space` `error_message` arm, and the decision
+  table (`tests/parity/ops/o16_zvol.md`) + the 5 new CLI L4 pins
+  (`create_volume_sizing_and_refresv`, `set_volsize_gates`,
+  `set_volsize_grow_shrink_roundtrip`, `create_volume_enospc`,
+  `set_volsize_enospc`) are CLOSED 2026-11-16; accepted-class notes
+  (the identity `volsize_from_vdevs` RAID-Z/dRAID scaling, `ncopies ==
+  1`, the `-s` noreserve flag, the block-device surface, the
+  single-object on-disk model); only the L1/L2/L3 live-C byte bars
+  remain open (Wedge discipline).**
   Feature + tunable inventories
   (§5/§6):
   standard feature ZAPs match **including the vendor entries**
@@ -273,7 +293,21 @@
   `scrub_busy_text_matches_c`) are CLOSED 2026-11-15; accepted-class
   notes (in-memory scan state, the flag-convention `-s`=status vs C
   `-s`=stop, the Klaras `-e`/`-C`/`-S`/`-E` flags); L1/L2/L3 live-C bars
-  open.**
+  open.** O16: the volume data surface (the `Volume` create/open/read/write
+  + the whole-`volsize` reservation) was already implemented + L4-pinned;
+  the genuine CLI gaps (the pool-aware default `volblocksize` — C
+  `default_volblocksize` over `spa_max_alloc`, 16 KiB floor, **no clamp** —
+  was OX-legacy 128 KiB; the create-time synthetic `refreservation` was never
+  set on the CLI path; a `set volsize` did not track the synthetic resv nor
+  roll back on ENOSPC; the ENOSPC wordings were non-C) are closed in
+  `zvol::zvol_default_volblocksize` / `Spa::max_alloc` / `create.rs` +
+  `set.rs` + the `NoSpaceLeft`→`out of space` `error_message` arm
+  (2026-11-16, §4 O16); the decision table
+  (`tests/parity/ops/o16_zvol.md`) + the 5 new CLI L4 pins
+  (`commands/ofs/tests/volumes.rs`) are CLOSED 2026-11-16; accepted-class
+  notes (the identity `volsize_from_vdevs` RAID-Z/dRAID scaling,
+  `ncopies == 1`, the `-s` noreserve flag, the block-device surface, the
+  single-object on-disk model); L1/L2/L3 live-C bars open.**
   - **D6 (meta-dnode level growth / object count) + D7 (SPACE_MAP /
     metaslab_array) = ALLOCATION-DEPENDENT, not structural gaps** (see
     `99.06_D6_D7_allocation_dependent.md`). The 7 residual DELTAs reduce to
@@ -1139,6 +1173,26 @@ remain (Wedge discipline). The prior "still missing" gap is closed:
   bars remain open (Wedge discipline — a supervised C session is
   required).
 - **O16 zvol** — `zvol.c`/`zvol_vnops.c`; Rust `zvol.rs`. L0 → L4 → L2/L3.
+  **CLOSED 2026-11-16 at L4 (logic):** the volume data surface (the `Volume`
+  create/open/read/write, the whole-`volsize` reservation, hole-reads-as-zeros,
+  the bounds) was already implemented + L4-pinned
+  (`crates/oxidefs-zfs/src/zvol/mod.rs` +
+  `crates/oxidefs-zfs/src/dsl/pool/tests/volumes.rs`); the genuine CLI gaps —
+  the pool-aware default `volblocksize` (C `default_volblocksize` over
+  `spa_max_alloc`, the 16 KiB floor, **no clamp**) was OX-legacy 128 KiB, the
+  create-time synthetic `refreservation` was never set on the CLI path, a
+  `set volsize` did not track the synthetic resv (C `zfs_add_synthetic_resv`)
+  nor roll back on ENOSPC (C `added_resv && errno == ENOSPC`), and the ENOSPC
+  wordings were non-C — are closed in `zvol::zvol_default_volblocksize` /
+  `Spa::max_alloc` / `create.rs` (both branches, all-or-nothing rollback) +
+  `set.rs` (the synthetic-resv tracking + ENOSPC rollback) + the
+  `NoSpaceLeft`→`out of space` `error_message` arm (refuse-never-corrupt, each
+  L4-pinned); the decision table is `tests/parity/ops/o16_zvol.md` + the 5 new
+  CLI L4 pins (`commands/ofs/tests/volumes.rs`); accepted-class notes (the
+  identity `volsize_from_vdevs` RAID-Z/dRAID scaling, `ncopies == 1`, the
+  `-s` noreserve flag, the block-device surface, the single-object on-disk
+  model); only the L1/L2/L3 live-C byte bars remain open (Wedge discipline —
+  a supervised C session is required).
 
 ## 5. Feature inventory (2.4.4) — complete in Phase 1
 
@@ -1200,7 +1254,13 @@ Rows: `ashift` (file-vdev default + explicit 12/16), `metaslab_shift`
   `zfs get -p all`, `zpool get -p all`, C `zdb` with no invariant/mismatch
   lines, `zfs create`/`destroy` ×3, `zpool upgrade` + per-feature, dmesg
   clean, hangmap empty (or every entry explained).
-- **Phase 4 — deferred:** O13–O16.
+- **Phase 4 — deferred:** O13–O16. **CLOSED at L4 (logic):** O13 + O14 +
+  O15 (2026-11-15) + O16 (2026-11-16) — each at L4 with its decision table
+  (`tests/parity/ops/o13_snapshots_clones.md` /
+  `tests/parity/ops/o14_send_receive.md` /
+  `tests/parity/ops/o15_scrub_scan.md` /
+  `tests/parity/ops/o16_zvol.md`) + L4 pins; only the L1/L2/L3 live-C byte
+  bars remain open (Wedge discipline — a supervised C session is required).
 
 ## 9. First actions
 

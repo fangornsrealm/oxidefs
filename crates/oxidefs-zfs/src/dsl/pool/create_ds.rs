@@ -431,6 +431,14 @@ impl DslPool {
             return Err(Error::NoSpaceLeft);
         }
 
+        // K2a Step 2: the C-importable layout wires the volume into the
+        // parent dir's child map — the C `zvol_create` object set (a dir +
+        // dataset + the volume data object + the ZAPs + deadlist), not the
+        // OLD name-ZAP + block-0 record (see `create_volume_new`).
+        if self.layout == DslLayout::New {
+            return self.create_volume_new(&full_name, volsize, volblocksize, txg);
+        }
+
         let dsobj = self.mos_next_object();
         let volobj = dsobj + 1; // object ids are unique and never reused
 
@@ -485,6 +493,370 @@ impl DslPool {
         // and the creation overhead on the direct parent.
         self.charge_creation(parent_dsobj, volsize, txg)?;
         Ok(dsobj)
+    }
+
+    /// Create a volume dataset in the C-importable (NEW) dir-tree layout —
+    /// the C `zvol_create` object set (zvol.c's `zvol_create_cb` +
+    /// `dsl_dataset_create`): the usual dataset object set (a dir +
+    /// dataset + child map + props ZAP + snap-name ZAP + deadlist + seed
+    /// bpobj) **plus the volume data object** — the dnode with
+    /// `dblksz == volblocksize`, `DMU_OT_ZVOL`, and the 16-byte bonus
+    /// `{volsize, volblocksize}`.
+    ///
+    /// The volume data object is allocated **immediately after** the
+    /// dataset object (`vol_obj = dsobj + 1`, the C two-object layout the
+    /// OLD path and the `zvol` unit pins assert). A re-open restores the
+    /// link from the `volsize` / `volblocksize` props records (the re-open
+    /// marker — see `super::import::walk_new_dir`), so the volume is
+    /// durable across close/open on this layout.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the parent does not;
+    /// - the mapped ZIO error on a write failure.
+    pub(super) fn create_volume_new(
+        &mut self,
+        full_name: &str,
+        volsize: u64,
+        volblocksize: u64,
+        txg: Txg,
+    ) -> OxideResult<u64> {
+        let (parent_name, segment) = full_name
+            .rsplit_once('/')
+            .expect("a joined name always has a slash");
+        let segment = segment.to_string();
+        // The parent's dir + child map + dsobj, captured before the `&mut
+        // self` I/O below (NLL: don't hold the `datasets` borrow across the
+        // open→close).
+        let (parent_dsobj, parent_dir, parent_childmap) = {
+            let parent = self
+                .datasets
+                .values()
+                .find(|d| d.name == parent_name)
+                .ok_or(Error::DatasetNotFound)?;
+            (
+                parent.dsobj,
+                parent.ds.ds_dir_obj,
+                parent.dd.dd_child_dir_zapobj,
+            )
+        };
+        if parent_dir == 0 || parent_childmap == 0 {
+            return Err(Error::DatasetNotFound);
+        }
+        // Every non-origin dataset is a clone of the origin snap (the C
+        // `dsl_dataset.c:774` invariant) — the same `$ORIGIN` bookkeeping as
+        // `create_dataset_new`.
+        let origin_snap = self
+            .dataset(self.root_dsobj)
+            .map(|d| d.ds.ds_prev_snap_obj)
+            .unwrap_or(0);
+        let origin_creation_txg = self
+            .dataset(origin_snap)
+            .map(|d| d.ds.ds_creation_txg)
+            .unwrap_or(0);
+        let guid = self.next_guid();
+        let fsid = draw_fsid(&self.entropy, guid);
+
+        // Claim eight object ids and lay them down: dir, dataset, **volume
+        // data object** (= `dsobj + 1`), child map, props, snap-name map,
+        // deadlist, seed bpobj (child before parent, crash-consistent).
+        let (dir, dsobj, volobj, childmap, props, snapmap, deadlist, dl_bpobj) = {
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let dir = mos.next_object();
+            let dsobj = mos.next_object();
+            let volobj = mos.next_object();
+            let childmap = mos.next_object();
+            let props = mos.next_object();
+            let snapmap = mos.next_object();
+            let deadlist = mos.next_object();
+            // The deadlist's seed bpobj (C `dsl_deadlist_add_key`'s value —
+            // a fresh empty bpobj, the pool does not claim the
+            // `empty_bpobj` feature).
+            let dl_bpobj = mos.next_object();
+
+            // The dir (type 12, 256-byte bonus) — the same record shape as
+            // `create_dataset_new`.
+            mos.create_object(
+                dir,
+                MOS_BLOCKSIZE,
+                ot::DSL_DIR,
+                ot::DSL_DIR,
+                &dsl_dir_bonus(
+                    self.creation_clock, // `dd_creation_time` — C dsl_dir.c:974
+                    dsobj,
+                    parent_dir,
+                    childmap,
+                    props,
+                    DD_FLAG_USED_BREAKDOWN,
+                    origin_snap, // `dd_origin_obj` — a clone of the origin snap (D5)
+                    0,
+                ),
+                txg,
+                &self.exec,
+            )?;
+            // The volume data object (C `zvol_create`: `dblksz ==
+            // volblocksize`, `DMU_OT_ZVOL`, the 16-byte bonus `{volsize,
+            // volblocksize}` — FINDINGS D2).
+            mos.create_object(
+                volobj,
+                volblocksize,
+                ot::ZVOL,
+                ot::UINT64_OTHER,
+                &zvol_bonus(volsize, volblocksize),
+                txg,
+                &self.exec,
+            )?;
+            // The empty ZAPs: child map (type 13), props (type 15), snap-name
+            // map (type 14) — each with a real ZAP type + a micro block 0.
+            for (zobj, ztype) in [
+                (childmap, ot::DSL_DIR_CHILD_MAP),
+                (props, ot::DSL_PROPS),
+                (snapmap, ot::DSL_DS_SNAP_MAP),
+            ] {
+                mos.create_object(zobj, MOS_BLOCKSIZE, ztype, ot::NONE, &[], txg, &self.exec)?;
+                mos.write(
+                    zobj,
+                    0,
+                    zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
+                    txg,
+                    &self.arc,
+                    &self.exec,
+                )?;
+            }
+            // The deadlist (type 50) + the seed bpobj (type 5) — the C
+            // `dsl_deadlist_alloc` shapes (see `create_dataset_new`).
+            mos.create_object(
+                deadlist,
+                MOS_BLOCKSIZE,
+                ot::DEADLIST,
+                ot::DEADLIST_HDR,
+                &[0u8; DEADLIST_BONUS_LEN],
+                txg,
+                &self.exec,
+            )?;
+            mos.write(
+                deadlist,
+                0,
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
+                txg,
+                &self.arc,
+                &self.exec,
+            )?;
+            mos.create_object(
+                dl_bpobj,
+                MOS_BLOCKSIZE,
+                ot::BPOBJ,
+                ot::BPOBJ_HDR,
+                &[0u8; FREE_BPOBJ_BONUS_LEN],
+                txg,
+                &self.exec,
+            )?;
+            // The dataset (type 16, 320-byte bonus): a clone of the origin
+            // snap, `DS_FLAG_UNIQUE_ACCURATE`.
+            mos.create_object(
+                dsobj,
+                MOS_BLOCKSIZE,
+                ot::DSL_DATASET,
+                ot::DSL_DATASET,
+                &dsl_dataset_bonus(
+                    dir,
+                    origin_snap,
+                    origin_creation_txg,
+                    0,
+                    0,
+                    snapmap,
+                    0,
+                    txg.to_u64(),
+                    self.creation_clock, // ds_creation_time (O4 D2)
+                    deadlist,
+                    fsid,
+                    guid,
+                    DS_FLAG_UNIQUE_ACCURATE,
+                ),
+                txg,
+                &self.exec,
+            )?;
+            self.sb = mos.close();
+            (
+                dir, dsobj, volobj, childmap, props, snapmap, deadlist, dl_bpobj,
+            )
+        };
+
+        // Wire the segment into the parent dir's child map (the commit
+        // point; C `zap_update` on the parent's `dd_child_dir_zapobj`).
+        self.with_zap(txg, parent_childmap, |zap, io| {
+            zap.update(segment.as_bytes(), dir, io)
+        })?;
+        // Seed the deadlist ZAP with the C `dsl_deadlist_add_key` entry —
+        // `mintxg 0 -> empty bpobj`, the entry before the birth C's
+        // `dsl_deadlist_insert` needs.
+        self.with_zap(txg, deadlist, |zap, io| {
+            zap.update(&deadlist_key(0), dl_bpobj, io)
+        })?;
+
+        // D5 (O10): the clone bookkeeping (the same `$ORIGIN` ZAPs as
+        // `create_dataset_new`).
+        if origin_snap != 0
+            && self.datasets.contains_key(&origin_snap)
+            && self.clone_bookkeeping_is_d5(origin_snap)
+        {
+            let (next_clones_zap, clones_zap) =
+                self.ensure_clone_bookkeeping_zaps(origin_snap, txg)?;
+            self.with_zap(txg, next_clones_zap, |zap, io| {
+                zap.update(&zap_map_key(dsobj), dsobj, io)
+            })?;
+            self.with_zap(txg, clones_zap, |zap, io| {
+                zap.update(&zap_map_key(dsobj), dsobj, io)
+            })?;
+            self.datasets
+                .get_mut(&origin_snap)
+                .expect("checked above")
+                .ds
+                .ds_num_children += 1;
+            self.write_dataset(origin_snap, txg)?;
+        }
+
+        // The in-memory map (C `dp_map`), mirroring the on-disk records.
+        // The `vol_obj` link is the C two-object layout: the volume data
+        // object immediately after the dataset object.
+        let mut ds = DslDataset::new(dsobj, full_name.to_string(), self.creation_clock, txg, guid);
+        ds.ds = DslDatasetPhys {
+            ds_dir_obj: dir,
+            ds_prev_snap_obj: origin_snap,
+            ds_prev_snap_txg: origin_creation_txg,
+            ds_snapnames_zapobj: snapmap,
+            ds_creation_time: self.creation_clock, // O4 D2
+            ds_creation_txg: txg.to_u64(),
+            ds_deadlist_obj: deadlist,
+            ds_fsid_guid: fsid, // O4 D3
+            ds_guid: guid,
+            ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ..DslDatasetPhys::zeroed()
+        };
+        ds.dd = DslDirPhys {
+            dd_head_dataset_obj: dsobj,
+            dd_parent_obj: parent_dir,
+            dd_child_dir_zapobj: childmap,
+            dd_props_zapobj: props,
+            dd_flags: DD_FLAG_USED_BREAKDOWN,
+            dd_origin_obj: origin_snap, // D5 (O10): a clone of the origin snap
+            ..DslDirPhys::zeroed()
+        };
+        // The volume's props (C `zvol_create` sets `volsize` /
+        // `volblocksize` / `mountpoint=none`): the props records are also
+        // the re-open's volume marker — `walk_new_dir` restores `vol_obj`
+        // from their presence.
+        ds.props
+            .set("mountpoint", DslPropValue::Str("none".to_string()))?;
+        ds.props.set("volsize", DslPropValue::Int(volsize))?;
+        ds.props
+            .set("volblocksize", DslPropValue::Int(volblocksize))?;
+        ds.vol_obj = volobj;
+        self.datasets.insert(dsobj, ds);
+        self.mos_dirty = true;
+
+        // C counts the volume's whole `volsize` on the dataset's own dir
+        // (used == volsize from birth) and in the parent's `usedchild` (the
+        // up-front reservation) — the same two charges as the OLD path.
+        self.diduse_space(dsobj, volsize);
+        self.charge_creation(parent_dsobj, volsize, txg)?;
+        // The props ZAP half (NEW layout; `write_prop_zap` is an OLD-layout
+        // no-op, where the props live in the dataset's block 0) and the
+        // dir record (the `diduse_space` rollup) — the record is the
+        // C-visible bonus, the props ZAP the C property store.
+        for (name, value) in [
+            ("mountpoint", DslPropValue::Str("none".to_string())),
+            ("volsize", DslPropValue::Int(volsize)),
+            ("volblocksize", DslPropValue::Int(volblocksize)),
+        ] {
+            self.write_prop_zap(dsobj, name, PropZapSource::Local, Some(value), txg)?;
+        }
+        self.write_dataset(dsobj, txg)?;
+        Ok(dsobj)
+    }
+
+    /// Set a volume's `volsize` (C `zfs set volsize=<size>` →
+    /// `zvol_set_volsize`, the C `zvol_check_volsize` gates mirrored here
+    /// as defense-in-depth): a volume dataset only (a filesystem is
+    /// [`Error::InvalidArgument`]), non-zero, a multiple of the volume's
+    /// `volblocksize`. The delta is accounted exactly as the create / destroy
+    /// paths charge it: the dataset's own dir (`DD_USED_HEAD`, the C
+    /// `dsl_dataset_diduse_space` / `unduse_space` slots) plus the parent
+    /// chain's `usedchild` (`DD_USED_CHILD`, the inverse of the
+    /// `volsize` half of [`Self::charge_creation`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - [`Error::InvalidArgument`] — the dataset is not a volume, the
+    ///   value is zero, or not a multiple of `volblocksize`;
+    /// - [`Error::NoSpaceLeft`] — a grow past the pool's available space
+    ///   (C `size is greater than available space`).
+    pub fn set_volsize(&mut self, dsobj: u64, new_volsize: u64, txg: Txg) -> OxideResult<()> {
+        self.check_mutate_gate()?;
+        let (is_volume, old, volblocksize, parent_dsobj) = {
+            let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
+            let old = ds.props.get_integer("volsize")?;
+            let volblocksize = ds.props.get_integer("volblocksize")?;
+            let parent_dsobj = self.parent_dataset_of(ds).map(|p| p.dsobj);
+            (ds.vol_obj != 0, old, volblocksize, parent_dsobj)
+        };
+        // C `zvol_check_volsize` (zero + multiple) + the type gate — the CLI
+        // carries the C wording (`does not apply to datasets of this type`
+        // for a filesystem, `must be a multiple of volume block size`
+        // / `cannot be zero` for the value gates).
+        if !is_volume || old == 0 || volblocksize == 0 || new_volsize == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        if new_volsize % volblocksize != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        if new_volsize == old {
+            return Ok(());
+        }
+        let delta = i128::from(new_volsize) - i128::from(old);
+        // A grow only needs the delta to fit: the old reservation is still
+        // charged, so the pool check is on the difference (C
+        // `size is greater than available space`).
+        if delta > 0 && delta > i128::from(self.space_available()) {
+            return Err(Error::NoSpaceLeft);
+        }
+        if delta > 0 {
+            self.diduse_space(dsobj, delta as u64);
+        } else {
+            // The inverse of the create-time `diduse_space` (the C
+            // `dmu_free_long_range` truncation's space half — the data
+            // blocks past the new size stay on disk but are unreachable
+            // through `Volume::read` / `write`'s bounds).
+            let shrink = (-delta) as u64;
+            self.unduse_block(dsobj, shrink, shrink, false);
+        }
+        if let Some(parent) = parent_dsobj {
+            self.dir_diduse_space(
+                parent,
+                DD_USED_CHILD,
+                delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            );
+        }
+        self.dataset_mut(dsobj)
+            .expect("checked above")
+            .props
+            .set("volsize", DslPropValue::Int(new_volsize))?;
+        // The C `dsl_prop_set_sync` halves (NEW layout: the props ZAP value
+        // record; both layouts: the dataset record), then the rolled-up
+        // ancestor dirs — the `prop_set_reservation` persistence order.
+        self.write_prop_zap(
+            dsobj,
+            "volsize",
+            PropZapSource::Local,
+            Some(DslPropValue::Int(new_volsize)),
+            txg,
+        )?;
+        self.write_dataset(dsobj, txg)?;
+        for obj in self.dataset_chain(dsobj).iter().skip(1) {
+            self.write_dataset(*obj, txg)?;
+        }
+        Ok(())
     }
 
     /// Resolve a caller name to its full form (C `zfs_dataset_*`'s name

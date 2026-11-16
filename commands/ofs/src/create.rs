@@ -14,7 +14,10 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_CREATE};
 use crate::common::{
     dispatch_via_fuse, engine_mode, parse_volume_size, validate_dataset_name, CommandDescriptor,
 };
-use oxidefs_server::engine::{from_hex, ZioCrypt, WRAPPING_KEY_LEN, ZIO_CRYPT_ON_VALUE};
+use oxidefs_server::engine::{
+    from_hex, zvol_default_volblocksize, zvol_volsize_to_reservation, ZioCrypt, WRAPPING_KEY_LEN,
+    ZIO_CRYPT_ON_VALUE,
+};
 
 /// Resolve the `encryption=<cipher>` create property to its cipher + the
 /// raw root key. C `zfs create -o encryption=on` resolves to the pool
@@ -50,6 +53,19 @@ fn encryption_root_key(name: &str, cipher_name: &str) -> Result<(ZioCrypt, Vec<u
         );
     }
     Ok((cipher, key))
+}
+
+/// C `zfs create -V`'s sizing (cmd/zfs/zfs_main.c:987-1057 + 1238-1247):
+/// `volblocksize` is the pool-aware default — C `default_volblocksize` over
+/// the pool's `spa_max_alloc` (`ZVOL_DEFAULT_BLOCKSIZE` = 16 KiB floor,
+/// doubled while `2 * tgt <= max_alloc`, **never** clamped to the request
+/// size) — and `size` is rounded **up** to a multiple of `volblocksize`
+/// (C `P2ROUNDUP_TYPED`). A sub-default request (e.g. `4k` on a 4K-sector
+/// pool) therefore still creates a 16 KiB volume, exactly as C.
+fn volume_size_and_blocksize(size: u64, max_alloc: u64) -> (u64, u64) {
+    let volblocksize = zvol_default_volblocksize(max_alloc);
+    let size = size.div_ceil(volblocksize) * volblocksize;
+    (size, volblocksize)
 }
 
 /// Arguments for the `ofs create` command handler.
@@ -154,7 +170,36 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            let res = if let Some(cipher_name) = &encryption {
+            let res = if volume {
+                // C `zfs create -V -s <size>` (cmd/zfs/zfs_main.c:987-1272):
+                // the volume is routed through the `zvol` object set (never a
+                // plain filesystem) — C `default_volblocksize` over the pool's
+                // `spa_max_alloc` (pool-aware, **no** clamp to the request
+                // size), C's round-up to a multiple of it, and the synthetic
+                // `refreservation` = `zvol_volsize_to_reservation` (C
+                // zfs_main.c:1250-1272). All-or-nothing: a `refreservation`
+                // that doesn't fit fails the whole create (C
+                // `dsl_dataset_set_refreservation_check` ENOSPC) — roll back
+                // the volume, leaving nothing, and report the C ENOSPC.
+                let max_alloc = pool.spa.max_alloc();
+                let (size, volblocksize) = volume_size_and_blocksize(
+                    size_bytes.expect("--volume requires --size (validated above)"),
+                    max_alloc,
+                );
+                let resv = zvol_volsize_to_reservation(size, volblocksize, 1);
+                let rt = &oxidefs_server::spa_engine::RealTime;
+                match pool.spa.create_volume(rel, size, volblocksize, rt) {
+                    Ok(_) => match pool.spa.set_refreservation(rel, resv, rt) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            let _ = pool.spa.destroy_dataset(rel, true, false);
+                            let _ = pool.sync();
+                            Err(e)
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
+            } else if let Some(cipher_name) = &encryption {
                 let (cipher, key) = encryption_root_key(name, cipher_name)?;
                 pool.spa.create_dataset_crypt(
                     rel,
@@ -204,14 +249,26 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
         // is kept for the error wording.
         let rel = name.strip_prefix(&format!("{pool_name}/")).unwrap_or(name);
         let res = if volume {
-            let size = size_bytes.expect("--volume requires --size (validated above)");
-            // C ZFS: `volblocksize` is a power of two ≤ `volsize` (default 4 KiB).
-            let mut volblocksize = oxidefs_server::engine::Pool::default_volblocksize();
-            while volblocksize > size {
-                volblocksize >>= 1;
+            // C `zfs create -V -s <size>` (cmd/zfs/zfs_main.c:987-1272): the
+            // pool's `spa_max_alloc` default `volblocksize` (the engine's
+            // vdev is a C file vdev — `SPA_MINBLOCKSHIFT` = 512B sectors,
+            // `vdev_file.c:53` → `max_alloc` 512), C's round-up, and the
+            // synthetic `refreservation`. All-or-nothing as the SPA branch.
+            let (size, volblocksize) = volume_size_and_blocksize(
+                size_bytes.expect("--volume requires --size (validated above)"),
+                512, // C file-vdev `max_alloc` (512B sectors)
+            );
+            let resv = zvol_volsize_to_reservation(size, volblocksize, 1);
+            match pool.create_volume(rel, size, volblocksize, Txg::MINIMUM) {
+                Ok(_) => match pool.set_refreservation(rel, resv, Txg::MINIMUM) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = pool.destroy_dataset(rel, Txg::MINIMUM, true, false);
+                        Err(e)
+                    }
+                },
+                Err(e) => Err(e),
             }
-            pool.create_volume(rel, size, volblocksize, Txg::MINIMUM)
-                .map(|_| ())
         } else {
             pool.create_dataset(rel, Txg::MINIMUM)
         };

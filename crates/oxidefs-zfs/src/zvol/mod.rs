@@ -16,8 +16,11 @@
 //! - **[`Volume`]** — an opened volume: [`Volume::create`] /
 //!   [`Volume::open`] / [`Volume::read`] / [`Volume::write`] plus the
 //!   `volsize` / `volblocksize` / `dsobj` / `volobj` / `used` accessors.
-//! - **[`ZVOL_DEFAULT_VOLBLOCKSIZE`]** — the C default `volblocksize`
-//!   (128 KiB).
+//! - **[`zvol_default_volblocksize`]** / **[`zvol_volsize_to_reservation`]**
+//!   — the C `zfs create -V` sizing (the pool-default `volblocksize`
+//!   and the create-time `refreservation`).
+//! - **[`ZVOL_DEFAULT_VOLBLOCKSIZE`]** — OX's legacy engine default
+//!   `volblocksize` (128 KiB; **not** the C default — see the constant).
 //!
 //! ## no_std
 //!
@@ -31,8 +34,92 @@ use oxidefs_core::{Error, OxideResult, Txg};
 use crate::dmu::objset::Objset;
 use crate::dsl::{DslPool, MOS_OBJSET_ID};
 
-/// The C default volume block size (`ZVOL_DEFAULT_VOLBLOCKSIZE`, 128 KiB).
+/// OX's legacy engine `volblocksize` default (128 KiB), kept for the
+/// engine tests that pass it explicitly.
+///
+/// **Not the C default.** C `zfs create -V`'s default `volblocksize` is
+/// pool-dependent — [`zvol_default_volblocksize`] over the pool's
+/// `spa_max_alloc` (C `default_volblocksize`, cmd/zfs/zfs_main.c:987-1057:
+/// the `ZVOL_DEFAULT_BLOCKSIZE` = 16 KiB floor, include/sys/fs/zfs.h:1437,
+/// doubled while `2 * tgt <= max_alloc`, **never** clamped to the request
+/// size). On every OX-constructible pool (file / disk / mirror / RAID-Z
+/// tops, ashift ≤ 15) that floor is **16 KiB**.
 pub const ZVOL_DEFAULT_VOLBLOCKSIZE: u64 = 128 * 1024;
+
+/// The C `zfs create -V`'s default `volblocksize` for a pool (C
+/// `default_volblocksize`, cmd/zfs/zfs_main.c:1024-1025):
+///
+/// ```c
+/// uint64_t tgt_volblocksize = ZVOL_DEFAULT_BLOCKSIZE; /* 16384 */
+/// while (tgt_volblocksize * 2 <= asize) /* asize = ZPOOL_CONFIG_MAX_ALLOC */
+///		tgt_volblocksize *= 2;
+/// ```
+///
+/// where `asize` is the pool's `spa_max_alloc` — the max over its top
+/// vdevs of `vdev_get_min_alloc` (C `vdev_spa_set_alloc`, module/zfs/
+/// vdev.c:1593/2422): `1 << ashift` for every top kind OX builds (file /
+/// disk / mirror / RAID-Z all carry `vdev_op_min_alloc == NULL` in the
+/// 2.4.4 ops tables — vdev_raidz.c:5489; only dRAID overrides, and OX
+/// refuses dRAID). The request `size` is deliberately **not** an input:
+/// C never clamps the block size to the size, and a sub-default request
+/// (e.g. `4k` on a 4K pool) creates a 16 KiB volume.
+///
+/// `max_alloc` is the `1 << ashift` of the pool's largest top (pass the
+/// max over tops, per C's `spa_max_alloc`).
+#[must_use]
+pub fn zvol_default_volblocksize(max_alloc: u64) -> u64 {
+    let mut tgt: u64 = 16384; // ZVOL_DEFAULT_BLOCKSIZE (include/sys/fs/zfs.h:1437)
+    loop {
+        let doubled = tgt.saturating_mul(2);
+        // Stop on the C `tgt * 2 <= max_alloc` test, or when doubling no
+        // longer grows (saturation) — a pathological `max_alloc` must not
+        // panic or spin.
+        if doubled == tgt || doubled > max_alloc {
+            break;
+        }
+        tgt = doubled;
+    }
+    tgt
+}
+
+/// The C `zvol_volsize_to_reservation` (lib/libzfs/libzfs_dataset.c:
+/// 5590-5631) over the identity `volsize_from_vdevs` path (C
+/// libzfs_dataset.c:5572 — the non-RAID-Z / non-dRAID tops):
+/// `ncopies` copies of the volume data plus the dnode tree's metadata
+/// blocks (7 L0-L6 dnodes, `DNODES_PER_LEVEL` = `1 << (17-7)` = 1024 per
+/// indirect level — dnode.h:118, `SPA_DVAS_PER_BP` = 3 — spa.h:361, each
+/// dnode sized at `1 << DN_MAX_INDBLKSHIFT` = 128 KiB — dnode.h:71).
+///
+/// `ncopies` is the dataset's `copies` (C defaults to 1; the C
+/// create-time and `set volsize`-time recomputes both pass a props list
+/// without `copies`, so they compute with `ncopies == 1`).
+///
+/// The C `volsize_from_vdevs` RAID-Z / dRAID scaling
+/// (libzfs_dataset.c:5457-5570) is a documented delta: OX's RAID-Z pools
+/// take the identity size.
+#[must_use]
+pub fn zvol_volsize_to_reservation(volsize: u64, volblocksize: u64, ncopies: u64) -> u64 {
+    // C: `nblocks = volsize / volblocksize`.
+    let mut nblocks = volsize / volblocksize;
+    // C: `volsize = volsize_from_vdevs(zph, nblocks, volblocksize)` — the
+    // identity `nblocks * blksize` for non-RAID-Z / dRAID tops.
+    let mut volsize = nblocks * volblocksize;
+    // C: start with the metadnode L0-L6, then the indirect levels.
+    const DNODES_PER_LEVEL: u64 = 1 << 10; // 1 << (DN_MAX_INDBLKSHIFT - 7), dnode.h:118
+    let mut numdb: u64 = 7;
+    while nblocks > 1 {
+        nblocks += DNODES_PER_LEVEL - 1;
+        nblocks /= DNODES_PER_LEVEL;
+        numdb += nblocks;
+    }
+    // C: `numdb *= MIN(SPA_DVAS_PER_BP, ncopies + 1)` (spa.h:361).
+    numdb *= 3.min(ncopies + 1);
+    // C: `volsize *= ncopies`.
+    volsize *= ncopies;
+    // C: `numdb *= 1ULL << DN_MAX_INDBLKSHIFT` (dnode.h:71).
+    numdb = numdb << 17;
+    volsize + numdb
+}
 
 /// One opened volume (C `zvol` + a `dsl_dataset` of type `volume`).
 ///
@@ -272,6 +359,70 @@ impl Volume {
 mod tests {
     use super::*;
     use crate::arc::ArcCache;
+
+    // -- C `zfs create -V` sizing (the pure-function pins) -----------------
+
+    #[test]
+    fn default_volblocksize_follows_c_spa_max_alloc() {
+        // C `default_volblocksize`'s target loop (zfs_main.c:1024-1025):
+        // `tgt = 16384; while (tgt * 2 <= asize) tgt *= 2`.
+        assert_eq!(zvol_default_volblocksize(512), 16384, "512B-sector top");
+        assert_eq!(zvol_default_volblocksize(4096), 16384, "4K-sector top");
+        assert_eq!(zvol_default_volblocksize(8192), 16384);
+        assert_eq!(
+            zvol_default_volblocksize(16384),
+            16384,
+            "tgt*2 > asize stops"
+        );
+        assert_eq!(zvol_default_volblocksize(32768), 32768);
+        assert_eq!(zvol_default_volblocksize(65536), 65536, "64K-sector top");
+        // Overflow-safe: a pathological `max_alloc` cannot panic or spin.
+        assert_eq!(zvol_default_volblocksize(1 << 62), 1 << 62);
+        assert_eq!(zvol_default_volblocksize(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn reservation_pins_c_300k_triple() {
+        // The C-exact triple for `zfs create -V -s 300k` on a file-vdev
+        // (512B/4K-sector) pool: `max_alloc` 512/4096 → `volblocksize`
+        // 16384; `300k` = 307200 rounds **up** to `19 * 16384`; `ncopies == 1`.
+        let volblocksize = zvol_default_volblocksize(4096);
+        assert_eq!(volblocksize, 16384);
+        let volsize = 307_200u64.div_ceil(volblocksize) * volblocksize;
+        assert_eq!(volsize, 311_296);
+        assert_eq!(
+            zvol_volsize_to_reservation(volsize, volblocksize, 1),
+            2_408_448,
+            "311296 + 19 blocks: 7+1 dnodes x2 DVAs x128KiB = 2408448"
+        );
+    }
+
+    #[test]
+    fn reservation_math_matches_c_formula() {
+        // Spot-check the formula against C's exact steps (libzfs_dataset.c:
+        // 5614-5630) for a volume with two indirect levels.
+        // volsize = 1025 * 16384 = 16_793_600 → nblocks = 1025 → level 1
+        // (1025+1023)/1024 = 2 → level 2 (2+1023)/1024 = 1 → stop: numdb =
+        // 7+2+1 = 10; x MIN(3, 2) = 20; x 128 KiB = 2_621_440; + data
+        // 16_793_600 → 19_415_040.
+        let volsize = 1025 * 16384;
+        assert_eq!(zvol_volsize_to_reservation(volsize, 16384, 1), 19_415_040);
+        // ncopies = 3 (C `copies=3`): data x3, DVAs MIN(3, 4) = 3 → numdb
+        // 10 x 3 x 128 KiB = 3_932_160; 3 x 16_791_808 + 3_932_160.
+        assert_eq!(
+            zvol_volsize_to_reservation(volsize, 16384, 3),
+            3 * volsize + 10 * 3 * (1 << 17)
+        );
+    }
+
+    #[test]
+    fn reservation_never_undercounts_a_whole_volume() {
+        // A sub-block volume (1 block) still carries the full dnode tree.
+        assert_eq!(
+            zvol_volsize_to_reservation(16384, 16384, 1),
+            16384 + 7 * 2 * (1 << 17)
+        );
+    }
     use crate::dsl::DslExecutor;
     use crate::io::zio::MockExecutor;
     use oxidefs_kernel::sync::{Arc, Mutex};
@@ -391,7 +542,9 @@ mod tests {
             "tank",
             arc(),
             DslExecutor::new(MockExecutor::with_memory(mem)),
-            TXG, entropy())
+            TXG,
+            entropy(),
+        )
         .expect("reopen");
         // The volume still resolves with the same link and size.
         let vol2 = Volume::open(&pool2, "vol").expect("the volume survives a reopen");

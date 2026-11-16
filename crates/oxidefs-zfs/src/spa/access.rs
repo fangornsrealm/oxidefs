@@ -78,6 +78,31 @@ impl Spa {
         self.dsl.space_available()
     }
 
+    /// The pool's `spa_max_alloc` (C `vdev_spa_set_alloc`, module/zfs/
+    /// vdev.c:1593/2422): the max over the pool's top vdevs of
+    /// `vdev_get_min_alloc` — `1 << ashift` for every top kind OX builds
+    /// (file / disk / mirror / RAID-Z carry `vdev_op_min_alloc == NULL` in
+    /// the 2.4.4 ops tables — vdev_raidz.c:5489; only dRAID overrides, and
+    /// OX refuses dRAID), floored at `SPA_MINBLOCKSIZE` (512). This is the
+    /// `asize` C's `zfs create -V` default `volblocksize` loop runs on
+    /// (`ZPOOL_CONFIG_MAX_ALLOC`, spa_config.c:376; `default_volblocksize`,
+    /// cmd/zfs/zfs_main.c:999-1000).
+    #[must_use]
+    pub fn max_alloc(&self) -> u64 {
+        const SPA_MINBLOCKSIZE: u64 = 512;
+        let mut max_alloc = SPA_MINBLOCKSIZE;
+        for &top in &self.vdevs[0].children {
+            // `children` ids are 1-based flat indices into `self.vdevs`
+            // (same convention as `status()` above).
+            let top = &self.vdevs[top.get() as usize - 1];
+            let min_alloc = 1u64 << top.r#dyn().ashift;
+            if min_alloc > max_alloc {
+                max_alloc = min_alloc;
+            }
+        }
+        max_alloc
+    }
+
     /// `dsobj`'s own available space (C `dsl_get_available`) — the
     /// `zfs list AVAIL` / `zfs get available` display value (the dir walk +
     /// the `refreservation` headroom − the `refquota` cap), distinct from the
@@ -104,6 +129,73 @@ impl Spa {
         self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
         self.dsl
             .create_dataset(name, Txg::from_u64(self.txg.lock().ensure_open_txg()))
+    }
+
+    /// Create a volume dataset under the pool root at the current txg (C
+    /// `zfs create -V -s <size>` → `dsl_dataset_create` +
+    /// `dsl_dataset_diduse_space`): the whole `volsize` is reserved up
+    /// front, the volume data object carries `dblksz == volblocksize` and
+    /// the `{volsize, volblocksize}` bonus. See
+    /// [`DslPool::create_volume`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as in [`DslPool::create_volume`].
+    pub fn create_volume(
+        &mut self,
+        name: &str,
+        volsize: u64,
+        volblocksize: u64,
+        time: &dyn TimeSource,
+    ) -> OxideResult<u64> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        self.dsl.create_volume(
+            name,
+            volsize,
+            volblocksize,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
+    }
+
+    /// Set `name`'s `refreservation` at the current txg (C `zfs set` →
+    /// `dsl_dataset_set_refreservation`; the C `zfs create -V` sets the
+    /// synthetic `zvol_volsize_to_reservation` value this way at create
+    /// time — zfs_main.c:1250-1272). The value is the pool's guaranteed
+    /// minimum for the dataset; a value past the pool's available space is
+    /// the C ENOSPC.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::DatasetNotFound`] — no dataset with the name;
+    /// - [`Error::NoSpaceLeft`] — the value exceeds the pool's available
+    ///   space.
+    pub fn set_refreservation(
+        &mut self,
+        name: &str,
+        value: u64,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        let full = self.dsl.resolve_name(name)?;
+        let dsobj = self
+            .dsl
+            .dataset_by_name(&full)
+            .ok_or(Error::DatasetNotFound)?
+            .dsobj;
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        crate::dsl::prop_set_refreservation(
+            &mut self.dsl,
+            dsobj,
+            value,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
     }
 
     /// Create an **encrypted** dataset under the pool root (C `zfs create

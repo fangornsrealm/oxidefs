@@ -404,6 +404,12 @@ pub fn error_message(op: &str, name: &str, err: &Error) -> String {
         },
         Error::NotPermitted => format!("cannot {op} '{name}': operation not permitted"),
         Error::NotEmpty => format!("cannot {op} '{name}': must force to destroy children"),
+        // C generic ENOSPC (`zfs_standard_error` → EZFS_NOSPC, libzfs_util.c:
+        // 167): `create`'s `cannot create '<n>': out of space` — distinct from
+        // the reservation aux (`size is greater than available space`), which
+        // the reservation / `set volsize`-synthetic-resv paths set before
+        // reaching this helper.
+        Error::NoSpaceLeft => format!("cannot {op} '{name}': out of space"),
         Error::TemporarilyUnavailable => busy_message(op, name),
         other => format!("cannot {op} '{name}': {other}"),
     }

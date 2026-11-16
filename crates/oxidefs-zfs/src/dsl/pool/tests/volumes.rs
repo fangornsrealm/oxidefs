@@ -1,8 +1,172 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: volumes.
 
-use super::*;
 use super::common::*;
+use super::*;
+use crate::zvol::Volume;
+
+#[test]
+pub(super) fn set_volsize_defense_gates() {
+    let mut pool = make_pool();
+    let blksz: u64 = 64 * 1024;
+    let dsobj = pool
+        .create_volume("vol", 1 << 20, blksz, TXG)
+        .expect("create volume");
+    pool.create_dataset("fs", TXG).expect("create fs");
+    let fsobj = pool.dataset_by_name("tank/fs").expect("fs").dsobj;
+    // A filesystem is refused (the CLI carries C's `does not apply to
+    // datasets of this type` wording; the engine is defense-in-depth).
+    assert!(
+        matches!(
+            pool.set_volsize(fsobj, 1 << 20, TXG),
+            Err(Error::InvalidArgument)
+        ),
+        "a filesystem is not a volume"
+    );
+    // A zero size (C `cannot be zero`).
+    assert!(
+        matches!(pool.set_volsize(dsobj, 0, TXG), Err(Error::InvalidArgument)),
+        "a zero volsize is refused"
+    );
+    // A non-multiple (C `must be a multiple of volume block size`).
+    assert!(
+        matches!(
+            pool.set_volsize(dsobj, (1 << 20) + 1, TXG),
+            Err(Error::InvalidArgument)
+        ),
+        "a non-multiple volsize is refused"
+    );
+    // A missing dataset.
+    assert!(
+        matches!(
+            pool.set_volsize(123456, 1 << 20, TXG),
+            Err(Error::DatasetNotFound)
+        ),
+        "a missing dataset is refused"
+    );
+    // A no-op set (equal value) succeeds.
+    pool.set_volsize(dsobj, 1 << 20, TXG)
+        .expect("a no-op set succeeds");
+}
+
+#[test]
+pub(super) fn set_volsize_accounts_the_delta() {
+    let mut pool = make_pool();
+    let blksz: u64 = 64 * 1024;
+    let volsize: u64 = 1 << 20;
+    let dsobj = pool
+        .create_volume("vol", volsize, blksz, TXG)
+        .expect("create volume");
+    let avail_after_create = pool.space_available();
+    assert_eq!(
+        pool.dataset(dsobj).expect("vol").prop_used(),
+        volsize,
+        "used == volsize from birth"
+    );
+
+    // Grow: the delta is charged (C `zvol` grow's accounting half).
+    let new: u64 = 3 * (1 << 20);
+    pool.set_volsize(dsobj, new, TXG).expect("grow");
+    let ds = pool.dataset(dsobj).expect("vol");
+    assert_eq!(
+        ds.props.get_integer("volsize").expect("volsize"),
+        new,
+        "the new volsize is persisted"
+    );
+    assert_eq!(ds.prop_used(), new, "the grow delta is on the own dir");
+    assert!(
+        pool.space_available() <= avail_after_create - (new - volsize),
+        "the grow delta is charged to the pool"
+    );
+
+    // Shrink: the delta is released (C `zvol` shrink's free half).
+    pool.set_volsize(dsobj, volsize, TXG).expect("shrink");
+    let ds = pool.dataset(dsobj).expect("vol");
+    assert_eq!(
+        ds.props.get_integer("volsize").expect("volsize"),
+        volsize,
+        "the shrunk volsize is persisted"
+    );
+    assert_eq!(
+        ds.prop_used(),
+        volsize,
+        "the shrink delta is off the own dir"
+    );
+    assert!(
+        pool.space_available() >= avail_after_create,
+        "the shrink delta is released to the pool"
+    );
+}
+
+#[test]
+pub(super) fn new_layout_volume_survives_a_reopen() {
+    // The C-importable (NEW) dir-tree layout (G4b): the volume is created
+    // with the C `zvol_create` object set and must survive a close / open
+    // (the re-open restores `vol_obj` from the `volsize` / `volblocksize`
+    // props records — `walk_new_dir`).
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    let (mut pool, _root) = new_layout_pool(mem.clone());
+    pool.sync(TXG)
+        .expect("sync the B→A pool (materialize the space maps)");
+    let dsobj = pool
+        .create_volume("vol", 1 << 20, 64 * 1024, TXG)
+        .expect("create volume");
+    // One volume block of data (the data path through the MOS).
+    {
+        let mut mos = Objset::open(
+            pool.sb().clone(),
+            pool.arc(),
+            MOS_OBJSET_ID,
+            TXG,
+            pool.exec(),
+        )
+        .expect("mos");
+        let data = vec![0x5A; 64 * 1024];
+        mos.write(dsobj + 1, 0, data, TXG, pool.arc(), pool.exec())
+            .expect("write");
+        // Adopt the durable superblock the write advanced (the block was
+        // allocated out of the MOS copy, not this pool's).
+        pool.sb = mos.close();
+    }
+    pool.sync(TXG)
+        .expect("sync (commit the volume to the C-MOS)");
+    // A C-model pool has no OxideFS superblock, so the reopen is the
+    // C-root import (the production path a `zpool import` takes).
+    let ms_array = pool
+        .metaslab_array_obj()
+        .expect("the metaslab_array object");
+    let root = pool.last_mos_root().expect("the refreshed MOS root");
+    let exec = DslExecutor::new(MockExecutor::with_memory(mem.clone()));
+    let pool2 = DslPool::open_from_c_root(
+        "tank",
+        arc(),
+        exec,
+        TXG,
+        root,
+        VDEV,
+        Some(ASHIFT),
+        None,
+        Some(ms_array),
+        None,
+        entropy(),
+    )
+    .expect("open_from_c_root");
+    let ds2 = pool2
+        .dataset_by_name("tank/vol")
+        .expect("the volume survives a NEW-layout reopen (G4b)");
+    assert_eq!(ds2.dsobj, dsobj);
+    assert_eq!(
+        ds2.vol_obj,
+        dsobj + 1,
+        "the `vol_obj` link is restored from the props records"
+    );
+    let vol = Volume::open(&pool2, "vol").expect("the volume opens");
+    assert_eq!(vol.volsize(), 1 << 20);
+    assert_eq!(vol.volblocksize(), 64 * 1024);
+    // The data survives too.
+    let back = vol.read(&pool2, 0, 64 * 1024, TXG).expect("read");
+    assert_eq!(back, vec![0x5A; 64 * 1024]);
+}
 
 #[test]
 pub(super) fn create_volume_reserves_and_links() {
@@ -129,7 +293,9 @@ pub(super) fn close_and_open_roundtrip_preserves_volume() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG, entropy())
+        TXG,
+        entropy(),
+    )
     .expect("open");
     let ds2 = pool2
         .dataset_by_name("tank/vol")

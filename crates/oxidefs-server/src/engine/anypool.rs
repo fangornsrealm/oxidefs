@@ -271,6 +271,24 @@ impl AnyPool {
         res.and_then(|_| self.commit())
     }
 
+    /// `zfs set volsize=<size> <name>` — resize a volume's `volsize`
+    /// (C `zfs set` → `zvol_set_volsize`; the C `zvol_check_volsize` gates
+    /// are enforced by the CLI with C's exact wording, the engine mirrors
+    /// them as defense-in-depth), then commit (see [`Self::commit`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset;
+    /// - [`Error::InvalidArgument`] — the dataset is not a volume, the value
+    ///   is zero, or not a multiple of `volblocksize`;
+    /// - [`Error::NoSpaceLeft`] — the value exceeds the pool's available
+    ///   space (C `size is greater than available space`).
+    pub fn set_volsize(&mut self, name: &str, value: u64, txg: Txg) -> OxideResult<()> {
+        let dsobj = self.dataset_dsobj(name)?;
+        let res = self.dsl_mut().set_volsize(dsobj, value, txg);
+        res.and_then(|_| self.commit())
+    }
+
     /// `zfs inherit [-S] <prop> <name>` — clear the local value so `prop`
     /// resolves to the inherited (parent / default) value; with `received`
     /// (C `-S`) it instead reverts to the received value (C `zfs inherit`

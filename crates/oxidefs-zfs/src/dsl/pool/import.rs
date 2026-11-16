@@ -380,6 +380,16 @@ pub(super) fn walk_new_dir(
             e
         })?;
     sb = loaded_sb;
+    // A volume (C `zvol` dataset): its marker is the `volsize` /
+    // `volblocksize` props records (the C `zfs_get_dataset_type` proxy —
+    // `zfs_prop_get_int(ds, ZFS_PROP_VOLSIZE) != 0`), and the volume data
+    // object is the C two-object layout (allocated immediately after the
+    // dataset object — `create_volume_new`). Restore the in-memory `vol_obj`
+    // link from that invariant (use the **record** presence, not
+    // `props.get`, which falls back to the registry default of 0).
+    if props.record("volsize").is_some() && props.record("volblocksize").is_some() {
+        ds.vol_obj = head + 1;
+    }
     ds.props = props;
     datasets.insert(head, ds);
 

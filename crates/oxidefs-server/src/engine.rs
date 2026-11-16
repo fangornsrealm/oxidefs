@@ -79,6 +79,10 @@ pub use oxidefs_zfs::zfsfs::{
 // `oxidefs-zfs` dependency.
 pub use oxidefs_zfs::crypt::{from_hex, ZioCrypt, WRAPPING_KEY_LEN, ZIO_CRYPT_ON_VALUE};
 use oxidefs_zfs::{ArcCache, Objset, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
+// Re-export the C `zfs create -V` sizing helpers (the pool-aware default
+// `volblocksize` and the synthetic `refreservation` math) so the CLI can
+// drive them without a direct `oxidefs-zfs` dependency.
+pub use oxidefs_zfs::zvol::{zvol_default_volblocksize, zvol_volsize_to_reservation};
 
 use serde::{Deserialize, Serialize};
 
