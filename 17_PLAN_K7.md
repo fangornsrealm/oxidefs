@@ -62,8 +62,8 @@
 | DSL pool ops — `create_dataset`/`destroy_dataset`, `rewrite_mos_config`, `metaslab_array_obj()`, space accounting | present (K4/K9) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool.rs` |
 | Metaslab — `MetaslabGroup::{new, add_metaslab, alloc, free, claim, sync, encode_maps, from_geometry}`, `Metaslab::{alloc, claim, unclaim}` + spacemap codec | present (K9) — the growth path `vdev add` needs (`add_metaslab`) exists; the `rewrite_mos_config`-wired array growth must be verified (K7-D11) | `oxidefs/crates/oxidefs-zfs/src/metaslab/` |
 | `Spa` — `create`/`import_opts`/`export`/`destroy`/`status`; **`Spa::sync` (L854+) is the scan hook point**: `run_sync_callbacks` (L871) → `vdev_config_sync` (L906-915) — data first, identity last (C `spa_sync` order) | present (K2); **no scan state, no scrub/add/attach verbs** | `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` |
-| Engine verbs — `SpaPool::{create,open,tryimport,import,status,sync,export,destroy}` | present; **no** `scrub` / `cancel` / `add` / `attach` / `wait` verbs | `oxidefs/crates/oxidefs-server/src/spa_engine.rs` |
-| Control plane — `pool_scrub` (fakes "scrub started", bumps `scrub_count`, sets `last_scrub=0`); `vdev_add` (pushes a fake vdev row); `vdev_attach` (pushes a fake child row) | **fakes** over the old `oxidefs_core::Pool`, not the K2 SPA engine — must be re-routed to real verbs | `oxidefs/crates/oxidefs-server/src/control.rs` (L459, L565, L587) |
+| Engine verbs — `SpaPool::{create,open,tryimport,import,status,sync,export,destroy}` | present; **no** `scrub` / `cancel` / `add` / `attach` / `wait` verbs — **superseded (2026-10-01):** the K7-7 verbs landed (§2.7) | `oxidefs/crates/oxidefs-server/src/spa_engine.rs` |
+| Control plane — `pool_scrub` (fakes "scrub started", bumps `scrub_count`, sets `last_scrub=0`); `vdev_add` (pushes a fake vdev row); `vdev_attach` (pushes a fake child row) | **fakes** over the old `oxidefs_core::Pool`, not the K2 SPA engine — must be re-routed to real verbs — **superseded (2026-11-16):** dual-path re-route done (§2.7); the fake fallback is kept, pinned by the `oxidefs-fuse` golden fixtures | `oxidefs/crates/oxidefs-server/src/control.rs` (L459, L565, L587) |
 | CLI — `opool scrub` subcommand: `Command::Scrub {name, offline, resilver}` dispatch (L351), `cmd_scrub` (L1287) **print-only** ("would start scrub…"); has `-o`/`-T`; **no `-w`/`-s`/`-c`** (C has wait/status/cancel/pause/resume); **no `add` / `attach` subcommands at all** | print-only stubs; `engine_mode()` = `OFS_ROOT` set; status rendered via `render_pool_status` (no scrub line) | `oxidefs/commands/opool/src/main.rs` |
 | Harness P07/P08/P09 | **defined** (`03_PLAN_integration_test_harness.md` §2), **not implemented** (only D01–D04, gate2/gate3, k4_matrix + `lib.sh`/`run.sh` exist) | `oxidefs/tests/parity/` |
 
@@ -570,7 +570,7 @@ lands in *this repo*, and the unit test that must exist when it's done.
 
 - **Status (2026-10-01):** DONE (SpaPool engine verbs) and committed:
   six new methods on `SpaPool` in `spa_engine.rs` wrapping the K7-2…K7-6
-  `Spa` verbs — `scrub()` (→ `Spa::start_scan(POOL_SCAN_SCRUB)`),
+  `Spa` verbs — `scrub()` (→ `Spa::start_scan(POOL_SCAN_SCRUB)`,
   `cancel_scrub()` (→ `Spa::cancel_scan`), `scan_status()
   -> Option<ZpoolScrubStat>` (→ `Spa::scan_status`), `add(devices)
   -> OxideResult<()>` (→ `Spa::vdev_add`), `attach(target, new_path)
@@ -585,23 +585,59 @@ lands in *this repo*, and the unit test that must exist when it's done.
   pool → `attach` a new leg → status shows a mirror with 2 legs).
   `cargo test -p oxidefs-fuse` green (182/182, was 179; +3);
   `cargo test -p oxidefs-zfs` green (955/955, unchanged).
-  **Scope decision:** the control-plane re-route (`control.rs` —
-  `IocCmd::PoolScrub` / `VdevAdd` / `VdevAttach` → `SpaPool` verbs) is
-  **deferred**: the `FuseContext` currently holds only `SafePool` objects
-  (the old `oxidefs_core::Pool`); re-routing requires the context to be
-  aware of SPA-engine pools, which is an architectural change beyond the
-  MVP. The `SpaPool` verbs are the engine surface; the control-plane
-  wiring is the K7-8+ scope.
+
+- **Status (2026-11-16):** the deferred control-plane re-route is **DONE**.
+  `control.rs` (`IocCmd::PoolScrub` / `VdevAdd` / `VdevAttach`) now
+  drives the `SpaPool` verbs when `ctx.engine_root()` is set —
+  `pool_scrub` maps the C flag surface (`status` / `cancel` / `pause` /
+  `resume` / `wait`) onto
+  `SpaPool::{open,scrub,cancel_scrub,pause_scrub,resume_scrub,wait_op,
+  scan_status}` (pause swallows `Error::NotFound`, C's ENOENT
+  tolerance); `vdev_add` (`paths` array or `path` string + optional
+  `nparity`) → `SpaPool::add`; `vdev_attach` (`path` + optional `target`)
+  → `SpaPool::attach`.
+  **Scope decision (D7.2 dual path):** the no-engine fake fallback is
+  **kept** rather than removed — the binary golden fixtures in
+  `crates/oxidefs-fuse/tests/userspace.rs` exercise the fake data-model
+  path, so it stays pinned as the non-engine branch (this supersedes the
+  "prefer removal" note below, which is recorded as a deviation, not an
+  open item).
+  **Registry bookkeeping:** after a successful add/attach the handlers
+  call `spa_engine::spa_register_device` (the same pattern
+  `commands/opool/src/vdev.rs` uses) — without it the `spa_pools.json`
+  entry was missing the new leg and a *subsequent* `SpaPool::open`
+  re-import failed (add → `Error::Corrupt`, attach → `Error::Io`; the
+  in-memory `Spa` re-import tests never caught it because they pass all
+  devices explicitly).
+  **Acceptance tests** (all green, `cargo test -p oxidefs-server`
+  162/162, `oxidefs-fuse --test userspace` 8/8, 2026-11-16):
+  `control_plane_scrub_drives_the_engine` (start → in-progress →
+  `wait_op` → terminal; per-verb dispatch assertions),
+  `control_plane_vdev_add_drives_the_engine` (second add of the same
+  device → `Error::AlreadyExists`),
+  `control_plane_vdev_attach_drives_the_engine` (second attach after the
+  top is a mirror → `Error::NotSupported`, C
+  `spa_vdev_attach`'s `!vdev_op_leaf(vd)` gate); each asserts the fake
+  data-model path was **not** taken. The pre-existing fake-path tests
+  (`dispatch_pool_scrub_increments`, `dispatch_vdev_add`,
+  `dispatch_vdev_attach_grows_children`) are kept as the fallback
+  branch's contract.
+  **K7-D6 unchanged:** scan state is in-memory per open `SpaPool`
+  instance (per-instance `ActiveScan` in `spa/mod.rs`); scan-state
+  persistence is still deferred to K8b.
 
 - **C reference:** `zfs_ioctl.c:1815 zfs_ioc_pool_scrub`, `:1778
   zfs_ioc_pool_scan` (legacy), `:2045 zfs_ioc_vdev_add`, `:2137
   zfs_ioc_vdev_attach`, `:4691 zfs_ioc_wait`.
-- **State today:** `SpaPool` (`spa_engine.rs`) exposes
-  `create/open/tryimport/import/status/sync/export/destroy` — no
-  scrub/add/attach/wait. The control plane's
-  `pool_scrub`/`vdev_add`/`vdev_attach` (`control.rs` L459/565/587) are
-  **fakes** over the old `oxidefs_core::Pool` (bump `scrub_count`, push fake
-  vdev rows) and are what the CLI's `opool scrub` print-path hits today.
+- **State today (2026-11-16):** `SpaPool` (`spa_engine.rs`) exposes the
+  K7-7 verbs (`scrub` / `cancel_scrub` / `scan_status` / `wait_op` /
+  `add` / `attach`, 2026-10-01) alongside
+  `create/open/tryimport/import/status/sync/export/destroy`. The control
+  plane's `pool_scrub`/`vdev_add`/`vdev_attach` (`control.rs`) are
+  **dual-path**: the `ctx.engine_root()` branch drives the real
+  `SpaPool` verbs (2026-11-16); the no-engine fallback keeps the old
+  `oxidefs_core::Pool` fakes (bump `scrub_count`, push fake vdev rows)
+  — pinned by the `oxidefs-fuse` golden fixtures (see Status 2026-11-16).
 - **Where:** `oxidefs/crates/oxidefs-server/src/spa_engine.rs` —
   `SpaPool::{scrub(flags), cancel_scrub(), scan_status() -> ZpoolScrubStat,
   add(specs), attach(target, path), wait_op()}` wrapping the K7-2…K7-5
@@ -612,12 +648,24 @@ lands in *this repo*, and the unit test that must exist when it's done.
   verbs when the pool is a SPA-engine pool; the fake path is removed (or
   gated off behind the non-engine mode — decide at port time; prefer
   removal: two behaviors for one verb is how the current drift started).
+  **Decision (2026-11-16):** kept dual-path (D7.2) — the fake fallback
+  stays because the `oxidefs-fuse/tests/userspace.rs` binary golden
+  fixtures exercise it; the engine branch wins when `OFS_ROOT` /
+  `engine_root` is set.
 - **Acceptance test:** `oxidefs-fuse` unit tests — `PoolScrub` dispatch →
   `scan_status().zs_state == DSS_SCANNING`; `VdevAdd` → `status` shows one
   more top vdev; `VdevAttach` → mirror with a RESILVERING child;
   `wait_op` returns only after `FINISHED`; the three existing fake-path
   tests (`control.rs` L1403+, L1628+) are rewritten to assert the real
   effects (and `lib.rs` L613's `dispatch_pool_scrub_increments` too).
+  **Realized (2026-11-16, green):** `oxidefs-server` unit tests
+  `control_plane_scrub_drives_the_engine` / `control_plane_vdev_add_
+  drives_the_engine` / `control_plane_vdev_attach_drives_the_engine`
+  (`control.rs`, K7-7 section) — engine verbs driven through
+  `dispatch_control`, terminal scrub state via `wait_op`, duplicate add
+  → `AlreadyExists`, second attach → `NotSupported`, and each asserts
+  the fake data-model path was not taken. The fake-path tests are kept
+  as-is (fallback branch contract, D7.2 dual path).
 
 ### 2.8 Status population + wait + render (K7-8)
 

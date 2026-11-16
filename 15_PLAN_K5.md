@@ -318,12 +318,12 @@ Every K5 work item traces to one of these gaps. "Where" is the file/module in
 |---|--------------------------------|-------------|--------------------|--------|
 | D1 | Birth-gated block free — `dnode_block_kill` / shared-aware `dnode_free_object` (`dnode_sync.c`) | ✅ DMU primitives built + tested (`Dnode::block_kill` birth-gated, `free_object` shared-aware; `block_kill_is_birth_gated` / `free_object_keeps_shared_blocks_and_reclaims_unique`); DSL destroy still on the MVP copy model (no physical sharing) — the shared-aware wiring is a documented deviation, tracked to K8a | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` | snapshot destroy reclaims the right space; clone destroy doesn't free shared blocks |
 | D2 | Clone mechanics — `dnode_sync_clone` / `dnode_block_remapped` / `dnode_block_claim` + `DNODE_CLONE*` flags (`dnode.c`, `dnode_sync.c`, `dnode.h`) | ✅ DMU COW primitives built + tested (`Dnode::block_remapped` regular + embedded-LZ4, `block_claim`; `block_remapped_cows_a_regular_block` / `..._embedded_lz4_block` / `block_claim_transfers_ownership`); DSL clone still on the MVP copy model — the COW wiring is a documented deviation, tracked to K8a | `oxidefs/crates/oxidefs-zfs/src/dmu/dnode.rs` | everything in §2.3 (clone, promote); COW write isolation |
-| D3 | Shared-block space accounting — `dsl_dataset_block_born` (`dsl_dataset.c:139`) / `_kill` (`:254`) / `_remapped` (`:220`) + derived props `usedsnap`/`usedrefreserv`/`usedchild` (C `dsl_dir.c:1042`, `dsl_prop.c`) | counter stubs in `dsl/dataset.rs`; props absent from `KNOWN_PROPS` | `oxidefs/crates/oxidefs-zfs/src/dsl/{dataset,prop,pool}.rs` | `list`/`get` numeric parity (S02 acceptance detail); correct ENOSPC for clones |
-| D4 | Snapshot/clone/promote DSL ops — `dsl_dataset_snapshot` / `dsl_dataset_clone` / `dsl_dataset_promote` (`dsl_dataset.c`), `dsl_destroy_snapshot(_check/_sync/_nvl)` (`dsl_destroy.c:636/91/570/602`), `dsl_dataset_get_snapname/snap_lookup/snap_remove` (`dsl_dataset.c:506/538/556`) | absent | `oxidefs/crates/oxidefs-zfs/src/dsl/dataset.rs` (+ new `dsl/snapshot.rs` if preferred; re-export from `dsl/mod.rs`) | all of S01–S03 |
-| D5 | Clone destroy path + deadlist clone — `remove_clones_key` (`dsl_destroy.c:250`), `clone_destroy_assert` (`:821`), `async_clone_destroy` (`:846`), `dsl_deadlist_clone` (`dsl_deadlist.c:711`) | deferred to K5 in `PLAN_LAYER_07_dsl.md` §3; not started | `oxidefs/crates/oxidefs-zfs/src/dsl/{pool.rs (split out destroy), deadlist.rs}` | clone/origin destroy interplay; space attribution on origin destroy |
-| D6 | Snapshot name resolution (`@tag`) in the pool | `DslPool::dataset_by_name` is datasets-only (`dsl/pool.rs`) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool.rs` | hold/release/clone/destroy by snapshot name (S01/S02) |
+| D3 | Shared-block space accounting — `dsl_dataset_block_born` (`dsl_dataset.c:139`) / `_kill` (`:254`) / `_remapped` (`:220`) + derived props `usedsnap`/`usedrefreserv`/`usedchild` (C `dsl_dir.c:1042`, `dsl_prop.c`) | ✅ done (`DslPool::diduse_block`/`unduse_block`/`remap_block` + the ZPL `SpaceSink` charge points; `usedsnap` in the `DatasetRow`/`list` surface, `commands/ofs/src/list.rs`); `usedrefreserv` stays `0` — the MVP does not model the C refreservation charge (documented) | `oxidefs/crates/oxidefs-zfs/src/dsl/{dataset,prop,pool}.rs` | — (S02 `list -o` parity + ENOSPC for clones) |
+| D4 | Snapshot/clone/promote DSL ops — `dsl_dataset_snapshot` / `dsl_dataset_clone` / `dsl_dataset_promote` (`dsl_dataset.c`), `dsl_destroy_snapshot(_check/_sync/_nvl)` (`dsl_destroy.c:636/91/570/602`), `dsl_dataset_get_snapname/snap_lookup/snap_remove` (`dsl_dataset.c:506/538/556`) | ✅ done (`dsl/pool/snaps.rs` snapshot/clone + destroy chain; `dsl/pool/destroy.rs`; the L4 pins in `dsl/pool/tests/{snaps,clones}.rs` — 9 + 8 tests, `14.12_O11`/`o13` decision tables PARITY) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool/{snaps,destroy}.rs` | — (S01–S03) |
+| D5 | Clone destroy path + deadlist clone — `remove_clones_key` (`dsl_destroy.c:250`), `clone_destroy_assert` (`:821`), `async_clone_destroy` (`:846`), `dsl_deadlist_clone` (`dsl_deadlist.c:711`) | ✅ done (verified 2026-11-16): `Deadlist::clone_from` (`dsl/deadlist.rs`, `clone_from_copies_the_origin_entries`); clone destroy + `dd_clones` ref-release (`clone_destroy_decrements_dd_clones_and_unblocks_snapshot`); G2 rmorigin reclaim in `dsl/pool/destroy.rs::free_dataset_new` (`ox_shape_last_clone_destroy_reclaims_parked_snapshot` / `ox_shape_two_clones_first_keeps_parked_second_reclaims`, `14.12_O11` Phase 2 — C import → OX destroy → C re-import **PASS 22/0**); `async_clone_destroy` remains the sync-MVP deviation (no background txg) | `oxidefs/crates/oxidefs-zfs/src/dsl/{pool/destroy.rs, deadlist.rs}` | — (clone/origin destroy interplay) |
+| D6 | Snapshot name resolution (`@tag`) in the pool | ✅ done (`resolve_name`/snapshot-name handling in `dsl/pool.rs` + `dsl/pool/access.rs` `descendants_of`; S01–S03 green) | `oxidefs/crates/oxidefs-zfs/src/dsl/pool.rs` | — (hold/release/clone/destroy by snapshot name) |
 | D7 | Engine + control-plane routing of snapshot/clone/promote | ✅ done (D7.2): `Pool::snapshot/clone/promote` verbs existed (2.5.1); control-plane `dataset_snapshot`/`dataset_clone`/`dataset_snapshot_list` now drive `engine::Pool` via injected `FuseContext::with_engine_root`, data-model fallback kept | `oxidefs/crates/oxidefs-server/src/{engine.rs, control.rs}` | CLI verbs reach the engine at all |
-| D8 | `ofs promote` CLI verb + `@tag`/`@*` destroy names | `promote` missing; destroy dataset-only (`commands/ofs/src/main.rs`) | `oxidefs/commands/ofs/src/main.rs` (+ control routing, D7) | S02 gate (`promote`), S03 gate (wildcard) |
+| D8 | `ofs promote` CLI verb + `@tag`/`@*` destroy names | ✅ done (`commands/ofs/src/{promote,destroy}.rs`; destroy `-r`/`-R`/`-d`/`@*` routing in `main.rs`; S02/S03 green) | `oxidefs/commands/ofs/src/main.rs` (+ control routing, D7) | — (S02 gate `promote`, S03 gate wildcard) |
 | D9 | **K8a — MOS persistence** (`PLAN_K8.md` §2): OpenZFS reads an OxideFS pool | ✅ done (K8a: ZFS-format MOS + `ub_rootbp` **NON-HOLE** — `mos_dump.py` shows the obj-0 meta dnode, `label_compare.py --compare-rootbp` clean, `gate3.sh` DISCOVERED bar PASS) | `PLAN_K8.md` §2 (SPA/MOS layer) — **external to K5**, K5 does not implement it | the **OpenZFS-reads-OxideFS half** of S01–S03 interop (`gate3.sh G3_IMPORT=1`) |
 | D10 | Bookmarks — `dsl_bookmark.c` | deferred to **K6** (`PLAN_LAYER_07_dsl.md` §3); the `ds_phys` fields + callback slots already exist in `dsl/abi.rs` / `dsl/dataset.rs` as no-op seams | n/a for K5 — `dsl/dataset.rs` (only if a K6 pull-forward is ever requested) | nothing for K5; K6 send/recv anchors. Keep the seams open (see §2.4.3) |
 | D11 | ZPL clone root — the clone must be a mountable dataset (K4 `zfsfs` create + ZIL `zero_zil`) | K4 machinery present | reuse, not rebuild: `oxidefs/crates/oxidefs-zfs/src/zfsfs/*` via the 2.3.1 clone sync | S02 "modify clone; origin unchanged" (I/O on the clone) |
@@ -336,13 +336,20 @@ Every K5 work item traces to one of these gaps. "Where" is the file/module in
 
 ## 4. Checking (green gate)
 
-**Status (gate green, 2026-10-11):** the full `tests/parity/run.sh` (both
-backends, live OpenZFS 2.4.4 + oxide) is green — D01–D11, S01–S08, X01–X04
-PASS on both; X05 (the OpenZFS-reads-OxideFS half) and the P07 interop row
-are the documented K8a SKIPs. The remaining §3 partials (D1/D2 DSL wiring,
-D5 `async_clone_destroy`, D16 true defer) are documented MVP deviations (the
-copy model), not gate blockers — they activate when K8a forces the real MOS
-layout.
+**Status (gate green, 2026-10-11; re-verified 2026-11-16):** the full
+`tests/parity/run.sh` (both backends, live OpenZFS 2.4.4 + oxide) is green —
+D01–D11, S01–S08, X01–X04 PASS on both; X05 (the OpenZFS-reads-OxideFS half)
+and the P07 interop row are the documented K8a SKIPs.
+
+**Re-verification (2026-11-16):** the §3 table was stale at this date —
+D3/D4/D5/D6/D8 are all implemented and pinned (see the rows above); D5's
+clone-destroy/rmorigin half is C-import-accepted (`14.12_O11` Phase 2, live
+PASS 22/0). The only remaining §3 partials are the D1/D2 **DSL-level**
+COW/free wiring (the DMU primitives are built + tested; the DSL still runs
+the record model — snapshots/clones are records, data blocks stay in the
+head's dnode, `dsl/pool/snaps.rs` header) and D5's `async_clone_destroy`
+(sync MVP). Both are documented record-model deviations tracked to K8a
+(`13.01_PLAN_K8.md`), not gate blockers.
 
 **Fix (2026-10-15, `260fe5f`): the large-write 'Corrupt' regression.**
 `assemble_data_root`'s objset-root re-read used a **zero blkptr** (checksum
@@ -419,29 +426,33 @@ the ARC miss on the root re-read; fails `Corrupt` on the zero-blkptr code).
 > accurate only of the **single-snapshot, single-dataset** MVP surface.
 > Cross-referencing the Rust tree against the OpenZFS C surface
 > (`cmd/zfs/zfs_main.c`, `lib/libzfs/libzfs_dataset.c`) shows a set of
-> **snapshot-related features that are genuinely missing, or only
+> **snapshot-related features that were originally missing, or only
 > half-present**: recursive hold/release, the `holds` listing verb, recursive
 > snapshot, defer-destroy, and tag-validation / error-text parity. This
-> section plans each one, with implementation steps and the dependencies that
-> must land first. New gap IDs **D12–D18** continue the §3 table.
+> section planned each one, with implementation steps and the dependencies
+> that must land first. New gap IDs **D12–D18** continue the §3 table.
+>
+> **Status (2026-11-16): all of D12–D18 are implemented and gate-pinned**
+> (S04–S08 green, both backends). The per-feature "Where to implement" text
+> below is kept as the implementation record.
 
 ### 8.1 Gap table — C surface vs Rust surface
 
 | Feature | C reference | Rust today | Gap |
 |---|---|---|---|
-| `zfs hold <tag> <snap>` | `zfs_do_hold` (zfs_main.c:6770) → `zfs_hold` (libzfs_dataset.c:4828) | `Command::Hold{tag,dataset}` + `Pool::hold` (engine.rs:403) + `user_hold` (`dsl/userhold.rs`) | single-snapshot only |
-| `zfs hold -r <tag> <snap>` | recursive: `zfs_hold` / `zfs_hold_one` (libzfs_dataset.c:4828/4808) | absent | **D12** |
-| `zfs release <tag> <snap>` | `zfs_do_release` (zfs_main.c:6783) → `zfs_release` (libzfs_dataset.c:4959) | `Command::Release{tag,dataset}` + `Pool::release` (engine.rs:414) + `user_release` | single-snapshot only |
-| `zfs release -r <tag> <snap>` | recursive: `zfs_release` / `zfs_release_one` (libzfs_dataset.c:4959/4928) | absent | **D13** |
-| `zfs holds [-rHp] <snap>…` | `zfs_do_holds` (zfs_main.c:6910) → `zfs_get_holds` | **no CLI verb**; `Pool::holds` (engine.rs:424) is single-dataset only | **D14** |
-| `zfs snapshot -r <snap>…` | `zfs_do_snapshot` (zfs_main.c:4675, `sd.recursive`) → `zfs_snapshot` recursive (libzfs_dataset.c:4112) | `Command::Snapshot{names,name}` non-recursive | **D15** |
-| `zfs destroy -d <snap>` | `zfs_do_destroy` (zfs_main.c:1726, `cb_defer_destroy`) → `zfs_destroy` / `zfs_destroy_snaps_nvl(defer)` (libzfs_dataset.c:3701/3793) | `Command::Destroy` has no `-d` | **D16** |
-| `.`-reserved tag / tag-too-long | "tag may not start with '.'" (zfs_main.c:6723); E2BIG → `EZFS_TAGTOOLONG` (libzfs_dataset.c, `zfs_hold_nvl`) | absent | **D17** |
-| hold-already = **EEXIST** | EEXIST → `EZFS_REFTAG_HOLD` (libzfs_dataset.c, `zfs_hold_nvl`) | `user_hold` maps it to **EBUSY** "dataset is busy" (`dsl/userhold.rs`) — wrong errno class | **D18** |
+| `zfs hold <tag> <snap>` | `zfs_do_hold` (zfs_main.c:6770) → `zfs_hold` (libzfs_dataset.c:4828) | ✅ `Command::Hold{tag,dataset}` + `Pool::hold` (`engine/datasets.rs`) + `user_hold` (`dsl/userhold.rs`) | — |
+| `zfs hold -r <tag> <snap>` | recursive: `zfs_hold` / `zfs_hold_one` (libzfs_dataset.c:4828/4808) | ✅ `Pool::hold_recursive` (`engine/datasets.rs`, `commands/ofs/src/hold.rs`) | **D12** ✅ done |
+| `zfs release <tag> <snap>` | `zfs_do_release` (zfs_main.c:6783) → `zfs_release` (libzfs_dataset.c:4959) | ✅ `Command::Release{tag,dataset}` + `Pool::release` + `user_release` | — |
+| `zfs release -r <tag> <snap>` | recursive: `zfs_release` / `zfs_release_one` (libzfs_dataset.c:4959/4928) | ✅ `Pool::release_recursive` + `user_release_many` (`engine/datasets.rs`, `commands/ofs/src/release.rs`) | **D13** ✅ done |
+| `zfs holds [-rHp] <snap>…` | `zfs_do_holds` (zfs_main.c:6910) → `zfs_get_holds` | ✅ `Command::Holds{snap,recursive,scripted,parsable}` + `Pool::holds_on` (`commands/ofs/src/holds.rs`, `engine/datasets.rs`) | **D14** ✅ done |
+| `zfs snapshot -r <snap>…` | `zfs_do_snapshot` (zfs_main.c:4675, `sd.recursive`) → `zfs_snapshot` recursive (libzfs_dataset.c:4112) | ✅ `Pool::snapshot_recursive` + `AnyPool::descendants_of` (`engine/datasets.rs`, `engine/anypool.rs`, `commands/ofs/src/snapshot.rs`) | **D15** ✅ done |
+| `zfs destroy -d <snap>` | `zfs_do_destroy` (zfs_main.c:1726, `cb_defer_destroy`) → `zfs_destroy` / `zfs_destroy_snaps_nvl(defer)` (libzfs_dataset.c:3701/3793) | ✅ `Command::Destroy{-d}` + `DslPool::destroy_snaps(head, tags, txg, defer)` with the G1 park branch (`dsl/pool/snaps.rs`); G2 rmorigin reclaim (`dsl/pool/destroy.rs`) | **D16** ✅ done (verified 2026-11-16) |
+| `.`-reserved tag / tag-too-long | "tag may not start with '.'" (zfs_main.c:6723); E2BIG → `EZFS_TAGTOOLONG` (libzfs_dataset.c, `zfs_hold_nvl`) | ✅ `validate_hold_tag` (`dsl/userhold.rs`) + the `.`-tag usage (rc 2) in `commands/ofs/src/hold.rs` | **D17** ✅ done |
+| hold-already = **EEXIST** | EEXIST → `EZFS_REFTAG_HOLD` (libzfs_dataset.c, `zfs_hold_nvl`) | ✅ `user_hold`/`user_hold_many` map the duplicate tag to `Error::AlreadyExists` (EEXIST) | **D18** ✅ done |
 
 ### 8.2 Per-feature plan
 
-#### D12 — recursive hold (`zfs hold -r`)
+#### D12 — recursive hold (`zfs hold -r`) ✅ done (verified 2026-11-16: `Pool::hold_recursive` in `engine/datasets.rs` over `dsl/pool/access.rs::descendants_of`; CLI `commands/ofs/src/hold.rs` incl. the per-snapshot error wording; S05 gate green)
 
 **C semantics** (`zfs_hold` / `zfs_hold_one`, `libzfs_dataset.c:4808–4858`):
 for the named head, add `head@snapname` to the hold nvlist **if it exists**
@@ -483,7 +494,7 @@ baseline).
 '<name>'` wording; the aggregate is `errors != 0` → rc=1 with each failure on
 stderr (C `zfs_hold_nvl` loop).
 
-#### D13 — recursive release (`zfs release -r`)
+#### D13 — recursive release (`zfs release -r`) ✅ done (verified 2026-11-16: `Pool::release_recursive` + `user_release_many` in `dsl/userhold.rs`; CLI `commands/ofs/src/release.rs` with the ESRCH wording; S05 gate green)
 
 Mirror of D12. **C** (`zfs_release` / `zfs_release_one`,
 `libzfs_dataset.c:4928–5030`): for the named head, `lzc_get_holds`; if the
@@ -496,7 +507,7 @@ CLI `-r/--recursive` on `Command::Release`. **Dependencies:** D12's
 `Error::NotFound` and the CLI already prints "hold does not exist"
 (main.rs:1445); keep that and just extend it to the multi-snapshot set.
 
-#### D14 — `zfs holds` listing (recursive, scripted, parsable)
+#### D14 — `zfs holds` listing (recursive, scripted, parsable) ✅ done (verified 2026-11-16: `Command::Holds{snap,recursive,scripted,parsable}` + `Pool::holds_on` in `engine/datasets.rs`; CLI `commands/ofs/src/holds.rs` incl. the `NAME/TAG/TIMESTAMP` columns and `-H -p` parsable form; S04 gate green)
 
 **Entirely missing** as a CLI verb. **C** (`zfs_do_holds`, zfs_main.c:6910 →
 `zfs_get_holds`): options `-r` (recursive: list holds on `head@snapname`
@@ -525,7 +536,7 @@ holds — already present: `DslDataset.userholds: BTreeMap<tag, time>`
 **Dependencies:** D12's `descendants_of`; a timestamp-formatting helper (new,
 small). No DSL/DMU work.
 
-#### D15 — recursive snapshot (`zfs snapshot -r`)
+#### D15 — recursive snapshot (`zfs snapshot -r`) ✅ done (verified 2026-11-16: `Pool::snapshot_recursive` in `engine/datasets.rs` (+ `AnyPool::snapshot_recursive`), head + `descendants_of` in one txg batch; CLI `commands/ofs/src/snapshot.rs` `-r`; S06 gate green)
 
 **C** (`zfs_do_snapshot` `sd.recursive`, zfs_main.c:4675; `zfs_snapshot`
 recursive, libzfs_dataset.c:4112): create `head@snap` **and** `child@snap`
@@ -540,7 +551,13 @@ CLI: `-r/--recursive` on `Command::Snapshot`. **Dependencies:** D12's
 failure = first error wins, rc=1, and `no snapshots were created` on the
 multi-snapshot path (C `zfs_do_snapshot`, zfs_main.c:4746).
 
-#### D16 — defer destroy (`zfs destroy -d`)
+#### D16 — defer destroy (`zfs destroy -d`) ✅ done (verified 2026-11-16 — **not** a no-op equivalent, see below): `Command::Destroy{-d}` + `DslPool::destroy_snaps(head, tags, txg, defer)` (`dsl/pool/snaps.rs`). The G1 park branch is real: a deferred destroy of a held or cloned snap sets `DS_FLAG_DEFER_DESTROY`, persists, and the record **survives** (nothing freed); the last clone's later destroy reclaims it via the G2 rmorigin in `dsl/pool/destroy.rs::free_dataset_new`. Pinned by `c_shape_defer_parks_the_origin_snap` (`dsl/pool/tests/destroy.rs`) + `clone_destroy_decrements_dd_clones_and_unblocks_snapshot` (`dsl/pool/tests/clones.rs`) + the O10-era two-clone ordering tests; S07 gate green. The remaining nuance (C reclaims on a later pool txg — the `async_clone_destroy` background path) is the sync-MVP deviation tracked with D5.
+
+> Earlier note (superseded): the plan text below described defer as a
+> no-op-equivalent over the MVP inline reclaim. That was accurate as of the
+> initial K5 landing; the full C park/rmorigin shape landed afterwards
+> (O10/O13 phases, `14.12_O11_destroy_hard_mimic.md`) and is the state
+> verified on 2026-11-16.
 
 **C** (`zfs_do_destroy` `cb_defer_destroy`, zfs_main.c:1726;
 `zfs_destroy(zhp, defer)` / `zfs_destroy_snaps_nvl(defer)`,
@@ -672,13 +689,13 @@ objects.
 
 | # | Unmet dependency (C reference) | State today | Where to implement | Blocks / gates |
 |---|--------------------------------|-------------|--------------------|----------------|
-| D12 | Recursive hold — `zfs_hold` / `zfs_hold_one` (libzfs_dataset.c:4828/4808) | `Pool::hold` single-snapshot | `dsl/{userhold,pool}.rs` (+ `descendants_of`), `engine.rs`, `main.rs` | S05 |
-| D13 | Recursive release — `zfs_release` / `zfs_release_one` (libzfs_dataset.c:4959/4928) | `Pool::release` single-snapshot | same as D12 | S05 |
-| D14 | `zfs holds` listing — `zfs_do_holds` (zfs_main.c:6910) → `zfs_get_holds` | no CLI verb; `Pool::holds` single | `main.rs` (+ `cmd_holds`), `engine.rs`, a timestamp helper | S04; the S01 "hold blocks destroy" text already exists (main.rs:1287) |
-| D15 | Recursive snapshot — `zfs_snapshot` recursive (libzfs_dataset.c:4112) | `snapshot` single head (pool.rs:2821) | `dsl/pool.rs` (`snapshot_recursive`), `main.rs` | S06 |
-| D16 | Defer destroy — `zfs_destroy(defer)` / `zfs_destroy_snaps_nvl(defer)` (libzfs_dataset.c:3701/3793) | `Destroy` no `-d` | `main.rs` (flag + route); true defer → D5 | S07 (flag parity; reclaim nuance) |
-| D17 | Tag validation (`.`-reserved, E2BIG) — zfs_main.c:6723; libzfs_dataset.c (`zfs_hold_nvl`) | absent | `dsl/userhold.rs` (`validate_hold_tag`), `main.rs` | S04/S05 error-text parity |
-| D18 | hold-already **EEXIST** + text — libzfs_dataset.c (`zfs_hold_nvl`) | mapped to EBUSY "dataset is busy" (`dsl/userhold.rs`) | `dsl/userhold.rs`, `oxidefs-core::Error`, `main.rs`, `engine.rs` | S05 error-text parity |
+| D12 | Recursive hold — `zfs_hold` / `zfs_hold_one` (libzfs_dataset.c:4828/4808) | ✅ `Pool::hold_recursive` (`engine/datasets.rs`) + `descendants_of` (`dsl/pool/access.rs`) | — (done; S05) |
+| D13 | Recursive release — `zfs_release` / `zfs_release_one` (libzfs_dataset.c:4959/4928) | ✅ `Pool::release_recursive` + `user_release_many` (`dsl/userhold.rs`) | — (done; S05) |
+| D14 | `zfs holds` listing — `zfs_do_holds` (zfs_main.c:6910) → `zfs_get_holds` | ✅ `Command::Holds` + `Pool::holds_on` (`commands/ofs/src/holds.rs`, `engine/datasets.rs`) | — (done; S04) |
+| D15 | Recursive snapshot — `zfs_snapshot` recursive (libzfs_dataset.c:4112) | ✅ `Pool::snapshot_recursive` (`engine/datasets.rs`) + CLI `-r` | — (done; S06) |
+| D16 | Defer destroy — `zfs_destroy(defer)` / `zfs_destroy_snaps_nvl(defer)` (libzfs_dataset.c:3701/3793) | ✅ `Destroy -d` + `destroy_snaps(defer)` G1 park + G2 rmorigin (`dsl/pool/snaps.rs`, `dsl/pool/destroy.rs`) | — (done; S07; the `async_clone_destroy` background-reclaim nuance → D5, sync MVP) |
+| D17 | Tag validation (`.`-reserved, E2BIG) — zfs_main.c:6723; libzfs_dataset.c (`zfs_hold_nvl`) | ✅ `validate_hold_tag` (`dsl/userhold.rs`) + the `.`-tag usage in `commands/ofs/src/hold.rs` | — (done; S08) |
+| D18 | hold-already **EEXIST** + text — libzfs_dataset.c (`zfs_hold_nvl`) | ✅ `Error::AlreadyExists` (EEXIST) + `cannot hold snapshot '<name>': tag already exists on this dataset` | — (done; S05) |
 
 ### 8.6 Extended gate (add to §4)
 

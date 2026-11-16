@@ -476,6 +476,61 @@ fn pool_scrub(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or(Error::InvalidArgument)?;
+    let flag = |key: &str| p.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let status = flag("status");
+    let cancel = flag("cancel");
+    let pause = flag("pause");
+    let resume = flag("resume");
+    let wait = flag("wait");
+
+    // K7-7: when this context bridges to the engine, drive the real
+    // `SpaPool` scan verbs (C `zpool scrub` start / `-s` status / `-c`
+    // cancel / `-p` pause / `-r` resume / `-w` wait, `commands/opool`
+    // `scrub.rs` parity) on the SPA pool instead of bumping the
+    // data-model `scrub_count`.
+    if let Some(root) = ctx.engine_root() {
+        if status {
+            let pool = crate::spa_engine::SpaPool::open(root, name)?;
+            let scan = pool.scan_status().map(scrub_stat_json);
+            return Ok(DispatchResult {
+                command: IocCmd::PoolScrub.to_string(),
+                cmd_num: IocCmd::PoolScrub.to_u32(),
+                payload: serde_json::json!({ "name": name, "scan": scan }).to_string(),
+            });
+        }
+
+        let mut pool = crate::spa_engine::SpaPool::open(root, name)?;
+        if cancel {
+            // C `dsl_scan_cancel_check` ENOENT (a finished scan included)
+            // → `EZFS_NO_SCRUB` (the mapped `Error::NotFound`).
+            pool.cancel_scrub()?;
+        } else if pause {
+            // C `zpool scrub -p` (libzfs_pool.c): a pause with no scrub
+            // in progress — the kernel ENOENT is swallowed → success.
+            match pool.pause_scrub() {
+                Ok(()) => {}
+                Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        } else if resume {
+            // C `zpool scrub -r`: a no-op when nothing is paused.
+            pool.resume_scrub();
+        } else if wait {
+            // C `zpool scrub -w`: the start command first (it also
+            // resumes a paused scrub), then wait for completion.
+            pool.scrub()?;
+            pool.wait_op()?;
+        } else {
+            // Default: start a scrub (C `zpool scrub`). A start against a
+            // paused scrub resumes it (C `dsl_scan`, dsl_scan.c:1043).
+            pool.scrub()?;
+        }
+        return Ok(DispatchResult {
+            command: IocCmd::PoolScrub.to_string(),
+            cmd_num: IocCmd::PoolScrub.to_u32(),
+            payload: serde_json::json!({ "name": name, "scrub_started": true }).to_string(),
+        });
+    }
 
     let pool = ctx.get_pool(name).ok_or(Error::PoolNotFound)?;
 
@@ -494,6 +549,26 @@ fn pool_scrub(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
             "scrub_started": true,
         })
         .to_string(),
+    })
+}
+
+/// The `zpool_scrub_stat_t` ioctl surface as JSON (the control-plane
+/// `scan` payload; `None` → the key is `null`, the scan never started).
+fn scrub_stat_json(stat: oxidefs_core::cabi::ZpoolScrubStat) -> serde_json::Value {
+    serde_json::json!({
+        "state": stat.zs_state,
+        "txgs": stat.zs_txgs,
+        "bytes_to_scan": stat.zs_bytes_to_scan,
+        "bytes_scanned": stat.zs_bytes_scanned,
+        "bytes_skipped": stat.zs_bytes_skipped,
+        "bytes_processed": stat.zs_bytes_processed,
+        "bytes_examined": stat.zs_bytes_examined,
+        "errors": stat.zs_errors,
+        "checksum_errors": stat.zs_checksum_errors,
+        "correctable_errors": stat.zs_correctable_errors,
+        "start_time": stat.zs_start_time,
+        "end_time": stat.zs_end_time,
+        "pct": stat.zs_pct,
     })
 }
 
@@ -720,6 +795,40 @@ fn vdev_add(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or(Error::InvalidArgument)?;
+
+    // K7-7: when this context bridges to the engine, drive the real
+    // `SpaPool::add` (C `zpool add` — a new top-level vdev in the SPA
+    // config) instead of pushing a fake data-model vdev row.
+    if let Some(root) = ctx.engine_root() {
+        let mut devices: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(arr) = p.get("paths").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    devices.push(std::path::PathBuf::from(s));
+                }
+            }
+        } else if let Some(s) = p.get("path").and_then(|v| v.as_str()) {
+            devices.push(std::path::PathBuf::from(s));
+        }
+        if devices.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let nparity = p.get("nparity").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        let mut pool = crate::spa_engine::SpaPool::open(root, name)?;
+        pool.add(&devices, nparity)?;
+        // Record the new legs in the registry so a *subsequent*
+        // `SpaPool::open` re-imports the pool over all of its devices
+        // (cross-invocation persistence, as `opool add` does).
+        for d in &devices {
+            crate::spa_engine::spa_register_device(root, name, d)?;
+        }
+        return Ok(DispatchResult {
+            command: IocCmd::VdevAdd.to_string(),
+            cmd_num: IocCmd::VdevAdd.to_u32(),
+            payload: serde_json::json!({ "name": name, "added": true }).to_string(),
+        });
+    }
+
     let path = p
         .get("path")
         .and_then(|v| v.as_str())
@@ -742,6 +851,30 @@ fn vdev_attach(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> 
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or(Error::InvalidArgument)?;
+
+    // K7-7: when this context bridges to the engine, drive the real
+    // `SpaPool::attach` (C `zpool attach` — a new leg on the single-leaf
+    // top, resilvered from the old leg) instead of pushing a fake data-model
+    // child vdev.
+    if let Some(root) = ctx.engine_root() {
+        let path = p
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or(Error::InvalidArgument)?;
+        let target = p.get("target").and_then(|v| v.as_str()).unwrap_or("");
+        let mut pool = crate::spa_engine::SpaPool::open(root, name)?;
+        pool.attach(std::path::Path::new(target), std::path::Path::new(path))?;
+        // Record the new leg in the registry so a *subsequent*
+        // `SpaPool::open` re-imports the pool over both legs
+        // (cross-invocation persistence, as `opool attach` does).
+        crate::spa_engine::spa_register_device(root, name, std::path::Path::new(path))?;
+        return Ok(DispatchResult {
+            command: IocCmd::VdevAttach.to_string(),
+            cmd_num: IocCmd::VdevAttach.to_u32(),
+            payload: serde_json::json!({ "name": name, "attached": true }).to_string(),
+        });
+    }
+
     let path = p
         .get("path")
         .and_then(|v| v.as_str())
@@ -2357,6 +2490,147 @@ mod tests {
             .map(|s| s["name"].as_str().expect("name").to_string())
             .collect();
         assert_eq!(snaps, vec!["tank/data@s1", "tank/data@s2"]);
+    }
+
+    // ── K7-7 — scrub / vdev add / attach drive the engine ────────
+
+    /// A registered **SPA** pool (`tank`) in a temp root (the `SpaPool`
+    /// surface the K7-7 verbs drive — the K8a label format, `spa_pools.json`
+    /// registry), unlike `engine_pool_with_head` (the `DslPool` record
+    /// model, `pools.json`).
+    fn spa_pool(label: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix(label)
+            .tempdir()
+            .expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let vdev = root.join("tank.vdev");
+        {
+            let f = std::fs::File::create(&vdev).expect("create vdev file");
+            f.set_len(8u64 << 20).expect("size the vdev file");
+        }
+        crate::spa_engine::SpaPool::create(&root, "tank", &[vdev]).expect("create pool");
+        (dir, root)
+    }
+
+    /// An 8 MiB device file under the engine root (the `SpaPool` add/attach
+    /// minimum — the same size `spa_pool` creates the pool with).
+    fn engine_device(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let dev = root.join(name);
+        {
+            let f = std::fs::File::create(&dev).expect("create device file");
+            f.set_len(8u64 << 20).expect("size the device file");
+        }
+        dev
+    }
+
+    #[test]
+    fn control_plane_scrub_drives_the_engine() {
+        let (_dir, root) = spa_pool("ctl_k7_scrub");
+        let ctx = FuseContext::with_engine_root(root.clone());
+
+        // The engine verbs the control plane drives: start → in progress
+        // (driven by `sync` via `wait_op`) → terminal. (The scan state is
+        // per open instance — the K7-D6 scan-state persistence, K8b scope —
+        // so the lifecycle is asserted on one `SpaPool`; the control plane
+        // below is asserted per verb.)
+        {
+            let mut pool = crate::spa_engine::SpaPool::open(&root, "tank").expect("open");
+            pool.scrub().expect("scrub start");
+            assert_ne!(pool.scan_status().expect("a scan is active").zs_state, 0);
+            let stat = pool.wait_op().expect("scrub wait");
+            assert_eq!(stat.zs_state, 0, "the scrub reached its terminal state");
+        }
+
+        // Start (the default verb): succeeds on the engine pool. No fake
+        // data-model pool was registered, so this is the engine branch.
+        let payload = serde_json::json!({ "name": "tank" }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::PoolScrub, &payload).expect("scrub start");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).expect("json");
+        assert_eq!(v["scrub_started"], true);
+
+        // `-s` status: a fresh open instance carries no scan yet (K7-D6)
+        // → `scan` is `null` (C `zpool scrub -s` prints nothing when idle).
+        let payload = serde_json::json!({ "name": "tank", "status": true }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::PoolScrub, &payload).expect("scrub status");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).expect("json");
+        assert!(v["scan"].is_null(), "no scan on a fresh instance");
+
+        // `-c` cancel with no active scan → C `EZFS_NO_SCRUB`
+        // (the mapped `Error::NotFound`).
+        let payload = serde_json::json!({ "name": "tank", "cancel": true }).to_string();
+        let err = dispatch_control(&ctx, IocCmd::PoolScrub, &payload).unwrap_err();
+        assert!(matches!(err, Error::NotFound), "the cancel is ENOENT");
+
+        // `-p` pause with no scrub in progress → C swallows the ENOENT →
+        // success.
+        let payload = serde_json::json!({ "name": "tank", "pause": true }).to_string();
+        dispatch_control(&ctx, IocCmd::PoolScrub, &payload).expect("pause (no scrub)");
+
+        // `-r` resume: a silent no-op when nothing is paused.
+        let payload = serde_json::json!({ "name": "tank", "resume": true }).to_string();
+        dispatch_control(&ctx, IocCmd::PoolScrub, &payload).expect("resume");
+
+        assert!(
+            ctx.get_pool("tank").is_none(),
+            "the fake data-model path was not taken"
+        );
+    }
+
+    #[test]
+    fn control_plane_vdev_add_drives_the_engine() {
+        let (_dir, root) = spa_pool("ctl_k7_add");
+        let ctx = FuseContext::with_engine_root(root.clone());
+        let dev = engine_device(&root, "add0.vdev");
+
+        let payload =
+            serde_json::json!({ "name": "tank", "path": dev.display().to_string() }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::VdevAdd, &payload).expect("vdev add");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).expect("json");
+        assert_eq!(v["added"], true);
+
+        // The device is in the ENGINE's SPA config now: a second add of the
+        // same device is refused (C `AlreadyExists`).
+        let err = dispatch_control(&ctx, IocCmd::VdevAdd, &payload).unwrap_err();
+        assert!(
+            matches!(err, Error::AlreadyExists),
+            "the device is already in the pool: {:?}",
+            err
+        );
+
+        assert!(
+            ctx.get_pool("tank").is_none(),
+            "the fake data-model path was not taken"
+        );
+    }
+
+    #[test]
+    fn control_plane_vdev_attach_drives_the_engine() {
+        let (_dir, root) = spa_pool("ctl_k7_attach");
+        let ctx = FuseContext::with_engine_root(root.clone());
+        let dev = engine_device(&root, "attach0.vdev");
+
+        let payload =
+            serde_json::json!({ "name": "tank", "path": dev.display().to_string() }).to_string();
+        let result = dispatch_control(&ctx, IocCmd::VdevAttach, &payload).expect("vdev attach");
+        let v: serde_json::Value = serde_json::from_str(&result.payload).expect("json");
+        assert_eq!(v["attached"], true);
+
+        // The top is a mirror now (the attach landed in the ENGINE's
+        // persistent SPA config): a second attach is refused — C
+        // `spa_vdev_attach`'s `!vdev_op_leaf(vd) → ENOTSUP` (the mapped
+        // `Error::NotSupported`, `vdev_attach_refuses_a_non_leaf_target`).
+        let err = dispatch_control(&ctx, IocCmd::VdevAttach, &payload).unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported),
+            "the mirror top refuses the second attach: {:?}",
+            err
+        );
+
+        assert!(
+            ctx.get_pool("tank").is_none(),
+            "the fake data-model path was not taken"
+        );
     }
 
     // ── control-plane dispatch (one test per supported IocCmd) ────
