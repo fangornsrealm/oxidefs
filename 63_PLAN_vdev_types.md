@@ -403,7 +403,11 @@ mirror alias — `Vdev::new_replacing()` (C `vdev_mirror.c:997`,
 (a table-reshaped `replacing { disk, mirror { disk } }` label round-trips
 through export → import with both legs byte-identical, twice) and
 `build_node_replacing_constructs_and_opens` (hand-built `replacing{disk}`
-config → `build_node` → `vdev_open` → Healthy). Still pending (95 P1.48
+config → `build_node` → `vdev_open` → Healthy), plus the renderer pins in
+`oxidefs-user` `vdev_name_replacing_node_is_type_id` /
+`render_pool_status_replacing_top` (a `replacing` top renders as
+`replacing-0` via the generic `<type>-<id>` path — no kind-specific
+branch). Still pending (95 P1.48
 partial): the synchronous attach/replace path *emitting* a real
 `replacing` node (the MVP verbs still produce a plain mirror — their tests
 pin `VdevKind::Mirror`), REPLACING display, per-txg scan slicing,

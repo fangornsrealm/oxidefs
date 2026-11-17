@@ -888,6 +888,88 @@ mod tests {
         assert_eq!(vdev_name("tank", &bare), "mirror");
     }
 
+    /// K7-6: the `replacing` composite (mirror alias, C `vdev_mirror.c:997`
+    /// `vdev_replacing_ops`) renders like any other path-less internal vdev:
+    /// `<type>-<id>` (C `zpool_vdev_name` `VDEV_NAME_TYPE_ID`) — the
+    /// renderer is generic on the `type` key, so the `replacing` node the
+    /// K7-6 import path now accepts names itself `replacing-<id>` in
+    /// `zpool status`.
+    #[test]
+    fn vdev_name_replacing_node_is_type_id() {
+        let mut replacing = Nvlist::new();
+        replacing.set_string("type", "replacing");
+        replacing.set_u64("id", 0);
+        assert_eq!(vdev_name("tank", &replacing), "replacing-0");
+
+        let mut replacing1 = Nvlist::new();
+        replacing1.set_string("type", "replacing");
+        replacing1.set_u64("id", 1);
+        assert_eq!(vdev_name("tank", &replacing1), "replacing-1");
+    }
+
+    /// A pool whose top is a `replacing` node (the K7-6 import shape:
+    /// `replacing { disk, mirror { disk } }`) renders the top as
+    /// `replacing-0` with both legs beneath it — no kind-specific renderer
+    /// branch is needed (the rows are generic on `type`).
+    #[test]
+    fn render_pool_status_replacing_top() {
+        let mut d0 = Nvlist::new();
+        d0.set_string("type", "disk");
+        d0.set_string("path", "/dev/da0");
+        d0.set_u64_array("vdev_stats", &healthy_stats());
+
+        let mut d1 = Nvlist::new();
+        d1.set_string("type", "disk");
+        d1.set_string("path", "/dev/da1");
+        d1.set_u64_array("vdev_stats", &healthy_stats());
+
+        let mut inner = Nvlist::new();
+        inner.set_string("type", "mirror");
+        inner.set_u64("id", 1);
+        inner.set_u64_array("vdev_stats", &healthy_stats());
+        inner.set_nvlist_array("children", vec![d1]);
+
+        let mut top = Nvlist::new();
+        top.set_string("type", "replacing");
+        top.set_u64("id", 0);
+        top.set_u64_array("vdev_stats", &healthy_stats());
+        top.set_nvlist_array("children", vec![d0, inner]);
+
+        let mut root = Nvlist::new();
+        root.set_string("type", "root");
+        root.set_u64_array("vdev_stats", &healthy_stats());
+        root.set_nvlist_array("children", vec![top]);
+
+        let mut config = Nvlist::new();
+        config.set_string("name", "tank");
+        config.set_nvlist("vdev_tree", root);
+        config.set_u64("error_count", 0);
+        let status = PoolStatus {
+            name: "tank".to_string(),
+            config,
+            props: Nvlist::new(),
+            cookie: 0,
+        };
+
+        let out = render_pool_status(&status);
+        assert!(
+            out.contains("replacing-0"),
+            "the `replacing` top must render as `replacing-0`; got:\n{out}"
+        );
+        assert!(
+            out.contains("mirror-1"),
+            "the inner mirror must render as `mirror-1`; got:\n{out}"
+        );
+        assert!(
+            out.contains("da0"),
+            "the outer leg must render; got:\n{out}"
+        );
+        assert!(
+            out.contains("da1"),
+            "the inner leg must render; got:\n{out}"
+        );
+    }
+
     // ── O2: `zpool status` `FEAT_DISABLED` gate ─────────────────────────
 
     /// A feature-capable (`version == 5000`) `tank` pool with a given
