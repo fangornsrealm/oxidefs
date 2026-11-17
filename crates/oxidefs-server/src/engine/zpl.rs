@@ -61,17 +61,35 @@ pub fn zpl_mount(root: &Path, name: &str, txg: Txg) -> OxideResult<Zfs> {
     if !path.is_file() {
         return Err(Error::NotFound);
     }
-    let io = FileBlockIo::open(&path, BLOCK_SIZE).map_err(map_io)?;
+    // K5 I2: a descriptor (a snapshot / clone) opens the **holder** with its
+    // `(zoid, data-object)` map + COW birth gate wired; a real vdev opens in
+    // place (the head's identity objects).
+    let sc = read_sidecar(&path)?;
+    let (mount_target, gate, data_map) = match sc {
+        Some(sc) => (sc.origin_head, Some(Txg::from_u64(sc.gate)), Some(sc.map)),
+        None => (name.to_string(), None, None),
+    };
+    let io = FileBlockIo::open(&zpl_vdev_path(root, &mount_target), BLOCK_SIZE).map_err(map_io)?;
     let mut zfs = Zfs::mount(
         ArcCache::new(ARC_TARGET),
         BlockIoExecutor::new(Box::new(io)),
         txg,
     )?;
+    if let Some(gate) = gate {
+        zfs = zfs.with_snap_txg(gate);
+    }
+    if let Some(map) = data_map {
+        zfs = zfs.with_clone_data_map(map);
+    }
     if let Some(sink) = zpl_space_sink(root, name, txg) {
         zfs = zfs.with_space_sink(sink);
     }
     if let Some(slot) = zpl_snap_txg(root, name, txg) {
-        zfs = zfs.with_snap_txg(slot);
+        // Upgrade-only: a descriptor's gate (above) is authoritative; this
+        // only arms a real-vdev head's gate from its snapshots.
+        if slot > zfs.snap_txg() {
+            zfs = zfs.with_snap_txg(slot);
+        }
     }
     Ok(zfs)
 }
@@ -328,6 +346,28 @@ pub(super) fn zpl_snap_txg(root: &Path, name: &str, txg: Txg) -> Option<Txg> {
             Some(cur) => cur.max(Txg::from_u64(slot)),
             None => Txg::from_u64(slot),
         });
+    }
+    // K5 I2: a snapshot record's own `ds_creation_txg` is its gate (its
+    // `snapnames` is empty, so the loop above yields nothing).
+    if head.name.contains('@') && head.ds.ds_creation_txg != 0 {
+        newest = Some(match newest {
+            Some(cur) => cur.max(Txg::from_u64(head.ds.ds_creation_txg)),
+            None => Txg::from_u64(head.ds.ds_creation_txg),
+        });
+    }
+    // K5 I2: a clone's origin snapshot's creation txg is its gate. Required
+    // for the post-promote old head, whose own `snapnames` is empty — without
+    // this leg it would mount with no gate and the COW / gated-free paths
+    // would not fire (shared-block corruption).
+    if head.dd.dd_origin_obj != 0 {
+        if let Some(origin) = pool.pool.dataset(head.dd.dd_origin_obj) {
+            if origin.ds.ds_creation_txg != 0 {
+                newest = Some(match newest {
+                    Some(cur) => cur.max(Txg::from_u64(origin.ds.ds_creation_txg)),
+                    None => Txg::from_u64(origin.ds.ds_creation_txg),
+                });
+            }
+        }
     }
     newest
 }

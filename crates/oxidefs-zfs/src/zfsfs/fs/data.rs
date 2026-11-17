@@ -21,6 +21,10 @@ pub(super) fn write_data(
     if len == 0 {
         return Ok(());
     }
+    // K5 I2: a clone reads / writes its own data object for the zoid
+    // (`sync_clone`d from the snapshot's, shared at the block level), not the
+    // head's (a head's `data_obj` is the identity `zoid`).
+    let obj = c.data_obj(zoid);
     let start_blk = offset / blocksize;
     let end_blk = (offset + len - 1) / blocksize;
     let mut os = Objset::open(
@@ -42,7 +46,7 @@ pub(super) fn write_data(
     let mut object_new = true;
     for blk in start_blk..=end_blk {
         let slice_len = core::cmp::min(len - pos as u64, blocksize - in_block as u64) as usize;
-        let mut block = match os.read(zoid, blk, txg, &c.shared.arc, c.shared.exec.as_ref()) {
+        let mut block = match os.read(obj, blk, txg, &c.shared.arc, c.shared.exec.as_ref()) {
             Ok(b) => {
                 object_new = false;
                 b
@@ -50,7 +54,7 @@ pub(super) fn write_data(
             Err(Error::NotFound) => alloc::vec![0u8; blocksize as usize],
             Err(e) => return Err(e),
         };
-        let bp = os.dnode(zoid).and_then(|dn| dn.block(0, blk));
+        let bp = os.dnode(obj).and_then(|dn| dn.block(0, blk));
         // K5 D3.3: a slot that was a hole becomes a new pool allocation by
         // this write (`dsl_dataset_block_born`, charge `blocksize`); an
         // existing block is rewritten in place (C net-zero: no new space).
@@ -68,11 +72,11 @@ pub(super) fn write_data(
         // under-attribute, a double charge would over-attribute).
         let is_shared = !was_hole && bp.is_some_and(|b| b.birth_word[1] <= snap_txg.0);
         if is_shared {
-            os.remap_block(zoid, blk, txg, &c.shared.arc, c.shared.exec.as_ref())?;
+            os.remap_block(obj, blk, txg, &c.shared.arc, c.shared.exec.as_ref())?;
             new_bytes = new_bytes.saturating_add(blocksize);
         }
         block[in_block..in_block + slice_len].copy_from_slice(&data[pos..pos + slice_len]);
-        os.write(zoid, blk, block, txg, &c.shared.arc, c.shared.exec.as_ref())?;
+        os.write(obj, blk, block, txg, &c.shared.arc, c.shared.exec.as_ref())?;
         pos += slice_len;
         in_block = 0;
     }

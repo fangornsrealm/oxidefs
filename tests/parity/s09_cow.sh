@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
-# S09 — snapshot COW acceptance gate (K5 I1, 14.17 §4): modify the origin
+# S09 — snapshot COW acceptance gate (K5 I1 + I2, 14.17 §4): modify the origin
 # AFTER a snapshot, then clone — the head must see the NEW bytes (COW'd out,
 # the snapshot's copy preserved) and the clone must see the SNAPSHOT'S frozen
 # bytes (C `zfs clone` of a snapshot is a point-in-time view).
 #
 #   zfs   : both halves are C's native COW/clone semantics — the leg is the
 #           oracle the oxide side chases.
-#   oxide : the I1 COW half (head sees B, A preserved on the head's vdev)
-#           must hold; the clone-view half is I2's gate (the clone is the
-#           `fs::copy` byte-copy model until `sync_clone` lands) — a clone
-#           that still reads the head's current data is the documented
-#           pending state (SKIP, 14.17 §4 I2 "clone = COW view").
+#   oxide : I1's COW half (head sees B, A preserved on the head's vdev) plus
+#           I2's shared-objset clone half (the clone's data objects are
+#           `sync_clone`d onto the head's holder — a true point-in-time view).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 ORIGIN="$POOL/plainds"
@@ -96,12 +94,11 @@ elif [ "$BACKEND" = oxide ]; then
     RC=$?; ERR="$(cat "$WORK/err.txt")"
     assert_rc 0 "$RC" "read clone f"
 
-    if [ "$(md5of "$WORK/k5s09-clone.bin")" = "$(md5of "$WORK/k5s09-a.bin")" ]; then
-        ok "clone sees the SNAPSHOT's data"
-    else
-        cleanup
-        skip "K5 I2 pending: the clone reads the head's CURRENT data (the fs::copy byte-copy model), not the snapshot's frozen data — the snapshot COW (I1) preserved A on the head's vdev; the clone's snapshot-view is I2's sync_clone (14.17 §4 I2)"
-    fi
+    assert_eq "clone sees the SNAPSHOT's data" "$(md5of "$WORK/k5s09-a.bin")" "$(md5of "$WORK/k5s09-clone.bin")"
+    "$OFS" fs read "$ORIGIN" f > "$WORK/k5s09-head2.bin" 2>"$WORK/err.txt"
+    RC=$?; ERR="$(cat "$WORK/err.txt")"
+    assert_rc 0 "$RC" "read origin f (post-clone)"
+    assert_eq "origin unchanged by the clone read" "$(md5of "$WORK/k5s09-b.bin")" "$(md5of "$WORK/k5s09-head2.bin")"
 
     cleanup
 

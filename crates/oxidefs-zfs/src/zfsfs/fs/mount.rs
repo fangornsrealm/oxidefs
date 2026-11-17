@@ -77,6 +77,8 @@ impl Zfs {
                 space_sink: None,
                 layout: Layout::Zfsfs,
                 snap_txg: None,
+                data_map: alloc::vec::Vec::new(),
+                is_clone: false,
             },
         })
     }
@@ -193,6 +195,8 @@ impl Zfs {
                 space_sink: None,
                 layout: Layout::C,
                 snap_txg: None,
+                data_map: alloc::vec::Vec::new(),
+                is_clone: false,
             },
         })
     }
@@ -255,6 +259,8 @@ impl Zfs {
             space_sink: None,
             layout: Layout::Zfsfs,
             snap_txg: None,
+            data_map: alloc::vec::Vec::new(),
+            is_clone: false,
         };
         let mut zfs = Zfs { inner };
         // Persist the (crash-cleaned) header + superblock so the durable
@@ -293,6 +299,28 @@ impl Zfs {
     #[must_use]
     pub fn snap_txg(&self) -> Txg {
         self.inner.snap_txg.unwrap_or(Txg::INITIAL)
+    }
+
+    /// Wire the clone's data-object map (K5 I2): the `(zoid, data-object id)`
+    /// pairs for this namespace's data objects, `sync_clone`d from the
+    /// origin snapshot's at clone time. A head omits this call (identity:
+    /// a zoid's data object is object `zoid` itself). Marking the namespace
+    /// a clone also arms the `free_zoid` shared-record guard (the znode
+    /// table + root ZAP are shared with the head, so only the clone's own
+    /// data object is freed on a file free).
+    #[must_use]
+    pub fn with_clone_data_map(mut self, data_map: alloc::vec::Vec<(u64, u64)>) -> Self {
+        self.inner.data_map = data_map;
+        self.inner.is_clone = true;
+        self
+    }
+
+    /// Whether this namespace is a clone (K5 I2): its data objects are the
+    /// clone's own (`sync_clone`d from the snapshot's), shared with the head
+    /// at the block level, COW'd on write.
+    #[must_use]
+    pub fn is_clone(&self) -> bool {
+        self.inner.is_clone
     }
 
     /// Close the dataset, handing back the pool superblock (every write is

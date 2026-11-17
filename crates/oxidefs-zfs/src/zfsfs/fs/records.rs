@@ -387,7 +387,16 @@ pub(super) fn init_dir_zap(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()
         txg,
         c.shared.exec.as_ref(),
     )?;
-    os.write(zoid, 0, micro, txg, &c.shared.arc, c.shared.exec.as_ref())?;
+    // K5 I2: a clone's directory ZAP is its own object (`data_obj`), not the
+    // head's.
+    os.write(
+        c.data_obj(zoid),
+        0,
+        micro,
+        txg,
+        &c.shared.arc,
+        c.shared.exec.as_ref(),
+    )?;
     c.sb = os.close();
     Ok(())
 }
@@ -431,16 +440,20 @@ pub(super) fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
         c.shared.exec.as_ref(),
     )?;
     let snap_txg = c.snap_txg.unwrap_or(Txg::INITIAL);
+    // K5 I2: a clone frees its own data object (`data_obj`), not the head's.
+    let obj = c.data_obj(zoid);
     let freed_data =
-        match os.free_object_gated(zoid, txg, snap_txg, &c.shared.arc, c.shared.exec.as_ref()) {
+        match os.free_object_gated(obj, txg, snap_txg, &c.shared.arc, c.shared.exec.as_ref()) {
             Ok(bytes) => bytes.saturating_sub(DNODE_BYTES),
             Err(Error::NotFound) => 0,
             Err(e) => return Err(e),
         };
     // A C dataset has no object-1 znode table: the dnode (its bonus *is*
     // the record) and its unique data blocks are freed by the gated free
-    // above. The zfsfs layout additionally zeroes its object-1 table slot.
-    if c.layout == Layout::Zfsfs {
+    // above. The zfsfs layout additionally zeroes its object-1 table slot —
+    // but a clone's znode table is **shared** with the head, so a clone
+    // leaves it alone (only a head owns its record).
+    if c.layout == Layout::Zfsfs && !c.is_clone {
         os.write(
             ZFS_ZNODE_OBJECT,
             zoid,

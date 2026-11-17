@@ -87,6 +87,7 @@ pub use oxidefs_zfs::zvol::{zvol_default_volblocksize, zvol_volsize_to_reservati
 use serde::{Deserialize, Serialize};
 
 mod anypool;
+mod clones;
 mod datasets;
 mod list;
 mod props;
@@ -110,6 +111,7 @@ pub use zpl::{
 };
 // The private helpers the sibling submodules and the tests share (a glob in
 // this module makes them reachable through each submodule's `use super::*;`).
+use clones::*;
 use props::*;
 use registry::*;
 

@@ -12,13 +12,15 @@ impl Dnode {
         self.inner.lock().phys.dn_flags
     }
 
-    /// Whether this dnode is a clone (C `DNODE_CLONE`).
+    /// Whether this dnode is a clone (codebase extension; C tracks sharing
+    /// by block birth — see [`super::dnode_flags`]).
     #[must_use]
     pub fn is_clone(&self) -> bool {
         self.flags() & dnode_flags::CLONE != 0
     }
 
-    /// Whether this dnode's blocks are shared with a clone (C `DNODE_CLONED`).
+    /// Whether this dnode's blocks are shared with a clone (codebase
+    /// extension; C tracks sharing by block birth).
     #[must_use]
     pub fn is_cloned(&self) -> bool {
         self.flags() & dnode_flags::CLONED != 0
@@ -27,13 +29,11 @@ impl Dnode {
     /// Make this dnode a clone of `origin` (C `dnode_sync_clone`, driven by
     /// `dsl_dataset_clone_sync`): copy the origin's on-disk geometry (type /
     /// data block size / bonus / checksum / compress) and its block map —
-    /// the **shared** blkptrs, birth included — and set the clone flags on
-    /// both sides:
-    ///
-    /// - this dnode gains [`dnode_flags::CLONE`] | [`dnode_flags::CLONED_OBJECT`]
-    ///   (it is a clone, and its object is a clone object);
-    /// - `origin` gains [`dnode_flags::CLONED`] | [`dnode_flags::CLONE_OBJECT`]
-    ///   (it has been cloned, and its object is a clone origin).
+    /// the **shared** blkptrs, birth included — and mark the clone
+    /// relationship on both sides with the codebase extension bits
+    /// ([`dnode_flags::CLONE`] | [`dnode_flags::CLONED_OBJECT`] here, and
+    /// [`dnode_flags::CLONED`] | [`dnode_flags::CLONE_OBJECT`] on `origin`;
+    /// C itself sets no such flags — sharing is tracked by block birth):
     ///
     /// The clone's block map is a **point-in-time snapshot** of the origin's
     /// (the C `dn_dnext` read-through equivalent): the clone sees exactly the

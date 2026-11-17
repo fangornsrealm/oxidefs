@@ -290,3 +290,256 @@ fn a_write_after_reopen_continues_the_counter() {
         "the birth advanced past the first write (no restart at Txg::MINIMUM)"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// K5 I2 — shared-objset snapshot / clone (C `dsl_dataset_clone_sync`)
+// ─────────────────────────────────────────────────────────────────────
+// The snapshot's and the clone's data objects are `sync_clone`d
+// point-in-time copies of the head's (shared at the block level): a head
+// COW write after the snapshot leaves the snapshot's frozen bytes intact,
+// and a clone — whose objects were captured **from the snapshot's** —
+// reads them, not the head's newer state (the `fs::copy` byte-copy bug
+// this model replaces).
+
+/// The level-0 block's DVA offset + logical birth for an arbitrary object
+/// `obj` (the snapshot's and the clone's data objects are their own objects
+/// in the shared objset, so this keys on the object id, not the zoid).
+fn obj_block(zfs: &Zfs, obj: u64, blk: u64) -> (u64, u64) {
+    let c = &zfs.inner;
+    let os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        TXG,
+        c.shared.exec.as_ref(),
+    )
+    .unwrap();
+    let bp = os.dnode(obj).unwrap().block(0, blk).unwrap();
+    (bp.blk_dva[0].offset, bp.birth_word[1])
+}
+
+/// A block's bytes through the objset read path for an arbitrary object `obj`
+/// (the way a snapshot / clone read takes them, through its **own** object's
+/// block map — the head's mapping is bypassed).
+fn obj_block_bytes(zfs: &Zfs, obj: u64, blk: u64) -> Vec<u8> {
+    let c = &zfs.inner;
+    let mut os = Objset::open(
+        c.sb.clone(),
+        &c.shared.arc,
+        c.os_id,
+        TXG,
+        c.shared.exec.as_ref(),
+    )
+    .unwrap();
+    os.read(obj, blk, TXG, &c.shared.arc, c.shared.exec.as_ref())
+        .unwrap()
+}
+
+#[test]
+fn a_clone_sees_the_snapshot_data_even_after_the_head_modified() {
+    let mem = fresh_mem();
+    let mut zfs = make_fs(mem.clone());
+
+    // Head: the pre-snapshot data.
+    let zoid = zfs
+        .create(ZFS_ROOT_OBJECT, b"f", TXG, 100, 0, 0, 0o644)
+        .unwrap();
+    let data_old: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    zfs.write(zoid, 0, &data_old, TXG, 100).unwrap();
+
+    // Snapshot: consumes the gate's slot, then materializes the snapshot's
+    // data objects — the point-in-time capture of the head's block map.
+    let snap = zfs.snapshot_txg().unwrap();
+    let snap_map = zfs.materialize_snapshot(snap).unwrap();
+    assert_eq!(snap_map.len(), 1, "one data object (the file)");
+    let (snap_zoid, snap_obj) = snap_map[0];
+    assert_eq!(
+        snap_zoid, zoid,
+        "the head is identity: zoid is the data object"
+    );
+    let (shared_off, shared_birth) = obj_block(&zfs, snap_obj, 0);
+    assert!(
+        shared_birth <= snap.to_u64(),
+        "the snapshot's block (birth {shared_birth}) is shared"
+    );
+
+    // Head continues after the snapshot: its overwrite COWs its own object
+    // away from the shared block (I1), the snapshot's copy keeps the old
+    // bytes (I2: the capture survives the re-pointing).
+    let data_head: Vec<u8> = (0..4096u32).map(|i| ((i * 7) % 251) as u8).collect();
+    zfs = zfs.with_snap_txg(snap);
+    zfs.write(zoid, 0, &data_head, TXG, 100).unwrap();
+    assert_eq!(
+        zfs.read(zoid, 0, 4096, TXG).unwrap(),
+        data_head,
+        "the head sees its post-snapshot write"
+    );
+    assert_eq!(
+        obj_block_bytes(&zfs, snap_obj, 0),
+        data_old,
+        "the snapshot object keeps the frozen bytes despite the head's COW"
+    );
+
+    // Clone: mounts the head's vdev (the shared objset) and materializes its
+    // data objects from the **snapshot's** — not the head's current state (a
+    // byte-copy clone would have picked up `data_head`; that is the bug the
+    // shared-objset model removes).
+    let mut base = reopen(&mem);
+    let clone_map = base.materialize_clone(&snap_map, snap).unwrap();
+    assert_eq!(clone_map.len(), 1);
+    let (clone_zoid, clone_obj) = clone_map[0];
+    assert_eq!(clone_zoid, zoid, "the clone keeps the snapshot's zoid key");
+    assert_ne!(
+        clone_obj, snap_obj,
+        "the clone's object is a fresh allocation"
+    );
+    let mut clone = base.with_snap_txg(snap).with_clone_data_map(clone_map);
+    assert!(clone.is_clone(), "the namespace is armed as a clone");
+
+    // The clone reads the frozen snapshot data — **not** the head's newer
+    // bytes (the S02 / S09 core, now with the COW guarantee).
+    assert_eq!(
+        clone.read(zoid, 0, 4096, TXG).unwrap(),
+        data_old,
+        "the clone sees the snapshot's frozen data, not the head's post-snapshot write"
+    );
+
+    // A clone write COWs the shared block (the gate is armed on the clone
+    // too): the clone sees its own bytes, the shared block — the snapshot's
+    // copy — is untouched at the block level, and the head keeps its own.
+    let data_clone: Vec<u8> = (0..4096u32).map(|i| ((i * 11) % 251) as u8).collect();
+    clone.write(zoid, 0, &data_clone, TXG, 100).unwrap();
+    assert_eq!(
+        clone.read(zoid, 0, 4096, TXG).unwrap(),
+        data_clone,
+        "the clone sees its own write"
+    );
+    let (clone_off, clone_birth) = obj_block(&clone, clone_obj, 0);
+    assert_ne!(
+        clone_off, shared_off,
+        "the clone's write COW'd to a fresh allocation"
+    );
+    assert!(
+        clone_birth > snap.to_u64(),
+        "the clone's fresh block is born past the snapshot (birth {clone_birth} > snap {})",
+        snap.to_u64()
+    );
+    assert_eq!(
+        vdev_block_bytes(&mem, shared_off, 4096),
+        data_old,
+        "the origin's shared block is not re-allocated (block-level guarantee)"
+    );
+    assert_eq!(
+        obj_block_bytes(&zfs, snap_obj, 0),
+        data_old,
+        "the snapshot object's bytes are intact"
+    );
+    assert_eq!(
+        zfs.read(zoid, 0, 4096, TXG).unwrap(),
+        data_head,
+        "the head is untouched by the clone's write"
+    );
+}
+
+#[test]
+fn a_clone_write_cow_s_only_the_touched_block_and_keeps_the_others_shared() {
+    let mem = fresh_mem();
+    let mut zfs = make_fs(mem.clone());
+
+    // Head: two blocks (7s, 9s).
+    let zoid = zfs
+        .create(ZFS_ROOT_OBJECT, b"f", TXG, 100, 0, 0, 0o644)
+        .unwrap();
+    let mut data_old: Vec<u8> = (0..4096).map(|_| 7u8).collect();
+    data_old.extend((0..4096).map(|_| 9u8));
+    zfs.write(zoid, 0, &data_old, TXG, 100).unwrap();
+
+    let snap = zfs.snapshot_txg().unwrap();
+    let snap_map = zfs.materialize_snapshot(snap).unwrap();
+    let (snap_zoid, snap_obj) = snap_map[0];
+    assert_eq!(snap_zoid, zoid);
+    let (off0, birth0) = obj_block(&zfs, snap_obj, 0);
+    let (off1, birth1) = obj_block(&zfs, snap_obj, 1);
+    assert!(
+        birth0 <= snap.to_u64() && birth1 <= snap.to_u64(),
+        "both pre-snapshot blocks are shared"
+    );
+
+    // Head: overwrite block 0 only — it COWs to a fresh block; block 1
+    // stays shared with the snapshot.
+    let data_head0: Vec<u8> = (0..4096).map(|_| 13u8).collect();
+    zfs = zfs.with_snap_txg(snap);
+    zfs.write(zoid, 0, &data_head0, TXG, 100).unwrap();
+
+    // Clone from the snapshot's objects.
+    let mut base = reopen(&mem);
+    let clone_map = base.materialize_clone(&snap_map, snap).unwrap();
+    let (clone_zoid, clone_obj) = clone_map[0];
+    assert_eq!(clone_zoid, zoid);
+    let mut clone = base.with_snap_txg(snap).with_clone_data_map(clone_map);
+
+    // Both blocks of the clone read the frozen snapshot data.
+    assert_eq!(
+        clone.read(zoid, 0, 8192, TXG).unwrap(),
+        data_old,
+        "the clone sees the snapshot's two blocks, not the head's block 0"
+    );
+    // The head sees its own block 0 and the (still shared) block 1.
+    let mut head_view: Vec<u8> = data_head0;
+    head_view.extend((0..4096).map(|_| 9u8));
+    assert_eq!(
+        zfs.read(zoid, 0, 8192, TXG).unwrap(),
+        head_view,
+        "the head sees its COW'd block 0 and the shared block 1"
+    );
+
+    // Clone: overwrite block 1 only — it COWs to a fresh block; block 0
+    // stays shared with the snapshot.
+    let data_clone1: Vec<u8> = (0..4096).map(|_| 17u8).collect();
+    clone.write(zoid, 4096, &data_clone1, TXG, 100).unwrap();
+
+    // Clone: [the shared old block 0, its own block 1].
+    let mut clone_view: Vec<u8> = (0..4096).map(|_| 7u8).collect();
+    clone_view.extend(data_clone1.iter().copied());
+    assert_eq!(
+        clone.read(zoid, 0, 8192, TXG).unwrap(),
+        clone_view,
+        "the clone keeps its shared block 0 and reads its own block 1"
+    );
+
+    // Block level: both shared blocks are untouched (the origin's bytes are
+    // intact); the clone's block 0 still shares the snapshot's home, its
+    // block 1 is a fresh allocation born past the snapshot.
+    assert_eq!(
+        vdev_block_bytes(&mem, off0, 4096),
+        vec![7u8; 4096],
+        "shared block 0 is not re-allocated"
+    );
+    assert_eq!(
+        vdev_block_bytes(&mem, off1, 4096),
+        vec![9u8; 4096],
+        "shared block 1 is not re-allocated"
+    );
+    let (c_off0, _) = obj_block(&clone, clone_obj, 0);
+    assert_eq!(
+        c_off0, off0,
+        "the clone's block 0 is still shared with the snapshot"
+    );
+    let (c_off1, c_birth1) = obj_block(&clone, clone_obj, 1);
+    assert_ne!(
+        c_off1, off1,
+        "the clone's block 1 COW'd to a fresh allocation"
+    );
+    assert!(
+        c_birth1 > snap.to_u64(),
+        "the clone's block 1 is born past the snapshot (birth {c_birth1} > snap {})",
+        snap.to_u64()
+    );
+
+    // The head is untouched by the clone's write.
+    assert_eq!(
+        zfs.read(zoid, 0, 8192, TXG).unwrap(),
+        head_view,
+        "the head's view is unchanged by the clone's COW"
+    );
+}

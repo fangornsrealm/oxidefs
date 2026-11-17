@@ -246,6 +246,19 @@ struct Inner {
     /// is the DSL snapshot record's `ds_creation_txg`, not the data plane's
     /// counter.
     snap_txg: Option<Txg>,
+    /// The clone's data-object map (K5 I2): the `(zoid, clone data-object id)`
+    /// pairs for this namespace's data objects. Empty for a head (identity:
+    /// a zoid's data object is object `zoid` itself); populated for a clone
+    /// (its data objects are `sync_clone`d from the snapshot's, so the clone
+    /// reads / writes its own objects, not the head's). The reserved objects
+    /// (1–4: the znode table, root ZAP, header, FUID) are shared with the
+    /// head and are never in this map.
+    data_map: alloc::vec::Vec<(u64, u64)>,
+    /// Whether this namespace is a clone (K5 I2): its metadata (the znode
+    /// table, the root ZAP) is **shared** with the head, so a `free_zoid`
+    /// frees only the clone's own data object, not the shared znode record
+    /// (a head owns its record and zeroes it on free, as before).
+    is_clone: bool,
 }
 
 /// The znode storage layout of a mounted dataset (K9 G3.3 I2).
@@ -277,6 +290,23 @@ impl Layout {
             return Err(Error::NotSupported);
         }
         Ok(())
+    }
+}
+
+impl Inner {
+    /// The physical data-object id for zoid `zoid` (K5 I2): this namespace's
+    /// `data_map` entry if present, else `zoid` itself (the head's identity).
+    /// The reserved objects (1–4) are shared with the head and never mapped, so
+    /// they fall through to identity. A clone's data objects were `sync_clone`
+    ///d from the snapshot's, so a clone reads / writes its own object id for a
+    /// mapped zoid — the head keeps reading / writing its own.
+    #[must_use]
+    pub(crate) fn data_obj(&self, zoid: u64) -> u64 {
+        self.data_map
+            .iter()
+            .find(|(z, _)| *z == zoid)
+            .map(|(_, o)| *o)
+            .unwrap_or(zoid)
     }
 }
 
@@ -370,6 +400,7 @@ impl Zfs {
 // Area modules (split out of this file, 2026-10)
 // ─────────────────────────────────────────────────────────────────────
 
+mod clone;
 mod data;
 mod dir;
 mod itx;
@@ -390,6 +421,8 @@ pub use superblock::read_superblock;
 // modules (the VFS ops in `vfs.rs`), so the facade itself never names them —
 // allow the unused-import lint on those globs. Their items carry
 // `#![allow(dead_code)]` in their own modules for the same cross-sibling reason.
+#[allow(unused_imports)]
+use clone::*;
 #[allow(unused_imports)]
 use data::*;
 #[allow(unused_imports)]

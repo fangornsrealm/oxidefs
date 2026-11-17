@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// A dataset record being destroyed, with the data-plane facts needed to
+/// release its objects (K5 I2).
+struct DestroyCandidate {
+    /// The dataset's full name.
+    full: String,
+    /// The clone's origin snapshot's creation txg (the birth gate for
+    /// releasing its own objects), or [`Txg::INITIAL`] for a non-clone.
+    origin_txg: Txg,
+}
+
 impl Pool {
     /// Create a filesystem dataset (C `zfs create <pool>/<name>`).
     ///
@@ -39,9 +49,13 @@ impl Pool {
 
     /// Destroy a dataset (C `zfs destroy <pool>/<name>`).
     ///
-    /// A destroyed **clone**'s ZPL vdev file (`<root>/fs/<name>.vdev`) is
-    /// removed too (the data plane: each ZPL dataset owns its vdev, so a
-    /// clone's copy goes with the registry record).
+    /// The destroyed dataset's data plane is cleaned up too (K5 I2, the
+    /// shared-objset model): its descriptor's objects are released
+    /// birth-gated on the holder (the blocks a surviving snapshot / clone
+    /// still references are deliberately leaked, never corrupted), its
+    /// descriptor is removed, and an owned vdev file is removed once the
+    /// holder is unreferenced (a shared holder that still carries other
+    /// live datasets' objects is kept).
     ///
     /// # Errors
     ///
@@ -55,7 +69,9 @@ impl Pool {
     /// `defer` (C `zfs destroy -d`, snapshot-only) is not refused by the
     /// hold / clone gates: C `dsl_destroy.c:323-333` *parks* a held or
     /// cloned snapshot (record survives, `DS_FLAG_DEFER_DESTROY`) — see
-    /// [`DslPool::destroy_one_snap`]'s deferred path.
+    /// [`DslPool::destroy_one_snap`]'s deferred path; a parked snapshot's
+    /// data plane survives with its record (its objects are still
+    /// referenced, its cleanup is skipped by the record-gone check).
     pub fn destroy_dataset(
         &mut self,
         name: &str,
@@ -63,26 +79,181 @@ impl Pool {
         recursive: bool,
         defer: bool,
     ) -> OxideResult<()> {
-        // The destroyed dataset's ZPL vdev file (full name), captured before
-        // the registry record goes (NLL).
-        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
-        let zv = self
-            .pool
-            .resolve_name(name)
-            .ok()
-            .map(|full| zpl_vdev_path(root, &full));
-        match self.pool.destroy_dataset(name, txg, recursive, defer) {
-            Ok(()) => {
-                if let Some(path) = zv {
-                    match fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(_) => return Err(Error::Io),
-                    }
-                }
-                Ok(())
+        // The data-plane cleanup candidates (record names) are captured
+        // before the registry records go (NLL).
+        let candidates = self.destroy_candidates(name, recursive)?;
+        self.pool.destroy_dataset(name, txg, recursive, defer)?;
+        for c in candidates {
+            // Only clean datasets whose records actually went (a deferred /
+            // parked snapshot survives — so do its objects and descriptor).
+            if self.pool.dataset_by_name(&c.full).is_some() {
+                continue;
             }
-            Err(e) => Err(e),
+            self.cleanup_destroyed(&c, txg);
+        }
+        Ok(())
+    }
+
+    /// The data-plane cleanup candidates of a destroy (K5 I2): the requested
+    /// head, and for `recursive` — every descendant filesystem and each
+    /// node's snapshots (the children first, then the head's own snapshots,
+    /// and the requested head **last** — a holder file's deletion must come
+    /// after the object releases that live on the same file).
+    fn destroy_candidates(
+        &self,
+        name: &str,
+        recursive: bool,
+    ) -> OxideResult<Vec<DestroyCandidate>> {
+        let full = self.pool.resolve_name(name)?;
+        if !recursive {
+            return Ok(vec![self.candidate(&full)]);
+        }
+        let nodes = self.pool.descendants_of(&full)?;
+        let mut out: Vec<DestroyCandidate> = Vec::new();
+        for n in &nodes {
+            if n == &full {
+                continue;
+            }
+            out.push(self.candidate(n));
+            out.extend(self.snap_candidates(n));
+        }
+        out.extend(self.snap_candidates(&full));
+        out.push(self.candidate(&full));
+        Ok(out)
+    }
+
+    /// The candidate for one record (the clone bookkeeping from the record
+    /// itself: its origin snapshot's creation txg is the gate for releasing
+    /// its own objects on a real-vdev holder).
+    fn candidate(&self, full: &str) -> DestroyCandidate {
+        let origin_txg = match self.pool.dataset_by_name(full) {
+            Some(d) if d.dd.dd_origin_obj != 0 => self
+                .pool
+                .dataset(d.dd.dd_origin_obj)
+                .map(|s| Txg::from_u64(s.ds.ds_creation_txg))
+                .unwrap_or(Txg::INITIAL),
+            _ => Txg::INITIAL,
+        };
+        DestroyCandidate {
+            full: full.to_string(),
+            origin_txg,
+        }
+    }
+
+    /// The candidate(s) for `head`'s snapshots (name order — `snapnames` is
+    /// a `BTreeMap`).
+    fn snap_candidates(&self, head: &str) -> Vec<DestroyCandidate> {
+        let Some(ds) = self.pool.dataset_by_name(head) else {
+            return Vec::new();
+        };
+        ds.snapnames
+            .keys()
+            .map(|tag| DestroyCandidate {
+                full: format!("{head}@{tag}"),
+                origin_txg: Txg::INITIAL,
+            })
+            .collect()
+    }
+
+    /// Clean up a destroyed dataset's data plane (K5 I2) — **best-effort**
+    /// (a successful record-level destroy must not be reported failed):
+    /// a descriptor's objects are released birth-gated on the holder (the
+    /// shared blocks deliberately leaked), the descriptor is removed, and
+    /// an owned vdev file is removed once the holder is unreferenced.
+    fn cleanup_destroyed(&self, c: &DestroyCandidate, txg: Txg) {
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        let path = zpl_vdev_path(root, &c.full);
+        if !path.is_file() {
+            return; // a registry-only dataset: no data plane
+        }
+        match read_sidecar(&path) {
+            Ok(Some(sc)) => {
+                // A descriptor-owned dataset (a snapshot, or a clone /
+                // post-promote head): release its objects on the holder,
+                // remove the descriptor, and the holder file once unreferenced.
+                let holder = sc.origin_head;
+                let gate = Txg::from_u64(sc.gate);
+                self.free_sidecar_objects(&holder, &sc.map, gate, txg);
+                remove_file_quiet(&path);
+                if !self.holder_referenced(root, &holder) {
+                    remove_file_quiet(&zpl_vdev_path(root, &holder));
+                }
+            }
+            Ok(None) => {
+                // The dataset owns its vdev (a plain head, or the old head
+                // after a promote): release its **own** objects — the
+                // holder's data objects minus the ones the holder's live
+                // descriptors own (the other datasets' SCD / CM objects) —
+                // then remove the file once the holder is unreferenced
+                // (a shared holder is kept: its other datasets still read
+                // from it).
+                let holder = c.full.clone();
+                let sidecars = origin_sidecars(root, &holder).unwrap_or_default();
+                let taken: Vec<u64> = sidecars
+                    .iter()
+                    .flat_map(|s| s.map.iter().map(|&(_, o)| o))
+                    .collect();
+                let gate = sidecars
+                    .iter()
+                    .map(|s| Txg::from_u64(s.gate))
+                    .max()
+                    .unwrap_or(Txg::INITIAL)
+                    .max(c.origin_txg);
+                if let Ok(mut zfs) = zpl_mount(root, &holder, txg) {
+                    if let Ok(all) = zfs.data_object_ids(txg) {
+                        for obj in all {
+                            if taken.contains(&obj) {
+                                continue; // a holder sibling owns it
+                            }
+                            let _ = zfs.free_object_gated(obj, txg, gate);
+                        }
+                    }
+                    let _sb = zfs.close();
+                }
+                if !self.holder_referenced(root, &holder) {
+                    remove_file_quiet(&path);
+                }
+            }
+            Err(e) => {
+                // A corrupted descriptor: the data plane is already broken;
+                // the record went, so best-effort (the file is left).
+                eprintln!(
+                    "ofs: warning: corrupted descriptor at {}: {e:?}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Release a descriptor's data objects on its holder (K5 I2) —
+    /// best-effort (a missing holder file, a mount failure, and per-object
+    /// `NotFound` are all tolerated): a successful record-level destroy
+    /// must not be reported failed.
+    fn free_sidecar_objects(&self, holder: &str, map: &[(u64, u64)], gate: Txg, txg: Txg) {
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        if !zpl_vdev_path(root, holder).is_file() {
+            return;
+        }
+        let Ok(mut zfs) = zpl_mount(root, holder, txg) else {
+            return;
+        };
+        for &(_, obj) in map {
+            let _ = zfs.free_object_gated(obj, txg, gate);
+        }
+        let _sb = zfs.close();
+    }
+
+    /// Is the holder (its vdev file) still referenced by a live dataset
+    /// (K5 I2): a live record under the holder's name (a head / old head
+    /// owning identity objects), or a live descriptor on the holder (a
+    /// snapshot / clone whose objects live there).
+    fn holder_referenced(&self, root: &Path, holder: &str) -> bool {
+        if self.pool.dataset_by_name(holder).is_some() {
+            return true;
+        }
+        match origin_sidecars(root, holder) {
+            Ok(scs) => !scs.is_empty(),
+            Err(_) => false,
         }
     }
 
@@ -723,7 +894,17 @@ impl Pool {
         // after the snapshot is born at a strictly later slot and classifies
         // unique). A head without a zfsfs vdev keeps the caller's txg.
         let slot = self.snapshot_slot(head, txg)?;
-        self.pool.snapshot(head, tag, slot).map(|_| ())
+        let head_full = self.pool.resolve_name(head)?;
+        let snap_full = format!("{head_full}@{tag}");
+        self.pool.snapshot(head, tag, slot).map(|_| ())?;
+        // K5 I2: materialize the snapshot's SCD data objects on the holder
+        // and record the descriptor; a data-plane failure rolls the registry
+        // record back (all-or-nothing, as the clone half does).
+        if let Err(e) = self.materialize_snapshot_data(&snap_full, slot, txg) {
+            let _ = self.destroy_dataset(&snap_full, txg, false, false);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The snapshot's txg slot (K5 I0-A, `14.17` §2 G0): the head dataset's
@@ -742,6 +923,90 @@ impl Pool {
         let slot = zfs.snapshot_txg()?;
         let _sb = zfs.close();
         Ok(slot)
+    }
+
+    /// K5 I2 — materialize a snapshot's SCD data objects on the holder and
+    /// write the descriptor (the shared-objset model). `snap_full` is
+    /// `head@tag`; a head with no vdev file (registry-only, S06/S07) is a
+    /// record-only snapshot (nothing to freeze).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — a head descriptor that does not parse;
+    /// - [`Error::NoSpaceLeft`] — the holder is full for a fresh dnode;
+    /// - [`Error::Io`] — a file-system error writing the descriptor.
+    fn materialize_snapshot_data(
+        &mut self,
+        snap_full: &str,
+        gate: Txg,
+        txg: Txg,
+    ) -> OxideResult<()> {
+        let Some(head_full) = snap_full.rsplit_once('@').map(|(h, _)| h.to_string()) else {
+            return Ok(()); // malformed (no `@`): record-only
+        };
+        let Some((holder, own)) = self.snapshot_own_objects(&head_full)? else {
+            return Ok(()); // a registry-only head: no data plane
+        };
+        let pairs: Vec<(u64, u64)> = own.iter().copied().map(|o| (o, o)).collect();
+        let mut zfs = zpl_mount(self.root(), &holder, txg)?;
+        let snap_map = zfs.materialize_clone(&pairs, gate)?;
+        let _sb = zfs.close();
+        let sidecar = Sidecar {
+            kind: SidecarKind::Snapshot,
+            dataset: snap_full.to_string(),
+            origin_head: holder.clone(),
+            gate: gate.to_u64(),
+            map: snap_map.clone(),
+        };
+        if let Err(e) = write_sidecar(&zpl_vdev_path(self.root(), snap_full), &sidecar) {
+            self.free_sidecar_objects(&holder, &snap_map, gate, txg);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// K5 I2 — the holder + the head's **own** data objects to freeze (a
+    /// snapshot's SCD origin set). A real-vdev head is its own holder; its
+    /// own objects are the holder's data objects minus the ones the holder's
+    /// live snapshot / clone descriptors own. A post-promote head (a
+    /// descriptor at its own path) is a clone: its holder is the sidecar's
+    /// `origin_head` and its own objects are the sidecar's map values.
+    /// `None` for a head without a vdev file (registry-only).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] — a head descriptor that does not parse.
+    fn snapshot_own_objects(&self, head_full: &str) -> OxideResult<Option<(String, Vec<u64>)>> {
+        let root = self.root();
+        let path = zpl_vdev_path(root, head_full);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        match read_sidecar(&path)? {
+            Some(sc) => Ok(Some((
+                sc.origin_head,
+                sc.map.iter().map(|&(_, o)| o).collect(),
+            ))),
+            None => {
+                // A real-vdev head: its own objects = the holder's data
+                // objects minus the holder's live descriptors' objects.
+                let zfs = zpl_mount(root, head_full, Txg::MINIMUM)?;
+                let all = zfs.data_object_ids(Txg::MINIMUM)?;
+                let _sb = zfs.close();
+                let taken: Vec<u64> = origin_sidecars(root, head_full)?
+                    .iter()
+                    .flat_map(|s| s.map.iter().map(|&(_, o)| o))
+                    .collect();
+                let own: Vec<u64> = all.into_iter().filter(|o| !taken.contains(o)).collect();
+                Ok(Some((head_full.to_string(), own)))
+            }
+        }
+    }
+
+    /// The dataset's pool root (`<vdev-dir>`) — the parent the per-dataset
+    /// vdev / descriptor files live under (`<root>/fs/...`).
+    fn root(&self) -> &Path {
+        self.vdev.parent().unwrap_or_else(|| Path::new("."))
     }
 
     /// K5 §8 D15 — `zfs snapshot -r <head>@<tag>`: create `head@tag` and
@@ -777,11 +1042,24 @@ impl Pool {
         if !existing.is_empty() {
             return Ok(RecursiveSnapshot::AlreadyExists(existing));
         }
+        let mut created: Vec<String> = Vec::new();
         for n in &nodes {
             // K5 I0-A: each node consumes its own head's slot (its own
             // vdev's counter) — the same rule as [`Self::snapshot`].
             let slot = self.snapshot_slot(n, txg)?;
+            let snap_full = format!("{n}@{tag}");
             self.pool.snapshot(n, tag, slot)?;
+            // K5 I2: materialize this node's SCD objects + descriptor; a
+            // failure rolls back this node and every earlier one
+            // (all-or-nothing across the tree).
+            if let Err(e) = self.materialize_snapshot_data(&snap_full, slot, txg) {
+                let _ = self.destroy_dataset(&snap_full, txg, false, false);
+                for done in created.iter().rev() {
+                    let _ = self.destroy_dataset(done, txg, false, false);
+                }
+                return Err(e);
+            }
+            created.push(snap_full);
         }
         Ok(RecursiveSnapshot::Created)
     }
@@ -789,47 +1067,84 @@ impl Pool {
     /// Clone a snapshot into a new writable dataset (C `zfs clone
     /// <head>@<tag> <target>`).
     ///
-    /// The data plane follows COW isolation: when the origin head has a
-    /// ZPL vdev file (`<root>/fs/<head>.vdev`, an `ofs fs format`'d
-    /// dataset), the clone gets its **own** copy of that file (the
-    /// sanctioned one-vdev-per-ZPL-dataset model) — writes to the clone
-    /// can not touch the origin's bytes. The copy is rolled back if the
+    /// K5 I2 (the shared-objset model): the clone's data objects are
+    /// `sync_clone`d point-in-time copies of the snapshot's SCD objects,
+    /// living on the **holder** (the origin head's real vdev file) — the
+    /// clone gets a descriptor at `<root>/fs/<target>.vdev` (its
+    /// `(zoid, data-object)` map, the holder, the COW birth gate), not its
+    /// own copy of the head's bytes. A clone write COWs a shared block into
+    /// its own allocation, so it can not touch the origin's or the
+    /// snapshot's bytes. A registry-only snapshot (no descriptor) yields a
+    /// registry-only clone (graceful). The descriptor is rolled back if the
     /// registry clone fails.
     ///
     /// # Errors
     ///
     /// - [`Error::NotSupported`] — the origin is not a `head@tag` snapshot;
     /// - [`Error::AlreadyExists`] — the target exists;
-    /// - [`Error::DatasetNotFound`] — the origin snapshot, or the target's
-    ///   parent, does not exist.
+    /// - [`Error::DatasetNotFound`] — the origin head, the origin snapshot,
+    ///   or the target's parent does not exist.
     pub fn clone(&mut self, origin_snap: &str, target: &str, txg: Txg) -> OxideResult<()> {
-        // Resolve to full names for the vdev paths (the DSL resolves them
-        // the same way).
+        // The check phase, mirroring `dsl_dataset_clone`'s order exactly,
+        // so a refused clone leaves no descriptor behind.
         let origin_full = self.pool.resolve_name(origin_snap)?;
+        let (origin_head, tag) = origin_full.rsplit_once('@').ok_or(Error::NotSupported)?;
         let target_full = self.pool.resolve_name(target)?;
-        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
-        let src = origin_full
-            .split_once('@')
-            .map(|(head, _)| zpl_vdev_path(root, head));
-        let dst = zpl_vdev_path(root, &target_full);
-        let copied = if let Some(src) = src {
-            if src.is_file() && !dst.is_file() {
-                fs::create_dir_all(dst.parent().expect("a joined path has a parent"))
-                    .map_err(map_io)?;
-                fs::copy(&src, &dst).map_err(map_io)?;
-                true
-            } else {
-                false
+        if self.pool.dataset_by_name(&target_full).is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let head = self
+            .pool
+            .dataset_by_name(origin_head)
+            .ok_or(Error::DatasetNotFound)?;
+        if head.snap_lookup(tag).is_none() {
+            return Err(Error::DatasetNotFound);
+        }
+        if let Some(parent) = target_full.rsplit_once('/').map(|(p, _)| p) {
+            if self.pool.dataset_by_name(parent).is_none() {
+                return Err(Error::DatasetNotFound);
             }
+        }
+
+        // The data plane: materialize the clone's CM objects on the holder
+        // (only when the snapshot carries a descriptor; a registry-only
+        // snapshot yields a registry-only clone).
+        let root = self.root();
+        let snap_path = zpl_vdev_path(root, &origin_full);
+        let dst = zpl_vdev_path(root, &target_full);
+        let sc = if snap_path.is_file() {
+            read_sidecar(&snap_path)?
         } else {
-            false
+            None
         };
+        let mut cloned: Option<(String, Vec<(u64, u64)>, Txg)> = None;
+        if let Some(sc) = sc {
+            let gate = Txg::from_u64(sc.gate);
+            let holder = sc.origin_head.clone();
+            let origin_map = sc.map.clone();
+            let mut zfs = zpl_mount(root, &holder, txg)?;
+            let clone_map = zfs.materialize_clone(&origin_map, gate)?;
+            let _sb = zfs.close();
+            let sidecar = Sidecar {
+                kind: SidecarKind::Clone,
+                dataset: target_full.clone(),
+                origin_head: holder.clone(),
+                gate: gate.to_u64(),
+                map: clone_map.clone(),
+            };
+            if let Err(e) = write_sidecar(&dst, &sidecar) {
+                self.free_sidecar_objects(&holder, &clone_map, gate, txg);
+                return Err(e);
+            }
+            cloned = Some((holder, clone_map, gate));
+        }
         match self.pool.clone_dataset(&origin_full, &target_full, txg) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Roll the data-plane half back (the registry half failed).
-                if copied {
-                    let _ = fs::remove_file(&dst);
+                if let Some((holder, clone_map, gate)) = cloned {
+                    remove_file_quiet(&dst);
+                    self.free_sidecar_objects(&holder, &clone_map, gate, txg);
                 }
                 Err(e)
             }
@@ -846,7 +1161,45 @@ impl Pool {
     /// - [`Error::DatasetNotFound`] — no such dataset (or its origin
     ///   snapshot is gone).
     pub fn promote(&mut self, name: &str, txg: Txg) -> OxideResult<()> {
-        self.pool.promote_dataset(name, txg)
+        // K5 I2: capture the snapshot record that `promote_dataset` renames
+        // (`{origin_head}@{tag}` → `{clone_full}@{tag}`) so its descriptor
+        // can be moved to the new name (the destroy cleanup finds a
+        // snapshot's descriptor by the record's current name).
+        let rename = {
+            let full = self.pool.resolve_name(name)?;
+            if !full.contains('@') {
+                let d = self
+                    .pool
+                    .dataset_by_name(&full)
+                    .ok_or(Error::DatasetNotFound)?;
+                if d.dd.dd_origin_obj != 0 {
+                    d.origin_name
+                        .rsplit_once('@')
+                        .map(|(_, t)| (d.origin_name.clone(), format!("{full}@{t}")))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        self.pool.promote_dataset(name, txg)?;
+        if let Some((old_snap, new_snap)) = rename {
+            let root = self.root();
+            let old_path = zpl_vdev_path(root, &old_snap);
+            if old_path.is_file() {
+                if let Ok(Some(mut sc)) = read_sidecar(&old_path) {
+                    sc.dataset = new_snap.clone();
+                    let new_path = zpl_vdev_path(root, &new_snap);
+                    if let Err(e) = write_sidecar(&new_path, &sc) {
+                        remove_file_quiet(&new_path);
+                        return Err(e);
+                    }
+                    remove_file_quiet(&old_path);
+                }
+            }
+        }
+        Ok(())
     }
 
     // -- user holds (C `zfs hold` / `zfs release`) ------------------------

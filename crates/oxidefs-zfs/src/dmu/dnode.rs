@@ -517,8 +517,13 @@ pub const SPA_MAXBLOCKSIZE: u64 = 1 << 20;
 /// when it is read/written through the ARC.
 pub const SPILL_BLKID: u64 = u64::MAX - 1;
 
-/// The clone-tracking bits of `dn_flags` (C `include/sys/dnode.h` `DNODE_*`;
-/// MVP placement: the dnode's stored phys block, the `dn_flags` field):
+/// The dnode flags of `dn_flags` (`include/sys/dnode.h`).
+///
+/// The low nibble is reserved for C ZFS's real bits
+/// (`DNODE_FLAG_USED_BYTES` / `USERUSED_ACCOUNTED` / `SPILL_BLKPTR` /
+/// `USEROBJUSED_ACCOUNTED`). The clone-tracking bits are this codebase's
+/// extension (C has no such flags — sharing is tracked by block birth) and
+/// live in the high nibble so they never alias a C bit:
 ///
 /// | Flag                 | Meaning                                          |
 /// |----------------------|--------------------------------------------------|
@@ -527,18 +532,18 @@ pub const SPILL_BLKID: u64 = u64::MAX - 1;
 /// | [`CLONED_OBJECT`]    | the object (dataset) is a clone                  |
 /// | [`CLONE_OBJECT`]     | the object (dataset) is the origin of a clone    |
 pub mod dnode_flags {
-    /// `DNODE_CLONE` — this dnode is a clone: its blocks are (partially)
-    /// shared with the origin and are copy-on-written on write.
-    pub const CLONE: u8 = 0x01;
-    /// `DNODE_CLONED` — this dnode's blocks are shared with at least one
-    /// clone (freeing must be birth-gated so the shared blocks survive).
-    pub const CLONED: u8 = 0x02;
-    /// `DNODE_CLONED_OBJECT` — the object (dataset) is a clone (the clone
+    /// This dnode is a clone: its blocks are (partially) shared with the
+    /// origin and are copy-on-written on write.
+    pub const CLONE: u8 = 0x10;
+    /// This dnode's blocks are shared with at least one clone (freeing must
+    /// be birth-gated so the shared blocks survive).
+    pub const CLONED: u8 = 0x20;
+    /// The object (dataset) is a clone (the clone dataset's root dnode; C
+    /// `dsl_dataset_clone`).
+    pub const CLONED_OBJECT: u8 = 0x40;
+    /// The object (dataset) is the origin of at least one clone (the origin
     /// dataset's root dnode; C `dsl_dataset_clone`).
-    pub const CLONED_OBJECT: u8 = 0x04;
-    /// `DNODE_CLONE_OBJECT` — the object (dataset) is the origin of at least
-    /// one clone (the origin dataset's root dnode; C `dsl_dataset_clone`).
-    pub const CLONE_OBJECT: u8 = 0x08;
+    pub const CLONE_OBJECT: u8 = 0x80;
     /// `DNODE_FLAG_SPILL_BLKPTR` — the dnode references a spill block
     /// (`include/sys/dnode.h`; its `dn_spill` slot is a valid blkptr).
     pub const SPILL_BLKPTR: u8 = 0x04;

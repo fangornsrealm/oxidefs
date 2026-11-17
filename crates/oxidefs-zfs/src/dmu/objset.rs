@@ -305,6 +305,32 @@ impl Objset {
         Ok(())
     }
 
+    /// Commit (persist) a loaded object's dnode record (K5 I2, C
+    /// `dnode_sync` of a `dnode_sync_clone`d dnode): the durable half of a
+    /// [`crate::dmu::dnode::Dnode::sync_clone`] — the data + interior blocks
+    /// are **shared** with the origin (no fresh allocation), so only the
+    /// clone's dnode record (the copied phys + block map) needs writing.
+    /// The crash-consistent order (record → superblock) matches [`Self::write`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such (loaded) object;
+    /// - the mapped ZIO error on a write failure.
+    pub fn commit_dnode(
+        &mut self,
+        objid: u64,
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<()> {
+        let dn = self.dnode(objid).ok_or(Error::NotFound)?;
+        let dnode_bytes = dn.phys().to_bytes();
+        let offset = dn.dnode_offset;
+        self.refresh_used();
+        self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)?;
+        Ok(())
+    }
+
     /// Set the interior (indirect) block shift of a loaded object `objid`
     /// (C `dmu_object_alloc_ibs`'s `ibs` — the one seam C's `space_map_alloc`
     /// uses to give its dnodes `space_map_ibs = 14` instead of the
@@ -1079,6 +1105,21 @@ impl Objset {
         // Durable too (see `next_object` above).
         self.record_mut().claimed.insert(id);
         id
+    }
+
+    /// The objset's data object ids (K5 I2, C `dsl_dataset_clone_sync`'s
+    /// object walk): the allocated objects at or past the first ZPL zoid (5).
+    /// The reserved 1–4 zfsfs objects — the znode table, root ZAP, header,
+    /// FUID — are shared with the head and never materialized by a clone.
+    /// Sorted (the registry is a `BTreeMap`).
+    #[must_use]
+    pub fn data_object_ids(&self) -> alloc::vec::Vec<u64> {
+        self.record()
+            .objects
+            .keys()
+            .copied()
+            .filter(|&o| o >= 5)
+            .collect()
     }
 
     /// Whether object `objid` exists in this objset — held in memory or

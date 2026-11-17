@@ -49,7 +49,7 @@ impl Zfs {
         let io = zap_io(c, txg);
         // A directory with no ZAP block yet (a fresh C dataset's root — C
         // creates the child ZAP lazily on the first insert) is empty.
-        let mut zap = match Zap::open(c.sb.clone(), c.os_id, zoid, &io) {
+        let mut zap = match Zap::open(c.sb.clone(), c.os_id, c.data_obj(zoid), &io) {
             Ok(zap) => zap,
             Err(Error::NotFound) => return Ok(Vec::new()),
             Err(e) => return Err(e),
@@ -84,6 +84,9 @@ impl Zfs {
         let start_blk = offset / blocksize;
         let end_blk = (offset + len - 1) / blocksize;
         let mut out = Vec::with_capacity(len as usize);
+        // K5 I2: a clone reads its own data object for the zoid (`data_obj`),
+        // not the head's.
+        let obj = c.data_obj(zoid);
         let mut os = Objset::open(
             c.sb.clone(),
             &c.shared.arc,
@@ -92,7 +95,7 @@ impl Zfs {
             c.shared.exec.as_ref(),
         )?;
         for blk in start_blk..=end_blk {
-            let block = match os.read(zoid, blk, txg, &c.shared.arc, c.shared.exec.as_ref()) {
+            let block = match os.read(obj, blk, txg, &c.shared.arc, c.shared.exec.as_ref()) {
                 Ok(b) => b,
                 Err(Error::NotFound) => alloc::vec![0u8; blocksize as usize],
                 Err(e) => return Err(e),
