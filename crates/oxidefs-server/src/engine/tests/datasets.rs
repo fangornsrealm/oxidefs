@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: dataset verbs (snapshot / clone / promote / rename / volume).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// A volume write is durable across a pool reopen: 4 KiB at offset 0,
 /// a partial-block RMW mid-volume, and a hole read.
@@ -170,6 +170,61 @@ pub(super) fn snapshot_clone_promote_roundtrip() {
     assert!(pool.dataset("tank/data").is_none());
     assert!(pool.dataset("tank/cl1").is_none());
     assert!(pool.dataset("tank/cl1@s1").is_none());
+}
+
+/// K5 I0-A wiring pin: the snapshot's `ds_creation_txg` is the head's own
+/// txg slot (the COW birth gate's source of truth, `14.17` §2 G0) — consumed
+/// from the head's zfsfs counter (which advances past it and persists
+/// across a reopen), **not** the caller's `TXG`. A head without a zfsfs vdev
+/// (a registry-only dataset) keeps the caller's txg — the graceful fallback.
+#[test]
+pub(super) fn snapshot_consumes_the_heads_txg_slot() {
+    let root = temp_root("eng_k5_i0a");
+    let root = root.path();
+
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create data");
+        pool.create_dataset("plain", TXG)
+            .expect("create plain (registry-only)");
+    }
+    {
+        let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("format");
+        let f = zfs
+            .create(ZFS_ROOT_OBJECT, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("file");
+        // Takes the head's first slot (the counter starts there).
+        zfs.write(f, 0, b"pre-snap", TXG, FIXED_NOW).expect("write");
+    }
+
+    // The snapshot consumes the head's NEXT slot — strictly past the
+    // pre-snapshot write's (not the caller's `TXG`).
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    pool.snapshot("data", "s1", TXG).expect("snapshot");
+    let snap1 = pool.create_txg("tank/data@s1").expect("snap1 createtxg");
+    assert_eq!(
+        snap1, 2,
+        "the snapshot takes the head's next slot (the write took 1)"
+    );
+
+    // A registry-only head (no zfsfs vdev) keeps the caller's txg.
+    pool.snapshot("plain", "s1", TXG).expect("snapshot plain");
+    assert_eq!(
+        pool.create_txg("tank/plain@s1").expect("plain createtxg"),
+        TXG.to_u64(),
+        "no zfsfs vdev → the caller's txg (the graceful fallback)"
+    );
+
+    // The counter advance is durable: after a reopen, the next snapshot
+    // takes a strictly later slot (no restart at the caller's txg).
+    drop(pool);
+    let mut pool = Pool::open(root, "tank", TXG).expect("reopen");
+    pool.snapshot("data", "s2", TXG).expect("snapshot 2");
+    let snap2 = pool.create_txg("tank/data@s2").expect("snap2 createtxg");
+    assert!(
+        snap2 > snap1,
+        "the counter continues past the first snapshot ({snap2} > {snap1})"
+    );
 }
 
 /// K4 D05: rename the head (C `zfs rename` → `dsl_dir_rename`) — the

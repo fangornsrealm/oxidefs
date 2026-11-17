@@ -717,7 +717,31 @@ impl Pool {
     /// - [`Error::NotSupported`] — the head is itself a snapshot;
     /// - [`Error::AlreadyExists`] — the snapshot already exists.
     pub fn snapshot(&mut self, head: &str, tag: &str, txg: Txg) -> OxideResult<()> {
-        self.pool.snapshot(head, tag, txg).map(|_| ())
+        // K5 I0-A: the snapshot's `ds_creation_txg` is the head's own txg
+        // slot (the COW birth gate's source of truth) — consumed from the
+        // head's zfsfs counter, which advances past it (a block written
+        // after the snapshot is born at a strictly later slot and classifies
+        // unique). A head without a zfsfs vdev keeps the caller's txg.
+        let slot = self.snapshot_slot(head, txg)?;
+        self.pool.snapshot(head, tag, slot).map(|_| ())
+    }
+
+    /// The snapshot's txg slot (K5 I0-A, `14.17` §2 G0): the head dataset's
+    /// own advancing counter's next slot (assign current, then +1), persisted
+    /// with the counter in the head's zfsfs header so it survives a reopen.
+    /// A head without a zfsfs vdev (a registry-only dataset, never
+    /// `ofs fs format`'d) has no counter — the caller's txg stands in, and
+    /// the record lands exactly as before the slot counter existed.
+    fn snapshot_slot(&self, head: &str, fallback: Txg) -> OxideResult<Txg> {
+        let full = self.pool.resolve_name(head)?;
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        if !zpl_vdev_path(root, &full).is_file() {
+            return Ok(fallback);
+        }
+        let mut zfs = zpl_mount(root, &full, fallback)?;
+        let slot = zfs.snapshot_txg()?;
+        let _sb = zfs.close();
+        Ok(slot)
     }
 
     /// K5 §8 D15 — `zfs snapshot -r <head>@<tag>`: create `head@tag` and
@@ -754,7 +778,10 @@ impl Pool {
             return Ok(RecursiveSnapshot::AlreadyExists(existing));
         }
         for n in &nodes {
-            self.pool.snapshot(n, tag, txg)?;
+            // K5 I0-A: each node consumes its own head's slot (its own
+            // vdev's counter) — the same rule as [`Self::snapshot`].
+            let slot = self.snapshot_slot(n, txg)?;
+            self.pool.snapshot(n, tag, slot)?;
         }
         Ok(RecursiveSnapshot::Created)
     }

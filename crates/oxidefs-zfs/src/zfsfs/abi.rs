@@ -23,6 +23,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use oxidefs_core::Txg;
+
 use crate::dmu::phys::ZilHeader;
 
 // ─────────────────────────────────────────────────────────────────────
@@ -338,16 +340,27 @@ impl ZnodeRecord {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// ZfsHeader — the dataset header (248 bytes), object 3 block 0
+// ZfsHeader — the dataset header (256 bytes), object 3 block 0
 // ─────────────────────────────────────────────────────────────────────
 
-/// The dataset header (248 bytes): the [`ZilHeader`] (192 bytes, byte-for-byte
+/// The dataset header (256 bytes): the [`ZilHeader`] (192 bytes, byte-for-byte
 /// the C `zil_header_t`) followed by the dataset's scalar state. Stored at
 /// object [`ZFS_HEADER_OBJECT`], block 0, zero-padded to the block size.
 ///
 /// The [`ZilHeader`] is the first field so a reader can treat bytes
 /// `[0..192]` as the log header (the `zh_*` fields), matching the C layout
 /// where `zil_header_t` leads the objset's on-disk log state.
+///
+/// `next_txg` (K5 I0-A) is the dataset's own **advancing txg counter** for
+/// the standalone zfsfs data plane: every data-plane mutation (a `write`) and
+/// every snapshot consumes the next slot (assign current, then +1), and the
+/// slot is stamped as the written block's birth (`bp.birth_word[1]`) and the
+/// snapshot's `ds_creation_txg`. That is what makes the COW birth gate
+/// (`block.birth <= snap.ds_creation_txg → shared`) non-degenerate: the
+/// caller-supplied `txg` (pinned at `Txg::MINIMUM` on the standalone path)
+/// is no longer the source of truth for block birth. A C-layout dataset has
+/// no header object, so this counter is unused there (its blocks are birthed
+/// by the SPA `TxgManager`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct ZfsHeader {
@@ -369,11 +382,17 @@ pub struct ZfsHeader {
     /// C stores user/group quotas in `userquota`/`groupquota` ZAP objects;
     /// the MVP keeps them in a single per-owner table object (block `uid`/`gid`).
     pub quota_obj: u64,
+    /// `next_txg` — the dataset's next txg slot to hand out (K5 I0-A): the
+    /// standalone data plane's own advancing counter (the COW birth gate's
+    /// source of truth). Starts at [`Txg::MINIMUM`]; a pre-existing header
+    /// (written before this field existed) reads `0` here and the consumer
+    /// self-heals to `Txg::MINIMUM` on first use.
+    pub next_txg: u64,
 }
 
 impl ZfsHeader {
-    /// `sizeof` in bytes (192 + 7·8).
-    pub const SIZE: usize = 248;
+    /// `sizeof` in bytes (192 + 8·8).
+    pub const SIZE: usize = 256;
 
     /// A fresh header (zeroed ZIL header, the fixed scalars).
     #[must_use]
@@ -387,6 +406,7 @@ impl ZfsHeader {
             next_zoid,
             flags: 0,
             quota_obj: 0,
+            next_txg: Txg::MINIMUM.to_u64(),
         }
     }
 
@@ -409,6 +429,7 @@ impl ZfsHeader {
         self.next_zoid = self.next_zoid.swap_bytes();
         self.flags = self.flags.swap_bytes();
         self.quota_obj = self.quota_obj.swap_bytes();
+        self.next_txg = self.next_txg.swap_bytes();
     }
 }
 
@@ -656,8 +677,8 @@ mod tests {
     }
 
     #[test]
-    fn zfs_header_is_248_bytes() {
-        assert_eq!(core::mem::size_of::<ZfsHeader>(), 248);
+    fn zfs_header_is_256_bytes() {
+        assert_eq!(core::mem::size_of::<ZfsHeader>(), 256);
     }
 
     #[test]
@@ -671,6 +692,7 @@ mod tests {
         assert_eq!(offset_of(&h, &h.next_zoid), 224);
         assert_eq!(offset_of(&h, &h.flags), 232);
         assert_eq!(offset_of(&h, &h.quota_obj), 240);
+        assert_eq!(offset_of(&h, &h.next_txg), 248);
     }
 
     #[test]
@@ -678,13 +700,14 @@ mod tests {
         let mut h = ZfsHeader::new(0xdead_beef, 57);
         h.zh.zh_replay_seq = 99;
         h.quota_obj = 7777;
+        h.next_txg = 41;
         h.zh.set_log(crate::io::blkptr::BlkPtr::from_raw({
             let mut raw = crate::io::blkptr::BlkPtrRaw::ZERO;
             raw.blk_dva[0].word1 = 0x4000 >> crate::io::blkptr::SPA_MINBLOCKSHIFT;
             raw
         }));
         let bytes = h.to_bytes();
-        assert_eq!(bytes.len(), 248);
+        assert_eq!(bytes.len(), 256);
         assert_eq!(ZfsHeader::from_bytes(&bytes), h);
         let mut g = h;
         g.byteswap();

@@ -313,6 +313,50 @@ impl Znode {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Txg slots (K5 I0-A) — the dataset's own advancing txg counter
+// ─────────────────────────────────────────────────────────────────────
+
+impl Zfs {
+    /// Consume the dataset's next txg slot (K5 I0-A): the current counter
+    /// value is assigned to the caller's operation, then the counter advances
+    /// past it ("assign current, then +1"). Returns the slot (a [`Txg`]) the
+    /// operation's blocks are stamped with — the COW birth gate keys on these
+    /// slots (a block born at a slot ≤ a snapshot's slot is shared, > it is
+    /// unique), so a `write` stamps its blocks with the slot and a snapshot
+    /// stamps its `ds_creation_txg` with its slot.
+    ///
+    /// The counter is the standalone zfsfs path's own (its blocks are not
+    /// birthed by the SPA `TxgManager`); the caller-supplied `txg` is no
+    /// longer the source of truth for block birth on that path.
+    fn next_txg_slot(&mut self) -> Txg {
+        let c = &mut self.inner;
+        let slot = c.header.next_txg.max(Txg::MINIMUM.to_u64());
+        c.header.next_txg = slot.wrapping_add(1);
+        Txg::from_u64(slot)
+    }
+
+    /// Consume the dataset's next txg slot for a **snapshot** (K5 I0-A): the
+    /// snapshot's `ds_creation_txg` is this slot, and the counter advances
+    /// past it (so a block written after the snapshot is born at a strictly
+    /// later slot and classifies unique against the gate). The slot is the
+    /// caller's (the engine stamps it into the DSL snapshot record's
+    /// `ds_creation_txg`); the counter advance is persisted (the header is
+    /// durable truth), so it survives a reopen.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotSupported`] — a C-layout dataset (no zfsfs header object,
+    ///   whose blocks the SPA `TxgManager` births);
+    /// - the mapped ZIO error on the header persist failure.
+    pub fn snapshot_txg(&mut self) -> OxideResult<Txg> {
+        self.inner.layout.require_zfsfs_layout()?;
+        let slot = self.next_txg_slot();
+        self.persist_header_and_sb(slot)?;
+        Ok(slot)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Area modules (split out of this file, 2026-10)
 // ─────────────────────────────────────────────────────────────────────
 

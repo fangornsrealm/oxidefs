@@ -28,6 +28,7 @@ use crate::resume::ResumeToken;
 
 mod c_layout;
 mod common;
+mod cow;
 mod crash;
 mod fsync;
 mod quota;

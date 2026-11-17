@@ -354,6 +354,15 @@ impl Zfs {
         txg: Txg,
         now: u64,
     ) -> OxideResult<u64> {
+        // K5 I0-A: the standalone zfsfs path births its blocks with its own
+        // advancing per-dataset counter (assign current, then +1) — not the
+        // caller's txg (a C dataset's blocks are birthed by the SPA
+        // `TxgManager`, so a C mount keeps the caller's txg).
+        let txg = if self.inner.layout == Layout::Zfsfs {
+            self.next_txg_slot()
+        } else {
+            txg
+        };
         let mut rec = {
             let c = &self.inner;
             read_znode_record(c, zoid, txg)?
