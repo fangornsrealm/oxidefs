@@ -70,6 +70,9 @@ pub fn zpl_mount(root: &Path, name: &str, txg: Txg) -> OxideResult<Zfs> {
     if let Some(sink) = zpl_space_sink(root, name, txg) {
         zfs = zfs.with_space_sink(sink);
     }
+    if let Some(slot) = zpl_snap_txg(root, name, txg) {
+        zfs = zfs.with_snap_txg(slot);
+    }
     Ok(zfs)
 }
 
@@ -294,6 +297,39 @@ pub(super) fn zpl_space_sink(
         dsobj,
         txg,
     })))
+}
+
+/// The dataset's newest snapshot's creation txg (K5 I1) — the COW birth
+/// gate's `snap_txg`. Resolved from the head's DSL record: its `snapnames`
+/// map names each snapshot's dsobj, and the newest snapshot's
+/// `ds_creation_txg` is the gate (`birth <= snap_txg` → shared, `> it` →
+/// unique). `None` when the dataset has no pool record (standalone) or no
+/// snapshot — then the gate is `Txg::INITIAL` and the COW / gated-free paths
+/// behave exactly as before (in-place rewrites, unconditional frees).
+pub(super) fn zpl_snap_txg(root: &Path, name: &str, txg: Txg) -> Option<Txg> {
+    // The pool name is the dataset name's first segment (`tank/data/child`
+    // → `tank`) — `split_once` on the FIRST slash; a slashless dataset name
+    // is its own (unregistered) pool.
+    let pool_name = name.split_once('/').map(|(head, _)| head).unwrap_or(name);
+    let pool = Pool::open(root, pool_name, txg).ok()?;
+    let head_dsobj = pool.dataset_dsobj(name).ok()?;
+    let head = pool.pool.dataset(head_dsobj)?;
+    // The newest snapshot's creation txg (the max over the head's snapshots).
+    let mut newest: Option<Txg> = None;
+    for &snap_dsobj in head.snapnames.values() {
+        let Some(snap) = pool.pool.dataset(snap_dsobj) else {
+            continue;
+        };
+        let slot = snap.ds.ds_creation_txg;
+        if slot == 0 {
+            continue; // an un-created (registry-only) snapshot: no birth gate
+        }
+        newest = Some(match newest {
+            Some(cur) => cur.max(Txg::from_u64(slot)),
+            None => Txg::from_u64(slot),
+        });
+    }
+    newest
 }
 
 /// The DSL-layer [`SpaceSink`] (K5 D3.3/D3.4): reports the ZPL dataset's

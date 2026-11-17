@@ -76,6 +76,7 @@ impl Zfs {
                 blocksize,
                 space_sink: None,
                 layout: Layout::Zfsfs,
+                snap_txg: None,
             },
         })
     }
@@ -191,6 +192,7 @@ impl Zfs {
                 blocksize,
                 space_sink: None,
                 layout: Layout::C,
+                snap_txg: None,
             },
         })
     }
@@ -252,6 +254,7 @@ impl Zfs {
             blocksize,
             space_sink: None,
             layout: Layout::Zfsfs,
+            snap_txg: None,
         };
         let mut zfs = Zfs { inner };
         // Persist the (crash-cleaned) header + superblock so the durable
@@ -269,6 +272,27 @@ impl Zfs {
     pub fn with_space_sink(mut self, sink: Arc<dyn SpaceSink>) -> Self {
         self.inner.space_sink = Some(sink);
         self
+    }
+
+    /// Wire the dataset's newest-snapshot creation txg (K5 I1): the COW birth
+    /// gate the data plane keys on. A non-hole block with `birth <= snap_txg`
+    /// is snapshot-shared, so `write_data` COWs it to a fresh allocation
+    /// (keeping the snapshot's old bytes) and `free_zoid` keeps it on disk
+    /// (releasing only the head-unique blocks). A head with no snapshot is
+    /// sink-less for this gate — the caller omits the call and [`Self::snap_txg`]
+    /// reports [`Txg::INITIAL`].
+    #[must_use]
+    pub fn with_snap_txg(mut self, txg: Txg) -> Self {
+        self.inner.snap_txg = Some(txg);
+        self
+    }
+
+    /// The dataset's newest-snapshot creation txg (K5 I1), or [`Txg::INITIAL`]
+    /// when the head has no snapshot: the COW birth gate's `snap_txg` (a
+    /// block with `birth <=` this slot is shared, `birth >` it unique).
+    #[must_use]
+    pub fn snap_txg(&self) -> Txg {
+        self.inner.snap_txg.unwrap_or(Txg::INITIAL)
     }
 
     /// Close the dataset, handing back the pool superblock (every write is

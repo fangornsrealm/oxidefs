@@ -236,6 +236,16 @@ struct Inner {
     /// receive operations (which read the zfsfs object-1 table) stay
     /// zfsfs-only — see [`Self::require_zfsfs_layout`].
     layout: Layout,
+    /// The dataset's newest snapshot's creation txg (K5 I1): the COW birth
+    /// gate — a non-hole block with `birth <=` this slot is shared with a
+    /// snapshot, so an overwrite COWs to a fresh block (`write_data`) and a
+    /// free of the object keeps it (`free_zoid`). `None` (→ the gate's
+    /// [`Txg::INITIAL`]) when the head has no snapshot: then every block is
+    /// owned by the head and rewrites / frees are unconditional. Set at mount
+    /// time by the engine (mirroring [`Self::with_space_sink`]) — the value
+    /// is the DSL snapshot record's `ds_creation_txg`, not the data plane's
+    /// counter.
+    snap_txg: Option<Txg>,
 }
 
 /// The znode storage layout of a mounted dataset (K9 G3.3 I2).

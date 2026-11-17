@@ -157,6 +157,11 @@ run_zfs_backend() {
     run_d zfs S06 s06_recursive_snapshot.sh
     run_d zfs S07 s07_defer_destroy.sh
     run_d zfs S08 s08_tag_validation.sh
+    # S09 (K5 I1 — snapshot COW acceptance gate, 14.17 §4): modify the
+    # origin after a snapshot, then clone — the head sees the new bytes,
+    # the clone sees the snapshot's frozen data. run_x: the oxide clone-view
+    # half is I2's pending gate (documented SKIP until sync_clone lands).
+    run_x zfs S09 s09_cow.sh
     run_x zfs X01 x01_send_recv.sh
     run_x zfs X02 x02_incremental.sh
     run_x zfs X03 x03_raw.sh
@@ -202,6 +207,9 @@ run_oxide_backend() {
     run_d oxide S06 s06_recursive_snapshot.sh
     run_d oxide S07 s07_defer_destroy.sh
     run_d oxide S08 s08_tag_validation.sh
+    # S09 (K5 I1) — see the zfs-branch note: the head-COW half must hold;
+    # the clone-view half is I2's documented pending gate (SKIP).
+    run_x oxide S09 s09_cow.sh
     run_x oxide X01 x01_send_recv.sh
     run_x oxide X02 x02_incremental.sh
     run_x oxide X03 x03_raw.sh
@@ -277,4 +285,4 @@ fi
 
 printf '\n== parity results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
-printf 'D01–D11 + S01–S08 + X01–X05 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps)\n'
+printf 'D01–D11 + S01–S09 + X01–X05 parity: complete (SKIP rows are documented K6-13/K5 / K8a engine gaps; S09's oxide row is K5 I2's pending gate)\n'

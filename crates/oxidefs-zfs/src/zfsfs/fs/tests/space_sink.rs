@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: the pool-space sink (write charges, unlink releases).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// A test double: records every `diduse_space` / `unduse_space` report
 /// so the ZPL write / unlink charge points can be asserted against.
 #[derive(Clone)]
 pub(super) struct RecordingSink {
-    diduse: KArc<Mutex<Vec<u64>>>,
-    unduse: KArc<Mutex<Vec<u64>>>,
+    pub(super) diduse: KArc<Mutex<Vec<u64>>>,
+    pub(super) unduse: KArc<Mutex<Vec<u64>>>,
 }
 
 impl SpaceSink for RecordingSink {
@@ -29,8 +29,7 @@ pub(super) fn write_charges_the_space_sink_and_unlink_releases() {
         unduse: KArc::new(Mutex::new(Vec::new())),
     };
     let recording = sink.clone();
-    let mut zfs =
-        make_fs(mem.clone()).with_space_sink(space_sink_from_concrete(KArc::new(sink)));
+    let mut zfs = make_fs(mem.clone()).with_space_sink(space_sink_from_concrete(KArc::new(sink)));
 
     // A plain `create` lays down a dnode but no data block — it charges
     // nothing (only `write_data` / `free_zoid` report).

@@ -382,6 +382,46 @@ impl Objset {
         Ok(())
     }
 
+    /// Copy-on-write object `objid`'s level-0 block `blkid` to a **fresh**
+    /// allocation (K5 I1, C `dnode_block_remapped`): the block's current
+    /// contents are read and written to a new block carrying the write's
+    /// birth, and the shared block (the snapshot's copy) is left untouched —
+    /// so the snapshot keeps its old bytes while the head's slot points at
+    /// the fresh one. The zfsfs write path calls this before overwriting a
+    /// snapshot-shared block (birth ≤ the newest snapshot's txg); the caller
+    /// then [`Self::write`]s the new bytes onto the fresh block in place. A
+    /// hole slot has nothing to copy (a no-op) and returns the hole.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the object is not allocated;
+    /// - [`Error::NoSpaceLeft`] — the pool is full for the fresh block;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn remap_block(
+        &mut self,
+        objid: u64,
+        blkid: u64,
+        txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<BlkPtr> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        dn.block_remapped(0, blkid, &mut self.sb, arc, txg, executor)
+    }
+
     /// Read block `blkid` of object `objid` (C `dmu_read`): a **staged**
     /// write (held on the shared dnode by a `Tx` or another dbuf) is
     /// returned without I/O — the C `dmu_read` → `db_dirty` write-coherence

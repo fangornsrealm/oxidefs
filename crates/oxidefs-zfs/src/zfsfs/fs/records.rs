@@ -414,6 +414,14 @@ pub(super) fn micro_zap_block0(blocksize: u64) -> OxideResult<Vec<u8>> {
 /// The data blocks returned to the pool (K5 D3.3 — `dsl_dataset_block_kill`)
 /// are reported to the space sink, minus the dnode record itself (the write
 /// side never charged dnode-record growth — the MVP simplification).
+///
+/// K5 I1: the free is **birth-gated** at the dataset's newest snapshot's
+/// creation txg (`free_object_gated`): blocks the snapshot still references
+/// (birth ≤ `snap_txg`) survive on disk — a file delete must not punch holes
+/// in the snapshot's data — and only the head-unique blocks (birth >
+/// `snap_txg`) are released. With no snapshot the gate is [`Txg::INITIAL`],
+/// so every block is unique and the free is unconditional (exactly the old
+/// `free_object` behavior).
 pub(super) fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
     let mut os = Objset::open(
         c.sb.clone(),
@@ -422,14 +430,16 @@ pub(super) fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
         txg,
         c.shared.exec.as_ref(),
     )?;
-    let freed_data = match os.free_object(zoid, txg, &c.shared.arc, c.shared.exec.as_ref()) {
-        Ok(bytes) => bytes.saturating_sub(DNODE_BYTES),
-        Err(Error::NotFound) => 0,
-        Err(e) => return Err(e),
-    };
+    let snap_txg = c.snap_txg.unwrap_or(Txg::INITIAL);
+    let freed_data =
+        match os.free_object_gated(zoid, txg, snap_txg, &c.shared.arc, c.shared.exec.as_ref()) {
+            Ok(bytes) => bytes.saturating_sub(DNODE_BYTES),
+            Err(Error::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
     // A C dataset has no object-1 znode table: the dnode (its bonus *is*
-    // the record) and its data blocks are freed by `free_object` above.
-    // The zfsfs layout additionally zeroes its object-1 table slot.
+    // the record) and its unique data blocks are freed by the gated free
+    // above. The zfsfs layout additionally zeroes its object-1 table slot.
     if c.layout == Layout::Zfsfs {
         os.write(
             ZFS_ZNODE_OBJECT,
