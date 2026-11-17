@@ -4,7 +4,7 @@ A rust reimplementation of [OpenZFS](https://github.com/OpenZFS/OpenZFS).
 
 It is work in progress. Don't use this in production.
 
-This code is currently completely written by an LLM (Qwen3.8-27B). The concept of the technology is well designed by the original developers and the architecture of this project is as complete as we can think of it. Repeatedly guiding the LLM in the correct direction and finding deviations from the requested goals are our contributions.
+This code is currently completely written by an LLM (Qwen3.8-27B). The concept of the technology is well designed by the original developers. The architecture of this project is as complete as we can think of it. Repeatedly guiding the LLM in the correct direction and finding deviations from the requested goals are our contributions.
 
 ## Discussion
 
@@ -14,7 +14,7 @@ But in our opinion this code base has a value either way. As an extreme thought 
 
   Even if we decided that every line of code is replaced with manually written, hand optimized code. In our experience it is much easier and quicker to do that based on a working, well documented and well tested project.
 
-Also we neither had the funding nor the will to pay hundreds of people and force them to type tens of thousands of lines of boring test code. Forcing our graphics cards to do the work did not feel bad.
+Also we neither had the funding nor the will to pay hundreds of people and force them to type tens of thousands of lines of boring test code and documentation. Forcing our graphics cards to do the work did not feel bad.
 
 ## Documentation
 
@@ -22,11 +22,10 @@ To get a full picture what is already implemented and what is planned for the ne
 
 ### TLDR
 
-
 - OxideFS can open and use an OpenZFS pool with supported features. OpenZFS can open and use an OxideFS pool.
-- The fuse and linux kernel driver exist and use the identical API to OpenZFS. A FreeBSD kernel module is in development.
-- The IO layer is fully implemented with all checksums, compressn and encryption algorhithms.
-- The SPA layer currently supports single and mirror VDEVs.
+- The fuse driver exist and use the identical API to OpenZFS. A Linux and FreeBSD kernel module is in development.
+- The IO layer is fully implemented with all checksums, compression and encryption algorhithms.
+- The SPA layer currently supports single disk, mirror and RAIDZ VDEVs.
 - The ARC layer provides the caching.
 - The DMU layer is implemented and handles permanent storage and the in-memory storage the unit tests use. It implements send/receive including resume.
 - The ZAP layer is implemented and handles larger operation of big chunks of storage.
@@ -36,11 +35,11 @@ To get a full picture what is already implemented and what is planned for the ne
 
 ## What to do with it
 
-The whole idea for the project is to get a new bubble of well documented, readable, extensively tested code that implements the functionality. Where possible at all it is implemented in safe rust. Unit tests, integration test, parity tests with OpenZFS and a debugging / performance test harness are available.
+The whole idea for the project is to get a new bubble of well documented, readable, extensively tested code that implements the functionality. Where possible at all it is implemented in safe rust. Only the interfaces to C kernel code use FFI. Unit tests, integration test, parity tests with OpenZFS and a debugging / performance test harness are available.
 
-Nobody uses this code for anything in production - and nobody should at this point. The code does what it needs to do. But that's about it. It uses existing crates with existing code reviews (I assume) but a lot of code was written from scratch.
+Nobody uses this code for anything in production - and nobody should at this point. The code does what it needs to do. But that's about it. It uses existing crates with existing code reviews (we assume) but a lot of code was written from scratch.
 
-As an example: AES-GCM 256 uses an existing crate. The other encryption standards are partly cobbled together or complete rewrites. So I would not trust them to be cryptographically secure! They are written in safe rust. So they have no memory leaks. But that does not mean that there are no attackable code snippets or timing disparities that could be abused for direct or side-channel attacks.
+As an example: AES-GCM 256 uses an existing crate. The other encryption standards are partly cobbled together or complete rewrites. So I would not trust them to be cryptographically secure! They are written in safe rust. So the borrow checker takes a lot of the mechanical work away. But that does not mean that there are no attackable code snippets or timing disparities that could be abused for direct or side-channel attacks.
 
 A second counter argument is that performance was - on purpose - not considered at all. Readability over clever code. The performance of this implementation is purely relying on the compiler's optimizer.
 
@@ -50,7 +49,7 @@ If you are interested, enjoy yourself and start hacking. Everything is renamed s
 
 ## Why does it exist
 
-We love working with and on ZFS. But the project starter doesn't trust himself when working on C-code where every line of code feels like a grenade with a flaky trigger. ;-)
+We love working with and on ZFS. But we don't trust ourselves when working on C-code where every line of code feels like a grenade with a flaky trigger. ;-)
 
 We don't know where the project will go. It is freshly hatched a few weeks ago. We plan to use it to learn and improve ourselves for the forseeable future.
 
@@ -62,7 +61,7 @@ We would like to reach a point where we can confidently recommend this as an alt
 
 We plan to implement all current features of OpenZFS. Besides that we are open for suggestions.
 
-- Porting to other OS? (RedoxOS already planned)
+- Porting to other OS?
 
 - Test new algorithms for detail implementations?
 
