@@ -37,12 +37,8 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
     pool.add(&paths, nparity)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
-    // Record the new device(s) in the registry so a *subsequent* `opool status`
-    // re-opens them (cross-invocation persistence for C `zpool add`).
-    for p in &paths {
-        oxidefs_server::spa_engine::spa_register_device(&root, name, p)
-            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
-    }
+    // `SpaPool::add` records the new device(s) in the registry itself (the
+    // bridge's bookkeeping), so a *subsequent* `opool status` re-opens them.
     Ok(())
 }
 
@@ -59,10 +55,8 @@ pub(crate) fn cmd_attach(name: &str, target: &str, new_device: &str) -> Result<(
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
     pool.attach(Path::new(target), Path::new(new_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
-    // Record the new leg in the registry so a *subsequent* `opool status`
-    // re-opens it (cross-invocation persistence for C `zpool attach`).
-    oxidefs_server::spa_engine::spa_register_device(&root, name, Path::new(new_device))
-        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "attach", &e)))?;
+    // `SpaPool::attach` records the new leg in the registry itself (the
+    // bridge's bookkeeping), so a *subsequent* `opool status` re-opens it.
     Ok(())
 }
 

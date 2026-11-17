@@ -816,12 +816,9 @@ fn vdev_add(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> {
         let nparity = p.get("nparity").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
         let mut pool = crate::spa_engine::SpaPool::open(root, name)?;
         pool.add(&devices, nparity)?;
-        // Record the new legs in the registry so a *subsequent*
-        // `SpaPool::open` re-imports the pool over all of its devices
-        // (cross-invocation persistence, as `opool add` does).
-        for d in &devices {
-            crate::spa_engine::spa_register_device(root, name, d)?;
-        }
+        // `SpaPool::add` records the new legs in the registry itself, so a
+        // *subsequent* `SpaPool::open` re-imports the pool over all of its
+        // devices (cross-invocation persistence, as `opool add` does).
         return Ok(DispatchResult {
             command: IocCmd::VdevAdd.to_string(),
             cmd_num: IocCmd::VdevAdd.to_u32(),
@@ -864,10 +861,9 @@ fn vdev_attach(ctx: &FuseContext, payload: &str) -> OxideResult<DispatchResult> 
         let target = p.get("target").and_then(|v| v.as_str()).unwrap_or("");
         let mut pool = crate::spa_engine::SpaPool::open(root, name)?;
         pool.attach(std::path::Path::new(target), std::path::Path::new(path))?;
-        // Record the new leg in the registry so a *subsequent*
-        // `SpaPool::open` re-imports the pool over both legs
+        // `SpaPool::attach` records the new leg in the registry itself, so a
+        // *subsequent* `SpaPool::open` re-imports the pool over both legs
         // (cross-invocation persistence, as `opool attach` does).
-        crate::spa_engine::spa_register_device(root, name, std::path::Path::new(path))?;
         return Ok(DispatchResult {
             command: IocCmd::VdevAttach.to_string(),
             cmd_num: IocCmd::VdevAttach.to_u32(),

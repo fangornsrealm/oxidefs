@@ -287,6 +287,21 @@ P2.24's `replace` is this Phase-C CLI/base-verb surface (✅); the full
 `replacing` vdev node is tracked separately (K7-6, 95 P1.48 partial — see
 63 §2.4).
 
+**Status (2026-11-17):** the C1/C3 (add/attach) **registry bookkeeping now
+lives in the bridge** — `SpaPool::add` / `SpaPool::attach`
+(`crates/oxidefs-server/src/spa_engine.rs`, `SpaPool` carries its engine
+root `pub root: PathBuf`) record the new device(s) via
+`spa_register_device` themselves after a successful `Spa` verb, so
+`cmd_add` / `cmd_attach` (and the `control.rs` engine branches) no longer
+duplicate the loop; a *subsequent* `SpaPool::open` re-imports the full
+device set without caller help (previously a missing caller registration
+broke the re-import: add → `Error::Corrupt`, attach → `Error::Io`).
+Pinned by `spa_engine::tests::{add_grows_the_vdev_tree,
+attach_single_to_mirror}` (re-import assertions) and `k79_cli`
+(`add_grows_topology_and_persists_for_status`,
+`attach_single_to_mirror_persists_for_status`); see
+`17_PLAN_K7.md` §2.7 (2026-11-17).
+
 ---
 
 ### Phase D — Pool scan operations (scrub-complete, resilver, trim, initialize, condense, prefetch, ddtprune)

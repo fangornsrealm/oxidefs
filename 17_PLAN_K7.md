@@ -626,6 +626,35 @@ lands in *this repo*, and the unit test that must exist when it's done.
   instance (per-instance `ActiveScan` in `spa/mod.rs`); scan-state
   persistence is still deferred to K8b.
 
+- **Status (2026-11-17):** the add/attach **registry re-import gap is
+closed at the bridge level** (the hole the 2026-11-16 caller-side
+`spa_register_device` calls only partially covered). `SpaPool` now holds
+its engine root (`pub root: PathBuf`, set in all three construction
+sites: `create_impl` / `open` / `import`) and the mutation verbs keep
+the registry in sync themselves — `SpaPool::add` records each new
+device via `spa_register_device(&self.root, &self.name, …)` after a
+successful `Spa::vdev_add` / `vdev_add_raidz`, and `SpaPool::attach`
+records the new leg after `Spa::vdev_attach`. The now-redundant
+caller-side registration was **removed** from
+`commands/opool/src/vdev.rs` (`cmd_add` / `cmd_attach`) and the
+`control.rs` engine branches (`vdev_add` / `vdev_attach`) — previously a
+forgotten (or failed) caller loop left the `spa_pools.json` entry missing
+the new device and a *subsequent* `SpaPool::open` re-import failed (add →
+`Error::Corrupt`, attach → `Error::Io`). **Acceptance tests:**
+`spa_engine::tests::add_grows_the_vdev_tree` and
+`attach_single_to_mirror` now assert the RED→GREEN pin — a *subsequent*
+`SpaPool::open(&root, "spapool")` re-imports successfully and the new
+top (add) / new leg (attach) is present in `status()`;
+`split_makes_two_pools` no longer manually calls `spa_register_device`
+after `attach`. Green 2026-11-17: `oxidefs-server` 163/163, `opool`
+18 lib + `k79_cli` 11/11 (incl. `add_grows_topology_and_persists_for_status`
+/ `attach_single_to_mirror_persists_for_status`), `oxidefs-user` 37/37,
+`oxidefs-fuse --test userspace` 8/8 (golden fixtures unchanged — the D7.2
+fake fallback is intact), `oxidefs-zfs` 1387/1387. **Scope:** the
+`replace` / `detach` / `remove` / `split` registry bookkeeping stays
+caller-side (out of scope this session; `spa_split_registry`
+unchanged).
+
 - **C reference:** `zfs_ioctl.c:1815 zfs_ioc_pool_scrub`, `:1778
   zfs_ioc_pool_scan` (legacy), `:2045 zfs_ioc_vdev_add`, `:2137
   zfs_ioc_vdev_attach`, `:4691 zfs_ioc_wait`.

@@ -308,6 +308,11 @@ pub struct SpaPool {
     /// The pool's `altroot` (C `zpool create -R`; registry-stored, see
     /// [`SpaPoolEntry::altroot`]).
     pub altroot: Option<String>,
+    /// The engine root holding this pool's `spa_pools.json` registry entry.
+    /// The mutating verbs ([`Self::add`] / [`Self::attach`]) keep the registry
+    /// in sync with the new devices, so [`Self::open`] re-imports the full
+    /// device set.
+    pub root: PathBuf,
 }
 
 /// Classify a vdev device path (C `zpool create`'s `S_ISBLK` / `S_ISREG`):
@@ -467,6 +472,7 @@ impl SpaPool {
             leaves: devices.iter().map(|p| p.display().to_string()).collect(),
             spa,
             altroot: altroot.map(|a| a.to_string()),
+            root: root.to_path_buf(),
         })
     }
 
@@ -510,6 +516,7 @@ impl SpaPool {
                 .collect(),
             spa,
             altroot: entry.altroot,
+            root: root.to_path_buf(),
         })
     }
 
@@ -694,6 +701,7 @@ impl SpaPool {
             leaves: selected.iter().map(|p| p.display().to_string()).collect(),
             spa,
             altroot: altroot.map(|a| a.to_string()),
+            root: root.to_path_buf(),
         })
     }
 
@@ -915,12 +923,19 @@ impl SpaPool {
     /// a RAID-Z top with that many parity columns (C `zpool add pool
     /// raidz[N]…`).
     ///
+    /// The bridge records the new device(s) in the pool's registry entry
+    /// itself, so a *subsequent* [`Self::open`] re-imports the full device
+    /// set (cross-invocation persistence for C `zpool add` — the caller no
+    /// longer has to duplicate the bookkeeping).
+    ///
     /// # Errors
     ///
     /// - [`Error::InvalidArgument`] — no devices, a bad device path, or a
     ///   RAID-Z spec with too few legs;
     /// - [`Error::AlreadyExists`] — a device is already in the pool;
-    /// - [`Error::NoSpaceLeft`] — a device is too small.
+    /// - [`Error::NoSpaceLeft`] — a device is too small;
+    /// - [`Error::PoolNotFound`] — the pool is no longer registered (the
+    ///   registry bookkeeping); [`Error::Io`] — on the registry write.
     pub fn add(&mut self, devices: &[PathBuf], nparity: u8) -> OxideResult<()> {
         if devices.is_empty() {
             return Err(Error::InvalidArgument);
@@ -934,10 +949,18 @@ impl SpaPool {
             leaves.push((path.display().to_string(), kind, dev, psize));
         }
         if nparity > 0 {
-            self.spa.vdev_add_raidz(leaves, nparity, &RealTime)
+            self.spa.vdev_add_raidz(leaves, nparity, &RealTime)?;
         } else {
-            self.spa.vdev_add(leaves, &RealTime)
+            self.spa.vdev_add(leaves, &RealTime)?;
         }
+        // The on-disk config already carries the new top vdev (`Spa::vdev_add`
+        // rewrites the labels), but `Self::open` reconstructs the leaves from
+        // the registry list — record the new device(s) here so a *subsequent*
+        // `Self::open` re-imports the pool over all of its devices.
+        for path in devices {
+            spa_register_device(&self.root, &self.name, path)?;
+        }
+        Ok(())
     }
 
     /// Attach a new leg to a single-leaf top (C `zpool attach` →
@@ -946,18 +969,30 @@ impl SpaPool {
     /// `target` is the vdev to attach to (the single-leaf top); the MVP
     /// finds it automatically. `new_path` is the new device.
     ///
+    /// The bridge records the new leg in the pool's registry entry itself,
+    /// so a *subsequent* [`Self::open`] re-imports the pool over both legs
+    /// (cross-invocation persistence for C `zpool attach` — the caller no
+    /// longer has to duplicate the bookkeeping).
+    ///
     /// # Errors
     ///
     /// - [`Error::InvalidArgument`] — a bad device path;
     /// - [`Error::NotSupported`] — the target is not a single leaf;
-    /// - [`Error::AlreadyExists`] — the device is already in the pool.
+    /// - [`Error::AlreadyExists`] — the device is already in the pool;
+    /// - [`Error::PoolNotFound`] — the pool is no longer registered (the
+    ///   registry bookkeeping); [`Error::Io`] — on the registry write.
     pub fn attach(&mut self, _target: &Path, new_path: &Path) -> OxideResult<()> {
         let kind = vdev_kind_of(new_path)?;
         let io = FileBlockIo::open(new_path, BLOCK_SIZE).map_err(map_io)?;
         let psize = device_size(new_path).map_err(map_io)?;
         let dev = Arc::from_concrete(Arc::new(io));
         let path = new_path.display().to_string();
-        self.spa.vdev_attach((path, kind, dev, psize), &RealTime)
+        self.spa.vdev_attach((path, kind, dev, psize), &RealTime)?;
+        // The on-disk config already carries the new leg (`Spa::vdev_attach`
+        // rewrites the labels), but `Self::open` reconstructs the leaves from
+        // the registry list — record the new leg here so a *subsequent*
+        // `Self::open` re-imports the pool over both legs.
+        spa_register_device(&self.root, &self.name, new_path)
     }
 
     /// Replace an existing vdev with a new one (C `zpool replace` →
@@ -1900,6 +1935,26 @@ mod tests {
             len = children.len()
         );
 
+        // K7-7: `add` records the new top in the registry itself, so a
+        // *subsequent* `SpaPool::open` re-imports the full device set —
+        // without the bridge bookkeeping this re-import failed (`Corrupt`),
+        // pinning the gap the caller-side `spa_register_device` used to fill.
+        let reopened = SpaPool::open(&root, "spapool").unwrap();
+        let status = reopened.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert!(
+            children.len() >= 2,
+            "the re-imported pool must show both tops; got {len}",
+            len = children.len()
+        );
+        assert!(
+            children
+                .iter()
+                .any(|c| c.get_string("path") == Some(dev_b.to_str().unwrap())),
+            "the added device must be present after re-import"
+        );
+
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1922,6 +1977,24 @@ mod tests {
         assert_eq!(mirror.get_string("type"), Some("mirror"));
         let legs = mirror.get_nvlist_array("children").unwrap();
         assert_eq!(legs.len(), 2, "mirror must have 2 legs");
+
+        // K7-7: `attach` records the new leg in the registry itself, so a
+        // *subsequent* `SpaPool::open` re-imports the pool over both legs —
+        // without the bridge bookkeeping this re-import failed (`Io`),
+        // pinning the gap the caller-side `spa_register_device` used to fill.
+        let reopened = SpaPool::open(&root, "spapool").unwrap();
+        let status = reopened.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        let mirror = &children[0];
+        assert_eq!(mirror.get_string("type"), Some("mirror"));
+        let legs = mirror.get_nvlist_array("children").unwrap();
+        assert_eq!(legs.len(), 2, "the re-imported mirror must have 2 legs");
+        assert!(
+            legs.iter()
+                .any(|l| l.get_string("path") == Some(dev_b.to_str().unwrap())),
+            "the attached leg must be present after re-import"
+        );
 
         fs::remove_dir_all(&root).ok();
     }
@@ -1963,12 +2036,11 @@ mod tests {
         let dev_a = dev_file(&root, "a");
         let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
 
-        // Attach a second leg: the pool is now a two-leg mirror. (The bridge
-        // `attach` is engine-only — the caller records the new leg in the
-        // registry, as `opool attach` does.)
+        // Attach a second leg: the pool is now a two-leg mirror. `attach`
+        // records the new leg in the registry itself, so a *subsequent*
+        // `SpaPool::open` re-imports both legs (the bridge's bookkeeping).
         let dev_b = dev_file(&root, "b");
         pool.attach(&dev_a, &dev_b).unwrap();
-        spa_register_device(&root, "spapool", &dev_b).unwrap();
 
         // Split the mirror: the pool keeps dev_a; dev_b becomes "spapool2".
         let leg = pool.split("spapool2").unwrap();
