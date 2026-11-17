@@ -407,19 +407,27 @@ config → `build_node` → `vdev_open` → Healthy), plus the renderer pins in
 `oxidefs-user` `vdev_name_replacing_node_is_type_id` /
 `render_pool_status_replacing_top` (a `replacing` top renders as
 `replacing-0` via the generic `<type>-<id>` path — no kind-specific
-branch). Still pending (95 P1.48
-partial): the synchronous attach/replace path *emitting* a real
-`replacing` node (the MVP verbs still produce a plain mirror — their tests
-pin `VdevKind::Mirror`), REPLACING display, per-txg scan slicing,
-mid-resilver fan-out, fresh-leg write wiring. **Emission side blocked by
-the scan engine (K7-D2/K8b):** in C the `replacing` node only exists
-*inside* an in-progress resilver window — `spa_vdev_attach` seeds the
-DTL and completes via `dsl_scan_restart_resilver`
-(`spa.c:8476/:8522`, refs above) — whereas the MVP attach/replace verbs
-complete synchronously, so there is no in-progress window in which a
-`replacing` node would be visible; with the C fork inaccessible for
-oracle verification, the emission path must not be attempted without the
-scan engine.
+branch). **Emission + async RESILVER now done (2026-11-17):** the attach/replace
+verbs emit a real `replacing` node (C `replacing` mirror-alias shape) and
+complete via a per-txg RESILVER scan rather than a synchronous full copy,
+so the `replacing` node stays visible (and re-importable) for the entire
+in-progress window — the earlier "MVP verbs produce a plain mirror / no
+in-progress window" caveat no longer applies now that the K7-2 scan engine
+exists (the K7-D2/K8b emission blocker is cleared). Pinned by
+`vdev_attach_resilver_slices_per_txg` (per-txg slicing) and
+`vdev_attach_write_during_resilver_reaches_the_fresh_leg` (mid-resilver
+fan-out + fresh-leg write wiring), and the re-import pins in
+`oxidefs-server`: `attach_reimports_while_in_progress` (acceptance pin),
+`replace_reimports_while_in_progress` (top-replace guid handoff + registry
+prune), `replace_mirror_leg_reimports_while_in_progress` (mirror-leg
+replace resume). **Re-import resume (2026-11-17):** the RESILVER ran
+entirely in-memory, so a drop + re-import before settle lost the scan and
+wedged the pool in `replacing`; `Spa::resume_resilver` (`spa/vdev.rs`)
+re-drives a lost scan from the re-imported `replacing` node (C
+`dsl_scan_restart_resilver`), and `oxidefs-server` `spa_engine` persists a
+`pending_resilver` flag in the registry (`spa_pools.json`) so
+`SpaPool::open` resumes it — the old leg stays registered until the
+settling `sync` prunes it.
 The mirror-leg guid-inheritance question is a C-parity item — this plan's
 acceptance pins only the top-replace case.
 
@@ -446,10 +454,13 @@ acceptance pins only the top-replace case.
   `vdev.c:1482-1490` (`orig_guid`); old-leg removal after completion
   (`vdev_replacement_remove`, "Detach a device from a mirror or replacing
   vdev", `spa.c:8560+`).
-- **State today:** `VdevKind::Replacing` exists (unused); `Vdev.orig_guid`
-  field exists (unused); DTL is a counter (K7-D4); no scan engine (K7-D2);
-  no `Spa::vdev_attach` verb; `ZFS_IOC_VDEV_ATTACH` constant present
-  (`oxidefs-ioctl` L74-77, K7 §0).
+- **State today:** `VdevKind::Replacing` is emitted by the attach/replace
+  verbs during an in-progress RESILVER window (and re-imported as the C
+  mirror-alias); `Vdev.orig_guid` is used for top-replace guid handoff at
+  settle; DTL is a counter (K7-D4); the K7-2 scan engine is in place and
+  the `Spa::vdev_attach` / `Spa::vdev_replace` verbs exist (per-txg
+  RESILVER + re-import resume via `Spa::resume_resilver`);
+  `ZFS_IOC_VDEV_ATTACH` constant present (`oxidefs-ioctl` L74-77, K7 §0).
 - **Where:** `oxidefs/crates/oxidefs-zfs/src/vdev/replacing.rs` (new —
   thin: ops = mirror path with kind tag; state transitions from K7-D5);
   `oxidefs/crates/oxidefs-zfs/src/vdev/mirror.rs` (accept

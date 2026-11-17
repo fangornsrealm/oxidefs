@@ -84,8 +84,8 @@ pub use scan::{
     POOL_SCAN_RESILVER, POOL_SCAN_SCRUB, SCAN_PHYS_NUMINTS,
 };
 pub use scrub::{
-    resilver_blocks, resilver_full_region, scrub_block, scrub_block_raidz, scrub_blocks,
-    ScrubBlockOutcome,
+    resilver_blocks, resilver_copy_slice, resilver_full_region, scrub_block, scrub_block_raidz,
+    scrub_blocks, ScrubBlockOutcome,
 };
 pub use synctask::null_checkfunc;
 pub use userhold::{

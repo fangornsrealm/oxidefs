@@ -274,6 +274,26 @@ lands in *this repo*, and the unit test that must exist when it's done.
     phase (the `scn_ddt_class_max`/`scn_ddt_bookmark` fields are carried
     through losslessly, unused by the MVP paths).
 
+- **Status (2026-11-17, cont'd):** the scan engine now carries the
+  **RESILVER mode** used by the attach/replace verbs — `Spa` holds a
+  `scan: Option<ActiveScan>` (`DslScan` + `ResilverCtx`);
+  `start_resilver_scan` creates a `POOL_SCAN_RESILVER` scan (refusing with
+  `PoolStateError` EBUSY when one is not done); and `Spa::sync` drives a
+  per-txg RESILVER slice via `drive_active_scan` (`resilver_copy_slice`,
+  `RESILVER_QUANTUM` = 4 MiB) before completing. On settle, `finish_resilver`
+  performs the C-parity surgery (Attach arm → flip the `replacing` node to
+  `Mirror`; Replace arm → drop old + `replacing`, promote the fresh leg,
+  top-replace guid handoff via `replacing.parent == 1`) and re-drives
+  `commit_mos_config` + a nested `sync` + `catch_up_unreached_legs`.
+  **Re-import resume (2026-11-17):** `Spa::resume_resilver(is_attach,
+  time)` re-drives a scan that was lost when the pool was dropped
+  mid-resilver (C `dsl_scan_restart_resilver`) — it locates the re-imported
+  `replacing` node, requires exactly two open leaf children, re-seeds the
+  fresh-leg DTL, reconstructs the Attach / Replace completion arm
+  (top-replace guid handoff), and restarts from offset 0 (a safe over-copy).
+  Idempotent: a no-op `Ok(())` when no `replacing` node is present (already
+  settled) or a scan is already in flight.
+
 - **C reference:** `module/zfs/dsl_scan.c` — `dsl_scan_init` :478,
   `dsl_scan_sync_state` :807, `dsl_scan_setup_check` :854,
   `dsl_scan_setup_sync` :868, `dsl_scan` (common start) :992,
@@ -478,6 +498,28 @@ lands in *this repo*, and the unit test that must exist when it's done.
   node is used — the plain 2-leg mirror is simpler, re-importable, and
   tracked by the child's DTL + state.
 
+- **Status (2026-11-17, cont'd):** the synchronous MVP is superseded by the
+  async path — the attach/replace verbs **emit a real `replacing` node**
+  (C `replacing` mirror-alias shape) and complete via a **per-txg RESILVER
+  scan** rather than a synchronous full copy, so the `replacing` node stays
+  visible and re-importable for the entire in-progress window (the earlier
+  "plain 2-leg mirror, no in-progress window" caveat no longer applies now
+  the K7-2 scan engine exists). Pinned by
+  `vdev_attach_resilver_slices_per_txg` (per-txg slicing) and
+  `vdev_attach_write_during_resilver_reaches_the_fresh_leg` (mid-resilver
+  fan-out + fresh-leg write wiring), plus the re-import pins in
+  `oxidefs-server` `spa_engine::tests`: `attach_reimports_while_in_progress`
+  (acceptance pin), `replace_reimports_while_in_progress` (top-replace guid
+  handoff + registry prune), and
+  `replace_mirror_leg_reimports_while_in_progress` (mirror-leg replace
+  resume). **Re-import resume (2026-11-17):** the RESILVER ran entirely
+  in-memory, so a drop + re-import before settle lost the scan and wedged
+  the pool in `replacing`; `Spa::resume_resilver` (`spa/vdev.rs`) re-drives
+  a lost scan from the re-imported `replacing` node, and `oxidefs-server`
+  `spa_engine` persists a `pending_resilver` flag in the registry
+  (`spa_pools.json`) so `SpaPool::open` resumes it — the old leg stays
+  registered until the settling `sync` prunes it.
+
 - **C reference:** `zfs_ioctl.c:2137 zfs_ioc_vdev_attach` →
   `vdev_rebuild.c:1028 vdev_rebuild`; `include/sys/vdev_rebuild.h`
   (`vdev_rebuild` API: `vdev_rebuild_stop_wait` / `_restart` /
@@ -542,6 +584,20 @@ lands in *this repo*, and the unit test that must exist when it's done.
   hooks) and crash-consistent DTL resumption are deferred to the full
   engine-verb work (K7-7+). The one-shot `Spa::scrub` (K7-3) is
   unchanged and remains available as the synchronous path.
+
+- **Status (2026-11-17, cont'd):** the re-import safety hook lands here —
+  `Spa::sync` (`spa/sync.rs`) now runs a **per-sync convergence pass**:
+  after the DSL data commit succeeds, if the pool has a `replacing` node
+  then `catch_up_unreached_legs(None)` converges every current leg to the
+  fan-out source's data region at the sync boundary (C mirror invariant:
+  all legs are full replicas at a sync point). This compensates for the
+  frozen `fanout_legs` list (frozen at create/import) so that a non-fan-out
+  leg added mid-window (the mirror-leg `replacing` child) is caught up
+  rather than left stale across a drop + re-import. `catch_up_unreached_legs`
+  (`spa/vdev.rs`) now enumerates legs by descending into `replacing`
+  children (a `replacing` node's leaf children are current legs), so the
+  mid-window mirror-leg shape finds its source leg under the `replacing`
+  node.
 
 - **C reference:** the C ordering in `spa_sync` — the scan's
   `setup_check`/`setup_sync` run as per-txg tasks *inside* the pool sync,

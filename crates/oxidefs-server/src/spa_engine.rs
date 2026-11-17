@@ -123,6 +123,21 @@ struct SpaPoolEntry {
     /// **never** in the pool's on-disk identity (C-import unaffected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     altroot: Option<String>,
+    /// A RESILVER (attach / replace) still in progress when the pool was
+    /// last closed: `"attach"` | `"replace"`. The per-txg scan is in-memory
+    /// engine state, so a re-import ([`SpaPool::open`]) that finds this set
+    /// re-drives the scan ([`Spa::resume_resilver`], C
+    /// `dsl_scan_restart_resilver`) and then clears it — an in-progress
+    /// `replacing` pool survives a drop / crash and resumes, instead of
+    /// wedging in `replacing` with the fresh leg un-resilvered. The flag
+    /// lives here (OxideFS's own registry file, never the pool's on-disk
+    /// identity) because the labels carry only the `replacing` shape, which
+    /// a top attach and a top replace share — the op kind is not in the
+    /// tree. Set by [`SpaPool::attach`] / [`SpaPool::replace`]; cleared by
+    /// [`SpaPool::open`] once consumed and by [`SpaPool::sync`] when the
+    /// RESILVER settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_resilver: Option<String>,
 }
 
 /// The SPA pool registry (pool name → leaf devices).
@@ -463,6 +478,7 @@ impl SpaPool {
             SpaPoolEntry {
                 vdevs: devices.to_vec(),
                 altroot: altroot.map(|a| a.to_string()),
+                pending_resilver: None,
             },
         );
         save_registry(root, &reg)?;
@@ -484,7 +500,10 @@ impl SpaPool {
     /// - [`Error::PoolNotFound`] — no such registered pool (C "cannot open
     ///   '{name}': no such pool");
     /// - [`Error::Corrupt`] — a bad label / guid sum;
-    /// - [`Error::Io`] — a read failure on a device.
+    /// - [`Error::Io`] — a read failure on a device;
+    /// - [`Error::PoolStateError`] — an in-progress RESILVER that cannot be
+    ///   resumed (K7-2: the re-imported `replacing` node is not the
+    ///   two-leaf `replacing(old, new)` shape, or a leg device is missing).
     pub fn open(root: &Path, name: &str) -> OxideResult<Self> {
         let entry = load_registry(root)
             .pools
@@ -494,6 +513,9 @@ impl SpaPool {
         if entry.vdevs.is_empty() {
             return Err(Error::PoolNotFound);
         }
+        // The in-progress RESILVER flag (K7-2), captured before `entry` is
+        // consumed below (its fields move into the `Self` literal).
+        let pending_resilver = entry.pending_resilver.clone();
 
         let mut leaves = Vec::with_capacity(entry.vdevs.len());
         for path in &entry.vdevs {
@@ -507,7 +529,7 @@ impl SpaPool {
         // dataset created after the import draws a fresh guid per process
         // (the same draw the create path uses).
         let spa = Spa::import(leaves, entropy_arc(StdEntropy))?;
-        Ok(Self {
+        let mut pool = Self {
             name: spa.name.clone(),
             leaves: entry
                 .vdevs
@@ -517,7 +539,18 @@ impl SpaPool {
             spa,
             altroot: entry.altroot,
             root: root.to_path_buf(),
-        })
+        };
+
+        // A RESILVER was in progress when the pool was last closed (K7-2):
+        // the per-txg scan is in-memory engine state the drop lost, so
+        // re-drive it from the re-imported `replacing` node (C
+        // `dsl_scan_restart_resilver`), then clear the flag (consumed — a
+        // later [`Self::sync`] settles it and its bookkeeping).
+        if let Some(action) = pending_resilver {
+            pool.spa.resume_resilver(action == "attach", &RealTime)?;
+            spa_set_pending_resilver(&pool.root, &pool.name, None)?;
+        }
+        Ok(pool)
     }
 
     /// Probe for importable pools over `devices` (C `zpool import`'s
@@ -692,6 +725,7 @@ impl SpaPool {
             SpaPoolEntry {
                 vdevs: selected.clone(),
                 altroot: altroot.map(|a| a.to_string()),
+                pending_resilver: None,
             },
         );
         save_registry(root, &reg)?;
@@ -778,12 +812,53 @@ impl SpaPool {
 
     /// Sync the pool (commit the data layers, then the labels).
     ///
+    /// A sync that settles an in-progress RESILVER (the `replacing` node
+    /// goes away) also finishes the registry bookkeeping the
+    /// `attach`/`replace` verbs defer — [`Self::on_resilver_settled`] drops
+    /// the freed old leg and clears the `pending_resilver` flag.
+    ///
     /// # Errors
     ///
     /// - [`Error::NotPermitted`] — the pool is not open;
     /// - the mapped ZIO error on a label write.
     pub fn sync(&mut self) -> OxideResult<()> {
-        self.spa.sync(&RealTime)
+        let in_resilver = self.spa.has_replacing_node();
+        self.spa.sync(&RealTime)?;
+        if in_resilver && !self.spa.has_replacing_node() {
+            self.on_resilver_settled()?;
+        }
+        Ok(())
+    }
+
+    /// Finish the registry bookkeeping an in-progress RESILVER's settling
+    /// sync defers ([`Self::sync`]'s settle detection): prune the pool's
+    /// registry leaf list and `Self::leaves` to the settled tree's
+    /// surviving leaves (a `replace`'s freed old leg drops out; an
+    /// `attach` keeps both legs), and clear the `pending_resilver` flag.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Io`] — on the registry write.
+    fn on_resilver_settled(&mut self) -> OxideResult<()> {
+        // The settled tree's surviving leaves (the `replace`'s freed old
+        // leg is gone from the tree; an `attach` keeps both legs).
+        let keep: Vec<String> = self
+            .spa
+            .vdevs
+            .iter()
+            .filter(|v| matches!(v.kind, VdevKind::Disk | VdevKind::File))
+            .filter_map(|v| v.path.clone())
+            .collect();
+        let mut reg = load_registry(&self.root);
+        if let Some(entry) = reg.pools.get_mut(&self.name) {
+            entry
+                .vdevs
+                .retain(|p| keep.iter().any(|k| p.display().to_string() == *k));
+            entry.pending_resilver = None;
+        }
+        save_registry(&self.root, &reg)?;
+        self.leaves.retain(|l| keep.iter().any(|k| *l == *k));
+        Ok(())
     }
 
     /// Upgrade the pool (C `zpool upgrade`): enable every supported feature
@@ -974,6 +1049,13 @@ impl SpaPool {
     /// (cross-invocation persistence for C `zpool attach` — the caller no
     /// longer has to duplicate the bookkeeping).
     ///
+    /// The attach leaves the RESILVER in progress (C `zpool attach` does
+    /// too — the top is the `replacing` node until the per-txg scan settles
+    /// it into a mirror), and records that in the registry
+    /// ([`spa_set_pending_resilver`]): a drop mid-resilver followed by
+    /// [`Self::open`] resumes the scan (C `dsl_scan_restart_resilver`)
+    /// instead of wedging the pool in `replacing`.
+    ///
     /// # Errors
     ///
     /// - [`Error::InvalidArgument`] — a bad device path;
@@ -992,7 +1074,12 @@ impl SpaPool {
         // rewrites the labels), but `Self::open` reconstructs the leaves from
         // the registry list — record the new leg here so a *subsequent*
         // `Self::open` re-imports the pool over both legs.
-        spa_register_device(&self.root, &self.name, new_path)
+        spa_register_device(&self.root, &self.name, new_path)?;
+        // The RESILVER window is open and the per-txg scan is in-memory
+        // engine state — record it so a drop before settle + [`Self::open`]
+        // resumes the scan instead of wedging the pool in `replacing`
+        // (K7-2, C `dsl_scan_restart_resilver`).
+        spa_set_pending_resilver(&self.root, &self.name, Some("attach"))
     }
 
     /// Replace an existing vdev with a new one (C `zpool replace` →
@@ -1003,9 +1090,18 @@ impl SpaPool {
     /// dropped, so the pool's data survives the swap.
     ///
     /// The bridge records the swap in the pool's registry entry itself — the
-    /// new leg is added and the freed old leg dropped — so a *subsequent*
-    /// [`Self::open`] re-imports exactly the surviving devices (the caller no
-    /// longer has to duplicate the bookkeeping).
+    /// new leg is added, and the freed old leg is dropped by the settling
+    /// [`Self::sync`]'s bookkeeping (C frees the old vdev on the completing
+    /// txg, `vdev_free`) — so a *subsequent* [`Self::open`] re-imports
+    /// exactly the surviving devices (the caller no longer has to duplicate
+    /// the bookkeeping).
+    ///
+    /// The replace leaves the RESILVER in progress (C `zpool replace` does
+    /// too — the top is the `replacing` node until the per-txg scan settles
+    /// the swap), and records that in the registry
+    /// ([`spa_set_pending_resilver`]): a drop mid-resilver followed by
+    /// [`Self::open`] resumes the scan (C `dsl_scan_restart_resilver`)
+    /// instead of wedging the pool in `replacing`.
     ///
     /// # Errors
     ///
@@ -1033,10 +1129,18 @@ impl SpaPool {
         )?;
         // The on-disk config already reflects the swap (the labels are
         // rewritten), but `Self::open` reconstructs the leaves from the
-        // registry list — record the new leg and drop the freed old one so a
-        // *subsequent* `Self::open` re-imports exactly the surviving set.
+        // registry list — record the new leg so a *subsequent*
+        // `Self::open` re-imports over it. The old leg stays registered
+        // until the RESILVER settles: it is the scan's read source (a
+        // re-import mid-resilver must still be able to open it), and the
+        // settling `Self::sync`'s bookkeeping drops it then (C `vdev_free`
+        // frees it on the completing txg).
         spa_register_device(&self.root, &self.name, new_path)?;
-        spa_unregister_device(&self.root, &self.name, old_path)
+        // The RESILVER window is open and the per-txg scan is in-memory
+        // engine state — record it so a drop before settle + [`Self::open`]
+        // resumes the scan instead of wedging the pool in `replacing`
+        // (K7-2, C `dsl_scan_restart_resilver`).
+        spa_set_pending_resilver(&self.root, &self.name, Some("replace"))
     }
 
     /// Split the pool's two-leg mirror into two independent single-disk
@@ -1284,6 +1388,27 @@ pub fn spa_unregister_device(root: &Path, name: &str, path: &Path) -> OxideResul
     save_registry(root, &reg)
 }
 
+/// Set or clear a pool's `pending_resilver` flag in its registry entry
+/// (K7-2, C `dsl_scan_restart_resilver`): [`SpaPool::attach`] /
+/// [`SpaPool::replace`] set it (`"attach"` / `"replace"`) when the RESILVER
+/// window opens; [`SpaPool::open`] clears it once a re-import consumes it
+/// to resume the scan, and [`SpaPool::sync`] clears it when the RESILVER
+/// settles.
+///
+/// # Errors
+///
+/// - [`Error::PoolNotFound`] — no such registered pool (C "cannot open
+///   '{name}': no such pool");
+/// - [`Error::Io`] — on the registry write.
+pub fn spa_set_pending_resilver(root: &Path, name: &str, action: Option<&str>) -> OxideResult<()> {
+    let mut reg = load_registry(root);
+    let Some(entry) = reg.pools.get_mut(name) else {
+        return Err(Error::PoolNotFound);
+    };
+    entry.pending_resilver = action.map(str::to_string);
+    save_registry(root, &reg)
+}
+
 /// Whether `name` is already registered under `root` (C `zpool split`'s
 /// EEXIST gate — the new pool name must be fresh).
 #[must_use]
@@ -1326,6 +1451,9 @@ pub fn spa_split_registry(
             // C `zpool split` creates the new pool fresh (`zpool_create`):
             // no `altroot` on it.
             altroot: None,
+            // The fresh pool carries no in-flight RESILVER (`zpool split`
+            // requires a settled mirror top).
+            pending_resilver: None,
         },
     );
     save_registry(root, &reg)
@@ -1516,6 +1644,16 @@ mod tests {
         let p = dir.join(format!("{tag}.vdev"));
         fs::File::create(&p).unwrap().set_len(DEV_SIZE).unwrap();
         p
+    }
+
+    /// Drive the pool's active RESILVER (K7-2: one bounded slice per
+    /// `sync` — the `replacing` window is observable across syncs) to
+    /// completion: the `replacing` node settles to its final form (a
+    /// mirror, or the promoted single-disk top).
+    fn settle_resilver(pool: &mut SpaPool) {
+        while pool.scan_status().is_some_and(|s| s.zs_state != 0) {
+            pool.sync().unwrap();
+        }
     }
 
     #[test]
@@ -2017,6 +2155,24 @@ mod tests {
         let dev_b = dev_file(&root, "b");
         pool.attach(&dev_a, &dev_b).unwrap();
 
+        // In progress (K7-2): the top is the `replacing` node (a mirror
+        // alias) with both legs until the RESILVER settles.
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        let replacing = &children[0];
+        assert_eq!(
+            replacing.get_string("type"),
+            Some("replacing"),
+            "the top is a replacing node while the RESILVER runs"
+        );
+        let legs = replacing.get_nvlist_array("children").unwrap();
+        assert_eq!(legs.len(), 2, "replacing must have 2 legs");
+
+        // Drive the per-txg RESILVER to completion: the `replacing` node
+        // settles to a mirror with two legs.
+        settle_resilver(&mut pool);
+
         // The status now shows a mirror with two legs.
         let status = pool.status();
         let tree = status.get_nvlist("vdev_tree").unwrap();
@@ -2049,6 +2205,213 @@ mod tests {
     }
 
     #[test]
+    fn attach_reimports_while_in_progress() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // Attach a new leg (window opens — the RESILVER is in progress).
+        let dev_b = dev_file(&root, "b");
+        pool.attach(&dev_a, &dev_b).unwrap();
+
+        // In progress: the top is the `replacing` node, scan RESILVER.
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(
+            children[0].get_string("type"),
+            Some("replacing"),
+            "in-progress attach shows a replacing node"
+        );
+        assert!(
+            pool.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is active before re-import"
+        );
+
+        // Re-import WITHOUT settling (the gap): the pool is dropped and
+        // re-opened from the registry + labels.
+        drop(pool);
+        let mut reopened = SpaPool::open(&root, "spapool").unwrap();
+
+        // The in-progress RESILVER must resume from the labels (C
+        // `dsl_scan_restart_resilver`) — the fresh leg is still un-resilvered
+        // (DTL seeded), and the scan is active again so the next `sync()`s
+        // finish the copy and settle the `replacing` node.
+        assert!(
+            reopened.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is resumed after re-import"
+        );
+
+        settle_resilver(&mut reopened);
+
+        let status = reopened.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        let mirror = &children[0];
+        assert_eq!(
+            mirror.get_string("type"),
+            Some("mirror"),
+            "settles to a mirror"
+        );
+        let legs = mirror.get_nvlist_array("children").unwrap();
+        assert_eq!(legs.len(), 2, "the settled mirror has 2 legs");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn replace_reimports_while_in_progress() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // The old leg's guid (the handoff on settle, C `vdev.c:1482-1490`).
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        let old_guid = children[0].get_u64("guid").unwrap();
+
+        // Replace the pool's single disk (window opens — the RESILVER is in
+        // progress).
+        let dev_b = dev_file(&root, "b");
+        pool.replace(&dev_a, &dev_b).unwrap();
+
+        // In progress: the top is the `replacing` node, scan RESILVER.
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(
+            children[0].get_string("type"),
+            Some("replacing"),
+            "in-progress replace shows a replacing node"
+        );
+        assert!(
+            pool.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is active before re-import"
+        );
+
+        // Re-import WITHOUT settling (the gap): the pool is dropped and
+        // re-opened from the registry + labels.
+        drop(pool);
+        let mut reopened = SpaPool::open(&root, "spapool").unwrap();
+
+        // The in-progress RESILVER must resume from the labels (C
+        // `dsl_scan_restart_resilver`) — the scan is active again so the
+        // next `sync()`s finish the copy and settle the swap.
+        assert!(
+            reopened.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is resumed after re-import"
+        );
+
+        settle_resilver(&mut reopened);
+
+        // The top is again a single leaf over the new device, with the old
+        // leg's guid handed over.
+        let status = reopened.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(children.len(), 1, "one top-level vdev after settle");
+        assert_eq!(
+            children[0].get_string("path"),
+            Some(dev_b.to_str().unwrap()),
+            "the surviving disk must be the new one"
+        );
+        assert_eq!(
+            children[0].get_u64("guid").unwrap(),
+            old_guid,
+            "the new leg takes the old leg's guid on settle"
+        );
+
+        // The settling sync's bookkeeping pruned the old leg from the
+        // registry (it stayed registered as the scan's read source until
+        // then) and cleared the flag.
+        let reg = load_registry(&root);
+        let entry = reg.pools.get("spapool").unwrap();
+        assert_eq!(entry.vdevs, vec![dev_b.clone()]);
+        assert!(entry.pending_resilver.is_none());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn replace_mirror_leg_reimports_while_in_progress() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // A two-leg mirror (attach + settle).
+        let dev_b = dev_file(&root, "b");
+        pool.attach(&dev_a, &dev_b).unwrap();
+        settle_resilver(&mut pool);
+
+        // Replace leg a with c (window opens — the RESILVER is in progress).
+        let dev_c = dev_file(&root, "c");
+        pool.replace(&dev_a, &dev_c).unwrap();
+
+        // In progress: the mirror carries a `replacing` node, scan
+        // RESILVER.
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        let mirror = &children[0];
+        assert_eq!(mirror.get_string("type"), Some("mirror"));
+        assert!(
+            mirror
+                .get_nvlist_array("children")
+                .unwrap()
+                .iter()
+                .any(|l| l.get_string("type") == Some("replacing")),
+            "in-progress mirror-leg replace shows a replacing node"
+        );
+        assert!(
+            pool.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is active before re-import"
+        );
+
+        // Re-import WITHOUT settling (the gap).
+        drop(pool);
+        let mut reopened = SpaPool::open(&root, "spapool").unwrap();
+
+        // The in-progress RESILVER must resume from the labels (C
+        // `dsl_scan_restart_resilver`).
+        assert!(
+            reopened.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is resumed after re-import"
+        );
+
+        settle_resilver(&mut reopened);
+
+        // The mirror keeps its two legs — b and c, not the freed a.
+        let status = reopened.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        let mirror = &children[0];
+        assert_eq!(mirror.get_string("type"), Some("mirror"));
+        let legs = mirror.get_nvlist_array("children").unwrap();
+        assert_eq!(legs.len(), 2, "the settled mirror has 2 legs");
+        let paths: Vec<&str> = legs.iter().map(|l| l.get_string("path").unwrap()).collect();
+        assert!(paths.contains(&dev_b.to_str().unwrap()));
+        assert!(paths.contains(&dev_c.to_str().unwrap()));
+        assert!(!paths.contains(&dev_a.to_str().unwrap()));
+
+        // The settling sync's bookkeeping pruned the old leg a from the
+        // registry and cleared the flag.
+        let reg = load_registry(&root);
+        let entry = reg.pools.get("spapool").unwrap();
+        let vdevs: Vec<String> = entry
+            .vdevs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert!(vdevs.contains(&dev_b.to_str().unwrap().to_string()));
+        assert!(vdevs.contains(&dev_c.to_str().unwrap().to_string()));
+        assert!(!vdevs.contains(&dev_a.to_str().unwrap().to_string()));
+        assert!(entry.pending_resilver.is_none());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn replace_swaps_the_single_disk() {
         let root = temp_root();
         let dev_a = dev_file(&root, "a");
@@ -2057,6 +2420,10 @@ mod tests {
         // Replace the pool's single disk with a new one (attach + detach).
         let dev_b = dev_file(&root, "b");
         pool.replace(&dev_a, &dev_b).unwrap();
+
+        // The RESILVER settles (the old leg is freed, the new leg takes
+        // its slot + guid) before the settled-shape checks.
+        settle_resilver(&mut pool);
 
         // The top is again a single leaf (not a mirror) and it is the new
         // device, not the old one.
@@ -2103,6 +2470,9 @@ mod tests {
         // back to a single disk, the freed leg's labels are cleared).
         let dev_b = dev_file(&root, "b");
         pool.attach(&dev_a, &dev_b).unwrap();
+        // The attach's RESILVER settles (mirror top) before the detach —
+        // the in-progress `replacing` window is not a detachable mirror.
+        settle_resilver(&mut pool);
         pool.detach(&dev_b).unwrap();
 
         // K7-7: `detach` drops the freed leg from the registry itself, so a
@@ -2160,6 +2530,8 @@ mod tests {
         // `SpaPool::open` re-imports both legs (the bridge's bookkeeping).
         let dev_b = dev_file(&root, "b");
         pool.attach(&dev_a, &dev_b).unwrap();
+        // The attach's RESILVER settles (two-leg mirror) before the split.
+        settle_resilver(&mut pool);
 
         // Split the mirror: the pool keeps dev_a; dev_b becomes "spapool2".
         // `split` moves the leg into the fresh pool's registry entry itself

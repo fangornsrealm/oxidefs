@@ -391,6 +391,48 @@ pub fn resilver_full_region(
     Ok(copied)
 }
 
+/// Copy one bounded slice of the data region from a good (source) leg to a
+/// fresh (destination) leg (K7-2 / K7-5, the per-txg RESILVER slice): the
+/// `len` bytes of `[offset, offset + len)` (relative to the data region; the
+/// device offset is `base + offset`), read from `source` and written raw to
+/// `dest`. Bounded by the caller's quantum so the scan advances **one slice
+/// per `Spa::sync`** (C `dsl_scan_setup_check`'s per-txg hook) — the
+/// `replacing` window is therefore observable across syncs, and a crash
+/// mid-resilver resumes from the stored offset rather than re-running the
+/// whole copy. Chunks at the same 256 KiB bulk-I/O bound as
+/// [`resilver_full_region`] so a large device never allocates its whole data
+/// region at once.
+///
+/// Returns the number of bytes copied.
+pub fn resilver_copy_slice(
+    source: &Arc<dyn BlockIo>,
+    dest: &Arc<dyn BlockIo>,
+    base: u64,
+    offset: u64,
+    len: u64,
+) -> Result<u64, ZioError> {
+    const CHUNK: u64 = 256 * 1024; // 256 KiB bulk-I/O chunk
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut copied = 0u64;
+    let mut off = 0u64;
+    let mut buf = vec![0u8; CHUNK as usize];
+    while off < len {
+        let l = core::cmp::min(CHUNK, len - off) as usize;
+        let abs = base + offset + off;
+        source
+            .read(abs, &mut buf[..l])
+            .map_err(ZioError::from_blockio_error)?;
+        dest.write(abs, &buf[..l])
+            .map_err(ZioError::from_blockio_error)?;
+        off += l as u64;
+        copied += l as u64;
+    }
+    dest.flush().map_err(ZioError::from_blockio_error)?;
+    Ok(copied)
+}
+
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {

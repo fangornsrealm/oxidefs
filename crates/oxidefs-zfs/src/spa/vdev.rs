@@ -447,17 +447,33 @@ impl Spa {
     /// valid — no re-layout, unlike a new top's own address space
     /// ([`Self::vdev_add`]).
     ///
-    /// # MVP scope (synchronous single→mirror)
+    /// # MVP scope (per-txg single→mirror + `replacing` window)
     ///
-    /// The resilver runs to completion in this call (no per-txg slicing, no
-    /// crash-consistent DTL resumption — that is K7-6). The fresh leg is not
-    /// yet wired into the pool's write fan-out (the [`PoolExecutor`] leg list
-    /// is fixed at create): it is a cold replica, kept current by scrubs
-    /// (K7-3). Attaching to a pool whose top is already a mirror is refused
-    /// (C `spa_vdev_attach`'s `!vdev_op_leaf` → `ENOTSUP`). The mirror config
-    /// + identity are committed to every leg by the sync before the data is
-    /// replicated (C `vdev_config_sync`), so a crash never leaves a pool whose
-    /// identity references a leg its labels do not carry.
+    /// The resilver runs as a **per-txg scan** (K7-2 / K7-5): the call
+    /// returns once the in-progress `replacing` tree is committed, and the
+    /// fresh leg is copied one bounded slice per subsequent [`Self::sync`]
+    /// (C `dsl_scan_setup_check`'s per-txg hook) until it is a full replica;
+    /// the `replacing` node then settles to a `mirror` ([`Self::finish_resilver`]).
+    /// The fresh leg is not yet wired into the pool's write fan-out (the
+    /// [`PoolExecutor`] leg list is fixed at create): a write landing during
+    /// the resilver reaches the source leg and is carried over by the final
+    /// slice (the copy reads the source's current bytes), plus the
+    /// [`Self::catch_up_unreached_legs`] sweep after settlement. While the
+    /// window is open, [`Self::sync`] also converges every current leg to
+    /// the fan-out source's data region at the sync boundary (C's mirror
+    /// invariant: all legs are full replicas at a sync point) — so a
+    /// re-import mid-window reads consistent data from **any** leg, not
+    /// just the config-leading one. The in-progress
+    /// `replacing` config + identity are committed to every leg by the sync
+    /// before the data is replicated (C `vdev_config_sync`), so a crash never
+    /// leaves a pool whose identity references a leg its labels do not carry;
+    /// a drop / crash mid-resilver re-imports the `replacing` node as a mirror
+    /// alias (K7-6), and the bridge's `pending_resilver` registry flag drives
+    /// [`Self::resume_resilver`] to re-drive the scan (C
+    /// `dsl_scan_restart_resilver`) — the per-txg scan is in-memory engine
+    /// state, so the resume restarts the copy from offset 0 (a safe
+    /// over-copy). Attaching to a pool whose top is already a mirror is
+    /// refused (C `spa_vdev_attach`'s `!vdev_op_leaf` → `ENOTSUP`).
     ///
     /// # Errors
     ///
@@ -537,12 +553,15 @@ impl Spa {
             .expect("a single-leaf top has a device");
         let source_psize = self.psizes.remove(top_idx);
 
-        // The new mirror at index 1 (id 2): its own top, child of the root.
-        let mut mirror = Vdev::new_mirror()?;
-        mirror.guid = guid_from_seed(&self.name, 1);
-        mirror.top = Some(top_id);
-        mirror.parent = Some(root_id);
-        self.vdevs.push(mirror);
+        // The new `replacing` node at index 1 (id 2): its own top, child of
+        // the root. In-progress it is a `replacing` (C `VDEV_TYPE_REPLACING`,
+        // a mirror alias); on the completing sync it settles to a `mirror`
+        // ([`Self::finish_resilver`]).
+        let mut replacing = Vdev::new_replacing()?;
+        replacing.guid = guid_from_seed(&self.name, 1);
+        replacing.top = Some(top_id);
+        replacing.parent = Some(root_id);
+        self.vdevs.push(replacing);
         self.devices.push(None);
         self.psizes.push(0);
 
@@ -611,28 +630,31 @@ impl Spa {
         );
         vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
 
-        // Commit the MOS config (C's trusted tree) + the identity (mirror
-        // config + uberblock with the new guid sum) to every leg
-        // (C `vdev_config_sync`) — the crash-consistent step before the data
-        // is replicated.
+        // Commit the MOS config (C's trusted tree) + the identity (the
+        // in-progress `replacing` config + uberblock with the new guid sum)
+        // to every leg (C `vdev_config_sync`) — the crash-consistent step
+        // before the data is replicated.
         self.commit_mos_config(txg_number)?;
         self.sync(time)?;
 
-        // ── Resilver the fresh leg from the source leg (K7-5) ──────
+        // ── Start the RESILVER scan (K7-2 / K7-5) ──────────────
         // The fresh leg becomes a **complete** replica of the source leg's
-        // data region (C `zpool attach`'s rebuild): a full physical copy
-        // from the source (the good leg) to the fresh leg. This covers the
-        // whole data region — the MOS objects' data blocks **and** the C MOS
-        // root (`objset_phys_t`) + the meta-dnode's dnode-array blocks, which
-        // a MOS bptree walk would miss (a re-import that re-seats the fresh
-        // leg as the sole survivor reads its durable state from them).
+        // data region (C `zpool attach`'s rebuild) — but driven as a per-txg
+        // scan: one bounded slice per [`Self::sync`] (C `dsl_scan_setup_check`
+        // — the `replacing` window is observable across syncs, and a crash
+        // mid-resilver resumes from the stored offset), covering the whole
+        // data region (the MOS objects' data blocks **and** the C MOS root
+        // (`objset_phys_t`) + the meta-dnode's dnode-array blocks, which a MOS
+        // bptree walk would miss). On the completing sync the `replacing`
+        // node settles to a `mirror` ([`Self::finish_resilver`]).
         let data_size = source_psize - VDEV_LABEL_START_SIZE;
-        resilver_full_region(&source_dev, &dev, VDEV_LABEL_START_SIZE, data_size)
-            .map_err(zio_err)?;
-        // The resilver completed: the fresh leg is a full replica — empty its
-        // DTL (nothing left to resilver; C the leg's DTL is empty once the
-        // scan finishes).
-        self.vdevs[new_child_idx].dtl.lock().full_range(0);
+        self.start_resilver_scan(
+            source_dev,
+            dev,
+            data_size,
+            ResilverCompletion::Attach { replacing_idx: 1 },
+            time.wallclock_ns() / NANOS_PER_SEC,
+        )?;
 
         Ok(())
     }
@@ -851,44 +873,127 @@ impl Spa {
         match self.vdevs[top_idx].kind {
             VdevKind::Disk | VdevKind::File => {
                 // A single-disk top: `old` must be that disk. Replace is the
-                // verified `attach` (single → mirror, resilver) + `detach`
-                // (mirror → single, freeing the old disk) — C `zpool replace`
-                // on a single-disk pool, netting a single-disk swap.
+                // in-progress `replacing` tree (the new leg added under a
+                // `replacing` node wrapping the old leg) + a per-txg RESILVER
+                // scan, settling to a single-disk swap on the new device — C
+                // `zpool replace` on a single-disk pool, netting a single-disk
+                // swap with the new disk taking over the old disk's guid (C
+                // `vdev.c:1482-1490`).
                 if self.vdevs[top_idx].path.as_deref() != Some(old_path) {
                     return Err(Error::InvalidArgument);
                 }
-                // C `vdev.c:1482-1490` (top-replace guid preservation): the
-                // pool identity — `ub_guid_sum` == `vdevs[0].guid_sum` — is
-                // invariant across the replace. The new disk therefore takes
-                // over the old disk's guid; the label config (the
-                // interop authority) carries it, so a B→A import recomputes
-                // the same sum.
+                // The new leg must hold the pool's data (≥ the old leg it
+                // replaces).
+                if psize < self.psizes[top_idx] {
+                    return Err(Error::NoSpaceLeft);
+                }
+                // The new device must not already be in the pool (C `vdev_add`
+                // EBUSY) or carry a pool label (C `vdev_inuse`).
+                for existing in self.devices.iter().flatten() {
+                    if Arc::ptr_eq(&dev, existing) {
+                        return Err(Error::AlreadyExists); // C: EBUSY
+                    }
+                }
+                if vdev_label_read_best_config(dev.as_ref(), psize)
+                    .map_err(zio_err)?
+                    .is_some()
+                {
+                    return Err(Error::AlreadyExists); // C: EBUSY
+                }
+                // C `vdev.c:1482-1490` (top-replace guid preservation): the pool
+                // identity — `ub_guid_sum` == `vdevs[0].guid_sum` — is invariant
+                // across the replace. The new disk takes over the old disk's guid
+                // (the `orig_guid` mechanism); the hand-off runs on the completing
+                // sync ([`Self::finish_resilver`]), so the pool identity is
+                // invariant across the whole op.
                 let old_guid = self.vdevs[top_idx].guid;
-                // The old disk's device/psize: after the detach it is freed
-                // (labels cleared), but its data region is still a valid full
-                // replica — the copy source for the catch-up below.
                 let old_dev = self.devices[top_idx].clone().expect("a leaf has a device");
                 let old_psize = self.psizes[top_idx];
-                self.vdev_attach((path, kind, dev, psize), time)?;
-                self.vdev_detach(old_path, time)?;
-                // The survivor (index 1) is the new disk: stamp the old
-                // disk's guid (recorded in `orig_guid`, C's mechanism),
-                // recompute the guid sums, and re-commit the identity
-                // (config + uberblock) to the survivor's label.
-                let survivor = &mut self.vdevs[1];
-                survivor.orig_guid = old_guid;
-                survivor.guid = old_guid;
+
+                // ── Topology: [root, old] → [root, replacing, old, new] ──────
+                // The in-progress (C `replacing`) shape: the `replacing` node (a
+                // mirror alias) takes the old leg's position (index 1), the old
+                // leg is its first child (index 2), the fresh leg its second
+                // (index 3). On the completing sync the old leg is removed, the
+                // `replacing` node is dropped, and the new leg is promoted to the
+                // old leg's position, taking over the old leg's guid (C
+                // `vdev_replacement_remove` → the single-disk settle).
+                let mut replacing = Vdev::new_replacing()?;
+                replacing.guid = guid_from_seed(&self.name, 1);
+                replacing.top = Some(NonZeroU64::try_from(2).expect("id fits"));
+                replacing.parent = Some(NonZeroU64::try_from(1).expect("id fits"));
+                replacing.children = vec![
+                    NonZeroU64::try_from(3).expect("id fits"), // the old leg
+                    NonZeroU64::try_from(4).expect("id fits"), // the fresh leg
+                ];
+                self.vdevs.insert(1, replacing);
+                self.devices.insert(1, None);
+                self.psizes.insert(1, 0);
+                // The old leg is now at index 2: re-parent it under the
+                // `replacing` node (its stored `top` was its own id 2 — still
+                // correct; its `parent` was the root — now the `replacing` node).
+                self.vdevs[2].top = Some(NonZeroU64::try_from(2).expect("id fits"));
+                self.vdevs[2].parent = Some(NonZeroU64::try_from(2).expect("id fits"));
+                // The fresh leg (index 3): a new leaf under the `replacing` node,
+                // initially "fully un-resilvered" (C a `replacing` child's initial
+                // DTL).
+                let mut new_leaf = new_leaf(kind, &path, guid_from_seed(&path, 3))?;
+                new_leaf.top = Some(NonZeroU64::try_from(2).expect("id fits"));
+                new_leaf.parent = Some(NonZeroU64::try_from(2).expect("id fits"));
+                new_leaf.dtl.lock().full_range(self.data_region_size);
+                self.vdevs.push(new_leaf);
+                self.devices.push(Some(Arc::clone(&dev)));
+                self.psizes.push(psize);
+                // The root's single child is the `replacing` node (id 2) — it
+                // already was, since the `replacing` node took the old leg's slot
+                // (index 1, id 2).
+
+                // guid sums, re-open, propagate geometry.
                 self.recompute_guids_and_reopen()?;
+
+                // The fresh leg's label (C `vdev_label_init`), then the identity
+                // (the in-progress `replacing` config + uberblock with the new guid
+                // sum) is committed to every leg by the sync (C `vdev_config_sync`)
+                // — before the data is replicated, so a crash never references a
+                // leg its labels omit.
                 let txg_number = self.txg.lock().ensure_open_txg();
+                let template = Uberblock::new();
+                let config = vdev_config_generate(
+                    &self.vdevs,
+                    &self.name,
+                    self.guid,
+                    txg_number,
+                    POOL_STATE_ACTIVE,
+                    self.create_txg,
+                    self.dsl.metaslab_array_obj(),
+                    self.vdevs[3].guid,
+                );
+                vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
                 self.commit_mos_config(txg_number)?;
                 self.sync(time)?;
-                // The executor's leg list is frozen at create time, so the
-                // new leg is not a fan-out leg: this sync's C-MOS re-pack
-                // reached only the (freed) old disk. Copy its data region —
-                // a valid full replica — to the new leg (the same catch-up
-                // `vdev_detach` performs), or a re-import reading the new
-                // leg's `ub_rootbp` hits the stale MOS blocks.
-                self.catch_up_unreached_legs(Some((old_dev, old_psize)))
+
+                // ── Start the RESILVER scan (K7-2 / K7-5) ──────────────────
+                // The new leg becomes a full replica of the old leg's data region
+                // (C `zpool replace`'s rebuild), one bounded slice per
+                // [`Self::sync`] (C `dsl_scan_setup_check` — the `replacing`
+                // window observable across syncs). On the completing sync the old
+                // leg is freed, the `replacing` node is dropped, the new leg is
+                // promoted to the old leg's position, and takes over the old leg's
+                // guid ([`Self::finish_resilver`]).
+                let data_size = old_psize - VDEV_LABEL_START_SIZE;
+                self.start_resilver_scan(
+                    old_dev,
+                    dev,
+                    data_size,
+                    ResilverCompletion::Replace {
+                        replacing_idx: 1,
+                        old_idx: 2,
+                        new_idx: 3,
+                        old_guid: Some(old_guid),
+                        old_psize,
+                    },
+                    time.wallclock_ns() / NANOS_PER_SEC,
+                )
             }
             VdevKind::Mirror => {
                 self.replace_mirror_leg(top_idx, old_path, (path, kind, dev, psize), time)
@@ -897,9 +1002,12 @@ impl Spa {
         }
     }
 
-    /// The mirror-leg form of [`Self::vdev_replace`]: add the new leg to the
-    /// mirror, resilver it from the old leg, free the old leg's labels, and
-    /// drop the old leg — the mirror keeps the same leg count.
+    /// The mirror-leg form of [`Self::vdev_replace`]: emit a
+    /// `replacing(old, new)` node into the mirror (K7-2), drive the rebuild
+    /// as a per-txg RESILVER scan, and on the completing sync free the old
+    /// leg, drop the `replacing` node, and promote the fresh leg into the
+    /// old leg's slot ([`Self::finish_resilver`]) — the mirror keeps the
+    /// same leg count.
     pub(super) fn replace_mirror_leg(
         &mut self,
         top_idx: usize,
@@ -943,68 +1051,28 @@ impl Spa {
         let old_dev = self.devices[old_idx].clone().expect("a leaf has a device");
         let old_psize = self.psizes[old_idx];
 
-        // ── Add the new leg to the mirror (a new child, end of the table) ──
-        // The mirror is its own top (id = top_idx + 1); the new leg is a fresh
-        // leaf under it, initially "fully un-resilvered" (C a `replacing`
-        // child's initial DTL).
+        // ── In-progress topology: the mirror leg → `replacing(old, new)` ──
+        // Current table (two-leg mirror): `[root(0), mirror(1), legA(2),
+        // legB(3)]`. New table: `[root, mirror, legA, replacing, old, new]`
+        // — the `replacing` node (a mirror alias, C `VDEV_TYPE_REPLACING`)
+        // takes the old leg's slot in the mirror, the old leg is re-seated
+        // under it, and the fresh leg is its second child. The three are
+        // contiguous in pre-order, so on the completing sync
+        // [`Self::finish_resilver`] promotes `new` into the `replacing`
+        // slot and drops `replacing` + `old` — the mirror's child pointer
+        // that named `replacing` now names `new`, so no renumbering is
+        // needed.
         let mirror_id = NonZeroU64::try_from(top_idx as u64 + 1).expect("vdev id fits");
-        let new_idx = self.vdevs.len();
-        let new_id = NonZeroU64::try_from(new_idx as u64 + 1).expect("vdev id fits");
-        let mut new_leaf = new_leaf(kind, &path, guid_from_seed(&path, new_idx as u64))?;
-        new_leaf.top = Some(mirror_id);
-        new_leaf.parent = Some(mirror_id);
-        new_leaf.dtl.lock().full_range(self.data_region_size);
-        self.vdevs.push(new_leaf);
-        self.devices.push(Some(Arc::clone(&dev)));
-        self.psizes.push(psize);
-        self.vdevs[top_idx].children.push(new_id);
 
-        // guid sums, re-open, propagate geometry.
-        self.recompute_guids_and_reopen()?;
-
-        // The new leg's label (C `vdev_label_init`), then the identity
-        // (config + uberblock with the new guid sum) is committed to every
-        // leg by the sync (C `vdev_config_sync`) — before the data is
-        // replicated, so a crash never references a leg its labels omit.
-        let txg_number = self.txg.lock().ensure_open_txg();
-        let template = Uberblock::new();
-        // Head `guid` = the new leg's own guid (C `spa_config_generate`).
-        let config = vdev_config_generate(
-            &self.vdevs,
-            &self.name,
-            self.guid,
-            txg_number,
-            POOL_STATE_ACTIVE,
-            self.create_txg,
-            self.dsl.metaslab_array_obj(),
-            self.vdevs[new_idx].guid,
-        );
-        vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
-        self.commit_mos_config(txg_number)?;
-        self.sync(time)?;
-
-        // ── Resilver the new leg from the old leg (K7-5) ──────────────────
-        // A full physical copy of the old leg's data region (C `zpool
-        // replace`'s rebuild): the MOS objects' data blocks **and** the C
-        // MOS root (`objset_phys_t`) + the meta-dnode's dnode-array blocks,
-        // which a MOS bptree walk would miss (a re-import that re-seats the
-        // new leg as a survivor reads its durable state from them).
-        let data_size = old_psize - VDEV_LABEL_START_SIZE;
-        resilver_full_region(&old_dev, &dev, VDEV_LABEL_START_SIZE, data_size).map_err(zio_err)?;
-        // The resilver completed: the new leg is a full replica — empty its
-        // DTL (nothing left to resilver).
-        self.vdevs[new_idx].dtl.lock().full_range(0);
-
-        // ── Free the old leg and drop it (C `vdev_free` unlabels the leg) ──
-        vdev_label_clear(old_dev.as_ref(), old_psize).map_err(zio_err)?;
-        self.vdevs.remove(old_idx);
+        // Pull the old leg out (it is re-seated under the `replacing` node,
+        // right after the `replacing` node itself).
+        let mut old_leaf = self.vdevs.remove(old_idx);
         self.devices.remove(old_idx);
         self.psizes.remove(old_idx);
         self.vdevs[top_idx].children.retain(|c| *c != old_id);
 
         // Pre-order renumber: every vdev after the removed old leg moved up
-        // one slot (the new leg, added at the end, included) — its stored id
-        // references (`children`, and the `top` / `parent` of its subtree)
+        // one slot — its stored id references (`children`, `top`, `parent`)
         // with id > old_id shift down by one. The mirror's own id (the
         // removed leg's ancestor) is always below old_id, so it never moves.
         let removed = old_id.get();
@@ -1027,22 +1095,219 @@ impl Spa {
             }
         }
 
+        // The `replacing` node (a mirror alias) at the end of the table, a
+        // child of the mirror.
+        let replacing_idx = self.vdevs.len();
+        let replacing_id = NonZeroU64::try_from(replacing_idx as u64 + 1).expect("vdev id fits");
+        let mut replacing = Vdev::new_replacing()?;
+        replacing.guid = guid_from_seed(&self.name, replacing_idx as u64);
+        replacing.top = Some(mirror_id);
+        replacing.parent = Some(mirror_id);
+        self.vdevs.push(replacing);
+        self.devices.push(None);
+        self.psizes.push(0);
+
+        // The old leg, re-seated as the `replacing` node's first child.
+        let old_idx = self.vdevs.len();
+        let old_id = NonZeroU64::try_from(old_idx as u64 + 1).expect("vdev id fits");
+        old_leaf.top = Some(mirror_id);
+        old_leaf.parent = Some(replacing_id);
+        old_leaf.children.clear();
+        self.vdevs.push(old_leaf);
+        self.devices.push(Some(Arc::clone(&old_dev)));
+        self.psizes.push(old_psize);
+
+        // The fresh leg, the `replacing` node's second child — starting
+        // "fully un-resilvered" (its DTL is one `[0, data_region_size)`
+        // range — C a `replacing` child's initial DTL).
+        let new_idx = self.vdevs.len();
+        let new_id = NonZeroU64::try_from(new_idx as u64 + 1).expect("vdev id fits");
+        let mut new_vdev = new_leaf(kind, &path, guid_from_seed(&path, new_idx as u64))?;
+        new_vdev.top = Some(mirror_id);
+        new_vdev.parent = Some(replacing_id);
+        self.vdevs.push(new_vdev);
+        self.devices.push(Some(Arc::clone(&dev)));
+        self.psizes.push(psize);
+
+        // Wire the topology: the `replacing` node owns [old, new]; the
+        // mirror gains the `replacing` node as a child (the old leg's slot).
+        self.vdevs[replacing_idx].children = vec![old_id, new_id];
+        self.vdevs[top_idx].children.push(replacing_id);
+
+        self.vdevs[new_idx]
+            .dtl
+            .lock()
+            .full_range(self.data_region_size);
+
+        // guid sums, re-open, propagate geometry.
         self.recompute_guids_and_reopen()?;
 
-        // Commit the MOS config (C's trusted tree) + the identity (the new
-        // config + the uberblock with the new guid sum, minus the freed leg)
-        // to every surviving leg (C `vdev_config_sync`).
+        // The fresh leg's label (C `vdev_label_init`), then the identity
+        // (the in-progress `replacing` config + the uberblock with the new
+        // guid sum) is committed to every leg by the sync (C
+        // `vdev_config_sync`) — before the data is replicated, so a crash
+        // never references a leg its labels omit.
         let txg_number = self.txg.lock().ensure_open_txg();
+        let template = Uberblock::new();
+        // Head `guid` = the fresh leg's own guid (C `spa_config_generate`).
+        let config = vdev_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            txg_number,
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+            self.vdevs[new_idx].guid,
+        );
+        vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
         self.commit_mos_config(txg_number)?;
-        let result = self.sync(time)?;
+        self.sync(time)?;
 
-        // The executor's leg list is frozen (see [`Self::catch_up_unreached_legs`]):
-        // the new leg (the replace target) missed this sync's C-MOS re-pack. A
-        // surviving original leg (a fan-out leg) is still in the pool and
-        // current, so copy from it; `old_dev` (the freed leg) is the fallback.
-        self.catch_up_unreached_legs(Some((old_dev, old_psize)))?;
+        // ── Start the RESILVER scan (K7-2 / K7-5) ──────────────
+        // The fresh leg becomes a **complete** replica of the old leg's
+        // data region (C `zpool replace`'s rebuild) — driven as a per-txg
+        // scan: one bounded slice per [`Self::sync`] (the `replacing`
+        // window is observable across syncs, and a crash mid-resilver
+        // resumes from the stored offset). On the completing sync the old
+        // leg is freed, the `replacing` node is dropped, and the fresh leg
+        // is promoted into the old leg's slot ([`Self::finish_resilver`]) —
+        // the mirror keeps the same leg count.
+        let data_size = old_psize - VDEV_LABEL_START_SIZE;
+        self.start_resilver_scan(
+            old_dev,
+            dev,
+            data_size,
+            ResilverCompletion::Replace {
+                replacing_idx,
+                old_idx,
+                new_idx,
+                old_guid: None,
+                old_psize,
+            },
+            time.wallclock_ns() / NANOS_PER_SEC,
+        )
+    }
 
-        Ok(result)
+    /// Whether the pool's tree currently carries an in-progress `replacing`
+    /// node (a RESILVER in flight — the bridge compares this across
+    /// [`Self::sync`] to detect the settling sync and finish the registry
+    /// bookkeeping the `replace` verb defers).
+    #[must_use]
+    pub fn has_replacing_node(&self) -> bool {
+        self.vdevs.iter().any(|v| v.kind == VdevKind::Replacing)
+    }
+
+    /// Resume an in-progress RESILVER after a re-import (K7-2, C
+    /// `dsl_scan_restart_resilver`): a pool dropped mid-attach/replace
+    /// re-imports its in-progress `replacing` node as a mirror alias (K7-6),
+    /// but the per-txg scan is in-memory engine state — a re-import before
+    /// the scan settled would otherwise leave the fresh leg un-resilvered
+    /// and the pool stuck in `replacing`. This re-drives the scan from the
+    /// tree: locate the `replacing` node (its first child is the good leg to
+    /// read from, its second the fresh leg to write to), re-seed the fresh
+    /// leg's DTL (the copy's progress was in-memory and is lost — a full
+    /// range is the conservative, correct state), and restart the scan over
+    /// the good leg's data region.
+    ///
+    /// The settlement action is reconstructed from the tree + the op kind
+    /// (the caller's registry records the attach-vs-replace bit — the two
+    /// are structurally identical for a top op, while a mirror-leg replace
+    /// is self-describing: a `replacing` under a `mirror`):
+    ///
+    /// - attach → [`ResilverCompletion::Attach`] (the node settles to a
+    ///   mirror, both legs remain);
+    /// - a top replace → [`ResilverCompletion::Replace`] with the old leg's
+    ///   guid handed over (C `vdev.c:1482-1490`);
+    /// - a mirror-leg replace → [`ResilverCompletion::Replace`] with a
+    ///   fresh guid.
+    ///
+    /// Re-copying from offset 0 is a safe over-copy (the fresh leg already
+    /// carries the pre-drop slices; the copy is idempotent).
+    ///
+    /// A no-op `Ok(())` when no `replacing` node is present (the pool
+    /// already settled — the resume stays idempotent across repeated
+    /// re-imports), or when a scan is already in flight (a prior re-import
+    /// resumed it and it will settle on its own).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::PoolStateError`] — a `replacing` node is present but is
+    ///   not a two-leaf `replacing(old, new)` with both legs open (a
+    ///   C-mid-replace `replacing { old, mirror { new } }` is not resumable
+    ///   here);
+    /// - a [`Self::start_resilver_scan`] error (the pool is not open, or a
+    ///   scan is already in progress — C `dsl_scan_setup_check` `EBUSY`).
+    pub fn resume_resilver(&mut self, is_attach: bool, time: &dyn TimeSource) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        // Locate the in-progress node (K7-6: re-imported as a `replacing`
+        // mirror alias — the tree shape is the only in-progress signal the
+        // labels carry; the DTL is runtime-only, not in the config).
+        let Some(replacing_idx) = self
+            .vdevs
+            .iter()
+            .position(|v| v.kind == VdevKind::Replacing)
+        else {
+            return Ok(()); // already settled — an idempotent resume
+        };
+        // A scan already in flight — a prior re-import resumed it (the
+        // registry flag clear raced a failure); it will settle on its own.
+        if self.scan.as_ref().is_some_and(|a| !a.scan.is_done()) {
+            return Ok(());
+        }
+        let replacing = &self.vdevs[replacing_idx];
+        if replacing.children.len() != 2 {
+            return Err(Error::PoolStateError);
+        }
+        let old_idx = replacing.children[0].get() as usize - 1;
+        let new_idx = replacing.children[1].get() as usize - 1;
+        // Both legs must be open leaves (a C-mid-replace `replacing { old,
+        // mirror { new } }` has a composite new leg — not resumable here).
+        let Some(old_dev) = self.devices[old_idx].clone() else {
+            return Err(Error::PoolStateError);
+        };
+        let Some(new_dev) = self.devices[new_idx].clone() else {
+            return Err(Error::PoolStateError);
+        };
+        let old_psize = self.psizes[old_idx];
+        let Some(data_size) = old_psize.checked_sub(VDEV_LABEL_START_SIZE) else {
+            return Err(Error::PoolStateError);
+        };
+        // Top vs. mirror-leg: the parent decides (a top op's `replacing` is
+        // a child of the root; a mirror-leg replace's is under the mirror).
+        // The indices are contiguous in pre-order (`replacing`, `old`, `new`
+        // at `r`, `r+1`, `r+2`) — the same invariant
+        // [`Self::finish_resilver`] settles against.
+        let is_top = replacing.parent.is_some_and(|p| p.get() == 1);
+        let old_guid = self.vdevs[old_idx].guid;
+        // The fresh leg's DTL: the copy's progress was in-memory and is
+        // lost with the drop — one `[0, data_region_size)` range is the
+        // conservative, correct state (the same seed the verbs use).
+        self.vdevs[new_idx]
+            .dtl
+            .lock()
+            .full_range(self.data_region_size);
+        let completion = if is_attach {
+            ResilverCompletion::Attach { replacing_idx }
+        } else {
+            ResilverCompletion::Replace {
+                replacing_idx,
+                old_idx,
+                new_idx,
+                old_guid: is_top.then_some(old_guid),
+                old_psize,
+            }
+        };
+        self.start_resilver_scan(
+            old_dev,
+            new_dev,
+            data_size,
+            completion,
+            time.wallclock_ns() / NANOS_PER_SEC,
+        )
     }
 
     /// Split the pool's two-leg mirror into two independent single-disk
@@ -1256,11 +1521,29 @@ impl Spa {
             .get() as usize
             - 1;
         // The data top's leaf indices (a single-disk top is its own leaf).
+        // A `replacing` child is a mirror alias whose leaf children are the
+        // in-progress pair — they are current legs too (a mid-window
+        // re-import safety sweep must reach them: the mid-window mirror-leg
+        // shape's good source sits under the `replacing` node).
         let top = &self.vdevs[top_idx];
         let leg_idxs: Vec<usize> = if top.children.is_empty() {
             vec![top_idx]
         } else {
-            top.children.iter().map(|c| c.get() as usize - 1).collect()
+            top.children
+                .iter()
+                .flat_map(|c| {
+                    let i = c.get() as usize - 1;
+                    if self.vdevs[i].kind == VdevKind::Replacing {
+                        self.vdevs[i]
+                            .children
+                            .iter()
+                            .map(|g| g.get() as usize - 1)
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![i]
+                    }
+                })
+                .collect()
         };
         let current: Vec<(Arc<dyn BlockIo>, u64)> = leg_idxs
             .iter()
@@ -1331,5 +1614,119 @@ impl Spa {
         );
         self.dsl
             .rewrite_mos_config(&mos_config.pack_xdr(), Txg::from_u64(txg_number))
+    }
+
+    /// Settle a finished RESILVER (K7-2 / K7-5, C: the `replacing` node
+    /// settles — the old leg is removed for a replace, both legs remain for an
+    /// attach — and, for a top-replace, the new leg takes over the old leg's
+    /// guid, C `vdev.c:1482-1490`): run the [`ResilverCompletion`] table
+    /// surgery, clear the fresh leg's DTL, re-commit the MOS config (C's
+    /// trusted tree) to the **settled** tree, and re-sync the identity (config
+    /// + uberblock) to every leg (C `vdev_config_sync`).
+    ///
+    /// The outer [`Self::sync`] ran its `dsl.sync` **before** the scan hook
+    /// fired, so the settled tree is re-committed here on a fresh txg (the
+    /// nested [`Self::sync`] re-syncs the labels redundantly — acceptable for
+    /// the MVP; the scan is `Finished` so the hook no-ops).
+    pub(super) fn finish_resilver(
+        &mut self,
+        completion: ResilverCompletion,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        // The catch-up fallback: a replace frees its old leg (a full replica
+        // whose data region is still valid) — the source to copy from when no
+        // fan-out leg is left in the pool (the single-disk top-replace). An
+        // attach keeps the source leg (a fan-out leg), so no fallback.
+        let fallback = match &completion {
+            ResilverCompletion::Attach { .. } => None,
+            ResilverCompletion::Replace {
+                old_idx, old_psize, ..
+            } => Some((
+                self.devices[*old_idx]
+                    .clone()
+                    .expect("the old leg has a device"),
+                *old_psize,
+            )),
+        };
+        match completion {
+            ResilverCompletion::Attach { replacing_idx } => {
+                // Settle the `replacing` node into a `mirror` (both legs
+                // remain its children) — the in-progress and settled shapes
+                // differ only in the node's kind (C `vdev_replacing_ops`
+                // settles to `vdev_mirror_ops`). The fresh leg is a full
+                // replica now (the copy completed) — empty its DTL (C the
+                // leg's DTL is empty once the scan finishes).
+                self.vdevs[replacing_idx].kind = VdevKind::Mirror;
+                let fresh_idx = self.vdevs[replacing_idx]
+                    .children
+                    .last()
+                    .expect("a replacing node carries the fresh leg")
+                    .get() as usize
+                    - 1;
+                self.vdevs[fresh_idx].dtl.lock().full_range(0);
+            }
+            ResilverCompletion::Replace {
+                replacing_idx,
+                old_idx,
+                new_idx,
+                old_guid,
+                old_psize,
+            } => {
+                // The `replacing`, `old`, `new` nodes are contiguous in
+                // pre-order (`replacing` at `replacing_idx`, its children
+                // `old` then `new` at `old_idx` / `new_idx`). Promote `new`
+                // into `replacing`'s slot and drop `replacing` + `old`: since
+                // `new` takes over `replacing`'s exact index, the parent's
+                // child pointer (which named `replacing`) now names `new` —
+                // no renumbering is needed.
+                debug_assert_eq!(new_idx, replacing_idx + 2, "new follows replacing + old");
+                let new_parent = self.vdevs[replacing_idx]
+                    .parent
+                    .expect("a replacing node has a parent");
+                // Free the old leg's labels (C `vdev_free` unlabels the leg).
+                let old_dev = self.devices[old_idx]
+                    .clone()
+                    .expect("the old leg has a device");
+                vdev_label_clear(old_dev.as_ref(), old_psize).map_err(zio_err)?;
+                // Remove `old` (right after `replacing`), then the
+                // `replacing` node. `new` (originally right after `old`) now
+                // sits at `replacing_idx`.
+                self.vdevs.remove(old_idx);
+                self.devices.remove(old_idx);
+                self.psizes.remove(old_idx);
+                self.vdevs.remove(replacing_idx);
+                self.devices.remove(replacing_idx);
+                self.psizes.remove(replacing_idx);
+                // The new leg is now at `replacing_idx`: re-parent it (its
+                // stored `top` / `parent` still named the removed `replacing`
+                // node), hand over the guid (top-replace, C `vdev.c:1482-1490`),
+                // and empty its DTL (the fresh leg is a full replica now —
+                // C the leg's DTL is empty once the scan finishes).
+                let new = &mut self.vdevs[replacing_idx];
+                let new_id = (replacing_idx as u64) + 1;
+                new.parent = Some(new_parent);
+                new.top = Some(if new_parent.get() == 1 {
+                    NonZeroU64::new(new_id).expect("vdev id fits")
+                } else {
+                    new_parent
+                });
+                if let Some(g) = old_guid {
+                    new.orig_guid = g;
+                    new.guid = g;
+                }
+                new.dtl.lock().full_range(0);
+                self.recompute_guids_and_reopen()?;
+            }
+        }
+        // Re-commit the MOS config (C's trusted tree) to the **settled**
+        // tree, then the identity (config + uberblock) to every leg
+        // (C `vdev_config_sync`).
+        let txg_number = self.txg.lock().ensure_open_txg();
+        self.commit_mos_config(txg_number)?;
+        self.sync(time)?;
+        // The executor's leg list is frozen: a new leg that is not a fan-out
+        // leg missed this sync's C-MOS re-pack — copy from a good leg.
+        self.catch_up_unreached_legs(fallback)?;
+        Ok(())
     }
 }

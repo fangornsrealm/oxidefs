@@ -232,7 +232,192 @@ impl Spa {
             leaf_vdevs,
             base,
             txg,
+            resilver: None,
         });
+        Ok(())
+    }
+
+    /// Start a RESILVER (rebuild) scan (K7-2 / K7-5, C `zpool attach` /
+    /// `zpool replace`'s `vdev_replacing` + `dsl_scan` `POOL_SCAN_RESILVER`):
+    /// copy the source (good) leg's data region to the destination (fresh)
+    /// leg, **one bounded slice per [`Self::sync`]** (C
+    /// `dsl_scan_setup_check`'s per-txg hook — the `replacing` window is
+    /// observable across syncs, and a crash mid-resilver resumes from the
+    /// stored offset rather than re-running the whole copy). When the copy
+    /// completes, [`Self::finish_resilver`] settles the `replacing` node (the
+    /// old leg is removed for a replace, both legs remain for an attach) and
+    /// re-commits the MOS config + identity to the settled tree.
+    ///
+    /// `source` is the good leg to read from, `dest` the fresh leg to write
+    /// to, and `data_size` the data region to copy, in bytes (relative to the
+    /// data region; the device offset is `VDEV_LABEL_START_SIZE + offset`).
+    /// `completion` is the tree-settlement action to run when the copy
+    /// finishes. `unix_time` is the scan start time (the caller supplies the
+    /// clock; the machine is clock-free, `no_std`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::PoolStateError`] — a scan is already in progress (C
+    ///   `dsl_scan_setup_check` `EBUSY`).
+    pub(super) fn start_resilver_scan(
+        &mut self,
+        source: Arc<dyn BlockIo>,
+        dest: Arc<dyn BlockIo>,
+        data_size: u64,
+        completion: ResilverCompletion,
+        unix_time: u64,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        // A scan already in progress is refused (C `dsl_scan_setup_check`
+        // EBUSY) — a RESILVER is never resumed by a start command.
+        if let Some(active) = self.scan.as_mut() {
+            if !active.scan.is_done() {
+                return Err(Error::PoolStateError);
+            }
+        }
+        let base = VDEV_LABEL_START_SIZE;
+        let txg = Txg::from_u64(self.txg.lock().current_txg());
+        let mut scan = DslScan::new(POOL_SCAN_RESILVER, txg.to_u64());
+        scan.set_start_time(unix_time);
+        scan.set_to_examine(data_size);
+        self.scan = Some(ActiveScan {
+            scan,
+            blocks: Vec::new(),
+            cursor: 0,
+            tops: Vec::new(),
+            leaf_vdevs: Vec::new(),
+            base,
+            txg,
+            resilver: Some(ResilverCtx {
+                source,
+                dest,
+                data_size,
+                offset: 0,
+                quantum: RESILVER_QUANTUM,
+                completion: Some(completion),
+            }),
+        });
+        Ok(())
+    }
+
+    /// Drive the active scan one step (the C `spa_sync` per-txg scan hook —
+    /// C `spa_sync` order: scan check → data sync → scan sync → config sync):
+    ///
+    /// - a **RESILVER** advances one bounded slice of the fresh-leg copy
+    ///   ([`RESILVER_QUANTUM`] bytes, C `dsl_scan_setup_check`'s per-txg hook),
+    ///   so the `replacing` window is observable across syncs; when the slice
+    ///   completes the copy, the scan [`DslScan::finish`]es and
+    ///   [`Self::finish_resilver`] settles the `replacing` node;
+    /// - a **SCRUB** processes the remaining blocks (the K7-6 single-slice
+    ///   completion — the path the existing scrub pins exercise).
+    ///
+    /// A no-op when no scan is in progress (the hook must be transparent to
+    /// existing `Spa::sync` callers). The RESILVER slice copy runs as a free
+    /// function ([`resilver_copy_slice`]) under no `self` borrow — the owned
+    /// leg handles are extracted first — so the borrow checker sees the
+    /// `self.scan` advance (touching only `self.scan`) and the
+    /// [`Self::finish_resilver`] settlement (touching `self.vdevs`) as
+    /// disjoint, sequential borrows.
+    pub(super) fn drive_active_scan(&mut self, time: &dyn TimeSource) -> OxideResult<()> {
+        let scanning = self
+            .scan
+            .as_ref()
+            .map(|a| a.scan.state() == DslScanState::Scanning)
+            .unwrap_or(false);
+        if !scanning {
+            return Ok(());
+        }
+        if self
+            .scan
+            .as_ref()
+            .expect("a scanning scan")
+            .resilver
+            .is_some()
+        {
+            // ── RESILVER: one bounded slice per sync ───────────────
+            // Extract the owned leg handles + slice params under a temporary
+            // immutable borrow (dropped before the copy and the advance).
+            let (source, dest, base, offset, len) = {
+                let a = self.scan.as_ref().expect("a scanning scan");
+                let r = a.resilver.as_ref().expect("a resilver ctx");
+                let len = core::cmp::min(r.quantum, r.data_size - r.offset);
+                (
+                    Arc::clone(&r.source),
+                    Arc::clone(&r.dest),
+                    a.base,
+                    r.offset,
+                    len,
+                )
+            };
+            // The slice copy (a free function — no `self` borrow).
+            let copied = if len > 0 {
+                resilver_copy_slice(&source, &dest, base, offset, len).map_err(zio_err)?
+            } else {
+                0
+            };
+            // Advance the cursor + the scan accounting; on the completing
+            // slice, finish the scan and take the settlement action (touches
+            // only `self.scan`).
+            let completion = {
+                let a = self.scan.as_mut().expect("a scanning scan");
+                if copied > 0 {
+                    a.scan.visit(Zbookmark::default(), copied, false);
+                    a.scan.record_processed(copied);
+                }
+                let r = a.resilver.as_mut().expect("a resilver ctx");
+                r.offset += copied;
+                if r.offset >= r.data_size {
+                    a.scan.finish();
+                    a.scan.set_end_time(time.wallclock_ns() / NANOS_PER_SEC);
+                    r.completion.take()
+                } else {
+                    None
+                }
+            };
+            // Settle the `replacing` node (mutates `self.vdevs`) — after the
+            // `self.scan` borrow above is dropped.
+            if let Some(c) = completion {
+                self.finish_resilver(c, time)?;
+            }
+        } else {
+            // ── SCRUB: process the remaining blocks (the K7-6 path) ────
+            // The disjoint-field borrow (`self.scan` + `self.vdevs`) the
+            // existing inline hook relied on.
+            let Some(active) = self.scan.as_mut() else {
+                return Ok(());
+            };
+            if active.scan.state() == DslScanState::Scanning {
+                let remaining = &active.blocks[active.cursor..];
+                if !remaining.is_empty() {
+                    for (bm, bp) in remaining {
+                        let (_, bad) = scan_block_step(
+                            &active.tops,
+                            active.base,
+                            active.txg,
+                            *bm,
+                            bp,
+                            &mut active.scan,
+                        );
+                        if let Some((t, legs)) = bad {
+                            for &leg in &legs {
+                                if let Some(vi) = active.leaf_vdevs.get(t).and_then(|v| v.get(leg))
+                                {
+                                    self.vdevs[*vi as usize].stats.lock().checksum_errors += 1;
+                                }
+                            }
+                        }
+                    }
+                    active.cursor = active.blocks.len();
+                }
+                active.scan.finish();
+                active
+                    .scan
+                    .set_end_time(time.wallclock_ns() / NANOS_PER_SEC);
+            }
+        }
         Ok(())
     }
 

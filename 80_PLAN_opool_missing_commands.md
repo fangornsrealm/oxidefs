@@ -321,6 +321,18 @@ and `phase_c_cli` 10/10 (CLI-level persistence pins for all four verbs,
 incl. `split_existing_newpool_is_error`); see `17_PLAN_K7.md` §2.7
 (2026-11-17, cont'd).
 
+**Status (2026-11-17, cont'd 2):** CLI `attach` / `replace`
+(`commands/opool/src/vdev.rs` → `control.rs`) now **return with the
+`replacing` window open** — the RESILVER runs async (a per-txg scan driven
+by `sync()`), so the caller drives `sync()` / `wait_op()` to settle.
+Re-import mid-resilver is now safe: `Spa::resume_resilver` re-drives a lost
+scan from the re-imported `replacing` node and the bridge persists a
+`pending_resilver` flag in the registry so `SpaPool::open` resumes it (the
+old leg stays registered until the settling `sync` prunes it). Pinned by
+`spa_engine::tests::{attach_reimports_while_in_progress,
+replace_reimports_while_in_progress,
+replace_mirror_leg_reimports_while_in_progress}`.
+
 ---
 
 ### Phase D — Pool scan operations (scrub-complete, resilver, trim, initialize, condense, prefetch, ddtprune)

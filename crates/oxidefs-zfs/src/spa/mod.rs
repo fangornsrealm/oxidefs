@@ -87,8 +87,8 @@ use crate::dmu::phys::{blkptr_raw_from_bytes, blkptr_raw_to_bytes};
 use crate::dmu::space::DATA_START;
 use crate::dsl::DslExecutor;
 use crate::dsl::{
-    resilver_full_region, scrub_block, scrub_block_raidz, DslScan, DslScanState, ScrubBlockOutcome,
-    MOS_OBJSET_ID, POOL_SCAN_SCRUB,
+    resilver_copy_slice, resilver_full_region, scrub_block, scrub_block_raidz, DslScan,
+    DslScanState, ScrubBlockOutcome, MOS_OBJSET_ID, POOL_SCAN_RESILVER, POOL_SCAN_SCRUB,
 };
 use crate::dsl::{DslDataset, DslPool, TopSpaceImport};
 use crate::io::blkptr::BlkPtr;
@@ -109,6 +109,16 @@ pub use executor::{LegExecutor, PoolExecutor, RaidzExecutor, TopRouter};
 
 /// Wall-clock seconds from nanoseconds (the `ub_timestamp` unit).
 const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+/// The per-`Spa::sync` RESILVER slice quantum (K7-2 / K7-5): the number of
+/// bytes of the fresh leg's data region copied per `Spa::sync` (C
+/// `dsl_scan_setup_check`'s per-txg hook — the `replacing` window is
+/// observable across syncs, and a crash mid-resilver resumes from the stored
+/// offset). Sized so the tests' 12 MiB data region (`PSIZE` 16 MiB minus the
+/// 4 MiB start-label region) spans a small but >1 number of syncs (3 with this
+/// 4 MiB quantum), keeping the test loop short while still exercising the
+/// multi-sync `replacing` window.
+const RESILVER_QUANTUM: u64 = 4 * 1024 * 1024; // 4 MiB per sync
 
 /// Pool state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +250,73 @@ struct ActiveScan {
     base: u64,
     /// The transaction group the scan runs at.
     txg: Txg,
+    /// The RESILVER (rebuild) context (K7-2 / K7-5): `Some` when the scan
+    /// func is [`POOL_SCAN_RESILVER`] (a `replacing` node's fresh leg is
+    /// being copied from the good leg, one bounded slice per
+    /// [`Spa::sync`]), `None` for a block-based scrub.
+    resilver: Option<ResilverCtx>,
+}
+
+/// The RESILVER (rebuild) context carried by an active scan (K7-2 / K7-5):
+/// the source (good) leg, the destination (fresh) leg, the data region to
+/// copy, the byte-offset cursor (advanced one bounded slice per
+/// [`Spa::sync`]), the per-sync slice quantum, and the tree-settlement
+/// action to run when the copy completes.
+///
+/// The scan advances `min(quantum, data_size - offset)` bytes per sync (C
+/// `dsl_scan_setup_check`'s per-txg hook — the `replacing` window is
+/// observable across syncs, and a crash mid-resilver resumes from `offset`
+/// rather than re-running the whole copy). When `offset` reaches `data_size`
+/// the scan [`DslScan::finish`]es and [`ResilverCompletion`] settles the
+/// `replacing` node (C `vdev_replacement_remove` / the `mirror` settle).
+struct ResilverCtx {
+    /// The good (source) leg — the bytes are read from it.
+    source: Arc<dyn BlockIo>,
+    /// The fresh (destination) leg — the bytes are written to it.
+    dest: Arc<dyn BlockIo>,
+    /// The data region to copy, in bytes (relative to the data region; the
+    /// device offset is `VDEV_LABEL_START_SIZE + offset`).
+    data_size: u64,
+    /// The byte offset of the next byte to copy (0 = start; `data_size` =
+    /// done). Advanced one bounded slice per [`Spa::sync`].
+    offset: u64,
+    /// The per-sync slice quantum (bytes per [`Spa::sync`]).
+    quantum: u64,
+    /// The settlement action to run when the copy completes (taken out on
+    /// the completing sync). `None` once consumed.
+    completion: Option<ResilverCompletion>,
+}
+
+/// The tree-settlement action a finished RESILVER runs (C: the `replacing`
+/// node settles — the old leg is removed for a replace, both legs remain for
+/// an attach — and, for a top-replace, the new leg takes over the old leg's
+/// guid, C `vdev.c:1482-1490`). The indices are positions in the flat
+/// pre-order vdev table at scan-start time (stable — no other topology op
+/// mutates the table while the scan is in progress).
+enum ResilverCompletion {
+    /// `vdev_attach` (single → mirror): settle the `replacing` node into a
+    /// `mirror` (both legs remain its children).
+    Attach {
+        /// The `replacing` node's index in the vdev table.
+        replacing_idx: usize,
+    },
+    /// `vdev_replace`: remove the old leg (labels cleared) and the
+    /// `replacing` node, and promote the new leg to the `replacing` node's
+    /// position (its parent's child). `old_guid` is `Some` for a single-disk
+    /// top-replace (the new leg takes over the old leg's guid — C
+    /// `vdev.c:1482-1490`), `None` for a mirror-leg replace (fresh guid).
+    Replace {
+        /// The `replacing` node's index in the vdev table.
+        replacing_idx: usize,
+        /// The old leg's index in the vdev table.
+        old_idx: usize,
+        /// The new leg's index in the vdev table.
+        new_idx: usize,
+        /// The old leg's guid to hand over (top-replace only).
+        old_guid: Option<u64>,
+        /// The old leg's `psize` (for the label clear).
+        old_psize: u64,
+    },
 }
 
 /// Deterministic non-zero 64-bit GUID derived from `seed` and `index`

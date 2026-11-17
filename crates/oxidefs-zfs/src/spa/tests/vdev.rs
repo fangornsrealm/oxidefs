@@ -882,6 +882,18 @@ pub(super) fn vdev_add_top_is_config_only_and_stays_out_of_the_allocator() {
 
 // -- K7-5: vdev_attach (single→mirror + resilver) ---------------------
 
+/// Drive the active RESILVER scan to completion (K7-2: one bounded slice
+/// per `Spa::sync` — the `replacing` window is observable across syncs).
+/// Returns the number of syncs run.
+fn drive_resilver(spa: &mut Spa) -> usize {
+    let mut syncs = 0usize;
+    while spa.scan_status().is_some_and(|s| s.zs_state != 0) {
+        spa.sync(&FixedTime(T2)).unwrap();
+        syncs += 1;
+    }
+    syncs
+}
+
 #[test]
 pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
     // A single-disk pool with data (a dataset + a sync).
@@ -915,14 +927,17 @@ pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
     )
     .unwrap();
 
-    // The table: root → mirror → (source, fresh) — four vdevs.
-    assert_eq!(spa.vdevs.len(), 4, "root + mirror + source + fresh leg");
+    // In progress (K7-2): the top is the `replacing(old, new)` node (a
+    // mirror alias) with both legs, the RESILVER scan is active
+    // (`zs_state` 4), and the fresh leg's DTL is seeded (fully
+    // un-resilvered).
+    assert_eq!(spa.vdevs.len(), 4, "root + replacing + source + fresh leg");
     assert_eq!(spa.vdevs[0].children.len(), 1, "still one top");
     assert!(
-        matches!(spa.vdevs[1].kind, VdevKind::Mirror),
-        "the top is now a mirror"
+        matches!(spa.vdevs[1].kind, VdevKind::Replacing),
+        "the top is a replacing node in progress"
     );
-    assert_eq!(spa.vdevs[1].children.len(), 2, "the mirror has two legs");
+    assert_eq!(spa.vdevs[1].children.len(), 2, "replacing has two legs");
     assert!(
         matches!(spa.vdevs[2].kind, VdevKind::Disk),
         "source leg is a disk"
@@ -930,6 +945,23 @@ pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
     assert!(
         matches!(spa.vdevs[3].kind, VdevKind::Disk),
         "fresh leg is a disk"
+    );
+    assert_eq!(
+        spa.scan_status().expect("the RESILVER is active").zs_state,
+        4,
+        "the scan is a resilver in progress"
+    );
+    assert!(
+        !spa.vdevs[3].dtl.lock().is_empty(),
+        "the fresh leg's DTL is seeded (nothing resilvered yet)"
+    );
+
+    // Drive the per-txg RESILVER to completion (one bounded slice per
+    // sync); the `replacing` node settles to a mirror (both legs remain).
+    drive_resilver(&mut spa);
+    assert!(
+        matches!(spa.vdevs[1].kind, VdevKind::Mirror),
+        "the top is now a mirror"
     );
 
     // All four vdevs are open and healthy.
@@ -1037,6 +1069,141 @@ pub(super) fn vdev_attach_single_to_mirror_resilvers_the_new_leg() {
     );
 }
 
+/// K7-2 per-txg RESILVER: the `replacing` window is observable across
+/// syncs — one bounded slice per `Spa::sync` (the test's 12 MiB data
+/// region spans more than one slice), and the node settles on the final
+/// slice.
+#[test]
+pub(super) fn vdev_attach_resilver_slices_per_txg() {
+    let mem0 = Arc::new(MemDevice::new(PSIZE));
+    let mem1 = Arc::new(MemDevice::new(PSIZE));
+    let dev0 = Arc::from_concrete(Arc::clone(&mem0));
+    let dev1 = Arc::from_concrete(Arc::clone(&mem1));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    spa.vdev_attach(
+        ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    // One slice per sync: after the first slice the `replacing` window
+    // is still open (the copy is partial, the scan in progress).
+    spa.sync(&FixedTime(T2)).unwrap();
+    assert!(
+        matches!(spa.vdevs[1].kind, VdevKind::Replacing),
+        "still in progress after one slice"
+    );
+    assert_eq!(
+        spa.scan_status().expect("the RESILVER is active").zs_state,
+        4,
+        "the scan is still a resilver in progress"
+    );
+    assert!(
+        !spa.vdevs[3].dtl.lock().is_empty(),
+        "the fresh leg's DTL is not fully drained yet"
+    );
+
+    // Drive to completion: settled to a mirror, DTL empty, data intact.
+    drive_resilver(&mut spa);
+    assert!(
+        matches!(spa.vdevs[1].kind, VdevKind::Mirror),
+        "settled to a mirror"
+    );
+    assert!(
+        spa.vdevs[3].dtl.lock().is_empty(),
+        "the fresh leg is fully resilvered"
+    );
+    assert!(
+        spa.dsl().dataset_by_name("tank/data").is_some(),
+        "the dataset survives"
+    );
+}
+
+/// K7-2 / P1.48: a write that lands on the pool **during** the resilver
+/// window reaches the fresh leg — the per-txg slices copy it over from
+/// the source leg (and the settle's catch-up covers whatever the slices
+/// missed), so the fresh leg is a full replica once the scan settles.
+#[test]
+pub(super) fn vdev_attach_write_during_resilver_reaches_the_fresh_leg() {
+    let mem0 = Arc::new(MemDevice::new(PSIZE));
+    let mem1 = Arc::new(MemDevice::new(PSIZE));
+    let dev0 = Arc::from_concrete(Arc::clone(&mem0));
+    let dev1 = Arc::from_concrete(Arc::clone(&mem1));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // Attach: the RESILVER is now in progress (`replacing` window open).
+    spa.vdev_attach(
+        ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    // A write landing during the window (a new dataset + sync): it lands
+    // on the source leg (the frozen fan-out), and the remaining RESILVER
+    // slices + the settle's catch-up copy it to the fresh leg.
+    spa.create_dataset("late", &FixedTime(T2)).unwrap();
+    spa.sync(&FixedTime(T2)).unwrap();
+
+    drive_resilver(&mut spa);
+
+    // The fresh leg's MOS is byte-identical to the source's, including
+    // the blocks written during the window.
+    let txg = Txg::from_u64(spa.txg.lock().current_txg());
+    let os = Objset::open(
+        spa.dsl.sb().clone(),
+        spa.dsl.arc(),
+        MOS_OBJSET_ID,
+        txg,
+        spa.dsl.exec(),
+    )
+    .unwrap();
+    let mut checked = 0usize;
+    for objid in os.object_ids() {
+        let Some(dn) = os.dnode(objid) else {
+            continue;
+        };
+        let tree = dn.bptree();
+        for (_level, _blkid, bp) in tree.iter() {
+            if bp.is_hole() || bp.is_embedded() {
+                continue;
+            }
+            let offset = bp.blk_dva[0].offset;
+            let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+            let src = mem0.bytes(offset + VDEV_LABEL_START_SIZE, psize as usize);
+            let fresh = mem1.bytes(offset + VDEV_LABEL_START_SIZE, psize as usize);
+            assert_eq!(
+                src, fresh,
+                "MOS block at offset {offset} is byte-identical on both legs"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "at least one real MOS block was copied");
+    assert!(
+        spa.dsl().dataset_by_name("tank/late").is_some(),
+        "the dataset created during the window survives"
+    );
+}
+
 /// K8a regression pin (the ox2z `lc_single_ox` cell): after
 /// `vdev_attach`, the MOS `DMU_POOL_CONFIG` object — C `zpool import`'s
 /// **trusted** vdev tree (`spa_ld_trusted_config` → `spa_ld_verify_mos`)
@@ -1069,6 +1236,12 @@ pub(super) fn vdev_attach_rewrites_the_mos_config_object() {
         &FixedTime(T1),
     )
     .unwrap();
+
+    // The RESILVER settles (one bounded slice per sync) before the
+    // trusted-tree check: the MOS config must describe the **settled**
+    // mirror tree (the in-progress `replacing` tree would import as a
+    // mirror alias, but the post-attach shape is the one pinned here).
+    drive_resilver(&mut spa);
 
     // Read the `DMU_POOL_CONFIG` object back exactly as C does: the pool
     // dir (MOS obj 1, the `config` key) resolves the object, its 8-byte
@@ -1196,6 +1369,9 @@ pub(super) fn vdev_detach_mirror_to_single() {
         &FixedTime(T1),
     )
     .unwrap();
+    // The attach's RESILVER settles (mirror top) before the detach — the
+    // in-progress `replacing` window is not a detachable mirror.
+    drive_resilver(&mut spa);
 
     let used_before = spa.used_space();
     let data_region_before = spa.data_region_size;
@@ -1408,6 +1584,9 @@ pub(super) fn vdev_detach_refuses_a_non_mirror_top_and_unknown_legs() {
         &FixedTime(T1),
     )
     .unwrap();
+    // The attach's RESILVER settles (mirror top) before the detach
+    // target-miss check.
+    drive_resilver(&mut spa);
     assert_eq!(
         spa.vdev_detach("nope", &FixedTime(T1)),
         Err(Error::InvalidArgument)
@@ -1682,6 +1861,24 @@ pub(super) fn vdev_replace_single_disk_swaps_the_top() {
     )
     .unwrap();
 
+    // In progress (K7-2): root → `replacing` → (old, new), the RESILVER
+    // active.
+    assert_eq!(spa.vdevs.len(), 4, "root + replacing + old + new leg");
+    assert!(
+        matches!(spa.vdevs[1].kind, VdevKind::Replacing),
+        "the top is a replacing node in progress"
+    );
+    assert_eq!(
+        spa.scan_status().expect("the RESILVER is active").zs_state,
+        4,
+        "the scan is a resilver in progress"
+    );
+
+    // Drive the per-txg RESILVER to completion: the old leg is freed,
+    // the `replacing` node drops, the new leg takes the old leg's slot +
+    // guid.
+    drive_resilver(&mut spa);
+
     assert_eq!(spa.vdevs.len(), 2, "root + single top after replace");
     assert_eq!(spa.vdevs[0].children.len(), 1, "one top after replace");
     assert!(
@@ -1782,6 +1979,9 @@ pub(super) fn vdev_replace_top_preserves_the_pool_guid_sum() {
     )
     .unwrap();
 
+    // The RESILVER settles (the guid hand-over is part of the settle).
+    drive_resilver(&mut spa);
+
     assert_eq!(
         spa.vdevs[0].guid_sum, guid_sum_before,
         "vdevs[0].guid_sum is invariant across the top-replace"
@@ -1841,6 +2041,37 @@ pub(super) fn vdev_replace_mirror_leg_keeps_the_top() {
         &FixedTime(T1),
     )
     .unwrap();
+
+    // In progress (K7-2): the mirror carries [survivor, replacing(old,
+    // new)] — the `replacing` node takes the old leg's slot, the RESILVER
+    // active.
+    assert_eq!(
+        spa.vdevs.len(),
+        6,
+        "root + mirror + survivor + replacing + old + new"
+    );
+    assert!(
+        matches!(spa.vdevs[1].kind, VdevKind::Mirror),
+        "still a mirror"
+    );
+    assert_eq!(
+        spa.vdevs[1].children.len(),
+        2,
+        "the mirror carries the survivor + replacing"
+    );
+    assert!(
+        matches!(spa.vdevs[3].kind, VdevKind::Replacing),
+        "the replacing node is in the mirror"
+    );
+    assert_eq!(
+        spa.scan_status().expect("the RESILVER is active").zs_state,
+        4,
+        "the scan is a resilver in progress"
+    );
+
+    // Drive the per-txg RESILVER to completion: the old leg is freed, the
+    // `replacing` node drops, the new leg takes the old leg's slot.
+    drive_resilver(&mut spa);
 
     assert_eq!(spa.vdevs.len(), 4, "root + mirror + two legs after replace");
     assert!(

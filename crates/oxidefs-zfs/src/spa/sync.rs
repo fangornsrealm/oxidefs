@@ -26,42 +26,14 @@ impl Spa {
         //     sync, before the identity (config/uberblock) is committed.
         self.txg.lock().run_sync_callbacks();
 
-        // K7-6: drive the active scan (C `spa_sync` order: scan check →
-        // data sync → scan sync → config sync). No-op when no scan is in
-        // progress (the hook must be transparent to existing callers); each
-        // block dispatches to its top's repair semantics (mirror copy vs
-        // RAID-Z combrec) and a repaired block's bad legs fold into the
-        // owning leaf vdevs' checksum stat (C `vs_checksum`).
-        if let Some(active) = self.scan.as_mut() {
-            if active.scan.state() == DslScanState::Scanning {
-                let remaining = &active.blocks[active.cursor..];
-                if !remaining.is_empty() {
-                    for (bm, bp) in remaining {
-                        let (_, bad) = super::scan::scan_block_step(
-                            &active.tops,
-                            active.base,
-                            active.txg,
-                            *bm,
-                            bp,
-                            &mut active.scan,
-                        );
-                        if let Some((t, legs)) = bad {
-                            for &leg in &legs {
-                                if let Some(vi) = active.leaf_vdevs.get(t).and_then(|v| v.get(leg))
-                                {
-                                    self.vdevs[*vi as usize].stats.lock().checksum_errors += 1;
-                                }
-                            }
-                        }
-                    }
-                    active.cursor = active.blocks.len();
-                }
-                active.scan.finish();
-                active
-                    .scan
-                    .set_end_time(time.wallclock_ns() / NANOS_PER_SEC);
-            }
-        }
+        // K7-6 / K7-2: drive the active scan (C `spa_sync` order: scan check
+        // → data sync → scan sync → config sync). No-op when no scan is in
+        // progress (the hook must be transparent to existing callers). A
+        // RESILVER advances one bounded slice per sync (the `replacing`
+        // window observable across syncs) and settles the `replacing` node
+        // on the completing slice; a SCRUB processes the remaining blocks
+        // (the K7-6 single-slice completion).
+        self.drive_active_scan(time)?;
 
         // 2. The label config sync (C `vdev_config_sync`). The head
         // `guid` of each leg's label is **that leg's own guid** (C
@@ -79,6 +51,24 @@ impl Spa {
         if let Err(e) = dsl_result {
             self.txg.lock().complete_sync();
             return Err(e);
+        }
+        // K7-2 re-import safety (C's mirror invariant: every leg is a full
+        // replica at a sync boundary — C writes each block to all legs).
+        // The fan-out executor's leg list is frozen at create / import, so
+        // during an in-progress RESILVER window the non-fan-out legs (a
+        // mirror-leg survivor, a fresh leg) still carry pre-window data
+        // while their labels already point at this sync's `ub_rootbp` — a
+        // re-import reading from them would be `Corrupt` (a top attach
+        // survives only because its old leg leads the config order). Converge
+        // every current leg to the fan-out source's data region at the
+        // boundary (an over-copy — the RESILVER's slices and the settle's
+        // catch-up copy the same bytes; idempotent). No-op once the window
+        // has settled (the `replacing` node is gone).
+        if self.has_replacing_node() {
+            if let Err(e) = self.catch_up_unreached_legs(None) {
+                self.txg.lock().complete_sync();
+                return Err(e);
+            }
         }
         let mut ub = self.uberblock.take().unwrap_or_else(Uberblock::new);
         ub.update(
