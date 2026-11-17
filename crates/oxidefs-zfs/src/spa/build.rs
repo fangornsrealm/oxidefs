@@ -245,7 +245,10 @@ pub(super) fn build_node(
         VdevKind::Log => crate::vdev::refused::refused_new(kind, guid)?,
         VdevKind::L2cache => crate::vdev::refused::refused_new(kind, guid)?,
         VdevKind::Indirect => crate::vdev::refused::refused_new(kind, guid)?,
-        VdevKind::Replacing => crate::vdev::refused::refused_new(kind, guid)?,
+        // `replacing` is a mirror **alias** (C `vdev_replacing_ops =
+        // vdev_mirror_ops`, vdev_mirror.c:997): a pool imported mid-replace
+        // carries this node and must open like a mirror, never refuse (K7-6).
+        VdevKind::Replacing => Vdev::new_replacing()?,
         VdevKind::Top => return Err(Error::InvalidArgument),
     };
     vd.guid = guid;

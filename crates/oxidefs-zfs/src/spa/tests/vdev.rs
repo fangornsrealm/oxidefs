@@ -2204,4 +2204,229 @@ pub(super) fn vdev_attach_refuses_in_use_and_duplicate() {
     assert!(matches!(err, Error::AlreadyExists));
 }
 
-// -- K7-6: scan hook into Spa::sync ------------------------------------
+// -- K7-6: the `replacing` vdev (C's mirror alias) ----------------------
+
+/// C's `zpool attach` on a single-disk top leaves the pool mid-replace in
+/// the shape `replacing { <old leg>, mirror { <new leg> } }` — the
+/// `replacing` node is a **mirror alias** (C `vdev_replacing_ops =
+/// vdev_mirror_ops`, vdev_mirror.c:997): identical open, fan-out, and
+/// state semantics, a different config type. The K7-5 MVP emits a plain
+/// mirror (synchronous resilver), so this test performs the table surgery
+/// C's `vdev_attach` performs before the scan completes, persists it
+/// (commit + sync) so the **label** carries the `replacing` node — a
+/// C-mid-replace pool that B must be able to import (the P09 B→A oracle
+/// leg), serve I/O on, and re-emit faithfully.
+#[test]
+pub(super) fn vdev_replacing_node_imports_as_a_mirror_alias() {
+    // A two-leg mirror pool with data (C `zpool create -m`).
+    let mem0 = Arc::new(MemDevice::new(PSIZE));
+    let mem1 = Arc::new(MemDevice::new(PSIZE));
+    let dev0 = Arc::from_concrete(Arc::clone(&mem0));
+    let dev1 = Arc::from_concrete(Arc::clone(&mem1));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![
+            ("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE),
+            ("tank1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        ],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // ── Reshape the table to C's mid-replace shape ────────────────────
+    //   [root, mirror, d0, d1]  →  [root, replacing, d0, mirror, d1]
+    // `replacing` and the new leg's `mirror` wrapper are fresh vdevs (C
+    // `vdev_alloc`: new guids); the legs keep their own identity.
+    let two = NonZeroU64::try_from(2).unwrap();
+    let four = NonZeroU64::try_from(4).unwrap();
+    let five = NonZeroU64::try_from(5).unwrap();
+    spa.vdevs[1].kind = VdevKind::Replacing;
+    spa.vdevs[1].guid = 0x5EED_B10C_0000_0005;
+    let mut inner = Vdev::new_mirror().unwrap();
+    inner.guid = 0x5EED_B10C_0000_0006;
+    inner.parent = Some(two);
+    inner.top = Some(two);
+    inner.children = vec![five];
+    spa.vdevs.insert(3, inner);
+    // The parallel per-vdev arrays (composite entry: no device, no psize).
+    spa.devices.insert(3, None);
+    spa.psizes.insert(3, 0);
+    spa.vdevs[4].parent = Some(four);
+
+    // The commit-surface pattern (attach / detach / replace): recompute the
+    // guid sums, re-open, rewrite the MOS config (C's trusted tree), and
+    // sync the labels + uberblock from the current table.
+    spa.recompute_guids_and_reopen().unwrap();
+    let txg_number = spa.txg.lock().ensure_open_txg();
+    spa.commit_mos_config(txg_number).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+    // The commit-surface pattern may legitimately allocate fresh MOS
+    // blocks (a new config-object version) — "intact" is compared
+    // against the post-reshape on-disk state (what the import reads).
+    let used_after = spa.used_space();
+
+    // The persisted label carries the `replacing` node (the interop
+    // authority — the per-top config C `zpool import` reads): the top's
+    // subtree is `replacing { disk, mirror { disk } }`.
+    let config = vdev_label_read_best_config(dev0.as_ref(), PSIZE)
+        .unwrap()
+        .expect("the leg carries a config");
+    let tree = config.get_nvlist("vdev_tree").expect("the top's subtree");
+    assert_eq!(tree.get_string("type"), Some("replacing"));
+    let legs = tree.get_nvlist_array("children").expect("the two children");
+    assert_eq!(legs.len(), 2, "the old leg + the mirror wrapper");
+    assert_eq!(legs[0].get_string("type"), Some("disk"));
+    assert_eq!(legs[1].get_string("type"), Some("mirror"));
+    let fresh = legs[1]
+        .get_nvlist_array("children")
+        .expect("the mirror's leg");
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].get_string("type"), Some("disk"));
+
+    // ── Export → import: the `replacing` node must survive ────────────
+    spa.export(false, &FixedTime(T0)).unwrap();
+    drop(spa);
+    let mut imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0.clone(), PSIZE),
+            ("tank1".to_string(), dev1.clone(), PSIZE),
+        ],
+        entropy(),
+    )
+    .expect("a C-mid-replace pool must import (the B→A oracle leg)");
+
+    assert_eq!(
+        imported.vdevs.len(),
+        5,
+        "root + replacing + d0 + mirror + d1"
+    );
+    assert!(
+        matches!(imported.vdevs[1].kind, VdevKind::Replacing),
+        "the top imports as `replacing`"
+    );
+    assert!(matches!(imported.vdevs[2].kind, VdevKind::Disk));
+    assert!(
+        matches!(imported.vdevs[3].kind, VdevKind::Mirror),
+        "the inner mirror survives"
+    );
+    assert!(matches!(imported.vdevs[4].kind, VdevKind::Disk));
+    assert_eq!(
+        imported.vdevs[1].state(),
+        crate::vdev::VdevState::Healthy,
+        "the replacing top opens healthy (the mirror alias)"
+    );
+    assert_eq!(
+        imported.vdevs[3].state(),
+        crate::vdev::VdevState::Healthy,
+        "the inner mirror opens healthy"
+    );
+    assert_eq!(
+        imported.used_space(),
+        used_after,
+        "space accounting survives re-import"
+    );
+    assert!(
+        imported.dsl().dataset_by_name("tank/data").is_some(),
+        "the dataset survives re-import"
+    );
+
+    // I/O through the `replacing` top (the mirror alias): the import
+    // already rebuilt the MOS **from** the legs (the read path); a new
+    // dataset's MOS blocks must fan out to **both** legs (the write path).
+    imported.create_dataset("after", &FixedTime(T2)).unwrap();
+    imported.sync(&FixedTime(T2)).unwrap();
+    let txg = Txg::from_u64(imported.txg.lock().current_txg());
+    let os = Objset::open(
+        imported.dsl.sb().clone(),
+        imported.dsl.arc(),
+        MOS_OBJSET_ID,
+        txg,
+        imported.dsl.exec(),
+    )
+    .unwrap();
+    let mut checked = 0usize;
+    for objid in os.object_ids() {
+        let Some(dn) = os.dnode(objid) else {
+            continue;
+        };
+        let tree = dn.bptree();
+        for (_level, _blkid, bp) in tree.iter() {
+            if bp.is_hole() || bp.is_embedded() {
+                continue;
+            }
+            let offset = bp.blk_dva[0].offset;
+            let psize = if bp.psize != 0 { bp.psize } else { bp.lsize };
+            let l0 = mem0.bytes(offset + VDEV_LABEL_START_SIZE, psize as usize);
+            let l1 = mem1.bytes(offset + VDEV_LABEL_START_SIZE, psize as usize);
+            assert_eq!(
+                l0, l1,
+                "MOS block at offset {offset} fanned out to both legs"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "at least one MOS block was written through the `replacing` top"
+    );
+    assert!(
+        imported.dsl().dataset_by_name("tank/after").is_some(),
+        "the new dataset lands"
+    );
+
+    // ── Re-export → re-import: the shape is stable (faithful re-emit) ──
+    imported.export(false, &FixedTime(T0)).unwrap();
+    drop(imported);
+    let reimported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("tank1".to_string(), dev1, PSIZE),
+        ],
+        entropy(),
+    )
+    .unwrap();
+    assert!(
+        matches!(reimported.vdevs[1].kind, VdevKind::Replacing),
+        "the `replacing` top survives a second round-trip"
+    );
+    assert!(
+        reimported.dsl().dataset_by_name("tank/after").is_some(),
+        "the post-import dataset survives the second round-trip"
+    );
+}
+
+/// `build_node` constructs a `replacing` node as its own kind (not the
+/// refused placeholder) and it opens healthy — the mirror alias, directly
+/// (no label involved).
+#[test]
+pub(super) fn build_node_replacing_constructs_and_opens() {
+    let mut node = Nvlist::new();
+    node.set_string("type", "replacing");
+    node.set_u64("guid", 0xA2_000_0001);
+    node.set_u64("top_guid", 0xA2_000_0001);
+    let mut child = Nvlist::new();
+    child.set_string("type", "disk");
+    child.set_u64("guid", 0xA2_000_0002);
+    child.set_string("path", "leg");
+    node.set_nvlist_array("children", vec![child]);
+
+    let mut vdevs = Vec::new();
+    let mut devices = Vec::new();
+    let mut psizes = Vec::new();
+    let leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::new();
+    let id = build_node(&node, None, &leaves, &mut vdevs, &mut devices, &mut psizes).unwrap();
+    let vd = &vdevs[id.get() as usize - 1];
+    assert_eq!(
+        vd.kind,
+        VdevKind::Replacing,
+        "its own kind, not the refused placeholder"
+    );
+    assert_eq!(vd.children.len(), 1);
+
+    vdev_open(vd, 0).expect("a replacing node opens like a mirror");
+    assert_eq!(vd.state(), crate::vdev::VdevState::Healthy);
+}

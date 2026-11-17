@@ -75,7 +75,10 @@ pub enum VdevKind {
     L2cache,
     /// Indirect vdev (recognized but not implemented, refused with ENOSYS).
     Indirect,
-    /// Replacing vdev (recognized but not implemented, refused with ENOSYS).
+    /// Replacing vdev (C `VDEV_TYPE_REPLACING`): a mirror **alias** (C
+    /// `vdev_replacing_ops = vdev_mirror_ops`, vdev_mirror.c:997) — the
+    /// mid-replace shape of an imported pool; open / I-O / state are
+    /// identical to `Mirror` (K7-6).
     Replacing,
     /// Top vdev (recognized but not implemented, refused with ENOSYS).
     Top,
@@ -632,6 +635,17 @@ impl Vdev {
             dtl: Mutex::new(Dtl::default()),
         })
     }
+
+    /// Create a new replacing vdev (C `VDEV_TYPE_REPLACING`) — a mirror
+    /// alias (C `vdev_replacing_ops = vdev_mirror_ops`, vdev_mirror.c:997):
+    /// the same table entry as [`Self::new_mirror`], kind aside. A pool
+    /// imported mid-replace carries this node where C's `vdev_attach`
+    /// wrapped the source leg (K7-6).
+    pub fn new_replacing() -> OxideResult<Vdev> {
+        let mut vd = Self::new_mirror()?;
+        vd.kind = VdevKind::Replacing;
+        Ok(vd)
+    }
 }
 
 // -- vdev_open / vdev_close --
@@ -651,7 +665,10 @@ pub fn vdev_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
         VdevKind::Disk => disk::disk_open(vdev, psize),
         VdevKind::File => file::file_open(vdev, psize),
         VdevKind::Root => root::root_open(vdev),
-        VdevKind::Mirror => {
+        // `replacing` is a mirror **alias** (C `vdev_replacing_ops =
+        // vdev_mirror_ops`, vdev_mirror.c:997): a pool imported mid-replace
+        // opens exactly like a mirror (K7-6).
+        VdevKind::Mirror | VdevKind::Replacing => {
             vdev_open_children(vdev)?;
             vdev_set_state(vdev, VdevState::Healthy, VdevAux::None, 0);
             Ok(())
@@ -670,7 +687,6 @@ pub fn vdev_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
-        | VdevKind::Replacing
         | VdevKind::Top => refused::refused_open(vdev),
     }
 }
@@ -681,7 +697,9 @@ pub fn vdev_close(vdev: &Vdev) -> OxideResult<()> {
         VdevKind::Disk => disk::disk_close(vdev),
         VdevKind::File => file::file_close(vdev),
         VdevKind::Root => root::root_close(vdev),
-        VdevKind::Mirror => {
+        // `replacing` closes like its alias (C `vdev_replacing_ops =
+        // vdev_mirror_ops`).
+        VdevKind::Mirror | VdevKind::Replacing => {
             vdev_close_children(vdev)?;
             vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
             Ok(())
@@ -697,7 +715,6 @@ pub fn vdev_close(vdev: &Vdev) -> OxideResult<()> {
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
-        | VdevKind::Replacing
         | VdevKind::Top => {
             vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
             Ok(())
@@ -736,10 +753,10 @@ pub fn vdev_io_start(
         VdevKind::Disk => disk::disk_io_start(vdev, zio, executor),
         VdevKind::File => file::file_io_start(vdev, zio, executor),
         VdevKind::Root => root::root_io_start(vdev, zio, executor),
-        VdevKind::Mirror => {
-            // Mirror fan-out requires child vdev references, which are
-            // managed by the pool layer. The pool layer should call
-            // mirror::mirror_io_start directly.
+        VdevKind::Mirror | VdevKind::Replacing => {
+            // Mirror (and its `replacing` alias) fan-out requires child vdev
+            // references, which are managed by the pool layer. The pool layer
+            // should call mirror::mirror_io_start directly.
             OxideResult::Err(Error::NotSupported)
         }
         VdevKind::Missing | VdevKind::Hole => {
@@ -753,7 +770,6 @@ pub fn vdev_io_start(
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
-        | VdevKind::Replacing
         | VdevKind::Top => refused::refused_io_start(vdev, zio, executor),
     }
 }
@@ -768,9 +784,9 @@ pub fn vdev_io_done(vdev: &Vdev, zio: &mut Zio) -> OxideResult<()> {
         VdevKind::Disk => disk::disk_io_done(vdev, zio),
         VdevKind::File => file::file_io_done(vdev, zio),
         VdevKind::Root => root::root_io_done(vdev, zio),
-        VdevKind::Mirror => {
-            // Mirror aggregation is handled by the pool layer calling
-            // mirror::mirror_io_done directly.
+        VdevKind::Mirror | VdevKind::Replacing => {
+            // Mirror (and its `replacing` alias) aggregation is handled by
+            // the pool layer calling mirror::mirror_io_done directly.
             OxideResult::Err(Error::NotSupported)
         }
         VdevKind::Missing
@@ -782,7 +798,6 @@ pub fn vdev_io_done(vdev: &Vdev, zio: &mut Zio) -> OxideResult<()> {
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
-        | VdevKind::Replacing
         | VdevKind::Top => Ok(()),
     }
 }

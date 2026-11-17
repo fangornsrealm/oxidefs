@@ -104,6 +104,8 @@ pub(super) const T0: u64 = 1_700_000_000 * NANOS_PER_SEC;
 
 pub(super) const T1: u64 = 1_800_000_000 * NANOS_PER_SEC;
 
+pub(super) const T2: u64 = 1_900_000_000 * NANOS_PER_SEC;
+
 /// Decode the uberblock's 128-byte `ub_rootbp` into a [`BlkPtr`].
 pub(super) fn root_bp(ub: &Uberblock) -> crate::io::blkptr::BlkPtr {
     crate::io::blkptr::BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(&ub.ub_rootbp))

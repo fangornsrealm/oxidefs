@@ -1,4 +1,4 @@
-//! Refused vdev types: spare, log, l2cache, indirect, replacing, top.
+//! Refused vdev types: spare, log, l2cache, indirect, top.
 //!
 //! These are recognized in config parsing but **refused at open** with the
 //! C-parity (or documented-deviation) error:
@@ -8,8 +8,11 @@
 //! - `indirect` — **EOPNOTSUPP**: a *valid* C type (the `zpool remove` /
 //!   indirect subsystem) that we do not implement. C imports it fine; our
 //!   clean refusal is a documented MVP deviation (VDEV-6).
-//! - `spare` / `replacing` — **EINVAL** placeholder until VDEV-4/5 implement
-//!   them.
+//! - `spare` — **EINVAL** placeholder until VDEV-5 implements it.
+//!
+//! `replacing` is **not** refused: C's mirror alias (K7-6) — it opens,
+//! serves I/O, and closes exactly like `Mirror` (C `vdev_replacing_ops =
+//! vdev_mirror_ops`, vdev_mirror.c:997).
 //!
 //! The `CantOpen` + `UnsupportedFeature` aux is kept for `zpool status`
 //! display in all cases.
@@ -44,9 +47,8 @@ pub fn refused_new(kind: VdevKind, guid: u64) -> OxideResult<Vdev> {
 ///
 /// - `indirect` — **EOPNOTSUPP** (a valid C type we do not implement — a
 ///   documented deviation; C imports it fine).
-/// - `log` / `l2cache` / `top` / `spare` / `replacing` — **EINVAL** (C
-///   `vdev_alloc` fails `EINVAL`; `spare`/`replacing` are VDEV-4/5
-///   placeholders).
+/// - `log` / `l2cache` / `top` / `spare` — **EINVAL** (C `vdev_alloc`
+///   fails `EINVAL`; `spare` is a VDEV-5 placeholder).
 ///
 /// The `CantOpen` + `UnsupportedFeature` aux is set for `zpool status` display.
 pub fn refused_open(vdev: &Vdev) -> OxideResult<()> {
@@ -128,11 +130,6 @@ mod tests {
             assert_eq!(vdev.state(), VdevState::CantOpen);
             assert_eq!(vdev.aux(), VdevAux::UnsupportedFeature);
         }
-    }
-
-    #[test]
-    fn replacing_refused() {
-        test_refused_kind(VdevKind::Replacing, "replacing");
     }
 
     #[test]

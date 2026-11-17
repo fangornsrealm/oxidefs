@@ -67,7 +67,11 @@ pub(super) fn import_continues_the_txg_counter_from_the_loaded_uberblock() {
     drop(spa);
 
     // Reopen + create + sync (the CLI `ofs create pool/data` path).
-    let mut imported = Spa::import(vec![("txgseed0".to_string(), dev.clone(), PSIZE)], entropy()).unwrap();
+    let mut imported = Spa::import(
+        vec![("txgseed0".to_string(), dev.clone(), PSIZE)],
+        entropy(),
+    )
+    .unwrap();
     imported.create_dataset("data", &FixedTime(T1)).unwrap();
     imported.sync(&FixedTime(T1)).unwrap();
 
@@ -161,6 +165,10 @@ pub(super) fn file_pool_survives_reopen() {
 /// `indirect` is *not* in this set: it is a valid C type we do not
 /// implement, so it refuses with **EOPNOTSUPP** (VDEV-6, documented
 /// deviation) — see `import_indirect_refuses_with_enotsup`.
+///
+/// `replacing` is *not* in this set either: it is C's mirror alias (K7-6)
+/// and **imports as a working pool** — see
+/// `vdev_replacing_node_imports_as_a_mirror_alias` (tests/vdev.rs).
 #[test]
 pub(super) fn import_refused_kinds_construct_and_refuse_with_einvalid() {
     for (kind, name) in [
@@ -168,7 +176,6 @@ pub(super) fn import_refused_kinds_construct_and_refuse_with_einvalid() {
         (VdevKind::Draid, "draid"),
         (VdevKind::Dspare, "dspare"),
         (VdevKind::Spare, "spare"),
-        (VdevKind::Replacing, "replacing"),
         (VdevKind::Log, "log"),
         (VdevKind::L2cache, "l2cache"),
     ] {
@@ -469,7 +476,9 @@ pub(super) fn import_opts_renames_the_namespace_name() {
         vec![("tank".to_string(), dev, PSIZE)],
         None,
         Some("tank2"),
-        false, entropy())
+        false,
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.name, "tank2");
     // The data layer keeps the on-disk identity (the original name).
@@ -644,7 +653,9 @@ pub(super) fn import_ignores_unknown_feature_tables() {
         vec![("featgate0".to_string(), dev.clone(), PSIZE)],
         None,
         None,
-        false, entropy())
+        false,
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.name, "featgate");
     imported.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -686,7 +697,9 @@ pub(super) fn import_ignores_a_higher_label_version() {
         vec![("vergate0".to_string(), dev.clone(), PSIZE)],
         None,
         None,
-        false, entropy())
+        false,
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.name, "vergate");
     imported.create_dataset("data", &FixedTime(T1)).unwrap();
@@ -777,12 +790,15 @@ pub(super) fn import_multitop_assembles_the_per_top_labels() {
         "distinct tops carry distinct top_guids"
     );
 
-    let imported = Spa::import(vec![
-        ("mt0".to_string(), d0, PSIZE),
-        ("mt1".to_string(), d1, PSIZE),
-        ("mt2".to_string(), d2, PSIZE),
-        ("mt3".to_string(), d3, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("mt0".to_string(), d0, PSIZE),
+            ("mt1".to_string(), d1, PSIZE),
+            ("mt2".to_string(), d2, PSIZE),
+            ("mt3".to_string(), d3, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
@@ -834,12 +850,15 @@ pub(super) fn import_multitop_skips_stale_and_foreign_leg_labels() {
         crate::vdev::label::vdev_label_write_config(d2.as_ref(), PSIZE, l, &foreign).unwrap();
     }
 
-    let imported = Spa::import(vec![
-        ("mt0".to_string(), d0, PSIZE),
-        ("mt1".to_string(), d1, PSIZE),
-        ("mt2".to_string(), d2, PSIZE),
-        ("mt3".to_string(), d3, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("mt0".to_string(), d0, PSIZE),
+            ("mt1".to_string(), d1, PSIZE),
+            ("mt2".to_string(), d2, PSIZE),
+            ("mt3".to_string(), d3, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.vdevs[0].children.len(), 2, "both tops recovered");
     assert!(matches!(imported.vdevs[1].kind, VdevKind::Mirror));
@@ -876,12 +895,15 @@ pub(super) fn import_multitop_accepts_the_legacy_root_wrapped_label() {
         }
     }
 
-    let imported = Spa::import(vec![
-        ("mt0".to_string(), d0, PSIZE),
-        ("mt1".to_string(), d1, PSIZE),
-        ("mt2".to_string(), d2, PSIZE),
-        ("mt3".to_string(), d3, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("mt0".to_string(), d0, PSIZE),
+            ("mt1".to_string(), d1, PSIZE),
+            ("mt2".to_string(), d2, PSIZE),
+            ("mt3".to_string(), d3, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(
         imported.vdevs[0].children.len(),
