@@ -804,7 +804,10 @@ impl Spa {
     /// - a **single-disk** top (`old` is that disk): attach the new leg
     ///   (single → mirror, resilvering it from the old leg) and then detach
     ///   the old leg (mirror → single, freeing the old disk) — the pool's
-    ///   single disk is swapped for the new one, its data preserved;
+    ///   single disk is swapped for the new one, its data preserved, and the
+    ///   new disk takes over the old disk's guid (C `vdev.c:1482-1490`, the
+    ///   `orig_guid` mechanism) so the pool identity (`ub_guid_sum` ==
+    ///   `vdevs[0].guid_sum`) is invariant across the replace;
     /// - a **mirror** top (`old` is one of its legs): add the new leg to the
     ///   mirror, resilver it from the old leg, free the old leg's labels, and
     ///   drop the old leg — the mirror keeps the same leg count, and the new
@@ -854,8 +857,38 @@ impl Spa {
                 if self.vdevs[top_idx].path.as_deref() != Some(old_path) {
                     return Err(Error::InvalidArgument);
                 }
+                // C `vdev.c:1482-1490` (top-replace guid preservation): the
+                // pool identity — `ub_guid_sum` == `vdevs[0].guid_sum` — is
+                // invariant across the replace. The new disk therefore takes
+                // over the old disk's guid; the label config (the
+                // interop authority) carries it, so a B→A import recomputes
+                // the same sum.
+                let old_guid = self.vdevs[top_idx].guid;
+                // The old disk's device/psize: after the detach it is freed
+                // (labels cleared), but its data region is still a valid full
+                // replica — the copy source for the catch-up below.
+                let old_dev = self.devices[top_idx].clone().expect("a leaf has a device");
+                let old_psize = self.psizes[top_idx];
                 self.vdev_attach((path, kind, dev, psize), time)?;
-                self.vdev_detach(old_path, time)
+                self.vdev_detach(old_path, time)?;
+                // The survivor (index 1) is the new disk: stamp the old
+                // disk's guid (recorded in `orig_guid`, C's mechanism),
+                // recompute the guid sums, and re-commit the identity
+                // (config + uberblock) to the survivor's label.
+                let survivor = &mut self.vdevs[1];
+                survivor.orig_guid = old_guid;
+                survivor.guid = old_guid;
+                self.recompute_guids_and_reopen()?;
+                let txg_number = self.txg.lock().ensure_open_txg();
+                self.commit_mos_config(txg_number)?;
+                self.sync(time)?;
+                // The executor's leg list is frozen at create time, so the
+                // new leg is not a fan-out leg: this sync's C-MOS re-pack
+                // reached only the (freed) old disk. Copy its data region —
+                // a valid full replica — to the new leg (the same catch-up
+                // `vdev_detach` performs), or a re-import reading the new
+                // leg's `ub_rootbp` hits the stale MOS blocks.
+                self.catch_up_unreached_legs(Some((old_dev, old_psize)))
             }
             VdevKind::Mirror => {
                 self.replace_mirror_leg(top_idx, old_path, (path, kind, dev, psize), time)

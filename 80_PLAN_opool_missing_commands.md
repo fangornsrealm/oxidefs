@@ -196,6 +196,10 @@ parse args → build `CommandDescriptor` → dispatch → render.
 - `opool version` → prints version info.
 - Parity tests pass (or skip gracefully).
 
+**Status (2026-11-16): ✅ done (95 P2.23).** All 9 subcommands
+(`version`/`get`/`set`/`online`/`offline`/`clear`/`reopen`/`reguid`/
+`sync`) landed per the 95 register (Phase B ✅).
+
 ---
 
 ### Phase C — Vdev operations CLI (add/remove/attach/detach/replace/labelclear/split)
@@ -270,6 +274,18 @@ parse args → build `CommandDescriptor` → dispatch → render.
 - `opool labelclear /dev/sde` → zeroes labels (engine mode).
 - `opool split tank tank-split` → dispatches `VdevSplit`.
 - All 7 have unit tests + parity tests.
+
+**Status (2026-11-16): ✅ done (95 P2.24).** All 7 landed:
+`add`/`remove`/`attach`/`detach`/`replace`/`labelclear`/`split` — engine
+`Spa` verbs + CLI `cmd_*`; `detach` collapses a 2-leg mirror to one disk;
+`remove` drops an added top, renumbers later tops, frees the leaves'
+labels; `replace` swaps a mirror leg in place; `split` carves leg[1] of a
+2-leg mirror into a new pool (fresh name/guid, `ub_rootbp` re-stamped from
+the post-detach MOS root) — all survive export→re-import; unit + bridge +
+CLI integration verified (95 P2.24). Note the scope split with 95 P1.44:
+P2.24's `replace` is this Phase-C CLI/base-verb surface (✅); the full
+`replacing` vdev node is tracked separately (K7-6, 95 P1.48 partial — see
+63 §2.4).
 
 ---
 
@@ -349,6 +365,13 @@ ioctl.
 - `opool trim -s tank` → dispatches `PoolTrim` with `func: "suspend"`.
 - `opool initialize -a` → dispatches `PoolInitialize` with `all: true`.
 - All 7 have unit tests + parity tests.
+
+**Status (2026-11-16): ✅ done (95 P2.25).** CLI verbs + wire descriptor
+landed (scrub flags / `resilver` / `trim` / `initialize` / `condense` /
+`prefetch` / `ddtprune`); the engine `PoolTrim`/`PoolInitialize`/
+`PoolCondense`/`PoolPrefetch`/`PoolDdtPrune` dispatches still return
+`NotSupported` (the engine behavior is a separate, tracked item — 95
+P2.25).
 
 ---
 
@@ -477,6 +500,11 @@ require rendering loops or event-stream reads.
 - `opool wait -t scrub tank` → blocks until scrub completes.
 - All 5 have unit tests + parity tests.
 
+**Status (2026-11-16): partial (95 P2.26).** `wait` ✅ (CLI verb + wire
+descriptor; the engine `PoolWait` dispatch still returns `NotSupported`);
+`iostat` / `events` / `status`+`list` flags still missing (`events -f`
+blocked by the absent kernel event-stream fd — 95 P2.26).
+
 ---
 
 ### Phase F — Checkpoint + upgrade + history (pool-state operations)
@@ -540,6 +568,12 @@ support.
 - `opool history -l tank` → long format.
 - All 3 have unit tests + parity tests.
 
+**Status (2026-11-16): ✅ done (95 P2.27).** CLI verbs + wire descriptor
+landed (`checkpoint` incl. `-d` discard / `-w` wait, `upgrade`, `history`);
+the engine `PoolCheckpoint`/`PoolDiscardCheckpoint`/`PoolUpgrade`/
+`PoolGetHistory` dispatches still return `NotSupported` (the engine
+behavior is a separate, tracked item — 95 P2.27).
+
 ---
 
 ### Phase G — Existing command flag completion
@@ -586,6 +620,11 @@ that are flag-incomplete.
   `exclude: ["pool2"]`.
 - `opool export -l tank` → payload includes `load_keys: true`.
 - All 3 have updated unit tests.
+
+**Status (2026-11-16): ✅ done (95 P2.28).** CLI flags + wire payload
+landed (create `-R`/`-m`, import `-R`/`-x`/`-l`/`-o`, export
+`-R`/`-x`/`-l`); the engine flag *behavior* — altroot/exclude/load-keys/
+mntopts — is still unimplemented (tracked — 95 P2.28).
 
 ---
 

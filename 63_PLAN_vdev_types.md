@@ -117,10 +117,10 @@
 | `file` | `vdev_file_ops` | implemented (`vdev/file.rs`) | done |
 | `missing` | `vdev_missing.c:47` open pretends success (psize=0); `:71-73` io_start → ENOTSUP; ops `:86` | placeholder constructors (`vdev/missing.rs`) but **dead** — dispatch (`vdev/mod.rs:505-518`) opens them as `Offline`+Ok; `build_node` (`spa/mod.rs:1276-1282`) maps them to `new_disk` (leaf match only, L1271-1274) | tighten (VDEV-1) |
 | `hole` | `vdev_hole_ops` (`vdev_missing.c:109`, shares missing open/io) | as `missing` | tighten (VDEV-1) |
-| `raidz` | `vdev_raidz.c` (5522 L: open `:2167`, io_start `:2660`, io_done `:3813`, state_change `:3974`, xlate `:4041`, init `:5308`, nparity `:5469`, ndisks `:5476`, ops `:5481`); math `vdev_raidz_math.c` (663 L) + `vdev_raidz_math_scalar.c` (338 L); headers `include/sys/vdev_raidz.h`, `vdev_raidz_impl.h` | dead `vdev/raidz.rs` (ENOSYS stub); dispatch → EOPNOTSUPP; CLI `--raidz --parity` **accepted but ignored** on the engine path | implement (VDEV-2) |
+| `raidz` | `vdev_raidz.c` (5522 L: open `:2167`, io_start `:2660`, io_done `:3813`, state_change `:3974`, xlate `:4041`, init `:5308`, nparity `:5469`, ndisks `:5476`, ops `:5481`); math `vdev_raidz_math.c` (663 L) + `vdev_raidz_math_scalar.c` (338 L); headers `include/sys/vdev_raidz.h`, `vdev_raidz_impl.h` | dead `vdev/raidz.rs` (ENOSYS stub); dispatch → EOPNOTSUPP; CLI `--raidz --parity` **accepted but ignored** on the engine path — **superseded (2026-11-16):** RAID-Z implemented (95 P1.49 ✅; V-D4 gang parity reconstruction + V-D6 per-top metaslabs remain deferred) | implement (VDEV-2) |
 | `draid` | `vdev_draid.c` (2853 L: psize_to_asize `:583`, asize_to_psize `:604`, map_alloc `:1109`, missing `:1205`, open `:1525`, metaslab_init `:1648`, state_change `:2096`, init `:2224`, ops `:2336`); config keys `draid_ndata/nspares/ngroups` (`zfs.h:909-911`, parsed `vdev_draid.c:2215-2251`); header `include/sys/vdev_draid.h` (`draid_map_t` `:60`, `vdev_draid_config_t` `:84`, static map table API `vdev_draid_lookup_map` `:90`) | dead `vdev/draid.rs` (ENOSYS stub) | implement (VDEV-3) |
 | `dspare` | `vdev_draid_spare_ops` (`vdev_draid.c:2829`); fixed at create, non-removable (`vdev_removal.c:58-59` comment) | dead `vdev/draid.rs` `draid_spare_new` (ENOSYS stub) | implement (VDEV-3) |
-| `replacing` | ops = **mirror alias** (`vdev_mirror.c:997` `vdev_replacing_ops`); created by `spa_vdev_attach` replace path (`spa.c:8361-8390`); DTL seeded `vdev_dtl_dirty(newvd, DTL_MISSING, TXG_INITIAL, …)` (`spa.c:8476`); completed via `dsl_scan_restart_resilver` (`spa.c:8522`) or Klaras `vdev_rebuild` (`:8514`, `vdev_rebuild.c:1028`); top-replace guid preservation (`vdev.c:1482-1490`) | `VdevKind::Replacing` exists, unused; dispatch → EOPNOTSUPP | implement (VDEV-4, with K7-5) |
+| `replacing` | ops = **mirror alias** (`vdev_mirror.c:997` `vdev_replacing_ops`); created by `spa_vdev_attach` replace path (`spa.c:8361-8390`); DTL seeded `vdev_dtl_dirty(newvd, DTL_MISSING, TXG_INITIAL, …)` (`spa.c:8476`); completed via `dsl_scan_restart_resilver` (`spa.c:8522`) or Klaras `vdev_rebuild` (`:8514`, `vdev_rebuild.c:1028`); top-replace guid preservation (`vdev.c:1482-1490`) | `VdevKind::Replacing` exists, unused; dispatch → EOPNOTSUPP — **superseded (2026-11-16):** the replace *verb* is done (attach+detach composition, 95 P2.24 ✅; top-replace guid preservation + DTL display added 2026-11-16); the full `replacing` config node remains deferred (K7-6, 95 P1.48 partial) | implement (VDEV-4, with K7-5) |
 | `spare` | ops = **mirror alias** (`vdev_mirror.c:1023` `vdev_spare_ops`); spare list `spa->spa_spares` (`spa.c:2477-2686`); rules at attach: no double spares → EEXIST, spare↔spare only (`spa.c:8327-8390`); activate `spa_spare_activate` (`spa.c:8478`); history "spare in … for …" (`spa.c:8544-8551`) | `VdevKind::Spare` exists, unused; dispatch → EOPNOTSUPP | implement (VDEV-5) |
 | `log` | **no ops anywhere** (grep-verified); SLOG = disk-typed vdev + `is_log` property (`vdev.c:875-880`); embedded slog metaslabs `vdev_log_mg` (`vdev.c:71`, `:306-316`, `:1182`); type string `zfs.h:925` | dispatch → EOPNOTSUPP (wrong errno); CLI `--log` accepted-but-ignored | parity-refuse (VDEV-6) |
 | `l2cache` | **no ops anywhere**; L2ARC = disk-typed vdev + `isl2cache` (`vdev.c:1220`, `VDEV_ALLOC_L2CACHE` `spa.c:2626`); type string `zfs.h:926` | dispatch → EOPNOTSUPP; CLI `--cache` accepted-but-ignored | parity-refuse (VDEV-6) |
@@ -138,16 +138,16 @@
 | **guid_sum invariant** — bottom-up sum on create (L273-282) and import (L674-683); `ub_guid_sum != vdevs[0].guid_sum → Err(Corrupt)` (L760-765); test `import_rejects_bad_guid_sum` (L1876) | present + tested (C: `vdev.c:733/:605-611/:654-656`, `spa.c:5140-5145`) | `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` |
 | Dead refusal modules — `refused_new/open/io_start`, `raidz_new/open/io_start`, `draid_new/draid_spare_new`, `missing_new/hole_new` (each with ENOSYS semantics + unit tests; **no call sites outside their own tests**) | dead code — wire in or replace in VDEV-1 | `oxidefs/crates/oxidefs-zfs/src/vdev/{refused,raidz,draid,missing}.rs` |
 | `Vdev` struct (`guid`, `guid_sum`, `orig_guid`, `VdevDyn` state/aux/geometry, topology, `VdevStats`, `Dtl`) | present; `orig_guid` field exists (C `vdev.c:1482-1490` top-replace mechanism — unused) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L218-409) |
-| `Dtl` — **counter stub** (`unreplicated_bytes`, `add_range(size)`, `need_resilver(size)`) — must become a range set before VDEV-4 | counter only (K7-D4) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L393-409); seam `vdev/mirror.rs` (L159-161) |
-| `VdevState` (8 states) — no `RESILVERING`/`REPLACING`/`REPAIRING`; `VdevAux` 21 values incl. `BadGuidSum`; `vdev_state_to_name` 8 names | 8 states (K7-D5) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L150-208); `oxidefs/crates/oxidefs-user/src/pool.rs` (L273-283, L309-319) |
+| `Dtl` — **counter stub** (`unreplicated_bytes`, `add_range(size)`, `need_resilver(size)`) — must become a range set before VDEV-4 — **superseded (2026-11-16):** now a sorted, coalesced range set (`add_range(start,end)`, `need_resilver`, `clear_range`, `full_range`, `size_bytes`; K7-1, `17_PLAN_K7.md` §0); the DTL "unreplicated" status display landed 2026-11-16 (VDEV-7) | counter only (K7-D4) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L393-409); seam `vdev/mirror.rs` (L159-161) |
+| `VdevState` (8 states) — no `RESILVERING`/`REPLACING`/`REPAIRING`; `VdevAux` 21 values incl. `BadGuidSum`; `vdev_state_to_name` 8 names — **superseded (2026-11-16):** per 95 P2.32 the surface stands at 7 states + spares/l2cache sections; RESILVERING/REPAIRING *display overlays* landed in K7-8 (C keeps these as scan-stats overlays, not `vdev_state_t` values); REPLACING is the `replacing` vdev type (K7-6) | 8 states (K7-D5) | `oxidefs/crates/oxidefs-zfs/src/vdev/mod.rs` (L150-208); `oxidefs/crates/oxidefs-user/src/pool.rs` (L273-283, L309-319) |
 | ZIO — `zio_*_phys`, `ZioFlags::{IO_REPAIR,SELF_HEAL,RESILVER,SCRUB}`, fletcher-4; **gang object model** (classic `zio_gang_*` on the `Zio` parent/child DAG: `gang_set/leg/start/stop/split/assemble`; documented deviation: *no* raidz parity reconstruction, "defer … to their own layers"); `BlkPtr::{is_gang,count_gang,is_raidz}` | present — the seam VDEV-2/3 hang off | `oxidefs/crates/oxidefs-zfs/src/io/{api,types,gang,blkptr}.rs` |
 | Metaslab — `Metaslab` (mod.rs:95), `MetaslabGroup` (:137), `add_metaslab` (:405); no per-top-vdev groups yet (single-pool group) | partial (K9) | `oxidefs/crates/oxidefs-zfs/src/metaslab/mod.rs` |
 | Label/config — `vdev_config_generate` (label.rs:889), `vdev_config_sync` (:724), `vdev_mos_config_generate`, `vdev_label_init/clear`, `Uberblock.ub_guid_sum` (label.rs:146), `config_head` (:860-874 — **no** pool-level guid_sum property: correct for this fork) | present (K2/K8a) | `oxidefs/crates/oxidefs-zfs/src/vdev/label.rs` |
 | Error mapping — `InvalidArgument`→**EINVAL** (L216), `NotSupported`→**EOPNOTSUPP** (L218) | present — VDEV-1 uses `InvalidArgument` for C-EINVAL parity | `oxidefs/crates/oxidefs-core/src/error.rs` |
 | `VdevCreateSpec` (kind Single/Mirror/Raidz, `parity` 1–3, `is_log`, `is_cache`) + `validate()` | present (wire/descriptor path only) | `oxidefs/crates/oxidefs-core/src/pool.rs` (L400-427, L417+) |
-| Engine verbs — `SpaPool::{create,open,tryimport,import,status,list_size,sync,export,destroy}` | present; **no** `replace` / `attach` / `spare` verbs | `oxidefs/crates/oxidefs-server/src/spa_engine.rs` (L262-593) |
+| Engine verbs — `SpaPool::{create,open,tryimport,import,status,list_size,sync,export,destroy}` | present; **no** `replace` / `attach` / `spare` verbs — **superseded (2026-11-16):** `add` / `attach` / `detach` / `replace` / `remove` / `split` verbs are done (95 P2.23–P2.24 ✅, K7-7); spares still pending (95 P2.31) | `oxidefs/crates/oxidefs-server/src/spa_engine.rs` (L262-593) |
 | Control plane — `pool_scrub`/`vdev_add`/`vdev_attach` **fakes** (K7 retires) | fakes | `oxidefs/crates/oxidefs-server/src/control.rs` (L459/565/587) |
-| CLI `opool create` — flags `--mirror`, `--raidz --parity 1-3`, `--log`, `--cache`, `--force`, `--size` (main.rs:86-96); **engine path (L460-516) silently ignores `--raidz`/`--log`/`--cache`** (multi-path auto-mirrors); wire path validates `VdevCreateSpec`; **no** `replace`/`attach`/`add`/`remove`/`scrub -w` verbs (K7) | parity gaps | `oxidefs/commands/opool/src/main.rs` |
+| CLI `opool create` — flags `--mirror`, `--raidz --parity 1-3`, `--log`, `--cache`, `--force`, `--size` (main.rs:86-96); **engine path (L460-516) silently ignores `--raidz`/`--log`/`--cache`** (multi-path auto-mirrors); wire path validates `VdevCreateSpec`; **no** `replace`/`attach`/`add`/`remove`/`scrub -w` verbs (K7) — **superseded (2026-11-16):** `--raidz --parity` honored (95 P1.49 ✅); `opool replace`/`attach`/`detach`/`add`/`remove`/`split` done (95 P2.24 ✅); `opool scrub -w` done (K7-7) | parity gaps | `oxidefs/commands/opool/src/main.rs` |
 | Harness P01–P09 defined; **P10+ free** | `03_PLAN_integration_test_harness.md` §2 (L49-57) | `oxidefs/tests/parity/` |
 | C-oracle precedent — standalone golden generator (blkptr layout + fletcher4) | present — the pattern to reuse for raidz vectors | `tests/oracle/blkptr_f4_golden.c` |
 
@@ -266,6 +266,11 @@ repo*, and the acceptance test that must exist when it's done.
 
 ### 2.2 VDEV-2 — RAID-Z (`raidz`, parity 1–3)
 
+**Status (2026-11-16):** ✅ done (95 P1.49) — `Spa::create_raidz` /
+`SpaPool::create_raidz` + `opool create --raidz --parity 1-3` + `status -v`
+raidz labels. Deferred per 95 P1.49: V-D4 gang parity reconstruction,
+V-D6 per-top metaslabs.
+
 - **C reference:** `vdev_raidz.c` (5522 L) — `vdev_raidz_map_alloc` :612
   (+ `_write` :497, `_read` :584), `vdev_raidz_open` :2167,
   `vdev_raidz_io_start` :2660 (write :2438, read_row :2509, read_phys_cols
@@ -379,6 +384,20 @@ repo*, and the acceptance test that must exist when it's done.
 
 ### 2.4 VDEV-4 — `zpool replace` (the `replacing` vdev), coordinated with K7-5
 
+**Status (2026-11-16):** base done (95 P2.24 ✅) — `Spa::vdev_replace`
+(`crates/oxidefs-zfs/src/spa/vdev.rs`: single-disk top = attach+detach
+composition; mirror leg = in-place swap) + `opool replace` CLI; survives
+export → re-import. **Top-replace guid preservation (V-D8) added
+2026-11-16** — the new disk takes over the old disk's guid (stamped into
+`orig_guid`, C `vdev.c:1482-1490`), so the pool identity
+(`ub_guid_sum` == `vdevs[0].guid_sum`) is invariant across the replace;
+tests `vdev_replace_top_preserves_the_pool_guid_sum` (the export → re-import
+identity leg) and `vdev_replace_single_disk_swaps_the_top`. Pending (95
+P1.48 partial): the `replacing` vdev config node + REPLACING display (K7-6),
+per-txg scan slicing, mid-resilver fan-out, fresh-leg write wiring.
+The mirror-leg guid-inheritance question is a C-parity item — this plan's
+acceptance pins only the top-replace case.
+
 > This item **shares the attach machinery with K7-5** (`62_PLAN_K7.md` §2.5,
 > `vdev/rebuild.rs` + `Spa::vdev_attach`). K7-5 ports the *attach* path;
 > VDEV-4 ports the *replace* path on the same base. If K7 lands first, this
@@ -433,6 +452,11 @@ repo*, and the acceptance test that must exist when it's done.
   post-replace pool clean (guid-sum + config oracle).
 
 ### 2.5 VDEV-5 — hot spares (`spare` vdev, "spare in")
+
+**Status (2026-11-16):** pending (95 P2.31) — the `opool attach` verb
+exists (95 P2.24 ✅, the non-spare attach form), but there is still no
+spare list, no spare activation ("spare in"), and no `spares:` config
+section.
 
 - **C reference:** spare ops = mirror alias (`vdev_mirror.c:1023`);
   spare list plumbing `spa.c:2477-2686` (`spa_load_spares`,
@@ -527,6 +551,18 @@ repo*, and the acceptance test that must exist when it's done.
 
 ### 2.7 VDEV-7 — status / config surface
 
+**Status (2026-11-16):** partial (95 P2.32) — 7 states + spares/l2cache
+sections render; RESILVERING/REPAIRING *display overlays* done in K7-8
+(C `zpool_main.c:3124-3139`; tests `k78_leaf_overlay_*`,
+`crates/oxidefs-user/src/pool.rs`); **DTL "unreplicated" display added
+2026-11-16** — the engine folds each vdev's live DTL byte count into the
+status nvlist per guid (`vdev_dtl_bytes`; test
+`status_reports_the_dtl_unreplicated_bytes`, `spa_engine.rs`) and the row
+renders `  <nicenum> unreplicated` (tests `dtl_leaf_shows_unreplicated` /
+`dtl_leaf_absent_when_empty_or_zero`, `pool.rs`). Pending: the 11-state set
++ REPLACING display (K7-6); byte-exact C-text parity pending a C fixture
+(VDEV-8/P12).
+
 - **C reference:** `zpool status -v` layout for composite vdevs
   (`raidz-N-M`, `draid` with children, `replacing`, `spare:` section,
   `log:`/`cache:` sections); vdev state text table (C `vdev_state_string`,
@@ -552,6 +588,10 @@ repo*, and the acceptance test that must exist when it's done.
   captured from the same pool file.
 
 ### 2.8 VDEV-8 — harness drivers P10–P13 + interop + gate
+
+**Status (2026-11-16):** partial (95 P2.33) — P07–P09 legs + pre-P10
+interop legs exist (the P07 oxide gate is green since 2026-10-16, 95 P1.46);
+P10–P13 pending.
 
 - **Where:** `oxidefs/tests/parity/` — `p10_raidz.sh`, `p11_draid.sh`,
   `p12_replace_spare.sh`, `p13_refusals.sh` + `lib.sh` helpers (raidz/draid

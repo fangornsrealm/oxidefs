@@ -714,11 +714,23 @@ impl SpaPool {
                 .iter()
                 .map(|v| (v.guid, v.stats.lock().checksum_errors))
                 .collect();
+            // Each vdev's live DTL size (bytes unreplicated — the ranges
+            // written while it was out of its mirror, C `vdev_dtl`), keyed
+            // by guid; zero-DTL vdevs are omitted.
+            let dtl_by_guid: std::collections::BTreeMap<u64, u64> = self
+                .spa
+                .vdevs
+                .iter()
+                .filter_map(|v| {
+                    let bytes = v.dtl.lock().size_bytes();
+                    (bytes != 0).then_some((v.guid, bytes))
+                })
+                .collect();
             let top = config
                 .get_nvlist("vdev_tree")
                 .expect("vdev_config_generate always emits a vdev_tree")
                 .clone();
-            let top = inject_vdev_stats(top, &checksum_by_guid);
+            let top = inject_vdev_stats(top, &checksum_by_guid, &dtl_by_guid);
             if top.get_string("type") == Some("root") {
                 // Multi-top pools already carry the root wrapper.
                 top
@@ -727,7 +739,7 @@ impl SpaPool {
                 // node the `zpool status` renderer expects.
                 let mut root = Nvlist::new();
                 root.set_string("type", "root");
-                root = inject_vdev_stats(root, &checksum_by_guid);
+                root = inject_vdev_stats(root, &checksum_by_guid, &dtl_by_guid);
                 root.set_nvlist_array("children", vec![top]);
                 root
             }
@@ -1363,22 +1375,28 @@ fn healthy_stats() -> [u64; VDEV_STATS_LEN] {
 /// `checksum_errors` count (folded in by the scan) in the CKSUM column —
 /// C keeps the vdev ONLINE regardless (scrub errors surface through the
 /// scan block), so every other counter stays zero, matching the engine's
-/// status synthesis.
+/// status synthesis. A node matching `dtl_by_guid` reports that vdev's
+/// live unreplicated byte count (the DTL — C `vdev_dtl`) in
+/// `vdev_dtl_bytes` for the `unreplicated` status surface.
 fn inject_vdev_stats(
     mut nv: Nvlist,
     checksum_by_guid: &std::collections::BTreeMap<u64, u64>,
+    dtl_by_guid: &std::collections::BTreeMap<u64, u64>,
 ) -> Nvlist {
     let mut stats = healthy_stats();
     if let Some(guid) = nv.get_u64("guid") {
         if let Some(&errors) = checksum_by_guid.get(&guid) {
             stats[VS_CHECKSUM_ERRORS] = errors;
         }
+        if let Some(&bytes) = dtl_by_guid.get(&guid) {
+            nv.set_u64("vdev_dtl_bytes", bytes);
+        }
     }
     nv.set_u64_array("vdev_stats", &stats);
     if let Some(children) = nv.get_nvlist_array("children") {
         let mut cloned: Vec<Nvlist> = children.to_vec();
         for child in &mut cloned {
-            *child = inject_vdev_stats(std::mem::take(child), checksum_by_guid);
+            *child = inject_vdev_stats(std::mem::take(child), checksum_by_guid, dtl_by_guid);
         }
         nv.set_nvlist_array("children", cloned);
     }
@@ -1481,6 +1499,47 @@ mod tests {
         assert!(legs
             .iter()
             .all(|l| l.get_u64_array("vdev_stats").unwrap()[VS_STATE] == VDEV_STATE_HEALTHY));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// VDEV-7: `zpool status` reports each vdev's DTL — the ranges written
+    /// while it was out of its mirror (C `vdev_dtl`) — as unreplicated
+    /// bytes. The engine folds the live per-vdev DTL size into the status
+    /// nvlist per guid (`vdev_dtl_bytes`); a zero DTL is omitted.
+    #[test]
+    fn status_reports_the_dtl_unreplicated_bytes() {
+        let root = temp_root();
+        let a = dev_file(&root, "a");
+        let b = dev_file(&root, "b");
+
+        let pool = SpaPool::create(&root, "spapool", &[a.clone(), b.clone()]).unwrap();
+        // Leg 1's vdev: a range was written while it was out of the mirror
+        // (a DTL entry).
+        let top_idx = pool.spa.vdevs[0].children[0].get() as usize - 1;
+        let leaf_idx = pool.spa.vdevs[top_idx].children[1].get() as usize - 1;
+        pool.spa.vdevs[leaf_idx].dtl.lock().add_range(0, 4 << 20); // 4 MiB unreplicated
+
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let legs = &tree.get_nvlist_array("children").unwrap()[0]
+            .get_nvlist_array("children")
+            .unwrap();
+        assert_eq!(legs[0].get_u64("vdev_dtl_bytes"), None, "leg 0 has no DTL");
+        assert_eq!(
+            legs[1].get_u64("vdev_dtl_bytes"),
+            Some(4 << 20),
+            "leg 1's DTL"
+        );
+
+        // The DTL is cleared (resilvered): the key is gone again.
+        pool.spa.vdevs[leaf_idx].dtl.lock().clear_range(0, 4 << 20);
+        let status = pool.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let legs = &tree.get_nvlist_array("children").unwrap()[0]
+            .get_nvlist_array("children")
+            .unwrap();
+        assert!(legs.iter().all(|l| l.get_u64("vdev_dtl_bytes").is_none()));
 
         fs::remove_dir_all(&root).ok();
     }

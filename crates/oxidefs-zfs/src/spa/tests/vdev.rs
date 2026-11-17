@@ -1753,6 +1753,64 @@ pub(super) fn vdev_replace_single_disk_swaps_the_top() {
 }
 
 #[test]
+pub(super) fn vdev_replace_top_preserves_the_pool_guid_sum() {
+    // A single-disk pool with data.
+    let dev0 = dev_arc(MemDevice::new(PSIZE));
+    let dev1 = dev_arc(MemDevice::new(PSIZE));
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // The pool identity: `ub_guid_sum` == `vdevs[0].guid_sum`.
+    let old_leaf_guid = spa.vdevs[1].guid;
+    let guid_sum_before = spa.vdevs[0].guid_sum;
+    assert_ne!(old_leaf_guid, 0, "a leaf has a guid");
+
+    // Replace the single disk: the new disk takes over the old disk's guid
+    // (C `vdev.c:1482-1490`, the `orig_guid` mechanism), so the pool
+    // identity is invariant across the replace (63 §2.4 acceptance).
+    spa.vdev_replace(
+        "tank0",
+        ("replace0".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    assert_eq!(
+        spa.vdevs[0].guid_sum, guid_sum_before,
+        "vdevs[0].guid_sum is invariant across the top-replace"
+    );
+    assert_eq!(
+        spa.vdevs[1].guid, old_leaf_guid,
+        "the new disk carries the old disk's guid"
+    );
+    assert_eq!(
+        spa.vdevs[1].orig_guid, old_leaf_guid,
+        "the replacement is recorded in orig_guid"
+    );
+
+    // Export → re-import: the label config carries the inherited guid (the
+    // B→A import oracle's authority), so the identity survives.
+    spa.export(false, &FixedTime(T0)).unwrap();
+    drop(spa);
+    let imported = Spa::import(vec![("replace0".to_string(), dev1, PSIZE)], entropy()).unwrap();
+    assert_eq!(
+        imported.vdevs[0].guid_sum, guid_sum_before,
+        "the re-imported pool keeps the same identity"
+    );
+    assert!(
+        imported.dsl().dataset_by_name("tank/data").is_some(),
+        "the dataset survives re-import"
+    );
+}
+
+#[test]
 pub(super) fn vdev_replace_mirror_leg_keeps_the_top() {
     // A two-leg mirror pool with data.
     let dev0 = dev_arc(MemDevice::new(PSIZE));

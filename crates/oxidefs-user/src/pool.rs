@@ -449,6 +449,16 @@ fn push_vdev_row(
             }
         }
     }
+
+    // The vdev's DTL (the ranges written while it was out of its mirror,
+    // C `vdev_dtl`): the engine folds the live unreplicated byte count in
+    // per guid (`vdev_dtl_bytes`), and the row shows it (C `zpool status`
+    // "unreplicated").
+    if let Some(bytes) = nv.get_u64("vdev_dtl_bytes") {
+        if bytes != 0 {
+            out.push_str(&format!("  {} unreplicated", zfs_nicenum(bytes)));
+        }
+    }
     out.push('\n');
 
     if let Some(children) = nv.get_nvlist_array("children") {
@@ -1193,6 +1203,62 @@ mod tests {
         assert!(
             !out.contains("(repairing)"),
             "no overlay after finished:\n{out}"
+        );
+    }
+
+    // ── VDEV-7: per-leaf `<nicenum> unreplicated` (the DTL) ──
+
+    /// Stamp `vdev_dtl_bytes` on `scan_pool`'s leaf (what the engine does
+    /// per guid, folding the vdev's live DTL — C `vdev_dtl` — into the
+    /// status nvlist).
+    fn set_leaf_dtl(pool: &mut PoolStatus, bytes: u64) {
+        let root = pool
+            .config
+            .get_nvlist("vdev_tree")
+            .expect("vdev_tree")
+            .clone();
+        let mut top = root.get_nvlist_array("children").expect("top")[0].clone();
+        let mut leaf = top.get_nvlist_array("children").expect("leaf")[0].clone();
+        leaf.set_u64("vdev_dtl_bytes", bytes);
+        top.set_nvlist_array("children", vec![leaf]);
+        let mut root = root;
+        root.set_nvlist_array("children", vec![top]);
+        pool.config.set_nvlist("vdev_tree", root);
+    }
+
+    #[test]
+    fn dtl_leaf_shows_unreplicated() {
+        // The row shows the vdev's unreplicated (DTL) byte count
+        // (C `zpool status`'s "unreplicated" — the K7 surface).
+        let mut pool = scan_pool(POOL_SCAN_RESILVER, DSS_FINISHED, healthy_stats());
+        set_leaf_dtl(&mut pool, 512 << 20);
+        let out = render_pool_status(&pool);
+        assert!(
+            out.contains("  512M unreplicated"),
+            "missing DTL suffix in:\n{out}"
+        );
+    }
+
+    #[test]
+    fn dtl_leaf_absent_when_empty_or_zero() {
+        // No key at all (a healthy vdev's DTL is empty — the engine omits
+        // zero DTLs): nothing is shown.
+        let out = render_pool_status(&scan_pool(
+            POOL_SCAN_RESILVER,
+            DSS_FINISHED,
+            healthy_stats(),
+        ));
+        assert!(
+            !out.contains("unreplicated"),
+            "no DTL suffix without a key:\n{out}"
+        );
+        // A zero DTL is likewise omitted (the renderer guards `bytes != 0`).
+        let mut pool = scan_pool(POOL_SCAN_RESILVER, DSS_FINISHED, healthy_stats());
+        set_leaf_dtl(&mut pool, 0);
+        let out = render_pool_status(&pool);
+        assert!(
+            !out.contains("unreplicated"),
+            "no DTL suffix for a zero DTL:\n{out}"
         );
     }
 }
