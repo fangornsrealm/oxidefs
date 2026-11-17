@@ -13,8 +13,9 @@
 # oxide branch: the resume subpath is real (the truncated `-s` receive keeps
 # the partial + yields the token; `ofs send -t <token>` resumes the source
 # (no dataset arg); a plain `receive` completes the target; md5 parity; the
-# token clears). The `-f` subpath is real (the refusal is the single-line
-# `dataset already exists` C-parity text; `-f` force-receives; md5 parity).
+# token clears). The `-f` subpath is real (the refusal is the two-line
+# C-parity text `destination … exists` / `must specify -F to overwrite it`,
+# corrected to C's text in `f8ffe9d8`; `-f` force-receives; md5 parity).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 DS="$POOL/fdata"
@@ -199,8 +200,9 @@ elif [ "$BACKEND" = oxide ]; then
 
     run_cmd "$OFS" receive --target "$FORCE" -i "$FULL"
     assert_rc 1 "$RC" "receive onto the existing target refused"
-    assert_eq "the refusal text (C parity, one line)" \
-        "cannot receive '$FORCE': dataset already exists" "$ERR"
+    assert_eq "the refusal text (C parity, two lines)" \
+"cannot receive: destination '$FORCE' exists
+must specify -F to overwrite it" "$ERR"
 
     run_cmd "$OFS" receive -f --target "$FORCE" -i "$FULL"
     assert_rc 0 "$RC" "receive -f onto the diverged target"

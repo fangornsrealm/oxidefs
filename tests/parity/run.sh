@@ -163,7 +163,10 @@ run_zfs_backend() {
     run_x zfs X04 x04_force_resume.sh
     run_x zfs X05 x05_replicate.sh
     # K7-10 (P07–P09): the zfs gate is fully exercised here (no skips).
+    # P07A — the A→B scrub-repair half (C→oxide→C; 17_PLAN_K7.md §2.11,
+    # K9-G3 resolved): self-skips (run_x) when the C mount is unavailable.
     run_d zfs P07 p07_scrub.sh
+    run_x zfs P07A p07ab_scrub.sh
     run_d zfs P08 p08_add.sh
     run_d zfs P09 p09_attach.sh
     printf '== backend: zfs complete ==\n'

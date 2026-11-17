@@ -16,7 +16,9 @@
 #             md5 intact (K7-D11 metaslab-growth path — verified green here;
 #             the single-add sub-leg is exercised on the zfs/C side).
 #
-#   interop A→B half (add on a C-origin pool): SKIPPED (K9-G3) per §2.11.
+#   interop A→B half (add on a C-origin pool): IMPLEMENTED (K9-G3 resolved,
+#             2026-11-17; 17_PLAN_K7.md §2.11) — `a2b_add` below, both
+#             branches (self-skips when the C backend is unavailable).
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 POOL_P=p08tank
@@ -46,8 +48,95 @@ cleanup() {
         rm -rf "$P8O_ROOT" 2>/dev/null || true
     fi
     rm -f "$DEV_A" "$DEV_B" "$DEV_C" "$DEV_D" "$DEV_E" "$REF" 2>/dev/null || true
+    # A→B leg (the C-side pool + the dedicated oxide scratch root/registry)
+    local S=( $SUDO_CMD )
+    "${S[@]}" zfs destroy -r p08ab 2>/dev/null || true
+    "${S[@]}" zpool destroy -f p08ab 2>/dev/null || true
+    OFS_ROOT="$WORK/p08ab-root" "$BIN/opool" unregister p08ab 2>/dev/null || true
+    rm -rf "$WORK/p08ab-root" "$WORK/p08ab-devs" "$WORK/p08ab_ref.bin" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+# ── interop A→B half (both branches; K9-G3 resolved, 17_PLAN_K7.md §2.11) ──
+# C creates a single-disk pool (a CLEAN `add` — a single top on a single-disk
+# base; C's mirror-base + single-add would need `-f`) + a 16 MiB data file,
+# and exports it; OxideFS imports the C-origin pool and `opool add`s a second
+# single-disk top; C re-imports and sees both tops with the file md5 intact —
+# the oxide `add`'s config/identity rewrite (guid sums, label sync) on C
+# geometry is C-visible. Runs under both BACKENDs (it needs C on both sides,
+# which the zfs branch guarantees and the oxide branch gates on `zpool`);
+# a dedicated OFS_ROOT keeps the `-d` import discovery on this pool's legs
+# only (the branch's own pool lives in the shared root).
+a2b_add() {
+    local S=( $SUDO_CMD )
+    local PA=p08ab
+    local DD="$WORK/p08ab-devs"
+    local A="$DD/p08ab_a.img"
+    local B="$DD/p08ab_b.img"
+    local ROOT="$WORK/p08ab-root"
+    local REF="$WORK/p08ab_ref.bin"
+    local MP="$ALTROOT/$PA/data"
+    mkdir -p "$DD" "$ROOT"
+
+    # ── C side: single-disk pool + verbatim 16 MiB data file ──
+    truncate -s 64M "$A"; truncate -s 64M "$B"
+    "${S[@]}" zpool destroy -f "$PA" 2>/dev/null || true
+    "${S[@]}" zfs destroy -r "$PA" 2>/dev/null || true
+    rm -rf "$ALTROOT/$PA"
+    run_cmd "${S[@]}" zpool create -o "altroot=$ALTROOT" "$PA" "$A"
+    assert_rc 0 "$RC" "A->B: C creates the single-disk pool $PA"
+    run_cmd "${S[@]}" zfs create -o compression=off "$PA/data"
+    assert_rc 0 "$RC" "A->B: C creates $PA/data (compression=off — verbatim data)"
+    head -c 16M /dev/urandom > "$REF"
+    local MD5_REF
+    MD5_REF="$(md5of "$REF")"
+    run_cmd "${S[@]}" cp "$REF" "$MP/f.bin"
+    assert_rc 0 "$RC" "A->B: C writes the 16 MiB file"
+    run_cmd "${S[@]}" zpool sync "$PA"
+    assert_rc 0 "$RC" "A->B: C zpool sync (flush to disk)"
+    run_cmd "${S[@]}" zfs unmount "$PA/data"
+    assert_rc 0 "$RC" "A->B: C unmount (free the mountpoint)"
+    run_cmd "${S[@]}" zpool export "$PA"
+    assert_rc 0 "$RC" "A->B: C export"
+
+    # ── oxide side: import the C-origin pool + add a second single top ──
+    run_cmd env OFS_ROOT="$ROOT" "$BIN/opool" import "$PA" -d "$DD"
+    assert_rc 0 "$RC" "A->B: oxide imports the C-origin pool"
+    run_cmd env OFS_ROOT="$ROOT" "$BIN/opool" add "$PA" "$B"
+    assert_rc 0 "$RC" "A->B: oxide adds a second single-disk top"
+    run_cmd env OFS_ROOT="$ROOT" "$BIN/opool" status "$PA"
+    assert_rc 0 "$RC" "A->B: oxide status after add"
+    assert_contains "A->B: original leg still in the config tree" "$A" "$OUT"
+    assert_contains "A->B: added leg in the config tree" "$B" "$OUT"
+    # Informational (A→B read path — the C re-import verify below is the gate).
+    if OUT2="$(env OFS_ROOT="$ROOT" "$BIN/ofs" fs read "$PA/data" f.bin 2>"$WORK/err.txt")" && [ -n "$OUT2" ]; then
+        local MD5_OX
+        MD5_OX="$(printf '%s' "$OUT2" | md5sum | cut -d' ' -f1)"
+        if [ "$MD5_OX" = "$MD5_REF" ]; then
+            ok "A->B: oxide reads the C file back (md5 intact)"
+        else
+            printf '  WARN  A->B oxide readback md5 mismatch (the C-side verify below is the gate)\n'
+        fi
+    else
+        printf '  WARN  A->B oxide readback unavailable (%s) — the C-side verify below is the gate\n' "$(head -1 "$WORK/err.txt")"
+    fi
+
+    # ── C side: re-import + the A->B gate ──
+    run_cmd "${S[@]}" zpool import -d "$DD" -o "altroot=$ALTROOT" "$PA"
+    if [ "$RC" -ne 0 ]; then
+        printf '  (C import without -F: %s — retrying with -F)\n' "$(head -1 "${ERR:-}")"
+        run_cmd "${S[@]}" zpool import -d "$DD" -o "altroot=$ALTROOT" -F "$PA"
+    fi
+    assert_rc 0 "$RC" "A->B: C re-imports after the oxide add"
+    run_cmd "${S[@]}" zpool status -v "$PA"
+    assert_rc 0 "$RC" "A->B: C status -v after re-import"
+    assert_contains "A->B: original leg in the C config tree" "$(basename "$A")" "$OUT"
+    assert_contains "A->B: added leg in the C config tree" "$(basename "$B")" "$OUT"
+    local MD5_C
+    MD5_C="$("${S[@]}" md5sum "$MP/f.bin" 2>/dev/null | cut -d' ' -f1)"
+    assert_eq "A->B: C file md5 intact after the oxide add" "$MD5_REF" "$MD5_C"
+    ok "A->B: add on a C-origin pool is C-visible (topology + data intact)"
+}
 
 if [ "$BACKEND" = zfs ]; then
     S=( $SUDO_CMD )
@@ -102,7 +191,11 @@ if [ "$BACKEND" = zfs ]; then
         "$MD5_0" "$(pool_file_md5 "$POOL_P" "$DS" "$FILE")"
 
     # ── interop A→B half ──
-    printf '  SKIP  interop A->B half: add on a C-origin pool — A->B write path incomplete (K9-G3), 62_PLAN_K7.md §2.11\n'
+    if [ -n "${SUDO_CMD:-}" ] || command -v zpool >/dev/null 2>&1; then
+        a2b_add
+    else
+        printf '  SKIP  interop A->B half: needs the C backend (zpool unavailable), 17_PLAN_K7.md §2.11\n'
+    fi
 
 elif [ "$BACKEND" = oxide ]; then
     printf 'P08 [oxide]\n'
@@ -142,7 +235,11 @@ elif [ "$BACKEND" = oxide ]; then
         "$MD5_0" "$(pool_file_md5 "$POOL_P" "$DS" "$FILE")"
 
     # ── interop A→B half ──
-    printf '  SKIP  interop A->B half: add on a C-origin pool — A->B write path incomplete (K9-G3), 62_PLAN_K7.md §2.11\n'
+    if [ -n "${SUDO_CMD:-}" ] || command -v zpool >/dev/null 2>&1; then
+        a2b_add
+    else
+        printf '  SKIP  interop A->B half: needs the C backend (zpool unavailable), 17_PLAN_K7.md §2.11\n'
+    fi
 
 else
     fail "P08: unknown BACKEND $BACKEND"

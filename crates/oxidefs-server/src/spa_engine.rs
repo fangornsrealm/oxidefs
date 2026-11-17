@@ -544,11 +544,19 @@ impl SpaPool {
         // A RESILVER was in progress when the pool was last closed (K7-2):
         // the per-txg scan is in-memory engine state the drop lost, so
         // re-drive it from the re-imported `replacing` node (C
-        // `dsl_scan_restart_resilver`), then clear the flag (consumed — a
-        // later [`Self::sync`] settles it and its bookkeeping).
+        // `dsl_scan_restart_resilver`). The flag is **not** consumed here —
+        // it persists until the settling [`Self::sync`] finishes the
+        // bookkeeping ([`Self::on_resilver_settled`]), so an intermediate
+        // open (`status`, `wait`, …) never wedges the pool in `replacing`.
+        // If the re-imported tree has **no** `replacing` node, the window
+        // already settled on disk (a scan completed on a prior open) —
+        // finish that bookkeeping now instead of leaving the flag (and, for
+        // a `replace`, the freed leg) registered.
         if let Some(action) = pending_resilver {
             pool.spa.resume_resilver(action == "attach", &RealTime)?;
-            spa_set_pending_resilver(&pool.root, &pool.name, None)?;
+            if !pool.spa.has_replacing_node() {
+                pool.on_resilver_settled()?;
+            }
         }
         Ok(pool)
     }
@@ -857,7 +865,7 @@ impl SpaPool {
             entry.pending_resilver = None;
         }
         save_registry(&self.root, &reg)?;
-        self.leaves.retain(|l| keep.iter().any(|k| *l == *k));
+        self.leaves.retain(|l| keep.contains(l));
         Ok(())
     }
 
@@ -1391,9 +1399,12 @@ pub fn spa_unregister_device(root: &Path, name: &str, path: &Path) -> OxideResul
 /// Set or clear a pool's `pending_resilver` flag in its registry entry
 /// (K7-2, C `dsl_scan_restart_resilver`): [`SpaPool::attach`] /
 /// [`SpaPool::replace`] set it (`"attach"` / `"replace"`) when the RESILVER
-/// window opens; [`SpaPool::open`] clears it once a re-import consumes it
-/// to resume the scan, and [`SpaPool::sync`] clears it when the RESILVER
-/// settles.
+/// window opens. It persists until the RESILVER settles — each
+/// [`SpaPool::open`] re-drives the lost scan while the `replacing` node is
+/// still in the labels (and finishes the settle bookkeeping via
+/// [`SpaPool::on_resilver_settled`] if the window already settled on disk);
+/// the settling [`SpaPool::sync`] clears it as part of that bookkeeping.
+/// An intermediate open (`status`, `wait`, …) never consumes the flag.
 ///
 /// # Errors
 ///
@@ -2255,6 +2266,69 @@ mod tests {
         );
         let legs = mirror.get_nvlist_array("children").unwrap();
         assert_eq!(legs.len(), 2, "the settled mirror has 2 legs");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Wedge regression (K7-2): an intermediate `open` (e.g. an `opool
+    /// status` between `opool attach` and `opool wait`) must not consume
+    /// the `pending_resilver` flag — the next `open` still re-drives the
+    /// lost scan and the RESILVER settles. (Under the flag-consumed-on-open
+    /// model, the second open found no flag and no scan: the pool stayed in
+    /// `replacing` forever and no settle verb could finish it.)
+    #[test]
+    fn attach_intermediate_open_keeps_the_resume() {
+        let root = temp_root();
+        let dev_a = dev_file(&root, "a");
+        let mut pool = SpaPool::create(&root, "spapool", &[dev_a.clone()]).unwrap();
+
+        // Attach a new leg (window opens — the RESILVER is in progress).
+        let dev_b = dev_file(&root, "b");
+        pool.attach(&dev_a, &dev_b).unwrap();
+        drop(pool);
+
+        // First re-import: the scan resumes …
+        let reopened = SpaPool::open(&root, "spapool").unwrap();
+        assert!(
+            reopened.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is resumed after the first re-import"
+        );
+        // … and the flag is NOT consumed (it persists until settle).
+        let reg = load_registry(&root);
+        assert_eq!(
+            reg.pools
+                .get("spapool")
+                .unwrap()
+                .pending_resilver
+                .as_deref(),
+            Some("attach"),
+            "an intermediate open must not clear the pending_resilver flag"
+        );
+        drop(reopened);
+
+        // Second re-import (the wedge under the old model): the scan
+        // resumes again and settles.
+        let mut reopened = SpaPool::open(&root, "spapool").unwrap();
+        assert!(
+            reopened.scan_status().is_some_and(|s| s.zs_state == 4),
+            "the RESILVER scan is resumed after the second re-import"
+        );
+        settle_resilver(&mut reopened);
+
+        let status = reopened.status();
+        let tree = status.get_nvlist("vdev_tree").unwrap();
+        let children = tree.get_nvlist_array("children").unwrap();
+        assert_eq!(
+            children[0].get_string("type"),
+            Some("mirror"),
+            "settles to a mirror"
+        );
+        // Settle cleared the flag.
+        let reg = load_registry(&root);
+        assert!(
+            reg.pools.get("spapool").unwrap().pending_resilver.is_none(),
+            "the settling sync clears the pending_resilver flag"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

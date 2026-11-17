@@ -333,6 +333,23 @@ old leg stays registered until the settling `sync` prunes it). Pinned by
 replace_reimports_while_in_progress,
 replace_mirror_leg_reimports_while_in_progress}`.
 
+**Status (2026-11-17, cont'd 3):** the `pending_resilver` flag is now
+**persistent until settle** — an intermediate `SpaPool::open` (e.g. an
+`opool status` between `attach` and `wait`) no longer consumes it: while a
+`replacing` node exists, the open re-drives the scan and keeps the flag,
+and the settle bookkeeping (`on_resilver_settled()`: prune the freed leg +
+clear the flag) runs once on the settling `sync` — or immediately if the
+re-imported tree already settled on disk. This closes the wedge where an
+intermediate open dropped the flag and `opool wait` then saw an idle pool
+(silent success, pool stuck in `replacing`). Pinned by
+`spa_engine::tests::attach_intermediate_open_keeps_the_resume` (the old
+model wedged on the second open). Also landed: engine-mode `opool wait`
+(`commands/opool/src/wait.rs` `wait_engine()` → `SpaPool::wait_op()`,
+idle pool = silent success per C `zpool wait`) — the engine's only real
+settle verb, driven by the P09 oxide leg and the P07A/P08/P09 A→B
+interop legs (K9 G3 resolved; green on both backends 2026-11-17, see
+`17_PLAN_K7.md` §2.10/§2.11).
+
 ---
 
 ### Phase D — Pool scan operations (scrub-complete, resilver, trim, initialize, condense, prefetch, ddtprune)
@@ -476,7 +493,14 @@ require rendering loops or event-stream reads.
   separated list: `discard,free,initialize,replace,remove,resilver,
   scrub,trim,raidz_expand,condense`). Loops: poll
   `ZFS_IOC_POOL_STATS` until the relevant scan/operation field
-  indicates completion.
+  indicates completion. **Status (2026-11-17):** engine-mode
+  `opool wait` landed (`commands/opool/src/wait.rs` `wait_engine()`):
+  `SpaPool::open` + `wait_op()` (loops `sync()` until `zs_state==0`),
+  mapping an idle pool (`scan_status() == None`) to silent success to
+  mirror C `zpool wait`; it settles `attach`/`replace` RESILVERs and
+  backs `opool scrub -w`. The FUSE `PoolWait` control-plane stub stays
+  `Err(NotSupported)` — `opool wait` in engine mode is the settle path.
+  Used by the P09 oxide leg + the P08/P09 A→B legs.
 
 **Steps:**
 
