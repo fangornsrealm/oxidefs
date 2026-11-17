@@ -653,7 +653,37 @@ after `attach`. Green 2026-11-17: `oxidefs-server` 163/163, `opool`
 fake fallback is intact), `oxidefs-zfs` 1387/1387. **Scope:** the
 `replace` / `detach` / `remove` / `split` registry bookkeeping stays
 caller-side (out of scope this session; `spa_split_registry`
-unchanged).
+unchanged) — **superseded (2026-11-17, cont'd below):** all four verbs
+moved to the bridge the same day.
+
+- **Status (2026-11-17, cont'd):** the **remaining four mutation verbs'
+  registry bookkeeping also moved to the bridge** — `SpaPool::replace`
+  records the new leg (`spa_register_device`) and unregisters the old
+  one (`spa_unregister_device`) after a successful `Spa::vdev_replace`;
+  `SpaPool::detach` unregisters the detached leg; `SpaPool::remove`
+  unregisters each freed leaf (the `Vec<String>` the verb returns) while
+  still returning it; `SpaPool::split` moves the carved leg into the
+  fresh pool's entry via `spa_split_registry` (keeping its
+  `AlreadyExists` / `PoolNotFound` gates). The now-redundant caller-side
+  loops were **removed** from `commands/opool/src/vdev.rs`
+  (`cmd_replace` / `cmd_detach` / `cmd_remove` / `cmd_split`); the
+  `spa_pool_exists` pre-check in `cmd_split` is **kept** — it is C's
+  EEXIST gate *before* any mutation (by the time
+  `spa_split_registry` re-checks, `vdev_split` has already re-labelled
+  the leg, so a name clash would leave a half-split pool). **Acceptance
+  tests:** `spa_engine::tests::{replace_swaps_the_single_disk,
+  split_makes_two_pools}` (re-import assertions — `SpaPool::open` over
+  exactly the surviving device set) plus the new
+  `spa_engine::tests::{detach_drops_the_leg_from_the_registry,
+  remove_drops_the_added_top_from_the_registry}`. Green 2026-11-17:
+  `oxidefs-server` 165/165 (163 baseline + 2 new), `opool` all 12
+  integration suites green incl. `phase_c_cli` 10/10 (the CLI-level
+  persistence pins for all four verbs: `replace_single_disk_swaps_the_top`,
+  `detach_collapses_mirror_to_single`, `remove_drops_the_added_top`,
+  `split_creates_two_pools`, `split_existing_newpool_is_error`),
+  `oxidefs-user` 39/39, `oxidefs-fuse --test userspace` 8/8 (golden
+  fixtures unchanged — the fake fallback is intact), `oxidefs-zfs`
+  1387/1387.
 
 - **C reference:** `zfs_ioctl.c:1815 zfs_ioc_pool_scrub`, `:1778
   zfs_ioc_pool_scan` (legacy), `:2045 zfs_ioc_vdev_add`, `:2137

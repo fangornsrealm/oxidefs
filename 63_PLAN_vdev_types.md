@@ -411,7 +411,15 @@ branch). Still pending (95 P1.48
 partial): the synchronous attach/replace path *emitting* a real
 `replacing` node (the MVP verbs still produce a plain mirror — their tests
 pin `VdevKind::Mirror`), REPLACING display, per-txg scan slicing,
-mid-resilver fan-out, fresh-leg write wiring.
+mid-resilver fan-out, fresh-leg write wiring. **Emission side blocked by
+the scan engine (K7-D2/K8b):** in C the `replacing` node only exists
+*inside* an in-progress resilver window — `spa_vdev_attach` seeds the
+DTL and completes via `dsl_scan_restart_resilver`
+(`spa.c:8476/:8522`, refs above) — whereas the MVP attach/replace verbs
+complete synchronously, so there is no in-progress window in which a
+`replacing` node would be visible; with the C fork inaccessible for
+oracle verification, the emission path must not be attempted without the
+scan engine.
 The mirror-leg guid-inheritance question is a C-parity item — this plan's
 acceptance pins only the top-replace case.
 

@@ -302,6 +302,25 @@ attach_single_to_mirror}` (re-import assertions) and `k79_cli`
 `attach_single_to_mirror_persists_for_status`); see
 `17_PLAN_K7.md` §2.7 (2026-11-17).
 
+**Status (2026-11-17, cont'd):** the C2/C4/C5/C7 (remove/detach/replace/split)
+**registry bookkeeping also moved to the bridge** — `SpaPool::remove` /
+`SpaPool::detach` / `SpaPool::replace` / `SpaPool::split`
+(`crates/oxidefs-server/src/spa_engine.rs`) call
+`spa_unregister_device` / `spa_register_device` / `spa_split_registry`
+themselves after the successful `Spa` verb, so
+`cmd_remove` / `cmd_detach` / `cmd_replace` / `cmd_split`
+(`commands/opool/src/vdev.rs`) no longer duplicate the loop; a
+*subsequent* `SpaPool::open` re-imports the pool over exactly the
+surviving device set. `cmd_split` keeps its pre-mutation
+`spa_pool_exists` gate (C `zpool_do_split`'s EEXIST check — by the time
+`spa_split_registry` re-checks, `vdev_split` has already re-labelled the
+leg). Pinned by `spa_engine::tests::{replace_swaps_the_single_disk,
+split_makes_two_pools, detach_drops_the_leg_from_the_registry,
+remove_drops_the_added_top_from_the_registry}` (re-import assertions)
+and `phase_c_cli` 10/10 (CLI-level persistence pins for all four verbs,
+incl. `split_existing_newpool_is_error`); see `17_PLAN_K7.md` §2.7
+(2026-11-17, cont'd).
+
 ---
 
 ### Phase D — Pool scan operations (scrub-complete, resilver, trim, initialize, condense, prefetch, ddtprune)

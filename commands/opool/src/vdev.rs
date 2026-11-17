@@ -75,14 +75,10 @@ pub(crate) fn cmd_replace(name: &str, old_device: &str, new_device: &str) -> Res
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
     pool.replace(Path::new(old_device), Path::new(new_device))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
-    // Record the new leg in the registry and drop the freed old leg, so a
+    // `SpaPool::replace` records the swap in the registry itself (new leg
+    // added, freed old leg dropped — the bridge's bookkeeping), so a
     // *subsequent* `opool status` re-imports the pool with exactly the
-    // surviving devices (cross-invocation persistence for C `zpool
-    // replace`).
-    oxidefs_server::spa_engine::spa_register_device(&root, name, Path::new(new_device))
-        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
-    oxidefs_server::spa_engine::spa_unregister_device(&root, name, Path::new(old_device))
-        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "replace", &e)))?;
+    // surviving devices.
     Ok(())
 }
 
@@ -100,11 +96,9 @@ pub(crate) fn cmd_detach(name: &str, leg: &str) -> Result<()> {
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
     pool.detach(Path::new(leg))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
-    // Drop the freed leg from the registry so a *subsequent* `opool status`
-    // re-imports the pool without it (cross-invocation persistence for C
-    // `zpool detach`).
-    oxidefs_server::spa_engine::spa_unregister_device(&root, name, Path::new(leg))
-        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "detach", &e)))?;
+    // `SpaPool::detach` drops the freed leg from the registry itself (the
+    // bridge's bookkeeping), so a *subsequent* `opool status` re-imports the
+    // pool without it.
     Ok(())
 }
 
@@ -128,13 +122,11 @@ pub(crate) fn cmd_split(name: &str, new_pool: &str) -> Result<()> {
     }
     let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
-    let leg = pool
-        .split(new_pool)
-        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
-    // Move the split leg from `name` to `new_pool` in the registry, so a
-    // *subsequent* `opool status` of either pool re-imports it over exactly
-    // its own device (cross-invocation persistence for C `zpool split`).
-    oxidefs_server::spa_engine::spa_split_registry(&root, name, new_pool, Path::new(&leg))
+    // `SpaPool::split` moves the leg into the fresh pool's registry entry
+    // itself (the bridge's bookkeeping, with C's EEXIST gate); the pre-check
+    // above keeps that gate before any mutation, so a name clash never leaves
+    // a half-split pool.
+    pool.split(new_pool)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "split", &e)))?;
     Ok(())
 }
@@ -151,16 +143,11 @@ pub(crate) fn cmd_remove(name: &str, vdev: &str) -> Result<()> {
     let root = oxidefs_server::engine::default_root();
     let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
-    let removed = pool
-        .remove(Path::new(vdev))
+    // `SpaPool::remove` drops the freed leaves from the registry itself (the
+    // bridge's bookkeeping), so a *subsequent* `opool status` re-imports the
+    // pool without them.
+    pool.remove(Path::new(vdev))
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
-    // Drop the freed leaves from the registry so a *subsequent* `opool
-    // status` re-imports the pool without them (cross-invocation persistence
-    // for C `zpool remove`).
-    for leaf in &removed {
-        oxidefs_server::spa_engine::spa_unregister_device(&root, name, Path::new(leaf))
-            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "remove", &e)))?;
-    }
     Ok(())
 }
 
