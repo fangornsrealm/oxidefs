@@ -206,7 +206,9 @@ pub(super) fn feature_enable_enables_stripped_dependencies() {
 /// The three C feature states, each demonstrated on a feature in a
 /// different target ZAP (the union must span both):
 ///   ACTIVE   — `org.illumos:lz4_compress`     (for_read,  refcount 1)
-///   ACTIVE   — `com.delphix:spacemap_histogram` (for_write, refcount 6)
+///   ACTIVE   — `com.delphix:spacemap_histogram` (for_write, refcount 1 — the
+///              8 MiB geometry's single metaslab SM; the sync stamps the live
+///              space-map count, I2 A.2)
 ///   ENABLED  — `com.delphix:async_destroy`     (for_write, refcount 0)
 ///   DISABLED — `com.datto:encryption`          (for_read,  absent)
 #[test]
@@ -231,8 +233,8 @@ pub(super) fn import_reads_every_feature_state_on_a_toggled_c_pool() {
     );
     assert_eq!(
         pre.get_u64("com.delphix:spacemap_histogram"),
-        Some(6),
-        "active (for_write)"
+        Some(1),
+        "active (for_write) — the sync stamped the live space-map count (1 metaslab for the 8 MiB geometry, I2 A.2)"
     );
     assert_eq!(
         pre.get_u64("com.delphix:async_destroy"),
@@ -283,8 +285,8 @@ pub(super) fn import_reads_every_feature_state_on_a_toggled_c_pool() {
     );
     assert_eq!(
         stats.get_u64("com.delphix:spacemap_histogram"),
-        Some(6),
-        "active (for_write) reads back refcount 6"
+        Some(1),
+        "active (for_write) reads back the live space-map count (1, I2 A.2)"
     );
     assert_eq!(
         stats.get_u64("com.delphix:async_destroy"),

@@ -482,6 +482,91 @@ impl DslPool {
         Ok((added, wrote))
     }
 
+    /// Re-stamp the `com.delphix:spacemap_histogram` feature refcount to the
+    /// pool's **live** space-map object count (I2 A.2, C `zdb`
+    /// `verify_spacemap_refcounts`).
+    ///
+    /// C models this refcount as a net-allocation counter: `space_map_alloc`
+    /// bumps it (`spa_feature_incr`) and `space_map_free_obj` drops it
+    /// (`spa_feature_decr`), so a healthy pool's on-disk value equals the
+    /// number of space-map objects it currently holds — exactly what `zdb`
+    /// re-derives as `actual` (metaslab + log + dtl + obsolete + checkpoint
+    /// SMs, all `DMU_OT_SPACE_MAP` objects in the MOS). `zdb` compares the
+    /// stamped value (C's `expected`, read verbatim from the
+    /// `features_for_write` ZAP) against that live count.
+    ///
+    /// The create path stamps the **table constant** (`feature.rs` `refcount`,
+    /// the `refc` reference pool's geometry — `6` for this build), which is
+    /// geometry-independent and does not match a 64 MiB pool's `3` metaslab
+    /// SMs. That mismatch is the A.2 `expected 8 != actual 5` failure: C's
+    /// import is symmetric (each log SM it allocates both increments the
+    /// counter **and** adds an on-disk SM), so it preserves the gap rather
+    /// than closing it. Re-stamping the live count on every sync makes
+    /// `expected == actual` at export; C's import then churns both sides by
+    /// the same amount and the equality holds.
+    ///
+    /// The engine never frees space-map objects (it neutralizes imported log
+    /// SMs by emptying their bodies, leaving the objects), so the live count
+    /// **is** the net-allocation count — counting live objects is the
+    /// C-correct counter, not an approximation.
+    ///
+    /// A no-op (no write, no `mos_dirty`) when the value is already correct,
+    /// so a stable sync pass converges. When it does write, the ZAP leaf and
+    /// its dnode record are rewritten **in place** (same block, same size —
+    /// no allocation), and `mos_dirty` is raised so the caller's repack
+    /// ([`Self::assemble_mos_root`]) re-points the durable root at the fresh
+    /// record checksum (the C-view durable-root contract in `Objset`'s
+    /// record-sync path).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — the pool dir or `features_for_write` ZAP is
+    ///   missing (an OLD-layout pool, which has no feature ZAPs);
+    /// - the mapped ZIO error on a read / write failure.
+    pub(super) fn update_spacemap_refcount(&mut self, txg: Txg) -> OxideResult<()> {
+        // (1) The live space-map count: every `DMU_OT_SPACE_MAP` object in the
+        //     MOS (the metaslab SMs `sync_space_maps` materializes, plus any
+        //     log / dtl / obsolete / checkpoint SMs). `object_type` is `None`
+        //     for an id that is claimed but not yet materialized, so those
+        //     (not on disk) are correctly excluded.
+        let count = {
+            let mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            mos.object_ids()
+                .iter()
+                .filter(|&&objid| mos.object_type(objid) == Some(ot::SPACE_MAP))
+                .count() as u64
+        };
+        // (2) Stamp it into the `features_for_write` ZAP (C `feature_sync`),
+        //     reading the current value first so an already-correct stamp is a
+        //     no-op. The `io` borrows `self.arc` / `self.exec` (disjoint from
+        //     `self.sb` / `self.mos_dirty`), so the `self` mutation below is
+        //     legal once `io` and `zap` are dropped at the block's end.
+        let (sb, changed) = {
+            let io = ZapIo::new(txg, &self.arc, &self.exec);
+            let mut dir = Zap::open(self.sb.clone(), MOS_OBJSET_ID, 1, &io)?;
+            let for_write = dir.lookup(b"features_for_write", &io)?;
+            let sb = dir.close();
+            let mut zap = Zap::open(sb, MOS_OBJSET_ID, for_write, &io)?;
+            let current = zap
+                .lookup(b"com.delphix:spacemap_histogram", &io)
+                .unwrap_or(0);
+            let changed = current != count;
+            if changed {
+                zap.update(b"com.delphix:spacemap_histogram", count, &io)?;
+            }
+            let sb = zap.close();
+            (sb, changed)
+        };
+        self.sb = sb;
+        if changed {
+            // The ZAP dnode record was rewritten: force the repack so the
+            // C-visible array carries the fresh checksum (durable-root
+            // contract).
+            self.mos_dirty = true;
+        }
+        Ok(())
+    }
+
     /// Resolve the head that owns the data-objset `dsobj`'s `ds_bp` must
     /// point at (C `dsl_dataset.c`): a **snapshot** points at its head
     /// (`ds_next_snap_obj` — set only on a snapshot in the C-shape), and a
@@ -641,6 +726,14 @@ impl DslPool {
                     self.assemble_data_root(*dsobj, txg).map_err(|e| e)?;
                 }
                 let (added, wrote) = self.sync_space_maps(txg).map_err(|e| e)?;
+                // The `com.delphix:spacemap_histogram` refcount must equal the
+                // pool's live space-map count (C's net-alloc counter — see
+                // [`Self::update_spacemap_refcount`]). The create path stamps a
+                // geometry-independent table constant; re-stamp the live count
+                // now that this pass's maps have settled. A changed stamp raises
+                // `mos_dirty`, so the repack below carries the rewritten dnode
+                // record into the C-visible array.
+                self.update_spacemap_refcount(txg)?;
                 if self.mos_dirty || added || wrote || !data_dirty.is_empty() {
                     self.assemble_mos_root(txg).map_err(|e| e)?;
                 } else {

@@ -1493,6 +1493,312 @@ pub(super) fn data_objset_is_a_valid_zfs_objset_and_wired() {
     assert_eq!(bp.blk_dva[0].offset, root.blk_dva[0].offset);
 }
 
+/// I2 decode bar — the B→A **child** path: a `create_dataset`-made (non-root)
+/// dataset, once `sync` wires its data objset, decodes to the full I0 golden
+/// ZPL skeleton. This is the exact invariant I2 must preserve (and replace
+/// with a native emission): the meta-dnode tree, the six live dnode records
+/// (type / block size / bonus / bonus-type / extent), the 13-entry master
+/// node with its C object-number values, the 22-entry SA registry, and the
+/// 1-entry SA layouts fat ZAP.
+///
+/// Object ids are the golden's here (the byte-copy re-emits the fixed
+/// skeleton verbatim); the assertions are structural (types, sizes, counts,
+/// values) — I2's native emission claims fresh ids, so nothing below is
+/// id-pinned (the same bar the I1 `create_zpl` test applies to the live
+/// engine path).
+#[test]
+pub(super) fn child_dataset_data_objset_decodes_to_the_golden_skeleton() {
+    use crate::zap::abi::{MzapEntPhys, MzapHeader, ZapHeader, ZAP_MAGIC, ZBT_HEADER, ZBT_MICRO};
+
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    let (mut pool, _mos_root) = new_layout_pool(mem.clone());
+    pool.create_dataset("data", TXG).expect("create tank/data");
+    // The K4 sync: wire the child's data objset (the byte-copy) + re-pack the
+    // MOS dnode array so the child is C-visible (`zfs list` won't abort on a
+    // HOLE `ds_bp`).
+    pool.sync(TXG)
+        .expect("sync (K4 wires the child data objset)");
+
+    // The child's wired data-objset root (the C-visible `ds_bp`).
+    let child_dsobj = pool
+        .datasets
+        .values()
+        .find(|d| d.name == "tank/data")
+        .expect("tank/data")
+        .dsobj;
+    let root = BlkPtr::from_raw(
+        pool.dataset(child_dsobj)
+            .expect("the child dataset")
+            .ds
+            .ds_bp,
+    );
+    assert!(!root.is_hole(), "child ds_bp non-HOLE after sync");
+    assert_eq!(root.type_, ot::OBJSET, "root block type == DMU_OT_OBJSET");
+    assert_eq!(root.level, 0, "root is a level-0 block");
+    assert_eq!(root.lsize, OBJSET_PHYS_SIZE_V3 as u64, "lsize == 4096");
+    assert_eq!(
+        root.compress,
+        ZioCompress::Lz4.as_u8(),
+        "root is LZ4 (C `dmu_write_policy` `ismd`)"
+    );
+
+    // 1) The objset root: `os_type == 2` + the golden 6-level meta-dnode.
+    let root_bytes = lz4_decompress(
+        &read_block(&mem, root.blk_dva[0].offset, root.psize as usize),
+        OBJSET_PHYS_SIZE_V3,
+    )
+    .expect("root decompresses");
+    let os = ObjsetPhys::from_bytes(&root_bytes);
+    assert_eq!(os.os_type, 2, "os_type == DMU_OST_ZFS (2)");
+    let mdn = os.os_meta_dnode;
+    assert_eq!(mdn.dn_type, ot::DNODE, "meta-dnode type == DMU_OT_DNODE");
+    assert_eq!(mdn.dn_nlevels, 6, "dn_nlevels == 6 (golden ZPL tree)");
+    assert_eq!(mdn.dn_indblkshift, 17, "interior block shift == 128 KiB");
+    assert_eq!(mdn.dblksz(), 1 << 14, "data block size == 16 KiB");
+    assert_eq!(
+        mdn.dn_nblkptr, DN_MAX_NBLKPTR as u8,
+        "DN_MAX_NBLKPTR top slots"
+    );
+    let l5 = mdn.blkptr(0);
+    assert!(!l5.is_hole(), "meta slot 0 (L5) non-HOLE");
+    assert_eq!(l5.type_, ot::DNODE, "L5 block type");
+    assert_eq!(l5.level, 5, "L5 block level");
+    assert!(mdn.blkptr(1).is_hole(), "meta slot 1 is a hole");
+    assert!(mdn.blkptr(2).is_hole(), "meta slot 2 is a hole");
+
+    // 2) Descend the single chain L5 → … → L1 → [leafA, leafB]. Each interior
+    //    is a 128 KiB block whose slot 0 is the next child; L1's blkptrs are
+    //    the two dnode-array leaves.
+    const BPRAW: usize = core::mem::size_of::<BlkPtrRaw>();
+    let ind_size = (1u64 << mdn.dn_indblkshift) as usize;
+    let mut bp = l5;
+    let mut lvl = 5;
+    let mut leaves: Vec<BlkPtr> = Vec::new();
+    loop {
+        let blk = lz4_decompress(
+            &read_block(&mem, bp.blk_dva[0].offset, bp.psize as usize),
+            ind_size,
+        )
+        .unwrap_or_else(|e| panic!("L{lvl} decompresses: {e:?}"));
+        if lvl == 1 {
+            for chunk in blk.chunks_exact(BPRAW) {
+                let lbp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(chunk));
+                if lbp.is_hole() {
+                    break;
+                }
+                leaves.push(lbp);
+            }
+            break;
+        }
+        bp = BlkPtr::from_raw(crate::dmu::phys::blkptr_raw_from_bytes(&blk[..BPRAW]));
+        assert!(!bp.is_hole(), "L{lvl} slot 0 (L{}) non-HOLE", lvl - 1);
+        lvl -= 1;
+    }
+    assert_eq!(leaves.len(), 2, "the two dnode-array leaves (leafA, leafB)");
+
+    // Decode one dnode record from its leaf (slot = objid % 32, leaf index
+    // = objid / 32) and one external block (decompressed to the blkptr's
+    // logical size).
+    let leaf_bytes = |leaf: &BlkPtr| -> Vec<u8> {
+        lz4_decompress(
+            &read_block(&mem, leaf.blk_dva[0].offset, leaf.psize as usize),
+            (1u64 << 14) as usize,
+        )
+        .expect("leaf decompresses")
+    };
+    let dnode_at = |objid: u64| -> DnodePhys {
+        let leaf = &leaves[(objid / 32) as usize];
+        let slot = (objid % 32) as usize;
+        let bytes = leaf_bytes(leaf);
+        let off = slot * DNODE_MIN_SIZE;
+        DnodePhys::from_bytes(&bytes[off..off + DNODE_MIN_SIZE])
+    };
+    let ext_block = |bp: &BlkPtr| -> Vec<u8> {
+        lz4_decompress(
+            &read_block(&mem, bp.blk_dva[0].offset, bp.psize as usize),
+            bp.lsize as usize,
+        )
+        .expect("external block decompresses")
+    };
+    // The used inline entries of a micro ZAP block, as (name, value).
+    let micro_entries = |block: &[u8]| -> Vec<(String, u64)> {
+        let hdr = MzapHeader::from_bytes(&block[..64]);
+        assert_eq!(hdr.mz_block_type, ZBT_MICRO, "a micro ZAP block");
+        let mut out = Vec::new();
+        for chunk in block[64..].chunks_exact(64) {
+            let ent = MzapEntPhys::from_bytes(chunk);
+            if ent.is_used() {
+                out.push((
+                    String::from_utf8_lossy(ent.name()).into_owned(),
+                    ent.mze_value,
+                ));
+            }
+        }
+        out
+    };
+
+    // 3) The six live dnode records (the golden's object set).
+    // obj 1 — the master node (a 1 KiB micro ZAP, one external block).
+    let o1 = dnode_at(1);
+    assert_eq!(
+        o1.dn_type,
+        ot::MASTER_NODE,
+        "obj 1 type == MASTER_NODE (21)"
+    );
+    assert_eq!(o1.dblksz(), 1024, "obj 1 dblksz == 1 KiB");
+    assert_eq!(
+        o1.dn_maxblkid, 0,
+        "obj 1 extent: one external block (blkid 0)"
+    );
+    assert_eq!(o1.dn_bonuslen, 0, "obj 1: no bonus");
+    // obj 32 — the SA master node (512 B, embedded in the dnode).
+    let o32 = dnode_at(32);
+    assert_eq!(
+        o32.dn_type,
+        ot::SA_MASTER_NODE,
+        "obj 32 type == SA_MASTER_NODE (45)"
+    );
+    assert_eq!(o32.dblksz(), 512, "obj 32 dblksz == 512");
+    assert_eq!(o32.dn_maxblkid, 0, "obj 32: embedded (no external block)");
+    assert_eq!(o32.dn_bonuslen, 0, "obj 32: no bonus");
+    // obj 33 — the delete queue (512 B, embedded).
+    let o33 = dnode_at(33);
+    assert_eq!(
+        o33.dn_type,
+        ot::UNLINKED_SET,
+        "obj 33 type == UNLINKED_SET (22)"
+    );
+    assert_eq!(o33.dblksz(), 512, "obj 33 dblksz == 512");
+    assert_eq!(o33.dn_maxblkid, 0, "obj 33: embedded");
+    // obj 34 — the root znode (an SA bonus, the ZPL layout-2 shape).
+    let o34 = dnode_at(34);
+    assert_eq!(
+        o34.dn_type,
+        ot::DIRECTORY_CONTENTS,
+        "obj 34 type == DIRECTORY_CONTENTS (20)"
+    );
+    assert_eq!(o34.dblksz(), 512, "obj 34 dblksz == 512");
+    assert_eq!(o34.dn_maxblkid, 0, "obj 34: embedded");
+    // NOTE — 168 vs 176 (RESOLVED: C-source-grounded + A.2 live-C
+    // confirmed). The bonus is the root dir's SA layout-2 record: 8-byte
+    // `sa_hdr_phys_t` (magic `0x2F505A`, layout 2, var-len ACL length) +
+    // 136 B fixed in-band attrs + the variable-length `ZPL_DACL_ACES`
+    // attr (the root dir's POSIX ACL). Each ACE is 8 B (`zfs_ace_hdr_t`:
+    // `z_type` u16 + `z_flags` u16 + `z_access_mask` u32,
+    // `zfs-2.4.4/include/sys/zfs_acl.h:68`). The byte-copy fixture
+    // (`zzz4`) carries a 3-ACE ACL (24 B → bonuslen 168); the I0 golden
+    // zdb (`tests/parity/golden/i0_golden_data.dddd.txt`) records a
+    // 4-ACE ACL (32 B → bonuslen 176, the extra ACE being a mask entry).
+    // Both are valid C 2.4.4 root-dir ACL shapes — a per-pool
+    // configuration difference, NOT a stale field. A.2's live-C check
+    // (`zdb -dddd i2a2probe/data`, rc=0, line 77 "168 bonus System
+    // attributes") empirically confirmed C 2.4.4 accepts the byte-copy's
+    // 168-byte / 3-ACE bonus. We assert the byte-copy's actual value
+    // (168); the decode bar verifies the shape (magic, layout, hdr size,
+    // fixed in-band), so the ACE count is the only free variable.
+    assert_eq!(
+        o34.dn_bonuslen, 168,
+        "obj 34 bonuslen == 168 (byte-copy `zzz4`, A.2 live-C confirmed; the I0 golden zdb says 176 — a 4-ACE vs 3-ACE ACL difference, both C-valid)"
+    );
+    assert_eq!(
+        o34.dn_bonustype,
+        ot::SA,
+        "obj 34 bonustype == DMU_OT_SA (44)"
+    );
+    // The bonus itself (the SA layout-2 shape): it sits at `DN_BONUS`,
+    // after the `dn_nblkptr` blkptr_t's (128 B each in this fork) following
+    // the 64-byte core — i.e. core + dn_nblkptr × 128 — and is the root
+    // dir's SA record: 8-byte `sa_hdr_phys_t` + 136 B fixed in-band + the
+    // variable-length root-dir ACL (`ZPL_DACL_ACES`).
+    use crate::sa::abi as sa;
+    let leafb = lz4_decompress(
+        &read_block(&mem, leaves[1].blk_dva[0].offset, leaves[1].psize as usize),
+        (1u64 << 14) as usize,
+    )
+    .expect("leafB decompresses");
+    let o34_raw = &leafb[2 * DNODE_MIN_SIZE..2 * DNODE_MIN_SIZE + DNODE_MIN_SIZE];
+    let nblkptr = o34_raw[3] as usize; // `dn_nblkptr`, core offset 3 (fork dnode_phys_t)
+    let bonus_start = 64 + nblkptr * 128; // `DN_BONUS`, `sizeof(blkptr_t) == 128`
+    let bonuslen = u16::from_le_bytes(o34_raw[10..12].try_into().unwrap()) as usize;
+    let bonus = &o34_raw[bonus_start..bonus_start + bonuslen];
+    assert_eq!(
+        sa::sa_hdr_magic(bonus),
+        sa::SA_MAGIC,
+        "obj 34 bonus: the SA magic (0x2F505A)"
+    );
+    assert_eq!(
+        sa::sa_layout_num(bonus),
+        2,
+        "obj 34 bonus: the ZPL layout (2)"
+    );
+    assert_eq!(
+        sa::sa_hdr_size_bytes(bonus) as usize,
+        8,
+        "obj 34 bonus: an 8-byte sa_hdr_phys_t (one var-len attr)"
+    );
+    assert_eq!(
+        sa::sa_length(bonus, 0) as usize,
+        bonuslen - 8 - 136,
+        "obj 34 bonus: the ACL length = bonuslen − 8-byte hdr − 136 B fixed in-band"
+    );
+    // obj 35 — the SA attribute registry (a 1.5 KiB micro ZAP, one block).
+    let o35 = dnode_at(35);
+    assert_eq!(
+        o35.dn_type,
+        ot::SA_ATTR_REGISTRATION,
+        "obj 35 type == SA_ATTR_REGISTRATION (46)"
+    );
+    assert_eq!(o35.dblksz(), 1536, "obj 35 dblksz == 1.5 KiB");
+    assert_eq!(
+        o35.dn_maxblkid, 0,
+        "obj 35 extent: one external block (blkid 0)"
+    );
+    assert_eq!(o35.dn_bonuslen, 0, "obj 35: no bonus");
+    // obj 36 — the SA attribute layouts (a 2-block fat ZAP, 16 KiB blocks).
+    let o36 = dnode_at(36);
+    assert_eq!(
+        o36.dn_type,
+        ot::SA_ATTR_LAYOUTS,
+        "obj 36 type == SA_ATTR_LAYOUTS (47)"
+    );
+    assert_eq!(o36.dblksz(), 1 << 14, "obj 36 dblksz == 16 KiB");
+    assert_eq!(
+        o36.dn_maxblkid, 1,
+        "obj 36 extent: two external blocks (blkids 0..1)"
+    );
+    assert_eq!(o36.dn_bonuslen, 0, "obj 36: no bonus");
+
+    // 4) The master node (obj 1): 13 entries, the C object-number values.
+    let master = micro_entries(&ext_block(&o1.blkptr(0)));
+    assert_eq!(master.len(), 13, "master node: 13 entries");
+    let mval = |name: &str| master.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
+    assert_eq!(mval("ROOT"), Some(34), "master ROOT == 34");
+    assert_eq!(mval("SA_ATTRS"), Some(32), "master SA_ATTRS == 32");
+    assert_eq!(mval("DELETE_QUEUE"), Some(33), "master DELETE_QUEUE == 33");
+    assert_eq!(mval("VERSION"), Some(5), "master VERSION == 5");
+
+    // 5) The SA registry (obj 35): the 22 `ZPL_*` attributes.
+    let reg = micro_entries(&ext_block(&o35.blkptr(0)));
+    assert_eq!(reg.len(), 22, "registry: 22 entries");
+    for (name, _) in &reg {
+        assert!(
+            name.starts_with("ZPL_"),
+            "registry entry {name} is a ZPL_* attr"
+        );
+    }
+
+    // 6) The SA layouts (obj 36): a fat ZAP, one entry, a 10-bit pointer table.
+    let fhdr = ZapHeader::from_bytes(&ext_block(&o36.blkptr(0))[..104]);
+    assert_eq!(fhdr.zap_block_type, ZBT_HEADER, "layouts: a fat ZAP header");
+    assert_eq!(fhdr.zap_magic, ZAP_MAGIC, "layouts: the ZAP magic");
+    assert_eq!(fhdr.zap_num_entries, 1, "layouts: one entry");
+    assert_eq!(fhdr.zap_num_leafs, 1, "layouts: one leaf");
+    assert_eq!(
+        fhdr.zap_ptrtbl.zt_shift, 10,
+        "layouts: a 1024-element pointer table"
+    );
+}
+
 /// Defect #2 / Finding #3 oracle — the used-space seed: after the full
 /// C-MOS commit + sync + final pack, the packed dnode-array block's
 /// root-dir (obj 32) and $MOS-dir (obj 35) records must byte-match the

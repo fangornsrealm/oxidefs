@@ -14,6 +14,7 @@ mod common;
 mod create;
 mod export;
 mod import;
+mod live_export;
 mod scan;
 mod sync;
 mod vdev;
