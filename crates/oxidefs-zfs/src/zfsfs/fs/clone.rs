@@ -140,4 +140,43 @@ impl Zfs {
         self.inner.sb = os.close();
         Ok(freed)
     }
+
+    /// Claim one of this namespace's objects' shared blocks (K5 I3, the
+    /// `promote` data plane): every non-hole block of `obj` born at or before
+    /// `gate` has its birth moved to `txg` (the promote txg, never lowered),
+    /// marking it owned by this namespace's promoted head from `txg` on. Pure
+    /// bookkeeping — no data movement; the former origin (now a clone of this
+    /// head) reads the blocks unchanged. The claimed dnode record is
+    /// re-synced so the state is durable.
+    ///
+    /// Returns the number of blocks claimed.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn claim_object(&mut self, obj: u64, txg: Txg, gate: Txg) -> OxideResult<usize> {
+        let c = &self.inner;
+        let mut os = open_os(c, txg)?;
+        let claimed = os.claim_object(obj, txg, gate, &c.shared.arc, c.shared.exec.as_ref())?;
+        self.inner.sb = os.close();
+        Ok(claimed)
+    }
+
+    /// The birth txg and first DVA offset of object `obj`'s level-0 block
+    /// `blkid` (a read-only COW / claim bookkeeping probe — the green-bar
+    /// verification of a shared block's ownership and address). A hole (or
+    /// beyond-extent) block reports `(0, 0)`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a read failure.
+    pub fn block_probe(&self, obj: u64, blkid: u64, txg: Txg) -> OxideResult<(u64, u64)> {
+        let c = &self.inner;
+        let mut os = open_os(c, txg)?;
+        let probe = os.probe_block(obj, blkid, &c.shared.arc, txg, c.shared.exec.as_ref())?;
+        let _sb = os.close();
+        Ok(probe)
+    }
 }

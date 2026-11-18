@@ -292,6 +292,103 @@ fn block_claim_transfers_ownership() {
 }
 
 #[test]
+fn claim_shared_blocks_claims_the_shared_not_the_unique() {
+    let origin = Dnode::new(OS, OBJ, 4096);
+    origin
+        .allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+        .unwrap();
+    let (mut sb, arc, rec) = pool();
+    write_n_blocks(&origin, 2, &mut sb, &arc, &rec).unwrap();
+    // Both blocks are born at TXG — shared with a snapshot taken at TXG.
+    let shared0 = origin.block(0, 0).unwrap();
+    let shared1 = origin.block(0, 1).unwrap();
+    assert_eq!(shared0.birth_word[1], TXG.0.max(1));
+    assert_eq!(shared1.birth_word[1], TXG.0.max(1));
+
+    let clone = Dnode::new(OS, OBJ + 100, 4096);
+    clone.sync_clone(&origin).unwrap();
+    // The clone's blocks share the origin's (same DVA, same birth).
+    assert_eq!(
+        clone.block(0, 0).unwrap().blk_dva[0].offset,
+        shared0.blk_dva[0].offset
+    );
+    assert_eq!(
+        clone.block(0, 1).unwrap().blk_dva[0].offset,
+        shared1.blk_dva[0].offset
+    );
+
+    // The clone COWs block 1 at TXG2 (after the snapshot) — now unique.
+    let data_b: Vec<u8> = (0..DBLKSZ as u32)
+        .map(|b| (b.wrapping_mul(211) & 0xFF) as u8)
+        .collect();
+    clone
+        .block_remapped(0, 1, &mut sb, &arc, TXG2, &rec)
+        .unwrap();
+    clone
+        .sync_block(0, 1, &data_b, &mut sb, &arc, TXG2, &rec)
+        .unwrap();
+    let unique = clone.block(0, 1).unwrap();
+    assert_eq!(unique.birth_word[1], TXG2.0.max(1));
+    assert_ne!(unique.blk_dva[0].offset, shared1.blk_dva[0].offset);
+
+    // Promote (claim at TXG3, the gate TXG): only the shared block (birth
+    // ≤ gate) is claimed — its birth advances, its DVA is untouched.
+    let claimed = clone.claim_shared_blocks(Txg::from_u64(3), TXG);
+    assert_eq!(claimed, 1, "only the shared block is claimed");
+    assert_eq!(
+        clone.block(0, 0).unwrap().birth_word[1],
+        3,
+        "the shared block's birth advanced to the promote txg"
+    );
+    assert_eq!(
+        clone.block(0, 0).unwrap().blk_dva[0].offset,
+        shared0.blk_dva[0].offset,
+        "no data movement (the DVA is unchanged)"
+    );
+    assert_eq!(
+        clone.block(0, 1).unwrap().birth_word[1],
+        TXG2.0.max(1),
+        "the unique block's birth is untouched"
+    );
+    assert_eq!(
+        clone.block(0, 1).unwrap().blk_dva[0].offset,
+        unique.blk_dva[0].offset,
+        "the unique block is untouched"
+    );
+    assert!(clone.is_clone(), "the CLONE flag is set");
+
+    // The former origin (now a clone of the promoted head) reads the shared
+    // block unchanged.
+    let want: Vec<u8> = (0..DBLKSZ as u32).map(|b| (b & 0xFF) as u8).collect();
+    assert_eq!(
+        arc.read(
+            origin.bookmark(0, 0),
+            &origin.block(0, 0).unwrap(),
+            TXG,
+            &rec
+        )
+        .unwrap(),
+        want,
+        "the shared block's contents are untouched by the claim"
+    );
+
+    // A dnode with no shared block claims nothing and stays un-dirtied.
+    let lone = Dnode::new(OS, OBJ + 200, 4096);
+    lone.allocate(TXG2, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+        .unwrap();
+    lone.alloc_block(0, 0).unwrap();
+    let data_c = vec![0u8; DBLKSZ as usize];
+    lone.sync_block(0, 0, &data_c, &mut sb, &arc, TXG2, &rec)
+        .unwrap();
+    assert_eq!(
+        lone.claim_shared_blocks(Txg::from_u64(3), TXG),
+        0,
+        "no block born ≤ gate → nothing claimed"
+    );
+    assert!(!lone.is_clone(), "nothing claimed → no CLONE flag");
+}
+
+#[test]
 fn free_object_keeps_shared_blocks_and_reclaims_unique() {
     let origin = Dnode::new(OS, OBJ, 4096);
     origin

@@ -1165,9 +1165,14 @@ impl Pool {
         // (`{origin_head}@{tag}` → `{clone_full}@{tag}`) so its descriptor
         // can be moved to the new name (the destroy cleanup finds a
         // snapshot's descriptor by the record's current name).
-        let rename = {
+        // K5 I3: also capture the clone's own descriptor (the CM objects, the
+        // holder, the gate) so the promote can claim the clone's shared
+        // blocks from the (now-cloned) origin — the data-plane half.
+        let (rename, claim) = {
+            let root = self.root();
             let full = self.pool.resolve_name(name)?;
-            if !full.contains('@') {
+            let is_head = !full.contains('@');
+            let rename = if is_head {
                 let d = self
                     .pool
                     .dataset_by_name(&full)
@@ -1181,7 +1186,22 @@ impl Pool {
                 }
             } else {
                 None
-            }
+            };
+            // The clone's descriptor (the CM objects + holder + gate),
+            // captured before `promote_dataset` (which renames the snapshot
+            // record). A non-clone head, a create-only head (no vdev file),
+            // or a registry-only clone (no descriptor) yields no claim — a
+            // missing / unreadable descriptor is a best-effort skip, not a
+            // promote failure (the record is the source of truth).
+            let claim = if is_head {
+                let path = zpl_vdev_path(root, &full);
+                read_sidecar(&path).ok().flatten().and_then(|sc| {
+                    (sc.kind == SidecarKind::Clone).then_some((sc.origin_head, sc.gate, sc.map))
+                })
+            } else {
+                None
+            };
+            (rename, claim)
         };
         self.pool.promote_dataset(name, txg)?;
         if let Some((old_snap, new_snap)) = rename {
@@ -1199,7 +1219,37 @@ impl Pool {
                 }
             }
         }
+        // K5 I3: claim the clone's shared blocks (the CM objects) on the
+        // holder — the data-plane half. The shared blocks' births advance to
+        // `txg` (the promote txg), marking them owned by the promoted head;
+        // the former origin (now a clone of the promoted head) reads them
+        // unchanged. No data movement. Best-effort, consistent with I2: the
+        // record is the source of truth (already promoted), so a claim
+        // failure is a warning, not an un-promote.
+        if let Some((holder, gate, map)) = claim {
+            self.claim_sidecar_objects(&holder, &map, Txg::from_u64(gate), txg);
+        }
         Ok(())
+    }
+
+    /// Claim a descriptor's data objects' shared blocks on its holder (K5 I3,
+    /// the `promote` data plane) — best-effort (a missing holder file, a mount
+    /// failure, and a per-object error are all tolerated): the record is
+    /// already promoted (the source of truth), so a claim failure must not be
+    /// reported as a promote failure.
+    fn claim_sidecar_objects(&self, holder: &str, map: &[(u64, u64)], gate: Txg, txg: Txg) {
+        let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
+        if !zpl_vdev_path(root, holder).is_file() {
+            return;
+        }
+        let Ok(mut zfs) = zpl_mount(root, holder, txg) else {
+            eprintln!("ofs: warning: promote claim: could not mount holder {holder}");
+            return;
+        };
+        for &(_, obj) in map {
+            let _ = zfs.claim_object(obj, txg, gate);
+        }
+        let _sb = zfs.close();
     }
 
     // -- user holds (C `zfs hold` / `zfs release`) ------------------------

@@ -172,6 +172,118 @@ pub(super) fn snapshot_clone_promote_roundtrip() {
     assert!(pool.dataset("tank/cl1@s1").is_none());
 }
 
+/// K5 I3: promote claims the clone's shared blocks — the data-plane half.
+/// The clone's CM objects' shared blocks (born ≤ the snapshot gate) advance
+/// their birth to the promote txg (ownership), with **no data movement**
+/// (the DVA is unchanged); the old head (now a clone) and the promoted head
+/// both read the shared bytes unchanged.
+#[test]
+pub(super) fn promote_claims_the_clones_shared_blocks() {
+    let root = temp_root("eng_k5_i3_claim");
+    let root = root.path();
+
+    // Head + data (the shared block is the file's block 0).
+    {
+        let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+        pool.create_dataset("data", TXG).expect("create data");
+    }
+    let file_zoid: u64;
+    {
+        let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("zpl format");
+        let f = zfs
+            .create(ZFS_ROOT_OBJECT, b"hello", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create file");
+        file_zoid = f;
+        zfs.write(f, 0, b"origin-data", TXG, FIXED_NOW)
+            .expect("write");
+    }
+
+    // Snapshot + clone (the clone's CM object shares the file's block 0).
+    let mut pool = Pool::open(root, "tank", TXG).expect("open");
+    pool.snapshot("data", "s1", TXG).expect("snapshot");
+    pool.clone("tank/data@s1", "cl1", TXG).expect("clone");
+
+    // The clone's CM object for the file (from its descriptor).
+    let sc = read_sidecar(&zpl_vdev_path(root, "tank/cl1"))
+        .expect("read clone descriptor")
+        .expect("a descriptor");
+    let cm_obj = sc
+        .map
+        .iter()
+        .find(|&&(z, _)| z == file_zoid)
+        .map(|&(_, o)| o)
+        .expect("the file's CM object");
+
+    // The shared block, before the promote: a real DVA, born ≤ the gate.
+    let (birth_before, dva_before) = {
+        let zfs = zpl_mount(root, "tank/data", TXG).expect("mount holder");
+        let p = zfs.block_probe(cm_obj, 0, TXG).expect("probe");
+        let _sb = zfs.close();
+        p
+    };
+    assert!(dva_before != 0, "the file's block is allocated");
+    assert!(
+        birth_before <= sc.gate,
+        "the block is shared (birth ≤ the snapshot gate)"
+    );
+
+    // Promote at a later txg: the claim advances the shared block's birth to
+    // the promote txg, with no data movement.
+    let promote_txg = Txg::from_u64(100);
+    pool.promote("cl1", promote_txg).expect("promote");
+
+    let (birth_after, dva_after) = {
+        let zfs = zpl_mount(root, "tank/data", TXG).expect("mount holder");
+        let p = zfs.block_probe(cm_obj, 0, TXG).expect("probe");
+        let _sb = zfs.close();
+        p
+    };
+    assert_eq!(
+        dva_after, dva_before,
+        "no data movement — the DVA is unchanged"
+    );
+    assert_eq!(
+        birth_after,
+        promote_txg.to_u64(),
+        "the shared block's birth advanced to the promote txg"
+    );
+
+    // The old head (now a clone) and the promoted head both read the shared
+    // bytes unchanged.
+    {
+        let zo = zpl_mount(root, "tank/data", TXG).expect("mount old head");
+        let fo = zo
+            .lookup(ZFS_ROOT_OBJECT, b"hello", TXG)
+            .expect("old head file");
+        let got = zo.read(fo, 0, 4096, TXG).expect("read old head");
+        assert_eq!(&got[..11], b"origin-data");
+    }
+    {
+        let zc = zpl_mount(root, "tank/cl1", TXG).expect("mount promoted head");
+        let fc = zc
+            .lookup(ZFS_ROOT_OBJECT, b"hello", TXG)
+            .expect("promoted head file");
+        let got = zc.read(fc, 0, 4096, TXG).expect("read promoted head");
+        assert_eq!(&got[..11], b"origin-data");
+    }
+
+    // Durability: the claim (the advanced birth, the same DVA) survives a
+    // reopen.
+    {
+        let pool = Pool::open(root, "tank", TXG).expect("reopen");
+        let zfs = zpl_mount(root, "tank/data", TXG).expect("mount holder");
+        let (birth_reopen, dva_reopen) = zfs.block_probe(cm_obj, 0, TXG).expect("probe");
+        let _sb = zfs.close();
+        assert_eq!(dva_reopen, dva_before, "the DVA is durable");
+        assert_eq!(
+            birth_reopen,
+            promote_txg.to_u64(),
+            "the advanced birth is durable"
+        );
+        drop(pool);
+    }
+}
+
 /// K5 I0-A wiring pin: the snapshot's `ds_creation_txg` is the head's own
 /// txg slot (the COW birth gate's source of truth, `14.17` §2 G0) — consumed
 /// from the head's zfsfs counter (which advances past it and persists

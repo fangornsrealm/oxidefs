@@ -773,6 +773,99 @@ impl Objset {
         Ok(freed_bytes)
     }
 
+    /// Claim object `objid`'s shared blocks (K5 I3, C `dnode_block_claim`'s
+    /// promote path): every non-hole block born at or before `snap_txg` (the
+    /// gate) has its birth moved to `txg` (the promote txg, never lowered),
+    /// marking it owned by this objset's promoted head from `txg` on. Pure
+    /// bookkeeping — the block contents and address are untouched (no data
+    /// movement); the former origin (now a clone of this head) reads them
+    /// unchanged. The claimed dnode record (the advanced birth words + the
+    /// `CLONE` flag) is re-synced so the state is durable.
+    ///
+    /// Returns the number of blocks claimed (zero when the object carries no
+    /// shared block — the record is not re-synced in that case).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn claim_object(
+        &mut self,
+        objid: u64,
+        txg: Txg,
+        snap_txg: Txg,
+        arc: &ArcCache,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<usize> {
+        // Ensure the dnode is in memory (load it if the object is durable but
+        // not yet held).
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        let claimed = dn.claim_shared_blocks(txg, snap_txg);
+        // Durable: the claimed dnode record (the advanced birth words + the
+        // `CLONE` flag) is re-synced (C `dnode_sync` of the claim). The
+        // advanced births live in the in-memory block map — `dnode_sync`
+        // copies them into the on-disk tail (bptree → `dn_phys`) before the
+        // record is committed (the C `dnode_sync`-then-record-write order the
+        // `write` / `free_range` paths use). The sync rewrites no interior
+        // block (the claim allocates none): pure bookkeeping, no data movement.
+        if claimed > 0 {
+            let empty: BTreeSet<(u64, u64)> = BTreeSet::new();
+            dn.dnode_sync(&empty, &mut self.sb, arc, txg, executor)?;
+            self.commit_dnode(objid, txg, arc, executor)?;
+        }
+        Ok(claimed)
+    }
+
+    /// Probe object `objid`'s level-0 block `blkid` (a read-only COW / claim
+    /// bookkeeping read): its logical birth txg and first DVA offset. A hole
+    /// (or beyond-extent) block reports `(0, 0)`. The dnode is loaded on
+    /// demand (a durable object not yet in the registry).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no such object;
+    /// - the mapped ZIO error on a read failure.
+    pub fn probe_block(
+        &mut self,
+        objid: u64,
+        blkid: u64,
+        arc: &ArcCache,
+        txg: Txg,
+        executor: &impl ZioExecutor,
+    ) -> OxideResult<(u64, u64)> {
+        if !self.dnodes.contains_key(&objid) {
+            let offset = self
+                .record()
+                .objects
+                .get(&objid)
+                .copied()
+                .ok_or(Error::NotFound)?;
+            self.load_dnode(objid, offset, arc, txg, executor)?;
+        }
+        let dn = self
+            .dnodes
+            .get(&objid)
+            .expect("object present in the registry")
+            .clone();
+        match dn.block(0, blkid) {
+            Some(bp) if !bp.is_hole() => Ok((bp.birth_word[1], bp.blk_dva[0].offset)),
+            _ => Ok((0, 0)),
+        }
+    }
+
     /// Free the range `[off, off + len)` of object `objid` (C `dmu_free_long_range`),
     /// durable: the freed blocks are released to the pool and the dnode record +
     /// superblock re-written in the crash-consistent order. A range that covers

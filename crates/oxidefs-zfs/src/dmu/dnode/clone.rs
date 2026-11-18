@@ -150,6 +150,40 @@ impl Dnode {
         Ok(())
     }
 
+    /// Claim this dnode's shared blocks in one pass (K5 I3, the `promote`
+    /// data-plane half — the bulk of [`Self::block_claim`]): for every
+    /// non-hole block born at or before `gate`, move the block's logical birth
+    /// to `txg` (the promote txg, never lowering an already-later birth) and
+    /// set [`dnode_flags::CLONE`] — the blocks are owned by this dnode's head
+    /// from `txg` on, and the former origin (now a clone of this head) reads
+    /// them unchanged. Pure bookkeeping: the block contents and address are
+    /// untouched (no data movement). Blocks born after `gate` are already
+    /// unique to this dnode and are left alone.
+    ///
+    /// Returns the number of blocks claimed (a dnode with no shared blocks
+    /// claims nothing and is left un-dirtied).
+    #[must_use]
+    pub fn claim_shared_blocks(&self, txg: Txg, gate: Txg) -> usize {
+        let mut inner = self.inner.lock();
+        let slots: Vec<(u64, u64, BlkPtr)> =
+            inner.bptree.iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        let mut claimed = 0usize;
+        for (level, blkid, bp) in slots {
+            if bp.is_hole() || bp.birth_word[1] > gate.0 {
+                continue; // unallocated, or already unique to this dnode
+            }
+            let mut bp = bp;
+            bp.birth_word[1] = bp.birth_word[1].max(txg.0.max(1));
+            inner.bptree.set(level, blkid, bp);
+            claimed += 1;
+        }
+        if claimed > 0 {
+            inner.phys.dn_flags |= dnode_flags::CLONE;
+            inner.dirty = true;
+        }
+        claimed
+    }
+
     /// Birth-gated free of one block (C `dnode_block_kill`): free the block
     /// only if it is not shared — i.e. its birth txg is strictly after
     /// `snap_txg` (the last snapshot before the destroyed one;
