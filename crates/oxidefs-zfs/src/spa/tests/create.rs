@@ -194,10 +194,13 @@ pub(super) fn create_mirror_pool_and_import() {
     );
 
     // Import from the same devices (same paths).
-    let imported = Spa::import(vec![
-        ("disk1".to_string(), d1, PSIZE),
-        ("disk2".to_string(), d2, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("disk1".to_string(), d1, PSIZE),
+            ("disk2".to_string(), d2, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.state, SpaState::Open);
     assert_eq!(imported.name, "mirror");
@@ -324,11 +327,14 @@ pub(super) fn create_raidz_import_round_trip() {
     // Import from the same devices: the parity must survive the label
     // round trip (C `vdev_raidz_init` reads `nparity` back) and the
     // allocator's data capacity must match the create-time value.
-    let imported = Spa::import(vec![
-        ("rleg0".to_string(), d0, PSIZE),
-        ("rleg1".to_string(), d1, PSIZE),
-        ("rleg2".to_string(), d2, PSIZE),
-    ], entropy())
+    let imported = Spa::import(
+        vec![
+            ("rleg0".to_string(), d0, PSIZE),
+            ("rleg1".to_string(), d1, PSIZE),
+            ("rleg2".to_string(), d2, PSIZE),
+        ],
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.state, SpaState::Open);
     assert_eq!(imported.name, name);

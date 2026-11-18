@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: sync + freeze.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn sync_retains_the_mos_rootbp() {
@@ -94,8 +94,11 @@ pub(super) fn two_syncs_under_one_import_take_distinct_txgs() {
     drop(spa);
 
     // One import, two create + sync rounds (no re-import between them).
-    let mut imported =
-        Spa::import(vec![("dualsync0".to_string(), dev.clone(), PSIZE)], entropy()).unwrap();
+    let mut imported = Spa::import(
+        vec![("dualsync0".to_string(), dev.clone(), PSIZE)],
+        entropy(),
+    )
+    .unwrap();
     imported.create_dataset("a", &FixedTime(T1)).unwrap();
     imported.sync(&FixedTime(T1)).unwrap();
     let first_txg = imported.uberblock.as_ref().unwrap().ub_txg;

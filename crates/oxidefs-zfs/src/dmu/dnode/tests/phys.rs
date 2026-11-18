@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The phys serialization tests.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 // -- the phys serialization --------------------------------------------
 
@@ -82,4 +82,3 @@ fn bonus_dnode_routes_blocks_through_interior() {
         .collect();
     assert_eq!(data, want);
 }
-

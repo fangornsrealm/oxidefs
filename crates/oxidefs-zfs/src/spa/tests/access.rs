@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: status + space accessors + GUID determinism.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn status_shape() {

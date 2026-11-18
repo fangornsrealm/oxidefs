@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Shareability tests.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 // -- shareability (audit §3) --------------------------------------------
 
@@ -19,4 +19,3 @@ fn dnode_and_its_handles_are_send_and_sync() {
     assert_send_sync::<crate::dmu::tx::Tx>();
     assert_send_sync::<crate::dmu::objset::Objset>();
 }
-

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: export + destroy.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn export_closes_and_blocks_ops() {
@@ -112,7 +112,10 @@ pub(super) fn export_marks_labels_exported_and_refuses_reexport() {
     spa.export(false, &FixedTime(T0)).unwrap();
     assert_eq!(spa.state, SpaState::Closed);
     // C `spa_lookup`: the namespace entry is gone → ENOENT surface.
-    assert!(matches!(spa.export(false, &FixedTime(T0)), Err(Error::NotPermitted)));
+    assert!(matches!(
+        spa.export(false, &FixedTime(T0)),
+        Err(Error::NotPermitted)
+    ));
 
     // The label now says EXPORTED; the txg was not advanced.
     let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
@@ -149,7 +152,9 @@ pub(super) fn export_import_round_trip_after_reopen() {
         vec![("rt".to_string(), dev, PSIZE)],
         None,
         Some("rt2"),
-        false, entropy())
+        false,
+        entropy(),
+    )
     .unwrap();
     assert_eq!(imported.dsl().name(), "rt");
 }

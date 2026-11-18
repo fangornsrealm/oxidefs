@@ -209,7 +209,9 @@ pub(super) fn clone_destroy_updates_origin_clone_bookkeeping_c_parity() {
         Some(ASHIFT),
         None,
         ms_array,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("the import (the reopen)");
     pool.restore_mos_offsets(l3x_root, TXG)
         .expect("restore the C-MOS offsets");
@@ -997,7 +999,9 @@ pub(super) fn a_to_b_write_path_frees_and_destroys_a_dataset() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -1081,7 +1085,9 @@ pub(super) fn a_to_b_write_path_frees_and_destroys_a_dataset() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("re-import after the free");
     pool2
         .restore_mos_offsets(new_root, TXG)
@@ -1155,7 +1161,9 @@ pub(super) fn a_to_b_write_path_frees_and_destroys_a_dataset() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("re-import after the destroy");
     pool3
         .restore_mos_offsets(root3, TXG)
@@ -1319,7 +1327,9 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -1484,7 +1494,9 @@ pub(super) fn c_origin_destroy_frees_the_deadlist_bpobj() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -1635,7 +1647,9 @@ pub(super) fn c_origin_destroy_frees_the_head_errlog() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -1800,7 +1814,9 @@ pub(super) fn clone_destroy_leaves_origin_live_file_readable() {
             Some(ASHIFT),
             None,
             Some(ms_array),
-            None, entropy())
+            None,
+            entropy(),
+        )
         .expect("reopen (fresh process)");
         p.restore_mos_offsets(root, TXG)
             .expect("restore the mos offsets");

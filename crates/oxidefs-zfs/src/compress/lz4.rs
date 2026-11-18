@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! lz4 codec (C `zfs_lz4_compress_buf` + the `lz4_flex` `no_std` crate, rule #10).
 
-use alloc::vec;
 use super::*;
+use alloc::vec;
 
 /// `ZIO_COMPRESS_LZ4_ON_VALUE` (`include/sys/zio.h`) — what compression "on"
 /// resolves to when the `lz4_compress` pool feature is active.

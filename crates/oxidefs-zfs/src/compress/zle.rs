@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! zle codec (pure-Rust port of `module/zfs/zle.c`, rule #10).
 
-use alloc::vec;
 use super::*;
+use alloc::vec;
 
 /// The ZLE threshold `n` (`ci_level` = 64 in the `zio_compress` table,
 /// `module/zfs/zio_compress.c`): a length byte `b` selects a literal run when

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Holds / refcount tests.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 // -- refcounts -------------------------------------------------------
 
@@ -31,4 +31,3 @@ fn double_rele_panics() {
     dn.rele();
     dn.rele();
 }
-

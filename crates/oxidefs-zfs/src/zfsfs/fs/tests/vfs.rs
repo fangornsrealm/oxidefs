@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: the VFS operation set (create / read / write / rename / link / projid).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn create_write_read_roundtrip() {

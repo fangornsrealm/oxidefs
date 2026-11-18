@@ -137,7 +137,6 @@ pub use oxidefs_core::feature::{
     feature_by_name, feature_uname, PoolFeature, POOL_FEATURES, POOL_FEATURE_ENABLED_TXG,
 };
 
-
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests {

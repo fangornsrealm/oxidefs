@@ -50,7 +50,9 @@ pub(super) fn reopen_then_create_twice_does_not_clobber_cmos() {
         Some(ASHIFT),
         None,
         ms_array,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("reopen the pool");
     assert_eq!(
         pool.dataset(child1_dsobj)
@@ -114,7 +116,9 @@ pub(super) fn close_and_open_roundtrip_preserves_state() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG, entropy())
+        TXG,
+        entropy(),
+    )
     .expect("open");
     assert_eq!(pool2.datasets().len(), 2);
     assert_eq!(pool2.used_space(), used_before);
@@ -145,7 +149,9 @@ pub(super) fn open_rejects_a_wrong_pool_name() {
         "other",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG, entropy()) {
+        TXG,
+        entropy(),
+    ) {
         Ok(_) => panic!("a wrong pool name must fail"),
         Err(e) => e,
     };
@@ -177,7 +183,9 @@ pub(super) fn inconsistent_dataset_is_swept_on_open() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG, entropy())
+        TXG,
+        entropy(),
+    )
     .expect("open");
     assert!(pool2.dataset_by_name("tank/broken").is_none());
     assert_eq!(pool2.used_space(), used_before - DSL_DATASET_SPACE);
@@ -223,7 +231,9 @@ pub(super) fn inconsistent_dataset_with_resume_state_is_kept_on_open() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG, entropy())
+        TXG,
+        entropy(),
+    )
     .expect("open");
     // The dataset survives the sweep, still inconsistent, still carrying
     // its resume state (the resumable-receive continuation point).
@@ -720,7 +730,9 @@ pub(super) fn open_from_c_root_roundtrips_the_datasets() {
         Some(ASHIFT),
         None,
         None,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     let names = pool
         .datasets
@@ -802,7 +814,9 @@ pub(super) fn import_replays_c_log_spacemaps() {
         Some(ASHIFT),
         None,
         base_ms_array,
-        Some(test_zaps().top_zap), entropy())
+        Some(test_zaps().top_zap),
+        entropy(),
+    )
     .expect("baseline import (no log state)");
     let base_g = base
         .sb()
@@ -826,7 +840,9 @@ pub(super) fn import_replays_c_log_spacemaps() {
         Some(ASHIFT),
         None,
         ms_array,
-        Some(test_zaps().top_zap), entropy())
+        Some(test_zaps().top_zap),
+        entropy(),
+    )
     .expect("import (log replayed)");
     let g = replay
         .sb()
@@ -876,7 +892,9 @@ pub(super) fn import_skips_logs_before_unflushed_txg() {
         Some(ASHIFT),
         None,
         ms_array,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("import (no unflushed array — all logs applied)");
     let base_g = base.sb().c_space.as_ref().expect("a space allocator");
     let base_alloc = base_g.alloc_space();
@@ -902,7 +920,9 @@ pub(super) fn import_skips_logs_before_unflushed_txg() {
         Some(ASHIFT),
         None,
         ms_array,
-        Some(test_zaps().top_zap), entropy())
+        Some(test_zaps().top_zap),
+        entropy(),
+    )
     .expect("import (unflushed array read)");
     let g = replay.sb().c_space.as_ref().expect("a space allocator");
     assert!(
@@ -947,7 +967,9 @@ pub(super) fn import_fails_when_unflushed_txg_has_no_log() {
         Some(ASHIFT),
         None,
         ms_array,
-        Some(test_zaps().top_zap), entropy());
+        Some(test_zaps().top_zap),
+        entropy(),
+    );
     assert!(
         matches!(res, Err(Error::Corrupt)),
         "an unflushed txg with no matching log fails the import (C ENOENT)"
@@ -1026,7 +1048,9 @@ pub(super) fn c_props_zap_loads_mountpoint_refquota_and_sources() {
         Some(ASHIFT),
         None,
         None,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
 
     let data_dsobj = pool2
@@ -1143,7 +1167,9 @@ pub(super) fn gate_refuses_an_unmodeled_active_feature() {
         Some(ASHIFT),
         None,
         None,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root (the import itself is fine)");
 
     // Every mutating verb refuses with the C "not supported" class ...
@@ -1220,7 +1246,9 @@ pub(super) fn gate_refuses_a_deduped_dataset() {
         Some(ASHIFT),
         None,
         None,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root (the import itself is fine)");
 
     // OX's free path cannot model dedup blocks — every mutating verb
@@ -1264,7 +1292,9 @@ pub(super) fn gate_allows_the_modeled_fresh_pool() {
         Some(ASHIFT),
         None,
         ms_array,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     pool2
         .restore_mos_offsets(root, TXG)
@@ -1323,7 +1353,9 @@ pub(super) fn a_to_b_import_opens_a_dataset_objset_readonly() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the mos offsets");
@@ -1638,7 +1670,9 @@ pub(super) fn open_from_c_root_rejects_a_hole_root() {
         Some(ASHIFT),
         None,
         None,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .err()
     .expect("a hole root must fail");
     assert_eq!(err, Error::PoolNotFound);

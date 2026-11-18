@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: send / receive (full + resumable streams).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 pub(super) const SEND_FD: u64 = 7;
 

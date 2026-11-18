@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: `fsync` kill-9 remount (D04 single-leg / mirror leg death).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 /// An in-memory block device — a single mirror leg (the `spa` tests'
 /// `MemDev` pattern, shared through the kernel `Arc` so we can inspect

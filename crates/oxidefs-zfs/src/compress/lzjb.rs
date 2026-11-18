@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! lzjb codec (pure-Rust port of `module/zfs/lzjb.c`, rule #10).
 
-use alloc::vec;
 use super::*;
+use alloc::vec;
 
 /// `MATCH_BITS` (`module/zfs/lzjb.c`): bits of the offset held in the match
 /// token.

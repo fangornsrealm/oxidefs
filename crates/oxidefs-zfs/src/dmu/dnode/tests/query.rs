@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Query tests.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 // -- queries -----------------------------------------------------------
 
@@ -44,4 +44,3 @@ fn try_claim_semantics() {
         .unwrap();
     assert!(dn.try_claim(DBLKSZ)); // fits in the used space
 }
-

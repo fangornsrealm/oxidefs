@@ -24,7 +24,11 @@ pub fn read_superblock(executor: &impl ZioExecutor, txg: Txg) -> OxideResult<Dmu
 }
 
 /// Serialize + write the pool superblock (durable).
-pub(super) fn write_superblock(sb: &DmuSuperblock, txg: Txg, executor: &impl ZioExecutor) -> OxideResult<()> {
+pub(super) fn write_superblock(
+    sb: &DmuSuperblock,
+    txg: Txg,
+    executor: &impl ZioExecutor,
+) -> OxideResult<()> {
     let bytes = sb.serialize();
     let z = zio_write_phys(
         txg,

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Allocation / attribute tests.
 
-use super::*;
 use super::common::*;
+use super::*;
 
 // -- allocation / attributes -----------------------------------------
 
@@ -144,4 +144,3 @@ fn reallocate_requires_allocated_and_empty() {
         Err(Error::NotSupported)
     );
 }
-

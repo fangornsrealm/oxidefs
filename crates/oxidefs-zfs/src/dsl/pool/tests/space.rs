@@ -293,7 +293,9 @@ pub(super) fn dataset_reservation_survives_a_reopen() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG, entropy())
+        TXG,
+        entropy(),
+    )
     .expect("open");
     let ds2 = pool2
         .dataset_by_name("tank/data2")
@@ -599,7 +601,9 @@ pub(super) fn reservation_rollup_survives_a_reopen() {
         "tank",
         arc(),
         DslExecutor::new(MockExecutor::with_memory(mem)),
-        TXG, entropy())
+        TXG,
+        entropy(),
+    )
     .expect("open");
     // The rollup is a dir-record fact (`dd_used_bytes` + the
     // `DD_USED_CHILD_RSRV` breakdown class), so it survives the
@@ -665,7 +669,9 @@ pub(super) fn destroy_free_sync_keeps_space_maps_c_replayable() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root");
     pool2
         .restore_mos_offsets(root, TXG)
@@ -730,7 +736,9 @@ pub(super) fn destroy_free_sync_keeps_space_maps_c_replayable() {
         Some(ASHIFT),
         None,
         Some(ms_array),
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("open_from_c_root (the C re-import survives the OX free+sync)");
 
     let post = snap(&pool3.sb, &pool3.arc, &pool3.exec);

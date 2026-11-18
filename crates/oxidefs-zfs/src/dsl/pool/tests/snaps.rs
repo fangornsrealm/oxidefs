@@ -450,7 +450,9 @@ pub(super) fn new_layout_snapshot_chain_survives_reopen() {
         Some(ASHIFT),
         None,
         ms_array,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("reopen");
 
     // The chain survived the reopen (the bonus, not a dead block 0, is
@@ -519,7 +521,9 @@ pub(super) fn new_layout_snapshot_survives_reopen() {
         Some(ASHIFT),
         None,
         ms_array,
-        None, entropy())
+        None,
+        entropy(),
+    )
     .expect("reopen the pool");
     pool.restore_mos_offsets(root, TXG)
         .expect("restore the C-MOS offsets");

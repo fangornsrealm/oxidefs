@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! lzjb tests.
 
-use super::*;
 use super::common::hex;
+use super::*;
 
 #[test]
 fn lzjb_roundtrip_repetitive() {
@@ -115,8 +115,10 @@ fn lzjb_matches_c_oracle() {
         }
     }
 
-    let text = core::str::from_utf8(include_bytes!("../../../../../tests/oracle/golden/lzjb.txt"))
-        .expect("lzjb golden is UTF-8");
+    let text = core::str::from_utf8(include_bytes!(
+        "../../../../../tests/oracle/golden/lzjb.txt"
+    ))
+    .expect("lzjb golden is UTF-8");
     let mut vectors = 0;
     for line in text.lines() {
         if line.is_empty() {

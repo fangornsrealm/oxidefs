@@ -203,7 +203,12 @@ impl Zfs {
     /// Write `rec` to block `owner` of the quota table (allocating the table
     /// object from the zoid sequence on first use), then persist the header
     /// and superblock.
-    pub(super) fn write_quota_record(&mut self, owner: u64, rec: &QuotaRecord, txg: Txg) -> OxideResult<()> {
+    pub(super) fn write_quota_record(
+        &mut self,
+        owner: u64,
+        rec: &QuotaRecord,
+        txg: Txg,
+    ) -> OxideResult<()> {
         let c = &mut self.inner;
         if c.header.quota_obj == 0 {
             if c.sb.free_space() < c.blocksize {
@@ -245,7 +250,12 @@ impl Zfs {
 
     /// Read the user or group object quota `objquota` for `owner` (`0` if the
     /// table is absent or `owner` has no entry).
-    pub(super) fn get_owner_objquota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<u64> {
+    pub(super) fn get_owner_objquota(
+        &self,
+        is_user: bool,
+        owner: u64,
+        txg: Txg,
+    ) -> OxideResult<u64> {
         let rec = self.read_quota_record(owner, txg)?;
         Ok(if is_user {
             rec.user_objquota
@@ -259,7 +269,12 @@ impl Zfs {
     /// chunk — the mutation that *crosses* the quota is allowed, the next
     /// one is rejected. `limit == 0` (no quota) is never over.
     #[allow(dead_code)]
-    pub(super) fn owner_over_quota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<bool> {
+    pub(super) fn owner_over_quota(
+        &self,
+        is_user: bool,
+        owner: u64,
+        txg: Txg,
+    ) -> OxideResult<bool> {
         let limit = self.get_owner_limit(is_user, owner, txg)?;
         if limit == 0 {
             return Ok(false);
@@ -271,7 +286,12 @@ impl Zfs {
     /// already reached the object quota? `objquota == 0` (no quota) is never
     /// over.
     #[allow(dead_code)]
-    pub(super) fn owner_over_objquota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<bool> {
+    pub(super) fn owner_over_objquota(
+        &self,
+        is_user: bool,
+        owner: u64,
+        txg: Txg,
+    ) -> OxideResult<bool> {
         let objquota = self.get_owner_objquota(is_user, owner, txg)?;
         if objquota == 0 {
             return Ok(false);
@@ -283,7 +303,12 @@ impl Zfs {
     /// quota or its object quota? (Used on the ownership-change path, where
     /// C checks both.)
     #[allow(dead_code)]
-    pub(super) fn owner_over_any_quota(&self, is_user: bool, owner: u64, txg: Txg) -> OxideResult<bool> {
+    pub(super) fn owner_over_any_quota(
+        &self,
+        is_user: bool,
+        owner: u64,
+        txg: Txg,
+    ) -> OxideResult<bool> {
         Ok(self.owner_over_quota(is_user, owner, txg)?
             || self.owner_over_objquota(is_user, owner, txg)?)
     }
@@ -335,7 +360,12 @@ impl Zfs {
     /// the saturating sum of the live znodes' logical sizes owned by `owner`
     /// (C `zfs userspace`'s "used" column) and the count of those live znodes
     /// (C `zfs userspace`'s "objused" column).
-    pub(super) fn owner_usage(&self, owner: u64, by_uid: bool, txg: Txg) -> OxideResult<(u64, u64)> {
+    pub(super) fn owner_usage(
+        &self,
+        owner: u64,
+        by_uid: bool,
+        txg: Txg,
+    ) -> OxideResult<(u64, u64)> {
         let c = &self.inner;
         let first = ZFS_FIRST_ZOID;
         let last = c.header.next_zoid;

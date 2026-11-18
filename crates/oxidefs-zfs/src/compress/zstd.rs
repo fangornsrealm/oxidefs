@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! zstd codec (the `oxidefs-zstd` crate behind the opt-in `zstd` feature, rule #10).
 
-use alloc::vec;
 use super::*;
+use alloc::vec;
 
 /// `ZIO_COMPRESS_ZSTD_ON_VALUE` (`include/sys/zio.h`) — what compression "on"
 /// resolves to when the `zstd_compress` pool feature is active.

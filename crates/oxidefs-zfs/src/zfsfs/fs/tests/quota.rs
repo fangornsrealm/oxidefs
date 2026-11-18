@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests: quotas (user / group / objquota / dataset + the C-parity gates).
 
-use super::*;
 use super::common::*;
+use super::*;
 
 #[test]
 pub(super) fn set_get_user_quota_roundtrip() {
