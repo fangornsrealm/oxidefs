@@ -499,6 +499,142 @@ pub const SA_ZPL_PROJID: SaAttrReg = SaAttrReg {
 };
 
 // ─────────────────────────────────────────────────────────────────────
+// The C ZPL registry + layout (the spine-#3 I1 write table, C `zfs_sa.c`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// The C ZPL attribute registration table (C `zfs_attr_table`,
+/// `module/zfs/zfs_sa.c`), in attr-number order 0..21: the 16 legacy ZPL attrs
+/// (`sa.c:184`, the 264-byte `znode_phys_t` bonus) + the 6 dynamic ZPL attrs C
+/// adds (DACL count / symlink / scan-stamp / DACL ACEs / dxattr / projid).
+///
+/// The names are C's **exact** registry keys (uppercase `ZPL_*`), and every
+/// `(length, bswap)` pair is byte-identical to the I0 golden's SA
+/// attr-registration ZAP (`tests/parity/golden/i0_golden_data.dddd.txt`, obj
+/// 35) — so [`crate::sa::core::SaOs::create_zpl`]'s write of this table
+/// byte-compares against the golden. (The legacy [`SA_LEGACY_ATTRS`] matches
+/// 0..15 in length / bswap / order but uses lowercase names and only 16
+/// entries — it is the read-path baseline, not the ZPL write table.)
+pub const SA_ZPL_ATTRS: [SaAttrReg; 22] = [
+    SaAttrReg {
+        name: "ZPL_ATIME",
+        length: 16,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_MTIME",
+        length: 16,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_CTIME",
+        length: 16,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_CRTIME",
+        length: 16,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_GEN",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_MODE",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_SIZE",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_PARENT",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_LINKS",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_XATTR",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_RDEV",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_FLAGS",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_UID",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_GID",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_PAD",
+        length: 32,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_ZNODE_ACL",
+        length: 88,
+        bswap: SaBswapType::SaUint8Array,
+    },
+    SaAttrReg {
+        name: "ZPL_DACL_COUNT",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+    SaAttrReg {
+        name: "ZPL_SYMLINK",
+        length: 0,
+        bswap: SaBswapType::SaUint8Array,
+    },
+    SaAttrReg {
+        name: "ZPL_SCANSTAMP",
+        length: 32,
+        bswap: SaBswapType::SaUint8Array,
+    },
+    SaAttrReg {
+        name: "ZPL_DACL_ACES",
+        length: 0,
+        bswap: SaBswapType::SaAcl,
+    },
+    SaAttrReg {
+        name: "ZPL_DXATTR",
+        length: 0,
+        bswap: SaBswapType::SaUint8Array,
+    },
+    SaAttrReg {
+        name: "ZPL_PROJID",
+        length: 8,
+        bswap: SaBswapType::SaUint64Array,
+    },
+];
+
+/// The C ZPL layout (C `zfs_sa_layout`, `module/zfs/zfs_sa.c`) — the 15 modern
+/// ZPL attrs the ZPL znode bonus carries, in C's exact (unsorted) order. This
+/// is layout **2** on disk (C's layout 1 is the dummy empty layout, and 0 is
+/// `SA_NO_LAYOUT`); its value byte-compares to the I0 golden's SA
+/// attr-layouts ZAP entry `2 = [5 6 4 12 13 7 11 0 1 2 3 8 21 16 19]` (obj 36).
+pub const SA_ZPL_LAYOUT: [u16; 15] = [5, 6, 4, 12, 13, 7, 11, 0, 1, 2, 3, 8, 21, 16, 19];
+
+// ─────────────────────────────────────────────────────────────────────
 // The in-memory layout hash (C `sa_layout_info_hash`, sa.c:287-296)
 // ─────────────────────────────────────────────────────────────────────
 

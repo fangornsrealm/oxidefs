@@ -55,7 +55,8 @@ use super::abi::{
     p2roundup, sa_bswap_data, sa_bswap_hdr, sa_hdr_magic, sa_hdr_size_bytes, sa_hdrsize_for_var,
     sa_layout_info_hash, sa_layout_num, sa_length, sa_lot_parse, sa_lot_serialize, sa_set_hdr,
     sa_set_length, SaAttrReg, SaBswapType, SA_HDR_FIXED_SIZE, SA_LEGACY_ATTRS,
-    SA_LEGACY_ZPL_LAYOUT, SA_MAGIC, SA_SPILL_MAX, SA_SPILL_MIN, SA_SPILL_SLOT,
+    SA_LEGACY_ZPL_LAYOUT, SA_MAGIC, SA_SPILL_MAX, SA_SPILL_MIN, SA_SPILL_SLOT, SA_ZPL_ATTRS,
+    SA_ZPL_LAYOUT,
 };
 
 /// The master ZAP's `SA_REGISTRY` key (C `SA_ATTR_REGISTRATION`).
@@ -318,17 +319,30 @@ impl SaOs {
         let layout_obj = os.next_object();
         let sb = os.close();
         // Step 2: create the master ZAP + link the registry / layout ZAPs.
-        let mut master = Zap::create_claim(
-            sb, self.os_id, master_obj, 1, // salt (non-zero)
+        let mut master = Zap::create_claim_typed(
+            sb,
+            self.os_id,
+            master_obj,
+            1, // salt (non-zero)
             0, // normflags
             0, // flags
+            ot::SA_MASTER_NODE,
             io,
         )?;
         master.update(SA_REGISTRY, reg_obj, io)?;
         master.update(SA_LAYOUTS, layout_obj, io)?;
         let sb = master.close();
         // Step 3: create the registry ZAP + register the attrs.
-        let mut registry = Zap::create_claim(sb, self.os_id, reg_obj, 1, 0, 0, io)?;
+        let mut registry = Zap::create_claim_typed(
+            sb,
+            self.os_id,
+            reg_obj,
+            1,
+            0,
+            0,
+            ot::SA_ATTR_REGISTRATION,
+            io,
+        )?;
         for reg in reg_attrs {
             if self.attr_table.iter().any(|e| e.name == reg.name) {
                 continue;
@@ -352,7 +366,8 @@ impl SaOs {
         // Step 4: create the layout ZAP + persist the ZPL layout (layout 1,
         // the dummy, is in-memory only — a zero-attr value is below the ZAP
         // byte-value shape minimum).
-        let mut layouts = Zap::create_claim(sb, self.os_id, layout_obj, 1, 0, 0, io)?;
+        let mut layouts =
+            Zap::create_claim_typed(sb, self.os_id, layout_obj, 1, 0, 0, ot::SA_ATTR_LAYOUTS, io)?;
         layouts.update_bytes(b"0", &sa_lot_serialize(&SA_LEGACY_ZPL_LAYOUT), io)?;
         let sb = layouts.close();
         // Restore.
@@ -360,6 +375,122 @@ impl SaOs {
         self.master_obj = master_obj;
         self.reg_obj = reg_obj;
         self.layout_obj = layout_obj;
+        self.state_loaded = true;
+        Ok(())
+    }
+
+    /// Create the C ZPL SA state (spine #3 I1, C `sa_os_create` + the ZPL
+    /// `sa_setup`, `module/zfs/zfs_sa.c`): the master / registry / layout
+    /// ZAPs with the C dnode types, the full 22-attribute uppercase `ZPL_*`
+    /// registry, and the 15-attribute ZPL layout persisted as layout **2** —
+    /// byte-identical to the I0 golden's SA objects (`tests/parity/golden/
+    /// i0_golden_data.dddd.txt`, objs 32 / 35 / 36).
+    ///
+    /// A separate path from the generic [`Self::create`] (the arbitrary-attr
+    /// baseline the `sa` unit suite pins: the 16 lowercase legacy + caller
+    /// attrs, the legacy layout at number 0): this replaces the baseline
+    /// with the C ZPL state (the attr table becomes the 22 `SA_ZPL_ATTRS` at
+    /// 0–21, all registered). In memory the layouts are the legacy (0 — the
+    /// ZNODE read path resolves non-SA bonuses to lot 0) + the dummy (1) +
+    /// the ZPL layout (2); the persisted layout ZAP carries only layout 2
+    /// (C's dummy is in-memory only — a zero-attr value is below the ZAP
+    /// byte-value shape minimum, and C never persists it).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no objset with `os_id` in the pool;
+    /// - [`Error::NoSpaceLeft`] — the pool is full.
+    pub fn create_zpl<E: ZioExecutor>(&mut self, io: &ZapIo<E>) -> OxideResult<()> {
+        if self.master_obj != 0 {
+            // Already created.
+            return Ok(());
+        }
+        // Establish the C ZPL baseline (replacing the generic legacy one).
+        self.attr_table = SA_ZPL_ATTRS
+            .iter()
+            .enumerate()
+            .map(|(i, reg)| SaAttrTableEntry {
+                name: reg.name,
+                length: reg.length,
+                bswap: reg.bswap,
+                attr: i as u16,
+                registered: true,
+            })
+            .collect();
+        self.num_attrs = SA_ZPL_ATTRS.len() as u16;
+        self.user_table = (0..self.num_attrs).collect();
+        // The ZPL layout at number 2 (C `sa_layout_add`'s first persisted
+        // layout; 0 is `SA_NO_LAYOUT`, 1 the dummy). Its hash is the dedup
+        // key a later `find_or_add_layout` matches on.
+        let var_sizes = SA_ZPL_LAYOUT
+            .iter()
+            .filter(|a| SA_ZPL_ATTRS[**a as usize].length == 0)
+            .count() as u16;
+        self.layouts.insert(
+            2,
+            SaLot {
+                lot_num: 2,
+                attrs: SA_ZPL_LAYOUT.to_vec(),
+                var_sizes,
+                hash: sa_layout_info_hash(&SA_ZPL_LAYOUT),
+                idx_tabs: Vec::new(),
+            },
+        );
+        let sb = self.sb.take().ok_or(Error::Internal)?;
+        // Step 1: claim the three object ids.
+        let mut os = Objset::open(sb, io.arc, self.os_id, io.txg, io.executor)?;
+        let master_obj = os.next_object();
+        let reg_obj = os.next_object();
+        let layout_obj = os.next_object();
+        let sb = os.close();
+        // Step 2: create the master ZAP + link the registry / layout ZAPs.
+        let mut master = Zap::create_claim_typed(
+            sb,
+            self.os_id,
+            master_obj,
+            1, // salt (non-zero)
+            0, // normflags
+            0, // flags
+            ot::SA_MASTER_NODE,
+            io,
+        )?;
+        master.update(SA_REGISTRY, reg_obj, io)?;
+        master.update(SA_LAYOUTS, layout_obj, io)?;
+        let sb = master.close();
+        // Step 3: create the registry ZAP + register the full C ZPL table.
+        let mut registry = Zap::create_claim_typed(
+            sb,
+            self.os_id,
+            reg_obj,
+            1,
+            0,
+            0,
+            ot::SA_ATTR_REGISTRATION,
+            io,
+        )?;
+        for (i, reg) in SA_ZPL_ATTRS.iter().enumerate() {
+            let value =
+                super::abi::attr_encode(i as u32, reg.length as u32, reg.bswap.to_u8() as u32);
+            registry.update(reg.name.as_bytes(), value, io)?;
+        }
+        let sb = registry.close();
+        // Step 4: create the layout ZAP + persist the ZPL layout as layout 2
+        // in its C form: a bare little-endian u16 array (C
+        // `sa_add_layout_entry`'s `zap_update(…, 2, 15, attrs, …)` — an
+        // explicit `intlen = 2`, which `update_bytes` cannot express and the
+        // engine's count-prefix framing does not match; the I0 golden's obj
+        // 36 carries exactly these 30 bytes).
+        let lot_bytes: Vec<u8> = SA_ZPL_LAYOUT.iter().flat_map(|a| a.to_le_bytes()).collect();
+        let mut layouts =
+            Zap::create_claim_typed(sb, self.os_id, layout_obj, 1, 0, 0, ot::SA_ATTR_LAYOUTS, io)?;
+        layouts.update_raw(b"2", &lot_bytes, 2, SA_ZPL_LAYOUT.len() as u64, io)?;
+        let sb = layouts.close();
+        // Restore.
+        self.sb = Some(sb);
+        self.master_obj = master_obj;
+        self.reg_obj = reg_obj;
+        self.layout_obj = layout_obj;
+        self.need_attr_registration = false; // all 22 registered inline
         self.state_loaded = true;
         Ok(())
     }
@@ -375,6 +506,19 @@ impl SaOs {
         self.user_table.clear();
         self.num_attrs = 0;
         self.state_loaded = false;
+    }
+
+    /// Release the pool (the open/close hand-off, the inverse of the `Zap` /
+    /// `Objset` open that every I/O op takes the pool through): take the
+    /// superblock out so the caller can re-drive the pool (open the objset /
+    /// the ZAPs directly — a byte-parity check, e.g.). The in-memory SA
+    /// state (attr table, layouts, object ids) is retained.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Internal`] — the pool is not held (`tear_down` ran).
+    pub fn close(&mut self) -> OxideResult<DmuSuperblock> {
+        self.sb.take().ok_or(Error::Internal)
     }
 
     /// Whether the SA context is enabled (C `sa_enabled` = `os->os_sa != NULL`).
@@ -1190,6 +1334,134 @@ mod tests {
             .expect("setup gate");
 
         assert!(saos.is_enabled(), "SA must be enabled");
+    }
+
+    // -- spine #3 I1 — the C ZPL write shape (the I0 golden, objs 32/35/36) --
+
+    #[test]
+    fn create_zpl_byte_pins_the_c_zpl_sa_shape() {
+        let a = arc();
+        let dev = dev();
+        let os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let os_id = os.id();
+        let sb = os.close();
+        let mut saos = SaOs::new(sb, os_id);
+        let io = ZapIo::new(TXG, &a, &dev);
+
+        // Create the C ZPL SA state.
+        saos.create_zpl(&io).expect("create_zpl");
+        let master_obj = saos.master_obj();
+        assert_ne!(master_obj, 0, "the master ZAP must be claimed");
+        // The in-memory C ZPL baseline: 22 attrs + the ZPL layout at 2.
+        assert_eq!(saos.user_table().len(), 22, "the 22 ZPL attrs, 0..21");
+        assert_eq!(
+            saos.layouts().get(&2).map(|l| l.attrs.as_slice()),
+            Some(SA_ZPL_LAYOUT.as_slice()),
+            "layout 2 = the C ZPL layout"
+        );
+        assert_eq!(
+            saos.layouts().get(&2).map(|l| l.var_sizes),
+            Some(1),
+            "one variable attr (ZPL_DACL_ACES)"
+        );
+
+        // Idempotent (the master gate).
+        saos.create_zpl(&io).expect("create_zpl idempotent");
+
+        // G2 — the dnode types (the golden: "SA master node" / "SA attr
+        // registration" / "SA attr layouts" = `ot` 45/46/47).
+        let sb = saos.close().expect("close");
+        let os = Objset::open(sb, &a, os_id, TXG, &dev).expect("open");
+        assert_eq!(
+            os.dnode(master_obj).expect("master dnode").phys().dn_type,
+            ot::SA_MASTER_NODE,
+            "the master ZAP dnode type"
+        );
+        let sb = os.close();
+        let mut master = Zap::open(sb, os_id, master_obj, &io).expect("open master");
+        let reg_obj = master.lookup(SA_REGISTRY, &io).expect("REGISTRY");
+        let layout_obj = master.lookup(SA_LAYOUTS, &io).expect("LAYOUTS");
+        let sb = master.close();
+        let os = Objset::open(sb, &a, os_id, TXG, &dev).expect("open");
+        assert_eq!(
+            os.dnode(reg_obj).expect("registry dnode").phys().dn_type,
+            ot::SA_ATTR_REGISTRATION,
+            "the registry ZAP dnode type"
+        );
+        assert_eq!(
+            os.dnode(layout_obj).expect("layouts dnode").phys().dn_type,
+            ot::SA_ATTR_LAYOUTS,
+            "the layouts ZAP dnode type"
+        );
+        let sb = os.close();
+        // The registry: exactly the 22 `ZPL_*` entries, each
+        // `name -> attr_encode(num, len, bswap)` (the golden's obj 35 —
+        // names, lengths, bswaps and attr numbers included).
+        let mut registry = Zap::open(sb, os_id, reg_obj, &io).expect("open registry");
+        let mut cur = registry.cursor_init(&io).expect("registry cursor");
+        let mut seen: Vec<(Vec<u8>, u64)> = Vec::new();
+        while let Some(attr) = cur.next() {
+            seen.push((attr.name, attr.value));
+        }
+        assert_eq!(seen.len(), SA_ZPL_ATTRS.len(), "22 registry entries");
+        for (i, reg) in SA_ZPL_ATTRS.iter().enumerate() {
+            let want =
+                crate::sa::abi::attr_encode(i as u32, reg.length as u32, reg.bswap.to_u8() as u32);
+            assert_eq!(
+                seen.iter()
+                    .find(|(n, _)| n.as_slice() == reg.name.as_bytes())
+                    .map(|(_, v)| *v),
+                Some(want),
+                "registry entry {} ({})",
+                i,
+                reg.name
+            );
+        }
+        let sb = registry.close();
+        // The layouts ZAP: exactly one entry, "2" -> the bare little-endian
+        // 15-u16 array (the golden's obj 36 — C's `zap_update(…, 2, 15, …)`
+        // form, 30 bytes: not the engine's 4-byte-count-prefixed framing).
+        let mut layouts = Zap::open(sb, os_id, layout_obj, &io).expect("open layouts");
+        let mut cur = layouts.cursor_init(&io).expect("layouts cursor");
+        let mut entries = 0;
+        while let Some(attr) = cur.next() {
+            entries += 1;
+            assert_eq!(attr.name, b"2", "the only layout entry is \"2\"");
+            let want: Vec<u8> = SA_ZPL_LAYOUT.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert_eq!(attr.value_bytes, want, "the bare LE u16 array");
+            assert_eq!(
+                sa_lot_parse(&attr.value_bytes),
+                Some(SA_ZPL_LAYOUT.to_vec()),
+                "the C framing parses back"
+            );
+        }
+        assert_eq!(entries, 1, "one layout entry (the dummy is in-memory only)");
+        let sb = layouts.close();
+
+        // The decode bar: a fresh `SaOs` + `setup` (the generic read path)
+        // recovers the 22-attr table + layout 2, and a legacy ZNODE bonus
+        // still decodes under the retained layout 0.
+        let mut bonus = vec![0u8; SA_LEGACY_ZPL_BONUSLEN];
+        bonus[0..16].copy_from_slice(&[0x42u8; 16]);
+        let mut os = Objset::open(sb, &a, os_id, TXG, &dev).expect("open");
+        os.create_object(100, DBLKSZ, ot::ZNODE, ot::ZNODE, &bonus, TXG, &dev)
+            .expect("znode");
+        let sb = os.close();
+        let mut saos2 = SaOs::new(sb, os_id);
+        saos2
+            .setup(master_obj, &SA_ZPL_ATTRS[16..], &io)
+            .expect("setup");
+        assert_eq!(saos2.user_table().len(), 22, "16 baseline + 6 registered");
+        assert_eq!(
+            saos2.layouts().get(&2).map(|l| l.attrs.as_slice()),
+            Some(SA_ZPL_LAYOUT.as_slice()),
+            "layout 2 decodes"
+        );
+        let hdl = saos2.handle_get(100, &io).expect("handle_get");
+        assert_eq!(saos2.size(&hdl, 0).expect("size 0"), 16);
+        let mut out = [0u8; 16];
+        saos2.lookup(&hdl, 0, &mut out).expect("lookup 0");
+        assert_eq!(out, [0x42u8; 16], "attr 0 decodes under layout 0");
     }
 
     // -- ZNODE read/write --------------------------------------------------

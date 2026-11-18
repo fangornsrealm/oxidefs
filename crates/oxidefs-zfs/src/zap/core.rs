@@ -64,6 +64,7 @@ use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult, Txg};
 
 use crate::arc::ArcCache;
+use crate::dmu::dnode::ot;
 use crate::dmu::objset::Objset;
 use crate::dmu::space::{DmuSuperblock, MIN_BLKSIZE};
 use crate::io::zio::ZioExecutor;
@@ -560,7 +561,15 @@ impl Zap {
         // 32 (parity plan §1.8-A), but a single-table standalone ZAP reserves the
         // skeleton slot the way a dataset's master node or the pool dir does.
         let obj = 1;
-        Self::init_table(&mut os, obj, salt, normflags, flags, io)?;
+        Self::init_table(
+            &mut os,
+            obj,
+            salt,
+            normflags,
+            flags,
+            ot::PLAIN_FILE_CONTENTS,
+            io,
+        )?;
         Ok(Self {
             os,
             obj,
@@ -592,6 +601,42 @@ impl Zap {
         flags: u64,
         io: &ZapIo<E>,
     ) -> OxideResult<Self> {
+        Self::create_claim_typed(
+            sb,
+            os_id,
+            claimed_obj,
+            salt,
+            normflags,
+            flags,
+            ot::PLAIN_FILE_CONTENTS,
+            io,
+        )
+    }
+
+    /// Claim the existing id `claimed_obj` in the pool as the ZAP's object
+    /// (C `zap_create_claim`), allocating its dnode with the caller's object
+    /// type `ot` (C `dn_type`): a ZAP's dnode is created empty (no bonus), so
+    /// `ot` pairs with `bonustype NONE`. The SA path (spine #3 I1) passes the
+    /// C-faithful types (`ot::SA_MASTER_NODE` / `SA_ATTR_REGISTRATION` /
+    /// `SA_ATTR_LAYOUTS`); the MVP default is `ot::PLAIN_FILE_CONTENTS` (the
+    /// type `io.write`'s on-first-use allocation used before this seam).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `salt` is zero or `claimed_obj` is 0;
+    /// - [`Error::NotFound`] — no objset with `os_id` in the pool;
+    /// - [`Error::AlreadyExists`] — the id is already taken in the objset.
+    #[allow(clippy::too_many_arguments)] // C `zap_create_claim` + the `ot` seam
+    pub fn create_claim_typed<E: ZioExecutor>(
+        sb: DmuSuperblock,
+        os_id: u64,
+        claimed_obj: u64,
+        salt: u64,
+        normflags: u64,
+        flags: u64,
+        ot: u8,
+        io: &ZapIo<E>,
+    ) -> OxideResult<Self> {
         if salt == 0 || claimed_obj == 0 {
             return Err(Error::InvalidArgument);
         }
@@ -603,7 +648,7 @@ impl Zap {
             return Err(Error::AlreadyExists);
         }
         let blocksize = os.blocksize();
-        Self::init_table(&mut os, claimed_obj, salt, normflags, flags, io)?;
+        Self::init_table(&mut os, claimed_obj, salt, normflags, flags, ot, io)?;
         Ok(Self {
             os,
             obj: claimed_obj,
@@ -622,9 +667,16 @@ impl Zap {
         salt: u64,
         normflags: u64,
         flags: u64,
+        ot: u8,
         io: &ZapIo<E>,
     ) -> OxideResult<()> {
         let blocksize = os.blocksize();
+        // Allocate the dnode with the caller's object type (C `zap_create`'s
+        // `dn_type`) **before** the first block write: `io.write` allocates a
+        // dnode on first use defaulting to `PLAIN_FILE_CONTENTS`, so the type
+        // must be set up-front. A ZAP's dnode is empty (no bonus), so `ot`
+        // pairs with `bonustype NONE` — the pairing C `dnode_allocate` asserts.
+        os.create_object(obj, blocksize, ot, ot::NONE, &[], io.txg, io.executor)?;
         let bs = blocksize.trailing_zeros() as u32;
         if flags != 0 {
             // Fat: header block + one empty leaf, embedded pointer table → 1.

@@ -33,8 +33,11 @@
 //! 2. **`sa_handle_get` loads the spill eagerly** when the dnode carries a
 //!    spill block (C loads it lazily on first lookup of a spilled attr).
 //! 3. **The ZAPs' dnode types** (`SA_MASTER_NODE` / `SA_ATTR_REGISTRATION` /
-//!    `SA_ATTR_LAYOUTS`) are not set by the MVP `Zap::create_claim`. The `sa`
-//!    logic is type-agnostic; the C-faithful types are a K4/interop concern.
+//!    `SA_ATTR_LAYOUTS`) are set by the spine-#3 I1 write path ([`core::SaOs::create_zpl`]
+//!    + [`crate::zap::Zap::create_claim_typed`]); the generic
+//!      [`core::SaOs::create`] (the arbitrary-attr baseline the `sa` unit suite
+//!      pins) also carries the SA types, while non-SA `Zap::create` /
+//!      `create_claim` keep `PLAIN_FILE_CONTENTS` (their MVP default).
 //! 4. **`SA_ACL` byteswap is a pass-through** (the `zfs_acl_t` field bswap is
 //!    deferred); the four array bswaps are exact.
 //! 5. **Bulk / template / callback / uio / projid** forms are not modeled —
@@ -62,7 +65,7 @@ pub use abi::{
     sa_hdrsize_for_var, sa_layout_info, sa_layout_num, sa_length, sa_lot_parse, sa_lot_serialize,
     sa_num_lengths, sa_set_hdr, sa_set_length, SaAttrReg, SaBswapType, SA_ATTR_MAX_LEN,
     SA_HDR_FIXED_SIZE, SA_LEGACY_ATTRS, SA_LEGACY_ZPL_BONUSLEN, SA_LEGACY_ZPL_LAYOUT, SA_MAGIC,
-    SA_SPILL_SLOT, SA_ZPL_PROJID,
+    SA_SPILL_SLOT, SA_ZPL_ATTRS, SA_ZPL_LAYOUT, SA_ZPL_PROJID,
 };
 pub use core::{SaHandle, SaIdxTab, SaLot, SaOs};
 
