@@ -1,0 +1,2191 @@
+Dataset i0golden/many [ZPL], ID 523, cr_txg 9, 29K, 107 objects, rootbp DVA[0]=<0:2a200:200> DVA[1]=<0:102a200:200> [L0 DMU objset] fletcher4 lz4 unencrypted LE contiguous unique double size=1000L/200P birth=11L/11P fill=107 cksum=00000014a15538b2:000006a9426edbf6:00012ef23f327e4f:002674d51176c7b7
+
+    ZIL header: claim_txg 0, claim_blk_seq 0, claim_lr_seq 0 replay_seq 0, flags 0x0
+
+	Block seqno 1, won't claim
+	Block seqno 2, will claim
+
+
+    Deadlist: 0 (0/0 comp), 1 entries
+
+mintxg 0 -> obj 518
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         0    6   128K    16K    15K     512    64K   83.59  DMU dnode
+	dnode flags: USED_BYTES 
+	dnode maxblkid: 3
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        -1    1   128K    512      0     512    512  100.00  ZFS user/group/project used
+	dnode flags: USED_BYTES 
+	dnode maxblkid: 0
+	microzap: 512 bytes, 4 entries
+
+		3e8 = 51712 
+		0 = 3584 
+		obj-3e8 = 101 
+		obj-0 = 1 
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        -2    1   128K    512      0     512    512  100.00  ZFS user/group/project used
+	dnode flags: USED_BYTES 
+	dnode maxblkid: 0
+	microzap: 512 bytes, 4 entries
+
+		3e8 = 51712 
+		obj-3e8 = 101 
+		0 = 3584 
+		obj-0 = 1 
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        -3    1   128K    512      0     512    512  100.00  ZFS user/group/project used
+	dnode flags: USED_BYTES 
+	dnode maxblkid: 0
+	microzap: 512 bytes, 2 entries
+
+		obj-0 = 102 
+		0 = 55296 
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         1    1   128K     1K     1K     512     1K  100.00  ZFS master node
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	microzap: 1024 bytes, 13 entries
+
+		normalization = 0 
+		defaultgroupquota = 0 
+		SA_ATTRS = 32 
+		casesensitivity = 0 
+		VERSION = 5 
+		DELETE_QUEUE = 33 
+		defaultuserobjquota = 0 
+		defaultprojectobjquota = 0 
+		defaultprojectquota = 0 
+		utf8only = 0 
+		defaultgroupobjquota = 0 
+		defaultuserquota = 0 
+		ROOT = 34 
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         2    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         3    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         4    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         5    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         6    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         7    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         8    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+         9    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        10    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	8
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        11    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        12    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        13    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        14    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        15    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        16    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        17    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        18    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        19    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        20    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        21    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        22    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        23    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        24    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        25    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        26    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        27    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        28    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        29    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        30    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        31    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        32    1   128K    512      0     512    512  100.00  SA master node
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	microzap: 512 bytes, 2 entries
+
+		LAYOUTS = 36 
+		REGISTRY = 35 
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        33    1   128K    512      0     512    512  100.00  ZFS delete queue
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	microzap: 512 bytes, 0 entries
+
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        34    1   128K  6.50K     3K     512  6.50K  100.00  ZFS directory
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     0
+	gid     0
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	9
+	mode	40777
+	size	103
+	parent	34
+	links	2
+	pflags	840800000144
+	projid	0
+	microzap: 6656 bytes, 101 entries
+
+		file_28 = 29 (type: Regular File)
+		file_22 = 23 (type: Regular File)
+		file_55 = 61 (type: Regular File)
+		file_83 = 89 (type: Regular File)
+		file_67 = 73 (type: Regular File)
+		file_10 = 11 (type: Regular File)
+		file_89 = 95 (type: Regular File)
+		file_31 = 37 (type: Regular File)
+		file_46 = 52 (type: Regular File)
+		file_7 = 8 (type: Regular File)
+		file_74 = 80 (type: Regular File)
+		file_90 = 96 (type: Regular File)
+		file_73 = 79 (type: Regular File)
+		file_79 = 85 (type: Regular File)
+		file_97 = 103 (type: Regular File)
+		file_41 = 47 (type: Regular File)
+		file_36 = 42 (type: Regular File)
+		file_84 = 90 (type: Regular File)
+		file_17 = 18 (type: Regular File)
+		file_60 = 66 (type: Regular File)
+		file_58 = 64 (type: Regular File)
+		file_52 = 58 (type: Regular File)
+		file_25 = 26 (type: Regular File)
+		file_56 = 62 (type: Regular File)
+		file_21 = 22 (type: Regular File)
+		file_13 = 14 (type: Regular File)
+		file_64 = 70 (type: Regular File)
+		file_19 = 20 (type: Regular File)
+		file_80 = 86 (type: Regular File)
+		file_38 = 44 (type: Regular File)
+		file_45 = 51 (type: Regular File)
+		file_32 = 38 (type: Regular File)
+		file_100 = 106 (type: Regular File)
+		file_93 = 99 (type: Regular File)
+		file_99 = 105 (type: Regular File)
+		file_77 = 83 (type: Regular File)
+		file_4 = 5 (type: Regular File)
+		file_9 = 10 (type: Regular File)
+		file_3 = 4 (type: Regular File)
+		file_94 = 100 (type: Regular File)
+		file_70 = 76 (type: Regular File)
+		file_48 = 54 (type: Regular File)
+		file_35 = 41 (type: Regular File)
+		file_42 = 48 (type: Regular File)
+		file_63 = 69 (type: Regular File)
+		file_14 = 15 (type: Regular File)
+		file_87 = 93 (type: Regular File)
+		file_69 = 75 (type: Regular File)
+		file_26 = 27 (type: Regular File)
+		file_51 = 57 (type: Regular File)
+		file_61 = 67 (type: Regular File)
+		file_16 = 17 (type: Regular File)
+		file_85 = 91 (type: Regular File)
+		file_24 = 25 (type: Regular File)
+		file_53 = 59 (type: Regular File)
+		file_59 = 65 (type: Regular File)
+		file_78 = 84 (type: Regular File)
+		file_96 = 102 (type: Regular File)
+		file_72 = 78 (type: Regular File)
+		file_1 = 2 (type: Regular File)
+		file_37 = 43 (type: Regular File)
+		file_40 = 46 (type: Regular File)
+		file_47 = 53 (type: Regular File)
+		file_30 = 31 (type: Regular File)
+		file_6 = 7 (type: Regular File)
+		file_91 = 97 (type: Regular File)
+		file_75 = 81 (type: Regular File)
+		file_54 = 60 (type: Regular File)
+		file_23 = 24 (type: Regular File)
+		file_29 = 30 (type: Regular File)
+		file_11 = 12 (type: Regular File)
+		file_66 = 72 (type: Regular File)
+		file_88 = 94 (type: Regular File)
+		file_82 = 88 (type: Regular File)
+		file_86 = 92 (type: Regular File)
+		file_68 = 74 (type: Regular File)
+		file_15 = 16 (type: Regular File)
+		file_62 = 68 (type: Regular File)
+		file_50 = 56 (type: Regular File)
+		file_27 = 28 (type: Regular File)
+		file_2 = 3 (type: Regular File)
+		file_8 = 9 (type: Regular File)
+		file_71 = 77 (type: Regular File)
+		file_95 = 101 (type: Regular File)
+		file_43 = 49 (type: Regular File)
+		file_34 = 40 (type: Regular File)
+		file_49 = 55 (type: Regular File)
+		file_33 = 39 (type: Regular File)
+		file_44 = 50 (type: Regular File)
+		file_39 = 45 (type: Regular File)
+		file_101 = 107 (type: Regular File)
+		file_98 = 104 (type: Regular File)
+		file_76 = 82 (type: Regular File)
+		file_92 = 98 (type: Regular File)
+		file_5 = 6 (type: Regular File)
+		file_20 = 21 (type: Regular File)
+		file_57 = 63 (type: Regular File)
+		file_18 = 19 (type: Regular File)
+		file_81 = 87 (type: Regular File)
+		file_65 = 71 (type: Regular File)
+		file_12 = 13 (type: Regular File)
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        35    1   128K  1.50K     1K     512  1.50K  100.00  SA attr registration
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	microzap: 1536 bytes, 22 entries
+
+		ZPL_FLAGS =  800000b : [8:0:11]
+		ZPL_SCANSTAMP =  20030012 : [32:3:18]
+		ZPL_GID =  800000d : [8:0:13]
+		ZPL_MTIME =  10000001 : [16:0:1]
+		ZPL_CTIME =  10000002 : [16:0:2]
+		ZPL_DACL_COUNT =  8000010 : [8:0:16]
+		ZPL_RDEV =  800000a : [8:0:10]
+		ZPL_XATTR =  8000009 : [8:0:9]
+		ZPL_PAD =  2000000e : [32:0:14]
+		ZPL_ZNODE_ACL =  5803000f : [88:3:15]
+		ZPL_DXATTR =  30014 : [0:3:20]
+		ZPL_ATIME =  10000000 : [16:0:0]
+		ZPL_LINKS =  8000008 : [8:0:8]
+		ZPL_CRTIME =  10000003 : [16:0:3]
+		ZPL_DACL_ACES =  40013 : [0:4:19]
+		ZPL_UID =  800000c : [8:0:12]
+		ZPL_GEN =  8000004 : [8:0:4]
+		ZPL_SIZE =  8000006 : [8:0:6]
+		ZPL_PROJID =  8000015 : [8:0:21]
+		ZPL_MODE =  8000005 : [8:0:5]
+		ZPL_SYMLINK =  30011 : [0:3:17]
+		ZPL_PARENT =  8000007 : [8:0:7]
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        36    1   128K    16K     8K     512    32K  100.00  SA attr layouts
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 1
+	Fat ZAP stats:
+		Pointer table:
+			1024 elements
+			zt_blk: 0
+			zt_numblks: 0
+			zt_shift: 10
+			zt_blks_copied: 0
+			zt_nextblk: 0
+		ZAP entries: 1
+		Leaf blocks: 1
+		Total blocks: 2
+		zap_block_type: 0x8000000000000001
+		zap_magic: 0x2f52ab2ab
+		zap_salt: 0xc6bbe4919
+		Leafs with 2^n pointers:
+			  9:      1 *
+		Blocks with n*5 entries:
+			  0:      1 *
+		Blocks n/10 full:
+			  1:      1 *
+		Entries with n chunks:
+			  4:      1 *
+		Buckets with n entries:
+			  0:    511 ****************************************
+			  1:      1 *
+
+		2 = [ 5  6  4  12  13  7  11  0  1  2  3  8  21  16  19 ]
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        37    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        38    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        39    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        40    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        41    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        42    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        43    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        44    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        45    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        46    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        47    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        48    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        49    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        50    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        51    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        52    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        53    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        54    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        55    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        56    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        57    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        58    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        59    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        60    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        61    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        62    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        63    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        64    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        65    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        66    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        67    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        68    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        69    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        70    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        71    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        72    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        73    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        74    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        75    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        76    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        77    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        78    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        79    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        80    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        81    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        82    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        83    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        84    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        85    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        86    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        87    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        88    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        89    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        90    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        91    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        92    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        93    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        94    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        95    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        96    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        97    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        98    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+        99    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       100    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       101    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       102    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       103    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       104    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       105    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	9
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       106    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	10
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Object  lvl   iblk   dblk  dsize  dnsize  lsize   %full  type
+       107    1   128K    512      0     512    512  100.00  ZFS plain file
+                                               176   bonus  System attributes
+	dnode flags: USED_BYTES USERUSED_ACCOUNTED USEROBJUSED_ACCOUNTED 
+	dnode maxblkid: 0
+	uid     1000
+	gid     1000
+	atime	Wed Nov 18 09:49:09 2026
+	mtime	Wed Nov 18 09:49:09 2026
+	ctime	Wed Nov 18 09:49:09 2026
+	crtime	Wed Nov 18 09:49:09 2026
+	gen	11
+	mode	100664
+	size	10
+	parent	34
+	links	1
+	pflags	840800000004
+	projid	0
+
+    Dnode slots:
+	Total used:           107
+	Max used:             107
+	Percent empty:   0.000000
+
