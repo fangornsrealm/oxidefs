@@ -226,42 +226,89 @@ run_oxide_backend() {
     printf '== backend: oxide complete ==\n'
 }
 
-# ── interop (X/I tests — last, per harness §3) ──────────────────────────
+# ── interop (I01/I02 — last, per harness §3) ─────────────────────────────
 run_interop() {
     printf '== interop (I01/I02) ==\n'
-    # The I tests (harness §2) require both:
-    #   (a) on-disk binary compatibility with C ZFS — the DMU/DSL
-    #       "not yet ZFS-compatible on-disk" status; the ZPL on-disk layout
-    #       is a documented deviation (PLAN_LAYER_08_09_zpl_zvol.md §5/§8);
-    #   (b) the kernel-module swap (rmmod/insmod) of the K1 gate.
-    # Neither is available in this sandbox → self-skip (documented).
-    printf 'SKIP  I01 full interop A->B (K8: C-ZFS on-disk binary compat + kernel module swap)\n'
-    printf 'SKIP  I02 full interop B->A (K8: same prerequisite)\n'
-    record interop I01 SKIP
-    record interop I02 SKIP
+    # I01 (A→B): the safe primary bar — C creates its own pool, oxide imports
+    # it + writes into the C dataset, C re-imports and byte-verifies both
+    # directions. The k4_matrix.sh A→B gate (K4_A2B_ONLY=1) IS this flow
+    # verbatim (14.04 I4, live-green 18/18, 2026-11-16) and carries the
+    # supervised-live-C discipline (timeout-bounded + D-state-defended +
+    # teardown-verified). The stale K1 kernel-module-swap prerequisite in the
+    # old comment is gone — per the I0 G8 resolution the A→B bar is
+    # pure-userspace (the K1 kmod swap was misattributed; 14.18 I0).
+    if command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
+        if ( cd "$ROOT" && K4_A2B_ONLY=1 bash "$HERE/k4_matrix.sh" ); then
+            record interop I01 PASS
+        else
+            record interop I01 FAIL
+            exit 1 # first red (harness §3)
+        fi
+    else
+        printf 'SKIP  I01 A->B (no live C: zpool/zfs missing — re-run on the supervised host)\n'
+        record interop I01 SKIP
+    fi
+
+    # I02 (B→A): the HAZARD direction — C imports an oxide-built pool, mounts,
+    # reads oxide's write back, then C WRITES a file and oxide reads it back
+    # (the new half, no prior live evidence — the mirror of the k4 A→B leg's
+    # "C reads oxide's write"). A C-import wedge is reboot-only, so this leg
+    # is NEVER run in the autonomous pass: it runs only under an explicit
+    # I02_LIVE=1 supervised single attempt (the i2a2_live_c.sh discipline —
+    # dmesg-guarded, single C pass, timeout-bounded, throwaway SINGLE-TOP
+    # pool, teardown verified). Per G8 the autonomous outcome is a documented
+    # residual, not a regression.
+    if [ "${I02_LIVE:-0}" = 1 ] && command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
+        if ( cd "$ROOT" && bash "$HERE/i02_ba_interop.sh" ); then
+            record interop I02 PASS
+        else
+            record interop I02 FAIL
+            exit 1 # first red (harness §3)
+        fi
+    else
+        printf 'SKIP  I02 B->A (G8 residual: HAZARD C-import leg — the C-write->oxide-read-back half is new/unproven; run I02_LIVE=1 make parity interop=1 for one supervised attempt)\n'
+        record interop I02 SKIP
+    fi
 }
 
 # ── cross (X01–X04 cross-backend — last, per harness §3) ─────────────────
 run_cross() {
     printf '== cross (X01–X04 cross-backend) ==\n'
-    # Cross-backend send→receive is not green in either direction.  The DMU
-    # stream is wire-compatible (magic / versioninfo / drr layout match C
-    # byte-for-byte), but the two ZPL implementations diverge at the dnode
-    # / bonus layout (C: MASTER_NODE SA dnode; oxide: plain layout), so
-    # neither side can interpret the other's ZPL (the K8a / K6-15 class of
-    # gap — 61_PLAN_K6.md §5 "MVP persistence deviation").
+    # The same-backend X01–X04 legs (the per-backend `run_x` calls above) are
+    # green (K6-12/K6-13). The CROSS-backend halves are layout-gated at the
+    # source dataset's layout — the layout is carried in the stream — and are
+    # "pass-or-documented" for I4 (14.18). They are NOT blocked by the ZPL
+    # mount surface (spine #3 I2/I3 made oxide's C-shape dataset C-mountable —
+    # the I01 A→B leg + the K8a closure, 2026-11-11, are green); the blocker
+    # is the send/receive SURFACE, and it is tracked OUT of I4 scope:
     #
-    # Live evidence (K6-12 probe, 2026-09-30, scratch pools torn down):
-    #   oxide→zfs: `ofs send` rc0 (valid stream) → `zfs receive` rc0
-    #               (the dataset is created) but `mount` fails —
-    #               "unable to fetch ZFS version for filesystem";
-    #   zfs→oxide: `zfs send` rc0 → `ofs receive --target` rc1 —
-    #               "cannot receive '<t>': invalid argument".
-    printf 'SKIP  X01 cross (oxide->zfs + zfs->oxide): cross-backend ZPL divergence (K8a) — see rationale above\n'
-    printf 'SKIP  X02 cross: cross-backend ZPL divergence (K8a) — the same-backend send/receive halves are both implemented now (K6-13)\n'
-    printf 'SKIP  X03 cross: cross-backend ZPL divergence (K8a) — the same-backend raw send/receive is implemented now (K6-12)\n'
-    printf 'SKIP  X04 cross: cross-backend ZPL divergence (K8a) — the same-backend resume (send -t + receive -s) is implemented now (K6-7/K6-8)\n'
-    printf 'SKIP  X05 cross: cross-backend ZPL divergence (K8a) + engine replicate (compound stream) unimplemented (K6-13/K5)\n'
+    #   oxide→zfs: `ofs send` rides the STANDALONE surface (a zfsfs-native
+    #               source). C receives the stream faithfully and creates the
+    #               dataset, but cannot mount it ("unable to fetch ZFS version
+    #               for filesystem") — the source's zfsfs layout is carried in
+    #               the stream. Flipping this half to PASS needs a send on the
+    #               SPA (C-shape) surface — GAP: no `SpaPool::send`
+    #               (engine::Pool has one, SpaPool does not — a K6-class
+    #               follow-up, tracked, out of I4 scope).
+    #   zfs→oxide: `zfs send` → `ofs receive --target` (the STANDALONE receive).
+    #               The A→B translation landed on the mount / I-O surface, not
+    #               the standalone receive (14.04), so the standalone receive
+    #               cannot interpret the C-shape stream ("cannot receive
+    #               '<t>': invalid argument"). Same blocker class (no
+    #               `SpaPool::receive`).
+    #   X05: the replicate (compound-stream) half is a DIFFERENT gate — the
+    #        engine's `ofs send --replicate` refuses honestly (K6-13, an
+    #        unimplemented compound-stream send); it stays SKIP regardless.
+    #
+    # Outcome for I4: the cross-X rows stay SKIP — the precise documented
+    # residual above (the `SpaPool` send/receive gap), NOT a regression; the
+    # same-backend legs stay green; the I01 A→B data-plane (the C-mountable
+    # surface) is the leg that flips to PASS.
+    printf 'SKIP  X01 cross: layout-gated at the source dataset (carried in the stream) — oxide→zfs needs a SPA-surface send (no SpaPool::send), zfs→oxide needs a SPA-surface receive (no SpaPool::receive); the same-backend send/receive halves are green (K6-13)\n'
+    printf 'SKIP  X02 cross: cross-backend send/receive surface gap (no SpaPool::send/receive) — the same-backend incremental halves are green (K6-13)\n'
+    printf 'SKIP  X03 cross: cross-backend send/receive surface gap (no SpaPool::send/receive) — the same-backend raw send/receive is green (K6-12)\n'
+    printf 'SKIP  X04 cross: cross-backend send/receive surface gap (no SpaPool::send/receive) — the same-backend resume (send -t + receive -s) is green (K6-7/K6-8)\n'
+    printf 'SKIP  X05 cross: replicate (compound-stream) send unimplemented (K6-13) — a different gate; the engine refuses honestly\n'
     record cross X01 SKIP
     record cross X02 SKIP
     record cross X03 SKIP

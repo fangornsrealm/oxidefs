@@ -12,16 +12,29 @@
 > DISCOVERED bar: a safe, kernel-free byte-for-byte label compare proves the C
 > oracle reads the K2 pool's labels, with the only structural gap pinned to
 > `ub_rootbp` (K2 does not persist a ZFS MOS).  The C ONLINE import is an
-> opt-in, reboot-expected K8 probe (`G3_IMPORT=1`). I01/I02 remain K8-blocked
-> (C-ZFS on-disk binary compat + kernel-module swap) and self-skip under
-> `--interop`.
+> opt-in, reboot-expected K8 probe (`G3_IMPORT=1`).
+>
+> **Note (I4, 2026-11-19 — spine #3):** I01/I02 are **no longer K8-blocked** —
+> the old "kernel-module swap" prerequisite was stale/misattributed (the I0 G8
+> resolution: the A→B bar is pure-userspace). Under `--interop`, **I01 (A→B)
+> now runs** the live-green A→B data-plane gate (`k4_matrix.sh` A→B-only,
+> 18/18, 2026-11-16) and records **PASS** — C creates a pool, oxide imports
+> + writes into the C dataset, C re-imports and byte-verifies both directions.
+> **I02 (B→A)** is the HAZARD direction (a C-import of an oxide pool is
+> reboot-only on a wedge): the autonomous pass records it as the **G8
+> documented residual** (SKIP), and the `i02_ba_interop.sh` leg (the new
+> C-write → oxide-read-back half) runs only under a supervised `I02_LIVE=1`
+> single attempt.
 >
 > **Note (K8a, 2026-10):** the `ub_rootbp`/MOS gap above is now closed — K8a
 > (P0.6) persists a ZFS-format MOS (NON-HOLE `ub_rootbp`), so C `zpool import`
 > of an OxideFS pool reaches ONLINE (the B→A interop half is green). The A→B
 > half (OxideFS writes a C-origin pool) is the separate **K9 G3**
-> (`42_PLAN_K9.md` §3.7): the *create* (MOS) half works; the *data* half is
-> open.
+> (`42_PLAN_K9.md` §3.7): the *create* (MOS) half works, and the *data* half
+> is **green** (K9 G3.3 data-plane wiring — I1–I3 C znode read/write
+> translation + `zpl_mount_in_pool` / `ofs fs` routing — 98, landed; and the
+> spine #3 I3 VFS surface, `5c65809a`). The A→B data plane is exercised live
+> by the I01 leg above.
 
 ---
 
