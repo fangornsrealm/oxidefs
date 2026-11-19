@@ -478,8 +478,9 @@ impl SaOs {
         // in its C form: a bare little-endian u16 array (C
         // `sa_add_layout_entry`'s `zap_update(…, 2, 15, attrs, …)` — an
         // explicit `intlen = 2`, which `update_bytes` cannot express and the
-        // engine's count-prefix framing does not match; the I0 golden's obj
-        // 36 carries exactly these 30 bytes).
+        // engine's count-prefix framing does not match). The byte-copy I0
+        // golden's obj 36 carries the 14-attr variant (no `ZPL_PROJID`) —
+        // content-based lot matching keeps the two surfaces compatible.
         let lot_bytes: Vec<u8> = SA_ZPL_LAYOUT.iter().flat_map(|a| a.to_le_bytes()).collect();
         let mut layouts =
             Zap::create_claim_typed(sb, self.os_id, layout_obj, 1, 0, 0, ot::SA_ATTR_LAYOUTS, io)?;
@@ -693,7 +694,7 @@ impl SaOs {
         let mut attrs = self.collect_attrs(hdl)?;
         attrs.retain(|(a, _)| *a != attr);
         attrs.push((attr, data.to_vec()));
-        self.build_layouts(hdl, attrs, io)
+        self.build_layouts(hdl, attrs, hdl.bonustype == ot::SA, io)
     }
 
     /// Drop one attr (C `sa_remove`): rebuild the object's SA state without
@@ -718,7 +719,115 @@ impl SaOs {
             .into_iter()
             .filter(|(a, _)| *a != attr)
             .collect();
-        self.build_layouts(hdl, attrs, io)
+        self.build_layouts(hdl, attrs, hdl.bonustype == ot::SA, io)
+    }
+
+    /// Rewrite the object's attrs in one pass (C `sa_modify_attrs` +
+    /// `sa_replace_all_by_template_locked`): each `attrs` entry replaces the
+    /// object's same-numbered attr (adding it if absent); every other present
+    /// attr is retained. The object is rebuilt in its **current** form —
+    /// legacy (ZNODE) or SA (the handle's bonus type decides, as for
+    /// [`Self::update`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — an attr number outside the registered
+    ///   table;
+    /// - [`Error::NotFound`] — no such object;
+    /// - [`Error::NoSpaceLeft`] — the pool is full.
+    pub fn update_attrs<E: ZioExecutor>(
+        &mut self,
+        hdl: &SaHandle,
+        attrs: &[(u16, Vec<u8>)],
+        io: &ZapIo<E>,
+    ) -> OxideResult<()> {
+        for (a, _) in attrs {
+            if *a as usize >= self.num_attrs as usize {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        self.build_layouts(
+            hdl,
+            self.merge_attrs(hdl, attrs)?,
+            hdl.bonustype == ot::SA,
+            io,
+        )
+    }
+
+    /// Upgrade a legacy (ZNODE-bonus) object to the SA form, adding `attrs`
+    /// (C `sa_add_projid`'s legacy branch: a full bulk snapshot of the
+    /// legacy set plus the new dynamic attrs, then
+    /// `dmu_set_bonustype(db, DMU_OT_SA, tx)` +
+    /// `sa_replace_all_by_template_locked`): the object's current attrs are
+    /// collected, `attrs` replaces (or adds) the same-numbered ones, the
+    /// dnode's bonus type is flipped to `DMU_OT_SA` **before** the SA-form
+    /// bonus is written, and the resulting (new, > 1) layout is persisted in
+    /// the layout ZAP. On an already-`DMU_OT_SA` object the flip is a no-op
+    /// (equivalent to [`Self::update_attrs`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — an attr number outside the registered
+    ///   table;
+    /// - [`Error::NotFound`] — no such object;
+    /// - [`Error::NoSpaceLeft`] — the pool is full.
+    pub fn upgrade_to_sa<E: ZioExecutor>(
+        &mut self,
+        hdl: &SaHandle,
+        attrs: &[(u16, Vec<u8>)],
+        io: &ZapIo<E>,
+    ) -> OxideResult<()> {
+        for (a, _) in attrs {
+            if *a as usize >= self.num_attrs as usize {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        self.build_layouts(hdl, self.merge_attrs(hdl, attrs)?, true, io)
+    }
+
+    /// Merge `attrs` into the handle's present attrs (C `sa_modify_attrs`
+    /// snapshot + replace): each entry replaces the same-numbered present
+    /// attr **in place** — keeping the object's existing attr order, so a
+    /// same-set rebuild re-matches the object's existing layout (C
+    /// `sa_find_layout`'s order-sensitive comparison) instead of minting a
+    /// redundant one — or appends it if absent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::attrs_present`].
+    fn merge_attrs(
+        &self,
+        hdl: &SaHandle,
+        attrs: &[(u16, Vec<u8>)],
+    ) -> OxideResult<Vec<(u16, Vec<u8>)>> {
+        let mut all = self.collect_attrs(hdl)?;
+        for (a, d) in attrs {
+            match all.iter_mut().find(|(x, _)| *x == *a) {
+                Some(slot) => slot.1 = d.clone(),
+                None => all.push((*a, d.clone())),
+            }
+        }
+        Ok(all)
+    }
+
+    /// The attrs currently present in the handle's bonus + spill (the C
+    /// `sa_attr_iter` enumeration) — the write path's source data.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — a TOC entry points outside the buffer.
+    pub fn attrs_present(&self, hdl: &SaHandle) -> OxideResult<Vec<(u16, Vec<u8>)>> {
+        self.collect_attrs(hdl)
+    }
+
+    /// The attr number of a registered attr name (C `sa_user2num`) —
+    /// `None` if the name is not in the table.
+    #[must_use]
+    pub fn attr_num_by_name(&self, name: &str) -> Option<u16> {
+        self.attr_table
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.attr)
     }
 
     // -- internals ---------------------------------------------------------
@@ -838,17 +947,14 @@ impl SaOs {
 
     /// The layout for a buffer (C `SA_LAYOUT_NUM(hdr, bonustype)`): non-SA
     /// bonustypes are the ZPL layout 0; an SA buffer's header names its
-    /// layout (an empty or zeroed, uninitialized header is the dummy layout
-    /// 1 — a dedicated SA object is created empty).
+    /// layout — a zeroed, uninitialized header (no magic) is the dummy
+    /// layout 1 (a dedicated SA object is created empty). A valid header
+    /// naming lot 0 is the legacy ZPL layout (an SA-form bonus rebuilt down
+    /// to the 16-legacy set, e.g. a cleared `ZPL_PROJID`) — not the dummy.
     fn layout_for(&self, bonustype: u8, buf: &[u8]) -> &SaLot {
         let lot_num: u64 = if bonustype == ot::SA {
             if buf.len() >= SA_HDR_FIXED_SIZE && sa_hdr_magic(buf) == SA_MAGIC {
-                let n = sa_layout_num(buf) as u64;
-                if n == 0 {
-                    1
-                } else {
-                    n
-                }
+                sa_layout_num(buf) as u64
             } else {
                 // An empty or zeroed (uninitialized) header: the dummy layout.
                 1
@@ -897,6 +1003,7 @@ impl SaOs {
         &mut self,
         hdl: &SaHandle,
         attrs: Vec<(u16, Vec<u8>)>,
+        is_sa: bool,
         io: &ZapIo<E>,
     ) -> OxideResult<()> {
         // Register new attrs first (C `sa_replace_all_by_template_locked`
@@ -905,7 +1012,6 @@ impl SaOs {
         // Sort the attrs by attr number (the layout's canonical order).
         let mut attrs = attrs;
         attrs.sort_by_key(|(a, _)| *a);
-        let is_sa = hdl.bonustype == ot::SA;
         // A dedicated SA object's bonus is created empty (the C `dnode_allocate`
         // pairing: `bonustype == DMU_OT_SA && bonuslen == 0`) and grown by this
         // rebuild to fit the attrs, so its capacity is the bonus region max. A
@@ -968,6 +1074,25 @@ impl SaOs {
         // layout 1 — the hash matches the seeded dummy).
         let bonus_lot = self.find_or_add_layout(&bonus_attrs, io)?;
         let spill_lot = self.find_or_add_layout(&spill_attrs, io)?;
+        let (bonus_attrs, spill_attrs) = {
+            // Lay the data down in the **lot's own** attr order (C
+            // `sa_build_layouts` iterates `lot->sa_lot_attrs`): the read
+            // path's index tab derives each attr's offset by walking the lot
+            // order, so a lot stored in a different (C) order — e.g. the
+            // golden layout 2 — must be re-written in that order or the
+            // re-laid bonus is mis-decoded.
+            let in_lot_order = |part: &[(u16, Vec<u8>)], lot: u64| -> Vec<(u16, Vec<u8>)> {
+                self.layouts[&lot]
+                    .attrs
+                    .iter()
+                    .filter_map(|a| part.iter().find(|(x, _)| x == a).cloned())
+                    .collect()
+            };
+            (
+                in_lot_order(&bonus_attrs, bonus_lot),
+                in_lot_order(&spill_attrs, spill_lot),
+            )
+        };
         // Lay down the data (a header placeholder per SA region, then attrs).
         let lay_down = |part: &[(u16, Vec<u8>)]| -> Vec<u8> {
             let var_here = part
@@ -1039,6 +1164,21 @@ impl SaOs {
         // Write the bonus (+ the spill, if any).
         let sb = self.sb.take().ok_or(Error::Internal)?;
         let mut os = Objset::open(sb, io.arc, self.os_id, io.txg, io.executor)?;
+        // A legacy → SA upgrade (the C `sa_add_projid` legacy branch): flip
+        // the dnode's bonus type **before** the bonus rewrite (C runs
+        // `dmu_set_bonustype(db, DMU_OT_SA, tx)` ahead of
+        // `sa_replace_all_by_template_locked`), committing the record so the
+        // durable dnode carries the new type; the following bonuslen / bonus
+        // writes (each syncing the record) then land the SA-form bonus.
+        if is_sa && hdl.bonustype != ot::SA {
+            // Load the dnode into this `Objset` instance first (the handle
+            // came from an earlier open; `set_bonuslen` / `set_bonus` below
+            // would load it on demand, but the flip must precede them).
+            os.bonus(hdl.objid, io.arc, io.txg, io.executor)?;
+            let dn = os.dnode(hdl.objid).ok_or(Error::NotFound)?;
+            dn.set_bonus_type(ot::SA);
+            os.commit_dnode(hdl.objid, io.txg, io.arc, io.executor)?;
+        }
         // Size the bonus to fit the laid-down data (C `dmu_set_bonus` resize,
         // before the fill). A legacy (ZNODE) bonus is pre-sized, so this is a
         // no-op shrink/grow within the same region; a dedicated SA bonus grows
@@ -1084,9 +1224,18 @@ impl SaOs {
     }
 
     /// Find-or-add a layout in the layout ZAP (C `sa_find_layout`): search
-    /// the in-memory layouts by hash + attrs; if found, return the number;
-    /// else add it (a new lot_num past the highest existing) and persist it
-    /// to the layout ZAP (a decimal name → attr array).
+    /// the in-memory layouts by **hash + attr count**; if found, return the
+    /// number; else add it (a new lot_num past the highest existing) and
+    /// persist it to the layout ZAP (a decimal name → attr array).
+    ///
+    /// The match is order-**insensitive**: `sa_layout_info_hash` is a set
+    /// hash (C `sa.c:287`, an XOR of per-attr table entries), and C compares
+    /// `sa_lot_hash == hash && sa_lot_attr_count == attr_count` — never the
+    /// attr order. A layout loaded from the layout ZAP keeps its on-disk
+    /// (C) order, while the write path hands us a canonically sorted set;
+    /// an order-sensitive comparison would miss the match and mint a
+    /// redundant duplicate lot for the same logical layout (shifting every
+    /// later lot number off the C parity).
     fn find_or_add_layout<E: ZioExecutor>(
         &mut self,
         attrs: &[(u16, Vec<u8>)],
@@ -1094,22 +1243,29 @@ impl SaOs {
     ) -> OxideResult<u64> {
         let attr_nums: Vec<u16> = attrs.iter().map(|(a, _)| *a).collect();
         let hash = sa_layout_info_hash(&attr_nums);
-        // Search the in-memory layouts.
+        // Search the in-memory layouts (C `sa_find_layout`: hash + count —
+        // order-insensitive, so a re-encode of the same logical lot keeps
+        // its number regardless of the attr order it was stored in).
         if let Some((_, lot)) = self
             .layouts
             .iter()
-            .find(|(_, lot)| lot.hash == hash && lot.attrs == attr_nums)
+            .find(|(_, lot)| lot.hash == hash && lot.attrs.len() == attr_nums.len())
         {
             return Ok(lot.lot_num);
         }
         // Not found: add it. The new lot_num is past the highest existing.
         let new_num = self.layouts.keys().max().map(|m| m + 1).unwrap_or(1);
-        // Persist to the layout ZAP.
+        // Persist to the layout ZAP in the C form: a bare little-endian u16
+        // array (C `sa_add_layout_entry`'s `zap_update(…, 2, attr_count,
+        // attrs, …)`, read back with `za_num_integers` — the same shape
+        // `create_zpl` emits for layout 2). `sa_lot_parse` accepts both this
+        // and the engine framing, so the round-trip is unchanged.
         if self.layout_obj != 0 {
             let sb = self.sb.take().ok_or(Error::Internal)?;
             let mut layouts = Zap::open(sb, self.os_id, self.layout_obj, io)?;
             let name = new_num.to_string().into_bytes();
-            layouts.update_bytes(&name, &sa_lot_serialize(&attr_nums), io)?;
+            let lot_bytes: Vec<u8> = attr_nums.iter().flat_map(|a| a.to_le_bytes()).collect();
+            layouts.update_raw(&name, &lot_bytes, 2, attr_nums.len() as u64, io)?;
             let sb = layouts.close();
             self.sb = Some(sb);
         }
@@ -1247,7 +1403,7 @@ mod tests {
     use crate::arc::ArcCache;
     use crate::io::error::ZioError;
     use crate::io::zio::{MockExecutor, Zio};
-    use crate::sa::{sa_hdrsize, SA_LEGACY_ZPL_BONUSLEN, SA_ZPL_PROJID};
+    use crate::sa::{sa_hdrsize, SA_LEGACY_ZPL_BONUSLEN, SA_ZPL_ATTRS, SA_ZPL_PROJID};
     use oxidefs_core::Txg;
 
     const TXG: Txg = Txg::from_u64(1);
@@ -1816,5 +1972,150 @@ mod tests {
         }
         // The dynamic projid (attr 16) round-trips too — the whole point.
         assert_eq!(read_u64(&saos, &hdl, 16), 42, "zpl_projid = 42");
+    }
+
+    // -- legacy → SA upgrade (spine #3 I3: C `sa_add_projid`'s legacy branch) --
+
+    #[test]
+    fn znode_legacy_bonus_upgrades_to_sa_with_projid() {
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        let os_id = os.id();
+        // A znode the engine wrote (the `zfs_sa_upgrade` starting point): a
+        // `DMU_OT_ZNODE` data object with the 264-byte legacy ZPL bonus, each
+        // attr carrying a recognizable per-attr value.
+        let legacy: [(u16, usize); 16] = [
+            (0, 16),
+            (1, 16),
+            (2, 16),
+            (3, 16),
+            (4, 8),
+            (5, 8),
+            (6, 8),
+            (7, 8),
+            (8, 8),
+            (9, 8),
+            (10, 8),
+            (11, 8),
+            (12, 8),
+            (13, 8),
+            (14, 32),
+            (15, 88),
+        ];
+        let mut bonus = vec![0u8; SA_LEGACY_ZPL_BONUSLEN];
+        let mut off = 0;
+        for (attr, len) in legacy {
+            bonus[off..off + len].fill((attr + 1) as u8);
+            off += len;
+        }
+        assert_eq!(
+            off, SA_LEGACY_ZPL_BONUSLEN,
+            "the 16 legacy attrs span the bonus"
+        );
+        os.create_object(
+            100,
+            DBLKSZ,
+            ot::PLAIN_FILE_CONTENTS,
+            ot::ZNODE,
+            &bonus,
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        let sb = os.close();
+
+        let mut saos = SaOs::new(sb, os_id);
+        let io = ZapIo::new(TXG, &a, &dev);
+        // The C ZPL state: the 22 uppercase `ZPL_*` attrs, `ZPL_PROJID` at 21.
+        saos.create_zpl(&io).expect("create_zpl");
+        assert_eq!(
+            saos.attr_num_by_name("ZPL_PROJID"),
+            Some(21),
+            "the C state registers ZPL_PROJID at 21"
+        );
+
+        // The starting handle: the legacy form — 264 B, the 16 legacy attrs
+        // read through layout 0.
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        assert_eq!(hdl.bonustype, ot::ZNODE, "the legacy ZPL bonus type");
+        assert_eq!(
+            hdl.bonus.len(),
+            SA_LEGACY_ZPL_BONUSLEN,
+            "the 264 B legacy bonus"
+        );
+        let mut captured: Vec<(u16, Vec<u8>)> = Vec::new();
+        for (attr, len) in legacy {
+            let mut out = vec![0u8; len];
+            saos.lookup(&hdl, attr, &mut out).expect("lookup legacy");
+            assert_eq!(out, vec![(attr + 1) as u8; len], "legacy attr {attr} read");
+            captured.push((attr, out));
+        }
+
+        // The upgrade (C `sa_add_projid`'s legacy branch): add the dynamic
+        // `ZPL_PROJID` (attr 21) = 42 — the bonus type flips to `DMU_OT_SA`
+        // and the record re-lays in the SA form.
+        saos.upgrade_to_sa(&hdl, &[(21, 42u64.to_le_bytes().to_vec())], &io)
+            .expect("upgrade_to_sa");
+
+        // The end state (the pinned C shape): a `DMU_OT_SA` bonus of 280 B
+        // (8 hdr + 264 legacy + 8 projid — no spill) under a **new** layout 3
+        // (layout 2 is the seeded ZPL lot, so the legacy+projid set is its
+        // own lot).
+        let hdl = saos.handle_get(100, &io).expect("handle_get");
+        assert_eq!(hdl.bonustype, ot::SA, "the bonus type flipped to DMU_OT_SA");
+        assert_eq!(hdl.bonus.len(), 280, "8 hdr + 264 legacy + 8 projid");
+        assert!(
+            hdl.spill.is_none(),
+            "280 B of attrs fit the 320 B SA bonus — no spill"
+        );
+        assert_eq!(
+            sa_hdrsize(&hdl.bonus),
+            8,
+            "a DMU_OT_SA bonus carries the 8-byte SA header"
+        );
+        assert_eq!(
+            hdl.bonus_tab.layout, 3,
+            "the legacy+projid lot is the new layout 3"
+        );
+        // Every legacy ZPL attr round-trips intact after the flip.
+        for (attr, val) in &captured {
+            let mut out = vec![0u8; val.len()];
+            saos.lookup(&hdl, *attr, &mut out)
+                .expect("lookup legacy after upgrade");
+            assert_eq!(out, *val, "legacy attr {attr} preserved");
+        }
+        // And the dynamic projid is there — the whole point.
+        assert_eq!(read_u64(&saos, &hdl, 21), 42, "ZPL_PROJID = 42");
+
+        // Re-attach from scratch (C `sa_setup`): the persisted layout ZAP
+        // carries the new lot in its C form (a bare LE-u16 array), and the
+        // re-opened state reads the upgraded bonus through it.
+        let master_obj = saos.master_obj();
+        let sb = saos.close().expect("close");
+        let mut saos2 = SaOs::new(sb, os_id);
+        saos2
+            .setup(master_obj, &SA_ZPL_ATTRS[16..22], &io)
+            .expect("setup");
+        let hdl = saos2.handle_get(100, &io).expect("handle_get");
+        assert_eq!(
+            hdl.bonustype,
+            ot::SA,
+            "the persisted bonus type survives the re-open"
+        );
+        assert_eq!(
+            hdl.bonus_tab.layout, 3,
+            "the C-framed layout 3 parsed from the ZAP"
+        );
+        assert_eq!(
+            read_u64(&saos2, &hdl, 21),
+            42,
+            "ZPL_PROJID survives the re-open"
+        );
+        let mut out = [0u8; 8];
+        saos2
+            .lookup(&hdl, 5, &mut out)
+            .expect("lookup mode after re-open");
+        assert_eq!(out, [6u8; 8], "the legacy mode attr survives the re-open");
     }
 }

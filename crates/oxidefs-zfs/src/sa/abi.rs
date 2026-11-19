@@ -627,11 +627,15 @@ pub const SA_ZPL_ATTRS: [SaAttrReg; 22] = [
     },
 ];
 
-/// The C ZPL layout (C `zfs_sa_layout`, `module/zfs/zfs_sa.c`) — the 15 modern
-/// ZPL attrs the ZPL znode bonus carries, in C's exact (unsorted) order. This
-/// is layout **2** on disk (C's layout 1 is the dummy empty layout, and 0 is
-/// `SA_NO_LAYOUT`); its value byte-compares to the I0 golden's SA
-/// attr-layouts ZAP entry `2 = [5 6 4 12 13 7 11 0 1 2 3 8 21 16 19]` (obj 36).
+/// The C ZPL layout (C `zfs_sa_layout`, `module/zfs/zfs_sa.c`) — the 15
+/// modern ZPL attrs the ZPL znode bonus carries, in C's exact (unsorted)
+/// order, incl. `ZPL_PROJID` (21). This is layout **2** on the
+/// `create_zpl` native-creation surface. Note the byte-copy I0 golden's
+/// layout ZAP entry "2" is the **14-attr** form without `ZPL_PROJID`
+/// (`[5 6 4 12 13 7 11 0 1 2 3 8 16 19]`, `dsl/fixtures/zpl_obj36_1.bin` —
+/// C 2.4.4 imports and decodes exactly that shape; the I2 live-C leg
+/// passed on it), and layout matching is content-based (hash + count), so
+/// both surfaces coexist without conflict.
 pub const SA_ZPL_LAYOUT: [u16; 15] = [5, 6, 4, 12, 13, 7, 11, 0, 1, 2, 3, 8, 21, 16, 19];
 
 // ─────────────────────────────────────────────────────────────────────

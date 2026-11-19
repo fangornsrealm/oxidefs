@@ -538,20 +538,59 @@ impl Zfs {
     /// Set `zoid`'s project id (C `zfs project -s` / `security.zfs.projectid`
     /// → the dynamic `SA_ZPL_PROJID` SA attr).
     ///
-    /// The id is stored in the zfsfs znode record (`zn_projid`) — the
-    /// zfsfs-native home for the per-znode project id (zfsfs znodes are table
-    /// records, not the C `z_is_sa` bonus record). `0` clears it (C:
-    /// `ZFS_DEFAULT_PROJID` / "unset").
+    /// On a [`Layout::Zfsfs`] mount the id is stored in the zfsfs znode
+    /// record (`zn_projid`) — the zfsfs-native home for the per-znode
+    /// project id (zfsfs znodes are table records, not the C `z_is_sa`
+    /// bonus record). On a [`Layout::C`] mount it is the znode's dynamic
+    /// `ZPL_PROJID` SA attr (attr 21 in the C ZPL state): a legacy
+    /// (`DMU_OT_ZNODE`-bonus) znode is upgraded to the SA form first (C
+    /// `sa_add_projid`'s legacy branch: `dmu_set_bonustype(db, DMU_OT_SA, tx)`
+    /// + the full bulk snapshot), an SA znode's attr is set or removed. A
+    /// dataset without the SA state (a simplified fixture) rejects the op
+    /// (C `zfs_sa_upgrade`'s `!zfs_sa_upgrade` guard); directories are
+    /// rejected on both layouts (C: project ids are per-regular-file).
+    /// `0` clears it (C: `ZFS_DEFAULT_PROJID` / "unset").
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`], [`Error::IsADirectory`].
+    /// [`Error::NotFound`], [`Error::IsADirectory`], [`Error::NotSupported`
+    /// (a [`Layout::C`] dataset without the SA state)].
     pub fn set_projid(&mut self, zoid: u64, projid: u64, txg: Txg) -> OxideResult<()> {
-        self.inner.layout.require_zfsfs_layout()?;
         let c = &mut self.inner;
         let mut rec = read_znode_record(c, zoid, txg)?;
         if rec.ftype() == S_IFDIR {
             return Err(Error::IsADirectory);
+        }
+        if c.layout == Layout::C {
+            // C `sa_add_projid`: the id is the dynamic `ZPL_PROJID` SA attr
+            // (attr 21 in the C ZPL state).
+            let io = zap_io(c, txg);
+            let sa_master = c_sa_master_obj(c, txg);
+            if sa_master == 0 {
+                return Err(Error::NotSupported);
+            }
+            let mut sa = SaOs::new(c.sb.clone(), c.os_id);
+            sa.setup(sa_master, &C_ZPL_DYNAMIC_ATTRS, &io)?;
+            let projid_attr = sa
+                .attr_num_by_name("ZPL_PROJID")
+                .ok_or(Error::NotSupported)?;
+            let hdl = sa.handle_get(zoid, &io)?;
+            let is_sa = hdl.bonustype == ot::SA;
+            if projid == 0 {
+                // Clear: drop the attr if present (C `sa_remove`); a legacy
+                // znode never carried it — nothing to do.
+                if is_sa {
+                    sa.remove(&hdl, projid_attr, &io)?;
+                }
+            } else if is_sa {
+                sa.update(&hdl, projid_attr, &projid.to_le_bytes(), &io)?;
+            } else {
+                // Legacy → SA upgrade (C `sa_add_projid`'s legacy branch).
+                sa.upgrade_to_sa(&hdl, &[(projid_attr, projid.to_le_bytes().to_vec())], &io)?;
+            }
+            c.sb = sa.close()?;
+            self.commit_op(txg, zoid, build_projid_itx(zoid))?;
+            return Ok(());
         }
         rec.zn_projid = projid;
         write_znode_record(c, zoid, &rec, txg)?;

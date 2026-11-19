@@ -351,7 +351,10 @@ impl Objset {
 
     /// Write block `blkid` of object `objid` (C `dmu_write`), committing it
     /// durably in the crash-consistent order (data → interior → dnode record →
-    /// superblock). The dnode is allocated on first use (C `THT_NEWOBJECT`).
+    /// superblock). An already-registered object's dnode is **loaded** (C
+    /// `dnode_hold` — its bonus, type, and block map are preserved); a
+    /// never-allocated object's dnode is allocated on first use (C
+    /// `THT_NEWOBJECT`).
     ///
     /// The write runs against the **shared** dnode handle (C: the same
     /// `dnode_t *` the objset registry, the tx's holds, and every dbuf name)
@@ -372,12 +375,26 @@ impl Objset {
     ) -> OxideResult<()> {
         // The shared dnode handle (C: the `os_dnodes` registry hands out the
         // same `dnode_t *`; the commit below is `dnode_t` methods on it).
+        // An object a **prior** instance already allocated is registered in
+        // the durable record — load it (C `dnode_hold`), keeping its bonus,
+        // type, and block map; only a never-allocated object gets a fresh
+        // dnode (C `THT_NEWOBJECT`). Re-allocating an existing one would
+        // mint a bonus-less record at a new offset and orphan the registered
+        // one — its bonus and earlier blocks are lost on the next sync.
         let dn = if let Some(dn) = self.dnodes.get(&objid) {
             Arc::clone(dn)
         } else {
-            let dn = self.allocate_dnode(objid, txg)?;
-            self.dnodes.insert(objid, Arc::clone(&dn));
-            dn
+            match self.record().objects.get(&objid) {
+                Some(&offset) => {
+                    self.load_dnode(objid, offset, arc, txg, executor)?;
+                    Arc::clone(self.dnodes.get(&objid).expect("object just loaded"))
+                }
+                None => {
+                    let dn = self.allocate_dnode(objid, txg)?;
+                    self.dnodes.insert(objid, Arc::clone(&dn));
+                    dn
+                }
+            }
         };
 
         // Reserve the block slot (C `dnode_alloc_block`), then make it durable.

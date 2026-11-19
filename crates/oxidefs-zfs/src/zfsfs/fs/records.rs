@@ -220,8 +220,16 @@ pub(super) fn read_c_znode_record(c: &Inner, zoid: u64, txg: Txg) -> OxideResult
     rec.zn_flags = links.saturating_sub(1) as u32 & ZnodeRecord::NLINKS_BITS;
     rec.zn_uid = sa_u64(&sa, &hdl, 12)?;
     rec.zn_gid = sa_u64(&sa, &hdl, 13)?;
-    // `zn_projid` is the dynamic `zpl_projid` SA attr (registered at 16+) —
-    // read in I3 (0 = unset).
+    // `zn_projid` is the dynamic `ZPL_PROJID` SA attr (attr 21 in the C ZPL
+    // state): absent from a legacy znode's layout, or from a dataset with no
+    // SA state — `0` = unset (C `ZFS_DEFAULT_PROJID`).
+    if let Some(projid_attr) = sa.attr_num_by_name("ZPL_PROJID") {
+        match sa_u64(&sa, &hdl, projid_attr) {
+            Ok(v) => rec.zn_projid = v,
+            Err(Error::NotFound) => {} // absent from the layout — unset
+            Err(e) => return Err(e),
+        }
+    }
     Ok(rec)
 }
 
@@ -274,11 +282,18 @@ pub(super) fn write_znode_record(
 }
 
 /// Write the znode record of a [`Layout::C`] dataset at `zoid` (K9 G3.3 I3):
-/// a C znode's record is its dnode's bonus — the 264-byte legacy ZPL SA bonus
-/// (the C `znode_phys_t`). Create the dnode on the first write, rewrite its
-/// bonus thereafter (the dnode's `dn_bonuslen` already spans it). The
-/// `sync_dnode_record` at the end of each op persists the record + superblock
-/// (write-through; no separate header write).
+/// a C znode's record is its dnode's bonus.
+///
+/// An SA znode (C `zfs_sa_upgrade`'d — bonus type `DMU_OT_SA`) carries the
+/// record in the SA form: rewrite the nine record attrs (the four 16-byte
+/// timestamps, mode, size, links, uid, gid — attr numbers 0–13 are identical
+/// in the legacy and ZPL tables) through the SA engine, preserving every
+/// other present attr (the rest of the legacy set + the dynamic attrs, incl.
+/// `ZPL_PROJID`). A legacy znode (bonus type `DMU_OT_ZNODE`) keeps the
+/// 264-byte legacy ZPL bonus (the C `znode_phys_t`): create the dnode on the
+/// first write, rewrite its bonus thereafter (the dnode's `dn_bonuslen`
+/// already spans it). The `sync_dnode_record` at the end of each op persists
+/// the record + superblock (write-through; no separate header write).
 ///
 /// The dnode's `dn_type` is the C data type for the znode's file type — a
 /// regular file is `DMU_OT_PLAIN_FILE_CONTENTS`, a directory `DMU_OT_ZAP` —
@@ -293,6 +308,47 @@ pub(super) fn write_c_znode_record(
     rec: &ZnodeRecord,
     txg: Txg,
 ) -> OxideResult<()> {
+    let io = zap_io(c, txg);
+    // The SA branch (C `zfs_znode_sa_write`): only an SA znode (bonus type
+    // `DMU_OT_SA`) on a dataset with the SA state takes it — a legacy
+    // znode's record stays the 264-byte ZPL bonus below.
+    let sa_master = c_sa_master_obj(c, txg);
+    if sa_master != 0 {
+        let mut sa = SaOs::new(c.sb.clone(), c.os_id);
+        sa.setup(sa_master, &C_ZPL_DYNAMIC_ATTRS, &io)?;
+        // A new zoid (create / mkdir) has no dnode yet — `NotFound` falls
+        // through to the legacy bonus path below, which creates it.
+        match sa.handle_get(zoid, &io) {
+            Ok(hdl) if hdl.bonustype == ot::SA => {
+                // The nine record attrs (attr numbers 0–13, identical in
+                // both tables); every other present attr (the rest of the
+                // legacy set + the dynamic ones, incl. `ZPL_PROJID`) is
+                // retained in place by `update_attrs`.
+                let ts = |sec: u64| {
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&sec.to_le_bytes());
+                    b.to_vec()
+                };
+                let overrides: [(u16, Vec<u8>); 9] = [
+                    (0, ts(rec.phys.zn_atime)),
+                    (1, ts(rec.phys.zn_mtime)),
+                    (2, ts(rec.phys.zn_ctime)),
+                    (3, ts(rec.phys.zn_crtime)),
+                    (5, rec.zn_mode.to_le_bytes().to_vec()),
+                    (6, rec.zn_size.to_le_bytes().to_vec()),
+                    (8, (rec.link_count() as u64).to_le_bytes().to_vec()),
+                    (12, rec.zn_uid.to_le_bytes().to_vec()),
+                    (13, rec.zn_gid.to_le_bytes().to_vec()),
+                ];
+                sa.update_attrs(&hdl, &overrides, &io)?;
+                c.sb = sa.close()?;
+                return Ok(());
+            }
+            Ok(_) => {}                // a legacy znode — the 264-byte bonus path below
+            Err(Error::NotFound) => {} // a new zoid — created below
+            Err(e) => return Err(e),
+        }
+    }
     let bonus = c_znode_bonus(rec, txg.to_u64());
     // C regular files are `DMU_OT_PLAIN_FILE_CONTENTS`; directories are
     // `DMU_OT_ZAP` (their child map). `DMU_OT_ZNODE` is the *bonus* type,

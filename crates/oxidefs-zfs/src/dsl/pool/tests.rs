@@ -33,6 +33,7 @@ mod snaps;
 mod space;
 mod sync;
 mod upgrade;
+mod vfs_c;
 mod volumes;
 
 use common::*;

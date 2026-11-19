@@ -2301,6 +2301,24 @@ impl DslPool {
             }
         }
 
+        // A dnode-array block may have been re-allocated to a fresh offset
+        // this pass (the g9 guard — C's reservation is too small for a
+        // 16 KiB in-place rewrite — or a level-0 hole at import). Objects
+        // that were *already* C-views (packed in a prior sync) keep their
+        // registry slot and index, but their `c_views` entry still names the
+        // block's **old** blkptr. Refresh every C-view slot packed in a
+        // block to the block's current blkptr so reads land on the live
+        // block: the ARC keys buffers by bookmark, so a stale sibling c_view
+        // re-caching the old block's bytes under the shared bookmark would
+        // return zero slots (and `Corrupt`) for objects converged onto the
+        // fresh one. `cow_homes` records are untouched: `cow_c_view` drops
+        // their `c_views` entry, so this only refreshes live C-views, never
+        // a COW'd raw home. (The [`Self::assemble_mos_root`] twin does the
+        // same after its level-0 loop.)
+        for (i, bp) in level0.iter().enumerate() {
+            self.sb.refresh_c_view_block(dsobj, i as u64, *bp);
+        }
+
         // Converge the RAW records to the array slots (the registry now
         // names the durable slot, and `c_views` names it for the ARC),
         // then free the working copies. Convergence first: a later write
