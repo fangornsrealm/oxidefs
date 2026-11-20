@@ -316,6 +316,79 @@ impl AnyPool {
         res.and_then(|_| self.commit())
     }
 
+    /// `zfs send <dataset> [-i <from>] [--raw] [-s]` — stream the
+    /// dataset's send stream to `io` (fd `fd`) on whichever backend owns
+    /// the pool (C `zfs_send` is backend-agnostic — both backends drive
+    /// the same `dmu_send` over their data plane).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::send`] / [`SpaPool::send`].
+    pub fn send<Io: FdIo>(
+        &mut self,
+        name: &str,
+        from: Option<&str>,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        raw: bool,
+        resumable: bool,
+    ) -> OxideResult<Io> {
+        match self {
+            Self::Engine(pool) => pool.send(name, from, txg, io, fd, raw, resumable),
+            // The CLI has no key surface (C `zfs loadkey`); a keyed
+            // dataset's send fails inside the backend with the key error.
+            Self::Spa(pool) => pool.send(name, from, txg, io, fd, raw, resumable, None),
+        }
+    }
+
+    /// `zfs send -t <token>` (C `zfs_send_resume`): resume the token's
+    /// **source** (see [`Pool::send_resume`]).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::send_resume`] / [`SpaPool::send_resume`].
+    pub fn send_resume<Io: FdIo>(
+        &mut self,
+        token: &ResumeToken,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        raw: bool,
+    ) -> OxideResult<Io> {
+        match self {
+            Self::Engine(pool) => pool.send_resume(token, txg, io, fd, raw),
+            Self::Spa(pool) => pool.send_resume(token, txg, io, fd, raw, None),
+        }
+    }
+
+    /// `zfs receive [-F] [-s]` — replay the stream into `name` (C
+    /// `zfs_receive`; the target's pre-state gates — incremental anchor,
+    /// resume match, `-F` overwrite — are backend-shared via the dataset
+    /// layer).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::receive`] / [`SpaPool::receive`].
+    pub fn receive<Io: FdIo>(
+        &mut self,
+        name: &str,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        force: bool,
+        resumable: bool,
+    ) -> OxideResult<ReceiveOutcome> {
+        match self {
+            // The engine bounds the target to its vdev (C `zfs receive`
+            // capacity); the SPA backend sizes in-pool targets itself.
+            Self::Engine(pool) => {
+                pool.receive(name, pool.info().size, txg, io, fd, force, resumable)
+            }
+            Self::Spa(pool) => pool.receive(name, 0, txg, io, fd, force, resumable),
+        }
+    }
+
     /// Commit a mutation on the SPA backend (K4): the txg sync re-packs the
     /// C-visible MOS and rewrites the labels — the same commit `ofs create`
     /// / `ofs destroy` run after a SPA mutation (without it a C import reads

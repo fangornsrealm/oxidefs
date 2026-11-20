@@ -2,7 +2,8 @@
 //! a receive-stream descriptor (wire-parity mode).
 //!
 //! Engine mode drives the real `zfs receive` (C `libzfs_sendrecv`'s receive
-//! path) over the engine's [`oxidefs_server::engine::Pool`].  The stream
+//! path) over whichever registered pool owns the target
+//! ([`oxidefs_server::engine::AnyPool`] — C `zfs_open`).  The stream
 //! comes from stdin (fd 0) unless `-i FILE` names a file; the resume token
 //! (a resumable stream received with `-s`) goes to stderr so stdout stays
 //! stream-only.
@@ -15,7 +16,8 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_RECEIVE};
 use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
 
 /// Engine mode: drive the real `zfs receive` (C `libzfs_sendrecv`'s
-/// receive path) over the engine's [`oxidefs_server::engine::Pool`].
+/// receive path) over the registered pool
+/// ([`oxidefs_server::engine::AnyPool`], C `zfs_open`).
 ///
 /// rc 0 on success (with the resume token on stderr when the receive
 /// tracked one), rc 1 + C-parity text on failure.
@@ -28,7 +30,7 @@ fn receive_engine(
 ) {
     use std::os::fd::AsRawFd;
 
-    use oxidefs_server::engine::{Pool, RawFdIo, ReceiveOutcome};
+    use oxidefs_server::engine::{AnyPool, RawFdIo, ReceiveOutcome};
 
     // C `zfs receive` requires the target argument.
     let target = match target {
@@ -41,7 +43,7 @@ fn receive_engine(
 
     let root = oxidefs_server::engine::default_root();
     let pool_name = target.split('/').next().unwrap_or(target);
-    let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let mut pool = match AnyPool::open(&root, pool_name) {
         Ok(p) => p,
         Err(e) => {
             eprintln!(
@@ -66,16 +68,8 @@ fn receive_engine(
     };
     let fd = file.as_ref().map_or(0, |f| f.as_raw_fd() as u64);
 
-    // The target dataset's capacity is bounded by the pool (C `zfs
-    // receive`: the stream must fit the pool's free space).  In this
-    // engine each dataset gets its own vdev file, so the target is
-    // sized to the pool's vdev — the same convention as `ofs fs format
-    // --size <pool-size>`.
-    let size = pool.info().size;
-
     match pool.receive(
         target,
-        size,
         Txg::MINIMUM,
         RawFdIo::new(),
         fd,

@@ -2,8 +2,10 @@
 //! a send-stream descriptor (wire-parity mode).
 //!
 //! Engine mode drives the real `zfs send` (C `libzfs_sendrecv`'s full path)
-//! over the engine's [`oxidefs_server::engine::Pool`], and `zfs send -t
-//! <token>` (C `zfs_send_resume`) — the token identifies the **source**
+//! over whichever registered pool owns the dataset ([`oxidefs_server::engine::AnyPool`
+//! — C `zfs_open` opens the SPA-registered pool when the name is
+//! registered there, else the engine pool), and `zfs send -t <token>`
+//! (C `zfs_send_resume`) — the token identifies the **source**
 //! dataset, so the pool is derived from the token and no positional is
 //! taken. The stream bytes go to
 //! stdout (fd 1) / from stdin (fd 0) — or to / from the files named with
@@ -19,8 +21,9 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_SEND};
 use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
 
 /// Engine mode: drive the real `zfs send` (C `libzfs_sendrecv`'s full
-/// path) over the engine's [`oxidefs_server::engine::Pool`], or a resume
-/// send (C `zfs_send_resume`) when `-t <token>` names one.
+/// path) over the registered pool ([`oxidefs_server::engine::AnyPool`],
+/// C `zfs_open`), or a resume send (C `zfs_send_resume`) when `-t <token>`
+/// names one.
 ///
 /// rc 0 on success (C `zfs send` is silent), rc 1 + C-parity text on
 /// failure.
@@ -34,7 +37,7 @@ fn send_engine(
     output: Option<&str>,
 ) {
     use oxidefs_core::Error;
-    use oxidefs_server::engine::{Pool, RawFdIo, ResumeToken};
+    use oxidefs_server::engine::{AnyPool, RawFdIo, ResumeToken};
 
     // ── C `zfs send -t <token>`: resume the token's source ─────────────────
     // The token identifies the **source** dataset (its `toname` / `toguid`;
@@ -55,7 +58,7 @@ fn send_engine(
         let to_name = token.to_name.clone().unwrap_or_default();
         let source = to_name.trim_end_matches("@--head--").to_string();
         let pool_name = source.split('/').next().unwrap_or(&source);
-        let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
+        let mut pool = match AnyPool::open(&root, pool_name) {
             Ok(p) => p,
             Err(_) => {
                 // C `guid_to_name` failure (the aux names the token's raw
@@ -98,7 +101,7 @@ fn send_engine(
 
     let root = oxidefs_server::engine::default_root();
     let pool_name = dataset.split('/').next().unwrap_or(dataset);
-    let mut pool = match Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let mut pool = match AnyPool::open(&root, pool_name) {
         Ok(p) => p,
         Err(e) => {
             eprintln!(
@@ -114,7 +117,7 @@ fn send_engine(
     // A full stream (C `zfs send <ds>`), a raw stream (C `zfs send --raw`,
     // unencrypted — the raw feature set), or a birth-gated delta (`--from`,
     // C `zfs send -i`); resumable when `--resumable` (the receive-side
-    // state tracker — what a `receive -s` needs); `Pool::send`
+    // state tracker — what a `receive -s` needs); the backend
     // mounts the dataset first (ZIL-clean — the send precondition).
     match pool.send(
         dataset,
