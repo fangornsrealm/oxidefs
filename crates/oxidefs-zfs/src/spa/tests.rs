@@ -18,3 +18,4 @@ mod live_export;
 mod scan;
 mod sync;
 mod vdev;
+mod wedge_probe;

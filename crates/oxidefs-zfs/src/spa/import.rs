@@ -588,12 +588,18 @@ impl Spa {
                 e
             })?;
 
-        // An imported pool's ZAP layout is best-effort (the on-disk
-        // `vdev_zap_*` keys are not re-read here): derive it from the
-        // current leaf count and the data top's label metaslab surface so a
-        // K7-4 `vdev_add` on the imported pool stamps a coherent layout for
-        // the pre-existing vdevs (an added top's vdevs still get no ZAP key
-        // — the bound-check in `vdev_mos_config_generate` handles that).
+        // An imported pool's per-vdev ZAP ids are the MOS config's **real**
+        // ids (C `vdev_alloc`'s VDEV_ALLOC_LOAD loads the same keys, vdev.c:
+        // 1002-1047): C allocates the ZAPs wherever its own allocator places
+        // them — not the canonical 128+ block — so a K7-4 `vdev_add`'s
+        // re-emit (`commit_mos_config`) must stamp the live real ids for the
+        // pre-existing vdevs (an added top's vdevs still get no ZAP key —
+        // the bound-check in `vdev_mos_config_generate` handles that).
+        // Stamping the derive for a C-created pool names freed objects and a
+        // C re-import panics on the first `zap_add` (the P08 `a2b_add`
+        // wedge). The derive is the fallback only: a config without a live
+        // zap layout (no `has_per_vdev_zaps` sentinel, no keys, or a
+        // dangling id) falls back to the leaf-count-derivation.
         // Computed before `vdevs` is moved into the struct below.
         let top_asize = if vdevs[top_idx].asize() > 0 {
             vdevs[top_idx].asize()
@@ -604,7 +610,12 @@ impl Spa {
             .ms_shift
             .unwrap_or_else(|| crate::vdev::metaslab_shift_for(top_asize));
         let ms_count = (top_asize >> ms_shift).max(1) as usize;
-        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
+        let mut vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
+        if let Some((top, leaves, root)) = dsl.read_real_vdev_zaps(Txg::from_u64(txg_number)) {
+            vdev_zaps.top_zap = top;
+            vdev_zaps.leaf_zaps = leaves;
+            vdev_zaps.root_zap = root;
+        }
 
         // The executor's leg list is frozen here (see `Spa::fanout_legs`):
         // at import, the current table **is** the fan-out set.

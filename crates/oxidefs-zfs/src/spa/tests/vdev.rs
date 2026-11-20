@@ -2661,3 +2661,90 @@ pub(super) fn build_node_replacing_constructs_and_opens() {
     vdev_open(vd, 0).expect("a replacing node opens like a mirror");
     assert_eq!(vd.state(), crate::vdev::VdevState::Healthy);
 }
+
+/// P08 `a2b_add` wedge regression (W5.2b): a C-created pool's per-vdev ZAP
+/// ids sit wherever C's allocator placed them — **not** oxide's canonical
+/// 128+ block (the p08ab forensics: the real ZAPs are 64-67, the derived
+/// 129 is a freed dnode). An import must read the MOS config's real ids
+/// and carry them through the `vdev_add` re-emit; stamping the derive
+/// instead names dead objects and a C re-import panics on the first
+/// `zap_add` (`metaslab.c:6345`, the `VERIFY0` on ENOENT).
+///
+/// The C shape is simulated with a real single-leaf pool (the ZAPs live at
+/// the canonical 128/129/130/131) whose MOS config's zap keys are rewritten
+/// onto **other live ZAP objects** — the same divergence class (real ids
+/// ≠ derived block) the C pool shows.
+#[test]
+pub(super) fn vdev_add_reemits_the_real_zap_ids_of_a_c_created_pool() {
+    let d0 = dev_arc(MemDevice::new(PSIZE));
+    let a0 = dev_arc(MemDevice::new(PSIZE));
+
+    // A single-leaf pool: the canonical layout's ZAPs are 128 (AVZ),
+    // 129 (top), 130 (leaf), 131 (root) — all live type-196 ZAP dnodes.
+    let mut spa = Spa::create(
+        "zaptest",
+        vec![("leg0".to_string(), VdevKind::Disk, d0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    let canonical = spa.vdev_zaps.clone();
+    assert_eq!(canonical.leaf_zaps.len(), 1);
+
+    // The C shape: the config's zap keys name **other** live ZAP objects —
+    // top → the AVZ's id, the leaf → the root's id, root → the top's id —
+    // where the derive would say 129 / [130] / 131.
+    let mut cshape = canonical.clone();
+    cshape.top_zap = canonical.vdev_zap_map;
+    cshape.leaf_zaps = vec![canonical.root_zap];
+    cshape.root_zap = canonical.top_zap;
+    let cfg = vdev_mos_config_generate(
+        &spa.vdevs,
+        &spa.name,
+        spa.guid,
+        spa.txg.lock().current_txg(),
+        POOL_STATE_ACTIVE,
+        spa.create_txg,
+        spa.dsl().metaslab_array_obj(),
+        &cshape,
+    );
+    let txg_number = spa.txg.lock().current_txg();
+    spa.dsl_mut()
+        .rewrite_mos_config(&cfg.pack_xdr(), Txg::from_u64(txg_number))
+        .unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+    let name = spa.name.clone();
+    drop(spa);
+
+    // The import must read the config's real ids — not derive the block.
+    let mut imported = Spa::import(vec![("leg0".to_string(), d0, PSIZE)], entropy())
+        .expect("the C-shaped pool imports");
+    assert_eq!(imported.name, name);
+    assert_ne!(
+        imported.vdev_zaps, canonical,
+        "the real ids are not the canonical block"
+    );
+    assert_eq!(
+        imported.vdev_zaps.top_zap, cshape.top_zap,
+        "the data top's `vdev_zap_top` is the config's real id (live, not derived)"
+    );
+    assert_eq!(imported.vdev_zaps.leaf_zaps, cshape.leaf_zaps);
+    assert_eq!(imported.vdev_zaps.root_zap, cshape.root_zap);
+
+    // The add's re-emit keeps them: the data top's key stays the live real
+    // id and the added leaf carries no key (the bound-check skips it).
+    imported
+        .vdev_add(
+            vec![("add0".to_string(), VdevKind::Disk, a0, PSIZE)],
+            &FixedTime(T1),
+        )
+        .unwrap();
+    let txg = Txg::from_u64(imported.txg.lock().current_txg());
+    let (top, leaves, root) = imported
+        .dsl
+        .read_real_vdev_zaps(txg)
+        .expect("the re-emitted config still carries a live zap layout");
+    assert_eq!(top, cshape.top_zap);
+    assert_eq!(leaves, cshape.leaf_zaps, "the added leaf is keyless");
+    assert_eq!(root, cshape.root_zap);
+}

@@ -534,6 +534,92 @@ impl DslPool {
         Ok(())
     }
 
+    /// The pool's **real** per-vdev ZAP object ids, read from the MOS's
+    /// trusted config (the `DMU_POOL_CONFIG` nvlist's `vdev_tree` zap keys —
+    /// the same values a C `zpool import` loads into `vd->vdev_top_zap` /
+    /// `vd->vdev_leaf_zap` / `vd->vdev_root_zap`; C `vdev_alloc`'s
+    /// VDEV_ALLOC_LOAD, vdev.c:1002-1047).
+    ///
+    /// C allocates the per-vdev ZAPs wherever its own allocator places them
+    /// (the p08ab forensics: the C-created pool's real ZAPs are 64-67, not
+    /// the canonical 128+ block) — so an import must carry the config's real
+    /// ids into the add re-emit ([`crate::spa::Spa`] `commit_mos_config`),
+    /// not a fresh derive: stamping the derived block names freed objects
+    /// and the C re-import panics on the first `zap_add` (the P08 `a2b_add`
+    /// wedge, `metaslab.c:6345`).
+    ///
+    /// `None` when the pool has no `has_per_vdev_zaps` sentinel, the config
+    /// tree carries no zap keys, or any named object is not a live dnode (a
+    /// dangling emit — the reader must never hand out a dead id). Read-only:
+    /// no dnode is allocated or freed.
+    #[must_use]
+    pub fn read_real_vdev_zaps(&self, txg: Txg) -> Option<(u64, alloc::vec::Vec<u64>, u64)> {
+        // (top, leaves in pre-order, root) — the caller stamps them onto the
+        // import's [`crate::vdev::label::VdevZapLayout`].
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let cfg_obj = {
+            let mut dir = Zap::open(self.sb.clone(), MOS_OBJSET_ID, 1, &io).ok()?;
+            dir.lookup(b"config", &io).ok()?
+        };
+        let mut mos =
+            Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec).ok()?;
+        let buf = {
+            let dn = mos.dnode(cfg_obj)?;
+            let maxblkid = dn.phys().dn_maxblkid;
+            let mut buf = alloc::vec::Vec::new();
+            for blkid in 0..=maxblkid {
+                buf.extend_from_slice(&mos.read(cfg_obj, blkid, txg, &self.arc, &self.exec).ok()?);
+            }
+            buf
+        };
+        // The config is stored XDR-packed (`nvlist_pack(..., NV_ENCODE_XDR)`,
+        // C `dsl_pool_sync`) — the native `unpack` rejects it; try native
+        // first, then XDR.
+        let cfg = Nvlist::unpack(&buf)
+            .or_else(|_| Nvlist::unpack_xdr(&buf))
+            .ok()?;
+        if cfg.get_bool("com.delphix:has_per_vdev_zaps") != Some(true) {
+            return None;
+        }
+        let tree = cfg.get_nvlist("vdev_tree")?;
+        let mut top = None;
+        let mut leaves = alloc::vec::Vec::new();
+        // Pre-order walk (the config tree is the same pre-order as the
+        // vdev table, `node_config`'s recursion): the first top's
+        // `vdev_zap_top` (C stamps it on the allocating top only) plus every
+        // leaf's `vdev_zap_leaf`, in order.
+        fn walk(vd: &Nvlist, top: &mut Option<u64>, leaves: &mut alloc::vec::Vec<u64>) {
+            if top.is_none() {
+                *top = vd.get_u64("com.delphix:vdev_zap_top");
+            }
+            if let Some(z) = vd.get_u64("com.delphix:vdev_zap_leaf") {
+                leaves.push(z);
+            }
+            if let Some(kids) = vd.get_nvlist_array("children") {
+                for k in kids {
+                    walk(k, top, leaves);
+                }
+            }
+        }
+        walk(tree, &mut top, &mut leaves);
+        let Some(top) = top else {
+            return None;
+        };
+        let root = tree.get_u64("com.klarasystems:vdev_zap_root")?;
+        if leaves.is_empty() {
+            return None;
+        }
+        // Every named object must be a live dnode — a freed id is the
+        // dangling emit this fix exists to catch (C panics on the first
+        // `zap_add` at it); refusing hands the caller the derive fallback.
+        let live = |id: u64| mos.dnode(id).is_some();
+        if !live(top) || !live(root) || !leaves.iter().copied().all(live) {
+            return None;
+        }
+        let _ = mos.close();
+        Some((top, leaves, root))
+    }
+
     /// Recover the last-assembled C-visible MOS block offsets (K4):
     /// [`Self::open`] resets the offset tracking, so without this the first
     /// re-assembly at [`Self::sync`] would allocate **fresh** blocks and
