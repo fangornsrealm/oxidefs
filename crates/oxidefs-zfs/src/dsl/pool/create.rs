@@ -86,6 +86,7 @@ impl DslPool {
             errlog_scrub: None,
             errlog_last: None,
             mutate_gate: MutateGate::default(),
+            persisted: BTreeMap::new(),
         })
     }
 
@@ -1199,6 +1200,7 @@ impl DslPool {
             errlog_scrub: None,
             errlog_last: None,
             mutate_gate: MutateGate::default(),
+            persisted: BTreeMap::new(),
         })
     }
 

@@ -1088,6 +1088,7 @@ impl Objset {
         lsize: u64,
         psize: u64,
         data: &[u8],
+        arc: &ArcCache,
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
@@ -1099,11 +1100,22 @@ impl Objset {
         let blkid = offset / dblksz;
         dn.alloc_block(0, blkid)?;
         dn.set_embedded_block(blkid, etype, compression, lsize, psize, data, txg)?;
-        self.refresh_used();
+
+        // Serialize the block map into the dnode tail (C `dnode_sync`): the
+        // embedded blkptr lives in the in-memory block map until this —
+        // without it the durable record (`dn.phys()`) carries the old tail
+        // and the block is lost on the next load.
+        let mut dirty = BTreeSet::new();
+        dirty.insert((0, blkid));
+        for anc in dn.ancestor_chain(0, blkid) {
+            dirty.insert(anc);
+        }
+        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)?;
+
         let dnode_bytes = dn.phys().to_bytes();
         let offset_rec = dn.dnode_offset;
-        self.sync_dnode_record(objid, &dnode_bytes, offset_rec, None, txg, executor)?;
-        Ok(())
+        self.refresh_used();
+        self.sync_dnode_record(objid, &dnode_bytes, offset_rec, Some(arc), txg, executor)
     }
 
     // -- accounting (C `dmu_objset_space` / `_used`) ---------------------

@@ -306,6 +306,15 @@ impl DslPool {
                 }
             }
         }
+        // The on-disk record state just read (the OLD layout's block-0
+        // extras restored the resume state, the NEW layout's pool-dir key
+        // restore in `open_new_layout` did) is the sync's persistence
+        // baseline: a later change (a receive setting / clearing the
+        // `INCONSISTENT` flag or the resume state) forces the rewrite.
+        let persisted = datasets
+            .iter()
+            .map(|(obj, d)| (*obj, (d.ds.is_inconsistent(), d.resume_state.clone())))
+            .collect();
         let mut pool = Self {
             sb,
             name: name.to_string(),
@@ -338,6 +347,7 @@ impl DslPool {
             errlog_scrub: None,
             errlog_last: None,
             mutate_gate: MutateGate::default(),
+            persisted,
         };
         // K4: recover the recorded data-objset root offsets from the on-disk
         // `ds_bp`s (the in-memory `data_root_offs` was reset above) so a

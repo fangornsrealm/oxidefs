@@ -334,6 +334,32 @@ pub(super) fn open_new_layout(
         })?;
     }
 
+    // Restore each dataset's resumable-receive state (a paused `receive -s`
+    // — the NEW layout's counterpart of the OLD layout's block-0 extras):
+    // the pool dir's `resume_token_<dsobj>` key (C-invisible), written by
+    // `write_dataset` and diffed by `DslPool::sync`. Absent → no state.
+    // Restored before the pool-open sweep, so a kept partial's resume state
+    // exempts it from `destroy_inconsistent` (C
+    // `dsl_dataset_has_resume_receive_state`).
+    {
+        let mut dir = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
+            crate::p07ab!("P07AB_OINL pool dir open (resume restore) failed: {e:?}");
+            e
+        })?;
+        for (dsobj, ds) in datasets.iter_mut() {
+            let key = format!("resume_token_{dsobj}");
+            match dir.lookup_bytes(key.as_bytes(), &io) {
+                Ok(bytes) => {
+                    let enc = String::from_utf8(bytes).map_err(|_| Error::Corrupt)?;
+                    ds.resume_state = Some(ResumeToken::decode(&enc).map_err(|_| Error::Corrupt)?);
+                }
+                Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let _sb = dir.close(); // read-only pass; the open's `sb` is the caller's
+    }
+
     Ok((datasets, root_ds))
 }
 

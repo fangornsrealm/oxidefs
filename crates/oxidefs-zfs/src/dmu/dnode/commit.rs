@@ -508,10 +508,28 @@ impl Dnode {
             // `used=0x0` with a 320-byte bonus; the old `space(true)` form
             // wrote `bonuslen` here).
             let mut inner = self.inner.lock();
-            inner.phys.clear_blocks(); // zeros the tail + nlevels/nblkptr/maxblkid
-            inner.phys.dn_nlevels = 1; // C keeps live dnodes at level 1 (see above)
-            inner.phys.dn_nblkptr = if inner.phys.dn_bonuslen > 0 { 1 } else { 0 };
-            inner.phys.dn_used = 0;
+            if inner.phys.dn_bonuslen > 0 {
+                // Bonus-holding dnode: the bonus occupies `tail[128..448]`
+                // (the region `blkptr[1]`/`blkptr[2]` would hold), so only
+                // `blkptr[0]` is exposed in the tail (see `tail_nblkptr`).
+                // Clear just that slot — `clear_blocks` would zero
+                // `tail[0..384]` and destroy the bonus, but a live dnode's
+                // bonus must survive its sync: C `dnode_sync` never touches
+                // `dn_bonus` (only the object-free path's `dnode_sync_free`
+                // memset does). Without this the receive's past-EOF `DRR_FREE`
+                // (sent before the object's `DRR_WRITE`, into an empty block
+                // map) would zero the bonus out from under the record.
+                inner.phys.set_blkptr(0, BlkPtr::ZERO);
+                inner.phys.dn_nlevels = 1; // C keeps live dnodes at level 1
+                inner.phys.dn_nblkptr = 1;
+                inner.phys.dn_maxblkid = 0;
+                inner.phys.dn_used = 0;
+            } else {
+                inner.phys.clear_blocks(); // zeros the tail + nlevels/nblkptr/maxblkid
+                inner.phys.dn_nlevels = 1; // C keeps live dnodes at level 1 (see above)
+                inner.phys.dn_nblkptr = 0;
+                inner.phys.dn_used = 0;
+            }
             return Ok(());
         }
 

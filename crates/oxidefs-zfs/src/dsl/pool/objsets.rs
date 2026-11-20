@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-dataset objset open / close and mounting.
 
+use oxidefs_kernel::fdio::FdIo;
+
 use super::*;
+
+use crate::dmu::sendrecv::{recv_into, RecvBegin, StreamReader};
+use crate::resume::ResumeToken;
 
 impl DslPool {
     /// Open `dsobj`'s **data objset** (C `dmu_objset_open` over the pool's
@@ -106,5 +111,53 @@ impl DslPool {
     pub fn adopt_dataset_objset_sb(&mut self, dsobj: u64, sb: DmuSuperblock) {
         self.sb = sb;
         self.data_dirty.insert(dsobj);
+    }
+
+    /// Replay a receive stream's body (after the caller's [`recv_begin`])
+    /// into `dsobj`'s **data objset** — C `dmu_recv`'s open →
+    /// `dmu_recv_stream` → close, driven with the pool's own ARC and
+    /// executor: the C-shape receive path needs this pool-level seam
+    /// because a [`Zfs`] engine's receive is gated to A-layout datasets
+    /// (and the pool's `arc` / `exec` are private to this type). The open
+    /// / close dance is the [`Self::open_dataset_objset`] /
+    /// [`Self::close_dataset_objset`] pair — the close adopts the dirty
+    /// superblock, so the pool's next [`Self::sync`] re-packs the received
+    /// records into the C-visible dnode array.
+    ///
+    /// # Arguments
+    ///
+    /// * `dsobj` — the target dataset (its data objset is the replay
+    ///   target; C `drc_objset`'s `ds->ds_objset_id`).
+    /// * `txg` — the transaction group the receive commits in.
+    /// * `stream` — the codec, positioned just past the `DRR_BEGIN`
+    ///   [`recv_begin`] consumed.
+    /// * `begin` — the validated BEGIN (its flags and resume state seed the
+    ///   receive).
+    ///
+    /// # Returns
+    ///
+    /// A `(result, resume_state)` pair — `result` is `Ok(())` when the
+    /// body replayed to a clean `DRR_END` (or the mapped error), and
+    /// `resume_state` the resumable-receive state reached, returned even
+    /// on a truncated stream (as in [`recv_into`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_dataset_objset`] for the open, and as [`recv_into`]
+    /// for the replay.
+    pub fn recv_into_dataset<Io: FdIo>(
+        &mut self,
+        dsobj: u64,
+        txg: Txg,
+        stream: &mut StreamReader<Io>,
+        begin: RecvBegin,
+    ) -> (OxideResult<()>, Option<ResumeToken>) {
+        let mut os = match self.open_dataset_objset(dsobj, txg) {
+            Ok(os) => os,
+            Err(e) => return (Err(e), None),
+        };
+        let (res, state) = recv_into(&mut os, &self.arc, txg, &self.exec, stream, begin);
+        self.close_dataset_objset(dsobj, os);
+        (res, state)
     }
 }

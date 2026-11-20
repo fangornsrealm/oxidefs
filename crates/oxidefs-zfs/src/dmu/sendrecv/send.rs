@@ -795,9 +795,47 @@ pub fn send_full<Io: FdIo>(
                 continue;
             }
             match dn.block(0, blkid) {
-                // Unallocated (never-written) slot: C does not visit it — no
-                // record.
-                None => {}
+                // An unallocated (never-written) slot: C does not visit it —
+                // no record — **unless** the dnode's raw tail carries an
+                // **embedded** block there (C `traverse_visitbp` reads the
+                // tail slot directly; a `dn_used == 0` dnode's block map is
+                // never seeded by `load_blocks`, so the map hides the inline
+                // slot that the record carries).
+                None => {
+                    if dnp.dn_nlevels == 1
+                        && blkid < dnp.dn_nblkptr as u64
+                        && BlkPtr::from_raw(dnp.blkptr_raw(blkid as usize)).is_embedded()
+                    {
+                        let raw = dnp.blkptr_raw(blkid as usize);
+                        let bp = BlkPtr::from_raw(raw);
+                        // The incremental inclusion rule matches the
+                        // allocated-block arm above (C `traverse_visitbp`
+                        // skips blocks born at/before `from_txg`).
+                        if !incremental || bp.birth_word[1] > begin.from_txg {
+                            if send_do_embed(&bp, begin.featureflags) {
+                                cookie.dump_write_embedded(
+                                    object_id,
+                                    blkid.wrapping_mul(dblksz),
+                                    dblksz,
+                                    &bp,
+                                )?;
+                            } else {
+                                // Decode the inline payload (LZ4 when
+                                // compressed) into a plain `DRR_WRITE` (C
+                                // `dmu_dump_write` on a non-embedded send).
+                                let data = Objset::decode_embedded_blkptr(raw)?;
+                                cookie.dump_write(
+                                    dnp.dn_type as u32,
+                                    object_id,
+                                    blkid.wrapping_mul(dblksz),
+                                    dblksz,
+                                    &bp,
+                                    &data,
+                                )?;
+                            }
+                        }
+                    }
+                }
                 // A freed block (a retained hole blkptr): DRR_FREE (always).
                 Some(bp) if bp.is_hole() => {
                     cookie.dump_free(object_id, blkid.wrapping_mul(dblksz), dblksz)?

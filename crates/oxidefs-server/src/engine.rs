@@ -107,7 +107,7 @@ pub use registry::{
 };
 pub use zpl::{
     error_message, resolve_path, zpl_create, zpl_mount, zpl_mount_in_pool, zpl_mount_in_pool_keyed,
-    zpl_vdev_path, ZplMount,
+    zpl_register_in_pool_key, zpl_vdev_path, ZplMount,
 };
 // The private helpers the sibling submodules and the tests share (a glob in
 // this module makes them reachable through each submodule's `use super::*;`).

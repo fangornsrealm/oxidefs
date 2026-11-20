@@ -83,6 +83,7 @@ use crate::io::error::ZioError;
 use crate::io::types::ZioPriority;
 use crate::io::zio::{Zio, ZioExecutor};
 use crate::metaslab::{array_from_bytes, array_to_bytes, MetaslabGroup};
+use crate::resume::ResumeToken;
 use crate::vdev::label::{system_hostname, VdevZapLayout};
 use crate::vdev::{metaslab_shift_for, ASHIFT_MAX, ASHIFT_MIN};
 use crate::zap::abi::MzapHeader;
@@ -453,6 +454,18 @@ pub struct DslPool {
     /// features and dataset properties are inside OX's modeled set; `Refused`
     /// (with the first violation named) otherwise.
     mutate_gate: MutateGate,
+    /// The dataset record state (the `INCONSISTENT` flag + the resume state)
+    /// **as last persisted to disk**, per dsobj — the baseline
+    /// [`Self::sync`] diffs against, so a receive's `INCONSISTENT` flag /
+    /// resume state (C `dmu_recv_begin_sync` / `save_resume_state`) and their
+    /// clearing (C `dmu_recv_end_sync`) survive a pool close→open: `sync`
+    /// rewrites any dataset whose current state differs from the baseline
+    /// (the OLD layout carries both in the block-0 extras, the NEW layout
+    /// the flag in the dataset bonus + the state in the pool dir's
+    /// `resume_token_<dsobj>` key). A missing entry is a dataset created
+    /// this session: its baseline is `(false, None)` (a fresh dataset is
+    /// consistent with no resume state), so creation never forces a write.
+    persisted: BTreeMap<u64, (bool, Option<ResumeToken>)>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

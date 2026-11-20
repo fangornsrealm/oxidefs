@@ -8,13 +8,17 @@ impl Dnode {
 
     /// The object's used space (C `dnode_space`): the sum of the
     /// allocated (non-hole) blocks' physical sizes, plus the bonus.
+    /// **Embedded** blocks are excluded — C never charges them to `dn_used`
+    /// (`dnode_diduse_space` is DVA-driven, and an embedded block carries no
+    /// DVA), so a dnode whose single block is embedded keeps `dn_used == 0`
+    /// (the C-embedded fixtures: objs 32/33, `used=0`).
     #[must_use]
     pub fn space(&self, include_children: bool) -> u64 {
         let inner = self.inner.lock();
         let mut s = 0u64;
         if include_children {
             for (_, _, bp) in inner.bptree.iter() {
-                if !bp.is_hole() {
+                if !bp.is_hole() && !bp.is_embedded() {
                     s += Self::block_size(bp);
                 }
             }

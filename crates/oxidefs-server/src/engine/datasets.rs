@@ -570,9 +570,10 @@ impl Pool {
     /// (a partial `receive -s`), and carry a saved resume state whose `to_guid`
     /// matches the stream's `drr_toguid` (C `dmu_recv_resume_begin_check`); the
     /// BEGIN's `resume_object` / `resume_offset` must match the saved state
-    /// (`resume_check`). The body is replayed onto the head's own objset (the
-    /// `recv_object` gate is relaxed for a resume stream, so re-declaring the
-    /// resume object reconciles rather than rejects); on success the target is
+    /// (`resume_check`). The body is replayed onto the head's own objset
+    /// (re-declaring the resume object reconciles it — C `receive_object`
+    /// never rejects an existing object; every stream kind takes the
+    /// reconcile path); on success the target is
     /// made consistent and its resume state cleared (C `dmu_recv_end_sync`).
     ///
     /// # Returns

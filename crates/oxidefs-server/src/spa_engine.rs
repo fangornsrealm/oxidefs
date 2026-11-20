@@ -33,16 +33,23 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use oxidefs_core::cabi::ZpoolScrubStat;
-use oxidefs_core::{Error, OxideResult};
+use oxidefs_core::cabi::{
+    ZpoolScrubStat, DMU_BACKUP_FEATURE_COMPRESSED, DMU_BACKUP_FEATURE_EMBED_DATA,
+    DMU_BACKUP_FEATURE_LARGE_BLOCKS, DMU_BACKUP_FEATURE_LARGE_DNODE, DMU_BACKUP_FEATURE_LZ4,
+    DMU_BACKUP_FEATURE_RESUMING, DMU_BACKUP_FEATURE_SA_SPILL, DMU_BACKUP_FEATURE_ZSTD, DMU_OST_ZFS,
+};
+use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::blockio::BlockIo;
+use oxidefs_kernel::fdio::FdIo;
 use oxidefs_kernel::sync::Arc;
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::FileBlockIo;
 use oxidefs_kernel::{entropy_arc, StdEntropy};
 use oxidefs_nvpair::Nvlist;
+use oxidefs_zfs::dmu::sendrecv::{recv_begin, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{DslDataset, POOL_SCAN_SCRUB};
-use oxidefs_zfs::io::ZioError;
+use oxidefs_zfs::io::{BlkPtr, ZioError};
+use oxidefs_zfs::resume::ResumeToken;
 use oxidefs_zfs::spa::Spa;
 use oxidefs_zfs::vdev::label::{
     vdev_label_clear, vdev_label_read_best_config, vdev_read_all_labels, vdev_uberblock_load,
@@ -55,7 +62,9 @@ use oxidefs_zfs::vdev::{ashift_candidates, VdevKind};
 /// device label, plus the raw [`Uberblock`] fields it contains.
 pub use oxidefs_zfs::vdev::label::{LabelInfo, Uberblock};
 
-use super::engine::{c_list_order, display_mountpoint, hidden_dataset_name, DatasetRow};
+use super::engine::{
+    c_list_order, display_mountpoint, hidden_dataset_name, DatasetRow, ReceiveOutcome,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -1255,6 +1264,607 @@ impl SpaPool {
                 return Ok(stat);
             }
             self.sync()?;
+        }
+    }
+
+    /// `zfs send` driver for this pool's C-layout dataset (W5.1, the C-shape
+    /// mirror of [`super::engine::Pool::send`]): resolve the dataset, gate on
+    /// a formed data plane, then mount the dataset's data objset
+    /// ([`DslPool::zpl_mount_c`]) and drive the identical `BEGIN … END`
+    /// stream over `io` (the same [`SendBegin`] build and [`Zfs::send`] walk
+    /// as the standalone surface — the C-layout objset's `os_type == 2`
+    /// (DMU_OST_ZFS) matches the stream's `drr_type`).
+    ///
+    /// Where the standalone driver gates on the vdev file's existence, the
+    /// C-shape gates on the dataset's data-objset root: a create-only
+    /// (unsynced) dataset has a **HOLE** `ds_bp` (the data objset is wired
+    /// at [`Self::sync`]) and has no data plane to send — refused as
+    /// [`Error::NotSupported`].
+    ///
+    /// An **encrypted** dataset (its `keydata` property, or a C **CKO** ZAP
+    /// entry on a C-built pool) is keyed before the mount through the shared
+    /// [`super::engine::zpl_register_in_pool_key`] registration: the mount's
+    /// own reads (the master node, the root znode) are encrypted blocks that
+    /// decrypt against it. `root_key` is the **raw** root key (always
+    /// 32 bytes; the CLI's `OFS_DATASET_KEY` hex delivery) and is ignored
+    /// for a non-encrypted dataset.
+    ///
+    /// A send is read-only: the mount's superblock is dropped, not adopted
+    /// (no `sync` is needed — nothing is written to the pool).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no such dataset, or a missing
+    ///   `from`-snapshot;
+    /// - [`Error::Other`] — the `from` anchor is not an earlier snapshot of
+    ///   the same filesystem (C `not an earlier snapshot from the same fs`);
+    /// - [`Error::NotSupported`] — not a filesystem, or unformed (no data
+    ///   plane to send);
+    /// - [`Error::InvalidArgument`] / [`Error::Corrupt`] — an encrypted
+    ///   dataset with no root key, or a bad one (the key registration);
+    /// - the mapped send error (a backend failure, an unreadable object).
+    pub fn send<Io: FdIo>(
+        &mut self,
+        name: &str,
+        from: Option<&str>,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        raw: bool,
+        _resumable: bool,
+        root_key: Option<&[u8]>,
+    ) -> OxideResult<Io> {
+        let dsl = self.spa.dsl();
+        let full = dsl.resolve_name(name)?;
+        let dsobj = dsl
+            .dataset_by_name(&full)
+            .map(|d| d.dsobj)
+            .ok_or(Error::DatasetNotFound)?;
+        let (ds_guid, creation_time) = {
+            let ds = dsl.dataset_by_name(&full).expect("resolved above");
+            if ds.prop_type() != "filesystem" {
+                return Err(Error::NotSupported);
+            }
+            // A create-only (unsynced) dataset has a HOLE data-objset root
+            // — no data plane to send (the data objset is wired at
+            // `Spa::sync`).
+            if BlkPtr::from_raw(ds.ds.ds_bp).is_hole() {
+                return Err(Error::NotSupported);
+            }
+            (ds.ds.ds_guid, ds.ds.ds_creation_time)
+        };
+
+        // Incremental (`-i from`): resolve the anchor to the ancestor guid +
+        // the sender-internal birth gate (C `zfs_send_one_cb_impl` →
+        // `snapshot_is_before`; `dsc_fromtxg = ancestor_zb.zbm_creation_txg`).
+        // `from` must name an earlier snapshot of THIS head.
+        let (fromguid, from_txg) = match from {
+            None => (0, 0),
+            Some(from_name) => {
+                let from_full = dsl.resolve_name(from_name)?;
+                let (from_head, _tag) = from_full.rsplit_once('@').ok_or_else(|| {
+                    Error::Other("not an earlier snapshot from the same fs".to_string())
+                })?;
+                let snap = dsl
+                    .dataset_by_name(&from_full)
+                    .ok_or(Error::DatasetNotFound)?;
+                if from_head != full {
+                    return Err(Error::Other(
+                        "not an earlier snapshot from the same fs".to_string(),
+                    ));
+                }
+                (snap.ds.ds_guid, snap.ds.ds_creation_txg)
+            }
+        };
+
+        // Key the dataset (when encrypted) before the mount — the mount's
+        // own reads decrypt against this registration.
+        super::engine::zpl_register_in_pool_key(self, &full, dsobj, txg, root_key)?;
+
+        // Mount (ZIL-clean) the data objset, then drive the send over `io`.
+        let zfs = self.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
+        let begin = SendBegin {
+            drr_type: DMU_OST_ZFS,
+            featureflags: {
+                let mut flags = 0;
+                if raw {
+                    // C `setup_featureflags` for a `rawok` send on an unencrypted
+                    // dataset: `rawok` implies `compressok`, and a fresh
+                    // (all-features-enabled) pool/dataset carries the rest. The
+                    // encrypted-only `DMU_BACKUP_FEATURE_RAW` is omitted (oxidefs
+                    // has no send-side dataset-encryption stream).
+                    flags |= DMU_BACKUP_FEATURE_COMPRESSED
+                        | DMU_BACKUP_FEATURE_SA_SPILL
+                        | DMU_BACKUP_FEATURE_EMBED_DATA
+                        | DMU_BACKUP_FEATURE_LZ4
+                        | DMU_BACKUP_FEATURE_ZSTD
+                        | DMU_BACKUP_FEATURE_LARGE_BLOCKS
+                        | DMU_BACKUP_FEATURE_LARGE_DNODE;
+                }
+                flags
+            },
+            toguid: ds_guid,
+            fromguid,
+            from_txg,
+            creation_time,
+            toname: full,
+            is_snapshot: false,
+            flags: 0,
+            // A fresh / incremental send resumes from the start (C: the
+            // RESUMING flag is set only by `zfs send -t`, driven by
+            // [`Self::send_resume`]).
+            resume_object: 0,
+            resume_offset: 0,
+        };
+        let mut w = StreamWriter::new(io, fd);
+        let res = zfs.send(txg, &mut w, &begin);
+        let io = w.into_inner();
+        res.map(|_| io)
+    }
+
+    /// `zfs send -t <token>` driver for this pool's C-layout dataset (W5.1,
+    /// the C-shape mirror of [`super::engine::Pool::send_resume`]): the token
+    /// identifies the **source** dataset (its `toname` / `toguid`, the
+    /// `@--head--` head-send tag stripped); the send resumes from the token's
+    /// `object` / `offset`, the stream carries
+    /// `DMU_BACKUP_FEATURE_RESUMING`, and the data plane is the in-pool
+    /// mount ([`DslPool::zpl_mount_c`]) — the same keying, gates, and
+    /// [`SendBegin`] build as [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Other`] — the token lacks `object` / `offset` / `bytes` /
+    ///   `toguid` / `toname` (C `resume token is corrupt`), the source no
+    ///   longer exists (C `'<name>' used in the initial send no longer
+    ///   exists`), or its guid no longer matches (C `'<name>' is no longer
+    ///   the same snapshot used in the initial send`);
+    /// - [`Error::NotSupported`] — not a filesystem, or unformed (no data
+    ///   plane to send);
+    /// - the key-registration errors and the mapped send error, as in
+    ///   [`Self::send`].
+    pub fn send_resume<Io: FdIo>(
+        &mut self,
+        token: &ResumeToken,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        raw: bool,
+        root_key: Option<&[u8]>,
+    ) -> OxideResult<Io> {
+        // C `zfs_send_resume_impl_cb_impl`: the provided token must carry
+        // `toname` / `object` / `offset` / `bytes` / `toguid`.
+        let resume_object = token
+            .object
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let resume_offset = token
+            .offset
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let _bytes = token
+            .bytes
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let to_guid = token
+            .to_guid
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+        let to_name = token
+            .to_name
+            .clone()
+            .ok_or_else(|| Error::Other("resume token is corrupt".to_string()))?;
+
+        // The source is the token's `toname` (a head send carries
+        // `<head>@--head--`; strip it) — C `guid_to_name(toname, toguid)`.
+        let source = to_name.trim_end_matches("@--head--").to_string();
+        let dsl = self.spa.dsl();
+        let full = match dsl.resolve_name(&source) {
+            Ok(f) => f,
+            Err(_) => {
+                return Err(Error::Other(format!(
+                    "'{source}' used in the initial send no longer exists"
+                )));
+            }
+        };
+        if dsl.dataset_by_name(&full).is_none() {
+            return Err(Error::Other(format!(
+                "'{source}' used in the initial send no longer exists"
+            )));
+        }
+        let (dsobj, ds_guid, creation_time) = {
+            let ds = dsl.dataset_by_name(&full).expect("resolved above");
+            if ds.ds.ds_guid != to_guid {
+                return Err(Error::Other(format!(
+                    "'{source}' is no longer the same snapshot used in the initial send"
+                )));
+            }
+            if ds.prop_type() != "filesystem" {
+                return Err(Error::NotSupported);
+            }
+            if BlkPtr::from_raw(ds.ds.ds_bp).is_hole() {
+                return Err(Error::NotSupported);
+            }
+            (ds.dsobj, ds.ds.ds_guid, ds.ds.ds_creation_time)
+        };
+
+        // Key the dataset (when encrypted) before the mount.
+        super::engine::zpl_register_in_pool_key(self, &full, dsobj, txg, root_key)?;
+
+        // C `zfs_send_resume`: mount (ZIL-clean) + drive the resume send.
+        let zfs = self.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
+        let begin = SendBegin {
+            drr_type: DMU_OST_ZFS,
+            featureflags: {
+                let mut flags = DMU_BACKUP_FEATURE_RESUMING;
+                if raw {
+                    // C `setup_featureflags` for a `rawok` send on an
+                    // unencrypted dataset (the encrypted-only `RAW` bit is
+                    // never set — oxidefs has no send-side dataset-encryption
+                    // stream).
+                    flags |= DMU_BACKUP_FEATURE_COMPRESSED
+                        | DMU_BACKUP_FEATURE_SA_SPILL
+                        | DMU_BACKUP_FEATURE_EMBED_DATA
+                        | DMU_BACKUP_FEATURE_LZ4
+                        | DMU_BACKUP_FEATURE_ZSTD
+                        | DMU_BACKUP_FEATURE_LARGE_BLOCKS
+                        | DMU_BACKUP_FEATURE_LARGE_DNODE;
+                }
+                flags
+            },
+            toguid: ds_guid,
+            fromguid: 0,
+            from_txg: 0,
+            creation_time,
+            toname: full,
+            is_snapshot: false,
+            flags: 0,
+            resume_object,
+            resume_offset,
+        };
+        let mut w = StreamWriter::new(io, fd);
+        let res = zfs.send(txg, &mut w, &begin);
+        let io = w.into_inner();
+        res.map(|_| io)
+    }
+
+    /// `zfs receive` driver for this pool's C-layout datasets (W5.2, the
+    /// C-shape mirror of [`super::engine::Pool::receive`]): classify the
+    /// stream's BEGIN, run the C-parity target checks, and replay the body
+    /// into the target dataset's data objset at the DMU level — the pool's
+    /// own ARC / executor ([`oxidefs_zfs::dsl::DslPool::recv_into_dataset`])
+    /// — since a [`oxidefs_zfs::zfsfs::Zfs`] engine's receive is gated to
+    /// A-layout datasets.
+    ///
+    /// A **full** stream (`drr_fromguid == 0`, not resuming) creates the
+    /// target first (C `zfs receive` creates the dataset before replaying),
+    /// then syncs — the create leaves a HOLE data-objset root (the objset
+    /// is wired at sync, and an open against a hole is corrupt, so a
+    /// C-shape receive must commit the create before the replay, unlike the
+    /// standalone model) — then replays. A successful replay makes the
+    /// target consistent and commits the pool (C `dmu_recv_end_sync`);
+    /// a failed non-resumable one destroys the target and rolls back (C
+    /// `dmu_recv_cleanup_ds`), so a failed receive leaves no half-created
+    /// dataset.
+    ///
+    /// A **resumable** (`-s`) receive that truncates mid-stream keeps the
+    /// partial target `INCONSISTENT` with the advanced resume state
+    /// (C `dmu_recv_cleanup_ds`'s `drc_resumable && drc_should_save` keep
+    /// branch) and reports [`ReceiveOutcome::Truncated { token }`] —
+    /// `zfs send -t <token>` resumes it through the resume path.
+    ///
+    /// A **resume** stream (`DMU_BACKUP_FEATURE_RESUMING`, a `zfs send -t`
+    /// stream) replays onto the **existing** partial target (C
+    /// `dmu_recv_resume_begin_sync`): the target must exist, be
+    /// `INCONSISTENT` (a partial `receive -s`), and carry a saved resume
+    /// state whose `to_guid` matches the stream's `drr_toguid` (C
+    /// `dmu_recv_resume_begin_check`); the BEGIN's `resume_object` /
+    /// `resume_offset` must match the saved state (`resume_check`). On
+    /// success the target is made consistent and its resume state cleared
+    /// (C `dmu_recv_end_sync`).
+    ///
+    /// An **incremental** stream (`drr_fromguid != 0`) applies a delta onto
+    /// the **existing** head (C `zfs_receive`'s incremental checks): the
+    /// target must exist, and its most-recent snapshot (the chain is
+    /// newest-first, so the head's `ds_next_snap_obj`) must carry
+    /// `drr_fromguid`'s guid. The delta is replayed onto the head's own
+    /// data objset — objects whose attributes are unchanged are no-ops,
+    /// changed attributes are re-claimed — and the target is never created
+    /// or destroyed; a failed delta's unsynced writes are not durable (the
+    /// pool's uberblock was not advanced), so there is nothing to roll
+    /// back.
+    ///
+    /// `size` is a standalone-vdev sizing hint (the file-backed engine
+    /// sizes the target's vdev from it); a C-layout pool allocates from its
+    /// own metaslabs, so it is ignored here.
+    ///
+    /// # Returns
+    ///
+    /// [`ReceiveOutcome::Completed`] when the stream replayed to a clean
+    /// `DRR_END` (a completed receive **clears** the resume state — C
+    /// `dmu_recv_end_sync`), or [`ReceiveOutcome::Truncated { token }`]
+    /// when a resumable receive truncated mid-stream.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Other`] — the target is a snapshot name (`pool/head@tag`)
+    ///   (refuse-never-corrupt, the full C-style refusal line), a resume
+    ///   stream's target is absent (C `cannot receive new filesystem
+    ///   stream: destination ... does not exist`), or an incremental target
+    ///   is absent (C `cannot receive incremental stream: destination ...
+    ///   does not exist`) or not anchored (C `... most recent snapshot of
+    ///   ... does not match incremental source`); a `force` overwrite of a
+    ///   destination that still has snapshots (C `destination ... has
+    ///   snapshots (eg. ...): must destroy them to overwrite it`) or is a
+    ///   clone (C `destination ... is a clone: must destroy it to overwrite
+    ///   it`);
+    /// - [`Error::AlreadyExists`] — a full stream's target exists and
+    ///   `force` is false (C `cannot receive: destination '...' exists\n`
+    ///   `must specify -F to overwrite it`);
+    /// - [`Error::InvalidArgument`] — a resume stream's target is not a
+    ///   partial (`INCONSISTENT`) dataset with a matching saved state (C
+    ///   `dmu_recv_resume_begin_check` / `resume_check`'s `EINVAL`);
+    /// - the create / destroy / sync errors on the full path's setup and
+    ///   rollback;
+    /// - the mapped receive error (an unknown feature flag, a malformed
+    ///   record, a truncated / checksum-mismatched stream, a backend
+    ///   failure).
+    pub fn receive<Io: FdIo>(
+        &mut self,
+        name: &str,
+        _size: u64,
+        txg: Txg,
+        io: Io,
+        fd: u64,
+        force: bool,
+        resumable: bool,
+    ) -> OxideResult<ReceiveOutcome> {
+        let full = self.spa.dsl().resolve_name(name)?;
+        let rel = full
+            .strip_prefix(&format!("{}/", self.name))
+            .unwrap_or(&full)
+            .to_string();
+
+        // A snapshot-named target (`pool/head@tag`): C creates the
+        // filesystem **and** the snapshot from the stream; this engine
+        // models a receive as a head (without the fs+snapshot compound
+        // creation), so it refuses honestly rather than create a dataset
+        // record with a `@` in its name (which would corrupt the
+        // snapshot / name space). Refuse-never-corrupt (meta-rule 3).
+        if full.contains('@') {
+            return Err(Error::Other(format!(
+                "cannot receive to '{full}': receiving to a snapshot target is not supported yet"
+            )));
+        }
+
+        // Consume the BEGIN before anything else: the stream is read-once
+        // (it can't be peeked and un-read), and its type selects the path —
+        // RESUMING → replay onto the partial target; `drr_fromguid == 0` →
+        // a full stream into a fresh objset; non-zero → a delta onto an
+        // existing head. C reads the BEGIN first too (the target's
+        // pre-state is only checked once the stream type is known).
+        let mut r = StreamReader::new(io, fd);
+        let mut begin = recv_begin(&mut r, resumable)?;
+
+        if begin.resuming {
+            // ── RESUMING: a `zfs send -t` stream onto the partial target ──
+            // C `dmu_recv_resume_begin_check`: the target must exist, be
+            // `INCONSISTENT` (a partial `receive -s`), and carry a saved
+            // state whose `to_guid` matches the stream's `drr_toguid`; the
+            // BEGIN's `resume_object` / `resume_offset` must match the saved
+            // state (`resume_check`).
+            let dsobj = {
+                let dsl = self.spa.dsl();
+                dsl.dataset_by_name(&full).map(|d| d.dsobj).ok_or_else(|| {
+                    Error::Other(format!(
+                        "cannot receive new filesystem stream: destination '{full}' does not exist"
+                    ))
+                })?
+            };
+            let saved = {
+                let dsl = self.spa.dsl();
+                let ds = dsl.dataset(dsobj).expect("resolved above");
+                if !ds.ds.is_inconsistent() {
+                    return Err(Error::InvalidArgument);
+                }
+                let saved = ds.resume_state.clone().ok_or(Error::InvalidArgument)?;
+                if saved.to_guid != Some(begin.toguid) {
+                    return Err(Error::InvalidArgument);
+                }
+                saved
+            };
+            saved.resume_check(begin.resume_object, begin.resume_offset)?;
+
+            // C `dmu_recv_resume_begin_sync` + `dmu_recv_stream`: seed the
+            // saved state (not re-built from the BEGIN) and count the bytes
+            // already received — **only when the receive is resumable
+            // (`-s`)** (C `save_resume_state` is a no-op for a plain resume
+            // receive: the resume stream re-declares `resume_object` first,
+            // which would otherwise clobber the saved non-zero offset).
+            if resumable {
+                begin.resume_state = Some(saved.clone());
+                begin.bytes_read += saved.bytes.unwrap_or(0);
+            }
+
+            // Replay the delta onto the target's own data objset — directly
+            // at the DMU level, as C does (a partial target's ZIL header
+            // object (3) has only been *created* so far (its `DRR_WRITE`
+            // arrives later in the stream), so a `Zfs` mount header check
+            // would reject the very target we are resuming).
+            let (res, advanced) = self
+                .spa
+                .dsl_mut()
+                .recv_into_dataset(dsobj, txg, &mut r, begin);
+            match res {
+                Ok(()) => {
+                    // C `dmu_recv_end_sync`: make the target consistent and
+                    // clear its resume state (a completed receive has no
+                    // token — `receive_resume_token` reads `-`); commit the
+                    // pool (the replay's close adopted the dirty superblock).
+                    if let Some(ds) = self.spa.dsl_mut().dataset_mut(dsobj) {
+                        ds.ds.set_inconsistent(false);
+                        ds.resume_state = None;
+                    }
+                    self.sync()?;
+                    Ok(ReceiveOutcome::Completed)
+                }
+                Err(e) => {
+                    // C `dmu_recv_cleanup_ds`: keep the partial iff
+                    // `drc_resumable && drc_should_save` (a resume receive
+                    // always has `should_save`); otherwise destroy it and
+                    // roll back.
+                    if resumable {
+                        if let Some(advanced) = advanced {
+                            if let Some(ds) = self.spa.dsl_mut().dataset_mut(dsobj) {
+                                ds.ds.set_inconsistent(true);
+                                ds.set_resume_state(advanced.clone());
+                            }
+                            self.sync()?;
+                            return Ok(ReceiveOutcome::Truncated { token: advanced });
+                        }
+                    }
+                    let _ = self.spa.destroy_dataset(&rel, true, false);
+                    let _ = self.sync();
+                    Err(e)
+                }
+            }
+        } else if begin.fromguid == 0 {
+            // ── full stream: fresh dataset + fresh data objset ──
+
+            // The target's pre-state (C `zfs_receive`'s target check):
+            // exists + !force → refuse; exists + force → destroy + recreate.
+            let (exists, first_snap, is_clone) = {
+                let dsl = self.spa.dsl();
+                match dsl.dataset_by_name(&full) {
+                    None => (false, None, false),
+                    Some(d) => (
+                        true,
+                        d.snapnames.keys().next().map(|t| format!("{full}@{t}")),
+                        d.dd.dd_origin_obj != 0,
+                    ),
+                }
+            };
+            if exists {
+                if !force {
+                    return Err(Error::AlreadyExists);
+                }
+                // C `zfs_receive_one` (libzfs_sendrecv.c): a `-F` overwrite
+                // **refuses** a destination that still has snapshots (the
+                // user must destroy them first) or that is a clone — it
+                // never destroys them implicitly. `eg.` is C's first
+                // `ZFS_IOC_SNAPSHOT_LIST_NEXT` (OX: the first snapname).
+                if let Some(snap) = first_snap {
+                    return Err(Error::Other(format!(
+                        "cannot receive: destination '{full}' has snapshots (eg. {snap})\nmust destroy them to overwrite it"
+                    )));
+                }
+                if is_clone {
+                    return Err(Error::Other(format!(
+                        "cannot receive: destination '{full}' is a clone\nmust destroy it to overwrite it"
+                    )));
+                }
+                self.spa.destroy_dataset(&rel, true, false)?;
+            }
+
+            // C `zfs receive` creates the dataset first, then replays the
+            // stream into its objset. This enforces "the parent must exist"
+            // (a missing parent is a `DatasetNotFound`).
+            self.spa.create_dataset(&rel, &RealTime)?;
+            let dsobj = {
+                let dsl = self.spa.dsl();
+                dsl.dataset_by_name(&full)
+                    .map(|d| d.dsobj)
+                    .expect("created above")
+            };
+            // C `dmu_recv_begin_sync`: a fresh receive's target is set
+            // `INCONSISTENT` (cleared on `dmu_recv_end_sync`).
+            if let Some(ds) = self.spa.dsl_mut().dataset_mut(dsobj) {
+                ds.ds.set_inconsistent(true);
+            }
+            // The create leaves a HOLE data-objset root — the objset is
+            // wired at sync — and an open against a hole is corrupt, so
+            // commit the create before the replay.
+            self.sync()?;
+
+            // Replay the stream into the target's data objset (durable —
+            // the pool's write path commits data → dnode → superblock on
+            // every record; the pool sync below advances the uberblock).
+            let (res, advanced) = self
+                .spa
+                .dsl_mut()
+                .recv_into_dataset(dsobj, txg, &mut r, begin);
+            match res {
+                Ok(()) => {
+                    // C `dmu_recv_end_sync`: make the target consistent and
+                    // clear any resume state (a completed receive has no
+                    // token — `receive_resume_token` reads `-`); commit the
+                    // pool.
+                    if let Some(ds) = self.spa.dsl_mut().dataset_mut(dsobj) {
+                        ds.ds.set_inconsistent(false);
+                        ds.resume_state = None;
+                    }
+                    self.sync()?;
+                    Ok(ReceiveOutcome::Completed)
+                }
+                Err(e) => {
+                    // C `dmu_recv_cleanup_ds`: keep the partial iff
+                    // `drc_resumable && drc_should_save` (a `-s` receive has
+                    // `should_save` once a record is read); otherwise roll
+                    // back (destroy the created dataset), so a failed
+                    // non-resumable receive leaves no half-created dataset.
+                    if resumable {
+                        if let Some(advanced) = advanced {
+                            if let Some(ds) = self.spa.dsl_mut().dataset_mut(dsobj) {
+                                ds.ds.set_inconsistent(true);
+                                ds.set_resume_state(advanced.clone());
+                            }
+                            self.sync()?;
+                            return Ok(ReceiveOutcome::Truncated { token: advanced });
+                        }
+                    }
+                    let _ = self.spa.destroy_dataset(&rel, true, false);
+                    let _ = self.sync();
+                    Err(e)
+                }
+            }
+        } else {
+            // ── incremental stream: a delta onto an existing head ──
+
+            // C `zfs_receive`: an incremental stream can't create its
+            // destination — the target must exist.
+            let (dsobj, anchored) = {
+                let dsl = self.spa.dsl();
+                let head = dsl.dataset_by_name(&full).ok_or_else(|| {
+                    Error::Other(format!(
+                        "cannot receive incremental stream: destination '{full}' does not exist"
+                    ))
+                })?;
+                // Its most-recent snapshot (the chain is newest-first: the
+                // head's `ds_next_snap_obj`) must be the delta's anchor —
+                // the stream carries `drr_fromguid`, and only a head whose
+                // newest snapshot matches it can apply the delta.
+                let anchored = (head.ds.ds_next_snap_obj != 0)
+                    && dsl
+                        .dataset(head.ds.ds_next_snap_obj)
+                        .is_some_and(|snap| snap.ds.ds_guid == begin.fromguid);
+                (head.dsobj, anchored)
+            };
+            if !anchored {
+                return Err(Error::Other(format!(
+                    "cannot receive incremental stream: most recent snapshot of {full} does not match incremental source"
+                )));
+            }
+
+            // Apply the delta onto the head's own data objset (nothing is
+            // created or destroyed — a failed delta's unsynced writes are
+            // not durable, so there is nothing to roll back); commit the
+            // pool on success.
+            let (res, _advanced) = self
+                .spa
+                .dsl_mut()
+                .recv_into_dataset(dsobj, txg, &mut r, begin);
+            match res {
+                Ok(()) => {
+                    self.sync()?;
+                    Ok(ReceiveOutcome::Completed)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 }

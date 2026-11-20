@@ -355,6 +355,11 @@ impl DslPool {
     ///   dir object); rewrite both bonuses (the in-memory `props` /
     ///   `userholds` / `snapnames` / `deadlist` live in their own ZAP objects,
     ///   written separately — only the two phys records are refreshed here).
+    ///   The dataset's resume state (or its absence) is refreshed in the pool
+    ///   dir's `resume_token_<dsobj>` key (C-invisible — C never reads such a
+    ///   key; the token names its own target, as C's resume tokens do), the
+    ///   NEW-layout counterpart of the OLD layout's block-0 extras (which
+    ///   `header_bytes` carries, so that branch is untouched).
     ///
     /// A bonus rewrite mutates the MOS dnode array, so the C-visible MOS must
     /// be re-packed at the next sync (K4, C `spa_sync`'s `ub_rootbp` refresh).
@@ -365,9 +370,16 @@ impl DslPool {
     /// - the mapped ZIO error on a write failure.
     pub fn write_dataset(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
         if self.layout == DslLayout::New {
-            let (ds_bytes, dd_bytes, dir_obj) = {
+            let (ds_bytes, dd_bytes, dir_obj, resume) = {
                 let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
-                (ds.ds.to_bytes(), ds.dd.to_bytes(), ds.ds.ds_dir_obj)
+                (
+                    ds.ds.to_bytes(),
+                    ds.dd.to_bytes(),
+                    ds.ds.ds_dir_obj,
+                    ds.resume_state
+                        .as_ref()
+                        .map(crate::resume::ResumeToken::encode),
+                )
             };
             let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.set_bonus(dsobj, &ds_bytes, &self.arc, txg, &self.exec)?;
@@ -376,6 +388,16 @@ impl DslPool {
             // the next sync (K4), per the `rewrite_mos_config` precedent.
             self.mos_dirty = true;
             self.sb = mos.close();
+            // The dataset's resume state (or its absence) in the pool dir
+            // (see the doc above: C-invisible, the NEW-layout half of the
+            // record's receive state).
+            let key = format!("resume_token_{dsobj}").into_bytes();
+            self.with_name_zap(txg, |zap, io| match resume.as_ref() {
+                Some(enc) => {
+                    zap.update_raw(key.as_slice(), enc.as_bytes(), 1, enc.len() as u64, io)
+                }
+                None => zap_remove_tolerant(zap, io, key.as_slice()),
+            })?;
             return Ok(());
         }
         let block = {

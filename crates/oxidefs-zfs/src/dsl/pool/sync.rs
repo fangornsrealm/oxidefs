@@ -602,10 +602,13 @@ impl DslPool {
     /// phase before its sync phase. The batch is atomic: the first failure
     /// stops the sync (the remaining jobs are dropped) and the txg is not
     /// recorded; on success the ZILs are synced + cleaned (C
+    /// synced txg are synced + cleaned (C
     /// `zil_sync` / `zil_clean`, from the objset's txg-sync path and
-    /// `dsl_pool_sync_done`), the datasets whose ZIL header changed are
-    /// persisted, the dirty space is cleared, and `txg` becomes the last
-    /// synced txg.
+    /// `dsl_pool_sync_done`), the datasets whose ZIL header changed — or
+    /// whose receive state changed (the `INCONSISTENT` flag / resume state,
+    /// C `dmu_recv_begin_sync` / `save_resume_state` / `dmu_recv_end_sync`
+    ///'s `dsl_dataset_write`) — are persisted, the dirty space is cleared,
+    /// and `txg` becomes the last synced txg.
     ///
     /// # Errors
     ///
@@ -633,12 +636,31 @@ impl DslPool {
         for (dsobj, ds) in self.datasets.iter_mut() {
             let before = ds.zil.lock().header;
             ds.zil_sync(txg64, &mut self.sb).map_err(|e| e)?;
-            if ds.zil.lock().header != before {
+            let zil_changed = ds.zil.lock().header != before;
+            // The dataset record's receive state (C `dmu_recv_begin_sync` /
+            // `save_resume_state` / `dmu_recv_end_sync` each write the
+            // dataset when the `INCONSISTENT` flag or the resume state
+            // changes — a `-s` truncation keeps the partial, a completed
+            // resume clears both): diff against the last-persisted baseline
+            // (a dataset created this session has none, so `(false, None)`
+            // is its baseline and creation never forces a write).
+            let current = (ds.ds.is_inconsistent(), ds.resume_state.clone());
+            let persisted = self.persisted.get(dsobj).cloned().unwrap_or((false, None));
+            if zil_changed || current != persisted {
                 changed.push(*dsobj);
             }
         }
-        for dsobj in changed {
-            self.write_dataset(dsobj, txg)?;
+        for dsobj in &changed {
+            self.write_dataset(*dsobj, txg)?;
+        }
+        // The writes above are idempotent for the ZIL-changed set too, so
+        // every rewritten record's current state is now its on-disk state:
+        // refresh the persistence baseline.
+        for dsobj in &changed {
+            if let Some(ds) = self.datasets.get(dsobj) {
+                self.persisted
+                    .insert(*dsobj, (ds.ds.is_inconsistent(), ds.resume_state.clone()));
+            }
         }
 
         // K4: the C-visible MOS refresh (C `spa_sync`'s `ub_rootbp`

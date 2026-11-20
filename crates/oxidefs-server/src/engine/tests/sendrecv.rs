@@ -887,3 +887,280 @@ pub(super) fn incremental_receive_rejects_a_mismatched_anchor_across_opens() {
         )
     );
 }
+
+// -- W5: C-shape (SpaPool) send / receive ---------------------------------
+
+/// A C-shape pool (one file-backed vdev) with an in-pool dataset carrying
+/// `payload` (written + committed — ZIL-clean, the send precondition): the
+/// W5 C-shape send / receive source.
+fn make_c_shape_source(root: &Path) -> Vec<u8> {
+    let dev = root.join("tank.vdev");
+    {
+        let f = fs::File::create(&dev).expect("create the vdev file");
+        f.set_len(128 << 20).expect("size the vdev");
+    }
+    SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .create_dataset("data", &crate::spa_engine::RealTime)
+            .expect("create the dataset");
+        pool.sync()
+            .expect("commit the dataset (wire the data objset)");
+    }
+    let payload: Vec<u8> = (0..4096 * 3).map(|i| (i % 251) as u8).collect();
+    {
+        let mut mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount in pool");
+        let root_obj = mount.root();
+        let zoid = mount
+            .create(root_obj, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+            .expect("create the file");
+        mount
+            .write(zoid, 0, &payload, TXG, FIXED_NOW)
+            .expect("write");
+        mount.commit().expect("commit (adopt the sb + sync)");
+    }
+    payload
+}
+
+/// W5.1 + W5.2 (X01): the C-shape send / receive round trip —
+/// `SpaPool::send` (over the in-pool C data plane, `zpl_mount_c`) captures
+/// a `zfs send` stream of the in-pool dataset; `SpaPool::receive` (full
+/// path: create → sync (wire the HOLE `ds_bp`) → replay the body into the
+/// target's data objset at the DMU level (the pre-allocated golden tree's
+/// objects reconcile — C `receive_handle_existing_object` never rejects)
+/// → commit) lands it into a fresh in-pool dataset; the received dataset
+/// is C-re-importable — a fresh pool open mounts it and reads the payload
+/// back byte-exact.
+#[test]
+pub(super) fn spa_send_receive_roundtrip_c_shape() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_w5_spa_send_recv");
+    let root = root.path();
+    let payload = make_c_shape_source(root);
+
+    // Send: capture the stream over an in-memory pipe (the C-shape source
+    // is an in-pool dataset — the data plane is the pool's mount).
+    let bytes = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data", None, TXG, io, FD, false, false, None)
+            .expect("send");
+        io.written(FD)
+    };
+    assert!(!bytes.is_empty());
+
+    // Receive: replay the stream into a fresh in-pool dataset (the full
+    // path — the target is created, its data objset wired at sync, and the
+    // body replayed onto it).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, bytes);
+        let state = pool
+            .receive("tank/copy", 0, TXG, io, FD, false, false)
+            .unwrap_or_else(|e| panic!("receive failed: {e:?}"));
+        assert!(matches!(state, ReceiveOutcome::Completed));
+        let ds = pool
+            .spa
+            .dsl()
+            .dataset_by_name("tank/copy")
+            .expect("the target exists");
+        assert!(
+            !ds.ds.is_inconsistent(),
+            "a completed receive is consistent"
+        );
+        assert!(
+            !ds.has_resume_receive_state(),
+            "no resume state on a plain receive"
+        );
+    }
+
+    // C-re-importability: a fresh pool open mounts the received dataset and
+    // reads the payload back byte-exact.
+    let mount = zpl_mount_in_pool(root, "tank/copy", TXG).expect("mount the copy");
+    let zoid = mount
+        .lookup(mount.root(), b"f", TXG)
+        .expect("lookup the file");
+    assert_eq!(
+        mount
+            .read(zoid, 0, payload.len() as u64, TXG)
+            .expect("read"),
+        payload
+    );
+}
+
+/// W5.2 (X03/X04): the C-shape resumable send / receive flow (C
+/// `zfs receive -s` + `zfs send -t`), the C-shape mirror of
+/// [`send_receive_resumable_flow`]: a **complete** `-s` receive clears the
+/// resume state and lands the payload; a **truncated** `-s` receive keeps
+/// the partial in-pool target `INCONSISTENT` with its advanced resume
+/// state and yields the token (C `dmu_recv_cleanup_ds`'s keep branch);
+/// a truncated receive **without** `-s` rolls the partial back (C's
+/// destroy branch — no dataset left); and `send -t <token>` resumes the
+/// **source** (a `DMU_BACKUP_FEATURE_RESUMING` stream over the in-pool
+/// mount) so the resume receive completes the target — payload parity,
+/// state cleared.
+#[test]
+pub(super) fn spa_send_receive_resumable_flow_c_shape() {
+    use oxidefs_core::cabi::{
+        dmu_get_featureflags, dmu_get_stream_hdrtype, DMU_BACKUP_FEATURE_RESUMING, DMU_SUBSTREAM,
+    };
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_w5_spa_recv_resume");
+    let root = root.path();
+    let payload = make_c_shape_source(root);
+
+    // A full stream of the C-shape source.
+    let bytes = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data", None, TXG, io, FD, false, false, None)
+            .expect("send");
+        io.written(FD)
+    };
+    assert!(!bytes.is_empty());
+
+    // 1) A complete `-s` receive: `Completed`, resume state cleared, and
+    // the payload lands (C `dmu_recv_end_sync`).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, bytes.clone());
+        let state = pool
+            .receive("tank/copy1", 0, TXG, io, FD, false, true)
+            .expect("complete -s receive");
+        assert!(matches!(state, ReceiveOutcome::Completed));
+        let ds = pool.spa.dsl().dataset_by_name("tank/copy1").expect("ds");
+        assert!(!ds.has_resume_receive_state());
+        assert!(!ds.ds.is_inconsistent());
+    }
+    let mount = zpl_mount_in_pool(root, "tank/copy1", TXG).expect("mount copy1");
+    let zoid = mount.lookup(mount.root(), b"f", TXG).expect("lookup");
+    assert_eq!(
+        mount
+            .read(zoid, 0, payload.len() as u64, TXG)
+            .expect("read"),
+        payload
+    );
+    drop(mount);
+
+    // 2) A truncated `-s` receive (the stream cut mid-body): `Truncated
+    // { token }` — the partial in-pool target is kept `INCONSISTENT` with
+    // its advanced resume state (C `dmu_recv_cleanup_ds`'s keep branch),
+    // and the token names the **source** (C `drr_toname`, `@--head--`
+    // included — stored verbatim, as C `dsl_dataset_set_resume_*` does).
+    let cut = bytes[..bytes.len() / 2].to_vec();
+    let token = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, cut.clone());
+        let state = pool
+            .receive("tank/copy2", 0, TXG, io, FD, false, true)
+            .expect("a truncated -s receive keeps the partial");
+        let ReceiveOutcome::Truncated { token } = state else {
+            panic!("a truncated -s receive yields the resume token");
+        };
+        let ds = pool.spa.dsl().dataset_by_name("tank/copy2").expect("ds");
+        assert!(ds.ds.is_inconsistent(), "the partial is INCONSISTENT");
+        assert!(ds.has_resume_receive_state());
+        assert_eq!(token.to_name.as_deref(), Some("tank/data@--head--"));
+        assert_eq!(
+            token.to_guid,
+            Some(
+                pool.spa
+                    .dsl()
+                    .dataset_by_name("tank/data")
+                    .expect("src")
+                    .ds
+                    .ds_guid
+            )
+        );
+        assert!(token.object.unwrap_or(0) >= 1);
+        assert!(token.offset.is_some());
+        assert!(token.bytes.is_some());
+        token
+    };
+
+    // 2b) A truncated receive *without* `-s` rolls the partial back (C
+    // `dmu_recv_cleanup_ds`'s destroy branch — no dataset, no state).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, cut);
+        assert!(pool
+            .receive("tank/copy3", 0, TXG, io, FD, false, false)
+            .is_err());
+        assert!(
+            pool.spa.dsl().dataset_by_name("tank/copy3").is_none(),
+            "the rolled-back target is destroyed"
+        );
+    }
+
+    // 3) `send -t <token>` resumes the source from the token (C
+    // `zfs_send_resume`, the C-shape mirror over the in-pool mount): a
+    // `DMU_BACKUP_FEATURE_RESUMING` stream whose BEGIN carries the resume
+    // position (both keys — the receiver's `resume_check` requires both).
+    let resume_bytes = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send_resume(&token, TXG, io, FD, false, None)
+            .expect("send -t");
+        io.written(FD)
+    };
+    assert!(!resume_bytes.is_empty(), "the resume stream is non-empty");
+    {
+        let io = MemFdIo::new();
+        io.register(FD, resume_bytes.clone());
+        let mut r = StreamReader::new(io, FD);
+        let rec = r.next_record().expect("resume BEGIN").expect("a record");
+        let b = rec.header.as_drr_begin();
+        assert_eq!(
+            dmu_get_stream_hdrtype(b.drr_versioninfo),
+            DMU_SUBSTREAM,
+            "a resume stream is a substream"
+        );
+        assert_ne!(
+            dmu_get_featureflags(b.drr_versioninfo) & DMU_BACKUP_FEATURE_RESUMING,
+            0,
+            "a `send -t` stream carries RESUMING"
+        );
+        let nvl = oxidefs_nvpair::Nvlist::unpack(&rec.payload).expect("nvlist");
+        assert_eq!(nvl.get_u64("resume_object"), token.object);
+        assert_eq!(nvl.get_u64("resume_offset"), token.offset);
+    }
+
+    // 4) The resume receive completes the partial target: `Completed`,
+    // payload parity, and the resume state cleared (C
+    // `dmu_recv_end_sync`).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, resume_bytes);
+        let state = pool
+            .receive("tank/copy2", 0, TXG, io, FD, false, true)
+            .expect("resume receive");
+        assert!(matches!(state, ReceiveOutcome::Completed));
+        let ds = pool.spa.dsl().dataset_by_name("tank/copy2").expect("ds");
+        assert!(!ds.has_resume_receive_state());
+        assert!(!ds.ds.is_inconsistent());
+    }
+    let mount = zpl_mount_in_pool(root, "tank/copy2", TXG).expect("mount copy2");
+    let zoid = mount.lookup(mount.root(), b"f", TXG).expect("lookup");
+    assert_eq!(
+        mount
+            .read(zoid, 0, payload.len() as u64, TXG)
+            .expect("read"),
+        payload
+    );
+}
